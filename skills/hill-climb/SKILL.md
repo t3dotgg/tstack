@@ -63,11 +63,16 @@ with a short excerpt from the round that set it.
   approved entries only.
 - **Ask without blocking.** Show each raise as a blind side-by-side: the current
   bar's version of that section against the round's.
-  - Render text sections to PNGs with [scripts/render-md.swift](scripts/render-md.swift)
-    and diagrams with the Mermaid CLI; use the real images for visual items
-    (annotations, thumbnails, the same video frame for privacy). Keep every
-    round's working files until the user has picked: they are the only copy once
-    a round's uploads are deleted.
+  - Picks is for visual items only: annotations, thumbnails, the same video frame for
+    privacy, and diagrams rendered with the Mermaid CLI. Text rendered as an image
+    is unreadable at picker size; put text comparisons on a reading page instead:
+    one page per question, versions stacked as labelled cards (A, B, C, D) in
+    shuffled order, each scrolling inside a fixed height. In T3 Code, show the pages
+    with `html_render`; the user answers in chat. Write the shuffle key to a file you
+    don't read.
+  - Keep every round's working files, outside `/tmp`, until the user has picked:
+    they are the only copy once a round's uploads are deleted, and a restart clears
+    `/tmp`.
   - Ask one question per rubric area with every version as an option (the
     reference and each round, up to four), so one pick sets that area's bar.
   - In T3 Code, use `request_picks` (options are shuffled and shown without ids;
