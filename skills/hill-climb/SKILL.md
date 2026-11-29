@@ -63,12 +63,20 @@ with a short excerpt from the round that set it.
   approved entries only.
 - **Ask without blocking.** Show each raise as a blind side-by-side: the current
   bar's version of that section against the round's.
-  - In a T3 Code top-level thread, use `request_picks` (options are shuffled and
-    shown without ids; answers arrive later). It is unavailable in delegated child
-    threads.
-  - Otherwise, render each section to a PNG with
-    [scripts/render-md.swift](scripts/render-md.swift), shuffle each pair into A/B,
-    write the key to a file you don't read, and show the images in your reply.
+  - Render text sections to PNGs with [scripts/render-md.swift](scripts/render-md.swift)
+    and diagrams with the Mermaid CLI; use the real images for visual items
+    (annotations, thumbnails, the same video frame for privacy). Keep every
+    round's working files until the user has picked: they are the only copy once
+    a round's uploads are deleted.
+  - Ask one question per rubric area with every version as an option (the
+    reference and each round, up to four), so one pick sets that area's bar.
+  - In T3 Code, use `request_picks` (options are shuffled and shown without ids;
+    answers arrive later). A delegated child thread can't call it: ask the user
+    to let you start a top-level thread whose only job is to post the request,
+    write the answers to a file, and send them back to your thread with
+    `t3_thread_send`.
+  - Without T3 Code, shuffle each set, write the key to a file you don't read, and
+    show the images in your reply as A, B, C, D.
 - **Apply the answer.** An approved raise becomes the bar, and the practice behind
   it goes into the skill when it would help any use. A rejected raise is dropped,
   affected rounds are rescored against the old bar, and any skill text that came
