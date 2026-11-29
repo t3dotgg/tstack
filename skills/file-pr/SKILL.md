@@ -48,7 +48,10 @@ basic programming tutorials.
 Use GitHub Markdown with short paragraphs, clear heading hierarchy, and blank
 lines around lists and code fences. For substantive changes, use this order:
 
-- `## Summary`: the problem, relevant context, and resulting behavior.
+- `## Summary`: the problem, relevant context, and resulting behavior. When
+  measurements explain a symptom, give one representative comparison here, in the
+  same unit and axis. For a workaround, name the constraint that forces it and what
+  must happen before it can be removed.
 - `## How it works`: an optional, compact overview showing how the pieces connect.
   Keep it only when it adds context beyond the individual review stops.
 - `## Review guide`: numbered `###` stops in the order that makes the change
@@ -62,24 +65,30 @@ lines around lists and code fences. For substantive changes, use this order:
   what tests guarantee at the level of their assertions: what they compare and
   what variation they allow. When part of the change exists because an earlier
   version of the fix failed, show that failure in its stop, with the evidence and
-  the measured symptom, so the reviewer sees why the extra piece is needed.
+  the measured symptom, so the reviewer sees why the extra piece is needed. For a
+  claim about execution order, link where the code is registered or called and
+  what makes it run in that order.
 - `## Checked against earlier fixes`: for a fix that changes code an earlier PR
   added to fix something else. Find those PRs with `git log -S` and read their
   bodies and review comments. For each one, say what it fixed, why this change
   keeps that fix, and how you checked it. Report the outcome of any follow-up
-  checks its reviewers left open. If this change would bring their bug back, the
-  fix is wrong; rework it before filing.
+  checks its reviewers left open. For each behavior the earlier PR protected, link
+  the assertion or quote the measurement (with the setting that produced it) that
+  shows it still holds. If this change would bring their bug back, the fix is
+  wrong; rework it before filing.
 - `## Validation`: checks actually run, their outcomes, and material limits.
   Give the builds tested (source, artifact hash) and, when the branch moved since,
-  show the device results still apply (no changes to the relevant paths between the
-  build base and the PR base). In the check table, add a column saying when each
-  result came from (fresh while filing, device, earlier run).
+  show the device results still apply: give the path-scoped diff between the build
+  base and the PR base, and its result. In the check table, add a column saying when
+  each result came from (fresh while filing, device, earlier run). When evidence
+  from a superseded build explains part of the change, include it in the index.
   Distinguish fresh checks from historical evidence; never imply an unrun check
   passed. Use a compact table when several independent checks need comparison.
   Gather results that apply to the reviewed revision from the handoff, commit
   hooks and fresh runs, and report each with what was run. A command that finds
   no files to check proves nothing on its own; don't let it replace a result
-  another run confirmed.
+  another run confirmed. When a fresh run and a hook checked different scopes, say
+  which files each one checked.
   Close it with the reviews the change went through: each reviewer's model, what
   it asked for, and whether that was applied or declined with the reason. Give
   every finding a disposition, nits included; if no reason was recorded, say so.
@@ -129,8 +138,10 @@ Use a consistent visual grammar in fenced `mermaid` blocks:
   stale-response, or cancellation paths when they affect the change. Distinguish
   a conceptual overview from an exhaustive state machine or formal proof.
 - Read each diagram as an execution trace: connect steps that run in a meaningful
-  order, label separate entry points, and show where control resumes. Drop a
-  diagram that only restates the prose next to it.
+  order, label separate entry points, and show where control resumes. Walk each
+  version you compare through it separately, and label values on the path where
+  they apply, so no path shows a value the code no longer produces. Drop a diagram
+  that only restates the prose next to it.
 
 Check Mermaid syntax with an available parser/renderer when practical. Before
 publishing, check the diagram's meaning against the code and confirm that all
@@ -282,7 +293,7 @@ swift <skill>/scripts/annotate-before.swift before.png before-annotated.png \
 Match device, viewport, scale, theme, fixture data, starting state and interaction
 checkpoint wherever possible so the comparison isolates the fix. Line the pair up on
 a visible landmark, such as the first fully visible row or message, so both show the
-same content. Link each pair's unannotated originals directly under it, and state any
+same content. Link both unannotated originals of each pair, each by name, directly under it, and state any
 unavoidable difference between the two captures there. Keep the full relevant UI visible; annotations must not
 obscure the defect. Do not synthesize a before state or present another app/build
 as a reproduction. If the bug depends on timing or interaction, include the
@@ -306,7 +317,10 @@ and private details: look at every exported screenshot and thumbnail, and watch
 each recording through. Where evidence shows unrelated conversations, local account
 paths or authentication output, recapture it on other data, or crop or blur those
 regions (for video, ffmpeg's `boxblur` over the affected time range), and check
-the result before uploading.
+the result before uploading, including the frames just before and after each
+blurred stretch. Say whether a result holds through a transition or only after it
+settles. For timing claims, keep apart when code ran, when an event was sent and
+when it was received, and claim no order the timestamps can't show.
 
 After applicable verification and evidence requirements are satisfied, open a
 real PR rather than a draft so review bots run. If `gh pr create` fails
