@@ -75,7 +75,9 @@ lines around lists and code fences. For substantive changes, use this order:
   checks its reviewers left open. For each behavior the earlier PR protected, link
   the assertion or quote the measurement (with the setting that produced it) that
   shows it still holds. If this change would bring their bug back, the fix is
-  wrong; rework it before filing.
+  wrong; rework it before filing. Check requests its reviewers left against the
+  exact base you're targeting; if one is already met there, name it and point to
+  the code or test that closes it.
 - `## Validation`: checks actually run, their outcomes, and material limits.
   Give the builds tested (source, artifact hash) and, when the branch moved since,
   show the device results still apply: give the path-scoped diff between the build
@@ -88,11 +90,15 @@ lines around lists and code fences. For substantive changes, use this order:
   hooks and fresh runs, and report each with what was run. A command that finds
   no files to check proves nothing on its own; don't let it replace a result
   another run confirmed. When a fresh run and a hook checked different scopes, say
-  which files each one checked.
+  which files each one checked. For fresh checks, record the runtime and how
+  dependencies were installed when that affects reproducibility. When you link a
+  log excerpt, say how much of the reported result it shows.
   Close it with the reviews the change went through: each reviewer's model, what
   it asked for, and whether that was applied or declined with the reason. Give
   every finding a disposition, nits included; if no reason was recorded, say so.
-  Then add known limits and follow-ups.
+  Then add known limits and follow-ups. For a workaround waiting on a dependency
+  fix, give the installed version, the first release or prerelease with the fix,
+  and any opt-in it needs.
 
 Scale the layout to the diff: a small change can use a short summary and
 validation paragraph. Avoid empty sections, repeated summaries, exhaustive file
@@ -141,7 +147,10 @@ Use a consistent visual grammar in fenced `mermaid` blocks:
   order, label separate entry points, and show where control resumes. Walk each
   version you compare through it separately, and label values on the path where
   they apply, so no path shows a value the code no longer produces. Drop a diagram
-  that only restates the prose next to it.
+  that only restates the prose next to it. Every decision edge must be reachable
+  from a real input on the path drawn; if a branch needs another entry point, draw
+  that entry. When an earlier step registers a callback used later, connect them
+  with a labelled edge.
 
 Check Mermaid syntax with an available parser/renderer when practical. Before
 publishing, check the diagram's meaning against the code and confirm that all
@@ -223,7 +232,10 @@ Match the medium to the claim:
   the only way in. Use one representative thumbnail where helpful, not one for
   every assertion. Pick a frame that shows the action or outcome in the caption,
   crop it to the relevant UI, and check the exported image at full size for
-  unrelated conversations, account details and notifications.
+  unrelated conversations, account details and notifications. For a recording with
+  several actions or outcomes, read their times from the exported file and put them
+  beside the play link, and pick the thumbnail from the outcome a reviewer would
+  otherwise have to seek to.
 
 Retain required end-to-end flow coverage, but present each item once where it is
 most useful. More attachments do not substitute for evidence of the stated claim.
@@ -294,7 +306,8 @@ Match device, viewport, scale, theme, fixture data, starting state and interacti
 checkpoint wherever possible so the comparison isolates the fix. Line the pair up on
 a visible landmark, such as the first fully visible row or message, so both show the
 same content. Link both unannotated originals of each pair, each by name, directly under it, and state any
-unavoidable difference between the two captures there. Keep the full relevant UI visible; annotations must not
+unavoidable difference between the two captures there; if they can't line up, name
+a landmark visible in both and where to find it. Keep the full relevant UI visible; annotations must not
 obscure the defect. Do not synthesize a before state or present another app/build
 as a reproduction. If the bug depends on timing or interaction, include the
 required flow recording as well; still images do not establish a behavioral fix.
@@ -312,7 +325,7 @@ If model identity is unavailable, name the harness without guessing a model.
 
 Before submission, trace every claim to the code, the handoff or test output.
 Recompute any conversion you quote, and keep logged measurements apart from values
-you calculated. Check the title, description, quotes and attachments for secrets
+you calculated. Name the quantity and the baseline of every percentage. Check the title, description, quotes and attachments for secrets
 and private details: look at every exported screenshot and thumbnail, and watch
 each recording through. Where evidence shows unrelated conversations, local account
 paths or authentication output, recapture it on other data, or crop or blur those
