@@ -58,9 +58,18 @@ lines around lists and code fences. For substantive changes, use this order:
   focused diagram beside that stop when it clarifies its behavior or contract;
   do not gather all diagrams at the top. Add a specific **Review focus** or
   **Tradeoff** only when it warrants attention.
+- `## Checked against earlier fixes`: for a fix that changes code an earlier PR
+  added to fix something else. Find those PRs with `git log -S` and read their
+  bodies and review comments. For each one, say what it fixed, why this change
+  keeps that fix, and how you checked it. Report the outcome of any follow-up
+  checks its reviewers left open. If this change would bring their bug back, the
+  fix is wrong; rework it before filing.
 - `## Validation`: checks actually run, their outcomes, and material limits.
   Distinguish fresh checks from historical evidence; never imply an unrun check
   passed. Use a compact table when several independent checks need comparison.
+  Close it with the reviews the change went through: each reviewer's model, what
+  it asked for, and whether that was applied or declined with the reason. Then add
+  known limits and follow-ups.
 
 Scale the layout to the diff: a small change can use a short summary and
 validation paragraph. Avoid empty sections, repeated summaries, exhaustive file
@@ -208,6 +217,12 @@ If the videos can only go on an evidence branch, link each with
 the video file rather than GitHub's file page, which in a private repo may not
 play it. Say in the Evidence note that the owner can drag the files into the
 description for inline playback.
+For a PR from a fork, upload screenshots, recordings and their thumbnails as
+assets on a pre-release in the fork, with
+`gh release create pr-evidence-<topic> --repo <fork> --target <branch> --prerelease <files>`,
+and link the `releases/download/...` URLs. Nothing gets committed, and assets can be
+deleted or replaced with `--clobber`. Check each URL returns 200 before filing.
+For Android devices, follow [references/android-evidence.md](references/android-evidence.md).
 Check that each linked recording exists, plays, and shows the complete claimed
 flow. Use authorized test data and check recordings for secrets/private details.
 
@@ -227,6 +242,21 @@ unfixed build, with a red outline around the specific defect and a concise
 annotation explaining it. The right panel shows the fixed result. Label the
 panels **Before — bug** and **After — fixed**. Use two separate image files in a two-column table with independent labels and visible layout spacing between them (a narrow empty spacer column is appropriate). Keep the red outline and annotation on the before image only. Do not combine the captures into one image or bake a white strip into an image to simulate spacing. Identify both source revisions or
 builds and preserve the original unannotated captures.
+
+On macOS, draw the annotation with `scripts/annotate-before.swift` from this skill's
+directory. It takes any PNG (Android, iOS, web or desktop captures), so every PR uses
+the same style: 8 px red outlines around each defect and one
+short bold red label (a few words saying what is wrong) on a dark rounded box. Put the
+label over empty or irrelevant UI, such as a status bar or an empty pane, never over the
+defect. When half the screen is unrelated (a split-screen neighbour, a second pane), crop
+both captures identically to the relevant part first. Measure outline coordinates on the
+full-resolution image, then view the annotated result before uploading. Without macOS,
+use any tool that matches this style.
+
+```sh
+swift <skill>/scripts/annotate-before.swift before.png before-annotated.png \
+  "Labels and timestamps clipped" 600 1290 600 170 10,98,545,1555 605,945,585,225
+```
 
 Match device, viewport, scale, theme, fixture data, starting state and interaction
 checkpoint wherever possible so the comparison isolates the fix. Explain any
