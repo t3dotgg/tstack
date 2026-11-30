@@ -10,6 +10,7 @@ Files in $FAKE_GH_DIR:
   required.json  list of required check names for the base branch
   repo.json      {"squashMergeAllowed": bool, "mergeCommitAllowed": bool, "rebaseMergeAllowed": bool}
   merged.txt     written by `gh pr merge` with its arguments, one per line
+  checks_error.txt  when present, `gh pr checks` fails with this message, as gh does
 """
 import json
 import os
@@ -34,6 +35,10 @@ elif args[:1] == ['api'] and '/protection/required_status_checks' in args[1]:
     print('gh: Not Found (HTTP 404)', file=sys.stderr)
     sys.exit(1)
 elif args[:2] == ['pr', 'checks']:
+    if (d / 'checks_error.txt').exists():
+        # How gh reports a failure to read checks: exit 1, nothing on stdout, the reason on stderr.
+        print((d / 'checks_error.txt').read_text().strip(), file=sys.stderr)
+        sys.exit(1)
     rows = load('checks.json', [])
     print(json.dumps(rows))
     buckets = {r['bucket'] for r in rows}

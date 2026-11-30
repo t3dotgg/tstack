@@ -342,7 +342,15 @@ def evaluate(repo: str, number: int) -> list[Json]:
     add('pr_state', not state_bad, 'open, not a draft' if not state_bad else f'PR is {" and ".join(state_bad)}')
 
     try:
-        rows = json.loads(gh('pr', 'checks', str(number), '-R', repo, '--json', 'name,bucket,link', ok=(0, 1, 8)).stdout or '[]')
+        # gh pr checks exits 8 while checks run and 1 when one failed, with JSON on stdout. Exit 1 with nothing
+        # on stdout is an error reading them (auth, network), never "no checks": that would pass the gate blind.
+        proc = gh('pr', 'checks', str(number), '-R', repo, '--json', 'name,bucket,link', ok=(0, 1, 8))
+        if not proc.stdout.strip():
+            if 'no checks reported' not in proc.stderr:
+                raise RuntimeError(proc.stderr.strip() or f'gh pr checks exited {proc.returncode} with no output')
+            rows = []
+        else:
+            rows = json.loads(proc.stdout)
         required = required_checks(repo, pr.get('baseRefName', ''))
     except (RuntimeError, ValueError) as e:
         add('checks', False, f'cannot read checks: {e}')
@@ -355,9 +363,11 @@ def evaluate(repo: str, number: int) -> list[Json]:
         failing = sorted(n for n, b in buckets.items() if b in ('fail', 'cancel'))
         pending = sorted(n for n, b in buckets.items() if b == 'pending')
         absent = sorted(required - set(buckets))
+        skipped = sorted(n for n in required & set(buckets) if buckets[n] == 'skipping')
         problems = ([f'failing: {", ".join(failing)}'] if failing else []) + \
                    ([f'still running: {", ".join(pending)}'] if pending else []) + \
-                   ([f'required but never reported: {", ".join(absent)}'] if absent else [])
+                   ([f'required but never reported: {", ".join(absent)}'] if absent else []) + \
+                   ([f'required but skipped: {", ".join(skipped)}'] if skipped else [])
         add('checks', not problems, '; '.join(problems) or f'{len(buckets)} check(s) finished, none failing')
 
     changes = sorted(r['author']['login'] for r in pr.get('latestReviews', {}).get('nodes', []) if r.get('state') == 'CHANGES_REQUESTED')

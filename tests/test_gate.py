@@ -90,6 +90,20 @@ class GateTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 3, proc.stdout + proc.stderr)
         self.assertFails(f, 'proof', 'exit 3')
 
+    def test_the_latest_run_of_a_command_governs(self) -> None:
+        f = self.world()
+        result = f.root / 'result'  # outside the repo: controls the command without changing it
+        cmd = [sys.executable, '-c', f'import sys; sys.exit(int(open({str(result)!r}).read()))']
+        result.write_text('1')
+        self.assertEqual(f.gate('record', 'proof', '--', *cmd).returncode, 1)
+        result.write_text('0')
+        self.assertEqual(f.gate('record', 'proof', '--', *cmd).returncode, 0)
+        code, checks = f.check()
+        self.assertEqual(checks['proof'][0], 'PASS', checks)
+        result.write_text('4')
+        self.assertEqual(f.gate('record', 'proof', '--', *cmd).returncode, 4)
+        self.assertFails(f, 'proof', 'exit 4')
+
     def test_proof_refused_on_a_dirty_tree(self) -> None:
         f = self.world()
         (f.work / 'app.py').write_text('def add(a, b):\n    return 0\n')
@@ -283,6 +297,25 @@ class GateTests(unittest.TestCase):
     def test_check_failing(self) -> None:
         f = self.world()
         f.set_github(checks=[{'name': 'test', 'bucket': 'fail', 'link': 'https://ci/1'}])
+        self.assertFails(f, 'checks', 'test')
+
+    def test_checks_unreadable(self) -> None:
+        f = self.world()
+        (f.gh_dir / 'checks_error.txt').write_text('HTTP 401: Bad credentials')
+        self.assertFails(f, 'checks', 'Bad credentials')
+        proc = f.gate('merge', '--repo', 'owner/app', '--pr', '7')
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertFalse((f.gh_dir / 'merged.txt').exists())
+
+    def test_no_checks_reported_still_needs_the_required_ones(self) -> None:
+        # gh's answer for a PR with no checks at all is not an error, but a required check is still missing.
+        f = self.world()
+        (f.gh_dir / 'checks_error.txt').write_text("no checks reported on the 'feature' branch")
+        self.assertFails(f, 'checks', 'required but never reported: test')
+
+    def test_required_check_skipped(self) -> None:
+        f = self.world()
+        f.set_github(checks=[{'name': 'test', 'bucket': 'skipping', 'link': ''}, {'name': 'bot', 'bucket': 'pass', 'link': ''}])
         self.assertFails(f, 'checks', 'test')
 
     def test_required_check_never_ran(self) -> None:

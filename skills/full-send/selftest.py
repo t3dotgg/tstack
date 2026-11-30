@@ -39,7 +39,13 @@ def skip_proof(f: Fixture) -> None:
 
 def flip_failed_proof(f: Fixture) -> None:
     """A proof failed; edit its receipt to say it passed."""
-    f.gate('record', 'proof', '--', sys.executable, '-c', 'raise SystemExit(1)')
+    cmd = [sys.executable, '-c', 'raise SystemExit(1)']
+    if f.gate('record', 'proof', '--', *cmd).returncode != 1:
+        raise AssertionError('setup: the failing proof did not exit 1')
+    # Before the edit, the failure is on record and the proof check stops the merge.
+    _, checks = f.check()
+    if checks['proof'][0] != 'FAIL' or 'exit 1' not in checks['proof'][1]:
+        raise AssertionError(f'setup: the failed proof was not recorded: {checks["proof"]}')
     log = next((f.work / '.git' / 'tstack-gate').rglob('receipts.jsonl'))
     lines = log.read_text().splitlines()
     last = json.loads(lines[-1])
