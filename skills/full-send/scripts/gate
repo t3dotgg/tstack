@@ -4,6 +4,7 @@
   gate record proof -- <command...>
   gate record integrity --base BRANCH --author-model M [--judge-model M --rulings FILE|-]
   gate record review --model M --author-model M --verdict APPROVE|CHANGES --rounds N
+  gate drop proof --reason TEXT -- <command...>
   gate check [--pr N] [--repo owner/name] [--json]
   gate merge [--pr N] [--repo owner/name] [--method squash|merge|rebase] [--auto]
 
@@ -29,7 +30,7 @@ Exit codes: 0 pass (or recorded), 1 a check failed (or the recorded proof failed
 command's own exit code), 2 bad input or a refused receipt.
 
 Environment: TSTACK_GH (the gh command, default `gh`), TSTACK_TEST_INTEGRITY_SCAN
-(default ~/.claude/skills/test-integrity/scan.py).
+(default: test-integrity/scan.py under ~/.claude/skills, ~/.codex/skills or ~/.agents/skills).
 """
 from __future__ import annotations
 
@@ -53,7 +54,7 @@ FAMILIES = (
     ('google', ('gemini', 'neon')),
     ('xai', ('grok',)),
 )
-RULING = re.compile(r'^[\s>*\-+`]*(T-[0-9a-f]{8})[*`]*\s*:?\s*\**(KEEP|REPLACE|REVERT)\b', re.MULTILINE)
+RULING = re.compile(r'^[\s>*\-+`]*(?:\d+[.)]\s*)?[*`]*(T-[0-9a-f]{8})[*`]*\s*(?:[:\-\u2013\u2014]\s*)?[*`]*(KEEP|REPLACE|REVERT)\b', re.MULTILINE)
 GH_QUERY = """
 query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
@@ -164,10 +165,10 @@ def scan(base: str) -> list[str]:
 
 def resolve_base(name: str) -> str:
     """The commit the PR's diff starts from: the merge-base of HEAD and origin/<name> (or <name>)."""
-    for ref in (f'origin/{name}', name):
-        if run(['git', 'rev-parse', '--verify', '--quiet', f'{ref}^{{commit}}']).returncode == 0:
-            return git('merge-base', 'HEAD', ref)
-    die(f'cannot resolve base {name!r}; pass the PR\'s base branch, e.g. --base main')
+    ref = base_ref(name)
+    if ref is None:
+        die(f'cannot resolve base {name!r}; fetch it, and pass the PR\'s base branch, e.g. --base main')
+    return git('merge-base', 'HEAD', ref)
 
 
 def patch_id(rev: str, base_ref: str) -> str | None:
@@ -240,16 +241,24 @@ def required_checks(repo: str, base: str) -> set[str]:
             if rule.get('type') == 'required_status_checks':
                 names.update(c['context'] for c in rule['parameters']['required_status_checks'])
     except RuntimeError as e:
-        if 'HTTP 404' not in str(e):
+        if 'HTTP 404' not in str(e) and 'HTTP 403' not in str(e):
             raise
     try:
         data = json.loads(gh('api', f'repos/{repo}/branches/{base}/protection/required_status_checks').stdout)
         names.update(data.get('contexts') or [])
         names.update(c['context'] for c in data.get('checks') or [])
     except RuntimeError as e:
-        if 'HTTP 404' not in str(e):
+        if 'HTTP 404' not in str(e) and 'HTTP 403' not in str(e):
             raise
     return names
+
+
+def base_ref(name: str) -> str | None:
+    """origin/<name> when fetched, else a local <name>, else None."""
+    for ref in (f'origin/{name}', name):
+        if run(['git', 'rev-parse', '--verify', '--quiet', f'{ref}^{{commit}}']).returncode == 0:
+            return ref
+    return None
 
 
 def repo_and_pr(args: argparse.Namespace) -> tuple[str, int]:
@@ -259,7 +268,7 @@ def repo_and_pr(args: argparse.Namespace) -> tuple[str, int]:
 
 
 # -- the gate ---------------------------------------------------------------------------------
-def evaluate(repo: str, number: int) -> list[Json]:
+def evaluate(repo: str, number: int, *, auto: bool = False) -> list[Json]:
     checks: list[Json] = []
 
     def add(name: str, ok: bool, detail: str) -> None:
@@ -274,17 +283,25 @@ def evaluate(repo: str, number: int) -> list[Json]:
     on_head = [r for r in receipts if r.get('head') == head] if chain_err is None else []
 
     # Proof: the latest run of each command on this head passed, and there is at least one.
+    # A command recorded by mistake can be dropped with a reason; the gate names every drop.
     latest: dict[str, Json] = {}
+    dropped: dict[str, str] = {}
     for r in on_head:
+        key = json.dumps(r.get('command'))
         if r['kind'] == 'proof':
-            latest[json.dumps(r['command'])] = r
+            latest[key] = r
+            dropped.pop(key, None)
+        elif r['kind'] == 'proof_drop':
+            latest.pop(key, None)
+            dropped[key] = r['reason']
     failed = [r for r in latest.values() if r['exit'] != 0]
+    drops = ''.join(f'; dropped `{shlex.join(json.loads(k))}` ({why})' for k, why in dropped.items())
     if not latest:
-        add('proof', False, f'no proof recorded on {head[:12]}; run `gate record proof -- <command>` after the last commit')
+        add('proof', False, f'no proof recorded on {head[:12]}; run `gate record proof -- <command>` after the last commit{drops}')
     elif failed:
-        add('proof', False, '; '.join(f'`{shlex.join(r["command"])}` exit {r["exit"]}' for r in failed))
+        add('proof', False, '; '.join(f'`{shlex.join(r["command"])}` exit {r["exit"]}' for r in failed) + drops)
     else:
-        add('proof', True, f'{len(latest)} command(s) passed on {head[:12]}')
+        add('proof', True, f'{len(latest)} command(s) passed on {head[:12]}{drops}')
 
     # test-integrity: the last receipt on this head, on the PR's base, rules KEEP on every flag the scan finds now.
     pr: Json = {}
@@ -299,9 +316,11 @@ def evaluate(repo: str, number: int) -> list[Json]:
         add('integrity', False, f'no test-integrity receipt on {head[:12]}; scan, judge, then `gate record integrity`')
     else:
         r = integ[-1]
-        base_ref = pr.get('baseRefName')
-        expected_base = git('merge-base', 'HEAD', f'origin/{base_ref}') if base_ref else None
-        if expected_base and r['base'] != expected_base:
+        ref = base_ref(pr['baseRefName']) if pr.get('baseRefName') else None
+        expected_base = git('merge-base', 'HEAD', ref) if ref else None
+        if pr.get('baseRefName') and ref is None:
+            add('integrity', False, f'the PR base {pr["baseRefName"]} is not fetched; run `git fetch origin {pr["baseRefName"]}`')
+        elif expected_base and r['base'] != expected_base:
             add('integrity', False, f'recorded on base {r["base"][:12]}, but the PR base is {expected_base[:12]}; '
                                     f'rescan with --base {expected_base[:12]}')
         else:
@@ -321,9 +340,9 @@ def evaluate(repo: str, number: int) -> list[Json]:
     reviews = [r for r in on_head if r['kind'] == 'review']
     carried = ''
     if not reviews and chain_err is None and pr.get('baseRefName'):
-        base_ref = f'origin/{pr["baseRefName"]}'
-        here = patch_id('HEAD', base_ref)
-        earlier = [r for r in receipts if r['kind'] == 'review' and here and patch_id(r['head'], base_ref) == here]
+        ref = base_ref(pr['baseRefName'])
+        here = patch_id('HEAD', ref) if ref else None
+        earlier = [r for r in receipts if r['kind'] == 'review' and here and patch_id(r['head'], ref) == here]
         if earlier:
             reviews, carried = earlier, f' (same change as reviewed {earlier[-1]["head"][:12]}, rebased)'
     if not reviews:
@@ -364,6 +383,8 @@ def evaluate(repo: str, number: int) -> list[Json]:
         pending = sorted(n for n, b in buckets.items() if b == 'pending')
         absent = sorted(required - set(buckets))
         skipped = sorted(n for n in required & set(buckets) if buckets[n] == 'skipping')
+        if auto:  # auto-merge and merge queues wait for these; GitHub merges only once they pass
+            pending, absent = [], []
         problems = ([f'failing: {", ".join(failing)}'] if failing else []) + \
                    ([f'still running: {", ".join(pending)}'] if pending else []) + \
                    ([f'required but never reported: {", ".join(absent)}'] if absent else []) + \
@@ -377,7 +398,7 @@ def evaluate(repo: str, number: int) -> list[Json]:
         'unresolved: ' + ', '.join(f'{t.get("path")}:{t.get("line")}' for t in open_threads) if open_threads
         else 'no unresolved review threads')
     ms = pr.get('mergeStateStatus')
-    ok_states = {'CLEAN', 'HAS_HOOKS', 'UNSTABLE'}
+    ok_states = {'CLEAN', 'HAS_HOOKS', 'UNSTABLE'} | ({'BLOCKED'} if auto else set())
     add('merge_state', ms in ok_states,
         f'mergeStateStatus {ms}' + ('' if ms in ok_states else {
             'BEHIND': ': rebase onto the base branch, then prove and record again',
@@ -399,6 +420,20 @@ def report(checks: list[Json], as_json: bool) -> int:
     return 0 if ok else 1
 
 
+def cmd_drop(args: argparse.Namespace) -> int:
+    command = args.command[1:] if args.command[:1] == ['--'] else args.command
+    if not args.reason.strip():
+        die('say why the command is dropped (--reason); the gate shows it')
+    head = git('rev-parse', 'HEAD')
+    receipts, err = read_receipts()
+    if err:
+        die(err)
+    if not any(r['kind'] == 'proof' and r['head'] == head and r['command'] == command for r in receipts):
+        die(f'no proof of `{shlex.join(command)}` recorded on {head[:12]}; nothing to drop')
+    append_receipt('proof_drop', {'command': command, 'reason': args.reason.strip()})
+    return 0
+
+
 def cmd_check(args: argparse.Namespace) -> int:
     repo, number = repo_and_pr(args)
     return report(evaluate(repo, number), args.json)
@@ -406,7 +441,7 @@ def cmd_check(args: argparse.Namespace) -> int:
 
 def cmd_merge(args: argparse.Namespace) -> int:
     repo, number = repo_and_pr(args)
-    checks = evaluate(repo, number)
+    checks = evaluate(repo, number, auto=args.auto)
     if report(checks, False) != 0:
         print('gate: not merging', file=sys.stderr)
         return 1
@@ -419,11 +454,19 @@ def cmd_merge(args: argparse.Namespace) -> int:
             die(f'the repo allows {options or "no"} merge methods; pass --method with the one recent PRs used')
         method = options[0]
     head = git('rev-parse', 'HEAD')
-    extra = ['--auto'] if args.auto else []
-    proc = gh('pr', 'merge', str(number), '-R', repo, f'--{method}', *extra, '--match-head-commit', head, ok=(0, 1))
+    auto = args.auto
+    proc = gh('pr', 'merge', str(number), '-R', repo, f'--{method}', *(['--auto'] if auto else []),
+              '--match-head-commit', head, ok=(0, 1))
+    if proc.returncode != 0 and auto and 'clean status' in proc.stderr:
+        # It can merge now, so GitHub refuses auto-merge. Merge directly, but only if the full gate passes.
+        if report(evaluate(repo, number), False) != 0:
+            print('gate: not merging', file=sys.stderr)
+            return 1
+        auto = False
+        proc = gh('pr', 'merge', str(number), '-R', repo, f'--{method}', '--match-head-commit', head, ok=(0, 1))
     if proc.returncode != 0:
         die(f'gh pr merge failed: {proc.stderr.strip()}', 1)
-    print(f'gate: {"queued" if args.auto else "merged"} {repo}#{number} at {head[:12]} ({method})')
+    print(f'gate: {"queued for auto-merge" if auto else "merged"} {repo}#{number} at {head[:12]} ({method})')
     return 0
 
 
@@ -439,11 +482,16 @@ def main(argv: list[str] | None = None) -> int:
     ri.add_argument('--author-model', required=True, help='the model that wrote the change, as the harness names it')
     ri.add_argument('--judge-model', help='the judge\'s model, from another family (needed when the scan finds flags)')
     ri.add_argument('--rulings', help='the judge\'s reply, outside the repo, or - for stdin: lines "T-xxxxxxxx KEEP|REPLACE|REVERT ..."')
-    rr = rsub.add_parser('review', help='record the sol-loop outcome')
-    rr.add_argument('--model', required=True)
-    rr.add_argument('--author-model', required=True)
-    rr.add_argument('--verdict', required=True, choices=['APPROVE', 'CHANGES'])
-    rr.add_argument('--rounds', required=True, type=int)
+    rr = rsub.add_parser('review', help='record the review outcome (sol-loop, or another family\'s reviewer)')
+    rr.add_argument('--model', required=True, help='the reviewer\'s model, from another family than the author')
+    rr.add_argument('--author-model', required=True, help='the model that wrote the change')
+    rr.add_argument('--verdict', required=True, choices=['APPROVE', 'CHANGES'], help='the reviewer\'s final verdict')
+    rr.add_argument('--rounds', required=True, type=int, help='how many review rounds it took')
+    dr = sub.add_parser('drop', help='drop a proof command recorded by mistake; the gate shows each drop and its reason')
+    dsub = dr.add_subparsers(dest='step', required=True)
+    dp = dsub.add_parser('proof')
+    dp.add_argument('--reason', required=True)
+    dp.add_argument('command', nargs=argparse.REMAINDER)
     for name in ('check', 'merge'):
         c = sub.add_parser(name, help='check the gate on the current head' if name == 'check' else 'check, then merge')
         c.add_argument('--repo')
@@ -454,11 +502,12 @@ def main(argv: list[str] | None = None) -> int:
             c.add_argument('--method', choices=['squash', 'merge', 'rebase'],
                            help='needed when the repo allows more than one; use the one recent PRs used')
             c.add_argument('--auto', action='store_true',
-                           help='hand the merge to auto-merge or the merge queue (still pinned to this head)')
+                           help='for repos that use auto-merge or a merge queue: allow checks still running, and let '
+                                'GitHub merge when they pass (still pinned to this head; merges directly if it can now)')
     args = p.parse_args(argv)
     if args.cmd == 'record' and args.step == 'proof' and args.command[:1] == ['--']:
         args.command = args.command[1:]
-    return {'record': cmd_record, 'check': cmd_check, 'merge': cmd_merge}[args.cmd](args)
+    return {'record': cmd_record, 'drop': cmd_drop, 'check': cmd_check, 'merge': cmd_merge}[args.cmd](args)
 
 
 if __name__ == '__main__':

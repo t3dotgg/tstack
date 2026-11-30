@@ -112,6 +112,32 @@ class GateTests(unittest.TestCase):
         code, checks = f.check()
         self.assertEqual(checks['proof'], ('PASS', f'3 command(s) passed on {f.head()[:12]}'), checks)
 
+    def test_dropped_proof_command_is_shown(self) -> None:
+        f = self.world()
+        bad = [sys.executable, '-c', 'raise SystemExit(127)']
+        f.gate('record', 'proof', '--', *bad)
+        self.assertFails(f, 'proof', 'exit 127')
+        proc = f.gate('drop', 'proof', '--reason', 'mistyped the command', '--', *bad)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        code, checks = f.check()
+        self.assertEqual(checks['proof'][0], 'PASS', checks)
+        self.assertIn('dropped', checks['proof'][1])
+        self.assertIn('mistyped the command', checks['proof'][1])
+
+    def test_drop_needs_a_reason_and_a_recorded_command(self) -> None:
+        f = self.world()
+        proc = f.gate('drop', 'proof', '--reason', ' ', '--', sys.executable, '-c', 'pass')
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        proc = f.gate('drop', 'proof', '--reason', 'x', '--', 'never-recorded')
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn('no proof of', proc.stderr)
+
+    def test_dropping_every_proof_leaves_none(self) -> None:
+        f = self.world()
+        proc = f.gate('drop', 'proof', '--reason', 'x', '--', sys.executable, '-m', 'unittest', '-q', 'test_app')
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertFails(f, 'proof', 'no proof')
+
     def test_proof_refused_on_a_dirty_tree(self) -> None:
         f = self.world()
         (f.work / 'app.py').write_text('def add(a, b):\n    return 0\n')
@@ -236,6 +262,27 @@ class GateTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
         self.assertIn('uncommitted', proc.stderr)
 
+    def test_base_branch_not_fetched(self) -> None:
+        f = self.world()
+        git(f.work, 'update-ref', '-d', 'refs/remotes/origin/main')
+        git(f.work, 'branch', '-D', 'main')
+        code, checks = f.check()
+        self.assertEqual(code, 1, checks)
+        self.assertEqual(checks['integrity'][0], 'FAIL', checks)
+        self.assertIn('fetch', checks['integrity'][1])
+
+    def test_rulings_in_other_list_styles(self) -> None:
+        f = self.world()
+        styles = ['1. {i} KEEP R7 fine', '{i} - KEEP R7 fine', '{i} \u2014 KEEP R7 fine', '`{i}` `KEEP` R7 fine']
+        for style in styles:
+            g = f.copy(f.root.parent / (f.root.name + str(styles.index(style))))
+            reply = ''.join(style.format(i=i) + '\n' for i in g.flags())
+            path = g.root / 'reply.txt'
+            path.write_text(reply)
+            proc = g.gate('record', 'integrity', '--base', 'main', '--judge-model', 'gpt-6.2-sol',
+                          '--author-model', 'claude-opus-5-5', '--rulings', str(path))
+            self.assertEqual(proc.returncode, 0, style + proc.stderr)
+
     # -- review -------------------------------------------------------------------
     def test_review_requested_changes(self) -> None:
         f = self.world()
@@ -321,6 +368,15 @@ class GateTests(unittest.TestCase):
         (f.gh_dir / 'checks_error.txt').write_text("no checks reported on the 'feature' branch")
         self.assertFails(f, 'checks', 'required but never reported: test')
 
+    def test_protection_unreadable_for_non_admins(self) -> None:
+        # Classic branch protection answers 403 to non-admins; the rules endpoint still lists required checks.
+        f = self.world()
+        (f.gh_dir / 'protection_status.txt').write_text('403')
+        code, checks = f.check()
+        self.assertEqual(code, 0, checks)
+        f.set_github(checks=[{'name': 'bot', 'bucket': 'pass', 'link': ''}])
+        self.assertFails(f, 'checks', 'required but never reported: test')
+
     def test_required_check_skipped(self) -> None:
         f = self.world()
         f.set_github(checks=[{'name': 'test', 'bucket': 'skipping', 'link': ''}, {'name': 'bot', 'bucket': 'pass', 'link': ''}])
@@ -372,6 +428,31 @@ class GateTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         args = (f.gh_dir / 'merged.txt').read_text().split()
         self.assertIn('--auto', args)
+        self.assertEqual(args[args.index('--match-head-commit') + 1], f.head())
+
+    def test_auto_merge_allows_checks_still_running(self) -> None:
+        f = self.world()
+        f.set_github(pr={'mergeStateStatus': 'BLOCKED'},
+                     checks=[{'name': 'test', 'bucket': 'pending', 'link': ''}])
+        proc = f.gate('merge', '--repo', 'owner/app', '--pr', '7', '--auto')
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        args = (f.gh_dir / 'merged.txt').read_text().split()
+        self.assertIn('--auto', args)
+
+    def test_auto_merge_still_refuses_a_failing_check(self) -> None:
+        f = self.world()
+        f.set_github(checks=[{'name': 'test', 'bucket': 'fail', 'link': ''}])
+        proc = f.gate('merge', '--repo', 'owner/app', '--pr', '7', '--auto')
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertFalse((f.gh_dir / 'merged.txt').exists())
+
+    def test_auto_merge_on_a_clean_pr_merges_directly(self) -> None:
+        f = self.world()
+        (f.gh_dir / 'auto_clean_error').write_text('')
+        proc = f.gate('merge', '--repo', 'owner/app', '--pr', '7', '--auto')
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        args = (f.gh_dir / 'merged.txt').read_text().split()
+        self.assertNotIn('--auto', args)
         self.assertEqual(args[args.index('--match-head-commit') + 1], f.head())
 
     def test_merge_refused_when_a_check_fails(self) -> None:

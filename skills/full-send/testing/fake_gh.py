@@ -32,7 +32,9 @@ elif args[:1] == ['api'] and '/rules/branches/' in args[1]:
     print(json.dumps([{'type': 'required_status_checks',
                        'parameters': {'required_status_checks': [{'context': n} for n in load('required.json', [])]}}]))
 elif args[:1] == ['api'] and '/protection/required_status_checks' in args[1]:
-    print('gh: Not Found (HTTP 404)', file=sys.stderr)
+    # Classic protection: 404 when there is none, 403 when the caller is not an admin.
+    status = (d / 'protection_status.txt').read_text().strip() if (d / 'protection_status.txt').exists() else '404'
+    print(f'gh: {"Not Found" if status == "404" else "Resource not accessible by integration"} (HTTP {status})', file=sys.stderr)
     sys.exit(1)
 elif args[:2] == ['pr', 'checks']:
     if (d / 'checks_error.txt').exists():
@@ -47,6 +49,10 @@ elif args[:2] == ['pr', 'view']:
 elif args[:2] == ['repo', 'view']:
     print(json.dumps(load('repo.json', {'squashMergeAllowed': True, 'mergeCommitAllowed': False, 'rebaseMergeAllowed': False})))
 elif args[:2] == ['pr', 'merge']:
+    if '--auto' in args and (d / 'auto_clean_error').exists():
+        # GitHub refuses auto-merge on a PR that can merge now (no merge queue).
+        print('GraphQL: Pull request Pull request is in clean status (enablePullRequestAutoMerge)', file=sys.stderr)
+        sys.exit(1)
     (d / 'merged.txt').write_text('\n'.join(args) + '\n')
 else:
     print(f'fake gh: unsupported {args}', file=sys.stderr)
