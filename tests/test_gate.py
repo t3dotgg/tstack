@@ -436,6 +436,18 @@ class GateTests(unittest.TestCase):
         f.set_github(pr={'latestReviews': {'nodes': [{'state': 'CHANGES_REQUESTED', 'author': {'login': 'brett'}}]}})
         self.assertFails(f, 'reviews', 'brett')
 
+    def test_fake_graphql_requires_object_selections(self) -> None:
+        # The fake answers like GraphQL: an object field needs its sub-fields named, so a query that selects
+        # `author` without `{ login }` errors instead of quietly returning the whole object.
+        f = self.world()
+        env = f.env()
+        query = 'query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { number author } } }'
+        proc = subprocess.run([sys.executable, str(Path(__file__).resolve().parents[1] / 'skills/full-send/testing/fake_gh.py'),
+                               'api', 'graphql', '-f', f'query={query}', '-f', 'owner=owner', '-f', 'name=app', '-F', 'number=7'],
+                              env=env, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 1, proc.stdout)
+        self.assertIn("Field 'pullRequest.author' must have selections", proc.stderr)
+
     def test_unresolved_thread(self) -> None:
         f = self.world()
         f.set_github(pr={'reviewThreads': {'nodes': [{'isResolved': False, 'path': 'app.py', 'line': 2,
@@ -488,6 +500,10 @@ class GateTests(unittest.TestCase):
         checks = {c['name']: (c['status'], c['detail']) for c in json.loads(proc.stdout)['checks']}
         self.assertEqual(proc.returncode, 1, checks)
         self.assertEqual(checks['checks'], ('FAIL', 'still running (not required, so auto-merge would not wait): bot'))
+        proc = f.gate('merge', '--repo', 'owner/app', '--pr', '7', '--auto')
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn('\nFAIL checks: still running (not required, so auto-merge would not wait): bot\n', '\n' + proc.stdout)
+        self.assertFalse((f.gh_dir / 'merge_attempts.jsonl').exists())
 
     def test_auto_does_not_skip_a_missing_approval(self) -> None:
         f = self.world()
@@ -499,6 +515,11 @@ class GateTests(unittest.TestCase):
         self.assertEqual(checks['merge_state'][0], 'FAIL', checks)
         self.assertIn('approval', checks['merge_state'][1])
         self.assertEqual(checks['checks'], ('PASS', 'required checks still running: test (auto-merge waits for them)'))
+        proc = f.gate('merge', '--repo', 'owner/app', '--pr', '7', '--auto')
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn('\nFAIL merge_state: mergeStateStatus BLOCKED: a required approval is missing '
+                      '(reviewDecision REVIEW_REQUIRED); ask the user\n', '\n' + proc.stdout)
+        self.assertFalse((f.gh_dir / 'merge_attempts.jsonl').exists())
 
     def test_check_auto_matches_merge_auto(self) -> None:
         f = self.world()

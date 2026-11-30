@@ -89,14 +89,17 @@ def selection(query: str) -> dict:
     return block()
 
 
-def pick(value, tree: dict):
-    """Keep only the selected fields of value, recursively; lists are filtered item by item."""
+def pick(value, tree: dict, path: str = 'pullRequest'):
+    """Keep only the selected fields of value, recursively; lists are filtered item by item. Selecting an
+    object field without naming its sub-fields is an error, as in GraphQL."""
     if not tree:
+        if isinstance(value, dict) or (isinstance(value, list) and any(isinstance(v, dict) for v in value)):
+            fail(f"GraphQL: Field '{path}' must have selections (of an object type).")
         return value
     if isinstance(value, list):
-        return [pick(v, tree) for v in value]
+        return [pick(v, tree, path) for v in value]
     if isinstance(value, dict):
-        return {k: pick(value[k], sub) for k, sub in tree.items() if k in value}
+        return {k: pick(value[k], sub, f'{path}.{k}') for k, sub in tree.items() if k in value}
     return value
 
 
