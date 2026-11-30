@@ -221,6 +221,14 @@ class GateTests(unittest.TestCase):
                '--verdict', 'CHANGES', '--rounds', '3')
         self.assertFails(f, 'review', 'CHANGES')
 
+    def test_review_refused_on_a_dirty_tree(self) -> None:
+        f = self.world()
+        (f.work / 'app.py').write_text('def add(a, b):\n    return 0\n')
+        proc = f.gate('record', 'review', '--model', 'gpt-6.2-sol', '--author-model', 'claude-opus-5-5',
+                      '--verdict', 'APPROVE', '--rounds', '1')
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn('uncommitted', proc.stderr)
+
     def test_review_from_the_authors_family(self) -> None:
         f = self.world()
         proc = f.gate('record', 'review', '--model', 'claude-sonnet-5-5', '--author-model', 'claude-opus-5-5',
