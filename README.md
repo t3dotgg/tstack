@@ -22,7 +22,8 @@ not.
 
 Some skills call others. Install the ones they need too:
 
-- `full-send` uses `sol-loop`, `file-pr`, and `babysit-pr`.
+- `full-send` uses `sol-loop`, `file-pr`, and `babysit-pr`, and b-stack's
+  `test-integrity` and `correction-loop`.
 - `full-stop` uses `full-send`.
 - `takeover` uses `modernize`, `file-pr`, `babysit-pr`, and `leaving-pr-comments`.
 - `file-pr`, `babysit-pr`, and `modernize` use `leaving-pr-comments`.
@@ -39,10 +40,18 @@ cp -R tstack/skills/* ~/.codex/skills/    # Codex
 ## Requirements
 
 - An authenticated [GitHub CLI](https://cli.github.com) (`gh`).
-- `python3` for `babysit-pr`'s `pr-wait` script.
+- `python3` for `babysit-pr`'s `pr-wait` script and `full-send`'s merge gate
+  (`skills/full-send/scripts/gate`).
+- For `full-send`: b-stack's `test-integrity` skill installed next to these, or
+  `TSTACK_TEST_INTEGRITY_SCAN` set to its `scan.py`.
 - `council` and `sol-loop` need subagents on other providers' models. T3 Code
   does this with `delegate_task`. Otherwise you need a harness that can run
   those models.
+
+## Tests
+
+`python3 -m unittest discover -s tests` and `python3 skills/full-send/selftest.py`.
+CI runs both.
 
 ## Make them yours
 

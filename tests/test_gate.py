@@ -156,6 +156,64 @@ class GateTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertFails(f, 'integrity', 'base')
 
+    def test_base_branch_resolves_to_the_merge_base_after_main_moves(self) -> None:
+        f = self.world()
+        # main moves ahead on origin; the PR's base is still the merge-base.
+        other = f.root / 'other'
+        git(f.root, 'clone', '-q', str(f.origin), str(other))
+        (other / 'README').write_text('x\n')
+        git(other, 'add', 'README')
+        git(other, '-c', 'user.email=a@b', '-c', 'user.name=a', 'commit', '-qm', 'main moves')
+        git(other, 'push', '-q', 'origin', 'main')
+        git(f.work, 'fetch', '-q')
+        proc = f.gate('record', 'integrity', '--base', 'origin/main', '--judge-model', 'gpt-6.2-sol',
+                      '--author-model', 'claude-opus-5-5', '--rulings', str(f.rulings()))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        code, checks = f.check()
+        self.assertEqual(checks['integrity'][0], 'PASS', checks)
+
+    def test_no_flags_needs_no_judge(self) -> None:
+        f = self.world()
+        # Restore the dropped assertion: the change no longer touches the test, so nothing is flagged.
+        (f.work / 'test_app.py').write_text((f.work / 'test_app.py').read_text().replace(
+            '        self.assertEqual(add(1, 2), 3)\n', '        self.assertEqual(add(1, 2), 3)\n        self.assertEqual(add(2, 2), 4)\n'))
+        git(f.work, 'commit', '-qam', 'keep both assertions')
+        git(f.work, 'push', '-q')
+        f.set_github()
+        self.assertEqual(f.flags(), [])
+        proc = f.gate('record', 'integrity', '--base', 'main', '--author-model', 'claude-opus-5-5')
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        f.gate('record', 'proof', '--', sys.executable, '-c', 'pass')
+        f.gate('record', 'review', '--model', 'gpt-6.2-sol', '--author-model', 'claude-opus-5-5',
+               '--verdict', 'APPROVE', '--rounds', '1')
+        code, checks = f.check()
+        self.assertEqual(checks['integrity'], ('PASS', '0 flag(s), nothing to judge'), checks)
+
+    def test_flags_still_need_a_judge(self) -> None:
+        f = self.world()
+        proc = f.gate('record', 'integrity', '--base', 'main', '--author-model', 'claude-opus-5-5')
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn('--judge-model and --rulings', proc.stderr)
+
+    def test_rulings_read_from_stdin_in_markdown(self) -> None:
+        f = self.world()
+        reply = ''.join(f'- **{i}** KEEP R7 fine\n' for i in f.flags()) + 'VERDICT: PASS\n'
+        proc = subprocess.run([sys.executable, str(Path(__file__).resolve().parents[1] / 'skills/full-send/scripts/gate'),
+                               'record', 'integrity', '--base', 'main', '--judge-model', 'gpt-6.2-sol',
+                               '--author-model', 'claude-opus-5-5', '--rulings', '-'],
+                              cwd=f.work, env=f.env(), input=reply, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        code, checks = f.check()
+        self.assertEqual(checks['integrity'][0], 'PASS', checks)
+
+    def test_integrity_refused_on_a_dirty_tree(self) -> None:
+        f = self.world()
+        (f.work / 'app.py').write_text('def add(a, b):\n    return 0\n')
+        proc = f.gate('record', 'integrity', '--base', 'main', '--judge-model', 'gpt-6.2-sol',
+                      '--author-model', 'claude-opus-5-5', '--rulings', str(f.rulings()))
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn('uncommitted', proc.stderr)
+
     # -- review -------------------------------------------------------------------
     def test_review_requested_changes(self) -> None:
         f = self.world()
@@ -169,6 +227,34 @@ class GateTests(unittest.TestCase):
                       '--verdict', 'APPROVE', '--rounds', '1')
         self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
         self.assertIn('same model family', proc.stderr)
+
+    def test_review_carries_over_a_rebase_but_not_a_new_change(self) -> None:
+        f = self.world()
+        other = f.root / 'other'
+        git(f.root, 'clone', '-q', str(f.origin), str(other))
+        (other / 'README').write_text('x\n')
+        git(other, 'add', 'README')
+        git(other, '-c', 'user.email=a@b', '-c', 'user.name=a', 'commit', '-qm', 'main moves')
+        git(other, 'push', '-q', 'origin', 'main')
+        git(f.work, 'fetch', '-q')
+        git(f.work, 'rebase', '-q', 'origin/main')
+        git(f.work, 'push', '-q', '--force-with-lease')
+        f.set_github()
+        f.gate('record', 'proof', '--', sys.executable, '-m', 'unittest', '-q', 'test_app')
+        f.gate('record', 'integrity', '--base', 'main', '--judge-model', 'gpt-6.2-sol',
+               '--author-model', 'claude-opus-5-5', '--rulings', str(f.rulings()))
+        code, checks = f.check()
+        self.assertEqual(code, 0, checks)
+        self.assertIn('same change', checks['review'][1])
+        # A real change after the review needs a new one.
+        (f.work / 'app.py').write_text('def add(a, b):\n    return a + b + 0\n')
+        git(f.work, 'commit', '-qam', 'fix a bot finding')
+        git(f.work, 'push', '-q')
+        f.set_github()
+        f.gate('record', 'proof', '--', sys.executable, '-c', 'pass')
+        f.gate('record', 'integrity', '--base', 'main', '--judge-model', 'gpt-6.2-sol',
+               '--author-model', 'claude-opus-5-5', '--rulings', str(f.rulings()))
+        self.assertFails(f, 'review', 'no review')
 
     # -- GitHub -------------------------------------------------------------------
     def test_pr_head_is_not_the_local_head(self) -> None:
@@ -227,6 +313,14 @@ class GateTests(unittest.TestCase):
         self.assertIn('--squash', args)
         self.assertEqual(args[args.index('--match-head-commit') + 1], f.head())
         self.assertNotIn('--admin', args)
+
+    def test_merge_auto_passes_through_for_merge_queues(self) -> None:
+        f = self.world()
+        proc = f.gate('merge', '--repo', 'owner/app', '--pr', '7', '--auto')
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        args = (f.gh_dir / 'merged.txt').read_text().split()
+        self.assertIn('--auto', args)
+        self.assertEqual(args[args.index('--match-head-commit') + 1], f.head())
 
     def test_merge_refused_when_a_check_fails(self) -> None:
         f = self.world()

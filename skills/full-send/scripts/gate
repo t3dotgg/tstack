@@ -2,10 +2,17 @@
 """gate: full-send's merge gate as a tool, so a skipped, stale or faked step blocks the merge.
 
   gate record proof -- <command...>
-  gate record integrity --base SHA --judge-model M --author-model M --rulings FILE
+  gate record integrity --base BRANCH --author-model M [--judge-model M --rulings FILE|-]
   gate record review --model M --author-model M --verdict APPROVE|CHANGES --rounds N
   gate check [--pr N] [--repo owner/name] [--json]
-  gate merge [--pr N] [--repo owner/name] [--method squash|merge|rebase]
+  gate merge [--pr N] [--repo owner/name] [--method squash|merge|rebase] [--auto]
+
+--base is the PR's base branch (e.g. main); the gate scans from its merge-base with
+origin/<branch>. Models are named as the harness reports them (claude-opus-5-5,
+gpt-6.2-sol, gemini-4-neon, grok-4.7); families: anthropic (claude, opus, sonnet,
+haiku, fable), openai (gpt, sol, codex, o1/o3/o4), google (gemini, neon), xai (grok).
+The rulings file is the judge's reply: one line per flag, "T-xxxxxxxx KEEP|REPLACE|REVERT
+...", markdown bullets and bold allowed. Keep it outside the repo, or pass - for stdin.
 
 `record` writes a receipt for the step just done, tied to the commit it covers. The
 tool runs the proof command and the test-integrity scan itself, so it records what
@@ -46,7 +53,7 @@ FAMILIES = (
     ('google', ('gemini', 'neon')),
     ('xai', ('grok',)),
 )
-RULING = re.compile(r'^\s*(T-[0-9a-f]{8})\s+(KEEP|REPLACE|REVERT)\b', re.MULTILINE)
+RULING = re.compile(r'^[\s>*\-+`]*(T-[0-9a-f]{8})[*`]*\s*:?\s*\**(KEEP|REPLACE|REVERT)\b', re.MULTILINE)
 GH_QUERY = """
 query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
@@ -143,21 +150,46 @@ def append_receipt(kind: str, data: Json) -> None:
 
 
 def scan(base: str) -> list[str]:
-    script = os.environ.get('TSTACK_TEST_INTEGRITY_SCAN', str(Path.home() / '.claude/skills/test-integrity/scan.py'))
-    if not Path(script).is_file():
-        die(f'test-integrity scan not found at {script}; install the test-integrity skill or set TSTACK_TEST_INTEGRITY_SCAN')
+    candidates = [os.environ['TSTACK_TEST_INTEGRITY_SCAN']] if os.environ.get('TSTACK_TEST_INTEGRITY_SCAN') else [
+        str(Path.home() / d / 'skills/test-integrity/scan.py') for d in ('.claude', '.codex', '.agents')]
+    script = next((c for c in candidates if Path(c).is_file()), None)
+    if script is None:
+        die(f'test-integrity scan not found (looked in {", ".join(candidates)}); install the test-integrity skill '
+            'or set TSTACK_TEST_INTEGRITY_SCAN to its scan.py')
     proc = run([sys.executable, script, '--base', base, '--json'])
     if proc.returncode not in (0, 1):
         die(f'test-integrity scan failed: {proc.stderr.strip() or proc.stdout.strip()}')
     return [f['id'] for f in json.loads(proc.stdout)['flags']]
 
 
+def resolve_base(name: str) -> str:
+    """The commit the PR's diff starts from: the merge-base of HEAD and origin/<name> (or <name>)."""
+    for ref in (f'origin/{name}', name):
+        if run(['git', 'rev-parse', '--verify', '--quiet', f'{ref}^{{commit}}']).returncode == 0:
+            return git('merge-base', 'HEAD', ref)
+    die(f'cannot resolve base {name!r}; pass the PR\'s base branch, e.g. --base main')
+
+
+def patch_id(rev: str, base_ref: str) -> str | None:
+    """A fingerprint of the change rev makes on top of base_ref, unchanged by a rebase that applies cleanly."""
+    base = run(['git', 'merge-base', rev, base_ref]).stdout.strip()
+    if not base:
+        return None
+    diff = run(['git', 'diff', base, rev]).stdout
+    proc = subprocess.run(['git', 'patch-id', '--stable'], input=diff, capture_output=True, text=True)
+    return proc.stdout.split()[0] if proc.stdout.strip() else None
+
+
+def require_clean(what: str) -> None:
+    if git('status', '--porcelain'):
+        die(f'the working tree has uncommitted changes; commit first, so the {what} covers the head')
+
+
 def cmd_record(args: argparse.Namespace) -> int:
     if args.step == 'proof':
         if not args.command:
             die('usage: gate record proof -- <command...>')
-        if git('status', '--porcelain'):
-            die('the working tree has uncommitted changes; commit first, so the proof covers the head')
+        require_clean('proof')
         proc = subprocess.run(args.command, capture_output=True)
         sys.stdout.buffer.write(proc.stdout)
         sys.stderr.buffer.write(proc.stderr)
@@ -165,17 +197,27 @@ def cmd_record(args: argparse.Namespace) -> int:
                                  'output_sha': hashlib.sha256(proc.stdout + proc.stderr).hexdigest()})
         return proc.returncode
     if args.step == 'integrity':
-        different_families(args.judge_model, args.author_model, 'judge')
-        text = Path(args.rulings).read_text()
-        rulings = {m.group(1): m.group(2) for m in RULING.finditer(text)}
-        flags = scan(args.base)
-        missing = [f for f in flags if f not in rulings]
-        if missing:
-            die(f'flags with no ruling in {args.rulings}: {", ".join(missing)}; the judge must answer every flag')
-        append_receipt('integrity', {'base': git('rev-parse', args.base), 'flags': flags, 'rulings': rulings,
+        require_clean('scan')
+        family(args.author_model)
+        base = resolve_base(args.base)
+        flags = scan(base)
+        rulings: dict[str, str] = {}
+        if flags:
+            if not (args.judge_model and args.rulings):
+                die(f'the scan found {len(flags)} flag(s): {", ".join(flags)}. Have a judge from another model family '
+                    'rule on them, then pass --judge-model and --rulings')
+            different_families(args.judge_model, args.author_model, 'judge')
+            text = sys.stdin.read() if args.rulings == '-' else Path(args.rulings).read_text()
+            rulings = {m.group(1): m.group(2) for m in RULING.finditer(text)}
+            missing = [f for f in flags if f not in rulings]
+            if missing:
+                die(f'flags with no ruling in {args.rulings}: {", ".join(missing)}; the judge must answer every flag '
+                    '(one line each: "T-xxxxxxxx KEEP|REPLACE|REVERT ...")')
+        append_receipt('integrity', {'base': base, 'flags': flags, 'rulings': rulings,
                                      'judge_model': args.judge_model, 'author_model': args.author_model})
         return 0
     if args.step == 'review':
+        require_clean('review')
         different_families(args.model, args.author_model, 'reviewer')
         append_receipt('review', {'model': args.model, 'author_model': args.author_model,
                                   'verdict': args.verdict, 'rounds': args.rounds})
@@ -270,16 +312,26 @@ def evaluate(repo: str, number: int) -> list[Json]:
                 add('integrity', False, f'flags with no ruling: {", ".join(unruled)}; judge them and record again')
             elif not_keep:
                 add('integrity', False, f'not applied: {", ".join(not_keep)}; apply the ruling, rescan, judge, record again')
+            elif not now:
+                add('integrity', True, '0 flag(s), nothing to judge')
             else:
                 add('integrity', True, f'{len(now)} flag(s), all KEEP, judged by {r["judge_model"]}')
 
+    # A review carries over a rebase that leaves the change itself identical (same patch-id), but not a new change.
     reviews = [r for r in on_head if r['kind'] == 'review']
+    carried = ''
+    if not reviews and chain_err is None and pr.get('baseRefName'):
+        base_ref = f'origin/{pr["baseRefName"]}'
+        here = patch_id('HEAD', base_ref)
+        earlier = [r for r in receipts if r['kind'] == 'review' and here and patch_id(r['head'], base_ref) == here]
+        if earlier:
+            reviews, carried = earlier, f' (same change as reviewed {earlier[-1]["head"][:12]}, rebased)'
     if not reviews:
-        add('review', False, f'no review receipt on {head[:12]}; run sol-loop, then `gate record review`')
+        add('review', False, f'no review receipt for the change at {head[:12]}; review it (sol-loop), then `gate record review`')
     elif reviews[-1]['verdict'] != 'APPROVE':
         add('review', False, f'last review verdict on {head[:12]} is {reviews[-1]["verdict"]}')
     else:
-        add('review', True, f'approved by {reviews[-1]["model"]} in {reviews[-1]["rounds"]} round(s)')
+        add('review', True, f'approved by {reviews[-1]["model"]} in {reviews[-1]["rounds"]} round(s){carried}')
 
     if not pr:
         return checks
@@ -357,25 +409,26 @@ def cmd_merge(args: argparse.Namespace) -> int:
             die(f'the repo allows {options or "no"} merge methods; pass --method with the one recent PRs used')
         method = options[0]
     head = git('rev-parse', 'HEAD')
-    proc = gh('pr', 'merge', str(number), '-R', repo, f'--{method}', '--match-head-commit', head, ok=(0, 1))
+    extra = ['--auto'] if args.auto else []
+    proc = gh('pr', 'merge', str(number), '-R', repo, f'--{method}', *extra, '--match-head-commit', head, ok=(0, 1))
     if proc.returncode != 0:
         die(f'gh pr merge failed: {proc.stderr.strip()}', 1)
-    print(f'gate: merged {repo}#{number} at {head[:12]} ({method})')
+    print(f'gate: {"queued" if args.auto else "merged"} {repo}#{number} at {head[:12]} ({method})')
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(prog='gate', description=__doc__.split('\n\n')[0])
+    p = argparse.ArgumentParser(prog='gate', description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest='cmd', required=True)
     rec = sub.add_parser('record', help='record a receipt for a step just done on the current head')
     rsub = rec.add_subparsers(dest='step', required=True)
     rp = rsub.add_parser('proof', help='run a proof command and record its result')
     rp.add_argument('command', nargs=argparse.REMAINDER)
     ri = rsub.add_parser('integrity', help='rescan and record the test-integrity judge\'s rulings')
-    ri.add_argument('--base', required=True)
-    ri.add_argument('--judge-model', required=True)
-    ri.add_argument('--author-model', required=True)
-    ri.add_argument('--rulings', required=True, help='the judge\'s reply: lines "T-xxxxxxxx KEEP|REPLACE|REVERT ..."')
+    ri.add_argument('--base', required=True, help='the PR\'s base branch, e.g. main')
+    ri.add_argument('--author-model', required=True, help='the model that wrote the change, as the harness names it')
+    ri.add_argument('--judge-model', help='the judge\'s model, from another family (needed when the scan finds flags)')
+    ri.add_argument('--rulings', help='the judge\'s reply, outside the repo, or - for stdin: lines "T-xxxxxxxx KEEP|REPLACE|REVERT ..."')
     rr = rsub.add_parser('review', help='record the sol-loop outcome')
     rr.add_argument('--model', required=True)
     rr.add_argument('--author-model', required=True)
@@ -388,7 +441,10 @@ def main(argv: list[str] | None = None) -> int:
         if name == 'check':
             c.add_argument('--json', action='store_true')
         else:
-            c.add_argument('--method', choices=['squash', 'merge', 'rebase'])
+            c.add_argument('--method', choices=['squash', 'merge', 'rebase'],
+                           help='needed when the repo allows more than one; use the one recent PRs used')
+            c.add_argument('--auto', action='store_true',
+                           help='hand the merge to auto-merge or the merge queue (still pinned to this head)')
     args = p.parse_args(argv)
     if args.cmd == 'record' and args.step == 'proof' and args.command[:1] == ['--']:
         args.command = args.command[1:]

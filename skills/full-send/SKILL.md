@@ -44,6 +44,11 @@ one appears.
 
 ## Steps
 
+`gate` below is `scripts/gate` in this skill's folder; call it by its absolute
+path from the repo. It records a receipt for each step, tied to the commit it
+covers, and refuses the merge when one is missing, stale, or edited. Any new
+commit, including a rebase, needs new proof and test-integrity receipts.
+
 1. **Finish the change.** Complete the goal from the user's request with the
    smallest real fix: one that fixes the cause, not one that only makes a
    check pass. Hardcoded or copied outputs, special cases for a test's input,
@@ -58,25 +63,36 @@ one appears.
    returned: `gate record proof -- <command>`.
 3. **Check the tests did not get weaker.** Use the `test-integrity` skill on
    the change: its scan, then a judge from another model family. Apply every
-   REPLACE and REVERT before review. Save the judge's reply and record it:
-   `gate record integrity --base <base> --judge-model <judge> --author-model <you> --rulings <reply file>`.
+   REPLACE and REVERT before review. Record the result:
+   `gate record integrity --base <PR base branch> --author-model <you> --judge-model <judge> --rulings <reply>`.
+   The reply is the judge's text, saved outside the repo or piped in with
+   `--rulings -`. When the scan finds nothing, leave out `--judge-model` and
+   `--rulings`. Name models as your harness reports them (`gate --help` lists
+   the families).
 4. **Get feedback.** Use the `sol-loop` skill to verify changes. Put the
    `test-integrity` rulings in its brief's Checks line, so Sol doesn't ask to
-   remove a test the judge required. Record the outcome:
-   `gate record review --model <Sol model> --author-model <you> --verdict APPROVE --rounds <n>`.
-   After `sol-loop`, run the `test-integrity` scan again and judge any new flags.
+   remove a test the judge required. The reviewer must be from another model
+   family than you; if you are a GPT model, use a `council` member from
+   another family instead of Sol. Record the outcome:
+   `gate record review --model <reviewer> --author-model <you> --verdict APPROVE --rounds <n>`.
+   After review, run the `test-integrity` scan again, judge any new flags, and
+   record integrity again.
 5. **File the PR** with the `file-pr` skill. Load it with your harness's skill
    tool and follow it as written: its layout, diagrams, and evidence rules.
    Never write the title or description from memory. If a PR already exists
    for the branch, use `file-pr` to rewrite its title and description. Rebase
-   onto the latest default branch first. Put how you proved the change in the
-   description's Validation section.
+   onto the latest default branch first, then record proof and integrity
+   again on the rebased commit (the review carries over a rebase that leaves
+   the change the same). Put how you proved the change in the description's
+   Validation section.
 6. **Babysit the PR** with the `babysit-pr` skill. Fix real findings and CI
    failures. Get proof for each fix before you push it. When a push changes
    the behavior, the review guide, or the proof, run `file-pr` again to update
-   the description. After every fix, run the `test-integrity` scan again and
-   judge any new flags before you push.
+   the description. Every fix is a new commit: record proof, integrity and a
+   review of the fix again before you push.
 7. **Merge** with `gate merge`. It merges only when the merge gate passes.
+   Pass `--method` when the repo allows more than one, and `--auto` when it
+   uses auto-merge or a merge queue.
 8. **Turn repeated mistakes into rules.** For each rule candidate, use the
    `correction-loop` skill as its "Called from another skill" section says.
    A rule candidate is a kind of mistake (not one instance) that `sol-loop`,
@@ -115,10 +131,8 @@ Ask the user.
 
 ## Merge gate
 
-`gate` is `scripts/gate` in this skill's folder (use its absolute path). Every
-receipt is tied to the commit it covers, so a new commit needs new proof,
-rulings and review. `gate check` lists what is missing; `gate merge` checks,
-then merges pinned to that commit. Never merge another way.
+`gate check` lists what is missing; `gate merge` checks, then merges pinned
+to that commit. Never merge another way.
 
 On the latest commit, the gate checks that:
 
@@ -130,7 +144,11 @@ On the latest commit, the gate checks that:
 - the PR's head is this commit, it is open and not a draft;
 - every check finished, none failed, and every required check reported;
 - no review requests changes and no review thread is unresolved;
-- the branch is not behind its base and has no conflicts.
+- the branch is not behind its base, has no conflicts, and branch protection
+  does not block it (`BLOCKED` usually means a required approval is missing).
+
+A bot review that requests changes counts too: fix the finding, or dismiss
+the review on GitHub with a written reason. Resolve each thread you handled.
 
 Two things stay yours to judge: that your proof covers every change in the
 diff, and that each review finding you dismissed has a written reason.
@@ -138,8 +156,8 @@ diff, and that each review finding you dismissed has a written reason.
 Merge with the method the repo uses. Check the allowed methods and recent merged
 PRs. If the repo uses a merge queue or auto-merge, stay until GitHub reports the
 PR as merged. Merge through branch protection as configured. Never use `--admin`
-or other bypasses. You can ignore automated reviews that request "needs human
-review" if you have high confidence in your changes.
+or other bypasses. An automated comment asking for "needs human review" is not
+a blocker when you have high confidence; a review that requests changes is.
 
 ## Asking the user
 
