@@ -12,13 +12,17 @@ Files in $FAKE_GH_DIR:
   checks.json       rows like `gh pr checks --json name,bucket,link`
   required.json     list of required check names for the base branch
   repo.json         {"squashMergeAllowed": bool, "mergeCommitAllowed": bool, "rebaseMergeAllowed": bool}
-  merged.txt        written by `gh pr merge` with its arguments, one per line
+  merged.txt        written by a `gh pr merge` that succeeds, with its arguments, one per line
+  merge_attempts.jsonl  every `gh pr merge` call, successful or not, one JSON argument list per line
   checks_error.txt  when present, `gh pr checks` fails with this message, as gh does
   protection_status.txt  HTTP status for classic branch protection (404 none, 403 not an admin)
   auto_clean_error  when present, `gh pr merge --auto` fails as GitHub does on a PR that can merge now
 """
+from __future__ import annotations
+
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -67,7 +71,10 @@ if args[:2] == ['api', 'graphql']:
     vals = dict(a.split('=', 1) for a in args if '=' in a and not a.startswith('query='))
     if (vals.get('owner'), vals.get('name'), vals.get('number')) != tuple(REPO.split('/')) + (number,):
         fail(f'GraphQL: Could not resolve to a PullRequest ({vals}).')
-    print(json.dumps({'data': {'viewer': {'login': 'agent'}, 'repository': {'pullRequest': pr}}}))
+    # GraphQL returns only the fields the query selects: a field the gate forgot to ask for is absent.
+    query = next(a[len('query='):] for a in args if a.startswith('query='))
+    selected = {k: v for k, v in pr.items() if re.search(rf'\b{re.escape(k)}\b', query)}
+    print(json.dumps({'data': {'viewer': {'login': 'agent'}, 'repository': {'pullRequest': selected}}}))
 elif args[:1] == ['api'] and args[1] == f'repos/{REPO}/rules/branches/{pr.get("baseRefName", "main")}':
     print(json.dumps([{'type': 'required_status_checks',
                        'parameters': {'required_status_checks': [{'context': n} for n in load('required.json', [])]}}]))
@@ -99,6 +106,8 @@ elif args[:2] == ['repo', 'view']:
     names = fields(set(info))
     print(json.dumps({k: info[k] for k in names}))
 elif args[:2] == ['pr', 'merge']:
+    with (d / 'merge_attempts.jsonl').open('a') as log:
+        log.write(json.dumps(args) + '\n')
     check_target(args[2] if len(args) > 2 else None)
     if '--admin' in args:
         fail('fake gh: --admin is never allowed')

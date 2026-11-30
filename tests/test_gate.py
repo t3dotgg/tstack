@@ -486,7 +486,12 @@ class GateTests(unittest.TestCase):
         f.set_github(checks=[{'name': 'test', 'bucket': 'pass', 'link': ''}, {'name': 'bot', 'bucket': 'pending', 'link': ''}])
         proc = f.gate('merge', '--repo', 'owner/app', '--pr', '7', '--auto')
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
-        self.assertIn('still running: bot', proc.stdout)
+        # Exactly one auto-merge attempt, pinned to the head, refused as clean; then the full gate refuses
+        # the direct merge, which is never attempted.
+        attempts = [json.loads(l) for l in (f.gh_dir / 'merge_attempts.jsonl').read_text().splitlines()]
+        self.assertEqual(attempts, [['pr', 'merge', '7', '-R', 'owner/app', '--squash', '--auto',
+                                     '--match-head-commit', f.head()]])
+        self.assertIn('FAIL checks: still running: bot', proc.stdout)
         self.assertFalse((f.gh_dir / 'merged.txt').exists())
 
     def test_merge_refused_when_a_check_fails(self) -> None:
