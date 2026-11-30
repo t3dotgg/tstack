@@ -28,7 +28,8 @@ cannot prevent automatic merging, report the blocker before proceeding.
 
 ## Stop at the gate
 
-Use full-send's merge gate as the readiness check. Replace its merge and
+Use full-send's merge gate as the readiness check: `gate check` from
+full-send's `scripts/gate`. Never run `gate merge`. Replace its merge and
 final report steps with a handoff. Proof and review must cover the final diff;
 recheck behavior changes and meaningful conflict fixes before handoff.
 

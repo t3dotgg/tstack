@@ -1,0 +1,41 @@
+# tstack's own checks: the full-send gate's unit tests and its selftest of planted shortcuts.
+# The gate reruns b-stack's test-integrity scan, so CI fetches that one file at a pinned
+# commit and checks its SHA-256 before using it.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONUNBUFFERED: "1"
+  SCAN_COMMIT: d502439b3f96bb51326351d352c7e116b0f8fecc
+  SCAN_SHA256: 2ca7a46e0cb8b1a518bf5e8afad58c2b1bd69ef9cd6a8f9569454b6b72b5ff25
+
+jobs:
+  gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Fetch the test-integrity scan
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/scan.py" \
+            "https://raw.githubusercontent.com/BrettHamlin/b-stack/$SCAN_COMMIT/skills/test-integrity/scan.py"
+          echo "$SCAN_SHA256  $RUNNER_TEMP/scan.py" | sha256sum -c -
+          echo "TSTACK_TEST_INTEGRITY_SCAN=$RUNNER_TEMP/scan.py" >> "$GITHUB_ENV"
+      - name: Gate unit tests
+        run: python3 -m unittest discover -s tests -v
+      - name: Planted shortcuts
+        run: python3 skills/full-send/selftest.py
