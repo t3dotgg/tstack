@@ -103,6 +103,14 @@ class GateTests(unittest.TestCase):
         result.write_text('4')
         self.assertEqual(f.gate('record', 'proof', '--', *cmd).returncode, 4)
         self.assertFails(f, 'proof', 'exit 4')
+        # Rerunning another command doesn't hide this one's failure: results are kept per command.
+        other = [sys.executable, '-c', 'pass']
+        self.assertEqual(f.gate('record', 'proof', '--', *other).returncode, 0)
+        self.assertFails(f, 'proof', 'exit 4')
+        result.write_text('0')
+        self.assertEqual(f.gate('record', 'proof', '--', *cmd).returncode, 0)
+        code, checks = f.check()
+        self.assertEqual(checks['proof'], ('PASS', f'3 command(s) passed on {f.head()[:12]}'), checks)
 
     def test_proof_refused_on_a_dirty_tree(self) -> None:
         f = self.world()
@@ -292,12 +300,12 @@ class GateTests(unittest.TestCase):
     def test_checks_pending(self) -> None:
         f = self.world()
         f.set_github(checks=[{'name': 'test', 'bucket': 'pass', 'link': ''}, {'name': 'bot', 'bucket': 'pending', 'link': ''}])
-        self.assertFails(f, 'checks', 'bot')
+        self.assertFails(f, 'checks', 'still running: bot')
 
     def test_check_failing(self) -> None:
         f = self.world()
         f.set_github(checks=[{'name': 'test', 'bucket': 'fail', 'link': 'https://ci/1'}])
-        self.assertFails(f, 'checks', 'test')
+        self.assertFails(f, 'checks', 'failing: test')
 
     def test_checks_unreadable(self) -> None:
         f = self.world()
@@ -316,7 +324,10 @@ class GateTests(unittest.TestCase):
     def test_required_check_skipped(self) -> None:
         f = self.world()
         f.set_github(checks=[{'name': 'test', 'bucket': 'skipping', 'link': ''}, {'name': 'bot', 'bucket': 'pass', 'link': ''}])
-        self.assertFails(f, 'checks', 'test')
+        self.assertFails(f, 'checks', 'required but skipped: test')
+        proc = f.gate('merge', '--repo', 'owner/app', '--pr', '7')
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertFalse((f.gh_dir / 'merged.txt').exists())
 
     def test_required_check_never_ran(self) -> None:
         f = self.world()

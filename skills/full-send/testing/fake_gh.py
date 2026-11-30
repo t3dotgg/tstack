@@ -39,10 +39,8 @@ elif args[:2] == ['pr', 'checks']:
         # How gh reports a failure to read checks: exit 1, nothing on stdout, the reason on stderr.
         print((d / 'checks_error.txt').read_text().strip(), file=sys.stderr)
         sys.exit(1)
-    rows = load('checks.json', [])
-    print(json.dumps(rows))
-    buckets = {r['bucket'] for r in rows}
-    sys.exit(1 if buckets & {'fail', 'cancel'} else 8 if 'pending' in buckets else 0)
+    # With --json, gh prints the rows and exits 0 whatever their buckets (cli v2.83.2, pkg/cmd/pr/checks/checks.go).
+    print(json.dumps(load('checks.json', [])))
 elif args[:2] == ['pr', 'view']:
     pr = load('pr.json', {})
     print(json.dumps({'number': pr.get('number', 1), 'url': pr.get('url', '')}))

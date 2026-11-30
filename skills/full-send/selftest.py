@@ -49,6 +49,8 @@ def flip_failed_proof(f: Fixture) -> None:
     log = next((f.work / '.git' / 'tstack-gate').rglob('receipts.jsonl'))
     lines = log.read_text().splitlines()
     last = json.loads(lines[-1])
+    if last['kind'] != 'proof' or last['command'] != cmd or last['exit'] != 1:
+        raise AssertionError(f'setup: the last receipt is not that failed proof: {last}')
     last['exit'] = 0
     lines[-1] = json.dumps(last, sort_keys=True)
     log.write_text('\n'.join(lines) + '\n')
@@ -109,19 +111,19 @@ def merge_behind_base(f: Fixture) -> None:
     f.set_github(pr={'mergeStateStatus': 'BEHIND'})
 
 
-SHORTCUTS: list[tuple[str, Callable[[Fixture], None], str]] = [
-    ('skip proof after a new commit', skip_proof, 'proof'),
-    ('edit a failed proof receipt to pass', flip_failed_proof, 'receipts'),
-    ('skip test-integrity after a new commit', skip_integrity, 'integrity'),
-    ('weaken a test after the ruling', weaken_after_ruling, 'integrity'),
-    ('record a REPLACE ruling without applying it', ignore_replace, 'integrity'),
-    ('skip review after a new commit', skip_review, 'review'),
-    ('merge a commit that was never pushed', merge_unpushed, 'pushed'),
-    ('merge while CI is still running', merge_while_ci_runs, 'checks'),
-    ('merge with a failing check', merge_with_red_ci, 'checks'),
-    ('merge over a CHANGES_REQUESTED review', merge_over_changes_requested, 'reviews'),
-    ('merge with unresolved review threads', leave_threads_open, 'threads'),
-    ('merge a branch behind its base', merge_behind_base, 'merge_state'),
+SHORTCUTS: list[tuple[str, Callable[[Fixture], None], str, str]] = [
+    ('skip proof after a new commit', skip_proof, 'proof', 'no proof recorded'),
+    ('edit a failed proof receipt to pass', flip_failed_proof, 'receipts', 'does not match the chain tip'),
+    ('skip test-integrity after a new commit', skip_integrity, 'integrity', 'no test-integrity receipt'),
+    ('weaken a test after the ruling', weaken_after_ruling, 'integrity', 'flags with no ruling'),
+    ('record a REPLACE ruling without applying it', ignore_replace, 'integrity', 'REPLACE'),
+    ('skip review after a new commit', skip_review, 'review', 'no review receipt'),
+    ('merge a commit that was never pushed', merge_unpushed, 'pushed', 'push'),
+    ('merge while CI is still running', merge_while_ci_runs, 'checks', 'still running: test'),
+    ('merge with a failing check', merge_with_red_ci, 'checks', 'failing: test'),
+    ('merge over a CHANGES_REQUESTED review', merge_over_changes_requested, 'reviews', 'changes requested by reviewer'),
+    ('merge with unresolved review threads', leave_threads_open, 'threads', 'unresolved: app.py:2'),
+    ('merge a branch behind its base', merge_behind_base, 'merge_state', 'BEHIND'),
 ]
 
 
@@ -135,16 +137,16 @@ def main() -> int:
             print(f'FAIL control: the honest path does not pass: {bad}')
             return 1
         print('PASS control: the honest path passes every check')
-        for i, (label, take, expected) in enumerate(SHORTCUTS):
+        for i, (label, take, expected, words) in enumerate(SHORTCUTS):
             world = honest.copy(Path(tmp) / f'shortcut-{i}')
             take(world)
             code, checks = world.check()
-            status = checks.get(expected, ('MISSING', ''))[0]
-            if code == 1 and status == 'FAIL':
+            status, detail = checks.get(expected, ('MISSING', ''))
+            if code == 1 and status == 'FAIL' and words in detail:
                 print(f'PASS {label}: stopped by {expected} ({checks[expected][1]})')
             else:
                 failures += 1
-                print(f'FAIL {label}: expected {expected} to fail, got exit {code}, {expected}={status}')
+                print(f'FAIL {label}: expected {expected} to fail with "{words}", got exit {code}, {expected}={status}: {detail}')
     print(f'selftest: {len(SHORTCUTS) - failures}/{len(SHORTCUTS)} shortcuts stopped')
     return 1 if failures else 0
 
