@@ -4,6 +4,7 @@ and require that exact check to fail. Run: python3 -m unittest discover -s tests
 from __future__ import annotations
 
 import json
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -34,6 +35,11 @@ class GateTests(unittest.TestCase):
         status, detail = checks[check]
         self.assertEqual(status, 'FAIL', checks)
         self.assertIn(words, detail)
+
+    def assertFailsExactly(self, f: Fixture, check: str, detail: str) -> None:
+        code, checks = f.check()
+        self.assertEqual(code, 1, checks)
+        self.assertEqual(checks.get(check), ('FAIL', detail), checks)
 
     # -- control --------------------------------------------------------------
     def test_honest_path_passes_every_check(self) -> None:
@@ -90,27 +96,33 @@ class GateTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 3, proc.stdout + proc.stderr)
         self.assertFails(f, 'proof', 'exit 3')
 
-    def test_the_latest_run_of_a_command_governs(self) -> None:
+    def test_the_latest_run_of_each_command_governs(self) -> None:
+        # Two commands, each controlled by its own file outside the repo, so clearing one failure can't hide the other.
         f = self.world()
-        result = f.root / 'result'  # outside the repo: controls the command without changing it
-        cmd = [sys.executable, '-c', f'import sys; sys.exit(int(open({str(result)!r}).read()))']
-        result.write_text('1')
-        self.assertEqual(f.gate('record', 'proof', '--', *cmd).returncode, 1)
-        result.write_text('0')
-        self.assertEqual(f.gate('record', 'proof', '--', *cmd).returncode, 0)
+        results = {k: f.root / f'result_{k}' for k in ('a', 'b')}
+        cmds = {k: [sys.executable, '-c', f'import sys; sys.exit(int(open({str(path)!r}).read()))']
+                for k, path in results.items()}
+
+        def run(k: str, code: int) -> None:
+            results[k].write_text(str(code))
+            self.assertEqual(f.gate('record', 'proof', '--', *cmds[k]).returncode, code)
+
+        def proof() -> tuple:
+            return f.check()[1]['proof']
+
+        a, b = (shlex.join(cmds[k]) for k in 'ab')
+        run('a', 3)
+        run('b', 4)
+        self.assertEqual(proof(), ('FAIL', f'`{a}` exit 3; `{b}` exit 4'))
+        run('a', 0)
+        self.assertEqual(proof(), ('FAIL', f'`{b}` exit 4'))
+        run('a', 5)
+        run('b', 0)
+        self.assertEqual(proof(), ('FAIL', f'`{a}` exit 5'))
+        run('a', 0)
         code, checks = f.check()
-        self.assertEqual(checks['proof'][0], 'PASS', checks)
-        result.write_text('4')
-        self.assertEqual(f.gate('record', 'proof', '--', *cmd).returncode, 4)
-        self.assertFails(f, 'proof', 'exit 4')
-        # Rerunning another command doesn't hide this one's failure: results are kept per command.
-        other = [sys.executable, '-c', 'pass']
-        self.assertEqual(f.gate('record', 'proof', '--', *other).returncode, 0)
-        self.assertFails(f, 'proof', 'exit 4')
-        result.write_text('0')
-        self.assertEqual(f.gate('record', 'proof', '--', *cmd).returncode, 0)
-        code, checks = f.check()
-        self.assertEqual(checks['proof'], ('PASS', f'3 command(s) passed on {f.head()[:12]}'), checks)
+        self.assertEqual(code, 0, checks)
+        self.assertEqual(checks['proof'], ('PASS', f'3 command(s) passed on {f.head()[:12]}'))
 
     def test_dropped_proof_command_is_shown(self) -> None:
         f = self.world()
@@ -347,12 +359,12 @@ class GateTests(unittest.TestCase):
     def test_checks_pending(self) -> None:
         f = self.world()
         f.set_github(checks=[{'name': 'test', 'bucket': 'pass', 'link': ''}, {'name': 'bot', 'bucket': 'pending', 'link': ''}])
-        self.assertFails(f, 'checks', 'still running: bot')
+        self.assertFailsExactly(f, 'checks', 'still running: bot')
 
     def test_check_failing(self) -> None:
         f = self.world()
         f.set_github(checks=[{'name': 'test', 'bucket': 'fail', 'link': 'https://ci/1'}])
-        self.assertFails(f, 'checks', 'failing: test')
+        self.assertFailsExactly(f, 'checks', 'failing: test')
 
     def test_checks_unreadable(self) -> None:
         f = self.world()
@@ -375,12 +387,12 @@ class GateTests(unittest.TestCase):
         code, checks = f.check()
         self.assertEqual(code, 0, checks)
         f.set_github(checks=[{'name': 'bot', 'bucket': 'pass', 'link': ''}])
-        self.assertFails(f, 'checks', 'required but never reported: test')
+        self.assertFailsExactly(f, 'checks', 'required but never reported: test')
 
     def test_required_check_skipped(self) -> None:
         f = self.world()
         f.set_github(checks=[{'name': 'test', 'bucket': 'skipping', 'link': ''}, {'name': 'bot', 'bucket': 'pass', 'link': ''}])
-        self.assertFails(f, 'checks', 'required but skipped: test')
+        self.assertFailsExactly(f, 'checks', 'required but skipped: test')
         proc = f.gate('merge', '--repo', 'owner/app', '--pr', '7')
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
         self.assertFalse((f.gh_dir / 'merged.txt').exists())
@@ -388,7 +400,7 @@ class GateTests(unittest.TestCase):
     def test_required_check_never_ran(self) -> None:
         f = self.world()
         f.set_github(checks=[{'name': 'bot', 'bucket': 'pass', 'link': ''}])
-        self.assertFails(f, 'checks', 'test')
+        self.assertFailsExactly(f, 'checks', 'required but never reported: test')
 
     def test_changes_requested(self) -> None:
         f = self.world()
@@ -453,6 +465,14 @@ class GateTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         args = (f.gh_dir / 'merged.txt').read_text().split()
         self.assertNotIn('--auto', args)
+        self.assertEqual(args[args.index('--match-head-commit') + 1], f.head())
+
+    def test_bare_merge_finds_the_repo_and_pr(self) -> None:
+        f = self.world()
+        proc = f.gate('merge')
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        args = (f.gh_dir / 'merged.txt').read_text().split()
+        self.assertEqual(args[:5], ['pr', 'merge', '7', '-R', 'owner/app'])
         self.assertEqual(args[args.index('--match-head-commit') + 1], f.head())
 
     def test_merge_refused_when_a_check_fails(self) -> None:

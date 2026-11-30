@@ -60,10 +60,15 @@ commit, including a rebase, needs new proof and test-integrity receipts.
    it with that skill, so the repo starts from a b-stack starter.
 2. **Prove it.** Get proof for every change you made. See "Proof". Commit,
    then run each proof command through the gate, which records what it
-   returned: `gate record proof -- <command>`.
+   returned: `gate record proof -- <command>`. The latest run of every
+   command you record must pass on the final commit. If you recorded one by
+   mistake (a typo, a command that doesn't apply), drop it with
+   `gate drop proof --reason <why> -- <command>`; the gate lists each drop and
+   its reason, so give the reason in the report too.
 3. **Check the tests did not get weaker.** Use the `test-integrity` skill on
    the change: its scan, then a judge from another model family. Apply every
-   REPLACE and REVERT before review. Record the result:
+   REPLACE and REVERT before review: commit them, record proof again, rescan,
+   and have the judge rule on any new flags. Then record the result:
    `gate record integrity --base <PR base branch> --author-model <you> --judge-model <judge> --rulings <reply>`.
    The reply is the judge's text, saved outside the repo or piped in with
    `--rulings -`. When the scan finds nothing, leave out `--judge-model` and
@@ -72,8 +77,9 @@ commit, including a rebase, needs new proof and test-integrity receipts.
 4. **Get feedback.** Use the `sol-loop` skill to verify changes. Put the
    `test-integrity` rulings in its brief's Checks line, so Sol doesn't ask to
    remove a test the judge required. The reviewer must be from another model
-   family than you; if you are a GPT model, use a `council` member from
-   another family instead of Sol. Record the outcome:
+   family than you; if you are a GPT model, run `sol-loop`'s protocol with a
+   reviewer from another family (for example one of your `council` members)
+   instead of Sol. Record the outcome:
    `gate record review --model <reviewer> --author-model <you> --verdict APPROVE --rounds <n>`.
    After review, run the `test-integrity` scan again, judge any new flags, and
    record integrity again.
@@ -81,7 +87,8 @@ commit, including a rebase, needs new proof and test-integrity receipts.
    tool and follow it as written: its layout, diagrams, and evidence rules.
    Never write the title or description from memory. If a PR already exists
    for the branch, use `file-pr` to rewrite its title and description. Rebase
-   onto the latest default branch first, then record proof and integrity
+   onto the latest PR base branch first (the default branch, or the parent
+   branch for a stacked PR), then record proof and integrity
    again on the rebased commit (the review carries over a rebase that leaves
    the change the same). Put how you proved the change in the description's
    Validation section.
@@ -142,7 +149,9 @@ On the latest commit, the gate checks that:
   and the judge is from another model family than you;
 - `sol-loop` approved, with a reviewer from another model family;
 - the PR's head is this commit, it is open and not a draft;
-- every check finished, none failed, and every required check reported;
+- every check finished, none failed or was cancelled, and every required
+  check reported and was not skipped (with `--auto`, checks may still be
+  running);
 - no review requests changes and no review thread is unresolved;
 - the branch is not behind its base, has no conflicts, and branch protection
   does not block it (`BLOCKED` usually means a required approval is missing).

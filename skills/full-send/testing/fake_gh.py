@@ -3,20 +3,26 @@
 
 GitHub can't be part of a test, so this serves fixture JSON from the folder in
 $FAKE_GH_DIR. The gate's own logic, git and the test-integrity scan stay real.
+It is strict: a call for another PR or repo, an unknown --json field, or an
+unsupported command fails the way gh does, so a gate that asks the wrong question
+fails its tests instead of getting the right answer anyway.
 
 Files in $FAKE_GH_DIR:
-  pr.json        the GraphQL pullRequest node (without the data/repository wrapper)
-  checks.json    rows like `gh pr checks --json name,bucket,link`
-  required.json  list of required check names for the base branch
-  repo.json      {"squashMergeAllowed": bool, "mergeCommitAllowed": bool, "rebaseMergeAllowed": bool}
-  merged.txt     written by `gh pr merge` with its arguments, one per line
+  pr.json           the GraphQL pullRequest node (number, url, headRefOid, ...)
+  checks.json       rows like `gh pr checks --json name,bucket,link`
+  required.json     list of required check names for the base branch
+  repo.json         {"squashMergeAllowed": bool, "mergeCommitAllowed": bool, "rebaseMergeAllowed": bool}
+  merged.txt        written by `gh pr merge` with its arguments, one per line
   checks_error.txt  when present, `gh pr checks` fails with this message, as gh does
+  protection_status.txt  HTTP status for classic branch protection (404 none, 403 not an admin)
+  auto_clean_error  when present, `gh pr merge --auto` fails as GitHub does on a PR that can merge now
 """
 import json
 import os
 import sys
 from pathlib import Path
 
+REPO = 'owner/app'
 d = Path(os.environ['FAKE_GH_DIR'])
 args = sys.argv[1:]
 
@@ -26,34 +32,79 @@ def load(name, default):
     return json.loads(p.read_text()) if p.exists() else default
 
 
+def fail(message: str, code: int = 1) -> None:
+    print(message, file=sys.stderr)
+    sys.exit(code)
+
+
+def opt(flag: str) -> str | None:
+    return args[args.index(flag) + 1] if flag in args and args.index(flag) + 1 < len(args) else None
+
+
+def fields(allowed: set[str]) -> list[str]:
+    raw = opt('--json')
+    if raw is None:
+        fail('fake gh: --json is required here (the gate reads JSON)')
+    names = raw.split(',')
+    unknown = [n for n in names if n not in allowed]
+    if unknown:
+        fail(f'Unknown JSON field: {unknown[0]!r}')
+    return names
+
+
+pr = load('pr.json', {})
+number = str(pr.get('number', 7))
+
+
+def check_target(positional: str | None) -> None:
+    if positional != number:
+        fail(f'GraphQL: Could not resolve to a PullRequest with the number of {positional}.')
+    if opt('-R') not in (None, REPO):
+        fail(f'GraphQL: Could not resolve to a Repository with the name {opt("-R")!r}.')
+
+
 if args[:2] == ['api', 'graphql']:
-    print(json.dumps({'data': {'viewer': {'login': 'agent'}, 'repository': {'pullRequest': load('pr.json', {})}}}))
-elif args[:1] == ['api'] and '/rules/branches/' in args[1]:
+    vals = dict(a.split('=', 1) for a in args if '=' in a and not a.startswith('query='))
+    if (vals.get('owner'), vals.get('name'), vals.get('number')) != tuple(REPO.split('/')) + (number,):
+        fail(f'GraphQL: Could not resolve to a PullRequest ({vals}).')
+    print(json.dumps({'data': {'viewer': {'login': 'agent'}, 'repository': {'pullRequest': pr}}}))
+elif args[:1] == ['api'] and args[1] == f'repos/{REPO}/rules/branches/{pr.get("baseRefName", "main")}':
     print(json.dumps([{'type': 'required_status_checks',
                        'parameters': {'required_status_checks': [{'context': n} for n in load('required.json', [])]}}]))
-elif args[:1] == ['api'] and '/protection/required_status_checks' in args[1]:
+elif args[:1] == ['api'] and args[1] == f'repos/{REPO}/branches/{pr.get("baseRefName", "main")}/protection/required_status_checks':
     # Classic protection: 404 when there is none, 403 when the caller is not an admin.
     status = (d / 'protection_status.txt').read_text().strip() if (d / 'protection_status.txt').exists() else '404'
-    print(f'gh: {"Not Found" if status == "404" else "Resource not accessible by integration"} (HTTP {status})', file=sys.stderr)
-    sys.exit(1)
+    fail(f'gh: {"Not Found" if status == "404" else "Resource not accessible by integration"} (HTTP {status})')
 elif args[:2] == ['pr', 'checks']:
+    check_target(args[2] if len(args) > 2 else None)
+    names = fields({'name', 'bucket', 'link', 'state', 'description', 'workflow', 'event', 'startedAt', 'completedAt'})
     if (d / 'checks_error.txt').exists():
         # How gh reports a failure to read checks: exit 1, nothing on stdout, the reason on stderr.
-        print((d / 'checks_error.txt').read_text().strip(), file=sys.stderr)
-        sys.exit(1)
+        fail((d / 'checks_error.txt').read_text().strip())
     # With --json, gh prints the rows and exits 0 whatever their buckets (cli v2.83.2, pkg/cmd/pr/checks/checks.go).
-    print(json.dumps(load('checks.json', [])))
+    print(json.dumps([{k: row.get(k, '') for k in names} for row in load('checks.json', [])]))
 elif args[:2] == ['pr', 'view']:
-    pr = load('pr.json', {})
-    print(json.dumps({'number': pr.get('number', 1), 'url': pr.get('url', '')}))
+    # `gh pr view` with no number means the current branch's PR.
+    positional = args[2] if len(args) > 2 and not args[2].startswith('-') else None
+    if positional is not None:
+        check_target(positional)
+    names = fields({'number', 'url', 'headRefName', 'baseRefName', 'state'})
+    print(json.dumps({k: pr.get(k) for k in names}))
 elif args[:2] == ['repo', 'view']:
-    print(json.dumps(load('repo.json', {'squashMergeAllowed': True, 'mergeCommitAllowed': False, 'rebaseMergeAllowed': False})))
+    positional = args[2] if len(args) > 2 and not args[2].startswith('-') else None
+    if positional not in (None, REPO):
+        fail(f'GraphQL: Could not resolve to a Repository with the name {positional!r}.')
+    info = {'nameWithOwner': REPO, **load('repo.json', {'squashMergeAllowed': True, 'mergeCommitAllowed': False,
+                                                         'rebaseMergeAllowed': False})}
+    names = fields(set(info))
+    print(json.dumps({k: info[k] for k in names}))
 elif args[:2] == ['pr', 'merge']:
+    check_target(args[2] if len(args) > 2 else None)
+    if '--admin' in args:
+        fail('fake gh: --admin is never allowed')
     if '--auto' in args and (d / 'auto_clean_error').exists():
         # GitHub refuses auto-merge on a PR that can merge now (no merge queue).
-        print('GraphQL: Pull request Pull request is in clean status (enablePullRequestAutoMerge)', file=sys.stderr)
-        sys.exit(1)
+        fail('GraphQL: Pull request Pull request is in clean status (enablePullRequestAutoMerge)')
     (d / 'merged.txt').write_text('\n'.join(args) + '\n')
 else:
-    print(f'fake gh: unsupported {args}', file=sys.stderr)
-    sys.exit(2)
+    fail(f'fake gh: unsupported {args}', 2)

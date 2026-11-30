@@ -22,8 +22,9 @@ not.
 
 Some skills call others. Install the ones they need too:
 
-- `full-send` uses `sol-loop`, `file-pr`, and `babysit-pr`, and b-stack's
-  `test-integrity` and `correction-loop`.
+- `full-send` uses `sol-loop` (or `council` when the author is a GPT model),
+  `file-pr`, and `babysit-pr`, and b-stack's `test-integrity` and
+  `correction-loop`.
 - `full-stop` uses `full-send`.
 - `takeover` uses `modernize`, `file-pr`, `babysit-pr`, and `leaving-pr-comments`.
 - `file-pr`, `babysit-pr`, and `modernize` use `leaving-pr-comments`.
