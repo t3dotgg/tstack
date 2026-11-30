@@ -89,6 +89,19 @@ def selection(query: str) -> dict:
     return block()
 
 
+# Fields of the GitHub schema the gate reads that are objects or lists of objects. Selecting one without its
+# sub-fields is a GraphQL error whatever the data holds (null, empty list, or populated).
+OBJECT_FIELDS = {'repository', 'pullRequest', 'author', 'latestReviews', 'reviewThreads', 'nodes', 'comments',
+                 'baseRef', 'target', 'viewer'}
+
+
+def check_selections(tree: dict, path: str) -> None:
+    for name, sub in tree.items():
+        if name in OBJECT_FIELDS and not sub:
+            fail(f"GraphQL: Field '{path}.{name}' must have selections (of an object type).")
+        check_selections(sub, f'{path}.{name}')
+
+
 def pick(value, tree: dict, path: str = 'pullRequest'):
     """Keep only the selected fields of value, recursively; lists are filtered item by item. Selecting an
     object field without naming its sub-fields is an error, as in GraphQL."""
@@ -121,6 +134,7 @@ if args[:2] == ['api', 'graphql']:
     # GraphQL returns only the fields the query selects, at every level: a field the gate forgot is absent.
     query = next(a[len('query='):] for a in args if a.startswith('query='))
     tree = selection(query)
+    check_selections(tree, 'query')
     node = tree.get('repository', {}).get('pullRequest')
     if node is None:
         fail('fake gh: the query does not select repository.pullRequest')

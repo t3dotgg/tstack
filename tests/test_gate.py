@@ -437,16 +437,25 @@ class GateTests(unittest.TestCase):
         self.assertFails(f, 'reviews', 'brett')
 
     def test_fake_graphql_requires_object_selections(self) -> None:
-        # The fake answers like GraphQL: an object field needs its sub-fields named, so a query that selects
-        # `author` without `{ login }` errors instead of quietly returning the whole object.
-        f = self.world()
-        env = f.env()
-        query = 'query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { number author } } }'
-        proc = subprocess.run([sys.executable, str(Path(__file__).resolve().parents[1] / 'skills/full-send/testing/fake_gh.py'),
-                               'api', 'graphql', '-f', f'query={query}', '-f', 'owner=owner', '-f', 'name=app', '-F', 'number=7'],
-                              env=env, capture_output=True, text=True)
-        self.assertEqual(proc.returncode, 1, proc.stdout)
-        self.assertIn("Field 'pullRequest.author' must have selections", proc.stderr)
+        # The fake answers like GraphQL: an object field needs its sub-fields named, whatever the data holds,
+        # so a query that selects `author` or `nodes` bare errors instead of quietly returning something.
+        fake = Path(__file__).resolve().parents[1] / 'skills/full-send/testing/fake_gh.py'
+        cases = [
+            ('populated author', {'pr': {'author': {'login': 'agent'}}}, 'pullRequest { number author }',
+             'query.repository.pullRequest.author'),
+            ('null author', {'pr': {'author': None}}, 'pullRequest { number author }',
+             'query.repository.pullRequest.author'),
+            ('empty review list', {'pr': {'latestReviews': {'nodes': []}}}, 'pullRequest { latestReviews(last: 100) { nodes } }',
+             'query.repository.pullRequest.latestReviews.nodes'),
+        ]
+        for label, github, selection, path in cases:
+            f = self.honest.copy(Path(self.tmp.name) / f'graphql-{label.replace(" ", "-")}')
+            f.set_github(**github)
+            query = 'query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { %s } }' % selection
+            proc = subprocess.run([sys.executable, str(fake), 'api', 'graphql', '-f', f'query={query}', '-f', 'owner=owner',
+                                   '-f', 'name=app', '-F', 'number=7'], env=f.env(), capture_output=True, text=True)
+            self.assertEqual((proc.returncode, proc.stdout, proc.stderr),
+                             (1, '', f"GraphQL: Field '{path}' must have selections (of an object type).\n"), label)
 
     def test_unresolved_thread(self) -> None:
         f = self.world()
@@ -502,7 +511,8 @@ class GateTests(unittest.TestCase):
         self.assertEqual(checks['checks'], ('FAIL', 'still running (not required, so auto-merge would not wait): bot'))
         proc = f.gate('merge', '--repo', 'owner/app', '--pr', '7', '--auto')
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
-        self.assertIn('\nFAIL checks: still running (not required, so auto-merge would not wait): bot\n', '\n' + proc.stdout)
+        self.assertEqual([l for l in proc.stdout.splitlines() if l.startswith('FAIL ')],
+                         ['FAIL checks: still running (not required, so auto-merge would not wait): bot'])
         self.assertFalse((f.gh_dir / 'merge_attempts.jsonl').exists())
 
     def test_auto_does_not_skip_a_missing_approval(self) -> None:
@@ -517,8 +527,9 @@ class GateTests(unittest.TestCase):
         self.assertEqual(checks['checks'], ('PASS', 'required checks still running: test (auto-merge waits for them)'))
         proc = f.gate('merge', '--repo', 'owner/app', '--pr', '7', '--auto')
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
-        self.assertIn('\nFAIL merge_state: mergeStateStatus BLOCKED: a required approval is missing '
-                      '(reviewDecision REVIEW_REQUIRED); ask the user\n', '\n' + proc.stdout)
+        self.assertEqual([l for l in proc.stdout.splitlines() if l.startswith('FAIL ')],
+                         ['FAIL merge_state: mergeStateStatus BLOCKED: a required approval is missing '
+                          '(reviewDecision REVIEW_REQUIRED); ask the user'])
         self.assertFalse((f.gh_dir / 'merge_attempts.jsonl').exists())
 
     def test_check_auto_matches_merge_auto(self) -> None:
