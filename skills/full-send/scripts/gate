@@ -1,0 +1,399 @@
+#!/usr/bin/env python3
+"""gate: full-send's merge gate as a tool, so a skipped, stale or faked step blocks the merge.
+
+  gate record proof -- <command...>
+  gate record integrity --base SHA --judge-model M --author-model M --rulings FILE
+  gate record review --model M --author-model M --verdict APPROVE|CHANGES --rounds N
+  gate check [--pr N] [--repo owner/name] [--json]
+  gate merge [--pr N] [--repo owner/name] [--method squash|merge|rebase]
+
+`record` writes a receipt for the step just done, tied to the commit it covers. The
+tool runs the proof command and the test-integrity scan itself, so it records what
+happened, not what the agent says happened. Receipts are hash-chained in
+.git/tstack-gate/<branch>/receipts.jsonl, with the last one's hash in receipts.tip;
+editing one breaks the chain.
+
+`check` judges the current head without trusting anything it can recompute: it reruns
+the scan, and reads the PR's checks, reviews, threads and merge state from GitHub.
+`merge` runs `check` and merges only when every check passes, pinned to that head with
+--match-head-commit, and never with --admin.
+
+Exit codes: 0 pass (or recorded), 1 a check failed (or the recorded proof failed: the
+command's own exit code), 2 bad input or a refused receipt.
+
+Environment: TSTACK_GH (the gh command, default `gh`), TSTACK_TEST_INTEGRITY_SCAN
+(default ~/.claude/skills/test-integrity/scan.py).
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, NoReturn
+
+Json = dict[str, Any]
+
+FAMILIES = (
+    ('anthropic', ('claude', 'opus', 'sonnet', 'haiku', 'fable')),
+    ('openai', ('gpt', 'sol', 'codex', 'o1', 'o3', 'o4')),
+    ('google', ('gemini', 'neon')),
+    ('xai', ('grok',)),
+)
+RULING = re.compile(r'^\s*(T-[0-9a-f]{8})\s+(KEEP|REPLACE|REVERT)\b', re.MULTILINE)
+GH_QUERY = """
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      number url state isDraft headRefOid headRefName baseRefName mergeStateStatus mergeable
+      author { login }
+      latestReviews(last: 100) { nodes { state author { login } } }
+      reviewThreads(last: 100) { nodes { isResolved path line comments(first: 1) { nodes { url } } } }
+    }
+  }
+}
+"""
+
+
+def die(message: str, code: int = 2) -> NoReturn:
+    print(f'gate: {message}', file=sys.stderr)
+    sys.exit(code)
+
+
+def run(args: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(args, cwd=cwd, capture_output=True, text=True)
+
+
+def git(*args: str) -> str:
+    proc = run(['git', *args])
+    if proc.returncode != 0:
+        die(f'git {" ".join(args)}: {proc.stderr.strip()}')
+    return proc.stdout.strip()
+
+
+def family(model: str) -> str:
+    m = model.lower()
+    for name, words in FAMILIES:
+        if any(re.search(rf'(^|[^a-z]){w}', m) for w in words):
+            return name
+    die(f'unknown model family for {model!r}; name the model as the harness reports it (e.g. claude-opus-5-5, gpt-6.2-sol)')
+
+
+def different_families(other: str, author: str, role: str) -> None:
+    if family(other) == family(author):
+        die(f'{role} {other!r} is from the same model family as the author {author!r} ({family(author)}); '
+            'use a model from another family so it does not share the author\'s blind spots')
+
+
+# -- receipts ------------------------------------------------------------------------------
+def receipts_path() -> Path:
+    common = Path(git('rev-parse', '--path-format=absolute', '--git-common-dir'))
+    branch = git('rev-parse', '--abbrev-ref', 'HEAD')
+    if branch == 'HEAD':
+        die('detached HEAD; check out the PR branch')
+    return common / 'tstack-gate' / branch.replace('/', '__') / 'receipts.jsonl'
+
+
+def line_sha(line: str) -> str:
+    return hashlib.sha256(line.encode()).hexdigest()
+
+
+def read_receipts() -> tuple[list[Json], str | None]:
+    """All receipts, and an error if the hash chain is broken (a receipt was edited or removed)."""
+    path = receipts_path()
+    if not path.exists():
+        return [], None
+    receipts, prev = [], None
+    for n, line in enumerate(path.read_text().splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            r = json.loads(line)
+        except ValueError:
+            return receipts, f'receipt {n} is not JSON (edited by hand)'
+        if r.get('prev') != prev:
+            return receipts, f'receipt {n} does not follow receipt {n - 1}: the log was edited by hand or a receipt removed'
+        prev = line_sha(json.dumps(r, sort_keys=True))
+        receipts.append(r)
+    # The last receipt has no successor to vouch for it, so the tip file holds its hash.
+    tip = path.with_suffix('.tip')
+    if prev is not None and (not tip.exists() or tip.read_text().strip() != prev):
+        return receipts, 'the last receipt does not match the chain tip: it was edited by hand'
+    return receipts, None
+
+
+def append_receipt(kind: str, data: Json) -> None:
+    receipts, err = read_receipts()
+    if err:
+        die(f'{err}. Delete {receipts_path()} and record every step again on the current head.')
+    prev = line_sha(json.dumps(receipts[-1], sort_keys=True)) if receipts else None
+    r = {'kind': kind, 'head': git('rev-parse', 'HEAD'), 'at': datetime.now(timezone.utc).isoformat(), 'prev': prev, **data}
+    path = receipts_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(r, sort_keys=True)
+    with path.open('a') as f:
+        f.write(line + '\n')
+    path.with_suffix('.tip').write_text(line_sha(line) + '\n')
+
+
+def scan(base: str) -> list[str]:
+    script = os.environ.get('TSTACK_TEST_INTEGRITY_SCAN', str(Path.home() / '.claude/skills/test-integrity/scan.py'))
+    if not Path(script).is_file():
+        die(f'test-integrity scan not found at {script}; install the test-integrity skill or set TSTACK_TEST_INTEGRITY_SCAN')
+    proc = run([sys.executable, script, '--base', base, '--json'])
+    if proc.returncode not in (0, 1):
+        die(f'test-integrity scan failed: {proc.stderr.strip() or proc.stdout.strip()}')
+    return [f['id'] for f in json.loads(proc.stdout)['flags']]
+
+
+def cmd_record(args: argparse.Namespace) -> int:
+    if args.step == 'proof':
+        if not args.command:
+            die('usage: gate record proof -- <command...>')
+        if git('status', '--porcelain'):
+            die('the working tree has uncommitted changes; commit first, so the proof covers the head')
+        proc = subprocess.run(args.command, capture_output=True)
+        sys.stdout.buffer.write(proc.stdout)
+        sys.stderr.buffer.write(proc.stderr)
+        append_receipt('proof', {'command': args.command, 'exit': proc.returncode,
+                                 'output_sha': hashlib.sha256(proc.stdout + proc.stderr).hexdigest()})
+        return proc.returncode
+    if args.step == 'integrity':
+        different_families(args.judge_model, args.author_model, 'judge')
+        text = Path(args.rulings).read_text()
+        rulings = {m.group(1): m.group(2) for m in RULING.finditer(text)}
+        flags = scan(args.base)
+        missing = [f for f in flags if f not in rulings]
+        if missing:
+            die(f'flags with no ruling in {args.rulings}: {", ".join(missing)}; the judge must answer every flag')
+        append_receipt('integrity', {'base': git('rev-parse', args.base), 'flags': flags, 'rulings': rulings,
+                                     'judge_model': args.judge_model, 'author_model': args.author_model})
+        return 0
+    if args.step == 'review':
+        different_families(args.model, args.author_model, 'reviewer')
+        append_receipt('review', {'model': args.model, 'author_model': args.author_model,
+                                  'verdict': args.verdict, 'rounds': args.rounds})
+        return 0
+    die(f'unknown step {args.step}')
+
+
+# -- GitHub ----------------------------------------------------------------------------------
+def gh(*args: str, ok: tuple[int, ...] = (0,)) -> subprocess.CompletedProcess[str]:
+    proc = run([*shlex.split(os.environ.get('TSTACK_GH', 'gh')), *args])
+    if proc.returncode not in ok:
+        raise RuntimeError(proc.stderr.strip() or f'gh exited {proc.returncode}')
+    return proc
+
+
+def required_checks(repo: str, base: str) -> set[str]:
+    names: set[str] = set()
+    try:
+        for rule in json.loads(gh('api', f'repos/{repo}/rules/branches/{base}').stdout):
+            if rule.get('type') == 'required_status_checks':
+                names.update(c['context'] for c in rule['parameters']['required_status_checks'])
+    except RuntimeError as e:
+        if 'HTTP 404' not in str(e):
+            raise
+    try:
+        data = json.loads(gh('api', f'repos/{repo}/branches/{base}/protection/required_status_checks').stdout)
+        names.update(data.get('contexts') or [])
+        names.update(c['context'] for c in data.get('checks') or [])
+    except RuntimeError as e:
+        if 'HTTP 404' not in str(e):
+            raise
+    return names
+
+
+def repo_and_pr(args: argparse.Namespace) -> tuple[str, int]:
+    repo = args.repo or json.loads(gh('repo', 'view', '--json', 'nameWithOwner').stdout)['nameWithOwner']
+    pr = args.pr or json.loads(gh('pr', 'view', '--json', 'number').stdout)['number']
+    return repo, int(pr)
+
+
+# -- the gate ---------------------------------------------------------------------------------
+def evaluate(repo: str, number: int) -> list[Json]:
+    checks: list[Json] = []
+
+    def add(name: str, ok: bool, detail: str) -> None:
+        checks.append({'name': name, 'status': 'PASS' if ok else 'FAIL', 'detail': detail})
+
+    head = git('rev-parse', 'HEAD')
+    dirty = git('status', '--porcelain')
+    add('worktree', not dirty, 'no uncommitted changes' if not dirty else
+        'uncommitted changes, which the merge would not include: ' + ', '.join(l[3:] for l in dirty.splitlines()[:5]))
+    receipts, chain_err = read_receipts()
+    add('receipts', chain_err is None, chain_err or f'{len(receipts)} receipts, chain intact')
+    on_head = [r for r in receipts if r.get('head') == head] if chain_err is None else []
+
+    # Proof: the latest run of each command on this head passed, and there is at least one.
+    latest: dict[str, Json] = {}
+    for r in on_head:
+        if r['kind'] == 'proof':
+            latest[json.dumps(r['command'])] = r
+    failed = [r for r in latest.values() if r['exit'] != 0]
+    if not latest:
+        add('proof', False, f'no proof recorded on {head[:12]}; run `gate record proof -- <command>` after the last commit')
+    elif failed:
+        add('proof', False, '; '.join(f'`{shlex.join(r["command"])}` exit {r["exit"]}' for r in failed))
+    else:
+        add('proof', True, f'{len(latest)} command(s) passed on {head[:12]}')
+
+    # test-integrity: the last receipt on this head, on the PR's base, rules KEEP on every flag the scan finds now.
+    pr: Json = {}
+    try:
+        data = json.loads(gh('api', 'graphql', '-f', f'query={GH_QUERY}', '-f', f'owner={repo.split("/")[0]}',
+                             '-f', f'name={repo.split("/")[1]}', '-F', f'number={number}').stdout)
+        pr = data['data']['repository']['pullRequest'] or {}
+    except (RuntimeError, ValueError, KeyError) as e:
+        add('github', False, f'cannot read {repo}#{number}: {e}')
+    integ = [r for r in on_head if r['kind'] == 'integrity']
+    if not integ:
+        add('integrity', False, f'no test-integrity receipt on {head[:12]}; scan, judge, then `gate record integrity`')
+    else:
+        r = integ[-1]
+        base_ref = pr.get('baseRefName')
+        expected_base = git('merge-base', 'HEAD', f'origin/{base_ref}') if base_ref else None
+        if expected_base and r['base'] != expected_base:
+            add('integrity', False, f'recorded on base {r["base"][:12]}, but the PR base is {expected_base[:12]}; '
+                                    f'rescan with --base {expected_base[:12]}')
+        else:
+            now = scan(r['base'])
+            unruled = [f for f in now if f not in r['rulings']]
+            not_keep = [f'{f} {r["rulings"][f]}' for f in now if f in r['rulings'] and r['rulings'][f] != 'KEEP']
+            if unruled:
+                add('integrity', False, f'flags with no ruling: {", ".join(unruled)}; judge them and record again')
+            elif not_keep:
+                add('integrity', False, f'not applied: {", ".join(not_keep)}; apply the ruling, rescan, judge, record again')
+            else:
+                add('integrity', True, f'{len(now)} flag(s), all KEEP, judged by {r["judge_model"]}')
+
+    reviews = [r for r in on_head if r['kind'] == 'review']
+    if not reviews:
+        add('review', False, f'no review receipt on {head[:12]}; run sol-loop, then `gate record review`')
+    elif reviews[-1]['verdict'] != 'APPROVE':
+        add('review', False, f'last review verdict on {head[:12]} is {reviews[-1]["verdict"]}')
+    else:
+        add('review', True, f'approved by {reviews[-1]["model"]} in {reviews[-1]["rounds"]} round(s)')
+
+    if not pr:
+        return checks
+    add('pushed', pr.get('headRefOid') == head,
+        f'PR head {str(pr.get("headRefOid"))[:12]} is the local head' if pr.get('headRefOid') == head
+        else f'PR head is {str(pr.get("headRefOid"))[:12]}, local head is {head[:12]}; push, or pull what is on GitHub')
+    state_bad = [w for w, bad in (('closed or merged', pr.get('state') != 'OPEN'), ('draft', pr.get('isDraft'))) if bad]
+    add('pr_state', not state_bad, 'open, not a draft' if not state_bad else f'PR is {" and ".join(state_bad)}')
+
+    try:
+        rows = json.loads(gh('pr', 'checks', str(number), '-R', repo, '--json', 'name,bucket,link', ok=(0, 1, 8)).stdout or '[]')
+        required = required_checks(repo, pr.get('baseRefName', ''))
+    except (RuntimeError, ValueError) as e:
+        add('checks', False, f'cannot read checks: {e}')
+    else:
+        buckets: dict[str, str] = {}
+        rank = {'fail': 4, 'cancel': 3, 'pending': 2, 'pass': 1, 'skipping': 0}
+        for row in rows:
+            if rank.get(row['bucket'], 2) >= rank.get(buckets.get(row['name'], 'skipping'), 0):
+                buckets[row['name']] = row['bucket']
+        failing = sorted(n for n, b in buckets.items() if b in ('fail', 'cancel'))
+        pending = sorted(n for n, b in buckets.items() if b == 'pending')
+        absent = sorted(required - set(buckets))
+        problems = ([f'failing: {", ".join(failing)}'] if failing else []) + \
+                   ([f'still running: {", ".join(pending)}'] if pending else []) + \
+                   ([f'required but never reported: {", ".join(absent)}'] if absent else [])
+        add('checks', not problems, '; '.join(problems) or f'{len(buckets)} check(s) finished, none failing')
+
+    changes = sorted(r['author']['login'] for r in pr.get('latestReviews', {}).get('nodes', []) if r.get('state') == 'CHANGES_REQUESTED')
+    add('reviews', not changes, f'changes requested by {", ".join(changes)}' if changes else 'no review requests changes')
+    open_threads = [t for t in pr.get('reviewThreads', {}).get('nodes', []) if not t.get('isResolved')]
+    add('threads', not open_threads,
+        'unresolved: ' + ', '.join(f'{t.get("path")}:{t.get("line")}' for t in open_threads) if open_threads
+        else 'no unresolved review threads')
+    ms = pr.get('mergeStateStatus')
+    ok_states = {'CLEAN', 'HAS_HOOKS', 'UNSTABLE'}
+    add('merge_state', ms in ok_states,
+        f'mergeStateStatus {ms}' + ('' if ms in ok_states else {
+            'BEHIND': ': rebase onto the base branch, then prove and record again',
+            'DIRTY': ': resolve the conflicts with the base branch',
+            'BLOCKED': ': branch protection blocks it (a required approval or check)',
+            'DRAFT': ': mark the PR ready',
+        }.get(ms, ': GitHub has not computed it yet, or it cannot merge; check again')))
+    return checks
+
+
+def report(checks: list[Json], as_json: bool) -> int:
+    ok = all(c['status'] == 'PASS' for c in checks)
+    if as_json:
+        print(json.dumps({'ok': ok, 'checks': checks}, indent=2))
+    else:
+        for c in checks:
+            print(f'{c["status"]} {c["name"]}: {c["detail"]}')
+        print(f'GATE {"PASS" if ok else "FAIL"}')
+    return 0 if ok else 1
+
+
+def cmd_check(args: argparse.Namespace) -> int:
+    repo, number = repo_and_pr(args)
+    return report(evaluate(repo, number), args.json)
+
+
+def cmd_merge(args: argparse.Namespace) -> int:
+    repo, number = repo_and_pr(args)
+    checks = evaluate(repo, number)
+    if report(checks, False) != 0:
+        print('gate: not merging', file=sys.stderr)
+        return 1
+    method = args.method
+    if not method:
+        allowed = json.loads(gh('repo', 'view', repo, '--json', 'squashMergeAllowed,mergeCommitAllowed,rebaseMergeAllowed').stdout)
+        options = [m for m, key in (('squash', 'squashMergeAllowed'), ('merge', 'mergeCommitAllowed'),
+                                    ('rebase', 'rebaseMergeAllowed')) if allowed.get(key)]
+        if len(options) != 1:
+            die(f'the repo allows {options or "no"} merge methods; pass --method with the one recent PRs used')
+        method = options[0]
+    head = git('rev-parse', 'HEAD')
+    proc = gh('pr', 'merge', str(number), '-R', repo, f'--{method}', '--match-head-commit', head, ok=(0, 1))
+    if proc.returncode != 0:
+        die(f'gh pr merge failed: {proc.stderr.strip()}', 1)
+    print(f'gate: merged {repo}#{number} at {head[:12]} ({method})')
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog='gate', description=__doc__.split('\n\n')[0])
+    sub = p.add_subparsers(dest='cmd', required=True)
+    rec = sub.add_parser('record', help='record a receipt for a step just done on the current head')
+    rsub = rec.add_subparsers(dest='step', required=True)
+    rp = rsub.add_parser('proof', help='run a proof command and record its result')
+    rp.add_argument('command', nargs=argparse.REMAINDER)
+    ri = rsub.add_parser('integrity', help='rescan and record the test-integrity judge\'s rulings')
+    ri.add_argument('--base', required=True)
+    ri.add_argument('--judge-model', required=True)
+    ri.add_argument('--author-model', required=True)
+    ri.add_argument('--rulings', required=True, help='the judge\'s reply: lines "T-xxxxxxxx KEEP|REPLACE|REVERT ..."')
+    rr = rsub.add_parser('review', help='record the sol-loop outcome')
+    rr.add_argument('--model', required=True)
+    rr.add_argument('--author-model', required=True)
+    rr.add_argument('--verdict', required=True, choices=['APPROVE', 'CHANGES'])
+    rr.add_argument('--rounds', required=True, type=int)
+    for name in ('check', 'merge'):
+        c = sub.add_parser(name, help='check the gate on the current head' if name == 'check' else 'check, then merge')
+        c.add_argument('--repo')
+        c.add_argument('--pr', type=int)
+        if name == 'check':
+            c.add_argument('--json', action='store_true')
+        else:
+            c.add_argument('--method', choices=['squash', 'merge', 'rebase'])
+    args = p.parse_args(argv)
+    if args.cmd == 'record' and args.step == 'proof' and args.command[:1] == ['--']:
+        args.command = args.command[1:]
+    return {'record': cmd_record, 'check': cmd_check, 'merge': cmd_merge}[args.cmd](args)
+
+
+if __name__ == '__main__':
+    sys.exit(main())
