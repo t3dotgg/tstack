@@ -138,8 +138,12 @@ class GateTests(unittest.TestCase):
 
     def test_drop_needs_a_reason_and_a_recorded_command(self) -> None:
         f = self.world()
-        proc = f.gate('drop', 'proof', '--reason', ' ', '--', sys.executable, '-c', 'pass')
+        recorded = [sys.executable, '-m', 'unittest', '-q', 'test_app']
+        proc = f.gate('drop', 'proof', '--reason', ' ', '--', *recorded)
         self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn('--reason', proc.stderr)
+        code, checks = f.check()
+        self.assertEqual(checks['proof'][0], 'PASS', checks)  # nothing was dropped
         proc = f.gate('drop', 'proof', '--reason', 'x', '--', 'never-recorded')
         self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
         self.assertIn('no proof of', proc.stderr)
@@ -474,6 +478,16 @@ class GateTests(unittest.TestCase):
         args = (f.gh_dir / 'merged.txt').read_text().split()
         self.assertEqual(args[:5], ['pr', 'merge', '7', '-R', 'owner/app'])
         self.assertEqual(args[args.index('--match-head-commit') + 1], f.head())
+
+    def test_auto_merge_falls_back_only_through_the_full_gate(self) -> None:
+        # GitHub says the PR can merge now, but a non-required check is still running: no direct merge.
+        f = self.world()
+        (f.gh_dir / 'auto_clean_error').write_text('')
+        f.set_github(checks=[{'name': 'test', 'bucket': 'pass', 'link': ''}, {'name': 'bot', 'bucket': 'pending', 'link': ''}])
+        proc = f.gate('merge', '--repo', 'owner/app', '--pr', '7', '--auto')
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn('still running: bot', proc.stdout)
+        self.assertFalse((f.gh_dir / 'merged.txt').exists())
 
     def test_merge_refused_when_a_check_fails(self) -> None:
         f = self.world()
