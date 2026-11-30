@@ -28,7 +28,9 @@ cannot prevent automatic merging, report the blocker before proceeding.
 
 ## Stop at the gate
 
-Use full-send's merge gate as the readiness check. Replace its merge and
+Use full-send's merge gate as the readiness check: `gate check` from
+full-send's `scripts/gate`. Never run `gate merge`. Full-send's step 8 (turning repeated
+mistakes into rules with `correction-loop`) still applies. Replace its merge and
 final report steps with a handoff. Proof and review must cover the final diff;
 recheck behavior changes and meaningful conflict fixes before handoff.
 
@@ -45,5 +47,6 @@ without the user. If someone else merged it, report that instead.
   needed. Follow full-send's rules for asking the user.
 
 In T3 Code, call `unwatch_pull_request` before the handoff or a question.
-Report the PR link, final head, verdict, proof, reviewer outcome, and remaining
+Report the PR link, final head, verdict, proof, reviewer outcome, each rule
+candidate with the PR `correction-loop` opened for it, and remaining
 risks. State whether the PR is still open and unmerged.
