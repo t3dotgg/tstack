@@ -364,8 +364,8 @@ def evaluate(repo: str, number: int, *, auto: bool = False) -> list[Json]:
     add('pr_state', not state_bad, 'open, not a draft' if not state_bad else f'PR is {" and ".join(state_bad)}')
 
     try:
-        # gh pr checks exits 8 while checks run and 1 when one failed, with JSON on stdout. Exit 1 with nothing
-        # on stdout is an error reading them (auth, network), never "no checks": that would pass the gate blind.
+        # With --json, gh prints the rows and exits 0 whatever their buckets (older versions exit 8 or 1). Exit 1
+        # with nothing on stdout is an error reading them (auth, network), never "no checks": that would pass blind.
         proc = gh('pr', 'checks', str(number), '-R', repo, '--json', 'name,bucket,link', ok=(0, 1, 8))
         if not proc.stdout.strip():
             if 'no checks reported' not in proc.stderr:
