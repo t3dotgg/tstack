@@ -5,7 +5,7 @@
   gate record integrity --base BRANCH --author-model M [--judge-model M --rulings FILE|-]
   gate record review --model M --author-model M --verdict APPROVE|CHANGES --rounds N
   gate drop proof --reason TEXT -- <command...>
-  gate check [--pr N] [--repo owner/name] [--json]
+  gate check [--pr N] [--repo owner/name] [--json] [--auto]
   gate merge [--pr N] [--repo owner/name] [--method squash|merge|rebase] [--auto]
 
 --base is the PR's base branch (e.g. main); the gate scans from its merge-base with
@@ -30,7 +30,8 @@ Exit codes: 0 pass (or recorded), 1 a check failed (or the recorded proof failed
 command's own exit code), 2 bad input or a refused receipt.
 
 Environment: TSTACK_GH (the gh command, default `gh`), TSTACK_TEST_INTEGRITY_SCAN
-(default: test-integrity/scan.py under ~/.claude/skills, ~/.codex/skills or ~/.agents/skills).
+(default: test-integrity/scan.py beside this skill, then under ~/.claude/skills, ~/.codex/skills
+or ~/.agents/skills).
 """
 from __future__ import annotations
 
@@ -517,7 +518,7 @@ def main(argv: list[str] | None = None) -> int:
             c.add_argument('--method', choices=['squash', 'merge', 'rebase'],
                            help='needed when the repo allows more than one; use the one recent PRs used')
             c.add_argument('--auto', action='store_true',
-                           help='for repos that use auto-merge or a merge queue: allow checks still running, and let '
+                           help='for repos that use auto-merge or a merge queue: allow required checks still running, and let '
                                 'GitHub merge when they pass (still pinned to this head; merges directly if it can now)')
     args = p.parse_args(argv)
     if args.cmd == 'record' and args.step == 'proof' and args.command[:1] == ['--']:

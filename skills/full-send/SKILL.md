@@ -68,7 +68,8 @@ commit, including a rebase, needs new proof and test-integrity receipts.
 3. **Check the tests did not get weaker.** Use the `test-integrity` skill on
    the change: its scan, then a judge from another model family. Apply every
    REPLACE and REVERT before review: commit them, record proof again, rescan,
-   and have the judge rule on any new flags. Then record the result:
+   and have the judge rule on any new flags. Then record the result, with a
+   reply that rules on every flag the rescan finds, earlier KEEPs included:
    `gate record integrity --base <PR base branch> --author-model <you> --judge-model <judge> --rulings <reply>`.
    The reply is the judge's text, saved outside the repo or piped in with
    `--rulings -`. When the scan finds nothing, leave out `--judge-model` and
@@ -82,7 +83,7 @@ commit, including a rebase, needs new proof and test-integrity receipts.
    instead of Sol. Record the outcome:
    `gate record review --model <reviewer> --author-model <you> --verdict APPROVE --rounds <n>`.
    If review led to fix commits, record proof and integrity again for the
-   final commit, and review the fixes; a REPLACE or REVERT applied now is a
+   final commit, review the fixes, and `gate record review` again; a REPLACE or REVERT applied now is a
    new commit too.
 5. **File the PR** with the `file-pr` skill. Load it with your harness's skill
    tool and follow it as written: its layout, diagrams, and evidence rules.
