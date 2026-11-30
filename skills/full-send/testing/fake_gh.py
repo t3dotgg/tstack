@@ -56,6 +56,50 @@ def fields(allowed: set[str]) -> list[str]:
     return names
 
 
+def selection(query: str) -> dict:
+    """The field tree a GraphQL query selects: {field: subtree}, {} for a leaf. Arguments are skipped."""
+    tokens = re.findall(r'\(|\)|\{|\}|[A-Za-z_][A-Za-z0-9_]*', re.sub(r'"[^"]*"|\$\w+:\s*\w+!?', ' ', query))
+    pos = 0
+
+    def block() -> dict:
+        nonlocal pos
+        fields: dict = {}
+        last = None
+        while pos < len(tokens):
+            t = tokens[pos]
+            pos += 1
+            if t == '(':
+                depth = 1
+                while depth:
+                    depth += {'(': 1, ')': -1}.get(tokens[pos], 0)
+                    pos += 1
+            elif t == '{':
+                fields[last] = block()
+            elif t == '}':
+                return fields
+            else:
+                last = t
+                fields.setdefault(t, {})
+        return fields
+
+    # Skip the operation header (query name and its variables) up to the first {.
+    while pos < len(tokens) and tokens[pos] != '{':
+        pos += 1
+    pos += 1
+    return block()
+
+
+def pick(value, tree: dict):
+    """Keep only the selected fields of value, recursively; lists are filtered item by item."""
+    if not tree:
+        return value
+    if isinstance(value, list):
+        return [pick(v, tree) for v in value]
+    if isinstance(value, dict):
+        return {k: pick(value[k], sub) for k, sub in tree.items() if k in value}
+    return value
+
+
 pr = load('pr.json', {})
 number = str(pr.get('number', 7))
 
@@ -71,10 +115,13 @@ if args[:2] == ['api', 'graphql']:
     vals = dict(a.split('=', 1) for a in args if '=' in a and not a.startswith('query='))
     if (vals.get('owner'), vals.get('name'), vals.get('number')) != tuple(REPO.split('/')) + (number,):
         fail(f'GraphQL: Could not resolve to a PullRequest ({vals}).')
-    # GraphQL returns only the fields the query selects: a field the gate forgot to ask for is absent.
+    # GraphQL returns only the fields the query selects, at every level: a field the gate forgot is absent.
     query = next(a[len('query='):] for a in args if a.startswith('query='))
-    selected = {k: v for k, v in pr.items() if re.search(rf'\b{re.escape(k)}\b', query)}
-    print(json.dumps({'data': {'viewer': {'login': 'agent'}, 'repository': {'pullRequest': selected}}}))
+    tree = selection(query)
+    node = tree.get('repository', {}).get('pullRequest')
+    if node is None:
+        fail('fake gh: the query does not select repository.pullRequest')
+    print(json.dumps({'data': {'viewer': {'login': 'agent'}, 'repository': {'pullRequest': pick(pr, node)}}}))
 elif args[:1] == ['api'] and args[1] == f'repos/{REPO}/rules/branches/{pr.get("baseRefName", "main")}':
     print(json.dumps([{'type': 'required_status_checks',
                        'parameters': {'required_status_checks': [{'context': n} for n in load('required.json', [])]}}]))

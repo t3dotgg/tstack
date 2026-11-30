@@ -81,8 +81,9 @@ commit, including a rebase, needs new proof and test-integrity receipts.
    reviewer from another family (for example one of your `council` members)
    instead of Sol. Record the outcome:
    `gate record review --model <reviewer> --author-model <you> --verdict APPROVE --rounds <n>`.
-   After review, run the `test-integrity` scan again, judge any new flags, and
-   record integrity again.
+   If review led to fix commits, record proof and integrity again for the
+   final commit, and review the fixes; a REPLACE or REVERT applied now is a
+   new commit too.
 5. **File the PR** with the `file-pr` skill. Load it with your harness's skill
    tool and follow it as written: its layout, diagrams, and evidence rules.
    Never write the title or description from memory. If a PR already exists
@@ -150,14 +151,19 @@ On the latest commit, the gate checks that:
 - `sol-loop` approved, with a reviewer from another model family;
 - the PR's head is this commit, it is open and not a draft;
 - every check finished, none failed or was cancelled, and every required
-  check reported and was not skipped (with `--auto`, checks may still be
-  running);
+  check reported and was not skipped;
 - no review requests changes and no review thread is unresolved;
 - the branch is not behind its base, has no conflicts, and branch protection
   does not block it (`BLOCKED` usually means a required approval is missing).
 
-A bot review that requests changes counts too: fix the finding, or dismiss
-the review on GitHub with a written reason. Resolve each thread you handled.
+With `--auto` (`gate check --auto` to see where you stand), required checks
+may still be running or not yet started, and `BLOCKED` is fine while it waits
+on them, because GitHub merges only after they pass. A check that is not
+required must still have finished, and a missing approval still fails.
+
+A bot review that requests changes stays in force after you fix the finding,
+until the bot reviews again or you dismiss the review on GitHub with a written
+reason. Resolve each thread you handled.
 
 Two things stay yours to judge: that your proof covers every change in the
 diff, and that each review finding you dismissed has a written reason.

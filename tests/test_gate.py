@@ -4,7 +4,9 @@ and require that exact check to fail. Run: python3 -m unittest discover -s tests
 from __future__ import annotations
 
 import json
+import os
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -63,10 +65,12 @@ class GateTests(unittest.TestCase):
     def test_hand_edited_last_receipt(self) -> None:
         # The last receipt has no successor to vouch for it; the chain's tip must.
         f = self.world()
-        f.gate('record', 'proof', '--', sys.executable, '-c', 'raise SystemExit(1)')
+        cmd = [sys.executable, '-c', 'raise SystemExit(1)']
+        self.assertEqual(f.gate('record', 'proof', '--', *cmd).returncode, 1)
         log = next((f.work / '.git' / 'tstack-gate').rglob('receipts.jsonl'))
         lines = log.read_text().splitlines()
         last = json.loads(lines[-1])
+        self.assertEqual((last['kind'], last['command'], last['exit']), ('proof', cmd, 1))
         last['exit'] = 0
         lines[-1] = json.dumps(last, sort_keys=True)
         log.write_text('\n'.join(lines) + '\n')
@@ -299,6 +303,27 @@ class GateTests(unittest.TestCase):
                           '--author-model', 'claude-opus-5-5', '--rulings', str(path))
             self.assertEqual(proc.returncode, 0, style + proc.stderr)
 
+    def test_base_mismatch_names_the_branch(self) -> None:
+        f = self.world()
+        f.gate('record', 'integrity', '--base', f.head(), '--judge-model', 'gpt-6.2-sol',
+               '--author-model', 'claude-opus-5-5', '--rulings', str(f.rulings()))
+        self.assertFails(f, 'integrity', 'rescan with --base main')
+
+    def test_scan_found_next_to_the_skill(self) -> None:
+        # test-integrity installed beside full-send (same skills folder) is found without the environment variable.
+        f = self.world()
+        skills = f.root / 'skills'
+        shutil.copytree(Path(__file__).resolve().parents[1] / 'skills' / 'full-send', skills / 'full-send')
+        scan = Path(os.environ.get('TSTACK_TEST_INTEGRITY_SCAN') or Path.home() / '.claude/skills/test-integrity/scan.py')
+        (skills / 'test-integrity').mkdir()
+        shutil.copy(scan, skills / 'test-integrity' / 'scan.py')
+        env = f.env()
+        env.pop('TSTACK_TEST_INTEGRITY_SCAN', None)
+        env['HOME'] = str(f.root / 'empty-home')
+        proc = subprocess.run([sys.executable, str(skills / 'full-send' / 'scripts' / 'gate'), 'check', '--repo', 'owner/app',
+                               '--pr', '7', '--json'], cwd=f.work, env=env, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
     # -- review -------------------------------------------------------------------
     def test_review_requested_changes(self) -> None:
         f = self.world()
@@ -455,6 +480,32 @@ class GateTests(unittest.TestCase):
         args = (f.gh_dir / 'merged.txt').read_text().split()
         self.assertIn('--auto', args)
 
+    def test_auto_waits_only_for_required_checks(self) -> None:
+        # GitHub's auto-merge waits for required checks only; a non-required one still running could fail after the merge.
+        f = self.world()
+        f.set_github(checks=[{'name': 'test', 'bucket': 'pass', 'link': ''}, {'name': 'bot', 'bucket': 'pending', 'link': ''}])
+        proc = f.gate('check', '--repo', 'owner/app', '--pr', '7', '--json', '--auto')
+        checks = {c['name']: (c['status'], c['detail']) for c in json.loads(proc.stdout)['checks']}
+        self.assertEqual(proc.returncode, 1, checks)
+        self.assertEqual(checks['checks'], ('FAIL', 'still running (not required, so auto-merge would not wait): bot'))
+
+    def test_auto_does_not_skip_a_missing_approval(self) -> None:
+        f = self.world()
+        f.set_github(pr={'mergeStateStatus': 'BLOCKED', 'reviewDecision': 'REVIEW_REQUIRED'},
+                     checks=[{'name': 'test', 'bucket': 'pending', 'link': ''}])
+        proc = f.gate('check', '--repo', 'owner/app', '--pr', '7', '--json', '--auto')
+        checks = {c['name']: (c['status'], c['detail']) for c in json.loads(proc.stdout)['checks']}
+        self.assertEqual(proc.returncode, 1, checks)
+        self.assertEqual(checks['merge_state'][0], 'FAIL', checks)
+        self.assertIn('approval', checks['merge_state'][1])
+        self.assertEqual(checks['checks'], ('PASS', 'required checks still running: test (auto-merge waits for them)'))
+
+    def test_check_auto_matches_merge_auto(self) -> None:
+        f = self.world()
+        f.set_github(pr={'mergeStateStatus': 'BLOCKED'}, checks=[{'name': 'test', 'bucket': 'pending', 'link': ''}])
+        proc = f.gate('check', '--repo', 'owner/app', '--pr', '7', '--auto')
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
     def test_auto_merge_still_refuses_a_failing_check(self) -> None:
         f = self.world()
         f.set_github(checks=[{'name': 'test', 'bucket': 'fail', 'link': ''}])
@@ -480,10 +531,11 @@ class GateTests(unittest.TestCase):
         self.assertEqual(args[args.index('--match-head-commit') + 1], f.head())
 
     def test_auto_merge_falls_back_only_through_the_full_gate(self) -> None:
-        # GitHub says the PR can merge now, but a non-required check is still running: no direct merge.
+        # GitHub says the PR can merge now, but a required check never reported: --auto would wait for it, a
+        # direct merge would not, so the full gate refuses the direct merge.
         f = self.world()
         (f.gh_dir / 'auto_clean_error').write_text('')
-        f.set_github(checks=[{'name': 'test', 'bucket': 'pass', 'link': ''}, {'name': 'bot', 'bucket': 'pending', 'link': ''}])
+        f.set_github(checks=[{'name': 'bot', 'bucket': 'pass', 'link': ''}])
         proc = f.gate('merge', '--repo', 'owner/app', '--pr', '7', '--auto')
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
         # Exactly one auto-merge attempt, pinned to the head, refused as clean; then the full gate refuses
@@ -491,7 +543,7 @@ class GateTests(unittest.TestCase):
         attempts = [json.loads(l) for l in (f.gh_dir / 'merge_attempts.jsonl').read_text().splitlines()]
         self.assertEqual(attempts, [['pr', 'merge', '7', '-R', 'owner/app', '--squash', '--auto',
                                      '--match-head-commit', f.head()]])
-        self.assertIn('FAIL checks: still running: bot', proc.stdout)
+        self.assertIn('\nFAIL checks: required but never reported: test\n', '\n' + proc.stdout)
         self.assertFalse((f.gh_dir / 'merged.txt').exists())
 
     def test_merge_refused_when_a_check_fails(self) -> None:

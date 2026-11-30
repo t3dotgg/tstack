@@ -59,7 +59,7 @@ GH_QUERY = """
 query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
-      number url state isDraft headRefOid headRefName baseRefName mergeStateStatus mergeable
+      number url state isDraft headRefOid headRefName baseRefName mergeStateStatus mergeable reviewDecision
       author { login }
       latestReviews(last: 100) { nodes { state author { login } } }
       reviewThreads(last: 100) { nodes { isResolved path line comments(first: 1) { nodes { url } } } }
@@ -151,8 +151,10 @@ def append_receipt(kind: str, data: Json) -> None:
 
 
 def scan(base: str) -> list[str]:
+    # The env var, then test-integrity installed beside this skill, then the usual skills folders.
     candidates = [os.environ['TSTACK_TEST_INTEGRITY_SCAN']] if os.environ.get('TSTACK_TEST_INTEGRITY_SCAN') else [
-        str(Path.home() / d / 'skills/test-integrity/scan.py') for d in ('.claude', '.codex', '.agents')]
+        str(Path(__file__).resolve().parents[2] / 'test-integrity' / 'scan.py'),
+        *(str(Path.home() / d / 'skills/test-integrity/scan.py') for d in ('.claude', '.codex', '.agents'))]
     script = next((c for c in candidates if Path(c).is_file()), None)
     if script is None:
         die(f'test-integrity scan not found (looked in {", ".join(candidates)}); install the test-integrity skill '
@@ -322,7 +324,7 @@ def evaluate(repo: str, number: int, *, auto: bool = False) -> list[Json]:
             add('integrity', False, f'the PR base {pr["baseRefName"]} is not fetched; run `git fetch origin {pr["baseRefName"]}`')
         elif expected_base and r['base'] != expected_base:
             add('integrity', False, f'recorded on base {r["base"][:12]}, but the PR base is {expected_base[:12]}; '
-                                    f'rescan with --base {expected_base[:12]}')
+                                    f'rescan with --base {pr["baseRefName"]}')
         else:
             now = scan(r['base'])
             unruled = [f for f in now if f not in r['rulings']]
@@ -383,13 +385,19 @@ def evaluate(repo: str, number: int, *, auto: bool = False) -> list[Json]:
         pending = sorted(n for n, b in buckets.items() if b == 'pending')
         absent = sorted(required - set(buckets))
         skipped = sorted(n for n in required & set(buckets) if buckets[n] == 'skipping')
-        if auto:  # auto-merge and merge queues wait for these; GitHub merges only once they pass
-            pending, absent = [], []
+        waited = ''
+        if auto:
+            # Auto-merge and merge queues wait only for required checks; a non-required one could still fail after.
+            waiting = sorted(n for n in pending if n in required) + absent
+            pending = [n for n in pending if n not in required]
+            absent = []
+            waited = f'required checks still running: {", ".join(waiting)} (auto-merge waits for them)' if waiting else ''
         problems = ([f'failing: {", ".join(failing)}'] if failing else []) + \
-                   ([f'still running: {", ".join(pending)}'] if pending else []) + \
+                   ([f'still running{" (not required, so auto-merge would not wait)" if auto else ""}: {", ".join(pending)}']
+                    if pending else []) + \
                    ([f'required but never reported: {", ".join(absent)}'] if absent else []) + \
                    ([f'required but skipped: {", ".join(skipped)}'] if skipped else [])
-        add('checks', not problems, '; '.join(problems) or f'{len(buckets)} check(s) finished, none failing')
+        add('checks', not problems, '; '.join(problems) or waited or f'{len(buckets)} check(s) finished, none failing')
 
     changes = sorted(r['author']['login'] for r in pr.get('latestReviews', {}).get('nodes', []) if r.get('state') == 'CHANGES_REQUESTED')
     add('reviews', not changes, f'changes requested by {", ".join(changes)}' if changes else 'no review requests changes')
@@ -398,9 +406,13 @@ def evaluate(repo: str, number: int, *, auto: bool = False) -> list[Json]:
         'unresolved: ' + ', '.join(f'{t.get("path")}:{t.get("line")}' for t in open_threads) if open_threads
         else 'no unresolved review threads')
     ms = pr.get('mergeStateStatus')
-    ok_states = {'CLEAN', 'HAS_HOOKS', 'UNSTABLE'} | ({'BLOCKED'} if auto else set())
+    # With --auto, BLOCKED is fine while it only waits on required checks, but not on a missing approval.
+    approval_missing = pr.get('reviewDecision') in ('REVIEW_REQUIRED', 'CHANGES_REQUESTED')
+    ok_states = {'CLEAN', 'HAS_HOOKS', 'UNSTABLE'} | ({'BLOCKED'} if auto and not approval_missing else set())
     add('merge_state', ms in ok_states,
-        f'mergeStateStatus {ms}' + ('' if ms in ok_states else {
+        f'mergeStateStatus {ms}' + ('' if ms in ok_states else
+        f': a required approval is missing (reviewDecision {pr.get("reviewDecision")}); ask the user' if ms == 'BLOCKED' and approval_missing
+        else {
             'BEHIND': ': rebase onto the base branch, then prove and record again',
             'DIRTY': ': resolve the conflicts with the base branch',
             'BLOCKED': ': branch protection blocks it (a required approval or check)',
@@ -436,7 +448,7 @@ def cmd_drop(args: argparse.Namespace) -> int:
 
 def cmd_check(args: argparse.Namespace) -> int:
     repo, number = repo_and_pr(args)
-    return report(evaluate(repo, number), args.json)
+    return report(evaluate(repo, number, auto=args.auto), args.json)
 
 
 def cmd_merge(args: argparse.Namespace) -> int:
@@ -466,7 +478,8 @@ def cmd_merge(args: argparse.Namespace) -> int:
         proc = gh('pr', 'merge', str(number), '-R', repo, f'--{method}', '--match-head-commit', head, ok=(0, 1))
     if proc.returncode != 0:
         die(f'gh pr merge failed: {proc.stderr.strip()}', 1)
-    print(f'gate: {"queued for auto-merge" if auto else "merged"} {repo}#{number} at {head[:12]} ({method})')
+    print(f'gate: {"auto-merge enabled" if auto else "merge requested"} for {repo}#{number} at {head[:12]} ({method}); '
+          'wait until GitHub reports the PR merged (a merge queue merges later)')
     return 0
 
 
@@ -476,7 +489,8 @@ def main(argv: list[str] | None = None) -> int:
     rec = sub.add_parser('record', help='record a receipt for a step just done on the current head')
     rsub = rec.add_subparsers(dest='step', required=True)
     rp = rsub.add_parser('proof', help='run a proof command and record its result')
-    rp.add_argument('command', nargs=argparse.REMAINDER)
+    rp.add_argument('command', nargs=argparse.REMAINDER,
+                    help='the command and its arguments, run without a shell; wrap pipes, && or VAR=x in `sh -c "..."`')
     ri = rsub.add_parser('integrity', help='rescan and record the test-integrity judge\'s rulings')
     ri.add_argument('--base', required=True, help='the PR\'s base branch, e.g. main')
     ri.add_argument('--author-model', required=True, help='the model that wrote the change, as the harness names it')
@@ -489,15 +503,16 @@ def main(argv: list[str] | None = None) -> int:
     rr.add_argument('--rounds', required=True, type=int, help='how many review rounds it took')
     dr = sub.add_parser('drop', help='drop a proof command recorded by mistake; the gate shows each drop and its reason')
     dsub = dr.add_subparsers(dest='step', required=True)
-    dp = dsub.add_parser('proof')
-    dp.add_argument('--reason', required=True)
-    dp.add_argument('command', nargs=argparse.REMAINDER)
+    dp = dsub.add_parser('proof', help='drop a recorded proof command')
+    dp.add_argument('--reason', required=True, help='why it was recorded by mistake; the gate shows it')
+    dp.add_argument('command', nargs=argparse.REMAINDER, help='the command exactly as recorded')
     for name in ('check', 'merge'):
         c = sub.add_parser(name, help='check the gate on the current head' if name == 'check' else 'check, then merge')
-        c.add_argument('--repo')
-        c.add_argument('--pr', type=int)
+        c.add_argument('--repo', help='owner/name (default: the current repo)')
+        c.add_argument('--pr', type=int, help='PR number (default: the current branch\'s PR)')
         if name == 'check':
-            c.add_argument('--json', action='store_true')
+            c.add_argument('--json', action='store_true', help='print JSON instead of lines')
+            c.add_argument('--auto', action='store_true', help='check readiness for `gate merge --auto`')
         else:
             c.add_argument('--method', choices=['squash', 'merge', 'rebase'],
                            help='needed when the repo allows more than one; use the one recent PRs used')
