@@ -93,8 +93,8 @@ commit, including a rebase, needs new proof, sweep and test-integrity receipts.
    checkpoints audit reports isolation as not applicable (`"isolated": "NA"`:
    the stages nest, or the old side came from a recorder without depth); the
    gate then checks only `run/` and `directed/`, refuses a folder set the
-   audit disagrees with or one that changes while it checks, and shows the
-   audit's reason for NA on the sweep line. The sweep is required when a tracked
+   audit disagrees with or one that changes while it checks, and refuses an
+   NA the audit gives no reason for. The sweep line shows the reason. The sweep is required when a tracked
    `checkpoints.json` (a contract) needs one for this PR, judged on the
    files the PR changes since its merge-base with the base branch:
    - the PR changes the contract file itself, including deleting or

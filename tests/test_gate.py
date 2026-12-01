@@ -212,7 +212,7 @@ class GateTests(unittest.TestCase):
 
     def test_sweep_without_isolated_when_the_audit_says_na(self) -> None:
         f = self.world()
-        d = f.sweep_dir(isolated_dir=False, audit_isolated='NA')
+        d = f.sweep_dir(isolated_dir=False, audit_isolated='NA', na_reason='nested')
         proc = f.record_sweep(d)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         r = self.last_receipt(f)
@@ -221,7 +221,7 @@ class GateTests(unittest.TestCase):
                                            for sub in ('run', 'directed')})
         code, checks = f.check()
         self.assertEqual(code, 0, checks)
-        self.assertEqual(checks['sweep'], ('PASS', 'audit passed (isolated sweep not applicable)'))
+        self.assertEqual(checks['sweep'], ('PASS', 'audit passed (isolated sweep not applicable: stages call each other)'))
 
     def test_sweep_without_isolated_and_no_na_refused(self) -> None:
         for i, answer in enumerate((None, 'PASS', 'na', 'N/A')):
@@ -246,14 +246,14 @@ class GateTests(unittest.TestCase):
             with self.subTest(ok=ok):
                 f = self.world(f'-{i}')
                 before = self.sweep_receipts(f)
-                proc = f.record_sweep(f.sweep_dir(ok=ok, audit_isolated='NA'))
+                proc = f.record_sweep(f.sweep_dir(ok=ok, audit_isolated='NA', na_reason='nested'))
                 self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
                 self.assertEqual(proc.stderr, self.NA_WITH_ISOLATED)
                 self.assertEqual(self.sweep_receipts(f), before)
 
     def test_sweep_audit_failed_with_isolated_na(self) -> None:
         f = self.world()
-        proc = f.record_sweep(f.sweep_dir(ok=False, isolated_dir=False, audit_isolated='NA'))
+        proc = f.record_sweep(f.sweep_dir(ok=False, isolated_dir=False, audit_isolated='NA', na_reason='nested'))
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
         r = self.last_receipt(f)
         self.assertEqual((r['kind'], r['ok'], sorted(r['new_sha256'])), ('sweep', False, ['directed', 'run']))
@@ -287,7 +287,7 @@ class GateTests(unittest.TestCase):
         for i, (sub, corrupt) in enumerate((s, c) for s in ('run', 'directed') for c in (stamp, new_side, reason)):
             with self.subTest(folder=sub, corrupt=corrupt.__name__):
                 f = self.world(f'-{i}')
-                d = f.sweep_dir(isolated_dir=False, audit_isolated='NA')
+                d = f.sweep_dir(isolated_dir=False, audit_isolated='NA', na_reason='nested')
                 expected = corrupt(f, d, sub)
                 log = next((f.work / '.git' / 'tstack-gate').rglob('receipts.jsonl'))
                 before = log.read_bytes()
@@ -304,7 +304,7 @@ class GateTests(unittest.TestCase):
                 (True, None, 'if [ {folder} = directed ]; then rm -rf {d}/isolated; fi'))):
             with self.subTest(isolated_dir=isolated_dir):
                 f = self.world(f'-{i}')
-                d = f.sweep_dir(isolated_dir=isolated_dir, audit_isolated=audit)
+                d = f.sweep_dir(isolated_dir=isolated_dir, audit_isolated=audit, na_reason='nested' if audit else None)
                 log = next((f.work / '.git' / 'tstack-gate').rglob('receipts.jsonl'))
                 before = log.read_bytes()
                 cmd = shell.replace('{d}', shlex.quote(str(d))) + '; ' + f.new_cmd()
@@ -346,7 +346,8 @@ class GateTests(unittest.TestCase):
         for i, (isolated_dir, audit, change, said, keys) in enumerate(cases):
             with self.subTest(change=change.__name__, isolated_dir=isolated_dir):
                 f = self.world(f'-{i}')
-                self.assertEqual(f.record_sweep(f.sweep_dir(isolated_dir=isolated_dir, audit_isolated=audit)).returncode, 0)
+                d = f.sweep_dir(isolated_dir=isolated_dir, audit_isolated=audit, na_reason='nested' if audit else None)
+                self.assertEqual(f.record_sweep(d).returncode, 0)
                 self.edit_last_receipt(f, change)
                 if change is to_legacy and isolated_dir:
                     # A legacy receipt with all three digests is still fine.
@@ -355,23 +356,62 @@ class GateTests(unittest.TestCase):
                 self.assertFailsExactly(f, 'sweep', f"the sweep receipt on {f.head()[:12]} has folders {keys}, which do "
                                                     f'not match {said}; sweep again, then {RECORD_SWEEP}')
 
-    def test_sweep_na_reason_and_tool_recorded_and_shown(self) -> None:
-        f = self.world()
-        d = f.sweep_dir(isolated_dir=False, audit_isolated='NA', na_reason='old side from record.ts writes no depth',
-                        na_tool='record.ts')
-        self.assertEqual(f.record_sweep(d).returncode, 0)
-        r = self.last_receipt(f)
-        self.assertEqual((r['isolated'], r['isolated_na_reason'], r['isolated_na_tool']),
-                         ('NA', 'old side from record.ts writes no depth', 'record.ts'))
-        self.assertEqual(f.check()[1]['sweep'],
-                         ('PASS', 'audit passed (isolated sweep not applicable: old side from record.ts writes no depth)'))
-        g = self.world('-tool-not-named')
-        d = g.sweep_dir(isolated_dir=False, audit_isolated='NA', na_reason='the old side writes no depth',
-                        na_tool='record.ts')
-        self.assertEqual(g.record_sweep(d).returncode, 0)
-        self.assertEqual(g.check()[1]['sweep'],
-                         ('PASS', 'audit passed (isolated sweep not applicable: the old side writes no depth, '
-                                  'from record.ts)'))
+    NA_WITHOUT_WHY = ('gate: the checkpoints audit reported isolation as not applicable (NA) without saying why; '
+                      'update the checkpoints skill and sweep again\n')
+
+    def test_sweep_na_kinds_recorded_and_shown(self) -> None:
+        for i, (reason, tool, shown) in enumerate((('nested', None, 'stages call each other'),
+                                                   ('no_depth', 'record.ts', 'old side from record.ts writes no depth'))):
+            with self.subTest(reason=reason):
+                f = self.world(f'-{i}')
+                d = f.sweep_dir(isolated_dir=False, audit_isolated='NA', na_reason=reason, na_tool=tool)
+                proc = f.record_sweep(d)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                r = self.last_receipt(f)
+                self.assertEqual((r['isolated'], r['isolated_na_reason'], r.get('isolated_na_tool')), ('NA', reason, tool))
+                self.assertEqual(f.check()[1]['sweep'], ('PASS', f'audit passed (isolated sweep not applicable: {shown})'))
+
+    def test_sweep_na_without_a_valid_reason_refused(self) -> None:
+        cases = (('bare NA', None, None), ('unknown reason', 'flat', None), ('free text', 'the stages nest', None),
+                 ('no_depth without a tool', 'no_depth', None), ('no_depth with a blank tool', 'no_depth', '  '),
+                 ('nested with a tool', 'nested', 'record.ts'))
+        for i, (name, reason, tool) in enumerate(cases):
+            with self.subTest(name):
+                f = self.world(f'-{i}')
+                log = next((f.work / '.git' / 'tstack-gate').rglob('receipts.jsonl'))
+                before = log.read_bytes()
+                proc = f.record_sweep(f.sweep_dir(isolated_dir=False, audit_isolated='NA', na_reason=reason, na_tool=tool))
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertEqual(proc.stderr, self.NA_WITHOUT_WHY)
+                self.assertEqual(log.read_bytes(), before)
+
+    def test_sweep_na_receipt_without_a_valid_reason_fails_check(self) -> None:
+        # Includes receipts recorded before the reason was required, which carry a bare "NA".
+        def drop_reason(r: dict) -> None:
+            r.pop('isolated_na_reason', None)
+            r.pop('isolated_na_tool', None)
+
+        def unknown_reason(r: dict) -> None:
+            r['isolated_na_reason'] = 'flat'
+
+        def drop_tool(r: dict) -> None:
+            del r['isolated_na_tool']
+
+        def blank_tool(r: dict) -> None:
+            r['isolated_na_tool'] = ' '
+
+        cases = (('nested', None, drop_reason), ('nested', None, unknown_reason),
+                 ('no_depth', 'record.ts', drop_reason), ('no_depth', 'record.ts', drop_tool),
+                 ('no_depth', 'record.ts', blank_tool))
+        for i, (reason, tool, change) in enumerate(cases):
+            with self.subTest(reason=reason, change=change.__name__):
+                f = self.world(f'-{i}')
+                d = f.sweep_dir(isolated_dir=False, audit_isolated='NA', na_reason=reason, na_tool=tool)
+                self.assertEqual(f.record_sweep(d).returncode, 0)
+                self.edit_last_receipt(f, change)
+                self.assertFailsExactly(f, 'sweep', f'the sweep receipt on {f.head()[:12]} says isolation was not '
+                                                    'applicable (NA) without a valid reason; update the checkpoints '
+                                                    f'skill, sweep again, then {RECORD_SWEEP}')
 
     def test_sweep_audit_failed(self) -> None:
         f = self.world()

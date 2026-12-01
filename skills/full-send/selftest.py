@@ -410,7 +410,7 @@ def drop_isolated_without_na(f: Fixture) -> str:
 def keep_isolated_with_na(f: Fixture) -> str:
     """Keep isolated/ in the sweep although the audit reports isolation as not applicable (NA)."""
     f.track_checkpoints()
-    ok(f.record_sweep(f.sweep_dir(audit_isolated='NA')), 1)
+    ok(f.record_sweep(f.sweep_dir(audit_isolated='NA', na_reason='nested')), 1)
     return sweep_missing_detail(f)
 
 

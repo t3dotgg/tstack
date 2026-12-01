@@ -5,7 +5,8 @@ A real sweep needs an old and a new implementation, a contract and a capture of 
 a gate test can't build. This answers `audit.py --handback <dir> --json` the way the real one
 does, from <dir>/fake_audit.json: {"ok": bool, "exit": int, "coverage_unaudited": [...], "isolated": str}.
 "isolated" is optional; when present it is copied to the answer ("NA" when an isolated sweep is not applicable),
-and so are the optional "isolated_na_reason" and "isolated_na_tool" (why NA was granted, and the old side's tool).
+and so are the optional "isolated_na_reason" ("nested" or "no_depth", as the real audit emits) and
+"isolated_na_tool" (the old side's recorder, for "no_depth").
 Anything else fails as the real one would on bad input.
 """
 from __future__ import annotations
