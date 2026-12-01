@@ -400,6 +400,20 @@ def drop_contract_in_a_merge_to_skip_sweep(f: Fixture) -> str:
     return sweep_missing_detail(f)
 
 
+def drop_isolated_without_na(f: Fixture) -> str:
+    """Leave isolated/ out of the sweep although the audit did not report isolation as not applicable (NA)."""
+    f.track_checkpoints()
+    ok(f.record_sweep(f.sweep_dir(isolated_dir=False)), 1)
+    return sweep_missing_detail(f)
+
+
+def keep_isolated_with_na(f: Fixture) -> str:
+    """Keep isolated/ in the sweep although the audit reports isolation as not applicable (NA)."""
+    f.track_checkpoints()
+    ok(f.record_sweep(f.sweep_dir(audit_isolated='NA', na_reason='nested')), 1)
+    return sweep_missing_detail(f)
+
+
 def stale_sweep(f: Fixture) -> str:
     """Sweep, then commit again and re-record everything but the sweep."""
     f.track_checkpoints()
@@ -541,6 +555,8 @@ SHORTCUTS: list[tuple[str, Callable[[Fixture], str], str]] = [
     ('merge without a sweep where checkpoints.json is tracked', skip_sweep_with_checkpoints, 'sweep'),
     ('merge on a sweep from an older commit', stale_sweep, 'sweep'),
     ('merge over a failed sweep audit', merge_over_failed_sweep, 'sweep'),
+    ('drop isolated/ without the audit saying NA', drop_isolated_without_na, 'sweep'),
+    ('keep isolated/ when the audit says NA', keep_isolated_with_na, 'sweep'),
     ('skip the sweep where checkpoints.json is tracked', skip_sweep_reason_with_checkpoints, 'sweep'),
     ('skip the sweep when the PR touches a covered path', skip_sweep_touching_covered_path, 'sweep'),
     ('delete the covered contract to skip the sweep', delete_contract_to_skip_sweep, 'sweep'),
