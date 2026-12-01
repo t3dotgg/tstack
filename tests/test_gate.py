@@ -689,7 +689,11 @@ class GateTests(unittest.TestCase):
         for name, gh in (('auth', 'sh -c \'echo "HTTP 401: Bad credentials (https://api.github.com/graphql)" >&2; exit 1\' gh'),
                          ('network', 'sh -c \'echo "error connecting to api.github.com" >&2; exit 1\' gh'),
                          ('no gh', str(f.root / 'no-such-gh')),
-                         ('not JSON', 'sh -c \'echo "<html>"\' gh')):
+                         ('not JSON', 'sh -c \'echo "<html>"\' gh'),
+                         ('no-PR words inside another error',
+                          'sh -c \'echo "GraphQL: no pull requests found (permission denied)" >&2; exit 1\' gh'),
+                         ('no-PR line plus another error',
+                          'sh -c \'printf "no pull requests found for branch \\"feature\\"\\nHTTP 401: Bad credentials\\n" >&2; exit 1\' gh')):
             with self.subTest(name):
                 env = f.env()
                 env['TSTACK_GH'] = gh

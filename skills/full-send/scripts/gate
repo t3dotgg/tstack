@@ -538,6 +538,10 @@ def pr_scope_base(pr: Json) -> tuple[str | None, str | None]:
     return mb, None
 
 
+# gh's whole message when the branch has no PR, and nothing else: one line, so another error can't ride along.
+NO_PR = re.compile(r'no pull requests found for branch "?[^"\n]+"?')
+
+
 def skip_scope_base(given: str | None, head: str) -> str:
     """The merge-base a sweep skip is judged on. With a PR, the same evidence gate check uses (pr_scope_base);
     before one exists, --base, which must be fetched as origin/<base> (a local branch can point anywhere)."""
@@ -547,7 +551,7 @@ def skip_scope_base(given: str | None, head: str) -> str:
         # Only gh saying there is no PR lets --base stand in. An auth or network failure, a missing gh or output
         # that is not JSON could hide a PR with another base.
         why = (str(e).strip().splitlines() or [type(e).__name__])[0]
-        if not (isinstance(e, RuntimeError) and 'no pull requests found' in str(e)):
+        if not (isinstance(e, RuntimeError) and NO_PR.fullmatch(str(e).strip())):
             die(f"cannot read this branch's PR from gh ({why}); a sweep skip is judged on the PR's base, so fix gh "
                 '(install, auth, network) and record again')
         if not given:
