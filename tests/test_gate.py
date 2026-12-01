@@ -4,6 +4,8 @@ and require that exact check to fail. Run: python3 -m unittest discover -s tests
 from __future__ import annotations
 
 import hashlib
+import importlib.machinery
+import importlib.util
 import json
 import os
 import shlex
@@ -15,7 +17,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'skills' / 'full-send' / 'testing'))
-from fixture import FAKE_AUDIT, Fixture, git  # noqa: E402  (the fixture lives with the skill so its selftest can use it)
+from fixture import FAKE_AUDIT, GATE, Fixture, git  # noqa: E402  (the fixture lives with the skill so its selftest can use it)
 
 RECORD_SWEEP = "`gate record sweep --dir <work folder> --new-cmd '<capture cmd>' --base <branch>`"
 
@@ -35,8 +37,8 @@ class GateTests(unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls.tmp.cleanup()
 
-    def world(self) -> Fixture:
-        return self.honest.copy(Path(self.tmp.name) / self.id().rsplit('.', 1)[-1])
+    def world(self, suffix: str = '') -> Fixture:
+        return self.honest.copy(Path(self.tmp.name) / (self.id().rsplit('.', 1)[-1] + suffix))
 
     def assertFails(self, f: Fixture, check: str, words: str) -> None:
         code, checks = f.check()
@@ -481,6 +483,123 @@ class GateTests(unittest.TestCase):
         self.assertEqual((sweep['status'], sweep['detail']),
                          ('FAIL', f'no sweep receipt on {f.head()[:12]}; this repo tracks checkpoints.json '
                                   f'(port/checkpoints.json), so run {RECORD_SWEEP} after the last commit'))
+
+    # -- sweep scope: a contract's sweep_paths -----------------------------------------
+    def requiring(self, f: Fixture, cwd: Path) -> list[str]:
+        """Call the gate's sweep_contracts_requiring on the PR's merge base, with the process in cwd."""
+        loader = importlib.machinery.SourceFileLoader('tstack_gate', str(GATE))
+        spec = importlib.util.spec_from_loader('tstack_gate', loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        old = os.getcwd()
+        os.chdir(cwd)
+        try:
+            return mod.sweep_contracts_requiring(f.base())
+        finally:
+            os.chdir(old)
+
+    def test_sweep_skip_allowed_when_sweep_paths_untouched(self) -> None:
+        f = self.world()
+        f.contract_on_main({'stages': [], 'sweep_paths': ['port/', 'lib/app.py', 'app.py.bak', 'ap', 'app.py/']})
+        self.assertEqual(self.requiring(f, f.work / 'port'), [])
+        proc = f.gate('record', 'sweep', '--skip-reason', 'the change is outside the contract', cwd=f.work / 'port')
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        code, checks = f.check()
+        self.assertEqual(code, 0, checks)
+        self.assertEqual(checks['sweep'], ('PASS', 'skipped (the change is outside the contract)'))
+
+    def test_sweep_missing_names_sweep_paths_when_untouched(self) -> None:
+        f = self.world()
+        f.contract_on_main({'stages': [], 'sweep_paths': ['port/']})
+        self.assertFailsExactly(f, 'sweep', f'no sweep receipt on {f.head()[:12]}; run {RECORD_SWEEP} (or '
+                                            '`gate record sweep --skip-reason "<why>"`, since no checkpoints.json '
+                                            'lists a path this PR changes in its sweep_paths) after the last commit')
+
+    def test_sweep_required_when_pr_touches_a_covered_file(self) -> None:
+        for i, paths in enumerate((['app.py'], ['lib/', 'app.py'])):
+            with self.subTest(paths=paths):
+                f = self.world(f'-{i}')
+                f.contract_on_main({'stages': [], 'sweep_paths': paths})
+                self.assertEqual(self.requiring(f, f.work), ['port/checkpoints.json'])
+                proc = f.gate('record', 'sweep', '--skip-reason', 'no time')
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                self.assertIn('tracks checkpoints.json (port/checkpoints.json)', proc.stderr)
+                self.assertFails(f, 'sweep', 'this repo tracks checkpoints.json (port/checkpoints.json)')
+
+    def test_sweep_required_when_a_directory_prefix_covers_a_changed_file(self) -> None:
+        f = self.world()
+        f.contract_on_main({'stages': [], 'sweep_paths': ['lib/']})
+        (f.work / 'lib').mkdir()
+        (f.work / 'lib' / 'util.py').write_text('X = 1\n')
+        git(f.work, 'add', 'lib/util.py')
+        git(f.work, 'commit', '-qm', 'lib')
+        self.assertEqual(self.requiring(f, f.work / 'lib'), ['port/checkpoints.json'])
+
+    def test_sweep_required_when_a_covered_file_is_renamed_away(self) -> None:
+        f = self.world()
+        f.contract_on_main({'stages': [], 'sweep_paths': ['app.py']})
+        # Reset the PR to touch only a rename of a covered file: git diff names only the new path unless renames are off.
+        git(f.work, 'reset', '-q', '--hard', 'origin/main')
+        git(f.work, 'mv', 'app.py', 'calc.py')
+        git(f.work, 'commit', '-qm', 'rename')
+        self.assertEqual(self.requiring(f, f.work), ['port/checkpoints.json'])
+
+    def test_sweep_required_when_the_contract_itself_changes(self) -> None:
+        f = self.world()
+        f.contract_on_main({'stages': [], 'sweep_paths': ['lib/']})
+        (f.work / 'port' / 'checkpoints.json').write_text(json.dumps({'stages': [{'name': 'parse'}],
+                                                                      'sweep_paths': ['lib/']}) + '\n')
+        git(f.work, 'commit', '-qam', 'edit the contract')
+        git(f.work, 'push', '-q')
+        f.set_github()
+        f.record_all(sweep=False)
+        self.assertEqual(self.requiring(f, f.work), ['port/checkpoints.json'])
+        proc = f.gate('record', 'sweep', '--skip-reason', 'no time')
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn('tracks checkpoints.json (port/checkpoints.json)', proc.stderr)
+        self.assertFails(f, 'sweep', 'this repo tracks checkpoints.json (port/checkpoints.json)')
+
+    def test_sweep_required_for_a_contract_without_valid_sweep_paths(self) -> None:
+        for i, contract in enumerate(({'stages': []}, {'sweep_paths': []}, {'sweep_paths': 'lib/'},
+                                      {'sweep_paths': ['lib/', '']}, {'sweep_paths': ['lib/', 3]},
+                                      {'sweep_paths': None}, ['lib/'])):
+            with self.subTest(contract=contract):
+                f = self.world(f'-{i}')
+                f.contract_on_main(contract)
+                self.assertEqual(self.requiring(f, f.work), ['port/checkpoints.json'])
+                proc = f.gate('record', 'sweep', '--skip-reason', 'no time')
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                self.assertIn('tracks checkpoints.json (port/checkpoints.json)', proc.stderr)
+                self.assertFails(f, 'sweep', 'this repo tracks checkpoints.json (port/checkpoints.json)')
+
+    def test_sweep_skip_not_enough_after_retarget_brings_the_contract_in(self) -> None:
+        # The skip was fine against main; against a base from before the contract existed, the PR adds it.
+        f = self.world()
+        before = f.base()
+        f.contract_on_main({'stages': [], 'sweep_paths': ['lib/']})
+        self.assertEqual(f.gate('record', 'sweep', '--skip-reason', 'outside the contract').returncode, 0)
+        git(f.work, 'push', '-q', 'origin', f'{before}:refs/heads/release')
+        git(f.work, 'fetch', '-q')
+        f.set_github(pr={'baseRefName': 'release'})
+        self.assertFails(f, 'sweep', 'this repo tracks checkpoints.json (port/checkpoints.json), so a skip is not enough')
+
+    def test_sweep_scope_without_a_merge_base_still_requires_the_sweep(self) -> None:
+        f = self.world()
+        f.contract_on_main({'stages': [], 'sweep_paths': ['lib/']})
+        self.assertEqual(f.gate('record', 'sweep', '--skip-reason', 'outside the contract').returncode, 0)
+        empty_tree = git(f.work, 'hash-object', '-t', 'tree', '/dev/null')
+        root = git(f.work, 'commit-tree', empty_tree, '-m', 'unrelated root')
+        git(f.work, 'push', '-q', 'origin', f'{root}:refs/heads/unrelated')
+        git(f.work, 'fetch', '-q')
+        f.set_github(pr={'baseRefName': 'unrelated'})
+        self.assertFails(f, 'sweep', 'cannot find a merge base of HEAD and origin/unrelated')
+
+    def test_sweep_skip_against_the_branch_itself_refused(self) -> None:
+        f = self.world()
+        f.contract_on_main({'stages': [], 'sweep_paths': ['app.py']})
+        proc = f.gate('record', 'sweep', '--skip-reason', 'nothing changed', '--base', 'feature')
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn('resolves to HEAD itself', proc.stderr)
 
     # -- test-integrity -----------------------------------------------------------
     def test_flag_without_a_ruling(self) -> None:

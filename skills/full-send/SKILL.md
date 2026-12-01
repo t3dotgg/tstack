@@ -89,8 +89,24 @@ commit, including a rebase, needs new proof, sweep and test-integrity receipts.
    compares them stage by stage. On an ordinary PR the old side is the PR's
    base (main) and the new side is the PR head. Every group of inputs whose
    output changed must be explained as intended in `groups.json`; anything
-   left unexplained is a regression. The sweep is required when the repo
-   tracks a `checkpoints.json` anywhere.
+   left unexplained is a regression. The sweep is required when a tracked
+   `checkpoints.json` (a contract) needs one for this PR, judged on the
+   files the PR changes since its merge-base with the base branch:
+   - the PR changes the contract file itself;
+   - the PR changes a file listed in the contract's `sweep_paths`; or
+   - the contract has no valid `sweep_paths`.
+
+   `sweep_paths` is an optional top-level list in the contract of paths
+   from the repo root. A path ending in `/` covers every file under that
+   folder; any other path covers exactly that file. Matching is literal:
+   no globs, `src/a.py` does not cover `src/a.py.bak`, and `src/` does not
+   cover `srcx/b.py`. A rename counts as changing both the old and the new
+   path. A missing key, an empty list, or a list with anything other than
+   non-empty strings means every PR needs the sweep. List every file the
+   contract's capture depends on, or leave the key out:
+   ```json
+   {"stages": [...], "sweep_paths": ["src/parser/", "src/lexer.py"]}
+   ```
    - **Old side.** In each of `run/`, `isolated/` and `directed/`, stamp the
      old side with `verify.py --cmd`, run from a clean, separate checkout of
      the base commit (the merge-base with main), not from the PR branch.
@@ -136,10 +152,14 @@ commit, including a rebase, needs new proof, sweep and test-integrity receipts.
      after a retarget. When the gate or the audit refuses, fix the
      regression or explain the change in `groups.json`, sweep again, and
      record again.
-   - **No `checkpoints.json`.** A recorded reason is enough:
-     `gate record sweep --skip-reason "<why>"`. The gate refuses a skip when
-     the repo tracks a `checkpoints.json`, and once a passing sweep is
-     recorded on the branch.
+   - **No contract needs it.** When the repo tracks no `checkpoints.json`,
+     or the PR changes no contract and no path in any contract's
+     `sweep_paths`, a recorded reason is enough:
+     `gate record sweep --skip-reason "<why>"` (pass `--base main` before
+     the PR exists). The gate refuses a skip when a contract needs the
+     sweep, and names it, and once a passing sweep is recorded on the
+     branch. If `gate check` cannot find the merge-base with the PR's base,
+     every contract needs the sweep.
    If the audit discloses old-side coverage it could not measure, the gate
    shows it on the sweep line; say so in the report.
 4. **Check the tests did not get weaker.** Use the `test-integrity` skill on
@@ -230,9 +250,9 @@ On the latest commit, the gate checks that:
 
 - the working tree is clean and the receipts are unedited;
 - the last run of each proof command passed;
-- the regression sweep's audit passed, when the repo tracks a
-  `checkpoints.json`; elsewhere a sweep or a recorded skip reason is on the
-  head;
+- the regression sweep's audit passed, when a tracked `checkpoints.json`
+  needs a sweep for this PR (see step 3 and `sweep_paths`); elsewhere a
+  sweep or a recorded skip reason is on the head;
 - the `test-integrity` scan, rerun now, finds only flags the judge ruled KEEP,
   and the judge is from another model family than you;
 - `sol-loop` approved, with a reviewer from another model family;

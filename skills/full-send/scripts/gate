@@ -3,7 +3,7 @@
 
   gate record proof -- <command...>
   gate record answer-key (--key FILE --runner CMD --files PATH... [--manifest FILE] [--redraw-cmd CMD] [--attempt N] | --skip-reason TEXT)
-  gate record sweep (--dir WORK_FOLDER --new-cmd CMD [--base BRANCH] | --skip-reason TEXT)
+  gate record sweep (--dir WORK_FOLDER --new-cmd CMD | --skip-reason TEXT) [--base BRANCH]
   gate record integrity --base BRANCH --author-model M [--judge-model M --rulings FILE|-]
   gate record review --model M --author-model M --verdict APPROVE|CHANGES --rounds N
   gate drop proof --reason TEXT -- <command...>
@@ -30,8 +30,11 @@ of run/, isolated/ and directed/: the old side must be stamped with verify.py --
 clean checkout of the merge-base of HEAD and origin/<base>, and --new-cmd, run from the repo root
 at HEAD with {contract}, {inputs}, {out} and {folder} filled in, must reproduce the folder's
 new.jsonl byte for byte. `check` fails the sweep if the PR's base has moved off that merge-base. Every group in each groups.json must be marked
-"intended": true with a non-empty "reason", or it is a regression. A repo that tracks any
-checkpoints.json needs a passing sweep on the head; elsewhere a skip reason is enough.
+"intended": true with a non-empty "reason", or it is a regression. A passing sweep on the head is
+needed when a tracked checkpoints.json needs one for this PR: the PR (from its merge-base with the
+base branch) changes the contract itself, or a file its top-level "sweep_paths" lists (a path ending
+in / covers every file under it, any other path exactly that file), or the contract has no valid
+sweep_paths. Elsewhere a skip reason is enough.
 
 `check` judges the current head without trusting anything it can recompute: it reruns
 the scan, and reads the PR's checks, reviews, threads and merge state from GitHub.
@@ -211,6 +214,39 @@ def tracked_checkpoints() -> list[str]:
     """Every file named checkpoints.json in HEAD's tree, wherever the gate runs from."""
     return sorted(p for p in git('ls-tree', '-rz', '--full-tree', '--name-only', 'HEAD').split('\0')
                   if p and Path(p).name == 'checkpoints.json')
+
+
+def _sweep_paths(contract: str) -> list[str] | None:
+    """The contract's sweep_paths at HEAD when present and valid (a non-empty list of non-empty strings),
+    else None: a missing key, an invalid value or an unreadable contract scopes it to every change."""
+    proc = run(['git', 'show', f'HEAD:{contract}'])
+    try:
+        data = json.loads(proc.stdout) if proc.returncode == 0 else None
+    except ValueError:
+        return None
+    paths = data.get('sweep_paths') if isinstance(data, dict) else None
+    if not isinstance(paths, list) or not paths or not all(isinstance(p, str) and p for p in paths):
+        return None
+    return paths
+
+
+def sweep_contracts_requiring(base: str) -> list[str]:
+    """The tracked checkpoints.json contracts (repo-root-relative, sorted) that need a regression sweep for the
+    change from base to HEAD: one whose own file changed, one without a valid sweep_paths, and one whose
+    sweep_paths cover a changed file. A path ending in / covers every file under it; any other path covers
+    exactly that file. Matching is literal, with no globs."""
+    contracts = tracked_checkpoints()
+    if not contracts:
+        return []
+    # --no-renames lists both sides of a rename; --no-relative keeps paths repo-root-relative whatever the cwd.
+    changed = {p for p in git('diff', '--name-only', '-z', '--no-renames', '--no-relative', base, 'HEAD').split('\0') if p}
+    requiring = []
+    for contract in contracts:
+        paths = _sweep_paths(contract)
+        if (contract in changed or paths is None
+                or any(c == p or (p.endswith('/') and c.startswith(p)) for p in paths for c in changed)):
+            requiring.append(contract)
+    return sorted(requiring)
 
 
 def unintended_groups(work: Path) -> list[str]:
@@ -445,6 +481,26 @@ def resolve_base(name: str) -> str:
     return git('merge-base', 'HEAD', ref)
 
 
+def sweep_base_name(given: str | None) -> str:
+    """The PR's base branch for the sweep step: --base when given, else the PR's base from gh."""
+    if given:
+        return given
+    try:
+        return json.loads(gh('pr', 'view', '--json', 'baseRefName').stdout)['baseRefName']
+    except (OSError, RuntimeError, ValueError, KeyError) as e:
+        why = (str(e).strip().splitlines() or [type(e).__name__])[0]
+        die(f'cannot read the PR base from gh ({why}); pass --base <target branch>, e.g. --base main')
+
+
+def sweep_old_commit(base_name: str, head: str) -> str:
+    """The merge-base of HEAD and the PR base, refusing a base that is HEAD itself."""
+    old_commit = resolve_base(base_name)
+    if old_commit == head:
+        die(f'--base {base_name} resolves to HEAD itself ({head[:12]}), so the sweep would compare the branch '
+            'with itself; pass the branch this PR merges into, e.g. --base main')
+    return old_commit
+
+
 def patch_id(rev: str, base_ref: str) -> str | None:
     """A fingerprint of the change rev makes on top of base_ref, unchanged by a rebase that applies cleanly."""
     base = run(['git', 'merge-base', rev, base_ref]).stdout.strip()
@@ -563,15 +619,20 @@ def cmd_record(args: argparse.Namespace) -> int:
         require_clean('sweep')
         if bool(args.dir) == bool(args.skip_reason is not None) or bool(args.dir) != bool(args.new_cmd):
             die('usage: gate record sweep --dir <work folder> --new-cmd CMD [--base BRANCH] '
-                '(or --skip-reason TEXT when the repo tracks no checkpoints.json)')
+                '(or --skip-reason TEXT [--base BRANCH] when no checkpoints.json needs a sweep for this PR)')
         path = receipts_path()
         if args.skip_reason is not None:
             reason = args.skip_reason.strip()
             if not reason:
                 die('--skip-reason must be non-empty')
+            # Only contracts this PR touches (their own file, or a path in their sweep_paths) need the sweep.
             contracts = tracked_checkpoints()
             if contracts:
+                contracts = sweep_contracts_requiring(
+                    sweep_old_commit(sweep_base_name(args.base), git('rev-parse', 'HEAD')))
+            if contracts:
                 die(f'this repo tracks checkpoints.json ({", ".join(contracts)}), so the sweep cannot be skipped; '
+                    f'this PR changes the contract or a path in its sweep_paths (or it has no valid sweep_paths); '
                     f'run the sweep with the old side on the PR base, then {RECORD_SWEEP}')
             with receipt_lock(path):
                 existing, chain_err = read_receipts(path)
@@ -589,17 +650,8 @@ def cmd_record(args: argparse.Namespace) -> int:
         if bad:
             die(f'{bad[0]}: every changed group must be marked intended with a reason, or it is a regression; '
                 f'fix it or explain it{f" ({len(bad) - 1} more)" if len(bad) > 1 else ""}', 1)
-        base_name = args.base
-        if not base_name:
-            try:
-                base_name = json.loads(gh('pr', 'view', '--json', 'baseRefName').stdout)['baseRefName']
-            except (OSError, RuntimeError, ValueError, KeyError) as e:
-                why = (str(e).strip().splitlines() or [type(e).__name__])[0]
-                die(f'cannot read the PR base from gh ({why}); pass --base <target branch>, e.g. --base main')
-        old_commit = resolve_base(base_name)
-        if old_commit == start_head:
-            die(f'--base {base_name} resolves to HEAD itself ({start_head[:12]}), so the sweep would compare the branch '
-                'with itself; pass the branch this PR merges into, e.g. --base main')
+        base_name = sweep_base_name(args.base)
+        old_commit = sweep_old_commit(base_name, start_head)
         sweep_old_side(work, base_name, old_commit)
         new_digest = sweep_new_side(work, args.new_cmd)
         proc = subprocess.run([sys.executable, checkpoints_audit_script(), '--handback', str(work), '--json'],
@@ -828,20 +880,41 @@ def evaluate(repo: str, number: int, *, auto: bool = False) -> list[Json]:
     except (RuntimeError, ValueError, KeyError) as e:
         add('github', False, f'cannot read {repo}#{number}: {e}')
 
-    # Sweep: a passing regression sweep on this head where the repo tracks a checkpoints.json; elsewhere a skip will do.
-    contracts = tracked_checkpoints()
+    # Sweep: a passing regression sweep on this head where a tracked checkpoints.json needs one for this PR (the PR
+    # changes the contract or a path in its sweep_paths, or it has no valid sweep_paths); elsewhere a skip will do.
+    # The PR base is the fetched remote branch only, as below. Without a merge base, every contract needs the sweep.
+    tracked = tracked_checkpoints()
+    contracts, scope_note = tracked, ''
+    if tracked:
+        scope_name = pr.get('baseRefName')
+        scope_sha = remote_base_sha(scope_name) if scope_name else None
+        scope_base = merge_base(scope_sha) if scope_sha else None
+        if scope_base:
+            contracts = sweep_contracts_requiring(scope_base)
+        elif scope_sha:
+            scope_note = (f' (cannot find a merge base of HEAD and origin/{scope_name}, so every contract needs the '
+                          'sweep; fetch the full history)')
+        elif scope_name:
+            scope_note = (f' (the PR base {scope_name} is not fetched, so every contract needs the sweep; '
+                          f'run `git fetch origin {scope_name}`)')
+        else:
+            scope_note = ' (the PR base is unknown, so every contract needs the sweep)'
     has_pass = chain_err is None and any(r.get('kind') == 'sweep' and r.get('ok') is True for r in receipts)
     sweeps = [r for r in on_head if r['kind'] in ('sweep', 'sweep_skip')]
     if not sweeps:
         add('sweep', False, f'no sweep receipt on {head[:12]}; ' + (
             f'this repo tracks checkpoints.json ({", ".join(contracts)}), so run {RECORD_SWEEP} after the last commit'
+            f'{scope_note}'
             if contracts else
+            f'run {RECORD_SWEEP} (or `gate record sweep --skip-reason "<why>"`, since no checkpoints.json lists a path '
+            'this PR changes in its sweep_paths) after the last commit'
+            if tracked else
             f'run {RECORD_SWEEP} (or `gate record sweep --skip-reason "<why>"` when the repo tracks no '
             'checkpoints.json) after the last commit'))
     elif sweeps[-1]['kind'] == 'sweep_skip':
         if contracts:
             add('sweep', False, f'this repo tracks checkpoints.json ({", ".join(contracts)}), so a skip is not enough; '
-                                f'run {RECORD_SWEEP} after the last commit')
+                                f'run {RECORD_SWEEP} after the last commit{scope_note}')
         elif has_pass:
             add('sweep', False, 'skip cannot override an earlier passing sweep on this branch')
         else:
@@ -1064,8 +1137,9 @@ def main(argv: list[str] | None = None) -> int:
                                       '({folder} is that name) and requires each output to equal that folder\'s new.jsonl')
     rs.add_argument('--base', help='the PR\'s base branch, e.g. main (default: the PR\'s base, from gh); the old side '
                                    'must be built from its merge-base with HEAD')
-    rs.add_argument('--skip-reason', help='why there is no sweep (refused when the repo tracks a checkpoints.json, '
-                                          'or once a passing sweep receipt exists on the branch)')
+    rs.add_argument('--skip-reason', help='why there is no sweep (refused when a tracked checkpoints.json needs one '
+                                          'for this PR: the PR changes it or a path in its sweep_paths, or it has no '
+                                          'valid sweep_paths; and once a passing sweep receipt exists on the branch)')
     ri = rsub.add_parser('integrity', help='rescan and record the test-integrity judge\'s rulings')
     ri.add_argument('--base', required=True, help='the PR\'s base branch, e.g. main')
     ri.add_argument('--author-model', required=True, help='the model that wrote the change, as the harness names it')

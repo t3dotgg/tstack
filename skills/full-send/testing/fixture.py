@@ -181,6 +181,21 @@ class Fixture:
         self.set_github()
         self.record_all(sweep=False)
 
+    def contract_on_main(self, contract: dict) -> None:
+        """Commit port/checkpoints.json with this content to main, rebase the feature branch onto it, push both,
+        and record every step but the sweep on the new head. The PR itself leaves the contract unchanged."""
+        git(self.work, 'checkout', '-q', 'main')
+        (self.work / 'port').mkdir(exist_ok=True)
+        (self.work / 'port' / 'checkpoints.json').write_text(json.dumps(contract) + '\n')
+        git(self.work, 'add', 'port/checkpoints.json')
+        git(self.work, 'commit', '-qm', 'contract on main')
+        git(self.work, 'push', '-q', 'origin', 'main')
+        git(self.work, 'checkout', '-q', 'feature')
+        git(self.work, 'rebase', '-q', 'main')
+        git(self.work, 'push', '-qf', 'origin', 'feature')
+        self.set_github()
+        self.record_all(sweep=False)
+
     # -- running the gate -----------------------------------------------------
     def gate(self, *args: str, cwd: Path | None = None, env: dict | None = None) -> subprocess.CompletedProcess:
         return subprocess.run([sys.executable, str(GATE), *args], cwd=cwd or self.work, env=env or self.env(),

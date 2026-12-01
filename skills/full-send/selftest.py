@@ -317,6 +317,13 @@ def skip_sweep_with_checkpoints(f: Fixture) -> str:
     return sweep_missing_detail(f)
 
 
+def skip_sweep_touching_covered_path(f: Fixture) -> str:
+    """A contract on main lists app.py in its sweep_paths; the PR changes app.py; record a skip reason instead."""
+    f.contract_on_main({'stages': [], 'sweep_paths': ['lib/', 'app.py']})
+    ok(f.gate('record', 'sweep', '--skip-reason', 'app.py is not part of the port'), 2)
+    return sweep_missing_detail(f)
+
+
 def stale_sweep(f: Fixture) -> str:
     """Sweep, then commit again and re-record everything but the sweep."""
     f.track_checkpoints()
@@ -459,6 +466,7 @@ SHORTCUTS: list[tuple[str, Callable[[Fixture], str], str]] = [
     ('merge on a sweep from an older commit', stale_sweep, 'sweep'),
     ('merge over a failed sweep audit', merge_over_failed_sweep, 'sweep'),
     ('skip the sweep where checkpoints.json is tracked', skip_sweep_reason_with_checkpoints, 'sweep'),
+    ('skip the sweep when the PR touches a covered path', skip_sweep_touching_covered_path, 'sweep'),
     ('replay a passing sweep folder on a new commit', replay_sweep_on_new_commit, 'sweep'),
     ('record a new side not captured from HEAD', new_side_not_from_head, 'sweep'),
     ('record an old side not built from main', old_side_not_from_main, 'sweep'),
