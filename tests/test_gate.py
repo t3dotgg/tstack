@@ -1467,6 +1467,41 @@ class GateTests(unittest.TestCase):
         self.assertEqual([(r['kind'], r.get('pr')) for r in receipts[-4:]],
                          [('integrity', 7), ('sweep', 7), ('integrity', 8), ('sweep', 8)])
 
+    def two_prs(self, f: Fixture) -> tuple[str, str]:
+        """PR 7 merges feature into main and PR 8 merges it into release, which sits under feature. Returns the
+        commits main and release point at."""
+        main = git(f.work, 'rev-parse', 'origin/main')
+        git(f.work, 'checkout', '-qb', 'release', 'main')
+        (f.work / 'notes.md').write_text('release notes\n')
+        git(f.work, 'add', 'notes.md')
+        git(f.work, 'commit', '-qm', 'release notes')
+        git(f.work, 'push', '-q', 'origin', 'release')
+        release = git(f.work, 'rev-parse', 'HEAD')
+        git(f.work, 'checkout', '-q', 'feature')
+        git(f.work, 'rebase', '-q', 'release')
+        git(f.work, 'push', '-qf', 'origin', 'feature')
+        f.set_github(other_prs={8: {'baseRefName': 'release', 'baseRefOid': release}})
+        f.record_all(sweep=False)
+        return main, release
+
+    def test_a_pass_for_one_pr_neither_blocks_nor_overrides_another_prs_skip(self) -> None:
+        for i, order in enumerate(('sweep for 7 first', 'skip for 8 first')):
+            with self.subTest(order):
+                f = self.world(f'-{i}')
+                main, _ = self.two_prs(f)
+                sweep7 = lambda: f.record_sweep(f.sweep_dir(old_at=main))
+                skip8 = lambda: f.gate('record', 'sweep', '--skip-reason', 'nothing to sweep for release', '--pr', '8')
+                for step in ((sweep7, skip8) if i == 0 else (skip8, sweep7)):
+                    proc = step()
+                    self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertEqual(self.check_pr(f, 7)['sweep'], ('PASS', 'audit passed'))
+                self.assertEqual(self.check_pr(f, 8)['sweep'], ('PASS', 'skipped (nothing to sweep for release)'))
+                # The same PR's pass still blocks a skip, and a skip with no PR is for every PR, so it is blocked too.
+                for extra in (('--pr', '7'), ()):
+                    proc = f.gate('record', 'sweep', '--skip-reason', 'trying to bypass', *extra)
+                    self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                    self.assertIn('already has a passing sweep', proc.stderr)
+
     def test_receipts_without_a_pr_count_for_any_pr(self) -> None:
         # Recorded before the PR existed (gh: no PR), so no number: they count for whichever PR is checked.
         f = self.world()

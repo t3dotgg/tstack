@@ -632,6 +632,11 @@ def for_pr(r: Json, number: int) -> bool:
     return r.get('pr') is None or r.get('pr') == number
 
 
+def same_pr(a: Json, b: Json) -> bool:
+    """Whether two receipts can be for the same PR: a receipt with no number is for every PR."""
+    return a.get('pr') is None or for_pr(b, a['pr'])
+
+
 def patch_id(rev: str, base_ref: str) -> str | None:
     """A fingerprint of the change rev makes on top of base_ref, unchanged by a rebase that applies cleanly."""
     base = run(['git', 'merge-base', rev, base_ref]).stdout.strip()
@@ -771,7 +776,8 @@ def cmd_record(args: argparse.Namespace) -> int:
                 existing, chain_err = read_receipts(path)
                 if chain_err:
                     die(chain_err)
-                if any(r.get('kind') == 'sweep' and r.get('ok') is True for r in existing):
+                # Only a passing sweep for the PR this skip is for blocks it; another PR on the head is judged alone.
+                if any(r.get('kind') == 'sweep' and r.get('ok') is True and same_pr(r, {'pr': skip_pr}) for r in existing):
                     die('cannot record --skip-reason on a branch that already has a passing sweep receipt')
                 append_receipt_unlocked('sweep_skip', {'reason': reason, 'pr': skip_pr}, path=path)
             return 0
@@ -1037,7 +1043,8 @@ def evaluate(repo: str, number: int, *, auto: bool = False) -> list[Json]:
         scope_base, scope_err = pr_scope_base(pr)
         if scope_base:
             contracts = sweep_contracts_requiring(scope_base)
-    has_pass = chain_err is None and any(r.get('kind') == 'sweep' and r.get('ok') is True for r in receipts)
+    has_pass = chain_err is None and any(r.get('kind') == 'sweep' and r.get('ok') is True and for_pr(r, number)
+                                         for r in receipts)
     sweeps = [r for r in on_head if r['kind'] in ('sweep', 'sweep_skip') and for_pr(r, number)]
     if scope_err:
         add('sweep', False, scope_err)
