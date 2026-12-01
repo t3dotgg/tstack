@@ -146,11 +146,13 @@ class Fixture:
 
     def sweep_dir(self, name: str = 'sweep', *, ok: bool = True, exit: int | None = None,
                   unaudited: list | None = None, old_at: str | None = None, stamps: dict | None = None,
-                  groups: list | None = None, isolated_dir: bool = True, audit_isolated: str | None = None) -> Path:
+                  groups: list | None = None, isolated_dir: bool = True, audit_isolated: str | None = None,
+                  na_reason: str | None = None, na_tool: str | None = None) -> Path:
         """A sweep work folder outside the repo. In each of run/, isolated/ and directed/: the old side stamped
         with --cmd from a clean checkout of the PR base (or old_at; stamps overrides a folder's stamp), the new
         side captured from the current head, and every changed group explained. Plus the fake audit's answer.
-        isolated_dir=False leaves out isolated/; audit_isolated is the audit's "isolated" value, if any."""
+        isolated_dir=False leaves out isolated/; audit_isolated is the audit's "isolated" value, if any, and
+        na_reason and na_tool its isolated_na_reason and isolated_na_tool."""
         d = self.root / name
         old = self.old_checkout(old_at or self.base())
         for sub in self.FOLDERS:
@@ -175,6 +177,10 @@ class Fixture:
         control = {'ok': ok, 'exit': (0 if ok else 1) if exit is None else exit, 'coverage_unaudited': unaudited or []}
         if audit_isolated is not None:
             control['isolated'] = audit_isolated
+        if na_reason is not None:
+            control['isolated_na_reason'] = na_reason
+        if na_tool is not None:
+            control['isolated_na_tool'] = na_tool
         (d / 'fake_audit.json').write_text(json.dumps(control))
         return d
 

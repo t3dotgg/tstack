@@ -296,6 +296,83 @@ class GateTests(unittest.TestCase):
                 self.assertEqual(proc.stderr, expected)
                 self.assertEqual(log.read_bytes(), before)
 
+    def test_sweep_folders_changed_while_checking_refused(self) -> None:
+        # The folder set is checked again just before the receipt is written: a sweep folder that appears or
+        # disappears while the new side is captured or the audit runs refuses the sweep.
+        for i, (isolated_dir, audit, shell) in enumerate((
+                (False, 'NA', 'mkdir -p {d}/isolated'),
+                (True, None, 'if [ {folder} = directed ]; then rm -rf {d}/isolated; fi'))):
+            with self.subTest(isolated_dir=isolated_dir):
+                f = self.world(f'-{i}')
+                d = f.sweep_dir(isolated_dir=isolated_dir, audit_isolated=audit)
+                log = next((f.work / '.git' / 'tstack-gate').rglob('receipts.jsonl'))
+                before = log.read_bytes()
+                cmd = shell.replace('{d}', shlex.quote(str(d))) + '; ' + f.new_cmd()
+                proc = f.record_sweep(d, new_cmd=cmd)
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertEqual(proc.stderr, 'gate: isolated/ was added or removed while the gate checked the sweep, '
+                                              f'so the folders it checked are not the ones there now; sweep again, then '
+                                              f'{RECORD_SWEEP}\n')
+                self.assertEqual(log.read_bytes(), before)
+
+    def edit_last_receipt(self, f: Fixture, change) -> None:
+        """Hand-edit the last receipt and rewrite the chain tip to match, so the chain stays valid."""
+        log = next((f.work / '.git' / 'tstack-gate').rglob('receipts.jsonl'))
+        lines = log.read_text().splitlines()
+        last = json.loads(lines[-1])
+        change(last)
+        lines[-1] = json.dumps(last, sort_keys=True)
+        log.write_text('\n'.join(lines) + '\n')
+        log.with_suffix('.tip').write_text(hashlib.sha256(lines[-1].encode()).hexdigest() + '\n')
+
+    def test_sweep_receipt_folders_must_match_its_isolated_value(self) -> None:
+        def to_swept(r: dict) -> None:
+            r['isolated'] = 'swept'
+
+        def to_legacy(r: dict) -> None:
+            del r['isolated']
+
+        def add_isolated_digest(r: dict) -> None:
+            r['new_sha256']['isolated'] = r['new_sha256']['run']
+
+        def drop_directed(r: dict) -> None:
+            del r['new_sha256']['directed']
+
+        cases = ((False, 'NA', to_swept, "isolated 'swept'", 'directed, run'),
+                 (False, 'NA', to_legacy, 'no isolated value', 'directed, run'),
+                 (False, 'NA', add_isolated_digest, "isolated 'NA'", 'directed, isolated, run'),
+                 (False, 'NA', drop_directed, "isolated 'NA'", 'run'),
+                 (True, None, to_legacy, 'no isolated value', 'directed, isolated, run'))
+        for i, (isolated_dir, audit, change, said, keys) in enumerate(cases):
+            with self.subTest(change=change.__name__, isolated_dir=isolated_dir):
+                f = self.world(f'-{i}')
+                self.assertEqual(f.record_sweep(f.sweep_dir(isolated_dir=isolated_dir, audit_isolated=audit)).returncode, 0)
+                self.edit_last_receipt(f, change)
+                if change is to_legacy and isolated_dir:
+                    # A legacy receipt with all three digests is still fine.
+                    self.assertEqual(f.check()[1]['sweep'], ('PASS', 'audit passed'))
+                    continue
+                self.assertFailsExactly(f, 'sweep', f"the sweep receipt on {f.head()[:12]} has folders {keys}, which do "
+                                                    f'not match {said}; sweep again, then {RECORD_SWEEP}')
+
+    def test_sweep_na_reason_and_tool_recorded_and_shown(self) -> None:
+        f = self.world()
+        d = f.sweep_dir(isolated_dir=False, audit_isolated='NA', na_reason='old side from record.ts writes no depth',
+                        na_tool='record.ts')
+        self.assertEqual(f.record_sweep(d).returncode, 0)
+        r = self.last_receipt(f)
+        self.assertEqual((r['isolated'], r['isolated_na_reason'], r['isolated_na_tool']),
+                         ('NA', 'old side from record.ts writes no depth', 'record.ts'))
+        self.assertEqual(f.check()[1]['sweep'],
+                         ('PASS', 'audit passed (isolated sweep not applicable: old side from record.ts writes no depth)'))
+        g = self.world('-tool-not-named')
+        d = g.sweep_dir(isolated_dir=False, audit_isolated='NA', na_reason='the old side writes no depth',
+                        na_tool='record.ts')
+        self.assertEqual(g.record_sweep(d).returncode, 0)
+        self.assertEqual(g.check()[1]['sweep'],
+                         ('PASS', 'audit passed (isolated sweep not applicable: the old side writes no depth, '
+                                  'from record.ts)'))
+
     def test_sweep_audit_failed(self) -> None:
         f = self.world()
         proc = f.record_sweep(f.sweep_dir(ok=False))

@@ -309,6 +309,29 @@ def sweep_folders(work: Path) -> tuple[str, ...]:
 RECORD_SWEEP = "`gate record sweep --dir <work folder> --new-cmd '<capture cmd>' --base <branch>`"
 
 
+def receipt_folder_mismatch(r: Json) -> str | None:
+    """Why a sweep receipt's new_sha256 folders don't fit its isolated value, or None. "NA" means exactly run and
+    directed; "swept", and a receipt from before the field existed, mean all three."""
+    iso = r.get('isolated')
+    keys = sorted(r['new_sha256']) if isinstance(r.get('new_sha256'), dict) else []
+    expected = {'NA': ['directed', 'run'], 'swept': ['directed', 'isolated', 'run'],
+                None: ['directed', 'isolated', 'run']}.get(iso) if iso is None or isinstance(iso, str) else None
+    if keys == expected:
+        return None
+    said = 'no isolated value' if iso is None else f'isolated {iso!r}'
+    return f'has folders {", ".join(keys) or "(none)"}, which do not match {said}'
+
+
+def na_note(r: Json) -> str:
+    """How gate check shows an isolated sweep that was not applicable, with the audit's reason when it gave one."""
+    if r.get('isolated') != 'NA':
+        return ''
+    reason, tool = r.get('isolated_na_reason'), r.get('isolated_na_tool')
+    if not reason:
+        return ' (isolated sweep not applicable)'
+    return f' (isolated sweep not applicable: {reason}{f", from {tool}" if tool and tool not in reason else ""})'
+
+
 def sweep_old_side(work: Path, folders: tuple[str, ...], base_name: str, expected: str) -> None:
     """Every sweep folder's old side must be a verify.py --cmd stamp run from a clean checkout of the base commit."""
     for sub in folders:
@@ -770,14 +793,20 @@ def cmd_record(args: argparse.Namespace) -> int:
             print(f'{c.get("status")} {c.get("name")}: {c.get("detail")}')
         unaudited = result.get('coverage_unaudited') or []
         print(f'AUDIT {"PASS" if passed else "FAIL"}{unaudited_note(unaudited) if passed else ""}')
+        na_detail = {k: result[k] for k in ('isolated_na_reason', 'isolated_na_tool')
+                     if na and isinstance(result.get(k), str) and result[k].strip()}
         with receipt_lock(path):
             require_clean('sweep')
             if git('rev-parse', 'HEAD') != start_head or receipts_path() != path:
                 die('HEAD or branch changed while the sweep audit ran; record it again', 1)
+            # The folders were chosen before the new side and the audit ran; the receipt must describe what is there now.
+            if sweep_folders(work) != folders:
+                die('isolated/ was added or removed while the gate checked the sweep, so the folders it checked are '
+                    f'not the ones there now; sweep again, then {RECORD_SWEEP}', 1)
             append_receipt_unlocked('sweep', {
                 'dir': str(work), 'ok': passed, 'audit_sha256': hashlib.sha256(proc.stdout).hexdigest(),
                 'coverage_unaudited': unaudited, 'new_cmd': args.new_cmd, 'new_sha256': new_digest,
-                'base': base_name, 'old_commit': old_commit, 'isolated': 'NA' if na else 'swept',
+                'base': base_name, 'old_commit': old_commit, 'isolated': 'NA' if na else 'swept', **na_detail,
             }, head=start_head, path=path)
         return 0 if passed else 1
     if args.step == 'integrity':
@@ -1015,6 +1044,9 @@ def evaluate(repo: str, number: int, *, auto: bool = False) -> list[Json]:
             add('sweep', False, 'skip cannot override an earlier passing sweep on this branch')
         else:
             add('sweep', True, f'skipped ({sweeps[-1]["reason"]})')
+    elif sweeps[-1]['kind'] == 'sweep' and receipt_folder_mismatch(sweeps[-1]):
+        add('sweep', False, f'the sweep receipt on {head[:12]} {receipt_folder_mismatch(sweeps[-1])}; sweep again, '
+                            f'then {RECORD_SWEEP}')
     elif sweeps[-1].get('ok') is not True:
         add('sweep', False, f'the sweep audit failed on {head[:12]}; fix the regressions or explain them in groups.json, '
                             f'sweep again, then {RECORD_SWEEP}')
@@ -1029,8 +1061,8 @@ def evaluate(repo: str, number: int, *, auto: bool = False) -> list[Json]:
             add('sweep', False, f"sweep's old side is {str(sweeps[-1].get('old_commit'))[:12]}, but this PR's base is now "
                                 f'{now_base[:12]}; sweep again, then {RECORD_SWEEP}')
         else:
-            add('sweep', True, 'audit passed' + (' (isolated sweep not applicable)' if sweeps[-1].get('isolated') == 'NA'
-                                                 else '') + unaudited_note(sweeps[-1].get('coverage_unaudited') or []))
+            add('sweep', True, 'audit passed' + na_note(sweeps[-1])
+                + unaudited_note(sweeps[-1].get('coverage_unaudited') or []))
 
     # test-integrity: the last receipt on this head, on the PR's base, rules KEEP on every flag the scan finds now.
     integ = [r for r in on_head if r['kind'] == 'integrity']
