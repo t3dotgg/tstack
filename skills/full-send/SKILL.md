@@ -113,30 +113,54 @@ commit, including a rebase, needs new proof, sweep and test-integrity receipts.
    ```json
    {"stages": [...], "sweep_paths": ["src/parser/", "src/lexer.py"]}
    ```
+   - **Run it with `sweep.py`.** For a Python project, the checkpoints
+     skill's `sweep.py` does every step below in one command, from a clean
+     checkout of the PR head:
+     ```sh
+     python3 <checkpoints>/sweep.py --contract checkpoints.json --base main --work <work folder> --python-path src
+     ```
+     It needs `sweep_samples` (and optionally `sweep_probes`) in the
+     contract, and a work folder outside the repo that doesn't exist yet. It
+     exits 0 when nothing changed and 1 when groups need a decision. It writes
+     one brief per `run/` group in `<work>/briefs/` and a `<work>/WORKERS.md`
+     that batches those briefs by stage and field and names any other folder
+     with groups; read `isolated/groups.json` and `directed/groups.json` for
+     regressions only those folders show. It ends by printing the
+     `gate record sweep` command, with the gate's location on the line
+     before, to run once every group and warning in every folder's
+     `groups.json` is decided. Send one worker per batch in `WORKERS.md` (and
+     per regression in the other folders) to fix it. To sweep again: commit
+     the fix, remove the old worktree the last run printed
+     (`git worktree remove <path>`), and run `sweep.py` into a new work
+     folder outside the repo; keep that run's old worktree until the gate has
+     recorded the sweep, because the gate replays it. The steps below are
+     what it does, for other languages or when it refuses.
    - **Old side.** In each sweep folder (`run/`, `isolated/`, `directed/`), stamp the
      old side with `verify.py --cmd`, run from a clean, separate checkout of
      the base commit (the merge-base with main), not from the PR branch.
      Untracked build output in that checkout is fine. A `--path` stamp is
      refused, because the audit can only replay a `--cmd` old side byte for
-     byte. For a Python old side, wrap `capture_py.py` in `--cmd`. It needs a
-     passing stamp before it will capture, so stamp once with `--path` first.
-     From the old checkout, for `run/` and again for `directed/`
-     (`isolated/` copies `run/`'s stamp and old capture):
+     byte. For a Python old side, wrap `capture_py.py` in `--cmd`; run that
+     way it needs no earlier stamp. From the old checkout, for `run/` and
+     again for `directed/` (`isolated/` copies `run/`'s stamp and old
+     capture):
      ```sh
-     verify.py <work>/run/checkpoints.json <work>/run/inputs.jsonl --path src
-     verify.py <work>/run/checkpoints.json <work>/run/inputs.jsonl \
+     python3 <checkpoints>/verify.py <work>/run/checkpoints.json <work>/run/inputs.jsonl \
        --cmd 'python3 <checkpoints>/capture_py.py {contract} {inputs} --path src -o {out}'
-     python3 <checkpoints>/capture_py.py <work>/run/checkpoints.json \
+     env -u CHECKPOINTS_PERTURB python3 <checkpoints>/capture_py.py <work>/run/checkpoints.json \
        <work>/run/inputs.jsonl --path src -o <work>/run/old.jsonl
      ```
-     Under `--cmd`, `capture_py.py` stages are perturbed recorded-only, so
-     list them in the hand-back as the checkpoints skill asks. The gate
+     Under `--cmd`, `capture_py.py` perturbs plain stages live, the same
+     as under `--path`. The gate
      checks only the checkout's commit and its tracked files; a symlink in it
      that points outside the checkout is not checked.
    - **Groups.** Mark each group in `groups.json` `"intended": true` with a
-     `"reason"` that says why the output changed.
-   - **Record** on the final commit, with the work folder outside the repo or
-     ignored by git, so the tree stays clean:
+     `"reason"` that says why the output changed, and decide each warning
+     the way the checkpoints skill describes. Give the reviewer the work
+     folder in the review step, so it checks each change against its reason.
+   - **Record** on the final commit, with the work folder outside the repo
+     (`sweep.py` requires it; by hand, an ignored folder also keeps the tree
+     clean):
      `gate record sweep --dir <work folder> --new-cmd '<capture cmd>' --base main`.
      `--new-cmd` is the new side's capture command with `{contract}`,
      `{inputs}`, `{out}` and `{folder}` in it. The gate runs it from the repo
@@ -144,7 +168,7 @@ commit, including a rebase, needs new proof, sweep and test-integrity receipts.
      `directed`, so the command can switch on isolation. For a Python new
      side:
      ```sh
-     --new-cmd 'python3 <checkpoints>/capture_py.py {contract} {inputs} --path src -o {out} $(test {folder} = isolated && echo --isolated-from <work>/isolated/old.jsonl)'
+     --new-cmd 'if test {folder} = isolated; then set -- --isolated-from "<work>/isolated/old.jsonl"; else set --; fi; env -u CHECKPOINTS_PERTURB python3 <checkpoints>/capture_py.py {contract} {inputs} --path src -o {out} "$@"'
      ```
      Each output must equal that folder's `new.jsonl`. `--base` is the branch the PR merges into. Once the PR
      exists, the gate reads it from `gh` when you leave it out; before that,

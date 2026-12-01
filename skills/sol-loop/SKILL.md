@@ -73,12 +73,19 @@ Do not edit scoped files while review runs. Wait for the notice. Do not
 poll or start a second reviewer. Timeout, error, or no reply is not
 approval. On failure, cancel, verify stop, restart with the ledger.
 
-Round 1 brief (T3 children get no history):
+Round 1 brief (T3 children get no history). Include the bracketed
+"Behavior changes" line, without brackets, when the change has a
+regression sweep (full-send's sweep step); leave it out otherwise:
 
 ```
 Review only. Do not edit, commit, push, comment on PRs, or start subagents.
 Repo: <abs path> Base: <sha> Intent: <intent> Out of scope: <scope> Checks: <results>
 See: git diff <base> [-- <paths>]; git status --short (read untracked).
+[Behavior changes: <sweep work folder>/*/groups.json. For each group marked
+intended, check the diff matches its reason. The sweep covers only the stages
+in its contract: a behavior change in a covered stage that no group explains
+is a blocker; a change outside that coverage needs its own evidence (a test
+or proof named in Checks).]
 Read surrounding code. Find bugs, broken callers, mismatch with intent.
 Skip style unless it hides a bug. Hold to the smallest change. Flag code,
 tests, or guards the intent does not need. Other paths, rare cases, small
@@ -115,7 +122,9 @@ changed, or approval does not cover the current behavior diff. Use a fresh
 `delegate_task` in T3, a fresh `codex exec` on the CLI route, or follow up the
 saved native ID. Send the round 1 brief,
 the ledger (`fixed:` / `disagree:` / `declined:` + evidence), the same base
-diff, and the change since last round. Tell Sol: open ids and changed code only.
+diff, and the change since last round. If a behavior fix changed the code a
+sweep covers, sweep again first and give the new work folder in the
+"Behavior changes" line, so Sol never judges the diff against stale groups. Tell Sol: open ids and changed code only.
 Mark each old id `resolved` or `still open: <reason>`.
 
 ## 5. Stop and ship
