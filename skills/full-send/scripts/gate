@@ -10,8 +10,9 @@
   gate check [--pr N] [--repo owner/name] [--json] [--auto]
   gate merge [--pr N] [--repo owner/name] [--method squash|merge|rebase] [--auto]
 
---base is the PR's base branch (e.g. main); the gate scans from its merge-base with
-origin/<branch>. Models are named as the harness reports them (claude-opus-5-5,
+--base is the PR's base branch (e.g. main); the gate scans from the merge-base of HEAD
+and the base commit GitHub reports for the PR (before a PR exists, the fetched
+origin/<branch>), never a local branch or tag named like it. Models are named as the harness reports them (claude-opus-5-5,
 gpt-6.2-sol, gemini-4-neon, grok-4.7); families: anthropic (claude, opus, sonnet,
 haiku, fable), openai (gpt, sol, codex, o1/o3/o4), google (gemini, neon), xai (grok).
 The rulings file is the judge's reply: one line per flag, "T-xxxxxxxx KEEP|REPLACE|REVERT
@@ -543,39 +544,27 @@ def scan(base: str) -> list[str]:
     return [f['id'] for f in json.loads(proc.stdout)['flags']]
 
 
-def resolve_base(name: str) -> str:
-    """The commit the PR's diff starts from: the merge-base of HEAD and origin/<name> (or <name>)."""
-    ref = base_ref(name)
-    if ref is None:
-        die(f'cannot resolve base {name!r}; fetch it, and pass the PR\'s base branch, e.g. --base main')
-    return git('merge-base', 'HEAD', ref)
+def pr_base_commit(pr: Json) -> str | None:
+    """GitHub's current commit for the PR's base branch, when it is present locally."""
+    oid = pr.get('baseRefOid')
+    return oid if oid and run(['git', 'cat-file', '-e', f'{oid}^{{commit}}']).returncode == 0 else None
 
 
-def sweep_base_name(given: str | None) -> str:
-    """The PR's base branch for the sweep step: --base when given, else the PR's base from gh."""
-    if given:
-        return given
-    try:
-        return json.loads(gh('pr', 'view', '--json', 'baseRefName').stdout)['baseRefName']
-    except (OSError, RuntimeError, ValueError, KeyError) as e:
-        why = (str(e).strip().splitlines() or [type(e).__name__])[0]
-        die(f'cannot read the PR base from gh ({why}); pass --base <target branch>, e.g. --base main')
-
-
-def pr_scope_base(pr: Json) -> tuple[str | None, str | None]:
+def pr_scope_base(pr: Json, what: str = 'the sweep', redo: str = 'sweep') -> tuple[str | None, str | None]:
     """(merge-base of HEAD and the PR's base commit as GitHub reports it now, None) or (None, why not). A local
-    origin/<base> can be stale, for example after a stacked PR's base is rewound, so only baseRefOid counts."""
+    origin/<base> can be stale, for example after a stacked PR's base is rewound, and a local branch or tag named like
+    the base can point anywhere, so only baseRefOid counts."""
     name, oid = pr.get('baseRefName'), pr.get('baseRefOid')
     if not name:
-        return None, "cannot tell this PR's base, so the sweep cannot be checked against it"
+        return None, f"cannot tell this PR's base, so {what} cannot be checked against it"
     if not oid:
-        return None, f'GitHub did not report the commit of the PR base {name}, so the sweep cannot be checked against it'
-    if run(['git', 'cat-file', '-e', f'{oid}^{{commit}}']).returncode != 0:
+        return None, f'GitHub did not report the commit of the PR base {name}, so {what} cannot be checked against it'
+    if pr_base_commit(pr) is None:
         return None, f'fetch the PR base ({oid}): run `git fetch origin {name}`'
     mb = merge_base(oid)
     if mb is None:
         return None, (f'cannot find a merge base of HEAD and origin/{name} (shallow clone or unrelated history); '
-                      'fetch the full history, then sweep against the PR base')
+                      f'fetch the full history, then {redo} against the PR base')
     return mb, None
 
 
@@ -584,17 +573,18 @@ def pr_scope_base(pr: Json) -> tuple[str | None, str | None]:
 NO_PR = re.compile(r'no pull requests found for branch "(?:[^"\\\n]|\\.)+"')
 
 
-def skip_scope_base(given: str | None, head: str) -> str:
-    """The merge-base a sweep skip is judged on. With a PR, the same evidence gate check uses (pr_scope_base);
-    before one exists, --base, which must be fetched as origin/<base> (a local branch can point anywhere)."""
+def record_base(given: str | None, step: str, what: str, redo: str) -> tuple[str, str]:
+    """(the PR's base branch, the merge-base of HEAD and its base commit) for a step that records a receipt. With a
+    PR, the same evidence gate check uses (pr_scope_base), and --base, when given, must name the PR's base branch.
+    Only when gh says the branch has no PR does --base stand in, and then it must be fetched as origin/<base>: a local
+    branch or tag named like it can point anywhere. Any other gh failure refuses."""
     try:
         pr = json.loads(gh('pr', 'view', '--json', 'baseRefName,baseRefOid').stdout)
     except (OSError, RuntimeError, ValueError) as e:
-        # Only gh saying there is no PR lets --base stand in. An auth or network failure, a missing gh or output
-        # that is not JSON could hide a PR with another base.
+        # An auth or network failure, a missing gh or output that is not JSON could hide a PR with another base.
         why = (str(e).strip().splitlines() or [type(e).__name__])[0]
         if not (isinstance(e, RuntimeError) and NO_PR.fullmatch(str(e).strip())):
-            die(f"cannot read this branch's PR from gh ({why}); a sweep skip is judged on the PR's base, so fix gh "
+            die(f"cannot read this branch's PR from gh ({why}); {step} is judged on the PR's base, so fix gh "
                 '(install, auth, network) and record again')
         if not given:
             die(f'cannot read the PR base from gh ({why}); pass --base <target branch>, e.g. --base main')
@@ -605,27 +595,29 @@ def skip_scope_base(given: str | None, head: str) -> str:
         if mb is None:
             die(f'cannot find a merge base of HEAD and origin/{given} (shallow clone or unrelated history); '
                 'fetch the full history')
-    else:
-        if not isinstance(pr, dict):
-            die('cannot read the PR base from gh')
-        if given and pr.get('baseRefName') and given != pr['baseRefName']:
-            die(f"--base {given} is not this PR's base ({pr['baseRefName']}); pass --base {pr['baseRefName']} or leave it out")
-        mb, err = pr_scope_base(pr)
-        if err:
-            die(err)
+        return given, mb
+    if not isinstance(pr, dict):
+        die('cannot read the PR base from gh')
+    if given and pr.get('baseRefName') and given != pr['baseRefName']:
+        die(f"--base {given} is not this PR's base ({pr['baseRefName']}); pass --base {pr['baseRefName']} or leave it out")
+    mb, err = pr_scope_base(pr, what, redo)
+    if err:
+        die(err)
+    return pr['baseRefName'], mb
+
+
+def sweep_base(given: str | None, head: str, step: str) -> tuple[str, str]:
+    """record_base for the sweep, refusing a base that is HEAD itself."""
+    name, mb = record_base(given, step, 'the sweep', 'sweep')
     if mb == head:
-        die(f'--base {given or pr.get("baseRefName")} resolves to HEAD itself ({head[:12]}), so the sweep would '
-            'compare the branch with itself; pass the branch this PR merges into, e.g. --base main')
-    return mb
-
-
-def sweep_old_commit(base_name: str, head: str) -> str:
-    """The merge-base of HEAD and the PR base, refusing a base that is HEAD itself."""
-    old_commit = resolve_base(base_name)
-    if old_commit == head:
-        die(f'--base {base_name} resolves to HEAD itself ({head[:12]}), so the sweep would compare the branch '
+        die(f'--base {given or name} resolves to HEAD itself ({head[:12]}), so the sweep would compare the branch '
             'with itself; pass the branch this PR merges into, e.g. --base main')
-    return old_commit
+    return name, mb
+
+
+def skip_scope_base(given: str | None, head: str) -> str:
+    """The merge-base a sweep skip is judged on."""
+    return sweep_base(given, head, 'a sweep skip')[1]
 
 
 def patch_id(rev: str, base_ref: str) -> str | None:
@@ -776,8 +768,7 @@ def cmd_record(args: argparse.Namespace) -> int:
         if bad:
             die(f'{bad[0]}: every changed group must be marked intended with a reason, or it is a regression; '
                 f'fix it or explain it{f" ({len(bad) - 1} more)" if len(bad) > 1 else ""}', 1)
-        base_name = sweep_base_name(args.base)
-        old_commit = sweep_old_commit(base_name, start_head)
+        base_name, old_commit = sweep_base(args.base, start_head, 'a sweep')
         sweep_old_side(work, folders, base_name, old_commit)
         new_digest = sweep_new_side(work, folders, args.new_cmd)
         proc = subprocess.run([sys.executable, checkpoints_audit_script(), '--handback', str(work), '--json'],
@@ -826,7 +817,7 @@ def cmd_record(args: argparse.Namespace) -> int:
     if args.step == 'integrity':
         require_clean('scan')
         family(args.author_model)
-        base = resolve_base(args.base)
+        base = record_base(args.base, 'test-integrity', 'the test-integrity scan', 'rescan')[1]
         flags = scan(base)
         rulings: dict[str, str] = {}
         if flags:
@@ -877,14 +868,6 @@ def required_checks(repo: str, base: str) -> set[str]:
         if 'HTTP 404' not in str(e) and 'HTTP 403' not in str(e):
             raise
     return names
-
-
-def base_ref(name: str) -> str | None:
-    """origin/<name> when fetched, else a local <name>, else None."""
-    for ref in (f'origin/{name}', name):
-        if run(['git', 'rev-parse', '--verify', '--quiet', f'{ref}^{{commit}}']).returncode == 0:
-            return ref
-    return None
 
 
 def merge_base(commit: str) -> str | None:
@@ -1087,14 +1070,11 @@ def evaluate(repo: str, number: int, *, auto: bool = False) -> list[Json]:
         add('integrity', False, f'no test-integrity receipt on {head[:12]}; scan, judge, then `gate record integrity`')
     else:
         r = integ[-1]
-        ref = base_ref(pr['baseRefName']) if pr.get('baseRefName') else None
-        expected_base = merge_base(ref) if ref else None
-        if ref and expected_base is None:
-            add('integrity', False, f'cannot find a merge base of HEAD and {ref} (shallow clone or unrelated history); '
-                                    'fetch the full history, then rescan against the PR base')
-        elif pr.get('baseRefName') and ref is None:
-            add('integrity', False, f'the PR base {pr["baseRefName"]} is not fetched; run `git fetch origin {pr["baseRefName"]}`')
-        elif expected_base and r['base'] != expected_base:
+        # The PR's base is GitHub's base commit, never a local branch or tag named like it.
+        expected_base, base_err = pr_scope_base(pr, 'the test-integrity scan', 'rescan')
+        if base_err:
+            add('integrity', False, base_err)
+        elif r['base'] != expected_base:
             add('integrity', False, f'recorded on base {r["base"][:12]}, but the PR base is {expected_base[:12]}; '
                                     f'rescan with --base {pr["baseRefName"]}')
         else:
@@ -1114,7 +1094,7 @@ def evaluate(repo: str, number: int, *, auto: bool = False) -> list[Json]:
     reviews = [r for r in on_head if r['kind'] == 'review']
     carried = ''
     if not reviews and chain_err is None and pr.get('baseRefName'):
-        ref = base_ref(pr['baseRefName'])
+        ref = pr_base_commit(pr)  # GitHub's base commit; a local ref named like the base can point anywhere
         here = patch_id('HEAD', ref) if ref else None
         earlier = [r for r in receipts if r['kind'] == 'review' and here and patch_id(r['head'], ref) == here]
         if earlier:

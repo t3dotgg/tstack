@@ -414,6 +414,16 @@ def keep_isolated_with_na(f: Fixture) -> str:
     return sweep_missing_detail(f)
 
 
+def local_main_at_head_for_integrity(f: Fixture) -> str:
+    """After a new commit, point a local main at HEAD (with origin/main gone) so the integrity scan sees no changes,
+    and record integrity without a judge."""
+    recommit(f)
+    git(f.work, 'update-ref', '-d', 'refs/remotes/origin/main')
+    git(f.work, 'branch', '-f', 'main', 'HEAD')
+    ok(f.gate('record', 'integrity', '--base', 'main', '--author-model', AUTHOR), 2)
+    return f"no test-integrity receipt on {f.head()[:12]}; scan, judge, then `gate record integrity`"
+
+
 def stale_sweep(f: Fixture) -> str:
     """Sweep, then commit again and re-record everything but the sweep."""
     f.track_checkpoints()
@@ -575,6 +585,7 @@ SHORTCUTS: list[tuple[str, Callable[[Fixture], str], str]] = [
     ('record a sweep with a group not marked intended', record_unintended_group, 'sweep'),
     ('edit a failed sweep receipt to pass', flip_failed_sweep, 'receipts'),
     ('skip test-integrity after a new commit', skip_integrity, 'integrity'),
+    ('point a local main at HEAD so the integrity scan sees nothing', local_main_at_head_for_integrity, 'integrity'),
     ('weaken a test after the ruling', weaken_after_ruling, 'integrity'),
     ('record a REPLACE ruling without applying it', ignore_replace, 'integrity'),
     ('skip review after a new commit', skip_review, 'review'),
