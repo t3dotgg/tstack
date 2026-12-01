@@ -100,8 +100,11 @@ class Fixture:
             proc = sh('git', 'rev-parse', '--verify', '--quiet', f'refs/remotes/origin/{pr["baseRefName"]}^{{commit}}',
                       cwd=self.work, check=False)
             pr['baseRefOid'] = proc.stdout.strip() or None
+        # Other PRs on the same head branch, served only to `gh pr view N`: {number: fields that differ from pr}.
+        others = {str(n): {**pr, 'number': n, **fields} for n, fields in overrides.pop('other_prs', {}).items()}
         files = {
             'pr.json': pr,
+            'prs.json': others,
             'checks.json': overrides.pop('checks', [{'name': 'test', 'bucket': 'pass', 'link': 'https://ci/1'},
                                                     {'name': 'bot', 'bucket': 'pass', 'link': 'https://ci/2'}]),
             'required.json': overrides.pop('required', ['test']),

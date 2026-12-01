@@ -185,10 +185,12 @@ commit, including a rebase, needs new proof, sweep and test-integrity receipts.
    The reply is the judge's text, saved outside the repo or piped in with
    `--rulings -`. When the scan finds nothing, leave out `--judge-model` and
    `--rulings`. Name models as your harness reports them (`gate --help` lists
-   the families). `--base` must name the PR's base branch; the gate scans from
-   the base commit GitHub reports for the PR, never a local branch or tag
-   named like it, and refuses until that commit is fetched. Before the PR
-   exists, the base must be fetched as `origin/<branch>`.
+   the families). With a PR you can leave out `--base`; if you pass it, it
+   must name the PR's base branch. The gate scans from the base commit GitHub
+   reports for the PR, never a local branch or tag named like it, and refuses
+   until that commit is fetched. Before the PR exists, pass `--base` and have
+   it fetched as `origin/<branch>`. When the branch has more than one PR,
+   `--pr N` on `record` picks which PR's base to use.
 5. **Get feedback.** Use the `sol-loop` skill to verify changes. Put the
    `test-integrity` rulings in its brief's Checks line, so Sol doesn't ask to
    remove a test the judge required. The reviewer must be from another model
@@ -199,6 +201,10 @@ commit, including a rebase, needs new proof, sweep and test-integrity receipts.
    judges whether each change is really intended, and that the command runs
    the head's code rather than copying a saved capture. Record the outcome:
    `gate record review --model <reviewer> --author-model <you> --verdict APPROVE --rounds <n>`.
+   Before the PR exists, add `--base <branch>`, fetched as `origin/<branch>`.
+   The receipt pins the diff that was reviewed. It carries over a rebase that
+   leaves that diff the same, but not a change to the base that grows it,
+   such as a stacked PR's parent being rewound: then review again.
    If review led to fix commits, record proof, the sweep and integrity again for the
    final commit, review the fixes, and `gate record review` again; a REPLACE or REVERT applied now is a
    new commit too.

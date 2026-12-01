@@ -157,10 +157,12 @@ elif args[:2] == ['pr', 'checks']:
 elif args[:2] == ['pr', 'view']:
     # `gh pr view` with no number means the current branch's PR.
     positional = args[2] if len(args) > 2 and not args[2].startswith('-') else None
-    if positional is not None:
+    # prs.json holds other PRs on the same head branch, by number; only `gh pr view N` reaches them.
+    other = load('prs.json', {}).get(positional) if positional is not None else None
+    if positional is not None and other is None:
         check_target(positional)
     names = fields({'number', 'url', 'headRefName', 'baseRefName', 'baseRefOid', 'state'})
-    print(json.dumps({k: pr.get(k) for k in names}))
+    print(json.dumps({k: (other or pr).get(k) for k in names}))
 elif args[:2] == ['repo', 'view']:
     positional = args[2] if len(args) > 2 and not args[2].startswith('-') else None
     if positional not in (None, REPO):
