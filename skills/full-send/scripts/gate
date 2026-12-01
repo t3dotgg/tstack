@@ -3,7 +3,7 @@
 
   gate record proof -- <command...>
   gate record answer-key (--key FILE --runner CMD --files PATH... [--manifest FILE] [--redraw-cmd CMD] [--attempt N] | --skip-reason TEXT)
-  gate record sweep (--dir WORK_FOLDER --new-cmd CMD [--base BRANCH] | --skip-reason TEXT)
+  gate record sweep (--dir WORK_FOLDER --new-cmd CMD | --skip-reason TEXT) [--base BRANCH]
   gate record integrity --base BRANCH --author-model M [--judge-model M --rulings FILE|-]
   gate record review --model M --author-model M --verdict APPROVE|CHANGES --rounds N
   gate drop proof --reason TEXT -- <command...>
@@ -30,8 +30,11 @@ of run/, isolated/ and directed/: the old side must be stamped with verify.py --
 clean checkout of the merge-base of HEAD and origin/<base>, and --new-cmd, run from the repo root
 at HEAD with {contract}, {inputs}, {out} and {folder} filled in, must reproduce the folder's
 new.jsonl byte for byte. `check` fails the sweep if the PR's base has moved off that merge-base. Every group in each groups.json must be marked
-"intended": true with a non-empty "reason", or it is a regression. A repo that tracks any
-checkpoints.json needs a passing sweep on the head; elsewhere a skip reason is enough.
+"intended": true with a non-empty "reason", or it is a regression. A passing sweep on the head is
+needed when a checkpoints.json at HEAD or at the merge-base needs one for this PR: the PR (from its
+merge-base with the base commit GitHub reports) changes, deletes or renames the contract, or changes
+a file its top-level "sweep_paths" lists (a path ending in / covers every file under it, any other
+path exactly that file), or the contract has no valid sweep_paths. Elsewhere a skip reason is enough.
 
 `check` judges the current head without trusting anything it can recompute: it reruns
 the scan, and reads the PR's checks, reviews, threads and merge state from GitHub.
@@ -76,7 +79,7 @@ GH_QUERY = """
 query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
-      number url state isDraft headRefOid headRefName baseRefName mergeStateStatus mergeable reviewDecision
+      number url state isDraft headRefOid headRefName baseRefName baseRefOid mergeStateStatus mergeable reviewDecision
       author { login }
       latestReviews(last: 100) { nodes { state author { login } } }
       reviewThreads(last: 100) { nodes { isResolved path line comments(first: 1) { nodes { url } } } }
@@ -207,10 +210,72 @@ def checkpoints_audit_script() -> str:
     return script
 
 
+def git_z(*args: str) -> list[str]:
+    """The NUL-separated paths a git command prints, taken raw: no stripping and no newline conversion, so a
+    path that starts or ends with whitespace survives."""
+    proc = subprocess.run(['git', *args], capture_output=True)
+    if proc.returncode != 0:
+        die(f'git {" ".join(args)}: {proc.stderr.decode(errors="replace").strip()}')
+    return [os.fsdecode(p) for p in proc.stdout.split(b'\0') if p]
+
+
+def checkpoints_at(rev: str) -> list[str]:
+    """Every file named checkpoints.json in rev's tree, wherever the gate runs from."""
+    return sorted(p for p in git_z('ls-tree', '-rz', '--full-tree', '--name-only', rev)
+                  if Path(p).name == 'checkpoints.json')
+
+
 def tracked_checkpoints() -> list[str]:
     """Every file named checkpoints.json in HEAD's tree, wherever the gate runs from."""
-    return sorted(p for p in git('ls-tree', '-rz', '--full-tree', '--name-only', 'HEAD').split('\0')
-                  if p and Path(p).name == 'checkpoints.json')
+    return checkpoints_at('HEAD')
+
+
+def may_have_contracts() -> bool:
+    """Whether a checkpoints.json is at HEAD or anywhere in HEAD's history. When it is not, no merge-base can hold
+    one either, so a PR cannot need a sweep whatever its base; otherwise the base decides."""
+    if tracked_checkpoints():
+        return True
+    # --full-history walks every merge parent: default history simplification follows only a parent the merge is
+    # TREESAME to, which can skip a side (such as the PR's merge-base) that holds a contract the merge dropped.
+    proc = run(['git', 'rev-list', '-1', '--full-history', 'HEAD', '--', ':(top,glob)**/checkpoints.json'])
+    return proc.returncode != 0 or bool(proc.stdout.strip())
+
+
+def _sweep_paths(contract: str) -> list[str] | None:
+    """The contract's sweep_paths at HEAD when present and valid (a non-empty list of non-empty strings),
+    else None: a missing key, an invalid value, or a contract that is gone or unreadable (not UTF-8, not JSON)
+    scopes it to every change."""
+    proc = subprocess.run(['git', 'show', f'HEAD:{contract}'], capture_output=True)
+    if proc.returncode != 0:
+        return None
+    try:
+        data = json.loads(proc.stdout.decode('utf-8'))
+    except ValueError:  # UnicodeDecodeError is a ValueError
+        return None
+    paths = data.get('sweep_paths') if isinstance(data, dict) else None
+    if not isinstance(paths, list) or not paths or not all(isinstance(p, str) and p for p in paths):
+        return None
+    return paths
+
+
+def sweep_contracts_requiring(base: str) -> list[str]:
+    """The tracked checkpoints.json contracts (repo-root-relative, sorted) that need a regression sweep for the
+    change from base to HEAD: one whose own file changed, one without a valid sweep_paths, and one whose
+    sweep_paths cover a changed file. A path ending in / covers every file under it; any other path covers
+    exactly that file. Matching is literal, with no globs."""
+    # A contract at base but not at HEAD was deleted or renamed by the PR: its own path is in the diff, so it counts.
+    contracts = sorted(set(checkpoints_at(base)) | set(tracked_checkpoints()))
+    if not contracts:
+        return []
+    # --no-renames lists both sides of a rename; --no-relative keeps paths repo-root-relative whatever the cwd.
+    changed = set(git_z('diff', '--name-only', '-z', '--no-renames', '--no-relative', base, 'HEAD'))
+    requiring = []
+    for contract in contracts:
+        paths = _sweep_paths(contract)
+        if (contract in changed or paths is None
+                or any(c == p or (p.endswith('/') and c.startswith(p)) for p in paths for c in changed)):
+            requiring.append(contract)
+    return sorted(requiring)
 
 
 def unintended_groups(work: Path) -> list[str]:
@@ -445,6 +510,83 @@ def resolve_base(name: str) -> str:
     return git('merge-base', 'HEAD', ref)
 
 
+def sweep_base_name(given: str | None) -> str:
+    """The PR's base branch for the sweep step: --base when given, else the PR's base from gh."""
+    if given:
+        return given
+    try:
+        return json.loads(gh('pr', 'view', '--json', 'baseRefName').stdout)['baseRefName']
+    except (OSError, RuntimeError, ValueError, KeyError) as e:
+        why = (str(e).strip().splitlines() or [type(e).__name__])[0]
+        die(f'cannot read the PR base from gh ({why}); pass --base <target branch>, e.g. --base main')
+
+
+def pr_scope_base(pr: Json) -> tuple[str | None, str | None]:
+    """(merge-base of HEAD and the PR's base commit as GitHub reports it now, None) or (None, why not). A local
+    origin/<base> can be stale, for example after a stacked PR's base is rewound, so only baseRefOid counts."""
+    name, oid = pr.get('baseRefName'), pr.get('baseRefOid')
+    if not name:
+        return None, "cannot tell this PR's base, so the sweep cannot be checked against it"
+    if not oid:
+        return None, f'GitHub did not report the commit of the PR base {name}, so the sweep cannot be checked against it'
+    if run(['git', 'cat-file', '-e', f'{oid}^{{commit}}']).returncode != 0:
+        return None, f'fetch the PR base ({oid}): run `git fetch origin {name}`'
+    mb = merge_base(oid)
+    if mb is None:
+        return None, (f'cannot find a merge base of HEAD and origin/{name} (shallow clone or unrelated history); '
+                      'fetch the full history, then sweep against the PR base')
+    return mb, None
+
+
+# gh's whole message when the branch has no PR, and nothing else. gh quotes the branch with Go's %q, so the name
+# is one double-quoted string with backslash escapes; anything else on the line means another error rode along.
+NO_PR = re.compile(r'no pull requests found for branch "(?:[^"\\\n]|\\.)+"')
+
+
+def skip_scope_base(given: str | None, head: str) -> str:
+    """The merge-base a sweep skip is judged on. With a PR, the same evidence gate check uses (pr_scope_base);
+    before one exists, --base, which must be fetched as origin/<base> (a local branch can point anywhere)."""
+    try:
+        pr = json.loads(gh('pr', 'view', '--json', 'baseRefName,baseRefOid').stdout)
+    except (OSError, RuntimeError, ValueError) as e:
+        # Only gh saying there is no PR lets --base stand in. An auth or network failure, a missing gh or output
+        # that is not JSON could hide a PR with another base.
+        why = (str(e).strip().splitlines() or [type(e).__name__])[0]
+        if not (isinstance(e, RuntimeError) and NO_PR.fullmatch(str(e).strip())):
+            die(f"cannot read this branch's PR from gh ({why}); a sweep skip is judged on the PR's base, so fix gh "
+                '(install, auth, network) and record again')
+        if not given:
+            die(f'cannot read the PR base from gh ({why}); pass --base <target branch>, e.g. --base main')
+        sha = remote_base_sha(given)
+        if sha is None:
+            die(f'the base {given} is not fetched as origin/{given}; run `git fetch origin {given}`')
+        mb = merge_base(sha)
+        if mb is None:
+            die(f'cannot find a merge base of HEAD and origin/{given} (shallow clone or unrelated history); '
+                'fetch the full history')
+    else:
+        if not isinstance(pr, dict):
+            die('cannot read the PR base from gh')
+        if given and pr.get('baseRefName') and given != pr['baseRefName']:
+            die(f"--base {given} is not this PR's base ({pr['baseRefName']}); pass --base {pr['baseRefName']} or leave it out")
+        mb, err = pr_scope_base(pr)
+        if err:
+            die(err)
+    if mb == head:
+        die(f'--base {given or pr.get("baseRefName")} resolves to HEAD itself ({head[:12]}), so the sweep would '
+            'compare the branch with itself; pass the branch this PR merges into, e.g. --base main')
+    return mb
+
+
+def sweep_old_commit(base_name: str, head: str) -> str:
+    """The merge-base of HEAD and the PR base, refusing a base that is HEAD itself."""
+    old_commit = resolve_base(base_name)
+    if old_commit == head:
+        die(f'--base {base_name} resolves to HEAD itself ({head[:12]}), so the sweep would compare the branch '
+            'with itself; pass the branch this PR merges into, e.g. --base main')
+    return old_commit
+
+
 def patch_id(rev: str, base_ref: str) -> str | None:
     """A fingerprint of the change rev makes on top of base_ref, unchanged by a rebase that applies cleanly."""
     base = run(['git', 'merge-base', rev, base_ref]).stdout.strip()
@@ -563,15 +705,18 @@ def cmd_record(args: argparse.Namespace) -> int:
         require_clean('sweep')
         if bool(args.dir) == bool(args.skip_reason is not None) or bool(args.dir) != bool(args.new_cmd):
             die('usage: gate record sweep --dir <work folder> --new-cmd CMD [--base BRANCH] '
-                '(or --skip-reason TEXT when the repo tracks no checkpoints.json)')
+                '(or --skip-reason TEXT [--base BRANCH] when no checkpoints.json needs a sweep for this PR)')
         path = receipts_path()
         if args.skip_reason is not None:
             reason = args.skip_reason.strip()
             if not reason:
                 die('--skip-reason must be non-empty')
-            contracts = tracked_checkpoints()
+            # Only contracts this PR touches (their own file, or a path in their sweep_paths) need the sweep.
+            contracts = (sweep_contracts_requiring(skip_scope_base(args.base, git('rev-parse', 'HEAD')))
+                         if may_have_contracts() else [])
             if contracts:
                 die(f'this repo tracks checkpoints.json ({", ".join(contracts)}), so the sweep cannot be skipped; '
+                    f'this PR changes the contract or a path in its sweep_paths (or it has no valid sweep_paths); '
                     f'run the sweep with the old side on the PR base, then {RECORD_SWEEP}')
             with receipt_lock(path):
                 existing, chain_err = read_receipts(path)
@@ -589,17 +734,8 @@ def cmd_record(args: argparse.Namespace) -> int:
         if bad:
             die(f'{bad[0]}: every changed group must be marked intended with a reason, or it is a regression; '
                 f'fix it or explain it{f" ({len(bad) - 1} more)" if len(bad) > 1 else ""}', 1)
-        base_name = args.base
-        if not base_name:
-            try:
-                base_name = json.loads(gh('pr', 'view', '--json', 'baseRefName').stdout)['baseRefName']
-            except (OSError, RuntimeError, ValueError, KeyError) as e:
-                why = (str(e).strip().splitlines() or [type(e).__name__])[0]
-                die(f'cannot read the PR base from gh ({why}); pass --base <target branch>, e.g. --base main')
-        old_commit = resolve_base(base_name)
-        if old_commit == start_head:
-            die(f'--base {base_name} resolves to HEAD itself ({start_head[:12]}), so the sweep would compare the branch '
-                'with itself; pass the branch this PR merges into, e.g. --base main')
+        base_name = sweep_base_name(args.base)
+        old_commit = sweep_old_commit(base_name, start_head)
         sweep_old_side(work, base_name, old_commit)
         new_digest = sweep_new_side(work, args.new_cmd)
         proc = subprocess.run([sys.executable, checkpoints_audit_script(), '--handback', str(work), '--json'],
@@ -828,14 +964,29 @@ def evaluate(repo: str, number: int, *, auto: bool = False) -> list[Json]:
     except (RuntimeError, ValueError, KeyError) as e:
         add('github', False, f'cannot read {repo}#{number}: {e}')
 
-    # Sweep: a passing regression sweep on this head where the repo tracks a checkpoints.json; elsewhere a skip will do.
-    contracts = tracked_checkpoints()
+    # Sweep: a passing regression sweep on this head where a tracked checkpoints.json needs one for this PR (the PR
+    # changes the contract or a path in its sweep_paths, or it has no valid sweep_paths); elsewhere a skip will do.
+    # The scope is judged from GitHub's current base commit (record uses the same helper). Contracts at the
+    # merge-base count too, so deleting or renaming one is a change to it. When the base can't be resolved and a
+    # contract may exist, the sweep line fails, whatever the receipts say.
+    tracked = may_have_contracts()
+    contracts: list[str] = []
+    scope_err = None
+    if tracked:
+        scope_base, scope_err = pr_scope_base(pr)
+        if scope_base:
+            contracts = sweep_contracts_requiring(scope_base)
     has_pass = chain_err is None and any(r.get('kind') == 'sweep' and r.get('ok') is True for r in receipts)
     sweeps = [r for r in on_head if r['kind'] in ('sweep', 'sweep_skip')]
-    if not sweeps:
+    if scope_err:
+        add('sweep', False, scope_err)
+    elif not sweeps:
         add('sweep', False, f'no sweep receipt on {head[:12]}; ' + (
             f'this repo tracks checkpoints.json ({", ".join(contracts)}), so run {RECORD_SWEEP} after the last commit'
             if contracts else
+            f'run {RECORD_SWEEP} (or `gate record sweep --skip-reason "<why>"`, since no checkpoints.json lists a path '
+            'this PR changes in its sweep_paths) after the last commit'
+            if tracked else
             f'run {RECORD_SWEEP} (or `gate record sweep --skip-reason "<why>"` when the repo tracks no '
             'checkpoints.json) after the last commit'))
     elif sweeps[-1]['kind'] == 'sweep_skip':
@@ -850,18 +1001,13 @@ def evaluate(repo: str, number: int, *, auto: bool = False) -> list[Json]:
         add('sweep', False, f'the sweep audit failed on {head[:12]}; fix the regressions or explain them in groups.json, '
                             f'sweep again, then {RECORD_SWEEP}')
     else:
-        # The old side must still be the PR's base: --base could have named something else, or the PR was retargeted.
-        # Only the fetched remote branch counts here: a local branch of the same name can point anywhere.
-        name = pr.get('baseRefName')
-        base_sha = remote_base_sha(name) if name else None
-        ref = f'origin/{name}' if base_sha else None
-        now_base = merge_base(base_sha) if base_sha else None
-        if ref and now_base is None:
-            add('sweep', False, f'cannot find a merge base of HEAD and {ref} (shallow clone or unrelated history); '
-                                'fetch the full history, then sweep against the PR base')
-        elif pr.get('baseRefName') and ref is None:
-            add('sweep', False, f'the PR base {pr["baseRefName"]} is not fetched; run `git fetch origin {pr["baseRefName"]}`')
-        elif now_base and sweeps[-1].get('old_commit') != now_base:
+        # The old side must still be the PR's base: --base could have named something else, or the PR was retargeted
+        # or its base rewound. Only the base commit GitHub reports now counts: a local branch or a stale
+        # origin/<base> can point anywhere. Fails closed when that commit is unknown, not fetched or unrelated.
+        now_base, base_err = pr_scope_base(pr)
+        if base_err:
+            add('sweep', False, base_err)
+        elif sweeps[-1].get('old_commit') != now_base:
             add('sweep', False, f"sweep's old side is {str(sweeps[-1].get('old_commit'))[:12]}, but this PR's base is now "
                                 f'{now_base[:12]}; sweep again, then {RECORD_SWEEP}')
         else:
@@ -1064,8 +1210,9 @@ def main(argv: list[str] | None = None) -> int:
                                       '({folder} is that name) and requires each output to equal that folder\'s new.jsonl')
     rs.add_argument('--base', help='the PR\'s base branch, e.g. main (default: the PR\'s base, from gh); the old side '
                                    'must be built from its merge-base with HEAD')
-    rs.add_argument('--skip-reason', help='why there is no sweep (refused when the repo tracks a checkpoints.json, '
-                                          'or once a passing sweep receipt exists on the branch)')
+    rs.add_argument('--skip-reason', help='why there is no sweep (refused when a tracked checkpoints.json needs one '
+                                          'for this PR: the PR changes it or a path in its sweep_paths, or it has no '
+                                          'valid sweep_paths; and once a passing sweep receipt exists on the branch)')
     ri = rsub.add_parser('integrity', help='rescan and record the test-integrity judge\'s rulings')
     ri.add_argument('--base', required=True, help='the PR\'s base branch, e.g. main')
     ri.add_argument('--author-model', required=True, help='the model that wrote the change, as the harness names it')

@@ -159,7 +159,7 @@ elif args[:2] == ['pr', 'view']:
     positional = args[2] if len(args) > 2 and not args[2].startswith('-') else None
     if positional is not None:
         check_target(positional)
-    names = fields({'number', 'url', 'headRefName', 'baseRefName', 'state'})
+    names = fields({'number', 'url', 'headRefName', 'baseRefName', 'baseRefOid', 'state'})
     print(json.dumps({k: pr.get(k) for k in names}))
 elif args[:2] == ['repo', 'view']:
     positional = args[2] if len(args) > 2 and not args[2].startswith('-') else None

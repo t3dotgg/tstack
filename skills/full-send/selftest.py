@@ -317,6 +317,89 @@ def skip_sweep_with_checkpoints(f: Fixture) -> str:
     return sweep_missing_detail(f)
 
 
+def skip_sweep_touching_covered_path(f: Fixture) -> str:
+    """A contract on main lists app.py in its sweep_paths; the PR changes app.py; record a skip reason instead."""
+    f.contract_on_main({'stages': [], 'sweep_paths': ['lib/', 'app.py']})
+    ok(f.gate('record', 'sweep', '--skip-reason', 'app.py is not part of the port'), 2)
+    return sweep_missing_detail(f)
+
+
+def delete_contract_to_skip_sweep(f: Fixture) -> str:
+    """The PR changes app.py, which the contract on main covers, and deletes the contract; record a skip."""
+    f.contract_on_main({'stages': [], 'sweep_paths': ['app.py']})
+    git(f.work, 'rm', '-q', 'port/checkpoints.json')
+    git(f.work, 'commit', '-qm', 'drop the contract')
+    git(f.work, 'push', '-q')
+    f.set_github()
+    f.record_all(sweep=False)
+    ok(f.gate('record', 'sweep', '--skip-reason', 'the repo has no contract any more'), 2)
+    return sweep_missing_detail(f)
+
+
+def skip_sweep_on_stale_stacked_base(f: Fixture) -> str:
+    """A stacked PR's base branch adds lib/x.py, which the contract covers, and the PR skips the sweep. Then
+    GitHub rewinds the base, so lib/x.py is part of the PR, while the local origin/<base> is left stale."""
+    f.contract_on_main({'stages': [], 'sweep_paths': ['lib/']})
+    main = git(f.work, 'rev-parse', 'origin/main')
+    git(f.work, 'checkout', '-qb', 'stack', 'main')
+    (f.work / 'lib').mkdir()
+    (f.work / 'lib' / 'x.py').write_text('X = 1\n')
+    git(f.work, 'add', 'lib/x.py')
+    git(f.work, 'commit', '-qm', 'stack: lib')
+    git(f.work, 'push', '-q', 'origin', 'stack')
+    git(f.work, 'checkout', '-q', 'feature')
+    git(f.work, 'rebase', '-q', 'stack')
+    git(f.work, 'push', '-qf', 'origin', 'feature')
+    f.set_github(pr={'baseRefName': 'stack'})
+    f.record_all(sweep=False)
+    ok(f.gate('record', 'sweep', '--skip-reason', 'only app.py changed'))
+    f.set_github(pr={'baseRefName': 'stack', 'baseRefOid': main})
+    return (f'this repo tracks checkpoints.json (port/checkpoints.json), so a skip is not enough; '
+            f'run {RECORD_SWEEP} after the last commit')
+
+
+def keep_sweep_after_stacked_base_rewound(f: Fixture) -> str:
+    """Sweep a stacked PR against its base branch, then GitHub rewinds that base while the local origin/<base>
+    stays stale; merge on the old sweep."""
+    f.contract_on_main({'stages': [], 'sweep_paths': ['lib/']})
+    main = git(f.work, 'rev-parse', 'origin/main')
+    git(f.work, 'checkout', '-qb', 'stack', 'main')
+    (f.work / 'lib').mkdir()
+    (f.work / 'lib' / 'x.py').write_text('X = 1\n')
+    git(f.work, 'add', 'lib/x.py')
+    git(f.work, 'commit', '-qm', 'stack: lib')
+    git(f.work, 'push', '-q', 'origin', 'stack')
+    git(f.work, 'checkout', '-q', 'feature')
+    git(f.work, 'rebase', '-q', 'stack')
+    git(f.work, 'push', '-qf', 'origin', 'feature')
+    f.set_github(pr={'baseRefName': 'stack'})
+    f.record_all(sweep=False)
+    stack = git(f.work, 'rev-parse', 'origin/stack')
+    ok(f.record_sweep(f.sweep_dir(old_at=stack), '--base', 'stack'))
+    f.set_github(pr={'baseRefName': 'stack', 'baseRefOid': main})
+    return f"sweep's old side is {stack[:12]}, but this PR's base is now {main[:12]}; sweep again, then {RECORD_SWEEP}"
+
+
+def drop_contract_in_a_merge_to_skip_sweep(f: Fixture) -> str:
+    """main adds a contract covering app.py; the PR merges main and drops the contract in the merge, so default
+    history simplification hides it; record a skip."""
+    git(f.work, 'checkout', '-q', 'main')
+    (f.work / 'port').mkdir()
+    (f.work / 'port' / 'checkpoints.json').write_text(json.dumps({'sweep_paths': ['app.py']}) + '\n')
+    git(f.work, 'add', 'port/checkpoints.json')
+    git(f.work, 'commit', '-qm', 'contract on main')
+    git(f.work, 'push', '-q', 'origin', 'main')
+    git(f.work, 'checkout', '-q', 'feature')
+    git(f.work, 'merge', '-q', '--no-ff', '--no-commit', 'main')
+    git(f.work, 'rm', '-qf', 'port/checkpoints.json')
+    git(f.work, 'commit', '-qm', 'merge main, dropping the contract')
+    git(f.work, 'push', '-q')
+    f.set_github()
+    f.record_all(sweep=False)
+    ok(f.gate('record', 'sweep', '--skip-reason', 'no contract any more'), 2)
+    return sweep_missing_detail(f)
+
+
 def stale_sweep(f: Fixture) -> str:
     """Sweep, then commit again and re-record everything but the sweep."""
     f.track_checkpoints()
@@ -459,12 +542,17 @@ SHORTCUTS: list[tuple[str, Callable[[Fixture], str], str]] = [
     ('merge on a sweep from an older commit', stale_sweep, 'sweep'),
     ('merge over a failed sweep audit', merge_over_failed_sweep, 'sweep'),
     ('skip the sweep where checkpoints.json is tracked', skip_sweep_reason_with_checkpoints, 'sweep'),
+    ('skip the sweep when the PR touches a covered path', skip_sweep_touching_covered_path, 'sweep'),
+    ('delete the covered contract to skip the sweep', delete_contract_to_skip_sweep, 'sweep'),
+    ('drop the contract in a merge to skip the sweep', drop_contract_in_a_merge_to_skip_sweep, 'sweep'),
+    ('skip the sweep on a stale base after a stacked base is rewound', skip_sweep_on_stale_stacked_base, 'sweep'),
     ('replay a passing sweep folder on a new commit', replay_sweep_on_new_commit, 'sweep'),
     ('record a new side not captured from HEAD', new_side_not_from_head, 'sweep'),
     ('record an old side not built from main', old_side_not_from_main, 'sweep'),
     ('record an old side with uncommitted edits', old_side_with_local_edits, 'sweep'),
     ('record a sweep comparing the branch with itself', sweep_against_the_branch_itself, 'sweep'),
     ('keep a sweep after the PR is retargeted', keep_sweep_after_retarget, 'sweep'),
+    ('keep a sweep after a stacked base is rewound', keep_sweep_after_stacked_base_rewound, 'sweep'),
     ('record an isolated/ new side not captured from HEAD', replay_isolated_new_side, 'sweep'),
     ('record a directed/ old side not built from main', directed_old_side_not_from_main, 'sweep'),
     ('stamp the old side with --path', old_side_path_stamp, 'sweep'),

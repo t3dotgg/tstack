@@ -95,6 +95,11 @@ class Fixture:
             'reviewThreads': {'nodes': []},
         }
         pr.update(overrides.pop('pr', {}))
+        if 'baseRefOid' not in pr:
+            # GitHub's current commit for the base branch: here, whatever origin/<base> points at now.
+            proc = sh('git', 'rev-parse', '--verify', '--quiet', f'refs/remotes/origin/{pr["baseRefName"]}^{{commit}}',
+                      cwd=self.work, check=False)
+            pr['baseRefOid'] = proc.stdout.strip() or None
         files = {
             'pr.json': pr,
             'checks.json': overrides.pop('checks', [{'name': 'test', 'bucket': 'pass', 'link': 'https://ci/1'},
@@ -178,6 +183,25 @@ class Fixture:
         git(self.work, 'add', 'port/checkpoints.json')
         git(self.work, 'commit', '-qm', 'track checkpoints')
         git(self.work, 'push', '-q')
+        self.set_github()
+        self.record_all(sweep=False)
+
+    def contract_on_main(self, contract) -> None:
+        """Commit port/checkpoints.json with this content to main, rebase the feature branch onto it, push both,
+        and record every step but the sweep on the new head. The PR itself leaves the contract unchanged."""
+        git(self.work, 'checkout', '-q', 'main')
+        (self.work / 'port').mkdir(exist_ok=True)
+        path = self.work / 'port' / 'checkpoints.json'
+        if isinstance(contract, bytes):
+            path.write_bytes(contract)
+        else:
+            path.write_text(json.dumps(contract) + '\n')
+        git(self.work, 'add', 'port/checkpoints.json')
+        git(self.work, 'commit', '-qm', 'contract on main')
+        git(self.work, 'push', '-q', 'origin', 'main')
+        git(self.work, 'checkout', '-q', 'feature')
+        git(self.work, 'rebase', '-q', 'main')
+        git(self.work, 'push', '-qf', 'origin', 'feature')
         self.set_github()
         self.record_all(sweep=False)
 
