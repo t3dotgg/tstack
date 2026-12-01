@@ -699,8 +699,12 @@ def merge_base(commit: str) -> str | None:
 def remote_base_sha(name: str) -> str | None:
     """The commit refs/remotes/origin/<name> points at, resolved by its full ref name so no tag or local branch
     named like it can stand in."""
-    proc = run(['git', 'rev-parse', '--verify', '--quiet', f'refs/remotes/origin/{name}^{{commit}}'])
-    return proc.stdout.strip() if proc.returncode == 0 else None
+    # show-ref --verify matches the exact ref only; rev-parse would also accept a tag named refs/remotes/origin/<name>.
+    proc = run(['git', 'show-ref', '--verify', '--hash', f'refs/remotes/origin/{name}'])
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    peeled = run(['git', 'rev-parse', '--verify', '--quiet', f'{proc.stdout.strip()}^{{commit}}'])
+    return peeled.stdout.strip() if peeled.returncode == 0 else None
 
 
 def repo_and_pr(args: argparse.Namespace) -> tuple[str, int]:

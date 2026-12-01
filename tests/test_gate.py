@@ -431,6 +431,16 @@ class GateTests(unittest.TestCase):
         self.assertFailsExactly(f, 'sweep', f"sweep's old side is {f.base()[:12]}, but this PR's base is now "
                                             f'{new_base[:12]}; sweep again, then {RECORD_SWEEP}')
 
+    def test_sweep_base_check_ignores_a_tag_named_like_the_remote_ref(self) -> None:
+        # With origin/main missing, a tag literally named refs/remotes/origin/main must not stand in for it.
+        f = self.world()
+        f.track_checkpoints()
+        self.assertEqual(f.record_sweep(f.sweep_dir()).returncode, 0)
+        base = f.base()
+        git(f.work, 'update-ref', '-d', 'refs/remotes/origin/main')
+        git(f.work, 'tag', 'refs/remotes/origin/main', base)
+        self.assertFailsExactly(f, 'sweep', 'the PR base main is not fetched; run `git fetch origin main`')
+
     def test_sweep_base_without_gh_or_a_pr(self) -> None:
         f = self.world()
         for name, gh in (('no gh', str(f.root / 'no-such-gh')),
