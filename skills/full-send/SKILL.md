@@ -97,15 +97,20 @@ commit, including a rebase, needs new proof, sweep and test-integrity receipts.
      Untracked build output in that checkout is fine. A `--path` stamp is
      refused, because the audit can only replay a `--cmd` old side byte for
      byte. For a Python old side, wrap `capture_py.py` in `--cmd`. It needs a
-     passing stamp before it will capture, so stamp once with `--path` first:
+     passing stamp before it will capture, so stamp once with `--path` first.
+     From the old checkout, for `run/` and again for `directed/`
+     (`isolated/` copies `run/`'s stamp and old capture):
      ```sh
-     verify.py run/checkpoints.json run/inputs.jsonl --path src
-     verify.py run/checkpoints.json run/inputs.jsonl \
+     verify.py <work>/run/checkpoints.json <work>/run/inputs.jsonl --path src
+     verify.py <work>/run/checkpoints.json <work>/run/inputs.jsonl \
        --cmd 'python3 <checkpoints>/capture_py.py {contract} {inputs} --path src -o {out}'
+     python3 <checkpoints>/capture_py.py <work>/run/checkpoints.json \
+       <work>/run/inputs.jsonl --path src -o <work>/run/old.jsonl
      ```
-     Then capture `run/old.jsonl` with that same command. The gate checks
-     only the checkout's commit and its tracked files; a symlink in it that
-     points outside the checkout is not checked.
+     Under `--cmd`, `capture_py.py` stages are perturbed recorded-only, so
+     list them in the hand-back as the checkpoints skill asks. The gate
+     checks only the checkout's commit and its tracked files; a symlink in it
+     that points outside the checkout is not checked.
    - **Groups.** Mark each group in `groups.json` `"intended": true` with a
      `"reason"` that says why the output changed.
    - **Record** on the final commit, with the work folder outside the repo or
@@ -114,9 +119,12 @@ commit, including a rebase, needs new proof, sweep and test-integrity receipts.
      `--new-cmd` is the new side's capture command with `{contract}`,
      `{inputs}`, `{out}` and `{folder}` in it. The gate runs it from the repo
      root once for each folder, with `{folder}` set to `run`, `isolated` or
-     `directed`, so the command can switch on isolation (for example, add
-     `--isolated-from` for `isolated`). Each output must equal that folder's
-     `new.jsonl`. `--base` is the branch the PR merges into. Once the PR
+     `directed`, so the command can switch on isolation. For a Python new
+     side:
+     ```sh
+     --new-cmd 'python3 <checkpoints>/capture_py.py {contract} {inputs} --path src -o {out} $(test {folder} = isolated && echo --isolated-from <work>/isolated/old.jsonl)'
+     ```
+     Each output must equal that folder's `new.jsonl`. `--base` is the branch the PR merges into. Once the PR
      exists, the gate reads it from `gh` when you leave it out; before that,
      pass it.
    - **What the gate checks.** Every old side was built from a clean
