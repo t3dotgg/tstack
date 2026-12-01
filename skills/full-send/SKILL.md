@@ -18,7 +18,7 @@ The user grants you permission to:
 - Merge the PR once the merge gate passes.
 - Force-push the PR's own branch with `--force-with-lease` after a rebase.
 - Use the test methods that Proof needs, without asking first.
-- Open, but not merge, the PRs that `correction-loop` makes in step 8: a rule
+- Open, but not merge, the PRs that `correction-loop` makes in step 9: a rule
   PR in b-stack, and a follow-up PR in this repo.
 
 ## Testing permission
@@ -47,7 +47,7 @@ one appears.
 `gate` below is `scripts/gate` in this skill's folder; call it by its absolute
 path from the repo. It records a receipt for each step, tied to the commit it
 covers, and refuses the merge when one is missing, stale, or edited. Any new
-commit, including a rebase, needs new proof and test-integrity receipts.
+commit, including a rebase, needs new proof, sweep and test-integrity receipts.
 
 1. **Finish the change.** Before writing production code for new behavior, a
    port, or a multi-layer feature with a deterministic input/output contract,
@@ -84,7 +84,24 @@ commit, including a rebase, needs new proof and test-integrity receipts.
    mistake (a typo, a command that doesn't apply), drop it with
    `gate drop proof --reason <why> -- <command>`; the gate lists each drop and
    its reason, so give the reason in the report too.
-3. **Check the tests did not get weaker.** Use the `test-integrity` skill on
+3. **Sweep for regressions.** A regression sweep runs the same inputs
+   through the old side and the new side with the `checkpoints` skill and
+   compares them stage by stage. On an ordinary PR the old side is the PR's
+   base (main) and the new side is the PR head. Every group of inputs whose
+   output changed must be explained as intended in `groups.json`; anything
+   left unexplained is a regression. The sweep is required when the repo
+   tracks a `checkpoints.json` anywhere. Run it, then record it on the final
+   commit: `gate record sweep --dir <work folder>`, with the work folder
+   outside the repo or ignored by git, so the tree stays clean. The gate runs the
+   checkpoints skill's `audit.py --handback <work folder> --json` itself and
+   records whether the audit passed. When the audit fails, fix the
+   regression or explain the change in `groups.json`, sweep again, and record
+   again. In a repo with no tracked `checkpoints.json`, a recorded reason is
+   enough: `gate record sweep --skip-reason "<why>"`. The gate refuses a skip
+   when the repo tracks a `checkpoints.json`, and once a passing sweep is
+   recorded on the branch. If the audit discloses old-side coverage it could
+   not measure, the gate shows it on the sweep line; say so in the report.
+4. **Check the tests did not get weaker.** Use the `test-integrity` skill on
    the change: its scan, then a judge from another model family. Apply every
    REPLACE and REVERT before review: commit them, record proof again, rescan,
    and have the judge rule on any new flags. Then record the result, with a
@@ -94,46 +111,47 @@ commit, including a rebase, needs new proof and test-integrity receipts.
    `--rulings -`. When the scan finds nothing, leave out `--judge-model` and
    `--rulings`. Name models as your harness reports them (`gate --help` lists
    the families).
-4. **Get feedback.** Use the `sol-loop` skill to verify changes. Put the
+5. **Get feedback.** Use the `sol-loop` skill to verify changes. Put the
    `test-integrity` rulings in its brief's Checks line, so Sol doesn't ask to
    remove a test the judge required. The reviewer must be from another model
    family than you; if you are a GPT model, run `sol-loop`'s protocol with a
    reviewer from another family (for example one of your `council` members)
    instead of Sol. Record the outcome:
    `gate record review --model <reviewer> --author-model <you> --verdict APPROVE --rounds <n>`.
-   If review led to fix commits, record proof and integrity again for the
+   If review led to fix commits, record proof, the sweep and integrity again for the
    final commit, review the fixes, and `gate record review` again; a REPLACE or REVERT applied now is a
    new commit too.
-5. **File the PR** with the `file-pr` skill. Load it with your harness's skill
+6. **File the PR** with the `file-pr` skill. Load it with your harness's skill
    tool and follow it as written: its layout, diagrams, and evidence rules.
    Never write the title or description from memory. If a PR already exists
    for the branch, use `file-pr` to rewrite its title and description. Rebase
    onto the latest PR base branch first (the default branch, or the parent
-   branch for a stacked PR), then record proof and integrity
+   branch for a stacked PR), then record proof, the sweep and integrity
    again on the rebased commit (the review carries over a rebase that leaves
    the change the same). Put how you proved the change in the description's
    Validation section.
-6. **Babysit the PR** with the `babysit-pr` skill. Fix real findings and CI
+7. **Babysit the PR** with the `babysit-pr` skill. Fix real findings and CI
    failures. Get proof for each fix before you push it. When a push changes
    the behavior, the review guide, or the proof, run `file-pr` again to update
-   the description. Every fix is a new commit: record proof, integrity and a
-   review of the fix again before you push.
-7. **Merge** with `gate merge`. It merges only when the merge gate passes.
+   the description. Every fix is a new commit: record proof, the sweep,
+   integrity and a review of the fix again before you push.
+8. **Merge** with `gate merge`. It merges only when the merge gate passes.
    Pass `--method` when the repo allows more than one, and `--auto` when it
    uses auto-merge or a merge queue.
-8. **Turn repeated mistakes into rules.** For each rule candidate, use the
+9. **Turn repeated mistakes into rules.** For each rule candidate, use the
    `correction-loop` skill as its "Called from another skill" section says.
    A rule candidate is a kind of mistake (not one instance) that `sol-loop`,
    bots, or CI found twice in this run, a `test-integrity` REVERT with the
    reason the code couldn't pass the original check, or a correction from the
    user. Keep the list as you go.
-9. **Report** in your final message: the PR link, the merge commit, your proof,
+10. **Report** in your final message: the PR link, the merge commit, your proof,
    the `answer-key` result (locked key SHA and any owner-resolved
-   disagreements, or why skipped), each decision you made for the user, and
+   disagreements, or why skipped), the sweep result (any coverage the audit
+   could not measure, or why skipped), each decision you made for the user, and
    each rule candidate with the PR `correction-loop` opened for it, or why it
    did not.
 
-Stay active from step 1 to step 9. If you end your turn while checks or bots are
+Stay active from step 1 to step 10. If you end your turn while checks or bots are
 pending, the work stops, because nobody will prompt you again. Wait with the
 watcher from `babysit-pr`, so something wakes you when the PR changes. In T3
 Code that is `watch_pull_request`. If you stop before the merge, call
@@ -168,6 +186,9 @@ On the latest commit, the gate checks that:
 
 - the working tree is clean and the receipts are unedited;
 - the last run of each proof command passed;
+- the regression sweep's audit passed, when the repo tracks a
+  `checkpoints.json`; elsewhere a sweep or a recorded skip reason is on the
+  head;
 - the `test-integrity` scan, rerun now, finds only flags the judge ruled KEEP,
   and the judge is from another model family than you;
 - `sol-loop` approved, with a reviewer from another model family;
@@ -209,7 +230,7 @@ Ask only when you cannot continue alone:
 - You cannot prove the change.
 - The merge gate cannot pass, and you cannot fix that yourself.
 - The next step is outside the grant above: deleting data, touching production,
-  changing things outside the repo (other than the PRs step 8 opens), closing a
+  changing things outside the repo (other than the PRs step 9 opens), closing a
   PR, or force-pushing any other branch.
 - The goal is ambiguous in a way that changes the result.
 - Another PR makes this one obsolete.

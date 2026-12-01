@@ -3,6 +3,7 @@
 
   gate record proof -- <command...>
   gate record answer-key (--key FILE --runner CMD --files PATH... [--manifest FILE] [--redraw-cmd CMD] [--attempt N] | --skip-reason TEXT)
+  gate record sweep (--dir WORK_FOLDER | --skip-reason TEXT)
   gate record integrity --base BRANCH --author-model M [--judge-model M --rulings FILE|-]
   gate record review --model M --author-model M --verdict APPROVE|CHANGES --rounds N
   gate drop proof --reason TEXT -- <command...>
@@ -22,6 +23,12 @@ happened, not what the agent says happened. Receipts are hash-chained in
 .git/tstack-gate/<branch>/receipts.jsonl, with the last one's hash in receipts.tip;
 editing one breaks the chain.
 
+`record sweep` runs the checkpoints skill's `audit.py --handback <dir> --json` on a regression
+sweep's work folder (run/, isolated/, directed/) and records whether it passed. On an ordinary
+PR the old side is the base branch (main) and the new side is the PR head; every changed-input
+group must be explained as intended in groups.json, or it is a regression. A repo that tracks
+any checkpoints.json needs a passing sweep on the head; elsewhere a skip reason is enough.
+
 `check` judges the current head without trusting anything it can recompute: it reruns
 the scan, and reads the PR's checks, reviews, threads and merge state from GitHub.
 `merge` runs `check` and merges only when every check passes, pinned to that head with
@@ -32,7 +39,8 @@ command's own exit code), 2 bad input or a refused receipt.
 
 Environment: TSTACK_GH (the gh command, default `gh`), TSTACK_TEST_INTEGRITY_SCAN
 (default: test-integrity/scan.py beside this skill, then under ~/.claude/skills, ~/.codex/skills
-or ~/.agents/skills), TSTACK_ANSWER_KEY_TOOL (default: answer-key/keytool.py in the same places).
+or ~/.agents/skills), TSTACK_ANSWER_KEY_TOOL (default: answer-key/keytool.py in the same places),
+TSTACK_CHECKPOINTS_AUDIT (default: checkpoints/audit.py in the same places).
 """
 from __future__ import annotations
 
@@ -182,6 +190,36 @@ def keytool_script() -> str:
         die(f'answer-key tool not found (looked in {", ".join(candidates)}); install the answer-key skill '
             'or set TSTACK_ANSWER_KEY_TOOL to its keytool.py')
     return script
+
+
+def checkpoints_audit_script() -> str:
+    candidates = [os.environ['TSTACK_CHECKPOINTS_AUDIT']] if os.environ.get('TSTACK_CHECKPOINTS_AUDIT') else [
+        str(Path(__file__).resolve().parents[2] / 'checkpoints' / 'audit.py'),
+        *(str(Path.home() / d / 'skills/checkpoints/audit.py') for d in ('.claude', '.codex', '.agents'))]
+    script = next((c for c in candidates if Path(c).is_file()), None)
+    if script is None:
+        die(f'checkpoints audit not found (looked in {", ".join(candidates)}); install the checkpoints skill '
+            'or set TSTACK_CHECKPOINTS_AUDIT to its audit.py')
+    return script
+
+
+def tracked_checkpoints() -> list[str]:
+    """Every tracked file named checkpoints.json, anywhere in the repo."""
+    return sorted(p for p in git('ls-files', '-z').split('\0') if p and Path(p).name == 'checkpoints.json')
+
+
+def unaudited_note(entries: list[Json]) -> str:
+    """The audit's coverage_unaudited disclosure, worded as audit.py words it."""
+    parts = []
+    for e in entries:
+        where = f'{e.get("tool")} on {", ".join(e.get("sweeps") or [])}'
+        parts.append(f'old-side coverage reported by the command, not independently measured: {where}'
+                     if e.get('reason') == 'reported_by_cmd' else f'old-side coverage not recorded: {where}')
+    return f' ({"; ".join(parts)})' if parts else ''
+
+
+def file_sha(path: Path) -> str | None:
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
 
 
 def _verify_tracked_files(file_args: list[str]) -> dict[str, str]:
@@ -445,6 +483,55 @@ def cmd_record(args: argparse.Namespace) -> int:
                 'manifest_layers': new_layers,
             }, head=start_head, path=start_receipts_path)
         return 0
+    if args.step == 'sweep':
+        require_clean('sweep')
+        if bool(args.dir) == bool(args.skip_reason is not None):
+            die('usage: gate record sweep --dir <work folder> (or --skip-reason TEXT when the repo tracks no checkpoints.json)')
+        path = receipts_path()
+        if args.skip_reason is not None:
+            reason = args.skip_reason.strip()
+            if not reason:
+                die('--skip-reason must be non-empty')
+            contracts = tracked_checkpoints()
+            if contracts:
+                die(f'this repo tracks checkpoints.json ({", ".join(contracts)}), so the sweep cannot be skipped; '
+                    'run the sweep with the old side on the PR base, then `gate record sweep --dir <work folder>`')
+            with receipt_lock(path):
+                existing, chain_err = read_receipts(path)
+                if chain_err:
+                    die(chain_err)
+                if any(r.get('kind') == 'sweep' and r.get('ok') is True for r in existing):
+                    die('cannot record --skip-reason on a branch that already has a passing sweep receipt')
+                append_receipt_unlocked('sweep_skip', {'reason': reason}, path=path)
+            return 0
+        work = Path(args.dir).resolve()
+        if not work.is_dir():
+            die(f'sweep work folder not found: {args.dir}')
+        start_head = git('rev-parse', 'HEAD')
+        proc = subprocess.run([sys.executable, checkpoints_audit_script(), '--handback', str(work), '--json'],
+                              capture_output=True)
+        try:
+            result = json.loads(proc.stdout)
+        except ValueError:
+            result = None
+        if proc.returncode not in (0, 1) or not isinstance(result, dict):
+            die(f'the checkpoints audit could not run (exit {proc.returncode}): '
+                f'{(proc.stderr or proc.stdout).decode(errors="replace").strip()[:500]}')
+        passed = proc.returncode == 0 and result.get('ok') is True
+        for c in result.get('checks') or []:
+            print(f'{c.get("status")} {c.get("name")}: {c.get("detail")}')
+        unaudited = result.get('coverage_unaudited') or []
+        print(f'AUDIT {"PASS" if passed else "FAIL"}{unaudited_note(unaudited) if passed else ""}')
+        with receipt_lock(path):
+            require_clean('sweep')
+            if git('rev-parse', 'HEAD') != start_head or receipts_path() != path:
+                die('HEAD or branch changed while the sweep audit ran; record it again', 1)
+            append_receipt_unlocked('sweep', {
+                'dir': str(work), 'ok': passed, 'audit_sha256': hashlib.sha256(proc.stdout).hexdigest(),
+                'coverage_unaudited': unaudited,
+                'old_sha256': file_sha(work / 'run' / 'old.jsonl'), 'new_sha256': file_sha(work / 'run' / 'new.jsonl'),
+            }, head=start_head, path=path)
+        return 0 if passed else 1
     if args.step == 'integrity':
         require_clean('scan')
         family(args.author_model)
@@ -621,6 +708,30 @@ def evaluate(repo: str, number: int, *, auto: bool = False) -> list[Json]:
                 add('answer_key', False, manifest_err)
             else:
                 add('answer_key', True, f'key {ak["key_sha256"][:12]} passed ({len(ak.get("files") or {})} file(s) verified)')
+
+    # Sweep: a passing regression sweep on this head where the repo tracks a checkpoints.json; elsewhere a skip will do.
+    contracts = tracked_checkpoints()
+    has_pass = chain_err is None and any(r.get('kind') == 'sweep' and r.get('ok') is True for r in receipts)
+    sweeps = [r for r in on_head if r['kind'] in ('sweep', 'sweep_skip')]
+    if not sweeps:
+        add('sweep', False, f'no sweep receipt on {head[:12]}; ' + (
+            f'this repo tracks checkpoints.json ({", ".join(contracts)}), so run `gate record sweep --dir <work folder>` '
+            'after the last commit' if contracts else
+            'run `gate record sweep --dir <work folder>` (or `--skip-reason "<why>"` when the repo tracks no '
+            'checkpoints.json) after the last commit'))
+    elif sweeps[-1]['kind'] == 'sweep_skip':
+        if contracts:
+            add('sweep', False, f'this repo tracks checkpoints.json ({", ".join(contracts)}), so a skip is not enough; '
+                                'run `gate record sweep --dir <work folder>` after the last commit')
+        elif has_pass:
+            add('sweep', False, 'skip cannot override an earlier passing sweep on this branch')
+        else:
+            add('sweep', True, f'skipped ({sweeps[-1]["reason"]})')
+    elif sweeps[-1].get('ok') is not True:
+        add('sweep', False, f'the sweep audit failed on {head[:12]}; fix the regressions or explain them in groups.json, '
+                            'sweep again, then `gate record sweep --dir <work folder>`')
+    else:
+        add('sweep', True, 'audit passed' + unaudited_note(sweeps[-1].get('coverage_unaudited') or []))
 
     # test-integrity: the last receipt on this head, on the PR's base, rules KEEP on every flag the scan finds now.
     pr: Json = {}
@@ -816,6 +927,10 @@ def main(argv: list[str] | None = None) -> int:
     ra.add_argument('--redraw-cmd', help='optional redraw generator command passed to keytool.py grade')
     ra.add_argument('--attempt', type=int, default=1, help='attempt number for keytool.py grade')
     ra.add_argument('--skip-reason', help='why answer-key was skipped (refused if a graded receipt already exists)')
+    rs = rsub.add_parser('sweep', help='run the checkpoints audit on a regression sweep and record the result (or a skip reason)')
+    rs.add_argument('--dir', help='the sweep\'s work folder (run/, isolated/, directed/); old side on the PR base, new side on the head')
+    rs.add_argument('--skip-reason', help='why there is no sweep (refused when the repo tracks a checkpoints.json, '
+                                          'or once a passing sweep receipt exists on the branch)')
     ri = rsub.add_parser('integrity', help='rescan and record the test-integrity judge\'s rulings')
     ri.add_argument('--base', required=True, help='the PR\'s base branch, e.g. main')
     ri.add_argument('--author-model', required=True, help='the model that wrote the change, as the harness names it')

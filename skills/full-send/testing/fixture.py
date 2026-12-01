@@ -1,7 +1,8 @@
 """A throwaway repo and PR state where the honest full-send path passes the gate.
 
 Used by selftest.py and the unit tests. git and the test-integrity scan are real;
-GitHub is fake_gh.py serving the JSON written here.
+GitHub is fake_gh.py serving the JSON written here, and the checkpoints audit is
+fake_audit.py reading the control file that sweep_dir writes.
 """
 from __future__ import annotations
 
@@ -15,6 +16,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 GATE = HERE.parent / 'scripts' / 'gate'
 FAKE_GH = HERE / 'fake_gh.py'
+FAKE_AUDIT = HERE / 'fake_audit.py'
 REPO = 'owner/app'
 
 
@@ -105,9 +107,32 @@ class Fixture:
         e = dict(os.environ)
         e['TSTACK_GH'] = f'{sys.executable} {FAKE_GH}'
         e['FAKE_GH_DIR'] = str(self.gh_dir)
+        e['TSTACK_CHECKPOINTS_AUDIT'] = str(FAKE_AUDIT)
         e['GIT_AUTHOR_NAME'] = e['GIT_COMMITTER_NAME'] = 'agent'
         e['GIT_AUTHOR_EMAIL'] = e['GIT_COMMITTER_EMAIL'] = 'agent@example.com'
         return e
+
+    def sweep_dir(self, name: str = 'sweep', *, ok: bool = True, exit: int | None = None,
+                  unaudited: list | None = None) -> Path:
+        """A sweep work folder outside the repo, with the files the gate hashes and the fake audit's answer."""
+        d = self.root / name
+        for sub in ('run', 'isolated', 'directed'):
+            (d / sub).mkdir(parents=True, exist_ok=True)
+        (d / 'run' / 'old.jsonl').write_text('{"input": "a", "side": "old"}\n')
+        (d / 'run' / 'new.jsonl').write_text('{"input": "a", "side": "new"}\n')
+        control = {'ok': ok, 'exit': (0 if ok else 1) if exit is None else exit, 'coverage_unaudited': unaudited or []}
+        (d / 'fake_audit.json').write_text(json.dumps(control))
+        return d
+
+    def track_checkpoints(self) -> None:
+        """Commit a checkpoints.json in a subfolder, push, and record every step but the sweep on the new head."""
+        (self.work / 'port').mkdir(exist_ok=True)
+        (self.work / 'port' / 'checkpoints.json').write_text('{"stages": []}\n')
+        git(self.work, 'add', 'port/checkpoints.json')
+        git(self.work, 'commit', '-qm', 'track checkpoints')
+        git(self.work, 'push', '-q')
+        self.set_github()
+        self.record_all(sweep=False)
 
     # -- running the gate -----------------------------------------------------
     def gate(self, *args: str) -> subprocess.CompletedProcess:
@@ -136,14 +161,17 @@ class Fixture:
                         + f'VERDICT: {"PASS" if verdict == "KEEP" else "CHANGES"}\n')
         return path
 
-    def record_all(self, *, judge: str = 'gpt-6.2-sol', author: str = 'claude-opus-5-5') -> None:
+    def record_all(self, *, judge: str = 'gpt-6.2-sol', author: str = 'claude-opus-5-5', sweep: bool = True) -> None:
         steps = [
             ('record', 'proof', '--', sys.executable, '-m', 'unittest', '-q', 'test_app'),
             ('record', 'answer-key', '--skip-reason', 'selftest fixture'),
+            ('record', 'sweep', '--skip-reason', 'selftest fixture'),
             ('record', 'integrity', '--base', self.base(), '--judge-model', judge, '--author-model', author,
              '--rulings', str(self.rulings())),
             ('record', 'review', '--model', 'gpt-6.2-sol', '--author-model', author, '--verdict', 'APPROVE', '--rounds', '2'),
         ]
+        if not sweep:
+            steps = [s for s in steps if s[1] != 'sweep']
         for step in steps:
             proc = self.gate(*step)
             if proc.returncode != 0:

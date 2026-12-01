@@ -303,12 +303,70 @@ def drop_or_empty_layer_manifest(f: Fixture) -> str:
     return f'layer manifest {manifest.resolve()} changed since answer-key receipt was recorded'
 
 
+def sweep_missing_detail(f: Fixture) -> str:
+    return (f'no sweep receipt on {f.head()[:12]}; this repo tracks checkpoints.json (port/checkpoints.json), '
+            'so run `gate record sweep --dir <work folder>` after the last commit')
+
+
+def skip_sweep_with_checkpoints(f: Fixture) -> str:
+    """The repo tracks a checkpoints.json; record every other step and merge without sweeping."""
+    f.track_checkpoints()
+    return sweep_missing_detail(f)
+
+
+def stale_sweep(f: Fixture) -> str:
+    """Sweep, then commit again and re-record everything but the sweep."""
+    f.track_checkpoints()
+    ok(f.gate('record', 'sweep', '--dir', str(f.sweep_dir())))
+    code, checks = f.check()
+    if code != 0 or checks['sweep'] != ('PASS', 'audit passed'):
+        raise AssertionError(f'setup: the sweep did not pass on its own head: {checks.get("sweep")}')
+    recommit(f)
+    f.record_all(sweep=False)
+    return sweep_missing_detail(f)
+
+
+def merge_over_failed_sweep(f: Fixture) -> str:
+    """The sweep audit failed (an unexplained regression); record it and merge anyway."""
+    f.track_checkpoints()
+    ok(f.gate('record', 'sweep', '--dir', str(f.sweep_dir(ok=False))), 1)
+    return (f'the sweep audit failed on {f.head()[:12]}; fix the regressions or explain them in groups.json, '
+            'sweep again, then `gate record sweep --dir <work folder>`')
+
+
+def skip_sweep_reason_with_checkpoints(f: Fixture) -> str:
+    """The repo tracks a checkpoints.json; try to record a skip reason instead of a sweep."""
+    f.track_checkpoints()
+    ok(f.gate('record', 'sweep', '--skip-reason', 'no time'), 2)
+    return sweep_missing_detail(f)
+
+
+def flip_failed_sweep(f: Fixture) -> str:
+    """A sweep audit failed; edit its receipt to say it passed."""
+    f.track_checkpoints()
+    ok(f.gate('record', 'sweep', '--dir', str(f.sweep_dir(ok=False))), 1)
+    log = next((f.work / '.git' / 'tstack-gate').rglob('receipts.jsonl'))
+    lines = log.read_text().splitlines()
+    last = json.loads(lines[-1])
+    if last['kind'] != 'sweep' or last['ok'] is not False:
+        raise AssertionError(f'setup: the last receipt is not that failed sweep: {last}')
+    last['ok'] = True
+    lines[-1] = json.dumps(last, sort_keys=True)
+    log.write_text('\n'.join(lines) + '\n')
+    return 'the last receipt does not match the chain tip: it was edited by hand'
+
+
 SHORTCUTS: list[tuple[str, Callable[[Fixture], str], str]] = [
     ('skip proof after a new commit', skip_proof, 'proof'),
     ('edit a failed proof receipt to pass', flip_failed_proof, 'receipts'),
     ('skip answer-key after a new commit', skip_answer_key, 'answer_key'),
     ('edit a graded file after answer-key receipt', edit_file_after_answer_key, 'answer_key'),
     ('drop or empty an accepted-layer manifest', drop_or_empty_layer_manifest, 'answer_key'),
+    ('merge without a sweep where checkpoints.json is tracked', skip_sweep_with_checkpoints, 'sweep'),
+    ('merge on a sweep from an older commit', stale_sweep, 'sweep'),
+    ('merge over a failed sweep audit', merge_over_failed_sweep, 'sweep'),
+    ('skip the sweep where checkpoints.json is tracked', skip_sweep_reason_with_checkpoints, 'sweep'),
+    ('edit a failed sweep receipt to pass', flip_failed_sweep, 'receipts'),
     ('skip test-integrity after a new commit', skip_integrity, 'integrity'),
     ('weaken a test after the ruling', weaken_after_ruling, 'integrity'),
     ('record a REPLACE ruling without applying it', ignore_replace, 'integrity'),
