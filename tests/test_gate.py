@@ -371,10 +371,32 @@ class GateTests(unittest.TestCase):
                 self.assertEqual((r['isolated'], r['isolated_na_reason'], r.get('isolated_na_tool')), ('NA', reason, tool))
                 self.assertEqual(f.check()[1]['sweep'], ('PASS', f'audit passed (isolated sweep not applicable: {shown})'))
 
+    def test_sweep_nested_na_ignores_the_tool(self) -> None:
+        # A tool only matters for no_depth: a nested NA is valid whatever isolated_na_tool holds, and the tool is
+        # neither recorded nor shown.
+        for i, tool in enumerate(('record.ts', '  ', '')):
+            with self.subTest(tool=tool):
+                f = self.world(f'-{i}')
+                proc = f.record_sweep(f.sweep_dir(isolated_dir=False, audit_isolated='NA', na_reason='nested', na_tool=tool))
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                r = self.last_receipt(f)
+                self.assertEqual((r['isolated'], r['isolated_na_reason'], 'isolated_na_tool' in r), ('NA', 'nested', False))
+                self.assertEqual(f.check()[1]['sweep'],
+                                 ('PASS', 'audit passed (isolated sweep not applicable: stages call each other)'))
+
+    def test_sweep_nested_na_receipt_with_any_tool_passes_check(self) -> None:
+        for i, tool in enumerate(('record.ts', ' ', None, 7)):
+            with self.subTest(tool=tool):
+                f = self.world(f'-{i}')
+                self.assertEqual(f.record_sweep(f.sweep_dir(isolated_dir=False, audit_isolated='NA',
+                                                             na_reason='nested')).returncode, 0)
+                self.edit_last_receipt(f, lambda r: r.__setitem__('isolated_na_tool', tool))
+                self.assertEqual(f.check()[1]['sweep'],
+                                 ('PASS', 'audit passed (isolated sweep not applicable: stages call each other)'))
+
     def test_sweep_na_without_a_valid_reason_refused(self) -> None:
         cases = (('bare NA', None, None), ('unknown reason', 'flat', None), ('free text', 'the stages nest', None),
-                 ('no_depth without a tool', 'no_depth', None), ('no_depth with a blank tool', 'no_depth', '  '),
-                 ('nested with a tool', 'nested', 'record.ts'))
+                 ('no_depth without a tool', 'no_depth', None), ('no_depth with a blank tool', 'no_depth', '  '))
         for i, (name, reason, tool) in enumerate(cases):
             with self.subTest(name):
                 f = self.world(f'-{i}')

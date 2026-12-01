@@ -325,10 +325,10 @@ def receipt_folder_mismatch(r: Json) -> str | None:
 
 def na_why_valid(d: Json) -> bool:
     """Whether the audit's answer (or a receipt) says why isolation is not applicable, in the checkpoints audit's fixed
-    form: isolated_na_reason "nested" with no tool, or "no_depth" with a nonblank isolated_na_tool."""
+    form: isolated_na_reason "nested" (isolated_na_tool is ignored), or "no_depth" with a nonblank isolated_na_tool."""
     reason, tool = d.get('isolated_na_reason'), d.get('isolated_na_tool')
     if reason == 'nested':
-        return tool is None
+        return True
     return reason == 'no_depth' and isinstance(tool, str) and bool(tool.strip())
 
 
@@ -805,7 +805,9 @@ def cmd_record(args: argparse.Namespace) -> int:
             print(f'{c.get("status")} {c.get("name")}: {c.get("detail")}')
         unaudited = result.get('coverage_unaudited') or []
         print(f'AUDIT {"PASS" if passed else "FAIL"}{unaudited_note(unaudited) if passed else ""}')
-        na_detail = {k: result[k] for k in ('isolated_na_reason', 'isolated_na_tool') if na and result.get(k) is not None}
+        # The tool only means something for no_depth; for nested it is ignored and not recorded.
+        na_detail = ({'isolated_na_reason': result['isolated_na_reason']} if na else {}) | (
+            {'isolated_na_tool': result['isolated_na_tool']} if na and result.get('isolated_na_reason') == 'no_depth' else {})
         with receipt_lock(path):
             require_clean('sweep')
             if git('rev-parse', 'HEAD') != start_head or receipts_path() != path:
