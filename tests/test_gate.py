@@ -392,15 +392,24 @@ class GateTests(unittest.TestCase):
         self.assertFailsExactly(f, 'sweep', f"sweep's old side is {f.base()[:12]}, but this PR's base is now "
                                             f'{new_base[:12]}; sweep again, then {RECORD_SWEEP}')
 
+    def moved_base_on_github(self, f: Fixture) -> str:
+        """A commit on top of main that exists only in origin, as when main moved on GitHub and nothing was fetched."""
+        tree = git(f.origin, 'rev-parse', 'main^{tree}')
+        return git(f.origin, 'commit-tree', tree, '-p', 'main', '-m', 'moved on GitHub')
+
     def test_sweep_base_check_needs_the_remote_branch(self) -> None:
-        # A local branch can say anything, so the merge-time base check reads only origin/<PR base>.
+        # A local branch can say anything, so the merge-time base check reads only the base commit GitHub reports,
+        # and needs it fetched. With origin/main gone the reported commit still decides.
         f = self.world()
         f.track_checkpoints()
         self.assertEqual(f.record_sweep(f.sweep_dir()).returncode, 0)
         if run_git_ok(f.work, 'rev-parse', '--verify', '--quiet', 'refs/heads/main') is False:
             git(f.work, 'branch', 'main', 'origin/main')
         git(f.work, 'update-ref', '-d', 'refs/remotes/origin/main')
-        self.assertFailsExactly(f, 'sweep', 'the PR base main is not fetched; run `git fetch origin main`')
+        self.assertEqual(f.check()[1]['sweep'], ('PASS', 'audit passed'))
+        moved = self.moved_base_on_github(f)
+        f.set_github(pr={'baseRefOid': moved})
+        self.assertFailsExactly(f, 'sweep', f'fetch the PR base ({moved}): run `git fetch origin main`')
 
     def test_sweep_base_with_no_merge_base_still_reports_every_check(self) -> None:
         # An unresolvable merge base (a shallow clone, unrelated history) is a sweep failure, not a crash
@@ -434,14 +443,17 @@ class GateTests(unittest.TestCase):
                                             f'{new_base[:12]}; sweep again, then {RECORD_SWEEP}')
 
     def test_sweep_base_check_ignores_a_tag_named_like_the_remote_ref(self) -> None:
-        # With origin/main missing, a tag literally named refs/remotes/origin/main must not stand in for it.
+        # With origin/main missing and GitHub's base commit not fetched, a tag literally named
+        # refs/remotes/origin/main at the old base must not stand in for it.
         f = self.world()
         f.track_checkpoints()
         self.assertEqual(f.record_sweep(f.sweep_dir()).returncode, 0)
         base = f.base()
         git(f.work, 'update-ref', '-d', 'refs/remotes/origin/main')
         git(f.work, 'tag', 'refs/remotes/origin/main', base)
-        self.assertFailsExactly(f, 'sweep', 'the PR base main is not fetched; run `git fetch origin main`')
+        moved = self.moved_base_on_github(f)
+        f.set_github(pr={'baseRefOid': moved})
+        self.assertFailsExactly(f, 'sweep', f'fetch the PR base ({moved}): run `git fetch origin main`')
 
     def test_sweep_base_without_gh_or_a_pr(self) -> None:
         f = self.world()
@@ -667,6 +679,18 @@ class GateTests(unittest.TestCase):
         # GitHub rewinds stack to main, so lib/x.py is now part of this PR; the local origin/stack is stale.
         f.set_github(pr={'baseRefName': 'stack', 'baseRefOid': main})
         self.assertFails(f, 'sweep', 'this repo tracks checkpoints.json (port/checkpoints.json), so a skip is not enough')
+
+    def test_sweep_pass_rejected_after_the_stacked_base_is_rewound(self) -> None:
+        f = self.world()
+        main = self.stacked(f)
+        stack = git(f.work, 'rev-parse', 'origin/stack')
+        proc = f.record_sweep(f.sweep_dir(old_at=stack), '--base', 'stack')
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(f.check()[1]['sweep'], ('PASS', 'audit passed'))
+        # GitHub rewinds stack to main; the local origin/stack still points at the old base.
+        f.set_github(pr={'baseRefName': 'stack', 'baseRefOid': main})
+        self.assertFailsExactly(f, 'sweep', f"sweep's old side is {stack[:12]}, but this PR's base is now "
+                                            f'{main[:12]}; sweep again, then {RECORD_SWEEP}')
 
     def test_sweep_pr_base_commit_not_fetched(self) -> None:
         f = self.world()

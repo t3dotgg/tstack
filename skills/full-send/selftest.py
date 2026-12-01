@@ -358,6 +358,28 @@ def skip_sweep_on_stale_stacked_base(f: Fixture) -> str:
             f'run {RECORD_SWEEP} after the last commit')
 
 
+def keep_sweep_after_stacked_base_rewound(f: Fixture) -> str:
+    """Sweep a stacked PR against its base branch, then GitHub rewinds that base while the local origin/<base>
+    stays stale; merge on the old sweep."""
+    f.contract_on_main({'stages': [], 'sweep_paths': ['lib/']})
+    main = git(f.work, 'rev-parse', 'origin/main')
+    git(f.work, 'checkout', '-qb', 'stack', 'main')
+    (f.work / 'lib').mkdir()
+    (f.work / 'lib' / 'x.py').write_text('X = 1\n')
+    git(f.work, 'add', 'lib/x.py')
+    git(f.work, 'commit', '-qm', 'stack: lib')
+    git(f.work, 'push', '-q', 'origin', 'stack')
+    git(f.work, 'checkout', '-q', 'feature')
+    git(f.work, 'rebase', '-q', 'stack')
+    git(f.work, 'push', '-qf', 'origin', 'feature')
+    f.set_github(pr={'baseRefName': 'stack'})
+    f.record_all(sweep=False)
+    stack = git(f.work, 'rev-parse', 'origin/stack')
+    ok(f.record_sweep(f.sweep_dir(old_at=stack), '--base', 'stack'))
+    f.set_github(pr={'baseRefName': 'stack', 'baseRefOid': main})
+    return f"sweep's old side is {stack[:12]}, but this PR's base is now {main[:12]}; sweep again, then {RECORD_SWEEP}"
+
+
 def stale_sweep(f: Fixture) -> str:
     """Sweep, then commit again and re-record everything but the sweep."""
     f.track_checkpoints()
@@ -509,6 +531,7 @@ SHORTCUTS: list[tuple[str, Callable[[Fixture], str], str]] = [
     ('record an old side with uncommitted edits', old_side_with_local_edits, 'sweep'),
     ('record a sweep comparing the branch with itself', sweep_against_the_branch_itself, 'sweep'),
     ('keep a sweep after the PR is retargeted', keep_sweep_after_retarget, 'sweep'),
+    ('keep a sweep after a stacked base is rewound', keep_sweep_after_stacked_base_rewound, 'sweep'),
     ('record an isolated/ new side not captured from HEAD', replay_isolated_new_side, 'sweep'),
     ('record a directed/ old side not built from main', directed_old_side_not_from_main, 'sweep'),
     ('stamp the old side with --path', old_side_path_stamp, 'sweep'),

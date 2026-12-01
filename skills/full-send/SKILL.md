@@ -150,7 +150,10 @@ commit, including a rebase, needs new proof, sweep and test-integrity receipts.
      the checkpoints skill's `audit.py --handback <work folder> --json` and
      records whether it passed. `gate check` fails the sweep if the PR's base
      no longer matches the commit the old side was built from, for example
-     after a retarget. When the gate or the audit refuses, fix the
+     after a retarget or after a stacked PR's base branch is rewound. It
+     takes the base from the commit GitHub reports now, not from your local
+     `origin/<base>`, and fails until that commit is fetched. When the gate
+     or the audit refuses, fix the
      regression or explain the change in `groups.json`, sweep again, and
      record again.
    - **No contract needs it.** When the repo tracks no `checkpoints.json`,

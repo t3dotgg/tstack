@@ -989,18 +989,13 @@ def evaluate(repo: str, number: int, *, auto: bool = False) -> list[Json]:
         add('sweep', False, f'the sweep audit failed on {head[:12]}; fix the regressions or explain them in groups.json, '
                             f'sweep again, then {RECORD_SWEEP}')
     else:
-        # The old side must still be the PR's base: --base could have named something else, or the PR was retargeted.
-        # Only the fetched remote branch counts here: a local branch of the same name can point anywhere.
-        name = pr.get('baseRefName')
-        base_sha = remote_base_sha(name) if name else None
-        ref = f'origin/{name}' if base_sha else None
-        now_base = merge_base(base_sha) if base_sha else None
-        if ref and now_base is None:
-            add('sweep', False, f'cannot find a merge base of HEAD and {ref} (shallow clone or unrelated history); '
-                                'fetch the full history, then sweep against the PR base')
-        elif pr.get('baseRefName') and ref is None:
-            add('sweep', False, f'the PR base {pr["baseRefName"]} is not fetched; run `git fetch origin {pr["baseRefName"]}`')
-        elif now_base and sweeps[-1].get('old_commit') != now_base:
+        # The old side must still be the PR's base: --base could have named something else, or the PR was retargeted
+        # or its base rewound. Only the base commit GitHub reports now counts: a local branch or a stale
+        # origin/<base> can point anywhere. Fails closed when that commit is unknown, not fetched or unrelated.
+        now_base, base_err = pr_scope_base(pr)
+        if base_err:
+            add('sweep', False, base_err)
+        elif sweeps[-1].get('old_commit') != now_base:
             add('sweep', False, f"sweep's old side is {str(sweeps[-1].get('old_commit'))[:12]}, but this PR's base is now "
                                 f'{now_base[:12]}; sweep again, then {RECORD_SWEEP}')
         else:
