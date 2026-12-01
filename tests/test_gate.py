@@ -395,7 +395,8 @@ class GateTests(unittest.TestCase):
     def moved_base_on_github(self, f: Fixture) -> str:
         """A commit on top of main that exists only in origin, as when main moved on GitHub and nothing was fetched."""
         tree = git(f.origin, 'rev-parse', 'main^{tree}')
-        return git(f.origin, 'commit-tree', tree, '-p', 'main', '-m', 'moved on GitHub')
+        return git(f.origin, '-c', 'user.name=agent', '-c', 'user.email=agent@example.com',
+                   'commit-tree', tree, '-p', 'main', '-m', 'moved on GitHub')
 
     def test_sweep_base_check_needs_the_remote_branch(self) -> None:
         # A local branch can say anything, so the merge-time base check reads only the base commit GitHub reports,
