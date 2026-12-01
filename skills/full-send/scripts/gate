@@ -792,14 +792,15 @@ def cmd_record(args: argparse.Namespace) -> int:
         # Only the audit decides whether isolation applies (it reports "isolated": "NA" when the stages nest or the
         # old side has no depth); the folders must agree with it, whether or not the audit passed.
         na = result.get('isolated') == 'NA'
+        # An NA that does not say why comes from an out-of-date audit; say so before any folder advice.
+        if na and not na_why_valid(result):
+            die('the checkpoints audit reported isolation as not applicable (NA) without saying why; update the '
+                'checkpoints skill and sweep again', 1)
         if 'isolated' not in folders and not na:
             die('isolated/ is missing, but the checkpoints audit did not report isolation as not applicable (NA); '
                 'build isolated/ or fix the contract', 1)
         if 'isolated' in folders and na:
             die('isolated/ exists, but the audit reports isolation as not applicable (NA); remove isolated/', 1)
-        if na and not na_why_valid(result):
-            die('the checkpoints audit reported isolation as not applicable (NA) without saying why; update the '
-                'checkpoints skill and sweep again', 1)
         passed = proc.returncode == 0 and result.get('ok') is True
         for c in result.get('checks') or []:
             print(f'{c.get("status")} {c.get("name")}: {c.get("detail")}')

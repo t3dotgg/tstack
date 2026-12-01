@@ -397,12 +397,14 @@ class GateTests(unittest.TestCase):
     def test_sweep_na_without_a_valid_reason_refused(self) -> None:
         cases = (('bare NA', None, None), ('unknown reason', 'flat', None), ('free text', 'the stages nest', None),
                  ('no_depth without a tool', 'no_depth', None), ('no_depth with a blank tool', 'no_depth', '  '))
-        for i, (name, reason, tool) in enumerate(cases):
-            with self.subTest(name):
+        # With or without isolated/, an NA without a valid reason gets the same advice: the audit is out of date,
+        # so moving the folder would not help.
+        for i, ((name, reason, tool), iso_dir) in enumerate((c, d) for c in cases for d in (False, True)):
+            with self.subTest(name, isolated_dir=iso_dir):
                 f = self.world(f'-{i}')
                 log = next((f.work / '.git' / 'tstack-gate').rglob('receipts.jsonl'))
                 before = log.read_bytes()
-                proc = f.record_sweep(f.sweep_dir(isolated_dir=False, audit_isolated='NA', na_reason=reason, na_tool=tool))
+                proc = f.record_sweep(f.sweep_dir(isolated_dir=iso_dir, audit_isolated='NA', na_reason=reason, na_tool=tool))
                 self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
                 self.assertEqual(proc.stderr, self.NA_WITHOUT_WHY)
                 self.assertEqual(log.read_bytes(), before)
