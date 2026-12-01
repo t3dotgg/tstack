@@ -418,6 +418,19 @@ class GateTests(unittest.TestCase):
                                                        'then sweep against the PR base'), checks)
         self.assertEqual(checks.get('pr_state', ('',))[0], 'FAIL', checks)
 
+    def test_sweep_base_check_ignores_a_same_named_tag(self) -> None:
+        # The base check resolves refs/remotes/origin/<base> to a SHA; a local tag named origin/<base> can't stand in.
+        f = self.world()
+        f.track_checkpoints()
+        self.assertEqual(f.record_sweep(f.sweep_dir()).returncode, 0)
+        new_base = git(f.work, 'rev-parse', 'HEAD~1')
+        git(f.work, 'push', '-q', 'origin', 'HEAD~1:refs/heads/release')
+        git(f.work, 'fetch', '-q')
+        git(f.work, 'tag', 'origin/release', f.base())
+        f.set_github(pr={'baseRefName': 'release'})
+        self.assertFailsExactly(f, 'sweep', f"sweep's old side is {f.base()[:12]}, but this PR's base is now "
+                                            f'{new_base[:12]}; sweep again, then {RECORD_SWEEP}')
+
     def test_sweep_base_without_gh_or_a_pr(self) -> None:
         f = self.world()
         for name, gh in (('no gh', str(f.root / 'no-such-gh')),

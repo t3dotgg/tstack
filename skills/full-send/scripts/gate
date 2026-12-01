@@ -690,6 +690,19 @@ def base_ref(name: str) -> str | None:
     return None
 
 
+def merge_base(commit: str) -> str | None:
+    """The merge-base of HEAD and commit, or None when git can't find one (shallow clone, unrelated history)."""
+    proc = run(['git', 'merge-base', 'HEAD', commit])
+    return proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else None
+
+
+def remote_base_sha(name: str) -> str | None:
+    """The commit refs/remotes/origin/<name> points at, resolved by its full ref name so no tag or local branch
+    named like it can stand in."""
+    proc = run(['git', 'rev-parse', '--verify', '--quiet', f'refs/remotes/origin/{name}^{{commit}}'])
+    return proc.stdout.strip() if proc.returncode == 0 else None
+
+
 def repo_and_pr(args: argparse.Namespace) -> tuple[str, int]:
     repo = args.repo or json.loads(gh('repo', 'view', '--json', 'nameWithOwner').stdout)['nameWithOwner']
     pr = args.pr or json.loads(gh('pr', 'view', '--json', 'number').stdout)['number']
@@ -836,10 +849,9 @@ def evaluate(repo: str, number: int, *, auto: bool = False) -> list[Json]:
         # The old side must still be the PR's base: --base could have named something else, or the PR was retargeted.
         # Only the fetched remote branch counts here: a local branch of the same name can point anywhere.
         name = pr.get('baseRefName')
-        ref = f'origin/{name}' if name and run(['git', 'rev-parse', '--verify', '--quiet',
-                                               f'refs/remotes/origin/{name}^{{commit}}']).returncode == 0 else None
-        mb = run(['git', 'merge-base', 'HEAD', ref]) if ref else None
-        now_base = mb.stdout.strip() if mb is not None and mb.returncode == 0 else None
+        base_sha = remote_base_sha(name) if name else None
+        ref = f'origin/{name}' if base_sha else None
+        now_base = merge_base(base_sha) if base_sha else None
         if ref and now_base is None:
             add('sweep', False, f'cannot find a merge base of HEAD and {ref} (shallow clone or unrelated history); '
                                 'fetch the full history, then sweep against the PR base')
@@ -858,8 +870,11 @@ def evaluate(repo: str, number: int, *, auto: bool = False) -> list[Json]:
     else:
         r = integ[-1]
         ref = base_ref(pr['baseRefName']) if pr.get('baseRefName') else None
-        expected_base = git('merge-base', 'HEAD', ref) if ref else None
-        if pr.get('baseRefName') and ref is None:
+        expected_base = merge_base(ref) if ref else None
+        if ref and expected_base is None:
+            add('integrity', False, f'cannot find a merge base of HEAD and {ref} (shallow clone or unrelated history); '
+                                    'fetch the full history, then rescan against the PR base')
+        elif pr.get('baseRefName') and ref is None:
             add('integrity', False, f'the PR base {pr["baseRefName"]} is not fetched; run `git fetch origin {pr["baseRefName"]}`')
         elif expected_base and r['base'] != expected_base:
             add('integrity', False, f'recorded on base {r["base"][:12]}, but the PR base is {expected_base[:12]}; '
