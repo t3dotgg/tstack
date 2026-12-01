@@ -400,6 +400,24 @@ class GateTests(unittest.TestCase):
         git(f.work, 'update-ref', '-d', 'refs/remotes/origin/main')
         self.assertFailsExactly(f, 'sweep', 'the PR base main is not fetched; run `git fetch origin main`')
 
+    def test_sweep_base_with_no_merge_base_still_reports_every_check(self) -> None:
+        # An unresolvable merge base (a shallow clone, unrelated history) is a sweep failure, not a crash
+        # that hides the other checks.
+        f = self.world()
+        f.track_checkpoints()
+        self.assertEqual(f.record_sweep(f.sweep_dir()).returncode, 0)
+        empty_tree = git(f.work, 'hash-object', '-t', 'tree', '/dev/null')
+        root = git(f.work, 'commit-tree', empty_tree, '-m', 'unrelated root')
+        git(f.work, 'push', '-q', 'origin', f'{root}:refs/heads/unrelated')
+        git(f.work, 'fetch', '-q')
+        f.set_github(pr={'baseRefName': 'unrelated', 'isDraft': True})
+        code, checks = f.check()
+        self.assertEqual(code, 1, checks)
+        self.assertEqual(checks.get('sweep'), ('FAIL', 'cannot find a merge base of HEAD and origin/unrelated '
+                                                       '(shallow clone or unrelated history); fetch the full history, '
+                                                       'then sweep against the PR base'), checks)
+        self.assertEqual(checks.get('pr_state', ('',))[0], 'FAIL', checks)
+
     def test_sweep_base_without_gh_or_a_pr(self) -> None:
         f = self.world()
         for name, gh in (('no gh', str(f.root / 'no-such-gh')),
