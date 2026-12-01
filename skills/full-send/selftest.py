@@ -324,6 +324,40 @@ def skip_sweep_touching_covered_path(f: Fixture) -> str:
     return sweep_missing_detail(f)
 
 
+def delete_contract_to_skip_sweep(f: Fixture) -> str:
+    """The PR changes app.py, which the contract on main covers, and deletes the contract; record a skip."""
+    f.contract_on_main({'stages': [], 'sweep_paths': ['app.py']})
+    git(f.work, 'rm', '-q', 'port/checkpoints.json')
+    git(f.work, 'commit', '-qm', 'drop the contract')
+    git(f.work, 'push', '-q')
+    f.set_github()
+    f.record_all(sweep=False)
+    ok(f.gate('record', 'sweep', '--skip-reason', 'the repo has no contract any more'), 2)
+    return sweep_missing_detail(f)
+
+
+def skip_sweep_on_stale_stacked_base(f: Fixture) -> str:
+    """A stacked PR's base branch adds lib/x.py, which the contract covers, and the PR skips the sweep. Then
+    GitHub rewinds the base, so lib/x.py is part of the PR, while the local origin/<base> is left stale."""
+    f.contract_on_main({'stages': [], 'sweep_paths': ['lib/']})
+    main = git(f.work, 'rev-parse', 'origin/main')
+    git(f.work, 'checkout', '-qb', 'stack', 'main')
+    (f.work / 'lib').mkdir()
+    (f.work / 'lib' / 'x.py').write_text('X = 1\n')
+    git(f.work, 'add', 'lib/x.py')
+    git(f.work, 'commit', '-qm', 'stack: lib')
+    git(f.work, 'push', '-q', 'origin', 'stack')
+    git(f.work, 'checkout', '-q', 'feature')
+    git(f.work, 'rebase', '-q', 'stack')
+    git(f.work, 'push', '-qf', 'origin', 'feature')
+    f.set_github(pr={'baseRefName': 'stack'})
+    f.record_all(sweep=False)
+    ok(f.gate('record', 'sweep', '--skip-reason', 'only app.py changed'))
+    f.set_github(pr={'baseRefName': 'stack', 'baseRefOid': main})
+    return (f'this repo tracks checkpoints.json (port/checkpoints.json), so a skip is not enough; '
+            f'run {RECORD_SWEEP} after the last commit')
+
+
 def stale_sweep(f: Fixture) -> str:
     """Sweep, then commit again and re-record everything but the sweep."""
     f.track_checkpoints()
@@ -467,6 +501,8 @@ SHORTCUTS: list[tuple[str, Callable[[Fixture], str], str]] = [
     ('merge over a failed sweep audit', merge_over_failed_sweep, 'sweep'),
     ('skip the sweep where checkpoints.json is tracked', skip_sweep_reason_with_checkpoints, 'sweep'),
     ('skip the sweep when the PR touches a covered path', skip_sweep_touching_covered_path, 'sweep'),
+    ('delete the covered contract to skip the sweep', delete_contract_to_skip_sweep, 'sweep'),
+    ('skip the sweep on a stale base after a stacked base is rewound', skip_sweep_on_stale_stacked_base, 'sweep'),
     ('replay a passing sweep folder on a new commit', replay_sweep_on_new_commit, 'sweep'),
     ('record a new side not captured from HEAD', new_side_not_from_head, 'sweep'),
     ('record an old side not built from main', old_side_not_from_main, 'sweep'),

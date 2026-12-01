@@ -92,7 +92,8 @@ commit, including a rebase, needs new proof, sweep and test-integrity receipts.
    left unexplained is a regression. The sweep is required when a tracked
    `checkpoints.json` (a contract) needs one for this PR, judged on the
    files the PR changes since its merge-base with the base branch:
-   - the PR changes the contract file itself;
+   - the PR changes the contract file itself, including deleting or
+     renaming it;
    - the PR changes a file listed in the contract's `sweep_paths`; or
    - the contract has no valid `sweep_paths`.
 
@@ -155,11 +156,15 @@ commit, including a rebase, needs new proof, sweep and test-integrity receipts.
    - **No contract needs it.** When the repo tracks no `checkpoints.json`,
      or the PR changes no contract and no path in any contract's
      `sweep_paths`, a recorded reason is enough:
-     `gate record sweep --skip-reason "<why>"` (pass `--base main` before
-     the PR exists). The gate refuses a skip when a contract needs the
-     sweep, and names it, and once a passing sweep is recorded on the
-     branch. If `gate check` cannot find the merge-base with the PR's base,
-     every contract needs the sweep.
+     `gate record sweep --skip-reason "<why>"`. The gate refuses a skip when
+     a contract needs the sweep, and names it, and once a passing sweep is
+     recorded on the branch. Once the PR exists, `record` and `gate check`
+     both judge the PR's files from the base commit GitHub reports now, so a
+     stale local `origin/<base>` doesn't count; `--base`, if you pass it,
+     must name the PR's base. Before the PR exists, pass `--base main`, and
+     it must be fetched as `origin/main`. If the PR's base is unknown, its
+     commit isn't fetched, or there is no merge-base with it, the sweep
+     line fails until you fetch it, even with a passing sweep.
    If the audit discloses old-side coverage it could not measure, the gate
    shows it on the sweep line; say so in the report.
 4. **Check the tests did not get weaker.** Use the `test-integrity` skill on
