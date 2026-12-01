@@ -158,8 +158,9 @@ commit, including a rebase, needs new proof, sweep and test-integrity receipts.
    family than you; if you are a GPT model, run `sol-loop`'s protocol with a
    reviewer from another family (for example one of your `council` members)
    instead of Sol. When the repo has a sweep, put each group's reason from
-   `groups.json` in the brief: the reviewer judges whether each change is
-   really intended. Record the outcome:
+   `groups.json` in the brief, and the sweep receipt's `new_cmd`: the reviewer
+   judges whether each change is really intended, and that the command runs
+   the head's code rather than copying a saved capture. Record the outcome:
    `gate record review --model <reviewer> --author-model <you> --verdict APPROVE --rounds <n>`.
    If review led to fix commits, record proof, the sweep and integrity again for the
    final commit, review the fixes, and `gate record review` again; a REPLACE or REVERT applied now is a

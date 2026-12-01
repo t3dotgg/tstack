@@ -20,6 +20,11 @@ from fixture import FAKE_AUDIT, Fixture, git  # noqa: E402  (the fixture lives w
 RECORD_SWEEP = "`gate record sweep --dir <work folder> --new-cmd '<capture cmd>' --base <branch>`"
 
 
+def run_git_ok(cwd, *args) -> bool:
+    import subprocess as _sp
+    return _sp.run(['git', '-C', str(cwd), *args], capture_output=True).returncode == 0
+
+
 class GateTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -384,6 +389,16 @@ class GateTests(unittest.TestCase):
         f.set_github(pr={'baseRefName': 'release'})
         self.assertFailsExactly(f, 'sweep', f"sweep's old side is {f.base()[:12]}, but this PR's base is now "
                                             f'{new_base[:12]}; sweep again, then {RECORD_SWEEP}')
+
+    def test_sweep_base_check_needs_the_remote_branch(self) -> None:
+        # A local branch can say anything, so the merge-time base check reads only origin/<PR base>.
+        f = self.world()
+        f.track_checkpoints()
+        self.assertEqual(f.record_sweep(f.sweep_dir()).returncode, 0)
+        if run_git_ok(f.work, 'rev-parse', '--verify', '--quiet', 'refs/heads/main') is False:
+            git(f.work, 'branch', 'main', 'origin/main')
+        git(f.work, 'update-ref', '-d', 'refs/remotes/origin/main')
+        self.assertFailsExactly(f, 'sweep', 'the PR base main is not fetched; run `git fetch origin main`')
 
     def test_sweep_base_without_gh_or_a_pr(self) -> None:
         f = self.world()

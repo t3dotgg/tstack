@@ -249,7 +249,7 @@ def sweep_old_side(work: Path, base_name: str, expected: str) -> None:
         d = stamp.get('cmd_cwd')
         if not d:
             die(f'{sub}/checkpoints.json.verified.json has cmd but no cmd_cwd, so the gate cannot tell which commit '
-                'the old side was built from; stamp it again with verify.py --cmd', 1)
+                f'the old side was built from; stamp it again with verify.py --cmd, then {RECORD_SWEEP}', 1)
         got = run(['git', '-C', str(d), 'rev-parse', 'HEAD']).stdout.strip() if Path(d).is_dir() else ''
         if got != expected:
             die(f'the old side must be built from the base commit ({base_name}, {expected[:12]}), but {sub}/ was stamped '
@@ -274,7 +274,8 @@ def sweep_new_side(work: Path, template: str) -> dict[str, str]:
                    .replace('{folder}', sub))
             proc = subprocess.run(['sh', '-c', cmd], cwd=root, capture_output=True, text=True)
             if proc.returncode != 0:
-                die(f'--new-cmd for {sub}/ exited {proc.returncode}: {(proc.stderr or proc.stdout).strip()[:500]}', 1)
+                die(f'--new-cmd for {sub}/ exited {proc.returncode}: {(proc.stderr or proc.stdout).strip()[:500]}; '
+                    f'fix the capture command, then {RECORD_SWEEP}', 1)
             digest = file_sha(out)
         if digest is None or digest != file_sha(folder / 'new.jsonl'):
             die(f"{sub}/new.jsonl was not produced by HEAD's code: --new-cmd at HEAD captures something else; "
@@ -833,7 +834,10 @@ def evaluate(repo: str, number: int, *, auto: bool = False) -> list[Json]:
                             f'sweep again, then {RECORD_SWEEP}')
     else:
         # The old side must still be the PR's base: --base could have named something else, or the PR was retargeted.
-        ref = base_ref(pr['baseRefName']) if pr.get('baseRefName') else None
+        # Only the fetched remote branch counts here: a local branch of the same name can point anywhere.
+        name = pr.get('baseRefName')
+        ref = f'origin/{name}' if name and run(['git', 'rev-parse', '--verify', '--quiet',
+                                               f'refs/remotes/origin/{name}^{{commit}}']).returncode == 0 else None
         now_base = git('merge-base', 'HEAD', ref) if ref else None
         if pr.get('baseRefName') and ref is None:
             add('sweep', False, f'the PR base {pr["baseRefName"]} is not fetched; run `git fetch origin {pr["baseRefName"]}`')
