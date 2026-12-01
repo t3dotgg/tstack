@@ -48,8 +48,8 @@ class GateTests(unittest.TestCase):
         code, checks = self.world().check()
         self.assertEqual(code, 0, checks)
         self.assertEqual({s for s, _ in checks.values()}, {'PASS'}, checks)
-        self.assertEqual(set(checks), {'worktree', 'receipts', 'proof', 'integrity', 'review', 'pushed', 'pr_state',
-                                       'checks', 'reviews', 'threads', 'merge_state'})
+        self.assertEqual(set(checks), {'worktree', 'receipts', 'proof', 'answer_key', 'integrity', 'review',
+                                       'pushed', 'pr_state', 'checks', 'reviews', 'threads', 'merge_state'})
 
     # -- receipts ---------------------------------------------------------------
     def test_hand_edited_receipt_breaks_the_chain(self) -> None:
@@ -359,6 +359,7 @@ class GateTests(unittest.TestCase):
         git(f.work, 'push', '-q', '--force-with-lease')
         f.set_github()
         f.gate('record', 'proof', '--', sys.executable, '-m', 'unittest', '-q', 'test_app')
+        f.gate('record', 'answer-key', '--skip-reason', 'rebase check')
         f.gate('record', 'integrity', '--base', 'main', '--judge-model', 'gpt-6.2-sol',
                '--author-model', 'claude-opus-5-5', '--rulings', str(f.rulings()))
         code, checks = f.check()
@@ -370,6 +371,7 @@ class GateTests(unittest.TestCase):
         git(f.work, 'push', '-q')
         f.set_github()
         f.gate('record', 'proof', '--', sys.executable, '-c', 'pass')
+        f.gate('record', 'answer-key', '--skip-reason', 'rebase check')
         f.gate('record', 'integrity', '--base', 'main', '--judge-model', 'gpt-6.2-sol',
                '--author-model', 'claude-opus-5-5', '--rulings', str(f.rulings()))
         self.assertFails(f, 'review', 'no review')

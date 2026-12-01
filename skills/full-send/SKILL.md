@@ -49,13 +49,32 @@ path from the repo. It records a receipt for each step, tied to the commit it
 covers, and refuses the merge when one is missing, stale, or edited. Any new
 commit, including a rebase, needs new proof and test-integrity receipts.
 
-1. **Finish the change.** Complete the goal from the user's request with the
-   smallest real fix: one that fixes the cause, not one that only makes a
-   check pass. Hardcoded or copied outputs, special cases for a test's input,
-   stubs, skipped tests, and swallowed errors are not fixes. Fix the case that
-   happened, not every case that could. Then search for the same mistake
-   elsewhere: fix it if it is inside the goal, otherwise list each place in the
-   report. If you are on the default branch, create a branch first.
+1. **Finish the change.** Before writing production code for new behavior, a
+   port, or a multi-layer feature with a deterministic input/output contract,
+   use the `answer-key` skill (if installed): have two models from different
+   families write candidate keys on shared inputs, reconcile them with
+   `keytool.py reconcile` outside the builder's workspace (locking
+   automatically on agreement, or asking the user with the question tool to
+   resolve **only** the disagreeing rows), grade with code (`keytool.py grade
+   --files ...`, using `--redraw-cmd` when a generator exists) with
+   rule-id-only feedback, hash-lock accepted layers (`lock-layer` /
+   `check-layers`, using an amended key + passing receipt for any change to an
+   accepted layer), and record the passing grade directly through the gate with
+   `gate record answer-key --key <vault/key.json> --runner "<cmd>" --files <tracked paths...> [--manifest <vault/layers.json>]`
+   (the gate invokes `keytool.py validate`, `grade`, and `check-layers` itself).
+   Skip `answer-key` only for pure prose/docs, one-line typo/config edits, or
+   work with no deterministic input/output contract, and record why with
+   `gate record answer-key --skip-reason "<why>"` (refused once a graded
+   answer-key receipt exists on the branch). Any new commit or rebase needs a
+   fresh `gate record answer-key` receipt on the final commit, just like proof
+   and integrity. Complete the goal from the
+   user's request with the smallest real fix: one that fixes the cause, not
+   one that only makes a check pass. Hardcoded or copied outputs, special
+   cases for a test's input, stubs, skipped tests, and swallowed errors are
+   not fixes. Fix the case that happened, not every case that could. Then
+   search for the same mistake elsewhere: fix it if it is inside the goal,
+   otherwise list each place in the report. If you are on the default branch,
+   create a branch first.
    If the work is a new app and the `new-project` skill is installed, build
    it with that skill, so the repo starts from a b-stack starter.
 2. **Prove it.** Get proof for every change you made. See "Proof". Commit,
@@ -109,8 +128,10 @@ commit, including a rebase, needs new proof and test-integrity receipts.
    reason the code couldn't pass the original check, or a correction from the
    user. Keep the list as you go.
 9. **Report** in your final message: the PR link, the merge commit, your proof,
-   each decision you made for the user, and each rule candidate with the PR
-   `correction-loop` opened for it, or why it did not.
+   the `answer-key` result (locked key SHA and any owner-resolved
+   disagreements, or why skipped), each decision you made for the user, and
+   each rule candidate with the PR `correction-loop` opened for it, or why it
+   did not.
 
 Stay active from step 1 to step 9. If you end your turn while checks or bots are
 pending, the work stops, because nobody will prompt you again. Wait with the

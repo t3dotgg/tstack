@@ -139,6 +139,7 @@ class Fixture:
     def record_all(self, *, judge: str = 'gpt-6.2-sol', author: str = 'claude-opus-5-5') -> None:
         steps = [
             ('record', 'proof', '--', sys.executable, '-m', 'unittest', '-q', 'test_app'),
+            ('record', 'answer-key', '--skip-reason', 'selftest fixture'),
             ('record', 'integrity', '--base', self.base(), '--judge-model', judge, '--author-model', author,
              '--rulings', str(self.rulings())),
             ('record', 'review', '--model', 'gpt-6.2-sol', '--author-model', author, '--verdict', 'APPROVE', '--rounds', '2'),

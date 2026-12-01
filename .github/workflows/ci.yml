@@ -19,6 +19,8 @@ env:
   PYTHONUNBUFFERED: "1"
   SCAN_COMMIT: d502439b3f96bb51326351d352c7e116b0f8fecc
   SCAN_SHA256: 2ca7a46e0cb8b1a518bf5e8afad58c2b1bd69ef9cd6a8f9569454b6b72b5ff25
+  KEYTOOL_COMMIT: e9e139acf48135302fd63daac1970c62cbd72b24
+  KEYTOOL_SHA256: 9a6846887a62675c67ba7cfb3027dd8c31f9768ced3dc256fae2e36c28a3d630
 
 jobs:
   gate:
@@ -29,12 +31,16 @@ jobs:
       - uses: actions/setup-python@v7.1.0
         with:
           python-version: "3.13"
-      - name: Fetch the test-integrity scan
+      - name: Fetch the test-integrity scan and answer-key tool
         run: |
           curl -fsSL -o "$RUNNER_TEMP/scan.py" \
             "https://raw.githubusercontent.com/BrettHamlin/b-stack/$SCAN_COMMIT/skills/test-integrity/scan.py"
           echo "$SCAN_SHA256  $RUNNER_TEMP/scan.py" | sha256sum -c -
           echo "TSTACK_TEST_INTEGRITY_SCAN=$RUNNER_TEMP/scan.py" >> "$GITHUB_ENV"
+          curl -fsSL -o "$RUNNER_TEMP/keytool.py" \
+            "https://raw.githubusercontent.com/BrettHamlin/b-stack/$KEYTOOL_COMMIT/skills/answer-key/keytool.py"
+          echo "$KEYTOOL_SHA256  $RUNNER_TEMP/keytool.py" | sha256sum -c -
+          echo "TSTACK_ANSWER_KEY_TOOL=$RUNNER_TEMP/keytool.py" >> "$GITHUB_ENV"
       - name: Gate unit tests
         run: python3 -m unittest discover -s tests -v
       - name: Planted shortcuts
