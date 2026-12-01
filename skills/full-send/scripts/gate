@@ -3,7 +3,7 @@
 
   gate record proof -- <command...>
   gate record answer-key (--key FILE --runner CMD --files PATH... [--manifest FILE] [--redraw-cmd CMD] [--attempt N] | --skip-reason TEXT)
-  gate record sweep (--dir WORK_FOLDER | --skip-reason TEXT)
+  gate record sweep (--dir WORK_FOLDER --new-cmd CMD [--base BRANCH] | --skip-reason TEXT)
   gate record integrity --base BRANCH --author-model M [--judge-model M --rulings FILE|-]
   gate record review --model M --author-model M --verdict APPROVE|CHANGES --rounds N
   gate drop proof --reason TEXT -- <command...>
@@ -23,11 +23,14 @@ happened, not what the agent says happened. Receipts are hash-chained in
 .git/tstack-gate/<branch>/receipts.jsonl, with the last one's hash in receipts.tip;
 editing one breaks the chain.
 
-`record sweep` runs the checkpoints skill's `audit.py --handback <dir> --json` on a regression
-sweep's work folder (run/, isolated/, directed/) and records whether it passed. On an ordinary
-PR the old side is the base branch (main) and the new side is the PR head; every changed-input
-group must be explained as intended in groups.json, or it is a regression. A repo that tracks
-any checkpoints.json needs a passing sweep on the head; elsewhere a skip reason is enough.
+`record sweep` checks a regression sweep's work folder (run/, isolated/, directed/) and records
+whether the checkpoints skill's `audit.py --handback <dir> --json` passed. On an ordinary PR the
+old side is the base branch (main) and the new side is the PR head. The gate proves both: the
+old side's verify stamp must point at a checkout of the merge-base of HEAD and origin/<base>,
+and --new-cmd, run from the repo root at HEAD with {contract}, {inputs} and {out} filled in,
+must reproduce run/new.jsonl byte for byte. Every group in each groups.json must be marked
+"intended": true with a non-empty "reason", or it is a regression. A repo that tracks any
+checkpoints.json needs a passing sweep on the head; elsewhere a skip reason is enough.
 
 `check` judges the current head without trusting anything it can recompute: it reruns
 the scan, and reads the PR's checks, reviews, threads and merge state from GitHub.
@@ -204,8 +207,68 @@ def checkpoints_audit_script() -> str:
 
 
 def tracked_checkpoints() -> list[str]:
-    """Every tracked file named checkpoints.json, anywhere in the repo."""
-    return sorted(p for p in git('ls-files', '-z').split('\0') if p and Path(p).name == 'checkpoints.json')
+    """Every file named checkpoints.json in HEAD's tree, wherever the gate runs from."""
+    return sorted(p for p in git('ls-tree', '-rz', '--full-tree', '--name-only', 'HEAD').split('\0')
+                  if p and Path(p).name == 'checkpoints.json')
+
+
+def unintended_groups(work: Path) -> list[str]:
+    """Groups in the sweep's groups.json files not marked intended with a reason. A missing or
+    malformed file is left to the audit, which fails it."""
+    bad = []
+    for sub in ('run', 'isolated', 'directed'):
+        try:
+            groups = json.loads((work / sub / 'groups.json').read_text()).get('groups')
+        except (OSError, ValueError, AttributeError):
+            continue
+        for i, g in enumerate(groups if isinstance(groups, list) else []):
+            if not isinstance(g, dict):
+                continue
+            reason = g.get('reason')
+            if g.get('intended') is not True or not isinstance(reason, str) or not reason.strip():
+                bad.append(f'group {g.get("name") or f"groups[{i}]"!r} in {sub}/groups.json')
+    return bad
+
+
+def sweep_old_side(work: Path, base_name: str) -> str:
+    """The merge-base the old side must be built from, after checking the verify stamp points at a checkout of it."""
+    expected = resolve_base(base_name)
+    stamp_p = work / 'run' / 'checkpoints.json.verified.json'
+    try:
+        stamp = json.loads(stamp_p.read_text())
+    except (OSError, ValueError) as e:
+        die(f'cannot read the old side\'s verify stamp {stamp_p}: {e}', 1)
+    if stamp.get('cmd') and stamp.get('cmd_cwd'):
+        dirs = [stamp['cmd_cwd']]
+    elif stamp.get('paths'):
+        dirs = list(stamp['paths'])
+    else:
+        die(f'{stamp_p} names neither cmd_cwd for a --cmd old side nor a --path old side, so the gate cannot tell '
+            'which commit the old side was built from', 1)
+    for d in dirs:
+        got = run(['git', '-C', str(d), 'rev-parse', 'HEAD']).stdout.strip() if Path(d).is_dir() else ''
+        if got != expected:
+            die(f'the old side must be built from the base commit ({base_name}, {expected[:12]}), but {d} is '
+                f'{"at " + got[:12] if got else "not a git checkout"}; check out the base commit there and sweep again', 1)
+    return expected
+
+
+def sweep_new_side(work: Path, template: str) -> str:
+    """Run the new-side capture at HEAD from the repo root; its output must be run/new.jsonl, byte for byte."""
+    run_dir = work / 'run'
+    with tempfile.TemporaryDirectory(prefix='tstack-sweep-') as td:
+        out = Path(td) / 'new.jsonl'
+        cmd = (template.replace('{contract}', shlex.quote(str(run_dir / 'checkpoints.json')))
+               .replace('{inputs}', shlex.quote(str(run_dir / 'inputs.jsonl')))
+               .replace('{out}', shlex.quote(str(out))))
+        proc = subprocess.run(['sh', '-c', cmd], cwd=git('rev-parse', '--show-toplevel'), capture_output=True, text=True)
+        if proc.returncode != 0:
+            die(f'--new-cmd exited {proc.returncode}: {(proc.stderr or proc.stdout).strip()[:500]}', 1)
+        digest = file_sha(out)
+    if digest is None or digest != file_sha(run_dir / 'new.jsonl'):
+        die("run/new.jsonl was not produced by HEAD's code: --new-cmd at HEAD captures something else; "
+            'capture the new side again at HEAD, sweep again, then record', 1)
+    return digest
 
 
 def unaudited_note(entries: list[Json]) -> str:
@@ -485,8 +548,9 @@ def cmd_record(args: argparse.Namespace) -> int:
         return 0
     if args.step == 'sweep':
         require_clean('sweep')
-        if bool(args.dir) == bool(args.skip_reason is not None):
-            die('usage: gate record sweep --dir <work folder> (or --skip-reason TEXT when the repo tracks no checkpoints.json)')
+        if bool(args.dir) == bool(args.skip_reason is not None) or bool(args.dir) != bool(args.new_cmd):
+            die('usage: gate record sweep --dir <work folder> --new-cmd CMD [--base BRANCH] '
+                '(or --skip-reason TEXT when the repo tracks no checkpoints.json)')
         path = receipts_path()
         if args.skip_reason is not None:
             reason = args.skip_reason.strip()
@@ -508,6 +572,18 @@ def cmd_record(args: argparse.Namespace) -> int:
         if not work.is_dir():
             die(f'sweep work folder not found: {args.dir}')
         start_head = git('rev-parse', 'HEAD')
+        bad = unintended_groups(work)
+        if bad:
+            die(f'{bad[0]}: every changed group must be marked intended with a reason, or it is a regression; '
+                f'fix it or explain it{f" ({len(bad) - 1} more)" if len(bad) > 1 else ""}', 1)
+        base_name = args.base
+        if not base_name:
+            try:
+                base_name = json.loads(gh('pr', 'view', '--json', 'baseRefName').stdout)['baseRefName']
+            except (RuntimeError, ValueError, KeyError) as e:
+                die(f'cannot read the PR base ({e}); pass --base, e.g. --base main')
+        old_commit = sweep_old_side(work, base_name)
+        new_digest = sweep_new_side(work, args.new_cmd)
         proc = subprocess.run([sys.executable, checkpoints_audit_script(), '--handback', str(work), '--json'],
                               capture_output=True)
         try:
@@ -528,8 +604,8 @@ def cmd_record(args: argparse.Namespace) -> int:
                 die('HEAD or branch changed while the sweep audit ran; record it again', 1)
             append_receipt_unlocked('sweep', {
                 'dir': str(work), 'ok': passed, 'audit_sha256': hashlib.sha256(proc.stdout).hexdigest(),
-                'coverage_unaudited': unaudited,
-                'old_sha256': file_sha(work / 'run' / 'old.jsonl'), 'new_sha256': file_sha(work / 'run' / 'new.jsonl'),
+                'coverage_unaudited': unaudited, 'new_cmd': args.new_cmd, 'new_sha256': new_digest,
+                'base': base_name, 'old_commit': old_commit,
             }, head=start_head, path=path)
         return 0 if passed else 1
     if args.step == 'integrity':
@@ -929,6 +1005,10 @@ def main(argv: list[str] | None = None) -> int:
     ra.add_argument('--skip-reason', help='why answer-key was skipped (refused if a graded receipt already exists)')
     rs = rsub.add_parser('sweep', help='run the checkpoints audit on a regression sweep and record the result (or a skip reason)')
     rs.add_argument('--dir', help='the sweep\'s work folder (run/, isolated/, directed/); old side on the PR base, new side on the head')
+    rs.add_argument('--new-cmd', help='the new-side capture command, with {contract}, {inputs} and {out}; the gate runs it from '
+                                      'the repo root at HEAD and requires its output to equal run/new.jsonl')
+    rs.add_argument('--base', help='the PR\'s base branch, e.g. main (default: the PR\'s base, from gh); the old side '
+                                   'must be built from its merge-base with HEAD')
     rs.add_argument('--skip-reason', help='why there is no sweep (refused when the repo tracks a checkpoints.json, '
                                           'or once a passing sweep receipt exists on the branch)')
     ri = rsub.add_parser('integrity', help='rescan and record the test-integrity judge\'s rulings')

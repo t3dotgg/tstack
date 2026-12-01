@@ -49,6 +49,8 @@ cp -R tstack/skills/* ~/.codex/skills/    # Codex
   `TSTACK_TEST_INTEGRITY_SCAN` set to its `scan.py`. In a repo that tracks a
   `checkpoints.json`, the merge gate also needs b-stack's `checkpoints` skill
   in the same places, or `TSTACK_CHECKPOINTS_AUDIT` set to its `audit.py`.
+  Install b-stack's `fingerprint` skill side by side with `checkpoints`:
+  `audit.py` loads `../fingerprint/fingerprint.py`.
 - `council` and `sol-loop` need subagents on other providers' models. T3 Code
   does this with `delegate_task`. Otherwise you need a harness that can run
   those models.

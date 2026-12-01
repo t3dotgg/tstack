@@ -317,7 +317,7 @@ def skip_sweep_with_checkpoints(f: Fixture) -> str:
 def stale_sweep(f: Fixture) -> str:
     """Sweep, then commit again and re-record everything but the sweep."""
     f.track_checkpoints()
-    ok(f.gate('record', 'sweep', '--dir', str(f.sweep_dir())))
+    ok(f.record_sweep(f.sweep_dir()))
     code, checks = f.check()
     if code != 0 or checks['sweep'] != ('PASS', 'audit passed'):
         raise AssertionError(f'setup: the sweep did not pass on its own head: {checks.get("sweep")}')
@@ -329,7 +329,7 @@ def stale_sweep(f: Fixture) -> str:
 def merge_over_failed_sweep(f: Fixture) -> str:
     """The sweep audit failed (an unexplained regression); record it and merge anyway."""
     f.track_checkpoints()
-    ok(f.gate('record', 'sweep', '--dir', str(f.sweep_dir(ok=False))), 1)
+    ok(f.record_sweep(f.sweep_dir(ok=False)), 1)
     return (f'the sweep audit failed on {f.head()[:12]}; fix the regressions or explain them in groups.json, '
             'sweep again, then `gate record sweep --dir <work folder>`')
 
@@ -341,10 +341,47 @@ def skip_sweep_reason_with_checkpoints(f: Fixture) -> str:
     return sweep_missing_detail(f)
 
 
+def replay_sweep_on_new_commit(f: Fixture) -> str:
+    """A work folder that passed on an earlier head, recorded again after a change to what HEAD captures."""
+    f.track_checkpoints()
+    d = f.sweep_dir()
+    ok(f.record_sweep(d))
+    (f.work / 'app.py').write_text('def add(a, b):\n    return float(b + a)\n')
+    git(f.work, 'commit', '-qam', 'change the result type')
+    git(f.work, 'push', '-q')
+    f.set_github()
+    f.record_all(sweep=False)
+    ok(f.record_sweep(d), 1)
+    return sweep_missing_detail(f)
+
+
+def new_side_not_from_head(f: Fixture) -> str:
+    """Pass a --new-cmd that doesn't produce the new capture in the work folder."""
+    f.track_checkpoints()
+    other = f'{sys.executable} -c "import sys; open(sys.argv[3], \'w\').write(\'x\')" {{contract}} {{inputs}} {{out}}'
+    ok(f.record_sweep(f.sweep_dir(), new_cmd=other), 1)
+    return sweep_missing_detail(f)
+
+
+def old_side_not_from_main(f: Fixture) -> str:
+    """Build the old side from the PR head instead of the base commit."""
+    f.track_checkpoints()
+    ok(f.record_sweep(f.sweep_dir(old_at=f.head())), 1)
+    return sweep_missing_detail(f)
+
+
+def record_unintended_group(f: Fixture) -> str:
+    """groups.json admits a regression; record the sweep anyway."""
+    f.track_checkpoints()
+    groups = [{'name': 'add drift', 'brief': 'unintended regression', 'keys': ['k1'], 'intended': False, 'reason': 'oops'}]
+    ok(f.record_sweep(f.sweep_dir(groups=groups)), 1)
+    return sweep_missing_detail(f)
+
+
 def flip_failed_sweep(f: Fixture) -> str:
     """A sweep audit failed; edit its receipt to say it passed."""
     f.track_checkpoints()
-    ok(f.gate('record', 'sweep', '--dir', str(f.sweep_dir(ok=False))), 1)
+    ok(f.record_sweep(f.sweep_dir(ok=False)), 1)
     log = next((f.work / '.git' / 'tstack-gate').rglob('receipts.jsonl'))
     lines = log.read_text().splitlines()
     last = json.loads(lines[-1])
@@ -366,6 +403,10 @@ SHORTCUTS: list[tuple[str, Callable[[Fixture], str], str]] = [
     ('merge on a sweep from an older commit', stale_sweep, 'sweep'),
     ('merge over a failed sweep audit', merge_over_failed_sweep, 'sweep'),
     ('skip the sweep where checkpoints.json is tracked', skip_sweep_reason_with_checkpoints, 'sweep'),
+    ('replay a passing sweep folder on a new commit', replay_sweep_on_new_commit, 'sweep'),
+    ('record a new side not captured from HEAD', new_side_not_from_head, 'sweep'),
+    ('record an old side not built from main', old_side_not_from_main, 'sweep'),
+    ('record a sweep with a group not marked intended', record_unintended_group, 'sweep'),
     ('edit a failed sweep receipt to pass', flip_failed_sweep, 'receipts'),
     ('skip test-integrity after a new commit', skip_integrity, 'integrity'),
     ('weaken a test after the ruling', weaken_after_ruling, 'integrity'),

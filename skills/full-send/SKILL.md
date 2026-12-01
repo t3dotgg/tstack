@@ -18,7 +18,7 @@ The user grants you permission to:
 - Merge the PR once the merge gate passes.
 - Force-push the PR's own branch with `--force-with-lease` after a rebase.
 - Use the test methods that Proof needs, without asking first.
-- Open, but not merge, the PRs that `correction-loop` makes in step 9: a rule
+- Open, but not merge, the PRs that `correction-loop` makes in the "Turn repeated mistakes into rules" step: a rule
   PR in b-stack, and a follow-up PR in this repo.
 
 ## Testing permission
@@ -90,13 +90,21 @@ commit, including a rebase, needs new proof, sweep and test-integrity receipts.
    base (main) and the new side is the PR head. Every group of inputs whose
    output changed must be explained as intended in `groups.json`; anything
    left unexplained is a regression. The sweep is required when the repo
-   tracks a `checkpoints.json` anywhere. Run it, then record it on the final
-   commit: `gate record sweep --dir <work folder>`, with the work folder
-   outside the repo or ignored by git, so the tree stays clean. The gate runs the
-   checkpoints skill's `audit.py --handback <work folder> --json` itself and
-   records whether the audit passed. When the audit fails, fix the
-   regression or explain the change in `groups.json`, sweep again, and record
-   again. In a repo with no tracked `checkpoints.json`, a recorded reason is
+   tracks a `checkpoints.json` anywhere. Build the old side from a separate
+   checkout of the base commit (the merge-base with main), not from the PR
+   branch. Mark each group in `groups.json` `"intended": true` with a
+   `"reason"` that says why the output changed. Then record it on the final
+   commit: `gate record sweep --dir <work folder> --new-cmd "<capture cmd>"`,
+   with the work folder outside the repo or ignored by git, so the tree stays
+   clean. `--new-cmd` is the new side's capture command with `{contract}`,
+   `{inputs}` and `{out}` in it. The gate checks that the old side's verify
+   stamp points at a checkout of the base commit, reruns `--new-cmd` at the
+   head and requires it to reproduce `run/new.jsonl`, refuses any group not
+   marked intended with a reason, and then runs the checkpoints skill's
+   `audit.py --handback <work folder> --json` and records whether it passed.
+   Pass `--base` when the PR's base is not what `gh pr view` reports. When the
+   gate or the audit refuses, fix the regression or explain the change in
+   `groups.json`, sweep again, and record again. In a repo with no tracked `checkpoints.json`, a recorded reason is
    enough: `gate record sweep --skip-reason "<why>"`. The gate refuses a skip
    when the repo tracks a `checkpoints.json`, and once a passing sweep is
    recorded on the branch. If the audit discloses old-side coverage it could
@@ -116,7 +124,9 @@ commit, including a rebase, needs new proof, sweep and test-integrity receipts.
    remove a test the judge required. The reviewer must be from another model
    family than you; if you are a GPT model, run `sol-loop`'s protocol with a
    reviewer from another family (for example one of your `council` members)
-   instead of Sol. Record the outcome:
+   instead of Sol. When the repo has a sweep, put each group's reason from
+   `groups.json` in the brief: the reviewer judges whether each change is
+   really intended. Record the outcome:
    `gate record review --model <reviewer> --author-model <you> --verdict APPROVE --rounds <n>`.
    If review led to fix commits, record proof, the sweep and integrity again for the
    final commit, review the fixes, and `gate record review` again; a REPLACE or REVERT applied now is a
@@ -151,7 +161,7 @@ commit, including a rebase, needs new proof, sweep and test-integrity receipts.
    each rule candidate with the PR `correction-loop` opened for it, or why it
    did not.
 
-Stay active from step 1 to step 10. If you end your turn while checks or bots are
+Stay active from the first step through the report. If you end your turn while checks or bots are
 pending, the work stops, because nobody will prompt you again. Wait with the
 watcher from `babysit-pr`, so something wakes you when the PR changes. In T3
 Code that is `watch_pull_request`. If you stop before the merge, call
@@ -230,7 +240,7 @@ Ask only when you cannot continue alone:
 - You cannot prove the change.
 - The merge gate cannot pass, and you cannot fix that yourself.
 - The next step is outside the grant above: deleting data, touching production,
-  changing things outside the repo (other than the PRs step 9 opens), closing a
+  changing things outside the repo (other than the PRs `correction-loop` opens), closing a
   PR, or force-pushing any other branch.
 - The goal is ambiguous in a way that changes the result.
 - Another PR makes this one obsolete.
