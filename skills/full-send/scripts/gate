@@ -538,8 +538,9 @@ def pr_scope_base(pr: Json) -> tuple[str | None, str | None]:
     return mb, None
 
 
-# gh's whole message when the branch has no PR, and nothing else: one line, so another error can't ride along.
-NO_PR = re.compile(r'no pull requests found for branch "?[^"\n]+"?')
+# gh's whole message when the branch has no PR, and nothing else. gh quotes the branch with Go's %q, so the name
+# is one double-quoted string with backslash escapes; anything else on the line means another error rode along.
+NO_PR = re.compile(r'no pull requests found for branch "(?:[^"\\\n]|\\.)+"')
 
 
 def skip_scope_base(given: str | None, head: str) -> str:

@@ -459,7 +459,7 @@ class GateTests(unittest.TestCase):
     def test_sweep_base_without_gh_or_a_pr(self) -> None:
         f = self.world()
         for name, gh in (('no gh', str(f.root / 'no-such-gh')),
-                         ('no PR', 'sh -c \'echo "no pull requests found for branch feature" >&2; exit 1\' gh')):
+                         ('no PR', 'sh -c \'echo "no pull requests found for branch \\"feature\\"" >&2; exit 1\' gh')):
             env = f.env()
             env['TSTACK_GH'] = gh
             proc = f.gate('record', 'sweep', '--dir', str(f.sweep_dir()), '--new-cmd', f.new_cmd(), env=env)
@@ -607,7 +607,7 @@ class GateTests(unittest.TestCase):
         f.set_github(pr={'baseRefName': 'unrelated'})
         self.assertFails(f, 'sweep', 'cannot find a merge base of HEAD and origin/unrelated')
 
-    NO_PR_GH = 'sh -c \'echo "no pull requests found for branch feature" >&2; exit 1\' gh'
+    NO_PR_GH = 'sh -c \'echo "no pull requests found for branch \\"feature\\"" >&2; exit 1\' gh'
 
     def test_sweep_skip_against_the_branch_itself_refused(self) -> None:
         f = self.world()
@@ -693,7 +693,11 @@ class GateTests(unittest.TestCase):
                          ('no-PR words inside another error',
                           'sh -c \'echo "GraphQL: no pull requests found (permission denied)" >&2; exit 1\' gh'),
                          ('no-PR line plus another error',
-                          'sh -c \'printf "no pull requests found for branch \\"feature\\"\\nHTTP 401: Bad credentials\\n" >&2; exit 1\' gh')):
+                          'sh -c \'printf "no pull requests found for branch \\"feature\\"\\nHTTP 401: Bad credentials\\n" >&2; exit 1\' gh'),
+                         ('no-PR words then an error on the same line',
+                          'sh -c \'echo "no pull requests found for branch feature (permission denied)" >&2; exit 1\' gh'),
+                         ('unterminated quote',
+                          'sh -c \'echo "no pull requests found for branch \\"feature (permission denied)" >&2; exit 1\' gh')):
             with self.subTest(name):
                 env = f.env()
                 env['TSTACK_GH'] = gh
