@@ -24,7 +24,8 @@ Some skills call others. Install the ones they need too:
 
 - `full-send` uses `sol-loop` (with a reviewer from another family, such as a
   `council` member, when the author is a GPT model), `file-pr`, and
-  `babysit-pr`, and b-stack's `test-integrity` and `correction-loop`.
+  `babysit-pr`, and b-stack's `test-integrity`, `checkpoints` and
+  `correction-loop`.
 - `full-stop` uses `full-send`.
 - `takeover` uses `modernize`, `file-pr`, `babysit-pr`, and `leaving-pr-comments`.
 - `file-pr`, `babysit-pr`, and `modernize` use `leaving-pr-comments`.
@@ -45,7 +46,11 @@ cp -R tstack/skills/* ~/.codex/skills/    # Codex
   (`skills/full-send/scripts/gate`).
 - For `full-send`: b-stack's `test-integrity` skill in the same skills folder
   as `full-send` (or in `~/.claude`, `~/.codex` or `~/.agents` skills), or
-  `TSTACK_TEST_INTEGRITY_SCAN` set to its `scan.py`.
+  `TSTACK_TEST_INTEGRITY_SCAN` set to its `scan.py`. In a repo that tracks a
+  `checkpoints.json`, the merge gate also needs b-stack's `checkpoints` skill
+  in the same places, or `TSTACK_CHECKPOINTS_AUDIT` set to its `audit.py`.
+  Install b-stack's `fingerprint` skill side by side with `checkpoints`:
+  `audit.py` loads `../fingerprint/fingerprint.py`.
 - `council` and `sol-loop` need subagents on other providers' models. T3 Code
   does this with `delegate_task`. Otherwise you need a harness that can run
   those models.

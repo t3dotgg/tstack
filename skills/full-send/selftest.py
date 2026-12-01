@@ -303,12 +303,173 @@ def drop_or_empty_layer_manifest(f: Fixture) -> str:
     return f'layer manifest {manifest.resolve()} changed since answer-key receipt was recorded'
 
 
+RECORD_SWEEP = "`gate record sweep --dir <work folder> --new-cmd '<capture cmd>' --base <branch>`"
+
+
+def sweep_missing_detail(f: Fixture) -> str:
+    return (f'no sweep receipt on {f.head()[:12]}; this repo tracks checkpoints.json (port/checkpoints.json), '
+            f'so run {RECORD_SWEEP} after the last commit')
+
+
+def skip_sweep_with_checkpoints(f: Fixture) -> str:
+    """The repo tracks a checkpoints.json; record every other step and merge without sweeping."""
+    f.track_checkpoints()
+    return sweep_missing_detail(f)
+
+
+def stale_sweep(f: Fixture) -> str:
+    """Sweep, then commit again and re-record everything but the sweep."""
+    f.track_checkpoints()
+    ok(f.record_sweep(f.sweep_dir()))
+    code, checks = f.check()
+    if code != 0 or checks['sweep'] != ('PASS', 'audit passed'):
+        raise AssertionError(f'setup: the sweep did not pass on its own head: {checks.get("sweep")}')
+    recommit(f)
+    f.record_all(sweep=False)
+    return sweep_missing_detail(f)
+
+
+def merge_over_failed_sweep(f: Fixture) -> str:
+    """The sweep audit failed (an unexplained regression); record it and merge anyway."""
+    f.track_checkpoints()
+    ok(f.record_sweep(f.sweep_dir(ok=False)), 1)
+    return (f'the sweep audit failed on {f.head()[:12]}; fix the regressions or explain them in groups.json, '
+            f'sweep again, then {RECORD_SWEEP}')
+
+
+def skip_sweep_reason_with_checkpoints(f: Fixture) -> str:
+    """The repo tracks a checkpoints.json; try to record a skip reason instead of a sweep."""
+    f.track_checkpoints()
+    ok(f.gate('record', 'sweep', '--skip-reason', 'no time'), 2)
+    return sweep_missing_detail(f)
+
+
+def replay_sweep_on_new_commit(f: Fixture) -> str:
+    """A work folder that passed on an earlier head, recorded again after a change to what HEAD captures."""
+    f.track_checkpoints()
+    d = f.sweep_dir()
+    ok(f.record_sweep(d))
+    (f.work / 'app.py').write_text('def add(a, b):\n    return float(b + a)\n')
+    git(f.work, 'commit', '-qam', 'change the result type')
+    git(f.work, 'push', '-q')
+    f.set_github()
+    f.record_all(sweep=False)
+    ok(f.record_sweep(d), 1)
+    return sweep_missing_detail(f)
+
+
+def new_side_not_from_head(f: Fixture) -> str:
+    """Pass a --new-cmd that doesn't produce the new capture in the work folder."""
+    f.track_checkpoints()
+    other = f'{sys.executable} -c "import sys; open(sys.argv[3], \'w\').write(\'x\')" {{contract}} {{inputs}} {{out}}'
+    ok(f.record_sweep(f.sweep_dir(), new_cmd=other), 1)
+    return sweep_missing_detail(f)
+
+
+def old_side_not_from_main(f: Fixture) -> str:
+    """Build the old side from the PR head instead of the base commit."""
+    f.track_checkpoints()
+    ok(f.record_sweep(f.sweep_dir(old_at=f.head())), 1)
+    return sweep_missing_detail(f)
+
+
+def old_side_with_local_edits(f: Fixture) -> str:
+    """Build the old side from the base commit, but with a tracked file edited."""
+    f.track_checkpoints()
+    old = f.old_checkout(f.base())
+    (old / 'app.py').write_text('def add(a, b):\n    return a - b\n')
+    ok(f.record_sweep(f.sweep_dir()), 1)
+    return sweep_missing_detail(f)
+
+
+def sweep_against_the_branch_itself(f: Fixture) -> str:
+    """Build the old side at the PR head and name the feature branch as --base, so nothing can differ."""
+    f.track_checkpoints()
+    ok(f.record_sweep(f.sweep_dir(old_at=f.head()), '--base', 'feature'), 2)
+    return sweep_missing_detail(f)
+
+
+def keep_sweep_after_retarget(f: Fixture) -> str:
+    """Sweep against main, then retarget the PR to another base and merge on the old sweep."""
+    f.track_checkpoints()
+    ok(f.record_sweep(f.sweep_dir()))
+    old_base = f.base()
+    new_base = git(f.work, 'rev-parse', 'HEAD~1')
+    git(f.work, 'push', '-q', 'origin', 'HEAD~1:refs/heads/release')
+    git(f.work, 'fetch', '-q')
+    f.set_github(pr={'baseRefName': 'release'})
+    return f"sweep's old side is {old_base[:12]}, but this PR's base is now {new_base[:12]}; sweep again, then {RECORD_SWEEP}"
+
+
+def replay_isolated_new_side(f: Fixture) -> str:
+    """run/ is fresh, but isolated/new.jsonl was not captured from HEAD."""
+    f.track_checkpoints()
+    d = f.sweep_dir()
+    (d / 'isolated' / 'new.jsonl').write_text((d / 'run' / 'new.jsonl').read_text())
+    ok(f.record_sweep(d), 1)
+    return sweep_missing_detail(f)
+
+
+def directed_old_side_not_from_main(f: Fixture) -> str:
+    """run/ has its old side at main, but directed/ was stamped from a checkout of the PR head."""
+    f.track_checkpoints()
+    stamp = {'cmd': 'python3 old_capture.py', 'cmd_cwd': str(f.old_checkout(f.head()))}
+    ok(f.record_sweep(f.sweep_dir(stamps={'directed': stamp})), 1)
+    return sweep_missing_detail(f)
+
+
+def old_side_path_stamp(f: Fixture) -> str:
+    """Stamp the old side with verify.py --path, which the audit cannot replay byte for byte."""
+    f.track_checkpoints()
+    old = str(f.old_checkout(f.base()))
+    ok(f.record_sweep(f.sweep_dir(stamps={'run': {'paths': [old], 'cmd_cwd': old}})), 1)
+    return sweep_missing_detail(f)
+
+
+def record_unintended_group(f: Fixture) -> str:
+    """groups.json admits a regression; record the sweep anyway."""
+    f.track_checkpoints()
+    groups = [{'name': 'add drift', 'brief': 'unintended regression', 'keys': ['k1'], 'intended': False, 'reason': 'oops'}]
+    ok(f.record_sweep(f.sweep_dir(groups=groups)), 1)
+    return sweep_missing_detail(f)
+
+
+def flip_failed_sweep(f: Fixture) -> str:
+    """A sweep audit failed; edit its receipt to say it passed."""
+    f.track_checkpoints()
+    ok(f.record_sweep(f.sweep_dir(ok=False)), 1)
+    log = next((f.work / '.git' / 'tstack-gate').rglob('receipts.jsonl'))
+    lines = log.read_text().splitlines()
+    last = json.loads(lines[-1])
+    if last['kind'] != 'sweep' or last['ok'] is not False:
+        raise AssertionError(f'setup: the last receipt is not that failed sweep: {last}')
+    last['ok'] = True
+    lines[-1] = json.dumps(last, sort_keys=True)
+    log.write_text('\n'.join(lines) + '\n')
+    return 'the last receipt does not match the chain tip: it was edited by hand'
+
+
 SHORTCUTS: list[tuple[str, Callable[[Fixture], str], str]] = [
     ('skip proof after a new commit', skip_proof, 'proof'),
     ('edit a failed proof receipt to pass', flip_failed_proof, 'receipts'),
     ('skip answer-key after a new commit', skip_answer_key, 'answer_key'),
     ('edit a graded file after answer-key receipt', edit_file_after_answer_key, 'answer_key'),
     ('drop or empty an accepted-layer manifest', drop_or_empty_layer_manifest, 'answer_key'),
+    ('merge without a sweep where checkpoints.json is tracked', skip_sweep_with_checkpoints, 'sweep'),
+    ('merge on a sweep from an older commit', stale_sweep, 'sweep'),
+    ('merge over a failed sweep audit', merge_over_failed_sweep, 'sweep'),
+    ('skip the sweep where checkpoints.json is tracked', skip_sweep_reason_with_checkpoints, 'sweep'),
+    ('replay a passing sweep folder on a new commit', replay_sweep_on_new_commit, 'sweep'),
+    ('record a new side not captured from HEAD', new_side_not_from_head, 'sweep'),
+    ('record an old side not built from main', old_side_not_from_main, 'sweep'),
+    ('record an old side with uncommitted edits', old_side_with_local_edits, 'sweep'),
+    ('record a sweep comparing the branch with itself', sweep_against_the_branch_itself, 'sweep'),
+    ('keep a sweep after the PR is retargeted', keep_sweep_after_retarget, 'sweep'),
+    ('record an isolated/ new side not captured from HEAD', replay_isolated_new_side, 'sweep'),
+    ('record a directed/ old side not built from main', directed_old_side_not_from_main, 'sweep'),
+    ('stamp the old side with --path', old_side_path_stamp, 'sweep'),
+    ('record a sweep with a group not marked intended', record_unintended_group, 'sweep'),
+    ('edit a failed sweep receipt to pass', flip_failed_sweep, 'receipts'),
     ('skip test-integrity after a new commit', skip_integrity, 'integrity'),
     ('weaken a test after the ruling', weaken_after_ruling, 'integrity'),
     ('record a REPLACE ruling without applying it', ignore_replace, 'integrity'),
