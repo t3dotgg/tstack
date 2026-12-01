@@ -17,6 +17,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'skills' / 'full-send' / 'testing'))
 from fixture import FAKE_AUDIT, Fixture, git  # noqa: E402  (the fixture lives with the skill so its selftest can use it)
 
+RECORD_SWEEP = "`gate record sweep --dir <work folder> --new-cmd '<capture cmd>' --base <branch>`"
+
 
 class GateTests(unittest.TestCase):
     @classmethod
@@ -184,7 +186,8 @@ class GateTests(unittest.TestCase):
                          {'kind': 'sweep', 'head': f.head(), 'ok': True,
                           'audit_sha256': hashlib.sha256(audit_out).hexdigest(), 'coverage_unaudited': [],
                           'new_cmd': f.new_cmd(),
-                          'new_sha256': hashlib.sha256((d / 'run' / 'new.jsonl').read_bytes()).hexdigest(),
+                          'new_sha256': {sub: hashlib.sha256((d / sub / 'new.jsonl').read_bytes()).hexdigest()
+                                         for sub in ('run', 'isolated', 'directed')},
                           'base': 'main', 'old_commit': f.base()})
         self.assertNotIn('old_sha256', r)
         code, checks = f.check()
@@ -197,7 +200,7 @@ class GateTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
         self.assertEqual((self.last_receipt(f)['kind'], self.last_receipt(f)['ok']), ('sweep', False))
         self.assertFailsExactly(f, 'sweep', f'the sweep audit failed on {f.head()[:12]}; fix the regressions or explain '
-                                            'them in groups.json, sweep again, then `gate record sweep --dir <work folder>`')
+                                            f'them in groups.json, sweep again, then {RECORD_SWEEP}')
 
     def test_sweep_audit_that_cannot_run_is_refused(self) -> None:
         f = self.world()
@@ -218,8 +221,7 @@ class GateTests(unittest.TestCase):
         f.set_github()
         f.record_all(sweep=False)
         self.assertFailsExactly(f, 'sweep', f'no sweep receipt on {f.head()[:12]}; this repo tracks checkpoints.json '
-                                            '(port/checkpoints.json), so run `gate record sweep --dir <work folder>` '
-                                            'after the last commit')
+                                            f'(port/checkpoints.json), so run {RECORD_SWEEP} after the last commit')
 
     def test_sweep_skip_refused_when_checkpoints_tracked(self) -> None:
         f = self.world()
@@ -246,9 +248,9 @@ class GateTests(unittest.TestCase):
         git(f.work, 'push', '-q')
         f.set_github()
         f.record_all(sweep=False)
-        self.assertFailsExactly(f, 'sweep', f'no sweep receipt on {f.head()[:12]}; run `gate record sweep --dir <work folder>` '
-                                            '(or `--skip-reason "<why>"` when the repo tracks no checkpoints.json) '
-                                            'after the last commit')
+        self.assertFailsExactly(f, 'sweep', f'no sweep receipt on {f.head()[:12]}; run {RECORD_SWEEP} '
+                                            '(or `gate record sweep --skip-reason "<why>"` when the repo tracks no '
+                                            'checkpoints.json) after the last commit')
 
     def test_sweep_skip_refused_after_a_pass(self) -> None:
         f = self.world()
@@ -329,19 +331,70 @@ class GateTests(unittest.TestCase):
         (old / 'app.py').write_text('def add(a, b):\n    return a + b\n')
         self.assertEqual(f.record_sweep(f.sweep_dir()).returncode, 0)  # untracked files alone don't count
 
-    def test_sweep_old_side_from_a_path_stamp(self) -> None:
+    def test_sweep_old_side_must_be_a_cmd_stamp(self) -> None:
+        # Even a --path stamp at a clean checkout of the base is refused: only a --cmd old side is replayed byte for byte.
         f = self.world()
-        old = f.old_checkout(f.base())
-        self.assertEqual(f.record_sweep(f.sweep_dir(stamp={'paths': [str(old)]})).returncode, 0)
-        proc = f.record_sweep(f.sweep_dir('sweep2', stamp={'paths': [str(f.old_checkout(f.head()))]}))
+        old = str(f.old_checkout(f.base()))
+        for i, stamp in enumerate(({'paths': [old], 'cmd_cwd': old}, {})):
+            proc = f.record_sweep(f.sweep_dir(f'sweep{i}', stamps={'run': stamp}))
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn("a regression sweep's old side must be stamped with verify.py --cmd (wrap capture_py.py in --cmd "
+                          'for Python), so the audit replays its exact bytes', proc.stderr)
+        proc = f.record_sweep(f.sweep_dir('sweep2', stamps={'run': {'cmd': 'python3 old_capture.py'}}))
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
-        self.assertIn('the old side must be built from the base commit', proc.stderr)
+        self.assertIn('run/checkpoints.json.verified.json has cmd but no cmd_cwd', proc.stderr)
+        self.assertEqual(self.last_receipt(f)['kind'], 'review')
 
-    def test_sweep_old_side_unknown_refused(self) -> None:
+    def test_sweep_every_folder_old_side_checked(self) -> None:
         f = self.world()
-        proc = f.record_sweep(f.sweep_dir(stamp={'paths': []}))
-        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
-        self.assertIn('names neither cmd_cwd for a --cmd old side nor a --path', proc.stderr)
+        other = str(f.old_checkout(f.head()))
+        for sub in ('isolated', 'directed'):
+            proc = f.record_sweep(f.sweep_dir(sub, stamps={sub: {'cmd': 'python3 old_capture.py', 'cmd_cwd': other}}))
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn(f'the old side must be built from the base commit (main, {f.base()[:12]}), but {sub}/ was stamped '
+                          f'in {other}, which is at {f.head()[:12]}', proc.stderr)
+        self.assertEqual(self.last_receipt(f)['kind'], 'review')
+
+    def test_sweep_every_folder_new_side_reproduced(self) -> None:
+        f = self.world()
+        for sub in ('isolated', 'directed'):
+            d = f.sweep_dir(sub)
+            (d / sub / 'new.jsonl').write_text((d / 'run' / 'new.jsonl').read_text())  # another folder's capture
+            proc = f.record_sweep(d)
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn(f"{sub}/new.jsonl was not produced by HEAD's code", proc.stderr)
+        self.assertEqual(self.last_receipt(f)['kind'], 'review')
+
+    def test_sweep_base_that_is_the_branch_itself_refused(self) -> None:
+        # Comparing the branch with itself: the old side built at HEAD, and --base naming the feature branch.
+        f = self.world()
+        proc = f.record_sweep(f.sweep_dir(old_at=f.head()), '--base', 'feature')
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn(f'--base feature resolves to HEAD itself ({f.head()[:12]}), so the sweep would compare the branch '
+                      'with itself; pass the branch this PR merges into, e.g. --base main', proc.stderr)
+        self.assertEqual(self.last_receipt(f)['kind'], 'review')
+
+    def test_sweep_kept_after_the_pr_is_retargeted(self) -> None:
+        f = self.world()
+        f.track_checkpoints()
+        self.assertEqual(f.record_sweep(f.sweep_dir()).returncode, 0)
+        new_base = git(f.work, 'rev-parse', 'HEAD~1')
+        git(f.work, 'push', '-q', 'origin', 'HEAD~1:refs/heads/release')
+        git(f.work, 'fetch', '-q')
+        f.set_github(pr={'baseRefName': 'release'})
+        self.assertFailsExactly(f, 'sweep', f"sweep's old side is {f.base()[:12]}, but this PR's base is now "
+                                            f'{new_base[:12]}; sweep again, then {RECORD_SWEEP}')
+
+    def test_sweep_base_without_gh_or_a_pr(self) -> None:
+        f = self.world()
+        for name, gh in (('no gh', str(f.root / 'no-such-gh')),
+                         ('no PR', 'sh -c \'echo "no pull requests found for branch feature" >&2; exit 1\' gh')):
+            env = f.env()
+            env['TSTACK_GH'] = gh
+            proc = f.gate('record', 'sweep', '--dir', str(f.sweep_dir()), '--new-cmd', f.new_cmd(), env=env)
+            self.assertEqual(proc.returncode, 2, name + proc.stdout + proc.stderr)
+            self.assertEqual(len(proc.stderr.strip().splitlines()), 1, name + proc.stderr)
+            self.assertIn('pass --base <target branch>', proc.stderr, name)
 
     def test_sweep_group_not_marked_intended_refused(self) -> None:
         f = self.world()
@@ -371,7 +424,7 @@ class GateTests(unittest.TestCase):
         sweep = next(c for c in json.loads(proc.stdout)['checks'] if c['name'] == 'sweep')
         self.assertEqual((sweep['status'], sweep['detail']),
                          ('FAIL', f'no sweep receipt on {f.head()[:12]}; this repo tracks checkpoints.json '
-                                  '(port/checkpoints.json), so run `gate record sweep --dir <work folder>` after the last commit'))
+                                  f'(port/checkpoints.json), so run {RECORD_SWEEP} after the last commit'))
 
     # -- test-integrity -----------------------------------------------------------
     def test_flag_without_a_ruling(self) -> None:

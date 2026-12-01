@@ -90,26 +90,50 @@ commit, including a rebase, needs new proof, sweep and test-integrity receipts.
    base (main) and the new side is the PR head. Every group of inputs whose
    output changed must be explained as intended in `groups.json`; anything
    left unexplained is a regression. The sweep is required when the repo
-   tracks a `checkpoints.json` anywhere. Build the old side from a separate
-   checkout of the base commit (the merge-base with main), not from the PR
-   branch. Mark each group in `groups.json` `"intended": true` with a
-   `"reason"` that says why the output changed. Then record it on the final
-   commit: `gate record sweep --dir <work folder> --new-cmd "<capture cmd>"`,
-   with the work folder outside the repo or ignored by git, so the tree stays
-   clean. `--new-cmd` is the new side's capture command with `{contract}`,
-   `{inputs}` and `{out}` in it. The gate checks that the old side's verify
-   stamp points at a clean checkout of the base commit (untracked build
-   output is fine), reruns `--new-cmd` at the
-   head and requires it to reproduce `run/new.jsonl`, refuses any group not
-   marked intended with a reason, and then runs the checkpoints skill's
-   `audit.py --handback <work folder> --json` and records whether it passed.
-   Pass `--base` when the PR's base is not what `gh pr view` reports. When the
-   gate or the audit refuses, fix the regression or explain the change in
-   `groups.json`, sweep again, and record again. In a repo with no tracked `checkpoints.json`, a recorded reason is
-   enough: `gate record sweep --skip-reason "<why>"`. The gate refuses a skip
-   when the repo tracks a `checkpoints.json`, and once a passing sweep is
-   recorded on the branch. If the audit discloses old-side coverage it could
-   not measure, the gate shows it on the sweep line; say so in the report.
+   tracks a `checkpoints.json` anywhere.
+   - **Old side.** In each of `run/`, `isolated/` and `directed/`, stamp the
+     old side with `verify.py --cmd`, run from a clean, separate checkout of
+     the base commit (the merge-base with main), not from the PR branch.
+     Untracked build output in that checkout is fine. A `--path` stamp is
+     refused, because the audit can only replay a `--cmd` old side byte for
+     byte. For a Python old side, wrap `capture_py.py` in `--cmd`. It needs a
+     passing stamp before it will capture, so stamp once with `--path` first:
+     ```sh
+     verify.py run/checkpoints.json run/inputs.jsonl --path src
+     verify.py run/checkpoints.json run/inputs.jsonl \
+       --cmd 'python3 <checkpoints>/capture_py.py {contract} {inputs} --path src -o {out}'
+     ```
+     Then capture `run/old.jsonl` with that same command. The gate checks
+     only the checkout's commit and its tracked files; a symlink in it that
+     points outside the checkout is not checked.
+   - **Groups.** Mark each group in `groups.json` `"intended": true` with a
+     `"reason"` that says why the output changed.
+   - **Record** on the final commit, with the work folder outside the repo or
+     ignored by git, so the tree stays clean:
+     `gate record sweep --dir <work folder> --new-cmd '<capture cmd>' --base main`.
+     `--new-cmd` is the new side's capture command with `{contract}`,
+     `{inputs}`, `{out}` and `{folder}` in it. The gate runs it from the repo
+     root once for each folder, with `{folder}` set to `run`, `isolated` or
+     `directed`, so the command can switch on isolation (for example, add
+     `--isolated-from` for `isolated`). Each output must equal that folder's
+     `new.jsonl`. `--base` is the branch the PR merges into. Once the PR
+     exists, the gate reads it from `gh` when you leave it out; before that,
+     pass it.
+   - **What the gate checks.** Every old side was built from a clean
+     checkout of the base commit. `--new-cmd` at the head reproduces every
+     `new.jsonl`. Every group is marked intended with a reason. Then it runs
+     the checkpoints skill's `audit.py --handback <work folder> --json` and
+     records whether it passed. `gate check` fails the sweep if the PR's base
+     no longer matches the commit the old side was built from, for example
+     after a retarget. When the gate or the audit refuses, fix the
+     regression or explain the change in `groups.json`, sweep again, and
+     record again.
+   - **No `checkpoints.json`.** A recorded reason is enough:
+     `gate record sweep --skip-reason "<why>"`. The gate refuses a skip when
+     the repo tracks a `checkpoints.json`, and once a passing sweep is
+     recorded on the branch.
+   If the audit discloses old-side coverage it could not measure, the gate
+   shows it on the sweep line; say so in the report.
 4. **Check the tests did not get weaker.** Use the `test-integrity` skill on
    the change: its scan, then a judge from another model family. Apply every
    REPLACE and REVERT before review: commit them, record proof again, rescan,

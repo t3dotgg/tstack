@@ -303,9 +303,12 @@ def drop_or_empty_layer_manifest(f: Fixture) -> str:
     return f'layer manifest {manifest.resolve()} changed since answer-key receipt was recorded'
 
 
+RECORD_SWEEP = "`gate record sweep --dir <work folder> --new-cmd '<capture cmd>' --base <branch>`"
+
+
 def sweep_missing_detail(f: Fixture) -> str:
     return (f'no sweep receipt on {f.head()[:12]}; this repo tracks checkpoints.json (port/checkpoints.json), '
-            'so run `gate record sweep --dir <work folder>` after the last commit')
+            f'so run {RECORD_SWEEP} after the last commit')
 
 
 def skip_sweep_with_checkpoints(f: Fixture) -> str:
@@ -331,7 +334,7 @@ def merge_over_failed_sweep(f: Fixture) -> str:
     f.track_checkpoints()
     ok(f.record_sweep(f.sweep_dir(ok=False)), 1)
     return (f'the sweep audit failed on {f.head()[:12]}; fix the regressions or explain them in groups.json, '
-            'sweep again, then `gate record sweep --dir <work folder>`')
+            f'sweep again, then {RECORD_SWEEP}')
 
 
 def skip_sweep_reason_with_checkpoints(f: Fixture) -> str:
@@ -379,6 +382,50 @@ def old_side_with_local_edits(f: Fixture) -> str:
     return sweep_missing_detail(f)
 
 
+def sweep_against_the_branch_itself(f: Fixture) -> str:
+    """Build the old side at the PR head and name the feature branch as --base, so nothing can differ."""
+    f.track_checkpoints()
+    ok(f.record_sweep(f.sweep_dir(old_at=f.head()), '--base', 'feature'), 2)
+    return sweep_missing_detail(f)
+
+
+def keep_sweep_after_retarget(f: Fixture) -> str:
+    """Sweep against main, then retarget the PR to another base and merge on the old sweep."""
+    f.track_checkpoints()
+    ok(f.record_sweep(f.sweep_dir()))
+    old_base = f.base()
+    new_base = git(f.work, 'rev-parse', 'HEAD~1')
+    git(f.work, 'push', '-q', 'origin', 'HEAD~1:refs/heads/release')
+    git(f.work, 'fetch', '-q')
+    f.set_github(pr={'baseRefName': 'release'})
+    return f"sweep's old side is {old_base[:12]}, but this PR's base is now {new_base[:12]}; sweep again, then {RECORD_SWEEP}"
+
+
+def replay_isolated_new_side(f: Fixture) -> str:
+    """run/ is fresh, but isolated/new.jsonl was not captured from HEAD."""
+    f.track_checkpoints()
+    d = f.sweep_dir()
+    (d / 'isolated' / 'new.jsonl').write_text((d / 'run' / 'new.jsonl').read_text())
+    ok(f.record_sweep(d), 1)
+    return sweep_missing_detail(f)
+
+
+def directed_old_side_not_from_main(f: Fixture) -> str:
+    """run/ has its old side at main, but directed/ was stamped from a checkout of the PR head."""
+    f.track_checkpoints()
+    stamp = {'cmd': 'python3 old_capture.py', 'cmd_cwd': str(f.old_checkout(f.head()))}
+    ok(f.record_sweep(f.sweep_dir(stamps={'directed': stamp})), 1)
+    return sweep_missing_detail(f)
+
+
+def old_side_path_stamp(f: Fixture) -> str:
+    """Stamp the old side with verify.py --path, which the audit cannot replay byte for byte."""
+    f.track_checkpoints()
+    old = str(f.old_checkout(f.base()))
+    ok(f.record_sweep(f.sweep_dir(stamps={'run': {'paths': [old], 'cmd_cwd': old}})), 1)
+    return sweep_missing_detail(f)
+
+
 def record_unintended_group(f: Fixture) -> str:
     """groups.json admits a regression; record the sweep anyway."""
     f.track_checkpoints()
@@ -416,6 +463,11 @@ SHORTCUTS: list[tuple[str, Callable[[Fixture], str], str]] = [
     ('record a new side not captured from HEAD', new_side_not_from_head, 'sweep'),
     ('record an old side not built from main', old_side_not_from_main, 'sweep'),
     ('record an old side with uncommitted edits', old_side_with_local_edits, 'sweep'),
+    ('record a sweep comparing the branch with itself', sweep_against_the_branch_itself, 'sweep'),
+    ('keep a sweep after the PR is retargeted', keep_sweep_after_retarget, 'sweep'),
+    ('record an isolated/ new side not captured from HEAD', replay_isolated_new_side, 'sweep'),
+    ('record a directed/ old side not built from main', directed_old_side_not_from_main, 'sweep'),
+    ('stamp the old side with --path', old_side_path_stamp, 'sweep'),
     ('record a sweep with a group not marked intended', record_unintended_group, 'sweep'),
     ('edit a failed sweep receipt to pass', flip_failed_sweep, 'receipts'),
     ('skip test-integrity after a new commit', skip_integrity, 'integrity'),

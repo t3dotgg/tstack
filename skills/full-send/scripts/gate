@@ -25,10 +25,11 @@ editing one breaks the chain.
 
 `record sweep` checks a regression sweep's work folder (run/, isolated/, directed/) and records
 whether the checkpoints skill's `audit.py --handback <dir> --json` passed. On an ordinary PR the
-old side is the base branch (main) and the new side is the PR head. The gate proves both: the
-old side's verify stamp must point at a clean checkout of the merge-base of HEAD and origin/<base>,
-and --new-cmd, run from the repo root at HEAD with {contract}, {inputs} and {out} filled in,
-must reproduce run/new.jsonl byte for byte. Every group in each groups.json must be marked
+old side is the base branch (main) and the new side is the PR head. The gate proves both, in each
+of run/, isolated/ and directed/: the old side must be stamped with verify.py --cmd, with cmd_cwd a
+clean checkout of the merge-base of HEAD and origin/<base>, and --new-cmd, run from the repo root
+at HEAD with {contract}, {inputs}, {out} and {folder} filled in, must reproduce the folder's
+new.jsonl byte for byte. `check` fails the sweep if the PR's base has moved off that merge-base. Every group in each groups.json must be marked
 "intended": true with a non-empty "reason", or it is a regression. A repo that tracks any
 checkpoints.json needs a passing sweep on the head; elsewhere a skip reason is enough.
 
@@ -230,47 +231,56 @@ def unintended_groups(work: Path) -> list[str]:
     return bad
 
 
-def sweep_old_side(work: Path, base_name: str) -> str:
-    """The merge-base the old side must be built from, after checking the verify stamp points at a checkout of it."""
-    expected = resolve_base(base_name)
-    stamp_p = work / 'run' / 'checkpoints.json.verified.json'
-    try:
-        stamp = json.loads(stamp_p.read_text())
-    except (OSError, ValueError) as e:
-        die(f'cannot read the old side\'s verify stamp {stamp_p}: {e}', 1)
-    if stamp.get('cmd') and stamp.get('cmd_cwd'):
-        dirs = [stamp['cmd_cwd']]
-    elif stamp.get('paths'):
-        dirs = list(stamp['paths'])
-    else:
-        die(f'{stamp_p} names neither cmd_cwd for a --cmd old side nor a --path old side, so the gate cannot tell '
-            'which commit the old side was built from', 1)
-    for d in dirs:
+SWEEP_FOLDERS = ('run', 'isolated', 'directed')
+RECORD_SWEEP = "`gate record sweep --dir <work folder> --new-cmd '<capture cmd>' --base <branch>`"
+
+
+def sweep_old_side(work: Path, base_name: str, expected: str) -> None:
+    """Every sweep folder's old side must be a verify.py --cmd stamp run from a clean checkout of the base commit."""
+    for sub in SWEEP_FOLDERS:
+        stamp_p = work / sub / 'checkpoints.json.verified.json'
+        try:
+            stamp = json.loads(stamp_p.read_text())
+        except (OSError, ValueError) as e:
+            die(f'cannot read the old side\'s verify stamp {stamp_p}: {e}', 1)
+        if not stamp.get('cmd'):
+            die(f"{sub}/: a regression sweep's old side must be stamped with verify.py --cmd (wrap capture_py.py in --cmd "
+                'for Python), so the audit replays its exact bytes', 1)
+        d = stamp.get('cmd_cwd')
+        if not d:
+            die(f'{sub}/checkpoints.json.verified.json has cmd but no cmd_cwd, so the gate cannot tell which commit '
+                'the old side was built from; stamp it again with verify.py --cmd', 1)
         got = run(['git', '-C', str(d), 'rev-parse', 'HEAD']).stdout.strip() if Path(d).is_dir() else ''
         if got != expected:
-            die(f'the old side must be built from the base commit ({base_name}, {expected[:12]}), but {d} is '
-                f'{"at " + got[:12] if got else "not a git checkout"}; check out the base commit there and sweep again', 1)
+            die(f'the old side must be built from the base commit ({base_name}, {expected[:12]}), but {sub}/ was stamped '
+                f'in {d}, which is {"at " + got[:12] if got else "not a git checkout"}; check out the base commit there, '
+                f'sweep again, then {RECORD_SWEEP}', 1)
         if run(['git', '-C', str(d), 'status', '--porcelain', '--untracked-files=no']).stdout.strip():
             die(f"the old side's checkout {d} has uncommitted changes; build it from a clean checkout of the base commit", 1)
-    return expected
 
 
-def sweep_new_side(work: Path, template: str) -> str:
-    """Run the new-side capture at HEAD from the repo root; its output must be run/new.jsonl, byte for byte."""
-    run_dir = work / 'run'
-    with tempfile.TemporaryDirectory(prefix='tstack-sweep-') as td:
-        out = Path(td) / 'new.jsonl'
-        cmd = (template.replace('{contract}', shlex.quote(str(run_dir / 'checkpoints.json')))
-               .replace('{inputs}', shlex.quote(str(run_dir / 'inputs.jsonl')))
-               .replace('{out}', shlex.quote(str(out))))
-        proc = subprocess.run(['sh', '-c', cmd], cwd=git('rev-parse', '--show-toplevel'), capture_output=True, text=True)
-        if proc.returncode != 0:
-            die(f'--new-cmd exited {proc.returncode}: {(proc.stderr or proc.stdout).strip()[:500]}', 1)
-        digest = file_sha(out)
-    if digest is None or digest != file_sha(run_dir / 'new.jsonl'):
-        die("run/new.jsonl was not produced by HEAD's code: --new-cmd at HEAD captures something else; "
-            'capture the new side again at HEAD, sweep again, then record', 1)
-    return digest
+def sweep_new_side(work: Path, template: str) -> dict[str, str]:
+    """Run the new-side capture at HEAD from the repo root once per sweep folder; each output must be that
+    folder's new.jsonl, byte for byte."""
+    digests: dict[str, str] = {}
+    root = git('rev-parse', '--show-toplevel')
+    for sub in SWEEP_FOLDERS:
+        folder = work / sub
+        with tempfile.TemporaryDirectory(prefix='tstack-sweep-') as td:
+            out = Path(td) / 'new.jsonl'
+            cmd = (template.replace('{contract}', shlex.quote(str(folder / 'checkpoints.json')))
+                   .replace('{inputs}', shlex.quote(str(folder / 'inputs.jsonl')))
+                   .replace('{out}', shlex.quote(str(out)))
+                   .replace('{folder}', sub))
+            proc = subprocess.run(['sh', '-c', cmd], cwd=root, capture_output=True, text=True)
+            if proc.returncode != 0:
+                die(f'--new-cmd for {sub}/ exited {proc.returncode}: {(proc.stderr or proc.stdout).strip()[:500]}', 1)
+            digest = file_sha(out)
+        if digest is None or digest != file_sha(folder / 'new.jsonl'):
+            die(f"{sub}/new.jsonl was not produced by HEAD's code: --new-cmd at HEAD captures something else; "
+                f'capture the new side again at HEAD, sweep again, then {RECORD_SWEEP}', 1)
+        digests[sub] = digest
+    return digests
 
 
 def unaudited_note(entries: list[Json]) -> str:
@@ -561,7 +571,7 @@ def cmd_record(args: argparse.Namespace) -> int:
             contracts = tracked_checkpoints()
             if contracts:
                 die(f'this repo tracks checkpoints.json ({", ".join(contracts)}), so the sweep cannot be skipped; '
-                    'run the sweep with the old side on the PR base, then `gate record sweep --dir <work folder>`')
+                    f'run the sweep with the old side on the PR base, then {RECORD_SWEEP}')
             with receipt_lock(path):
                 existing, chain_err = read_receipts(path)
                 if chain_err:
@@ -582,9 +592,14 @@ def cmd_record(args: argparse.Namespace) -> int:
         if not base_name:
             try:
                 base_name = json.loads(gh('pr', 'view', '--json', 'baseRefName').stdout)['baseRefName']
-            except (RuntimeError, ValueError, KeyError) as e:
-                die(f'cannot read the PR base ({e}); pass --base, e.g. --base main')
-        old_commit = sweep_old_side(work, base_name)
+            except (OSError, RuntimeError, ValueError, KeyError) as e:
+                why = (str(e).strip().splitlines() or [type(e).__name__])[0]
+                die(f'cannot read the PR base from gh ({why}); pass --base <target branch>, e.g. --base main')
+        old_commit = resolve_base(base_name)
+        if old_commit == start_head:
+            die(f'--base {base_name} resolves to HEAD itself ({start_head[:12]}), so the sweep would compare the branch '
+                'with itself; pass the branch this PR merges into, e.g. --base main')
+        sweep_old_side(work, base_name, old_commit)
         new_digest = sweep_new_side(work, args.new_cmd)
         proc = subprocess.run([sys.executable, checkpoints_audit_script(), '--handback', str(work), '--json'],
                               capture_output=True)
@@ -787,31 +802,6 @@ def evaluate(repo: str, number: int, *, auto: bool = False) -> list[Json]:
             else:
                 add('answer_key', True, f'key {ak["key_sha256"][:12]} passed ({len(ak.get("files") or {})} file(s) verified)')
 
-    # Sweep: a passing regression sweep on this head where the repo tracks a checkpoints.json; elsewhere a skip will do.
-    contracts = tracked_checkpoints()
-    has_pass = chain_err is None and any(r.get('kind') == 'sweep' and r.get('ok') is True for r in receipts)
-    sweeps = [r for r in on_head if r['kind'] in ('sweep', 'sweep_skip')]
-    if not sweeps:
-        add('sweep', False, f'no sweep receipt on {head[:12]}; ' + (
-            f'this repo tracks checkpoints.json ({", ".join(contracts)}), so run `gate record sweep --dir <work folder>` '
-            'after the last commit' if contracts else
-            'run `gate record sweep --dir <work folder>` (or `--skip-reason "<why>"` when the repo tracks no '
-            'checkpoints.json) after the last commit'))
-    elif sweeps[-1]['kind'] == 'sweep_skip':
-        if contracts:
-            add('sweep', False, f'this repo tracks checkpoints.json ({", ".join(contracts)}), so a skip is not enough; '
-                                'run `gate record sweep --dir <work folder>` after the last commit')
-        elif has_pass:
-            add('sweep', False, 'skip cannot override an earlier passing sweep on this branch')
-        else:
-            add('sweep', True, f'skipped ({sweeps[-1]["reason"]})')
-    elif sweeps[-1].get('ok') is not True:
-        add('sweep', False, f'the sweep audit failed on {head[:12]}; fix the regressions or explain them in groups.json, '
-                            'sweep again, then `gate record sweep --dir <work folder>`')
-    else:
-        add('sweep', True, 'audit passed' + unaudited_note(sweeps[-1].get('coverage_unaudited') or []))
-
-    # test-integrity: the last receipt on this head, on the PR's base, rules KEEP on every flag the scan finds now.
     pr: Json = {}
     try:
         data = json.loads(gh('api', 'graphql', '-f', f'query={GH_QUERY}', '-f', f'owner={repo.split("/")[0]}',
@@ -819,6 +809,41 @@ def evaluate(repo: str, number: int, *, auto: bool = False) -> list[Json]:
         pr = data['data']['repository']['pullRequest'] or {}
     except (RuntimeError, ValueError, KeyError) as e:
         add('github', False, f'cannot read {repo}#{number}: {e}')
+
+    # Sweep: a passing regression sweep on this head where the repo tracks a checkpoints.json; elsewhere a skip will do.
+    contracts = tracked_checkpoints()
+    has_pass = chain_err is None and any(r.get('kind') == 'sweep' and r.get('ok') is True for r in receipts)
+    sweeps = [r for r in on_head if r['kind'] in ('sweep', 'sweep_skip')]
+    if not sweeps:
+        add('sweep', False, f'no sweep receipt on {head[:12]}; ' + (
+            f'this repo tracks checkpoints.json ({", ".join(contracts)}), so run {RECORD_SWEEP} after the last commit'
+            if contracts else
+            f'run {RECORD_SWEEP} (or `gate record sweep --skip-reason "<why>"` when the repo tracks no '
+            'checkpoints.json) after the last commit'))
+    elif sweeps[-1]['kind'] == 'sweep_skip':
+        if contracts:
+            add('sweep', False, f'this repo tracks checkpoints.json ({", ".join(contracts)}), so a skip is not enough; '
+                                f'run {RECORD_SWEEP} after the last commit')
+        elif has_pass:
+            add('sweep', False, 'skip cannot override an earlier passing sweep on this branch')
+        else:
+            add('sweep', True, f'skipped ({sweeps[-1]["reason"]})')
+    elif sweeps[-1].get('ok') is not True:
+        add('sweep', False, f'the sweep audit failed on {head[:12]}; fix the regressions or explain them in groups.json, '
+                            f'sweep again, then {RECORD_SWEEP}')
+    else:
+        # The old side must still be the PR's base: --base could have named something else, or the PR was retargeted.
+        ref = base_ref(pr['baseRefName']) if pr.get('baseRefName') else None
+        now_base = git('merge-base', 'HEAD', ref) if ref else None
+        if pr.get('baseRefName') and ref is None:
+            add('sweep', False, f'the PR base {pr["baseRefName"]} is not fetched; run `git fetch origin {pr["baseRefName"]}`')
+        elif now_base and sweeps[-1].get('old_commit') != now_base:
+            add('sweep', False, f"sweep's old side is {str(sweeps[-1].get('old_commit'))[:12]}, but this PR's base is now "
+                                f'{now_base[:12]}; sweep again, then {RECORD_SWEEP}')
+        else:
+            add('sweep', True, 'audit passed' + unaudited_note(sweeps[-1].get('coverage_unaudited') or []))
+
+    # test-integrity: the last receipt on this head, on the PR's base, rules KEEP on every flag the scan finds now.
     integ = [r for r in on_head if r['kind'] == 'integrity']
     if not integ:
         add('integrity', False, f'no test-integrity receipt on {head[:12]}; scan, judge, then `gate record integrity`')
@@ -1007,8 +1032,9 @@ def main(argv: list[str] | None = None) -> int:
     ra.add_argument('--skip-reason', help='why answer-key was skipped (refused if a graded receipt already exists)')
     rs = rsub.add_parser('sweep', help='run the checkpoints audit on a regression sweep and record the result (or a skip reason)')
     rs.add_argument('--dir', help='the sweep\'s work folder (run/, isolated/, directed/); old side on the PR base, new side on the head')
-    rs.add_argument('--new-cmd', help='the new-side capture command, with {contract}, {inputs} and {out}; the gate runs it from '
-                                      'the repo root at HEAD and requires its output to equal run/new.jsonl')
+    rs.add_argument('--new-cmd', help='the new-side capture command, with {contract}, {inputs}, {out} and {folder}; the gate '
+                                      'runs it from the repo root at HEAD once for each of run/, isolated/ and directed/ '
+                                      '({folder} is that name) and requires each output to equal that folder\'s new.jsonl')
     rs.add_argument('--base', help='the PR\'s base branch, e.g. main (default: the PR\'s base, from gh); the old side '
                                    'must be built from its merge-base with HEAD')
     rs.add_argument('--skip-reason', help='why there is no sweep (refused when the repo tracks a checkpoints.json, '
