@@ -129,8 +129,10 @@ def check_target(positional: str | None) -> None:
 
 if args[:2] == ['api', 'graphql']:
     vals = dict(a.split('=', 1) for a in args if '=' in a and not a.startswith('query='))
-    if (vals.get('owner'), vals.get('name'), vals.get('number')) != tuple(REPO.split('/')) + (number,):
+    others = load('prs.json', {})
+    if (vals.get('owner'), vals.get('name')) != tuple(REPO.split('/')) or vals.get('number') not in (number, *others):
         fail(f'GraphQL: Could not resolve to a PullRequest ({vals}).')
+    pr = others.get(vals['number'], pr)
     # GraphQL returns only the fields the query selects, at every level: a field the gate forgot is absent.
     query = next(a[len('query='):] for a in args if a.startswith('query='))
     tree = selection(query)

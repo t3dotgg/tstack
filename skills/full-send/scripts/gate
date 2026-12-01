@@ -574,14 +574,17 @@ def pr_scope_base(pr: Json, what: str = 'the sweep', redo: str = 'sweep') -> tup
 NO_PR = re.compile(r'no pull requests found for branch "(?:[^"\\\n]|\\.)+"')
 
 
-def record_base(given: str | None, step: str, what: str, redo: str, number: int | None = None) -> tuple[str, str]:
-    """(the PR's base branch, the merge-base of HEAD and its base commit) for a step that records a receipt. With a
+def record_base(given: str | None, step: str, what: str, redo: str,
+                number: int | None = None) -> tuple[str, str, int | None]:
+    """(the PR's base branch, the merge-base of HEAD and its base commit, the PR's number or None before the PR
+    exists) for a step that records a receipt. With a
     PR, the same evidence gate check uses (pr_scope_base), and --base, when given, must name the PR's base branch.
     Only when gh says the branch has no PR does --base stand in, and then it must be fetched as origin/<base>: a local
     branch or tag named like it can point anywhere. Any other gh failure refuses. number picks one of several PRs
     on the same head branch (record --pr); without it, gh picks the branch's PR."""
     try:
-        pr = json.loads(gh('pr', 'view', *([str(number)] if number else []), '--json', 'baseRefName,baseRefOid').stdout)
+        pr = json.loads(gh('pr', 'view', *([str(number)] if number else []), '--json',
+                           'number,baseRefName,baseRefOid').stdout)
     except (OSError, RuntimeError, ValueError) as e:
         # An auth or network failure, a missing gh or output that is not JSON could hide a PR with another base.
         why = (str(e).strip().splitlines() or [type(e).__name__])[0]
@@ -597,7 +600,7 @@ def record_base(given: str | None, step: str, what: str, redo: str, number: int 
         if mb is None:
             die(f'cannot find a merge base of HEAD and origin/{given} (shallow clone or unrelated history); '
                 'fetch the full history')
-        return given, mb
+        return given, mb, None
     if not isinstance(pr, dict):
         die('cannot read the PR base from gh')
     if given and pr.get('baseRefName') and given != pr['baseRefName']:
@@ -605,21 +608,28 @@ def record_base(given: str | None, step: str, what: str, redo: str, number: int 
     mb, err = pr_scope_base(pr, what, redo)
     if err:
         die(err)
-    return pr['baseRefName'], mb
+    return pr['baseRefName'], mb, pr.get('number') or number
 
 
-def sweep_base(given: str | None, head: str, step: str, number: int | None = None) -> tuple[str, str]:
+def sweep_base(given: str | None, head: str, step: str,
+               number: int | None = None) -> tuple[str, str, int | None]:
     """record_base for the sweep, refusing a base that is HEAD itself."""
-    name, mb = record_base(given, step, 'the sweep', 'sweep', number)
+    name, mb, pr_number = record_base(given, step, 'the sweep', 'sweep', number)
     if mb == head:
         die(f'--base {given or name} resolves to HEAD itself ({head[:12]}), so the sweep would compare the branch '
             'with itself; pass the branch this PR merges into, e.g. --base main')
-    return name, mb
+    return name, mb, pr_number
 
 
-def skip_scope_base(given: str | None, head: str, number: int | None = None) -> str:
-    """The merge-base a sweep skip is judged on."""
-    return sweep_base(given, head, 'a sweep skip', number)[1]
+def skip_scope_base(given: str | None, head: str, number: int | None = None) -> tuple[str, int | None]:
+    """The merge-base a sweep skip is judged on, and the PR it is for."""
+    return sweep_base(given, head, 'a sweep skip', number)[1:]
+
+
+def for_pr(r: Json, number: int) -> bool:
+    """Whether an integrity or sweep receipt counts for PR number: one recorded for that PR, or one recorded before
+    any PR existed (no number). Two PRs on the same head branch each keep their own receipts."""
+    return r.get('pr') is None or r.get('pr') == number
 
 
 def patch_id(rev: str, base_ref: str) -> str | None:
@@ -747,8 +757,12 @@ def cmd_record(args: argparse.Namespace) -> int:
             if not reason:
                 die('--skip-reason must be non-empty')
             # Only contracts this PR touches (their own file, or a path in their sweep_paths) need the sweep.
-            contracts = (sweep_contracts_requiring(skip_scope_base(args.base, git('rev-parse', 'HEAD'), args.pr))
-                         if may_have_contracts() else [])
+            # The skip is for the PR its base came from; with no contract anywhere in history no base is needed,
+            # so it is for --pr when given and otherwise for any PR on this head.
+            contracts, skip_pr = [], args.pr
+            if may_have_contracts():
+                scope_base, skip_pr = skip_scope_base(args.base, git('rev-parse', 'HEAD'), args.pr)
+                contracts = sweep_contracts_requiring(scope_base)
             if contracts:
                 die(f'this repo tracks checkpoints.json ({", ".join(contracts)}), so the sweep cannot be skipped; '
                     f'this PR changes the contract or a path in its sweep_paths (or it has no valid sweep_paths); '
@@ -759,7 +773,7 @@ def cmd_record(args: argparse.Namespace) -> int:
                     die(chain_err)
                 if any(r.get('kind') == 'sweep' and r.get('ok') is True for r in existing):
                     die('cannot record --skip-reason on a branch that already has a passing sweep receipt')
-                append_receipt_unlocked('sweep_skip', {'reason': reason}, path=path)
+                append_receipt_unlocked('sweep_skip', {'reason': reason, 'pr': skip_pr}, path=path)
             return 0
         work = Path(args.dir).resolve()
         if not work.is_dir():
@@ -770,7 +784,7 @@ def cmd_record(args: argparse.Namespace) -> int:
         if bad:
             die(f'{bad[0]}: every changed group must be marked intended with a reason, or it is a regression; '
                 f'fix it or explain it{f" ({len(bad) - 1} more)" if len(bad) > 1 else ""}', 1)
-        base_name, old_commit = sweep_base(args.base, start_head, 'a sweep', args.pr)
+        base_name, old_commit, sweep_pr = sweep_base(args.base, start_head, 'a sweep', args.pr)
         sweep_old_side(work, folders, base_name, old_commit)
         new_digest = sweep_new_side(work, folders, args.new_cmd)
         proc = subprocess.run([sys.executable, checkpoints_audit_script(), '--handback', str(work), '--json'],
@@ -814,12 +828,13 @@ def cmd_record(args: argparse.Namespace) -> int:
                 'dir': str(work), 'ok': passed, 'audit_sha256': hashlib.sha256(proc.stdout).hexdigest(),
                 'coverage_unaudited': unaudited, 'new_cmd': args.new_cmd, 'new_sha256': new_digest,
                 'base': base_name, 'old_commit': old_commit, 'isolated': 'NA' if na else 'swept', **na_detail,
+                'pr': sweep_pr,
             }, head=start_head, path=path)
         return 0 if passed else 1
     if args.step == 'integrity':
         require_clean('scan')
         family(args.author_model)
-        base = record_base(args.base, 'test-integrity', 'the test-integrity scan', 'rescan', args.pr)[1]
+        _, base, integ_pr = record_base(args.base, 'test-integrity', 'the test-integrity scan', 'rescan', args.pr)
         flags = scan(base)
         rulings: dict[str, str] = {}
         if flags:
@@ -833,7 +848,7 @@ def cmd_record(args: argparse.Namespace) -> int:
             if missing:
                 die(f'flags with no ruling in {args.rulings}: {", ".join(missing)}; the judge must answer every flag '
                     '(one line each: "T-xxxxxxxx KEEP|REPLACE|REVERT ...")')
-        append_receipt('integrity', {'base': base, 'flags': flags, 'rulings': rulings,
+        append_receipt('integrity', {'base': base, 'flags': flags, 'rulings': rulings, 'pr': integ_pr,
                                      'judge_model': args.judge_model, 'author_model': args.author_model})
         return 0
     if args.step == 'review':
@@ -1023,7 +1038,7 @@ def evaluate(repo: str, number: int, *, auto: bool = False) -> list[Json]:
         if scope_base:
             contracts = sweep_contracts_requiring(scope_base)
     has_pass = chain_err is None and any(r.get('kind') == 'sweep' and r.get('ok') is True for r in receipts)
-    sweeps = [r for r in on_head if r['kind'] in ('sweep', 'sweep_skip')]
+    sweeps = [r for r in on_head if r['kind'] in ('sweep', 'sweep_skip') and for_pr(r, number)]
     if scope_err:
         add('sweep', False, scope_err)
     elif not sweeps:
@@ -1067,7 +1082,7 @@ def evaluate(repo: str, number: int, *, auto: bool = False) -> list[Json]:
                 + unaudited_note(sweeps[-1].get('coverage_unaudited') or []))
 
     # test-integrity: the last receipt on this head, on the PR's base, rules KEEP on every flag the scan finds now.
-    integ = [r for r in on_head if r['kind'] == 'integrity']
+    integ = [r for r in on_head if r['kind'] == 'integrity' and for_pr(r, number)]
     if not integ:
         add('integrity', False, f'no test-integrity receipt on {head[:12]}; scan, judge, then `gate record integrity`')
     else:
