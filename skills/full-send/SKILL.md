@@ -185,7 +185,13 @@ commit, including a rebase, needs new proof, sweep and test-integrity receipts.
    The reply is the judge's text, saved outside the repo or piped in with
    `--rulings -`. When the scan finds nothing, leave out `--judge-model` and
    `--rulings`. Name models as your harness reports them (`gate --help` lists
-   the families).
+   the families). With a PR you can leave out `--base`; if you pass it, it
+   must name the PR's base branch. The gate scans from the base commit GitHub
+   reports for the PR, never a local branch or tag named like it, and refuses
+   until that commit is fetched. Before the PR exists, pass `--base` and have
+   it fetched as `origin/<branch>`. When the branch has more than one PR,
+   `--pr N` on `record integrity` and `record sweep` picks which PR's base
+   to use, and `gate check --pr N` then judges each PR on its own receipts.
 5. **Get feedback.** Use the `sol-loop` skill to verify changes. Put the
    `test-integrity` rulings in its brief's Checks line, so Sol doesn't ask to
    remove a test the judge required. The reviewer must be from another model

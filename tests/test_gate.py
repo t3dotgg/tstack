@@ -90,7 +90,7 @@ class GateTests(unittest.TestCase):
         f = self.world()
         log = next((f.work / '.git' / 'tstack-gate').rglob('receipts.jsonl'))
         log.unlink()
-        f.gate('record', 'integrity', '--base', f.base(), '--judge-model', 'gpt-6.2-sol',
+        f.gate('record', 'integrity', '--base', 'main', '--judge-model', 'gpt-6.2-sol',
                '--author-model', 'claude-opus-5-5', '--rulings', str(f.rulings()))
         f.gate('record', 'review', '--model', 'gpt-6.2-sol', '--author-model', 'claude-opus-5-5',
                '--verdict', 'APPROVE', '--rounds', '1')
@@ -610,8 +610,15 @@ class GateTests(unittest.TestCase):
 
     def test_sweep_base_that_is_the_branch_itself_refused(self) -> None:
         # Comparing the branch with itself: the old side built at HEAD, and --base naming the feature branch.
+        # With a PR, --base must name its base branch; before one exists, --base feature is refused as HEAD itself.
         f = self.world()
         proc = f.record_sweep(f.sweep_dir(old_at=f.head()), '--base', 'feature')
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertEqual(proc.stderr, "gate: --base feature is not this PR's base (main); pass --base main or leave it out\n")
+        env = f.env()
+        env['TSTACK_GH'] = self.NO_PR_GH
+        proc = f.gate('record', 'sweep', '--dir', str(f.sweep_dir('sweep-no-pr', old_at=f.head())),
+                      '--new-cmd', f.new_cmd(), '--base', 'feature', env=env)
         self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
         self.assertIn(f'--base feature resolves to HEAD itself ({f.head()[:12]}), so the sweep would compare the branch '
                       'with itself; pass the branch this PR merges into, e.g. --base main', proc.stderr)
@@ -664,6 +671,9 @@ class GateTests(unittest.TestCase):
         self.assertEqual(checks.get('sweep'), ('FAIL', 'cannot find a merge base of HEAD and origin/unrelated '
                                                        '(shallow clone or unrelated history); fetch the full history, '
                                                        'then sweep against the PR base'), checks)
+        self.assertEqual(checks.get('integrity'), ('FAIL', 'cannot find a merge base of HEAD and origin/unrelated '
+                                                           '(shallow clone or unrelated history); fetch the full '
+                                                           'history, then rescan against the PR base'), checks)
         self.assertEqual(checks.get('pr_state', ('',))[0], 'FAIL', checks)
 
     def test_sweep_base_check_ignores_a_same_named_tag(self) -> None:
@@ -694,15 +704,22 @@ class GateTests(unittest.TestCase):
         self.assertFailsExactly(f, 'sweep', f'fetch the PR base ({moved}): run `git fetch origin main`')
 
     def test_sweep_base_without_gh_or_a_pr(self) -> None:
+        # Only gh saying there is no PR lets --base stand in, so only then does the gate ask for it; a missing gh
+        # could hide a PR with another base, so it refuses outright.
         f = self.world()
-        for name, gh in (('no gh', str(f.root / 'no-such-gh')),
-                         ('no PR', 'sh -c \'echo "no pull requests found for branch \\"feature\\"" >&2; exit 1\' gh')):
+        missing = f.root / 'no-such-gh'
+        for name, gh, stderr in (
+                ('no gh', str(missing),
+                 f"gate: cannot read this branch's PR from gh ([Errno 2] No such file or directory: '{missing}'); "
+                 "a sweep is judged on the PR's base, so fix gh (install, auth, network) and record again\n"),
+                ('no PR', 'sh -c \'echo "no pull requests found for branch \\"feature\\"" >&2; exit 1\' gh',
+                 'gate: cannot read the PR base from gh (no pull requests found for branch "feature"); '
+                 'pass --base <target branch>, e.g. --base main\n')):
             env = f.env()
             env['TSTACK_GH'] = gh
             proc = f.gate('record', 'sweep', '--dir', str(f.sweep_dir()), '--new-cmd', f.new_cmd(), env=env)
             self.assertEqual(proc.returncode, 2, name + proc.stdout + proc.stderr)
-            self.assertEqual(len(proc.stderr.strip().splitlines()), 1, name + proc.stderr)
-            self.assertIn('pass --base <target branch>', proc.stderr, name)
+            self.assertEqual(proc.stderr, stderr, name)
 
     def test_sweep_group_not_marked_intended_refused(self) -> None:
         f = self.world()
@@ -923,6 +940,15 @@ class GateTests(unittest.TestCase):
         # JSON, could hide a PR with another base.
         f = self.world()
         f.contract_on_main({'stages': [], 'sweep_paths': ['lib/']})
+        # What the gate quotes from each failure: the first line gh printed, or the error running it.
+        why = {'auth': 'HTTP 401: Bad credentials (https://api.github.com/graphql)',
+               'network': 'error connecting to api.github.com',
+               'no gh': f"[Errno 2] No such file or directory: '{f.root / 'no-such-gh'}'",
+               'not JSON': 'Expecting value: line 1 column 1 (char 0)',
+               'no-PR words inside another error': 'GraphQL: no pull requests found (permission denied)',
+               'no-PR line plus another error': 'no pull requests found for branch "feature"',
+               'no-PR words then an error on the same line': 'no pull requests found for branch feature (permission denied)',
+               'unterminated quote': 'no pull requests found for branch "feature (permission denied)'}
         for name, gh in (('auth', 'sh -c \'echo "HTTP 401: Bad credentials (https://api.github.com/graphql)" >&2; exit 1\' gh'),
                          ('network', 'sh -c \'echo "error connecting to api.github.com" >&2; exit 1\' gh'),
                          ('no gh', str(f.root / 'no-such-gh')),
@@ -940,7 +966,9 @@ class GateTests(unittest.TestCase):
                 env['TSTACK_GH'] = gh
                 proc = f.gate('record', 'sweep', '--skip-reason', 'outside the contract', '--base', 'main', env=env)
                 self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
-                self.assertIn('cannot read this branch\'s PR from gh', proc.stderr)
+                self.assertEqual(proc.stderr, f"gate: cannot read this branch's PR from gh ({why[name]}); a sweep skip "
+                                              "is judged on the PR's base, so fix gh (install, auth, network) and "
+                                              'record again\n')
         self.assertFails(f, 'sweep', 'no sweep receipt')
 
     # S2: the scope is judged against GitHub's current PR base commit, not a possibly stale origin/<base>.
@@ -1069,7 +1097,7 @@ class GateTests(unittest.TestCase):
     # -- test-integrity -----------------------------------------------------------
     def test_flag_without_a_ruling(self) -> None:
         f = self.world()
-        proc = f.gate('record', 'integrity', '--base', f.base(), '--judge-model', 'gpt-6.2-sol',
+        proc = f.gate('record', 'integrity', '--base', 'main', '--judge-model', 'gpt-6.2-sol',
                       '--author-model', 'claude-opus-5-5', '--rulings', str(f.rulings(drop=1)))
         self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
         self.assertIn('no ruling', proc.stderr)
@@ -1099,31 +1127,45 @@ class GateTests(unittest.TestCase):
 
     def test_replace_ruling_not_applied(self) -> None:
         f = self.world()
-        proc = f.gate('record', 'integrity', '--base', f.base(), '--judge-model', 'gpt-6.2-sol',
+        proc = f.gate('record', 'integrity', '--base', 'main', '--judge-model', 'gpt-6.2-sol',
                       '--author-model', 'claude-opus-5-5', '--rulings', str(f.rulings(verdict='REPLACE')))
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertFails(f, 'integrity', 'REPLACE')
 
     def test_judge_from_the_authors_family(self) -> None:
         f = self.world()
-        proc = f.gate('record', 'integrity', '--base', f.base(), '--judge-model', 'claude-sonnet-5-5',
+        proc = f.gate('record', 'integrity', '--base', 'main', '--judge-model', 'claude-sonnet-5-5',
                       '--author-model', 'claude-opus-5-5', '--rulings', str(f.rulings()))
         self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
         self.assertIn('same model family', proc.stderr)
 
     def test_unknown_model_family_refused(self) -> None:
         f = self.world()
-        proc = f.gate('record', 'integrity', '--base', f.base(), '--judge-model', 'mystery-1',
+        proc = f.gate('record', 'integrity', '--base', 'main', '--judge-model', 'mystery-1',
                       '--author-model', 'claude-opus-5-5', '--rulings', str(f.rulings()))
         self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
         self.assertIn('unknown model family', proc.stderr)
 
+    def retarget_to_head(self, f: Fixture) -> None:
+        """Retarget the PR to a base branch `release` at the feature's head, so the receipt's base is now wrong.
+        (record integrity can no longer be pointed at a wrong base: --base must name the PR's base branch.)"""
+        git(f.work, 'push', '-q', 'origin', 'HEAD:refs/heads/release')
+        git(f.work, 'fetch', '-q')
+        f.set_github(pr={'baseRefName': 'release'})
+
     def test_integrity_on_the_wrong_base(self) -> None:
+        # A receipt recorded while GitHub reported a newer base (here the feature's own head, so the scan sees
+        # nothing) is too new for the PR once it targets main again on the same head: it could hide flags.
         f = self.world()
-        proc = f.gate('record', 'integrity', '--base', f.head(), '--judge-model', 'gpt-6.2-sol',
-                      '--author-model', 'claude-opus-5-5', '--rulings', str(f.rulings()))
+        base, head = f.base(), f.head()
+        self.retarget_to_head(f)
+        before = len(self.integrity_receipts(f))
+        proc = f.gate('record', 'integrity', '--base', 'release', '--author-model', 'claude-opus-5-5')
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertFails(f, 'integrity', 'base')
+        self.assertEqual([(r['base'], r['flags']) for r in self.integrity_receipts(f)[before:]], [(head, [])])
+        f.set_github()  # back to main, same head
+        self.assertFailsExactly(f, 'integrity', f'recorded on base {head[:12]}, but the PR base is {base[:12]}; '
+                                                'rescan with --base main')
 
     def test_base_branch_resolves_to_the_merge_base_after_main_moves(self) -> None:
         f = self.world()
@@ -1133,11 +1175,16 @@ class GateTests(unittest.TestCase):
         (other / 'README').write_text('x\n')
         git(other, 'add', 'README')
         git(other, '-c', 'user.email=a@b', '-c', 'user.name=a', 'commit', '-qm', 'main moves')
+        original = f.base()
         git(other, 'push', '-q', 'origin', 'main')
         git(f.work, 'fetch', '-q')
-        proc = f.gate('record', 'integrity', '--base', 'origin/main', '--judge-model', 'gpt-6.2-sol',
+        f.set_github()  # GitHub now reports the advanced main
+        self.assertNotEqual(git(f.work, 'rev-parse', 'origin/main'), original)
+        before = len(self.integrity_receipts(f))
+        proc = f.gate('record', 'integrity', '--base', 'main', '--judge-model', 'gpt-6.2-sol',
                       '--author-model', 'claude-opus-5-5', '--rulings', str(f.rulings()))
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual([r['base'] for r in self.integrity_receipts(f)[before:]], [original])
         code, checks = f.check()
         self.assertEqual(checks['integrity'][0], 'PASS', checks)
 
@@ -1184,13 +1231,15 @@ class GateTests(unittest.TestCase):
         self.assertIn('uncommitted', proc.stderr)
 
     def test_base_branch_not_fetched(self) -> None:
+        # The check reads GitHub's base commit, not refs named main: with both refs gone it still holds, and it fails
+        # once GitHub's base commit is one that was never fetched.
         f = self.world()
         git(f.work, 'update-ref', '-d', 'refs/remotes/origin/main')
         git(f.work, 'branch', '-D', 'main')
-        code, checks = f.check()
-        self.assertEqual(code, 1, checks)
-        self.assertEqual(checks['integrity'][0], 'FAIL', checks)
-        self.assertIn('fetch', checks['integrity'][1])
+        self.assertEqual(f.check()[1]['integrity'][0], 'PASS')
+        moved = self.moved_base_on_github(f)
+        f.set_github(pr={'baseRefOid': moved})
+        self.assertFailsExactly(f, 'integrity', f'fetch the PR base ({moved}): run `git fetch origin main`')
 
     def test_rulings_in_other_list_styles(self) -> None:
         f = self.world()
@@ -1206,9 +1255,304 @@ class GateTests(unittest.TestCase):
 
     def test_base_mismatch_names_the_branch(self) -> None:
         f = self.world()
-        f.gate('record', 'integrity', '--base', f.head(), '--judge-model', 'gpt-6.2-sol',
-               '--author-model', 'claude-opus-5-5', '--rulings', str(f.rulings()))
-        self.assertFails(f, 'integrity', 'rescan with --base main')
+        base = f.base()
+        self.retarget_to_head(f)
+        self.assertFailsExactly(f, 'integrity', f'recorded on base {base[:12]}, but the PR base is {f.head()[:12]}; '
+                                                'rescan with --base release')
+
+    # -- the integrity base comes from GitHub's base commit, never a local branch or tag ------------------
+    def record_integrity(self, f: Fixture, *extra: str, env: dict | None = None,
+                         rulings: Path | None = None) -> subprocess.CompletedProcess:
+        return f.gate('record', 'integrity', '--base', 'main', '--judge-model', 'gpt-6.2-sol',
+                      '--author-model', 'claude-opus-5-5', '--rulings', str(rulings or f.rulings()), *extra, env=env)
+
+    def integrity_receipts(self, f: Fixture) -> list[dict]:
+        log = next((f.work / '.git' / 'tstack-gate').rglob('receipts.jsonl'))
+        return [r for r in map(json.loads, log.read_text().splitlines()) if r.get('kind') == 'integrity']
+
+    def test_integrity_base_ignores_a_local_main_or_tag_at_head(self) -> None:
+        for i, kind in enumerate(('branch', 'tag')):
+            with self.subTest(kind=kind):
+                f = self.world(f'-{i}')
+                true_base = f.base()
+                flags = f.flags()
+                rulings = f.rulings()  # judged on the real base, before main is pointed anywhere
+                git(f.work, 'update-ref', '-d', 'refs/remotes/origin/main')
+                if kind == 'branch':
+                    git(f.work, 'branch', '-f', 'main', 'HEAD')
+                else:
+                    git(f.work, 'branch', '-D', 'main')
+                    git(f.work, 'tag', 'main', 'HEAD')
+                self.assertEqual(f.check()[1]['integrity'][0], 'PASS')  # the honest receipt still holds
+                before = len(self.integrity_receipts(f))
+                proc = f.gate('record', 'integrity', '--base', 'main', '--judge-model', 'gpt-6.2-sol',
+                              '--author-model', 'claude-opus-5-5', '--rulings', str(rulings))
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertEqual([(r['base'], r['flags']) for r in self.integrity_receipts(f)[before:]],
+                                 [(true_base, flags)])
+                self.assertEqual(f.check()[1]['integrity'][0], 'PASS')
+
+    def test_integrity_base_not_fetched_from_github(self) -> None:
+        f = self.world()
+        moved = self.moved_base_on_github(f)
+        f.set_github(pr={'baseRefOid': moved})
+        self.assertFailsExactly(f, 'integrity', f'fetch the PR base ({moved}): run `git fetch origin main`')
+        before = self.integrity_receipts(f)
+        proc = self.record_integrity(f)
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertEqual(proc.stderr, f'gate: fetch the PR base ({moved}): run `git fetch origin main`\n')
+        self.assertEqual(self.integrity_receipts(f), before)
+
+    def test_integrity_base_must_name_the_prs_base(self) -> None:
+        f = self.world()
+        before = self.integrity_receipts(f)
+        for given in (f.head(), f.base(), 'origin/main', 'feature'):
+            with self.subTest(given=given):
+                proc = f.gate('record', 'integrity', '--base', given, '--judge-model', 'gpt-6.2-sol',
+                              '--author-model', 'claude-opus-5-5', '--rulings', str(f.rulings()))
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                self.assertEqual(proc.stderr, f"gate: --base {given} is not this PR's base (main); pass --base main "
+                                              'or leave it out\n')
+        self.assertEqual(self.integrity_receipts(f), before)
+
+    def test_integrity_without_a_pr_needs_the_fetched_base(self) -> None:
+        f = self.world()
+        true_base, flags = f.base(), f.flags()
+        rulings = f.rulings()  # judged on the real base, while origin/main is still there
+        env = f.env()
+        env['TSTACK_GH'] = self.NO_PR_GH
+        before = len(self.integrity_receipts(f))
+        proc = self.record_integrity(f, env=env, rulings=rulings)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual([(r['base'], r['flags']) for r in self.integrity_receipts(f)[before:]], [(true_base, flags)])
+        git(f.work, 'update-ref', '-d', 'refs/remotes/origin/main')  # only the local main is left
+        before = self.integrity_receipts(f)
+        proc = self.record_integrity(f, env=env, rulings=rulings)
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertEqual(proc.stderr, 'gate: the base main is not fetched as origin/main; run `git fetch origin main`\n')
+        self.assertEqual(self.integrity_receipts(f), before)
+
+    def test_integrity_base_omitted_uses_the_prs_base(self) -> None:
+        f = self.world()
+        true_base, flags = f.base(), f.flags()
+        before = len(self.integrity_receipts(f))
+        proc = f.gate('record', 'integrity', '--judge-model', 'gpt-6.2-sol', '--author-model', 'claude-opus-5-5',
+                      '--rulings', str(f.rulings()))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual([(r['base'], r['flags']) for r in self.integrity_receipts(f)[before:]], [(true_base, flags)])
+
+    def test_integrity_base_omitted_without_a_pr_refused(self) -> None:
+        f = self.world()
+        env = f.env()
+        env['TSTACK_GH'] = self.NO_PR_GH
+        before = self.integrity_receipts(f)
+        proc = f.gate('record', 'integrity', '--judge-model', 'gpt-6.2-sol', '--author-model', 'claude-opus-5-5',
+                      '--rulings', str(f.rulings()), env=env)
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertEqual(proc.stderr, 'gate: cannot read the PR base from gh (no pull requests found for branch '
+                                      '"feature"); pass --base <target branch>, e.g. --base main\n')
+        self.assertEqual(self.integrity_receipts(f), before)
+
+    def test_integrity_record_refused_without_a_merge_base(self) -> None:
+        # GitHub reports a base commit that is present locally but shares no history with HEAD.
+        f = self.world()
+        rulings = f.rulings()
+        empty_tree = git(f.work, 'hash-object', '-t', 'tree', '/dev/null')
+        root = git(f.work, 'commit-tree', empty_tree, '-m', 'unrelated root')
+        git(f.work, 'push', '-q', 'origin', f'{root}:refs/heads/unrelated')
+        git(f.work, 'fetch', '-q')
+        f.set_github(pr={'baseRefName': 'unrelated'})
+        before = self.integrity_receipts(f)
+        proc = f.gate('record', 'integrity', '--base', 'unrelated', '--judge-model', 'gpt-6.2-sol',
+                      '--author-model', 'claude-opus-5-5', '--rulings', str(rulings))
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertEqual(proc.stderr, 'gate: cannot find a merge base of HEAD and origin/unrelated (shallow clone or '
+                                      'unrelated history); fetch the full history, then rescan against the PR base\n')
+        self.assertEqual(self.integrity_receipts(f), before)
+
+    def test_full_sweep_old_commit_from_githubs_base(self) -> None:
+        # GitHub rewinds the stacked PR's base to main while origin/stack still points at its old tip; a full sweep
+        # recorded now must take its old side from GitHub's commit.
+        f = self.world()
+        main = self.stacked(f)
+        stale = git(f.work, 'rev-parse', 'origin/stack')
+        f.set_github(pr={'baseRefName': 'stack', 'baseRefOid': main})
+        self.assertNotEqual(stale, main)
+        proc = f.record_sweep(f.sweep_dir(old_at=main))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        r = self.last_receipt(f)
+        self.assertEqual((r['kind'], r['base'], r['old_commit']), ('sweep', 'stack', main))
+
+    def test_review_carries_over_a_new_head_with_the_same_diff(self) -> None:
+        # A plain rewrite onto the unchanged base (here, a reworded commit) keeps the reviewed diff.
+        f = self.world()
+        git(f.work, 'commit', '-q', '--amend', '-m', 'feature, reworded')
+        git(f.work, 'push', '-qf')
+        f.set_github()
+        f.gate('record', 'proof', '--', sys.executable, '-m', 'unittest', '-q', 'test_app')
+        f.gate('record', 'answer-key', '--skip-reason', 'reword')
+        f.gate('record', 'sweep', '--skip-reason', 'reword')
+        self.assertEqual(self.record_integrity(f).returncode, 0)
+        code, checks = f.check()
+        self.assertEqual(code, 0, checks)
+        self.assertIn('same change', checks['review'][1])
+
+    def test_record_reads_another_pr_on_the_same_head_branch(self) -> None:
+        # PR 7 merges feature into main; PR 8 merges the same branch into release, which sits under feature.
+        f = self.world()
+        main = git(f.work, 'rev-parse', 'origin/main')
+        git(f.work, 'checkout', '-qb', 'release', 'main')
+        (f.work / 'notes.md').write_text('release notes\n')
+        git(f.work, 'add', 'notes.md')
+        git(f.work, 'commit', '-qm', 'release notes')
+        git(f.work, 'push', '-q', 'origin', 'release')
+        release = git(f.work, 'rev-parse', 'HEAD')
+        git(f.work, 'checkout', '-q', 'feature')
+        git(f.work, 'rebase', '-q', 'release')
+        git(f.work, 'push', '-qf', 'origin', 'feature')
+        f.set_github(other_prs={8: {'baseRefName': 'release', 'baseRefOid': release}})
+        f.record_all(sweep=False)
+        rulings = f.rulings()
+        integ = lambda *extra: f.gate('record', 'integrity', '--judge-model', 'gpt-6.2-sol', '--author-model',
+                                      'claude-opus-5-5', '--rulings', str(rulings), *extra)
+        for extra, base in (((), main), (('--pr', '8'), release), (('--pr', '8', '--base', 'release'), release)):
+            with self.subTest(extra=extra):
+                before = len(self.integrity_receipts(f))
+                proc = integ(*extra)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertEqual([r['base'] for r in self.integrity_receipts(f)[before:]], [base])
+        proc = integ('--pr', '8', '--base', 'main')
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertEqual(proc.stderr, "gate: --base main is not this PR's base (release); pass --base release or "
+                                      'leave it out\n')
+        proc = f.record_sweep(f.sweep_dir(old_at=release), '--pr', '8')
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual((self.last_receipt(f)['base'], self.last_receipt(f)['old_commit']), ('release', release))
+
+    def check_pr(self, f: Fixture, number: int) -> dict:
+        proc = f.gate('check', '--repo', 'owner/app', '--pr', str(number), '--json')
+        return {c['name']: (c['status'], c['detail']) for c in json.loads(proc.stdout)['checks']}
+
+    def test_each_pr_on_a_head_branch_is_checked_on_its_own_receipts(self) -> None:
+        # PR 7 (into main) and PR 8 (into release) share the head. Recording PR 8 after PR 7 must not replace PR 7's
+        # integrity and sweep receipts in gate check --pr 7, and each PR is judged on its own base.
+        f = self.world()
+        main = git(f.work, 'rev-parse', 'origin/main')
+        git(f.work, 'checkout', '-qb', 'release', 'main')
+        (f.work / 'notes.md').write_text('release notes\n')
+        git(f.work, 'add', 'notes.md')
+        git(f.work, 'commit', '-qm', 'release notes')
+        git(f.work, 'push', '-q', 'origin', 'release')
+        release = git(f.work, 'rev-parse', 'HEAD')
+        git(f.work, 'checkout', '-q', 'feature')
+        git(f.work, 'rebase', '-q', 'release')
+        git(f.work, 'push', '-qf', 'origin', 'feature')
+        f.set_github(other_prs={8: {'baseRefName': 'release', 'baseRefOid': release}})
+        f.record_all(sweep=False)
+        rulings = f.rulings()
+        for extra, old_at in (((), main), (('--pr', '8'), release)):
+            proc = f.gate('record', 'integrity', '--judge-model', 'gpt-6.2-sol', '--author-model', 'claude-opus-5-5',
+                          '--rulings', str(rulings), *extra)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            proc = f.record_sweep(f.sweep_dir(f'sweep-{old_at[:7]}', old_at=old_at), *extra)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        flags = len(f.flags())
+        for number in (7, 8):
+            with self.subTest(pr=number):
+                checks = self.check_pr(f, number)
+                self.assertEqual(checks['integrity'], ('PASS', f'{flags} flag(s), all KEEP, judged by gpt-6.2-sol'))
+                self.assertEqual(checks['sweep'], ('PASS', 'audit passed'))
+        receipts = [r for r in map(json.loads, next((f.work / '.git' / 'tstack-gate').rglob('receipts.jsonl'))
+                                   .read_text().splitlines()) if r['kind'] in ('integrity', 'sweep')]
+        self.assertEqual([(r['kind'], r.get('pr')) for r in receipts[-4:]],
+                         [('integrity', 7), ('sweep', 7), ('integrity', 8), ('sweep', 8)])
+
+    def two_prs(self, f: Fixture) -> tuple[str, str]:
+        """PR 7 merges feature into main and PR 8 merges it into release, which sits under feature. Returns the
+        commits main and release point at."""
+        main = git(f.work, 'rev-parse', 'origin/main')
+        git(f.work, 'checkout', '-qb', 'release', 'main')
+        (f.work / 'notes.md').write_text('release notes\n')
+        git(f.work, 'add', 'notes.md')
+        git(f.work, 'commit', '-qm', 'release notes')
+        git(f.work, 'push', '-q', 'origin', 'release')
+        release = git(f.work, 'rev-parse', 'HEAD')
+        git(f.work, 'checkout', '-q', 'feature')
+        git(f.work, 'rebase', '-q', 'release')
+        git(f.work, 'push', '-qf', 'origin', 'feature')
+        f.set_github(other_prs={8: {'baseRefName': 'release', 'baseRefOid': release}})
+        f.record_all(sweep=False)
+        return main, release
+
+    def test_a_pass_for_one_pr_neither_blocks_nor_overrides_another_prs_skip(self) -> None:
+        for i, order in enumerate(('sweep for 7 first', 'skip for 8 first')):
+            with self.subTest(order):
+                f = self.world(f'-{i}')
+                main, _ = self.two_prs(f)
+                sweep7 = lambda: f.record_sweep(f.sweep_dir(old_at=main))
+                skip8 = lambda: f.gate('record', 'sweep', '--skip-reason', 'nothing to sweep for release', '--pr', '8')
+                for step in ((sweep7, skip8) if i == 0 else (skip8, sweep7)):
+                    proc = step()
+                    self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertEqual(self.check_pr(f, 7)['sweep'], ('PASS', 'audit passed'))
+                self.assertEqual(self.check_pr(f, 8)['sweep'], ('PASS', 'skipped (nothing to sweep for release)'))
+                # The same PR's pass still blocks a skip, and a skip with no PR is for every PR, so it is blocked too.
+                for extra in (('--pr', '7'), ()):
+                    proc = f.gate('record', 'sweep', '--skip-reason', 'trying to bypass', *extra)
+                    self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                    self.assertIn('already has a passing sweep', proc.stderr)
+
+    def test_receipts_without_a_pr_count_for_any_pr(self) -> None:
+        # Recorded before the PR existed (gh: no PR), so no number: they count for whichever PR is checked.
+        f = self.world()
+        env = f.env()
+        env['TSTACK_GH'] = self.NO_PR_GH
+        self.assertEqual(self.record_integrity(f, env=env).returncode, 0)
+        proc = f.gate('record', 'sweep', '--dir', str(f.sweep_dir()), '--new-cmd', f.new_cmd(), '--base', 'main', env=env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        receipts = [r for r in map(json.loads, next((f.work / '.git' / 'tstack-gate').rglob('receipts.jsonl'))
+                                   .read_text().splitlines()) if r['kind'] in ('integrity', 'sweep')]
+        self.assertEqual([(r['kind'], r.get('pr')) for r in receipts[-2:]], [('integrity', None), ('sweep', None)])
+        code, checks = f.check()
+        self.assertEqual(code, 0, checks)
+
+    def test_sweep_skip_is_for_the_pr_it_was_recorded_for(self) -> None:
+        # A skip recorded for PR 8 doesn't satisfy PR 7, which has no sweep receipt of its own on this head.
+        f = self.world()
+        git(f.work, 'commit', '-q', '--allow-empty', '-m', 'one more')
+        git(f.work, 'push', '-q')
+        f.set_github(other_prs={8: {}})
+        f.record_all(sweep=False)
+        proc = f.gate('record', 'sweep', '--skip-reason', 'for PR 8', '--pr', '8')
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self.check_pr(f, 8)['sweep'], ('PASS', 'skipped (for PR 8)'))
+        self.assertEqual(self.check_pr(f, 7)['sweep'][0], 'FAIL')
+
+    def test_review_carry_over_uses_githubs_base_commit(self) -> None:
+        # main moves on GitHub and the PR is rebased onto it; the local origin/main is then gone and the local main
+        # still sits on the old base. The carry-over must compare patches against GitHub's base commit.
+        f = self.world()
+        other = f.root / 'other'
+        git(f.root, 'clone', '-q', str(f.origin), str(other))
+        (other / 'README').write_text('x\n')
+        git(other, 'add', 'README')
+        git(other, '-c', 'user.email=a@b', '-c', 'user.name=a', 'commit', '-qm', 'main moves')
+        git(other, 'push', '-q', 'origin', 'main')
+        git(f.work, 'fetch', '-q')
+        git(f.work, 'rebase', '-q', 'origin/main')
+        git(f.work, 'push', '-q', '--force-with-lease')
+        f.set_github()
+        f.gate('record', 'proof', '--', sys.executable, '-m', 'unittest', '-q', 'test_app')
+        f.gate('record', 'answer-key', '--skip-reason', 'rebase check')
+        f.gate('record', 'sweep', '--skip-reason', 'rebase check')
+        self.assertEqual(self.record_integrity(f).returncode, 0)
+        git(f.work, 'update-ref', '-d', 'refs/remotes/origin/main')
+        code, checks = f.check()
+        self.assertEqual(code, 0, checks)
+        self.assertIn('same change', checks['review'][1])
+        # GitHub's base commit not fetched: nothing to compare against, so no carry-over.
+        f.set_github(pr={'baseRefOid': self.moved_base_on_github(f)})
+        self.assertFails(f, 'review', 'no review')
 
     def test_scan_found_next_to_the_skill(self) -> None:
         # test-integrity installed beside full-send (same skills folder) is found without the environment variable.

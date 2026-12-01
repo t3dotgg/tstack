@@ -129,8 +129,10 @@ def check_target(positional: str | None) -> None:
 
 if args[:2] == ['api', 'graphql']:
     vals = dict(a.split('=', 1) for a in args if '=' in a and not a.startswith('query='))
-    if (vals.get('owner'), vals.get('name'), vals.get('number')) != tuple(REPO.split('/')) + (number,):
+    others = load('prs.json', {})
+    if (vals.get('owner'), vals.get('name')) != tuple(REPO.split('/')) or vals.get('number') not in (number, *others):
         fail(f'GraphQL: Could not resolve to a PullRequest ({vals}).')
+    pr = others.get(vals['number'], pr)
     # GraphQL returns only the fields the query selects, at every level: a field the gate forgot is absent.
     query = next(a[len('query='):] for a in args if a.startswith('query='))
     tree = selection(query)
@@ -157,10 +159,12 @@ elif args[:2] == ['pr', 'checks']:
 elif args[:2] == ['pr', 'view']:
     # `gh pr view` with no number means the current branch's PR.
     positional = args[2] if len(args) > 2 and not args[2].startswith('-') else None
-    if positional is not None:
+    # prs.json holds other PRs on the same head branch, by number; only `gh pr view N` reaches them.
+    other = load('prs.json', {}).get(positional) if positional is not None else None
+    if positional is not None and other is None:
         check_target(positional)
     names = fields({'number', 'url', 'headRefName', 'baseRefName', 'baseRefOid', 'state'})
-    print(json.dumps({k: pr.get(k) for k in names}))
+    print(json.dumps({k: (other or pr).get(k) for k in names}))
 elif args[:2] == ['repo', 'view']:
     positional = args[2] if len(args) > 2 and not args[2].startswith('-') else None
     if positional not in (None, REPO):
