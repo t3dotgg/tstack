@@ -261,12 +261,40 @@ class GateTests(unittest.TestCase):
                                             f'them in groups.json, sweep again, then {RECORD_SWEEP}')
 
     def test_sweep_without_isolated_checks_the_other_folders(self) -> None:
-        # Leaving isolated/ out must not loosen the checks on run/ and directed/.
-        f = self.world()
-        proc = f.record_sweep(f.sweep_dir(isolated_dir=False, audit_isolated='NA',
-                                          stamps={'directed': {'cmd': 'python3 old_capture.py', 'cmd_cwd': str(f.work)}}))
-        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
-        self.assertIn('directed/ was stamped', proc.stderr)
+        # Leaving isolated/ out must not loosen the checks on run/ and directed/: corrupt one thing in one folder
+        # at a time, and the gate must refuse with that folder's diagnostic and write nothing.
+        def stamp(f: Fixture, d: Path, sub: str) -> str:
+            (d / sub / 'checkpoints.json.verified.json').write_text(json.dumps(
+                {'cmd': 'python3 old_capture.py {contract} {inputs} {out}', 'cmd_cwd': str(f.work), 'paths': []}))
+            return (f'gate: the old side must be built from the base commit (main, {f.base()[:12]}), but {sub}/ was '
+                    f'stamped in {f.work}, which is at {f.head()[:12]}; check out the base commit there, sweep again, '
+                    f'then {RECORD_SWEEP}\n')
+
+        def new_side(f: Fixture, d: Path, sub: str) -> str:
+            with (d / sub / 'new.jsonl').open('a') as out:
+                out.write('{"id": "3", "value": 0}\n')
+            return (f"gate: {sub}/new.jsonl was not produced by HEAD's code: --new-cmd at HEAD captures something else; "
+                    f'capture the new side again at HEAD, sweep again, then {RECORD_SWEEP}\n')
+
+        def reason(f: Fixture, d: Path, sub: str) -> str:
+            path = d / sub / 'groups.json'
+            data = json.loads(path.read_text())
+            data['groups'][0]['reason'] = ' '
+            path.write_text(json.dumps(data))
+            return (f"gate: group 'operand order' in {sub}/groups.json: every changed group must be marked intended "
+                    'with a reason, or it is a regression; fix it or explain it\n')
+
+        for i, (sub, corrupt) in enumerate((s, c) for s in ('run', 'directed') for c in (stamp, new_side, reason)):
+            with self.subTest(folder=sub, corrupt=corrupt.__name__):
+                f = self.world(f'-{i}')
+                d = f.sweep_dir(isolated_dir=False, audit_isolated='NA')
+                expected = corrupt(f, d, sub)
+                log = next((f.work / '.git' / 'tstack-gate').rglob('receipts.jsonl'))
+                before = log.read_bytes()
+                proc = f.record_sweep(d)
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertEqual(proc.stderr, expected)
+                self.assertEqual(log.read_bytes(), before)
 
     def test_sweep_audit_failed(self) -> None:
         f = self.world()
