@@ -316,6 +316,19 @@ class GateTests(unittest.TestCase):
         self.assertIn(f'the old side must be built from the base commit (main, {f.base()[:12]})', proc.stderr)
         self.assertEqual(self.last_receipt(f)['kind'], 'review')
 
+    def test_sweep_old_side_with_uncommitted_changes_refused(self) -> None:
+        f = self.world()
+        old = f.old_checkout(f.base())
+        (old / 'app.py').write_text('def add(a, b):\n    return a - b\n')
+        (old / 'build.out').write_text('untracked build output is fine\n')
+        proc = f.record_sweep(f.sweep_dir())
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn(f"the old side's checkout {old} has uncommitted changes; build it from a clean checkout of the base commit",
+                      proc.stderr)
+        self.assertEqual(self.last_receipt(f)['kind'], 'review')
+        (old / 'app.py').write_text('def add(a, b):\n    return a + b\n')
+        self.assertEqual(f.record_sweep(f.sweep_dir()).returncode, 0)  # untracked files alone don't count
+
     def test_sweep_old_side_from_a_path_stamp(self) -> None:
         f = self.world()
         old = f.old_checkout(f.base())

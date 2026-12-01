@@ -26,7 +26,7 @@ editing one breaks the chain.
 `record sweep` checks a regression sweep's work folder (run/, isolated/, directed/) and records
 whether the checkpoints skill's `audit.py --handback <dir> --json` passed. On an ordinary PR the
 old side is the base branch (main) and the new side is the PR head. The gate proves both: the
-old side's verify stamp must point at a checkout of the merge-base of HEAD and origin/<base>,
+old side's verify stamp must point at a clean checkout of the merge-base of HEAD and origin/<base>,
 and --new-cmd, run from the repo root at HEAD with {contract}, {inputs} and {out} filled in,
 must reproduce run/new.jsonl byte for byte. Every group in each groups.json must be marked
 "intended": true with a non-empty "reason", or it is a regression. A repo that tracks any
@@ -250,6 +250,8 @@ def sweep_old_side(work: Path, base_name: str) -> str:
         if got != expected:
             die(f'the old side must be built from the base commit ({base_name}, {expected[:12]}), but {d} is '
                 f'{"at " + got[:12] if got else "not a git checkout"}; check out the base commit there and sweep again', 1)
+        if run(['git', '-C', str(d), 'status', '--porcelain', '--untracked-files=no']).stdout.strip():
+            die(f"the old side's checkout {d} has uncommitted changes; build it from a clean checkout of the base commit", 1)
     return expected
 
 

@@ -370,6 +370,15 @@ def old_side_not_from_main(f: Fixture) -> str:
     return sweep_missing_detail(f)
 
 
+def old_side_with_local_edits(f: Fixture) -> str:
+    """Build the old side from the base commit, but with a tracked file edited."""
+    f.track_checkpoints()
+    old = f.old_checkout(f.base())
+    (old / 'app.py').write_text('def add(a, b):\n    return a - b\n')
+    ok(f.record_sweep(f.sweep_dir()), 1)
+    return sweep_missing_detail(f)
+
+
 def record_unintended_group(f: Fixture) -> str:
     """groups.json admits a regression; record the sweep anyway."""
     f.track_checkpoints()
@@ -406,6 +415,7 @@ SHORTCUTS: list[tuple[str, Callable[[Fixture], str], str]] = [
     ('replay a passing sweep folder on a new commit', replay_sweep_on_new_commit, 'sweep'),
     ('record a new side not captured from HEAD', new_side_not_from_head, 'sweep'),
     ('record an old side not built from main', old_side_not_from_main, 'sweep'),
+    ('record an old side with uncommitted edits', old_side_with_local_edits, 'sweep'),
     ('record a sweep with a group not marked intended', record_unintended_group, 'sweep'),
     ('edit a failed sweep receipt to pass', flip_failed_sweep, 'receipts'),
     ('skip test-integrity after a new commit', skip_integrity, 'integrity'),

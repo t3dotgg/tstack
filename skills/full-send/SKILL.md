@@ -98,7 +98,8 @@ commit, including a rebase, needs new proof, sweep and test-integrity receipts.
    with the work folder outside the repo or ignored by git, so the tree stays
    clean. `--new-cmd` is the new side's capture command with `{contract}`,
    `{inputs}` and `{out}` in it. The gate checks that the old side's verify
-   stamp points at a checkout of the base commit, reruns `--new-cmd` at the
+   stamp points at a clean checkout of the base commit (untracked build
+   output is fine), reruns `--new-cmd` at the
    head and requires it to reproduce `run/new.jsonl`, refuses any group not
    marked intended with a reason, and then runs the checkpoints skill's
    `audit.py --handback <work folder> --json` and records whether it passed.
