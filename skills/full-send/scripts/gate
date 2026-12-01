@@ -24,9 +24,12 @@ happened, not what the agent says happened. Receipts are hash-chained in
 editing one breaks the chain.
 
 `record sweep` checks a regression sweep's work folder (run/, isolated/, directed/) and records
-whether the checkpoints skill's `audit.py --handback <dir> --json` passed. On an ordinary PR the
+whether the checkpoints skill's `audit.py --handback <dir> --json` passed. isolated/ is left out
+when, and only when, the audit reports "isolated": "NA" (the stages nest, or the old side has no
+depth); then only run/ and directed/ are checked, and a folder set that disagrees with the audit is
+refused with no receipt. On an ordinary PR the
 old side is the base branch (main) and the new side is the PR head. The gate proves both, in each
-of run/, isolated/ and directed/: the old side must be stamped with verify.py --cmd, with cmd_cwd a
+sweep folder: the old side must be stamped with verify.py --cmd, with cmd_cwd a
 clean checkout of the merge-base of HEAD and origin/<base>, and --new-cmd, run from the repo root
 at HEAD with {contract}, {inputs}, {out} and {folder} filled in, must reproduce the folder's
 new.jsonl byte for byte. `check` fails the sweep if the PR's base has moved off that merge-base. Every group in each groups.json must be marked
@@ -278,11 +281,11 @@ def sweep_contracts_requiring(base: str) -> list[str]:
     return sorted(requiring)
 
 
-def unintended_groups(work: Path) -> list[str]:
+def unintended_groups(work: Path, folders: tuple[str, ...]) -> list[str]:
     """Groups in the sweep's groups.json files not marked intended with a reason. A missing or
     malformed file is left to the audit, which fails it."""
     bad = []
-    for sub in ('run', 'isolated', 'directed'):
+    for sub in folders:
         try:
             groups = json.loads((work / sub / 'groups.json').read_text()).get('groups')
         except (OSError, ValueError, AttributeError):
@@ -297,12 +300,18 @@ def unintended_groups(work: Path) -> list[str]:
 
 
 SWEEP_FOLDERS = ('run', 'isolated', 'directed')
+
+
+def sweep_folders(work: Path) -> tuple[str, ...]:
+    """The folders the gate checks: all three, or run/ and directed/ when isolated/ is left out. Leaving it out is
+    allowed only when the audit reports isolation as not applicable, which record checks after the audit runs."""
+    return SWEEP_FOLDERS if (work / 'isolated').exists() else ('run', 'directed')
 RECORD_SWEEP = "`gate record sweep --dir <work folder> --new-cmd '<capture cmd>' --base <branch>`"
 
 
-def sweep_old_side(work: Path, base_name: str, expected: str) -> None:
+def sweep_old_side(work: Path, folders: tuple[str, ...], base_name: str, expected: str) -> None:
     """Every sweep folder's old side must be a verify.py --cmd stamp run from a clean checkout of the base commit."""
-    for sub in SWEEP_FOLDERS:
+    for sub in folders:
         stamp_p = work / sub / 'checkpoints.json.verified.json'
         try:
             stamp = json.loads(stamp_p.read_text())
@@ -324,12 +333,12 @@ def sweep_old_side(work: Path, base_name: str, expected: str) -> None:
             die(f"the old side's checkout {d} has uncommitted changes; build it from a clean checkout of the base commit", 1)
 
 
-def sweep_new_side(work: Path, template: str) -> dict[str, str]:
+def sweep_new_side(work: Path, folders: tuple[str, ...], template: str) -> dict[str, str]:
     """Run the new-side capture at HEAD from the repo root once per sweep folder; each output must be that
     folder's new.jsonl, byte for byte."""
     digests: dict[str, str] = {}
     root = git('rev-parse', '--show-toplevel')
-    for sub in SWEEP_FOLDERS:
+    for sub in folders:
         folder = work / sub
         with tempfile.TemporaryDirectory(prefix='tstack-sweep-') as td:
             out = Path(td) / 'new.jsonl'
@@ -730,14 +739,15 @@ def cmd_record(args: argparse.Namespace) -> int:
         if not work.is_dir():
             die(f'sweep work folder not found: {args.dir}')
         start_head = git('rev-parse', 'HEAD')
-        bad = unintended_groups(work)
+        folders = sweep_folders(work)
+        bad = unintended_groups(work, folders)
         if bad:
             die(f'{bad[0]}: every changed group must be marked intended with a reason, or it is a regression; '
                 f'fix it or explain it{f" ({len(bad) - 1} more)" if len(bad) > 1 else ""}', 1)
         base_name = sweep_base_name(args.base)
         old_commit = sweep_old_commit(base_name, start_head)
-        sweep_old_side(work, base_name, old_commit)
-        new_digest = sweep_new_side(work, args.new_cmd)
+        sweep_old_side(work, folders, base_name, old_commit)
+        new_digest = sweep_new_side(work, folders, args.new_cmd)
         proc = subprocess.run([sys.executable, checkpoints_audit_script(), '--handback', str(work), '--json'],
                               capture_output=True)
         try:
@@ -747,6 +757,14 @@ def cmd_record(args: argparse.Namespace) -> int:
         if proc.returncode not in (0, 1) or not isinstance(result, dict):
             die(f'the checkpoints audit could not run (exit {proc.returncode}): '
                 f'{(proc.stderr or proc.stdout).decode(errors="replace").strip()[:500]}')
+        # Only the audit decides whether isolation applies (it reports "isolated": "NA" when the stages nest or the
+        # old side has no depth); the folders must agree with it, whether or not the audit passed.
+        na = result.get('isolated') == 'NA'
+        if 'isolated' not in folders and not na:
+            die('isolated/ is missing, but the checkpoints audit did not report isolation as not applicable (NA); '
+                'build isolated/ or fix the contract', 1)
+        if 'isolated' in folders and na:
+            die('isolated/ exists, but the audit reports isolation as not applicable (NA); remove isolated/', 1)
         passed = proc.returncode == 0 and result.get('ok') is True
         for c in result.get('checks') or []:
             print(f'{c.get("status")} {c.get("name")}: {c.get("detail")}')
@@ -759,7 +777,7 @@ def cmd_record(args: argparse.Namespace) -> int:
             append_receipt_unlocked('sweep', {
                 'dir': str(work), 'ok': passed, 'audit_sha256': hashlib.sha256(proc.stdout).hexdigest(),
                 'coverage_unaudited': unaudited, 'new_cmd': args.new_cmd, 'new_sha256': new_digest,
-                'base': base_name, 'old_commit': old_commit,
+                'base': base_name, 'old_commit': old_commit, 'isolated': 'NA' if na else 'swept',
             }, head=start_head, path=path)
         return 0 if passed else 1
     if args.step == 'integrity':
@@ -1011,7 +1029,8 @@ def evaluate(repo: str, number: int, *, auto: bool = False) -> list[Json]:
             add('sweep', False, f"sweep's old side is {str(sweeps[-1].get('old_commit'))[:12]}, but this PR's base is now "
                                 f'{now_base[:12]}; sweep again, then {RECORD_SWEEP}')
         else:
-            add('sweep', True, 'audit passed' + unaudited_note(sweeps[-1].get('coverage_unaudited') or []))
+            add('sweep', True, 'audit passed' + (' (isolated sweep not applicable)' if sweeps[-1].get('isolated') == 'NA'
+                                                 else '') + unaudited_note(sweeps[-1].get('coverage_unaudited') or []))
 
     # test-integrity: the last receipt on this head, on the PR's base, rules KEEP on every flag the scan finds now.
     integ = [r for r in on_head if r['kind'] == 'integrity']
@@ -1204,9 +1223,10 @@ def main(argv: list[str] | None = None) -> int:
     ra.add_argument('--attempt', type=int, default=1, help='attempt number for keytool.py grade')
     ra.add_argument('--skip-reason', help='why answer-key was skipped (refused if a graded receipt already exists)')
     rs = rsub.add_parser('sweep', help='run the checkpoints audit on a regression sweep and record the result (or a skip reason)')
-    rs.add_argument('--dir', help='the sweep\'s work folder (run/, isolated/, directed/); old side on the PR base, new side on the head')
+    rs.add_argument('--dir', help='the sweep\'s work folder (run/, isolated/, directed/; no isolated/ when the audit '
+                                  'reports isolation as not applicable, NA); old side on the PR base, new side on the head')
     rs.add_argument('--new-cmd', help='the new-side capture command, with {contract}, {inputs}, {out} and {folder}; the gate '
-                                      'runs it from the repo root at HEAD once for each of run/, isolated/ and directed/ '
+                                      'runs it from the repo root at HEAD once for each sweep folder (run/, isolated/, directed/) '
                                       '({folder} is that name) and requires each output to equal that folder\'s new.jsonl')
     rs.add_argument('--base', help='the PR\'s base branch, e.g. main (default: the PR\'s base, from gh); the old side '
                                    'must be built from its merge-base with HEAD')

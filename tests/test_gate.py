@@ -201,6 +201,73 @@ class GateTests(unittest.TestCase):
         self.assertEqual(code, 0, checks)
         self.assertEqual(checks['sweep'], ('PASS', 'audit passed'))
 
+    # -- isolated/ left out when the audit reports isolation as not applicable (NA) ----------------
+    NO_ISOLATED = ('gate: isolated/ is missing, but the checkpoints audit did not report isolation as not applicable '
+                   '(NA); build isolated/ or fix the contract\n')
+    NA_WITH_ISOLATED = 'gate: isolated/ exists, but the audit reports isolation as not applicable (NA); remove isolated/\n'
+
+    def sweep_receipts(self, f: Fixture) -> list[dict]:
+        log = next((f.work / '.git' / 'tstack-gate').rglob('receipts.jsonl'))
+        return [r for r in map(json.loads, log.read_text().splitlines()) if r.get('kind') == 'sweep']
+
+    def test_sweep_without_isolated_when_the_audit_says_na(self) -> None:
+        f = self.world()
+        d = f.sweep_dir(isolated_dir=False, audit_isolated='NA')
+        proc = f.record_sweep(d)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        r = self.last_receipt(f)
+        self.assertEqual((r['kind'], r['ok'], r['isolated']), ('sweep', True, 'NA'))
+        self.assertEqual(r['new_sha256'], {sub: hashlib.sha256((d / sub / 'new.jsonl').read_bytes()).hexdigest()
+                                           for sub in ('run', 'directed')})
+        code, checks = f.check()
+        self.assertEqual(code, 0, checks)
+        self.assertEqual(checks['sweep'], ('PASS', 'audit passed (isolated sweep not applicable)'))
+
+    def test_sweep_without_isolated_and_no_na_refused(self) -> None:
+        for i, answer in enumerate((None, 'PASS', 'na', 'N/A')):
+            with self.subTest(audit_isolated=answer):
+                f = self.world(f'-{i}')
+                before = self.sweep_receipts(f)
+                proc = f.record_sweep(f.sweep_dir(isolated_dir=False, audit_isolated=answer))
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertEqual(proc.stderr, self.NO_ISOLATED)
+                self.assertEqual(self.sweep_receipts(f), before)
+
+    def test_sweep_without_isolated_refused_even_when_the_audit_fails(self) -> None:
+        f = self.world()
+        before = self.sweep_receipts(f)
+        proc = f.record_sweep(f.sweep_dir(ok=False, isolated_dir=False))
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertEqual(proc.stderr, self.NO_ISOLATED)
+        self.assertEqual(self.sweep_receipts(f), before)
+
+    def test_sweep_with_isolated_when_the_audit_says_na_refused(self) -> None:
+        for i, ok in enumerate((True, False)):
+            with self.subTest(ok=ok):
+                f = self.world(f'-{i}')
+                before = self.sweep_receipts(f)
+                proc = f.record_sweep(f.sweep_dir(ok=ok, audit_isolated='NA'))
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertEqual(proc.stderr, self.NA_WITH_ISOLATED)
+                self.assertEqual(self.sweep_receipts(f), before)
+
+    def test_sweep_audit_failed_with_isolated_na(self) -> None:
+        f = self.world()
+        proc = f.record_sweep(f.sweep_dir(ok=False, isolated_dir=False, audit_isolated='NA'))
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        r = self.last_receipt(f)
+        self.assertEqual((r['kind'], r['ok'], sorted(r['new_sha256'])), ('sweep', False, ['directed', 'run']))
+        self.assertFailsExactly(f, 'sweep', f'the sweep audit failed on {f.head()[:12]}; fix the regressions or explain '
+                                            f'them in groups.json, sweep again, then {RECORD_SWEEP}')
+
+    def test_sweep_without_isolated_checks_the_other_folders(self) -> None:
+        # Leaving isolated/ out must not loosen the checks on run/ and directed/.
+        f = self.world()
+        proc = f.record_sweep(f.sweep_dir(isolated_dir=False, audit_isolated='NA',
+                                          stamps={'directed': {'cmd': 'python3 old_capture.py', 'cmd_cwd': str(f.work)}}))
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn('directed/ was stamped', proc.stderr)
+
     def test_sweep_audit_failed(self) -> None:
         f = self.world()
         proc = f.record_sweep(f.sweep_dir(ok=False))
