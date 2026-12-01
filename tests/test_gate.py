@@ -399,9 +399,9 @@ class GateTests(unittest.TestCase):
 
     def test_sweep_base_check_needs_the_remote_branch(self) -> None:
         # A local branch can say anything, so the merge-time base check reads only the base commit GitHub reports,
-        # and needs it fetched. With origin/main gone the reported commit still decides.
+        # and needs it fetched. With origin/main gone the reported commit still decides. No contract anywhere in
+        # history, so the passing-sweep check is the only thing that can fail here.
         f = self.world()
-        f.track_checkpoints()
         self.assertEqual(f.record_sweep(f.sweep_dir()).returncode, 0)
         if run_git_ok(f.work, 'rev-parse', '--verify', '--quiet', 'refs/heads/main') is False:
             git(f.work, 'branch', 'main', 'origin/main')
@@ -444,10 +444,11 @@ class GateTests(unittest.TestCase):
 
     def test_sweep_base_check_ignores_a_tag_named_like_the_remote_ref(self) -> None:
         # With origin/main missing and GitHub's base commit not fetched, a tag literally named
-        # refs/remotes/origin/main at the old base must not stand in for it.
+        # refs/remotes/origin/main at the old base must not stand in for it. No contract anywhere in history, so
+        # the passing-sweep check is the only thing that can fail here.
         f = self.world()
-        f.track_checkpoints()
         self.assertEqual(f.record_sweep(f.sweep_dir()).returncode, 0)
+        self.assertEqual(f.check()[1]['sweep'], ('PASS', 'audit passed'))
         base = f.base()
         git(f.work, 'update-ref', '-d', 'refs/remotes/origin/main')
         git(f.work, 'tag', 'refs/remotes/origin/main', base)
@@ -652,6 +653,51 @@ class GateTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
         self.assertFails(f, 'sweep', 'this repo tracks checkpoints.json (port/checkpoints.json)')
 
+    def test_sweep_required_when_a_merge_drops_a_contract_from_the_merge_base(self) -> None:
+        # The PR merges main, whose tip added the contract, and the merge drops it. Default history
+        # simplification follows only the parent without the contract, so it must not decide "no contracts".
+        f = self.world()
+        git(f.work, 'checkout', '-q', 'main')
+        (f.work / 'port').mkdir()
+        (f.work / 'port' / 'checkpoints.json').write_text(json.dumps({'sweep_paths': ['app.py']}) + '\n')
+        git(f.work, 'add', 'port/checkpoints.json')
+        git(f.work, 'commit', '-qm', 'contract on main')
+        git(f.work, 'push', '-q', 'origin', 'main')
+        git(f.work, 'checkout', '-q', 'feature')
+        git(f.work, 'merge', '-q', '--no-ff', '--no-commit', 'main')
+        git(f.work, 'rm', '-qf', 'port/checkpoints.json')
+        git(f.work, 'commit', '-qm', 'merge main, dropping the contract')
+        git(f.work, 'push', '-q')
+        f.set_github()
+        f.record_all(sweep=False)
+        self.assertEqual(f.base(), git(f.work, 'rev-parse', 'origin/main'))
+        self.assertEqual(self.requiring(f, f.work), ['port/checkpoints.json'])
+        proc = f.gate('record', 'sweep', '--skip-reason', 'no contract any more')
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertEqual(proc.stderr, 'gate: this repo tracks checkpoints.json (port/checkpoints.json), so the sweep '
+                                      'cannot be skipped; this PR changes the contract or a path in its sweep_paths '
+                                      '(or it has no valid sweep_paths); run the sweep with the old side on the PR '
+                                      f'base, then {RECORD_SWEEP}\n')
+        self.assertFailsExactly(f, 'sweep', f'no sweep receipt on {f.head()[:12]}; this repo tracks checkpoints.json '
+                                            f'(port/checkpoints.json), so run {RECORD_SWEEP} after the last commit')
+
+    def test_sweep_skip_refused_when_gh_fails_for_another_reason(self) -> None:
+        # Only gh saying there is no PR lets --base stand in; an auth or network failure, or output that is not
+        # JSON, could hide a PR with another base.
+        f = self.world()
+        f.contract_on_main({'stages': [], 'sweep_paths': ['lib/']})
+        for name, gh in (('auth', 'sh -c \'echo "HTTP 401: Bad credentials (https://api.github.com/graphql)" >&2; exit 1\' gh'),
+                         ('network', 'sh -c \'echo "error connecting to api.github.com" >&2; exit 1\' gh'),
+                         ('no gh', str(f.root / 'no-such-gh')),
+                         ('not JSON', 'sh -c \'echo "<html>"\' gh')):
+            with self.subTest(name):
+                env = f.env()
+                env['TSTACK_GH'] = gh
+                proc = f.gate('record', 'sweep', '--skip-reason', 'outside the contract', '--base', 'main', env=env)
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                self.assertIn('cannot read this branch\'s PR from gh', proc.stderr)
+        self.assertFails(f, 'sweep', 'no sweep receipt')
+
     # S2: the scope is judged against GitHub's current PR base commit, not a possibly stale origin/<base>.
     def stacked(self, f: Fixture) -> str:
         """Contract on main covering lib/; a base branch `stack` adds lib/x.py; the PR sits on stack and changes
@@ -759,11 +805,21 @@ class GateTests(unittest.TestCase):
 
     # An empty PR base: the sweep cannot be checked against it, even with a passing sweep.
     def test_sweep_fails_when_the_pr_base_is_empty(self) -> None:
+        # With a contract tracked, the scope check fails first on an empty base.
         f = self.world()
         f.track_checkpoints()
         self.assertEqual(f.record_sweep(f.sweep_dir()).returncode, 0)
         f.set_github(pr={'baseRefName': '', 'baseRefOid': None})
-        self.assertFails(f, 'sweep', "cannot tell this PR's base, so the sweep cannot be checked against it")
+        self.assertFailsExactly(f, 'sweep', "cannot tell this PR's base, so the sweep cannot be checked against it")
+
+    def test_passing_sweep_fails_when_the_pr_base_is_empty(self) -> None:
+        # No contract anywhere in history, so the scope check has nothing to say: the guard on the passing
+        # receipt is what fails.
+        f = self.world()
+        self.assertEqual(f.record_sweep(f.sweep_dir()).returncode, 0)
+        self.assertEqual(f.check()[1]['sweep'], ('PASS', 'audit passed'))
+        f.set_github(pr={'baseRefName': '', 'baseRefOid': None})
+        self.assertFailsExactly(f, 'sweep', "cannot tell this PR's base, so the sweep cannot be checked against it")
 
     # -- test-integrity -----------------------------------------------------------
     def test_flag_without_a_ruling(self) -> None:

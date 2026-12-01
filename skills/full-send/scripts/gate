@@ -235,7 +235,9 @@ def may_have_contracts() -> bool:
     one either, so a PR cannot need a sweep whatever its base; otherwise the base decides."""
     if tracked_checkpoints():
         return True
-    proc = run(['git', 'rev-list', '-1', 'HEAD', '--', ':(top,glob)**/checkpoints.json'])
+    # --full-history walks every merge parent: default history simplification follows only a parent the merge is
+    # TREESAME to, which can skip a side (such as the PR's merge-base) that holds a contract the merge dropped.
+    proc = run(['git', 'rev-list', '-1', '--full-history', 'HEAD', '--', ':(top,glob)**/checkpoints.json'])
     return proc.returncode != 0 or bool(proc.stdout.strip())
 
 
@@ -542,8 +544,13 @@ def skip_scope_base(given: str | None, head: str) -> str:
     try:
         pr = json.loads(gh('pr', 'view', '--json', 'baseRefName,baseRefOid').stdout)
     except (OSError, RuntimeError, ValueError) as e:
+        # Only gh saying there is no PR lets --base stand in. An auth or network failure, a missing gh or output
+        # that is not JSON could hide a PR with another base.
+        why = (str(e).strip().splitlines() or [type(e).__name__])[0]
+        if not (isinstance(e, RuntimeError) and 'no pull requests found' in str(e)):
+            die(f"cannot read this branch's PR from gh ({why}); a sweep skip is judged on the PR's base, so fix gh "
+                '(install, auth, network) and record again')
         if not given:
-            why = (str(e).strip().splitlines() or [type(e).__name__])[0]
             die(f'cannot read the PR base from gh ({why}); pass --base <target branch>, e.g. --base main')
         sha = remote_base_sha(given)
         if sha is None:

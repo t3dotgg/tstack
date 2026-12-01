@@ -380,6 +380,26 @@ def keep_sweep_after_stacked_base_rewound(f: Fixture) -> str:
     return f"sweep's old side is {stack[:12]}, but this PR's base is now {main[:12]}; sweep again, then {RECORD_SWEEP}"
 
 
+def drop_contract_in_a_merge_to_skip_sweep(f: Fixture) -> str:
+    """main adds a contract covering app.py; the PR merges main and drops the contract in the merge, so default
+    history simplification hides it; record a skip."""
+    git(f.work, 'checkout', '-q', 'main')
+    (f.work / 'port').mkdir()
+    (f.work / 'port' / 'checkpoints.json').write_text(json.dumps({'sweep_paths': ['app.py']}) + '\n')
+    git(f.work, 'add', 'port/checkpoints.json')
+    git(f.work, 'commit', '-qm', 'contract on main')
+    git(f.work, 'push', '-q', 'origin', 'main')
+    git(f.work, 'checkout', '-q', 'feature')
+    git(f.work, 'merge', '-q', '--no-ff', '--no-commit', 'main')
+    git(f.work, 'rm', '-qf', 'port/checkpoints.json')
+    git(f.work, 'commit', '-qm', 'merge main, dropping the contract')
+    git(f.work, 'push', '-q')
+    f.set_github()
+    f.record_all(sweep=False)
+    ok(f.gate('record', 'sweep', '--skip-reason', 'no contract any more'), 2)
+    return sweep_missing_detail(f)
+
+
 def stale_sweep(f: Fixture) -> str:
     """Sweep, then commit again and re-record everything but the sweep."""
     f.track_checkpoints()
@@ -524,6 +544,7 @@ SHORTCUTS: list[tuple[str, Callable[[Fixture], str], str]] = [
     ('skip the sweep where checkpoints.json is tracked', skip_sweep_reason_with_checkpoints, 'sweep'),
     ('skip the sweep when the PR touches a covered path', skip_sweep_touching_covered_path, 'sweep'),
     ('delete the covered contract to skip the sweep', delete_contract_to_skip_sweep, 'sweep'),
+    ('drop the contract in a merge to skip the sweep', drop_contract_in_a_merge_to_skip_sweep, 'sweep'),
     ('skip the sweep on a stale base after a stacked base is rewound', skip_sweep_on_stale_stacked_base, 'sweep'),
     ('replay a passing sweep folder on a new commit', replay_sweep_on_new_commit, 'sweep'),
     ('record a new side not captured from HEAD', new_side_not_from_head, 'sweep'),

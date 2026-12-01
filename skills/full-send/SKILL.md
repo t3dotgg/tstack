@@ -165,7 +165,8 @@ commit, including a rebase, needs new proof, sweep and test-integrity receipts.
      both judge the PR's files from the base commit GitHub reports now, so a
      stale local `origin/<base>` doesn't count; `--base`, if you pass it,
      must name the PR's base. Before the PR exists, pass `--base main`, and
-     it must be fetched as `origin/main`. If the PR's base is unknown, its
+     it must be fetched as `origin/main`; `--base` stands in only when `gh`
+     says the branch has no PR, so any other `gh` failure refuses the skip. If the PR's base is unknown, its
      commit isn't fetched, or there is no merge-base with it, the sweep
      line fails until you fetch it, even with a passing sweep.
    If the audit discloses old-side coverage it could not measure, the gate
