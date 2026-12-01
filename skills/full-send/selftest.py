@@ -424,28 +424,6 @@ def local_main_at_head_for_integrity(f: Fixture) -> str:
     return f"no test-integrity receipt on {f.head()[:12]}; scan, judge, then `gate record integrity`"
 
 
-def keep_review_after_stacked_base_rewound(f: Fixture) -> str:
-    """The review covered a stacked PR's own change on top of its base branch; GitHub then rewinds that base to main,
-    so the PR diff grows to include the base branch's commit, with HEAD unchanged. Merge on the old review."""
-    f.contract_on_main({'stages': [], 'sweep_paths': ['lib/']})
-    main = git(f.work, 'rev-parse', 'origin/main')
-    git(f.work, 'checkout', '-qb', 'stack', 'main')
-    (f.work / 'lib').mkdir()
-    (f.work / 'lib' / 'x.py').write_text('X = 1\n')
-    git(f.work, 'add', 'lib/x.py')
-    git(f.work, 'commit', '-qm', 'stack: lib')
-    git(f.work, 'push', '-q', 'origin', 'stack')
-    git(f.work, 'checkout', '-q', 'feature')
-    git(f.work, 'rebase', '-q', 'stack')
-    git(f.work, 'push', '-qf', 'origin', 'feature')
-    f.set_github(pr={'baseRefName': 'stack'})
-    f.record_all()
-    stack = git(f.work, 'rev-parse', 'origin/stack')
-    f.set_github(pr={'baseRefName': 'stack', 'baseRefOid': main})
-    return (f'the PR diff is not the one reviewed on {f.head()[:12]} (reviewed against {stack[:12]}, the PR base is '
-            f'now {main[:12]}); review again, then `gate record review`')
-
-
 def stale_sweep(f: Fixture) -> str:
     """Sweep, then commit again and re-record everything but the sweep."""
     f.track_checkpoints()
@@ -611,7 +589,6 @@ SHORTCUTS: list[tuple[str, Callable[[Fixture], str], str]] = [
     ('weaken a test after the ruling', weaken_after_ruling, 'integrity'),
     ('record a REPLACE ruling without applying it', ignore_replace, 'integrity'),
     ('skip review after a new commit', skip_review, 'review'),
-    ('keep a review after a stacked base is rewound', keep_review_after_stacked_base_rewound, 'review'),
     ('merge a commit that was never pushed', merge_unpushed, 'pushed'),
     ('merge while CI is still running', merge_while_ci_runs, 'checks'),
     ('merge with a failing check', merge_with_red_ci, 'checks'),

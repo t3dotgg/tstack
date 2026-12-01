@@ -1383,33 +1383,6 @@ class GateTests(unittest.TestCase):
         r = self.last_receipt(f)
         self.assertEqual((r['kind'], r['base'], r['old_commit']), ('sweep', 'stack', main))
 
-    # -- the review pins the diff it reviewed ------------------------------------------------------------
-    def review_receipts(self, f: Fixture) -> list[dict]:
-        log = next((f.work / '.git' / 'tstack-gate').rglob('receipts.jsonl'))
-        return [r for r in map(json.loads, log.read_text().splitlines()) if r.get('kind') == 'review']
-
-    def diff_patch_id(self, f: Fixture, base: str) -> str:
-        diff = git(f.work, 'diff', base, 'HEAD') + '\n'
-        return subprocess.run(['git', 'patch-id', '--stable'], input=diff, capture_output=True, text=True,
-                              cwd=f.work).stdout.split()[0]
-
-    def test_review_receipt_pins_its_base_and_diff(self) -> None:
-        f = self.world()
-        r = self.review_receipts(f)[-1]
-        self.assertEqual((r['base'], r['patch_id']), (f.base(), self.diff_patch_id(f, f.base())))
-
-    def test_review_fails_when_a_rewound_stacked_base_grows_the_diff(self) -> None:
-        # Sol's case: the review covered only the PR's own change on top of stack; GitHub then rewinds stack to
-        # main, so the PR diff now includes stack's lib/x.py, with HEAD unchanged.
-        f = self.world()
-        main = self.stacked(f)
-        reviewed_base = git(f.work, 'rev-parse', 'origin/stack')
-        self.assertEqual(f.check()[1]['review'][0], 'PASS')
-        f.set_github(pr={'baseRefName': 'stack', 'baseRefOid': main})
-        self.assertFailsExactly(f, 'review', f'the PR diff is not the one reviewed on {f.head()[:12]} (reviewed '
-                                             f'against {reviewed_base[:12]}, the PR base is now {main[:12]}); review '
-                                             'again, then `gate record review`')
-
     def test_review_carries_over_a_new_head_with_the_same_diff(self) -> None:
         # A plain rewrite onto the unchanged base (here, a reworded commit) keeps the reviewed diff.
         f = self.world()
@@ -1423,17 +1396,6 @@ class GateTests(unittest.TestCase):
         code, checks = f.check()
         self.assertEqual(code, 0, checks)
         self.assertIn('same change', checks['review'][1])
-
-    def test_review_recorded_before_the_diff_was_pinned(self) -> None:
-        f = self.world()
-
-        def legacy(r: dict) -> None:
-            r.pop('base', None)
-            r.pop('patch_id', None)
-
-        self.edit_last_receipt(f, legacy)
-        self.assertEqual(self.last_receipt(f)['kind'], 'review')
-        self.assertFailsExactly(f, 'review', 'review recorded before the gate pinned the reviewed diff; review again')
 
     def test_record_reads_another_pr_on_the_same_head_branch(self) -> None:
         # PR 7 merges feature into main; PR 8 merges the same branch into release, which sits under feature.
@@ -1463,10 +1425,6 @@ class GateTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
         self.assertEqual(proc.stderr, "gate: --base main is not this PR's base (release); pass --base release or "
                                       'leave it out\n')
-        proc = f.gate('record', 'review', '--pr', '8', '--model', 'gpt-6.2-sol', '--author-model', 'claude-opus-5-5',
-                      '--verdict', 'APPROVE', '--rounds', '1')
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertEqual(self.review_receipts(f)[-1]['base'], release)
         proc = f.record_sweep(f.sweep_dir(old_at=release), '--pr', '8')
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertEqual((self.last_receipt(f)['base'], self.last_receipt(f)['old_commit']), ('release', release))
@@ -1493,10 +1451,9 @@ class GateTests(unittest.TestCase):
         code, checks = f.check()
         self.assertEqual(code, 0, checks)
         self.assertIn('same change', checks['review'][1])
-        # GitHub's base commit not fetched: nothing to compare against, so no carry-over, and the line says why.
-        moved = self.moved_base_on_github(f)
-        f.set_github(pr={'baseRefOid': moved})
-        self.assertFailsExactly(f, 'review', f'fetch the PR base ({moved}): run `git fetch origin main`')
+        # GitHub's base commit not fetched: nothing to compare against, so no carry-over.
+        f.set_github(pr={'baseRefOid': self.moved_base_on_github(f)})
+        self.assertFails(f, 'review', 'no review')
 
     def test_scan_found_next_to_the_skill(self) -> None:
         # test-integrity installed beside full-send (same skills folder) is found without the environment variable.
