@@ -73,12 +73,17 @@ Do not edit scoped files while review runs. Wait for the notice. Do not
 poll or start a second reviewer. Timeout, error, or no reply is not
 approval. On failure, cancel, verify stop, restart with the ledger.
 
-Round 1 brief (T3 children get no history):
+Round 1 brief (T3 children get no history). Include the bracketed
+"Behavior changes" line, without brackets, when the change has a
+regression sweep (full-send's sweep step); leave it out otherwise:
 
 ```
 Review only. Do not edit, commit, push, comment on PRs, or start subagents.
 Repo: <abs path> Base: <sha> Intent: <intent> Out of scope: <scope> Checks: <results>
 See: git diff <base> [-- <paths>]; git status --short (read untracked).
+[Behavior changes: <sweep work folder>/*/groups.json. For each group marked
+intended, check the diff matches its reason. A behavior change in the diff
+that no group explains is a blocker.]
 Read surrounding code. Find bugs, broken callers, mismatch with intent.
 Skip style unless it hides a bug. Hold to the smallest change. Flag code,
 tests, or guards the intent does not need. Other paths, rare cases, small
