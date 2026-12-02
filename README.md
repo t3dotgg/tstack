@@ -12,6 +12,7 @@ not.
 | `full-send` | "full send" | Takes a change to a merged PR with nobody watching: proves it, reviews it, files it, babysits it, merges it. |
 | `full-stop` | "full stop" | Same as `full-send`, but stops when the PR is ready for you to merge. |
 | `council` | "council" | Gets review from three models from different providers, and loops until they agree. |
+| `congress` | "congress" | Runs a multi-session assembly with blind caucuses, live atomic floor debate, negative controls, and a fresh-context Supreme Court audit. |
 | `sol-loop` | "sol loop" | Reviews a change with GPT Sol in a loop until both agents agree. |
 | `sol-swarm` | "sol swarm" | Fans out multi-subsystem work across parallel high-reasoning Sol workers and closes with a read-only post-integration review. |
 | `coding-discipline` | (automatic) | Enforces sibling sweeps, root-cause fixes, lifecycle safety, strict post-edit verification, and evidence-backed handoffs. |
@@ -29,6 +30,7 @@ Some skills call others. Install the ones they need too:
 - `takeover` uses `modernize`, `file-pr`, `babysit-pr`, and `leaving-pr-comments`.
 - `file-pr`, `babysit-pr`, and `modernize` use `leaving-pr-comments`.
 - `sol-swarm` pairs well with `coding-discipline`, `systemic-audit`, and `sol-loop`.
+- `congress` works standalone and complements `council` (for deeper open-ended specs, investigations, or high-stakes audits) and `sol-swarm` (for implementing verified designs).
 
 ## Install
 
@@ -41,10 +43,11 @@ cp -R tstack/skills/* ~/.codex/skills/    # Codex
 ## Requirements
 
 - An authenticated [GitHub CLI](https://cli.github.com) (`gh`).
-- `python3` for `babysit-pr`'s `pr-wait` script.
-- `council`, `sol-loop`, and `sol-swarm` need subagents on other providers'
-  models. T3 Code does this with `delegate_task`. Otherwise you need a harness
-  that can run those models.
+- `python3` for `babysit-pr`'s `pr-wait` script and `congress`'s `floor_cli.py` script.
+- `council`, `congress`, `sol-loop`, and `sol-swarm` benefit from subagents on
+  other providers' models. T3 Code does this with `delegate_task`. Otherwise
+  you need a harness that can run those models (`congress` also falls back
+  cleanly to distinct caucuses on a single exposed model).
 
 ## Make them yours
 

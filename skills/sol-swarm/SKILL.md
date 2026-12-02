@@ -84,7 +84,9 @@ Pairs naturally with `coding-discipline`, `systemic-audit`, and `sol-loop`.
   falsifiers with a high-breadth architectural synthesizer from another exposed
   provider—always checking `orchestrator_capabilities` for each provider's live
   option schema (option names vary by provider, such as `reasoningEffort` on
-  Codex vs. thinking/effort options on other harnesses).
+  Codex vs. thinking/effort options on other harnesses). Reserve the full
+  multi-session `congress` skill for when the user explicitly asks for a
+  Congress.
 - **Multi-machine work:** Pass `target.environmentId` when targeting another
   linked environment.
 

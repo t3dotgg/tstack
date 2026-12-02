@@ -1,0 +1,10 @@
+interface:
+  display_name: Congress
+  short_description: Multi-agent debate, negative controls, and Supreme Court audit
+  default_prompt: Use $congress to convene a multi-agent Congress with distinct caucuses,
+    live floor debate, negative-control verification, and an independent Supreme Court
+    audit to stress-test and resolve this task.
+  icon_small: assets/icon.svg
+  icon_large: assets/icon.svg
+policy:
+  allow_implicit_invocation: false
