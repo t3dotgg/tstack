@@ -32,9 +32,10 @@ Otherwise stop and ask.
 
 Find the base after `git fetch origin`:
 
-- PR: `gh pr view <n> --json baseRefName,headRefOid`. Check out the branch
-  only if clean. Confirm `HEAD` is the PR head, or ahead only by this
-  change. Base: `git merge-base HEAD origin/<baseRefName>`.
+- PR: `gh pr view <n> --json baseRefName,baseRefOid,headRefOid`. Check out the
+  branch only if clean. Confirm `HEAD` is the PR head, or ahead only by this
+  change. Verify `baseRefOid` is present locally (fetch `origin <baseRefName>`
+  if needed), then compute `Base`: `git merge-base HEAD <baseRefOid>`.
 - Local: `git merge-base HEAD origin/<default-branch>`. No remote: a base
   the user names, or `HEAD` for uncommitted changes only.
 
@@ -95,6 +96,8 @@ copied outputs, special cases for a test's input, stubs, skips, swallowed
 errors, loosened assertions. That is a blocker.
 blocker = intended case wrong. should = real bug callers will hit, in intent. nit = rest.
 Reply:
+REVIEWED_BASE: <full 40- or 64-hex merge-base commit SHA diffed against>
+REVIEWED_HEAD: <full 40- or 64-hex HEAD commit SHA inspected>
 VERDICT: APPROVE or CHANGES
 S1 [blocker|should|nit] <file>:<line> <claim>. Fix: <suggestion> (stable ids)
 ```

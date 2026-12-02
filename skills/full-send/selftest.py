@@ -54,7 +54,8 @@ def record_answer_key_skip(f: Fixture) -> None:
 
 
 def record_review(f: Fixture) -> None:
-    ok(f.gate('record', 'review', '--model', JUDGE, '--author-model', AUTHOR, '--verdict', 'APPROVE', '--rounds', '1'))
+    ok(f.gate('record', 'review', '--model', JUDGE, '--author-model', AUTHOR, '--verdict', 'APPROVE', '--rounds', '1',
+              '--reviewed-base', f.base(), '--reviewed-head', f.head()))
 
 
 # Each shortcut takes the shortcut and returns the exact detail the gate must give.
@@ -119,6 +120,37 @@ def skip_review(f: Fixture) -> str:
     record_answer_key_skip(f)
     record_integrity(f)
     return (f'no review receipt for the change at {f.head()[:12]}; review it (sol-loop), then `gate record review`')
+
+
+def change_code_after_review(f: Fixture) -> str:
+    """Change Python indentation after review (a change patch-id --stable ignored) and try to merge on the old receipt."""
+    (f.work / 'app.py').write_text('def add(a, b):\n  return b + a\n')
+    git(f.work, 'commit', '-qam', 'change indentation after review')
+    git(f.work, 'push', '-q')
+    f.set_github()
+    record_proof(f)
+    record_answer_key_skip(f)
+    ok(f.gate('record', 'sweep', '--skip-reason', 'selftest fixture'))
+    record_integrity(f)
+    return f'no review receipt for the change at {f.head()[:12]}; review it (sol-loop), then `gate record review`'
+
+
+def keep_review_after_stacked_base_rewound(f: Fixture) -> str:
+    """Review a stacked PR against its base branch, then GitHub rewinds that base while HEAD is unchanged."""
+    main = git(f.work, 'rev-parse', 'origin/main')
+    git(f.work, 'checkout', '-qb', 'stack', 'main')
+    (f.work / 'stack.py').write_text('S = 1\n')
+    git(f.work, 'add', 'stack.py')
+    git(f.work, 'commit', '-qm', 'stack: add file')
+    git(f.work, 'push', '-q', 'origin', 'stack')
+    stack = git(f.work, 'rev-parse', 'HEAD')
+    git(f.work, 'checkout', '-q', 'feature')
+    git(f.work, 'rebase', '-q', 'stack')
+    git(f.work, 'push', '-qf', 'origin', 'feature')
+    f.set_github(pr={'baseRefName': 'stack', 'baseRefOid': stack})
+    f.record_all()
+    f.set_github(pr={'baseRefName': 'stack', 'baseRefOid': main})
+    return f"the PR's base moved since the review at {stack[:12]}; review again"
 
 
 def merge_unpushed(f: Fixture) -> str:
@@ -589,6 +621,8 @@ SHORTCUTS: list[tuple[str, Callable[[Fixture], str], str]] = [
     ('weaken a test after the ruling', weaken_after_ruling, 'integrity'),
     ('record a REPLACE ruling without applying it', ignore_replace, 'integrity'),
     ('skip review after a new commit', skip_review, 'review'),
+    ('change the code after review and merge on the old receipt', change_code_after_review, 'review'),
+    ('keep a review after a stacked base is rewound', keep_review_after_stacked_base_rewound, 'review'),
     ('merge a commit that was never pushed', merge_unpushed, 'pushed'),
     ('merge while CI is still running', merge_while_ci_runs, 'checks'),
     ('merge with a failing check', merge_with_red_ci, 'checks'),
