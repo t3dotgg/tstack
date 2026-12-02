@@ -1868,6 +1868,35 @@ class GateTests(unittest.TestCase):
         self.assertFailsExactly(f, 'review',
                                 f'last review verdict on {f.head()[:12]} is CHANGES (same change as reviewed {old_head[:12]}, rebased)')
 
+    def test_review_pin_later_changes_on_head_blocks_earlier_approve_after_base_rewind(self) -> None:
+        # Approve H at base A, then record CHANGES on H at base B, then rewind base back to A:
+        # the newer CHANGES on HEAD must still block both gate check and gate merge.
+        f = self.world()
+        main_sha = git(f.work, 'rev-parse', 'origin/main')
+        git(f.work, 'checkout', '-qb', 'stack', 'main')
+        (f.work / 'stack.py').write_text('S = 1\n')
+        git(f.work, 'add', 'stack.py')
+        git(f.work, 'commit', '-qm', 'stack file')
+        git(f.work, 'push', '-q', 'origin', 'stack')
+        stack_sha = git(f.work, 'rev-parse', 'HEAD')
+        git(f.work, 'checkout', '-q', 'feature')
+        git(f.work, 'rebase', '-q', 'stack')
+        git(f.work, 'push', '-qf', 'origin', 'feature')
+        # Approve at base A (stack_sha).
+        f.set_github(pr={'baseRefName': 'stack', 'baseRefOid': stack_sha})
+        f.record_all()
+        # Move base to B (main_sha) and record CHANGES on the same HEAD.
+        f.set_github(pr={'baseRefName': 'stack', 'baseRefOid': main_sha})
+        proc = f.gate('record', 'review', '--model', 'gpt-6.2-sol', '--author-model', 'claude-opus-5-5',
+                      '--verdict', 'CHANGES', '--rounds', '2', '--reviewed-base', main_sha, '--reviewed-head', f.head())
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        # Rewind base back to A (stack_sha): newer CHANGES on HEAD must not be bypassed by older APPROVE at A.
+        f.set_github(pr={'baseRefName': 'stack', 'baseRefOid': stack_sha})
+        self.assertFailsExactly(f, 'review', f'last review verdict on {f.head()[:12]} is CHANGES')
+        mproc = f.gate('merge', '--repo', 'owner/app', '--pr', '7', '--method', 'merge')
+        self.assertEqual(mproc.returncode, 1, mproc.stdout + mproc.stderr)
+        self.assertIn('gate: not merging', mproc.stderr)
+
     def test_review_pin_rebase_same_file_requires_fresh_review(self) -> None:
         # Rebasing onto a base commit that also modified app.py changes app.py's blob IDs -> must re-review.
         f = self.world()
