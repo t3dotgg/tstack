@@ -10,7 +10,7 @@ Find the highest-impact cross-cutting defects in a codebase quickly and complete
 ## Scope
 
 - Treat audit requests as strictly **read-only** unless implementation is explicitly requested. Do not modify files or run git write commands.
-- Do not load unrelated prose/style skills (`unslop`, `i-have-adhd`) during a technical audit. Completeness and exact citations outrank formatting rituals.
+- Do not load unrelated prose or formatting skills during a technical audit. Completeness and exact citations outrank formatting rituals.
 
 ## 4-Pass Audit Method
 
