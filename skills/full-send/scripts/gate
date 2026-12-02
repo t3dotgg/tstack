@@ -14,12 +14,15 @@
 from the merge-base of HEAD and the base commit GitHub reports for the PR (before a PR
 exists, the fetched origin/<branch>), never a local branch or tag named like it. --pr N
 reads that PR when the branch has more than one. `record review` requires the exact full
-commit SHAs the reviewer inspected (--reviewed-base and --reviewed-head) and pins a raw
-git diff-tree SHA-256 fingerprint of that diff (preserving content, whitespace, paths,
-modes, rename targets, and full blob IDs). `check` accepts a review only while the PR's
-current diff matches that fingerprint (carrying over a rebase onto unrelated base changes,
-never carrying an empty diff across distinct heads). Legacy review receipts without a
-pinned fingerprint fail until a fresh review is recorded. Models are named as the harness reports them (claude-opus-5-5,
+commit SHAs the reviewer inspected (--reviewed-base, the merge-base of HEAD and the PR's
+base commit, and --reviewed-head, which must equal HEAD) and pins a raw git diff-tree
+SHA-256 fingerprint of that diff (preserving content, whitespace, paths, modes, rename
+targets, and full blob IDs). `check` accepts a review only while the PR's current diff
+matches that fingerprint (carrying over a rebase onto unrelated base changes, never
+carrying an empty diff across distinct heads). Legacy review receipts without a pinned
+fingerprint fail until a fresh review and receipt are recorded.
+
+Models are named as the harness reports them (claude-opus-5-5,
 gpt-6.2-sol, gemini-4-neon, grok-4.7); families: anthropic (claude, opus, sonnet,
 haiku, fable), openai (gpt, sol, codex, o1/o3/o4), google (gemini, neon), xai (grok).
 The rulings file is the judge's reply: one line per flag, "T-xxxxxxxx KEEP|REPLACE|REVERT
@@ -905,8 +908,9 @@ def cmd_record(args: argparse.Namespace) -> int:
         reviewed_base = full_commit_sha(args.reviewed_base, '--reviewed-base')
         reviewed_head = full_commit_sha(args.reviewed_head, '--reviewed-head')
         head = git('rev-parse', 'HEAD')
+        path = receipts_path()
         if reviewed_head != head:
-            die('head moved since the review; review again')
+            die(f'head moved since the review (HEAD is {head[:12]}, --reviewed-head is {reviewed_head[:12]}); review again')
         if run(['git', 'merge-base', '--is-ancestor', reviewed_base, head]).returncode != 0:
             die(f'--reviewed-base {reviewed_base[:12]} is not an ancestor of HEAD ({head[:12]})')
         pr_number, pr = review_pr(args.pr)
@@ -915,16 +919,21 @@ def cmd_record(args: argparse.Namespace) -> int:
             if err:
                 die(err)
             if mb != reviewed_base:
-                die("the PR's base moved since the review; review again")
+                die(f"the PR's base moved since the review (expected merge-base {mb[:12]}, got {reviewed_base[:12]}); "
+                    f'use `git merge-base HEAD {str(pr.get("baseRefOid") or "")[:12]}` and review again')
         try:
-            fp = diff_fingerprint(reviewed_base, head)
+            fp = diff_fingerprint(reviewed_base, reviewed_head)
         except RuntimeError as e:
             die(str(e))
-        append_receipt('review', {
-            'model': args.model, 'author_model': args.author_model,
-            'verdict': args.verdict, 'rounds': args.rounds,
-            'reviewed_base': reviewed_base, 'diff_sha256': fp, 'pr': pr_number,
-        })
+        with receipt_lock(path):
+            require_clean('review')
+            if git('rev-parse', 'HEAD') != reviewed_head or receipts_path() != path:
+                die('HEAD or branch changed while recording review receipt; review again')
+            append_receipt_unlocked('review', {
+                'model': args.model, 'author_model': args.author_model,
+                'verdict': args.verdict, 'rounds': args.rounds,
+                'reviewed_base': reviewed_base, 'diff_sha256': fp, 'pr': pr_number,
+            }, head=reviewed_head, path=path)
         return 0
     die(f'unknown step {args.step}')
 
@@ -1213,7 +1222,9 @@ def evaluate(repo: str, number: int, *, auto: bool = False) -> list[Json]:
                 rb = str(pinned_on_head[-1].get('reviewed_base') or '')[:12]
                 add('review', False, f"the PR's base moved since the review at {rb}; review again")
             elif on_head_reviews:
-                add('review', False, 'review recorded before the gate pinned the reviewed diff; review again')
+                add('review', False,
+                    'review recorded before the gate pinned the reviewed diff; review again (sol-loop), then '
+                    '`gate record review --reviewed-base <base-sha> --reviewed-head <head-sha> ...`')
             else:
                 add('review', False, f'no review receipt for the change at {head[:12]}; review it (sol-loop), then `gate record review`')
 

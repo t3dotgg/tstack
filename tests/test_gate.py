@@ -1720,7 +1720,11 @@ class GateTests(unittest.TestCase):
         proc = f.gate('record', 'review', '--model', 'gpt-6.2-sol', '--author-model', 'claude-opus-5-5',
                       '--verdict', 'APPROVE', '--rounds', '1', '--reviewed-base', stack_sha, '--reviewed-head', f.head())
         self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
-        self.assertEqual(proc.stderr, "gate: the PR's base moved since the review; review again\n")
+        self.assertEqual(
+            proc.stderr,
+            f"gate: the PR's base moved since the review (expected merge-base {main_sha[:12]}, got {stack_sha[:12]}); "
+            f'use `git merge-base HEAD {main_sha[:12]}` and review again\n',
+        )
         # Record while base is at stack, then rewind AFTER record review: gate check and gate merge refuse.
         f.set_github(pr={'baseRefName': 'stack', 'baseRefOid': stack_sha})
         f.record_all()
@@ -1747,7 +1751,10 @@ class GateTests(unittest.TestCase):
         proc = f.gate('record', 'review', '--model', 'gpt-6.2-sol', '--author-model', 'claude-opus-5-5',
                       '--verdict', 'APPROVE', '--rounds', '1', '--reviewed-base', base_sha, '--reviewed-head', base_sha)
         self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
-        self.assertEqual(proc.stderr, 'gate: head moved since the review; review again\n')
+        self.assertEqual(
+            proc.stderr,
+            f'gate: head moved since the review (HEAD is {head_sha[:12]}, --reviewed-head is {base_sha[:12]}); review again\n',
+        )
         # Non-ancestor --reviewed-base refused.
         git(f.work, 'checkout', '-qb', 'side', 'main')
         (f.work / 'side.py').write_text('S = 1\n')
@@ -1833,7 +1840,11 @@ class GateTests(unittest.TestCase):
         line = json.dumps(legacy, sort_keys=True)
         log.write_text(line + '\n')
         log.with_suffix('.tip').write_text(hashlib.sha256(line.encode()).hexdigest() + '\n')
-        self.assertFailsExactly(f, 'review', 'review recorded before the gate pinned the reviewed diff; review again')
+        self.assertFailsExactly(
+            f, 'review',
+            'review recorded before the gate pinned the reviewed diff; review again (sol-loop), then '
+            '`gate record review --reviewed-base <base-sha> --reviewed-head <head-sha> ...`',
+        )
         # Recording a pinned APPROVE after the legacy receipt passes.
         proc = f.gate('record', 'review', '--model', 'gpt-6.2-sol', '--author-model', 'claude-opus-5-5',
                       '--verdict', 'APPROVE', '--rounds', '1', '--reviewed-base', f.base(), '--reviewed-head', f.head())
