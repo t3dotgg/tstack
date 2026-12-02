@@ -1897,6 +1897,24 @@ class GateTests(unittest.TestCase):
         self.assertEqual(mproc.returncode, 1, mproc.stdout + mproc.stderr)
         self.assertIn('gate: not merging', mproc.stderr)
 
+    def test_review_pin_restoring_earlier_head_does_not_override_later_changes(self) -> None:
+        # Approve H1, amend/reword to H2 with the same diff, record CHANGES on H2, then restore H1:
+        # the newer CHANGES on H2 for the same diff must still block H1.
+        f = self.world()
+        h1 = f.head()
+        git(f.work, 'commit', '-q', '--amend', '-m', 'reworded head')
+        git(f.work, 'push', '-qf')
+        h2 = f.head()
+        f.set_github()
+        proc = f.gate('record', 'review', '--model', 'gpt-6.2-sol', '--author-model', 'claude-opus-5-5',
+                      '--verdict', 'CHANGES', '--rounds', '2', '--reviewed-base', f.base(), '--reviewed-head', h2)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        git(f.work, 'reset', '-q', '--hard', h1)
+        git(f.work, 'push', '-qf')
+        f.set_github()
+        self.assertFailsExactly(f, 'review',
+                                f'last review verdict on {h1[:12]} is CHANGES (same change as reviewed {h2[:12]}, rebased)')
+
     def test_review_pin_rebase_same_file_requires_fresh_review(self) -> None:
         # Rebasing onto a base commit that also modified app.py changes app.py's blob IDs -> must re-review.
         f = self.world()

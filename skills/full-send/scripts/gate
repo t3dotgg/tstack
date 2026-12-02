@@ -1187,8 +1187,9 @@ def evaluate(repo: str, number: int, *, auto: bool = False) -> list[Json]:
                 add('integrity', True, f'{len(now)} flag(s), all KEEP, judged by {r["judge_model"]}')
 
     # Review: pin the exact diff (merge-base of HEAD and GitHub's base commit, to HEAD).
-    # Take the PR's latest pinned review on HEAD; if none, carry over the latest pinned review with the
-    # same non-empty diff_sha256 from an earlier head. Legacy receipts (no diff_sha256) never pass.
+    # Select the latest pinned review for this PR among receipts on HEAD and receipts matching
+    # the current non-empty diff_sha256; pass only when it is APPROVE and matches here.
+    # Legacy receipts (no diff_sha256) never pass.
     now_base, review_base_err = pr_scope_base(pr, 'the review', 'review')
     here: str | None = None
     if review_base_err:
@@ -1201,37 +1202,27 @@ def evaluate(repo: str, number: int, *, auto: bool = False) -> list[Json]:
             add('review', False, str(e))
     if here is not None:
         pr_reviews = [r for r in receipts if r.get('kind') == 'review' and for_pr(r, number)] if chain_err is None else []
-        on_head_reviews = [r for r in pr_reviews if r.get('head') == head]
-        pinned_on_head = [r for r in on_head_reviews if isinstance(r.get('diff_sha256'), str)]
-        if pinned_on_head:
-            chosen = pinned_on_head[-1]
+        relevant = [
+            r for r in pr_reviews
+            if isinstance(r.get('diff_sha256'), str)
+            and (r.get('head') == head or (here != '' and r['diff_sha256'] == here))
+        ]
+        if relevant:
+            chosen = relevant[-1]
+            carried = f' (same change as reviewed {chosen["head"][:12]}, rebased)' if chosen.get('head') != head else ''
             if chosen['verdict'] != 'APPROVE':
-                add('review', False, f'last review verdict on {head[:12]} is {chosen["verdict"]}')
+                add('review', False, f'last review verdict on {head[:12]} is {chosen["verdict"]}{carried}')
             elif chosen['diff_sha256'] != here:
                 rb = str(chosen.get('reviewed_base') or '')[:12]
                 add('review', False, f"the PR's base moved since the review at {rb}; review again")
             else:
-                add('review', True, f'approved by {chosen["model"]} in {chosen["rounds"]} round(s)')
-        elif on_head_reviews:
+                add('review', True, f'approved by {chosen["model"]} in {chosen["rounds"]} round(s){carried}')
+        elif any(r.get('head') == head for r in pr_reviews):
             add('review', False,
                 'review recorded before the gate pinned the reviewed diff; review again (sol-loop), then '
                 '`gate record review --reviewed-base <base-sha> --reviewed-head <head-sha> ...`')
         else:
-            candidates = [
-                r for r in pr_reviews
-                if isinstance(r.get('diff_sha256'), str)
-                and r['diff_sha256'] == here
-                and here != ''
-            ]
-            if candidates:
-                chosen = candidates[-1]
-                carried = f' (same change as reviewed {chosen["head"][:12]}, rebased)'
-                if chosen['verdict'] != 'APPROVE':
-                    add('review', False, f'last review verdict on {head[:12]} is {chosen["verdict"]}{carried}')
-                else:
-                    add('review', True, f'approved by {chosen["model"]} in {chosen["rounds"]} round(s){carried}')
-            else:
-                add('review', False, f'no review receipt for the change at {head[:12]}; review it (sol-loop), then `gate record review`')
+            add('review', False, f'no review receipt for the change at {head[:12]}; review it (sol-loop), then `gate record review`')
 
     if not pr:
         return checks
