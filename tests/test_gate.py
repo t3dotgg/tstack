@@ -93,7 +93,7 @@ class GateTests(unittest.TestCase):
         f.gate('record', 'integrity', '--base', 'main', '--judge-model', 'gpt-6.2-sol',
                '--author-model', 'claude-opus-5-5', '--rulings', str(f.rulings()))
         f.gate('record', 'review', '--model', 'gpt-6.2-sol', '--author-model', 'claude-opus-5-5',
-               '--verdict', 'APPROVE', '--rounds', '1')
+               '--verdict', 'APPROVE', '--rounds', '1', '--reviewed-base', f.base(), '--reviewed-head', f.head())
         self.assertFails(f, 'proof', 'no proof')
 
     def test_proof_from_an_older_commit(self) -> None:
@@ -1110,7 +1110,7 @@ class GateTests(unittest.TestCase):
         f.set_github()
         f.gate('record', 'proof', '--', sys.executable, '-c', 'pass')
         f.gate('record', 'review', '--model', 'gpt-6.2-sol', '--author-model', 'claude-opus-5-5',
-               '--verdict', 'APPROVE', '--rounds', '1')
+               '--verdict', 'APPROVE', '--rounds', '1', '--reviewed-base', f.base(), '--reviewed-head', f.head())
         self.assertFails(f, 'integrity', 'no test-integrity receipt')
 
     def test_new_flag_after_the_rulings(self) -> None:
@@ -1201,7 +1201,7 @@ class GateTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         f.gate('record', 'proof', '--', sys.executable, '-c', 'pass')
         f.gate('record', 'review', '--model', 'gpt-6.2-sol', '--author-model', 'claude-opus-5-5',
-               '--verdict', 'APPROVE', '--rounds', '1')
+               '--verdict', 'APPROVE', '--rounds', '1', '--reviewed-base', f.base(), '--reviewed-head', f.head())
         code, checks = f.check()
         self.assertEqual(checks['integrity'], ('PASS', '0 flag(s), nothing to judge'), checks)
 
@@ -1550,9 +1550,10 @@ class GateTests(unittest.TestCase):
         code, checks = f.check()
         self.assertEqual(code, 0, checks)
         self.assertIn('same change', checks['review'][1])
-        # GitHub's base commit not fetched: nothing to compare against, so no carry-over.
-        f.set_github(pr={'baseRefOid': self.moved_base_on_github(f)})
-        self.assertFails(f, 'review', 'no review')
+        # GitHub's base commit not fetched: fail closed, never carry over.
+        missing = self.moved_base_on_github(f)
+        f.set_github(pr={'baseRefOid': missing})
+        self.assertFailsExactly(f, 'review', f'fetch the PR base ({missing}): run `git fetch origin main`')
 
     def test_scan_found_next_to_the_skill(self) -> None:
         # test-integrity installed beside full-send (same skills folder) is found without the environment variable.
@@ -1573,21 +1574,21 @@ class GateTests(unittest.TestCase):
     def test_review_requested_changes(self) -> None:
         f = self.world()
         f.gate('record', 'review', '--model', 'gpt-6.2-sol', '--author-model', 'claude-opus-5-5',
-               '--verdict', 'CHANGES', '--rounds', '3')
+               '--verdict', 'CHANGES', '--rounds', '3', '--reviewed-base', f.base(), '--reviewed-head', f.head())
         self.assertFails(f, 'review', 'CHANGES')
 
     def test_review_refused_on_a_dirty_tree(self) -> None:
         f = self.world()
         (f.work / 'app.py').write_text('def add(a, b):\n    return 0\n')
         proc = f.gate('record', 'review', '--model', 'gpt-6.2-sol', '--author-model', 'claude-opus-5-5',
-                      '--verdict', 'APPROVE', '--rounds', '1')
+                      '--verdict', 'APPROVE', '--rounds', '1', '--reviewed-base', f.base(), '--reviewed-head', f.head())
         self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
         self.assertIn('uncommitted', proc.stderr)
 
     def test_review_from_the_authors_family(self) -> None:
         f = self.world()
         proc = f.gate('record', 'review', '--model', 'claude-sonnet-5-5', '--author-model', 'claude-opus-5-5',
-                      '--verdict', 'APPROVE', '--rounds', '1')
+                      '--verdict', 'APPROVE', '--rounds', '1', '--reviewed-base', f.base(), '--reviewed-head', f.head())
         self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
         self.assertIn('same model family', proc.stderr)
 
@@ -1621,6 +1622,254 @@ class GateTests(unittest.TestCase):
         f.gate('record', 'integrity', '--base', 'main', '--judge-model', 'gpt-6.2-sol',
                '--author-model', 'claude-opus-5-5', '--rulings', str(f.rulings()))
         self.assertFails(f, 'review', 'no review')
+
+    def test_review_pin_rejects_indent_whitespace_hunk_rename_and_mode(self) -> None:
+        # Indentation change after review must fail both gate check and gate merge.
+        f = self.world('-indent')
+        (f.work / 'app.py').write_text('def add(a, b):\n  return b + a\n')
+        git(f.work, 'commit', '-qam', 'reindent')
+        git(f.work, 'push', '-q')
+        f.set_github()
+        f.gate('record', 'proof', '--', sys.executable, '-m', 'unittest', '-q', 'test_app')
+        f.gate('record', 'answer-key', '--skip-reason', 'pin check')
+        f.gate('record', 'sweep', '--skip-reason', 'pin check')
+        self.assertEqual(self.record_integrity(f).returncode, 0)
+        self.assertFailsExactly(f, 'review',
+                                f'no review receipt for the change at {f.head()[:12]}; review it (sol-loop), then `gate record review`')
+        mproc = f.gate('merge', '--repo', 'owner/app', '--pr', '7', '--method', 'merge')
+        self.assertEqual(mproc.returncode, 1, mproc.stdout + mproc.stderr)
+        self.assertIn('gate: not merging', mproc.stderr)
+
+        # Significant whitespace inside a removed string ("redblue" -> "red blue") with HEAD unchanged.
+        f = self.world('-ws')
+        git(f.work, 'checkout', '-q', 'main')
+        (f.work / 'color.py').write_text('COLOR = "red blue"\n')
+        git(f.work, 'add', 'color.py')
+        git(f.work, 'commit', '-qm', 'main color')
+        git(f.work, 'push', '-q', 'origin', 'main')
+        main_sha = git(f.work, 'rev-parse', 'HEAD')
+        git(f.work, 'checkout', '-qb', 'stack', 'main')
+        (f.work / 'color.py').write_text('COLOR = "redblue"\n')
+        git(f.work, 'commit', '-qam', 'stack color')
+        git(f.work, 'push', '-q', 'origin', 'stack')
+        stack_sha = git(f.work, 'rev-parse', 'HEAD')
+        git(f.work, 'checkout', '-q', 'feature')
+        git(f.work, 'rebase', '-q', 'stack')
+        git(f.work, 'rm', '-q', 'color.py')
+        git(f.work, 'commit', '-qm', 'remove color')
+        git(f.work, 'push', '-qf', 'origin', 'feature')
+        f.set_github(pr={'baseRefName': 'stack', 'baseRefOid': stack_sha})
+        f.record_all()
+        f.set_github(pr={'baseRefName': 'stack', 'baseRefOid': main_sha})
+        self.assertFailsExactly(f, 'review', f"the PR's base moved since the review at {stack_sha[:12]}; review again")
+
+        # Hunk position change.
+        f = self.world('-hunk')
+        orig = (f.work / 'app.py').read_text()
+        (f.work / 'app.py').write_text('# note\n' + orig)
+        git(f.work, 'commit', '-qam', 'note at top')
+        git(f.work, 'push', '-q')
+        f.set_github()
+        f.record_all()
+        (f.work / 'app.py').write_text(orig + '# note\n')
+        git(f.work, 'commit', '-qam', 'note at bottom')
+        git(f.work, 'push', '-q')
+        f.set_github()
+        self.assertFailsExactly(f, 'review',
+                                f'no review receipt for the change at {f.head()[:12]}; review it (sol-loop), then `gate record review`')
+
+        # Rename target change.
+        f = self.world('-rename')
+        git(f.work, 'mv', 'app.py', 'app_a.py')
+        git(f.work, 'commit', '-qm', 'rename to a')
+        git(f.work, 'push', '-q')
+        f.set_github()
+        proc = f.gate('record', 'review', '--model', 'gpt-6.2-sol', '--author-model', 'claude-opus-5-5',
+                      '--verdict', 'APPROVE', '--rounds', '1', '--reviewed-base', f.base(), '--reviewed-head', f.head())
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        git(f.work, 'mv', 'app_a.py', 'app_b.py')
+        git(f.work, 'commit', '-qm', 'rename to b')
+        git(f.work, 'push', '-q')
+        f.set_github()
+        self.assertFailsExactly(f, 'review',
+                                f'no review receipt for the change at {f.head()[:12]}; review it (sol-loop), then `gate record review`')
+
+        # File mode change (100644 -> 100755).
+        f = self.world('-mode')
+        git(f.work, 'update-index', '--chmod=+x', 'app.py')
+        git(f.work, 'commit', '-qm', 'chmod app')
+        git(f.work, 'push', '-q')
+        f.set_github()
+        self.assertFailsExactly(f, 'review',
+                                f'no review receipt for the change at {f.head()[:12]}; review it (sol-loop), then `gate record review`')
+
+    def test_review_pin_base_rewind_before_and_after_record(self) -> None:
+        f = self.world()
+        main_sha = git(f.work, 'rev-parse', 'origin/main')
+        git(f.work, 'checkout', '-qb', 'stack', 'main')
+        (f.work / 'stack.py').write_text('S = 1\n')
+        git(f.work, 'add', 'stack.py')
+        git(f.work, 'commit', '-qm', 'stack file')
+        git(f.work, 'push', '-q', 'origin', 'stack')
+        stack_sha = git(f.work, 'rev-parse', 'HEAD')
+        git(f.work, 'checkout', '-q', 'feature')
+        git(f.work, 'rebase', '-q', 'stack')
+        git(f.work, 'push', '-qf', 'origin', 'feature')
+        # Rewind BEFORE record review: record review must refuse immediately.
+        f.set_github(pr={'baseRefName': 'stack', 'baseRefOid': main_sha})
+        proc = f.gate('record', 'review', '--model', 'gpt-6.2-sol', '--author-model', 'claude-opus-5-5',
+                      '--verdict', 'APPROVE', '--rounds', '1', '--reviewed-base', stack_sha, '--reviewed-head', f.head())
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertEqual(proc.stderr, "gate: the PR's base moved since the review; review again\n")
+        # Record while base is at stack, then rewind AFTER record review: gate check and gate merge refuse.
+        f.set_github(pr={'baseRefName': 'stack', 'baseRefOid': stack_sha})
+        f.record_all()
+        f.set_github(pr={'baseRefName': 'stack', 'baseRefOid': main_sha})
+        self.assertFailsExactly(f, 'review', f"the PR's base moved since the review at {stack_sha[:12]}; review again")
+        mproc = f.gate('merge', '--repo', 'owner/app', '--pr', '7', '--method', 'merge')
+        self.assertEqual(mproc.returncode, 1, mproc.stdout + mproc.stderr)
+        self.assertIn('gate: not merging', mproc.stderr)
+
+    def test_review_pin_validates_reviewed_base_and_head_args(self) -> None:
+        f = self.world()
+        base_sha, head_sha = f.base(), f.head()
+        # Abbreviated SHA refused.
+        proc = f.gate('record', 'review', '--model', 'gpt-6.2-sol', '--author-model', 'claude-opus-5-5',
+                      '--verdict', 'APPROVE', '--rounds', '1', '--reviewed-base', base_sha[:12], '--reviewed-head', head_sha)
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn('full commit SHA', proc.stderr)
+        # Branch name refused.
+        proc = f.gate('record', 'review', '--model', 'gpt-6.2-sol', '--author-model', 'claude-opus-5-5',
+                      '--verdict', 'APPROVE', '--rounds', '1', '--reviewed-base', 'main', '--reviewed-head', head_sha)
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn('full commit SHA', proc.stderr)
+        # Stale --reviewed-head refused.
+        proc = f.gate('record', 'review', '--model', 'gpt-6.2-sol', '--author-model', 'claude-opus-5-5',
+                      '--verdict', 'APPROVE', '--rounds', '1', '--reviewed-base', base_sha, '--reviewed-head', base_sha)
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertEqual(proc.stderr, 'gate: head moved since the review; review again\n')
+        # Non-ancestor --reviewed-base refused.
+        git(f.work, 'checkout', '-qb', 'side', 'main')
+        (f.work / 'side.py').write_text('S = 1\n')
+        git(f.work, 'add', 'side.py')
+        git(f.work, 'commit', '-qm', 'side')
+        side_sha = git(f.work, 'rev-parse', 'HEAD')
+        git(f.work, 'checkout', '-q', 'feature')
+        proc = f.gate('record', 'review', '--model', 'gpt-6.2-sol', '--author-model', 'claude-opus-5-5',
+                      '--verdict', 'APPROVE', '--rounds', '1', '--reviewed-base', side_sha, '--reviewed-head', head_sha)
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn('not an ancestor of HEAD', proc.stderr)
+
+    def test_review_pin_empty_diff_and_diff_external(self) -> None:
+        # Empty diff passes on the same head, but never carries over across distinct heads.
+        f = self.world('-empty')
+        git(f.work, 'reset', '-q', '--hard', 'main')
+        git(f.work, 'commit', '-q', '--allow-empty', '-m', 'empty 1')
+        git(f.work, 'push', '-qf')
+        f.set_github()
+        proc = f.gate('record', 'review', '--model', 'gpt-6.2-sol', '--author-model', 'claude-opus-5-5',
+                      '--verdict', 'APPROVE', '--rounds', '1', '--reviewed-base', f.base(), '--reviewed-head', f.head())
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self.last_receipt(f)['diff_sha256'], '')
+        _, checks = f.check()
+        self.assertEqual(checks['review'], ('PASS', 'approved by gpt-6.2-sol in 1 round(s)'))
+        git(f.work, 'commit', '-q', '--amend', '--allow-empty', '-m', 'empty 2')
+        git(f.work, 'push', '-qf')
+        f.set_github()
+        self.assertFailsExactly(f, 'review',
+                                f'no review receipt for the change at {f.head()[:12]}; review it (sol-loop), then `gate record review`')
+
+        # Configured diff.external suppressing output does not break fingerprinting.
+        f = self.world('-ext')
+        git(f.work, 'config', 'diff.external', '/usr/bin/true')
+        proc = f.gate('record', 'review', '--model', 'gpt-6.2-sol', '--author-model', 'claude-opus-5-5',
+                      '--verdict', 'APPROVE', '--rounds', '1', '--reviewed-base', f.base(), '--reviewed-head', f.head())
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertNotEqual(self.last_receipt(f)['diff_sha256'], '')
+        _, checks = f.check()
+        self.assertEqual(checks['review'], ('PASS', 'approved by gpt-6.2-sol in 1 round(s)'))
+        (f.work / 'app.py').write_text('def add(a, b):\n    return a + b + 1\n')
+        git(f.work, 'commit', '-qam', 'change under diff.external')
+        git(f.work, 'push', '-q')
+        f.set_github()
+        self.assertFailsExactly(f, 'review',
+                                f'no review receipt for the change at {f.head()[:12]}; review it (sol-loop), then `gate record review`')
+
+    def test_review_pin_two_prs_on_one_head(self) -> None:
+        f = self.world()
+        main_sha, rel_sha = self.two_prs(f)
+        # Clear existing receipts so we test exact PR scoping cleanly.
+        log = next((f.work / '.git' / 'tstack-gate').rglob('receipts.jsonl'))
+        log.unlink()
+        log.with_suffix('.tip').unlink()
+        # Only PR 8 recorded -> PR 8 passes, PR 7 fails.
+        proc = f.gate('record', 'review', '--model', 'gpt-6.2-sol', '--author-model', 'claude-opus-5-5',
+                      '--verdict', 'APPROVE', '--rounds', '1', '--reviewed-base', rel_sha,
+                      '--reviewed-head', f.head(), '--pr', '8')
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self.check_pr(f, 8)['review'], ('PASS', 'approved by gpt-6.2-sol in 1 round(s)'))
+        self.assertEqual(self.check_pr(f, 7)['review'][0], 'FAIL')
+        # Now record PR 7, then record PR 8 again -> both PR 7 and PR 8 pass.
+        proc = f.gate('record', 'review', '--model', 'gpt-6.2-sol', '--author-model', 'claude-opus-5-5',
+                      '--verdict', 'APPROVE', '--rounds', '2', '--reviewed-base', main_sha,
+                      '--reviewed-head', f.head())
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        proc = f.gate('record', 'review', '--model', 'gpt-6.2-sol', '--author-model', 'claude-opus-5-5',
+                      '--verdict', 'APPROVE', '--rounds', '3', '--reviewed-base', rel_sha,
+                      '--reviewed-head', f.head(), '--pr', '8')
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self.check_pr(f, 7)['review'], ('PASS', 'approved by gpt-6.2-sol in 2 round(s)'))
+        self.assertEqual(self.check_pr(f, 8)['review'], ('PASS', 'approved by gpt-6.2-sol in 3 round(s)'))
+
+    def test_review_pin_legacy_receipt_and_verdict_precedence(self) -> None:
+        # Legacy receipt (no diff_sha256) fails with the upgrade message.
+        f = self.world('-legacy')
+        log = next((f.work / '.git' / 'tstack-gate').rglob('receipts.jsonl'))
+        legacy = {
+            'at': '2026-01-01T00:00:00+00:00', 'author_model': 'claude-opus-5-5',
+            'head': f.head(), 'kind': 'review', 'model': 'gpt-6.2-sol',
+            'prev': None, 'rounds': 1, 'verdict': 'APPROVE',
+        }
+        line = json.dumps(legacy, sort_keys=True)
+        log.write_text(line + '\n')
+        log.with_suffix('.tip').write_text(hashlib.sha256(line.encode()).hexdigest() + '\n')
+        self.assertFailsExactly(f, 'review', 'review recorded before the gate pinned the reviewed diff; review again')
+        # Recording a pinned APPROVE after the legacy receipt passes.
+        proc = f.gate('record', 'review', '--model', 'gpt-6.2-sol', '--author-model', 'claude-opus-5-5',
+                      '--verdict', 'APPROVE', '--rounds', '1', '--reviewed-base', f.base(), '--reviewed-head', f.head())
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        _, checks = f.check()
+        self.assertEqual(checks['review'], ('PASS', 'approved by gpt-6.2-sol in 1 round(s)'))
+        # A later CHANGES verdict on the same diff is not bypassed by the earlier APPROVE after a rebase.
+        proc = f.gate('record', 'review', '--model', 'gpt-6.2-sol', '--author-model', 'claude-opus-5-5',
+                      '--verdict', 'CHANGES', '--rounds', '2', '--reviewed-base', f.base(), '--reviewed-head', f.head())
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        old_head = f.head()
+        git(f.work, 'checkout', '-q', 'main')
+        (f.work / 'README.md').write_text('x\n')
+        git(f.work, 'add', 'README.md')
+        git(f.work, 'commit', '-qm', 'main readme')
+        git(f.work, 'push', '-q', 'origin', 'main')
+        git(f.work, 'checkout', '-q', 'feature')
+        git(f.work, 'rebase', '-q', 'origin/main')
+        git(f.work, 'push', '-qf')
+        f.set_github()
+        self.assertFailsExactly(f, 'review',
+                                f'last review verdict on {f.head()[:12]} is CHANGES (same change as reviewed {old_head[:12]}, rebased)')
+
+    def test_review_pin_rebase_same_file_requires_fresh_review(self) -> None:
+        # Rebasing onto a base commit that also modified app.py changes app.py's blob IDs -> must re-review.
+        f = self.world()
+        git(f.work, 'checkout', '-q', 'main')
+        (f.work / 'app.py').write_text('# header\n\n\n\n\n' + (f.work / 'app.py').read_text())
+        git(f.work, 'commit', '-qam', 'main edits app header')
+        git(f.work, 'push', '-q', 'origin', 'main')
+        git(f.work, 'checkout', '-q', 'feature')
+        git(f.work, 'rebase', '-q', 'origin/main')
+        git(f.work, 'push', '-qf')
+        f.set_github()
+        self.assertFailsExactly(f, 'review',
+                                f'no review receipt for the change at {f.head()[:12]}; review it (sol-loop), then `gate record review`')
 
     # -- GitHub -------------------------------------------------------------------
     def test_pr_head_is_not_the_local_head(self) -> None:

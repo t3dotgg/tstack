@@ -247,14 +247,18 @@ class Fixture:
         return path
 
     def record_all(self, *, judge: str = 'gpt-6.2-sol', author: str = 'claude-opus-5-5', sweep: bool = True) -> None:
-        base = json.loads((self.gh_dir / 'pr.json').read_text())['baseRefName']  # the PR's base branch, e.g. main
+        pr = json.loads((self.gh_dir / 'pr.json').read_text())
+        base = pr['baseRefName']  # the PR's base branch, e.g. main
+        base_oid = pr.get('baseRefOid')
+        reviewed_base = git(self.work, 'merge-base', 'HEAD', base_oid) if base_oid else self.base()
         steps = [
             ('record', 'proof', '--', sys.executable, '-m', 'unittest', '-q', 'test_app'),
             ('record', 'answer-key', '--skip-reason', 'selftest fixture'),
             ('record', 'sweep', '--skip-reason', 'selftest fixture'),
             ('record', 'integrity', '--base', base, '--judge-model', judge, '--author-model', author,
              '--rulings', str(self.rulings())),
-            ('record', 'review', '--model', 'gpt-6.2-sol', '--author-model', author, '--verdict', 'APPROVE', '--rounds', '2'),
+            ('record', 'review', '--model', 'gpt-6.2-sol', '--author-model', author, '--verdict', 'APPROVE', '--rounds', '2',
+             '--reviewed-base', reviewed_base, '--reviewed-head', self.head()),
         ]
         if not sweep:
             steps = [s for s in steps if s[1] != 'sweep']

@@ -5,7 +5,7 @@
   gate record answer-key (--key FILE --runner CMD --files PATH... [--manifest FILE] [--redraw-cmd CMD] [--attempt N] | --skip-reason TEXT)
   gate record sweep (--dir WORK_FOLDER --new-cmd CMD | --skip-reason TEXT) [--base BRANCH] [--pr N]
   gate record integrity [--base BRANCH] [--pr N] --author-model M [--judge-model M --rulings FILE|-]
-  gate record review --model M --author-model M --verdict APPROVE|CHANGES --rounds N
+  gate record review --model M --author-model M --verdict APPROVE|CHANGES --rounds N --reviewed-base SHA --reviewed-head SHA [--pr N]
   gate drop proof --reason TEXT -- <command...>
   gate check [--pr N] [--repo owner/name] [--json] [--auto]
   gate merge [--pr N] [--repo owner/name] [--method squash|merge|rebase] [--auto]
@@ -13,7 +13,13 @@
 --base is the PR's base branch (e.g. main); with a PR it may be left out. The gate works
 from the merge-base of HEAD and the base commit GitHub reports for the PR (before a PR
 exists, the fetched origin/<branch>), never a local branch or tag named like it. --pr N
-reads that PR when the branch has more than one. Models are named as the harness reports them (claude-opus-5-5,
+reads that PR when the branch has more than one. `record review` requires the exact full
+commit SHAs the reviewer inspected (--reviewed-base and --reviewed-head) and pins a raw
+git diff-tree SHA-256 fingerprint of that diff (preserving content, whitespace, paths,
+modes, rename targets, and full blob IDs). `check` accepts a review only while the PR's
+current diff matches that fingerprint (carrying over a rebase onto unrelated base changes,
+never carrying an empty diff across distinct heads). Legacy review receipts without a
+pinned fingerprint fail until a fresh review is recorded. Models are named as the harness reports them (claude-opus-5-5,
 gpt-6.2-sol, gemini-4-neon, grok-4.7); families: anthropic (claude, opus, sonnet,
 haiku, fable), openai (gpt, sol, codex, o1/o3/o4), google (gemini, neon), xai (grok).
 The rulings file is the judge's reply: one line per flag, "T-xxxxxxxx KEEP|REPLACE|REVERT
@@ -637,14 +643,50 @@ def same_pr(a: Json, b: Json) -> bool:
     return a.get('pr') is None or for_pr(b, a['pr'])
 
 
-def patch_id(rev: str, base_ref: str) -> str | None:
-    """A fingerprint of the change rev makes on top of base_ref, unchanged by a rebase that applies cleanly."""
-    base = run(['git', 'merge-base', rev, base_ref]).stdout.strip()
-    if not base:
-        return None
-    diff = run(['git', 'diff', base, rev]).stdout
-    proc = subprocess.run(['git', 'patch-id', '--stable'], input=diff, capture_output=True, text=True)
-    return proc.stdout.split()[0] if proc.stdout.strip() else None
+FULL_SHA = re.compile(r'^[0-9a-f]{40}(?:[0-9a-f]{24})?$')
+
+
+def full_commit_sha(value: str, flag: str) -> str:
+    """Require a full lowercase hex commit SHA (40 or 64 hex) that resolves identically as a commit in this repo."""
+    if not FULL_SHA.fullmatch(value):
+        die(f'{flag} must be a full commit SHA (40 or 64 lowercase hex chars), not {value!r}')
+    proc = run(['git', 'rev-parse', '--verify', '--quiet', f'{value}^{{commit}}'])
+    if proc.returncode != 0 or proc.stdout.strip() != value:
+        die(f'{flag} must be a commit present in this repo, not {value!r}')
+    return value
+
+
+def review_pr(number: int | None) -> tuple[int | None, Json | None]:
+    """Resolve the PR for `record review`: (number, pr_dict) when a PR exists, (None, None) only on exact NO_PR.
+    Any other gh failure refuses."""
+    try:
+        pr = json.loads(gh('pr', 'view', *([str(number)] if number else []), '--json',
+                           'number,baseRefName,baseRefOid').stdout)
+    except (OSError, RuntimeError, ValueError) as e:
+        why = (str(e).strip().splitlines() or [type(e).__name__])[0]
+        if isinstance(e, RuntimeError) and NO_PR.fullmatch(str(e).strip()):
+            return None, None
+        die(f"cannot read this branch's PR from gh ({why}); fix gh (install, auth, network) and record again")
+    if not isinstance(pr, dict):
+        die('cannot read the PR from gh')
+    return pr.get('number') or number, pr
+
+
+def diff_fingerprint(base: str, rev: str = 'HEAD') -> str:
+    """SHA-256 of raw NUL-delimited `git diff-tree` output from base to rev, or '' for a genuinely empty diff.
+    Preserves content, whitespace, hunk positions, paths, rename targets, modes, submodule gitlinks, and full
+    blob IDs, independent of local presentation config. Raises RuntimeError if git fails."""
+    proc = subprocess.run(
+        ['git', 'diff-tree', '-r', '--raw', '--no-renames', '--no-abbrev',
+         '--no-ext-diff', '--no-textconv', '--ignore-submodules=none', '-z', base, rev],
+        capture_output=True,
+    )
+    if proc.returncode != 0:
+        err = proc.stderr.decode(errors='replace').strip() or f'exit {proc.returncode}'
+        raise RuntimeError(f'git diff-tree {base[:12]} {rev[:12]}: {err}')
+    if not proc.stdout:
+        return ''
+    return hashlib.sha256(proc.stdout).hexdigest()
 
 
 def require_clean(what: str) -> None:
@@ -860,8 +902,29 @@ def cmd_record(args: argparse.Namespace) -> int:
     if args.step == 'review':
         require_clean('review')
         different_families(args.model, args.author_model, 'reviewer')
-        append_receipt('review', {'model': args.model, 'author_model': args.author_model,
-                                  'verdict': args.verdict, 'rounds': args.rounds})
+        reviewed_base = full_commit_sha(args.reviewed_base, '--reviewed-base')
+        reviewed_head = full_commit_sha(args.reviewed_head, '--reviewed-head')
+        head = git('rev-parse', 'HEAD')
+        if reviewed_head != head:
+            die('head moved since the review; review again')
+        if run(['git', 'merge-base', '--is-ancestor', reviewed_base, head]).returncode != 0:
+            die(f'--reviewed-base {reviewed_base[:12]} is not an ancestor of HEAD ({head[:12]})')
+        pr_number, pr = review_pr(args.pr)
+        if pr is not None:
+            mb, err = pr_scope_base(pr, 'the review', 'review')
+            if err:
+                die(err)
+            if mb != reviewed_base:
+                die("the PR's base moved since the review; review again")
+        try:
+            fp = diff_fingerprint(reviewed_base, head)
+        except RuntimeError as e:
+            die(str(e))
+        append_receipt('review', {
+            'model': args.model, 'author_model': args.author_model,
+            'verdict': args.verdict, 'rounds': args.rounds,
+            'reviewed_base': reviewed_base, 'diff_sha256': fp, 'pr': pr_number,
+        })
         return 0
     die(f'unknown step {args.step}')
 
@@ -1114,21 +1177,45 @@ def evaluate(repo: str, number: int, *, auto: bool = False) -> list[Json]:
             else:
                 add('integrity', True, f'{len(now)} flag(s), all KEEP, judged by {r["judge_model"]}')
 
-    # A review carries over a rebase that leaves the change itself identical (same patch-id), but not a new change.
-    reviews = [r for r in on_head if r['kind'] == 'review']
-    carried = ''
-    if not reviews and chain_err is None and pr.get('baseRefName'):
-        ref = pr_base_commit(pr)  # GitHub's base commit; a local ref named like the base can point anywhere
-        here = patch_id('HEAD', ref) if ref else None
-        earlier = [r for r in receipts if r['kind'] == 'review' and here and patch_id(r['head'], ref) == here]
-        if earlier:
-            reviews, carried = earlier, f' (same change as reviewed {earlier[-1]["head"][:12]}, rebased)'
-    if not reviews:
-        add('review', False, f'no review receipt for the change at {head[:12]}; review it (sol-loop), then `gate record review`')
-    elif reviews[-1]['verdict'] != 'APPROVE':
-        add('review', False, f'last review verdict on {head[:12]} is {reviews[-1]["verdict"]}')
+    # Review: pin the exact diff (merge-base of HEAD and GitHub's base commit, to HEAD).
+    # Candidates are review receipts for this PR whose diff_sha256 equals the current diff's fingerprint,
+    # allowing cross-head carry-over only when the fingerprint is non-empty. Legacy receipts (no diff_sha256)
+    # are never candidates. The latest candidate in file order decides.
+    now_base, review_base_err = pr_scope_base(pr, 'the review', 'review')
+    here: str | None = None
+    if review_base_err:
+        add('review', False, review_base_err)
     else:
-        add('review', True, f'approved by {reviews[-1]["model"]} in {reviews[-1]["rounds"]} round(s){carried}')
+        assert now_base is not None
+        try:
+            here = diff_fingerprint(now_base, head)
+        except RuntimeError as e:
+            add('review', False, str(e))
+    if here is not None:
+        pr_reviews = [r for r in receipts if r.get('kind') == 'review' and for_pr(r, number)] if chain_err is None else []
+        candidates = [
+            r for r in pr_reviews
+            if isinstance(r.get('diff_sha256'), str)
+            and r['diff_sha256'] == here
+            and (r.get('head') == head or here != '')
+        ]
+        if candidates:
+            chosen = candidates[-1]
+            carried = f' (same change as reviewed {chosen["head"][:12]}, rebased)' if chosen.get('head') != head else ''
+            if chosen['verdict'] != 'APPROVE':
+                add('review', False, f'last review verdict on {head[:12]} is {chosen["verdict"]}{carried}')
+            else:
+                add('review', True, f'approved by {chosen["model"]} in {chosen["rounds"]} round(s){carried}')
+        else:
+            on_head_reviews = [r for r in pr_reviews if r.get('head') == head]
+            pinned_on_head = [r for r in on_head_reviews if isinstance(r.get('diff_sha256'), str)]
+            if pinned_on_head:
+                rb = str(pinned_on_head[-1].get('reviewed_base') or '')[:12]
+                add('review', False, f"the PR's base moved since the review at {rb}; review again")
+            elif on_head_reviews:
+                add('review', False, 'review recorded before the gate pinned the reviewed diff; review again')
+            else:
+                add('review', False, f'no review receipt for the change at {head[:12]}; review it (sol-loop), then `gate record review`')
 
     if not pr:
         return checks
@@ -1301,6 +1388,12 @@ def main(argv: list[str] | None = None) -> int:
     rr.add_argument('--author-model', required=True, help='the model that wrote the change')
     rr.add_argument('--verdict', required=True, choices=['APPROVE', 'CHANGES'], help='the reviewer\'s final verdict')
     rr.add_argument('--rounds', required=True, type=int, help='how many review rounds it took')
+    rr.add_argument('--reviewed-base', required=True,
+                    help='full commit SHA of the merge-base the reviewer actually diffed against')
+    rr.add_argument('--reviewed-head', required=True,
+                    help='full commit SHA of the head the reviewer actually inspected (must equal HEAD)')
+    rr.add_argument('--pr', type=int, help='the PR this review covers, when the branch has more than one '
+                                           '(default: the branch\'s PR, from gh)')
     dr = sub.add_parser('drop', help='drop a proof command recorded by mistake; the gate shows each drop and its reason')
     dsub = dr.add_subparsers(dest='step', required=True)
     dp = dsub.add_parser('proof', help='drop a recorded proof command')

@@ -95,6 +95,8 @@ copied outputs, special cases for a test's input, stubs, skips, swallowed
 errors, loosened assertions. That is a blocker.
 blocker = intended case wrong. should = real bug callers will hit, in intent. nit = rest.
 Reply:
+REVIEWED_BASE: <full 40-hex commit SHA diffed against>
+REVIEWED_HEAD: <full 40-hex HEAD commit SHA inspected>
 VERDICT: APPROVE or CHANGES
 S1 [blocker|should|nit] <file>:<line> <claim>. Fix: <suggestion> (stable ids)
 ```

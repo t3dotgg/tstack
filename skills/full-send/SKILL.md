@@ -214,8 +214,9 @@ commit, including a rebase, needs new proof, sweep and test-integrity receipts.
    reports for the PR, never a local branch or tag named like it, and refuses
    until that commit is fetched. Before the PR exists, pass `--base` and have
    it fetched as `origin/<branch>`. When the branch has more than one PR,
-   `--pr N` on `record integrity` and `record sweep` picks which PR's base
-   to use, and `gate check --pr N` then judges each PR on its own receipts.
+   `--pr N` on `record integrity`, `record sweep`, and `record review` picks
+   which PR to record for, and `gate check --pr N` then judges each PR on its
+   own receipts.
 5. **Get feedback.** Use the `sol-loop` skill to verify changes. Put the
    `test-integrity` rulings in its brief's Checks line, so Sol doesn't ask to
    remove a test the judge required. The reviewer must be from another model
@@ -224,20 +225,29 @@ commit, including a rebase, needs new proof, sweep and test-integrity receipts.
    instead of Sol. When the repo has a sweep, put each group's reason from
    `groups.json` in the brief, and the sweep receipt's `new_cmd`: the reviewer
    judges whether each change is really intended, and that the command runs
-   the head's code rather than copying a saved capture. Record the outcome:
-   `gate record review --model <reviewer> --author-model <you> --verdict APPROVE --rounds <n>`.
-   If review led to fix commits, record proof, the sweep and integrity again for the
-   final commit, review the fixes, and `gate record review` again; a REPLACE or REVERT applied now is a
-   new commit too.
+   the head's code rather than copying a saved capture. Record the outcome with
+   the exact full base and head SHAs the reviewer reported diffing:
+   `gate record review --model <reviewer> --author-model <you> --verdict APPROVE --rounds <n> --reviewed-base <base-sha> --reviewed-head <head-sha> [--pr N]`.
+   The receipt pins a raw `git diff-tree` SHA-256 fingerprint of that diff
+   (preserving content, whitespace, hunk positions, paths, rename targets, modes,
+   and full blob IDs), and `gate check` accepts the review only while the PR's
+   current diff matches it. An empty diff never carries over across distinct
+   heads. **Upgrade note:** an in-flight PR whose review receipt predates diff
+   pinning fails `gate check` until a fresh review and receipt are recorded,
+   even if its head is unchanged. If review led to fix commits, record proof,
+   the sweep and integrity again for the final commit, review the fixes, and
+   `gate record review` again; a REPLACE or REVERT applied now is a new commit
+   too.
 6. **File the PR** with the `file-pr` skill. Load it with your harness's skill
    tool and follow it as written: its layout, diagrams, and evidence rules.
    Never write the title or description from memory. If a PR already exists
    for the branch, use `file-pr` to rewrite its title and description. Rebase
    onto the latest PR base branch first (the default branch, or the parent
    branch for a stacked PR), then record proof, the sweep and integrity
-   again on the rebased commit (the review carries over a rebase that leaves
-   the change the same). Put how you proved the change in the description's
-   Validation section.
+   again on the rebased commit (the review carries over a rebase onto
+   unrelated base changes that keep the pinned diff fingerprint identical; if
+   the base modified a file the PR also touches, re-review). Put how you proved
+   the change in the description's Validation section.
 7. **Babysit the PR** with the `babysit-pr` skill. Fix real findings and CI
    failures. Get proof for each fix before you push it. When a push changes
    the behavior, the review guide, or the proof, run `file-pr` again to update
