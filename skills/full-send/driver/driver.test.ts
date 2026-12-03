@@ -1439,7 +1439,7 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
         fakeGh: retryGh,
         stopAt: "after_dispatch:issue",
       });
-      // CLI --allow-issue-retry=false must NOT enable retries; invalid value must fail cleanly.
+      // node:util strict parseArgs: --no-allow-issue-retry disables retries; =false, spaced false/true, empty string options, unknown flags, and extra positionals are all rejected with zero side effects.
       const cliEnv = {
         ...process.env,
         TSTACK_GH: retryGh,
@@ -1447,39 +1447,61 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
         FULLSEND_MCP_URL: fakeT3.mcpUrl,
         FULLSEND_MCP_TOKEN: fakeT3.token,
       };
-      const falseFlagProc = await runCliAsync(["resume", retryInit.runId, "--allow-issue-retry=false"], cliEnv);
-      expect(falseFlagProc.exitCode).toBe(1);
-      expect(falseFlagProc.stderr.trim()).toBe(
+      const negatedFlagProc = await runCliAsync(["resume", retryInit.runId, "--no-allow-issue-retry"], cliEnv);
+      expect(negatedFlagProc.exitCode).toBe(1);
+      expect(negatedFlagProc.stderr.trim()).toBe(
         `fullsend: Pending issue creation for run '${retryInit.runId}' is ambiguous (not found in BrettHamlin/tstack issue list); re-run resume to reconcile or pass --allow-issue-retry after confirming no issue exists.`,
       );
       expect(readGhCreateCalls(retryGhDb)).toBe(0);
 
-      const badBoolProc = await runCliAsync(["resume", retryInit.runId, "--allow-issue-retry=maybe"], cliEnv);
-      expect(badBoolProc.exitCode).toBe(1);
-      expect(badBoolProc.stderr.trim()).toBe(
-        "fullsend: Boolean flag --allow-issue-retry expects 'true' or 'false', got 'maybe'.",
+      const eqFalseProc = await runCliAsync(["resume", retryInit.runId, "--allow-issue-retry=false"], cliEnv);
+      expect(eqFalseProc.exitCode).toBe(1);
+      expect(eqFalseProc.stderr.trim()).toBe(
+        "fullsend: Option '--allow-issue-retry' does not take an argument",
       );
       expect(readGhCreateCalls(retryGhDb)).toBe(0);
 
-      // Space-separated `--allow-issue-retry false` / `true` must be rejected and must NOT retry or mutate the issue.
       const spacedFalseProc = await runCliAsync(["resume", retryInit.runId, "--allow-issue-retry", "false"], cliEnv);
       expect(spacedFalseProc.exitCode).toBe(1);
       expect(spacedFalseProc.stderr.trim()).toBe(
-        "fullsend: Boolean flag --allow-issue-retry does not take a separate value; use --flag=false (e.g. --allow-issue-retry=false).",
+        "fullsend: resume takes exactly one <run-id> argument; unexpected: false",
       );
       expect(readGhCreateCalls(retryGhDb)).toBe(0);
 
       const spacedTrueProc = await runCliAsync(["resume", retryInit.runId, "--allow-issue-retry", "true"], cliEnv);
       expect(spacedTrueProc.exitCode).toBe(1);
       expect(spacedTrueProc.stderr.trim()).toBe(
-        "fullsend: Boolean flag --allow-issue-retry does not take a separate value; use --flag=false (e.g. --allow-issue-retry=true).",
+        "fullsend: resume takes exactly one <run-id> argument; unexpected: true",
       );
       expect(readGhCreateCalls(retryGhDb)).toBe(0);
+
+      // Empty string option value (`--request-file=`) must be rejected before creating a run dir or filing an issue.
+      const emptyRequestFile = await runCliAsync(
+        ["start", "--request-file=", "request", "--foreground", "--run-id", "fs-empty-req-file"],
+        cliEnv,
+      );
+      expect(emptyRequestFile.exitCode).toBe(1);
+      expect(emptyRequestFile.stderr.trim()).toBe("fullsend: Option '--request-file' requires a non-empty value.");
+      expect(existsSync(join(retryStateDir, "runs", "fs-empty-req-file"))).toBe(false);
+      expect(readGhCreateCalls(retryGhDb)).toBe(0);
+
+      // Unknown flags and subcommand-mismatched flags must be rejected.
+      const unknownPreflightFlag = await runCliAsync(["preflight", "--bogus"], cliEnv);
+      expect(unknownPreflightFlag.exitCode).toBe(1);
+      expect(unknownPreflightFlag.stderr.trim()).toBe("fullsend: Unknown option '--bogus'");
+
+      const unknownStatusFlag = await runCliAsync(["status", retryInit.runId, "--unknown"], cliEnv);
+      expect(unknownStatusFlag.exitCode).toBe(1);
+      expect(unknownStatusFlag.stderr.trim()).toBe(
+        "fullsend: Unknown option '--unknown'. To specify a positional argument starting with a '-', place it at the end of the command after '--', as in '-- \"--unknown\"",
+      );
 
       // Unexpected positional arguments must be rejected across every subcommand with zero side effects.
       const extraPreflight = await runCliAsync(["preflight", "extra"], cliEnv);
       expect(extraPreflight.exitCode).toBe(1);
-      expect(extraPreflight.stderr.trim()).toBe("fullsend: preflight takes no positional arguments; unexpected: extra");
+      expect(extraPreflight.stderr.trim()).toBe(
+        "fullsend: Unexpected argument 'extra'. This command does not take positional arguments",
+      );
 
       const extraStart = await runCliAsync(["start", "req one", "extra", "--run-id", "fs-extra-start"], cliEnv);
       expect(extraStart.exitCode).toBe(1);
@@ -1508,15 +1530,17 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
       );
       expect(readGhCreateCalls(retryGhDb)).toBe(0);
 
-      const retried = await runDriver(retryInit.runId, {
-        stateDir: retryStateDir,
-        mcpUrl: fakeT3.mcpUrl,
-        token: fakeT3.token,
-        issueFiler: new GhIssueFiler({ ghBin: retryGh }),
-        allowIssueRetry: true,
-      });
-      expect(retried.status).toBe("completed");
-      expect(retried.issue?.number).toBe(41);
+      const retriedProc = await runCliAsync(
+        ["resume", retryInit.runId, "--allow-issue-retry", "--json"],
+        cliEnv,
+      );
+      expect(retriedProc.exitCode).toBe(0);
+      expect(retriedProc.stderr).toBe("");
+      const retriedStatus = JSON.parse(retriedProc.stdout) as ReturnType<typeof getRunStatus>;
+      expect(retriedStatus.status).toBe("completed");
+      expect(retriedStatus.completedStages).toEqual(["intake", "issue", "preflight", "ready"]);
+      expect(retriedStatus.issueUrl).toBe("https://github.com/BrettHamlin/tstack/issues/41");
+      expect(retriedStatus.issueNumber).toBe(41);
       expect(readGhCreateCalls(retryGhDb)).toBe(1);
     } finally {
       fakeT3.stop();
