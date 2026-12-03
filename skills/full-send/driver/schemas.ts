@@ -156,8 +156,8 @@ const REVIEWER_SCHEMA: Readonly<Record<string, unknown>> = {
   required: ["verdict", "reviewed_base", "reviewed_head", "findings"],
   properties: {
     verdict: { type: "string", enum: ["APPROVE", "CHANGES"] },
-    reviewed_base: { type: "string", pattern: "^[0-9a-f]{40}$" },
-    reviewed_head: { type: "string", pattern: "^[0-9a-f]{40}$" },
+    reviewed_base: { type: "string" },
+    reviewed_head: { type: "string" },
     findings: {
       type: "array",
       items: {
@@ -168,9 +168,9 @@ const REVIEWER_SCHEMA: Readonly<Record<string, unknown>> = {
           id: { type: "string" },
           severity: { type: "string", enum: ["blocker", "should", "nit"] },
           file: { type: "string" },
-          line: { type: ["integer", "null"], minimum: 1 },
+          line: { anyOf: [{ type: "integer", minimum: 1 }, { type: "null" }] },
           summary: { type: "string" },
-          claim_challenged: { type: ["string", "null"] },
+          claim_challenged: { anyOf: [{ type: "string" }, { type: "null" }] },
         },
       },
     },

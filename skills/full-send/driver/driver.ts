@@ -19,6 +19,7 @@ import {
   type JournalEntry,
   type JournalEventType,
   type JournalStage,
+  type PipelineMode,
   readWorkerMeta,
   repairJournalTail,
   replayJournal,
@@ -28,6 +29,7 @@ import {
   resolveRunPaths,
   resolveStateDir,
   type RunPaths,
+  type RunStatus,
   sha256Bytes,
   writeWorkerMeta,
 } from "./journal.ts";
@@ -42,8 +44,10 @@ import {
   type McpToolCaller,
   readServerRuntime,
   type SimpleJsonSchema,
+  ThreadStalledError,
   type TokenClaims,
   validateJsonSchema,
+  waitWithStallDetection,
 } from "./t3.ts";
 
 export type DriverCheckpoint =
@@ -60,11 +64,13 @@ export interface InitializeRunOptions {
   readonly repoRoot?: string;
   readonly repoSlug?: string;
   readonly baseSha?: string;
+  readonly baseBranch?: string;
   readonly projectId?: string;
   readonly lockPath?: string;
   readonly mcpUrl?: string;
   readonly stateDir?: string;
   readonly runId?: string;
+  readonly mode?: PipelineMode;
   readonly env?: Record<string, string | undefined>;
 }
 
@@ -73,11 +79,13 @@ export interface InitializedRun {
   readonly runPaths: RunPaths;
   readonly requestSha256: string;
   readonly baseSha: string;
+  readonly baseBranch?: string;
   readonly repoRoot: string;
   readonly repoSlug: string;
   readonly projectId?: string;
   readonly lockPath: string;
   readonly mcpUrl?: string;
+  readonly mode: PipelineMode;
 }
 
 export interface DriverOptions {
@@ -93,6 +101,8 @@ export interface DriverOptions {
   readonly allowIssueRetry?: boolean;
   readonly env?: Record<string, string | undefined>;
   readonly nowMs?: number;
+  readonly tokenWarnWindowMs?: number;
+  readonly waitTimeoutMs?: number;
   readonly fetchImpl?: typeof fetch;
   readonly onCheckpoint?: (point: DriverCheckpoint) => Promise<void> | void;
 }
@@ -100,16 +110,27 @@ export interface DriverOptions {
 export interface RunStatusReport {
   readonly runId: string;
   readonly runDir: string;
-  readonly status: "running" | "completed" | "failed";
+  readonly status: RunStatus;
+  readonly pipelineMode: PipelineMode;
   readonly stage: JournalStage;
   readonly completedStages: ReadonlyArray<JournalStage>;
   readonly requestSha256?: string;
   readonly baseSha?: string;
+  readonly headSha?: string;
+  readonly branch?: string;
+  readonly baseBranch?: string;
   readonly repoSlug?: string;
   readonly projectId?: string;
   readonly mcpUrl?: string;
   readonly issueUrl?: string;
   readonly issueNumber?: number;
+  readonly prUrl?: string;
+  readonly prNumber?: number;
+  readonly mergeSha?: string;
+  readonly stopReason?: string;
+  readonly stopQuestion?: string;
+  readonly tokenExpiresAt?: string;
+  readonly warnings: ReadonlyArray<string>;
   readonly bunPath?: string;
   readonly activeTransition?: string;
   readonly activeThreadId?: string;
@@ -138,10 +159,12 @@ export function initializeRun(opts: InitializeRunOptions): InitializedRun {
   const runId = opts.runId?.trim() || generateRunId();
   const runPaths = resolveRunPaths(stateDir, runId);
   const baseSha = opts.baseSha?.trim() || resolveBaseShaFromGit(repoRoot);
+  const baseBranch = opts.baseBranch?.trim() || undefined;
   const repoSlug = opts.repoSlug?.trim() || env.FULLSEND_REPO?.trim() || resolveRepoSlugFromGit(repoRoot);
   const projectId = opts.projectId?.trim() || env.FULLSEND_PROJECT_ID?.trim() || undefined;
   const lockPath = resolve(opts.lockPath?.trim() || env.FULLSEND_LOCK_PATH?.trim() || defaultLockPath());
   const mcpUrl = opts.mcpUrl?.trim() || env.FULLSEND_MCP_URL?.trim() || undefined;
+  const mode: PipelineMode = opts.mode ?? "skeleton";
 
   // Exclusively reserve the run directory before writing any state (refuses duplicate run IDs).
   reserveRunDir(runPaths);
@@ -155,9 +178,11 @@ export function initializeRun(opts: InitializeRunOptions): InitializedRun {
     stage: "intake",
     transitionId: `${runId}:init`,
     payload: {
+      ...(mode === "full" ? { pipelineMode: "full" } : {}),
       repoRoot,
       repoSlug,
       baseSha,
+      ...(baseBranch ? { baseBranch } : {}),
       ...(projectId ? { projectId } : {}),
       lockPath,
       ...(mcpUrl ? { mcpUrl } : {}),
@@ -173,11 +198,13 @@ export function initializeRun(opts: InitializeRunOptions): InitializedRun {
     runPaths,
     requestSha256: captured.requestSha256,
     baseSha,
+    ...(baseBranch ? { baseBranch } : {}),
     repoRoot,
     repoSlug,
     projectId,
     lockPath,
     mcpUrl,
+    mode,
   };
 }
 
@@ -196,23 +223,38 @@ export function getRunStatus(
   const progressThread =
     typeof replay.state.inFlightTransition?.progress?.threadId === "string"
       ? replay.state.inFlightTransition.progress.threadId
-      : typeof replay.state.ready?.threadId === "string"
-        ? replay.state.ready.threadId
-        : undefined;
+      : typeof replay.state.runStopped?.threadId === "string"
+        ? replay.state.runStopped.threadId
+        : typeof replay.state.build?.threadId === "string"
+          ? replay.state.build.threadId
+          : typeof replay.state.ready?.threadId === "string"
+            ? replay.state.ready.threadId
+            : undefined;
 
   return {
     runId,
     runDir: runPaths.runDir,
     status: replay.state.status,
+    pipelineMode: replay.state.pipelineMode,
     stage: replay.state.currentStage,
     completedStages: replay.state.completedStages,
     requestSha256: replay.state.requestSha256,
     baseSha: replay.state.baseSha,
+    ...(replay.state.headSha ? { headSha: replay.state.headSha } : {}),
+    ...(replay.state.branch ? { branch: replay.state.branch } : {}),
+    ...(replay.state.baseBranch ? { baseBranch: replay.state.baseBranch } : {}),
     repoSlug: replay.state.repoSlug,
     projectId: replay.state.projectId,
     mcpUrl: replay.state.mcpUrl,
     issueUrl: replay.state.issue?.url,
     issueNumber: replay.state.issue?.number,
+    ...(replay.state.pr?.url ? { prUrl: replay.state.pr.url } : {}),
+    ...(replay.state.pr?.number !== undefined ? { prNumber: replay.state.pr.number } : {}),
+    ...(replay.state.merge?.mergeCommitSha ? { mergeSha: replay.state.merge.mergeCommitSha } : {}),
+    ...(replay.state.runStopped?.stopReason ? { stopReason: replay.state.runStopped.stopReason } : {}),
+    ...(replay.state.runStopped?.question ? { stopQuestion: replay.state.runStopped.question } : {}),
+    ...(replay.state.tokenExpiresAt ? { tokenExpiresAt: replay.state.tokenExpiresAt } : {}),
+    warnings: replay.state.warnings,
     bunPath: replay.state.bunPath,
     activeTransition: replay.state.inFlightTransition?.transitionId,
     activeThreadId: progressThread,
@@ -224,7 +266,7 @@ export function getRunStatus(
   };
 }
 
-async function openMcpClient(
+export async function openMcpClient(
   opts: DriverOptions,
   stateDir: string,
   env: Record<string, string | undefined>,
@@ -264,7 +306,7 @@ async function openMcpClient(
   return { client: owned, owned, tokenClaims: claims };
 }
 
-async function resolveProjectIdForRepo(
+export async function resolveProjectIdForRepo(
   repoRoot: string,
   opts: DriverOptions,
   stateDir: string,
@@ -546,6 +588,7 @@ export async function runDriver(runId: string, opts: DriverOptions = {}): Promis
             client: runOpts.client,
             env,
             nowMs: runOpts.nowMs,
+            tokenWarnWindowMs: runOpts.tokenWarnWindowMs,
             fetchImpl: runOpts.fetchImpl,
           });
           if (!preflight.ok) {
@@ -601,6 +644,7 @@ export async function runDriver(runId: string, opts: DriverOptions = {}): Promis
                 client,
                 env,
                 nowMs: runOpts.nowMs,
+                tokenWarnWindowMs: runOpts.tokenWarnWindowMs,
                 fetchImpl: runOpts.fetchImpl,
               });
               if (!activePreflight.ok) {
@@ -610,6 +654,14 @@ export async function runDriver(runId: string, opts: DriverOptions = {}): Promis
                 throw new Error(
                   `Lock file digest changed since preflight: expected ${state.lockSha256}, observed ${activePreflight.lockSha256 ?? "none"}.`,
                 );
+              }
+              const newWarnings = activePreflight.warnings.filter((w) => !state.warnings.includes(w));
+              if (newWarnings.length > 0) {
+                append("token_warning_recorded", stage, `${transitionId}:token-warning`, {
+                  ...(activePreflight.tokenSid ? { tokenSid: activePreflight.tokenSid } : {}),
+                  ...(activePreflight.tokenExpiresAt ? { tokenExpiresAt: activePreflight.tokenExpiresAt } : {}),
+                  warnings: newWarnings,
+                });
               }
             }
             const loadedLock = activePreflight.lock!;
@@ -637,17 +689,14 @@ export async function runDriver(runId: string, opts: DriverOptions = {}): Promis
 
           await opts.onCheckpoint?.("after_progress:ready");
 
-          const waited = await client.callTool("t3_thread_wait", {
+          const waited = await waitWithStallDetection(client, {
             threadId,
-            ...(threadRunId ? { runId: threadRunId } : {}),
+            runId: threadRunId,
             untilOutput: true,
-            timeoutMs: 30_000,
+            timeoutMs: runOpts.waitTimeoutMs ?? 30_000,
+            stage: "ready",
+            timeoutMessage: `t3_thread_wait timed out for thread '${threadId}' (run=${threadRunId ?? "latest"}); run remains resumable.`,
           });
-          if (waited.timedOut === true) {
-            throw new Error(
-              `t3_thread_wait timed out for thread '${threadId}' (run=${threadRunId ?? "latest"}); run remains resumable.`,
-            );
-          }
           const schemaCheck = validateJsonSchema(waited.output, READY_HANDOFF_SCHEMA);
           if (!schemaCheck.ok) {
             throw new Error(
@@ -662,10 +711,25 @@ export async function runDriver(runId: string, opts: DriverOptions = {}): Promis
             output: waited.output,
           };
         } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
+          if (err instanceof ThreadStalledError && err.stopReason === "stalled_on_approval") {
+            append("run_stopped", stage, `${transitionId}:stalled`, {
+              stopReason: err.stopReason,
+              threadId: err.threadId,
+              ...(err.runId ? { threadRunId: err.runId } : {}),
+              pendingRequestCount: err.pendingRequestCount,
+              ...(err.threadStatus ? { threadStatus: err.threadStatus } : {}),
+              question: err.question,
+            });
+            return replayJournal(runPaths.journalPath).state;
+          }
+          const finalErr =
+            err instanceof ThreadStalledError && err.stopReason === "wait_timeout"
+              ? new Error(err.message)
+              : err;
+          const message = finalErr instanceof Error ? finalErr.message : String(finalErr);
           append("transition_failed", stage, transitionId, { error: message });
           append("run_failed", stage, transitionId, { error: message });
-          throw err;
+          throw finalErr;
         } finally {
           if (ownedClient) await ownedClient.close();
         }
@@ -678,7 +742,7 @@ export async function runDriver(runId: string, opts: DriverOptions = {}): Promis
   }
 }
 
-async function createAndVerifyIssue(
+export async function createAndVerifyIssue(
   issueFiler: IssueFiler,
   input: {
     readonly runId: string;

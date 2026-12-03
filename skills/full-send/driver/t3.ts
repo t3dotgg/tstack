@@ -554,6 +554,163 @@ export async function launchGuardedThread(
   return client.callTool("t3_thread_launch", params);
 }
 
+export type StallReason = "stalled_on_approval" | "wait_timeout";
+
+export interface ThreadStalledErrorInit {
+  readonly stopReason: StallReason;
+  readonly threadId: string;
+  readonly runId?: string;
+  readonly pendingRequestCount: number;
+  readonly threadStatus?: string;
+  readonly stage?: string;
+  readonly question: string;
+  readonly message?: string;
+}
+
+export class ThreadStalledError extends Error {
+  readonly stopReason: StallReason;
+  readonly threadId: string;
+  readonly runId?: string;
+  readonly pendingRequestCount: number;
+  readonly threadStatus?: string;
+  readonly stage?: string;
+  readonly question: string;
+
+  constructor(init: ThreadStalledErrorInit) {
+    super(init.message ?? init.question);
+    this.name = "ThreadStalledError";
+    this.stopReason = init.stopReason;
+    this.threadId = init.threadId;
+    this.runId = init.runId;
+    this.pendingRequestCount = init.pendingRequestCount;
+    this.threadStatus = init.threadStatus;
+    this.stage = init.stage;
+    this.question = init.question;
+  }
+}
+
+export interface ThreadReadInspection {
+  readonly pendingRequestCount: number;
+  readonly threadStatus?: string;
+}
+
+export async function inspectThreadStallState(
+  client: McpToolCaller,
+  threadId: string,
+): Promise<ThreadReadInspection> {
+  const read = await client.callTool("t3_thread_read", {
+    threadId,
+    view: "messages",
+    limit: 1,
+  });
+  const nestedThread =
+    typeof read.thread === "object" && read.thread !== null && !Array.isArray(read.thread)
+      ? (read.thread as Record<string, unknown>)
+      : undefined;
+  const rawCount =
+    typeof nestedThread?.pendingRequestCount === "number"
+      ? nestedThread.pendingRequestCount
+      : typeof read.pendingRequestCount === "number"
+        ? read.pendingRequestCount
+        : 0;
+  const pendingRequestCount = Number.isInteger(rawCount) && rawCount > 0 ? rawCount : 0;
+  const threadStatus =
+    typeof nestedThread?.status === "string"
+      ? nestedThread.status
+      : typeof read.status === "string"
+        ? read.status
+        : undefined;
+  return { pendingRequestCount, threadStatus };
+}
+
+export interface WaitWithStallDetectionParams {
+  readonly threadId: string;
+  readonly runId?: string;
+  readonly untilOutput?: boolean;
+  readonly timeoutMs?: number;
+  readonly pollCapMs?: number;
+  readonly stage?: string;
+  readonly timeoutMessage?: string;
+}
+
+/**
+ * Shared stall-aware wait helper (proof row 5 + Design §2).
+ * Polls `t3_thread_wait` in bounded slices; whenever a wait slice times out,
+ * inspects `t3_thread_read` for structured `pendingRequestCount > 0` or
+ * `status === "waiting"` and immediately stops with `stalled_on_approval`
+ * instead of spinning indefinitely or failing as a generic crash.
+ */
+export async function waitWithStallDetection(
+  client: McpToolCaller,
+  params: WaitWithStallDetectionParams,
+): Promise<Record<string, unknown>> {
+  const totalTimeoutMs = params.timeoutMs ?? 30_000;
+  const pollCapMs = params.pollCapMs ?? Math.min(30_000, totalTimeoutMs);
+  const untilOutput = params.untilOutput ?? true;
+  const deadline = Date.now() + totalTimeoutMs;
+
+  while (true) {
+    const remainingMs = Math.max(1, deadline - Date.now());
+    const sliceMs = Math.min(pollCapMs, remainingMs);
+    const waitStarted = Date.now();
+    const waited = await client.callTool("t3_thread_wait", {
+      threadId: params.threadId,
+      ...(params.runId ? { runId: params.runId } : {}),
+      untilOutput,
+      timeoutMs: sliceMs,
+    });
+    if (waited.timedOut !== true) {
+      return waited;
+    }
+
+    const elapsedMs = Date.now() - waitStarted;
+    let inspection: ThreadReadInspection = { pendingRequestCount: 0 };
+    try {
+      inspection = await inspectThreadStallState(client, params.threadId);
+    } catch {
+      // If t3_thread_read itself fails during stall check, fall through to timeout handling.
+    }
+
+    const stageLabel = params.stage ? ` in stage '${params.stage}'` : "";
+    if (inspection.pendingRequestCount > 0 || inspection.threadStatus === "waiting") {
+      const countText =
+        inspection.pendingRequestCount > 0
+          ? `${inspection.pendingRequestCount} pending request(s)`
+          : `thread status '${inspection.threadStatus}'`;
+      const question =
+        `Thread '${params.threadId}'${stageLabel} is stalled waiting for user/approval input (${countText}). ` +
+        `Approve or answer the pending prompt in T3 Code, then run \`fullsend resume <run-id>\`.`;
+      throw new ThreadStalledError({
+        stopReason: "stalled_on_approval",
+        threadId: params.threadId,
+        runId: params.runId,
+        pendingRequestCount: inspection.pendingRequestCount,
+        threadStatus: inspection.threadStatus,
+        stage: params.stage,
+        question,
+      });
+    }
+
+    if (Date.now() >= deadline || elapsedMs < sliceMs * 0.5) {
+      const question =
+        `Thread '${params.threadId}'${stageLabel} timed out after waiting for output (status=${inspection.threadStatus ?? "unknown"}, pendingRequestCount=${inspection.pendingRequestCount}). ` +
+        `Inspect the thread in T3 Code and run \`fullsend resume <run-id>\` when ready.`;
+      throw new ThreadStalledError({
+        stopReason: "wait_timeout",
+        threadId: params.threadId,
+        runId: params.runId,
+        pendingRequestCount: inspection.pendingRequestCount,
+        threadStatus: inspection.threadStatus,
+        stage: params.stage,
+        question,
+        message:
+          params.timeoutMessage ??
+          `t3_thread_wait timed out for thread '${params.threadId}' (run=${params.runId ?? "latest"}); run remains resumable.`,
+      });
+    }
+  }
+}
+
 export interface SimpleJsonSchema {
   readonly type: "object";
   readonly required: ReadonlyArray<string>;

@@ -39,7 +39,7 @@ import {
   validateBuilderReply,
   validateCheckerOutput,
 } from "./schemas.ts";
-import type { McpToolCaller, OrchestratorCapabilities } from "./t3.ts";
+import { type McpToolCaller, type OrchestratorCapabilities, waitWithStallDetection } from "./t3.ts";
 
 export const DEFAULT_REVIEW_MAX_ROUNDS = DEFAULT_REVIEWER_MAX_ROUNDS;
 
@@ -521,27 +521,15 @@ export async function requestBuilderReplyViaT3(params: RequestBuilderReplyViaT3P
 
   const totalTimeoutMs = params.timeoutMs ?? 600_000;
   const pollCapMs = params.waitPollTimeoutMs ?? Math.min(30_000, totalTimeoutMs);
-  const deadline = Date.now() + totalTimeoutMs;
-  let waited: Record<string, unknown>;
-
-  while (true) {
-    const remainingMs = Math.max(1, deadline - Date.now());
-    const sliceMs = Math.min(pollCapMs, remainingMs);
-    const waitStarted = Date.now();
-    waited = await params.client.callTool("t3_thread_wait", {
-      threadId: params.threadId,
-      ...(sentRunId ? { runId: sentRunId } : {}),
-      untilOutput: true,
-      timeoutMs: sliceMs,
-    });
-    if (waited.timedOut !== true) break;
-    const elapsedMs = Date.now() - waitStarted;
-    if (Date.now() >= deadline || elapsedMs < sliceMs * 0.5) {
-      throw new Error(
-        `Builder reply timed out on round ${params.round} (threadId=${params.threadId}, runId=${sentRunId ?? "latest"}).`,
-      );
-    }
-  }
+  const waited = await waitWithStallDetection(params.client, {
+    threadId: params.threadId,
+    runId: sentRunId,
+    untilOutput: true,
+    timeoutMs: totalTimeoutMs,
+    pollCapMs,
+    stage: `review:round-${params.round}:builder-reply`,
+    timeoutMessage: `Builder reply timed out on round ${params.round} (threadId=${params.threadId}, runId=${sentRunId ?? "latest"}).`,
+  });
 
   if (typeof waited.status === "string" && waited.status !== "completed") {
     if (TERMINAL_FAILED_RUN_STATUSES.has(waited.status)) {

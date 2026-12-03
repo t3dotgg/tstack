@@ -28,7 +28,9 @@ import {
   type McpToolCaller,
   type ModelSelection,
   type OrchestratorCapabilities,
+  ThreadStalledError,
   validateModelSelection,
+  waitWithStallDetection,
 } from "./t3.ts";
 
 export interface IsolatedCheckout {
@@ -513,7 +515,12 @@ function decodeToolResultAcceptance(toolResult: unknown, targetRunId: string, de
   return false;
 }
 
-function isConfirmedAcceptedSubmission(item: ActivityItem, fullText: string, targetRunId: string): boolean {
+function isConfirmedAcceptedSubmission(
+  item: ActivityItem,
+  fullText: string,
+  targetRunId: string,
+  role: CheckerRole,
+): boolean {
   if (item.status !== "completed" || item.isError === true) return false;
   if (item.type === "output_submitted") {
     if (fullText.trim().startsWith("{")) {
@@ -556,7 +563,27 @@ function isConfirmedAcceptedSubmission(item: ActivityItem, fullText: string, tar
     if (contentVerdict === "accepted") return true;
   }
 
-  return hasExplicitAcceptanceReceipt(parsed, targetRunId);
+  if (hasExplicitAcceptanceReceipt(parsed, targetRunId)) {
+    return true;
+  }
+
+  // Some T3 providers (e.g. Antigravity ACP) omit tool `output` on completed `dynamic_tool`
+  // activity items and include only `{ toolName, input: { json } }`. Accept only when `input.json`
+  // parses and strictly passes the role's output schema validator (invalid attempts count as 0;
+  // two valid attempts count as 2 and are rejected).
+  if (typeof parsed.input === "object" && parsed.input !== null && !Array.isArray(parsed.input)) {
+    const rawJson = (parsed.input as Record<string, unknown>).json;
+    if (typeof rawJson === "string" && rawJson.trim().length > 0) {
+      try {
+        validateCheckerOutput(role, JSON.parse(rawJson));
+        return true;
+      } catch {
+        return false;
+      }
+    }
+  }
+
+  return false;
 }
 
 async function verifySingleAcceptedSubmission(
@@ -602,7 +629,7 @@ async function verifySingleAcceptedSubmission(
       if (fullText === undefined) {
         fullText = await readFullActivityItemText(client, threadId, item);
       }
-      if (isConfirmedAcceptedSubmission(item, fullText, targetRunId)) {
+      if (isConfirmedAcceptedSubmission(item, fullText, targetRunId, role)) {
         acceptedCount += 1;
       }
     }
@@ -914,27 +941,22 @@ export async function runChecker<R extends CheckerRole>(
 
     const totalTimeoutMs = params.timeoutMs ?? roleConfig.timeoutMs;
     const pollCapMs = params.waitPollTimeoutMs ?? Math.min(30_000, totalTimeoutMs);
-    const deadline = Date.now() + totalTimeoutMs;
-    let waited: Record<string, unknown> | undefined;
-
-    while (true) {
-      const remainingMs = Math.max(1, deadline - Date.now());
-      const sliceMs = Math.min(pollCapMs, remainingMs);
-      const waitStarted = Date.now();
-      waited = await client.callTool("t3_thread_wait", {
+    let waited: Record<string, unknown>;
+    try {
+      waited = await waitWithStallDetection(client, {
         threadId,
-        ...(threadRunId ? { runId: threadRunId } : {}),
+        runId: threadRunId,
         untilOutput: true,
-        timeoutMs: sliceMs,
+        timeoutMs: totalTimeoutMs,
+        pollCapMs,
+        stage: `checker:${role}`,
+        timeoutMessage: `Checker '${role}' timed out waiting for output (threadId=${threadId}, clientRequestId=${clientRequestId}); temporary project retained for resume.`,
       });
-      if (waited.timedOut !== true) break;
-      const elapsedMs = Date.now() - waitStarted;
-      if (Date.now() >= deadline || elapsedMs < sliceMs * 0.5) {
+    } catch (err) {
+      if (err instanceof ThreadStalledError) {
         retainForResume = true;
-        throw new Error(
-          `Checker '${role}' timed out waiting for output (threadId=${threadId}, clientRequestId=${clientRequestId}); temporary project retained for resume.`,
-        );
       }
+      throw err;
     }
 
     if (typeof waited.status === "string" && waited.status !== "completed") {

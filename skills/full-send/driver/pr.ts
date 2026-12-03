@@ -1,0 +1,587 @@
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { formatDecisionMadeForYou } from "./arbiter.ts";
+import { type GhRunner } from "./issue.ts";
+import type { CiCheckItemRecord, ReplayedRunState } from "./journal.ts";
+import { FULL_SHA_RE } from "./schemas.ts";
+
+export const OWNER_DECISION_SCOPE_NOTE = "owner decision 2026-12-03: isolation and anti-tamper deferred" as const;
+
+export type PullRequestState = "OPEN" | "CLOSED" | "MERGED";
+export type MergeMethod = "merge" | "squash" | "rebase";
+
+export interface PullRequestInfo {
+  readonly number: number;
+  readonly url: string;
+  readonly state: PullRequestState;
+  readonly headSha: string;
+  readonly mergeCommitSha?: string;
+}
+
+export interface PrChecksSnapshot {
+  readonly headSha: string;
+  readonly state: "pending" | "green" | "failed";
+  readonly checks: ReadonlyArray<CiCheckItemRecord>;
+  readonly failingChecks: ReadonlyArray<string>;
+  readonly summary: string;
+}
+
+export interface PrClient {
+  findExistingPr(query: {
+    readonly repo: string;
+    readonly branch: string;
+    readonly baseBranch: string;
+  }): Promise<PullRequestInfo | null>;
+  createPr(input: {
+    readonly repo: string;
+    readonly branch: string;
+    readonly baseBranch: string;
+    readonly title: string;
+    readonly body: string;
+  }): Promise<PullRequestInfo>;
+  updatePr(input: {
+    readonly repo: string;
+    readonly number: number;
+    readonly title?: string;
+    readonly body: string;
+  }): Promise<PullRequestInfo>;
+  getPr(query: { readonly repo: string; readonly number: number }): Promise<PullRequestInfo>;
+  getCheckRuns(query: {
+    readonly repo: string;
+    readonly number: number;
+    readonly headSha: string;
+  }): Promise<PrChecksSnapshot>;
+}
+
+export interface MergePrInput {
+  readonly repo: string;
+  readonly prNumber: number;
+  readonly headSha: string;
+  readonly method?: MergeMethod;
+  readonly repoRoot: string;
+}
+
+export interface MergePrResult {
+  readonly merged: boolean;
+  readonly mergeCommitSha: string;
+  readonly method: MergeMethod;
+  readonly alreadyMerged: boolean;
+}
+
+export interface MergeRunner {
+  mergePr(input: MergePrInput): Promise<MergePrResult>;
+}
+
+export interface CommandResult {
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
+}
+
+export type CommandExec = (cmd: ReadonlyArray<string>, cwd: string) => Promise<CommandResult> | CommandResult;
+
+const PENDING_STATUSES = new Set(["QUEUED", "IN_PROGRESS", "PENDING", "WAITING", "REQUESTED", "EXPECTED"]);
+const PASSING_CONCLUSIONS = new Set(["SUCCESS", "NEUTRAL", "SKIPPED"]);
+const FAILING_CONCLUSIONS = new Set([
+  "FAILURE",
+  "TIMED_OUT",
+  "CANCELLED",
+  "ACTION_REQUIRED",
+  "STARTUP_FAILURE",
+  "STALE",
+  "ERROR",
+]);
+
+function defaultGhRunner(ghBin: string): GhRunner {
+  return (args, stdin) => {
+    const proc = Bun.spawnSync([ghBin, ...args], {
+      stdin: stdin ? Buffer.from(stdin) : "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    return {
+      exitCode: proc.exitCode,
+      stdout: proc.stdout.toString("utf8"),
+      stderr: proc.stderr.toString("utf8"),
+    };
+  };
+}
+
+function defaultCommandExec(cmd: ReadonlyArray<string>, cwd: string): CommandResult {
+  const proc = Bun.spawnSync([...cmd], { cwd, stdout: "pipe", stderr: "pipe" });
+  return {
+    exitCode: proc.exitCode,
+    stdout: proc.stdout.toString("utf8"),
+    stderr: proc.stderr.toString("utf8"),
+  };
+}
+
+function parsePrNumberFromUrl(url: string): number {
+  const match = url.trim().match(/\/pull\/(\d+)(?:[/?#]|$)/u);
+  if (!match) throw new Error(`Could not parse PR number from URL '${url}'.`);
+  return Number.parseInt(match[1]!, 10);
+}
+
+function parsePullRequestJson(raw: unknown): PullRequestInfo {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new Error("gh pr view/list returned non-object PR payload.");
+  }
+  const obj = raw as Record<string, unknown>;
+  if (
+    typeof obj.number !== "number" ||
+    typeof obj.url !== "string" ||
+    (obj.state !== "OPEN" && obj.state !== "CLOSED" && obj.state !== "MERGED") ||
+    typeof obj.headRefOid !== "string"
+  ) {
+    throw new Error(`gh PR payload missing required fields: ${JSON.stringify(raw).slice(0, 200)}`);
+  }
+  const mergeObj =
+    typeof obj.mergeCommit === "object" && obj.mergeCommit !== null && !Array.isArray(obj.mergeCommit)
+      ? (obj.mergeCommit as Record<string, unknown>)
+      : undefined;
+  const mergeCommitSha =
+    typeof mergeObj?.oid === "string" && FULL_SHA_RE.test(mergeObj.oid) ? mergeObj.oid : undefined;
+  return {
+    number: obj.number,
+    url: obj.url,
+    state: obj.state,
+    headSha: obj.headRefOid,
+    ...(mergeCommitSha ? { mergeCommitSha } : {}),
+  };
+}
+
+export function evaluateStatusCheckRollup(
+  rollupRaw: unknown,
+  expectedHeadSha: string,
+  observedHeadSha?: string,
+): PrChecksSnapshot {
+  if (observedHeadSha && observedHeadSha !== expectedHeadSha) {
+    return {
+      headSha: expectedHeadSha,
+      state: "pending",
+      checks: [],
+      failingChecks: [],
+      summary: `Waiting for PR head to advance from ${observedHeadSha.slice(0, 12)} to ${expectedHeadSha.slice(0, 12)}.`,
+    };
+  }
+  const entries = Array.isArray(rollupRaw) ? rollupRaw : [];
+  const checks: CiCheckItemRecord[] = [];
+  const failingChecks: string[] = [];
+  let hasPending = false;
+
+  for (const raw of entries) {
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) continue;
+    const item = raw as Record<string, unknown>;
+    const name =
+      typeof item.name === "string" && item.name.trim()
+        ? item.name.trim()
+        : typeof item.context === "string" && item.context.trim()
+          ? item.context.trim()
+          : "unnamed-check";
+    const rawStatus =
+      typeof item.status === "string"
+        ? item.status.toUpperCase()
+        : typeof item.state === "string"
+          ? item.state.toUpperCase()
+          : "PENDING";
+    const rawConclusion =
+      typeof item.conclusion === "string" && item.conclusion.trim()
+        ? item.conclusion.toUpperCase()
+        : item.conclusion === null
+          ? null
+          : undefined;
+    const url =
+      typeof item.detailsUrl === "string"
+        ? item.detailsUrl
+        : typeof item.targetUrl === "string"
+          ? item.targetUrl
+          : undefined;
+
+    checks.push({
+      name,
+      status: rawStatus,
+      ...(rawConclusion !== undefined ? { conclusion: rawConclusion } : {}),
+      ...(url ? { url } : {}),
+    });
+
+    if (PENDING_STATUSES.has(rawStatus)) {
+      hasPending = true;
+    } else if (rawStatus === "COMPLETED") {
+      if (!rawConclusion || PENDING_STATUSES.has(rawConclusion)) {
+        hasPending = true;
+      } else if (FAILING_CONCLUSIONS.has(rawConclusion)) {
+        failingChecks.push(`${name} (${rawConclusion})`);
+      } else if (!PASSING_CONCLUSIONS.has(rawConclusion)) {
+        failingChecks.push(`${name} (${rawConclusion})`);
+      }
+    } else if (FAILING_CONCLUSIONS.has(rawStatus)) {
+      failingChecks.push(`${name} (${rawStatus})`);
+    } else if (!PASSING_CONCLUSIONS.has(rawStatus)) {
+      hasPending = true;
+    }
+  }
+
+  if (checks.length === 0) {
+    return {
+      headSha: expectedHeadSha,
+      state: "green",
+      checks: [],
+      failingChecks: [],
+      summary: "No status checks reported.",
+    };
+  }
+  if (hasPending) {
+    return {
+      headSha: expectedHeadSha,
+      state: "pending",
+      checks,
+      failingChecks,
+      summary: `${checks.length} check(s), pending completion.`,
+    };
+  }
+  if (failingChecks.length > 0) {
+    return {
+      headSha: expectedHeadSha,
+      state: "failed",
+      checks,
+      failingChecks,
+      summary: `${failingChecks.length}/${checks.length} check(s) failed: ${failingChecks.join(", ")}`,
+    };
+  }
+  return {
+    headSha: expectedHeadSha,
+    state: "green",
+    checks,
+    failingChecks: [],
+    summary: `All ${checks.length} check(s) green.`,
+  };
+}
+
+export class GhPrClient implements PrClient {
+  private readonly runGh: GhRunner;
+
+  constructor(opts?: { readonly ghBin?: string; readonly runGh?: GhRunner }) {
+    const ghBin = opts?.ghBin?.trim() || process.env.TSTACK_GH?.trim() || "gh";
+    this.runGh = opts?.runGh ?? defaultGhRunner(ghBin);
+  }
+
+  async findExistingPr(query: {
+    readonly repo: string;
+    readonly branch: string;
+    readonly baseBranch: string;
+  }): Promise<PullRequestInfo | null> {
+    const res = this.runGh([
+      "pr",
+      "list",
+      "--repo",
+      query.repo,
+      "--head",
+      query.branch,
+      "--base",
+      query.baseBranch,
+      "--state",
+      "all",
+      "--json",
+      "number,url,state,headRefOid,mergeCommit",
+      "--limit",
+      "20",
+    ]);
+    if (res.exitCode !== 0) {
+      throw new Error(
+        `gh pr list failed (exit ${res.exitCode}): ${(res.stderr || res.stdout).trim()}`,
+      );
+    }
+    const items = JSON.parse(res.stdout) as unknown;
+    if (!Array.isArray(items)) {
+      throw new Error("gh pr list returned non-array JSON.");
+    }
+    const parsed = items.map(parsePullRequestJson);
+    const open = parsed.find((p) => p.state === "OPEN");
+    return open ?? parsed[0] ?? null;
+  }
+
+  async createPr(input: {
+    readonly repo: string;
+    readonly branch: string;
+    readonly baseBranch: string;
+    readonly title: string;
+    readonly body: string;
+  }): Promise<PullRequestInfo> {
+    const res = this.runGh(
+      [
+        "pr",
+        "create",
+        "--repo",
+        input.repo,
+        "--head",
+        input.branch,
+        "--base",
+        input.baseBranch,
+        "--title",
+        input.title,
+        "--body-file",
+        "-",
+      ],
+      Buffer.from(input.body, "utf8"),
+    );
+    if (res.exitCode !== 0) {
+      throw new Error(
+        `gh pr create failed (exit ${res.exitCode}): ${(res.stderr || res.stdout).trim()}`,
+      );
+    }
+    const url = res.stdout
+      .trim()
+      .split(/\r?\n/u)
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .at(-1);
+    if (!url) {
+      throw new Error("gh pr create returned empty output.");
+    }
+    const number = parsePrNumberFromUrl(url);
+    return this.getPr({ repo: input.repo, number });
+  }
+
+  async updatePr(input: {
+    readonly repo: string;
+    readonly number: number;
+    readonly title?: string;
+    readonly body: string;
+  }): Promise<PullRequestInfo> {
+    const args = ["pr", "edit", String(input.number), "--repo", input.repo, "--body-file", "-"];
+    if (input.title) {
+      args.push("--title", input.title);
+    }
+    const res = this.runGh(args, Buffer.from(input.body, "utf8"));
+    if (res.exitCode !== 0) {
+      throw new Error(
+        `gh pr edit #${input.number} failed (exit ${res.exitCode}): ${(res.stderr || res.stdout).trim()}`,
+      );
+    }
+    return this.getPr({ repo: input.repo, number: input.number });
+  }
+
+  async getPr(query: { readonly repo: string; readonly number: number }): Promise<PullRequestInfo> {
+    const res = this.runGh([
+      "pr",
+      "view",
+      String(query.number),
+      "--repo",
+      query.repo,
+      "--json",
+      "number,url,state,headRefOid,mergeCommit",
+    ]);
+    if (res.exitCode !== 0) {
+      throw new Error(
+        `gh pr view #${query.number} failed (exit ${res.exitCode}): ${(res.stderr || res.stdout).trim()}`,
+      );
+    }
+    return parsePullRequestJson(JSON.parse(res.stdout));
+  }
+
+  async getCheckRuns(query: {
+    readonly repo: string;
+    readonly number: number;
+    readonly headSha: string;
+  }): Promise<PrChecksSnapshot> {
+    const res = this.runGh([
+      "pr",
+      "view",
+      String(query.number),
+      "--repo",
+      query.repo,
+      "--json",
+      "headRefOid,statusCheckRollup",
+    ]);
+    if (res.exitCode !== 0) {
+      throw new Error(
+        `gh pr view #${query.number} checks failed (exit ${res.exitCode}): ${(res.stderr || res.stdout).trim()}`,
+      );
+    }
+    const parsed = JSON.parse(res.stdout) as { headRefOid?: unknown; statusCheckRollup?: unknown };
+    const observedHead = typeof parsed.headRefOid === "string" ? parsed.headRefOid : undefined;
+    return evaluateStatusCheckRollup(parsed.statusCheckRollup, query.headSha, observedHead);
+  }
+}
+
+export function defaultGatePath(): string {
+  return join(dirname(fileURLToPath(import.meta.url)), "..", "scripts", "gate");
+}
+
+/**
+ * Merges a PR strictly through `skills/full-send/scripts/gate merge --repo <repo> --pr <N> --method <method>`.
+ * NEVER passes `--admin`. Confirms `MERGED` and exact 40-hex `mergeCommitSha` via `PrClient.getPr`.
+ */
+export class GateMergeRunner implements MergeRunner {
+  private readonly prClient: PrClient;
+  private readonly gatePath: string;
+  private readonly pythonBin: string;
+  private readonly execCmd: CommandExec;
+
+  constructor(opts: {
+    readonly prClient: PrClient;
+    readonly gatePath?: string;
+    readonly pythonBin?: string;
+    readonly execCmd?: CommandExec;
+  }) {
+    this.prClient = opts.prClient;
+    this.gatePath = opts.gatePath?.trim() || defaultGatePath();
+    this.pythonBin = opts.pythonBin?.trim() || "python3";
+    this.execCmd = opts.execCmd ?? defaultCommandExec;
+  }
+
+  async mergePr(input: MergePrInput): Promise<MergePrResult> {
+    const method: MergeMethod = input.method ?? "merge";
+    if (method !== "merge" && method !== "squash" && method !== "rebase") {
+      throw new Error(`Unsupported merge method '${String(method)}'.`);
+    }
+
+    // Idempotent check: if PR is already merged on GitHub, adopt its exact mergeCommitSha.
+    const before = await this.prClient.getPr({ repo: input.repo, number: input.prNumber });
+    if (before.state === "MERGED") {
+      if (!before.mergeCommitSha || !FULL_SHA_RE.test(before.mergeCommitSha)) {
+        throw new Error(
+          `PR #${input.prNumber} is already MERGED, but GitHub returned no valid 40-hex mergeCommitSha.`,
+        );
+      }
+      return {
+        merged: true,
+        mergeCommitSha: before.mergeCommitSha,
+        method,
+        alreadyMerged: true,
+      };
+    }
+
+    const cmd = [
+      this.pythonBin,
+      this.gatePath,
+      "merge",
+      "--repo",
+      input.repo,
+      "--pr",
+      String(input.prNumber),
+      "--method",
+      method,
+    ];
+    const res = await this.execCmd(cmd, input.repoRoot);
+    if (res.exitCode !== 0) {
+      throw new Error(
+        `gate merge failed for PR #${input.prNumber} (exit ${res.exitCode}): ${(res.stderr || res.stdout).trim()}`,
+      );
+    }
+
+    const after = await this.prClient.getPr({ repo: input.repo, number: input.prNumber });
+    if (after.state !== "MERGED") {
+      throw new Error(
+        `gate merge exited 0 for PR #${input.prNumber}, but PR state is '${after.state}' instead of 'MERGED'.`,
+      );
+    }
+    if (!after.mergeCommitSha || !FULL_SHA_RE.test(after.mergeCommitSha)) {
+      throw new Error(
+        `PR #${input.prNumber} is MERGED, but GitHub returned no valid 40-hex mergeCommitSha.`,
+      );
+    }
+
+    return {
+      merged: true,
+      mergeCommitSha: after.mergeCommitSha,
+      method,
+      alreadyMerged: false,
+    };
+  }
+}
+
+export function formatPullRequestTitle(runId: string, requestBytes?: Uint8Array): string {
+  if (!requestBytes || requestBytes.byteLength === 0) {
+    return `[fullsend:${runId}] Automated change`;
+  }
+  const text = Buffer.from(requestBytes).toString("utf8");
+  const firstLine =
+    text
+      .split(/\r?\n/u)
+      .map((l) => l.trim())
+      .find((l) => l.length > 0) ?? "Automated change";
+  const summary = firstLine.length > 72 ? `${firstLine.slice(0, 69)}...` : firstLine;
+  return summary;
+}
+
+/**
+ * Deterministic journal-built PR description.
+ * Reconstructed strictly from `ReplayedRunState` — never from builder free-text.
+ */
+export function buildPullRequestBody(
+  state: ReplayedRunState,
+  opts?: { readonly headSha?: string; readonly baseBranch?: string },
+): string {
+  const headSha = opts?.headSha ?? state.headSha ?? state.build?.headSha ?? "unknown";
+  const baseBranch = opts?.baseBranch ?? state.baseBranch ?? "main";
+  const latestProof = state.proofs.at(-1);
+  const latestGrade = state.grades.at(-1);
+  const latestSweep = state.sweeps.at(-1);
+  const latestIntegrity = state.integrityRuns.at(-1);
+
+  const lines: string[] = [
+    "## Summary",
+    "",
+    `- **Run ID:** \`${state.runId}\``,
+    `- **Request Issue:** ${state.issue ? `${state.issue.url} (#${state.issue.number})` : "not filed"}`,
+    `- **Verbatim Request SHA-256:** \`${state.requestSha256 ?? "unknown"}\``,
+    `- **Base Commit:** \`${state.baseSha ?? "unknown"}\` (target branch: \`${baseBranch}\`)`,
+    `- **Head Commit:** \`${headSha}\``,
+    `- **Scope Note:** ${OWNER_DECISION_SCOPE_NOTE} (filed via local \`gh\` login and merged via \`skills/full-send/scripts/gate merge --method merge\`).`,
+    "",
+    "## Verification Summary (Journal-Built)",
+    "",
+    `- **Answer Key:** ${
+      state.keyStage
+        ? `${state.keyStage.decision} (${state.keyStage.keyWriterA.model}/${state.keyStage.keyWriterA.family}: ${state.keyStage.keyWriterA.status}, ${state.keyStage.keyWriterB.model}/${state.keyStage.keyWriterB.family}: ${state.keyStage.keyWriterB.status})`
+        : "not recorded"
+    }`,
+    `- **Proof:** ${
+      latestProof
+        ? `${latestProof.passed ? "PASS" : "FAIL"} (attempt ${latestProof.attempt}, commit \`${latestProof.headSha.slice(0, 12)}\`): ${latestProof.summary}`
+        : "not recorded"
+    }`,
+    `- **Grade:** ${
+      latestGrade
+        ? latestGrade.status === "skipped_no_contract"
+          ? "skipped (two independent cross-family key writers returned no_contract)"
+          : `${latestGrade.status.toUpperCase()} (backend=${latestGrade.backend ?? "local"}, key=\`${latestGrade.keySha256?.slice(0, 12) ?? "n/a"}\`, failed_rules=${latestGrade.failedRuleIds.length})`
+        : "not recorded"
+    }`,
+    `- **Sweep:** ${
+      latestSweep ? `${latestSweep.status.toUpperCase()} (${latestSweep.reason})` : "not recorded"
+    }`,
+    `- **Test Integrity:** ${
+      latestIntegrity
+        ? `${latestIntegrity.status.toUpperCase()} (flags=${latestIntegrity.flags.length}${latestIntegrity.judgeModel ? `, judge=${latestIntegrity.judgeModel}` : ""})`
+        : "not recorded"
+    }`,
+    `- **Review:** ${
+      state.reviewLoop?.approved
+        ? `APPROVED (round ${state.reviewLoop.approved.round}, head \`${state.reviewLoop.approved.headSha.slice(0, 12)}\`${state.reviewLoop.approved.clearedBySettledDismissals ? ", cleared by verified settled dismissals" : ""})`
+        : state.reviewLoop
+          ? `${state.reviewLoop.rounds.length} round(s), not approved`
+          : "not recorded"
+    }`,
+    `- **Arbiter Rulings:** ${state.arbiterRulings.length} (${state.settledDismissals.length} settled dismissal(s))`,
+  ];
+
+  if (state.warnings.length > 0) {
+    lines.push("", "## Warnings", "");
+    for (const w of state.warnings) {
+      lines.push(`- ${w}`);
+    }
+  }
+
+  lines.push("", "## Decisions made for you", "");
+  if (state.decisionsMade.length === 0) {
+    lines.push("None.");
+  } else {
+    for (const dec of state.decisionsMade) {
+      lines.push(`- ${formatDecisionMadeForYou(dec)}`);
+    }
+  }
+
+  return `${lines.join("\n")}\n`;
+}

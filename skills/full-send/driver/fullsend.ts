@@ -4,8 +4,10 @@ import { closeSync, constants, existsSync, openSync, readFileSync } from "node:f
 import { fileURLToPath } from "node:url";
 import { parseArgs, type ParseArgsConfig } from "node:util";
 import { getRunStatus, initializeRun, runDriver } from "./driver.ts";
-import { resolveRunPaths, resolveStateDir, writeWorkerMeta } from "./journal.ts";
+import { type PipelineMode, replayJournal, resolveRunPaths, resolveStateDir, writeWorkerMeta } from "./journal.ts";
+import { runPipeline } from "./pipeline.ts";
 import { runPreflight } from "./preflight.ts";
+import { buildRunReport, formatRunReportMarkdown } from "./report.ts";
 import { resolveBun } from "./t3.ts";
 
 type OptionsConfig = NonNullable<ParseArgsConfig["options"]>;
@@ -27,6 +29,8 @@ const START_OPTIONS: OptionsConfig = {
   "request-file": { type: "string" },
   detach: { type: "boolean" },
   foreground: { type: "boolean" },
+  mode: { type: "string" },
+  "base-branch": { type: "string" },
   repo: { type: "string" },
   "repo-root": { type: "string" },
   "base-sha": { type: "string" },
@@ -37,6 +41,10 @@ const START_OPTIONS: OptionsConfig = {
 };
 
 const STATUS_OPTIONS: OptionsConfig = {
+  ...COMMON_OPTIONS,
+};
+
+const REPORT_OPTIONS: OptionsConfig = {
   ...COMMON_OPTIONS,
 };
 
@@ -110,11 +118,36 @@ function strOpt(values: Record<string, string | boolean | undefined>, name: stri
 function usage(): string {
   return [
     "Usage:",
-    "  fullsend start [\"<request>\" | --request-file <path>] [--detach | --foreground] [--state-dir <dir>] [--repo <owner/repo>] [--repo-root <dir>] [--lock <path>] [--mcp-url <url>] [--project-id <id>] [--json]",
+    "  fullsend start [\"<request>\" | --request-file <path>] [--mode full|skeleton] [--base-branch <branch>] [--detach | --foreground] [--state-dir <dir>] [--repo <owner/repo>] [--repo-root <dir>] [--lock <path>] [--mcp-url <url>] [--project-id <id>] [--json]",
     "  fullsend status <run-id> [--state-dir <dir>] [--json]",
     "  fullsend resume <run-id> [--detach | --foreground] [--allow-issue-retry] [--state-dir <dir>] [--lock <path>] [--mcp-url <url>] [--project-id <id>] [--json]",
+    "  fullsend report <run-id> [--state-dir <dir>] [--json]",
     "  fullsend preflight [--lock <path>] [--state-dir <dir>] [--mcp-url <url>] [--json]",
   ].join("\n");
+}
+
+function parsePipelineMode(raw: string | undefined): PipelineMode {
+  if (raw === undefined) return "skeleton";
+  if (raw === "full" || raw === "skeleton") return raw;
+  throw new Error(`Invalid --mode '${raw}'; expected 'full' or 'skeleton'.`);
+}
+
+function executeRunForMode(
+  runId: string,
+  stateDir: string,
+  opts: {
+    readonly lockPath?: string;
+    readonly mcpUrl?: string;
+    readonly projectId?: string;
+    readonly allowIssueRetry?: boolean;
+  },
+) {
+  const runPaths = resolveRunPaths(stateDir, runId);
+  const mode = replayJournal(runPaths.journalPath).state.pipelineMode;
+  if (mode === "full") {
+    return runPipeline(runId, { stateDir, ...opts });
+  }
+  return runDriver(runId, { stateDir, ...opts });
 }
 
 function spawnDetachedWorker(
@@ -239,16 +272,19 @@ export async function runCli(argv: ReadonlyArray<string>): Promise<number> {
     }
     const detach = values.foreground === true ? false : values.detach === false ? false : true;
 
+    const mode = parsePipelineMode(strOpt(values, "mode"));
     const init = initializeRun({
       requestBytes,
       repoRoot: strOpt(values, "repo-root"),
       repoSlug: strOpt(values, "repo"),
       baseSha: strOpt(values, "base-sha"),
+      baseBranch: strOpt(values, "base-branch"),
       projectId,
       lockPath,
       mcpUrl,
       stateDir,
       runId: strOpt(values, "run-id"),
+      mode,
     });
 
     if (detach) {
@@ -260,6 +296,7 @@ export async function runCli(argv: ReadonlyArray<string>): Promise<number> {
               runId: init.runId,
               pid,
               detached: true,
+              mode,
               requestSha256: init.requestSha256,
               runDir: init.runPaths.runDir,
             },
@@ -273,13 +310,13 @@ export async function runCli(argv: ReadonlyArray<string>): Promise<number> {
       return 0;
     }
 
-    const finalState = await runDriver(init.runId, { stateDir, lockPath, mcpUrl, projectId });
+    const finalState = await executeRunForMode(init.runId, stateDir, { lockPath, mcpUrl, projectId });
     if (asJson) {
       console.log(JSON.stringify(getRunStatus(init.runId, stateDir), null, 2));
     } else {
       console.log(`${finalState.runId}: ${finalState.status} (stage=${finalState.currentStage})`);
     }
-    return finalState.status === "completed" ? 0 : 1;
+    return finalState.status === "completed" ? 0 : finalState.status === "stopped" ? 2 : 1;
   }
 
   if (sub === "status") {
@@ -303,11 +340,18 @@ export async function runCli(argv: ReadonlyArray<string>): Promise<number> {
       console.log(JSON.stringify(status, null, 2));
     } else {
       console.log(`run: ${status.runId}`);
-      console.log(`  status: ${status.status}`);
+      console.log(`  status: ${status.status} (mode: ${status.pipelineMode})`);
       console.log(`  stage: ${status.stage} (completed: ${status.completedStages.join(", ") || "none"})`);
       if (status.requestSha256) console.log(`  request_sha256: ${status.requestSha256}`);
       if (status.baseSha) console.log(`  base_sha: ${status.baseSha}`);
+      if (status.headSha) console.log(`  head_sha: ${status.headSha}`);
       if (status.issueUrl) console.log(`  issue_url: ${status.issueUrl}`);
+      if (status.prUrl) console.log(`  pr_url: ${status.prUrl}`);
+      if (status.mergeSha) console.log(`  merge_sha: ${status.mergeSha}`);
+      if (status.tokenExpiresAt) console.log(`  token_expires_at: ${status.tokenExpiresAt}`);
+      for (const w of status.warnings) console.log(`  warning: ${w}`);
+      if (status.stopReason) console.log(`  stop_reason: ${status.stopReason}`);
+      if (status.stopQuestion) console.log(`  stop_question: ${status.stopQuestion}`);
       if (status.bunPath) console.log(`  bun_path: ${status.bunPath}`);
       if (status.activeTransition) console.log(`  active_transition: ${status.activeTransition}`);
       if (status.activeThreadId) console.log(`  active_thread: ${status.activeThreadId}`);
@@ -316,6 +360,35 @@ export async function runCli(argv: ReadonlyArray<string>): Promise<number> {
       }
       if (status.truncatedTail) console.log("  journal_note: truncated trailing line detected (recoverable)");
       if (status.lastError) console.log(`  last_error: ${status.lastError}`);
+    }
+    return 0;
+  }
+
+  if (sub === "report") {
+    const { values, positionals } = parseSubcommandArgs(rest, REPORT_OPTIONS, true);
+    if (values.help === true) {
+      console.log(usage());
+      return 0;
+    }
+    if (positionals.length !== 1) {
+      throw new Error(
+        positionals.length === 0
+          ? "report requires <run-id>."
+          : `report takes exactly one <run-id> argument; unexpected: ${positionals.slice(1).join(" ")}`,
+      );
+    }
+    const asJson = values.json === true;
+    const stateDir = resolveStateDir(strOpt(values, "state-dir"), process.env);
+    const runId = positionals[0]!;
+    const runPaths = resolveRunPaths(stateDir, runId);
+    if (!existsSync(runPaths.runDir)) {
+      throw new Error(`Run '${runId}' does not exist at '${runPaths.runDir}'.`);
+    }
+    const report = buildRunReport(runId, stateDir);
+    if (asJson) {
+      console.log(JSON.stringify(report, null, 2));
+    } else {
+      process.stdout.write(formatRunReportMarkdown(report));
     }
     return 0;
   }
@@ -356,13 +429,13 @@ export async function runCli(argv: ReadonlyArray<string>): Promise<number> {
       }
       return 0;
     }
-    const finalState = await runDriver(runId, { stateDir, lockPath, mcpUrl, projectId, allowIssueRetry });
+    const finalState = await executeRunForMode(runId, stateDir, { lockPath, mcpUrl, projectId, allowIssueRetry });
     if (asJson) {
       console.log(JSON.stringify(getRunStatus(runId, stateDir), null, 2));
     } else {
       console.log(`${finalState.runId}: ${finalState.status} (stage=${finalState.currentStage})`);
     }
-    return finalState.status === "completed" ? 0 : 1;
+    return finalState.status === "completed" ? 0 : finalState.status === "stopped" ? 2 : 1;
   }
 
   if (sub === "_run") {
@@ -384,8 +457,8 @@ export async function runCli(argv: ReadonlyArray<string>): Promise<number> {
     const projectId = strOpt(values, "project-id");
     const runId = positionals[0]!;
     const allowIssueRetry = values["allow-issue-retry"] === true;
-    const finalState = await runDriver(runId, { stateDir, lockPath, mcpUrl, projectId, allowIssueRetry });
-    return finalState.status === "completed" ? 0 : 1;
+    const finalState = await executeRunForMode(runId, stateDir, { lockPath, mcpUrl, projectId, allowIssueRetry });
+    return finalState.status === "completed" ? 0 : finalState.status === "stopped" ? 2 : 1;
   }
 
   throw new Error(`Unknown subcommand '${sub}'.\n${usage()}`);

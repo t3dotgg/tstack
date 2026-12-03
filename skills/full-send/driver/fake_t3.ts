@@ -15,6 +15,12 @@ export type FakeFault =
   | { readonly kind: "rpc_error"; readonly code?: number; readonly message: string; remaining?: number }
   | { readonly kind: "tool_error"; readonly message: string; remaining?: number }
   | { readonly kind: "wait_timeout"; remaining?: number }
+  | {
+      readonly kind: "stalled_on_approval";
+      readonly pendingRequestCount?: number;
+      readonly threadStatus?: string;
+      remaining?: number;
+    }
   | { readonly kind: "invalid_output"; readonly output: unknown; readonly status?: string; remaining?: number }
   | { readonly kind: "drop_after_launch"; readonly status?: number; readonly message?: string; remaining?: number }
   | { readonly kind: "drop_after_send"; readonly status?: number; readonly message?: string; remaining?: number }
@@ -27,6 +33,7 @@ export type FakeFault =
         readonly status: "completed" | "failed";
         readonly output: unknown;
         readonly toolOutput?: unknown;
+        readonly omitToolOutput?: boolean;
         readonly runId?: string;
       }>;
       readonly extraPaddingItems?: number;
@@ -151,6 +158,7 @@ export interface FakeT3Server {
   setDefaultOutput(output: unknown): void;
   setOutputHandler(handler?: FakeOutputHandler): void;
   registerProject(project: FakeProjectRecord): void;
+  setThreadState(threadId: string, patch: { readonly pendingRequestCount?: number; readonly status?: string; readonly output?: unknown }): void;
   injectFault(toolName: string, fault: FakeFault): void;
   clearFaults(): void;
   stop(): void;
@@ -364,6 +372,13 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
                   : sub.status === "completed"
                     ? { runId: subRunId }
                     : { isError: true, error: "submission rejected" };
+              const textObj: Record<string, unknown> = {
+                toolName: "t3-code.t3_submit_output",
+                input: { json: JSON.stringify(sub.output) },
+              };
+              if (!sub.omitToolOutput) {
+                textObj.output = toolOutput;
+              }
               activityItems.push({
                 position: pos,
                 itemId: `${threadId}:submit:${pos}`,
@@ -371,18 +386,16 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
                 type: "dynamic_tool",
                 status: sub.status,
                 title: null,
-                text: JSON.stringify({
-                  toolName: "t3-code.t3_submit_output",
-                  input: { json: JSON.stringify(sub.output) },
-                  output: toolOutput,
-                }),
+                text: JSON.stringify(textObj),
               });
               const hasTopLevelError =
+                !sub.omitToolOutput &&
                 typeof toolOutput === "object" &&
                 toolOutput !== null &&
                 !Array.isArray(toolOutput) &&
                 (toolOutput as Record<string, unknown>).isError === true;
               const hasArrayError =
+                !sub.omitToolOutput &&
                 Array.isArray(toolOutput) &&
                 toolOutput.some(
                   (b) =>
@@ -505,6 +518,17 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
               threadId: thread.threadId,
               runId: thread.runId,
               status: "running",
+              timedOut: true,
+              output: null,
+            });
+          }
+          if (fault?.kind === "stalled_on_approval") {
+            thread.pendingRequestCount = fault.pendingRequestCount ?? 1;
+            thread.status = fault.threadStatus ?? "waiting";
+            return ok({
+              threadId: thread.threadId,
+              runId: thread.runId,
+              status: thread.status,
               timedOut: true,
               output: null,
             });
@@ -681,6 +705,13 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
     },
     registerProject(project) {
       projects.set(project.id, project);
+    },
+    setThreadState(threadId, patch) {
+      const rec = threads.get(threadId);
+      if (!rec) throw new Error(`Unknown fake thread '${threadId}'.`);
+      if (patch.pendingRequestCount !== undefined) rec.pendingRequestCount = patch.pendingRequestCount;
+      if (patch.status !== undefined) rec.status = patch.status;
+      if (patch.output !== undefined) rec.output = structuredClone(patch.output);
     },
     injectFault(toolName, fault) {
       const queue = faults.get(toolName) ?? [];
