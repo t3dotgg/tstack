@@ -732,7 +732,7 @@ function parsePersistedReviewContext(raw: unknown): PersistedReviewContext | und
     ctx.builderClaims = Array.isArray(o.builderClaims) ? [...(o.builderClaims as string[])] : o.builderClaims;
   }
   if (typeof o.extraInstructions === "string") ctx.extraInstructions = o.extraInstructions;
-  return Object.keys(ctx).length > 0 ? (ctx as PersistedReviewContext) : undefined;
+  return ctx as PersistedReviewContext;
 }
 
 export function replayJournal(journalPath: string): ReplayResult {

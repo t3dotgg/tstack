@@ -202,6 +202,20 @@ export type RunReviewLoopResult =
       readonly replayed: boolean;
     };
 
+export class BuilderReplyTerminalError extends Error {
+  readonly threadId: string;
+  readonly status: string;
+
+  constructor(threadId: string, status: string) {
+    super(`Builder reply thread '${threadId}' ended with terminal status '${status}'.`);
+    this.name = "BuilderReplyTerminalError";
+    this.threadId = threadId;
+    this.status = status;
+  }
+}
+
+const TERMINAL_FAILED_RUN_STATUSES = new Set(["failed", "cancelled", "interrupted", "rolled_back", "error"]);
+
 export interface RequestBuilderReplyViaT3Params {
   readonly client: McpToolCaller;
   readonly threadId: string;
@@ -513,6 +527,9 @@ export async function requestBuilderReplyViaT3(params: RequestBuilderReplyViaT3P
   }
 
   if (typeof waited.status === "string" && waited.status !== "completed") {
+    if (TERMINAL_FAILED_RUN_STATUSES.has(waited.status)) {
+      throw new BuilderReplyTerminalError(params.threadId, waited.status);
+    }
     throw new Error(
       `Builder reply thread '${params.threadId}' ended with non-completed status '${waited.status}'.`,
     );
@@ -568,7 +585,7 @@ function recordStageStop(
   };
 }
 
-function toPersistedReviewContext(ctx: ReviewRoundContext): PersistedReviewContext | undefined {
+function toPersistedReviewContext(ctx: ReviewRoundContext): PersistedReviewContext {
   const out: Record<string, unknown> = {};
   if (ctx.diffCommand !== undefined) out.diffCommand = ctx.diffCommand;
   if (ctx.proofSummary !== undefined) out.proofSummary = ctx.proofSummary;
@@ -578,7 +595,7 @@ function toPersistedReviewContext(ctx: ReviewRoundContext): PersistedReviewConte
     out.builderClaims = Array.isArray(ctx.builderClaims) ? [...ctx.builderClaims] : ctx.builderClaims;
   }
   if (ctx.extraInstructions !== undefined) out.extraInstructions = ctx.extraInstructions;
-  return Object.keys(out).length > 0 ? (out as PersistedReviewContext) : undefined;
+  return out as PersistedReviewContext;
 }
 
 export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunReviewLoopResult> {
@@ -900,18 +917,38 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
           });
           pendingAttempt = { attempt, clientRequestId };
         }
-        rawReply = await requestBuilderReplyViaT3({
-          client: params.client,
-          threadId: params.builderThreadId,
-          runId: params.runId,
-          round,
-          headSha: currentHeadSha,
-          reviewOutput,
-          attempt: pendingAttempt.attempt,
-          clientRequestId: pendingAttempt.clientRequestId,
-          timeoutMs: params.timeoutMs ?? params.lock.roles.builder.timeoutMs,
-          waitPollTimeoutMs: params.waitPollTimeoutMs,
-        });
+        try {
+          rawReply = await requestBuilderReplyViaT3({
+            client: params.client,
+            threadId: params.builderThreadId,
+            runId: params.runId,
+            round,
+            headSha: currentHeadSha,
+            reviewOutput,
+            attempt: pendingAttempt.attempt,
+            clientRequestId: pendingAttempt.clientRequestId,
+            timeoutMs: params.timeoutMs ?? params.lock.roles.builder.timeoutMs,
+            waitPollTimeoutMs: params.waitPollTimeoutMs,
+          });
+        } catch (err) {
+          if (err instanceof BuilderReplyTerminalError) {
+            appendNextJournalEntry(journalPath, {
+              runId: params.runId,
+              type: "builder_reply_rejected",
+              stage: "review",
+              transitionId: `${params.runId}:review:round-${round}:builder-reply-rej:${pendingAttempt.attempt}`,
+              payload: {
+                round,
+                headSha: currentHeadSha,
+                attempt: pendingAttempt.attempt,
+                clientRequestId: pendingAttempt.clientRequestId,
+                errors: [err.message],
+                terminalStatus: err.status,
+              },
+            });
+          }
+          throw err;
+        }
       } else {
         throw new Error(
           `Cannot request builder reply for review round ${round}: provide requestBuilderReply or builderThreadId.`,
@@ -1092,7 +1129,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
         previousHeadSha: currentHeadSha,
         newHeadSha: fixResult.headSha,
         proofPassed: true,
-        ...(persistedReviewContext ? { reviewContext: persistedReviewContext } : {}),
+        reviewContext: persistedReviewContext,
       },
     });
 

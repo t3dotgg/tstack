@@ -19,6 +19,7 @@ import {
   validateBuilderReply,
 } from "./schemas.ts";
 import {
+  BuilderReplyTerminalError,
   runKeyStage,
   runReviewLoop,
   type FixContext,
@@ -1442,6 +1443,181 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
       expect(sendCalls).toHaveLength(2);
       expect(sendCalls[0]!.args.clientRequestId).toBe(firstKey);
       expect(sendCalls[1]!.args.clientRequestId).toBe(firstKey);
+    } finally {
+      await client.close();
+      fake.stop();
+      env.cleanup();
+    }
+  });
+
+  test("S5: empty post-fix context persists {} so round 2 uses new HEAD diff command instead of stale round-1 diffCommand", async () => {
+    const { lock } = loadLockFile();
+    const env = makeTempEnv("review-s5-empty-fix-ctx");
+    const headSha2 = env.repo.commitChange("src/csv.ts", "export const parse = (s: string) => [s]; // s5 fix\n", "s5 fix");
+    const round1DiffCmd = `git diff ${env.repo.baseSha}..${env.repo.headSha1}`;
+    const expectedRound2DiffCmd = `git diff ${env.repo.baseSha}..${headSha2}`;
+    let reviewerCalls = 0;
+    const fake = startFakeT3Server({
+      requireRegisteredProject: true,
+      outputHandler: (args) => {
+        reviewerCalls += 1;
+        const prompt = String(args.message ?? "");
+        if (reviewerCalls === 1) {
+          expect(prompt).toContain(`Diff command: \`${round1DiffCmd}\``);
+          return {
+            verdict: "CHANGES",
+            reviewed_base: env.repo.baseSha,
+            reviewed_head: env.repo.headSha1,
+            findings: [makeBlocker("B1")],
+          } satisfies ReviewerOutput;
+        }
+        expect(prompt).toContain(`Diff command: \`${expectedRound2DiffCmd}\``);
+        expect(prompt).not.toContain(`Diff command: \`${round1DiffCmd}\``);
+        return {
+          verdict: "APPROVE",
+          reviewed_base: env.repo.baseSha,
+          reviewed_head: headSha2,
+          findings: [],
+        } satisfies ReviewerOutput;
+      },
+    });
+    const client = new McpClient({ mcpUrl: fake.mcpUrl, token: fake.token });
+    try {
+      await client.initialize();
+      // Interrupt right before round 2 starts (after fix_completed persists {}) to test BOTH live persistence & resume replay!
+      fake.injectFault("t3_thread_launch", { kind: "delay", ms: 1 });
+      fake.injectFault("t3_thread_launch", { kind: "tool_error", message: "stop after fix_completed" });
+
+      const params = {
+        runId: env.runPaths.runId,
+        runDir: env.runPaths.runDir,
+        repoRoot: env.repoDir,
+        baseSha: env.repo.baseSha,
+        headSha: env.repo.headSha1,
+        expectedRequestSha256: env.requestSha256,
+        lock,
+        capabilities: DEFAULT_FAKE_CAPABILITIES,
+        client,
+        diffCommand: round1DiffCmd,
+        requestBuilderReply: () => ({
+          responses: [{ finding_id: "B1", action: "fix", reason: "" }],
+        }),
+        onFix: () => ({ proofPassed: true, headSha: headSha2 }),
+      } as const;
+
+      await expect(runReviewLoop(params)).rejects.toThrow(/stop after fix_completed/u);
+
+      // Verify fix_completed persisted {} as reviewContext, then truncate the journal right after fix_completed
+      // to simulate a crash before round 2 starts so resume builds round 2 purely from fix_completed.
+      const midState = replayJournal(env.runPaths.journalPath).state;
+      expect(midState.reviewLoop?.rounds[0]?.fix?.reviewContext).toEqual({});
+      const lines = readFileSync(env.runPaths.journalPath, "utf8").trim().split("\n");
+      const fixIdx = lines.findIndex((l) => (JSON.parse(l) as { type: string }).type === "fix_completed");
+      expect(fixIdx).toBeGreaterThanOrEqual(0);
+      writeFileSync(env.runPaths.journalPath, `${lines.slice(0, fixIdx + 1).join("\n")}\n`);
+
+      const resumed = await runReviewLoop(params);
+      expect(resumed.status).toBe("approved");
+      expect(reviewerCalls).toBe(2);
+    } finally {
+      await client.close();
+      fake.stop();
+      env.cleanup();
+    }
+  });
+
+  test("S6: confirmed terminal builder failure clears pending key so retry allocates attempt-2; wait timeout keeps attempt-1", async () => {
+    const { lock } = loadLockFile();
+    const env = makeTempEnv("review-s6-terminal-builder-fail");
+    const headSha2 = env.repo.commitChange("src/csv.ts", "export const parse = (s: string) => [s]; // s6 fix\n", "s6 fix");
+    let reviewerCalls = 0;
+    const fake = startFakeT3Server({
+      requireRegisteredProject: true,
+      initialProjects: [{ id: "proj-s6", title: "builder", workspaceRoot: env.repoDir }],
+      outputHandler: (args) => {
+        if (typeof args.threadId === "string") {
+          return { responses: [{ finding_id: "B1", action: "fix", reason: "fixed after retry" }] };
+        }
+        if (!String(args.title ?? "").includes("reviewer")) {
+          return { status: "ready" };
+        }
+        reviewerCalls += 1;
+        if (reviewerCalls === 1) {
+          return {
+            verdict: "CHANGES",
+            reviewed_base: env.repo.baseSha,
+            reviewed_head: env.repo.headSha1,
+            findings: [makeBlocker("B1")],
+          } satisfies ReviewerOutput;
+        }
+        return {
+          verdict: "APPROVE",
+          reviewed_base: env.repo.baseSha,
+          reviewed_head: headSha2,
+          findings: [],
+        } satisfies ReviewerOutput;
+      },
+    });
+    const client = new McpClient({ mcpUrl: fake.mcpUrl, token: fake.token });
+    try {
+      await client.initialize();
+      const launched = await client.callTool("t3_thread_launch", {
+        projectId: "proj-s6",
+        title: "builder-s6",
+        message: "start",
+      });
+      const builderThreadId = String(launched.threadId);
+      const builderThreadRecord = fake.launchedThreads.find((t) => t.threadId === builderThreadId)!;
+
+      const loopParams = {
+        runId: env.runPaths.runId,
+        runDir: env.runPaths.runDir,
+        repoRoot: env.repoDir,
+        baseSha: env.repo.baseSha,
+        headSha: env.repo.headSha1,
+        expectedRequestSha256: env.requestSha256,
+        lock,
+        capabilities: DEFAULT_FAKE_CAPABILITIES,
+        client,
+        builderThreadId,
+        timeoutMs: 200,
+        waitPollTimeoutMs: 100,
+        onFix: () => ({ proofPassed: true, headSha: headSha2 }),
+      } as const;
+
+      // Wait #1 is reviewer round 1 (succeeds). Wait #2 is builder attempt-1 -> inject wait_timeout first.
+      fake.injectFault("t3_thread_wait", { kind: "delay", ms: 1 });
+      fake.injectFault("t3_thread_wait", { kind: "wait_timeout" });
+
+      await expect(runReviewLoop(loopParams)).rejects.toThrow(/Builder reply timed out/u);
+      // Timeout MUST keep attempt-1 pending!
+      const afterTimeout = replayJournal(env.runPaths.journalPath).state;
+      expect(afterTimeout.reviewLoop?.rounds[0]?.pendingBuilderReply?.attempt).toBe(1);
+
+      // Next resume reuses attempt-1, and now builder wait returns confirmed terminal status: "failed".
+      fake.injectFault("t3_thread_wait", { kind: "invalid_output", status: "failed", output: null });
+      await expect(runReviewLoop(loopParams)).rejects.toThrow(BuilderReplyTerminalError);
+
+      // Terminal failure MUST clear pendingBuilderReply so next explicit retry allocates attempt-2!
+      const afterTerminal = replayJournal(env.runPaths.journalPath).state;
+      expect(afterTerminal.reviewLoop?.rounds[0]?.pendingBuilderReply).toBeUndefined();
+      expect(afterTerminal.reviewLoop?.rounds[0]?.builderReplyAttemptCount).toBe(1);
+
+      // Explicit retry allocates attempt-2, queues a second builder turn, fixes, and round 2 approves!
+      const recovered = await runReviewLoop(loopParams);
+      expect(recovered.status).toBe("approved");
+      expect(builderThreadRecord.messages).toHaveLength(3); // "start" + attempt-1 + attempt-2
+      const sendCalls = fake.calls.filter((c) => c.toolName === "t3_thread_send");
+      expect(sendCalls).toHaveLength(3);
+      expect(sendCalls[0]!.args.clientRequestId).toBe(
+        `fullsend:${env.runPaths.runId}:builder-reply:round-1:${env.repo.headSha1}:attempt-1`,
+      );
+      expect(sendCalls[1]!.args.clientRequestId).toBe(
+        `fullsend:${env.runPaths.runId}:builder-reply:round-1:${env.repo.headSha1}:attempt-1`,
+      );
+      expect(sendCalls[2]!.args.clientRequestId).toBe(
+        `fullsend:${env.runPaths.runId}:builder-reply:round-1:${env.repo.headSha1}:attempt-2`,
+      );
     } finally {
       await client.close();
       fake.stop();
