@@ -15,6 +15,7 @@ import {
   validateJsonSchema,
   validateModelSelection,
 } from "./t3.ts";
+import { isExactCommandApproval } from "./proof.ts";
 
 function makeFakeToken(sid: string, expMs: number): string {
   const payload = Buffer.from(JSON.stringify({ sid, exp: expMs, iat: Date.now() })).toString("base64url");
@@ -273,5 +274,22 @@ describe("full-send driver T3 client (offline)", () => {
     expect(validateJsonSchema({ index: 1, status: "bad" }, schema).ok).toBe(false);
     expect(validateJsonSchema({ index: 1, status: "ok", extra: true }, schema).ok).toBe(false);
     expect(validateJsonSchema({ index: 1 }, schema).ok).toBe(false);
+  });
+
+  test("isExactCommandApproval matches only the exact requested command and rejects wrapped/suffixed commands", () => {
+    expect(
+      isExactCommandApproval("/bin/zsh -lc 'touch stall-check.txt' cwd /Volumes/Droid/tmp/row5", "touch stall-check.txt"),
+    ).toBe(true);
+    expect(isExactCommandApproval("touch stall-check.txt", "touch stall-check.txt")).toBe(true);
+    expect(isExactCommandApproval('/bin/zsh -lc \'echo "touch stall-check.txt"\' cwd /tmp', "touch stall-check.txt")).toBe(
+      false,
+    );
+    expect(isExactCommandApproval('echo "touch stall-check.txt"', "touch stall-check.txt")).toBe(false);
+    expect(isExactCommandApproval("/bin/zsh -lc 'touch stall-check.txt.bak' cwd /tmp", "touch stall-check.txt")).toBe(
+      false,
+    );
+    expect(isExactCommandApproval("/bin/zsh -lc 'ls && touch stall-check.txt' cwd /tmp", "touch stall-check.txt")).toBe(
+      false,
+    );
   });
 });
