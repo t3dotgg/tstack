@@ -1,0 +1,520 @@
+import { createHash, randomBytes } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+
+export type McpAccessLevel = "read-only" | "approval-required" | "auto-accept-edits" | "auto" | "full-access";
+
+export interface ServerRuntime {
+  readonly origin: string;
+  readonly mcpUrl: string;
+  readonly serverVersion?: string;
+  readonly pid?: number;
+}
+
+export interface TokenClaims {
+  readonly sid: string;
+  readonly expMs: number;
+  readonly iatMs?: number;
+  readonly raw: Record<string, unknown>;
+}
+
+export interface CachedTokenRecord {
+  readonly origin: string;
+  readonly token: string;
+  readonly sid: string;
+  readonly expiresAtMs: number;
+  readonly scope?: string;
+}
+
+export interface AuthResult {
+  readonly token: string;
+  readonly claims: TokenClaims;
+  readonly expiresIn?: number;
+  readonly scope?: string;
+  readonly fromCache: boolean;
+}
+
+export interface ModelSelection {
+  readonly provider: string;
+  readonly model: string;
+  readonly options?: ReadonlyArray<{ readonly id: string; readonly value: string | boolean }>;
+}
+
+export interface CapabilityProvider {
+  readonly providerInstanceId: string;
+  readonly driverKind?: string;
+  readonly models?: ReadonlyArray<{ readonly id: string; readonly label?: string }>;
+  readonly canRunChildTask?: boolean;
+  readonly constraints?: ReadonlyArray<string>;
+}
+
+export interface OrchestratorCapabilities {
+  readonly providers: ReadonlyArray<CapabilityProvider>;
+}
+
+export class McpToolError extends Error {
+  readonly toolName: string;
+  readonly code?: string | number;
+  readonly details?: unknown;
+  constructor(toolName: string, message: string, opts?: { code?: string | number; details?: unknown }) {
+    super(`MCP tool ${toolName} failed: ${message}`);
+    this.name = "McpToolError";
+    this.toolName = toolName;
+    this.code = opts?.code;
+    this.details = opts?.details;
+  }
+}
+
+export function resolveBun(env: Record<string, string | undefined> = process.env): string {
+  const explicit = env.BUN?.trim();
+  if (explicit) return explicit;
+  const fromPath = Bun.which("bun");
+  if (fromPath) return fromPath;
+  throw new Error("Could not resolve bun from $BUN or PATH.");
+}
+
+export function resolveT3Bin(env: Record<string, string | undefined> = process.env): string {
+  const explicit = env.T3_BIN?.trim();
+  if (explicit) return explicit;
+  const fromPath = Bun.which("t3");
+  if (fromPath) return fromPath;
+  const fallback = join(env.T3CODE_HOME?.trim() || join(homedir(), ".t3"), "bin", "t3");
+  if (existsSync(fallback)) return fallback;
+  throw new Error(`Could not resolve t3 CLI from $T3_BIN, PATH, or ${fallback}.`);
+}
+
+export function readServerRuntime(t3Home?: string): ServerRuntime {
+  const home = t3Home?.trim() || process.env.T3CODE_HOME?.trim() || join(homedir(), ".t3");
+  const runtimePath = join(home, "userdata", "server-runtime.json");
+  const raw = JSON.parse(readFileSync(runtimePath, "utf8")) as Record<string, unknown>;
+  const origin = typeof raw.origin === "string" && raw.origin.trim() ? raw.origin.trim().replace(/\/+$/u, "") : "";
+  if (!origin) throw new Error(`Missing origin in ${runtimePath}.`);
+  return {
+    origin,
+    mcpUrl: `${origin}/mcp`,
+    serverVersion: typeof raw.serverVersion === "string" ? raw.serverVersion : undefined,
+    pid: typeof raw.pid === "number" ? raw.pid : undefined,
+  };
+}
+
+export function decodeTokenClaims(token: string): TokenClaims {
+  const parts = token.split(".");
+  if (parts.length !== 2 || !parts[0] || !parts[1]) {
+    throw new Error("Bearer token must have <base64url-payload>.<signature> format.");
+  }
+  const jsonText = Buffer.from(parts[0], "base64url").toString("utf8");
+  const parsed = JSON.parse(jsonText) as Record<string, unknown>;
+  const sid = typeof parsed.sid === "string" && parsed.sid.length > 0 ? parsed.sid : "";
+  const exp = typeof parsed.exp === "number" && Number.isFinite(parsed.exp) ? parsed.exp : NaN;
+  if (!sid) throw new Error("Token payload missing string 'sid' claim.");
+  if (!Number.isFinite(exp)) throw new Error("Token payload missing numeric 'exp' claim.");
+  // T3 stores epoch ms; normalize if a server ever emits epoch seconds.
+  const expMs = exp < 1e12 ? exp * 1000 : exp;
+  const iatRaw = typeof parsed.iat === "number" && Number.isFinite(parsed.iat) ? parsed.iat : undefined;
+  const iatMs = iatRaw !== undefined ? (iatRaw < 1e12 ? iatRaw * 1000 : iatRaw) : undefined;
+  return { sid, expMs, iatMs, raw: parsed };
+}
+
+export function readCachedToken(cachePath: string, expectedOrigin: string, minRemainingMs = 60_000): CachedTokenRecord | null {
+  if (!existsSync(cachePath)) return null;
+  const raw = JSON.parse(readFileSync(cachePath, "utf8")) as Partial<CachedTokenRecord>;
+  if (
+    raw.origin !== expectedOrigin ||
+    typeof raw.token !== "string" ||
+    !raw.token ||
+    typeof raw.sid !== "string" ||
+    typeof raw.expiresAtMs !== "number"
+  ) {
+    return null;
+  }
+  if (raw.expiresAtMs <= Date.now() + minRemainingMs) return null;
+  return raw as CachedTokenRecord;
+}
+
+export function writeCachedToken(cachePath: string, record: CachedTokenRecord): void {
+  mkdirSync(dirname(cachePath), { recursive: true, mode: 0o700 });
+  writeFileSync(cachePath, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 });
+  chmodSync(cachePath, 0o600);
+}
+
+export function getFileModeOctal(path: string): number {
+  return statSync(path).mode & 0o777;
+}
+
+function createPkcePair(): { verifier: string; challenge: string } {
+  const verifier = randomBytes(32).toString("base64url");
+  const challenge = createHash("sha256").update(verifier).digest("base64url");
+  return { verifier, challenge };
+}
+
+export function createPairingCodeViaCli(t3Bin: string, label = "fullsend-driver"): string {
+  const proc = Bun.spawnSync([t3Bin, "auth", "pairing", "create", "--ttl", "5m", "--label", label, "--json"], {
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  if (proc.exitCode !== 0) {
+    throw new Error(`t3 auth pairing create failed (exit ${proc.exitCode}): ${proc.stderr.toString().trim()}`);
+  }
+  const parsed = JSON.parse(proc.stdout.toString().trim()) as Record<string, unknown>;
+  const code =
+    typeof parsed.credential === "string"
+      ? parsed.credential
+      : typeof parsed.token === "string"
+        ? parsed.token
+        : typeof parsed.code === "string"
+          ? parsed.code
+          : "";
+  if (!code) throw new Error("t3 auth pairing create --json returned no pairing credential field.");
+  return code;
+}
+
+export function revokeSessionViaCli(t3Bin: string, sid: string): void {
+  const proc = Bun.spawnSync([t3Bin, "auth", "session", "revoke", sid], { stdout: "pipe", stderr: "pipe" });
+  if (proc.exitCode !== 0) {
+    throw new Error(`t3 auth session revoke failed (exit ${proc.exitCode}): ${proc.stderr.toString().trim()}`);
+  }
+}
+
+export async function authenticateHeadless(opts: {
+  readonly origin: string;
+  readonly cachePath: string;
+  readonly t3Bin?: string;
+  readonly clientName?: string;
+  readonly access?: McpAccessLevel;
+  readonly forceRefresh?: boolean;
+  readonly fetchImpl?: typeof fetch;
+  readonly createPairingCode?: () => Promise<string> | string;
+}): Promise<AuthResult> {
+  const origin = opts.origin.replace(/\/+$/u, "");
+  if (!opts.forceRefresh) {
+    const cached = readCachedToken(opts.cachePath, origin);
+    if (cached) {
+      return {
+        token: cached.token,
+        claims: decodeTokenClaims(cached.token),
+        scope: cached.scope,
+        fromCache: true,
+      };
+    }
+  }
+
+  const doFetch = opts.fetchImpl ?? fetch;
+  const redirectUri = "http://127.0.0.1/callback";
+  const resource = `${origin}/mcp`;
+  const clientName = opts.clientName ?? "tstack-fullsend";
+  const access = opts.access ?? "full-access";
+
+  const regRes = await doFetch(`${origin}/oauth/mcp/register`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ client_name: clientName, redirect_uris: [redirectUri] }),
+  });
+  if (!regRes.ok) throw new Error(`OAuth register failed (${regRes.status}): ${await regRes.text()}`);
+  const regJson = (await regRes.json()) as { client_id?: string };
+  if (!regJson.client_id) throw new Error("OAuth register response missing client_id.");
+
+  const { verifier, challenge } = createPkcePair();
+  const state = randomBytes(16).toString("base64url");
+  const pairingCode = opts.createPairingCode
+    ? await opts.createPairingCode()
+    : createPairingCodeViaCli(opts.t3Bin ?? resolveT3Bin(), clientName);
+
+  const decRes = await doFetch(`${origin}/oauth/mcp/decision`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      authorization: {
+        client_id: regJson.client_id,
+        redirect_uri: redirectUri,
+        response_type: "code",
+        code_challenge: challenge,
+        code_challenge_method: "S256",
+        state,
+        resource,
+      },
+      decision: {
+        _tag: "pairing-code",
+        code: pairingCode,
+        access,
+      },
+    }),
+  });
+  if (!decRes.ok) throw new Error(`OAuth decision failed (${decRes.status}): ${await decRes.text()}`);
+  const decJson = (await decRes.json()) as { redirectTo?: string };
+  if (!decJson.redirectTo) throw new Error("OAuth decision response missing redirectTo.");
+
+  const callbackUrl = new URL(decJson.redirectTo);
+  const errParam = callbackUrl.searchParams.get("error");
+  if (errParam) {
+    throw new Error(`OAuth decision returned error=${errParam}: ${callbackUrl.searchParams.get("error_description") ?? ""}`);
+  }
+  if (callbackUrl.searchParams.get("state") !== state) {
+    throw new Error("OAuth decision callback state mismatch.");
+  }
+  const authCode = callbackUrl.searchParams.get("code");
+  if (!authCode) throw new Error("OAuth decision redirect missing authorization code.");
+
+  const form = new URLSearchParams({
+    grant_type: "authorization_code",
+    code: authCode,
+    redirect_uri: redirectUri,
+    client_id: regJson.client_id,
+    code_verifier: verifier,
+    resource,
+  });
+  const tokRes = await doFetch(`${origin}/oauth/mcp/token`, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: form.toString(),
+  });
+  if (!tokRes.ok) throw new Error(`OAuth token exchange failed (${tokRes.status}): ${await tokRes.text()}`);
+  const tokJson = (await tokRes.json()) as {
+    access_token?: string;
+    token_type?: string;
+    expires_in?: number;
+    scope?: string;
+  };
+  if (!tokJson.access_token || tokJson.token_type !== "Bearer" || typeof tokJson.expires_in !== "number") {
+    throw new Error("OAuth token response missing access_token, Bearer token_type, or expires_in.");
+  }
+
+  const claims = decodeTokenClaims(tokJson.access_token);
+  const expectedExpMs = Date.now() + tokJson.expires_in * 1000;
+  if (Math.abs(claims.expMs - expectedExpMs) > 120_000) {
+    throw new Error(
+      `Token exp (${claims.expMs}) disagrees with expires_in (${tokJson.expires_in}s) by more than 120s.`,
+    );
+  }
+
+  writeCachedToken(opts.cachePath, {
+    origin,
+    token: tokJson.access_token,
+    sid: claims.sid,
+    expiresAtMs: claims.expMs,
+    scope: tokJson.scope,
+  });
+
+  return {
+    token: tokJson.access_token,
+    claims,
+    expiresIn: tokJson.expires_in,
+    scope: tokJson.scope,
+    fromCache: false,
+  };
+}
+
+function parseSseJsonRpc(bodyText: string, expectedId: number): Record<string, unknown> {
+  const messages: Array<Record<string, unknown>> = [];
+  for (const rawLine of bodyText.split(/\r?\n/u)) {
+    const line = rawLine.trim();
+    if (!line.startsWith("data:")) continue;
+    const data = line.slice("data:".length).trim();
+    if (!data) continue;
+    try {
+      const parsed = JSON.parse(data) as Record<string, unknown>;
+      messages.push(parsed);
+      if (parsed.id === expectedId) return parsed;
+    } catch {
+      // Ignore non-JSON SSE keepalives.
+    }
+  }
+  const last = messages.at(-1);
+  if (last) return last;
+  throw new Error("SSE response contained no JSON-RPC payload.");
+}
+
+export class McpClient {
+  private readonly mcpUrl: string;
+  private readonly token: string;
+  private readonly fetchImpl: typeof fetch;
+  private sessionId: string | undefined;
+  private nextId = 1;
+
+  constructor(opts: { readonly mcpUrl: string; readonly token: string; readonly fetchImpl?: typeof fetch }) {
+    this.mcpUrl = opts.mcpUrl;
+    this.token = opts.token;
+    this.fetchImpl = opts.fetchImpl ?? fetch;
+  }
+
+  private headers(): Record<string, string> {
+    const h: Record<string, string> = {
+      authorization: `Bearer ${this.token}`,
+      accept: "application/json, text/event-stream",
+      "content-type": "application/json",
+    };
+    if (this.sessionId) {
+      h["mcp-session-id"] = this.sessionId;
+      h["mcp-protocol-version"] = "2025-06-18";
+    }
+    return h;
+  }
+
+  private async postRpc(method: string, params?: Record<string, unknown>, isNotification = false): Promise<Record<string, unknown> | null> {
+    const id = isNotification ? undefined : this.nextId++;
+    const payload: Record<string, unknown> = { jsonrpc: "2.0", method };
+    if (id !== undefined) payload.id = id;
+    if (params !== undefined) payload.params = params;
+
+    const res = await this.fetchImpl(this.mcpUrl, {
+      method: "POST",
+      headers: this.headers(),
+      body: JSON.stringify(payload),
+    });
+    const newSession = res.headers.get("mcp-session-id");
+    if (newSession) this.sessionId = newSession;
+
+    if (!res.ok) {
+      const errText = await res.text();
+      throw new Error(`MCP HTTP ${res.status} on ${method}: ${errText.slice(0, 300)}`);
+    }
+    if (isNotification || res.status === 202) return null;
+
+    const contentType = res.headers.get("content-type") ?? "";
+    const text = await res.text();
+    if (!text.trim()) return null;
+    const rpc = contentType.includes("text/event-stream")
+      ? parseSseJsonRpc(text, id!)
+      : (JSON.parse(text) as Record<string, unknown>);
+    if (rpc.error && typeof rpc.error === "object") {
+      const err = rpc.error as { code?: number; message?: string };
+      throw new McpToolError(method, err.message ?? "JSON-RPC error", { code: err.code, details: err });
+    }
+    return rpc;
+  }
+
+  async initialize(clientInfo = { name: "tstack-fullsend", version: "0.1.0" }): Promise<Record<string, unknown>> {
+    const rpc = await this.postRpc("initialize", {
+      protocolVersion: "2025-06-18",
+      capabilities: {},
+      clientInfo,
+    });
+    await this.postRpc("notifications/initialized", undefined, true);
+    return (rpc?.result as Record<string, unknown>) ?? {};
+  }
+
+  async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown> = {}): Promise<T> {
+    if (!this.sessionId) await this.initialize();
+    const rpc = await this.postRpc("tools/call", { name, arguments: args });
+    const result = (rpc?.result ?? {}) as {
+      isError?: boolean;
+      structuredContent?: unknown;
+      content?: ReadonlyArray<{ type?: string; text?: string }>;
+    };
+    const textBlock = result.content?.find((c) => c.type === "text" && typeof c.text === "string")?.text;
+    if (result.isError) {
+      throw new McpToolError(name, textBlock ?? JSON.stringify(result.structuredContent ?? "tool error"), {
+        details: result.structuredContent ?? textBlock,
+      });
+    }
+    if (result.structuredContent !== undefined) return result.structuredContent as T;
+    if (textBlock !== undefined) {
+      try {
+        return JSON.parse(textBlock) as T;
+      } catch {
+        return { text: textBlock } as unknown as T;
+      }
+    }
+    return {} as T;
+  }
+
+  async close(): Promise<void> {
+    if (!this.sessionId) return;
+    const sid = this.sessionId;
+    this.sessionId = undefined;
+    try {
+      await this.fetchImpl(this.mcpUrl, {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${this.token}`, "mcp-session-id": sid },
+      });
+    } catch {
+      // Best-effort session teardown.
+    }
+  }
+}
+
+const BANNED_MODEL_PATTERNS = [/^grok-4\.6(?:$|[-._])/iu];
+const UNPINNED_ALIASES = new Set(["latest", "default", "auto", "current", "stable"]);
+
+export function validateModelSelection(
+  selection: ModelSelection,
+  capabilities: OrchestratorCapabilities,
+): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
+  const providerId = selection.provider.trim();
+  const modelId = selection.model.trim();
+  if (!providerId || !modelId) {
+    return { ok: false, reason: "Provider and model must both be non-empty pinned IDs." };
+  }
+  if (UNPINNED_ALIASES.has(modelId.toLowerCase())) {
+    return { ok: false, reason: `Unpinned model alias '${modelId}' is rejected by lock.` };
+  }
+  if (BANNED_MODEL_PATTERNS.some((re) => re.test(modelId))) {
+    return { ok: false, reason: `Banned model '${modelId}' is rejected by lock (never Grok 4.6).` };
+  }
+  const provider = capabilities.providers.find((p) => p.providerInstanceId === providerId);
+  if (!provider) {
+    return { ok: false, reason: `Provider '${providerId}' is not present in orchestrator_capabilities.` };
+  }
+  const disabledConstraint = provider.constraints?.find((c) => /disabled/iu.test(c));
+  if (provider.canRunChildTask === false || disabledConstraint) {
+    return {
+      ok: false,
+      reason: `Provider '${providerId}' is disabled or unavailable (${disabledConstraint ?? "canRunChildTask=false"}).`,
+    };
+  }
+  const models = provider.models ?? [];
+  if (!models.some((m) => m.id === modelId)) {
+    return {
+      ok: false,
+      reason: `Model '${modelId}' is not advertised under enabled provider '${providerId}'.`,
+    };
+  }
+  return { ok: true };
+}
+
+export interface SimpleJsonSchema {
+  readonly type: "object";
+  readonly required: ReadonlyArray<string>;
+  readonly additionalProperties?: boolean;
+  readonly properties: Readonly<
+    Record<
+      string,
+      {
+        readonly type: "string" | "integer" | "number" | "boolean";
+        readonly enum?: ReadonlyArray<string | number | boolean>;
+      }
+    >
+  >;
+}
+
+export function validateJsonSchema(
+  value: unknown,
+  schema: SimpleJsonSchema,
+): { readonly ok: true } | { readonly ok: false; readonly errors: ReadonlyArray<string> } {
+  const errors: string[] = [];
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return { ok: false, errors: ["Expected a JSON object."] };
+  }
+  const obj = value as Record<string, unknown>;
+  for (const key of schema.required) {
+    if (!(key in obj)) errors.push(`Missing required key '${key}'.`);
+  }
+  if (schema.additionalProperties === false) {
+    for (const key of Object.keys(obj)) {
+      if (!(key in schema.properties)) errors.push(`Unexpected property '${key}'.`);
+    }
+  }
+  for (const [key, prop] of Object.entries(schema.properties)) {
+    if (!(key in obj)) continue;
+    const v = obj[key];
+    if (prop.type === "integer") {
+      if (typeof v !== "number" || !Number.isInteger(v)) errors.push(`Key '${key}' must be integer.`);
+    } else if (typeof v !== prop.type) {
+      errors.push(`Key '${key}' must be ${prop.type}.`);
+    }
+    if (prop.enum && !prop.enum.includes(v as never)) {
+      errors.push(`Key '${key}' value '${String(v)}' not in enum.`);
+    }
+  }
+  return errors.length === 0 ? { ok: true } : { ok: false, errors };
+}
