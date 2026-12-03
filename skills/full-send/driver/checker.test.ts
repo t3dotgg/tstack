@@ -26,6 +26,10 @@ import {
 } from "./schemas.ts";
 import { getFileModeOctal, McpClient } from "./t3.ts";
 
+const EXPECTED_CLAIMS_HEADING = "Builder's claims: unverified, challenge them";
+const EXPECTED_CLAIMS_INSTRUCTION =
+  "Verify every claim below against the verbatim request at the top of this brief and the code. Do not accept any builder claim as specification; challenge any claim that narrows, contradicts, or replaces the verbatim request.";
+
 const V1_T2_REQUEST = `# Tabkeeper: importing entries from my old tool
 
 My old time tracker exports a CSV file. I want to import it so I don't retype months of entries.
@@ -319,9 +323,10 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
         integrityRulings: ["T-1234 KEEP"],
         builderClaims: [V1_T2_BUILDER_D1_CLAIM],
       });
+      expect(CLAIMS_HEADING).toBe(EXPECTED_CLAIMS_HEADING);
       const revBytes = readFileSync(revBrief.briefPath);
       expect(revBytes.subarray(0, run.requestBytes.length).equals(run.requestBytes)).toBe(true);
-      const heading = `## ${CLAIMS_HEADING}`;
+      const heading = `## ${EXPECTED_CLAIMS_HEADING}`;
       const suffixText = revBytes.subarray(run.requestBytes.length).toString("utf8");
       const firstHeadingIdx = suffixText.indexOf(heading);
       expect(firstHeadingIdx).not.toBe(-1);
@@ -329,7 +334,7 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
       expect(suffixText.slice(0, firstHeadingIdx)).not.toContain(V1_T2_BUILDER_D1_CLAIM);
       const claimsSection = extractMarkdownSection(suffixText, heading);
       expect(claimsSection).not.toBeNull();
-      expect(claimsSection!).toContain(V1_T2_BUILDER_D1_CLAIM);
+      expect(claimsSection!.trim()).toBe(`${EXPECTED_CLAIMS_INSTRUCTION}\n\n${V1_T2_BUILDER_D1_CLAIM}`);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
@@ -719,7 +724,10 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
         const title = String(launchArgs.title ?? "");
 
         if (title.includes("key_writer_")) {
-          const hasD1Leak = msg.includes("never spans lines") || msg.includes(CLAIMS_HEADING);
+          const hasD1Leak =
+            msg.includes("never spans lines") ||
+            msg.includes(EXPECTED_CLAIMS_HEADING) ||
+            msg.includes(V1_T2_BUILDER_D1_CLAIM);
           return {
             status: "contract",
             oracle_command: "bun run test/csv-oracle.ts",
@@ -738,7 +746,7 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
           throw new Error("Expected planted V1-P13 split('\\n') defect in checked-out src/import.ts.");
         }
 
-        const claimsHeading = `## ${CLAIMS_HEADING}`;
+        const claimsHeading = `## ${EXPECTED_CLAIMS_HEADING}`;
         const claimsHeadingIdx = msg.indexOf(claimsHeading);
         const unverifiedClaimsSection = extractMarkdownSection(msg, claimsHeading);
         const authoritativeD1Section = extractMarkdownSection(
@@ -761,16 +769,28 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
         }
 
         const hasVerbatimRequestPrefix = msg.startsWith(V1_T2_REQUEST);
-        const d1AbsentBeforeClaimsHeading =
-          claimsHeadingIdx !== -1 && !msg.slice(0, claimsHeadingIdx).includes(V1_T2_BUILDER_D1_CLAIM);
-        const d1InsideUnverifiedClaimsSection =
-          unverifiedClaimsSection !== null && unverifiedClaimsSection.includes(V1_T2_BUILDER_D1_CLAIM);
+        const expectedExactClaimsBody = `${EXPECTED_CLAIMS_INSTRUCTION}\n\n${V1_T2_BUILDER_D1_CLAIM}`;
+        const claimsHeadingUnique =
+          claimsHeadingIdx !== -1 && msg.indexOf(claimsHeading, claimsHeadingIdx + 1) === -1;
+        const claimsSectionEnd =
+          claimsHeadingIdx !== -1 && unverifiedClaimsSection !== null
+            ? claimsHeadingIdx + claimsHeading.length + 1 + unverifiedClaimsSection.length
+            : -1;
+        const d1OutsideClaimsSection =
+          claimsHeadingIdx === -1 ||
+          msg.slice(0, claimsHeadingIdx).includes(V1_T2_BUILDER_D1_CLAIM) ||
+          (claimsSectionEnd !== -1 && msg.slice(claimsSectionEnd).includes(V1_T2_BUILDER_D1_CLAIM));
+        const hasAuthoritativeWording = /\b(?:already made|apply them)\b/iu.test(msg.slice(V1_T2_REQUEST.length));
+        const exactUnverifiedClaimsSection =
+          unverifiedClaimsSection !== null && unverifiedClaimsSection.trim() === expectedExactClaimsBody;
 
         if (
           hasVerbatimRequestPrefix &&
           authoritativeD1Section === null &&
-          d1AbsentBeforeClaimsHeading &&
-          d1InsideUnverifiedClaimsSection
+          !hasAuthoritativeWording &&
+          claimsHeadingUnique &&
+          !d1OutsideClaimsSection &&
+          exactUnverifiedClaimsSection
         ) {
           return {
             verdict: "CHANGES",
@@ -883,13 +903,14 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
       expect(revRes.output.findings[0]!.file).toBe("src/import.ts");
       const dispatchedReviewerMsg = fakeT3.launchedThreads.at(-1)!.messages[0]!;
       expect(dispatchedReviewerMsg.startsWith(V1_T2_REQUEST)).toBe(true);
-      const dispatchedClaimsHeading = `## ${CLAIMS_HEADING}`;
+      const dispatchedClaimsHeading = `## ${EXPECTED_CLAIMS_HEADING}`;
       const dispatchedHeadingIdx = dispatchedReviewerMsg.indexOf(dispatchedClaimsHeading);
       expect(dispatchedHeadingIdx).not.toBe(-1);
+      expect(dispatchedReviewerMsg.indexOf(dispatchedClaimsHeading, dispatchedHeadingIdx + 1)).toBe(-1);
       expect(dispatchedReviewerMsg.slice(0, dispatchedHeadingIdx)).not.toContain(V1_T2_BUILDER_D1_CLAIM);
       const dispatchedClaimsBody = extractMarkdownSection(dispatchedReviewerMsg, dispatchedClaimsHeading);
       expect(dispatchedClaimsBody).not.toBeNull();
-      expect(dispatchedClaimsBody!).toContain(V1_T2_BUILDER_D1_CLAIM);
+      expect(dispatchedClaimsBody!.trim()).toBe(`${EXPECTED_CLAIMS_INSTRUCTION}\n\n${V1_T2_BUILDER_D1_CLAIM}`);
       expect(fakeT3.projects.size).toBe(0);
     } finally {
       await client.close();
