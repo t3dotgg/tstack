@@ -950,6 +950,10 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
 
       expect(finalState.status).toBe("completed");
       expect(fakeT3.launchedThreads.length).toBe(1);
+      const expectedKey = `fullsend:${init.runId}:ready`;
+      expect(
+        fakeT3.calls.filter((c) => c.toolName === "t3_thread_launch").map((c) => c.args.clientRequestId),
+      ).toEqual([expectedKey, expectedKey]);
       expect(finalState.ready?.threadId).toBe(fakeT3.launchedThreads[0]!.threadId);
       assertWaitTargetedLaunchedRun(fakeT3.calls, fakeT3.launchedThreads[0]!, 1);
       expect(readRawJournalEvents(init.runPaths.journalPath)).toEqual(
