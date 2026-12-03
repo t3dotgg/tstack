@@ -112,6 +112,8 @@ export interface FindingAnchorContext {
   readonly headSha: string;
 }
 
+const HUNK_HEADER_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/u;
+
 function readGitFileLines(repoRoot: string, commitSha: string, file: string): ReadonlyArray<string> | null {
   const normalized = normalizeFindingFile(file);
   const proc = Bun.spawnSync(["git", "-C", repoRoot, "show", `${commitSha}:${normalized}`], {
@@ -122,52 +124,120 @@ function readGitFileLines(repoRoot: string, commitSha: string, file: string): Re
   return proc.stdout.toString("utf8").split(/\r?\n/u);
 }
 
-function normalizeSourceLine(line: string): string {
-  return line.trim().replace(/\s+/gu, " ");
-}
+/**
+ * Maps an original 1-based line number from `oldHeadSha` to its exact unchanged line number
+ * in `newHeadSha` using `git diff -U0 --no-renames`. Returns `null` if the original line was
+ * modified, deleted, or the mapping cannot be proven with certainty.
+ */
+function mapUnchangedLineAcrossCommits(
+  repoRoot: string,
+  oldHeadSha: string,
+  newHeadSha: string,
+  file: string,
+  oldLine: number,
+): number | null {
+  if (!FULL_SHA_RE.test(oldHeadSha) || !FULL_SHA_RE.test(newHeadSha)) return null;
+  const normalized = normalizeFindingFile(file);
+  if (oldHeadSha === newHeadSha) return oldLine;
 
-export function resolveFindingAnchor(
-  finding: Pick<ReviewerFinding, "file" | "line">,
-  anchorCtx?: FindingAnchorContext,
-): string {
-  if (finding.line === null) {
-    return "file-level";
-  }
-  if (anchorCtx) {
-    const lines = readGitFileLines(anchorCtx.repoRoot, anchorCtx.headSha, finding.file);
-    if (lines && finding.line >= 1 && finding.line <= lines.length) {
-      const target = normalizeSourceLine(lines[finding.line - 1] ?? "");
-      if (target.length > 0) {
-        const normalizedLines = lines.map(normalizeSourceLine);
-        const targetCount = normalizedLines.filter((l) => l === target).length;
-        if (targetCount === 1) {
-          return `line-text:${sha256Bytes(Buffer.from(target, "utf8")).slice(0, 16)}`;
-        }
-        const prev = finding.line >= 2 ? (normalizedLines[finding.line - 2] ?? "") : "";
-        const next = finding.line < normalizedLines.length ? (normalizedLines[finding.line] ?? "") : "";
-        const windowKey = `${prev}\0${target}\0${next}`;
-        let windowCount = 0;
-        for (let i = 0; i < normalizedLines.length; i++) {
-          const p = i > 0 ? normalizedLines[i - 1]! : "";
-          const n = i + 1 < normalizedLines.length ? normalizedLines[i + 1]! : "";
-          if (`${p}\0${normalizedLines[i]!}\0${n}` === windowKey) {
-            windowCount += 1;
-          }
-        }
-        if (windowCount === 1) {
-          return `line-ctx:${sha256Bytes(Buffer.from(windowKey, "utf8")).slice(0, 16)}`;
-        }
+  const diffProc = Bun.spawnSync(
+    ["git", "-C", repoRoot, "diff", "-U0", "--no-renames", oldHeadSha, newHeadSha, "--", normalized],
+    { stdout: "pipe", stderr: "pipe" },
+  );
+  if (diffProc.exitCode !== 0) return null;
+
+  const diffText = diffProc.stdout.toString("utf8");
+  let delta = 0;
+  for (const line of diffText.split(/\r?\n/u)) {
+    const match = line.match(HUNK_HEADER_RE);
+    if (!match) continue;
+    const oldStart = Number.parseInt(match[1]!, 10);
+    const oldCount = match[2] !== undefined ? Number.parseInt(match[2], 10) : 1;
+    const newCount = match[4] !== undefined ? Number.parseInt(match[4], 10) : 1;
+
+    if (oldCount === 0) {
+      // Pure insertion after oldStart (oldStart === 0 inserts before line 1).
+      if (oldLine > oldStart) {
+        delta += newCount;
+      } else {
+        break;
       }
+    } else {
+      if (oldLine < oldStart) {
+        break;
+      }
+      if (oldLine < oldStart + oldCount) {
+        // The original line was modified or deleted in this hunk.
+        return null;
+      }
+      delta += newCount - oldCount;
     }
   }
-  return `line-num:${finding.line}`;
+
+  const mappedLine = oldLine + delta;
+  if (mappedLine < 1) return null;
+
+  const oldLines = readGitFileLines(repoRoot, oldHeadSha, normalized);
+  const newLines = readGitFileLines(repoRoot, newHeadSha, normalized);
+  if (!oldLines || !newLines || oldLine > oldLines.length || mappedLine > newLines.length) {
+    return null;
+  }
+  if (oldLines[oldLine - 1] !== newLines[mappedLine - 1]) {
+    return null;
+  }
+  // If a non-empty, non-comment preceding code line existed before oldLine, ensure it was not modified/deleted
+  // (prevents matching an unchanged body line whose enclosing function header was rewritten).
+  let prevCodeLine: number | null = null;
+  for (let i = oldLine - 2; i >= 0; i--) {
+    const trimmed = (oldLines[i] ?? "").trim();
+    if (trimmed.length > 0 && !trimmed.startsWith("//")) {
+      prevCodeLine = i + 1;
+      break;
+    }
+  }
+  if (prevCodeLine !== null) {
+    let prevDelta = 0;
+    for (const line of diffText.split(/\r?\n/u)) {
+      const match = line.match(HUNK_HEADER_RE);
+      if (!match) continue;
+      const oldStart = Number.parseInt(match[1]!, 10);
+      const oldCount = match[2] !== undefined ? Number.parseInt(match[2], 10) : 1;
+      const newCount = match[4] !== undefined ? Number.parseInt(match[4], 10) : 1;
+      if (oldCount === 0) {
+        if (prevCodeLine > oldStart) prevDelta += newCount;
+        else break;
+      } else {
+        if (prevCodeLine < oldStart) break;
+        if (prevCodeLine < oldStart + oldCount) return null;
+        prevDelta += newCount - oldCount;
+      }
+    }
+    const mappedPrev = prevCodeLine + prevDelta;
+    if (mappedPrev < 1 || mappedPrev >= mappedLine || oldLines[prevCodeLine - 1] !== newLines[mappedPrev - 1]) {
+      return null;
+    }
+  }
+  return mappedLine;
 }
 
-export function computeFindingKey(
-  finding: Pick<ReviewerFinding, "file" | "line" | "summary">,
-  anchorCtx?: FindingAnchorContext,
-): string {
-  const anchor = resolveFindingAnchor(finding, anchorCtx);
+function isFileUnchangedAcrossCommits(
+  repoRoot: string,
+  oldHeadSha: string,
+  newHeadSha: string,
+  file: string,
+): boolean {
+  if (!FULL_SHA_RE.test(oldHeadSha) || !FULL_SHA_RE.test(newHeadSha)) return false;
+  if (oldHeadSha === newHeadSha) return true;
+  const normalized = normalizeFindingFile(file);
+  const proc = Bun.spawnSync(
+    ["git", "-C", repoRoot, "diff", "--quiet", "--no-renames", oldHeadSha, newHeadSha, "--", normalized],
+    { stdout: "pipe", stderr: "pipe" },
+  );
+  return proc.exitCode === 0;
+}
+
+export function computeFindingKey(finding: Pick<ReviewerFinding, "file" | "line" | "summary">): string {
+  const anchor = finding.line !== null ? `line:${finding.line}` : "file";
   const canonical = `${normalizeFindingFile(finding.file)}\0${anchor}\0${normalizeFindingSummary(finding.summary)}`;
   return `fk-${sha256Bytes(Buffer.from(canonical, "utf8")).slice(0, 16)}`;
 }
@@ -370,8 +440,23 @@ export function matchesSettledDismissal(
 ): boolean {
   if (finding.severity !== "blocker") return false;
   if (!isVerifiedSettledDismissal(settled, lock, checkers)) return false;
-  const key = computeFindingKey(finding, anchorCtx);
-  return key === settled.findingKey || finding.id === settled.findingKey;
+  if (normalizeFindingFile(finding.file) !== normalizeFindingFile(settled.finding.file)) return false;
+  if (normalizeFindingSummary(finding.summary) !== normalizeFindingSummary(settled.finding.summary)) return false;
+  if (!anchorCtx) return false;
+
+  if (settled.finding.line === null || finding.line === null) {
+    if (settled.finding.line !== null || finding.line !== null) return false;
+    return isFileUnchangedAcrossCommits(anchorCtx.repoRoot, settled.headSha, anchorCtx.headSha, finding.file);
+  }
+
+  const mappedLine = mapUnchangedLineAcrossCommits(
+    anchorCtx.repoRoot,
+    settled.headSha,
+    anchorCtx.headSha,
+    finding.file,
+    settled.finding.line,
+  );
+  return mappedLine !== null && mappedLine === finding.line;
 }
 
 export function filterSettledDismissals(
@@ -401,9 +486,8 @@ export function findUpheldRulingOnHead(
   finding: Pick<ReviewerFinding, "id" | "file" | "line" | "summary">,
   headSha: string,
   arbiterRulings: ReadonlyArray<ArbiterRulingRecord>,
-  anchorCtx?: FindingAnchorContext,
 ): ArbiterRulingRecord | undefined {
-  const key = computeFindingKey(finding, anchorCtx);
+  const key = computeFindingKey(finding);
   return arbiterRulings.find(
     (r) =>
       r.headSha === headSha &&
@@ -512,13 +596,12 @@ export async function runArbiter(params: RunArbiterParams): Promise<RunArbiterRe
 
   const requestPath = params.requestPath ?? join(params.runDir, "request.txt");
   const journalPath = params.journalPath ?? join(params.runDir, "journal.jsonl");
-  const anchorCtx: FindingAnchorContext = { repoRoot: params.repoRoot, headSha: params.headSha };
-  const findingKey = computeFindingKey(params.finding, anchorCtx);
+  const findingKey = computeFindingKey(params.finding);
   const idSlug = findingIdSlug(params.finding.id);
 
   const existingState = readJournalIfPresent(journalPath);
   if (existingState) {
-    const priorUpheld = findUpheldRulingOnHead(params.finding, params.headSha, existingState.arbiterRulings, anchorCtx);
+    const priorUpheld = findUpheldRulingOnHead(params.finding, params.headSha, existingState.arbiterRulings);
     if (priorUpheld) {
       throw new UpheldBlockerRedisputeError(params.finding.id, findingKey, params.headSha);
     }
@@ -744,11 +827,10 @@ export async function resolveDisputesWithArbiter(params: ResolveDisputesParams):
   const initialState = readJournalIfPresent(journalPath);
   const existingRulings = initialState?.arbiterRulings ?? [];
   const existingDecisions = initialState?.decisionsMade ?? [];
-  const anchorCtx: FindingAnchorContext = { repoRoot: params.repoRoot, headSha: params.headSha };
 
   // Reject any attempt to re-dispute a blocker that was already upheld on this head in an earlier round.
   for (const item of params.disputedBlockers) {
-    const key = computeFindingKey(item.finding, anchorCtx);
+    const key = computeFindingKey(item.finding);
     const earlierUpheld = existingRulings.find(
       (r) =>
         r.round < params.round &&

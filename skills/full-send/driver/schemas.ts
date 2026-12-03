@@ -49,20 +49,22 @@ export type ArbiterAgreesWith = (typeof ARBITER_AGREES_WITH)[number];
 
 const PRECEDENT_PLACEHOLDER_RE =
   /^(?:none|n\/a|na|null|nil|unknown|tbd|todo|unspecified|not\s+applicable|not\s+specified|nothing|[-—]+)\.?$/iu;
-const PRECEDENT_NEGATION_PREFIX_RE = /^(?:no|none|not|neither|unable|cannot|can't|without|lack(?:s|ing)?)\b/iu;
-const PRECEDENT_NEGATIVE_PHRASE_RE =
-  /\b(?:no|none|without|lack(?:s|ing)?|absent|missing|zero)\b[\s\w,-]{0,40}\b(?:precedent|citation|reference|standard|spec(?:ification)?|behavior|behaviour|prior\s+art|evidence|rule)\b|\b(?:precedent|citation|reference|standard)\b[\s\w,-]{0,25}\b(?:not\s+found|does\s+not\s+exist|doesn't\s+exist|absent|missing|none|unknown|unavailable|unclear|n\/a)\b/iu;
-const PUBLIC_STANDARD_REF_RE =
-  /\b(?:RFC\s*\d+|POSIX(?:\.\d+)?|ISO(?:\/IEC)?\s*\d+|IEEE\s*\d+|ECMA-\d+|ANSI\b|IETF\b|W3C\b|WHATWG\b|PEP\s*\d+|SQL(?:-\d+)?\b|HTTP\/\d(?:\.\d)?|JSON\s*Schema|SemVer|Unicode|OpenAPI|GraphQL|OAuth\s*\d|TLS\s*\d|UTF-8|ASCII|CommonMark|GFM)\b/iu;
-const CODEBASE_SYMBOL_OR_PATH_RE =
-  /(?:[A-Za-z0-9_.-]+\/[A-Za-z0-9_./-]+|\b[A-Za-z0-9_-]+\.(?:ts|tsx|js|jsx|mjs|cjs|py|rs|go|c|h|cc|cpp|java|rb|sh|md|json|yaml|yml|toml|sql)\b|\b[A-Za-z_][A-Za-z0-9_]*::[A-Za-z_][A-Za-z0-9_]*|\b[A-Za-z_][A-Za-z0-9_]*\(\)|§\s*\d)/u;
-const EXISTING_BEHAVIOR_REF_RE =
-  /\b(?:existing|original|current|upstream|legacy|codebase|repo(?:sitory)?|implementation|module|function|method|class|struct|handler|parser|engine|memmgr|driver)\b/iu;
+const PRECEDENT_NEGATION_PREFIX_RE =
+  /^(?:no|none|not|neither|unable|cannot|can't|without|lack(?:s|ing)?|unclear|ambiguous|unknown)\b/iu;
+const PRECEDENT_UNCERTAIN_OR_ABSENT_RE =
+  /\b(?:no|none|without|lack(?:s|ing)?|absent|missing|zero)\b[\s\w,-]{0,40}\b(?:precedent|citation|reference|standard|spec(?:ification)?|behavior|behaviour|prior\s+art|evidence|rule)\b|\b(?:unclear|ambiguous|unknown|undetermined|indeterminate|unspecified|undefined|unsettled|contradictory|inconsistent|not\s+found|does\s+not\s+exist|doesn't\s+exist|not\s+specified|not\s+defined|not\s+clear|not\s+specify|not\s+define|not\s+clarify|not\s+cover|doesn't\s+specify|doesn't\s+define|doesn't\s+clarify|doesn't\s+cover|cannot\s+determine|silent\s+on)\b/iu;
+const STANDARD_PROVISION_RE =
+  /\b(?:RFC\s*\d+(?:\s*§\s*[0-9.]+)?|POSIX(?:\.\d+)?(?:\s+[A-Za-z_][A-Za-z0-9_]*|\s*§\s*[0-9.]+)?|ISO(?:\/IEC)?\s*\d+(?:-\d+)?|IEEE\s*\d+(?:\.\d+)?|ECMA-\d+(?:\s*§\s*[0-9.]+)?|ANSI\s+C\d*|IETF\s+[A-Za-z0-9-]+|W3C\s+[A-Za-z0-9-]+|WHATWG\s+[A-Za-z0-9-]+|PEP\s*\d+|SQL-\d+|HTTP\/\d(?:\.\d)?|JSON\s*Schema(?:\s+Draft\s+[0-9-]+)?|SemVer\s+\d+(?:\.\d+)*|Unicode\s+(?:UAX|UTS)\s*#?\d+|CommonMark\s+\d+(?:\.\d+)*|OAuth\s*\d(?:\.\d)?|TLS\s*\d(?:\.\d)?)\b/iu;
+const CODE_LOCATION_RE =
+  /(?:[A-Za-z0-9_.-]+\/[A-Za-z0-9_./-]+(?::\d+)?|\b[A-Za-z0-9_-]+\.(?:ts|tsx|js|jsx|mjs|cjs|py|rs|go|c|h|cc|cpp|java|rb|sh|md|json|yaml|yml|toml|sql)(?::\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*::[A-Za-z_][A-Za-z0-9_]*|\b[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*|\b[A-Za-z_][A-Za-z0-9_]*_[A-Za-z0-9_]+\b|\b[A-Za-z_][A-Za-z0-9_]*\(\)|\b(?:original|existing|upstream|legacy)\s+(?!(?:implementation|codebase|behavior|behaviour|code|system|repo|repository|logic|design|spec|specification|rule|policy|feature|app|version)\b)[a-z][a-z0-9_-]{2,}(?:\s+[a-z][a-z0-9_-]{2,})?\b)/iu;
+const BEHAVIOR_CLAUSE_RE =
+  /\b(?:purges?|frees?|preserves?|allows?|permits?|forbids?|prohibits?|requires?|returns?|rejects?|accepts?|skips?|keeps?|drops?|splits?|parses?|encodes?|decodes?|truncates?|ignores?|clamps?|fails?|throws?|raises?|panics?|guarantees?|maintains?|retains?|clears?|sets?|uses?|defaults?|maps?|writes?|reads?|handles?|supports?|treats?|emits?|never|always|must)\b/iu;
 
 /**
- * Checks that `precedent_cited` names a concrete codebase behavior or public standard,
- * rejecting blank text, placeholders ("None", "N/A"), negative statements ("No precedent exists."),
- * and unsupported prose with no concrete codebase or standard reference.
+ * Checks that `precedent_cited` names BOTH:
+ *   1. an identifiable code location or standard provision, AND
+ *   2. the specific behavior it establishes,
+ * while rejecting blank text, placeholders, negations, and uncertainty ("is unclear").
  */
 export function isConcretePrecedentCitation(precedent: string | null | undefined): boolean {
   if (typeof precedent !== "string") return false;
@@ -70,14 +72,17 @@ export function isConcretePrecedentCitation(precedent: string | null | undefined
   if (trimmed.length === 0) return false;
   if (PRECEDENT_PLACEHOLDER_RE.test(trimmed)) return false;
   if (PRECEDENT_NEGATION_PREFIX_RE.test(trimmed)) return false;
-  if (PRECEDENT_NEGATIVE_PHRASE_RE.test(trimmed)) return false;
-  if (PUBLIC_STANDARD_REF_RE.test(trimmed)) return true;
-  if (CODEBASE_SYMBOL_OR_PATH_RE.test(trimmed)) return true;
-  if (EXISTING_BEHAVIOR_REF_RE.test(trimmed)) {
-    const words = trimmed.match(/[A-Za-z0-9_]+/gu) ?? [];
-    return words.length >= 3;
-  }
-  return false;
+  if (PRECEDENT_UNCERTAIN_OR_ABSENT_RE.test(trimmed)) return false;
+
+  const stdMatch = trimmed.match(STANDARD_PROVISION_RE);
+  const locMatch = trimmed.match(CODE_LOCATION_RE);
+  const anchor = stdMatch?.[0] ?? locMatch?.[0];
+  if (!anchor) return false;
+
+  const remainder = trimmed.replace(anchor, " ").trim();
+  const remainderWords = remainder.match(/[A-Za-z0-9_]+/gu) ?? [];
+  if (remainderWords.length < 2) return false;
+  return BEHAVIOR_CLAUSE_RE.test(remainder);
 }
 
 export interface ArbiterOutput {

@@ -1156,12 +1156,11 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
           finding,
           currentHeadSha,
           postReviewState?.arbiterRulings ?? [],
-          currentAnchorCtx,
         );
         if (priorUpheld) {
           const err = new UpheldBlockerRedisputeError(
             finding.id,
-            computeFindingKey(finding, currentAnchorCtx),
+            computeFindingKey(finding),
             currentHeadSha,
           );
           if (pendingAttempt) {
