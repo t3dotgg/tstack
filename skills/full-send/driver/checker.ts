@@ -4,6 +4,7 @@ import { verifyBriefIntegrity } from "./brief.ts";
 import {
   appendJournalEntry,
   assertStateDirOutsideRepo,
+  canonicalizePath,
   type CheckerRunRecord,
   parseJournalFile,
   repairJournalTail,
@@ -23,6 +24,7 @@ import {
   createProject,
   deleteProject,
   launchGuardedThread,
+  McpToolError,
   type McpToolCaller,
   type ModelSelection,
   type OrchestratorCapabilities,
@@ -257,8 +259,53 @@ interface ActivityItem {
   readonly status?: string;
   readonly title?: string | null;
   readonly text?: string | null;
+  readonly textTruncated?: boolean;
+  readonly nextTextOffset?: number | null;
   readonly toolName?: string;
   readonly isError?: boolean;
+}
+
+interface ListedT3Project {
+  readonly id: string;
+  readonly workspaceRoot?: string;
+}
+
+async function listRegisteredProjects(client: McpToolCaller): Promise<ReadonlyArray<ListedT3Project>> {
+  const out: ListedT3Project[] = [];
+  let cursor: number | undefined;
+  const seenCursors = new Set<number>();
+  while (true) {
+    const res = await client.callTool("t3_project_list", cursor !== undefined ? { cursor } : {});
+    const projects = Array.isArray((res as { projects?: unknown }).projects)
+      ? ((res as { projects: ReadonlyArray<Record<string, unknown>> }).projects)
+      : [];
+    for (const proj of projects) {
+      if (typeof proj.id === "string" && proj.id.trim()) {
+        out.push({
+          id: proj.id.trim(),
+          workspaceRoot: typeof proj.workspaceRoot === "string" ? proj.workspaceRoot : undefined,
+        });
+      }
+    }
+    const nextCursor = (res as { nextCursor?: unknown }).nextCursor;
+    if (typeof nextCursor !== "number" || !Number.isInteger(nextCursor) || seenCursors.has(nextCursor)) {
+      break;
+    }
+    seenCursors.add(nextCursor);
+    cursor = nextCursor;
+  }
+  return out;
+}
+
+async function findProjectByWorkspaceRoot(client: McpToolCaller, workspaceRoot: string): Promise<string | null> {
+  const target = canonicalizePath(workspaceRoot);
+  const projects = await listRegisteredProjects(client);
+  for (const proj of projects) {
+    if (proj.workspaceRoot && canonicalizePath(proj.workspaceRoot) === target) {
+      return proj.id;
+    }
+  }
+  return null;
 }
 
 function isSubmitOutputToolItem(item: ActivityItem): boolean {
@@ -278,6 +325,144 @@ function isSubmitOutputToolItem(item: ActivityItem): boolean {
     }
   }
   return false;
+}
+
+async function readFullActivityItemText(
+  client: McpToolCaller,
+  threadId: string,
+  item: ActivityItem,
+): Promise<string> {
+  let fullText = typeof item.text === "string" ? item.text : "";
+  let truncated = item.textTruncated === true;
+  let nextOffset = typeof item.nextTextOffset === "number" ? item.nextTextOffset : undefined;
+  const seenOffsets = new Set<number>();
+
+  while (truncated) {
+    if (!item.itemId || nextOffset === undefined || seenOffsets.has(nextOffset)) {
+      throw new Error(
+        `Truncated t3_submit_output activity item '${item.itemId ?? "unknown"}' on thread '${threadId}' cannot be fully read.`,
+      );
+    }
+    seenOffsets.add(nextOffset);
+    const chunk = await client.callTool("t3_thread_read", {
+      threadId,
+      view: "activity",
+      itemId: item.itemId,
+      textOffset: nextOffset,
+      maxCharsPerItem: 20_000,
+    });
+    const chunkItem =
+      (chunk as { item?: ActivityItem }).item ??
+      (Array.isArray((chunk as { items?: unknown }).items)
+        ? ((chunk as { items: ReadonlyArray<ActivityItem> }).items.find((i) => i.itemId === item.itemId) ??
+          (chunk as { items: ReadonlyArray<ActivityItem> }).items[0])
+        : undefined);
+    const piece =
+      typeof (chunk as { text?: unknown }).text === "string"
+        ? (chunk as { text: string }).text
+        : typeof chunkItem?.text === "string"
+          ? chunkItem.text
+          : "";
+    if (piece.length === 0) {
+      throw new Error(
+        `Truncated t3_submit_output activity item '${item.itemId}' on thread '${threadId}' returned empty continuation at offset ${nextOffset}.`,
+      );
+    }
+    fullText += piece;
+    truncated = (chunk as { textTruncated?: unknown }).textTruncated === true || chunkItem?.textTruncated === true;
+    nextOffset =
+      typeof (chunk as { nextTextOffset?: unknown }).nextTextOffset === "number"
+        ? (chunk as { nextTextOffset: number }).nextTextOffset
+        : typeof chunkItem?.nextTextOffset === "number"
+          ? chunkItem.nextTextOffset
+          : undefined;
+  }
+
+  return fullText;
+}
+
+function hasObjectErrorFlag(obj: Record<string, unknown>): boolean {
+  if (obj.isError === true || obj.accepted === false || obj.ok === false) return true;
+  if (typeof obj.error === "string" && obj.error.trim().length > 0) return true;
+  if (typeof obj.error === "object" && obj.error !== null) return true;
+  if (typeof obj.structuredContent === "object" && obj.structuredContent !== null && !Array.isArray(obj.structuredContent)) {
+    if (hasObjectErrorFlag(obj.structuredContent as Record<string, unknown>)) return true;
+  }
+  if (Array.isArray(obj.content)) {
+    for (const block of obj.content) {
+      if (typeof block !== "object" || block === null) continue;
+      const b = block as Record<string, unknown>;
+      if (b.isError === true) return true;
+      if (typeof b.text === "string" && b.text.trim().startsWith("{")) {
+        try {
+          const inner = JSON.parse(b.text) as unknown;
+          if (typeof inner === "object" && inner !== null && !Array.isArray(inner)) {
+            if (hasObjectErrorFlag(inner as Record<string, unknown>)) return true;
+          }
+        } catch {
+          // Non-JSON text block.
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function isConfirmedAcceptedSubmission(item: ActivityItem, fullText: string): boolean {
+  if (item.status !== "completed" || item.isError === true) return false;
+  if (item.type === "output_submitted") {
+    if (fullText.trim().startsWith("{")) {
+      const parsed = JSON.parse(fullText) as unknown;
+      if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+        return !hasObjectErrorFlag(parsed as Record<string, unknown>);
+      }
+    }
+    return true;
+  }
+
+  let parsedRaw: unknown;
+  try {
+    parsedRaw = JSON.parse(fullText);
+  } catch {
+    throw new Error(
+      `Could not decode t3_submit_output activity item '${item.itemId ?? "unknown"}' JSON text.`,
+    );
+  }
+  if (typeof parsedRaw !== "object" || parsedRaw === null || Array.isArray(parsedRaw)) {
+    return false;
+  }
+  const parsed = parsedRaw as Record<string, unknown>;
+  if (hasObjectErrorFlag(parsed)) return false;
+
+  const toolResult =
+    parsed.output !== undefined
+      ? parsed.output
+      : parsed.result !== undefined
+        ? parsed.result
+        : parsed.response;
+
+  if (toolResult !== undefined) {
+    if (toolResult === null) return false;
+    if (typeof toolResult === "object" && !Array.isArray(toolResult)) {
+      return !hasObjectErrorFlag(toolResult as Record<string, unknown>);
+    }
+    if (typeof toolResult === "string") {
+      if (toolResult.trim().startsWith("{")) {
+        try {
+          const inner = JSON.parse(toolResult) as unknown;
+          if (typeof inner === "object" && inner !== null && !Array.isArray(inner)) {
+            return !hasObjectErrorFlag(inner as Record<string, unknown>);
+          }
+        } catch {
+          return false;
+        }
+      }
+      return !/\b(?:rejected|validation error|schema error|isError)\b/iu.test(toolResult);
+    }
+    return false;
+  }
+
+  return parsed.accepted === true || parsed.ok === true || parsed.isError === false;
 }
 
 async function verifySingleAcceptedSubmission(
@@ -307,9 +492,23 @@ async function verifySingleAcceptedSubmission(
       : [];
 
     for (const item of items) {
-      if (targetRunId && typeof item.runId === "string" && item.runId !== targetRunId) continue;
-      if (!isSubmitOutputToolItem(item)) continue;
-      if (item.status === "completed" && item.isError !== true) {
+      if (!targetRunId) {
+        throw new Error(`Cannot verify single submission for checker '${role}' without target runId.`);
+      }
+      if (item.runId !== targetRunId) continue;
+      if (item.status !== "completed" || item.isError === true) continue;
+      if (typeof item.type !== "string" || !SUBMIT_OUTPUT_ITEM_TYPES.has(item.type)) continue;
+      let isSubmit = isSubmitOutputToolItem(item);
+      let fullText: string | undefined;
+      if (!isSubmit && item.textTruncated === true && typeof item.text === "string" && !/"(?:toolName|name)"\s*:/u.test(item.text)) {
+        fullText = await readFullActivityItemText(client, threadId, item);
+        isSubmit = isSubmitOutputToolItem({ ...item, text: fullText });
+      }
+      if (!isSubmit) continue;
+      if (fullText === undefined) {
+        fullText = await readFullActivityItemText(client, threadId, item);
+      }
+      if (isConfirmedAcceptedSubmission(item, fullText)) {
         acceptedCount += 1;
       }
     }
@@ -356,7 +555,20 @@ async function cleanupCheckerResources(
 ): Promise<void> {
   try {
     if (ctx.projectId) {
-      await deleteProject(client, ctx.projectId, true);
+      try {
+        await deleteProject(client, ctx.projectId, true);
+      } catch (err) {
+        if (err instanceof McpToolError) {
+          const registered = await listRegisteredProjects(client);
+          const stillExists = registered.some((p) => p.id === ctx.projectId);
+          if (stillExists) {
+            throw err;
+          }
+          // Confirmed absent in T3 project list; treat cleanup as complete.
+        } else {
+          throw err;
+        }
+      }
     }
   } finally {
     if (ctx.checkoutDir && existsSync(ctx.checkoutDir)) {
@@ -512,15 +724,40 @@ export async function runChecker<R extends CheckerRole>(
   let primaryError: unknown;
 
   try {
-    if (!projectId) {
+    if (!checkoutDir) {
       const checkout = createIsolatedCheckout(params.repoRoot, commitSha, workRoot);
       checkoutDir = checkout.checkoutDir;
 
-      const created = await createProject(client, {
-        title: `fullsend-checker-${params.runId}-${brief.briefId}`,
-        workspaceRoot: checkoutDir,
+      // Journal checkout BEFORE project registration so a lost create reply can reconcile by workspaceRoot.
+      appendNextCheckerJournal(journalPath, params.runId, "checker_prepared", clientRequestId, {
+        role,
+        briefId: brief.briefId,
+        briefSha256: brief.briefSha256,
+        requestSha256: brief.requestSha256,
+        baseSha: effectiveBaseSha,
+        commitSha,
+        clientRequestId,
+        checkoutDir,
+        modelSelection: pinnedModelSelection,
+        provider: pinnedModelSelection.provider,
+        model: pinnedModelSelection.model,
       });
-      projectId = created.id;
+      preparedJournaled = true;
+    }
+
+    if (!projectId) {
+      // Preserve checkout if project registration commits before reply is received.
+      retainForResume = true;
+      let resolvedProjectId =
+        existing && !existing.projectId ? await findProjectByWorkspaceRoot(client, checkoutDir) : null;
+      if (!resolvedProjectId) {
+        const created = await createProject(client, {
+          title: `fullsend-checker-${params.runId}-${brief.briefId}`,
+          workspaceRoot: checkoutDir,
+        });
+        resolvedProjectId = created.id;
+      }
+      projectId = resolvedProjectId;
 
       // Persist project + checkout BEFORE launch so ambiguous launch retries reuse the original project.
       appendNextCheckerJournal(journalPath, params.runId, "checker_prepared", clientRequestId, {
@@ -538,26 +775,22 @@ export async function runChecker<R extends CheckerRole>(
         model: pinnedModelSelection.model,
       });
       preparedJournaled = true;
+      retainForResume = false;
     }
 
     if (!threadId) {
-      let launched: Record<string, unknown>;
-      try {
-        launched = await launchGuardedThread(client, capabilities, {
-          projectId,
-          title: `fullsend-${role}-${brief.briefId}`,
-          modelSelection: pinnedModelSelection,
-          runtimeMode: params.runtimeMode ?? "auto",
-          workspaceStrategy: { type: "root" },
-          clientRequestId,
-          outputSchema: getCheckerOutputSchema(role),
-          message: verified.briefText,
-        });
-      } catch (launchErr) {
-        // Launch outcome is unknown (server may have accepted before transport/reply failed); retain project + checkout for safe retry.
-        retainForResume = true;
-        throw launchErr;
-      }
+      // Preserve prepared project and checkout until launch supplies a valid threadId and checker_started is journaled.
+      retainForResume = true;
+      const launched = await launchGuardedThread(client, capabilities, {
+        projectId,
+        title: `fullsend-${role}-${brief.briefId}`,
+        modelSelection: pinnedModelSelection,
+        runtimeMode: params.runtimeMode ?? "auto",
+        workspaceStrategy: { type: "root" },
+        clientRequestId,
+        outputSchema: getCheckerOutputSchema(role),
+        message: verified.briefText,
+      });
       if (launched.deduplicated === true) reattached = true;
       threadId = typeof launched.threadId === "string" && launched.threadId.trim() ? launched.threadId.trim() : "";
       if (!threadId) {
@@ -565,7 +798,6 @@ export async function runChecker<R extends CheckerRole>(
       }
       threadRunId = typeof launched.runId === "string" && launched.runId.trim() ? launched.runId.trim() : undefined;
 
-      retainForResume = true;
       appendNextCheckerJournal(journalPath, params.runId, "checker_started", clientRequestId, {
         role,
         briefId: brief.briefId,

@@ -16,7 +16,7 @@ import { join } from "node:path";
 import { assembleBrief, BRIEF_SEPARATOR, CLAIMS_HEADING, verifyBriefIntegrity } from "./brief.ts";
 import { createIsolatedCheckout, runChecker } from "./checker.ts";
 import { DEFAULT_FAKE_CAPABILITIES, startFakeT3Server } from "./fake_t3.ts";
-import { captureRequestVerbatim, replayJournal, resolveRunPaths, sha256Bytes } from "./journal.ts";
+import { captureRequestVerbatim, type CheckerRunRecord, replayJournal, resolveRunPaths, sha256Bytes } from "./journal.ts";
 import { loadLockFile } from "./lock.ts";
 import {
   CheckerOutputValidationError,
@@ -24,7 +24,7 @@ import {
   type ReviewerOutput,
   validateCheckerOutput,
 } from "./schemas.ts";
-import { getFileModeOctal, McpClient } from "./t3.ts";
+import { getFileModeOctal, McpClient, type McpToolCaller } from "./t3.ts";
 
 const EXPECTED_CLAIMS_HEADING = "Builder's claims: unverified, challenge them";
 const EXPECTED_REVIEWER_INSTRUCTIONS = [
@@ -920,9 +920,13 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
     }
   });
 
-  test("S1/S2: requires strictly one accepted submission across paginated activity and binds reviewer SHAs to verified brief on fresh and cached runs", async () => {
+  test("S1/S2: requires strictly one accepted submission across paginated/truncated activity and binds reviewer SHAs to verified brief on fresh and cached runs", async () => {
     const tmp = mkdtempSync(join(tmpdir(), "tstack-pr2-s1-s2-"));
-    const fakeT3 = startFakeT3Server({ requireRegisteredProject: true, activityPageSize: 2 });
+    const fakeT3 = startFakeT3Server({
+      requireRegisteredProject: true,
+      activityPageSize: 2,
+      activityMaxCharsPerItem: 120,
+    });
     const client = new McpClient({ mcpUrl: fakeT3.mcpUrl, token: fakeT3.token });
     try {
       const repoDir = join(tmp, "repo");
@@ -1017,7 +1021,8 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
       ).rejects.toThrow(/Expected exactly 1 accepted t3_submit_output submission.*observed 0/u);
       expect(fakeT3.projects.size).toBe(0);
 
-      // S1c: One rejected/failed attempt followed by one accepted submission succeeds.
+      // S1c: A T3-rejected submission marked status="completed" with output.isError=true past the truncation boundary,
+      // plus an extra accepted submission belonging to a different runId, followed by one accepted submission for the target run succeeds.
       const retryOkBrief = assembleBrief({
         runDir: run.runDir,
         expectedRequestSha256: run.requestSha256,
@@ -1029,10 +1034,16 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
       fakeT3.injectFault("t3_thread_launch", {
         kind: "activity_submissions",
         submissions: [
-          { status: "failed", output: { bad: true } },
+          {
+            status: "completed",
+            output: { bad: "x".repeat(200) },
+            toolOutput: { isError: true, error: "schema validation failed" },
+          },
+          { status: "completed", output: blockerOut, runId: "other-run-id" },
           { status: "completed", output: approveOut },
         ],
       });
+      const callsBeforeTrunc = fakeT3.calls.length;
       const okRes = await runChecker({
         runId: "fs-s1-s2",
         runDir: run.runDir,
@@ -1045,6 +1056,16 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
         client,
       });
       expect(okRes.output).toEqual(approveOut);
+      // Verify continuation reads (itemId + textOffset) fetched both target-run truncated submissions and skipped other-run items.
+      const continuationItemIds = [
+        ...new Set(
+          fakeT3.calls
+            .slice(callsBeforeTrunc)
+            .filter((c) => c.toolName === "t3_thread_read" && typeof c.args.itemId === "string")
+            .map((c) => String(c.args.itemId)),
+        ),
+      ].sort();
+      expect(continuationItemIds).toEqual([`${okRes.threadId}:submit:1`, `${okRes.threadId}:submit:3`]);
       expect(fakeT3.projects.size).toBe(0);
 
       // S2a: Omitting baseSha still rejects reviewer output whose reviewed_base disagrees with the verified brief.
@@ -1160,9 +1181,9 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
     }
   });
 
-  test("S3/S4/S5: preserves project on unknown launch reply, enforces modelSelection+options on retry, and retries pending cleanup", async () => {
+  test("S3/S4/S5/S6: pre-journals checkout & project, preserves on dropped/empty launch, enforces lock options, reconciles create/delete drops", async () => {
     const tmp = mkdtempSync(join(tmpdir(), "tstack-pr2-s3-s4-s5-"));
-    const fakeT3 = startFakeT3Server({ requireRegisteredProject: true });
+    const fakeT3 = startFakeT3Server({ requireRegisteredProject: true, projectListPageSize: 1 });
     const client = new McpClient({ mcpUrl: fakeT3.mcpUrl, token: fakeT3.token });
     try {
       const repoDir = join(tmp, "repo");
@@ -1177,7 +1198,8 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
       };
       fakeT3.setDefaultOutput(approveOut);
 
-      // S3: Server accepts t3_thread_launch then drops HTTP reply before client receives it.
+      // S3a: Server accepts t3_thread_launch then drops HTTP reply before client receives it.
+      // Assert journal ALREADY contains projectId + checkoutDir BEFORE t3_thread_launch is forwarded.
       const s3Brief = assembleBrief({
         runDir: run.runDir,
         expectedRequestSha256: run.requestSha256,
@@ -1186,6 +1208,16 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
         baseSha,
         headSha,
       });
+      const s3Key = "fullsend:fs-s3-s4-s5:checker:reviewer:s3-drop-launch";
+      let preparedBeforeLaunch: CheckerRunRecord | undefined;
+      const s3SpyClient: McpToolCaller = {
+        callTool(name, args) {
+          if (name === "t3_thread_launch" && preparedBeforeLaunch === undefined) {
+            preparedBeforeLaunch = replayJournal(run.journalPath).state.checkers[s3Key];
+          }
+          return client.callTool(name, args);
+        },
+      };
       fakeT3.injectFault("t3_thread_launch", { kind: "drop_after_launch", status: 502 });
       await expect(
         runChecker({
@@ -1198,17 +1230,17 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
           brief: s3Brief,
           lock,
           capabilities: DEFAULT_FAKE_CAPABILITIES,
-          client,
+          client: s3SpyClient,
         }),
       ).rejects.toThrow(/502/u);
 
-      // Project + checkout are preserved in checker_prepared; fake rejects cross-project replay of same clientRequestId.
       expect(fakeT3.createdProjects.length).toBe(1);
       expect(fakeT3.projects.size).toBe(1);
       const preparedProject = fakeT3.createdProjects[0]!;
+      expect(preparedBeforeLaunch?.status).toBe("prepared");
+      expect(preparedBeforeLaunch?.projectId).toBe(preparedProject.id);
+      expect(preparedBeforeLaunch?.checkoutDir).toBe(preparedProject.workspaceRoot);
       expect(existsSync(preparedProject.workspaceRoot!)).toBe(true);
-      const s3Key = "fullsend:fs-s3-s4-s5:checker:reviewer:s3-drop-launch";
-      expect(replayJournal(run.journalPath).state.checkers[s3Key]?.status).toBe("prepared");
 
       const decoyProj = await client.callTool<{ id: string }>("t3_project_create", {
         title: "decoy-cross-project",
@@ -1246,6 +1278,113 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
       expect(fakeT3.projects.size).toBe(0);
       expect(existsSync(preparedProject.workspaceRoot!)).toBe(false);
       expect(replayJournal(run.journalPath).state.checkers[s3Key]?.cleanedUp).toBe(true);
+
+      // S3b: Empty launch reply ({}) after server accepts launch preserves project & checkout for deduplicated retry.
+      const s3EmptyBrief = assembleBrief({
+        runDir: run.runDir,
+        expectedRequestSha256: run.requestSha256,
+        role: "reviewer",
+        briefId: "s3-empty-launch",
+        baseSha,
+        headSha,
+      });
+      const projectsBeforeEmpty = fakeT3.createdProjects.length;
+      fakeT3.injectFault("t3_thread_launch", { kind: "empty_launch_reply" });
+      await expect(
+        runChecker({
+          runId: "fs-s3-s4-s5",
+          runDir: run.runDir,
+          repoRoot: repoDir,
+          role: "reviewer",
+          commitSha: headSha,
+          baseSha,
+          brief: s3EmptyBrief,
+          lock,
+          capabilities: DEFAULT_FAKE_CAPABILITIES,
+          client,
+        }),
+      ).rejects.toThrow(/returned no threadId/u);
+      expect(fakeT3.projects.size).toBe(1);
+      const emptyLaunchProj = fakeT3.createdProjects[projectsBeforeEmpty]!;
+      expect(existsSync(emptyLaunchProj.workspaceRoot!)).toBe(true);
+      const s3EmptyRetry = await runChecker({
+        runId: "fs-s3-s4-s5",
+        runDir: run.runDir,
+        repoRoot: repoDir,
+        role: "reviewer",
+        commitSha: headSha,
+        baseSha,
+        brief: s3EmptyBrief,
+        lock,
+        capabilities: DEFAULT_FAKE_CAPABILITIES,
+        client,
+      });
+      expect(s3EmptyRetry.reattached).toBe(true);
+      expect(s3EmptyRetry.projectId).toBe(emptyLaunchProj.id);
+      expect(fakeT3.createdProjects.length).toBe(projectsBeforeEmpty + 1);
+      expect(fakeT3.projects.size).toBe(0);
+      expect(existsSync(emptyLaunchProj.workspaceRoot!)).toBe(false);
+
+      // S6: Checkout is journaled BEFORE t3_project_create; if create commits then reply drops, retry reconciles by workspaceRoot.
+      const s6Brief = assembleBrief({
+        runDir: run.runDir,
+        expectedRequestSha256: run.requestSha256,
+        role: "reviewer",
+        briefId: "s6-drop-create",
+        baseSha,
+        headSha,
+      });
+      const s6Key = "fullsend:fs-s3-s4-s5:checker:reviewer:s6-drop-create";
+      let preparedBeforeCreate: CheckerRunRecord | undefined;
+      const s6SpyClient: McpToolCaller = {
+        callTool(name, args) {
+          if (name === "t3_project_create" && preparedBeforeCreate === undefined) {
+            preparedBeforeCreate = replayJournal(run.journalPath).state.checkers[s6Key];
+          }
+          return client.callTool(name, args);
+        },
+      };
+      const projectsBeforeS6 = fakeT3.createdProjects.length;
+      fakeT3.injectFault("t3_project_create", { kind: "drop_after_create", status: 502 });
+      await expect(
+        runChecker({
+          runId: "fs-s3-s4-s5",
+          runDir: run.runDir,
+          repoRoot: repoDir,
+          role: "reviewer",
+          commitSha: headSha,
+          baseSha,
+          brief: s6Brief,
+          lock,
+          capabilities: DEFAULT_FAKE_CAPABILITIES,
+          client: s6SpyClient,
+        }),
+      ).rejects.toThrow(/502/u);
+
+      expect(fakeT3.createdProjects.length).toBe(projectsBeforeS6 + 1);
+      const s6CreatedProj = fakeT3.createdProjects[projectsBeforeS6]!;
+      expect(preparedBeforeCreate?.status).toBe("prepared");
+      expect(preparedBeforeCreate?.checkoutDir).toBe(s6CreatedProj.workspaceRoot);
+      expect(preparedBeforeCreate?.projectId).toBeUndefined();
+      expect(existsSync(s6CreatedProj.workspaceRoot!)).toBe(true);
+
+      // Retry adopts s6CreatedProj via paginated t3_project_list without creating a second project.
+      const s6Res = await runChecker({
+        runId: "fs-s3-s4-s5",
+        runDir: run.runDir,
+        repoRoot: repoDir,
+        role: "reviewer",
+        commitSha: headSha,
+        baseSha,
+        brief: s6Brief,
+        lock,
+        capabilities: DEFAULT_FAKE_CAPABILITIES,
+        client,
+      });
+      expect(s6Res.projectId).toBe(s6CreatedProj.id);
+      expect(fakeT3.createdProjects.length).toBe(projectsBeforeS6 + 1);
+      expect(fakeT3.projects.size).toBe(0);
+      expect(existsSync(s6CreatedProj.workspaceRoot!)).toBe(false);
 
       // S4: Changing role lock options (reasoningEffort: high -> low) must refuse reusing an in-flight or completed run.
       const s4Brief = assembleBrief({
@@ -1393,6 +1532,50 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
       });
       expect(s5CachedRes.reattached).toBe(true);
       expect(fakeT3.calls.filter((c) => c.toolName === "t3_project_delete").length).toBe(deletesAfterClean);
+
+      // S5b: Project deleted on server before reply drops -> retry gets "Unknown project", confirms absence via t3_project_list, journals cleanup, and returns cached result.
+      const s5DropBrief = assembleBrief({
+        runDir: run.runDir,
+        expectedRequestSha256: run.requestSha256,
+        role: "reviewer",
+        briefId: "s5-drop-delete",
+        baseSha,
+        headSha,
+      });
+      fakeT3.injectFault("t3_project_delete", { kind: "drop_after_delete", status: 502 });
+      await expect(
+        runChecker({
+          runId: "fs-s3-s4-s5",
+          runDir: run.runDir,
+          repoRoot: repoDir,
+          role: "reviewer",
+          commitSha: headSha,
+          baseSha,
+          brief: s5DropBrief,
+          lock,
+          capabilities: DEFAULT_FAKE_CAPABILITIES,
+          client,
+        }),
+      ).rejects.toThrow(/502/u);
+      const s5DropKey = "fullsend:fs-s3-s4-s5:checker:reviewer:s5-drop-delete";
+      expect(fakeT3.projects.size).toBe(0);
+      expect(replayJournal(run.journalPath).state.checkers[s5DropKey]?.cleanedUp).toBe(false);
+
+      const s5DropRetry = await runChecker({
+        runId: "fs-s3-s4-s5",
+        runDir: run.runDir,
+        repoRoot: repoDir,
+        role: "reviewer",
+        commitSha: headSha,
+        baseSha,
+        brief: s5DropBrief,
+        lock,
+        capabilities: DEFAULT_FAKE_CAPABILITIES,
+        client,
+      });
+      expect(s5DropRetry.reattached).toBe(true);
+      expect(s5DropRetry.output).toEqual(approveOut);
+      expect(replayJournal(run.journalPath).state.checkers[s5DropKey]?.cleanedUp).toBe(true);
     } finally {
       await client.close();
       fakeT3.stop();

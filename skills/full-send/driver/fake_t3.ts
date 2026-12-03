@@ -17,11 +17,15 @@ export type FakeFault =
   | { readonly kind: "wait_timeout"; remaining?: number }
   | { readonly kind: "invalid_output"; readonly output: unknown; readonly status?: string; remaining?: number }
   | { readonly kind: "drop_after_launch"; readonly status?: number; readonly message?: string; remaining?: number }
+  | { readonly kind: "empty_launch_reply"; remaining?: number }
+  | { readonly kind: "drop_after_create"; readonly status?: number; readonly message?: string; remaining?: number }
+  | { readonly kind: "drop_after_delete"; readonly status?: number; readonly message?: string; remaining?: number }
   | {
       readonly kind: "activity_submissions";
       readonly submissions: ReadonlyArray<{
         readonly status: "completed" | "failed";
         readonly output: unknown;
+        readonly toolOutput?: Record<string, unknown>;
         readonly runId?: string;
       }>;
       readonly extraPaddingItems?: number;
@@ -74,6 +78,7 @@ export interface FakeT3Options {
   readonly initialProjects?: ReadonlyArray<FakeProjectRecord>;
   readonly projectListPageSize?: number;
   readonly activityPageSize?: number;
+  readonly activityMaxCharsPerItem?: number;
 }
 
 export const DEFAULT_FAKE_CAPABILITIES: OrchestratorCapabilities = {
@@ -162,6 +167,7 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
   const waitDelayMs = opts.waitDelayMs ?? 0;
   const projectListPageSize = opts.projectListPageSize ?? 50;
   const activityPageSize = opts.activityPageSize ?? 100;
+  const activityMaxCharsPerItem = opts.activityMaxCharsPerItem ?? 20_000;
 
   const activeSessions = new Set<string>();
   const calls: FakeToolCallRecord[] = [];
@@ -348,6 +354,11 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
                 }
               }
               const pos = activityItems.length;
+              const toolOutput =
+                sub.toolOutput ??
+                (sub.status === "completed"
+                  ? { isError: false, accepted: true }
+                  : { isError: true, error: "submission rejected" });
               activityItems.push({
                 position: pos,
                 itemId: `${threadId}:submit:${pos}`,
@@ -358,9 +369,10 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
                 text: JSON.stringify({
                   toolName: "t3-code.t3_submit_output",
                   input: { json: JSON.stringify(sub.output) },
+                  output: toolOutput,
                 }),
               });
-              if (sub.status === "completed") {
+              if (sub.status === "completed" && toolOutput.isError !== true) {
                 computedOutput = structuredClone(sub.output);
               }
             }
@@ -375,6 +387,7 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
               text: JSON.stringify({
                 toolName: "t3-code.t3_submit_output",
                 input: { json: JSON.stringify(computedOutput) },
+                output: { isError: false, accepted: true },
               }),
             });
           }
@@ -406,6 +419,9 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
             return new Response(fault.message ?? "dropped reply after launch accepted", {
               status: fault.status ?? 502,
             });
+          }
+          if (fault?.kind === "empty_launch_reply") {
+            return ok({});
           }
           return ok({
             threadId,
@@ -496,6 +512,33 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
             latestRunId: thread.runId,
           };
           if (view === "activity") {
+            const maxChars =
+              typeof args.maxCharsPerItem === "number" && Number.isInteger(args.maxCharsPerItem) && args.maxCharsPerItem > 0
+                ? Math.min(args.maxCharsPerItem, activityMaxCharsPerItem)
+                : activityMaxCharsPerItem;
+            if (typeof args.itemId === "string" && args.itemId) {
+              const target = thread.activityItems.find((item) => item.itemId === args.itemId);
+              if (!target) return toolErr(`Unknown activity item '${args.itemId}'.`);
+              const offset =
+                typeof args.textOffset === "number" && Number.isInteger(args.textOffset) && args.textOffset >= 0
+                  ? args.textOffset
+                  : 0;
+              const slice = target.text.slice(offset, offset + maxChars);
+              const nextTextOffset = offset + slice.length < target.text.length ? offset + slice.length : null;
+              return ok({
+                ...threadMeta,
+                thread: threadMeta,
+                item: {
+                  ...target,
+                  text: slice,
+                  textTruncated: nextTextOffset !== null,
+                  nextTextOffset,
+                },
+                text: slice,
+                textTruncated: nextTextOffset !== null,
+                nextTextOffset,
+              });
+            }
             const afterPosition =
               typeof args.afterPosition === "number" && Number.isInteger(args.afterPosition) ? args.afterPosition : -1;
             const limit =
@@ -503,7 +546,16 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
                 ? Math.min(args.limit, activityPageSize)
                 : activityPageSize;
             const matching = thread.activityItems.filter((item) => item.position > afterPosition);
-            const page = matching.slice(0, limit);
+            const page = matching.slice(0, limit).map((item) => {
+              const slice = item.text.slice(0, maxChars);
+              const truncated = slice.length < item.text.length;
+              return {
+                ...item,
+                text: slice,
+                textTruncated: truncated,
+                nextTextOffset: truncated ? slice.length : null,
+              };
+            });
             const hasMore = matching.length > page.length;
             const nextPosition = page.length > 0 ? page.at(-1)!.position : afterPosition;
             return ok({
@@ -534,6 +586,11 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
           };
           projects.set(id, rec);
           createdProjects.push(rec);
+          if (fault?.kind === "drop_after_create") {
+            return new Response(fault.message ?? "dropped reply after project create", {
+              status: fault.status ?? 502,
+            });
+          }
           return ok({ id: rec.id, title: rec.title, workspaceRoot: rec.workspaceRoot });
         }
 
@@ -542,6 +599,11 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
           if (!projects.delete(projectId)) return toolErr(`Unknown project '${projectId}'.`);
           deletedProjectIds.push(projectId);
           deletedProjectIdSet.add(projectId);
+          if (fault?.kind === "drop_after_delete") {
+            return new Response(fault.message ?? "dropped reply after project delete", {
+              status: fault.status ?? 502,
+            });
+          }
           return ok({ deleted: true, projectId });
         }
 
