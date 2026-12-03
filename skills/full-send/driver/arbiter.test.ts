@@ -1,11 +1,13 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   assertThirdFamilyArbiter,
   computeFindingKey,
   evaluateArbiterRuling,
+  filterSettledDismissals,
+  matchesSettledDismissal,
   runArbiter,
   ThirdFamilyViolationError,
   UpheldBlockerRedisputeError,
@@ -51,8 +53,80 @@ const LEGACY_MEMMGR_PRECEDENT_TEXT =
 const POSIX_REALLOC_PRECEDENT: ArbiterPrecedentCitation = {
   kind: "standard",
   reference: "POSIX realloc",
-  behavior: "Leaves the original source block untouched when reallocation fails",
+  behavior: "Returns null and leaves the original source block intact when a nonzero resize fails to allocate",
 };
+const POSIX_FAILED_RESIZE_DECISION =
+  "Preserve the original source block unchanged when a nonzero resize fails to allocate";
+
+const BUGGY_FAILING_RESIZE_MEMMGR = [
+  "export class MemMgr {",
+  "  private nextHandle = 1;",
+  "  private readonly blocks = new Map<number, number[]>();",
+  "  constructor(private readonly maxCapacity: number) {}",
+  "",
+  "  alloc(initial: ReadonlyArray<number>): number {",
+  "    const handle = this.nextHandle++;",
+  "    this.blocks.set(handle, [...initial]);",
+  "    return handle;",
+  "  }",
+  "",
+  "  read(handle: number): ReadonlyArray<number> | undefined {",
+  "    return this.blocks.get(handle);",
+  "  }",
+  "",
+  "  resize(handle: number, newSize: number): number | null {",
+  "    const source = this.blocks.get(handle);",
+  "    if (!source) return null;",
+  "    this.blocks.delete(handle);",
+  "    if (newSize > this.maxCapacity) return null;",
+  "    const resized = Array.from({ length: newSize }, (_, idx) => (idx < source.length ? source[idx]! : 0));",
+  "    const next = this.nextHandle++;",
+  "    this.blocks.set(next, resized);",
+  "    return next;",
+  "  }",
+  "}",
+  "",
+].join("\n");
+
+const FIXED_FAILING_RESIZE_MEMMGR = [
+  "export class MemMgr {",
+  "  private nextHandle = 1;",
+  "  private readonly blocks = new Map<number, number[]>();",
+  "  constructor(private readonly maxCapacity: number) {}",
+  "",
+  "  alloc(initial: ReadonlyArray<number>): number {",
+  "    const handle = this.nextHandle++;",
+  "    this.blocks.set(handle, [...initial]);",
+  "    return handle;",
+  "  }",
+  "",
+  "  read(handle: number): ReadonlyArray<number> | undefined {",
+  "    return this.blocks.get(handle);",
+  "  }",
+  "",
+  "  resize(handle: number, newSize: number): number | null {",
+  "    const source = this.blocks.get(handle);",
+  "    if (!source || newSize <= 0 || newSize > this.maxCapacity) return null;",
+  "    const resized = Array.from({ length: newSize }, (_, idx) => (idx < source.length ? source[idx]! : 0));",
+  "    this.blocks.delete(handle);",
+  "    const next = this.nextHandle++;",
+  "    this.blocks.set(next, resized);",
+  "    return next;",
+  "  }",
+  "}",
+  "",
+].join("\n");
+
+function makeFailedNonzeroResizeBlocker(id = "B1", line = 19): ReviewerFinding {
+  return {
+    id,
+    severity: "blocker",
+    file: "src/memmgr.ts",
+    line,
+    summary: "Failed nonzero resize frees source block instead of preserving it",
+    claim_challenged: null,
+  };
+}
 
 function runGit(args: ReadonlyArray<string>, cwd?: string): string {
   const proc = Bun.spawnSync(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
@@ -330,7 +404,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
     }
   });
 
-  test("V2 W4 sibling (ambiguous + precedent + reversible + builder agreement): records decision in 'Decisions made for you' and carries dismissal forward across a real line shift", async () => {
+  test("V2 W4 sibling (ambiguous + precedent + reversible + builder agreement): records decision in 'Decisions made for you' and carries dismissal forward when another file changes", async () => {
     const { lock } = loadLockFile();
     const env = makeTempEnv("v2-w4-ambiguous-decided");
 
@@ -353,12 +427,12 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
     expect(legacyMgr.read(h3)).toEqual([10, 20]);
     expect(legacyMgr.read(h2)).toBeUndefined();
 
-    const shiftedContent = [
-      ...Array.from({ length: 13 }, (_, idx) => `// helper line ${idx + 1}`),
-      "export function resize(handle: number, newSize: number): number { return handle + newSize; }",
-      "",
-    ].join("\n");
-    const headSha2 = env.repo.commitChange("src/memmgr.ts", shiftedContent, "add helper comments shifting resize to line 14");
+    // Commit an edit to a DIFFERENT file (README.md); src/memmgr.ts stays byte-for-byte unchanged across commits.
+    const headSha2 = env.repo.commitChange(
+      "README.md",
+      "# memmgr\n\nSee src/memmgr.ts for memmgr_resize.\n",
+      "document resize entry point in README",
+    );
     const expectedDecision = "Permit resize to purge its own source block following original memmgr";
     const expectedPrecedent = LEGACY_MEMMGR_PRECEDENT;
     const briefs: string[] = [];
@@ -393,20 +467,20 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
               {
                 id: "S1",
                 severity: "should",
-                file: "src/memmgr.ts",
+                file: "README.md",
                 line: 1,
-                summary: "Add header documentation comments",
+                summary: "Add resize usage notes",
                 claim_challenged: null,
               },
             ],
           } satisfies ReviewerOutput;
         }
-        // Round 2 on headSha2 re-raises the same defect whose source line shifted from line 1 to line 14!
+        // Round 2 on headSha2 re-raises the same defect on byte-for-byte unchanged src/memmgr.ts:1.
         return {
           verdict: "CHANGES",
           reviewed_base: env.repo.baseSha,
           reviewed_head: headSha2,
-          findings: [makeV2W4Blocker("B-AGAIN", 14)],
+          findings: [makeV2W4Blocker("B-AGAIN", 1)],
         } satisfies ReviewerOutput;
       },
     });
@@ -495,14 +569,15 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
     }
   });
 
-  test("ambiguous + precedent + reversible + reviewer agreement: records decision and upholds blocker requiring fix through proof", async () => {
+  test("ambiguous + precedent + reversible + reviewer agreement: records decision for failed nonzero resize and upholds blocker requiring fix through proof", async () => {
     const { lock } = loadLockFile();
     const env = makeTempEnv("ambiguous-decided-reviewer");
-    const headSha2 = env.repo.commitChange(
+    const buggyHeadSha = env.repo.commitChange(
       "src/memmgr.ts",
-      "export function resize(handle: number, newSize: number): number { return Math.max(0, handle + newSize); }\n",
-      "fix upheld ambiguous blocker",
+      BUGGY_FAILING_RESIZE_MEMMGR,
+      "implement memmgr resize that deletes source before capacity check",
     );
+    let fixedHeadSha = "";
     let reviewerCount = 0;
     let onFixCalled = false;
 
@@ -517,8 +592,8 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
             precedent_establishes_reading: true,
             precedent_cited: POSIX_REALLOC_PRECEDENT,
             reversible: true,
-            decision: "Preserve source block during resize following POSIX realloc precedent",
-            reason: "POSIX realloc precedent favors preserving source block and is reversible.",
+            decision: POSIX_FAILED_RESIZE_DECISION,
+            reason: "POSIX realloc precedent leaves the original block untouched on failed nonzero allocation and is reversible.",
           } satisfies ArbiterOutput;
         }
         reviewerCount += 1;
@@ -526,14 +601,14 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
           return {
             verdict: "CHANGES",
             reviewed_base: env.repo.baseSha,
-            reviewed_head: env.repo.headSha1,
-            findings: [makeV2W4Blocker("B1")],
+            reviewed_head: buggyHeadSha,
+            findings: [makeFailedNonzeroResizeBlocker("B1", 19)],
           } satisfies ReviewerOutput;
         }
         return {
           verdict: "APPROVE",
           reviewed_base: env.repo.baseSha,
-          reviewed_head: headSha2,
+          reviewed_head: fixedHeadSha,
           findings: [],
         } satisfies ReviewerOutput;
       },
@@ -547,33 +622,68 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
         runDir: env.runPaths.runDir,
         repoRoot: env.repoDir,
         baseSha: env.repo.baseSha,
-        headSha: env.repo.headSha1,
+        headSha: buggyHeadSha,
         expectedRequestSha256: env.requestSha256,
         lock,
         capabilities: DEFAULT_FAKE_CAPABILITIES,
         client,
         enableArbiter: true,
         requestBuilderReply: () => ({
-          responses: [{ finding_id: "B1", action: "dispute", reason: "Source purge is fine" }],
+          responses: [
+            {
+              finding_id: "B1",
+              action: "dispute",
+              reason: "Freeing the source block on failed nonzero resize is fine",
+            },
+          ],
         }),
         onFix: (ctx) => {
           onFixCalled = true;
           expect(ctx.disputeResolution).toEqual({ action: "fix", fixFindingIds: ["B1"] });
-          return { proofPassed: true, headSha: headSha2 };
+          fixedHeadSha = env.repo.commitChange(
+            "src/memmgr.ts",
+            FIXED_FAILING_RESIZE_MEMMGR,
+            "preserve original source block when nonzero resize fails to allocate",
+          );
+          return { proofPassed: true, headSha: fixedHeadSha };
         },
       });
 
       expect(onFixCalled).toBe(true);
       expect(result.status).toBe("approved");
       if (result.status !== "approved") throw new Error("expected approved");
-      expect(result.headSha).toBe(headSha2);
+      expect(result.headSha).toBe(fixedHeadSha);
       expect(result.decisionsMade).toHaveLength(1);
+      expect(result.decisionsMade![0]!.decision).toBe(POSIX_FAILED_RESIZE_DECISION);
+      expect(result.decisionsMade![0]!.precedentCited).toEqual(POSIX_REALLOC_PRECEDENT);
       expect(result.decisionsMade![0]!.agreesWith).toBe("reviewer");
       expect(result.decisionsMade![0]!.agreeingFamilies).toEqual(["anthropic", "openai"]);
 
+      // Execute the fixed MemMgr at fixedHeadSha: force allocation failure on a nonzero resize and assert
+      // exact null failure result + unchanged source block contents (and normal success deallocates old handle).
+      const fixedMod = (await import(join(env.repoDir, "src", "memmgr.ts"))) as {
+        MemMgr: new (maxCapacity: number) => {
+          alloc(initial: ReadonlyArray<number>): number;
+          read(handle: number): ReadonlyArray<number> | undefined;
+          resize(handle: number, newSize: number): number | null;
+        };
+      };
+      const mgr = new fixedMod.MemMgr(4);
+      const srcHandle = mgr.alloc([10, 20, 30]);
+      expect(mgr.resize(srcHandle, 8)).toBeNull();
+      expect(mgr.read(srcHandle)).toEqual([10, 20, 30]);
+      const resizedHandle = mgr.resize(srcHandle, 2);
+      expect(resizedHandle).toBe(2);
+      expect(mgr.read(resizedHandle!)).toEqual([10, 20]);
+      expect(mgr.read(srcHandle)).toBeUndefined();
+
       const replayed = replayJournal(env.runPaths.journalPath).state;
       expect(replayed.settledDismissals).toHaveLength(0);
+      expect(replayed.arbiterRulings).toHaveLength(1);
       expect(replayed.arbiterRulings[0]!.outcome).toBe("decided_for_reviewer");
+      expect(replayed.decisionsMade).toHaveLength(1);
+      expect(replayed.decisionsMade[0]!.decision).toBe(POSIX_FAILED_RESIZE_DECISION);
+      expect(replayed.decisionsMade[0]!.precedentCited).toEqual(POSIX_REALLOC_PRECEDENT);
     } finally {
       await client.close();
       fake.stop();
@@ -1360,7 +1470,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
     }
   });
 
-  test("S1/S2/S3/S4 regressions: distinct blockers sharing summary never collide or cross-clear; persisted roundContext survives pre-ruling crash; replay rejects non-citation precedent; fix_proof_failed preserves decisionsMade", async () => {
+  test("S1 regressions (exact file-blob identity): duplicate summaries never collide or cross-clear; edits, mode changes, deletions, and symlinks invalidate carry-forward", async () => {
     const { lock } = loadLockFile();
 
     // S1: Two distinct blockers in one file sharing identical summary ("Missing null check.")
@@ -1519,18 +1629,98 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
             };
           }
           return {
-            responses: [{ finding_id: "R2-B2", action: "fix", reason: "" }],
+            responses: [
+              { finding_id: "R2-B1", action: "fix", reason: "" },
+              { finding_id: "R2-B2", action: "fix", reason: "" },
+            ],
           };
         },
         onFix: (ctx) => ({ proofPassed: true, headSha: ctx.round === 1 ? s1Head2 : s1Head3 }),
       });
       expect(s1Res.status).toBe("approved");
-      // Round 1 ran 2 distinct arbiters (B1 and B2) without colliding; Round 2 filtered R2-B1 (line 2) but kept R2-B2 (line 6)!
+      // Round 1 ran 2 distinct arbiters (B1 and B2) without colliding.
+      // Because s1Head2 modified src/nulls.ts itself, Round 2 does NOT auto-clear R2-B1 (file blob changed) AND keeps R2-B2 active.
       expect(s1ArbiterCalls).toBe(2);
       expect(s1BuilderSeenRounds).toEqual([
         { round: 1, ids: ["B1", "B2"] },
-        { round: 2, ids: ["R2-B2"] },
+        { round: 2, ids: ["R2-B1", "R2-B2"] },
       ]);
+
+      // On the UNCHANGED head s1Head1, B1's dismissal filters ONLY line 2 and NEVER cross-clears line 6 (same file + same summary).
+      const s1Replayed = replayJournal(s1Env.runPaths.journalPath).state;
+      const sameHeadFiltered = filterSettledDismissals(
+        [
+          { ...b1Null, id: "CHECK-B1" },
+          { ...b2Null, id: "CHECK-B2" },
+        ],
+        s1Replayed.settledDismissals,
+        lock,
+        s1Replayed.checkers,
+        { repoRoot: s1Env.repoDir, headSha: s1Head1 },
+      );
+      expect(sameHeadFiltered.settledFindings.map((s) => s.finding.id)).toEqual(["CHECK-B1"]);
+      expect(sameHeadFiltered.activeFindings.map((f) => f.id)).toEqual(["CHECK-B2"]);
+
+      // Verify git ls-tree exact blob identity: unrelated file change with identical src/nulls.ts blob carries forward;
+      // mode change (100644 -> 100755), deletion, or symlink (120000) returns false.
+      runGit(["checkout", s1Head1, "--", "src/nulls.ts"], s1Env.repoDir);
+      writeFileSync(join(s1Env.repoDir, "README.md"), "# nulls docs\n");
+      runGit(["add", "README.md", "src/nulls.ts"], s1Env.repoDir);
+      runGit(["commit", "-m", "edit unrelated file with identical src/nulls.ts blob"], s1Env.repoDir);
+      const unrelatedHead = runGit(["rev-parse", "HEAD"], s1Env.repoDir);
+      expect(unrelatedHead).not.toBe(s1Head1);
+      expect(
+        matchesSettledDismissal(
+          { ...b1Null, id: "CHECK-UNRELATED" },
+          s1Replayed.settledDismissals[0]!,
+          lock,
+          s1Replayed.checkers,
+          { repoRoot: s1Env.repoDir, headSha: unrelatedHead },
+        ),
+      ).toBe(true);
+
+      // Flip executable mode bit (100644 -> 100755) on identical bytes: mode change MUST invalidate!
+      runGit(["update-index", "--chmod=+x", "src/nulls.ts"], s1Env.repoDir);
+      runGit(["commit", "-m", "chmod +x src/nulls.ts"], s1Env.repoDir);
+      const chmodHead = runGit(["rev-parse", "HEAD"], s1Env.repoDir);
+      expect(
+        matchesSettledDismissal(
+          { ...b1Null, id: "CHECK-CHMOD" },
+          s1Replayed.settledDismissals[0]!,
+          lock,
+          s1Replayed.checkers,
+          { repoRoot: s1Env.repoDir, headSha: chmodHead },
+        ),
+      ).toBe(false);
+
+      // Delete src/nulls.ts: MUST return false!
+      runGit(["rm", "-f", "src/nulls.ts"], s1Env.repoDir);
+      runGit(["commit", "-m", "delete src/nulls.ts"], s1Env.repoDir);
+      const deletedHead = runGit(["rev-parse", "HEAD"], s1Env.repoDir);
+      expect(
+        matchesSettledDismissal(
+          { ...b1Null, id: "CHECK-DELETED" },
+          s1Replayed.settledDismissals[0]!,
+          lock,
+          s1Replayed.checkers,
+          { repoRoot: s1Env.repoDir, headSha: deletedHead },
+        ),
+      ).toBe(false);
+
+      // Replace src/nulls.ts with a symlink (mode 120000): MUST return false!
+      symlinkSync("../README.md", join(s1Env.repoDir, "src", "nulls.ts"));
+      runGit(["add", "src/nulls.ts"], s1Env.repoDir);
+      runGit(["commit", "-m", "replace src/nulls.ts with symlink"], s1Env.repoDir);
+      const symlinkHead = runGit(["rev-parse", "HEAD"], s1Env.repoDir);
+      expect(
+        matchesSettledDismissal(
+          { ...b1Null, id: "CHECK-SYMLINK" },
+          s1Replayed.settledDismissals[0]!,
+          lock,
+          s1Replayed.checkers,
+          { repoRoot: s1Env.repoDir, headSha: symlinkHead },
+        ),
+      ).toBe(false);
     } finally {
       await s1Client.close();
       s1Fake.stop();
@@ -2002,9 +2192,12 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
       s1PrivateFake.stop();
       s1PrivateEnv.cleanup();
     }
+  });
 
-    // (b) Pure insertion inside the enclosing scope invalidates the settled dismissal (zero exemptions);
-    // pure insertion strictly outside the scope still carries forward.
+  test("S1 regressions (in-file insertions & EOF continuation): in-scope insertion, comment lines above finding, and EOF continuation all invalidate carry-forward", async () => {
+    const { lock } = loadLockFile();
+
+    // (b) Pure insertion inside the enclosing scope invalidates the settled dismissal (zero exemptions).
     const s1InsertEnv = makeTempEnv("s1-pure-insertion-in-scope");
     const s1InsertHead1 = s1InsertEnv.repo.commitChange(
       "src/insert_scope.ts",
@@ -2153,6 +2346,281 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
       s1InsertFake.stop();
       s1InsertEnv.cleanup();
     }
+
+    // (c) Adding comments/lines strictly ABOVE the finding in the dismissed file invalidates carry-forward
+    // (byte-for-byte file-blob identity) and triggers fresh review/arbiter evaluation.
+    const s1AboveEnv = makeTempEnv("s1-edit-above-in-file");
+    const s1AboveHead1 = s1AboveEnv.repo.commitChange(
+      "src/above.ts",
+      "export function readName(user: { name: string } | null): string { return user.name; }\n",
+      "initial readName on line 1",
+    );
+    const s1AboveHead2 = s1AboveEnv.repo.commitChange(
+      "src/above.ts",
+      [
+        "// header comment line 1",
+        "// header comment line 2",
+        "export function readName(user: { name: string } | null): string { return user.name; }",
+        "",
+      ].join("\n"),
+      "insert comment lines strictly above readName",
+    );
+    const s1AboveHead3 = s1AboveEnv.repo.commitChange(
+      "src/above.ts",
+      [
+        "// header comment line 1",
+        "// header comment line 2",
+        "export function readName(user: { name: string } | null): string { return user?.name ?? ''; }",
+        "",
+      ].join("\n"),
+      "fix readName after fresh evaluation",
+    );
+    let s1AboveRevCalls = 0;
+    const s1AboveFake = startFakeT3Server({
+      requireRegisteredProject: true,
+      outputHandler: (args) => {
+        const title = String(args.title ?? "");
+        if (title.includes("fullsend-arbiter-")) {
+          return {
+            ruling: "dismiss",
+            agrees_with: "builder",
+            precedent_establishes_reading: true,
+            precedent_cited: {
+              kind: "codebase",
+              reference: "src/above.ts:1",
+              behavior: "readName callers validate user",
+            },
+            reversible: true,
+            decision: "Allow unguarded user.name in readName",
+            reason: "Caller validates user.",
+          } satisfies ArbiterOutput;
+        }
+        s1AboveRevCalls += 1;
+        if (s1AboveRevCalls === 1) {
+          return {
+            verdict: "CHANGES",
+            reviewed_base: s1AboveEnv.repo.baseSha,
+            reviewed_head: s1AboveHead1,
+            findings: [
+              {
+                id: "B1",
+                severity: "blocker",
+                file: "src/above.ts",
+                line: 1,
+                summary: "Missing null check.",
+                claim_challenged: null,
+              },
+              {
+                id: "S1",
+                severity: "should",
+                file: "src/above.ts",
+                line: 1,
+                summary: "Add header comment",
+                claim_challenged: null,
+              },
+            ],
+          } satisfies ReviewerOutput;
+        }
+        if (s1AboveRevCalls === 2) {
+          return {
+            verdict: "CHANGES",
+            reviewed_base: s1AboveEnv.repo.baseSha,
+            reviewed_head: s1AboveHead2,
+            findings: [
+              {
+                id: "R2-B1",
+                severity: "blocker",
+                file: "src/above.ts",
+                line: 3,
+                summary: "Missing null check.",
+                claim_challenged: null,
+              },
+            ],
+          } satisfies ReviewerOutput;
+        }
+        return {
+          verdict: "APPROVE",
+          reviewed_base: s1AboveEnv.repo.baseSha,
+          reviewed_head: s1AboveHead3,
+          findings: [],
+        } satisfies ReviewerOutput;
+      },
+    });
+    const s1AboveClient = new McpClient({ mcpUrl: s1AboveFake.mcpUrl, token: s1AboveFake.token });
+    const s1AboveSeen: Array<{ readonly round: number; readonly ids: ReadonlyArray<string> }> = [];
+    try {
+      await s1AboveClient.initialize();
+      const aboveRes = await runReviewLoop({
+        runId: s1AboveEnv.runPaths.runId,
+        runDir: s1AboveEnv.runPaths.runDir,
+        repoRoot: s1AboveEnv.repoDir,
+        baseSha: s1AboveEnv.repo.baseSha,
+        headSha: s1AboveHead1,
+        expectedRequestSha256: s1AboveEnv.requestSha256,
+        lock,
+        capabilities: DEFAULT_FAKE_CAPABILITIES,
+        client: s1AboveClient,
+        enableArbiter: true,
+        requestBuilderReply: (ctx) => {
+          s1AboveSeen.push({ round: ctx.round, ids: ctx.reviewOutput.findings.map((f) => f.id) });
+          if (ctx.round === 1) {
+            return {
+              responses: [
+                { finding_id: "B1", action: "dispute", reason: "Callers validate user" },
+                { finding_id: "S1", action: "fix", reason: "" },
+              ],
+            };
+          }
+          return { responses: [{ finding_id: "R2-B1", action: "fix", reason: "" }] };
+        },
+        onFix: (ctx) => ({ proofPassed: true, headSha: ctx.round === 1 ? s1AboveHead2 : s1AboveHead3 }),
+      });
+      expect(aboveRes.status).toBe("approved");
+      if (aboveRes.status !== "approved") throw new Error("expected approved");
+      expect(aboveRes.roundsUsed).toBe(3);
+      expect(s1AboveSeen).toEqual([
+        { round: 1, ids: ["B1", "S1"] },
+        { round: 2, ids: ["R2-B1"] },
+      ]);
+    } finally {
+      await s1AboveClient.close();
+      s1AboveFake.stop();
+      s1AboveEnv.cleanup();
+    }
+
+    // (d) EOF continuation (`export const render = (user) => user` + `\n  .name`) invalidates carry-forward.
+    const s1EofEnv = makeTempEnv("s1-eof-continuation");
+    const s1EofHead1 = s1EofEnv.repo.commitChange(
+      "src/eof.ts",
+      "export const render = (user: { name: string } | null) => user\n",
+      "single-line render returning user",
+    );
+    const s1EofHead2 = s1EofEnv.repo.commitChange(
+      "src/eof.ts",
+      ["export const render = (user: { name: string } | null) => user", "  .name", ""].join("\n"),
+      "append EOF property access continuing declaration",
+    );
+    const s1EofHead3 = s1EofEnv.repo.commitChange(
+      "src/eof.ts",
+      ["export const render = (user: { name: string } | null) => user", "  ?.name ?? ''", ""].join("\n"),
+      "guard EOF property access",
+    );
+    let s1EofRevCalls = 0;
+    const s1EofFake = startFakeT3Server({
+      requireRegisteredProject: true,
+      outputHandler: (args) => {
+        const title = String(args.title ?? "");
+        if (title.includes("fullsend-arbiter-")) {
+          return {
+            ruling: "dismiss",
+            agrees_with: "builder",
+            precedent_establishes_reading: true,
+            precedent_cited: {
+              kind: "codebase",
+              reference: "src/eof.ts:1",
+              behavior: "render returns null safely without dereferencing user",
+            },
+            reversible: true,
+            decision: "Allow returning nullable user on line 1",
+            reason: "Line 1 does not dereference user.",
+          } satisfies ArbiterOutput;
+        }
+        s1EofRevCalls += 1;
+        if (s1EofRevCalls === 1) {
+          return {
+            verdict: "CHANGES",
+            reviewed_base: s1EofEnv.repo.baseSha,
+            reviewed_head: s1EofHead1,
+            findings: [
+              {
+                id: "B1",
+                severity: "blocker",
+                file: "src/eof.ts",
+                line: 1,
+                summary: "Missing null check.",
+                claim_challenged: null,
+              },
+              {
+                id: "S1",
+                severity: "should",
+                file: "src/eof.ts",
+                line: 1,
+                summary: "Return user name",
+                claim_challenged: null,
+              },
+            ],
+          } satisfies ReviewerOutput;
+        }
+        if (s1EofRevCalls === 2) {
+          return {
+            verdict: "CHANGES",
+            reviewed_base: s1EofEnv.repo.baseSha,
+            reviewed_head: s1EofHead2,
+            findings: [
+              {
+                id: "R2-B1",
+                severity: "blocker",
+                file: "src/eof.ts",
+                line: 1,
+                summary: "Missing null check.",
+                claim_challenged: null,
+              },
+            ],
+          } satisfies ReviewerOutput;
+        }
+        return {
+          verdict: "APPROVE",
+          reviewed_base: s1EofEnv.repo.baseSha,
+          reviewed_head: s1EofHead3,
+          findings: [],
+        } satisfies ReviewerOutput;
+      },
+    });
+    const s1EofClient = new McpClient({ mcpUrl: s1EofFake.mcpUrl, token: s1EofFake.token });
+    const s1EofSeen: Array<{ readonly round: number; readonly ids: ReadonlyArray<string> }> = [];
+    try {
+      await s1EofClient.initialize();
+      const eofRes = await runReviewLoop({
+        runId: s1EofEnv.runPaths.runId,
+        runDir: s1EofEnv.runPaths.runDir,
+        repoRoot: s1EofEnv.repoDir,
+        baseSha: s1EofEnv.repo.baseSha,
+        headSha: s1EofHead1,
+        expectedRequestSha256: s1EofEnv.requestSha256,
+        lock,
+        capabilities: DEFAULT_FAKE_CAPABILITIES,
+        client: s1EofClient,
+        enableArbiter: true,
+        requestBuilderReply: (ctx) => {
+          s1EofSeen.push({ round: ctx.round, ids: ctx.reviewOutput.findings.map((f) => f.id) });
+          if (ctx.round === 1) {
+            return {
+              responses: [
+                { finding_id: "B1", action: "dispute", reason: "Line 1 returns user without dereference" },
+                { finding_id: "S1", action: "fix", reason: "" },
+              ],
+            };
+          }
+          return { responses: [{ finding_id: "R2-B1", action: "fix", reason: "" }] };
+        },
+        onFix: (ctx) => ({ proofPassed: true, headSha: ctx.round === 1 ? s1EofHead2 : s1EofHead3 }),
+      });
+      expect(eofRes.status).toBe("approved");
+      if (eofRes.status !== "approved") throw new Error("expected approved");
+      expect(eofRes.roundsUsed).toBe(3);
+      expect(s1EofSeen).toEqual([
+        { round: 1, ids: ["B1", "S1"] },
+        { round: 2, ids: ["R2-B1"] },
+      ]);
+    } finally {
+      await s1EofClient.close();
+      s1EofFake.stop();
+      s1EofEnv.cleanup();
+    }
+  });
+
+  test("S2/S3/S4 regressions: persisted roundContext survives pre-ruling crash; replay rejects non-establishing precedent; fix_proof_failed preserves decisionsMade", async () => {
+    const { lock } = loadLockFile();
 
     // S2: Dynamic getRoundContext proofSummary persisted on review_round_started survives crash after arbiter checker_completed before arbiter_ruling_recorded.
     const s2Env = makeTempEnv("s2-dynamic-ctx-crash-pre-ruling");
@@ -2352,8 +2820,13 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
       s3Env.cleanup();
     }
 
-    // S4: Ambiguous decided for reviewer whose fix fails proof includes decisionsMade on BOTH initial Stop and replayed Stop.
+    // S4: Ambiguous decided for reviewer (failed nonzero resize) whose fix fails proof includes decisionsMade on BOTH initial Stop and replayed Stop.
     const s4Env = makeTempEnv("s4-fix-proof-failed-decisions");
+    const s4Head1 = s4Env.repo.commitChange(
+      "src/memmgr.ts",
+      BUGGY_FAILING_RESIZE_MEMMGR,
+      "implement memmgr resize that deletes source before capacity check",
+    );
     const s4Fake = startFakeT3Server({
       requireRegisteredProject: true,
       outputHandler: (args) => {
@@ -2365,15 +2838,15 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
             precedent_establishes_reading: true,
             precedent_cited: POSIX_REALLOC_PRECEDENT,
             reversible: true,
-            decision: "Preserve source block on resize",
-            reason: "POSIX realloc precedent favors preserving source block.",
+            decision: POSIX_FAILED_RESIZE_DECISION,
+            reason: "POSIX realloc precedent leaves the original block untouched on failed nonzero allocation.",
           } satisfies ArbiterOutput;
         }
         return {
           verdict: "CHANGES",
           reviewed_base: s4Env.repo.baseSha,
-          reviewed_head: s4Env.repo.headSha1,
-          findings: [makeV2W4Blocker("B1")],
+          reviewed_head: s4Head1,
+          findings: [makeFailedNonzeroResizeBlocker("B1", 19)],
         } satisfies ReviewerOutput;
       },
     });
@@ -2385,23 +2858,29 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
         runDir: s4Env.runPaths.runDir,
         repoRoot: s4Env.repoDir,
         baseSha: s4Env.repo.baseSha,
-        headSha: s4Env.repo.headSha1,
+        headSha: s4Head1,
         expectedRequestSha256: s4Env.requestSha256,
         lock,
         capabilities: DEFAULT_FAKE_CAPABILITIES,
         client: s4Client,
         enableArbiter: true,
         requestBuilderReply: () => ({
-          responses: [{ finding_id: "B1", action: "dispute", reason: "Source purge is fine" }],
+          responses: [
+            {
+              finding_id: "B1",
+              action: "dispute",
+              reason: "Freeing the source block on failed nonzero resize is fine",
+            },
+          ],
         }),
-        onFix: () => ({ proofPassed: false, failureReason: "unit test failed" }),
+        onFix: () => ({ proofPassed: false, failureReason: "failed nonzero resize still destroyed source block" }),
       });
       expect(initialStop.status).toBe("stopped");
       if (initialStop.status !== "stopped") throw new Error("expected stopped");
       expect(initialStop.reason).toBe("fix_proof_failed");
       expect(initialStop.replayed).toBe(false);
       expect(initialStop.decisionsMade).toHaveLength(1);
-      expect(initialStop.decisionsMade![0]!.decision).toBe("Preserve source block on resize");
+      expect(initialStop.decisionsMade![0]!.decision).toBe(POSIX_FAILED_RESIZE_DECISION);
       expect(initialStop.decisionsMade![0]!.precedentCited).toEqual(POSIX_REALLOC_PRECEDENT);
 
       const replayedStop = await runReviewLoop({
@@ -2409,7 +2888,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
         runDir: s4Env.runPaths.runDir,
         repoRoot: s4Env.repoDir,
         baseSha: s4Env.repo.baseSha,
-        headSha: s4Env.repo.headSha1,
+        headSha: s4Head1,
         expectedRequestSha256: s4Env.requestSha256,
         lock,
         capabilities: DEFAULT_FAKE_CAPABILITIES,

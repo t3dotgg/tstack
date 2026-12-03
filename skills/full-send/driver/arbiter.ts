@@ -113,146 +113,53 @@ export interface FindingAnchorContext {
   readonly headSha: string;
 }
 
-const HUNK_HEADER_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/u;
+const REGULAR_FILE_BLOB_MODES = new Set(["100644", "100755"]);
+const LS_TREE_ENTRY_RE = /^([0-7]{6}) (blob|tree|commit) ([0-9a-f]{40})\t([\s\S]+)$/u;
 
-function readGitFileLines(repoRoot: string, commitSha: string, file: string): ReadonlyArray<string> | null {
-  const normalized = normalizeFindingFile(file);
-  const proc = Bun.spawnSync(["git", "-C", repoRoot, "show", `${commitSha}:${normalized}`], {
-    stdout: "pipe",
-    stderr: "pipe",
-  });
+interface GitBlobEntry {
+  readonly mode: string;
+  readonly oid: string;
+}
+
+function readGitBlobEntry(repoRoot: string, commitSha: string, normalizedFile: string): GitBlobEntry | null {
+  if (!FULL_SHA_RE.test(commitSha) || normalizedFile.length === 0 || normalizedFile.includes("\0")) {
+    return null;
+  }
+  const proc = Bun.spawnSync(
+    ["git", "--literal-pathspecs", "-C", repoRoot, "ls-tree", "-z", commitSha, "--", normalizedFile],
+    { stdout: "pipe", stderr: "pipe" },
+  );
   if (proc.exitCode !== 0) return null;
   const raw = proc.stdout.toString("utf8");
-  if (raw.length === 0) return [];
-  return raw.replace(/\r?\n$/u, "").split(/\r?\n/u);
-}
-
-interface ParsedDiffHunk {
-  readonly oldStart: number;
-  readonly oldCount: number;
-  readonly newCount: number;
-}
-
-function isTopLevelScopeStart(line: string): boolean {
-  if (line.length === 0 || /^\s/u.test(line)) return false;
-  return /^[A-Za-z_@]/u.test(line);
-}
-
-function parseDiffHunks(diffText: string): ReadonlyArray<ParsedDiffHunk> {
-  const hunks: ParsedDiffHunk[] = [];
-  for (const line of diffText.split(/\r?\n/u)) {
-    const match = line.match(HUNK_HEADER_RE);
-    if (!match) continue;
-    hunks.push({
-      oldStart: Number.parseInt(match[1]!, 10),
-      oldCount: match[2] !== undefined ? Number.parseInt(match[2], 10) : 1,
-      newCount: match[4] !== undefined ? Number.parseInt(match[4], 10) : 1,
-    });
+  if (!raw.endsWith("\0")) return null;
+  const records = raw.slice(0, -1).split("\0");
+  if (records.length !== 1) return null;
+  const match = records[0]!.match(LS_TREE_ENTRY_RE);
+  if (!match) return null;
+  const [, mode, objectType, oid, entryPath] = match;
+  if (objectType !== "blob" || !REGULAR_FILE_BLOB_MODES.has(mode!) || entryPath !== normalizedFile) {
+    return null;
   }
-  return hunks;
-}
-
-function findEnclosingScopeRange(
-  lines: ReadonlyArray<string>,
-  targetLine: number,
-): { readonly start: number; readonly end: number } {
-  let start = 1;
-  for (let i = targetLine - 1; i >= 0; i--) {
-    if (isTopLevelScopeStart(lines[i] ?? "")) {
-      start = i + 1;
-      break;
-    }
-  }
-  let end = lines.length;
-  for (let i = targetLine; i < lines.length; i++) {
-    const line = lines[i] ?? "";
-    if (/^[}\])]/u.test(line)) {
-      end = i + 1;
-      break;
-    }
-    if (isTopLevelScopeStart(line)) {
-      end = i;
-      break;
-    }
-  }
-  return { start, end: Math.max(end, targetLine) };
+  return { mode: mode!, oid: oid! };
 }
 
 /**
- * Maps an original 1-based line number from `oldHeadSha` to its exact unchanged line number
- * in `newHeadSha` using `git diff -U0 --no-renames`. Returns `null` if ANY diff hunk touches
- * or intersects `[scope.start, scope.end]` (with no comment or blank-line exemptions) or if
- * mapping is uncertain.
+ * Returns true ONLY when `file` exists in both commits as a single regular-file `blob` entry
+ * with identical git mode and identical blob OID (byte-for-byte unchanged).
  */
-function mapUnchangedLineAcrossCommits(
-  repoRoot: string,
-  oldHeadSha: string,
-  newHeadSha: string,
-  file: string,
-  oldLine: number,
-): number | null {
-  if (!FULL_SHA_RE.test(oldHeadSha) || !FULL_SHA_RE.test(newHeadSha)) return null;
-  const normalized = normalizeFindingFile(file);
-  if (oldHeadSha === newHeadSha) return oldLine;
-
-  const diffProc = Bun.spawnSync(
-    ["git", "-C", repoRoot, "diff", "-U0", "--no-renames", oldHeadSha, newHeadSha, "--", normalized],
-    { stdout: "pipe", stderr: "pipe" },
-  );
-  if (diffProc.exitCode !== 0) return null;
-
-  const oldLines = readGitFileLines(repoRoot, oldHeadSha, normalized);
-  const newLines = readGitFileLines(repoRoot, newHeadSha, normalized);
-  if (!oldLines || !newLines || oldLine < 1 || oldLine > oldLines.length) {
-    return null;
-  }
-
-  const hunks = parseDiffHunks(diffProc.stdout.toString("utf8"));
-  const scope = findEnclosingScopeRange(oldLines, oldLine);
-
-  let delta = 0;
-  for (const hunk of hunks) {
-    if (hunk.oldCount === 0) {
-      if (hunk.oldStart >= scope.start && hunk.oldStart < scope.end) {
-        return null;
-      }
-      if (hunk.oldStart < scope.start) {
-        delta += hunk.newCount;
-      }
-      continue;
-    }
-
-    const hunkOldEnd = hunk.oldStart + hunk.oldCount - 1;
-    if (hunk.oldStart <= scope.end && hunkOldEnd >= scope.start) {
-      return null;
-    }
-    if (hunkOldEnd < scope.start) {
-      delta += hunk.newCount - hunk.oldCount;
-    }
-  }
-
-  const mappedLine = oldLine + delta;
-  if (mappedLine < 1 || mappedLine > newLines.length) return null;
-  if (oldLines[oldLine - 1] !== newLines[mappedLine - 1]) {
-    return null;
-  }
-  return mappedLine;
-}
-
 function isFileUnchangedAcrossCommits(
   repoRoot: string,
   oldHeadSha: string,
   newHeadSha: string,
   file: string,
 ): boolean {
-  if (!FULL_SHA_RE.test(oldHeadSha) || !FULL_SHA_RE.test(newHeadSha)) return false;
-  if (oldHeadSha === newHeadSha) return true;
   const normalized = normalizeFindingFile(file);
-  const proc = Bun.spawnSync(
-    ["git", "-C", repoRoot, "diff", "--quiet", "--no-renames", oldHeadSha, newHeadSha, "--", normalized],
-    { stdout: "pipe", stderr: "pipe" },
-  );
-  return proc.exitCode === 0;
+  const oldEntry = readGitBlobEntry(repoRoot, oldHeadSha, normalized);
+  if (!oldEntry) return false;
+  if (oldHeadSha === newHeadSha) return true;
+  const newEntry = readGitBlobEntry(repoRoot, newHeadSha, normalized);
+  if (!newEntry) return false;
+  return oldEntry.mode === newEntry.mode && oldEntry.oid === newEntry.oid;
 }
 
 export function computeFindingKey(finding: Pick<ReviewerFinding, "file" | "line" | "summary">): string {
@@ -490,21 +397,10 @@ export function matchesSettledDismissal(
   if (!isVerifiedSettledDismissal(settled, lock, checkers)) return false;
   if (normalizeFindingFile(finding.file) !== normalizeFindingFile(settled.finding.file)) return false;
   if (normalizeFindingSummary(finding.summary) !== normalizeFindingSummary(settled.finding.summary)) return false;
+  if (finding.line !== settled.finding.line) return false;
   if (!anchorCtx) return false;
 
-  if (settled.finding.line === null || finding.line === null) {
-    if (settled.finding.line !== null || finding.line !== null) return false;
-    return isFileUnchangedAcrossCommits(anchorCtx.repoRoot, settled.headSha, anchorCtx.headSha, finding.file);
-  }
-
-  const mappedLine = mapUnchangedLineAcrossCommits(
-    anchorCtx.repoRoot,
-    settled.headSha,
-    anchorCtx.headSha,
-    finding.file,
-    settled.finding.line,
-  );
-  return mappedLine !== null && mappedLine === finding.line;
+  return isFileUnchangedAcrossCommits(anchorCtx.repoRoot, settled.headSha, anchorCtx.headSha, finding.file);
 }
 
 export function filterSettledDismissals(
