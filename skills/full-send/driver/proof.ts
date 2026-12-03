@@ -792,16 +792,36 @@ async function main(): Promise<void> {
           const countInAttempt = typeof read.thread?.pendingRequestCount === "number" ? read.thread.pendingRequestCount : 0;
           const statusInAttempt = String(read.thread?.status ?? waited.status ?? "unknown");
           const stallCwds = [stallDir, realpathSync(stallDir)];
-          const approvalItem = (read.items ?? []).find(
+          const runItems = (read.items ?? []).filter((item) => item.runId === rid);
+          const activeApprovals = runItems.filter(
             (item) =>
-              item.runId === rid &&
               item.type === "approval_request" &&
-              ACTIVE_APPROVAL_STATUSES.has(String(item.status ?? "")) &&
-              isExactCommandApproval(item.text ?? "", "touch stall-check.txt", stallCwds),
+              ACTIVE_APPROVAL_STATUSES.has(String(item.status ?? "")),
           );
-          const approvalTextInAttempt = approvalItem
-            ? (approvalItem.text ?? "").replace(/\s+/g, " ").slice(0, 80)
-            : "";
+          const directApproval = activeApprovals.find((item) =>
+            isExactCommandApproval(item.text ?? "", "touch stall-check.txt", stallCwds),
+          );
+          // When Codex supplies a justification (`payload.reason`), T3 sets approval_request.prompt
+          // to that reason while keeping the exact shell command on the sole active command_execution
+          // item in the same run.
+          const activeCommands = runItems.filter(
+            (item) =>
+              item.type === "command_execution" &&
+              ACTIVE_APPROVAL_STATUSES.has(String(item.status ?? "")),
+          );
+          const soleCommandMatches =
+            activeApprovals.length > 0 &&
+            activeCommands.length === 1 &&
+            isExactCommandApproval(
+              (activeCommands[0]!.text ?? "").replace(/^\$ /u, ""),
+              "touch stall-check.txt",
+              stallCwds,
+            );
+          const approvalTextInAttempt = directApproval
+            ? (directApproval.text ?? "").replace(/\s+/g, " ").slice(0, 80)
+            : soleCommandMatches
+              ? `${(activeCommands[0]!.text ?? "").replace(/\s+/g, " ").slice(0, 80)} (via reason)`
+              : "";
           const qRes = await client.callTool<{ requestIds?: ReadonlyArray<string> }>("t3_pending_request", {
             action: "list",
             threadId: row5ThreadId,
