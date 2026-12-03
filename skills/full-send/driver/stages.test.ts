@@ -1536,13 +1536,27 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
 
       await expect(runReviewLoop(params)).rejects.toThrow(/stop after fix_completed/u);
 
-      // Verify fix_completed persisted {} as reviewContext, then truncate the journal right after fix_completed
-      // to simulate a crash before round 2 starts so resume builds round 2 purely from fix_completed.
+      // Verify exactly one fix_completed with reviewContext: {} immediately precedes round 2's review_round_started,
+      // then truncate at that verified entry so resume builds round 2 purely from fix_completed.
       const midState = replayJournal(env.runPaths.journalPath).state;
       expect(midState.reviewLoop?.rounds[0]?.fix?.reviewContext).toEqual({});
       const lines = readFileSync(env.runPaths.journalPath, "utf8").trim().split("\n");
-      const fixIdx = lines.findIndex((l) => (JSON.parse(l) as { type: string }).type === "fix_completed");
-      expect(fixIdx).toBeGreaterThanOrEqual(0);
+      const entries = lines.map((l) => JSON.parse(l) as { seq: number; type: string; payload: Record<string, unknown> });
+      const fixIndices = entries.flatMap((e, i) => (e.type === "fix_completed" ? [i] : []));
+      expect(fixIndices).toHaveLength(1);
+      const fixIdx = fixIndices[0]!;
+      expect(entries[fixIdx]!.payload).toEqual({
+        round: 1,
+        previousHeadSha: env.repo.headSha1,
+        newHeadSha: headSha2,
+        proofPassed: true,
+        reviewContext: {},
+      });
+      const round2StartIndices = entries.flatMap((e, i) =>
+        e.type === "review_round_started" && e.payload.round === 2 ? [i] : [],
+      );
+      expect(round2StartIndices).toHaveLength(1);
+      expect(fixIdx + 1).toBe(round2StartIndices[0]!);
       writeFileSync(env.runPaths.journalPath, `${lines.slice(0, fixIdx + 1).join("\n")}\n`);
 
       const resumed = await runReviewLoop(params);
