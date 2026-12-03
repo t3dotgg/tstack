@@ -6,7 +6,6 @@ import {
   assertThirdFamilyArbiter,
   computeFindingKey,
   evaluateArbiterRuling,
-  formatDecisionsMadeSection,
   runArbiter,
   ThirdFamilyViolationError,
   UpheldBlockerRedisputeError,
@@ -163,12 +162,12 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
             findings: [makeV2W4Blocker("B1", 1)],
           } satisfies ReviewerOutput;
         }
-        // Round 2 fresh reviewer re-raises the exact same issue under a DIFFERENT ID, shifted line, and punctuation/casing!
+        // Round 2 fresh reviewer re-raises the exact same issue at line 1 under a DIFFERENT ID and punctuation/casing!
         return {
           verdict: "CHANGES",
           reviewed_base: env.repo.baseSha,
           reviewed_head: env.repo.headSha1,
-          findings: [makeV2W4Blocker("R2-B9", 14, "resize may purge its own source block.")],
+          findings: [makeV2W4Blocker("R2-B9", 1, "resize may purge its own source block.")],
         } satisfies ReviewerOutput;
       },
     });
@@ -226,7 +225,10 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
 
       // Verify arbiter brief: verbatim request prefix + dispute reason strictly under Builder's claims heading.
       const arbiterBrief = launchedModels[1]!.message;
-      const expectedKey = computeFindingKey(makeV2W4Blocker("B1"));
+      const expectedKey = computeFindingKey(makeV2W4Blocker("B1"), {
+        repoRoot: env.repoDir,
+        headSha: env.repo.headSha1,
+      });
       const arbiterSections = arbiterBrief.split(`\n\n${EXPECTED_CLAIMS_HEADING}\n\n`);
       expect(arbiterSections).toHaveLength(2);
       const [arbiterVerifiedPart, arbiterClaimsPart] = arbiterSections as [string, string];
@@ -286,9 +288,17 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
     }
   });
 
-  test("V2 W4 sibling (ambiguous + precedent + reversible + builder agreement): records decision in 'Decisions made for you' and carries dismissal forward", async () => {
+  test("V2 W4 sibling (ambiguous + precedent + reversible + builder agreement): records decision in 'Decisions made for you' and carries dismissal forward across a real line shift", async () => {
     const { lock } = loadLockFile();
     const env = makeTempEnv("v2-w4-ambiguous-decided");
+    const shiftedContent = [
+      ...Array.from({ length: 13 }, (_, idx) => `// helper line ${idx + 1}`),
+      "export function resize(handle: number, newSize: number): number { return handle + newSize; }",
+      "",
+    ].join("\n");
+    const headSha2 = env.repo.commitChange("src/memmgr.ts", shiftedContent, "add helper comments shifting resize to line 14");
+    const expectedDecision = "Permit resize to purge its own source block following original memmgr";
+    const expectedPrecedent = "original memmgr resize purges source block";
     const briefs: string[] = [];
     let reviewerCount = 0;
     let arbiterCount = 0;
@@ -303,18 +313,37 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
           return {
             ruling: "ambiguous",
             agrees_with: "builder",
-            precedent_cited: "original memmgr resize purges source block",
+            precedent_cited: expectedPrecedent,
             reversible: true,
-            decision: "Permit resize to purge its own source block following original memmgr",
+            decision: expectedDecision,
             reason: "Request leaves purge semantics open; original memmgr behavior sets clear precedent and is reversible.",
           } satisfies ArbiterOutput;
         }
         reviewerCount += 1;
+        if (reviewerCount === 1) {
+          return {
+            verdict: "CHANGES",
+            reviewed_base: env.repo.baseSha,
+            reviewed_head: env.repo.headSha1,
+            findings: [
+              makeV2W4Blocker("B1", 1),
+              {
+                id: "S1",
+                severity: "should",
+                file: "src/memmgr.ts",
+                line: 1,
+                summary: "Add header documentation comments",
+                claim_challenged: null,
+              },
+            ],
+          } satisfies ReviewerOutput;
+        }
+        // Round 2 on headSha2 re-raises the same defect whose source line shifted from line 1 to line 14!
         return {
           verdict: "CHANGES",
           reviewed_base: env.repo.baseSha,
-          reviewed_head: env.repo.headSha1,
-          findings: [makeV2W4Blocker(reviewerCount === 1 ? "B1" : "B-AGAIN", reviewerCount === 1 ? 1 : 20)],
+          reviewed_head: headSha2,
+          findings: [makeV2W4Blocker("B-AGAIN", 14)],
         } satisfies ReviewerOutput;
       },
     });
@@ -336,35 +365,70 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
         requestBuilderReply: () => ({
           responses: [
             { finding_id: "B1", action: "dispute", reason: "the original's memmgr does the same" },
+            { finding_id: "S1", action: "fix", reason: "" },
           ],
         }),
+        onFix: () => ({ proofPassed: true, headSha: headSha2 }),
       });
+
+      const expectedKey = computeFindingKey(makeV2W4Blocker("B1", 1), {
+        repoRoot: env.repoDir,
+        headSha: env.repo.headSha1,
+      });
+      expect(
+        computeFindingKey(makeV2W4Blocker("B-AGAIN", 14), { repoRoot: env.repoDir, headSha: headSha2 }),
+      ).toBe(expectedKey);
 
       expect(result.status).toBe("approved");
       if (result.status !== "approved") throw new Error("expected approved");
       expect(result.roundsUsed).toBe(2);
+      expect(result.headSha).toBe(headSha2);
       expect(arbiterCount).toBe(1);
       expect(reviewerCount).toBe(2);
       expect(result.decisionsMade).toHaveLength(1);
-      expect(result.decisionsMade![0]!.precedentCited).toBe("original memmgr resize purges source block");
+      expect(result.decisionsMade![0]!.decision).toBe(expectedDecision);
+      expect(result.decisionsMade![0]!.precedentCited).toBe(expectedPrecedent);
       expect(result.decisionsMade![0]!.agreeingFamilies).toEqual(["anthropic", "google"]);
       expect(result.decisionsMade![0]!.agreesWith).toBe("builder");
 
-      // Surfaced under "Decisions made for you" in PR/report helper AND in Round 2 brief.
-      const prSection = formatDecisionsMadeSection(result.decisionsMade!);
-      expect(prSection).toContain("## Decisions made for you");
-      expect(prSection).toContain("original memmgr resize purges source block");
-      expect(prSection).toContain("anthropic + google");
-
+      // Exact placement and exact text in the Round 2 code-assembled reviewer brief (no Builder's claims section).
       const round2Brief = briefs[2]!;
-      expect(round2Brief).toContain(EXPECTED_SETTLED_HEADING);
-      expect(round2Brief).toContain(EXPECTED_DECISIONS_HEADING);
-      expect(round2Brief).toContain("original memmgr resize purges source block");
+      expect(round2Brief.startsWith(`${V2_W4_REQUEST}\n\n---\n\n## Code-Assembled Context (reviewer)\n`)).toBe(true);
+      expect(round2Brief).not.toContain(EXPECTED_CLAIMS_HEADING);
+      const round2Lines = round2Brief.split("\n");
+      const expectedSettledBullet = `- [${expectedKey}] src/memmgr.ts:1 — "Resize may purge its own source block" (decided for builder (precedent) by claude-fable-5-2/anthropic: ${expectedDecision})`;
+      const expectedDecisionBullet = `- [${expectedKey}] ${expectedDecision} (precedent: ${expectedPrecedent}; reversible: yes; agreed by anthropic + google)`;
+      expect(round2Lines.filter((line) => line === EXPECTED_SETTLED_HEADING)).toEqual([EXPECTED_SETTLED_HEADING]);
+      expect(round2Lines.filter((line) => line === expectedSettledBullet)).toEqual([expectedSettledBullet]);
+      expect(round2Lines.filter((line) => line === EXPECTED_DECISIONS_HEADING)).toEqual([EXPECTED_DECISIONS_HEADING]);
+      expect(round2Lines.filter((line) => line === expectedDecisionBullet)).toEqual([expectedDecisionBullet]);
+      const settledStart = round2Lines.indexOf(EXPECTED_SETTLED_HEADING);
+      const instructionsStart = round2Lines.indexOf("Instructions:");
+      expect(round2Lines.slice(settledStart, instructionsStart)).toEqual([
+        EXPECTED_SETTLED_HEADING,
+        "",
+        "These findings were already dismissed or settled for the builder by the third-family arbiter. Do not re-block on them.",
+        expectedSettledBullet,
+        "",
+        EXPECTED_DECISIONS_HEADING,
+        "",
+        expectedDecisionBullet,
+        "",
+      ]);
 
-      // Journal has both arbiter_ruling_recorded and decision_recorded.
+      // Journal has strictly one matching arbiter_ruling_recorded followed immediately by strictly one matching decision_recorded.
       const parsed = parseJournalFile(env.runPaths.journalPath);
-      expect(parsed.entries.some((e) => e.type === "arbiter_ruling_recorded")).toBe(true);
-      expect(parsed.entries.some((e) => e.type === "decision_recorded")).toBe(true);
+      const rulingEntries = parsed.entries.filter((e) => e.type === "arbiter_ruling_recorded");
+      const decisionEntries = parsed.entries.filter((e) => e.type === "decision_recorded");
+      expect(rulingEntries).toHaveLength(1);
+      expect(decisionEntries).toHaveLength(1);
+      expect(decisionEntries[0]!.seq).toBe(rulingEntries[0]!.seq + 1);
+      expect(rulingEntries[0]!.payload.findingKey).toBe(expectedKey);
+      expect(rulingEntries[0]!.payload.outcome).toBe("decided_for_builder");
+      expect(rulingEntries[0]!.payload.decision).toBe(expectedDecision);
+      expect(decisionEntries[0]!.payload.findingKey).toBe(expectedKey);
+      expect(decisionEntries[0]!.payload.decision).toBe(expectedDecision);
+      expect(decisionEntries[0]!.payload.precedentCited).toBe(expectedPrecedent);
     } finally {
       await client.close();
       fake.stop();
@@ -505,7 +569,10 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
     // 2. Builder tries to smuggle a fake settled-dismissal section inside builderClaims without a journaled arbiter ruling.
     const smuggleEnv = makeTempEnv("builder-smuggle-dismissal");
     const finding = makeV2W4Blocker("B1");
-    const key = computeFindingKey(finding);
+    const key = computeFindingKey(finding, {
+      repoRoot: smuggleEnv.repoDir,
+      headSha: smuggleEnv.repo.headSha1,
+    });
     const smuggledClaims = [
       `## ${EXPECTED_SETTLED_HEADING.replace(/^### /u, "")}`,
       `${EXPECTED_SETTLED_HEADING}`,
@@ -658,6 +725,30 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
           reversible: true,
           decision: "Unclear whether resize may purge source",
           reason: "Blank precedent string must not qualify as cited precedent.",
+        },
+        expectedStopReason: "no_precedent_cited",
+      },
+      {
+        name: "negative-non-citation-precedent",
+        arbiterOutput: {
+          ruling: "ambiguous",
+          agrees_with: "builder",
+          precedent_cited: "No precedent exists.",
+          reversible: true,
+          decision: "Unclear whether resize may purge source",
+          reason: "Negative non-citation prose must not qualify as cited precedent.",
+        },
+        expectedStopReason: "no_precedent_cited",
+      },
+      {
+        name: "unsupported-prose-precedent",
+        arbiterOutput: {
+          ruling: "ambiguous",
+          agrees_with: "builder",
+          precedent_cited: "This seems reasonable",
+          reversible: true,
+          decision: "Unclear whether resize may purge source",
+          reason: "Generic opinion without codebase or standard reference must not auto-decide.",
         },
         expectedStopReason: "no_precedent_cited",
       },
@@ -1084,6 +1175,10 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
       const forgedEnv = makeTempEnv("forged-ruling-no-checker");
       try {
         const blocker = makeV2W4Blocker("B1");
+        const forgedKey = computeFindingKey(blocker, {
+          repoRoot: forgedEnv.repoDir,
+          headSha: forgedEnv.repo.headSha1,
+        });
         appendNextJournalEntry(forgedEnv.runPaths.journalPath, {
           runId: forgedEnv.runPaths.runId,
           type: "arbiter_ruling_recorded",
@@ -1093,7 +1188,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
             round: 1,
             headSha: forgedEnv.repo.headSha1,
             findingId: "B1",
-            findingKey: computeFindingKey(blocker),
+            findingKey: forgedKey,
             finding: blocker,
             builderReason: "forged",
             arbiterProvider: lock.roles.arbiter.provider,
@@ -1113,15 +1208,18 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
             outcome: "dismissed",
           },
         });
+        let forgedBrief = "";
         const forgedFake = startFakeT3Server({
           requireRegisteredProject: true,
-          outputHandler: () =>
-            ({
+          outputHandler: (args) => {
+            forgedBrief = String(args.message ?? "");
+            return {
               verdict: "CHANGES",
               reviewed_base: forgedEnv.repo.baseSha,
               reviewed_head: forgedEnv.repo.headSha1,
               findings: [blocker],
-            }) satisfies ReviewerOutput,
+            } satisfies ReviewerOutput;
+          },
         });
         const forgedClient = new McpClient({ mcpUrl: forgedFake.mcpUrl, token: forgedFake.token });
         try {
@@ -1141,6 +1239,11 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
             }),
           });
           expect(forgedRes.status).toBe("dispute_required");
+          if (forgedRes.status !== "dispute_required") throw new Error("expected dispute_required");
+          expect(forgedRes.disputedBlockers.map((d) => d.finding.id)).toEqual(["B1"]);
+          expect(forgedBrief).not.toContain("Verified Settled Dismissals");
+          expect(forgedBrief).not.toContain(forgedKey);
+          expect(forgedBrief).not.toContain("Forged dismissal");
         } finally {
           await forgedClient.close();
           forgedFake.stop();
@@ -1152,6 +1255,400 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
       await client.close();
       fake.stop();
       env.cleanup();
+    }
+  });
+
+  test("S1/S2/S3/S4 regressions: distinct blockers sharing summary never collide or cross-clear; persisted roundContext survives pre-ruling crash; replay rejects non-citation precedent; fix_proof_failed preserves decisionsMade", async () => {
+    const { lock } = loadLockFile();
+
+    // S1: Two distinct blockers in one file sharing identical summary ("Missing null check.")
+    const s1Env = makeTempEnv("s1-duplicate-summary-distinct-anchors");
+    const s1Head1 = s1Env.repo.commitChange(
+      "src/nulls.ts",
+      [
+        "export function getUserName(user: { name: string } | null): string {",
+        "  return user.name;",
+        "}",
+        "",
+        "export function getOrderTotal(order: { total: number } | null): number {",
+        "  return order.total;",
+        "}",
+        "",
+      ].join("\n"),
+      "add two functions with distinct lines",
+    );
+    const s1Head2 = s1Env.repo.commitChange(
+      "src/nulls.ts",
+      [
+        "export function getUserName(user: { name: string } | null): string {",
+        "  return user.name;",
+        "}",
+        "",
+        "export function getOrderTotal(order: { total: number } | null): number {",
+        "  return order ? order.total : 0;",
+        "}",
+        "",
+      ].join("\n"),
+      "fix second blocker",
+    );
+    const s1Head3 = s1Env.repo.commitChange(
+      "src/nulls.ts",
+      [
+        "export function getUserName(user: { name: string } | null): string {",
+        "  return user.name;",
+        "}",
+        "",
+        "export function getOrderTotal(order: { total: number } | null): number {",
+        "  return order?.total ?? 0;",
+        "}",
+        "",
+      ].join("\n"),
+      "fix round 2 line 6 blocker",
+    );
+    const b1Null: ReviewerFinding = {
+      id: "B1",
+      severity: "blocker",
+      file: "src/nulls.ts",
+      line: 2,
+      summary: "Missing null check.",
+      claim_challenged: null,
+    };
+    const b2Null: ReviewerFinding = {
+      id: "B2",
+      severity: "blocker",
+      file: "src/nulls.ts",
+      line: 6,
+      summary: "Missing null check.",
+      claim_challenged: null,
+    };
+    let s1ReviewerCalls = 0;
+    let s1ArbiterCalls = 0;
+    const s1Fake = startFakeT3Server({
+      requireRegisteredProject: true,
+      outputHandler: (args) => {
+        const title = String(args.title ?? "");
+        const message = String(args.message ?? "");
+        if (title.includes("fullsend-arbiter-")) {
+          s1ArbiterCalls += 1;
+          if (message.includes("Finding ID: `B1`")) {
+            return {
+              ruling: "dismiss",
+              agrees_with: "builder",
+              precedent_cited: "src/nulls.ts caller guarantees non-null user",
+              reversible: true,
+              decision: "Allow non-null user dereference at line 2",
+              reason: "Line 2 caller contract guarantees user is non-null.",
+            } satisfies ArbiterOutput;
+          }
+          return {
+            ruling: "uphold",
+            agrees_with: "reviewer",
+            precedent_cited: null,
+            reversible: true,
+            decision: "Guard null order at line 6",
+            reason: "Order may be null at line 6.",
+          } satisfies ArbiterOutput;
+        }
+        s1ReviewerCalls += 1;
+        if (s1ReviewerCalls === 1) {
+          return {
+            verdict: "CHANGES",
+            reviewed_base: s1Env.repo.baseSha,
+            reviewed_head: s1Head1,
+            findings: [b1Null, b2Null],
+          } satisfies ReviewerOutput;
+        }
+        if (s1ReviewerCalls === 2) {
+          // Round 2 re-raises B1 (line 2, dismissed) AND a distinct blocker at line 6 with the SAME summary!
+          return {
+            verdict: "CHANGES",
+            reviewed_base: s1Env.repo.baseSha,
+            reviewed_head: s1Head2,
+            findings: [
+              { ...b1Null, id: "R2-B1" },
+              {
+                id: "R2-B2",
+                severity: "blocker",
+                file: "src/nulls.ts",
+                line: 6,
+                summary: "Missing null check.",
+                claim_challenged: null,
+              },
+            ],
+          } satisfies ReviewerOutput;
+        }
+        return {
+          verdict: "APPROVE",
+          reviewed_base: s1Env.repo.baseSha,
+          reviewed_head: s1Head3,
+          findings: [],
+        } satisfies ReviewerOutput;
+      },
+    });
+    const s1Client = new McpClient({ mcpUrl: s1Fake.mcpUrl, token: s1Fake.token });
+    const s1BuilderSeenRounds: Array<{ readonly round: number; readonly ids: ReadonlyArray<string> }> = [];
+    try {
+      await s1Client.initialize();
+      const s1Res = await runReviewLoop({
+        runId: s1Env.runPaths.runId,
+        runDir: s1Env.runPaths.runDir,
+        repoRoot: s1Env.repoDir,
+        baseSha: s1Env.repo.baseSha,
+        headSha: s1Head1,
+        expectedRequestSha256: s1Env.requestSha256,
+        lock,
+        capabilities: DEFAULT_FAKE_CAPABILITIES,
+        client: s1Client,
+        enableArbiter: true,
+        requestBuilderReply: (ctx) => {
+          s1BuilderSeenRounds.push({ round: ctx.round, ids: ctx.reviewOutput.findings.map((f) => f.id) });
+          if (ctx.round === 1) {
+            return {
+              responses: [
+                { finding_id: "B1", action: "dispute", reason: "user is never null" },
+                { finding_id: "B2", action: "dispute", reason: "order is never null" },
+              ],
+            };
+          }
+          return {
+            responses: [{ finding_id: "R2-B2", action: "fix", reason: "" }],
+          };
+        },
+        onFix: (ctx) => ({ proofPassed: true, headSha: ctx.round === 1 ? s1Head2 : s1Head3 }),
+      });
+      expect(s1Res.status).toBe("approved");
+      // Round 1 ran 2 distinct arbiters (B1 and B2) without colliding; Round 2 filtered R2-B1 (line 2) but kept R2-B2 (line 6)!
+      expect(s1ArbiterCalls).toBe(2);
+      expect(s1BuilderSeenRounds).toEqual([
+        { round: 1, ids: ["B1", "B2"] },
+        { round: 2, ids: ["R2-B2"] },
+      ]);
+    } finally {
+      await s1Client.close();
+      s1Fake.stop();
+      s1Env.cleanup();
+    }
+
+    // S2: Dynamic getRoundContext proofSummary persisted on review_round_started survives crash after arbiter checker_completed before arbiter_ruling_recorded.
+    const s2Env = makeTempEnv("s2-dynamic-ctx-crash-pre-ruling");
+    let s2ArbiterCalls = 0;
+    let s2ReviewerCalls = 0;
+    const s2Fake = startFakeT3Server({
+      requireRegisteredProject: true,
+      outputHandler: (args) => {
+        const title = String(args.title ?? "");
+        if (title.includes("fullsend-arbiter-")) {
+          s2ArbiterCalls += 1;
+          return {
+            ruling: "dismiss",
+            agrees_with: "builder",
+            precedent_cited: "original memmgr resize purges source block",
+            reversible: true,
+            decision: "Allow source block purge",
+            reason: "Matches original memmgr.",
+          } satisfies ArbiterOutput;
+        }
+        s2ReviewerCalls += 1;
+        return {
+          verdict: s2ReviewerCalls === 1 ? "CHANGES" : "APPROVE",
+          reviewed_base: s2Env.repo.baseSha,
+          reviewed_head: s2Env.repo.headSha1,
+          findings: s2ReviewerCalls === 1 ? [makeV2W4Blocker("B1")] : [],
+        } satisfies ReviewerOutput;
+      },
+    });
+    const s2Client = new McpClient({ mcpUrl: s2Fake.mcpUrl, token: s2Fake.token });
+    try {
+      await s2Client.initialize();
+      // Abort before Round 2 ever launches on the server so we can truncate right after arbiter checker_completed.
+      s2Fake.injectFault("t3_thread_launch", { kind: "delay", ms: 1 });
+      s2Fake.injectFault("t3_thread_launch", { kind: "delay", ms: 1 });
+      s2Fake.injectFault("t3_thread_launch", { kind: "tool_error", message: "simulated crash before round 2" });
+      await expect(
+        runReviewLoop({
+          runId: s2Env.runPaths.runId,
+          runDir: s2Env.runPaths.runDir,
+          repoRoot: s2Env.repoDir,
+          baseSha: s2Env.repo.baseSha,
+          headSha: s2Env.repo.headSha1,
+          expectedRequestSha256: s2Env.requestSha256,
+          lock,
+          capabilities: DEFAULT_FAKE_CAPABILITIES,
+          client: s2Client,
+          enableArbiter: true,
+          getRoundContext: ({ round }) => (round === 1 ? { proofSummary: "bun test passed (42/42)" } : undefined),
+          requestBuilderReply: () => ({
+            responses: [{ finding_id: "B1", action: "dispute", reason: "original memmgr does the same" }],
+          }),
+        }),
+      ).rejects.toThrow(/simulated crash before round 2/u);
+      expect(s2ArbiterCalls).toBe(1);
+
+      // Truncate journal right after arbiter's single checker_completed (BEFORE arbiter_ruling_recorded and Round 2).
+      const s2Lines = readFileSync(s2Env.runPaths.journalPath, "utf8").trimEnd().split("\n");
+      const s2Matches = s2Lines
+        .map((line, index) => ({
+          index,
+          entry: JSON.parse(line) as { type: string; payload: { role?: string } },
+        }))
+        .filter((x) => x.entry.type === "checker_completed" && x.entry.payload.role === "arbiter");
+      expect(s2Matches).toHaveLength(1);
+      const arbiterDoneIdx = s2Matches[0]!.index;
+      writeFileSync(s2Env.runPaths.journalPath, `${s2Lines.slice(0, arbiterDoneIdx + 1).join("\n")}\n`, { mode: 0o600 });
+
+      // Resume WITHOUT getRoundContext: must reuse persisted roundContext, reattach to completed arbiter checker without digest mismatch, and approve!
+      const s2Resumed = await runReviewLoop({
+        runId: s2Env.runPaths.runId,
+        runDir: s2Env.runPaths.runDir,
+        repoRoot: s2Env.repoDir,
+        baseSha: s2Env.repo.baseSha,
+        headSha: s2Env.repo.headSha1,
+        expectedRequestSha256: s2Env.requestSha256,
+        lock,
+        capabilities: DEFAULT_FAKE_CAPABILITIES,
+        client: s2Client,
+        enableArbiter: true,
+      });
+      expect(s2Resumed.status).toBe("approved");
+      expect(s2ArbiterCalls).toBe(1);
+    } finally {
+      await s2Client.close();
+      s2Fake.stop();
+      s2Env.cleanup();
+    }
+
+    // S3 replay: journaled arbiter_ruling_recorded / decision_recorded with "No precedent exists." are rejected on replay.
+    const s3Env = makeTempEnv("s3-replay-non-citation");
+    try {
+      const blocker = makeV2W4Blocker("B1");
+      const key = computeFindingKey(blocker, { repoRoot: s3Env.repoDir, headSha: s3Env.repo.headSha1 });
+      appendNextJournalEntry(s3Env.runPaths.journalPath, {
+        runId: s3Env.runPaths.runId,
+        type: "arbiter_ruling_recorded",
+        stage: "arbiter",
+        transitionId: `${s3Env.runPaths.runId}:arbiter:round-1:bad-precedent`,
+        payload: {
+          round: 1,
+          headSha: s3Env.repo.headSha1,
+          findingId: "B1",
+          findingKey: key,
+          finding: blocker,
+          builderReason: "dispute",
+          arbiterProvider: lock.roles.arbiter.provider,
+          arbiterModel: lock.roles.arbiter.model,
+          arbiterFamily: lock.roles.arbiter.family,
+          builderFamily: lock.roles.builder.family,
+          reviewerFamily: lock.roles.reviewer.family,
+          briefId: "b1",
+          briefSha256: "0".repeat(64),
+          clientRequestId: "fullsend:s3:bad-precedent",
+          ruling: "ambiguous",
+          agreesWith: "builder",
+          precedentCited: "No precedent exists.",
+          reversible: true,
+          decision: "Invalid auto-decision",
+          reason: "No precedent",
+          outcome: "decided_for_builder",
+        },
+      });
+      appendNextJournalEntry(s3Env.runPaths.journalPath, {
+        runId: s3Env.runPaths.runId,
+        type: "decision_recorded",
+        stage: "arbiter",
+        transitionId: `${s3Env.runPaths.runId}:arbiter:round-1:bad-decision`,
+        payload: {
+          round: 1,
+          headSha: s3Env.repo.headSha1,
+          findingId: "B1",
+          findingKey: key,
+          decision: "Invalid auto-decision",
+          precedentCited: "No precedent exists.",
+          reversible: true,
+          agreesWith: "builder",
+          agreeingFamilies: ["anthropic", "google"],
+          arbiterModel: lock.roles.arbiter.model,
+          reason: "No precedent",
+        },
+      });
+      const s3State = replayJournal(s3Env.runPaths.journalPath).state;
+      expect(s3State.arbiterRulings).toEqual([]);
+      expect(s3State.settledDismissals).toEqual([]);
+      expect(s3State.decisionsMade).toEqual([]);
+    } finally {
+      s3Env.cleanup();
+    }
+
+    // S4: Ambiguous decided for reviewer whose fix fails proof includes decisionsMade on BOTH initial Stop and replayed Stop.
+    const s4Env = makeTempEnv("s4-fix-proof-failed-decisions");
+    const s4Fake = startFakeT3Server({
+      requireRegisteredProject: true,
+      outputHandler: (args) => {
+        const title = String(args.title ?? "");
+        if (title.includes("fullsend-arbiter-")) {
+          return {
+            ruling: "ambiguous",
+            agrees_with: "reviewer",
+            precedent_cited: "POSIX realloc never frees source on failure",
+            reversible: true,
+            decision: "Preserve source block on resize",
+            reason: "POSIX realloc precedent favors preserving source block.",
+          } satisfies ArbiterOutput;
+        }
+        return {
+          verdict: "CHANGES",
+          reviewed_base: s4Env.repo.baseSha,
+          reviewed_head: s4Env.repo.headSha1,
+          findings: [makeV2W4Blocker("B1")],
+        } satisfies ReviewerOutput;
+      },
+    });
+    const s4Client = new McpClient({ mcpUrl: s4Fake.mcpUrl, token: s4Fake.token });
+    try {
+      await s4Client.initialize();
+      const initialStop = await runReviewLoop({
+        runId: s4Env.runPaths.runId,
+        runDir: s4Env.runPaths.runDir,
+        repoRoot: s4Env.repoDir,
+        baseSha: s4Env.repo.baseSha,
+        headSha: s4Env.repo.headSha1,
+        expectedRequestSha256: s4Env.requestSha256,
+        lock,
+        capabilities: DEFAULT_FAKE_CAPABILITIES,
+        client: s4Client,
+        enableArbiter: true,
+        requestBuilderReply: () => ({
+          responses: [{ finding_id: "B1", action: "dispute", reason: "Source purge is fine" }],
+        }),
+        onFix: () => ({ proofPassed: false, failureReason: "unit test failed" }),
+      });
+      expect(initialStop.status).toBe("stopped");
+      if (initialStop.status !== "stopped") throw new Error("expected stopped");
+      expect(initialStop.reason).toBe("fix_proof_failed");
+      expect(initialStop.replayed).toBe(false);
+      expect(initialStop.decisionsMade).toHaveLength(1);
+      expect(initialStop.decisionsMade![0]!.decision).toBe("Preserve source block on resize");
+      expect(initialStop.decisionsMade![0]!.precedentCited).toBe("POSIX realloc never frees source on failure");
+
+      const replayedStop = await runReviewLoop({
+        runId: s4Env.runPaths.runId,
+        runDir: s4Env.runPaths.runDir,
+        repoRoot: s4Env.repoDir,
+        baseSha: s4Env.repo.baseSha,
+        headSha: s4Env.repo.headSha1,
+        expectedRequestSha256: s4Env.requestSha256,
+        lock,
+        capabilities: DEFAULT_FAKE_CAPABILITIES,
+        client: s4Client,
+        enableArbiter: true,
+      });
+      expect(replayedStop.status).toBe("stopped");
+      if (replayedStop.status !== "stopped") throw new Error("expected replayed stopped");
+      expect(replayedStop.replayed).toBe(true);
+      expect(replayedStop.decisionsMade).toEqual(initialStop.decisionsMade);
+    } finally {
+      await s4Client.close();
+      s4Fake.stop();
+      s4Env.cleanup();
     }
   });
 });

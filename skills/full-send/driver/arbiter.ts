@@ -1,10 +1,9 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { assembleBrief, DECISIONS_MADE_HEADING } from "./brief.ts";
+import { assembleBrief } from "./brief.ts";
 import { runChecker } from "./checker.ts";
 import {
   appendNextJournalEntry,
-  type ArbiterRulingOutcome,
   type ArbiterRulingRecord,
   type CheckerRunRecord,
   parseJournalFile,
@@ -19,6 +18,7 @@ import {
   type ArbiterOutput,
   type BuilderFindingResponse,
   FULL_SHA_RE,
+  isConcretePrecedentCitation,
   type ReviewerFinding,
   validateCheckerOutput,
 } from "./schemas.ts";
@@ -107,9 +107,75 @@ export function normalizeFindingSummary(summary: string): string {
     .trim();
 }
 
-export function computeFindingKey(finding: Pick<ReviewerFinding, "file" | "summary">): string {
-  const canonical = `${normalizeFindingFile(finding.file)}\0${normalizeFindingSummary(finding.summary)}`;
+export interface FindingAnchorContext {
+  readonly repoRoot: string;
+  readonly headSha: string;
+}
+
+function readGitFileLines(repoRoot: string, commitSha: string, file: string): ReadonlyArray<string> | null {
+  const normalized = normalizeFindingFile(file);
+  const proc = Bun.spawnSync(["git", "-C", repoRoot, "show", `${commitSha}:${normalized}`], {
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  if (proc.exitCode !== 0) return null;
+  return proc.stdout.toString("utf8").split(/\r?\n/u);
+}
+
+function normalizeSourceLine(line: string): string {
+  return line.trim().replace(/\s+/gu, " ");
+}
+
+export function resolveFindingAnchor(
+  finding: Pick<ReviewerFinding, "file" | "line">,
+  anchorCtx?: FindingAnchorContext,
+): string {
+  if (finding.line === null) {
+    return "file-level";
+  }
+  if (anchorCtx) {
+    const lines = readGitFileLines(anchorCtx.repoRoot, anchorCtx.headSha, finding.file);
+    if (lines && finding.line >= 1 && finding.line <= lines.length) {
+      const target = normalizeSourceLine(lines[finding.line - 1] ?? "");
+      if (target.length > 0) {
+        const normalizedLines = lines.map(normalizeSourceLine);
+        const targetCount = normalizedLines.filter((l) => l === target).length;
+        if (targetCount === 1) {
+          return `line-text:${sha256Bytes(Buffer.from(target, "utf8")).slice(0, 16)}`;
+        }
+        const prev = finding.line >= 2 ? (normalizedLines[finding.line - 2] ?? "") : "";
+        const next = finding.line < normalizedLines.length ? (normalizedLines[finding.line] ?? "") : "";
+        const windowKey = `${prev}\0${target}\0${next}`;
+        let windowCount = 0;
+        for (let i = 0; i < normalizedLines.length; i++) {
+          const p = i > 0 ? normalizedLines[i - 1]! : "";
+          const n = i + 1 < normalizedLines.length ? normalizedLines[i + 1]! : "";
+          if (`${p}\0${normalizedLines[i]!}\0${n}` === windowKey) {
+            windowCount += 1;
+          }
+        }
+        if (windowCount === 1) {
+          return `line-ctx:${sha256Bytes(Buffer.from(windowKey, "utf8")).slice(0, 16)}`;
+        }
+      }
+    }
+  }
+  return `line-num:${finding.line}`;
+}
+
+export function computeFindingKey(
+  finding: Pick<ReviewerFinding, "file" | "line" | "summary">,
+  anchorCtx?: FindingAnchorContext,
+): string {
+  const anchor = resolveFindingAnchor(finding, anchorCtx);
+  const canonical = `${normalizeFindingFile(finding.file)}\0${anchor}\0${normalizeFindingSummary(finding.summary)}`;
   return `fk-${sha256Bytes(Buffer.from(canonical, "utf8")).slice(0, 16)}`;
+}
+
+function findingIdSlug(findingId: string): string {
+  const safe = findingId.replace(/[^A-Za-z0-9._-]/gu, "_").slice(0, 24);
+  const hash = sha256Bytes(Buffer.from(findingId, "utf8")).slice(0, 8);
+  return `${safe || "f"}-${hash}`;
 }
 
 export type EvaluatedArbiterOutcome =
@@ -187,7 +253,7 @@ export function evaluateArbiterRuling(
 
   const precedent = typeof output.precedent_cited === "string" ? output.precedent_cited.trim() : "";
   const stopReasons: Array<"no_precedent_cited" | "irreversible" | "no_two_family_agreement"> = [];
-  if (precedent.length === 0) {
+  if (!isConcretePrecedentCitation(precedent)) {
     stopReasons.push("no_precedent_cited");
   }
   if (output.reversible !== true) {
@@ -283,7 +349,7 @@ export function isVerifiedSettledDismissal(
     return false;
   }
   if (ruling.ruling === "ambiguous") {
-    if (!ruling.precedentCited || !ruling.precedentCited.trim() || !ruling.reversible || ruling.agreesWith !== "builder") {
+    if (!isConcretePrecedentCitation(ruling.precedentCited) || !ruling.reversible || ruling.agreesWith !== "builder") {
       return false;
     }
   } else if (ruling.ruling !== "dismiss" || ruling.agreesWith !== "builder") {
@@ -300,10 +366,11 @@ export function matchesSettledDismissal(
   settled: ArbiterRulingRecord,
   lock: LockFile,
   checkers?: Readonly<Record<string, CheckerRunRecord>>,
+  anchorCtx?: FindingAnchorContext,
 ): boolean {
   if (finding.severity !== "blocker") return false;
   if (!isVerifiedSettledDismissal(settled, lock, checkers)) return false;
-  const key = computeFindingKey(finding);
+  const key = computeFindingKey(finding, anchorCtx);
   return key === settled.findingKey || finding.id === settled.findingKey;
 }
 
@@ -312,6 +379,7 @@ export function filterSettledDismissals(
   settledDismissals: ReadonlyArray<ArbiterRulingRecord>,
   lock: LockFile,
   checkers?: Readonly<Record<string, CheckerRunRecord>>,
+  anchorCtx?: FindingAnchorContext,
 ): {
   readonly activeFindings: ReadonlyArray<ReviewerFinding>;
   readonly settledFindings: ReadonlyArray<{ readonly finding: ReviewerFinding; readonly ruling: ArbiterRulingRecord }>;
@@ -319,7 +387,7 @@ export function filterSettledDismissals(
   const activeFindings: ReviewerFinding[] = [];
   const settledFindings: Array<{ readonly finding: ReviewerFinding; readonly ruling: ArbiterRulingRecord }> = [];
   for (const finding of findings) {
-    const match = settledDismissals.find((s) => matchesSettledDismissal(finding, s, lock, checkers));
+    const match = settledDismissals.find((s) => matchesSettledDismissal(finding, s, lock, checkers, anchorCtx));
     if (match) {
       settledFindings.push({ finding, ruling: match });
     } else {
@@ -330,16 +398,17 @@ export function filterSettledDismissals(
 }
 
 export function findUpheldRulingOnHead(
-  finding: Pick<ReviewerFinding, "id" | "file" | "summary">,
+  finding: Pick<ReviewerFinding, "id" | "file" | "line" | "summary">,
   headSha: string,
   arbiterRulings: ReadonlyArray<ArbiterRulingRecord>,
+  anchorCtx?: FindingAnchorContext,
 ): ArbiterRulingRecord | undefined {
-  const key = computeFindingKey(finding);
+  const key = computeFindingKey(finding, anchorCtx);
   return arbiterRulings.find(
     (r) =>
       r.headSha === headSha &&
       (r.outcome === "upheld" || r.outcome === "decided_for_reviewer") &&
-      (r.findingKey === key || r.findingId === finding.id),
+      r.findingKey === key,
   );
 }
 
@@ -351,15 +420,6 @@ export function formatSettledDismissalForBrief(ruling: ArbiterRulingRecord): str
 
 export function formatDecisionMadeForYou(decision: RecordedDecisionRecord): string {
   return `[${decision.findingKey}] ${decision.decision} (precedent: ${decision.precedentCited}; reversible: yes; agreed by ${decision.agreeingFamilies[0]} + ${decision.agreeingFamilies[1]})`;
-}
-
-export function formatDecisionsMadeSection(decisions: ReadonlyArray<RecordedDecisionRecord>): string {
-  if (decisions.length === 0) return "";
-  return [
-    `## ${DECISIONS_MADE_HEADING}`,
-    "",
-    ...decisions.map((d) => `- ${formatDecisionMadeForYou(d)}`),
-  ].join("\n");
 }
 
 function readJournalIfPresent(journalPath: string): ReplayedRunState | undefined {
@@ -452,17 +512,19 @@ export async function runArbiter(params: RunArbiterParams): Promise<RunArbiterRe
 
   const requestPath = params.requestPath ?? join(params.runDir, "request.txt");
   const journalPath = params.journalPath ?? join(params.runDir, "journal.jsonl");
-  const findingKey = computeFindingKey(params.finding);
+  const anchorCtx: FindingAnchorContext = { repoRoot: params.repoRoot, headSha: params.headSha };
+  const findingKey = computeFindingKey(params.finding, anchorCtx);
+  const idSlug = findingIdSlug(params.finding.id);
 
   const existingState = readJournalIfPresent(journalPath);
   if (existingState) {
-    const priorUpheld = findUpheldRulingOnHead(params.finding, params.headSha, existingState.arbiterRulings);
+    const priorUpheld = findUpheldRulingOnHead(params.finding, params.headSha, existingState.arbiterRulings, anchorCtx);
     if (priorUpheld) {
       throw new UpheldBlockerRedisputeError(params.finding.id, findingKey, params.headSha);
     }
   }
 
-  const briefId = `arbiter-r${params.round}-${findingKey}-${params.headSha.slice(0, 12)}`;
+  const briefId = `arbiter-r${params.round}-${idSlug}-${params.headSha.slice(0, 12)}`;
   const brief = assembleBrief({
     runDir: params.runDir,
     requestPath,
@@ -481,7 +543,7 @@ export async function runArbiter(params: RunArbiterParams): Promise<RunArbiterRe
     extraInstructions: buildArbiterExtraInstructions(),
   });
 
-  const clientRequestId = `fullsend:${params.runId}:arbiter:round-${params.round}:${findingKey}:${params.headSha}`;
+  const clientRequestId = `fullsend:${params.runId}:arbiter:round-${params.round}:${idSlug}:${params.headSha}`;
   const checked = await runChecker({
     runId: params.runId,
     runDir: params.runDir,
@@ -512,7 +574,7 @@ export async function runArbiter(params: RunArbiterParams): Promise<RunArbiterRe
     runId: params.runId,
     type: "arbiter_ruling_recorded",
     stage: "arbiter",
-    transitionId: `${params.runId}:arbiter:round-${params.round}:${findingKey}:ruling`,
+    transitionId: `${params.runId}:arbiter:round-${params.round}:${idSlug}:ruling`,
     payload: {
       round: params.round,
       headSha: params.headSha,
@@ -589,7 +651,7 @@ function recordAmbiguityDecision(
     runId,
     type: "decision_recorded",
     stage: "arbiter",
-    transitionId: `${runId}:arbiter:round-${ruling.round}:${ruling.findingKey}:decision`,
+    transitionId: `${runId}:arbiter:round-${ruling.round}:${findingIdSlug(ruling.findingId)}:decision`,
     payload: {
       round: ruling.round,
       headSha: ruling.headSha,
@@ -682,16 +744,17 @@ export async function resolveDisputesWithArbiter(params: ResolveDisputesParams):
   const initialState = readJournalIfPresent(journalPath);
   const existingRulings = initialState?.arbiterRulings ?? [];
   const existingDecisions = initialState?.decisionsMade ?? [];
+  const anchorCtx: FindingAnchorContext = { repoRoot: params.repoRoot, headSha: params.headSha };
 
   // Reject any attempt to re-dispute a blocker that was already upheld on this head in an earlier round.
   for (const item of params.disputedBlockers) {
-    const key = computeFindingKey(item.finding);
+    const key = computeFindingKey(item.finding, anchorCtx);
     const earlierUpheld = existingRulings.find(
       (r) =>
         r.round < params.round &&
         r.headSha === params.headSha &&
         (r.outcome === "upheld" || r.outcome === "decided_for_reviewer") &&
-        (r.findingKey === key || r.findingId === item.finding.id),
+        r.findingKey === key,
     );
     if (earlierUpheld) {
       throw new UpheldBlockerRedisputeError(item.finding.id, key, params.headSha);
@@ -703,9 +766,8 @@ export async function resolveDisputesWithArbiter(params: ResolveDisputesParams):
   const upheldFindingIds: string[] = [];
 
   for (const item of params.disputedBlockers) {
-    const key = computeFindingKey(item.finding);
     const replayedRuling = existingRulings.find(
-      (r) => r.round === params.round && r.headSha === params.headSha && r.findingKey === key,
+      (r) => r.round === params.round && r.headSha === params.headSha && r.findingId === item.finding.id,
     );
 
     let rulingRecord: ArbiterRulingRecord;
@@ -739,7 +801,7 @@ export async function resolveDisputesWithArbiter(params: ResolveDisputesParams):
       );
       if (evaluated.recordDecision) {
         const existingDec = existingDecisions.find(
-          (d) => d.round === params.round && d.headSha === params.headSha && d.findingKey === key,
+          (d) => d.round === params.round && d.headSha === params.headSha && d.findingId === item.finding.id,
         );
         decisionRecord = existingDec ?? recordAmbiguityDecision(journalPath, params.runId, replayedRuling, evaluated);
       }

@@ -717,6 +717,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
           priorSettled,
           params.lock,
           replayed?.checkers,
+          { repoRoot: params.repoRoot, headSha: approvedRound.headSha },
         );
         if (activeFindings.length > 0) {
           throw new Error(
@@ -751,7 +752,13 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
     const maxedOutRound = existingLoop.rounds.find((r) => {
       if (r.round < maxRounds || r.status !== "completed" || r.verdict !== "CHANGES") return false;
       const prior = priorSettledDismissalsForRound(replayed, r.round, r.startedSeq, params.lock);
-      const { activeFindings } = filterSettledDismissals(r.findings ?? [], prior, params.lock, replayed?.checkers);
+      const { activeFindings } = filterSettledDismissals(
+        r.findings ?? [],
+        prior,
+        params.lock,
+        replayed?.checkers,
+        { repoRoot: params.repoRoot, headSha: r.headSha },
+      );
       return activeFindings.length > 0;
     });
     if (maxedOutRound) {
@@ -761,6 +768,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
         prior,
         params.lock,
         replayed?.checkers,
+        { repoRoot: params.repoRoot, headSha: maxedOutRound.headSha },
       );
       return recordStageStop(
         journalPath,
@@ -819,7 +827,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
     const activeResume = resumingRound && resumingRound.round === round ? resumingRound : undefined;
     resumingRound = undefined;
     let roundStartedSeq: number | undefined = activeResume?.startedSeq;
-    let roundContext: ReviewRoundContext = latestFixContext ?? {
+    let roundContext: ReviewRoundContext = activeResume?.reviewContext ?? latestFixContext ?? {
       diffCommand: params.diffCommand,
       proofSummary: params.proofSummary,
       sweepGroups: params.sweepGroups,
@@ -910,6 +918,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
               headSha: currentHeadSha,
               briefId: brief.briefId,
               briefSha256: brief.briefSha256,
+              reviewContext: toPersistedReviewContext(effectiveCtx),
             },
           });
           roundStartedSeq = startedEntry.seq;
@@ -979,12 +988,14 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
     }
 
     // Carry forward verified journaled settled dismissals BEFORE round-limit checks or invoking builder/arbiter.
+    const currentAnchorCtx = { repoRoot: params.repoRoot, headSha: currentHeadSha };
     const priorSettled = priorSettledDismissalsForRound(postReviewState, round, roundStartedSeq, params.lock);
     const { activeFindings, settledFindings } = filterSettledDismissals(
       reviewOutput.findings,
       priorSettled,
       params.lock,
       postReviewState?.checkers,
+      currentAnchorCtx,
     );
     if (activeFindings.length === 0) {
       appendNextJournalEntry(journalPath, {
@@ -1141,9 +1152,18 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
         if (resp.action !== "dispute") continue;
         const finding = activeFindingById.get(resp.finding_id);
         if (!finding || finding.severity !== "blocker") continue;
-        const priorUpheld = findUpheldRulingOnHead(finding, currentHeadSha, postReviewState?.arbiterRulings ?? []);
+        const priorUpheld = findUpheldRulingOnHead(
+          finding,
+          currentHeadSha,
+          postReviewState?.arbiterRulings ?? [],
+          currentAnchorCtx,
+        );
         if (priorUpheld) {
-          const err = new UpheldBlockerRedisputeError(finding.id, computeFindingKey(finding), currentHeadSha);
+          const err = new UpheldBlockerRedisputeError(
+            finding.id,
+            computeFindingKey(finding, currentAnchorCtx),
+            currentHeadSha,
+          );
           if (pendingAttempt) {
             appendNextJournalEntry(journalPath, {
               runId: params.runId,
@@ -1323,6 +1343,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
           failureReason,
         },
       });
+      const postFixDecisions = readJournalStateIfPresent(journalPath)?.decisionsMade ?? verifiedDecisions;
       return recordStageStop(
         journalPath,
         params.runId,
@@ -1331,6 +1352,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
         failedHeadSha,
         reviewOutput.findings,
         { failureReason },
+        postFixDecisions,
       );
     }
 
@@ -1381,5 +1403,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
     maxRounds,
     currentHeadSha,
     [],
+    undefined,
+    readJournalStateIfPresent(journalPath)?.decisionsMade,
   );
 }

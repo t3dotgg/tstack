@@ -47,6 +47,39 @@ export interface IntegrityJudgeOutput {
 export const ARBITER_AGREES_WITH = ["builder", "reviewer", "neither"] as const;
 export type ArbiterAgreesWith = (typeof ARBITER_AGREES_WITH)[number];
 
+const PRECEDENT_PLACEHOLDER_RE =
+  /^(?:none|n\/a|na|null|nil|unknown|tbd|todo|unspecified|not\s+applicable|not\s+specified|nothing|[-—]+)\.?$/iu;
+const PRECEDENT_NEGATION_PREFIX_RE = /^(?:no|none|not|neither|unable|cannot|can't|without|lack(?:s|ing)?)\b/iu;
+const PRECEDENT_NEGATIVE_PHRASE_RE =
+  /\b(?:no|none|without|lack(?:s|ing)?|absent|missing|zero)\b[\s\w,-]{0,40}\b(?:precedent|citation|reference|standard|spec(?:ification)?|behavior|behaviour|prior\s+art|evidence|rule)\b|\b(?:precedent|citation|reference|standard)\b[\s\w,-]{0,25}\b(?:not\s+found|does\s+not\s+exist|doesn't\s+exist|absent|missing|none|unknown|unavailable|unclear|n\/a)\b/iu;
+const PUBLIC_STANDARD_REF_RE =
+  /\b(?:RFC\s*\d+|POSIX(?:\.\d+)?|ISO(?:\/IEC)?\s*\d+|IEEE\s*\d+|ECMA-\d+|ANSI\b|IETF\b|W3C\b|WHATWG\b|PEP\s*\d+|SQL(?:-\d+)?\b|HTTP\/\d(?:\.\d)?|JSON\s*Schema|SemVer|Unicode|OpenAPI|GraphQL|OAuth\s*\d|TLS\s*\d|UTF-8|ASCII|CommonMark|GFM)\b/iu;
+const CODEBASE_SYMBOL_OR_PATH_RE =
+  /(?:[A-Za-z0-9_.-]+\/[A-Za-z0-9_./-]+|\b[A-Za-z0-9_-]+\.(?:ts|tsx|js|jsx|mjs|cjs|py|rs|go|c|h|cc|cpp|java|rb|sh|md|json|yaml|yml|toml|sql)\b|\b[A-Za-z_][A-Za-z0-9_]*::[A-Za-z_][A-Za-z0-9_]*|\b[A-Za-z_][A-Za-z0-9_]*\(\)|§\s*\d)/u;
+const EXISTING_BEHAVIOR_REF_RE =
+  /\b(?:existing|original|current|upstream|legacy|codebase|repo(?:sitory)?|implementation|module|function|method|class|struct|handler|parser|engine|memmgr|driver)\b/iu;
+
+/**
+ * Checks that `precedent_cited` names a concrete codebase behavior or public standard,
+ * rejecting blank text, placeholders ("None", "N/A"), negative statements ("No precedent exists."),
+ * and unsupported prose with no concrete codebase or standard reference.
+ */
+export function isConcretePrecedentCitation(precedent: string | null | undefined): boolean {
+  if (typeof precedent !== "string") return false;
+  const trimmed = precedent.trim();
+  if (trimmed.length === 0) return false;
+  if (PRECEDENT_PLACEHOLDER_RE.test(trimmed)) return false;
+  if (PRECEDENT_NEGATION_PREFIX_RE.test(trimmed)) return false;
+  if (PRECEDENT_NEGATIVE_PHRASE_RE.test(trimmed)) return false;
+  if (PUBLIC_STANDARD_REF_RE.test(trimmed)) return true;
+  if (CODEBASE_SYMBOL_OR_PATH_RE.test(trimmed)) return true;
+  if (EXISTING_BEHAVIOR_REF_RE.test(trimmed)) {
+    const words = trimmed.match(/[A-Za-z0-9_]+/gu) ?? [];
+    return words.length >= 3;
+  }
+  return false;
+}
+
 export interface ArbiterOutput {
   readonly ruling: "uphold" | "dismiss" | "ambiguous";
   readonly agrees_with: ArbiterAgreesWith;

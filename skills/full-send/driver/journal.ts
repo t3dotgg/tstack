@@ -17,7 +17,12 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import type { ArbiterAgreesWith, BuilderFindingResponse, ReviewerFinding } from "./schemas.ts";
+import {
+  type ArbiterAgreesWith,
+  type BuilderFindingResponse,
+  isConcretePrecedentCitation,
+  type ReviewerFinding,
+} from "./schemas.ts";
 import type { ModelSelection } from "./t3.ts";
 
 export const SKELETON_STAGES = ["intake", "issue", "preflight", "ready"] as const;
@@ -184,6 +189,7 @@ export interface ReviewRoundRecord {
   readonly headSha: string;
   readonly briefId?: string;
   readonly briefSha256?: string;
+  readonly reviewContext?: PersistedReviewContext;
   readonly status: "started" | "completed";
   readonly verdict?: "APPROVE" | "CHANGES";
   readonly findings?: ReadonlyArray<ReviewerFinding>;
@@ -828,7 +834,7 @@ function expectedOutcomeForArbiterRuling(
 ): ArbiterRulingOutcome | null {
   if (ruling === "uphold") return agreesWith === "reviewer" ? "upheld" : null;
   if (ruling === "dismiss") return agreesWith === "builder" ? "dismissed" : null;
-  const hasPrecedent = typeof precedentCited === "string" && precedentCited.trim().length > 0;
+  const hasPrecedent = isConcretePrecedentCitation(precedentCited);
   if (hasPrecedent && reversible && agreesWith === "builder") return "decided_for_builder";
   if (hasPrecedent && reversible && agreesWith === "reviewer") return "decided_for_reviewer";
   return "stopped_ambiguous";
@@ -925,7 +931,7 @@ function parseRecordedDecisionRecord(entry: JournalEntry): RecordedDecisionRecor
     typeof p.decision !== "string" ||
     p.decision.trim().length === 0 ||
     typeof p.precedentCited !== "string" ||
-    p.precedentCited.trim().length === 0 ||
+    !isConcretePrecedentCitation(p.precedentCited) ||
     p.reversible !== true ||
     (p.agreesWith !== "builder" && p.agreesWith !== "reviewer") ||
     !Array.isArray(p.agreeingFamilies) ||
@@ -1179,6 +1185,7 @@ export function replayJournal(journalPath: string): ReplayResult {
           if (rBase) reviewBaseSha = rBase;
           if (rHead) reviewCurrentHeadSha = rHead;
           const prev = reviewRounds.get(round);
+          const reviewContext = parsePersistedReviewContext(p.reviewContext) ?? prev?.reviewContext;
           reviewRounds.set(round, {
             round,
             baseSha: rBase,
@@ -1189,6 +1196,7 @@ export function replayJournal(journalPath: string): ReplayResult {
               : prev?.briefSha256
                 ? { briefSha256: prev.briefSha256 }
                 : {}),
+            ...(reviewContext ? { reviewContext } : {}),
             status: prev?.status ?? "started",
             ...(prev?.verdict ? { verdict: prev.verdict } : {}),
             ...(prev?.findings ? { findings: prev.findings } : {}),
@@ -1218,6 +1226,7 @@ export function replayJournal(journalPath: string): ReplayResult {
             headSha: rHead,
             ...(briefId ? { briefId } : {}),
             ...(briefSha256 ? { briefSha256 } : {}),
+            ...(prev?.reviewContext ? { reviewContext: prev.reviewContext } : {}),
             status: "completed",
             ...(verdict ? { verdict } : {}),
             ...(findings ? { findings } : {}),
