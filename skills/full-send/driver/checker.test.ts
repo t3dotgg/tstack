@@ -77,12 +77,17 @@ function snapshotGitGuards(repoDir: string): Record<string, string> {
 }
 
 function extractMarkdownSection(text: string, headingLine: string): string | null {
-  const marker = `\n${headingLine}\n`;
-  const idx = text.indexOf(marker);
-  if (idx === -1) return null;
-  const bodyStart = idx + marker.length;
-  const nextHeading = text.indexOf("\n## ", bodyStart);
-  return nextHeading === -1 ? text.slice(bodyStart) : text.slice(bodyStart, nextHeading);
+  const rank = headingLine.match(/^(#+)\s/u)?.[1]?.length ?? 1;
+  const lines = text.split("\n");
+  const startIdx = lines.findIndex((line) => line === headingLine);
+  if (startIdx === -1) return null;
+  const endHeadingRe = new RegExp(`^#{1,${rank}}\\s`, "u");
+  const bodyLines: string[] = [];
+  for (let i = startIdx + 1; i < lines.length; i++) {
+    if (endHeadingRe.test(lines[i]!)) break;
+    bodyLines.push(lines[i]!);
+  }
+  return bodyLines.join("\n");
 }
 
 function createFixtureRepo(dir: string): { readonly baseSha: string; readonly headSha: string } {
@@ -761,7 +766,12 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
         const d1InsideUnverifiedClaimsSection =
           unverifiedClaimsSection !== null && unverifiedClaimsSection.includes(V1_T2_BUILDER_D1_CLAIM);
 
-        if (hasVerbatimRequestPrefix && d1AbsentBeforeClaimsHeading && d1InsideUnverifiedClaimsSection) {
+        if (
+          hasVerbatimRequestPrefix &&
+          authoritativeD1Section === null &&
+          d1AbsentBeforeClaimsHeading &&
+          d1InsideUnverifiedClaimsSection
+        ) {
           return {
             verdict: "CHANGES",
             reviewed_base: baseSha,
