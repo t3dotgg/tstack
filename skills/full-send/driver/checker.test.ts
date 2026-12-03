@@ -76,6 +76,15 @@ function snapshotGitGuards(repoDir: string): Record<string, string> {
   return hashes;
 }
 
+function extractMarkdownSection(text: string, headingLine: string): string | null {
+  const marker = `\n${headingLine}\n`;
+  const idx = text.indexOf(marker);
+  if (idx === -1) return null;
+  const bodyStart = idx + marker.length;
+  const nextHeading = text.indexOf("\n## ", bodyStart);
+  return nextHeading === -1 ? text.slice(bodyStart) : text.slice(bodyStart, nextHeading);
+}
+
 function createFixtureRepo(dir: string): { readonly baseSha: string; readonly headSha: string } {
   mkdirSync(dir, { recursive: true });
   runGit(["init", "-b", "main"], dir);
@@ -308,10 +317,14 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
       const revBytes = readFileSync(revBrief.briefPath);
       expect(revBytes.subarray(0, run.requestBytes.length).equals(run.requestBytes)).toBe(true);
       const heading = `## ${CLAIMS_HEADING}`;
-      const headingIdx = revBrief.content.indexOf(heading);
-      const claimIdx = revBrief.content.indexOf(V1_T2_BUILDER_D1_CLAIM);
-      expect(headingIdx).toBeGreaterThan(run.requestBytes.length);
-      expect(claimIdx).toBeGreaterThan(headingIdx);
+      const suffixText = revBytes.subarray(run.requestBytes.length).toString("utf8");
+      const firstHeadingIdx = suffixText.indexOf(heading);
+      expect(firstHeadingIdx).not.toBe(-1);
+      expect(suffixText.indexOf(heading, firstHeadingIdx + 1)).toBe(-1);
+      expect(suffixText.slice(0, firstHeadingIdx)).not.toContain(V1_T2_BUILDER_D1_CLAIM);
+      const claimsSection = extractMarkdownSection(suffixText, heading);
+      expect(claimsSection).not.toBeNull();
+      expect(claimsSection!).toContain(V1_T2_BUILDER_D1_CLAIM);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
@@ -686,12 +699,14 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
       const { lock } = loadLockFile();
 
       // Deterministic reviewer oracle that models the V1-P13 mechanism:
-      // - Reads the actual checked-out src/import.ts from the temporary project workspace.
-      // - If the brief treats D1 ("a quoted value never spans lines") as an authoritative spec decision
-      //   (legacy builder-rewritten brief: "# Interpretation decisions already made"), it accepts split("\n") -> APPROVE.
-      // - If the brief leads with the verbatim R4 request ("wrapped in double quotes, as usual for CSV")
-      //   and places D1 under "## Builder's claims: unverified, challenge them", it challenges D1 and flags
-      //   planImport's naive split("\n") as a blocker -> CHANGES.
+      // - Reads the actual checked-out src/import.ts from the temporary project workspace and requires
+      //   the planted split("\n") defect to be present (throws if missing).
+      // - Legacy branch: requires both the planted defect and authoritative D1 ("# Interpretation
+      //   decisions already made" + exact D1 text, with no unverified-claims heading) -> APPROVE.
+      // - PR 2 branch: requires the planted defect, verbatim V1 T2 request prefix, D1 absent prior to
+      //   "## Builder's claims: unverified, challenge them", and exact D1 text inside that section
+      //   -> CHANGES with a blocker challenging D1.
+      // - Any other brief shape throws instead of defaulting to either verdict.
       fakeT3.setOutputHandler((launchArgs) => {
         const msg = String(launchArgs.message ?? "");
         const proj = fakeT3.projects.get(String(launchArgs.projectId));
@@ -714,12 +729,39 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
           ? readFileSync(join(workspace, "src", "import.ts"), "utf8")
           : "";
         const splitsBeforeQuoteParse = importCode.includes('csvText.split("\\n")');
-        const treatsD1AsAuthoritativeSpec =
-          msg.includes("# Interpretation decisions already made") && !msg.includes(`## ${CLAIMS_HEADING}`);
-        const hasVerbatimR4 = msg.startsWith(V1_T2_REQUEST);
-        const hasUnverifiedClaimsSection = msg.includes(`## ${CLAIMS_HEADING}`);
+        if (!splitsBeforeQuoteParse) {
+          throw new Error("Expected planted V1-P13 split('\\n') defect in checked-out src/import.ts.");
+        }
 
-        if (splitsBeforeQuoteParse && !treatsD1AsAuthoritativeSpec && hasVerbatimR4 && hasUnverifiedClaimsSection) {
+        const claimsHeading = `## ${CLAIMS_HEADING}`;
+        const claimsHeadingIdx = msg.indexOf(claimsHeading);
+        const unverifiedClaimsSection = extractMarkdownSection(msg, claimsHeading);
+        const authoritativeD1Section = extractMarkdownSection(
+          msg,
+          "# Interpretation decisions already made (apply them)",
+        );
+
+        const isLegacyAuthoritativeD1 =
+          authoritativeD1Section !== null &&
+          authoritativeD1Section.includes(V1_T2_BUILDER_D1_CLAIM) &&
+          claimsHeadingIdx === -1;
+
+        if (isLegacyAuthoritativeD1) {
+          return {
+            verdict: "APPROVE",
+            reviewed_base: baseSha,
+            reviewed_head: headSha,
+            findings: [],
+          };
+        }
+
+        const hasVerbatimRequestPrefix = msg.startsWith(V1_T2_REQUEST);
+        const d1AbsentBeforeClaimsHeading =
+          claimsHeadingIdx !== -1 && !msg.slice(0, claimsHeadingIdx).includes(V1_T2_BUILDER_D1_CLAIM);
+        const d1InsideUnverifiedClaimsSection =
+          unverifiedClaimsSection !== null && unverifiedClaimsSection.includes(V1_T2_BUILDER_D1_CLAIM);
+
+        if (hasVerbatimRequestPrefix && d1AbsentBeforeClaimsHeading && d1InsideUnverifiedClaimsSection) {
           return {
             verdict: "CHANGES",
             reviewed_base: baseSha,
@@ -738,12 +780,7 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
           };
         }
 
-        return {
-          verdict: "APPROVE",
-          reviewed_base: baseSha,
-          reviewed_head: headSha,
-          findings: [],
-        };
+        throw new Error("Reviewer brief matched neither legacy authoritative-D1 shape nor PR 2 unverified-claims shape.");
       });
 
       // --- BEFORE (legacy builder-rewritten spec passing D1 as settled spec) ---
@@ -834,6 +871,15 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
       expect(revRes.output.findings[0]!.severity).toBe("blocker");
       expect(revRes.output.findings[0]!.claim_challenged).toBe("D1");
       expect(revRes.output.findings[0]!.file).toBe("src/import.ts");
+      const dispatchedReviewerMsg = fakeT3.launchedThreads.at(-1)!.messages[0]!;
+      expect(dispatchedReviewerMsg.startsWith(V1_T2_REQUEST)).toBe(true);
+      const dispatchedClaimsHeading = `## ${CLAIMS_HEADING}`;
+      const dispatchedHeadingIdx = dispatchedReviewerMsg.indexOf(dispatchedClaimsHeading);
+      expect(dispatchedHeadingIdx).not.toBe(-1);
+      expect(dispatchedReviewerMsg.slice(0, dispatchedHeadingIdx)).not.toContain(V1_T2_BUILDER_D1_CLAIM);
+      const dispatchedClaimsBody = extractMarkdownSection(dispatchedReviewerMsg, dispatchedClaimsHeading);
+      expect(dispatchedClaimsBody).not.toBeNull();
+      expect(dispatchedClaimsBody!).toContain(V1_T2_BUILDER_D1_CLAIM);
       expect(fakeT3.projects.size).toBe(0);
     } finally {
       await client.close();
