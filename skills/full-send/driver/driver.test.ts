@@ -92,36 +92,47 @@ if len(args) >= 2 and args[0] == "issue" and args[1] == "create":
     print(url)
     sys.exit(0)
 
-if len(args) >= 3 and args[0] == "issue" and args[1] == "view":
+if len(args) == 7 and args[0] == "issue" and args[1] == "view":
+    if args[3] != "--repo" or args[5] != "--json":
+        sys.stderr.write(f"unexpected issue view args: {args}\\n")
+        sys.exit(2)
     num = int(args[2])
+    repo = args[4]
+    fields = [f.strip() for f in args[6].split(",") if f.strip()]
     db = load_db()
     for item in db["issues"]:
-        if item["number"] == num:
-            print(json.dumps({
-                "number": item["number"],
-                "url": item["url"],
-                "body": item["body"],
-                "createdAt": item["createdAt"],
-            }))
+        if item["number"] == num and item["repo"] == repo:
+            out = {k: item[k] for k in fields if k in item}
+            print(json.dumps(out))
             sys.exit(0)
-    sys.stderr.write(f"issue {num} not found\\n")
+    sys.stderr.write(f"issue {num} not found in {repo}\\n")
     sys.exit(1)
 
-if len(args) >= 2 and args[0] == "issue" and args[1] == "list":
-    search = ""
-    i = 2
-    while i < len(args):
-        if args[i] == "--search":
-            search = args[i + 1]; i += 2
-        else:
-            i += 1
+if len(args) == 12 and args[0] == "issue" and args[1] == "list":
+    if (
+        args[2] != "--repo"
+        or args[4] != "--state"
+        or args[5] != "all"
+        or args[6] != "--search"
+        or args[8] != "--json"
+        or args[10] != "--limit"
+        or args[11] != "10"
+    ):
+        sys.stderr.write(f"unexpected issue list args: {args}\\n")
+        sys.exit(2)
+    repo = args[3]
+    search = args[7]
+    fields = [f.strip() for f in args[9].split(",") if f.strip()]
+    if not (search.startswith('"[fullsend:') and search.endswith(']" in:title')):
+        sys.stderr.write(f"issue list search must target a run-specific [fullsend:<id>] prefix, got {search!r}\\n")
+        sys.exit(2)
+    needle = search.split('"')[1]
     db = load_db()
-    needle = search
-    if '"' in search:
-        parts = search.split('"')
-        if len(parts) >= 2:
-            needle = parts[1]
-    matched = [it for it in db["issues"] if needle in it["title"]]
+    matched = [
+        {k: it[k] for k in fields if k in it}
+        for it in db["issues"]
+        if it["repo"] == repo and it["title"].startswith(needle)
+    ]
     print(json.dumps(matched))
     sys.exit(0)
 
@@ -356,9 +367,42 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
           return { exitCode: 0, stdout: `${url}\n`, stderr: "" };
         }
         if (args[0] === "issue" && args[1] === "view") {
-          return { exitCode: 0, stdout: JSON.stringify(stored[0]), stderr: "" };
+          expect(args).toEqual([
+            "issue",
+            "view",
+            "77",
+            "--repo",
+            "BrettHamlin/tstack",
+            "--json",
+            "number,url,body,createdAt",
+          ]);
+          const item = stored[0]!;
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              number: item.number,
+              url: item.url,
+              body: item.body,
+              createdAt: item.createdAt,
+            }),
+            stderr: "",
+          };
         }
         if (args[0] === "issue" && args[1] === "list") {
+          expect(args).toEqual([
+            "issue",
+            "list",
+            "--repo",
+            "BrettHamlin/tstack",
+            "--state",
+            "all",
+            "--search",
+            '"[fullsend:fs-unit-1]" in:title',
+            "--json",
+            "number,url,title,body,createdAt",
+            "--limit",
+            "10",
+          ]);
           return { exitCode: 0, stdout: JSON.stringify(stored), stderr: "" };
         }
         return { exitCode: 1, stdout: "", stderr: "unexpected" };
@@ -386,10 +430,30 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
     expect(found).toEqual(filed);
 
     const manglingFiler = new GhIssueFiler({
-      runGh: (args) => {
-        if (args[1] === "create") {
+      runGh: (args, stdin) => {
+        if (args[0] === "issue" && args[1] === "create") {
+          expect(args).toEqual([
+            "issue",
+            "create",
+            "--repo",
+            "BrettHamlin/tstack",
+            "--title",
+            "[fullsend:fs-unit-2] Test",
+            "--body-file",
+            "-",
+          ]);
+          expect(Buffer.from(stdin ?? new Uint8Array()).equals(reqBytes)).toBe(true);
           return { exitCode: 0, stdout: "https://github.com/BrettHamlin/tstack/issues/78\n", stderr: "" };
         }
+        expect(args).toEqual([
+          "issue",
+          "view",
+          "78",
+          "--repo",
+          "BrettHamlin/tstack",
+          "--json",
+          "number,url,body,createdAt",
+        ]);
         return {
           exitCode: 0,
           stdout: JSON.stringify({
