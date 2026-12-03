@@ -1,7 +1,6 @@
-import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { assembleBrief } from "./brief.ts";
+import { assembleBrief, verifyBriefIntegrity } from "./brief.ts";
 import { runChecker } from "./checker.ts";
 import {
   appendNextJournalEntry,
@@ -9,14 +8,17 @@ import {
   type KeyStageRecord,
   type KeyWriterDecisionSummary,
   parseJournalFile,
+  type PersistedReviewContext,
   repairJournalTail,
   replayJournal,
   type ReplayedRunState,
   type ReviewRoundRecord,
 } from "./journal.ts";
-import { inferModelFamily, type LockFile } from "./lock.ts";
+import { DEFAULT_REVIEWER_MAX_ROUNDS, inferModelFamily, type LockFile } from "./lock.ts";
 import {
   type BuilderFindingResponse,
+  type BuilderReplyOutput,
+  BuilderReplyValidationError,
   FULL_SHA_RE,
   getBuilderReplyOutputSchema,
   type ReviewerFinding,
@@ -26,7 +28,7 @@ import {
 } from "./schemas.ts";
 import type { McpToolCaller, OrchestratorCapabilities } from "./t3.ts";
 
-export const DEFAULT_REVIEW_MAX_ROUNDS = 3;
+export const DEFAULT_REVIEW_MAX_ROUNDS = DEFAULT_REVIEWER_MAX_ROUNDS;
 
 export interface RunKeyStageParams {
   readonly runId: string;
@@ -124,7 +126,6 @@ export interface DisputeContext {
 
 export type DisputeHandlerResult =
   | { readonly action: "fix"; readonly fixFindingIds?: ReadonlyArray<string> }
-  | { readonly action: "re_review"; readonly dismissedFindingIds?: ReadonlyArray<string> }
   | { readonly action: "stop"; readonly reason: string; readonly details?: Readonly<Record<string, unknown>> };
 
 export type DisputeHandler = (ctx: DisputeContext) => Promise<DisputeHandlerResult> | DisputeHandlerResult;
@@ -208,6 +209,7 @@ export interface RequestBuilderReplyViaT3Params {
   readonly round: number;
   readonly headSha: string;
   readonly reviewOutput: ReviewerOutput;
+  readonly attempt?: number;
   readonly clientRequestId?: string;
   readonly timeoutMs?: number;
   readonly waitPollTimeoutMs?: number;
@@ -473,9 +475,10 @@ function formatBuilderReplyPrompt(round: number, headSha: string, reviewOutput: 
 
 export async function requestBuilderReplyViaT3(params: RequestBuilderReplyViaT3Params): Promise<unknown> {
   const outputSchema = getBuilderReplyOutputSchema();
+  const attempt = params.attempt ?? 1;
   const clientRequestId =
     params.clientRequestId?.trim() ||
-    `fullsend:${params.runId}:builder-reply:round-${params.round}:${params.headSha}:${randomBytes(4).toString("hex")}`;
+    `fullsend:${params.runId}:builder-reply:round-${params.round}:${params.headSha}:attempt-${attempt}`;
   const sent = await params.client.callTool("t3_thread_send", {
     threadId: params.threadId,
     mode: "queue",
@@ -565,6 +568,19 @@ function recordStageStop(
   };
 }
 
+function toPersistedReviewContext(ctx: ReviewRoundContext): PersistedReviewContext | undefined {
+  const out: Record<string, unknown> = {};
+  if (ctx.diffCommand !== undefined) out.diffCommand = ctx.diffCommand;
+  if (ctx.proofSummary !== undefined) out.proofSummary = ctx.proofSummary;
+  if (ctx.sweepGroups !== undefined) out.sweepGroups = [...ctx.sweepGroups];
+  if (ctx.integrityRulings !== undefined) out.integrityRulings = [...ctx.integrityRulings];
+  if (ctx.builderClaims !== undefined) {
+    out.builderClaims = Array.isArray(ctx.builderClaims) ? [...ctx.builderClaims] : ctx.builderClaims;
+  }
+  if (ctx.extraInstructions !== undefined) out.extraInstructions = ctx.extraInstructions;
+  return Object.keys(out).length > 0 ? (out as PersistedReviewContext) : undefined;
+}
+
 export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunReviewLoopResult> {
   if (!FULL_SHA_RE.test(params.baseSha)) {
     throw new Error(`Invalid baseSha '${params.baseSha}' (expected 40-hex commit SHA).`);
@@ -584,6 +600,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
   let startRound = 1;
   let currentHeadSha = params.headSha;
   let resumingRound: ReviewRoundRecord | undefined;
+  let latestFixContext: ReviewRoundContext | undefined;
 
   if (existingLoop) {
     if (existingLoop.maxRounds !== undefined && existingLoop.maxRounds !== maxRounds) {
@@ -669,15 +686,16 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
         }
         startRound = lastRound.round + 1;
         currentHeadSha = lastRound.fix.newHeadSha;
+        latestFixContext = lastRound.fix.reviewContext;
       } else {
         startRound = lastRound.round;
         currentHeadSha = lastRound.headSha;
         resumingRound = lastRound;
+        const prevRound = existingLoop.rounds.find((r) => r.round === lastRound.round - 1);
+        latestFixContext = prevRound?.fix?.reviewContext;
       }
     }
   }
-
-  let latestFixContext: ReviewRoundContext | undefined;
 
   for (let round = startRound; round <= maxRounds; round += 1) {
     const activeResume = resumingRound && resumingRound.round === round ? resumingRound : undefined;
@@ -693,54 +711,84 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
       reviewOutput = reconstructValidatedReviewerOutput(activeResume, params.baseSha);
       briefSha256 = activeResume.briefSha256;
     } else {
-      const dynamicCtx = await params.getRoundContext?.({ round, headSha: currentHeadSha });
-      const effectiveCtx: ReviewRoundContext = dynamicCtx ?? latestFixContext ?? {
-        diffCommand: params.diffCommand,
-        proofSummary: params.proofSummary,
-        sweepGroups: params.sweepGroups,
-        integrityRulings: params.integrityRulings,
-        builderClaims: params.builderClaims,
-        extraInstructions: params.extraInstructions,
+      let briefRef: {
+        readonly briefId: string;
+        readonly briefPath: string;
+        readonly briefSha256: string;
+        readonly requestSha256: string;
       };
 
-      const briefId = `review-round-${round}-${currentHeadSha.slice(0, 12)}`;
-      const brief = assembleBrief({
-        runDir: params.runDir,
-        requestPath,
-        expectedRequestSha256: params.expectedRequestSha256,
-        role: "reviewer",
-        briefId,
-        baseSha: params.baseSha,
-        headSha: currentHeadSha,
-        diffCommand: effectiveCtx.diffCommand,
-        proofSummary: effectiveCtx.proofSummary,
-        sweepGroups: effectiveCtx.sweepGroups,
-        integrityRulings: effectiveCtx.integrityRulings,
-        builderClaims: effectiveCtx.builderClaims,
-        extraInstructions: effectiveCtx.extraInstructions,
-      });
-
-      if (activeResume?.briefSha256 && brief.briefSha256 !== activeResume.briefSha256) {
-        throw new Error(
-          `Resumed review round ${round} briefSha256 '${brief.briefSha256}' disagrees with journaled '${activeResume.briefSha256}'.`,
-        );
-      }
-
-      if (!activeResume) {
-        appendNextJournalEntry(journalPath, {
-          runId: params.runId,
-          type: "review_round_started",
-          stage: "review",
-          transitionId: `${params.runId}:review:round-${round}:started`,
-          payload: {
-            round,
-            maxRounds,
-            baseSha: params.baseSha,
-            headSha: currentHeadSha,
-            briefId: brief.briefId,
-            briefSha256: brief.briefSha256,
-          },
+      if (activeResume?.briefId && activeResume.briefSha256) {
+        const recordedBriefPath = join(params.runDir, "briefs", `${activeResume.briefId}.md`);
+        const verified = verifyBriefIntegrity({
+          briefPath: recordedBriefPath,
+          expectedBriefSha256: activeResume.briefSha256,
+          requestPath,
+          expectedRequestSha256: params.expectedRequestSha256,
+          role: "reviewer",
         });
+        if (verified.baseSha !== params.baseSha || verified.headSha !== currentHeadSha) {
+          throw new Error(
+            `Recorded brief '${activeResume.briefId}' SHAs (${verified.baseSha}/${verified.headSha ?? "none"}) disagree with resumed round ${round} (${params.baseSha}/${currentHeadSha}).`,
+          );
+        }
+        briefRef = {
+          briefId: activeResume.briefId,
+          briefPath: recordedBriefPath,
+          briefSha256: activeResume.briefSha256,
+          requestSha256: verified.requestSha256,
+        };
+      } else {
+        const dynamicCtx = await params.getRoundContext?.({ round, headSha: currentHeadSha });
+        const effectiveCtx: ReviewRoundContext = dynamicCtx ?? latestFixContext ?? {
+          diffCommand: params.diffCommand,
+          proofSummary: params.proofSummary,
+          sweepGroups: params.sweepGroups,
+          integrityRulings: params.integrityRulings,
+          builderClaims: params.builderClaims,
+          extraInstructions: params.extraInstructions,
+        };
+
+        const briefId = `review-round-${round}-${currentHeadSha.slice(0, 12)}`;
+        const brief = assembleBrief({
+          runDir: params.runDir,
+          requestPath,
+          expectedRequestSha256: params.expectedRequestSha256,
+          role: "reviewer",
+          briefId,
+          baseSha: params.baseSha,
+          headSha: currentHeadSha,
+          diffCommand: effectiveCtx.diffCommand,
+          proofSummary: effectiveCtx.proofSummary,
+          sweepGroups: effectiveCtx.sweepGroups,
+          integrityRulings: effectiveCtx.integrityRulings,
+          builderClaims: effectiveCtx.builderClaims,
+          extraInstructions: effectiveCtx.extraInstructions,
+        });
+
+        if (!activeResume) {
+          appendNextJournalEntry(journalPath, {
+            runId: params.runId,
+            type: "review_round_started",
+            stage: "review",
+            transitionId: `${params.runId}:review:round-${round}:started`,
+            payload: {
+              round,
+              maxRounds,
+              baseSha: params.baseSha,
+              headSha: currentHeadSha,
+              briefId: brief.briefId,
+              briefSha256: brief.briefSha256,
+            },
+          });
+        }
+
+        briefRef = {
+          briefId: brief.briefId,
+          briefPath: brief.briefPath,
+          briefSha256: brief.briefSha256,
+          requestSha256: brief.requestSha256,
+        };
       }
 
       const checked = await runChecker({
@@ -753,12 +801,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
         role: "reviewer",
         commitSha: currentHeadSha,
         baseSha: params.baseSha,
-        brief: {
-          briefId: brief.briefId,
-          briefPath: brief.briefPath,
-          briefSha256: brief.briefSha256,
-          requestSha256: brief.requestSha256,
-        },
+        brief: briefRef,
         lock: params.lock,
         capabilities: params.capabilities,
         client: params.client,
@@ -769,7 +812,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
       });
 
       reviewOutput = checked.output;
-      briefSha256 = brief.briefSha256;
+      briefSha256 = briefRef.briefSha256;
 
       appendNextJournalEntry(journalPath, {
         runId: params.runId,
@@ -780,7 +823,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
           round,
           baseSha: params.baseSha,
           headSha: currentHeadSha,
-          briefId: brief.briefId,
+          briefId: briefRef.briefId,
           briefSha256,
           verdict: reviewOutput.verdict,
           findings: reviewOutput.findings,
@@ -815,6 +858,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
     if (activeResume?.builderReply) {
       responses = validateBuilderReply({ responses: activeResume.builderReply }, reviewOutput.findings).responses;
     } else {
+      let pendingAttempt: { readonly attempt: number; readonly clientRequestId: string } | undefined;
       let rawReply: unknown;
       if (params.requestBuilderReply) {
         rawReply = await params.requestBuilderReply({
@@ -827,6 +871,35 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
           outputSchema: getBuilderReplyOutputSchema(),
         });
       } else if (params.builderThreadId) {
+        const existingPending = activeResume?.pendingBuilderReply;
+        if (existingPending) {
+          if (existingPending.threadId && existingPending.threadId !== params.builderThreadId) {
+            throw new Error(
+              `Pending builder reply for round ${round} is bound to thread '${existingPending.threadId}', not '${params.builderThreadId}'.`,
+            );
+          }
+          pendingAttempt = {
+            attempt: existingPending.attempt,
+            clientRequestId: existingPending.clientRequestId,
+          };
+        } else {
+          const attempt = (activeResume?.builderReplyAttemptCount ?? 0) + 1;
+          const clientRequestId = `fullsend:${params.runId}:builder-reply:round-${round}:${currentHeadSha}:attempt-${attempt}`;
+          appendNextJournalEntry(journalPath, {
+            runId: params.runId,
+            type: "builder_reply_requested",
+            stage: "review",
+            transitionId: `${params.runId}:review:round-${round}:builder-reply-req:${attempt}`,
+            payload: {
+              round,
+              headSha: currentHeadSha,
+              attempt,
+              clientRequestId,
+              threadId: params.builderThreadId,
+            },
+          });
+          pendingAttempt = { attempt, clientRequestId };
+        }
         rawReply = await requestBuilderReplyViaT3({
           client: params.client,
           threadId: params.builderThreadId,
@@ -834,6 +907,8 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
           round,
           headSha: currentHeadSha,
           reviewOutput,
+          attempt: pendingAttempt.attempt,
+          clientRequestId: pendingAttempt.clientRequestId,
           timeoutMs: params.timeoutMs ?? params.lock.roles.builder.timeoutMs,
           waitPollTimeoutMs: params.waitPollTimeoutMs,
         });
@@ -843,7 +918,27 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
         );
       }
 
-      const validatedReply = validateBuilderReply(rawReply, reviewOutput.findings);
+      let validatedReply: BuilderReplyOutput;
+      try {
+        validatedReply = validateBuilderReply(rawReply, reviewOutput.findings);
+      } catch (err) {
+        if (err instanceof BuilderReplyValidationError && pendingAttempt) {
+          appendNextJournalEntry(journalPath, {
+            runId: params.runId,
+            type: "builder_reply_rejected",
+            stage: "review",
+            transitionId: `${params.runId}:review:round-${round}:builder-reply-rej:${pendingAttempt.attempt}`,
+            payload: {
+              round,
+              headSha: currentHeadSha,
+              attempt: pendingAttempt.attempt,
+              clientRequestId: pendingAttempt.clientRequestId,
+              errors: err.errors,
+            },
+          });
+        }
+        throw err;
+      }
       responses = validatedReply.responses;
 
       appendNextJournalEntry(journalPath, {
@@ -861,22 +956,16 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
 
     const findingById = new Map(reviewOutput.findings.map((f) => [f.id, f] as const));
     const disputedBlockers: DisputedBlocker[] = [];
-    const fixBlockers: BuilderFindingResponse[] = [];
     let hasAnyFix = false;
 
     for (const resp of responses) {
       const finding = findingById.get(resp.finding_id)!;
       if (resp.action === "fix") hasAnyFix = true;
-      if (finding.severity === "blocker") {
-        if (resp.action === "dispute") {
-          disputedBlockers.push({ finding, response: resp });
-        } else if (resp.action === "fix") {
-          fixBlockers.push(resp);
-        }
+      if (finding.severity === "blocker" && resp.action === "dispute") {
+        disputedBlockers.push({ finding, response: resp });
       }
     }
 
-    let skipFixForReReview = false;
     let disputeResolution: DisputeHandlerResult | undefined;
     if (disputedBlockers.length > 0) {
       if (!params.onDispute) {
@@ -911,13 +1000,10 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
           disputeResolution.details,
         );
       }
-      if (disputeResolution.action === "re_review") {
-        if (fixBlockers.length > 0) {
-          throw new Error(
-            `Dispute handler requested 're_review' while ${fixBlockers.length} blocker(s) still require a fix.`,
-          );
-        }
-        skipFixForReReview = true;
+      if (disputeResolution.action !== "fix") {
+        throw new Error(
+          `Unsupported dispute resolution action '${String((disputeResolution as { action?: unknown }).action)}' in PR 4a; expected 'fix' or 'stop'.`,
+        );
       }
     } else if (!hasAnyFix) {
       return recordStageStop(
@@ -930,63 +1016,27 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
       );
     }
 
-    if (!skipFixForReReview) {
-      if (!params.onFix) {
-        throw new Error(`Review round ${round} requires fixes, but no onFix handler was provided.`);
-      }
-      const fixResult = await params.onFix({
-        runId: params.runId,
-        round,
-        baseSha: params.baseSha,
-        headSha: currentHeadSha,
-        reviewOutput,
-        responses,
-        ...(disputeResolution ? { disputeResolution } : {}),
-      });
-      if (!fixResult || fixResult.proofPassed !== true) {
-        const failedHeadSha =
-          typeof fixResult?.headSha === "string" && FULL_SHA_RE.test(fixResult.headSha)
-            ? fixResult.headSha
-            : currentHeadSha;
-        const failureReason =
-          typeof fixResult?.failureReason === "string" && fixResult.failureReason.trim().length > 0
-            ? fixResult.failureReason.trim()
-            : "fix proof failed";
-        appendNextJournalEntry(journalPath, {
-          runId: params.runId,
-          type: "fix_completed",
-          stage: "review",
-          transitionId: `${params.runId}:review:round-${round}:fix`,
-          payload: {
-            round,
-            previousHeadSha: currentHeadSha,
-            newHeadSha: failedHeadSha,
-            proofPassed: false,
-            failureReason,
-          },
-        });
-        return recordStageStop(
-          journalPath,
-          params.runId,
-          "fix_proof_failed",
-          round,
-          failedHeadSha,
-          reviewOutput.findings,
-          { failureReason },
-        );
-      }
-
-      if (typeof fixResult.headSha !== "string" || !FULL_SHA_RE.test(fixResult.headSha)) {
-        throw new Error(
-          `Fix handler for round ${round} returned proofPassed=true with invalid headSha '${String(fixResult.headSha)}'.`,
-        );
-      }
-      if (fixResult.headSha === currentHeadSha) {
-        throw new Error(
-          `Fix handler for round ${round} returned proofPassed=true without advancing headSha from '${currentHeadSha}'.`,
-        );
-      }
-
+    if (!params.onFix) {
+      throw new Error(`Review round ${round} requires fixes, but no onFix handler was provided.`);
+    }
+    const fixResult = await params.onFix({
+      runId: params.runId,
+      round,
+      baseSha: params.baseSha,
+      headSha: currentHeadSha,
+      reviewOutput,
+      responses,
+      ...(disputeResolution ? { disputeResolution } : {}),
+    });
+    if (!fixResult || fixResult.proofPassed !== true) {
+      const failedHeadSha =
+        typeof fixResult?.headSha === "string" && FULL_SHA_RE.test(fixResult.headSha)
+          ? fixResult.headSha
+          : currentHeadSha;
+      const failureReason =
+        typeof fixResult?.failureReason === "string" && fixResult.failureReason.trim().length > 0
+          ? fixResult.failureReason.trim()
+          : "fix proof failed";
       appendNextJournalEntry(journalPath, {
         runId: params.runId,
         type: "fix_completed",
@@ -995,21 +1045,59 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
         payload: {
           round,
           previousHeadSha: currentHeadSha,
-          newHeadSha: fixResult.headSha,
-          proofPassed: true,
+          newHeadSha: failedHeadSha,
+          proofPassed: false,
+          failureReason,
         },
       });
-
-      currentHeadSha = fixResult.headSha;
-      latestFixContext = {
-        diffCommand: fixResult.diffCommand,
-        proofSummary: fixResult.proofSummary ?? params.proofSummary,
-        sweepGroups: fixResult.sweepGroups ?? params.sweepGroups,
-        integrityRulings: fixResult.integrityRulings ?? params.integrityRulings,
-        builderClaims: fixResult.builderClaims ?? params.builderClaims,
-        extraInstructions: fixResult.extraInstructions ?? params.extraInstructions,
-      };
+      return recordStageStop(
+        journalPath,
+        params.runId,
+        "fix_proof_failed",
+        round,
+        failedHeadSha,
+        reviewOutput.findings,
+        { failureReason },
+      );
     }
+
+    if (typeof fixResult.headSha !== "string" || !FULL_SHA_RE.test(fixResult.headSha)) {
+      throw new Error(
+        `Fix handler for round ${round} returned proofPassed=true with invalid headSha '${String(fixResult.headSha)}'.`,
+      );
+    }
+    if (fixResult.headSha === currentHeadSha) {
+      throw new Error(
+        `Fix handler for round ${round} returned proofPassed=true without advancing headSha from '${currentHeadSha}'.`,
+      );
+    }
+
+    const nextFixContext: ReviewRoundContext = {
+      diffCommand: fixResult.diffCommand,
+      proofSummary: fixResult.proofSummary ?? params.proofSummary,
+      sweepGroups: fixResult.sweepGroups ?? params.sweepGroups,
+      integrityRulings: fixResult.integrityRulings ?? params.integrityRulings,
+      builderClaims: fixResult.builderClaims ?? params.builderClaims,
+      extraInstructions: fixResult.extraInstructions ?? params.extraInstructions,
+    };
+    const persistedReviewContext = toPersistedReviewContext(nextFixContext);
+
+    appendNextJournalEntry(journalPath, {
+      runId: params.runId,
+      type: "fix_completed",
+      stage: "review",
+      transitionId: `${params.runId}:review:round-${round}:fix`,
+      payload: {
+        round,
+        previousHeadSha: currentHeadSha,
+        newHeadSha: fixResult.headSha,
+        proofPassed: true,
+        ...(persistedReviewContext ? { reviewContext: persistedReviewContext } : {}),
+      },
+    });
+
+    currentHeadSha = fixResult.headSha;
+    latestFixContext = persistedReviewContext;
   }
 
   // Defensive fallback — unreachable because round >= maxRounds stops inside the loop.

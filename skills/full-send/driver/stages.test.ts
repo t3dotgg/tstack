@@ -10,7 +10,7 @@ import {
   replayJournal,
   resolveRunPaths,
 } from "./journal.ts";
-import { loadLockFile, type LockFile } from "./lock.ts";
+import { loadLockFile, type LockFile, readLockFileRaw, validateLockFile } from "./lock.ts";
 import {
   BUILDER_REPLY_OUTPUT_SCHEMA,
   BuilderReplyValidationError,
@@ -636,6 +636,14 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
         }),
       ).rejects.toThrow(/cannot be declined/u);
       expect(fixCalls).toBe(0);
+      const sendCalls = fake.calls.filter((c) => c.toolName === "t3_thread_send");
+      expect(sendCalls).toHaveLength(2);
+      expect(sendCalls[0]!.args.clientRequestId).toBe(
+        `fullsend:${env.runPaths.runId}:builder-reply:round-1:${env.repo.headSha1}:attempt-1`,
+      );
+      expect(sendCalls[1]!.args.clientRequestId).toBe(
+        `fullsend:${env.runPaths.runId}:builder-reply:round-1:${env.repo.headSha1}:attempt-2`,
+      );
     } finally {
       await client.close();
       fake.stop();
@@ -867,12 +875,15 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
         expect(round2Prompt).toContain("round-2 proof green at fixed commit");
         expect(round2Prompt).not.toContain("UNIQUE_PERSUASION_TOKEN_DO_NOT_LEAK");
 
-        // Verify journal recorded fix_completed with previousHeadSha -> newHeadSha and proofPassed=true.
+        // Verify journal recorded fix_completed with previousHeadSha -> newHeadSha, proofPassed=true, and reviewContext.
         const replayed = replayJournal(env.runPaths.journalPath).state;
         expect(replayed.reviewLoop?.rounds[0]?.fix).toEqual({
           previousHeadSha: env.repo.headSha1,
           newHeadSha: headSha2,
           proofPassed: true,
+          reviewContext: {
+            proofSummary: "round-2 proof green at fixed commit",
+          },
         });
         expect(replayed.reviewLoop?.approved?.round).toBe(2);
 
@@ -1137,8 +1148,25 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
     }
   });
 
-  test("rejects unchanged/invalid fix SHA, invalid maxRounds, and re_review when another blocker requires fix; honors dispute stop", async () => {
+  test("S1/S4: rejects unchanged/invalid fix SHA, unsupported dispute action, and invalid maxRounds; lock defaults reviewer.maxRounds to 3", async () => {
     const { lock } = loadLockFile();
+
+    // S4: validateLockFile applies default maxRounds=3 when reviewer.maxRounds is omitted,
+    // while still rejecting invalid explicit values.
+    const rawLock = structuredClone(readLockFileRaw().parsed) as { roles: Record<string, Record<string, unknown>> };
+    delete rawLock.roles.reviewer!.maxRounds;
+    const defaulted = validateLockFile(rawLock);
+    expect(defaulted.ok).toBe(true);
+    if (!defaulted.ok) throw new Error("expected default reviewer.maxRounds to succeed");
+    expect(defaulted.lock.roles.reviewer.maxRounds).toBe(3);
+
+    for (const badMax of [0, -1, 1.5, "3", null]) {
+      const badLock = structuredClone(readLockFileRaw().parsed) as { roles: Record<string, Record<string, unknown>> };
+      badLock.roles.reviewer!.maxRounds = badMax;
+      const badRes = validateLockFile(badLock);
+      expect(badRes.ok).toBe(false);
+    }
+
     const env = makeTempEnv("review-edge-guards");
     const fake = startFakeT3Server({
       requireRegisteredProject: true,
@@ -1174,7 +1202,7 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
       ).rejects.toThrow(/Invalid reviewer maxRounds/u);
       expect(fake.launchedThreads).toHaveLength(0);
 
-      // Dispute on B1 + fix on B2: re_review without fixing B2 is rejected.
+      // S1: unsupported dispute action (such as runtime 're_review') is strictly rejected and never bypasses onFix.
       await expect(
         runReviewLoop({
           runId: env.runPaths.runId,
@@ -1192,9 +1220,10 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
               { finding_id: "B2", action: "fix", reason: "" },
             ],
           }),
-          onDispute: () => ({ action: "re_review", dismissedFindingIds: ["B1"] }),
+          onDispute: () => ({ action: "re_review" }) as never,
         }),
-      ).rejects.toThrow(/still require a fix/u);
+      ).rejects.toThrow(/Unsupported dispute resolution action/u);
+      expect(fake.launchedThreads).toHaveLength(1);
 
       // Unchanged headSha on proofPassed=true is rejected without launching round 2.
       await expect(
@@ -1235,6 +1264,184 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
       if (stopped.status !== "stopped") throw new Error("expected stopped");
       expect(stopped.reason).toBe("ambiguous_irreversible");
       expect(replayJournal(env.runPaths.journalPath).state.stopped?.reason).toBe("ambiguous_irreversible");
+    } finally {
+      await client.close();
+      fake.stop();
+      env.cleanup();
+    }
+  });
+
+  test("S2: persists fix reviewContext and reuses recorded brief on resume after round 2 starts without digest mismatch", async () => {
+    const { lock } = loadLockFile();
+    const env = makeTempEnv("review-s2-fix-context-resume");
+    const headSha2 = env.repo.commitChange("src/csv.ts", "export const parse = (s: string) => [s]; // s2 fix\n", "s2 fix");
+    let reviewerCalls = 0;
+    const fake = startFakeT3Server({
+      requireRegisteredProject: true,
+      outputHandler: (args) => {
+        reviewerCalls += 1;
+        const prompt = String(args.message ?? "");
+        if (reviewerCalls === 1) {
+          return {
+            verdict: "CHANGES",
+            reviewed_base: env.repo.baseSha,
+            reviewed_head: env.repo.headSha1,
+            findings: [makeBlocker("B1")],
+          } satisfies ReviewerOutput;
+        }
+        expect(prompt).toContain("round-2 fresh proof summary");
+        return {
+          verdict: "APPROVE",
+          reviewed_base: env.repo.baseSha,
+          reviewed_head: headSha2,
+          findings: [],
+        } satisfies ReviewerOutput;
+      },
+    });
+    const client = new McpClient({ mcpUrl: fake.mcpUrl, token: fake.token });
+    try {
+      await client.initialize();
+      // Let round 1 succeed, fix_completed persist reviewContext, round 2 journal review_round_started, then fail round 2 launch.
+      fake.injectFault("t3_thread_launch", { kind: "delay", ms: 1 });
+      fake.injectFault("t3_thread_launch", { kind: "tool_error", message: "interrupted after round 2 started" });
+
+      const baseParams = {
+        runId: env.runPaths.runId,
+        runDir: env.runPaths.runDir,
+        repoRoot: env.repoDir,
+        baseSha: env.repo.baseSha,
+        headSha: env.repo.headSha1,
+        expectedRequestSha256: env.requestSha256,
+        lock,
+        capabilities: DEFAULT_FAKE_CAPABILITIES,
+        client,
+        proofSummary: "round-1 initial proof summary",
+        requestBuilderReply: () => ({
+          responses: [{ finding_id: "B1", action: "fix", reason: "" }],
+        }),
+        onFix: () => ({
+          proofPassed: true,
+          headSha: headSha2,
+          proofSummary: "round-2 fresh proof summary",
+        }),
+      } as const;
+
+      await expect(runReviewLoop(baseParams)).rejects.toThrow(/interrupted after round 2 started/u);
+
+      // Verify fix_completed persisted reviewContext AND round 2 already journaled review_round_started.
+      const midState = replayJournal(env.runPaths.journalPath).state;
+      expect(midState.reviewLoop?.rounds[0]?.fix?.reviewContext?.proofSummary).toBe("round-2 fresh proof summary");
+      expect(midState.reviewLoop?.rounds[1]?.status).toBe("started");
+      const recordedBriefSha = midState.reviewLoop?.rounds[1]?.briefSha256;
+      expect(recordedBriefSha).toBeTruthy();
+
+      // Resume with identical original inputs (which still carry round-1 proofSummary):
+      // must reuse the recorded round-2 brief without digest mismatch and approve cleanly.
+      const resumed = await runReviewLoop(baseParams);
+      expect(resumed.status).toBe("approved");
+      if (resumed.status !== "approved") throw new Error("expected approved");
+      expect(resumed.roundsUsed).toBe(2);
+      expect(resumed.headSha).toBe(headSha2);
+      expect(resumed.briefSha256).toBe(recordedBriefSha!);
+      expect(reviewerCalls).toBe(2);
+    } finally {
+      await client.close();
+      fake.stop();
+      env.cleanup();
+    }
+  });
+
+  test("S3: dropped t3_thread_send reply reuses persisted clientRequestId on resume with strictly one accepted builder send", async () => {
+    const { lock } = loadLockFile();
+    const env = makeTempEnv("review-s3-send-idempotency");
+    const headSha2 = env.repo.commitChange("src/csv.ts", "export const parse = (s: string) => [s]; // s3 fix\n", "s3 fix");
+    let reviewerCalls = 0;
+    const fake = startFakeT3Server({
+      requireRegisteredProject: true,
+      initialProjects: [{ id: "proj-s3", title: "builder", workspaceRoot: env.repoDir }],
+      outputHandler: (args) => {
+        if (typeof args.threadId === "string") {
+          return { responses: [{ finding_id: "B1", action: "fix", reason: "fixing B1" }] };
+        }
+        if (!String(args.title ?? "").includes("reviewer")) {
+          return { status: "ready" };
+        }
+        reviewerCalls += 1;
+        if (reviewerCalls === 1) {
+          return {
+            verdict: "CHANGES",
+            reviewed_base: env.repo.baseSha,
+            reviewed_head: env.repo.headSha1,
+            findings: [makeBlocker("B1")],
+          } satisfies ReviewerOutput;
+        }
+        return {
+          verdict: "APPROVE",
+          reviewed_base: env.repo.baseSha,
+          reviewed_head: headSha2,
+          findings: [],
+        } satisfies ReviewerOutput;
+      },
+    });
+    const client = new McpClient({ mcpUrl: fake.mcpUrl, token: fake.token });
+    try {
+      await client.initialize();
+      const launched = await client.callTool("t3_thread_launch", {
+        projectId: "proj-s3",
+        title: "builder-s3",
+        message: "start",
+      });
+      const builderThreadId = String(launched.threadId);
+      const builderThreadRecord = fake.launchedThreads.find((t) => t.threadId === builderThreadId)!;
+
+      // Drop HTTP response AFTER T3 accepts the first builder send.
+      fake.injectFault("t3_thread_send", { kind: "drop_after_send", status: 502, message: "dropped after send" });
+
+      await expect(
+        runReviewLoop({
+          runId: env.runPaths.runId,
+          runDir: env.runPaths.runDir,
+          repoRoot: env.repoDir,
+          baseSha: env.repo.baseSha,
+          headSha: env.repo.headSha1,
+          expectedRequestSha256: env.requestSha256,
+          lock,
+          capabilities: DEFAULT_FAKE_CAPABILITIES,
+          client,
+          builderThreadId,
+          onFix: () => ({ proofPassed: true, headSha: headSha2 }),
+        }),
+      ).rejects.toThrow(/MCP HTTP 502/u);
+
+      // Journal persisted the pending attempt key before send.
+      const pendingState = replayJournal(env.runPaths.journalPath).state;
+      const firstKey = pendingState.reviewLoop?.rounds[0]?.pendingBuilderReply?.clientRequestId;
+      expect(firstKey).toBe(
+        `fullsend:${env.runPaths.runId}:builder-reply:round-1:${env.repo.headSha1}:attempt-1`,
+      );
+      expect(builderThreadRecord.messages).toHaveLength(2); // "start" + 1 accepted send
+
+      // Resume: reuses exact same clientRequestId, T3 deduplicates, builder thread STILL has strictly 1 send!
+      const resumed = await runReviewLoop({
+        runId: env.runPaths.runId,
+        runDir: env.runPaths.runDir,
+        repoRoot: env.repoDir,
+        baseSha: env.repo.baseSha,
+        headSha: env.repo.headSha1,
+        expectedRequestSha256: env.requestSha256,
+        lock,
+        capabilities: DEFAULT_FAKE_CAPABILITIES,
+        client,
+        builderThreadId,
+        onFix: () => ({ proofPassed: true, headSha: headSha2 }),
+      });
+
+      expect(resumed.status).toBe("approved");
+      expect(builderThreadRecord.messages).toHaveLength(2); // Strictly 1 accepted builder send!
+      const sendCalls = fake.calls.filter((c) => c.toolName === "t3_thread_send");
+      expect(sendCalls).toHaveLength(2);
+      expect(sendCalls[0]!.args.clientRequestId).toBe(firstKey);
+      expect(sendCalls[1]!.args.clientRequestId).toBe(firstKey);
     } finally {
       await client.close();
       fake.stop();

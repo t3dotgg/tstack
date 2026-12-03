@@ -39,6 +39,8 @@ export type JournalEventType =
   | "key_stage_decided"
   | "review_round_started"
   | "review_round_completed"
+  | "builder_reply_requested"
+  | "builder_reply_rejected"
   | "builder_reply_recorded"
   | "fix_completed"
   | "stage_stopped"
@@ -150,11 +152,27 @@ export interface KeyStageRecord {
   readonly decidedAt: string;
 }
 
+export interface PersistedReviewContext {
+  readonly diffCommand?: string;
+  readonly proofSummary?: string;
+  readonly sweepGroups?: ReadonlyArray<string>;
+  readonly integrityRulings?: ReadonlyArray<string>;
+  readonly builderClaims?: string | ReadonlyArray<string>;
+  readonly extraInstructions?: string;
+}
+
 export interface ReviewFixRecord {
   readonly previousHeadSha: string;
   readonly newHeadSha: string;
   readonly proofPassed: boolean;
   readonly failureReason?: string;
+  readonly reviewContext?: PersistedReviewContext;
+}
+
+export interface PendingBuilderReplyRecord {
+  readonly attempt: number;
+  readonly clientRequestId: string;
+  readonly threadId?: string;
 }
 
 export interface ReviewRoundRecord {
@@ -166,6 +184,8 @@ export interface ReviewRoundRecord {
   readonly status: "started" | "completed";
   readonly verdict?: "APPROVE" | "CHANGES";
   readonly findings?: ReadonlyArray<ReviewerFinding>;
+  readonly pendingBuilderReply?: PendingBuilderReplyRecord;
+  readonly builderReplyAttemptCount?: number;
   readonly builderReply?: ReadonlyArray<BuilderFindingResponse>;
   readonly fix?: ReviewFixRecord;
   readonly startedSeq: number;
@@ -277,6 +297,8 @@ const VALID_EVENT_TYPES = new Set<string>([
   "key_stage_decided",
   "review_round_started",
   "review_round_completed",
+  "builder_reply_requested",
+  "builder_reply_rejected",
   "builder_reply_recorded",
   "fix_completed",
   "stage_stopped",
@@ -691,6 +713,28 @@ function parseKeyWriterSummary(
   };
 }
 
+function parsePersistedReviewContext(raw: unknown): PersistedReviewContext | undefined {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
+  const o = raw as Record<string, unknown>;
+  const ctx: Record<string, unknown> = {};
+  if (typeof o.diffCommand === "string") ctx.diffCommand = o.diffCommand;
+  if (typeof o.proofSummary === "string") ctx.proofSummary = o.proofSummary;
+  if (Array.isArray(o.sweepGroups) && o.sweepGroups.every((s) => typeof s === "string")) {
+    ctx.sweepGroups = [...(o.sweepGroups as string[])];
+  }
+  if (Array.isArray(o.integrityRulings) && o.integrityRulings.every((s) => typeof s === "string")) {
+    ctx.integrityRulings = [...(o.integrityRulings as string[])];
+  }
+  if (
+    typeof o.builderClaims === "string" ||
+    (Array.isArray(o.builderClaims) && o.builderClaims.every((s) => typeof s === "string"))
+  ) {
+    ctx.builderClaims = Array.isArray(o.builderClaims) ? [...(o.builderClaims as string[])] : o.builderClaims;
+  }
+  if (typeof o.extraInstructions === "string") ctx.extraInstructions = o.extraInstructions;
+  return Object.keys(ctx).length > 0 ? (ctx as PersistedReviewContext) : undefined;
+}
+
 export function replayJournal(journalPath: string): ReplayResult {
   const parsed = parseJournalFile(journalPath);
   if (parsed.entries.length === 0) {
@@ -953,6 +997,10 @@ export function replayJournal(journalPath: string): ReplayResult {
             status: "completed",
             ...(verdict ? { verdict } : {}),
             ...(findings ? { findings } : {}),
+            ...(prev?.pendingBuilderReply ? { pendingBuilderReply: prev.pendingBuilderReply } : {}),
+            ...(prev?.builderReplyAttemptCount !== undefined
+              ? { builderReplyAttemptCount: prev.builderReplyAttemptCount }
+              : {}),
             ...(prev?.builderReply ? { builderReply: prev.builderReply } : {}),
             ...(prev?.fix ? { fix: prev.fix } : {}),
             startedSeq: prev?.startedSeq ?? entry.seq,
@@ -964,13 +1012,51 @@ export function replayJournal(journalPath: string): ReplayResult {
         }
         break;
       }
+      case "builder_reply_requested": {
+        const round = typeof p.round === "number" && Number.isInteger(p.round) && p.round >= 1 ? p.round : undefined;
+        const attempt =
+          typeof p.attempt === "number" && Number.isInteger(p.attempt) && p.attempt >= 1 ? p.attempt : undefined;
+        const clientRequestId = typeof p.clientRequestId === "string" && p.clientRequestId ? p.clientRequestId : undefined;
+        if (round !== undefined && attempt !== undefined && clientRequestId) {
+          const prev = reviewRounds.get(round);
+          if (prev) {
+            reviewRounds.set(round, {
+              ...prev,
+              pendingBuilderReply: {
+                attempt,
+                clientRequestId,
+                ...(typeof p.threadId === "string" && p.threadId ? { threadId: p.threadId } : {}),
+              },
+              builderReplyAttemptCount: Math.max(prev.builderReplyAttemptCount ?? 0, attempt),
+            });
+          }
+        }
+        break;
+      }
+      case "builder_reply_rejected": {
+        const round = typeof p.round === "number" && Number.isInteger(p.round) && p.round >= 1 ? p.round : undefined;
+        const attempt =
+          typeof p.attempt === "number" && Number.isInteger(p.attempt) && p.attempt >= 1 ? p.attempt : undefined;
+        if (round !== undefined) {
+          const prev = reviewRounds.get(round);
+          if (prev) {
+            const { pendingBuilderReply: _cleared, ...rest } = prev;
+            reviewRounds.set(round, {
+              ...rest,
+              builderReplyAttemptCount: Math.max(prev.builderReplyAttemptCount ?? 0, attempt ?? 0),
+            });
+          }
+        }
+        break;
+      }
       case "builder_reply_recorded": {
         const round = typeof p.round === "number" && Number.isInteger(p.round) && p.round >= 1 ? p.round : undefined;
         if (round !== undefined && Array.isArray(p.responses)) {
           const prev = reviewRounds.get(round);
           if (prev) {
+            const { pendingBuilderReply: _cleared, ...rest } = prev;
             reviewRounds.set(round, {
-              ...prev,
+              ...rest,
               builderReply: p.responses as ReadonlyArray<BuilderFindingResponse>,
             });
           }
@@ -986,11 +1072,13 @@ export function replayJournal(journalPath: string): ReplayResult {
           typeof p.proofPassed === "boolean"
         ) {
           const prev = reviewRounds.get(round);
+          const reviewContext = parsePersistedReviewContext(p.reviewContext);
           const fix: ReviewFixRecord = {
             previousHeadSha: p.previousHeadSha,
             newHeadSha: p.newHeadSha,
             proofPassed: p.proofPassed,
             ...(typeof p.failureReason === "string" ? { failureReason: p.failureReason } : {}),
+            ...(reviewContext ? { reviewContext } : {}),
           };
           if (prev) {
             reviewRounds.set(round, { ...prev, fix });
