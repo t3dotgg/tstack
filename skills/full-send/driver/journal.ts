@@ -1,3 +1,4 @@
+import { dlopen, FFIType } from "bun:ffi";
 import { createHash, randomBytes } from "node:crypto";
 import {
   chmodSync,
@@ -5,16 +6,17 @@ import {
   constants,
   existsSync,
   fsyncSync,
+  ftruncateSync,
   mkdirSync,
   openSync,
   readFileSync,
+  realpathSync,
   renameSync,
   truncateSync,
-  unlinkSync,
   writeSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 export const SKELETON_STAGES = ["intake", "issue", "preflight", "ready"] as const;
 export type JournalStage = (typeof SKELETON_STAGES)[number];
@@ -48,6 +50,12 @@ export interface RunPaths {
   readonly workerMetaPath: string;
   readonly workerLogPath: string;
   readonly lockPath: string;
+}
+
+export interface RunLockHandle {
+  readonly fd: number;
+  readonly lockPath: string;
+  release(): void;
 }
 
 export interface InFlightTransition {
@@ -88,6 +96,8 @@ export interface ReplayedRunState {
   readonly repoRoot?: string;
   readonly repoSlug?: string;
   readonly baseSha?: string;
+  readonly projectId?: string;
+  readonly lockPath?: string;
   readonly requestPath?: string;
   readonly requestSha256?: string;
   readonly requestBytesLength?: number;
@@ -150,6 +160,23 @@ const VALID_EVENT_TYPES = new Set<string>([
   "run_failed",
 ]);
 
+const FLOCK_LOCK_EX = 2;
+const FLOCK_LOCK_NB = 4;
+const FLOCK_LOCK_UN = 8;
+
+let flockFn: ((fd: number, operation: number) => number) | undefined;
+
+function getFlock(): (fd: number, operation: number) => number {
+  if (!flockFn) {
+    const libName = process.platform === "darwin" ? "libSystem.B.dylib" : "libc.so.6";
+    const lib = dlopen(libName, {
+      flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 },
+    });
+    flockFn = lib.symbols.flock;
+  }
+  return flockFn;
+}
+
 export function sha256Bytes(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
 }
@@ -168,12 +195,41 @@ export function resolveStateDir(
   return join(env.HOME?.trim() || homedir(), ".local", "state", "tstack-fullsend");
 }
 
+export function canonicalizePath(targetPath: string): string {
+  const abs = resolve(targetPath);
+  const missingSegments: string[] = [];
+  let cursor = abs;
+  while (!existsSync(cursor)) {
+    const parent = dirname(cursor);
+    if (parent === cursor) break;
+    missingSegments.unshift(cursor.slice(parent.endsWith(sep) ? parent.length : parent.length + 1));
+    cursor = parent;
+  }
+  const realBase = existsSync(cursor) ? realpathSync(cursor) : cursor;
+  return missingSegments.length > 0 ? join(realBase, ...missingSegments) : realBase;
+}
+
+export function resolveGitTopLevel(dir: string): string {
+  const abs = resolve(dir);
+  const proc = Bun.spawnSync(["git", "-C", abs, "rev-parse", "--show-toplevel"], {
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  if (proc.exitCode === 0) {
+    const top = proc.stdout.toString("utf8").trim();
+    if (top) return canonicalizePath(top);
+  }
+  return canonicalizePath(abs);
+}
+
 export function assertStateDirOutsideRepo(stateDir: string, repoRoot: string): void {
   const absState = resolve(stateDir);
-  const absRepo = resolve(repoRoot);
-  const rel = relative(absRepo, absState);
-  if (rel === "" || (!rel.startsWith("..") && !isAbsolute(rel))) {
-    throw new Error(`State dir '${absState}' must live outside target repo '${absRepo}'.`);
+  const canonicalState = canonicalizePath(stateDir);
+  const canonicalRepo = resolveGitTopLevel(repoRoot);
+  const rel = relative(canonicalRepo, canonicalState);
+  const isOutside = isAbsolute(rel) || rel === ".." || rel.startsWith(`..${sep}`);
+  if (!isOutside) {
+    throw new Error(`State dir '${absState}' must live outside target repo '${canonicalRepo}'.`);
   }
 }
 
@@ -210,8 +266,17 @@ export function writeFileAtomic(filePath: string, data: Uint8Array | string, mod
   renameSync(tmpPath, filePath);
 }
 
-export function ensureRunDir(runPaths: RunPaths): void {
-  mkdirSync(runPaths.runDir, { recursive: true, mode: 0o700 });
+export function reserveRunDir(runPaths: RunPaths): void {
+  const runsRoot = dirname(runPaths.runDir);
+  mkdirSync(runsRoot, { recursive: true, mode: 0o700 });
+  try {
+    mkdirSync(runPaths.runDir, { recursive: false, mode: 0o700 });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "EEXIST") {
+      throw new Error(`Run '${runPaths.runId}' already exists at '${runPaths.runDir}'.`);
+    }
+    throw err;
+  }
   chmodSync(runPaths.runDir, 0o700);
 }
 
@@ -219,7 +284,6 @@ export function captureRequestVerbatim(
   runPaths: RunPaths,
   requestBytes: Uint8Array,
 ): { readonly requestPath: string; readonly requestSha256: string; readonly bytesLength: number } {
-  ensureRunDir(runPaths);
   const requestSha256 = sha256Bytes(requestBytes);
   writeFileAtomic(runPaths.requestPath, requestBytes, 0o600);
   return {
@@ -354,12 +418,15 @@ export function replayJournal(journalPath: string): ReplayResult {
   let currentStage: JournalStage = first.stage;
   const completedStages = new Set<JournalStage>();
   const stageAttempts = new Map<JournalStage, number>();
+  const stageProgress = new Map<JournalStage, Record<string, unknown>>();
   const transitions: Record<string, TransitionRecord> = {};
   let inFlightTransition: InFlightTransition | undefined;
 
   let repoRoot: string | undefined;
   let repoSlug: string | undefined;
   let baseSha: string | undefined;
+  let projectId: string | undefined;
+  let lockPath: string | undefined;
   let requestPath: string | undefined;
   let requestSha256: string | undefined;
   let requestBytesLength: number | undefined;
@@ -383,6 +450,8 @@ export function replayJournal(journalPath: string): ReplayResult {
         if (typeof p.repoRoot === "string") repoRoot = p.repoRoot;
         if (typeof p.repoSlug === "string") repoSlug = p.repoSlug;
         if (typeof p.baseSha === "string") baseSha = p.baseSha;
+        if (typeof p.projectId === "string" && p.projectId) projectId = p.projectId;
+        if (typeof p.lockPath === "string" && p.lockPath) lockPath = p.lockPath;
         if (typeof p.requestPath === "string") requestPath = p.requestPath;
         if (typeof p.requestSha256 === "string") requestSha256 = p.requestSha256;
         if (typeof p.requestBytesLength === "number") requestBytesLength = p.requestBytesLength;
@@ -402,12 +471,14 @@ export function replayJournal(journalPath: string): ReplayResult {
           typeof p.clientRequestId === "string"
             ? p.clientRequestId
             : clientRequestIdForStage(entry.runId, entry.stage);
+        const carriedProgress = stageProgress.get(entry.stage);
         inFlightTransition = {
           transitionId: entry.transitionId,
           stage: entry.stage,
           clientRequestId,
           startedSeq: entry.seq,
           attempt,
+          ...(carriedProgress ? { progress: { ...carriedProgress } } : {}),
         };
         transitions[entry.transitionId] = {
           transitionId: entry.transitionId,
@@ -416,21 +487,24 @@ export function replayJournal(journalPath: string): ReplayResult {
           attempt,
           status: "started",
           startedSeq: entry.seq,
+          ...(carriedProgress ? { progress: { ...carriedProgress } } : {}),
         };
         break;
       }
       case "transition_progress": {
+        const merged = { ...(stageProgress.get(entry.stage) ?? {}), ...p };
+        stageProgress.set(entry.stage, merged);
         if (inFlightTransition && inFlightTransition.transitionId === entry.transitionId) {
           inFlightTransition = {
             ...inFlightTransition,
-            progress: { ...(inFlightTransition.progress ?? {}), ...p },
+            progress: { ...merged },
           };
         }
         const existing = transitions[entry.transitionId];
         if (existing) {
           transitions[entry.transitionId] = {
             ...existing,
-            progress: { ...(existing.progress ?? {}), ...p },
+            progress: { ...merged },
           };
         }
         break;
@@ -457,6 +531,7 @@ export function replayJournal(journalPath: string): ReplayResult {
           if (typeof p.repoRoot === "string") repoRoot = p.repoRoot;
           if (typeof p.repoSlug === "string") repoSlug = p.repoSlug;
           if (typeof p.baseSha === "string") baseSha = p.baseSha;
+          if (typeof p.projectId === "string" && p.projectId) projectId = p.projectId;
           if (typeof p.requestSha256 === "string") requestSha256 = p.requestSha256;
           if (typeof p.requestBytesLength === "number") requestBytesLength = p.requestBytesLength;
         } else if (entry.stage === "issue" && typeof p.issue === "object" && p.issue !== null) {
@@ -464,6 +539,7 @@ export function replayJournal(journalPath: string): ReplayResult {
         } else if (entry.stage === "preflight") {
           preflight = p;
           if (typeof p.bunPath === "string") bunPath = p.bunPath;
+          if (typeof p.lockPath === "string" && p.lockPath) lockPath = p.lockPath;
           if (typeof p.lockSha256 === "string") lockSha256 = p.lockSha256;
         } else if (entry.stage === "ready") {
           ready = p;
@@ -530,6 +606,7 @@ export function replayJournal(journalPath: string): ReplayResult {
     if (pendingStage) {
       const priorAttempts = stageAttempts.get(pendingStage) ?? 0;
       const attempt = priorAttempts + 1;
+      const priorProgress = stageProgress.get(pendingStage);
       nextAction = {
         kind: "run_stage",
         stage: pendingStage,
@@ -537,6 +614,7 @@ export function replayJournal(journalPath: string): ReplayResult {
         clientRequestId: clientRequestIdForStage(first.runId, pendingStage),
         attempt,
         recovering: priorAttempts > 0,
+        ...(priorProgress ? { progress: { ...priorProgress } } : {}),
       };
     } else {
       nextAction = { kind: "finalize_run", transitionId: `${first.runId}:complete` };
@@ -552,6 +630,8 @@ export function replayJournal(journalPath: string): ReplayResult {
       repoRoot,
       repoSlug,
       baseSha,
+      projectId,
+      lockPath,
       requestPath,
       requestSha256,
       requestBytesLength,
@@ -605,47 +685,47 @@ export function readWorkerMeta(workerMetaPath: string): { readonly pid: number; 
   }
 }
 
-export function acquireRunLock(lockPath: string, pid = process.pid): void {
+export function acquireRunLock(lockPath: string, pid = process.pid): RunLockHandle {
   mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
-  const payload = JSON.stringify({ pid, acquiredAt: new Date().toISOString() }) + "\n";
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const fd = openSync(lockPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
+  const fd = openSync(lockPath, constants.O_CREAT | constants.O_RDWR, 0o600);
+  chmodSync(lockPath, 0o600);
+  const flock = getFlock();
+  const rc = flock(fd, FLOCK_LOCK_EX | FLOCK_LOCK_NB);
+  if (rc !== 0) {
+    closeSync(fd);
+    throw new Error(`Run lock '${lockPath}' is held by an active worker.`);
+  }
+  const payload = Buffer.from(`${JSON.stringify({ pid, acquiredAt: new Date().toISOString() })}\n`, "utf8");
+  ftruncateSync(fd, 0);
+  writeSync(fd, payload, 0, payload.length, 0);
+  fsyncSync(fd);
+
+  let released = false;
+  return {
+    fd,
+    lockPath,
+    release() {
+      if (released) return;
+      released = true;
       try {
-        writeSync(fd, payload, null, "utf8");
-        fsyncSync(fd);
+        flock(fd, FLOCK_LOCK_UN);
       } finally {
         closeSync(fd);
       }
-      return;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") throw err;
-      let existingPid = 0;
-      try {
-        const parsed = JSON.parse(readFileSync(lockPath, "utf8")) as { pid?: unknown };
-        if (typeof parsed.pid === "number") existingPid = parsed.pid;
-      } catch {
-        // Treat unreadable lock file as stale.
-      }
-      if (existingPid > 0 && existingPid !== pid && isPidAlive(existingPid)) {
-        throw new Error(`Run lock '${lockPath}' is held by live PID ${existingPid}.`);
-      }
-      try {
-        unlinkSync(lockPath);
-      } catch {
-        // Another process may have already removed it.
-      }
-    }
-  }
-  throw new Error(`Failed to acquire run lock '${lockPath}'.`);
+    },
+  };
 }
 
-export function releaseRunLock(lockPath: string, pid = process.pid): void {
-  if (!existsSync(lockPath)) return;
+export function isRunLockHeld(lockPath: string): boolean {
+  if (!existsSync(lockPath)) return false;
+  const fd = openSync(lockPath, constants.O_RDWR, 0o600);
+  const flock = getFlock();
   try {
-    const parsed = JSON.parse(readFileSync(lockPath, "utf8")) as { pid?: unknown };
-    if (parsed.pid === pid) unlinkSync(lockPath);
-  } catch {
-    // Ignore cleanup race.
+    const rc = flock(fd, FLOCK_LOCK_EX | FLOCK_LOCK_NB);
+    if (rc !== 0) return true;
+    flock(fd, FLOCK_LOCK_UN);
+    return false;
+  } finally {
+    closeSync(fd);
   }
 }

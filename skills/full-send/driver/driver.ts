@@ -1,9 +1,9 @@
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import type { Grader } from "./grader.ts";
 import {
   formatRequestIssueTitle,
   GhIssueFiler,
+  type FiledIssue,
   type IssueFiler,
   resolveBaseShaFromGit,
   resolveRepoSlugFromGit,
@@ -12,6 +12,7 @@ import {
   acquireRunLock,
   appendJournalEntry,
   assertStateDirOutsideRepo,
+  canonicalizePath,
   captureRequestVerbatim,
   generateRunId,
   isPidAlive,
@@ -19,34 +20,38 @@ import {
   type JournalEventType,
   type JournalStage,
   readWorkerMeta,
-  releaseRunLock,
   repairJournalTail,
   replayJournal,
   type ReplayedRunState,
+  reserveRunDir,
+  resolveGitTopLevel,
   resolveRunPaths,
   resolveStateDir,
   type RunPaths,
   sha256Bytes,
   writeWorkerMeta,
 } from "./journal.ts";
-import { defaultLockPath, loadLockFile } from "./lock.ts";
+import { defaultLockPath } from "./lock.ts";
 import { type PreflightResult, runPreflight } from "./preflight.ts";
 import {
   authenticateHeadless,
+  decodeTokenClaims,
   getFileModeOctal,
   launchGuardedThread,
   McpClient,
   type McpToolCaller,
-  type OrchestratorCapabilities,
   readServerRuntime,
   type SimpleJsonSchema,
   type TokenClaims,
+  validateJsonSchema,
 } from "./t3.ts";
 
 export type DriverCheckpoint =
   | `before_intent:${JournalStage}`
   | `after_intent:${JournalStage}`
   | `after_side_effect:${JournalStage}`
+  | "after_dispatch:issue"
+  | "after_created:issue"
   | "after_progress:ready"
   | "before_finalize";
 
@@ -55,6 +60,8 @@ export interface InitializeRunOptions {
   readonly repoRoot?: string;
   readonly repoSlug?: string;
   readonly baseSha?: string;
+  readonly projectId?: string;
+  readonly lockPath?: string;
   readonly stateDir?: string;
   readonly runId?: string;
   readonly env?: Record<string, string | undefined>;
@@ -67,6 +74,8 @@ export interface InitializedRun {
   readonly baseSha: string;
   readonly repoRoot: string;
   readonly repoSlug: string;
+  readonly projectId?: string;
+  readonly lockPath: string;
 }
 
 export interface DriverOptions {
@@ -78,8 +87,8 @@ export interface DriverOptions {
   readonly tokenClaims?: TokenClaims;
   readonly client?: McpToolCaller;
   readonly issueFiler?: IssueFiler;
-  readonly grader?: Grader;
   readonly projectId?: string;
+  readonly allowIssueRetry?: boolean;
   readonly env?: Record<string, string | undefined>;
   readonly nowMs?: number;
   readonly fetchImpl?: typeof fetch;
@@ -95,6 +104,7 @@ export interface RunStatusReport {
   readonly requestSha256?: string;
   readonly baseSha?: string;
   readonly repoSlug?: string;
+  readonly projectId?: string;
   readonly issueUrl?: string;
   readonly issueNumber?: number;
   readonly bunPath?: string;
@@ -118,7 +128,7 @@ const READY_HANDOFF_SCHEMA: SimpleJsonSchema = {
 
 export function initializeRun(opts: InitializeRunOptions): InitializedRun {
   const env = opts.env ?? process.env;
-  const repoRoot = resolve(opts.repoRoot?.trim() || process.cwd());
+  const repoRoot = resolveGitTopLevel(opts.repoRoot?.trim() || process.cwd());
   const stateDir = resolveStateDir(opts.stateDir, env);
   assertStateDirOutsideRepo(stateDir, repoRoot);
 
@@ -126,6 +136,11 @@ export function initializeRun(opts: InitializeRunOptions): InitializedRun {
   const runPaths = resolveRunPaths(stateDir, runId);
   const baseSha = opts.baseSha?.trim() || resolveBaseShaFromGit(repoRoot);
   const repoSlug = opts.repoSlug?.trim() || env.FULLSEND_REPO?.trim() || resolveRepoSlugFromGit(repoRoot);
+  const projectId = opts.projectId?.trim() || env.FULLSEND_PROJECT_ID?.trim() || undefined;
+  const lockPath = resolve(opts.lockPath?.trim() || env.FULLSEND_LOCK_PATH?.trim() || defaultLockPath());
+
+  // Exclusively reserve the run directory before writing any state (refuses duplicate run IDs).
+  reserveRunDir(runPaths);
   const captured = captureRequestVerbatim(runPaths, opts.requestBytes);
 
   const entry: JournalEntry = {
@@ -139,6 +154,8 @@ export function initializeRun(opts: InitializeRunOptions): InitializedRun {
       repoRoot,
       repoSlug,
       baseSha,
+      ...(projectId ? { projectId } : {}),
+      lockPath,
       requestPath: captured.requestPath,
       requestSha256: captured.requestSha256,
       requestBytesLength: captured.bytesLength,
@@ -153,6 +170,8 @@ export function initializeRun(opts: InitializeRunOptions): InitializedRun {
     baseSha,
     repoRoot,
     repoSlug,
+    projectId,
+    lockPath,
   };
 }
 
@@ -184,6 +203,7 @@ export function getRunStatus(
     requestSha256: replay.state.requestSha256,
     baseSha: replay.state.baseSha,
     repoSlug: replay.state.repoSlug,
+    projectId: replay.state.projectId,
     issueUrl: replay.state.issue?.url,
     issueNumber: replay.state.issue?.number,
     bunPath: replay.state.bunPath,
@@ -197,12 +217,17 @@ export function getRunStatus(
   };
 }
 
-async function openReadyMcpClient(
+async function openMcpClient(
   opts: DriverOptions,
   stateDir: string,
   env: Record<string, string | undefined>,
-): Promise<{ readonly client: McpToolCaller; readonly owned?: McpClient }> {
-  if (opts.client) return { client: opts.client };
+): Promise<{ readonly client: McpToolCaller; readonly owned?: McpClient; readonly tokenClaims?: TokenClaims }> {
+  if (opts.client) {
+    const claims =
+      opts.tokenClaims ??
+      (opts.token?.trim() ? decodeTokenClaims(opts.token.trim()) : undefined);
+    return { client: opts.client, tokenClaims: claims };
+  }
   const explicitMcpUrl = opts.mcpUrl?.trim() || env.FULLSEND_MCP_URL?.trim();
   const explicitToken = opts.token?.trim() || env.FULLSEND_MCP_TOKEN?.trim();
   const cachePath = join(stateDir, "token-cache.json");
@@ -219,13 +244,45 @@ async function openReadyMcpClient(
   }
 
   let token = explicitToken;
+  let claims = opts.tokenClaims;
   if (!token) {
     const auth = await authenticateHeadless({ origin, cachePath, fetchImpl: opts.fetchImpl });
     token = auth.token;
+    claims = auth.claims;
+  } else if (!claims) {
+    claims = decodeTokenClaims(token);
   }
   const owned = new McpClient({ mcpUrl, token, fetchImpl: opts.fetchImpl });
   await owned.initialize();
-  return { client: owned, owned };
+  return { client: owned, owned, tokenClaims: claims };
+}
+
+async function resolveProjectIdForRepo(
+  repoRoot: string,
+  opts: DriverOptions,
+  stateDir: string,
+  env: Record<string, string | undefined>,
+): Promise<string> {
+  const canonicalRepo = canonicalizePath(repoRoot);
+  const conn = await openMcpClient(opts, stateDir, env);
+  try {
+    const res = await conn.client.callTool("t3_project_list", {});
+    const projects = Array.isArray((res as { projects?: unknown }).projects)
+      ? ((res as { projects: ReadonlyArray<Record<string, unknown>> }).projects)
+      : [];
+    for (const proj of projects) {
+      if (typeof proj.id === "string" && typeof proj.workspaceRoot === "string" && proj.workspaceRoot.trim()) {
+        if (canonicalizePath(proj.workspaceRoot) === canonicalRepo) {
+          return proj.id;
+        }
+      }
+    }
+    throw new Error(
+      `No T3 project registered for '${canonicalRepo}'; pass --project-id <id> or register the repo in T3 first.`,
+    );
+  } finally {
+    if (conn.owned) await conn.owned.close();
+  }
 }
 
 export async function runDriver(runId: string, opts: DriverOptions = {}): Promise<ReplayedRunState> {
@@ -233,9 +290,9 @@ export async function runDriver(runId: string, opts: DriverOptions = {}): Promis
   const stateDir = resolveStateDir(opts.stateDir, env);
   const runPaths = resolveRunPaths(stateDir, runId);
   const issueFiler = opts.issueFiler ?? new GhIssueFiler();
-  const lockPath = opts.lockPath?.trim() || env.FULLSEND_LOCK_PATH?.trim() || defaultLockPath();
+  const cliLockPath = opts.lockPath?.trim() || env.FULLSEND_LOCK_PATH?.trim() || defaultLockPath();
 
-  acquireRunLock(runPaths.lockPath);
+  const lockHandle = acquireRunLock(runPaths.lockPath);
   try {
     repairJournalTail(runPaths.journalPath);
     let replay = replayJournal(runPaths.journalPath);
@@ -284,7 +341,7 @@ export async function runDriver(runId: string, opts: DriverOptions = {}): Promis
         return replayJournal(runPaths.journalPath).state;
       }
 
-      const { stage, transitionId, clientRequestId, attempt, recovering, progress } = nextAction;
+      const { stage, transitionId, clientRequestId, attempt, progress } = nextAction;
       const alreadyInFlight = state.inFlightTransition?.transitionId === transitionId;
       if (!alreadyInFlight) {
         await opts.onCheckpoint?.(`before_intent:${stage}`);
@@ -309,9 +366,14 @@ export async function runDriver(runId: string, opts: DriverOptions = {}): Promis
           if (mode !== 0o600) {
             throw new Error(`Expected request.txt mode 0600, got 0${mode.toString(8)}.`);
           }
-          const repoRoot = state.repoRoot ?? resolve(process.cwd());
+          const repoRoot = state.repoRoot ?? resolveGitTopLevel(process.cwd());
           const baseSha = state.baseSha ?? resolveBaseShaFromGit(repoRoot);
           const repoSlug = state.repoSlug ?? resolveRepoSlugFromGit(repoRoot);
+          const projectId =
+            opts.projectId?.trim() ||
+            state.projectId ||
+            env.FULLSEND_PROJECT_ID?.trim() ||
+            (await resolveProjectIdForRepo(repoRoot, opts, stateDir, env));
           completedPayload = {
             requestPath: runPaths.requestPath,
             requestSha256: actualSha,
@@ -319,6 +381,7 @@ export async function runDriver(runId: string, opts: DriverOptions = {}): Promis
             repoRoot,
             repoSlug,
             baseSha,
+            projectId,
           };
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
@@ -342,26 +405,88 @@ export async function runDriver(runId: string, opts: DriverOptions = {}): Promis
           const repoSlug = state.repoSlug;
           if (!repoSlug) throw new Error("Missing repoSlug in journal before issue stage.");
 
-          let filed =
-            recovering && issueFiler.findExistingIssue
-              ? await issueFiler.findExistingIssue({
+          const phase = typeof progress?.phase === "string" ? progress.phase : undefined;
+          const persistedNumber = typeof progress?.number === "number" ? progress.number : undefined;
+          let filed: FiledIssue | null = null;
+
+          if (phase === "created" && persistedNumber !== undefined) {
+            if (issueFiler.verifyRequestIssue) {
+              filed = await issueFiler.verifyRequestIssue({
+                repo: repoSlug,
+                number: persistedNumber,
+                requestBytes,
+                requestSha256,
+              });
+            } else if (issueFiler.findExistingIssue) {
+              filed = await issueFiler.findExistingIssue({
+                runId,
+                transitionId,
+                repo: repoSlug,
+                requestBytes,
+                requestSha256,
+              });
+            }
+            if (!filed) {
+              throw new Error(`Persisted issue #${persistedNumber} in ${repoSlug} could not be verified.`);
+            }
+          } else if (phase === "create_dispatched") {
+            if (issueFiler.findExistingIssue) {
+              filed = await issueFiler.findExistingIssue({
+                runId,
+                transitionId,
+                repo: repoSlug,
+                requestBytes,
+                requestSha256,
+              });
+            }
+            if (!filed) {
+              if (!opts.allowIssueRetry) {
+                throw new Error(
+                  `Pending issue creation for run '${runId}' is ambiguous (not found in ${repoSlug} issue list); re-run resume to reconcile or pass --allow-issue-retry after confirming no issue exists.`,
+                );
+              }
+              filed = await createAndVerifyIssue(
+                issueFiler,
+                {
                   runId,
                   transitionId,
                   repo: repoSlug,
+                  title: formatRequestIssueTitle(runId, requestBytes),
                   requestBytes,
                   requestSha256,
-                })
-              : null;
-
-          if (!filed) {
-            filed = await issueFiler.fileRequestIssue({
-              runId,
-              transitionId,
-              repo: repoSlug,
-              title: formatRequestIssueTitle(runId, requestBytes),
-              requestBytes,
-              requestSha256,
-            });
+                },
+                (created) => {
+                  append("transition_progress", stage, transitionId, {
+                    phase: "created",
+                    number: created.number,
+                    url: created.url,
+                  });
+                },
+                () => opts.onCheckpoint?.("after_created:issue"),
+              );
+            }
+          } else {
+            append("transition_progress", stage, transitionId, { phase: "create_dispatched" });
+            await opts.onCheckpoint?.("after_dispatch:issue");
+            filed = await createAndVerifyIssue(
+              issueFiler,
+              {
+                runId,
+                transitionId,
+                repo: repoSlug,
+                title: formatRequestIssueTitle(runId, requestBytes),
+                requestBytes,
+                requestSha256,
+              },
+              (created) => {
+                append("transition_progress", stage, transitionId, {
+                  phase: "created",
+                  number: created.number,
+                  url: created.url,
+                });
+              },
+              () => opts.onCheckpoint?.("after_created:issue"),
+            );
           }
 
           if (filed.bodySha256 !== requestSha256) {
@@ -383,9 +508,10 @@ export async function runDriver(runId: string, opts: DriverOptions = {}): Promis
 
       if (stage === "preflight") {
         let preflight: PreflightResult;
+        const effectiveLockPath = state.lockPath ?? cliLockPath;
         try {
           preflight = await runPreflight({
-            lockPath,
+            lockPath: effectiveLockPath,
             stateDir,
             t3Home: opts.t3Home,
             mcpUrl: opts.mcpUrl,
@@ -427,22 +553,49 @@ export async function runDriver(runId: string, opts: DriverOptions = {}): Promis
         let readyPayload: Record<string, unknown>;
 
         try {
-          const conn = await openReadyMcpClient(opts, stateDir, env);
+          const conn = await openMcpClient(opts, stateDir, env);
           ownedClient = conn.owned;
           const client = conn.client;
 
           if (!threadId) {
-            const loadedLock = cachedPreflight?.lock ?? loadLockFile(lockPath).lock;
-            const caps =
-              cachedPreflight?.capabilities ??
-              ((await client.callTool("orchestrator_capabilities", {})) as unknown as OrchestratorCapabilities);
+            const effectiveProjectId = opts.projectId?.trim() || state.projectId || env.FULLSEND_PROJECT_ID?.trim();
+            if (!effectiveProjectId) {
+              throw new Error("Missing projectId in journal before ready stage.");
+            }
+            let activePreflight = cachedPreflight;
+            if (!activePreflight) {
+              const effectiveLockPath = state.lockPath ?? cliLockPath;
+              activePreflight = await runPreflight({
+                lockPath: effectiveLockPath,
+                stateDir,
+                t3Home: opts.t3Home,
+                mcpUrl: opts.mcpUrl,
+                token: opts.token,
+                tokenClaims: conn.tokenClaims,
+                client,
+                env,
+                nowMs: opts.nowMs,
+                fetchImpl: opts.fetchImpl,
+              });
+              if (!activePreflight.ok) {
+                throw new Error(`Resume preflight refused launch: ${activePreflight.errors.join("; ")}`);
+              }
+              if (state.lockSha256 && activePreflight.lockSha256 !== state.lockSha256) {
+                throw new Error(
+                  `Lock file digest changed since preflight: expected ${state.lockSha256}, observed ${activePreflight.lockSha256 ?? "none"}.`,
+                );
+              }
+            }
+            const loadedLock = activePreflight.lock!;
+            const caps = activePreflight.capabilities!;
+
             const launched = await launchGuardedThread(client, caps, {
               title: `fullsend-ready-${runId}`,
+              projectId: effectiveProjectId,
               modelSelection: loadedLock.roles.builder,
               clientRequestId,
               runtimeMode: "approval-required",
               workspaceStrategy: { type: "root" },
-              ...(opts.projectId ? { projectId: opts.projectId } : {}),
               outputSchema: READY_HANDOFF_SCHEMA,
               message: `Full-send skeleton handoff checkpoint for run ${runId} (request_sha256=${state.requestSha256 ?? ""}).`,
             });
@@ -464,12 +617,23 @@ export async function runDriver(runId: string, opts: DriverOptions = {}): Promis
             untilOutput: true,
             timeoutMs: 30_000,
           });
+          if (waited.timedOut === true) {
+            throw new Error(
+              `t3_thread_wait timed out for thread '${threadId}' (run=${threadRunId ?? "latest"}); run remains resumable.`,
+            );
+          }
+          const schemaCheck = validateJsonSchema(waited.output, READY_HANDOFF_SCHEMA);
+          if (!schemaCheck.ok) {
+            throw new Error(
+              `Ready handoff output failed schema validation: ${schemaCheck.errors.join("; ")}`,
+            );
+          }
           readyPayload = {
             threadId,
             ...(threadRunId ? { threadRunId } : {}),
             clientRequestId,
             status: typeof waited.status === "string" ? waited.status : "ready",
-            output: waited.output ?? null,
+            output: waited.output,
           };
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
@@ -484,6 +648,36 @@ export async function runDriver(runId: string, opts: DriverOptions = {}): Promis
       }
     }
   } finally {
-    releaseRunLock(runPaths.lockPath);
+    lockHandle.release();
   }
+}
+
+async function createAndVerifyIssue(
+  issueFiler: IssueFiler,
+  input: {
+    readonly runId: string;
+    readonly transitionId: string;
+    readonly repo: string;
+    readonly title: string;
+    readonly requestBytes: Uint8Array;
+    readonly requestSha256: string;
+  },
+  onCreated: (created: { readonly number: number; readonly url: string }) => void,
+  afterCreatedCheckpoint: () => Promise<void> | void,
+): Promise<FiledIssue> {
+  if (issueFiler.createRequestIssue && issueFiler.verifyRequestIssue) {
+    const created = await issueFiler.createRequestIssue(input);
+    onCreated(created);
+    await afterCreatedCheckpoint();
+    return issueFiler.verifyRequestIssue({
+      repo: input.repo,
+      number: created.number,
+      requestBytes: input.requestBytes,
+      requestSha256: input.requestSha256,
+    });
+  }
+  const filed = await issueFiler.fileRequestIssue(input);
+  onCreated({ number: filed.number, url: filed.url });
+  await afterCreatedCheckpoint();
+  return filed;
 }

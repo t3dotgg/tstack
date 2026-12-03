@@ -4,6 +4,7 @@ export type FakeFault =
   | { readonly kind: "http_error"; readonly status: number; readonly message?: string; remaining?: number }
   | { readonly kind: "rpc_error"; readonly code?: number; readonly message: string; remaining?: number }
   | { readonly kind: "tool_error"; readonly message: string; remaining?: number }
+  | { readonly kind: "wait_timeout"; remaining?: number }
   | { readonly kind: "delay"; readonly ms: number; remaining?: number }
   | {
       readonly kind: "on_call";
@@ -42,6 +43,7 @@ export interface FakeT3Options {
   readonly capabilities?: OrchestratorCapabilities;
   readonly defaultOutput?: unknown;
   readonly waitDelayMs?: number;
+  readonly initialProjects?: ReadonlyArray<FakeProjectRecord>;
 }
 
 export const DEFAULT_FAKE_CAPABILITIES: OrchestratorCapabilities = {
@@ -109,6 +111,7 @@ export interface FakeT3Server {
   readonly projects: ReadonlyMap<string, FakeProjectRecord>;
   setCapabilities(caps: OrchestratorCapabilities): void;
   setDefaultOutput(output: unknown): void;
+  registerProject(project: FakeProjectRecord): void;
   injectFault(toolName: string, fault: FakeFault): void;
   clearFaults(): void;
   stop(): void;
@@ -130,6 +133,9 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
   const sendsByClientRequestId = new Map<string, { threadId: string; runId: string }>();
   const launchedThreads: FakeThreadRecord[] = [];
   const projects = new Map<string, FakeProjectRecord>();
+  for (const proj of opts.initialProjects ?? []) {
+    projects.set(proj.id, proj);
+  }
   const faults = new Map<string, FakeFault[]>();
 
   let sessionSeq = 0;
@@ -237,6 +243,10 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
           return ok(capabilities as unknown as Record<string, unknown>);
 
         case "t3_thread_launch": {
+          const projectId = typeof args.projectId === "string" ? args.projectId.trim() : "";
+          if (!projectId) {
+            return toolErr("t3_thread_launch requires projectId for external MCP clients.");
+          }
           const clientRequestId =
             typeof args.clientRequestId === "string" && args.clientRequestId.trim()
               ? args.clientRequestId.trim()
@@ -260,7 +270,7 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
             threadId,
             runId,
             title,
-            projectId: typeof args.projectId === "string" ? args.projectId : undefined,
+            projectId,
             modelSelection:
               typeof args.modelSelection === "object" && args.modelSelection !== null
                 ? structuredClone(args.modelSelection as Record<string, unknown>)
@@ -309,6 +319,15 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
           if (typeof args.runId === "string" && args.runId !== thread.runId) {
             return toolErr(`Unknown runId '${args.runId}' for thread '${threadId}' (expected '${thread.runId}').`);
           }
+          if (fault?.kind === "wait_timeout") {
+            return ok({
+              threadId: thread.threadId,
+              runId: thread.runId,
+              status: "running",
+              timedOut: true,
+              output: null,
+            });
+          }
           if (waitDelayMs > 0) await Bun.sleep(waitDelayMs);
           return ok({
             threadId: thread.threadId,
@@ -318,6 +337,9 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
             output: thread.output,
           });
         }
+
+        case "t3_project_list":
+          return ok({ projects: [...projects.values()] });
 
         case "t3_thread_read": {
           const threadId = String(args.threadId ?? "");
@@ -377,6 +399,9 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
     },
     setDefaultOutput(output) {
       defaultOutput = structuredClone(output);
+    },
+    registerProject(project) {
+      projects.set(project.id, project);
     },
     injectFault(toolName, fault) {
       const queue = faults.get(toolName) ?? [];

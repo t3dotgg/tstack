@@ -15,7 +15,7 @@ interface ParsedFlags {
 function parseArgs(argv: ReadonlyArray<string>): ParsedFlags {
   const positionals: string[] = [];
   const flags: Record<string, string | boolean> = {};
-  const booleanFlags = new Set(["detach", "foreground", "json", "help"]);
+  const booleanFlags = new Set(["detach", "foreground", "json", "help", "allow-issue-retry"]);
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
@@ -61,7 +61,7 @@ function usage(): string {
     "Usage:",
     "  fullsend start [\"<request>\" | --request-file <path>] [--detach | --foreground] [--state-dir <dir>] [--repo <owner/repo>] [--repo-root <dir>] [--lock <path>] [--mcp-url <url>] [--project-id <id>] [--json]",
     "  fullsend status <run-id> [--state-dir <dir>] [--json]",
-    "  fullsend resume <run-id> [--detach | --foreground] [--state-dir <dir>] [--lock <path>] [--mcp-url <url>] [--project-id <id>] [--json]",
+    "  fullsend resume <run-id> [--detach | --foreground] [--allow-issue-retry] [--state-dir <dir>] [--lock <path>] [--mcp-url <url>] [--project-id <id>] [--json]",
     "  fullsend preflight [--lock <path>] [--state-dir <dir>] [--mcp-url <url>] [--json]",
   ].join("\n");
 }
@@ -73,6 +73,7 @@ function spawnDetachedWorker(
     readonly lockPath?: string;
     readonly mcpUrl?: string;
     readonly projectId?: string;
+    readonly allowIssueRetry?: boolean;
   },
 ): { readonly pid: number } {
   const bunBin = resolveBun(process.env);
@@ -82,6 +83,7 @@ function spawnDetachedWorker(
   if (opts.lockPath) workerArgs.push("--lock", opts.lockPath);
   if (opts.mcpUrl) workerArgs.push("--mcp-url", opts.mcpUrl);
   if (opts.projectId) workerArgs.push("--project-id", opts.projectId);
+  if (opts.allowIssueRetry) workerArgs.push("--allow-issue-retry");
 
   const logFd = openSync(runPaths.workerLogPath, constants.O_CREAT | constants.O_APPEND | constants.O_WRONLY, 0o600);
   try {
@@ -174,6 +176,8 @@ export async function runCli(argv: ReadonlyArray<string>): Promise<number> {
       repoRoot: strFlag(flags, "repo-root"),
       repoSlug: strFlag(flags, "repo"),
       baseSha: strFlag(flags, "base-sha"),
+      projectId,
+      lockPath,
       stateDir,
       runId: strFlag(flags, "run-id"),
     });
@@ -241,8 +245,9 @@ export async function runCli(argv: ReadonlyArray<string>): Promise<number> {
   if (sub === "resume") {
     const runId = positionals[0];
     if (!runId) throw new Error("resume requires <run-id>.");
+    const allowIssueRetry = Boolean(flags["allow-issue-retry"]);
     if (flags.detach) {
-      const { pid } = spawnDetachedWorker(runId, stateDir, { lockPath, mcpUrl, projectId });
+      const { pid } = spawnDetachedWorker(runId, stateDir, { lockPath, mcpUrl, projectId, allowIssueRetry });
       if (asJson) {
         console.log(JSON.stringify({ runId, pid, detached: true }, null, 2));
       } else {
@@ -250,7 +255,7 @@ export async function runCli(argv: ReadonlyArray<string>): Promise<number> {
       }
       return 0;
     }
-    const finalState = await runDriver(runId, { stateDir, lockPath, mcpUrl, projectId });
+    const finalState = await runDriver(runId, { stateDir, lockPath, mcpUrl, projectId, allowIssueRetry });
     if (asJson) {
       console.log(JSON.stringify(getRunStatus(runId, stateDir), null, 2));
     } else {
@@ -262,7 +267,8 @@ export async function runCli(argv: ReadonlyArray<string>): Promise<number> {
   if (sub === "_run") {
     const runId = positionals[0];
     if (!runId) throw new Error("_run requires <run-id>.");
-    const finalState = await runDriver(runId, { stateDir, lockPath, mcpUrl, projectId });
+    const allowIssueRetry = Boolean(flags["allow-issue-retry"]);
+    const finalState = await runDriver(runId, { stateDir, lockPath, mcpUrl, projectId, allowIssueRetry });
     return finalState.status === "completed" ? 0 : 1;
   }
 

@@ -9,6 +9,11 @@ export interface FileIssueInput {
   readonly requestSha256: string;
 }
 
+export interface CreatedIssueRef {
+  readonly number: number;
+  readonly url: string;
+}
+
 export interface FiledIssue {
   readonly number: number;
   readonly url: string;
@@ -19,6 +24,13 @@ export interface FiledIssue {
 
 export interface IssueFiler {
   fileRequestIssue(input: FileIssueInput): Promise<FiledIssue>;
+  createRequestIssue?(input: FileIssueInput): Promise<CreatedIssueRef>;
+  verifyRequestIssue?(query: {
+    readonly repo: string;
+    readonly number: number;
+    readonly requestBytes: Uint8Array;
+    readonly requestSha256: string;
+  }): Promise<FiledIssue>;
   findExistingIssue?(query: {
     readonly runId: string;
     readonly transitionId: string;
@@ -118,6 +130,8 @@ export class GhIssueFiler implements IssueFiler {
     this.runGh = opts?.runGh ?? defaultGhRunner(ghBin);
   }
 
+  // Uses the repository's direct issue listing (without --search) so reconciliation
+  // does not depend on GitHub's eventually-consistent search index.
   async findExistingIssue(query: {
     readonly runId: string;
     readonly transitionId: string;
@@ -133,12 +147,10 @@ export class GhIssueFiler implements IssueFiler {
       query.repo,
       "--state",
       "all",
-      "--search",
-      `"${prefix}" in:title`,
       "--json",
       "number,url,title,body,createdAt",
       "--limit",
-      "10",
+      "100",
     ]);
     if (res.exitCode !== 0) {
       throw new Error(
@@ -149,9 +161,11 @@ export class GhIssueFiler implements IssueFiler {
     try {
       items = JSON.parse(res.stdout);
     } catch {
-      return null;
+      throw new Error("gh issue list returned non-JSON output while reconciling existing issue.");
     }
-    if (!Array.isArray(items)) return null;
+    if (!Array.isArray(items)) {
+      throw new Error("gh issue list returned non-array JSON while reconciling existing issue.");
+    }
     for (const item of items) {
       if (typeof item !== "object" || item === null) continue;
       const obj = item as { number?: unknown; url?: unknown; title?: unknown; body?: unknown; createdAt?: unknown };
@@ -176,7 +190,7 @@ export class GhIssueFiler implements IssueFiler {
     return null;
   }
 
-  async fileRequestIssue(input: FileIssueInput): Promise<FiledIssue> {
+  async createRequestIssue(input: FileIssueInput): Promise<CreatedIssueRef> {
     const createRes = this.runGh(
       ["issue", "create", "--repo", input.repo, "--title", input.title, "--body-file", "-"],
       input.requestBytes,
@@ -195,20 +209,30 @@ export class GhIssueFiler implements IssueFiler {
     if (!createdUrl) {
       throw new Error("gh issue create returned empty output.");
     }
-    const issueNumber = parseIssueNumberFromUrl(createdUrl);
+    return {
+      number: parseIssueNumberFromUrl(createdUrl),
+      url: createdUrl,
+    };
+  }
 
+  async verifyRequestIssue(query: {
+    readonly repo: string;
+    readonly number: number;
+    readonly requestBytes: Uint8Array;
+    readonly requestSha256: string;
+  }): Promise<FiledIssue> {
     const viewRes = this.runGh([
       "issue",
       "view",
-      String(issueNumber),
+      String(query.number),
       "--repo",
-      input.repo,
+      query.repo,
       "--json",
       "number,url,body,createdAt",
     ]);
     if (viewRes.exitCode !== 0) {
       throw new Error(
-        `gh issue view #${issueNumber} failed (exit ${viewRes.exitCode}): ${(viewRes.stderr || viewRes.stdout).trim()}`,
+        `gh issue view #${query.number} failed (exit ${viewRes.exitCode}): ${(viewRes.stderr || viewRes.stdout).trim()}`,
       );
     }
     const viewed = JSON.parse(viewRes.stdout) as {
@@ -223,15 +247,25 @@ export class GhIssueFiler implements IssueFiler {
       typeof viewed.body !== "string" ||
       typeof viewed.createdAt !== "string"
     ) {
-      throw new Error(`gh issue view #${issueNumber} returned incomplete metadata.`);
+      throw new Error(`gh issue view #${query.number} returned incomplete metadata.`);
     }
-    const bodySha256 = verifyVerbatimBody(viewed.body, input.requestBytes, input.requestSha256);
+    const bodySha256 = verifyVerbatimBody(viewed.body, query.requestBytes, query.requestSha256);
     return {
       number: viewed.number,
       url: viewed.url,
       createdAt: viewed.createdAt,
-      repo: input.repo,
+      repo: query.repo,
       bodySha256,
     };
+  }
+
+  async fileRequestIssue(input: FileIssueInput): Promise<FiledIssue> {
+    const created = await this.createRequestIssue(input);
+    return this.verifyRequestIssue({
+      repo: input.repo,
+      number: created.number,
+      requestBytes: input.requestBytes,
+      requestSha256: input.requestSha256,
+    });
   }
 }
