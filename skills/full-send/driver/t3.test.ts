@@ -276,20 +276,49 @@ describe("full-send driver T3 client (offline)", () => {
     expect(validateJsonSchema({ index: 1 }, schema).ok).toBe(false);
   });
 
-  test("isExactCommandApproval matches only the exact requested command and rejects wrapped/suffixed commands", () => {
+  test("isExactCommandApproval matches only the exact requested command and rejects wrapped/suffixed/multiline commands", () => {
     expect(
-      isExactCommandApproval("/bin/zsh -lc 'touch stall-check.txt' cwd /Volumes/Droid/tmp/row5", "touch stall-check.txt"),
+      isExactCommandApproval(
+        "/bin/zsh -lc 'touch stall-check.txt'\ncwd /Volumes/Droid/tmp/row5",
+        "touch stall-check.txt",
+        ["/Volumes/Droid/tmp/row5"],
+      ),
+    ).toBe(true);
+    expect(
+      isExactCommandApproval(
+        "/bin/zsh -lc 'touch stall-check.txt' cwd /Volumes/Droid/tmp/row5",
+        "touch stall-check.txt",
+        ["/Volumes/Droid/tmp/row5"],
+      ),
     ).toBe(true);
     expect(isExactCommandApproval("touch stall-check.txt", "touch stall-check.txt")).toBe(true);
-    expect(isExactCommandApproval('/bin/zsh -lc \'echo "touch stall-check.txt"\' cwd /tmp', "touch stall-check.txt")).toBe(
-      false,
-    );
+    expect(
+      isExactCommandApproval(
+        '/bin/zsh -lc \'echo "touch stall-check.txt"\'\ncwd /tmp',
+        "touch stall-check.txt",
+        ["/tmp"],
+      ),
+    ).toBe(false);
     expect(isExactCommandApproval('echo "touch stall-check.txt"', "touch stall-check.txt")).toBe(false);
-    expect(isExactCommandApproval("/bin/zsh -lc 'touch stall-check.txt.bak' cwd /tmp", "touch stall-check.txt")).toBe(
-      false,
-    );
-    expect(isExactCommandApproval("/bin/zsh -lc 'ls && touch stall-check.txt' cwd /tmp", "touch stall-check.txt")).toBe(
-      false,
-    );
+    expect(
+      isExactCommandApproval("/bin/zsh -lc 'touch stall-check.txt.bak'\ncwd /tmp", "touch stall-check.txt", ["/tmp"]),
+    ).toBe(false);
+    expect(
+      isExactCommandApproval("/bin/zsh -lc 'ls && touch stall-check.txt'\ncwd /tmp", "touch stall-check.txt", ["/tmp"]),
+    ).toBe(false);
+    expect(
+      isExactCommandApproval(
+        "touch stall-check.txt cwd /tmp && echo extra\ncwd /tmp",
+        "touch stall-check.txt",
+        ["/tmp"],
+      ),
+    ).toBe(false);
+    expect(
+      isExactCommandApproval(
+        "/bin/zsh -lc 'touch\nstall-check.txt'\ncwd /tmp",
+        "touch stall-check.txt",
+        ["/tmp"],
+      ),
+    ).toBe(false);
   });
 });

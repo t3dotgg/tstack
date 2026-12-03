@@ -101,15 +101,39 @@ function parseWaitResponse(resText: string): { timedOut?: unknown; output?: unkn
   return null;
 }
 
-export function isExactCommandApproval(text: string, expectedCommand: string): boolean {
-  const withoutCwd = text.trim().replace(/\s+cwd\s+\S[\s\S]*$/u, "").trim();
-  const shellMatch = withoutCwd.match(/^(?:\/[^\s]*\/)?(?:zsh|bash|sh)\s+-(?:lc|c)\s+([\s\S]+)$/u);
-  let inner = shellMatch ? shellMatch[1]!.trim() : withoutCwd;
+export function isExactCommandApproval(
+  text: string,
+  expectedCommand: string,
+  expectedCwds?: ReadonlyArray<string>,
+): boolean {
+  let commandLine = text.trim();
+  if (expectedCwds && expectedCwds.length > 0) {
+    for (const cwd of expectedCwds) {
+      if (commandLine.endsWith(`\ncwd ${cwd}`)) {
+        commandLine = commandLine.slice(0, -(`\ncwd ${cwd}`).length).trimEnd();
+        break;
+      }
+      if (commandLine.endsWith(`\r\ncwd ${cwd}`)) {
+        commandLine = commandLine.slice(0, -(`\r\ncwd ${cwd}`).length).trimEnd();
+        break;
+      }
+      if (commandLine.endsWith(` cwd ${cwd}`)) {
+        commandLine = commandLine.slice(0, -(` cwd ${cwd}`).length).trimEnd();
+        break;
+      }
+    }
+  } else {
+    commandLine = commandLine.replace(/\r?\ncwd [^\r\n]+$/u, "").trimEnd();
+  }
+  if (/[\r\n]/u.test(commandLine)) return false;
+  const shellMatch = commandLine.match(/^(?:\/[^\s]*\/)?(?:zsh|bash|sh)[ \t]+-(?:lc|c)[ \t]+(.+)$/u);
+  let inner = shellMatch ? shellMatch[1]!.trim() : commandLine;
   if ((inner.startsWith("'") && inner.endsWith("'")) || (inner.startsWith('"') && inner.endsWith('"'))) {
     inner = inner.slice(1, -1).trim();
   }
-  const normalized = inner.replace(/\s+/gu, " ");
-  const expected = expectedCommand.trim().replace(/\s+/gu, " ");
+  if (/[\r\n]/u.test(inner)) return false;
+  const normalized = inner.replace(/[ \t]+/gu, " ");
+  const expected = expectedCommand.trim().replace(/[ \t]+/gu, " ");
   return normalized === expected;
 }
 
@@ -767,12 +791,13 @@ async function main(): Promise<void> {
           });
           const countInAttempt = typeof read.thread?.pendingRequestCount === "number" ? read.thread.pendingRequestCount : 0;
           const statusInAttempt = String(read.thread?.status ?? waited.status ?? "unknown");
+          const stallCwds = [stallDir, realpathSync(stallDir)];
           const approvalItem = (read.items ?? []).find(
             (item) =>
               item.runId === rid &&
               item.type === "approval_request" &&
               ACTIVE_APPROVAL_STATUSES.has(String(item.status ?? "")) &&
-              isExactCommandApproval(item.text ?? "", "touch stall-check.txt"),
+              isExactCommandApproval(item.text ?? "", "touch stall-check.txt", stallCwds),
           );
           const approvalTextInAttempt = approvalItem
             ? (approvalItem.text ?? "").replace(/\s+/g, " ").slice(0, 80)
