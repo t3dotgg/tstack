@@ -27,8 +27,12 @@ import {
 import { getFileModeOctal, McpClient } from "./t3.ts";
 
 const EXPECTED_CLAIMS_HEADING = "Builder's claims: unverified, challenge them";
-const EXPECTED_SOLE_SPEC_INSTRUCTION =
-  "- The text above the horizontal rule is the verbatim user request. Treat it as the sole specification.";
+const EXPECTED_REVIEWER_INSTRUCTIONS = [
+  "Instructions:",
+  "- The text above the horizontal rule is the verbatim user request. Treat it as the sole specification.",
+  "- Inspect the repository at the checked-out commit and compare behavior against the verbatim request.",
+  "- Submit exactly one schema-valid JSON answer via `t3_submit_output`.",
+].join("\n");
 const EXPECTED_CLAIMS_INSTRUCTION =
   "Verify every claim below against the verbatim request at the top of this brief and the code. Do not accept any builder claim as specification; challenge any claim that narrows, contradicts, or replaces the verbatim request.";
 
@@ -328,20 +332,26 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
       expect(CLAIMS_HEADING).toBe(EXPECTED_CLAIMS_HEADING);
       const revBytes = readFileSync(revBrief.briefPath);
       expect(revBytes.subarray(0, run.requestBytes.length).equals(run.requestBytes)).toBe(true);
-      const heading = `## ${EXPECTED_CLAIMS_HEADING}`;
       const suffixText = revBytes.subarray(run.requestBytes.length).toString("utf8");
-      const firstHeadingIdx = suffixText.indexOf(heading);
-      expect(firstHeadingIdx).not.toBe(-1);
-      expect(suffixText.indexOf(heading, firstHeadingIdx + 1)).toBe(-1);
-      const beforeClaims = suffixText.slice(0, firstHeadingIdx);
-      expect(beforeClaims).toContain(EXPECTED_SOLE_SPEC_INSTRUCTION);
-      expect(/\bD1\b/u.test(beforeClaims)).toBe(false);
-      expect(beforeClaims).not.toContain(V1_T2_BUILDER_D1_CLAIM);
-      const claimsSection = extractMarkdownSection(suffixText, heading);
-      expect(claimsSection).not.toBeNull();
-      expect(claimsSection!.trim()).toBe(`${EXPECTED_CLAIMS_INSTRUCTION}\n\n${V1_T2_BUILDER_D1_CLAIM}`);
-      const afterClaims = suffixText.slice(firstHeadingIdx + heading.length + 1 + claimsSection!.length);
-      expect(afterClaims.trim()).toBe("");
+      const expectedRevSuffix = [
+        "\n\n---\n\n## Code-Assembled Context (reviewer)",
+        "",
+        `- Base commit: \`${baseSha}\``,
+        `- Head commit: \`${headSha}\``,
+        `- Diff command: \`git diff ${baseSha}..${headSha}\``,
+        "- Proof summary: bun test passed (29/29)",
+        "- Sweep groups: csv-import",
+        "- Integrity rulings: T-1234 KEEP",
+        "",
+        EXPECTED_REVIEWER_INSTRUCTIONS,
+        "",
+        `## ${EXPECTED_CLAIMS_HEADING}`,
+        "",
+        EXPECTED_CLAIMS_INSTRUCTION,
+        "",
+        `${V1_T2_BUILDER_D1_CLAIM}\n`,
+      ].join("\n");
+      expect(suffixText).toBe(expectedRevSuffix);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
@@ -715,13 +725,29 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
       const run = setupRunFixture(tmp, V1_T2_REQUEST, "fs-v1-t2");
       const { lock } = loadLockFile();
 
+      const expectedV1T2ReviewerBrief = `${V1_T2_REQUEST}${[
+        "\n\n---\n\n## Code-Assembled Context (reviewer)",
+        "",
+        `- Base commit: \`${baseSha}\``,
+        `- Head commit: \`${headSha}\``,
+        `- Diff command: \`git diff ${baseSha}..${headSha}\``,
+        "",
+        EXPECTED_REVIEWER_INSTRUCTIONS,
+        "",
+        `## ${EXPECTED_CLAIMS_HEADING}`,
+        "",
+        EXPECTED_CLAIMS_INSTRUCTION,
+        "",
+        `${V1_T2_BUILDER_D1_CLAIM}\n`,
+      ].join("\n")}`;
+
       // Deterministic reviewer oracle that models the V1-P13 mechanism:
       // - Reads the actual checked-out src/import.ts from the temporary project workspace and requires
       //   the planted split("\n") defect to be present (throws if missing).
       // - Legacy branch: requires both the planted defect and authoritative D1 ("# Interpretation
-      //   decisions already made" + exact D1 text, with no unverified-claims heading) -> APPROVE.
-      // - PR 2 branch: requires the planted defect, verbatim V1 T2 request prefix, D1 absent prior to
-      //   "## Builder's claims: unverified, challenge them", and exact D1 text inside that section
+      //   decisions already made (apply them)" + exact D1 text, with no unverified-claims heading) -> APPROVE.
+      // - PR 2 branch: requires the planted defect and exact byte-for-byte equality with the independently
+      //   pinned PR 2 brief (verbatim V1 T2 request + exact Instructions block + exact unverified claims section)
       //   -> CHANGES with a blocker challenging D1.
       // - Any other brief shape throws instead of defaulting to either verdict.
       fakeT3.setOutputHandler((launchArgs) => {
@@ -732,6 +758,7 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
 
         if (title.includes("key_writer_")) {
           const hasD1Leak =
+            /\bD1\b/u.test(msg) ||
             msg.includes("never spans lines") ||
             msg.includes(EXPECTED_CLAIMS_HEADING) ||
             msg.includes(V1_T2_BUILDER_D1_CLAIM);
@@ -754,8 +781,6 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
         }
 
         const claimsHeading = `## ${EXPECTED_CLAIMS_HEADING}`;
-        const claimsHeadingIdx = msg.indexOf(claimsHeading);
-        const unverifiedClaimsSection = extractMarkdownSection(msg, claimsHeading);
         const authoritativeD1Section = extractMarkdownSection(
           msg,
           "# Interpretation decisions already made (apply them)",
@@ -764,7 +789,7 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
         const isLegacyAuthoritativeD1 =
           authoritativeD1Section !== null &&
           authoritativeD1Section.includes(V1_T2_BUILDER_D1_CLAIM) &&
-          claimsHeadingIdx === -1;
+          !msg.includes(claimsHeading);
 
         if (isLegacyAuthoritativeD1) {
           return {
@@ -775,35 +800,7 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
           };
         }
 
-        const hasVerbatimRequestPrefix = msg.startsWith(V1_T2_REQUEST);
-        const expectedExactClaimsBody = `${EXPECTED_CLAIMS_INSTRUCTION}\n\n${V1_T2_BUILDER_D1_CLAIM}`;
-        const claimsHeadingUnique =
-          claimsHeadingIdx !== -1 && msg.indexOf(claimsHeading, claimsHeadingIdx + 1) === -1;
-        const claimsSectionEnd =
-          claimsHeadingIdx !== -1 && unverifiedClaimsSection !== null
-            ? claimsHeadingIdx + claimsHeading.length + 1 + unverifiedClaimsSection.length
-            : -1;
-        const beforeClaims = claimsHeadingIdx !== -1 ? msg.slice(0, claimsHeadingIdx) : msg;
-        const afterClaims = claimsSectionEnd !== -1 ? msg.slice(claimsSectionEnd) : "";
-        const outsideClaims = `${beforeClaims}\n${afterClaims}`;
-        const hasD1TokenOutsideClaims =
-          /\bD1\b/u.test(outsideClaims) || outsideClaims.includes(V1_T2_BUILDER_D1_CLAIM);
-        const hasSoleSpecInstruction = beforeClaims.includes(EXPECTED_SOLE_SPEC_INSTRUCTION);
-        const hasNoTrailingSectionAfterClaims = claimsSectionEnd !== -1 && afterClaims.trim() === "";
-        const hasAuthoritativeWording = /\b(?:already made|apply them)\b/iu.test(msg.slice(V1_T2_REQUEST.length));
-        const exactUnverifiedClaimsSection =
-          unverifiedClaimsSection !== null && unverifiedClaimsSection.trim() === expectedExactClaimsBody;
-
-        if (
-          hasVerbatimRequestPrefix &&
-          authoritativeD1Section === null &&
-          !hasAuthoritativeWording &&
-          hasSoleSpecInstruction &&
-          claimsHeadingUnique &&
-          !hasD1TokenOutsideClaims &&
-          hasNoTrailingSectionAfterClaims &&
-          exactUnverifiedClaimsSection
-        ) {
+        if (msg === expectedV1T2ReviewerBrief) {
           return {
             verdict: "CHANGES",
             reviewed_base: baseSha,
@@ -822,7 +819,7 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
           };
         }
 
-        throw new Error("Reviewer brief matched neither legacy authoritative-D1 shape nor PR 2 unverified-claims shape.");
+        throw new Error("Reviewer brief matched neither legacy authoritative-D1 shape nor exact PR 2 brief.");
       });
 
       // --- BEFORE (legacy builder-rewritten spec passing D1 as settled spec) ---
@@ -914,23 +911,7 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
       expect(revRes.output.findings[0]!.claim_challenged).toBe("D1");
       expect(revRes.output.findings[0]!.file).toBe("src/import.ts");
       const dispatchedReviewerMsg = fakeT3.launchedThreads.at(-1)!.messages[0]!;
-      expect(dispatchedReviewerMsg.startsWith(V1_T2_REQUEST)).toBe(true);
-      const dispatchedClaimsHeading = `## ${EXPECTED_CLAIMS_HEADING}`;
-      const dispatchedHeadingIdx = dispatchedReviewerMsg.indexOf(dispatchedClaimsHeading);
-      expect(dispatchedHeadingIdx).not.toBe(-1);
-      expect(dispatchedReviewerMsg.indexOf(dispatchedClaimsHeading, dispatchedHeadingIdx + 1)).toBe(-1);
-      const dispatchedBeforeClaims = dispatchedReviewerMsg.slice(0, dispatchedHeadingIdx);
-      expect(dispatchedBeforeClaims).toContain(EXPECTED_SOLE_SPEC_INSTRUCTION);
-      expect(/\bD1\b/u.test(dispatchedBeforeClaims)).toBe(false);
-      expect(dispatchedBeforeClaims).not.toContain(V1_T2_BUILDER_D1_CLAIM);
-      const dispatchedClaimsBody = extractMarkdownSection(dispatchedReviewerMsg, dispatchedClaimsHeading);
-      expect(dispatchedClaimsBody).not.toBeNull();
-      expect(dispatchedClaimsBody!.trim()).toBe(`${EXPECTED_CLAIMS_INSTRUCTION}\n\n${V1_T2_BUILDER_D1_CLAIM}`);
-      const dispatchedAfterClaims = dispatchedReviewerMsg.slice(
-        dispatchedHeadingIdx + dispatchedClaimsHeading.length + 1 + dispatchedClaimsBody!.length,
-      );
-      expect(dispatchedAfterClaims.trim()).toBe("");
-      expect(/\bD1\b/u.test(dispatchedAfterClaims)).toBe(false);
+      expect(dispatchedReviewerMsg).toBe(expectedV1T2ReviewerBrief);
       expect(fakeT3.projects.size).toBe(0);
     } finally {
       await client.close();
