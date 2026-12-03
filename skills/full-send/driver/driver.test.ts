@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { type DriverCheckpoint, getRunStatus, initializeRun, runDriver } from "./driver.ts";
 import { startFakeT3Server } from "./fake_t3.ts";
@@ -244,14 +244,50 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
     return { exitCode, stdout, stderr };
   }
 
-  function readRawJournalEvents(journalPath: string): string[] {
+  function readRawJournalRecords(journalPath: string): Array<{
+    readonly seq: number;
+    readonly type: string;
+    readonly stage: string;
+    readonly transitionId: string;
+  }> {
     return readFileSync(journalPath, "utf8")
       .split("\n")
       .filter((line) => line.trim().length > 0)
       .map((line) => {
-        const parsed = JSON.parse(line) as { type: string; stage: string };
-        return `${parsed.type}:${parsed.stage}`;
+        const parsed = JSON.parse(line) as { seq: number; type: string; stage: string; transitionId: string };
+        return {
+          seq: parsed.seq,
+          type: parsed.type,
+          stage: parsed.stage,
+          transitionId: parsed.transitionId,
+        };
       });
+  }
+
+  function expectedTransitionIdForEvent(runId: string, event: string, workerPid: number): string {
+    const [type, stage] = event.split(":");
+    if (type === "run_created") return `${runId}:init`;
+    if (type === "worker_started") return `${runId}:worker:${workerPid}`;
+    if (type === "run_completed") return `${runId}:complete`;
+    return `${runId}:${stage}:1`;
+  }
+
+  function expectedRawRecords(
+    runId: string,
+    events: ReadonlyArray<string>,
+    workerPids: ReadonlyArray<number>,
+  ): Array<{ readonly seq: number; readonly type: string; readonly stage: string; readonly transitionId: string }> {
+    let workerIdx = 0;
+    return events.map((ev, idx) => {
+      const [type, stage] = ev.split(":");
+      const pid = type === "worker_started" ? workerPids[workerIdx++]! : 0;
+      return {
+        seq: idx + 1,
+        type: type!,
+        stage: stage!,
+        transitionId: expectedTransitionIdForEvent(runId, ev, pid),
+      };
+    });
   }
 
   function readGhCreateCalls(ghDbPath: string): number {
@@ -303,7 +339,7 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
     readonly token: string;
     readonly fakeGh: string;
     readonly stopAt: DriverCheckpoint | "lost_launch_reply";
-    readonly beforeKillAssert?: () => void;
+    readonly beforeKillAssert?: (workerPid: number) => void;
   }): Promise<number> {
     const bunBin = Bun.which("bun")!;
     const child = Bun.spawn(
@@ -322,10 +358,11 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
       expect(existsSync(opts.lockPath)).toBe(true);
       const lockOwner = JSON.parse(readFileSync(opts.lockPath, "utf8")) as { pid: number };
       expect(lockOwner.pid).toBe(workerPid);
-      opts.beforeKillAssert?.();
+      opts.beforeKillAssert?.(workerPid);
 
       process.kill(workerPid, "SIGKILL");
       await child.exited;
+      expect(child.signalCode).toBe("SIGKILL");
       expect(isPidAlive(workerPid)).toBe(false);
       // Because the worker died via SIGKILL, its finally block did NOT run and run.lock remains stale on disk.
       expect(existsSync(opts.lockPath)).toBe(true);
@@ -347,13 +384,14 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
     const rawBytes = Buffer.from(rawText, "utf8");
     const independentDigest = expectedSha256(rawBytes);
 
+    const insideRepoStateDir = join(repoDir, ".fullsend-state");
     expect(() =>
       initializeRun({
         requestBytes: rawBytes,
         repoRoot: repoDir,
-        stateDir: join(repoDir, ".fullsend-state"),
+        stateDir: insideRepoStateDir,
       }),
-    ).toThrow("must live outside target repo");
+    ).toThrow(new Error(`State dir '${resolve(insideRepoStateDir)}' must live outside target repo '${resolve(repoDir)}'.`));
 
     const stateDir = join(tmpDir, "state-verbatim");
     const init = initializeRun({
@@ -501,6 +539,7 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
         };
       },
     });
+    const mangledDigest = expectedSha256(Buffer.from("MANGLED", "utf8"));
     await expect(
       manglingFiler.fileRequestIssue({
         runId: "fs-unit-2",
@@ -510,7 +549,9 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
         requestBytes: reqBytes,
         requestSha256: reqSha,
       }),
-    ).rejects.toThrow("Filed issue body mismatch");
+    ).rejects.toEqual(
+      new Error(`Filed issue body mismatch: expected sha256 ${reqSha}, observed ${mangledDigest}.`),
+    );
   });
 
   test("Grader commit-SHA-locked validation enforces SHA match and clean acceptance", () => {
@@ -536,10 +577,14 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
     };
     expect(() => assertCommitLockedGradeResult(req, valid)).not.toThrow();
     expect(() => assertCommitLockedGradeResult(req, { ...valid, headCommitSha: "9".repeat(40) })).toThrow(
-      "commit mismatch",
+      new Error(`Grade result commit mismatch: expected '${req.headCommitSha}', got '${"9".repeat(40)}'.`),
     );
-    expect(() => assertCommitLockedGradeResult(req, { ...valid, canaryLeaked: true })).toThrow("canaryLeaked");
-    expect(() => assertCommitLockedGradeResult(req, { ...valid, failedRuleIds: ["R1"] })).toThrow("failed rules");
+    expect(() => assertCommitLockedGradeResult(req, { ...valid, canaryLeaked: true })).toThrow(
+      new Error("Grade result cannot be accepted when canaryLeaked is true."),
+    );
+    expect(() => assertCommitLockedGradeResult(req, { ...valid, failedRuleIds: ["R1"] })).toThrow(
+      new Error("Grade result cannot be accepted with failed rules: R1."),
+    );
   });
 
   const CHECKPOINT_SPECS: ReadonlyArray<{
@@ -798,7 +843,7 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
 
       try {
         const init = initializeRun({ requestBytes, repoRoot: repoDir, stateDir });
-        await spawnAndSigkillAtCheckpoint({
+        const killedWorkerPid = await spawnAndSigkillAtCheckpoint({
           runId: init.runId,
           stateDir,
           journalPath: init.runPaths.journalPath,
@@ -807,8 +852,10 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
           token: fakeT3.token,
           fakeGh,
           stopAt: checkpoint,
-          beforeKillAssert: () => {
-            expect(readRawJournalEvents(init.runPaths.journalPath)).toEqual([...spec.expectedEvents]);
+          beforeKillAssert: (workerPid) => {
+            expect(readRawJournalRecords(init.runPaths.journalPath)).toEqual(
+              expectedRawRecords(init.runId, spec.expectedEvents, [workerPid]),
+            );
             expect(readGhCreateCalls(ghDbPath)).toBe(spec.expectedIssueCreates);
             expect(fakeT3.launchedThreads.length).toBe(spec.expectedLaunchedThreads);
             expect(fakeT3.calls.map((c) => c.toolName)).toEqual([...spec.expectedMcpTools]);
@@ -819,24 +866,47 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
           appendFileSync(init.runPaths.journalPath, '{"seq":999,"ts":"2026-12-03T12:00:00Z","type":"trun');
         }
 
-        // Pure deterministic replay matches expected next action and is identical across calls.
+        // Pure deterministic replay matches complete expected action, transitionIds, and is identical across calls.
         const replayA = replayJournal(init.runPaths.journalPath);
         const replayB = replayJournal(init.runPaths.journalPath);
         expect(replayA.nextAction).toEqual(replayB.nextAction);
         expect(replayA.state).toEqual(replayB.state);
         expect(replayA.truncatedTail).toBe(truncateTail);
-        expect(replayA.entries.map((e) => `${e.type}:${e.stage}`)).toEqual([...spec.expectedEvents]);
+        expect(
+          replayA.entries.map((e) => ({
+            seq: e.seq,
+            type: e.type,
+            stage: e.stage,
+            transitionId: e.transitionId,
+          })),
+        ).toEqual(expectedRawRecords(init.runId, spec.expectedEvents, [killedWorkerPid]));
+
         if (spec.expectedNextAction.kind === "finalize_run") {
           expect(replayA.nextAction).toEqual({
             kind: "finalize_run",
             transitionId: `${init.runId}:complete`,
           });
         } else {
-          expect(replayA.nextAction.kind).toBe("run_stage");
-          if (replayA.nextAction.kind === "run_stage") {
-            expect(replayA.nextAction.stage).toBe(spec.expectedNextAction.stage);
-            expect(replayA.nextAction.recovering).toBe(spec.expectedNextAction.recovering);
-          }
+          const launched = fakeT3.launchedThreads[0];
+          const expectedProgress =
+            checkpoint === "after_progress:ready" || checkpoint === "after_side_effect:ready"
+              ? {
+                  progress: {
+                    threadId: launched!.threadId,
+                    threadRunId: launched!.runId,
+                    clientRequestId: `fullsend:${init.runId}:ready`,
+                  },
+                }
+              : {};
+          expect(replayA.nextAction).toEqual({
+            kind: "run_stage",
+            stage: spec.expectedNextAction.stage,
+            transitionId: `${init.runId}:${spec.expectedNextAction.stage}:1`,
+            clientRequestId: `fullsend:${init.runId}:${spec.expectedNextAction.stage}`,
+            attempt: 1,
+            recovering: spec.expectedNextAction.recovering,
+            ...expectedProgress,
+          });
         }
 
         // Resume reclaims stale lock, repairs truncated tail, and completes without duplicate side effects.
@@ -860,8 +930,11 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
         expect(fakeT3.launchedThreads.length).toBe(1);
         const expectedWaitCalls = checkpoint === "after_side_effect:ready" ? 2 : 1;
         assertWaitTargetedLaunchedRun(fakeT3.calls, fakeT3.launchedThreads[0]!, expectedWaitCalls);
-        expect(readRawJournalEvents(init.runPaths.journalPath)).toEqual(
-          expectedPostRecoveryEvents(spec.expectedEvents),
+        expect(readRawJournalRecords(init.runPaths.journalPath)).toEqual(
+          expectedRawRecords(init.runId, expectedPostRecoveryEvents(spec.expectedEvents), [
+            killedWorkerPid,
+            process.pid,
+          ]),
         );
 
         // Resuming an already completed run is an idempotent no-op (journal stays byte-for-byte identical, zero new T3 calls).
@@ -904,7 +977,19 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
       const requestBytes = Buffer.from("Test clientRequestId deduplication on lost reply.\n", "utf8");
       const init = initializeRun({ requestBytes, repoRoot: repoDir, stateDir });
 
-      await spawnAndSigkillAtCheckpoint({
+      const lostLaunchPreKillEvents = [
+        "run_created:intake",
+        "worker_started:intake",
+        "transition_started:intake",
+        "transition_completed:intake",
+        "transition_started:issue",
+        "transition_completed:issue",
+        "transition_started:preflight",
+        "transition_completed:preflight",
+        "transition_started:ready",
+      ] as const;
+
+      const killedWorkerPid = await spawnAndSigkillAtCheckpoint({
         runId: init.runId,
         stateDir,
         journalPath: init.runPaths.journalPath,
@@ -913,18 +998,10 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
         token: fakeT3.token,
         fakeGh,
         stopAt: "lost_launch_reply",
-        beforeKillAssert: () => {
-          expect(readRawJournalEvents(init.runPaths.journalPath)).toEqual([
-            "run_created:intake",
-            "worker_started:intake",
-            "transition_started:intake",
-            "transition_completed:intake",
-            "transition_started:issue",
-            "transition_completed:issue",
-            "transition_started:preflight",
-            "transition_completed:preflight",
-            "transition_started:ready",
-          ]);
+        beforeKillAssert: (workerPid) => {
+          expect(readRawJournalRecords(init.runPaths.journalPath)).toEqual(
+            expectedRawRecords(init.runId, lostLaunchPreKillEvents, [workerPid]),
+          );
           expect(readGhCreateCalls(ghDbPath)).toBe(1);
           expect(fakeT3.launchedThreads.length).toBe(1);
           expect(fakeT3.calls.map((c) => c.toolName)).toEqual([
@@ -937,8 +1014,14 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
       // The thread was ALREADY created on fakeT3, even though transition_progress was never written!
       expect(fakeT3.launchedThreads.length).toBe(1);
       const replayMid = replayJournal(init.runPaths.journalPath);
-      expect(replayMid.state.inFlightTransition?.stage).toBe("ready");
-      expect(replayMid.state.inFlightTransition?.progress).toBeUndefined();
+      expect(replayMid.nextAction).toEqual({
+        kind: "run_stage",
+        stage: "ready",
+        transitionId: `${init.runId}:ready:1`,
+        clientRequestId: `fullsend:${init.runId}:ready`,
+        attempt: 1,
+        recovering: true,
+      });
 
       // Resume using real HTTP client to fakeT3: must reuse exact clientRequestId -> 0 duplicate threads!
       const finalState = await runDriver(init.runId, {
@@ -956,17 +1039,10 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
       ).toEqual([expectedKey, expectedKey]);
       expect(finalState.ready?.threadId).toBe(fakeT3.launchedThreads[0]!.threadId);
       assertWaitTargetedLaunchedRun(fakeT3.calls, fakeT3.launchedThreads[0]!, 1);
-      expect(readRawJournalEvents(init.runPaths.journalPath)).toEqual(
-        expectedPostRecoveryEvents([
-          "run_created:intake",
-          "worker_started:intake",
-          "transition_started:intake",
-          "transition_completed:intake",
-          "transition_started:issue",
-          "transition_completed:issue",
-          "transition_started:preflight",
-          "transition_completed:preflight",
-          "transition_started:ready",
+      expect(readRawJournalRecords(init.runPaths.journalPath)).toEqual(
+        expectedRawRecords(init.runId, expectedPostRecoveryEvents(lostLaunchPreKillEvents), [
+          killedWorkerPid,
+          process.pid,
         ]),
       );
       expect(readGhCreateCalls(ghDbPath)).toBe(1);
@@ -1027,7 +1103,7 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
         requestSha256: string;
       };
       expect(started.detached).toBe(true);
-      expect(started.runId).toStartWith("fs-");
+      expect(started.runId).toMatch(/^fs-\d{8}-\d{6}-[0-9a-f]{8}$/u);
       expect(started.requestSha256).toBe(independentDigest);
       spawnedPid = started.pid;
       runJournalPath = join(stateDir, "runs", started.runId, "journal.jsonl");
@@ -1089,26 +1165,31 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
       expect(statusAfter.bunPath).toBe(Bun.which("bun")!);
       expect(statusAfter.truncatedTail).toBe(false);
 
-      // Verify zero duplicate side effects: 1 issue created, 1 thread launched, exact journal & wait args!
+      // Verify zero duplicate side effects: 1 issue created, 1 thread launched, exact journal records & wait args!
       const ghDb = JSON.parse(readFileSync(ghDbPath, "utf8")) as { create_calls: number; issues: unknown[] };
       expect(ghDb.create_calls).toBe(1);
       expect(ghDb.issues.length).toBe(1);
       expect(fakeT3.launchedThreads.length).toBe(1);
       expect(fakeT3.calls.filter((c) => c.toolName === "t3_thread_launch").length).toBe(1);
       assertWaitTargetedLaunchedRun(fakeT3.calls, fakeT3.launchedThreads[0]!, 2);
-      expect(readRawJournalEvents(journalPath)).toEqual(
-        expectedPostRecoveryEvents([
-          "run_created:intake",
-          "worker_started:intake",
-          "transition_started:intake",
-          "transition_completed:intake",
-          "transition_started:issue",
-          "transition_completed:issue",
-          "transition_started:preflight",
-          "transition_completed:preflight",
-          "transition_started:ready",
-          "transition_progress:ready",
-        ]),
+      const resumedWorkerPid = replayJournal(journalPath).state.workerPid!;
+      expect(readRawJournalRecords(journalPath)).toEqual(
+        expectedRawRecords(
+          started.runId,
+          expectedPostRecoveryEvents([
+            "run_created:intake",
+            "worker_started:intake",
+            "transition_started:intake",
+            "transition_completed:intake",
+            "transition_started:issue",
+            "transition_completed:issue",
+            "transition_started:preflight",
+            "transition_completed:preflight",
+            "transition_started:ready",
+            "transition_progress:ready",
+          ]),
+          [journaledWorkerPid!, resumedWorkerPid],
+        ),
       );
     } finally {
       releaseWait();
