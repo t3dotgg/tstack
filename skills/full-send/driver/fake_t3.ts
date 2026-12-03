@@ -1,10 +1,36 @@
 import { decodeTokenClaims, type OrchestratorCapabilities, type TokenClaims } from "./t3.ts";
 
+export interface FakeActivityItem {
+  readonly position: number;
+  readonly itemId: string;
+  readonly runId: string;
+  readonly type: string;
+  readonly status: string;
+  readonly title: string | null;
+  readonly text: string;
+}
+
 export type FakeFault =
   | { readonly kind: "http_error"; readonly status: number; readonly message?: string; remaining?: number }
   | { readonly kind: "rpc_error"; readonly code?: number; readonly message: string; remaining?: number }
   | { readonly kind: "tool_error"; readonly message: string; remaining?: number }
   | { readonly kind: "wait_timeout"; remaining?: number }
+  | { readonly kind: "invalid_output"; readonly output: unknown; readonly status?: string; remaining?: number }
+  | { readonly kind: "drop_after_launch"; readonly status?: number; readonly message?: string; remaining?: number }
+  | { readonly kind: "empty_launch_reply"; remaining?: number }
+  | { readonly kind: "drop_after_create"; readonly status?: number; readonly message?: string; remaining?: number }
+  | { readonly kind: "drop_after_delete"; readonly status?: number; readonly message?: string; remaining?: number }
+  | {
+      readonly kind: "activity_submissions";
+      readonly submissions: ReadonlyArray<{
+        readonly status: "completed" | "failed";
+        readonly output: unknown;
+        readonly toolOutput?: unknown;
+        readonly runId?: string;
+      }>;
+      readonly extraPaddingItems?: number;
+      remaining?: number;
+    }
   | { readonly kind: "delay"; readonly ms: number; remaining?: number }
   | {
       readonly kind: "on_call";
@@ -24,8 +50,10 @@ export interface FakeThreadRecord {
   readonly title: string;
   readonly projectId?: string;
   readonly modelSelection?: Record<string, unknown>;
+  readonly outputSchema?: Record<string, unknown>;
   readonly clientRequestId?: string;
   readonly messages: string[];
+  readonly activityItems: FakeActivityItem[];
   pendingRequestCount: number;
   status: string;
   output: unknown;
@@ -37,14 +65,20 @@ export interface FakeProjectRecord {
   readonly workspaceRoot?: string;
 }
 
+export type FakeOutputHandler = (args: Record<string, unknown>) => unknown;
+
 export interface FakeT3Options {
   readonly token?: string;
   readonly tokenExpiresInMs?: number;
   readonly capabilities?: OrchestratorCapabilities;
   readonly defaultOutput?: unknown;
+  readonly outputHandler?: FakeOutputHandler;
+  readonly requireRegisteredProject?: boolean;
   readonly waitDelayMs?: number;
   readonly initialProjects?: ReadonlyArray<FakeProjectRecord>;
   readonly projectListPageSize?: number;
+  readonly activityPageSize?: number;
+  readonly activityMaxCharsPerItem?: number;
 }
 
 export const DEFAULT_FAKE_CAPABILITIES: OrchestratorCapabilities = {
@@ -110,8 +144,11 @@ export interface FakeT3Server {
   readonly calls: ReadonlyArray<FakeToolCallRecord>;
   readonly launchedThreads: ReadonlyArray<FakeThreadRecord>;
   readonly projects: ReadonlyMap<string, FakeProjectRecord>;
+  readonly createdProjects: ReadonlyArray<FakeProjectRecord>;
+  readonly deletedProjectIds: ReadonlyArray<string>;
   setCapabilities(caps: OrchestratorCapabilities): void;
   setDefaultOutput(output: unknown): void;
+  setOutputHandler(handler?: FakeOutputHandler): void;
   registerProject(project: FakeProjectRecord): void;
   injectFault(toolName: string, fault: FakeFault): void;
   clearFaults(): void;
@@ -125,8 +162,12 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
 
   let capabilities: OrchestratorCapabilities = structuredClone(opts.capabilities ?? DEFAULT_FAKE_CAPABILITIES);
   let defaultOutput: unknown = opts.defaultOutput ?? { status: "ready" };
+  let outputHandler: FakeOutputHandler | undefined = opts.outputHandler;
+  const requireRegisteredProject = opts.requireRegisteredProject ?? false;
   const waitDelayMs = opts.waitDelayMs ?? 0;
   const projectListPageSize = opts.projectListPageSize ?? 50;
+  const activityPageSize = opts.activityPageSize ?? 100;
+  const activityMaxCharsPerItem = opts.activityMaxCharsPerItem ?? 20_000;
 
   const activeSessions = new Set<string>();
   const calls: FakeToolCallRecord[] = [];
@@ -135,6 +176,9 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
   const sendsByClientRequestId = new Map<string, { threadId: string; runId: string }>();
   const launchedThreads: FakeThreadRecord[] = [];
   const projects = new Map<string, FakeProjectRecord>();
+  const createdProjects: FakeProjectRecord[] = [];
+  const deletedProjectIds: string[] = [];
+  const deletedProjectIdSet = new Set<string>();
   for (const proj of opts.initialProjects ?? []) {
     projects.set(proj.id, proj);
   }
@@ -249,6 +293,12 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
           if (!projectId) {
             return toolErr("t3_thread_launch requires projectId for external MCP clients.");
           }
+          if (deletedProjectIdSet.has(projectId)) {
+            return toolErr(`Project '${projectId}' was deleted.`);
+          }
+          if (requireRegisteredProject && !projects.has(projectId)) {
+            return toolErr(`Unknown project '${projectId}'.`);
+          }
           const clientRequestId =
             typeof args.clientRequestId === "string" && args.clientRequestId.trim()
               ? args.clientRequestId.trim()
@@ -256,6 +306,11 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
           if (clientRequestId) {
             const existing = threadsByClientRequestId.get(clientRequestId);
             if (existing) {
+              if (existing.projectId !== projectId) {
+                return toolErr(
+                  `clientRequestId '${clientRequestId}' is already bound to project '${existing.projectId ?? ""}', cannot replay with project '${projectId}'.`,
+                );
+              }
               return ok({
                 threadId: existing.threadId,
                 runId: existing.runId,
@@ -268,6 +323,94 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
           const threadId = `fake-thread-${++threadSeq}`;
           const runId = `fake-run-${++runSeq}`;
           const title = typeof args.title === "string" ? args.title : threadId;
+          let computedOutput = outputHandler ? structuredClone(outputHandler(args)) : structuredClone(defaultOutput);
+          const activityItems: FakeActivityItem[] = [
+            {
+              position: 0,
+              itemId: `${threadId}:msg:0`,
+              runId,
+              type: "user_message",
+              status: "completed",
+              title: null,
+              text: typeof args.message === "string" ? args.message : "",
+            },
+          ];
+          if (fault?.kind === "activity_submissions") {
+            const padding = fault.extraPaddingItems ?? 0;
+            for (let i = 0; i < fault.submissions.length; i++) {
+              const sub = fault.submissions[i]!;
+              if (i === 1 && padding > 0) {
+                for (let p = 0; p < padding; p++) {
+                  const pos = activityItems.length;
+                  activityItems.push({
+                    position: pos,
+                    itemId: `${threadId}:pad:${pos}`,
+                    runId,
+                    type: "assistant_message",
+                    status: "completed",
+                    title: null,
+                    text: `padding ${p}`,
+                  });
+                }
+              }
+              const pos = activityItems.length;
+              const subRunId = sub.runId ?? runId;
+              const toolOutput: unknown =
+                sub.toolOutput !== undefined
+                  ? typeof sub.toolOutput === "function"
+                    ? (sub.toolOutput as (rid: string) => unknown)(subRunId)
+                    : sub.toolOutput
+                  : sub.status === "completed"
+                    ? { runId: subRunId }
+                    : { isError: true, error: "submission rejected" };
+              activityItems.push({
+                position: pos,
+                itemId: `${threadId}:submit:${pos}`,
+                runId: subRunId,
+                type: "dynamic_tool",
+                status: sub.status,
+                title: null,
+                text: JSON.stringify({
+                  toolName: "t3-code.t3_submit_output",
+                  input: { json: JSON.stringify(sub.output) },
+                  output: toolOutput,
+                }),
+              });
+              const hasTopLevelError =
+                typeof toolOutput === "object" &&
+                toolOutput !== null &&
+                !Array.isArray(toolOutput) &&
+                (toolOutput as Record<string, unknown>).isError === true;
+              const hasArrayError =
+                Array.isArray(toolOutput) &&
+                toolOutput.some(
+                  (b) =>
+                    typeof b === "object" &&
+                    b !== null &&
+                    ((b as Record<string, unknown>).isError === true ||
+                      (typeof (b as Record<string, unknown>).text === "string" &&
+                        /"isError"\s*:\s*true/u.test((b as Record<string, unknown>).text as string))),
+                );
+              if (sub.status === "completed" && !hasTopLevelError && !hasArrayError) {
+                computedOutput = structuredClone(sub.output);
+              }
+            }
+          } else {
+            activityItems.push({
+              position: 1,
+              itemId: `${threadId}:submit:1`,
+              runId,
+              type: "dynamic_tool",
+              status: "completed",
+              title: null,
+              text: JSON.stringify({
+                toolName: "t3-code.t3_submit_output",
+                input: { json: JSON.stringify(computedOutput) },
+                output: { runId },
+              }),
+            });
+          }
+
           const rec: FakeThreadRecord = {
             threadId,
             runId,
@@ -277,15 +420,28 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
               typeof args.modelSelection === "object" && args.modelSelection !== null
                 ? structuredClone(args.modelSelection as Record<string, unknown>)
                 : undefined,
+            outputSchema:
+              typeof args.outputSchema === "object" && args.outputSchema !== null
+                ? structuredClone(args.outputSchema as Record<string, unknown>)
+                : undefined,
             clientRequestId,
             messages: typeof args.message === "string" ? [args.message] : [],
+            activityItems,
             pendingRequestCount: 0,
             status: "completed",
-            output: structuredClone(defaultOutput),
+            output: computedOutput,
           };
           threads.set(threadId, rec);
           launchedThreads.push(rec);
           if (clientRequestId) threadsByClientRequestId.set(clientRequestId, rec);
+          if (fault?.kind === "drop_after_launch") {
+            return new Response(fault.message ?? "dropped reply after launch accepted", {
+              status: fault.status ?? 502,
+            });
+          }
+          if (fault?.kind === "empty_launch_reply") {
+            return ok({});
+          }
           return ok({
             threadId,
             runId,
@@ -330,6 +486,15 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
               output: null,
             });
           }
+          if (fault?.kind === "invalid_output") {
+            return ok({
+              threadId: thread.threadId,
+              runId: thread.runId,
+              status: fault.status ?? thread.status,
+              timedOut: false,
+              output: structuredClone(fault.output),
+            });
+          }
           if (waitDelayMs > 0) await Bun.sleep(waitDelayMs);
           return ok({
             threadId: thread.threadId,
@@ -357,11 +522,72 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
           const threadId = String(args.threadId ?? "");
           const thread = threads.get(threadId);
           if (!thread) return toolErr(`Unknown thread '${threadId}'.`);
-          return ok({
+          const view = typeof args.view === "string" ? args.view : "messages";
+          const threadMeta = {
             threadId: thread.threadId,
             title: thread.title,
             status: thread.status,
             pendingRequestCount: thread.pendingRequestCount,
+            latestRunId: thread.runId,
+          };
+          if (view === "activity") {
+            const maxChars =
+              typeof args.maxCharsPerItem === "number" && Number.isInteger(args.maxCharsPerItem) && args.maxCharsPerItem > 0
+                ? Math.min(args.maxCharsPerItem, activityMaxCharsPerItem)
+                : activityMaxCharsPerItem;
+            if (typeof args.itemId === "string" && args.itemId) {
+              const target = thread.activityItems.find((item) => item.itemId === args.itemId);
+              if (!target) return toolErr(`Unknown activity item '${args.itemId}'.`);
+              const offset =
+                typeof args.textOffset === "number" && Number.isInteger(args.textOffset) && args.textOffset >= 0
+                  ? args.textOffset
+                  : 0;
+              const slice = target.text.slice(offset, offset + maxChars);
+              const nextTextOffset = offset + slice.length < target.text.length ? offset + slice.length : null;
+              return ok({
+                ...threadMeta,
+                thread: threadMeta,
+                item: {
+                  ...target,
+                  text: slice,
+                  textTruncated: nextTextOffset !== null,
+                  nextTextOffset,
+                },
+                text: slice,
+                textTruncated: nextTextOffset !== null,
+                nextTextOffset,
+              });
+            }
+            const afterPosition =
+              typeof args.afterPosition === "number" && Number.isInteger(args.afterPosition) ? args.afterPosition : -1;
+            const limit =
+              typeof args.limit === "number" && Number.isInteger(args.limit) && args.limit > 0
+                ? Math.min(args.limit, activityPageSize)
+                : activityPageSize;
+            const matching = thread.activityItems.filter((item) => item.position > afterPosition);
+            const page = matching.slice(0, limit).map((item) => {
+              const slice = item.text.slice(0, maxChars);
+              const truncated = slice.length < item.text.length;
+              return {
+                ...item,
+                text: slice,
+                textTruncated: truncated,
+                nextTextOffset: truncated ? slice.length : null,
+              };
+            });
+            const hasMore = matching.length > page.length;
+            const nextPosition = page.length > 0 ? page.at(-1)!.position : afterPosition;
+            return ok({
+              ...threadMeta,
+              thread: threadMeta,
+              items: page,
+              nextPosition,
+              hasMore,
+            });
+          }
+          return ok({
+            ...threadMeta,
+            thread: threadMeta,
             items: thread.messages.map((text, idx) => ({
               itemId: `msg-${idx + 1}`,
               type: "message",
@@ -378,12 +604,25 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
             workspaceRoot: typeof args.workspaceRoot === "string" ? args.workspaceRoot : undefined,
           };
           projects.set(id, rec);
+          createdProjects.push(rec);
+          if (fault?.kind === "drop_after_create") {
+            return new Response(fault.message ?? "dropped reply after project create", {
+              status: fault.status ?? 502,
+            });
+          }
           return ok({ id: rec.id, title: rec.title, workspaceRoot: rec.workspaceRoot });
         }
 
         case "t3_project_delete": {
           const projectId = String(args.projectId ?? "");
           if (!projects.delete(projectId)) return toolErr(`Unknown project '${projectId}'.`);
+          deletedProjectIds.push(projectId);
+          deletedProjectIdSet.add(projectId);
+          if (fault?.kind === "drop_after_delete") {
+            return new Response(fault.message ?? "dropped reply after project delete", {
+              status: fault.status ?? 502,
+            });
+          }
           return ok({ deleted: true, projectId });
         }
 
@@ -406,11 +645,16 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
     calls,
     launchedThreads,
     projects,
+    createdProjects,
+    deletedProjectIds,
     setCapabilities(caps) {
       capabilities = structuredClone(caps);
     },
     setDefaultOutput(output) {
       defaultOutput = structuredClone(output);
+    },
+    setOutputHandler(handler) {
+      outputHandler = handler;
     },
     registerProject(project) {
       projects.set(project.id, project);
