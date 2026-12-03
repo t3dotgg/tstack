@@ -472,8 +472,12 @@ export function validateModelSelection(
   return { ok: true };
 }
 
+export interface McpToolCaller {
+  callTool(name: string, args?: Record<string, unknown>): Promise<Record<string, unknown>>;
+}
+
 export async function launchGuardedThread(
-  client: Pick<McpClient, "callTool">,
+  client: McpToolCaller,
   capabilities: OrchestratorCapabilities,
   params: Record<string, unknown> & { readonly modelSelection: ModelSelection },
 ): Promise<Record<string, unknown>> {
@@ -481,7 +485,7 @@ export async function launchGuardedThread(
   if (!verdict.ok) {
     throw new Error(`Model lock rejected launch: ${verdict.reason}`);
   }
-  return client.callTool<Record<string, unknown>>("t3_thread_launch", params);
+  return client.callTool("t3_thread_launch", params);
 }
 
 export interface SimpleJsonSchema {
