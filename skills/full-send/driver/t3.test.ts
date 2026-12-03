@@ -15,7 +15,7 @@ import {
   validateJsonSchema,
   validateModelSelection,
 } from "./t3.ts";
-import { isExactCommandApproval } from "./proof.ts";
+import { findMatchingCommandApproval, isExactCommandApproval } from "./proof.ts";
 
 function makeFakeToken(sid: string, expMs: number): string {
   const payload = Buffer.from(JSON.stringify({ sid, exp: expMs, iat: Date.now() })).toString("base64url");
@@ -73,6 +73,9 @@ describe("full-send driver T3 client (offline)", () => {
           const pending = issuedCodes.get(code);
           if (!pending) return Response.json({ error: "invalid_grant" }, { status: 400 });
           issuedCodes.delete(code);
+          if (form.get("client_id") !== pending.clientId || form.get("redirect_uri") !== pending.redirectUri) {
+            return Response.json({ error: "invalid_grant" }, { status: 400 });
+          }
           const expectedChallenge = createHash("sha256").update(verifier).digest("base64url");
           if (expectedChallenge !== pending.challenge) {
             return Response.json({ error: "invalid_grant" }, { status: 400 });
@@ -164,7 +167,9 @@ describe("full-send driver T3 client (offline)", () => {
 
   test("resolveBun honors $BUN override and PATH without hardcoding /usr/local/bin/bun", () => {
     expect(resolveBun({ BUN: "/custom/path/to/bun" })).toBe("/custom/path/to/bun");
-    expect(resolveBun({})).toBeTruthy();
+    const expectedBun = Bun.which("bun");
+    expect(expectedBun).not.toBeNull();
+    expect(resolveBun({})).toBe(expectedBun!);
   });
 
   test("decodeTokenClaims parses sid and expMs and rejects malformed tokens", () => {
@@ -236,10 +241,10 @@ describe("full-send driver T3 client (offline)", () => {
     expect(validateModelSelection({ provider: "disabled-grok", model: "grok-build" }, caps).ok).toBe(false);
     expect(validateModelSelection({ provider: "codex", model: "unknown-model" }, caps).ok).toBe(false);
 
-    let mcpCalls = 0;
+    const calls: Array<{ name: string; args?: Record<string, unknown> }> = [];
     const countingClient = {
-      callTool: async () => {
-        mcpCalls++;
+      callTool: async (name: string, args?: Record<string, unknown>) => {
+        calls.push({ name, args });
         return { threadId: "t-1" };
       },
     };
@@ -249,14 +254,15 @@ describe("full-send driver T3 client (offline)", () => {
         modelSelection: { provider: "grok", model: "grok-4.6" },
       }),
     ).rejects.toThrow("Banned model 'grok-4.6'");
-    expect(mcpCalls).toBe(0);
+    expect(calls).toEqual([]);
 
-    const allowed = await launchGuardedThread(countingClient, caps, {
+    const allowedPayload = {
       title: "allowed",
       modelSelection: { provider: "grok", model: "grok-4.7" },
-    });
+    };
+    const allowed = await launchGuardedThread(countingClient, caps, allowedPayload);
     expect(allowed.threadId).toBe("t-1");
-    expect(mcpCalls).toBe(1);
+    expect(calls).toEqual([{ name: "t3_thread_launch", args: allowedPayload }]);
   });
 
   test("validateJsonSchema enforces required keys, types, enums, and additionalProperties=false", () => {
@@ -320,5 +326,61 @@ describe("full-send driver T3 client (offline)", () => {
         ["/tmp"],
       ),
     ).toBe(false);
+  });
+
+  test("findMatchingCommandApproval requires shared native call id when falling back from a reason prompt", () => {
+    const runId = "run:1";
+    const matchingReqId = encodeURIComponent("runtime-request:provider:codex:native-request:call_abc123:uuid-1");
+    const otherReqId = encodeURIComponent("runtime-request:provider:codex:native-request:call_fileedit999:uuid-2");
+
+    // Matching native call id succeeds when approval text holds a justification reason.
+    expect(
+      findMatchingCommandApproval(
+        [
+          {
+            itemId: "turn-item:provider:codex:native-item:call_abc123",
+            runId,
+            type: "command_execution",
+            status: "running",
+            text: "$ /bin/zsh -lc 'touch stall-check.txt'",
+          },
+          {
+            itemId: `turn-item:runtime-request:${matchingReqId}`,
+            runId,
+            type: "approval_request",
+            status: "waiting",
+            text: "Allow touch stall-check.txt?",
+          },
+        ],
+        runId,
+        "touch stall-check.txt",
+        ["/tmp"],
+      ),
+    ).toBe("$ /bin/zsh -lc 'touch stall-check.txt' (id=call_abc123)");
+
+    // Unrelated file-edit approval alongside a running touch command in the same run must NOT match.
+    expect(
+      findMatchingCommandApproval(
+        [
+          {
+            itemId: "turn-item:provider:codex:native-item:call_abc123",
+            runId,
+            type: "command_execution",
+            status: "running",
+            text: "$ /bin/zsh -lc 'touch stall-check.txt'",
+          },
+          {
+            itemId: `turn-item:runtime-request:${otherReqId}`,
+            runId,
+            type: "approval_request",
+            status: "waiting",
+            text: "Allow editing README.md?",
+          },
+        ],
+        runId,
+        "touch stall-check.txt",
+        ["/tmp"],
+      ),
+    ).toBeNull();
   });
 });

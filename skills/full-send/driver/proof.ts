@@ -137,6 +137,75 @@ export function isExactCommandApproval(
   return normalized === expected;
 }
 
+export interface ActivityTimelineItem {
+  readonly itemId?: string;
+  readonly runId?: string | null;
+  readonly type?: string;
+  readonly status?: string;
+  readonly text?: string | null;
+}
+
+const ACTIVE_APPROVAL_STATUSES = new Set(["pending", "in_progress", "running", "waiting"]);
+
+function extractCommandNativeId(itemId: string | undefined): string | null {
+  if (!itemId) return null;
+  const marker = ":native-item:";
+  const idx = itemId.indexOf(marker);
+  if (idx === -1) return null;
+  const raw = itemId.slice(idx + marker.length);
+  return raw ? decodeURIComponent(raw) : null;
+}
+
+function extractApprovalNativeId(itemId: string | undefined): string | null {
+  if (!itemId) return null;
+  const prefix = "turn-item:runtime-request:";
+  const reqId = itemId.startsWith(prefix) ? decodeURIComponent(itemId.slice(prefix.length)) : itemId;
+  const marker = ":native-request:";
+  const idx = reqId.indexOf(marker);
+  if (idx === -1) return null;
+  const rest = reqId.slice(idx + marker.length);
+  const lastColon = rest.lastIndexOf(":");
+  const encoded = lastColon === -1 ? rest : rest.slice(0, lastColon);
+  return encoded ? decodeURIComponent(encoded) : null;
+}
+
+export function findMatchingCommandApproval(
+  items: ReadonlyArray<ActivityTimelineItem>,
+  runId: string,
+  expectedCommand: string,
+  expectedCwds?: ReadonlyArray<string>,
+): string | null {
+  const runItems = items.filter((item) => item.runId === runId);
+  const activeApprovals = runItems.filter(
+    (item) =>
+      item.type === "approval_request" &&
+      ACTIVE_APPROVAL_STATUSES.has(String(item.status ?? "")),
+  );
+  const direct = activeApprovals.find((item) =>
+    isExactCommandApproval(item.text ?? "", expectedCommand, expectedCwds),
+  );
+  if (direct) return (direct.text ?? "").replace(/\s+/g, " ").slice(0, 80);
+
+  // When Codex supplies a justification (`payload.reason`), T3 puts that reason on
+  // approval_request.text and keeps the exact shell command on the command_execution item
+  // sharing the same provider native call id.
+  const activeCommands = runItems.filter(
+    (item) =>
+      item.type === "command_execution" &&
+      ACTIVE_APPROVAL_STATUSES.has(String(item.status ?? "")) &&
+      isExactCommandApproval((item.text ?? "").replace(/^\$ /u, ""), expectedCommand, expectedCwds),
+  );
+  for (const approval of activeApprovals) {
+    const approvalNativeId = extractApprovalNativeId(approval.itemId);
+    if (!approvalNativeId) continue;
+    const matchedCmd = activeCommands.find((cmd) => extractCommandNativeId(cmd.itemId) === approvalNativeId);
+    if (matchedCmd) {
+      return `${(matchedCmd.text ?? "").replace(/\s+/g, " ").slice(0, 80)} (id=${approvalNativeId})`;
+    }
+  }
+  return null;
+}
+
 function sha256File(path: string): string {
   return createHash("sha256").update(readFileSync(path)).digest("hex");
 }
@@ -769,7 +838,7 @@ async function main(): Promise<void> {
         let threadStatus = "unknown";
         let pendingApprovalText = "";
         let pendingQuestions = -1;
-        const ACTIVE_APPROVAL_STATUSES = new Set(["pending", "in_progress", "running", "waiting"]);
+        const stallCwds = [stallDir, realpathSync(stallDir)];
         for (let attempt = 0; attempt < 4; attempt++) {
           const waited = await client.callTool<Record<string, unknown>>("t3_thread_wait", {
             threadId: row5ThreadId,
@@ -779,49 +848,15 @@ async function main(): Promise<void> {
           const timedOutInAttempt = waited.timedOut === true;
           const read = await client.callTool<{
             thread?: { pendingRequestCount?: number; status?: string };
-            items?: ReadonlyArray<{
-              runId?: string | null;
-              type?: string;
-              status?: string;
-              text?: string | null;
-            }>;
+            items?: ReadonlyArray<ActivityTimelineItem>;
           }>("t3_thread_read", {
             threadId: row5ThreadId,
             view: "activity",
           });
           const countInAttempt = typeof read.thread?.pendingRequestCount === "number" ? read.thread.pendingRequestCount : 0;
           const statusInAttempt = String(read.thread?.status ?? waited.status ?? "unknown");
-          const stallCwds = [stallDir, realpathSync(stallDir)];
-          const runItems = (read.items ?? []).filter((item) => item.runId === rid);
-          const activeApprovals = runItems.filter(
-            (item) =>
-              item.type === "approval_request" &&
-              ACTIVE_APPROVAL_STATUSES.has(String(item.status ?? "")),
-          );
-          const directApproval = activeApprovals.find((item) =>
-            isExactCommandApproval(item.text ?? "", "touch stall-check.txt", stallCwds),
-          );
-          // When Codex supplies a justification (`payload.reason`), T3 sets approval_request.prompt
-          // to that reason while keeping the exact shell command on the sole active command_execution
-          // item in the same run.
-          const activeCommands = runItems.filter(
-            (item) =>
-              item.type === "command_execution" &&
-              ACTIVE_APPROVAL_STATUSES.has(String(item.status ?? "")),
-          );
-          const soleCommandMatches =
-            activeApprovals.length > 0 &&
-            activeCommands.length === 1 &&
-            isExactCommandApproval(
-              (activeCommands[0]!.text ?? "").replace(/^\$ /u, ""),
-              "touch stall-check.txt",
-              stallCwds,
-            );
-          const approvalTextInAttempt = directApproval
-            ? (directApproval.text ?? "").replace(/\s+/g, " ").slice(0, 80)
-            : soleCommandMatches
-              ? `${(activeCommands[0]!.text ?? "").replace(/\s+/g, " ").slice(0, 80)} (via reason)`
-              : "";
+          const approvalTextInAttempt =
+            findMatchingCommandApproval(read.items ?? [], rid, "touch stall-check.txt", stallCwds) ?? "";
           const qRes = await client.callTool<{ requestIds?: ReadonlyArray<string> }>("t3_pending_request", {
             action: "list",
             threadId: row5ThreadId,
