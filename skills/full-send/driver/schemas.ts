@@ -52,6 +52,19 @@ export interface ArbiterOutput {
   readonly reason: string;
 }
 
+export const BUILDER_REPLY_ACTIONS = ["fix", "dispute", "decline"] as const;
+export type BuilderReplyAction = (typeof BUILDER_REPLY_ACTIONS)[number];
+
+export interface BuilderFindingResponse {
+  readonly finding_id: string;
+  readonly action: BuilderReplyAction;
+  readonly reason: string;
+}
+
+export interface BuilderReplyOutput {
+  readonly responses: ReadonlyArray<BuilderFindingResponse>;
+}
+
 export interface CheckerOutputByRole {
   readonly key_writer_a: KeyWriterOutput;
   readonly key_writer_b: KeyWriterOutput;
@@ -68,6 +81,16 @@ export class CheckerOutputValidationError extends Error {
     super(`Invalid ${role} output: ${errors.join("; ")}`);
     this.name = "CheckerOutputValidationError";
     this.role = role;
+    this.errors = [...errors];
+  }
+}
+
+export class BuilderReplyValidationError extends Error {
+  readonly errors: ReadonlyArray<string>;
+
+  constructor(errors: ReadonlyArray<string>) {
+    super(`Invalid builder reply: ${errors.join("; ")}`);
+    this.name = "BuilderReplyValidationError";
     this.errors = [...errors];
   }
 }
@@ -151,6 +174,31 @@ const ARBITER_SCHEMA: Readonly<Record<string, unknown>> = {
     reason: { type: "string" },
   },
 };
+
+export const BUILDER_REPLY_OUTPUT_SCHEMA: Readonly<Record<string, unknown>> = {
+  type: "object",
+  additionalProperties: false,
+  required: ["responses"],
+  properties: {
+    responses: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["finding_id", "action", "reason"],
+        properties: {
+          finding_id: { type: "string" },
+          action: { type: "string", enum: ["fix", "dispute", "decline"] },
+          reason: { type: "string" },
+        },
+      },
+    },
+  },
+};
+
+export function getBuilderReplyOutputSchema(): Record<string, unknown> {
+  return structuredClone(BUILDER_REPLY_OUTPUT_SCHEMA) as Record<string, unknown>;
+}
 
 const SCHEMAS_BY_ROLE: Readonly<Record<CheckerRole, Readonly<Record<string, unknown>>>> = {
   key_writer_a: KEY_WRITER_SCHEMA,
@@ -461,4 +509,99 @@ export function validateCheckerOutput<R extends CheckerRole>(role: R, output: un
     case "arbiter":
       return validateArbiterOutput(output) as CheckerOutputByRole[R];
   }
+}
+
+export function validateBuilderReply(
+  reply: unknown,
+  reviewFindings: ReadonlyArray<ReviewerFinding>,
+): BuilderReplyOutput {
+  if (!Array.isArray(reviewFindings)) {
+    throw new BuilderReplyValidationError(["reviewFindings must be an array"]);
+  }
+  const findingById = new Map<string, ReviewerFinding>();
+  for (let i = 0; i < reviewFindings.length; i++) {
+    const f = reviewFindings[i];
+    if (!f || typeof f.id !== "string" || f.id.trim().length === 0) {
+      throw new BuilderReplyValidationError([`reviewFindings[${i}] has invalid id`]);
+    }
+    if (f.severity !== "blocker" && f.severity !== "should" && f.severity !== "nit") {
+      throw new BuilderReplyValidationError([`reviewFindings[${i}] ('${f.id}') has invalid severity '${String(f.severity)}'`]);
+    }
+    if (findingById.has(f.id)) {
+      throw new BuilderReplyValidationError([`reviewFindings contains duplicate finding id '${f.id}'`]);
+    }
+    findingById.set(f.id, f);
+  }
+
+  const errors: string[] = [];
+  const obj = asPlainObject(reply, "reply", ["responses"], errors);
+  if (!obj) throw new BuilderReplyValidationError(errors);
+
+  const responses: BuilderFindingResponse[] = [];
+  const seenIds = new Set<string>();
+
+  if (!Array.isArray(obj.responses)) {
+    errors.push("responses must be an array");
+  } else {
+    for (let i = 0; i < obj.responses.length; i++) {
+      const item = asPlainObject(
+        obj.responses[i],
+        `responses[${i}]`,
+        ["finding_id", "action", "reason"],
+        errors,
+      );
+      if (!item) continue;
+
+      const findingId = requireNonEmptyString(item.finding_id, `responses[${i}].finding_id`, errors);
+      const action = item.action;
+      if (action !== "fix" && action !== "dispute" && action !== "decline") {
+        errors.push(`responses[${i}].action must be 'fix', 'dispute', or 'decline'`);
+      }
+
+      const reason = typeof item.reason === "string" ? item.reason : null;
+      if (reason === null) {
+        errors.push(`responses[${i}].reason must be a string`);
+      }
+
+      const finding = findingId ? findingById.get(findingId) : undefined;
+      if (findingId) {
+        if (!finding) {
+          errors.push(`responses[${i}].finding_id '${findingId}' is not in review findings`);
+        } else if (seenIds.has(findingId)) {
+          errors.push(`duplicate response for finding_id '${findingId}'`);
+        } else {
+          seenIds.add(findingId);
+        }
+      }
+
+      if (finding && finding.severity === "blocker") {
+        if (action === "decline") {
+          errors.push(
+            `blocker finding '${findingId}' cannot be declined; action must be 'fix' or 'dispute'`,
+          );
+        }
+      }
+
+      if ((action === "dispute" || action === "decline") && (reason === null || reason.trim().length === 0)) {
+        errors.push(`responses[${i}].reason must be a non-empty string when action is '${action}'`);
+      }
+
+      if (findingId && (action === "fix" || action === "dispute" || action === "decline") && reason !== null) {
+        responses.push({
+          finding_id: findingId,
+          action,
+          reason,
+        });
+      }
+    }
+  }
+
+  for (const finding of reviewFindings) {
+    if (!seenIds.has(finding.id)) {
+      errors.push(`missing response for finding_id '${finding.id}'`);
+    }
+  }
+
+  if (errors.length > 0) throw new BuilderReplyValidationError(errors);
+  return { responses };
 }

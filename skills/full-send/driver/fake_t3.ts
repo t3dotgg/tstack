@@ -17,6 +17,7 @@ export type FakeFault =
   | { readonly kind: "wait_timeout"; remaining?: number }
   | { readonly kind: "invalid_output"; readonly output: unknown; readonly status?: string; remaining?: number }
   | { readonly kind: "drop_after_launch"; readonly status?: number; readonly message?: string; remaining?: number }
+  | { readonly kind: "drop_after_send"; readonly status?: number; readonly message?: string; remaining?: number }
   | { readonly kind: "empty_launch_reply"; remaining?: number }
   | { readonly kind: "drop_after_create"; readonly status?: number; readonly message?: string; remaining?: number }
   | { readonly kind: "drop_after_delete"; readonly status?: number; readonly message?: string; remaining?: number }
@@ -466,7 +467,29 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
           if (typeof args.message === "string") thread.messages.push(args.message);
           const runId = `fake-run-${++runSeq}`;
           thread.runId = runId;
+          if (outputHandler) {
+            thread.output = structuredClone(outputHandler(args));
+          }
+          const pos = thread.activityItems.length;
+          thread.activityItems.push({
+            position: pos,
+            itemId: `${threadId}:submit:${pos}`,
+            runId,
+            type: "dynamic_tool",
+            status: "completed",
+            title: null,
+            text: JSON.stringify({
+              toolName: "t3-code.t3_submit_output",
+              input: { json: JSON.stringify(thread.output) },
+              output: { runId },
+            }),
+          });
           if (clientRequestId) sendsByClientRequestId.set(clientRequestId, { threadId, runId });
+          if (fault?.kind === "drop_after_send") {
+            return new Response(fault.message ?? "dropped reply after send accepted", {
+              status: fault.status ?? 502,
+            });
+          }
           return ok({ threadId, runId, deduplicated: false });
         }
 

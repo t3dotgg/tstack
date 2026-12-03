@@ -23,6 +23,8 @@ export type RoleName = (typeof REQUIRED_ROLES)[number];
 export const MODEL_FAMILIES = ["anthropic", "openai", "google", "xai"] as const;
 export type ModelFamily = (typeof MODEL_FAMILIES)[number];
 
+export const DEFAULT_REVIEWER_MAX_ROUNDS = 3;
+
 export interface RoleLockConfig extends ModelSelection {
   readonly family: ModelFamily;
   readonly timeoutMs: number;
@@ -114,7 +116,9 @@ function validateRoleConfig(
   if (typeof timeoutMs !== "number" || !Number.isInteger(timeoutMs) || timeoutMs <= 0) {
     errors.push(`Role '${roleName}' must specify a positive integer timeoutMs.`);
   }
-  if (typeof maxRounds !== "number" || !Number.isInteger(maxRounds) || maxRounds <= 0) {
+  const effectiveMaxRounds =
+    roleName === "reviewer" && maxRounds === undefined ? DEFAULT_REVIEWER_MAX_ROUNDS : maxRounds;
+  if (typeof effectiveMaxRounds !== "number" || !Number.isInteger(effectiveMaxRounds) || effectiveMaxRounds <= 0) {
     errors.push(`Role '${roleName}' must specify a positive integer maxRounds.`);
   }
 
@@ -127,7 +131,7 @@ function validateRoleConfig(
       family: familyRaw as ModelFamily,
       ...(options.length > 0 ? { options } : {}),
       timeoutMs: timeoutMs as number,
-      maxRounds: maxRounds as number,
+      maxRounds: effectiveMaxRounds as number,
     },
   };
 }
