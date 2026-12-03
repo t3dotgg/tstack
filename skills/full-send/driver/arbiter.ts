@@ -16,9 +16,10 @@ import {
 import { inferModelFamily, type LockFile, type ModelFamily } from "./lock.ts";
 import {
   type ArbiterOutput,
+  type ArbiterPrecedentCitation,
   type BuilderFindingResponse,
+  formatPrecedentCitation,
   FULL_SHA_RE,
-  isConcretePrecedentCitation,
   type ReviewerFinding,
   validateCheckerOutput,
 } from "./schemas.ts";
@@ -121,50 +122,33 @@ function readGitFileLines(repoRoot: string, commitSha: string, file: string): Re
     stderr: "pipe",
   });
   if (proc.exitCode !== 0) return null;
-  return proc.stdout.toString("utf8").split(/\r?\n/u);
+  const raw = proc.stdout.toString("utf8");
+  if (raw.length === 0) return [];
+  return raw.replace(/\r?\n$/u, "").split(/\r?\n/u);
 }
 
 interface ParsedDiffHunk {
   readonly oldStart: number;
   readonly oldCount: number;
   readonly newCount: number;
-  readonly hasExecutableChange: boolean;
-}
-
-function isCommentOrBlankLine(line: string): boolean {
-  const t = line.trim();
-  return t.length === 0 || t.startsWith("//") || t.startsWith("#") || t.startsWith("/*") || t.startsWith("*");
 }
 
 function isTopLevelScopeStart(line: string): boolean {
   if (line.length === 0 || /^\s/u.test(line)) return false;
-  if (isCommentOrBlankLine(line)) return false;
-  return !/^[}\])]/u.test(line);
+  return /^[A-Za-z_@]/u.test(line);
 }
 
 function parseDiffHunks(diffText: string): ReadonlyArray<ParsedDiffHunk> {
   const hunks: ParsedDiffHunk[] = [];
-  let current: { oldStart: number; oldCount: number; newCount: number; hasExecutableChange: boolean } | null = null;
-
   for (const line of diffText.split(/\r?\n/u)) {
     const match = line.match(HUNK_HEADER_RE);
-    if (match) {
-      if (current) hunks.push(current);
-      current = {
-        oldStart: Number.parseInt(match[1]!, 10),
-        oldCount: match[2] !== undefined ? Number.parseInt(match[2], 10) : 1,
-        newCount: match[4] !== undefined ? Number.parseInt(match[4], 10) : 1,
-        hasExecutableChange: false,
-      };
-      continue;
-    }
-    if (current && (line.startsWith("+") || line.startsWith("-")) && !line.startsWith("+++") && !line.startsWith("---")) {
-      if (!isCommentOrBlankLine(line.slice(1))) {
-        current.hasExecutableChange = true;
-      }
-    }
+    if (!match) continue;
+    hunks.push({
+      oldStart: Number.parseInt(match[1]!, 10),
+      oldCount: match[2] !== undefined ? Number.parseInt(match[2], 10) : 1,
+      newCount: match[4] !== undefined ? Number.parseInt(match[4], 10) : 1,
+    });
   }
-  if (current) hunks.push(current);
   return hunks;
 }
 
@@ -196,8 +180,9 @@ function findEnclosingScopeRange(
 
 /**
  * Maps an original 1-based line number from `oldHeadSha` to its exact unchanged line number
- * in `newHeadSha` using `git diff -U0 --no-renames`. Returns `null` if the original line was
- * modified/deleted, if executable code in its enclosing scope changed, or if mapping is uncertain.
+ * in `newHeadSha` using `git diff -U0 --no-renames`. Returns `null` if ANY diff hunk touches
+ * or intersects `[scope.start, scope.end]` (with no comment or blank-line exemptions) or if
+ * mapping is uncertain.
  */
 function mapUnchangedLineAcrossCommits(
   repoRoot: string,
@@ -227,24 +212,21 @@ function mapUnchangedLineAcrossCommits(
 
   let delta = 0;
   for (const hunk of hunks) {
-    if (hunk.hasExecutableChange) {
-      const intersectsScope =
-        hunk.oldCount === 0
-          ? hunk.oldStart >= scope.start && hunk.oldStart < scope.end
-          : hunk.oldStart <= scope.end && hunk.oldStart + hunk.oldCount - 1 >= scope.start;
-      if (intersectsScope) {
+    if (hunk.oldCount === 0) {
+      if (hunk.oldStart >= scope.start && hunk.oldStart < scope.end) {
         return null;
       }
-    }
-
-    if (hunk.oldCount === 0) {
-      if (oldLine > hunk.oldStart) {
+      if (hunk.oldStart < scope.start) {
         delta += hunk.newCount;
       }
-    } else if (oldLine >= hunk.oldStart) {
-      if (oldLine < hunk.oldStart + hunk.oldCount) {
-        return null;
-      }
+      continue;
+    }
+
+    const hunkOldEnd = hunk.oldStart + hunk.oldCount - 1;
+    if (hunk.oldStart <= scope.end && hunkOldEnd >= scope.start) {
+      return null;
+    }
+    if (hunkOldEnd < scope.start) {
       delta += hunk.newCount - hunk.oldCount;
     }
   }
@@ -305,7 +287,7 @@ export type EvaluatedArbiterOutcome =
       readonly mustFix: false;
       readonly settledDismissal: true;
       readonly recordDecision: true;
-      readonly precedent: string;
+      readonly precedent: ArbiterPrecedentCitation;
       readonly agreeingFamilies: readonly [ModelFamily, ModelFamily];
       readonly stopForOwner: false;
     }
@@ -314,7 +296,7 @@ export type EvaluatedArbiterOutcome =
       readonly mustFix: true;
       readonly settledDismissal: false;
       readonly recordDecision: true;
-      readonly precedent: string;
+      readonly precedent: ArbiterPrecedentCitation;
       readonly agreeingFamilies: readonly [ModelFamily, ModelFamily];
       readonly stopForOwner: false;
     }
@@ -330,7 +312,7 @@ export type EvaluatedArbiterOutcome =
 /**
  * Pure Design §9 ambiguity & ruling evaluator.
  * For `ruling: "ambiguous"`, auto-decide is permitted ONLY when ALL THREE hold:
- *   1. `precedent_cited` is a non-empty, non-whitespace string, AND
+ *   1. `precedent_establishes_reading === true` AND `precedent_cited` is a valid structured citation, AND
  *   2. `reversible === true`, AND
  *   3. Two strictly distinct model families agree (`agrees_with` is `"builder"` or `"reviewer"`).
  * Otherwise it MUST Stop (`ambiguous_requires_owner`).
@@ -358,9 +340,22 @@ export function evaluateArbiterRuling(
     };
   }
 
-  const precedent = typeof output.precedent_cited === "string" ? output.precedent_cited.trim() : "";
+  const precedent = output.precedent_cited;
+  const normalizedPrecedent: ArbiterPrecedentCitation | null =
+    output.precedent_establishes_reading === true &&
+    precedent !== null &&
+    (precedent.kind === "codebase" || precedent.kind === "standard") &&
+    precedent.reference.trim().length > 0 &&
+    precedent.behavior.trim().length > 0
+      ? {
+          kind: precedent.kind,
+          reference: precedent.reference.trim(),
+          behavior: precedent.behavior.trim(),
+        }
+      : null;
+
   const stopReasons: Array<"no_precedent_cited" | "irreversible" | "no_two_family_agreement"> = [];
-  if (!isConcretePrecedentCitation(precedent)) {
+  if (normalizedPrecedent === null) {
     stopReasons.push("no_precedent_cited");
   }
   if (output.reversible !== true) {
@@ -376,7 +371,7 @@ export function evaluateArbiterRuling(
     stopReasons.push("no_two_family_agreement");
   }
 
-  if (stopReasons.length > 0 || agreeingFamilies === null) {
+  if (stopReasons.length > 0 || agreeingFamilies === null || normalizedPrecedent === null) {
     return {
       outcome: "stopped_ambiguous",
       mustFix: false,
@@ -393,7 +388,7 @@ export function evaluateArbiterRuling(
       mustFix: false,
       settledDismissal: true,
       recordDecision: true,
-      precedent,
+      precedent: normalizedPrecedent,
       agreeingFamilies,
       stopForOwner: false,
     };
@@ -403,10 +398,18 @@ export function evaluateArbiterRuling(
     mustFix: true,
     settledDismissal: false,
     recordDecision: true,
-    precedent,
+    precedent: normalizedPrecedent,
     agreeingFamilies,
     stopForOwner: false,
   };
+}
+
+function precedentCitationsEqual(
+  a: ArbiterPrecedentCitation | null,
+  b: ArbiterPrecedentCitation | null,
+): boolean {
+  if (a === null || b === null) return a === b;
+  return a.kind === b.kind && a.reference === b.reference && a.behavior === b.behavior;
 }
 
 function rulingMatchesCompletedChecker(
@@ -430,7 +433,8 @@ function rulingMatchesCompletedChecker(
     return (
       validated.ruling === ruling.ruling &&
       validated.agrees_with === ruling.agreesWith &&
-      validated.precedent_cited === ruling.precedentCited &&
+      validated.precedent_establishes_reading === ruling.precedentEstablishesReading &&
+      precedentCitationsEqual(validated.precedent_cited, ruling.precedentCited) &&
       validated.reversible === ruling.reversible &&
       validated.decision === ruling.decision &&
       validated.reason === ruling.reason
@@ -456,7 +460,14 @@ export function isVerifiedSettledDismissal(
     return false;
   }
   if (ruling.ruling === "ambiguous") {
-    if (!isConcretePrecedentCitation(ruling.precedentCited) || !ruling.reversible || ruling.agreesWith !== "builder") {
+    if (
+      ruling.precedentEstablishesReading !== true ||
+      ruling.precedentCited === null ||
+      ruling.precedentCited.reference.trim().length === 0 ||
+      ruling.precedentCited.behavior.trim().length === 0 ||
+      !ruling.reversible ||
+      ruling.agreesWith !== "builder"
+    ) {
       return false;
     }
   } else if (ruling.ruling !== "dismiss" || ruling.agreesWith !== "builder") {
@@ -540,7 +551,7 @@ export function formatSettledDismissalForBrief(ruling: ArbiterRulingRecord): str
 }
 
 export function formatDecisionMadeForYou(decision: RecordedDecisionRecord): string {
-  return `[${decision.findingKey}] ${decision.decision} (precedent: ${decision.precedentCited}; reversible: yes; agreed by ${decision.agreeingFamilies[0]} + ${decision.agreeingFamilies[1]})`;
+  return `[${decision.findingKey}] ${decision.decision} (precedent: ${formatPrecedentCitation(decision.precedentCited)}; reversible: yes; agreed by ${decision.agreeingFamilies[0]} + ${decision.agreeingFamilies[1]})`;
 }
 
 function readJournalIfPresent(journalPath: string): ReplayedRunState | undefined {
@@ -573,7 +584,7 @@ function buildArbiterExtraInstructions(): string {
     "- You are the independent third-family arbiter. Judge strictly against the verbatim user request at the top of this brief and the checked-out repository.",
     "- `ruling: \"uphold\"` (requires `agrees_with: \"reviewer\"`): the blocker is valid and the builder must fix it.",
     "- `ruling: \"dismiss\"` (requires `agrees_with: \"builder\"`): the blocker does not violate the request and is settled as dismissed.",
-    "- `ruling: \"ambiguous\"`: the request genuinely leaves this behavior open. Set `agrees_with` to `\"builder\"`, `\"reviewer\"`, or `\"neither\"`, cite existing codebase behavior or a public standard in `precedent_cited` (or `null` if none exists), and set `reversible` (`true` only if easily reversible, `false` for irreversible choices).",
+    "- `ruling: \"ambiguous\"`: the request genuinely leaves this behavior open. Set `agrees_with` to `\"builder\"`, `\"reviewer\"`, or `\"neither\"`, set `precedent_establishes_reading: true` ONLY when `precedent_cited` (`{ kind: \"codebase\" | \"standard\", reference, behavior }`) actually establishes the chosen reading (otherwise `precedent_establishes_reading: false`, and `precedent_cited: null` when none exists), and set `reversible` (`true` only if easily reversible, `false` for irreversible choices).",
   ].join("\n");
 }
 
@@ -712,6 +723,7 @@ export async function runArbiter(params: RunArbiterParams): Promise<RunArbiterRe
       clientRequestId,
       ruling: checked.output.ruling,
       agreesWith: checked.output.agrees_with,
+      precedentEstablishesReading: checked.output.precedent_establishes_reading,
       precedentCited: checked.output.precedent_cited,
       reversible: checked.output.reversible,
       decision: checked.output.decision,
@@ -737,6 +749,7 @@ export async function runArbiter(params: RunArbiterParams): Promise<RunArbiterRe
     clientRequestId,
     ruling: checked.output.ruling,
     agreesWith: checked.output.agrees_with,
+    precedentEstablishesReading: checked.output.precedent_establishes_reading,
     precedentCited: checked.output.precedent_cited,
     reversible: checked.output.reversible,
     decision: checked.output.decision,
@@ -911,6 +924,7 @@ export async function resolveDisputesWithArbiter(params: ResolveDisputesParams):
         {
           ruling: replayedRuling.ruling,
           agrees_with: replayedRuling.agreesWith,
+          precedent_establishes_reading: replayedRuling.precedentEstablishesReading,
           precedent_cited: replayedRuling.precedentCited,
           reversible: replayedRuling.reversible,
           decision: replayedRuling.decision,
@@ -969,6 +983,7 @@ export async function resolveDisputesWithArbiter(params: ResolveDisputesParams):
           arbiterFamily: rulingRecord.arbiterFamily,
           ruling: rulingRecord.ruling,
           agreesWith: rulingRecord.agreesWith,
+          precedentEstablishesReading: rulingRecord.precedentEstablishesReading,
           precedentCited: rulingRecord.precedentCited,
           reversible: rulingRecord.reversible,
           decision: rulingRecord.decision,

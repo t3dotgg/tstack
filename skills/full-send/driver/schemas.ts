@@ -47,48 +47,43 @@ export interface IntegrityJudgeOutput {
 export const ARBITER_AGREES_WITH = ["builder", "reviewer", "neither"] as const;
 export type ArbiterAgreesWith = (typeof ARBITER_AGREES_WITH)[number];
 
-const PRECEDENT_PLACEHOLDER_RE =
-  /^(?:none|n\/a|na|null|nil|unknown|tbd|todo|unspecified|not\s+applicable|not\s+specified|nothing|[-—]+)\.?$/iu;
-const PRECEDENT_NEGATION_PREFIX_RE =
-  /^(?:no|none|not|neither|unable|cannot|can't|without|lack(?:s|ing)?|unclear|ambiguous|unknown|silent|whether)\b/iu;
-const PRECEDENT_UNCERTAIN_OR_ABSENT_RE =
-  /\?|\b(?:silent|whether|unclear|ambiguous|unknown|uncertain|undetermined|indeterminate|unspecified|undefined|unsettled|unresolved|unaddressed|contradictory|inconsistent|inconclusive)\b|\b(?:open\s+question|no\s+guidance|leaves\s+[\w\s]{0,20}open)\b|\b(?:no|none|without|lack(?:s|ing)?|absent|missing|zero)\b[\s\w,-]{0,40}\b(?:precedent|citation|reference|standard|spec(?:ification)?|behavior|behaviour|prior\s+art|evidence|rule|guidance|answer)\b|\b(?:not\s+found|(?:does\s+not|doesn't)\s+(?:exist|specify|define|clarify|cover|say|state|address|establish|indicate|mention|prescribe|resolve|decide|answer|settle)|not\s+(?:specified|defined|clear|addressed|mentioned|established|settled|resolved|answered|covered|prescribed)|(?:cannot|can't)\s+(?:determine|tell|confirm|establish))\b/iu;
-const STANDARD_PROVISION_RE =
-  /\b(?:RFC\s*\d+(?:\s*§\s*[0-9.]+)?|POSIX(?:\.\d+)?(?:\s+[A-Za-z_][A-Za-z0-9_]*|\s*§\s*[0-9.]+)?|ISO(?:\/IEC)?\s*\d+(?:-\d+)?|IEEE\s*\d+(?:\.\d+)?|ECMA-\d+(?:\s*§\s*[0-9.]+)?|ANSI\s+C\d*|IETF\s+[A-Za-z0-9-]+|W3C\s+[A-Za-z0-9-]+|WHATWG\s+[A-Za-z0-9-]+|PEP\s*\d+|SQL-\d+|HTTP\/\d(?:\.\d)?|JSON\s*Schema(?:\s+Draft\s+[0-9-]+)?|SemVer\s+\d+(?:\.\d+)*|Unicode\s+(?:UAX|UTS)\s*#?\d+|CommonMark\s+\d+(?:\.\d+)*|OAuth\s*\d(?:\.\d)?|TLS\s*\d(?:\.\d)?)\b/iu;
-const CODE_LOCATION_RE =
-  /(?:[A-Za-z0-9_.-]+\/[A-Za-z0-9_./-]+(?::\d+)?|\b[A-Za-z0-9_-]+\.(?:ts|tsx|js|jsx|mjs|cjs|py|rs|go|c|h|cc|cpp|java|rb|sh|md|json|yaml|yml|toml|sql)(?::\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*::[A-Za-z_][A-Za-z0-9_]*|\b[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*|\b[A-Za-z_][A-Za-z0-9_]*_[A-Za-z0-9_]+\b|\b[A-Za-z_][A-Za-z0-9_]*\(\))/u;
-const BEHAVIOR_CLAUSE_RE =
-  /\b(?:purges?|frees?|preserves?|allows?|permits?|forbids?|prohibits?|requires?|returns?|rejects?|accepts?|skips?|keeps?|drops?|splits?|parses?|encodes?|decodes?|truncates?|ignores?|clamps?|fails?|throws?|raises?|panics?|guarantees?|maintains?|retains?|clears?|sets?|uses?|defaults?|maps?|writes?|reads?|handles?|supports?|treats?|emits?|never|always|must)\b/iu;
+export const ARBITER_PRECEDENT_KINDS = ["codebase", "standard"] as const;
+export type ArbiterPrecedentKind = (typeof ARBITER_PRECEDENT_KINDS)[number];
 
-/**
- * Checks that `precedent_cited` affirms BOTH:
- *   1. an identifiable code location (file path/line or symbol) or standard provision, AND
- *   2. the specific behavior it establishes,
- * while rejecting blank text, placeholders, negations, questions, silence, and uncertainty.
- */
-export function isConcretePrecedentCitation(precedent: string | null | undefined): boolean {
-  if (typeof precedent !== "string") return false;
-  const trimmed = precedent.trim();
-  if (trimmed.length === 0) return false;
-  if (PRECEDENT_PLACEHOLDER_RE.test(trimmed)) return false;
-  if (PRECEDENT_NEGATION_PREFIX_RE.test(trimmed)) return false;
-  if (PRECEDENT_UNCERTAIN_OR_ABSENT_RE.test(trimmed)) return false;
+export interface ArbiterPrecedentCitation {
+  readonly kind: ArbiterPrecedentKind;
+  readonly reference: string;
+  readonly behavior: string;
+}
 
-  const stdMatch = trimmed.match(STANDARD_PROVISION_RE);
-  const locMatch = trimmed.match(CODE_LOCATION_RE);
-  const anchor = stdMatch?.[0] ?? locMatch?.[0];
-  if (!anchor) return false;
+export function parseArbiterPrecedentCitation(raw: unknown): ArbiterPrecedentCitation | null | undefined {
+  if (raw === null) return null;
+  if (typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const keys = Object.keys(obj);
+  if (keys.length !== 3 || !("kind" in obj) || !("reference" in obj) || !("behavior" in obj)) {
+    return undefined;
+  }
+  const kind = obj.kind;
+  if (kind !== "codebase" && kind !== "standard") return undefined;
+  if (typeof obj.reference !== "string" || obj.reference.trim().length === 0) return undefined;
+  if (typeof obj.behavior !== "string" || obj.behavior.trim().length === 0) return undefined;
+  return {
+    kind,
+    reference: obj.reference.trim(),
+    behavior: obj.behavior.trim(),
+  };
+}
 
-  const remainder = trimmed.replace(anchor, " ").trim();
-  const remainderWords = remainder.match(/[A-Za-z0-9_]+/gu) ?? [];
-  if (remainderWords.length < 2) return false;
-  return BEHAVIOR_CLAUSE_RE.test(remainder);
+export function formatPrecedentCitation(precedent: ArbiterPrecedentCitation): string {
+  return `${precedent.kind} (${precedent.reference}): ${precedent.behavior}`;
 }
 
 export interface ArbiterOutput {
   readonly ruling: "uphold" | "dismiss" | "ambiguous";
   readonly agrees_with: ArbiterAgreesWith;
-  readonly precedent_cited: string | null;
+  readonly precedent_establishes_reading: boolean;
+  readonly precedent_cited: ArbiterPrecedentCitation | null;
   readonly reversible: boolean;
   readonly decision: string;
   readonly reason: string;
@@ -204,14 +199,36 @@ const INTEGRITY_JUDGE_SCHEMA: Readonly<Record<string, unknown>> = {
   },
 };
 
+const ARBITER_PRECEDENT_SCHEMA: Readonly<Record<string, unknown>> = {
+  type: "object",
+  additionalProperties: false,
+  required: ["kind", "reference", "behavior"],
+  properties: {
+    kind: { type: "string", enum: ["codebase", "standard"] },
+    reference: { type: "string" },
+    behavior: { type: "string" },
+  },
+};
+
 const ARBITER_SCHEMA: Readonly<Record<string, unknown>> = {
   type: "object",
   additionalProperties: false,
-  required: ["ruling", "agrees_with", "precedent_cited", "reversible", "decision", "reason"],
+  required: [
+    "ruling",
+    "agrees_with",
+    "precedent_establishes_reading",
+    "precedent_cited",
+    "reversible",
+    "decision",
+    "reason",
+  ],
   properties: {
     ruling: { type: "string", enum: ["uphold", "dismiss", "ambiguous"] },
     agrees_with: { type: "string", enum: ["builder", "reviewer", "neither"] },
-    precedent_cited: { type: ["string", "null"] },
+    precedent_establishes_reading: { type: "boolean" },
+    precedent_cited: {
+      anyOf: [ARBITER_PRECEDENT_SCHEMA, { type: "null" }],
+    },
     reversible: { type: "boolean" },
     decision: { type: "string" },
     reason: { type: "string" },
@@ -501,7 +518,15 @@ function validateArbiterOutput(output: unknown): ArbiterOutput {
   const obj = asPlainObject(
     output,
     "output",
-    ["ruling", "agrees_with", "precedent_cited", "reversible", "decision", "reason"],
+    [
+      "ruling",
+      "agrees_with",
+      "precedent_establishes_reading",
+      "precedent_cited",
+      "reversible",
+      "decision",
+      "reason",
+    ],
     errors,
   );
   if (!obj) throw new CheckerOutputValidationError("arbiter", errors);
@@ -520,14 +545,32 @@ function validateArbiterOutput(output: unknown): ArbiterOutput {
     errors.push("agrees_with must be 'builder' when ruling is 'dismiss'");
   }
 
-  let precedentCited: string | null = null;
+  if (typeof obj.precedent_establishes_reading !== "boolean") {
+    errors.push("precedent_establishes_reading must be a boolean");
+  }
+
+  let precedentCited: ArbiterPrecedentCitation | null = null;
   if (obj.precedent_cited !== null) {
-    if (typeof obj.precedent_cited !== "string") {
-      errors.push("precedent_cited must be a string or null");
-    } else {
-      const trimmed = obj.precedent_cited.trim();
-      precedentCited = trimmed.length > 0 ? trimmed : null;
+    const pObj = asPlainObject(obj.precedent_cited, "precedent_cited", ["kind", "reference", "behavior"], errors);
+    if (pObj) {
+      const kind = pObj.kind;
+      if (kind !== "codebase" && kind !== "standard") {
+        errors.push("precedent_cited.kind must be 'codebase' or 'standard'");
+      }
+      const reference = requireNonEmptyString(pObj.reference, "precedent_cited.reference", errors);
+      const behavior = requireNonEmptyString(pObj.behavior, "precedent_cited.behavior", errors);
+      if ((kind === "codebase" || kind === "standard") && reference && behavior) {
+        precedentCited = {
+          kind,
+          reference: reference.trim(),
+          behavior: behavior.trim(),
+        };
+      }
     }
+  }
+
+  if (obj.precedent_establishes_reading === true && obj.precedent_cited === null) {
+    errors.push("precedent_establishes_reading cannot be true when precedent_cited is null");
   }
 
   if (typeof obj.reversible !== "boolean") {
@@ -541,6 +584,7 @@ function validateArbiterOutput(output: unknown): ArbiterOutput {
   return {
     ruling: ruling as "uphold" | "dismiss" | "ambiguous",
     agrees_with: agreesWith as ArbiterAgreesWith,
+    precedent_establishes_reading: obj.precedent_establishes_reading as boolean,
     precedent_cited: precedentCited,
     reversible: obj.reversible as boolean,
     decision,

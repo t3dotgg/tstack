@@ -19,8 +19,9 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
   type ArbiterAgreesWith,
+  type ArbiterPrecedentCitation,
   type BuilderFindingResponse,
-  isConcretePrecedentCitation,
+  parseArbiterPrecedentCitation,
   type ReviewerFinding,
 } from "./schemas.ts";
 import type { ModelSelection } from "./t3.ts";
@@ -236,7 +237,8 @@ export interface ArbiterRulingRecord {
   readonly clientRequestId: string;
   readonly ruling: "uphold" | "dismiss" | "ambiguous";
   readonly agreesWith: ArbiterAgreesWith;
-  readonly precedentCited: string | null;
+  readonly precedentEstablishesReading: boolean;
+  readonly precedentCited: ArbiterPrecedentCitation | null;
   readonly reversible: boolean;
   readonly decision: string;
   readonly reason: string;
@@ -251,7 +253,7 @@ export interface RecordedDecisionRecord {
   readonly findingId: string;
   readonly findingKey: string;
   readonly decision: string;
-  readonly precedentCited: string;
+  readonly precedentCited: ArbiterPrecedentCitation;
   readonly reversible: true;
   readonly agreesWith: "builder" | "reviewer";
   readonly agreeingFamilies: readonly [string, string];
@@ -829,12 +831,14 @@ function parseReviewerFinding(raw: unknown): ReviewerFinding | undefined {
 function expectedOutcomeForArbiterRuling(
   ruling: "uphold" | "dismiss" | "ambiguous",
   agreesWith: ArbiterAgreesWith,
-  precedentCited: string | null,
+  precedentEstablishesReading: boolean,
+  precedentCited: ArbiterPrecedentCitation | null,
   reversible: boolean,
 ): ArbiterRulingOutcome | null {
+  if (precedentEstablishesReading && precedentCited === null) return null;
   if (ruling === "uphold") return agreesWith === "reviewer" ? "upheld" : null;
   if (ruling === "dismiss") return agreesWith === "builder" ? "dismissed" : null;
-  const hasPrecedent = isConcretePrecedentCitation(precedentCited);
+  const hasPrecedent = precedentEstablishesReading && precedentCited !== null;
   if (hasPrecedent && reversible && agreesWith === "builder") return "decided_for_builder";
   if (hasPrecedent && reversible && agreesWith === "reviewer") return "decided_for_reviewer";
   return "stopped_ambiguous";
@@ -849,19 +853,15 @@ function parseArbiterRulingRecord(entry: JournalEntry): ArbiterRulingRecord | un
     p.agreesWith === "builder" || p.agreesWith === "reviewer" || p.agreesWith === "neither"
       ? p.agreesWith
       : undefined;
-  const precedentCited =
-    p.precedentCited === null
-      ? null
-      : typeof p.precedentCited === "string" && p.precedentCited.trim().length > 0
-        ? p.precedentCited.trim()
-        : p.precedentCited === "" || (typeof p.precedentCited === "string" && p.precedentCited.trim().length === 0)
-          ? null
-          : undefined;
+  const precedentEstablishesReading =
+    typeof p.precedentEstablishesReading === "boolean" ? p.precedentEstablishesReading : undefined;
+  const precedentCited = parseArbiterPrecedentCitation(p.precedentCited);
   if (
     round === undefined ||
     !finding ||
     !ruling ||
     !agreesWith ||
+    precedentEstablishesReading === undefined ||
     precedentCited === undefined ||
     typeof p.headSha !== "string" ||
     typeof p.findingId !== "string" ||
@@ -889,7 +889,13 @@ function parseArbiterRulingRecord(entry: JournalEntry): ArbiterRulingRecord | un
   if (p.arbiterFamily === p.builderFamily || p.arbiterFamily === p.reviewerFamily) {
     return undefined;
   }
-  const expectedOutcome = expectedOutcomeForArbiterRuling(ruling, agreesWith, precedentCited, p.reversible);
+  const expectedOutcome = expectedOutcomeForArbiterRuling(
+    ruling,
+    agreesWith,
+    precedentEstablishesReading,
+    precedentCited,
+    p.reversible,
+  );
   if (expectedOutcome === null || p.outcome !== expectedOutcome) {
     return undefined;
   }
@@ -910,6 +916,7 @@ function parseArbiterRulingRecord(entry: JournalEntry): ArbiterRulingRecord | un
     clientRequestId: p.clientRequestId,
     ruling,
     agreesWith,
+    precedentEstablishesReading,
     precedentCited,
     reversible: p.reversible,
     decision: p.decision,
@@ -923,6 +930,7 @@ function parseArbiterRulingRecord(entry: JournalEntry): ArbiterRulingRecord | un
 function parseRecordedDecisionRecord(entry: JournalEntry): RecordedDecisionRecord | undefined {
   const p = entry.payload;
   const round = typeof p.round === "number" && Number.isInteger(p.round) && p.round >= 1 ? p.round : undefined;
+  const precedentCited = parseArbiterPrecedentCitation(p.precedentCited);
   if (
     round === undefined ||
     typeof p.headSha !== "string" ||
@@ -930,8 +938,8 @@ function parseRecordedDecisionRecord(entry: JournalEntry): RecordedDecisionRecor
     typeof p.findingKey !== "string" ||
     typeof p.decision !== "string" ||
     p.decision.trim().length === 0 ||
-    typeof p.precedentCited !== "string" ||
-    !isConcretePrecedentCitation(p.precedentCited) ||
+    precedentCited === null ||
+    precedentCited === undefined ||
     p.reversible !== true ||
     (p.agreesWith !== "builder" && p.agreesWith !== "reviewer") ||
     !Array.isArray(p.agreeingFamilies) ||
@@ -952,7 +960,7 @@ function parseRecordedDecisionRecord(entry: JournalEntry): RecordedDecisionRecor
     findingId: p.findingId,
     findingKey: p.findingKey,
     decision: p.decision,
-    precedentCited: p.precedentCited.trim(),
+    precedentCited,
     reversible: true,
     agreesWith: p.agreesWith,
     agreeingFamilies: [p.agreeingFamilies[0], p.agreeingFamilies[1]] as const,

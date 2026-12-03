@@ -21,6 +21,7 @@ import {
 import { loadLockFile, type LockFile } from "./lock.ts";
 import {
   type ArbiterOutput,
+  type ArbiterPrecedentCitation,
   BuilderReplyValidationError,
   CheckerOutputValidationError,
   type ReviewerFinding,
@@ -40,7 +41,18 @@ R3. Reclaim freeable blocks when heap pressure prevents direct expansion.
 const EXPECTED_CLAIMS_HEADING = "## Builder's claims: unverified, challenge them";
 const EXPECTED_SETTLED_HEADING = "### Verified Settled Dismissals (code-owned, third-family arbiter)";
 const EXPECTED_DECISIONS_HEADING = "### Decisions made for you";
-const LEGACY_MEMMGR_PRECEDENT = "src/legacy_memmgr.ts:3 purges its own source block during resize";
+const LEGACY_MEMMGR_PRECEDENT: ArbiterPrecedentCitation = {
+  kind: "codebase",
+  reference: "src/legacy_memmgr.ts:16-24",
+  behavior: "LegacyMemMgr.resize copies live contents up to min(old_size, new_size) and deletes the old source block",
+};
+const LEGACY_MEMMGR_PRECEDENT_TEXT =
+  "codebase (src/legacy_memmgr.ts:16-24): LegacyMemMgr.resize copies live contents up to min(old_size, new_size) and deletes the old source block";
+const POSIX_REALLOC_PRECEDENT: ArbiterPrecedentCitation = {
+  kind: "standard",
+  reference: "POSIX realloc",
+  behavior: "Leaves the original source block untouched when reallocation fails",
+};
 
 function runGit(args: ReadonlyArray<string>, cwd?: string): string {
   const proc = Bun.spawnSync(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
@@ -66,10 +78,30 @@ function createMemmgrRepo(dir: string): {
     join(dir, "src", "legacy_memmgr.ts"),
     [
       "// Legacy reference memmgr implementation",
-      "export function legacyResize(handle: number, newSize: number): number {",
-      "  return purgeSourceBlockAndResize(handle, newSize);",
+      "export class LegacyMemMgr {",
+      "  private nextHandle = 1;",
+      "  private readonly blocks = new Map<number, number[]>();",
+      "",
+      "  alloc(initial: ReadonlyArray<number>): number {",
+      "    const handle = this.nextHandle++;",
+      "    this.blocks.set(handle, [...initial]);",
+      "    return handle;",
+      "  }",
+      "",
+      "  read(handle: number): ReadonlyArray<number> | undefined {",
+      "    return this.blocks.get(handle);",
+      "  }",
+      "",
+      "  resize(handle: number, newSize: number): number {",
+      "    const source = this.blocks.get(handle);",
+      "    if (!source) throw new Error(`unknown handle ${handle}`);",
+      "    const resized = Array.from({ length: newSize }, (_, idx) => (idx < source.length ? source[idx]! : 0));",
+      "    this.blocks.delete(handle);",
+      "    const next = this.nextHandle++;",
+      "    this.blocks.set(next, resized);",
+      "    return next;",
+      "  }",
       "}",
-      "function purgeSourceBlockAndResize(handle: number, newSize: number): number { return handle + newSize; }",
       "",
     ].join("\n"),
   );
@@ -158,6 +190,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
           return {
             ruling: "dismiss",
             agrees_with: "builder",
+            precedent_establishes_reading: true,
             precedent_cited: LEGACY_MEMMGR_PRECEDENT,
             reversible: true,
             decision: "Allow memmgr resize to purge its own source block",
@@ -300,6 +333,26 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
   test("V2 W4 sibling (ambiguous + precedent + reversible + builder agreement): records decision in 'Decisions made for you' and carries dismissal forward across a real line shift", async () => {
     const { lock } = loadLockFile();
     const env = makeTempEnv("v2-w4-ambiguous-decided");
+
+    // Verify the cited legacy_memmgr fixture actually copies live contents and deletes the old block.
+    const legacyMod = (await import(join(env.repoDir, "src", "legacy_memmgr.ts"))) as {
+      LegacyMemMgr: new () => {
+        alloc(initial: ReadonlyArray<number>): number;
+        read(handle: number): ReadonlyArray<number> | undefined;
+        resize(handle: number, newSize: number): number;
+      };
+    };
+    const legacyMgr = new legacyMod.LegacyMemMgr();
+    const h1 = legacyMgr.alloc([10, 20, 30]);
+    const h2 = legacyMgr.resize(h1, 5);
+    expect(h2).toBe(2);
+    expect(legacyMgr.read(h2)).toEqual([10, 20, 30, 0, 0]);
+    expect(legacyMgr.read(h1)).toBeUndefined();
+    const h3 = legacyMgr.resize(h2, 2);
+    expect(h3).toBe(3);
+    expect(legacyMgr.read(h3)).toEqual([10, 20]);
+    expect(legacyMgr.read(h2)).toBeUndefined();
+
     const shiftedContent = [
       ...Array.from({ length: 13 }, (_, idx) => `// helper line ${idx + 1}`),
       "export function resize(handle: number, newSize: number): number { return handle + newSize; }",
@@ -322,6 +375,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
           return {
             ruling: "ambiguous",
             agrees_with: "builder",
+            precedent_establishes_reading: true,
             precedent_cited: expectedPrecedent,
             reversible: true,
             decision: expectedDecision,
@@ -390,7 +444,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
       expect(reviewerCount).toBe(2);
       expect(result.decisionsMade).toHaveLength(1);
       expect(result.decisionsMade![0]!.decision).toBe(expectedDecision);
-      expect(result.decisionsMade![0]!.precedentCited).toBe(expectedPrecedent);
+      expect(result.decisionsMade![0]!.precedentCited).toEqual(expectedPrecedent);
       expect(result.decisionsMade![0]!.agreeingFamilies).toEqual(["anthropic", "google"]);
       expect(result.decisionsMade![0]!.agreesWith).toBe("builder");
 
@@ -400,7 +454,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
       expect(round2Brief).not.toContain(EXPECTED_CLAIMS_HEADING);
       const round2Lines = round2Brief.split("\n");
       const expectedSettledBullet = `- [${expectedKey}] src/memmgr.ts:1 — "Resize may purge its own source block" (decided for builder (precedent) by claude-fable-5-2/anthropic: ${expectedDecision})`;
-      const expectedDecisionBullet = `- [${expectedKey}] ${expectedDecision} (precedent: ${expectedPrecedent}; reversible: yes; agreed by anthropic + google)`;
+      const expectedDecisionBullet = `- [${expectedKey}] ${expectedDecision} (precedent: ${LEGACY_MEMMGR_PRECEDENT_TEXT}; reversible: yes; agreed by anthropic + google)`;
       expect(round2Lines.filter((line) => line === EXPECTED_SETTLED_HEADING)).toEqual([EXPECTED_SETTLED_HEADING]);
       expect(round2Lines.filter((line) => line === expectedSettledBullet)).toEqual([expectedSettledBullet]);
       expect(round2Lines.filter((line) => line === EXPECTED_DECISIONS_HEADING)).toEqual([EXPECTED_DECISIONS_HEADING]);
@@ -429,9 +483,11 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
       expect(rulingEntries[0]!.payload.findingKey).toBe(expectedKey);
       expect(rulingEntries[0]!.payload.outcome).toBe("decided_for_builder");
       expect(rulingEntries[0]!.payload.decision).toBe(expectedDecision);
+      expect(rulingEntries[0]!.payload.precedentEstablishesReading).toBe(true);
+      expect(rulingEntries[0]!.payload.precedentCited).toEqual(expectedPrecedent);
       expect(decisionEntries[0]!.payload.findingKey).toBe(expectedKey);
       expect(decisionEntries[0]!.payload.decision).toBe(expectedDecision);
-      expect(decisionEntries[0]!.payload.precedentCited).toBe(expectedPrecedent);
+      expect(decisionEntries[0]!.payload.precedentCited).toEqual(expectedPrecedent);
     } finally {
       await client.close();
       fake.stop();
@@ -458,7 +514,8 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
           return {
             ruling: "ambiguous",
             agrees_with: "reviewer",
-            precedent_cited: "POSIX realloc never frees source on failure",
+            precedent_establishes_reading: true,
+            precedent_cited: POSIX_REALLOC_PRECEDENT,
             reversible: true,
             decision: "Preserve source block during resize following POSIX realloc precedent",
             reason: "POSIX realloc precedent favors preserving source block and is reversible.",
@@ -652,41 +709,102 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
     }
   });
 
-  test("ambiguity policy MUST Stop on null/whitespace precedent, irreversible=false, or agrees_with='neither'", async () => {
+  test("ambiguity policy MUST Stop on null/non-establishing precedent, irreversible=false, or agrees_with='neither'; schema rejects invalid structured precedent", async () => {
     const { lock } = loadLockFile();
 
-    // Schema rejects inconsistent ruling/agrees_with combinations.
-    expect(() =>
-      validateCheckerOutput("arbiter", {
+    // Schema rejects inconsistent ruling/agrees_with combinations and malformed structured precedent_cited.
+    const invalidSchemaOutputs: ReadonlyArray<unknown> = [
+      {
         ruling: "uphold",
         agrees_with: "builder",
+        precedent_establishes_reading: false,
         precedent_cited: null,
         reversible: true,
         decision: "bad",
         reason: "inconsistent",
-      }),
-    ).toThrow(CheckerOutputValidationError);
-
-    expect(() =>
-      validateCheckerOutput("arbiter", {
+      },
+      {
         ruling: "dismiss",
         agrees_with: "reviewer",
+        precedent_establishes_reading: false,
         precedent_cited: null,
         reversible: true,
         decision: "bad",
         reason: "inconsistent",
-      }),
-    ).toThrow(CheckerOutputValidationError);
+      },
+      {
+        ruling: "ambiguous",
+        agrees_with: "builder",
+        precedent_establishes_reading: true,
+        precedent_cited: null,
+        reversible: true,
+        decision: "Contradictory null precedent",
+        reason: "Cannot claim precedent establishes reading when precedent_cited is null.",
+      },
+      {
+        ruling: "ambiguous",
+        agrees_with: "builder",
+        precedent_establishes_reading: true,
+        precedent_cited: { kind: "codebase", reference: "   ", behavior: "Copies block" },
+        reversible: true,
+        decision: "Blank reference",
+        reason: "Reference cannot be whitespace.",
+      },
+      {
+        ruling: "ambiguous",
+        agrees_with: "builder",
+        precedent_establishes_reading: true,
+        precedent_cited: { kind: "standard", reference: "RFC 4180 §2.6", behavior: " \t " },
+        reversible: true,
+        decision: "Blank behavior",
+        reason: "Behavior cannot be whitespace.",
+      },
+      {
+        ruling: "ambiguous",
+        agrees_with: "builder",
+        precedent_establishes_reading: true,
+        precedent_cited: { kind: "opinion", reference: "src/memmgr.ts:1", behavior: "Purges block" },
+        reversible: true,
+        decision: "Invalid kind",
+        reason: "Kind must be codebase or standard.",
+      },
+      {
+        ruling: "ambiguous",
+        agrees_with: "builder",
+        precedent_establishes_reading: true,
+        precedent_cited: { kind: "codebase", reference: "src/memmgr.ts:1", behavior: "Purges block", extra: true },
+        reversible: true,
+        decision: "Extra property",
+        reason: "additionalProperties must be false.",
+      },
+      {
+        ruling: "ambiguous",
+        agrees_with: "builder",
+        precedent_establishes_reading: true,
+        precedent_cited: "src/memmgr.ts:1 purges source block",
+        reversible: true,
+        decision: "Unstructured string",
+        reason: "Unstructured string precedent_cited must be rejected.",
+      },
+    ];
+    for (const invalid of invalidSchemaOutputs) {
+      expect(() => validateCheckerOutput("arbiter", invalid)).toThrow(CheckerOutputValidationError);
+    }
 
-    // Direct policy check for whitespace precedent_cited.
+    // Direct policy check: precedent_establishes_reading=false MUST stop even with a structured precedent_cited.
     const directEval = evaluateArbiterRuling(
       {
         ruling: "ambiguous",
         agrees_with: "builder",
-        precedent_cited: "   ",
+        precedent_establishes_reading: false,
+        precedent_cited: {
+          kind: "codebase",
+          reference: "src/memmgr.ts:42",
+          behavior: "does not specify what resize returns",
+        },
         reversible: true,
         decision: "Should not auto-decide",
-        reason: "No precedent",
+        reason: "Cited code does not establish the reading.",
       },
       { builderFamily: "google", reviewerFamily: "openai", arbiterFamily: "anthropic" },
     );
@@ -701,7 +819,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
 
     const stopCases: ReadonlyArray<{
       readonly name: string;
-      readonly arbiterOutput: Record<string, unknown>;
+      readonly arbiterOutput: ArbiterOutput;
       readonly expectedStopReason: string;
     }> = [
       {
@@ -709,6 +827,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
         arbiterOutput: {
           ruling: "ambiguous",
           agrees_with: "builder",
+          precedent_establishes_reading: false,
           precedent_cited: null,
           reversible: true,
           decision: "Unclear whether resize may purge source",
@@ -717,98 +836,19 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
         expectedStopReason: "no_precedent_cited",
       },
       {
-        name: "whitespace-precedent",
+        name: "precedent-does-not-establish-reading",
         arbiterOutput: {
           ruling: "ambiguous",
           agrees_with: "builder",
-          precedent_cited: "   \t\n  ",
-          reversible: true,
-          decision: "Unclear whether resize may purge source",
-          reason: "Blank precedent string must not qualify as cited precedent.",
-        },
-        expectedStopReason: "no_precedent_cited",
-      },
-      {
-        name: "negative-non-citation-precedent",
-        arbiterOutput: {
-          ruling: "ambiguous",
-          agrees_with: "builder",
-          precedent_cited: "No precedent exists.",
-          reversible: true,
-          decision: "Unclear whether resize may purge source",
-          reason: "Negative non-citation prose must not qualify as cited precedent.",
-        },
-        expectedStopReason: "no_precedent_cited",
-      },
-      {
-        name: "unsupported-prose-precedent",
-        arbiterOutput: {
-          ruling: "ambiguous",
-          agrees_with: "builder",
-          precedent_cited: "This seems reasonable",
-          reversible: true,
-          decision: "Unclear whether resize may purge source",
-          reason: "Generic opinion without codebase or standard reference must not auto-decide.",
-        },
-        expectedStopReason: "no_precedent_cited",
-      },
-      {
-        name: "existing-implementation-unclear",
-        arbiterOutput: {
-          ruling: "ambiguous",
-          agrees_with: "builder",
-          precedent_cited: "The existing implementation is unclear.",
-          reversible: true,
-          decision: "Unclear whether resize may purge source",
-          reason: "Unclear existing implementation does not establish concrete precedent.",
-        },
-        expectedStopReason: "no_precedent_cited",
-      },
-      {
-        name: "location-without-behavior",
-        arbiterOutput: {
-          ruling: "ambiguous",
-          agrees_with: "builder",
-          precedent_cited: "src/memmgr.ts:42",
-          reversible: true,
-          decision: "Unclear whether resize may purge source",
-          reason: "Bare file location without established behavior must not auto-decide.",
-        },
-        expectedStopReason: "no_precedent_cited",
-      },
-      {
-        name: "standard-without-behavior",
-        arbiterOutput: {
-          ruling: "ambiguous",
-          agrees_with: "builder",
-          precedent_cited: "RFC 4180 §2.6",
-          reversible: true,
-          decision: "Unclear whether resize may purge source",
-          reason: "Bare standard provision without established behavior must not auto-decide.",
-        },
-        expectedStopReason: "no_precedent_cited",
-      },
-      {
-        name: "vague-unlocated-precedent",
-        arbiterOutput: {
-          ruling: "ambiguous",
-          agrees_with: "builder",
-          precedent_cited: "original memmgr resize purges source block",
-          reversible: true,
-          decision: "Unclear whether resize may purge source",
-          reason: "Vague prose without an identifiable code location or standard provision must stop.",
-        },
-        expectedStopReason: "no_precedent_cited",
-      },
-      {
-        name: "silent-question-precedent",
-        arbiterOutput: {
-          ruling: "ambiguous",
-          agrees_with: "builder",
-          precedent_cited: "src/memmgr.ts:42 is silent about whether resize returns null.",
+          precedent_establishes_reading: false,
+          precedent_cited: {
+            kind: "codebase",
+            reference: "src/memmgr.ts:42",
+            behavior: "did not specify what resize returns",
+          },
           reversible: true,
           decision: "Unclear whether resize returns null",
-          reason: "Silence about an unresolved question does not affirm established behavior.",
+          reason: "Referenced code does not establish the chosen reading.",
         },
         expectedStopReason: "no_precedent_cited",
       },
@@ -817,6 +857,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
         arbiterOutput: {
           ruling: "ambiguous",
           agrees_with: "builder",
+          precedent_establishes_reading: true,
           precedent_cited: LEGACY_MEMMGR_PRECEDENT,
           reversible: false,
           decision: "Schema migration drops legacy blocks",
@@ -829,6 +870,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
         arbiterOutput: {
           ruling: "ambiguous",
           agrees_with: "neither",
+          precedent_establishes_reading: true,
           precedent_cited: LEGACY_MEMMGR_PRECEDENT,
           reversible: true,
           decision: "Neither builder nor reviewer matches the standard",
@@ -1010,6 +1052,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
           return {
             ruling: "uphold",
             agrees_with: "reviewer",
+            precedent_establishes_reading: false,
             precedent_cited: null,
             reversible: true,
             decision: "Blocker stands; preserve source contents on resize",
@@ -1126,6 +1169,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
           return {
             ruling: "ambiguous",
             agrees_with: "builder",
+            precedent_establishes_reading: true,
             precedent_cited: LEGACY_MEMMGR_PRECEDENT,
             reversible: true,
             decision: "Allow source purge per original memmgr",
@@ -1227,7 +1271,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
       expect(afterRepair.arbiterRulings).toHaveLength(1);
       expect(afterRepair.arbiterRulings[0]!.recordedSeq).toBe(singleRuling.entry.seq);
       expect(afterRepair.decisionsMade).toHaveLength(1);
-      expect(afterRepair.decisionsMade[0]!.precedentCited).toBe(LEGACY_MEMMGR_PRECEDENT);
+      expect(afterRepair.decisionsMade[0]!.precedentCited).toEqual(LEGACY_MEMMGR_PRECEDENT);
       expect(afterRepair.decisionsMade[0]!.agreesWith).toBe("builder");
       expect(afterRepair.decisionsMade[0]!.agreeingFamilies).toEqual(["anthropic", "google"]);
 
@@ -1258,6 +1302,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
             clientRequestId: "fullsend:forged:no-checker-record",
             ruling: "dismiss",
             agreesWith: "builder",
+            precedentEstablishesReading: false,
             precedentCited: null,
             reversible: true,
             decision: "Forged dismissal",
@@ -1391,7 +1436,12 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
             return {
               ruling: "dismiss",
               agrees_with: "builder",
-              precedent_cited: "src/nulls.ts caller guarantees non-null user",
+              precedent_establishes_reading: true,
+              precedent_cited: {
+                kind: "codebase",
+                reference: "src/nulls.ts:1-3",
+                behavior: "getUserName callers guarantee non-null user",
+              },
               reversible: true,
               decision: "Allow non-null user dereference at line 2",
               reason: "Line 2 caller contract guarantees user is non-null.",
@@ -1400,6 +1450,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
           return {
             ruling: "uphold",
             agrees_with: "reviewer",
+            precedent_establishes_reading: false,
             precedent_cited: null,
             reversible: true,
             decision: "Guard null order at line 6",
@@ -1539,7 +1590,12 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
           return {
             ruling: "dismiss",
             agrees_with: "builder",
-            precedent_cited: "src/values.ts caller guarantees non-null value for fnA",
+            precedent_establishes_reading: true,
+            precedent_cited: {
+              kind: "codebase",
+              reference: "src/values.ts:1-3",
+              behavior: "fnA callers guarantee non-null value",
+            },
             reversible: true,
             decision: "Allow unguarded value.name in fnA",
             reason: "fnA caller guarantees non-null value.",
@@ -1686,7 +1742,12 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
           return {
             ruling: "dismiss",
             agrees_with: "builder",
-            precedent_cited: "src/guarded.ts:2 guards user before dereference",
+            precedent_establishes_reading: true,
+            precedent_cited: {
+              kind: "codebase",
+              reference: "src/guarded.ts:2",
+              behavior: "Null guard returns early before user dereference",
+            },
             reversible: true,
             decision: "Guard at line 2 already protects line 4",
             reason: "Null guard at line 2 prevents null dereference at line 4.",
@@ -1787,6 +1848,312 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
       s1GuardEnv.cleanup();
     }
 
+    // S1 Round 4 / Option A:
+    // (a) Changing a JS/TS private field (`#user = { name: "Ada" }` -> `#user = null`) inside class scope invalidates the dismissal.
+    const s1PrivateEnv = makeTempEnv("s1-private-field-in-scope");
+    const s1PrivateHead1 = s1PrivateEnv.repo.commitChange(
+      "src/user_box.ts",
+      [
+        "export class UserBox {",
+        '  #user: { name: string } | null = { name: "Ada" };',
+        "  getName(): string {",
+        "    return this.#user.name;",
+        "  }",
+        "}",
+        "",
+      ].join("\n"),
+      "initial UserBox with non-null private field",
+    );
+    const s1PrivateHead2 = s1PrivateEnv.repo.commitChange(
+      "src/user_box.ts",
+      [
+        "export class UserBox {",
+        "  #user: { name: string } | null = null;",
+        "  getName(): string {",
+        "    return this.#user.name;",
+        "  }",
+        "}",
+        "",
+      ].join("\n"),
+      "change private field initializer to null",
+    );
+    const s1PrivateHead3 = s1PrivateEnv.repo.commitChange(
+      "src/user_box.ts",
+      [
+        "export class UserBox {",
+        "  #user: { name: string } | null = null;",
+        "  getName(): string {",
+        '    return this.#user?.name ?? "";',
+        "  }",
+        "}",
+        "",
+      ].join("\n"),
+      "guard private field access",
+    );
+    let s1PrivateRevCalls = 0;
+    const s1PrivateFake = startFakeT3Server({
+      requireRegisteredProject: true,
+      outputHandler: (args) => {
+        const title = String(args.title ?? "");
+        if (title.includes("fullsend-arbiter-")) {
+          return {
+            ruling: "dismiss",
+            agrees_with: "builder",
+            precedent_establishes_reading: true,
+            precedent_cited: {
+              kind: "codebase",
+              reference: "src/user_box.ts:2",
+              behavior: "Private #user field is always initialized to a non-null object",
+            },
+            reversible: true,
+            decision: "Allow unguarded this.#user.name while #user is non-null",
+            reason: "Line 2 initializes #user to a non-null object.",
+          } satisfies ArbiterOutput;
+        }
+        s1PrivateRevCalls += 1;
+        if (s1PrivateRevCalls === 1) {
+          return {
+            verdict: "CHANGES",
+            reviewed_base: s1PrivateEnv.repo.baseSha,
+            reviewed_head: s1PrivateHead1,
+            findings: [
+              {
+                id: "B1",
+                severity: "blocker",
+                file: "src/user_box.ts",
+                line: 4,
+                summary: "Missing null check.",
+                claim_challenged: null,
+              },
+              {
+                id: "S1",
+                severity: "should",
+                file: "src/user_box.ts",
+                line: 2,
+                summary: "Adjust default user state",
+                claim_challenged: null,
+              },
+            ],
+          } satisfies ReviewerOutput;
+        }
+        if (s1PrivateRevCalls === 2) {
+          return {
+            verdict: "CHANGES",
+            reviewed_base: s1PrivateEnv.repo.baseSha,
+            reviewed_head: s1PrivateHead2,
+            findings: [
+              {
+                id: "R2-B1",
+                severity: "blocker",
+                file: "src/user_box.ts",
+                line: 4,
+                summary: "Missing null check.",
+                claim_challenged: null,
+              },
+            ],
+          } satisfies ReviewerOutput;
+        }
+        return {
+          verdict: "APPROVE",
+          reviewed_base: s1PrivateEnv.repo.baseSha,
+          reviewed_head: s1PrivateHead3,
+          findings: [],
+        } satisfies ReviewerOutput;
+      },
+    });
+    const s1PrivateClient = new McpClient({ mcpUrl: s1PrivateFake.mcpUrl, token: s1PrivateFake.token });
+    const s1PrivateSeen: Array<{ readonly round: number; readonly ids: ReadonlyArray<string> }> = [];
+    try {
+      await s1PrivateClient.initialize();
+      const privRes = await runReviewLoop({
+        runId: s1PrivateEnv.runPaths.runId,
+        runDir: s1PrivateEnv.runPaths.runDir,
+        repoRoot: s1PrivateEnv.repoDir,
+        baseSha: s1PrivateEnv.repo.baseSha,
+        headSha: s1PrivateHead1,
+        expectedRequestSha256: s1PrivateEnv.requestSha256,
+        lock,
+        capabilities: DEFAULT_FAKE_CAPABILITIES,
+        client: s1PrivateClient,
+        enableArbiter: true,
+        requestBuilderReply: (ctx) => {
+          s1PrivateSeen.push({ round: ctx.round, ids: ctx.reviewOutput.findings.map((f) => f.id) });
+          if (ctx.round === 1) {
+            return {
+              responses: [
+                { finding_id: "B1", action: "dispute", reason: "#user is initialized non-null" },
+                { finding_id: "S1", action: "fix", reason: "" },
+              ],
+            };
+          }
+          return { responses: [{ finding_id: "R2-B1", action: "fix", reason: "" }] };
+        },
+        onFix: (ctx) => ({ proofPassed: true, headSha: ctx.round === 1 ? s1PrivateHead2 : s1PrivateHead3 }),
+      });
+      expect(privRes.status).toBe("approved");
+      if (privRes.status !== "approved") throw new Error("expected approved");
+      expect(privRes.roundsUsed).toBe(3);
+      expect(s1PrivateSeen).toEqual([
+        { round: 1, ids: ["B1", "S1"] },
+        { round: 2, ids: ["R2-B1"] },
+      ]);
+    } finally {
+      await s1PrivateClient.close();
+      s1PrivateFake.stop();
+      s1PrivateEnv.cleanup();
+    }
+
+    // (b) Pure insertion inside the enclosing scope invalidates the settled dismissal (zero exemptions);
+    // pure insertion strictly outside the scope still carries forward.
+    const s1InsertEnv = makeTempEnv("s1-pure-insertion-in-scope");
+    const s1InsertHead1 = s1InsertEnv.repo.commitChange(
+      "src/insert_scope.ts",
+      [
+        "export function render(user: { name: string } | null): string {",
+        "  const prefix = 'hi ';",
+        "  return prefix + user.name;",
+        "}",
+        "",
+      ].join("\n"),
+      "initial render function",
+    );
+    const s1InsertHead2 = s1InsertEnv.repo.commitChange(
+      "src/insert_scope.ts",
+      [
+        "export function render(user: { name: string } | null): string {",
+        "  const prefix = 'hi ';",
+        "  // pure insertion inside scope must still invalidate",
+        "  return prefix + user.name;",
+        "}",
+        "",
+      ].join("\n"),
+      "insert line inside enclosing scope",
+    );
+    const s1InsertHead3 = s1InsertEnv.repo.commitChange(
+      "src/insert_scope.ts",
+      [
+        "export function render(user: { name: string } | null): string {",
+        "  const prefix = 'hi ';",
+        "  // pure insertion inside scope must still invalidate",
+        "  return prefix + (user?.name ?? '');",
+        "}",
+        "",
+      ].join("\n"),
+      "fix dereference after in-scope insertion",
+    );
+    let s1InsertRevCalls = 0;
+    const s1InsertFake = startFakeT3Server({
+      requireRegisteredProject: true,
+      outputHandler: (args) => {
+        const title = String(args.title ?? "");
+        if (title.includes("fullsend-arbiter-")) {
+          return {
+            ruling: "dismiss",
+            agrees_with: "builder",
+            precedent_establishes_reading: true,
+            precedent_cited: {
+              kind: "codebase",
+              reference: "src/insert_scope.ts:1-4",
+              behavior: "render callers validate user before calling",
+            },
+            reversible: true,
+            decision: "Allow unguarded user.name in render",
+            reason: "Caller validates user before calling render.",
+          } satisfies ArbiterOutput;
+        }
+        s1InsertRevCalls += 1;
+        if (s1InsertRevCalls === 1) {
+          return {
+            verdict: "CHANGES",
+            reviewed_base: s1InsertEnv.repo.baseSha,
+            reviewed_head: s1InsertHead1,
+            findings: [
+              {
+                id: "B1",
+                severity: "blocker",
+                file: "src/insert_scope.ts",
+                line: 3,
+                summary: "Missing null check.",
+                claim_challenged: null,
+              },
+              {
+                id: "S1",
+                severity: "should",
+                file: "src/insert_scope.ts",
+                line: 2,
+                summary: "Document prefix",
+                claim_challenged: null,
+              },
+            ],
+          } satisfies ReviewerOutput;
+        }
+        if (s1InsertRevCalls === 2) {
+          return {
+            verdict: "CHANGES",
+            reviewed_base: s1InsertEnv.repo.baseSha,
+            reviewed_head: s1InsertHead2,
+            findings: [
+              {
+                id: "R2-B1",
+                severity: "blocker",
+                file: "src/insert_scope.ts",
+                line: 4,
+                summary: "Missing null check.",
+                claim_challenged: null,
+              },
+            ],
+          } satisfies ReviewerOutput;
+        }
+        return {
+          verdict: "APPROVE",
+          reviewed_base: s1InsertEnv.repo.baseSha,
+          reviewed_head: s1InsertHead3,
+          findings: [],
+        } satisfies ReviewerOutput;
+      },
+    });
+    const s1InsertClient = new McpClient({ mcpUrl: s1InsertFake.mcpUrl, token: s1InsertFake.token });
+    const s1InsertSeen: Array<{ readonly round: number; readonly ids: ReadonlyArray<string> }> = [];
+    try {
+      await s1InsertClient.initialize();
+      const insRes = await runReviewLoop({
+        runId: s1InsertEnv.runPaths.runId,
+        runDir: s1InsertEnv.runPaths.runDir,
+        repoRoot: s1InsertEnv.repoDir,
+        baseSha: s1InsertEnv.repo.baseSha,
+        headSha: s1InsertHead1,
+        expectedRequestSha256: s1InsertEnv.requestSha256,
+        lock,
+        capabilities: DEFAULT_FAKE_CAPABILITIES,
+        client: s1InsertClient,
+        enableArbiter: true,
+        requestBuilderReply: (ctx) => {
+          s1InsertSeen.push({ round: ctx.round, ids: ctx.reviewOutput.findings.map((f) => f.id) });
+          if (ctx.round === 1) {
+            return {
+              responses: [
+                { finding_id: "B1", action: "dispute", reason: "Callers validate user" },
+                { finding_id: "S1", action: "fix", reason: "" },
+              ],
+            };
+          }
+          return { responses: [{ finding_id: "R2-B1", action: "fix", reason: "" }] };
+        },
+        onFix: (ctx) => ({ proofPassed: true, headSha: ctx.round === 1 ? s1InsertHead2 : s1InsertHead3 }),
+      });
+      expect(insRes.status).toBe("approved");
+      if (insRes.status !== "approved") throw new Error("expected approved");
+      expect(insRes.roundsUsed).toBe(3);
+      expect(s1InsertSeen).toEqual([
+        { round: 1, ids: ["B1", "S1"] },
+        { round: 2, ids: ["R2-B1"] },
+      ]);
+    } finally {
+      await s1InsertClient.close();
+      s1InsertFake.stop();
+      s1InsertEnv.cleanup();
+    }
+
     // S2: Dynamic getRoundContext proofSummary persisted on review_round_started survives crash after arbiter checker_completed before arbiter_ruling_recorded.
     const s2Env = makeTempEnv("s2-dynamic-ctx-crash-pre-ruling");
     let s2ArbiterCalls = 0;
@@ -1802,6 +2169,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
           return {
             ruling: "dismiss",
             agrees_with: "builder",
+            precedent_establishes_reading: true,
             precedent_cited: LEGACY_MEMMGR_PRECEDENT,
             reversible: true,
             decision: "Allow source block purge",
@@ -1892,17 +2260,32 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
       s2Env.cleanup();
     }
 
-    // S3 replay: journaled arbiter_ruling_recorded / decision_recorded with non-citation or unclear precedent are rejected on replay.
+    // S3 replay: journaled arbiter_ruling_recorded / decision_recorded with non-establishing or malformed precedent are rejected on replay.
     const s3Env = makeTempEnv("s3-replay-non-citation");
     try {
       const blocker = makeV2W4Blocker("B1");
       const key = computeFindingKey(blocker);
-      for (const [idx, badPrecedent] of [
-        "No precedent exists.",
-        "The existing implementation is unclear.",
-        "src/memmgr.ts:42 is silent about whether resize returns null.",
-        "original memmgr resize purges source block",
-      ].entries()) {
+      const invalidJournalPrecedents: ReadonlyArray<{
+        readonly establishes: boolean;
+        readonly precedentCited: unknown;
+      }> = [
+        { establishes: false, precedentCited: null },
+        {
+          establishes: false,
+          precedentCited: {
+            kind: "codebase",
+            reference: "src/memmgr.ts:42",
+            behavior: "did not specify what resize returns",
+          },
+        },
+        { establishes: true, precedentCited: null },
+        { establishes: true, precedentCited: "src/memmgr.ts:42 purges source block" },
+        {
+          establishes: true,
+          precedentCited: { kind: "codebase", reference: "   ", behavior: "purges source block" },
+        },
+      ];
+      for (const [idx, item] of invalidJournalPrecedents.entries()) {
         appendNextJournalEntry(s3Env.runPaths.journalPath, {
           runId: s3Env.runPaths.runId,
           type: "arbiter_ruling_recorded",
@@ -1925,13 +2308,22 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
             clientRequestId: `fullsend:s3:bad-precedent-${idx}`,
             ruling: "ambiguous",
             agreesWith: "builder",
-            precedentCited: badPrecedent,
+            precedentEstablishesReading: item.establishes,
+            precedentCited: item.precedentCited,
             reversible: true,
             decision: "Invalid auto-decision",
             reason: "No precedent",
             outcome: "decided_for_builder",
           },
         });
+      }
+      for (const [idx, badDecisionPrecedent] of [
+        null,
+        "No precedent exists.",
+        { kind: "codebase", reference: "", behavior: "missing ref" },
+        { kind: "standard", reference: "POSIX realloc", behavior: "   " },
+        { kind: "opinion", reference: "src/memmgr.ts:1", behavior: "bad kind" },
+      ].entries()) {
         appendNextJournalEntry(s3Env.runPaths.journalPath, {
           runId: s3Env.runPaths.runId,
           type: "decision_recorded",
@@ -1943,7 +2335,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
             findingId: "B1",
             findingKey: key,
             decision: "Invalid auto-decision",
-            precedentCited: badPrecedent,
+            precedentCited: badDecisionPrecedent,
             reversible: true,
             agreesWith: "builder",
             agreeingFamilies: ["anthropic", "google"],
@@ -1970,7 +2362,8 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
           return {
             ruling: "ambiguous",
             agrees_with: "reviewer",
-            precedent_cited: "POSIX realloc never frees source on failure",
+            precedent_establishes_reading: true,
+            precedent_cited: POSIX_REALLOC_PRECEDENT,
             reversible: true,
             decision: "Preserve source block on resize",
             reason: "POSIX realloc precedent favors preserving source block.",
@@ -2009,7 +2402,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
       expect(initialStop.replayed).toBe(false);
       expect(initialStop.decisionsMade).toHaveLength(1);
       expect(initialStop.decisionsMade![0]!.decision).toBe("Preserve source block on resize");
-      expect(initialStop.decisionsMade![0]!.precedentCited).toBe("POSIX realloc never frees source on failure");
+      expect(initialStop.decisionsMade![0]!.precedentCited).toEqual(POSIX_REALLOC_PRECEDENT);
 
       const replayedStop = await runReviewLoop({
         runId: s4Env.runPaths.runId,

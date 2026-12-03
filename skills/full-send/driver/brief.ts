@@ -152,6 +152,11 @@ function buildBriefSuffix(params: AssembleBriefParams): string {
       "- Inspect the repository at the checked-out commit and compare behavior against the verbatim request.",
       "- Submit exactly one schema-valid JSON answer via `t3_submit_output`.",
     );
+    if (params.role === "arbiter") {
+      contextLines.push(
+        "- Set `precedent_establishes_reading: true` ONLY when `precedent_cited` (`{ kind: \"codebase\" | \"standard\", reference, behavior }`) cites a concrete source that actually establishes the chosen reading; otherwise set `precedent_establishes_reading: false` (and `precedent_cited: null` if none exists).",
+      );
+    }
     if (params.extraInstructions?.trim()) {
       contextLines.push("", params.extraInstructions.trim());
     }
