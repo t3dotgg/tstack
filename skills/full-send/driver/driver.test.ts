@@ -59,6 +59,7 @@ args = sys.argv[1:]
 if len(args) >= 2 and args[0] == "issue" and args[1] == "create":
     repo = ""
     title = ""
+    body_file = None
     i = 2
     while i < len(args):
         if args[i] == "--repo":
@@ -66,9 +67,13 @@ if len(args) >= 2 and args[0] == "issue" and args[1] == "create":
         elif args[i] == "--title":
             title = args[i + 1]; i += 2
         elif args[i] == "--body-file":
-            i += 2
+            body_file = args[i + 1]; i += 2
         else:
-            i += 1
+            sys.stderr.write(f"unexpected flag in fake-gh issue create: {args[i]}\\n")
+            sys.exit(2)
+    if body_file != "-":
+        sys.stderr.write(f"fake-gh requires --body-file -, got {body_file!r}\\n")
+        sys.exit(2)
     body = sys.stdin.buffer.read().decode("utf-8")
     db = load_db()
     db["create_calls"] += 1
@@ -331,13 +336,20 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
     const filer = new GhIssueFiler({
       runGh: (args, stdin) => {
         if (args[0] === "issue" && args[1] === "create") {
-          expect(args).toContain("--repo");
-          expect(args).toContain("BrettHamlin/tstack");
-          expect(args).toContain("--body-file");
-          expect(args).toContain("-");
-          const titleIdx = args.indexOf("--title");
-          const title = args[titleIdx + 1]!;
-          const body = Buffer.from(stdin ?? new Uint8Array()).toString("utf8");
+          expect(args).toEqual([
+            "issue",
+            "create",
+            "--repo",
+            "BrettHamlin/tstack",
+            "--title",
+            "[fullsend:fs-unit-1] Line 1",
+            "--body-file",
+            "-",
+          ]);
+          const stdinBuf = Buffer.from(stdin ?? new Uint8Array());
+          expect(stdinBuf.equals(reqBytes)).toBe(true);
+          const title = args[5]!;
+          const body = stdinBuf.toString("utf8");
           const number = 77;
           const url = `https://github.com/BrettHamlin/tstack/issues/${number}`;
           stored.push({ number, url, title, body, createdAt: "2026-12-03T12:00:00Z" });
@@ -436,6 +448,7 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
     readonly expectedEvents: ReadonlyArray<string>;
     readonly expectedIssueCreates: number;
     readonly expectedLaunchedThreads: number;
+    readonly expectedMcpTools: ReadonlyArray<string>;
     readonly expectedNextAction:
       | { readonly kind: "run_stage"; readonly stage: "intake" | "issue" | "preflight" | "ready"; readonly recovering: boolean }
       | { readonly kind: "finalize_run" };
@@ -445,6 +458,7 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
       expectedEvents: ["run_created:intake", "worker_started:intake"],
       expectedIssueCreates: 0,
       expectedLaunchedThreads: 0,
+      expectedMcpTools: [],
       expectedNextAction: { kind: "run_stage", stage: "intake", recovering: false },
     },
     {
@@ -452,6 +466,7 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
       expectedEvents: ["run_created:intake", "worker_started:intake", "transition_started:intake"],
       expectedIssueCreates: 0,
       expectedLaunchedThreads: 0,
+      expectedMcpTools: [],
       expectedNextAction: { kind: "run_stage", stage: "intake", recovering: true },
     },
     {
@@ -459,6 +474,7 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
       expectedEvents: ["run_created:intake", "worker_started:intake", "transition_started:intake"],
       expectedIssueCreates: 0,
       expectedLaunchedThreads: 0,
+      expectedMcpTools: [],
       expectedNextAction: { kind: "run_stage", stage: "intake", recovering: true },
     },
     {
@@ -471,6 +487,7 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
       ],
       expectedIssueCreates: 0,
       expectedLaunchedThreads: 0,
+      expectedMcpTools: [],
       expectedNextAction: { kind: "run_stage", stage: "issue", recovering: false },
     },
     {
@@ -484,6 +501,7 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
       ],
       expectedIssueCreates: 0,
       expectedLaunchedThreads: 0,
+      expectedMcpTools: [],
       expectedNextAction: { kind: "run_stage", stage: "issue", recovering: true },
     },
     {
@@ -497,6 +515,7 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
       ],
       expectedIssueCreates: 1,
       expectedLaunchedThreads: 0,
+      expectedMcpTools: [],
       expectedNextAction: { kind: "run_stage", stage: "issue", recovering: true },
     },
     {
@@ -511,6 +530,7 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
       ],
       expectedIssueCreates: 1,
       expectedLaunchedThreads: 0,
+      expectedMcpTools: [],
       expectedNextAction: { kind: "run_stage", stage: "preflight", recovering: false },
     },
     {
@@ -526,6 +546,7 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
       ],
       expectedIssueCreates: 1,
       expectedLaunchedThreads: 0,
+      expectedMcpTools: [],
       expectedNextAction: { kind: "run_stage", stage: "preflight", recovering: true },
     },
     {
@@ -541,6 +562,7 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
       ],
       expectedIssueCreates: 1,
       expectedLaunchedThreads: 0,
+      expectedMcpTools: ["orchestrator_capabilities"],
       expectedNextAction: { kind: "run_stage", stage: "preflight", recovering: true },
     },
     {
@@ -557,6 +579,7 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
       ],
       expectedIssueCreates: 1,
       expectedLaunchedThreads: 0,
+      expectedMcpTools: ["orchestrator_capabilities"],
       expectedNextAction: { kind: "run_stage", stage: "ready", recovering: false },
     },
     {
@@ -574,6 +597,7 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
       ],
       expectedIssueCreates: 1,
       expectedLaunchedThreads: 0,
+      expectedMcpTools: ["orchestrator_capabilities"],
       expectedNextAction: { kind: "run_stage", stage: "ready", recovering: true },
     },
     {
@@ -592,6 +616,7 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
       ],
       expectedIssueCreates: 1,
       expectedLaunchedThreads: 1,
+      expectedMcpTools: ["orchestrator_capabilities", "t3_thread_launch"],
       expectedNextAction: { kind: "run_stage", stage: "ready", recovering: true },
     },
     {
@@ -610,6 +635,7 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
       ],
       expectedIssueCreates: 1,
       expectedLaunchedThreads: 1,
+      expectedMcpTools: ["orchestrator_capabilities", "t3_thread_launch", "t3_thread_wait"],
       expectedNextAction: { kind: "run_stage", stage: "ready", recovering: true },
     },
     {
@@ -629,6 +655,7 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
       ],
       expectedIssueCreates: 1,
       expectedLaunchedThreads: 1,
+      expectedMcpTools: ["orchestrator_capabilities", "t3_thread_launch", "t3_thread_wait"],
       expectedNextAction: { kind: "finalize_run" },
     },
   ];
@@ -685,6 +712,7 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
             expect(readRawJournalEvents(init.runPaths.journalPath)).toEqual([...spec.expectedEvents]);
             expect(readGhCreateCalls(ghDbPath)).toBe(spec.expectedIssueCreates);
             expect(fakeT3.launchedThreads.length).toBe(spec.expectedLaunchedThreads);
+            expect(fakeT3.calls.map((c) => c.toolName)).toEqual([...spec.expectedMcpTools]);
           },
         });
 
@@ -791,6 +819,10 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
           ]);
           expect(readGhCreateCalls(ghDbPath)).toBe(1);
           expect(fakeT3.launchedThreads.length).toBe(1);
+          expect(fakeT3.calls.map((c) => c.toolName)).toEqual([
+            "orchestrator_capabilities",
+            "t3_thread_launch",
+          ]);
         },
       });
 
