@@ -508,6 +508,7 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
     expect(
       validateCheckerOutput("arbiter", {
         ruling: "uphold",
+        agrees_with: "reviewer",
         precedent_cited: "RFC 4180 §2.6",
         reversible: true,
         decision: "Keep blocker; support multiline quoted fields",

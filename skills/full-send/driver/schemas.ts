@@ -44,8 +44,12 @@ export interface IntegrityJudgeOutput {
   readonly rulings: ReadonlyArray<IntegrityRuling>;
 }
 
+export const ARBITER_AGREES_WITH = ["builder", "reviewer", "neither"] as const;
+export type ArbiterAgreesWith = (typeof ARBITER_AGREES_WITH)[number];
+
 export interface ArbiterOutput {
   readonly ruling: "uphold" | "dismiss" | "ambiguous";
+  readonly agrees_with: ArbiterAgreesWith;
   readonly precedent_cited: string | null;
   readonly reversible: boolean;
   readonly decision: string;
@@ -165,9 +169,10 @@ const INTEGRITY_JUDGE_SCHEMA: Readonly<Record<string, unknown>> = {
 const ARBITER_SCHEMA: Readonly<Record<string, unknown>> = {
   type: "object",
   additionalProperties: false,
-  required: ["ruling", "precedent_cited", "reversible", "decision", "reason"],
+  required: ["ruling", "agrees_with", "precedent_cited", "reversible", "decision", "reason"],
   properties: {
     ruling: { type: "string", enum: ["uphold", "dismiss", "ambiguous"] },
+    agrees_with: { type: "string", enum: ["builder", "reviewer", "neither"] },
     precedent_cited: { type: ["string", "null"] },
     reversible: { type: "boolean" },
     decision: { type: "string" },
@@ -458,7 +463,7 @@ function validateArbiterOutput(output: unknown): ArbiterOutput {
   const obj = asPlainObject(
     output,
     "output",
-    ["ruling", "precedent_cited", "reversible", "decision", "reason"],
+    ["ruling", "agrees_with", "precedent_cited", "reversible", "decision", "reason"],
     errors,
   );
   if (!obj) throw new CheckerOutputValidationError("arbiter", errors);
@@ -468,12 +473,22 @@ function validateArbiterOutput(output: unknown): ArbiterOutput {
     errors.push("ruling must be 'uphold', 'dismiss', or 'ambiguous'");
   }
 
+  const agreesWith = obj.agrees_with;
+  if (agreesWith !== "builder" && agreesWith !== "reviewer" && agreesWith !== "neither") {
+    errors.push("agrees_with must be 'builder', 'reviewer', or 'neither'");
+  } else if (ruling === "uphold" && agreesWith !== "reviewer") {
+    errors.push("agrees_with must be 'reviewer' when ruling is 'uphold'");
+  } else if (ruling === "dismiss" && agreesWith !== "builder") {
+    errors.push("agrees_with must be 'builder' when ruling is 'dismiss'");
+  }
+
   let precedentCited: string | null = null;
   if (obj.precedent_cited !== null) {
-    if (typeof obj.precedent_cited !== "string" || obj.precedent_cited.trim().length === 0) {
-      errors.push("precedent_cited must be a non-empty string or null");
+    if (typeof obj.precedent_cited !== "string") {
+      errors.push("precedent_cited must be a string or null");
     } else {
-      precedentCited = obj.precedent_cited;
+      const trimmed = obj.precedent_cited.trim();
+      precedentCited = trimmed.length > 0 ? trimmed : null;
     }
   }
 
@@ -487,6 +502,7 @@ function validateArbiterOutput(output: unknown): ArbiterOutput {
   if (errors.length > 0) throw new CheckerOutputValidationError("arbiter", errors);
   return {
     ruling: ruling as "uphold" | "dismiss" | "ambiguous",
+    agrees_with: agreesWith as ArbiterAgreesWith,
     precedent_cited: precedentCited,
     reversible: obj.reversible as boolean,
     decision,

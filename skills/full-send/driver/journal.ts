@@ -17,11 +17,11 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import type { BuilderFindingResponse, ReviewerFinding } from "./schemas.ts";
+import type { ArbiterAgreesWith, BuilderFindingResponse, ReviewerFinding } from "./schemas.ts";
 import type { ModelSelection } from "./t3.ts";
 
 export const SKELETON_STAGES = ["intake", "issue", "preflight", "ready"] as const;
-export const JOURNAL_STAGES = [...SKELETON_STAGES, "checker", "key", "review"] as const;
+export const JOURNAL_STAGES = [...SKELETON_STAGES, "checker", "key", "review", "arbiter"] as const;
 export type JournalStage = (typeof JOURNAL_STAGES)[number];
 
 export type JournalEventType =
@@ -39,9 +39,12 @@ export type JournalEventType =
   | "key_stage_decided"
   | "review_round_started"
   | "review_round_completed"
+  | "review_loop_approved"
   | "builder_reply_requested"
   | "builder_reply_rejected"
   | "builder_reply_recorded"
+  | "arbiter_ruling_recorded"
+  | "decision_recorded"
   | "fix_completed"
   | "stage_stopped"
   | "run_completed"
@@ -203,6 +206,55 @@ export interface StageStopRecord {
   readonly stoppedAt: string;
 }
 
+export type ArbiterRulingOutcome =
+  | "upheld"
+  | "dismissed"
+  | "decided_for_builder"
+  | "decided_for_reviewer"
+  | "stopped_ambiguous";
+
+export interface ArbiterRulingRecord {
+  readonly round: number;
+  readonly headSha: string;
+  readonly findingId: string;
+  readonly findingKey: string;
+  readonly finding: ReviewerFinding;
+  readonly builderReason: string;
+  readonly arbiterProvider: string;
+  readonly arbiterModel: string;
+  readonly arbiterFamily: string;
+  readonly builderFamily: string;
+  readonly reviewerFamily: string;
+  readonly briefId: string;
+  readonly briefSha256: string;
+  readonly clientRequestId: string;
+  readonly ruling: "uphold" | "dismiss" | "ambiguous";
+  readonly agreesWith: ArbiterAgreesWith;
+  readonly precedentCited: string | null;
+  readonly reversible: boolean;
+  readonly decision: string;
+  readonly reason: string;
+  readonly outcome: ArbiterRulingOutcome;
+  readonly recordedSeq: number;
+  readonly recordedAt: string;
+}
+
+export interface RecordedDecisionRecord {
+  readonly round: number;
+  readonly headSha: string;
+  readonly findingId: string;
+  readonly findingKey: string;
+  readonly decision: string;
+  readonly precedentCited: string;
+  readonly reversible: true;
+  readonly agreesWith: "builder" | "reviewer";
+  readonly agreeingFamilies: readonly [string, string];
+  readonly arbiterModel: string;
+  readonly reason: string;
+  readonly recordedSeq: number;
+  readonly recordedAt: string;
+}
+
 export interface ReviewLoopRecord {
   readonly maxRounds?: number;
   readonly baseSha?: string;
@@ -212,6 +264,7 @@ export interface ReviewLoopRecord {
     readonly round: number;
     readonly headSha: string;
     readonly briefSha256: string;
+    readonly clearedBySettledDismissals?: boolean;
   };
   readonly stopped?: StageStopRecord;
 }
@@ -247,6 +300,9 @@ export interface ReplayedRunState {
   readonly checkers: Readonly<Record<string, CheckerRunRecord>>;
   readonly keyStage?: KeyStageRecord;
   readonly reviewLoop?: ReviewLoopRecord;
+  readonly arbiterRulings: ReadonlyArray<ArbiterRulingRecord>;
+  readonly settledDismissals: ReadonlyArray<ArbiterRulingRecord>;
+  readonly decisionsMade: ReadonlyArray<RecordedDecisionRecord>;
   readonly stopped?: StageStopRecord;
 }
 
@@ -297,9 +353,12 @@ const VALID_EVENT_TYPES = new Set<string>([
   "key_stage_decided",
   "review_round_started",
   "review_round_completed",
+  "review_loop_approved",
   "builder_reply_requested",
   "builder_reply_rejected",
   "builder_reply_recorded",
+  "arbiter_ruling_recorded",
+  "decision_recorded",
   "fix_completed",
   "stage_stopped",
   "run_completed",
@@ -735,6 +794,169 @@ function parsePersistedReviewContext(raw: unknown): PersistedReviewContext | und
   return ctx as PersistedReviewContext;
 }
 
+function parseReviewerFinding(raw: unknown): ReviewerFinding | undefined {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
+  const o = raw as Record<string, unknown>;
+  if (
+    typeof o.id !== "string" ||
+    o.id.trim().length === 0 ||
+    (o.severity !== "blocker" && o.severity !== "should" && o.severity !== "nit") ||
+    typeof o.file !== "string" ||
+    o.file.trim().length === 0 ||
+    (o.line !== null && (typeof o.line !== "number" || !Number.isInteger(o.line) || o.line < 1)) ||
+    typeof o.summary !== "string" ||
+    o.summary.trim().length === 0 ||
+    (o.claim_challenged !== null && typeof o.claim_challenged !== "string")
+  ) {
+    return undefined;
+  }
+  return {
+    id: o.id,
+    severity: o.severity,
+    file: o.file,
+    line: o.line,
+    summary: o.summary,
+    claim_challenged: o.claim_challenged,
+  };
+}
+
+function expectedOutcomeForArbiterRuling(
+  ruling: "uphold" | "dismiss" | "ambiguous",
+  agreesWith: ArbiterAgreesWith,
+  precedentCited: string | null,
+  reversible: boolean,
+): ArbiterRulingOutcome | null {
+  if (ruling === "uphold") return agreesWith === "reviewer" ? "upheld" : null;
+  if (ruling === "dismiss") return agreesWith === "builder" ? "dismissed" : null;
+  const hasPrecedent = typeof precedentCited === "string" && precedentCited.trim().length > 0;
+  if (hasPrecedent && reversible && agreesWith === "builder") return "decided_for_builder";
+  if (hasPrecedent && reversible && agreesWith === "reviewer") return "decided_for_reviewer";
+  return "stopped_ambiguous";
+}
+
+function parseArbiterRulingRecord(entry: JournalEntry): ArbiterRulingRecord | undefined {
+  const p = entry.payload;
+  const round = typeof p.round === "number" && Number.isInteger(p.round) && p.round >= 1 ? p.round : undefined;
+  const finding = parseReviewerFinding(p.finding);
+  const ruling = p.ruling === "uphold" || p.ruling === "dismiss" || p.ruling === "ambiguous" ? p.ruling : undefined;
+  const agreesWith =
+    p.agreesWith === "builder" || p.agreesWith === "reviewer" || p.agreesWith === "neither"
+      ? p.agreesWith
+      : undefined;
+  const precedentCited =
+    p.precedentCited === null
+      ? null
+      : typeof p.precedentCited === "string" && p.precedentCited.trim().length > 0
+        ? p.precedentCited.trim()
+        : p.precedentCited === "" || (typeof p.precedentCited === "string" && p.precedentCited.trim().length === 0)
+          ? null
+          : undefined;
+  if (
+    round === undefined ||
+    !finding ||
+    !ruling ||
+    !agreesWith ||
+    precedentCited === undefined ||
+    typeof p.headSha !== "string" ||
+    typeof p.findingId !== "string" ||
+    p.findingId !== finding.id ||
+    typeof p.findingKey !== "string" ||
+    p.findingKey.trim().length === 0 ||
+    typeof p.builderReason !== "string" ||
+    typeof p.arbiterProvider !== "string" ||
+    typeof p.arbiterModel !== "string" ||
+    typeof p.arbiterFamily !== "string" ||
+    typeof p.builderFamily !== "string" ||
+    typeof p.reviewerFamily !== "string" ||
+    typeof p.briefId !== "string" ||
+    typeof p.briefSha256 !== "string" ||
+    typeof p.clientRequestId !== "string" ||
+    typeof p.reversible !== "boolean" ||
+    typeof p.decision !== "string" ||
+    p.decision.trim().length === 0 ||
+    typeof p.reason !== "string" ||
+    p.reason.trim().length === 0 ||
+    typeof p.outcome !== "string"
+  ) {
+    return undefined;
+  }
+  if (p.arbiterFamily === p.builderFamily || p.arbiterFamily === p.reviewerFamily) {
+    return undefined;
+  }
+  const expectedOutcome = expectedOutcomeForArbiterRuling(ruling, agreesWith, precedentCited, p.reversible);
+  if (expectedOutcome === null || p.outcome !== expectedOutcome) {
+    return undefined;
+  }
+  return {
+    round,
+    headSha: p.headSha,
+    findingId: p.findingId,
+    findingKey: p.findingKey,
+    finding,
+    builderReason: p.builderReason,
+    arbiterProvider: p.arbiterProvider,
+    arbiterModel: p.arbiterModel,
+    arbiterFamily: p.arbiterFamily,
+    builderFamily: p.builderFamily,
+    reviewerFamily: p.reviewerFamily,
+    briefId: p.briefId,
+    briefSha256: p.briefSha256,
+    clientRequestId: p.clientRequestId,
+    ruling,
+    agreesWith,
+    precedentCited,
+    reversible: p.reversible,
+    decision: p.decision,
+    reason: p.reason,
+    outcome: expectedOutcome,
+    recordedSeq: entry.seq,
+    recordedAt: entry.ts,
+  };
+}
+
+function parseRecordedDecisionRecord(entry: JournalEntry): RecordedDecisionRecord | undefined {
+  const p = entry.payload;
+  const round = typeof p.round === "number" && Number.isInteger(p.round) && p.round >= 1 ? p.round : undefined;
+  if (
+    round === undefined ||
+    typeof p.headSha !== "string" ||
+    typeof p.findingId !== "string" ||
+    typeof p.findingKey !== "string" ||
+    typeof p.decision !== "string" ||
+    p.decision.trim().length === 0 ||
+    typeof p.precedentCited !== "string" ||
+    p.precedentCited.trim().length === 0 ||
+    p.reversible !== true ||
+    (p.agreesWith !== "builder" && p.agreesWith !== "reviewer") ||
+    !Array.isArray(p.agreeingFamilies) ||
+    p.agreeingFamilies.length !== 2 ||
+    typeof p.agreeingFamilies[0] !== "string" ||
+    typeof p.agreeingFamilies[1] !== "string" ||
+    p.agreeingFamilies[0].trim().length === 0 ||
+    p.agreeingFamilies[1].trim().length === 0 ||
+    p.agreeingFamilies[0] === p.agreeingFamilies[1] ||
+    typeof p.arbiterModel !== "string" ||
+    typeof p.reason !== "string"
+  ) {
+    return undefined;
+  }
+  return {
+    round,
+    headSha: p.headSha,
+    findingId: p.findingId,
+    findingKey: p.findingKey,
+    decision: p.decision,
+    precedentCited: p.precedentCited.trim(),
+    reversible: true,
+    agreesWith: p.agreesWith,
+    agreeingFamilies: [p.agreeingFamilies[0], p.agreeingFamilies[1]] as const,
+    arbiterModel: p.arbiterModel,
+    reason: p.reason,
+    recordedSeq: entry.seq,
+    recordedAt: entry.ts,
+  };
+}
+
 export function replayJournal(journalPath: string): ReplayResult {
   const parsed = parseJournalFile(journalPath);
   if (parsed.entries.length === 0) {
@@ -779,6 +1001,8 @@ export function replayJournal(journalPath: string): ReplayResult {
   let reviewApproved: ReviewLoopRecord["approved"];
   let reviewStopped: StageStopRecord | undefined;
   const reviewRounds = new Map<number, ReviewRoundRecord>();
+  const arbiterRulings: ArbiterRulingRecord[] = [];
+  const decisionsMade: RecordedDecisionRecord[] = [];
 
   for (const entry of parsed.entries) {
     const p = entry.payload;
@@ -1012,6 +1236,38 @@ export function replayJournal(journalPath: string): ReplayResult {
         }
         break;
       }
+      case "review_loop_approved": {
+        const round = typeof p.round === "number" && Number.isInteger(p.round) && p.round >= 1 ? p.round : undefined;
+        if (
+          round !== undefined &&
+          typeof p.headSha === "string" &&
+          p.headSha.length > 0 &&
+          typeof p.briefSha256 === "string" &&
+          p.briefSha256.length > 0
+        ) {
+          reviewApproved = {
+            round,
+            headSha: p.headSha,
+            briefSha256: p.briefSha256,
+            ...(p.clearedBySettledDismissals === true ? { clearedBySettledDismissals: true } : {}),
+          };
+        }
+        break;
+      }
+      case "arbiter_ruling_recorded": {
+        const rec = parseArbiterRulingRecord(entry);
+        if (rec) {
+          arbiterRulings.push(rec);
+        }
+        break;
+      }
+      case "decision_recorded": {
+        const rec = parseRecordedDecisionRecord(entry);
+        if (rec) {
+          decisionsMade.push(rec);
+        }
+        break;
+      }
       case "builder_reply_requested": {
         const round = typeof p.round === "number" && Number.isInteger(p.round) && p.round >= 1 ? p.round : undefined;
         const attempt =
@@ -1173,6 +1429,10 @@ export function replayJournal(journalPath: string): ReplayResult {
         }
       : undefined;
 
+  const settledDismissals = arbiterRulings.filter(
+    (r) => r.outcome === "dismissed" || r.outcome === "decided_for_builder",
+  );
+
   return {
     state: {
       runId: first.runId,
@@ -1205,6 +1465,9 @@ export function replayJournal(journalPath: string): ReplayResult {
       checkers,
       ...(keyStage ? { keyStage } : {}),
       ...(reviewLoop ? { reviewLoop } : {}),
+      arbiterRulings,
+      settledDismissals,
+      decisionsMade,
       ...(stopped ? { stopped } : {}),
     },
     nextAction,

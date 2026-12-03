@@ -1,14 +1,27 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import {
+  assertThirdFamilyArbiter,
+  computeFindingKey,
+  filterSettledDismissals,
+  findUpheldRulingOnHead,
+  formatDecisionMadeForYou,
+  formatSettledDismissalForBrief,
+  isVerifiedSettledDismissal,
+  resolveDisputesWithArbiter,
+  UpheldBlockerRedisputeError,
+} from "./arbiter.ts";
 import { assembleBrief, verifyBriefIntegrity } from "./brief.ts";
 import { runChecker } from "./checker.ts";
 import {
   appendNextJournalEntry,
+  type ArbiterRulingRecord,
   type KeyStageDecision,
   type KeyStageRecord,
   type KeyWriterDecisionSummary,
   parseJournalFile,
   type PersistedReviewContext,
+  type RecordedDecisionRecord,
   repairJournalTail,
   replayJournal,
   type ReplayedRunState,
@@ -165,6 +178,7 @@ export interface RunReviewLoopParams extends ReviewRoundContext {
   readonly requestBuilderReply?: BuilderReplyProvider;
   readonly onFix?: FixHandler;
   readonly onDispute?: DisputeHandler;
+  readonly enableArbiter?: boolean;
   readonly getRoundContext?: (info: {
     readonly round: number;
     readonly headSha: string;
@@ -181,6 +195,8 @@ export type RunReviewLoopResult =
       readonly headSha: string;
       readonly reviewOutput: ReviewerOutput;
       readonly briefSha256: string;
+      readonly settledFindings?: ReadonlyArray<ReviewerFinding>;
+      readonly decisionsMade?: ReadonlyArray<RecordedDecisionRecord>;
       readonly replayed: boolean;
     }
   | {
@@ -199,6 +215,7 @@ export type RunReviewLoopResult =
       readonly headSha: string;
       readonly openFindings: ReadonlyArray<ReviewerFinding>;
       readonly details?: Readonly<Record<string, unknown>>;
+      readonly decisionsMade?: ReadonlyArray<RecordedDecisionRecord>;
       readonly replayed: boolean;
     };
 
@@ -560,6 +577,7 @@ function recordStageStop(
   headSha: string,
   openFindings: ReadonlyArray<ReviewerFinding>,
   details?: Readonly<Record<string, unknown>>,
+  decisionsMade?: ReadonlyArray<RecordedDecisionRecord>,
 ): RunReviewLoopResult {
   appendNextJournalEntry(journalPath, {
     runId,
@@ -581,8 +599,31 @@ function recordStageStop(
     headSha,
     openFindings,
     ...(details ? { details } : {}),
+    ...(decisionsMade && decisionsMade.length > 0 ? { decisionsMade } : {}),
     replayed: false,
   };
+}
+
+function verifiedSettledDismissalsForBrief(
+  state: ReplayedRunState | undefined,
+  lock: LockFile,
+): ReadonlyArray<ArbiterRulingRecord> {
+  if (!state) return [];
+  return state.settledDismissals.filter((r) => isVerifiedSettledDismissal(r, lock, state.checkers));
+}
+
+function priorSettledDismissalsForRound(
+  state: ReplayedRunState | undefined,
+  round: number,
+  roundStartedSeq: number | undefined,
+  lock: LockFile,
+): ReadonlyArray<ArbiterRulingRecord> {
+  if (!state) return [];
+  return state.settledDismissals.filter(
+    (r) =>
+      isVerifiedSettledDismissal(r, lock, state.checkers) &&
+      (r.round < round || (roundStartedSeq !== undefined && r.recordedSeq < roundStartedSeq)),
+  );
 }
 
 function toPersistedReviewContext(ctx: ReviewRoundContext): PersistedReviewContext {
@@ -605,7 +646,13 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
   if (!FULL_SHA_RE.test(params.headSha)) {
     throw new Error(`Invalid headSha '${params.headSha}' (expected 40-hex commit SHA).`);
   }
+  if (params.enableArbiter && params.onDispute) {
+    throw new Error("Cannot specify both enableArbiter=true and a custom onDispute handler.");
+  }
   assertCrossFamilyReviewerAndBuilder(params.lock);
+  if (params.enableArbiter) {
+    assertThirdFamilyArbiter(params.lock);
+  }
   const maxRounds = resolveReviewerMaxRounds(params.lock);
 
   const requestPath = params.requestPath ?? join(params.runDir, "request.txt");
@@ -633,6 +680,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
     if (existingLoop.stopped) {
       const stop = existingLoop.stopped;
       const completedCount = existingLoop.rounds.filter((r) => r.status === "completed").length;
+      const decisionsMade = replayed?.decisionsMade ?? [];
       return {
         status: "stopped",
         reason: stop.reason,
@@ -640,6 +688,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
         headSha: stop.headSha ?? existingLoop.currentHeadSha ?? params.headSha,
         openFindings: stop.openFindings ?? [],
         ...(stop.details ? { details: stop.details } : {}),
+        ...(decisionsMade.length > 0 ? { decisionsMade } : {}),
         replayed: true,
       };
     }
@@ -649,6 +698,42 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
         throw new Error("Journaled approved review state is missing its completed round record.");
       }
       const reviewOutput = reconstructValidatedReviewerOutput(approvedRound, params.baseSha);
+      const decisionsMade = replayed?.decisionsMade ?? [];
+      if (existingLoop.approved.clearedBySettledDismissals) {
+        if (
+          approvedRound.headSha !== existingLoop.approved.headSha ||
+          approvedRound.briefSha256 !== existingLoop.approved.briefSha256
+        ) {
+          throw new Error("Journaled settled-dismissal approval disagrees with its completed review round.");
+        }
+        const priorSettled = priorSettledDismissalsForRound(
+          replayed,
+          approvedRound.round,
+          approvedRound.startedSeq,
+          params.lock,
+        );
+        const { activeFindings, settledFindings } = filterSettledDismissals(
+          reviewOutput.findings,
+          priorSettled,
+          params.lock,
+          replayed?.checkers,
+        );
+        if (activeFindings.length > 0) {
+          throw new Error(
+            "Journaled settled-dismissal approval has unsettled findings or unverified arbiter rulings.",
+          );
+        }
+        return {
+          status: "approved",
+          roundsUsed: approvedRound.round,
+          headSha: approvedRound.headSha,
+          reviewOutput,
+          briefSha256: approvedRound.briefSha256,
+          settledFindings: settledFindings.map((s) => s.finding),
+          ...(decisionsMade.length > 0 ? { decisionsMade } : {}),
+          replayed: true,
+        };
+      }
       if (reviewOutput.verdict !== "APPROVE") {
         throw new Error("Journaled approved review round does not have verdict 'APPROVE'.");
       }
@@ -658,21 +743,34 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
         headSha: approvedRound.headSha,
         reviewOutput,
         briefSha256: approvedRound.briefSha256,
+        ...(decisionsMade.length > 0 ? { decisionsMade } : {}),
         replayed: true,
       };
     }
 
-    const maxedOutRound = existingLoop.rounds.find(
-      (r) => r.round >= maxRounds && r.status === "completed" && r.verdict === "CHANGES",
-    );
+    const maxedOutRound = existingLoop.rounds.find((r) => {
+      if (r.round < maxRounds || r.status !== "completed" || r.verdict !== "CHANGES") return false;
+      const prior = priorSettledDismissalsForRound(replayed, r.round, r.startedSeq, params.lock);
+      const { activeFindings } = filterSettledDismissals(r.findings ?? [], prior, params.lock, replayed?.checkers);
+      return activeFindings.length > 0;
+    });
     if (maxedOutRound) {
+      const prior = priorSettledDismissalsForRound(replayed, maxedOutRound.round, maxedOutRound.startedSeq, params.lock);
+      const { activeFindings } = filterSettledDismissals(
+        maxedOutRound.findings ?? [],
+        prior,
+        params.lock,
+        replayed?.checkers,
+      );
       return recordStageStop(
         journalPath,
         params.runId,
         "review_round_limit_reached",
         maxedOutRound.round,
         maxedOutRound.headSha,
-        maxedOutRound.findings ?? [],
+        activeFindings,
+        undefined,
+        replayed?.decisionsMade,
       );
     }
 
@@ -688,6 +786,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
           lastRound.fix.newHeadSha,
           lastRound.findings ?? [],
           { failureReason },
+          replayed?.decisionsMade,
         );
       }
       if (lastRound.fix?.proofPassed) {
@@ -699,6 +798,8 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
             lastRound.round,
             lastRound.fix.newHeadSha,
             lastRound.findings ?? [],
+            undefined,
+            replayed?.decisionsMade,
           );
         }
         startRound = lastRound.round + 1;
@@ -717,6 +818,15 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
   for (let round = startRound; round <= maxRounds; round += 1) {
     const activeResume = resumingRound && resumingRound.round === round ? resumingRound : undefined;
     resumingRound = undefined;
+    let roundStartedSeq: number | undefined = activeResume?.startedSeq;
+    let roundContext: ReviewRoundContext = latestFixContext ?? {
+      diffCommand: params.diffCommand,
+      proofSummary: params.proofSummary,
+      sweepGroups: params.sweepGroups,
+      integrityRulings: params.integrityRulings,
+      builderClaims: params.builderClaims,
+      extraInstructions: params.extraInstructions,
+    };
 
     let reviewOutput: ReviewerOutput;
     let briefSha256: string;
@@ -757,14 +867,12 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
         };
       } else {
         const dynamicCtx = await params.getRoundContext?.({ round, headSha: currentHeadSha });
-        const effectiveCtx: ReviewRoundContext = dynamicCtx ?? latestFixContext ?? {
-          diffCommand: params.diffCommand,
-          proofSummary: params.proofSummary,
-          sweepGroups: params.sweepGroups,
-          integrityRulings: params.integrityRulings,
-          builderClaims: params.builderClaims,
-          extraInstructions: params.extraInstructions,
-        };
+        const effectiveCtx: ReviewRoundContext = dynamicCtx ?? roundContext;
+        roundContext = effectiveCtx;
+
+        const preRoundState = readJournalStateIfPresent(journalPath);
+        const verifiedSettledForBrief = verifiedSettledDismissalsForBrief(preRoundState, params.lock);
+        const verifiedDecisionsForBrief = preRoundState?.decisionsMade ?? [];
 
         const briefId = `review-round-${round}-${currentHeadSha.slice(0, 12)}`;
         const brief = assembleBrief({
@@ -779,12 +887,18 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
           proofSummary: effectiveCtx.proofSummary,
           sweepGroups: effectiveCtx.sweepGroups,
           integrityRulings: effectiveCtx.integrityRulings,
+          ...(verifiedSettledForBrief.length > 0
+            ? { settledDismissals: verifiedSettledForBrief.map(formatSettledDismissalForBrief) }
+            : {}),
+          ...(verifiedDecisionsForBrief.length > 0
+            ? { decisionsMade: verifiedDecisionsForBrief.map(formatDecisionMadeForYou) }
+            : {}),
           builderClaims: effectiveCtx.builderClaims,
           extraInstructions: effectiveCtx.extraInstructions,
         });
 
         if (!activeResume) {
-          appendNextJournalEntry(journalPath, {
+          const startedEntry = appendNextJournalEntry(journalPath, {
             runId: params.runId,
             type: "review_round_started",
             stage: "review",
@@ -798,6 +912,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
               briefSha256: brief.briefSha256,
             },
           });
+          roundStartedSeq = startedEntry.seq;
         }
 
         briefRef = {
@@ -848,6 +963,9 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
       });
     }
 
+    const postReviewState = readJournalStateIfPresent(journalPath);
+    const verifiedDecisions = postReviewState?.decisionsMade ?? [];
+
     if (reviewOutput.verdict === "APPROVE") {
       return {
         status: "approved",
@@ -855,6 +973,41 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
         headSha: currentHeadSha,
         reviewOutput,
         briefSha256,
+        ...(verifiedDecisions.length > 0 ? { decisionsMade: verifiedDecisions } : {}),
+        replayed: false,
+      };
+    }
+
+    // Carry forward verified journaled settled dismissals BEFORE round-limit checks or invoking builder/arbiter.
+    const priorSettled = priorSettledDismissalsForRound(postReviewState, round, roundStartedSeq, params.lock);
+    const { activeFindings, settledFindings } = filterSettledDismissals(
+      reviewOutput.findings,
+      priorSettled,
+      params.lock,
+      postReviewState?.checkers,
+    );
+    if (activeFindings.length === 0) {
+      appendNextJournalEntry(journalPath, {
+        runId: params.runId,
+        type: "review_loop_approved",
+        stage: "review",
+        transitionId: `${params.runId}:review:round-${round}:approved`,
+        payload: {
+          round,
+          headSha: currentHeadSha,
+          briefSha256,
+          clearedBySettledDismissals: true,
+          settledFindingKeys: settledFindings.map((s) => s.ruling.findingKey),
+        },
+      });
+      return {
+        status: "approved",
+        roundsUsed: round,
+        headSha: currentHeadSha,
+        reviewOutput,
+        briefSha256,
+        settledFindings: settledFindings.map((s) => s.finding),
+        ...(verifiedDecisions.length > 0 ? { decisionsMade: verifiedDecisions } : {}),
         replayed: false,
       };
     }
@@ -867,13 +1020,18 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
         "review_round_limit_reached",
         round,
         currentHeadSha,
-        reviewOutput.findings,
+        activeFindings,
+        undefined,
+        verifiedDecisions,
       );
     }
 
+    const activeReviewOutput: ReviewerOutput =
+      settledFindings.length > 0 ? { ...reviewOutput, findings: activeFindings } : reviewOutput;
+
     let responses: ReadonlyArray<BuilderFindingResponse>;
     if (activeResume?.builderReply) {
-      responses = validateBuilderReply({ responses: activeResume.builderReply }, reviewOutput.findings).responses;
+      responses = validateBuilderReply({ responses: activeResume.builderReply }, activeFindings).responses;
     } else {
       let pendingAttempt: { readonly attempt: number; readonly clientRequestId: string } | undefined;
       let rawReply: unknown;
@@ -883,7 +1041,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
           round,
           baseSha: params.baseSha,
           headSha: currentHeadSha,
-          reviewOutput,
+          reviewOutput: activeReviewOutput,
           briefSha256,
           outputSchema: getBuilderReplyOutputSchema(),
         });
@@ -924,7 +1082,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
             runId: params.runId,
             round,
             headSha: currentHeadSha,
-            reviewOutput,
+            reviewOutput: activeReviewOutput,
             attempt: pendingAttempt.attempt,
             clientRequestId: pendingAttempt.clientRequestId,
             timeoutMs: params.timeoutMs ?? params.lock.roles.builder.timeoutMs,
@@ -957,7 +1115,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
 
       let validatedReply: BuilderReplyOutput;
       try {
-        validatedReply = validateBuilderReply(rawReply, reviewOutput.findings);
+        validatedReply = validateBuilderReply(rawReply, activeFindings);
       } catch (err) {
         if (err instanceof BuilderReplyValidationError && pendingAttempt) {
           appendNextJournalEntry(journalPath, {
@@ -976,6 +1134,35 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
         }
         throw err;
       }
+
+      // Reject any attempt to re-dispute a blocker already upheld by the arbiter on this head.
+      const activeFindingById = new Map(activeFindings.map((f) => [f.id, f] as const));
+      for (const resp of validatedReply.responses) {
+        if (resp.action !== "dispute") continue;
+        const finding = activeFindingById.get(resp.finding_id);
+        if (!finding || finding.severity !== "blocker") continue;
+        const priorUpheld = findUpheldRulingOnHead(finding, currentHeadSha, postReviewState?.arbiterRulings ?? []);
+        if (priorUpheld) {
+          const err = new UpheldBlockerRedisputeError(finding.id, computeFindingKey(finding), currentHeadSha);
+          if (pendingAttempt) {
+            appendNextJournalEntry(journalPath, {
+              runId: params.runId,
+              type: "builder_reply_rejected",
+              stage: "review",
+              transitionId: `${params.runId}:review:round-${round}:builder-reply-rej:${pendingAttempt.attempt}`,
+              payload: {
+                round,
+                headSha: currentHeadSha,
+                attempt: pendingAttempt.attempt,
+                clientRequestId: pendingAttempt.clientRequestId,
+                errors: [err.message],
+              },
+            });
+          }
+          throw err;
+        }
+      }
+
       responses = validatedReply.responses;
 
       appendNextJournalEntry(journalPath, {
@@ -991,7 +1178,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
       });
     }
 
-    const findingById = new Map(reviewOutput.findings.map((f) => [f.id, f] as const));
+    const findingById = new Map(activeFindings.map((f) => [f.id, f] as const));
     const disputedBlockers: DisputedBlocker[] = [];
     let hasAnyFix = false;
 
@@ -1005,42 +1192,89 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
 
     let disputeResolution: DisputeHandlerResult | undefined;
     if (disputedBlockers.length > 0) {
-      if (!params.onDispute) {
+      if (params.onDispute) {
+        disputeResolution = await params.onDispute({
+          runId: params.runId,
+          round,
+          baseSha: params.baseSha,
+          headSha: currentHeadSha,
+          reviewOutput: activeReviewOutput,
+          briefSha256,
+          disputedBlockers,
+          responses,
+        });
+        if (disputeResolution.action === "stop") {
+          return recordStageStop(
+            journalPath,
+            params.runId,
+            disputeResolution.reason,
+            round,
+            currentHeadSha,
+            activeFindings,
+            disputeResolution.details,
+            verifiedDecisions,
+          );
+        }
+        if (disputeResolution.action !== "fix") {
+          throw new Error(
+            `Unsupported dispute resolution action '${String((disputeResolution as { action?: unknown }).action)}' in PR 4a; expected 'fix' or 'stop'.`,
+          );
+        }
+      } else if (params.enableArbiter) {
+        const arbiterRes = await resolveDisputesWithArbiter({
+          runId: params.runId,
+          runDir: params.runDir,
+          requestPath,
+          journalPath,
+          repoRoot: params.repoRoot,
+          workRoot: params.workRoot,
+          round,
+          baseSha: params.baseSha,
+          headSha: currentHeadSha,
+          expectedRequestSha256: params.expectedRequestSha256,
+          disputedBlockers,
+          diffCommand: roundContext.diffCommand,
+          proofSummary: roundContext.proofSummary,
+          sweepGroups: roundContext.sweepGroups,
+          integrityRulings: roundContext.integrityRulings,
+          lock: params.lock,
+          capabilities: params.capabilities,
+          client: params.client,
+          timeoutMs: params.timeoutMs,
+          waitPollTimeoutMs: params.waitPollTimeoutMs,
+          runtimeMode: params.runtimeMode,
+        });
+        const postArbiterDecisions = readJournalStateIfPresent(journalPath)?.decisionsMade ?? verifiedDecisions;
+        if (arbiterRes.action === "stop") {
+          return recordStageStop(
+            journalPath,
+            params.runId,
+            arbiterRes.reason,
+            round,
+            currentHeadSha,
+            activeFindings,
+            arbiterRes.details,
+            postArbiterDecisions,
+          );
+        }
+        if (arbiterRes.action === "dismissed_all") {
+          if (!hasAnyFix) {
+            // Design §2: Dispute -> Review with verified settled dismissals carried forward in the next round's brief.
+            continue;
+          }
+        } else {
+          disputeResolution = { action: "fix", fixFindingIds: arbiterRes.fixFindingIds };
+        }
+      } else {
         return {
           status: "dispute_required",
           round,
           headSha: currentHeadSha,
-          reviewOutput,
+          reviewOutput: activeReviewOutput,
           briefSha256,
           disputedBlockers,
           responses,
         };
-      }
-      disputeResolution = await params.onDispute({
-        runId: params.runId,
-        round,
-        baseSha: params.baseSha,
-        headSha: currentHeadSha,
-        reviewOutput,
-        briefSha256,
-        disputedBlockers,
-        responses,
-      });
-      if (disputeResolution.action === "stop") {
-        return recordStageStop(
-          journalPath,
-          params.runId,
-          disputeResolution.reason,
-          round,
-          currentHeadSha,
-          reviewOutput.findings,
-          disputeResolution.details,
-        );
-      }
-      if (disputeResolution.action !== "fix") {
-        throw new Error(
-          `Unsupported dispute resolution action '${String((disputeResolution as { action?: unknown }).action)}' in PR 4a; expected 'fix' or 'stop'.`,
-        );
       }
     } else if (!hasAnyFix) {
       return recordStageStop(
@@ -1049,7 +1283,9 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
         "no_fixes_for_changes_verdict",
         round,
         currentHeadSha,
-        reviewOutput.findings,
+        activeFindings,
+        undefined,
+        verifiedDecisions,
       );
     }
 
