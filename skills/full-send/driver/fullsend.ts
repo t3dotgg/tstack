@@ -1,0 +1,403 @@
+#!/usr/bin/env bun
+import { spawn } from "node:child_process";
+import { closeSync, constants, existsSync, openSync, readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { parseArgs, type ParseArgsConfig } from "node:util";
+import { getRunStatus, initializeRun, runDriver } from "./driver.ts";
+import { resolveRunPaths, resolveStateDir, writeWorkerMeta } from "./journal.ts";
+import { runPreflight } from "./preflight.ts";
+import { resolveBun } from "./t3.ts";
+
+type OptionsConfig = NonNullable<ParseArgsConfig["options"]>;
+
+const COMMON_OPTIONS: OptionsConfig = {
+  "state-dir": { type: "string" },
+  json: { type: "boolean" },
+  help: { type: "boolean", short: "h" },
+};
+
+const PREFLIGHT_OPTIONS: OptionsConfig = {
+  ...COMMON_OPTIONS,
+  lock: { type: "string" },
+  "mcp-url": { type: "string" },
+};
+
+const START_OPTIONS: OptionsConfig = {
+  ...COMMON_OPTIONS,
+  "request-file": { type: "string" },
+  detach: { type: "boolean" },
+  foreground: { type: "boolean" },
+  repo: { type: "string" },
+  "repo-root": { type: "string" },
+  "base-sha": { type: "string" },
+  "run-id": { type: "string" },
+  lock: { type: "string" },
+  "mcp-url": { type: "string" },
+  "project-id": { type: "string" },
+};
+
+const STATUS_OPTIONS: OptionsConfig = {
+  ...COMMON_OPTIONS,
+};
+
+const RESUME_OPTIONS: OptionsConfig = {
+  ...COMMON_OPTIONS,
+  detach: { type: "boolean" },
+  foreground: { type: "boolean" },
+  "allow-issue-retry": { type: "boolean" },
+  lock: { type: "string" },
+  "mcp-url": { type: "string" },
+  "project-id": { type: "string" },
+};
+
+const INTERNAL_RUN_OPTIONS: OptionsConfig = {
+  "state-dir": { type: "string" },
+  "allow-issue-retry": { type: "boolean" },
+  lock: { type: "string" },
+  "mcp-url": { type: "string" },
+  "project-id": { type: "string" },
+  help: { type: "boolean", short: "h" },
+};
+
+function parseSubcommandArgs(
+  args: ReadonlyArray<string>,
+  options: OptionsConfig,
+  allowPositionals: boolean,
+): {
+  readonly values: Record<string, string | boolean | undefined>;
+  readonly positionals: string[];
+} {
+  const parsed = parseArgs({
+    args: [...args],
+    options,
+    strict: true,
+    allowPositionals,
+    allowNegative: true,
+    tokens: true,
+  });
+  const values = parsed.values as Record<string, string | boolean | undefined>;
+  if (values.help !== true) {
+    const tokens = parsed.tokens ?? [];
+    for (let i = 0; i < tokens.length; i += 1) {
+      const tok = tokens[i]!;
+      if (tok.kind === "option-terminator") break;
+      if (tok.kind === "option" && options[tok.name]?.type === "boolean") {
+        const next = tokens[i + 1];
+        if (next?.kind === "positional") {
+          const lowered = next.value.toLowerCase();
+          if (lowered === "true" || lowered === "false") {
+            throw new Error(
+              `Boolean option '${tok.rawName}' does not take a value ('${next.value}'); omit the value or use '--no-${tok.name}'.`,
+            );
+          }
+        }
+      }
+    }
+    for (const [name, spec] of Object.entries(options)) {
+      if (spec.type === "string" && typeof values[name] === "string" && values[name].trim() === "") {
+        throw new Error(`Option '--${name}' requires a non-empty value.`);
+      }
+    }
+  }
+  return { values, positionals: parsed.positionals };
+}
+
+function strOpt(values: Record<string, string | boolean | undefined>, name: string): string | undefined {
+  const val = values[name];
+  return typeof val === "string" ? val : undefined;
+}
+
+function usage(): string {
+  return [
+    "Usage:",
+    "  fullsend start [\"<request>\" | --request-file <path>] [--detach | --foreground] [--state-dir <dir>] [--repo <owner/repo>] [--repo-root <dir>] [--lock <path>] [--mcp-url <url>] [--project-id <id>] [--json]",
+    "  fullsend status <run-id> [--state-dir <dir>] [--json]",
+    "  fullsend resume <run-id> [--detach | --foreground] [--allow-issue-retry] [--state-dir <dir>] [--lock <path>] [--mcp-url <url>] [--project-id <id>] [--json]",
+    "  fullsend preflight [--lock <path>] [--state-dir <dir>] [--mcp-url <url>] [--json]",
+  ].join("\n");
+}
+
+function spawnDetachedWorker(
+  runId: string,
+  stateDir: string,
+  opts: {
+    readonly lockPath?: string;
+    readonly mcpUrl?: string;
+    readonly projectId?: string;
+    readonly allowIssueRetry?: boolean;
+  },
+): { readonly pid: number } {
+  const bunBin = resolveBun(process.env);
+  const entryPath = fileURLToPath(import.meta.url);
+  const runPaths = resolveRunPaths(stateDir, runId);
+  const workerArgs = [entryPath, "_run", "--state-dir", stateDir];
+  if (opts.lockPath) workerArgs.push("--lock", opts.lockPath);
+  if (opts.mcpUrl) workerArgs.push("--mcp-url", opts.mcpUrl);
+  if (opts.projectId) workerArgs.push("--project-id", opts.projectId);
+  if (opts.allowIssueRetry) workerArgs.push("--allow-issue-retry");
+  workerArgs.push("--", runId);
+
+  const logFd = openSync(runPaths.workerLogPath, constants.O_CREAT | constants.O_APPEND | constants.O_WRONLY, 0o600);
+  try {
+    const child = spawn(bunBin, workerArgs, {
+      detached: true,
+      stdio: ["ignore", logFd, logFd],
+      env: process.env,
+    });
+    if (!child.pid) {
+      throw new Error("Failed to spawn detached fullsend worker (no PID returned).");
+    }
+    writeWorkerMeta(runPaths.workerMetaPath, {
+      pid: child.pid,
+      startedAt: new Date().toISOString(),
+    });
+    child.unref();
+    return { pid: child.pid };
+  } finally {
+    closeSync(logFd);
+  }
+}
+
+export async function runCli(argv: ReadonlyArray<string>): Promise<number> {
+  const sub = argv[0];
+  if (!sub || sub === "--help" || sub === "-h" || sub === "help") {
+    console.log(usage());
+    return 0;
+  }
+
+  const rest = argv.slice(1);
+
+  if (sub === "preflight") {
+    const { values } = parseSubcommandArgs(rest, PREFLIGHT_OPTIONS, false);
+    if (values.help === true) {
+      console.log(usage());
+      return 0;
+    }
+    const asJson = values.json === true;
+    const stateDir = resolveStateDir(strOpt(values, "state-dir"), process.env);
+    const lockPath = strOpt(values, "lock");
+    const mcpUrl = strOpt(values, "mcp-url");
+    const res = await runPreflight({ lockPath, stateDir, mcpUrl });
+    const summary = {
+      ok: res.ok,
+      bunPath: res.bunPath,
+      lockPath: res.lockPath,
+      lockSha256: res.lockSha256,
+      origin: res.origin,
+      tokenSid: res.tokenSid,
+      tokenExpiresAt: res.tokenExpiresAt,
+      tokenRemainingMs: res.tokenRemainingMs,
+      warnings: res.warnings,
+      errors: res.errors,
+      roles: res.roles,
+    };
+    if (asJson) {
+      console.log(JSON.stringify(summary, null, 2));
+    } else {
+      console.log(`preflight: ${res.ok ? "OK" : "FAILED"}`);
+      if (res.bunPath) console.log(`  bun: ${res.bunPath}`);
+      console.log(`  lock: ${res.lockPath}${res.lockSha256 ? ` (${res.lockSha256.slice(0, 12)})` : ""}`);
+      if (res.origin) console.log(`  t3: ${res.origin}`);
+      if (res.tokenExpiresAt) console.log(`  token_expires_at: ${res.tokenExpiresAt}`);
+      for (const w of res.warnings) console.log(`  warning: ${w}`);
+      for (const e of res.errors) console.error(`  error: ${e}`);
+    }
+    return res.ok ? 0 : 1;
+  }
+
+  if (sub === "start") {
+    const { values, positionals } = parseSubcommandArgs(rest, START_OPTIONS, true);
+    if (values.help === true) {
+      console.log(usage());
+      return 0;
+    }
+    const asJson = values.json === true;
+    const stateDir = resolveStateDir(strOpt(values, "state-dir"), process.env);
+    const lockPath = strOpt(values, "lock");
+    const mcpUrl = strOpt(values, "mcp-url");
+    const projectId = strOpt(values, "project-id");
+    const requestFile = strOpt(values, "request-file");
+
+    if (requestFile !== undefined && positionals.length > 0) {
+      throw new Error("Pass either a positional request string or --request-file, not both.");
+    }
+    let requestBytes: Uint8Array;
+    if (requestFile !== undefined) {
+      requestBytes = readFileSync(requestFile);
+    } else if (positionals.length === 1) {
+      requestBytes = Buffer.from(positionals[0]!, "utf8");
+    } else if (positionals.length > 1) {
+      throw new Error(`start takes at most one positional request argument; unexpected: ${positionals.slice(1).join(" ")}`);
+    } else {
+      throw new Error("start requires a request string or --request-file <path>.");
+    }
+    if (requestBytes.byteLength === 0) {
+      throw new Error("Request must be non-empty.");
+    }
+    if (values.detach === true && values.foreground === true) {
+      throw new Error("Pass either --detach or --foreground, not both.");
+    }
+    const detach = values.foreground === true ? false : values.detach === false ? false : true;
+
+    const init = initializeRun({
+      requestBytes,
+      repoRoot: strOpt(values, "repo-root"),
+      repoSlug: strOpt(values, "repo"),
+      baseSha: strOpt(values, "base-sha"),
+      projectId,
+      lockPath,
+      mcpUrl,
+      stateDir,
+      runId: strOpt(values, "run-id"),
+    });
+
+    if (detach) {
+      const { pid } = spawnDetachedWorker(init.runId, stateDir, { lockPath, mcpUrl, projectId });
+      if (asJson) {
+        console.log(
+          JSON.stringify(
+            {
+              runId: init.runId,
+              pid,
+              detached: true,
+              requestSha256: init.requestSha256,
+              runDir: init.runPaths.runDir,
+            },
+            null,
+            2,
+          ),
+        );
+      } else {
+        console.log(init.runId);
+      }
+      return 0;
+    }
+
+    const finalState = await runDriver(init.runId, { stateDir, lockPath, mcpUrl, projectId });
+    if (asJson) {
+      console.log(JSON.stringify(getRunStatus(init.runId, stateDir), null, 2));
+    } else {
+      console.log(`${finalState.runId}: ${finalState.status} (stage=${finalState.currentStage})`);
+    }
+    return finalState.status === "completed" ? 0 : 1;
+  }
+
+  if (sub === "status") {
+    const { values, positionals } = parseSubcommandArgs(rest, STATUS_OPTIONS, true);
+    if (values.help === true) {
+      console.log(usage());
+      return 0;
+    }
+    if (positionals.length !== 1) {
+      throw new Error(
+        positionals.length === 0
+          ? "status requires <run-id>."
+          : `status takes exactly one <run-id> argument; unexpected: ${positionals.slice(1).join(" ")}`,
+      );
+    }
+    const asJson = values.json === true;
+    const stateDir = resolveStateDir(strOpt(values, "state-dir"), process.env);
+    const runId = positionals[0]!;
+    const status = getRunStatus(runId, stateDir);
+    if (asJson) {
+      console.log(JSON.stringify(status, null, 2));
+    } else {
+      console.log(`run: ${status.runId}`);
+      console.log(`  status: ${status.status}`);
+      console.log(`  stage: ${status.stage} (completed: ${status.completedStages.join(", ") || "none"})`);
+      if (status.requestSha256) console.log(`  request_sha256: ${status.requestSha256}`);
+      if (status.baseSha) console.log(`  base_sha: ${status.baseSha}`);
+      if (status.issueUrl) console.log(`  issue_url: ${status.issueUrl}`);
+      if (status.bunPath) console.log(`  bun_path: ${status.bunPath}`);
+      if (status.activeTransition) console.log(`  active_transition: ${status.activeTransition}`);
+      if (status.activeThreadId) console.log(`  active_thread: ${status.activeThreadId}`);
+      if (status.workerPid !== undefined) {
+        console.log(`  worker_pid: ${status.workerPid} (${status.workerAlive ? "alive" : "stopped"})`);
+      }
+      if (status.truncatedTail) console.log("  journal_note: truncated trailing line detected (recoverable)");
+      if (status.lastError) console.log(`  last_error: ${status.lastError}`);
+    }
+    return 0;
+  }
+
+  if (sub === "resume") {
+    const { values, positionals } = parseSubcommandArgs(rest, RESUME_OPTIONS, true);
+    if (values.help === true) {
+      console.log(usage());
+      return 0;
+    }
+    if (positionals.length !== 1) {
+      throw new Error(
+        positionals.length === 0
+          ? "resume requires <run-id>."
+          : `resume takes exactly one <run-id> argument; unexpected: ${positionals.slice(1).join(" ")}`,
+      );
+    }
+    if (values.detach === true && values.foreground === true) {
+      throw new Error("Pass either --detach or --foreground, not both.");
+    }
+    const asJson = values.json === true;
+    const stateDir = resolveStateDir(strOpt(values, "state-dir"), process.env);
+    const lockPath = strOpt(values, "lock");
+    const mcpUrl = strOpt(values, "mcp-url");
+    const projectId = strOpt(values, "project-id");
+    const runId = positionals[0]!;
+    const runPaths = resolveRunPaths(stateDir, runId);
+    if (!existsSync(runPaths.runDir)) {
+      throw new Error(`Run '${runId}' does not exist at '${runPaths.runDir}'.`);
+    }
+    const allowIssueRetry = values["allow-issue-retry"] === true;
+    if (values.detach === true) {
+      const { pid } = spawnDetachedWorker(runId, stateDir, { lockPath, mcpUrl, projectId, allowIssueRetry });
+      if (asJson) {
+        console.log(JSON.stringify({ runId, pid, detached: true }, null, 2));
+      } else {
+        console.log(runId);
+      }
+      return 0;
+    }
+    const finalState = await runDriver(runId, { stateDir, lockPath, mcpUrl, projectId, allowIssueRetry });
+    if (asJson) {
+      console.log(JSON.stringify(getRunStatus(runId, stateDir), null, 2));
+    } else {
+      console.log(`${finalState.runId}: ${finalState.status} (stage=${finalState.currentStage})`);
+    }
+    return finalState.status === "completed" ? 0 : 1;
+  }
+
+  if (sub === "_run") {
+    const { values, positionals } = parseSubcommandArgs(rest, INTERNAL_RUN_OPTIONS, true);
+    if (values.help === true) {
+      console.log(usage());
+      return 0;
+    }
+    if (positionals.length !== 1) {
+      throw new Error(
+        positionals.length === 0
+          ? "_run requires <run-id>."
+          : `_run takes exactly one <run-id> argument; unexpected: ${positionals.slice(1).join(" ")}`,
+      );
+    }
+    const stateDir = resolveStateDir(strOpt(values, "state-dir"), process.env);
+    const lockPath = strOpt(values, "lock");
+    const mcpUrl = strOpt(values, "mcp-url");
+    const projectId = strOpt(values, "project-id");
+    const runId = positionals[0]!;
+    const allowIssueRetry = values["allow-issue-retry"] === true;
+    const finalState = await runDriver(runId, { stateDir, lockPath, mcpUrl, projectId, allowIssueRetry });
+    return finalState.status === "completed" ? 0 : 1;
+  }
+
+  throw new Error(`Unknown subcommand '${sub}'.\n${usage()}`);
+}
+
+if (import.meta.main) {
+  runCli(process.argv.slice(2))
+    .then((code) => {
+      process.exit(code);
+    })
+    .catch((err) => {
+      console.error(`fullsend: ${err instanceof Error ? err.message : String(err)}`);
+      process.exit(1);
+    });
+}

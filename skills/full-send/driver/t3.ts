@@ -41,10 +41,20 @@ export interface ModelSelection {
   readonly options?: ReadonlyArray<{ readonly id: string; readonly value: string | boolean }>;
 }
 
+export interface CapabilityModelOption {
+  readonly id: string;
+  readonly values?: ReadonlyArray<string | boolean>;
+  readonly default?: string | boolean;
+}
+
 export interface CapabilityProvider {
   readonly providerInstanceId: string;
   readonly driverKind?: string;
-  readonly models?: ReadonlyArray<{ readonly id: string; readonly label?: string }>;
+  readonly models?: ReadonlyArray<{
+    readonly id: string;
+    readonly label?: string;
+    readonly options?: ReadonlyArray<CapabilityModelOption>;
+  }>;
   readonly canRunChildTask?: boolean;
   readonly constraints?: ReadonlyArray<string>;
 }
@@ -436,9 +446,8 @@ export class McpClient {
 const BANNED_MODEL_PATTERNS = [/^grok-4\.6(?:$|[-._])/iu];
 const UNPINNED_ALIASES = new Set(["latest", "default", "auto", "current", "stable"]);
 
-export function validateModelSelection(
+export function validateModelPolicy(
   selection: ModelSelection,
-  capabilities: OrchestratorCapabilities,
 ): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
   const providerId = selection.provider.trim();
   const modelId = selection.model.trim();
@@ -451,6 +460,17 @@ export function validateModelSelection(
   if (BANNED_MODEL_PATTERNS.some((re) => re.test(modelId))) {
     return { ok: false, reason: `Banned model '${modelId}' is rejected by lock (never Grok 4.6).` };
   }
+  return { ok: true };
+}
+
+export function validateModelSelection(
+  selection: ModelSelection,
+  capabilities: OrchestratorCapabilities,
+): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
+  const policy = validateModelPolicy(selection);
+  if (!policy.ok) return policy;
+  const providerId = selection.provider.trim();
+  const modelId = selection.model.trim();
   const provider = capabilities.providers.find((p) => p.providerInstanceId === providerId);
   if (!provider) {
     return { ok: false, reason: `Provider '${providerId}' is not present in orchestrator_capabilities.` };
@@ -463,11 +483,29 @@ export function validateModelSelection(
     };
   }
   const models = provider.models ?? [];
-  if (!models.some((m) => m.id === modelId)) {
+  const matchedModel = models.find((m) => m.id === modelId);
+  if (!matchedModel) {
     return {
       ok: false,
       reason: `Model '${modelId}' is not advertised under enabled provider '${providerId}'.`,
     };
+  }
+  if (selection.options && matchedModel.options) {
+    for (const opt of selection.options) {
+      const advertised = matchedModel.options.find((a) => a.id === opt.id);
+      if (!advertised) {
+        return {
+          ok: false,
+          reason: `Option '${opt.id}' is not advertised for '${providerId}/${modelId}'.`,
+        };
+      }
+      if (advertised.values && !advertised.values.includes(opt.value)) {
+        return {
+          ok: false,
+          reason: `Option '${opt.id}=${String(opt.value)}' is not allowed for '${providerId}/${modelId}'.`,
+        };
+      }
+    }
   }
   return { ok: true };
 }

@@ -1,0 +1,65 @@
+{
+  "version": 1,
+  "roles": {
+    "builder": {
+      "provider": "antigravity",
+      "model": "gemini-4-neon",
+      "family": "google",
+      "options": [
+        { "id": "thought_level", "value": "high" }
+      ],
+      "timeoutMs": 600000,
+      "maxRounds": 3
+    },
+    "key_writer_a": {
+      "provider": "codex",
+      "model": "gpt-6.2-sol",
+      "family": "openai",
+      "options": [
+        { "id": "reasoningEffort", "value": "high" }
+      ],
+      "timeoutMs": 300000,
+      "maxRounds": 1
+    },
+    "key_writer_b": {
+      "provider": "antigravity",
+      "model": "gemini-4-neon",
+      "family": "google",
+      "options": [
+        { "id": "thought_level", "value": "high" }
+      ],
+      "timeoutMs": 300000,
+      "maxRounds": 1
+    },
+    "integrity_judge": {
+      "provider": "codex",
+      "model": "gpt-6.2-sol",
+      "family": "openai",
+      "options": [
+        { "id": "reasoningEffort", "value": "high" }
+      ],
+      "timeoutMs": 300000,
+      "maxRounds": 2
+    },
+    "reviewer": {
+      "provider": "codex",
+      "model": "gpt-6.2-sol",
+      "family": "openai",
+      "options": [
+        { "id": "reasoningEffort", "value": "high" }
+      ],
+      "timeoutMs": 600000,
+      "maxRounds": 3
+    },
+    "arbiter": {
+      "provider": "claudeAgent",
+      "model": "claude-fable-5-2",
+      "family": "anthropic",
+      "options": [
+        { "id": "effort", "value": "high" }
+      ],
+      "timeoutMs": 300000,
+      "maxRounds": 2
+    }
+  }
+}

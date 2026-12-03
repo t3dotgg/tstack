@@ -1,0 +1,430 @@
+import { decodeTokenClaims, type OrchestratorCapabilities, type TokenClaims } from "./t3.ts";
+
+export type FakeFault =
+  | { readonly kind: "http_error"; readonly status: number; readonly message?: string; remaining?: number }
+  | { readonly kind: "rpc_error"; readonly code?: number; readonly message: string; remaining?: number }
+  | { readonly kind: "tool_error"; readonly message: string; remaining?: number }
+  | { readonly kind: "wait_timeout"; remaining?: number }
+  | { readonly kind: "delay"; readonly ms: number; remaining?: number }
+  | {
+      readonly kind: "on_call";
+      readonly handler: (args: Record<string, unknown>, callIndex: number) => Promise<void> | void;
+      remaining?: number;
+    };
+
+export interface FakeToolCallRecord {
+  readonly toolName: string;
+  readonly args: Record<string, unknown>;
+  readonly ts: string;
+}
+
+export interface FakeThreadRecord {
+  readonly threadId: string;
+  runId: string;
+  readonly title: string;
+  readonly projectId?: string;
+  readonly modelSelection?: Record<string, unknown>;
+  readonly clientRequestId?: string;
+  readonly messages: string[];
+  pendingRequestCount: number;
+  status: string;
+  output: unknown;
+}
+
+export interface FakeProjectRecord {
+  readonly id: string;
+  readonly title: string;
+  readonly workspaceRoot?: string;
+}
+
+export interface FakeT3Options {
+  readonly token?: string;
+  readonly tokenExpiresInMs?: number;
+  readonly capabilities?: OrchestratorCapabilities;
+  readonly defaultOutput?: unknown;
+  readonly waitDelayMs?: number;
+  readonly initialProjects?: ReadonlyArray<FakeProjectRecord>;
+  readonly projectListPageSize?: number;
+}
+
+export const DEFAULT_FAKE_CAPABILITIES: OrchestratorCapabilities = {
+  providers: [
+    {
+      providerInstanceId: "antigravity",
+      driverKind: "antigravity",
+      canRunChildTask: true,
+      models: [
+        {
+          id: "gemini-4-neon",
+          label: "Gemini 4 Neon",
+          options: [{ id: "thought_level", values: ["low", "medium", "high", "xhigh"], default: "high" }],
+        },
+      ],
+      constraints: [],
+    },
+    {
+      providerInstanceId: "codex",
+      driverKind: "codex",
+      canRunChildTask: true,
+      models: [
+        {
+          id: "gpt-6.2-sol",
+          options: [{ id: "reasoningEffort", values: ["low", "medium", "high", "xhigh", "max"], default: "low" }],
+        },
+      ],
+      constraints: [],
+    },
+    {
+      providerInstanceId: "claudeAgent",
+      driverKind: "claudeAgent",
+      canRunChildTask: true,
+      models: [
+        {
+          id: "claude-fable-5-2",
+          label: "Claude Fable 5.2",
+          options: [{ id: "effort", values: ["low", "medium", "high", "xhigh", "max"], default: "medium" }],
+        },
+      ],
+      constraints: [],
+    },
+    {
+      providerInstanceId: "grok",
+      driverKind: "grok",
+      canRunChildTask: false,
+      models: [{ id: "grok-build", label: "Grok Build" }],
+      constraints: ["Provider instance is disabled."],
+    },
+  ],
+};
+
+export function makeFakeBearerToken(sid: string, expMs: number): string {
+  const payload = Buffer.from(JSON.stringify({ sid, exp: expMs, iat: Date.now() })).toString("base64url");
+  return `${payload}.fake_signature`;
+}
+
+export interface FakeT3Server {
+  readonly origin: string;
+  readonly mcpUrl: string;
+  readonly token: string;
+  readonly claims: TokenClaims;
+  readonly calls: ReadonlyArray<FakeToolCallRecord>;
+  readonly launchedThreads: ReadonlyArray<FakeThreadRecord>;
+  readonly projects: ReadonlyMap<string, FakeProjectRecord>;
+  setCapabilities(caps: OrchestratorCapabilities): void;
+  setDefaultOutput(output: unknown): void;
+  registerProject(project: FakeProjectRecord): void;
+  injectFault(toolName: string, fault: FakeFault): void;
+  clearFaults(): void;
+  stop(): void;
+}
+
+export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
+  const token =
+    opts.token ?? makeFakeBearerToken("fake-t3-sid", Date.now() + (opts.tokenExpiresInMs ?? 14 * 86_400_000));
+  const claims = decodeTokenClaims(token);
+
+  let capabilities: OrchestratorCapabilities = structuredClone(opts.capabilities ?? DEFAULT_FAKE_CAPABILITIES);
+  let defaultOutput: unknown = opts.defaultOutput ?? { status: "ready" };
+  const waitDelayMs = opts.waitDelayMs ?? 0;
+  const projectListPageSize = opts.projectListPageSize ?? 50;
+
+  const activeSessions = new Set<string>();
+  const calls: FakeToolCallRecord[] = [];
+  const threads = new Map<string, FakeThreadRecord>();
+  const threadsByClientRequestId = new Map<string, FakeThreadRecord>();
+  const sendsByClientRequestId = new Map<string, { threadId: string; runId: string }>();
+  const launchedThreads: FakeThreadRecord[] = [];
+  const projects = new Map<string, FakeProjectRecord>();
+  for (const proj of opts.initialProjects ?? []) {
+    projects.set(proj.id, proj);
+  }
+  const faults = new Map<string, FakeFault[]>();
+
+  let sessionSeq = 0;
+  let threadSeq = 0;
+  let runSeq = 0;
+  let projectSeq = 0;
+
+  function popFault(toolName: string): FakeFault | undefined {
+    const queue = faults.get(toolName);
+    if (!queue || queue.length === 0) return undefined;
+    const head = queue[0]!;
+    if (head.remaining !== undefined) {
+      head.remaining -= 1;
+      if (head.remaining <= 0) queue.shift();
+    } else {
+      queue.shift();
+    }
+    return head;
+  }
+
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      const url = new URL(req.url);
+      if (url.pathname !== "/mcp") {
+        return new Response("not found", { status: 404 });
+      }
+      if (req.headers.get("authorization") !== `Bearer ${token}`) {
+        return Response.json({ error: "invalid_mcp_credential" }, { status: 401 });
+      }
+      if (req.method === "DELETE") {
+        const sid = req.headers.get("mcp-session-id") ?? "";
+        if (!activeSessions.delete(sid)) return new Response(null, { status: 404 });
+        return new Response(null, { status: 204 });
+      }
+      if (req.method !== "POST") {
+        return new Response("method not allowed", { status: 405 });
+      }
+
+      const rpc = (await req.json()) as { id?: number; method: string; params?: Record<string, unknown> };
+      if (rpc.method === "initialize") {
+        const sid = `fake-mcp-sess-${++sessionSeq}`;
+        activeSessions.add(sid);
+        return Response.json(
+          {
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: { protocolVersion: "2025-06-18", serverInfo: { name: "fake-t3-mcp", version: "1.0.0" } },
+          },
+          { headers: { "mcp-session-id": sid } },
+        );
+      }
+      if (rpc.method === "notifications/initialized") {
+        return new Response(null, { status: 202 });
+      }
+
+      const sid = req.headers.get("mcp-session-id") ?? "";
+      if (!activeSessions.has(sid)) {
+        return new Response("unknown mcp session", { status: 404 });
+      }
+      if (rpc.method !== "tools/call") {
+        return Response.json({ jsonrpc: "2.0", id: rpc.id, error: { code: -32601, message: "method not found" } });
+      }
+
+      const toolName = String(rpc.params?.name ?? "");
+      const args = (rpc.params?.arguments ?? {}) as Record<string, unknown>;
+      const callIndex = calls.push({ toolName, args: structuredClone(args), ts: new Date().toISOString() });
+
+      const fault = popFault(toolName);
+      if (fault) {
+        if (fault.kind === "delay") {
+          await Bun.sleep(fault.ms);
+        } else if (fault.kind === "on_call") {
+          await fault.handler(args, callIndex);
+        } else if (fault.kind === "http_error") {
+          return new Response(fault.message ?? `injected HTTP ${fault.status}`, { status: fault.status });
+        } else if (fault.kind === "rpc_error") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            error: { code: fault.code ?? -32000, message: fault.message },
+          });
+        } else if (fault.kind === "tool_error") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: { isError: true, content: [{ type: "text", text: fault.message }] },
+          });
+        }
+      }
+
+      const ok = (structuredContent: Record<string, unknown>) =>
+        Response.json({ jsonrpc: "2.0", id: rpc.id, result: { structuredContent } });
+
+      const toolErr = (message: string) =>
+        Response.json({
+          jsonrpc: "2.0",
+          id: rpc.id,
+          result: { isError: true, content: [{ type: "text", text: message }] },
+        });
+
+      switch (toolName) {
+        case "orchestrator_capabilities":
+          return ok(capabilities as unknown as Record<string, unknown>);
+
+        case "t3_thread_launch": {
+          const projectId = typeof args.projectId === "string" ? args.projectId.trim() : "";
+          if (!projectId) {
+            return toolErr("t3_thread_launch requires projectId for external MCP clients.");
+          }
+          const clientRequestId =
+            typeof args.clientRequestId === "string" && args.clientRequestId.trim()
+              ? args.clientRequestId.trim()
+              : undefined;
+          if (clientRequestId) {
+            const existing = threadsByClientRequestId.get(clientRequestId);
+            if (existing) {
+              return ok({
+                threadId: existing.threadId,
+                runId: existing.runId,
+                status: existing.status,
+                deduplicated: true,
+                link: `[${existing.title}](t3://thread/${existing.threadId})`,
+              });
+            }
+          }
+          const threadId = `fake-thread-${++threadSeq}`;
+          const runId = `fake-run-${++runSeq}`;
+          const title = typeof args.title === "string" ? args.title : threadId;
+          const rec: FakeThreadRecord = {
+            threadId,
+            runId,
+            title,
+            projectId,
+            modelSelection:
+              typeof args.modelSelection === "object" && args.modelSelection !== null
+                ? structuredClone(args.modelSelection as Record<string, unknown>)
+                : undefined,
+            clientRequestId,
+            messages: typeof args.message === "string" ? [args.message] : [],
+            pendingRequestCount: 0,
+            status: "completed",
+            output: structuredClone(defaultOutput),
+          };
+          threads.set(threadId, rec);
+          launchedThreads.push(rec);
+          if (clientRequestId) threadsByClientRequestId.set(clientRequestId, rec);
+          return ok({
+            threadId,
+            runId,
+            status: "running",
+            deduplicated: false,
+            link: `[${title}](t3://thread/${threadId})`,
+          });
+        }
+
+        case "t3_thread_send": {
+          const threadId = String(args.threadId ?? "");
+          const thread = threads.get(threadId);
+          if (!thread) return toolErr(`Unknown thread '${threadId}'.`);
+          const clientRequestId =
+            typeof args.clientRequestId === "string" && args.clientRequestId.trim()
+              ? args.clientRequestId.trim()
+              : undefined;
+          if (clientRequestId) {
+            const prev = sendsByClientRequestId.get(clientRequestId);
+            if (prev) return ok({ ...prev, deduplicated: true });
+          }
+          if (typeof args.message === "string") thread.messages.push(args.message);
+          const runId = `fake-run-${++runSeq}`;
+          thread.runId = runId;
+          if (clientRequestId) sendsByClientRequestId.set(clientRequestId, { threadId, runId });
+          return ok({ threadId, runId, deduplicated: false });
+        }
+
+        case "t3_thread_wait": {
+          const threadId = String(args.threadId ?? "");
+          const thread = threads.get(threadId);
+          if (!thread) return toolErr(`Unknown thread '${threadId}'.`);
+          if (typeof args.runId === "string" && args.runId !== thread.runId) {
+            return toolErr(`Unknown runId '${args.runId}' for thread '${threadId}' (expected '${thread.runId}').`);
+          }
+          if (fault?.kind === "wait_timeout") {
+            return ok({
+              threadId: thread.threadId,
+              runId: thread.runId,
+              status: "running",
+              timedOut: true,
+              output: null,
+            });
+          }
+          if (waitDelayMs > 0) await Bun.sleep(waitDelayMs);
+          return ok({
+            threadId: thread.threadId,
+            runId: thread.runId,
+            status: thread.status,
+            timedOut: false,
+            output: thread.output,
+          });
+        }
+
+        case "t3_project_list": {
+          const all = [...projects.values()];
+          const start =
+            typeof args.cursor === "number" && Number.isInteger(args.cursor) && args.cursor >= 0 ? args.cursor : 0;
+          const limit =
+            typeof args.limit === "number" && Number.isInteger(args.limit) && args.limit > 0
+              ? Math.min(args.limit, projectListPageSize)
+              : projectListPageSize;
+          const page = all.slice(start, start + limit);
+          const nextCursor = start + page.length < all.length ? start + page.length : null;
+          return ok({ projects: page, nextCursor });
+        }
+
+        case "t3_thread_read": {
+          const threadId = String(args.threadId ?? "");
+          const thread = threads.get(threadId);
+          if (!thread) return toolErr(`Unknown thread '${threadId}'.`);
+          return ok({
+            threadId: thread.threadId,
+            title: thread.title,
+            status: thread.status,
+            pendingRequestCount: thread.pendingRequestCount,
+            items: thread.messages.map((text, idx) => ({
+              itemId: `msg-${idx + 1}`,
+              type: "message",
+              text,
+            })),
+          });
+        }
+
+        case "t3_project_create": {
+          const id = `fake-project-${++projectSeq}`;
+          const rec: FakeProjectRecord = {
+            id,
+            title: String(args.title ?? id),
+            workspaceRoot: typeof args.workspaceRoot === "string" ? args.workspaceRoot : undefined,
+          };
+          projects.set(id, rec);
+          return ok({ id: rec.id, title: rec.title, workspaceRoot: rec.workspaceRoot });
+        }
+
+        case "t3_project_delete": {
+          const projectId = String(args.projectId ?? "");
+          if (!projects.delete(projectId)) return toolErr(`Unknown project '${projectId}'.`);
+          return ok({ deleted: true, projectId });
+        }
+
+        default:
+          return Response.json({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            error: { code: -32601, message: `Unknown tool '${toolName}'` },
+          });
+      }
+    },
+  });
+
+  const origin = `http://127.0.0.1:${server.port}`;
+  return {
+    origin,
+    mcpUrl: `${origin}/mcp`,
+    token,
+    claims,
+    calls,
+    launchedThreads,
+    projects,
+    setCapabilities(caps) {
+      capabilities = structuredClone(caps);
+    },
+    setDefaultOutput(output) {
+      defaultOutput = structuredClone(output);
+    },
+    registerProject(project) {
+      projects.set(project.id, project);
+    },
+    injectFault(toolName, fault) {
+      const queue = faults.get(toolName) ?? [];
+      queue.push(fault);
+      faults.set(toolName, queue);
+    },
+    clearFaults() {
+      faults.clear();
+    },
+    stop() {
+      server.stop(true);
+    },
+  };
+}
