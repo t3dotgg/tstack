@@ -148,7 +148,7 @@ export interface ReplayResult {
   readonly entries: ReadonlyArray<JournalEntry>;
 }
 
-const VALID_RUN_ID = /^[a-zA-Z0-9._-]{1,128}$/u;
+const VALID_RUN_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
 const VALID_STAGES = new Set<string>(SKELETON_STAGES);
 const VALID_EVENT_TYPES = new Set<string>([
   "run_created",

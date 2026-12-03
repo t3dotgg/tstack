@@ -73,9 +73,26 @@ function parseSubcommandArgs(
     strict: true,
     allowPositionals,
     allowNegative: true,
+    tokens: true,
   });
   const values = parsed.values as Record<string, string | boolean | undefined>;
   if (values.help !== true) {
+    const tokens = parsed.tokens ?? [];
+    for (let i = 0; i < tokens.length; i += 1) {
+      const tok = tokens[i]!;
+      if (tok.kind === "option-terminator") break;
+      if (tok.kind === "option" && options[tok.name]?.type === "boolean") {
+        const next = tokens[i + 1];
+        if (next?.kind === "positional") {
+          const lowered = next.value.toLowerCase();
+          if (lowered === "true" || lowered === "false") {
+            throw new Error(
+              `Boolean option '${tok.rawName}' does not take a value ('${next.value}'); omit the value or use '--no-${tok.name}'.`,
+            );
+          }
+        }
+      }
+    }
     for (const [name, spec] of Object.entries(options)) {
       if (spec.type === "string" && typeof values[name] === "string" && values[name].trim() === "") {
         throw new Error(`Option '--${name}' requires a non-empty value.`);
@@ -113,11 +130,12 @@ function spawnDetachedWorker(
   const bunBin = resolveBun(process.env);
   const entryPath = fileURLToPath(import.meta.url);
   const runPaths = resolveRunPaths(stateDir, runId);
-  const workerArgs = [entryPath, "_run", runId, "--state-dir", stateDir];
+  const workerArgs = [entryPath, "_run", "--state-dir", stateDir];
   if (opts.lockPath) workerArgs.push("--lock", opts.lockPath);
   if (opts.mcpUrl) workerArgs.push("--mcp-url", opts.mcpUrl);
   if (opts.projectId) workerArgs.push("--project-id", opts.projectId);
   if (opts.allowIssueRetry) workerArgs.push("--allow-issue-retry");
+  workerArgs.push("--", runId);
 
   const logFd = openSync(runPaths.workerLogPath, constants.O_CREAT | constants.O_APPEND | constants.O_WRONLY, 0o600);
   try {

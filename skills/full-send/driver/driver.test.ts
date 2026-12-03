@@ -1464,15 +1464,62 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
       const spacedFalseProc = await runCliAsync(["resume", retryInit.runId, "--allow-issue-retry", "false"], cliEnv);
       expect(spacedFalseProc.exitCode).toBe(1);
       expect(spacedFalseProc.stderr.trim()).toBe(
-        "fullsend: resume takes exactly one <run-id> argument; unexpected: false",
+        "fullsend: Boolean option '--allow-issue-retry' does not take a value ('false'); omit the value or use '--no-allow-issue-retry'.",
       );
       expect(readGhCreateCalls(retryGhDb)).toBe(0);
 
       const spacedTrueProc = await runCliAsync(["resume", retryInit.runId, "--allow-issue-retry", "true"], cliEnv);
       expect(spacedTrueProc.exitCode).toBe(1);
       expect(spacedTrueProc.stderr.trim()).toBe(
-        "fullsend: resume takes exactly one <run-id> argument; unexpected: true",
+        "fullsend: Boolean option '--allow-issue-retry' does not take a value ('true'); omit the value or use '--no-allow-issue-retry'.",
       );
+      expect(readGhCreateCalls(retryGhDb)).toBe(0);
+
+      // Even if a run literally named 'false' exists in stateDir with an ambiguous pending issue create,
+      // `fullsend resume --allow-issue-retry false` (no separate <run-id>) must reject and leave run 'false' untouched.
+      const falseNamedInit = initializeRun({
+        requestBytes: Buffer.from("Run literally named false.\n", "utf8"),
+        repoRoot: repoDir,
+        projectId: TEST_PROJECT_ID,
+        stateDir: retryStateDir,
+        runId: "false",
+      });
+      await spawnAndSigkillAtCheckpoint({
+        runId: falseNamedInit.runId,
+        stateDir: retryStateDir,
+        journalPath: falseNamedInit.runPaths.journalPath,
+        lockPath: falseNamedInit.runPaths.lockPath,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        fakeGh: retryGh,
+        stopAt: "after_dispatch:issue",
+      });
+      const falseJournalBefore = readFileSync(falseNamedInit.runPaths.journalPath);
+      const resumeFalseWithoutId = await runCliAsync(["resume", "--allow-issue-retry", "false"], cliEnv);
+      expect(resumeFalseWithoutId.exitCode).toBe(1);
+      expect(resumeFalseWithoutId.stderr.trim()).toBe(
+        "fullsend: Boolean option '--allow-issue-retry' does not take a value ('false'); omit the value or use '--no-allow-issue-retry'.",
+      );
+      expect(readGhCreateCalls(retryGhDb)).toBe(0);
+      expect(readFileSync(falseNamedInit.runPaths.journalPath).equals(falseJournalBefore)).toBe(true);
+
+      // Leading-dash and leading-dot run IDs must be rejected at start validation before spawning a detached worker.
+      const leadingDashRunId = await runCliAsync(
+        ["start", "--run-id=-review-probe", "--detach", "request"],
+        cliEnv,
+      );
+      expect(leadingDashRunId.exitCode).toBe(1);
+      expect(leadingDashRunId.stderr.trim()).toBe("fullsend: Invalid run ID '-review-probe'.");
+      expect(existsSync(join(retryStateDir, "runs", "-review-probe"))).toBe(false);
+      expect(readGhCreateCalls(retryGhDb)).toBe(0);
+
+      const leadingDotRunId = await runCliAsync(
+        ["start", "--run-id=.dot-probe", "--detach", "request"],
+        cliEnv,
+      );
+      expect(leadingDotRunId.exitCode).toBe(1);
+      expect(leadingDotRunId.stderr.trim()).toBe("fullsend: Invalid run ID '.dot-probe'.");
+      expect(existsSync(join(retryStateDir, "runs", ".dot-probe"))).toBe(false);
       expect(readGhCreateCalls(retryGhDb)).toBe(0);
 
       // Empty string option value (`--request-file=`) must be rejected before creating a run dir or filing an issue.
