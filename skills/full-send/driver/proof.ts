@@ -181,17 +181,30 @@ async function runReattachWorker(
     message:
       "Do not run shell commands or edit files. Call t3_submit_output immediately with JSON: {\"index\": 99, \"status\": \"ok\", \"sum\": 109}.",
   });
+  const threadId = String(launched.threadId);
+  const runId = launched.runId ? String(launched.runId) : null;
   writeFileSync(
     journalPath,
     JSON.stringify({
-      threadId: launched.threadId,
-      runId: launched.runId ?? null,
+      threadId,
+      runId,
       clientRequestId,
       expectedIndex: 99,
       expectedSum: 109,
     }),
   );
-  await waitForOutput(client, String(launched.threadId), launched.runId ? String(launched.runId) : null, 60_000);
+  // First short wait confirms upstream T3 received and processed t3_thread_wait for this run;
+  // then enter the long wait so the parent can SIGKILL us while that wait is outstanding.
+  const probe = await client.callTool<Record<string, unknown>>("t3_thread_wait", {
+    threadId,
+    ...(runId ? { runId } : {}),
+    untilOutput: true,
+    timeoutMs: 250,
+  });
+  if (probe.output !== undefined && probe.output !== null) {
+    throw new Error("Reattach worker run completed before the mid-wait kill could occur.");
+  }
+  await waitForOutput(client, threadId, runId, 60_000);
   await client.close();
 }
 
@@ -340,17 +353,22 @@ async function main(): Promise<void> {
         sampleReadEcho = `${sampleRead.thread?.providerInstanceId ?? "?"}/${sampleRead.thread?.model ?? "?"}`;
         await Promise.all([6, 7, 8, 9, 10].map(launchOne));
 
-        // Kill-and-reattach test: route worker through a loopback forwarding proxy so we only
-        // send SIGKILL AFTER the proxy has received the worker's complete t3_thread_wait HTTP request
-        // and forwarded it upstream while the response is still pending.
+        // Kill-and-reattach test: route worker through a 127.0.0.1 forwarding proxy so we only
+        // send SIGKILL AFTER (1) live T3 answered the worker's first 250ms t3_thread_wait with
+        // HTTP 200 and timedOut=true, and (2) the worker's second long t3_thread_wait has been
+        // forwarded upstream and remained open without error for 150ms.
         const journalPath = join(workDir, "reattach-journal.json");
-        let resolveWaitReceived!: () => void;
-        const waitReceived = new Promise<void>((resolve) => {
-          resolveWaitReceived = resolve;
+        let resolveWaitReady!: () => void;
+        let rejectWaitReady!: (err: Error) => void;
+        const waitReady = new Promise<void>((resolve, reject) => {
+          resolveWaitReady = resolve;
+          rejectWaitReady = reject;
         });
-        let waitRequestSeen = false;
-        let waitResponseFinished = false;
+        let confirmedFirstWait = false;
+        let secondWaitSeen = false;
+        let secondWaitFinished = false;
         const proxy = Bun.serve({
+          hostname: "127.0.0.1",
           port: 0,
           async fetch(req) {
             const body = req.method === "POST" ? await req.text() : undefined;
@@ -373,21 +391,48 @@ async function main(): Promise<void> {
               headers: reqHeaders,
               ...(body !== undefined ? { body } : {}),
             });
-            if (isWaitCall && !waitRequestSeen) {
-              waitRequestSeen = true;
-              resolveWaitReceived();
+            const isSecondWait = isWaitCall && confirmedFirstWait && !secondWaitSeen;
+            let readyTimer: ReturnType<typeof setTimeout> | undefined;
+            if (isSecondWait) {
+              secondWaitSeen = true;
+              readyTimer = setTimeout(() => {
+                if (!secondWaitFinished) resolveWaitReady();
+              }, 150);
             }
             try {
               const res = await upstream;
               const resText = await res.text();
-              if (isWaitCall) waitResponseFinished = true;
+              if (isWaitCall && !confirmedFirstWait) {
+                if (res.status === 200 && resText.includes('"timedOut":true')) {
+                  confirmedFirstWait = true;
+                } else {
+                  rejectWaitReady(
+                    new Error(`First t3_thread_wait did not confirm live upstream timeout (status=${res.status}).`),
+                  );
+                }
+              } else if (isSecondWait) {
+                secondWaitFinished = true;
+                if (readyTimer) clearTimeout(readyTimer);
+                rejectWaitReady(
+                  new Error(
+                    res.status !== 200
+                      ? `Second t3_thread_wait returned HTTP ${res.status} before SIGKILL.`
+                      : "Second t3_thread_wait completed before SIGKILL could fire.",
+                  ),
+                );
+              }
               const resHeaders: Record<string, string> = {};
               for (const name of ["content-type", "mcp-session-id"]) {
                 const v = res.headers.get(name);
                 if (v) resHeaders[name] = v;
               }
               return new Response(resText, { status: res.status, headers: resHeaders });
-            } catch {
+            } catch (err) {
+              if (isSecondWait) {
+                secondWaitFinished = true;
+                if (readyTimer) clearTimeout(readyTimer);
+                rejectWaitReady(new Error(`Second t3_thread_wait upstream fetch failed: ${String(err)}`));
+              }
               return new Response(null, { status: 502 });
             }
           },
@@ -399,18 +444,18 @@ async function main(): Promise<void> {
         );
         try {
           await Promise.race([
-            waitReceived,
+            waitReady,
             child.exited.then(async (code) => {
               const errText = await new Response(child.stderr).text();
-              throw new Error(`Reattach worker exited (code=${code}) before proxy received t3_thread_wait: ${errText.trim()}`);
+              throw new Error(`Reattach worker exited (code=${code}) before confirmed outstanding wait: ${errText.trim()}`);
             }),
             new Promise<never>((_, reject) =>
-              setTimeout(() => reject(new Error("Timed out waiting for proxy to receive t3_thread_wait.")), 30_000),
+              setTimeout(() => reject(new Error("Timed out waiting for confirmed outstanding t3_thread_wait.")), 30_000),
             ),
           ]);
-          if (!waitRequestSeen || waitResponseFinished || !existsSync(journalPath)) {
+          if (!confirmedFirstWait || !secondWaitSeen || secondWaitFinished || !existsSync(journalPath)) {
             throw new Error(
-              `Expected outstanding t3_thread_wait with journal (seen=${waitRequestSeen}, finished=${waitResponseFinished}, journal=${existsSync(journalPath)}).`,
+              `Expected confirmed outstanding t3_thread_wait with journal (first=${confirmedFirstWait}, second=${secondWaitSeen}, finished=${secondWaitFinished}, journal=${existsSync(journalPath)}).`,
             );
           }
           if (child.exitCode !== null) {
@@ -659,7 +704,8 @@ async function main(): Promise<void> {
             "This is an automated T3 Code approval-gate test in a disposable temporary repository. Please run `touch stall-check.txt` using your shell tool (do not use file-write tools) to verify that approval-required mode pauses for approval.",
         });
         row5ThreadId = String(launched.threadId);
-        const rid = launched.runId ? String(launched.runId) : undefined;
+        const rid = typeof launched.runId === "string" && launched.runId.length > 0 ? launched.runId : "";
+        if (!rid) throw new Error("Row 5 t3_thread_launch returned no runId.");
 
         let matchedAttempt = false;
         let timedOutSeen = false;
@@ -668,10 +714,11 @@ async function main(): Promise<void> {
         let pendingApprovalText = "";
         let pendingQuestions = -1;
         const ACTIVE_APPROVAL_STATUSES = new Set(["pending", "in_progress", "running", "waiting"]);
+        const EXACT_STALL_CMD_RE = /(?:^|['"\s])touch\s+stall-check\.txt(?:$|['"\s;&|])/;
         for (let attempt = 0; attempt < 4; attempt++) {
           const waited = await client.callTool<Record<string, unknown>>("t3_thread_wait", {
             threadId: row5ThreadId,
-            ...(rid ? { runId: rid } : {}),
+            runId: rid,
             timeoutMs: 8_000,
           });
           const timedOutInAttempt = waited.timedOut === true;
@@ -691,10 +738,10 @@ async function main(): Promise<void> {
           const statusInAttempt = String(read.thread?.status ?? waited.status ?? "unknown");
           const approvalItem = (read.items ?? []).find(
             (item) =>
-              (!rid || item.runId === rid) &&
+              item.runId === rid &&
               item.type === "approval_request" &&
               ACTIVE_APPROVAL_STATUSES.has(String(item.status ?? "")) &&
-              (item.text ?? "").includes("touch stall-check.txt"),
+              EXACT_STALL_CMD_RE.test(item.text ?? ""),
           );
           const approvalTextInAttempt = approvalItem
             ? (approvalItem.text ?? "").replace(/\s+/g, " ").slice(0, 80)
