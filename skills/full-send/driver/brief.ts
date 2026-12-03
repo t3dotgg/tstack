@@ -4,6 +4,8 @@ import { sha256Bytes, writeFileAtomic } from "./journal.ts";
 import { type CheckerRole, FULL_SHA_RE, isCheckerRole } from "./schemas.ts";
 
 export const CLAIMS_HEADING = "Builder's claims: unverified, challenge them";
+export const SETTLED_DISMISSALS_HEADING = "Verified Settled Dismissals (code-owned, third-family arbiter)";
+export const DECISIONS_MADE_HEADING = "Decisions made for you";
 export const BRIEF_SEPARATOR = "\n\n---\n\n";
 
 const VALID_BRIEF_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
@@ -20,6 +22,8 @@ export interface AssembleBriefParams {
   readonly proofSummary?: string;
   readonly sweepGroups?: ReadonlyArray<string>;
   readonly integrityRulings?: ReadonlyArray<string>;
+  readonly settledDismissals?: ReadonlyArray<string>;
+  readonly decisionsMade?: ReadonlyArray<string>;
   readonly findingContext?: string;
   readonly builderClaims?: string | ReadonlyArray<string>;
   readonly extraInstructions?: string;
@@ -59,15 +63,22 @@ function isKeyWriter(role: CheckerRole): boolean {
   return role === "key_writer_a" || role === "key_writer_b";
 }
 
+function sanitizeClaimText(text: string): string {
+  return text
+    .split(/\r?\n/u)
+    .map((line) => line.replace(/^(\s*#{1,6})(\s|$)/u, "> $1$2"))
+    .join("\n");
+}
+
 function normalizeClaims(claims: string | ReadonlyArray<string> | undefined): string {
   if (claims === undefined) return "";
   if (Array.isArray(claims)) {
     return claims
-      .map((line) => line.trim())
+      .map((line) => sanitizeClaimText(line.trim()))
       .filter((line) => line.length > 0)
       .join("\n");
   }
-  return claims.trim();
+  return sanitizeClaimText(claims.trim());
 }
 
 function buildBriefSuffix(params: AssembleBriefParams): string {
@@ -109,6 +120,28 @@ function buildBriefSuffix(params: AssembleBriefParams): string {
     if (params.integrityRulings && params.integrityRulings.length > 0) {
       contextLines.push(`- Integrity rulings: ${params.integrityRulings.join("; ")}`);
     }
+    if (params.settledDismissals && params.settledDismissals.length > 0) {
+      const items = params.settledDismissals
+        .map((s) => s.replace(/\r?\n/gu, " ").trim())
+        .filter((s) => s.length > 0);
+      if (items.length > 0) {
+        contextLines.push(
+          "",
+          `### ${SETTLED_DISMISSALS_HEADING}`,
+          "",
+          "These findings were already dismissed or settled for the builder by the third-family arbiter. Do not re-block on them.",
+          ...items.map((item) => `- ${item}`),
+        );
+      }
+    }
+    if (params.decisionsMade && params.decisionsMade.length > 0) {
+      const items = params.decisionsMade
+        .map((s) => s.replace(/\r?\n/gu, " ").trim())
+        .filter((s) => s.length > 0);
+      if (items.length > 0) {
+        contextLines.push("", `### ${DECISIONS_MADE_HEADING}`, "", ...items.map((item) => `- ${item}`));
+      }
+    }
     if (params.findingContext?.trim()) {
       contextLines.push("", "### Finding / Scan Context", "", params.findingContext.trim());
     }
@@ -119,6 +152,11 @@ function buildBriefSuffix(params: AssembleBriefParams): string {
       "- Inspect the repository at the checked-out commit and compare behavior against the verbatim request.",
       "- Submit exactly one schema-valid JSON answer via `t3_submit_output`.",
     );
+    if (params.role === "arbiter") {
+      contextLines.push(
+        "- Set `precedent_establishes_reading: true` ONLY when `precedent_cited` (`{ kind: \"codebase\" | \"standard\", reference, behavior }`) cites a concrete source that actually establishes the chosen reading; otherwise set `precedent_establishes_reading: false` (and `precedent_cited: null` if none exists).",
+      );
+    }
     if (params.extraInstructions?.trim()) {
       contextLines.push("", params.extraInstructions.trim());
     }

@@ -508,7 +508,13 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
     expect(
       validateCheckerOutput("arbiter", {
         ruling: "uphold",
-        precedent_cited: "RFC 4180 §2.6",
+        agrees_with: "reviewer",
+        precedent_establishes_reading: true,
+        precedent_cited: {
+          kind: "standard",
+          reference: "RFC 4180 §2.6",
+          behavior: "Double-quoted fields may contain line breaks.",
+        },
         reversible: true,
         decision: "Keep blocker; support multiline quoted fields",
         reason: "Standard CSV allows line breaks inside double quotes.",

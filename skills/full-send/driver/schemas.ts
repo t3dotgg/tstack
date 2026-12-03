@@ -44,9 +44,46 @@ export interface IntegrityJudgeOutput {
   readonly rulings: ReadonlyArray<IntegrityRuling>;
 }
 
+export const ARBITER_AGREES_WITH = ["builder", "reviewer", "neither"] as const;
+export type ArbiterAgreesWith = (typeof ARBITER_AGREES_WITH)[number];
+
+export const ARBITER_PRECEDENT_KINDS = ["codebase", "standard"] as const;
+export type ArbiterPrecedentKind = (typeof ARBITER_PRECEDENT_KINDS)[number];
+
+export interface ArbiterPrecedentCitation {
+  readonly kind: ArbiterPrecedentKind;
+  readonly reference: string;
+  readonly behavior: string;
+}
+
+export function parseArbiterPrecedentCitation(raw: unknown): ArbiterPrecedentCitation | null | undefined {
+  if (raw === null) return null;
+  if (typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const keys = Object.keys(obj);
+  if (keys.length !== 3 || !("kind" in obj) || !("reference" in obj) || !("behavior" in obj)) {
+    return undefined;
+  }
+  const kind = obj.kind;
+  if (kind !== "codebase" && kind !== "standard") return undefined;
+  if (typeof obj.reference !== "string" || obj.reference.trim().length === 0) return undefined;
+  if (typeof obj.behavior !== "string" || obj.behavior.trim().length === 0) return undefined;
+  return {
+    kind,
+    reference: obj.reference.trim(),
+    behavior: obj.behavior.trim(),
+  };
+}
+
+export function formatPrecedentCitation(precedent: ArbiterPrecedentCitation): string {
+  return `${precedent.kind} (${precedent.reference}): ${precedent.behavior}`;
+}
+
 export interface ArbiterOutput {
   readonly ruling: "uphold" | "dismiss" | "ambiguous";
-  readonly precedent_cited: string | null;
+  readonly agrees_with: ArbiterAgreesWith;
+  readonly precedent_establishes_reading: boolean;
+  readonly precedent_cited: ArbiterPrecedentCitation | null;
   readonly reversible: boolean;
   readonly decision: string;
   readonly reason: string;
@@ -162,13 +199,36 @@ const INTEGRITY_JUDGE_SCHEMA: Readonly<Record<string, unknown>> = {
   },
 };
 
+const ARBITER_PRECEDENT_SCHEMA: Readonly<Record<string, unknown>> = {
+  type: "object",
+  additionalProperties: false,
+  required: ["kind", "reference", "behavior"],
+  properties: {
+    kind: { type: "string", enum: ["codebase", "standard"] },
+    reference: { type: "string" },
+    behavior: { type: "string" },
+  },
+};
+
 const ARBITER_SCHEMA: Readonly<Record<string, unknown>> = {
   type: "object",
   additionalProperties: false,
-  required: ["ruling", "precedent_cited", "reversible", "decision", "reason"],
+  required: [
+    "ruling",
+    "agrees_with",
+    "precedent_establishes_reading",
+    "precedent_cited",
+    "reversible",
+    "decision",
+    "reason",
+  ],
   properties: {
     ruling: { type: "string", enum: ["uphold", "dismiss", "ambiguous"] },
-    precedent_cited: { type: ["string", "null"] },
+    agrees_with: { type: "string", enum: ["builder", "reviewer", "neither"] },
+    precedent_establishes_reading: { type: "boolean" },
+    precedent_cited: {
+      anyOf: [ARBITER_PRECEDENT_SCHEMA, { type: "null" }],
+    },
     reversible: { type: "boolean" },
     decision: { type: "string" },
     reason: { type: "string" },
@@ -458,7 +518,15 @@ function validateArbiterOutput(output: unknown): ArbiterOutput {
   const obj = asPlainObject(
     output,
     "output",
-    ["ruling", "precedent_cited", "reversible", "decision", "reason"],
+    [
+      "ruling",
+      "agrees_with",
+      "precedent_establishes_reading",
+      "precedent_cited",
+      "reversible",
+      "decision",
+      "reason",
+    ],
     errors,
   );
   if (!obj) throw new CheckerOutputValidationError("arbiter", errors);
@@ -468,13 +536,41 @@ function validateArbiterOutput(output: unknown): ArbiterOutput {
     errors.push("ruling must be 'uphold', 'dismiss', or 'ambiguous'");
   }
 
-  let precedentCited: string | null = null;
+  const agreesWith = obj.agrees_with;
+  if (agreesWith !== "builder" && agreesWith !== "reviewer" && agreesWith !== "neither") {
+    errors.push("agrees_with must be 'builder', 'reviewer', or 'neither'");
+  } else if (ruling === "uphold" && agreesWith !== "reviewer") {
+    errors.push("agrees_with must be 'reviewer' when ruling is 'uphold'");
+  } else if (ruling === "dismiss" && agreesWith !== "builder") {
+    errors.push("agrees_with must be 'builder' when ruling is 'dismiss'");
+  }
+
+  if (typeof obj.precedent_establishes_reading !== "boolean") {
+    errors.push("precedent_establishes_reading must be a boolean");
+  }
+
+  let precedentCited: ArbiterPrecedentCitation | null = null;
   if (obj.precedent_cited !== null) {
-    if (typeof obj.precedent_cited !== "string" || obj.precedent_cited.trim().length === 0) {
-      errors.push("precedent_cited must be a non-empty string or null");
-    } else {
-      precedentCited = obj.precedent_cited;
+    const pObj = asPlainObject(obj.precedent_cited, "precedent_cited", ["kind", "reference", "behavior"], errors);
+    if (pObj) {
+      const kind = pObj.kind;
+      if (kind !== "codebase" && kind !== "standard") {
+        errors.push("precedent_cited.kind must be 'codebase' or 'standard'");
+      }
+      const reference = requireNonEmptyString(pObj.reference, "precedent_cited.reference", errors);
+      const behavior = requireNonEmptyString(pObj.behavior, "precedent_cited.behavior", errors);
+      if ((kind === "codebase" || kind === "standard") && reference && behavior) {
+        precedentCited = {
+          kind,
+          reference: reference.trim(),
+          behavior: behavior.trim(),
+        };
+      }
     }
+  }
+
+  if (obj.precedent_establishes_reading === true && obj.precedent_cited === null) {
+    errors.push("precedent_establishes_reading cannot be true when precedent_cited is null");
   }
 
   if (typeof obj.reversible !== "boolean") {
@@ -487,6 +583,8 @@ function validateArbiterOutput(output: unknown): ArbiterOutput {
   if (errors.length > 0) throw new CheckerOutputValidationError("arbiter", errors);
   return {
     ruling: ruling as "uphold" | "dismiss" | "ambiguous",
+    agrees_with: agreesWith as ArbiterAgreesWith,
+    precedent_establishes_reading: obj.precedent_establishes_reading as boolean,
     precedent_cited: precedentCited,
     reversible: obj.reversible as boolean,
     decision,

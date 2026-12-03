@@ -1,0 +1,913 @@
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { assembleBrief } from "./brief.ts";
+import { runChecker } from "./checker.ts";
+import {
+  appendNextJournalEntry,
+  type ArbiterRulingRecord,
+  type CheckerRunRecord,
+  parseJournalFile,
+  type RecordedDecisionRecord,
+  repairJournalTail,
+  replayJournal,
+  type ReplayedRunState,
+  sha256Bytes,
+} from "./journal.ts";
+import { inferModelFamily, type LockFile, type ModelFamily } from "./lock.ts";
+import {
+  type ArbiterOutput,
+  type ArbiterPrecedentCitation,
+  type BuilderFindingResponse,
+  formatPrecedentCitation,
+  FULL_SHA_RE,
+  type ReviewerFinding,
+  validateCheckerOutput,
+} from "./schemas.ts";
+import type { McpToolCaller, OrchestratorCapabilities } from "./t3.ts";
+
+export const AMBIGUOUS_STOP_REASON = "ambiguous_requires_owner" as const;
+
+export class ThirdFamilyViolationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ThirdFamilyViolationError";
+  }
+}
+
+export class UpheldBlockerRedisputeError extends Error {
+  readonly findingId: string;
+  readonly findingKey: string;
+  readonly headSha: string;
+
+  constructor(findingId: string, findingKey: string, headSha: string) {
+    super(
+      `Cannot re-dispute already-upheld blocker '${findingId}' (${findingKey}) on head '${headSha}'; builder must fix it and pass proof to advance headSha.`,
+    );
+    this.name = "UpheldBlockerRedisputeError";
+    this.findingId = findingId;
+    this.findingKey = findingKey;
+    this.headSha = headSha;
+  }
+}
+
+export interface ThreeFamilyTuple {
+  readonly builderFamily: ModelFamily;
+  readonly reviewerFamily: ModelFamily;
+  readonly arbiterFamily: ModelFamily;
+}
+
+function resolveVerifiedRoleFamily(roleName: "builder" | "reviewer" | "arbiter", lock: LockFile): ModelFamily {
+  const cfg = lock.roles[roleName];
+  if (!cfg) {
+    throw new ThirdFamilyViolationError(`Lock file is missing required role '${roleName}'.`);
+  }
+  const inferred = inferModelFamily(cfg.model);
+  if (inferred !== null && inferred !== cfg.family) {
+    throw new ThirdFamilyViolationError(
+      `Role '${roleName}' declares family '${cfg.family}' but model '${cfg.model}' belongs to '${inferred}'.`,
+    );
+  }
+  return inferred ?? cfg.family;
+}
+
+/**
+ * Enforces Design §5: the arbiter MUST belong to a strictly third model family,
+ * distinct from BOTH builder and reviewer (and builder != reviewer).
+ */
+export function assertThirdFamilyArbiter(lock: LockFile): ThreeFamilyTuple {
+  const builderFamily = resolveVerifiedRoleFamily("builder", lock);
+  const reviewerFamily = resolveVerifiedRoleFamily("reviewer", lock);
+  const arbiterFamily = resolveVerifiedRoleFamily("arbiter", lock);
+
+  if (arbiterFamily === builderFamily) {
+    throw new ThirdFamilyViolationError(
+      `Third-family violation: arbiter (${lock.roles.arbiter.model}, family '${arbiterFamily}') shares family with builder (${lock.roles.builder.model}, family '${builderFamily}').`,
+    );
+  }
+  if (arbiterFamily === reviewerFamily) {
+    throw new ThirdFamilyViolationError(
+      `Third-family violation: arbiter (${lock.roles.arbiter.model}, family '${arbiterFamily}') shares family with reviewer (${lock.roles.reviewer.model}, family '${reviewerFamily}').`,
+    );
+  }
+  if (builderFamily === reviewerFamily) {
+    throw new ThirdFamilyViolationError(
+      `Cross-family violation: builder (${lock.roles.builder.model}, family '${builderFamily}') and reviewer (${lock.roles.reviewer.model}, family '${reviewerFamily}') share family '${builderFamily}'.`,
+    );
+  }
+  return { builderFamily, reviewerFamily, arbiterFamily };
+}
+
+export function normalizeFindingFile(file: string): string {
+  return file.trim().replaceAll("\\", "/").replace(/^\.\//u, "");
+}
+
+export function normalizeFindingSummary(summary: string): string {
+  return summary
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/gu, " ")
+    .trim();
+}
+
+export interface FindingAnchorContext {
+  readonly repoRoot: string;
+  readonly headSha: string;
+}
+
+const REGULAR_FILE_BLOB_MODES = new Set(["100644", "100755"]);
+const LS_TREE_ENTRY_RE = /^([0-7]{6}) (blob|tree|commit) ([0-9a-f]{40})\t([\s\S]+)$/u;
+
+interface GitBlobEntry {
+  readonly mode: string;
+  readonly oid: string;
+}
+
+function readGitBlobEntry(repoRoot: string, commitSha: string, normalizedFile: string): GitBlobEntry | null {
+  if (!FULL_SHA_RE.test(commitSha) || normalizedFile.length === 0 || normalizedFile.includes("\0")) {
+    return null;
+  }
+  const proc = Bun.spawnSync(
+    ["git", "--literal-pathspecs", "-C", repoRoot, "ls-tree", "-z", commitSha, "--", normalizedFile],
+    { stdout: "pipe", stderr: "pipe" },
+  );
+  if (proc.exitCode !== 0) return null;
+  const raw = proc.stdout.toString("utf8");
+  if (!raw.endsWith("\0")) return null;
+  const records = raw.slice(0, -1).split("\0");
+  if (records.length !== 1) return null;
+  const match = records[0]!.match(LS_TREE_ENTRY_RE);
+  if (!match) return null;
+  const [, mode, objectType, oid, entryPath] = match;
+  if (objectType !== "blob" || !REGULAR_FILE_BLOB_MODES.has(mode!) || entryPath !== normalizedFile) {
+    return null;
+  }
+  return { mode: mode!, oid: oid! };
+}
+
+/**
+ * Returns true ONLY when `file` exists in both commits as a single regular-file `blob` entry
+ * with identical git mode and identical blob OID (byte-for-byte unchanged).
+ */
+function isFileUnchangedAcrossCommits(
+  repoRoot: string,
+  oldHeadSha: string,
+  newHeadSha: string,
+  file: string,
+): boolean {
+  const normalized = normalizeFindingFile(file);
+  const oldEntry = readGitBlobEntry(repoRoot, oldHeadSha, normalized);
+  if (!oldEntry) return false;
+  if (oldHeadSha === newHeadSha) return true;
+  const newEntry = readGitBlobEntry(repoRoot, newHeadSha, normalized);
+  if (!newEntry) return false;
+  return oldEntry.mode === newEntry.mode && oldEntry.oid === newEntry.oid;
+}
+
+export function computeFindingKey(finding: Pick<ReviewerFinding, "file" | "line" | "summary">): string {
+  const anchor = finding.line !== null ? `line:${finding.line}` : "file";
+  const canonical = `${normalizeFindingFile(finding.file)}\0${anchor}\0${normalizeFindingSummary(finding.summary)}`;
+  return `fk-${sha256Bytes(Buffer.from(canonical, "utf8")).slice(0, 16)}`;
+}
+
+function findingIdSlug(findingId: string): string {
+  const safe = findingId.replace(/[^A-Za-z0-9._-]/gu, "_").slice(0, 24);
+  const hash = sha256Bytes(Buffer.from(findingId, "utf8")).slice(0, 8);
+  return `${safe || "f"}-${hash}`;
+}
+
+export type EvaluatedArbiterOutcome =
+  | {
+      readonly outcome: "upheld";
+      readonly mustFix: true;
+      readonly settledDismissal: false;
+      readonly recordDecision: false;
+      readonly stopForOwner: false;
+    }
+  | {
+      readonly outcome: "dismissed";
+      readonly mustFix: false;
+      readonly settledDismissal: true;
+      readonly recordDecision: false;
+      readonly stopForOwner: false;
+    }
+  | {
+      readonly outcome: "decided_for_builder";
+      readonly mustFix: false;
+      readonly settledDismissal: true;
+      readonly recordDecision: true;
+      readonly precedent: ArbiterPrecedentCitation;
+      readonly agreeingFamilies: readonly [ModelFamily, ModelFamily];
+      readonly stopForOwner: false;
+    }
+  | {
+      readonly outcome: "decided_for_reviewer";
+      readonly mustFix: true;
+      readonly settledDismissal: false;
+      readonly recordDecision: true;
+      readonly precedent: ArbiterPrecedentCitation;
+      readonly agreeingFamilies: readonly [ModelFamily, ModelFamily];
+      readonly stopForOwner: false;
+    }
+  | {
+      readonly outcome: "stopped_ambiguous";
+      readonly mustFix: false;
+      readonly settledDismissal: false;
+      readonly recordDecision: false;
+      readonly stopForOwner: true;
+      readonly stopReasons: ReadonlyArray<"no_precedent_cited" | "irreversible" | "no_two_family_agreement">;
+    };
+
+/**
+ * Pure Design §9 ambiguity & ruling evaluator.
+ * For `ruling: "ambiguous"`, auto-decide is permitted ONLY when ALL THREE hold:
+ *   1. `precedent_establishes_reading === true` AND `precedent_cited` is a valid structured citation, AND
+ *   2. `reversible === true`, AND
+ *   3. Two strictly distinct model families agree (`agrees_with` is `"builder"` or `"reviewer"`).
+ * Otherwise it MUST Stop (`ambiguous_requires_owner`).
+ */
+export function evaluateArbiterRuling(
+  output: ArbiterOutput,
+  families: ThreeFamilyTuple,
+): EvaluatedArbiterOutcome {
+  if (output.ruling === "uphold") {
+    return {
+      outcome: "upheld",
+      mustFix: true,
+      settledDismissal: false,
+      recordDecision: false,
+      stopForOwner: false,
+    };
+  }
+  if (output.ruling === "dismiss") {
+    return {
+      outcome: "dismissed",
+      mustFix: false,
+      settledDismissal: true,
+      recordDecision: false,
+      stopForOwner: false,
+    };
+  }
+
+  const precedent = output.precedent_cited;
+  const normalizedPrecedent: ArbiterPrecedentCitation | null =
+    output.precedent_establishes_reading === true &&
+    precedent !== null &&
+    (precedent.kind === "codebase" || precedent.kind === "standard") &&
+    precedent.reference.trim().length > 0 &&
+    precedent.behavior.trim().length > 0
+      ? {
+          kind: precedent.kind,
+          reference: precedent.reference.trim(),
+          behavior: precedent.behavior.trim(),
+        }
+      : null;
+
+  const stopReasons: Array<"no_precedent_cited" | "irreversible" | "no_two_family_agreement"> = [];
+  if (normalizedPrecedent === null) {
+    stopReasons.push("no_precedent_cited");
+  }
+  if (output.reversible !== true) {
+    stopReasons.push("irreversible");
+  }
+
+  let agreeingFamilies: readonly [ModelFamily, ModelFamily] | null = null;
+  if (output.agrees_with === "builder" && families.arbiterFamily !== families.builderFamily) {
+    agreeingFamilies = [families.arbiterFamily, families.builderFamily];
+  } else if (output.agrees_with === "reviewer" && families.arbiterFamily !== families.reviewerFamily) {
+    agreeingFamilies = [families.arbiterFamily, families.reviewerFamily];
+  } else {
+    stopReasons.push("no_two_family_agreement");
+  }
+
+  if (stopReasons.length > 0 || agreeingFamilies === null || normalizedPrecedent === null) {
+    return {
+      outcome: "stopped_ambiguous",
+      mustFix: false,
+      settledDismissal: false,
+      recordDecision: false,
+      stopForOwner: true,
+      stopReasons,
+    };
+  }
+
+  if (output.agrees_with === "builder") {
+    return {
+      outcome: "decided_for_builder",
+      mustFix: false,
+      settledDismissal: true,
+      recordDecision: true,
+      precedent: normalizedPrecedent,
+      agreeingFamilies,
+      stopForOwner: false,
+    };
+  }
+  return {
+    outcome: "decided_for_reviewer",
+    mustFix: true,
+    settledDismissal: false,
+    recordDecision: true,
+    precedent: normalizedPrecedent,
+    agreeingFamilies,
+    stopForOwner: false,
+  };
+}
+
+function precedentCitationsEqual(
+  a: ArbiterPrecedentCitation | null,
+  b: ArbiterPrecedentCitation | null,
+): boolean {
+  if (a === null || b === null) return a === b;
+  return a.kind === b.kind && a.reference === b.reference && a.behavior === b.behavior;
+}
+
+function rulingMatchesCompletedChecker(
+  ruling: ArbiterRulingRecord,
+  checker: CheckerRunRecord | undefined,
+): boolean {
+  if (!checker || checker.role !== "arbiter" || checker.status !== "completed") {
+    return false;
+  }
+  if (checker.briefSha256 !== ruling.briefSha256 || checker.commitSha !== ruling.headSha) {
+    return false;
+  }
+  if (
+    checker.provider !== ruling.arbiterProvider ||
+    checker.model !== ruling.arbiterModel
+  ) {
+    return false;
+  }
+  try {
+    const validated = validateCheckerOutput("arbiter", checker.output);
+    return (
+      validated.ruling === ruling.ruling &&
+      validated.agrees_with === ruling.agreesWith &&
+      validated.precedent_establishes_reading === ruling.precedentEstablishesReading &&
+      precedentCitationsEqual(validated.precedent_cited, ruling.precedentCited) &&
+      validated.reversible === ruling.reversible &&
+      validated.decision === ruling.decision &&
+      validated.reason === ruling.reason
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function isVerifiedSettledDismissal(
+  ruling: ArbiterRulingRecord,
+  lock: LockFile,
+  checkers?: Readonly<Record<string, CheckerRunRecord>>,
+): boolean {
+  if (ruling.outcome !== "dismissed" && ruling.outcome !== "decided_for_builder") return false;
+  if (ruling.arbiterFamily === ruling.builderFamily || ruling.arbiterFamily === ruling.reviewerFamily) return false;
+  const lockedArbiter = lock.roles.arbiter;
+  if (
+    ruling.arbiterProvider !== lockedArbiter.provider ||
+    ruling.arbiterModel !== lockedArbiter.model ||
+    ruling.arbiterFamily !== lockedArbiter.family
+  ) {
+    return false;
+  }
+  if (ruling.ruling === "ambiguous") {
+    if (
+      ruling.precedentEstablishesReading !== true ||
+      ruling.precedentCited === null ||
+      ruling.precedentCited.reference.trim().length === 0 ||
+      ruling.precedentCited.behavior.trim().length === 0 ||
+      !ruling.reversible ||
+      ruling.agreesWith !== "builder"
+    ) {
+      return false;
+    }
+  } else if (ruling.ruling !== "dismiss" || ruling.agreesWith !== "builder") {
+    return false;
+  }
+  if (checkers && !rulingMatchesCompletedChecker(ruling, checkers[ruling.clientRequestId])) {
+    return false;
+  }
+  return true;
+}
+
+export function matchesSettledDismissal(
+  finding: ReviewerFinding,
+  settled: ArbiterRulingRecord,
+  lock: LockFile,
+  checkers?: Readonly<Record<string, CheckerRunRecord>>,
+  anchorCtx?: FindingAnchorContext,
+): boolean {
+  if (finding.severity !== "blocker") return false;
+  if (!isVerifiedSettledDismissal(settled, lock, checkers)) return false;
+  if (normalizeFindingFile(finding.file) !== normalizeFindingFile(settled.finding.file)) return false;
+  if (normalizeFindingSummary(finding.summary) !== normalizeFindingSummary(settled.finding.summary)) return false;
+  if (finding.line !== settled.finding.line) return false;
+  if (!anchorCtx) return false;
+
+  return isFileUnchangedAcrossCommits(anchorCtx.repoRoot, settled.headSha, anchorCtx.headSha, finding.file);
+}
+
+export function filterSettledDismissals(
+  findings: ReadonlyArray<ReviewerFinding>,
+  settledDismissals: ReadonlyArray<ArbiterRulingRecord>,
+  lock: LockFile,
+  checkers?: Readonly<Record<string, CheckerRunRecord>>,
+  anchorCtx?: FindingAnchorContext,
+): {
+  readonly activeFindings: ReadonlyArray<ReviewerFinding>;
+  readonly settledFindings: ReadonlyArray<{ readonly finding: ReviewerFinding; readonly ruling: ArbiterRulingRecord }>;
+} {
+  const activeFindings: ReviewerFinding[] = [];
+  const settledFindings: Array<{ readonly finding: ReviewerFinding; readonly ruling: ArbiterRulingRecord }> = [];
+  for (const finding of findings) {
+    const match = settledDismissals.find((s) => matchesSettledDismissal(finding, s, lock, checkers, anchorCtx));
+    if (match) {
+      settledFindings.push({ finding, ruling: match });
+    } else {
+      activeFindings.push(finding);
+    }
+  }
+  return { activeFindings, settledFindings };
+}
+
+export function findUpheldRulingOnHead(
+  finding: Pick<ReviewerFinding, "id" | "file" | "line" | "summary">,
+  headSha: string,
+  arbiterRulings: ReadonlyArray<ArbiterRulingRecord>,
+): ArbiterRulingRecord | undefined {
+  const key = computeFindingKey(finding);
+  return arbiterRulings.find(
+    (r) =>
+      r.headSha === headSha &&
+      (r.outcome === "upheld" || r.outcome === "decided_for_reviewer") &&
+      r.findingKey === key,
+  );
+}
+
+export function formatSettledDismissalForBrief(ruling: ArbiterRulingRecord): string {
+  const loc = ruling.finding.line !== null ? `${ruling.finding.file}:${ruling.finding.line}` : ruling.finding.file;
+  const disposition = ruling.outcome === "dismissed" ? "dismissed" : "decided for builder (precedent)";
+  return `[${ruling.findingKey}] ${loc} — "${ruling.finding.summary}" (${disposition} by ${ruling.arbiterModel}/${ruling.arbiterFamily}: ${ruling.decision})`;
+}
+
+export function formatDecisionMadeForYou(decision: RecordedDecisionRecord): string {
+  return `[${decision.findingKey}] ${decision.decision} (precedent: ${formatPrecedentCitation(decision.precedentCited)}; reversible: yes; agreed by ${decision.agreeingFamilies[0]} + ${decision.agreeingFamilies[1]})`;
+}
+
+function readJournalIfPresent(journalPath: string): ReplayedRunState | undefined {
+  if (!existsSync(journalPath)) return undefined;
+  repairJournalTail(journalPath);
+  const parsed = parseJournalFile(journalPath);
+  if (parsed.entries.length === 0) return undefined;
+  return replayJournal(journalPath).state;
+}
+
+function formatDisputedFindingContext(finding: ReviewerFinding, findingKey: string, round: number): string {
+  const loc = finding.line !== null ? `${finding.file}:${finding.line}` : finding.file;
+  const lines = [
+    `Disputed reviewer blocker from review round ${round}:`,
+    `- Finding ID: \`${finding.id}\``,
+    `- Canonical finding key: \`${findingKey}\``,
+    `- Severity: \`${finding.severity}\``,
+    `- Location: \`${loc}\``,
+    `- Reviewer summary: ${finding.summary}`,
+  ];
+  if (finding.claim_challenged) {
+    lines.push(`- Builder claim challenged by reviewer: ${finding.claim_challenged}`);
+  }
+  return lines.join("\n");
+}
+
+function buildArbiterExtraInstructions(): string {
+  return [
+    "Arbiter decision rules:",
+    "- You are the independent third-family arbiter. Judge strictly against the verbatim user request at the top of this brief and the checked-out repository.",
+    "- `ruling: \"uphold\"` (requires `agrees_with: \"reviewer\"`): the blocker is valid and the builder must fix it.",
+    "- `ruling: \"dismiss\"` (requires `agrees_with: \"builder\"`): the blocker does not violate the request and is settled as dismissed.",
+    "- `ruling: \"ambiguous\"`: the request genuinely leaves this behavior open. Set `agrees_with` to `\"builder\"`, `\"reviewer\"`, or `\"neither\"`, set `precedent_establishes_reading: true` ONLY when `precedent_cited` (`{ kind: \"codebase\" | \"standard\", reference, behavior }`) actually establishes the chosen reading (otherwise `precedent_establishes_reading: false`, and `precedent_cited: null` when none exists), and set `reversible` (`true` only if easily reversible, `false` for irreversible choices).",
+  ].join("\n");
+}
+
+export interface RunArbiterParams {
+  readonly runId: string;
+  readonly runDir: string;
+  readonly requestPath?: string;
+  readonly journalPath?: string;
+  readonly repoRoot: string;
+  readonly workRoot?: string;
+  readonly round: number;
+  readonly baseSha: string;
+  readonly headSha: string;
+  readonly expectedRequestSha256: string;
+  readonly finding: ReviewerFinding;
+  readonly builderReason: string;
+  readonly diffCommand?: string;
+  readonly proofSummary?: string;
+  readonly sweepGroups?: ReadonlyArray<string>;
+  readonly integrityRulings?: ReadonlyArray<string>;
+  readonly lock: LockFile;
+  readonly capabilities: OrchestratorCapabilities;
+  readonly client: McpToolCaller;
+  readonly timeoutMs?: number;
+  readonly waitPollTimeoutMs?: number;
+  readonly runtimeMode?: "approval-required" | "auto";
+}
+
+export interface RunArbiterResult {
+  readonly rulingRecord: ArbiterRulingRecord;
+  readonly decisionRecord?: RecordedDecisionRecord;
+  readonly evaluated: EvaluatedArbiterOutcome;
+  readonly briefSha256: string;
+  readonly replayed: boolean;
+}
+
+export async function runArbiter(params: RunArbiterParams): Promise<RunArbiterResult> {
+  if (!FULL_SHA_RE.test(params.baseSha)) {
+    throw new Error(`Invalid baseSha '${params.baseSha}' (expected 40-hex commit SHA).`);
+  }
+  if (!FULL_SHA_RE.test(params.headSha)) {
+    throw new Error(`Invalid headSha '${params.headSha}' (expected 40-hex commit SHA).`);
+  }
+  if (!Number.isInteger(params.round) || params.round < 1) {
+    throw new Error(`Invalid round '${String(params.round)}' (expected integer >= 1).`);
+  }
+  if (params.finding.severity !== "blocker") {
+    throw new Error(`Arbiter only adjudicates 'blocker' findings; got '${params.finding.severity}' for '${params.finding.id}'.`);
+  }
+  const builderReason = params.builderReason.trim();
+  if (builderReason.length === 0) {
+    throw new Error(`Cannot invoke arbiter for '${params.finding.id}' without a non-empty builder dispute reason.`);
+  }
+
+  // Strict third-family lock BEFORE creating any brief, clone, project, or thread.
+  const families = assertThirdFamilyArbiter(params.lock);
+
+  const requestPath = params.requestPath ?? join(params.runDir, "request.txt");
+  const journalPath = params.journalPath ?? join(params.runDir, "journal.jsonl");
+  const findingKey = computeFindingKey(params.finding);
+  const idSlug = findingIdSlug(params.finding.id);
+
+  const existingState = readJournalIfPresent(journalPath);
+  if (existingState) {
+    const priorUpheld = findUpheldRulingOnHead(params.finding, params.headSha, existingState.arbiterRulings);
+    if (priorUpheld) {
+      throw new UpheldBlockerRedisputeError(params.finding.id, findingKey, params.headSha);
+    }
+  }
+
+  const briefId = `arbiter-r${params.round}-${idSlug}-${params.headSha.slice(0, 12)}`;
+  const brief = assembleBrief({
+    runDir: params.runDir,
+    requestPath,
+    expectedRequestSha256: params.expectedRequestSha256,
+    role: "arbiter",
+    briefId,
+    baseSha: params.baseSha,
+    headSha: params.headSha,
+    diffCommand: params.diffCommand,
+    proofSummary: params.proofSummary,
+    sweepGroups: params.sweepGroups,
+    integrityRulings: params.integrityRulings,
+    findingContext: formatDisputedFindingContext(params.finding, findingKey, params.round),
+    // Builder's dispute reason goes STRICTLY under "## Builder's claims: unverified, challenge them".
+    builderClaims: `Builder dispute for finding [${params.finding.id}] (${findingKey}): ${builderReason}`,
+    extraInstructions: buildArbiterExtraInstructions(),
+  });
+
+  const clientRequestId = `fullsend:${params.runId}:arbiter:round-${params.round}:${idSlug}:${params.headSha}`;
+  const checked = await runChecker({
+    runId: params.runId,
+    runDir: params.runDir,
+    requestPath,
+    journalPath,
+    repoRoot: params.repoRoot,
+    workRoot: params.workRoot,
+    role: "arbiter",
+    commitSha: params.headSha,
+    baseSha: params.baseSha,
+    brief: {
+      briefId: brief.briefId,
+      briefPath: brief.briefPath,
+      briefSha256: brief.briefSha256,
+      requestSha256: brief.requestSha256,
+    },
+    lock: params.lock,
+    capabilities: params.capabilities,
+    client: params.client,
+    clientRequestId,
+    timeoutMs: params.timeoutMs,
+    waitPollTimeoutMs: params.waitPollTimeoutMs,
+    runtimeMode: params.runtimeMode,
+  });
+
+  const evaluated = evaluateArbiterRuling(checked.output, families);
+  const rulingEntry = appendNextJournalEntry(journalPath, {
+    runId: params.runId,
+    type: "arbiter_ruling_recorded",
+    stage: "arbiter",
+    transitionId: `${params.runId}:arbiter:round-${params.round}:${idSlug}:ruling`,
+    payload: {
+      round: params.round,
+      headSha: params.headSha,
+      findingId: params.finding.id,
+      findingKey,
+      finding: params.finding,
+      builderReason,
+      arbiterProvider: checked.provider,
+      arbiterModel: checked.model,
+      arbiterFamily: families.arbiterFamily,
+      builderFamily: families.builderFamily,
+      reviewerFamily: families.reviewerFamily,
+      briefId: brief.briefId,
+      briefSha256: brief.briefSha256,
+      clientRequestId,
+      ruling: checked.output.ruling,
+      agreesWith: checked.output.agrees_with,
+      precedentEstablishesReading: checked.output.precedent_establishes_reading,
+      precedentCited: checked.output.precedent_cited,
+      reversible: checked.output.reversible,
+      decision: checked.output.decision,
+      reason: checked.output.reason,
+      outcome: evaluated.outcome,
+    },
+  });
+
+  const rulingRecord: ArbiterRulingRecord = {
+    round: params.round,
+    headSha: params.headSha,
+    findingId: params.finding.id,
+    findingKey,
+    finding: params.finding,
+    builderReason,
+    arbiterProvider: checked.provider,
+    arbiterModel: checked.model,
+    arbiterFamily: families.arbiterFamily,
+    builderFamily: families.builderFamily,
+    reviewerFamily: families.reviewerFamily,
+    briefId: brief.briefId,
+    briefSha256: brief.briefSha256,
+    clientRequestId,
+    ruling: checked.output.ruling,
+    agreesWith: checked.output.agrees_with,
+    precedentEstablishesReading: checked.output.precedent_establishes_reading,
+    precedentCited: checked.output.precedent_cited,
+    reversible: checked.output.reversible,
+    decision: checked.output.decision,
+    reason: checked.output.reason,
+    outcome: evaluated.outcome,
+    recordedSeq: rulingEntry.seq,
+    recordedAt: rulingEntry.ts,
+  };
+
+  let decisionRecord: RecordedDecisionRecord | undefined;
+  if (evaluated.recordDecision) {
+    decisionRecord = recordAmbiguityDecision(journalPath, params.runId, rulingRecord, evaluated);
+  }
+
+  return {
+    rulingRecord,
+    ...(decisionRecord ? { decisionRecord } : {}),
+    evaluated,
+    briefSha256: brief.briefSha256,
+    replayed: false,
+  };
+}
+
+function recordAmbiguityDecision(
+  journalPath: string,
+  runId: string,
+  ruling: ArbiterRulingRecord,
+  evaluated: Extract<EvaluatedArbiterOutcome, { readonly recordDecision: true }>,
+): RecordedDecisionRecord {
+  const agreesWith: "builder" | "reviewer" = evaluated.outcome === "decided_for_builder" ? "builder" : "reviewer";
+  const entry = appendNextJournalEntry(journalPath, {
+    runId,
+    type: "decision_recorded",
+    stage: "arbiter",
+    transitionId: `${runId}:arbiter:round-${ruling.round}:${findingIdSlug(ruling.findingId)}:decision`,
+    payload: {
+      round: ruling.round,
+      headSha: ruling.headSha,
+      findingId: ruling.findingId,
+      findingKey: ruling.findingKey,
+      decision: ruling.decision,
+      precedentCited: evaluated.precedent,
+      reversible: true,
+      agreesWith,
+      agreeingFamilies: evaluated.agreeingFamilies,
+      arbiterModel: ruling.arbiterModel,
+      reason: ruling.reason,
+    },
+  });
+  return {
+    round: ruling.round,
+    headSha: ruling.headSha,
+    findingId: ruling.findingId,
+    findingKey: ruling.findingKey,
+    decision: ruling.decision,
+    precedentCited: evaluated.precedent,
+    reversible: true,
+    agreesWith,
+    agreeingFamilies: evaluated.agreeingFamilies,
+    arbiterModel: ruling.arbiterModel,
+    reason: ruling.reason,
+    recordedSeq: entry.seq,
+    recordedAt: entry.ts,
+  };
+}
+
+function buildOwnerQuestion(ruling: ArbiterRulingRecord, stopReasons: ReadonlyArray<string>): string {
+  const loc = ruling.finding.line !== null ? `${ruling.finding.file}:${ruling.finding.line}` : ruling.finding.file;
+  return (
+    `Owner decision required for ambiguous blocker [${ruling.findingId}] at ${loc} ("${ruling.finding.summary}"): ` +
+    `cannot auto-decide (${stopReasons.join(", ")}). Arbiter (${ruling.arbiterModel}): ${ruling.reason}`
+  );
+}
+
+export interface ResolveDisputesParams {
+  readonly runId: string;
+  readonly runDir: string;
+  readonly requestPath?: string;
+  readonly journalPath?: string;
+  readonly repoRoot: string;
+  readonly workRoot?: string;
+  readonly round: number;
+  readonly baseSha: string;
+  readonly headSha: string;
+  readonly expectedRequestSha256: string;
+  readonly disputedBlockers: ReadonlyArray<{
+    readonly finding: ReviewerFinding;
+    readonly response: BuilderFindingResponse;
+  }>;
+  readonly diffCommand?: string;
+  readonly proofSummary?: string;
+  readonly sweepGroups?: ReadonlyArray<string>;
+  readonly integrityRulings?: ReadonlyArray<string>;
+  readonly lock: LockFile;
+  readonly capabilities: OrchestratorCapabilities;
+  readonly client: McpToolCaller;
+  readonly timeoutMs?: number;
+  readonly waitPollTimeoutMs?: number;
+  readonly runtimeMode?: "approval-required" | "auto";
+}
+
+export type ResolveDisputesResult =
+  | {
+      readonly action: "fix";
+      readonly fixFindingIds: ReadonlyArray<string>;
+      readonly rulings: ReadonlyArray<ArbiterRulingRecord>;
+      readonly decisions: ReadonlyArray<RecordedDecisionRecord>;
+    }
+  | {
+      readonly action: "dismissed_all";
+      readonly rulings: ReadonlyArray<ArbiterRulingRecord>;
+      readonly decisions: ReadonlyArray<RecordedDecisionRecord>;
+    }
+  | {
+      readonly action: "stop";
+      readonly reason: typeof AMBIGUOUS_STOP_REASON;
+      readonly details: Readonly<Record<string, unknown>>;
+      readonly rulings: ReadonlyArray<ArbiterRulingRecord>;
+      readonly decisions: ReadonlyArray<RecordedDecisionRecord>;
+    };
+
+export async function resolveDisputesWithArbiter(params: ResolveDisputesParams): Promise<ResolveDisputesResult> {
+  const families = assertThirdFamilyArbiter(params.lock);
+  const journalPath = params.journalPath ?? join(params.runDir, "journal.jsonl");
+  const initialState = readJournalIfPresent(journalPath);
+  const existingRulings = initialState?.arbiterRulings ?? [];
+  const existingDecisions = initialState?.decisionsMade ?? [];
+
+  // Reject any attempt to re-dispute a blocker that was already upheld on this head in an earlier round.
+  for (const item of params.disputedBlockers) {
+    const key = computeFindingKey(item.finding);
+    const earlierUpheld = existingRulings.find(
+      (r) =>
+        r.round < params.round &&
+        r.headSha === params.headSha &&
+        (r.outcome === "upheld" || r.outcome === "decided_for_reviewer") &&
+        r.findingKey === key,
+    );
+    if (earlierUpheld) {
+      throw new UpheldBlockerRedisputeError(item.finding.id, key, params.headSha);
+    }
+  }
+
+  const rulings: ArbiterRulingRecord[] = [];
+  const decisions: RecordedDecisionRecord[] = [];
+  const upheldFindingIds: string[] = [];
+
+  for (const item of params.disputedBlockers) {
+    const replayedRuling = existingRulings.find(
+      (r) => r.round === params.round && r.headSha === params.headSha && r.findingId === item.finding.id,
+    );
+
+    let rulingRecord: ArbiterRulingRecord;
+    let evaluated: EvaluatedArbiterOutcome;
+    let decisionRecord: RecordedDecisionRecord | undefined;
+
+    if (replayedRuling) {
+      const lockedArbiter = params.lock.roles.arbiter;
+      const checkerRec = initialState?.checkers[replayedRuling.clientRequestId];
+      if (
+        replayedRuling.arbiterProvider !== lockedArbiter.provider ||
+        replayedRuling.arbiterModel !== lockedArbiter.model ||
+        replayedRuling.arbiterFamily !== families.arbiterFamily ||
+        !rulingMatchesCompletedChecker(replayedRuling, checkerRec)
+      ) {
+        throw new Error(
+          `Journaled arbiter ruling '${replayedRuling.clientRequestId}' disagrees with locked third-family arbiter or completed checker output.`,
+        );
+      }
+      rulingRecord = replayedRuling;
+      evaluated = evaluateArbiterRuling(
+        {
+          ruling: replayedRuling.ruling,
+          agrees_with: replayedRuling.agreesWith,
+          precedent_establishes_reading: replayedRuling.precedentEstablishesReading,
+          precedent_cited: replayedRuling.precedentCited,
+          reversible: replayedRuling.reversible,
+          decision: replayedRuling.decision,
+          reason: replayedRuling.reason,
+        },
+        families,
+      );
+      if (evaluated.recordDecision) {
+        const existingDec = existingDecisions.find(
+          (d) => d.round === params.round && d.headSha === params.headSha && d.findingId === item.finding.id,
+        );
+        decisionRecord = existingDec ?? recordAmbiguityDecision(journalPath, params.runId, replayedRuling, evaluated);
+      }
+    } else {
+      const ran = await runArbiter({
+        runId: params.runId,
+        runDir: params.runDir,
+        requestPath: params.requestPath,
+        journalPath,
+        repoRoot: params.repoRoot,
+        workRoot: params.workRoot,
+        round: params.round,
+        baseSha: params.baseSha,
+        headSha: params.headSha,
+        expectedRequestSha256: params.expectedRequestSha256,
+        finding: item.finding,
+        builderReason: item.response.reason,
+        diffCommand: params.diffCommand,
+        proofSummary: params.proofSummary,
+        sweepGroups: params.sweepGroups,
+        integrityRulings: params.integrityRulings,
+        lock: params.lock,
+        capabilities: params.capabilities,
+        client: params.client,
+        timeoutMs: params.timeoutMs,
+        waitPollTimeoutMs: params.waitPollTimeoutMs,
+        runtimeMode: params.runtimeMode,
+      });
+      rulingRecord = ran.rulingRecord;
+      evaluated = ran.evaluated;
+      decisionRecord = ran.decisionRecord;
+    }
+
+    rulings.push(rulingRecord);
+    if (decisionRecord) decisions.push(decisionRecord);
+
+    if (evaluated.stopForOwner) {
+      return {
+        action: "stop",
+        reason: AMBIGUOUS_STOP_REASON,
+        details: {
+          finding: rulingRecord.finding,
+          findingId: rulingRecord.findingId,
+          findingKey: rulingRecord.findingKey,
+          arbiterModel: rulingRecord.arbiterModel,
+          arbiterFamily: rulingRecord.arbiterFamily,
+          ruling: rulingRecord.ruling,
+          agreesWith: rulingRecord.agreesWith,
+          precedentEstablishesReading: rulingRecord.precedentEstablishesReading,
+          precedentCited: rulingRecord.precedentCited,
+          reversible: rulingRecord.reversible,
+          decision: rulingRecord.decision,
+          reason: rulingRecord.reason,
+          stopReasons: evaluated.stopReasons,
+          ownerQuestion: buildOwnerQuestion(rulingRecord, evaluated.stopReasons),
+        },
+        rulings,
+        decisions,
+      };
+    }
+
+    if (evaluated.mustFix) {
+      upheldFindingIds.push(item.finding.id);
+    }
+  }
+
+  if (upheldFindingIds.length > 0) {
+    return {
+      action: "fix",
+      fixFindingIds: upheldFindingIds,
+      rulings,
+      decisions,
+    };
+  }
+  return {
+    action: "dismissed_all",
+    rulings,
+    decisions,
+  };
+}
