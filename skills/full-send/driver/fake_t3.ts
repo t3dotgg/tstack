@@ -25,7 +25,7 @@ export type FakeFault =
       readonly submissions: ReadonlyArray<{
         readonly status: "completed" | "failed";
         readonly output: unknown;
-        readonly toolOutput?: Record<string, unknown>;
+        readonly toolOutput?: unknown;
         readonly runId?: string;
       }>;
       readonly extraPaddingItems?: number;
@@ -354,11 +354,12 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
                 }
               }
               const pos = activityItems.length;
-              const toolOutput =
-                sub.toolOutput ??
-                (sub.status === "completed"
-                  ? { isError: false, accepted: true }
-                  : { isError: true, error: "submission rejected" });
+              const toolOutput: unknown =
+                sub.toolOutput !== undefined
+                  ? sub.toolOutput
+                  : sub.status === "completed"
+                    ? { isError: false, accepted: true }
+                    : { isError: true, error: "submission rejected" };
               activityItems.push({
                 position: pos,
                 itemId: `${threadId}:submit:${pos}`,
@@ -372,7 +373,22 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
                   output: toolOutput,
                 }),
               });
-              if (sub.status === "completed" && toolOutput.isError !== true) {
+              const hasTopLevelError =
+                typeof toolOutput === "object" &&
+                toolOutput !== null &&
+                !Array.isArray(toolOutput) &&
+                (toolOutput as Record<string, unknown>).isError === true;
+              const hasArrayError =
+                Array.isArray(toolOutput) &&
+                toolOutput.some(
+                  (b) =>
+                    typeof b === "object" &&
+                    b !== null &&
+                    ((b as Record<string, unknown>).isError === true ||
+                      (typeof (b as Record<string, unknown>).text === "string" &&
+                        /"isError"\s*:\s*true/u.test((b as Record<string, unknown>).text as string))),
+                );
+              if (sub.status === "completed" && !hasTopLevelError && !hasArrayError) {
                 computedOutput = structuredClone(sub.output);
               }
             }

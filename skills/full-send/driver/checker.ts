@@ -273,25 +273,42 @@ interface ListedT3Project {
 async function listRegisteredProjects(client: McpToolCaller): Promise<ReadonlyArray<ListedT3Project>> {
   const out: ListedT3Project[] = [];
   let cursor: number | undefined;
-  const seenCursors = new Set<number>();
+  let lastCursor = -1;
   while (true) {
     const res = await client.callTool("t3_project_list", cursor !== undefined ? { cursor } : {});
-    const projects = Array.isArray((res as { projects?: unknown }).projects)
-      ? ((res as { projects: ReadonlyArray<Record<string, unknown>> }).projects)
-      : [];
-    for (const proj of projects) {
-      if (typeof proj.id === "string" && proj.id.trim()) {
-        out.push({
-          id: proj.id.trim(),
-          workspaceRoot: typeof proj.workspaceRoot === "string" ? proj.workspaceRoot : undefined,
-        });
-      }
+    if (typeof res !== "object" || res === null || Array.isArray(res)) {
+      throw new Error("t3_project_list returned a non-object response.");
     }
-    const nextCursor = (res as { nextCursor?: unknown }).nextCursor;
-    if (typeof nextCursor !== "number" || !Number.isInteger(nextCursor) || seenCursors.has(nextCursor)) {
+    const obj = res as Record<string, unknown>;
+    if (!Array.isArray(obj.projects)) {
+      throw new Error("t3_project_list response missing 'projects' array.");
+    }
+    for (const proj of obj.projects) {
+      if (typeof proj !== "object" || proj === null || Array.isArray(proj)) {
+        throw new Error("t3_project_list returned a malformed project entry.");
+      }
+      const p = proj as Record<string, unknown>;
+      if (typeof p.id !== "string" || !p.id.trim()) {
+        throw new Error("t3_project_list returned a project entry without a valid id.");
+      }
+      out.push({
+        id: p.id.trim(),
+        workspaceRoot: typeof p.workspaceRoot === "string" ? p.workspaceRoot : undefined,
+      });
+    }
+    if (!Object.prototype.hasOwnProperty.call(obj, "nextCursor")) {
+      throw new Error("t3_project_list response missing explicit 'nextCursor' field.");
+    }
+    const nextCursor = obj.nextCursor;
+    if (nextCursor === null) {
       break;
     }
-    seenCursors.add(nextCursor);
+    if (typeof nextCursor !== "number" || !Number.isInteger(nextCursor) || nextCursor <= lastCursor) {
+      throw new Error(
+        `t3_project_list returned invalid or non-advancing nextCursor '${String(nextCursor)}' (previous cursor: ${lastCursor}).`,
+      );
+    }
+    lastCursor = nextCursor;
     cursor = nextCursor;
   }
   return out;
@@ -381,29 +398,106 @@ async function readFullActivityItemText(
   return fullText;
 }
 
+const ACCEPTED_STATUS_RE = /^(?:accepted|ok|submitted|stored)$/iu;
+const REJECTION_TEXT_RE =
+  /\b(?:rejected|not accepted|did not accept|cannot accept|invalid|validation error|schema error|did not fit|does not match|isError|failed|error)\b/iu;
+const ACCEPTANCE_TEXT_RE = /\b(?:accepted|submitted|recorded|stored)\b/iu;
+
 function hasObjectErrorFlag(obj: Record<string, unknown>): boolean {
   if (obj.isError === true || obj.accepted === false || obj.ok === false) return true;
   if (typeof obj.error === "string" && obj.error.trim().length > 0) return true;
   if (typeof obj.error === "object" && obj.error !== null) return true;
+  if (typeof obj.status === "string" && /\b(?:rejected|error|failed|invalid)\b/iu.test(obj.status)) return true;
   if (typeof obj.structuredContent === "object" && obj.structuredContent !== null && !Array.isArray(obj.structuredContent)) {
     if (hasObjectErrorFlag(obj.structuredContent as Record<string, unknown>)) return true;
   }
-  if (Array.isArray(obj.content)) {
-    for (const block of obj.content) {
-      if (typeof block !== "object" || block === null) continue;
-      const b = block as Record<string, unknown>;
-      if (b.isError === true) return true;
-      if (typeof b.text === "string" && b.text.trim().startsWith("{")) {
+  return false;
+}
+
+function hasExplicitAcceptanceReceipt(obj: Record<string, unknown>): boolean {
+  if (obj.accepted === true || obj.ok === true || obj.isError === false) return true;
+  if (typeof obj.status === "string" && ACCEPTED_STATUS_RE.test(obj.status.trim())) return true;
+  if (typeof obj.structuredContent === "object" && obj.structuredContent !== null && !Array.isArray(obj.structuredContent)) {
+    if (hasExplicitAcceptanceReceipt(obj.structuredContent as Record<string, unknown>)) return true;
+  }
+  return false;
+}
+
+type BlockDecodeVerdict = "accepted" | "rejected" | "none";
+
+function decodeContentBlockArray(blocks: ReadonlyArray<unknown>, depth = 0): BlockDecodeVerdict {
+  if (depth > 3 || blocks.length === 0) return "none";
+  let sawAccepted = false;
+
+  for (const block of blocks) {
+    if (typeof block !== "object" || block === null || Array.isArray(block)) {
+      return "rejected";
+    }
+    const b = block as Record<string, unknown>;
+    if (hasObjectErrorFlag(b)) return "rejected";
+    if (hasExplicitAcceptanceReceipt(b)) sawAccepted = true;
+
+    if (typeof b.text === "string") {
+      const trimmed = b.text.trim();
+      if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+        let inner: unknown;
         try {
-          const inner = JSON.parse(b.text) as unknown;
-          if (typeof inner === "object" && inner !== null && !Array.isArray(inner)) {
-            if (hasObjectErrorFlag(inner as Record<string, unknown>)) return true;
-          }
+          inner = JSON.parse(trimmed);
         } catch {
-          // Non-JSON text block.
+          return "rejected";
         }
+        if (Array.isArray(inner)) {
+          const nested = decodeContentBlockArray(inner, depth + 1);
+          if (nested === "rejected") return "rejected";
+          if (nested === "accepted") sawAccepted = true;
+        } else if (typeof inner === "object" && inner !== null) {
+          const innerObj = inner as Record<string, unknown>;
+          if (hasObjectErrorFlag(innerObj)) return "rejected";
+          if (Array.isArray(innerObj.content)) {
+            const nested = decodeContentBlockArray(innerObj.content, depth + 1);
+            if (nested === "rejected") return "rejected";
+            if (nested === "accepted") sawAccepted = true;
+          }
+          if (hasExplicitAcceptanceReceipt(innerObj)) sawAccepted = true;
+        } else {
+          return "rejected";
+        }
+      } else {
+        if (REJECTION_TEXT_RE.test(trimmed)) return "rejected";
+        if (ACCEPTANCE_TEXT_RE.test(trimmed)) sawAccepted = true;
       }
     }
+  }
+
+  return sawAccepted ? "accepted" : "none";
+}
+
+function decodeToolResultAcceptance(toolResult: unknown, depth = 0): boolean {
+  if (depth > 3 || toolResult === null || toolResult === undefined) return false;
+  if (Array.isArray(toolResult)) {
+    return decodeContentBlockArray(toolResult, depth) === "accepted";
+  }
+  if (typeof toolResult === "object") {
+    const resObj = toolResult as Record<string, unknown>;
+    if (hasObjectErrorFlag(resObj)) return false;
+    if (Array.isArray(resObj.content)) {
+      const contentVerdict = decodeContentBlockArray(resObj.content, depth + 1);
+      if (contentVerdict === "rejected") return false;
+      if (contentVerdict === "accepted") return true;
+    }
+    return hasExplicitAcceptanceReceipt(resObj);
+  }
+  if (typeof toolResult === "string") {
+    const trimmed = toolResult.trim();
+    if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+      try {
+        return decodeToolResultAcceptance(JSON.parse(trimmed), depth + 1);
+      } catch {
+        return false;
+      }
+    }
+    if (REJECTION_TEXT_RE.test(trimmed)) return false;
+    return ACCEPTANCE_TEXT_RE.test(trimmed);
   }
   return false;
 }
@@ -442,27 +536,16 @@ function isConfirmedAcceptedSubmission(item: ActivityItem, fullText: string): bo
         : parsed.response;
 
   if (toolResult !== undefined) {
-    if (toolResult === null) return false;
-    if (typeof toolResult === "object" && !Array.isArray(toolResult)) {
-      return !hasObjectErrorFlag(toolResult as Record<string, unknown>);
-    }
-    if (typeof toolResult === "string") {
-      if (toolResult.trim().startsWith("{")) {
-        try {
-          const inner = JSON.parse(toolResult) as unknown;
-          if (typeof inner === "object" && inner !== null && !Array.isArray(inner)) {
-            return !hasObjectErrorFlag(inner as Record<string, unknown>);
-          }
-        } catch {
-          return false;
-        }
-      }
-      return !/\b(?:rejected|validation error|schema error|isError)\b/iu.test(toolResult);
-    }
-    return false;
+    return decodeToolResultAcceptance(toolResult);
   }
 
-  return parsed.accepted === true || parsed.ok === true || parsed.isError === false;
+  if (Array.isArray(parsed.content)) {
+    const contentVerdict = decodeContentBlockArray(parsed.content);
+    if (contentVerdict === "rejected") return false;
+    if (contentVerdict === "accepted") return true;
+  }
+
+  return hasExplicitAcceptanceReceipt(parsed);
 }
 
 async function verifySingleAcceptedSubmission(

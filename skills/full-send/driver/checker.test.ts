@@ -1068,6 +1068,116 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
       expect(continuationItemIds).toEqual([`${okRes.threadId}:submit:1`, `${okRes.threadId}:submit:3`]);
       expect(fakeT3.projects.size).toBe(0);
 
+      // S1d: Single valid submission returning a raw MCP content-block array passes.
+      const singleArrayBrief = assembleBrief({
+        runDir: run.runDir,
+        expectedRequestSha256: run.requestSha256,
+        role: "reviewer",
+        briefId: "s1-single-array",
+        baseSha,
+        headSha,
+      });
+      fakeT3.injectFault("t3_thread_launch", {
+        kind: "activity_submissions",
+        submissions: [
+          {
+            status: "completed",
+            output: approveOut,
+            toolOutput: [{ type: "text", text: JSON.stringify({ accepted: true, status: "accepted" }) }],
+          },
+        ],
+      });
+      const singleArrayRes = await runChecker({
+        runId: "fs-s1-s2",
+        runDir: run.runDir,
+        repoRoot: repoDir,
+        role: "reviewer",
+        commitSha: headSha,
+        brief: singleArrayBrief,
+        lock,
+        capabilities: DEFAULT_FAKE_CAPABILITIES,
+        client,
+      });
+      expect(singleArrayRes.output).toEqual(approveOut);
+      expect(fakeT3.projects.size).toBe(0);
+
+      // S1e: Two valid submissions where one returns a raw MCP content-block array and one returns an object are rejected (observed 2).
+      const mixedTwoBrief = assembleBrief({
+        runDir: run.runDir,
+        expectedRequestSha256: run.requestSha256,
+        role: "reviewer",
+        briefId: "s1-mixed-array-object",
+        baseSha,
+        headSha,
+      });
+      fakeT3.injectFault("t3_thread_launch", {
+        kind: "activity_submissions",
+        submissions: [
+          {
+            status: "completed",
+            output: blockerOut,
+            toolOutput: [{ type: "text", text: JSON.stringify({ accepted: true }) }],
+          },
+          {
+            status: "completed",
+            output: approveOut,
+            toolOutput: { isError: false, content: [{ type: "text", text: "Output accepted." }] },
+          },
+        ],
+      });
+      await expect(
+        runChecker({
+          runId: "fs-s1-s2",
+          runDir: run.runDir,
+          repoRoot: repoDir,
+          role: "reviewer",
+          commitSha: headSha,
+          brief: mixedTwoBrief,
+          lock,
+          capabilities: DEFAULT_FAKE_CAPABILITIES,
+          client,
+        }),
+      ).rejects.toThrow(/Expected exactly 1 accepted t3_submit_output submission.*observed 2/u);
+      expect(fakeT3.projects.size).toBe(0);
+
+      // S1f: Raw MCP content-block array containing an error block is NOT counted as accepted (observed 0).
+      const errorArrayBrief = assembleBrief({
+        runDir: run.runDir,
+        expectedRequestSha256: run.requestSha256,
+        role: "reviewer",
+        briefId: "s1-error-array",
+        baseSha,
+        headSha,
+      });
+      fakeT3.setDefaultOutput(approveOut);
+      fakeT3.injectFault("t3_thread_launch", {
+        kind: "activity_submissions",
+        submissions: [
+          {
+            status: "completed",
+            output: approveOut,
+            toolOutput: [
+              { type: "text", text: JSON.stringify({ accepted: true }) },
+              { type: "text", text: JSON.stringify({ isError: true, error: "schema rejected" }) },
+            ],
+          },
+        ],
+      });
+      await expect(
+        runChecker({
+          runId: "fs-s1-s2",
+          runDir: run.runDir,
+          repoRoot: repoDir,
+          role: "reviewer",
+          commitSha: headSha,
+          brief: errorArrayBrief,
+          lock,
+          capabilities: DEFAULT_FAKE_CAPABILITIES,
+          client,
+        }),
+      ).rejects.toThrow(/Expected exactly 1 accepted t3_submit_output submission.*observed 0/u);
+      expect(fakeT3.projects.size).toBe(0);
+
       // S2a: Omitting baseSha still rejects reviewer output whose reviewed_base disagrees with the verified brief.
       const wrongBaseBrief = assembleBrief({
         runDir: run.runDir,
@@ -1576,6 +1686,105 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
       expect(s5DropRetry.reattached).toBe(true);
       expect(s5DropRetry.output).toEqual(approveOut);
       expect(replayJournal(run.journalPath).state.checkers[s5DropKey]?.cleanedUp).toBe(true);
+
+      // S5c: After a delete tool error, malformed t3_project_list replies (empty {}, missing nextCursor, repeated cursor)
+      // MUST throw and keep cleanedUp=false instead of falsely concluding project absence.
+      const s5BadListBrief = assembleBrief({
+        runDir: run.runDir,
+        expectedRequestSha256: run.requestSha256,
+        role: "reviewer",
+        briefId: "s5-malformed-list",
+        baseSha,
+        headSha,
+      });
+      const s5BadListKey = "fullsend:fs-s3-s4-s5:checker:reviewer:s5-malformed-list";
+      fakeT3.injectFault("t3_project_delete", { kind: "tool_error", message: "transient delete rejection" });
+      await expect(
+        runChecker({
+          runId: "fs-s3-s4-s5",
+          runDir: run.runDir,
+          repoRoot: repoDir,
+          role: "reviewer",
+          commitSha: headSha,
+          baseSha,
+          brief: s5BadListBrief,
+          lock,
+          capabilities: DEFAULT_FAKE_CAPABILITIES,
+          client,
+        }),
+      ).rejects.toThrow(/transient delete rejection/u);
+      expect(fakeT3.projects.size).toBe(1);
+      expect(replayJournal(run.journalPath).state.checkers[s5BadListKey]?.cleanedUp).toBe(false);
+
+      const badListResponses: ReadonlyArray<{
+        readonly label: string;
+        readonly pattern: RegExp;
+        readonly handler: (args?: Record<string, unknown>) => Record<string, unknown>;
+      }> = [
+        {
+          label: "empty {}",
+          pattern: /missing 'projects' array/u,
+          handler: () => ({}),
+        },
+        {
+          label: "missing nextCursor",
+          pattern: /missing explicit 'nextCursor'/u,
+          handler: () => ({ projects: [] }),
+        },
+        {
+          label: "repeated cursor",
+          pattern: /invalid or non-advancing nextCursor/u,
+          handler: (args) => ({
+            projects: [{ id: "unrelated-proj", workspaceRoot: join(tmp, "other") }],
+            nextCursor: typeof args?.cursor === "number" ? args.cursor : 1,
+          }),
+        },
+      ];
+
+      for (const badCase of badListResponses) {
+        const badListClient: McpToolCaller = {
+          callTool(name, args) {
+            if (name === "t3_project_list") {
+              return Promise.resolve(badCase.handler(args));
+            }
+            return client.callTool(name, args);
+          },
+        };
+        fakeT3.injectFault("t3_project_delete", { kind: "tool_error", message: `delete error (${badCase.label})` });
+        await expect(
+          runChecker({
+            runId: "fs-s3-s4-s5",
+            runDir: run.runDir,
+            repoRoot: repoDir,
+            role: "reviewer",
+            commitSha: headSha,
+            baseSha,
+            brief: s5BadListBrief,
+            lock,
+            capabilities: DEFAULT_FAKE_CAPABILITIES,
+            client: badListClient,
+          }),
+        ).rejects.toThrow(badCase.pattern);
+        expect(replayJournal(run.journalPath).state.checkers[s5BadListKey]?.cleanedUp).toBe(false);
+        expect(fakeT3.projects.size).toBe(1);
+      }
+
+      // Once delete succeeds on the real client, cleanup completes and marks cleanedUp=true.
+      const s5Recovered = await runChecker({
+        runId: "fs-s3-s4-s5",
+        runDir: run.runDir,
+        repoRoot: repoDir,
+        role: "reviewer",
+        commitSha: headSha,
+        baseSha,
+        brief: s5BadListBrief,
+        lock,
+        capabilities: DEFAULT_FAKE_CAPABILITIES,
+        client,
+      });
+      expect(s5Recovered.reattached).toBe(true);
+      expect(fakeT3.projects.size).toBe(0);
+      expect(replayJournal(run.journalPath).state.checkers[s5BadListKey]?.cleanedUp).toBe(true);
     } finally {
       await client.close();
       fakeT3.stop();
