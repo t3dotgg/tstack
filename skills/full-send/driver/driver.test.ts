@@ -944,7 +944,13 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
         expect(resumed.requestSha256).toBe(independentDigest);
         expect(resumed.baseSha).toBe(baseSha);
         expect(resumed.issue?.bodySha256).toBe(independentDigest);
-        expect(resumed.ready?.output).toEqual({ status: "ready" });
+        expect(resumed.ready).toEqual({
+          threadId: fakeT3.launchedThreads[0]!.threadId,
+          threadRunId: fakeT3.launchedThreads[0]!.runId,
+          clientRequestId: `fullsend:${init.runId}:ready`,
+          status: "completed",
+          output: { status: "ready" },
+        });
         expect(existsSync(init.runPaths.lockPath)).toBe(false);
 
         const ghDb = JSON.parse(readFileSync(ghDbPath, "utf8")) as { create_calls: number; issues: unknown[] };
@@ -1063,7 +1069,13 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
       expect(
         fakeT3.calls.filter((c) => c.toolName === "t3_thread_launch").map((c) => c.args.clientRequestId),
       ).toEqual([expectedKey, expectedKey]);
-      expect(finalState.ready?.threadId).toBe(fakeT3.launchedThreads[0]!.threadId);
+      expect(finalState.ready).toEqual({
+        threadId: fakeT3.launchedThreads[0]!.threadId,
+        threadRunId: fakeT3.launchedThreads[0]!.runId,
+        clientRequestId: expectedKey,
+        status: "completed",
+        output: { status: "ready" },
+      });
       assertWaitTargetedLaunchedRun(fakeT3.calls, fakeT3.launchedThreads[0]!, 1);
       const resumedJournalBytes = readFileSync(init.runPaths.journalPath);
       expect(resumedJournalBytes.subarray(0, committedPrefixBytes.length).equals(committedPrefixBytes)).toBe(true);
@@ -1202,6 +1214,13 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
       expect(fakeT3.launchedThreads.length).toBe(1);
       expect(fakeT3.calls.filter((c) => c.toolName === "t3_thread_launch").length).toBe(1);
       assertWaitTargetedLaunchedRun(fakeT3.calls, fakeT3.launchedThreads[0]!, 2);
+      expect(replayJournal(journalPath).state.ready).toEqual({
+        threadId: fakeT3.launchedThreads[0]!.threadId,
+        threadRunId: fakeT3.launchedThreads[0]!.runId,
+        clientRequestId: `fullsend:${started.runId}:ready`,
+        status: "completed",
+        output: { status: "ready" },
+      });
       const resumedJournalBytes = readFileSync(journalPath);
       expect(resumedJournalBytes.subarray(0, committedPrefixBytes.length).equals(committedPrefixBytes)).toBe(true);
       expect(readRawJournalRecords(journalPath)).toEqual(
