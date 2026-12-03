@@ -228,6 +228,21 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
     return { exitCode, stdout, stderr };
   }
 
+  function readRawJournalEvents(journalPath: string): string[] {
+    return readFileSync(journalPath, "utf8")
+      .split("\n")
+      .filter((line) => line.trim().length > 0)
+      .map((line) => {
+        const parsed = JSON.parse(line) as { type: string; stage: string };
+        return `${parsed.type}:${parsed.stage}`;
+      });
+  }
+
+  function readGhCreateCalls(ghDbPath: string): number {
+    if (!existsSync(ghDbPath)) return 0;
+    return (JSON.parse(readFileSync(ghDbPath, "utf8")) as { create_calls: number }).create_calls;
+  }
+
   async function spawnAndSigkillAtCheckpoint(opts: {
     readonly runId: string;
     readonly stateDir: string;
@@ -237,6 +252,7 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
     readonly token: string;
     readonly fakeGh: string;
     readonly stopAt: DriverCheckpoint | "lost_launch_reply";
+    readonly beforeKillAssert?: () => void;
   }): Promise<number> {
     const bunBin = Bun.which("bun")!;
     const child = Bun.spawn(
@@ -250,11 +266,12 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
     const workerPid = child.pid;
     try {
       await waitForReadyLine(child.stdout, `READY:${opts.stopAt}`);
-      // Verify the worker journaled its exact PID and still holds run.lock before SIGKILL.
+      // Verify the worker journaled its exact PID, still holds run.lock, and reached the exact checkpoint state before SIGKILL.
       expect(replayJournal(opts.journalPath).state.workerPid).toBe(workerPid);
       expect(existsSync(opts.lockPath)).toBe(true);
       const lockOwner = JSON.parse(readFileSync(opts.lockPath, "utf8")) as { pid: number };
       expect(lockOwner.pid).toBe(workerPid);
+      opts.beforeKillAssert?.();
 
       process.kill(workerPid, "SIGKILL");
       await child.exited;
@@ -414,21 +431,206 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
     expect(() => assertCommitLockedGradeResult(req, { ...valid, failedRuleIds: ["R1"] })).toThrow("failed rules");
   });
 
-  const ALL_CHECKPOINTS: ReadonlyArray<DriverCheckpoint> = [
-    "before_intent:intake",
-    "after_intent:intake",
-    "after_side_effect:intake",
-    "before_intent:issue",
-    "after_intent:issue",
-    "after_side_effect:issue",
-    "before_intent:preflight",
-    "after_intent:preflight",
-    "after_side_effect:preflight",
-    "before_intent:ready",
-    "after_intent:ready",
-    "after_progress:ready",
-    "after_side_effect:ready",
-    "before_finalize",
+  const CHECKPOINT_SPECS: ReadonlyArray<{
+    readonly checkpoint: DriverCheckpoint;
+    readonly expectedEvents: ReadonlyArray<string>;
+    readonly expectedIssueCreates: number;
+    readonly expectedLaunchedThreads: number;
+    readonly expectedNextAction:
+      | { readonly kind: "run_stage"; readonly stage: "intake" | "issue" | "preflight" | "ready"; readonly recovering: boolean }
+      | { readonly kind: "finalize_run" };
+  }> = [
+    {
+      checkpoint: "before_intent:intake",
+      expectedEvents: ["run_created:intake", "worker_started:intake"],
+      expectedIssueCreates: 0,
+      expectedLaunchedThreads: 0,
+      expectedNextAction: { kind: "run_stage", stage: "intake", recovering: false },
+    },
+    {
+      checkpoint: "after_intent:intake",
+      expectedEvents: ["run_created:intake", "worker_started:intake", "transition_started:intake"],
+      expectedIssueCreates: 0,
+      expectedLaunchedThreads: 0,
+      expectedNextAction: { kind: "run_stage", stage: "intake", recovering: true },
+    },
+    {
+      checkpoint: "after_side_effect:intake",
+      expectedEvents: ["run_created:intake", "worker_started:intake", "transition_started:intake"],
+      expectedIssueCreates: 0,
+      expectedLaunchedThreads: 0,
+      expectedNextAction: { kind: "run_stage", stage: "intake", recovering: true },
+    },
+    {
+      checkpoint: "before_intent:issue",
+      expectedEvents: [
+        "run_created:intake",
+        "worker_started:intake",
+        "transition_started:intake",
+        "transition_completed:intake",
+      ],
+      expectedIssueCreates: 0,
+      expectedLaunchedThreads: 0,
+      expectedNextAction: { kind: "run_stage", stage: "issue", recovering: false },
+    },
+    {
+      checkpoint: "after_intent:issue",
+      expectedEvents: [
+        "run_created:intake",
+        "worker_started:intake",
+        "transition_started:intake",
+        "transition_completed:intake",
+        "transition_started:issue",
+      ],
+      expectedIssueCreates: 0,
+      expectedLaunchedThreads: 0,
+      expectedNextAction: { kind: "run_stage", stage: "issue", recovering: true },
+    },
+    {
+      checkpoint: "after_side_effect:issue",
+      expectedEvents: [
+        "run_created:intake",
+        "worker_started:intake",
+        "transition_started:intake",
+        "transition_completed:intake",
+        "transition_started:issue",
+      ],
+      expectedIssueCreates: 1,
+      expectedLaunchedThreads: 0,
+      expectedNextAction: { kind: "run_stage", stage: "issue", recovering: true },
+    },
+    {
+      checkpoint: "before_intent:preflight",
+      expectedEvents: [
+        "run_created:intake",
+        "worker_started:intake",
+        "transition_started:intake",
+        "transition_completed:intake",
+        "transition_started:issue",
+        "transition_completed:issue",
+      ],
+      expectedIssueCreates: 1,
+      expectedLaunchedThreads: 0,
+      expectedNextAction: { kind: "run_stage", stage: "preflight", recovering: false },
+    },
+    {
+      checkpoint: "after_intent:preflight",
+      expectedEvents: [
+        "run_created:intake",
+        "worker_started:intake",
+        "transition_started:intake",
+        "transition_completed:intake",
+        "transition_started:issue",
+        "transition_completed:issue",
+        "transition_started:preflight",
+      ],
+      expectedIssueCreates: 1,
+      expectedLaunchedThreads: 0,
+      expectedNextAction: { kind: "run_stage", stage: "preflight", recovering: true },
+    },
+    {
+      checkpoint: "after_side_effect:preflight",
+      expectedEvents: [
+        "run_created:intake",
+        "worker_started:intake",
+        "transition_started:intake",
+        "transition_completed:intake",
+        "transition_started:issue",
+        "transition_completed:issue",
+        "transition_started:preflight",
+      ],
+      expectedIssueCreates: 1,
+      expectedLaunchedThreads: 0,
+      expectedNextAction: { kind: "run_stage", stage: "preflight", recovering: true },
+    },
+    {
+      checkpoint: "before_intent:ready",
+      expectedEvents: [
+        "run_created:intake",
+        "worker_started:intake",
+        "transition_started:intake",
+        "transition_completed:intake",
+        "transition_started:issue",
+        "transition_completed:issue",
+        "transition_started:preflight",
+        "transition_completed:preflight",
+      ],
+      expectedIssueCreates: 1,
+      expectedLaunchedThreads: 0,
+      expectedNextAction: { kind: "run_stage", stage: "ready", recovering: false },
+    },
+    {
+      checkpoint: "after_intent:ready",
+      expectedEvents: [
+        "run_created:intake",
+        "worker_started:intake",
+        "transition_started:intake",
+        "transition_completed:intake",
+        "transition_started:issue",
+        "transition_completed:issue",
+        "transition_started:preflight",
+        "transition_completed:preflight",
+        "transition_started:ready",
+      ],
+      expectedIssueCreates: 1,
+      expectedLaunchedThreads: 0,
+      expectedNextAction: { kind: "run_stage", stage: "ready", recovering: true },
+    },
+    {
+      checkpoint: "after_progress:ready",
+      expectedEvents: [
+        "run_created:intake",
+        "worker_started:intake",
+        "transition_started:intake",
+        "transition_completed:intake",
+        "transition_started:issue",
+        "transition_completed:issue",
+        "transition_started:preflight",
+        "transition_completed:preflight",
+        "transition_started:ready",
+        "transition_progress:ready",
+      ],
+      expectedIssueCreates: 1,
+      expectedLaunchedThreads: 1,
+      expectedNextAction: { kind: "run_stage", stage: "ready", recovering: true },
+    },
+    {
+      checkpoint: "after_side_effect:ready",
+      expectedEvents: [
+        "run_created:intake",
+        "worker_started:intake",
+        "transition_started:intake",
+        "transition_completed:intake",
+        "transition_started:issue",
+        "transition_completed:issue",
+        "transition_started:preflight",
+        "transition_completed:preflight",
+        "transition_started:ready",
+        "transition_progress:ready",
+      ],
+      expectedIssueCreates: 1,
+      expectedLaunchedThreads: 1,
+      expectedNextAction: { kind: "run_stage", stage: "ready", recovering: true },
+    },
+    {
+      checkpoint: "before_finalize",
+      expectedEvents: [
+        "run_created:intake",
+        "worker_started:intake",
+        "transition_started:intake",
+        "transition_completed:intake",
+        "transition_started:issue",
+        "transition_completed:issue",
+        "transition_started:preflight",
+        "transition_completed:preflight",
+        "transition_started:ready",
+        "transition_progress:ready",
+        "transition_completed:ready",
+      ],
+      expectedIssueCreates: 1,
+      expectedLaunchedThreads: 1,
+      expectedNextAction: { kind: "finalize_run" },
+    },
   ];
 
   async function verifySigkillAcrossAllCheckpoints(truncateTail: boolean): Promise<void> {
@@ -452,11 +654,12 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
     expect(baselineFinal.status).toBe("completed");
     expect(baselineFinal.completedStages).toEqual(["intake", "issue", "preflight", "ready"]);
     expect(baselineFinal.requestSha256).toBe(independentDigest);
-    expect((JSON.parse(readFileSync(baseGhDb, "utf8")) as { create_calls: number }).create_calls).toBe(1);
+    expect(readGhCreateCalls(baseGhDb)).toBe(1);
     expect(baselineServer.launchedThreads.length).toBe(1);
     baselineServer.stop();
 
-    for (const checkpoint of ALL_CHECKPOINTS) {
+    for (const spec of CHECKPOINT_SPECS) {
+      const { checkpoint } = spec;
       const caseDir = join(
         tmpDir,
         `sigkill-${checkpoint.replace(/:/gu, "-")}-${truncateTail ? "trunc" : "clean"}`,
@@ -478,18 +681,36 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
           token: fakeT3.token,
           fakeGh,
           stopAt: checkpoint,
+          beforeKillAssert: () => {
+            expect(readRawJournalEvents(init.runPaths.journalPath)).toEqual([...spec.expectedEvents]);
+            expect(readGhCreateCalls(ghDbPath)).toBe(spec.expectedIssueCreates);
+            expect(fakeT3.launchedThreads.length).toBe(spec.expectedLaunchedThreads);
+          },
         });
 
         if (truncateTail) {
           appendFileSync(init.runPaths.journalPath, '{"seq":999,"ts":"2026-12-03T12:00:00Z","type":"trun');
         }
 
-        // Pure deterministic replay produces identical state & nextAction on repeated calls.
+        // Pure deterministic replay matches expected next action and is identical across calls.
         const replayA = replayJournal(init.runPaths.journalPath);
         const replayB = replayJournal(init.runPaths.journalPath);
         expect(replayA.nextAction).toEqual(replayB.nextAction);
         expect(replayA.state).toEqual(replayB.state);
         expect(replayA.truncatedTail).toBe(truncateTail);
+        expect(replayA.entries.map((e) => `${e.type}:${e.stage}`)).toEqual([...spec.expectedEvents]);
+        if (spec.expectedNextAction.kind === "finalize_run") {
+          expect(replayA.nextAction).toEqual({
+            kind: "finalize_run",
+            transitionId: `${init.runId}:complete`,
+          });
+        } else {
+          expect(replayA.nextAction.kind).toBe("run_stage");
+          if (replayA.nextAction.kind === "run_stage") {
+            expect(replayA.nextAction.stage).toBe(spec.expectedNextAction.stage);
+            expect(replayA.nextAction.recovering).toBe(spec.expectedNextAction.recovering);
+          }
+        }
 
         // Resume reclaims stale lock, repairs truncated tail, and completes without duplicate side effects.
         const resumed = await runDriver(init.runId, {
@@ -519,7 +740,7 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
           issueFiler: new GhIssueFiler({ ghBin: fakeGh }),
         });
         expect(secondResume.status).toBe("completed");
-        expect((JSON.parse(readFileSync(ghDbPath, "utf8")) as { create_calls: number }).create_calls).toBe(1);
+        expect(readGhCreateCalls(ghDbPath)).toBe(1);
         expect(fakeT3.launchedThreads.length).toBe(1);
       } finally {
         fakeT3.stop();
@@ -556,6 +777,21 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
         token: fakeT3.token,
         fakeGh,
         stopAt: "lost_launch_reply",
+        beforeKillAssert: () => {
+          expect(readRawJournalEvents(init.runPaths.journalPath)).toEqual([
+            "run_created:intake",
+            "worker_started:intake",
+            "transition_started:intake",
+            "transition_completed:intake",
+            "transition_started:issue",
+            "transition_completed:issue",
+            "transition_started:preflight",
+            "transition_completed:preflight",
+            "transition_started:ready",
+          ]);
+          expect(readGhCreateCalls(ghDbPath)).toBe(1);
+          expect(fakeT3.launchedThreads.length).toBe(1);
+        },
       });
 
       // The thread was ALREADY created on fakeT3, even though transition_progress was never written!
@@ -608,6 +844,8 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
     });
 
     let spawnedPid: number | undefined;
+    let runJournalPath: string | undefined;
+    let runWorkerMetaPath: string | undefined;
     try {
       const cliEnv = {
         ...process.env,
@@ -634,6 +872,8 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
       expect(started.runId).toStartWith("fs-");
       expect(started.requestSha256).toBe(independentDigest);
       spawnedPid = started.pid;
+      runJournalPath = join(stateDir, "runs", started.runId, "journal.jsonl");
+      runWorkerMetaPath = join(stateDir, "runs", started.runId, "worker.json");
 
       await Promise.race([
         waitEntered,
@@ -643,8 +883,8 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
       ]);
 
       // Match reported PID to both worker.json and the worker's journaled PID before signaling it.
-      const journalPath = join(stateDir, "runs", started.runId, "journal.jsonl");
-      const workerMetaPath = join(stateDir, "runs", started.runId, "worker.json");
+      const journalPath = runJournalPath;
+      const workerMetaPath = runWorkerMetaPath;
       const journaledWorkerPid = replayJournal(journalPath).state.workerPid;
       expect(journaledWorkerPid).toBe(spawnedPid);
       expect(readWorkerMeta(workerMetaPath)?.pid).toBe(spawnedPid);
@@ -700,10 +940,15 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
     } finally {
       releaseWait();
       if (spawnedPid && isPidAlive(spawnedPid)) {
-        try {
-          process.kill(spawnedPid, "SIGKILL");
-        } catch {
-          // Already dead.
+        const verifiedMetaPid = runWorkerMetaPath ? readWorkerMeta(runWorkerMetaPath)?.pid : undefined;
+        const verifiedJournalPid =
+          runJournalPath && existsSync(runJournalPath) ? replayJournal(runJournalPath).state.workerPid : undefined;
+        if (spawnedPid === verifiedMetaPid || spawnedPid === verifiedJournalPid) {
+          try {
+            process.kill(spawnedPid, "SIGKILL");
+          } catch {
+            // Already dead.
+          }
         }
       }
       fakeT3.stop();

@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -46,7 +47,9 @@ describe("full-send lock file and preflight", () => {
   }
 
   test("default lock.json loads cleanly and passes preflight against fake T3 server", async () => {
+    const rawLockDigest = createHash("sha256").update(readFileSync(defaultLockPath())).digest("hex");
     const loaded = loadLockFile();
+    expect(loaded.lockSha256).toBe(rawLockDigest);
     expect(loaded.lock.roles.builder.model).toBe("gemini-4-neon");
     expect(loaded.lock.roles.reviewer.model).toBe("gpt-6.2-sol");
     expect(loaded.lock.roles.arbiter.model).toBe("claude-fable-5-2");
@@ -61,7 +64,7 @@ describe("full-send lock file and preflight", () => {
     expect(res.errors).toEqual([]);
     expect(res.warnings).toEqual([]);
     expect(res.bunPath).toBe(Bun.which("bun")!);
-    expect(res.lockSha256).toBe(loaded.lockSha256);
+    expect(res.lockSha256).toBe(rawLockDigest);
     expect(res.tokenSid).toBe("fake-t3-sid");
     expect(res.roles).toEqual({
       builder: { provider: "antigravity", model: "gemini-4-neon", family: "google" },
