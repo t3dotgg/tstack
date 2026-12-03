@@ -181,14 +181,6 @@ export function findMatchingCommandApproval(
       item.type === "approval_request" &&
       ACTIVE_APPROVAL_STATUSES.has(String(item.status ?? "")),
   );
-  const direct = activeApprovals.find((item) =>
-    isExactCommandApproval(item.text ?? "", expectedCommand, expectedCwds),
-  );
-  if (direct) return (direct.text ?? "").replace(/\s+/g, " ").slice(0, 80);
-
-  // When Codex supplies a justification (`payload.reason`), T3 puts that reason on
-  // approval_request.text and keeps the exact shell command on the command_execution item
-  // sharing the same provider native call id.
   const activeCommands = runItems.filter(
     (item) =>
       item.type === "command_execution" &&

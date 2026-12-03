@@ -26,7 +26,8 @@ describe("full-send driver T3 client (offline)", () => {
   let tmpDir: string;
   let server: ReturnType<typeof Bun.serve>;
   let origin: string;
-  const issuedCodes = new Map<string, { clientId: string; challenge: string; redirectUri: string }>();
+  const registeredClients = new Map<string, ReadonlyArray<string>>();
+  const issuedCodes = new Map<string, { clientId: string; challenge: string; redirectUri: string; resource: string }>();
   const activeMcpSessions = new Set<string>();
   let lastToken = "";
   let tokenCounter = 0;
@@ -42,13 +43,34 @@ describe("full-send driver T3 client (offline)", () => {
           if (!body.redirect_uris?.length) {
             return Response.json({ error: "invalid_redirect_uri" }, { status: 400 });
           }
-          return Response.json({ client_id: "fake-client-1" }, { status: 201 });
+          const clientId = `fake-client-${++tokenCounter}`;
+          registeredClients.set(clientId, [...body.redirect_uris]);
+          return Response.json({ client_id: clientId }, { status: 201 });
         }
         if (url.pathname === "/oauth/mcp/decision" && req.method === "POST") {
           const body = (await req.json()) as {
-            authorization: { client_id: string; redirect_uri: string; code_challenge: string; state: string };
+            authorization: {
+              client_id: string;
+              redirect_uri: string;
+              response_type?: string;
+              code_challenge: string;
+              code_challenge_method?: string;
+              state: string;
+              resource?: string;
+            };
             decision: { _tag: string; code: string; access: string };
           };
+          const allowedRedirects = registeredClients.get(body.authorization.client_id);
+          if (
+            !allowedRedirects ||
+            !allowedRedirects.includes(body.authorization.redirect_uri) ||
+            body.authorization.response_type !== "code" ||
+            body.authorization.code_challenge_method !== "S256" ||
+            !body.authorization.code_challenge ||
+            body.authorization.resource !== `${origin}/mcp`
+          ) {
+            return Response.json({ message: "invalid authorization request" }, { status: 400 });
+          }
           if (body.decision._tag !== "pairing-code" || body.decision.code !== "valid-pairing-code") {
             return Response.json({ message: "bad pairing code" }, { status: 400 });
           }
@@ -57,6 +79,7 @@ describe("full-send driver T3 client (offline)", () => {
             clientId: body.authorization.client_id,
             challenge: body.authorization.code_challenge,
             redirectUri: body.authorization.redirect_uri,
+            resource: body.authorization.resource,
           });
           const cb = new URL(body.authorization.redirect_uri);
           cb.searchParams.set("code", code);
@@ -68,12 +91,19 @@ describe("full-send driver T3 client (offline)", () => {
             return Response.json({ error: "invalid_request" }, { status: 400 });
           }
           const form = new URLSearchParams(await req.text());
+          if (form.get("grant_type") !== "authorization_code") {
+            return Response.json({ error: "unsupported_grant_type" }, { status: 400 });
+          }
           const code = form.get("code") ?? "";
           const verifier = form.get("code_verifier") ?? "";
           const pending = issuedCodes.get(code);
           if (!pending) return Response.json({ error: "invalid_grant" }, { status: 400 });
           issuedCodes.delete(code);
-          if (form.get("client_id") !== pending.clientId || form.get("redirect_uri") !== pending.redirectUri) {
+          if (
+            form.get("client_id") !== pending.clientId ||
+            form.get("redirect_uri") !== pending.redirectUri ||
+            form.get("resource") !== pending.resource
+          ) {
             return Response.json({ error: "invalid_grant" }, { status: 400 });
           }
           const expectedChallenge = createHash("sha256").update(verifier).digest("base64url");
@@ -244,7 +274,7 @@ describe("full-send driver T3 client (offline)", () => {
     const calls: Array<{ name: string; args?: Record<string, unknown> }> = [];
     const countingClient = {
       callTool: async (name: string, args?: Record<string, unknown>) => {
-        calls.push({ name, args });
+        calls.push(structuredClone({ name, args }));
         return { threadId: "t-1" };
       },
     };
@@ -256,13 +286,20 @@ describe("full-send driver T3 client (offline)", () => {
     ).rejects.toThrow("Banned model 'grok-4.6'");
     expect(calls).toEqual([]);
 
-    const allowedPayload = {
+    const allowed = await launchGuardedThread(countingClient, caps, {
       title: "allowed",
       modelSelection: { provider: "grok", model: "grok-4.7" },
-    };
-    const allowed = await launchGuardedThread(countingClient, caps, allowedPayload);
+    });
     expect(allowed.threadId).toBe("t-1");
-    expect(calls).toEqual([{ name: "t3_thread_launch", args: allowedPayload }]);
+    expect(calls).toEqual([
+      {
+        name: "t3_thread_launch",
+        args: {
+          title: "allowed",
+          modelSelection: { provider: "grok", model: "grok-4.7" },
+        },
+      },
+    ]);
   });
 
   test("validateJsonSchema enforces required keys, types, enums, and additionalProperties=false", () => {
@@ -358,7 +395,7 @@ describe("full-send driver T3 client (offline)", () => {
       ),
     ).toBe("$ /bin/zsh -lc 'touch stall-check.txt' (id=call_abc123)");
 
-    // Unrelated file-edit approval alongside a running touch command in the same run must NOT match.
+    // Unrelated file-edit approval alongside a running touch command must NOT match even if its text is exact.
     expect(
       findMatchingCommandApproval(
         [
@@ -374,7 +411,7 @@ describe("full-send driver T3 client (offline)", () => {
             runId,
             type: "approval_request",
             status: "waiting",
-            text: "Allow editing README.md?",
+            text: "touch stall-check.txt",
           },
         ],
         runId,
