@@ -87,14 +87,56 @@ intended, check the diff matches its reason. The sweep covers only the stages
 in its contract: a behavior change in a covered stage that no group explains
 is a blocker; a change outside that coverage needs its own evidence (a test
 or proof named in Checks).]
-Read surrounding code. Find bugs, broken callers, mismatch with intent.
+Read surrounding code. Find bugs, broken callers, mismatch with intent, and
+violations of explicit architecture, boundary, or safety rules.
 Skip style unless it hides a bug. Hold to the smallest change. Flag code,
-tests, or guards the intent does not need. Other paths, rare cases, small
-perf, extra compat: nits.
+tests, or guards the intent does not need. Unrequested paths, small perf,
+and extra compat that do not break behavior or rules: nits.
 Flag any fix that makes a check pass without fixing the cause: hardcoded or
 copied outputs, special cases for a test's input, stubs, skips, swallowed
-errors, loosened assertions. That is a blocker.
-blocker = intended case wrong. should = real bug callers will hit, in intent. nit = rest.
+errors, loosened or deleted assertions/tests. That is a blocker.
+Severity rules (the non-blocking classes below take precedence except where
+noted; between `blocker` and `should`, a broken primary requirement, regression,
+reachable crash, data loss, race, money/precision bug, check-gaming fix, or
+enforced rule violation is `blocker`):
+- blocker: wrong intended behavior; broken callers or regressions introduced
+  by the diff; reachable crashes, data loss, races, or money/precision bugs
+  (even on uncommon supported inputs); check-gaming fixes above; or violations
+  of enforced architecture, boundary, or safety rules (e.g. forbidden APIs,
+  `unwrap()`, `std`/I/O in a `no_std`/pure-logic boundary, or
+  disabled/suppressed lints and gates).
+- should: real, reachable defect on secondary/edge behavior within scope
+  (wrong output, missing guard, or degraded handling without crash/data loss),
+  or a partial/non-critical architecture/safety gap to fix before merge.
+- nit: everything else, including prose style/comment/doc/screenshot-framing
+  or non-weakening test-style preferences (even when noted in AGENTS.md,
+  unless they let a broken implementation pass) and the three classes below.
+Do NOT rate `blocker` or `should` for:
+1. Open brief details: when the request leaves a detail open (e.g. UI
+   layout/omission, empty-state display, or optional input shorthand) and the
+   code picks a reasonable reading consistent with the request, existing
+   codebase behavior, and public format standards (e.g. RFC CSV), rate `nit`
+   or omit. Do not read informal phrasing as mandating extra UI columns,
+   badges, or formatting that neither the request nor the existing UI defines
+   when the computed data and existing layout satisfy the requirement.
+   Violating an explicit requirement, existing behavior, or a public standard
+   IS a `blocker`.
+2. Unreachable code readings (does not excuse check-gaming or architecture,
+   boundary, or safety rule violations): every runtime-bug `blocker`/`should`
+   requires a concrete trigger reachable end-to-end through actual callers,
+   peer processes, and control flow. Trace every condition the failure needs
+   (both the error/edge path and any status check or guard that follows it)
+   in the actual producing and calling code, not an isolated branch or
+   hypothetical peer behavior. If the combined path cannot occur under actual
+   callers/peers or another guard already handles the real failure, rate `nit`
+   or omit.
+3. Contrived extreme edges: a minor resource or limit cliff visible only on
+   contrived extreme inputs no requirement asks for (e.g. one extra stack
+   frame near a recursion limit) is `nit`, not `blocker`/`should`. Real
+   scaling regressions or reachable failures on realistic inputs stay
+   `blocker`/`should`.
+VERDICT: APPROVE when no `blocker` or `should` findings exist (nits alone
+are APPROVE); CHANGES only when at least one `blocker` or `should` is open.
 Reply:
 REVIEWED_BASE: <full 40- or 64-hex merge-base commit SHA diffed against>
 REVIEWED_HEAD: <full 40- or 64-hex HEAD commit SHA inspected>
@@ -104,11 +146,14 @@ S1 [blocker|should|nit] <file>:<line> <claim>. Fix: <suggestion> (stable ids)
 
 ## 3. Answer findings
 
-Check each finding and severity yourself. Another path, rare case, or
-small cost is a nit, whatever label it came with.
+Check each finding and severity yourself against the Round 1 severity rules.
+If a `blocker` or `should` falls under the Round 1 `nit` categories (including
+its three non-blocking classes with their qualifications intact), disagree with
+evidence and ask Sol to downgrade it to `nit` rather than expanding the diff.
 
-- A finding that a fix only makes a check pass stays a blocker, unless you
-  show with evidence that the fix addresses the cause.
+- A finding that a fix only makes a check pass, or violates an enforced
+  architecture, boundary, or safety rule, stays a blocker unless you show
+  with evidence that the code satisfies the rule and addresses the cause.
 - Agree: smallest fix. Prefer delete or narrow over new lock, cache,
   helper, or option. Fix the case that happened. Add one focused test
   that fails without the fix, if intent needs it.
