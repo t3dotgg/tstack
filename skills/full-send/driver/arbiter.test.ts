@@ -40,6 +40,7 @@ R3. Reclaim freeable blocks when heap pressure prevents direct expansion.
 const EXPECTED_CLAIMS_HEADING = "## Builder's claims: unverified, challenge them";
 const EXPECTED_SETTLED_HEADING = "### Verified Settled Dismissals (code-owned, third-family arbiter)";
 const EXPECTED_DECISIONS_HEADING = "### Decisions made for you";
+const LEGACY_MEMMGR_PRECEDENT = "src/legacy_memmgr.ts:3 purges its own source block during resize";
 
 function runGit(args: ReadonlyArray<string>, cwd?: string): string {
   const proc = Bun.spawnSync(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
@@ -60,11 +61,22 @@ function createMemmgrRepo(dir: string): {
   runGit(["config", "user.email", "arbiter-test@example.invalid"], dir);
 
   writeFileSync(join(dir, "README.md"), "# memmgr\n");
-  runGit(["add", "README.md"], dir);
+  mkdirSync(join(dir, "src"), { recursive: true });
+  writeFileSync(
+    join(dir, "src", "legacy_memmgr.ts"),
+    [
+      "// Legacy reference memmgr implementation",
+      "export function legacyResize(handle: number, newSize: number): number {",
+      "  return purgeSourceBlockAndResize(handle, newSize);",
+      "}",
+      "function purgeSourceBlockAndResize(handle: number, newSize: number): number { return handle + newSize; }",
+      "",
+    ].join("\n"),
+  );
+  runGit(["add", "README.md", "src/legacy_memmgr.ts"], dir);
   runGit(["commit", "-m", "base commit"], dir);
   const baseSha = runGit(["rev-parse", "HEAD"], dir);
 
-  mkdirSync(join(dir, "src"), { recursive: true });
   writeFileSync(
     join(dir, "src", "memmgr.ts"),
     "export function resize(handle: number, newSize: number): number { return handle + newSize; }\n",
@@ -146,7 +158,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
           return {
             ruling: "dismiss",
             agrees_with: "builder",
-            precedent_cited: "original memmgr resize purges its own source block under pressure",
+            precedent_cited: LEGACY_MEMMGR_PRECEDENT,
             reversible: true,
             decision: "Allow memmgr resize to purge its own source block",
             reason: "The verbatim request leaves this open and matches original memmgr behavior.",
@@ -295,7 +307,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
     ].join("\n");
     const headSha2 = env.repo.commitChange("src/memmgr.ts", shiftedContent, "add helper comments shifting resize to line 14");
     const expectedDecision = "Permit resize to purge its own source block following original memmgr";
-    const expectedPrecedent = "original memmgr resize purges source block";
+    const expectedPrecedent = LEGACY_MEMMGR_PRECEDENT;
     const briefs: string[] = [];
     let reviewerCount = 0;
     let arbiterCount = 0;
@@ -777,11 +789,35 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
         expectedStopReason: "no_precedent_cited",
       },
       {
-        name: "irreversible",
+        name: "vague-unlocated-precedent",
         arbiterOutput: {
           ruling: "ambiguous",
           agrees_with: "builder",
           precedent_cited: "original memmgr resize purges source block",
+          reversible: true,
+          decision: "Unclear whether resize may purge source",
+          reason: "Vague prose without an identifiable code location or standard provision must stop.",
+        },
+        expectedStopReason: "no_precedent_cited",
+      },
+      {
+        name: "silent-question-precedent",
+        arbiterOutput: {
+          ruling: "ambiguous",
+          agrees_with: "builder",
+          precedent_cited: "src/memmgr.ts:42 is silent about whether resize returns null.",
+          reversible: true,
+          decision: "Unclear whether resize returns null",
+          reason: "Silence about an unresolved question does not affirm established behavior.",
+        },
+        expectedStopReason: "no_precedent_cited",
+      },
+      {
+        name: "irreversible",
+        arbiterOutput: {
+          ruling: "ambiguous",
+          agrees_with: "builder",
+          precedent_cited: LEGACY_MEMMGR_PRECEDENT,
           reversible: false,
           decision: "Schema migration drops legacy blocks",
           reason: "Choice is irreversible data deletion despite precedent.",
@@ -793,7 +829,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
         arbiterOutput: {
           ruling: "ambiguous",
           agrees_with: "neither",
-          precedent_cited: "original memmgr resize purges source block",
+          precedent_cited: LEGACY_MEMMGR_PRECEDENT,
           reversible: true,
           decision: "Neither builder nor reviewer matches the standard",
           reason: "No second model family agrees with the arbiter reading.",
@@ -1090,7 +1126,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
           return {
             ruling: "ambiguous",
             agrees_with: "builder",
-            precedent_cited: "original memmgr resize purges source block",
+            precedent_cited: LEGACY_MEMMGR_PRECEDENT,
             reversible: true,
             decision: "Allow source purge per original memmgr",
             reason: "Precedent applies and change is reversible.",
@@ -1191,7 +1227,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
       expect(afterRepair.arbiterRulings).toHaveLength(1);
       expect(afterRepair.arbiterRulings[0]!.recordedSeq).toBe(singleRuling.entry.seq);
       expect(afterRepair.decisionsMade).toHaveLength(1);
-      expect(afterRepair.decisionsMade[0]!.precedentCited).toBe("original memmgr resize purges source block");
+      expect(afterRepair.decisionsMade[0]!.precedentCited).toBe(LEGACY_MEMMGR_PRECEDENT);
       expect(afterRepair.decisionsMade[0]!.agreesWith).toBe("builder");
       expect(afterRepair.decisionsMade[0]!.agreeingFamilies).toEqual(["anthropic", "google"]);
 
@@ -1603,6 +1639,154 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
       s1MoveEnv.cleanup();
     }
 
+    // S1 Round 3: Removing a null guard above an unchanged intervening statement and unchanged flagged line
+    // changes executable code in the enclosing scope and MUST keep the blocker active!
+    const s1GuardEnv = makeTempEnv("s1-removed-guard-in-scope");
+    const s1GuardHead1 = s1GuardEnv.repo.commitChange(
+      "src/guarded.ts",
+      [
+        "export function formatUser(user: { name: string } | null): string {",
+        "  if (!user) return '';",
+        "  const prefix = 'hi ';",
+        "  return prefix + user.name;",
+        "}",
+        "",
+      ].join("\n"),
+      "guarded user dereference with intervening statement",
+    );
+    const s1GuardHead2 = s1GuardEnv.repo.commitChange(
+      "src/guarded.ts",
+      [
+        "export function formatUser(user: { name: string } | null): string {",
+        "  const prefix = 'hi ';",
+        "  return prefix + user.name;",
+        "}",
+        "",
+      ].join("\n"),
+      "remove null guard while leaving intervening statement and dereference unchanged",
+    );
+    const s1GuardHead3 = s1GuardEnv.repo.commitChange(
+      "src/guarded.ts",
+      [
+        "export function formatUser(user: { name: string } | null): string {",
+        "  if (!user) return '';",
+        "  const prefix = 'hi ';",
+        "  return prefix + user.name;",
+        "}",
+        "",
+      ].join("\n"),
+      "restore null guard",
+    );
+    let s1GuardRevCalls = 0;
+    const s1GuardFake = startFakeT3Server({
+      requireRegisteredProject: true,
+      outputHandler: (args) => {
+        const title = String(args.title ?? "");
+        if (title.includes("fullsend-arbiter-")) {
+          return {
+            ruling: "dismiss",
+            agrees_with: "builder",
+            precedent_cited: "src/guarded.ts:2 guards user before dereference",
+            reversible: true,
+            decision: "Guard at line 2 already protects line 4",
+            reason: "Null guard at line 2 prevents null dereference at line 4.",
+          } satisfies ArbiterOutput;
+        }
+        s1GuardRevCalls += 1;
+        if (s1GuardRevCalls === 1) {
+          return {
+            verdict: "CHANGES",
+            reviewed_base: s1GuardEnv.repo.baseSha,
+            reviewed_head: s1GuardHead1,
+            findings: [
+              {
+                id: "B1",
+                severity: "blocker",
+                file: "src/guarded.ts",
+                line: 4,
+                summary: "Missing null check.",
+                claim_challenged: null,
+              },
+              {
+                id: "S1",
+                severity: "should",
+                file: "src/guarded.ts",
+                line: 1,
+                summary: "Simplify formatUser",
+                claim_challenged: null,
+              },
+            ],
+          } satisfies ReviewerOutput;
+        }
+        if (s1GuardRevCalls === 2) {
+          // On head2, the guard was deleted so line 4 shifted to line 3; intervening statement and dereference are unchanged!
+          return {
+            verdict: "CHANGES",
+            reviewed_base: s1GuardEnv.repo.baseSha,
+            reviewed_head: s1GuardHead2,
+            findings: [
+              {
+                id: "R2-B1",
+                severity: "blocker",
+                file: "src/guarded.ts",
+                line: 3,
+                summary: "Missing null check.",
+                claim_challenged: null,
+              },
+            ],
+          } satisfies ReviewerOutput;
+        }
+        return {
+          verdict: "APPROVE",
+          reviewed_base: s1GuardEnv.repo.baseSha,
+          reviewed_head: s1GuardHead3,
+          findings: [],
+        } satisfies ReviewerOutput;
+      },
+    });
+    const s1GuardClient = new McpClient({ mcpUrl: s1GuardFake.mcpUrl, token: s1GuardFake.token });
+    const s1GuardSeen: Array<{ readonly round: number; readonly ids: ReadonlyArray<string> }> = [];
+    try {
+      await s1GuardClient.initialize();
+      const guardRes = await runReviewLoop({
+        runId: s1GuardEnv.runPaths.runId,
+        runDir: s1GuardEnv.runPaths.runDir,
+        repoRoot: s1GuardEnv.repoDir,
+        baseSha: s1GuardEnv.repo.baseSha,
+        headSha: s1GuardHead1,
+        expectedRequestSha256: s1GuardEnv.requestSha256,
+        lock,
+        capabilities: DEFAULT_FAKE_CAPABILITIES,
+        client: s1GuardClient,
+        enableArbiter: true,
+        requestBuilderReply: (ctx) => {
+          s1GuardSeen.push({ round: ctx.round, ids: ctx.reviewOutput.findings.map((f) => f.id) });
+          if (ctx.round === 1) {
+            return {
+              responses: [
+                { finding_id: "B1", action: "dispute", reason: "Line 2 already guards user" },
+                { finding_id: "S1", action: "fix", reason: "" },
+              ],
+            };
+          }
+          return { responses: [{ finding_id: "R2-B1", action: "fix", reason: "" }] };
+        },
+        onFix: (ctx) => ({ proofPassed: true, headSha: ctx.round === 1 ? s1GuardHead2 : s1GuardHead3 }),
+      });
+      expect(guardRes.status).toBe("approved");
+      if (guardRes.status !== "approved") throw new Error("expected approved");
+      expect(guardRes.roundsUsed).toBe(3);
+      // Removing the guard inside formatUser invalidated the dismissal, so R2-B1 stayed active!
+      expect(s1GuardSeen).toEqual([
+        { round: 1, ids: ["B1", "S1"] },
+        { round: 2, ids: ["R2-B1"] },
+      ]);
+    } finally {
+      await s1GuardClient.close();
+      s1GuardFake.stop();
+      s1GuardEnv.cleanup();
+    }
+
     // S2: Dynamic getRoundContext proofSummary persisted on review_round_started survives crash after arbiter checker_completed before arbiter_ruling_recorded.
     const s2Env = makeTempEnv("s2-dynamic-ctx-crash-pre-ruling");
     let s2ArbiterCalls = 0;
@@ -1618,7 +1802,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
           return {
             ruling: "dismiss",
             agrees_with: "builder",
-            precedent_cited: "original memmgr resize purges source block",
+            precedent_cited: LEGACY_MEMMGR_PRECEDENT,
             reversible: true,
             decision: "Allow source block purge",
             reason: "Matches original memmgr.",
@@ -1713,7 +1897,12 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
     try {
       const blocker = makeV2W4Blocker("B1");
       const key = computeFindingKey(blocker);
-      for (const [idx, badPrecedent] of ["No precedent exists.", "The existing implementation is unclear."].entries()) {
+      for (const [idx, badPrecedent] of [
+        "No precedent exists.",
+        "The existing implementation is unclear.",
+        "src/memmgr.ts:42 is silent about whether resize returns null.",
+        "original memmgr resize purges source block",
+      ].entries()) {
         appendNextJournalEntry(s3Env.runPaths.journalPath, {
           runId: s3Env.runPaths.runId,
           type: "arbiter_ruling_recorded",

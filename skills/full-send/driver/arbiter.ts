@@ -124,10 +124,80 @@ function readGitFileLines(repoRoot: string, commitSha: string, file: string): Re
   return proc.stdout.toString("utf8").split(/\r?\n/u);
 }
 
+interface ParsedDiffHunk {
+  readonly oldStart: number;
+  readonly oldCount: number;
+  readonly newCount: number;
+  readonly hasExecutableChange: boolean;
+}
+
+function isCommentOrBlankLine(line: string): boolean {
+  const t = line.trim();
+  return t.length === 0 || t.startsWith("//") || t.startsWith("#") || t.startsWith("/*") || t.startsWith("*");
+}
+
+function isTopLevelScopeStart(line: string): boolean {
+  if (line.length === 0 || /^\s/u.test(line)) return false;
+  if (isCommentOrBlankLine(line)) return false;
+  return !/^[}\])]/u.test(line);
+}
+
+function parseDiffHunks(diffText: string): ReadonlyArray<ParsedDiffHunk> {
+  const hunks: ParsedDiffHunk[] = [];
+  let current: { oldStart: number; oldCount: number; newCount: number; hasExecutableChange: boolean } | null = null;
+
+  for (const line of diffText.split(/\r?\n/u)) {
+    const match = line.match(HUNK_HEADER_RE);
+    if (match) {
+      if (current) hunks.push(current);
+      current = {
+        oldStart: Number.parseInt(match[1]!, 10),
+        oldCount: match[2] !== undefined ? Number.parseInt(match[2], 10) : 1,
+        newCount: match[4] !== undefined ? Number.parseInt(match[4], 10) : 1,
+        hasExecutableChange: false,
+      };
+      continue;
+    }
+    if (current && (line.startsWith("+") || line.startsWith("-")) && !line.startsWith("+++") && !line.startsWith("---")) {
+      if (!isCommentOrBlankLine(line.slice(1))) {
+        current.hasExecutableChange = true;
+      }
+    }
+  }
+  if (current) hunks.push(current);
+  return hunks;
+}
+
+function findEnclosingScopeRange(
+  lines: ReadonlyArray<string>,
+  targetLine: number,
+): { readonly start: number; readonly end: number } {
+  let start = 1;
+  for (let i = targetLine - 1; i >= 0; i--) {
+    if (isTopLevelScopeStart(lines[i] ?? "")) {
+      start = i + 1;
+      break;
+    }
+  }
+  let end = lines.length;
+  for (let i = targetLine; i < lines.length; i++) {
+    const line = lines[i] ?? "";
+    if (/^[}\])]/u.test(line)) {
+      end = i + 1;
+      break;
+    }
+    if (isTopLevelScopeStart(line)) {
+      end = i;
+      break;
+    }
+  }
+  return { start, end: Math.max(end, targetLine) };
+}
+
 /**
  * Maps an original 1-based line number from `oldHeadSha` to its exact unchanged line number
  * in `newHeadSha` using `git diff -U0 --no-renames`. Returns `null` if the original line was
- * modified, deleted, or the mapping cannot be proven with certainty.
+ * modified/deleted, if executable code in its enclosing scope changed, or if mapping is uncertain.
  */
 function mapUnchangedLineAcrossCommits(
   repoRoot: string,
@@ -146,76 +216,43 @@ function mapUnchangedLineAcrossCommits(
   );
   if (diffProc.exitCode !== 0) return null;
 
-  const diffText = diffProc.stdout.toString("utf8");
-  let delta = 0;
-  for (const line of diffText.split(/\r?\n/u)) {
-    const match = line.match(HUNK_HEADER_RE);
-    if (!match) continue;
-    const oldStart = Number.parseInt(match[1]!, 10);
-    const oldCount = match[2] !== undefined ? Number.parseInt(match[2], 10) : 1;
-    const newCount = match[4] !== undefined ? Number.parseInt(match[4], 10) : 1;
+  const oldLines = readGitFileLines(repoRoot, oldHeadSha, normalized);
+  const newLines = readGitFileLines(repoRoot, newHeadSha, normalized);
+  if (!oldLines || !newLines || oldLine < 1 || oldLine > oldLines.length) {
+    return null;
+  }
 
-    if (oldCount === 0) {
-      // Pure insertion after oldStart (oldStart === 0 inserts before line 1).
-      if (oldLine > oldStart) {
-        delta += newCount;
-      } else {
-        break;
-      }
-    } else {
-      if (oldLine < oldStart) {
-        break;
-      }
-      if (oldLine < oldStart + oldCount) {
-        // The original line was modified or deleted in this hunk.
+  const hunks = parseDiffHunks(diffProc.stdout.toString("utf8"));
+  const scope = findEnclosingScopeRange(oldLines, oldLine);
+
+  let delta = 0;
+  for (const hunk of hunks) {
+    if (hunk.hasExecutableChange) {
+      const intersectsScope =
+        hunk.oldCount === 0
+          ? hunk.oldStart >= scope.start && hunk.oldStart < scope.end
+          : hunk.oldStart <= scope.end && hunk.oldStart + hunk.oldCount - 1 >= scope.start;
+      if (intersectsScope) {
         return null;
       }
-      delta += newCount - oldCount;
+    }
+
+    if (hunk.oldCount === 0) {
+      if (oldLine > hunk.oldStart) {
+        delta += hunk.newCount;
+      }
+    } else if (oldLine >= hunk.oldStart) {
+      if (oldLine < hunk.oldStart + hunk.oldCount) {
+        return null;
+      }
+      delta += hunk.newCount - hunk.oldCount;
     }
   }
 
   const mappedLine = oldLine + delta;
-  if (mappedLine < 1) return null;
-
-  const oldLines = readGitFileLines(repoRoot, oldHeadSha, normalized);
-  const newLines = readGitFileLines(repoRoot, newHeadSha, normalized);
-  if (!oldLines || !newLines || oldLine > oldLines.length || mappedLine > newLines.length) {
-    return null;
-  }
+  if (mappedLine < 1 || mappedLine > newLines.length) return null;
   if (oldLines[oldLine - 1] !== newLines[mappedLine - 1]) {
     return null;
-  }
-  // If a non-empty, non-comment preceding code line existed before oldLine, ensure it was not modified/deleted
-  // (prevents matching an unchanged body line whose enclosing function header was rewritten).
-  let prevCodeLine: number | null = null;
-  for (let i = oldLine - 2; i >= 0; i--) {
-    const trimmed = (oldLines[i] ?? "").trim();
-    if (trimmed.length > 0 && !trimmed.startsWith("//")) {
-      prevCodeLine = i + 1;
-      break;
-    }
-  }
-  if (prevCodeLine !== null) {
-    let prevDelta = 0;
-    for (const line of diffText.split(/\r?\n/u)) {
-      const match = line.match(HUNK_HEADER_RE);
-      if (!match) continue;
-      const oldStart = Number.parseInt(match[1]!, 10);
-      const oldCount = match[2] !== undefined ? Number.parseInt(match[2], 10) : 1;
-      const newCount = match[4] !== undefined ? Number.parseInt(match[4], 10) : 1;
-      if (oldCount === 0) {
-        if (prevCodeLine > oldStart) prevDelta += newCount;
-        else break;
-      } else {
-        if (prevCodeLine < oldStart) break;
-        if (prevCodeLine < oldStart + oldCount) return null;
-        prevDelta += newCount - oldCount;
-      }
-    }
-    const mappedPrev = prevCodeLine + prevDelta;
-    if (mappedPrev < 1 || mappedPrev >= mappedLine || oldLines[prevCodeLine - 1] !== newLines[mappedPrev - 1]) {
-      return null;
-    }
   }
   return mappedLine;
 }

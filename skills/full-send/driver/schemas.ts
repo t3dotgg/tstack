@@ -50,21 +50,21 @@ export type ArbiterAgreesWith = (typeof ARBITER_AGREES_WITH)[number];
 const PRECEDENT_PLACEHOLDER_RE =
   /^(?:none|n\/a|na|null|nil|unknown|tbd|todo|unspecified|not\s+applicable|not\s+specified|nothing|[-—]+)\.?$/iu;
 const PRECEDENT_NEGATION_PREFIX_RE =
-  /^(?:no|none|not|neither|unable|cannot|can't|without|lack(?:s|ing)?|unclear|ambiguous|unknown)\b/iu;
+  /^(?:no|none|not|neither|unable|cannot|can't|without|lack(?:s|ing)?|unclear|ambiguous|unknown|silent|whether)\b/iu;
 const PRECEDENT_UNCERTAIN_OR_ABSENT_RE =
-  /\b(?:no|none|without|lack(?:s|ing)?|absent|missing|zero)\b[\s\w,-]{0,40}\b(?:precedent|citation|reference|standard|spec(?:ification)?|behavior|behaviour|prior\s+art|evidence|rule)\b|\b(?:unclear|ambiguous|unknown|undetermined|indeterminate|unspecified|undefined|unsettled|contradictory|inconsistent|not\s+found|does\s+not\s+exist|doesn't\s+exist|not\s+specified|not\s+defined|not\s+clear|not\s+specify|not\s+define|not\s+clarify|not\s+cover|doesn't\s+specify|doesn't\s+define|doesn't\s+clarify|doesn't\s+cover|cannot\s+determine|silent\s+on)\b/iu;
+  /\?|\b(?:silent|whether|unclear|ambiguous|unknown|uncertain|undetermined|indeterminate|unspecified|undefined|unsettled|unresolved|unaddressed|contradictory|inconsistent|inconclusive)\b|\b(?:open\s+question|no\s+guidance|leaves\s+[\w\s]{0,20}open)\b|\b(?:no|none|without|lack(?:s|ing)?|absent|missing|zero)\b[\s\w,-]{0,40}\b(?:precedent|citation|reference|standard|spec(?:ification)?|behavior|behaviour|prior\s+art|evidence|rule|guidance|answer)\b|\b(?:not\s+found|(?:does\s+not|doesn't)\s+(?:exist|specify|define|clarify|cover|say|state|address|establish|indicate|mention|prescribe|resolve|decide|answer|settle)|not\s+(?:specified|defined|clear|addressed|mentioned|established|settled|resolved|answered|covered|prescribed)|(?:cannot|can't)\s+(?:determine|tell|confirm|establish))\b/iu;
 const STANDARD_PROVISION_RE =
   /\b(?:RFC\s*\d+(?:\s*§\s*[0-9.]+)?|POSIX(?:\.\d+)?(?:\s+[A-Za-z_][A-Za-z0-9_]*|\s*§\s*[0-9.]+)?|ISO(?:\/IEC)?\s*\d+(?:-\d+)?|IEEE\s*\d+(?:\.\d+)?|ECMA-\d+(?:\s*§\s*[0-9.]+)?|ANSI\s+C\d*|IETF\s+[A-Za-z0-9-]+|W3C\s+[A-Za-z0-9-]+|WHATWG\s+[A-Za-z0-9-]+|PEP\s*\d+|SQL-\d+|HTTP\/\d(?:\.\d)?|JSON\s*Schema(?:\s+Draft\s+[0-9-]+)?|SemVer\s+\d+(?:\.\d+)*|Unicode\s+(?:UAX|UTS)\s*#?\d+|CommonMark\s+\d+(?:\.\d+)*|OAuth\s*\d(?:\.\d)?|TLS\s*\d(?:\.\d)?)\b/iu;
 const CODE_LOCATION_RE =
-  /(?:[A-Za-z0-9_.-]+\/[A-Za-z0-9_./-]+(?::\d+)?|\b[A-Za-z0-9_-]+\.(?:ts|tsx|js|jsx|mjs|cjs|py|rs|go|c|h|cc|cpp|java|rb|sh|md|json|yaml|yml|toml|sql)(?::\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*::[A-Za-z_][A-Za-z0-9_]*|\b[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*|\b[A-Za-z_][A-Za-z0-9_]*_[A-Za-z0-9_]+\b|\b[A-Za-z_][A-Za-z0-9_]*\(\)|\b(?:original|existing|upstream|legacy)\s+(?!(?:implementation|codebase|behavior|behaviour|code|system|repo|repository|logic|design|spec|specification|rule|policy|feature|app|version)\b)[a-z][a-z0-9_-]{2,}(?:\s+[a-z][a-z0-9_-]{2,})?\b)/iu;
+  /(?:[A-Za-z0-9_.-]+\/[A-Za-z0-9_./-]+(?::\d+)?|\b[A-Za-z0-9_-]+\.(?:ts|tsx|js|jsx|mjs|cjs|py|rs|go|c|h|cc|cpp|java|rb|sh|md|json|yaml|yml|toml|sql)(?::\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*::[A-Za-z_][A-Za-z0-9_]*|\b[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*|\b[A-Za-z_][A-Za-z0-9_]*_[A-Za-z0-9_]+\b|\b[A-Za-z_][A-Za-z0-9_]*\(\))/u;
 const BEHAVIOR_CLAUSE_RE =
   /\b(?:purges?|frees?|preserves?|allows?|permits?|forbids?|prohibits?|requires?|returns?|rejects?|accepts?|skips?|keeps?|drops?|splits?|parses?|encodes?|decodes?|truncates?|ignores?|clamps?|fails?|throws?|raises?|panics?|guarantees?|maintains?|retains?|clears?|sets?|uses?|defaults?|maps?|writes?|reads?|handles?|supports?|treats?|emits?|never|always|must)\b/iu;
 
 /**
- * Checks that `precedent_cited` names BOTH:
- *   1. an identifiable code location or standard provision, AND
+ * Checks that `precedent_cited` affirms BOTH:
+ *   1. an identifiable code location (file path/line or symbol) or standard provision, AND
  *   2. the specific behavior it establishes,
- * while rejecting blank text, placeholders, negations, and uncertainty ("is unclear").
+ * while rejecting blank text, placeholders, negations, questions, silence, and uncertainty.
  */
 export function isConcretePrecedentCitation(precedent: string | null | undefined): boolean {
   if (typeof precedent !== "string") return false;
