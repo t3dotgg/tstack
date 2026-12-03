@@ -472,10 +472,6 @@ export async function runDriver(runId: string, opts: DriverOptions = {}): Promis
             output: waited.output ?? null,
           };
         } catch (err) {
-          // Re-throw simulated checkpoint crashes without recording transition_failed.
-          if (opts.onCheckpoint && err instanceof Error && err.name === "SimulatedCrashError") {
-            throw err;
-          }
           const message = err instanceof Error ? err.message : String(err);
           append("transition_failed", stage, transitionId, { error: message });
           append("run_failed", stage, transitionId, { error: message });

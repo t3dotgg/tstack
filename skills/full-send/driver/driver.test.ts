@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -6,71 +7,17 @@ import { fileURLToPath } from "node:url";
 import { type DriverCheckpoint, getRunStatus, initializeRun, runDriver } from "./driver.ts";
 import { startFakeT3Server } from "./fake_t3.ts";
 import { assertCommitLockedGradeResult, type GradeRequest, type GradeResult } from "./grader.ts";
-import {
-  type FiledIssue,
-  type FileIssueInput,
-  GhIssueFiler,
-  type IssueFiler,
-  parseGitHubRepoSlug,
-} from "./issue.ts";
-import { isPidAlive, replayJournal, sha256Bytes } from "./journal.ts";
+import { GhIssueFiler, parseGitHubRepoSlug } from "./issue.ts";
+import { isPidAlive, readWorkerMeta, replayJournal } from "./journal.ts";
 import { getFileModeOctal } from "./t3.ts";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const FULLSEND_BIN = join(SCRIPT_DIR, "..", "scripts", "fullsend");
+const DRIVER_MODULE = join(SCRIPT_DIR, "driver.ts");
+const T3_MODULE = join(SCRIPT_DIR, "t3.ts");
 
-class SimulatedCrashError extends Error {
-  constructor(checkpoint: string) {
-    super(`Simulated kill at ${checkpoint}`);
-    this.name = "SimulatedCrashError";
-  }
-}
-
-class InMemoryIssueFiler implements IssueFiler {
-  readonly issues = new Map<string, FiledIssue & { readonly bodyBytes: Uint8Array }>();
-  createCalls = 0;
-  findCalls = 0;
-  private nextNum = 100;
-
-  async fileRequestIssue(input: FileIssueInput): Promise<FiledIssue> {
-    this.createCalls += 1;
-    const number = ++this.nextNum;
-    const bodySha256 = sha256Bytes(input.requestBytes);
-    const filed: FiledIssue = {
-      number,
-      url: `https://github.com/${input.repo}/issues/${number}`,
-      createdAt: "2026-12-03T12:00:00Z",
-      repo: input.repo,
-      bodySha256,
-    };
-    this.issues.set(`${input.repo}:${input.runId}`, {
-      ...filed,
-      bodyBytes: new Uint8Array(input.requestBytes),
-    });
-    return filed;
-  }
-
-  async findExistingIssue(query: {
-    readonly runId: string;
-    readonly transitionId: string;
-    readonly repo: string;
-    readonly requestBytes: Uint8Array;
-    readonly requestSha256: string;
-  }): Promise<FiledIssue | null> {
-    this.findCalls += 1;
-    const existing = this.issues.get(`${query.repo}:${query.runId}`);
-    if (!existing) return null;
-    if (!Buffer.from(existing.bodyBytes).equals(Buffer.from(query.requestBytes))) {
-      throw new Error("Stored issue body did not match requestBytes.");
-    }
-    return {
-      number: existing.number,
-      url: existing.url,
-      createdAt: existing.createdAt,
-      repo: existing.repo,
-      bodySha256: existing.bodySha256,
-    };
-  }
+function expectedSha256(bytes: Uint8Array): string {
+  return createHash("sha256").update(bytes).digest("hex");
 }
 
 function initTempGitRepo(dir: string): string {
@@ -164,7 +111,6 @@ if len(args) >= 2 and args[0] == "issue" and args[1] == "list":
         else:
             i += 1
     db = load_db()
-    # Extract quoted prefix if present
     needle = search
     if '"' in search:
         parts = search.split('"')
@@ -182,26 +128,157 @@ sys.exit(2)
   return scriptPath;
 }
 
+function createCheckpointWorkerScript(dir: string): string {
+  const scriptPath = join(dir, "checkpoint-worker.ts");
+  const source = `import { runDriver } from ${JSON.stringify(DRIVER_MODULE)};
+import { McpClient } from ${JSON.stringify(T3_MODULE)};
+
+const [runId, stateDir, mcpUrl, token, stopAt] = process.argv.slice(2);
+if (!runId || !stateDir || !mcpUrl || !token || !stopAt) {
+  throw new Error("Missing worker arguments.");
+}
+
+if (stopAt === "lost_launch_reply") {
+  const realClient = new McpClient({ mcpUrl, token });
+  await realClient.initialize();
+  const stallingClient = {
+    async callTool(name: string, args: Record<string, unknown> = {}) {
+      const res = await realClient.callTool(name, args);
+      if (name === "t3_thread_launch") {
+        process.stdout.write("READY:lost_launch_reply\\n");
+        await new Promise<void>(() => {});
+      }
+      return res;
+    },
+  };
+  await runDriver(runId, { stateDir, client: stallingClient });
+} else {
+  await runDriver(runId, {
+    stateDir,
+    mcpUrl,
+    token,
+    onCheckpoint: async (point) => {
+      if (point === stopAt) {
+        process.stdout.write(\`READY:\${point}\\n\`);
+        await new Promise<void>(() => {});
+      }
+    },
+  });
+}
+`;
+  writeFileSync(scriptPath, source, { mode: 0o700 });
+  return scriptPath;
+}
+
+async function waitForReadyLine(
+  stream: ReadableStream<Uint8Array>,
+  expectedMarker: string,
+  timeoutMs = 10_000,
+): Promise<void> {
+  const reader = stream.getReader();
+  const decoder = new TextDecoder();
+  let buf = "";
+  const deadline = Date.now() + timeoutMs;
+  try {
+    while (Date.now() < deadline) {
+      const remaining = Math.max(10, deadline - Date.now());
+      const next = await Promise.race([
+        reader.read(),
+        Bun.sleep(remaining).then(() => ({ timeout: true as const })),
+      ]);
+      if ("timeout" in next) {
+        throw new Error(`Timed out waiting for worker marker '${expectedMarker}'. Partial output: ${buf}`);
+      }
+      if (next.done) {
+        throw new Error(`Worker exited before emitting '${expectedMarker}'. Output: ${buf}`);
+      }
+      buf += decoder.decode(next.value, { stream: true });
+      if (buf.includes(`${expectedMarker}\n`)) return;
+    }
+    throw new Error(`Timed out waiting for '${expectedMarker}'.`);
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 describe("full-send driver skeleton, crash recovery, and CLI", () => {
   let tmpDir: string;
   let repoDir: string;
   let baseSha: string;
+  let checkpointWorkerScript: string;
 
   beforeAll(() => {
     tmpDir = mkdtempSync(join(tmpdir(), "tstack-driver-skeleton-"));
     repoDir = join(tmpDir, "target-repo");
     baseSha = initTempGitRepo(repoDir);
+    checkpointWorkerScript = createCheckpointWorkerScript(tmpDir);
   });
 
   afterAll(() => {
     rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  test("request capture preserves verbatim bytes, 0600/0700 perms, and rejects stateDir inside repo", () => {
+  async function runCliAsync(args: string[], env: Record<string, string | undefined>) {
+    const proc = Bun.spawn([FULLSEND_BIN, ...args], { env, stdout: "pipe", stderr: "pipe" });
+    const [exitCode, stdout, stderr] = await Promise.all([
+      proc.exited,
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+    ]);
+    return { exitCode, stdout, stderr };
+  }
+
+  async function spawnAndSigkillAtCheckpoint(opts: {
+    readonly runId: string;
+    readonly stateDir: string;
+    readonly journalPath: string;
+    readonly lockPath: string;
+    readonly mcpUrl: string;
+    readonly token: string;
+    readonly fakeGh: string;
+    readonly stopAt: DriverCheckpoint | "lost_launch_reply";
+  }): Promise<number> {
+    const bunBin = Bun.which("bun")!;
+    const child = Bun.spawn(
+      [bunBin, checkpointWorkerScript, opts.runId, opts.stateDir, opts.mcpUrl, opts.token, opts.stopAt],
+      {
+        env: { ...process.env, TSTACK_GH: opts.fakeGh },
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+    const workerPid = child.pid;
+    try {
+      await waitForReadyLine(child.stdout, `READY:${opts.stopAt}`);
+      // Verify the worker journaled its exact PID and still holds run.lock before SIGKILL.
+      expect(replayJournal(opts.journalPath).state.workerPid).toBe(workerPid);
+      expect(existsSync(opts.lockPath)).toBe(true);
+      const lockOwner = JSON.parse(readFileSync(opts.lockPath, "utf8")) as { pid: number };
+      expect(lockOwner.pid).toBe(workerPid);
+
+      process.kill(workerPid, "SIGKILL");
+      await child.exited;
+      expect(isPidAlive(workerPid)).toBe(false);
+      // Because the worker died via SIGKILL, its finally block did NOT run and run.lock remains stale on disk.
+      expect(existsSync(opts.lockPath)).toBe(true);
+      return workerPid;
+    } catch (err) {
+      if (isPidAlive(workerPid)) {
+        try {
+          process.kill(workerPid, "SIGKILL");
+        } catch {
+          // Already exited.
+        }
+      }
+      throw err;
+    }
+  }
+
+  test("request capture preserves verbatim bytes, 0600/0700 perms, independent SHA-256, and rejects stateDir inside repo", () => {
     const rawText = "Fix CSV parser: keep `$HOME`, 'single', \"double\", `ticks`, and trailing spaces   \nLine 2\n";
     const rawBytes = Buffer.from(rawText, "utf8");
+    const independentDigest = expectedSha256(rawBytes);
 
-    // Refuses state dir inside target repo
     expect(() =>
       initializeRun({
         requestBytes: rawBytes,
@@ -221,7 +298,7 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
     expect(getFileModeOctal(init.runPaths.journalPath)).toBe(0o600);
     const onDisk = readFileSync(init.runPaths.requestPath);
     expect(onDisk.equals(rawBytes)).toBe(true);
-    expect(init.requestSha256).toBe(sha256Bytes(rawBytes));
+    expect(init.requestSha256).toBe(independentDigest);
     expect(init.baseSha).toBe(baseSha);
     expect(init.repoSlug).toBe("BrettHamlin/tstack");
   });
@@ -231,7 +308,7 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
     expect(parseGitHubRepoSlug("git@github.com:BrettHamlin/tstack.git")).toBe("BrettHamlin/tstack");
 
     const reqBytes = Buffer.from("Line 1 with $SHELL & `cmd`\nLine 2  \n", "utf8");
-    const reqSha = sha256Bytes(reqBytes);
+    const reqSha = expectedSha256(reqBytes);
     const stored: Array<{ number: number; url: string; title: string; body: string; createdAt: string }> = [];
 
     const filer = new GhIssueFiler({
@@ -279,7 +356,6 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
     });
     expect(found).toEqual(filed);
 
-    // Mismatched body from GitHub is rejected.
     const manglingFiler = new GhIssueFiler({
       runGh: (args) => {
         if (args[1] === "create") {
@@ -338,157 +414,149 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
     expect(() => assertCommitLockedGradeResult(req, { ...valid, failedRuleIds: ["R1"] })).toThrow("failed rules");
   });
 
-  test("planted kill at EVERY transition (with and without truncated trailing journal line) resumes with at-most-once side effects", async () => {
-    const checkpoints: ReadonlyArray<DriverCheckpoint> = [
-      "before_intent:intake",
-      "after_intent:intake",
-      "after_side_effect:intake",
-      "before_intent:issue",
-      "after_intent:issue",
-      "after_side_effect:issue",
-      "before_intent:preflight",
-      "after_intent:preflight",
-      "after_side_effect:preflight",
-      "before_intent:ready",
-      "after_intent:ready",
-      "after_progress:ready",
-      "after_side_effect:ready",
-      "before_finalize",
-    ];
+  const ALL_CHECKPOINTS: ReadonlyArray<DriverCheckpoint> = [
+    "before_intent:intake",
+    "after_intent:intake",
+    "after_side_effect:intake",
+    "before_intent:issue",
+    "after_intent:issue",
+    "after_side_effect:issue",
+    "before_intent:preflight",
+    "after_intent:preflight",
+    "after_side_effect:preflight",
+    "before_intent:ready",
+    "after_intent:ready",
+    "after_progress:ready",
+    "after_side_effect:ready",
+    "before_finalize",
+  ];
 
+  async function verifySigkillAcrossAllCheckpoints(truncateTail: boolean): Promise<void> {
     const requestBytes = Buffer.from("Implement deterministic crash recovery across every transition.\n", "utf8");
+    const independentDigest = expectedSha256(requestBytes);
 
-    // Baseline clean run for final-state comparison
+    // Baseline clean run
+    const baseDir = join(tmpDir, `sigkill-baseline-${truncateTail ? "trunc" : "clean"}`);
+    mkdirSync(baseDir, { recursive: true });
+    const baseGhDb = join(baseDir, "gh-db.json");
+    const baseGh = createFakeGhScript(baseDir, baseGhDb);
     const baselineServer = startFakeT3Server({ defaultOutput: { status: "ready" } });
-    const baselineFiler = new InMemoryIssueFiler();
-    const baselineStateDir = join(tmpDir, "state-baseline");
+    const baselineStateDir = join(baseDir, "state");
     const baselineInit = initializeRun({ requestBytes, repoRoot: repoDir, stateDir: baselineStateDir });
     const baselineFinal = await runDriver(baselineInit.runId, {
       stateDir: baselineStateDir,
       mcpUrl: baselineServer.mcpUrl,
       token: baselineServer.token,
-      issueFiler: baselineFiler,
+      issueFiler: new GhIssueFiler({ ghBin: baseGh }),
     });
     expect(baselineFinal.status).toBe("completed");
     expect(baselineFinal.completedStages).toEqual(["intake", "issue", "preflight", "ready"]);
-    expect(baselineFiler.createCalls).toBe(1);
+    expect(baselineFinal.requestSha256).toBe(independentDigest);
+    expect((JSON.parse(readFileSync(baseGhDb, "utf8")) as { create_calls: number }).create_calls).toBe(1);
     expect(baselineServer.launchedThreads.length).toBe(1);
     baselineServer.stop();
 
-    for (const truncateTail of [false, true]) {
-      for (const checkpoint of checkpoints) {
-        const fakeT3 = startFakeT3Server({ defaultOutput: { status: "ready" } });
-        const filer = new InMemoryIssueFiler();
-        const stateDir = join(tmpDir, `state-kill-${checkpoint.replace(/:/gu, "-")}-${truncateTail ? "trunc" : "clean"}`);
-        try {
-          const init = initializeRun({ requestBytes, repoRoot: repoDir, stateDir });
-          let killedOnce = false;
+    for (const checkpoint of ALL_CHECKPOINTS) {
+      const caseDir = join(
+        tmpDir,
+        `sigkill-${checkpoint.replace(/:/gu, "-")}-${truncateTail ? "trunc" : "clean"}`,
+      );
+      mkdirSync(caseDir, { recursive: true });
+      const ghDbPath = join(caseDir, "gh-db.json");
+      const fakeGh = createFakeGhScript(caseDir, ghDbPath);
+      const stateDir = join(caseDir, "state");
+      const fakeT3 = startFakeT3Server({ defaultOutput: { status: "ready" } });
 
-          await expect(
-            runDriver(init.runId, {
-              stateDir,
-              mcpUrl: fakeT3.mcpUrl,
-              token: fakeT3.token,
-              issueFiler: filer,
-              onCheckpoint: (point) => {
-                if (point === checkpoint && !killedOnce) {
-                  killedOnce = true;
-                  throw new SimulatedCrashError(point);
-                }
-              },
-            }),
-          ).rejects.toThrow(`Simulated kill at ${checkpoint}`);
+      try {
+        const init = initializeRun({ requestBytes, repoRoot: repoDir, stateDir });
+        await spawnAndSigkillAtCheckpoint({
+          runId: init.runId,
+          stateDir,
+          journalPath: init.runPaths.journalPath,
+          lockPath: init.runPaths.lockPath,
+          mcpUrl: fakeT3.mcpUrl,
+          token: fakeT3.token,
+          fakeGh,
+          stopAt: checkpoint,
+        });
 
-          if (truncateTail) {
-            appendFileSync(init.runPaths.journalPath, '{"seq":999,"ts":"2026-12-03T12:00:00Z","type":"trun');
-          }
-
-          // Pure deterministic replay produces identical state & nextAction on repeated calls.
-          const replayA = replayJournal(init.runPaths.journalPath);
-          const replayB = replayJournal(init.runPaths.journalPath);
-          expect(replayA.nextAction).toEqual(replayB.nextAction);
-          expect(replayA.state).toEqual(replayB.state);
-          expect(replayA.truncatedTail).toBe(truncateTail);
-
-          // Resume to completion.
-          const resumed = await runDriver(init.runId, {
-            stateDir,
-            mcpUrl: fakeT3.mcpUrl,
-            token: fakeT3.token,
-            issueFiler: filer,
-          });
-          expect(resumed.status).toBe("completed");
-          expect(resumed.completedStages).toEqual(baselineFinal.completedStages);
-          expect(resumed.requestSha256).toBe(baselineFinal.requestSha256);
-          expect(resumed.baseSha).toBe(baselineFinal.baseSha);
-          expect(resumed.issue?.bodySha256).toBe(baselineFinal.requestSha256);
-          expect(resumed.ready?.output).toEqual({ status: "ready" });
-
-          // Side effects executed AT MOST ONCE across crash + resume!
-          expect(filer.createCalls).toBe(1);
-          expect(fakeT3.launchedThreads.length).toBe(1);
-
-          // Resuming an already completed run is an idempotent no-op.
-          const secondResume = await runDriver(init.runId, {
-            stateDir,
-            mcpUrl: fakeT3.mcpUrl,
-            token: fakeT3.token,
-            issueFiler: filer,
-          });
-          expect(secondResume.status).toBe("completed");
-          expect(filer.createCalls).toBe(1);
-          expect(fakeT3.launchedThreads.length).toBe(1);
-        } finally {
-          fakeT3.stop();
+        if (truncateTail) {
+          appendFileSync(init.runPaths.journalPath, '{"seq":999,"ts":"2026-12-03T12:00:00Z","type":"trun');
         }
+
+        // Pure deterministic replay produces identical state & nextAction on repeated calls.
+        const replayA = replayJournal(init.runPaths.journalPath);
+        const replayB = replayJournal(init.runPaths.journalPath);
+        expect(replayA.nextAction).toEqual(replayB.nextAction);
+        expect(replayA.state).toEqual(replayB.state);
+        expect(replayA.truncatedTail).toBe(truncateTail);
+
+        // Resume reclaims stale lock, repairs truncated tail, and completes without duplicate side effects.
+        const resumed = await runDriver(init.runId, {
+          stateDir,
+          mcpUrl: fakeT3.mcpUrl,
+          token: fakeT3.token,
+          issueFiler: new GhIssueFiler({ ghBin: fakeGh }),
+        });
+        expect(resumed.status).toBe("completed");
+        expect(resumed.completedStages).toEqual(baselineFinal.completedStages);
+        expect(resumed.requestSha256).toBe(independentDigest);
+        expect(resumed.baseSha).toBe(baseSha);
+        expect(resumed.issue?.bodySha256).toBe(independentDigest);
+        expect(resumed.ready?.output).toEqual({ status: "ready" });
+        expect(existsSync(init.runPaths.lockPath)).toBe(false);
+
+        const ghDb = JSON.parse(readFileSync(ghDbPath, "utf8")) as { create_calls: number; issues: unknown[] };
+        expect(ghDb.create_calls).toBe(1);
+        expect(ghDb.issues.length).toBe(1);
+        expect(fakeT3.launchedThreads.length).toBe(1);
+
+        // Resuming an already completed run is an idempotent no-op.
+        const secondResume = await runDriver(init.runId, {
+          stateDir,
+          mcpUrl: fakeT3.mcpUrl,
+          token: fakeT3.token,
+          issueFiler: new GhIssueFiler({ ghBin: fakeGh }),
+        });
+        expect(secondResume.status).toBe("completed");
+        expect((JSON.parse(readFileSync(ghDbPath, "utf8")) as { create_calls: number }).create_calls).toBe(1);
+        expect(fakeT3.launchedThreads.length).toBe(1);
+      } finally {
+        fakeT3.stop();
       }
     }
+  }
+
+  test("planted SIGKILL of a separate worker at EVERY transition reclaims stale lock and executes side effects at most once", async () => {
+    await verifySigkillAcrossAllCheckpoints(false);
   });
 
-  test("crash after t3_thread_launch succeeded on server (before progress journaled) deduplicates via clientRequestId", async () => {
+  test("planted SIGKILL at EVERY transition with a truncated trailing journal line recovers cleanly with at-most-once side effects", async () => {
+    await verifySigkillAcrossAllCheckpoints(true);
+  });
+
+  test("SIGKILL right after t3_thread_launch succeeded on server (before progress journaled) deduplicates via clientRequestId", async () => {
+    const caseDir = join(tmpDir, "sigkill-launch-dedup");
+    mkdirSync(caseDir, { recursive: true });
+    const ghDbPath = join(caseDir, "gh-db.json");
+    const fakeGh = createFakeGhScript(caseDir, ghDbPath);
+    const stateDir = join(caseDir, "state");
     const fakeT3 = startFakeT3Server({ defaultOutput: { status: "ready" } });
-    const filer = new InMemoryIssueFiler();
-    const stateDir = join(tmpDir, "state-launch-dedup");
+
     try {
-      const init = initializeRun({
-        requestBytes: Buffer.from("Test clientRequestId deduplication on lost reply.\n", "utf8"),
-        repoRoot: repoDir,
+      const requestBytes = Buffer.from("Test clientRequestId deduplication on lost reply.\n", "utf8");
+      const init = initializeRun({ requestBytes, repoRoot: repoDir, stateDir });
+
+      await spawnAndSigkillAtCheckpoint({
+        runId: init.runId,
         stateDir,
+        journalPath: init.runPaths.journalPath,
+        lockPath: init.runPaths.lockPath,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        fakeGh,
+        stopAt: "lost_launch_reply",
       });
-
-      // Inject a fault where the first t3_thread_launch reaches the server, creates the thread,
-      // and simulates a dropped response (HTTP 502) — wait: we can simulate a lost reply by
-      // calling t3_thread_launch once via a wrapper or by letting the first call create the
-      // thread on the server and fail before transition_progress is recorded.
-      // Let's inject a one-time HTTP 503 right AFTER pre-seeding via a first run that crashes
-      // at after_intent:ready after manually sending the launch with the exact same clientRequestId,
-      // OR inject a server-side failure on the client after launch!
-      // Cleanest: pass a wrapper client over real McpClient that crashes right after the first
-      // t3_thread_launch succeeds on fakeT3 (before driver can write transition_progress!).
-      let droppedFirstLaunchReply = false;
-      const { McpClient } = await import("./t3.ts");
-      const realClient = new McpClient({ mcpUrl: fakeT3.mcpUrl, token: fakeT3.token });
-      await realClient.initialize();
-      const droppingClient = {
-        async callTool(name: string, args: Record<string, unknown> = {}) {
-          const result = await realClient.callTool(name, args);
-          if (name === "t3_thread_launch" && !droppedFirstLaunchReply) {
-            droppedFirstLaunchReply = true;
-            throw new SimulatedCrashError("lost_launch_reply");
-          }
-          return result;
-        },
-      };
-
-      await expect(
-        runDriver(init.runId, {
-          stateDir,
-          client: droppingClient,
-          tokenClaims: fakeT3.claims,
-          issueFiler: filer,
-          onCheckpoint: () => {},
-        }),
-      ).rejects.toThrow("Simulated kill at lost_launch_reply");
 
       // The thread was ALREADY created on fakeT3, even though transition_progress was never written!
       expect(fakeT3.launchedThreads.length).toBe(1);
@@ -501,30 +569,19 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
         stateDir,
         mcpUrl: fakeT3.mcpUrl,
         token: fakeT3.token,
-        issueFiler: filer,
+        issueFiler: new GhIssueFiler({ ghBin: fakeGh }),
       });
-      await realClient.close();
 
       expect(finalState.status).toBe("completed");
       expect(fakeT3.launchedThreads.length).toBe(1);
       expect(finalState.ready?.threadId).toBe(fakeT3.launchedThreads[0]!.threadId);
-      expect(filer.createCalls).toBe(1);
+      expect((JSON.parse(readFileSync(ghDbPath, "utf8")) as { create_calls: number }).create_calls).toBe(1);
     } finally {
       fakeT3.stop();
     }
   });
 
-  async function runCliAsync(args: string[], env: Record<string, string | undefined>) {
-    const proc = Bun.spawn([FULLSEND_BIN, ...args], { env, stdout: "pipe", stderr: "pipe" });
-    const [exitCode, stdout, stderr] = await Promise.all([
-      proc.exited,
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-    ]);
-    return { exitCode, stdout, stderr };
-  }
-
-  test("CLI fullsend start --detach, SIGKILL exact worker PID, status from disk, and resume to completion", async () => {
+  test("CLI fullsend start --detach, match journaled worker PID before SIGKILL, status from disk, and resume to completion", async () => {
     const cliDir = join(tmpDir, "cli-e2e");
     const stateDir = join(cliDir, "state");
     const ghDbPath = join(cliDir, "gh-db.json");
@@ -541,8 +598,6 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
     });
 
     const fakeT3 = startFakeT3Server({ defaultOutput: { status: "ready" } });
-    // Pause the FIRST t3_thread_wait so the detached worker stays alive right after
-    // recording transition_progress (threadId) until we send SIGKILL to its exact PID.
     fakeT3.injectFault("t3_thread_wait", {
       kind: "on_call",
       remaining: 1,
@@ -561,9 +616,11 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
         FULLSEND_MCP_URL: fakeT3.mcpUrl,
         FULLSEND_MCP_TOKEN: fakeT3.token,
       };
+      const requestText = "Build crash-safe driver skeleton";
+      const independentDigest = expectedSha256(Buffer.from(requestText, "utf8"));
 
       const startProc = await runCliAsync(
-        ["start", "Build crash-safe driver skeleton", "--detach", "--repo-root", repoDir, "--json"],
+        ["start", requestText, "--detach", "--repo-root", repoDir, "--json"],
         cliEnv,
       );
       expect(startProc.exitCode).toBe(0);
@@ -575,10 +632,9 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
       };
       expect(started.detached).toBe(true);
       expect(started.runId).toStartWith("fs-");
-      expect(started.pid).toBeGreaterThan(0);
+      expect(started.requestSha256).toBe(independentDigest);
       spawnedPid = started.pid;
 
-      // Wait until the detached worker reaches t3_thread_wait on fakeT3.
       await Promise.race([
         waitEntered,
         Bun.sleep(10_000).then(() => {
@@ -586,30 +642,36 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
         }),
       ]);
 
-      // Status reads live worker & in-flight state from disk.
+      // Match reported PID to both worker.json and the worker's journaled PID before signaling it.
+      const journalPath = join(stateDir, "runs", started.runId, "journal.jsonl");
+      const workerMetaPath = join(stateDir, "runs", started.runId, "worker.json");
+      const journaledWorkerPid = replayJournal(journalPath).state.workerPid;
+      expect(journaledWorkerPid).toBe(spawnedPid);
+      expect(readWorkerMeta(workerMetaPath)?.pid).toBe(spawnedPid);
+
       const statusBeforeProc = await runCliAsync(["status", started.runId, "--json"], cliEnv);
       expect(statusBeforeProc.exitCode).toBe(0);
       const statusBefore = JSON.parse(statusBeforeProc.stdout) as ReturnType<typeof getRunStatus>;
       expect(statusBefore.status).toBe("running");
       expect(statusBefore.stage).toBe("ready");
-      expect(statusBefore.workerPid).toBe(spawnedPid);
+      expect(statusBefore.workerPid).toBe(journaledWorkerPid);
       expect(statusBefore.workerAlive).toBe(true);
+      expect(statusBefore.requestSha256).toBe(independentDigest);
       expect(statusBefore.issueUrl).toBe("https://github.com/BrettHamlin/tstack/issues/41");
       expect(statusBefore.activeThreadId).toBe(fakeT3.launchedThreads[0]!.threadId);
 
-      // Kill ONLY the exact detached worker PID we started with SIGKILL.
-      process.kill(spawnedPid, "SIGKILL");
+      // SIGKILL ONLY that exact verified worker PID.
+      process.kill(journaledWorkerPid!, "SIGKILL");
       releaseWait();
 
       const deadDeadline = Date.now() + 5_000;
-      while (isPidAlive(spawnedPid) && Date.now() < deadDeadline) {
+      while (isPidAlive(journaledWorkerPid!) && Date.now() < deadDeadline) {
         await Bun.sleep(25);
       }
-      expect(isPidAlive(spawnedPid)).toBe(false);
+      expect(isPidAlive(journaledWorkerPid!)).toBe(false);
       spawnedPid = undefined;
 
-      // Also simulate a torn trailing journal line from SIGKILL.
-      const journalPath = join(stateDir, "runs", started.runId, "journal.jsonl");
+      // Simulate a torn trailing journal line from SIGKILL.
       appendFileSync(journalPath, '{"seq":99,"type":"transition_comp');
 
       const statusDeadProc = await runCliAsync(["status", started.runId, "--json"], cliEnv);
@@ -624,6 +686,7 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
       const statusAfter = JSON.parse(resumeProc.stdout) as ReturnType<typeof getRunStatus>;
       expect(statusAfter.status).toBe("completed");
       expect(statusAfter.completedStages).toEqual(["intake", "issue", "preflight", "ready"]);
+      expect(statusAfter.requestSha256).toBe(independentDigest);
       expect(statusAfter.issueUrl).toBe("https://github.com/BrettHamlin/tstack/issues/41");
       expect(statusAfter.bunPath).toBe(Bun.which("bun")!);
       expect(statusAfter.truncatedTail).toBe(false);

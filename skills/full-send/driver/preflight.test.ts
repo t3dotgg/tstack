@@ -35,6 +35,16 @@ describe("full-send lock file and preflight", () => {
     return p;
   }
 
+  async function runCliAsync(args: string[], env: Record<string, string | undefined>) {
+    const proc = Bun.spawn([FULLSEND_BIN, ...args], { env, stdout: "pipe", stderr: "pipe" });
+    const [exitCode, stdout, stderr] = await Promise.all([
+      proc.exited,
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+    ]);
+    return { exitCode, stdout, stderr };
+  }
+
   test("default lock.json loads cleanly and passes preflight against fake T3 server", async () => {
     const loaded = loadLockFile();
     expect(loaded.lock.roles.builder.model).toBe("gemini-4-neon");
@@ -53,10 +63,13 @@ describe("full-send lock file and preflight", () => {
     expect(res.bunPath).toBe(Bun.which("bun")!);
     expect(res.lockSha256).toBe(loaded.lockSha256);
     expect(res.tokenSid).toBe("fake-t3-sid");
-    expect(res.roles?.arbiter).toEqual({
-      provider: "claudeAgent",
-      model: "claude-fable-5-2",
-      family: "anthropic",
+    expect(res.roles).toEqual({
+      builder: { provider: "antigravity", model: "gemini-4-neon", family: "google" },
+      key_writer_a: { provider: "codex", model: "gpt-6.2-sol", family: "openai" },
+      key_writer_b: { provider: "antigravity", model: "gemini-4-neon", family: "google" },
+      integrity_judge: { provider: "codex", model: "gpt-6.2-sol", family: "openai" },
+      reviewer: { provider: "codex", model: "gpt-6.2-sol", family: "openai" },
+      arbiter: { provider: "claudeAgent", model: "claude-fable-5-2", family: "anthropic" },
     });
   });
 
@@ -67,17 +80,20 @@ describe("full-send lock file and preflight", () => {
       env: { BUN: "/custom/env/bun" },
     });
     expect(res.ok).toBe(true);
+    expect(res.errors).toEqual([]);
     expect(res.bunPath).toBe("/custom/env/bun");
   });
 
-  test("preflight refuses missing provider and missing model route", async () => {
+  test("preflight refuses missing provider and missing model route with exact errors", async () => {
     const missingProvider: OrchestratorCapabilities = {
       providers: DEFAULT_FAKE_CAPABILITIES.providers.filter((p) => p.providerInstanceId !== "claudeAgent"),
     };
     fakeT3.setCapabilities(missingProvider);
     const res1 = await runPreflight({ mcpUrl: fakeT3.mcpUrl, token: fakeT3.token });
     expect(res1.ok).toBe(false);
-    expect(res1.errors.some((e) => e.includes("arbiter") && e.includes("claudeAgent"))).toBe(true);
+    expect(res1.errors).toEqual([
+      "Role 'arbiter' (claudeAgent/claude-fable-5-2): Provider 'claudeAgent' is not present in orchestrator_capabilities.",
+    ]);
 
     const missingModel: OrchestratorCapabilities = {
       providers: DEFAULT_FAKE_CAPABILITIES.providers.map((p) =>
@@ -87,12 +103,16 @@ describe("full-send lock file and preflight", () => {
     fakeT3.setCapabilities(missingModel);
     const res2 = await runPreflight({ mcpUrl: fakeT3.mcpUrl, token: fakeT3.token });
     expect(res2.ok).toBe(false);
-    expect(res2.errors.some((e) => e.includes("gpt-6.2-sol") && e.includes("codex"))).toBe(true);
+    expect(res2.errors).toEqual([
+      "Role 'key_writer_a' (codex/gpt-6.2-sol): Model 'gpt-6.2-sol' is not advertised under enabled provider 'codex'.",
+      "Role 'integrity_judge' (codex/gpt-6.2-sol): Model 'gpt-6.2-sol' is not advertised under enabled provider 'codex'.",
+      "Role 'reviewer' (codex/gpt-6.2-sol): Model 'gpt-6.2-sol' is not advertised under enabled provider 'codex'.",
+    ]);
 
     fakeT3.setCapabilities(DEFAULT_FAKE_CAPABILITIES);
   });
 
-  test("preflight refuses disabled provider", async () => {
+  test("preflight refuses disabled provider with exact errors", async () => {
     const disabledCodex: OrchestratorCapabilities = {
       providers: DEFAULT_FAKE_CAPABILITIES.providers.map((p) =>
         p.providerInstanceId === "codex"
@@ -103,25 +123,27 @@ describe("full-send lock file and preflight", () => {
     fakeT3.setCapabilities(disabledCodex);
     const res = await runPreflight({ mcpUrl: fakeT3.mcpUrl, token: fakeT3.token });
     expect(res.ok).toBe(false);
-    expect(res.errors.some((e) => e.includes("codex") && e.includes("disabled"))).toBe(true);
+    expect(res.errors).toEqual([
+      "Role 'key_writer_a' (codex/gpt-6.2-sol): Provider 'codex' is disabled or unavailable (Provider instance is disabled.).",
+      "Role 'integrity_judge' (codex/gpt-6.2-sol): Provider 'codex' is disabled or unavailable (Provider instance is disabled.).",
+      "Role 'reviewer' (codex/gpt-6.2-sol): Provider 'codex' is disabled or unavailable (Provider instance is disabled.).",
+    ]);
 
     fakeT3.setCapabilities(DEFAULT_FAKE_CAPABILITIES);
   });
 
-  test("lock validator and preflight refuse unpinned aliases ('latest', 'default', 'auto', 'current', 'stable')", async () => {
+  test("lock validator and preflight refuse unpinned aliases ('latest', 'default', 'auto', 'current', 'stable') with exact errors", async () => {
     for (const alias of ["latest", "default", "auto", "current", "stable"]) {
+      const expectedError = `Role 'reviewer': Unpinned model alias '${alias}' is rejected by lock.`;
       const lock = cloneDefaultLock();
       ((lock.roles as Record<string, Record<string, unknown>>).reviewer!).model = alias;
       const staticRes = validateLockFile(lock);
-      expect(staticRes.ok).toBe(false);
-      if (!staticRes.ok) {
-        expect(staticRes.errors.some((e) => e.includes(`Unpinned model alias '${alias}'`))).toBe(true);
-      }
+      expect(staticRes).toEqual({ ok: false, errors: [expectedError] });
 
       const lockPath = writeTempLock(`alias-${alias}`, lock);
       const pre = await runPreflight({ lockPath, mcpUrl: fakeT3.mcpUrl, token: fakeT3.token });
       expect(pre.ok).toBe(false);
-      expect(pre.errors.some((e) => e.includes(alias))).toBe(true);
+      expect(pre.errors).toEqual([expectedError]);
     }
   });
 
@@ -138,6 +160,7 @@ describe("full-send lock file and preflight", () => {
     });
 
     for (const banned of ["grok-4.6", "grok-4.6-fast"]) {
+      const expectedError = `Role 'arbiter': Banned model '${banned}' is rejected by lock (never Grok 4.6).`;
       const lock = cloneDefaultLock();
       const arbiter = (lock.roles as Record<string, Record<string, unknown>>).arbiter!;
       arbiter.provider = "xai";
@@ -148,29 +171,36 @@ describe("full-send lock file and preflight", () => {
       const lockPath = writeTempLock(`banned-${banned}`, lock);
       const pre = await runPreflight({ lockPath, mcpUrl: fakeT3.mcpUrl, token: fakeT3.token });
       expect(pre.ok).toBe(false);
-      expect(pre.errors.some((e) => e.includes(`Banned model '${banned}'`))).toBe(true);
+      expect(pre.errors).toEqual([expectedError]);
     }
 
     fakeT3.setCapabilities(DEFAULT_FAKE_CAPABILITIES);
   });
 
-  test("lock validator refuses missing roles, invalid/mismatched family, and cross-family violations", () => {
+  test("lock validator refuses missing roles, invalid/mismatched family, and cross-family violations with exact errors", () => {
     // Missing role
     const missingRole = cloneDefaultLock();
     delete (missingRole.roles as Record<string, unknown>).arbiter;
-    expect(validateLockFile(missingRole).ok).toBe(false);
+    expect(validateLockFile(missingRole)).toEqual({
+      ok: false,
+      errors: ["Lock file missing required role 'arbiter'."],
+    });
 
     // Invalid family
     const badFamily = cloneDefaultLock();
     ((badFamily.roles as Record<string, Record<string, unknown>>).builder!).family = "unknown";
-    expect(validateLockFile(badFamily).ok).toBe(false);
+    expect(validateLockFile(badFamily)).toEqual({
+      ok: false,
+      errors: ["Role 'builder' has invalid or missing family 'unknown' (expected one of anthropic, openai, google, xai)."],
+    });
 
     // Mismatched model vs declared family
     const spoofedFamily = cloneDefaultLock();
     ((spoofedFamily.roles as Record<string, Record<string, unknown>>).reviewer!).family = "google";
-    const spoofed = validateLockFile(spoofedFamily);
-    expect(spoofed.ok).toBe(false);
-    if (!spoofed.ok) expect(spoofed.errors.some((e) => e.includes("belongs to 'openai'"))).toBe(true);
+    expect(validateLockFile(spoofedFamily)).toEqual({
+      ok: false,
+      errors: ["Role 'reviewer' declares family 'google' but model 'gpt-6.2-sol' belongs to 'openai'."],
+    });
 
     // Same-family key_writer_a / key_writer_b
     const sameWriters = cloneDefaultLock();
@@ -181,9 +211,10 @@ describe("full-send lock file and preflight", () => {
       timeoutMs: 300000,
       maxRounds: 1,
     };
-    const rWriters = validateLockFile(sameWriters);
-    expect(rWriters.ok).toBe(false);
-    if (!rWriters.ok) expect(rWriters.errors.some((e) => e.includes("key_writer_a and key_writer_b"))).toBe(true);
+    expect(validateLockFile(sameWriters)).toEqual({
+      ok: false,
+      errors: ["Cross-family violation: key_writer_a and key_writer_b share family 'openai'."],
+    });
 
     // Same-family integrity_judge / builder
     const sameJudge = cloneDefaultLock();
@@ -194,9 +225,10 @@ describe("full-send lock file and preflight", () => {
       timeoutMs: 300000,
       maxRounds: 2,
     };
-    const rJudge = validateLockFile(sameJudge);
-    expect(rJudge.ok).toBe(false);
-    if (!rJudge.ok) expect(rJudge.errors.some((e) => e.includes("integrity_judge and builder"))).toBe(true);
+    expect(validateLockFile(sameJudge)).toEqual({
+      ok: false,
+      errors: ["Cross-family violation: integrity_judge and builder share family 'google'."],
+    });
 
     // Same-family reviewer / builder
     const sameReviewer = cloneDefaultLock();
@@ -207,9 +239,10 @@ describe("full-send lock file and preflight", () => {
       timeoutMs: 600000,
       maxRounds: 3,
     };
-    const rRev = validateLockFile(sameReviewer);
-    expect(rRev.ok).toBe(false);
-    if (!rRev.ok) expect(rRev.errors.some((e) => e.includes("reviewer and builder"))).toBe(true);
+    expect(validateLockFile(sameReviewer)).toEqual({
+      ok: false,
+      errors: ["Cross-family violation: reviewer and builder share family 'google'."],
+    });
 
     // Arbiter matching builder
     const arbiterBuilder = cloneDefaultLock();
@@ -220,9 +253,10 @@ describe("full-send lock file and preflight", () => {
       timeoutMs: 300000,
       maxRounds: 2,
     };
-    const rArbB = validateLockFile(arbiterBuilder);
-    expect(rArbB.ok).toBe(false);
-    if (!rArbB.ok) expect(rArbB.errors.some((e) => e.includes("arbiter and builder"))).toBe(true);
+    expect(validateLockFile(arbiterBuilder)).toEqual({
+      ok: false,
+      errors: ["Cross-family violation: arbiter and builder share family 'google'."],
+    });
 
     // Arbiter matching reviewer
     const arbiterReviewer = cloneDefaultLock();
@@ -233,14 +267,17 @@ describe("full-send lock file and preflight", () => {
       timeoutMs: 300000,
       maxRounds: 2,
     };
-    const rArbR = validateLockFile(arbiterReviewer);
-    expect(rArbR.ok).toBe(false);
-    if (!rArbR.ok) expect(rArbR.errors.some((e) => e.includes("arbiter and reviewer"))).toBe(true);
+    expect(validateLockFile(arbiterReviewer)).toEqual({
+      ok: false,
+      errors: ["Cross-family violation: arbiter and reviewer share family 'openai'."],
+    });
   });
 
   test("preflight refuses expired token without calling MCP and warns within expiry window", async () => {
-    const now = Date.now();
-    const expiredToken = makeFakeBearerToken("expired-sid", now - 60_000);
+    const now = 1_800_000_000_000;
+    const expiredAtMs = now - 60_000;
+    const expiredIso = new Date(expiredAtMs).toISOString();
+    const expiredToken = makeFakeBearerToken("expired-sid", expiredAtMs);
     const callsBefore = fakeT3.calls.length;
     const expiredRes = await runPreflight({
       mcpUrl: fakeT3.mcpUrl,
@@ -248,15 +285,22 @@ describe("full-send lock file and preflight", () => {
       nowMs: now,
     });
     expect(expiredRes.ok).toBe(false);
-    expect(expiredRes.errors.some((e) => e.includes("expired"))).toBe(true);
+    expect(expiredRes.errors).toEqual([`T3 bearer token (sid=expired-sid) expired at ${expiredIso}.`]);
     expect(fakeT3.calls.length).toBe(callsBefore);
 
-    const soonClaims = { sid: "soon-sid", expMs: now + 2 * 86_400_000, raw: {} };
+    const soonExpMs = now + 2 * 86_400_000;
+    const soonIso = new Date(soonExpMs).toISOString();
+    const soonClaims = { sid: "soon-sid", expMs: soonExpMs, raw: {} };
     const warnCheck = checkTokenExpiry(soonClaims, now, DEFAULT_TOKEN_WARN_WINDOW_MS);
-    expect(warnCheck.ok).toBe(true);
-    expect(warnCheck.warning).toContain("expires in");
+    expect(warnCheck).toEqual({
+      ok: true,
+      expiresAt: soonIso,
+      remainingMs: 2 * 86_400_000,
+      warning: `T3 bearer token (sid=soon-sid) expires in 48h (at ${soonIso}); re-authenticate soon.`,
+    });
 
-    const soonServer = startFakeT3Server({ tokenExpiresInMs: 2 * 86_400_000 });
+    const soonToken = makeFakeBearerToken("soon-sid", soonExpMs);
+    const soonServer = startFakeT3Server({ token: soonToken });
     try {
       const soonRes = await runPreflight({
         mcpUrl: soonServer.mcpUrl,
@@ -264,24 +308,16 @@ describe("full-send lock file and preflight", () => {
         nowMs: now,
       });
       expect(soonRes.ok).toBe(true);
-      expect(soonRes.warnings.length).toBe(1);
-      expect(soonRes.warnings[0]).toContain("expires in");
+      expect(soonRes.errors).toEqual([]);
+      expect(soonRes.warnings).toEqual([
+        `T3 bearer token (sid=soon-sid) expires in 48h (at ${soonIso}); re-authenticate soon.`,
+      ]);
     } finally {
       soonServer.stop();
     }
   });
 
-  async function runCliAsync(args: string[], env: Record<string, string | undefined>) {
-    const proc = Bun.spawn([FULLSEND_BIN, ...args], { env, stdout: "pipe", stderr: "pipe" });
-    const [exitCode, stdout, stderr] = await Promise.all([
-      proc.exited,
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-    ]);
-    return { exitCode, stdout, stderr };
-  }
-
-  test("CLI fullsend preflight exits 0 on valid fake T3 and non-zero on refused route", async () => {
+  test("CLI fullsend preflight exits 0 on valid fake T3 and exit 1 with exact alias diagnostic", async () => {
     fakeT3.setCapabilities(DEFAULT_FAKE_CAPABILITIES);
     const cliEnv = {
       ...process.env,
@@ -291,8 +327,10 @@ describe("full-send lock file and preflight", () => {
     };
     const okProc = await runCliAsync(["preflight", "--json"], cliEnv);
     expect(okProc.exitCode).toBe(0);
-    const okJson = JSON.parse(okProc.stdout) as { ok: boolean; bunPath: string };
+    const okJson = JSON.parse(okProc.stdout) as { ok: boolean; bunPath: string; errors: string[]; warnings: string[] };
     expect(okJson.ok).toBe(true);
+    expect(okJson.errors).toEqual([]);
+    expect(okJson.warnings).toEqual([]);
     expect(okJson.bunPath).toBe(Bun.which("bun")!);
 
     const badLock = cloneDefaultLock();
@@ -303,6 +341,6 @@ describe("full-send lock file and preflight", () => {
     expect(failProc.exitCode).toBe(1);
     const failJson = JSON.parse(failProc.stdout) as { ok: boolean; errors: string[] };
     expect(failJson.ok).toBe(false);
-    expect(failJson.errors.some((e) => e.includes("latest"))).toBe(true);
+    expect(failJson.errors).toEqual(["Role 'reviewer': Unpinned model alias 'latest' is rejected by lock."]);
   });
 });
