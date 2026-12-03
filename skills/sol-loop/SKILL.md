@@ -90,19 +90,24 @@ or proof named in Checks).]
 Read surrounding code. Find bugs, broken callers, mismatch with intent, and
 violations of explicit architecture, boundary, or safety rules.
 Skip style unless it hides a bug. Hold to the smallest change. Flag code,
-tests, or guards the intent does not need. Other paths, rare cases, small
-perf, extra compat: nits.
+tests, or guards the intent does not need. Unrequested paths, small perf,
+and extra compat that do not break behavior or rules: nits.
 Flag any fix that makes a check pass without fixing the cause: hardcoded or
 copied outputs, special cases for a test's input, stubs, skips, swallowed
 errors, loosened or deleted assertions/tests. That is a blocker.
-Severity rules:
+Severity rules (the non-blocking classes below take precedence except where
+noted; between `blocker` and `should`, a broken primary requirement, regression,
+reachable crash, data loss, race, money/precision bug, check-gaming fix, or
+enforced rule violation is `blocker`):
 - blocker: wrong intended behavior; broken callers or regressions introduced
-  by the diff; reachable crashes, data loss, races, or money/precision bugs;
-  check-gaming fixes above; or violations of enforced architecture, boundary,
-  or safety rules (e.g. forbidden APIs, `unwrap()`, `std`/I/O in a
-  `no_std`/pure-logic boundary, or disabled/suppressed lints and gates).
-- should: real, reachable bug callers will hit, or a non-trivial
-  architecture/safety violation to fix before merge.
+  by the diff; reachable crashes, data loss, races, or money/precision bugs
+  (even on uncommon supported inputs); check-gaming fixes above; or violations
+  of enforced architecture, boundary, or safety rules (e.g. forbidden APIs,
+  `unwrap()`, `std`/I/O in a `no_std`/pure-logic boundary, or
+  disabled/suppressed lints and gates).
+- should: real, reachable defect on secondary/edge behavior within scope
+  (wrong output, missing guard, or degraded handling without crash/data loss),
+  or a partial/non-critical architecture/safety gap to fix before merge.
 - nit: everything else, including prose style/comment/doc/screenshot-framing
   or non-weakening test-style preferences (even when noted in AGENTS.md,
   unless they let a broken implementation pass) and the three classes below.
@@ -141,11 +146,10 @@ S1 [blocker|should|nit] <file>:<line> <claim>. Fix: <suggestion> (stable ids)
 
 ## 3. Answer findings
 
-Check each finding and severity yourself. If a `blocker` or `should` is
-actually an open brief reading consistent with the request, existing behavior,
-and public standards, an unreachable path, a contrived extreme-input cliff,
-another path, a rare case, or a small cost, disagree with evidence and ask Sol
-to downgrade it to `nit` rather than expanding the diff.
+Check each finding and severity yourself against the Round 1 severity rules.
+If a `blocker` or `should` falls under the Round 1 `nit` categories (including
+its three non-blocking classes with their qualifications intact), disagree with
+evidence and ask Sol to downgrade it to `nit` rather than expanding the diff.
 
 - A finding that a fix only makes a check pass, or violates an enforced
   architecture, boundary, or safety rule, stays a blocker unless you show
