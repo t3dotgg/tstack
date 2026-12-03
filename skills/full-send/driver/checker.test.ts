@@ -1181,7 +1181,7 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
       ).rejects.toThrow(/Expected exactly 1 accepted t3_submit_output submission.*observed 0/u);
       expect(fakeT3.projects.size).toBe(0);
 
-      // S1g: Direct, raw-array, and wrapped { isError: false, content } receipts with a WRONG runId are all rejected (observed 0).
+      // S1g: Direct, raw-array, and wrapped { isError: false, content } receipts with a WRONG or BLANK runId are all rejected (observed 0).
       const wrongReceiptRunCases: ReadonlyArray<{ readonly id: string; readonly toolOutput: unknown }> = [
         { id: "s1-wrong-runid-direct", toolOutput: { runId: "wrong-run-id" } },
         { id: "s1-wrong-runid-array", toolOutput: [{ type: "text", text: JSON.stringify({ runId: "wrong-run-id" }) }] },
@@ -1190,6 +1190,20 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
           toolOutput: {
             isError: false,
             content: [{ type: "text", text: JSON.stringify({ runId: "wrong-run-id" }) }],
+          },
+        },
+        {
+          id: "s1-blank-runid-empty-wrapped",
+          toolOutput: {
+            isError: false,
+            content: [{ type: "text", text: JSON.stringify({ runId: "" }) }],
+          },
+        },
+        {
+          id: "s1-blank-runid-spaces-wrapped",
+          toolOutput: {
+            isError: false,
+            content: [{ type: "text", text: JSON.stringify({ runId: "   " }) }],
           },
         },
       ];

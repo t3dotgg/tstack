@@ -408,7 +408,12 @@ function hasObjectErrorFlag(obj: Record<string, unknown>, targetRunId: string): 
   if (typeof obj.error === "string" && obj.error.trim().length > 0) return true;
   if (typeof obj.error === "object" && obj.error !== null) return true;
   if (typeof obj.status === "string" && /\b(?:rejected|error|failed|invalid)\b/iu.test(obj.status)) return true;
-  if (typeof obj.runId === "string" && obj.runId.trim().length > 0 && obj.runId.trim() !== targetRunId) return true;
+  if (
+    Object.prototype.hasOwnProperty.call(obj, "runId") &&
+    (typeof obj.runId !== "string" || obj.runId.trim() !== targetRunId)
+  ) {
+    return true;
+  }
   if (typeof obj.structuredContent === "object" && obj.structuredContent !== null && !Array.isArray(obj.structuredContent)) {
     if (hasObjectErrorFlag(obj.structuredContent as Record<string, unknown>, targetRunId)) return true;
   }
