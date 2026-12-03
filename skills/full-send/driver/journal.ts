@@ -17,6 +17,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import type { ModelSelection } from "./t3.ts";
 
 export const SKELETON_STAGES = ["intake", "issue", "preflight", "ready"] as const;
 export const JOURNAL_STAGES = [...SKELETON_STAGES, "checker"] as const;
@@ -29,9 +30,11 @@ export type JournalEventType =
   | "transition_progress"
   | "transition_completed"
   | "transition_failed"
+  | "checker_prepared"
   | "checker_started"
   | "checker_completed"
   | "checker_failed"
+  | "checker_cleaned_up"
   | "run_completed"
   | "run_failed";
 
@@ -97,15 +100,18 @@ export interface CheckerRunRecord {
   readonly briefId: string;
   readonly briefSha256: string;
   readonly requestSha256?: string;
+  readonly baseSha?: string;
   readonly commitSha: string;
   readonly clientRequestId: string;
   readonly projectId?: string;
   readonly checkoutDir?: string;
-  readonly threadId: string;
+  readonly threadId?: string;
   readonly threadRunId?: string;
+  readonly modelSelection?: ModelSelection;
   readonly provider?: string;
   readonly model?: string;
-  readonly status: "started" | "completed" | "failed";
+  readonly status: "prepared" | "started" | "completed" | "failed";
+  readonly cleanedUp: boolean;
   readonly startedSeq: number;
   readonly completedSeq?: number;
   readonly output?: unknown;
@@ -182,9 +188,11 @@ const VALID_EVENT_TYPES = new Set<string>([
   "transition_progress",
   "transition_completed",
   "transition_failed",
+  "checker_prepared",
   "checker_started",
   "checker_completed",
   "checker_failed",
+  "checker_cleaned_up",
   "run_completed",
   "run_failed",
 ]);
@@ -436,37 +444,103 @@ export function clientRequestIdForStage(runId: string, stage: JournalStage): str
   return `fullsend:${runId}:${stage}`;
 }
 
+function parseStoredModelSelection(raw: unknown): ModelSelection | undefined {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.provider !== "string" || typeof obj.model !== "string") return undefined;
+  const options: Array<{ readonly id: string; readonly value: string | boolean }> = [];
+  if (Array.isArray(obj.options)) {
+    for (const opt of obj.options) {
+      if (
+        typeof opt === "object" &&
+        opt !== null &&
+        typeof (opt as Record<string, unknown>).id === "string" &&
+        (typeof (opt as Record<string, unknown>).value === "string" ||
+          typeof (opt as Record<string, unknown>).value === "boolean")
+      ) {
+        const o = opt as { id: string; value: string | boolean };
+        options.push({ id: o.id, value: o.value });
+      }
+    }
+  }
+  return {
+    provider: obj.provider,
+    model: obj.model,
+    ...(options.length > 0 ? { options } : {}),
+  };
+}
+
 function mergeCheckerRecord(
   prev: CheckerRunRecord | undefined,
   entry: JournalEntry,
-  status: "started" | "completed" | "failed",
 ): CheckerRunRecord {
   const p = entry.payload;
   const str = (key: string, fallback?: string): string | undefined =>
     typeof p[key] === "string" ? (p[key] as string) : fallback;
   const clientRequestId = str("clientRequestId", entry.transitionId)!;
   const requestSha256 = str("requestSha256", prev?.requestSha256);
+  const baseSha = str("baseSha", prev?.baseSha);
   const projectId = str("projectId", prev?.projectId);
   const checkoutDir = str("checkoutDir", prev?.checkoutDir);
+  const threadId = str("threadId", prev?.threadId);
   const threadRunId = str("threadRunId", prev?.threadRunId);
-  const provider = str("provider", prev?.provider);
-  const model = str("model", prev?.model);
+  const modelSelection = parseStoredModelSelection(p.modelSelection) ?? prev?.modelSelection;
+  const provider = str("provider", modelSelection?.provider ?? prev?.provider);
+  const model = str("model", modelSelection?.model ?? prev?.model);
+
+  if (entry.type === "checker_cleaned_up") {
+    return {
+      role: str("role", prev?.role ?? "")!,
+      briefId: str("briefId", prev?.briefId ?? "")!,
+      briefSha256: str("briefSha256", prev?.briefSha256 ?? "")!,
+      ...(requestSha256 ? { requestSha256 } : {}),
+      ...(baseSha ? { baseSha } : {}),
+      commitSha: str("commitSha", prev?.commitSha ?? "")!,
+      clientRequestId,
+      ...(projectId ? { projectId } : {}),
+      ...(checkoutDir ? { checkoutDir } : {}),
+      ...(threadId ? { threadId } : {}),
+      ...(threadRunId ? { threadRunId } : {}),
+      ...(modelSelection ? { modelSelection } : {}),
+      ...(provider ? { provider } : {}),
+      ...(model ? { model } : {}),
+      status: prev?.status ?? "completed",
+      cleanedUp: true,
+      startedSeq: prev?.startedSeq ?? entry.seq,
+      ...(prev?.completedSeq !== undefined ? { completedSeq: prev.completedSeq } : {}),
+      ...(prev?.output !== undefined ? { output: prev.output } : {}),
+      ...(prev?.error !== undefined ? { error: prev.error } : {}),
+    };
+  }
+
+  const status: CheckerRunRecord["status"] =
+    entry.type === "checker_prepared"
+      ? "prepared"
+      : entry.type === "checker_started"
+        ? "started"
+        : entry.type === "checker_completed"
+          ? "completed"
+          : "failed";
+  const isTerminal = status === "completed" || status === "failed";
   return {
     role: str("role", prev?.role ?? "")!,
     briefId: str("briefId", prev?.briefId ?? "")!,
     briefSha256: str("briefSha256", prev?.briefSha256 ?? "")!,
     ...(requestSha256 ? { requestSha256 } : {}),
+    ...(baseSha ? { baseSha } : {}),
     commitSha: str("commitSha", prev?.commitSha ?? "")!,
     clientRequestId,
     ...(projectId ? { projectId } : {}),
     ...(checkoutDir ? { checkoutDir } : {}),
-    threadId: str("threadId", prev?.threadId ?? "")!,
+    ...(threadId ? { threadId } : {}),
     ...(threadRunId ? { threadRunId } : {}),
+    ...(modelSelection ? { modelSelection } : {}),
     ...(provider ? { provider } : {}),
     ...(model ? { model } : {}),
     status,
-    startedSeq: status === "started" ? entry.seq : (prev?.startedSeq ?? entry.seq),
-    ...(status !== "started" ? { completedSeq: entry.seq } : {}),
+    cleanedUp: prev?.cleanedUp ?? false,
+    startedSeq: prev?.startedSeq ?? entry.seq,
+    ...(isTerminal ? { completedSeq: entry.seq } : {}),
     ...(status === "completed" ? { output: p.output } : {}),
     ...(status === "failed" ? { error: str("error", "checker failed") } : {}),
   };
@@ -639,13 +713,13 @@ export function replayJournal(journalPath: string): ReplayResult {
         }
         break;
       }
+      case "checker_prepared":
       case "checker_started":
       case "checker_completed":
-      case "checker_failed": {
+      case "checker_failed":
+      case "checker_cleaned_up": {
         const clientRequestId = typeof p.clientRequestId === "string" ? p.clientRequestId : entry.transitionId;
-        const checkerStatus =
-          entry.type === "checker_started" ? "started" : entry.type === "checker_completed" ? "completed" : "failed";
-        checkers[clientRequestId] = mergeCheckerRecord(checkers[clientRequestId], entry, checkerStatus);
+        checkers[clientRequestId] = mergeCheckerRecord(checkers[clientRequestId], entry);
         break;
       }
       case "run_completed": {

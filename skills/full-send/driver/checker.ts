@@ -4,10 +4,10 @@ import { verifyBriefIntegrity } from "./brief.ts";
 import {
   appendJournalEntry,
   assertStateDirOutsideRepo,
+  type CheckerRunRecord,
   parseJournalFile,
   repairJournalTail,
   replayJournal,
-  type CheckerRunRecord,
 } from "./journal.ts";
 import type { LockFile } from "./lock.ts";
 import {
@@ -24,6 +24,7 @@ import {
   deleteProject,
   launchGuardedThread,
   type McpToolCaller,
+  type ModelSelection,
   type OrchestratorCapabilities,
   validateModelSelection,
 } from "./t3.ts";
@@ -74,6 +75,14 @@ export interface RunCheckerResult<R extends CheckerRole = CheckerRole> {
   readonly model: string;
   readonly reattached: boolean;
   readonly output: CheckerOutputByRole[R];
+}
+
+const SUBMIT_OUTPUT_TOOL_RE = /(?:^|[.:/_-])t3_submit_output$/u;
+const SUBMIT_OUTPUT_TITLE_RE = /(?:^|[\s.:/_-])t3_submit_output(?:$|[\s(])/u;
+const SUBMIT_OUTPUT_ITEM_TYPES = new Set(["dynamic_tool", "mcp_tool_call", "tool_call", "output_submitted"]);
+
+function isKeyWriterRole(role: CheckerRole): boolean {
+  return role === "key_writer_a" || role === "key_writer_b";
 }
 
 function runGit(args: ReadonlyArray<string>, cwd?: string): string {
@@ -137,10 +146,17 @@ export function createIsolatedCheckout(
   }
 }
 
+type CheckerJournalEvent =
+  | "checker_prepared"
+  | "checker_started"
+  | "checker_completed"
+  | "checker_failed"
+  | "checker_cleaned_up";
+
 function appendNextCheckerJournal(
   journalPath: string,
   runId: string,
-  type: "checker_started" | "checker_completed" | "checker_failed",
+  type: CheckerJournalEvent,
   transitionId: string,
   payload: Readonly<Record<string, unknown>>,
 ): void {
@@ -169,16 +185,199 @@ function lookupExistingChecker(journalPath: string, clientRequestId: string): Ch
   return replayJournal(journalPath).state.checkers[clientRequestId];
 }
 
+function normalizeModelOptions(
+  options: ModelSelection["options"],
+): ReadonlyArray<readonly [string, string | boolean]> {
+  if (!options || options.length === 0) return [];
+  return [...options]
+    .map((o) => [o.id, o.value] as const)
+    .sort((a, b) => a[0].localeCompare(b[0]) || String(a[1]).localeCompare(String(b[1])));
+}
+
+function modelSelectionsEqual(a: ModelSelection, b: ModelSelection): boolean {
+  if (a.provider !== b.provider || a.model !== b.model) return false;
+  const optsA = normalizeModelOptions(a.options);
+  const optsB = normalizeModelOptions(b.options);
+  if (optsA.length !== optsB.length) return false;
+  for (let i = 0; i < optsA.length; i++) {
+    if (optsA[i]![0] !== optsB[i]![0] || optsA[i]![1] !== optsB[i]![1]) return false;
+  }
+  return true;
+}
+
 function assertCheckerRecordMatches(
   existing: CheckerRunRecord,
   role: CheckerRole,
   briefSha256: string,
+  baseSha: string,
+  commitSha: string,
+  modelSelection: ModelSelection,
+): void {
+  if (
+    existing.role !== role ||
+    existing.briefSha256 !== briefSha256 ||
+    existing.baseSha !== baseSha ||
+    existing.commitSha !== commitSha
+  ) {
+    throw new Error(
+      `Journaled checker '${existing.clientRequestId}' disagrees with requested run (role=${existing.role}/${role}, briefSha256=${existing.briefSha256}/${briefSha256}, baseSha=${existing.baseSha ?? "none"}/${baseSha}, commitSha=${existing.commitSha}/${commitSha}).`,
+    );
+  }
+  if (!existing.modelSelection || !modelSelectionsEqual(existing.modelSelection, modelSelection)) {
+    throw new Error(
+      `Journaled checker '${existing.clientRequestId}' modelSelection (${JSON.stringify(existing.modelSelection ?? null)}) disagrees with locked role '${role}' (${JSON.stringify(modelSelection)}).`,
+    );
+  }
+}
+
+function assertOutputMatchesBoundShas(
+  role: CheckerRole,
+  validated: CheckerOutputByRole[CheckerRole],
+  baseSha: string,
   commitSha: string,
 ): void {
-  if (existing.role !== role || existing.briefSha256 !== briefSha256 || existing.commitSha !== commitSha) {
+  if (role !== "reviewer") return;
+  const rev = validated as ReviewerOutput;
+  if (rev.reviewed_head !== commitSha) {
     throw new Error(
-      `Journaled checker '${existing.clientRequestId}' disagrees with requested run (role=${existing.role}/${role}, briefSha256=${existing.briefSha256}/${briefSha256}, commitSha=${existing.commitSha}/${commitSha}).`,
+      `Reviewer reported reviewed_head='${rev.reviewed_head}', expected brief-bound commitSha='${commitSha}'.`,
     );
+  }
+  if (rev.reviewed_base !== baseSha) {
+    throw new Error(
+      `Reviewer reported reviewed_base='${rev.reviewed_base}', expected brief-bound baseSha='${baseSha}'.`,
+    );
+  }
+}
+
+interface ActivityItem {
+  readonly itemId?: string;
+  readonly runId?: string | null;
+  readonly type?: string;
+  readonly status?: string;
+  readonly title?: string | null;
+  readonly text?: string | null;
+  readonly toolName?: string;
+  readonly isError?: boolean;
+}
+
+function isSubmitOutputToolItem(item: ActivityItem): boolean {
+  if (typeof item.type !== "string" || !SUBMIT_OUTPUT_ITEM_TYPES.has(item.type)) return false;
+  if (item.type === "output_submitted") return true;
+  if (typeof item.toolName === "string" && SUBMIT_OUTPUT_TOOL_RE.test(item.toolName.trim())) return true;
+  if (typeof item.title === "string" && SUBMIT_OUTPUT_TITLE_RE.test(item.title.trim())) return true;
+  if (typeof item.text === "string" && item.text.trim().startsWith("{")) {
+    try {
+      const parsed = JSON.parse(item.text) as { toolName?: unknown; name?: unknown };
+      if (typeof parsed.toolName === "string" && SUBMIT_OUTPUT_TOOL_RE.test(parsed.toolName.trim())) return true;
+      if (typeof parsed.name === "string" && SUBMIT_OUTPUT_TOOL_RE.test(parsed.name.trim())) return true;
+    } catch {
+      // Truncated JSON prefix may still carry toolName.
+      const m = item.text.match(/"(?:toolName|name)"\s*:\s*"([^"]+)"/u);
+      if (m?.[1] && SUBMIT_OUTPUT_TOOL_RE.test(m[1].trim())) return true;
+    }
+  }
+  return false;
+}
+
+async function verifySingleAcceptedSubmission(
+  client: McpToolCaller,
+  role: CheckerRole,
+  threadId: string,
+  runId: string | undefined,
+): Promise<void> {
+  let afterPosition = -1;
+  const seenPositions = new Set<number>();
+  let targetRunId = runId;
+  let acceptedCount = 0;
+
+  while (true) {
+    const res = await client.callTool("t3_thread_read", {
+      threadId,
+      view: "activity",
+      afterPosition,
+      limit: 100,
+    });
+    const threadObj = (res as { thread?: { latestRunId?: unknown } }).thread;
+    if (!targetRunId && typeof threadObj?.latestRunId === "string" && threadObj.latestRunId.trim()) {
+      targetRunId = threadObj.latestRunId.trim();
+    }
+    const items = Array.isArray((res as { items?: unknown }).items)
+      ? ((res as { items: ReadonlyArray<ActivityItem> }).items)
+      : [];
+
+    for (const item of items) {
+      if (targetRunId && typeof item.runId === "string" && item.runId !== targetRunId) continue;
+      if (!isSubmitOutputToolItem(item)) continue;
+      if (item.status === "completed" && item.isError !== true) {
+        acceptedCount += 1;
+      }
+    }
+
+    const hasMore = (res as { hasMore?: unknown }).hasMore === true;
+    const nextPosition = (res as { nextPosition?: unknown }).nextPosition;
+    if (
+      !hasMore ||
+      typeof nextPosition !== "number" ||
+      !Number.isInteger(nextPosition) ||
+      nextPosition <= afterPosition ||
+      seenPositions.has(nextPosition)
+    ) {
+      break;
+    }
+    seenPositions.add(nextPosition);
+    afterPosition = nextPosition;
+  }
+
+  if (acceptedCount !== 1) {
+    throw new Error(
+      `Expected exactly 1 accepted t3_submit_output submission for checker '${role}' (threadId=${threadId}, runId=${targetRunId ?? "unknown"}), observed ${acceptedCount}.`,
+    );
+  }
+}
+
+async function cleanupCheckerResources(
+  client: McpToolCaller,
+  journalPath: string,
+  runId: string,
+  clientRequestId: string,
+  ctx: {
+    readonly role: CheckerRole;
+    readonly briefId: string;
+    readonly briefSha256: string;
+    readonly requestSha256: string;
+    readonly baseSha: string;
+    readonly commitSha: string;
+    readonly projectId?: string;
+    readonly checkoutDir?: string;
+    readonly modelSelection: ModelSelection;
+    readonly shouldJournal: boolean;
+  },
+): Promise<void> {
+  try {
+    if (ctx.projectId) {
+      await deleteProject(client, ctx.projectId, true);
+    }
+  } finally {
+    if (ctx.checkoutDir && existsSync(ctx.checkoutDir)) {
+      rmSync(ctx.checkoutDir, { recursive: true, force: true });
+    }
+  }
+  if (ctx.shouldJournal) {
+    appendNextCheckerJournal(journalPath, runId, "checker_cleaned_up", clientRequestId, {
+      role: ctx.role,
+      briefId: ctx.briefId,
+      briefSha256: ctx.briefSha256,
+      requestSha256: ctx.requestSha256,
+      baseSha: ctx.baseSha,
+      commitSha: ctx.commitSha,
+      clientRequestId,
+      ...(ctx.projectId ? { projectId: ctx.projectId } : {}),
+      ...(ctx.checkoutDir ? { checkoutDir: ctx.checkoutDir } : {}),
+      modelSelection: ctx.modelSelection,
+      provider: ctx.modelSelection.provider,
+      model: ctx.modelSelection.model,
+    });
   }
 }
 
@@ -200,7 +399,12 @@ export async function runChecker<R extends CheckerRole>(
   if (!roleConfig) {
     throw new Error(`Lock file is missing configuration for checker role '${role}'.`);
   }
-  const modelCheck = validateModelSelection(roleConfig, capabilities);
+  const pinnedModelSelection: ModelSelection = {
+    provider: roleConfig.provider,
+    model: roleConfig.model,
+    ...(roleConfig.options && roleConfig.options.length > 0 ? { options: roleConfig.options } : {}),
+  };
+  const modelCheck = validateModelSelection(pinnedModelSelection, capabilities);
   if (!modelCheck.ok) {
     throw new Error(`Lock check rejected checker '${role}': ${modelCheck.reason}`);
   }
@@ -210,7 +414,7 @@ export async function runChecker<R extends CheckerRole>(
   const workRoot = params.workRoot ?? join(params.runDir, "checkouts");
   const clientRequestId = params.clientRequestId?.trim() || `fullsend:${params.runId}:checker:${role}:${brief.briefId}`;
 
-  // Verify brief integrity BEFORE creating any clone, project, or thread.
+  // Verify brief integrity and extract bound commit SHAs BEFORE creating any clone, project, or thread.
   const verified = verifyBriefIntegrity({
     briefPath: brief.briefPath,
     expectedBriefSha256: brief.briefSha256,
@@ -219,16 +423,65 @@ export async function runChecker<R extends CheckerRole>(
     role,
   });
 
+  const effectiveBaseSha = verified.baseSha;
+  if (params.baseSha !== undefined && params.baseSha !== effectiveBaseSha) {
+    throw new Error(
+      `Caller baseSha '${params.baseSha}' disagrees with verified brief baseSha '${effectiveBaseSha}'.`,
+    );
+  }
+  const expectedCommitSha = isKeyWriterRole(role) ? verified.baseSha : verified.headSha!;
+  if (commitSha !== expectedCommitSha) {
+    throw new Error(
+      `Caller commitSha '${commitSha}' disagrees with verified brief commit '${expectedCommitSha}' for role '${role}'.`,
+    );
+  }
+
   const existing = lookupExistingChecker(journalPath, clientRequestId);
   if (existing) {
-    assertCheckerRecordMatches(existing, role, brief.briefSha256, commitSha);
+    assertCheckerRecordMatches(
+      existing,
+      role,
+      brief.briefSha256,
+      effectiveBaseSha,
+      commitSha,
+      pinnedModelSelection,
+    );
     if (existing.status === "failed") {
+      if (!existing.cleanedUp && (existing.projectId || existing.checkoutDir)) {
+        await cleanupCheckerResources(client, journalPath, params.runId, clientRequestId, {
+          role,
+          briefId: brief.briefId,
+          briefSha256: brief.briefSha256,
+          requestSha256: brief.requestSha256,
+          baseSha: effectiveBaseSha,
+          commitSha,
+          projectId: existing.projectId,
+          checkoutDir: existing.checkoutDir,
+          modelSelection: pinnedModelSelection,
+          shouldJournal: true,
+        });
+      }
       throw new Error(
         `Checker '${clientRequestId}' already failed (${existing.error ?? "unknown error"}); start a new attempt with a fresh clientRequestId.`,
       );
     }
     if (existing.status === "completed") {
       const validated = validateCheckerOutput(role, existing.output);
+      assertOutputMatchesBoundShas(role, validated, effectiveBaseSha, commitSha);
+      if (!existing.cleanedUp && (existing.projectId || existing.checkoutDir)) {
+        await cleanupCheckerResources(client, journalPath, params.runId, clientRequestId, {
+          role,
+          briefId: brief.briefId,
+          briefSha256: brief.briefSha256,
+          requestSha256: brief.requestSha256,
+          baseSha: effectiveBaseSha,
+          commitSha,
+          projectId: existing.projectId,
+          checkoutDir: existing.checkoutDir,
+          modelSelection: pinnedModelSelection,
+          shouldJournal: true,
+        });
+      }
       return {
         role,
         briefId: brief.briefId,
@@ -237,10 +490,10 @@ export async function runChecker<R extends CheckerRole>(
         commitSha,
         clientRequestId,
         projectId: existing.projectId,
-        threadId: existing.threadId,
+        threadId: existing.threadId ?? "",
         threadRunId: existing.threadRunId,
-        provider: existing.provider ?? roleConfig.provider,
-        model: existing.model ?? roleConfig.model,
+        provider: existing.modelSelection!.provider,
+        model: existing.modelSelection!.model,
         reattached: true,
         output: validated,
       };
@@ -251,13 +504,15 @@ export async function runChecker<R extends CheckerRole>(
   let projectId: string | undefined = existing?.projectId;
   let threadId: string | undefined = existing?.threadId || undefined;
   let threadRunId: string | undefined = existing?.threadRunId;
-  const reattached = Boolean(threadId);
-  let startedJournaled = reattached;
+  let reattached = Boolean(threadId);
+  let preparedJournaled = Boolean(existing);
+  let startedJournaled = existing?.status === "started";
+  let cleanedUp = existing?.cleanedUp ?? false;
   let retainForResume = false;
   let primaryError: unknown;
 
   try {
-    if (!threadId) {
+    if (!projectId) {
       const checkout = createIsolatedCheckout(params.repoRoot, commitSha, workRoot);
       checkoutDir = checkout.checkoutDir;
 
@@ -267,41 +522,68 @@ export async function runChecker<R extends CheckerRole>(
       });
       projectId = created.id;
 
-      const launched = await launchGuardedThread(client, capabilities, {
-        projectId,
-        title: `fullsend-${role}-${brief.briefId}`,
-        modelSelection: {
-          provider: roleConfig.provider,
-          model: roleConfig.model,
-          ...(roleConfig.options ? { options: roleConfig.options } : {}),
-        },
-        runtimeMode: params.runtimeMode ?? "auto",
-        workspaceStrategy: { type: "root" },
+      // Persist project + checkout BEFORE launch so ambiguous launch retries reuse the original project.
+      appendNextCheckerJournal(journalPath, params.runId, "checker_prepared", clientRequestId, {
+        role,
+        briefId: brief.briefId,
+        briefSha256: brief.briefSha256,
+        requestSha256: brief.requestSha256,
+        baseSha: effectiveBaseSha,
+        commitSha,
         clientRequestId,
-        outputSchema: getCheckerOutputSchema(role),
-        message: verified.briefText,
+        projectId,
+        checkoutDir,
+        modelSelection: pinnedModelSelection,
+        provider: pinnedModelSelection.provider,
+        model: pinnedModelSelection.model,
       });
+      preparedJournaled = true;
+    }
+
+    if (!threadId) {
+      let launched: Record<string, unknown>;
+      try {
+        launched = await launchGuardedThread(client, capabilities, {
+          projectId,
+          title: `fullsend-${role}-${brief.briefId}`,
+          modelSelection: pinnedModelSelection,
+          runtimeMode: params.runtimeMode ?? "auto",
+          workspaceStrategy: { type: "root" },
+          clientRequestId,
+          outputSchema: getCheckerOutputSchema(role),
+          message: verified.briefText,
+        });
+      } catch (launchErr) {
+        // Launch outcome is unknown (server may have accepted before transport/reply failed); retain project + checkout for safe retry.
+        retainForResume = true;
+        throw launchErr;
+      }
+      if (launched.deduplicated === true) reattached = true;
       threadId = typeof launched.threadId === "string" && launched.threadId.trim() ? launched.threadId.trim() : "";
       if (!threadId) {
         throw new Error(`t3_thread_launch for checker '${role}' returned no threadId.`);
       }
       threadRunId = typeof launched.runId === "string" && launched.runId.trim() ? launched.runId.trim() : undefined;
 
+      retainForResume = true;
       appendNextCheckerJournal(journalPath, params.runId, "checker_started", clientRequestId, {
         role,
         briefId: brief.briefId,
         briefSha256: brief.briefSha256,
         requestSha256: brief.requestSha256,
+        baseSha: effectiveBaseSha,
         commitSha,
         clientRequestId,
         projectId,
         checkoutDir,
         threadId,
         ...(threadRunId ? { threadRunId } : {}),
-        provider: roleConfig.provider,
-        model: roleConfig.model,
+        modelSelection: pinnedModelSelection,
+        provider: pinnedModelSelection.provider,
+        model: pinnedModelSelection.model,
       });
       startedJournaled = true;
+      retainForResume = false;
     }
 
     const totalTimeoutMs = params.timeoutMs ?? roleConfig.timeoutMs;
@@ -336,20 +618,12 @@ export async function runChecker<R extends CheckerRole>(
       throw new Error(`Checker '${role}' thread '${threadId}' completed with no structured output.`);
     }
 
+    const effectiveRunId =
+      typeof waited.runId === "string" && waited.runId.trim() ? waited.runId.trim() : threadRunId;
+    await verifySingleAcceptedSubmission(client, role, threadId, effectiveRunId);
+
     const validated = validateCheckerOutput(role, waited.output);
-    if (role === "reviewer") {
-      const rev = validated as ReviewerOutput;
-      if (rev.reviewed_head !== commitSha) {
-        throw new Error(
-          `Reviewer reported reviewed_head='${rev.reviewed_head}', expected locked commitSha='${commitSha}'.`,
-        );
-      }
-      if (params.baseSha && rev.reviewed_base !== params.baseSha) {
-        throw new Error(
-          `Reviewer reported reviewed_base='${rev.reviewed_base}', expected baseSha='${params.baseSha}'.`,
-        );
-      }
-    }
+    assertOutputMatchesBoundShas(role, validated, effectiveBaseSha, commitSha);
 
     // Post-run belt-and-suspenders check that brief and request remained untouched on disk.
     verifyBriefIntegrity({
@@ -365,13 +639,16 @@ export async function runChecker<R extends CheckerRole>(
       briefId: brief.briefId,
       briefSha256: brief.briefSha256,
       requestSha256: brief.requestSha256,
+      baseSha: effectiveBaseSha,
       commitSha,
       clientRequestId,
       ...(projectId ? { projectId } : {}),
+      ...(checkoutDir ? { checkoutDir } : {}),
       threadId,
-      ...(threadRunId ? { threadRunId } : {}),
-      provider: roleConfig.provider,
-      model: roleConfig.model,
+      ...(effectiveRunId ? { threadRunId: effectiveRunId } : {}),
+      modelSelection: pinnedModelSelection,
+      provider: pinnedModelSelection.provider,
+      model: pinnedModelSelection.model,
       output: validated,
     });
 
@@ -384,9 +661,9 @@ export async function runChecker<R extends CheckerRole>(
       clientRequestId,
       projectId,
       threadId,
-      threadRunId,
-      provider: roleConfig.provider,
-      model: roleConfig.model,
+      threadRunId: effectiveRunId,
+      provider: pinnedModelSelection.provider,
+      model: pinnedModelSelection.model,
       reattached,
       output: validated,
     };
@@ -400,13 +677,16 @@ export async function runChecker<R extends CheckerRole>(
           briefId: brief.briefId,
           briefSha256: brief.briefSha256,
           requestSha256: brief.requestSha256,
+          baseSha: effectiveBaseSha,
           commitSha,
           clientRequestId,
           ...(projectId ? { projectId } : {}),
+          ...(checkoutDir ? { checkoutDir } : {}),
           ...(threadId ? { threadId } : {}),
           ...(threadRunId ? { threadRunId } : {}),
-          provider: roleConfig.provider,
-          model: roleConfig.model,
+          modelSelection: pinnedModelSelection,
+          provider: pinnedModelSelection.provider,
+          model: pinnedModelSelection.model,
           error: errorMsg,
         });
       } catch {
@@ -415,18 +695,24 @@ export async function runChecker<R extends CheckerRole>(
     }
     throw err;
   } finally {
-    if (!retainForResume) {
+    if (!retainForResume && !cleanedUp && (projectId || checkoutDir)) {
       let cleanupError: unknown;
       try {
-        if (projectId) {
-          await deleteProject(client, projectId, true);
-        }
+        await cleanupCheckerResources(client, journalPath, params.runId, clientRequestId, {
+          role,
+          briefId: brief.briefId,
+          briefSha256: brief.briefSha256,
+          requestSha256: brief.requestSha256,
+          baseSha: effectiveBaseSha,
+          commitSha,
+          projectId,
+          checkoutDir,
+          modelSelection: pinnedModelSelection,
+          shouldJournal: preparedJournaled || startedJournaled,
+        });
+        cleanedUp = true;
       } catch (err) {
         cleanupError = err;
-      } finally {
-        if (checkoutDir && existsSync(checkoutDir)) {
-          rmSync(checkoutDir, { recursive: true, force: true });
-        }
       }
       if (cleanupError && primaryError === undefined) {
         throw cleanupError;

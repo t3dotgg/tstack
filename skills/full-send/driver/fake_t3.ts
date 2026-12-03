@@ -1,11 +1,32 @@
 import { decodeTokenClaims, type OrchestratorCapabilities, type TokenClaims } from "./t3.ts";
 
+export interface FakeActivityItem {
+  readonly position: number;
+  readonly itemId: string;
+  readonly runId: string;
+  readonly type: string;
+  readonly status: string;
+  readonly title: string | null;
+  readonly text: string;
+}
+
 export type FakeFault =
   | { readonly kind: "http_error"; readonly status: number; readonly message?: string; remaining?: number }
   | { readonly kind: "rpc_error"; readonly code?: number; readonly message: string; remaining?: number }
   | { readonly kind: "tool_error"; readonly message: string; remaining?: number }
   | { readonly kind: "wait_timeout"; remaining?: number }
   | { readonly kind: "invalid_output"; readonly output: unknown; readonly status?: string; remaining?: number }
+  | { readonly kind: "drop_after_launch"; readonly status?: number; readonly message?: string; remaining?: number }
+  | {
+      readonly kind: "activity_submissions";
+      readonly submissions: ReadonlyArray<{
+        readonly status: "completed" | "failed";
+        readonly output: unknown;
+        readonly runId?: string;
+      }>;
+      readonly extraPaddingItems?: number;
+      remaining?: number;
+    }
   | { readonly kind: "delay"; readonly ms: number; remaining?: number }
   | {
       readonly kind: "on_call";
@@ -28,6 +49,7 @@ export interface FakeThreadRecord {
   readonly outputSchema?: Record<string, unknown>;
   readonly clientRequestId?: string;
   readonly messages: string[];
+  readonly activityItems: FakeActivityItem[];
   pendingRequestCount: number;
   status: string;
   output: unknown;
@@ -51,6 +73,7 @@ export interface FakeT3Options {
   readonly waitDelayMs?: number;
   readonly initialProjects?: ReadonlyArray<FakeProjectRecord>;
   readonly projectListPageSize?: number;
+  readonly activityPageSize?: number;
 }
 
 export const DEFAULT_FAKE_CAPABILITIES: OrchestratorCapabilities = {
@@ -138,6 +161,7 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
   const requireRegisteredProject = opts.requireRegisteredProject ?? false;
   const waitDelayMs = opts.waitDelayMs ?? 0;
   const projectListPageSize = opts.projectListPageSize ?? 50;
+  const activityPageSize = opts.activityPageSize ?? 100;
 
   const activeSessions = new Set<string>();
   const calls: FakeToolCallRecord[] = [];
@@ -276,6 +300,11 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
           if (clientRequestId) {
             const existing = threadsByClientRequestId.get(clientRequestId);
             if (existing) {
+              if (existing.projectId !== projectId) {
+                return toolErr(
+                  `clientRequestId '${clientRequestId}' is already bound to project '${existing.projectId ?? ""}', cannot replay with project '${projectId}'.`,
+                );
+              }
               return ok({
                 threadId: existing.threadId,
                 runId: existing.runId,
@@ -288,7 +317,68 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
           const threadId = `fake-thread-${++threadSeq}`;
           const runId = `fake-run-${++runSeq}`;
           const title = typeof args.title === "string" ? args.title : threadId;
-          const computedOutput = outputHandler ? structuredClone(outputHandler(args)) : structuredClone(defaultOutput);
+          let computedOutput = outputHandler ? structuredClone(outputHandler(args)) : structuredClone(defaultOutput);
+          const activityItems: FakeActivityItem[] = [
+            {
+              position: 0,
+              itemId: `${threadId}:msg:0`,
+              runId,
+              type: "user_message",
+              status: "completed",
+              title: null,
+              text: typeof args.message === "string" ? args.message : "",
+            },
+          ];
+          if (fault?.kind === "activity_submissions") {
+            const padding = fault.extraPaddingItems ?? 0;
+            for (let i = 0; i < fault.submissions.length; i++) {
+              const sub = fault.submissions[i]!;
+              if (i === 1 && padding > 0) {
+                for (let p = 0; p < padding; p++) {
+                  const pos = activityItems.length;
+                  activityItems.push({
+                    position: pos,
+                    itemId: `${threadId}:pad:${pos}`,
+                    runId,
+                    type: "assistant_message",
+                    status: "completed",
+                    title: null,
+                    text: `padding ${p}`,
+                  });
+                }
+              }
+              const pos = activityItems.length;
+              activityItems.push({
+                position: pos,
+                itemId: `${threadId}:submit:${pos}`,
+                runId: sub.runId ?? runId,
+                type: "dynamic_tool",
+                status: sub.status,
+                title: null,
+                text: JSON.stringify({
+                  toolName: "t3-code.t3_submit_output",
+                  input: { json: JSON.stringify(sub.output) },
+                }),
+              });
+              if (sub.status === "completed") {
+                computedOutput = structuredClone(sub.output);
+              }
+            }
+          } else {
+            activityItems.push({
+              position: 1,
+              itemId: `${threadId}:submit:1`,
+              runId,
+              type: "dynamic_tool",
+              status: "completed",
+              title: null,
+              text: JSON.stringify({
+                toolName: "t3-code.t3_submit_output",
+                input: { json: JSON.stringify(computedOutput) },
+              }),
+            });
+          }
+
           const rec: FakeThreadRecord = {
             threadId,
             runId,
@@ -304,6 +394,7 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
                 : undefined,
             clientRequestId,
             messages: typeof args.message === "string" ? [args.message] : [],
+            activityItems,
             pendingRequestCount: 0,
             status: "completed",
             output: computedOutput,
@@ -311,6 +402,11 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
           threads.set(threadId, rec);
           launchedThreads.push(rec);
           if (clientRequestId) threadsByClientRequestId.set(clientRequestId, rec);
+          if (fault?.kind === "drop_after_launch") {
+            return new Response(fault.message ?? "dropped reply after launch accepted", {
+              status: fault.status ?? 502,
+            });
+          }
           return ok({
             threadId,
             runId,
@@ -391,11 +487,36 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
           const threadId = String(args.threadId ?? "");
           const thread = threads.get(threadId);
           if (!thread) return toolErr(`Unknown thread '${threadId}'.`);
-          return ok({
+          const view = typeof args.view === "string" ? args.view : "messages";
+          const threadMeta = {
             threadId: thread.threadId,
             title: thread.title,
             status: thread.status,
             pendingRequestCount: thread.pendingRequestCount,
+            latestRunId: thread.runId,
+          };
+          if (view === "activity") {
+            const afterPosition =
+              typeof args.afterPosition === "number" && Number.isInteger(args.afterPosition) ? args.afterPosition : -1;
+            const limit =
+              typeof args.limit === "number" && Number.isInteger(args.limit) && args.limit > 0
+                ? Math.min(args.limit, activityPageSize)
+                : activityPageSize;
+            const matching = thread.activityItems.filter((item) => item.position > afterPosition);
+            const page = matching.slice(0, limit);
+            const hasMore = matching.length > page.length;
+            const nextPosition = page.length > 0 ? page.at(-1)!.position : afterPosition;
+            return ok({
+              ...threadMeta,
+              thread: threadMeta,
+              items: page,
+              nextPosition,
+              hasMore,
+            });
+          }
+          return ok({
+            ...threadMeta,
+            thread: threadMeta,
             items: thread.messages.map((text, idx) => ({
               itemId: `msg-${idx + 1}`,
               type: "message",

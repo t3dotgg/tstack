@@ -32,6 +32,8 @@ export interface AssembledBrief {
   readonly requestSha256: string;
   readonly requestByteLength: number;
   readonly role: CheckerRole;
+  readonly baseSha: string;
+  readonly headSha?: string;
   readonly content: string;
 }
 
@@ -47,6 +49,8 @@ export interface VerifiedBrief {
   readonly briefSha256: string;
   readonly requestSha256: string;
   readonly requestByteLength: number;
+  readonly baseSha: string;
+  readonly headSha?: string;
   readonly briefBytes: Buffer;
   readonly briefText: string;
 }
@@ -180,8 +184,37 @@ export function assembleBrief(params: AssembleBriefParams): AssembledBrief {
     requestSha256: actualRequestSha,
     requestByteLength: requestBytes.byteLength,
     role: params.role,
+    baseSha: params.baseSha,
+    ...(params.headSha ? { headSha: params.headSha } : {}),
     content: briefBytes.toString("utf8"),
   };
+}
+
+function extractBriefCommitShas(
+  suffixText: string,
+  role: CheckerRole,
+  briefPath: string,
+): { readonly baseSha: string; readonly headSha?: string } {
+  const claimsMarker = `\n## ${CLAIMS_HEADING}`;
+  const claimsIdx = suffixText.indexOf(claimsMarker);
+  const contextText = claimsIdx === -1 ? suffixText : suffixText.slice(0, claimsIdx);
+  const basePattern = isKeyWriter(role)
+    ? /^Base commit: `([0-9a-f]{40})`$/mu
+    : /^- Base commit: `([0-9a-f]{40})`$/mu;
+  const baseMatch = contextText.match(basePattern);
+  if (!baseMatch?.[1] || !FULL_SHA_RE.test(baseMatch[1])) {
+    throw new Error(`Brief '${briefPath}' is missing a valid bound Base commit SHA.`);
+  }
+  const baseSha = baseMatch[1];
+
+  if (isKeyWriter(role)) {
+    return { baseSha };
+  }
+  const headMatch = contextText.match(/^- Head commit: `([0-9a-f]{40})`$/mu);
+  if (!headMatch?.[1] || !FULL_SHA_RE.test(headMatch[1])) {
+    throw new Error(`Brief '${briefPath}' (${role}) is missing a valid bound Head commit SHA.`);
+  }
+  return { baseSha, headSha: headMatch[1] };
 }
 
 export function verifyBriefIntegrity(params: VerifyBriefIntegrityParams): VerifiedBrief {
@@ -225,17 +258,21 @@ export function verifyBriefIntegrity(params: VerifyBriefIntegrityParams): Verifi
     throw new Error(`Brief '${params.briefPath}' is missing the required separator immediately after the verbatim request.`);
   }
 
+  const suffixText = briefBytes.subarray(requestBytes.byteLength).toString("utf8");
   if (isKeyWriter(params.role)) {
-    const suffixText = briefBytes.subarray(requestBytes.byteLength).toString("utf8");
     if (suffixText.toLowerCase().includes(CLAIMS_HEADING.toLowerCase())) {
       throw new Error(`Answer-key writer brief '${params.briefPath}' contains forbidden builder claims heading.`);
     }
   }
 
+  const boundShas = extractBriefCommitShas(suffixText, params.role, params.briefPath);
+
   return {
     briefSha256: actualBriefSha,
     requestSha256: actualRequestSha,
     requestByteLength: requestBytes.byteLength,
+    baseSha: boundShas.baseSha,
+    ...(boundShas.headSha ? { headSha: boundShas.headSha } : {}),
     briefBytes,
     briefText: briefBytes.toString("utf8"),
   };

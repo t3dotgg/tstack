@@ -919,4 +919,484 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
       rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  test("S1/S2: requires strictly one accepted submission across paginated activity and binds reviewer SHAs to verified brief on fresh and cached runs", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "tstack-pr2-s1-s2-"));
+    const fakeT3 = startFakeT3Server({ requireRegisteredProject: true, activityPageSize: 2 });
+    const client = new McpClient({ mcpUrl: fakeT3.mcpUrl, token: fakeT3.token });
+    try {
+      const repoDir = join(tmp, "repo");
+      const { baseSha, headSha } = createFixtureRepo(repoDir);
+      const run = setupRunFixture(tmp, V1_T2_REQUEST, "fs-s1-s2");
+      const { lock } = loadLockFile();
+      const wrongBaseSha = "9".repeat(40);
+
+      const blockerOut: ReviewerOutput = {
+        verdict: "CHANGES",
+        reviewed_base: baseSha,
+        reviewed_head: headSha,
+        findings: [
+          {
+            id: "S1",
+            severity: "blocker",
+            file: "src/import.ts",
+            line: 3,
+            summary: "Splits multiline CSV before quote parsing",
+            claim_challenged: "D1",
+          },
+        ],
+      };
+      const approveOut: ReviewerOutput = {
+        verdict: "APPROVE",
+        reviewed_base: baseSha,
+        reviewed_head: headSha,
+        findings: [],
+      };
+
+      // S1a: Two conflicting accepted submissions in one run (2nd pushed onto a later activity page) must be rejected.
+      const multiBrief = assembleBrief({
+        runDir: run.runDir,
+        expectedRequestSha256: run.requestSha256,
+        role: "reviewer",
+        briefId: "s1-multi",
+        baseSha,
+        headSha,
+      });
+      fakeT3.injectFault("t3_thread_launch", {
+        kind: "activity_submissions",
+        extraPaddingItems: 3,
+        submissions: [
+          { status: "completed", output: blockerOut },
+          { status: "completed", output: approveOut },
+        ],
+      });
+      await expect(
+        runChecker({
+          runId: "fs-s1-s2",
+          runDir: run.runDir,
+          repoRoot: repoDir,
+          role: "reviewer",
+          commitSha: headSha,
+          brief: multiBrief,
+          lock,
+          capabilities: DEFAULT_FAKE_CAPABILITIES,
+          client,
+        }),
+      ).rejects.toThrow(/Expected exactly 1 accepted t3_submit_output submission.*observed 2/u);
+      expect(fakeT3.projects.size).toBe(0);
+      expect(replayJournal(run.journalPath).state.checkers["fullsend:fs-s1-s2:checker:reviewer:s1-multi"]?.status).toBe(
+        "failed",
+      );
+
+      // S1b: Zero accepted submissions must be rejected.
+      const zeroBrief = assembleBrief({
+        runDir: run.runDir,
+        expectedRequestSha256: run.requestSha256,
+        role: "reviewer",
+        briefId: "s1-zero",
+        baseSha,
+        headSha,
+      });
+      fakeT3.setDefaultOutput(approveOut);
+      fakeT3.injectFault("t3_thread_launch", {
+        kind: "activity_submissions",
+        submissions: [],
+      });
+      await expect(
+        runChecker({
+          runId: "fs-s1-s2",
+          runDir: run.runDir,
+          repoRoot: repoDir,
+          role: "reviewer",
+          commitSha: headSha,
+          brief: zeroBrief,
+          lock,
+          capabilities: DEFAULT_FAKE_CAPABILITIES,
+          client,
+        }),
+      ).rejects.toThrow(/Expected exactly 1 accepted t3_submit_output submission.*observed 0/u);
+      expect(fakeT3.projects.size).toBe(0);
+
+      // S1c: One rejected/failed attempt followed by one accepted submission succeeds.
+      const retryOkBrief = assembleBrief({
+        runDir: run.runDir,
+        expectedRequestSha256: run.requestSha256,
+        role: "reviewer",
+        briefId: "s1-failed-then-ok",
+        baseSha,
+        headSha,
+      });
+      fakeT3.injectFault("t3_thread_launch", {
+        kind: "activity_submissions",
+        submissions: [
+          { status: "failed", output: { bad: true } },
+          { status: "completed", output: approveOut },
+        ],
+      });
+      const okRes = await runChecker({
+        runId: "fs-s1-s2",
+        runDir: run.runDir,
+        repoRoot: repoDir,
+        role: "reviewer",
+        commitSha: headSha,
+        brief: retryOkBrief,
+        lock,
+        capabilities: DEFAULT_FAKE_CAPABILITIES,
+        client,
+      });
+      expect(okRes.output).toEqual(approveOut);
+      expect(fakeT3.projects.size).toBe(0);
+
+      // S2a: Omitting baseSha still rejects reviewer output whose reviewed_base disagrees with the verified brief.
+      const wrongBaseBrief = assembleBrief({
+        runDir: run.runDir,
+        expectedRequestSha256: run.requestSha256,
+        role: "reviewer",
+        briefId: "s2-wrong-base",
+        baseSha,
+        headSha,
+      });
+      fakeT3.setDefaultOutput({
+        verdict: "APPROVE",
+        reviewed_base: wrongBaseSha,
+        reviewed_head: headSha,
+        findings: [],
+      });
+      await expect(
+        runChecker({
+          runId: "fs-s1-s2",
+          runDir: run.runDir,
+          repoRoot: repoDir,
+          role: "reviewer",
+          commitSha: headSha,
+          brief: wrongBaseBrief,
+          lock,
+          capabilities: DEFAULT_FAKE_CAPABILITIES,
+          client,
+        }),
+      ).rejects.toThrow(/expected brief-bound baseSha/u);
+      expect(fakeT3.projects.size).toBe(0);
+
+      // S2b: Caller passing wrong commitSha vs brief-bound headSha fails before any MCP call.
+      const callsBefore = fakeT3.calls.length;
+      await expect(
+        runChecker({
+          runId: "fs-s1-s2",
+          runDir: run.runDir,
+          repoRoot: repoDir,
+          role: "reviewer",
+          commitSha: baseSha,
+          brief: wrongBaseBrief,
+          lock,
+          capabilities: DEFAULT_FAKE_CAPABILITIES,
+          client,
+        }),
+      ).rejects.toThrow(/disagrees with verified brief commit/u);
+      expect(fakeT3.calls.length).toBe(callsBefore);
+
+      // S2c: Cached completed journal entry with wrong reviewed_base is rejected on replay (even with baseSha passed).
+      const cachedWrongBrief = assembleBrief({
+        runDir: run.runDir,
+        expectedRequestSha256: run.requestSha256,
+        role: "reviewer",
+        briefId: "s2-cached-wrong-base",
+        baseSha,
+        headSha,
+      });
+      const lastSeq = replayJournal(run.journalPath).state.lastSeq;
+      const badClientReqId = "fullsend:fs-s1-s2:checker:reviewer:s2-cached-wrong-base";
+      const badEntry = {
+        seq: lastSeq + 1,
+        ts: new Date().toISOString(),
+        runId: "fs-s1-s2",
+        type: "checker_completed",
+        stage: "checker",
+        transitionId: badClientReqId,
+        payload: {
+          role: "reviewer",
+          briefId: cachedWrongBrief.briefId,
+          briefSha256: cachedWrongBrief.briefSha256,
+          requestSha256: cachedWrongBrief.requestSha256,
+          baseSha,
+          commitSha: headSha,
+          clientRequestId: badClientReqId,
+          threadId: "fake-thread-seeded",
+          modelSelection: {
+            provider: lock.roles.reviewer.provider,
+            model: lock.roles.reviewer.model,
+            options: lock.roles.reviewer.options,
+          },
+          provider: lock.roles.reviewer.provider,
+          model: lock.roles.reviewer.model,
+          output: {
+            verdict: "APPROVE",
+            reviewed_base: wrongBaseSha,
+            reviewed_head: headSha,
+            findings: [],
+          },
+        },
+      };
+      writeFileSync(run.journalPath, `${readFileSync(run.journalPath, "utf8")}${JSON.stringify(badEntry)}\n`, {
+        mode: 0o600,
+      });
+      await expect(
+        runChecker({
+          runId: "fs-s1-s2",
+          runDir: run.runDir,
+          repoRoot: repoDir,
+          role: "reviewer",
+          commitSha: headSha,
+          baseSha,
+          brief: cachedWrongBrief,
+          lock,
+          capabilities: DEFAULT_FAKE_CAPABILITIES,
+          client,
+        }),
+      ).rejects.toThrow(/expected brief-bound baseSha/u);
+    } finally {
+      await client.close();
+      fakeT3.stop();
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("S3/S4/S5: preserves project on unknown launch reply, enforces modelSelection+options on retry, and retries pending cleanup", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "tstack-pr2-s3-s4-s5-"));
+    const fakeT3 = startFakeT3Server({ requireRegisteredProject: true });
+    const client = new McpClient({ mcpUrl: fakeT3.mcpUrl, token: fakeT3.token });
+    try {
+      const repoDir = join(tmp, "repo");
+      const { baseSha, headSha } = createFixtureRepo(repoDir);
+      const run = setupRunFixture(tmp, V1_T2_REQUEST, "fs-s3-s4-s5");
+      const { lock } = loadLockFile();
+      const approveOut: ReviewerOutput = {
+        verdict: "APPROVE",
+        reviewed_base: baseSha,
+        reviewed_head: headSha,
+        findings: [],
+      };
+      fakeT3.setDefaultOutput(approveOut);
+
+      // S3: Server accepts t3_thread_launch then drops HTTP reply before client receives it.
+      const s3Brief = assembleBrief({
+        runDir: run.runDir,
+        expectedRequestSha256: run.requestSha256,
+        role: "reviewer",
+        briefId: "s3-drop-launch",
+        baseSha,
+        headSha,
+      });
+      fakeT3.injectFault("t3_thread_launch", { kind: "drop_after_launch", status: 502 });
+      await expect(
+        runChecker({
+          runId: "fs-s3-s4-s5",
+          runDir: run.runDir,
+          repoRoot: repoDir,
+          role: "reviewer",
+          commitSha: headSha,
+          baseSha,
+          brief: s3Brief,
+          lock,
+          capabilities: DEFAULT_FAKE_CAPABILITIES,
+          client,
+        }),
+      ).rejects.toThrow(/502/u);
+
+      // Project + checkout are preserved in checker_prepared; fake rejects cross-project replay of same clientRequestId.
+      expect(fakeT3.createdProjects.length).toBe(1);
+      expect(fakeT3.projects.size).toBe(1);
+      const preparedProject = fakeT3.createdProjects[0]!;
+      expect(existsSync(preparedProject.workspaceRoot!)).toBe(true);
+      const s3Key = "fullsend:fs-s3-s4-s5:checker:reviewer:s3-drop-launch";
+      expect(replayJournal(run.journalPath).state.checkers[s3Key]?.status).toBe("prepared");
+
+      const decoyProj = await client.callTool<{ id: string }>("t3_project_create", {
+        title: "decoy-cross-project",
+        workspaceRoot: join(tmp, "decoy"),
+      });
+      await expect(
+        client.callTool("t3_thread_launch", {
+          projectId: decoyProj.id,
+          title: "cross-project-replay",
+          clientRequestId: s3Key,
+          message: "should fail",
+        }),
+      ).rejects.toThrow(/already bound to project/u);
+      await client.callTool("t3_project_delete", { projectId: decoyProj.id, force: true });
+
+      // Retry reuses original preparedProject, deduplicates on server, completes, and cleans up.
+      const projectsBeforeRetry = fakeT3.createdProjects.length;
+      const threadsBeforeRetry = fakeT3.launchedThreads.length;
+      const s3Res = await runChecker({
+        runId: "fs-s3-s4-s5",
+        runDir: run.runDir,
+        repoRoot: repoDir,
+        role: "reviewer",
+        commitSha: headSha,
+        baseSha,
+        brief: s3Brief,
+        lock,
+        capabilities: DEFAULT_FAKE_CAPABILITIES,
+        client,
+      });
+      expect(s3Res.reattached).toBe(true);
+      expect(s3Res.projectId).toBe(preparedProject.id);
+      expect(fakeT3.createdProjects.length).toBe(projectsBeforeRetry);
+      expect(fakeT3.launchedThreads.length).toBe(threadsBeforeRetry);
+      expect(fakeT3.projects.size).toBe(0);
+      expect(existsSync(preparedProject.workspaceRoot!)).toBe(false);
+      expect(replayJournal(run.journalPath).state.checkers[s3Key]?.cleanedUp).toBe(true);
+
+      // S4: Changing role lock options (reasoningEffort: high -> low) must refuse reusing an in-flight or completed run.
+      const s4Brief = assembleBrief({
+        runDir: run.runDir,
+        expectedRequestSha256: run.requestSha256,
+        role: "reviewer",
+        briefId: "s4-lock-drift",
+        baseSha,
+        headSha,
+      });
+      fakeT3.injectFault("t3_thread_wait", { kind: "wait_timeout" });
+      await expect(
+        runChecker({
+          runId: "fs-s3-s4-s5",
+          runDir: run.runDir,
+          repoRoot: repoDir,
+          role: "reviewer",
+          commitSha: headSha,
+          baseSha,
+          brief: s4Brief,
+          lock,
+          capabilities: DEFAULT_FAKE_CAPABILITIES,
+          client,
+          timeoutMs: 5_000,
+        }),
+      ).rejects.toThrow(/timed out/u);
+
+      const driftedLock = {
+        ...lock,
+        roles: {
+          ...lock.roles,
+          reviewer: {
+            ...lock.roles.reviewer,
+            options: [{ id: "reasoningEffort", value: "low" }],
+          },
+        },
+      };
+      await expect(
+        runChecker({
+          runId: "fs-s3-s4-s5",
+          runDir: run.runDir,
+          repoRoot: repoDir,
+          role: "reviewer",
+          commitSha: headSha,
+          baseSha,
+          brief: s4Brief,
+          lock: driftedLock,
+          capabilities: DEFAULT_FAKE_CAPABILITIES,
+          client,
+        }),
+      ).rejects.toThrow(/modelSelection.*disagrees with locked role/u);
+
+      // Resume with original lock completes and cleans up; subsequent cached replay under drifted lock also refused.
+      const s4Completed = await runChecker({
+        runId: "fs-s3-s4-s5",
+        runDir: run.runDir,
+        repoRoot: repoDir,
+        role: "reviewer",
+        commitSha: headSha,
+        baseSha,
+        brief: s4Brief,
+        lock,
+        capabilities: DEFAULT_FAKE_CAPABILITIES,
+        client,
+      });
+      expect(s4Completed.reattached).toBe(true);
+      await expect(
+        runChecker({
+          runId: "fs-s3-s4-s5",
+          runDir: run.runDir,
+          repoRoot: repoDir,
+          role: "reviewer",
+          commitSha: headSha,
+          baseSha,
+          brief: s4Brief,
+          lock: driftedLock,
+          capabilities: DEFAULT_FAKE_CAPABILITIES,
+          client,
+        }),
+      ).rejects.toThrow(/modelSelection.*disagrees with locked role/u);
+
+      // S5: Transient t3_project_delete failure after checker_completed leaves cleanedUp=false; retry deletes project & journals checker_cleaned_up.
+      const s5Brief = assembleBrief({
+        runDir: run.runDir,
+        expectedRequestSha256: run.requestSha256,
+        role: "reviewer",
+        briefId: "s5-pending-cleanup",
+        baseSha,
+        headSha,
+      });
+      fakeT3.injectFault("t3_project_delete", { kind: "http_error", status: 503, message: "transient delete outage" });
+      await expect(
+        runChecker({
+          runId: "fs-s3-s4-s5",
+          runDir: run.runDir,
+          repoRoot: repoDir,
+          role: "reviewer",
+          commitSha: headSha,
+          baseSha,
+          brief: s5Brief,
+          lock,
+          capabilities: DEFAULT_FAKE_CAPABILITIES,
+          client,
+        }),
+      ).rejects.toThrow(/503/u);
+
+      const s5Key = "fullsend:fs-s3-s4-s5:checker:reviewer:s5-pending-cleanup";
+      const s5PendingRec = replayJournal(run.journalPath).state.checkers[s5Key];
+      expect(s5PendingRec?.status).toBe("completed");
+      expect(s5PendingRec?.cleanedUp).toBe(false);
+      expect(fakeT3.projects.size).toBe(1);
+
+      const deletesBeforeRetry = fakeT3.calls.filter((c) => c.toolName === "t3_project_delete").length;
+      const s5RetryRes = await runChecker({
+        runId: "fs-s3-s4-s5",
+        runDir: run.runDir,
+        repoRoot: repoDir,
+        role: "reviewer",
+        commitSha: headSha,
+        baseSha,
+        brief: s5Brief,
+        lock,
+        capabilities: DEFAULT_FAKE_CAPABILITIES,
+        client,
+      });
+      expect(s5RetryRes.reattached).toBe(true);
+      expect(s5RetryRes.output).toEqual(approveOut);
+      expect(fakeT3.projects.size).toBe(0);
+      expect(fakeT3.calls.filter((c) => c.toolName === "t3_project_delete").length).toBe(deletesBeforeRetry + 1);
+      expect(replayJournal(run.journalPath).state.checkers[s5Key]?.cleanedUp).toBe(true);
+
+      // Third replay after checker_cleaned_up does NOT call t3_project_delete again.
+      const deletesAfterClean = fakeT3.calls.filter((c) => c.toolName === "t3_project_delete").length;
+      const s5CachedRes = await runChecker({
+        runId: "fs-s3-s4-s5",
+        runDir: run.runDir,
+        repoRoot: repoDir,
+        role: "reviewer",
+        commitSha: headSha,
+        baseSha,
+        brief: s5Brief,
+        lock,
+        capabilities: DEFAULT_FAKE_CAPABILITIES,
+        client,
+      });
+      expect(s5CachedRes.reattached).toBe(true);
+      expect(fakeT3.calls.filter((c) => c.toolName === "t3_project_delete").length).toBe(deletesAfterClean);
+    } finally {
+      await client.close();
+      fakeT3.stop();
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });
