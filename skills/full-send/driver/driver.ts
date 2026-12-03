@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import {
   formatRequestIssueTitle,
@@ -62,6 +62,7 @@ export interface InitializeRunOptions {
   readonly baseSha?: string;
   readonly projectId?: string;
   readonly lockPath?: string;
+  readonly mcpUrl?: string;
   readonly stateDir?: string;
   readonly runId?: string;
   readonly env?: Record<string, string | undefined>;
@@ -76,6 +77,7 @@ export interface InitializedRun {
   readonly repoSlug: string;
   readonly projectId?: string;
   readonly lockPath: string;
+  readonly mcpUrl?: string;
 }
 
 export interface DriverOptions {
@@ -105,6 +107,7 @@ export interface RunStatusReport {
   readonly baseSha?: string;
   readonly repoSlug?: string;
   readonly projectId?: string;
+  readonly mcpUrl?: string;
   readonly issueUrl?: string;
   readonly issueNumber?: number;
   readonly bunPath?: string;
@@ -138,6 +141,7 @@ export function initializeRun(opts: InitializeRunOptions): InitializedRun {
   const repoSlug = opts.repoSlug?.trim() || env.FULLSEND_REPO?.trim() || resolveRepoSlugFromGit(repoRoot);
   const projectId = opts.projectId?.trim() || env.FULLSEND_PROJECT_ID?.trim() || undefined;
   const lockPath = resolve(opts.lockPath?.trim() || env.FULLSEND_LOCK_PATH?.trim() || defaultLockPath());
+  const mcpUrl = opts.mcpUrl?.trim() || env.FULLSEND_MCP_URL?.trim() || undefined;
 
   // Exclusively reserve the run directory before writing any state (refuses duplicate run IDs).
   reserveRunDir(runPaths);
@@ -156,6 +160,7 @@ export function initializeRun(opts: InitializeRunOptions): InitializedRun {
       baseSha,
       ...(projectId ? { projectId } : {}),
       lockPath,
+      ...(mcpUrl ? { mcpUrl } : {}),
       requestPath: captured.requestPath,
       requestSha256: captured.requestSha256,
       requestBytesLength: captured.bytesLength,
@@ -172,6 +177,7 @@ export function initializeRun(opts: InitializeRunOptions): InitializedRun {
     repoSlug,
     projectId,
     lockPath,
+    mcpUrl,
   };
 }
 
@@ -204,6 +210,7 @@ export function getRunStatus(
     baseSha: replay.state.baseSha,
     repoSlug: replay.state.repoSlug,
     projectId: replay.state.projectId,
+    mcpUrl: replay.state.mcpUrl,
     issueUrl: replay.state.issue?.url,
     issueNumber: replay.state.issue?.number,
     bunPath: replay.state.bunPath,
@@ -266,16 +273,29 @@ async function resolveProjectIdForRepo(
   const canonicalRepo = canonicalizePath(repoRoot);
   const conn = await openMcpClient(opts, stateDir, env);
   try {
-    const res = await conn.client.callTool("t3_project_list", {});
-    const projects = Array.isArray((res as { projects?: unknown }).projects)
-      ? ((res as { projects: ReadonlyArray<Record<string, unknown>> }).projects)
-      : [];
-    for (const proj of projects) {
-      if (typeof proj.id === "string" && typeof proj.workspaceRoot === "string" && proj.workspaceRoot.trim()) {
-        if (canonicalizePath(proj.workspaceRoot) === canonicalRepo) {
-          return proj.id;
+    let cursor: number | undefined;
+    const seenCursors = new Set<number>();
+    while (true) {
+      const res = await conn.client.callTool(
+        "t3_project_list",
+        cursor !== undefined ? { cursor } : {},
+      );
+      const projects = Array.isArray((res as { projects?: unknown }).projects)
+        ? ((res as { projects: ReadonlyArray<Record<string, unknown>> }).projects)
+        : [];
+      for (const proj of projects) {
+        if (typeof proj.id === "string" && typeof proj.workspaceRoot === "string" && proj.workspaceRoot.trim()) {
+          if (canonicalizePath(proj.workspaceRoot) === canonicalRepo) {
+            return proj.id;
+          }
         }
       }
+      const nextCursor = (res as { nextCursor?: unknown }).nextCursor;
+      if (typeof nextCursor !== "number" || !Number.isInteger(nextCursor) || seenCursors.has(nextCursor)) {
+        break;
+      }
+      seenCursors.add(nextCursor);
+      cursor = nextCursor;
     }
     throw new Error(
       `No T3 project registered for '${canonicalRepo}'; pass --project-id <id> or register the repo in T3 first.`,
@@ -292,6 +312,10 @@ export async function runDriver(runId: string, opts: DriverOptions = {}): Promis
   const issueFiler = opts.issueFiler ?? new GhIssueFiler();
   const cliLockPath = opts.lockPath?.trim() || env.FULLSEND_LOCK_PATH?.trim() || defaultLockPath();
 
+  if (!existsSync(runPaths.runDir)) {
+    throw new Error(`Run '${runId}' does not exist at '${runPaths.runDir}'.`);
+  }
+
   const lockHandle = acquireRunLock(runPaths.lockPath);
   try {
     repairJournalTail(runPaths.journalPath);
@@ -299,6 +323,8 @@ export async function runDriver(runId: string, opts: DriverOptions = {}): Promis
     if (replay.nextAction.kind === "done") {
       return replay.state;
     }
+    const effectiveMcpUrl = opts.mcpUrl?.trim() || replay.state.mcpUrl || env.FULLSEND_MCP_URL?.trim();
+    const runOpts: DriverOptions = effectiveMcpUrl ? { ...opts, mcpUrl: effectiveMcpUrl } : opts;
 
     let nextSeq = replay.state.lastSeq + 1;
     const append = (
@@ -370,10 +396,10 @@ export async function runDriver(runId: string, opts: DriverOptions = {}): Promis
           const baseSha = state.baseSha ?? resolveBaseShaFromGit(repoRoot);
           const repoSlug = state.repoSlug ?? resolveRepoSlugFromGit(repoRoot);
           const projectId =
-            opts.projectId?.trim() ||
+            runOpts.projectId?.trim() ||
             state.projectId ||
             env.FULLSEND_PROJECT_ID?.trim() ||
-            (await resolveProjectIdForRepo(repoRoot, opts, stateDir, env));
+            (await resolveProjectIdForRepo(repoRoot, runOpts, stateDir, env));
           completedPayload = {
             requestPath: runPaths.requestPath,
             requestSha256: actualSha,
@@ -513,14 +539,14 @@ export async function runDriver(runId: string, opts: DriverOptions = {}): Promis
           preflight = await runPreflight({
             lockPath: effectiveLockPath,
             stateDir,
-            t3Home: opts.t3Home,
-            mcpUrl: opts.mcpUrl,
-            token: opts.token,
-            tokenClaims: opts.tokenClaims,
-            client: opts.client,
+            t3Home: runOpts.t3Home,
+            mcpUrl: runOpts.mcpUrl,
+            token: runOpts.token,
+            tokenClaims: runOpts.tokenClaims,
+            client: runOpts.client,
             env,
-            nowMs: opts.nowMs,
-            fetchImpl: opts.fetchImpl,
+            nowMs: runOpts.nowMs,
+            fetchImpl: runOpts.fetchImpl,
           });
           if (!preflight.ok) {
             throw new Error(`Preflight refused run: ${preflight.errors.join("; ")}`);
@@ -553,12 +579,12 @@ export async function runDriver(runId: string, opts: DriverOptions = {}): Promis
         let readyPayload: Record<string, unknown>;
 
         try {
-          const conn = await openMcpClient(opts, stateDir, env);
+          const conn = await openMcpClient(runOpts, stateDir, env);
           ownedClient = conn.owned;
           const client = conn.client;
 
           if (!threadId) {
-            const effectiveProjectId = opts.projectId?.trim() || state.projectId || env.FULLSEND_PROJECT_ID?.trim();
+            const effectiveProjectId = runOpts.projectId?.trim() || state.projectId || env.FULLSEND_PROJECT_ID?.trim();
             if (!effectiveProjectId) {
               throw new Error("Missing projectId in journal before ready stage.");
             }
@@ -568,14 +594,14 @@ export async function runDriver(runId: string, opts: DriverOptions = {}): Promis
               activePreflight = await runPreflight({
                 lockPath: effectiveLockPath,
                 stateDir,
-                t3Home: opts.t3Home,
-                mcpUrl: opts.mcpUrl,
-                token: opts.token,
+                t3Home: runOpts.t3Home,
+                mcpUrl: runOpts.mcpUrl,
+                token: runOpts.token,
                 tokenClaims: conn.tokenClaims,
                 client,
                 env,
-                nowMs: opts.nowMs,
-                fetchImpl: opts.fetchImpl,
+                nowMs: runOpts.nowMs,
+                fetchImpl: runOpts.fetchImpl,
               });
               if (!activePreflight.ok) {
                 throw new Error(`Resume preflight refused launch: ${activePreflight.errors.join("; ")}`);

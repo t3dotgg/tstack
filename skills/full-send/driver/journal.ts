@@ -98,6 +98,7 @@ export interface ReplayedRunState {
   readonly baseSha?: string;
   readonly projectId?: string;
   readonly lockPath?: string;
+  readonly mcpUrl?: string;
   readonly requestPath?: string;
   readonly requestSha256?: string;
   readonly requestBytesLength?: number;
@@ -427,6 +428,7 @@ export function replayJournal(journalPath: string): ReplayResult {
   let baseSha: string | undefined;
   let projectId: string | undefined;
   let lockPath: string | undefined;
+  let mcpUrl: string | undefined;
   let requestPath: string | undefined;
   let requestSha256: string | undefined;
   let requestBytesLength: number | undefined;
@@ -452,6 +454,7 @@ export function replayJournal(journalPath: string): ReplayResult {
         if (typeof p.baseSha === "string") baseSha = p.baseSha;
         if (typeof p.projectId === "string" && p.projectId) projectId = p.projectId;
         if (typeof p.lockPath === "string" && p.lockPath) lockPath = p.lockPath;
+        if (typeof p.mcpUrl === "string" && p.mcpUrl) mcpUrl = p.mcpUrl;
         if (typeof p.requestPath === "string") requestPath = p.requestPath;
         if (typeof p.requestSha256 === "string") requestSha256 = p.requestSha256;
         if (typeof p.requestBytesLength === "number") requestBytesLength = p.requestBytesLength;
@@ -632,6 +635,7 @@ export function replayJournal(journalPath: string): ReplayResult {
       baseSha,
       projectId,
       lockPath,
+      mcpUrl,
       requestPath,
       requestSha256,
       requestBytesLength,
@@ -686,7 +690,10 @@ export function readWorkerMeta(workerMetaPath: string): { readonly pid: number; 
 }
 
 export function acquireRunLock(lockPath: string, pid = process.pid): RunLockHandle {
-  mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
+  const dir = dirname(lockPath);
+  if (!existsSync(dir)) {
+    throw new Error(`Run directory '${dir}' does not exist.`);
+  }
   const fd = openSync(lockPath, constants.O_CREAT | constants.O_RDWR, 0o600);
   chmodSync(lockPath, 0o600);
   const flock = getFlock();

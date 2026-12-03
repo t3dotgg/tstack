@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 import { spawn } from "node:child_process";
-import { closeSync, constants, openSync, readFileSync } from "node:fs";
+import { closeSync, constants, existsSync, openSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { getRunStatus, initializeRun, runDriver } from "./driver.ts";
 import { resolveRunPaths, resolveStateDir, writeWorkerMeta } from "./journal.ts";
@@ -33,7 +33,15 @@ function parseArgs(argv: ReadonlyArray<string>): ParsedFlags {
     }
     const eqIdx = arg.indexOf("=");
     if (eqIdx !== -1) {
-      flags[arg.slice(2, eqIdx)] = arg.slice(eqIdx + 1);
+      const name = arg.slice(2, eqIdx);
+      const rawVal = arg.slice(eqIdx + 1);
+      if (booleanFlags.has(name)) {
+        if (rawVal === "true") flags[name] = true;
+        else if (rawVal === "false") flags[name] = false;
+        else throw new Error(`Boolean flag --${name} expects 'true' or 'false', got '${rawVal}'.`);
+      } else {
+        flags[name] = rawVal;
+      }
       continue;
     }
     const name = arg.slice(2);
@@ -114,12 +122,12 @@ export async function runCli(argv: ReadonlyArray<string>): Promise<number> {
   }
 
   const { positionals, flags } = parseArgs(argv.slice(1));
-  if (flags.help) {
+  if (flags.help === true) {
     console.log(usage());
     return 0;
   }
 
-  const asJson = Boolean(flags.json);
+  const asJson = flags.json === true;
   const stateDir = resolveStateDir(strFlag(flags, "state-dir"), process.env);
   const lockPath = strFlag(flags, "lock");
   const mcpUrl = strFlag(flags, "mcp-url");
@@ -178,14 +186,15 @@ export async function runCli(argv: ReadonlyArray<string>): Promise<number> {
       baseSha: strFlag(flags, "base-sha"),
       projectId,
       lockPath,
+      mcpUrl,
       stateDir,
       runId: strFlag(flags, "run-id"),
     });
 
-    if (flags.detach && flags.foreground) {
+    if (flags.detach === true && flags.foreground === true) {
       throw new Error("Pass either --detach or --foreground, not both.");
     }
-    const detach = flags.foreground ? false : true;
+    const detach = flags.foreground === true ? false : flags.detach === false ? false : true;
     if (detach) {
       const { pid } = spawnDetachedWorker(init.runId, stateDir, { lockPath, mcpUrl, projectId });
       if (asJson) {
@@ -245,8 +254,12 @@ export async function runCli(argv: ReadonlyArray<string>): Promise<number> {
   if (sub === "resume") {
     const runId = positionals[0];
     if (!runId) throw new Error("resume requires <run-id>.");
-    const allowIssueRetry = Boolean(flags["allow-issue-retry"]);
-    if (flags.detach) {
+    const runPaths = resolveRunPaths(stateDir, runId);
+    if (!existsSync(runPaths.runDir)) {
+      throw new Error(`Run '${runId}' does not exist at '${runPaths.runDir}'.`);
+    }
+    const allowIssueRetry = flags["allow-issue-retry"] === true;
+    if (flags.detach === true) {
       const { pid } = spawnDetachedWorker(runId, stateDir, { lockPath, mcpUrl, projectId, allowIssueRetry });
       if (asJson) {
         console.log(JSON.stringify({ runId, pid, detached: true }, null, 2));
@@ -267,7 +280,7 @@ export async function runCli(argv: ReadonlyArray<string>): Promise<number> {
   if (sub === "_run") {
     const runId = positionals[0];
     if (!runId) throw new Error("_run requires <run-id>.");
-    const allowIssueRetry = Boolean(flags["allow-issue-retry"]);
+    const allowIssueRetry = flags["allow-issue-retry"] === true;
     const finalState = await runDriver(runId, { stateDir, lockPath, mcpUrl, projectId, allowIssueRetry });
     return finalState.status === "completed" ? 0 : 1;
   }

@@ -44,6 +44,7 @@ export interface FakeT3Options {
   readonly defaultOutput?: unknown;
   readonly waitDelayMs?: number;
   readonly initialProjects?: ReadonlyArray<FakeProjectRecord>;
+  readonly projectListPageSize?: number;
 }
 
 export const DEFAULT_FAKE_CAPABILITIES: OrchestratorCapabilities = {
@@ -125,6 +126,7 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
   let capabilities: OrchestratorCapabilities = structuredClone(opts.capabilities ?? DEFAULT_FAKE_CAPABILITIES);
   let defaultOutput: unknown = opts.defaultOutput ?? { status: "ready" };
   const waitDelayMs = opts.waitDelayMs ?? 0;
+  const projectListPageSize = opts.projectListPageSize ?? 50;
 
   const activeSessions = new Set<string>();
   const calls: FakeToolCallRecord[] = [];
@@ -338,8 +340,18 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
           });
         }
 
-        case "t3_project_list":
-          return ok({ projects: [...projects.values()] });
+        case "t3_project_list": {
+          const all = [...projects.values()];
+          const start =
+            typeof args.cursor === "number" && Number.isInteger(args.cursor) && args.cursor >= 0 ? args.cursor : 0;
+          const limit =
+            typeof args.limit === "number" && Number.isInteger(args.limit) && args.limit > 0
+              ? Math.min(args.limit, projectListPageSize)
+              : projectListPageSize;
+          const page = all.slice(start, start + limit);
+          const nextCursor = start + page.length < all.length ? start + page.length : null;
+          return ok({ projects: page, nextCursor });
+        }
 
         case "t3_thread_read": {
           const threadId = String(args.threadId ?? "");

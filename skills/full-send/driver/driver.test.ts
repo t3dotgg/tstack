@@ -1288,13 +1288,13 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
     }
   });
 
-  test("projectId is resolved from T3 before issue filing, fails before filing when missing, and persists for bare resume", async () => {
+  test("projectId is resolved across paginated t3_project_list before issue filing, fails before filing when missing, and persists for bare resume", async () => {
     const caseDir = join(tmpDir, "project-resolution");
     mkdirSync(caseDir, { recursive: true });
     const ghDbPath = join(caseDir, "gh-db.json");
     const fakeGh = createFakeGhScript(caseDir, ghDbPath);
     const stateDir = join(caseDir, "state");
-    const fakeT3 = startFakeT3Server({ defaultOutput: { status: "ready" } });
+    const fakeT3 = startFakeT3Server({ defaultOutput: { status: "ready" }, projectListPageSize: 1 });
     const canonicalRepo = canonicalizePath(repoDir);
 
     try {
@@ -1318,7 +1318,9 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
       );
       expect(readGhCreateCalls(ghDbPath)).toBe(0);
 
-      // Once registered in T3, resume resolves the project in intake, persists it, and completes without --project-id.
+      // Register two unrelated projects before repoDir so repoDir sits on page 3 (nextCursor=1, nextCursor=2).
+      fakeT3.registerProject({ id: "proj-other-1", title: "other-1", workspaceRoot: join(caseDir, "other-1") });
+      fakeT3.registerProject({ id: "proj-other-2", title: "other-2", workspaceRoot: join(caseDir, "other-2") });
       fakeT3.registerProject({ id: "proj-auto-resolved", title: "target-repo", workspaceRoot: repoDir });
       const finalState = await runDriver(initUnregistered.runId, {
         stateDir,
@@ -1328,6 +1330,11 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
       });
       expect(finalState.status).toBe("completed");
       expect(finalState.projectId).toBe("proj-auto-resolved");
+      expect(
+        fakeT3.calls
+          .filter((c) => c.toolName === "t3_project_list")
+          .map((c) => c.args),
+      ).toEqual([{}, {}, { cursor: 1 }, { cursor: 2 }]);
       expect(fakeT3.launchedThreads.length).toBe(1);
       expect(fakeT3.launchedThreads[0]!.projectId).toBe("proj-auto-resolved");
       expect(readGhCreateCalls(ghDbPath)).toBe(1);
@@ -1432,6 +1439,28 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
         fakeGh: retryGh,
         stopAt: "after_dispatch:issue",
       });
+      // CLI --allow-issue-retry=false must NOT enable retries; invalid value must fail cleanly.
+      const cliEnv = {
+        ...process.env,
+        TSTACK_GH: retryGh,
+        FULLSEND_STATE_DIR: retryStateDir,
+        FULLSEND_MCP_URL: fakeT3.mcpUrl,
+        FULLSEND_MCP_TOKEN: fakeT3.token,
+      };
+      const falseFlagProc = await runCliAsync(["resume", retryInit.runId, "--allow-issue-retry=false"], cliEnv);
+      expect(falseFlagProc.exitCode).toBe(1);
+      expect(falseFlagProc.stderr.trim()).toBe(
+        `fullsend: Pending issue creation for run '${retryInit.runId}' is ambiguous (not found in BrettHamlin/tstack issue list); re-run resume to reconcile or pass --allow-issue-retry after confirming no issue exists.`,
+      );
+      expect(readGhCreateCalls(retryGhDb)).toBe(0);
+
+      const badBoolProc = await runCliAsync(["resume", retryInit.runId, "--allow-issue-retry=maybe"], cliEnv);
+      expect(badBoolProc.exitCode).toBe(1);
+      expect(badBoolProc.stderr.trim()).toBe(
+        "fullsend: Boolean flag --allow-issue-retry expects 'true' or 'false', got 'maybe'.",
+      );
+      expect(readGhCreateCalls(retryGhDb)).toBe(0);
+
       const retried = await runDriver(retryInit.runId, {
         stateDir: retryStateDir,
         mcpUrl: fakeT3.mcpUrl,
@@ -1584,6 +1613,73 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
       expect(readGhCreateCalls(ghDbPath)).toBe(1);
       expect(fakeT3.launchedThreads.length).toBe(1);
       expect(getRunStatus(init.runId, stateDir).status).toBe("completed");
+    } finally {
+      fakeT3.stop();
+    }
+  });
+
+  test("resume for an unknown run ID fails without creating the run directory, and bare resume reuses persisted --mcp-url", async () => {
+    const caseDir = join(tmpDir, "unknown-resume-and-persisted-mcp");
+    mkdirSync(caseDir, { recursive: true });
+    const ghDbPath = join(caseDir, "gh-db.json");
+    const fakeGh = createFakeGhScript(caseDir, ghDbPath);
+    const stateDir = join(caseDir, "state");
+    const fakeT3 = startFakeT3Server({ defaultOutput: { status: "ready" } });
+
+    try {
+      const missingRunId = "fs-unknown-id-test";
+      const missingRunDir = join(stateDir, "runs", missingRunId);
+      const baseEnv: Record<string, string | undefined> = {
+        ...process.env,
+        TSTACK_GH: fakeGh,
+        FULLSEND_STATE_DIR: stateDir,
+        FULLSEND_MCP_TOKEN: fakeT3.token,
+      };
+      delete baseEnv.FULLSEND_MCP_URL;
+
+      // Foreground and detached resume on an unknown ID must fail without creating runDir.
+      const missingFg = await runCliAsync(["resume", missingRunId], baseEnv);
+      expect(missingFg.exitCode).toBe(1);
+      expect(missingFg.stderr.trim()).toBe(`fullsend: Run '${missingRunId}' does not exist at '${missingRunDir}'.`);
+      expect(existsSync(missingRunDir)).toBe(false);
+
+      const missingDetach = await runCliAsync(["resume", missingRunId, "--detach"], baseEnv);
+      expect(missingDetach.exitCode).toBe(1);
+      expect(missingDetach.stderr.trim()).toBe(
+        `fullsend: Run '${missingRunId}' does not exist at '${missingRunDir}'.`,
+      );
+      expect(existsSync(missingRunDir)).toBe(false);
+
+      // Starting with that same --run-id and explicit --mcp-url (with FULLSEND_MCP_URL unset) succeeds.
+      const init = initializeRun({
+        runId: missingRunId,
+        requestBytes: Buffer.from("Reuse persisted mcpUrl on bare resume.\n", "utf8"),
+        repoRoot: repoDir,
+        projectId: TEST_PROJECT_ID,
+        mcpUrl: fakeT3.mcpUrl,
+        stateDir,
+      });
+      expect(init.mcpUrl).toBe(fakeT3.mcpUrl);
+
+      // Kill before ready launch, then run a BARE CLI resume without --mcp-url or FULLSEND_MCP_URL.
+      await spawnAndSigkillAtCheckpoint({
+        runId: init.runId,
+        stateDir,
+        journalPath: init.runPaths.journalPath,
+        lockPath: init.runPaths.lockPath,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        fakeGh,
+        stopAt: "before_intent:ready",
+      });
+
+      const bareResume = await runCliAsync(["resume", init.runId, "--json"], baseEnv);
+      expect(bareResume.exitCode).toBe(0);
+      const statusAfter = JSON.parse(bareResume.stdout) as ReturnType<typeof getRunStatus>;
+      expect(statusAfter.status).toBe("completed");
+      expect(statusAfter.mcpUrl).toBe(fakeT3.mcpUrl);
+      expect(fakeT3.launchedThreads.length).toBe(1);
+      expect(readGhCreateCalls(ghDbPath)).toBe(1);
     } finally {
       fakeT3.stop();
     }
