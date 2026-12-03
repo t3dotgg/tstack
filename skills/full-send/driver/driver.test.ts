@@ -259,6 +259,41 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
     return (JSON.parse(readFileSync(ghDbPath, "utf8")) as { create_calls: number }).create_calls;
   }
 
+  const FULL_RUN_STAGE_EVENTS: ReadonlyArray<string> = [
+    "run_created:intake",
+    "worker_started:intake",
+    "transition_started:intake",
+    "transition_completed:intake",
+    "transition_started:issue",
+    "transition_completed:issue",
+    "transition_started:preflight",
+    "transition_completed:preflight",
+    "transition_started:ready",
+    "transition_progress:ready",
+    "transition_completed:ready",
+    "run_completed:ready",
+  ];
+
+  function expectedPostRecoveryEvents(preKillEvents: ReadonlyArray<string>): string[] {
+    const resumeStage = preKillEvents.at(-1)!.split(":")[1]!;
+    const remaining = FULL_RUN_STAGE_EVENTS.slice(preKillEvents.length);
+    return [...preKillEvents, `worker_started:${resumeStage}`, ...remaining];
+  }
+
+  function assertWaitTargetedLaunchedRun(
+    calls: ReadonlyArray<{ readonly toolName: string; readonly args: Record<string, unknown> }>,
+    launched: { readonly threadId: string; readonly runId: string },
+    expectedWaitCalls: number,
+  ): void {
+    const waitCalls = calls.filter((c) => c.toolName === "t3_thread_wait");
+    expect(waitCalls.length).toBe(expectedWaitCalls);
+    for (const call of waitCalls) {
+      expect(call.args.threadId).toBe(launched.threadId);
+      expect(call.args.runId).toBe(launched.runId);
+      expect(call.args.untilOutput).toBe(true);
+    }
+  }
+
   async function spawnAndSigkillAtCheckpoint(opts: {
     readonly runId: string;
     readonly stateDir: string;
@@ -823,8 +858,14 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
         expect(ghDb.create_calls).toBe(1);
         expect(ghDb.issues.length).toBe(1);
         expect(fakeT3.launchedThreads.length).toBe(1);
+        const expectedWaitCalls = checkpoint === "after_side_effect:ready" ? 2 : 1;
+        assertWaitTargetedLaunchedRun(fakeT3.calls, fakeT3.launchedThreads[0]!, expectedWaitCalls);
+        expect(readRawJournalEvents(init.runPaths.journalPath)).toEqual(
+          expectedPostRecoveryEvents(spec.expectedEvents),
+        );
 
-        // Resuming an already completed run is an idempotent no-op.
+        // Resuming an already completed run is an idempotent no-op (journal stays byte-for-byte identical).
+        const journalBeforeSecondResume = readFileSync(init.runPaths.journalPath);
         const secondResume = await runDriver(init.runId, {
           stateDir,
           mcpUrl: fakeT3.mcpUrl,
@@ -832,6 +873,7 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
           issueFiler: new GhIssueFiler({ ghBin: fakeGh }),
         });
         expect(secondResume.status).toBe("completed");
+        expect(readFileSync(init.runPaths.journalPath).equals(journalBeforeSecondResume)).toBe(true);
         expect(readGhCreateCalls(ghDbPath)).toBe(1);
         expect(fakeT3.launchedThreads.length).toBe(1);
       } finally {
@@ -907,7 +949,21 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
       expect(finalState.status).toBe("completed");
       expect(fakeT3.launchedThreads.length).toBe(1);
       expect(finalState.ready?.threadId).toBe(fakeT3.launchedThreads[0]!.threadId);
-      expect((JSON.parse(readFileSync(ghDbPath, "utf8")) as { create_calls: number }).create_calls).toBe(1);
+      assertWaitTargetedLaunchedRun(fakeT3.calls, fakeT3.launchedThreads[0]!, 1);
+      expect(readRawJournalEvents(init.runPaths.journalPath)).toEqual(
+        expectedPostRecoveryEvents([
+          "run_created:intake",
+          "worker_started:intake",
+          "transition_started:intake",
+          "transition_completed:intake",
+          "transition_started:issue",
+          "transition_completed:issue",
+          "transition_started:preflight",
+          "transition_completed:preflight",
+          "transition_started:ready",
+        ]),
+      );
+      expect(readGhCreateCalls(ghDbPath)).toBe(1);
     } finally {
       fakeT3.stop();
     }
@@ -1027,12 +1083,27 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
       expect(statusAfter.bunPath).toBe(Bun.which("bun")!);
       expect(statusAfter.truncatedTail).toBe(false);
 
-      // Verify zero duplicate side effects: 1 issue created, 1 thread launched!
+      // Verify zero duplicate side effects: 1 issue created, 1 thread launched, exact journal & wait args!
       const ghDb = JSON.parse(readFileSync(ghDbPath, "utf8")) as { create_calls: number; issues: unknown[] };
       expect(ghDb.create_calls).toBe(1);
       expect(ghDb.issues.length).toBe(1);
       expect(fakeT3.launchedThreads.length).toBe(1);
       expect(fakeT3.calls.filter((c) => c.toolName === "t3_thread_launch").length).toBe(1);
+      assertWaitTargetedLaunchedRun(fakeT3.calls, fakeT3.launchedThreads[0]!, 2);
+      expect(readRawJournalEvents(journalPath)).toEqual(
+        expectedPostRecoveryEvents([
+          "run_created:intake",
+          "worker_started:intake",
+          "transition_started:intake",
+          "transition_completed:intake",
+          "transition_started:issue",
+          "transition_completed:issue",
+          "transition_started:preflight",
+          "transition_completed:preflight",
+          "transition_started:ready",
+          "transition_progress:ready",
+        ]),
+      );
     } finally {
       releaseWait();
       if (spawnedPid && isPidAlive(spawnedPid)) {

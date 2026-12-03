@@ -19,7 +19,7 @@ export interface FakeToolCallRecord {
 
 export interface FakeThreadRecord {
   readonly threadId: string;
-  readonly runId: string;
+  runId: string;
   readonly title: string;
   readonly projectId?: string;
   readonly modelSelection?: Record<string, unknown>;
@@ -297,6 +297,7 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
           }
           if (typeof args.message === "string") thread.messages.push(args.message);
           const runId = `fake-run-${++runSeq}`;
+          thread.runId = runId;
           if (clientRequestId) sendsByClientRequestId.set(clientRequestId, { threadId, runId });
           return ok({ threadId, runId, deduplicated: false });
         }
@@ -305,10 +306,13 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
           const threadId = String(args.threadId ?? "");
           const thread = threads.get(threadId);
           if (!thread) return toolErr(`Unknown thread '${threadId}'.`);
+          if (typeof args.runId === "string" && args.runId !== thread.runId) {
+            return toolErr(`Unknown runId '${args.runId}' for thread '${threadId}' (expected '${thread.runId}').`);
+          }
           if (waitDelayMs > 0) await Bun.sleep(waitDelayMs);
           return ok({
             threadId: thread.threadId,
-            runId: typeof args.runId === "string" ? args.runId : thread.runId,
+            runId: thread.runId,
             status: thread.status,
             timedOut: false,
             output: thread.output,
