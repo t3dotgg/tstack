@@ -514,6 +514,34 @@ export interface McpToolCaller {
   callTool(name: string, args?: Record<string, unknown>): Promise<Record<string, unknown>>;
 }
 
+export interface CreatedT3Project {
+  readonly id: string;
+  readonly title: string;
+  readonly workspaceRoot?: string;
+}
+
+export async function createProject(
+  client: McpToolCaller,
+  params: { readonly title: string; readonly workspaceRoot: string },
+): Promise<CreatedT3Project> {
+  const res = await client.callTool("t3_project_create", params);
+  const id = typeof res.id === "string" && res.id.trim() ? res.id.trim() : "";
+  if (!id) throw new Error("t3_project_create returned no project id.");
+  return {
+    id,
+    title: typeof res.title === "string" ? res.title : params.title,
+    workspaceRoot: typeof res.workspaceRoot === "string" ? res.workspaceRoot : params.workspaceRoot,
+  };
+}
+
+export async function deleteProject(
+  client: McpToolCaller,
+  projectId: string,
+  force = true,
+): Promise<void> {
+  await client.callTool("t3_project_delete", { projectId, force });
+}
+
 export async function launchGuardedThread(
   client: McpToolCaller,
   capabilities: OrchestratorCapabilities,
