@@ -1461,6 +1461,53 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
       );
       expect(readGhCreateCalls(retryGhDb)).toBe(0);
 
+      // Space-separated `--allow-issue-retry false` / `true` must be rejected and must NOT retry or mutate the issue.
+      const spacedFalseProc = await runCliAsync(["resume", retryInit.runId, "--allow-issue-retry", "false"], cliEnv);
+      expect(spacedFalseProc.exitCode).toBe(1);
+      expect(spacedFalseProc.stderr.trim()).toBe(
+        "fullsend: Boolean flag --allow-issue-retry does not take a separate value; use --flag=false (e.g. --allow-issue-retry=false).",
+      );
+      expect(readGhCreateCalls(retryGhDb)).toBe(0);
+
+      const spacedTrueProc = await runCliAsync(["resume", retryInit.runId, "--allow-issue-retry", "true"], cliEnv);
+      expect(spacedTrueProc.exitCode).toBe(1);
+      expect(spacedTrueProc.stderr.trim()).toBe(
+        "fullsend: Boolean flag --allow-issue-retry does not take a separate value; use --flag=false (e.g. --allow-issue-retry=true).",
+      );
+      expect(readGhCreateCalls(retryGhDb)).toBe(0);
+
+      // Unexpected positional arguments must be rejected across every subcommand with zero side effects.
+      const extraPreflight = await runCliAsync(["preflight", "extra"], cliEnv);
+      expect(extraPreflight.exitCode).toBe(1);
+      expect(extraPreflight.stderr.trim()).toBe("fullsend: preflight takes no positional arguments; unexpected: extra");
+
+      const extraStart = await runCliAsync(["start", "req one", "extra", "--run-id", "fs-extra-start"], cliEnv);
+      expect(extraStart.exitCode).toBe(1);
+      expect(extraStart.stderr.trim()).toBe(
+        "fullsend: start takes at most one positional request argument; unexpected: extra",
+      );
+      expect(existsSync(join(retryStateDir, "runs", "fs-extra-start"))).toBe(false);
+
+      const extraStatus = await runCliAsync(["status", retryInit.runId, "extra"], cliEnv);
+      expect(extraStatus.exitCode).toBe(1);
+      expect(extraStatus.stderr.trim()).toBe(
+        "fullsend: status takes exactly one <run-id> argument; unexpected: extra",
+      );
+
+      const extraResume = await runCliAsync(["resume", retryInit.runId, "extra"], cliEnv);
+      expect(extraResume.exitCode).toBe(1);
+      expect(extraResume.stderr.trim()).toBe(
+        "fullsend: resume takes exactly one <run-id> argument; unexpected: extra",
+      );
+      expect(readGhCreateCalls(retryGhDb)).toBe(0);
+
+      const extraInternalRun = await runCliAsync(["_run", retryInit.runId, "extra"], cliEnv);
+      expect(extraInternalRun.exitCode).toBe(1);
+      expect(extraInternalRun.stderr.trim()).toBe(
+        "fullsend: _run takes exactly one <run-id> argument; unexpected: extra",
+      );
+      expect(readGhCreateCalls(retryGhDb)).toBe(0);
+
       const retried = await runDriver(retryInit.runId, {
         stateDir: retryStateDir,
         mcpUrl: fakeT3.mcpUrl,

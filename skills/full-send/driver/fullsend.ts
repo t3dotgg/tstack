@@ -46,6 +46,12 @@ function parseArgs(argv: ReadonlyArray<string>): ParsedFlags {
     }
     const name = arg.slice(2);
     if (booleanFlags.has(name)) {
+      const next = argv[i + 1];
+      if (next !== undefined && (next.toLowerCase() === "true" || next.toLowerCase() === "false")) {
+        throw new Error(
+          `Boolean flag --${name} does not take a separate value; use --flag=false (e.g. --${name}=${next.toLowerCase()}).`,
+        );
+      }
       flags[name] = true;
       continue;
     }
@@ -134,6 +140,9 @@ export async function runCli(argv: ReadonlyArray<string>): Promise<number> {
   const projectId = strFlag(flags, "project-id");
 
   if (sub === "preflight") {
+    if (positionals.length > 0) {
+      throw new Error(`preflight takes no positional arguments; unexpected: ${positionals.join(" ")}`);
+    }
     const res = await runPreflight({ lockPath, stateDir, mcpUrl });
     const summary = {
       ok: res.ok,
@@ -170,8 +179,10 @@ export async function runCli(argv: ReadonlyArray<string>): Promise<number> {
     let requestBytes: Uint8Array;
     if (requestFile) {
       requestBytes = readFileSync(requestFile);
-    } else if (positionals.length > 0) {
-      requestBytes = Buffer.from(positionals.join(" "), "utf8");
+    } else if (positionals.length === 1) {
+      requestBytes = Buffer.from(positionals[0]!, "utf8");
+    } else if (positionals.length > 1) {
+      throw new Error(`start takes at most one positional request argument; unexpected: ${positionals.slice(1).join(" ")}`);
     } else {
       throw new Error("start requires a request string or --request-file <path>.");
     }
@@ -227,8 +238,14 @@ export async function runCli(argv: ReadonlyArray<string>): Promise<number> {
   }
 
   if (sub === "status") {
-    const runId = positionals[0];
-    if (!runId) throw new Error("status requires <run-id>.");
+    if (positionals.length !== 1) {
+      throw new Error(
+        positionals.length === 0
+          ? "status requires <run-id>."
+          : `status takes exactly one <run-id> argument; unexpected: ${positionals.slice(1).join(" ")}`,
+      );
+    }
+    const runId = positionals[0]!;
     const status = getRunStatus(runId, stateDir);
     if (asJson) {
       console.log(JSON.stringify(status, null, 2));
@@ -252,8 +269,14 @@ export async function runCli(argv: ReadonlyArray<string>): Promise<number> {
   }
 
   if (sub === "resume") {
-    const runId = positionals[0];
-    if (!runId) throw new Error("resume requires <run-id>.");
+    if (positionals.length !== 1) {
+      throw new Error(
+        positionals.length === 0
+          ? "resume requires <run-id>."
+          : `resume takes exactly one <run-id> argument; unexpected: ${positionals.slice(1).join(" ")}`,
+      );
+    }
+    const runId = positionals[0]!;
     const runPaths = resolveRunPaths(stateDir, runId);
     if (!existsSync(runPaths.runDir)) {
       throw new Error(`Run '${runId}' does not exist at '${runPaths.runDir}'.`);
@@ -278,8 +301,14 @@ export async function runCli(argv: ReadonlyArray<string>): Promise<number> {
   }
 
   if (sub === "_run") {
-    const runId = positionals[0];
-    if (!runId) throw new Error("_run requires <run-id>.");
+    if (positionals.length !== 1) {
+      throw new Error(
+        positionals.length === 0
+          ? "_run requires <run-id>."
+          : `_run takes exactly one <run-id> argument; unexpected: ${positionals.slice(1).join(" ")}`,
+      );
+    }
+    const runId = positionals[0]!;
     const allowIssueRetry = flags["allow-issue-retry"] === true;
     const finalState = await runDriver(runId, { stateDir, lockPath, mcpUrl, projectId, allowIssueRetry });
     return finalState.status === "completed" ? 0 : 1;
