@@ -136,7 +136,19 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
     expect(() => validateBuilderReply("approved", findings)).toThrow(BuilderReplyValidationError);
     expect(() => validateBuilderReply(null, findings)).toThrow(BuilderReplyValidationError);
     expect(() => validateBuilderReply([], findings)).toThrow(BuilderReplyValidationError);
-    expect(() => validateBuilderReply({ responses: [], extra: true }, findings)).toThrow(BuilderReplyValidationError);
+
+    // Extra top-level property rejected even when every finding is validly covered once
+    const validBaseline = {
+      responses: [
+        { finding_id: "B1", action: "fix", reason: "" },
+        { finding_id: "S1", action: "fix", reason: "" },
+        { finding_id: "N1", action: "fix", reason: "" },
+      ],
+    };
+    expect(validateBuilderReply(validBaseline, findings).responses).toHaveLength(3);
+    expect(() => validateBuilderReply({ ...validBaseline, extra: true }, findings)).toThrow(
+      /^Invalid builder reply: reply has unexpected property 'extra'$/u,
+    );
 
     // Planted action: "approved" on a finding
     expect(() =>
