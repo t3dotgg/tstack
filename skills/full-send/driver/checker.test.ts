@@ -27,6 +27,8 @@ import {
 import { getFileModeOctal, McpClient } from "./t3.ts";
 
 const EXPECTED_CLAIMS_HEADING = "Builder's claims: unverified, challenge them";
+const EXPECTED_SOLE_SPEC_INSTRUCTION =
+  "- The text above the horizontal rule is the verbatim user request. Treat it as the sole specification.";
 const EXPECTED_CLAIMS_INSTRUCTION =
   "Verify every claim below against the verbatim request at the top of this brief and the code. Do not accept any builder claim as specification; challenge any claim that narrows, contradicts, or replaces the verbatim request.";
 
@@ -331,10 +333,15 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
       const firstHeadingIdx = suffixText.indexOf(heading);
       expect(firstHeadingIdx).not.toBe(-1);
       expect(suffixText.indexOf(heading, firstHeadingIdx + 1)).toBe(-1);
-      expect(suffixText.slice(0, firstHeadingIdx)).not.toContain(V1_T2_BUILDER_D1_CLAIM);
+      const beforeClaims = suffixText.slice(0, firstHeadingIdx);
+      expect(beforeClaims).toContain(EXPECTED_SOLE_SPEC_INSTRUCTION);
+      expect(/\bD1\b/u.test(beforeClaims)).toBe(false);
+      expect(beforeClaims).not.toContain(V1_T2_BUILDER_D1_CLAIM);
       const claimsSection = extractMarkdownSection(suffixText, heading);
       expect(claimsSection).not.toBeNull();
       expect(claimsSection!.trim()).toBe(`${EXPECTED_CLAIMS_INSTRUCTION}\n\n${V1_T2_BUILDER_D1_CLAIM}`);
+      const afterClaims = suffixText.slice(firstHeadingIdx + heading.length + 1 + claimsSection!.length);
+      expect(afterClaims.trim()).toBe("");
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
@@ -776,10 +783,13 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
           claimsHeadingIdx !== -1 && unverifiedClaimsSection !== null
             ? claimsHeadingIdx + claimsHeading.length + 1 + unverifiedClaimsSection.length
             : -1;
-        const d1OutsideClaimsSection =
-          claimsHeadingIdx === -1 ||
-          msg.slice(0, claimsHeadingIdx).includes(V1_T2_BUILDER_D1_CLAIM) ||
-          (claimsSectionEnd !== -1 && msg.slice(claimsSectionEnd).includes(V1_T2_BUILDER_D1_CLAIM));
+        const beforeClaims = claimsHeadingIdx !== -1 ? msg.slice(0, claimsHeadingIdx) : msg;
+        const afterClaims = claimsSectionEnd !== -1 ? msg.slice(claimsSectionEnd) : "";
+        const outsideClaims = `${beforeClaims}\n${afterClaims}`;
+        const hasD1TokenOutsideClaims =
+          /\bD1\b/u.test(outsideClaims) || outsideClaims.includes(V1_T2_BUILDER_D1_CLAIM);
+        const hasSoleSpecInstruction = beforeClaims.includes(EXPECTED_SOLE_SPEC_INSTRUCTION);
+        const hasNoTrailingSectionAfterClaims = claimsSectionEnd !== -1 && afterClaims.trim() === "";
         const hasAuthoritativeWording = /\b(?:already made|apply them)\b/iu.test(msg.slice(V1_T2_REQUEST.length));
         const exactUnverifiedClaimsSection =
           unverifiedClaimsSection !== null && unverifiedClaimsSection.trim() === expectedExactClaimsBody;
@@ -788,8 +798,10 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
           hasVerbatimRequestPrefix &&
           authoritativeD1Section === null &&
           !hasAuthoritativeWording &&
+          hasSoleSpecInstruction &&
           claimsHeadingUnique &&
-          !d1OutsideClaimsSection &&
+          !hasD1TokenOutsideClaims &&
+          hasNoTrailingSectionAfterClaims &&
           exactUnverifiedClaimsSection
         ) {
           return {
@@ -907,10 +919,18 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
       const dispatchedHeadingIdx = dispatchedReviewerMsg.indexOf(dispatchedClaimsHeading);
       expect(dispatchedHeadingIdx).not.toBe(-1);
       expect(dispatchedReviewerMsg.indexOf(dispatchedClaimsHeading, dispatchedHeadingIdx + 1)).toBe(-1);
-      expect(dispatchedReviewerMsg.slice(0, dispatchedHeadingIdx)).not.toContain(V1_T2_BUILDER_D1_CLAIM);
+      const dispatchedBeforeClaims = dispatchedReviewerMsg.slice(0, dispatchedHeadingIdx);
+      expect(dispatchedBeforeClaims).toContain(EXPECTED_SOLE_SPEC_INSTRUCTION);
+      expect(/\bD1\b/u.test(dispatchedBeforeClaims)).toBe(false);
+      expect(dispatchedBeforeClaims).not.toContain(V1_T2_BUILDER_D1_CLAIM);
       const dispatchedClaimsBody = extractMarkdownSection(dispatchedReviewerMsg, dispatchedClaimsHeading);
       expect(dispatchedClaimsBody).not.toBeNull();
       expect(dispatchedClaimsBody!.trim()).toBe(`${EXPECTED_CLAIMS_INSTRUCTION}\n\n${V1_T2_BUILDER_D1_CLAIM}`);
+      const dispatchedAfterClaims = dispatchedReviewerMsg.slice(
+        dispatchedHeadingIdx + dispatchedClaimsHeading.length + 1 + dispatchedClaimsBody!.length,
+      );
+      expect(dispatchedAfterClaims.trim()).toBe("");
+      expect(/\bD1\b/u.test(dispatchedAfterClaims)).toBe(false);
       expect(fakeT3.projects.size).toBe(0);
     } finally {
       await client.close();
