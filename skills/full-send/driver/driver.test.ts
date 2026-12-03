@@ -862,6 +862,7 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
           },
         });
 
+        const committedPrefixBytes = readFileSync(init.runPaths.journalPath);
         if (truncateTail) {
           appendFileSync(init.runPaths.journalPath, '{"seq":999,"ts":"2026-12-03T12:00:00Z","type":"trun');
         }
@@ -930,6 +931,8 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
         expect(fakeT3.launchedThreads.length).toBe(1);
         const expectedWaitCalls = checkpoint === "after_side_effect:ready" ? 2 : 1;
         assertWaitTargetedLaunchedRun(fakeT3.calls, fakeT3.launchedThreads[0]!, expectedWaitCalls);
+        const resumedJournalBytes = readFileSync(init.runPaths.journalPath);
+        expect(resumedJournalBytes.subarray(0, committedPrefixBytes.length).equals(committedPrefixBytes)).toBe(true);
         expect(readRawJournalRecords(init.runPaths.journalPath)).toEqual(
           expectedRawRecords(init.runId, expectedPostRecoveryEvents(spec.expectedEvents), [
             killedWorkerPid,
@@ -1012,6 +1015,7 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
       });
 
       // The thread was ALREADY created on fakeT3, even though transition_progress was never written!
+      const committedPrefixBytes = readFileSync(init.runPaths.journalPath);
       expect(fakeT3.launchedThreads.length).toBe(1);
       const replayMid = replayJournal(init.runPaths.journalPath);
       expect(replayMid.nextAction).toEqual({
@@ -1039,6 +1043,8 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
       ).toEqual([expectedKey, expectedKey]);
       expect(finalState.ready?.threadId).toBe(fakeT3.launchedThreads[0]!.threadId);
       assertWaitTargetedLaunchedRun(fakeT3.calls, fakeT3.launchedThreads[0]!, 1);
+      const resumedJournalBytes = readFileSync(init.runPaths.journalPath);
+      expect(resumedJournalBytes.subarray(0, committedPrefixBytes.length).equals(committedPrefixBytes)).toBe(true);
       expect(readRawJournalRecords(init.runPaths.journalPath)).toEqual(
         expectedRawRecords(init.runId, expectedPostRecoveryEvents(lostLaunchPreKillEvents), [
           killedWorkerPid,
@@ -1145,7 +1151,8 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
       expect(isPidAlive(journaledWorkerPid!)).toBe(false);
       spawnedPid = undefined;
 
-      // Simulate a torn trailing journal line from SIGKILL.
+      // Capture committed journal bytes before simulating a torn trailing line from SIGKILL.
+      const committedPrefixBytes = readFileSync(journalPath);
       appendFileSync(journalPath, '{"seq":99,"type":"transition_comp');
 
       const statusDeadProc = await runCliAsync(["status", started.runId, "--json"], cliEnv);
@@ -1173,6 +1180,8 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
       expect(fakeT3.calls.filter((c) => c.toolName === "t3_thread_launch").length).toBe(1);
       assertWaitTargetedLaunchedRun(fakeT3.calls, fakeT3.launchedThreads[0]!, 2);
       const resumedWorkerPid = replayJournal(journalPath).state.workerPid!;
+      const resumedJournalBytes = readFileSync(journalPath);
+      expect(resumedJournalBytes.subarray(0, committedPrefixBytes.length).equals(committedPrefixBytes)).toBe(true);
       expect(readRawJournalRecords(journalPath)).toEqual(
         expectedRawRecords(
           started.runId,
