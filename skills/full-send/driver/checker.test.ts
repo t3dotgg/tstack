@@ -1068,7 +1068,7 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
       expect(continuationItemIds).toEqual([`${okRes.threadId}:submit:1`, `${okRes.threadId}:submit:3`]);
       expect(fakeT3.projects.size).toBe(0);
 
-      // S1d: Single valid submission returning a raw MCP content-block array passes.
+      // S1d: Single valid submission returning a raw MCP content-block array with T3's { runId } receipt passes.
       const singleArrayBrief = assembleBrief({
         runDir: run.runDir,
         expectedRequestSha256: run.requestSha256,
@@ -1083,7 +1083,7 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
           {
             status: "completed",
             output: approveOut,
-            toolOutput: [{ type: "text", text: JSON.stringify({ accepted: true, status: "accepted" }) }],
+            toolOutput: (rid: string) => [{ type: "text", text: JSON.stringify({ runId: rid }) }],
           },
         ],
       });
@@ -1101,7 +1101,8 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
       expect(singleArrayRes.output).toEqual(approveOut);
       expect(fakeT3.projects.size).toBe(0);
 
-      // S1e: Two valid submissions where one returns a raw MCP content-block array and one returns an object are rejected (observed 2).
+      // S1e: Two valid submissions where one returns a raw MCP content-block array ({ runId }) and one returns
+      // a wrapped { content: [{ type: "text", text: '{"runId":...}' }] } receipt are rejected (observed 2).
       const mixedTwoBrief = assembleBrief({
         runDir: run.runDir,
         expectedRequestSha256: run.requestSha256,
@@ -1116,12 +1117,14 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
           {
             status: "completed",
             output: blockerOut,
-            toolOutput: [{ type: "text", text: JSON.stringify({ accepted: true }) }],
+            toolOutput: (rid: string) => [{ type: "text", text: JSON.stringify({ runId: rid }) }],
           },
           {
             status: "completed",
             output: approveOut,
-            toolOutput: { isError: false, content: [{ type: "text", text: "Output accepted." }] },
+            toolOutput: (rid: string) => ({
+              content: [{ type: "text", text: JSON.stringify({ runId: rid }) }],
+            }),
           },
         ],
       });
@@ -1140,7 +1143,7 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
       ).rejects.toThrow(/Expected exactly 1 accepted t3_submit_output submission.*observed 2/u);
       expect(fakeT3.projects.size).toBe(0);
 
-      // S1f: Raw MCP content-block array containing an error block is NOT counted as accepted (observed 0).
+      // S1f: Raw MCP content-block array with { runId } AND an error block is rejected (error precedence; observed 0).
       const errorArrayBrief = assembleBrief({
         runDir: run.runDir,
         expectedRequestSha256: run.requestSha256,
@@ -1156,8 +1159,8 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
           {
             status: "completed",
             output: approveOut,
-            toolOutput: [
-              { type: "text", text: JSON.stringify({ accepted: true }) },
+            toolOutput: (rid: string) => [
+              { type: "text", text: JSON.stringify({ runId: rid }) },
               { type: "text", text: JSON.stringify({ isError: true, error: "schema rejected" }) },
             ],
           },
@@ -1177,6 +1180,48 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
         }),
       ).rejects.toThrow(/Expected exactly 1 accepted t3_submit_output submission.*observed 0/u);
       expect(fakeT3.projects.size).toBe(0);
+
+      // S1g: Direct, raw-array, and wrapped { isError: false, content } receipts with a WRONG runId are all rejected (observed 0).
+      const wrongReceiptRunCases: ReadonlyArray<{ readonly id: string; readonly toolOutput: unknown }> = [
+        { id: "s1-wrong-runid-direct", toolOutput: { runId: "wrong-run-id" } },
+        { id: "s1-wrong-runid-array", toolOutput: [{ type: "text", text: JSON.stringify({ runId: "wrong-run-id" }) }] },
+        {
+          id: "s1-wrong-runid-wrapped",
+          toolOutput: {
+            isError: false,
+            content: [{ type: "text", text: JSON.stringify({ runId: "wrong-run-id" }) }],
+          },
+        },
+      ];
+      for (const tc of wrongReceiptRunCases) {
+        const wrongRunBrief = assembleBrief({
+          runDir: run.runDir,
+          expectedRequestSha256: run.requestSha256,
+          role: "reviewer",
+          briefId: tc.id,
+          baseSha,
+          headSha,
+        });
+        fakeT3.setDefaultOutput(approveOut);
+        fakeT3.injectFault("t3_thread_launch", {
+          kind: "activity_submissions",
+          submissions: [{ status: "completed", output: approveOut, toolOutput: tc.toolOutput }],
+        });
+        await expect(
+          runChecker({
+            runId: "fs-s1-s2",
+            runDir: run.runDir,
+            repoRoot: repoDir,
+            role: "reviewer",
+            commitSha: headSha,
+            brief: wrongRunBrief,
+            lock,
+            capabilities: DEFAULT_FAKE_CAPABILITIES,
+            client,
+          }),
+        ).rejects.toThrow(/Expected exactly 1 accepted t3_submit_output submission.*observed 0/u);
+        expect(fakeT3.projects.size).toBe(0);
+      }
 
       // S2a: Omitting baseSha still rejects reviewer output whose reviewed_base disagrees with the verified brief.
       const wrongBaseBrief = assembleBrief({

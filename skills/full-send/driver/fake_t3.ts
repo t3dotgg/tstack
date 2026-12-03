@@ -354,16 +354,19 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
                 }
               }
               const pos = activityItems.length;
+              const subRunId = sub.runId ?? runId;
               const toolOutput: unknown =
                 sub.toolOutput !== undefined
-                  ? sub.toolOutput
+                  ? typeof sub.toolOutput === "function"
+                    ? (sub.toolOutput as (rid: string) => unknown)(subRunId)
+                    : sub.toolOutput
                   : sub.status === "completed"
-                    ? { isError: false, accepted: true }
+                    ? { runId: subRunId }
                     : { isError: true, error: "submission rejected" };
               activityItems.push({
                 position: pos,
                 itemId: `${threadId}:submit:${pos}`,
-                runId: sub.runId ?? runId,
+                runId: subRunId,
                 type: "dynamic_tool",
                 status: sub.status,
                 title: null,
@@ -403,7 +406,7 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
               text: JSON.stringify({
                 toolName: "t3-code.t3_submit_output",
                 input: { json: JSON.stringify(computedOutput) },
-                output: { isError: false, accepted: true },
+                output: { runId },
               }),
             });
           }

@@ -403,29 +403,35 @@ const REJECTION_TEXT_RE =
   /\b(?:rejected|not accepted|did not accept|cannot accept|invalid|validation error|schema error|did not fit|does not match|isError|failed|error)\b/iu;
 const ACCEPTANCE_TEXT_RE = /\b(?:accepted|submitted|recorded|stored)\b/iu;
 
-function hasObjectErrorFlag(obj: Record<string, unknown>): boolean {
+function hasObjectErrorFlag(obj: Record<string, unknown>, targetRunId: string): boolean {
   if (obj.isError === true || obj.accepted === false || obj.ok === false) return true;
   if (typeof obj.error === "string" && obj.error.trim().length > 0) return true;
   if (typeof obj.error === "object" && obj.error !== null) return true;
   if (typeof obj.status === "string" && /\b(?:rejected|error|failed|invalid)\b/iu.test(obj.status)) return true;
+  if (typeof obj.runId === "string" && obj.runId.trim().length > 0 && obj.runId.trim() !== targetRunId) return true;
   if (typeof obj.structuredContent === "object" && obj.structuredContent !== null && !Array.isArray(obj.structuredContent)) {
-    if (hasObjectErrorFlag(obj.structuredContent as Record<string, unknown>)) return true;
+    if (hasObjectErrorFlag(obj.structuredContent as Record<string, unknown>, targetRunId)) return true;
   }
   return false;
 }
 
-function hasExplicitAcceptanceReceipt(obj: Record<string, unknown>): boolean {
+function hasExplicitAcceptanceReceipt(obj: Record<string, unknown>, targetRunId: string): boolean {
+  if (typeof obj.runId === "string" && obj.runId.trim() === targetRunId) return true;
   if (obj.accepted === true || obj.ok === true || obj.isError === false) return true;
   if (typeof obj.status === "string" && ACCEPTED_STATUS_RE.test(obj.status.trim())) return true;
   if (typeof obj.structuredContent === "object" && obj.structuredContent !== null && !Array.isArray(obj.structuredContent)) {
-    if (hasExplicitAcceptanceReceipt(obj.structuredContent as Record<string, unknown>)) return true;
+    if (hasExplicitAcceptanceReceipt(obj.structuredContent as Record<string, unknown>, targetRunId)) return true;
   }
   return false;
 }
 
 type BlockDecodeVerdict = "accepted" | "rejected" | "none";
 
-function decodeContentBlockArray(blocks: ReadonlyArray<unknown>, depth = 0): BlockDecodeVerdict {
+function decodeContentBlockArray(
+  blocks: ReadonlyArray<unknown>,
+  targetRunId: string,
+  depth = 0,
+): BlockDecodeVerdict {
   if (depth > 3 || blocks.length === 0) return "none";
   let sawAccepted = false;
 
@@ -434,8 +440,8 @@ function decodeContentBlockArray(blocks: ReadonlyArray<unknown>, depth = 0): Blo
       return "rejected";
     }
     const b = block as Record<string, unknown>;
-    if (hasObjectErrorFlag(b)) return "rejected";
-    if (hasExplicitAcceptanceReceipt(b)) sawAccepted = true;
+    if (hasObjectErrorFlag(b, targetRunId)) return "rejected";
+    if (hasExplicitAcceptanceReceipt(b, targetRunId)) sawAccepted = true;
 
     if (typeof b.text === "string") {
       const trimmed = b.text.trim();
@@ -447,18 +453,18 @@ function decodeContentBlockArray(blocks: ReadonlyArray<unknown>, depth = 0): Blo
           return "rejected";
         }
         if (Array.isArray(inner)) {
-          const nested = decodeContentBlockArray(inner, depth + 1);
+          const nested = decodeContentBlockArray(inner, targetRunId, depth + 1);
           if (nested === "rejected") return "rejected";
           if (nested === "accepted") sawAccepted = true;
         } else if (typeof inner === "object" && inner !== null) {
           const innerObj = inner as Record<string, unknown>;
-          if (hasObjectErrorFlag(innerObj)) return "rejected";
+          if (hasObjectErrorFlag(innerObj, targetRunId)) return "rejected";
           if (Array.isArray(innerObj.content)) {
-            const nested = decodeContentBlockArray(innerObj.content, depth + 1);
+            const nested = decodeContentBlockArray(innerObj.content, targetRunId, depth + 1);
             if (nested === "rejected") return "rejected";
             if (nested === "accepted") sawAccepted = true;
           }
-          if (hasExplicitAcceptanceReceipt(innerObj)) sawAccepted = true;
+          if (hasExplicitAcceptanceReceipt(innerObj, targetRunId)) sawAccepted = true;
         } else {
           return "rejected";
         }
@@ -472,26 +478,26 @@ function decodeContentBlockArray(blocks: ReadonlyArray<unknown>, depth = 0): Blo
   return sawAccepted ? "accepted" : "none";
 }
 
-function decodeToolResultAcceptance(toolResult: unknown, depth = 0): boolean {
+function decodeToolResultAcceptance(toolResult: unknown, targetRunId: string, depth = 0): boolean {
   if (depth > 3 || toolResult === null || toolResult === undefined) return false;
   if (Array.isArray(toolResult)) {
-    return decodeContentBlockArray(toolResult, depth) === "accepted";
+    return decodeContentBlockArray(toolResult, targetRunId, depth) === "accepted";
   }
   if (typeof toolResult === "object") {
     const resObj = toolResult as Record<string, unknown>;
-    if (hasObjectErrorFlag(resObj)) return false;
+    if (hasObjectErrorFlag(resObj, targetRunId)) return false;
     if (Array.isArray(resObj.content)) {
-      const contentVerdict = decodeContentBlockArray(resObj.content, depth + 1);
+      const contentVerdict = decodeContentBlockArray(resObj.content, targetRunId, depth + 1);
       if (contentVerdict === "rejected") return false;
       if (contentVerdict === "accepted") return true;
     }
-    return hasExplicitAcceptanceReceipt(resObj);
+    return hasExplicitAcceptanceReceipt(resObj, targetRunId);
   }
   if (typeof toolResult === "string") {
     const trimmed = toolResult.trim();
     if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
       try {
-        return decodeToolResultAcceptance(JSON.parse(trimmed), depth + 1);
+        return decodeToolResultAcceptance(JSON.parse(trimmed), targetRunId, depth + 1);
       } catch {
         return false;
       }
@@ -502,13 +508,13 @@ function decodeToolResultAcceptance(toolResult: unknown, depth = 0): boolean {
   return false;
 }
 
-function isConfirmedAcceptedSubmission(item: ActivityItem, fullText: string): boolean {
+function isConfirmedAcceptedSubmission(item: ActivityItem, fullText: string, targetRunId: string): boolean {
   if (item.status !== "completed" || item.isError === true) return false;
   if (item.type === "output_submitted") {
     if (fullText.trim().startsWith("{")) {
       const parsed = JSON.parse(fullText) as unknown;
       if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
-        return !hasObjectErrorFlag(parsed as Record<string, unknown>);
+        return !hasObjectErrorFlag(parsed as Record<string, unknown>, targetRunId);
       }
     }
     return true;
@@ -526,7 +532,7 @@ function isConfirmedAcceptedSubmission(item: ActivityItem, fullText: string): bo
     return false;
   }
   const parsed = parsedRaw as Record<string, unknown>;
-  if (hasObjectErrorFlag(parsed)) return false;
+  if (hasObjectErrorFlag(parsed, targetRunId)) return false;
 
   const toolResult =
     parsed.output !== undefined
@@ -536,16 +542,16 @@ function isConfirmedAcceptedSubmission(item: ActivityItem, fullText: string): bo
         : parsed.response;
 
   if (toolResult !== undefined) {
-    return decodeToolResultAcceptance(toolResult);
+    return decodeToolResultAcceptance(toolResult, targetRunId);
   }
 
   if (Array.isArray(parsed.content)) {
-    const contentVerdict = decodeContentBlockArray(parsed.content);
+    const contentVerdict = decodeContentBlockArray(parsed.content, targetRunId);
     if (contentVerdict === "rejected") return false;
     if (contentVerdict === "accepted") return true;
   }
 
-  return hasExplicitAcceptanceReceipt(parsed);
+  return hasExplicitAcceptanceReceipt(parsed, targetRunId);
 }
 
 async function verifySingleAcceptedSubmission(
@@ -591,7 +597,7 @@ async function verifySingleAcceptedSubmission(
       if (fullText === undefined) {
         fullText = await readFullActivityItemText(client, threadId, item);
       }
-      if (isConfirmedAcceptedSubmission(item, fullText)) {
+      if (isConfirmedAcceptedSubmission(item, fullText, targetRunId)) {
         acceptedCount += 1;
       }
     }
