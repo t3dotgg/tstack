@@ -1,0 +1,423 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  authenticateHeadless,
+  decodeTokenClaims,
+  getFileModeOctal,
+  launchGuardedThread,
+  McpClient,
+  McpToolError,
+  type OrchestratorCapabilities,
+  resolveBun,
+  validateJsonSchema,
+  validateModelSelection,
+} from "./t3.ts";
+import { findMatchingCommandApproval, isExactCommandApproval } from "./proof.ts";
+
+function makeFakeToken(sid: string, expMs: number): string {
+  const payload = Buffer.from(JSON.stringify({ sid, exp: expMs, iat: Date.now() })).toString("base64url");
+  return `${payload}.fake_signature_value`;
+}
+
+describe("full-send driver T3 client (offline)", () => {
+  let tmpDir: string;
+  let server: ReturnType<typeof Bun.serve>;
+  let origin: string;
+  const registeredClients = new Map<string, ReadonlyArray<string>>();
+  const issuedCodes = new Map<string, { clientId: string; challenge: string; redirectUri: string; resource: string }>();
+  const activeMcpSessions = new Set<string>();
+  let lastToken = "";
+  let tokenCounter = 0;
+
+  beforeAll(() => {
+    tmpDir = mkdtempSync(join(tmpdir(), "tstack-driver-test-"));
+    server = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === "/oauth/mcp/register" && req.method === "POST") {
+          const body = (await req.json()) as { client_name?: string; redirect_uris?: string[] };
+          if (!body.redirect_uris?.length) {
+            return Response.json({ error: "invalid_redirect_uri" }, { status: 400 });
+          }
+          const clientId = `fake-client-${++tokenCounter}`;
+          registeredClients.set(clientId, [...body.redirect_uris]);
+          return Response.json({ client_id: clientId }, { status: 201 });
+        }
+        if (url.pathname === "/oauth/mcp/decision" && req.method === "POST") {
+          const body = (await req.json()) as {
+            authorization: {
+              client_id: string;
+              redirect_uri: string;
+              response_type?: string;
+              code_challenge: string;
+              code_challenge_method?: string;
+              state: string;
+              resource?: string;
+            };
+            decision: { _tag: string; code: string; access: string };
+          };
+          const allowedRedirects = registeredClients.get(body.authorization.client_id);
+          if (
+            !allowedRedirects ||
+            !allowedRedirects.includes(body.authorization.redirect_uri) ||
+            body.authorization.response_type !== "code" ||
+            body.authorization.code_challenge_method !== "S256" ||
+            !body.authorization.code_challenge ||
+            body.authorization.resource !== `${origin}/mcp`
+          ) {
+            return Response.json({ message: "invalid authorization request" }, { status: 400 });
+          }
+          if (body.decision._tag !== "pairing-code" || body.decision.code !== "valid-pairing-code") {
+            return Response.json({ message: "bad pairing code" }, { status: 400 });
+          }
+          const code = `auth-code-${++tokenCounter}`;
+          issuedCodes.set(code, {
+            clientId: body.authorization.client_id,
+            challenge: body.authorization.code_challenge,
+            redirectUri: body.authorization.redirect_uri,
+            resource: body.authorization.resource,
+          });
+          const cb = new URL(body.authorization.redirect_uri);
+          cb.searchParams.set("code", code);
+          cb.searchParams.set("state", body.authorization.state);
+          return Response.json({ redirectTo: cb.toString() });
+        }
+        if (url.pathname === "/oauth/mcp/token" && req.method === "POST") {
+          if (!(req.headers.get("content-type") ?? "").includes("application/x-www-form-urlencoded")) {
+            return Response.json({ error: "invalid_request" }, { status: 400 });
+          }
+          const form = new URLSearchParams(await req.text());
+          if (form.get("grant_type") !== "authorization_code") {
+            return Response.json({ error: "unsupported_grant_type" }, { status: 400 });
+          }
+          const code = form.get("code") ?? "";
+          const verifier = form.get("code_verifier") ?? "";
+          const pending = issuedCodes.get(code);
+          if (!pending) return Response.json({ error: "invalid_grant" }, { status: 400 });
+          issuedCodes.delete(code);
+          if (
+            form.get("client_id") !== pending.clientId ||
+            form.get("redirect_uri") !== pending.redirectUri ||
+            form.get("resource") !== pending.resource
+          ) {
+            return Response.json({ error: "invalid_grant" }, { status: 400 });
+          }
+          const expectedChallenge = createHash("sha256").update(verifier).digest("base64url");
+          if (expectedChallenge !== pending.challenge) {
+            return Response.json({ error: "invalid_grant" }, { status: 400 });
+          }
+          const expiresIn = 3600;
+          lastToken = makeFakeToken(`sess-${tokenCounter}`, Date.now() + expiresIn * 1000);
+          return Response.json({
+            access_token: lastToken,
+            token_type: "Bearer",
+            expires_in: expiresIn,
+            scope: "orchestration:read orchestration:operate",
+          });
+        }
+        if (url.pathname === "/mcp") {
+          if (req.headers.get("authorization") !== `Bearer ${lastToken}`) {
+            return Response.json({ error: "invalid_mcp_credential" }, { status: 401 });
+          }
+          if (req.method === "DELETE") {
+            const sid = req.headers.get("mcp-session-id") ?? "";
+            if (!activeMcpSessions.delete(sid)) return new Response(null, { status: 404 });
+            return new Response(null, { status: 204 });
+          }
+          const rpc = (await req.json()) as { id?: number; method: string; params?: Record<string, unknown> };
+          if (rpc.method === "initialize") {
+            const sid = `mcp-sess-${++tokenCounter}`;
+            activeMcpSessions.add(sid);
+            return Response.json(
+              { jsonrpc: "2.0", id: rpc.id, result: { protocolVersion: "2025-06-18", serverInfo: { name: "fake-t3" } } },
+              { headers: { "mcp-session-id": sid } },
+            );
+          }
+          if (rpc.method === "notifications/initialized") {
+            return new Response(null, { status: 202 });
+          }
+          const sid = req.headers.get("mcp-session-id") ?? "";
+          if (!activeMcpSessions.has(sid)) return new Response("unknown session", { status: 404 });
+          if (rpc.method === "tools/call") {
+            const name = String(rpc.params?.name ?? "");
+            const args = (rpc.params?.arguments ?? {}) as Record<string, unknown>;
+            if (name === "orchestrator_capabilities") {
+              return Response.json({
+                jsonrpc: "2.0",
+                id: rpc.id,
+                result: {
+                  structuredContent: {
+                    providers: [
+                      { providerInstanceId: "codex", canRunChildTask: true, models: [{ id: "gpt-6.2-sol" }] },
+                      {
+                        providerInstanceId: "grok",
+                        canRunChildTask: false,
+                        constraints: ["Provider instance is disabled."],
+                        models: [{ id: "grok-build" }],
+                      },
+                    ],
+                  },
+                },
+              });
+            }
+            if (name === "sse_tool") {
+              const payload = JSON.stringify({
+                jsonrpc: "2.0",
+                id: rpc.id,
+                result: { content: [{ type: "text", text: JSON.stringify({ ok: true, via: "sse" }) }] },
+              });
+              return new Response(`event: message\ndata: ${payload}\n\n`, {
+                headers: { "content-type": "text/event-stream" },
+              });
+            }
+            if (name === "failing_tool") {
+              return Response.json({
+                jsonrpc: "2.0",
+                id: rpc.id,
+                result: { isError: true, content: [{ type: "text", text: `rejected: ${String(args.reason ?? "bad")}` }] },
+              });
+            }
+          }
+          return Response.json({ jsonrpc: "2.0", id: rpc.id, error: { code: -32601, message: "not found" } });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    origin = `http://127.0.0.1:${server.port}`;
+  });
+
+  afterAll(() => {
+    server.stop(true);
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  test("resolveBun honors $BUN override and PATH without hardcoding /usr/local/bin/bun", () => {
+    expect(resolveBun({ BUN: "/custom/path/to/bun" })).toBe("/custom/path/to/bun");
+    const expectedBun = Bun.which("bun");
+    expect(expectedBun).not.toBeNull();
+    expect(resolveBun({})).toBe(expectedBun!);
+  });
+
+  test("decodeTokenClaims parses sid and expMs and rejects malformed tokens", () => {
+    const expMs = Date.now() + 3_600_000;
+    const claims = decodeTokenClaims(makeFakeToken("sid-123", expMs));
+    expect(claims.sid).toBe("sid-123");
+    expect(claims.expMs).toBe(expMs);
+    expect(() => decodeTokenClaims("not-a-valid-token")).toThrow();
+    expect(() => decodeTokenClaims(`${Buffer.from(JSON.stringify({ sid: "only-sid" })).toString("base64url")}.sig`)).toThrow();
+  });
+
+  test("authenticateHeadless completes PKCE OAuth, writes 0600 cache, and reuses cache without re-pairing", async () => {
+    const cachePath = join(tmpDir, "nested", "token.json");
+    let pairingCalls = 0;
+    const first = await authenticateHeadless({
+      origin,
+      cachePath,
+      createPairingCode: () => {
+        pairingCalls++;
+        return "valid-pairing-code";
+      },
+    });
+    expect(first.fromCache).toBe(false);
+    expect(pairingCalls).toBe(1);
+    expect(first.claims.sid).toStartWith("sess-");
+    expect(getFileModeOctal(cachePath)).toBe(0o600);
+
+    const second = await authenticateHeadless({
+      origin,
+      cachePath,
+      createPairingCode: () => {
+        throw new Error("should not be called when token is cached");
+      },
+    });
+    expect(second.fromCache).toBe(true);
+    expect(second.claims.sid).toBe(first.claims.sid);
+
+    const client = new McpClient({ mcpUrl: `${origin}/mcp`, token: second.token });
+    await client.initialize();
+    const caps = await client.callTool<OrchestratorCapabilities>("orchestrator_capabilities", {});
+    expect(caps.providers.length).toBe(2);
+
+    const sse = await client.callTool<{ ok: boolean; via: string }>("sse_tool", {});
+    expect(sse).toEqual({ ok: true, via: "sse" });
+
+    await expect(client.callTool("failing_tool", { reason: "grok-4.6 blocked" })).rejects.toBeInstanceOf(McpToolError);
+    await client.close();
+  });
+
+  test("validateModelSelection and launchGuardedThread reject grok-4.6 even when enabled & advertised, with zero MCP calls", async () => {
+    const caps: OrchestratorCapabilities = {
+      providers: [
+        { providerInstanceId: "codex", canRunChildTask: true, models: [{ id: "gpt-6.2-sol" }] },
+        { providerInstanceId: "grok", canRunChildTask: true, models: [{ id: "grok-4.6" }, { id: "grok-4.7" }] },
+        {
+          providerInstanceId: "disabled-grok",
+          canRunChildTask: false,
+          constraints: ["Provider instance is disabled."],
+          models: [{ id: "grok-build" }],
+        },
+      ],
+    };
+    expect(validateModelSelection({ provider: "codex", model: "gpt-6.2-sol" }, caps).ok).toBe(true);
+    expect(validateModelSelection({ provider: "grok", model: "grok-4.7" }, caps).ok).toBe(true);
+    const banned = validateModelSelection({ provider: "grok", model: "grok-4.6" }, caps);
+    expect(banned.ok).toBe(false);
+    if (!banned.ok) expect(banned.reason).toContain("Banned model 'grok-4.6'");
+    expect(validateModelSelection({ provider: "codex", model: "latest" }, caps).ok).toBe(false);
+    expect(validateModelSelection({ provider: "disabled-grok", model: "grok-build" }, caps).ok).toBe(false);
+    expect(validateModelSelection({ provider: "codex", model: "unknown-model" }, caps).ok).toBe(false);
+
+    const calls: Array<{ name: string; args?: Record<string, unknown> }> = [];
+    const countingClient = {
+      callTool: async (name: string, args?: Record<string, unknown>) => {
+        calls.push(structuredClone({ name, args }));
+        return { threadId: "t-1" };
+      },
+    };
+    await expect(
+      launchGuardedThread(countingClient, caps, {
+        title: "banned",
+        modelSelection: { provider: "grok", model: "grok-4.6" },
+      }),
+    ).rejects.toThrow("Banned model 'grok-4.6'");
+    expect(calls).toEqual([]);
+
+    const allowed = await launchGuardedThread(countingClient, caps, {
+      title: "allowed",
+      modelSelection: { provider: "grok", model: "grok-4.7" },
+    });
+    expect(allowed.threadId).toBe("t-1");
+    expect(calls).toEqual([
+      {
+        name: "t3_thread_launch",
+        args: {
+          title: "allowed",
+          modelSelection: { provider: "grok", model: "grok-4.7" },
+        },
+      },
+    ]);
+  });
+
+  test("validateJsonSchema enforces required keys, types, enums, and additionalProperties=false", () => {
+    const schema = {
+      type: "object" as const,
+      additionalProperties: false,
+      required: ["index", "status"],
+      properties: {
+        index: { type: "integer" as const },
+        status: { type: "string" as const, enum: ["ok"] },
+      },
+    };
+    expect(validateJsonSchema({ index: 1, status: "ok" }, schema).ok).toBe(true);
+    expect(validateJsonSchema({ index: 1.5, status: "ok" }, schema).ok).toBe(false);
+    expect(validateJsonSchema({ index: 1, status: "bad" }, schema).ok).toBe(false);
+    expect(validateJsonSchema({ index: 1, status: "ok", extra: true }, schema).ok).toBe(false);
+    expect(validateJsonSchema({ index: 1 }, schema).ok).toBe(false);
+  });
+
+  test("isExactCommandApproval matches only the exact requested command and rejects wrapped/suffixed/multiline commands", () => {
+    expect(
+      isExactCommandApproval(
+        "/bin/zsh -lc 'touch stall-check.txt'\ncwd /Volumes/Droid/tmp/row5",
+        "touch stall-check.txt",
+        ["/Volumes/Droid/tmp/row5"],
+      ),
+    ).toBe(true);
+    expect(
+      isExactCommandApproval(
+        "/bin/zsh -lc 'touch stall-check.txt' cwd /Volumes/Droid/tmp/row5",
+        "touch stall-check.txt",
+        ["/Volumes/Droid/tmp/row5"],
+      ),
+    ).toBe(true);
+    expect(isExactCommandApproval("touch stall-check.txt", "touch stall-check.txt")).toBe(true);
+    expect(
+      isExactCommandApproval(
+        '/bin/zsh -lc \'echo "touch stall-check.txt"\'\ncwd /tmp',
+        "touch stall-check.txt",
+        ["/tmp"],
+      ),
+    ).toBe(false);
+    expect(isExactCommandApproval('echo "touch stall-check.txt"', "touch stall-check.txt")).toBe(false);
+    expect(
+      isExactCommandApproval("/bin/zsh -lc 'touch stall-check.txt.bak'\ncwd /tmp", "touch stall-check.txt", ["/tmp"]),
+    ).toBe(false);
+    expect(
+      isExactCommandApproval("/bin/zsh -lc 'ls && touch stall-check.txt'\ncwd /tmp", "touch stall-check.txt", ["/tmp"]),
+    ).toBe(false);
+    expect(
+      isExactCommandApproval(
+        "touch stall-check.txt cwd /tmp && echo extra\ncwd /tmp",
+        "touch stall-check.txt",
+        ["/tmp"],
+      ),
+    ).toBe(false);
+    expect(
+      isExactCommandApproval(
+        "/bin/zsh -lc 'touch\nstall-check.txt'\ncwd /tmp",
+        "touch stall-check.txt",
+        ["/tmp"],
+      ),
+    ).toBe(false);
+  });
+
+  test("findMatchingCommandApproval requires shared native call id when falling back from a reason prompt", () => {
+    const runId = "run:1";
+    const matchingReqId = encodeURIComponent("runtime-request:provider:codex:native-request:call_abc123:uuid-1");
+    const otherReqId = encodeURIComponent("runtime-request:provider:codex:native-request:call_fileedit999:uuid-2");
+
+    // Matching native call id succeeds when approval text holds a justification reason.
+    expect(
+      findMatchingCommandApproval(
+        [
+          {
+            itemId: "turn-item:provider:codex:native-item:call_abc123",
+            runId,
+            type: "command_execution",
+            status: "running",
+            text: "$ /bin/zsh -lc 'touch stall-check.txt'",
+          },
+          {
+            itemId: `turn-item:runtime-request:${matchingReqId}`,
+            runId,
+            type: "approval_request",
+            status: "waiting",
+            text: "Allow touch stall-check.txt?",
+          },
+        ],
+        runId,
+        "touch stall-check.txt",
+        ["/tmp"],
+      ),
+    ).toBe("$ /bin/zsh -lc 'touch stall-check.txt' (id=call_abc123)");
+
+    // Unrelated file-edit approval alongside a running touch command must NOT match even if its text is exact.
+    expect(
+      findMatchingCommandApproval(
+        [
+          {
+            itemId: "turn-item:provider:codex:native-item:call_abc123",
+            runId,
+            type: "command_execution",
+            status: "running",
+            text: "$ /bin/zsh -lc 'touch stall-check.txt'",
+          },
+          {
+            itemId: `turn-item:runtime-request:${otherReqId}`,
+            runId,
+            type: "approval_request",
+            status: "waiting",
+            text: "touch stall-check.txt",
+          },
+        ],
+        runId,
+        "touch stall-check.txt",
+        ["/tmp"],
+      ),
+    ).toBeNull();
+  });
+});
