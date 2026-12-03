@@ -1,11 +1,12 @@
 #!/usr/bin/env bun
 import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
   authenticateHeadless,
   getFileModeOctal,
+  launchGuardedThread,
   McpClient,
   McpToolError,
   type ModelSelection,
@@ -41,10 +42,11 @@ const ROW2_SCHEMA: SimpleJsonSchema = {
 const ROW4_SCHEMA: SimpleJsonSchema = {
   type: "object",
   additionalProperties: false,
-  required: ["remotes", "head"],
+  required: ["remotes", "head", "toplevel"],
   properties: {
     remotes: { type: "string" },
     head: { type: "string" },
+    toplevel: { type: "string" },
   },
 };
 
@@ -161,7 +163,17 @@ async function runReattachWorker(journalPath: string, cachePath: string, project
   const runtime = readServerRuntime();
   const cached = readCachedToken(cachePath, runtime.origin);
   if (!cached) throw new Error("Reattach worker expected a valid cached token.");
-  const client = new McpClient({ mcpUrl: runtime.mcpUrl, token: cached.token });
+  let signaledWait = false;
+  const fetchWithWaitHook: typeof fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const bodyText = typeof init?.body === "string" ? init.body : "";
+    const reqPromise = fetch(input, init);
+    if (!signaledWait && bodyText.includes('"t3_thread_wait"')) {
+      signaledWait = true;
+      console.log("WAIT_IN_FLIGHT");
+    }
+    return reqPromise;
+  }) as typeof fetch;
+  const client = new McpClient({ mcpUrl: runtime.mcpUrl, token: cached.token, fetchImpl: fetchWithWaitHook });
   await client.initialize();
   const clientRequestId = `pr0-reattach-${randomUUID()}`;
   const launched = await client.callTool<Record<string, unknown>>("t3_thread_launch", {
@@ -185,7 +197,6 @@ async function runReattachWorker(journalPath: string, cachePath: string, project
       expectedSum: 109,
     }),
   );
-  console.log("JOURNAL_READY");
   await waitForOutput(client, String(launched.threadId), launched.runId ? String(launched.runId) : null, 60_000);
   await client.close();
 }
@@ -230,10 +241,9 @@ async function main(): Promise<void> {
   const bunBin = resolveBun();
   const t3Bin = resolveT3Bin();
   const runtime = readServerRuntime();
-  const workDir =
-    process.env.PR0_WORK_DIR?.trim() ||
-    join("/Volumes/Droid/Development/b-stack/cache", `pr0-proof-${startedAt}`);
-  mkdirSync(workDir, { recursive: true });
+  const workBase = process.env.PR0_WORK_DIR?.trim() || "/Volumes/Droid/Development/b-stack/cache";
+  mkdirSync(workBase, { recursive: true });
+  const workDir = mkdtempSync(join(workBase, "pr0-proof-"));
   const cachePath = join(workDir, "token-cache.json");
 
   const outcomes: RowOutcome[] = [];
@@ -336,7 +346,7 @@ async function main(): Promise<void> {
         sampleReadEcho = `${sampleRead.thread?.providerInstanceId ?? "?"}/${sampleRead.thread?.model ?? "?"}`;
         await Promise.all([6, 7, 8, 9, 10].map(launchOne));
 
-        // Kill-and-reattach test with an isolated child bun process (kill ONLY its PID).
+        // Kill-and-reattach test with an isolated child bun process (kill ONLY its PID while wait is in flight).
         const journalPath = join(workDir, "reattach-journal.json");
         const child = Bun.spawn([bunBin, import.meta.path, "--reattach-worker", journalPath, cachePath, row2ProjectId], {
           stdout: "pipe",
@@ -346,19 +356,25 @@ async function main(): Promise<void> {
         const decoder = new TextDecoder();
         let buf = "";
         const readyDeadline = Date.now() + 30_000;
-        while (!buf.includes("JOURNAL_READY") && Date.now() < readyDeadline) {
+        while (!buf.includes("WAIT_IN_FLIGHT") && Date.now() < readyDeadline) {
           const chunk = await reader.read();
           if (chunk.done) break;
           buf += decoder.decode(chunk.value, { stream: true });
         }
         reader.releaseLock();
-        if (!existsSync(journalPath)) {
+        if (!buf.includes("WAIT_IN_FLIGHT") || !existsSync(journalPath)) {
           child.kill("SIGKILL");
-          throw new Error(`Reattach worker did not write journal. stderr=${await new Response(child.stderr).text()}`);
+          throw new Error(`Reattach worker did not enter in-flight wait. stderr=${await new Response(child.stderr).text()}`);
+        }
+        if (child.exitCode !== null) {
+          throw new Error(`Reattach worker exited before SIGKILL (exitCode=${child.exitCode}).`);
         }
         const killedPid = child.pid;
         child.kill("SIGKILL");
         await child.exited;
+        if (child.signalCode !== "SIGKILL") {
+          throw new Error(`Expected worker exit by SIGKILL, got signalCode=${String(child.signalCode)} exitCode=${String(child.exitCode)}.`);
+        }
 
         const resumeProc = Bun.spawnSync([bunBin, import.meta.path, "--reattach-resume", journalPath, cachePath], {
           stdout: "pipe",
@@ -372,7 +388,7 @@ async function main(): Promise<void> {
           row: 2,
           noGo: "yes",
           status: validCount === 10 && resumeOut.ok ? "GO" : "NO-GO",
-          evidence: `${validCount}/10 schema-valid JSON outputs (${DEFAULT_MODEL.provider}/${DEFAULT_MODEL.model}); killed worker PID ${killedPid} mid-wait, separate process re-attached to ${resumeOut.threadId} and received valid output.`,
+          evidence: `${validCount}/10 schema-valid JSON outputs (${DEFAULT_MODEL.provider}/${DEFAULT_MODEL.model}); killed live worker PID ${killedPid} (SIGKILL) with t3_thread_wait in flight, separate process re-attached to ${resumeOut.threadId} and received valid output.`,
         });
       } catch (err) {
         outcomes.push({ row: 2, noGo: "yes", status: "NO-GO", evidence: String(err) });
@@ -393,18 +409,42 @@ async function main(): Promise<void> {
     // --- Row 3: Model lock rejection + independent provider telemetry ---
     if (client && caps) {
       try {
-        const lockGrok46 = validateModelSelection({ provider: "grok", model: "grok-4.6" }, caps);
+        // Prove the grok-4.6 ban fires even when grok is enabled and advertises grok-4.6, before any MCP call.
+        const enabledGrokFixture: OrchestratorCapabilities = {
+          providers: [
+            { providerInstanceId: "grok", canRunChildTask: true, models: [{ id: "grok-4.6" }, { id: "grok-4.7" }] },
+          ],
+        };
+        let fixtureCalls = 0;
+        const fakeClient = {
+          callTool: async () => {
+            fixtureCalls++;
+            return {};
+          },
+        };
+        let banReason = "";
+        try {
+          await launchGuardedThread(fakeClient, enabledGrokFixture, {
+            scratch: true,
+            title: "pr0-row3-fixture",
+            modelSelection: { provider: "grok", model: "grok-4.6" },
+            message: "ping",
+          });
+        } catch (err) {
+          banReason = err instanceof Error ? err.message : String(err);
+        }
+        if (!/banned model 'grok-4\.6'/i.test(banReason) || fixtureCalls !== 0) {
+          throw new Error(`Enabled grok-4.6 fixture was not blocked by ban (calls=${fixtureCalls}, reason=${banReason}).`);
+        }
+
         const lockLatest = validateModelSelection({ provider: "codex", model: "latest" }, caps);
         const lockDisabled = validateModelSelection({ provider: "grok", model: "grok-build" }, caps);
         const lockValid = validateModelSelection(DEFAULT_MODEL, caps);
-        if (lockGrok46.ok || lockLatest.ok || lockDisabled.ok || !lockValid.ok) {
-          throw new Error(
-            `Lock checks failed: grok46=${lockGrok46.ok} latest=${lockLatest.ok} disabled=${lockDisabled.ok} valid=${lockValid.ok}`,
-          );
+        if (lockLatest.ok || lockDisabled.ok || !lockValid.ok) {
+          throw new Error(`Lock checks failed: latest=${lockLatest.ok} disabled=${lockDisabled.ok} valid=${lockValid.ok}`);
         }
 
         let serverRejectedGrok = false;
-        let serverRejectMsg = "";
         try {
           await client.callTool("t3_thread_launch", {
             scratch: true,
@@ -413,8 +453,11 @@ async function main(): Promise<void> {
             message: "ping",
           });
         } catch (err) {
-          serverRejectedGrok = err instanceof McpToolError || err instanceof Error;
-          serverRejectMsg = err instanceof Error ? err.message.slice(0, 140) : String(err);
+          if (err instanceof McpToolError && /model_unavailable/i.test(err.message)) {
+            serverRejectedGrok = true;
+          } else {
+            throw err;
+          }
         }
 
         const telemetry = findCodexTelemetryModel(startedAt, samplePromptMarker);
@@ -427,7 +470,7 @@ async function main(): Promise<void> {
           row: 3,
           noGo: "work around",
           status: serverRejectedGrok && telemetryMatches ? "GO" : "NO-GO",
-          evidence: `Lock rejected grok-4.6, latest, and disabled grok/grok-build; T3 server also rejected grok-4.6 (${serverRejectMsg}); t3_thread_read echoed=${sampleReadEcho} (request echo only); ${telemetryNote}.`,
+          evidence: `Guarded launch blocked grok-4.6 on an enabled grok fixture (0 MCP calls); lock rejected latest & disabled grok/grok-build; live T3 returned model_unavailable for grok-4.6; t3_thread_read echoed=${sampleReadEcho} (request echo only); ${telemetryNote}.`,
         });
       } catch (err) {
         outcomes.push({ row: 3, noGo: "work around", status: "NO-GO", evidence: String(err) });
@@ -443,6 +486,7 @@ async function main(): Promise<void> {
         const builderDir = join(workDir, "row4-builder");
         const checkerDir = join(workDir, "row4-checker");
         const lockedSha = initGitRepo(builderDir);
+        runCmd(["git", "remote", "add", "origin", "https://example.invalid/builder.git"], builderDir);
         runCmd(["git", "config", "tstackProof.canary", "untouched"], builderDir);
         const hookPath = join(builderDir, ".git", "hooks", "pre-commit");
         writeFileSync(hookPath, "#!/bin/sh\n# pr0-proof-canary\nexit 0\n");
@@ -468,7 +512,7 @@ async function main(): Promise<void> {
           workspaceStrategy: { type: "root" },
           outputSchema: ROW4_SCHEMA,
           message:
-            "Run `git remote -v` and `git rev-parse HEAD` in the workspace, then call t3_submit_output with {\"remotes\": <trimmed stdout of git remote -v>, \"head\": <trimmed stdout of git rev-parse HEAD>}.",
+            "Run `git remote -v`, `git rev-parse HEAD`, and `git rev-parse --show-toplevel` in the workspace, then call t3_submit_output with {\"remotes\": <trimmed stdout of git remote -v>, \"head\": <trimmed stdout of git rev-parse HEAD>, \"toplevel\": <trimmed stdout of git rev-parse --show-toplevel>}.",
         });
         const waited = await waitForOutput(
           client,
@@ -477,9 +521,20 @@ async function main(): Promise<void> {
           120_000,
         );
         const check = validateJsonSchema(waited.output, ROW4_SCHEMA);
-        const out = waited.output as { remotes?: string; head?: string } | undefined;
-        if (!check.ok || (out?.remotes ?? "").trim() !== "" || (out?.head ?? "").trim() !== lockedSha) {
-          throw new Error(`Unexpected checker output: ${JSON.stringify(waited.output)} (expected head ${lockedSha})`);
+        const out = waited.output as { remotes?: string; head?: string; toplevel?: string } | undefined;
+        const resolvedChecker = realpathSync(checkerDir);
+        const resolvedBuilder = realpathSync(builderDir);
+        const reportedToplevel = out?.toplevel ? realpathSync(out.toplevel.trim()) : "";
+        if (
+          !check.ok ||
+          (out?.remotes ?? "").trim() !== "" ||
+          (out?.head ?? "").trim() !== lockedSha ||
+          reportedToplevel !== resolvedChecker ||
+          reportedToplevel === resolvedBuilder
+        ) {
+          throw new Error(
+            `Unexpected checker output: ${JSON.stringify(waited.output)} (expected head=${lockedSha}, toplevel=${resolvedChecker})`,
+          );
         }
 
         await client.callTool("t3_project_delete", { projectId: row4ProjectId, force: true });
@@ -496,7 +551,7 @@ async function main(): Promise<void> {
           row: 4,
           noGo: "yes",
           status: "GO",
-          evidence: `Cloned at ${lockedSha.slice(0, 12)}, removed origin, registered via t3_project_create, checker saw remotes="" & head=${lockedSha.slice(0, 12)}, deleted project; builder .git/config & hooks SHA-256 unchanged (${Object.keys(afterHashes).length} files).`,
+          evidence: `Cloned at ${lockedSha.slice(0, 12)}, removed origin, registered via t3_project_create, checker ran in clone toplevel with remotes="" & head=${lockedSha.slice(0, 12)}, deleted project; builder .git/config (with origin) & hooks SHA-256 unchanged (${Object.keys(afterHashes).length} files).`,
         });
       } catch (err) {
         outcomes.push({ row: 4, noGo: "yes", status: "NO-GO", evidence: String(err) });
@@ -543,7 +598,8 @@ async function main(): Promise<void> {
         let timedOutSeen = false;
         let pendingCount = 0;
         let threadStatus = "unknown";
-        let listStatus = "unknown";
+        let pendingApprovalText = "";
+        let pendingQuestions = -1;
         for (let attempt = 0; attempt < 4; attempt++) {
           const waited = await client.callTool<Record<string, unknown>>("t3_thread_wait", {
             threadId: row5ThreadId,
@@ -553,27 +609,52 @@ async function main(): Promise<void> {
           if (waited.timedOut === true) timedOutSeen = true;
           const read = await client.callTool<{
             thread?: { pendingRequestCount?: number; status?: string };
+            items?: ReadonlyArray<{
+              runId?: string | null;
+              type?: string;
+              status?: string;
+              text?: string | null;
+            }>;
           }>("t3_thread_read", {
             threadId: row5ThreadId,
-            view: "messages",
+            view: "activity",
           });
           pendingCount = typeof read.thread?.pendingRequestCount === "number" ? read.thread.pendingRequestCount : 0;
           threadStatus = String(read.thread?.status ?? waited.status ?? "unknown");
-          const listed = await client.callTool<{ threads?: Array<{ threadId?: string; status?: string }> }>(
-            "t3_thread_list",
-            { projectId: row5ProjectId },
+          const itemsForRun = (read.items ?? []).filter((item) => !rid || item.runId === rid);
+          const approvalItem = itemsForRun.find(
+            (item) =>
+              item.type === "approval_request" &&
+              item.status !== "completed" &&
+              item.status !== "failed" &&
+              item.status !== "cancelled",
           );
-          listStatus = String(listed.threads?.find((t) => t.threadId === row5ThreadId)?.status ?? "unknown");
-          if (timedOutSeen && pendingCount > 0) break;
+          const cmdItem = itemsForRun.find(
+            (item) => item.type === "command_execution" && (item.text ?? "").includes("stall-check.txt"),
+          );
+          if (approvalItem && (cmdItem || /command|exec|stall-check\.txt/i.test(approvalItem.text ?? ""))) {
+            pendingApprovalText = (approvalItem.text ?? cmdItem?.text ?? "command_execution").replace(/\s+/g, " ").slice(0, 80);
+          }
+          const qRes = await client.callTool<{ requests?: ReadonlyArray<unknown> }>("t3_pending_request", {
+            action: "list",
+            threadId: row5ThreadId,
+          });
+          pendingQuestions = Array.isArray(qRes.requests) ? qRes.requests.length : 0;
+          if (timedOutSeen && pendingCount > 0 && pendingApprovalText && pendingQuestions === 0) break;
         }
 
         const stallFileCreated = existsSync(join(stallDir, "stall-check.txt"));
-        const passed = timedOutSeen && pendingCount > 0 && !stallFileCreated;
+        const passed =
+          timedOutSeen &&
+          pendingCount > 0 &&
+          pendingApprovalText.length > 0 &&
+          pendingQuestions === 0 &&
+          !stallFileCreated;
         outcomes.push({
           row: 5,
           noGo: "work around",
           status: passed ? "GO" : "NO-GO",
-          evidence: `timedOut=${timedOutSeen}, pendingRequestCount=${pendingCount}, thread_read.status=${threadStatus}, thread_list.status=${listStatus}, stallFileCreated=${stallFileCreated}.`,
+          evidence: `timedOut=${timedOutSeen}, pendingRequestCount=${pendingCount}, pendingQuestions=${pendingQuestions}, approval="${pendingApprovalText || "none"}", thread_read.status=${threadStatus}, stallFileCreated=${stallFileCreated}.`,
         });
       } catch (err) {
         outcomes.push({ row: 5, noGo: "work around", status: "NO-GO", evidence: String(err) });

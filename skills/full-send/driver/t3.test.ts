@@ -7,6 +7,7 @@ import {
   authenticateHeadless,
   decodeTokenClaims,
   getFileModeOctal,
+  launchGuardedThread,
   McpClient,
   McpToolError,
   type OrchestratorCapabilities,
@@ -212,12 +213,13 @@ describe("full-send driver T3 client (offline)", () => {
     await client.close();
   });
 
-  test("validateModelSelection rejects grok-4.6, unpinned aliases, disabled providers, and unknown models", () => {
+  test("validateModelSelection and launchGuardedThread reject grok-4.6 even when enabled & advertised, with zero MCP calls", async () => {
     const caps: OrchestratorCapabilities = {
       providers: [
         { providerInstanceId: "codex", canRunChildTask: true, models: [{ id: "gpt-6.2-sol" }] },
+        { providerInstanceId: "grok", canRunChildTask: true, models: [{ id: "grok-4.6" }, { id: "grok-4.7" }] },
         {
-          providerInstanceId: "grok",
+          providerInstanceId: "disabled-grok",
           canRunChildTask: false,
           constraints: ["Provider instance is disabled."],
           models: [{ id: "grok-build" }],
@@ -225,11 +227,35 @@ describe("full-send driver T3 client (offline)", () => {
       ],
     };
     expect(validateModelSelection({ provider: "codex", model: "gpt-6.2-sol" }, caps).ok).toBe(true);
-    expect(validateModelSelection({ provider: "grok", model: "grok-4.6" }, caps).ok).toBe(false);
-    expect(validateModelSelection({ provider: "codex", model: "grok-4.6" }, caps).ok).toBe(false);
+    expect(validateModelSelection({ provider: "grok", model: "grok-4.7" }, caps).ok).toBe(true);
+    const banned = validateModelSelection({ provider: "grok", model: "grok-4.6" }, caps);
+    expect(banned.ok).toBe(false);
+    if (!banned.ok) expect(banned.reason).toContain("Banned model 'grok-4.6'");
     expect(validateModelSelection({ provider: "codex", model: "latest" }, caps).ok).toBe(false);
-    expect(validateModelSelection({ provider: "grok", model: "grok-build" }, caps).ok).toBe(false);
+    expect(validateModelSelection({ provider: "disabled-grok", model: "grok-build" }, caps).ok).toBe(false);
     expect(validateModelSelection({ provider: "codex", model: "unknown-model" }, caps).ok).toBe(false);
+
+    let mcpCalls = 0;
+    const countingClient = {
+      callTool: async () => {
+        mcpCalls++;
+        return { threadId: "t-1" };
+      },
+    };
+    await expect(
+      launchGuardedThread(countingClient, caps, {
+        title: "banned",
+        modelSelection: { provider: "grok", model: "grok-4.6" },
+      }),
+    ).rejects.toThrow("Banned model 'grok-4.6'");
+    expect(mcpCalls).toBe(0);
+
+    const allowed = await launchGuardedThread(countingClient, caps, {
+      title: "allowed",
+      modelSelection: { provider: "grok", model: "grok-4.7" },
+    });
+    expect(allowed.threadId).toBe("t-1");
+    expect(mcpCalls).toBe(1);
   });
 
   test("validateJsonSchema enforces required keys, types, enums, and additionalProperties=false", () => {

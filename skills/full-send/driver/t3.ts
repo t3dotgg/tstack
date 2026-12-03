@@ -472,6 +472,18 @@ export function validateModelSelection(
   return { ok: true };
 }
 
+export async function launchGuardedThread(
+  client: Pick<McpClient, "callTool">,
+  capabilities: OrchestratorCapabilities,
+  params: Record<string, unknown> & { readonly modelSelection: ModelSelection },
+): Promise<Record<string, unknown>> {
+  const verdict = validateModelSelection(params.modelSelection, capabilities);
+  if (!verdict.ok) {
+    throw new Error(`Model lock rejected launch: ${verdict.reason}`);
+  }
+  return client.callTool<Record<string, unknown>>("t3_thread_launch", params);
+}
+
 export interface SimpleJsonSchema {
   readonly type: "object";
   readonly required: ReadonlyArray<string>;
