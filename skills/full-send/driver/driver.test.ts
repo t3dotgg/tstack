@@ -241,25 +241,36 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
       new Response(proc.stdout).text(),
       new Response(proc.stderr).text(),
     ]);
-    return { exitCode, stdout, stderr };
+    return { pid: proc.pid, exitCode, stdout, stderr };
   }
 
   function readRawJournalRecords(journalPath: string): Array<{
     readonly seq: number;
+    readonly runId: string;
     readonly type: string;
     readonly stage: string;
     readonly transitionId: string;
+    readonly workerPid?: number;
   }> {
     return readFileSync(journalPath, "utf8")
       .split("\n")
       .filter((line) => line.trim().length > 0)
       .map((line) => {
-        const parsed = JSON.parse(line) as { seq: number; type: string; stage: string; transitionId: string };
+        const parsed = JSON.parse(line) as {
+          seq: number;
+          runId: string;
+          type: string;
+          stage: string;
+          transitionId: string;
+          payload?: { pid?: number };
+        };
         return {
           seq: parsed.seq,
+          runId: parsed.runId,
           type: parsed.type,
           stage: parsed.stage,
           transitionId: parsed.transitionId,
+          ...(parsed.type === "worker_started" ? { workerPid: parsed.payload?.pid } : {}),
         };
       });
   }
@@ -276,16 +287,25 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
     runId: string,
     events: ReadonlyArray<string>,
     workerPids: ReadonlyArray<number>,
-  ): Array<{ readonly seq: number; readonly type: string; readonly stage: string; readonly transitionId: string }> {
+  ): Array<{
+    readonly seq: number;
+    readonly runId: string;
+    readonly type: string;
+    readonly stage: string;
+    readonly transitionId: string;
+    readonly workerPid?: number;
+  }> {
     let workerIdx = 0;
     return events.map((ev, idx) => {
       const [type, stage] = ev.split(":");
       const pid = type === "worker_started" ? workerPids[workerIdx++]! : 0;
       return {
         seq: idx + 1,
+        runId,
         type: type!,
         stage: stage!,
         transitionId: expectedTransitionIdForEvent(runId, ev, pid),
+        ...(type === "worker_started" ? { workerPid: pid } : {}),
       };
     });
   }
@@ -876,9 +896,11 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
         expect(
           replayA.entries.map((e) => ({
             seq: e.seq,
+            runId: e.runId,
             type: e.type,
             stage: e.stage,
             transitionId: e.transitionId,
+            ...(e.type === "worker_started" ? { workerPid: e.payload.pid as number } : {}),
           })),
         ).toEqual(expectedRawRecords(init.runId, spec.expectedEvents, [killedWorkerPid]));
 
@@ -1170,6 +1192,7 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
       expect(statusAfter.requestSha256).toBe(independentDigest);
       expect(statusAfter.issueUrl).toBe("https://github.com/BrettHamlin/tstack/issues/41");
       expect(statusAfter.bunPath).toBe(Bun.which("bun")!);
+      expect(statusAfter.workerPid).toBe(resumeProc.pid);
       expect(statusAfter.truncatedTail).toBe(false);
 
       // Verify zero duplicate side effects: 1 issue created, 1 thread launched, exact journal records & wait args!
@@ -1179,7 +1202,6 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
       expect(fakeT3.launchedThreads.length).toBe(1);
       expect(fakeT3.calls.filter((c) => c.toolName === "t3_thread_launch").length).toBe(1);
       assertWaitTargetedLaunchedRun(fakeT3.calls, fakeT3.launchedThreads[0]!, 2);
-      const resumedWorkerPid = replayJournal(journalPath).state.workerPid!;
       const resumedJournalBytes = readFileSync(journalPath);
       expect(resumedJournalBytes.subarray(0, committedPrefixBytes.length).equals(committedPrefixBytes)).toBe(true);
       expect(readRawJournalRecords(journalPath)).toEqual(
@@ -1197,7 +1219,7 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
             "transition_started:ready",
             "transition_progress:ready",
           ]),
-          [journaledWorkerPid!, resumedWorkerPid],
+          [journaledWorkerPid!, resumeProc.pid],
         ),
       );
     } finally {
