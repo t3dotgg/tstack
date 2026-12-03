@@ -466,6 +466,23 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
           if (typeof args.message === "string") thread.messages.push(args.message);
           const runId = `fake-run-${++runSeq}`;
           thread.runId = runId;
+          if (outputHandler) {
+            thread.output = structuredClone(outputHandler(args));
+          }
+          const pos = thread.activityItems.length;
+          thread.activityItems.push({
+            position: pos,
+            itemId: `${threadId}:submit:${pos}`,
+            runId,
+            type: "dynamic_tool",
+            status: "completed",
+            title: null,
+            text: JSON.stringify({
+              toolName: "t3-code.t3_submit_output",
+              input: { json: JSON.stringify(thread.output) },
+              output: { runId },
+            }),
+          });
           if (clientRequestId) sendsByClientRequestId.set(clientRequestId, { threadId, runId });
           return ok({ threadId, runId, deduplicated: false });
         }

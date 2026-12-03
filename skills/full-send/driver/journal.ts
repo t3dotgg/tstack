@@ -17,10 +17,11 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import type { BuilderFindingResponse, ReviewerFinding } from "./schemas.ts";
 import type { ModelSelection } from "./t3.ts";
 
 export const SKELETON_STAGES = ["intake", "issue", "preflight", "ready"] as const;
-export const JOURNAL_STAGES = [...SKELETON_STAGES, "checker"] as const;
+export const JOURNAL_STAGES = [...SKELETON_STAGES, "checker", "key", "review"] as const;
 export type JournalStage = (typeof JOURNAL_STAGES)[number];
 
 export type JournalEventType =
@@ -35,6 +36,12 @@ export type JournalEventType =
   | "checker_completed"
   | "checker_failed"
   | "checker_cleaned_up"
+  | "key_stage_decided"
+  | "review_round_started"
+  | "review_round_completed"
+  | "builder_reply_recorded"
+  | "fix_completed"
+  | "stage_stopped"
   | "run_completed"
   | "run_failed";
 
@@ -118,6 +125,77 @@ export interface CheckerRunRecord {
   readonly error?: string;
 }
 
+export type KeyStageDecision = "skipped_no_contract" | "contract_required" | "key_writer_disagreement";
+
+export interface KeyWriterDecisionSummary {
+  readonly role: "key_writer_a" | "key_writer_b";
+  readonly family: string;
+  readonly provider: string;
+  readonly model: string;
+  readonly briefId: string;
+  readonly briefSha256: string;
+  readonly status: "contract" | "no_contract";
+  readonly oracleCommand: string | null;
+  readonly rules: ReadonlyArray<string>;
+  readonly reason: string;
+}
+
+export interface KeyStageRecord {
+  readonly decision: KeyStageDecision;
+  readonly baseSha: string;
+  readonly requestSha256: string;
+  readonly keyWriterA: KeyWriterDecisionSummary;
+  readonly keyWriterB: KeyWriterDecisionSummary;
+  readonly decidedSeq: number;
+  readonly decidedAt: string;
+}
+
+export interface ReviewFixRecord {
+  readonly previousHeadSha: string;
+  readonly newHeadSha: string;
+  readonly proofPassed: boolean;
+  readonly failureReason?: string;
+}
+
+export interface ReviewRoundRecord {
+  readonly round: number;
+  readonly baseSha: string;
+  readonly headSha: string;
+  readonly briefId?: string;
+  readonly briefSha256?: string;
+  readonly status: "started" | "completed";
+  readonly verdict?: "APPROVE" | "CHANGES";
+  readonly findings?: ReadonlyArray<ReviewerFinding>;
+  readonly builderReply?: ReadonlyArray<BuilderFindingResponse>;
+  readonly fix?: ReviewFixRecord;
+  readonly startedSeq: number;
+  readonly completedSeq?: number;
+}
+
+export interface StageStopRecord {
+  readonly stage: JournalStage;
+  readonly reason: string;
+  readonly roundsUsed?: number;
+  readonly headSha?: string;
+  readonly openFindings?: ReadonlyArray<ReviewerFinding>;
+  readonly details?: Readonly<Record<string, unknown>>;
+  readonly stoppedSeq: number;
+  readonly stoppedAt: string;
+}
+
+export interface ReviewLoopRecord {
+  readonly maxRounds?: number;
+  readonly baseSha?: string;
+  readonly currentHeadSha?: string;
+  readonly rounds: ReadonlyArray<ReviewRoundRecord>;
+  readonly approved?: {
+    readonly round: number;
+    readonly headSha: string;
+    readonly briefSha256: string;
+  };
+  readonly stopped?: StageStopRecord;
+}
+
 export interface ReplayedRunState {
   readonly runId: string;
   readonly status: "running" | "completed" | "failed";
@@ -147,6 +225,9 @@ export interface ReplayedRunState {
   readonly inFlightTransition?: InFlightTransition;
   readonly transitions: Readonly<Record<string, TransitionRecord>>;
   readonly checkers: Readonly<Record<string, CheckerRunRecord>>;
+  readonly keyStage?: KeyStageRecord;
+  readonly reviewLoop?: ReviewLoopRecord;
+  readonly stopped?: StageStopRecord;
 }
 
 export type NextAction =
@@ -193,6 +274,12 @@ const VALID_EVENT_TYPES = new Set<string>([
   "checker_completed",
   "checker_failed",
   "checker_cleaned_up",
+  "key_stage_decided",
+  "review_round_started",
+  "review_round_completed",
+  "builder_reply_recorded",
+  "fix_completed",
+  "stage_stopped",
   "run_completed",
   "run_failed",
 ]);
@@ -341,6 +428,29 @@ export function appendJournalEntry(journalPath: string, entry: JournalEntry): vo
     closeSync(fd);
   }
   chmodSync(journalPath, 0o600);
+}
+
+export function appendNextJournalEntry(
+  journalPath: string,
+  entry: Omit<JournalEntry, "seq" | "ts"> & { readonly ts?: string },
+): JournalEntry {
+  let nextSeq = 1;
+  if (existsSync(journalPath)) {
+    repairJournalTail(journalPath);
+    const parsed = parseJournalFile(journalPath);
+    nextSeq = (parsed.entries.at(-1)?.seq ?? 0) + 1;
+  }
+  const full: JournalEntry = {
+    seq: nextSeq,
+    ts: entry.ts ?? new Date().toISOString(),
+    runId: entry.runId,
+    type: entry.type,
+    stage: entry.stage,
+    transitionId: entry.transitionId,
+    payload: entry.payload,
+  };
+  appendJournalEntry(journalPath, full);
+  return full;
 }
 
 function isValidJournalEntry(raw: unknown, expectedSeq: number): raw is JournalEntry {
@@ -546,6 +656,41 @@ function mergeCheckerRecord(
   };
 }
 
+function parseKeyWriterSummary(
+  raw: unknown,
+  expectedRole: "key_writer_a" | "key_writer_b",
+): KeyWriterDecisionSummary | undefined {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
+  const o = raw as Record<string, unknown>;
+  if (
+    o.role !== expectedRole ||
+    typeof o.family !== "string" ||
+    typeof o.provider !== "string" ||
+    typeof o.model !== "string" ||
+    typeof o.briefId !== "string" ||
+    typeof o.briefSha256 !== "string" ||
+    (o.status !== "contract" && o.status !== "no_contract") ||
+    (o.oracleCommand !== null && typeof o.oracleCommand !== "string") ||
+    !Array.isArray(o.rules) ||
+    !o.rules.every((r) => typeof r === "string") ||
+    typeof o.reason !== "string"
+  ) {
+    return undefined;
+  }
+  return {
+    role: expectedRole,
+    family: o.family,
+    provider: o.provider,
+    model: o.model,
+    briefId: o.briefId,
+    briefSha256: o.briefSha256,
+    status: o.status,
+    oracleCommand: o.oracleCommand,
+    rules: [...(o.rules as string[])],
+    reason: o.reason,
+  };
+}
+
 export function replayJournal(journalPath: string): ReplayResult {
   const parsed = parseJournalFile(journalPath);
   if (parsed.entries.length === 0) {
@@ -582,6 +727,14 @@ export function replayJournal(journalPath: string): ReplayResult {
   let completedAt: string | undefined;
   let failedStage: JournalStage | undefined;
   let lastError: string | undefined;
+  let keyStage: KeyStageRecord | undefined;
+  let stopped: StageStopRecord | undefined;
+  let reviewMaxRounds: number | undefined;
+  let reviewBaseSha: string | undefined;
+  let reviewCurrentHeadSha: string | undefined;
+  let reviewApproved: ReviewLoopRecord["approved"];
+  let reviewStopped: StageStopRecord | undefined;
+  const reviewRounds = new Map<number, ReviewRoundRecord>();
 
   for (const entry of parsed.entries) {
     const p = entry.payload;
@@ -722,6 +875,153 @@ export function replayJournal(journalPath: string): ReplayResult {
         checkers[clientRequestId] = mergeCheckerRecord(checkers[clientRequestId], entry);
         break;
       }
+      case "key_stage_decided": {
+        const decision = p.decision;
+        const writerA = parseKeyWriterSummary(p.keyWriterA, "key_writer_a");
+        const writerB = parseKeyWriterSummary(p.keyWriterB, "key_writer_b");
+        if (
+          (decision === "skipped_no_contract" ||
+            decision === "contract_required" ||
+            decision === "key_writer_disagreement") &&
+          typeof p.baseSha === "string" &&
+          typeof p.requestSha256 === "string" &&
+          writerA &&
+          writerB
+        ) {
+          keyStage = {
+            decision,
+            baseSha: p.baseSha,
+            requestSha256: p.requestSha256,
+            keyWriterA: writerA,
+            keyWriterB: writerB,
+            decidedSeq: entry.seq,
+            decidedAt: entry.ts,
+          };
+        }
+        break;
+      }
+      case "review_round_started": {
+        const round = typeof p.round === "number" && Number.isInteger(p.round) && p.round >= 1 ? p.round : undefined;
+        if (round !== undefined) {
+          if (typeof p.maxRounds === "number" && Number.isInteger(p.maxRounds) && p.maxRounds >= 1) {
+            reviewMaxRounds = p.maxRounds;
+          }
+          const rBase = typeof p.baseSha === "string" ? p.baseSha : (reviewBaseSha ?? baseSha ?? "");
+          const rHead = typeof p.headSha === "string" ? p.headSha : (reviewCurrentHeadSha ?? "");
+          if (rBase) reviewBaseSha = rBase;
+          if (rHead) reviewCurrentHeadSha = rHead;
+          const prev = reviewRounds.get(round);
+          reviewRounds.set(round, {
+            round,
+            baseSha: rBase,
+            headSha: rHead,
+            ...(typeof p.briefId === "string" ? { briefId: p.briefId } : prev?.briefId ? { briefId: prev.briefId } : {}),
+            ...(typeof p.briefSha256 === "string"
+              ? { briefSha256: p.briefSha256 }
+              : prev?.briefSha256
+                ? { briefSha256: prev.briefSha256 }
+                : {}),
+            status: prev?.status ?? "started",
+            ...(prev?.verdict ? { verdict: prev.verdict } : {}),
+            ...(prev?.findings ? { findings: prev.findings } : {}),
+            ...(prev?.builderReply ? { builderReply: prev.builderReply } : {}),
+            ...(prev?.fix ? { fix: prev.fix } : {}),
+            startedSeq: prev?.startedSeq ?? entry.seq,
+            ...(prev?.completedSeq !== undefined ? { completedSeq: prev.completedSeq } : {}),
+          });
+        }
+        break;
+      }
+      case "review_round_completed": {
+        const round = typeof p.round === "number" && Number.isInteger(p.round) && p.round >= 1 ? p.round : undefined;
+        if (round !== undefined) {
+          const prev = reviewRounds.get(round);
+          const rBase = typeof p.baseSha === "string" ? p.baseSha : (prev?.baseSha ?? reviewBaseSha ?? baseSha ?? "");
+          const rHead = typeof p.headSha === "string" ? p.headSha : (prev?.headSha ?? reviewCurrentHeadSha ?? "");
+          const verdict = p.verdict === "APPROVE" || p.verdict === "CHANGES" ? p.verdict : undefined;
+          const briefId = typeof p.briefId === "string" ? p.briefId : prev?.briefId;
+          const briefSha256 = typeof p.briefSha256 === "string" ? p.briefSha256 : prev?.briefSha256;
+          const findings = Array.isArray(p.findings) ? (p.findings as ReadonlyArray<ReviewerFinding>) : prev?.findings;
+          if (rBase) reviewBaseSha = rBase;
+          if (rHead) reviewCurrentHeadSha = rHead;
+          reviewRounds.set(round, {
+            round,
+            baseSha: rBase,
+            headSha: rHead,
+            ...(briefId ? { briefId } : {}),
+            ...(briefSha256 ? { briefSha256 } : {}),
+            status: "completed",
+            ...(verdict ? { verdict } : {}),
+            ...(findings ? { findings } : {}),
+            ...(prev?.builderReply ? { builderReply: prev.builderReply } : {}),
+            ...(prev?.fix ? { fix: prev.fix } : {}),
+            startedSeq: prev?.startedSeq ?? entry.seq,
+            completedSeq: entry.seq,
+          });
+          if (verdict === "APPROVE" && rHead && briefSha256) {
+            reviewApproved = { round, headSha: rHead, briefSha256 };
+          }
+        }
+        break;
+      }
+      case "builder_reply_recorded": {
+        const round = typeof p.round === "number" && Number.isInteger(p.round) && p.round >= 1 ? p.round : undefined;
+        if (round !== undefined && Array.isArray(p.responses)) {
+          const prev = reviewRounds.get(round);
+          if (prev) {
+            reviewRounds.set(round, {
+              ...prev,
+              builderReply: p.responses as ReadonlyArray<BuilderFindingResponse>,
+            });
+          }
+        }
+        break;
+      }
+      case "fix_completed": {
+        const round = typeof p.round === "number" && Number.isInteger(p.round) && p.round >= 1 ? p.round : undefined;
+        if (
+          round !== undefined &&
+          typeof p.previousHeadSha === "string" &&
+          typeof p.newHeadSha === "string" &&
+          typeof p.proofPassed === "boolean"
+        ) {
+          const prev = reviewRounds.get(round);
+          const fix: ReviewFixRecord = {
+            previousHeadSha: p.previousHeadSha,
+            newHeadSha: p.newHeadSha,
+            proofPassed: p.proofPassed,
+            ...(typeof p.failureReason === "string" ? { failureReason: p.failureReason } : {}),
+          };
+          if (prev) {
+            reviewRounds.set(round, { ...prev, fix });
+          }
+          if (fix.proofPassed && fix.newHeadSha) {
+            reviewCurrentHeadSha = fix.newHeadSha;
+          }
+        }
+        break;
+      }
+      case "stage_stopped": {
+        if (typeof p.reason === "string" && p.reason.length > 0) {
+          const stopRec: StageStopRecord = {
+            stage: entry.stage,
+            reason: p.reason,
+            ...(typeof p.roundsUsed === "number" ? { roundsUsed: p.roundsUsed } : {}),
+            ...(typeof p.headSha === "string" ? { headSha: p.headSha } : {}),
+            ...(Array.isArray(p.openFindings) ? { openFindings: p.openFindings as ReadonlyArray<ReviewerFinding> } : {}),
+            ...(typeof p.details === "object" && p.details !== null && !Array.isArray(p.details)
+              ? { details: p.details as Readonly<Record<string, unknown>> }
+              : {}),
+            stoppedSeq: entry.seq,
+            stoppedAt: entry.ts,
+          };
+          stopped = stopRec;
+          if (entry.stage === "review") {
+            reviewStopped = stopRec;
+          }
+        }
+        break;
+      }
       case "run_completed": {
         status = "completed";
         completedAt = entry.ts;
@@ -772,6 +1072,19 @@ export function replayJournal(journalPath: string): ReplayResult {
     }
   }
 
+  const orderedReviewRounds = [...reviewRounds.values()].sort((a, b) => a.round - b.round);
+  const reviewLoop: ReviewLoopRecord | undefined =
+    orderedReviewRounds.length > 0 || reviewStopped !== undefined || reviewApproved !== undefined
+      ? {
+          ...(reviewMaxRounds !== undefined ? { maxRounds: reviewMaxRounds } : {}),
+          ...(reviewBaseSha ? { baseSha: reviewBaseSha } : {}),
+          ...(reviewCurrentHeadSha ? { currentHeadSha: reviewCurrentHeadSha } : {}),
+          rounds: orderedReviewRounds,
+          ...(reviewApproved ? { approved: reviewApproved } : {}),
+          ...(reviewStopped ? { stopped: reviewStopped } : {}),
+        }
+      : undefined;
+
   return {
     state: {
       runId: first.runId,
@@ -802,6 +1115,9 @@ export function replayJournal(journalPath: string): ReplayResult {
       inFlightTransition,
       transitions,
       checkers,
+      ...(keyStage ? { keyStage } : {}),
+      ...(reviewLoop ? { reviewLoop } : {}),
+      ...(stopped ? { stopped } : {}),
     },
     nextAction,
     truncatedTail: parsed.truncatedTail,
