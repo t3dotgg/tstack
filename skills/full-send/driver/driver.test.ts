@@ -864,15 +864,17 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
           expectedPostRecoveryEvents(spec.expectedEvents),
         );
 
-        // Resuming an already completed run is an idempotent no-op (journal stays byte-for-byte identical).
+        // Resuming an already completed run is an idempotent no-op (journal stays byte-for-byte identical, zero new T3 calls).
         const journalBeforeSecondResume = readFileSync(init.runPaths.journalPath);
+        const callsBeforeSecondResume = fakeT3.calls.length;
         const secondResume = await runDriver(init.runId, {
           stateDir,
           mcpUrl: fakeT3.mcpUrl,
           token: fakeT3.token,
           issueFiler: new GhIssueFiler({ ghBin: fakeGh }),
         });
-        expect(secondResume.status).toBe("completed");
+        expect(secondResume).toEqual(resumed);
+        expect(fakeT3.calls.length).toBe(callsBeforeSecondResume);
         expect(readFileSync(init.runPaths.journalPath).equals(journalBeforeSecondResume)).toBe(true);
         expect(readGhCreateCalls(ghDbPath)).toBe(1);
         expect(fakeT3.launchedThreads.length).toBe(1);
