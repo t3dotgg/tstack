@@ -2,7 +2,6 @@ import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CLAIMS_HEADING } from "./brief.ts";
 import { DEFAULT_FAKE_CAPABILITIES, startFakeT3Server } from "./fake_t3.ts";
 import {
   captureRequestVerbatim,
@@ -12,7 +11,6 @@ import {
 } from "./journal.ts";
 import { loadLockFile, type LockFile, readLockFileRaw, validateLockFile } from "./lock.ts";
 import {
-  BUILDER_REPLY_OUTPUT_SCHEMA,
   BuilderReplyValidationError,
   type ReviewerFinding,
   type ReviewerOutput,
@@ -315,7 +313,7 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
           expect(prompt.startsWith(SAMPLE_REQUEST)).toBe(true);
           expect(prompt.toLowerCase()).not.toContain("skip answer key");
           expect(prompt.toLowerCase()).not.toContain("no contract needed");
-          expect(prompt.toLowerCase()).not.toContain(CLAIMS_HEADING.toLowerCase());
+          expect(prompt.toLowerCase()).not.toContain("builder's claims: unverified, challenge them");
         }
 
         // Durable journal replay & idempotency
@@ -608,9 +606,28 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
 
       expect(fixCalls).toBe(0);
 
-      // Verify t3_thread_send used BUILDER_REPLY_OUTPUT_SCHEMA and t3_thread_wait used untilOutput: true.
+      // Verify t3_thread_send used the exact strict builder-reply schema (independent literal) and untilOutput: true.
       const sendCall = fake.calls.find((c) => c.toolName === "t3_thread_send");
-      expect(sendCall?.args.outputSchema).toEqual(BUILDER_REPLY_OUTPUT_SCHEMA);
+      expect(sendCall?.args.outputSchema).toEqual({
+        type: "object",
+        additionalProperties: false,
+        required: ["responses"],
+        properties: {
+          responses: {
+            type: "array",
+            items: {
+              type: "object",
+              additionalProperties: false,
+              required: ["finding_id", "action", "reason"],
+              properties: {
+                finding_id: { type: "string" },
+                action: { type: "string", enum: ["fix", "dispute", "decline"] },
+                reason: { type: "string" },
+              },
+            },
+          },
+        },
+      });
       const builderWait = fake.calls.find(
         (c) => c.toolName === "t3_thread_wait" && c.args.threadId === builderThreadId,
       );
