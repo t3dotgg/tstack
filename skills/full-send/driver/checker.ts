@@ -2119,6 +2119,8 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
     let preserveProjectOnDefer = existing?.projectPreserved === true;
     let attemptInterrupted = existing?.interrupted === true;
     let repairRequested = existing?.repairRequested === true;
+    const resumedWithUncertainRepairDispatch =
+      existing?.repairRequested === true && !existing?.repairRunId && existing?.repairDispatched !== false;
     let repairDispatched =
       existing?.repairDispatched === true ||
       (existing?.repairRequested === true && existing?.repairDispatched === undefined && !existing?.repairRunId);
@@ -2632,39 +2634,65 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
 
           let sentRunId: string | undefined;
           let lastSendErr: unknown;
-          for (let sendTry = 0; sendTry < 2; sendTry += 1) {
-            if (repairDispatched) {
-              const recoveredRunId = await tryReconcileCommittedRepair();
-              if (recoveredRunId) {
-                sentRunId = recoveredRunId;
-                break;
-              }
-            }
-            try {
-              const res = await sendOnce();
-              const candidateRunId = typeof res.runId === "string" && res.runId.trim() ? res.runId.trim() : "";
-              if (candidateRunId) {
-                sentRunId = candidateRunId;
-                break;
-              }
-              lastSendErr = new Error(
-                `t3_thread_send repair for checker '${role}' thread '${threadId}' returned no runId.`,
-              );
-            } catch (sendErr) {
-              if (
-                sendErr instanceof CheckerCapExceededError ||
-                sendErr instanceof TokenExpiredError ||
-                sendErr instanceof WaitAbortedError
-              ) {
-                throw sendErr;
-              }
-              lastSendErr = sendErr;
-            }
-          }
-          if (!sentRunId && repairDispatched) {
+          if (resumedWithUncertainRepairDispatch) {
+            // S1: A prior session already forwarded t3_thread_send without receiving runId.
+            // Because T3 scopes send deduplication to the authenticated client session, NEVER
+            // resend under a new session if delivery is not yet visible in the thread transcript;
+            // either recover the committed repair runId or stop resumably while delivery is uncertain.
             const recoveredRunId = await tryReconcileCommittedRepair();
             if (recoveredRunId) {
               sentRunId = recoveredRunId;
+            } else {
+              throw new ThreadStalledError({
+                stopReason: "wait_timeout",
+                threadId: threadId!,
+                pendingRequestCount: 0,
+                stage: `checker:${role}`,
+                question:
+                  `Previous session dispatched repair turn (clientRequestId=${repairCid}) for checker '${role}' ` +
+                  `on thread '${threadId}', but delivery is not yet visible in the thread transcript. ` +
+                  `Refusing to resend under a new session to avoid duplicate repairs; wait briefly or inspect ` +
+                  `thread '${threadId}' in T3 Code, then run \`fullsend resume ${params.runId}\`.`,
+                message:
+                  `Repair turn delivery is uncertain after session reauthentication for checker '${role}' ` +
+                  `thread '${threadId}' (repairClientRequestId=${repairCid}); refusing duplicate send.`,
+              });
+            }
+          } else {
+            for (let sendTry = 0; sendTry < 2; sendTry += 1) {
+              if (repairDispatched) {
+                const recoveredRunId = await tryReconcileCommittedRepair();
+                if (recoveredRunId) {
+                  sentRunId = recoveredRunId;
+                  break;
+                }
+              }
+              try {
+                const res = await sendOnce();
+                const candidateRunId = typeof res.runId === "string" && res.runId.trim() ? res.runId.trim() : "";
+                if (candidateRunId) {
+                  sentRunId = candidateRunId;
+                  break;
+                }
+                lastSendErr = new Error(
+                  `t3_thread_send repair for checker '${role}' thread '${threadId}' returned no runId.`,
+                );
+              } catch (sendErr) {
+                if (
+                  sendErr instanceof CheckerCapExceededError ||
+                  sendErr instanceof TokenExpiredError ||
+                  sendErr instanceof WaitAbortedError
+                ) {
+                  throw sendErr;
+                }
+                lastSendErr = sendErr;
+              }
+            }
+            if (!sentRunId && repairDispatched) {
+              const recoveredRunId = await tryReconcileCommittedRepair();
+              if (recoveredRunId) {
+                sentRunId = recoveredRunId;
+              }
             }
           }
           if (!sentRunId) {
@@ -2677,19 +2705,20 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
           const progressAtMs = dispatchProgressMs ?? nowFn();
 
           // Sample thread-wide itemCount right after repair dispatch so pre-repair items never count
-          // as progress on the repair turn (including after crash-resume). If sampling fails or is
-          // interrupted, persist baselinePending=true instead of guessing or inheriting pre-repair
-          // itemCount; waitWithStallDetection will establish the baseline on its first successful read
-          // without resetting lastProgressAt.
+          // as progress on the repair turn (including after crash-resume). Bound the read by the
+          // remaining wall budget as well as CAP_RECOVERY_RPC_TIMEOUT_MS, and if interrupted or
+          // failed, persist baselinePending=true instead of guessing or inheriting pre-repair items.
           let baselineItemCount: number | undefined;
           let baselinePending = false;
           try {
-            const snap = await raceWithShortTimeout(
-              inspectThreadStallState(client, threadId!, sentRunId),
-              CAP_RECOVERY_RPC_TIMEOUT_MS,
-              "t3_thread_read(repair-baseline)",
-              params.scheduleTimer,
-              params.signal ? { signal: params.signal, threadId: threadId!, stage: `checker:${role}` } : undefined,
+            const snap = await raceWithAbortAndWall(
+              raceWithShortTimeout(
+                inspectThreadStallState(client, threadId!, sentRunId),
+                CAP_RECOVERY_RPC_TIMEOUT_MS,
+                "t3_thread_read(repair-baseline)",
+                params.scheduleTimer,
+                params.signal ? { signal: params.signal, threadId: threadId!, stage: `checker:${role}` } : undefined,
+              ),
             );
             if (snap.itemCount !== undefined) {
               baselineItemCount = snap.itemCount;
@@ -2697,7 +2726,11 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
               baselinePending = true;
             }
           } catch (snapErr) {
-            if (snapErr instanceof TokenExpiredError || snapErr instanceof WaitAbortedError) {
+            if (
+              snapErr instanceof CheckerCapExceededError ||
+              snapErr instanceof TokenExpiredError ||
+              snapErr instanceof WaitAbortedError
+            ) {
               // Repair runId is already known; persist it with baselinePending=true before propagating.
               appendNextCheckerJournal(journalPath, params.runId, "checker_no_output_repair_requested", clientRequestId, {
                 role,
