@@ -962,6 +962,77 @@ const TERMINAL_INTERRUPT_STATUSES = new Set([
 ]);
 
 const ACTIVE_CHECKER_STATUSES = new Set(["preparing", "queued", "starting", "running", "waiting"]);
+const INTERRUPT_CONFIRM_TIMEOUT_MS = 5_000;
+
+function raceWithShortTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  label: string,
+  scheduleTimer?: (callback: () => void, delayMs: number) => () => void,
+): Promise<T> {
+  const schedule =
+    scheduleTimer ??
+    ((cb: () => void, ms: number): (() => void) => {
+      const t = setTimeout(cb, ms);
+      return () => clearTimeout(t);
+    });
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const cancel = schedule(() => {
+      if (settled) return;
+      settled = true;
+      promise.catch(() => {});
+      reject(new Error(`${label} timed out after ${timeoutMs}ms.`));
+    }, timeoutMs);
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        cancel();
+        resolve(value);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        cancel();
+        reject(err);
+      },
+    );
+  });
+}
+
+async function discoverThreadIdInProject(
+  client: McpToolCaller,
+  projectId: string,
+  expectedTitle?: string,
+  scheduleTimer?: (callback: () => void, delayMs: number) => () => void,
+): Promise<string | undefined> {
+  try {
+    const res = await raceWithShortTimeout(
+      client.callTool("t3_thread_list", { projectId, limit: 20 }),
+      INTERRUPT_CONFIRM_TIMEOUT_MS,
+      "t3_thread_list",
+      scheduleTimer,
+    );
+    const list = Array.isArray((res as { threads?: unknown }).threads)
+      ? ((res as { threads: ReadonlyArray<Record<string, unknown>> }).threads)
+      : [];
+    const byTitle = expectedTitle
+      ? list.find((t) => typeof t.title === "string" && t.title === expectedTitle)
+      : undefined;
+    const picked = byTitle ?? list[0];
+    const id =
+      typeof picked?.threadId === "string" && picked.threadId.trim()
+        ? picked.threadId.trim()
+        : typeof picked?.id === "string" && picked.id.trim()
+          ? picked.id.trim()
+          : undefined;
+    return id;
+  } catch (err) {
+    if (err instanceof TokenExpiredError) throw err;
+    return undefined;
+  }
+}
 
 async function requestAndConfirmInterrupt(
   client: McpToolCaller,
@@ -970,6 +1041,8 @@ async function requestAndConfirmInterrupt(
     readonly runId?: string;
     readonly reason: string;
     readonly clientRequestId: string;
+    readonly confirmTimeoutMs?: number;
+    readonly scheduleTimer?: (callback: () => void, delayMs: number) => () => void;
   },
 ): Promise<{ readonly interrupted: boolean; readonly interruptError?: string }> {
   const res = await interruptThread(client, {
@@ -983,9 +1056,15 @@ async function requestAndConfirmInterrupt(
     return { interrupted: true };
   }
   // Live T3 returns `status: "interrupt_requested"` while stop is still in flight; verify
-  // whether the thread reached a terminal state before marking interrupted=true.
+  // whether the thread reached a terminal state within a short bounded timeout so cleanup
+  // (project deletion) can never stall indefinitely on a hung read.
   try {
-    const inspected = await inspectThreadStallState(client, params.threadId, params.runId);
+    const inspected = await raceWithShortTimeout(
+      inspectThreadStallState(client, params.threadId, params.runId),
+      params.confirmTimeoutMs ?? INTERRUPT_CONFIRM_TIMEOUT_MS,
+      "interrupt confirmation read",
+      params.scheduleTimer,
+    );
     const effective = inspected.runStatus ?? inspected.threadStatus;
     if (
       inspected.inspected &&
@@ -1388,27 +1467,31 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
           });
           launchWallPromise.catch(() => {});
 
+          const makeLaunchWallErr = (startMs: number): CheckerCapExceededError =>
+            new CheckerCapExceededError({
+              capKind: "wall_timeout",
+              threadId: "",
+              elapsedMs: nowFn() - startMs,
+              capMs: wallTimeoutMs!,
+              stage: `checker:${role}`,
+            });
+
           const armLaunchWallTimer = (startMs: number): void => {
-            if (launchWallArmed || !useLaunchWallTimer || wallTimeoutMs === undefined) return;
-            launchWallArmed = true;
+            if (wallTimeoutMs === undefined) return;
             const remaining = startMs + wallTimeoutMs - nowFn();
-            const makeWallErr = (): CheckerCapExceededError =>
-              new CheckerCapExceededError({
-                capKind: "wall_timeout",
-                threadId: "",
-                elapsedMs: nowFn() - startMs,
-                capMs: wallTimeoutMs,
-                stage: `checker:${role}`,
-              });
+            // Enforce wall deadline synchronously BEFORE forwarding launch so an already-expired
+            // launch never creates an expired thread on T3.
             if (remaining <= 0) {
-              launchWallReject?.(makeWallErr());
-              return;
+              throw makeLaunchWallErr(startMs);
             }
+            if (launchWallArmed || !useLaunchWallTimer) return;
+            launchWallArmed = true;
             cancelLaunchWallTimer = scheduleLaunchTimer(() => {
-              launchWallReject?.(makeWallErr());
+              launchWallReject?.(makeLaunchWallErr(startMs));
             }, remaining);
           };
 
+          const expectedLaunchTitle = `fullsend-${role}-${brief.briefId}${attemptNumber > 1 ? `-a${attemptNumber}` : ""}`;
           const persistDispatchBeforeForward = (): void => {
             if (!dispatchPersisted) {
               // Recover start time from a legacy pre-Fix-D project-bearing checker_prepared entry
@@ -1455,7 +1538,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
               capabilities,
               {
                 projectId,
-                title: `fullsend-${role}-${brief.briefId}${attemptNumber > 1 ? `-a${attemptNumber}` : ""}`,
+                title: expectedLaunchTitle,
                 modelSelection: pinnedModelSelection,
                 runtimeMode: params.runtimeMode ?? "auto",
                 workspaceStrategy: { type: "root" },
@@ -1586,6 +1669,15 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
           retainForResume = false;
           // Fix D (R-P5 / S2): journal checker_capped BEFORE calling t3_thread_interrupt so a crash
           // after interrupt ack still recovers cleanly to attempt 2 instead of reattaching to a killed thread.
+          // If launch timed out before returning threadId, check t3_thread_list(projectId) so any
+          // server-accepted thread still gets a targeted interrupt + terminal confirmation before project deletion.
+          if (!threadId && projectId) {
+            const expectedTitle = `fullsend-${role}-${brief.briefId}${attemptNumber > 1 ? `-a${attemptNumber}` : ""}`;
+            const discovered = await discoverThreadIdInProject(client, projectId, expectedTitle, params.scheduleTimer);
+            if (discovered) {
+              threadId = discovered;
+            }
+          }
           const capPayloadBase = {
             role,
             briefId: brief.briefId,
@@ -1620,6 +1712,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
                 runId: threadRunId,
                 reason: err.message,
                 clientRequestId: `${clientRequestId}:interrupt`,
+                scheduleTimer: params.scheduleTimer,
               });
               interrupted = outcome.interrupted;
               interruptError = outcome.interruptError;
@@ -1636,7 +1729,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
               interruptError = intErr instanceof Error ? intErr.message : String(intErr);
             }
           } else {
-            interruptError = "t3_thread_launch timed out before returning a threadId; project deletion required for cleanup.";
+            interruptError = "t3_thread_launch timed out before creating a thread; project deletion completes cleanup.";
           }
           appendNextCheckerJournal(journalPath, params.runId, "checker_capped", clientRequestId, {
             ...capPayloadBase,

@@ -719,6 +719,25 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
           });
         }
 
+        case "t3_thread_list": {
+          const projectId = typeof args.projectId === "string" ? args.projectId : undefined;
+          const matching = [...threads.values()]
+            .filter((t) => !projectId || t.projectId === projectId)
+            .map((t) => ({
+              threadId: t.threadId,
+              projectId: t.projectId,
+              title: t.title,
+              status: t.transientStatus ?? t.status,
+              latestRunId: t.runId,
+            }));
+          return ok({
+            projectId: projectId ?? null,
+            threads: matching,
+            nextCursor: null,
+            total: matching.length,
+          });
+        }
+
         case "t3_thread_interrupt": {
           const threadId = String(args.threadId ?? "");
           const thread = threads.get(threadId);
