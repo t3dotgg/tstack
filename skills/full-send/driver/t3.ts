@@ -628,18 +628,12 @@ export class TokenExpiredError extends Error {
 export class WaitAbortedError extends Error {
   readonly threadId: string;
   readonly stage?: string;
-  readonly cleanupOnly: boolean;
 
-  constructor(
-    threadId: string,
-    stage?: string,
-    opts?: { readonly message?: string; readonly cleanupOnly?: boolean },
-  ) {
-    super(opts?.message ?? `Wait aborted for thread '${threadId}'${stage ? ` in stage '${stage}'` : ""}.`);
+  constructor(threadId: string, stage?: string, message?: string) {
+    super(message ?? `Wait aborted for thread '${threadId}'${stage ? ` in stage '${stage}'` : ""}.`);
     this.name = "WaitAbortedError";
     this.threadId = threadId;
     this.stage = stage;
-    this.cleanupOnly = opts?.cleanupOnly ?? false;
   }
 }
 
@@ -725,6 +719,7 @@ export interface WaitWithStallDetectionParams {
    */
   readonly rewaitOnTimeout?: boolean;
   readonly signal?: AbortSignal;
+  readonly now?: () => number;
   readonly stage?: string;
   readonly timeoutMessage?: string;
 }
@@ -732,13 +727,11 @@ export interface WaitWithStallDetectionParams {
 const ACTIVE_THREAD_STATUSES = new Set(["preparing", "queued", "starting", "running", "waiting"]);
 
 function buildWaitAbortedError(
-  signal: AbortSignal | undefined,
+  _signal: AbortSignal | undefined,
   threadId: string,
   stage?: string,
 ): WaitAbortedError {
-  return new WaitAbortedError(threadId, stage, {
-    cleanupOnly: signal?.reason === "cleanup",
-  });
+  return new WaitAbortedError(threadId, stage);
 }
 
 function raceWithAbort<T>(
@@ -811,15 +804,16 @@ export async function waitWithStallDetection(
   // T3's t3_thread_wait defaults to / caps slices at 15s; matching that prevents false fast-exit timeouts.
   const pollCapMs = params.pollCapMs ?? Math.min(15_000, totalTimeoutMs);
   const untilOutput = params.untilOutput ?? true;
-  const deadline = Date.now() + totalTimeoutMs;
+  const now = params.now ?? Date.now;
+  const deadline = now() + totalTimeoutMs;
   let activeRunId = readOptionalTrimmedString(params.runId);
 
   while (true) {
     if (params.signal?.aborted) {
       throw buildWaitAbortedError(params.signal, params.threadId, params.stage);
     }
-    const sliceMs = rewaitOnTimeout ? Math.max(1, pollCapMs) : Math.min(pollCapMs, Math.max(1, deadline - Date.now()));
-    const waitStarted = Date.now();
+    const sliceMs = rewaitOnTimeout ? Math.max(1, pollCapMs) : Math.min(pollCapMs, Math.max(1, deadline - now()));
+    const waitStarted = now();
     const waited = await raceWithAbort(
       client.callTool("t3_thread_wait", {
         threadId: params.threadId,
@@ -843,7 +837,7 @@ export async function waitWithStallDetection(
       activeRunId = waitRunId;
     }
     const waitStatus = readOptionalTrimmedString(waited.status);
-    const elapsedMs = Date.now() - waitStarted;
+    const elapsedMs = now() - waitStarted;
     let inspection: ThreadReadInspection = { pendingRequestCount: 0, inspected: false };
     try {
       inspection = await raceWithAbort(
@@ -868,12 +862,15 @@ export async function waitWithStallDetection(
         } else if (inspection.activeRunId || inspection.latestRunId) {
           if (activeRunId === inspection.activeRunId || activeRunId === inspection.latestRunId) {
             effectiveStatus = inspection.threadStatus;
+          } else {
+            // Selected run fell outside recentRuns: preserve the selected run's status from t3_thread_wait.
+            effectiveStatus = waitStatus;
           }
         } else {
-          effectiveStatus = inspection.threadStatus;
+          effectiveStatus = inspection.threadStatus ?? waitStatus;
         }
       } else {
-        effectiveStatus = inspection.threadStatus;
+        effectiveStatus = inspection.threadStatus ?? waitStatus;
       }
     } else {
       effectiveStatus = waitStatus;
@@ -899,10 +896,10 @@ export async function waitWithStallDetection(
     }
 
     const hasActiveThreadWork =
-      Boolean(inspection.activeRunId) ||
-      (inspection.threadStatus !== undefined && ACTIVE_THREAD_STATUSES.has(inspection.threadStatus));
-    const isIdleMissingOutput =
-      untilOutput && inspection.inspected && effectiveStatus === "completed" && !hasActiveThreadWork;
+      inspection.inspected &&
+      (Boolean(inspection.activeRunId) ||
+        (inspection.threadStatus !== undefined && ACTIVE_THREAD_STATUSES.has(inspection.threadStatus)));
+    const isIdleMissingOutput = untilOutput && effectiveStatus === "completed" && !hasActiveThreadWork;
 
     if (rewaitOnTimeout && !isIdleMissingOutput) {
       if (elapsedMs < 2_000) {
@@ -915,7 +912,7 @@ export async function waitWithStallDetection(
     }
 
     const isSyntheticImmediateTimeout = elapsedMs < Math.min(500, sliceMs * 0.5);
-    if (Date.now() >= deadline || isSyntheticImmediateTimeout) {
+    if (now() >= deadline || isSyntheticImmediateTimeout) {
       const question =
         `Thread '${params.threadId}'${stageLabel} timed out after waiting for output (status=${effectiveStatus ?? "unknown"}, pendingRequestCount=${inspection.pendingRequestCount}). ` +
         `Inspect the thread in T3 Code and run \`fullsend resume <run-id>\` when ready.`;
@@ -936,7 +933,7 @@ export async function waitWithStallDetection(
     // Bounded backoff before next wait slice when T3 returned early while still running.
     if (elapsedMs < 2_000) {
       const backoffMs =
-        params.pollBackoffMs ?? Math.min(500, Math.max(50, deadline - Date.now()));
+        params.pollBackoffMs ?? Math.min(500, Math.max(50, deadline - now()));
       if (backoffMs > 0) {
         await sleepWithAbort(backoffMs, params.signal, params.threadId, params.stage);
       }

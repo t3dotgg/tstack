@@ -24,7 +24,7 @@ import {
   type ReviewerOutput,
   validateCheckerOutput,
 } from "./schemas.ts";
-import { getFileModeOctal, McpClient, type McpToolCaller } from "./t3.ts";
+import { getFileModeOctal, McpClient, type McpToolCaller, ThreadStalledError } from "./t3.ts";
 
 const EXPECTED_CLAIMS_HEADING = "Builder's claims: unverified, challenge them";
 const EXPECTED_REVIEWER_INSTRUCTIONS = [
@@ -668,10 +668,11 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
       });
       const launchesBefore = fakeT3.launchedThreads.length;
       const projectsBefore = fakeT3.createdProjects.length;
-      fakeT3.injectFault("t3_thread_wait", { kind: "stalled_on_approval", pendingRequestCount: 1 });
+      fakeT3.injectFault("t3_thread_wait", { kind: "wait_timeout", threadStatus: "completed" });
 
-      await expect(
-        runChecker({
+      let firstWaitErr: unknown;
+      try {
+        await runChecker({
           runId: "fs-checker-test-1",
           runDir: run.runDir,
           repoRoot: repoDir,
@@ -683,14 +684,17 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
           capabilities: DEFAULT_FAKE_CAPABILITIES,
           client,
           timeoutMs: 5_000,
-        }),
-      ).rejects.toThrow(/stalled waiting for user\/approval input/u);
+        });
+      } catch (err) {
+        firstWaitErr = err;
+      }
+      expect(firstWaitErr).toBeInstanceOf(ThreadStalledError);
+      expect((firstWaitErr as ThreadStalledError).stopReason).toBe("wait_timeout");
+      expect((firstWaitErr as Error).message).toMatch(/timed out waiting for output/u);
       // Temp project retained while in-flight
       expect(fakeT3.projects.size).toBe(1);
       const retainedProj = [...fakeT3.projects.values()][0]!;
       expect(existsSync(retainedProj.workspaceRoot!)).toBe(true);
-      const stalledThread = fakeT3.launchedThreads.at(-1)!;
-      fakeT3.setThreadState(stalledThread.threadId, { status: "completed", pendingRequestCount: 0 });
 
       // Resume re-attaches without creating a second project or thread, then deletes temp project + clone.
       const resumed = await runChecker({
@@ -1572,9 +1576,10 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
         baseSha,
         headSha,
       });
-      fakeT3.injectFault("t3_thread_wait", { kind: "stalled_on_approval", pendingRequestCount: 1 });
-      await expect(
-        runChecker({
+      fakeT3.injectFault("t3_thread_wait", { kind: "wait_timeout", threadStatus: "completed" });
+      let s4WaitErr: unknown;
+      try {
+        await runChecker({
           runId: "fs-s3-s4-s5",
           runDir: run.runDir,
           repoRoot: repoDir,
@@ -1586,8 +1591,13 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
           capabilities: DEFAULT_FAKE_CAPABILITIES,
           client,
           timeoutMs: 5_000,
-        }),
-      ).rejects.toThrow(/stalled waiting for user\/approval input/u);
+        });
+      } catch (err) {
+        s4WaitErr = err;
+      }
+      expect(s4WaitErr).toBeInstanceOf(ThreadStalledError);
+      expect((s4WaitErr as ThreadStalledError).stopReason).toBe("wait_timeout");
+      expect((s4WaitErr as Error).message).toMatch(/timed out/u);
 
       const driftedLock = {
         ...lock,
@@ -1615,10 +1625,6 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
       ).rejects.toThrow(/modelSelection.*disagrees with locked role/u);
 
       // Resume with original lock completes and cleans up; subsequent cached replay under drifted lock also refused.
-      fakeT3.setThreadState(fakeT3.launchedThreads.at(-1)!.threadId, {
-        status: "completed",
-        pendingRequestCount: 0,
-      });
       const s4Completed = await runChecker({
         runId: "fs-s3-s4-s5",
         runDir: run.runDir,

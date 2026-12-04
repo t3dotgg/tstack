@@ -622,15 +622,33 @@ describe("full-send driver T3 client (offline)", () => {
     }
 
     // S4a: Idle completed run missing required output (untilOutput: true, activeRunId: null, thread completed)
-    // MUST preserve the resumable wait_timeout deadline instead of polling forever!
-    {
+    // Driven with a controlled clock advancing 20ms per wait (> 0.5 * pollCapMs=25 so synthetic-immediate shortcut is FALSE),
+    // proving it re-waits BEFORE the 50ms deadline (waits 1 & 2) and stops with wait_timeout strictly AT the deadline (wait 3)!
+    for (const variant of [
+      "in_recent_runs",
+      "outside_recent_runs_window",
+      "inspection_read_failed",
+    ] as const) {
+      let nowMs = 1_000;
+      let waitCalls = 0;
       let caught: unknown;
       try {
         await waitWithStallDetection(
           {
             async callTool(name) {
               if (name === "t3_thread_wait") {
-                return { threadId: "t-idle-no-out", runId: "run-idle", status: "completed", timedOut: true, output: null };
+                waitCalls += 1;
+                nowMs += 20;
+                return { threadId: `t-idle-${variant}`, runId: "run-idle", status: "completed", timedOut: true, output: null };
+              }
+              if (variant === "inspection_read_failed") {
+                throw new Error("transient t3_thread_read failure");
+              }
+              if (variant === "outside_recent_runs_window") {
+                return {
+                  thread: { status: "completed", latestRunId: "run-12", activeRunId: null, pendingRequestCount: 0 },
+                  recentRuns: [{ runId: "run-12", ordinal: 12, status: "completed" }],
+                };
               }
               return {
                 thread: { status: "completed", latestRunId: "run-idle", activeRunId: null, pendingRequestCount: 0 },
@@ -638,11 +656,21 @@ describe("full-send driver T3 client (offline)", () => {
               };
             },
           },
-          { threadId: "t-idle-no-out", runId: "run-idle", untilOutput: true, timeoutMs: 50, pollCapMs: 25, pollBackoffMs: 0, stage: "checker:reviewer" },
+          {
+            threadId: `t-idle-${variant}`,
+            runId: "run-idle",
+            untilOutput: true,
+            timeoutMs: 50,
+            pollCapMs: 25,
+            pollBackoffMs: 0,
+            now: () => nowMs,
+            stage: "checker:reviewer",
+          },
         );
       } catch (err) {
         caught = err;
       }
+      expect(waitCalls).toBe(3);
       expect(caught).toBeInstanceOf(ThreadStalledError);
       const stall = caught as ThreadStalledError;
       expect(stall.stopReason).toBe("wait_timeout");

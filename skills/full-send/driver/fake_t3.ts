@@ -16,7 +16,7 @@ export type FakeFault = (
   | { readonly kind: "http_error"; readonly status: number; readonly message?: string; remaining?: number }
   | { readonly kind: "rpc_error"; readonly code?: number; readonly message: string; remaining?: number }
   | { readonly kind: "tool_error"; readonly message: string; remaining?: number }
-  | { readonly kind: "wait_timeout"; remaining?: number }
+  | { readonly kind: "wait_timeout"; readonly threadStatus?: string; remaining?: number }
   | {
       readonly kind: "stalled_on_approval";
       readonly pendingRequestCount?: number;
@@ -549,11 +549,12 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
             return toolErr(`Unknown runId '${args.runId}' for thread '${threadId}' (expected '${thread.runId}').`);
           }
           if (fault?.kind === "wait_timeout") {
-            thread.transientStatus = "running";
+            const timeoutStatus = fault.threadStatus ?? "running";
+            thread.transientStatus = timeoutStatus;
             return ok({
               threadId: thread.threadId,
               runId: thread.runId,
-              status: "running",
+              status: timeoutStatus,
               timedOut: true,
               output: null,
             });

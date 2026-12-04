@@ -1676,15 +1676,21 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
         onFix: () => ({ proofPassed: true, headSha: headSha2 }),
       } as const;
 
-      // Wait #1 is reviewer round 1 (succeeds). Wait #2 is builder attempt-1 -> inject stalled_on_approval first.
+      // Wait #1 is reviewer round 1 (succeeds). Wait #2 is builder attempt-1 -> inject idle missing-output wait_timeout first.
       fake.injectFault("t3_thread_wait", { kind: "delay", ms: 1 });
-      fake.injectFault("t3_thread_wait", { kind: "stalled_on_approval", pendingRequestCount: 1 });
+      fake.injectFault("t3_thread_wait", { kind: "wait_timeout", threadStatus: "completed" });
 
-      await expect(runReviewLoop(loopParams)).rejects.toThrow(/stalled waiting for user\/approval input/u);
-      // Stall MUST keep attempt-1 pending!
+      let builderTimeoutErr: unknown;
+      try {
+        await runReviewLoop(loopParams);
+      } catch (err) {
+        builderTimeoutErr = err;
+      }
+      expect(builderTimeoutErr).toBeInstanceOf(ThreadStalledError);
+      expect((builderTimeoutErr as ThreadStalledError).stopReason).toBe("wait_timeout");
+      // Timeout MUST keep attempt-1 pending!
       const afterTimeout = replayJournal(env.runPaths.journalPath).state;
       expect(afterTimeout.reviewLoop?.rounds[0]?.pendingBuilderReply?.attempt).toBe(1);
-      fake.setThreadState(builderThreadId, { status: "completed", pendingRequestCount: 0 });
 
       // Next resume reuses attempt-1, and now builder wait returns confirmed terminal status: "failed".
       fake.injectFault("t3_thread_wait", { kind: "invalid_output", status: "failed", output: null });
@@ -3113,18 +3119,116 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
           }),
         ).rejects.toThrow(/Invalid key_writer_a output/u);
 
-        // Both temp projects AND checkouts MUST be cleaned up, and B's polling loop MUST be drained.
+        // Both temp projects AND both checkout directories on disk MUST be cleaned up, and B's polling loop MUST be drained.
         const callsAfterFail = fake.calls.length;
         await Bun.sleep(60);
         expect(fake.calls.length).toBe(callsAfterFail);
         expect(fake.projects.size).toBe(0);
         expect(fake.deletedProjectIds).toHaveLength(2);
+        const createdCheckoutDirs = fake.createdProjects.map((p) => p.workspaceRoot);
+        expect(createdCheckoutDirs).toHaveLength(2);
+        for (const dir of createdCheckoutDirs) {
+          expect(typeof dir).toBe("string");
+          expect(dir!.length).toBeGreaterThan(0);
+          expect(existsSync(dir!)).toBe(false);
+        }
         const stateAfterFail = replayJournal(env.runPaths.journalPath).state;
+        expect(Object.values(stateAfterFail.checkers)).toHaveLength(2);
         for (const rec of Object.values(stateAfterFail.checkers)) {
           expect(rec.cleanedUp).toBe(true);
-          if (rec.checkoutDir) {
-            expect(existsSync(rec.checkoutDir)).toBe(false);
+        }
+      } finally {
+        await client.close();
+        fake.stop();
+        env.cleanup();
+      }
+    }
+
+    // 5. S1 reverse ordering: writer A stalls on approval BEFORE writer B finishes output validation and fails permanently!
+    // Post-settle reconciliation MUST clean up A's retained project & checkout alongside B's since the pair returns B's permanent failure.
+    {
+      const env = makeTempEnv("fix-c-stall-then-permanent-fail", "Update README prose only.\n");
+      const fake = startFakeT3Server({
+        requireRegisteredProject: true,
+        outputHandler: (args) => {
+          const isB = String(args.title ?? "").includes("key_writer_b");
+          if (isB) {
+            return { status: "bogus_invalid_status" };
           }
+          return { status: "no_contract", oracle_command: null, rules: [], reason: "A sees docs only." };
+        },
+      });
+      const client = new McpClient({ mcpUrl: fake.mcpUrl, token: fake.token });
+      try {
+        await client.initialize();
+        let resolveAStalled!: () => void;
+        const aStalled = new Promise<void>((resolve) => {
+          resolveAStalled = resolve;
+        });
+        let resolveBWaitReturned!: () => void;
+        const bWaitReturned = new Promise<void>((resolve) => {
+          resolveBWaitReturned = resolve;
+        });
+
+        fake.injectFault("t3_thread_wait", {
+          kind: "stalled_on_approval",
+          pendingRequestCount: 1,
+          threadStatus: "running",
+          match: (_args, thread) => Boolean(thread?.title.includes("key_writer_a")),
+        });
+
+        // Order events deterministically:
+        // 1) B finishes t3_thread_wait and enters t3_thread_read(view="activity") for submission verification.
+        // 2) Hold B's activity read until A has ALREADY received stalled_on_approval and rejected!
+        // 3) Release B's activity read -> B fails output validation (permanent error) -> pair throws B's error AND cleans up BOTH A and B!
+        const orderedClient: McpToolCaller = {
+          async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
+            const thread = fake.launchedThreads.find((t) => t.threadId === args.threadId);
+            if (name === "t3_thread_wait" && thread?.title.includes("key_writer_a")) {
+              await bWaitReturned;
+            }
+            if (name === "t3_thread_read" && args.view === "activity" && thread?.title.includes("key_writer_b")) {
+              await aStalled;
+            }
+            const res = await client.callTool<T>(name, args);
+            if (name === "t3_thread_wait" && thread?.title.includes("key_writer_b")) {
+              resolveBWaitReturned();
+            }
+            if (name === "t3_thread_read" && args.view === "messages" && thread?.title.includes("key_writer_a")) {
+              resolveAStalled();
+            }
+            return res;
+          },
+        };
+
+        await expect(
+          runKeyStage({
+            runId: env.runPaths.runId,
+            runDir: env.runPaths.runDir,
+            repoRoot: env.repoDir,
+            baseSha: env.repo.baseSha,
+            expectedRequestSha256: env.requestSha256,
+            lock,
+            capabilities: DEFAULT_FAKE_CAPABILITIES,
+            client: orderedClient,
+            waitPollTimeoutMs: 25,
+          }),
+        ).rejects.toThrow(/Invalid key_writer_b output/u);
+
+        // Both temp projects AND both disk checkouts MUST be cleaned up (A's initially retained resources reconciled!).
+        expect(fake.projects.size).toBe(0);
+        expect(fake.deletedProjectIds).toHaveLength(2);
+        const createdCheckoutDirs = fake.createdProjects.map((p) => p.workspaceRoot);
+        expect(createdCheckoutDirs).toHaveLength(2);
+        for (const dir of createdCheckoutDirs) {
+          expect(typeof dir).toBe("string");
+          expect(dir!.length).toBeGreaterThan(0);
+          expect(existsSync(dir!)).toBe(false);
+        }
+        const stateAfterFail = replayJournal(env.runPaths.journalPath).state;
+        expect(Object.values(stateAfterFail.checkers)).toHaveLength(2);
+        for (const rec of Object.values(stateAfterFail.checkers)) {
+          expect(rec.cleanedUp).toBe(true);
         }
       } finally {
         await client.close();
