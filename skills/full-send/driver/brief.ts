@@ -7,6 +7,8 @@ import {
   FULL_SHA_RE,
   isCheckerRole,
   type KeyGradeMode,
+  type OracleDisagreementCase,
+  type OracleLanguage,
   type PublicFixtureCase,
   type RunnerDescriptor,
 } from "./schemas.ts";
@@ -107,6 +109,154 @@ export function buildKeyOraclePhaseInstructions(params: {
       : "- `oracle_source` MUST be a self-contained executable script (no external network/packages) that reads JSON `{\"cases\": [{\"layer\": ..., \"input\": { ... }}]}` from stdin (where each `input` is a JSON object) and writes JSON `{\"status\": \"ok\", \"results\": [{\"ok\": true, \"value\": ...}]}` to stdout with one result per case in exact order, implementing the locked entry point behavior strictly from the verbatim user request.",
     "- `input_gen_source` MUST be a self-contained executable script accepting `--seed <string> --attempt <int>` (using the seed deterministically via hash/PRNG) and writing JSON `{\"cases\": [{\"layer\": \"...\", \"rule\": \"...\", \"input\": { ... }}]}` to stdout where EVERY case's `input` is a JSON object (required by `keytool.py`), covering EVERY locked rule ID above with non-trivial edge cases and NO conflicting rules for identical `(layer, input)`.",
     "- Do NOT write files to the candidate repo; return `{ \"language\", \"oracle_source\", \"input_gen_source\", \"reason\" }` via `t3_submit_output`.",
+  ];
+  return lines.join("\n");
+}
+
+export function buildOracleProtocolRepairInstructions(params: {
+  readonly gradeMode: KeyGradeMode;
+  readonly entryPoint: EntryPointSpec;
+  readonly rules: ReadonlyArray<string>;
+  readonly publicFixtures: ReadonlyArray<PublicFixtureCase>;
+  readonly generatorOnly?: boolean;
+  readonly failureReason: string;
+}): string {
+  const lines = [
+    buildKeyOraclePhaseInstructions({
+      gradeMode: params.gradeMode,
+      entryPoint: params.entryPoint,
+      rules: params.rules,
+      publicFixtures: params.publicFixtures,
+      generatorOnly: params.generatorOnly,
+    }),
+    "",
+    "### Protocol Validation Failure (Repair Required — Single Retry)",
+    "",
+    "Your previous submission failed automated protocol validation before the answer key could be locked:",
+    "```text",
+    params.failureReason.trim(),
+    "```",
+    "",
+    "Repair requirements:",
+    "- Fix the protocol/runtime/schema issue above while keeping your implementation grounded strictly in the verbatim user request above and the locked entry point.",
+    "- Ensure `oracle_source` (when required) reads `{\"cases\": [{\"layer\": ..., \"input\": {...}}]}` on stdin and writes ONLY `{\"status\": \"ok\", \"results\": [{\"ok\": true, \"value\": ...}]}` to stdout with exact case count and order.",
+    "- Ensure `input_gen_source` accepts `--seed <string> --attempt <int>`, writes ONLY `{\"cases\": [{\"layer\": \"...\", \"rule\": \"...\", \"input\": {...}}]}` to stdout with JSON object `input`s, and covers every locked rule.",
+    "- Submit your corrected `{ \"language\", \"oracle_source\", \"input_gen_source\", \"reason\" }` via `t3_submit_output`.",
+  ];
+  return lines.join("\n");
+}
+
+export interface IsolatedOracleAuthorCase {
+  readonly layer: string;
+  readonly rule: string;
+  readonly input: unknown;
+  readonly your_output: unknown;
+  readonly input_json?: string;
+  readonly your_output_json?: string;
+}
+
+function formatRawJsonValue(value: unknown, rawJson?: string): string {
+  if (typeof rawJson === "string" && rawJson.trim().length > 0) {
+    return rawJson.trim();
+  }
+  return JSON.stringify(value);
+}
+
+function renderIsolatedAuthorCasesJson(cases: ReadonlyArray<IsolatedOracleAuthorCase>): string {
+  const rendered = cases.map(
+    (c) =>
+      `  {\n` +
+      `    "layer": ${JSON.stringify(c.layer)},\n` +
+      `    "rule": ${JSON.stringify(c.rule)},\n` +
+      `    "input": ${formatRawJsonValue(c.input, c.input_json)},\n` +
+      `    "your_output": ${formatRawJsonValue(c.your_output, c.your_output_json)}\n` +
+      `  }`,
+  );
+  return `[\n${rendered.join(",\n")}\n]`;
+}
+
+function renderOracleDisagreementsJson(disagreements: ReadonlyArray<OracleDisagreementCase>): string {
+  const rendered = disagreements.map(
+    (d) =>
+      `  {\n` +
+      `    "id": ${JSON.stringify(d.id)},\n` +
+      `    "layer": ${JSON.stringify(d.layer)},\n` +
+      `    "rule_a": ${JSON.stringify(d.rule_a)},\n` +
+      `    "rule_b": ${JSON.stringify(d.rule_b)},\n` +
+      `    "input": ${formatRawJsonValue(d.input, d.input_json)},\n` +
+      `    "expected_a": ${formatRawJsonValue(d.expected_a, d.expected_a_json)},\n` +
+      `    "expected_b": ${formatRawJsonValue(d.expected_b, d.expected_b_json)}\n` +
+      `  }`,
+  );
+  return `[\n${rendered.join(",\n")}\n]`;
+}
+
+export function buildOracleDisagreementRepairInstructions(params: {
+  readonly gradeMode: KeyGradeMode;
+  readonly entryPoint: EntryPointSpec;
+  readonly rules: ReadonlyArray<string>;
+  readonly publicFixtures: ReadonlyArray<PublicFixtureCase>;
+  readonly cases: ReadonlyArray<IsolatedOracleAuthorCase>;
+  readonly preferredLanguage?: OracleLanguage;
+}): string {
+  const lines = [
+    buildKeyOraclePhaseInstructions({
+      gradeMode: params.gradeMode,
+      entryPoint: params.entryPoint,
+      rules: params.rules,
+      publicFixtures: params.publicFixtures,
+      generatorOnly: false,
+    }),
+    "",
+    "### Independent Oracle Cross-Check Repair (Single Retry)",
+    "",
+    `Your oracle disagreed with the independent cross-family oracle on ${params.cases.length} case(s).`,
+    "You are shown ONLY the differing inputs, rule IDs, and YOUR OWN previous outputs below (never the other oracle's code or outputs).",
+    "Re-check each case carefully against the verbatim user request above and the base repository.",
+    "Fix any bug or oversight in your oracle implementation. If you are certain your reading of the verbatim request is right for a case, keep it.",
+    ...(params.preferredLanguage
+      ? [`- Keep \`language: "${params.preferredLanguage}"\` if possible.`]
+      : []),
+    "- Return your complete updated `{ \"language\", \"oracle_source\", \"input_gen_source\", \"reason\" }` via `t3_submit_output`.",
+    "",
+    "Differing cases (your previous output only):",
+    "```json",
+    renderIsolatedAuthorCasesJson(params.cases),
+    "```",
+  ];
+  return lines.join("\n");
+}
+
+export function buildOracleDisagreementArbitrationInstructions(params: {
+  readonly entryPoint: EntryPointSpec;
+  readonly rules: ReadonlyArray<string>;
+  readonly modelA: string;
+  readonly modelB: string;
+  readonly disagreements: ReadonlyArray<OracleDisagreementCase>;
+}): string {
+  const lines = [
+    "### Per-Case Oracle Disagreement Arbitration (Third-Family Arbiter)",
+    "",
+    `- Locked entry point: \`${params.entryPoint.kind}\` \`${params.entryPoint.name}\` — \`${params.entryPoint.signature}\``,
+    `- Input schema: ${params.entryPoint.input_schema}`,
+    `- Output schema: ${params.entryPoint.output_schema}`,
+    `- Locked rules: ${params.rules.join(", ")}`,
+    `- Oracle A: \`${params.modelA}\` | Oracle B: \`${params.modelB}\``,
+    "",
+    "Instructions:",
+    "- Judge solely from the verbatim user request above, the base commit checkout, and the locked entry point.",
+    "- Rule on EVERY differing case below individually by its `id` (NEVER settle by rule ID or collapse cases).",
+    "- For each case, choose:",
+    "  - `\"pick_a\"` when Oracle A's `expected_a` matches the verbatim request.",
+    "  - `\"pick_b\"` when Oracle B's `expected_b` matches the verbatim request.",
+    "  - `\"ambiguous\"` ONLY when the verbatim request is genuinely ambiguous on that case (or neither A nor B is clearly established) and requires owner clarification.",
+    "- Include every disagreement `id` exactly once in `rulings`, each with a concrete `reason`, plus an overall `summary`.",
+    "- Submit exactly one schema-valid JSON answer via `t3_submit_output`.",
+    "",
+    "Differing cases:",
+    "```json",
+    renderOracleDisagreementsJson(params.disagreements),
+    "```",
   ];
   return lines.join("\n");
 }

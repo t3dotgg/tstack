@@ -1,8 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_FAKE_CAPABILITIES, startFakeT3Server } from "./fake_t3.ts";
+import { mergeRawCasesWithPython } from "./grader.ts";
 import {
   captureRequestVerbatim,
   parseJournalFile,
@@ -12,6 +13,8 @@ import {
 import { loadLockFile, type LockFile, readLockFileRaw, validateLockFile } from "./lock.ts";
 import {
   BuilderReplyValidationError,
+  canonicalJsonAscii,
+  computeOracleDisagreementId,
   type ReviewerFinding,
   type ReviewerOutput,
   validateBuilderReply,
@@ -21,6 +24,7 @@ import {
   runKeyStage,
   runReviewLoop,
   type FixContext,
+  validateSingleInputGenerator,
 } from "./stages.ts";
 import {
   McpClient,
@@ -3794,4 +3798,717 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
       env.cleanup();
     }
   });
+
+  test("Fix I (Item 5): canonicalJsonAscii & computeOracleDisagreementId match Python keytool.py exactly", () => {
+    const sample = {
+      modelA: "gpt-6.2-sol",
+      modelB: "claude-opus-4-6",
+      layer: "unit",
+      input: { z: [true, false, null, 1, "café 😀"], a: { nested: "ok" } },
+      ruleA: "R1",
+      expectedA: { total: 10, note: "αβγ" },
+      ruleB: "R1",
+      expectedB: { total: 12, note: "δ" },
+    };
+    const tsCanon = canonicalJsonAscii(sample.input);
+    const tsId = computeOracleDisagreementId(sample);
+    const pyScript = [
+      "import hashlib, json, sys",
+      "def canon(obj): return json.dumps(obj, sort_keys=True, separators=(',', ':'))",
+      "s = json.loads(sys.stdin.read())",
+      "inp_c = canon(s['input'])",
+      "payload = [s['modelA'], s['modelB'], s['layer'], inp_c, s['ruleA'], canon(s['expectedA']), s['ruleB'], canon(s['expectedB'])]",
+      "did = 'D-' + hashlib.sha256(canon(payload).encode()).hexdigest()[:10]",
+      "print(json.dumps({'canon': inp_c, 'id': did}))",
+    ].join("\n");
+    const proc = Bun.spawnSync(["python3", "-c", pyScript], {
+      stdin: Buffer.from(JSON.stringify(sample), "utf8"),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(proc.exitCode).toBe(0);
+    const pyOut = JSON.parse(proc.stdout.toString("utf8")) as { canon: string; id: string };
+    expect(tsCanon).toBe(pyOut.canon);
+    expect(tsId).toBe(pyOut.id);
+    expect(tsId).toMatch(/^D-[0-9a-f]{10}$/u);
+  });
+
+  test("Fix I (Item 5): Phase 4b protocol validation runs 1 isolated author repair and stops as key_oracle_protocol_failed on repeat failure", async () => {
+    const lock = loadLockFile().lock;
+    const specOutput = {
+      status: "contract" as const,
+      oracle_command: null,
+      grade_mode: "oracle-grade" as const,
+      entry_point: {
+        kind: "function" as const,
+        name: "double_val",
+        signature: "double_val(x: int) -> int",
+        input_schema: '{"x": int}',
+        output_schema: "int",
+      },
+      rules: ["R1"],
+      public_fixtures: [{ layer: "unit", rule: "R1", input_json: JSON.stringify({ x: 3 }) }],
+      base_runner: null,
+      reason: "Deterministic numeric contract.",
+    };
+    const validOracle = [
+      "import json, sys",
+      "cases = json.loads(sys.stdin.read())['cases']",
+      "print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': c['input']['x'] * 2} for c in cases]}))",
+    ].join("\n");
+    const validGen = [
+      "import argparse, hashlib, json",
+      "ap = argparse.ArgumentParser(); ap.add_argument('--seed', required=True); ap.add_argument('--attempt', required=True); a = ap.parse_args()",
+      "n = int(hashlib.sha256(a.seed.encode()).hexdigest()[:4], 16) % 20 + 1",
+      "print(json.dumps({'cases': [{'layer': 'unit', 'rule': 'R1', 'input': {'x': n}}]}))",
+    ].join("\n");
+    const brokenOracle = "import sys\nprint('NOT_VALID_JSON_PROTOCOL_BROKEN_MARKER_A')\n";
+    const peerSecretSentinel = "PEER_B_SECRET_SENTINEL_999";
+    const validOracleWithSentinel = `# ${peerSecretSentinel}\n${validOracle}`;
+
+    // 1. Author A fails protocol once -> ONLY Author A gets 1 isolated repair (no peer code/output) -> locks cleanly!
+    {
+      const env = makeTempEnv("fix-i-protocol-repair-ok", "Double input x.\n");
+      let aOracleCalls = 0;
+      let bOracleCalls = 0;
+      const aPrompts: string[] = [];
+      const fake = startFakeT3Server({
+        requireRegisteredProject: true,
+        outputHandler: (args) => {
+          const title = String(args.title ?? "");
+          const msg = String(args.message ?? "");
+          if (msg.includes("Phase 4b: Executable Oracle")) {
+            if (title.includes("key_writer_a")) {
+              aOracleCalls += 1;
+              aPrompts.push(msg);
+              return {
+                language: "python3",
+                oracle_source: aOracleCalls === 1 ? brokenOracle : validOracle,
+                input_gen_source: validGen,
+                reason: aOracleCalls === 1 ? "initial broken" : "repaired protocol",
+              };
+            }
+            bOracleCalls += 1;
+            return {
+              language: "python3",
+              oracle_source: validOracleWithSentinel,
+              input_gen_source: validGen,
+              reason: "valid B",
+            };
+          }
+          return specOutput;
+        },
+      });
+      const client = new McpClient({ mcpUrl: fake.mcpUrl, token: fake.token });
+      try {
+        await client.initialize();
+        const res = await runKeyStage({
+          runId: env.runPaths.runId,
+          runDir: env.runPaths.runDir,
+          repoRoot: env.repoDir,
+          baseSha: env.repo.baseSha,
+          expectedRequestSha256: env.requestSha256,
+          lock,
+          capabilities: DEFAULT_FAKE_CAPABILITIES,
+          client,
+          oracleCrossCheckSeeds: 2,
+        });
+        expect(res.status).toBe("contract_required");
+        expect(aOracleCalls).toBe(2); // initial + 1 protocol repair
+        expect(bOracleCalls).toBe(1); // B was healthy, never re-run
+        expect(aPrompts[1]).toContain("Protocol Validation Failure");
+        expect(aPrompts[1]).toContain("NOT_VALID_JSON_PROTOCOL_BROKEN_MARKER_A");
+        expect(aPrompts[1]).not.toContain(peerSecretSentinel);
+      } finally {
+        await client.close();
+        fake.stop();
+        env.cleanup();
+      }
+    }
+
+    // 2. Author A fails protocol on BOTH initial and 1 repair -> returns key_oracle_protocol_failed (never throws!)
+    {
+      const env = makeTempEnv("fix-i-protocol-repair-fail", "Double input x.\n");
+      let aOracleCalls = 0;
+      const fake = startFakeT3Server({
+        requireRegisteredProject: true,
+        outputHandler: (args) => {
+          const title = String(args.title ?? "");
+          const msg = String(args.message ?? "");
+          if (msg.includes("Phase 4b: Executable Oracle")) {
+            if (title.includes("key_writer_a")) {
+              aOracleCalls += 1;
+              return {
+                language: "python3",
+                oracle_source: brokenOracle,
+                input_gen_source: validGen,
+                reason: "still broken",
+              };
+            }
+            return {
+              language: "python3",
+              oracle_source: validOracle,
+              input_gen_source: validGen,
+              reason: "valid B",
+            };
+          }
+          return specOutput;
+        },
+      });
+      const client = new McpClient({ mcpUrl: fake.mcpUrl, token: fake.token });
+      try {
+        await client.initialize();
+        const res = await runKeyStage({
+          runId: env.runPaths.runId,
+          runDir: env.runPaths.runDir,
+          repoRoot: env.repoDir,
+          baseSha: env.repo.baseSha,
+          expectedRequestSha256: env.requestSha256,
+          lock,
+          capabilities: DEFAULT_FAKE_CAPABILITIES,
+          client,
+          oracleCrossCheckSeeds: 2,
+        });
+        expect(res.status).toBe("key_oracle_protocol_failed");
+        if (res.status !== "key_oracle_protocol_failed") throw new Error("expected key_oracle_protocol_failed");
+        expect(res.reason).toContain("NOT_VALID_JSON_PROTOCOL_BROKEN_MARKER_A");
+        expect(aOracleCalls).toBe(2);
+      } finally {
+        await client.close();
+        fake.stop();
+        env.cleanup();
+      }
+    }
+  });
+
+  test("Fix I (Item 5): Phase 4b seeded cross-check runs 1 isolated author repair then per-case third-family arbiter (pick_a/pick_b -> resolutions.json; ambiguous -> stop)", async () => {
+    const lock = loadLockFile().lock;
+    const specOutput = {
+      status: "contract" as const,
+      oracle_command: null,
+      grade_mode: "oracle-grade" as const,
+      entry_point: {
+        kind: "function" as const,
+        name: "classify",
+        signature: "classify(x: int) -> str",
+        input_schema: '{"x": int}',
+        output_schema: "str",
+      },
+      rules: ["R1"],
+      // Public fixture has x=1 where BOTH oracles agree ("small")!
+      public_fixtures: [{ layer: "unit", rule: "R1", input_json: JSON.stringify({ x: 1 }) }],
+      base_runner: null,
+      reason: "Deterministic classifier contract.",
+    };
+    // Seeded generator produces x=10 where oracle_a returns "A_SEEDED_OUT" and oracle_b returns "B_SEEDED_OUT"
+    const seededGen = [
+      "import argparse, json",
+      "ap = argparse.ArgumentParser(); ap.add_argument('--seed', required=True); ap.add_argument('--attempt', required=True); ap.parse_args()",
+      "print(json.dumps({'cases': [{'layer': 'unit', 'rule': 'R1', 'input': {'x': 10}}]}))",
+    ].join("\n");
+    const oracleAInitial = [
+      "import json, sys",
+      "cases = json.loads(sys.stdin.read())['cases']",
+      "print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': 'small' if c['input']['x'] < 5 else 'A_SEEDED_OUT'} for c in cases]}))",
+    ].join("\n");
+    const oracleBInitial = [
+      "import json, sys",
+      "cases = json.loads(sys.stdin.read())['cases']",
+      "print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': 'small' if c['input']['x'] < 5 else 'B_SEEDED_OUT'} for c in cases]}))",
+    ].join("\n");
+    const oracleAgreed = [
+      "import json, sys",
+      "cases = json.loads(sys.stdin.read())['cases']",
+      "print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': 'small' if c['input']['x'] < 5 else 'A_SEEDED_OUT'} for c in cases]}))",
+    ].join("\n");
+
+    // 1. Disagreement on seeded draw -> 1 isolated repair fixes it -> locks cleanly with ZERO arbiter calls!
+    {
+      const env = makeTempEnv("fix-i-seeded-repair-resolves", "Classify x.\n");
+      let aCalls = 0;
+      let bCalls = 0;
+      let arbiterCalls = 0;
+      let repairPromptA = "";
+      let repairPromptB = "";
+      const fake = startFakeT3Server({
+        requireRegisteredProject: true,
+        outputHandler: (args) => {
+          const title = String(args.title ?? "");
+          const msg = String(args.message ?? "");
+          if (title.includes("arbiter")) {
+            arbiterCalls += 1;
+            throw new Error("arbiter should not be invoked when author repair resolves all disagreements");
+          }
+          if (msg.includes("Independent Oracle Cross-Check Repair")) {
+            if (title.includes("key_writer_a")) {
+              aCalls += 1;
+              repairPromptA = msg;
+              return { language: "python3", oracle_source: oracleAgreed, input_gen_source: seededGen, reason: "kept A" };
+            }
+            bCalls += 1;
+            repairPromptB = msg;
+            return { language: "python3", oracle_source: oracleAgreed, input_gen_source: seededGen, reason: "fixed B" };
+          }
+          if (msg.includes("Phase 4b: Executable Oracle")) {
+            if (title.includes("key_writer_a")) {
+              aCalls += 1;
+              return { language: "python3", oracle_source: oracleAInitial, input_gen_source: seededGen, reason: "init A" };
+            }
+            bCalls += 1;
+            return { language: "python3", oracle_source: oracleBInitial, input_gen_source: seededGen, reason: "init B" };
+          }
+          return specOutput;
+        },
+      });
+      const client = new McpClient({ mcpUrl: fake.mcpUrl, token: fake.token });
+      try {
+        await client.initialize();
+        const res = await runKeyStage({
+          runId: env.runPaths.runId,
+          runDir: env.runPaths.runDir,
+          repoRoot: env.repoDir,
+          baseSha: env.repo.baseSha,
+          expectedRequestSha256: env.requestSha256,
+          lock,
+          capabilities: DEFAULT_FAKE_CAPABILITIES,
+          client,
+          oracleCrossCheckSeeds: 2,
+        });
+        expect(res.status).toBe("contract_required");
+        expect(aCalls).toBe(2);
+        expect(bCalls).toBe(2);
+        expect(arbiterCalls).toBe(0);
+        // Strict isolation: A sees ONLY A_SEEDED_OUT (never B_SEEDED_OUT); B sees ONLY B_SEEDED_OUT (never A_SEEDED_OUT)!
+        expect(repairPromptA).toContain("A_SEEDED_OUT");
+        expect(repairPromptA).not.toContain("B_SEEDED_OUT");
+        expect(repairPromptB).toContain("B_SEEDED_OUT");
+        expect(repairPromptB).not.toContain("A_SEEDED_OUT");
+      } finally {
+        await client.close();
+        fake.stop();
+        env.cleanup();
+      }
+    }
+
+    // 2. Disagreement persists after 1 repair -> third-family arbiter rules pick_a -> writes 0600 resolutions.json & locks!
+    {
+      const env = makeTempEnv("fix-i-seeded-arbiter-pick", "Classify x.\n");
+      const expectedDid = computeOracleDisagreementId({
+        modelA: lock.roles.key_writer_a.model,
+        modelB: lock.roles.key_writer_b.model,
+        layer: "unit",
+        input: { x: 10 },
+        ruleA: "R1",
+        expectedA: "A_SEEDED_OUT",
+        ruleB: "R1",
+        expectedB: "B_SEEDED_OUT",
+      });
+      let arbiterPrompt = "";
+      const fake = startFakeT3Server({
+        requireRegisteredProject: true,
+        outputHandler: (args) => {
+          const title = String(args.title ?? "");
+          const msg = String(args.message ?? "");
+          if (title.includes("arbiter")) {
+            arbiterPrompt = msg;
+            return {
+              rulings: [{ id: expectedDid, choice: "pick_a", reason: "Oracle A matches verbatim request." }],
+              summary: "Picked A for x=10.",
+            };
+          }
+          if (msg.includes("Phase 4b: Executable Oracle")) {
+            if (title.includes("key_writer_a")) {
+              return { language: "python3", oracle_source: oracleAInitial, input_gen_source: seededGen, reason: "A" };
+            }
+            return { language: "python3", oracle_source: oracleBInitial, input_gen_source: seededGen, reason: "B" };
+          }
+          return specOutput;
+        },
+      });
+      const client = new McpClient({ mcpUrl: fake.mcpUrl, token: fake.token });
+      try {
+        await client.initialize();
+        const res = await runKeyStage({
+          runId: env.runPaths.runId,
+          runDir: env.runPaths.runDir,
+          repoRoot: env.repoDir,
+          baseSha: env.repo.baseSha,
+          expectedRequestSha256: env.requestSha256,
+          lock,
+          capabilities: DEFAULT_FAKE_CAPABILITIES,
+          client,
+          oracleCrossCheckSeeds: 2,
+        });
+        expect(res.status).toBe("contract_required");
+        if (res.status !== "contract_required") throw new Error("expected contract_required");
+        expect(arbiterPrompt).toContain(expectedDid);
+        expect(arbiterPrompt).toContain("A_SEEDED_OUT");
+        expect(arbiterPrompt).toContain("B_SEEDED_OUT");
+        expect(res.lockedSpec?.resolutionsPath).toBe(join(env.runPaths.runDir, "oracles", "resolutions.json"));
+        expect(statSync(res.lockedSpec!.resolutionsPath!).mode & 0o777).toBe(0o600);
+        expect(res.lockedSpec?.oracleResolutions).toEqual({ [expectedDid]: "A" });
+        expect(JSON.parse(readFileSync(res.lockedSpec!.resolutionsPath!, "utf8"))).toEqual({ [expectedDid]: "A" });
+        const replayed = replayJournal(env.runPaths.journalPath).state;
+        expect(replayed.oracleDisagreementResolutions).toEqual({ [expectedDid]: "A" });
+        expect(
+          parseJournalFile(env.runPaths.journalPath).entries.some((e) => e.type === "oracle_disagreements_resolved"),
+        ).toBe(true);
+      } finally {
+        await client.close();
+        fake.stop();
+        env.cleanup();
+      }
+    }
+
+    // 3. Disagreement persists and third-family arbiter rules ambiguous -> returns key_oracle_ambiguous!
+    {
+      const env = makeTempEnv("fix-i-seeded-arbiter-ambiguous", "Classify x.\n");
+      const expectedDid = computeOracleDisagreementId({
+        modelA: lock.roles.key_writer_a.model,
+        modelB: lock.roles.key_writer_b.model,
+        layer: "unit",
+        input: { x: 10 },
+        ruleA: "R1",
+        expectedA: "A_SEEDED_OUT",
+        ruleB: "R1",
+        expectedB: "B_SEEDED_OUT",
+      });
+      const fake = startFakeT3Server({
+        requireRegisteredProject: true,
+        outputHandler: (args) => {
+          const title = String(args.title ?? "");
+          const msg = String(args.message ?? "");
+          if (title.includes("arbiter")) {
+            return {
+              rulings: [{ id: expectedDid, choice: "ambiguous", reason: "Threshold for x=10 is unspecified." }],
+              summary: "Ambiguous threshold.",
+            };
+          }
+          if (msg.includes("Phase 4b: Executable Oracle")) {
+            if (title.includes("key_writer_a")) {
+              return { language: "python3", oracle_source: oracleAInitial, input_gen_source: seededGen, reason: "A" };
+            }
+            return { language: "python3", oracle_source: oracleBInitial, input_gen_source: seededGen, reason: "B" };
+          }
+          return specOutput;
+        },
+      });
+      const client = new McpClient({ mcpUrl: fake.mcpUrl, token: fake.token });
+      try {
+        await client.initialize();
+        const res = await runKeyStage({
+          runId: env.runPaths.runId,
+          runDir: env.runPaths.runDir,
+          repoRoot: env.repoDir,
+          baseSha: env.repo.baseSha,
+          expectedRequestSha256: env.requestSha256,
+          lock,
+          capabilities: DEFAULT_FAKE_CAPABILITIES,
+          client,
+          oracleCrossCheckSeeds: 2,
+        });
+        expect(res.status).toBe("key_oracle_ambiguous");
+        if (res.status !== "key_oracle_ambiguous") throw new Error("expected key_oracle_ambiguous");
+        expect(res.disagreementIds).toEqual([expectedDid]);
+        expect(res.reason).toContain("Threshold for x=10 is unspecified");
+      } finally {
+        await client.close();
+        fake.stop();
+        env.cleanup();
+      }
+    }
+  }, 15_000);
+
+  test("Fix I R2 (Sol F4/F5/F6/F7): per-author generator validation on seeded draws without peer leak, 1 vs 1.0 Python parity, and bounded timeout on stuck child", async () => {
+    const lock = loadLockFile().lock;
+    const specOutput = {
+      status: "contract" as const,
+      oracle_command: null,
+      grade_mode: "oracle-grade" as const,
+      entry_point: {
+        kind: "function" as const,
+        name: "num_kind",
+        signature: "num_kind(x: number) -> number",
+        input_schema: '{"x": number}',
+        output_schema: "number",
+      },
+      rules: ["R1"],
+      public_fixtures: [{ layer: "unit", rule: "R1", input_json: JSON.stringify({ x: 2 }) }],
+      base_runner: null,
+      reason: "Numeric contract.",
+    };
+
+    // 1. Sol F4 & F5: gen_a fails ONLY on seeded draw (never smoke) with a secret marker, while gen_b returns empty [] on smoke.
+    // BOTH fail individually and get 1 isolated repair; NEITHER sees the peer's marker; both succeed after repair!
+    {
+      const env = makeTempEnv("fix-i-r2-gen-isolation", "Return x.\n");
+      const genASecret = "GEN_A_PRIVATE_STDERR_MARKER_777";
+      const genAInitial = [
+        "import argparse, json, sys",
+        "ap = argparse.ArgumentParser(); ap.add_argument('--seed', required=True); ap.add_argument('--attempt', required=True); a = ap.parse_args()",
+        "if not a.seed.startswith('smoke:'):",
+        `    sys.stderr.write('${genASecret}\\n'); sys.exit(2)`,
+        "print(json.dumps({'cases': [{'layer': 'unit', 'rule': 'R1', 'input': {'x': 2}}]}))",
+      ].join("\n");
+      const genBEmpty = [
+        "import argparse, json",
+        "ap = argparse.ArgumentParser(); ap.add_argument('--seed', required=True); ap.add_argument('--attempt', required=True); ap.parse_args()",
+        "print(json.dumps({'cases': []}))",
+      ].join("\n");
+      // Sol F6: valid generator emits x: 1.0 (float) and oracles emit int 1 vs float 1.0 so Python comparator distinguishes them!
+      const validFloatGen = [
+        "import argparse, json",
+        "ap = argparse.ArgumentParser(); ap.add_argument('--seed', required=True); ap.add_argument('--attempt', required=True); ap.parse_args()",
+        "print('{\"cases\":[{\"layer\":\"unit\",\"rule\":\"R1\",\"input\":{\"x\":1.0}}]}')",
+      ].join("\n");
+      const oracleInt = [
+        "import json, sys",
+        "cases = json.loads(sys.stdin.read())['cases']",
+        "print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': 1 if c['input']['x'] == 1 else 2} for c in cases]}))",
+      ].join("\n");
+      const oracleFloat = [
+        "import json, sys",
+        "cases = json.loads(sys.stdin.read())['cases']",
+        "print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': 1.0 if c['input']['x'] == 1 else 2} for c in cases]}))",
+      ].join("\n");
+
+      // Compute Python exact disagreement ID for input {"x":1.0}, expected_a=1 (int), expected_b=1.0 (float)!
+      const pyIdProc = Bun.spawnSync(
+        [
+          "python3",
+          "-c",
+          [
+            "import hashlib, json, sys",
+            "def canon(o): return json.dumps(o, sort_keys=True, separators=(',', ':'))",
+            `ma, mb = ${JSON.stringify(lock.roles.key_writer_a.model)}, ${JSON.stringify(lock.roles.key_writer_b.model)}`,
+            "inp = json.loads('{\"x\":1.0}')",
+            "p = [ma, mb, 'unit', canon(inp), 'R1', canon(1), 'R1', canon(1.0)]",
+            "print('D-' + hashlib.sha256(canon(p).encode()).hexdigest()[:10])",
+          ].join("\n"),
+        ],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+      expect(pyIdProc.exitCode).toBe(0);
+      const expectedFloatDid = pyIdProc.stdout.toString("utf8").trim();
+
+      let repairPromptA = "";
+      let repairPromptB = "";
+      let arbiterPromptFloat = "";
+      const fake = startFakeT3Server({
+        requireRegisteredProject: true,
+        outputHandler: (args) => {
+          const title = String(args.title ?? "");
+          const msg = String(args.message ?? "");
+          if (title.includes("arbiter")) {
+            arbiterPromptFloat = msg;
+            return {
+              rulings: [{ id: expectedFloatDid, choice: "pick_b", reason: "Float 1.0 required." }],
+              summary: "Picked float 1.0.",
+            };
+          }
+          if (msg.includes("Protocol Validation Failure")) {
+            if (title.includes("key_writer_a")) {
+              repairPromptA = msg;
+              return { language: "python3", oracle_source: oracleInt, input_gen_source: validFloatGen, reason: "fixed gen A" };
+            }
+            repairPromptB = msg;
+            return { language: "python3", oracle_source: oracleFloat, input_gen_source: validFloatGen, reason: "fixed gen B" };
+          }
+          if (msg.includes("Independent Oracle Cross-Check Repair")) {
+            if (title.includes("key_writer_a")) {
+              return { language: "python3", oracle_source: oracleInt, input_gen_source: validFloatGen, reason: "A keeps int" };
+            }
+            return { language: "python3", oracle_source: oracleFloat, input_gen_source: validFloatGen, reason: "B keeps float" };
+          }
+          if (msg.includes("Phase 4b: Executable Oracle")) {
+            if (title.includes("key_writer_a")) {
+              return { language: "python3", oracle_source: oracleInt, input_gen_source: genAInitial, reason: "init A" };
+            }
+            return { language: "python3", oracle_source: oracleFloat, input_gen_source: genBEmpty, reason: "init B" };
+          }
+          return specOutput;
+        },
+      });
+      const client = new McpClient({ mcpUrl: fake.mcpUrl, token: fake.token });
+      try {
+        await client.initialize();
+        const res = await runKeyStage({
+          runId: env.runPaths.runId,
+          runDir: env.runPaths.runDir,
+          repoRoot: env.repoDir,
+          baseSha: env.repo.baseSha,
+          expectedRequestSha256: env.requestSha256,
+          lock,
+          capabilities: DEFAULT_FAKE_CAPABILITIES,
+          client,
+          oracleCrossCheckSeeds: 1,
+        });
+        expect(res.status).toBe("contract_required");
+        if (res.status !== "contract_required") throw new Error("expected contract_required");
+        // Sol F4: A saw its own error; B saw its empty-cases error and NEVER saw A's stderr!
+        expect(repairPromptA).toContain(genASecret);
+        expect(repairPromptB).toContain("returned zero cases");
+        expect(repairPromptB).not.toContain(genASecret);
+        // Sol F6 & R2 #5: Python comparator detected 1 vs 1.0 disagreement, produced exact keytool.py ID,
+        // AND preserved distinct `1` vs `1.0` JSON literals verbatim in the arbiter prompt!
+        expect(arbiterPromptFloat).toContain(expectedFloatDid);
+        expect(arbiterPromptFloat).toContain('"expected_a": 1,');
+        expect(arbiterPromptFloat).toMatch(/"expected_b": 1\.0(?=\r?\n\s*\})/u);
+        expect(arbiterPromptFloat).toContain('"input": {"x":1.0}');
+        expect(res.lockedSpec?.oracleResolutions).toEqual({ [expectedFloatDid]: "B" });
+        expect(statSync(res.lockedSpec!.resolutionsPath!).mode & 0o777).toBe(0o600);
+      } finally {
+        await client.close();
+        fake.stop();
+        env.cleanup();
+      }
+    }
+
+    // 2. Sol R2 #4 & R3 #4: A's repair must NOT consume B's repair turn, including when a shared post-dedup coverage failure hits after A already repaired!
+    {
+      const env = makeTempEnv("fix-i-r2-per-author-repair-budget", "Return x.\n");
+      const twoRuleSpec = {
+        ...specOutput,
+        rules: ["R1", "R2"],
+        public_fixtures: [
+          { layer: "unit", rule: "R1", input_json: JSON.stringify({ x: 1 }) },
+          { layer: "unit", rule: "R2", input_json: JSON.stringify({ x: 2 }) },
+        ],
+      };
+      const genABad = "import sys\nsys.stderr.write('genA broke\\n'); sys.exit(2)\n";
+      // After A repairs, A emits x=9 for R1 and x=10 for R1 — colliding with B's ONLY R2 case (x=9) so post-dedup drops R2!
+      const genACollide = [
+        "import argparse, json",
+        "ap = argparse.ArgumentParser(); ap.add_argument('--seed', required=True); ap.add_argument('--attempt', required=True); ap.parse_args()",
+        "print(json.dumps({'cases': [{'layer': 'unit', 'rule': 'R1', 'input': {'x': 9}}]}))",
+      ].join("\n");
+      const genBInitial = [
+        "import argparse, json",
+        "ap = argparse.ArgumentParser(); ap.add_argument('--seed', required=True); ap.add_argument('--attempt', required=True); ap.parse_args()",
+        "print(json.dumps({'cases': [{'layer': 'unit', 'rule': 'R2', 'input': {'x': 9}}]}))",
+      ].join("\n");
+      const genBRepaired = [
+        "import argparse, json",
+        "ap = argparse.ArgumentParser(); ap.add_argument('--seed', required=True); ap.add_argument('--attempt', required=True); ap.parse_args()",
+        "print(json.dumps({'cases': [{'layer': 'unit', 'rule': 'R2', 'input': {'x': 12}}]}))",
+      ].join("\n");
+      const oracleOk = [
+        "import json, sys",
+        "cases = json.loads(sys.stdin.read())['cases']",
+        "print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': c['input']['x']} for c in cases]}))",
+      ].join("\n");
+      let repairedA = 0;
+      let repairedB = 0;
+      const repairOrder: string[] = [];
+      const repairPromptsB: string[] = [];
+      const fake = startFakeT3Server({
+        requireRegisteredProject: true,
+        outputHandler: (args) => {
+          const title = String(args.title ?? "");
+          const msg = String(args.message ?? "");
+          if (msg.includes("Protocol Validation Failure")) {
+            if (title.includes("key_writer_a")) {
+              repairedA += 1;
+              repairOrder.push("A");
+              return { language: "python3", oracle_source: oracleOk, input_gen_source: genACollide, reason: "fixed A gen" };
+            }
+            repairedB += 1;
+            repairOrder.push("B");
+            repairPromptsB.push(msg);
+            return { language: "python3", oracle_source: oracleOk, input_gen_source: genBRepaired, reason: "resolved collision in B gen" };
+          }
+          if (msg.includes("Phase 4b: Executable Oracle")) {
+            if (title.includes("key_writer_a")) {
+              return { language: "python3", oracle_source: oracleOk, input_gen_source: genABad, reason: "init A" };
+            }
+            return { language: "python3", oracle_source: oracleOk, input_gen_source: genBInitial, reason: "init B" };
+          }
+          return twoRuleSpec;
+        },
+      });
+      const client = new McpClient({ mcpUrl: fake.mcpUrl, token: fake.token });
+      try {
+        await client.initialize();
+        const res = await runKeyStage({
+          runId: env.runPaths.runId,
+          runDir: env.runPaths.runDir,
+          repoRoot: env.repoDir,
+          baseSha: env.repo.baseSha,
+          expectedRequestSha256: env.requestSha256,
+          lock,
+          capabilities: DEFAULT_FAKE_CAPABILITIES,
+          client,
+          oracleCrossCheckSeeds: 1,
+        });
+        expect(res.status).toBe("contract_required");
+        expect(repairedA).toBe(1);
+        expect(repairedB).toBe(1);
+        expect(repairOrder).toEqual(["A", "B"]);
+        expect(repairPromptsB[0]).toContain("missed locked rule(s) after deduplication: R2");
+      } finally {
+        await client.close();
+        fake.stop();
+        env.cleanup();
+      }
+    }
+
+    // 3. Sol R3 #3: Cross-draw dedup MUST preserve distinct (layer, rule, canonical input) triples across draws!
+    {
+      const draw1 = JSON.stringify([{ layer: "unit", rule: "R1", input: { x: 7 } }]);
+      const draw2 = JSON.stringify([{ layer: "unit", rule: "R2", input: { x: 7 } }]);
+      const merged = await mergeRawCasesWithPython({
+        draws: [
+          { seed: "s1", sources: [draw1], includeInMerged: true },
+          { seed: "s2", sources: [draw2], includeInMerged: true },
+        ],
+        requiredRules: [],
+      });
+      expect(merged.ok).toBe(true);
+      if (!merged.ok) throw new Error("expected ok");
+      const mergedCases = JSON.parse(merged.casesJson) as Array<{ layer: string; rule: string; input: { x: number } }>;
+      expect(mergedCases).toEqual([
+        { layer: "unit", rule: "R1", input: { x: 7 } },
+        { layer: "unit", rule: "R2", input: { x: 7 } },
+      ]);
+    }
+
+    // 4. Sol F7, R2 #6 & R3 #5: Leader exits on SIGTERM while grandchild IGNORES SIGTERM -> process-group SIGKILL MUST still kill grandchild (ESRCH)!
+    {
+      const tmp = mkdtempSync(join(tmpdir(), "fix-i-stuck-gen-"));
+      try {
+        const stuckGen = join(tmp, "stuck.py");
+        const grandchildPidFile = join(tmp, "grandchild.pid");
+        writeFileSync(
+          stuckGen,
+          [
+            "import subprocess, sys, time",
+            `grandchild_code = "import signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); open(sys.argv[1], 'w').write(str(__import__('os').getpid())); time.sleep(30)"`,
+            `subprocess.Popen([sys.executable, '-c', grandchild_code, ${JSON.stringify(grandchildPidFile)}])`,
+            "time.sleep(30)",
+          ].join("\n") + "\n",
+          "utf8",
+        );
+        const t0 = Date.now();
+        const res = await validateSingleInputGenerator("python3", stuckGen, "smoke:g0", 1, 350);
+        const elapsed = Date.now() - t0;
+        expect(res).toEqual({
+          ok: false,
+          reason: `Input generator (python3 ${stuckGen}) timed out after 350ms (seed=smoke:g0).`,
+        });
+        expect(elapsed).toBeLessThan(3_500);
+        // Verify grandchild that ignored SIGTERM was killed by process-group SIGKILL (exact ESRCH)!
+        const grandchildPid = Number(readFileSync(grandchildPidFile, "utf8").trim());
+        expect(Number.isInteger(grandchildPid) && grandchildPid > 0).toBe(true);
+        let probeErr: NodeJS.ErrnoException | undefined;
+        try {
+          process.kill(grandchildPid, 0);
+        } catch (err) {
+          probeErr = err as NodeJS.ErrnoException;
+        }
+        expect(probeErr?.code).toBe("ESRCH");
+      } finally {
+        rmSync(tmp, { recursive: true, force: true });
+      }
+    }
+  }, 15_000);
 });

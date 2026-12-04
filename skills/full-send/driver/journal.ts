@@ -35,6 +35,13 @@ import {
 } from "./schemas.ts";
 import type { ModelSelection } from "./t3.ts";
 
+export class PipelineInvariantError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "PipelineInvariantError";
+  }
+}
+
 export const SKELETON_STAGES = ["intake", "issue", "preflight", "ready"] as const;
 export const PIPELINE_STAGES = [
   "intake",
@@ -93,9 +100,11 @@ export type JournalEventType =
   | "checker_cleaned_up"
   | "checker_cleanup_deferred"
   | "key_stage_decided"
+  | "oracle_disagreements_resolved"
   | "build_completed"
   | "proof_recorded"
   | "grade_plan_recorded"
+  | "grade_draw_pinned"
   | "grade_recorded"
   | "sweep_recorded"
   | "integrity_recorded"
@@ -233,7 +242,9 @@ export type KeyStageDecision =
   | "skipped_no_contract"
   | "contract_required"
   | "key_writer_disagreement"
-  | "key_spec_ambiguous";
+  | "key_spec_ambiguous"
+  | "key_oracle_protocol_failed"
+  | "key_oracle_ambiguous";
 
 export interface LockedKeySpecRecord {
   readonly gradeMode: KeyGradeMode;
@@ -243,6 +254,8 @@ export interface LockedKeySpecRecord {
   readonly baseRunner?: RunnerDescriptor;
   readonly inputGenCommand?: string;
   readonly oracleFiles?: ReadonlyArray<string>;
+  readonly resolutionsPath?: string;
+  readonly oracleResolutions?: Readonly<Record<string, "A" | "B">>;
   readonly arbitrated?: boolean;
   readonly arbitrationReason?: string;
 }
@@ -417,6 +430,8 @@ export interface EffectiveGradePlanRecord {
   readonly inputsPath?: string;
   readonly inputGen?: string;
   readonly oracleFiles?: ReadonlyArray<string>;
+  readonly drawSeed?: string;
+  readonly resolutionsPath?: string;
   readonly requiredRules: ReadonlyArray<string>;
   readonly recordedSeq: number;
   readonly recordedAt: string;
@@ -440,6 +455,8 @@ export interface GradeRunRecord {
   readonly backend?: "local" | "ci" | "remote";
   readonly keySha256?: string;
   readonly casesSha256?: string;
+  readonly drawSeed?: string;
+  readonly resolutionsPath?: string;
   readonly failedRuleIds: ReadonlyArray<string>;
   readonly canaryLeaked?: boolean;
   readonly receiptPath?: string;
@@ -565,6 +582,12 @@ export interface RunStoppedRecord {
   readonly headSha?: string;
   readonly checkerClientRequestId?: string;
   readonly exhaustedCycle?: number;
+  readonly error?: string;
+  readonly errorName?: string;
+  readonly errorStack?: string;
+  readonly logPath?: string;
+  readonly drawSeed?: string;
+  readonly disagreementIds?: ReadonlyArray<string>;
   readonly details?: Readonly<Record<string, unknown>>;
   readonly stoppedSeq: number;
   readonly stoppedAt: string;
@@ -669,9 +692,12 @@ export interface ReplayedRunState {
   readonly transitions: Readonly<Record<string, TransitionRecord>>;
   readonly checkers: Readonly<Record<string, CheckerRunRecord>>;
   readonly keyStage?: KeyStageRecord;
+  readonly oracleResolutionsPath?: string;
+  readonly oracleDisagreementResolutions?: Readonly<Record<string, "A" | "B">>;
   readonly build?: BuildRecord;
   readonly proofs: ReadonlyArray<ProofRunRecord>;
   readonly gradePlans?: Readonly<Record<string, EffectiveGradePlanRecord>>;
+  readonly pinnedGradeDraws?: Readonly<Record<string, string>>;
   readonly grades: ReadonlyArray<GradeRunRecord>;
   readonly sweeps: ReadonlyArray<SweepRunRecord>;
   readonly integrityRuns: ReadonlyArray<IntegrityRunRecord>;
@@ -749,9 +775,11 @@ const VALID_EVENT_TYPES = new Set<string>([
   "checker_cleaned_up",
   "checker_cleanup_deferred",
   "key_stage_decided",
+  "oracle_disagreements_resolved",
   "build_completed",
   "proof_recorded",
   "grade_plan_recorded",
+  "grade_draw_pinned",
   "grade_recorded",
   "sweep_recorded",
   "integrity_recorded",
@@ -1443,6 +1471,19 @@ function parseStoredPublicFixtures(raw: unknown): PublicFixtureCase[] | undefine
   return out;
 }
 
+function parseOracleResolutionMap(raw: unknown): Record<string, "A" | "B"> | undefined {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
+  const out: Record<string, "A" | "B"> = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const id = k.trim();
+    if (!id || (v !== "A" && v !== "B")) return undefined;
+    out[id] = v;
+    count += 1;
+  }
+  return count > 0 ? out : undefined;
+}
+
 function parseLockedKeySpec(raw: unknown): LockedKeySpecRecord | undefined {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
   const o = raw as Record<string, unknown>;
@@ -1459,6 +1500,7 @@ function parseLockedKeySpec(raw: unknown): LockedKeySpecRecord | undefined {
     Array.isArray(o.oracleFiles) && o.oracleFiles.every((f) => typeof f === "string" && f.trim().length > 0)
       ? [...(o.oracleFiles as string[])]
       : undefined;
+  const oracleResolutions = parseOracleResolutionMap(o.oracleResolutions);
   return {
     gradeMode: o.gradeMode,
     entryPoint,
@@ -1469,6 +1511,10 @@ function parseLockedKeySpec(raw: unknown): LockedKeySpecRecord | undefined {
       ? { inputGenCommand: o.inputGenCommand.trim() }
       : {}),
     ...(oracleFiles && oracleFiles.length > 0 ? { oracleFiles } : {}),
+    ...(typeof o.resolutionsPath === "string" && o.resolutionsPath.trim()
+      ? { resolutionsPath: o.resolutionsPath.trim() }
+      : {}),
+    ...(oracleResolutions ? { oracleResolutions } : {}),
     ...(typeof o.arbitrated === "boolean" ? { arbitrated: o.arbitrated } : {}),
     ...(typeof o.arbitrationReason === "string" && o.arbitrationReason.trim()
       ? { arbitrationReason: o.arbitrationReason.trim() }
@@ -1779,9 +1825,12 @@ export function replayJournal(journalPath: string): ReplayResult {
   let failedStage: JournalStage | undefined;
   let lastError: string | undefined;
   let keyStage: KeyStageRecord | undefined;
+  let oracleResolutionsPath: string | undefined;
+  const oracleDisagreementResolutions: Record<string, "A" | "B"> = {};
   let build: BuildRecord | undefined;
   const proofs: ProofRunRecord[] = [];
   const gradePlans: Record<string, EffectiveGradePlanRecord> = {};
+  const pinnedGradeDraws: Record<string, string> = {};
   const grades: GradeRunRecord[] = [];
   const sweeps: SweepRunRecord[] = [];
   const integrityRuns: IntegrityRunRecord[] = [];
@@ -2133,7 +2182,9 @@ export function replayJournal(journalPath: string): ReplayResult {
           (decision === "skipped_no_contract" ||
             decision === "contract_required" ||
             decision === "key_writer_disagreement" ||
-            decision === "key_spec_ambiguous") &&
+            decision === "key_spec_ambiguous" ||
+            decision === "key_oracle_protocol_failed" ||
+            decision === "key_oracle_ambiguous") &&
           typeof p.baseSha === "string" &&
           typeof p.requestSha256 === "string" &&
           writerA &&
@@ -2155,6 +2206,63 @@ export function replayJournal(journalPath: string): ReplayResult {
               : {}),
             decidedSeq: entry.seq,
             decidedAt: entry.ts,
+          };
+          if (lockedSpec?.resolutionsPath) {
+            oracleResolutionsPath = lockedSpec.resolutionsPath;
+          }
+          if (lockedSpec?.oracleResolutions) {
+            Object.assign(oracleDisagreementResolutions, lockedSpec.oracleResolutions);
+          }
+        }
+        break;
+      }
+      case "oracle_disagreements_resolved": {
+        const parsedResolutions = parseOracleResolutionMap(p.resolutions);
+        if (parsedResolutions) {
+          Object.assign(oracleDisagreementResolutions, parsedResolutions);
+        }
+        if (typeof p.resolutionsPath === "string" && p.resolutionsPath.trim()) {
+          oracleResolutionsPath = p.resolutionsPath.trim();
+        }
+        if (
+          p.phase === "grade" &&
+          typeof p.headSha === "string" &&
+          p.headSha.trim() &&
+          typeof p.attempt === "number" &&
+          typeof p.drawSeed === "string" &&
+          p.drawSeed.trim()
+        ) {
+          pinnedGradeDraws[`${p.headSha.trim()}:${p.attempt}`] = p.drawSeed.trim();
+        }
+        if (keyStage) {
+          const nextOracleACmd =
+            typeof p.oracleACommand === "string" && p.oracleACommand.trim()
+              ? p.oracleACommand.trim()
+              : keyStage.keyWriterA.oracleCommand;
+          const nextOracleBCmd =
+            typeof p.oracleBCommand === "string" && p.oracleBCommand.trim()
+              ? p.oracleBCommand.trim()
+              : keyStage.keyWriterB.oracleCommand;
+          const nextOracleFiles =
+            Array.isArray(p.oracleFiles) && p.oracleFiles.every((f) => typeof f === "string" && f.trim().length > 0)
+              ? [...(p.oracleFiles as string[])]
+              : keyStage.lockedSpec?.oracleFiles;
+          keyStage = {
+            ...keyStage,
+            keyWriterA: { ...keyStage.keyWriterA, oracleCommand: nextOracleACmd },
+            keyWriterB: { ...keyStage.keyWriterB, oracleCommand: nextOracleBCmd },
+            ...(keyStage.lockedSpec
+              ? {
+                  lockedSpec: {
+                    ...keyStage.lockedSpec,
+                    ...(nextOracleFiles && nextOracleFiles.length > 0 ? { oracleFiles: nextOracleFiles } : {}),
+                    ...(oracleResolutionsPath ? { resolutionsPath: oracleResolutionsPath } : {}),
+                    ...(Object.keys(oracleDisagreementResolutions).length > 0
+                      ? { oracleResolutions: { ...oracleDisagreementResolutions } }
+                      : {}),
+                  },
+                }
+              : {}),
           };
         }
         break;
@@ -2208,10 +2316,28 @@ export function replayJournal(journalPath: string): ReplayResult {
             ...(typeof p.inputsPath === "string" && p.inputsPath.trim() ? { inputsPath: p.inputsPath.trim() } : {}),
             ...(typeof p.inputGen === "string" && p.inputGen.trim() ? { inputGen: p.inputGen.trim() } : {}),
             ...(oracleFiles && oracleFiles.length > 0 ? { oracleFiles } : {}),
+            ...(typeof p.drawSeed === "string" && p.drawSeed.trim() ? { drawSeed: p.drawSeed.trim() } : {}),
+            ...(typeof p.resolutionsPath === "string" && p.resolutionsPath.trim()
+              ? { resolutionsPath: p.resolutionsPath.trim() }
+              : {}),
             requiredRules,
             recordedSeq: entry.seq,
             recordedAt: entry.ts,
           };
+        }
+        break;
+      }
+      case "grade_draw_pinned": {
+        if (
+          typeof p.headSha === "string" &&
+          p.headSha.trim() &&
+          typeof p.attempt === "number" &&
+          Number.isInteger(p.attempt) &&
+          p.attempt >= 1 &&
+          typeof p.drawSeed === "string" &&
+          p.drawSeed.trim()
+        ) {
+          pinnedGradeDraws[`${p.headSha.trim()}:${p.attempt}`] = p.drawSeed.trim();
         }
         break;
       }
@@ -2246,6 +2372,7 @@ export function replayJournal(journalPath: string): ReplayResult {
           (p.status === "passed" || p.status === "failed" || p.status === "skipped_no_contract")
         ) {
           headSha = p.headSha;
+          delete pinnedGradeDraws[`${p.headSha}:${p.attempt}`];
           grades.push({
             attempt: p.attempt,
             headSha: p.headSha,
@@ -2253,6 +2380,10 @@ export function replayJournal(journalPath: string): ReplayResult {
             ...(p.backend === "local" || p.backend === "ci" || p.backend === "remote" ? { backend: p.backend } : {}),
             ...(typeof p.keySha256 === "string" ? { keySha256: p.keySha256 } : {}),
             ...(typeof p.casesSha256 === "string" ? { casesSha256: p.casesSha256 } : {}),
+            ...(typeof p.drawSeed === "string" && p.drawSeed.trim() ? { drawSeed: p.drawSeed.trim() } : {}),
+            ...(typeof p.resolutionsPath === "string" && p.resolutionsPath.trim()
+              ? { resolutionsPath: p.resolutionsPath.trim() }
+              : {}),
             failedRuleIds:
               Array.isArray(p.failedRuleIds) && p.failedRuleIds.every((r) => typeof r === "string")
                 ? [...(p.failedRuleIds as string[])]
@@ -2776,6 +2907,14 @@ export function replayJournal(journalPath: string): ReplayResult {
           ...(typeof p.exhaustedCycle === "number" && Number.isInteger(p.exhaustedCycle) && p.exhaustedCycle >= 0
             ? { exhaustedCycle: p.exhaustedCycle }
             : {}),
+          ...(typeof p.error === "string" && p.error.length > 0 ? { error: p.error } : {}),
+          ...(typeof p.errorName === "string" && p.errorName.length > 0 ? { errorName: p.errorName } : {}),
+          ...(typeof p.errorStack === "string" && p.errorStack.length > 0 ? { errorStack: p.errorStack } : {}),
+          ...(typeof p.logPath === "string" && p.logPath.length > 0 ? { logPath: p.logPath } : {}),
+          ...(typeof p.drawSeed === "string" && p.drawSeed.length > 0 ? { drawSeed: p.drawSeed } : {}),
+          ...(Array.isArray(p.disagreementIds) && p.disagreementIds.every((id) => typeof id === "string")
+            ? { disagreementIds: [...(p.disagreementIds as string[])] }
+            : {}),
           ...(typeof p.details === "object" && p.details !== null && !Array.isArray(p.details)
             ? { details: p.details as Readonly<Record<string, unknown>> }
             : {}),
@@ -2867,7 +3006,8 @@ export function replayJournal(journalPath: string): ReplayResult {
             stopReason === "approval_required" ||
             stopReason === "token_expired" ||
             stopReason === "ci_wait_timeout" ||
-            stopReason === "github_api_error";
+            stopReason === "github_api_error" ||
+            stopReason === "unclassified_stage_error";
           if (entry.stage === "key" && !isTransientStop) {
             keyStage = undefined;
             completedStages.delete("key");
@@ -2917,10 +3057,15 @@ export function replayJournal(journalPath: string): ReplayResult {
     status === "stopped" &&
     (runStopped?.stopReason === "stalled_on_approval" ||
       runStopped?.stopReason === "wait_timeout" ||
+      runStopped?.stopReason === "checker_runaway" ||
+      runStopped?.stopReason === "checker_no_output" ||
+      runStopped?.stopReason === "checker_cleanup_uncertain" ||
       runStopped?.stopReason === "approval_required" ||
       runStopped?.stopReason === "token_expired" ||
       runStopped?.stopReason === "ci_wait_timeout" ||
-      runStopped?.stopReason === "github_api_error");
+      runStopped?.stopReason === "github_api_error" ||
+      runStopped?.stopReason === "key_oracle_protocol_failed" ||
+      runStopped?.stopReason === "unclassified_stage_error");
   let nextAction: NextAction;
   if (status === "completed" || (status === "stopped" && !isResumableStop)) {
     nextAction = { kind: "done" };
@@ -3030,9 +3175,14 @@ export function replayJournal(journalPath: string): ReplayResult {
       transitions,
       checkers,
       ...(keyStage ? { keyStage } : {}),
+      ...(oracleResolutionsPath ? { oracleResolutionsPath } : {}),
+      ...(Object.keys(oracleDisagreementResolutions).length > 0
+        ? { oracleDisagreementResolutions: { ...oracleDisagreementResolutions } }
+        : {}),
       ...(build ? { build } : {}),
       proofs,
       ...(Object.keys(gradePlans).length > 0 ? { gradePlans } : {}),
+      ...(Object.keys(pinnedGradeDraws).length > 0 ? { pinnedGradeDraws: { ...pinnedGradeDraws } } : {}),
       grades,
       sweeps,
       integrityRuns,

@@ -718,7 +718,9 @@ def cmd_record(args: argparse.Namespace) -> int:
                     or getattr(args, 'model_b', None) or getattr(args, 'base_runner', None)
                     or getattr(args, 'base_ref', None) or getattr(args, 'inputs', None)
                     or getattr(args, 'input_gen', None) or getattr(args, 'require_rules', None)
-                    or getattr(args, 'oracle_files', None)):
+                    or getattr(args, 'oracle_files', None)
+                    or getattr(args, 'seed', None) is not None
+                    or getattr(args, 'resolutions', None) is not None):
                 die('pass either --skip-reason or grading flags, not both')
             reason = args.skip_reason.strip()
             if not reason:
@@ -732,6 +734,16 @@ def cmd_record(args: argparse.Namespace) -> int:
                     die('cannot record --skip-reason on a branch that already has a graded answer-key receipt')
                 append_receipt_unlocked('answer_key_skip', {'reason': reason}, path=skip_path)
             return 0
+        if getattr(args, 'resolutions', None) is not None:
+            if grade_mode != 'oracle-grade':
+                die('--resolutions is only valid with --grade-mode oracle-grade')
+            if not args.resolutions.strip():
+                die('--resolutions must be non-empty')
+        if getattr(args, 'seed', None) is not None:
+            if grade_mode not in ('oracle-grade', 'old-code-grade'):
+                die('--seed is only valid with --grade-mode oracle-grade or old-code-grade')
+            if not args.seed.strip():
+                die('--seed must be non-empty')
         if grade_mode in ('oracle-grade', 'old-code-grade'):
             oracle_files = getattr(args, 'oracle_files', None)
             if oracle_files:
@@ -772,6 +784,10 @@ def cmd_record(args: argparse.Namespace) -> int:
                 grade_cmd += ['--inputs', args.inputs]
             if args.input_gen:
                 grade_cmd += ['--input-gen', args.input_gen]
+            if getattr(args, 'seed', None):
+                grade_cmd += ['--seed', args.seed]
+            if getattr(args, 'resolutions', None):
+                grade_cmd += ['--resolutions', args.resolutions]
             if getattr(args, 'require_rules', None):
                 grade_cmd += ['--require-rules', args.require_rules]
             if args.files:
@@ -1488,6 +1504,8 @@ def main(argv: list[str] | None = None) -> int:
     ra.add_argument('--base-ref', help='base commit SHA (old-code-grade mode)')
     ra.add_argument('--inputs', help='inputs JSON file (oracle-grade / old-code-grade mode)')
     ra.add_argument('--input-gen', help='input generator command (oracle-grade / old-code-grade mode)')
+    ra.add_argument('--seed', help='explicit draw seed passed to keytool.py (oracle-grade / old-code-grade mode)')
+    ra.add_argument('--resolutions', help='path to arbiter oracle-disagreement resolutions JSON (oracle-grade mode)')
     ra.add_argument('--require-rules', help='comma-separated contract rule IDs that inputs must cover (oracle-grade / old-code-grade)')
     ra.add_argument('--runner', help='deterministic JSON runner command passed to keytool.py')
     ra.add_argument('--files', nargs='+', help='tracked repo files covered by the answer-key grade')
