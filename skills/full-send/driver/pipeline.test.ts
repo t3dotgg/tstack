@@ -2751,14 +2751,14 @@ sys.exit(2)
       runGh: (args) => {
         const ep = args[2] ?? "";
         rest429PolicyCalls.push(ep);
-        if (ep.includes("/rules/branches/")) {
+        if (args[0] === "api" && ep.includes("/rules/branches/")) {
           return {
             exitCode: 1,
             stdout: 'HTTP/2.0 429 Too Many Requests\r\nRetry-After: 5\r\n\r\n{"message":"API rate limit exceeded"}',
             stderr: "",
           };
         }
-        return { exitCode: 0, stdout: "HTTP/2.0 200 OK\r\n\r\n{}", stderr: "" };
+        throw new Error(`Unexpected gh call after /rules/branches/ 429: ${args.join(" ")}`);
       },
     });
     const rest429Policy = await rest429PolicyClient.getChecksPolicy({
@@ -2768,7 +2768,7 @@ sys.exit(2)
     });
     expect(rest429Policy.requiredPolicyResolved).toBe(false);
     expect(rest429Policy.retryAfterMs).toBe(5_000);
-    expect(rest429PolicyCalls.some((c) => c.includes("/protection/required_status_checks"))).toBe(false);
+    expect(rest429PolicyCalls).toEqual(["repos/BrettHamlin/rl-429/rules/branches/main?per_page=100"]);
 
     const rest429CheckRunsClient = new GhPrClient({
       runGh: (args) => {
@@ -2783,11 +2783,14 @@ sys.exit(2)
             stderr: "",
           };
         }
-        return {
-          exitCode: 1,
-          stdout: 'HTTP/2.0 429 Too Many Requests\r\nRetry-After: 7\r\n\r\n{"message":"API rate limit exceeded"}',
-          stderr: "",
-        };
+        if (args[0] === "api" && args[2]?.includes("/check-runs")) {
+          return {
+            exitCode: 1,
+            stdout: 'HTTP/2.0 429 Too Many Requests\r\nRetry-After: 7\r\n\r\n{"message":"API rate limit exceeded"}',
+            stderr: "",
+          };
+        }
+        throw new Error(`Unexpected gh call in rest429CheckRunsClient: ${args.join(" ")}`);
       },
     });
     const rest429CheckRunsSnap = await rest429CheckRunsClient.getCheckRuns({
@@ -2815,7 +2818,7 @@ sys.exit(2)
             stderr: "",
           };
         }
-        return { exitCode: 0, stdout: "HTTP/2.0 200 OK\r\n\r\n{}", stderr: "" };
+        throw new Error(`Unexpected gh call in secondaryRateLimitClient: ${args.join(" ")}`);
       },
     });
     const rlAdvPolicy = await secondaryRateLimitClient.getChecksPolicy({
@@ -2842,11 +2845,14 @@ sys.exit(2)
         if (args[0] === "api" && args[2]?.includes("/check-runs")) {
           return { exitCode: 0, stdout: 'HTTP/2.0 200 OK\r\n\r\n{"check_runs":[]}', stderr: "" };
         }
-        return {
-          exitCode: 0,
-          stdout: 'HTTP/2.0 200 OK\r\n\r\n{"errors":[{"type":"RATE_LIMITED","message":"API rate limit exceeded"}]}',
-          stderr: "",
-        };
+        if (args[0] === "api" && args[2] === "graphql") {
+          return {
+            exitCode: 0,
+            stdout: 'HTTP/2.0 200 OK\r\n\r\n{"errors":[{"type":"RATE_LIMITED","message":"API rate limit exceeded"}]}',
+            stderr: "",
+          };
+        }
+        throw new Error(`Unexpected gh call in gqlRateLimitClient: ${args.join(" ")}`);
       },
     });
     const gqlRlSnap = await gqlRateLimitClient.getCheckRuns({
@@ -2859,11 +2865,16 @@ sys.exit(2)
     expect(gqlRlSnap.retryAfterMs).toBe(60_000);
 
     const prViewRateLimitClient = new GhPrClient({
-      runGh: () => ({
-        exitCode: 1,
-        stdout: "",
-        stderr: "GraphQL: You have exceeded a secondary rate limit. Please wait a few minutes before you try again.",
-      }),
+      runGh: (args) => {
+        if (args[0] === "pr" && args[1] === "view") {
+          return {
+            exitCode: 1,
+            stdout: "",
+            stderr: "GraphQL: You have exceeded a secondary rate limit. Please wait a few minutes before you try again.",
+          };
+        }
+        throw new Error(`Unexpected gh call in prViewRateLimitClient: ${args.join(" ")}`);
+      },
     });
     const prViewRlSnap = await prViewRateLimitClient.getCheckRuns({
       repo: "BrettHamlin/rl",
@@ -3628,6 +3639,174 @@ sys.exit(2)
       expect(orgWfStopped.status).toBe("stopped");
       expect(orgWfStopped.runStopped?.stopReason).toBe("ci_wait_timeout");
       expect(orgWfStopped.runStopped?.question).toContain("required org workflow(s)");
+    } finally {
+      fakeT3.stop();
+    }
+  });
+
+  test("Fix F (pipeline — deadline boundaries on slow policy lookup and revalidation reentry)", async () => {
+    const caseDir = join(tmpDir, "fix-f-r5-deadlines");
+    const repoDir = join(caseDir, "repo");
+    const baseSha = initGitRepo(repoDir);
+    runGit(["checkout", "-b", "feat/fix-f-r5"], repoDir);
+    const headSha = commitFile(repoDir, "doc.md", "docs r5\n", "docs r5");
+    const fakeT3 = startFakeT3Server({
+      outputHandler: (args) => {
+        const title = String(args.title ?? "");
+        if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+          return { status: "no_contract", oracle_command: null, rules: [], reason: "Docs only." };
+        }
+        return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: headSha, findings: [] };
+      },
+    });
+    const basePrClient: PrClient = {
+      ...new FakePrClient(),
+      async findExistingPr() {
+        return null;
+      },
+      async createPr(input) {
+        return { number: 9, url: `https://github.com/${input.repo}/pull/9`, state: "OPEN", headSha };
+      },
+      async updatePr(input) {
+        return { number: input.number, url: `https://github.com/${input.repo}/pull/${input.number}`, state: "OPEN", headSha };
+      },
+      async getPr(query) {
+        return { number: query.number, url: `https://github.com/${query.repo}/pull/${query.number}`, state: "OPEN", headSha };
+      },
+      async getChecksPolicy(): Promise<RepoChecksPolicy> {
+        return { requiredChecks: [], requiredPolicyResolved: true, actionsEnabled: false, activeWorkflowCount: 0 };
+      },
+      async getCheckRuns(query): Promise<PrChecksSnapshot> {
+        return evaluateStatusCheckRollup(
+          [{ name: "ci", status: "COMPLETED", conclusion: "SUCCESS" }],
+          query.headSha,
+          query.headSha,
+          { mergeStateStatus: "CLEAN" },
+        );
+      },
+    };
+    try {
+      // 1. Policy lookup returning AT the deadline MUST NOT call getCheckRuns!
+      const stateSlowPolicy = join(caseDir, "state-slow-policy");
+      const initSlowPolicy = initializeRun({
+        requestBytes: Buffer.from("Slow policy at deadline.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/slow-policy",
+        baseSha,
+        baseBranch: "main",
+        proofCommands: ["true"],
+        projectId: "proj-slow-pol",
+        stateDir: stateSlowPolicy,
+        mcpUrl: fakeT3.mcpUrl,
+        mode: "full",
+      });
+      let slowPolClock = 7_000_000;
+      let slowPolCheckCalls = 0;
+      const slowPolStopped = await runPipeline(initSlowPolicy.runId, {
+        stateDir: stateSlowPolicy,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        issueFiler: new InMemoryIssueFiler(),
+        prClient: {
+          ...basePrClient,
+          async getChecksPolicy(): Promise<RepoChecksPolicy> {
+            slowPolClock += 10_000;
+            return { requiredChecks: [], requiredPolicyResolved: true, actionsEnabled: false, activeWorkflowCount: 0 };
+          },
+          async getCheckRuns(query): Promise<PrChecksSnapshot> {
+            slowPolCheckCalls += 1;
+            return basePrClient.getCheckRuns(query);
+          },
+        },
+        mergeRunner: {
+          async mergePr() {
+            throw new Error("must not merge when policy lookup returns at deadline");
+          },
+        },
+        pushBranch: () => undefined,
+        buildRunner: () => ({ headSha, branch: "feat/fix-f-r5", baseBranch: "main" }),
+        integrityScanner: () => ({ flags: [] }),
+        nowMsFn: () => slowPolClock,
+        sleepMsFn: async (ms) => {
+          slowPolClock += ms;
+        },
+        ciPollIntervalMs: 1_000,
+        emptyChecksGraceMs: 60_000,
+        ciTimeoutMs: 10_000,
+      });
+      expect(slowPolStopped.status).toBe("stopped");
+      expect(slowPolStopped.runStopped?.stopReason).toBe("ci_wait_timeout");
+      expect(slowPolCheckCalls).toBe(0);
+
+      // 2. Revalidation green check returning AT the shared deadline MUST NOT call getPr on merge reentry!
+      const stateReentry = join(caseDir, "state-reentry-deadline");
+      const initReentry = initializeRun({
+        requestBytes: Buffer.from("Green revalidation at shared deadline.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/reentry-dl",
+        baseSha,
+        baseBranch: "main",
+        proofCommands: ["true"],
+        projectId: "proj-reentry",
+        stateDir: stateReentry,
+        mcpUrl: fakeT3.mcpUrl,
+        mode: "full",
+      });
+      let reentryClock = 8_000_000;
+      let inMergeStage = false;
+      let sawPreMergePending = false;
+      let mergeGetPrCalls = 0;
+      const reentryStopped = await runPipeline(initReentry.runId, {
+        stateDir: stateReentry,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        issueFiler: new InMemoryIssueFiler(),
+        prClient: {
+          ...basePrClient,
+          async getPr(query) {
+            if (inMergeStage) mergeGetPrCalls += 1;
+            return basePrClient.getPr(query);
+          },
+          async getCheckRuns(query): Promise<PrChecksSnapshot> {
+            if (inMergeStage && !sawPreMergePending) {
+              sawPreMergePending = true;
+              return evaluateStatusCheckRollup(
+                [{ name: "late", status: "IN_PROGRESS", conclusion: null }],
+                query.headSha,
+                query.headSha,
+                { mergeStateStatus: "BLOCKED" },
+              );
+            }
+            if (sawPreMergePending) {
+              // Advance clock exactly to shared revalidation deadline while green check returns!
+              reentryClock = 8_010_000;
+            }
+            return basePrClient.getCheckRuns(query);
+          },
+        },
+        mergeRunner: {
+          async mergePr() {
+            throw new Error("must not merge when revalidation check returns at shared deadline");
+          },
+        },
+        pushBranch: () => undefined,
+        buildRunner: () => ({ headSha, branch: "feat/fix-f-r5", baseBranch: "main" }),
+        integrityScanner: () => ({ flags: [] }),
+        onCheckpoint: (pt) => {
+          if (pt === "before_stage:merge") inMergeStage = true;
+        },
+        nowMsFn: () => reentryClock,
+        sleepMsFn: async (ms) => {
+          reentryClock += ms;
+        },
+        ciPollIntervalMs: 1_000,
+        emptyChecksGraceMs: 60_000,
+        ciTimeoutMs: 10_000,
+      });
+      expect(reentryStopped.status).toBe("stopped");
+      expect(reentryStopped.runStopped?.stopReason).toBe("ci_wait_timeout");
+      // 1 getPr at merge-stage entry + 1 getPr at waitForCiReady entry; ZERO getPr on merge-loop reentry!
+      expect(mergeGetPrCalls).toBe(2);
     } finally {
       fakeT3.stop();
     }

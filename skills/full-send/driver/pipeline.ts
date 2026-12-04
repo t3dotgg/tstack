@@ -2517,6 +2517,9 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                     : !checksPolicy.requiredPolicyResolved
                       ? ` (required-check policy unresolved: ${checksPolicy.diagnostic ?? "unknown"})`
                       : "";
+                if (clockNow() >= deadline) {
+                  return stopCiTimeout(lastSnapSummary, lastPolicyNote, lastSnapChecks, lastSnapFailing);
+                }
               }
               const snap = await prClient.getCheckRuns({
                 repo,
@@ -2529,6 +2532,9 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
               lastSnapFailing = snap.failingChecks;
               if (snap.headObserved === true && headObservedAtMs === undefined) {
                 headObservedAtMs = clockNow();
+              }
+              if (sharedDeadlineMs !== undefined && clockNow() >= deadline) {
+                return stopCiTimeout(snap.summary, lastPolicyNote, snap.checks, snap.failingChecks);
               }
               if (snap.retryAfterMs !== undefined) {
                 if (clockNow() >= deadline) {
@@ -2702,6 +2708,27 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           const currentHeadSha = replay.state.headSha ?? prRec.headSha;
 
           if (!replay.state.merge) {
+            const stopRevalidationTimeout = (summary: string): ReplayedRunState => {
+              const ciAttempt = replayJournal(runPaths.journalPath).state.ciChecks.length + 1;
+              append("ci_check_recorded", "ci_wait", `${runId}:ci:pre-merge:${ciAttempt}`, {
+                attempt: ciAttempt,
+                prNumber: prRec.number,
+                headSha: currentHeadSha,
+                status: "timed_out",
+                checks: [],
+                failingChecks: [],
+                summary: `Pre-merge check revalidation timed out after ${ciTimeoutMs}ms: ${summary}`,
+              });
+              return stopRun(
+                "ci_wait",
+                "ci_wait_timeout",
+                `CI checks on PR #${prRec.number} (${prRec.url}) timed out during pre-merge revalidation after ${ciTimeoutMs}ms on head ${currentHeadSha.slice(0, 12)} (${summary}). Leaving PR open for owner inspection.`,
+                { prNumber: prRec.number, prUrl: prRec.url, headSha: currentHeadSha },
+              );
+            };
+            if (revalidationDeadlineMs !== undefined && clockNow() >= revalidationDeadlineMs) {
+              return stopRevalidationTimeout("revalidation budget exhausted before recheck");
+            }
             const livePr = await prClient.getPr({ repo, number: prRec.number });
             verifyPrIdentityIfMetadataPresent(livePr, { repo, branch, baseBranch }, "PR merge");
             const priorMergeDispatched =
@@ -2733,24 +2760,6 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
               // Recheck status checks and required-check policy immediately before merge so late-arriving
               // external checks or newly added required contexts are never bypassed.
               if (prClient.getChecksPolicy) {
-                const stopRevalidationTimeout = (summary: string): ReplayedRunState => {
-                  const ciAttempt = replayJournal(runPaths.journalPath).state.ciChecks.length + 1;
-                  append("ci_check_recorded", "ci_wait", `${runId}:ci:pre-merge:${ciAttempt}`, {
-                    attempt: ciAttempt,
-                    prNumber: prRec.number,
-                    headSha: currentHeadSha,
-                    status: "timed_out",
-                    checks: [],
-                    failingChecks: [],
-                    summary: `Pre-merge check revalidation timed out after ${ciTimeoutMs}ms: ${summary}`,
-                  });
-                  return stopRun(
-                    "ci_wait",
-                    "ci_wait_timeout",
-                    `CI checks on PR #${prRec.number} (${prRec.url}) timed out during pre-merge revalidation after ${ciTimeoutMs}ms on head ${currentHeadSha.slice(0, 12)} (${summary}). Leaving PR open for owner inspection.`,
-                    { prNumber: prRec.number, prUrl: prRec.url, headSha: currentHeadSha },
-                  );
-                };
                 if (revalidationDeadlineMs !== undefined && clockNow() >= revalidationDeadlineMs) {
                   return stopRevalidationTimeout("revalidation budget exhausted before recheck");
                 }
