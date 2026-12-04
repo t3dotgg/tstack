@@ -5653,9 +5653,10 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       expect(stopped.status).toBe("stopped");
       expect(stopped.runStopped?.stage).toBe("review");
       expect(stopped.runStopped?.stopReason).toBe("checker_runaway");
-      expect(stopped.runStopped?.question).toMatch(/Checker 'reviewer' hit runaway cap twice/u);
       const reviewerThreads = fake.launchedThreads.filter((t) => t.title.includes("reviewer"));
       expect(reviewerThreads).toHaveLength(2);
+      expect(stopped.runStopped?.question).toMatch(/Checker 'reviewer' hit runaway cap twice/u);
+      expect(stopped.runStopped?.question).toContain(`attempt 2: no-progress cap on thread '${reviewerThreads[1]!.threadId}'`);
       expect(fake.interruptedThreads.map((i) => ({ threadId: i.threadId, stop: i.stop }))).toEqual([
         { threadId: reviewerThreads[0]!.threadId, stop: true },
         { threadId: reviewerThreads[1]!.threadId, stop: true },

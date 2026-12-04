@@ -2073,7 +2073,7 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
                 fakeT3.setThreadState(tid, { itemCount: attempt2Items });
               }
             }
-            if (name === "t3_thread_read" && rec?.title.endsWith("-a2")) {
+            if (name === "t3_thread_read" && rec?.title.endsWith("-a2") && interruptTimes.length < 2) {
               attempt2ReadTimes.push(nowMs);
             }
             if (name === "t3_thread_interrupt") {
@@ -2410,9 +2410,10 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
           expect(res.output).toEqual({ ok: "completed-fetch" });
           expect(waitCalls).toBe(2);
 
-          // If that single output fetch STILL times out without output, no_progress fires immediately (no loop)!
+          // If that single output fetch STILL times out without output, no_progress fires immediately with ZERO extra reads!
           let compMissingNow = 76_950;
           let missingWaitCalls = 0;
+          let missingReadCalls = 0;
           let missingErr: unknown;
           try {
             await waitWithStallDetection(
@@ -2423,6 +2424,7 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
                     if (missingWaitCalls === 1) compMissingNow += 60;
                     return { timedOut: true, runId: "r-comp-miss", status: "completed" };
                   }
+                  missingReadCalls += 1;
                   return {
                     thread: { status: "completed", latestRunId: "r-comp-miss", activeRunId: null, pendingRequestCount: 0, itemCount: 1 },
                   };
@@ -2442,6 +2444,7 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
             missingErr = err;
           }
           expect(missingWaitCalls).toBe(2);
+          expect(missingReadCalls).toBe(1);
           expect(missingErr).toBeInstanceOf(CheckerCapExceededError);
           expect((missingErr as InstanceType<typeof CheckerCapExceededError>).capKind).toBe("no_progress");
         }
@@ -2474,7 +2477,8 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
                 bothFailNow += Number(args.timeoutMs ?? 25);
               }
               if (name === "t3_thread_interrupt") {
-                throw new Error("interrupt outage");
+                // R6 #2: Live T3 returns non-terminal 'interrupt_requested' while thread is still running!
+                return { threadId: String(args.threadId ?? ""), runId: "r-active", status: "interrupt_requested" } as T;
               }
               if (name === "t3_project_delete") {
                 throw new Error("delete outage");
@@ -2539,6 +2543,127 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
           expect(afterBothFail.interrupted).toBe(true);
           expect(afterBothFail.cleanedUp).toBe(true);
           expect([...fakeT3.projects.keys()]).toEqual([bystanderProj.id]);
+
+          // R6 #3: Resuming checker_runaway MUST NOT advance to a new cycle while prior cycle's attempt 2
+          // is still unconfirmed stopped (interrupted: false, cleanedUp: false)!
+          const { appendNextJournalEntry } = await import("./journal.ts");
+          const r6Brief = assembleBrief({
+            runDir: run.runDir,
+            expectedRequestSha256: run.requestSha256,
+            role: "reviewer",
+            briefId: "fixd-r6-unreconciled-cycle-gate",
+            baseSha,
+            headSha,
+          });
+          const r6BaseCid = "fullsend:fs-fixd-caps:checker:reviewer:fixd-r6-unreconciled-cycle-gate";
+          const r6ModelSelection = {
+            provider: lock.roles.reviewer.provider,
+            model: lock.roles.reviewer.model,
+            options: lock.roles.reviewer.options,
+          };
+          appendNextJournalEntry(run.journalPath, {
+            runId: "fs-fixd-caps",
+            type: "checker_capped",
+            stage: "review",
+            transitionId: "fs-fixd-caps:r6-3-a1-capped",
+            payload: {
+              role: "reviewer",
+              briefId: r6Brief.briefId,
+              briefSha256: r6Brief.briefSha256,
+              requestSha256: r6Brief.requestSha256,
+              baseSha,
+              commitSha: headSha,
+              clientRequestId: r6BaseCid,
+              projectId: "proj-r6-a1",
+              threadId: "thread-r6-a1",
+              modelSelection: r6ModelSelection,
+              attempt: 1,
+              capKind: "no_progress",
+              elapsedMs: 60,
+              capMs: 60,
+              interrupted: true,
+              error: "capped",
+            },
+          });
+          appendNextJournalEntry(run.journalPath, {
+            runId: "fs-fixd-caps",
+            type: "checker_cleaned_up",
+            stage: "review",
+            transitionId: "fs-fixd-caps:r6-3-a1-cleaned",
+            payload: {
+              role: "reviewer",
+              briefId: r6Brief.briefId,
+              briefSha256: r6Brief.briefSha256,
+              requestSha256: r6Brief.requestSha256,
+              baseSha,
+              commitSha: headSha,
+              clientRequestId: r6BaseCid,
+              projectId: "proj-r6-a1",
+              modelSelection: r6ModelSelection,
+            },
+          });
+          appendNextJournalEntry(run.journalPath, {
+            runId: "fs-fixd-caps",
+            type: "checker_capped",
+            stage: "review",
+            transitionId: "fs-fixd-caps:r6-3-unreconciled-a2",
+            payload: {
+              role: "reviewer",
+              briefId: r6Brief.briefId,
+              briefSha256: r6Brief.briefSha256,
+              requestSha256: r6Brief.requestSha256,
+              baseSha,
+              commitSha: headSha,
+              clientRequestId: `${r6BaseCid}:cap-retry-2`,
+              projectId: "proj-r6-a2-still-alive",
+              threadId: "thread-r6-a2-still-alive",
+              modelSelection: r6ModelSelection,
+              attempt: 2,
+              capKind: "wall_timeout",
+              elapsedMs: 120,
+              capMs: 120,
+              interrupted: false,
+              interruptError: "503",
+              error: "capped",
+            },
+          });
+          appendNextJournalEntry(run.journalPath, {
+            runId: "fs-fixd-caps",
+            type: "stop_resumed",
+            stage: "review",
+            transitionId: "fs-fixd-caps:stop-resumed:1001",
+            payload: {
+              stopSeq: 1001,
+              stopReason: "checker_runaway",
+              checkerClientRequestId: r6BaseCid,
+              exhaustedCycle: 0,
+            },
+          });
+          const outageClient: McpToolCaller = {
+            async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
+              if (name === "t3_thread_interrupt" || name === "t3_project_delete") {
+                throw new Error("503 cleanup outage");
+              }
+              return rawClient.callTool<T>(name, args);
+            },
+          };
+          const launchesBeforeCycleAdvance = fakeT3.launchedThreads.length;
+          await expect(
+            runChecker({
+              runId: "fs-fixd-caps",
+              runDir: run.runDir,
+              repoRoot: repoDir,
+              role: "reviewer",
+              commitSha: headSha,
+              baseSha,
+              brief: r6Brief,
+              lock,
+              capabilities: DEFAULT_FAKE_CAPABILITIES,
+              client: outageClient,
+              clientRequestId: r6BaseCid,
+            }),
+          ).rejects.toThrow(CheckerCapCleanupError);
+          expect(fakeT3.launchedThreads.length).toBe(launchesBeforeCycleAdvance);
         }
 
         // S1d (R2 #2): Wall deadline beats stalled_on_approval AND covers paginated verifySingleAcceptedSubmission reads!

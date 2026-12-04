@@ -1274,6 +1274,11 @@ export async function waitWithStallDetection(
     if (waited.timedOut !== true) {
       return waited;
     }
+    // If this was the single permitted post-deadline output fetch for a completed run and it still
+    // timed out without output, raise no_progress immediately without issuing another t3_thread_read.
+    if (skipNoProgressRaceOnce) {
+      throw makeNoProgressCapError(now());
+    }
 
     if (params.signal?.aborted) {
       throw buildWaitAbortedError(params.signal, params.threadId, params.stage);

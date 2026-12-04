@@ -26,6 +26,7 @@ import {
   createProject,
   createWallBudgetGuard,
   deleteProject,
+  inspectThreadStallState,
   interruptThread,
   launchGuardedThread,
   McpToolError,
@@ -938,6 +939,65 @@ export async function cleanupRetainedChecker(
   }
 }
 
+const TERMINAL_INTERRUPT_STATUSES = new Set([
+  "interrupted",
+  "no_active_run",
+  "cancelled",
+  "completed",
+  "failed",
+  "idle",
+]);
+
+const ACTIVE_CHECKER_STATUSES = new Set(["preparing", "queued", "starting", "running", "waiting"]);
+
+async function requestAndConfirmInterrupt(
+  client: McpToolCaller,
+  params: {
+    readonly threadId: string;
+    readonly runId?: string;
+    readonly reason: string;
+    readonly clientRequestId: string;
+  },
+): Promise<{ readonly interrupted: boolean; readonly interruptError?: string }> {
+  const res = await interruptThread(client, {
+    threadId: params.threadId,
+    stop: true,
+    reason: params.reason,
+    clientRequestId: params.clientRequestId,
+  });
+  const rawStatus = typeof res.status === "string" ? res.status.trim() : "";
+  if (rawStatus && TERMINAL_INTERRUPT_STATUSES.has(rawStatus)) {
+    return { interrupted: true };
+  }
+  // Live T3 returns `status: "interrupt_requested"` while stop is still in flight; verify
+  // whether the thread reached a terminal state before marking interrupted=true.
+  try {
+    const inspected = await inspectThreadStallState(client, params.threadId, params.runId);
+    const effective = inspected.runStatus ?? inspected.threadStatus;
+    if (
+      inspected.inspected &&
+      !inspected.activeRunId &&
+      effective !== undefined &&
+      !ACTIVE_CHECKER_STATUSES.has(effective)
+    ) {
+      return { interrupted: true };
+    }
+    return {
+      interrupted: false,
+      interruptError: `t3_thread_interrupt returned non-terminal status '${rawStatus || "unknown"}' (thread status=${effective ?? "unknown"}).`,
+    };
+  } catch (inspectErr) {
+    if (inspectErr instanceof TokenExpiredError) {
+      throw inspectErr;
+    }
+    const msg = inspectErr instanceof Error ? inspectErr.message : String(inspectErr);
+    return {
+      interrupted: false,
+      interruptError: `t3_thread_interrupt returned non-terminal status '${rawStatus || "unknown"}' and follow-up read failed: ${msg}`,
+    };
+  }
+}
+
 export async function reconcileCappedChecker(
   client: McpToolCaller,
   journalPath: string,
@@ -952,13 +1012,14 @@ export async function reconcileCappedChecker(
     let interrupted = false;
     let interruptError: string | undefined;
     try {
-      await interruptThread(client, {
+      const outcome = await requestAndConfirmInterrupt(client, {
         threadId: rec.threadId,
-        stop: true,
+        runId: rec.threadRunId,
         reason: rec.error ?? "Runaway checker cap reconciliation.",
         clientRequestId: `${clientRequestId}:interrupt`,
       });
-      interrupted = true;
+      interrupted = outcome.interrupted;
+      interruptError = outcome.interruptError;
     } catch (intErr) {
       if (intErr instanceof TokenExpiredError) {
         throw intErr;
@@ -1110,6 +1171,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
     if (role === "reviewer" || !params.validateOutputOverride) {
       assertOutputMatchesBoundShas(role, validated as unknown as CheckerOutputByRole[CheckerRole], effectiveBaseSha, commitSha);
     }
+    await reconcileAllCappedForBaseCid();
     if (!existing.cleanedUp && (existing.projectId || existing.checkoutDir)) {
       await cleanupCheckerResources(client, journalPath, params.runId, cachedCid, {
         role,
@@ -1165,7 +1227,6 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
       for (const candidateCid of [prefix, `${prefix}:cap-retry-2`]) {
         const rec = replayedState.checkers[candidateCid];
         if (rec?.status === "completed") {
-          await reconcileAllCappedForBaseCid();
           return returnCachedCompleted(candidateCid, rec);
         }
       }
@@ -1440,13 +1501,14 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
           let interrupted = false;
           let interruptError: string | undefined;
           try {
-            await interruptThread(client, {
+            const outcome = await requestAndConfirmInterrupt(client, {
               threadId,
-              stop: true,
+              runId: threadRunId,
               reason: err.message,
               clientRequestId: `${clientRequestId}:interrupt`,
             });
-            interrupted = true;
+            interrupted = outcome.interrupted;
+            interruptError = outcome.interruptError;
           } catch (intErr) {
             if (intErr instanceof TokenExpiredError) {
               retainForResume = true;
@@ -1594,9 +1656,21 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
   };
 
   // Fix D (R-P5): advance to a resumed cycle ONLY when this specific checker already exhausted
-  // both capped attempts in the prior cycle and the owner resumed THIS checker's `checker_runaway` stop.
-  // An innocent sibling still `prepared`/`started` in cycle 0 reattaches cleanly with 0 leaks.
+  // both capped attempts in the prior cycle, the owner resumed THIS checker's `checker_runaway` stop,
+  // AND every prior capped attempt is confirmed stopped (interrupted=true or cleanedUp=true).
   await reconcileAllCappedForBaseCid();
+  const assertCappedAttemptStopped = (cid: string, fallbackThreadId = ""): void => {
+    const rec = lookupExistingChecker(journalPath, cid);
+    if (rec?.status === "capped" && !rec.interrupted && !rec.cleanedUp) {
+      throw new CheckerCapCleanupError({
+        role,
+        threadId: rec.threadId ?? fallbackThreadId,
+        projectId: rec.projectId,
+        interruptError: rec.interruptError,
+        cleanupError: rec.cleanupDeferredError,
+      });
+    }
+  };
   let activeCycle = 0;
   if (replayedState) {
     while (true) {
@@ -1607,6 +1681,8 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
         (res) => res.exhaustedCycle === undefined || res.exhaustedCycle === activeCycle,
       );
       if (r1?.status === "capped" && r2?.status === "capped" && authorizedForCycle && activeCycle < matchingRunawayResumptions.length) {
+        assertCappedAttemptStopped(pfx);
+        assertCappedAttemptStopped(`${pfx}:cap-retry-2`);
         activeCycle += 1;
       } else {
         break;
@@ -1653,16 +1729,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
 
   // Require confirmed thread interruption OR confirmed project deletion on attempt 1 BEFORE
   // launching attempt 2 so two attempts of the same checker never run concurrently on T3.
-  const settledAttempt1 = lookupExistingChecker(journalPath, attempt1Cid);
-  if (settledAttempt1?.status === "capped" && !settledAttempt1.interrupted && !settledAttempt1.cleanedUp) {
-    throw new CheckerCapCleanupError({
-      role,
-      threadId: settledAttempt1.threadId ?? firstCap.threadId,
-      projectId: settledAttempt1.projectId,
-      interruptError: settledAttempt1.interruptError,
-      cleanupError: settledAttempt1.cleanupDeferredError,
-    });
-  }
+  assertCappedAttemptStopped(attempt1Cid, firstCap.threadId);
 
   const existingAttempt2 = lookupExistingChecker(journalPath, attempt2Cid);
   if (existingAttempt2?.status === "capped") {
