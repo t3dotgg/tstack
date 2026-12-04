@@ -209,6 +209,7 @@ export interface CheckerRunRecord {
   readonly lastItemCount?: number;
   readonly preparedAt?: string;
   readonly launchDispatched?: boolean;
+  readonly projectPreserved?: boolean;
 }
 
 export type KeyStageDecision =
@@ -1131,6 +1132,7 @@ function mergeCheckerRecord(
       ...(prev?.waitStartedAtMs !== undefined ? { waitStartedAtMs: prev.waitStartedAtMs } : {}),
       ...(prev?.lastProgressAtMs !== undefined ? { lastProgressAtMs: prev.lastProgressAtMs } : {}),
       ...(prev?.lastItemCount !== undefined ? { lastItemCount: prev.lastItemCount } : {}),
+      ...(prev?.projectPreserved === true || p.projectPreserved === true ? { projectPreserved: true } : {}),
       cleanupDeferredError: str("error", "checker cleanup deferred")!,
     };
   }
@@ -1171,6 +1173,7 @@ function mergeCheckerRecord(
       ...(lastItemCount !== undefined ? { lastItemCount } : {}),
       ...(prev?.preparedAt ? { preparedAt: prev.preparedAt } : {}),
       ...(launchDispatched !== undefined ? { launchDispatched } : {}),
+      ...(prev?.projectPreserved === true ? { projectPreserved: true } : {}),
     };
   }
 
@@ -1241,6 +1244,7 @@ function mergeCheckerRecord(
     ...(lastItemCount !== undefined ? { lastItemCount } : {}),
     ...(preparedAt ? { preparedAt } : {}),
     ...(launchDispatched !== undefined ? { launchDispatched } : {}),
+    ...(prev?.projectPreserved === true || p.projectPreserved === true ? { projectPreserved: true } : {}),
   };
 }
 

@@ -3468,18 +3468,35 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
             expect(mixedAfterPass1.threadId).toBe(exactMatchThread.threadId);
             expect(mixedAfterPass1.interrupted).toBe(true);
             expect(mixedAfterPass1.cleanedUp).toBe(false);
+            expect(mixedAfterPass1.projectPreserved).toBe(true);
             expect(fakeT3.projects.has(unvProjId)).toBe(true);
+            const mixedCheckoutFile = join(mixedAfterPass1.checkoutDir!, "bystander-work.txt");
+            writeFileSync(mixedCheckoutFile, "preserve-me\n", "utf8");
             // Second pass through BOTH reconcileCappedChecker and cleanupRetainedChecker MUST keep project intact!
             await reconcileCappedChecker(rawClient, run.journalPath, "fs-fixd-caps", unvCid);
             await cleanupRetainedChecker(rawClient, run.journalPath, "fs-fixd-caps", unvCid);
             expect(fakeT3.projects.has(unvProjId)).toBe(true);
+            expect(existsSync(mixedCheckoutFile)).toBe(true);
+            // R15 #1 (sticky preservation across archive): archive the near-match bystander so t3_thread_list
+            // shows ONLY exactMatchThread -> pass 3 MUST STILL refuse force: true and preserve project + checkout!
+            fakeT3.setThreadState(nearMatchThread.threadId, { archived: true });
+            const callsBeforeStickyPass = fakeT3.calls.length;
+            await reconcileCappedChecker(rawClient, run.journalPath, "fs-fixd-caps", unvCid);
+            await cleanupRetainedChecker(rawClient, run.journalPath, "fs-fixd-caps", unvCid);
+            const stickyDeletes = fakeT3.calls
+              .slice(callsBeforeStickyPass)
+              .filter((c) => c.toolName === "t3_project_delete" && c.args.projectId === unvProjId);
+            expect(stickyDeletes.every((c) => c.args.force === false)).toBe(true);
+            expect(fakeT3.projects.has(unvProjId)).toBe(true);
+            expect(existsSync(mixedCheckoutFile)).toBe(true);
             expect(replayJournal(run.journalPath).state.checkers[unvCid]?.cleanedUp).toBe(false);
             await rawClient.callTool("t3_project_delete", { projectId: unvProjId, force: true });
+            rmSync(mixedAfterPass1.checkoutDir!, { recursive: true, force: true });
             expect([...fakeT3.projects.keys()]).toEqual([bystanderProj.id]);
 
-            // R14 #3: Archived bystander thread (omitted from t3_thread_list) in an apparently empty project
-            // MUST be protected by non-forced delete (force: false) -> T3 rejects deletion, project survives,
-            // cleanup is deferred, and runChecker stops with CheckerCapCleanupError!
+            // R14 #3 + R15 #2: Archived bystander thread (omitted from t3_thread_list) in an apparently empty
+            // project MUST be protected by non-forced delete (force: false) -> T3 rejects deletion, project AND
+            // checkout file BOTH survive intact, cleanup is deferred, and runChecker stops with CheckerCapCleanupError!
             let archNow = 71_999;
             const archBrief = assembleBrief({
               runDir: run.runDir,
@@ -3508,7 +3525,10 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
                 now: () => archNow,
               }),
             ).rejects.toThrow(/network error before reaching T3/u);
-            const archProjId = replayJournal(run.journalPath).state.checkers[archCid]!.projectId!;
+            const archPreRec = replayJournal(run.journalPath).state.checkers[archCid]!;
+            const archProjId = archPreRec.projectId!;
+            const archCheckoutSentinel = join(archPreRec.checkoutDir!, "archived-bystander-file.txt");
+            writeFileSync(archCheckoutSentinel, "keep-checkout-intact\n", "utf8");
             const archivedBystander = await rawClient.callTool<{ threadId: string }>("t3_thread_launch", {
               projectId: archProjId,
               title: "archived-bystander-thread",
@@ -3550,10 +3570,15 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
             expect(archDeleteCalls.length).toBeGreaterThanOrEqual(1);
             expect(archDeleteCalls.every((c) => c.args.force === false)).toBe(true);
             expect(fakeT3.projects.has(archProjId)).toBe(true);
+            // R15 #2: refused project deletion MUST NOT remove the local checkout!
+            expect(existsSync(archCheckoutSentinel)).toBe(true);
+            expect(readFileSync(archCheckoutSentinel, "utf8")).toBe("keep-checkout-intact\n");
             const archRec = replayJournal(run.journalPath).state.checkers[archCid]!;
             expect(archRec.cleanedUp).toBe(false);
+            expect(archRec.projectPreserved).toBe(true);
             expect(archRec.cleanupDeferredError).toMatch(/not empty/u);
             await rawClient.callTool("t3_project_delete", { projectId: archProjId, force: true });
+            rmSync(archPreRec.checkoutDir!, { recursive: true, force: true });
             expect([...fakeT3.projects.keys()]).toEqual([bystanderProj.id]);
           }
 
