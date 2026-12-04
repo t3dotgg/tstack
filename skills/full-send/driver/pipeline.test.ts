@@ -2719,23 +2719,29 @@ sys.exit(2)
     //    - REST secondary rate-limit 403 without headers stops advisory calls & sets 60_000ms cooldown.
     //    - GraphQL HTTP 200 RATE_LIMITED sets 60_000ms cooldown on getCheckRuns.
     //    - `gh pr view` rate-limit error returns pending + 60_000ms cooldown instead of throwing.
+    const isExactArgs = (actual: ReadonlyArray<string>, expected: ReadonlyArray<string>): boolean =>
+      actual.length === expected.length && actual.every((v, i) => v === expected[i]);
+
     const rest429AdvisoryCalls: string[] = [];
     const rest429AdvisoryClient = new GhPrClient({
       runGh: (args) => {
-        const ep = args[2] ?? "";
-        rest429AdvisoryCalls.push(ep);
-        if (ep.includes("/rules/branches/")) return { exitCode: 0, stdout: "HTTP/2.0 200 OK\r\n\r\n[]", stderr: "" };
-        if (ep.includes("/protection/required_status_checks")) {
+        if (isExactArgs(args, ["api", "-i", "repos/BrettHamlin/rl-429-adv/rules/branches/main?per_page=100"])) {
+          rest429AdvisoryCalls.push(args[2]!);
+          return { exitCode: 0, stdout: "HTTP/2.0 200 OK\r\n\r\n[]", stderr: "" };
+        }
+        if (isExactArgs(args, ["api", "-i", "repos/BrettHamlin/rl-429-adv/branches/main/protection/required_status_checks"])) {
+          rest429AdvisoryCalls.push(args[2]!);
           return { exitCode: 1, stdout: 'HTTP/2.0 404 Not Found\r\n\r\n{"message":"Branch not protected"}', stderr: "" };
         }
-        if (ep.includes("/actions/permissions")) {
+        if (isExactArgs(args, ["api", "-i", "repos/BrettHamlin/rl-429-adv/actions/permissions"])) {
+          rest429AdvisoryCalls.push(args[2]!);
           return {
             exitCode: 1,
             stdout: 'HTTP/2.0 429 Too Many Requests\r\nRetry-After: 5\r\n\r\n{"message":"API rate limit exceeded"}',
             stderr: "",
           };
         }
-        return { exitCode: 0, stdout: "HTTP/2.0 200 OK\r\n\r\n{}", stderr: "" };
+        throw new Error(`Unexpected gh call in rest429AdvisoryClient: ${args.join(" ")}`);
       },
     });
     const rest429AdvPolicy = await rest429AdvisoryClient.getChecksPolicy({
@@ -2744,14 +2750,17 @@ sys.exit(2)
       headSha: head,
     });
     expect(rest429AdvPolicy.retryAfterMs).toBe(5_000);
-    expect(rest429AdvisoryCalls.some((c) => c.includes("/actions/workflows"))).toBe(false);
+    expect(rest429AdvisoryCalls).toEqual([
+      "repos/BrettHamlin/rl-429-adv/rules/branches/main?per_page=100",
+      "repos/BrettHamlin/rl-429-adv/branches/main/protection/required_status_checks",
+      "repos/BrettHamlin/rl-429-adv/actions/permissions",
+    ]);
 
     const rest429PolicyCalls: string[] = [];
     const rest429PolicyClient = new GhPrClient({
       runGh: (args) => {
-        const ep = args[2] ?? "";
-        rest429PolicyCalls.push(ep);
-        if (args[0] === "api" && ep.includes("/rules/branches/")) {
+        if (isExactArgs(args, ["api", "-i", "repos/BrettHamlin/rl-429/rules/branches/main?per_page=100"])) {
+          rest429PolicyCalls.push(args[2]!);
           return {
             exitCode: 1,
             stdout: 'HTTP/2.0 429 Too Many Requests\r\nRetry-After: 5\r\n\r\n{"message":"API rate limit exceeded"}',
@@ -2772,7 +2781,17 @@ sys.exit(2)
 
     const rest429CheckRunsClient = new GhPrClient({
       runGh: (args) => {
-        if (args[0] === "pr" && args[1] === "view") {
+        if (
+          isExactArgs(args, [
+            "pr",
+            "view",
+            "1",
+            "--repo",
+            "BrettHamlin/rl-429",
+            "--json",
+            "headRefOid,mergeStateStatus,statusCheckRollup",
+          ])
+        ) {
           return {
             exitCode: 0,
             stdout: JSON.stringify({
@@ -2783,7 +2802,7 @@ sys.exit(2)
             stderr: "",
           };
         }
-        if (args[0] === "api" && args[2]?.includes("/check-runs")) {
+        if (isExactArgs(args, ["api", "-i", `repos/BrettHamlin/rl-429/commits/${head}/check-runs?per_page=100`])) {
           return {
             exitCode: 1,
             stdout: 'HTTP/2.0 429 Too Many Requests\r\nRetry-After: 7\r\n\r\n{"message":"API rate limit exceeded"}',
@@ -2805,13 +2824,16 @@ sys.exit(2)
     const advisoryCalls: string[] = [];
     const secondaryRateLimitClient = new GhPrClient({
       runGh: (args) => {
-        const ep = args[2] ?? "";
-        advisoryCalls.push(ep);
-        if (ep.includes("/rules/branches/")) return { exitCode: 0, stdout: "HTTP/2.0 200 OK\r\n\r\n[]", stderr: "" };
-        if (ep.includes("/protection/required_status_checks")) {
+        if (isExactArgs(args, ["api", "-i", "repos/BrettHamlin/rl/rules/branches/main?per_page=100"])) {
+          advisoryCalls.push(args[2]!);
+          return { exitCode: 0, stdout: "HTTP/2.0 200 OK\r\n\r\n[]", stderr: "" };
+        }
+        if (isExactArgs(args, ["api", "-i", "repos/BrettHamlin/rl/branches/main/protection/required_status_checks"])) {
+          advisoryCalls.push(args[2]!);
           return { exitCode: 1, stdout: 'HTTP/2.0 404 Not Found\r\n\r\n{"message":"Branch not protected"}', stderr: "" };
         }
-        if (ep.includes("/actions/permissions")) {
+        if (isExactArgs(args, ["api", "-i", "repos/BrettHamlin/rl/actions/permissions"])) {
+          advisoryCalls.push(args[2]!);
           return {
             exitCode: 1,
             stdout: 'HTTP/2.0 403 Forbidden\r\n\r\n{"message":"You have exceeded a secondary rate limit. Please wait a few minutes before you try again."}',
@@ -2827,11 +2849,25 @@ sys.exit(2)
       headSha: head,
     });
     expect(rlAdvPolicy.retryAfterMs).toBe(60_000);
-    expect(advisoryCalls.some((c) => c.includes("/actions/workflows"))).toBe(false);
+    expect(advisoryCalls).toEqual([
+      "repos/BrettHamlin/rl/rules/branches/main?per_page=100",
+      "repos/BrettHamlin/rl/branches/main/protection/required_status_checks",
+      "repos/BrettHamlin/rl/actions/permissions",
+    ]);
 
     const gqlRateLimitClient = new GhPrClient({
       runGh: (args) => {
-        if (args[0] === "pr" && args[1] === "view") {
+        if (
+          isExactArgs(args, [
+            "pr",
+            "view",
+            "1",
+            "--repo",
+            "BrettHamlin/rl",
+            "--json",
+            "headRefOid,mergeStateStatus,statusCheckRollup",
+          ])
+        ) {
           return {
             exitCode: 0,
             stdout: JSON.stringify({
@@ -2842,10 +2878,17 @@ sys.exit(2)
             stderr: "",
           };
         }
-        if (args[0] === "api" && args[2]?.includes("/check-runs")) {
+        if (isExactArgs(args, ["api", "-i", `repos/BrettHamlin/rl/commits/${head}/check-runs?per_page=100`])) {
           return { exitCode: 0, stdout: 'HTTP/2.0 200 OK\r\n\r\n{"check_runs":[]}', stderr: "" };
         }
-        if (args[0] === "api" && args[2] === "graphql") {
+        if (
+          args[0] === "api" &&
+          args[1] === "-i" &&
+          args[2] === "graphql" &&
+          args[3] === "-f" &&
+          args[4]?.startsWith("query=") &&
+          isExactArgs(args.slice(5), ["-f", "owner=BrettHamlin", "-f", "name=rl", "-F", "number=1"])
+        ) {
           return {
             exitCode: 0,
             stdout: 'HTTP/2.0 200 OK\r\n\r\n{"errors":[{"type":"RATE_LIMITED","message":"API rate limit exceeded"}]}',
@@ -2866,7 +2909,17 @@ sys.exit(2)
 
     const prViewRateLimitClient = new GhPrClient({
       runGh: (args) => {
-        if (args[0] === "pr" && args[1] === "view") {
+        if (
+          isExactArgs(args, [
+            "pr",
+            "view",
+            "1",
+            "--repo",
+            "BrettHamlin/rl",
+            "--json",
+            "headRefOid,mergeStateStatus,statusCheckRollup",
+          ])
+        ) {
           return {
             exitCode: 1,
             stdout: "",
