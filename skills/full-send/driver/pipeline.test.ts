@@ -5075,7 +5075,8 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         expect(stalled.status).toBe("stopped");
         expect(stalled.runStopped?.stage).toBe("key");
         expect(stalled.runStopped?.stopReason).toBe("stalled_on_approval");
-        expect(fakeS2.launchedThreads).toHaveLength(1);
+        // Fix C: both key writers launch in parallel; one stalled while the other completed cleanly!
+        expect(fakeS2.launchedThreads).toHaveLength(2);
 
         // Approve the stalled thread and resume bare via CLI -> exact 2 key launches total (never 3 or 4)!
         fakeS2.setThreadState(stalled.runStopped!.threadId!, { status: "completed", pendingRequestCount: 0 });
@@ -5329,6 +5330,184 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       } finally {
         fakeS5.stop();
       }
+    }
+  });
+
+  test("Fix C (R-P1): full-mode wait_timeout automatically re-waits across key/build/review while still stopping immediately on stalled_on_approval and terminal status", async () => {
+    const caseDir = join(tmpDir, "fix-c-rewait");
+    const repoDir = join(caseDir, "repo");
+    const baseSha = initGitRepo(repoDir);
+    runGit(["checkout", "-b", "feat/fixc-rewait"], repoDir);
+    const sha1 = commitFile(repoDir, "README.md", "updated docs\n", "docs update");
+    const mergeSha = "c".repeat(40);
+    const makeFakeMerge = (client: FakePrClient): MergeRunner => ({
+      async mergePr(input) {
+        if (client.pr) {
+          client.pr = { ...client.pr, state: "MERGED", mergeCommitSha: mergeSha };
+        }
+        return { merged: true, mergeCommitSha: mergeSha, method: input.method, alreadyMerged: false };
+      },
+    });
+
+    // 1. Multiple consecutive wait_timeouts across key, default T3 build, and review -> auto re-wait, ZERO stops, merges cleanly!
+    {
+      const stateDir = join(caseDir, "state-auto-rewait");
+      const prClient = new FakePrClient();
+      const mergeRunner = makeFakeMerge(prClient);
+      const fake = startFakeT3Server({
+        requireRegisteredProject: true,
+        outputHandler: (args) => {
+          const title = String(args.title ?? "");
+          if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+            return { status: "no_contract", oracle_command: null, rules: [], reason: "Docs-only edit." };
+          }
+          if (title.startsWith("fullsend-build-")) {
+            return { head_sha: sha1, branch: "feat/fixc-rewait", claims: ["Updated README"], grade_runner: null };
+          }
+          if (title.includes("reviewer")) {
+            return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: sha1, findings: [] };
+          }
+          return {};
+        },
+      });
+      try {
+        fake.registerProject({ id: "proj-fixc-1", title: "fixc-1", workspaceRoot: repoDir });
+        // Inject 6 consecutive wait_timeouts (while pendingRequestCount===0) spanning key, build, and review!
+        for (let i = 0; i < 6; i += 1) {
+          fake.injectFault("t3_thread_wait", { kind: "wait_timeout" });
+        }
+        const init = initializeRun({
+          requestBytes: Buffer.from("Update README wording.\n", "utf8"),
+          repoRoot: repoDir,
+          repoSlug: "BrettHamlin/tstack",
+          baseSha,
+          baseBranch: "main",
+          proofCommands: ["true"],
+          projectId: "proj-fixc-1",
+          stateDir,
+          mcpUrl: fake.mcpUrl,
+          mode: "full",
+        });
+        const done = await runPipeline(init.runId, {
+          stateDir,
+          mcpUrl: fake.mcpUrl,
+          token: fake.token,
+          issueFiler: new InMemoryIssueFiler(),
+          prClient,
+          mergeRunner,
+          pushBranch: () => undefined,
+          proofRunner: () => ({ passed: true, commands: ["true"], summary: "ok" }),
+          sweepRunner: () => ({ status: "skipped" as const, reason: "no contract" }),
+          integrityScanner: () => ({ flags: [] }),
+          waitPollTimeoutMs: 20,
+          ciPollIntervalMs: 0,
+        });
+        expect(done.status).toBe("completed");
+        expect(done.merge?.mergeCommitSha).toBe(mergeSha);
+        expect(done.runStopped).toBeUndefined();
+        expect(done.stopResumptions).toEqual([]);
+        // 4 threads (key_writer_a, key_writer_b, build, reviewer) + 6 timed-out waits = 10 total t3_thread_wait calls!
+        const waitCalls = fake.calls.filter((c) => c.toolName === "t3_thread_wait");
+        expect(waitCalls).toHaveLength(10);
+        // Every timed-out wait triggered a t3_thread_read stall check (6 inspections + 1 reviewer submission verify = 7 reads).
+        const stallReadCalls = fake.calls.filter((c) => c.toolName === "t3_thread_read" && c.args.view === "messages");
+        expect(stallReadCalls).toHaveLength(6);
+      } finally {
+        fake.stop();
+      }
+    }
+
+    // 2. Two wait_timeouts followed by stalled_on_approval -> re-waits through timeouts, stops immediately on pendingRequestCount > 0, and resumes cleanly!
+    {
+      const stateDir = join(caseDir, "state-rewait-then-stall");
+      const prClient = new FakePrClient();
+      const mergeRunner = makeFakeMerge(prClient);
+      const fake = startFakeT3Server({
+        requireRegisteredProject: true,
+        outputHandler: (args) => {
+          const title = String(args.title ?? "");
+          if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+            return { status: "no_contract", oracle_command: null, rules: [], reason: "Docs-only edit." };
+          }
+          if (title.startsWith("fullsend-build-")) {
+            return { head_sha: sha1, branch: "feat/fixc-rewait", claims: ["Updated README"], grade_runner: null };
+          }
+          if (title.includes("reviewer")) {
+            return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: sha1, findings: [] };
+          }
+          return {};
+        },
+      });
+      try {
+        fake.registerProject({ id: "proj-fixc-2", title: "fixc-2", workspaceRoot: repoDir });
+        const init = initializeRun({
+          requestBytes: Buffer.from("Update README with approval stall after re-wait.\n", "utf8"),
+          repoRoot: repoDir,
+          repoSlug: "BrettHamlin/tstack",
+          baseSha,
+          baseBranch: "main",
+          proofCommands: ["true"],
+          projectId: "proj-fixc-2",
+          stateDir,
+          mcpUrl: fake.mcpUrl,
+          mode: "full",
+        });
+        let injectedBuildFaults = false;
+        const opts = {
+          stateDir,
+          mcpUrl: fake.mcpUrl,
+          token: fake.token,
+          issueFiler: new InMemoryIssueFiler(),
+          prClient,
+          mergeRunner,
+          pushBranch: () => undefined,
+          proofRunner: () => ({ passed: true, commands: ["true"], summary: "ok" }),
+          sweepRunner: () => ({ status: "skipped" as const, reason: "no contract" }),
+          integrityScanner: () => ({ flags: [] }),
+          waitPollTimeoutMs: 20,
+          ciPollIntervalMs: 0,
+          onCheckpoint: (pt: string) => {
+            if (pt === "before_stage:build" && !injectedBuildFaults) {
+              injectedBuildFaults = true;
+              fake.injectFault("t3_thread_wait", { kind: "wait_timeout" });
+              fake.injectFault("t3_thread_wait", { kind: "wait_timeout" });
+              fake.injectFault("t3_thread_wait", { kind: "stalled_on_approval", pendingRequestCount: 2 });
+            }
+          },
+        };
+        const stopped = await runPipeline(init.runId, opts);
+        expect(stopped.status).toBe("stopped");
+        expect(stopped.runStopped?.stage).toBe("build");
+        expect(stopped.runStopped?.stopReason).toBe("stalled_on_approval");
+        expect(stopped.runStopped?.pendingRequestCount).toBe(2);
+        // 2 key waits + 2 build wait_timeouts + 1 build stalled_on_approval = 5 waits before stopping!
+        expect(fake.calls.filter((c) => c.toolName === "t3_thread_wait")).toHaveLength(5);
+
+        fake.setThreadState(stopped.runStopped!.threadId!, { status: "completed", pendingRequestCount: 0 });
+        const resumed = await runPipeline(init.runId, opts);
+        expect(resumed.status).toBe("completed");
+        expect(resumed.merge?.mergeCommitSha).toBe(mergeSha);
+      } finally {
+        fake.stop();
+      }
+    }
+
+    // 3. Terminal failed thread status observed during wait_timeout exits cleanly instead of spinning forever.
+    {
+      const { waitWithStallDetection } = await import("./t3.ts");
+      const calls: string[] = [];
+      const res = await waitWithStallDetection(
+        {
+          async callTool(name) {
+            calls.push(name);
+            if (name === "t3_thread_wait") return { timedOut: true, status: "running", output: null };
+            return { thread: { status: "failed", pendingRequestCount: 0 } };
+          },
+        },
+        { threadId: "t-terminal", pollCapMs: 10, pollBackoffMs: 0 },
+      );
+      expect(res).toEqual({ status: "failed", output: null });
+      expect(calls).toEqual(["t3_thread_wait", "t3_thread_read"]);
     }
   });
 });

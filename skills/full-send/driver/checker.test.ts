@@ -668,7 +668,7 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
       });
       const launchesBefore = fakeT3.launchedThreads.length;
       const projectsBefore = fakeT3.createdProjects.length;
-      fakeT3.injectFault("t3_thread_wait", { kind: "wait_timeout" });
+      fakeT3.injectFault("t3_thread_wait", { kind: "stalled_on_approval", pendingRequestCount: 1 });
 
       await expect(
         runChecker({
@@ -684,11 +684,13 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
           client,
           timeoutMs: 5_000,
         }),
-      ).rejects.toThrow(/timed out waiting for output/u);
+      ).rejects.toThrow(/stalled waiting for user\/approval input/u);
       // Temp project retained while in-flight
       expect(fakeT3.projects.size).toBe(1);
       const retainedProj = [...fakeT3.projects.values()][0]!;
       expect(existsSync(retainedProj.workspaceRoot!)).toBe(true);
+      const stalledThread = fakeT3.launchedThreads.at(-1)!;
+      fakeT3.setThreadState(stalledThread.threadId, { status: "completed", pendingRequestCount: 0 });
 
       // Resume re-attaches without creating a second project or thread, then deletes temp project + clone.
       const resumed = await runChecker({
@@ -1570,7 +1572,7 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
         baseSha,
         headSha,
       });
-      fakeT3.injectFault("t3_thread_wait", { kind: "wait_timeout" });
+      fakeT3.injectFault("t3_thread_wait", { kind: "stalled_on_approval", pendingRequestCount: 1 });
       await expect(
         runChecker({
           runId: "fs-s3-s4-s5",
@@ -1585,7 +1587,7 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
           client,
           timeoutMs: 5_000,
         }),
-      ).rejects.toThrow(/timed out/u);
+      ).rejects.toThrow(/stalled waiting for user\/approval input/u);
 
       const driftedLock = {
         ...lock,
@@ -1613,6 +1615,10 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
       ).rejects.toThrow(/modelSelection.*disagrees with locked role/u);
 
       // Resume with original lock completes and cleans up; subsequent cached replay under drifted lock also refused.
+      fakeT3.setThreadState(fakeT3.launchedThreads.at(-1)!.threadId, {
+        status: "completed",
+        pendingRequestCount: 0,
+      });
       const s4Completed = await runChecker({
         runId: "fs-s3-s4-s5",
         runDir: run.runDir,

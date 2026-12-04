@@ -339,6 +339,7 @@ export class McpClient {
   private readonly token: string;
   private readonly fetchImpl: typeof fetch;
   private sessionId: string | undefined;
+  private initPromise: Promise<Record<string, unknown>> | undefined;
   private nextId = 1;
 
   constructor(opts: { readonly mcpUrl: string; readonly token: string; readonly fetchImpl?: typeof fetch }) {
@@ -394,13 +395,22 @@ export class McpClient {
   }
 
   async initialize(clientInfo = { name: "tstack-fullsend", version: "0.1.0" }): Promise<Record<string, unknown>> {
-    const rpc = await this.postRpc("initialize", {
-      protocolVersion: "2025-06-18",
-      capabilities: {},
-      clientInfo,
-    });
-    await this.postRpc("notifications/initialized", undefined, true);
-    return (rpc?.result as Record<string, unknown>) ?? {};
+    if (this.initPromise) return this.initPromise;
+    this.initPromise = (async () => {
+      try {
+        const rpc = await this.postRpc("initialize", {
+          protocolVersion: "2025-06-18",
+          capabilities: {},
+          clientInfo,
+        });
+        await this.postRpc("notifications/initialized", undefined, true);
+        return (rpc?.result as Record<string, unknown>) ?? {};
+      } catch (err) {
+        this.initPromise = undefined;
+        throw err;
+      }
+    })();
+    return this.initPromise;
   }
 
   async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown> = {}): Promise<T> {
@@ -429,6 +439,7 @@ export class McpClient {
   }
 
   async close(): Promise<void> {
+    this.initPromise = undefined;
     if (!this.sessionId) return;
     const sid = this.sessionId;
     this.sessionId = undefined;
@@ -606,11 +617,13 @@ export class TokenExpiredError extends Error {
 export interface ThreadReadInspection {
   readonly pendingRequestCount: number;
   readonly threadStatus?: string;
+  readonly runStatus?: string;
 }
 
 export async function inspectThreadStallState(
   client: McpToolCaller,
   threadId: string,
+  runId?: string,
 ): Promise<ThreadReadInspection> {
   const read = await client.callTool("t3_thread_read", {
     threadId,
@@ -634,7 +647,19 @@ export async function inspectThreadStallState(
       : typeof read.status === "string"
         ? read.status
         : undefined;
-  return { pendingRequestCount, threadStatus };
+  let runStatus: string | undefined;
+  if (runId && Array.isArray(read.runs)) {
+    for (const run of read.runs) {
+      if (typeof run === "object" && run !== null && !Array.isArray(run)) {
+        const rec = run as Record<string, unknown>;
+        if (rec.id === runId && typeof rec.status === "string") {
+          runStatus = rec.status;
+          break;
+        }
+      }
+    }
+  }
+  return { pendingRequestCount, threadStatus, ...(runStatus ? { runStatus } : {}) };
 }
 
 export interface WaitWithStallDetectionParams {
@@ -643,30 +668,41 @@ export interface WaitWithStallDetectionParams {
   readonly untilOutput?: boolean;
   readonly timeoutMs?: number;
   readonly pollCapMs?: number;
+  readonly pollBackoffMs?: number;
+  /**
+   * Fix C (R-P1): default `true` — per-wait timeout is strictly a polling interval and
+   * automatically re-waits while the thread is still working (`pendingRequestCount === 0`
+   * and `status !== "waiting"`). Pass `false` only in skeleton mode where `wait_timeout`
+   * remains an explicit resumable timeout.
+   */
+  readonly rewaitOnTimeout?: boolean;
   readonly stage?: string;
   readonly timeoutMessage?: string;
 }
 
+const TERMINAL_FAILED_THREAD_STATUSES = new Set(["failed", "cancelled", "interrupted", "rolled_back"]);
+
 /**
- * Shared stall-aware wait helper (proof row 5 + Design §2).
+ * Shared stall-aware wait helper (proof row 5 + Design §2 + Fix C R-P1).
  * Polls `t3_thread_wait` in bounded slices; whenever a wait slice times out,
  * inspects `t3_thread_read` for structured `pendingRequestCount > 0` or
- * `status === "waiting"` and immediately stops with `stalled_on_approval`
- * instead of spinning indefinitely or failing as a generic crash.
+ * `status === "waiting"` and immediately stops with `stalled_on_approval`.
+ * When `rewaitOnTimeout` is true (default), a non-stalled `timedOut: true`
+ * automatically re-waits instead of stopping the run.
  */
 export async function waitWithStallDetection(
   client: McpToolCaller,
   params: WaitWithStallDetectionParams,
 ): Promise<Record<string, unknown>> {
-  const totalTimeoutMs = params.timeoutMs ?? 30_000;
+  const rewaitOnTimeout = params.rewaitOnTimeout ?? true;
+  const totalTimeoutMs = params.timeoutMs ?? 300_000;
   // T3's t3_thread_wait defaults to / caps slices at 15s; matching that prevents false fast-exit timeouts.
   const pollCapMs = params.pollCapMs ?? Math.min(15_000, totalTimeoutMs);
   const untilOutput = params.untilOutput ?? true;
   const deadline = Date.now() + totalTimeoutMs;
 
   while (true) {
-    const remainingMs = Math.max(1, deadline - Date.now());
-    const sliceMs = Math.min(pollCapMs, remainingMs);
+    const sliceMs = rewaitOnTimeout ? Math.max(1, pollCapMs) : Math.min(pollCapMs, Math.max(1, deadline - Date.now()));
     const waitStarted = Date.now();
     const waited = await client.callTool("t3_thread_wait", {
       threadId: params.threadId,
@@ -681,20 +717,21 @@ export async function waitWithStallDetection(
     const elapsedMs = Date.now() - waitStarted;
     let inspection: ThreadReadInspection = { pendingRequestCount: 0 };
     try {
-      inspection = await inspectThreadStallState(client, params.threadId);
+      inspection = await inspectThreadStallState(client, params.threadId, params.runId);
     } catch (inspectErr) {
       if (inspectErr instanceof TokenExpiredError) {
         throw inspectErr;
       }
-      // If t3_thread_read itself fails during stall check, fall through to timeout handling.
+      // If t3_thread_read itself fails during stall check, fall through to timeout/re-wait handling.
     }
 
     const stageLabel = params.stage ? ` in stage '${params.stage}'` : "";
-    if (inspection.pendingRequestCount > 0 || inspection.threadStatus === "waiting") {
+    const effectiveStatus = inspection.runStatus ?? inspection.threadStatus;
+    if (inspection.pendingRequestCount > 0 || effectiveStatus === "waiting") {
       const countText =
         inspection.pendingRequestCount > 0
           ? `${inspection.pendingRequestCount} pending request(s)`
-          : `thread status '${inspection.threadStatus}'`;
+          : `thread status '${effectiveStatus}'`;
       const question =
         `Thread '${params.threadId}'${stageLabel} is stalled waiting for user/approval input (${countText}). ` +
         `Approve or answer the pending prompt in T3 Code, then run \`fullsend resume <run-id>\`.`;
@@ -703,10 +740,26 @@ export async function waitWithStallDetection(
         threadId: params.threadId,
         runId: params.runId,
         pendingRequestCount: inspection.pendingRequestCount,
-        threadStatus: inspection.threadStatus,
+        threadStatus: effectiveStatus,
         stage: params.stage,
         question,
       });
+    }
+
+    if (rewaitOnTimeout) {
+      if (effectiveStatus && TERMINAL_FAILED_THREAD_STATUSES.has(effectiveStatus)) {
+        return {
+          status: effectiveStatus,
+          output: null,
+        };
+      }
+      if (elapsedMs < 2_000) {
+        const backoffMs = params.pollBackoffMs ?? Math.min(500, Math.max(10, pollCapMs));
+        if (backoffMs > 0) {
+          await Bun.sleep(backoffMs);
+        }
+      }
+      continue;
     }
 
     const isSyntheticImmediateTimeout = elapsedMs < Math.min(500, sliceMs * 0.5);

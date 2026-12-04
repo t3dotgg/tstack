@@ -22,7 +22,11 @@ import {
   runReviewLoop,
   type FixContext,
 } from "./stages.ts";
-import { McpClient } from "./t3.ts";
+import {
+  McpClient,
+  type McpToolCaller,
+  ThreadStalledError,
+} from "./t3.ts";
 
 const SAMPLE_REQUEST = `# Import CSV entries
 
@@ -396,16 +400,23 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
 
         expect(result.status).toBe("key_spec_ambiguous");
         expect(result.status).not.toBe("skipped_no_contract");
-        expect(
-          fake.launchedThreads.map((t) => ({
-            provider: t.modelSelection?.provider,
-            model: t.modelSelection?.model,
-          })),
-        ).toEqual([
+        expect(fake.launchedThreads).toHaveLength(3);
+        const writerLaunches = fake.launchedThreads
+          .slice(0, 2)
+          .map((t) => ({ provider: t.modelSelection?.provider, model: t.modelSelection?.model }))
+          .sort((a, b) => String(a.model).localeCompare(String(b.model)));
+        const expectedWriters = [
           { provider: lock.roles.key_writer_a.provider, model: lock.roles.key_writer_a.model },
           { provider: lock.roles.key_writer_b.provider, model: lock.roles.key_writer_b.model },
-          { provider: lock.roles.arbiter.provider, model: lock.roles.arbiter.model },
-        ]);
+        ].sort((a, b) => a.model.localeCompare(b.model));
+        expect(writerLaunches).toEqual(expectedWriters);
+        expect({
+          provider: fake.launchedThreads[2]?.modelSelection?.provider,
+          model: fake.launchedThreads[2]?.modelSelection?.model,
+        }).toEqual({
+          provider: lock.roles.arbiter.provider,
+          model: lock.roles.arbiter.model,
+        });
         const replayed = replayJournal(env.runPaths.journalPath).state;
         expect(replayed.keyStage?.decision).toBe("key_spec_ambiguous");
       } finally {
@@ -1651,14 +1662,15 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
         onFix: () => ({ proofPassed: true, headSha: headSha2 }),
       } as const;
 
-      // Wait #1 is reviewer round 1 (succeeds). Wait #2 is builder attempt-1 -> inject wait_timeout first.
+      // Wait #1 is reviewer round 1 (succeeds). Wait #2 is builder attempt-1 -> inject stalled_on_approval first.
       fake.injectFault("t3_thread_wait", { kind: "delay", ms: 1 });
-      fake.injectFault("t3_thread_wait", { kind: "wait_timeout" });
+      fake.injectFault("t3_thread_wait", { kind: "stalled_on_approval", pendingRequestCount: 1 });
 
-      await expect(runReviewLoop(loopParams)).rejects.toThrow(/Builder reply timed out/u);
-      // Timeout MUST keep attempt-1 pending!
+      await expect(runReviewLoop(loopParams)).rejects.toThrow(/stalled waiting for user\/approval input/u);
+      // Stall MUST keep attempt-1 pending!
       const afterTimeout = replayJournal(env.runPaths.journalPath).state;
       expect(afterTimeout.reviewLoop?.rounds[0]?.pendingBuilderReply?.attempt).toBe(1);
+      fake.setThreadState(builderThreadId, { status: "completed", pendingRequestCount: 0 });
 
       // Next resume reuses attempt-1, and now builder wait returns confirmed terminal status: "failed".
       fake.injectFault("t3_thread_wait", { kind: "invalid_output", status: "failed", output: null });
@@ -2454,39 +2466,48 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
         expect(res.lockedSpec?.arbitrated).toBe(true);
         expect(res.lockedSpec?.entryPoint).toEqual(entryPoint);
         expect(res.oracles).toHaveLength(2);
-        expect(
-          fake.launchedThreads.map((t) => ({
-            clientRequestId: t.clientRequestId,
-            provider: t.modelSelection?.provider,
-            model: t.modelSelection?.model,
-          })),
-        ).toEqual([
-          {
-            clientRequestId: `fullsend:${env.runPaths.runId}:key:key_writer_a:${env.repo.baseSha}`,
-            provider: lock.roles.key_writer_a.provider,
-            model: lock.roles.key_writer_a.model,
-          },
-          {
-            clientRequestId: `fullsend:${env.runPaths.runId}:key:key_writer_b:${env.repo.baseSha}`,
-            provider: lock.roles.key_writer_b.provider,
-            model: lock.roles.key_writer_b.model,
-          },
-          {
-            clientRequestId: `fullsend:${env.runPaths.runId}:key:arbitrate:${env.repo.baseSha}`,
-            provider: lock.roles.arbiter.provider,
-            model: lock.roles.arbiter.model,
-          },
-          {
-            clientRequestId: `fullsend:${env.runPaths.runId}:key:oracle:key_writer_a:${env.repo.baseSha}`,
-            provider: lock.roles.key_writer_a.provider,
-            model: lock.roles.key_writer_a.model,
-          },
-          {
-            clientRequestId: `fullsend:${env.runPaths.runId}:key:oracle:key_writer_b:${env.repo.baseSha}`,
-            provider: lock.roles.key_writer_b.provider,
-            model: lock.roles.key_writer_b.model,
-          },
-        ]);
+        expect(fake.launchedThreads).toHaveLength(5);
+        const byCid = (
+          list: ReadonlyArray<{ clientRequestId?: string; provider?: string; model?: string }>,
+        ) => [...list].sort((a, b) => String(a.clientRequestId).localeCompare(String(b.clientRequestId)));
+        const projected = fake.launchedThreads.map((t) => ({
+          clientRequestId: t.clientRequestId,
+          provider: t.modelSelection?.provider,
+          model: t.modelSelection?.model,
+        }));
+        expect(byCid(projected.slice(0, 2))).toEqual(
+          byCid([
+            {
+              clientRequestId: `fullsend:${env.runPaths.runId}:key:key_writer_a:${env.repo.baseSha}`,
+              provider: lock.roles.key_writer_a.provider,
+              model: lock.roles.key_writer_a.model,
+            },
+            {
+              clientRequestId: `fullsend:${env.runPaths.runId}:key:key_writer_b:${env.repo.baseSha}`,
+              provider: lock.roles.key_writer_b.provider,
+              model: lock.roles.key_writer_b.model,
+            },
+          ]),
+        );
+        expect(projected[2]).toEqual({
+          clientRequestId: `fullsend:${env.runPaths.runId}:key:arbitrate:${env.repo.baseSha}`,
+          provider: lock.roles.arbiter.provider,
+          model: lock.roles.arbiter.model,
+        });
+        expect(byCid(projected.slice(3, 5))).toEqual(
+          byCid([
+            {
+              clientRequestId: `fullsend:${env.runPaths.runId}:key:oracle:key_writer_a:${env.repo.baseSha}`,
+              provider: lock.roles.key_writer_a.provider,
+              model: lock.roles.key_writer_a.model,
+            },
+            {
+              clientRequestId: `fullsend:${env.runPaths.runId}:key:oracle:key_writer_b:${env.repo.baseSha}`,
+              provider: lock.roles.key_writer_b.provider,
+              model: lock.roles.key_writer_b.model,
+            },
+          ]),
+        );
       } finally {
         await client.close();
         fake.stop();
@@ -2602,6 +2623,208 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
             client,
           }),
         ).rejects.toThrow(/disagrees with writer statuses/u);
+      } finally {
+        await client.close();
+        fake.stop();
+        env.cleanup();
+      }
+    }
+  });
+
+  test("Fix C (R-P1): Phase 4a and Phase 4b key writers execute in parallel (barrier-proven) and settle cleanly on partial stall", async () => {
+    const { lock } = loadLockFile();
+    const requestText = "Add doubleValue(n: number): number returning n * 2.\n";
+    const entryPoint = {
+      kind: "function" as const,
+      name: "doubleValue",
+      signature: "doubleValue(n: number): number",
+      input_schema: "{ n: number }",
+      output_schema: "number",
+    };
+    const publicFixtures = [{ layer: "core", rule: "R1", input_json: '{"n": 5}' }];
+    const validOraclePy = [
+      "import json, sys",
+      "data = json.load(sys.stdin)",
+      "out = [{'ok': True, 'value': c['input']['n'] * 2} for c in data['cases']]",
+      "print(json.dumps({'status': 'ok', 'results': out}))",
+    ].join("\n");
+    const makeGenPy = (n: number) =>
+      [
+        "import argparse, json",
+        "ap = argparse.ArgumentParser(); ap.add_argument('--seed'); ap.add_argument('--attempt'); ap.parse_args()",
+        `print(json.dumps({'cases': [{'layer': 'core', 'rule': 'R1', 'input': {'n': ${n}}}]}))`,
+      ].join("\n");
+
+    // 1. Deterministic barrier proof: Phase 4a AND Phase 4b MUST both launch A and B concurrently before either wait resolves!
+    {
+      const env = makeTempEnv("fix-c-parallel-barrier", requestText);
+      const fake = startFakeT3Server({
+        requireRegisteredProject: true,
+        outputHandler: (args) => {
+          const title = String(args.title ?? "");
+          const msg = String(args.message ?? "");
+          if (msg.includes("Phase 4b: Executable Oracle")) {
+            return {
+              language: "python3",
+              oracle_source: validOraclePy,
+              input_gen_source: makeGenPy(title.includes("key_writer_a") ? 11 : 13),
+              reason: "parallel phase 4b oracle",
+            };
+          }
+          return {
+            status: "contract",
+            oracle_command: null,
+            rules: ["R1"],
+            reason: "Deterministic doubling contract.",
+            grade_mode: "oracle-grade",
+            entry_point: entryPoint,
+            base_runner: null,
+            public_fixtures: publicFixtures,
+          };
+        },
+      });
+      const rawClient = new McpClient({ mcpUrl: fake.mcpUrl, token: fake.token });
+      const makeBarrier = () => {
+        let count = 0;
+        let release!: () => void;
+        const ready = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        return {
+          arrive(): void {
+            count += 1;
+            if (count >= 2) release();
+          },
+          async waitOrFail(label: string): Promise<void> {
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            try {
+              await Promise.race([
+                ready,
+                new Promise<never>((_, reject) => {
+                  timer = setTimeout(() => reject(new Error(`Sequential execution detected: ${label} did not overlap`)), 2_000);
+                }),
+              ]);
+            } finally {
+              if (timer) clearTimeout(timer);
+            }
+          },
+        };
+      };
+      const phase4aBarrier = makeBarrier();
+      const phase4bBarrier = makeBarrier();
+      const threadPhase = new Map<string, "4a" | "4b">();
+      const barrierClient: McpToolCaller = {
+        async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
+          if (name === "t3_thread_launch") {
+            const cid = String(args.clientRequestId ?? "");
+            const phase: "4a" | "4b" = cid.includes(":key:oracle:") ? "4b" : "4a";
+            const res = await rawClient.callTool<Record<string, unknown>>(name, args);
+            if (typeof res.threadId === "string") {
+              threadPhase.set(res.threadId, phase);
+            }
+            if (phase === "4a") phase4aBarrier.arrive();
+            else phase4bBarrier.arrive();
+            return res as T;
+          }
+          if (name === "t3_thread_wait") {
+            const tid = String(args.threadId ?? "");
+            const phase = threadPhase.get(tid);
+            if (phase === "4a") await phase4aBarrier.waitOrFail("Phase 4a key writers");
+            if (phase === "4b") await phase4bBarrier.waitOrFail("Phase 4b oracle authors");
+          }
+          return rawClient.callTool<T>(name, args);
+        },
+      };
+      try {
+        // Deliberately do NOT pre-initialize rawClient to also prove concurrent McpClient.initialize() deduplication!
+        const res = await runKeyStage({
+          runId: env.runPaths.runId,
+          runDir: env.runPaths.runDir,
+          repoRoot: env.repoDir,
+          baseSha: env.repo.baseSha,
+          expectedRequestSha256: env.requestSha256,
+          lock,
+          capabilities: DEFAULT_FAKE_CAPABILITIES,
+          client: barrierClient,
+        });
+        expect(res.status).toBe("contract_required");
+        if (res.status !== "contract_required") throw new Error("expected contract_required");
+        expect(res.lockedSpec?.entryPoint).toEqual(entryPoint);
+        expect(res.lockedSpec?.oracleFiles).toHaveLength(2);
+        expect(fake.launchedThreads).toHaveLength(4);
+        expect(fake.projects.size).toBe(0);
+        // Verify journal seq integrity under parallel appends (strictly 1..N with zero gaps/duplicates).
+        const parsed = parseJournalFile(env.runPaths.journalPath);
+        expect(parsed.truncatedTail).toBe(false);
+        expect(parsed.entries.map((e) => e.seq)).toEqual(parsed.entries.map((_, i) => i + 1));
+      } finally {
+        await rawClient.close();
+        fake.stop();
+        env.cleanup();
+      }
+    }
+
+    // 2. Partial stall in parallel Phase 4a: A stalls on approval while B finishes & cleans up cleanly; resume reuses B and reattaches A with 0 duplicate launches!
+    {
+      const env = makeTempEnv("fix-c-partial-stall", "Update README prose only.\n");
+      const fake = startFakeT3Server({
+        requireRegisteredProject: true,
+        outputHandler: (args) => {
+          const isA = String(args.title ?? "").includes("key_writer_a");
+          return {
+            status: "no_contract",
+            oracle_command: null,
+            rules: [],
+            reason: isA ? "A sees docs only." : "B sees docs only.",
+          };
+        },
+      });
+      const client = new McpClient({ mcpUrl: fake.mcpUrl, token: fake.token });
+      try {
+        await client.initialize();
+        fake.injectFault("t3_thread_wait", { kind: "stalled_on_approval", pendingRequestCount: 1 });
+        let stallErr: unknown;
+        try {
+          await runKeyStage({
+            runId: env.runPaths.runId,
+            runDir: env.runPaths.runDir,
+            repoRoot: env.repoDir,
+            baseSha: env.repo.baseSha,
+            expectedRequestSha256: env.requestSha256,
+            lock,
+            capabilities: DEFAULT_FAKE_CAPABILITIES,
+            client,
+          });
+        } catch (err) {
+          stallErr = err;
+        }
+        expect(stallErr).toBeInstanceOf(ThreadStalledError);
+        const tsErr = stallErr as ThreadStalledError;
+        expect(tsErr.stopReason).toBe("stalled_on_approval");
+        // Both launched in parallel; the non-stalled writer completed & cleaned up its temp project, leaving strictly 1 retained project!
+        expect(fake.launchedThreads).toHaveLength(2);
+        expect(fake.projects.size).toBe(1);
+        const midState = replayJournal(env.runPaths.journalPath).state;
+        const checkerStatuses = Object.values(midState.checkers)
+          .map((c) => c.status)
+          .sort();
+        expect(checkerStatuses).toEqual(["completed", "started"]);
+
+        // Approve the stalled thread and resume -> zero extra launches, all projects cleaned up!
+        fake.setThreadState(tsErr.threadId, { status: "completed", pendingRequestCount: 0 });
+        const done = await runKeyStage({
+          runId: env.runPaths.runId,
+          runDir: env.runPaths.runDir,
+          repoRoot: env.repoDir,
+          baseSha: env.repo.baseSha,
+          expectedRequestSha256: env.requestSha256,
+          lock,
+          capabilities: DEFAULT_FAKE_CAPABILITIES,
+          client,
+        });
+        expect(done.status).toBe("skipped_no_contract");
+        expect(fake.launchedThreads).toHaveLength(2);
+        expect(fake.projects.size).toBe(0);
       } finally {
         await client.close();
         fake.stop();

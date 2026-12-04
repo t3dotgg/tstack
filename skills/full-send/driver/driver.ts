@@ -725,6 +725,7 @@ export async function runDriver(runId: string, opts: DriverOptions = {}): Promis
             runId: threadRunId,
             untilOutput: true,
             timeoutMs: runOpts.waitTimeoutMs ?? 30_000,
+            rewaitOnTimeout: false,
             stage: "ready",
             timeoutMessage: `t3_thread_wait timed out for thread '${threadId}' (run=${threadRunId ?? "latest"}); run remains resumable.`,
           });

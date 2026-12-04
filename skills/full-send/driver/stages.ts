@@ -61,7 +61,13 @@ import {
   validateKeyArbitrationOutput,
   validateKeyOracleAuthorOutput,
 } from "./schemas.ts";
-import { type McpToolCaller, type OrchestratorCapabilities, waitWithStallDetection } from "./t3.ts";
+import {
+  type McpToolCaller,
+  type OrchestratorCapabilities,
+  ThreadStalledError,
+  TokenExpiredError,
+  waitWithStallDetection,
+} from "./t3.ts";
 
 export const DEFAULT_REVIEW_MAX_ROUNDS = DEFAULT_REVIEWER_MAX_ROUNDS;
 
@@ -842,6 +848,30 @@ async function runKeyOracleAuthor(
   return checked.output as KeyOracleAuthorOutput;
 }
 
+/**
+ * Fix C (R-P1): run both cross-family key writers in parallel via Promise.allSettled so
+ * wall time is bounded by max(A, B) instead of A + B, while still waiting for both
+ * promises to settle cleanly (releasing temp projects/checkouts and avoiding dangling
+ * writes to journal.jsonl) if either stalls or fails.
+ */
+async function runKeyWriterPairInParallel<T>(
+  runA: () => Promise<T>,
+  runB: () => Promise<T>,
+): Promise<[T, T]> {
+  const [resA, resB] = await Promise.allSettled([runA(), runB()]);
+  if (resA.status === "fulfilled" && resB.status === "fulfilled") {
+    return [resA.value, resB.value];
+  }
+  const errors: unknown[] = [];
+  if (resA.status === "rejected") errors.push(resA.reason);
+  if (resB.status === "rejected") errors.push(resB.reason);
+  const tokenErr = errors.find((e) => e instanceof TokenExpiredError);
+  if (tokenErr) throw tokenErr;
+  const hardErr = errors.find((e) => !(e instanceof ThreadStalledError));
+  if (hardErr) throw hardErr;
+  throw errors[0];
+}
+
 export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStageResult> {
   if (!FULL_SHA_RE.test(params.baseSha)) {
     throw new Error(`Invalid baseSha '${params.baseSha}' (expected 40-hex commit SHA).`);
@@ -879,8 +909,10 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
     );
   }
 
-  let keyWriterA = await runOneKeyWriter("key_writer_a", params, requestPath, journalPath, attempt, ownerClarificationSection);
-  let keyWriterB = await runOneKeyWriter("key_writer_b", params, requestPath, journalPath, attempt, ownerClarificationSection);
+  let [keyWriterA, keyWriterB] = await runKeyWriterPairInParallel(
+    () => runOneKeyWriter("key_writer_a", params, requestPath, journalPath, attempt, ownerClarificationSection),
+    () => runOneKeyWriter("key_writer_b", params, requestPath, journalPath, attempt, ownerClarificationSection),
+  );
   const initialDecision = decideKeyStage(keyWriterA.status, keyWriterB.status);
 
   // Unanimous no_contract -> skip answer key with recorded rationale from both writers.
@@ -1187,8 +1219,10 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
   const generators: Array<{ readonly runtime: OracleLanguage; readonly scriptPath: string }> = [];
 
   if (lockedGradeMode === "oracle-grade") {
-    const authorA = await runKeyOracleAuthor("key_writer_a", params, requestPath, journalPath, oraclePhaseInstructions, false, attempt);
-    const authorB = await runKeyOracleAuthor("key_writer_b", params, requestPath, journalPath, oraclePhaseInstructions, false, attempt);
+    const [authorA, authorB] = await runKeyWriterPairInParallel(
+      () => runKeyOracleAuthor("key_writer_a", params, requestPath, journalPath, oraclePhaseInstructions, false, attempt),
+      () => runKeyOracleAuthor("key_writer_b", params, requestPath, journalPath, oraclePhaseInstructions, false, attempt),
+    );
 
     const oracleAPath = writeOracleFile(`oracle_a.${extFor(authorA.language)}`, authorA.oracle_source);
     const oracleBPath = writeOracleFile(`oracle_b.${extFor(authorB.language)}`, authorB.oracle_source);
