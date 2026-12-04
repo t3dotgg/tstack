@@ -1,18 +1,23 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { assembleBrief } from "./brief.ts";
+import { runChecker } from "./checker.ts";
 import { getRunStatus, initializeRun, runDriver } from "./driver.ts";
-import { makeFakeBearerToken, startFakeT3Server } from "./fake_t3.ts";
+import { DEFAULT_FAKE_CAPABILITIES, makeFakeBearerToken, startFakeT3Server } from "./fake_t3.ts";
 import { KeytoolGrader } from "./grader.ts";
 import type { FiledIssue, IssueFiler } from "./issue.ts";
 import { replayJournal } from "./journal.ts";
-import { runPipeline } from "./pipeline.ts";
+import { loadLockFile } from "./lock.ts";
+import { assertValidFeatureBranch, defaultPushBranch, runPipeline, ShellGateRecorder } from "./pipeline.ts";
 import {
   evaluateStatusCheckRollup,
   GateMergeRunner,
   GhPrClient,
   OWNER_DECISION_SCOPE_NOTE,
+  runIdPrMarker,
   type MergePrInput,
   type MergePrResult,
   type MergeRunner,
@@ -20,13 +25,12 @@ import {
   type PrClient,
   type PullRequestInfo,
 } from "./pr.ts";
-import { buildRunReport, formatRunReportMarkdown } from "./report.ts";
+import { buildRunReport, formatRunReportMarkdown, hashRunReport } from "./report.ts";
 import { CHECKER_ROLES, getCheckerOutputSchema } from "./schemas.ts";
-import { assembleBrief } from "./brief.ts";
-import { runChecker } from "./checker.ts";
-import { DEFAULT_FAKE_CAPABILITIES } from "./fake_t3.ts";
-import { loadLockFile } from "./lock.ts";
 import { McpClient } from "./t3.ts";
+
+const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
+const REAL_GATE_PATH = join(SCRIPT_DIR, "..", "scripts", "gate");
 
 function runGit(args: ReadonlyArray<string>, cwd: string): string {
   const proc = Bun.spawnSync(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
@@ -55,6 +59,12 @@ function commitFile(dir: string, filename: string, content: string, message: str
   return runGit(["rev-parse", "HEAD"], dir);
 }
 
+function argValue(cmd: ReadonlyArray<string>, flag: string): string | undefined {
+  const idx = cmd.indexOf(flag);
+  if (idx === -1 || idx + 1 >= cmd.length) return undefined;
+  return cmd[idx + 1];
+}
+
 class InMemoryIssueFiler implements IssueFiler {
   calls = 0;
   async fileRequestIssue(input: {
@@ -77,6 +87,7 @@ class FakePrClient implements PrClient {
   updateCalls = 0;
   lastCreatedBody = "";
   lastUpdatedBody = "";
+  currentHeadSha = "0".repeat(40);
   pr: PullRequestInfo | null = null;
   checkResponder: (query: { repo: string; number: number; headSha: string }) => PrChecksSnapshot = ({ headSha }) => ({
     headSha,
@@ -86,7 +97,9 @@ class FakePrClient implements PrClient {
     summary: "All 1 check(s) green.",
   });
 
-  async findExistingPr(): Promise<PullRequestInfo | null> {
+  async findExistingPr(query: { readonly runId?: string }): Promise<PullRequestInfo | null> {
+    if (!this.pr || this.pr.state !== "OPEN") return null;
+    if (query.runId && !this.lastCreatedBody.includes(runIdPrMarker(query.runId))) return null;
     return this.pr;
   }
 
@@ -99,12 +112,15 @@ class FakePrClient implements PrClient {
   }): Promise<PullRequestInfo> {
     this.createCalls += 1;
     this.lastCreatedBody = input.body;
+    const headMatch = input.body.match(/\*\*Head Commit:\*\* `([0-9a-f]{40})`/u);
+    const headSha = headMatch?.[1] ?? this.currentHeadSha;
+    this.currentHeadSha = headSha;
     const num = 100 + this.createCalls;
     this.pr = {
       number: num,
       url: `https://github.com/${input.repo}/pull/${num}`,
       state: "OPEN",
-      headSha: "0".repeat(40),
+      headSha,
     };
     return this.pr;
   }
@@ -114,6 +130,11 @@ class FakePrClient implements PrClient {
     this.lastUpdatedBody = input.body;
     if (!this.pr || this.pr.number !== input.number) {
       throw new Error(`Unknown PR #${input.number}`);
+    }
+    const headMatch = input.body.match(/\*\*Head Commit:\*\* `([0-9a-f]{40})`/u);
+    if (headMatch?.[1]) {
+      this.currentHeadSha = headMatch[1];
+      this.pr = { ...this.pr, headSha: headMatch[1] };
     }
     return this.pr;
   }
@@ -155,7 +176,6 @@ describe("PR 9: full-send end-to-end pipeline, stall detection, token warnings, 
     const gradeFixSha = commitFile(repoDir, "app.ts", "export const answer = 42;\n", "fix grade R-02");
     const mergeCommitSha = "abcdef0123456789abcdef0123456789abcdef01";
 
-    // Near-expiry token (24h left, inside 5-day warn window)
     const nowMs = Date.UTC(2026, 11, 3, 18, 0, 0);
     const nearExpiryToken = makeFakeBearerToken("sid-warn-e2e", nowMs + 24 * 3_600_000);
 
@@ -163,7 +183,7 @@ describe("PR 9: full-send end-to-end pipeline, stall detection, token warnings, 
     let gradeAttempts = 0;
     let gradeFixFeedbackSeen = "";
     let ciPollCount = 0;
-    let pushedBranches: string[] = [];
+    const pushedBranches: string[] = [];
 
     const fakeT3 = startFakeT3Server({
       token: nearExpiryToken,
@@ -265,35 +285,39 @@ describe("PR 9: full-send end-to-end pipeline, stall detection, token warnings, 
       },
     });
 
+    // Strict keytool fixture: verifies exact --commit-sha and --attempt CLI arguments before returning response!
     const grader = new KeytoolGrader({
       keytoolPath: "/fake/keytool.py",
       runCommand: (cmd) => {
         gradeAttempts += 1;
         expect(cmd).toContain("oracle-grade");
         expect(cmd).toContain("--json");
+        const passedSha = argValue(cmd, "--commit-sha");
+        const passedAttempt = argValue(cmd, "--attempt");
+        expect(passedAttempt).toBe(String(gradeAttempts));
         if (gradeAttempts === 1) {
+          expect(passedSha).toBe(buildSha);
           return {
             exitCode: 1,
             stdout: JSON.stringify({
               accepted: false,
-              commit_sha: buildSha,
-              key_sha256: "1".repeat(64),
-              cases_sha256: "2".repeat(64),
-              failed_rule_ids: ["R-02"],
+              commit_sha: passedSha,
+              inputs_sha256: "2".repeat(64),
+              failing_rules: ["R-02"],
               secret_oracle_output: "DO_NOT_LEAK_THIS",
               canary_leaked: false,
             }),
             stderr: "",
           };
         }
+        expect(passedSha).toBe(gradeFixSha);
         return {
           exitCode: 0,
           stdout: JSON.stringify({
             accepted: true,
-            commit_sha: gradeFixSha,
-            key_sha256: "1".repeat(64),
-            cases_sha256: "3".repeat(64),
-            failed_rule_ids: [],
+            commit_sha: passedSha,
+            inputs_sha256: "3".repeat(64),
+            failing_rules: [],
             canary_leaked: false,
           }),
           stderr: "",
@@ -381,14 +405,16 @@ describe("PR 9: full-send end-to-end pipeline, stall detection, token warnings, 
       expect(gradeFixFeedbackSeen).toContain("R-02");
       expect(gradeFixFeedbackSeen).not.toContain("DO_NOT_LEAK_THIS");
 
-      // PR body is journal-built and contains verbatim request issue, SHA-256, token warning, scope note, and Decisions made for you.
+      // PR body is journal-built and contains run marker, verbatim request issue, SHA-256, token warning, scope note, and Decisions made for you.
       expect(prClient.createCalls).toBe(1);
+      expect(prClient.lastCreatedBody).toContain(runIdPrMarker(init.runId));
       expect(prClient.lastCreatedBody).toContain(finalState.issue!.url);
       expect(prClient.lastCreatedBody).toContain(init.requestSha256);
       expect(prClient.lastCreatedBody).toContain("## Decisions made for you");
       expect(prClient.lastCreatedBody).toContain("Keep exported identifier name `answer`.");
       expect(prClient.lastCreatedBody).toContain("expires in 24h");
       expect(prClient.lastCreatedBody).toContain(OWNER_DECISION_SCOPE_NOTE);
+      expect(prClient.lastCreatedBody).toContain("intended to merge via");
       expect(pushedBranches).toEqual(["feat/pr9-happy"]);
 
       // Merge strictly invoked gate merge --method merge (NEVER --admin).
@@ -406,7 +432,7 @@ describe("PR 9: full-send end-to-end pipeline, stall detection, token warnings, 
       ]);
       expect(recordedGateMergeCmds[0]).not.toContain("--admin");
 
-      // Status & journal-built report expose PR URL, merge SHA, token-expiry warning, and decisions.
+      // Status, report, and finalized report SHA match byte-for-byte.
       const status = getRunStatus(init.runId, stateDir);
       expect(status.status).toBe("completed");
       expect(status.prUrl).toBe("https://github.com/BrettHamlin/tstack/pull/101");
@@ -414,6 +440,7 @@ describe("PR 9: full-send end-to-end pipeline, stall detection, token warnings, 
       expect(status.warnings.some((w) => w.includes("expires in 24h"))).toBe(true);
 
       const report = buildRunReport(init.runId, stateDir);
+      expect(finalState.reportEmitted?.reportSha256).toBe(hashRunReport(report));
       expect(report.status).toBe("completed");
       expect(report.stages.pr?.url).toBe("https://github.com/BrettHamlin/tstack/pull/101");
       expect(report.stages.merge?.mergeCommitSha).toBe(mergeCommitSha);
@@ -427,6 +454,178 @@ describe("PR 9: full-send end-to-end pipeline, stall detection, token warnings, 
       expect(md).toContain("## Decisions made for you");
       expect(md).toContain("Keep exported identifier name `answer`.");
       expect(md).toContain(mergeCommitSha);
+    } finally {
+      fakeT3.stop();
+    }
+  });
+
+  test("real skills/full-send/scripts/gate end-to-end: ShellGateRecorder writes all 5 receipts and real gate merge executes and merges with fake gh", async () => {
+    const caseDir = join(tmpDir, "real-gate-e2e");
+    const bareRemote = join(caseDir, "origin.git");
+    const repoDir = join(caseDir, "repo");
+    const stateDir = join(caseDir, "state");
+    mkdirSync(bareRemote, { recursive: true });
+    runGit(["init", "--bare", "-b", "main"], bareRemote);
+
+    const baseSha = initGitRepo(repoDir);
+    runGit(["remote", "set-url", "origin", bareRemote], repoDir);
+    runGit(["push", "-u", "origin", "main"], repoDir);
+    runGit(["checkout", "-b", "feat/real-gate-test"], repoDir);
+    const headSha = commitFile(repoDir, "app.ts", "export const answer = 42;\n", "update answer");
+    const mergeSha = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+
+    // Create a fake gh binary supporting PR list/create/view/merge for real skills/full-send/scripts/gate!
+    const ghDbPath = join(caseDir, "fake-gh-db.json");
+    const fakeGhPath = join(caseDir, "fake-gh");
+    writeFileSync(
+      ghDbPath,
+      JSON.stringify({
+        merged: false,
+        mergeCalls: 0,
+        baseSha,
+        headSha,
+        mergeSha,
+      }),
+    );
+    const fakeGhSrc = `#!/usr/bin/env python3
+import json, sys
+db_path = ${JSON.stringify(ghDbPath)}
+def load():
+    with open(db_path) as f: return json.load(f)
+def save(d):
+    with open(db_path, "w") as f: json.dump(d, f)
+args = sys.argv[1:]
+db = load()
+if args[:2] == ["pr", "list"]:
+    print(json.dumps([]))
+    sys.exit(0)
+if args[:2] == ["pr", "create"]:
+    _ = sys.stdin.read()
+    print("https://github.com/BrettHamlin/tstack/pull/77")
+    sys.exit(0)
+if args[:2] == ["pr", "view"]:
+    state = "MERGED" if db["merged"] else "OPEN"
+    mc = {"oid": db["mergeSha"]} if db["merged"] else None
+    print(json.dumps({
+        "number": 77,
+        "url": "https://github.com/BrettHamlin/tstack/pull/77",
+        "state": state,
+        "isDraft": False,
+        "baseRefName": "main",
+        "baseRefOid": db["baseSha"],
+        "headRefName": "feat/real-gate-test",
+        "headRefOid": db["headSha"],
+        "mergeStateStatus": "CLEAN",
+        "mergeable": "MERGEABLE",
+        "reviewDecision": "",
+        "reviews": [],
+        "statusCheckRollup": [{"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+        "mergeCommit": mc,
+    }))
+    sys.exit(0)
+if args[:2] == ["pr", "checks"]:
+    print(json.dumps([{"name": "ci", "bucket": "pass", "link": "https://example.invalid/ci"}]))
+    sys.exit(0)
+if args[:2] == ["pr", "merge"]:
+    if "--admin" in args:
+        sys.stderr.write("FORBIDDEN --admin flag\\n")
+        sys.exit(2)
+    db["merged"] = True
+    db["mergeCalls"] += 1
+    save(db)
+    print("Merged pull request #77")
+    sys.exit(0)
+if args[:1] == ["api"]:
+    if "graphql" in args:
+        print(json.dumps({"data": {"repository": {"pullRequest": {
+            "baseRefName": "main",
+            "baseRefOid": db["baseSha"],
+            "headRefName": "feat/real-gate-test",
+            "headRefOid": db["headSha"],
+            "isDraft": False,
+            "state": "MERGED" if db["merged"] else "OPEN",
+            "mergeStateStatus": "CLEAN",
+            "mergeable": "MERGEABLE",
+            "reviewDecision": None,
+            "reviews": {"nodes": []},
+            "reviewThreads": {"nodes": [], "pageInfo": {"hasNextPage": False, "endCursor": None}},
+            "statusCheckRollup": {"contexts": {"nodes": [{"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS", "isRequired": False}], "pageInfo": {"hasNextPage": False, "endCursor": None}}},
+            "commits": {"nodes": [{"commit": {"oid": db["headSha"], "statusCheckRollup": {"contexts": {"nodes": [{"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS", "isRequired": False}], "pageInfo": {"hasNextPage": False, "endCursor": None}}}}}]},
+        }}}}))
+        sys.exit(0)
+    if "rules/branches" in " ".join(args):
+        print("[]")
+        sys.exit(0)
+    if "protection/required_status_checks" in " ".join(args):
+        print(json.dumps({"contexts": ["ci"]}))
+        sys.exit(0)
+    print("{}")
+    sys.exit(0)
+sys.stderr.write(f"unexpected fake-gh args: {args}\\n")
+sys.exit(2)
+`;
+    writeFileSync(fakeGhPath, fakeGhSrc, { mode: 0o700 });
+    chmodSync(fakeGhPath, 0o700);
+
+    const fakeT3 = startFakeT3Server({
+      outputHandler: (args) => {
+        const title = String(args.title ?? "");
+        if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+          return { status: "no_contract", oracle_command: null, rules: [], reason: "simple constant edit" };
+        }
+        return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: headSha, findings: [] };
+      },
+    });
+    const fakeEnv = {
+      ...process.env,
+      TSTACK_GH: fakeGhPath,
+      TSTACK_TEST_INTEGRITY_SCAN: "/Users/bhamlin/Code/b-stack/skills/test-integrity/scan.py",
+    };
+    const prClient = new GhPrClient({ ghBin: fakeGhPath });
+
+    try {
+      const init = initializeRun({
+        requestBytes: Buffer.from("Update answer constant to 42.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/tstack",
+        baseSha,
+        baseBranch: "main",
+        proofCommands: ["true"],
+        projectId: "proj-real-gate",
+        stateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        mode: "full",
+      });
+
+      const finalState = await runPipeline(init.runId, {
+        stateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        env: fakeEnv,
+        gatePath: REAL_GATE_PATH,
+        scanPath: "/Users/bhamlin/Code/b-stack/skills/test-integrity/scan.py",
+        issueFiler: new InMemoryIssueFiler(),
+        prClient,
+        gateRecorder: new ShellGateRecorder({ gatePath: REAL_GATE_PATH, env: fakeEnv }),
+        mergeRunner: new GateMergeRunner({
+          prClient,
+          gatePath: REAL_GATE_PATH,
+          execCmd: (cmd, cwd) => {
+            const proc = Bun.spawnSync([...cmd], { cwd, env: fakeEnv, stdout: "pipe", stderr: "pipe" });
+            return { exitCode: proc.exitCode, stdout: proc.stdout.toString("utf8"), stderr: proc.stderr.toString("utf8") };
+          },
+        }),
+        buildRunner: () => ({ headSha, branch: "feat/real-gate-test", baseBranch: "main" }),
+        ciPollIntervalMs: 0,
+      });
+
+      expect(finalState.status).toBe("completed");
+      expect(finalState.gateReceipts?.headSha).toBe(headSha);
+      expect(finalState.gateReceipts?.receipts).toEqual(["proof", "answer-key", "sweep", "integrity", "review"]);
+      expect(finalState.merge?.mergeCommitSha).toBe(mergeSha);
+      const db = JSON.parse(readFileSync(ghDbPath, "utf8")) as { merged: boolean; mergeCalls: number };
+      expect(db.merged).toBe(true);
+      expect(db.mergeCalls).toBe(1);
     } finally {
       fakeT3.stop();
     }
@@ -480,7 +679,6 @@ describe("PR 9: full-send end-to-end pipeline, stall detection, token warnings, 
         mode: "full",
       });
 
-      // Inject stalled_on_approval on the 3rd wait call (after key_writer_a and key_writer_b -> hits builder thread!).
       let waitIdx = 0;
       fakeT3.injectFault("t3_thread_wait", {
         kind: "on_call",
@@ -504,7 +702,7 @@ describe("PR 9: full-send end-to-end pipeline, stall detection, token warnings, 
         prClient,
         mergeRunner,
         pushBranch: () => undefined,
-        proofRunner: () => ({ passed: true, commands: [], summary: "ok" }),
+        proofRunner: () => ({ passed: true, commands: ["true"], summary: "ok" }),
         integrityScanner: () => ({ flags: [] }),
         ciPollIntervalMs: 0,
       });
@@ -519,7 +717,6 @@ describe("PR 9: full-send end-to-end pipeline, stall detection, token warnings, 
       expect(stoppedState.runStopped?.question).toContain("stalled waiting for user/approval input");
       expect(stoppedState.runStopped?.question).toContain("2 pending request(s)");
 
-      // Status and report both surface the stall cleanly.
       const status = getRunStatus(init.runId, stateDir);
       expect(status.status).toBe("stopped");
       expect(status.stopReason).toBe("stalled_on_approval");
@@ -530,10 +727,8 @@ describe("PR 9: full-send end-to-end pipeline, stall detection, token warnings, 
       expect(reportMd).toContain("stalled_on_approval");
       expect(reportMd).toContain(stalledThreadId!);
 
-      // Simulate owner approving the prompt in T3, then resume -> reuses the exact stalled thread (no duplicate build launch!).
       fakeT3.setThreadState(stalledThreadId!, { pendingRequestCount: 0, status: "completed" });
-      const launchesBeforeResume = fakeT3.launchedThreads.filter((t) => t.title.includes("fullsend-build-")).length;
-      expect(launchesBeforeResume).toBe(1);
+      expect(fakeT3.launchedThreads.filter((t) => t.title.includes("fullsend-build-")).length).toBe(1);
 
       const resumedState = await runPipeline(init.runId, {
         stateDir,
@@ -543,7 +738,7 @@ describe("PR 9: full-send end-to-end pipeline, stall detection, token warnings, 
         prClient,
         mergeRunner,
         pushBranch: () => undefined,
-        proofRunner: () => ({ passed: true, commands: [], summary: "ok" }),
+        proofRunner: () => ({ passed: true, commands: ["true"], summary: "ok" }),
         integrityScanner: () => ({ flags: [] }),
         ciPollIntervalMs: 0,
       });
@@ -594,14 +789,13 @@ describe("PR 9: full-send end-to-end pipeline, stall detection, token warnings, 
     }
   });
 
-  test("expired token is refused before launching threads, and long-running resume records newly triggered token-expiry warning", async () => {
+  test("expired token is refused before MCP calls, and long-running resume records newly triggered token-expiry warning", async () => {
     const caseDir = join(tmpDir, "token-expiry");
     const repoDir = join(caseDir, "repo");
     const stateDir = join(caseDir, "state");
     const baseSha = initGitRepo(repoDir);
     const nowMs = Date.UTC(2026, 11, 3, 18, 0, 0);
 
-    // Part 1: Expired token refused cleanly
     const expiredToken = makeFakeBearerToken("sid-expired", nowMs - 1_000);
     const fakeT3Expired = startFakeT3Server({ token: expiredToken });
     try {
@@ -624,14 +818,14 @@ describe("PR 9: full-send end-to-end pipeline, stall detection, token warnings, 
           issueFiler: new InMemoryIssueFiler(),
         }),
       ).rejects.toThrow(/expired/iu);
+      expect(fakeT3Expired.calls.length).toBe(0);
       expect(fakeT3Expired.launchedThreads.length).toBe(0);
     } finally {
       fakeT3Expired.stop();
     }
 
-    // Part 2: Token starts healthy during preflight, then enters warning window on resume
     const stateDir2 = join(caseDir, "state-resume-warn");
-    const tokenExpMs = nowMs + 10 * 24 * 3_600_000; // 10 days from initial nowMs -> healthy
+    const tokenExpMs = nowMs + 10 * 24 * 3_600_000;
     const healthyToken = makeFakeBearerToken("sid-resume-warn", tokenExpMs);
     const fakeT3 = startFakeT3Server({
       token: healthyToken,
@@ -655,7 +849,6 @@ describe("PR 9: full-send end-to-end pipeline, stall detection, token warnings, 
         mode: "full",
       });
 
-      // Crash right after preflight while token is still healthy (0 warnings)
       await expect(
         runPipeline(init.runId, {
           stateDir: stateDir2,
@@ -670,7 +863,6 @@ describe("PR 9: full-send end-to-end pipeline, stall detection, token warnings, 
       ).rejects.toThrow("simulated crash after preflight");
       expect(getRunStatus(init.runId, stateDir2).warnings).toEqual([]);
 
-      // Resume 8 days later (now only 48h remaining -> inside 5-day warn window!)
       const resumedNowMs = nowMs + 8 * 24 * 3_600_000;
       const buildSha = commitFile(repoDir, "app.ts", "export const answer = 43;\n", "commit");
       fakeT3.setOutputHandler((args) => {
@@ -700,7 +892,7 @@ describe("PR 9: full-send end-to-end pipeline, stall detection, token warnings, 
         },
         pushBranch: () => undefined,
         buildRunner: () => ({ headSha: buildSha, branch: "feat/warn-resume", baseBranch: "main" }),
-        proofRunner: () => ({ passed: true, commands: [], summary: "ok" }),
+        proofRunner: () => ({ passed: true, commands: ["true"], summary: "ok" }),
         integrityScanner: () => ({ flags: [] }),
         ciPollIntervalMs: 0,
       });
@@ -714,7 +906,7 @@ describe("PR 9: full-send end-to-end pipeline, stall detection, token warnings, 
     }
   });
 
-  test("CI failure -> fix -> proof -> green CI -> merge, and CI failure at limit -> Stop leaving PR open (0 merge calls)", async () => {
+  test("CI failure -> durable fix (survives stall!) -> proof -> fresh review on replacement SHA -> green CI -> merge, and CI failure at limit -> Stop leaving PR open", async () => {
     const caseDir = join(tmpDir, "ci-retry-and-limit");
     const repoDir = join(caseDir, "repo");
     const baseSha = initGitRepo(repoDir);
@@ -722,15 +914,27 @@ describe("PR 9: full-send end-to-end pipeline, stall detection, token warnings, 
     const sha1 = commitFile(repoDir, "app.ts", "export const answer = 1;\n", "c1");
     const sha2 = commitFile(repoDir, "app.ts", "export const answer = 2;\n", "c2");
 
-    // Case A: CI fails on sha1 -> fix to sha2 -> proof -> green -> merge
+    // Case A: CI fails on sha1 -> fix stalls on approval -> resume finishes pending fix WITHOUT burning budget ->
+    // re-runs proof AND fresh review on sha2 -> green -> merge!
     const stateA = join(caseDir, "state-a");
+    const reviewedHeads: string[] = [];
     const fakeT3A = startFakeT3Server({
       outputHandler: (args) => {
         const title = String(args.title ?? "");
+        const msg = String(args.message ?? "");
         if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
           return { status: "no_contract", oracle_command: null, rules: [], reason: "no contract" };
         }
-        return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: sha1, findings: [] };
+        if (title.includes("fullsend-build-")) {
+          return { head_sha: sha1, branch: "feat/ci-test", claims: ["c1"] };
+        }
+        if (msg.includes("## Fix Required (ci_wait")) {
+          return { head_sha: sha2, claims: ["fixed CI"] };
+        }
+        const headMatch = msg.match(/- Head commit: `([0-9a-f]{40})`/u);
+        const reviewedHead = headMatch?.[1] ?? sha1;
+        reviewedHeads.push(reviewedHead);
+        return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: reviewedHead, findings: [] };
       },
     });
     const prClientA = new FakePrClient();
@@ -755,7 +959,7 @@ describe("PR 9: full-send end-to-end pipeline, stall detection, token warnings, 
 
     try {
       const initA = initializeRun({
-        requestBytes: Buffer.from("CI retry happy path.\n", "utf8"),
+        requestBytes: Buffer.from("CI retry with stall recovery and re-review.\n", "utf8"),
         repoRoot: repoDir,
         repoSlug: "BrettHamlin/tstack",
         baseSha,
@@ -764,7 +968,17 @@ describe("PR 9: full-send end-to-end pipeline, stall detection, token warnings, 
         mcpUrl: fakeT3A.mcpUrl,
         mode: "full",
       });
-      const resA = await runPipeline(initA.runId, {
+
+      // Inject stall on the 5th wait call: keyA(1), keyB(2), build(3), review1(4), ci_wait fix(5)!
+      fakeT3A.injectFault("t3_thread_wait", { kind: "on_call", remaining: 4, handler: () => undefined });
+      fakeT3A.injectFault("t3_thread_wait", {
+        kind: "stalled_on_approval",
+        pendingRequestCount: 1,
+        threadStatus: "waiting",
+        remaining: 1,
+      });
+
+      const sharedOptsA = {
         stateDir: stateA,
         mcpUrl: fakeT3A.mcpUrl,
         token: fakeT3A.token,
@@ -783,23 +997,32 @@ describe("PR 9: full-send end-to-end pipeline, stall detection, token warnings, 
           },
         },
         pushBranch: () => undefined,
-        buildRunner: () => ({ headSha: sha1, branch: "feat/ci-test", baseBranch: "main" }),
-        proofRunner: ({ headSha }) => {
+        proofRunner: ({ headSha }: { readonly headSha: string }) => {
           proofShasA.push(headSha);
           return { passed: true, commands: ["bun test"], summary: "ok" };
-        },
-        fixRunner: (ctx) => {
-          expect(ctx.stage).toBe("ci_wait");
-          expect(ctx.failingChecks).toEqual(["unit (FAILURE)"]);
-          return { headSha: sha2 };
         },
         integrityScanner: () => ({ flags: [] }),
         maxCiFixRounds: 1,
         ciPollIntervalMs: 0,
-      });
+      };
+
+      const stalled = await runPipeline(initA.runId, sharedOptsA);
+      expect(stalled.status).toBe("stopped");
+      expect(stalled.runStopped?.stopReason).toBe("stalled_on_approval");
+      expect(stalled.pendingFix?.stage).toBe("ci_wait");
+      expect(stalled.pendingFix?.attempt).toBe(1);
+      const fixThreadId = stalled.runStopped!.threadId!;
+      const sendCountBeforeResume = fakeT3A.calls.filter((c) => c.toolName === "t3_thread_send").length;
+      expect(sendCountBeforeResume).toBe(1);
+
+      // Unblock approval and resume: must NOT re-send t3_thread_send or re-count failed CI!
+      fakeT3A.setThreadState(fixThreadId, { pendingRequestCount: 0, status: "completed" });
+      const resA = await runPipeline(initA.runId, sharedOptsA);
 
       expect(resA.status).toBe("completed");
+      expect(fakeT3A.calls.filter((c) => c.toolName === "t3_thread_send").length).toBe(1);
       expect(proofShasA).toEqual([sha1, sha2]);
+      expect(reviewedHeads).toEqual([sha1, sha2]);
       expect(prClientA.createCalls).toBe(1);
       expect(prClientA.updateCalls).toBe(1);
       expect(mergeCallsA).toBe(1);
@@ -813,10 +1036,12 @@ describe("PR 9: full-send end-to-end pipeline, stall detection, token warnings, 
     const fakeT3B = startFakeT3Server({
       outputHandler: (args) => {
         const title = String(args.title ?? "");
+        const msg = String(args.message ?? "");
         if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
           return { status: "no_contract", oracle_command: null, rules: [], reason: "no contract" };
         }
-        return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: sha1, findings: [] };
+        const headMatch = msg.match(/- Head commit: `([0-9a-f]{40})`/u);
+        return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: headMatch?.[1] ?? sha1, findings: [] };
       },
     });
     const prClientB = new FakePrClient();
@@ -859,7 +1084,7 @@ describe("PR 9: full-send end-to-end pipeline, stall detection, token warnings, 
         },
         pushBranch: () => undefined,
         buildRunner: () => ({ headSha: sha1, branch: "feat/ci-test", baseBranch: "main" }),
-        proofRunner: () => ({ passed: true, commands: [], summary: "ok" }),
+        proofRunner: () => ({ passed: true, commands: ["true"], summary: "ok" }),
         fixRunner: () => ({ headSha: sha2 }),
         integrityScanner: () => ({ flags: [] }),
         maxCiFixRounds: 1,
@@ -900,7 +1125,7 @@ describe("PR 9: full-send end-to-end pipeline, stall detection, token warnings, 
     const mergeRunner: MergeRunner = {
       async mergePr() {
         mergeCalls += 1;
-        prClient.pr = { ...prClient.pr!, state: "MERGED", mergeCommitSha: mergeSha };
+        prClient.pr = { ...prClient.pr!, state: "MERGED", headSha: buildSha, mergeCommitSha: mergeSha };
         return { merged: true, mergeCommitSha: mergeSha, method: "merge", alreadyMerged: false };
       },
     };
@@ -926,12 +1151,11 @@ describe("PR 9: full-send end-to-end pipeline, stall detection, token warnings, 
         mergeRunner,
         pushBranch: () => undefined,
         buildRunner: () => ({ headSha: buildSha, branch: "feat/idempotent-pr", baseBranch: "main" }),
-        proofRunner: () => ({ passed: true, commands: [], summary: "ok" }),
+        proofRunner: () => ({ passed: true, commands: ["true"], summary: "ok" }),
         integrityScanner: () => ({ flags: [] }),
         ciPollIntervalMs: 0,
       };
 
-      // Crash #1: right after PR created (before pr_recorded)
       await expect(
         runPipeline(init.runId, {
           ...sharedOpts,
@@ -942,7 +1166,6 @@ describe("PR 9: full-send end-to-end pipeline, stall detection, token warnings, 
       ).rejects.toThrow("crash after PR created");
       expect(prClient.createCalls).toBe(1);
 
-      // Crash #2: resume adopts existing PR (no duplicate createPr!), passes CI, crashes right after merge side effect before merge_recorded!
       await expect(
         runPipeline(init.runId, {
           ...sharedOpts,
@@ -954,7 +1177,6 @@ describe("PR 9: full-send end-to-end pipeline, stall detection, token warnings, 
       expect(prClient.createCalls).toBe(1);
       expect(mergeCalls).toBe(1);
 
-      // Resume #3: sees PR already MERGED on GitHub -> adopts mergeCommitSha WITHOUT calling mergeRunner again!
       const finalState = await runPipeline(init.runId, sharedOpts);
       expect(finalState.status).toBe("completed");
       expect(prClient.createCalls).toBe(1);
@@ -967,9 +1189,13 @@ describe("PR 9: full-send end-to-end pipeline, stall detection, token warnings, 
     }
   });
 
-  test("GhPrClient, evaluateStatusCheckRollup, KeytoolGrader, and GateMergeRunner enforce exact rules", async () => {
+  test("GhPrClient, evaluateStatusCheckRollup, KeytoolGrader, branch push guards, and GateMergeRunner enforce exact rules", async () => {
     const head = "1".repeat(40);
+    // Strict rollup: missing head -> pending, mismatched head -> pending, empty [] -> pending, malformed -> throws!
+    expect(evaluateStatusCheckRollup([], head, undefined).state).toBe("pending");
     expect(evaluateStatusCheckRollup([], head, "2".repeat(40)).state).toBe("pending");
+    expect(evaluateStatusCheckRollup([], head, head).state).toBe("pending");
+    expect(() => evaluateStatusCheckRollup(null, head, head)).toThrow(/malformed non-array statusCheckRollup/iu);
     expect(
       evaluateStatusCheckRollup([{ name: "ci", status: "IN_PROGRESS", conclusion: null }], head, head).state,
     ).toBe("pending");
@@ -980,11 +1206,54 @@ describe("PR 9: full-send end-to-end pipeline, stall detection, token warnings, 
       evaluateStatusCheckRollup([{ name: "ci", status: "COMPLETED", conclusion: "SUCCESS" }], head, head).state,
     ).toBe("green");
 
+    // Protected branch & mismatched SHA push guards
+    expect(() => assertValidFeatureBranch("main", "main")).toThrow(/protected\/base branch/iu);
+    expect(() => assertValidFeatureBranch("release", "release")).toThrow(/protected\/base branch/iu);
+    const guardRepo = join(tmpDir, "push-guard-repo");
+    const guardBase = initGitRepo(guardRepo);
+    runGit(["checkout", "-b", "feat/guard"], guardRepo);
+    expect(() =>
+      defaultPushBranch({ repoRoot: guardRepo, branch: "feat/guard", baseBranch: "main", headSha: "9".repeat(40) }),
+    ).toThrow(/does not match journaled headSha/iu);
+    expect(guardBase.length).toBe(40);
+
+    // GhPrClient matches exact owner:branch + runId marker and ignores foreign forks
     const ghCalls: Array<ReadonlyArray<string>> = [];
     const ghPrClient = new GhPrClient({
       runGh: (args, stdin) => {
         ghCalls.push(args);
+        if (args[0] === "pr" && args[1] === "list") {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify([
+              {
+                number: 44,
+                url: "https://github.com/BrettHamlin/tstack/pull/44",
+                state: "OPEN",
+                headRefOid: head,
+                headRefName: "feat/x",
+                baseRefName: "main",
+                headRepository: { name: "tstack" },
+                headRepositoryOwner: { login: "other-fork" },
+                body: runIdPrMarker("run-1"),
+              },
+              {
+                number: 55,
+                url: "https://github.com/BrettHamlin/tstack/pull/55",
+                state: "OPEN",
+                headRefOid: head,
+                headRefName: "feat/x",
+                baseRefName: "main",
+                headRepository: { name: "tstack" },
+                headRepositoryOwner: { login: "BrettHamlin" },
+                body: runIdPrMarker("run-1"),
+              },
+            ]),
+            stderr: "",
+          };
+        }
         if (args[0] === "pr" && args[1] === "create") {
+          expect(args).toContain("BrettHamlin:feat/x");
           expect(Buffer.from(stdin ?? []).toString("utf8")).toContain("body text");
           return { exitCode: 0, stdout: "https://github.com/BrettHamlin/tstack/pull/55\n", stderr: "" };
         }
@@ -1004,6 +1273,13 @@ describe("PR 9: full-send end-to-end pipeline, stall detection, token warnings, 
         return { exitCode: 1, stdout: "", stderr: "unexpected" };
       },
     });
+    const found = await ghPrClient.findExistingPr({
+      repo: "BrettHamlin/tstack",
+      branch: "feat/x",
+      baseBranch: "main",
+      runId: "run-1",
+    });
+    expect(found?.number).toBe(55);
     const created = await ghPrClient.createPr({
       repo: "BrettHamlin/tstack",
       branch: "feat/x",
@@ -1014,7 +1290,24 @@ describe("PR 9: full-send end-to-end pipeline, stall detection, token warnings, 
     expect(created.number).toBe(55);
     expect(ghCalls.every((args) => args.includes("--repo") && args.includes("BrettHamlin/tstack"))).toBe(true);
 
-    // KeytoolGrader rejects same-family oracles
+    // KeytoolGrader rejects empty {} receipt on exit 0 AND rejects same-family oracles
+    const emptyReceiptGrader = new KeytoolGrader({ runCommand: () => ({ exitCode: 0, stdout: "{}", stderr: "" }) });
+    await expect(
+      emptyReceiptGrader.grade({
+        runId: "r1",
+        repoRoot: tmpDir,
+        baseCommitSha: "a".repeat(40),
+        headCommitSha: "b".repeat(40),
+        requestSha256: "c".repeat(64),
+        oracles: [
+          { id: "a", family: "openai", provider: "codex", model: "gpt-6.2-sol", oracleSha256: "1", runnerCommand: ["echo"] },
+          { id: "b", family: "google", provider: "antigravity", model: "gemini-4-neon", oracleSha256: "2", runnerCommand: ["echo"] },
+        ],
+        trackedFiles: [],
+        attempt: 1,
+      }),
+    ).rejects.toThrow(/missing required boolean 'accepted'/iu);
+
     const badGrader = new KeytoolGrader({ runCommand: () => ({ exitCode: 0, stdout: "{}", stderr: "" }) });
     await expect(
       badGrader.grade({
@@ -1033,8 +1326,7 @@ describe("PR 9: full-send end-to-end pipeline, stall detection, token warnings, 
     ).rejects.toThrow(/cross-family violation/iu);
   });
 
-  test("live T3 wire compatibility: checker schemas omit forbidden JSON Schema 'pattern' and accept outputless Antigravity dynamic_tool items strictly once", async () => {
-    // 1. None of the checker schemas may include JSON Schema 'pattern' (rejected by live T3).
+  test("live T3 wire compatibility: checker schemas omit forbidden JSON Schema 'pattern' and accept outputless Antigravity dynamic_tool items strictly once matching waited.output", async () => {
     const containsPatternKey = (node: unknown): boolean => {
       if (typeof node !== "object" || node === null) return false;
       if (Array.isArray(node)) return node.some(containsPatternKey);
@@ -1046,13 +1338,13 @@ describe("PR 9: full-send end-to-end pipeline, stall detection, token warnings, 
       expect(containsPatternKey(getCheckerOutputSchema(role))).toBe(false);
     }
 
-    // 2. Antigravity ACP outputless dynamic_tool activity items: 1 invalid + 1 valid passes; 2 valid fails.
     const caseDir = join(tmpDir, "agy-outputless-submit");
     const repoDir = join(caseDir, "repo");
     const stateDir = join(caseDir, "state");
     const baseSha = initGitRepo(repoDir);
     const { lock } = loadLockFile();
     const validKeyOut = { status: "no_contract", oracle_command: null, rules: [], reason: "prose only" };
+    const differentValidKeyOut = { status: "no_contract", oracle_command: null, rules: [], reason: "different reason" };
     const invalidKeyOut = { status: "contract", oracle_command: null, rules: [], reason: "missing oracle" };
 
     const init = initializeRun({
@@ -1095,6 +1387,7 @@ describe("PR 9: full-send end-to-end pipeline, stall detection, token warnings, 
       });
       expect(res.output).toEqual(validKeyOut);
 
+      // Two identical valid outputless submissions -> rejected (observed 2)
       const briefTwo = assembleBrief({
         runDir: init.runPaths.runDir,
         expectedRequestSha256: init.requestSha256,
@@ -1122,6 +1415,35 @@ describe("PR 9: full-send end-to-end pipeline, stall detection, token warnings, 
           client,
         }),
       ).rejects.toThrow(/Expected exactly 1 accepted t3_submit_output submission.*observed 2/u);
+
+      // A differing schema-valid outputless submission alongside the final output -> rejected as ambiguous!
+      const briefAmbig = assembleBrief({
+        runDir: init.runPaths.runDir,
+        expectedRequestSha256: init.requestSha256,
+        role: "key_writer_b",
+        briefId: "agy-ambiguous",
+        baseSha,
+      });
+      fakeT3.injectFault("t3_thread_launch", {
+        kind: "activity_submissions",
+        submissions: [
+          { status: "completed", output: differentValidKeyOut, omitToolOutput: true },
+          { status: "completed", output: validKeyOut, omitToolOutput: true },
+        ],
+      });
+      await expect(
+        runChecker({
+          runId: init.runId,
+          runDir: init.runPaths.runDir,
+          repoRoot: repoDir,
+          role: "key_writer_b",
+          commitSha: baseSha,
+          brief: briefAmbig,
+          lock,
+          capabilities: DEFAULT_FAKE_CAPABILITIES,
+          client,
+        }),
+      ).rejects.toThrow(/Ambiguous t3_submit_output activity/u);
     } finally {
       await client.close();
       fakeT3.stop();

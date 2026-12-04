@@ -4,7 +4,14 @@ import { closeSync, constants, existsSync, openSync, readFileSync } from "node:f
 import { fileURLToPath } from "node:url";
 import { parseArgs, type ParseArgsConfig } from "node:util";
 import { getRunStatus, initializeRun, runDriver } from "./driver.ts";
-import { type PipelineMode, replayJournal, resolveRunPaths, resolveStateDir, writeWorkerMeta } from "./journal.ts";
+import {
+  type GradeConfigRecord,
+  type PipelineMode,
+  replayJournal,
+  resolveRunPaths,
+  resolveStateDir,
+  writeWorkerMeta,
+} from "./journal.ts";
 import { runPipeline } from "./pipeline.ts";
 import { runPreflight } from "./preflight.ts";
 import { buildRunReport, formatRunReportMarkdown } from "./report.ts";
@@ -31,6 +38,12 @@ const START_OPTIONS: OptionsConfig = {
   foreground: { type: "boolean" },
   mode: { type: "string" },
   "base-branch": { type: "string" },
+  "proof-cmd": { type: "string", multiple: true },
+  "grade-mode": { type: "string" },
+  "grade-runner": { type: "string" },
+  "grade-base-runner": { type: "string" },
+  "grade-inputs": { type: "string" },
+  "grade-input-gen": { type: "string" },
   repo: { type: "string" },
   "repo-root": { type: "string" },
   "base-sha": { type: "string" },
@@ -72,7 +85,7 @@ function parseSubcommandArgs(
   options: OptionsConfig,
   allowPositionals: boolean,
 ): {
-  readonly values: Record<string, string | boolean | undefined>;
+  readonly values: Record<string, string | boolean | ReadonlyArray<string> | undefined>;
   readonly positionals: string[];
 } {
   const parsed = parseArgs({
@@ -83,42 +96,70 @@ function parseSubcommandArgs(
     allowNegative: true,
     tokens: true,
   });
-  const values = parsed.values as Record<string, string | boolean | undefined>;
+  const values = parsed.values as Record<string, string | boolean | ReadonlyArray<string> | undefined>;
   if (values.help !== true) {
     const tokens = parsed.tokens ?? [];
+    const seenSingleOptions = new Set<string>();
     for (let i = 0; i < tokens.length; i += 1) {
       const tok = tokens[i]!;
       if (tok.kind === "option-terminator") break;
-      if (tok.kind === "option" && options[tok.name]?.type === "boolean") {
-        const next = tokens[i + 1];
-        if (next?.kind === "positional") {
-          const lowered = next.value.toLowerCase();
-          if (lowered === "true" || lowered === "false") {
-            throw new Error(
-              `Boolean option '${tok.rawName}' does not take a value ('${next.value}'); omit the value or use '--no-${tok.name}'.`,
-            );
+      if (tok.kind === "option") {
+        if (tok.name === "mode") {
+          if (seenSingleOptions.has("mode")) {
+            throw new Error("Option '--mode' may only be specified once.");
+          }
+          seenSingleOptions.add("mode");
+        }
+        if (options[tok.name]?.type === "boolean") {
+          const next = tokens[i + 1];
+          if (next?.kind === "positional") {
+            const lowered = next.value.toLowerCase();
+            if (lowered === "true" || lowered === "false") {
+              throw new Error(
+                `Boolean option '${tok.rawName}' does not take a value ('${next.value}'); omit the value or use '--no-${tok.name}'.`,
+              );
+            }
           }
         }
       }
     }
     for (const [name, spec] of Object.entries(options)) {
-      if (spec.type === "string" && typeof values[name] === "string" && values[name].trim() === "") {
-        throw new Error(`Option '--${name}' requires a non-empty value.`);
+      const val = values[name];
+      if (spec.type === "string") {
+        if (typeof val === "string" && val.trim() === "") {
+          throw new Error(`Option '--${name}' requires a non-empty value.`);
+        }
+        if (Array.isArray(val) && val.some((v) => typeof v === "string" && v.trim() === "")) {
+          throw new Error(`Option '--${name}' requires a non-empty value.`);
+        }
       }
     }
   }
   return { values, positionals: parsed.positionals };
 }
 
-function strOpt(values: Record<string, string | boolean | undefined>, name: string): string | undefined {
+function strOpt(
+  values: Record<string, string | boolean | ReadonlyArray<string> | undefined>,
+  name: string,
+): string | undefined {
   const val = values[name];
   return typeof val === "string" ? val : undefined;
+}
+
+function strArrayOpt(
+  values: Record<string, string | boolean | ReadonlyArray<string> | undefined>,
+  name: string,
+): ReadonlyArray<string> | undefined {
+  const val = values[name];
+  if (Array.isArray(val)) return val.filter((v): v is string => typeof v === "string");
+  if (typeof val === "string") return [val];
+  return undefined;
 }
 
 function usage(): string {
   return [
     "Usage:",
-    "  fullsend start [\"<request>\" | --request-file <path>] [--mode full|skeleton] [--base-branch <branch>] [--detach | --foreground] [--state-dir <dir>] [--repo <owner/repo>] [--repo-root <dir>] [--lock <path>] [--mcp-url <url>] [--project-id <id>] [--json]",
+    "  fullsend start [\"<request>\" | --request-file <path>] [--mode full|skeleton] [--base-branch <branch>] [--base-sha <sha>] [--proof-cmd <cmd>...] [--grade-mode oracle-grade|old-code-grade] [--grade-runner <cmd>] [--grade-base-runner <cmd>] [--grade-inputs <path>] [--grade-input-gen <cmd>] [--detach | --foreground] [--state-dir <dir>] [--repo <owner/repo>] [--repo-root <dir>] [--lock <path>] [--mcp-url <url>] [--project-id <id>] [--json]",
     "  fullsend status <run-id> [--state-dir <dir>] [--json]",
     "  fullsend resume <run-id> [--detach | --foreground] [--allow-issue-retry] [--state-dir <dir>] [--lock <path>] [--mcp-url <url>] [--project-id <id>] [--json]",
     "  fullsend report <run-id> [--state-dir <dir>] [--json]",
@@ -273,12 +314,33 @@ export async function runCli(argv: ReadonlyArray<string>): Promise<number> {
     const detach = values.foreground === true ? false : values.detach === false ? false : true;
 
     const mode = parsePipelineMode(strOpt(values, "mode"));
+    const rawGradeMode = strOpt(values, "grade-mode");
+    if (rawGradeMode !== undefined && rawGradeMode !== "oracle-grade" && rawGradeMode !== "old-code-grade") {
+      throw new Error(`Invalid --grade-mode '${rawGradeMode}'; expected 'oracle-grade' or 'old-code-grade'.`);
+    }
+    const gradeRunner = strOpt(values, "grade-runner");
+    const gradeBaseRunner = strOpt(values, "grade-base-runner");
+    const gradeInputs = strOpt(values, "grade-inputs");
+    const gradeInputGen = strOpt(values, "grade-input-gen");
+    const gradeConfig: GradeConfigRecord | undefined =
+      rawGradeMode || gradeRunner || gradeBaseRunner || gradeInputs || gradeInputGen
+        ? {
+            ...(rawGradeMode ? { mode: rawGradeMode } : {}),
+            ...(gradeRunner ? { runnerCommand: gradeRunner } : {}),
+            ...(gradeBaseRunner ? { baseRunnerCommand: gradeBaseRunner } : {}),
+            ...(gradeInputs ? { inputsPath: gradeInputs } : {}),
+            ...(gradeInputGen ? { inputGen: gradeInputGen } : {}),
+          }
+        : undefined;
+    const proofCommands = strArrayOpt(values, "proof-cmd");
     const init = initializeRun({
       requestBytes,
       repoRoot: strOpt(values, "repo-root"),
       repoSlug: strOpt(values, "repo"),
       baseSha: strOpt(values, "base-sha"),
       baseBranch: strOpt(values, "base-branch"),
+      ...(proofCommands && proofCommands.length > 0 ? { proofCommands } : {}),
+      ...(gradeConfig ? { gradeConfig } : {}),
       projectId,
       lockPath,
       mcpUrl,

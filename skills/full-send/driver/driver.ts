@@ -15,6 +15,7 @@ import {
   canonicalizePath,
   captureRequestVerbatim,
   generateRunId,
+  type GradeConfigRecord,
   isPidAlive,
   type JournalEntry,
   type JournalEventType,
@@ -34,7 +35,7 @@ import {
   writeWorkerMeta,
 } from "./journal.ts";
 import { defaultLockPath } from "./lock.ts";
-import { type PreflightResult, runPreflight } from "./preflight.ts";
+import { checkTokenExpiry, type PreflightResult, runPreflight } from "./preflight.ts";
 import {
   authenticateHeadless,
   decodeTokenClaims,
@@ -71,6 +72,8 @@ export interface InitializeRunOptions {
   readonly stateDir?: string;
   readonly runId?: string;
   readonly mode?: PipelineMode;
+  readonly proofCommands?: ReadonlyArray<string>;
+  readonly gradeConfig?: GradeConfigRecord;
   readonly env?: Record<string, string | undefined>;
 }
 
@@ -183,6 +186,8 @@ export function initializeRun(opts: InitializeRunOptions): InitializedRun {
       repoSlug,
       baseSha,
       ...(baseBranch ? { baseBranch } : {}),
+      ...(opts.proofCommands && opts.proofCommands.length > 0 ? { proofCommands: [...opts.proofCommands] } : {}),
+      ...(opts.gradeConfig ? { gradeConfig: opts.gradeConfig } : {}),
       ...(projectId ? { projectId } : {}),
       lockPath,
       ...(mcpUrl ? { mcpUrl } : {}),
@@ -271,10 +276,17 @@ export async function openMcpClient(
   stateDir: string,
   env: Record<string, string | undefined>,
 ): Promise<{ readonly client: McpToolCaller; readonly owned?: McpClient; readonly tokenClaims?: TokenClaims }> {
+  const nowMs = opts.nowMs ?? Date.now();
   if (opts.client) {
     const claims =
       opts.tokenClaims ??
       (opts.token?.trim() ? decodeTokenClaims(opts.token.trim()) : undefined);
+    if (claims) {
+      const check = checkTokenExpiry(claims, nowMs, opts.tokenWarnWindowMs);
+      if (!check.ok && check.error) {
+        throw new Error(check.error);
+      }
+    }
     return { client: opts.client, tokenClaims: claims };
   }
   const explicitMcpUrl = opts.mcpUrl?.trim() || env.FULLSEND_MCP_URL?.trim();
@@ -300,6 +312,13 @@ export async function openMcpClient(
     claims = auth.claims;
   } else if (!claims) {
     claims = decodeTokenClaims(token);
+  }
+  // Validate token expiry strictly BEFORE opening/initializing any MCP session.
+  if (claims) {
+    const check = checkTokenExpiry(claims, nowMs, opts.tokenWarnWindowMs);
+    if (!check.ok && check.error) {
+      throw new Error(check.error);
+    }
   }
   const owned = new McpClient({ mcpUrl, token, fetchImpl: opts.fetchImpl });
   await owned.initialize();

@@ -153,6 +153,21 @@ export class KeytoolGrader implements Grader {
     this.runCmd = opts.runCommand ?? defaultKeytoolCommandRunner;
   }
 
+  /**
+   * Returns true when the grader has the required candidate runner and input source
+   * (or an injected custom `runCommand` for testing).
+   */
+  isConfigured(): boolean {
+    if (this.opts.runCommand) return true;
+    const mode = this.opts.mode ?? "oracle-grade";
+    const hasInput = Boolean(this.opts.inputsPath?.trim() || this.opts.inputGen?.trim());
+    if (!hasInput || !this.opts.runnerCommand?.trim()) return false;
+    if (mode === "old-code-grade") {
+      return Boolean(this.opts.baseRunnerCommand?.trim());
+    }
+    return true;
+  }
+
   async grade(request: GradeRequest): Promise<GradeResult> {
     if (!FULL_SHA_RE.test(request.headCommitSha)) {
       throw new Error(`Invalid headCommitSha '${request.headCommitSha}' (expected 40-hex SHA).`);
@@ -185,6 +200,11 @@ export class KeytoolGrader implements Grader {
       if (!cmdA || !cmdB) {
         throw new Error("KeytoolGrader requires non-empty oracle runner commands.");
       }
+      if (!this.opts.runCommand && !this.opts.runnerCommand?.trim()) {
+        throw new Error(
+          "KeytoolGrader (oracle-grade) requires runnerCommand (--grade-runner) and inputs (--grade-inputs or --grade-input-gen).",
+        );
+      }
       args.push(
         "--oracle-a",
         cmdA,
@@ -214,6 +234,12 @@ export class KeytoolGrader implements Grader {
       );
     }
 
+    if (!this.opts.runCommand && !this.opts.inputGen?.trim() && !this.opts.inputsPath?.trim()) {
+      throw new Error(
+        `KeytoolGrader (${mode}) requires an input source (--grade-inputs or --grade-input-gen).`,
+      );
+    }
+
     args.push(
       "--repo",
       request.repoRoot,
@@ -240,6 +266,11 @@ export class KeytoolGrader implements Grader {
     args.push("--json");
 
     const res = await this.runCmd(args, request.repoRoot);
+    if (res.exitCode !== 0 && res.exitCode !== 1) {
+      throw new Error(
+        `keytool.py ${mode} failed with exit ${res.exitCode}: ${(res.stderr || res.stdout).trim().slice(0, 300)}`,
+      );
+    }
     let parsed: Record<string, unknown>;
     try {
       const raw = JSON.parse(res.stdout.trim()) as unknown;
@@ -253,39 +284,57 @@ export class KeytoolGrader implements Grader {
       );
     }
 
+    // Strict receipt parsing: NEVER infer acceptance or commit SHA from missing/empty JSON fields.
+    if (typeof parsed.accepted !== "boolean") {
+      throw new Error(
+        `keytool.py ${mode} JSON receipt missing required boolean 'accepted' field.`,
+      );
+    }
+    const headCommitSha =
+      typeof parsed.commit_sha === "string"
+        ? parsed.commit_sha.trim()
+        : typeof parsed.headCommitSha === "string"
+          ? parsed.headCommitSha.trim()
+          : "";
+    if (!FULL_SHA_RE.test(headCommitSha)) {
+      throw new Error(
+        `keytool.py ${mode} JSON receipt missing valid 40-hex 'commit_sha' field (got '${headCommitSha}').`,
+      );
+    }
+
+    // Actual keytool.py field is 'failing_rules'; also accept 'failed_rule_ids' / 'failedRuleIds'.
     const failedRuleIds = [
       ...new Set([
+        ...parseStringArray(parsed.failing_rules),
         ...parseStringArray(parsed.failed_rule_ids),
         ...parseStringArray(parsed.failedRuleIds),
         ...parseStringArray(parsed.failed_rules),
       ]),
     ];
     const canaryLeaked = parsed.canary_leaked === true || parsed.canaryLeaked === true;
-    const rawAccepted =
-      typeof parsed.accepted === "boolean"
-        ? parsed.accepted
-        : typeof parsed.passed === "boolean"
-          ? parsed.passed
-          : res.exitCode === 0;
-    const accepted = rawAccepted && !canaryLeaked && failedRuleIds.length === 0;
-    const headCommitSha =
-      typeof parsed.commit_sha === "string"
-        ? parsed.commit_sha
-        : typeof parsed.headCommitSha === "string"
-          ? parsed.headCommitSha
-          : request.headCommitSha;
-    const keySha256 =
-      typeof parsed.key_sha256 === "string"
-        ? parsed.key_sha256
-        : typeof parsed.keySha256 === "string"
-          ? parsed.keySha256
-          : request.keySha256 ?? sha256Text(request.oracles.map((o) => o.oracleSha256).join(":"));
+    const accepted = parsed.accepted && res.exitCode === 0 && !canaryLeaked && failedRuleIds.length === 0;
+
+    // Actual keytool.py digest field is 'inputs_sha256'; also accept 'cases_sha256' / 'casesSha256'.
     const casesSha256 =
-      typeof parsed.cases_sha256 === "string"
-        ? parsed.cases_sha256
-        : typeof parsed.casesSha256 === "string"
-          ? parsed.casesSha256
-          : sha256Text(`${request.runId}:${request.headCommitSha}:${request.attempt}`);
+      typeof parsed.inputs_sha256 === "string" && parsed.inputs_sha256.trim().length > 0
+        ? parsed.inputs_sha256.trim()
+        : typeof parsed.cases_sha256 === "string" && parsed.cases_sha256.trim().length > 0
+          ? parsed.cases_sha256.trim()
+          : typeof parsed.casesSha256 === "string" && parsed.casesSha256.trim().length > 0
+            ? parsed.casesSha256.trim()
+            : "";
+    if (!casesSha256) {
+      throw new Error(
+        `keytool.py ${mode} JSON receipt missing required 'inputs_sha256' / 'cases_sha256' digest.`,
+      );
+    }
+
+    const keySha256 =
+      typeof parsed.key_sha256 === "string" && parsed.key_sha256.trim().length > 0
+        ? parsed.key_sha256.trim()
+        : typeof parsed.keySha256 === "string" && parsed.keySha256.trim().length > 0
+          ? parsed.keySha256.trim()
+          : request.keySha256 ?? sha256Text(request.oracles.map((o) => o.oracleSha256).join(":"));
 
     const result: GradeResult = {
       accepted,
@@ -299,7 +348,7 @@ export class KeytoolGrader implements Grader {
       canaryLeaked,
       backend: "local",
       ...(receiptPath ? { receiptPath } : {}),
-      gradedAt: new Date().toISOString(),
+      gradedAt: typeof parsed.graded_at === "string" ? parsed.graded_at : new Date().toISOString(),
     };
 
     assertCommitLockedGradeResult(request, result);

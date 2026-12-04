@@ -515,21 +515,42 @@ function decodeToolResultAcceptance(toolResult: unknown, targetRunId: string, de
   return false;
 }
 
-function isConfirmedAcceptedSubmission(
+function jsonValuesEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (typeof a !== typeof b || a === null || b === null) return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    return a.every((item, i) => jsonValuesEqual(item, b[i]));
+  }
+  if (typeof a === "object" && typeof b === "object") {
+    const objA = a as Record<string, unknown>;
+    const objB = b as Record<string, unknown>;
+    const keysA = Object.keys(objA);
+    const keysB = Object.keys(objB);
+    if (keysA.length !== keysB.length) return false;
+    return keysA.every((k) => Object.prototype.hasOwnProperty.call(objB, k) && jsonValuesEqual(objA[k], objB[k]));
+  }
+  return false;
+}
+
+type SubmissionCheckVerdict = "accepted" | "rejected" | "ambiguous";
+
+function evaluateSubmissionActivityItem(
   item: ActivityItem,
   fullText: string,
   targetRunId: string,
   role: CheckerRole,
-): boolean {
-  if (item.status !== "completed" || item.isError === true) return false;
+  expectedOutput: unknown,
+): SubmissionCheckVerdict {
+  if (item.status !== "completed" || item.isError === true) return "rejected";
   if (item.type === "output_submitted") {
     if (fullText.trim().startsWith("{")) {
       const parsed = JSON.parse(fullText) as unknown;
       if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
-        return !hasObjectErrorFlag(parsed as Record<string, unknown>, targetRunId);
+        return !hasObjectErrorFlag(parsed as Record<string, unknown>, targetRunId) ? "accepted" : "rejected";
       }
     }
-    return true;
+    return "accepted";
   }
 
   let parsedRaw: unknown;
@@ -541,10 +562,10 @@ function isConfirmedAcceptedSubmission(
     );
   }
   if (typeof parsedRaw !== "object" || parsedRaw === null || Array.isArray(parsedRaw)) {
-    return false;
+    return "rejected";
   }
   const parsed = parsedRaw as Record<string, unknown>;
-  if (hasObjectErrorFlag(parsed, targetRunId)) return false;
+  if (hasObjectErrorFlag(parsed, targetRunId)) return "rejected";
 
   const toolResult =
     parsed.output !== undefined
@@ -554,36 +575,39 @@ function isConfirmedAcceptedSubmission(
         : parsed.response;
 
   if (toolResult !== undefined) {
-    return decodeToolResultAcceptance(toolResult, targetRunId);
+    return decodeToolResultAcceptance(toolResult, targetRunId) ? "accepted" : "rejected";
   }
 
   if (Array.isArray(parsed.content)) {
     const contentVerdict = decodeContentBlockArray(parsed.content, targetRunId);
-    if (contentVerdict === "rejected") return false;
-    if (contentVerdict === "accepted") return true;
+    if (contentVerdict === "rejected") return "rejected";
+    if (contentVerdict === "accepted") return "accepted";
   }
 
   if (hasExplicitAcceptanceReceipt(parsed, targetRunId)) {
-    return true;
+    return "accepted";
   }
 
   // Some T3 providers (e.g. Antigravity ACP) omit tool `output` on completed `dynamic_tool`
-  // activity items and include only `{ toolName, input: { json } }`. Accept only when `input.json`
-  // parses and strictly passes the role's output schema validator (invalid attempts count as 0;
-  // two valid attempts count as 2 and are rejected).
+  // activity items and include only `{ toolName, input: { json } }`. Accept ONLY when `input.json`
+  // parses, strictly passes the role's output schema validator, AND structurally equals T3's
+  // persisted `waited.output`. A schema-valid submission whose payload differs from `waited.output`
+  // is treated as ambiguous (rejecting the run).
   if (typeof parsed.input === "object" && parsed.input !== null && !Array.isArray(parsed.input)) {
     const rawJson = (parsed.input as Record<string, unknown>).json;
     if (typeof rawJson === "string" && rawJson.trim().length > 0) {
+      let decoded: unknown;
       try {
-        validateCheckerOutput(role, JSON.parse(rawJson));
-        return true;
+        decoded = JSON.parse(rawJson);
+        validateCheckerOutput(role, decoded);
       } catch {
-        return false;
+        return "rejected";
       }
+      return jsonValuesEqual(decoded, expectedOutput) ? "accepted" : "ambiguous";
     }
   }
 
-  return false;
+  return "rejected";
 }
 
 async function verifySingleAcceptedSubmission(
@@ -591,11 +615,13 @@ async function verifySingleAcceptedSubmission(
   role: CheckerRole,
   threadId: string,
   runId: string | undefined,
+  expectedOutput: unknown,
 ): Promise<void> {
   let afterPosition = -1;
   const seenPositions = new Set<number>();
   let targetRunId = runId;
   let acceptedCount = 0;
+  let ambiguousCount = 0;
 
   while (true) {
     const res = await client.callTool("t3_thread_read", {
@@ -629,8 +655,11 @@ async function verifySingleAcceptedSubmission(
       if (fullText === undefined) {
         fullText = await readFullActivityItemText(client, threadId, item);
       }
-      if (isConfirmedAcceptedSubmission(item, fullText, targetRunId, role)) {
+      const verdict = evaluateSubmissionActivityItem(item, fullText, targetRunId, role, expectedOutput);
+      if (verdict === "accepted") {
         acceptedCount += 1;
+      } else if (verdict === "ambiguous") {
+        ambiguousCount += 1;
       }
     }
 
@@ -649,6 +678,11 @@ async function verifySingleAcceptedSubmission(
     afterPosition = nextPosition;
   }
 
+  if (ambiguousCount > 0) {
+    throw new Error(
+      `Ambiguous t3_submit_output activity for checker '${role}' (threadId=${threadId}, runId=${targetRunId ?? "unknown"}): observed ${ambiguousCount} schema-valid outputless submission(s) differing from T3 persisted output.`,
+    );
+  }
   if (acceptedCount !== 1) {
     throw new Error(
       `Expected exactly 1 accepted t3_submit_output submission for checker '${role}' (threadId=${threadId}, runId=${targetRunId ?? "unknown"}), observed ${acceptedCount}.`,
@@ -968,7 +1002,7 @@ export async function runChecker<R extends CheckerRole>(
 
     const effectiveRunId =
       typeof waited.runId === "string" && waited.runId.trim() ? waited.runId.trim() : threadRunId;
-    await verifySingleAcceptedSubmission(client, role, threadId, effectiveRunId);
+    await verifySingleAcceptedSubmission(client, role, threadId, effectiveRunId, waited.output);
 
     const validated = validateCheckerOutput(role, waited.output);
     assertOutputMatchesBoundShas(role, validated, effectiveBaseSha, commitSha);

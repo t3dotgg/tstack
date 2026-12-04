@@ -1,9 +1,9 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { assembleBrief } from "./brief.ts";
-import { runChecker } from "./checker.ts";
+import { createIsolatedCheckout, runChecker } from "./checker.ts";
 import {
   createAndVerifyIssue,
   type DriverOptions,
@@ -29,6 +29,7 @@ import {
   appendNextJournalEntry,
   type JournalEventType,
   type JournalStage,
+  type PendingFixRecord,
   repairJournalTail,
   replayJournal,
   type ReplayedRunState,
@@ -41,6 +42,7 @@ import {
 import { defaultLockPath, type LockFile } from "./lock.ts";
 import {
   buildPullRequestBody,
+  defaultGatePath,
   formatPullRequestTitle,
   GateMergeRunner,
   GhPrClient,
@@ -110,6 +112,10 @@ export interface PipelineFixContext {
   readonly headSha: string;
   readonly branch: string;
   readonly builderThreadId?: string;
+  readonly clientRequestId?: string;
+  readonly existingThreadId?: string;
+  readonly existingThreadRunId?: string;
+  readonly onDispatched?: (info: { readonly threadId: string; readonly threadRunId?: string }) => void;
   readonly feedback: string;
   readonly failedRuleIds?: ReadonlyArray<string>;
   readonly findings?: ReadonlyArray<ReviewerFinding>;
@@ -140,6 +146,7 @@ export interface ProofOutput {
   readonly commands: ReadonlyArray<string>;
   readonly summary: string;
   readonly failureReason?: string;
+  readonly needsConfig?: boolean;
 }
 
 export type ProofRunner = (ctx: ProofContext) => Promise<ProofOutput> | ProofOutput;
@@ -158,6 +165,7 @@ export interface SweepOutput {
   readonly contractPath?: string;
   readonly groups?: ReadonlyArray<string>;
   readonly unexplainedGroups?: ReadonlyArray<string>;
+  readonly needsAdapter?: boolean;
 }
 
 export type SweepRunner = (ctx: SweepContext) => Promise<SweepOutput> | SweepOutput;
@@ -169,6 +177,7 @@ export interface IntegrityScanFlag {
 
 export interface IntegrityScanContext {
   readonly runId: string;
+  readonly runDir: string;
   readonly repoRoot: string;
   readonly baseSha: string;
   readonly headSha: string;
@@ -181,9 +190,26 @@ export interface IntegrityScanResult {
 
 export type IntegrityScanner = (ctx: IntegrityScanContext) => Promise<IntegrityScanResult> | IntegrityScanResult;
 
+export interface GateRecordContext {
+  readonly runId: string;
+  readonly repoRoot: string;
+  readonly repoSlug: string;
+  readonly baseBranch: string;
+  readonly baseSha: string;
+  readonly headSha: string;
+  readonly prNumber?: number;
+  readonly lock: LockFile;
+  readonly state: ReplayedRunState;
+}
+
+export interface GateRecorder {
+  recordAll(ctx: GateRecordContext): Promise<ReadonlyArray<string>> | ReadonlyArray<string>;
+}
+
 export type PushBranchRunner = (ctx: {
   readonly repoRoot: string;
   readonly branch: string;
+  readonly baseBranch: string;
   readonly headSha: string;
 }) => Promise<void> | void;
 
@@ -196,11 +222,13 @@ export interface PipelineOptions extends Omit<DriverOptions, "onCheckpoint"> {
   readonly grader?: Grader;
   readonly sweepRunner?: SweepRunner;
   readonly integrityScanner?: IntegrityScanner;
+  readonly gateRecorder?: GateRecorder;
   readonly requestBuilderReply?: BuilderReplyProvider;
   readonly prClient?: PrClient;
   readonly mergeRunner?: MergeRunner;
   readonly pushBranch?: PushBranchRunner;
   readonly mergeMethod?: MergeMethod;
+  readonly gatePath?: string;
   readonly scanPath?: string;
   readonly maxProofFixRounds?: number;
   readonly maxGradeFixRounds?: number;
@@ -235,6 +263,8 @@ const FIX_OUTPUT_SCHEMA: Record<string, unknown> = {
   },
 };
 
+const RESERVED_BRANCHES = new Set(["main", "master", "HEAD"]);
+
 function runGitSync(args: ReadonlyArray<string>, cwd: string): { exitCode: number; stdout: string; stderr: string } {
   const proc = Bun.spawnSync(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
   return {
@@ -242,6 +272,37 @@ function runGitSync(args: ReadonlyArray<string>, cwd: string): { exitCode: numbe
     stdout: proc.stdout.toString("utf8").trim(),
     stderr: proc.stderr.toString("utf8").trim(),
   };
+}
+
+export function assertValidFeatureBranch(branch: string, baseBranch: string): string {
+  const trimmed = branch.trim();
+  if (!trimmed) {
+    throw new Error("Builder must report a non-empty feature branch name.");
+  }
+  if (trimmed === baseBranch.trim() || RESERVED_BRANCHES.has(trimmed)) {
+    throw new Error(
+      `Refusing to use protected/base branch '${trimmed}' (baseBranch='${baseBranch}'); use a dedicated feature branch.`,
+    );
+  }
+  if (/[\s~^:?*[\]\\]/u.test(trimmed) || trimmed.startsWith("-") || trimmed.includes("..")) {
+    throw new Error(`Invalid feature branch name '${trimmed}'.`);
+  }
+  return trimmed;
+}
+
+function assertCleanCheckoutAtSha(repoRoot: string, expectedSha: string, contextLabel: string): void {
+  const head = runGitSync(["rev-parse", "HEAD"], repoRoot);
+  if (head.exitCode !== 0 || head.stdout !== expectedSha) {
+    throw new Error(
+      `${contextLabel} refused: checkout HEAD (${head.stdout || "unknown"}) does not match expected commit '${expectedSha}'.`,
+    );
+  }
+  const status = runGitSync(["status", "--porcelain"], repoRoot);
+  if (status.exitCode !== 0 || status.stdout !== "") {
+    throw new Error(
+      `${contextLabel} refused: working tree in '${repoRoot}' is dirty (commit or clean before verification).`,
+    );
+  }
 }
 
 function listChangedFiles(repoRoot: string, baseSha: string, headSha: string): ReadonlyArray<string> {
@@ -253,17 +314,28 @@ function listChangedFiles(repoRoot: string, baseSha: string, headSha: string): R
     .filter((l) => l.length > 0);
 }
 
-function resolveCurrentBranch(repoRoot: string): string {
-  const res = runGitSync(["rev-parse", "--abbrev-ref", "HEAD"], repoRoot);
-  if (res.exitCode === 0 && res.stdout && res.stdout !== "HEAD") return res.stdout;
-  return "main";
-}
-
-function defaultPushBranch(ctx: { readonly repoRoot: string; readonly branch: string; readonly headSha: string }): void {
-  // Fork hygiene: push strictly to 'origin', never 'upstream'.
-  const res = runGitSync(["push", "-u", "origin", ctx.branch], ctx.repoRoot);
+export function defaultPushBranch(ctx: {
+  readonly repoRoot: string;
+  readonly branch: string;
+  readonly baseBranch: string;
+  readonly headSha: string;
+}): void {
+  const branch = assertValidFeatureBranch(ctx.branch, ctx.baseBranch);
+  if (!FULL_SHA_RE.test(ctx.headSha)) {
+    throw new Error(`Refusing to push invalid headSha '${ctx.headSha}'.`);
+  }
+  const tip = runGitSync(["rev-parse", "--verify", `refs/heads/${branch}`], ctx.repoRoot);
+  if (tip.exitCode !== 0 || tip.stdout !== ctx.headSha) {
+    throw new Error(
+      `Refusing to push branch '${branch}': local ref tip (${tip.stdout || "missing"}) does not match journaled headSha '${ctx.headSha}'.`,
+    );
+  }
+  // Fork hygiene: push the exact journaled SHA to origin's explicit feature branch ref (NEVER upstream or base branch).
+  const res = runGitSync(["push", "-u", "origin", `${ctx.headSha}:refs/heads/${branch}`], ctx.repoRoot);
   if (res.exitCode !== 0) {
-    throw new Error(`git push -u origin ${ctx.branch} failed (exit ${res.exitCode}): ${res.stderr || res.stdout}`);
+    throw new Error(
+      `git push -u origin ${ctx.headSha}:refs/heads/${branch} failed (exit ${res.exitCode}): ${res.stderr || res.stdout}`,
+    );
   }
 }
 
@@ -282,9 +354,9 @@ async function runDefaultT3Build(ctx: BuildContext): Promise<BuildOutput> {
       "## Driven Build Instructions",
       "",
       `- Base commit: \`${ctx.baseSha}\` (base branch: \`${ctx.baseBranch}\`)`,
-      "- Implement the requested change cleanly on a feature branch and commit your changes.",
+      "- Create a dedicated feature branch (never commit directly to the base/default branch) and commit your changes.",
       "- Do NOT skip required stages, close review blockers, or record gate receipts directly.",
-      "- Submit your final commit SHA, branch name, and labelled claims via `t3_submit_output`.",
+      "- Submit your final 40-character `head_sha`, feature `branch` name, and labelled `claims` via `t3_submit_output`.",
     ].join("\n");
 
     const launched = await launchGuardedThread(ctx.client, ctx.capabilities, {
@@ -312,10 +384,10 @@ async function runDefaultT3Build(ctx: BuildContext): Promise<BuildOutput> {
   });
   const out = (waited.output ?? {}) as Record<string, unknown>;
   const headSha = typeof out.head_sha === "string" ? out.head_sha.trim() : "";
-  const branch = typeof out.branch === "string" && out.branch.trim() ? out.branch.trim() : resolveCurrentBranch(ctx.repoRoot);
   if (!FULL_SHA_RE.test(headSha)) {
     throw new Error(`Builder output returned invalid head_sha '${String(out.head_sha)}'.`);
   }
+  const branch = assertValidFeatureBranch(typeof out.branch === "string" ? out.branch : "", ctx.baseBranch);
   const claims = Array.isArray(out.claims)
     ? out.claims.filter((c): c is string => typeof c === "string" && c.trim().length > 0)
     : [];
@@ -330,30 +402,36 @@ async function runDefaultT3Build(ctx: BuildContext): Promise<BuildOutput> {
 }
 
 async function runDefaultT3Fix(ctx: PipelineFixContext): Promise<PipelineFixOutput> {
-  if (!ctx.builderThreadId) {
+  const threadId = ctx.existingThreadId ?? ctx.builderThreadId;
+  if (!threadId) {
     throw new Error(`Cannot run default T3 fix for stage '${ctx.stage}' without builderThreadId.`);
   }
-  const clientRequestId = `fullsend:${ctx.runId}:fix:${ctx.stage}:${ctx.attempt}:${ctx.headSha}`;
-  const lines = [
-    `## Fix Required (${ctx.stage}, attempt ${ctx.attempt})`,
-    "",
-    `- Current head: \`${ctx.headSha}\` on branch \`${ctx.branch}\``,
-    "",
-    ctx.feedback,
-    "",
-    "Commit your fix on the branch and submit the new 40-character `head_sha` and updated `claims` via `t3_submit_output`.",
-  ];
-  const sent = await ctx.client.callTool("t3_thread_send", {
-    threadId: ctx.builderThreadId,
-    mode: "queue",
-    clientRequestId,
-    outputSchema: FIX_OUTPUT_SCHEMA,
-    message: lines.join("\n"),
-  });
-  const sentRunId = typeof sent.runId === "string" && sent.runId.trim() ? sent.runId.trim() : undefined;
+  let runIdToWait = ctx.existingThreadRunId;
+  if (!runIdToWait) {
+    const clientRequestId =
+      ctx.clientRequestId ?? `fullsend:${ctx.runId}:fix:${ctx.stage}:${ctx.attempt}:${ctx.headSha}`;
+    const lines = [
+      `## Fix Required (${ctx.stage}, attempt ${ctx.attempt})`,
+      "",
+      `- Current head: \`${ctx.headSha}\` on branch \`${ctx.branch}\``,
+      "",
+      ctx.feedback,
+      "",
+      "Commit your fix on the branch and submit the new 40-character `head_sha` and updated `claims` via `t3_submit_output`.",
+    ];
+    const sent = await ctx.client.callTool("t3_thread_send", {
+      threadId,
+      mode: "queue",
+      clientRequestId,
+      outputSchema: FIX_OUTPUT_SCHEMA,
+      message: lines.join("\n"),
+    });
+    runIdToWait = typeof sent.runId === "string" && sent.runId.trim() ? sent.runId.trim() : undefined;
+    ctx.onDispatched?.({ threadId, threadRunId: runIdToWait });
+  }
   const waited = await waitWithStallDetection(ctx.client, {
-    threadId: ctx.builderThreadId,
-    runId: sentRunId,
+    threadId,
+    runId: runIdToWait,
     untilOutput: true,
     timeoutMs: ctx.lock.roles.builder.timeoutMs,
     stage: `fix:${ctx.stage}`,
@@ -370,19 +448,25 @@ async function runDefaultT3Fix(ctx: PipelineFixContext): Promise<PipelineFixOutp
 }
 
 function defaultProofRunner(ctx: ProofContext): ProofOutput {
-  const cmds =
-    ctx.commands.length > 0
-      ? ctx.commands
-      : existsSync(join(ctx.repoRoot, "scripts", "check.py"))
-        ? ["python3 scripts/check.py"]
-        : [];
+  let cmds = [...ctx.commands];
+  if (cmds.length === 0) {
+    // Resolve default proof command strictly from the pinned base commit, never the mutable working tree.
+    const baseCheckScript = runGitSync(["cat-file", "-e", `${ctx.baseSha}:scripts/check.py`], ctx.repoRoot);
+    if (baseCheckScript.exitCode === 0) {
+      cmds = ["python3 scripts/check.py"];
+    }
+  }
   if (cmds.length === 0) {
     return {
-      passed: true,
+      passed: false,
+      needsConfig: true,
       commands: [],
       summary: "No fixed base-commit proof commands configured.",
+      failureReason: "No fixed base-commit proof commands configured; pass --proof-cmd <cmd>.",
     };
   }
+
+  assertCleanCheckoutAtSha(ctx.repoRoot, ctx.headSha, "Proof pre-check");
   for (const cmd of cmds) {
     const proc = Bun.spawnSync(["sh", "-c", cmd], { cwd: ctx.repoRoot, stdout: "pipe", stderr: "pipe" });
     if (proc.exitCode !== 0) {
@@ -395,6 +479,8 @@ function defaultProofRunner(ctx: ProofContext): ProofOutput {
       };
     }
   }
+  assertCleanCheckoutAtSha(ctx.repoRoot, ctx.headSha, "Proof post-check");
+
   return {
     passed: true,
     commands: cmds,
@@ -425,6 +511,7 @@ function defaultSweepRunner(ctx: SweepContext): SweepOutput {
     if (changed.includes(contractPath)) {
       return {
         status: "failed",
+        needsAdapter: true,
         reason: `Contract '${contractPath}' changed; regression sweep adapter required.`,
         contractPath,
         unexplainedGroups: [`contract-changed:${contractPath}`],
@@ -438,6 +525,7 @@ function defaultSweepRunner(ctx: SweepContext): SweepOutput {
     } catch {
       return {
         status: "failed",
+        needsAdapter: true,
         reason: `Contract '${contractPath}' is invalid JSON; regression sweep required.`,
         contractPath,
         unexplainedGroups: [`invalid-contract:${contractPath}`],
@@ -451,6 +539,7 @@ function defaultSweepRunner(ctx: SweepContext): SweepOutput {
     if (!validPaths) {
       return {
         status: "failed",
+        needsAdapter: true,
         reason: `Contract '${contractPath}' has no valid sweep_paths; regression sweep required for every PR.`,
         contractPath,
         unexplainedGroups: [`sweep-required:${contractPath}`],
@@ -460,6 +549,7 @@ function defaultSweepRunner(ctx: SweepContext): SweepOutput {
     if (touched.length > 0) {
       return {
         status: "failed",
+        needsAdapter: true,
         reason: `Contract '${contractPath}' sweep_paths matched changed files (${touched.join(", ")}); regression sweep required.`,
         contractPath,
         unexplainedGroups: touched,
@@ -492,7 +582,7 @@ function resolveScanScriptPath(
   return null;
 }
 
-function makeDefaultIntegrityScanner(
+export function makeDefaultIntegrityScanner(
   explicitScanPath?: string,
   env: Record<string, string | undefined> = process.env,
 ): IntegrityScanner {
@@ -503,33 +593,186 @@ function makeDefaultIntegrityScanner(
         "Could not locate test-integrity/scan.py; set TSTACK_TEST_INTEGRITY_SCAN or pass scanPath.",
       );
     }
-    const proc = Bun.spawnSync(
-      ["python3", scanPath, "--repo", ctx.repoRoot, "--base", ctx.baseSha, "--json"],
-      { cwd: ctx.repoRoot, stdout: "pipe", stderr: "pipe" },
-    );
+    // Scan an isolated detached checkout pinned to ctx.headSha so untracked/dirty files cannot pollute the scan.
+    const workRoot = join(ctx.runDir, "integrity-scans");
+    const checkout = createIsolatedCheckout(ctx.repoRoot, ctx.headSha, workRoot);
+    try {
+      const proc = Bun.spawnSync(
+        ["python3", scanPath, "--repo", checkout.checkoutDir, "--base", ctx.baseSha, "--json"],
+        { cwd: checkout.checkoutDir, stdout: "pipe", stderr: "pipe" },
+      );
+      // scan.py exits 0 when clean (0 flags), 1 when flags are found (with valid JSON on stdout), and 2 on error.
+      if (proc.exitCode !== 0 && proc.exitCode !== 1) {
+        throw new Error(
+          `test-integrity scan.py failed (exit ${proc.exitCode}): ${proc.stderr.toString("utf8").trim()}`,
+        );
+      }
+      const parsed = JSON.parse(proc.stdout.toString("utf8")) as { flags?: unknown } | unknown[];
+      const rawFlags = Array.isArray(parsed)
+        ? parsed
+        : Array.isArray((parsed as { flags?: unknown }).flags)
+          ? ((parsed as { flags: unknown[] }).flags)
+          : [];
+      const flags: IntegrityScanFlag[] = [];
+      for (const item of rawFlags) {
+        if (typeof item !== "object" || item === null) continue;
+        const o = item as Record<string, unknown>;
+        const id = typeof o.id === "string" ? o.id : typeof o.flag_id === "string" ? o.flag_id : "";
+        if (!id) continue;
+        const file = typeof o.file === "string" ? o.file : "";
+        const reasons = Array.isArray(o.reasons) ? o.reasons.filter((r): r is string => typeof r === "string") : [];
+        const kind =
+          reasons.length > 0
+            ? reasons.join("; ")
+            : typeof o.kind === "string"
+              ? o.kind
+              : typeof o.reason === "string"
+                ? o.reason
+                : "flagged";
+        flags.push({ id, summary: file ? `${file}: ${kind}` : kind });
+      }
+      if (proc.exitCode === 1 && flags.length === 0) {
+        throw new Error("test-integrity scan.py exited 1 but reported zero parseable flags.");
+      }
+      return { flags };
+    } finally {
+      rmSync(checkout.checkoutDir, { recursive: true, force: true });
+    }
+  };
+}
+
+/**
+ * Default `GateRecorder` invoking `skills/full-send/scripts/gate record ...` for all 5 receipts
+ * (proof, answer-key, sweep, integrity, review) on the exact verified `headSha` so `gate merge` succeeds.
+ */
+export class ShellGateRecorder implements GateRecorder {
+  private readonly gatePath: string;
+  private readonly pythonBin: string;
+  private readonly env: Record<string, string | undefined>;
+
+  constructor(opts?: {
+    readonly gatePath?: string;
+    readonly pythonBin?: string;
+    readonly env?: Record<string, string | undefined>;
+  }) {
+    this.gatePath = opts?.gatePath?.trim() || defaultGatePath();
+    this.pythonBin = opts?.pythonBin?.trim() || "python3";
+    this.env = opts?.env ?? process.env;
+  }
+
+  private runGate(args: ReadonlyArray<string>, cwd: string, stdin?: string): void {
+    const proc = Bun.spawnSync([this.pythonBin, this.gatePath, ...args], {
+      cwd,
+      env: this.env,
+      stdin: stdin !== undefined ? Buffer.from(stdin, "utf8") : "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
     if (proc.exitCode !== 0) {
       throw new Error(
-        `test-integrity scan.py failed (exit ${proc.exitCode}): ${proc.stderr.toString("utf8").trim()}`,
+        `gate ${args.join(" ")} failed (exit ${proc.exitCode}): ${(proc.stderr.toString("utf8") || proc.stdout.toString("utf8")).trim()}`,
       );
     }
-    const parsed = JSON.parse(proc.stdout.toString("utf8")) as { flags?: unknown } | unknown[];
-    const rawFlags = Array.isArray(parsed)
-      ? parsed
-      : Array.isArray((parsed as { flags?: unknown }).flags)
-        ? ((parsed as { flags: unknown[] }).flags)
-        : [];
-    const flags: IntegrityScanFlag[] = [];
-    for (const item of rawFlags) {
-      if (typeof item !== "object" || item === null) continue;
-      const o = item as Record<string, unknown>;
-      const id = typeof o.id === "string" ? o.id : typeof o.flag_id === "string" ? o.flag_id : "";
-      if (!id) continue;
-      const file = typeof o.file === "string" ? o.file : "";
-      const kind = typeof o.kind === "string" ? o.kind : typeof o.reason === "string" ? o.reason : "flagged";
-      flags.push({ id, summary: file ? `${file}: ${kind}` : kind });
+  }
+
+  recordAll(ctx: GateRecordContext): ReadonlyArray<string> {
+    assertCleanCheckoutAtSha(ctx.repoRoot, ctx.headSha, "Gate receipt recording");
+    const recorded: string[] = [];
+    const prArgs = ctx.prNumber !== undefined ? ["--pr", String(ctx.prNumber)] : [];
+
+    // 1. proof
+    const latestProof = ctx.state.proofs.filter((p) => p.headSha === ctx.headSha && p.passed).at(-1);
+    if (!latestProof || latestProof.commands.length === 0) {
+      throw new Error(`Cannot record gate proof receipt: no passing proof commands recorded on ${ctx.headSha}.`);
     }
-    return { flags };
-  };
+    for (const cmd of latestProof.commands) {
+      this.runGate(["record", "proof", "--", "sh", "-c", cmd], ctx.repoRoot);
+    }
+    recorded.push("proof");
+
+    // 2. answer-key
+    if (ctx.state.keyStage?.decision === "skipped_no_contract") {
+      this.runGate(
+        [
+          "record",
+          "answer-key",
+          "--skip-reason",
+          "Two independent cross-family key writers returned no_contract.",
+        ],
+        ctx.repoRoot,
+      );
+      recorded.push("answer-key");
+    } else {
+      throw new Error(
+        "Automatic gate record answer-key for contract_required runs requires a key JSON file; supply a custom gateRecorder or record answer-key receipt via keytool.",
+      );
+    }
+
+    // 3. sweep
+    const latestSweep = ctx.state.sweeps.filter((s) => s.headSha === ctx.headSha).at(-1);
+    if (!latestSweep || latestSweep.status !== "skipped") {
+      throw new Error(
+        `Cannot record automatic gate sweep receipt on ${ctx.headSha}: status is '${latestSweep?.status ?? "missing"}' (supply a custom gateRecorder for full sweep directories).`,
+      );
+    }
+    this.runGate(
+      ["record", "sweep", "--skip-reason", latestSweep.reason, "--base", ctx.baseBranch, ...prArgs],
+      ctx.repoRoot,
+    );
+    recorded.push("sweep");
+
+    // 4. integrity
+    const latestIntegrity = ctx.state.integrityRuns.filter((i) => i.headSha === ctx.headSha).at(-1);
+    if (!latestIntegrity || (latestIntegrity.status !== "clean" && latestIntegrity.status !== "passed")) {
+      throw new Error(`Cannot record gate integrity receipt: no clean/passed integrity run on ${ctx.headSha}.`);
+    }
+    const integrityArgs = [
+      "record",
+      "integrity",
+      "--base",
+      ctx.baseBranch,
+      "--author-model",
+      ctx.lock.roles.builder.model,
+      ...prArgs,
+    ];
+    if (latestIntegrity.flags.length > 0) {
+      const rulingsText = latestIntegrity.rulings.map((r) => `${r.flagId} ${r.ruling} ${r.reason}`).join("\n") + "\n";
+      integrityArgs.push("--judge-model", latestIntegrity.judgeModel ?? ctx.lock.roles.integrity_judge.model, "--rulings", "-");
+      this.runGate(integrityArgs, ctx.repoRoot, rulingsText);
+    } else {
+      this.runGate(integrityArgs, ctx.repoRoot);
+    }
+    recorded.push("integrity");
+
+    // 5. review
+    const approved = ctx.state.reviewLoop?.approved;
+    if (!approved || approved.headSha !== ctx.headSha) {
+      throw new Error(`Cannot record gate review receipt: no APPROVED review on head '${ctx.headSha}'.`);
+    }
+    this.runGate(
+      [
+        "record",
+        "review",
+        "--model",
+        ctx.lock.roles.reviewer.model,
+        "--author-model",
+        ctx.lock.roles.builder.model,
+        "--verdict",
+        "APPROVE",
+        "--rounds",
+        String(approved.round),
+        "--reviewed-base",
+        ctx.baseSha,
+        "--reviewed-head",
+        ctx.headSha,
+        ...prArgs,
+      ],
+      ctx.repoRoot,
+    );
+    recorded.push("review");
+
+    return recorded;
+  }
 }
 
 function buildOracleSpecsFromKeyStage(
@@ -549,7 +792,7 @@ function buildOracleSpecsFromKeyStage(
   });
 }
 
-function checkResumeTokenExpiry(
+function syncResumeTokenMetadata(
   claims: TokenClaims | undefined,
   state: ReplayedRunState,
   nowMs: number,
@@ -562,11 +805,15 @@ function checkResumeTokenExpiry(
   if (!check.ok && check.error) {
     throw new Error(`Token expired on resume: ${check.error}`);
   }
-  if (check.warning && !state.warnings.includes(check.warning)) {
-    append("token_warning_recorded", stage, `${state.runId}:token-warning:${stage}`, {
+  const sidChanged = state.tokenSid !== claims.sid;
+  const expChanged = state.tokenExpiresAt !== check.expiresAt;
+  const newWarning = check.warning && !state.warnings.includes(check.warning) ? check.warning : undefined;
+  if (sidChanged || expChanged || newWarning) {
+    append("token_metadata_updated", stage, `${state.runId}:token-meta:${stage}`, {
       tokenSid: claims.sid,
       tokenExpiresAt: check.expiresAt,
-      warning: check.warning,
+      ...(sidChanged && !check.warning ? { clearPreviousTokenWarnings: true } : {}),
+      ...(newWarning ? { warning: newWarning } : {}),
     });
   }
 }
@@ -584,14 +831,15 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
   const runPaths = resolveRunPaths(stateDir, runId);
   const issueFiler = opts.issueFiler ?? new GhIssueFiler();
   const prClient = opts.prClient ?? new GhPrClient();
-  const mergeRunner = opts.mergeRunner ?? new GateMergeRunner({ prClient });
+  const mergeRunner = opts.mergeRunner ?? new GateMergeRunner({ prClient, gatePath: opts.gatePath });
   const pushBranch = opts.pushBranch ?? defaultPushBranch;
   const buildRunner = opts.buildRunner ?? runDefaultT3Build;
   const fixRunner = opts.fixRunner ?? runDefaultT3Fix;
   const proofRunner = opts.proofRunner ?? defaultProofRunner;
-  const grader = opts.grader ?? new KeytoolGrader({ env });
   const sweepRunner = opts.sweepRunner ?? defaultSweepRunner;
   const integrityScanner = opts.integrityScanner ?? makeDefaultIntegrityScanner(opts.scanPath, env);
+  const effectiveGateRecorder: GateRecorder | undefined =
+    opts.gateRecorder ?? (opts.mergeRunner ? undefined : new ShellGateRecorder({ gatePath: opts.gatePath, env }));
   const cliLockPath = opts.lockPath?.trim() || env.FULLSEND_LOCK_PATH?.trim() || defaultLockPath();
   const maxProofFixRounds = opts.maxProofFixRounds ?? 3;
   const maxGradeFixRounds = opts.maxGradeFixRounds ?? 3;
@@ -622,6 +870,20 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
     if (replay.state.status === "stopped" && !isResumableStop) {
       return replay.state;
     }
+
+    const effectiveProofCommands = opts.proofCommands ?? replay.state.proofCommands ?? [];
+    const persistedGradeCfg = replay.state.gradeConfig;
+    const grader: Grader =
+      opts.grader ??
+      new KeytoolGrader({
+        mode: persistedGradeCfg?.mode,
+        runnerCommand: persistedGradeCfg?.runnerCommand,
+        baseRunnerCommand: persistedGradeCfg?.baseRunnerCommand,
+        inputsPath: persistedGradeCfg?.inputsPath,
+        inputGen: persistedGradeCfg?.inputGen,
+        receiptOutDir: join(runPaths.runDir, "grade-receipts"),
+        env,
+      });
 
     const effectiveMcpUrl = opts.mcpUrl?.trim() || replay.state.mcpUrl || env.FULLSEND_MCP_URL?.trim();
     const driverOpts: DriverOptions = {
@@ -688,7 +950,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         activeTokenClaims = conn.tokenClaims;
       }
       const currentState = replayJournal(runPaths.journalPath).state;
-      checkResumeTokenExpiry(
+      syncResumeTokenMetadata(
         activeTokenClaims,
         currentState,
         opts.nowMs ?? Date.now(),
@@ -719,7 +981,8 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
             `Lock file digest changed since preflight: expected ${currentState.lockSha256}, observed ${pf.lockSha256 ?? "none"}.`,
           );
         }
-        const newWarnings = pf.warnings.filter((w) => !currentState.warnings.includes(w));
+        const refreshedState = replayJournal(runPaths.journalPath).state;
+        const newWarnings = pf.warnings.filter((w) => !refreshedState.warnings.includes(w));
         if (newWarnings.length > 0) {
           append("token_warning_recorded", stage, `${runId}:preflight-resume-warning`, {
             ...(pf.tokenSid ? { tokenSid: pf.tokenSid } : {}),
@@ -730,6 +993,90 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         cachedPreflight = pf;
       }
       return { client: activeClient, preflight: cachedPreflight };
+    };
+
+    /**
+     * Journals and runs (or resumes) a durable pending fix so approval stalls / crashes
+     * never re-count the same failure or dispatch a duplicate fix.
+     */
+    const executeDurableFix = async (params: {
+      readonly stage: PendingFixRecord["stage"];
+      readonly attempt: number;
+      readonly headSha: string;
+      readonly branch: string;
+      readonly baseBranch: string;
+      readonly feedback: string;
+      readonly failedRuleIds?: ReadonlyArray<string>;
+      readonly failingChecks?: ReadonlyArray<string>;
+      readonly existingPending?: PendingFixRecord;
+    }): Promise<{ readonly newHeadSha: string; readonly claims?: ReadonlyArray<string> }> => {
+      const state = replayJournal(runPaths.journalPath).state;
+      const repoRoot = state.repoRoot!;
+      const baseSha = state.baseSha!;
+      const builderThreadId = state.build?.threadId;
+      const { client, preflight } = await ensureMcp(params.stage);
+      const lock = preflight.lock!;
+      const clientRequestId =
+        params.existingPending?.clientRequestId ??
+        `fullsend:${runId}:fix:${params.stage}:${params.attempt}:${params.headSha}`;
+
+      if (!params.existingPending) {
+        append("pending_fix_started", params.stage, `${runId}:fix:${params.stage}:${params.attempt}:start`, {
+          stage: params.stage,
+          attempt: params.attempt,
+          headSha: params.headSha,
+          branch: params.branch,
+          clientRequestId,
+          feedback: params.feedback,
+          ...(params.failedRuleIds ? { failedRuleIds: params.failedRuleIds } : {}),
+          ...(params.failingChecks ? { failingChecks: params.failingChecks } : {}),
+          ...(builderThreadId ? { threadId: builderThreadId } : {}),
+        });
+      }
+
+      const fixed = await fixRunner({
+        runId,
+        stage: params.stage,
+        attempt: params.attempt,
+        repoRoot,
+        baseSha,
+        headSha: params.headSha,
+        branch: params.branch,
+        builderThreadId,
+        clientRequestId,
+        existingThreadId: params.existingPending?.threadId,
+        existingThreadRunId: params.existingPending?.threadRunId,
+        onDispatched: ({ threadId, threadRunId }) => {
+          append("pending_fix_progress", params.stage, `${runId}:fix:${params.stage}:${params.attempt}:progress`, {
+            clientRequestId,
+            threadId,
+            ...(threadRunId ? { threadRunId } : {}),
+          });
+        },
+        feedback: params.feedback,
+        ...(params.failedRuleIds ? { failedRuleIds: params.failedRuleIds } : {}),
+        ...(params.failingChecks ? { failingChecks: params.failingChecks } : {}),
+        client,
+        lock,
+      });
+
+      if (!FULL_SHA_RE.test(fixed.headSha) || fixed.headSha === params.headSha) {
+        throw new Error(`Fix runner for ${params.stage} must advance headSha from '${params.headSha}'.`);
+      }
+
+      append("pending_fix_completed", params.stage, `${runId}:fix:${params.stage}:${params.attempt}:done`, {
+        clientRequestId,
+        previousHeadSha: params.headSha,
+        newHeadSha: fixed.headSha,
+      });
+      append("build_completed", "build", `${runId}:build:fix-${params.stage}-${params.attempt}`, {
+        headSha: fixed.headSha,
+        branch: params.branch,
+        baseBranch: params.baseBranch,
+        ...(builderThreadId ? { threadId: builderThreadId } : {}),
+        ...(fixed.claims ? { claims: fixed.claims } : {}),
+      });
+      return { newHeadSha: fixed.headSha, claims: fixed.claims };
     };
 
     const runVerificationCycle = async (
@@ -746,17 +1093,43 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
 
       while (true) {
         const state = replayJournal(runPaths.journalPath).state;
+
+        // If a fix for proof/grade/sweep/integrity was interrupted by a stall or crash, resume THAT fix first!
+        if (state.pendingFix && state.pendingFix.stage !== "ci_wait") {
+          const pf = state.pendingFix;
+          const resumed = await executeDurableFix({
+            stage: pf.stage,
+            attempt: pf.attempt,
+            headSha: pf.headSha,
+            branch: pf.branch,
+            baseBranch,
+            feedback: pf.feedback,
+            failedRuleIds: pf.failedRuleIds,
+            failingChecks: pf.failingChecks,
+            existingPending: pf,
+          });
+          headSha = resumed.newHeadSha;
+          if (resumed.claims) claims = resumed.claims;
+          continue;
+        }
+
         const repoRoot = state.repoRoot!;
         const baseSha = state.baseSha!;
         const requestSha256 = state.requestSha256!;
         const { client, preflight } = await ensureMcp("proof");
         const lock = preflight.lock!;
         const caps = preflight.capabilities!;
-        const builderThreadId = state.build?.threadId;
 
         // --- Stage: proof ---
         const passedProofOnHead = state.proofs.find((p) => p.headSha === headSha && p.passed);
-        if (!passedProofOnHead) {
+        if (passedProofOnHead) {
+          if (!state.completedStages.includes("proof")) {
+            append("transition_completed", "proof", `${runId}:proof:completed`, {
+              headSha,
+              summary: passedProofOnHead.summary,
+            });
+          }
+        } else {
           await opts.onCheckpoint?.("before_stage:proof");
           const attempt = state.proofs.length + 1;
           const proofOut = await proofRunner({
@@ -765,7 +1138,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
             baseSha,
             headSha,
             attempt,
-            commands: opts.proofCommands ?? [],
+            commands: effectiveProofCommands,
           });
           append("proof_recorded", "proof", `${runId}:proof:${attempt}`, {
             attempt,
@@ -776,6 +1149,17 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
             ...(proofOut.failureReason ? { failureReason: proofOut.failureReason } : {}),
           });
           if (!proofOut.passed) {
+            if (proofOut.needsConfig) {
+              return {
+                ok: false,
+                stoppedState: stopRun(
+                  "proof",
+                  "proof_command_required",
+                  `No base-commit proof command was found at '${baseSha.slice(0, 12)}' (no scripts/check.py and no --proof-cmd provided). Start a run with --proof-cmd "<command>".`,
+                  { headSha },
+                ),
+              };
+            }
             const failedCount = replayJournal(runPaths.journalPath).state.proofs.filter((p) => !p.passed).length;
             if (failedCount > maxProofFixRounds) {
               return {
@@ -783,36 +1167,21 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                 stoppedState: stopRun(
                   "proof",
                   "proof_fix_limit_reached",
-                  `Proof failed on head ${headSha.slice(0, 12)} after ${failedCount} attempt(s) (limit ${maxProofFixRounds}): ${proofOut.failureReason ?? proofOut.summary}. Please inspect and fix before resuming.`,
+                  `Proof failed on head ${headSha.slice(0, 12)} after ${failedCount} attempt(s) (limit ${maxProofFixRounds}): ${proofOut.failureReason ?? proofOut.summary}. This stop is terminal; inspect the failure and start a new run once resolved.`,
                   { headSha },
                 ),
               };
             }
-            const fixed = await fixRunner({
-              runId,
+            const fixed = await executeDurableFix({
               stage: "proof",
               attempt: failedCount,
-              repoRoot,
-              baseSha,
-              headSha,
-              branch,
-              builderThreadId,
-              feedback: `Proof failed on commit ${headSha}: ${proofOut.failureReason ?? proofOut.summary}`,
-              client,
-              lock,
-            });
-            if (!FULL_SHA_RE.test(fixed.headSha) || fixed.headSha === headSha) {
-              throw new Error(`Fix runner for proof must advance headSha from '${headSha}'.`);
-            }
-            headSha = fixed.headSha;
-            if (fixed.claims) claims = fixed.claims;
-            append("build_completed", "build", `${runId}:build:fix-proof-${failedCount}`, {
               headSha,
               branch,
               baseBranch,
-              ...(builderThreadId ? { threadId: builderThreadId } : {}),
-              ...(claims ? { claims } : {}),
+              feedback: `Proof failed on commit ${headSha}: ${proofOut.failureReason ?? proofOut.summary}`,
             });
+            headSha = fixed.newHeadSha;
+            if (fixed.claims) claims = fixed.claims;
             continue;
           }
           if (!state.completedStages.includes("proof")) {
@@ -826,7 +1195,11 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         const passedGradeOnHead = postProofState.grades.find(
           (g) => g.headSha === headSha && (g.status === "passed" || g.status === "skipped_no_contract"),
         );
-        if (!passedGradeOnHead) {
+        if (passedGradeOnHead) {
+          if (!postProofState.completedStages.includes("grade")) {
+            append("transition_completed", "grade", `${runId}:grade:completed`, { headSha });
+          }
+        } else {
           await opts.onCheckpoint?.("before_stage:grade");
           const attempt = postProofState.grades.length + 1;
           if (postProofState.keyStage?.decision === "skipped_no_contract") {
@@ -841,6 +1214,17 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
             const keyStage = postProofState.keyStage;
             if (!keyStage || keyStage.decision !== "contract_required") {
               throw new Error("Grade stage requires a completed key stage decision.");
+            }
+            if (grader instanceof KeytoolGrader && !grader.isConfigured()) {
+              return {
+                ok: false,
+                stoppedState: stopRun(
+                  "grade",
+                  "grade_config_required",
+                  `Key writers determined a deterministic contract is required, but no candidate grader configuration was supplied. Provide --grade-runner "<cmd>" and --grade-inputs <path> (or --grade-input-gen "<cmd>").`,
+                  { headSha },
+                ),
+              };
             }
             const keyOracles: KeyOracleSpec[] = [
               {
@@ -893,39 +1277,23 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                   stoppedState: stopRun(
                     "grade",
                     "grade_fix_limit_reached",
-                    `Grading failed on head ${headSha.slice(0, 12)} after ${failedCount} attempt(s) (failed rules: ${gradeRes.failedRuleIds.join(", ") || "canary/unknown"}). Please inspect and decide how to proceed.`,
+                    `Grading failed on head ${headSha.slice(0, 12)} after ${failedCount} attempt(s) (failed rules: ${gradeRes.failedRuleIds.join(", ") || "canary/unknown"}). This stop is terminal; inspect the failing rules and decide how to proceed.`,
                     { headSha, failedRuleIds: gradeRes.failedRuleIds },
                   ),
                 };
               }
-              // Rule-ID-only feedback: never leak oracle internals or hidden inputs to the builder.
               const ruleList = gradeRes.failedRuleIds.join(", ");
-              const fixed = await fixRunner({
-                runId,
+              const fixed = await executeDurableFix({
                 stage: "grade",
                 attempt: failedCount,
-                repoRoot,
-                baseSha,
-                headSha,
-                branch,
-                builderThreadId,
-                failedRuleIds: gradeRes.failedRuleIds,
-                feedback: `Answer-key grade failed on commit ${headSha}. Failed rule IDs: ${ruleList || "(none)"}.`,
-                client,
-                lock,
-              });
-              if (!FULL_SHA_RE.test(fixed.headSha) || fixed.headSha === headSha) {
-                throw new Error(`Fix runner for grade must advance headSha from '${headSha}'.`);
-              }
-              headSha = fixed.headSha;
-              if (fixed.claims) claims = fixed.claims;
-              append("build_completed", "build", `${runId}:build:fix-grade-${failedCount}`, {
                 headSha,
                 branch,
                 baseBranch,
-                ...(builderThreadId ? { threadId: builderThreadId } : {}),
-                ...(claims ? { claims } : {}),
+                failedRuleIds: gradeRes.failedRuleIds,
+                feedback: `Answer-key grade failed on commit ${headSha}. Failed rule IDs: ${ruleList || "(none)"}.`,
               });
+              headSha = fixed.newHeadSha;
+              if (fixed.claims) claims = fixed.claims;
               continue;
             }
           }
@@ -940,12 +1308,20 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         const passedSweepOnHead = postGradeState.sweeps.find(
           (s) => s.headSha === headSha && (s.status === "passed" || s.status === "skipped"),
         );
-        if (!passedSweepOnHead) {
+        if (passedSweepOnHead) {
+          if (!postGradeState.completedStages.includes("sweep")) {
+            append("transition_completed", "sweep", `${runId}:sweep:completed`, {
+              headSha,
+              status: passedSweepOnHead.status,
+            });
+          }
+        } else {
           await opts.onCheckpoint?.("before_stage:sweep");
           const attempt = postGradeState.sweeps.length + 1;
           const sweepOut = await sweepRunner({ runId, repoRoot, baseSha, headSha, attempt });
           const unexplained = sweepOut.unexplainedGroups ?? [];
-          const sweepPassed = sweepOut.status === "skipped" || (sweepOut.status === "passed" && unexplained.length === 0);
+          const sweepPassed =
+            sweepOut.status === "skipped" || (sweepOut.status === "passed" && unexplained.length === 0);
           append("sweep_recorded", "sweep", `${runId}:sweep:${attempt}`, {
             attempt,
             headSha,
@@ -956,6 +1332,17 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
             unexplainedGroups: unexplained,
           });
           if (!sweepPassed) {
+            if (sweepOut.needsAdapter) {
+              return {
+                ok: false,
+                stoppedState: stopRun(
+                  "sweep",
+                  "sweep_adapter_required",
+                  `A regression sweep is required for this change (${sweepOut.reason}), but no sweep runner is configured in CLI mode. Run the checkpoints sweep externally and record it with \`gate record sweep\`.`,
+                  { headSha, contractPath: sweepOut.contractPath, unexplainedGroups: unexplained },
+                ),
+              };
+            }
             const failedCount = replayJournal(runPaths.journalPath).state.sweeps.filter(
               (s) => s.status === "failed",
             ).length;
@@ -970,31 +1357,16 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                 ),
               };
             }
-            const fixed = await fixRunner({
-              runId,
+            const fixed = await executeDurableFix({
               stage: "sweep",
               attempt: failedCount,
-              repoRoot,
-              baseSha,
-              headSha,
-              branch,
-              builderThreadId,
-              feedback: `Regression sweep failed on commit ${headSha}: ${sweepOut.reason}${unexplained.length > 0 ? ` (unexplained: ${unexplained.join(", ")})` : ""}`,
-              client,
-              lock,
-            });
-            if (!FULL_SHA_RE.test(fixed.headSha) || fixed.headSha === headSha) {
-              throw new Error(`Fix runner for sweep must advance headSha from '${headSha}'.`);
-            }
-            headSha = fixed.headSha;
-            if (fixed.claims) claims = fixed.claims;
-            append("build_completed", "build", `${runId}:build:fix-sweep-${failedCount}`, {
               headSha,
               branch,
               baseBranch,
-              ...(builderThreadId ? { threadId: builderThreadId } : {}),
-              ...(claims ? { claims } : {}),
+              feedback: `Regression sweep failed on commit ${headSha}: ${sweepOut.reason}${unexplained.length > 0 ? ` (unexplained: ${unexplained.join(", ")})` : ""}`,
             });
+            headSha = fixed.newHeadSha;
+            if (fixed.claims) claims = fixed.claims;
             continue;
           }
           if (!postGradeState.completedStages.includes("sweep")) {
@@ -1008,10 +1380,14 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         const passedIntegrityOnHead = postSweepState.integrityRuns.find(
           (i) => i.headSha === headSha && (i.status === "clean" || i.status === "passed"),
         );
-        if (!passedIntegrityOnHead) {
+        if (passedIntegrityOnHead) {
+          if (!postSweepState.completedStages.includes("integrity")) {
+            append("transition_completed", "integrity", `${runId}:integrity:completed`, { headSha });
+          }
+        } else {
           await opts.onCheckpoint?.("before_stage:integrity");
           const attempt = postSweepState.integrityRuns.length + 1;
-          const scan = await integrityScanner({ runId, repoRoot, baseSha, headSha, attempt });
+          const scan = await integrityScanner({ runId, runDir: runPaths.runDir, repoRoot, baseSha, headSha, attempt });
           if (scan.flags.length === 0) {
             append("integrity_recorded", "integrity", `${runId}:integrity:${attempt}`, {
               attempt,
@@ -1056,6 +1432,18 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
               waitPollTimeoutMs: opts.waitPollTimeoutMs,
               runtimeMode: opts.checkerRuntimeMode,
             });
+
+            // Strict 1-to-1 ruling coverage check: every scanned flag ID must have a ruling, no extras!
+            const expectedIds = new Set(scan.flags.map((f) => f.id));
+            const ruledIds = new Set(checked.output.rulings.map((r) => r.flag_id));
+            const missingIds = [...expectedIds].filter((id) => !ruledIds.has(id));
+            const extraIds = [...ruledIds].filter((id) => !expectedIds.has(id));
+            if (missingIds.length > 0 || extraIds.length > 0) {
+              throw new Error(
+                `Integrity judge rulings must cover every scanned flag exactly once (missing: [${missingIds.join(", ")}], unexpected: [${extraIds.join(", ")}]).`,
+              );
+            }
+
             const rulings = checked.output.rulings.map((r) => ({
               flagId: r.flag_id,
               ruling: r.ruling,
@@ -1086,31 +1474,16 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                   ),
                 };
               }
-              const fixed = await fixRunner({
-                runId,
+              const fixed = await executeDurableFix({
                 stage: "integrity",
                 attempt: failedCount,
-                repoRoot,
-                baseSha,
-                headSha,
-                branch,
-                builderThreadId,
-                feedback: `Test-integrity rulings require changes on commit ${headSha}:\n${blocking.map((b) => `- ${b.flagId} ${b.ruling}: ${b.reason}`).join("\n")}`,
-                client,
-                lock,
-              });
-              if (!FULL_SHA_RE.test(fixed.headSha) || fixed.headSha === headSha) {
-                throw new Error(`Fix runner for integrity must advance headSha from '${headSha}'.`);
-              }
-              headSha = fixed.headSha;
-              if (fixed.claims) claims = fixed.claims;
-              append("build_completed", "build", `${runId}:build:fix-integrity-${failedCount}`, {
                 headSha,
                 branch,
                 baseBranch,
-                ...(builderThreadId ? { threadId: builderThreadId } : {}),
-                ...(claims ? { claims } : {}),
+                feedback: `Test-integrity rulings require changes on commit ${headSha}:\n${blocking.map((b) => `- ${b.flagId} ${b.ruling}: ${b.reason}`).join("\n")}`,
               });
+              headSha = fixed.newHeadSha;
+              if (fixed.claims) claims = fixed.claims;
               continue;
             }
           }
@@ -1122,6 +1495,123 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
 
         return { ok: true, headSha, claims };
       }
+    };
+
+    const runReviewForHead = async (
+      targetHeadSha: string,
+      branch: string,
+      baseBranch: string,
+      currentClaims: ReadonlyArray<string> | undefined,
+    ): Promise<
+      | { readonly ok: true; readonly headSha: string; readonly claims?: ReadonlyArray<string> }
+      | { readonly ok: false; readonly stoppedState: ReplayedRunState }
+    > => {
+      const state = replayJournal(runPaths.journalPath).state;
+      if (state.reviewLoop?.approved && state.reviewLoop.approved.headSha === targetHeadSha) {
+        if (!state.completedStages.includes("review")) {
+          append("transition_completed", "review", `${runId}:review:completed`, {
+            headSha: targetHeadSha,
+            roundsUsed: state.reviewLoop.approved.round,
+          });
+        }
+        return { ok: true, headSha: targetHeadSha, claims: currentClaims };
+      }
+
+      await opts.onCheckpoint?.("before_stage:review");
+      const { client, preflight } = await ensureMcp("review");
+      const lock = preflight.lock!;
+      const caps = preflight.capabilities!;
+      const latestProof = state.proofs.filter((p) => p.headSha === targetHeadSha).at(-1) ?? state.proofs.at(-1);
+      const latestSweep = state.sweeps.filter((s) => s.headSha === targetHeadSha).at(-1) ?? state.sweeps.at(-1);
+      const latestIntegrity =
+        state.integrityRuns.filter((i) => i.headSha === targetHeadSha).at(-1) ?? state.integrityRuns.at(-1);
+      let updatedClaims = currentClaims;
+
+      const reviewResult = await runReviewLoop({
+        runId,
+        runDir: runPaths.runDir,
+        requestPath: runPaths.requestPath,
+        journalPath: runPaths.journalPath,
+        repoRoot: state.repoRoot!,
+        baseSha: state.baseSha!,
+        headSha: targetHeadSha,
+        expectedRequestSha256: state.requestSha256!,
+        lock,
+        capabilities: caps,
+        client,
+        builderThreadId: state.build?.threadId,
+        requestBuilderReply: opts.requestBuilderReply,
+        enableArbiter: true,
+        proofSummary: latestProof?.summary,
+        sweepGroups: latestSweep?.groups,
+        integrityRulings: latestIntegrity?.rulings.map((r) => `${r.flagId} ${r.ruling}: ${r.reason}`),
+        builderClaims: currentClaims,
+        waitPollTimeoutMs: opts.waitPollTimeoutMs,
+        runtimeMode: opts.checkerRuntimeMode,
+        onFix: async (fixCtx) => {
+          const fixed = await fixRunner({
+            runId,
+            stage: "review",
+            attempt: fixCtx.round,
+            repoRoot: state.repoRoot!,
+            baseSha: fixCtx.baseSha,
+            headSha: fixCtx.headSha,
+            branch,
+            builderThreadId: state.build?.threadId,
+            findings: fixCtx.reviewOutput.findings,
+            feedback: `Address review round ${fixCtx.round} findings on ${fixCtx.headSha}.`,
+            client,
+            lock,
+          });
+          if (!FULL_SHA_RE.test(fixed.headSha) || fixed.headSha === fixCtx.headSha) {
+            return { proofPassed: false, headSha: fixCtx.headSha, failureReason: "Fix did not advance headSha." };
+          }
+          const recheck = await runVerificationCycle(fixed.headSha, branch, baseBranch, fixed.claims ?? updatedClaims);
+          if (!recheck.ok) {
+            return {
+              proofPassed: false,
+              headSha: fixed.headSha,
+              failureReason: recheck.stoppedState.runStopped?.question ?? "Post-fix verification stopped.",
+            };
+          }
+          const refreshed = replayJournal(runPaths.journalPath).state;
+          updatedClaims = recheck.claims;
+          return {
+            proofPassed: true,
+            headSha: recheck.headSha,
+            proofSummary: refreshed.proofs.at(-1)?.summary,
+            sweepGroups: refreshed.sweeps.at(-1)?.groups,
+            integrityRulings: refreshed.integrityRuns
+              .at(-1)
+              ?.rulings.map((r) => `${r.flagId} ${r.ruling}: ${r.reason}`),
+            builderClaims: recheck.claims,
+          };
+        },
+      });
+
+      if (reviewResult.status === "stopped") {
+        const ownerQ =
+          typeof reviewResult.details?.ownerQuestion === "string" && reviewResult.details.ownerQuestion.trim()
+            ? reviewResult.details.ownerQuestion.trim()
+            : `Review stopped after ${reviewResult.roundsUsed} round(s) (${reviewResult.reason}) with ${reviewResult.openFindings.length} open finding(s) on head ${reviewResult.headSha.slice(0, 12)}. Please review and decide.`;
+        return {
+          ok: false,
+          stoppedState: stopRun("review", reviewResult.reason, ownerQ, {
+            headSha: reviewResult.headSha,
+            roundsUsed: reviewResult.roundsUsed,
+            ...(reviewResult.details ? { details: reviewResult.details } : {}),
+          }),
+        };
+      }
+      if (reviewResult.status !== "approved") {
+        throw new Error(`Unexpected review loop status '${reviewResult.status}'.`);
+      }
+      append("transition_completed", "review", `${runId}:review:completed`, {
+        headSha: reviewResult.headSha,
+        roundsUsed: reviewResult.roundsUsed,
+      });
+      await opts.onCheckpoint?.("after_stage:review");
+      return { ok: true, headSha: reviewResult.headSha, claims: updatedClaims };
     };
 
     const runPrStage = async (
@@ -1137,7 +1627,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       const title = formatPullRequestTitle(runId, requestBytes);
       const body = buildPullRequestBody(current, { headSha, baseBranch });
 
-      await pushBranch({ repoRoot, branch, headSha });
+      await pushBranch({ repoRoot, branch, baseBranch, headSha });
 
       let prInfo: PullRequestInfo;
       if (current.pr) {
@@ -1169,7 +1659,6 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           });
         }
       } else if (current.prProgress?.phase === "created" && current.prProgress.number !== undefined) {
-        // Crash after PR created before pr_recorded: adopt existing PR without duplicating!
         prInfo = await prClient.updatePr({ repo, number: current.prProgress.number, body });
         append("pr_recorded", "pr", `${runId}:pr:recorded`, {
           number: prInfo.number,
@@ -1181,8 +1670,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           decisionsCount: current.decisionsMade.length,
         });
       } else if (current.prProgress?.phase === "create_dispatched") {
-        // Crash during PR create dispatch: reconcile via branch lookup before creating!
-        const existing = await prClient.findExistingPr({ repo, branch, baseBranch });
+        const existing = await prClient.findExistingPr({ repo, branch, baseBranch, runId });
         if (existing) {
           prInfo = await prClient.updatePr({ repo, number: existing.number, body });
           append("pr_progress", "pr", `${runId}:pr:created`, {
@@ -1222,7 +1710,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           baseBranch,
         });
         await opts.onCheckpoint?.("after_dispatch:pr");
-        const existing = await prClient.findExistingPr({ repo, branch, baseBranch });
+        const existing = await prClient.findExistingPr({ repo, branch, baseBranch, runId });
         if (existing) {
           prInfo = await prClient.updatePr({ repo, number: existing.number, body });
         } else {
@@ -1305,7 +1793,8 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         currentStage = "issue";
         await opts.onCheckpoint?.("before_stage:issue");
         const tid = `${runId}:issue:1`;
-        const progress = replay.state.inFlightTransition?.stage === "issue" ? replay.state.inFlightTransition.progress : undefined;
+        const progress =
+          replay.state.inFlightTransition?.stage === "issue" ? replay.state.inFlightTransition.progress : undefined;
         if (replay.state.inFlightTransition?.stage !== "issue") {
           append("transition_started", "issue", tid, { clientRequestId: `fullsend:${runId}:issue`, attempt: 1 });
         }
@@ -1489,9 +1978,10 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         if (!FULL_SHA_RE.test(built.headSha)) {
           throw new Error(`Build runner returned invalid headSha '${built.headSha}'.`);
         }
+        const validatedBranch = assertValidFeatureBranch(built.branch, built.baseBranch ?? baseBranch);
         append("build_completed", "build", `${runId}:build:record`, {
           headSha: built.headSha,
-          branch: built.branch,
+          branch: validatedBranch,
           baseBranch: built.baseBranch ?? baseBranch,
           ...(built.threadId ? { threadId: built.threadId } : {}),
           ...(built.threadRunId ? { threadRunId: built.threadRunId } : {}),
@@ -1499,15 +1989,38 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         });
         append("transition_completed", "build", tid, {
           headSha: built.headSha,
-          branch: built.branch,
+          branch: validatedBranch,
         });
         await opts.onCheckpoint?.("after_stage:build");
+      } else if (!replay.state.completedStages.includes("build")) {
+        append("transition_completed", "build", `${runId}:build:1`, {
+          headSha: replay.state.build.headSha,
+          branch: replay.state.build.branch,
+        });
       }
 
       replay = replayJournal(runPaths.journalPath);
       let headSha = replay.state.headSha ?? replay.state.build!.headSha;
-      const branch = replay.state.branch ?? replay.state.build!.branch;
+      const branch = assertValidFeatureBranch(replay.state.branch ?? replay.state.build!.branch, baseBranch);
       let claims = replay.state.build?.claims;
+
+      // If resuming an interrupted CI fix, resolve that pending fix FIRST before re-verifying/reviewing/polling CI!
+      if (replay.state.pendingFix?.stage === "ci_wait") {
+        currentStage = "ci_wait";
+        const pf = replay.state.pendingFix;
+        const fixed = await executeDurableFix({
+          stage: "ci_wait",
+          attempt: pf.attempt,
+          headSha: pf.headSha,
+          branch: pf.branch,
+          baseBranch,
+          feedback: pf.feedback,
+          failingChecks: pf.failingChecks,
+          existingPending: pf,
+        });
+        headSha = fixed.newHeadSha;
+        if (fixed.claims) claims = fixed.claims;
+      }
 
       // === Stages 6-9: proof -> grade -> sweep -> integrity ===
       currentStage = "proof";
@@ -1519,100 +2032,13 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       claims = verified.claims;
 
       // === Stage 10: review (+ arbiter) ===
-      replay = replayJournal(runPaths.journalPath);
-      if (!replay.state.completedStages.includes("review")) {
-        currentStage = "review";
-        await opts.onCheckpoint?.("before_stage:review");
-        const { client, preflight } = await ensureMcp("review");
-        const lock = preflight.lock!;
-        const caps = preflight.capabilities!;
-        const latestProof = replay.state.proofs.at(-1);
-        const latestSweep = replay.state.sweeps.at(-1);
-        const latestIntegrity = replay.state.integrityRuns.at(-1);
-
-        const reviewResult = await runReviewLoop({
-          runId,
-          runDir: runPaths.runDir,
-          requestPath: runPaths.requestPath,
-          journalPath: runPaths.journalPath,
-          repoRoot: replay.state.repoRoot!,
-          baseSha: replay.state.baseSha!,
-          headSha,
-          expectedRequestSha256: replay.state.requestSha256!,
-          lock,
-          capabilities: caps,
-          client,
-          builderThreadId: replay.state.build?.threadId,
-          requestBuilderReply: opts.requestBuilderReply,
-          enableArbiter: true,
-          proofSummary: latestProof?.summary,
-          sweepGroups: latestSweep?.groups,
-          integrityRulings: latestIntegrity?.rulings.map((r) => `${r.flagId} ${r.ruling}: ${r.reason}`),
-          builderClaims: claims,
-          waitPollTimeoutMs: opts.waitPollTimeoutMs,
-          runtimeMode: opts.checkerRuntimeMode,
-          onFix: async (fixCtx) => {
-            const fixed = await fixRunner({
-              runId,
-              stage: "review",
-              attempt: fixCtx.round,
-              repoRoot: replay.state.repoRoot!,
-              baseSha: fixCtx.baseSha,
-              headSha: fixCtx.headSha,
-              branch,
-              builderThreadId: replay.state.build?.threadId,
-              findings: fixCtx.reviewOutput.findings,
-              feedback: `Address review round ${fixCtx.round} findings on ${fixCtx.headSha}.`,
-              client,
-              lock,
-            });
-            if (!FULL_SHA_RE.test(fixed.headSha) || fixed.headSha === fixCtx.headSha) {
-              return { proofPassed: false, headSha: fixCtx.headSha, failureReason: "Fix did not advance headSha." };
-            }
-            const recheck = await runVerificationCycle(fixed.headSha, branch, baseBranch, fixed.claims ?? claims);
-            if (!recheck.ok) {
-              return {
-                proofPassed: false,
-                headSha: fixed.headSha,
-                failureReason: recheck.stoppedState.runStopped?.question ?? "Post-fix verification stopped.",
-              };
-            }
-            const refreshed = replayJournal(runPaths.journalPath).state;
-            claims = recheck.claims;
-            return {
-              proofPassed: true,
-              headSha: recheck.headSha,
-              proofSummary: refreshed.proofs.at(-1)?.summary,
-              sweepGroups: refreshed.sweeps.at(-1)?.groups,
-              integrityRulings: refreshed.integrityRuns
-                .at(-1)
-                ?.rulings.map((r) => `${r.flagId} ${r.ruling}: ${r.reason}`),
-              builderClaims: recheck.claims,
-            };
-          },
-        });
-
-        if (reviewResult.status === "stopped") {
-          const ownerQ =
-            typeof reviewResult.details?.ownerQuestion === "string" && reviewResult.details.ownerQuestion.trim()
-              ? reviewResult.details.ownerQuestion.trim()
-              : `Review stopped after ${reviewResult.roundsUsed} round(s) (${reviewResult.reason}) with ${reviewResult.openFindings.length} open finding(s) on head ${reviewResult.headSha.slice(0, 12)}. Please review and decide.`;
-          return stopRun("review", reviewResult.reason, ownerQ, {
-            headSha: reviewResult.headSha,
-            roundsUsed: reviewResult.roundsUsed,
-            ...(reviewResult.details ? { details: reviewResult.details } : {}),
-          });
-        }
-        if (reviewResult.status !== "approved") {
-          throw new Error(`Unexpected review loop status '${reviewResult.status}'.`);
-        }
-        headSha = reviewResult.headSha;
-        append("transition_completed", "review", `${runId}:review:completed`, {
-          headSha,
-          roundsUsed: reviewResult.roundsUsed,
-        });
-        await opts.onCheckpoint?.("after_stage:review");
+      currentStage = "review";
+      const reviewed = await runReviewForHead(headSha, branch, baseBranch, claims);
+      if (!reviewed.ok) {
+        return reviewed.stoppedState;
       }
+      headSha = reviewed.headSha;
+      claims = reviewed.claims;
 
       // === Stage 11: pr ===
       replay = replayJournal(runPaths.journalPath);
@@ -1632,12 +2058,20 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
 
       // === Stage 12: ci_wait ===
       replay = replayJournal(runPaths.journalPath);
-      if (!replay.state.completedStages.includes("ci_wait")) {
+      const ciGreenOnHead = replay.state.ciChecks.some(
+        (c) => c.headSha === headSha && c.status === "green" && c.prNumber === prInfo.number,
+      );
+      if (ciGreenOnHead) {
+        if (!replay.state.completedStages.includes("ci_wait")) {
+          append("transition_completed", "ci_wait", `${runId}:ci_wait:completed`, {
+            prNumber: prInfo.number,
+            headSha,
+          });
+        }
+      } else {
         currentStage = "ci_wait";
         await opts.onCheckpoint?.("before_stage:ci_wait");
         const repo = replay.state.repoSlug!;
-        const repoRoot = replay.state.repoRoot!;
-        const baseSha = replay.state.baseSha!;
         let ciFixAttempts = replay.state.ciChecks.filter((c) => c.status === "failed").length;
 
         while (true) {
@@ -1708,35 +2142,31 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
             );
           }
 
-          const { client, preflight } = await ensureMcp("ci_wait");
-          const fixed = await fixRunner({
-            runId,
+          const fixed = await executeDurableFix({
             stage: "ci_wait",
             attempt: ciFixAttempts,
-            repoRoot,
-            baseSha,
             headSha,
             branch,
-            builderThreadId: replayJournal(runPaths.journalPath).state.build?.threadId,
+            baseBranch,
             failingChecks: finalSnap.failingChecks,
             feedback: `CI failed on PR #${prInfo.number} (head ${headSha}): ${finalSnap.summary}`,
-            client,
-            lock: preflight.lock!,
           });
-          if (!FULL_SHA_RE.test(fixed.headSha) || fixed.headSha === headSha) {
-            throw new Error(`Fix runner for ci_wait must advance headSha from '${headSha}'.`);
-          }
-          const recheck = await runVerificationCycle(fixed.headSha, branch, baseBranch, fixed.claims ?? claims);
+          const recheck = await runVerificationCycle(fixed.newHeadSha, branch, baseBranch, fixed.claims ?? claims);
           if (!recheck.ok) {
             return recheck.stoppedState;
           }
-          headSha = recheck.headSha;
-          claims = recheck.claims;
+          // Every CI fix commit MUST also pass independent review before republishing and merging!
+          const reReviewed = await runReviewForHead(recheck.headSha, branch, baseBranch, recheck.claims);
+          if (!reReviewed.ok) {
+            return reReviewed.stoppedState;
+          }
+          headSha = reReviewed.headSha;
+          claims = reReviewed.claims;
           prInfo = await runPrStage(headSha, branch, baseBranch);
         }
       }
 
-      // === Stage 13: merge ===
+      // === Stage 13: merge (record gate receipts first if needed, then gate merge --method merge) ===
       replay = replayJournal(runPaths.journalPath);
       if (!replay.state.completedStages.includes("merge")) {
         currentStage = "merge";
@@ -1747,9 +2177,13 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         const currentHeadSha = replay.state.headSha ?? prRec.headSha;
 
         if (!replay.state.merge) {
-          // Idempotent check before calling gate merge: if PR is already MERGED, adopt its merge SHA.
           const livePr = await prClient.getPr({ repo, number: prRec.number });
           if (livePr.state === "MERGED") {
+            if (livePr.headSha !== currentHeadSha) {
+              throw new Error(
+                `PR #${prRec.number} is already MERGED at head '${livePr.headSha}', not expected '${currentHeadSha}'; refusing to adopt unrelated merge.`,
+              );
+            }
             if (!livePr.mergeCommitSha || !FULL_SHA_RE.test(livePr.mergeCommitSha)) {
               throw new Error(
                 `PR #${prRec.number} is already MERGED, but GitHub returned no valid 40-hex mergeCommitSha.`,
@@ -1764,6 +2198,27 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
               alreadyMerged: true,
             });
           } else {
+            // Record hash-chained gate receipts on currentHeadSha so `gate merge` has complete evidence!
+            if (effectiveGateRecorder && replay.state.gateReceipts?.headSha !== currentHeadSha) {
+              const { preflight } = await ensureMcp("merge");
+              const latestState = replayJournal(runPaths.journalPath).state;
+              const receipts = await effectiveGateRecorder.recordAll({
+                runId,
+                repoRoot,
+                repoSlug: repo,
+                baseBranch,
+                baseSha: latestState.baseSha!,
+                headSha: currentHeadSha,
+                prNumber: prRec.number,
+                lock: preflight.lock!,
+                state: latestState,
+              });
+              append("gate_receipts_recorded", "merge", `${runId}:gate-receipts:${currentHeadSha.slice(0, 12)}`, {
+                headSha: currentHeadSha,
+                receipts,
+              });
+            }
+
             append("merge_progress", "merge", `${runId}:merge:dispatch`, {
               phase: "merge_dispatched",
               prNumber: prRec.number,
@@ -1801,14 +2256,14 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         await opts.onCheckpoint?.("after_stage:merge");
       }
 
-      // === Stage 14: report & finalize ===
+      // === Stage 14: report & finalize (hash the finalized completed state!) ===
       currentStage = "report";
       await opts.onCheckpoint?.("before_finalize");
-      emitReportMarker("completed");
       append("transition_completed", "report", `${runId}:report:completed`, { status: "completed" });
       append("run_completed", "report", `${runId}:complete`, {
         completedStages: replayJournal(runPaths.journalPath).state.completedStages,
       });
+      emitReportMarker("completed");
       return replayJournal(runPaths.journalPath).state;
     } catch (err) {
       if (err instanceof ThreadStalledError) {

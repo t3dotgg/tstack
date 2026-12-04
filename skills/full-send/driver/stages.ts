@@ -680,7 +680,12 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
         replayed: true,
       };
     }
-    if (existingLoop.approved) {
+    const isNewPostApprovalHead =
+      Boolean(existingLoop.approved) &&
+      existingLoop.approved!.headSha !== params.headSha &&
+      !existingLoop.rounds.some((r) => r.headSha === params.headSha);
+
+    if (existingLoop.approved && !isNewPostApprovalHead) {
       const approvedRound = existingLoop.rounds.find((r) => r.round === existingLoop.approved!.round);
       if (!approvedRound || approvedRound.status !== "completed" || !approvedRound.briefSha256) {
         throw new Error("Journaled approved review state is missing its completed round record.");
@@ -736,6 +741,26 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
         replayed: true,
       };
     }
+
+    if (isNewPostApprovalHead && existingLoop.approved) {
+      // A newer commit (e.g., a post-CI fix) supersedes an earlier head's approval:
+      // start a fresh review round on params.headSha within the cumulative maxRounds budget.
+      const lastRoundNum = existingLoop.rounds.at(-1)?.round ?? existingLoop.approved.round;
+      if (lastRoundNum >= maxRounds) {
+        return recordStageStop(
+          journalPath,
+          params.runId,
+          "review_round_limit_reached",
+          lastRoundNum,
+          params.headSha,
+          [],
+          { reason: "New commit requires review after reaching maxRounds." },
+          replayed?.decisionsMade,
+        );
+      }
+      startRound = lastRoundNum + 1;
+      currentHeadSha = params.headSha;
+    } else {
 
     const maxedOutRound = existingLoop.rounds.find((r) => {
       if (r.round < maxRounds || r.status !== "completed" || r.verdict !== "CHANGES") return false;
@@ -808,6 +833,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
         const prevRound = existingLoop.rounds.find((r) => r.round === lastRound.round - 1);
         latestFixContext = prevRound?.fix?.reviewContext;
       }
+    }
     }
   }
 

@@ -240,5 +240,12 @@ describe("PR 9: journal-built report and strict CLI fullsend report", () => {
     const badMode = await runCli(["start", "hello", "--mode", "bogus", "--repo-root", repoDir], cliEnv);
     expect(badMode.exitCode).toBe(1);
     expect(badMode.stderr).toContain("Invalid --mode 'bogus'");
+
+    const dupMode = await runCli(
+      ["start", "hello", "--mode", "skeleton", "--mode", "full", "--repo-root", repoDir],
+      cliEnv,
+    );
+    expect(dupMode.exitCode).toBe(1);
+    expect(dupMode.stderr).toContain("Option '--mode' may only be specified once.");
   });
 });

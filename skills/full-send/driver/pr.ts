@@ -31,6 +31,7 @@ export interface PrClient {
     readonly repo: string;
     readonly branch: string;
     readonly baseBranch: string;
+    readonly runId?: string;
   }): Promise<PullRequestInfo | null>;
   createPr(input: {
     readonly repo: string;
@@ -92,6 +93,18 @@ const FAILING_CONCLUSIONS = new Set([
   "ERROR",
 ]);
 
+export function runIdPrMarker(runId: string): string {
+  return `<!-- fullsend-run-id: ${runId} -->`;
+}
+
+function splitRepoSlug(repo: string): { readonly owner: string; readonly name: string } {
+  const parts = repo.trim().split("/");
+  if (parts.length !== 2 || !parts[0] || !parts[1]) {
+    throw new Error(`Invalid repository slug '${repo}' (expected 'owner/name').`);
+  }
+  return { owner: parts[0], name: parts[1] };
+}
+
 function defaultGhRunner(ghBin: string): GhRunner {
   return (args, stdin) => {
     const proc = Bun.spawnSync([ghBin, ...args], {
@@ -122,7 +135,15 @@ function parsePrNumberFromUrl(url: string): number {
   return Number.parseInt(match[1]!, 10);
 }
 
-function parsePullRequestJson(raw: unknown): PullRequestInfo {
+interface ParsedPrDetails extends PullRequestInfo {
+  readonly headRefName?: string;
+  readonly baseRefName?: string;
+  readonly headRepoOwner?: string;
+  readonly headRepoName?: string;
+  readonly body?: string;
+}
+
+function parsePullRequestJson(raw: unknown): ParsedPrDetails {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
     throw new Error("gh pr view/list returned non-object PR payload.");
   }
@@ -141,12 +162,28 @@ function parsePullRequestJson(raw: unknown): PullRequestInfo {
       : undefined;
   const mergeCommitSha =
     typeof mergeObj?.oid === "string" && FULL_SHA_RE.test(mergeObj.oid) ? mergeObj.oid : undefined;
+  const headRepoObj =
+    typeof obj.headRepository === "object" && obj.headRepository !== null && !Array.isArray(obj.headRepository)
+      ? (obj.headRepository as Record<string, unknown>)
+      : undefined;
+  const headRepoOwnerObj =
+    typeof obj.headRepositoryOwner === "object" &&
+    obj.headRepositoryOwner !== null &&
+    !Array.isArray(obj.headRepositoryOwner)
+      ? (obj.headRepositoryOwner as Record<string, unknown>)
+      : undefined;
+
   return {
     number: obj.number,
     url: obj.url,
     state: obj.state,
     headSha: obj.headRefOid,
     ...(mergeCommitSha ? { mergeCommitSha } : {}),
+    ...(typeof obj.headRefName === "string" ? { headRefName: obj.headRefName } : {}),
+    ...(typeof obj.baseRefName === "string" ? { baseRefName: obj.baseRefName } : {}),
+    ...(typeof headRepoOwnerObj?.login === "string" ? { headRepoOwner: headRepoOwnerObj.login } : {}),
+    ...(typeof headRepoObj?.name === "string" ? { headRepoName: headRepoObj.name } : {}),
+    ...(typeof obj.body === "string" ? { body: obj.body } : {}),
   };
 }
 
@@ -154,8 +191,18 @@ export function evaluateStatusCheckRollup(
   rollupRaw: unknown,
   expectedHeadSha: string,
   observedHeadSha?: string,
+  opts?: { readonly allowEmptyChecks?: boolean },
 ): PrChecksSnapshot {
-  if (observedHeadSha && observedHeadSha !== expectedHeadSha) {
+  if (!observedHeadSha || !FULL_SHA_RE.test(observedHeadSha)) {
+    return {
+      headSha: expectedHeadSha,
+      state: "pending",
+      checks: [],
+      failingChecks: [],
+      summary: `Waiting for PR headRefOid to report expected commit ${expectedHeadSha.slice(0, 12)}.`,
+    };
+  }
+  if (observedHeadSha !== expectedHeadSha) {
     return {
       headSha: expectedHeadSha,
       state: "pending",
@@ -164,13 +211,17 @@ export function evaluateStatusCheckRollup(
       summary: `Waiting for PR head to advance from ${observedHeadSha.slice(0, 12)} to ${expectedHeadSha.slice(0, 12)}.`,
     };
   }
-  const entries = Array.isArray(rollupRaw) ? rollupRaw : [];
+  if (!Array.isArray(rollupRaw)) {
+    throw new Error("gh pr view returned malformed non-array statusCheckRollup.");
+  }
   const checks: CiCheckItemRecord[] = [];
   const failingChecks: string[] = [];
   let hasPending = false;
 
-  for (const raw of entries) {
-    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) continue;
+  for (const raw of rollupRaw) {
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+      throw new Error("gh pr view statusCheckRollup contains a non-object entry.");
+    }
     const item = raw as Record<string, unknown>;
     const name =
       typeof item.name === "string" && item.name.trim()
@@ -222,12 +273,21 @@ export function evaluateStatusCheckRollup(
   }
 
   if (checks.length === 0) {
+    if (opts?.allowEmptyChecks === true) {
+      return {
+        headSha: expectedHeadSha,
+        state: "green",
+        checks: [],
+        failingChecks: [],
+        summary: "No status checks reported (explicitly allowed).",
+      };
+    }
     return {
       headSha: expectedHeadSha,
-      state: "green",
+      state: "pending",
       checks: [],
       failingChecks: [],
-      summary: "No status checks reported.",
+      summary: `Waiting for status checks to register on ${expectedHeadSha.slice(0, 12)}.`,
     };
   }
   if (hasPending) {
@@ -259,30 +319,38 @@ export function evaluateStatusCheckRollup(
 
 export class GhPrClient implements PrClient {
   private readonly runGh: GhRunner;
+  private readonly allowEmptyChecks: boolean;
 
-  constructor(opts?: { readonly ghBin?: string; readonly runGh?: GhRunner }) {
+  constructor(opts?: {
+    readonly ghBin?: string;
+    readonly runGh?: GhRunner;
+    readonly allowEmptyChecks?: boolean;
+  }) {
     const ghBin = opts?.ghBin?.trim() || process.env.TSTACK_GH?.trim() || "gh";
     this.runGh = opts?.runGh ?? defaultGhRunner(ghBin);
+    this.allowEmptyChecks = opts?.allowEmptyChecks ?? false;
   }
 
   async findExistingPr(query: {
     readonly repo: string;
     readonly branch: string;
     readonly baseBranch: string;
+    readonly runId?: string;
   }): Promise<PullRequestInfo | null> {
+    const { owner, name } = splitRepoSlug(query.repo);
     const res = this.runGh([
       "pr",
       "list",
       "--repo",
       query.repo,
       "--head",
-      query.branch,
+      `${owner}:${query.branch}`,
       "--base",
       query.baseBranch,
       "--state",
-      "all",
+      "open",
       "--json",
-      "number,url,state,headRefOid,mergeCommit",
+      "number,url,state,headRefOid,headRefName,baseRefName,headRepository,headRepositoryOwner,body,mergeCommit",
       "--limit",
       "20",
     ]);
@@ -295,9 +363,18 @@ export class GhPrClient implements PrClient {
     if (!Array.isArray(items)) {
       throw new Error("gh pr list returned non-array JSON.");
     }
+    const marker = query.runId ? runIdPrMarker(query.runId) : undefined;
     const parsed = items.map(parsePullRequestJson);
-    const open = parsed.find((p) => p.state === "OPEN");
-    return open ?? parsed[0] ?? null;
+    const matched = parsed.find((pr) => {
+      if (pr.state !== "OPEN") return false;
+      if (pr.headRefName !== undefined && pr.headRefName !== query.branch) return false;
+      if (pr.baseRefName !== undefined && pr.baseRefName !== query.baseBranch) return false;
+      if (pr.headRepoOwner !== undefined && pr.headRepoOwner.toLowerCase() !== owner.toLowerCase()) return false;
+      if (pr.headRepoName !== undefined && pr.headRepoName.toLowerCase() !== name.toLowerCase()) return false;
+      if (marker && (!pr.body || !pr.body.includes(marker))) return false;
+      return true;
+    });
+    return matched ?? null;
   }
 
   async createPr(input: {
@@ -307,6 +384,7 @@ export class GhPrClient implements PrClient {
     readonly title: string;
     readonly body: string;
   }): Promise<PullRequestInfo> {
+    const { owner } = splitRepoSlug(input.repo);
     const res = this.runGh(
       [
         "pr",
@@ -314,7 +392,7 @@ export class GhPrClient implements PrClient {
         "--repo",
         input.repo,
         "--head",
-        input.branch,
+        `${owner}:${input.branch}`,
         "--base",
         input.baseBranch,
         "--title",
@@ -400,7 +478,9 @@ export class GhPrClient implements PrClient {
     }
     const parsed = JSON.parse(res.stdout) as { headRefOid?: unknown; statusCheckRollup?: unknown };
     const observedHead = typeof parsed.headRefOid === "string" ? parsed.headRefOid : undefined;
-    return evaluateStatusCheckRollup(parsed.statusCheckRollup, query.headSha, observedHead);
+    return evaluateStatusCheckRollup(parsed.statusCheckRollup, query.headSha, observedHead, {
+      allowEmptyChecks: this.allowEmptyChecks,
+    });
   }
 }
 
@@ -410,7 +490,9 @@ export function defaultGatePath(): string {
 
 /**
  * Merges a PR strictly through `skills/full-send/scripts/gate merge --repo <repo> --pr <N> --method <method>`.
- * NEVER passes `--admin`. Confirms `MERGED` and exact 40-hex `mergeCommitSha` via `PrClient.getPr`.
+ * NEVER passes `--admin`. Verifies local HEAD equals `input.headSha` before invoking `gate merge`,
+ * confirms `MERGED` and exact 40-hex `mergeCommitSha` via `PrClient.getPr`, and requires matching
+ * `headSha` when adopting an already-merged PR on resume.
  */
 export class GateMergeRunner implements MergeRunner {
   private readonly prClient: PrClient;
@@ -435,10 +517,18 @@ export class GateMergeRunner implements MergeRunner {
     if (method !== "merge" && method !== "squash" && method !== "rebase") {
       throw new Error(`Unsupported merge method '${String(method)}'.`);
     }
+    if (!FULL_SHA_RE.test(input.headSha)) {
+      throw new Error(`Invalid expected headSha '${input.headSha}' for gate merge.`);
+    }
 
-    // Idempotent check: if PR is already merged on GitHub, adopt its exact mergeCommitSha.
+    // Idempotent check: if PR is already merged on GitHub for this exact head, adopt its mergeCommitSha.
     const before = await this.prClient.getPr({ repo: input.repo, number: input.prNumber });
     if (before.state === "MERGED") {
+      if (before.headSha !== input.headSha) {
+        throw new Error(
+          `PR #${input.prNumber} is already MERGED at head '${before.headSha}', not expected '${input.headSha}'; refusing to adopt unrelated merge.`,
+        );
+      }
       if (!before.mergeCommitSha || !FULL_SHA_RE.test(before.mergeCommitSha)) {
         throw new Error(
           `PR #${input.prNumber} is already MERGED, but GitHub returned no valid 40-hex mergeCommitSha.`,
@@ -450,6 +540,20 @@ export class GateMergeRunner implements MergeRunner {
         method,
         alreadyMerged: true,
       };
+    }
+
+    // Verify local checkout HEAD matches the journaled headSha before running `gate merge`.
+    const headCheck = Bun.spawnSync(["git", "-C", input.repoRoot, "rev-parse", "HEAD"], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    if (headCheck.exitCode === 0) {
+      const localHead = headCheck.stdout.toString("utf8").trim();
+      if (localHead !== input.headSha) {
+        throw new Error(
+          `Local HEAD (${localHead}) in '${input.repoRoot}' does not match expected merge headSha (${input.headSha}).`,
+        );
+      }
     }
 
     const cmd = [
@@ -465,8 +569,9 @@ export class GateMergeRunner implements MergeRunner {
     ];
     const res = await this.execCmd(cmd, input.repoRoot);
     if (res.exitCode !== 0) {
+      const detail = [res.stderr.trim(), res.stdout.trim()].filter(Boolean).join("\n");
       throw new Error(
-        `gate merge failed for PR #${input.prNumber} (exit ${res.exitCode}): ${(res.stderr || res.stdout).trim()}`,
+        `gate merge failed for PR #${input.prNumber} (exit ${res.exitCode}): ${detail}`,
       );
     }
 
@@ -515,12 +620,19 @@ export function buildPullRequestBody(
 ): string {
   const headSha = opts?.headSha ?? state.headSha ?? state.build?.headSha ?? "unknown";
   const baseBranch = opts?.baseBranch ?? state.baseBranch ?? "main";
-  const latestProof = state.proofs.at(-1);
-  const latestGrade = state.grades.at(-1);
-  const latestSweep = state.sweeps.at(-1);
-  const latestIntegrity = state.integrityRuns.at(-1);
+  const latestProof = state.proofs.filter((p) => p.headSha === headSha).at(-1) ?? state.proofs.at(-1);
+  const latestGrade = state.grades.filter((g) => g.headSha === headSha).at(-1) ?? state.grades.at(-1);
+  const latestSweep = state.sweeps.filter((s) => s.headSha === headSha).at(-1) ?? state.sweeps.at(-1);
+  const latestIntegrity =
+    state.integrityRuns.filter((i) => i.headSha === headSha).at(-1) ?? state.integrityRuns.at(-1);
+  const reviewApprovedForHead =
+    state.reviewLoop?.approved && state.reviewLoop.approved.headSha === headSha
+      ? state.reviewLoop.approved
+      : undefined;
 
   const lines: string[] = [
+    runIdPrMarker(state.runId),
+    "",
     "## Summary",
     "",
     `- **Run ID:** \`${state.runId}\``,
@@ -528,7 +640,7 @@ export function buildPullRequestBody(
     `- **Verbatim Request SHA-256:** \`${state.requestSha256 ?? "unknown"}\``,
     `- **Base Commit:** \`${state.baseSha ?? "unknown"}\` (target branch: \`${baseBranch}\`)`,
     `- **Head Commit:** \`${headSha}\``,
-    `- **Scope Note:** ${OWNER_DECISION_SCOPE_NOTE} (filed via local \`gh\` login and merged via \`skills/full-send/scripts/gate merge --method merge\`).`,
+    `- **Scope Note:** ${OWNER_DECISION_SCOPE_NOTE} (filed via local \`gh\` login; intended to merge via \`skills/full-send/scripts/gate merge --method merge\`).`,
     "",
     "## Verification Summary (Journal-Built)",
     "",
@@ -558,10 +670,10 @@ export function buildPullRequestBody(
         : "not recorded"
     }`,
     `- **Review:** ${
-      state.reviewLoop?.approved
-        ? `APPROVED (round ${state.reviewLoop.approved.round}, head \`${state.reviewLoop.approved.headSha.slice(0, 12)}\`${state.reviewLoop.approved.clearedBySettledDismissals ? ", cleared by verified settled dismissals" : ""})`
+      reviewApprovedForHead
+        ? `APPROVED (round ${reviewApprovedForHead.round}, head \`${reviewApprovedForHead.headSha.slice(0, 12)}\`${reviewApprovedForHead.clearedBySettledDismissals ? ", cleared by verified settled dismissals" : ""})`
         : state.reviewLoop
-          ? `${state.reviewLoop.rounds.length} round(s), not approved`
+          ? `${state.reviewLoop.rounds.length} round(s), not approved for current head \`${headSha.slice(0, 12)}\``
           : "not recorded"
     }`,
     `- **Arbiter Rulings:** ${state.arbiterRulings.length} (${state.settledDismissals.length} settled dismissal(s))`,

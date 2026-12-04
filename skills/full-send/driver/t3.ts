@@ -645,7 +645,8 @@ export async function waitWithStallDetection(
   params: WaitWithStallDetectionParams,
 ): Promise<Record<string, unknown>> {
   const totalTimeoutMs = params.timeoutMs ?? 30_000;
-  const pollCapMs = params.pollCapMs ?? Math.min(30_000, totalTimeoutMs);
+  // T3's t3_thread_wait defaults to / caps slices at 15s; matching that prevents false fast-exit timeouts.
+  const pollCapMs = params.pollCapMs ?? Math.min(15_000, totalTimeoutMs);
   const untilOutput = params.untilOutput ?? true;
   const deadline = Date.now() + totalTimeoutMs;
 
@@ -691,7 +692,8 @@ export async function waitWithStallDetection(
       });
     }
 
-    if (Date.now() >= deadline || elapsedMs < sliceMs * 0.5) {
+    const isSyntheticImmediateTimeout = elapsedMs < Math.min(500, sliceMs * 0.5);
+    if (Date.now() >= deadline || isSyntheticImmediateTimeout) {
       const question =
         `Thread '${params.threadId}'${stageLabel} timed out after waiting for output (status=${inspection.threadStatus ?? "unknown"}, pendingRequestCount=${inspection.pendingRequestCount}). ` +
         `Inspect the thread in T3 Code and run \`fullsend resume <run-id>\` when ready.`;
@@ -707,6 +709,11 @@ export async function waitWithStallDetection(
           params.timeoutMessage ??
           `t3_thread_wait timed out for thread '${params.threadId}' (run=${params.runId ?? "latest"}); run remains resumable.`,
       });
+    }
+
+    // Bounded backoff before next wait slice when T3 returned early while still running.
+    if (elapsedMs < 2_000) {
+      await Bun.sleep(Math.min(500, Math.max(50, deadline - Date.now())));
     }
   }
 }
