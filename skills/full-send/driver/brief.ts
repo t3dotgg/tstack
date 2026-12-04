@@ -1,7 +1,15 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { sha256Bytes, writeFileAtomic } from "./journal.ts";
-import { type CheckerRole, FULL_SHA_RE, isCheckerRole } from "./schemas.ts";
+import {
+  type CheckerRole,
+  type EntryPointSpec,
+  FULL_SHA_RE,
+  isCheckerRole,
+  type KeyGradeMode,
+  type PublicFixtureCase,
+  type RunnerDescriptor,
+} from "./schemas.ts";
 
 export const CLAIMS_HEADING = "Builder's claims: unverified, challenge them";
 export const SETTLED_DISMISSALS_HEADING = "Verified Settled Dismissals (code-owned, third-family arbiter)";
@@ -27,6 +35,7 @@ export interface AssembleBriefParams {
   readonly findingContext?: string;
   readonly builderClaims?: string | ReadonlyArray<string>;
   readonly extraInstructions?: string;
+  readonly keyArbitration?: boolean;
 }
 
 export interface AssembledBrief {
@@ -47,6 +56,7 @@ export interface VerifyBriefIntegrityParams {
   readonly requestPath: string;
   readonly expectedRequestSha256: string;
   readonly role: CheckerRole;
+  readonly baseOnly?: boolean;
 }
 
 export interface VerifiedBrief {
@@ -61,6 +71,107 @@ export interface VerifiedBrief {
 
 function isKeyWriter(role: CheckerRole): boolean {
   return role === "key_writer_a" || role === "key_writer_b";
+}
+
+function isBaseOnlyRole(role: CheckerRole, keyArbitration?: boolean): boolean {
+  return isKeyWriter(role) || (role === "arbiter" && keyArbitration === true);
+}
+
+export function buildKeyOraclePhaseInstructions(params: {
+  readonly gradeMode: KeyGradeMode;
+  readonly entryPoint: EntryPointSpec;
+  readonly rules: ReadonlyArray<string>;
+  readonly publicFixtures: ReadonlyArray<PublicFixtureCase>;
+  readonly generatorOnly?: boolean;
+}): string {
+  const lines = [
+    "### Phase 4b: Executable Oracle & Seeded Input Generator",
+    "",
+    `- Locked grade mode: \`${params.gradeMode}\``,
+    `- Locked entry point: \`${params.entryPoint.kind}\` \`${params.entryPoint.name}\` — \`${params.entryPoint.signature}\``,
+    `- Input schema: ${params.entryPoint.input_schema}`,
+    `- Output schema: ${params.entryPoint.output_schema}`,
+    `- Locked rules: ${params.rules.join(", ")}`,
+    `- Public smoke fixtures (${params.publicFixtures.length}):`,
+    "```json",
+    JSON.stringify(params.publicFixtures, null, 2),
+    "```",
+    "",
+    "Protocol requirements:",
+    "- Choose `language: \"python3\"` (preferred, stdlib only) or `\"bun\"`.",
+    params.generatorOnly
+      ? "- For `old-code-grade`, `oracle_source` may be a minimal pass-through stub implementing the runner protocol below, while `input_gen_source` MUST be a complete deterministic seeded generator."
+      : "- `oracle_source` MUST be a self-contained executable script (no external network/packages) that reads JSON `{\"cases\": [{\"layer\": ..., \"input\": ...}]}` from stdin and writes JSON `{\"status\": \"ok\", \"results\": [{\"ok\": true, \"value\": ...}]}` to stdout with one result per case in exact order, implementing the locked entry point behavior strictly from the verbatim user request.",
+    "- `input_gen_source` MUST be a self-contained executable script accepting `--seed <string> --attempt <int>` (using the seed deterministically via hash/PRNG) and writing JSON `{\"cases\": [{\"layer\": \"...\", \"rule\": \"...\", \"input\": ...}]}` to stdout covering EVERY locked rule ID above with non-trivial edge cases and NO conflicting rules for identical `(layer, input)`.",
+    "- Do NOT write files to the candidate repo; return both scripts in JSON via `t3_submit_output`.",
+  ];
+  return lines.join("\n");
+}
+
+export function buildKeyArbitrationInstructions(params: {
+  readonly proposalASha256: string;
+  readonly proposalBSha256: string;
+  readonly proposalA: unknown;
+  readonly proposalB: unknown;
+}): string {
+  return [
+    "### Key Entry-Point & Spec Arbitration",
+    "",
+    `- Proposal A digest: \`${params.proposalASha256}\``,
+    `- Proposal B digest: \`${params.proposalBSha256}\``,
+    "",
+    "#### Proposal A",
+    "```json",
+    JSON.stringify(params.proposalA, null, 2),
+    "```",
+    "",
+    "#### Proposal B",
+    "```json",
+    JSON.stringify(params.proposalB, null, 2),
+    "```",
+    "",
+    "Instructions:",
+    "- Judge solely from the verbatim user request above, the base commit checkout, and the two proposals.",
+    "- Resolve disagreements on `grade_mode`, `entry_point`, `rules`, `base_runner`, and `public_fixtures`.",
+    "- Return `ruling: \"select_a\"`, `\"select_b\"`, or `\"synthesize\"` with the canonical locked spec, or `\"ambiguous\"` ONLY if the verbatim request has a genuine behavioral ambiguity that cannot be resolved without owner input.",
+    "- Submit exactly one schema-valid JSON answer via `t3_submit_output`.",
+  ].join("\n");
+}
+
+export function buildLockedEntryPointBuilderSection(params: {
+  readonly gradeMode: KeyGradeMode;
+  readonly entryPoint: EntryPointSpec;
+  readonly rules: ReadonlyArray<string>;
+  readonly publicFixtures: ReadonlyArray<PublicFixtureCase>;
+  readonly isTypeScriptRepo?: boolean;
+}): string {
+  const lines = [
+    "### Locked Test Entry Point & Runner Shim (Required)",
+    "",
+    "Before grading, the driver verifies on your committed HEAD that your entry point and runner shim exist, are tracked in git, and speak keytool's JSON protocol:",
+    `- **Grade mode:** \`${params.gradeMode}\``,
+    `- **Entry point (${params.entryPoint.kind}):** \`${params.entryPoint.name}\``,
+    `- **Signature:** \`${params.entryPoint.signature}\``,
+    `- **Input schema:** ${params.entryPoint.input_schema}`,
+    `- **Output schema:** ${params.entryPoint.output_schema}`,
+    `- **Contract rules:** ${params.rules.join(", ")}`,
+    "- **Runner protocol:** your tracked shim reads `{\"cases\": [{\"layer\": \"...\", \"input\": ...}]}` on stdin and writes ONLY `{\"status\": \"ok\", \"results\": [{\"ok\": true, \"value\": ...}]}` to stdout (one result per case in order).",
+    "- **Structured `grade_runner` output:** include `grade_runner: { \"runtime\": \"python3\"|\"bun\"|\"node\"|\"cargo\"|\"swift\", \"entry\": \"<repo-relative tracked path>\", \"argv\": [...] }` in `t3_submit_output` (executed without a shell).",
+  ];
+  if (params.isTypeScriptRepo) {
+    lines.push(
+      "- **TypeScript architecture rule:** place stdin/stdout I/O in a `.ts` file inside the starter's adapter layer (e.g. `src/adapters/grade-runner.ts`), never `.js` and never inside pure logic modules.",
+    );
+  }
+  if (params.publicFixtures.length > 0) {
+    lines.push(
+      "- **Public smoke fixtures** (driver validates your shim against these before hidden commit-then-draw grading):",
+      "```json",
+      JSON.stringify(params.publicFixtures.slice(0, 5), null, 2),
+      "```",
+    );
+  }
+  return lines.join("\n");
 }
 
 function sanitizeClaimText(text: string): string {
@@ -84,8 +195,8 @@ function normalizeClaims(claims: string | ReadonlyArray<string> | undefined): st
 function buildBriefSuffix(params: AssembleBriefParams): string {
   const sections: string[] = [];
 
-  if (isKeyWriter(params.role)) {
-    // Design §3: Answer-key writers get no builder claims at all — request and base repo only.
+  if (isBaseOnlyRole(params.role, params.keyArbitration)) {
+    // Design §3: Answer-key writers and key arbitration get no builder claims at all — request and base repo only.
     const lines = [
       `## Checker Role: ${params.role}`,
       "",
@@ -93,11 +204,16 @@ function buildBriefSuffix(params: AssembleBriefParams): string {
       "",
       "Instructions:",
       "- Judge solely from the verbatim user request above and the repository at the base commit.",
-      "- Decide whether the request defines a deterministic I/O or behavioral contract (`status: \"contract\"`) or not (`status: \"no_contract\"`).",
-      "- When returning `status: \"contract\"`, `oracle_command` must be a self-contained command runnable from the candidate repo root without referencing files created only inside this ephemeral checker checkout.",
-      "- Do not invent unrequested restrictions or rely on any builder interpretation.",
-      "- Submit exactly one schema-valid JSON answer via `t3_submit_output`.",
     ];
+    if (isKeyWriter(params.role)) {
+      lines.push(
+        "- Decide whether the request defines a deterministic I/O or behavioral contract (`status: \"contract\"`) or not (`status: \"no_contract\"`).",
+        "- When `status: \"contract\"`, define a concrete `entry_point` (`kind`, `name`, `signature`, `input_schema`, `output_schema`), select `grade_mode` (`\"oracle-grade\"` for new features or when base has no callable entry point; `\"old-code-grade\"` for ports/regressions with a callable `base_runner` on the base commit), list non-empty rule IDs in `rules`, provide non-empty `public_fixtures` (`{ layer, rule, input_json }`), and set `oracle_command: null` (Phase 4b will author executable oracles against the locked entry point).",
+        "- When `status: \"no_contract\"`, set `oracle_command: null`, `grade_mode: null`, `entry_point: null`, `base_runner: null`, `rules: []`, `public_fixtures: []`.",
+        "- Do not invent unrequested restrictions or rely on any builder interpretation.",
+      );
+    }
+    lines.push("- Submit exactly one schema-valid JSON answer via `t3_submit_output`.");
     if (params.extraInstructions?.trim()) {
       lines.push("", params.extraInstructions.trim());
     }
@@ -190,7 +306,8 @@ export function assembleBrief(params: AssembleBriefParams): AssembledBrief {
   if (!FULL_SHA_RE.test(params.baseSha)) {
     throw new Error(`Invalid baseSha '${params.baseSha}' (expected 40-hex commit SHA).`);
   }
-  if (!isKeyWriter(params.role) && (!params.headSha || !FULL_SHA_RE.test(params.headSha))) {
+  const baseOnly = isBaseOnlyRole(params.role, params.keyArbitration);
+  if (!baseOnly && (!params.headSha || !FULL_SHA_RE.test(params.headSha))) {
     throw new Error(`Role '${params.role}' requires a valid 40-hex headSha.`);
   }
 
@@ -207,8 +324,8 @@ export function assembleBrief(params: AssembleBriefParams): AssembledBrief {
   }
 
   const suffix = buildBriefSuffix(params);
-  if (isKeyWriter(params.role) && suffix.toLowerCase().includes(CLAIMS_HEADING.toLowerCase())) {
-    throw new Error(`Answer-key writer brief (${params.role}) must never contain builder claims.`);
+  if (baseOnly && suffix.toLowerCase().includes(CLAIMS_HEADING.toLowerCase())) {
+    throw new Error(`Answer-key / key-arbitration brief (${params.role}) must never contain builder claims.`);
   }
 
   const briefBytes = Buffer.concat([requestBytes, Buffer.from(suffix, "utf8")]);
@@ -233,11 +350,13 @@ function extractBriefCommitShas(
   suffixText: string,
   role: CheckerRole,
   briefPath: string,
+  baseOnly?: boolean,
 ): { readonly baseSha: string; readonly headSha?: string } {
+  const isBaseOnly = isBaseOnlyRole(role, baseOnly);
   const claimsMarker = `\n## ${CLAIMS_HEADING}`;
   const claimsIdx = suffixText.indexOf(claimsMarker);
   const contextText = claimsIdx === -1 ? suffixText : suffixText.slice(0, claimsIdx);
-  const basePattern = isKeyWriter(role)
+  const basePattern = isBaseOnly
     ? /^Base commit: `([0-9a-f]{40})`$/mu
     : /^- Base commit: `([0-9a-f]{40})`$/mu;
   const baseMatch = contextText.match(basePattern);
@@ -246,7 +365,7 @@ function extractBriefCommitShas(
   }
   const baseSha = baseMatch[1];
 
-  if (isKeyWriter(role)) {
+  if (isBaseOnly) {
     return { baseSha };
   }
   const headMatch = contextText.match(/^- Head commit: `([0-9a-f]{40})`$/mu);
@@ -297,14 +416,15 @@ export function verifyBriefIntegrity(params: VerifyBriefIntegrityParams): Verifi
     throw new Error(`Brief '${params.briefPath}' is missing the required separator immediately after the verbatim request.`);
   }
 
+  const isBaseOnly = isBaseOnlyRole(params.role, params.baseOnly);
   const suffixText = briefBytes.subarray(requestBytes.byteLength).toString("utf8");
-  if (isKeyWriter(params.role)) {
+  if (isBaseOnly) {
     if (suffixText.toLowerCase().includes(CLAIMS_HEADING.toLowerCase())) {
       throw new Error(`Answer-key writer brief '${params.briefPath}' contains forbidden builder claims heading.`);
     }
   }
 
-  const boundShas = extractBriefCommitShas(suffixText, params.role, params.briefPath);
+  const boundShas = extractBriefCommitShas(suffixText, params.role, params.briefPath, isBaseOnly);
 
   return {
     briefSha256: actualBriefSha,

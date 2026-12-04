@@ -717,7 +717,8 @@ def cmd_record(args: argparse.Namespace) -> int:
                     or getattr(args, 'model_a', None) or getattr(args, 'oracle_b', None)
                     or getattr(args, 'model_b', None) or getattr(args, 'base_runner', None)
                     or getattr(args, 'base_ref', None) or getattr(args, 'inputs', None)
-                    or getattr(args, 'input_gen', None) or getattr(args, 'require_rules', None)):
+                    or getattr(args, 'input_gen', None) or getattr(args, 'require_rules', None)
+                    or getattr(args, 'oracle_files', None)):
                 die('pass either --skip-reason or grading flags, not both')
             reason = args.skip_reason.strip()
             if not reason:
@@ -769,6 +770,9 @@ def cmd_record(args: argparse.Namespace) -> int:
                 grade_cmd += ['--require-rules', args.require_rules]
             if args.files:
                 grade_cmd += ['--files', *args.files]
+                oracle_files = getattr(args, 'oracle_files', None)
+                if grade_mode == 'oracle-grade' and oracle_files:
+                    grade_cmd += ['--oracle-files', *oracle_files]
             grade_cmd += ['--json']
             gproc = run(grade_cmd)
             if gproc.returncode != 0:
@@ -1468,6 +1472,7 @@ def main(argv: list[str] | None = None) -> int:
     ra.add_argument('--require-rules', help='comma-separated contract rule IDs that inputs must cover (oracle-grade / old-code-grade)')
     ra.add_argument('--runner', help='deterministic JSON runner command passed to keytool.py')
     ra.add_argument('--files', nargs='+', help='tracked repo files covered by the answer-key grade')
+    ra.add_argument('--oracle-files', nargs='*', help='oracle script paths outside the repo for oracle-grade copy/independence checks')
     ra.add_argument('--manifest', help='optional layers.json manifest verified via keytool.py check-layers')
     ra.add_argument('--redraw-cmd', help='optional redraw generator command passed to keytool.py grade')
     ra.add_argument('--attempt', type=int, default=1, help='attempt number for keytool.py')

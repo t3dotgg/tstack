@@ -2255,6 +2255,37 @@ class GateTests(unittest.TestCase):
         self.assertEqual(chk2.returncode, 0, checks2)
         self.assertEqual(checks2['answer_key'][0], 'PASS', checks2)
 
+    def test_answer_key_oracle_files_forwarded_and_rejected_with_skip(self) -> None:
+        f = self.world()
+        head = f.head()
+        fake_kt = f.root / 'fake_keytool_of.py'
+        oa = f.root / 'oracle_a.py'
+        ob = f.root / 'oracle_b.py'
+        oa.write_text('print("{}")\n')
+        ob.write_text('print("{}")\n')
+        inputs_file = f.root / 'inputs.json'
+        inputs_file.write_text('{"cases": []}\n')
+        fake_kt.write_text(
+            'import json, sys\n'
+            'args = sys.argv[1:]\n'
+            'idx = args.index("--oracle-files")\n'
+            f'assert args[idx + 1:idx + 3] == [{str(oa)!r}, {str(ob)!r}], args\n'
+            f'print(json.dumps({{"accepted": True, "commit_sha": {head!r}, "inputs_sha256": "c" * 64, "failing_rules": [], "attempt": 1, "canary_leaked": False}}))\n'
+        )
+        env = f.env()
+        env['TSTACK_ANSWER_KEY_TOOL'] = str(fake_kt)
+        bad_skip = f.gate('record', 'answer-key', '--skip-reason', 'not allowed', '--oracle-files', str(oa), env=env)
+        self.assertEqual(bad_skip.returncode, 2, bad_skip.stdout + bad_skip.stderr)
+        proc = f.gate(
+            'record', 'answer-key', '--grade-mode', 'oracle-grade',
+            '--oracle-a', 'echo oa', '--model-a', 'gpt-6.2-sol',
+            '--oracle-b', 'echo ob', '--model-b', 'gemini-4-neon',
+            '--runner', 'echo cand', '--inputs', str(inputs_file),
+            '--files', 'app.py', '--oracle-files', str(oa), str(ob),
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()

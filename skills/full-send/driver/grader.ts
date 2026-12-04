@@ -1,10 +1,17 @@
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { createIsolatedCheckout } from "./checker.ts";
 import type { ModelFamily } from "./lock.ts";
-import { FULL_SHA_RE } from "./schemas.ts";
+import {
+  FULL_SHA_RE,
+  type PublicFixtureCase,
+  type RunnerDescriptor,
+  runnerDescriptorToExecArgv,
+  validateRunnerDescriptor,
+} from "./schemas.ts";
 
 export interface OracleSpec {
   readonly id: string;
@@ -25,6 +32,7 @@ export interface GradeRequest {
   readonly keyPath?: string;
   readonly keySha256?: string;
   readonly oracles: ReadonlyArray<OracleSpec>;
+  readonly oracleFiles?: ReadonlyArray<string>;
   readonly requiredRules?: ReadonlyArray<string>;
   readonly trackedFiles: ReadonlyArray<string>;
   readonly attempt: number;
@@ -273,6 +281,9 @@ export class KeytoolGrader implements Grader {
     }
     if (request.trackedFiles.length > 0) {
       args.push("--files", ...request.trackedFiles);
+      if (mode === "oracle-grade" && request.oracleFiles && request.oracleFiles.length > 0) {
+        args.push("--oracle-files", ...request.oracleFiles);
+      }
     }
     const receiptPath = this.opts.receiptOutDir
       ? join(this.opts.receiptOutDir, `grade-attempt-${request.attempt}-${request.headCommitSha.slice(0, 12)}.json`)
@@ -370,5 +381,175 @@ export class KeytoolGrader implements Grader {
 
     assertCommitLockedGradeResult(request, result);
     return result;
+  }
+}
+
+export type JsonProtocolCheckResult =
+  | { readonly ok: true; readonly values: ReadonlyArray<unknown> }
+  | { readonly ok: false; readonly reason: string };
+
+/**
+ * Runs a keytool-compatible JSON runner or oracle directly via execv (NO shell),
+ * feeding `{ cases: [{ layer, input }, ...] }` on stdin and validating
+ * `{ status: "ok", results: [{ ok: true, value: ... }, ...] }` on stdout.
+ */
+export async function runJsonProtocolCommand(params: {
+  readonly argv: ReadonlyArray<string>;
+  readonly cwd: string;
+  readonly fixtures: ReadonlyArray<PublicFixtureCase>;
+  readonly timeoutMs?: number;
+  readonly label?: string;
+}): Promise<JsonProtocolCheckResult> {
+  const label = params.label ?? "runner";
+  if (params.argv.length === 0) {
+    return { ok: false, reason: `${label} argv is empty.` };
+  }
+  if (params.fixtures.length === 0) {
+    return { ok: false, reason: `${label} probe requires at least one public fixture.` };
+  }
+  const payload = JSON.stringify({
+    cases: params.fixtures.map((f) => ({ layer: f.layer, input: f.input })),
+  });
+  const timeoutMs = params.timeoutMs ?? 30_000;
+
+  let proc: ReturnType<typeof Bun.spawn>;
+  try {
+    proc = Bun.spawn([...params.argv], {
+      cwd: params.cwd,
+      stdin: Buffer.from(payload, "utf8"),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      reason: `Failed to spawn ${label} (${params.argv[0]}): ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    try {
+      proc.kill();
+    } catch {
+      // ignore kill error
+    }
+  }, timeoutMs);
+
+  let exitCode: number;
+  let stdout = "";
+  let stderr = "";
+  try {
+    const [code, outText, errText] = await Promise.all([
+      proc.exited,
+      proc.stdout ? new Response(proc.stdout).text() : Promise.resolve(""),
+      proc.stderr ? new Response(proc.stderr).text() : Promise.resolve(""),
+    ]);
+    exitCode = code;
+    stdout = outText;
+    stderr = errText;
+  } finally {
+    clearTimeout(timer);
+  }
+
+  if (timedOut) {
+    return { ok: false, reason: `${label} timed out after ${timeoutMs}ms.` };
+  }
+  if (exitCode !== 0) {
+    const detail = (stderr || stdout).trim().slice(0, 400);
+    return { ok: false, reason: `${label} exited ${exitCode}${detail ? `: ${detail}` : ""}` };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stdout.trim());
+  } catch (err) {
+    return {
+      ok: false,
+      reason: `${label} wrote non-JSON stdout (${err instanceof Error ? err.message : String(err)}): ${stdout.trim().slice(0, 200)}`,
+    };
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return { ok: false, reason: `${label} stdout must be a JSON object.` };
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (obj.status !== "ok") {
+    return { ok: false, reason: `${label} returned status '${String(obj.status)}' (expected 'ok').` };
+  }
+  if (!Array.isArray(obj.results) || obj.results.length !== params.fixtures.length) {
+    return {
+      ok: false,
+      reason: `${label} returned ${Array.isArray(obj.results) ? obj.results.length : "non-array"} result(s), expected ${params.fixtures.length}.`,
+    };
+  }
+  const values: unknown[] = [];
+  for (let i = 0; i < obj.results.length; i += 1) {
+    const item = obj.results[i];
+    if (typeof item !== "object" || item === null || Array.isArray(item)) {
+      return { ok: false, reason: `${label} results[${i}] must be a JSON object.` };
+    }
+    const r = item as Record<string, unknown>;
+    if (r.ok !== true) {
+      return {
+        ok: false,
+        reason: `${label} results[${i}] reported ok=${String(r.ok)}${typeof r.error === "string" ? ` (${r.error})` : ""}.`,
+      };
+    }
+    if (!("value" in r)) {
+      return { ok: false, reason: `${label} results[${i}] is missing required 'value' field.` };
+    }
+    values.push(r.value);
+  }
+  return { ok: true, values };
+}
+
+/**
+ * Verifies a candidate or base runner shim on an exact committed git SHA:
+ * 1) `runner` validates cleanly against RunnerDescriptor rules (safe runtime, repo-relative entry, safe argv)
+ * 2) `runner.entry` exists as a tracked blob on `commitSha` (`git cat-file -e <commitSha>:<entry>`)
+ * 3) Running `[runtime, ...argv]` in a clean isolated checkout of `commitSha` (NO shell) speaks the
+ *    exact `keytool.py` JSON protocol across all `fixtures`.
+ */
+export async function verifyRunnerShimOnCommit(params: {
+  readonly repoRoot: string;
+  readonly commitSha: string;
+  readonly workRoot: string;
+  readonly runner: RunnerDescriptor;
+  readonly fixtures: ReadonlyArray<PublicFixtureCase>;
+  readonly timeoutMs?: number;
+  readonly label?: string;
+}): Promise<JsonProtocolCheckResult> {
+  const label = params.label ?? "candidate runner shim";
+  if (!FULL_SHA_RE.test(params.commitSha)) {
+    return { ok: false, reason: `Invalid commit SHA '${params.commitSha}' for ${label} verification.` };
+  }
+  const errors: string[] = [];
+  const validated = validateRunnerDescriptor(params.runner, label, errors);
+  if (errors.length > 0 || !validated) {
+    return { ok: false, reason: errors.join("; ") || `Invalid ${label} descriptor.` };
+  }
+  const cat = Bun.spawnSync(["git", "cat-file", "-e", `${params.commitSha}:${validated.entry}`], {
+    cwd: params.repoRoot,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  if (cat.exitCode !== 0) {
+    return {
+      ok: false,
+      reason: `${label} entry '${validated.entry}' is missing or untracked on commit ${params.commitSha.slice(0, 12)}.`,
+    };
+  }
+  const checkout = createIsolatedCheckout(params.repoRoot, params.commitSha, params.workRoot);
+  try {
+    return await runJsonProtocolCommand({
+      argv: runnerDescriptorToExecArgv(validated),
+      cwd: checkout.checkoutDir,
+      fixtures: params.fixtures,
+      timeoutMs: params.timeoutMs,
+      label: `${label} (${validated.entry})`,
+    });
+  } finally {
+    rmSync(checkout.checkoutDir, { recursive: true, force: true });
   }
 }

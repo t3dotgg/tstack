@@ -46,7 +46,7 @@ export interface CheckerBriefRef {
   readonly requestSha256: string;
 }
 
-export interface RunCheckerParams<R extends CheckerRole = CheckerRole> {
+export interface RunCheckerParams<R extends CheckerRole = CheckerRole, Out = CheckerOutputByRole[R]> {
   readonly runId: string;
   readonly runDir: string;
   readonly requestPath?: string;
@@ -64,9 +64,12 @@ export interface RunCheckerParams<R extends CheckerRole = CheckerRole> {
   readonly timeoutMs?: number;
   readonly waitPollTimeoutMs?: number;
   readonly runtimeMode?: "approval-required" | "auto";
+  readonly baseOnly?: boolean;
+  readonly outputSchemaOverride?: Record<string, unknown>;
+  readonly validateOutputOverride?: (raw: unknown) => Out;
 }
 
-export interface RunCheckerResult<R extends CheckerRole = CheckerRole> {
+export interface RunCheckerResult<R extends CheckerRole = CheckerRole, Out = CheckerOutputByRole[R]> {
   readonly role: R;
   readonly briefId: string;
   readonly briefSha256: string;
@@ -79,7 +82,7 @@ export interface RunCheckerResult<R extends CheckerRole = CheckerRole> {
   readonly provider: string;
   readonly model: string;
   readonly reattached: boolean;
-  readonly output: CheckerOutputByRole[R];
+  readonly output: Out;
 }
 
 const SUBMIT_OUTPUT_TOOL_RE = /(?:^|[.:/_-])t3_submit_output$/u;
@@ -542,6 +545,7 @@ function evaluateSubmissionActivityItem(
   targetRunId: string,
   role: CheckerRole,
   expectedOutput: unknown,
+  validateOutput: (raw: unknown) => unknown,
 ): SubmissionCheckVerdict {
   if (item.status !== "completed" || item.isError === true) return "rejected";
   if (item.type === "output_submitted") {
@@ -600,7 +604,7 @@ function evaluateSubmissionActivityItem(
       let decoded: unknown;
       try {
         decoded = JSON.parse(rawJson);
-        validateCheckerOutput(role, decoded);
+        validateOutput(decoded);
       } catch {
         return "rejected";
       }
@@ -617,6 +621,7 @@ async function verifySingleAcceptedSubmission(
   threadId: string,
   runId: string | undefined,
   expectedOutput: unknown,
+  validateOutput: (raw: unknown) => unknown,
 ): Promise<void> {
   let afterPosition = -1;
   const seenPositions = new Set<number>();
@@ -656,7 +661,7 @@ async function verifySingleAcceptedSubmission(
       if (fullText === undefined) {
         fullText = await readFullActivityItemText(client, threadId, item);
       }
-      const verdict = evaluateSubmissionActivityItem(item, fullText, targetRunId, role, expectedOutput);
+      const verdict = evaluateSubmissionActivityItem(item, fullText, targetRunId, role, expectedOutput, validateOutput);
       if (verdict === "accepted") {
         acceptedCount += 1;
       } else if (verdict === "ambiguous") {
@@ -749,10 +754,14 @@ async function cleanupCheckerResources(
   }
 }
 
-export async function runChecker<R extends CheckerRole>(
-  params: RunCheckerParams<R>,
-): Promise<RunCheckerResult<R>> {
+export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRole[R]>(
+  params: RunCheckerParams<R, Out>,
+): Promise<RunCheckerResult<R, Out>> {
   const { role, commitSha, brief, lock, capabilities, client } = params;
+  const validateOutput = (raw: unknown): Out =>
+    params.validateOutputOverride ? params.validateOutputOverride(raw) : (validateCheckerOutput(role, raw) as unknown as Out);
+  const effectiveOutputSchema = params.outputSchemaOverride ?? getCheckerOutputSchema(role);
+  const isBaseOnly = isKeyWriterRole(role) || params.baseOnly === true;
   if (!isCheckerRole(role)) {
     throw new Error(`Role '${String(role)}' is not a valid checker role.`);
   }
@@ -789,6 +798,7 @@ export async function runChecker<R extends CheckerRole>(
     requestPath,
     expectedRequestSha256: brief.requestSha256,
     role,
+    baseOnly: isBaseOnly,
   });
 
   const effectiveBaseSha = verified.baseSha;
@@ -797,7 +807,7 @@ export async function runChecker<R extends CheckerRole>(
       `Caller baseSha '${params.baseSha}' disagrees with verified brief baseSha '${effectiveBaseSha}'.`,
     );
   }
-  const expectedCommitSha = isKeyWriterRole(role) ? verified.baseSha : verified.headSha!;
+  const expectedCommitSha = isBaseOnly ? verified.baseSha : verified.headSha!;
   if (commitSha !== expectedCommitSha) {
     throw new Error(
       `Caller commitSha '${commitSha}' disagrees with verified brief commit '${expectedCommitSha}' for role '${role}'.`,
@@ -834,8 +844,10 @@ export async function runChecker<R extends CheckerRole>(
       );
     }
     if (existing.status === "completed") {
-      const validated = validateCheckerOutput(role, existing.output);
-      assertOutputMatchesBoundShas(role, validated, effectiveBaseSha, commitSha);
+      const validated = validateOutput(existing.output);
+      if (!params.validateOutputOverride) {
+        assertOutputMatchesBoundShas(role, validated as unknown as CheckerOutputByRole[CheckerRole], effectiveBaseSha, commitSha);
+      }
       if (!existing.cleanedUp && (existing.projectId || existing.checkoutDir)) {
         await cleanupCheckerResources(client, journalPath, params.runId, clientRequestId, {
           role,
@@ -944,7 +956,7 @@ export async function runChecker<R extends CheckerRole>(
         runtimeMode: params.runtimeMode ?? "auto",
         workspaceStrategy: { type: "root" },
         clientRequestId,
-        outputSchema: getCheckerOutputSchema(role),
+        outputSchema: effectiveOutputSchema,
         message: verified.briefText,
       });
       if (launched.deduplicated === true) reattached = true;
@@ -1003,10 +1015,12 @@ export async function runChecker<R extends CheckerRole>(
 
     const effectiveRunId =
       typeof waited.runId === "string" && waited.runId.trim() ? waited.runId.trim() : threadRunId;
-    await verifySingleAcceptedSubmission(client, role, threadId, effectiveRunId, waited.output);
+    await verifySingleAcceptedSubmission(client, role, threadId, effectiveRunId, waited.output, validateOutput);
 
-    const validated = validateCheckerOutput(role, waited.output);
-    assertOutputMatchesBoundShas(role, validated, effectiveBaseSha, commitSha);
+    const validated = validateOutput(waited.output);
+    if (!params.validateOutputOverride) {
+      assertOutputMatchesBoundShas(role, validated as unknown as CheckerOutputByRole[CheckerRole], effectiveBaseSha, commitSha);
+    }
 
     // Post-run belt-and-suspenders check that brief and request remained untouched on disk.
     verifyBriefIntegrity({
@@ -1015,6 +1029,7 @@ export async function runChecker<R extends CheckerRole>(
       requestPath,
       expectedRequestSha256: brief.requestSha256,
       role,
+      baseOnly: isBaseOnly,
     });
 
     appendNextCheckerJournal(journalPath, params.runId, "checker_completed", clientRequestId, {

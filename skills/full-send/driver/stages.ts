@@ -1,4 +1,5 @@
-import { existsSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   assertThirdFamilyArbiter,
@@ -11,14 +12,21 @@ import {
   resolveDisputesWithArbiter,
   UpheldBlockerRedisputeError,
 } from "./arbiter.ts";
-import { assembleBrief, verifyBriefIntegrity } from "./brief.ts";
+import {
+  assembleBrief,
+  buildKeyArbitrationInstructions,
+  buildKeyOraclePhaseInstructions,
+  verifyBriefIntegrity,
+} from "./brief.ts";
 import { runChecker } from "./checker.ts";
+import { runJsonProtocolCommand, verifyRunnerShimOnCommit } from "./grader.ts";
 import {
   appendNextJournalEntry,
   type ArbiterRulingRecord,
   type KeyStageDecision,
   type KeyStageRecord,
   type KeyWriterDecisionSummary,
+  type LockedKeySpecRecord,
   parseJournalFile,
   type PersistedReviewContext,
   type RecordedDecisionRecord,
@@ -32,12 +40,25 @@ import {
   type BuilderFindingResponse,
   type BuilderReplyOutput,
   BuilderReplyValidationError,
+  type EntryPointSpec,
+  entryPointsEqual,
   FULL_SHA_RE,
   getBuilderReplyOutputSchema,
+  getKeyArbitrationOutputSchema,
+  getKeyOracleAuthorOutputSchema,
+  type KeyGradeMode,
+  type KeyOracleAuthorOutput,
+  normalizeRuleIds,
+  type OracleLanguage,
+  type PublicFixtureCase,
   type ReviewerFinding,
   type ReviewerOutput,
+  rulesEqual,
+  type RunnerDescriptor,
   validateBuilderReply,
   validateCheckerOutput,
+  validateKeyArbitrationOutput,
+  validateKeyOracleAuthorOutput,
 } from "./schemas.ts";
 import { type McpToolCaller, type OrchestratorCapabilities, waitWithStallDetection } from "./t3.ts";
 
@@ -89,6 +110,7 @@ export type RunKeyStageResult =
       readonly keyWriterA: KeyWriterDecisionSummary;
       readonly keyWriterB: KeyWriterDecisionSummary;
       readonly oracles: ReadonlyArray<KeyOracleSpec>;
+      readonly lockedSpec?: LockedKeySpecRecord;
       readonly replayed: boolean;
     }
   | {
@@ -97,6 +119,15 @@ export type RunKeyStageResult =
       readonly requestSha256: string;
       readonly keyWriterA: KeyWriterDecisionSummary;
       readonly keyWriterB: KeyWriterDecisionSummary;
+      readonly replayed: boolean;
+    }
+  | {
+      readonly status: "key_spec_ambiguous";
+      readonly baseSha: string;
+      readonly requestSha256: string;
+      readonly keyWriterA: KeyWriterDecisionSummary;
+      readonly keyWriterB: KeyWriterDecisionSummary;
+      readonly reason: string;
       readonly replayed: boolean;
     };
 
@@ -313,6 +344,195 @@ function decideKeyStage(
   return "key_writer_disagreement";
 }
 
+function assertThirdFamilyKeyArbiter(lock: LockFile): void {
+  const arbiter = lock.roles.arbiter;
+  const writerA = lock.roles.key_writer_a;
+  const writerB = lock.roles.key_writer_b;
+  if (!arbiter) {
+    throw new Error("Lock file must define 'arbiter' to arbitrate key-writer entry-point disagreements.");
+  }
+  assertRoleFamilyConsistent("arbiter", arbiter.model, arbiter.family);
+  if (arbiter.family === writerA.family || arbiter.family === writerB.family) {
+    throw new Error(
+      `Third-family arbiter violation for key stage: arbiter family '${arbiter.family}' must differ from both key_writer_a ('${writerA.family}') and key_writer_b ('${writerB.family}').`,
+    );
+  }
+}
+
+function sha256Text(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(obj[k])}`).join(",")}}`;
+}
+
+function quotePosixArg(arg: string): string {
+  if (/^[A-Za-z0-9_./:@%+=,-]+$/u.test(arg)) return arg;
+  return `'${arg.replace(/'/gu, "'\"'\"'")}'`;
+}
+
+function formatScriptCommand(language: OracleLanguage, scriptPath: string): string {
+  return `${language} ${quotePosixArg(scriptPath)}`;
+}
+
+function runnerDescriptorsEqual(a: RunnerDescriptor | undefined, b: RunnerDescriptor | undefined): boolean {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  if (a.runtime !== b.runtime || a.entry !== b.entry || a.argv.length !== b.argv.length) return false;
+  return a.argv.every((arg, i) => arg === b.argv[i]);
+}
+
+function mergePublicFixtures(
+  first: ReadonlyArray<PublicFixtureCase>,
+  second: ReadonlyArray<PublicFixtureCase>,
+): PublicFixtureCase[] {
+  const seen = new Set<string>();
+  const merged: PublicFixtureCase[] = [];
+  for (const item of [...first, ...second]) {
+    const key = `${item.layer}\0${canonicalJson(item.input)}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push(item);
+  }
+  return merged;
+}
+
+function buildInputGenWrapperSource(
+  generators: ReadonlyArray<{ readonly runtime: OracleLanguage; readonly scriptPath: string }>,
+  requiredRules: ReadonlyArray<string>,
+): string {
+  return [
+    "#!/usr/bin/env python3",
+    "import argparse",
+    "import json",
+    "import subprocess",
+    "import sys",
+    "",
+    `GENERATORS = ${JSON.stringify(generators.map((g) => [g.runtime, g.scriptPath]))}`,
+    `REQUIRED_RULES = ${JSON.stringify([...requiredRules])}`,
+    "",
+    "def main() -> int:",
+    "    ap = argparse.ArgumentParser()",
+    "    ap.add_argument('--seed', required=True)",
+    "    ap.add_argument('--attempt', required=True)",
+    "    args = ap.parse_args()",
+    "    merged = []",
+    "    seen: dict[tuple[str, str], str] = {}",
+    "    seen_rules: set[str] = set()",
+    "    for cmd in GENERATORS:",
+    "        proc = subprocess.run([*cmd, '--seed', str(args.seed), '--attempt', str(args.attempt)], capture_output=True, text=True)",
+    "        if proc.returncode != 0:",
+    "            sys.stderr.write(f'generator {cmd} exited {proc.returncode}: {proc.stderr or proc.stdout}\\n')",
+    "            return 2",
+    "        raw = json.loads(proc.stdout)",
+    "        cases = raw.get('cases') if isinstance(raw, dict) else raw",
+    "        if not isinstance(cases, list):",
+    "            sys.stderr.write(f'generator {cmd} did not return a JSON list or {{\"cases\": [...]}}\\n')",
+    "            return 2",
+    "        for c in cases:",
+    "            if not isinstance(c, dict):",
+    "                sys.stderr.write('generator case must be an object\\n')",
+    "                return 2",
+    "            layer = str(c.get('layer') or '').strip()",
+    "            rule = str(c.get('rule') or '').strip()",
+    "            if not layer or not rule or 'input' not in c:",
+    "                sys.stderr.write('generator case missing layer, rule, or input\\n')",
+    "                return 2",
+    "            key = (layer, json.dumps(c['input'], sort_keys=True, separators=(',', ':')))",
+    "            if key in seen:",
+    "                if seen[key] != rule:",
+    "                    sys.stderr.write(f'conflicting rules {seen[key]!r} vs {rule!r} for same (layer, input)\\n')",
+    "                    return 2",
+    "                continue",
+    "            seen[key] = rule",
+    "            seen_rules.add(rule)",
+    "            merged.append({'layer': layer, 'rule': rule, 'input': c['input']})",
+    "    missing = [r for r in REQUIRED_RULES if r not in seen_rules]",
+    "    if missing:",
+    "        sys.stderr.write(f'input generator did not cover required rules: {missing}\\n')",
+    "        return 2",
+    "    print(json.dumps({'cases': merged}))",
+    "    return 0",
+    "",
+    "if __name__ == '__main__':",
+    "    sys.exit(main())",
+    "",
+  ].join("\n");
+}
+
+async function smokeTestInputGenWrapper(
+  wrapperPath: string,
+  requiredRules: ReadonlyArray<string>,
+  timeoutMs = 30_000,
+): Promise<void> {
+  const proc = Bun.spawn(["python3", wrapperPath, "--seed", "smoke", "--attempt", "1"], {
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    try {
+      proc.kill();
+    } catch {
+      // ignore
+    }
+  }, timeoutMs);
+  let exitCode: number;
+  let stdout = "";
+  let stderr = "";
+  try {
+    const [code, outText, errText] = await Promise.all([
+      proc.exited,
+      proc.stdout ? new Response(proc.stdout).text() : Promise.resolve(""),
+      proc.stderr ? new Response(proc.stderr).text() : Promise.resolve(""),
+    ]);
+    exitCode = code;
+    stdout = outText;
+    stderr = errText;
+  } finally {
+    clearTimeout(timer);
+  }
+  if (timedOut) {
+    throw new Error(`Input generator smoke test timed out after ${timeoutMs}ms.`);
+  }
+  if (exitCode !== 0) {
+    throw new Error(
+      `Input generator smoke test failed (exit ${exitCode}): ${(stderr || stdout).trim().slice(0, 400)}`,
+    );
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stdout.trim());
+  } catch (err) {
+    throw new Error(
+      `Input generator smoke test emitted invalid JSON: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  const cases =
+    typeof parsed === "object" && parsed !== null && Array.isArray((parsed as { cases?: unknown }).cases)
+      ? ((parsed as { cases: unknown[] }).cases)
+      : null;
+  if (!cases || cases.length === 0) {
+    throw new Error("Input generator smoke test returned zero cases.");
+  }
+  const covered = new Set<string>();
+  for (const c of cases) {
+    if (typeof c === "object" && c !== null && typeof (c as { rule?: unknown }).rule === "string") {
+      covered.add(((c as { rule: string }).rule).trim());
+    }
+  }
+  const missing = requiredRules.filter((r) => !covered.has(r));
+  if (missing.length > 0) {
+    throw new Error(`Input generator smoke test missed locked rules: ${missing.join(", ")}.`);
+  }
+}
+
 function buildKeyStageResult(
   decision: KeyStageDecision,
   baseSha: string,
@@ -320,13 +540,46 @@ function buildKeyStageResult(
   keyWriterA: KeyWriterDecisionSummary,
   keyWriterB: KeyWriterDecisionSummary,
   replayed: boolean,
+  lockedSpec?: LockedKeySpecRecord,
+  ambiguityReason?: string,
 ): RunKeyStageResult {
   if (decision === "skipped_no_contract") {
     return { status: "skipped_no_contract", baseSha, requestSha256, keyWriterA, keyWriterB, replayed };
   }
+  if (decision === "key_spec_ambiguous") {
+    return {
+      status: "key_spec_ambiguous",
+      baseSha,
+      requestSha256,
+      keyWriterA,
+      keyWriterB,
+      reason: ambiguityReason ?? "Third-family arbiter ruled the entry point or contract specification ambiguous.",
+      replayed,
+    };
+  }
   if (decision === "contract_required") {
-    if (!keyWriterA.oracleCommand || !keyWriterB.oracleCommand) {
+    const isOldCode = lockedSpec?.gradeMode === "old-code-grade";
+    if (!isOldCode && (!keyWriterA.oracleCommand || !keyWriterB.oracleCommand)) {
       throw new Error("Contract-required key stage decision is missing an oracle command.");
+    }
+    const oracles: KeyOracleSpec[] = [];
+    if (keyWriterA.oracleCommand) {
+      oracles.push({
+        role: "key_writer_a",
+        family: keyWriterA.family,
+        oracleCommand: keyWriterA.oracleCommand,
+        rules: lockedSpec ? lockedSpec.rules : keyWriterA.rules,
+        reason: keyWriterA.reason,
+      });
+    }
+    if (keyWriterB.oracleCommand) {
+      oracles.push({
+        role: "key_writer_b",
+        family: keyWriterB.family,
+        oracleCommand: keyWriterB.oracleCommand,
+        rules: lockedSpec ? lockedSpec.rules : keyWriterB.rules,
+        reason: keyWriterB.reason,
+      });
     }
     return {
       status: "contract_required",
@@ -334,22 +587,8 @@ function buildKeyStageResult(
       requestSha256,
       keyWriterA,
       keyWriterB,
-      oracles: [
-        {
-          role: "key_writer_a",
-          family: keyWriterA.family,
-          oracleCommand: keyWriterA.oracleCommand,
-          rules: keyWriterA.rules,
-          reason: keyWriterA.reason,
-        },
-        {
-          role: "key_writer_b",
-          family: keyWriterB.family,
-          oracleCommand: keyWriterB.oracleCommand,
-          rules: keyWriterB.rules,
-          reason: keyWriterB.reason,
-        },
-      ],
+      oracles,
+      ...(lockedSpec ? { lockedSpec } : {}),
       replayed,
     };
   }
@@ -383,7 +622,8 @@ function assertReplayedKeyStageValid(
     );
   }
   const expectedDecision = decideKeyStage(record.keyWriterA.status, record.keyWriterB.status);
-  if (record.decision !== expectedDecision) {
+  const allowedAmbiguous = expectedDecision === "contract_required" && record.decision === "key_spec_ambiguous";
+  if (record.decision !== expectedDecision && !allowedAmbiguous) {
     throw new Error(
       `Journaled key_stage_decided decision '${record.decision}' disagrees with writer statuses (${record.keyWriterA.status}/${record.keyWriterB.status} -> '${expectedDecision}').`,
     );
@@ -441,7 +681,61 @@ async function runOneKeyWriter(
     oracleCommand: checked.output.oracle_command,
     rules: checked.output.rules,
     reason: checked.output.reason,
+    ...(checked.output.grade_mode ? { gradeMode: checked.output.grade_mode } : {}),
+    ...(checked.output.entry_point ? { entryPoint: checked.output.entry_point } : {}),
+    ...(checked.output.base_runner ? { baseRunner: checked.output.base_runner } : {}),
+    ...(checked.output.public_fixtures && checked.output.public_fixtures.length > 0
+      ? { publicFixtures: checked.output.public_fixtures }
+      : {}),
   };
+}
+
+async function runKeyOracleAuthor(
+  role: "key_writer_a" | "key_writer_b",
+  params: RunKeyStageParams,
+  requestPath: string,
+  journalPath: string,
+  extraInstructions: string,
+  allowEmptyOracle: boolean,
+): Promise<KeyOracleAuthorOutput> {
+  const briefId = `${role.replaceAll("_", "-")}-oracle-${params.baseSha.slice(0, 12)}`;
+  const brief = assembleBrief({
+    runDir: params.runDir,
+    requestPath,
+    expectedRequestSha256: params.expectedRequestSha256,
+    role,
+    briefId,
+    baseSha: params.baseSha,
+    extraInstructions,
+  });
+  const checked = await runChecker({
+    runId: params.runId,
+    runDir: params.runDir,
+    requestPath,
+    journalPath,
+    repoRoot: params.repoRoot,
+    workRoot: params.workRoot,
+    role,
+    commitSha: params.baseSha,
+    baseSha: params.baseSha,
+    brief: {
+      briefId: brief.briefId,
+      briefPath: brief.briefPath,
+      briefSha256: brief.briefSha256,
+      requestSha256: brief.requestSha256,
+    },
+    lock: params.lock,
+    capabilities: params.capabilities,
+    client: params.client,
+    clientRequestId: `fullsend:${params.runId}:key:oracle:${role}:${params.baseSha}`,
+    timeoutMs: params.timeoutMs,
+    waitPollTimeoutMs: params.waitPollTimeoutMs,
+    runtimeMode: params.runtimeMode,
+    baseOnly: true,
+    outputSchemaOverride: getKeyOracleAuthorOutputSchema(),
+    validateOutputOverride: (raw) => validateKeyOracleAuthorOutput(role, raw, allowEmptyOracle),
+  });
+  return checked.output as KeyOracleAuthorOutput;
 }
 
 export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStageResult> {
@@ -463,12 +757,283 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
       replayed.keyStage.keyWriterA,
       replayed.keyStage.keyWriterB,
       true,
+      replayed.keyStage.lockedSpec,
+      replayed.keyStage.ambiguityReason,
     );
   }
 
-  const keyWriterA = await runOneKeyWriter("key_writer_a", params, requestPath, journalPath);
-  const keyWriterB = await runOneKeyWriter("key_writer_b", params, requestPath, journalPath);
+  let keyWriterA = await runOneKeyWriter("key_writer_a", params, requestPath, journalPath);
+  let keyWriterB = await runOneKeyWriter("key_writer_b", params, requestPath, journalPath);
   const decision = decideKeyStage(keyWriterA.status, keyWriterB.status);
+
+  if (decision !== "contract_required" || (!keyWriterA.entryPoint && !keyWriterB.entryPoint)) {
+    appendNextJournalEntry(journalPath, {
+      runId: params.runId,
+      type: "key_stage_decided",
+      stage: "key",
+      transitionId: `${params.runId}:key:decided`,
+      payload: {
+        decision,
+        baseSha: params.baseSha,
+        requestSha256: params.expectedRequestSha256,
+        keyWriterA,
+        keyWriterB,
+      },
+    });
+    return buildKeyStageResult(decision, params.baseSha, params.expectedRequestSha256, keyWriterA, keyWriterB, false);
+  }
+
+  // Two-phase Fix A flow: lock canonical entry point, rules, grade mode, and public fixtures.
+  const bothStructured = Boolean(
+    keyWriterA.entryPoint &&
+      keyWriterB.entryPoint &&
+      keyWriterA.gradeMode &&
+      keyWriterB.gradeMode &&
+      keyWriterA.publicFixtures &&
+      keyWriterA.publicFixtures.length > 0 &&
+      keyWriterB.publicFixtures &&
+      keyWriterB.publicFixtures.length > 0,
+  );
+  const writersAgree =
+    bothStructured &&
+    keyWriterA.gradeMode === keyWriterB.gradeMode &&
+    entryPointsEqual(keyWriterA.entryPoint!, keyWriterB.entryPoint!) &&
+    rulesEqual(keyWriterA.rules, keyWriterB.rules) &&
+    (keyWriterA.gradeMode !== "old-code-grade" || runnerDescriptorsEqual(keyWriterA.baseRunner, keyWriterB.baseRunner));
+
+  let lockedGradeMode: KeyGradeMode;
+  let lockedEntryPoint: EntryPointSpec;
+  let lockedRules: ReadonlyArray<string>;
+  let lockedPublicFixtures: ReadonlyArray<PublicFixtureCase>;
+  let lockedBaseRunner: RunnerDescriptor | undefined;
+  let arbitrated = false;
+  let arbitrationReason: string | undefined;
+
+  if (writersAgree) {
+    lockedGradeMode = keyWriterA.gradeMode!;
+    lockedEntryPoint = keyWriterA.entryPoint!;
+    lockedRules = normalizeRuleIds(keyWriterA.rules);
+    lockedPublicFixtures = mergePublicFixtures(keyWriterA.publicFixtures!, keyWriterB.publicFixtures!);
+    lockedBaseRunner = keyWriterA.baseRunner;
+  } else {
+    assertThirdFamilyKeyArbiter(params.lock);
+    const proposalAObj = {
+      role: "key_writer_a",
+      grade_mode: keyWriterA.gradeMode ?? null,
+      entry_point: keyWriterA.entryPoint ?? null,
+      rules: normalizeRuleIds(keyWriterA.rules),
+      base_runner: keyWriterA.baseRunner ?? null,
+      public_fixtures: keyWriterA.publicFixtures ?? [],
+      reason: keyWriterA.reason,
+    };
+    const proposalBObj = {
+      role: "key_writer_b",
+      grade_mode: keyWriterB.gradeMode ?? null,
+      entry_point: keyWriterB.entryPoint ?? null,
+      rules: normalizeRuleIds(keyWriterB.rules),
+      base_runner: keyWriterB.baseRunner ?? null,
+      public_fixtures: keyWriterB.publicFixtures ?? [],
+      reason: keyWriterB.reason,
+    };
+    const proposalASha256 = sha256Text(canonicalJson(proposalAObj));
+    const proposalBSha256 = sha256Text(canonicalJson(proposalBObj));
+
+    const arbBriefId = `key-arbiter-${params.baseSha.slice(0, 12)}`;
+    const arbBrief = assembleBrief({
+      runDir: params.runDir,
+      requestPath,
+      expectedRequestSha256: params.expectedRequestSha256,
+      role: "arbiter",
+      briefId: arbBriefId,
+      baseSha: params.baseSha,
+      keyArbitration: true,
+      extraInstructions: buildKeyArbitrationInstructions({
+        proposalA: proposalAObj,
+        proposalB: proposalBObj,
+        proposalASha256,
+        proposalBSha256,
+      }),
+    });
+    const arbChecked = await runChecker({
+      runId: params.runId,
+      runDir: params.runDir,
+      requestPath,
+      journalPath,
+      repoRoot: params.repoRoot,
+      workRoot: params.workRoot,
+      role: "arbiter",
+      commitSha: params.baseSha,
+      baseSha: params.baseSha,
+      brief: {
+        briefId: arbBrief.briefId,
+        briefPath: arbBrief.briefPath,
+        briefSha256: arbBrief.briefSha256,
+        requestSha256: arbBrief.requestSha256,
+      },
+      lock: params.lock,
+      capabilities: params.capabilities,
+      client: params.client,
+      clientRequestId: `fullsend:${params.runId}:key:arbitrate:${params.baseSha}`,
+      timeoutMs: params.timeoutMs,
+      waitPollTimeoutMs: params.waitPollTimeoutMs,
+      runtimeMode: params.runtimeMode,
+      baseOnly: true,
+      outputSchemaOverride: getKeyArbitrationOutputSchema(),
+      validateOutputOverride: validateKeyArbitrationOutput,
+    });
+    const arbOut = validateKeyArbitrationOutput(arbChecked.output);
+    if (arbOut.ruling === "ambiguous") {
+      appendNextJournalEntry(journalPath, {
+        runId: params.runId,
+        type: "key_stage_decided",
+        stage: "key",
+        transitionId: `${params.runId}:key:decided`,
+        payload: {
+          decision: "key_spec_ambiguous",
+          baseSha: params.baseSha,
+          requestSha256: params.expectedRequestSha256,
+          keyWriterA,
+          keyWriterB,
+          ambiguityReason: arbOut.reason,
+        },
+      });
+      return buildKeyStageResult(
+        "key_spec_ambiguous",
+        params.baseSha,
+        params.expectedRequestSha256,
+        keyWriterA,
+        keyWriterB,
+        false,
+        undefined,
+        arbOut.reason,
+      );
+    }
+    lockedGradeMode = arbOut.grade_mode;
+    lockedEntryPoint = arbOut.entry_point;
+    lockedRules = normalizeRuleIds(arbOut.rules);
+    lockedPublicFixtures = arbOut.public_fixtures;
+    lockedBaseRunner = arbOut.base_runner ?? undefined;
+    arbitrated = true;
+    arbitrationReason = arbOut.reason;
+  }
+
+  // Probe base_runner on baseSha when old-code-grade is selected; fall back to oracle-grade if base cannot run it.
+  if (lockedGradeMode === "old-code-grade") {
+    if (!lockedBaseRunner) {
+      lockedGradeMode = "oracle-grade";
+    } else {
+      const baseProbe = await verifyRunnerShimOnCommit({
+        repoRoot: params.repoRoot,
+        commitSha: params.baseSha,
+        workRoot: params.workRoot ?? join(params.runDir, "key-probes"),
+        runner: lockedBaseRunner,
+        fixtures: lockedPublicFixtures,
+        label: "base runner probe",
+      });
+      if (!baseProbe.ok) {
+        lockedGradeMode = "oracle-grade";
+        lockedBaseRunner = undefined;
+      }
+    }
+  }
+
+  // Phase 4b: author executable oracles & input generators into <runDir>/oracles/ (OUTSIDE candidate repo).
+  const oraclesDir = join(params.runDir, "oracles");
+  mkdirSync(oraclesDir, { recursive: true, mode: 0o700 });
+  chmodSync(oraclesDir, 0o700);
+
+  const oraclePhaseInstructions = buildKeyOraclePhaseInstructions({
+    gradeMode: lockedGradeMode,
+    entryPoint: lockedEntryPoint,
+    rules: lockedRules,
+    publicFixtures: lockedPublicFixtures,
+  });
+
+  const extFor = (lang: OracleLanguage): string => (lang === "python3" ? "py" : "ts");
+  const writeOracleFile = (filename: string, content: string, mode = 0o600): string => {
+    const filePath = join(oraclesDir, filename);
+    writeFileSync(filePath, content, { encoding: "utf8", mode });
+    chmodSync(filePath, mode);
+    return filePath;
+  };
+
+  let oracleACommand: string | null = keyWriterA.oracleCommand;
+  let oracleBCommand: string | null = keyWriterB.oracleCommand;
+  let oracleFiles: string[] | undefined;
+  const generators: Array<{ readonly runtime: OracleLanguage; readonly scriptPath: string }> = [];
+
+  if (lockedGradeMode === "oracle-grade") {
+    const authorA = await runKeyOracleAuthor("key_writer_a", params, requestPath, journalPath, oraclePhaseInstructions, false);
+    const authorB = await runKeyOracleAuthor("key_writer_b", params, requestPath, journalPath, oraclePhaseInstructions, false);
+
+    const oracleAPath = writeOracleFile(`oracle_a.${extFor(authorA.language)}`, authorA.oracle_source);
+    const oracleBPath = writeOracleFile(`oracle_b.${extFor(authorB.language)}`, authorB.oracle_source);
+    const genAPath = writeOracleFile(`gen_a.${extFor(authorA.language)}`, authorA.input_gen_source);
+    const genBPath = writeOracleFile(`gen_b.${extFor(authorB.language)}`, authorB.input_gen_source);
+
+    const smokeA = await runJsonProtocolCommand({
+      argv: [authorA.language, oracleAPath],
+      cwd: oraclesDir,
+      fixtures: lockedPublicFixtures,
+      label: "oracle_a smoke test",
+    });
+    if (!smokeA.ok) {
+      throw new Error(`Phase 4b oracle_a failed public-fixture smoke test: ${smokeA.reason}`);
+    }
+    const smokeB = await runJsonProtocolCommand({
+      argv: [authorB.language, oracleBPath],
+      cwd: oraclesDir,
+      fixtures: lockedPublicFixtures,
+      label: "oracle_b smoke test",
+    });
+    if (!smokeB.ok) {
+      throw new Error(`Phase 4b oracle_b failed public-fixture smoke test: ${smokeB.reason}`);
+    }
+    for (let i = 0; i < lockedPublicFixtures.length; i += 1) {
+      if (canonicalJson(smokeA.values[i]) !== canonicalJson(smokeB.values[i])) {
+        throw new Error(
+          `Phase 4b oracles disagreed on public fixture #${i} (rule '${lockedPublicFixtures[i]!.rule}'): oracle_a=${canonicalJson(smokeA.values[i])} vs oracle_b=${canonicalJson(smokeB.values[i])}.`,
+        );
+      }
+    }
+
+    oracleACommand = formatScriptCommand(authorA.language, oracleAPath);
+    oracleBCommand = formatScriptCommand(authorB.language, oracleBPath);
+    oracleFiles = [oracleAPath, oracleBPath];
+    generators.push(
+      { runtime: authorA.language, scriptPath: genAPath },
+      { runtime: authorB.language, scriptPath: genBPath },
+    );
+  } else {
+    const authorA = await runKeyOracleAuthor("key_writer_a", params, requestPath, journalPath, oraclePhaseInstructions, true);
+    const genAPath = writeOracleFile(`gen_a.${extFor(authorA.language)}`, authorA.input_gen_source);
+    generators.push({ runtime: authorA.language, scriptPath: genAPath });
+    oracleACommand = null;
+    oracleBCommand = null;
+  }
+
+  const wrapperPath = writeOracleFile(
+    "input-gen-wrapper.py",
+    buildInputGenWrapperSource(generators, lockedRules),
+    0o700,
+  );
+  await smokeTestInputGenWrapper(wrapperPath, lockedRules);
+  const inputGenCommand = formatScriptCommand("python3", wrapperPath);
+
+  keyWriterA = { ...keyWriterA, oracleCommand: oracleACommand, rules: lockedRules };
+  keyWriterB = { ...keyWriterB, oracleCommand: oracleBCommand, rules: lockedRules };
+
+  const lockedSpec: LockedKeySpecRecord = {
+    gradeMode: lockedGradeMode,
+    entryPoint: lockedEntryPoint,
+    rules: lockedRules,
+    publicFixtures: lockedPublicFixtures,
+    ...(lockedBaseRunner ? { baseRunner: lockedBaseRunner } : {}),
+    inputGenCommand,
+    ...(oracleFiles ? { oracleFiles } : {}),
+    ...(arbitrated ? { arbitrated } : {}),
+    ...(arbitrationReason ? { arbitrationReason } : {}),
+  };
 
   appendNextJournalEntry(journalPath, {
     runId: params.runId,
@@ -481,10 +1046,19 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
       requestSha256: params.expectedRequestSha256,
       keyWriterA,
       keyWriterB,
+      lockedSpec,
     },
   });
 
-  return buildKeyStageResult(decision, params.baseSha, params.expectedRequestSha256, keyWriterA, keyWriterB, false);
+  return buildKeyStageResult(
+    decision,
+    params.baseSha,
+    params.expectedRequestSha256,
+    keyWriterA,
+    keyWriterB,
+    false,
+    lockedSpec,
+  );
 }
 
 function formatBuilderReplyPrompt(round: number, headSha: string, reviewOutput: ReviewerOutput): string {

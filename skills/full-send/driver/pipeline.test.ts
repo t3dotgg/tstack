@@ -3532,4 +3532,474 @@ sys.exit(2)
       fakeT3.stop();
     }
   });
+
+  test("Fix A (pipeline — zero --grade-* flags end-to-end with real gate and shim verification retry)", async () => {
+    const caseDir = join(tmpDir, "fix-a-zero-flags");
+    const bareRemote = join(caseDir, "origin.git");
+    const repoDir = join(caseDir, "repo");
+    const stateDir = join(caseDir, "state");
+    mkdirSync(bareRemote, { recursive: true });
+    runGit(["init", "--bare", "-b", "main"], bareRemote);
+
+    initGitRepo(repoDir);
+    const baseSha = runGit(["rev-parse", "HEAD"], repoDir);
+    runGit(["remote", "set-url", "origin", bareRemote], repoDir);
+    runGit(["push", "-u", "origin", "main"], repoDir);
+
+    runGit(["checkout", "-b", "feat/fix-a-zero-flags"], repoDir);
+    const firstHeadSha = commitFile(repoDir, "app.py", "def double_value(n):\n    return n * 2\n", "initial impl without shim");
+
+    const runnerShimPy = [
+      "import json, os, sys",
+      "sys.path.insert(0, os.getcwd())",
+      "from app import double_value",
+      "data = json.load(sys.stdin)",
+      "print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': double_value(int(c['input']))} for c in data['cases']]}))",
+    ].join("\n") + "\n";
+    const oraclePy = [
+      "import json, sys",
+      "data = json.load(sys.stdin)",
+      "print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': int(c['input']) * 2} for c in data['cases']]}))",
+    ].join("\n") + "\n";
+    const makeGenPy = (start: number) =>
+      [
+        "import argparse, json",
+        "ap = argparse.ArgumentParser()",
+        "ap.add_argument('--seed', required=True)",
+        "ap.add_argument('--attempt', required=True)",
+        "args = ap.parse_args()",
+        `print(json.dumps({'cases': [{'layer': 'core', 'rule': 'R-DOUBLE', 'input': ${start}}, {'layer': 'core', 'rule': 'R-ZERO', 'input': 0}]}))`,
+      ].join("\n") + "\n";
+
+    // Executable keytool.py harness that ACTUALLY runs --input-gen, --oracle-a, --oracle-b, and --runner,
+    // AND asserts --oracle-files (outside repo) and --files (tracked inside repo) were passed!
+    const keytoolPath = join(caseDir, "realish-keytool.py");
+    const keytoolLogPath = join(caseDir, "keytool-calls.jsonl");
+    writeFileSync(
+      keytoolPath,
+      `#!/usr/bin/env python3
+import hashlib, json, os, shlex, subprocess, sys
+args = sys.argv[1:]
+mode = args[0]
+assert mode == "oracle-grade", f"expected oracle-grade, got {mode}"
+def get_one(flag):
+    idx = args.index(flag)
+    return args[idx + 1]
+def get_many(flag):
+    idx = args.index(flag) + 1
+    out = []
+    while idx < len(args) and not args[idx].startswith("--"):
+        out.append(args[idx])
+        idx += 1
+    return out
+oracle_a = get_one("--oracle-a")
+oracle_b = get_one("--oracle-b")
+runner = get_one("--runner")
+input_gen = get_one("--input-gen")
+repo = get_one("--repo")
+commit_sha = get_one("--commit-sha")
+attempt = int(get_one("--attempt"))
+require_rules = get_one("--require-rules")
+files = get_many("--files")
+oracle_files = get_many("--oracle-files")
+assert len(files) > 0, "expected non-empty --files"
+assert len(oracle_files) == 2, f"expected 2 --oracle-files, got {oracle_files}"
+for of in oracle_files:
+    assert os.path.isfile(of), f"oracle file missing: {of}"
+    assert not os.path.abspath(of).startswith(os.path.abspath(repo)), f"oracle file inside repo: {of}"
+
+gen_proc = subprocess.run([*shlex.split(input_gen), "--seed", f"seed-{commit_sha[:8]}", "--attempt", str(attempt)], capture_output=True, text=True)
+assert gen_proc.returncode == 0, f"input-gen failed: {gen_proc.stderr}"
+cases = json.loads(gen_proc.stdout)["cases"]
+payload = json.dumps({"cases": [{"layer": c["layer"], "input": c["input"]} for c in cases]})
+
+def run_cmd(cmd_str, cwd):
+    env = dict(os.environ)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    p = subprocess.run(shlex.split(cmd_str), input=payload, capture_output=True, text=True, cwd=cwd, env=env)
+    assert p.returncode == 0, f"{cmd_str} failed: {p.stderr}"
+    return json.loads(p.stdout)
+
+res_a = run_cmd(oracle_a, repo)
+res_b = run_cmd(oracle_b, repo)
+res_c = run_cmd(runner, repo)
+assert res_a == res_b == res_c, f"mismatch: a={res_a} b={res_b} c={res_c}"
+
+with open(${JSON.stringify(keytoolLogPath)}, "a") as lf:
+    lf.write(json.dumps({"commit_sha": commit_sha, "files": files, "oracle_files": oracle_files, "require_rules": require_rules}) + "\\n")
+
+receipt = {
+    "accepted": True,
+    "commit_sha": commit_sha,
+    "attempt": attempt,
+    "inputs_sha256": hashlib.sha256(payload.encode()).hexdigest(),
+    "key_sha256": hashlib.sha256(f"{oracle_a}:{oracle_b}".encode()).hexdigest(),
+    "failing_rules": [],
+    "canary_leaked": False,
+}
+if "--receipt-out" in args:
+    out_p = get_one("--receipt-out")
+    os.makedirs(os.path.dirname(out_p), exist_ok=True)
+    with open(out_p, "w") as rf:
+        json.dump(receipt, rf)
+print(json.dumps(receipt))
+`,
+      { mode: 0o700 },
+    );
+    chmodSync(keytoolPath, 0o700);
+
+    const ghDbPath = join(caseDir, "fake-gh-db.json");
+    const fakeGhPath = join(caseDir, "fake-gh.py");
+    const mergeSha = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    let fixedHeadSha = "";
+    writeFileSync(
+      ghDbPath,
+      JSON.stringify({ created: false, merged: false, mergeCalls: 0, body: "", baseSha, headSha: firstHeadSha, mergeSha }),
+    );
+    writeFileSync(
+      fakeGhPath,
+      `#!/usr/bin/env python3
+import json, sys
+db_path = ${JSON.stringify(ghDbPath)}
+def load():
+    with open(db_path) as f: return json.load(f)
+def save(d):
+    with open(db_path, "w") as f: json.dump(d, f)
+args = sys.argv[1:]
+db = load()
+if args[:2] == ["pr", "list"]:
+    if db["created"] and not db["merged"]:
+        print(json.dumps([{"number": 91, "url": "https://github.com/BrettHamlin/tstack/pull/91", "state": "OPEN", "headRefOid": db["headSha"], "headRefName": "feat/fix-a-zero-flags", "baseRefName": "main", "headRepository": {"name": "tstack"}, "headRepositoryOwner": {"login": "BrettHamlin"}, "body": db["body"], "mergeCommit": None}]))
+    else:
+        print("[]")
+    sys.exit(0)
+if args[:2] == ["pr", "create"]:
+    db["body"] = sys.stdin.read()
+    db["created"] = True
+    save(db)
+    print("https://github.com/BrettHamlin/tstack/pull/91")
+    sys.exit(0)
+if args[:2] == ["pr", "view"]:
+    print(json.dumps({"number": 91, "url": "https://github.com/BrettHamlin/tstack/pull/91", "state": "MERGED" if db["merged"] else "OPEN", "isDraft": False, "baseRefName": "main", "baseRefOid": db["baseSha"], "headRefName": "feat/fix-a-zero-flags", "headRefOid": db["headSha"], "headRepository": {"name": "tstack"}, "headRepositoryOwner": {"login": "BrettHamlin"}, "body": db["body"], "mergeStateStatus": "CLEAN", "mergeable": "MERGEABLE", "reviewDecision": "", "reviews": [], "statusCheckRollup": [{"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}], "mergeCommit": {"oid": db["mergeSha"]} if db["merged"] else None}))
+    sys.exit(0)
+if args[:2] == ["pr", "checks"]:
+    print(json.dumps([{"name": "ci", "bucket": "pass", "link": "https://example.invalid/ci"}]))
+    sys.exit(0)
+if args[:2] == ["pr", "merge"]:
+    db["merged"] = True
+    db["mergeCalls"] += 1
+    save(db)
+    print("Merged pull request #91")
+    sys.exit(0)
+if args[:1] == ["api"]:
+    if "graphql" in args:
+        print(json.dumps({"data": {"repository": {"pullRequest": {"baseRefName": "main", "baseRefOid": db["baseSha"], "headRefName": "feat/fix-a-zero-flags", "headRefOid": db["headSha"], "isDraft": False, "state": "MERGED" if db["merged"] else "OPEN", "mergeStateStatus": "CLEAN", "mergeable": "MERGEABLE", "reviewDecision": None, "reviews": {"nodes": []}, "reviewThreads": {"nodes": [], "pageInfo": {"hasNextPage": False, "endCursor": None}}, "statusCheckRollup": {"contexts": {"nodes": [{"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS", "isRequired": False}], "pageInfo": {"hasNextPage": False, "endCursor": None}}}, "commits": {"nodes": [{"commit": {"oid": db["headSha"], "statusCheckRollup": {"contexts": {"nodes": [{"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS", "isRequired": False}], "pageInfo": {"hasNextPage": False, "endCursor": None}}}}}]}, }}}}))
+        sys.exit(0)
+    if "rules/branches" in " ".join(args):
+        print("[]")
+        sys.exit(0)
+    if "protection/required_status_checks" in " ".join(args):
+        print(json.dumps({"contexts": ["ci"]}))
+        sys.exit(0)
+    print("{}")
+    sys.exit(0)
+sys.exit(2)
+`,
+      { mode: 0o700 },
+    );
+    chmodSync(fakeGhPath, 0o700);
+
+    const fakeT3 = startFakeT3Server({
+      outputHandler: (args) => {
+        const title = String(args.title ?? "");
+        const msg = String(args.message ?? "");
+        if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+          if (msg.includes("Phase 4b: Executable Oracle")) {
+            return {
+              language: "python3",
+              oracle_source: oraclePy,
+              input_gen_source: makeGenPy(title.includes("key_writer_a") ? 2 : 5),
+              reason: "phase 4b oracle & generator",
+            };
+          }
+          return {
+            status: "contract",
+            oracle_command: null,
+            rules: ["R-DOUBLE", "R-ZERO"],
+            reason: "Deterministic double_value contract.",
+            grade_mode: "oracle-grade",
+            entry_point: {
+              kind: "function",
+              name: "double_value",
+              signature: "double_value(n: int) -> int",
+              input_schema: "integer n",
+              output_schema: "integer 2*n",
+            },
+            base_runner: null,
+            public_fixtures: [
+              { layer: "core", rule: "R-DOUBLE", input_json: "4" },
+              { layer: "core", rule: "R-ZERO", input_json: "0" },
+            ],
+          };
+        }
+        return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: fixedHeadSha, findings: [] };
+      },
+    });
+
+    const fakeEnv: Record<string, string | undefined> = {
+      ...process.env,
+      TSTACK_GH: fakeGhPath,
+      TSTACK_ANSWER_KEY_TOOL: keytoolPath,
+    };
+
+    try {
+      // Notice: ZERO gradeConfig passed to initializeRun!
+      const init = initializeRun({
+        requestBytes: Buffer.from("Implement double_value(n) returning 2*n (R-DOUBLE) and 0 for 0 (R-ZERO).\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/tstack",
+        baseSha,
+        baseBranch: "main",
+        proofCommands: ["python3 -B -c 'import app; assert app.double_value(3) == 6'"],
+        projectId: "proj-fix-a-zero",
+        stateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        mode: "full",
+      });
+
+      const seenFixFeedback: string[] = [];
+      let sawLockedSpecInBuild = false;
+      const prClient = new GhPrClient({ ghBin: fakeGhPath });
+      const finalState = await runPipeline(init.runId, {
+        stateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        env: fakeEnv,
+        issueFiler: new InMemoryIssueFiler(),
+        prClient,
+        gatePath: REAL_GATE_PATH,
+        mergeRunner: new GateMergeRunner({
+          prClient,
+          gatePath: REAL_GATE_PATH,
+          execCmd: (cmd, cwd) => {
+            const proc = Bun.spawnSync([...cmd], { cwd, env: fakeEnv, stdout: "pipe", stderr: "pipe" });
+            return { exitCode: proc.exitCode, stdout: proc.stdout.toString("utf8"), stderr: proc.stderr.toString("utf8") };
+          },
+        }),
+        gateRecorder: new ShellGateRecorder({ gatePath: REAL_GATE_PATH, env: fakeEnv }),
+        buildRunner: (ctx) => {
+          // Builder receives the locked entry point automatically!
+          sawLockedSpecInBuild = ctx.lockedKeySpec?.entryPoint.name === "double_value";
+          // First build omits gradeRunner so we verify driver catches missing shim before grading!
+          return { headSha: firstHeadSha, branch: "feat/fix-a-zero-flags", baseBranch: "main" };
+        },
+        fixRunner: (ctx) => {
+          seenFixFeedback.push(ctx.feedback);
+          expect(ctx.stage).toBe("grade");
+          expect(ctx.lockedKeySpec?.entryPoint.name).toBe("double_value");
+          // Commit the tracked shim and report structured gradeRunner!
+          mkdirSync(join(repoDir, "scripts"), { recursive: true });
+          fixedHeadSha = commitFile(repoDir, "scripts/grade_runner.py", runnerShimPy, "add tracked runner shim");
+          const db = JSON.parse(readFileSync(ghDbPath, "utf8")) as Record<string, unknown>;
+          db.headSha = fixedHeadSha;
+          writeFileSync(ghDbPath, JSON.stringify(db));
+          return {
+            headSha: fixedHeadSha,
+            gradeRunner: {
+              runtime: "python3",
+              entry: "scripts/grade_runner.py",
+              argv: ["scripts/grade_runner.py"],
+            },
+          };
+        },
+        integrityScanner: () => ({ flags: [] }),
+        ciPollIntervalMs: 1,
+      });
+
+      expect(sawLockedSpecInBuild).toBe(true);
+      expect(seenFixFeedback).toHaveLength(1);
+      expect(seenFixFeedback[0]).toContain("grade_runner");
+      expect(finalState.status).toBe("completed");
+      expect(finalState.merge?.mergeCommitSha).toBe(mergeSha);
+      expect(finalState.gradePlans?.[fixedHeadSha]?.mode).toBe("oracle-grade");
+      expect(finalState.gradePlans?.[fixedHeadSha]?.oracleFiles).toHaveLength(2);
+      expect(finalState.gateReceipts?.receipts).toEqual(["proof", "answer-key", "sweep", "integrity", "review"]);
+
+      // Both driver grade stage AND ShellGateRecorder (`gate record answer-key`) ran keytool.py with --oracle-files and --files!
+      const ktCalls = readFileSync(keytoolLogPath, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as { commit_sha: string; files: string[]; oracle_files: string[]; require_rules: string });
+      expect(ktCalls).toHaveLength(2);
+      for (const c of ktCalls) {
+        expect(c.commit_sha).toBe(fixedHeadSha);
+        expect(c.files).toContain("app.py");
+        expect(c.files).toContain("scripts/grade_runner.py");
+        expect(c.oracle_files).toHaveLength(2);
+        expect(c.require_rules).toBe("R-DOUBLE,R-ZERO");
+      }
+    } finally {
+      fakeT3.stop();
+    }
+  });
+
+  test("Fix A (pipeline — CLI --grade-* override precedence and key_spec_ambiguous stop)", async () => {
+    const caseDir = join(tmpDir, "fix-a-override-and-ambiguous");
+    const repoDir = join(caseDir, "repo");
+    const baseSha = initGitRepo(repoDir);
+    runGit(["checkout", "-b", "feat/fix-a-override"], repoDir);
+    const headSha = commitFile(repoDir, "app.py", "def f(n): return n * 2\n", "impl");
+
+    // 1. Ambiguous arbiter ruling on entry-point disagreement stops cleanly with key_spec_ambiguous.
+    const fakeAmbig = startFakeT3Server({
+      outputHandler: (args) => {
+        const title = String(args.title ?? "");
+        if (title.includes("arbiter")) {
+          return {
+            ruling: "ambiguous",
+            grade_mode: "oracle-grade",
+            entry_point: {
+              kind: "function",
+              name: "f",
+              signature: "f(n)",
+              input_schema: "int",
+              output_schema: "int",
+            },
+            rules: ["R1"],
+            public_fixtures: [{ layer: "core", rule: "R1", input_json: "1" }],
+            base_runner: null,
+            reason: "Request does not specify whether negative numbers clamp or negate.",
+          };
+        }
+        return {
+          status: "contract",
+          oracle_command: null,
+          rules: ["R1"],
+          reason: "contract",
+          grade_mode: "oracle-grade",
+          entry_point: {
+            kind: "function",
+            name: title.includes("key_writer_a") ? "clampValue" : "negateValue",
+            signature: "fn(n: int) -> int",
+            input_schema: "int",
+            output_schema: "int",
+          },
+          base_runner: null,
+          public_fixtures: [{ layer: "core", rule: "R1", input_json: "-1" }],
+        };
+      },
+    });
+    try {
+      const stateAmbig = join(caseDir, "state-ambig");
+      const initAmbig = initializeRun({
+        requestBytes: Buffer.from("Handle negative inputs appropriately.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/tstack",
+        baseSha,
+        baseBranch: "main",
+        proofCommands: ["true"],
+        projectId: "proj-ambig",
+        stateDir: stateAmbig,
+        mcpUrl: fakeAmbig.mcpUrl,
+        mode: "full",
+      });
+      const stopped = await runPipeline(initAmbig.runId, {
+        stateDir: stateAmbig,
+        mcpUrl: fakeAmbig.mcpUrl,
+        token: fakeAmbig.token,
+        issueFiler: new InMemoryIssueFiler(),
+        buildRunner: () => {
+          throw new Error("build must not start when key_spec_ambiguous stops the run");
+        },
+      });
+      expect(stopped.status).toBe("stopped");
+      expect(stopped.runStopped?.stopReason).toBe("key_spec_ambiguous");
+      expect(stopped.runStopped?.question).toContain("negative numbers clamp or negate");
+    } finally {
+      fakeAmbig.stop();
+    }
+
+    // 2. Explicit CLI --grade-runner and --grade-inputs override auto-derived lockedSpec values.
+    const oraclePy = "import json, sys\nd = json.load(sys.stdin)\nprint(json.dumps({'status':'ok','results':[{'ok':True,'value':int(c['input'])*2} for c in d['cases']]}))\n";
+    const genPy = "import argparse, json\nap=argparse.ArgumentParser(); ap.add_argument('--seed'); ap.add_argument('--attempt'); ap.parse_args()\nprint(json.dumps({'cases':[{'layer':'core','rule':'R1','input':2}]}))\n";
+    const overrideInputs = join(caseDir, "override-inputs.json");
+    writeFileSync(overrideInputs, JSON.stringify({ cases: [{ layer: "core", rule: "R1", input: 5 }] }));
+    const overrideKt = join(caseDir, "override-kt.py");
+    writeFileSync(
+      overrideKt,
+      `#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+assert args[args.index("--runner") + 1] == "python3 custom_cli_runner.py", args
+assert args[args.index("--inputs") + 1] == ${JSON.stringify(overrideInputs)}, args
+assert "--input-gen" not in args, args
+print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "attempt": 1, "inputs_sha256": "f" * 64, "failing_rules": [], "canary_leaked": False}))
+`,
+      { mode: 0o700 },
+    );
+    chmodSync(overrideKt, 0o700);
+    const fakeOverride = startFakeT3Server({
+      outputHandler: (args) => {
+        const title = String(args.title ?? "");
+        const msg = String(args.message ?? "");
+        if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+          if (msg.includes("Phase 4b: Executable Oracle")) {
+            return { language: "python3", oracle_source: oraclePy, input_gen_source: genPy, reason: "phase 4b" };
+          }
+          return {
+            status: "contract",
+            oracle_command: null,
+            rules: ["R1"],
+            reason: "contract",
+            grade_mode: "oracle-grade",
+            entry_point: { kind: "function", name: "f", signature: "f(n)", input_schema: "int", output_schema: "int" },
+            base_runner: null,
+            public_fixtures: [{ layer: "core", rule: "R1", input_json: "2" }],
+          };
+        }
+        return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: headSha, findings: [] };
+      },
+    });
+    try {
+      const stateOverride = join(caseDir, "state-override");
+      const initOverride = initializeRun({
+        requestBytes: Buffer.from("Implement f(n)=2*n (R1).\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/tstack",
+        baseSha,
+        baseBranch: "main",
+        proofCommands: ["true"],
+        gradeConfig: {
+          mode: "oracle-grade",
+          runnerCommand: "python3 custom_cli_runner.py",
+          inputsPath: overrideInputs,
+        },
+        projectId: "proj-override",
+        stateDir: stateOverride,
+        mcpUrl: fakeOverride.mcpUrl,
+        mode: "full",
+      });
+      const prClient = new FakePrClient();
+      const mergeCommitSha = "1234567890abcdef1234567890abcdef12345678";
+      const done = await runPipeline(initOverride.runId, {
+        stateDir: stateOverride,
+        mcpUrl: fakeOverride.mcpUrl,
+        token: fakeOverride.token,
+        env: { ...process.env, TSTACK_ANSWER_KEY_TOOL: overrideKt },
+        issueFiler: new InMemoryIssueFiler(),
+        prClient,
+        mergeRunner: { async mergePr() { return { merged: true, mergeCommitSha, method: "merge", alreadyMerged: false }; } },
+        pushBranch: () => undefined,
+        buildRunner: () => ({ headSha, branch: "feat/fix-a-override", baseBranch: "main" }),
+        integrityScanner: () => ({ flags: [] }),
+        ciPollIntervalMs: 1,
+      });
+      expect(done.status).toBe("completed");
+      expect(done.gradePlans?.[headSha]?.runnerCommand).toBe("python3 custom_cli_runner.py");
+      expect(done.gradePlans?.[headSha]?.inputsPath).toBe(overrideInputs);
+      expect(done.gradePlans?.[headSha]?.inputGen).toBeUndefined();
+    } finally {
+      fakeOverride.stop();
+    }
+  });
 });
