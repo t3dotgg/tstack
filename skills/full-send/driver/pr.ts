@@ -44,6 +44,18 @@ export class MergeOwnerActionError extends Error {
   }
 }
 
+export class MergeChecksNotReadyError extends Error {
+  readonly prNumber: number;
+  readonly detail: string;
+
+  constructor(prNumber: number, detail: string) {
+    super(`gate merge refused PR #${prNumber} because CI checks are not ready: ${detail}`);
+    this.name = "MergeChecksNotReadyError";
+    this.prNumber = prNumber;
+    this.detail = detail;
+  }
+}
+
 export interface PrChecksSnapshot {
   readonly headSha: string;
   readonly state: "pending" | "green" | "failed";
@@ -57,7 +69,7 @@ export interface PrClient {
     readonly repo: string;
     readonly branch: string;
     readonly baseBranch: string;
-    readonly runId?: string;
+    readonly runId: string;
   }): Promise<PullRequestInfo | null>;
   listOpenPrsForBranch?(query: {
     readonly repo: string;
@@ -460,9 +472,11 @@ export class GhPrClient implements PrClient {
     readonly repo: string;
     readonly branch: string;
     readonly baseBranch: string;
-    readonly runId?: string;
+    readonly runId: string;
   }): Promise<PullRequestInfo | null> {
-    const { owner, name } = splitRepoSlug(query.repo);
+    if (!query.runId.trim()) {
+      throw new Error("findExistingPr requires a non-empty runId to match durable PR ownership markers.");
+    }
     const res = this.runGh([
       "pr",
       "list",
@@ -488,17 +502,8 @@ export class GhPrClient implements PrClient {
     if (!Array.isArray(items)) {
       throw new Error("gh pr list returned non-array JSON.");
     }
-    const marker = query.runId ? runIdPrMarker(query.runId) : undefined;
     const parsed = items.map(parsePullRequestJson);
-    const matched = parsed.find((pr) => {
-      if (pr.state !== "OPEN") return false;
-      if (pr.headRefName !== query.branch) return false;
-      if (pr.baseRefName !== query.baseBranch) return false;
-      if (!pr.headRepoOwner || pr.headRepoOwner.toLowerCase() !== owner.toLowerCase()) return false;
-      if (!pr.headRepoName || pr.headRepoName.toLowerCase() !== name.toLowerCase()) return false;
-      if (marker && (!pr.body || !pr.body.includes(marker))) return false;
-      return true;
-    });
+    const matched = parsed.find((pr) => pr.state === "OPEN" && prMatchesIdentity(pr, query));
     return matched ?? null;
   }
 
@@ -707,6 +712,9 @@ export class GateMergeRunner implements MergeRunner {
             `PR #${input.prNumber} (${before.url}) is blocked on a required GitHub approval before \`gate merge\` can proceed. ` +
             `Approve the PR on GitHub, then run \`fullsend resume <run-id>\`.`,
         });
+      }
+      if (/^FAIL checks:/mu.test(detail)) {
+        throw new MergeChecksNotReadyError(input.prNumber, detail);
       }
       throw new Error(
         `gate merge failed for PR #${input.prNumber} (exit ${res.exitCode}): ${detail}`,

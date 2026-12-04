@@ -589,6 +589,20 @@ export class ThreadStalledError extends Error {
   }
 }
 
+export class TokenExpiredError extends Error {
+  readonly rpcName?: string;
+  readonly tokenSid?: string;
+  readonly tokenExpiresAt?: string;
+
+  constructor(message: string, opts?: { readonly rpcName?: string; readonly tokenSid?: string; readonly tokenExpiresAt?: string }) {
+    super(message);
+    this.name = "TokenExpiredError";
+    this.rpcName = opts?.rpcName;
+    this.tokenSid = opts?.tokenSid;
+    this.tokenExpiresAt = opts?.tokenExpiresAt;
+  }
+}
+
 export interface ThreadReadInspection {
   readonly pendingRequestCount: number;
   readonly threadStatus?: string;

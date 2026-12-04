@@ -426,7 +426,7 @@ export interface CiCheckRunRecord {
   readonly attempt: number;
   readonly prNumber: number;
   readonly headSha: string;
-  readonly status: "green" | "failed" | "timed_out";
+  readonly status: "green" | "failed" | "timed_out" | "pending";
   readonly checks: ReadonlyArray<CiCheckItemRecord>;
   readonly failingChecks: ReadonlyArray<string>;
   readonly summary: string;
@@ -435,7 +435,7 @@ export interface CiCheckRunRecord {
 }
 
 export interface MergeProgressRecord {
-  readonly phase: "merge_dispatched";
+  readonly phase: "merge_dispatched" | "merge_refused";
   readonly prNumber: number;
   readonly headSha: string;
   readonly method: string;
@@ -1821,7 +1821,7 @@ export function replayJournal(journalPath: string): ReplayResult {
           typeof p.attempt === "number" &&
           typeof p.prNumber === "number" &&
           typeof p.headSha === "string" &&
-          (p.status === "green" || p.status === "failed" || p.status === "timed_out") &&
+          (p.status === "green" || p.status === "failed" || p.status === "timed_out" || p.status === "pending") &&
           typeof p.summary === "string"
         ) {
           const checks: CiCheckItemRecord[] = [];
@@ -1858,7 +1858,7 @@ export function replayJournal(journalPath: string): ReplayResult {
       }
       case "merge_progress": {
         if (
-          p.phase === "merge_dispatched" &&
+          (p.phase === "merge_dispatched" || p.phase === "merge_refused") &&
           typeof p.prNumber === "number" &&
           typeof p.headSha === "string" &&
           typeof p.method === "string"
@@ -2168,7 +2168,8 @@ export function replayJournal(journalPath: string): ReplayResult {
     status === "stopped" &&
     (runStopped?.stopReason === "stalled_on_approval" ||
       runStopped?.stopReason === "wait_timeout" ||
-      runStopped?.stopReason === "approval_required");
+      runStopped?.stopReason === "approval_required" ||
+      runStopped?.stopReason === "token_expired");
   let nextAction: NextAction;
   if (status === "completed" || (status === "stopped" && !isResumableStop)) {
     nextAction = { kind: "done" };

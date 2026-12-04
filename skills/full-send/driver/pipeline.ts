@@ -48,10 +48,12 @@ import {
   formatPullRequestTitle,
   GateMergeRunner,
   GhPrClient,
+  MergeChecksNotReadyError,
   type MergeMethod,
   MergeOwnerActionError,
   type MergeRunner,
   type PrClient,
+  prMatchesIdentity,
   type PullRequestInfo,
   runIdPrMarker,
 } from "./pr.ts";
@@ -67,6 +69,7 @@ import {
   type OrchestratorCapabilities,
   ThreadStalledError,
   type TokenClaims,
+  TokenExpiredError,
   waitWithStallDetection,
 } from "./t3.ts";
 
@@ -335,13 +338,33 @@ function assertCleanCheckoutAtSha(repoRoot: string, expectedSha: string, context
   }
 }
 
+function runGitZ(args: ReadonlyArray<string>, cwd: string): ReadonlyArray<string> {
+  const proc = Bun.spawnSync(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
+  if (proc.exitCode !== 0 || proc.stdout.length === 0) return [];
+  return proc.stdout
+    .toString("utf8")
+    .split("\0")
+    .filter((entry) => entry.length > 0);
+}
+
+/**
+ * Matches `skills/full-send/scripts/gate` (`git diff --name-only -z --no-renames --no-relative`):
+ * preserves leading/trailing whitespace and lists both sides of a rename so moving a file out
+ * of a `sweep_paths` directory still triggers the required sweep.
+ */
 function listChangedFiles(repoRoot: string, baseSha: string, headSha: string): ReadonlyArray<string> {
-  const res = runGitSync(["diff", "--name-only", `${baseSha}..${headSha}`], repoRoot);
-  if (res.exitCode !== 0 || !res.stdout) return [];
-  return res.stdout
-    .split(/\r?\n/u)
-    .map((l) => l.trim())
-    .filter((l) => l.length > 0);
+  return runGitZ(["diff", "--name-only", "-z", "--no-renames", "--no-relative", baseSha, headSha], repoRoot);
+}
+
+/**
+ * Changed files that still exist at `headSha` (excludes deleted files `D` so `keytool.py --files`
+ * never aborts on a path deleted by the candidate commit).
+ */
+function listExistingChangedFiles(repoRoot: string, baseSha: string, headSha: string): ReadonlyArray<string> {
+  return runGitZ(
+    ["diff", "--name-only", "-z", "--no-renames", "--no-relative", "--diff-filter=ACMR", baseSha, headSha],
+    repoRoot,
+  );
 }
 
 export function defaultPushBranch(ctx: {
@@ -580,14 +603,10 @@ function runConfiguredSweepViaGate(ctx: SweepContext, contractPath: string): Swe
 }
 
 function defaultSweepRunner(ctx: SweepContext): SweepOutput {
-  const findContracts = (ref: string): string[] => {
-    const res = runGitSync(["ls-tree", "-r", "--name-only", ref], ctx.repoRoot);
-    if (res.exitCode !== 0 || !res.stdout) return [];
-    return res.stdout
-      .split(/\r?\n/u)
-      .map((l) => l.trim())
-      .filter((p) => p === "checkpoints.json" || p.endsWith("/checkpoints.json"));
-  };
+  const findContracts = (ref: string): string[] =>
+    runGitZ(["ls-tree", "-rz", "--full-tree", "--name-only", ref], ctx.repoRoot).filter(
+      (p) => p === "checkpoints.json" || p.endsWith("/checkpoints.json"),
+    );
   const contracts = [...new Set([...findContracts(ctx.baseSha), ...findContracts(ctx.headSha)])];
   if (contracts.length === 0) {
     return { status: "skipped", reason: "Repository tracks no checkpoints.json contract." };
@@ -838,6 +857,15 @@ export class ShellGateRecorder implements GateRecorder {
       }
       if (gc.inputsPath?.trim()) akArgs.push("--inputs", gc.inputsPath.trim());
       if (gc.inputGen?.trim()) akArgs.push("--input-gen", gc.inputGen.trim());
+      const requiredRules = [
+        ...new Set([
+          ...ctx.state.keyStage.keyWriterA.rules.map((r) => r.trim()),
+          ...ctx.state.keyStage.keyWriterB.rules.map((r) => r.trim()),
+        ].filter(Boolean)),
+      ].sort();
+      if (requiredRules.length > 0) {
+        akArgs.push("--require-rules", requiredRules.join(","));
+      }
       this.runGate(akArgs, ctx.repoRoot);
       recorded.push("answer-key");
     } else {
@@ -934,13 +962,15 @@ function buildOracleSpecsFromKeyStage(
 ): ReadonlyArray<OracleSpec> {
   return oracles.map((o) => {
     const roleCfg = lock.roles[o.role];
+    const trimmedCmd = o.oracleCommand.trim();
     return {
       id: o.role,
       family: roleCfg.family,
       provider: roleCfg.provider,
       model: roleCfg.model,
       oracleSha256: sha256Bytes(Buffer.from(`${o.role}:${o.oracleCommand}:${o.rules.join(",")}`, "utf8")),
-      runnerCommand: o.oracleCommand.split(/\s+/u).filter(Boolean),
+      runnerCommand: trimmedCmd.split(/\s+/u).filter(Boolean),
+      rawCommand: trimmedCmd,
     };
   });
 }
@@ -987,7 +1017,11 @@ function wrapClientWithPerRpcTokenExpiryGuard(
     async callTool(name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
       const check = checkTokenExpiry(claims, getNowMs(), warnWindowMs);
       if (!check.ok && check.error) {
-        throw new Error(`T3 token expired before MCP RPC '${name}': ${check.error}`);
+        throw new TokenExpiredError(`T3 token expired before MCP RPC '${name}': ${check.error}`, {
+          rpcName: name,
+          tokenSid: claims.sid,
+          tokenExpiresAt: check.expiresAt,
+        });
       }
       return client.callTool(name, args);
     },
@@ -1057,7 +1091,8 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       replay.state.status === "stopped" &&
       (replay.state.runStopped?.stopReason === "stalled_on_approval" ||
         replay.state.runStopped?.stopReason === "wait_timeout" ||
-        replay.state.runStopped?.stopReason === "approval_required");
+        replay.state.runStopped?.stopReason === "approval_required" ||
+        replay.state.runStopped?.stopReason === "token_expired");
     if (replay.state.status === "stopped" && !isResumableStop) {
       return replay.state;
     }
@@ -1449,6 +1484,12 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                 reason: keyStage.keyWriterB.reason,
               },
             ];
+            const requiredRules = [
+              ...new Set([
+                ...keyStage.keyWriterA.rules.map((r) => r.trim()),
+                ...keyStage.keyWriterB.rules.map((r) => r.trim()),
+              ].filter(Boolean)),
+            ].sort();
             const gradeReq: GradeRequest = {
               runId,
               repoRoot,
@@ -1456,7 +1497,8 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
               headCommitSha: headSha,
               requestSha256,
               oracles: buildOracleSpecsFromKeyStage(keyOracles, lock),
-              trackedFiles: listChangedFiles(repoRoot, baseSha, headSha),
+              ...(requiredRules.length > 0 ? { requiredRules } : {}),
+              trackedFiles: listExistingChangedFiles(repoRoot, baseSha, headSha),
               attempt,
             };
             const gradeRes = await grader.grade(gradeReq);
@@ -1866,21 +1908,30 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       const title = formatPullRequestTitle(runId, requestBytes);
       const body = buildPullRequestBody(current, { headSha, baseBranch });
 
-      // Check remote branch PR ownership BEFORE pushing so we never clobber an unrelated open PR.
+      // Check remote branch PR ownership & target base BEFORE pushing so we never clobber an unrelated or retargeted PR.
       if (prClient.listOpenPrsForBranch) {
         const [ownerRaw, nameRaw] = repo.split("/");
         const owner = ownerRaw?.toLowerCase();
         const name = nameRaw?.toLowerCase();
-        const marker = runIdPrMarker(runId);
         const openOnBranch = await prClient.listOpenPrsForBranch({ repo, branch });
         for (const openPr of openOnBranch) {
+          if (
+            !openPr.headRefName ||
+            !openPr.baseRefName ||
+            !openPr.headRepoOwner ||
+            !openPr.headRepoName
+          ) {
+            throw new Error(
+              `Refusing to push branch '${branch}': open PR #${openPr.number} (${openPr.url}) returned incomplete identity metadata.`,
+            );
+          }
           const sameOriginRepo =
             openPr.headRefName === branch &&
-            openPr.headRepoOwner?.toLowerCase() === owner &&
-            openPr.headRepoName?.toLowerCase() === name;
-          if (sameOriginRepo && (!openPr.body || !openPr.body.includes(marker))) {
+            openPr.headRepoOwner.toLowerCase() === owner &&
+            openPr.headRepoName.toLowerCase() === name;
+          if (sameOriginRepo && !prMatchesIdentity(openPr, { repo, branch, baseBranch, runId })) {
             throw new Error(
-              `Refusing to push branch '${branch}': unrelated open PR #${openPr.number} (${openPr.url}) exists on ${repo}:${branch} without run marker '${marker}'.`,
+              `Refusing to push branch '${branch}': open PR #${openPr.number} (${openPr.url}) on ${repo}:${branch} does not match expected base '${baseBranch}' and run marker '${runIdPrMarker(runId)}'.`,
             );
           }
         }
@@ -2323,9 +2374,10 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
 
       // === Stage 12: ci_wait ===
       replay = replayJournal(runPaths.journalPath);
-      const ciGreenOnHead = replay.state.ciChecks.some(
-        (c) => c.headSha === headSha && c.status === "green" && c.prNumber === prInfo.number,
-      );
+      const latestCiCheckOnHead = replay.state.ciChecks
+        .filter((c) => c.headSha === headSha && c.prNumber === prInfo.number)
+        .at(-1);
+      const ciGreenOnHead = latestCiCheckOnHead?.status === "green";
       if (ciGreenOnHead) {
         if (!replay.state.completedStages.includes("ci_wait")) {
           append("transition_completed", "ci_wait", `${runId}:ci_wait:completed`, {
@@ -2514,14 +2566,39 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
               method: mergeMethod,
             });
             await opts.onCheckpoint?.("after_dispatch:merge");
-            const merged = await mergeRunner.mergePr({
-              repo,
-              prNumber: prRec.number,
-              headSha: currentHeadSha,
-              method: mergeMethod,
-              repoRoot,
-              priorMergeDispatched: true,
-            });
+            let merged: Awaited<ReturnType<MergeRunner["mergePr"]>>;
+            try {
+              merged = await mergeRunner.mergePr({
+                repo,
+                prNumber: prRec.number,
+                headSha: currentHeadSha,
+                method: mergeMethod,
+                repoRoot,
+                priorMergeDispatched,
+              });
+            } catch (mergeErr) {
+              if (mergeErr instanceof MergeOwnerActionError || mergeErr instanceof MergeChecksNotReadyError) {
+                append("merge_progress", "merge", `${runId}:merge:refused`, {
+                  phase: "merge_refused",
+                  prNumber: prRec.number,
+                  headSha: currentHeadSha,
+                  method: mergeMethod,
+                });
+              }
+              if (mergeErr instanceof MergeChecksNotReadyError) {
+                const ciAttempt = replayJournal(runPaths.journalPath).state.ciChecks.length + 1;
+                append("ci_check_recorded", "ci_wait", `${runId}:ci:recheck:${ciAttempt}`, {
+                  attempt: ciAttempt,
+                  prNumber: prRec.number,
+                  headSha: currentHeadSha,
+                  status: "pending",
+                  checks: [],
+                  failingChecks: [],
+                  summary: `Gate check detected incomplete/failing CI before merge: ${mergeErr.detail.slice(0, 300)}`,
+                });
+              }
+              throw mergeErr;
+            }
             if (!merged.merged || !FULL_SHA_RE.test(merged.mergeCommitSha)) {
               throw new Error(
                 `Merge runner failed to produce a valid 40-hex mergeCommitSha for PR #${prRec.number}.`,
@@ -2569,6 +2646,17 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           prNumber: err.prNumber,
           ...(err.prUrl ? { prUrl: err.prUrl } : {}),
         });
+      }
+      if (err instanceof TokenExpiredError) {
+        return stopRun(
+          currentStage,
+          "token_expired",
+          `T3 bearer token expired during stage '${currentStage}' (${err.message}). Re-authenticate headless T3 credentials and run \`fullsend resume <run-id>\` to reattach without losing progress.`,
+          {
+            ...(err.tokenSid ? { tokenSid: err.tokenSid } : {}),
+            ...(err.tokenExpiresAt ? { tokenExpiresAt: err.tokenExpiresAt } : {}),
+          },
+        );
       }
       const message = err instanceof Error ? err.message : String(err);
       append("transition_failed", currentStage, `${runId}:${currentStage}:failed`, { error: message });

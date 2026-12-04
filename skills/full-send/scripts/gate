@@ -714,8 +714,10 @@ def cmd_record(args: argparse.Namespace) -> int:
         if args.skip_reason:
             if (args.key or args.runner or args.files or args.manifest or args.redraw_cmd
                     or grade_mode != 'grade' or getattr(args, 'oracle_a', None)
-                    or getattr(args, 'oracle_b', None) or getattr(args, 'base_runner', None)
-                    or getattr(args, 'inputs', None) or getattr(args, 'input_gen', None)):
+                    or getattr(args, 'model_a', None) or getattr(args, 'oracle_b', None)
+                    or getattr(args, 'model_b', None) or getattr(args, 'base_runner', None)
+                    or getattr(args, 'base_ref', None) or getattr(args, 'inputs', None)
+                    or getattr(args, 'input_gen', None) or getattr(args, 'require_rules', None)):
                 die('pass either --skip-reason or grading flags, not both')
             reason = args.skip_reason.strip()
             if not reason:
@@ -763,6 +765,8 @@ def cmd_record(args: argparse.Namespace) -> int:
                 grade_cmd += ['--inputs', args.inputs]
             if args.input_gen:
                 grade_cmd += ['--input-gen', args.input_gen]
+            if getattr(args, 'require_rules', None):
+                grade_cmd += ['--require-rules', args.require_rules]
             if args.files:
                 grade_cmd += ['--files', *args.files]
             grade_cmd += ['--json']
@@ -775,18 +779,17 @@ def cmd_record(args: argparse.Namespace) -> int:
                 die(f'answer-key {grade_mode} returned invalid JSON: {gproc.stdout[:200]}')
             if not isinstance(rec_data, dict):
                 die(f'answer-key {grade_mode} returned non-object JSON')
+            failing_rules = rec_data.get('failing_rules')
+            inputs_sha = str(rec_data.get('inputs_sha256') or '').strip()
             if (rec_data.get('accepted') is not True
                     or rec_data.get('canary_leaked') is True
-                    or rec_data.get('failing_rules')):
-                die(f'answer-key {grade_mode} did not accept cleanly', 1)
+                    or not isinstance(failing_rules, list)
+                    or len(failing_rules) > 0
+                    or not inputs_sha):
+                die(f'answer-key {grade_mode} did not return a clean accepted receipt with inputs_sha256 and empty failing_rules', 1)
             rec_commit = str(rec_data.get('commit_sha') or '').strip()
             if rec_commit != start_head:
                 die(f'answer-key {grade_mode} commit_sha ({rec_commit[:12]}) does not match HEAD ({start_head[:12]})', 1)
-            key_digest = (
-                str(rec_data.get('inputs_sha256') or '').strip()
-                or str(rec_data.get('key_sha256') or '').strip()
-                or hashlib.sha256(gproc.stdout.encode()).hexdigest()
-            )
             with receipt_lock(start_receipts_path):
                 require_clean('answer-key')
                 if (git('rev-parse', 'HEAD') != start_head
@@ -803,8 +806,8 @@ def cmd_record(args: argparse.Namespace) -> int:
                     die('cannot drop previously locked layers; use --key/--manifest to preserve accepted layers', 1)
                 append_receipt_unlocked('answer_key', {
                     'grade_mode': grade_mode,
-                    'key_sha256': key_digest,
-                    'inputs_sha256': str(rec_data.get('inputs_sha256') or ''),
+                    'key_sha256': inputs_sha,
+                    'inputs_sha256': inputs_sha,
                     'attempt': rec_data.get('attempt', args.attempt),
                     'accepted': True,
                     'canary_leaked': False,
@@ -1461,6 +1464,7 @@ def main(argv: list[str] | None = None) -> int:
     ra.add_argument('--base-ref', help='base commit SHA (old-code-grade mode)')
     ra.add_argument('--inputs', help='inputs JSON file (oracle-grade / old-code-grade mode)')
     ra.add_argument('--input-gen', help='input generator command (oracle-grade / old-code-grade mode)')
+    ra.add_argument('--require-rules', help='comma-separated contract rule IDs that inputs must cover (oracle-grade / old-code-grade)')
     ra.add_argument('--runner', help='deterministic JSON runner command passed to keytool.py')
     ra.add_argument('--files', nargs='+', help='tracked repo files covered by the answer-key grade')
     ra.add_argument('--manifest', help='optional layers.json manifest verified via keytool.py check-layers')

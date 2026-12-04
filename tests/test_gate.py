@@ -2163,40 +2163,85 @@ class GateTests(unittest.TestCase):
         f = self.world()
         head = f.head()
         base = f.base()
+        receipts_log = next((f.work / '.git' / 'tstack-gate').rglob('receipts.jsonl'))
+
+        def read_ak() -> list[dict]:
+            return [r for r in map(json.loads, receipts_log.read_text().splitlines()) if r.get('kind') == 'answer_key']
+
         fake_kt = f.root / 'fake_keytool_modes.py'
         fake_kt.write_text(
-            'import json, sys\n'
+            'import json, os, sys\n'
             'args = sys.argv[1:]\n'
             'mode = args[0]\n'
             'def flag(n):\n'
             '    return args[args.index(n) + 1]\n'
             'assert mode in ("oracle-grade", "old-code-grade"), args\n'
             f'assert flag("--commit-sha") == {head!r}, args\n'
+            'assert flag("--require-rules") == "R-1,R-2", args\n'
             'if mode == "oracle-grade":\n'
             '    assert flag("--oracle-a") == "echo oa" and flag("--oracle-b") == "echo ob"\n'
+            '    digest = "a" * 64\n'
             'else:\n'
             f'    assert flag("--base-runner") == "echo base" and flag("--base-ref") == {base!r}\n'
+            '    digest = "b" * 64\n'
+            'if os.environ.get("OMIT_DIGEST") == "1":\n'
+            '    print(json.dumps({"accepted": True, "commit_sha": flag("--commit-sha")}))\n'
+            '    sys.exit(0)\n'
             'print(json.dumps({"accepted": True, "commit_sha": flag("--commit-sha"), '
-            '"inputs_sha256": "a" * 64, "failing_rules": [], "attempt": 1, "canary_leaked": False}))\n'
+            '"inputs_sha256": digest, "failing_rules": [], "attempt": 1, "canary_leaked": False}))\n'
         )
         inputs_file = f.root / 'inputs.json'
         inputs_file.write_text('{"cases": []}\n')
         env = f.env()
         env['TSTACK_ANSWER_KEY_TOOL'] = str(fake_kt)
+
+        # --skip-reason MUST reject mode-specific grading flags
+        for extra in (['--base-ref', base], ['--model-a', 'gpt-6.2-sol'], ['--model-b', 'gemini-4-neon'], ['--require-rules', 'R-1']):
+            bad_skip = f.gate('record', 'answer-key', '--skip-reason', 'not allowed', *extra, env=env)
+            self.assertEqual(bad_skip.returncode, 2, bad_skip.stdout + bad_skip.stderr)
+
+        # Missing inputs_sha256 / failing_rules MUST be rejected without appending a receipt
+        before_bad = len(read_ak())
+        bad_env = {**env, 'OMIT_DIGEST': '1'}
+        bad_rec = f.gate('record', 'answer-key', '--grade-mode', 'oracle-grade',
+                         '--oracle-a', 'echo oa', '--model-a', 'gpt-6.2-sol',
+                         '--oracle-b', 'echo ob', '--model-b', 'gemini-4-neon',
+                         '--runner', 'echo cand', '--inputs', str(inputs_file),
+                         '--require-rules', 'R-1,R-2', env=bad_env)
+        self.assertEqual(bad_rec.returncode, 1, bad_rec.stdout + bad_rec.stderr)
+        self.assertEqual(len(read_ak()), before_bad)
+
+        # oracle-grade appends a new answer_key receipt with exact grade_mode, head, and digest
+        before_1 = len(read_ak())
         proc1 = f.gate('record', 'answer-key', '--grade-mode', 'oracle-grade',
                        '--oracle-a', 'echo oa', '--model-a', 'gpt-6.2-sol',
                        '--oracle-b', 'echo ob', '--model-b', 'gemini-4-neon',
-                       '--runner', 'echo cand', '--inputs', str(inputs_file), env=env)
+                       '--runner', 'echo cand', '--inputs', str(inputs_file),
+                       '--require-rules', 'R-1,R-2', env=env)
         self.assertEqual(proc1.returncode, 0, proc1.stdout + proc1.stderr)
+        ak_after_1 = read_ak()
+        self.assertEqual(len(ak_after_1), before_1 + 1)
+        self.assertEqual(
+            (ak_after_1[-1]['grade_mode'], ak_after_1[-1]['head'], ak_after_1[-1]['inputs_sha256'], ak_after_1[-1]['accepted']),
+            ('oracle-grade', head, 'a' * 64, True),
+        )
         chk1 = f.gate('check', '--repo', 'owner/app', '--pr', '7', '--json', env=env)
         checks1 = {c['name']: (c['status'], c['detail']) for c in json.loads(chk1.stdout)['checks']}
         self.assertEqual(chk1.returncode, 0, checks1)
         self.assertEqual(checks1['answer_key'][0], 'PASS', checks1)
 
+        # old-code-grade appends a second new answer_key receipt with exact grade_mode, head, and digest
         proc2 = f.gate('record', 'answer-key', '--grade-mode', 'old-code-grade',
                        '--base-runner', 'echo base', '--base-ref', base,
-                       '--runner', 'echo cand', '--inputs', str(inputs_file), env=env)
+                       '--runner', 'echo cand', '--inputs', str(inputs_file),
+                       '--require-rules', 'R-1,R-2', env=env)
         self.assertEqual(proc2.returncode, 0, proc2.stdout + proc2.stderr)
+        ak_after_2 = read_ak()
+        self.assertEqual(len(ak_after_2), before_1 + 2)
+        self.assertEqual(
+            (ak_after_2[-1]['grade_mode'], ak_after_2[-1]['head'], ak_after_2[-1]['inputs_sha256'], ak_after_2[-1]['accepted']),
+            ('old-code-grade', head, 'b' * 64, True),
+        )
         chk2 = f.gate('check', '--repo', 'owner/app', '--pr', '7', '--json', env=env)
         checks2 = {c['name']: (c['status'], c['detail']) for c in json.loads(chk2.stdout)['checks']}
         self.assertEqual(chk2.returncode, 0, checks2)

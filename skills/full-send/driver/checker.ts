@@ -29,6 +29,7 @@ import {
   type ModelSelection,
   type OrchestratorCapabilities,
   ThreadStalledError,
+  TokenExpiredError,
   validateModelSelection,
   waitWithStallDetection,
 } from "./t3.ts";
@@ -1051,6 +1052,9 @@ export async function runChecker<R extends CheckerRole>(
     };
   } catch (err) {
     primaryError = err;
+    if (err instanceof TokenExpiredError) {
+      retainForResume = true;
+    }
     if (startedJournaled && !retainForResume) {
       const errorMsg = err instanceof Error ? err.message : String(err);
       try {

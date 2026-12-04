@@ -13,6 +13,7 @@ export interface OracleSpec {
   readonly model: string;
   readonly oracleSha256: string;
   readonly runnerCommand: ReadonlyArray<string>;
+  readonly rawCommand?: string;
 }
 
 export interface GradeRequest {
@@ -24,6 +25,7 @@ export interface GradeRequest {
   readonly keyPath?: string;
   readonly keySha256?: string;
   readonly oracles: ReadonlyArray<OracleSpec>;
+  readonly requiredRules?: ReadonlyArray<string>;
   readonly trackedFiles: ReadonlyArray<string>;
   readonly attempt: number;
 }
@@ -197,8 +199,8 @@ export class KeytoolGrader implements Grader {
           `KeytoolGrader cross-family violation: both oracles belong to family '${oracleA!.family}'.`,
         );
       }
-      const cmdA = oracleA!.runnerCommand.join(" ").trim();
-      const cmdB = oracleB!.runnerCommand.join(" ").trim();
+      const cmdA = (oracleA!.rawCommand ?? oracleA!.runnerCommand.join(" ")).trim();
+      const cmdB = (oracleB!.rawCommand ?? oracleB!.runnerCommand.join(" ")).trim();
       if (!cmdA || !cmdB) {
         throw new Error("KeytoolGrader requires non-empty oracle runner commands.");
       }
@@ -262,6 +264,12 @@ export class KeytoolGrader implements Grader {
     }
     if (this.opts.inputsPath?.trim()) {
       args.push("--inputs", this.opts.inputsPath.trim());
+    }
+    if (request.requiredRules && request.requiredRules.length > 0) {
+      const normalizedRules = [...new Set(request.requiredRules.map((r) => r.trim()).filter(Boolean))].sort();
+      if (normalizedRules.length > 0) {
+        args.push("--require-rules", normalizedRules.join(","));
+      }
     }
     if (request.trackedFiles.length > 0) {
       args.push("--files", ...request.trackedFiles);

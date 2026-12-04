@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -669,14 +669,20 @@ sys.exit(2)
       join(repoDir, "checkpoints.json"),
       JSON.stringify({ sweep_paths: ["app.ts"] }, null, 2) + "\n",
     );
-    runGit(["add", "checkpoints.json"], repoDir);
-    runGit(["commit", "-m", "add checkpoints contract"], repoDir);
+    writeFileSync(join(repoDir, "obsolete.ts"), "export const old = 1;\n");
+    runGit(["add", "checkpoints.json", "obsolete.ts"], repoDir);
+    runGit(["commit", "-m", "add checkpoints contract and obsolete file"], repoDir);
     const baseSha = runGit(["rev-parse", "HEAD"], repoDir);
     runGit(["remote", "set-url", "origin", bareRemote], repoDir);
     runGit(["push", "-u", "origin", "main"], repoDir);
 
     runGit(["checkout", "-b", "feat/contract-sweep-e2e"], repoDir);
-    const headSha = commitFile(repoDir, "app.ts", "export const answer = 42;\n", "implement contract");
+    // Delete obsolete.ts alongside updating app.ts to verify deleted files are excluded from keytool --files!
+    runGit(["rm", "-q", "obsolete.ts"], repoDir);
+    writeFileSync(join(repoDir, "app.ts"), "export const answer = 42;\n");
+    runGit(["add", "app.ts"], repoDir);
+    runGit(["commit", "-m", "implement contract and remove obsolete"], repoDir);
+    const headSha = runGit(["rev-parse", "HEAD"], repoDir);
     const mergeSha = "dddddddddddddddddddddddddddddddddddddddd";
 
     // Build a clean checkout at baseSha + sweep work folder matching real gate record sweep requirements.
@@ -702,14 +708,17 @@ sys.exit(2)
         JSON.stringify({ groups: [{ name: "answer-change", intended: true, reason: "requested update to 42" }] }) + "\n",
       );
     }
+    const resolvedSweepDir = realpathSync(sweepDir);
 
-    // Fake checkpoints audit script (via TSTACK_CHECKPOINTS_AUDIT) verifying handback path and returning PASS + isolated=NA.
+    // Fake checkpoints audit script requiring exact [--handback, resolvedSweepDir, --json] args!
     const fakeAuditPath = join(caseDir, "fake-audit.py");
     writeFileSync(
       fakeAuditPath,
       `#!/usr/bin/env python3
 import json, sys
-if "--handback" not in sys.argv or "--json" not in sys.argv:
+expected = ["--handback", ${JSON.stringify(resolvedSweepDir)}, "--json"]
+if sys.argv[1:] != expected:
+    sys.stderr.write(f"unexpected audit args: got {sys.argv[1:]}, expected {expected}\\n")
     sys.exit(2)
 print(json.dumps({
     "ok": True,
@@ -723,9 +732,18 @@ print(json.dumps({
     );
     chmodSync(fakeAuditPath, 0o700);
 
-    // Fake keytool.py strictly validating oracle-grade flags, --commit-sha, --inputs, and cross-family models.
+    // Fake keytool.py strictly validating oracle-grade flags, exact preserved double-space oracle command,
+    // --require-rules R-1,R-2, --commit-sha, --inputs, and that deleted obsolete.ts is NOT passed in --files!
     const inputsPath = join(caseDir, "inputs.json");
-    writeFileSync(inputsPath, JSON.stringify({ cases: [{ id: "c1", rule: "R-1", input: 1 }] }));
+    writeFileSync(
+      inputsPath,
+      JSON.stringify({
+        cases: [
+          { id: "c1", rule: "R-1", input: 1 },
+          { id: "c2", rule: "R-2", input: 2 },
+        ],
+      }),
+    );
     const fakeKeytoolPath = join(caseDir, "fake-keytool.py");
     writeFileSync(
       fakeKeytoolPath,
@@ -746,9 +764,21 @@ if flag("--commit-sha") != ${JSON.stringify(headSha)}:
 if flag("--runner") != "echo candidate" or flag("--inputs") != ${JSON.stringify(inputsPath)}:
     sys.stderr.write("runner/inputs mismatch\\n")
     sys.exit(2)
-if flag("--oracle-a") != "echo oracle-a" or flag("--oracle-b") != "echo oracle-b":
-    sys.stderr.write("oracle mismatch\\n")
+if flag("--require-rules") != "R-1,R-2":
+    sys.stderr.write(f"require-rules mismatch: {flag('--require-rules')}\\n")
     sys.exit(2)
+if flag("--oracle-a") != "echo 'a  b'" or flag("--oracle-b") != "echo 'a  b'":
+    sys.stderr.write(f"oracle whitespace not preserved: {flag('--oracle-a')!r} / {flag('--oracle-b')!r}\\n")
+    sys.exit(2)
+if "--files" in args:
+    fi = args.index("--files") + 1
+    files = []
+    while fi < len(args) and not args[fi].startswith("--"):
+        files.append(args[fi])
+        fi += 1
+    if "obsolete.ts" in files:
+        sys.stderr.write(f"deleted file passed in --files: {files}\\n")
+        sys.exit(2)
 print(json.dumps({
     "accepted": True,
     "commit_sha": ${JSON.stringify(headSha)},
@@ -857,10 +887,10 @@ sys.exit(2)
       outputHandler: (args) => {
         const title = String(args.title ?? "");
         if (title.includes("key_writer_a")) {
-          return { status: "contract", oracle_command: "echo oracle-a", rules: ["R-1"], reason: "contract" };
+          return { status: "contract", oracle_command: "echo 'a  b'", rules: ["R-1"], reason: "contract" };
         }
         if (title.includes("key_writer_b")) {
-          return { status: "contract", oracle_command: "echo oracle-b", rules: ["R-1"], reason: "contract" };
+          return { status: "contract", oracle_command: "echo 'a  b'", rules: ["R-2"], reason: "contract" };
         }
         return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: headSha, findings: [] };
       },
@@ -925,6 +955,22 @@ sys.exit(2)
       const db = JSON.parse(readFileSync(ghDbPath, "utf8")) as { merged: boolean; mergeCalls: number };
       expect(db.merged).toBe(true);
       expect(db.mergeCalls).toBe(1);
+
+      // Verify on-disk hash-chained gate receipts for HEAD contain the real oracle-grade answer_key and sweep receipts!
+      const receiptsFile = join(repoDir, ".git", "tstack-gate", "feat__contract-sweep-e2e", "receipts.jsonl");
+      const diskReceipts = readFileSync(receiptsFile, "utf8")
+        .trim()
+        .split(/\r?\n/u)
+        .map((line) => JSON.parse(line) as Record<string, unknown>);
+      const akReceipt = diskReceipts.filter((r) => r.kind === "answer_key" && r.head === headSha).at(-1);
+      expect(akReceipt).toBeDefined();
+      expect(akReceipt?.grade_mode).toBe("oracle-grade");
+      expect(akReceipt?.inputs_sha256).toBe("a".repeat(64));
+      expect(akReceipt?.accepted).toBe(true);
+      const sweepReceipt = diskReceipts.filter((r) => r.kind === "sweep" && r.head === headSha).at(-1);
+      expect(sweepReceipt).toBeDefined();
+      expect(sweepReceipt?.ok).toBe(true);
+      expect(sweepReceipt?.dir).toBe(resolvedSweepDir);
     } finally {
       fakeT3.stop();
     }
@@ -2047,16 +2093,22 @@ sys.exit(2)
           ciPollIntervalMs: 0,
         };
         await expect(runPipeline(ciCrashInit.runId, crashOpts)).rejects.toThrow(/Simulated crash right after ci_check_recorded/u);
+        // Explicitly simulate crashing BEFORE pending_fix_started was written by truncating back to ci_check_recorded!
+        const rawLines = readFileSync(ciCrashInit.runPaths.journalPath, "utf8").trim().split(/\r?\n/u);
+        const ciIdx = rawLines.findIndex((l) => JSON.parse(l).type === "ci_check_recorded");
+        expect(ciIdx).toBeGreaterThan(-1);
+        writeFileSync(ciCrashInit.runPaths.journalPath, `${rawLines.slice(0, ciIdx + 1).join("\n")}\n`);
+        expect(replayJournal(ciCrashInit.runPaths.journalPath).state.pendingFix).toBeUndefined();
         expect(crashPollsOnA).toBe(1);
         const recovered = await runPipeline(ciCrashInit.runId, crashOpts);
         expect(recovered.status).toBe("completed");
-        // Resuming after the crash MUST NOT re-poll shaA or double-count against maxCiFixRounds=1!
+        // Resuming from ci_check_recorded (with NO pending_fix_started) MUST NOT re-poll shaA or double-count!
         expect(crashPollsOnA).toBe(1);
       } finally {
         crashFakeT3.stop();
       }
 
-      // Step 4: Pre-push check refuses to push when an unrelated open PR exists on origin:branch!
+      // Step 4: Pre-push check refuses to push for unrelated PR, retargeted PR (with run marker!), and incomplete metadata!
       const unrelatedStateDir = join(caseDir, "state-unrelated-pr");
       const unrelatedInit = initializeRun({
         requestBytes: Buffer.from("Unrelated PR guard.\n", "utf8"),
@@ -2071,10 +2123,22 @@ sys.exit(2)
         mode: "full",
       });
       let unrelatedPushed = false;
-      const unrelatedPrClient: PrClient = {
-        ...prClient,
-        listOpenPrsForBranch: async () => [
-          {
+      const makeGuardedPrClient = (openPr: PullRequestInfo): PrClient => ({
+        listOpenPrsForBranch: async () => [openPr],
+        findExistingPr: async () => null,
+        createPr: prClient.createPr.bind(prClient),
+        updatePr: prClient.updatePr.bind(prClient),
+        getPr: prClient.getPr.bind(prClient),
+        getCheckRuns: prClient.getCheckRuns.bind(prClient),
+      });
+      // 4a. Unrelated open PR (missing marker)
+      await expect(
+        runPipeline(unrelatedInit.runId, {
+          stateDir: unrelatedStateDir,
+          mcpUrl: fakeT3.mcpUrl,
+          token: fakeT3.token,
+          issueFiler: new InMemoryIssueFiler(),
+          prClient: makeGuardedPrClient({
             number: 999,
             url: "https://github.com/BrettHamlin/tstack/pull/999",
             state: "OPEN",
@@ -2084,29 +2148,156 @@ sys.exit(2)
             headRepoOwner: "BrettHamlin",
             headRepoName: "tstack",
             body: "Unrelated manual PR with no run marker",
-          },
-        ],
-        findExistingPr: async () => null,
-        createPr: prClient.createPr.bind(prClient),
-        updatePr: prClient.updatePr.bind(prClient),
-        getPr: prClient.getPr.bind(prClient),
-        getCheckRuns: prClient.getCheckRuns.bind(prClient),
-      };
-      await expect(
-        runPipeline(unrelatedInit.runId, {
-          stateDir: unrelatedStateDir,
-          mcpUrl: fakeT3.mcpUrl,
-          token: fakeT3.token,
-          issueFiler: new InMemoryIssueFiler(),
-          prClient: unrelatedPrClient,
+          }),
           pushBranch: () => {
             unrelatedPushed = true;
           },
           buildRunner: () => ({ headSha: shaB, branch: "feat/r2-reg", baseBranch: "main" }),
           integrityScanner: () => ({ flags: [] }),
         }),
-      ).rejects.toThrow(/unrelated open PR #999/iu);
+      ).rejects.toThrow(/open PR #999.*does not match expected base/iu);
       expect(unrelatedPushed).toBe(false);
+
+      // 4b. Retargeted PR (has run marker, wrong baseRefName) -> refused BEFORE push!
+      await expect(
+        runPipeline(unrelatedInit.runId, {
+          stateDir: unrelatedStateDir,
+          mcpUrl: fakeT3.mcpUrl,
+          token: fakeT3.token,
+          issueFiler: new InMemoryIssueFiler(),
+          prClient: makeGuardedPrClient({
+            number: 998,
+            url: "https://github.com/BrettHamlin/tstack/pull/998",
+            state: "OPEN",
+            headSha: shaA,
+            headRefName: "feat/r2-reg",
+            baseRefName: "release",
+            headRepoOwner: "BrettHamlin",
+            headRepoName: "tstack",
+            body: runIdPrMarker(unrelatedInit.runId),
+          }),
+          pushBranch: () => {
+            unrelatedPushed = true;
+          },
+          buildRunner: () => ({ headSha: shaB, branch: "feat/r2-reg", baseBranch: "main" }),
+          integrityScanner: () => ({ flags: [] }),
+        }),
+      ).rejects.toThrow(/open PR #998.*does not match expected base/iu);
+      expect(unrelatedPushed).toBe(false);
+
+      // 4c. Incomplete PR metadata -> refused BEFORE push!
+      await expect(
+        runPipeline(unrelatedInit.runId, {
+          stateDir: unrelatedStateDir,
+          mcpUrl: fakeT3.mcpUrl,
+          token: fakeT3.token,
+          issueFiler: new InMemoryIssueFiler(),
+          prClient: makeGuardedPrClient({
+            number: 997,
+            url: "https://github.com/BrettHamlin/tstack/pull/997",
+            state: "OPEN",
+            headSha: shaA,
+          }),
+          pushBranch: () => {
+            unrelatedPushed = true;
+          },
+          buildRunner: () => ({ headSha: shaB, branch: "feat/r2-reg", baseBranch: "main" }),
+          integrityScanner: () => ({ flags: [] }),
+        }),
+      ).rejects.toThrow(/open PR #997.*incomplete identity metadata/iu);
+      expect(unrelatedPushed).toBe(false);
+
+      // Step 5: Rename out of a covered sweep_paths directory STILL triggers required sweep!
+      const renameRepo = join(caseDir, "rename-sweep-repo");
+      initGitRepo(renameRepo);
+      mkdirSync(join(renameRepo, "covered"), { recursive: true });
+      writeFileSync(join(renameRepo, "checkpoints.json"), JSON.stringify({ sweep_paths: ["covered/"] }) + "\n");
+      writeFileSync(join(renameRepo, "covered", "mod.ts"), "export const x = 1;\nexport const y = 2;\nexport const z = 3;\n");
+      runGit(["add", "checkpoints.json", "covered/mod.ts"], renameRepo);
+      runGit(["commit", "-m", "add covered file"], renameRepo);
+      const renameBaseSha = runGit(["rev-parse", "HEAD"], renameRepo);
+      runGit(["checkout", "-b", "feat/rename-out"], renameRepo);
+      mkdirSync(join(renameRepo, "other"), { recursive: true });
+      runGit(["mv", "covered/mod.ts", "other/mod.ts"], renameRepo);
+      runGit(["commit", "-m", "move file out of covered dir"], renameRepo);
+      const renameHeadSha = runGit(["rev-parse", "HEAD"], renameRepo);
+      const renameStateDir = join(caseDir, "state-rename");
+      const renameInit = initializeRun({
+        requestBytes: Buffer.from("Move mod.ts out of covered/.\n", "utf8"),
+        repoRoot: renameRepo,
+        repoSlug: "BrettHamlin/tstack",
+        baseSha: renameBaseSha,
+        baseBranch: "main",
+        proofCommands: ["true"],
+        projectId: "proj-rename",
+        stateDir: renameStateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        mode: "full",
+      });
+      const renameRes = await runPipeline(renameInit.runId, {
+        stateDir: renameStateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        issueFiler: new InMemoryIssueFiler(),
+        buildRunner: () => ({ headSha: renameHeadSha, branch: "feat/rename-out", baseBranch: "main" }),
+      });
+      expect(renameRes.status).toBe("stopped");
+      expect(renameRes.runStopped?.stopReason).toBe("sweep_adapter_required");
+
+      // Step 6: External merge after approval_required refusal MUST record externalMerge=true (never gate merge)!
+      const extStateDir = join(caseDir, "state-ext-after-refusal");
+      const extInit = initializeRun({
+        requestBytes: Buffer.from("External merge after refusal.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/tstack",
+        baseSha,
+        baseBranch: "main",
+        proofCommands: ["true"],
+        projectId: "proj-ext-refusal",
+        stateDir: extStateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        mode: "full",
+      });
+      const extPrClient = new FakePrClient();
+      const extGateRunner = new GateMergeRunner({
+        prClient: extPrClient,
+        execCmd: () => ({
+          exitCode: 1,
+          stdout: "FAIL merge_state: mergeStateStatus BLOCKED: a required approval is missing (reviewDecision REVIEW_REQUIRED); ask the user\nGATE FAIL\n",
+          stderr: "gate: not merging\n",
+        }),
+      });
+      const extStopped = await runPipeline(extInit.runId, {
+        stateDir: extStateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        issueFiler: new InMemoryIssueFiler(),
+        prClient: extPrClient,
+        mergeRunner: extGateRunner,
+        pushBranch: () => undefined,
+        buildRunner: () => ({ headSha: shaB, branch: "feat/r2-reg", baseBranch: "main" }),
+        integrityScanner: () => ({ flags: [] }),
+        ciPollIntervalMs: 0,
+      });
+      expect(extStopped.status).toBe("stopped");
+      expect(extStopped.runStopped?.stopReason).toBe("approval_required");
+      // Owner manually merges on GitHub instead of approving & letting gate merge run!
+      extPrClient.pr = { ...extPrClient.pr!, state: "MERGED", mergeCommitSha: mergeSha };
+      const extResumed = await runPipeline(extInit.runId, {
+        stateDir: extStateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        issueFiler: new InMemoryIssueFiler(),
+        prClient: extPrClient,
+        mergeRunner: extGateRunner,
+        pushBranch: () => undefined,
+        buildRunner: () => ({ headSha: shaB, branch: "feat/r2-reg", baseBranch: "main" }),
+        integrityScanner: () => ({ flags: [] }),
+        ciPollIntervalMs: 0,
+      });
+      expect(extResumed.status).toBe("completed");
+      expect(extResumed.merge?.externalMerge).toBe(true);
+      expect(extResumed.merge?.method).toBe("external");
     } finally {
       fakeT3.stop();
     }
