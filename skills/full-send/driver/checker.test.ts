@@ -3545,6 +3545,21 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
             });
             expect(archList.threads).toEqual([]);
             const callsBeforeArchDelete = fakeT3.calls.length;
+            // R16 #2: Token expiry during follow-up t3_project_list after refused force:false delete MUST
+            // ALREADY have persisted projectPreserved=true on disk, so even if a checker thread later
+            // becomes visible, resumed cleanup still uses force:false and preserves project + checkout!
+            let expiredOnListFollowUp = false;
+            let sawPreservedBeforeList = false;
+            const expireOnListClient: McpToolCaller = {
+              async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
+                if (name === "t3_project_list" && !expiredOnListFollowUp) {
+                  sawPreservedBeforeList = replayJournal(run.journalPath).state.checkers[archCid]?.projectPreserved === true;
+                  expiredOnListFollowUp = true;
+                  throw new TokenExpiredError("token expired during t3_project_list follow-up");
+                }
+                return rawClient.callTool<T>(name, args);
+              },
+            };
             archNow += 80;
             await expect(
               runChecker({
@@ -3557,17 +3572,50 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
                 brief: archBrief,
                 lock,
                 capabilities: DEFAULT_FAKE_CAPABILITIES,
-                client: rawClient,
+                client: expireOnListClient,
                 clientRequestId: archCid,
                 noProgressTimeoutMs: 60,
                 wallTimeoutMs: 60,
                 now: () => archNow,
               }),
             ).rejects.toThrow(CheckerCapCleanupError);
+            expect(expiredOnListFollowUp).toBe(true);
+            expect(sawPreservedBeforeList).toBe(true);
+            // Now make an exact-match checker thread visible alongside the archived bystander and resume ->
+            // sticky projectPreserved MUST keep force:false so archived bystander + checkout sentinel survive!
+            await rawClient.callTool("t3_thread_launch", {
+              projectId: archProjId,
+              title: "fullsend-reviewer-fixd-r14-archived-bystander-safe",
+              modelSelection: r6ModelSelection,
+              runtimeMode: "auto",
+              workspaceStrategy: { type: "root" },
+              clientRequestId: "arch-visible-checker-cid",
+              message: "visible checker thread",
+            });
+            // Now make an exact-match checker thread visible alongside the archived bystander and resume ->
+            // reconciliation interrupts the checker thread, sticky projectPreserved keeps force:false so
+            // the archived bystander + checkout sentinel survive, and attempt 2 completes cleanly!
+            const archResumed = await runChecker({
+              runId: "fs-fixd-caps",
+              runDir: run.runDir,
+              repoRoot: repoDir,
+              role: "reviewer",
+              commitSha: headSha,
+              baseSha,
+              brief: archBrief,
+              lock,
+              capabilities: DEFAULT_FAKE_CAPABILITIES,
+              client: rawClient,
+              clientRequestId: archCid,
+              noProgressTimeoutMs: 60,
+              wallTimeoutMs: 60,
+              now: () => archNow,
+            });
+            expect(archResumed.clientRequestId).toBe(`${archCid}:cap-retry-2`);
             const archDeleteCalls = fakeT3.calls
               .slice(callsBeforeArchDelete)
               .filter((c) => c.toolName === "t3_project_delete" && c.args.projectId === archProjId);
-            expect(archDeleteCalls.length).toBeGreaterThanOrEqual(1);
+            expect(archDeleteCalls.length).toBeGreaterThanOrEqual(2);
             expect(archDeleteCalls.every((c) => c.args.force === false)).toBe(true);
             expect(fakeT3.projects.has(archProjId)).toBe(true);
             // R15 #2: refused project deletion MUST NOT remove the local checkout!
@@ -3579,6 +3627,95 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
             expect(archRec.cleanupDeferredError).toMatch(/not empty/u);
             await rawClient.callTool("t3_project_delete", { projectId: archProjId, force: true });
             rmSync(archPreRec.checkoutDir!, { recursive: true, force: true });
+            expect([...fakeT3.projects.keys()]).toEqual([bystanderProj.id]);
+
+            // R16 #1: Token expiry during t3_thread_interrupt on initial cap of a mixed project MUST ALREADY
+            // have persisted projectPreserved=true BEFORE the interrupt RPC, so archiving the bystander before
+            // resume STILL enforces force:false and preserves project + checkout!
+            let intExpNow = 71_999;
+            const intExpBrief = assembleBrief({
+              runDir: run.runDir,
+              expectedRequestSha256: run.requestSha256,
+              role: "reviewer",
+              briefId: "fixd-r16-interrupt-expiry-preserves",
+              baseSha,
+              headSha,
+            });
+            const intExpCid = "fullsend:fs-fixd-caps:checker:reviewer:fixd-r16-interrupt-expiry-preserves";
+            fakeT3.injectFault("t3_thread_wait", {
+              kind: "wait_timeout",
+              remaining: 50,
+              match: (_args, thread) =>
+                Boolean(thread?.title.includes("fixd-r16-interrupt-expiry-preserves") && !thread.title.endsWith("-a2")),
+            });
+            let plantedIntExpBystanderId: string | undefined;
+            let sawPreservedBeforeInterrupt = false;
+            const intExpClient: McpToolCaller = {
+              async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
+                if (name === "t3_thread_wait") {
+                  if (!plantedIntExpBystanderId) {
+                    const pid = replayJournal(run.journalPath).state.checkers[intExpCid]!.projectId!;
+                    const b = await rawClient.callTool<{ threadId: string }>("t3_thread_launch", {
+                      projectId: pid,
+                      title: "r16-mixed-bystander",
+                      modelSelection: r6ModelSelection,
+                      runtimeMode: "auto",
+                      workspaceStrategy: { type: "root" },
+                      clientRequestId: "r16-mixed-bystander-cid",
+                      message: "bystander",
+                    });
+                    plantedIntExpBystanderId = b.threadId;
+                  }
+                  intExpNow += Number(args.timeoutMs ?? 25);
+                }
+                if (name === "t3_thread_interrupt") {
+                  sawPreservedBeforeInterrupt =
+                    replayJournal(run.journalPath).state.checkers[intExpCid]?.projectPreserved === true;
+                  throw new TokenExpiredError("token expired at interrupt RPC");
+                }
+                return rawClient.callTool<T>(name, args);
+              },
+            };
+            await expect(
+              runChecker({
+                runId: "fs-fixd-caps",
+                runDir: run.runDir,
+                repoRoot: repoDir,
+                role: "reviewer",
+                commitSha: headSha,
+                baseSha,
+                brief: intExpBrief,
+                lock,
+                capabilities: DEFAULT_FAKE_CAPABILITIES,
+                client: intExpClient,
+                clientRequestId: intExpCid,
+                waitPollTimeoutMs: 25,
+                noProgressTimeoutMs: 60,
+                wallTimeoutMs: 500,
+                now: () => intExpNow,
+                sleep: async (ms) => {
+                  intExpNow += ms;
+                },
+              }),
+            ).rejects.toThrow(TokenExpiredError);
+            expect(sawPreservedBeforeInterrupt).toBe(true);
+            const intExpRec = replayJournal(run.journalPath).state.checkers[intExpCid]!;
+            expect(intExpRec.projectPreserved).toBe(true);
+            const intExpSentinel = join(intExpRec.checkoutDir!, "r16-sentinel.txt");
+            writeFileSync(intExpSentinel, "keep-me\n", "utf8");
+            // Archive the bystander before authenticated reconciliation -> MUST STILL use force:false!
+            fakeT3.setThreadState(plantedIntExpBystanderId!, { archived: true });
+            const callsBeforeIntExpReconcile = fakeT3.calls.length;
+            await reconcileCappedChecker(rawClient, run.journalPath, "fs-fixd-caps", intExpCid);
+            const intExpDeletes = fakeT3.calls
+              .slice(callsBeforeIntExpReconcile)
+              .filter((c) => c.toolName === "t3_project_delete" && c.args.projectId === intExpRec.projectId);
+            expect(intExpDeletes.length).toBeGreaterThanOrEqual(1);
+            expect(intExpDeletes.every((c) => c.args.force === false)).toBe(true);
+            expect(fakeT3.projects.has(intExpRec.projectId!)).toBe(true);
+            expect(existsSync(intExpSentinel)).toBe(true);
+            await rawClient.callTool("t3_project_delete", { projectId: intExpRec.projectId!, force: true });
+            rmSync(intExpRec.checkoutDir!, { recursive: true, force: true });
             expect([...fakeT3.projects.keys()]).toEqual([bystanderProj.id]);
           }
 

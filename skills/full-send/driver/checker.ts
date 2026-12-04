@@ -845,6 +845,22 @@ async function cleanupCheckerResources(
       await boundRpc(deleteProject(client, ctx.projectId, ctx.forceDelete ?? true), "t3_project_delete");
     } catch (err) {
       if (err instanceof McpToolError) {
+        // Persist preservation BEFORE the follow-up t3_project_list RPC when a non-forced delete
+        // is refused so a token expiry or crash during list cannot lose the refusal on resume.
+        if (ctx.forceDelete === false && ctx.shouldJournal) {
+          recordDeferredCheckerCleanup(journalPath, runId, clientRequestId, err, {
+            role: ctx.role,
+            briefId: ctx.briefId,
+            briefSha256: ctx.briefSha256,
+            requestSha256: ctx.requestSha256,
+            baseSha: ctx.baseSha,
+            commitSha: ctx.commitSha,
+            projectId: ctx.projectId,
+            checkoutDir: ctx.checkoutDir,
+            modelSelection: ctx.modelSelection,
+            projectPreserved: true,
+          });
+        }
         const registered = await boundRpc(listRegisteredProjects(client), "t3_project_list");
         const stillExists = registered.some((p) => p.id === ctx.projectId);
         if (stillExists) {
@@ -1227,6 +1243,22 @@ export async function reconcileCappedChecker(
     if (discovery.hasUnverifiedThreads) {
       deferCleanupReason = discovery.unverifiedReason;
       preserveProjectFlag = true;
+      // Persist projectPreserved BEFORE attempting interrupt so token expiry during interrupt
+      // can never lose an observed bystander thread on subsequent reconciliation passes.
+      if (!rec.projectPreserved && rec.modelSelection) {
+        recordDeferredCheckerCleanup(journalPath, runId, clientRequestId, new Error(discovery.unverifiedReason!), {
+          role: rec.role,
+          briefId: rec.briefId,
+          briefSha256: rec.briefSha256,
+          requestSha256: rec.requestSha256 ?? "",
+          baseSha: rec.baseSha ?? rec.commitSha,
+          commitSha: rec.commitSha,
+          projectId: resolvedProjectId,
+          checkoutDir: rec.checkoutDir,
+          modelSelection: rec.modelSelection,
+          projectPreserved: true,
+        });
+      }
     } else if (discovery.lookupFailed) {
       deferCleanupReason = discovery.lookupError;
     }
@@ -1894,6 +1926,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
             capKind: err.capKind,
             elapsedMs: err.elapsedMs,
             capMs: err.capMs,
+            ...(preserveProjectOnDefer ? { projectPreserved: true } : {}),
             error: err.message,
           };
           appendNextCheckerJournal(journalPath, params.runId, "checker_capped", clientRequestId, {
