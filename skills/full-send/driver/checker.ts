@@ -766,6 +766,8 @@ export async function cleanupRetainedChecker(
   if (!rec || rec.cleanedUp) return;
   if (!rec.projectId && !rec.checkoutDir) return;
   if (!rec.modelSelection) return;
+  const projectId =
+    rec.projectId ?? (rec.checkoutDir ? (await findProjectByWorkspaceRoot(client, rec.checkoutDir)) ?? undefined : undefined);
   await cleanupCheckerResources(client, journalPath, runId, clientRequestId, {
     role: rec.role,
     briefId: rec.briefId,
@@ -773,7 +775,7 @@ export async function cleanupRetainedChecker(
     requestSha256: rec.requestSha256 ?? "",
     baseSha: rec.baseSha ?? rec.commitSha,
     commitSha: rec.commitSha,
-    projectId: rec.projectId,
+    projectId,
     checkoutDir: rec.checkoutDir,
     modelSelection: rec.modelSelection,
     shouldJournal: true,

@@ -807,12 +807,13 @@ export async function waitWithStallDetection(
   const now = params.now ?? Date.now;
   const deadline = now() + totalTimeoutMs;
   let activeRunId = readOptionalTrimmedString(params.runId);
+  let deadlineBounded = !rewaitOnTimeout;
 
   while (true) {
     if (params.signal?.aborted) {
       throw buildWaitAbortedError(params.signal, params.threadId, params.stage);
     }
-    const sliceMs = rewaitOnTimeout ? Math.max(1, pollCapMs) : Math.min(pollCapMs, Math.max(1, deadline - now()));
+    const sliceMs = deadlineBounded ? Math.min(pollCapMs, Math.max(1, deadline - now())) : Math.max(1, pollCapMs);
     const waitStarted = now();
     const waited = await raceWithAbort(
       client.callTool("t3_thread_wait", {
@@ -911,6 +912,7 @@ export async function waitWithStallDetection(
       continue;
     }
 
+    deadlineBounded = true;
     const isSyntheticImmediateTimeout = elapsedMs < Math.min(500, sliceMs * 0.5);
     if (now() >= deadline || isSyntheticImmediateTimeout) {
       const question =
@@ -930,10 +932,11 @@ export async function waitWithStallDetection(
       });
     }
 
-    // Bounded backoff before next wait slice when T3 returned early while still running.
+    // Bounded backoff before next wait slice, capped to remaining deadline budget.
     if (elapsedMs < 2_000) {
-      const backoffMs =
-        params.pollBackoffMs ?? Math.min(500, Math.max(50, deadline - now()));
+      const remainingMs = Math.max(0, deadline - now());
+      const desiredBackoffMs = params.pollBackoffMs ?? Math.min(500, Math.max(50, remainingMs));
+      const backoffMs = Math.min(remainingMs, desiredBackoffMs);
       if (backoffMs > 0) {
         await sleepWithAbort(backoffMs, params.signal, params.threadId, params.stage);
       }

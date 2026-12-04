@@ -853,16 +853,23 @@ async function runKeyOracleAuthor(
   return checked.output as KeyOracleAuthorOutput;
 }
 
+function getPairPermanentFailureFlags(
+  journalPath: string,
+  cids: readonly [string, string],
+): readonly [boolean, boolean] {
+  const state = readJournalStateIfPresent(journalPath);
+  if (!state) return [false, false];
+  return [state.checkers[cids[0]]?.status === "failed", state.checkers[cids[1]]?.status === "failed"];
+}
+
 async function cleanupPairIfAttemptPermanentlyFailed(
   client: McpToolCaller,
   journalPath: string,
   runId: string,
   cids: readonly [string, string],
 ): Promise<void> {
-  const state = readJournalStateIfPresent(journalPath);
-  if (!state) return;
-  const anyPermanentlyFailed = cids.some((cid) => state.checkers[cid]?.status === "failed");
-  if (!anyPermanentlyFailed) return;
+  const [aFailed, bFailed] = getPairPermanentFailureFlags(journalPath, cids);
+  if (!aFailed && !bFailed) return;
   await Promise.allSettled(cids.map((cid) => cleanupRetainedChecker(client, journalPath, runId, cid)));
 }
 
@@ -871,13 +878,16 @@ async function cleanupPairIfAttemptPermanentlyFailed(
  * max(A, B) instead of A + B. If either writer stalls or fails, abort the sibling's local
  * wait immediately and drain both local tasks via Promise.allSettled. Once both settle,
  * reconcile any retained project/checkout for BOTH writers whenever the journal shows a
- * permanent `checker_failed` (which makes this attempt unusable on retry), while preserving
- * `prepared`/`started` resources for resumable stops and launch-crash retries.
+ * permanent `checker_failed` (which makes this attempt unusable on retry), and ensure a
+ * permanent checker failure is never masked by a sibling's transient or `TokenExpiredError` stop.
  */
 async function runKeyWriterPairInParallel<T>(
   runA: (signal: AbortSignal) => Promise<T>,
   runB: (signal: AbortSignal) => Promise<T>,
-  reconcileAfterError: () => Promise<void>,
+  opts: {
+    readonly getPermanentFailureFlags: () => readonly [boolean, boolean];
+    readonly reconcileAfterError: () => Promise<void>;
+  },
 ): Promise<[T, T]> {
   const abortController = new AbortController();
   const wrap = (fn: (signal: AbortSignal) => Promise<T>): Promise<T> =>
@@ -891,15 +901,22 @@ async function runKeyWriterPairInParallel<T>(
   if (resA.status === "fulfilled" && resB.status === "fulfilled") {
     return [resA.value, resB.value];
   }
+  const [aFailed, bFailed] = opts.getPermanentFailureFlags();
+  const permErrors: unknown[] = [];
+  if (resA.status === "rejected" && aFailed) permErrors.push(resA.reason);
+  if (resB.status === "rejected" && bFailed) permErrors.push(resB.reason);
   const errors: unknown[] = [];
   if (resA.status === "rejected") errors.push(resA.reason);
   if (resB.status === "rejected") errors.push(resB.reason);
   const tokenErr = errors.find((e) => e instanceof TokenExpiredError);
-  const hardErr = errors.find((e) => !(e instanceof ThreadStalledError) && !(e instanceof WaitAbortedError));
+  const hardErr = errors.find(
+    (e) => !(e instanceof ThreadStalledError) && !(e instanceof WaitAbortedError) && !(e instanceof TokenExpiredError),
+  );
   const stallErr = errors.find((e) => e instanceof ThreadStalledError);
-  const winningErr = tokenErr ?? hardErr ?? stallErr ?? errors[0];
+  const winningErr =
+    permErrors.length > 0 ? permErrors[0] : (tokenErr ?? hardErr ?? stallErr ?? errors[0]);
   try {
-    await reconcileAfterError();
+    await opts.reconcileAfterError();
   } catch {
     // Never mask the primary failure if best-effort reconciliation cleanup fails.
   }
@@ -951,7 +968,11 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
       runOneKeyWriter("key_writer_a", params, requestPath, journalPath, attempt, ownerClarificationSection, signal),
     (signal) =>
       runOneKeyWriter("key_writer_b", params, requestPath, journalPath, attempt, ownerClarificationSection, signal),
-    () => cleanupPairIfAttemptPermanentlyFailed(params.client, journalPath, params.runId, [phase4aCidA, phase4aCidB]),
+    {
+      getPermanentFailureFlags: () => getPairPermanentFailureFlags(journalPath, [phase4aCidA, phase4aCidB]),
+      reconcileAfterError: () =>
+        cleanupPairIfAttemptPermanentlyFailed(params.client, journalPath, params.runId, [phase4aCidA, phase4aCidB]),
+    },
   );
   const initialDecision = decideKeyStage(keyWriterA.status, keyWriterB.status);
 
@@ -1266,7 +1287,11 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
         runKeyOracleAuthor("key_writer_a", params, requestPath, journalPath, oraclePhaseInstructions, false, attempt, signal),
       (signal) =>
         runKeyOracleAuthor("key_writer_b", params, requestPath, journalPath, oraclePhaseInstructions, false, attempt, signal),
-      () => cleanupPairIfAttemptPermanentlyFailed(params.client, journalPath, params.runId, [phase4bCidA, phase4bCidB]),
+      {
+        getPermanentFailureFlags: () => getPairPermanentFailureFlags(journalPath, [phase4bCidA, phase4bCidB]),
+        reconcileAfterError: () =>
+          cleanupPairIfAttemptPermanentlyFailed(params.client, journalPath, params.runId, [phase4bCidA, phase4bCidB]),
+      },
     );
 
     const oracleAPath = writeOracleFile(`oracle_a.${extFor(authorA.language)}`, authorA.oracle_source);

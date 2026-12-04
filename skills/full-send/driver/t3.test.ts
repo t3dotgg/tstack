@@ -631,14 +631,17 @@ describe("full-send driver T3 client (offline)", () => {
     ] as const) {
       let nowMs = 1_000;
       let waitCalls = 0;
+      const requestedSlices: number[] = [];
       let caught: unknown;
       try {
         await waitWithStallDetection(
           {
-            async callTool(name) {
+            async callTool(name, args) {
               if (name === "t3_thread_wait") {
                 waitCalls += 1;
-                nowMs += 20;
+                const slice = Number(args?.timeoutMs ?? 0);
+                requestedSlices.push(slice);
+                nowMs += slice;
                 return { threadId: `t-idle-${variant}`, runId: "run-idle", status: "completed", timedOut: true, output: null };
               }
               if (variant === "inspection_read_failed") {
@@ -661,7 +664,7 @@ describe("full-send driver T3 client (offline)", () => {
             runId: "run-idle",
             untilOutput: true,
             timeoutMs: 50,
-            pollCapMs: 25,
+            pollCapMs: 30,
             pollBackoffMs: 0,
             now: () => nowMs,
             stage: "checker:reviewer",
@@ -670,7 +673,10 @@ describe("full-send driver T3 client (offline)", () => {
       } catch (err) {
         caught = err;
       }
-      expect(waitCalls).toBe(3);
+      // First slice uses pollCapMs=30; once idle completed run is observed, second slice is capped to remaining 20ms (total 50ms, never 60ms)!
+      expect(waitCalls).toBe(2);
+      expect(requestedSlices).toEqual([30, 20]);
+      expect(nowMs).toBe(1_050);
       expect(caught).toBeInstanceOf(ThreadStalledError);
       const stall = caught as ThreadStalledError;
       expect(stall.stopReason).toBe("wait_timeout");

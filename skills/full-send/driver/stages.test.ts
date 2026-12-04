@@ -1688,6 +1688,7 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
       }
       expect(builderTimeoutErr).toBeInstanceOf(ThreadStalledError);
       expect((builderTimeoutErr as ThreadStalledError).stopReason).toBe("wait_timeout");
+      expect((builderTimeoutErr as Error).message).toMatch(/Builder reply timed out/u);
       // Timeout MUST keep attempt-1 pending!
       const afterTimeout = replayJournal(env.runPaths.journalPath).state;
       expect(afterTimeout.reviewLoop?.rounds[0]?.pendingBuilderReply?.attempt).toBe(1);
@@ -3230,6 +3231,138 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
         for (const rec of Object.values(stateAfterFail.checkers)) {
           expect(rec.cleanedUp).toBe(true);
         }
+      } finally {
+        await client.close();
+        fake.stop();
+        env.cleanup();
+      }
+    }
+
+    // 6. S1 lost project-create reply + S5 TokenExpiredError vs permanent checker_failed:
+    // (a) When A's t3_project_create commits on server then drops reply (prepared with no projectId) while B records checker_failed,
+    // reconciliation looks up A's project by workspaceRoot and deletes BOTH projects and checkouts.
+    {
+      const env = makeTempEnv("fix-c-lost-create-reconcile", "Update README prose only.\n");
+      const fake = startFakeT3Server({
+        requireRegisteredProject: true,
+        outputHandler: (args) => {
+          const isB = String(args.title ?? "").includes("key_writer_b");
+          if (isB) return { status: "bogus_invalid_status" };
+          return { status: "no_contract", oracle_command: null, rules: [], reason: "A sees docs only." };
+        },
+      });
+      const client = new McpClient({ mcpUrl: fake.mcpUrl, token: fake.token });
+      try {
+        await client.initialize();
+        let resolveBWaitDone!: () => void;
+        const bWaitDone = new Promise<void>((resolve) => {
+          resolveBWaitDone = resolve;
+        });
+        fake.injectFault("t3_project_create", {
+          kind: "drop_after_create",
+          status: 502,
+          match: (args) => String(args.title ?? "").includes("key-writer-a"),
+        });
+        const orderedClient: McpToolCaller = {
+          async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
+            const thread = fake.launchedThreads.find((t) => t.threadId === args.threadId);
+            if (name === "t3_project_create" && String(args.title ?? "").includes("key-writer-a")) {
+              await bWaitDone;
+            }
+            const res = await client.callTool<T>(name, args);
+            if (name === "t3_thread_wait" && thread?.title.includes("key_writer_b")) {
+              resolveBWaitDone();
+            }
+            return res;
+          },
+        };
+        await expect(
+          runKeyStage({
+            runId: env.runPaths.runId,
+            runDir: env.runPaths.runDir,
+            repoRoot: env.repoDir,
+            baseSha: env.repo.baseSha,
+            expectedRequestSha256: env.requestSha256,
+            lock,
+            capabilities: DEFAULT_FAKE_CAPABILITIES,
+            client: orderedClient,
+            waitPollTimeoutMs: 25,
+          }),
+        ).rejects.toThrow(/Invalid key_writer_b output/u);
+        expect(fake.createdProjects).toHaveLength(2);
+        expect(fake.projects.size).toBe(0);
+        expect(fake.deletedProjectIds).toHaveLength(2);
+        for (const proj of fake.createdProjects) {
+          expect(existsSync(proj.workspaceRoot!)).toBe(false);
+        }
+      } finally {
+        await client.close();
+        fake.stop();
+        env.cleanup();
+      }
+    }
+
+    // (b) S5: When A hits TokenExpiredError while B records permanent checker_failed, the pair MUST throw B's permanent
+    // failure (NOT TokenExpiredError) so the pipeline does not advertise an unusable resume.
+    {
+      const env = makeTempEnv("fix-c-token-vs-perm-fail", "Update README prose only.\n");
+      const fake = startFakeT3Server({
+        requireRegisteredProject: true,
+        outputHandler: (args) => {
+          const isB = String(args.title ?? "").includes("key_writer_b");
+          if (isB) return { status: "bogus_invalid_status" };
+          return { status: "no_contract", oracle_command: null, rules: [], reason: "A sees docs only." };
+        },
+      });
+      const client = new McpClient({ mcpUrl: fake.mcpUrl, token: fake.token });
+      try {
+        await client.initialize();
+        let resolveBWaitDone!: () => void;
+        const bWaitDone = new Promise<void>((resolve) => {
+          resolveBWaitDone = resolve;
+        });
+        let resolveATokenFailed!: () => void;
+        const aTokenFailed = new Promise<void>((resolve) => {
+          resolveATokenFailed = resolve;
+        });
+        const { TokenExpiredError } = await import("./t3.ts");
+        const tokenClient: McpToolCaller = {
+          async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
+            const thread = fake.launchedThreads.find((t) => t.threadId === args.threadId);
+            if (name === "t3_thread_wait" && thread?.title.includes("key_writer_a")) {
+              await bWaitDone;
+              resolveATokenFailed();
+              throw new TokenExpiredError("token expired during A wait", { rpcName: "t3_thread_wait" });
+            }
+            if (name === "t3_thread_read" && args.view === "activity" && thread?.title.includes("key_writer_b")) {
+              await aTokenFailed;
+            }
+            const res = await client.callTool<T>(name, args);
+            if (name === "t3_thread_wait" && thread?.title.includes("key_writer_b")) {
+              resolveBWaitDone();
+            }
+            return res;
+          },
+        };
+        let caught: unknown;
+        try {
+          await runKeyStage({
+            runId: env.runPaths.runId,
+            runDir: env.runPaths.runDir,
+            repoRoot: env.repoDir,
+            baseSha: env.repo.baseSha,
+            expectedRequestSha256: env.requestSha256,
+            lock,
+            capabilities: DEFAULT_FAKE_CAPABILITIES,
+            client: tokenClient,
+            waitPollTimeoutMs: 25,
+          });
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught).not.toBeInstanceOf(TokenExpiredError);
+        expect((caught as Error).message).toMatch(/Invalid key_writer_b output/u);
+        expect(fake.projects.size).toBe(0);
       } finally {
         await client.close();
         fake.stop();
