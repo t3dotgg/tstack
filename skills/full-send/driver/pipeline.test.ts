@@ -1,15 +1,20 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { assembleBrief } from "./brief.ts";
-import { runChecker } from "./checker.ts";
+import {
+  CHECKER_NO_OUTPUT_REPAIR_PROMPT,
+  CheckerNoOutputError,
+  CheckerRunawayError,
+  runChecker,
+} from "./checker.ts";
 import { getRunStatus, initializeRun, runDriver } from "./driver.ts";
 import { DEFAULT_FAKE_CAPABILITIES, makeFakeBearerToken, startFakeT3Server } from "./fake_t3.ts";
 import { KeytoolGrader } from "./grader.ts";
 import type { FiledIssue, IssueFiler } from "./issue.ts";
-import { replayJournal } from "./journal.ts";
+import { parseJournalFile, replayJournal } from "./journal.ts";
 import { loadLockFile } from "./lock.ts";
 import { assertValidFeatureBranch, defaultPushBranch, runPipeline, ShellGateRecorder } from "./pipeline.ts";
 import {
@@ -30,7 +35,15 @@ import {
 } from "./pr.ts";
 import { buildRunReport, formatRunReportMarkdown, hashRunReport } from "./report.ts";
 import { CHECKER_ROLES, getCheckerOutputSchema } from "./schemas.ts";
-import { McpClient } from "./t3.ts";
+import {
+  CheckerCapExceededError,
+  classifyThreadInspectionIdleState,
+  McpClient,
+  ThreadStalledError,
+  TokenExpiredError,
+  WaitAbortedError,
+  waitWithStallDetection,
+} from "./t3.ts";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const REAL_GATE_PATH = join(SCRIPT_DIR, "..", "scripts", "gate");
@@ -1803,63 +1816,85 @@ sys.exit(2)
       });
       expect(res.output).toEqual(validKeyOut);
 
-      // Two identical valid outputless submissions -> rejected (observed 2)
-      const briefTwo = assembleBrief({
+      // Fix H: Trust T3's own output receipt (non-null waited.output) even for large truncated
+      // input-first Antigravity payloads whose inner JSON contains "name"/"toolName" keys!
+      const briefLarge = assembleBrief({
         runDir: init.runPaths.runDir,
         expectedRequestSha256: init.requestSha256,
         role: "key_writer_b",
-        briefId: "agy-two-valid",
+        briefId: "agy-large-truncated-receipt",
         baseSha,
       });
+      const largeKeyOut = {
+        ...validKeyOut,
+        reason: `{"name":"inner_key","toolName":"inner_tool"} ${"a".repeat(25_000)}`,
+      };
+      const largeLaunchesBefore = fakeT3.launchedThreads.length;
+      const largeSendsBefore = fakeT3.calls.filter((c) => c.toolName === "t3_thread_send").length;
       fakeT3.injectFault("t3_thread_launch", {
         kind: "activity_submissions",
         submissions: [
-          { status: "completed", output: validKeyOut, omitToolOutput: true },
-          { status: "completed", output: validKeyOut, omitToolOutput: true },
+          { status: "completed", output: largeKeyOut, omitToolOutput: true, inputFirst: true },
         ],
       });
-      await expect(
-        runChecker({
-          runId: init.runId,
-          runDir: init.runPaths.runDir,
-          repoRoot: repoDir,
-          role: "key_writer_b",
-          commitSha: baseSha,
-          brief: briefTwo,
-          lock,
-          capabilities: DEFAULT_FAKE_CAPABILITIES,
-          client,
-        }),
-      ).rejects.toThrow(/Expected exactly 1 accepted t3_submit_output submission.*observed 2/u);
+      const largeRes = await runChecker({
+        runId: init.runId,
+        runDir: init.runPaths.runDir,
+        repoRoot: repoDir,
+        role: "key_writer_b",
+        commitSha: baseSha,
+        brief: briefLarge,
+        lock,
+        capabilities: DEFAULT_FAKE_CAPABILITIES,
+        client,
+      });
+      expect(largeRes.output).toEqual(largeKeyOut);
+      expect(fakeT3.launchedThreads.length - largeLaunchesBefore).toBe(1);
+      expect(fakeT3.calls.filter((c) => c.toolName === "t3_thread_send").length - largeSendsBefore).toBe(0);
+      expect(fakeT3.projects.size).toBe(0);
 
-      // A differing schema-valid outputless submission alongside the final output -> rejected as ambiguous!
-      const briefAmbig = assembleBrief({
+      // When T3 returns null output (no accepted t3_submit_output) across repair + retry,
+      // Fix H stops with CheckerNoOutputError and preserves the failed checker's projects!
+      const briefNoOut = assembleBrief({
         runDir: init.runPaths.runDir,
         expectedRequestSha256: init.requestSha256,
         role: "key_writer_b",
-        briefId: "agy-ambiguous",
+        briefId: "agy-null-output",
         baseSha,
       });
+      fakeT3.setDefaultOutput(null);
       fakeT3.injectFault("t3_thread_launch", {
         kind: "activity_submissions",
-        submissions: [
-          { status: "completed", output: differentValidKeyOut, omitToolOutput: true },
-          { status: "completed", output: validKeyOut, omitToolOutput: true },
-        ],
+        remaining: 2,
+        submissions: [],
+        clearOutput: true,
+        assistantMessage: "Finished in prose without submitting.",
       });
-      await expect(
-        runChecker({
+      fakeT3.injectFault("t3_thread_send", {
+        kind: "activity_submissions",
+        remaining: 2,
+        submissions: [],
+        clearOutput: true,
+        assistantMessage: "Still forgot to call t3_submit_output.",
+      });
+      let nullOutErr: unknown;
+      try {
+        await runChecker({
           runId: init.runId,
           runDir: init.runPaths.runDir,
           repoRoot: repoDir,
           role: "key_writer_b",
           commitSha: baseSha,
-          brief: briefAmbig,
+          brief: briefNoOut,
           lock,
           capabilities: DEFAULT_FAKE_CAPABILITIES,
           client,
-        }),
-      ).rejects.toThrow(/Ambiguous t3_submit_output activity/u);
+        });
+      } catch (err) {
+        nullOutErr = err;
+      }
+      expect(nullOutErr).toBeInstanceOf(CheckerNoOutputError);
+      expect(fakeT3.projects.size).toBe(2);
     } finally {
       await client.close();
       fakeT3.stop();
@@ -6664,6 +6699,1329 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       }
     } finally {
       fake.stop();
+    }
+  });
+
+  test("Fix H: trusts T3 output receipt, sends 1 repair turn with verbatim schema error, retries once on fresh thread, keeps failed projects, journals <=2KB assistant message, and stops/resumes checker_no_output cleanly", async () => {
+    const caseDir = join(tmpDir, "fix-h-checker-no-output");
+    const repoDir = join(caseDir, "repo");
+    const stateDir = join(caseDir, "state");
+    const baseSha = initGitRepo(repoDir);
+    runGit(["checkout", "-b", "feat/fix-h"], repoDir);
+    const sha1 = commitFile(repoDir, "app.ts", "export const ok = true;\n", "initial change");
+    const mergeSha = "dddddddddddddddddddddddddddddddddddddddd";
+    const { lock } = loadLockFile();
+
+    const longLaunchAssistantMsg = `Launch-turn prose without submit: ${"L".repeat(3500)} LAUNCH_END`;
+    const longAssistantMsg = `Repair-turn prose without submit: ${"M".repeat(3500)} REPAIR_END`;
+    // Include trailing spaces + newline to verify verbatim preservation inside closing delimiter (Fix H R3).
+    const schemaErrFromT3 = "Output did not match schema: /findings/0/category must be string   \n";
+    const validReviewerOut = {
+      verdict: "APPROVE",
+      reviewed_base: baseSha,
+      reviewed_head: sha1,
+      findings: [],
+    };
+    const validKeyOut = {
+      status: "no_contract",
+      oracle_command: null,
+      rules: [],
+      reason: "Docs-only change.",
+    };
+
+    // Part 1: Repair turn succeeds on same thread (echoing verbatim T3 schema rejection error) with strictly 1 repair turn;
+    // Part 2: Repair turn fails -> keeps attempt 1's failed project + journals <=2KB last assistant message -> fresh retry succeeds!
+    const unitFake = startFakeT3Server({ requireRegisteredProject: true });
+    const unitClient = new McpClient({ mcpUrl: unitFake.mcpUrl, token: unitFake.token });
+    try {
+      await unitClient.initialize();
+      const unitInit = initializeRun({
+        requestBytes: Buffer.from("Update README prose.\n", "utf8"),
+        repo: "BrettHamlin/test-repo",
+        repoRoot: repoDir,
+        stateDir,
+        mcpUrl: unitFake.mcpUrl,
+        lockPath: undefined,
+        mode: "full",
+      });
+
+      // 1a. Idle missing output after T3 rejected t3_submit_output with structured { code: "invalid_request", message }
+      // (even without outer isError) -> repair turn includes fixed prompt + verbatim error with trailing whitespace preserved!
+      const repairOkBrief = assembleBrief({
+        runDir: unitInit.runPaths.runDir,
+        expectedRequestSha256: unitInit.requestSha256,
+        role: "reviewer",
+        briefId: "fixh-repair-ok",
+        baseSha,
+        headSha: sha1,
+      });
+      unitFake.setDefaultOutput(validReviewerOut);
+      unitFake.injectFault("t3_thread_launch", {
+        kind: "activity_submissions",
+        submissions: [
+          {
+            status: "completed",
+            output: { verdict: "APPROVE" },
+            toolOutput: {
+              content: [
+                {
+                  type: "text",
+                  text: JSON.stringify({ code: "invalid_request", message: schemaErrFromT3 }),
+                },
+              ],
+            },
+          },
+        ],
+        clearOutput: true,
+        assistantMessage: "I tried submitting but T3 rejected my JSON.",
+      });
+      unitFake.injectFault("t3_thread_wait", {
+        kind: "wait_timeout",
+        threadStatus: "completed",
+      });
+      const sendsBefore1a = unitFake.calls.filter((c) => c.toolName === "t3_thread_send").length;
+      const repairedRes = await runChecker({
+        runId: unitInit.runId,
+        runDir: unitInit.runPaths.runDir,
+        repoRoot: repoDir,
+        role: "reviewer",
+        commitSha: sha1,
+        baseSha,
+        brief: repairOkBrief,
+        lock,
+        capabilities: DEFAULT_FAKE_CAPABILITIES,
+        client: unitClient,
+      });
+      expect(repairedRes.clientRequestId).toBe(`fullsend:${unitInit.runId}:checker:reviewer:fixh-repair-ok`);
+      expect(repairedRes.output).toEqual(validReviewerOut);
+      const repairSends1a = unitFake.calls.slice(0).filter((c) => c.toolName === "t3_thread_send").slice(sendsBefore1a);
+      expect(repairSends1a).toHaveLength(1);
+      expect(repairSends1a[0]!.args.threadId).toBe(repairedRes.threadId);
+      expect(repairSends1a[0]!.args.message).toBe(
+        `${CHECKER_NO_OUTPUT_REPAIR_PROMPT}\n\nRejected submission validation error:\n<<<\n${schemaErrFromT3}\n>>>`,
+      );
+      expect(unitFake.projects.size).toBe(0);
+
+      // 1a-R2: Valid T3 receipt with terminal non-completed status ('interrupted') is accepted directly (ZERO repair sends)!
+      const interruptedReceiptBrief = assembleBrief({
+        runDir: unitInit.runPaths.runDir,
+        expectedRequestSha256: unitInit.requestSha256,
+        role: "reviewer",
+        briefId: "fixh-interrupted-receipt",
+        baseSha,
+        headSha: sha1,
+      });
+      const sendsBeforeInterrupted = unitFake.calls.filter((c) => c.toolName === "t3_thread_send").length;
+      unitFake.injectFault("t3_thread_wait", {
+        kind: "invalid_output",
+        status: "interrupted",
+        output: validReviewerOut,
+      });
+      const interruptedReceiptRes = await runChecker({
+        runId: unitInit.runId,
+        runDir: unitInit.runPaths.runDir,
+        repoRoot: repoDir,
+        role: "reviewer",
+        commitSha: sha1,
+        baseSha,
+        brief: interruptedReceiptBrief,
+        lock,
+        capabilities: DEFAULT_FAKE_CAPABILITIES,
+        client: unitClient,
+      });
+      expect(interruptedReceiptRes.output).toEqual(validReviewerOut);
+      expect(unitFake.calls.filter((c) => c.toolName === "t3_thread_send").length).toBe(sendsBeforeInterrupted);
+      expect(unitFake.projects.size).toBe(0);
+
+      // 1a-R2b: Ambiguous repair send error after T3 committed repair recovers committed runId via reconciliation
+      // with exact repair clientRequestId and ZERO duplicate repair send or attempt-2 launch!
+      const ambigRepairBrief = assembleBrief({
+        runDir: unitInit.runPaths.runDir,
+        expectedRequestSha256: unitInit.requestSha256,
+        role: "reviewer",
+        briefId: "fixh-ambig-repair-send",
+        baseSha,
+        headSha: sha1,
+      });
+      const launchesBeforeAmbig = unitFake.launchedThreads.length;
+      const sendsBeforeAmbig = unitFake.calls.filter((c) => c.toolName === "t3_thread_send").length;
+      unitFake.injectFault("t3_thread_launch", {
+        kind: "activity_submissions",
+        submissions: [],
+        clearOutput: true,
+        assistantMessage: "Initial turn ended without output.",
+      });
+      unitFake.injectFault("t3_thread_send", {
+        kind: "drop_after_send",
+        status: 502,
+        message: "dropped reply after repair committed",
+      });
+      const ambigRepairRes = await runChecker({
+        runId: unitInit.runId,
+        runDir: unitInit.runPaths.runDir,
+        repoRoot: repoDir,
+        role: "reviewer",
+        commitSha: sha1,
+        baseSha,
+        brief: ambigRepairBrief,
+        lock,
+        capabilities: DEFAULT_FAKE_CAPABILITIES,
+        client: unitClient,
+      });
+      const expectedAmbigCid = `fullsend:${unitInit.runId}:checker:reviewer:fixh-ambig-repair-send`;
+      expect(ambigRepairRes.clientRequestId).toBe(expectedAmbigCid);
+      expect(ambigRepairRes.output).toEqual(validReviewerOut);
+      expect(unitFake.launchedThreads.length).toBe(launchesBeforeAmbig + 1);
+      const ambigSends = unitFake.calls.filter((c) => c.toolName === "t3_thread_send").slice(sendsBeforeAmbig);
+      expect(ambigSends).toHaveLength(1);
+      expect(ambigSends[0]!.args.clientRequestId).toBe(`${expectedAmbigCid}:no-output-repair`);
+      expect(unitFake.projects.size).toBe(0);
+
+      // 1a-R3a: Cross-session repair recovery after 401/reauth following a committed repair whose reply was lost:
+      // resuming under a brand-new MCP session reconciles durable messages/runs FIRST and sends ZERO 2nd repair!
+      const crossSessionBrief = assembleBrief({
+        runDir: unitInit.runPaths.runDir,
+        expectedRequestSha256: unitInit.requestSha256,
+        role: "reviewer",
+        briefId: "fixh-cross-session-repair",
+        baseSha,
+        headSha: sha1,
+      });
+      const sendsBeforeCross = unitFake.calls.filter((c) => c.toolName === "t3_thread_send").length;
+      unitFake.injectFault("t3_thread_launch", {
+        kind: "activity_submissions",
+        submissions: [],
+        clearOutput: true,
+        assistantMessage: "Initial turn ended without output before reauth.",
+      });
+      const dropWithTokenExpiredClient = {
+        supportsBeforeForwardHook: true as const,
+        async callTool<T = Record<string, unknown>>(
+          name: string,
+          args: Record<string, unknown>,
+          hooks?: { readonly onBeforeForward?: () => void },
+        ): Promise<T> {
+          const res = await unitClient.callTool<T>(name, args, hooks);
+          if (name === "t3_thread_send") {
+            // Repair already committed on T3; simulate auth expiry / lost reply before driver receives runId!
+            throw new TokenExpiredError("MCP token expired before repair reply arrived", {
+              rpcName: "t3_thread_send",
+            });
+          }
+          return res;
+        },
+      };
+      let crossErr: unknown;
+      try {
+        await runChecker({
+          runId: unitInit.runId,
+          runDir: unitInit.runPaths.runDir,
+          repoRoot: repoDir,
+          role: "reviewer",
+          commitSha: sha1,
+          baseSha,
+          brief: crossSessionBrief,
+          lock,
+          capabilities: DEFAULT_FAKE_CAPABILITIES,
+          client: dropWithTokenExpiredClient,
+        });
+      } catch (err) {
+        crossErr = err;
+      }
+      expect(crossErr).toBeInstanceOf(TokenExpiredError);
+      const crossCid = `fullsend:${unitInit.runId}:checker:reviewer:fixh-cross-session-repair`;
+      const crossPreResumeRec = replayJournal(unitInit.runPaths.journalPath).state.checkers[crossCid]!;
+      expect(crossPreResumeRec.repairDispatched).toBe(true);
+      expect(crossPreResumeRec.repairClientRequestId).toBe(`${crossCid}:no-output-repair`);
+      expect(crossPreResumeRec.repairRunId).toBeUndefined();
+      // Resume with a brand-new MCP client (fresh session) — MUST recover repairRunId with ZERO 2nd send!
+      const freshSessionClient = new McpClient({ mcpUrl: unitFake.mcpUrl, token: unitFake.token });
+      try {
+        await freshSessionClient.initialize();
+        const crossRes = await runChecker({
+          runId: unitInit.runId,
+          runDir: unitInit.runPaths.runDir,
+          repoRoot: repoDir,
+          role: "reviewer",
+          commitSha: sha1,
+          baseSha,
+          brief: crossSessionBrief,
+          lock,
+          capabilities: DEFAULT_FAKE_CAPABILITIES,
+          client: freshSessionClient,
+        });
+        expect(crossRes.clientRequestId).toBe(crossCid);
+        expect(crossRes.output).toEqual(validReviewerOut);
+      } finally {
+        await freshSessionClient.close();
+      }
+      const crossSends = unitFake.calls.filter((c) => c.toolName === "t3_thread_send").slice(sendsBeforeCross);
+      expect(crossSends).toHaveLength(1);
+      expect(crossSends[0]!.args.clientRequestId).toBe(`${crossCid}:no-output-repair`);
+      expect(unitFake.projects.size).toBe(0);
+
+      // 1a-R3a2 (Sol R3 S1): If the earlier session's repair send is STILL in flight (not yet visible in
+      // t3_thread_read) when a new session resumes, refuse to resend under the new session (throw resumable
+      // ThreadStalledError with ZERO duplicate t3_thread_send) until delivery is observed!
+      const inFlightBrief = assembleBrief({
+        runDir: unitInit.runPaths.runDir,
+        expectedRequestSha256: unitInit.requestSha256,
+        role: "reviewer",
+        briefId: "fixh-inflight-reauth-repair",
+        baseSha,
+        headSha: sha1,
+      });
+      const sendsBeforeInFlight = unitFake.calls.filter((c) => c.toolName === "t3_thread_send").length;
+      unitFake.injectFault("t3_thread_launch", {
+        kind: "activity_submissions",
+        submissions: [],
+        clearOutput: true,
+        assistantMessage: "Initial turn ended without output before in-flight repair.",
+      });
+      let deferredSendArgs: Record<string, unknown> | undefined;
+      const inFlightSendClient = {
+        supportsBeforeForwardHook: true as const,
+        async callTool<T = Record<string, unknown>>(
+          name: string,
+          args: Record<string, unknown>,
+          hooks?: { readonly onBeforeForward?: () => void },
+        ): Promise<T> {
+          if (name === "t3_thread_send") {
+            // Fire onBeforeForward (marking repairDispatched=true) while holding the actual send in flight!
+            hooks?.onBeforeForward?.();
+            deferredSendArgs = structuredClone(args);
+            throw new TokenExpiredError("reauth needed while repair send still in flight", {
+              rpcName: "t3_thread_send",
+            });
+          }
+          return unitClient.callTool<T>(name, args, hooks);
+        },
+      };
+      let inFlightErr1: unknown;
+      try {
+        await runChecker({
+          runId: unitInit.runId,
+          runDir: unitInit.runPaths.runDir,
+          repoRoot: repoDir,
+          role: "reviewer",
+          commitSha: sha1,
+          baseSha,
+          brief: inFlightBrief,
+          lock,
+          capabilities: DEFAULT_FAKE_CAPABILITIES,
+          client: inFlightSendClient,
+        });
+      } catch (err) {
+        inFlightErr1 = err;
+      }
+      expect(inFlightErr1).toBeInstanceOf(TokenExpiredError);
+      expect(deferredSendArgs).toBeDefined();
+      // Resume under a new session BEFORE the in-flight send has committed: MUST NOT send a 2nd repair!
+      const newSessionBeforeCommit = new McpClient({ mcpUrl: unitFake.mcpUrl, token: unitFake.token });
+      let inFlightErr2: unknown;
+      try {
+        await newSessionBeforeCommit.initialize();
+        await runChecker({
+          runId: unitInit.runId,
+          runDir: unitInit.runPaths.runDir,
+          repoRoot: repoDir,
+          role: "reviewer",
+          commitSha: sha1,
+          baseSha,
+          brief: inFlightBrief,
+          lock,
+          capabilities: DEFAULT_FAKE_CAPABILITIES,
+          client: newSessionBeforeCommit,
+        });
+      } catch (err) {
+        inFlightErr2 = err;
+      } finally {
+        await newSessionBeforeCommit.close();
+      }
+      expect(inFlightErr2).toBeInstanceOf(ThreadStalledError);
+      expect(unitFake.calls.filter((c) => c.toolName === "t3_thread_send").length).toBe(sendsBeforeInFlight);
+      // Now the original in-flight send lands on T3; the next resume recovers it and completes with 0 extra sends!
+      await unitClient.callTool("t3_thread_send", deferredSendArgs!);
+      const newSessionAfterCommit = new McpClient({ mcpUrl: unitFake.mcpUrl, token: unitFake.token });
+      try {
+        await newSessionAfterCommit.initialize();
+        const inFlightRes = await runChecker({
+          runId: unitInit.runId,
+          runDir: unitInit.runPaths.runDir,
+          repoRoot: repoDir,
+          role: "reviewer",
+          commitSha: sha1,
+          baseSha,
+          brief: inFlightBrief,
+          lock,
+          capabilities: DEFAULT_FAKE_CAPABILITIES,
+          client: newSessionAfterCommit,
+        });
+        expect(inFlightRes.output).toEqual(validReviewerOut);
+      } finally {
+        await newSessionAfterCommit.close();
+      }
+      expect(unitFake.calls.filter((c) => c.toolName === "t3_thread_send").length).toBe(sendsBeforeInFlight + 1);
+      expect(unitFake.projects.size).toBe(0);
+
+      // 1a-R3b: (i) onBeforeForward enforces abort during MCP init before forwarding repair send;
+      // (ii) aborting final readLastAssistantMessage leaves attempt resumable instead of finalizing no_output.
+      const beforeForwardBrief = assembleBrief({
+        runDir: unitInit.runPaths.runDir,
+        expectedRequestSha256: unitInit.requestSha256,
+        role: "reviewer",
+        briefId: "fixh-before-forward-abort",
+        baseSha,
+        headSha: sha1,
+      });
+      const sendsBeforeAbortHook = unitFake.calls.filter((c) => c.toolName === "t3_thread_send").length;
+      unitFake.injectFault("t3_thread_launch", {
+        kind: "activity_submissions",
+        submissions: [],
+        clearOutput: true,
+        assistantMessage: "Turn ended without output before init abort.",
+      });
+      const initAbortCtrl = new AbortController();
+      const delayedInitClient = {
+        supportsBeforeForwardHook: true as const,
+        async callTool<T = Record<string, unknown>>(
+          name: string,
+          args: Record<string, unknown>,
+          hooks?: { readonly onBeforeForward?: () => void },
+        ): Promise<T> {
+          if (name === "t3_thread_send") {
+            // Simulate signal abort arriving while awaiting MCP initialization BEFORE forwarding!
+            initAbortCtrl.abort();
+            hooks?.onBeforeForward?.();
+          } else {
+            hooks?.onBeforeForward?.();
+          }
+          return unitClient.callTool<T>(name, args);
+        },
+      };
+      let initAbortErr: unknown;
+      try {
+        await runChecker({
+          runId: unitInit.runId,
+          runDir: unitInit.runPaths.runDir,
+          repoRoot: repoDir,
+          role: "reviewer",
+          commitSha: sha1,
+          baseSha,
+          brief: beforeForwardBrief,
+          lock,
+          capabilities: DEFAULT_FAKE_CAPABILITIES,
+          client: delayedInitClient,
+          signal: initAbortCtrl.signal,
+        });
+      } catch (err) {
+        initAbortErr = err;
+      }
+      expect(initAbortErr).toBeInstanceOf(WaitAbortedError);
+      expect(unitFake.calls.filter((c) => c.toolName === "t3_thread_send").length).toBe(sendsBeforeAbortHook);
+      const beforeFwdCid = `fullsend:${unitInit.runId}:checker:reviewer:fixh-before-forward-abort`;
+      const beforeFwdRec = replayJournal(unitInit.runPaths.journalPath).state.checkers[beforeFwdCid]!;
+      expect(beforeFwdRec.repairDispatched).toBe(false);
+      // Now abort during the final readLastAssistantMessage after repair also returns no output:
+      // attempt must stay resumable (NOT finalized as no_output!).
+      unitFake.injectFault("t3_thread_send", {
+        kind: "activity_submissions",
+        submissions: [],
+        clearOutput: true,
+        assistantMessage: "Repair also missed output.",
+      });
+      const finalDiagAbortCtrl = new AbortController();
+      let seenRepairSend = false;
+      const finalDiagAbortClient = {
+        async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
+          if (name === "t3_thread_send") {
+            seenRepairSend = true;
+          }
+          if (seenRepairSend && name === "t3_thread_read" && args.view === "messages") {
+            finalDiagAbortCtrl.abort();
+          }
+          return unitClient.callTool<T>(name, args);
+        },
+      };
+      let finalDiagAbortErr: unknown;
+      try {
+        await runChecker({
+          runId: unitInit.runId,
+          runDir: unitInit.runPaths.runDir,
+          repoRoot: repoDir,
+          role: "reviewer",
+          commitSha: sha1,
+          baseSha,
+          brief: beforeForwardBrief,
+          lock,
+          capabilities: DEFAULT_FAKE_CAPABILITIES,
+          client: finalDiagAbortClient,
+          signal: finalDiagAbortCtrl.signal,
+        });
+      } catch (err) {
+        finalDiagAbortErr = err;
+      }
+      expect(finalDiagAbortErr).toBeInstanceOf(WaitAbortedError);
+      const afterFinalAbortRec = replayJournal(unitInit.runPaths.journalPath).state.checkers[beforeFwdCid]!;
+      expect(afterFinalAbortRec.status).toBe("started");
+      expect(afterFinalAbortRec.repairRunId).toBeTruthy();
+      // Final clean resume completes attempt 2 cleanly so projects return to 0 (preserving attempt 1's failed project only).
+      const afterFinalAbortDone = await runChecker({
+        runId: unitInit.runId,
+        runDir: unitInit.runPaths.runDir,
+        repoRoot: repoDir,
+        role: "reviewer",
+        commitSha: sha1,
+        baseSha,
+        brief: beforeForwardBrief,
+        lock,
+        capabilities: DEFAULT_FAKE_CAPABILITIES,
+        client: unitClient,
+      });
+      expect(afterFinalAbortDone.clientRequestId).toBe(`${beforeFwdCid}:cap-retry-2`);
+      expect(afterFinalAbortDone.output).toEqual(validReviewerOut);
+      // Clean up preserved attempt 1 project in fakeT3 so subsequent exact-count assertions start clean.
+      const beforeFwdFailedRec = replayJournal(unitInit.runPaths.journalPath).state.checkers[beforeFwdCid]!;
+      expect(beforeFwdFailedRec.status).toBe("no_output");
+      expect(unitFake.projects.has(beforeFwdFailedRec.projectId!)).toBe(true);
+      unitFake.projects.delete(beforeFwdFailedRec.projectId!);
+
+      // 1a-R3c: Deadline untilOutput=false timeout whose fresh post-timeout inspection shows a RUNNING
+      // continuation MUST raise CheckerCapExceededError("no_progress") (NEVER idleMissingOutput)!
+      let contNow = 70_000;
+      let contPoll = 0;
+      const contClient = {
+        async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
+          if (name === "t3_thread_wait") {
+            contPoll += 1;
+            contNow += 120;
+            if (args.untilOutput === false) {
+              return {
+                threadId: "t-cont",
+                runId: "run-cont-2",
+                status: "running",
+                timedOut: true,
+                output: null,
+              } as unknown as T;
+            }
+            return {
+              threadId: "t-cont",
+              runId: "run-cont-1",
+              status: "completed",
+              timedOut: true,
+              output: null,
+            } as unknown as T;
+          }
+          // Pre-deadline inspect reports run-cont-1 completed idle; post-timeout inspect for run-cont-2 reports running!
+          if (contPoll <= 2) {
+            return {
+              thread: { threadId: "t-cont", status: "completed", activeRunId: null, latestRunId: "run-cont-1", itemCount: 2, pendingRequestCount: 0 },
+              recentRuns: [{ runId: "run-cont-1", status: "completed" }],
+            } as unknown as T;
+          }
+          return {
+            thread: { threadId: "t-cont", status: "running", activeRunId: "run-cont-2", latestRunId: "run-cont-2", itemCount: 2, pendingRequestCount: 0 },
+            recentRuns: [{ runId: "run-cont-2", status: "running" }],
+          } as unknown as T;
+        },
+      };
+      let contErr: unknown;
+      try {
+        await waitWithStallDetection(contClient, {
+          threadId: "t-cont",
+          runId: "run-cont-1",
+          untilOutput: true,
+          failFastOnIdleMissingOutput: true,
+          timeoutMs: 10_000,
+          pollCapMs: 50,
+          noProgressTimeoutMs: 100,
+          wallTimeoutMs: 1_000,
+          now: () => contNow,
+        });
+      } catch (err) {
+        contErr = err;
+      }
+      expect(contErr).toBeInstanceOf(CheckerCapExceededError);
+      expect((contErr as CheckerCapExceededError).capKind).toBe("no_progress");
+
+      // 1a-R3c2 (General rule "unknown is not idle"): failed or status-less inspection classifies as "unknown"
+      // (never "idle"), so a failed t3_thread_read after a 'completed' wait timeout NEVER sets idleMissingOutput=true
+      // (synthetic timeout raises wait_timeout with idleMissingOutput=false; real wait slice re-waits cleanly)!
+      expect(classifyThreadInspectionIdleState({ inspected: false, pendingRequestCount: 0 })).toBe("unknown");
+      expect(classifyThreadInspectionIdleState({ inspected: true, pendingRequestCount: 0 })).toBe("unknown");
+      expect(
+        classifyThreadInspectionIdleState({
+          inspected: true,
+          pendingRequestCount: 0,
+          activeRunId: "r-active",
+          threadStatus: "completed",
+        }),
+      ).toBe("active");
+      expect(
+        classifyThreadInspectionIdleState({
+          inspected: true,
+          pendingRequestCount: 0,
+          threadStatus: "completed",
+        }),
+      ).toBe("idle");
+      {
+        const synFailClient = {
+          async callTool<T = Record<string, unknown>>(name: string): Promise<T> {
+            if (name === "t3_thread_wait") {
+              return { threadId: "t-fi-syn", runId: "r-fi-syn", status: "completed", timedOut: true, output: null } as unknown as T;
+            }
+            throw new Error("transient t3_thread_read failure");
+          },
+        };
+        let synErr: unknown;
+        try {
+          await waitWithStallDetection(synFailClient, {
+            threadId: "t-fi-syn",
+            runId: "r-fi-syn",
+            untilOutput: true,
+            failFastOnIdleMissingOutput: true,
+            timeoutMs: 10_000,
+            pollCapMs: 50,
+            pollBackoffMs: 0,
+            sleep: async () => undefined,
+          });
+        } catch (err) {
+          synErr = err;
+        }
+        expect(synErr).toBeInstanceOf(ThreadStalledError);
+        expect((synErr as ThreadStalledError).stopReason).toBe("wait_timeout");
+        expect((synErr as ThreadStalledError).idleMissingOutput).toBe(false);
+      }
+      {
+        let failInspNow = 10_000;
+        let failInspPoll = 0;
+        const failInspClient = {
+          async callTool<T = Record<string, unknown>>(name: string): Promise<T> {
+            if (name === "t3_thread_wait") {
+              failInspPoll += 1;
+              failInspNow += 50;
+              if (failInspPoll === 1) {
+                return { threadId: "t-fi", runId: "r-fi", status: "completed", timedOut: true, output: null } as unknown as T;
+              }
+              return { threadId: "t-fi", runId: "r-fi", status: "completed", timedOut: false, output: validReviewerOut } as unknown as T;
+            }
+            throw new Error("transient t3_thread_read failure");
+          },
+        };
+        const failInspRes = await waitWithStallDetection(failInspClient, {
+          threadId: "t-fi",
+          runId: "r-fi",
+          untilOutput: true,
+          failFastOnIdleMissingOutput: true,
+          timeoutMs: 10_000,
+          pollCapMs: 50,
+          pollBackoffMs: 0,
+          now: () => failInspNow,
+          sleep: async () => undefined,
+        });
+        expect(failInspPoll).toBe(2);
+        expect(failInspRes.output).toEqual(validReviewerOut);
+      }
+      // Status-less wait reply (timedOut: false, no status, output: null) + status-less read ->
+      // "unknown is not idle": stops resumably with ThreadStalledError and ZERO repair sends!
+      {
+        const statuslessBrief = assembleBrief({
+          runDir: unitInit.runPaths.runDir,
+          expectedRequestSha256: unitInit.requestSha256,
+          role: "reviewer",
+          briefId: "fixh-statusless-wait-reply",
+          baseSha,
+          headSha: sha1,
+        });
+        const sendsBeforeSL = unitFake.calls.filter((c) => c.toolName === "t3_thread_send").length;
+        const slClient = {
+          async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
+            if (name === "t3_thread_wait") {
+              return { threadId: String(args.threadId), runId: String(args.runId ?? "r-sl"), timedOut: false, output: null } as unknown as T;
+            }
+            if (name === "t3_thread_read") {
+              return { thread: { threadId: String(args.threadId), pendingRequestCount: 0 } } as unknown as T;
+            }
+            return unitClient.callTool<T>(name, args);
+          },
+        };
+        let slErr: unknown;
+        try {
+          await runChecker({
+            runId: unitInit.runId,
+            runDir: unitInit.runPaths.runDir,
+            repoRoot: repoDir,
+            role: "reviewer",
+            commitSha: sha1,
+            baseSha,
+            brief: statuslessBrief,
+            lock,
+            capabilities: DEFAULT_FAKE_CAPABILITIES,
+            client: slClient,
+          });
+        } catch (err) {
+          slErr = err;
+        }
+        expect(slErr).toBeInstanceOf(ThreadStalledError);
+        expect((slErr as ThreadStalledError).idleMissingOutput).toBe(false);
+        expect(unitFake.calls.filter((c) => c.toolName === "t3_thread_send").length).toBe(sendsBeforeSL);
+        // Clean up retained resumable project in unitFake so downstream assertions start at 0 projects.
+        const slCid = `fullsend:${unitInit.runId}:checker:reviewer:fixh-statusless-wait-reply`;
+        const slRec = replayJournal(unitInit.runPaths.journalPath).state.checkers[slCid]!;
+        if (slRec.projectId) unitFake.projects.delete(slRec.projectId);
+      }
+
+      // 1a-R3d: Repair baselinePending: when repair baseline read fails, pre-repair items observed on the
+      // first wait poll establish the baseline WITHOUT resetting lastProgressAt!
+      let bpNow = 80_000;
+      const bpProgressEvents: Array<{ itemCount: number; observedAtMs: number }> = [];
+      let bpErr: unknown;
+      const bpClient = {
+        async callTool<T = Record<string, unknown>>(name: string): Promise<T> {
+          if (name === "t3_thread_wait") {
+            bpNow += 60;
+            return { threadId: "t-bp", runId: "run-repair", status: "running", timedOut: true, output: null } as unknown as T;
+          }
+          return {
+            thread: { threadId: "t-bp", status: "running", activeRunId: "run-repair", latestRunId: "run-repair", itemCount: 7, pendingRequestCount: 0 },
+            recentRuns: [{ runId: "run-repair", status: "running" }],
+          } as unknown as T;
+        },
+      };
+      try {
+        await waitWithStallDetection(bpClient, {
+          threadId: "t-bp",
+          runId: "run-repair",
+          untilOutput: true,
+          failFastOnIdleMissingOutput: true,
+          timeoutMs: 10_000,
+          pollCapMs: 60,
+          noProgressTimeoutMs: 100,
+          wallTimeoutMs: 1_000,
+          initialWaitStartMs: 80_000,
+          initialLastProgressAtMs: 80_000,
+          baselinePending: true,
+          onProgress: (info) => bpProgressEvents.push(info),
+          now: () => bpNow,
+        });
+      } catch (err) {
+        bpErr = err;
+      }
+      expect(bpErr).toBeInstanceOf(CheckerCapExceededError);
+      expect((bpErr as CheckerCapExceededError).capKind).toBe("no_progress");
+      // First sample establishes itemCount=7 while preserving dispatch lastProgressAtMs=80_000 (NOT resetting to 80_060)!
+      expect(bpProgressEvents).toEqual([{ itemCount: 7, observedAtMs: 80_000 }]);
+
+      // 1a-R3d2 (Sol R3 S2): Held-open repair baseline read is bounded by the exact 400ms wall cap
+      // (deterministic injected clock + timer) -> interrupts exact attempt-1 thread and persists baselinePending=true!
+      const wallBaselineBrief = assembleBrief({
+        runDir: unitInit.runPaths.runDir,
+        expectedRequestSha256: unitInit.requestSha256,
+        role: "reviewer",
+        briefId: "fixh-wall-baseline-read",
+        baseSha,
+        headSha: sha1,
+      });
+      unitFake.injectFault("t3_thread_launch", {
+        kind: "activity_submissions",
+        submissions: [],
+        clearOutput: true,
+        assistantMessage: "No output before wall-bounded baseline read.",
+        match: (args) => !String(args.title ?? "").endsWith("-a2"),
+      });
+      let wbNow = 100_000;
+      let wbRepairSent = false;
+      let wbBaselineHung = false;
+      const wbScheduledDelays: number[] = [];
+      let wbPendingWallCb: (() => void) | undefined;
+      const wbInterruptsBefore = unitFake.interruptedThreads.length;
+      const wbClient = {
+        async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
+          if (name === "t3_thread_send") {
+            wbRepairSent = true;
+            return unitClient.callTool<T>(name, args);
+          }
+          if (wbRepairSent && !wbBaselineHung && name === "t3_thread_read") {
+            wbBaselineHung = true;
+            // Advance deterministic clock to exact 400ms wall deadline and fire ONLY the wall-guard timer!
+            return new Promise<T>(() => {
+              queueMicrotask(() => {
+                wbNow = 100_400;
+                wbPendingWallCb?.();
+              });
+            });
+          }
+          return unitClient.callTool<T>(name, args);
+        },
+      };
+      const wbRes = await runChecker({
+        runId: unitInit.runId,
+        runDir: unitInit.runPaths.runDir,
+        repoRoot: repoDir,
+        role: "reviewer",
+        commitSha: sha1,
+        baseSha,
+        brief: wallBaselineBrief,
+        lock,
+        capabilities: DEFAULT_FAKE_CAPABILITIES,
+        client: wbClient,
+        wallTimeoutMs: 400,
+        noProgressTimeoutMs: 5_000,
+        now: () => wbNow,
+        scheduleTimer: (cb, delayMs) => {
+          wbScheduledDelays.push(delayMs);
+          if (delayMs === 400) {
+            wbPendingWallCb = cb;
+          }
+          return () => {
+            if (wbPendingWallCb === cb) wbPendingWallCb = undefined;
+          };
+        },
+      });
+      expect(wbBaselineHung).toBe(true);
+      expect(wbScheduledDelays).toContain(400);
+      const wbCid1 = `fullsend:${unitInit.runId}:checker:reviewer:fixh-wall-baseline-read`;
+      expect(wbRes.clientRequestId).toBe(`${wbCid1}:cap-retry-2`);
+      expect(wbRes.output).toEqual(validReviewerOut);
+      const wbRec1 = replayJournal(unitInit.runPaths.journalPath).state.checkers[wbCid1]!;
+      expect(wbRec1.status).toBe("capped");
+      expect(wbRec1.capKind).toBe("wall_timeout");
+      expect(wbRec1.capLimitMs).toBe(400);
+      expect(wbRec1.capElapsedMs).toBe(400);
+      expect(wbRec1.repairBaselinePending).toBe(true);
+      expect(unitFake.interruptedThreads.slice(wbInterruptsBefore).map((i) => i.threadId)).toEqual([
+        wbRec1.threadId!,
+      ]);
+      expect(unitFake.projects.size).toBe(0);
+
+      // 1a-R3d3: Post-repair diagnostic readLastAssistantMessage is ALSO bounded by remaining wall cap ->
+      // interrupts attempt-1 thread and records capped (NOT no_output) when wall cap expires during diagnostic read!
+      const wallDiagBrief = assembleBrief({
+        runDir: unitInit.runPaths.runDir,
+        expectedRequestSha256: unitInit.requestSha256,
+        role: "reviewer",
+        briefId: "fixh-wall-post-repair-diag",
+        baseSha,
+        headSha: sha1,
+      });
+      unitFake.injectFault("t3_thread_launch", {
+        kind: "activity_submissions",
+        submissions: [],
+        clearOutput: true,
+        assistantMessage: "Initial miss.",
+        match: (args) => !String(args.title ?? "").endsWith("-a2"),
+      });
+      unitFake.injectFault("t3_thread_send", {
+        kind: "activity_submissions",
+        submissions: [],
+        clearOutput: true,
+        assistantMessage: "Repair miss.",
+      });
+      let wdNow = 200_000;
+      let wdRepairSent = false;
+      let wdPostRepairBaselineDone = false;
+      let wdDiagHung = false;
+      let wdPendingWallCb: (() => void) | undefined;
+      const wdInterruptsBefore = unitFake.interruptedThreads.length;
+      const wdClient = {
+        async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
+          if (name === "t3_thread_send") {
+            wdRepairSent = true;
+            return unitClient.callTool<T>(name, args);
+          }
+          if (wdRepairSent && name === "t3_thread_read" && args.view === "messages") {
+            if (!wdPostRepairBaselineDone) {
+              wdPostRepairBaselineDone = true;
+              return unitClient.callTool<T>(name, args);
+            }
+            if (!wdDiagHung) {
+              wdDiagHung = true;
+              return new Promise<T>(() => {
+                queueMicrotask(() => {
+                  wdNow = 200_400;
+                  wdPendingWallCb?.();
+                });
+              });
+            }
+          }
+          return unitClient.callTool<T>(name, args);
+        },
+      };
+      const wdRes = await runChecker({
+        runId: unitInit.runId,
+        runDir: unitInit.runPaths.runDir,
+        repoRoot: repoDir,
+        role: "reviewer",
+        commitSha: sha1,
+        baseSha,
+        brief: wallDiagBrief,
+        lock,
+        capabilities: DEFAULT_FAKE_CAPABILITIES,
+        client: wdClient,
+        wallTimeoutMs: 400,
+        noProgressTimeoutMs: 5_000,
+        now: () => wdNow,
+        scheduleTimer: (cb, delayMs) => {
+          if (delayMs === 400) wdPendingWallCb = cb;
+          return () => {
+            if (wdPendingWallCb === cb) wdPendingWallCb = undefined;
+          };
+        },
+      });
+      expect(wdDiagHung).toBe(true);
+      const wdCid1 = `fullsend:${unitInit.runId}:checker:reviewer:fixh-wall-post-repair-diag`;
+      expect(wdRes.clientRequestId).toBe(`${wdCid1}:cap-retry-2`);
+      expect(wdRes.output).toEqual(validReviewerOut);
+      const wdRec1 = replayJournal(unitInit.runPaths.journalPath).state.checkers[wdCid1]!;
+      expect(wdRec1.status).toBe("capped");
+      expect(wdRec1.capKind).toBe("wall_timeout");
+      expect(unitFake.interruptedThreads.slice(wdInterruptsBefore).map((i) => i.threadId)).toEqual([
+        wdRec1.threadId!,
+      ]);
+      expect(unitFake.projects.size).toBe(0);
+
+      // 1a-R3d4: Outer failure-handler readLastAssistantMessage is ALSO bounded by remaining stage wall budget ->
+      // routes CheckerCapExceededError through cap recovery (interrupts attempt-1 thread, journals capped, retries cleanly)!
+      const outerFailDiagBrief = assembleBrief({
+        runDir: unitInit.runPaths.runDir,
+        expectedRequestSha256: unitInit.requestSha256,
+        role: "reviewer",
+        briefId: "fixh-outer-fail-diag-wall",
+        baseSha,
+        headSha: sha1,
+      });
+      let ofNow = 300_000;
+      let ofWaitFailed = false;
+      let ofDiagHung = false;
+      let ofPendingWallCb: (() => void) | undefined;
+      const ofInterruptsBefore = unitFake.interruptedThreads.length;
+      const ofClient = {
+        async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
+          if (name === "t3_thread_wait" && !ofWaitFailed) {
+            ofWaitFailed = true;
+            throw new Error("Simulated permanent provider error before outer diagnostic read");
+          }
+          if (ofWaitFailed && !ofDiagHung && name === "t3_thread_read") {
+            ofDiagHung = true;
+            return new Promise<T>(() => {
+              queueMicrotask(() => {
+                ofNow = 300_400;
+                ofPendingWallCb?.();
+              });
+            });
+          }
+          return unitClient.callTool<T>(name, args);
+        },
+      };
+      const ofRes = await runChecker({
+        runId: unitInit.runId,
+        runDir: unitInit.runPaths.runDir,
+        repoRoot: repoDir,
+        role: "reviewer",
+        commitSha: sha1,
+        baseSha,
+        brief: outerFailDiagBrief,
+        lock,
+        capabilities: DEFAULT_FAKE_CAPABILITIES,
+        client: ofClient,
+        wallTimeoutMs: 400,
+        noProgressTimeoutMs: 5_000,
+        now: () => ofNow,
+        scheduleTimer: (cb, delayMs) => {
+          if (delayMs === 400) ofPendingWallCb = cb;
+          return () => {
+            if (ofPendingWallCb === cb) ofPendingWallCb = undefined;
+          };
+        },
+      });
+      expect(ofDiagHung).toBe(true);
+      const ofCid1 = `fullsend:${unitInit.runId}:checker:reviewer:fixh-outer-fail-diag-wall`;
+      expect(ofRes.clientRequestId).toBe(`${ofCid1}:cap-retry-2`);
+      expect(ofRes.output).toEqual(validReviewerOut);
+      const ofRec1 = replayJournal(unitInit.runPaths.journalPath).state.checkers[ofCid1]!;
+      expect(ofRec1.status).toBe("capped");
+      expect(ofRec1.capKind).toBe("wall_timeout");
+      expect(unitFake.interruptedThreads.slice(ofInterruptsBefore).map((i) => i.threadId)).toEqual([
+        ofRec1.threadId!,
+      ]);
+      expect(unitFake.projects.size).toBe(0);
+
+      // 1a-R2c: Completed idle run hitting no-progress deadline fetches with untilOutput=false and enters Fix H repair (NOT Fix D cap)!
+      const deadlineNoOutBrief = assembleBrief({
+        runDir: unitInit.runPaths.runDir,
+        expectedRequestSha256: unitInit.requestSha256,
+        role: "reviewer",
+        briefId: "fixh-deadline-completed-no-output",
+        baseSha,
+        headSha: sha1,
+      });
+      const dlLaunchesBefore = unitFake.launchedThreads.length;
+      const dlSendsBefore = unitFake.calls.filter((c) => c.toolName === "t3_thread_send").length;
+      unitFake.injectFault("t3_thread_launch", {
+        kind: "activity_submissions",
+        submissions: [],
+        clearOutput: true,
+        assistantMessage: "Deadline turn ended without output.",
+      });
+      let dlNow = 50_000;
+      const dlWaitUntilOutputs: boolean[] = [];
+      let dlFirstWaitDone = false;
+      const dlClient = {
+        async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
+          if (name === "t3_thread_wait" && !dlFirstWaitDone) {
+            dlWaitUntilOutputs.push(Boolean(args.untilOutput));
+            if (args.untilOutput === true) {
+              dlNow += 120;
+              return {
+                threadId: String(args.threadId),
+                runId: String(args.runId ?? "run-1"),
+                status: "completed",
+                timedOut: true,
+                output: null,
+              } as unknown as T;
+            }
+            dlFirstWaitDone = true;
+            return {
+              threadId: String(args.threadId),
+              runId: String(args.runId ?? "run-1"),
+              status: "completed",
+              timedOut: false,
+              output: null,
+            } as unknown as T;
+          }
+          return unitClient.callTool<T>(name, args);
+        },
+      };
+      const dlRes = await runChecker({
+        runId: unitInit.runId,
+        runDir: unitInit.runPaths.runDir,
+        repoRoot: repoDir,
+        role: "reviewer",
+        commitSha: sha1,
+        baseSha,
+        brief: deadlineNoOutBrief,
+        lock,
+        capabilities: DEFAULT_FAKE_CAPABILITIES,
+        client: dlClient,
+        waitPollTimeoutMs: 50,
+        noProgressTimeoutMs: 100,
+        wallTimeoutMs: 1_000,
+        now: () => dlNow,
+      });
+      // Poll 1 observes initial activity baseline (itemCount=2 > 1), Poll 2 crosses no_progress with unchanged
+      // itemCount on a completed idle run, and Poll 3 fetches with untilOutput=false -> enters Fix H repair!
+      expect(dlWaitUntilOutputs).toEqual([true, true, false]);
+      const dlThreads = unitFake.launchedThreads.slice(dlLaunchesBefore);
+      expect(dlThreads).toHaveLength(1);
+      const dlRepairSends = unitFake.calls.filter((c) => c.toolName === "t3_thread_send").slice(dlSendsBefore);
+      expect(dlRepairSends).toHaveLength(1);
+      expect(dlRepairSends[0]!.args.threadId).toBe(dlThreads[0]!.threadId);
+      expect(dlRepairSends[0]!.args.message).toBe(CHECKER_NO_OUTPUT_REPAIR_PROMPT);
+      expect(dlRes.clientRequestId).toBe(`fullsend:${unitInit.runId}:checker:reviewer:fixh-deadline-completed-no-output`);
+      expect(dlRes.output).toEqual(validReviewerOut);
+      expect(unitFake.projects.size).toBe(0);
+
+      // 1b. Attempt 1 + repair turn BOTH fail -> Attempt 1's failed project is KEPT + exact <=2KB truncated assistant message journaled -> Attempt 2 succeeds & cleans up Attempt 2 only!
+      // Independently pin truncation oracle to 2048 bytes (never importing the implementation constant).
+      const expectedTruncatedAssistantMsg = `${longAssistantMsg.slice(
+        0,
+        2048 - Buffer.byteLength("\n...[truncated]", "utf8"),
+      )}\n...[truncated]`;
+      const retryOkBrief = assembleBrief({
+        runDir: unitInit.runPaths.runDir,
+        expectedRequestSha256: unitInit.requestSha256,
+        role: "reviewer",
+        briefId: "fixh-retry-ok",
+        baseSha,
+        headSha: sha1,
+      });
+      const sendsBefore1b = unitFake.calls.filter((c) => c.toolName === "t3_thread_send").length;
+      const launchesBefore1b = unitFake.launchedThreads.length;
+      unitFake.injectFault("t3_thread_launch", {
+        kind: "activity_submissions",
+        submissions: [],
+        clearOutput: true,
+        assistantMessage: longLaunchAssistantMsg,
+        match: (args) => !String(args.title ?? "").endsWith("-a2"),
+      });
+      unitFake.injectFault("t3_thread_send", {
+        kind: "activity_submissions",
+        submissions: [],
+        clearOutput: true,
+        assistantMessage: longAssistantMsg,
+      });
+      const retryOkRes = await runChecker({
+        runId: unitInit.runId,
+        runDir: unitInit.runPaths.runDir,
+        repoRoot: repoDir,
+        role: "reviewer",
+        commitSha: sha1,
+        baseSha,
+        brief: retryOkBrief,
+        lock,
+        capabilities: DEFAULT_FAKE_CAPABILITIES,
+        client: unitClient,
+      });
+      const cid1b = `fullsend:${unitInit.runId}:checker:reviewer:fixh-retry-ok`;
+      const threads1b = unitFake.launchedThreads.slice(launchesBefore1b);
+      expect(threads1b).toHaveLength(2);
+      const sends1b = unitFake.calls.filter((c) => c.toolName === "t3_thread_send").slice(sendsBefore1b);
+      expect(sends1b).toHaveLength(1);
+      expect(sends1b[0]!.args.threadId).toBe(threads1b[0]!.threadId);
+      expect(sends1b[0]!.args.message).toBe(CHECKER_NO_OUTPUT_REPAIR_PROMPT);
+      expect(retryOkRes.clientRequestId).toBe(`${cid1b}:cap-retry-2`);
+      expect(retryOkRes.output).toEqual(validReviewerOut);
+      const unitState = replayJournal(unitInit.runPaths.journalPath).state;
+      const attempt1Rec = unitState.checkers[cid1b]!;
+      const attempt2Rec = unitState.checkers[`${cid1b}:cap-retry-2`]!;
+      expect(attempt1Rec.status).toBe("no_output");
+      expect(attempt1Rec.projectPreserved).toBe(true);
+      expect(attempt1Rec.cleanedUp).toBe(false);
+      expect(unitFake.projects.has(attempt1Rec.projectId!)).toBe(true);
+      expect(existsSync(attempt1Rec.checkoutDir!)).toBe(true);
+      expect(attempt1Rec.lastAssistantMessage).toBe(expectedTruncatedAssistantMsg);
+      expect(Buffer.byteLength(attempt1Rec.lastAssistantMessage!, "utf8")).toBeLessThanOrEqual(2048);
+      expect(attempt2Rec.status).toBe("completed");
+      expect(attempt2Rec.cleanedUp).toBe(true);
+      expect(unitFake.projects.has(attempt2Rec.projectId!)).toBe(false);
+
+      // 1c-R2: Mixed attempt 1 (no_output, project preserved) + attempt 2 (capped) throws CheckerRunawayError
+      // accurately describing attempt 1 as preserved no_output (never inventing a cap or claiming attempt 1 was deleted).
+      const mixedBrief = assembleBrief({
+        runDir: unitInit.runPaths.runDir,
+        expectedRequestSha256: unitInit.requestSha256,
+        role: "reviewer",
+        briefId: "fixh-mixed-noout-then-cap",
+        baseSha,
+        headSha: sha1,
+      });
+      let mixNow = 90_000;
+      unitFake.injectFault("t3_thread_launch", {
+        kind: "activity_submissions",
+        submissions: [],
+        clearOutput: true,
+        assistantMessage: "Mixed attempt 1 missed output.",
+        match: (args) => String(args.title ?? "").includes("fixh-mixed-noout-then-cap") && !String(args.title ?? "").endsWith("-a2"),
+      });
+      unitFake.injectFault("t3_thread_send", {
+        kind: "activity_submissions",
+        submissions: [],
+        clearOutput: true,
+        assistantMessage: "Mixed attempt 1 repair missed output.",
+      });
+      unitFake.injectFault("t3_thread_wait", {
+        kind: "wait_timeout",
+        remaining: 100,
+        match: (args, thread) => {
+          if (thread?.title.includes("fixh-mixed-noout-then-cap") && thread.title.endsWith("-a2")) {
+            mixNow += Number(args.timeoutMs ?? 25);
+            return true;
+          }
+          return false;
+        },
+      });
+      let mixedErr: unknown;
+      try {
+        await runChecker({
+          runId: unitInit.runId,
+          runDir: unitInit.runPaths.runDir,
+          repoRoot: repoDir,
+          role: "reviewer",
+          commitSha: sha1,
+          baseSha,
+          brief: mixedBrief,
+          lock,
+          capabilities: DEFAULT_FAKE_CAPABILITIES,
+          client: unitClient,
+          waitPollTimeoutMs: 25,
+          noProgressTimeoutMs: 60,
+          wallTimeoutMs: 120,
+          now: () => mixNow,
+          sleep: async (ms) => {
+            mixNow += ms;
+          },
+        });
+      } catch (err) {
+        mixedErr = err;
+      }
+      expect(mixedErr).toBeInstanceOf(CheckerRunawayError);
+      const reMixed = mixedErr as CheckerRunawayError;
+      expect(reMixed.firstAttemptOutcome).toBe("no_output");
+      expect(reMixed.firstCapKind).toBeUndefined();
+      expect(reMixed.question).toContain("attempt 1: no accepted output");
+      expect(reMixed.question).toContain("attempt 1's failed project was preserved for inspection");
+      expect(reMixed.question).not.toContain("hit runaway cap twice");
+      const mixedCid1 = `fullsend:${unitInit.runId}:checker:reviewer:fixh-mixed-noout-then-cap`;
+      const mixedRec1 = replayJournal(unitInit.runPaths.journalPath).state.checkers[mixedCid1]!;
+      expect(unitFake.projects.has(mixedRec1.projectId!)).toBe(true);
+    } finally {
+      await unitClient.close();
+      unitFake.stop();
+    }
+
+    // Part 3: Full pipeline end-to-end (key_writer_b fails attempt 1 + repair AND attempt 2 + repair ->
+    // keeps BOTH failed projects, journals both <=2KB assistant messages, stops cleanly with checker_no_output,
+    // zero merges -> bare resumePipeline authorizes fresh cycle and completes to MERGED!).
+    const pipeStateDir = join(caseDir, "pipe-state");
+    let keyWriterBLaunches = 0;
+    const pipeFake = startFakeT3Server({
+      requireRegisteredProject: true,
+      initialProjects: [{ id: "proj-fix-h", title: "fix-h", workspaceRoot: repoDir }],
+      outputHandler: (args) => {
+        const title = String(args.title ?? "");
+        if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+          return validKeyOut;
+        }
+        if (title.includes("reviewer")) {
+          return validReviewerOut;
+        }
+        return { status: "ready" };
+      },
+    });
+    // Force key_writer_b's first 2 attempts (+ their 2 repair turns) to end with null output and distinct >2KB launch vs repair prose!
+    pipeFake.injectFault("t3_thread_launch", {
+      kind: "activity_submissions",
+      remaining: 2,
+      submissions: [],
+      clearOutput: true,
+      assistantMessage: longLaunchAssistantMsg,
+      match: (args) => {
+        const isB = String(args.title ?? "").includes("key_writer_b");
+        if (isB) keyWriterBLaunches += 1;
+        return isB;
+      },
+    });
+    pipeFake.injectFault("t3_thread_send", {
+      kind: "activity_submissions",
+      remaining: 2,
+      submissions: [],
+      clearOutput: true,
+      assistantMessage: longAssistantMsg,
+      match: (_args, thread) => Boolean(thread?.title.includes("key_writer_b")),
+    });
+
+    try {
+      const pipeInit = initializeRun({
+        requestBytes: Buffer.from("Update README wording.\n", "utf8"),
+        repoSlug: "BrettHamlin/test-repo",
+        repoRoot: repoDir,
+        baseSha,
+        baseBranch: "main",
+        proofCommands: ["true"],
+        projectId: "proj-fix-h",
+        stateDir: pipeStateDir,
+        mcpUrl: pipeFake.mcpUrl,
+        mode: "full",
+      });
+      let mergeCount = 0;
+      const issueFiler = new InMemoryIssueFiler();
+      const prClient = new FakePrClient();
+      const commonOpts = {
+        stateDir: pipeStateDir,
+        mcpUrl: pipeFake.mcpUrl,
+        token: pipeFake.token,
+        issueFiler,
+        prClient,
+        mergeRunner: {
+          async mergePr() {
+            mergeCount += 1;
+            return { merged: true, mergeCommitSha: mergeSha, method: "merge", alreadyMerged: false };
+          },
+        },
+        pushBranch: () => undefined,
+        buildRunner: () => ({ headSha: sha1, branch: "feat/fix-h", claims: ["Updated README wording"] }),
+        proofRunner: () => ({ passed: true, commands: ["true"], summary: "ok" }),
+        sweepRunner: () => ({ status: "skipped" as const, reason: "no contract" }),
+        integrityScanner: () => ({ flags: [] }),
+        ciPollIntervalMs: 0,
+      };
+
+      const stopped = await runPipeline(pipeInit.runId, commonOpts);
+      expect(stopped.status).toBe("stopped");
+      expect(stopped.runStopped?.stopReason).toBe("checker_no_output");
+      expect(mergeCount).toBe(0);
+      expect(keyWriterBLaunches).toBe(2);
+
+      // Verify exact ordered launch -> repair-send -> journal event sequence per distinct attempt,
+      // both failed projects KEPT in T3, and exact independently computed <=2KB truncated assistant messages.
+      const expectedTruncPipe = `${longAssistantMsg.slice(
+        0,
+        2048 - Buffer.byteLength("\n...[truncated]", "utf8"),
+      )}\n...[truncated]`;
+      const bThreads = pipeFake.launchedThreads.filter((t) => t.title.includes("key_writer_b"));
+      expect(bThreads).toHaveLength(2);
+      const repairSendsB = pipeFake.calls.filter(
+        (c) =>
+          c.toolName === "t3_thread_send" &&
+          String(c.args.clientRequestId ?? "").includes(":no-output-repair"),
+      );
+      expect(repairSendsB).toHaveLength(2);
+      expect(repairSendsB.map((c) => c.args.threadId)).toEqual([bThreads[0]!.threadId, bThreads[1]!.threadId]);
+      expect(repairSendsB[0]!.args.message).toBe(CHECKER_NO_OUTPUT_REPAIR_PROMPT);
+      expect(repairSendsB[1]!.args.message).toBe(CHECKER_NO_OUTPUT_REPAIR_PROMPT);
+      const bCid1 = `fullsend:${pipeInit.runId}:key:key_writer_b:${baseSha}`;
+      expect(stopped.runStopped?.checkerClientRequestId).toBe(bCid1);
+      const bCid2 = `${bCid1}:cap-retry-2`;
+      expect(repairSendsB.map((c) => c.args.clientRequestId)).toEqual([
+        `${bCid1}:no-output-repair`,
+        `${bCid2}:no-output-repair`,
+      ]);
+      const recB1 = stopped.checkers[bCid1]!;
+      const recB2 = stopped.checkers[bCid2]!;
+      expect(recB1.status).toBe("no_output");
+      expect(recB2.status).toBe("no_output");
+      expect(recB1.threadId).toBe(bThreads[0]!.threadId);
+      expect(recB2.threadId).toBe(bThreads[1]!.threadId);
+      expect(recB1.projectPreserved).toBe(true);
+      expect(recB2.projectPreserved).toBe(true);
+      expect(pipeFake.projects.has(recB1.projectId!)).toBe(true);
+      expect(pipeFake.projects.has(recB2.projectId!)).toBe(true);
+      expect(recB1.lastAssistantMessage).toBe(expectedTruncPipe);
+      expect(recB2.lastAssistantMessage).toBe(expectedTruncPipe);
+      // Verify exact ordered journal event sequences for each distinct attempt (attempt 1 finishes before attempt 2 starts).
+      const entries = parseJournalFile(pipeInit.runPaths.journalPath).entries;
+      const b1Events = entries.filter((e) => e.transitionId === bCid1).map((e) => e.type);
+      const b2Events = entries.filter((e) => e.transitionId === bCid2).map((e) => e.type);
+      const expectedAttemptEvents = [
+        "checker_prepared",
+        "checker_prepared",
+        "checker_progress",
+        "checker_started",
+        "checker_no_output_repair_requested",
+        "checker_no_output_repair_requested",
+        "checker_no_output_repair_requested",
+        "checker_no_output",
+      ];
+      expect(b1Events).toEqual(expectedAttemptEvents);
+      expect(b2Events).toEqual(expectedAttemptEvents);
+      const b1StartSeq = entries.find((e) => e.transitionId === bCid1 && e.type === "checker_started")!.seq;
+      const b1NoOutSeq = entries.find((e) => e.transitionId === bCid1 && e.type === "checker_no_output")!.seq;
+      const b1RepairSeq = entries.find(
+        (e) => e.transitionId === bCid1 && e.type === "checker_no_output_repair_requested",
+      )!.seq;
+      const b2StartSeq = entries.find((e) => e.transitionId === bCid2 && e.type === "checker_started")!.seq;
+      const b2RepairSeq = entries.find(
+        (e) => e.transitionId === bCid2 && e.type === "checker_no_output_repair_requested",
+      )!.seq;
+      const b2NoOutSeq = entries.find((e) => e.transitionId === bCid2 && e.type === "checker_no_output")!.seq;
+      expect(b1StartSeq).toBeLessThan(b1RepairSeq);
+      expect(b1RepairSeq).toBeLessThan(b1NoOutSeq);
+      expect(b1NoOutSeq).toBeLessThan(b2StartSeq);
+      expect(b2StartSeq).toBeLessThan(b2RepairSeq);
+      expect(b2RepairSeq).toBeLessThan(b2NoOutSeq);
+
+      // Bare runPipeline resume authorizes fresh cycle (:resumed-1) and completes end-to-end to MERGED!
+      const resumed = await runPipeline(pipeInit.runId, commonOpts);
+      expect(resumed.status).toBe("completed");
+      expect(resumed.stopResumptions.map((r) => r.stopReason)).toEqual(["checker_no_output"]);
+      expect(resumed.checkers[`${bCid1}:resumed-1`]?.status).toBe("completed");
+      expect(resumed.checkers[`${bCid1}:resumed-1`]?.cleanedUp).toBe(true);
+      expect(mergeCount).toBe(1);
+      // Failed attempt projects remain preserved for post-mortem inspection even after resumed success!
+      expect(pipeFake.projects.has(recB1.projectId!)).toBe(true);
+      expect(pipeFake.projects.has(recB2.projectId!)).toBe(true);
+    } finally {
+      pipeFake.stop();
     }
   });
 });

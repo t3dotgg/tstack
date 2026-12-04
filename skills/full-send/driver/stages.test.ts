@@ -3061,19 +3061,14 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
       }
     }
 
-    // 4. S1 permanent-failure cleanup: when writer A fails schema validation (permanent failure making this attempt unusable)
-    // while writer B is polling indefinitely, B's wait MUST be aborted AND B's temp project + checkout MUST be cleaned up (never stranded)!
+    // 4. S1 permanent-failure cleanup: when writer A hits a permanent checker_failed error
+    // while writer B is polling indefinitely, B's wait MUST be aborted AND B's non-failed temp project + checkout
+    // MUST be cleaned up (never stranded!), while A's failed project is KEPT for inspection (Fix H).
     {
       const env = makeTempEnv("fix-c-permanent-failure-cleanup", "Update README prose only.\n");
       const fake = startFakeT3Server({
         requireRegisteredProject: true,
-        outputHandler: (args) => {
-          const isA = String(args.title ?? "").includes("key_writer_a");
-          if (isA) {
-            return { status: "bogus_invalid_status" };
-          }
-          return { status: "no_contract", oracle_command: null, rules: [], reason: "B sees docs only." };
-        },
+        outputHandler: () => ({ status: "no_contract", oracle_command: null, rules: [], reason: "B sees docs only." }),
       });
       const client = new McpClient({ mcpUrl: fake.mcpUrl, token: fake.token });
       try {
@@ -3082,6 +3077,11 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
         let resolveBStarted!: () => void;
         const bStarted = new Promise<void>((resolve) => {
           resolveBStarted = resolve;
+        });
+        fake.injectFault("t3_thread_wait", {
+          kind: "tool_error",
+          message: "Permanent provider error on key_writer_a",
+          match: (_args, thread) => Boolean(thread?.title.includes("key_writer_a")),
         });
         fake.injectFault("t3_thread_wait", {
           kind: "wait_timeout",
@@ -3120,26 +3120,34 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
             client: gatedClient,
             waitPollTimeoutMs: 25,
           }),
-        ).rejects.toThrow(/Invalid key_writer_a output/u);
+        ).rejects.toThrow(/Permanent provider error on key_writer_a/u);
 
-        // Both temp projects AND both checkout directories on disk MUST be cleaned up, and B's polling loop MUST be drained.
+        // Non-failed sibling B's project + checkout MUST be cleaned up and B's polling loop drained;
+        // failed writer A's project + checkout MUST be preserved for inspection (Fix H).
         const callsAfterFail = fake.calls.length;
         await Bun.sleep(60);
         expect(fake.calls.length).toBe(callsAfterFail);
-        expect(fake.projects.size).toBe(0);
-        expect(fake.deletedProjectIds).toHaveLength(2);
-        const createdCheckoutDirs = fake.createdProjects.map((p) => p.workspaceRoot);
-        expect(createdCheckoutDirs).toHaveLength(2);
-        for (const dir of createdCheckoutDirs) {
-          expect(typeof dir).toBe("string");
-          expect(dir!.length).toBeGreaterThan(0);
-          expect(existsSync(dir!)).toBe(false);
-        }
+        expect(fake.createdProjects).toHaveLength(2);
+        const projA = fake.createdProjects.find((p) => p.title.includes("key-writer-a"))!;
+        const projB = fake.createdProjects.find((p) => p.title.includes("key-writer-b"))!;
+        expect(typeof projA.workspaceRoot).toBe("string");
+        expect(projA.workspaceRoot!.length).toBeGreaterThan(0);
+        expect(typeof projB.workspaceRoot).toBe("string");
+        expect(projB.workspaceRoot!.length).toBeGreaterThan(0);
+        expect(fake.projects.size).toBe(1);
+        expect(fake.deletedProjectIds).toEqual([projB.id]);
+        expect(fake.projects.has(projA.id)).toBe(true);
+        expect(fake.projects.has(projB.id)).toBe(false);
+        expect(existsSync(projA.workspaceRoot!)).toBe(true);
+        expect(existsSync(projB.workspaceRoot!)).toBe(false);
         const stateAfterFail = replayJournal(env.runPaths.journalPath).state;
         expect(Object.values(stateAfterFail.checkers)).toHaveLength(2);
-        for (const rec of Object.values(stateAfterFail.checkers)) {
-          expect(rec.cleanedUp).toBe(true);
-        }
+        const recA = Object.values(stateAfterFail.checkers).find((c) => c.role === "key_writer_a")!;
+        const recB = Object.values(stateAfterFail.checkers).find((c) => c.role === "key_writer_b")!;
+        expect(recA.status).toBe("failed");
+        expect(recA.projectPreserved).toBe(true);
+        expect(recA.cleanedUp).toBe(false);
+        expect(recB.cleanedUp).toBe(true);
       } finally {
         await client.close();
         fake.stop();
@@ -3147,31 +3155,26 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
       }
     }
 
-    // 5. S1 reverse ordering: writer A stalls on approval BEFORE writer B finishes output validation and fails permanently!
-    // Post-settle reconciliation MUST clean up A's retained project & checkout alongside B's since the pair returns B's permanent failure.
+    // 5. S1 reverse ordering: writer A stalls on approval BEFORE writer B finishes permanent failure!
+    // Post-settle reconciliation MUST clean up A's retained non-failed project & checkout while keeping B's failed project (Fix H).
     {
       const env = makeTempEnv("fix-c-stall-then-permanent-fail", "Update README prose only.\n");
       const fake = startFakeT3Server({
         requireRegisteredProject: true,
-        outputHandler: (args) => {
-          const isB = String(args.title ?? "").includes("key_writer_b");
-          if (isB) {
-            return { status: "bogus_invalid_status" };
-          }
-          return { status: "no_contract", oracle_command: null, rules: [], reason: "A sees docs only." };
-        },
+        outputHandler: () => ({ status: "no_contract", oracle_command: null, rules: [], reason: "A sees docs only." }),
       });
       const client = new McpClient({ mcpUrl: fake.mcpUrl, token: fake.token });
       try {
         await client.initialize();
-        let resolveAStalled!: () => void;
-        const aStalled = new Promise<void>((resolve) => {
-          resolveAStalled = resolve;
+        let resolveBWaitThrew!: () => void;
+        const bWaitThrew = new Promise<void>((resolve) => {
+          resolveBWaitThrew = resolve;
         });
-        let resolveBWaitReturned!: () => void;
-        const bWaitReturned = new Promise<void>((resolve) => {
-          resolveBWaitReturned = resolve;
+        let resolveAStallSettled!: () => void;
+        const aStallSettled = new Promise<void>((resolve) => {
+          resolveAStallSettled = resolve;
         });
+        const eventOrder: string[] = [];
 
         fake.injectFault("t3_thread_wait", {
           kind: "stalled_on_approval",
@@ -3179,28 +3182,42 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
           threadStatus: "running",
           match: (_args, thread) => Boolean(thread?.title.includes("key_writer_a")),
         });
+        fake.injectFault("t3_thread_wait", {
+          kind: "tool_error",
+          message: "Permanent provider error on key_writer_b",
+          match: (_args, thread) => Boolean(thread?.title.includes("key_writer_b")),
+        });
 
         // Order events deterministically:
-        // 1) B finishes t3_thread_wait and enters t3_thread_read(view="activity") for submission verification.
-        // 2) Hold B's activity read until A has ALREADY received stalled_on_approval and rejected!
-        // 3) Release B's activity read -> B fails output validation (permanent error) -> pair throws B's error AND cleans up BOTH A and B!
+        // 1) B's t3_thread_wait fails immediately with tool_error, entering B's post-error diagnostic read.
+        // 2) Hold B's post-error diagnostic read (t3_thread_read) until A's approval stall has ALREADY settled!
+        // 3) Release B's diagnostic read -> B journals checker_failed & rejects AFTER A settled -> pair throws B's error, cleans up A, preserves B!
         const orderedClient: McpToolCaller = {
           async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
             const thread = fake.launchedThreads.find((t) => t.threadId === args.threadId);
             if (name === "t3_thread_wait" && thread?.title.includes("key_writer_a")) {
-              await bWaitReturned;
+              await bWaitThrew;
             }
-            if (name === "t3_thread_read" && args.view === "activity" && thread?.title.includes("key_writer_b")) {
-              await aStalled;
+            if (name === "t3_thread_read" && thread?.title.includes("key_writer_b")) {
+              await aStallSettled;
+              eventOrder.push("b_post_error_diag");
             }
-            const res = await client.callTool<T>(name, args);
-            if (name === "t3_thread_wait" && thread?.title.includes("key_writer_b")) {
-              resolveBWaitReturned();
+            try {
+              const res = await client.callTool<T>(name, args);
+              if (name === "t3_thread_read" && args.view === "messages" && thread?.title.includes("key_writer_a")) {
+                // Release B only on the next macrotask after A's stall inspection returns so A's ThreadStalledError settles first.
+                setTimeout(() => {
+                  eventOrder.push("a_stall_settled");
+                  resolveAStallSettled();
+                }, 10);
+              }
+              return res;
+            } catch (err) {
+              if (name === "t3_thread_wait" && thread?.title.includes("key_writer_b")) {
+                resolveBWaitThrew();
+              }
+              throw err;
             }
-            if (name === "t3_thread_read" && args.view === "messages" && thread?.title.includes("key_writer_a")) {
-              resolveAStalled();
-            }
-            return res;
           },
         };
 
@@ -3216,23 +3233,32 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
             client: orderedClient,
             waitPollTimeoutMs: 25,
           }),
-        ).rejects.toThrow(/Invalid key_writer_b output/u);
+        ).rejects.toThrow(/Permanent provider error on key_writer_b/u);
 
-        // Both temp projects AND both disk checkouts MUST be cleaned up (A's initially retained resources reconciled!).
-        expect(fake.projects.size).toBe(0);
-        expect(fake.deletedProjectIds).toHaveLength(2);
-        const createdCheckoutDirs = fake.createdProjects.map((p) => p.workspaceRoot);
-        expect(createdCheckoutDirs).toHaveLength(2);
-        for (const dir of createdCheckoutDirs) {
-          expect(typeof dir).toBe("string");
-          expect(dir!.length).toBeGreaterThan(0);
-          expect(existsSync(dir!)).toBe(false);
-        }
+        expect(eventOrder[0]).toBe("a_stall_settled");
+        expect(eventOrder[1]).toBe("b_post_error_diag");
+        // Non-failed A's initially retained concrete workspace & project MUST be cleaned up; failed B's preserved (Fix H).
+        expect(fake.createdProjects).toHaveLength(2);
+        const projA = fake.createdProjects.find((p) => p.title.includes("key-writer-a"))!;
+        const projB = fake.createdProjects.find((p) => p.title.includes("key-writer-b"))!;
+        expect(fake.projects.size).toBe(1);
+        expect(fake.deletedProjectIds).toEqual([projA.id]);
+        expect(fake.projects.has(projA.id)).toBe(false);
+        expect(fake.projects.has(projB.id)).toBe(true);
+        expect(typeof projA.workspaceRoot).toBe("string");
+        expect(projA.workspaceRoot!.length).toBeGreaterThan(0);
+        expect(existsSync(projA.workspaceRoot!)).toBe(false);
+        expect(typeof projB.workspaceRoot).toBe("string");
+        expect(projB.workspaceRoot!.length).toBeGreaterThan(0);
+        expect(existsSync(projB.workspaceRoot!)).toBe(true);
         const stateAfterFail = replayJournal(env.runPaths.journalPath).state;
         expect(Object.values(stateAfterFail.checkers)).toHaveLength(2);
-        for (const rec of Object.values(stateAfterFail.checkers)) {
-          expect(rec.cleanedUp).toBe(true);
-        }
+        const recA = Object.values(stateAfterFail.checkers).find((c) => c.role === "key_writer_a")!;
+        const recB = Object.values(stateAfterFail.checkers).find((c) => c.role === "key_writer_b")!;
+        expect(recA.cleanedUp).toBe(true);
+        expect(recB.status).toBe("failed");
+        expect(recB.projectPreserved).toBe(true);
+        expect(recB.cleanedUp).toBe(false);
       } finally {
         await client.close();
         fake.stop();
@@ -3242,16 +3268,12 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
 
     // 6. S1 lost project-create reply + S5 TokenExpiredError vs permanent checker_failed:
     // (a) When A's t3_project_create commits on server then drops reply (prepared with no projectId) while B records checker_failed,
-    // reconciliation looks up A's project by workspaceRoot and deletes BOTH projects and checkouts.
+    // reconciliation looks up A's non-failed project by workspaceRoot and deletes A's project+checkout while keeping failed B's project (Fix H).
     {
       const env = makeTempEnv("fix-c-lost-create-reconcile", "Update README prose only.\n");
       const fake = startFakeT3Server({
         requireRegisteredProject: true,
-        outputHandler: (args) => {
-          const isB = String(args.title ?? "").includes("key_writer_b");
-          if (isB) return { status: "bogus_invalid_status" };
-          return { status: "no_contract", oracle_command: null, rules: [], reason: "A sees docs only." };
-        },
+        outputHandler: () => ({ status: "no_contract", oracle_command: null, rules: [], reason: "A sees docs only." }),
       });
       const client = new McpClient({ mcpUrl: fake.mcpUrl, token: fake.token });
       try {
@@ -3265,17 +3287,24 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
           status: 502,
           match: (args) => String(args.title ?? "").includes("key-writer-a"),
         });
+        fake.injectFault("t3_thread_wait", {
+          kind: "tool_error",
+          message: "Permanent provider error on key_writer_b",
+          match: (_args, thread) => Boolean(thread?.title.includes("key_writer_b")),
+        });
         const orderedClient: McpToolCaller = {
           async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
             const thread = fake.launchedThreads.find((t) => t.threadId === args.threadId);
             if (name === "t3_project_create" && String(args.title ?? "").includes("key-writer-a")) {
               await bWaitDone;
             }
-            const res = await client.callTool<T>(name, args);
-            if (name === "t3_thread_wait" && thread?.title.includes("key_writer_b")) {
-              resolveBWaitDone();
+            try {
+              return await client.callTool<T>(name, args);
+            } finally {
+              if (name === "t3_thread_wait" && thread?.title.includes("key_writer_b")) {
+                resolveBWaitDone();
+              }
             }
-            return res;
           },
         };
         await expect(
@@ -3290,13 +3319,27 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
             client: orderedClient,
             waitPollTimeoutMs: 25,
           }),
-        ).rejects.toThrow(/Invalid key_writer_b output/u);
+        ).rejects.toThrow(/Permanent provider error on key_writer_b/u);
         expect(fake.createdProjects).toHaveLength(2);
-        expect(fake.projects.size).toBe(0);
-        expect(fake.deletedProjectIds).toHaveLength(2);
-        for (const proj of fake.createdProjects) {
-          expect(existsSync(proj.workspaceRoot!)).toBe(false);
-        }
+        const projA = fake.createdProjects.find((p) => p.title.includes("key-writer-a"))!;
+        const projB = fake.createdProjects.find((p) => p.title.includes("key-writer-b"))!;
+        expect(fake.projects.size).toBe(1);
+        expect(fake.deletedProjectIds).toEqual([projA.id]);
+        expect(fake.projects.has(projA.id)).toBe(false);
+        expect(fake.projects.has(projB.id)).toBe(true);
+        expect(typeof projA.workspaceRoot).toBe("string");
+        expect(projA.workspaceRoot!.length).toBeGreaterThan(0);
+        expect(existsSync(projA.workspaceRoot!)).toBe(false);
+        expect(typeof projB.workspaceRoot).toBe("string");
+        expect(projB.workspaceRoot!.length).toBeGreaterThan(0);
+        expect(existsSync(projB.workspaceRoot!)).toBe(true);
+        const stateAfterFail = replayJournal(env.runPaths.journalPath).state;
+        const recA = Object.values(stateAfterFail.checkers).find((c) => c.role === "key_writer_a")!;
+        const recB = Object.values(stateAfterFail.checkers).find((c) => c.role === "key_writer_b")!;
+        expect(recA.cleanedUp).toBe(true);
+        expect(recB.status).toBe("failed");
+        expect(recB.projectPreserved).toBe(true);
+        expect(recB.cleanedUp).toBe(false);
       } finally {
         await client.close();
         fake.stop();
@@ -3304,54 +3347,61 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
       }
     }
 
-    // (b) S5: When the shared token expires while writer B's activity read is in flight and B records permanent checker_failed:
+    // (b) S5: When the shared token expires while writer B fails permanently with checker_failed:
     // - The pair MUST throw B's permanent failure (NOT TokenExpiredError),
-    // - Deferred project cleanups blocked by the expired token MUST be visible in the journal (cleanupDeferredError + warning),
-    // - Re-running runKeyStage after reauthentication MUST drain and delete BOTH orphaned projects & record checker_cleaned_up!
+    // - Deferred project cleanup for non-failed sibling A blocked by the expired token MUST be visible in the journal (cleanupDeferredError + warning),
+    // - Re-running runKeyStage after reauthentication MUST drain and delete non-failed A's orphaned project while keeping failed B's preserved project!
     {
       const env = makeTempEnv("fix-c-token-vs-perm-fail", "Update README prose only.\n");
       const fake = startFakeT3Server({
         requireRegisteredProject: true,
-        outputHandler: (args) => {
-          const isB = String(args.title ?? "").includes("key_writer_b");
-          if (isB) return { status: "bogus_invalid_status" };
-          return { status: "no_contract", oracle_command: null, rules: [], reason: "A sees docs only." };
-        },
+        outputHandler: () => ({ status: "no_contract", oracle_command: null, rules: [], reason: "A sees docs only." }),
       });
       const client = new McpClient({ mcpUrl: fake.mcpUrl, token: fake.token });
       try {
         await client.initialize();
         let tokenExpired = false;
-        let resolveBWaitDone!: () => void;
-        const bWaitDone = new Promise<void>((resolve) => {
-          resolveBWaitDone = resolve;
+        let resolveBStarted!: () => void;
+        const bStarted = new Promise<void>((resolve) => {
+          resolveBStarted = resolve;
         });
         let resolveATokenFailed!: () => void;
         const aTokenFailed = new Promise<void>((resolve) => {
           resolveATokenFailed = resolve;
+        });
+        let resolveBFailed!: () => void;
+        const bFailed = new Promise<void>((resolve) => {
+          resolveBFailed = resolve;
+        });
+        fake.injectFault("t3_thread_wait", {
+          kind: "tool_error",
+          message: "Permanent provider error on key_writer_b",
+          match: (_args, thread) => Boolean(thread?.title.includes("key_writer_b")),
         });
         const { TokenExpiredError } = await import("./t3.ts");
         const tokenClient: McpToolCaller = {
           async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
             const thread = fake.launchedThreads.find((t) => t.threadId === args.threadId);
             if (name === "t3_thread_wait" && thread?.title.includes("key_writer_a")) {
-              await bWaitDone;
+              await bStarted;
               tokenExpired = true;
               resolveATokenFailed();
+              await bFailed;
               throw new TokenExpiredError("token expired during A wait", { rpcName: "t3_thread_wait" });
             }
-            if (name === "t3_thread_read" && args.view === "activity" && thread?.title.includes("key_writer_b")) {
+            if (name === "t3_thread_wait" && thread?.title.includes("key_writer_b")) {
+              resolveBStarted();
               await aTokenFailed;
-              return client.callTool<T>(name, args);
+              try {
+                return await client.callTool<T>(name, args);
+              } finally {
+                resolveBFailed();
+              }
             }
             if (tokenExpired && (name === "t3_project_delete" || name === "t3_project_list")) {
               throw new TokenExpiredError("token expired during cleanup", { rpcName: name });
             }
-            const res = await client.callTool<T>(name, args);
-            if (name === "t3_thread_wait" && thread?.title.includes("key_writer_b")) {
-              resolveBWaitDone();
-            }
-            return res;
+            return client.callTool<T>(name, args);
           },
         };
         let caught: unknown;
@@ -3372,15 +3422,16 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
         }
         expect(caught).not.toBeInstanceOf(TokenExpiredError);
         const originalWriterBError = (caught as Error).message;
-        expect(originalWriterBError).toMatch(/Invalid key_writer_b output/u);
+        expect(originalWriterBError).toMatch(/Permanent provider error on key_writer_b/u);
         const writerBCid = `fullsend:${env.runPaths.runId}:key:key_writer_b:${env.repo.baseSha}`;
         const expectedRetryError = `Checker '${writerBCid}' already failed (${originalWriterBError}); start a new attempt with a fresh clientRequestId.`;
-        // Both projects remain registered while token is expired, AND deferred cleanup is durably recorded + surfaced as warnings!
+        // Both projects remain registered while token is expired; A has deferred cleanup recorded, B is preserved for inspection!
         expect(fake.projects.size).toBe(2);
         const midState = replayJournal(env.runPaths.journalPath).state;
         const deferredCheckers = Object.values(midState.checkers).filter((c) => Boolean(c.cleanupDeferredError));
-        expect(deferredCheckers).toHaveLength(2);
-        expect(midState.warnings.filter((w) => w.includes("Deferred checker cleanup"))).toHaveLength(2);
+        expect(deferredCheckers).toHaveLength(1);
+        expect(deferredCheckers[0]!.role).toBe("key_writer_a");
+        expect(midState.warnings.filter((w) => w.includes("Deferred checker cleanup"))).toHaveLength(1);
 
         // If project deletion fails again during a retry (transient cleanup outage), the recorded permanent failure MUST
         // stay primary (never obscured by the cleanup error) while keeping the deferred-cleanup warning visible.
@@ -3410,10 +3461,10 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
         }
         expect((outageRetryErr as Error).message).toBe(expectedRetryError);
         const stillPending = replayJournal(env.runPaths.journalPath).state;
-        expect(stillPending.warnings.filter((w) => w.includes("Deferred checker cleanup"))).toHaveLength(2);
+        expect(stillPending.warnings.filter((w) => w.includes("Deferred checker cleanup"))).toHaveLength(1);
 
-        // After reauthentication & service recovery (working client), retrying runKeyStage drains BOTH deferred cleanups
-        // and clears all deferred-cleanup warnings (zero stale warnings left in status/report)!
+        // After reauthentication & service recovery (working client), retrying runKeyStage drains A's deferred cleanup
+        // and clears all deferred-cleanup warnings while keeping failed B's preserved project for inspection!
         let recoveredRetryErr: unknown;
         try {
           await runKeyStage({
@@ -3431,14 +3482,19 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
           recoveredRetryErr = err;
         }
         expect((recoveredRetryErr as Error).message).toBe(expectedRetryError);
-        expect(fake.projects.size).toBe(0);
-        expect(fake.deletedProjectIds).toHaveLength(2);
+        expect(fake.projects.size).toBe(1);
+        expect(fake.deletedProjectIds).toHaveLength(1);
         const afterReauth = replayJournal(env.runPaths.journalPath).state;
         expect(afterReauth.warnings.filter((w) => w.includes("Deferred checker cleanup"))).toHaveLength(0);
-        for (const rec of Object.values(afterReauth.checkers)) {
-          expect(rec.cleanedUp).toBe(true);
-          expect(rec.cleanupDeferredError).toBeUndefined();
-        }
+        const finalA = Object.values(afterReauth.checkers).find((c) => c.role === "key_writer_a")!;
+        const finalB = Object.values(afterReauth.checkers).find((c) => c.role === "key_writer_b")!;
+        expect(finalA.cleanedUp).toBe(true);
+        expect(finalA.cleanupDeferredError).toBeUndefined();
+        expect(finalB.status).toBe("failed");
+        expect(finalB.projectPreserved).toBe(true);
+        expect(finalB.cleanedUp).toBe(false);
+        expect(finalB.cleanupDeferredError).toBeUndefined();
+        expect(fake.projects.has(finalB.projectId!)).toBe(true);
       } finally {
         await client.close();
         fake.stop();

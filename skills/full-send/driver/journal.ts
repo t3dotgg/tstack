@@ -88,6 +88,8 @@ export type JournalEventType =
   | "checker_completed"
   | "checker_failed"
   | "checker_capped"
+  | "checker_no_output_repair_requested"
+  | "checker_no_output"
   | "checker_cleaned_up"
   | "checker_cleanup_deferred"
   | "key_stage_decided"
@@ -196,7 +198,7 @@ export interface CheckerRunRecord {
   readonly modelSelection?: ModelSelection;
   readonly provider?: string;
   readonly model?: string;
-  readonly status: "prepared" | "started" | "completed" | "failed" | "capped";
+  readonly status: "prepared" | "started" | "completed" | "failed" | "capped" | "no_output";
   readonly cleanedUp: boolean;
   readonly startedSeq: number;
   readonly completedSeq?: number;
@@ -216,6 +218,15 @@ export interface CheckerRunRecord {
   readonly startedAt?: string;
   readonly launchDispatched?: boolean;
   readonly projectPreserved?: boolean;
+  readonly noOutputAttempt?: number;
+  readonly repairRequested?: boolean;
+  readonly repairDispatched?: boolean;
+  readonly repairClientRequestId?: string;
+  readonly repairRunId?: string;
+  readonly repairMessage?: string;
+  readonly repairBaselinePending?: boolean;
+  readonly initialThreadRunId?: string;
+  readonly lastAssistantMessage?: string;
 }
 
 export type KeyStageDecision =
@@ -733,6 +744,8 @@ const VALID_EVENT_TYPES = new Set<string>([
   "checker_completed",
   "checker_failed",
   "checker_capped",
+  "checker_no_output_repair_requested",
+  "checker_no_output",
   "checker_cleaned_up",
   "checker_cleanup_deferred",
   "key_stage_decided",
@@ -1128,6 +1141,15 @@ function mergeCheckerRecord(
       ...(prev?.waitStartedAtMs !== undefined ? { waitStartedAtMs: prev.waitStartedAtMs } : {}),
       ...(prev?.lastProgressAtMs !== undefined ? { lastProgressAtMs: prev.lastProgressAtMs } : {}),
       ...(prev?.lastItemCount !== undefined ? { lastItemCount: prev.lastItemCount } : {}),
+      ...(prev?.noOutputAttempt !== undefined ? { noOutputAttempt: prev.noOutputAttempt } : {}),
+      ...(prev?.repairRequested !== undefined ? { repairRequested: prev.repairRequested } : {}),
+      ...(prev?.repairDispatched !== undefined ? { repairDispatched: prev.repairDispatched } : {}),
+      ...(prev?.repairClientRequestId ? { repairClientRequestId: prev.repairClientRequestId } : {}),
+      ...(prev?.initialThreadRunId ? { initialThreadRunId: prev.initialThreadRunId } : {}),
+      ...(prev?.repairBaselinePending !== undefined ? { repairBaselinePending: prev.repairBaselinePending } : {}),
+      ...(prev?.repairRunId ? { repairRunId: prev.repairRunId } : {}),
+      ...(prev?.repairMessage ? { repairMessage: prev.repairMessage } : {}),
+      ...(prev?.lastAssistantMessage ? { lastAssistantMessage: prev.lastAssistantMessage } : {}),
     };
   }
 
@@ -1165,17 +1187,91 @@ function mergeCheckerRecord(
       ...(prev?.preparedAt ? { preparedAt: prev.preparedAt } : {}),
       ...(prev?.startedAt ? { startedAt: prev.startedAt } : {}),
       ...(prev?.projectPreserved === true || p.projectPreserved === true ? { projectPreserved: true } : {}),
+      ...(prev?.noOutputAttempt !== undefined ? { noOutputAttempt: prev.noOutputAttempt } : {}),
+      ...(prev?.repairRequested !== undefined ? { repairRequested: prev.repairRequested } : {}),
+      ...(prev?.repairDispatched !== undefined ? { repairDispatched: prev.repairDispatched } : {}),
+      ...(prev?.repairClientRequestId ? { repairClientRequestId: prev.repairClientRequestId } : {}),
+      ...(prev?.initialThreadRunId ? { initialThreadRunId: prev.initialThreadRunId } : {}),
+      ...(prev?.repairBaselinePending !== undefined ? { repairBaselinePending: prev.repairBaselinePending } : {}),
+      ...(prev?.repairRunId ? { repairRunId: prev.repairRunId } : {}),
+      ...(prev?.repairMessage ? { repairMessage: prev.repairMessage } : {}),
+      ...(prev?.lastAssistantMessage ? { lastAssistantMessage: prev.lastAssistantMessage } : {}),
       cleanupDeferredError: str("error", "checker cleanup deferred")!,
+    };
+  }
+
+  if (entry.type === "checker_no_output_repair_requested") {
+    const repairRunId = str("repairRunId", prev?.repairRunId);
+    const repairMessage = str("repairMessage", prev?.repairMessage);
+    const repairClientRequestId = str("repairClientRequestId", prev?.repairClientRequestId);
+    const initialThreadRunId = str("initialThreadRunId", prev?.initialThreadRunId ?? prev?.threadRunId);
+    const repairDispatched =
+      typeof p.repairDispatched === "boolean"
+        ? p.repairDispatched
+        : repairRunId !== undefined
+          ? true
+          : prev?.repairDispatched;
+    const lastAssistantMessage = str("lastAssistantMessage", prev?.lastAssistantMessage);
+    const lastProgressAtMs = typeof p.lastProgressAtMs === "number" ? p.lastProgressAtMs : prev?.lastProgressAtMs;
+    const hasMeasuredItemCount =
+      typeof p.lastItemCount === "number" && Number.isInteger(p.lastItemCount) && p.lastItemCount >= 0;
+    const repairBaselinePending = hasMeasuredItemCount
+      ? false
+      : typeof p.baselinePending === "boolean"
+        ? p.baselinePending
+        : prev?.repairBaselinePending;
+    const lastItemCount = hasMeasuredItemCount
+      ? (p.lastItemCount as number)
+      : repairBaselinePending === true
+        ? undefined
+        : prev?.lastItemCount;
+    return {
+      role: str("role", prev?.role ?? "")!,
+      briefId: str("briefId", prev?.briefId ?? "")!,
+      briefSha256: str("briefSha256", prev?.briefSha256 ?? "")!,
+      ...(requestSha256 ? { requestSha256 } : {}),
+      ...(baseSha ? { baseSha } : {}),
+      commitSha: str("commitSha", prev?.commitSha ?? "")!,
+      clientRequestId,
+      ...(projectId ? { projectId } : {}),
+      ...(checkoutDir ? { checkoutDir } : {}),
+      ...(threadId ? { threadId } : {}),
+      ...(repairRunId ? { threadRunId: repairRunId } : threadRunId ? { threadRunId } : {}),
+      ...(modelSelection ? { modelSelection } : {}),
+      ...(provider ? { provider } : {}),
+      ...(model ? { model } : {}),
+      status: prev?.status ?? "started",
+      cleanedUp: prev?.cleanedUp ?? false,
+      startedSeq: prev?.startedSeq ?? entry.seq,
+      ...(prev?.completedSeq !== undefined ? { completedSeq: prev.completedSeq } : {}),
+      ...(prev?.output !== undefined ? { output: prev.output } : {}),
+      ...(str("error", prev?.error) ? { error: str("error", prev?.error) } : {}),
+      ...(prev?.cleanupDeferredError ? { cleanupDeferredError: prev.cleanupDeferredError } : {}),
+      ...(prev?.waitStartedAtMs !== undefined ? { waitStartedAtMs: prev.waitStartedAtMs } : {}),
+      ...(lastProgressAtMs !== undefined ? { lastProgressAtMs } : {}),
+      ...(lastItemCount !== undefined ? { lastItemCount } : {}),
+      ...(prev?.preparedAt ? { preparedAt: prev.preparedAt } : {}),
+      ...(prev?.startedAt ? { startedAt: prev.startedAt } : {}),
+      ...(prev?.launchDispatched !== undefined ? { launchDispatched: prev.launchDispatched } : {}),
+      ...(prev?.projectPreserved === true ? { projectPreserved: true } : {}),
+      repairRequested: true,
+      ...(repairDispatched !== undefined ? { repairDispatched } : {}),
+      ...(repairClientRequestId ? { repairClientRequestId } : {}),
+      ...(initialThreadRunId ? { initialThreadRunId } : {}),
+      ...(repairBaselinePending !== undefined ? { repairBaselinePending } : {}),
+      ...(repairRunId ? { repairRunId } : {}),
+      ...(repairMessage ? { repairMessage } : {}),
+      ...(lastAssistantMessage ? { lastAssistantMessage } : {}),
     };
   }
 
   if (entry.type === "checker_progress") {
     const waitStartedAtMs = typeof p.waitStartedAtMs === "number" ? p.waitStartedAtMs : prev?.waitStartedAtMs;
     const lastProgressAtMs = typeof p.lastProgressAtMs === "number" ? p.lastProgressAtMs : prev?.lastProgressAtMs;
-    const lastItemCount =
-      typeof p.lastItemCount === "number" && Number.isInteger(p.lastItemCount) && p.lastItemCount >= 0
-        ? p.lastItemCount
-        : prev?.lastItemCount;
+    const hasMeasuredItemCount =
+      typeof p.lastItemCount === "number" && Number.isInteger(p.lastItemCount) && p.lastItemCount >= 0;
+    const lastItemCount = hasMeasuredItemCount ? (p.lastItemCount as number) : prev?.lastItemCount;
+    const repairBaselinePending = hasMeasuredItemCount ? false : prev?.repairBaselinePending;
     const launchDispatched =
       typeof p.launchDispatched === "boolean" ? p.launchDispatched : prev?.launchDispatched;
     return {
@@ -1207,6 +1303,15 @@ function mergeCheckerRecord(
       ...(prev?.startedAt ? { startedAt: prev.startedAt } : {}),
       ...(launchDispatched !== undefined ? { launchDispatched } : {}),
       ...(prev?.projectPreserved === true ? { projectPreserved: true } : {}),
+      ...(prev?.noOutputAttempt !== undefined ? { noOutputAttempt: prev.noOutputAttempt } : {}),
+      ...(prev?.repairRequested !== undefined ? { repairRequested: prev.repairRequested } : {}),
+      ...(prev?.repairDispatched !== undefined ? { repairDispatched: prev.repairDispatched } : {}),
+      ...(prev?.repairClientRequestId ? { repairClientRequestId: prev.repairClientRequestId } : {}),
+      ...(prev?.initialThreadRunId ? { initialThreadRunId: prev.initialThreadRunId } : {}),
+      ...(repairBaselinePending !== undefined ? { repairBaselinePending } : {}),
+      ...(prev?.repairRunId ? { repairRunId: prev.repairRunId } : {}),
+      ...(prev?.repairMessage ? { repairMessage: prev.repairMessage } : {}),
+      ...(prev?.lastAssistantMessage ? { lastAssistantMessage: prev.lastAssistantMessage } : {}),
     };
   }
 
@@ -1219,10 +1324,25 @@ function mergeCheckerRecord(
           ? "completed"
           : entry.type === "checker_capped"
             ? "capped"
-            : "failed";
-  const isTerminal = status === "completed" || status === "failed" || status === "capped";
+            : entry.type === "checker_no_output"
+              ? "no_output"
+              : "failed";
+  const isTerminal = status === "completed" || status === "failed" || status === "capped" || status === "no_output";
   const capKind = p.capKind === "no_progress" || p.capKind === "wall_timeout" ? p.capKind : prev?.capKind;
   const capAttempt = typeof p.attempt === "number" && Number.isInteger(p.attempt) ? p.attempt : prev?.capAttempt;
+  const noOutputAttempt =
+    entry.type === "checker_no_output" && typeof p.attempt === "number" && Number.isInteger(p.attempt)
+      ? p.attempt
+      : prev?.noOutputAttempt;
+  const repairRequested =
+    typeof p.repairAttempted === "boolean"
+      ? p.repairAttempted
+      : typeof p.repairRequested === "boolean"
+        ? p.repairRequested
+        : prev?.repairRequested;
+  const repairRunId = str("repairRunId", prev?.repairRunId);
+  const repairMessage = str("repairMessage", prev?.repairMessage);
+  const lastAssistantMessage = str("lastAssistantMessage", prev?.lastAssistantMessage);
   const capElapsedMs = typeof p.elapsedMs === "number" ? p.elapsedMs : prev?.capElapsedMs;
   const capLimitMs = typeof p.capMs === "number" ? p.capMs : prev?.capLimitMs;
   const interrupted = typeof p.interrupted === "boolean" ? p.interrupted : prev?.interrupted;
@@ -1265,7 +1385,9 @@ function mergeCheckerRecord(
     startedSeq: prev?.startedSeq ?? entry.seq,
     ...(isTerminal ? { completedSeq: entry.seq } : {}),
     ...(status === "completed" ? { output: p.output } : {}),
-    ...(status === "failed" || status === "capped" ? { error: str("error", prev?.error ?? "checker failed") } : {}),
+    ...(status === "failed" || status === "capped" || status === "no_output"
+      ? { error: str("error", prev?.error ?? "checker failed") }
+      : {}),
     ...(prev?.cleanupDeferredError ? { cleanupDeferredError: prev.cleanupDeferredError } : {}),
     ...(capKind ? { capKind } : {}),
     ...(capAttempt !== undefined ? { capAttempt } : {}),
@@ -1280,6 +1402,15 @@ function mergeCheckerRecord(
     ...(startedAt ? { startedAt } : {}),
     ...(launchDispatched !== undefined ? { launchDispatched } : {}),
     ...(prev?.projectPreserved === true || p.projectPreserved === true ? { projectPreserved: true } : {}),
+    ...(noOutputAttempt !== undefined ? { noOutputAttempt } : {}),
+    ...(repairRequested !== undefined ? { repairRequested } : {}),
+    ...(prev?.repairDispatched !== undefined ? { repairDispatched: prev.repairDispatched } : {}),
+    ...(prev?.repairClientRequestId ? { repairClientRequestId: prev.repairClientRequestId } : {}),
+    ...(prev?.initialThreadRunId ? { initialThreadRunId: prev.initialThreadRunId } : {}),
+    ...(prev?.repairBaselinePending !== undefined ? { repairBaselinePending: prev.repairBaselinePending } : {}),
+    ...(repairRunId ? { repairRunId } : {}),
+    ...(repairMessage ? { repairMessage } : {}),
+    ...(lastAssistantMessage ? { lastAssistantMessage } : {}),
   };
 }
 
@@ -1985,6 +2116,8 @@ export function replayJournal(journalPath: string): ReplayResult {
       case "checker_completed":
       case "checker_failed":
       case "checker_capped":
+      case "checker_no_output_repair_requested":
+      case "checker_no_output":
       case "checker_cleaned_up":
       case "checker_cleanup_deferred": {
         const clientRequestId = typeof p.clientRequestId === "string" ? p.clientRequestId : entry.transitionId;
@@ -2729,6 +2862,7 @@ export function replayJournal(journalPath: string): ReplayResult {
             stopReason === "stalled_on_approval" ||
             stopReason === "wait_timeout" ||
             stopReason === "checker_runaway" ||
+            stopReason === "checker_no_output" ||
             stopReason === "checker_cleanup_uncertain" ||
             stopReason === "approval_required" ||
             stopReason === "token_expired" ||

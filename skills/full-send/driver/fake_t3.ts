@@ -37,8 +37,11 @@ export type FakeFault = (
         readonly toolOutput?: unknown;
         readonly omitToolOutput?: boolean;
         readonly runId?: string;
+        readonly inputFirst?: boolean;
       }>;
       readonly extraPaddingItems?: number;
+      readonly assistantMessage?: string;
+      readonly clearOutput?: boolean;
       remaining?: number;
     }
   | { readonly kind: "delay"; readonly ms: number; remaining?: number }
@@ -430,10 +433,15 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
                   : sub.status === "completed"
                     ? { runId: subRunId }
                     : { isError: true, error: "submission rejected" };
-              const textObj: Record<string, unknown> = {
-                toolName: "t3-code.t3_submit_output",
-                input: { json: JSON.stringify(sub.output) },
-              };
+              const textObj: Record<string, unknown> = sub.inputFirst
+                ? {
+                    input: { json: JSON.stringify(sub.output) },
+                    toolName: "t3-code.t3_submit_output",
+                  }
+                : {
+                    toolName: "t3-code.t3_submit_output",
+                    input: { json: JSON.stringify(sub.output) },
+                  };
               if (!sub.omitToolOutput) {
                 textObj.output = toolOutput;
               }
@@ -466,6 +474,21 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
               if (sub.status === "completed" && !hasTopLevelError && !hasArrayError) {
                 computedOutput = structuredClone(sub.output);
               }
+            }
+            if (fault.clearOutput) {
+              computedOutput = null;
+            }
+            if (typeof fault.assistantMessage === "string" && fault.assistantMessage.length > 0) {
+              const pos = activityItems.length;
+              activityItems.push({
+                position: pos,
+                itemId: `${threadId}:assistant:${pos}`,
+                runId,
+                type: "assistant_message",
+                status: "completed",
+                title: null,
+                text: fault.assistantMessage,
+              });
             }
           } else {
             activityItems.push({
@@ -539,22 +562,73 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
           const runId = `fake-run-${++runSeq}`;
           thread.runId = runId;
           if (outputHandler) {
-            thread.output = structuredClone(outputHandler(args));
+            const isCheckerThread = /^fullsend-(?:key_writer_[ab]|reviewer|integrity_judge|arbiter)-/u.test(thread.title);
+            const handlerArgs = isCheckerThread ? { title: thread.title, ...args } : args;
+            thread.output = structuredClone(outputHandler(handlerArgs));
+          } else if (thread.output === null || thread.output === undefined) {
+            thread.output = structuredClone(defaultOutput);
           }
-          const pos = thread.activityItems.length;
-          thread.activityItems.push({
-            position: pos,
-            itemId: `${threadId}:submit:${pos}`,
-            runId,
-            type: "dynamic_tool",
-            status: "completed",
-            title: null,
-            text: JSON.stringify({
-              toolName: "t3-code.t3_submit_output",
-              input: { json: JSON.stringify(thread.output) },
-              output: { runId },
-            }),
-          });
+          if (fault?.kind === "activity_submissions") {
+            for (const sub of fault.submissions) {
+              const pos = thread.activityItems.length;
+              const subRunId = sub.runId ?? runId;
+              const toolOutput: unknown =
+                sub.toolOutput !== undefined
+                  ? typeof sub.toolOutput === "function"
+                    ? (sub.toolOutput as (rid: string) => unknown)(subRunId)
+                    : sub.toolOutput
+                  : sub.status === "completed"
+                    ? { runId: subRunId }
+                    : { isError: true, error: "submission rejected" };
+              const textObj: Record<string, unknown> = {
+                toolName: "t3-code.t3_submit_output",
+                input: { json: JSON.stringify(sub.output) },
+              };
+              if (!sub.omitToolOutput) textObj.output = toolOutput;
+              thread.activityItems.push({
+                position: pos,
+                itemId: `${threadId}:submit:${pos}`,
+                runId: subRunId,
+                type: "dynamic_tool",
+                status: sub.status,
+                title: null,
+                text: JSON.stringify(textObj),
+              });
+              if (sub.status === "completed") {
+                thread.output = structuredClone(sub.output);
+              }
+            }
+            if (fault.clearOutput) {
+              thread.output = null;
+            }
+            if (typeof fault.assistantMessage === "string" && fault.assistantMessage.length > 0) {
+              const pos = thread.activityItems.length;
+              thread.activityItems.push({
+                position: pos,
+                itemId: `${threadId}:assistant:${pos}`,
+                runId,
+                type: "assistant_message",
+                status: "completed",
+                title: null,
+                text: fault.assistantMessage,
+              });
+            }
+          } else {
+            const pos = thread.activityItems.length;
+            thread.activityItems.push({
+              position: pos,
+              itemId: `${threadId}:submit:${pos}`,
+              runId,
+              type: "dynamic_tool",
+              status: "completed",
+              title: null,
+              text: JSON.stringify({
+                toolName: "t3-code.t3_submit_output",
+                input: { json: JSON.stringify(thread.output) },
+                output: { runId },
+              }),
+            });
+          }
           if (clientRequestId) sendsByClientRequestId.set(clientRequestId, { threadId, runId });
           if (fault?.kind === "drop_after_send") {
             return new Response(fault.message ?? "dropped reply after send accepted", {
@@ -711,15 +785,28 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
               hasMore,
             });
           }
+          const assistantMsgs = thread.activityItems
+            .filter((item) => item.type === "assistant_message")
+            .map((item) => ({
+              itemId: item.itemId,
+              position: item.position,
+              type: "assistant_message",
+              role: "assistant",
+              text: item.text,
+            }));
           return ok({
             ...threadMeta,
             thread: threadMeta,
             recentRuns,
-            items: thread.messages.map((text, idx) => ({
-              itemId: `msg-${idx + 1}`,
-              type: "message",
-              text,
-            })),
+            items: [
+              ...thread.messages.map((text, idx) => ({
+                itemId: `msg-${idx + 1}`,
+                type: "message",
+                role: "user",
+                text,
+              })),
+              ...assistantMsgs,
+            ],
           });
         }
 
