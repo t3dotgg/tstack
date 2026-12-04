@@ -843,6 +843,12 @@ export interface WaitWithStallDetectionParams {
   readonly initialWaitStartMs?: number;
   readonly initialLastProgressAtMs?: number;
   readonly initialLastItemCount?: number;
+  /**
+   * Fix H: when true (repair turn whose dispatch-time itemCount read was interrupted or failed),
+   * the first successful activity sample establishes `lastObservedItemCount` WITHOUT resetting
+   * `lastProgressAt`, so pre-repair thread items can never count as repair progress.
+   */
+  readonly baselinePending?: boolean;
   readonly onProgress?: (info: { readonly itemCount: number; readonly observedAtMs: number }) => void;
   readonly signal?: AbortSignal;
   readonly now?: () => number;
@@ -1295,6 +1301,11 @@ export async function waitWithStallDetection(
             `Approve or answer the pending prompt in T3 Code, then run \`fullsend resume <run-id>\`.`,
         });
       }
+      if (preInspect.itemCount !== undefined && params.baselinePending === true && lastObservedItemCount === undefined) {
+        // Fix H: establish pending repair baseline on first successful sample without resetting lastProgressAt.
+        lastObservedItemCount = preInspect.itemCount;
+        params.onProgress?.({ itemCount: lastObservedItemCount, observedAtMs: lastProgressAt });
+      }
       if (
         preInspect.itemCount !== undefined &&
         (lastObservedItemCount === undefined
@@ -1341,26 +1352,88 @@ export async function waitWithStallDetection(
       return waited;
     }
     // If this was the single permitted post-deadline output fetch for a completed run and it still
-    // timed out without output: when confirmed idle for a checker (Fix H), hand off idleMissingOutput
-    // instead of wrongly capping & deleting the completed checker; otherwise raise no_progress.
+    // timed out without output: re-inspect using the returned runId so a running continuation is
+    // NEVER misclassified as completed-idle missing output. Only confirm idleMissingOutput when a
+    // fresh inspection confirms the selected run is completed and idle.
     if (skipNoProgressRaceOnce) {
       if (!effectiveUntilOutput && params.failFastOnIdleMissingOutput === true) {
+        const fetchedRunId = readOptionalTrimmedString(waited.runId);
+        if (fetchedRunId) {
+          activeRunId = fetchedRunId;
+        }
+        const fetchedWaitStatus = readOptionalTrimmedString(waited.status);
+        let postInspect: ThreadReadInspection = { pendingRequestCount: 0, inspected: false };
+        try {
+          postInspect = await raceInspectWithBudget(inspectThreadStallState(client, params.threadId, activeRunId));
+        } catch (inspectErr) {
+          if (
+            inspectErr instanceof TokenExpiredError ||
+            inspectErr instanceof WaitAbortedError ||
+            inspectErr instanceof CheckerCapExceededError
+          ) {
+            throw inspectErr;
+          }
+        }
+        checkWallCap();
         const stageLabel = params.stage ? ` in stage '${params.stage}'` : "";
-        throw new ThreadStalledError({
-          stopReason: "wait_timeout",
-          threadId: params.threadId,
-          runId: activeRunId,
-          pendingRequestCount: 0,
-          threadStatus: "completed",
-          stage: params.stage,
-          idleMissingOutput: true,
-          question:
-            `Thread '${params.threadId}'${stageLabel} completed without submitting required output. ` +
-            `Inspect the thread in T3 Code and run \`fullsend resume <run-id>\` when ready.`,
-          message:
-            params.timeoutMessage ??
-            `t3_thread_wait timed out for completed idle thread '${params.threadId}' (run=${activeRunId ?? "latest"}).`,
-        });
+        let postStatus: string | undefined;
+        if (postInspect.inspected) {
+          if (activeRunId) {
+            if (postInspect.runStatus) {
+              postStatus = postInspect.runStatus;
+            } else if (postInspect.activeRunId || postInspect.latestRunId) {
+              postStatus =
+                activeRunId === postInspect.activeRunId || activeRunId === postInspect.latestRunId
+                  ? postInspect.threadStatus
+                  : fetchedWaitStatus;
+            } else {
+              postStatus = postInspect.threadStatus ?? fetchedWaitStatus;
+            }
+          } else {
+            postStatus = postInspect.threadStatus ?? fetchedWaitStatus;
+          }
+        } else {
+          postStatus = fetchedWaitStatus;
+        }
+        if (postInspect.pendingRequestCount > 0 || postStatus === "waiting") {
+          const countText =
+            postInspect.pendingRequestCount > 0
+              ? `${postInspect.pendingRequestCount} pending request(s)`
+              : `thread status '${postStatus}'`;
+          throw new ThreadStalledError({
+            stopReason: "stalled_on_approval",
+            threadId: params.threadId,
+            runId: activeRunId,
+            pendingRequestCount: postInspect.pendingRequestCount,
+            threadStatus: postStatus,
+            stage: params.stage,
+            question:
+              `Thread '${params.threadId}'${stageLabel} is stalled waiting for user/approval input (${countText}). ` +
+              `Approve or answer the pending prompt in T3 Code, then run \`fullsend resume <run-id>\`.`,
+          });
+        }
+        if (
+          postInspect.inspected &&
+          postStatus === "completed" &&
+          (!fetchedWaitStatus || fetchedWaitStatus === "completed") &&
+          isCompletedIdleInspection(postInspect)
+        ) {
+          throw new ThreadStalledError({
+            stopReason: "wait_timeout",
+            threadId: params.threadId,
+            runId: activeRunId,
+            pendingRequestCount: 0,
+            threadStatus: "completed",
+            stage: params.stage,
+            idleMissingOutput: true,
+            question:
+              `Thread '${params.threadId}'${stageLabel} completed without submitting required output. ` +
+              `Inspect the thread in T3 Code and run \`fullsend resume <run-id>\` when ready.`,
+            message:
+              params.timeoutMessage ??
+              `t3_thread_wait timed out for completed idle thread '${params.threadId}' (run=${activeRunId ?? "latest"}).`,
+          });
+        }
       }
       throw makeNoProgressCapError(now());
     }
@@ -1437,8 +1510,9 @@ export async function waitWithStallDetection(
       if (lastObservedItemCount === undefined) {
         lastObservedItemCount = inspection.itemCount;
         // Items beyond the initial launch prompt (> 1) mean real progress already occurred
-        // before the first poll; reset lastProgressAt so we never cut the no-progress window short.
-        if (inspection.itemCount > 1) {
+        // before the first poll — EXCEPT when baselinePending is set (repair turn), where the first
+        // sample establishes the repair baseline without resetting lastProgressAt!
+        if (params.baselinePending !== true && inspection.itemCount > 1) {
           lastProgressAt = now();
         }
         params.onProgress?.({ itemCount: lastObservedItemCount, observedAtMs: lastProgressAt });
@@ -1498,14 +1572,16 @@ export async function waitWithStallDetection(
             `Approve or answer the pending prompt in T3 Code, then run \`fullsend resume <run-id>\`.`,
         });
       }
-      if (
-        freshInspect.itemCount !== undefined &&
-        (lastObservedItemCount === undefined || freshInspect.itemCount > lastObservedItemCount)
-      ) {
-        lastObservedItemCount = freshInspect.itemCount;
-        lastProgressAt = now();
-        completedOutputFetchAttempted = false;
-        params.onProgress?.({ itemCount: lastObservedItemCount, observedAtMs: lastProgressAt });
+      if (freshInspect.itemCount !== undefined) {
+        if (params.baselinePending === true && lastObservedItemCount === undefined) {
+          lastObservedItemCount = freshInspect.itemCount;
+          params.onProgress?.({ itemCount: lastObservedItemCount, observedAtMs: lastProgressAt });
+        } else if (lastObservedItemCount === undefined || freshInspect.itemCount > lastObservedItemCount) {
+          lastObservedItemCount = freshInspect.itemCount;
+          lastProgressAt = now();
+          completedOutputFetchAttempted = false;
+          params.onProgress?.({ itemCount: lastObservedItemCount, observedAtMs: lastProgressAt });
+        }
       }
     }
 

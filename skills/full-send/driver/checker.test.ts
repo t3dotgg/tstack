@@ -678,9 +678,11 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
       const invalidRepairSends = fakeT3.calls.filter((c) => c.toolName === "t3_thread_send").slice(invalidSendsBefore);
       expect(invalidRepairSends).toHaveLength(2);
       expect(invalidRepairSends.map((c) => c.args.threadId)).toEqual(invalidThreads.map((t) => t.threadId));
+      const expectedInvalidRepairMsg =
+        `${CHECKER_NO_OUTPUT_REPAIR_PROMPT}\n\nRejected submission validation error:\n<<<\n` +
+        `Invalid reviewer output: verdict must be 'CHANGES' when any finding has severity 'blocker'\n>>>`;
       for (const sendCall of invalidRepairSends) {
-        expect(String(sendCall.args.message)).toContain(CHECKER_NO_OUTPUT_REPAIR_PROMPT);
-        expect(String(sendCall.args.message)).toMatch(/verdict must be 'CHANGES' when any finding has severity 'blocker'/u);
+        expect(sendCall.args.message).toBe(expectedInvalidRepairMsg);
       }
       // Both failed attempts' projects + checkouts are preserved for inspection, and both journal records are no_output.
       expect(fakeT3.projects.size).toBe(2);
@@ -1042,6 +1044,8 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
           },
         ],
       };
+      const receiptLaunchesBefore = fakeT3.launchedThreads.length;
+      const receiptSendsBefore = fakeT3.calls.filter((c) => c.toolName === "t3_thread_send").length;
       fakeT3.injectFault("t3_thread_launch", {
         kind: "activity_submissions",
         submissions: [
@@ -1060,6 +1064,8 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
         client,
       });
       expect(receiptRes.output).toEqual(hugeBlockerOut);
+      expect(fakeT3.launchedThreads.length - receiptLaunchesBefore).toBe(1);
+      expect(fakeT3.calls.filter((c) => c.toolName === "t3_thread_send").length - receiptSendsBefore).toBe(0);
       expect(fakeT3.projects.size).toBe(0);
 
       // Missing output (null waited.output) across repair + retry throws CheckerNoOutputError and preserves failed projects.

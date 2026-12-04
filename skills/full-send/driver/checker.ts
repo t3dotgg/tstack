@@ -208,10 +208,12 @@ export class CheckerNoOutputError extends Error {
 
 class CheckerTurnNoOutputError extends Error {
   readonly rejectionError?: string;
-  constructor(message: string, rejectionError?: string) {
+  readonly runId?: string;
+  constructor(message: string, rejectionError?: string, runId?: string) {
     super(message);
     this.name = "CheckerTurnNoOutputError";
     this.rejectionError = rejectionError;
+    this.runId = runId;
   }
 }
 
@@ -539,7 +541,7 @@ async function findProjectByWorkspaceRoot(client: McpToolCaller, workspaceRoot: 
 const REJECTED_SUBMIT_TOOL_RE = /t3_submit_output/u;
 
 function extractErrorFromToolValue(value: unknown, depth = 0): string | undefined {
-  if (depth > 3 || value === null || value === undefined) return undefined;
+  if (depth > 6 || value === null || value === undefined) return undefined;
   if (typeof value === "string") {
     if (value.trim().length === 0) return undefined;
     const trimmed = value.trim();
@@ -614,6 +616,45 @@ function extractErrorFromToolValue(value: unknown, depth = 0): string | undefine
   return undefined;
 }
 
+const STRUCTURED_REJECTION_CODE_RE = /(?:invalid|error|reject|fail|schema|denied|forbidden)/iu;
+
+function hasStructuredRejectionSignal(value: unknown, depth = 0): boolean {
+  if (depth > 6 || value === null || value === undefined) return false;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+      try {
+        return hasStructuredRejectionSignal(JSON.parse(trimmed), depth + 1);
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+  if (Array.isArray(value)) {
+    return value.some((entry) => hasStructuredRejectionSignal(entry, depth + 1));
+  }
+  if (typeof value === "object") {
+    const obj = value as Record<string, unknown>;
+    if (obj.isError === true || obj.accepted === false || obj.ok === false) return true;
+    if (typeof obj.error === "string" && obj.error.trim().length > 0) return true;
+    if (typeof obj.error === "object" && obj.error !== null && hasStructuredRejectionSignal(obj.error, depth + 1)) {
+      return true;
+    }
+    if (typeof obj.code === "string" && STRUCTURED_REJECTION_CODE_RE.test(obj.code.trim())) return true;
+    if (typeof obj.text === "string" && hasStructuredRejectionSignal(obj.text, depth + 1)) return true;
+    if (Array.isArray(obj.content) && hasStructuredRejectionSignal(obj.content, depth + 1)) return true;
+    if (
+      typeof obj.structuredContent === "object" &&
+      obj.structuredContent !== null &&
+      hasStructuredRejectionSignal(obj.structuredContent, depth + 1)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 async function readDiagnosticFullItemText(
   client: McpToolCaller,
   threadId: string,
@@ -622,8 +663,10 @@ async function readDiagnosticFullItemText(
     readonly scheduleTimer?: (callback: () => void, delayMs: number) => () => void;
     readonly signal?: AbortSignal;
     readonly stage?: string;
+    readonly view?: "activity" | "messages";
   },
 ): Promise<string> {
+  const view = opts?.view ?? "activity";
   let fullText = typeof item.text === "string" ? item.text : "";
   let truncated = item.textTruncated === true;
   let nextOffset = typeof item.nextTextOffset === "number" ? item.nextTextOffset : undefined;
@@ -634,13 +677,13 @@ async function readDiagnosticFullItemText(
     const chunk = await raceWithShortTimeout(
       client.callTool("t3_thread_read", {
         threadId,
-        view: "activity",
+        view,
         itemId: item.itemId,
         textOffset: nextOffset,
         maxCharsPerItem: 20_000,
       }),
       CAP_RECOVERY_RPC_TIMEOUT_MS,
-      "t3_thread_read(activity:item)",
+      `t3_thread_read(${view}:item)`,
       opts?.scheduleTimer,
       opts?.signal ? { signal: opts.signal, threadId, stage: opts.stage } : undefined,
     );
@@ -698,26 +741,15 @@ function tryExtractRejectedSubmitError(item: ActivityItem, fullText: string): st
     const hasRejectionSignal =
       item.status !== "completed" ||
       item.isError === true ||
-      parsed.isError === true ||
-      (typeof toolResult === "object" &&
-        toolResult !== null &&
-        !Array.isArray(toolResult) &&
-        ((toolResult as Record<string, unknown>).isError === true ||
-          typeof (toolResult as Record<string, unknown>).error === "string")) ||
-      (Array.isArray(toolResult) &&
-        toolResult.some(
-          (b) =>
-            typeof b === "object" &&
-            b !== null &&
-            ((b as Record<string, unknown>).isError === true ||
-              (typeof (b as Record<string, unknown>).text === "string" &&
-                /"isError"\s*:\s*true/u.test((b as Record<string, unknown>).text as string))),
-        ));
+      hasStructuredRejectionSignal(parsed) ||
+      hasStructuredRejectionSignal(toolResult) ||
+      hasStructuredRejectionSignal(parsed.content);
     if (!hasRejectionSignal) return undefined;
     return (
       (toolResult !== undefined ? extractErrorFromToolValue(toolResult) : undefined) ??
       (Array.isArray(parsed.content) ? extractErrorFromToolValue(parsed.content) : undefined) ??
-      (typeof parsed.error === "string" && parsed.error.trim().length > 0 ? parsed.error : undefined)
+      (typeof parsed.error === "string" && parsed.error.trim().length > 0 ? parsed.error : undefined) ??
+      (typeof parsed.message === "string" && parsed.message.trim().length > 0 ? parsed.message : undefined)
     );
   } catch {
     return undefined;
@@ -890,7 +922,128 @@ function truncateUtf8Bytes(text: string, maxBytes: number): string {
 
 function buildNoOutputRepairMessage(rejectionError?: string): string {
   if (!rejectionError || rejectionError.trim().length === 0) return CHECKER_NO_OUTPUT_REPAIR_PROMPT;
-  return `${CHECKER_NO_OUTPUT_REPAIR_PROMPT}\n\nRejected submission validation error:\n${rejectionError}`;
+  // Closing delimiter ensures T3's prompt trimming cannot strip trailing whitespace from verbatim errors.
+  return `${CHECKER_NO_OUTPUT_REPAIR_PROMPT}\n\nRejected submission validation error:\n<<<\n${rejectionError}\n>>>`;
+}
+
+function isUserThreadItem(item: Record<string, unknown>): boolean {
+  if (isAssistantThreadItem(item)) return false;
+  const role = typeof item.role === "string" ? item.role.trim().toLowerCase() : "";
+  const author = typeof item.author === "string" ? item.author.trim().toLowerCase() : "";
+  const type = typeof item.type === "string" ? item.type.trim().toLowerCase() : "";
+  return role === "user" || author === "user" || type === "user_message" || type === "message";
+}
+
+function readOptionalTrimmedStr(v: unknown): string | undefined {
+  return typeof v === "string" && v.trim().length > 0 ? v.trim() : undefined;
+}
+
+/**
+ * Fix H cross-session repair reconciliation: T3 scopes `clientRequestId` deduplication to the
+ * authenticated MCP session, so a dropped reply followed by resume under a new session could
+ * otherwise start a second repair. Inspect durable thread messages and runs before resending.
+ */
+async function reconcileCommittedRepairRun(
+  client: McpToolCaller,
+  threadId: string,
+  opts: {
+    readonly initialRunId?: string;
+    readonly expectedRepairMessage: string;
+    readonly expectedRepairClientRequestId: string;
+    readonly scheduleTimer?: (callback: () => void, delayMs: number) => () => void;
+    readonly signal?: AbortSignal;
+    readonly stage?: string;
+  },
+): Promise<{ readonly committed: boolean; readonly runId?: string }> {
+  if (opts.signal?.aborted) {
+    throw new WaitAbortedError(threadId, opts.stage);
+  }
+  const abortCtx = opts.signal ? { signal: opts.signal, threadId, stage: opts.stage } : undefined;
+  const res = (await raceWithShortTimeout(
+    client.callTool("t3_thread_read", {
+      threadId,
+      view: "messages",
+      limit: 100,
+      maxCharsPerItem: 20_000,
+    }),
+    CAP_RECOVERY_RPC_TIMEOUT_MS,
+    "t3_thread_read(messages:repair-reconcile)",
+    opts.scheduleTimer,
+    abortCtx,
+  )) as Record<string, unknown>;
+
+  const nestedThread =
+    typeof res.thread === "object" && res.thread !== null && !Array.isArray(res.thread)
+      ? (res.thread as Record<string, unknown>)
+      : undefined;
+  const latestRunId = readOptionalTrimmedStr(nestedThread?.latestRunId) ?? readOptionalTrimmedStr(res.latestRunId);
+  const activeRunId = readOptionalTrimmedStr(nestedThread?.activeRunId) ?? readOptionalTrimmedStr(res.activeRunId);
+
+  const runLists: ReadonlyArray<unknown> = [
+    ...(Array.isArray(res.recentRuns) ? res.recentRuns : []),
+    ...(Array.isArray(res.runs) ? res.runs : []),
+  ];
+  let bestNonInitialRunId: string | undefined;
+  let bestNonInitialOrdinal = -1;
+  for (const rawRun of runLists) {
+    if (typeof rawRun !== "object" || rawRun === null || Array.isArray(rawRun)) continue;
+    const rec = rawRun as Record<string, unknown>;
+    const recRunId = readOptionalTrimmedStr(rec.runId) ?? readOptionalTrimmedStr(rec.id);
+    const recCid = readOptionalTrimmedStr(rec.clientRequestId);
+    if (recCid === opts.expectedRepairClientRequestId) {
+      return { committed: true, ...(recRunId ? { runId: recRunId } : {}) };
+    }
+    if (!recRunId) continue;
+    if (opts.initialRunId && recRunId === opts.initialRunId) continue;
+    const ordinal = typeof rec.ordinal === "number" && Number.isFinite(rec.ordinal) ? rec.ordinal : undefined;
+    if (ordinal !== undefined) {
+      if (ordinal >= bestNonInitialOrdinal) {
+        bestNonInitialOrdinal = ordinal;
+        bestNonInitialRunId = recRunId;
+      }
+    } else if (!bestNonInitialRunId) {
+      bestNonInitialRunId = recRunId;
+    }
+  }
+
+  const pickDistinctRunId = (itemRunId?: string): string | undefined => {
+    if (itemRunId && (!opts.initialRunId || itemRunId !== opts.initialRunId)) return itemRunId;
+    if (bestNonInitialRunId) return bestNonInitialRunId;
+    if (activeRunId && (!opts.initialRunId || activeRunId !== opts.initialRunId)) return activeRunId;
+    if (latestRunId && (!opts.initialRunId || latestRunId !== opts.initialRunId)) return latestRunId;
+    return undefined;
+  };
+
+  const expectedTrimmed = opts.expectedRepairMessage.trim();
+  const items = Array.isArray(res.items) ? res.items : [];
+  for (const raw of items) {
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) continue;
+    const item = raw as Record<string, unknown>;
+    const itemCid = readOptionalTrimmedStr(item.clientRequestId);
+    const itemRunId = readOptionalTrimmedStr(item.runId);
+    if (itemCid === opts.expectedRepairClientRequestId) {
+      return { committed: true, runId: pickDistinctRunId(itemRunId) };
+    }
+    if (!isUserThreadItem(item)) continue;
+    let text = typeof item.text === "string" ? item.text : "";
+    if (item.textTruncated === true && typeof item.itemId === "string") {
+      try {
+        text = await readDiagnosticFullItemText(client, threadId, item as unknown as ActivityItem, {
+          scheduleTimer: opts.scheduleTimer,
+          signal: opts.signal,
+          stage: opts.stage,
+          view: "messages",
+        });
+      } catch (err) {
+        if (err instanceof TokenExpiredError || err instanceof WaitAbortedError) throw err;
+      }
+    }
+    if (text.trim() === expectedTrimmed) {
+      return { committed: true, runId: pickDistinctRunId(itemRunId) };
+    }
+  }
+
+  return { committed: false };
 }
 
 function isAssistantThreadItem(item: Record<string, unknown>): boolean {
@@ -1966,8 +2119,13 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
     let preserveProjectOnDefer = existing?.projectPreserved === true;
     let attemptInterrupted = existing?.interrupted === true;
     let repairRequested = existing?.repairRequested === true;
+    let repairDispatched =
+      existing?.repairDispatched === true ||
+      (existing?.repairRequested === true && existing?.repairDispatched === undefined && !existing?.repairRunId);
+    let repairClientRequestId: string | undefined = existing?.repairClientRequestId;
     let repairRunId: string | undefined = existing?.repairRunId;
     let repairMessage: string | undefined = existing?.repairMessage;
+    let initialThreadRunId: string | undefined = existing?.initialThreadRunId ?? existing?.threadRunId;
     let primaryError: unknown;
 
     try {
@@ -2162,6 +2320,9 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
             throw new Error(`t3_thread_launch for checker '${role}' returned no threadId.`);
           }
           threadRunId = typeof launched.runId === "string" && launched.runId.trim() ? launched.runId.trim() : undefined;
+          if (!initialThreadRunId && threadRunId) {
+            initialThreadRunId = threadRunId;
+          }
 
           const startedWaitMs = dispatchStartMs ?? nowFn();
           const startedProgressMs = dispatchProgressMs ?? startedWaitMs;
@@ -2218,6 +2379,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
           waitOpts: {
             readonly initialLastProgressAtMs?: number;
             readonly initialLastItemCount?: number;
+            readonly baselinePending?: boolean;
           },
         ): Promise<{ readonly validated: Out; readonly effectiveRunId: string | undefined }> => {
           let waited: Record<string, unknown>;
@@ -2238,6 +2400,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
               ...(waitOpts.initialLastItemCount !== undefined
                 ? { initialLastItemCount: waitOpts.initialLastItemCount }
                 : {}),
+              ...(waitOpts.baselinePending === true ? { baselinePending: true } : {}),
               onProgress: ({ itemCount, observedAtMs }) => {
                 try {
                   appendNextCheckerJournal(journalPath, params.runId, "checker_progress", clientRequestId, {
@@ -2272,15 +2435,17 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
             });
           } catch (waitErr) {
             if (waitErr instanceof ThreadStalledError && waitErr.idleMissingOutput) {
+              const effectiveNoOutRunId = waitErr.runId ?? targetRunId;
               const rejErr = await readBestEffortSubmissionRejectionError(
                 client,
                 threadId!,
-                waitErr.runId ?? targetRunId,
+                effectiveNoOutRunId,
                 diagnosticOpts,
               );
               throw new CheckerTurnNoOutputError(
                 `Checker '${role}' thread '${threadId}' ended its turn without an accepted t3_submit_output.`,
                 rejErr,
+                effectiveNoOutRunId,
               );
             }
             throw waitErr;
@@ -2303,7 +2468,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
               typeof waited.status === "string" && waited.status !== "completed"
                 ? `Checker '${role}' thread '${threadId}' ended with non-completed status '${waited.status}' and no structured output.`
                 : `Checker '${role}' thread '${threadId}' completed with no structured output.`;
-            throw new CheckerTurnNoOutputError(reason, rejErr);
+            throw new CheckerTurnNoOutputError(reason, rejErr, resolvedRunId);
           }
 
           let parsedOut: Out;
@@ -2319,7 +2484,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
             }
           } catch (valErr) {
             const valMsg = valErr instanceof Error ? valErr.message : String(valErr);
-            throw new CheckerTurnNoOutputError(valMsg, valMsg);
+            throw new CheckerTurnNoOutputError(valMsg, valMsg, resolvedRunId);
           }
 
           return { validated: parsedOut, effectiveRunId: resolvedRunId };
@@ -2360,7 +2525,12 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
 
         const dispatchRepairTurn = async (
           msg: string,
-        ): Promise<{ readonly runId: string; readonly progressAtMs: number; readonly itemCount?: number }> => {
+        ): Promise<{
+          readonly runId: string;
+          readonly progressAtMs: number;
+          readonly itemCount?: number;
+          readonly baselinePending?: boolean;
+        }> => {
           wallGuard.check();
           if (params.signal?.aborted) {
             retainForResume = true;
@@ -2369,31 +2539,112 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
           // Keep repair intent pending (retainForResume=true) across any ambiguous RPC error or
           // reply missing runId so we NEVER advance to attempt 2 without waiting for a committed repair.
           retainForResume = true;
-          const repairCid = `${clientRequestId}:no-output-repair`;
+          const repairCid = repairClientRequestId ?? `${clientRequestId}:no-output-repair`;
+          repairClientRequestId = repairCid;
+
+          let dispatchProgressMs = persistedForTiming?.repairDispatched
+            ? persistedForTiming.lastProgressAtMs
+            : undefined;
+
+          const persistRepairDispatched = (): void => {
+            wallGuard.check();
+            if (params.signal?.aborted) {
+              throw new WaitAbortedError(threadId ?? clientRequestId, `checker:${role}`);
+            }
+            if (!repairDispatched) {
+              dispatchProgressMs = dispatchProgressMs ?? nowFn();
+              appendNextCheckerJournal(journalPath, params.runId, "checker_no_output_repair_requested", clientRequestId, {
+                role,
+                briefId: brief.briefId,
+                briefSha256: brief.briefSha256,
+                requestSha256: brief.requestSha256,
+                baseSha: effectiveBaseSha,
+                commitSha,
+                clientRequestId,
+                ...(projectId ? { projectId } : {}),
+                ...(checkoutDir ? { checkoutDir } : {}),
+                threadId,
+                ...(threadRunId ? { threadRunId } : {}),
+                ...(initialThreadRunId ? { initialThreadRunId } : {}),
+                repairClientRequestId: repairCid,
+                repairDispatched: true,
+                baselinePending: true,
+                lastProgressAtMs: dispatchProgressMs,
+                modelSelection: pinnedModelSelection,
+                provider: pinnedModelSelection.provider,
+                model: pinnedModelSelection.model,
+                attempt: attemptNumber,
+                repairMessage: msg,
+              });
+              repairDispatched = true;
+            }
+          };
+
+          const tryReconcileCommittedRepair = async (): Promise<string | undefined> => {
+            wallGuard.check();
+            if (params.signal?.aborted) {
+              throw new WaitAbortedError(threadId ?? clientRequestId, `checker:${role}`);
+            }
+            const rec = await raceWithAbortAndWall(
+              reconcileCommittedRepairRun(client, threadId!, {
+                initialRunId: initialThreadRunId,
+                expectedRepairMessage: msg,
+                expectedRepairClientRequestId: repairCid,
+                scheduleTimer: params.scheduleTimer,
+                signal: params.signal,
+                stage: `checker:${role}`,
+              }),
+            );
+            if (rec.committed) {
+              if (!rec.runId) {
+                throw new Error(
+                  `Repair message for checker '${role}' thread '${threadId}' is already committed on T3, ` +
+                    `but no distinct repair runId could be identified; refusing to send a duplicate repair.`,
+                );
+              }
+              return rec.runId;
+            }
+            return undefined;
+          };
+
           const sendOnce = async (): Promise<Record<string, unknown>> => {
             wallGuard.check();
             if (params.signal?.aborted) {
               throw new WaitAbortedError(threadId ?? clientRequestId, `checker:${role}`);
             }
+            if (!client.supportsBeforeForwardHook) {
+              persistRepairDispatched();
+            }
             return raceWithAbortAndWall(
-              client.callTool("t3_thread_send", {
-                threadId,
-                mode: "queue",
-                clientRequestId: repairCid,
-                outputSchema: effectiveOutputSchema,
-                message: msg,
-              }),
+              client.callTool(
+                "t3_thread_send",
+                {
+                  threadId,
+                  mode: "queue",
+                  clientRequestId: repairCid,
+                  outputSchema: effectiveOutputSchema,
+                  message: msg,
+                },
+                client.supportsBeforeForwardHook ? { onBeforeForward: persistRepairDispatched } : undefined,
+              ),
             );
           };
 
-          let sent: Record<string, unknown> | undefined;
+          let sentRunId: string | undefined;
           let lastSendErr: unknown;
           for (let sendTry = 0; sendTry < 2; sendTry += 1) {
+            if (repairDispatched) {
+              const recoveredRunId = await tryReconcileCommittedRepair();
+              if (recoveredRunId) {
+                sentRunId = recoveredRunId;
+                break;
+              }
+            }
             try {
               const res = await sendOnce();
               const candidateRunId = typeof res.runId === "string" && res.runId.trim() ? res.runId.trim() : "";
               if (candidateRunId) {
-                sent = res;
+                sentRunId = candidateRunId;
                 break;
               }
               lastSendErr = new Error(
@@ -2410,18 +2661,28 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
               lastSendErr = sendErr;
             }
           }
-          if (!sent) {
-            // Keep retainForResume=true so resume recovers the exact committed repair via repairCid.
+          if (!sentRunId && repairDispatched) {
+            const recoveredRunId = await tryReconcileCommittedRepair();
+            if (recoveredRunId) {
+              sentRunId = recoveredRunId;
+            }
+          }
+          if (!sentRunId) {
+            // Keep retainForResume=true so resume reconciles against the thread before retrying.
             throw lastSendErr instanceof Error ? lastSendErr : new Error(String(lastSendErr));
           }
           wallGuard.check();
-          const sentRunId = String(sent.runId).trim();
           repairRunId = sentRunId;
           threadRunId = sentRunId;
+          const progressAtMs = dispatchProgressMs ?? nowFn();
 
           // Sample thread-wide itemCount right after repair dispatch so pre-repair items never count
-          // as progress on the repair turn (including after crash-resume).
+          // as progress on the repair turn (including after crash-resume). If sampling fails or is
+          // interrupted, persist baselinePending=true instead of guessing or inheriting pre-repair
+          // itemCount; waitWithStallDetection will establish the baseline on its first successful read
+          // without resetting lastProgressAt.
           let baselineItemCount: number | undefined;
+          let baselinePending = false;
           try {
             const snap = await raceWithShortTimeout(
               inspectThreadStallState(client, threadId!, sentRunId),
@@ -2432,10 +2693,12 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
             );
             if (snap.itemCount !== undefined) {
               baselineItemCount = snap.itemCount;
+            } else {
+              baselinePending = true;
             }
           } catch (snapErr) {
             if (snapErr instanceof TokenExpiredError || snapErr instanceof WaitAbortedError) {
-              // Repair runId is already known; persist it before propagating abort/token-expiry.
+              // Repair runId is already known; persist it with baselinePending=true before propagating.
               appendNextCheckerJournal(journalPath, params.runId, "checker_no_output_repair_requested", clientRequestId, {
                 role,
                 briefId: brief.briefId,
@@ -2448,24 +2711,22 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
                 ...(checkoutDir ? { checkoutDir } : {}),
                 threadId,
                 threadRunId: sentRunId,
+                ...(initialThreadRunId ? { initialThreadRunId } : {}),
+                repairClientRequestId: repairCid,
+                repairDispatched: true,
                 repairRunId: sentRunId,
+                baselinePending: true,
                 modelSelection: pinnedModelSelection,
                 provider: pinnedModelSelection.provider,
                 model: pinnedModelSelection.model,
                 attempt: attemptNumber,
                 repairMessage: msg,
-                lastProgressAtMs: nowFn(),
+                lastProgressAtMs: progressAtMs,
               });
               throw snapErr;
             }
+            baselinePending = true;
           }
-          if (baselineItemCount === undefined) {
-            const latestRec = lookupExistingChecker(journalPath, clientRequestId);
-            if (latestRec?.lastItemCount !== undefined) {
-              baselineItemCount = latestRec.lastItemCount + 1;
-            }
-          }
-          const progressAtMs = nowFn();
           appendNextCheckerJournal(journalPath, params.runId, "checker_no_output_repair_requested", clientRequestId, {
             role,
             briefId: brief.briefId,
@@ -2478,6 +2739,9 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
             ...(checkoutDir ? { checkoutDir } : {}),
             threadId,
             threadRunId: sentRunId,
+            ...(initialThreadRunId ? { initialThreadRunId } : {}),
+            repairClientRequestId: repairCid,
+            repairDispatched: true,
             repairRunId: sentRunId,
             modelSelection: pinnedModelSelection,
             provider: pinnedModelSelection.provider,
@@ -2485,10 +2749,10 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
             attempt: attemptNumber,
             repairMessage: msg,
             lastProgressAtMs: progressAtMs,
-            ...(baselineItemCount !== undefined ? { lastItemCount: baselineItemCount } : {}),
+            ...(baselineItemCount !== undefined ? { lastItemCount: baselineItemCount } : { baselinePending: true }),
           });
           retainForResume = false;
-          return { runId: sentRunId, progressAtMs, itemCount: baselineItemCount };
+          return { runId: sentRunId, progressAtMs, itemCount: baselineItemCount, baselinePending };
         };
 
         try {
@@ -2500,11 +2764,13 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
               turnResult = await waitAndValidateTurn(dispatched.runId, {
                 initialLastProgressAtMs: dispatched.progressAtMs,
                 initialLastItemCount: dispatched.itemCount,
+                baselinePending: dispatched.baselinePending,
               });
             } else {
               turnResult = await waitAndValidateTurn(repairRunId, {
                 initialLastProgressAtMs: persistedLastProgressMs,
                 initialLastItemCount: persistedLastItemCount,
+                baselinePending: persistedForTiming?.repairBaselinePending === true,
               });
             }
           } else {
@@ -2517,6 +2783,9 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
               if (!(firstErr instanceof CheckerTurnNoOutputError)) {
                 throw firstErr;
               }
+              if (!initialThreadRunId && firstErr.runId) {
+                initialThreadRunId = firstErr.runId;
+              }
               if (params.signal?.aborted) {
                 retainForResume = true;
                 throw new WaitAbortedError(threadId ?? clientRequestId, `checker:${role}`);
@@ -2527,6 +2796,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
                 throw new WaitAbortedError(threadId ?? clientRequestId, `checker:${role}`);
               }
               const builtRepairMsg = buildNoOutputRepairMessage(firstErr.rejectionError);
+              const repairCid = repairClientRequestId ?? `${clientRequestId}:no-output-repair`;
               appendNextCheckerJournal(journalPath, params.runId, "checker_no_output_repair_requested", clientRequestId, {
                 role,
                 briefId: brief.briefId,
@@ -2539,6 +2809,9 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
                 ...(checkoutDir ? { checkoutDir } : {}),
                 threadId,
                 ...(threadRunId ? { threadRunId } : {}),
+                ...(initialThreadRunId ? { initialThreadRunId } : {}),
+                repairClientRequestId: repairCid,
+                repairDispatched: false,
                 modelSelection: pinnedModelSelection,
                 provider: pinnedModelSelection.provider,
                 model: pinnedModelSelection.model,
@@ -2549,11 +2822,14 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
                 ...(beforeRepairMsg ? { lastAssistantMessage: beforeRepairMsg } : {}),
               });
               repairRequested = true;
+              repairDispatched = false;
+              repairClientRequestId = repairCid;
               repairMessage = builtRepairMsg;
               const dispatched = await dispatchRepairTurn(builtRepairMsg);
               turnResult = await waitAndValidateTurn(dispatched.runId, {
                 initialLastProgressAtMs: dispatched.progressAtMs,
                 initialLastItemCount: dispatched.itemCount,
+                baselinePending: dispatched.baselinePending,
               });
             }
           }
@@ -2561,13 +2837,23 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
           effectiveRunId = turnResult.effectiveRunId;
         } catch (noOutErr) {
           if (noOutErr instanceof CheckerTurnNoOutputError) {
+            if (params.signal?.aborted) {
+              retainForResume = true;
+              throw new WaitAbortedError(threadId ?? clientRequestId, `checker:${role}`);
+            }
             let lastAssistantMessage: string | undefined;
             try {
-              lastAssistantMessage = await readLastAssistantMessage(client, threadId, {
-                scheduleTimer: params.scheduleTimer,
-              });
-            } catch {
+              lastAssistantMessage = await readLastAssistantMessage(client, threadId, diagnosticOpts);
+            } catch (diagErr) {
+              if (diagErr instanceof TokenExpiredError || diagErr instanceof WaitAbortedError) {
+                retainForResume = true;
+                throw diagErr;
+              }
               // Best-effort diagnostic read before preserving failed attempt.
+            }
+            if (params.signal?.aborted) {
+              retainForResume = true;
+              throw new WaitAbortedError(threadId ?? clientRequestId, `checker:${role}`);
             }
             preserveProjectOnFailure = true;
             appendNextCheckerJournal(journalPath, params.runId, "checker_no_output", clientRequestId, {
@@ -2601,7 +2887,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
           throw noOutErr;
         }
       } catch (err) {
-        if (err instanceof ThreadStalledError || err instanceof WaitAbortedError) {
+        if (err instanceof ThreadStalledError || err instanceof WaitAbortedError || err instanceof TokenExpiredError) {
           retainForResume = true;
         } else if (err instanceof CheckerCapExceededError) {
           // General rule (uncertain cleanup/recovery): enter cap recovery and fail closed on

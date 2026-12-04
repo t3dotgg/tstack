@@ -220,8 +220,12 @@ export interface CheckerRunRecord {
   readonly projectPreserved?: boolean;
   readonly noOutputAttempt?: number;
   readonly repairRequested?: boolean;
+  readonly repairDispatched?: boolean;
+  readonly repairClientRequestId?: string;
   readonly repairRunId?: string;
   readonly repairMessage?: string;
+  readonly repairBaselinePending?: boolean;
+  readonly initialThreadRunId?: string;
   readonly lastAssistantMessage?: string;
 }
 
@@ -1191,11 +1195,27 @@ function mergeCheckerRecord(
   if (entry.type === "checker_no_output_repair_requested") {
     const repairRunId = str("repairRunId", prev?.repairRunId);
     const repairMessage = str("repairMessage", prev?.repairMessage);
+    const repairClientRequestId = str("repairClientRequestId", prev?.repairClientRequestId);
+    const initialThreadRunId = str("initialThreadRunId", prev?.initialThreadRunId ?? prev?.threadRunId);
+    const repairDispatched =
+      typeof p.repairDispatched === "boolean"
+        ? p.repairDispatched
+        : repairRunId !== undefined
+          ? true
+          : prev?.repairDispatched;
     const lastAssistantMessage = str("lastAssistantMessage", prev?.lastAssistantMessage);
     const lastProgressAtMs = typeof p.lastProgressAtMs === "number" ? p.lastProgressAtMs : prev?.lastProgressAtMs;
-    const lastItemCount =
-      typeof p.lastItemCount === "number" && Number.isInteger(p.lastItemCount) && p.lastItemCount >= 0
-        ? p.lastItemCount
+    const hasMeasuredItemCount =
+      typeof p.lastItemCount === "number" && Number.isInteger(p.lastItemCount) && p.lastItemCount >= 0;
+    const repairBaselinePending = hasMeasuredItemCount
+      ? false
+      : typeof p.baselinePending === "boolean"
+        ? p.baselinePending
+        : prev?.repairBaselinePending;
+    const lastItemCount = hasMeasuredItemCount
+      ? (p.lastItemCount as number)
+      : repairBaselinePending === true
+        ? undefined
         : prev?.lastItemCount;
     return {
       role: str("role", prev?.role ?? "")!,
@@ -1227,6 +1247,10 @@ function mergeCheckerRecord(
       ...(prev?.launchDispatched !== undefined ? { launchDispatched: prev.launchDispatched } : {}),
       ...(prev?.projectPreserved === true ? { projectPreserved: true } : {}),
       repairRequested: true,
+      ...(repairDispatched !== undefined ? { repairDispatched } : {}),
+      ...(repairClientRequestId ? { repairClientRequestId } : {}),
+      ...(initialThreadRunId ? { initialThreadRunId } : {}),
+      ...(repairBaselinePending !== undefined ? { repairBaselinePending } : {}),
       ...(repairRunId ? { repairRunId } : {}),
       ...(repairMessage ? { repairMessage } : {}),
       ...(lastAssistantMessage ? { lastAssistantMessage } : {}),
@@ -1236,10 +1260,10 @@ function mergeCheckerRecord(
   if (entry.type === "checker_progress") {
     const waitStartedAtMs = typeof p.waitStartedAtMs === "number" ? p.waitStartedAtMs : prev?.waitStartedAtMs;
     const lastProgressAtMs = typeof p.lastProgressAtMs === "number" ? p.lastProgressAtMs : prev?.lastProgressAtMs;
-    const lastItemCount =
-      typeof p.lastItemCount === "number" && Number.isInteger(p.lastItemCount) && p.lastItemCount >= 0
-        ? p.lastItemCount
-        : prev?.lastItemCount;
+    const hasMeasuredItemCount =
+      typeof p.lastItemCount === "number" && Number.isInteger(p.lastItemCount) && p.lastItemCount >= 0;
+    const lastItemCount = hasMeasuredItemCount ? (p.lastItemCount as number) : prev?.lastItemCount;
+    const repairBaselinePending = hasMeasuredItemCount ? false : prev?.repairBaselinePending;
     const launchDispatched =
       typeof p.launchDispatched === "boolean" ? p.launchDispatched : prev?.launchDispatched;
     return {
@@ -1273,6 +1297,10 @@ function mergeCheckerRecord(
       ...(prev?.projectPreserved === true ? { projectPreserved: true } : {}),
       ...(prev?.noOutputAttempt !== undefined ? { noOutputAttempt: prev.noOutputAttempt } : {}),
       ...(prev?.repairRequested !== undefined ? { repairRequested: prev.repairRequested } : {}),
+      ...(prev?.repairDispatched !== undefined ? { repairDispatched: prev.repairDispatched } : {}),
+      ...(prev?.repairClientRequestId ? { repairClientRequestId: prev.repairClientRequestId } : {}),
+      ...(prev?.initialThreadRunId ? { initialThreadRunId: prev.initialThreadRunId } : {}),
+      ...(repairBaselinePending !== undefined ? { repairBaselinePending } : {}),
       ...(prev?.repairRunId ? { repairRunId: prev.repairRunId } : {}),
       ...(prev?.repairMessage ? { repairMessage: prev.repairMessage } : {}),
       ...(prev?.lastAssistantMessage ? { lastAssistantMessage: prev.lastAssistantMessage } : {}),
