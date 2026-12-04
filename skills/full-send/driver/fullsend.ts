@@ -171,7 +171,7 @@ function usage(): string {
     "Notes:",
     "  - --base-sha defaults to local git HEAD; when starting from a feature checkout away from the PR merge base, pass --base-sha <merge-base-sha>.",
     "  - --grade-mode old-code-grade requires --grade-base-runner, --grade-runner, and either --grade-inputs or --grade-input-gen (mutually exclusive).",
-    "  - Resumable stops (stalled_on_approval, wait_timeout, approval_required, token_expired) exit 2; resolve the prompt/approval/token and run `fullsend resume <run-id>`.",
+    "  - Resumable stops (stalled_on_approval, wait_timeout in --mode full, approval_required, token_expired) exit 2; resolve the prompt/approval/token and run `fullsend resume <run-id>`.",
   ].join("\n");
 }
 

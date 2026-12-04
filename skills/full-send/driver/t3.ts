@@ -682,7 +682,10 @@ export async function waitWithStallDetection(
     let inspection: ThreadReadInspection = { pendingRequestCount: 0 };
     try {
       inspection = await inspectThreadStallState(client, params.threadId);
-    } catch {
+    } catch (inspectErr) {
+      if (inspectErr instanceof TokenExpiredError) {
+        throw inspectErr;
+      }
       // If t3_thread_read itself fails during stall check, fall through to timeout handling.
     }
 

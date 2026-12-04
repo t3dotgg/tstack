@@ -47,10 +47,24 @@ export class MergeOwnerActionError extends Error {
 export class MergeChecksNotReadyError extends Error {
   readonly prNumber: number;
   readonly detail: string;
+  readonly isDefinitiveFailure: boolean;
 
   constructor(prNumber: number, detail: string) {
     super(`gate merge refused PR #${prNumber} because CI checks are not ready: ${detail}`);
     this.name = "MergeChecksNotReadyError";
+    this.prNumber = prNumber;
+    this.detail = detail;
+    this.isDefinitiveFailure = /\bfailing:|required but skipped:/u.test(detail);
+  }
+}
+
+export class MergePrecheckRefusedError extends Error {
+  readonly prNumber: number;
+  readonly detail: string;
+
+  constructor(prNumber: number, detail: string) {
+    super(`gate merge refused PR #${prNumber} before invoking GitHub merge: ${detail}`);
+    this.name = "MergePrecheckRefusedError";
     this.prNumber = prNumber;
     this.detail = detail;
   }
@@ -715,6 +729,9 @@ export class GateMergeRunner implements MergeRunner {
       }
       if (/^FAIL checks:/mu.test(detail)) {
         throw new MergeChecksNotReadyError(input.prNumber, detail);
+      }
+      if (detail.includes("gate: not merging") || /^GATE FAIL$/mu.test(detail)) {
+        throw new MergePrecheckRefusedError(input.prNumber, detail);
       }
       throw new Error(
         `gate merge failed for PR #${input.prNumber} (exit ${res.exitCode}): ${detail}`,

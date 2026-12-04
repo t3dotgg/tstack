@@ -780,13 +780,14 @@ def cmd_record(args: argparse.Namespace) -> int:
             if not isinstance(rec_data, dict):
                 die(f'answer-key {grade_mode} returned non-object JSON')
             failing_rules = rec_data.get('failing_rules')
-            inputs_sha = str(rec_data.get('inputs_sha256') or '').strip()
+            raw_inputs_sha = rec_data.get('inputs_sha256')
+            inputs_sha = raw_inputs_sha if isinstance(raw_inputs_sha, str) and re.fullmatch(r'[0-9a-f]{64}', raw_inputs_sha) else ''
             if (rec_data.get('accepted') is not True
                     or rec_data.get('canary_leaked') is True
                     or not isinstance(failing_rules, list)
                     or len(failing_rules) > 0
                     or not inputs_sha):
-                die(f'answer-key {grade_mode} did not return a clean accepted receipt with inputs_sha256 and empty failing_rules', 1)
+                die(f'answer-key {grade_mode} did not return a clean accepted receipt with 64-hex inputs_sha256 and empty failing_rules', 1)
             rec_commit = str(rec_data.get('commit_sha') or '').strip()
             if rec_commit != start_head:
                 die(f'answer-key {grade_mode} commit_sha ({rec_commit[:12]}) does not match HEAD ({start_head[:12]})', 1)

@@ -199,9 +199,9 @@ export class KeytoolGrader implements Grader {
           `KeytoolGrader cross-family violation: both oracles belong to family '${oracleA!.family}'.`,
         );
       }
-      const cmdA = (oracleA!.rawCommand ?? oracleA!.runnerCommand.join(" ")).trim();
-      const cmdB = (oracleB!.rawCommand ?? oracleB!.runnerCommand.join(" ")).trim();
-      if (!cmdA || !cmdB) {
+      const cmdA = oracleA!.rawCommand !== undefined ? oracleA!.rawCommand : oracleA!.runnerCommand.join(" ");
+      const cmdB = oracleB!.rawCommand !== undefined ? oracleB!.rawCommand : oracleB!.runnerCommand.join(" ");
+      if (!cmdA.trim() || !cmdB.trim()) {
         throw new Error("KeytoolGrader requires non-empty oracle runner commands.");
       }
       if (!this.opts.runCommand && !this.opts.runnerCommand?.trim()) {

@@ -2185,7 +2185,13 @@ class GateTests(unittest.TestCase):
             f'    assert flag("--base-runner") == "echo base" and flag("--base-ref") == {base!r}\n'
             '    digest = "b" * 64\n'
             'if os.environ.get("OMIT_DIGEST") == "1":\n'
-            '    print(json.dumps({"accepted": True, "commit_sha": flag("--commit-sha")}))\n'
+            '    print(json.dumps({"accepted": True, "commit_sha": flag("--commit-sha"), "failing_rules": [], "attempt": 1, "canary_leaked": False}))\n'
+            '    sys.exit(0)\n'
+            'if os.environ.get("BAD_DIGEST") == "1":\n'
+            '    print(json.dumps({"accepted": True, "commit_sha": flag("--commit-sha"), "inputs_sha256": "not-64-hex", "failing_rules": [], "attempt": 1, "canary_leaked": False}))\n'
+            '    sys.exit(0)\n'
+            'if os.environ.get("OMIT_FAILING_RULES") == "1":\n'
+            '    print(json.dumps({"accepted": True, "commit_sha": flag("--commit-sha"), "inputs_sha256": digest, "attempt": 1, "canary_leaked": False}))\n'
             '    sys.exit(0)\n'
             'print(json.dumps({"accepted": True, "commit_sha": flag("--commit-sha"), '
             '"inputs_sha256": digest, "failing_rules": [], "attempt": 1, "canary_leaked": False}))\n'
@@ -2200,16 +2206,18 @@ class GateTests(unittest.TestCase):
             bad_skip = f.gate('record', 'answer-key', '--skip-reason', 'not allowed', *extra, env=env)
             self.assertEqual(bad_skip.returncode, 2, bad_skip.stdout + bad_skip.stderr)
 
-        # Missing inputs_sha256 / failing_rules MUST be rejected without appending a receipt
-        before_bad = len(read_ak())
-        bad_env = {**env, 'OMIT_DIGEST': '1'}
-        bad_rec = f.gate('record', 'answer-key', '--grade-mode', 'oracle-grade',
-                         '--oracle-a', 'echo oa', '--model-a', 'gpt-6.2-sol',
-                         '--oracle-b', 'echo ob', '--model-b', 'gemini-4-neon',
-                         '--runner', 'echo cand', '--inputs', str(inputs_file),
-                         '--require-rules', 'R-1,R-2', env=bad_env)
-        self.assertEqual(bad_rec.returncode, 1, bad_rec.stdout + bad_rec.stderr)
-        self.assertEqual(len(read_ak()), before_bad)
+        # Missing inputs_sha256, malformed inputs_sha256, and missing failing_rules MUST each fail independently
+        for bad_var in ('OMIT_DIGEST', 'BAD_DIGEST', 'OMIT_FAILING_RULES'):
+            with self.subTest(bad_var=bad_var):
+                before_bad = len(read_ak())
+                bad_env = {**env, bad_var: '1'}
+                bad_rec = f.gate('record', 'answer-key', '--grade-mode', 'oracle-grade',
+                                 '--oracle-a', 'echo oa', '--model-a', 'gpt-6.2-sol',
+                                 '--oracle-b', 'echo ob', '--model-b', 'gemini-4-neon',
+                                 '--runner', 'echo cand', '--inputs', str(inputs_file),
+                                 '--require-rules', 'R-1,R-2', env=bad_env)
+                self.assertEqual(bad_rec.returncode, 1, bad_rec.stdout + bad_rec.stderr)
+                self.assertEqual(len(read_ak()), before_bad)
 
         # oracle-grade appends a new answer_key receipt with exact grade_mode, head, and digest
         before_1 = len(read_ak())

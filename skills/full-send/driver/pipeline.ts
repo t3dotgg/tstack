@@ -51,6 +51,7 @@ import {
   MergeChecksNotReadyError,
   type MergeMethod,
   MergeOwnerActionError,
+  MergePrecheckRefusedError,
   type MergeRunner,
   type PrClient,
   prMatchesIdentity,
@@ -834,9 +835,9 @@ export class ShellGateRecorder implements GateRecorder {
         String(latestGrade.attempt),
       ];
       if (gradeMode === "oracle-grade") {
-        const oracleA = ctx.state.keyStage.keyWriterA.oracleCommand?.trim();
-        const oracleB = ctx.state.keyStage.keyWriterB.oracleCommand?.trim();
-        if (!oracleA || !oracleB) {
+        const oracleA = ctx.state.keyStage.keyWriterA.oracleCommand;
+        const oracleB = ctx.state.keyStage.keyWriterB.oracleCommand;
+        if (!oracleA?.trim() || !oracleB?.trim()) {
           throw new Error("Cannot record gate answer-key (oracle-grade): missing key-writer oracle commands.");
         }
         akArgs.push(
@@ -962,15 +963,14 @@ function buildOracleSpecsFromKeyStage(
 ): ReadonlyArray<OracleSpec> {
   return oracles.map((o) => {
     const roleCfg = lock.roles[o.role];
-    const trimmedCmd = o.oracleCommand.trim();
     return {
       id: o.role,
       family: roleCfg.family,
       provider: roleCfg.provider,
       model: roleCfg.model,
       oracleSha256: sha256Bytes(Buffer.from(`${o.role}:${o.oracleCommand}:${o.rules.join(",")}`, "utf8")),
-      runnerCommand: trimmedCmd.split(/\s+/u).filter(Boolean),
-      rawCommand: trimmedCmd,
+      runnerCommand: o.oracleCommand.trim().split(/\s+/u).filter(Boolean),
+      rawCommand: o.oracleCommand,
     };
   });
 }
@@ -2577,7 +2577,11 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                 priorMergeDispatched,
               });
             } catch (mergeErr) {
-              if (mergeErr instanceof MergeOwnerActionError || mergeErr instanceof MergeChecksNotReadyError) {
+              if (
+                mergeErr instanceof MergeOwnerActionError ||
+                mergeErr instanceof MergeChecksNotReadyError ||
+                mergeErr instanceof MergePrecheckRefusedError
+              ) {
                 append("merge_progress", "merge", `${runId}:merge:refused`, {
                   phase: "merge_refused",
                   prNumber: prRec.number,
@@ -2591,9 +2595,9 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                   attempt: ciAttempt,
                   prNumber: prRec.number,
                   headSha: currentHeadSha,
-                  status: "pending",
+                  status: mergeErr.isDefinitiveFailure ? "failed" : "pending",
                   checks: [],
-                  failingChecks: [],
+                  failingChecks: mergeErr.isDefinitiveFailure ? [mergeErr.detail.slice(0, 200)] : [],
                   summary: `Gate check detected incomplete/failing CI before merge: ${mergeErr.detail.slice(0, 300)}`,
                 });
               }

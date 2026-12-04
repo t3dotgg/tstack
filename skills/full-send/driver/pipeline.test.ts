@@ -732,8 +732,8 @@ print(json.dumps({
     );
     chmodSync(fakeAuditPath, 0o700);
 
-    // Fake keytool.py strictly validating oracle-grade flags, exact preserved double-space oracle command,
-    // --require-rules R-1,R-2, --commit-sha, --inputs, and that deleted obsolete.ts is NOT passed in --files!
+    // Fake keytool.py strictly validating oracle-grade flags, exact preserved trailing-space oracle command,
+    // --require-rules R-1,R-2, --commit-sha, --inputs, and exact --files == ["app.ts"] on the grading call!
     const inputsPath = join(caseDir, "inputs.json");
     writeFileSync(
       inputsPath,
@@ -744,12 +744,15 @@ print(json.dumps({
         ],
       }),
     );
+    const keytoolCallsPath = join(caseDir, "keytool-calls.jsonl");
     const fakeKeytoolPath = join(caseDir, "fake-keytool.py");
     writeFileSync(
       fakeKeytoolPath,
       `#!/usr/bin/env python3
 import json, sys
 args = sys.argv[1:]
+with open(${JSON.stringify(keytoolCallsPath)}, "a") as f:
+    f.write(json.dumps(args) + "\\n")
 if not args or args[0] != "oracle-grade":
     sys.stderr.write(f"expected oracle-grade, got {args}\\n")
     sys.exit(2)
@@ -767,17 +770,20 @@ if flag("--runner") != "echo candidate" or flag("--inputs") != ${JSON.stringify(
 if flag("--require-rules") != "R-1,R-2":
     sys.stderr.write(f"require-rules mismatch: {flag('--require-rules')}\\n")
     sys.exit(2)
-if flag("--oracle-a") != "echo 'a  b'" or flag("--oracle-b") != "echo 'a  b'":
-    sys.stderr.write(f"oracle whitespace not preserved: {flag('--oracle-a')!r} / {flag('--oracle-b')!r}\\n")
+if flag("--oracle-a") != "echo 'a  b'\\\\ " or flag("--oracle-b") != "echo 'a  b'\\\\ ":
+    sys.stderr.write(f"oracle bytes not preserved: {flag('--oracle-a')!r} / {flag('--oracle-b')!r}\\n")
     sys.exit(2)
-if "--files" in args:
+if "--receipt-out" in args:
+    if "--files" not in args:
+        sys.stderr.write("grading call omitted --files\\n")
+        sys.exit(2)
     fi = args.index("--files") + 1
     files = []
     while fi < len(args) and not args[fi].startswith("--"):
         files.append(args[fi])
         fi += 1
-    if "obsolete.ts" in files:
-        sys.stderr.write(f"deleted file passed in --files: {files}\\n")
+    if files != ["app.ts"]:
+        sys.stderr.write(f"expected --files == ['app.ts'], got {files}\\n")
         sys.exit(2)
 print(json.dumps({
     "accepted": True,
@@ -887,10 +893,10 @@ sys.exit(2)
       outputHandler: (args) => {
         const title = String(args.title ?? "");
         if (title.includes("key_writer_a")) {
-          return { status: "contract", oracle_command: "echo 'a  b'", rules: ["R-1"], reason: "contract" };
+          return { status: "contract", oracle_command: "echo 'a  b'\\ ", rules: ["R-1"], reason: "contract" };
         }
         if (title.includes("key_writer_b")) {
-          return { status: "contract", oracle_command: "echo 'a  b'", rules: ["R-2"], reason: "contract" };
+          return { status: "contract", oracle_command: "echo 'a  b'\\ ", rules: ["R-2"], reason: "contract" };
         }
         return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: headSha, findings: [] };
       },
@@ -971,6 +977,18 @@ sys.exit(2)
       expect(sweepReceipt).toBeDefined();
       expect(sweepReceipt?.ok).toBe(true);
       expect(sweepReceipt?.dir).toBe(resolvedSweepDir);
+
+      // Verify both grading invocations occurred and the KeytoolGrader call explicitly passed --files ["app.ts"]!
+      const ktCalls = readFileSync(keytoolCallsPath, "utf8")
+        .trim()
+        .split(/\r?\n/u)
+        .map((line) => JSON.parse(line) as string[]);
+      expect(ktCalls.length).toBe(2);
+      const gradeCall = ktCalls.find((argv) => argv.includes("--receipt-out"));
+      expect(gradeCall).toBeDefined();
+      const filesIdx = gradeCall!.indexOf("--files");
+      expect(filesIdx).toBeGreaterThan(-1);
+      expect(gradeCall!.slice(filesIdx + 1, filesIdx + 3)).toEqual(["app.ts", "--receipt-out"]);
     } finally {
       fakeT3.stop();
     }
