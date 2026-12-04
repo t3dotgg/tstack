@@ -16,6 +16,8 @@ import {
   evaluateStatusCheckRollup,
   GateMergeRunner,
   GhPrClient,
+  GitHubApiError,
+  MergeChecksNotReadyError,
   OWNER_DECISION_SCOPE_NOTE,
   runIdPrMarker,
   type MergePrInput,
@@ -24,6 +26,7 @@ import {
   type PrChecksSnapshot,
   type PrClient,
   type PullRequestInfo,
+  type RepoChecksPolicy,
 } from "./pr.ts";
 import { buildRunReport, formatRunReportMarkdown, hashRunReport } from "./report.ts";
 import { CHECKER_ROLES, getCheckerOutputSchema } from "./schemas.ts";
@@ -2316,6 +2319,1215 @@ sys.exit(2)
       expect(extResumed.status).toBe("completed");
       expect(extResumed.merge?.externalMerge).toBe(true);
       expect(extResumed.merge?.method).toBe("external");
+    } finally {
+      fakeT3.stop();
+    }
+  });
+
+  test("Fix F (unit): policy resolution, required-check app identity, and SKIPPED/failed precedence", async () => {
+    const head = "a".repeat(40);
+
+    // 1. Required check with integrationId: spoofed check from wrong app does NOT satisfy it!
+    const spoofed = evaluateStatusCheckRollup(
+      [{ name: "gate", status: "COMPLETED", conclusion: "SUCCESS" }],
+      head,
+      head,
+      {
+        requiredChecks: [{ context: "gate", integrationId: 15368 }],
+        checkRunsWithApp: [{ name: "gate", status: "COMPLETED", conclusion: "SUCCESS", appId: 99999 }],
+      },
+    );
+    expect(spoofed.state).toBe("pending");
+    expect(spoofed.missingRequiredChecks).toEqual(["gate (app 15368)"]);
+
+    // Matching required check with exact integrationId passes!
+    const authentic = evaluateStatusCheckRollup(
+      [{ name: "gate", status: "COMPLETED", conclusion: "SUCCESS" }],
+      head,
+      head,
+      {
+        requiredChecks: [{ context: "gate", integrationId: 15368 }],
+        checkRunsWithApp: [{ name: "gate", status: "COMPLETED", conclusion: "SUCCESS", appId: 15368 }],
+      },
+    );
+    expect(authentic.state).toBe("green");
+
+    // Sol R3 S7: GitHub treats SKIPPED as passing for required checks; absent required checks remain pending.
+    const requiredSkipped = evaluateStatusCheckRollup(
+      [{ name: "gate", status: "COMPLETED", conclusion: "SKIPPED" }],
+      head,
+      head,
+      { requiredChecks: [{ context: "gate", integrationId: null }] },
+    );
+    expect(requiredSkipped.state).toBe("green");
+    const requiredMissing = evaluateStatusCheckRollup(
+      [],
+      head,
+      head,
+      { requiredChecks: [{ context: "gate", integrationId: null }] },
+    );
+    expect(requiredMissing.state).toBe("pending");
+    expect(requiredMissing.missingRequiredChecks).toEqual(["gate"]);
+
+    // Completed failure MUST NOT be masked as pending by a missing required check when no check is pending.
+    const failedWithMissingRequired = evaluateStatusCheckRollup(
+      [{ name: "lint", status: "COMPLETED", conclusion: "FAILURE" }],
+      head,
+      head,
+      { requiredChecks: [{ context: "gate", integrationId: null }] },
+    );
+    expect(failedWithMissingRequired.state).toBe("failed");
+    expect(failedWithMissingRequired.failingChecks).toEqual(["lint (FAILURE)"]);
+    expect(failedWithMissingRequired.missingRequiredChecks).toEqual(["gate"]);
+
+    // Even when statusCheckRollup is empty, a completed failure in checkRunsWithApp MUST NOT be masked as pending!
+    const emptyRollupFailedApp = evaluateStatusCheckRollup([], head, head, {
+      requiredChecks: [
+        { context: "lint", integrationId: 15368 },
+        { context: "gate", integrationId: 15368 },
+      ],
+      checkRunsWithApp: [{ name: "lint", status: "COMPLETED", conclusion: "FAILURE", appId: 15368 }],
+    });
+    expect(emptyRollupFailedApp.state).toBe("failed");
+    expect(emptyRollupFailedApp.failingChecks).toEqual(["lint (app 15368) (REQUIRED_FAILED)"]);
+    expect(emptyRollupFailedApp.missingRequiredChecks).toEqual(["gate (app 15368)"]);
+
+    // 2. GhPrClient.getChecksPolicy: definitive unprotected vs ambiguous 404/403 vs ruleset+protection required checks
+    const unprotectedClient = new GhPrClient({
+      runGh: (args) => {
+        const endpoint = args[2] ?? "";
+        if (endpoint.includes("/rules/branches/")) {
+          return { exitCode: 0, stdout: "HTTP/2.0 200 OK\r\n\r\n[]", stderr: "" };
+        }
+        if (endpoint.includes("/protection/required_status_checks")) {
+          return {
+            exitCode: 1,
+            stdout: 'HTTP/2.0 404 Not Found\r\n\r\n{"message":"Branch not protected"}',
+            stderr: "gh: Branch not protected (HTTP 404)",
+          };
+        }
+        if (endpoint.includes("/actions/permissions")) {
+          return { exitCode: 0, stdout: 'HTTP/2.0 200 OK\r\n\r\n{"enabled":false}', stderr: "" };
+        }
+        return { exitCode: 0, stdout: "HTTP/2.0 200 OK\r\n\r\n{}", stderr: "" };
+      },
+    });
+    const unprotectedPolicy = await unprotectedClient.getChecksPolicy({
+      repo: "BrettHamlin/no-ci",
+      baseBranch: "main",
+      headSha: head,
+    });
+    expect(unprotectedPolicy.requiredPolicyResolved).toBe(true);
+    expect(unprotectedPolicy.requiredChecks).toEqual([]);
+    expect(unprotectedPolicy.actionsEnabled).toBe(false);
+    expect(unprotectedPolicy.activeWorkflowCount).toBe(0);
+
+    const ambiguous404Client = new GhPrClient({
+      runGh: (args) => {
+        const endpoint = args[2] ?? "";
+        if (endpoint.includes("/rules/branches/")) {
+          return { exitCode: 0, stdout: "HTTP/2.0 200 OK\r\n\r\n[]", stderr: "" };
+        }
+        if (endpoint.includes("/protection/required_status_checks")) {
+          return {
+            exitCode: 1,
+            stdout: 'HTTP/2.0 404 Not Found\r\n\r\n{"message":"Not Found"}',
+            stderr: "gh: Not Found (HTTP 404)",
+          };
+        }
+        return { exitCode: 0, stdout: "HTTP/2.0 200 OK\r\n\r\n{}", stderr: "" };
+      },
+    });
+    const ambiguousPolicy = await ambiguous404Client.getChecksPolicy({
+      repo: "BrettHamlin/private-no-perm",
+      baseBranch: "main",
+      headSha: head,
+    });
+    expect(ambiguousPolicy.requiredPolicyResolved).toBe(false);
+
+    const rulesetClient = new GhPrClient({
+      runGh: (args) => {
+        if (args[0] === "pr" && args[1] === "view") {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              headRefOid: head,
+              statusCheckRollup: [{ name: "ci", status: "COMPLETED", conclusion: "SUCCESS" }],
+            }),
+            stderr: "",
+          };
+        }
+        const endpoint = args[2] ?? "";
+        if (endpoint.includes("/rules/branches/")) {
+          return {
+            exitCode: 0,
+            stdout:
+              'HTTP/2.0 200 OK\r\n\r\n[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"ci","integration_id":15368}]}}]',
+            stderr: "",
+          };
+        }
+        if (endpoint.includes("/protection/required_status_checks")) {
+          return {
+            exitCode: 1,
+            stdout: 'HTTP/2.0 404 Not Found\r\n\r\n{"message":"Branch not protected"}',
+            stderr: "",
+          };
+        }
+        if (endpoint.includes("/check-runs")) {
+          return {
+            exitCode: 0,
+            stdout:
+              'HTTP/2.0 200 OK\r\n\r\n{"check_runs":[{"name":"ci","status":"completed","conclusion":"success","app":{"id":15368}}]}',
+            stderr: "",
+          };
+        }
+        return { exitCode: 0, stdout: 'HTTP/2.0 200 OK\r\n\r\n{"enabled":true,"workflows":[]}', stderr: "" };
+      },
+    });
+    const rulesetPolicy = await rulesetClient.getChecksPolicy({
+      repo: "BrettHamlin/ruleset-repo",
+      baseBranch: "main",
+      headSha: head,
+    });
+    expect(rulesetPolicy.requiredPolicyResolved).toBe(true);
+    expect(rulesetPolicy.requiredChecks).toEqual([{ context: "ci", integrationId: 15368 }]);
+    const rulesetSnap = await rulesetClient.getCheckRuns({
+      repo: "BrettHamlin/ruleset-repo",
+      number: 1,
+      headSha: head,
+      requiredChecks: rulesetPolicy.requiredChecks,
+    });
+    expect(rulesetSnap.state).toBe("green");
+
+    // 3. Sol R1/R2/R3 S1: app-bound required commit status (StatusContext) resolved via GraphQL isRequired(pullRequestNumber);
+    //    - One StatusContext with isRequired=true MUST NOT satisfy two distinct app requirements for the same context name.
+    //    - A green CheckRun from App A plus a same-name StatusContext(isRequired=true) from App A MUST NOT satisfy missing App B when PR is BLOCKED!
+    const statusCtxClient = new GhPrClient({
+      runGh: (args) => {
+        if (args[0] === "pr" && args[1] === "view") {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              headRefOid: head,
+              mergeStateStatus: "CLEAN",
+              statusCheckRollup: [{ __typename: "StatusContext", context: "ci/app-status", state: "SUCCESS" }],
+            }),
+            stderr: "",
+          };
+        }
+        if (args[0] === "api" && args[2]?.includes("/check-runs")) {
+          return { exitCode: 0, stdout: 'HTTP/2.0 200 OK\r\n\r\n{"check_runs":[]}', stderr: "" };
+        }
+        if (args[0] === "api" && args[2] === "graphql") {
+          return {
+            exitCode: 0,
+            stdout:
+              'HTTP/2.0 200 OK\r\n\r\n' +
+              JSON.stringify({
+                data: {
+                  repository: {
+                    pullRequest: {
+                      commits: {
+                        nodes: [
+                          {
+                            commit: {
+                              oid: head,
+                              statusCheckRollup: {
+                                contexts: {
+                                  pageInfo: { hasNextPage: false, endCursor: null },
+                                  nodes: [
+                                    {
+                                      __typename: "StatusContext",
+                                      context: "ci/app-status",
+                                      state: "SUCCESS",
+                                      isRequired: true,
+                                    },
+                                  ],
+                                },
+                              },
+                            },
+                          },
+                        ],
+                      },
+                    },
+                  },
+                },
+              }),
+            stderr: "",
+          };
+        }
+        return { exitCode: 0, stdout: "HTTP/2.0 200 OK\r\n\r\n{}", stderr: "" };
+      },
+    });
+    const statusCtxSnap = await statusCtxClient.getCheckRuns({
+      repo: "BrettHamlin/status-ctx",
+      number: 5,
+      headSha: head,
+      requiredChecks: [{ context: "ci/app-status", integrationId: 12345 }],
+    });
+    expect(statusCtxSnap.state).toBe("green");
+    const dualAppStatusSnap = await statusCtxClient.getCheckRuns({
+      repo: "BrettHamlin/status-ctx",
+      number: 5,
+      headSha: head,
+      requiredChecks: [
+        { context: "ci/app-status", integrationId: 12345 },
+        { context: "ci/app-status", integrationId: 67890 },
+      ],
+    });
+    expect(dualAppStatusSnap.state).toBe("pending");
+    expect(dualAppStatusSnap.missingRequiredChecks).toEqual(["ci/app-status (app 67890)"]);
+
+    // R3 S1 reproduction: App A CheckRun + App A StatusContext(isRequired=true) with PR BLOCKED -> App B MUST stay missing!
+    const crossAppBlocked = evaluateStatusCheckRollup(
+      [
+        { __typename: "CheckRun", name: "ci", status: "COMPLETED", conclusion: "SUCCESS" },
+        { __typename: "StatusContext", context: "ci", state: "SUCCESS" },
+      ],
+      head,
+      head,
+      {
+        mergeStateStatus: "BLOCKED",
+        requiredChecks: [
+          { context: "ci", integrationId: 12345 },
+          { context: "ci", integrationId: 67890 },
+        ],
+        checkRunsWithApp: [
+          { name: "ci", status: "COMPLETED", conclusion: "SUCCESS", appId: 12345, kind: "check_run" },
+          { name: "ci", status: "COMPLETED", conclusion: "SUCCESS", appId: null, isRequired: true, kind: "status_context" },
+        ],
+      },
+    );
+    expect(crossAppBlocked.state).toBe("pending");
+    expect(crossAppBlocked.missingRequiredChecks).toEqual(["ci (app 67890)"]);
+
+    // 4. Sol R1/R2 S2 & S6: paginated rulesets collect page 2 required checks & org `workflows` rules; failing page 2 keeps policy unresolved
+    const pagedRulesClient = new GhPrClient({
+      runGh: (args) => {
+        const ep = args[2] ?? "";
+        if (ep.includes("/rules/branches/") && !ep.includes("page=2")) {
+          return {
+            exitCode: 0,
+            stdout:
+              'HTTP/2.0 200 OK\r\nLink: <https://api.github.com/repos/BrettHamlin/paged/rules/branches/main?per_page=100&page=2>; rel="next"\r\n\r\n[{"type":"workflows","parameters":{"workflows":[{"path":".github/workflows/org.yml","repository_id":1}]}}]',
+            stderr: "",
+          };
+        }
+        if (ep.includes("page=2")) {
+          return {
+            exitCode: 0,
+            stdout:
+              'HTTP/2.0 200 OK\r\n\r\n[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"page2-check","integration_id":15368}]}}]',
+            stderr: "",
+          };
+        }
+        if (ep.includes("/protection/required_status_checks")) {
+          return { exitCode: 1, stdout: 'HTTP/2.0 404 Not Found\r\n\r\n{"message":"Branch not protected"}', stderr: "" };
+        }
+        return { exitCode: 0, stdout: 'HTTP/2.0 200 OK\r\n\r\n{"enabled":false}', stderr: "" };
+      },
+    });
+    const pagedPolicy = await pagedRulesClient.getChecksPolicy({
+      repo: "BrettHamlin/paged",
+      baseBranch: "main",
+      headSha: head,
+    });
+    expect(pagedPolicy.requiredPolicyResolved).toBe(true);
+    expect(pagedPolicy.requiredChecks).toEqual([{ context: "page2-check", integrationId: 15368 }]);
+    expect(pagedPolicy.requiredWorkflowCount).toBe(1);
+
+    // Sol R2/R3 S3: fine-grained token without Administration:read gets 403 on /protection:
+    // - protected=false on branch metadata resolves policy with [].
+    // - protected=true with enabled protection MUST keep policy unresolved (never downgrade app bindings to null).
+    const branchMetaFallbackClient = new GhPrClient({
+      runGh: (args) => {
+        const ep = args[2] ?? "";
+        if (ep.includes("/rules/branches/")) return { exitCode: 0, stdout: "HTTP/2.0 200 OK\r\n\r\n[]", stderr: "" };
+        if (ep.includes("/protection/required_status_checks")) {
+          return { exitCode: 1, stdout: 'HTTP/2.0 403 Forbidden\r\n\r\n{"message":"Resource not accessible by integration"}', stderr: "" };
+        }
+        if (ep === "repos/BrettHamlin/fg/branches/main") {
+          return { exitCode: 0, stdout: 'HTTP/2.0 200 OK\r\n\r\n{"name":"main","protected":false}', stderr: "" };
+        }
+        return { exitCode: 0, stdout: 'HTTP/2.0 200 OK\r\n\r\n{"enabled":false}', stderr: "" };
+      },
+    });
+    const branchMetaPolicy = await branchMetaFallbackClient.getChecksPolicy({
+      repo: "BrettHamlin/fg",
+      baseBranch: "main",
+      headSha: head,
+    });
+    expect(branchMetaPolicy.requiredPolicyResolved).toBe(true);
+    expect(branchMetaPolicy.requiredChecks).toEqual([]);
+
+    const protectedBranchFallbackClient = new GhPrClient({
+      runGh: (args) => {
+        const ep = args[2] ?? "";
+        if (ep.includes("/rules/branches/")) return { exitCode: 0, stdout: "HTTP/2.0 200 OK\r\n\r\n[]", stderr: "" };
+        if (ep.includes("/protection/required_status_checks")) {
+          return { exitCode: 1, stdout: 'HTTP/2.0 403 Forbidden\r\n\r\n{"message":"Resource not accessible by integration"}', stderr: "" };
+        }
+        if (ep === "repos/BrettHamlin/fg-prot/branches/main") {
+          return {
+            exitCode: 0,
+            stdout:
+              'HTTP/2.0 200 OK\r\n\r\n{"name":"main","protected":true,"protection":{"enabled":true,"required_status_checks":{"contexts":["ci"]}}}',
+            stderr: "",
+          };
+        }
+        return { exitCode: 0, stdout: 'HTTP/2.0 200 OK\r\n\r\n{"enabled":false}', stderr: "" };
+      },
+    });
+    const protectedBranchPolicy = await protectedBranchFallbackClient.getChecksPolicy({
+      repo: "BrettHamlin/fg-prot",
+      baseBranch: "main",
+      headSha: head,
+    });
+    expect(protectedBranchPolicy.requiredPolicyResolved).toBe(false);
+
+    const brokenPage2Client = new GhPrClient({
+      runGh: (args) => {
+        const ep = args[2] ?? "";
+        if (ep.includes("/rules/branches/") && !ep.includes("page=2")) {
+          return {
+            exitCode: 0,
+            stdout:
+              'HTTP/2.0 200 OK\r\nLink: <https://api.github.com/repos/BrettHamlin/paged/rules/branches/main?per_page=100&page=2>; rel="next"\r\n\r\n[]',
+            stderr: "",
+          };
+        }
+        if (ep.includes("page=2")) {
+          return { exitCode: 1, stdout: 'HTTP/2.0 403 Forbidden\r\n\r\n{"message":"Resource not accessible"}', stderr: "HTTP 403" };
+        }
+        if (ep.includes("/protection/required_status_checks")) {
+          return { exitCode: 1, stdout: 'HTTP/2.0 404 Not Found\r\n\r\n{"message":"Branch not protected"}', stderr: "" };
+        }
+        return { exitCode: 0, stdout: 'HTTP/2.0 200 OK\r\n\r\n{"enabled":false}', stderr: "" };
+      },
+    });
+    const brokenPage2Policy = await brokenPage2Client.getChecksPolicy({
+      repo: "BrettHamlin/paged",
+      baseBranch: "main",
+      headSha: head,
+    });
+    expect(brokenPage2Policy.requiredPolicyResolved).toBe(false);
+  });
+
+  test("Fix F (pipeline — grace window, unresolved policy, and late failing check)", async () => {
+    const otherHead = "b".repeat(40);
+    // Pipeline E2E with no configured checks: passes after emptyChecksGraceMs (NOT 30-min timeout) and merges!
+    const caseDir = join(tmpDir, "fix-f-empty-checks");
+    const repoDir = join(caseDir, "repo");
+    const baseSha = initGitRepo(repoDir);
+    runGit(["checkout", "-b", "feat/fix-f-empty"], repoDir);
+    const headSha = commitFile(repoDir, "doc.md", "docs update\n", "docs update");
+    const mergeCommitSha = "f".repeat(40);
+    const fakeT3 = startFakeT3Server({
+      outputHandler: (args) => {
+        const title = String(args.title ?? "");
+        if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+          return { status: "no_contract", oracle_command: null, rules: [], reason: "Docs only." };
+        }
+        return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: headSha, findings: [] };
+      },
+    });
+    try {
+      const stateNoCi = join(caseDir, "state-no-ci");
+      const initNoCi = initializeRun({
+        requestBytes: Buffer.from("Update docs.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/no-ci-repo",
+        baseSha,
+        baseBranch: "main",
+        proofCommands: ["true"],
+        projectId: "proj-no-ci",
+        stateDir: stateNoCi,
+        mcpUrl: fakeT3.mcpUrl,
+        mode: "full",
+      });
+      // 1. Controlled clock: grace timer MUST NOT start before headObserved and MUST NOT pass before emptyChecksGraceMs!
+      let graceClock = 1_000_000;
+      const graceSleeps: number[] = [];
+      let headLagPolls = 0;
+      let gracePassClockAtMerge = -1;
+      const noCiPrClient: PrClient = {
+        ...new FakePrClient(),
+        async findExistingPr() {
+          return null;
+        },
+        async createPr(input) {
+          return { number: 7, url: `https://github.com/${input.repo}/pull/7`, state: "OPEN", headSha };
+        },
+        async updatePr(input) {
+          return { number: input.number, url: `https://github.com/${input.repo}/pull/${input.number}`, state: "OPEN", headSha };
+        },
+        async getPr(query) {
+          return { number: query.number, url: `https://github.com/${query.repo}/pull/${query.number}`, state: "OPEN", headSha };
+        },
+        async getChecksPolicy(): Promise<RepoChecksPolicy> {
+          return {
+            requiredChecks: [],
+            requiredPolicyResolved: true,
+            actionsEnabled: false,
+            activeWorkflowCount: 0,
+          };
+        },
+        async getCheckRuns(query): Promise<PrChecksSnapshot> {
+          headLagPolls += 1;
+          // Poll 1 (t=1_000_000): stale headSha (headObserved=false). Grace MUST NOT start here!
+          if (headLagPolls === 1) {
+            return evaluateStatusCheckRollup([], query.headSha, otherHead);
+          }
+          return evaluateStatusCheckRollup([], query.headSha, query.headSha, {
+            requiredChecks: query.requiredChecks,
+          });
+        },
+      };
+      const noCiFinal = await runPipeline(initNoCi.runId, {
+        stateDir: stateNoCi,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        issueFiler: new InMemoryIssueFiler(),
+        prClient: noCiPrClient,
+        mergeRunner: {
+          async mergePr() {
+            gracePassClockAtMerge = graceClock;
+            return { merged: true, mergeCommitSha, method: "merge", alreadyMerged: false };
+          },
+        },
+        pushBranch: () => undefined,
+        buildRunner: () => ({ headSha, branch: "feat/fix-f-empty", baseBranch: "main" }),
+        integrityScanner: () => ({ flags: [] }),
+        nowMsFn: () => graceClock,
+        sleepMsFn: async (ms) => {
+          graceSleeps.push(ms);
+          graceClock += ms;
+        },
+        ciPollIntervalMs: 20_000,
+        emptyChecksGraceMs: 60_000,
+        ciTimeoutMs: 1_800_000,
+      });
+      expect(noCiFinal.status).toBe("completed");
+      expect(noCiFinal.merge?.mergeCommitSha).toBe(mergeCommitSha);
+      expect(graceSleeps).toEqual([20_000, 20_000, 20_000, 20_000]);
+      expect(gracePassClockAtMerge).toBe(1_080_000);
+      expect(headLagPolls).toBe(6);
+
+      // 2. Unresolved required-check policy (403/ambiguous 404): MUST NOT pass empty checks!
+      const stateUnknown = join(caseDir, "state-unknown-policy");
+      const initUnknown = initializeRun({
+        requestBytes: Buffer.from("Update docs (unknown policy).\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/unknown-policy",
+        baseSha,
+        baseBranch: "main",
+        proofCommands: ["true"],
+        projectId: "proj-unknown",
+        stateDir: stateUnknown,
+        mcpUrl: fakeT3.mcpUrl,
+        mode: "full",
+      });
+      const unknownPrClient: PrClient = {
+        ...noCiPrClient,
+        async getChecksPolicy(): Promise<RepoChecksPolicy> {
+          return {
+            requiredChecks: [],
+            requiredPolicyResolved: false,
+            diagnostic: "branch protection ambiguous 404",
+          };
+        },
+        async getCheckRuns(query): Promise<PrChecksSnapshot> {
+          return evaluateStatusCheckRollup([], query.headSha, query.headSha);
+        },
+      };
+      let unknownClock = 2_000_000;
+      const unknownStopped = await runPipeline(initUnknown.runId, {
+        stateDir: stateUnknown,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        issueFiler: new InMemoryIssueFiler(),
+        prClient: unknownPrClient,
+        mergeRunner: {
+          async mergePr() {
+            throw new Error("must not merge when required-check policy is unresolved");
+          },
+        },
+        pushBranch: () => undefined,
+        buildRunner: () => ({ headSha, branch: "feat/fix-f-empty", baseBranch: "main" }),
+        integrityScanner: () => ({ flags: [] }),
+        nowMsFn: () => unknownClock,
+        sleepMsFn: async (ms) => {
+          unknownClock += ms;
+        },
+        ciPollIntervalMs: 30_000,
+        emptyChecksGraceMs: 60_000,
+        ciTimeoutMs: 120_000,
+      });
+      expect(unknownStopped.status).toBe("stopped");
+      expect(unknownStopped.runStopped?.stopReason).toBe("ci_wait_timeout");
+      expect(unknownStopped.runStopped?.question).toContain("required-check policy unresolved");
+      expect(unknownClock).toBe(2_120_000);
+
+      // 3. Late failing check appearing right before merge is caught by pre-merge recheck!
+      const stateLate = join(caseDir, "state-late-check");
+      const initLate = initializeRun({
+        requestBytes: Buffer.from("Update docs (late check).\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/late-check-repo",
+        baseSha,
+        baseBranch: "main",
+        proofCommands: ["true"],
+        projectId: "proj-late",
+        stateDir: stateLate,
+        mcpUrl: fakeT3.mcpUrl,
+        mode: "full",
+      });
+      let lateCheckActive = false;
+      let lateClock = 3_000_000;
+      const latePrClient: PrClient = {
+        ...noCiPrClient,
+        async getCheckRuns(query): Promise<PrChecksSnapshot> {
+          if (!lateCheckActive) {
+            return evaluateStatusCheckRollup([], query.headSha, query.headSha);
+          }
+          return evaluateStatusCheckRollup(
+            [{ name: "external-bot", status: "COMPLETED", conclusion: "FAILURE" }],
+            query.headSha,
+            query.headSha,
+          );
+        },
+      };
+      let lateErr: unknown;
+      try {
+        await runPipeline(initLate.runId, {
+          stateDir: stateLate,
+          mcpUrl: fakeT3.mcpUrl,
+          token: fakeT3.token,
+          issueFiler: new InMemoryIssueFiler(),
+          prClient: latePrClient,
+          mergeRunner: {
+            async mergePr() {
+              throw new Error("must not merge when pre-merge recheck sees failing check");
+            },
+          },
+          pushBranch: () => undefined,
+          buildRunner: () => ({ headSha, branch: "feat/fix-f-empty", baseBranch: "main" }),
+          integrityScanner: () => ({ flags: [] }),
+          onCheckpoint: (pt) => {
+            if (pt === "after_stage:ci_wait") lateCheckActive = true;
+          },
+          nowMsFn: () => lateClock,
+          sleepMsFn: async (ms) => {
+            lateClock += ms;
+          },
+          ciPollIntervalMs: 30_000,
+          emptyChecksGraceMs: 60_000,
+          ciTimeoutMs: 600_000,
+        });
+      } catch (err) {
+        lateErr = err;
+      }
+      expect(lateErr).toBeInstanceOf(MergeChecksNotReadyError);
+      expect((lateErr as MergeChecksNotReadyError).checksLine).toBe("FAIL checks: failing: external-bot (FAILURE)");
+    } finally {
+      fakeT3.stop();
+    }
+  });
+
+  test("Fix F (pipeline — general GitHub API retry rule, pre-merge revalidation, and org workflows)", async () => {
+    const caseDir = join(tmpDir, "fix-f-reval-checks");
+    const repoDir = join(caseDir, "repo");
+    const baseSha = initGitRepo(repoDir);
+    runGit(["checkout", "-b", "feat/fix-f-empty"], repoDir);
+    const headSha = commitFile(repoDir, "doc.md", "docs update\n", "docs update");
+    const mergeCommitSha = "f".repeat(40);
+    const fakeT3 = startFakeT3Server({
+      outputHandler: (args) => {
+        const title = String(args.title ?? "");
+        if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+          return { status: "no_contract", oracle_command: null, rules: [], reason: "Docs only." };
+        }
+        return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: headSha, findings: [] };
+      },
+    });
+    const noCiPrClient: PrClient = {
+      ...new FakePrClient(),
+      async findExistingPr() {
+        return null;
+      },
+      async createPr(input) {
+        return { number: 7, url: `https://github.com/${input.repo}/pull/7`, state: "OPEN", headSha };
+      },
+      async updatePr(input) {
+        return { number: input.number, url: `https://github.com/${input.repo}/pull/${input.number}`, state: "OPEN", headSha };
+      },
+      async getPr(query) {
+        return { number: query.number, url: `https://github.com/${query.repo}/pull/${query.number}`, state: "OPEN", headSha };
+      },
+      async getChecksPolicy(): Promise<RepoChecksPolicy> {
+        return {
+          requiredChecks: [],
+          requiredPolicyResolved: true,
+          actionsEnabled: false,
+          activeWorkflowCount: 0,
+        };
+      },
+      async getCheckRuns(query): Promise<PrChecksSnapshot> {
+        return evaluateStatusCheckRollup([], query.headSha, query.headSha, {
+          requiredChecks: query.requiredChecks,
+        });
+      },
+    };
+    try {
+      // 1. General GitHub API error/rate-limit rule: bounded exponential-backoff retry (5 tries, capped at 2 min),
+      //    recovers on transient error, and stops cleanly with a clear reason once retries are exhausted.
+      const stateRetryOk = join(caseDir, "state-gh-retry-ok");
+      const initRetryOk = initializeRun({
+        requestBytes: Buffer.from("Test transient GitHub API error recovery.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/gh-retry-ok",
+        baseSha,
+        baseBranch: "main",
+        proofCommands: ["true"],
+        projectId: "proj-retry-ok",
+        stateDir: stateRetryOk,
+        mcpUrl: fakeT3.mcpUrl,
+        mode: "full",
+      });
+      let retryOkClock = 4_000_000;
+      const retryOkSleeps: number[] = [];
+      let transientFails = 0;
+      const retryOkFinal = await runPipeline(initRetryOk.runId, {
+        stateDir: stateRetryOk,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        issueFiler: new InMemoryIssueFiler(),
+        prClient: {
+          ...noCiPrClient,
+          async getChecksPolicy(): Promise<RepoChecksPolicy> {
+            if (transientFails < 2) {
+              transientFails += 1;
+              throw new GitHubApiError("HTTP 429 API rate limit exceeded", 429);
+            }
+            return { requiredChecks: [], requiredPolicyResolved: false, diagnostic: "403 classic protection" };
+          },
+          async getCheckRuns(query): Promise<PrChecksSnapshot> {
+            return evaluateStatusCheckRollup(
+              [{ name: "ci", status: "COMPLETED", conclusion: "SUCCESS" }],
+              query.headSha,
+              query.headSha,
+              { mergeStateStatus: "CLEAN" },
+            );
+          },
+        },
+        mergeRunner: {
+          async mergePr() {
+            return { merged: true, mergeCommitSha, method: "merge", alreadyMerged: false };
+          },
+        },
+        pushBranch: () => undefined,
+        buildRunner: () => ({ headSha, branch: "feat/fix-f-empty", baseBranch: "main" }),
+        integrityScanner: () => ({ flags: [] }),
+        nowMsFn: () => retryOkClock,
+        sleepMsFn: async (ms) => {
+          retryOkSleeps.push(ms);
+          retryOkClock += ms;
+        },
+        ciPollIntervalMs: 1_000,
+        emptyChecksGraceMs: 60_000,
+        ciTimeoutMs: 600_000,
+      });
+      expect(retryOkFinal.status).toBe("completed");
+      expect(retryOkFinal.merge?.mergeCommitSha).toBe(mergeCommitSha);
+      expect(retryOkSleeps).toEqual([2_000, 4_000]);
+
+      const stateRetryFail = join(caseDir, "state-gh-retry-fail");
+      const initRetryFail = initializeRun({
+        requestBytes: Buffer.from("Test persistent GitHub API error stop.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/gh-retry-fail",
+        baseSha,
+        baseBranch: "main",
+        proofCommands: ["true"],
+        projectId: "proj-retry-fail",
+        stateDir: stateRetryFail,
+        mcpUrl: fakeT3.mcpUrl,
+        mode: "full",
+      });
+      let retryFailClock = 4_500_000;
+      const retryFailSleeps: number[] = [];
+      let retryFailAttempts = 0;
+      const retryFailStopped = await runPipeline(initRetryFail.runId, {
+        stateDir: stateRetryFail,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        issueFiler: new InMemoryIssueFiler(),
+        prClient: {
+          ...noCiPrClient,
+          async getChecksPolicy(): Promise<RepoChecksPolicy> {
+            retryFailAttempts += 1;
+            throw new GitHubApiError("HTTP 503 Service Unavailable", 503);
+          },
+        },
+        mergeRunner: {
+          async mergePr() {
+            throw new Error("must not merge after GitHub API retries are exhausted");
+          },
+        },
+        pushBranch: () => undefined,
+        buildRunner: () => ({ headSha, branch: "feat/fix-f-empty", baseBranch: "main" }),
+        integrityScanner: () => ({ flags: [] }),
+        nowMsFn: () => retryFailClock,
+        sleepMsFn: async (ms) => {
+          retryFailSleeps.push(ms);
+          retryFailClock += ms;
+        },
+        ciPollIntervalMs: 1_000,
+        emptyChecksGraceMs: 60_000,
+        ciTimeoutMs: 600_000,
+      });
+      expect(retryFailStopped.status).toBe("stopped");
+      expect(retryFailStopped.runStopped?.stopReason).toBe("github_api_error");
+      expect(retryFailStopped.runStopped?.question).toContain("HTTP 503 Service Unavailable");
+      expect(retryFailAttempts).toBe(5);
+      expect(retryFailSleeps).toEqual([2_000, 4_000, 8_000, 16_000]);
+
+      // 2. Pre-merge revalidation: pending check returns to ci_wait -> fresh green revalidation -> merge;
+      //    repeated oscillation stops at shared revalidation deadline.
+      const stateReval = join(caseDir, "state-premerge-reval");
+      const initReval = initializeRun({
+        requestBytes: Buffer.from("Test pre-merge revalidation.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/reval-repo",
+        baseSha,
+        baseBranch: "main",
+        proofCommands: ["true"],
+        projectId: "proj-reval",
+        stateDir: stateReval,
+        mcpUrl: fakeT3.mcpUrl,
+        mode: "full",
+      });
+      let revalClock = 5_000_000;
+      const revalTimeline: string[] = [];
+      let inPreMerge = false;
+      let preMergePendingInjected = false;
+      let rewaitPendingInjected = false;
+      const revalFinal = await runPipeline(initReval.runId, {
+        stateDir: stateReval,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        issueFiler: new InMemoryIssueFiler(),
+        prClient: {
+          ...noCiPrClient,
+          async getCheckRuns(query): Promise<PrChecksSnapshot> {
+            if (inPreMerge && !preMergePendingInjected) {
+              preMergePendingInjected = true;
+              revalTimeline.push(`reval:pending@${revalClock}`);
+              return evaluateStatusCheckRollup(
+                [{ name: "late-check", status: "IN_PROGRESS", conclusion: null }],
+                query.headSha,
+                query.headSha,
+                { mergeStateStatus: "BLOCKED" },
+              );
+            }
+            if (preMergePendingInjected && !rewaitPendingInjected) {
+              rewaitPendingInjected = true;
+              revalTimeline.push(`rewait:pending@${revalClock}`);
+              return evaluateStatusCheckRollup(
+                [{ name: "late-check", status: "IN_PROGRESS", conclusion: null }],
+                query.headSha,
+                query.headSha,
+                { mergeStateStatus: "BLOCKED" },
+              );
+            }
+            revalTimeline.push(`${inPreMerge ? "reval:green" : "ci:green"}@${revalClock}`);
+            return evaluateStatusCheckRollup(
+              [{ name: "ci", status: "COMPLETED", conclusion: "SUCCESS" }],
+              query.headSha,
+              query.headSha,
+              { mergeStateStatus: "CLEAN" },
+            );
+          },
+        },
+        mergeRunner: {
+          async mergePr() {
+            revalTimeline.push(`merge@${revalClock}`);
+            return { merged: true, mergeCommitSha, method: "merge", alreadyMerged: false };
+          },
+        },
+        pushBranch: () => undefined,
+        buildRunner: () => ({ headSha, branch: "feat/fix-f-empty", baseBranch: "main" }),
+        integrityScanner: () => ({ flags: [] }),
+        onCheckpoint: (pt) => {
+          if (pt === "before_stage:merge") inPreMerge = true;
+          if (pt === "before_stage:ci_wait") inPreMerge = false;
+          if (pt === "after_stage:ci_wait" && preMergePendingInjected) inPreMerge = true;
+        },
+        nowMsFn: () => revalClock,
+        sleepMsFn: async (ms) => {
+          revalTimeline.push(`sleep:${ms}`);
+          revalClock += ms;
+        },
+        ciPollIntervalMs: 1_000,
+        emptyChecksGraceMs: 60_000,
+        ciTimeoutMs: 60_000,
+      });
+      expect(revalFinal.status).toBe("completed");
+      expect(revalFinal.merge?.mergeCommitSha).toBe(mergeCommitSha);
+      expect(revalTimeline).toEqual([
+        "ci:green@5000000",
+        "reval:pending@5000000",
+        "sleep:1000",
+        "rewait:pending@5001000",
+        "sleep:1000",
+        "ci:green@5002000",
+        "reval:green@5002000",
+        "merge@5002000",
+      ]);
+
+      // 3. Org `workflows` ruleset (requiredWorkflowCount > 0) blocks empty rollup pass after grace window.
+      const stateOrgWf = join(caseDir, "state-org-wf");
+      const initOrgWf = initializeRun({
+        requestBytes: Buffer.from("Test required org workflows.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/org-wf-repo",
+        baseSha,
+        baseBranch: "main",
+        proofCommands: ["true"],
+        projectId: "proj-org-wf",
+        stateDir: stateOrgWf,
+        mcpUrl: fakeT3.mcpUrl,
+        mode: "full",
+      });
+      let wfClock = 6_000_000;
+      const orgWfStopped = await runPipeline(initOrgWf.runId, {
+        stateDir: stateOrgWf,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        issueFiler: new InMemoryIssueFiler(),
+        prClient: {
+          ...noCiPrClient,
+          async getChecksPolicy(): Promise<RepoChecksPolicy> {
+            return {
+              requiredChecks: [],
+              requiredPolicyResolved: true,
+              requiredWorkflowCount: 1,
+              actionsEnabled: true,
+              activeWorkflowCount: 1,
+            };
+          },
+          async getCheckRuns(query): Promise<PrChecksSnapshot> {
+            return evaluateStatusCheckRollup([], query.headSha, query.headSha);
+          },
+        },
+        mergeRunner: {
+          async mergePr() {
+            throw new Error("must not merge empty rollup when org workflows rule is active");
+          },
+        },
+        pushBranch: () => undefined,
+        buildRunner: () => ({ headSha, branch: "feat/fix-f-empty", baseBranch: "main" }),
+        integrityScanner: () => ({ flags: [] }),
+        nowMsFn: () => wfClock,
+        sleepMsFn: async (ms) => {
+          wfClock += ms;
+        },
+        ciPollIntervalMs: 30_000,
+        emptyChecksGraceMs: 60_000,
+        ciTimeoutMs: 120_000,
+      });
+      expect(orgWfStopped.status).toBe("stopped");
+      expect(orgWfStopped.runStopped?.stopReason).toBe("ci_wait_timeout");
+      expect(orgWfStopped.runStopped?.question).toContain("required org workflow(s)");
+    } finally {
+      fakeT3.stop();
+    }
+  });
+
+  test("Fix F (pipeline — pre-merge oscillation and CI deadline boundaries)", async () => {
+    const caseDir = join(tmpDir, "fix-f-deadlines");
+    const repoDir = join(caseDir, "repo");
+    const baseSha = initGitRepo(repoDir);
+    runGit(["checkout", "-b", "feat/fix-f-deadlines"], repoDir);
+    const headSha = commitFile(repoDir, "doc.md", "docs deadlines\n", "docs deadlines");
+    const fakeT3 = startFakeT3Server({
+      outputHandler: (args) => {
+        const title = String(args.title ?? "");
+        if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+          return { status: "no_contract", oracle_command: null, rules: [], reason: "Docs only." };
+        }
+        return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: headSha, findings: [] };
+      },
+    });
+    const basePrClient: PrClient = {
+      ...new FakePrClient(),
+      async findExistingPr() {
+        return null;
+      },
+      async createPr(input) {
+        return { number: 9, url: `https://github.com/${input.repo}/pull/9`, state: "OPEN", headSha };
+      },
+      async updatePr(input) {
+        return { number: input.number, url: `https://github.com/${input.repo}/pull/${input.number}`, state: "OPEN", headSha };
+      },
+      async getPr(query) {
+        return { number: query.number, url: `https://github.com/${query.repo}/pull/${query.number}`, state: "OPEN", headSha };
+      },
+      async getChecksPolicy(): Promise<RepoChecksPolicy> {
+        return { requiredChecks: [], requiredPolicyResolved: true, actionsEnabled: false, activeWorkflowCount: 0 };
+      },
+      async getCheckRuns(query): Promise<PrChecksSnapshot> {
+        return evaluateStatusCheckRollup(
+          [{ name: "ci", status: "COMPLETED", conclusion: "SUCCESS" }],
+          query.headSha,
+          query.headSha,
+          { mergeStateStatus: "CLEAN" },
+        );
+      },
+    };
+    try {
+      // 1. Repeated pre-merge pending / ci_wait green oscillation stops at shared revalidation deadline.
+      const stateOsc = join(caseDir, "state-osc");
+      const initOsc = initializeRun({
+        requestBytes: Buffer.from("Oscillation deadline.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/osc-repo",
+        baseSha,
+        baseBranch: "main",
+        proofCommands: ["true"],
+        projectId: "proj-osc",
+        stateDir: stateOsc,
+        mcpUrl: fakeT3.mcpUrl,
+        mode: "full",
+      });
+      let oscClock = 5_000_000;
+      let oscInMerge = false;
+      const oscStopped = await runPipeline(initOsc.runId, {
+        stateDir: stateOsc,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        issueFiler: new InMemoryIssueFiler(),
+        prClient: {
+          ...basePrClient,
+          async getCheckRuns(query): Promise<PrChecksSnapshot> {
+            if (oscInMerge) {
+              return evaluateStatusCheckRollup(
+                [{ name: "flapping", status: "IN_PROGRESS", conclusion: null }],
+                query.headSha,
+                query.headSha,
+                { mergeStateStatus: "BLOCKED" },
+              );
+            }
+            return basePrClient.getCheckRuns(query);
+          },
+        },
+        mergeRunner: {
+          async mergePr() {
+            throw new Error("must not merge while pre-merge revalidation oscillates pending");
+          },
+        },
+        pushBranch: () => undefined,
+        buildRunner: () => ({ headSha, branch: "feat/fix-f-deadlines", baseBranch: "main" }),
+        integrityScanner: () => ({ flags: [] }),
+        onCheckpoint: (pt) => {
+          if (pt === "before_stage:merge" || pt === "after_stage:ci_wait") oscInMerge = true;
+          if (pt === "before_stage:ci_wait") oscInMerge = false;
+        },
+        nowMsFn: () => oscClock,
+        sleepMsFn: async (ms) => {
+          oscClock += ms;
+        },
+        ciPollIntervalMs: 10_000,
+        emptyChecksGraceMs: 60_000,
+        ciTimeoutMs: 30_000,
+      });
+      expect(oscStopped.status).toBe("stopped");
+      expect(oscStopped.runStopped?.stopReason).toBe("ci_wait_timeout");
+      expect(oscClock).toBe(5_030_000);
+
+      // 2. Pre-merge recheck finishing after shared deadline stops instead of merging.
+      const stateLateFinish = join(caseDir, "state-late-finish");
+      const initLateFinish = initializeRun({
+        requestBytes: Buffer.from("Slow pre-merge check.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/slow-reval",
+        baseSha,
+        baseBranch: "main",
+        proofCommands: ["true"],
+        projectId: "proj-slow-reval",
+        stateDir: stateLateFinish,
+        mcpUrl: fakeT3.mcpUrl,
+        mode: "full",
+      });
+      let slowClock = 5_500_000;
+      let slowInMerge = false;
+      let slowRevalCount = 0;
+      const slowStopped = await runPipeline(initLateFinish.runId, {
+        stateDir: stateLateFinish,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        issueFiler: new InMemoryIssueFiler(),
+        prClient: {
+          ...basePrClient,
+          async getCheckRuns(query): Promise<PrChecksSnapshot> {
+            if (slowInMerge) {
+              slowRevalCount += 1;
+              if (slowRevalCount === 1) {
+                return evaluateStatusCheckRollup(
+                  [{ name: "late", status: "IN_PROGRESS", conclusion: null }],
+                  query.headSha,
+                  query.headSha,
+                  { mergeStateStatus: "BLOCKED" },
+                );
+              }
+              slowClock += 15_000;
+            }
+            return basePrClient.getCheckRuns(query);
+          },
+        },
+        mergeRunner: {
+          async mergePr() {
+            throw new Error("must not merge when pre-merge check finishes past revalidation deadline");
+          },
+        },
+        pushBranch: () => undefined,
+        buildRunner: () => ({ headSha, branch: "feat/fix-f-deadlines", baseBranch: "main" }),
+        integrityScanner: () => ({ flags: [] }),
+        onCheckpoint: (pt) => {
+          if (pt === "before_stage:merge" || pt === "after_stage:ci_wait") slowInMerge = true;
+          if (pt === "before_stage:ci_wait") slowInMerge = false;
+        },
+        nowMsFn: () => slowClock,
+        sleepMsFn: async (ms) => {
+          slowClock += ms;
+        },
+        ciPollIntervalMs: 10_000,
+        emptyChecksGraceMs: 60_000,
+        ciTimeoutMs: 20_000,
+      });
+      expect(slowStopped.status).toBe("stopped");
+      expect(slowStopped.runStopped?.stopReason).toBe("ci_wait_timeout");
+      expect(slowClock).toBe(5_525_000);
+
+      // 3. Policy lookup returning at deadline stops with zero getCheckRuns calls.
+      const stateSlowPolicy = join(caseDir, "state-slow-policy");
+      const initSlowPolicy = initializeRun({
+        requestBytes: Buffer.from("Slow policy at deadline.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/slow-policy",
+        baseSha,
+        baseBranch: "main",
+        proofCommands: ["true"],
+        projectId: "proj-slow-pol",
+        stateDir: stateSlowPolicy,
+        mcpUrl: fakeT3.mcpUrl,
+        mode: "full",
+      });
+      let slowPolClock = 7_000_000;
+      let slowPolCheckCalls = 0;
+      const slowPolStopped = await runPipeline(initSlowPolicy.runId, {
+        stateDir: stateSlowPolicy,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        issueFiler: new InMemoryIssueFiler(),
+        prClient: {
+          ...basePrClient,
+          async getChecksPolicy(): Promise<RepoChecksPolicy> {
+            slowPolClock += 10_000;
+            return { requiredChecks: [], requiredPolicyResolved: true, actionsEnabled: false, activeWorkflowCount: 0 };
+          },
+          async getCheckRuns(query): Promise<PrChecksSnapshot> {
+            slowPolCheckCalls += 1;
+            return basePrClient.getCheckRuns(query);
+          },
+        },
+        mergeRunner: {
+          async mergePr() {
+            throw new Error("must not merge when policy lookup returns at deadline");
+          },
+        },
+        pushBranch: () => undefined,
+        buildRunner: () => ({ headSha, branch: "feat/fix-f-deadlines", baseBranch: "main" }),
+        integrityScanner: () => ({ flags: [] }),
+        nowMsFn: () => slowPolClock,
+        sleepMsFn: async (ms) => {
+          slowPolClock += ms;
+        },
+        ciPollIntervalMs: 1_000,
+        emptyChecksGraceMs: 60_000,
+        ciTimeoutMs: 10_000,
+      });
+      expect(slowPolStopped.status).toBe("stopped");
+      expect(slowPolStopped.runStopped?.stopReason).toBe("ci_wait_timeout");
+      expect(slowPolCheckCalls).toBe(0);
+
+      // 4. Revalidation check returning at shared deadline stops with zero merge-reentry getPr calls.
+      const stateReentry = join(caseDir, "state-reentry-deadline");
+      const initReentry = initializeRun({
+        requestBytes: Buffer.from("Revalidation at shared deadline.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/reentry-dl",
+        baseSha,
+        baseBranch: "main",
+        proofCommands: ["true"],
+        projectId: "proj-reentry",
+        stateDir: stateReentry,
+        mcpUrl: fakeT3.mcpUrl,
+        mode: "full",
+      });
+      let reentryClock = 8_000_000;
+      let inMergeStage = false;
+      let sawPreMergePending = false;
+      let mergeGetPrCalls = 0;
+      const reentryStopped = await runPipeline(initReentry.runId, {
+        stateDir: stateReentry,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        issueFiler: new InMemoryIssueFiler(),
+        prClient: {
+          ...basePrClient,
+          async getPr(query) {
+            if (inMergeStage) mergeGetPrCalls += 1;
+            return basePrClient.getPr(query);
+          },
+          async getCheckRuns(query): Promise<PrChecksSnapshot> {
+            if (inMergeStage && !sawPreMergePending) {
+              sawPreMergePending = true;
+              return evaluateStatusCheckRollup(
+                [{ name: "late", status: "IN_PROGRESS", conclusion: null }],
+                query.headSha,
+                query.headSha,
+                { mergeStateStatus: "BLOCKED" },
+              );
+            }
+            if (sawPreMergePending) {
+              reentryClock = 8_010_000;
+            }
+            return basePrClient.getCheckRuns(query);
+          },
+        },
+        mergeRunner: {
+          async mergePr() {
+            throw new Error("must not merge when revalidation check returns at shared deadline");
+          },
+        },
+        pushBranch: () => undefined,
+        buildRunner: () => ({ headSha, branch: "feat/fix-f-deadlines", baseBranch: "main" }),
+        integrityScanner: () => ({ flags: [] }),
+        onCheckpoint: (pt) => {
+          if (pt === "before_stage:merge") inMergeStage = true;
+        },
+        nowMsFn: () => reentryClock,
+        sleepMsFn: async (ms) => {
+          reentryClock += ms;
+        },
+        ciPollIntervalMs: 1_000,
+        emptyChecksGraceMs: 60_000,
+        ciTimeoutMs: 10_000,
+      });
+      expect(reentryStopped.status).toBe("stopped");
+      expect(reentryStopped.runStopped?.stopReason).toBe("ci_wait_timeout");
+      expect(mergeGetPrCalls).toBe(2);
     } finally {
       fakeT3.stop();
     }

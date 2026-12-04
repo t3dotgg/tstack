@@ -6,6 +6,30 @@ import type { CiCheckItemRecord, ReplayedRunState } from "./journal.ts";
 import { FULL_SHA_RE } from "./schemas.ts";
 
 export const OWNER_DECISION_SCOPE_NOTE = "owner decision 2026-12-03: isolation and anti-tamper deferred" as const;
+export const DEFAULT_EMPTY_CHECKS_GRACE_MS = 60_000;
+
+export class GitHubApiError extends Error {
+  readonly status?: number | null;
+  constructor(message: string, status?: number | null) {
+    super(message);
+    this.name = "GitHubApiError";
+    this.status = status;
+  }
+}
+
+export interface RequiredStatusCheck {
+  readonly context: string;
+  readonly integrationId?: number | null;
+}
+
+export interface RepoChecksPolicy {
+  readonly requiredChecks: ReadonlyArray<RequiredStatusCheck>;
+  readonly requiredPolicyResolved: boolean;
+  readonly requiredWorkflowCount?: number;
+  readonly actionsEnabled?: boolean;
+  readonly activeWorkflowCount?: number;
+  readonly diagnostic?: string;
+}
 
 export type PullRequestState = "OPEN" | "CLOSED" | "MERGED";
 export type MergeMethod = "merge" | "squash" | "rebase";
@@ -77,11 +101,16 @@ export class MergePrecheckRefusedError extends Error {
   }
 }
 
+export const PR_READY_MERGE_STATES = new Set(["CLEAN", "UNSTABLE", "HAS_HOOKS"]);
+
 export interface PrChecksSnapshot {
   readonly headSha: string;
   readonly state: "pending" | "green" | "failed";
   readonly checks: ReadonlyArray<CiCheckItemRecord>;
   readonly failingChecks: ReadonlyArray<string>;
+  readonly missingRequiredChecks?: ReadonlyArray<string>;
+  readonly headObserved?: boolean;
+  readonly mergeStateStatus?: string;
   readonly summary: string;
 }
 
@@ -114,7 +143,13 @@ export interface PrClient {
     readonly repo: string;
     readonly number: number;
     readonly headSha: string;
+    readonly requiredChecks?: ReadonlyArray<RequiredStatusCheck>;
   }): Promise<PrChecksSnapshot>;
+  getChecksPolicy?(query: {
+    readonly repo: string;
+    readonly baseBranch: string;
+    readonly headSha: string;
+  }): Promise<RepoChecksPolicy>;
 }
 
 export interface MergePrInput {
@@ -253,18 +288,57 @@ function parsePullRequestJson(raw: unknown): ParsedPrDetails {
   };
 }
 
+function extractItemAppId(item: Record<string, unknown>): number | null {
+  if (typeof item.integrationId === "number" && Number.isInteger(item.integrationId)) return item.integrationId;
+  if (typeof item.appId === "number" && Number.isInteger(item.appId)) return item.appId;
+  if (typeof item.app === "object" && item.app !== null && !Array.isArray(item.app)) {
+    const app = item.app as Record<string, unknown>;
+    if (typeof app.id === "number" && Number.isInteger(app.id)) return app.id;
+    if (typeof app.databaseId === "number" && Number.isInteger(app.databaseId)) return app.databaseId;
+  }
+  if (typeof item.checkSuite === "object" && item.checkSuite !== null && !Array.isArray(item.checkSuite)) {
+    const cs = item.checkSuite as Record<string, unknown>;
+    if (typeof cs.app === "object" && cs.app !== null && !Array.isArray(cs.app)) {
+      const app = cs.app as Record<string, unknown>;
+      if (typeof app.databaseId === "number" && Number.isInteger(app.databaseId)) return app.databaseId;
+      if (typeof app.id === "number" && Number.isInteger(app.id)) return app.id;
+    }
+  }
+  return null;
+}
+
+export interface EvaluatedCheckRunWithApp {
+  readonly name: string;
+  readonly status: string;
+  readonly conclusion?: string | null;
+  readonly appId: number | null;
+  readonly isRequired?: boolean;
+  readonly kind?: "check_run" | "status_context";
+}
+
 export function evaluateStatusCheckRollup(
   rollupRaw: unknown,
   expectedHeadSha: string,
   observedHeadSha?: string,
-  opts?: { readonly allowEmptyChecks?: boolean },
+  opts?: {
+    readonly allowEmptyChecks?: boolean;
+    readonly requiredChecks?: ReadonlyArray<RequiredStatusCheck>;
+    readonly checkRunsWithApp?: ReadonlyArray<EvaluatedCheckRunWithApp>;
+    readonly mergeStateStatus?: string;
+  },
 ): PrChecksSnapshot {
+  const mergeStateStatus =
+    typeof opts?.mergeStateStatus === "string" && opts.mergeStateStatus.trim()
+      ? opts.mergeStateStatus.trim().toUpperCase()
+      : undefined;
   if (!observedHeadSha || !FULL_SHA_RE.test(observedHeadSha)) {
     return {
       headSha: expectedHeadSha,
       state: "pending",
       checks: [],
       failingChecks: [],
+      headObserved: false,
+      ...(mergeStateStatus ? { mergeStateStatus } : {}),
       summary: `Waiting for PR headRefOid to report expected commit ${expectedHeadSha.slice(0, 12)}.`,
     };
   }
@@ -274,6 +348,8 @@ export function evaluateStatusCheckRollup(
       state: "pending",
       checks: [],
       failingChecks: [],
+      headObserved: false,
+      ...(mergeStateStatus ? { mergeStateStatus } : {}),
       summary: `Waiting for PR head to advance from ${observedHeadSha.slice(0, 12)} to ${expectedHeadSha.slice(0, 12)}.`,
     };
   }
@@ -281,6 +357,14 @@ export function evaluateStatusCheckRollup(
     throw new Error("gh pr view returned malformed non-array statusCheckRollup.");
   }
   const checks: CiCheckItemRecord[] = [];
+  const checkEntries: Array<{
+    readonly name: string;
+    readonly status: string;
+    readonly conclusion?: string | null;
+    readonly appId: number | null;
+    readonly isRequired?: boolean;
+    readonly kind: "check_run" | "status_context";
+  }> = [];
   const failingChecks: string[] = [];
   let hasPending = false;
 
@@ -289,6 +373,10 @@ export function evaluateStatusCheckRollup(
       throw new Error("gh pr view statusCheckRollup contains a non-object entry.");
     }
     const item = raw as Record<string, unknown>;
+    const kind: "check_run" | "status_context" =
+      item.__typename === "StatusContext" || (typeof item.context === "string" && typeof item.name !== "string")
+        ? "status_context"
+        : "check_run";
     const name =
       typeof item.name === "string" && item.name.trim()
         ? item.name.trim()
@@ -313,12 +401,22 @@ export function evaluateStatusCheckRollup(
         : typeof item.targetUrl === "string"
           ? item.targetUrl
           : undefined;
+    const appId = extractItemAppId(item);
+    const isRequired = typeof item.isRequired === "boolean" ? item.isRequired : undefined;
 
     checks.push({
       name,
       status: rawStatus,
       ...(rawConclusion !== undefined ? { conclusion: rawConclusion } : {}),
       ...(url ? { url } : {}),
+    });
+    checkEntries.push({
+      name,
+      status: rawStatus,
+      ...(rawConclusion !== undefined ? { conclusion: rawConclusion } : {}),
+      appId,
+      ...(isRequired !== undefined ? { isRequired } : {}),
+      kind,
     });
 
     if (PENDING_STATUSES.has(rawStatus)) {
@@ -338,13 +436,156 @@ export function evaluateStatusCheckRollup(
     }
   }
 
+  const requiredChecks = opts?.requiredChecks ?? [];
+  const missingRequiredChecks: string[] = [];
+  const normalizedAppRuns = (opts?.checkRunsWithApp ?? []).map((r) => ({
+    name: r.name.trim(),
+    status: r.status.toUpperCase(),
+    conclusion:
+      typeof r.conclusion === "string" && r.conclusion.trim() ? r.conclusion.toUpperCase() : r.conclusion ?? null,
+    appId: r.appId,
+    isRequired: r.isRequired,
+    kind: r.kind ?? "check_run",
+  }));
+  const allEntries = [...checkEntries, ...normalizedAppRuns];
+  const consumedStatusContextIndices = new Set<number>();
+
+  const reqKeysByContext = new Map<string, Set<string>>();
+  for (const req of requiredChecks) {
+    const ctx = req.context.trim();
+    if (!ctx) continue;
+    const key =
+      typeof req.integrationId === "number" && Number.isInteger(req.integrationId)
+        ? String(req.integrationId)
+        : "*";
+    let set = reqKeysByContext.get(ctx);
+    if (!set) {
+      set = new Set<string>();
+      reqKeysByContext.set(ctx, set);
+    }
+    set.add(key);
+  }
+  const prMergeStateReady =
+    mergeStateStatus !== undefined && PR_READY_MERGE_STATES.has(mergeStateStatus);
+
+  // Match exact-appId and unpinned requirements first so app-pinned StatusContext fallback
+  // consumes each distinct StatusContext entry at most once. When >1 distinct source rules
+  // require the same context name (e.g., two apps, or an app rule plus an unpinned rule),
+  // StatusContext.isRequired cannot distinguish which rule it satisfied, so only allow the
+  // StatusContext fallback if GitHub's PR mergeStateStatus confirms readiness.
+  const orderedRequired = [
+    ...requiredChecks.filter((r) => typeof r.integrationId === "number" && Number.isInteger(r.integrationId)),
+    ...requiredChecks.filter((r) => typeof r.integrationId !== "number" || !Number.isInteger(r.integrationId)),
+  ];
+
+  for (const req of orderedRequired) {
+    const context = req.context.trim();
+    if (!context) continue;
+    const requiresApp = typeof req.integrationId === "number" && Number.isInteger(req.integrationId);
+    const label = requiresApp ? `${context} (app ${req.integrationId})` : context;
+    let matchingEntries: Array<(typeof allEntries)[number]>;
+    if (!requiresApp) {
+      matchingEntries = allEntries.filter((c) => c.name === context);
+    } else {
+      const exactAppMatches = allEntries.filter((c) => c.name === context && c.appId === req.integrationId);
+      if (exactAppMatches.length > 0) {
+        matchingEntries = exactAppMatches;
+      } else if ((reqKeysByContext.get(context)?.size ?? 0) === 1 || prMergeStateReady) {
+        const idx = allEntries.findIndex(
+          (c, i) =>
+            !consumedStatusContextIndices.has(i) &&
+            c.name === context &&
+            c.kind === "status_context" &&
+            c.isRequired === true,
+        );
+        if (idx >= 0) {
+          consumedStatusContextIndices.add(idx);
+          matchingEntries = [allEntries[idx]!];
+        } else {
+          matchingEntries = [];
+        }
+      } else {
+        matchingEntries = [];
+      }
+    }
+
+    if (matchingEntries.length === 0) {
+      missingRequiredChecks.push(label);
+      continue;
+    }
+
+    const anyPending = matchingEntries.some(
+      (c) =>
+        PENDING_STATUSES.has(c.status) ||
+        (c.status === "COMPLETED" && (!c.conclusion || PENDING_STATUSES.has(c.conclusion))),
+    );
+    const anyFailing = matchingEntries.some(
+      (c) =>
+        FAILING_CONCLUSIONS.has(c.status) ||
+        (c.status === "COMPLETED" &&
+          c.conclusion !== null &&
+          c.conclusion !== undefined &&
+          (FAILING_CONCLUSIONS.has(c.conclusion) || !PASSING_CONCLUSIONS.has(c.conclusion))),
+    );
+    if (anyPending) {
+      hasPending = true;
+    } else if (anyFailing) {
+      const failMsg = `${label} (REQUIRED_FAILED)`;
+      if (!failingChecks.some((f) => f.startsWith(`${context} (`))) {
+        failingChecks.push(failMsg);
+      }
+    }
+  }
+
   if (checks.length === 0) {
+    if (hasPending) {
+      const missingSuffix =
+        missingRequiredChecks.length > 0
+          ? `; waiting for required check(s): ${missingRequiredChecks.join(", ")}`
+          : "";
+      return {
+        headSha: expectedHeadSha,
+        state: "pending",
+        checks: [],
+        failingChecks,
+        ...(missingRequiredChecks.length > 0 ? { missingRequiredChecks } : {}),
+        headObserved: true,
+        ...(mergeStateStatus ? { mergeStateStatus } : {}),
+        summary: `Required check(s) pending completion on ${expectedHeadSha.slice(0, 12)}${missingSuffix}.`,
+      };
+    }
+    if (failingChecks.length > 0) {
+      return {
+        headSha: expectedHeadSha,
+        state: "failed",
+        checks: [],
+        failingChecks,
+        ...(missingRequiredChecks.length > 0 ? { missingRequiredChecks } : {}),
+        headObserved: true,
+        ...(mergeStateStatus ? { mergeStateStatus } : {}),
+        summary: `${failingChecks.length} required check(s) failed: ${failingChecks.join(", ")}`,
+      };
+    }
+    if (missingRequiredChecks.length > 0) {
+      return {
+        headSha: expectedHeadSha,
+        state: "pending",
+        checks: [],
+        failingChecks: [],
+        missingRequiredChecks,
+        headObserved: true,
+        ...(mergeStateStatus ? { mergeStateStatus } : {}),
+        summary: `Waiting for required status check(s) on ${expectedHeadSha.slice(0, 12)}: ${missingRequiredChecks.join(", ")}.`,
+      };
+    }
     if (opts?.allowEmptyChecks === true) {
       return {
         headSha: expectedHeadSha,
         state: "green",
         checks: [],
         failingChecks: [],
+        headObserved: true,
+        ...(mergeStateStatus ? { mergeStateStatus } : {}),
         summary: "No status checks reported (explicitly allowed).",
       };
     }
@@ -353,16 +594,25 @@ export function evaluateStatusCheckRollup(
       state: "pending",
       checks: [],
       failingChecks: [],
+      headObserved: true,
+      ...(mergeStateStatus ? { mergeStateStatus } : {}),
       summary: `Waiting for status checks to register on ${expectedHeadSha.slice(0, 12)}.`,
     };
   }
   if (hasPending) {
+    const missingSuffix =
+      missingRequiredChecks.length > 0
+        ? `; waiting for required check(s): ${missingRequiredChecks.join(", ")}`
+        : "";
     return {
       headSha: expectedHeadSha,
       state: "pending",
       checks,
       failingChecks,
-      summary: `${checks.length} check(s), pending completion.`,
+      ...(missingRequiredChecks.length > 0 ? { missingRequiredChecks } : {}),
+      headObserved: true,
+      ...(mergeStateStatus ? { mergeStateStatus } : {}),
+      summary: `${checks.length} check(s), pending completion${missingSuffix}.`,
     };
   }
   if (failingChecks.length > 0) {
@@ -371,7 +621,22 @@ export function evaluateStatusCheckRollup(
       state: "failed",
       checks,
       failingChecks,
+      ...(missingRequiredChecks.length > 0 ? { missingRequiredChecks } : {}),
+      headObserved: true,
+      ...(mergeStateStatus ? { mergeStateStatus } : {}),
       summary: `${failingChecks.length}/${checks.length} check(s) failed: ${failingChecks.join(", ")}`,
+    };
+  }
+  if (missingRequiredChecks.length > 0) {
+    return {
+      headSha: expectedHeadSha,
+      state: "pending",
+      checks,
+      failingChecks: [],
+      missingRequiredChecks,
+      headObserved: true,
+      ...(mergeStateStatus ? { mergeStateStatus } : {}),
+      summary: `${checks.length} check(s), pending completion; waiting for required check(s): ${missingRequiredChecks.join(", ")}.`,
     };
   }
   return {
@@ -379,6 +644,8 @@ export function evaluateStatusCheckRollup(
     state: "green",
     checks,
     failingChecks: [],
+    headObserved: true,
+    ...(mergeStateStatus ? { mergeStateStatus } : {}),
     summary: `All ${checks.length} check(s) green.`,
   };
 }
@@ -444,6 +711,169 @@ export function assertPullRequestIdentity(
     );
   }
 }
+
+interface ParsedGhApiResponse {
+  readonly status: number | null;
+  readonly headers: ReadonlyMap<string, string>;
+  readonly body: unknown;
+  readonly bodyText: string;
+}
+
+const DEFINITIVE_NO_PROTECTION_MESSAGES = new Set([
+  "branch not protected",
+  "required status checks not enabled",
+]);
+
+function throwIfTransientGitHubError(
+  label: string,
+  raw: { readonly exitCode: number; readonly stderr: string },
+  parsed: ParsedGhApiResponse,
+): void {
+  const bodyMsg =
+    typeof parsed.body === "object" &&
+    parsed.body !== null &&
+    !Array.isArray(parsed.body) &&
+    typeof (parsed.body as Record<string, unknown>).message === "string"
+      ? ((parsed.body as Record<string, unknown>).message as string)
+      : "";
+  const hasGqlErrors =
+    typeof parsed.body === "object" &&
+    parsed.body !== null &&
+    !Array.isArray(parsed.body) &&
+    Array.isArray((parsed.body as Record<string, unknown>).errors) &&
+    ((parsed.body as Record<string, unknown>).errors as ReadonlyArray<unknown>).length > 0;
+  const isRateLimit =
+    parsed.status === 429 ||
+    (parsed.status === 403 && /\brate limit\b|\babuse\b/iu.test(`${bodyMsg} ${raw.stderr}`));
+  const isServerOrTransportError =
+    (parsed.status !== null && parsed.status >= 500) || (raw.exitCode !== 0 && parsed.status === null);
+  if (isRateLimit || isServerOrTransportError || hasGqlErrors) {
+    const detail = (bodyMsg || raw.stderr || parsed.bodyText || `HTTP ${parsed.status ?? "unknown"}`).trim();
+    throw new GitHubApiError(`GitHub API error during ${label}: ${detail.slice(0, 200)}`, parsed.status);
+  }
+}
+
+export function parseGhApiResponse(res: {
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
+}): ParsedGhApiResponse {
+  const raw = res.stdout ?? "";
+  const headers = new Map<string, string>();
+  let status: number | null = null;
+  let bodyText = raw;
+
+  if (/^HTTP\/\d(?:\.\d)?\s+\d{3}/u.test(raw)) {
+    const splitMatch = raw.match(/\r?\n\r?\n/u);
+    const headerBlock = splitMatch ? raw.slice(0, splitMatch.index) : raw;
+    bodyText = splitMatch ? raw.slice((splitMatch.index ?? 0) + splitMatch[0].length) : "";
+    const lines = headerBlock.split(/\r?\n/u);
+    const statusMatch = lines[0]?.match(/^HTTP\/\d(?:\.\d)?\s+(\d{3})/u);
+    if (statusMatch?.[1]) {
+      status = Number.parseInt(statusMatch[1], 10);
+    }
+    for (let i = 1; i < lines.length; i += 1) {
+      const idx = lines[i]!.indexOf(":");
+      if (idx > 0) {
+        const key = lines[i]!.slice(0, idx).trim().toLowerCase();
+        const val = lines[i]!.slice(idx + 1).trim();
+        headers.set(key, val);
+      }
+    }
+  } else {
+    const stderrStatus = res.stderr.match(/HTTP\s+(\d{3})/u);
+    if (stderrStatus?.[1]) {
+      status = Number.parseInt(stderrStatus[1], 10);
+    } else if (res.exitCode === 0) {
+      status = 200;
+    }
+  }
+
+  let body: unknown = undefined;
+  const trimmedBody = bodyText.trim();
+  if (trimmedBody.length > 0) {
+    try {
+      body = JSON.parse(trimmedBody);
+    } catch {
+      body = undefined;
+    }
+  }
+  return { status, headers, body, bodyText: trimmedBody };
+}
+
+function mergeRequiredChecks(
+  list: ReadonlyArray<RequiredStatusCheck>,
+): ReadonlyArray<RequiredStatusCheck> {
+  const out: RequiredStatusCheck[] = [];
+  const seen = new Set<string>();
+  for (const item of list) {
+    const context = item.context.trim();
+    if (!context) continue;
+    const integrationId =
+      typeof item.integrationId === "number" && Number.isInteger(item.integrationId)
+        ? item.integrationId
+        : null;
+    const key = `${context}\0${integrationId ?? "any"}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(integrationId !== null ? { context, integrationId } : { context, integrationId: null });
+  }
+  return out;
+}
+
+export function parseNextLink(linkHeader: string | undefined): string | null {
+  if (!linkHeader) return null;
+  for (const part of linkHeader.split(",")) {
+    const match = part.match(/<([^>]+)>\s*;\s*rel="next"/iu);
+    if (match?.[1]) {
+      const rawUrl = match[1].trim();
+      if (rawUrl.startsWith("https://") || rawUrl.startsWith("http://")) {
+        try {
+          const parsed = new URL(rawUrl);
+          return `${parsed.pathname.replace(/^\/+/u, "")}${parsed.search}`;
+        } catch {
+          return rawUrl;
+        }
+      }
+      return rawUrl.replace(/^\/+/u, "");
+    }
+  }
+  return null;
+}
+
+const PR_ROLLUP_CONTEXTS_GRAPHQL = `query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      commits(last: 1) {
+        nodes {
+          commit {
+            oid
+            statusCheckRollup {
+              contexts(first: 100, after: $cursor) {
+                pageInfo { hasNextPage endCursor }
+                nodes {
+                  __typename
+                  ... on CheckRun {
+                    name
+                    status
+                    conclusion
+                    isRequired(pullRequestNumber: $number)
+                    checkSuite { app { databaseId } }
+                  }
+                  ... on StatusContext {
+                    context
+                    state
+                    isRequired(pullRequestNumber: $number)
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}`;
 
 export class GhPrClient implements PrClient {
   private readonly runGh: GhRunner;
@@ -602,17 +1032,194 @@ export class GhPrClient implements PrClient {
       PR_IDENTITY_JSON_FIELDS,
     ]);
     if (res.exitCode !== 0) {
-      throw new Error(
+      throw new GitHubApiError(
         `gh pr view #${query.number} failed (exit ${res.exitCode}): ${(res.stderr || res.stdout).trim()}`,
       );
     }
     return parsePullRequestJson(JSON.parse(res.stdout));
   }
 
+  async getChecksPolicy(query: {
+    readonly repo: string;
+    readonly baseBranch: string;
+    readonly headSha: string;
+  }): Promise<RepoChecksPolicy> {
+    const encodedBase = encodeURIComponent(query.baseBranch);
+    const required: RequiredStatusCheck[] = [];
+    const diagnostics: string[] = [];
+
+    // 1. Rulesets on base branch (paginate across every Link rel="next" page)
+    let rulesResolved = true;
+    let requiredWorkflowCount = 0;
+    const seenRulesPages = new Set<string>();
+    let nextRulesPath: string | null = `repos/${query.repo}/rules/branches/${encodedBase}?per_page=100`;
+    while (nextRulesPath) {
+      if (seenRulesPages.has(nextRulesPath)) {
+        rulesResolved = false;
+        diagnostics.push(`rulesets pagination loop detected at '${nextRulesPath}'`);
+        break;
+      }
+      seenRulesPages.add(nextRulesPath);
+      const rulesRaw = this.runGh(["api", "-i", nextRulesPath]);
+      const rulesRes = parseGhApiResponse(rulesRaw);
+      throwIfTransientGitHubError("rulesets lookup", rulesRaw, rulesRes);
+      if (rulesRes.status === 200 && Array.isArray(rulesRes.body)) {
+        for (const rule of rulesRes.body) {
+          if (typeof rule !== "object" || rule === null || Array.isArray(rule)) continue;
+          const r = rule as Record<string, unknown>;
+          const params =
+            typeof r.parameters === "object" && r.parameters !== null && !Array.isArray(r.parameters)
+              ? (r.parameters as Record<string, unknown>)
+              : undefined;
+          if (r.type === "workflows") {
+            const wfs = Array.isArray(params?.workflows) ? params.workflows : [];
+            if (wfs.length > 0) {
+              requiredWorkflowCount += wfs.length;
+            }
+            continue;
+          }
+          if (r.type !== "required_status_checks") continue;
+          const checksArr = Array.isArray(params?.required_status_checks) ? params.required_status_checks : [];
+          for (const c of checksArr) {
+            if (typeof c !== "object" || c === null || Array.isArray(c)) continue;
+            const co = c as Record<string, unknown>;
+            if (typeof co.context === "string" && co.context.trim()) {
+              const integrationId =
+                typeof co.integration_id === "number" && Number.isInteger(co.integration_id)
+                  ? co.integration_id
+                  : null;
+              required.push({ context: co.context.trim(), integrationId });
+            }
+          }
+        }
+        nextRulesPath = parseNextLink(rulesRes.headers.get("link"));
+      } else {
+        rulesResolved = false;
+        diagnostics.push(
+          `rulesets status=${rulesRes.status ?? "unknown"} (${(rulesRaw.stderr || rulesRes.bodyText).slice(0, 120)})`,
+        );
+        break;
+      }
+    }
+
+    // 2. Classic branch protection required status checks (with branch metadata fallback for tokens lacking Administration:read)
+    let protectionResolved = false;
+    const protRaw = this.runGh([
+      "api",
+      "-i",
+      `repos/${query.repo}/branches/${encodedBase}/protection/required_status_checks`,
+    ]);
+    const protRes = parseGhApiResponse(protRaw);
+    throwIfTransientGitHubError("branch protection lookup", protRaw, protRes);
+    if (protRes.status === 200 && typeof protRes.body === "object" && protRes.body !== null && !Array.isArray(protRes.body)) {
+      protectionResolved = true;
+      const protObj = protRes.body as Record<string, unknown>;
+      const checksArr = Array.isArray(protObj.checks) ? protObj.checks : [];
+      const contextsWithApp = new Set<string>();
+      for (const c of checksArr) {
+        if (typeof c !== "object" || c === null || Array.isArray(c)) continue;
+        const co = c as Record<string, unknown>;
+        if (typeof co.context === "string" && co.context.trim()) {
+          const ctx = co.context.trim();
+          const appId = typeof co.app_id === "number" && Number.isInteger(co.app_id) ? co.app_id : null;
+          contextsWithApp.add(ctx);
+          required.push({ context: ctx, integrationId: appId });
+        }
+      }
+      const contextsArr = Array.isArray(protObj.contexts) ? protObj.contexts : [];
+      for (const ctx of contextsArr) {
+        if (typeof ctx === "string" && ctx.trim() && !contextsWithApp.has(ctx.trim())) {
+          required.push({ context: ctx.trim(), integrationId: null });
+        }
+      }
+    } else if (protRes.status === 404) {
+      const msg =
+        typeof protRes.body === "object" &&
+        protRes.body !== null &&
+        !Array.isArray(protRes.body) &&
+        typeof (protRes.body as Record<string, unknown>).message === "string"
+          ? ((protRes.body as Record<string, unknown>).message as string).trim().toLowerCase()
+          : "";
+      if (DEFINITIVE_NO_PROTECTION_MESSAGES.has(msg)) {
+        protectionResolved = true;
+      } else {
+        diagnostics.push(`branch protection ambiguous 404 (${msg || protRaw.stderr.slice(0, 120)})`);
+      }
+    } else {
+      diagnostics.push(
+        `branch protection status=${protRes.status ?? "unknown"} (${(protRaw.stderr || protRes.bodyText).slice(0, 120)})`,
+      );
+    }
+
+    // Fallback: GET /repos/{repo}/branches/{base} requires only Contents:read and reports `protected: false`
+    // for unprotected branches even when the token lacks Administration:read for /protection.
+    if (!protectionResolved && (protRes.status === 403 || protRes.status === 404)) {
+      const branchRaw = this.runGh(["api", "-i", `repos/${query.repo}/branches/${encodedBase}`]);
+      const branchRes = parseGhApiResponse(branchRaw);
+      throwIfTransientGitHubError("branch metadata lookup", branchRaw, branchRes);
+      if (
+        branchRes.status === 200 &&
+        typeof branchRes.body === "object" &&
+        branchRes.body !== null &&
+        !Array.isArray(branchRes.body)
+      ) {
+        const bObj = branchRes.body as Record<string, unknown>;
+        if (bObj.protected === false) {
+          protectionResolved = true;
+        } else if (
+          bObj.protected === true &&
+          typeof bObj.protection === "object" &&
+          bObj.protection !== null &&
+          !Array.isArray(bObj.protection) &&
+          (bObj.protection as Record<string, unknown>).enabled === false
+        ) {
+          protectionResolved = true;
+        }
+      }
+    }
+
+    // 3. GitHub Actions permissions & active workflows (advisory only)
+    let actionsEnabled: boolean | undefined;
+    let activeWorkflowCount: number | undefined;
+    const permRaw = this.runGh(["api", "-i", `repos/${query.repo}/actions/permissions`]);
+    const permRes = parseGhApiResponse(permRaw);
+    throwIfTransientGitHubError("actions permissions lookup", permRaw, permRes);
+    if (permRes.status === 200 && typeof permRes.body === "object" && permRes.body !== null && !Array.isArray(permRes.body)) {
+      const enabled = (permRes.body as Record<string, unknown>).enabled;
+      if (typeof enabled === "boolean") actionsEnabled = enabled;
+    }
+
+    if (actionsEnabled !== false) {
+      const wfRaw = this.runGh(["api", "-i", `repos/${query.repo}/actions/workflows`]);
+      const wfRes = parseGhApiResponse(wfRaw);
+      throwIfTransientGitHubError("actions workflows lookup", wfRaw, wfRes);
+      if (wfRes.status === 200 && typeof wfRes.body === "object" && wfRes.body !== null && !Array.isArray(wfRes.body)) {
+        const wfs = (wfRes.body as Record<string, unknown>).workflows;
+        if (Array.isArray(wfs)) {
+          activeWorkflowCount = wfs.filter(
+            (w) => typeof w === "object" && w !== null && (w as Record<string, unknown>).state === "active",
+          ).length;
+        }
+      }
+    } else {
+      activeWorkflowCount = 0;
+    }
+
+    return {
+      requiredChecks: mergeRequiredChecks(required),
+      requiredPolicyResolved: rulesResolved && protectionResolved,
+      ...(requiredWorkflowCount > 0 ? { requiredWorkflowCount } : {}),
+      ...(actionsEnabled !== undefined ? { actionsEnabled } : {}),
+      ...(activeWorkflowCount !== undefined ? { activeWorkflowCount } : {}),
+      ...(diagnostics.length > 0 ? { diagnostic: diagnostics.join("; ") } : {}),
+    };
+  }
+
   async getCheckRuns(query: {
     readonly repo: string;
     readonly number: number;
     readonly headSha: string;
+    readonly requiredChecks?: ReadonlyArray<RequiredStatusCheck>;
   }): Promise<PrChecksSnapshot> {
     const res = this.runGh([
       "pr",
@@ -621,17 +1228,141 @@ export class GhPrClient implements PrClient {
       "--repo",
       query.repo,
       "--json",
-      "headRefOid,statusCheckRollup",
+      "headRefOid,mergeStateStatus,statusCheckRollup",
     ]);
     if (res.exitCode !== 0) {
-      throw new Error(
+      throw new GitHubApiError(
         `gh pr view #${query.number} checks failed (exit ${res.exitCode}): ${(res.stderr || res.stdout).trim()}`,
       );
     }
-    const parsed = JSON.parse(res.stdout) as { headRefOid?: unknown; statusCheckRollup?: unknown };
+    const parsed = JSON.parse(res.stdout) as {
+      headRefOid?: unknown;
+      mergeStateStatus?: unknown;
+      statusCheckRollup?: unknown;
+    };
     const observedHead = typeof parsed.headRefOid === "string" ? parsed.headRefOid : undefined;
+    const mergeStateStatus = typeof parsed.mergeStateStatus === "string" ? parsed.mergeStateStatus : undefined;
+
+    let checkRunsWithApp: EvaluatedCheckRunWithApp[] | undefined;
+    const requiredWithApp = (query.requiredChecks ?? []).filter(
+      (r) => typeof r.integrationId === "number" && Number.isInteger(r.integrationId),
+    );
+    const needsAppIdentity = observedHead === query.headSha && requiredWithApp.length > 0;
+    if (needsAppIdentity) {
+      const collected: EvaluatedCheckRunWithApp[] = [];
+      const seenPages = new Set<string>();
+      let nextPath: string | null = `repos/${query.repo}/commits/${query.headSha}/check-runs?per_page=100`;
+      while (nextPath) {
+        if (seenPages.has(nextPath)) break;
+        seenPages.add(nextPath);
+        const crRaw = this.runGh(["api", "-i", nextPath]);
+        const crRes = parseGhApiResponse(crRaw);
+        throwIfTransientGitHubError("check-runs lookup", crRaw, crRes);
+        if (crRes.status === 200 && typeof crRes.body === "object" && crRes.body !== null && !Array.isArray(crRes.body)) {
+          const runs = (crRes.body as Record<string, unknown>).check_runs;
+          if (Array.isArray(runs)) {
+            for (const run of runs) {
+              if (typeof run !== "object" || run === null || Array.isArray(run)) continue;
+              const r = run as Record<string, unknown>;
+              if (typeof r.name !== "string" || !r.name.trim()) continue;
+              collected.push({
+                name: r.name.trim(),
+                status: typeof r.status === "string" ? r.status : "PENDING",
+                conclusion: typeof r.conclusion === "string" ? r.conclusion : null,
+                appId: extractItemAppId(r),
+                kind: "check_run",
+              });
+            }
+          }
+          nextPath = parseNextLink(crRes.headers.get("link"));
+        } else {
+          break;
+        }
+      }
+
+      // If any app-bound required check was not satisfied by check-runs (e.g. a commit status context),
+      // query GraphQL StatusContext/CheckRun with isRequired(pullRequestNumber).
+      const hasUnmatchedAppCheck = requiredWithApp.some(
+        (req) => !collected.some((c) => c.name === req.context.trim() && c.appId === req.integrationId),
+      );
+      if (hasUnmatchedAppCheck) {
+        const { owner, name } = splitRepoSlug(query.repo);
+        let cursor: string | null = null;
+        const seenCursors = new Set<string>();
+        while (true) {
+          const gqlArgs = [
+            "api",
+            "-i",
+            "graphql",
+            "-f",
+            `query=${PR_ROLLUP_CONTEXTS_GRAPHQL}`,
+            "-f",
+            `owner=${owner}`,
+            "-f",
+            `name=${name}`,
+            "-F",
+            `number=${query.number}`,
+          ];
+          if (cursor) gqlArgs.push("-f", `cursor=${cursor}`);
+          const gqlRaw = this.runGh(gqlArgs);
+          const gqlRes = parseGhApiResponse(gqlRaw);
+          throwIfTransientGitHubError("GraphQL statusCheckRollup lookup", gqlRaw, gqlRes);
+          if (gqlRes.status !== 200 || typeof gqlRes.body !== "object" || gqlRes.body === null) {
+            break;
+          }
+          const commitNode = (
+            (
+              (
+                (gqlRes.body as Record<string, unknown>).data as Record<string, unknown> | undefined
+              )?.repository as Record<string, unknown> | undefined
+            )?.pullRequest as Record<string, unknown> | undefined
+          )?.commits as { nodes?: ReadonlyArray<{ commit?: Record<string, unknown> }> } | undefined;
+          const commitObj = commitNode?.nodes?.[0]?.commit;
+          if (!commitObj || commitObj.oid !== query.headSha) break;
+          const contexts = (commitObj.statusCheckRollup as Record<string, unknown> | undefined)?.contexts as
+            | { pageInfo?: { hasNextPage?: boolean; endCursor?: string | null }; nodes?: ReadonlyArray<Record<string, unknown>> }
+            | undefined;
+          const nodes = Array.isArray(contexts?.nodes) ? contexts.nodes : [];
+          for (const node of nodes) {
+            if (typeof node !== "object" || node === null) continue;
+            if (node.__typename === "StatusContext" && typeof node.context === "string" && node.context.trim()) {
+              collected.push({
+                name: node.context.trim(),
+                status: typeof node.state === "string" ? node.state : "PENDING",
+                appId: null,
+                isRequired: node.isRequired === true,
+                kind: "status_context",
+              });
+            } else if (node.__typename === "CheckRun" && typeof node.name === "string" && node.name.trim()) {
+              collected.push({
+                name: node.name.trim(),
+                status: typeof node.status === "string" ? node.status : "PENDING",
+                conclusion: typeof node.conclusion === "string" ? node.conclusion : null,
+                appId: extractItemAppId(node),
+                isRequired: node.isRequired === true,
+                kind: "check_run",
+              });
+            }
+          }
+          const nextCursor =
+            contexts?.pageInfo?.hasNextPage === true && typeof contexts.pageInfo.endCursor === "string"
+              ? contexts.pageInfo.endCursor
+              : null;
+          if (!nextCursor || seenCursors.has(nextCursor)) break;
+          seenCursors.add(nextCursor);
+          cursor = nextCursor;
+        }
+      }
+      if (collected.length > 0) {
+        checkRunsWithApp = collected;
+      }
+    }
+
     return evaluateStatusCheckRollup(parsed.statusCheckRollup, query.headSha, observedHead, {
       allowEmptyChecks: this.allowEmptyChecks,
+      ...(query.requiredChecks ? { requiredChecks: query.requiredChecks } : {}),
+      ...(checkRunsWithApp ? { checkRunsWithApp } : {}),
+      ...(mergeStateStatus ? { mergeStateStatus } : {}),
     });
   }
 }

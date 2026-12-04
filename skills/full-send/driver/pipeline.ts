@@ -44,18 +44,22 @@ import { defaultLockPath, type LockFile } from "./lock.ts";
 import {
   assertPullRequestIdentity,
   buildPullRequestBody,
+  DEFAULT_EMPTY_CHECKS_GRACE_MS,
   defaultGatePath,
   formatPullRequestTitle,
   GateMergeRunner,
   GhPrClient,
+  GitHubApiError,
   MergeChecksNotReadyError,
   type MergeMethod,
   MergeOwnerActionError,
   MergePrecheckRefusedError,
   type MergeRunner,
+  PR_READY_MERGE_STATES,
   type PrClient,
   prMatchesIdentity,
   type PullRequestInfo,
+  type RepoChecksPolicy,
   runIdPrMarker,
 } from "./pr.ts";
 import { checkTokenExpiry, DEFAULT_TOKEN_WARN_WINDOW_MS, type PreflightResult, runPreflight } from "./preflight.ts";
@@ -250,6 +254,9 @@ export interface PipelineOptions extends Omit<DriverOptions, "onCheckpoint"> {
   readonly maxCiFixRounds?: number;
   readonly ciPollIntervalMs?: number;
   readonly ciTimeoutMs?: number;
+  readonly emptyChecksGraceMs?: number;
+  readonly nowMsFn?: () => number;
+  readonly sleepMsFn?: (ms: number) => Promise<void>;
   readonly checkerRuntimeMode?: "approval-required" | "auto";
   readonly waitPollTimeoutMs?: number;
   readonly onCheckpoint?: (point: PipelineCheckpoint) => Promise<void> | void;
@@ -1058,6 +1065,9 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
   const maxCiFixRounds = opts.maxCiFixRounds ?? 2;
   const ciPollIntervalMs = opts.ciPollIntervalMs ?? 10_000;
   const ciTimeoutMs = opts.ciTimeoutMs ?? 1_800_000;
+  const emptyChecksGraceMs = opts.emptyChecksGraceMs ?? DEFAULT_EMPTY_CHECKS_GRACE_MS;
+  const clockNow = opts.nowMsFn ?? (() => Date.now());
+  const sleepMs = opts.sleepMsFn ?? ((ms: number) => Bun.sleep(ms));
   const mergeMethod: MergeMethod = opts.mergeMethod ?? "merge";
   const warnWindowMs = opts.tokenWarnWindowMs ?? DEFAULT_TOKEN_WARN_WINDOW_MS;
 
@@ -2372,36 +2382,117 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         prInfo = await runPrStage(headSha, branch, baseBranch);
       }
 
-      // === Stage 12: ci_wait ===
-      replay = replayJournal(runPaths.journalPath);
-      const latestCiCheckOnHead = replay.state.ciChecks
-        .filter((c) => c.headSha === headSha && c.prNumber === prInfo.number)
-        .at(-1);
-      const ciGreenOnHead = latestCiCheckOnHead?.status === "green";
-      if (ciGreenOnHead) {
-        if (!replay.state.completedStages.includes("ci_wait")) {
-          append("transition_completed", "ci_wait", `${runId}:ci_wait:completed`, {
-            prNumber: prInfo.number,
-            headSha,
-          });
+      // === Stages 12-13: ci_wait & merge (revalidates before merge; pending revalidation returns to bounded CI wait) ===
+      // General rule for any GitHub API error or rate limit: bounded retry (5 tries) with exponential backoff
+      // capped at 2 minutes, then stop the run cleanly with a clear diagnostic reason.
+      const GITHUB_API_MAX_RETRIES = 5;
+      const GITHUB_API_BACKOFF_BASE_MS = 2_000;
+      const GITHUB_API_BACKOFF_CAP_MS = 120_000;
+      const callGitHubWithRetry = async <T>(
+        label: string,
+        fn: () => Promise<T>,
+        meta: { readonly prNumber: number; readonly prUrl: string; readonly headSha: string },
+        deadlineMs?: number,
+      ): Promise<
+        | { readonly ok: true; readonly value: T }
+        | { readonly ok: false; readonly stoppedState: ReplayedRunState }
+      > => {
+        let lastMessage = "unknown GitHub API error";
+        for (let attempt = 1; attempt <= GITHUB_API_MAX_RETRIES; attempt += 1) {
+          try {
+            return { ok: true, value: await fn() };
+          } catch (err) {
+            if (!(err instanceof GitHubApiError)) throw err;
+            lastMessage = err.message;
+            if (attempt >= GITHUB_API_MAX_RETRIES) break;
+            if (deadlineMs !== undefined && clockNow() >= deadlineMs) break;
+            const expBackoffMs = Math.min(
+              GITHUB_API_BACKOFF_CAP_MS,
+              GITHUB_API_BACKOFF_BASE_MS * (2 ** (attempt - 1)),
+            );
+            const sleepForMs =
+              deadlineMs !== undefined ? Math.min(expBackoffMs, Math.max(0, deadlineMs - clockNow())) : expBackoffMs;
+            if (sleepForMs > 0) await sleepMs(sleepForMs);
+            if (deadlineMs !== undefined && clockNow() >= deadlineMs) break;
+          }
         }
-      } else {
+        return {
+          ok: false,
+          stoppedState: stopRun(
+            "ci_wait",
+            "github_api_error",
+            `GitHub API error during ${label} on PR #${meta.prNumber} (${meta.prUrl}) after ${GITHUB_API_MAX_RETRIES} attempts: ${lastMessage}`,
+            { prNumber: meta.prNumber, prUrl: meta.prUrl, headSha: meta.headSha },
+          ),
+        };
+      };
+
+      const waitForCiReady = async (
+        forceRecheck: boolean,
+        sharedDeadlineMs?: number,
+      ): Promise<
+        | { readonly ok: true }
+        | { readonly ok: false; readonly stoppedState: ReplayedRunState }
+      > => {
+        replay = replayJournal(runPaths.journalPath);
+        const latestCiCheckOnHead = replay.state.ciChecks
+          .filter((c) => c.headSha === headSha && c.prNumber === prInfo.number)
+          .at(-1);
+        const ciGreenOnHead = !forceRecheck && latestCiCheckOnHead?.status === "green";
+        if (ciGreenOnHead) {
+          if (!replay.state.completedStages.includes("ci_wait")) {
+            append("transition_completed", "ci_wait", `${runId}:ci_wait:completed`, {
+              prNumber: prInfo.number,
+              headSha,
+            });
+          }
+          return { ok: true };
+        }
+
         currentStage = "ci_wait";
         await opts.onCheckpoint?.("before_stage:ci_wait");
         const repo = replay.state.repoSlug!;
         let ciFixAttempts = replay.state.ciChecks.filter((c) => c.status === "failed").length;
 
         while (true) {
+          if (sharedDeadlineMs !== undefined && clockNow() >= sharedDeadlineMs) {
+            const attempt = replayJournal(runPaths.journalPath).state.ciChecks.length + 1;
+            append("ci_check_recorded", "ci_wait", `${runId}:ci:${attempt}`, {
+              attempt,
+              prNumber: prInfo.number,
+              headSha,
+              status: "timed_out",
+              checks: [],
+              failingChecks: [],
+              summary: `CI wait timed out after ${ciTimeoutMs}ms: shared deadline elapsed before polling.`,
+            });
+            return {
+              ok: false,
+              stoppedState: stopRun(
+                "ci_wait",
+                "ci_wait_timeout",
+                `CI checks on PR #${prInfo.number} (${prInfo.url}) timed out after ${ciTimeoutMs}ms on head ${headSha.slice(0, 12)}. Leaving PR open for owner inspection.`,
+                { prNumber: prInfo.number, prUrl: prInfo.url, headSha },
+              ),
+            };
+          }
           // If the PR was already merged on GitHub for this head (e.g. externally after a gate refusal),
           // skip polling/retrying CI so `merge` can adopt and report the external merge accurately.
-          const prBeforeCi = await prClient.getPr({ repo, number: prInfo.number });
+          const prBeforeCiRes = await callGitHubWithRetry(
+            "PR state lookup",
+            () => prClient.getPr({ repo, number: prInfo.number }),
+            { prNumber: prInfo.number, prUrl: prInfo.url, headSha },
+            sharedDeadlineMs,
+          );
+          if (!prBeforeCiRes.ok) return { ok: false, stoppedState: prBeforeCiRes.stoppedState };
+          const prBeforeCi = prBeforeCiRes.value;
           if (prBeforeCi.state === "MERGED") {
             if (prBeforeCi.headSha !== headSha) {
               throw new Error(
                 `PR #${prInfo.number} is already MERGED at head '${prBeforeCi.headSha}', not expected '${headSha}'; refusing to adopt unrelated merge.`,
               );
             }
-            break;
+            return { ok: true };
           }
 
           // Recover an already-recorded CI failure on this head without re-polling or double-counting it.
@@ -2416,34 +2507,150 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
             failingChecksForFix = latestCiOnHead.failingChecks;
             summaryForFix = latestCiOnHead.summary;
           } else {
-            const deadline = Date.now() + ciTimeoutMs;
+            const deadline = sharedDeadlineMs ?? clockNow() + ciTimeoutMs;
             let finalSnap: Awaited<ReturnType<PrClient["getCheckRuns"]>> | undefined;
+            let checksPolicy: RepoChecksPolicy | undefined;
+            let headObservedAtMs: number | undefined;
+            let lastSnapSummary = "Waiting for status checks.";
+            let lastPolicyNote = "";
+            let lastSnapChecks: ReadonlyArray<{ readonly name: string; readonly status: string; readonly conclusion?: string | null; readonly url?: string }> = [];
+            let lastSnapFailing: ReadonlyArray<string> = [];
+            const stopCiTimeout = (
+              summary: string,
+              policyNote: string,
+              checks: ReadonlyArray<{ readonly name: string; readonly status: string; readonly conclusion?: string | null; readonly url?: string }>,
+              failingChecks: ReadonlyArray<string>,
+            ): { readonly ok: false; readonly stoppedState: RunState } => {
+              const attempt = replayJournal(runPaths.journalPath).state.ciChecks.length + 1;
+              append("ci_check_recorded", "ci_wait", `${runId}:ci:${attempt}`, {
+                attempt,
+                prNumber: prInfo.number,
+                headSha,
+                status: "timed_out",
+                checks,
+                failingChecks,
+                summary: `CI wait timed out after ${ciTimeoutMs}ms: ${summary}${policyNote}`,
+              });
+              return {
+                ok: false,
+                stoppedState: stopRun(
+                  "ci_wait",
+                  "ci_wait_timeout",
+                  `CI checks on PR #${prInfo.number} (${prInfo.url}) timed out after ${ciTimeoutMs}ms on head ${headSha.slice(0, 12)}${policyNote}. Leaving PR open for owner inspection.`,
+                  { prNumber: prInfo.number, prUrl: prInfo.url, headSha },
+                ),
+              };
+            };
+            let polledOnce = false;
             while (true) {
-              const snap = await prClient.getCheckRuns({ repo, number: prInfo.number, headSha });
-              if (snap.state !== "pending") {
+              if ((polledOnce || sharedDeadlineMs !== undefined) && clockNow() >= deadline) {
+                return stopCiTimeout(lastSnapSummary, lastPolicyNote, lastSnapChecks, lastSnapFailing);
+              }
+              polledOnce = true;
+              if (prClient.getChecksPolicy && (!checksPolicy || !checksPolicy.requiredPolicyResolved)) {
+                const policyRes = await callGitHubWithRetry(
+                  "required-check policy lookup",
+                  () => prClient.getChecksPolicy!({ repo, baseBranch, headSha }),
+                  { prNumber: prInfo.number, prUrl: prInfo.url, headSha },
+                  deadline,
+                );
+                if (!policyRes.ok) return { ok: false, stoppedState: policyRes.stoppedState };
+                checksPolicy = policyRes.value;
+                const policyReqWorkflows = checksPolicy.requiredWorkflowCount ?? 0;
+                lastPolicyNote =
+                  policyReqWorkflows > 0
+                    ? ` (${policyReqWorkflows} required org workflow(s) configured)`
+                    : !checksPolicy.requiredPolicyResolved
+                      ? ` (required-check policy unresolved: ${checksPolicy.diagnostic ?? "unknown"})`
+                      : "";
+                if (clockNow() >= deadline) {
+                  return stopCiTimeout(lastSnapSummary, lastPolicyNote, lastSnapChecks, lastSnapFailing);
+                }
+              }
+              const snapRes = await callGitHubWithRetry(
+                "status checks lookup",
+                () =>
+                  prClient.getCheckRuns({
+                    repo,
+                    number: prInfo.number,
+                    headSha,
+                    ...(checksPolicy ? { requiredChecks: checksPolicy.requiredChecks } : {}),
+                  }),
+                { prNumber: prInfo.number, prUrl: prInfo.url, headSha },
+                deadline,
+              );
+              if (!snapRes.ok) return { ok: false, stoppedState: snapRes.stoppedState };
+              const snap = snapRes.value;
+              lastSnapSummary = snap.summary;
+              lastSnapChecks = snap.checks;
+              lastSnapFailing = snap.failingChecks;
+              if (snap.headObserved === true && headObservedAtMs === undefined) {
+                headObservedAtMs = clockNow();
+              }
+              if (sharedDeadlineMs !== undefined && clockNow() >= deadline) {
+                return stopCiTimeout(snap.summary, lastPolicyNote, snap.checks, snap.failingChecks);
+              }
+              const requiredWorkflowCount = checksPolicy?.requiredWorkflowCount ?? 0;
+              const prReadinessConfirmed =
+                snap.mergeStateStatus !== undefined && PR_READY_MERGE_STATES.has(snap.mergeStateStatus);
+              const policyBlocksNonEmptyGreen =
+                Boolean(prClient.getChecksPolicy) &&
+                ((checksPolicy?.requiredPolicyResolved !== true || requiredWorkflowCount > 0) &&
+                  !prReadinessConfirmed);
+              const policyBlocksEmptyPass =
+                Boolean(prClient.getChecksPolicy) &&
+                (checksPolicy?.requiredPolicyResolved !== true || requiredWorkflowCount > 0);
+              const policyBlocked = snap.checks.length > 0 ? policyBlocksNonEmptyGreen : policyBlocksEmptyPass;
+              lastPolicyNote =
+                requiredWorkflowCount > 0
+                  ? ` (${requiredWorkflowCount} required org workflow(s) configured)`
+                  : policyBlocked
+                    ? ` (required-check policy unresolved: ${checksPolicy?.diagnostic ?? "unknown"})`
+                    : "";
+              if (snap.state === "failed") {
                 finalSnap = snap;
                 break;
               }
-              if (Date.now() >= deadline) {
-                const attempt = replayJournal(runPaths.journalPath).state.ciChecks.length + 1;
-                append("ci_check_recorded", "ci_wait", `${runId}:ci:${attempt}`, {
-                  attempt,
-                  prNumber: prInfo.number,
-                  headSha,
-                  status: "timed_out",
-                  checks: snap.checks,
-                  failingChecks: snap.failingChecks,
-                  summary: `CI wait timed out after ${ciTimeoutMs}ms: ${snap.summary}`,
-                });
-                return stopRun(
-                  "ci_wait",
-                  "ci_wait_timeout",
-                  `CI checks on PR #${prInfo.number} (${prInfo.url}) timed out after ${ciTimeoutMs}ms on head ${headSha.slice(0, 12)}. Leaving PR open for owner inspection.`,
-                  { prNumber: prInfo.number, prUrl: prInfo.url, headSha },
-                );
+              if (snap.state === "green") {
+                const blocked = snap.checks.length > 0 ? policyBlocksNonEmptyGreen : policyBlocksEmptyPass;
+                if (!blocked) {
+                  finalSnap = snap;
+                  break;
+                }
               }
-              if (ciPollIntervalMs > 0) {
-                await Bun.sleep(ciPollIntervalMs);
+              if (
+                snap.state === "pending" &&
+                snap.checks.length === 0 &&
+                snap.headObserved === true &&
+                headObservedAtMs !== undefined &&
+                prClient.getChecksPolicy &&
+                checksPolicy?.requiredPolicyResolved === true &&
+                checksPolicy.requiredChecks.length === 0 &&
+                requiredWorkflowCount === 0 &&
+                clockNow() - headObservedAtMs >= emptyChecksGraceMs
+              ) {
+                const actionsDetail =
+                  checksPolicy.actionsEnabled === false
+                    ? "Actions disabled"
+                    : checksPolicy.activeWorkflowCount === 0
+                      ? "0 active workflows"
+                      : `${checksPolicy.activeWorkflowCount ?? "unknown"} active workflow(s)`;
+                finalSnap = {
+                  headSha,
+                  state: "green",
+                  checks: [],
+                  failingChecks: [],
+                  headObserved: true,
+                  summary: `No status checks configured or reported on ${headSha.slice(0, 12)} after ${emptyChecksGraceMs}ms grace window (0 required checks; ${actionsDetail}).`,
+                };
+                break;
+              }
+              if (clockNow() >= deadline) {
+                return stopCiTimeout(snap.summary, lastPolicyNote, snap.checks, snap.failingChecks);
+              }
+              const nextSleepMs = Math.min(ciPollIntervalMs, Math.max(0, deadline - clockNow()));
+              if (nextSleepMs > 0) {
+                await sleepMs(nextSleepMs);
               }
             }
 
@@ -2465,7 +2672,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                 summary: finalSnap.summary,
               });
               await opts.onCheckpoint?.("after_stage:ci_wait");
-              break;
+              return { ok: true };
             }
 
             ciFixAttempts += 1;
@@ -2481,21 +2688,24 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                 `PR #${prInfo.number} is already MERGED at head '${prAfterCiFailure.headSha}', not expected '${headSha}'; refusing to adopt unrelated merge.`,
               );
             }
-            break;
+            return { ok: true };
           }
 
           if (ciFixAttempts > maxCiFixRounds) {
-            return stopRun(
-              "ci_wait",
-              "ci_fix_limit_reached",
-              `CI checks failed on PR #${prInfo.number} (${prInfo.url}) on head ${headSha.slice(0, 12)} after ${maxCiFixRounds} fix round(s): ${(failingChecksForFix ?? []).join(", ") || summaryForFix || "unknown failure"}. Leaving PR open (not merged).`,
-              {
-                prNumber: prInfo.number,
-                prUrl: prInfo.url,
-                headSha,
-                failingChecks: failingChecksForFix ?? [],
-              },
-            );
+            return {
+              ok: false,
+              stoppedState: stopRun(
+                "ci_wait",
+                "ci_fix_limit_reached",
+                `CI checks failed on PR #${prInfo.number} (${prInfo.url}) on head ${headSha.slice(0, 12)} after ${maxCiFixRounds} fix round(s): ${(failingChecksForFix ?? []).join(", ") || summaryForFix || "unknown failure"}. Leaving PR open (not merged).`,
+                {
+                  prNumber: prInfo.number,
+                  prUrl: prInfo.url,
+                  headSha,
+                  failingChecks: failingChecksForFix ?? [],
+                },
+              ),
+            };
           }
 
           const fixed = await executeDurableFix({
@@ -2509,17 +2719,22 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           });
           const recheck = await runVerificationCycle(fixed.newHeadSha, branch, baseBranch, fixed.claims ?? claims);
           if (!recheck.ok) {
-            return recheck.stoppedState;
+            return { ok: false, stoppedState: recheck.stoppedState };
           }
           // Every CI fix commit MUST also pass independent review before republishing and merging!
           const reReviewed = await runReviewForHead(recheck.headSha, branch, baseBranch, recheck.claims);
           if (!reReviewed.ok) {
-            return reReviewed.stoppedState;
+            return { ok: false, stoppedState: reReviewed.stoppedState };
           }
           headSha = reReviewed.headSha;
           claims = reReviewed.claims;
           prInfo = await runPrStage(headSha, branch, baseBranch);
         }
+      };
+
+      const initialCi = await waitForCiReady(false);
+      if (!initialCi.ok) {
+        return initialCi.stoppedState;
       }
 
       // === Stage 13: merge (record gate receipts first if needed, then gate merge --method merge) ===
@@ -2527,134 +2742,273 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       if (!replay.state.completedStages.includes("merge")) {
         currentStage = "merge";
         await opts.onCheckpoint?.("before_stage:merge");
-        const repo = replay.state.repoSlug!;
-        const repoRoot = replay.state.repoRoot!;
-        const prRec = replay.state.pr!;
-        const currentHeadSha = replay.state.headSha ?? prRec.headSha;
+        let revalidationDeadlineMs: number | undefined;
+        while (true) {
+          replay = replayJournal(runPaths.journalPath);
+          const repo = replay.state.repoSlug!;
+          const repoRoot = replay.state.repoRoot!;
+          const prRec = replay.state.pr!;
+          const currentHeadSha = replay.state.headSha ?? prRec.headSha;
 
-        if (!replay.state.merge) {
-          const livePr = await prClient.getPr({ repo, number: prRec.number });
-          verifyPrIdentityIfMetadataPresent(livePr, { repo, branch, baseBranch }, "PR merge");
-          const priorMergeDispatched =
-            replay.state.mergeProgress?.phase === "merge_dispatched" &&
-            replay.state.mergeProgress.prNumber === prRec.number &&
-            replay.state.mergeProgress.headSha === currentHeadSha;
-          if (livePr.state === "MERGED") {
-            if (livePr.headSha !== currentHeadSha) {
-              throw new Error(
-                `PR #${prRec.number} is already MERGED at head '${livePr.headSha}', not expected '${currentHeadSha}'; refusing to adopt unrelated merge.`,
-              );
-            }
-            if (!livePr.mergeCommitSha || !FULL_SHA_RE.test(livePr.mergeCommitSha)) {
-              throw new Error(
-                `PR #${prRec.number} is already MERGED, but GitHub returned no valid 40-hex mergeCommitSha.`,
-              );
-            }
-            const externalMerge = !priorMergeDispatched;
-            append("merge_recorded", "merge", `${runId}:merge:recorded`, {
-              prNumber: prRec.number,
-              prUrl: prRec.url,
-              headSha: currentHeadSha,
-              mergeCommitSha: livePr.mergeCommitSha,
-              method: externalMerge ? "external" : (replay.state.mergeProgress?.method ?? mergeMethod),
-              alreadyMerged: true,
-              ...(externalMerge ? { externalMerge: true } : {}),
-            });
-          } else {
-            // Record hash-chained gate receipts on currentHeadSha so `gate merge` has complete evidence!
-            if (effectiveGateRecorder && replay.state.gateReceipts?.headSha !== currentHeadSha) {
-              const { preflight } = await ensureMcp("merge");
-              const latestState = replayJournal(runPaths.journalPath).state;
-              const receipts = await effectiveGateRecorder.recordAll({
-                runId,
-                repoRoot,
-                repoSlug: repo,
-                baseBranch,
-                baseSha: latestState.baseSha!,
-                headSha: currentHeadSha,
-                prNumber: prRec.number,
-                lock: preflight.lock!,
-                state: latestState,
-              });
-              append("gate_receipts_recorded", "merge", `${runId}:gate-receipts:${currentHeadSha.slice(0, 12)}`, {
-                headSha: currentHeadSha,
-                receipts,
-              });
-            }
-
-            const recordDispatch = async () => {
-              append("merge_progress", "merge", `${runId}:merge:dispatch`, {
-                phase: "merge_dispatched",
+          if (!replay.state.merge) {
+            const stopRevalidationTimeout = (summary: string): ReplayedRunState => {
+              const ciAttempt = replayJournal(runPaths.journalPath).state.ciChecks.length + 1;
+              append("ci_check_recorded", "ci_wait", `${runId}:ci:pre-merge:${ciAttempt}`, {
+                attempt: ciAttempt,
                 prNumber: prRec.number,
                 headSha: currentHeadSha,
-                method: mergeMethod,
+                status: "timed_out",
+                checks: [],
+                failingChecks: [],
+                summary: `Pre-merge check revalidation timed out after ${ciTimeoutMs}ms: ${summary}`,
               });
-              await opts.onCheckpoint?.("after_dispatch:merge");
+              return stopRun(
+                "ci_wait",
+                "ci_wait_timeout",
+                `CI checks on PR #${prRec.number} (${prRec.url}) timed out during pre-merge revalidation after ${ciTimeoutMs}ms on head ${currentHeadSha.slice(0, 12)} (${summary}). Leaving PR open for owner inspection.`,
+                { prNumber: prRec.number, prUrl: prRec.url, headSha: currentHeadSha },
+              );
             };
-            const usesGateMergeRunner = mergeRunner instanceof GateMergeRunner;
-            if (!usesGateMergeRunner) {
-              await recordDispatch();
+            if (revalidationDeadlineMs !== undefined && clockNow() >= revalidationDeadlineMs) {
+              return stopRevalidationTimeout("revalidation budget exhausted before recheck");
             }
-            let merged: Awaited<ReturnType<MergeRunner["mergePr"]>>;
-            try {
-              merged = await mergeRunner.mergePr({
-                repo,
+            const livePrRes = await callGitHubWithRetry(
+              "pre-merge PR lookup",
+              () => prClient.getPr({ repo, number: prRec.number }),
+              { prNumber: prRec.number, prUrl: prRec.url, headSha: currentHeadSha },
+              revalidationDeadlineMs,
+            );
+            if (!livePrRes.ok) return livePrRes.stoppedState;
+            const livePr = livePrRes.value;
+            verifyPrIdentityIfMetadataPresent(livePr, { repo, branch, baseBranch }, "PR merge");
+            const priorMergeDispatched =
+              replay.state.mergeProgress?.phase === "merge_dispatched" &&
+              replay.state.mergeProgress.prNumber === prRec.number &&
+              replay.state.mergeProgress.headSha === currentHeadSha;
+            if (livePr.state === "MERGED") {
+              if (livePr.headSha !== currentHeadSha) {
+                throw new Error(
+                  `PR #${prRec.number} is already MERGED at head '${livePr.headSha}', not expected '${currentHeadSha}'; refusing to adopt unrelated merge.`,
+                );
+              }
+              if (!livePr.mergeCommitSha || !FULL_SHA_RE.test(livePr.mergeCommitSha)) {
+                throw new Error(
+                  `PR #${prRec.number} is already MERGED, but GitHub returned no valid 40-hex mergeCommitSha.`,
+                );
+              }
+              const externalMerge = !priorMergeDispatched;
+              append("merge_recorded", "merge", `${runId}:merge:recorded`, {
                 prNumber: prRec.number,
+                prUrl: prRec.url,
                 headSha: currentHeadSha,
-                method: mergeMethod,
-                repoRoot,
-                priorMergeDispatched,
-                ...(usesGateMergeRunner ? { onBeforeGateInvoke: recordDispatch } : {}),
+                mergeCommitSha: livePr.mergeCommitSha,
+                method: externalMerge ? "external" : (replay.state.mergeProgress?.method ?? mergeMethod),
+                alreadyMerged: true,
+                ...(externalMerge ? { externalMerge: true } : {}),
               });
-            } catch (mergeErr) {
-              if (
-                mergeErr instanceof MergeOwnerActionError ||
-                mergeErr instanceof MergeChecksNotReadyError ||
-                mergeErr instanceof MergePrecheckRefusedError
-              ) {
-                append("merge_progress", "merge", `${runId}:merge:refused`, {
-                  phase: "merge_refused",
+            } else {
+              // Recheck status checks and required-check policy immediately before merge so late-arriving
+              // external checks or newly added required contexts are never bypassed.
+              if (prClient.getChecksPolicy) {
+                if (revalidationDeadlineMs !== undefined && clockNow() >= revalidationDeadlineMs) {
+                  return stopRevalidationTimeout("revalidation budget exhausted before recheck");
+                }
+                const preMergePolicyRes = await callGitHubWithRetry(
+                  "pre-merge required-check policy lookup",
+                  () =>
+                    prClient.getChecksPolicy!({
+                      repo,
+                      baseBranch,
+                      headSha: currentHeadSha,
+                    }),
+                  { prNumber: prRec.number, prUrl: prRec.url, headSha: currentHeadSha },
+                  revalidationDeadlineMs,
+                );
+                if (!preMergePolicyRes.ok) return preMergePolicyRes.stoppedState;
+                const preMergePolicy = preMergePolicyRes.value;
+                if (revalidationDeadlineMs !== undefined && clockNow() >= revalidationDeadlineMs) {
+                  return stopRevalidationTimeout(
+                    `revalidation deadline elapsed during pre-merge policy lookup (${preMergePolicy.diagnostic ?? "policy"})`,
+                  );
+                }
+                const preMergeSnapRes = await callGitHubWithRetry(
+                  "pre-merge status checks lookup",
+                  () =>
+                    prClient.getCheckRuns({
+                      repo,
+                      number: prRec.number,
+                      headSha: currentHeadSha,
+                      requiredChecks: preMergePolicy.requiredChecks,
+                    }),
+                  { prNumber: prRec.number, prUrl: prRec.url, headSha: currentHeadSha },
+                  revalidationDeadlineMs,
+                );
+                if (!preMergeSnapRes.ok) return preMergeSnapRes.stoppedState;
+                const preMergeSnap = preMergeSnapRes.value;
+                if (revalidationDeadlineMs !== undefined && clockNow() >= revalidationDeadlineMs) {
+                  return stopRevalidationTimeout(
+                    `revalidation deadline elapsed during pre-merge check (${preMergeSnap.summary})`,
+                  );
+                }
+                const preMergeRequiredWorkflows = preMergePolicy.requiredWorkflowCount ?? 0;
+                const preMergePrReady =
+                  preMergeSnap.mergeStateStatus !== undefined &&
+                  PR_READY_MERGE_STATES.has(preMergeSnap.mergeStateStatus);
+                const readyNonEmptyGreen =
+                  preMergeSnap.state === "green" &&
+                  preMergeSnap.checks.length > 0 &&
+                  ((preMergePolicy.requiredPolicyResolved && preMergeRequiredWorkflows === 0) ||
+                    preMergePrReady);
+                const readyEmpty =
+                  (preMergeSnap.state === "green" ||
+                    (preMergeSnap.state === "pending" && preMergeSnap.headObserved === true)) &&
+                  preMergeSnap.checks.length === 0 &&
+                  preMergePolicy.requiredPolicyResolved &&
+                  preMergePolicy.requiredChecks.length === 0 &&
+                  preMergeRequiredWorkflows === 0;
+                if (!readyNonEmptyGreen && !readyEmpty) {
+                  if (preMergeSnap.state === "failed") {
+                    const ciAttempt = replayJournal(runPaths.journalPath).state.ciChecks.length + 1;
+                    append("ci_check_recorded", "ci_wait", `${runId}:ci:pre-merge:${ciAttempt}`, {
+                      attempt: ciAttempt,
+                      prNumber: prRec.number,
+                      headSha: currentHeadSha,
+                      status: "failed",
+                      checks: preMergeSnap.checks,
+                      failingChecks: preMergeSnap.failingChecks,
+                      summary: `Pre-merge check revalidation found failed: ${preMergeSnap.summary}`,
+                    });
+                    throw new MergeChecksNotReadyError(
+                      prRec.number,
+                      `FAIL checks: failing: ${preMergeSnap.failingChecks.join(", ") || preMergeSnap.summary}`,
+                    );
+                  }
+                  // Pending check or unresolved policy during pre-merge revalidation: enforce shared
+                  // deadline BEFORE starting another revalidation cycle, then return to bounded CI wait.
+                  revalidationDeadlineMs ??= clockNow() + ciTimeoutMs;
+                  if (clockNow() >= revalidationDeadlineMs) {
+                    return stopRevalidationTimeout(preMergeSnap.summary);
+                  }
+                  const ciAttempt = replayJournal(runPaths.journalPath).state.ciChecks.length + 1;
+                  append("ci_check_recorded", "ci_wait", `${runId}:ci:pre-merge:${ciAttempt}`, {
+                    attempt: ciAttempt,
+                    prNumber: prRec.number,
+                    headSha: currentHeadSha,
+                    status: "pending",
+                    checks: preMergeSnap.checks,
+                    failingChecks: preMergeSnap.failingChecks,
+                    summary: `Pre-merge check revalidation returned to CI wait: ${preMergeSnap.summary}`,
+                  });
+                  if (ciPollIntervalMs > 0) {
+                    const backoffMs = Math.min(ciPollIntervalMs, Math.max(0, revalidationDeadlineMs - clockNow()));
+                    if (backoffMs > 0) await sleepMs(backoffMs);
+                  }
+                  if (clockNow() >= revalidationDeadlineMs) {
+                    return stopRevalidationTimeout(preMergeSnap.summary);
+                  }
+                  const rewaited = await waitForCiReady(true, revalidationDeadlineMs);
+                  if (!rewaited.ok) return rewaited.stoppedState;
+                  currentStage = "merge";
+                  continue;
+                }
+              }
+
+              // Record hash-chained gate receipts on currentHeadSha so `gate merge` has complete evidence!
+              if (effectiveGateRecorder && replay.state.gateReceipts?.headSha !== currentHeadSha) {
+                const { preflight } = await ensureMcp("merge");
+                const latestState = replayJournal(runPaths.journalPath).state;
+                const receipts = await effectiveGateRecorder.recordAll({
+                  runId,
+                  repoRoot,
+                  repoSlug: repo,
+                  baseBranch,
+                  baseSha: latestState.baseSha!,
+                  headSha: currentHeadSha,
+                  prNumber: prRec.number,
+                  lock: preflight.lock!,
+                  state: latestState,
+                });
+                append("gate_receipts_recorded", "merge", `${runId}:gate-receipts:${currentHeadSha.slice(0, 12)}`, {
+                  headSha: currentHeadSha,
+                  receipts,
+                });
+              }
+
+              const recordDispatch = async () => {
+                append("merge_progress", "merge", `${runId}:merge:dispatch`, {
+                  phase: "merge_dispatched",
                   prNumber: prRec.number,
                   headSha: currentHeadSha,
                   method: mergeMethod,
                 });
+                await opts.onCheckpoint?.("after_dispatch:merge");
+              };
+              const usesGateMergeRunner = mergeRunner instanceof GateMergeRunner;
+              if (!usesGateMergeRunner) {
+                await recordDispatch();
               }
-              if (mergeErr instanceof MergeChecksNotReadyError) {
-                const ciAttempt = replayJournal(runPaths.journalPath).state.ciChecks.length + 1;
-                append("ci_check_recorded", "ci_wait", `${runId}:ci:recheck:${ciAttempt}`, {
-                  attempt: ciAttempt,
+              let merged: Awaited<ReturnType<MergeRunner["mergePr"]>>;
+              try {
+                merged = await mergeRunner.mergePr({
+                  repo,
                   prNumber: prRec.number,
                   headSha: currentHeadSha,
-                  status: mergeErr.isDefinitiveFailure ? "failed" : "pending",
-                  checks: [],
-                  failingChecks: mergeErr.isDefinitiveFailure ? [mergeErr.checksLine.slice(0, 200)] : [],
-                  summary: `Gate check detected incomplete/failing CI before merge: ${mergeErr.checksLine.slice(0, 300)}`,
+                  method: mergeMethod,
+                  repoRoot,
+                  priorMergeDispatched,
+                  ...(usesGateMergeRunner ? { onBeforeGateInvoke: recordDispatch } : {}),
                 });
+              } catch (mergeErr) {
+                if (
+                  mergeErr instanceof MergeOwnerActionError ||
+                  mergeErr instanceof MergeChecksNotReadyError ||
+                  mergeErr instanceof MergePrecheckRefusedError
+                ) {
+                  append("merge_progress", "merge", `${runId}:merge:refused`, {
+                    phase: "merge_refused",
+                    prNumber: prRec.number,
+                    headSha: currentHeadSha,
+                    method: mergeMethod,
+                  });
+                }
+                if (mergeErr instanceof MergeChecksNotReadyError) {
+                  const ciAttempt = replayJournal(runPaths.journalPath).state.ciChecks.length + 1;
+                  append("ci_check_recorded", "ci_wait", `${runId}:ci:recheck:${ciAttempt}`, {
+                    attempt: ciAttempt,
+                    prNumber: prRec.number,
+                    headSha: currentHeadSha,
+                    status: mergeErr.isDefinitiveFailure ? "failed" : "pending",
+                    checks: [],
+                    failingChecks: mergeErr.isDefinitiveFailure ? [mergeErr.checksLine.slice(0, 200)] : [],
+                    summary: `Gate check detected incomplete/failing CI before merge: ${mergeErr.checksLine.slice(0, 300)}`,
+                  });
+                }
+                throw mergeErr;
               }
-              throw mergeErr;
+              if (!merged.merged || !FULL_SHA_RE.test(merged.mergeCommitSha)) {
+                throw new Error(
+                  `Merge runner failed to produce a valid 40-hex mergeCommitSha for PR #${prRec.number}.`,
+                );
+              }
+              await opts.onCheckpoint?.("after_side_effect:merge");
+              append("merge_recorded", "merge", `${runId}:merge:recorded`, {
+                prNumber: prRec.number,
+                prUrl: prRec.url,
+                headSha: currentHeadSha,
+                mergeCommitSha: merged.mergeCommitSha,
+                method: merged.method,
+                alreadyMerged: merged.alreadyMerged,
+                ...(merged.externalMerge ? { externalMerge: true } : {}),
+              });
             }
-            if (!merged.merged || !FULL_SHA_RE.test(merged.mergeCommitSha)) {
-              throw new Error(
-                `Merge runner failed to produce a valid 40-hex mergeCommitSha for PR #${prRec.number}.`,
-              );
-            }
-            await opts.onCheckpoint?.("after_side_effect:merge");
-            append("merge_recorded", "merge", `${runId}:merge:recorded`, {
-              prNumber: prRec.number,
-              prUrl: prRec.url,
-              headSha: currentHeadSha,
-              mergeCommitSha: merged.mergeCommitSha,
-              method: merged.method,
-              alreadyMerged: merged.alreadyMerged,
-              ...(merged.externalMerge ? { externalMerge: true } : {}),
-            });
           }
+          append("transition_completed", "merge", `${runId}:merge:completed`, {
+            prNumber: prRec.number,
+            mergeCommitSha: replayJournal(runPaths.journalPath).state.merge!.mergeCommitSha,
+          });
+          await opts.onCheckpoint?.("after_stage:merge");
+          break;
         }
-        append("transition_completed", "merge", `${runId}:merge:completed`, {
-          prNumber: prRec.number,
-          mergeCommitSha: replayJournal(runPaths.journalPath).state.merge!.mergeCommitSha,
-        });
-        await opts.onCheckpoint?.("after_stage:merge");
       }
 
       // === Stage 14: report & finalize (hash the finalized completed state!) ===
