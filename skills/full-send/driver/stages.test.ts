@@ -23,6 +23,7 @@ import {
   runKeyStage,
   runReviewLoop,
   type FixContext,
+  validateSingleInputGenerator,
 } from "./stages.ts";
 import {
   McpClient,
@@ -4214,5 +4215,167 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
         env.cleanup();
       }
     }
-  });
+  }, 15_000);
+
+  test("Fix I R2 (Sol F4/F5/F6/F7): per-author generator validation on seeded draws without peer leak, 1 vs 1.0 Python parity, and bounded timeout on stuck child", async () => {
+    const lock = loadLockFile().lock;
+    const specOutput = {
+      status: "contract" as const,
+      oracle_command: null,
+      grade_mode: "oracle-grade" as const,
+      entry_point: {
+        kind: "function" as const,
+        name: "num_kind",
+        signature: "num_kind(x: number) -> number",
+        input_schema: '{"x": number}',
+        output_schema: "number",
+      },
+      rules: ["R1"],
+      public_fixtures: [{ layer: "unit", rule: "R1", input_json: JSON.stringify({ x: 2 }) }],
+      base_runner: null,
+      reason: "Numeric contract.",
+    };
+
+    // 1. Sol F4 & F5: gen_a fails ONLY on seeded draw (never smoke) with a secret marker, while gen_b returns empty [] on smoke.
+    // BOTH fail individually and get 1 isolated repair; NEITHER sees the peer's marker; both succeed after repair!
+    {
+      const env = makeTempEnv("fix-i-r2-gen-isolation", "Return x.\n");
+      const genASecret = "GEN_A_PRIVATE_STDERR_MARKER_777";
+      const genAInitial = [
+        "import argparse, json, sys",
+        "ap = argparse.ArgumentParser(); ap.add_argument('--seed', required=True); ap.add_argument('--attempt', required=True); a = ap.parse_args()",
+        "if not a.seed.startswith('smoke:'):",
+        `    sys.stderr.write('${genASecret}\\n'); sys.exit(2)`,
+        "print(json.dumps({'cases': [{'layer': 'unit', 'rule': 'R1', 'input': {'x': 2}}]}))",
+      ].join("\n");
+      const genBEmpty = [
+        "import argparse, json",
+        "ap = argparse.ArgumentParser(); ap.add_argument('--seed', required=True); ap.add_argument('--attempt', required=True); ap.parse_args()",
+        "print(json.dumps({'cases': []}))",
+      ].join("\n");
+      // Sol F6: valid generator emits x: 1.0 (float) and oracles emit int 1 vs float 1.0 so Python comparator distinguishes them!
+      const validFloatGen = [
+        "import argparse, json",
+        "ap = argparse.ArgumentParser(); ap.add_argument('--seed', required=True); ap.add_argument('--attempt', required=True); ap.parse_args()",
+        "print('{\"cases\":[{\"layer\":\"unit\",\"rule\":\"R1\",\"input\":{\"x\":1.0}}]}')",
+      ].join("\n");
+      const oracleInt = [
+        "import json, sys",
+        "cases = json.loads(sys.stdin.read())['cases']",
+        "print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': 1 if c['input']['x'] == 1 else 2} for c in cases]}))",
+      ].join("\n");
+      const oracleFloat = [
+        "import json, sys",
+        "cases = json.loads(sys.stdin.read())['cases']",
+        "print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': 1.0 if c['input']['x'] == 1 else 2} for c in cases]}))",
+      ].join("\n");
+
+      // Compute Python exact disagreement ID for input {"x":1.0}, expected_a=1 (int), expected_b=1.0 (float)!
+      const pyIdProc = Bun.spawnSync(
+        [
+          "python3",
+          "-c",
+          [
+            "import hashlib, json, sys",
+            "def canon(o): return json.dumps(o, sort_keys=True, separators=(',', ':'))",
+            `ma, mb = ${JSON.stringify(lock.roles.key_writer_a.model)}, ${JSON.stringify(lock.roles.key_writer_b.model)}`,
+            "inp = json.loads('{\"x\":1.0}')",
+            "p = [ma, mb, 'unit', canon(inp), 'R1', canon(1), 'R1', canon(1.0)]",
+            "print('D-' + hashlib.sha256(canon(p).encode()).hexdigest()[:10])",
+          ].join("\n"),
+        ],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+      expect(pyIdProc.exitCode).toBe(0);
+      const expectedFloatDid = pyIdProc.stdout.toString("utf8").trim();
+
+      let repairPromptA = "";
+      let repairPromptB = "";
+      let arbiterSawFloatDid = false;
+      const fake = startFakeT3Server({
+        requireRegisteredProject: true,
+        outputHandler: (args) => {
+          const title = String(args.title ?? "");
+          const msg = String(args.message ?? "");
+          if (title.includes("arbiter")) {
+            arbiterSawFloatDid = msg.includes(expectedFloatDid);
+            return {
+              rulings: [{ id: expectedFloatDid, choice: "pick_b", reason: "Float 1.0 required." }],
+              summary: "Picked float 1.0.",
+            };
+          }
+          if (msg.includes("Protocol Validation Failure")) {
+            if (title.includes("key_writer_a")) {
+              repairPromptA = msg;
+              return { language: "python3", oracle_source: oracleInt, input_gen_source: validFloatGen, reason: "fixed gen A" };
+            }
+            repairPromptB = msg;
+            return { language: "python3", oracle_source: oracleFloat, input_gen_source: validFloatGen, reason: "fixed gen B" };
+          }
+          if (msg.includes("Independent Oracle Cross-Check Repair")) {
+            if (title.includes("key_writer_a")) {
+              return { language: "python3", oracle_source: oracleInt, input_gen_source: validFloatGen, reason: "A keeps int" };
+            }
+            return { language: "python3", oracle_source: oracleFloat, input_gen_source: validFloatGen, reason: "B keeps float" };
+          }
+          if (msg.includes("Phase 4b: Executable Oracle")) {
+            if (title.includes("key_writer_a")) {
+              return { language: "python3", oracle_source: oracleInt, input_gen_source: genAInitial, reason: "init A" };
+            }
+            return { language: "python3", oracle_source: oracleFloat, input_gen_source: genBEmpty, reason: "init B" };
+          }
+          return specOutput;
+        },
+      });
+      const client = new McpClient({ mcpUrl: fake.mcpUrl, token: fake.token });
+      try {
+        await client.initialize();
+        const res = await runKeyStage({
+          runId: env.runPaths.runId,
+          runDir: env.runPaths.runDir,
+          repoRoot: env.repoDir,
+          baseSha: env.repo.baseSha,
+          expectedRequestSha256: env.requestSha256,
+          lock,
+          capabilities: DEFAULT_FAKE_CAPABILITIES,
+          client,
+          oracleCrossCheckSeeds: 1,
+        });
+        expect(res.status).toBe("contract_required");
+        if (res.status !== "contract_required") throw new Error("expected contract_required");
+        // Sol F4: A saw its own error; B saw its empty-cases error and NEVER saw A's stderr!
+        expect(repairPromptA).toContain(genASecret);
+        expect(repairPromptB).toContain("returned zero cases");
+        expect(repairPromptB).not.toContain(genASecret);
+        // Sol F6: Python comparator detected 1 vs 1.0 disagreement and produced exact keytool.py ID!
+        expect(arbiterSawFloatDid).toBe(true);
+        expect(res.lockedSpec?.oracleResolutions).toEqual({ [expectedFloatDid]: "B" });
+      } finally {
+        await client.close();
+        fake.stop();
+        env.cleanup();
+      }
+    }
+
+    // 2. Sol F7: Stuck generator holding inherited pipes via grandchild exits within bounded timeout (never hangs)!
+    {
+      const tmp = mkdtempSync(join(tmpdir(), "fix-i-stuck-gen-"));
+      try {
+        const stuckGen = join(tmp, "stuck.py");
+        writeFileSync(
+          stuckGen,
+          "import subprocess, time\nsubprocess.Popen(['sleep', '30'])\ntime.sleep(30)\n",
+          "utf8",
+        );
+        const t0 = Date.now();
+        const res = await validateSingleInputGenerator("python3", stuckGen, "smoke:g0", 1, 150);
+        const elapsed = Date.now() - t0;
+        expect(res.ok).toBe(false);
+        if (!res.ok) expect(res.reason).toContain("timed out after 150ms");
+        expect(elapsed).toBeLessThan(3_500);
+      } finally {
+        rmSync(tmp, { recursive: true, force: true });
+      }
+    }
+  }, 15_000);
 });

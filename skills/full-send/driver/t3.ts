@@ -379,7 +379,7 @@ export class McpClient {
 
     if (!res.ok) {
       const errText = await res.text();
-      throw new Error(`MCP HTTP ${res.status} on ${method}: ${errText.slice(0, 300)}`);
+      throw new Error(`MCP HTTP ${res.status} on ${method}: ${errText}`);
     }
     if (isNotification || res.status === 202) return null;
 

@@ -29,7 +29,13 @@ import {
   reconcileCappedChecker,
   runChecker,
 } from "./checker.ts";
-import { runJsonProtocolCommand, verifyRunnerShimOnCommit } from "./grader.ts";
+import {
+  crossCheckOracleOutputsWithPython,
+  mergeRawCasesWithPython,
+  runJsonProtocolCommand,
+  runSubprocessWithTimeout,
+  verifyRunnerShimOnCommit,
+} from "./grader.ts";
 import {
   appendNextJournalEntry,
   applyCategoryGeneralRulePolicy,
@@ -42,6 +48,7 @@ import {
   type LockedKeySpecRecord,
   parseJournalFile,
   type PersistedReviewContext,
+  PipelineInvariantError,
   type RecordedDecisionRecord,
   repairJournalTail,
   replayJournal,
@@ -500,18 +507,20 @@ function buildInputGenWrapperSource(
     "            return 2",
     "        raw = json.loads(proc.stdout)",
     "        cases = raw.get('cases') if isinstance(raw, dict) else raw",
-    "        if not isinstance(cases, list):",
-    "            sys.stderr.write(f'generator {cmd} did not return a JSON list or {{\"cases\": [...]}}\\n')",
+    "        if not isinstance(cases, list) or len(cases) == 0:",
+    "            sys.stderr.write(f'generator {cmd} did not return a non-empty JSON list or {{\"cases\": [...]}}\\n')",
     "            return 2",
     "        for c in cases:",
     "            if not isinstance(c, dict):",
     "                sys.stderr.write('generator case must be an object\\n')",
     "                return 2",
-    "            layer = str(c.get('layer') or '').strip()",
-    "            rule = str(c.get('rule') or '').strip()",
-    "            if not layer or not rule or not isinstance(c.get('input'), dict):",
-    "                sys.stderr.write('generator case missing layer, rule, or JSON object input\\n')",
+    "            raw_layer = c.get('layer')",
+    "            raw_rule = c.get('rule')",
+    "            if not isinstance(raw_layer, str) or not raw_layer.strip() or not isinstance(raw_rule, str) or not raw_rule.strip() or not isinstance(c.get('input'), dict):",
+    "                sys.stderr.write('generator case missing string layer/rule or JSON object input\\n')",
     "                return 2",
+    "            layer = raw_layer.strip()",
+    "            rule = raw_rule.strip()",
     "            key = (layer, json.dumps(c['input'], sort_keys=True, separators=(',', ':')))",
     "            if key in key_to_idx:",
     "                prev_idx = key_to_idx[key]",
@@ -538,45 +547,8 @@ function buildInputGenWrapperSource(
 }
 
 export type SeededDrawResult =
-  | { readonly ok: true; readonly cases: ReadonlyArray<PublicFixtureCase> }
+  | { readonly ok: true; readonly cases: ReadonlyArray<PublicFixtureCase>; readonly rawStdout: string }
   | { readonly ok: false; readonly reason: string };
-
-async function runSpawnWithTimeout(
-  argv: ReadonlyArray<string>,
-  timeoutMs: number,
-  cwd?: string,
-): Promise<{ readonly timedOut: boolean; readonly exitCode: number; readonly stdout: string; readonly stderr: string }> {
-  const proc = Bun.spawn([...argv], {
-    ...(cwd ? { cwd } : {}),
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    try {
-      proc.kill("SIGTERM");
-    } catch {
-      // ignore
-    }
-  }, timeoutMs);
-  let exitCode = -1;
-  let stdout = "";
-  let stderr = "";
-  try {
-    const [code, outText, errText] = await Promise.all([
-      proc.exited,
-      proc.stdout ? new Response(proc.stdout).text() : Promise.resolve(""),
-      proc.stderr ? new Response(proc.stderr).text() : Promise.resolve(""),
-    ]);
-    exitCode = code;
-    stdout = outText;
-    stderr = errText;
-  } finally {
-    clearTimeout(timer);
-  }
-  return { timedOut, exitCode, stdout, stderr };
-}
 
 export async function validateSingleInputGenerator(
   runtime: OracleLanguage,
@@ -585,12 +557,21 @@ export async function validateSingleInputGenerator(
   attempt: number,
   timeoutMs = 30_000,
 ): Promise<
-  | { readonly ok: true; readonly rules: ReadonlySet<string>; readonly caseCount: number }
+  | { readonly ok: true; readonly rules: ReadonlySet<string>; readonly caseCount: number; readonly rawStdout: string }
   | { readonly ok: false; readonly reason: string }
 > {
-  const res = await runSpawnWithTimeout([runtime, scriptPath, "--seed", seed, "--attempt", String(attempt)], timeoutMs);
+  const res = await runSubprocessWithTimeout({
+    argv: [runtime, scriptPath, "--seed", seed, "--attempt", String(attempt)],
+    timeoutMs,
+  });
+  if (!res.spawned) {
+    return {
+      ok: false,
+      reason: `Failed to spawn input generator (${runtime} ${scriptPath}): ${res.spawnError ?? "unknown error"}`,
+    };
+  }
   if (res.timedOut) {
-    return { ok: false, reason: `Input generator (${runtime} ${scriptPath}) timed out after ${timeoutMs}ms.` };
+    return { ok: false, reason: `Input generator (${runtime} ${scriptPath}) timed out after ${timeoutMs}ms (seed=${seed}).` };
   }
   if (res.exitCode !== 0) {
     const stderrText = res.stderr.trim();
@@ -601,7 +582,7 @@ export async function validateSingleInputGenerator(
         : stderrText || stdoutText;
     return {
       ok: false,
-      reason: `Input generator (${runtime} ${scriptPath}) exited ${res.exitCode}${detail ? `: ${detail}` : ""}`,
+      reason: `Input generator (${runtime} ${scriptPath}) exited ${res.exitCode} (seed=${seed})${detail ? `: ${detail}` : ""}`,
     };
   }
   let parsed: unknown;
@@ -610,7 +591,7 @@ export async function validateSingleInputGenerator(
   } catch (err) {
     return {
       ok: false,
-      reason: `Input generator (${runtime} ${scriptPath}) emitted invalid JSON (${err instanceof Error ? err.message : String(err)}): ${res.stdout.trim()}`,
+      reason: `Input generator (${runtime} ${scriptPath}) emitted invalid JSON (seed=${seed}, ${err instanceof Error ? err.message : String(err)}): ${res.stdout.trim()}`,
     };
   }
   const cases = Array.isArray(parsed)
@@ -621,31 +602,31 @@ export async function validateSingleInputGenerator(
   if (!cases || cases.length === 0) {
     return {
       ok: false,
-      reason: `Input generator (${runtime} ${scriptPath}) returned zero cases (expected non-empty JSON array or {"cases": [...]}).`,
+      reason: `Input generator (${runtime} ${scriptPath}) returned zero cases (seed=${seed}; expected non-empty JSON array or {"cases": [...]}).`,
     };
   }
   const rules = new Set<string>();
   for (let i = 0; i < cases.length; i += 1) {
     const c = cases[i];
     if (typeof c !== "object" || c === null || Array.isArray(c)) {
-      return { ok: false, reason: `Input generator (${runtime} ${scriptPath}) case #${i} must be a JSON object.` };
+      return { ok: false, reason: `Input generator (${runtime} ${scriptPath}) case #${i} must be a JSON object (seed=${seed}).` };
     }
     const obj = c as { layer?: unknown; rule?: unknown; input?: unknown };
     if (typeof obj.layer !== "string" || !obj.layer.trim()) {
-      return { ok: false, reason: `Input generator (${runtime} ${scriptPath}) case #${i} is missing non-empty string 'layer'.` };
+      return { ok: false, reason: `Input generator (${runtime} ${scriptPath}) case #${i} is missing non-empty string 'layer' (seed=${seed}).` };
     }
     if (typeof obj.rule !== "string" || !obj.rule.trim()) {
-      return { ok: false, reason: `Input generator (${runtime} ${scriptPath}) case #${i} is missing non-empty string 'rule'.` };
+      return { ok: false, reason: `Input generator (${runtime} ${scriptPath}) case #${i} is missing non-empty string 'rule' (seed=${seed}).` };
     }
     if (typeof obj.input !== "object" || obj.input === null || Array.isArray(obj.input)) {
       return {
         ok: false,
-        reason: `Input generator (${runtime} ${scriptPath}) case #${i} 'input' must be a JSON object (required by keytool.py).`,
+        reason: `Input generator (${runtime} ${scriptPath}) case #${i} 'input' must be a JSON object (seed=${seed}, required by keytool.py).`,
       };
     }
     rules.add(obj.rule.trim());
   }
-  return { ok: true, rules, caseCount: cases.length };
+  return { ok: true, rules, caseCount: cases.length, rawStdout: res.stdout.trim() };
 }
 
 export async function drawSeededInputCases(
@@ -655,10 +636,16 @@ export async function drawSeededInputCases(
   requiredRules: ReadonlyArray<string>,
   timeoutMs = 30_000,
 ): Promise<SeededDrawResult> {
-  const res = await runSpawnWithTimeout(
-    ["python3", wrapperPath, "--seed", seed, "--attempt", String(attempt)],
+  const res = await runSubprocessWithTimeout({
+    argv: ["python3", wrapperPath, "--seed", seed, "--attempt", String(attempt)],
     timeoutMs,
-  );
+  });
+  if (!res.spawned) {
+    return {
+      ok: false,
+      reason: `Failed to spawn input generator wrapper (${wrapperPath}): ${res.spawnError ?? "unknown error"}`,
+    };
+  }
   if (res.timedOut) {
     return { ok: false, reason: `Input generator wrapper timed out after ${timeoutMs}ms (seed=${seed}).` };
   }
@@ -719,7 +706,7 @@ export async function drawSeededInputCases(
   if (missing.length > 0) {
     return { ok: false, reason: `Input generator wrapper missed locked rules (seed=${seed}): ${missing.join(", ")}.` };
   }
-  return { ok: true, cases };
+  return { ok: true, cases, rawStdout: res.stdout.trim() };
 }
 
 export function writeOracleResolutionsFile(
@@ -874,7 +861,7 @@ export function assertReplayedKeyStageValid(
   params: Pick<RunKeyStageParams, "baseSha" | "expectedRequestSha256" | "lock">,
 ): void {
   if (record.baseSha !== params.baseSha || record.requestSha256 !== params.expectedRequestSha256) {
-    throw new Error(
+    throw new PipelineInvariantError(
       `Journaled key_stage_decided disagrees with requested run (baseSha=${record.baseSha}/${params.baseSha}, requestSha256=${record.requestSha256}/${params.expectedRequestSha256}).`,
     );
   }
@@ -888,10 +875,10 @@ export function assertReplayedKeyStageValid(
     record.keyWriterB.provider !== lockB.provider ||
     record.keyWriterB.model !== lockB.model
   ) {
-    throw new Error("Journaled key_stage_decided writer models/families disagree with lock file.");
+    throw new PipelineInvariantError("Journaled key_stage_decided writer models/families disagree with lock file.");
   }
   if (record.keyWriterA.family === record.keyWriterB.family) {
-    throw new Error(
+    throw new PipelineInvariantError(
       `Journaled key_stage_decided violates cross-family rule (both '${record.keyWriterA.family}').`,
     );
   }
@@ -909,7 +896,7 @@ export function assertReplayedKeyStageValid(
       (record.decision === "skipped_no_contract" && record.arbitrated === true) ||
       (record.decision === "contract_required" && record.lockedSpec?.arbitrated === true));
   if (record.decision !== expectedDecision && !allowedContractSubDecision && !allowedArbitratedSplit) {
-    throw new Error(
+    throw new PipelineInvariantError(
       `Journaled key_stage_decided decision '${record.decision}' disagrees with writer statuses (${record.keyWriterA.status}/${record.keyWriterB.status} -> '${expectedDecision}').`,
     );
   }
@@ -1155,6 +1142,9 @@ export interface RepairOracleAuthorsParams extends KeyOracleCheckerContext {
   readonly lockedSpec: Pick<LockedKeySpecRecord, "gradeMode" | "entryPoint" | "rules" | "publicFixtures">;
   readonly disagreements: ReadonlyArray<OracleDisagreementCase>;
   readonly validationCases: ReadonlyArray<PublicFixtureCase>;
+  readonly validationPayloadJson?: string;
+  readonly validationExpectedCount?: number;
+  readonly outputPathPrefix?: string;
   readonly existingOracleA: OracleArtifactRef;
   readonly existingOracleB: OracleArtifactRef;
   readonly briefIdPrefix: string;
@@ -1169,6 +1159,8 @@ export interface RepairOracleAuthorsResult {
   readonly repairedB: boolean;
   readonly valuesA?: ReadonlyArray<unknown>;
   readonly valuesB?: ReadonlyArray<unknown>;
+  readonly rawStdoutA?: string;
+  readonly rawStdoutB?: string;
   readonly repairProtocolErrorA?: string;
   readonly repairProtocolErrorB?: string;
 }
@@ -1266,22 +1258,28 @@ export async function repairOracleAuthorsForDisagreements(
     readonly ref: OracleArtifactRef;
     readonly repaired: boolean;
     readonly values?: ReadonlyArray<unknown>;
+    readonly rawStdout?: string;
     readonly protocolError?: string;
   }> => {
     const ext = oracleExtFor(candidate.language);
-    const tmpPath = join(params.oraclesDir, `oracle_${side}.repair.${ext}`);
+    const tmpPath = join(params.oraclesDir, `oracle_${side}.repair-probe.${ext}`);
     writeFileAtomic(tmpPath, candidate.oracle_source, 0o600);
     try {
       const check = await runJsonProtocolCommand({
         argv: [candidate.language, tmpPath],
         cwd: params.oraclesDir,
         fixtures: params.validationCases,
+        ...(params.validationPayloadJson ? { casesPayloadJson: params.validationPayloadJson } : {}),
+        ...(params.validationExpectedCount !== undefined ? { expectedCaseCount: params.validationExpectedCount } : {}),
         label: `oracle_${side} disagreement repair validation`,
       });
       if (!check.ok) {
         return { ref: existing, repaired: false, protocolError: check.reason };
       }
-      const targetPath = join(params.oraclesDir, `oracle_${side}.${ext}`);
+      const targetFilename = params.outputPathPrefix
+        ? `oracle_${side}.${params.outputPathPrefix}.${ext}`
+        : `oracle_${side}.${ext}`;
+      const targetPath = join(params.oraclesDir, targetFilename);
       writeFileAtomic(targetPath, candidate.oracle_source, 0o600);
       return {
         ref: {
@@ -1291,6 +1289,7 @@ export async function repairOracleAuthorsForDisagreements(
         },
         repaired: true,
         values: check.values,
+        rawStdout: check.rawStdout,
       };
     } finally {
       rmSync(tmpPath, { force: true });
@@ -1309,6 +1308,8 @@ export async function repairOracleAuthorsForDisagreements(
     repairedB: resB.repaired,
     ...(resA.values ? { valuesA: resA.values } : {}),
     ...(resB.values ? { valuesB: resB.values } : {}),
+    ...(resA.rawStdout ? { rawStdoutA: resA.rawStdout } : {}),
+    ...(resB.rawStdout ? { rawStdoutB: resB.rawStdout } : {}),
     ...(resA.protocolError ? { repairProtocolErrorA: resA.protocolError } : {}),
     ...(resB.protocolError ? { repairProtocolErrorB: resB.protocolError } : {}),
   };
@@ -1328,6 +1329,8 @@ export interface ResolveOracleDisagreementsParams extends KeyOracleCheckerContex
   readonly briefId: string;
   readonly clientRequestId: string;
   readonly transitionId: string;
+  readonly headSha?: string;
+  readonly attempt?: number;
   readonly drawSeed?: string;
   readonly oracleACommand?: string;
   readonly oracleBCommand?: string;
@@ -1455,6 +1458,8 @@ export async function resolveOracleDisagreementsWithArbiter(
     transitionId: params.transitionId,
     payload: {
       phase: params.phase,
+      ...(params.headSha ? { headSha: params.headSha } : {}),
+      ...(params.attempt !== undefined ? { attempt: params.attempt } : {}),
       ...(params.drawSeed ? { drawSeed: params.drawSeed } : {}),
       resolutionsPath: written.resolutionsPath,
       resolutions,
@@ -2122,7 +2127,20 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
       },
     );
 
-    const writeAndValidatePair = async () => {
+    const crossCheckSeedCount = Math.max(0, params.oracleCrossCheckSeeds ?? DEFAULT_ORACLE_CROSS_CHECK_SEEDS);
+    const drawSchedule: ReadonlyArray<{ readonly seed: string; readonly attempt: number; readonly isSmoke: boolean }> = [
+      { seed: "smoke", attempt: 1, isSmoke: true },
+      ...Array.from({ length: crossCheckSeedCount }, (_, i) => {
+        const k = i + 1;
+        return {
+          seed: sha256Text(`${params.runId}:${params.baseSha}:oracle-crosscheck:${k}`).slice(0, 16),
+          attempt: k,
+          isSmoke: false,
+        };
+      }),
+    ];
+
+    const writeAndValidatePairOnAllDraws = async () => {
       const oracleAPath = writeOracleFile(`oracle_a.${extFor(authorA.language)}`, authorA.oracle_source);
       const oracleBPath = writeOracleFile(`oracle_b.${extFor(authorB.language)}`, authorB.oracle_source);
       const genAPath = writeOracleFile(`gen_a.${extFor(authorA.language)}`, authorA.input_gen_source);
@@ -2138,21 +2156,49 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
         ),
         0o700,
       );
+      const nextOracleA: OracleArtifactRef = {
+        language: authorA.language,
+        path: oracleAPath,
+        command: formatScriptCommand(authorA.language, oracleAPath),
+      };
+      const nextOracleB: OracleArtifactRef = {
+        language: authorB.language,
+        path: oracleBPath,
+        command: formatScriptCommand(authorB.language, oracleBPath),
+      };
 
-      const [smokeA, smokeB, wrapperSmoke] = await Promise.all([
+      // Validate each author's oracle on public fixtures AND each author's generator individually on the
+      // EXACT wrapper arguments (`<seed>:g0` for A, `<seed>:g1` for B) across smoke + all seeded draws.
+      // Never forward any shared wrapper diagnostic across authors.
+      const [smokeA, smokeB, genResultsA, genResultsB] = await Promise.all([
         runJsonProtocolCommand({
-          argv: [authorA.language, oracleAPath],
+          argv: [nextOracleA.language, nextOracleA.path],
           cwd: oraclesDir,
           fixtures: lockedPublicFixtures,
           label: "oracle_a smoke test",
         }),
         runJsonProtocolCommand({
-          argv: [authorB.language, oracleBPath],
+          argv: [nextOracleB.language, nextOracleB.path],
           cwd: oraclesDir,
           fixtures: lockedPublicFixtures,
           label: "oracle_b smoke test",
         }),
-        drawSeededInputCases(nextWrapperPath, "smoke", 1, lockedRules),
+        Promise.all(
+          drawSchedule.map((d) =>
+            validateSingleInputGenerator(authorA.language, genAPath, `${d.seed}:g0`, d.attempt).then((res) => ({
+              draw: d,
+              res,
+            })),
+          ),
+        ),
+        Promise.all(
+          drawSchedule.map((d) =>
+            validateSingleInputGenerator(authorB.language, genBPath, `${d.seed}:g1`, d.attempt).then((res) => ({
+              draw: d,
+              res,
+            })),
+          ),
+        ),
       ]);
 
       const errsA: string[] = [];
@@ -2160,74 +2206,115 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
       if (!smokeA.ok) errsA.push(`oracle_a failed public-fixture protocol check: ${smokeA.reason}`);
       if (!smokeB.ok) errsB.push(`oracle_b failed public-fixture protocol check: ${smokeB.reason}`);
 
-      let wrapperOk = wrapperSmoke.ok;
-      let wrapperErr: string | undefined;
-      if (!wrapperSmoke.ok) {
-        wrapperErr = wrapperSmoke.reason;
-        // Attribute generator failures to the specific failing author(s) so only the failing author repairs.
-        const [genCheckA, genCheckB] = await Promise.all([
-          validateSingleInputGenerator(authorA.language, genAPath, "smoke:a", 1),
-          validateSingleInputGenerator(authorB.language, genBPath, "smoke:b", 1),
-        ]);
-        if (!genCheckA.ok) errsA.push(`gen_a failed input-generator protocol check: ${genCheckA.reason}`);
-        if (!genCheckB.ok) errsB.push(`gen_b failed input-generator protocol check: ${genCheckB.reason}`);
-        if (genCheckA.ok && genCheckB.ok) {
-          const missingA = lockedRules.filter((r) => !genCheckA.rules.has(r));
-          const missingB = lockedRules.filter((r) => !genCheckB.rules.has(r));
-          if (missingA.length > 0) {
-            errsA.push(`gen_a did not cover locked rule(s): ${missingA.join(", ")} (${wrapperSmoke.reason})`);
+      const seededRawSources: string[] = [JSON.stringify(lockedPublicFixtures)];
+      for (let i = 0; i < drawSchedule.length; i += 1) {
+        const d = drawSchedule[i]!;
+        const rA = genResultsA[i]!.res;
+        const rB = genResultsB[i]!.res;
+        if (!rA.ok) errsA.push(`gen_a failed protocol check (seed=${d.seed}:g0, attempt=${d.attempt}): ${rA.reason}`);
+        if (!rB.ok) errsB.push(`gen_b failed protocol check (seed=${d.seed}:g1, attempt=${d.attempt}): ${rB.reason}`);
+        if (rA.ok && rB.ok) {
+          const combinedRules = new Set<string>([...rA.rules, ...rB.rules]);
+          const missingCombined = lockedRules.filter((r) => !combinedRules.has(r));
+          if (missingCombined.length > 0) {
+            const missingA = missingCombined.filter((r) => !rA.rules.has(r));
+            const missingB = missingCombined.filter((r) => !rB.rules.has(r));
+            if (missingA.length > 0) {
+              errsA.push(`gen_a did not cover locked rule(s) on draw seed=${d.seed}: ${missingA.join(", ")}.`);
+            }
+            if (missingB.length > 0) {
+              errsB.push(`gen_b did not cover locked rule(s) on draw seed=${d.seed}: ${missingB.join(", ")}.`);
+            }
           }
-          if (missingB.length > 0) {
-            errsB.push(`gen_b did not cover locked rule(s): ${missingB.join(", ")} (${wrapperSmoke.reason})`);
-          }
-          if (missingA.length === 0 && missingB.length === 0) {
-            errsA.push(wrapperSmoke.reason);
-            errsB.push(wrapperSmoke.reason);
+          if (!d.isSmoke) {
+            seededRawSources.push(rA.rawStdout, rB.rawStdout);
           }
         }
       }
 
+      if (errsA.length > 0 || errsB.length > 0) {
+        return {
+          ok: false as const,
+          oracleA: nextOracleA,
+          oracleB: nextOracleB,
+          wrapperPath: nextWrapperPath,
+          errA: errsA.length > 0 ? errsA.join("\n") : undefined,
+          errB: errsB.length > 0 ? errsB.join("\n") : undefined,
+        };
+      }
+
+      // Preserve exact Python JSON types (e.g. int 1 vs float 1.0) across merge, oracle stdin, and comparison.
+      const merged = await mergeRawCasesWithPython({ rawSources: seededRawSources });
+      if (!merged.ok) {
+        return {
+          ok: false as const,
+          oracleA: nextOracleA,
+          oracleB: nextOracleB,
+          wrapperPath: nextWrapperPath,
+          errA: `Failed to merge cross-check cases: ${merged.reason}`,
+          errB: `Failed to merge cross-check cases: ${merged.reason}`,
+        };
+      }
+
+      const [runA, runB] = await Promise.all([
+        runJsonProtocolCommand({
+          argv: [nextOracleA.language, nextOracleA.path],
+          cwd: oraclesDir,
+          fixtures: lockedPublicFixtures,
+          casesPayloadJson: merged.runnerPayloadJson,
+          expectedCaseCount: merged.caseCount,
+          label: "oracle_a seeded cross-check",
+        }),
+        runJsonProtocolCommand({
+          argv: [nextOracleB.language, nextOracleB.path],
+          cwd: oraclesDir,
+          fixtures: lockedPublicFixtures,
+          casesPayloadJson: merged.runnerPayloadJson,
+          expectedCaseCount: merged.caseCount,
+          label: "oracle_b seeded cross-check",
+        }),
+      ]);
+      if (!runA.ok) errsA.push(`oracle_a failed seeded cross-check protocol: ${runA.reason}`);
+      if (!runB.ok) errsB.push(`oracle_b failed seeded cross-check protocol: ${runB.reason}`);
+      if (errsA.length > 0 || errsB.length > 0) {
+        return {
+          ok: false as const,
+          oracleA: nextOracleA,
+          oracleB: nextOracleB,
+          wrapperPath: nextWrapperPath,
+          errA: errsA.length > 0 ? errsA.join("\n") : undefined,
+          errB: errsB.length > 0 ? errsB.join("\n") : undefined,
+        };
+      }
+
       return {
-        oracleA: {
-          language: authorA.language,
-          path: oracleAPath,
-          command: formatScriptCommand(authorA.language, oracleAPath),
-        } as OracleArtifactRef,
-        oracleB: {
-          language: authorB.language,
-          path: oracleBPath,
-          command: formatScriptCommand(authorB.language, oracleBPath),
-        } as OracleArtifactRef,
+        ok: true as const,
+        oracleA: nextOracleA,
+        oracleB: nextOracleB,
         wrapperPath: nextWrapperPath,
-        errA: errsA.length > 0 ? errsA.join("\n") : undefined,
-        errB: errsB.length > 0 ? errsB.join("\n") : undefined,
-        wrapperOk,
-        wrapperErr,
+        merged,
+        rawStdoutA: runA.rawStdout,
+        rawStdoutB: runB.rawStdout,
       };
     };
 
-    let protocolRepairedA = false;
-    let protocolRepairedB = false;
-    let validated = await writeAndValidatePair();
-
-    if (validated.errA || validated.errB || !validated.wrapperOk) {
+    let validated = await writeAndValidatePairOnAllDraws();
+    if (!validated.ok) {
       const repaired = await runProtocolRepairForAuthors({
         errA: validated.errA,
         errB: validated.errB,
         generatorOnly: false,
-        phaseTag: "smoke",
+        phaseTag: "protocol",
       });
       if (repaired.repairedA) {
         authorA = repaired.repairedA;
-        protocolRepairedA = true;
       }
       if (repaired.repairedB) {
         authorB = repaired.repairedB;
-        protocolRepairedB = true;
       }
-      validated = await writeAndValidatePair();
-      if (validated.errA || validated.errB || !validated.wrapperOk) {
-        const combined = [validated.errA, validated.errB, validated.wrapperErr].filter(Boolean).join("\n");
+      validated = await writeAndValidatePairOnAllDraws();
+      if (!validated.ok) {
+        const combined = [validated.errA, validated.errB].filter(Boolean).join("\n");
         return stopKeyProtocolFailed(`Phase 4b protocol validation failed after author repair:\n${combined}`);
       }
     }
@@ -2235,136 +2322,15 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
     wrapperPath = validated.wrapperPath;
     let oracleA = validated.oracleA;
     let oracleB = validated.oracleB;
+    const { merged, rawStdoutA, rawStdoutB } = validated;
 
-    // Seeded pre-build cross-check of the two oracles (public fixtures + K deterministic seeded draws).
-    const crossCheckSeedCount = Math.max(0, params.oracleCrossCheckSeeds ?? DEFAULT_ORACLE_CROSS_CHECK_SEEDS);
-    const crossCheckCases: PublicFixtureCase[] = [];
-    const seenCaseKeys = new Set<string>();
-    const addCrossCheckCase = (c: PublicFixtureCase): void => {
-      const key = `${c.layer}\0${canonicalJsonAscii(c.input)}`;
-      if (seenCaseKeys.has(key)) return;
-      seenCaseKeys.add(key);
-      crossCheckCases.push(c);
-    };
-    for (const fixture of lockedPublicFixtures) {
-      addCrossCheckCase(fixture);
-    }
-    const seedIndices = Array.from({ length: crossCheckSeedCount }, (_, i) => i + 1);
-    const drawnBatches = await Promise.all(
-      seedIndices.map((k) => {
-        const drawSeed = sha256Text(`${params.runId}:${params.baseSha}:oracle-crosscheck:${k}`).slice(0, 16);
-        return drawSeededInputCases(wrapperPath, drawSeed, k, lockedRules).then((res) => ({ k, res }));
-      }),
-    );
-    for (const { k, res: drawn } of drawnBatches) {
-      if (!drawn.ok) {
-        return stopKeyProtocolFailed(`Phase 4b seeded cross-check draw #${k} failed: ${drawn.reason}`);
-      }
-      for (const c of drawn.cases) {
-        addCrossCheckCase(c);
-      }
-    }
-
-    let [runA, runB] = await Promise.all([
-      runJsonProtocolCommand({
-        argv: [oracleA.language, oracleA.path],
-        cwd: oraclesDir,
-        fixtures: crossCheckCases,
-        label: "oracle_a seeded cross-check",
-      }),
-      runJsonProtocolCommand({
-        argv: [oracleB.language, oracleB.path],
-        cwd: oraclesDir,
-        fixtures: crossCheckCases,
-        label: "oracle_b seeded cross-check",
-      }),
-    ]);
-
-    if (!runA.ok || !runB.ok) {
-      const canRepairA = !runA.ok && !protocolRepairedA;
-      const canRepairB = !runB.ok && !protocolRepairedB;
-      if (canRepairA || canRepairB) {
-        const repaired = await runProtocolRepairForAuthors({
-          errA: canRepairA ? `oracle_a failed seeded cross-check protocol: ${runA.reason}` : undefined,
-          errB: canRepairB ? `oracle_b failed seeded cross-check protocol: ${runB.reason}` : undefined,
-          generatorOnly: false,
-          phaseTag: "seeded",
-        });
-        if (repaired.repairedA) {
-          authorA = repaired.repairedA;
-          protocolRepairedA = true;
-          const pA = writeOracleFile(`oracle_a.${extFor(authorA.language)}`, authorA.oracle_source);
-          oracleA = { language: authorA.language, path: pA, command: formatScriptCommand(authorA.language, pA) };
-        }
-        if (repaired.repairedB) {
-          authorB = repaired.repairedB;
-          protocolRepairedB = true;
-          const pB = writeOracleFile(`oracle_b.${extFor(authorB.language)}`, authorB.oracle_source);
-          oracleB = { language: authorB.language, path: pB, command: formatScriptCommand(authorB.language, pB) };
-        }
-        [runA, runB] = await Promise.all([
-          runJsonProtocolCommand({
-            argv: [oracleA.language, oracleA.path],
-            cwd: oraclesDir,
-            fixtures: crossCheckCases,
-            label: "oracle_a seeded cross-check",
-          }),
-          runJsonProtocolCommand({
-            argv: [oracleB.language, oracleB.path],
-            cwd: oraclesDir,
-            fixtures: crossCheckCases,
-            label: "oracle_b seeded cross-check",
-          }),
-        ]);
-      }
-      if (!runA.ok || !runB.ok) {
-        const errs = [
-          !runA.ok ? `oracle_a: ${runA.reason}` : undefined,
-          !runB.ok ? `oracle_b: ${runB.reason}` : undefined,
-        ]
-          .filter(Boolean)
-          .join("\n");
-        return stopKeyProtocolFailed(`Phase 4b seeded cross-check protocol validation failed:\n${errs}`);
-      }
-    }
-
-    const collectDisagreements = (
-      valsA: ReadonlyArray<unknown>,
-      valsB: ReadonlyArray<unknown>,
-    ): OracleDisagreementCase[] => {
-      const diffs: OracleDisagreementCase[] = [];
-      const seenDids = new Set<string>();
-      for (let i = 0; i < crossCheckCases.length; i += 1) {
-        const c = crossCheckCases[i]!;
-        const va = valsA[i];
-        const vb = valsB[i];
-        if (jsonValuesEqual(va, vb)) continue;
-        const id = computeOracleDisagreementId({
-          modelA: keyWriterA.model,
-          modelB: keyWriterB.model,
-          layer: c.layer,
-          input: c.input,
-          ruleA: c.rule,
-          expectedA: va,
-          ruleB: c.rule,
-          expectedB: vb,
-        });
-        if (seenDids.has(id)) continue;
-        seenDids.add(id);
-        diffs.push({
-          id,
-          layer: c.layer,
-          rule_a: c.rule,
-          rule_b: c.rule,
-          input: c.input,
-          expected_a: va,
-          expected_b: vb,
-        });
-      }
-      return diffs;
-    };
-
-    const initialDisagreements = collectDisagreements(runA.values, runB.values);
+    const initialDisagreements = await crossCheckOracleOutputsWithPython({
+      casesJson: merged.casesJson,
+      oracleAStdout: rawStdoutA,
+      oracleBStdout: rawStdoutB,
+      modelA: keyWriterA.model,
+      modelB: keyWriterB.model,
+    });
     if (initialDisagreements.length > 0) {
       // Step 1: 1 independent isolated author repair turn per author (never showing peer outputs/code).
       const repaired = await repairOracleAuthorsForDisagreements({
@@ -2379,7 +2345,9 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
           publicFixtures: lockedPublicFixtures,
         },
         disagreements: initialDisagreements,
-        validationCases: crossCheckCases,
+        validationCases: lockedPublicFixtures,
+        validationPayloadJson: merged.runnerPayloadJson,
+        validationExpectedCount: merged.caseCount,
         existingOracleA: oracleA,
         existingOracleB: oracleB,
         briefIdPrefix: `key-oracle-repair-${params.baseSha.slice(0, 12)}${briefSuffix}`,
@@ -2388,11 +2356,17 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
       });
       oracleA = repaired.oracleA;
       oracleB = repaired.oracleB;
-      const finalValsA = repaired.valuesA ?? runA.values;
-      const finalValsB = repaired.valuesB ?? runB.values;
+      const finalRawStdoutA = repaired.rawStdoutA ?? rawStdoutA;
+      const finalRawStdoutB = repaired.rawStdoutB ?? rawStdoutB;
 
-      // Step 2: Re-check and route any remaining disagreements to per-case third-family arbiter.
-      const remainingDisagreements = collectDisagreements(finalValsA, finalValsB);
+      // Step 2: Re-check via Python keytool-parity comparator and route any remaining disagreements to per-case third-family arbiter.
+      const remainingDisagreements = await crossCheckOracleOutputsWithPython({
+        casesJson: merged.casesJson,
+        oracleAStdout: finalRawStdoutA,
+        oracleBStdout: finalRawStdoutB,
+        modelA: keyWriterA.model,
+        modelB: keyWriterB.model,
+      });
       if (remainingDisagreements.length > 0) {
         const arbRes = await resolveOracleDisagreementsWithArbiter({
           ...params,
@@ -2445,7 +2419,7 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
         buildInputGenWrapperSource([{ runtime: authorA.language, scriptPath: genAPath }], lockedRules),
         0o700,
       );
-      const genCheck = await validateSingleInputGenerator(authorA.language, genAPath, "smoke:a", 1);
+      const genCheck = await validateSingleInputGenerator(authorA.language, genAPath, "smoke:g0", 1);
       if (!genCheck.ok) {
         return { ok: false as const, wrapperPath: nextWrapperPath, error: genCheck.reason };
       }

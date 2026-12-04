@@ -80,6 +80,7 @@ export interface GradeResult {
   readonly headCommitSha: string;
   readonly keySha256: string;
   readonly casesSha256: string;
+  readonly drawSeed?: string;
   readonly failedRuleIds: ReadonlyArray<string>;
   readonly failures?: ReadonlyArray<GradeFailure>;
   readonly canaryLeaked: boolean;
@@ -505,11 +506,17 @@ export class KeytoolGrader implements Grader {
           ? parsed.keySha256.trim()
           : request.keySha256 ?? sha256Text(request.oracles.map((o) => o.oracleSha256).join(":"));
 
+    const drawSeed =
+      typeof parsed.draw_seed === "string" && parsed.draw_seed.trim().length > 0
+        ? parsed.draw_seed.trim()
+        : request.seed?.trim() || undefined;
+
     const result: GradeResult = {
       accepted,
       headCommitSha,
       keySha256,
       casesSha256,
+      ...(drawSeed ? { drawSeed } : {}),
       failedRuleIds,
       ...(failedRuleIds.length > 0
         ? { failures: failedRuleIds.map((ruleId) => ({ ruleId })) }
@@ -525,48 +532,49 @@ export class KeytoolGrader implements Grader {
   }
 }
 
-export type JsonProtocolCheckResult =
-  | { readonly ok: true; readonly values: ReadonlyArray<unknown> }
-  | { readonly ok: false; readonly reason: string };
+export interface SubprocessTimeoutResult {
+  readonly spawned: boolean;
+  readonly spawnError?: string;
+  readonly timedOut: boolean;
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
+}
 
 /**
- * Runs a keytool-compatible JSON runner or oracle directly via execv (NO shell),
- * feeding `{ cases: [{ layer, input }, ...] }` on stdin and validating
- * `{ status: "ok", results: [{ ok: true, value: ... }, ...] }` on stdout.
+ * Runs a subprocess directly via execv (NO shell) with bounded owned-stream reads and
+ * SIGTERM -> bounded SIGKILL cleanup so a stuck child holding inherited pipes can never hang.
  */
-export async function runJsonProtocolCommand(params: {
+export async function runSubprocessWithTimeout(params: {
   readonly argv: ReadonlyArray<string>;
-  readonly cwd: string;
-  readonly fixtures: ReadonlyArray<PublicFixtureCase>;
+  readonly cwd?: string;
+  readonly stdin?: string | Uint8Array;
   readonly env?: Record<string, string | undefined>;
   readonly timeoutMs?: number;
-  readonly label?: string;
-}): Promise<JsonProtocolCheckResult> {
-  const label = params.label ?? "runner";
-  if (params.argv.length === 0) {
-    return { ok: false, reason: `${label} argv is empty.` };
-  }
-  if (params.fixtures.length === 0) {
-    return { ok: false, reason: `${label} probe requires at least one public fixture.` };
-  }
-  const payload = JSON.stringify({
-    cases: params.fixtures.map((f) => ({ layer: f.layer, input: f.input })),
-  });
+  readonly killGraceMs?: number;
+}): Promise<SubprocessTimeoutResult> {
   const timeoutMs = params.timeoutMs ?? 30_000;
+  const killGraceMs = params.killGraceMs ?? 2_500;
 
   let proc: ReturnType<typeof Bun.spawn>;
   try {
     proc = Bun.spawn([...params.argv], {
-      cwd: params.cwd,
+      ...(params.cwd ? { cwd: params.cwd } : {}),
       env: { ...process.env, ...(params.env ?? {}), PYTHONDONTWRITEBYTECODE: "1" },
-      stdin: Buffer.from(payload, "utf8"),
+      ...(params.stdin !== undefined
+        ? { stdin: typeof params.stdin === "string" ? Buffer.from(params.stdin, "utf8") : params.stdin }
+        : {}),
       stdout: "pipe",
       stderr: "pipe",
     });
   } catch (err) {
     return {
-      ok: false,
-      reason: `Failed to spawn ${label} (${params.argv[0]}): ${err instanceof Error ? err.message : String(err)}`,
+      spawned: false,
+      spawnError: err instanceof Error ? err.message : String(err),
+      timedOut: false,
+      exitCode: -1,
+      stdout: "",
+      stderr: "",
     };
   }
 
@@ -622,10 +630,8 @@ export async function runJsonProtocolCommand(params: {
     } catch {
       // ignore
     }
-    // Cancel our owned stream readers immediately so inherited child pipes cannot keep Bun alive.
     stdoutReader.cancel();
     stderrReader.cancel();
-    // Give supervisors (such as starter tools.py) a bounded grace window to reap child sessions on SIGTERM.
     killTimer = setTimeout(() => {
       try {
         proc.kill("SIGKILL");
@@ -633,7 +639,7 @@ export async function runJsonProtocolCommand(params: {
         // ignore
       }
       timeoutResolve?.();
-    }, 2_500);
+    }, killGraceMs);
     killTimer.unref?.();
     void proc.exited.then(() => {
       if (killTimer) clearTimeout(killTimer);
@@ -658,9 +664,60 @@ export async function runJsonProtocolCommand(params: {
     if (killTimer) clearTimeout(killTimer);
   }
 
-  if (timedOut) {
+  return { spawned: true, timedOut, exitCode, stdout, stderr };
+}
+
+export type JsonProtocolCheckResult =
+  | { readonly ok: true; readonly values: ReadonlyArray<unknown>; readonly rawStdout: string }
+  | { readonly ok: false; readonly reason: string };
+
+/**
+ * Runs a keytool-compatible JSON runner or oracle directly via execv (NO shell),
+ * feeding `{ cases: [{ layer, input }, ...] }` on stdin and validating
+ * `{ status: "ok", results: [{ ok: true, value: ... }, ...] }` on stdout.
+ */
+export async function runJsonProtocolCommand(params: {
+  readonly argv: ReadonlyArray<string>;
+  readonly cwd: string;
+  readonly fixtures: ReadonlyArray<PublicFixtureCase>;
+  readonly casesPayloadJson?: string;
+  readonly expectedCaseCount?: number;
+  readonly env?: Record<string, string | undefined>;
+  readonly timeoutMs?: number;
+  readonly label?: string;
+}): Promise<JsonProtocolCheckResult> {
+  const label = params.label ?? "runner";
+  if (params.argv.length === 0) {
+    return { ok: false, reason: `${label} argv is empty.` };
+  }
+  const expectedCount = params.expectedCaseCount ?? params.fixtures.length;
+  if (!params.casesPayloadJson && params.fixtures.length === 0) {
+    return { ok: false, reason: `${label} probe requires at least one public fixture.` };
+  }
+  const payload =
+    params.casesPayloadJson ??
+    JSON.stringify({
+      cases: params.fixtures.map((f) => ({ layer: f.layer, input: f.input })),
+    });
+  const timeoutMs = params.timeoutMs ?? 30_000;
+
+  const sub = await runSubprocessWithTimeout({
+    argv: params.argv,
+    cwd: params.cwd,
+    stdin: payload,
+    env: params.env,
+    timeoutMs,
+  });
+  if (!sub.spawned) {
+    return {
+      ok: false,
+      reason: `Failed to spawn ${label} (${params.argv[0]}): ${sub.spawnError ?? "unknown error"}`,
+    };
+  }
+  if (sub.timedOut) {
     return { ok: false, reason: `${label} timed out after ${timeoutMs}ms.` };
   }
+  const { exitCode, stdout, stderr } = sub;
   if (exitCode !== 0) {
     const stderrText = stderr.trim();
     const stdoutText = stdout.trim();
@@ -687,10 +744,10 @@ export async function runJsonProtocolCommand(params: {
   if (obj.status !== "ok") {
     return { ok: false, reason: `${label} returned status '${String(obj.status)}' (expected 'ok').` };
   }
-  if (!Array.isArray(obj.results) || obj.results.length !== params.fixtures.length) {
+  if (!Array.isArray(obj.results) || obj.results.length !== expectedCount) {
     return {
       ok: false,
-      reason: `${label} returned ${Array.isArray(obj.results) ? obj.results.length : "non-array"} result(s), expected ${params.fixtures.length}.`,
+      reason: `${label} returned ${Array.isArray(obj.results) ? obj.results.length : "non-array"} result(s), expected ${expectedCount}.`,
     };
   }
   const values: unknown[] = [];
@@ -711,7 +768,142 @@ export async function runJsonProtocolCommand(params: {
     }
     values.push(r.value);
   }
-  return { ok: true, values };
+  return { ok: true, values, rawStdout: stdout.trim() };
+}
+
+/**
+ * Merges and deduplicates raw JSON case lists using Python's exact `_canon` (preserving
+ * int vs float distinctions like `1` vs `1.0` that JS `JSON.parse` collapses) and builds
+ * the exact runner stdin JSON payload `{"cases": [{"layer": ..., "input": ...}, ...]}`.
+ */
+export async function mergeRawCasesWithPython(params: {
+  readonly rawSources: ReadonlyArray<string>;
+  readonly timeoutMs?: number;
+}): Promise<
+  | {
+      readonly ok: true;
+      readonly casesJson: string;
+      readonly runnerPayloadJson: string;
+      readonly caseCount: number;
+    }
+  | { readonly ok: false; readonly reason: string }
+> {
+  const pyScript = [
+    "import json, sys",
+    "def canon(obj): return json.dumps(obj, sort_keys=True, separators=(',', ':'))",
+    "sources = json.loads(sys.stdin.read())",
+    "merged = []",
+    "seen = set()",
+    "for raw_src in sources:",
+    "    parsed = json.loads(raw_src)",
+    "    cases = parsed.get('cases') if isinstance(parsed, dict) else parsed",
+    "    if not isinstance(cases, list):",
+    "        raise ValueError('raw case source must be a list or {\"cases\": [...]}')",
+    "    for c in cases:",
+    "        if not isinstance(c, dict):",
+    "            raise ValueError('case must be a JSON object')",
+    "        layer = c.get('layer')",
+    "        rule = c.get('rule')",
+    "        inp = c.get('input')",
+    "        if not isinstance(layer, str) or not layer.strip() or not isinstance(rule, str) or not rule.strip() or not isinstance(inp, dict):",
+    "            raise ValueError('case missing string layer/rule or dict input')",
+    "        layer = layer.strip()",
+    "        rule = rule.strip()",
+    "        key = (layer, canon(inp))",
+    "        if key in seen:",
+    "            continue",
+    "        seen.add(key)",
+    "        merged.append({'layer': layer, 'rule': rule, 'input': inp})",
+    "runner_payload = {'cases': [{'layer': c['layer'], 'input': c['input']} for c in merged]}",
+    "print(json.dumps({",
+    "    'cases_json': json.dumps(merged, separators=(',', ':')),",
+    "    'runner_payload_json': json.dumps(runner_payload, separators=(',', ':')),",
+    "    'case_count': len(merged),",
+    "}))",
+  ].join("\n");
+  const res = await runSubprocessWithTimeout({
+    argv: ["python3", "-c", pyScript],
+    stdin: JSON.stringify(params.rawSources),
+    timeoutMs: params.timeoutMs ?? 15_000,
+  });
+  if (!res.spawned || res.timedOut || res.exitCode !== 0) {
+    return {
+      ok: false,
+      reason: `Python case merge failed: ${res.spawnError ?? (res.timedOut ? "timed out" : (res.stderr || res.stdout).trim())}`,
+    };
+  }
+  const out = JSON.parse(res.stdout.trim()) as {
+    cases_json: string;
+    runner_payload_json: string;
+    case_count: number;
+  };
+  return {
+    ok: true,
+    casesJson: out.cases_json,
+    runnerPayloadJson: out.runner_payload_json,
+    caseCount: out.case_count,
+  };
+}
+
+/**
+ * Cross-checks raw JSON stdouts of Oracle A and Oracle B against `casesJson` using the EXACT
+ * Python `keytool.py` `_json_equal` (`type(a) is not type(b)` so `1 != 1.0`), `_canon`, and
+ * `_disagreement_id` implementation so pre-build rulings match grade-time IDs bit-for-bit.
+ */
+export async function crossCheckOracleOutputsWithPython(params: {
+  readonly casesJson: string;
+  readonly oracleAStdout: string;
+  readonly oracleBStdout: string;
+  readonly modelA: string;
+  readonly modelB: string;
+  readonly timeoutMs?: number;
+}): Promise<ReadonlyArray<OracleDisagreementCase>> {
+  const pyScript = [
+    "import hashlib, json, sys",
+    "def canon(obj): return json.dumps(obj, sort_keys=True, separators=(',', ':'))",
+    "def json_equal(a, b):",
+    "    if type(a) is not type(b): return False",
+    "    if isinstance(a, list): return len(a) == len(b) and all(json_equal(x, y) for x, y in zip(a, b))",
+    "    if isinstance(a, dict): return a.keys() == b.keys() and all(json_equal(a[k], b[k]) for k in a)",
+    "    return a == b",
+    "def disagreement_id(ma, mb, layer, inp_c, ra, ea, rb, eb):",
+    "    payload = [ma, mb, layer, inp_c, ra, canon(ea), rb, canon(eb)]",
+    "    return 'D-' + hashlib.sha256(canon(payload).encode()).hexdigest()[:10]",
+    "req = json.loads(sys.stdin.read())",
+    "cases = json.loads(req['cases_json'])",
+    "vals_a = [r['value'] for r in json.loads(req['stdout_a'])['results']]",
+    "vals_b = [r['value'] for r in json.loads(req['stdout_b'])['results']]",
+    "if len(cases) != len(vals_a) or len(cases) != len(vals_b):",
+    "    raise ValueError(f'length mismatch: cases={len(cases)}, a={len(vals_a)}, b={len(vals_b)}')",
+    "diffs = []",
+    "seen = set()",
+    "for c, va, vb in zip(cases, vals_a, vals_b):",
+    "    if json_equal(va, vb):",
+    "        continue",
+    "    did = disagreement_id(req['model_a'], req['model_b'], c['layer'], canon(c['input']), c['rule'], va, c['rule'], vb)",
+    "    if did in seen:",
+    "        continue",
+    "    seen.add(did)",
+    "    diffs.append({'id': did, 'layer': c['layer'], 'rule_a': c['rule'], 'rule_b': c['rule'], 'input': c['input'], 'expected_a': va, 'expected_b': vb})",
+    "print(json.dumps(diffs))",
+  ].join("\n");
+  const res = await runSubprocessWithTimeout({
+    argv: ["python3", "-c", pyScript],
+    stdin: JSON.stringify({
+      cases_json: params.casesJson,
+      stdout_a: params.oracleAStdout,
+      stdout_b: params.oracleBStdout,
+      model_a: params.modelA,
+      model_b: params.modelB,
+    }),
+    timeoutMs: params.timeoutMs ?? 15_000,
+  });
+  if (!res.spawned || res.timedOut || res.exitCode !== 0) {
+    throw new Error(
+      `Python oracle cross-check failed: ${res.spawnError ?? (res.timedOut ? "timed out" : (res.stderr || res.stdout).trim())}`,
+    );
+  }
+  return JSON.parse(res.stdout.trim()) as ReadonlyArray<OracleDisagreementCase>;
 }
 
 function filterUtf8TextTrackedFiles(repoRoot: string, trackedFiles: ReadonlyArray<string>): string[] {

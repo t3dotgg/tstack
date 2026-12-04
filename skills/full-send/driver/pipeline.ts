@@ -29,6 +29,7 @@ import {
   type GradeRequest,
   type GradeResult,
   KeytoolGrader,
+  mergeRawCasesWithPython,
   type OracleDisagreementReport,
   type OracleSpec,
   verifyRunnerShimOnCommit,
@@ -51,6 +52,7 @@ import {
   type LockedKeySpecRecord,
   parseJournalFile,
   type PendingFixRecord,
+  PipelineInvariantError,
   repairJournalTail,
   replayJournal,
   type ReplayedRunState,
@@ -106,6 +108,7 @@ import {
 import {
   assertReplayedKeyStageValid,
   type BuilderReplyProvider,
+  drawSeededInputCases,
   inferOracleLanguageFromPath,
   type KeyOracleSpec,
   repairOracleAuthorsForDisagreements,
@@ -1013,6 +1016,18 @@ export class ShellGateRecorder implements GateRecorder {
       }
       if (inputsPath?.trim()) akArgs.push("--inputs", inputsPath.trim());
       if (inputGen?.trim()) akArgs.push("--input-gen", inputGen.trim());
+      const effectiveSeed = latestGrade.drawSeed?.trim() || plan?.drawSeed?.trim();
+      if (effectiveSeed) {
+        akArgs.push("--seed", effectiveSeed);
+      }
+      const effectiveResolutions =
+        latestGrade.resolutionsPath?.trim() ||
+        ctx.state.oracleResolutionsPath?.trim() ||
+        lockedSpec?.resolutionsPath?.trim() ||
+        plan?.resolutionsPath?.trim();
+      if (gradeMode === "oracle-grade" && effectiveResolutions) {
+        akArgs.push("--resolutions", effectiveResolutions);
+      }
       const requiredRules =
         plan && plan.requiredRules.length > 0
           ? normalizeRuleIds(plan.requiredRules)
@@ -1025,7 +1040,8 @@ export class ShellGateRecorder implements GateRecorder {
       const trackedFiles = listExistingChangedFiles(ctx.repoRoot, ctx.baseSha, ctx.headSha);
       if (trackedFiles.length > 0) {
         akArgs.push("--files", ...trackedFiles);
-        const oracleFiles = plan?.oracleFiles ?? (gradeMode === "oracle-grade" ? lockedSpec?.oracleFiles : undefined);
+        const oracleFiles =
+          gradeMode === "oracle-grade" ? (lockedSpec?.oracleFiles ?? plan?.oracleFiles) : undefined;
         if (gradeMode === "oracle-grade" && oracleFiles && oracleFiles.length > 0) {
           akArgs.push("--oracle-files", ...oracleFiles);
         }
@@ -1224,12 +1240,7 @@ class CheckpointCrashError extends Error {
   }
 }
 
-export class PipelineInvariantError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "PipelineInvariantError";
-  }
-}
+export { PipelineInvariantError };
 
 const AUTO_RESUMABLE_STOP_REASONS = new Set([
   "stalled_on_approval",
@@ -2088,12 +2099,13 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
             const gradeOracleAmbiguityResumptions = postProofState.stopResumptions.filter(
               (r) => r.stage === "grade" && r.stopReason === "key_oracle_ambiguous",
             );
-            const resumedGradeSeed =
-              priorStoppedBeforeResume?.stage === "grade" &&
+            const pinnedGradeSeed =
+              postProofState.pinnedGradeDraws?.[`${headSha}:${attempt}`] ??
+              (priorStoppedBeforeResume?.stage === "grade" &&
               priorStoppedBeforeResume.stopReason === "key_oracle_ambiguous" &&
               priorStoppedBeforeResume.drawSeed
                 ? priorStoppedBeforeResume.drawSeed
-                : undefined;
+                : undefined);
 
             const activeGrader: Grader =
               opts.grader ??
@@ -2135,6 +2147,8 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                 ...(effectiveOracleFiles && effectiveOracleFiles.length > 0
                   ? { oracleFiles: effectiveOracleFiles }
                   : {}),
+                ...(pinnedGradeSeed ? { drawSeed: pinnedGradeSeed } : {}),
+                ...(existingResolutionsPath ? { resolutionsPath: existingResolutionsPath } : {}),
                 requiredRules,
               });
             }
@@ -2186,9 +2200,10 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
             };
 
             let activeGradeReq = buildGradeRequest({
-              ...(resumedGradeSeed ? { seed: resumedGradeSeed } : {}),
+              ...(pinnedGradeSeed ? { seed: pinnedGradeSeed } : {}),
               ...(existingResolutionsPath ? { resolutionsPath: existingResolutionsPath } : {}),
             });
+            let finalOracleFilesForPlan = effectiveOracleFiles;
             let gradeRes: GradeResult | undefined;
             try {
               gradeRes = await activeGrader.grade(activeGradeReq);
@@ -2197,8 +2212,22 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                 throw gradeErr;
               }
               // Item 5: keytool exit 3 at grade follows the EXACT same path as pre-build cross-check:
-              // 1 independent isolated author repair -> replay exact --seed -> per-case third-family arbiter -> replay --seed --resolutions.
+              // pin draw seed durably -> 1 independent isolated author repair on separate paths validated against full draw ->
+              // replay exact --seed -> per-case third-family arbiter -> replay --seed --resolutions.
               const oraclesDir = join(runPaths.runDir, "oracles");
+              let activeReport: OracleDisagreementReport = gradeErr.report;
+              if (postProofState.pinnedGradeDraws?.[`${headSha}:${attempt}`] !== activeReport.drawSeed) {
+                append(
+                  "grade_draw_pinned",
+                  "grade",
+                  `${runId}:grade:draw-pinned:${headSha.slice(0, 12)}:a${attempt}`,
+                  {
+                    headSha,
+                    attempt,
+                    drawSeed: activeReport.drawSeed,
+                  },
+                );
+              }
               const gradeOwnerClarifications = gradeOracleAmbiguityResumptions
                 .map((r) => r.answer)
                 .filter((a): a is string => typeof a === "string" && a.trim().length > 0);
@@ -2210,27 +2239,53 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
               const resumeBriefSuffix = resumeGen > 0 ? `-r${resumeGen}` : "";
               const resumeCidSuffix = resumeGen > 0 ? `:r${resumeGen}` : "";
 
-              let activeReport: OracleDisagreementReport = gradeErr.report;
-              let activeOracleACmd = keyStage.keyWriterA.oracleCommand;
-              let activeOracleBCmd = keyStage.keyWriterB.oracleCommand;
-              let activeOracleFiles = effectiveOracleFiles;
+              const lockedOracleACmd = keyStage.keyWriterA.oracleCommand;
+              const lockedOracleBCmd = keyStage.keyWriterB.oracleCommand;
+              const lockedOracleFiles = effectiveOracleFiles;
+              let activeOracleACmd = lockedOracleACmd;
+              let activeOracleBCmd = lockedOracleBCmd;
+              let activeOracleFiles = lockedOracleFiles;
               let activeResolutionsPath = existingResolutionsPath;
 
               // Step 1: 1 independent isolated author repair when Phase 4b oracle files exist on disk.
+              // Writes repaired candidates to separate immutable paths and validates on the FULL pinned draw
+              // (public fixtures + full drawn cases + disagreement cases) so a broken repair NEVER corrupts locked oracles.
               if (
                 effectiveMode === "oracle-grade" &&
                 lockedSpec &&
-                activeOracleFiles &&
-                activeOracleFiles.length >= 2 &&
-                activeOracleACmd &&
-                activeOracleBCmd
+                lockedOracleFiles &&
+                lockedOracleFiles.length >= 2 &&
+                lockedOracleACmd &&
+                lockedOracleBCmd
               ) {
-                const validationCases: PublicFixtureCase[] = [...lockedSpec.publicFixtures];
-                for (const d of activeReport.disagreements) {
-                  validationCases.push({ layer: d.layer, rule: d.rule_a, input: d.input });
+                const rawValidationSources: string[] = [
+                  JSON.stringify(lockedSpec.publicFixtures),
+                  JSON.stringify(
+                    activeReport.disagreements.map((d) => ({ layer: d.layer, rule: d.rule_a, input: d.input })),
+                  ),
+                ];
+                const wrapperPathOnDisk = join(oraclesDir, "input-gen-wrapper.py");
+                if (effectiveInputsPath && existsSync(effectiveInputsPath)) {
+                  rawValidationSources.push(readFileSync(effectiveInputsPath, "utf8"));
+                } else if (existsSync(wrapperPathOnDisk)) {
+                  const fullDraw = await drawSeededInputCases(
+                    wrapperPathOnDisk,
+                    activeReport.drawSeed,
+                    attempt,
+                    requiredRules,
+                  );
+                  if (fullDraw.ok) {
+                    rawValidationSources.push(fullDraw.rawStdout);
+                  }
                 }
-                const pathA = activeOracleFiles[0]!;
-                const pathB = activeOracleFiles[1]!;
+                const mergedValidation = await mergeRawCasesWithPython({ rawSources: rawValidationSources });
+                const validationCases: PublicFixtureCase[] = [
+                  ...lockedSpec.publicFixtures,
+                  ...activeReport.disagreements.map((d) => ({ layer: d.layer, rule: d.rule_a, input: d.input })),
+                ];
+                const pathA = lockedOracleFiles[0]!;
+                const pathB = lockedOracleFiles[1]!;
+                const repairPathPrefix = `grade-repair-${headSha.slice(0, 12)}-a${attempt}${resumeBriefSuffix}`;
                 const repaired = await repairOracleAuthorsForDisagreements({
                   runId,
                   runDir: runPaths.runDir,
@@ -2246,15 +2301,22 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                   lockedSpec,
                   disagreements: activeReport.disagreements,
                   validationCases,
+                  ...(mergedValidation.ok
+                    ? {
+                        validationPayloadJson: mergedValidation.runnerPayloadJson,
+                        validationExpectedCount: mergedValidation.caseCount,
+                      }
+                    : {}),
+                  outputPathPrefix: repairPathPrefix,
                   existingOracleA: {
                     language: inferOracleLanguageFromPath(pathA),
                     path: pathA,
-                    command: activeOracleACmd,
+                    command: lockedOracleACmd,
                   },
                   existingOracleB: {
                     language: inferOracleLanguageFromPath(pathB),
                     path: pathB,
-                    command: activeOracleBCmd,
+                    command: lockedOracleBCmd,
                   },
                   briefIdPrefix: `grade-oracle-repair-${headSha.slice(0, 12)}-a${attempt}${resumeBriefSuffix}`,
                   cidPrefix: `fullsend:${runId}:grade:oracle-disagreement-repair:${headSha}:${activeReport.drawSeed}:a${attempt}${resumeCidSuffix}`,
@@ -2266,25 +2328,32 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                   runtimeMode: opts.checkerRuntimeMode,
                   ...(gradeOwnerSection ? { ownerClarificationSection: gradeOwnerSection } : {}),
                 });
-                activeOracleACmd = repaired.oracleA.command;
-                activeOracleBCmd = repaired.oracleB.command;
-                activeOracleFiles = [repaired.oracleA.path, repaired.oracleB.path];
+                const candidateOracleACmd = repaired.oracleA.command;
+                const candidateOracleBCmd = repaired.oracleB.command;
+                const candidateOracleFiles = [repaired.oracleA.path, repaired.oracleB.path];
 
-                activeGradeReq = buildGradeRequest({
-                  oracleACmd: activeOracleACmd,
-                  oracleBCmd: activeOracleBCmd,
-                  oracleFiles: activeOracleFiles,
+                const candidateGradeReq = buildGradeRequest({
+                  oracleACmd: candidateOracleACmd,
+                  oracleBCmd: candidateOracleBCmd,
+                  oracleFiles: candidateOracleFiles,
                   seed: activeReport.drawSeed,
                   resolutionsPath: activeResolutionsPath,
                 });
                 try {
-                  gradeRes = await activeGrader.grade(activeGradeReq);
+                  gradeRes = await activeGrader.grade(candidateGradeReq);
+                  activeGradeReq = candidateGradeReq;
+                  activeOracleACmd = candidateOracleACmd;
+                  activeOracleBCmd = candidateOracleBCmd;
+                  activeOracleFiles = candidateOracleFiles;
+                  finalOracleFilesForPlan = activeOracleFiles;
                   append(
                     "oracle_disagreements_resolved",
                     "grade",
                     `${runId}:grade:oracle-repaired:${headSha.slice(0, 12)}:a${attempt}${resumeCidSuffix}`,
                     {
                       phase: "grade",
+                      headSha,
+                      attempt,
                       drawSeed: activeReport.drawSeed,
                       resolvedByAuthorRepair: true,
                       oracleACommand: activeOracleACmd,
@@ -2293,10 +2362,20 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                     },
                   );
                 } catch (afterRepairErr) {
-                  if (!(afterRepairErr instanceof GradeOracleDisagreementError)) {
-                    throw afterRepairErr;
+                  if (afterRepairErr instanceof GradeOracleDisagreementError) {
+                    // Candidate repaired oracles passed full-draw protocol and narrowed disagreements -> adopt them for arbitration.
+                    activeOracleACmd = candidateOracleACmd;
+                    activeOracleBCmd = candidateOracleBCmd;
+                    activeOracleFiles = candidateOracleFiles;
+                    finalOracleFilesForPlan = activeOracleFiles;
+                    activeReport = afterRepairErr.report;
+                  } else {
+                    // Candidate repair failed protocol on the full pinned draw -> keep untouched locked oracles for arbitration!
+                    activeOracleACmd = lockedOracleACmd;
+                    activeOracleBCmd = lockedOracleBCmd;
+                    activeOracleFiles = lockedOracleFiles;
+                    finalOracleFilesForPlan = lockedOracleFiles;
                   }
-                  activeReport = afterRepairErr.report;
                 }
               }
 
@@ -2331,6 +2410,8 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                   briefId: `grade-oracle-arbiter-${headSha.slice(0, 12)}-a${attempt}${resumeBriefSuffix}`,
                   clientRequestId: `fullsend:${runId}:grade:oracle-arbiter:${headSha}:${activeReport.drawSeed}:a${attempt}${resumeCidSuffix}`,
                   transitionId: `${runId}:grade:oracle-disagreements-resolved:${headSha.slice(0, 12)}:a${attempt}${resumeCidSuffix}`,
+                  headSha,
+                  attempt,
                   drawSeed: activeReport.drawSeed,
                   ...(activeOracleACmd ? { oracleACommand: activeOracleACmd } : {}),
                   ...(activeOracleBCmd ? { oracleBCommand: activeOracleBCmd } : {}),
@@ -2361,6 +2442,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                   };
                 }
                 activeResolutionsPath = arbRes.resolutionsPath;
+                finalOracleFilesForPlan = activeOracleFiles;
                 activeGradeReq = buildGradeRequest({
                   oracleACmd: activeOracleACmd,
                   oracleBCmd: activeOracleBCmd,
@@ -2394,6 +2476,28 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
             }
             assertCommitLockedGradeResult(activeGradeReq, gradeRes);
 
+            const recordedDrawSeed = gradeRes.drawSeed ?? activeGradeReq.seed;
+            const recordedResolutionsPath = activeGradeReq.resolutionsPath;
+            if (
+              effectiveRunnerCommand &&
+              (recordedDrawSeed || recordedResolutionsPath || finalOracleFilesForPlan !== effectiveOracleFiles)
+            ) {
+              append("grade_plan_recorded", "grade", `${runId}:grade:plan:final:${attempt}:${headSha.slice(0, 12)}`, {
+                headSha,
+                mode: effectiveMode,
+                runnerCommand: effectiveRunnerCommand,
+                ...(effectiveBaseRunnerCommand ? { baseRunnerCommand: effectiveBaseRunnerCommand } : {}),
+                ...(effectiveInputsPath ? { inputsPath: effectiveInputsPath } : {}),
+                ...(effectiveInputGen ? { inputGen: effectiveInputGen } : {}),
+                ...(finalOracleFilesForPlan && finalOracleFilesForPlan.length > 0
+                  ? { oracleFiles: finalOracleFilesForPlan }
+                  : {}),
+                ...(recordedDrawSeed ? { drawSeed: recordedDrawSeed } : {}),
+                ...(recordedResolutionsPath ? { resolutionsPath: recordedResolutionsPath } : {}),
+                requiredRules,
+              });
+            }
+
             append("grade_recorded", "grade", `${runId}:grade:${attempt}`, {
               attempt,
               headSha: gradeRes.headCommitSha,
@@ -2401,6 +2505,8 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
               backend: gradeRes.backend,
               keySha256: gradeRes.keySha256,
               casesSha256: gradeRes.casesSha256,
+              ...(recordedDrawSeed ? { drawSeed: recordedDrawSeed } : {}),
+              ...(recordedResolutionsPath ? { resolutionsPath: recordedResolutionsPath } : {}),
               failedRuleIds: gradeRes.failedRuleIds,
               canaryLeaked: gradeRes.canaryLeaked,
               ...(gradeRes.receiptPath ? { receiptPath: gradeRes.receiptPath } : {}),

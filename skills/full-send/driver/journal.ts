@@ -35,6 +35,13 @@ import {
 } from "./schemas.ts";
 import type { ModelSelection } from "./t3.ts";
 
+export class PipelineInvariantError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "PipelineInvariantError";
+  }
+}
+
 export const SKELETON_STAGES = ["intake", "issue", "preflight", "ready"] as const;
 export const PIPELINE_STAGES = [
   "intake",
@@ -97,6 +104,7 @@ export type JournalEventType =
   | "build_completed"
   | "proof_recorded"
   | "grade_plan_recorded"
+  | "grade_draw_pinned"
   | "grade_recorded"
   | "sweep_recorded"
   | "integrity_recorded"
@@ -422,6 +430,8 @@ export interface EffectiveGradePlanRecord {
   readonly inputsPath?: string;
   readonly inputGen?: string;
   readonly oracleFiles?: ReadonlyArray<string>;
+  readonly drawSeed?: string;
+  readonly resolutionsPath?: string;
   readonly requiredRules: ReadonlyArray<string>;
   readonly recordedSeq: number;
   readonly recordedAt: string;
@@ -445,6 +455,8 @@ export interface GradeRunRecord {
   readonly backend?: "local" | "ci" | "remote";
   readonly keySha256?: string;
   readonly casesSha256?: string;
+  readonly drawSeed?: string;
+  readonly resolutionsPath?: string;
   readonly failedRuleIds: ReadonlyArray<string>;
   readonly canaryLeaked?: boolean;
   readonly receiptPath?: string;
@@ -685,6 +697,7 @@ export interface ReplayedRunState {
   readonly build?: BuildRecord;
   readonly proofs: ReadonlyArray<ProofRunRecord>;
   readonly gradePlans?: Readonly<Record<string, EffectiveGradePlanRecord>>;
+  readonly pinnedGradeDraws?: Readonly<Record<string, string>>;
   readonly grades: ReadonlyArray<GradeRunRecord>;
   readonly sweeps: ReadonlyArray<SweepRunRecord>;
   readonly integrityRuns: ReadonlyArray<IntegrityRunRecord>;
@@ -766,6 +779,7 @@ const VALID_EVENT_TYPES = new Set<string>([
   "build_completed",
   "proof_recorded",
   "grade_plan_recorded",
+  "grade_draw_pinned",
   "grade_recorded",
   "sweep_recorded",
   "integrity_recorded",
@@ -1816,6 +1830,7 @@ export function replayJournal(journalPath: string): ReplayResult {
   let build: BuildRecord | undefined;
   const proofs: ProofRunRecord[] = [];
   const gradePlans: Record<string, EffectiveGradePlanRecord> = {};
+  const pinnedGradeDraws: Record<string, string> = {};
   const grades: GradeRunRecord[] = [];
   const sweeps: SweepRunRecord[] = [];
   const integrityRuns: IntegrityRunRecord[] = [];
@@ -2209,6 +2224,16 @@ export function replayJournal(journalPath: string): ReplayResult {
         if (typeof p.resolutionsPath === "string" && p.resolutionsPath.trim()) {
           oracleResolutionsPath = p.resolutionsPath.trim();
         }
+        if (
+          p.phase === "grade" &&
+          typeof p.headSha === "string" &&
+          p.headSha.trim() &&
+          typeof p.attempt === "number" &&
+          typeof p.drawSeed === "string" &&
+          p.drawSeed.trim()
+        ) {
+          pinnedGradeDraws[`${p.headSha.trim()}:${p.attempt}`] = p.drawSeed.trim();
+        }
         if (keyStage) {
           const nextOracleACmd =
             typeof p.oracleACommand === "string" && p.oracleACommand.trim()
@@ -2291,10 +2316,28 @@ export function replayJournal(journalPath: string): ReplayResult {
             ...(typeof p.inputsPath === "string" && p.inputsPath.trim() ? { inputsPath: p.inputsPath.trim() } : {}),
             ...(typeof p.inputGen === "string" && p.inputGen.trim() ? { inputGen: p.inputGen.trim() } : {}),
             ...(oracleFiles && oracleFiles.length > 0 ? { oracleFiles } : {}),
+            ...(typeof p.drawSeed === "string" && p.drawSeed.trim() ? { drawSeed: p.drawSeed.trim() } : {}),
+            ...(typeof p.resolutionsPath === "string" && p.resolutionsPath.trim()
+              ? { resolutionsPath: p.resolutionsPath.trim() }
+              : {}),
             requiredRules,
             recordedSeq: entry.seq,
             recordedAt: entry.ts,
           };
+        }
+        break;
+      }
+      case "grade_draw_pinned": {
+        if (
+          typeof p.headSha === "string" &&
+          p.headSha.trim() &&
+          typeof p.attempt === "number" &&
+          Number.isInteger(p.attempt) &&
+          p.attempt >= 1 &&
+          typeof p.drawSeed === "string" &&
+          p.drawSeed.trim()
+        ) {
+          pinnedGradeDraws[`${p.headSha.trim()}:${p.attempt}`] = p.drawSeed.trim();
         }
         break;
       }
@@ -2329,6 +2372,7 @@ export function replayJournal(journalPath: string): ReplayResult {
           (p.status === "passed" || p.status === "failed" || p.status === "skipped_no_contract")
         ) {
           headSha = p.headSha;
+          delete pinnedGradeDraws[`${p.headSha}:${p.attempt}`];
           grades.push({
             attempt: p.attempt,
             headSha: p.headSha,
@@ -2336,6 +2380,10 @@ export function replayJournal(journalPath: string): ReplayResult {
             ...(p.backend === "local" || p.backend === "ci" || p.backend === "remote" ? { backend: p.backend } : {}),
             ...(typeof p.keySha256 === "string" ? { keySha256: p.keySha256 } : {}),
             ...(typeof p.casesSha256 === "string" ? { casesSha256: p.casesSha256 } : {}),
+            ...(typeof p.drawSeed === "string" && p.drawSeed.trim() ? { drawSeed: p.drawSeed.trim() } : {}),
+            ...(typeof p.resolutionsPath === "string" && p.resolutionsPath.trim()
+              ? { resolutionsPath: p.resolutionsPath.trim() }
+              : {}),
             failedRuleIds:
               Array.isArray(p.failedRuleIds) && p.failedRuleIds.every((r) => typeof r === "string")
                 ? [...(p.failedRuleIds as string[])]
@@ -3134,6 +3182,7 @@ export function replayJournal(journalPath: string): ReplayResult {
       ...(build ? { build } : {}),
       proofs,
       ...(Object.keys(gradePlans).length > 0 ? { gradePlans } : {}),
+      ...(Object.keys(pinnedGradeDraws).length > 0 ? { pinnedGradeDraws: { ...pinnedGradeDraws } } : {}),
       grades,
       sweeps,
       integrityRuns,

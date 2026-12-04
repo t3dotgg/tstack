@@ -16,7 +16,7 @@ import { KeytoolGrader } from "./grader.ts";
 import type { FiledIssue, IssueFiler } from "./issue.ts";
 import { parseJournalFile, replayJournal } from "./journal.ts";
 import { loadLockFile } from "./lock.ts";
-import { assertValidFeatureBranch, defaultPushBranch, runPipeline, ShellGateRecorder } from "./pipeline.ts";
+import { assertValidFeatureBranch, defaultPushBranch, PipelineInvariantError, prepareDetachedResume, runPipeline, ShellGateRecorder } from "./pipeline.ts";
 import {
   evaluateStatusCheckRollup,
   GateMergeRunner,
@@ -1199,7 +1199,9 @@ sys.exit(2)
       expect(expiredStopped.status).toBe("stopped");
       expect(expiredStopped.runStopped?.stopReason).toBe("unclassified_stage_error");
       expect(expiredStopped.runStopped?.stage).toBe("preflight");
-      expect(expiredStopped.runStopped?.error).toMatch(/expired/iu);
+      expect(expiredStopped.runStopped?.error).toBe(
+        `Preflight refused run: T3 bearer token (sid=sid-expired) expired at ${new Date(nowMs - 1_000).toISOString()}.`,
+      );
       expect(expiredStopped.runStopped?.logPath).toBeTruthy();
       expect(existsSync(expiredStopped.runStopped!.logPath!)).toBe(true);
       expect(parseJournalFile(init.runPaths.journalPath).entries.some((e) => e.type === "run_failed")).toBe(false);
@@ -2044,7 +2046,7 @@ sys.exit(2)
       expect(issueErrStopped.status).toBe("stopped");
       expect(issueErrStopped.runStopped?.stopReason).toBe("unclassified_stage_error");
       expect(issueErrStopped.runStopped?.stage).toBe("issue");
-      expect(issueErrStopped.runStopped?.error).toMatch(/Transient GitHub 502/u);
+      expect(issueErrStopped.runStopped?.error).toBe("Transient GitHub 502 verifying issue");
       expect(parseJournalFile(init.runPaths.journalPath).entries.some((e) => e.type === "run_failed")).toBe(false);
       expect(issueCreateCount).toBe(1);
 
@@ -2163,7 +2165,7 @@ sys.exit(2)
         const fixErrStopped = await runPipeline(ciCrashInit.runId, crashOpts);
         expect(fixErrStopped.status).toBe("stopped");
         expect(fixErrStopped.runStopped?.stopReason).toBe("unclassified_stage_error");
-        expect(fixErrStopped.runStopped?.error).toMatch(/Simulated crash right after ci_check_recorded/u);
+        expect(fixErrStopped.runStopped?.error).toBe("Simulated crash right after ci_check_recorded");
         expect(parseJournalFile(ciCrashInit.runPaths.journalPath).entries.some((e) => e.type === "run_failed")).toBe(
           false,
         );
@@ -2230,7 +2232,12 @@ sys.exit(2)
       });
       expect(unrelatedStopped.status).toBe("stopped");
       expect(unrelatedStopped.runStopped?.stopReason).toBe("unclassified_stage_error");
-      expect(unrelatedStopped.runStopped?.error).toMatch(/open PR #999.*does not match expected base/iu);
+      expect(unrelatedStopped.runStopped?.error).toBe(
+        `Refusing to push branch 'feat/r2-reg': open PR #999 (https://github.com/BrettHamlin/tstack/pull/999) on BrettHamlin/tstack:feat/r2-reg does not match expected base 'main' and run marker '${runIdPrMarker(unrelatedInit.runId)}'.`,
+      );
+      expect(parseJournalFile(unrelatedInit.runPaths.journalPath).entries.some((e) => e.type === "run_failed")).toBe(
+        false,
+      );
       expect(unrelatedPushed).toBe(false);
 
       // 4b. Retargeted PR (has run marker, wrong baseRefName) -> refused BEFORE push!
@@ -2258,7 +2265,12 @@ sys.exit(2)
       });
       expect(retargetedStopped.status).toBe("stopped");
       expect(retargetedStopped.runStopped?.stopReason).toBe("unclassified_stage_error");
-      expect(retargetedStopped.runStopped?.error).toMatch(/open PR #998.*does not match expected base/iu);
+      expect(retargetedStopped.runStopped?.error).toBe(
+        `Refusing to push branch 'feat/r2-reg': open PR #998 (https://github.com/BrettHamlin/tstack/pull/998) on BrettHamlin/tstack:feat/r2-reg does not match expected base 'main' and run marker '${runIdPrMarker(unrelatedInit.runId)}'.`,
+      );
+      expect(parseJournalFile(unrelatedInit.runPaths.journalPath).entries.some((e) => e.type === "run_failed")).toBe(
+        false,
+      );
       expect(unrelatedPushed).toBe(false);
 
       // 4c. Incomplete PR metadata -> refused BEFORE push!
@@ -2281,7 +2293,12 @@ sys.exit(2)
       });
       expect(incompleteStopped.status).toBe("stopped");
       expect(incompleteStopped.runStopped?.stopReason).toBe("unclassified_stage_error");
-      expect(incompleteStopped.runStopped?.error).toMatch(/open PR #997.*incomplete identity metadata/iu);
+      expect(incompleteStopped.runStopped?.error).toBe(
+        `Refusing to push branch 'feat/r2-reg': open PR #997 (https://github.com/BrettHamlin/tstack/pull/997) returned incomplete identity metadata.`,
+      );
+      expect(parseJournalFile(unrelatedInit.runPaths.journalPath).entries.some((e) => e.type === "run_failed")).toBe(
+        false,
+      );
       expect(unrelatedPushed).toBe(false);
 
       // Step 5: Rename out of a covered sweep_paths directory STILL triggers required sweep!
@@ -2985,7 +3002,9 @@ sys.exit(2)
       expect(lateStopped.runStopped?.stopReason).toBe("unclassified_stage_error");
       expect(lateStopped.runStopped?.stage).toBe("merge");
       expect(lateStopped.runStopped?.errorName).toBe("MergeChecksNotReadyError");
-      expect(lateStopped.runStopped?.error).toContain("FAIL checks: failing: external-bot (FAILURE)");
+      expect(lateStopped.runStopped?.error).toBe(
+        "gate merge refused PR #7 because CI checks are not ready: FAIL checks: failing: external-bot (FAILURE)",
+      );
       expect(parseJournalFile(initLate.runPaths.journalPath).entries.some((e) => e.type === "run_failed")).toBe(false);
     } finally {
       fakeT3.stop();
@@ -8205,6 +8224,18 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: headSha, findings: [] };
       },
     });
+    const fakeGhPath = join(caseDir, "fake-gh.py");
+    writeFileSync(
+      fakeGhPath,
+      [
+        "#!/usr/bin/env python3",
+        "import json, sys",
+        `print(json.dumps({"number": 1, "baseRefName": "main", "baseRefOid": ${JSON.stringify(baseSha)}, "headRefOid": ${JSON.stringify(headSha)}, "headRefName": "feat/fix-i-grade"}))`,
+      ].join("\n") + "\n",
+      { mode: 0o700 },
+    );
+    chmodSync(fakeGhPath, 0o700);
+    const fakeGateEnv = { ...process.env, TSTACK_ANSWER_KEY_TOOL: fakeKeytoolPath, TSTACK_GH: fakeGhPath };
     try {
       const init = initializeRun({
         requestBytes: Buffer.from("Classify x.\n", "utf8"),
@@ -8221,7 +8252,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         stateDir,
         mcpUrl: fakeT3.mcpUrl,
         token: fakeT3.token,
-        env: { ...process.env, TSTACK_ANSWER_KEY_TOOL: fakeKeytoolPath },
+        env: fakeGateEnv,
         issueFiler: new InMemoryIssueFiler(),
         prClient,
         mergeRunner: {
@@ -8238,7 +8269,11 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
           fixRunnerCalls += 1;
           throw new Error("must not dispatch builder fix when resuming key_oracle_ambiguous");
         },
-        proofRunner: () => ({ passed: true, commands: ["ok"], summary: "proof ok" }),
+        proofRunner: () => ({ passed: true, commands: ["true"], summary: "proof ok" }),
+        gateRecorder: new ShellGateRecorder({
+          gatePath: REAL_GATE_PATH,
+          env: fakeGateEnv,
+        }),
         integrityScanner: () => ({ flags: [] }),
         oracleCrossCheckSeeds: 1,
       };
@@ -8250,19 +8285,37 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       expect(stopped.runStopped?.drawSeed).toBe("seed-grade-42");
       expect(stopped.runStopped?.disagreementIds).toEqual([expectedDid]);
       expect(parseJournalFile(init.runPaths.journalPath).entries.some((e) => e.type === "run_failed")).toBe(false);
-      // Verify strict author isolation on grade-time repair!
+      // Verify strict author isolation on grade-time repair AND exact-seed replay after repair BEFORE arbitration!
       expect(repairPromptsA.length).toBe(1);
       expect(repairPromptsB.length).toBe(1);
       expect(repairPromptsA[0]).toContain("A_GRADE_VAL");
       expect(repairPromptsA[0]).not.toContain("B_GRADE_VAL");
       expect(repairPromptsB[0]).toContain("B_GRADE_VAL");
       expect(repairPromptsB[0]).not.toContain("A_GRADE_VAL");
+      expect(stopped.pinnedGradeDraws?.[`${headSha}:1`]).toBe("seed-grade-42");
 
-      // Resume with owner clarification -> resolves to pick_a on SAME draw seed -> completes to MERGED!
-      const done = await runPipeline(init.runId, {
-        ...commonOpts,
-        resumeInput: { answer: "Use A_GRADE_VAL for x >= 5." },
+      const preResumeInvocations = readFileSync(keytoolLogPath, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as { seed: string; resolutions_path: string; resolutions: Record<string, string> });
+      expect(preResumeInvocations.length).toBe(2);
+      expect(preResumeInvocations[0]!.seed).toBe("");
+      expect(preResumeInvocations[1]!.seed).toBe("seed-grade-42");
+      expect(preResumeInvocations[1]!.resolutions).toEqual({});
+      // Verify original locked oracle_a.py / oracle_b.py were NOT overwritten in place (separate grade-repair path used)!
+      const lockedOracleAPath = join(init.runPaths.runDir, "oracles", "oracle_a.py");
+      expect(readFileSync(lockedOracleAPath, "utf8")).toBe(oracleA);
+
+      // Simulate detached resume: prepareDetachedResume consumes the stop BEFORE runPipeline starts -> pinnedGradeDraws MUST preserve seed-grade-42!
+      const detached = prepareDetachedResume(init.runId, stateDir, {
+        answer: "Use A_GRADE_VAL for x >= 5.",
       });
+      expect(detached.ready).toBe(true);
+      expect(detached.state.status).toBe("running");
+      expect(detached.state.pinnedGradeDraws?.[`${headSha}:1`]).toBe("seed-grade-42");
+
+      // Resume worker -> resolves to pick_a on SAME draw seed -> replays with --resolutions -> completes to MERGED!
+      const done = await runPipeline(init.runId, commonOpts);
       expect(done.status).toBe("completed");
       expect(done.merge?.mergeCommitSha).toBe(mergeSha);
       expect(fixRunnerCalls).toBe(0);
@@ -8273,14 +8326,23 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         .trim()
         .split("\n")
         .map((line) => JSON.parse(line) as { seed: string; resolutions_path: string; resolutions: Record<string, string> });
-      // Final invocation replayed exact seed-grade-42 with resolutions.json mapping expectedDid -> "A"!
-      const finalCall = invocations.at(-1)!;
-      expect(finalCall.seed).toBe("seed-grade-42");
-      expect(finalCall.resolutions).toEqual({ [expectedDid]: "A" });
+      // Exact 6-call sequence:
+      // [0] initial exit 3, [1] post-repair replay exit 3, [2] resumed pinned-seed exit 3,
+      // [3] resumed post-repair replay exit 3, [4] post-arbiter pass, [5] real ShellGateRecorder -> real gate pass!
+      expect(invocations.length).toBe(6);
+      expect(invocations[2]!.seed).toBe("seed-grade-42");
+      expect(invocations[3]!.seed).toBe("seed-grade-42");
+      expect(invocations[4]!.seed).toBe("seed-grade-42");
+      expect(invocations[4]!.resolutions).toEqual({ [expectedDid]: "A" });
+      // Real ShellGateRecorder -> real skills/full-send/scripts/gate passed exact --seed and --resolutions!
+      const gateCall = invocations[5]!;
+      expect(gateCall.seed).toBe("seed-grade-42");
+      expect(gateCall.resolutions).toEqual({ [expectedDid]: "A" });
+      expect(done.gateReceipts?.receipts).toEqual(["proof", "answer-key", "sweep", "integrity", "review"]);
     } finally {
       fakeT3.stop();
     }
-  });
+  }, 15_000);
 
   test("Fix I (Item 1 backstop): unclassified stage error preserves full >5KB log without truncation, never journals run_failed, and resumes cleanly", async () => {
     const caseDir = join(tmpDir, "fix-i-unclassified-backstop");
@@ -8341,14 +8403,13 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       expect(stopped.status).toBe("stopped");
       expect(stopped.runStopped?.stopReason).toBe("unclassified_stage_error");
       expect(stopped.runStopped?.stage).toBe("proof");
-      // ZERO truncation: entire >5.5 KB error + tail sentinel preserved in journal AND on-disk log!
+      // ZERO truncation: entire >5.5 KB error + tail sentinel preserved verbatim in journal AND on-disk log!
       expect(stopped.runStopped?.error).toBe(hugeErrorMsg);
       expect(stopped.runStopped?.error?.length).toBeGreaterThan(5_500);
-      expect(stopped.runStopped?.error).toContain(hugeTailSentinel);
       expect(stopped.runStopped?.logPath).toBeTruthy();
       expect(existsSync(stopped.runStopped!.logPath!)).toBe(true);
       const logContent = readFileSync(stopped.runStopped!.logPath!, "utf8");
-      expect(logContent).toContain(hugeTailSentinel);
+      expect(logContent).toContain(`--- message ---\n${hugeErrorMsg}\n`);
       expect(logContent).toContain("stage: proof");
       expect(parseJournalFile(init.runPaths.journalPath).entries.some((e) => e.type === "run_failed")).toBe(false);
 
@@ -8358,6 +8419,89 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       expect(resumed.merge?.mergeCommitSha).toBe(mergeSha);
       expect(resumed.stopResumptions.map((r) => r.stopReason)).toEqual(["unclassified_stage_error"]);
       expect(parseJournalFile(init.runPaths.journalPath).entries.some((e) => e.type === "run_failed")).toBe(false);
+    } finally {
+      fakeT3.stop();
+    }
+  });
+
+  test("Fix I R2 (Sol F8 & F9): McpClient preserves full >4KB HTTP error body and tampered key_stage_decided in crash window hard-refuses with PipelineInvariantError", async () => {
+    // 1. Sol F8: MCP HTTP error body > 4 KB is preserved verbatim without 300-char truncation.
+    const hugeTail = "MCP_4KB_HTTP_ERROR_TAIL_SENTINEL_XYZ";
+    const hugeHttpBody = `${"E".repeat(4_200)}::${hugeTail}`;
+    const errClient = new McpClient({
+      mcpUrl: "http://127.0.0.1:1/mcp",
+      token: "tok",
+      fetchImpl: (async () => new Response(hugeHttpBody, { status: 500 })) as unknown as typeof fetch,
+    });
+    let mcpErr: unknown;
+    try {
+      await errClient.initialize();
+    } catch (e) {
+      mcpErr = e;
+    }
+    expect(mcpErr).toBeInstanceOf(Error);
+    expect((mcpErr as Error).message).toBe(`MCP HTTP 500 on initialize: ${hugeHttpBody}`);
+
+    // 2. Sol F9: Tampered key_stage_decided BEFORE transition_completed(key) (crash window) hard-refuses via PipelineInvariantError (never unclassified_stage_error)!
+    const caseDir = join(tmpDir, "fix-i-tampered-key-window");
+    const repoDir = join(caseDir, "repo");
+    const baseSha = initGitRepo(repoDir);
+    const stateDir = join(caseDir, "state");
+    const fakeT3 = startFakeT3Server({
+      outputHandler: () => ({ status: "no_contract", oracle_command: null, rules: [], reason: "docs" }),
+    });
+    try {
+      const init = initializeRun({
+        requestBytes: Buffer.from("Docs only.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/tstack",
+        baseSha,
+        projectId: "proj-tamper",
+        stateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        mode: "full",
+      });
+      await expect(
+        runPipeline(init.runId, {
+          stateDir,
+          mcpUrl: fakeT3.mcpUrl,
+          token: fakeT3.token,
+          issueFiler: new InMemoryIssueFiler(),
+          onCheckpoint: (cp) => {
+            if (cp === "after_stage:key") throw new Error("Simulated crash before key completion");
+          },
+        }),
+      ).rejects.toThrow("Simulated crash before key completion");
+      // Truncate out transition_completed(key) and tamper key_stage_decided decision -> crash window replay via runKeyStage!
+      const rawLines = readFileSync(init.runPaths.journalPath, "utf8").trim().split("\n");
+      const tampered = rawLines
+        .filter((line) => {
+          const e = JSON.parse(line) as { type: string; stage: string };
+          return !(e.type === "transition_completed" && e.stage === "key");
+        })
+        .map((line) => {
+          const e = JSON.parse(line) as { type: string; payload: Record<string, unknown> };
+          if (e.type === "key_stage_decided") {
+            e.payload.decision = "contract_required"; // disagrees with no_contract/no_contract
+          }
+          return JSON.stringify(e);
+        });
+      writeFileSync(init.runPaths.journalPath, `${tampered.join("\n")}\n`, "utf8");
+
+      let invariantErr: unknown;
+      try {
+        await runPipeline(init.runId, {
+          stateDir,
+          mcpUrl: fakeT3.mcpUrl,
+          token: fakeT3.token,
+          issueFiler: new InMemoryIssueFiler(),
+        });
+      } catch (e) {
+        invariantErr = e;
+      }
+      expect(invariantErr).toBeInstanceOf(PipelineInvariantError);
+      expect((invariantErr as Error).message).toContain("disagrees with writer statuses");
+      expect(replayJournal(init.runPaths.journalPath).state.runStopped).toBeUndefined();
     } finally {
       fakeT3.stop();
     }
