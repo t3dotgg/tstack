@@ -3203,6 +3203,16 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       if (pendingOwnerAnswerFix && pendingOwnerAnswerFix.answer) {
         const fixStage = pendingOwnerAnswerFix.stage as PendingFixRecord["stage"];
         currentStage = fixStage;
+        // S4: Carry any pending category general-rule requirement into the owner-answer fix prompt
+        // so resuming integrity/review stops with --answer never omits a triggered general-rule instruction.
+        const pendingGeneralRuleCats =
+          (fixStage === "integrity" || fixStage === "review") && replay.state.generalRuleCategories.length > 0
+            ? replay.state.generalRuleCategories
+            : [];
+        const pendingGeneralRuleSection =
+          pendingGeneralRuleCats.length > 0
+            ? ["", buildGeneralRuleBuilderInstruction(pendingGeneralRuleCats)]
+            : [];
         const fixed = await executeDurableFix({
           stage: fixStage,
           attempt: pendingOwnerAnswerFix.stopSeq,
@@ -3215,6 +3225,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
             pendingOwnerAnswerFix.answer,
             "",
             `Apply this ruling on commit ${headSha} and commit the updated changes.`,
+            ...pendingGeneralRuleSection,
           ].join("\n"),
         });
         headSha = fixed.newHeadSha;

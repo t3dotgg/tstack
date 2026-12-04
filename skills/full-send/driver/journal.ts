@@ -2407,6 +2407,7 @@ export function replayJournal(journalPath: string): ReplayResult {
                 .map((item) => parseReviewerFinding(item))
                 .filter((item): item is ReviewerFinding => item !== undefined)
             : prev?.findings;
+          const preRoundTriggered = new Set(generalRuleCategories);
           if (Array.isArray(p.findings)) {
             for (const item of p.findings) {
               if (typeof item === "object" && item !== null && !Array.isArray(item)) {
@@ -2414,6 +2415,7 @@ export function replayJournal(journalPath: string): ReplayResult {
               }
             }
           }
+          const roundNewlyTriggered = [...generalRuleCategories].some((cat) => !preRoundTriggered.has(cat));
           if (rBase) reviewBaseSha = rBase;
           if (rHead) reviewCurrentHeadSha = rHead;
           reviewRounds.set(round, {
@@ -2435,7 +2437,7 @@ export function replayJournal(journalPath: string): ReplayResult {
             startedSeq: prev?.startedSeq ?? entry.seq,
             completedSeq: entry.seq,
           });
-          if (verdict === "APPROVE" && rHead && briefSha256) {
+          if (verdict === "APPROVE" && rHead && briefSha256 && !roundNewlyTriggered) {
             reviewApproved = { round, headSha: rHead, briefSha256 };
             headSha = rHead;
           }

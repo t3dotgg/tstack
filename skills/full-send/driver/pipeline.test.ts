@@ -6510,6 +6510,146 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         expect(skipFixFeedbacks[0]).toContain("one code path and one test");
         // Only retry-edge blockers (S4, S-DG-2, S-DG-3) were downgraded; ALL 6 missing-general-rule blockers stayed blocking!
         expect(skipStopped.downgradedFindings.map((d) => d.findingId)).toEqual(["S4", "S-DG-2", "S-DG-3"]);
+
+        // 4. S1 + S7: APPROVE with 3 nits in one category MUST NOT approve on round 1 (forces general-rule fix
+        //    + round 2 verification); and findUpheldRulingOnHead ignores downgraded arbiter rulings!
+        const { findUpheldRulingOnHead } = await import("./arbiter.ts");
+        const dgFinding = {
+          id: "U1",
+          severity: "blocker" as const,
+          category: "other",
+          file: "a.ts",
+          line: 1,
+          summary: "same finding",
+          claim_challenged: null,
+        };
+        const upheldRec = {
+          round: 1,
+          headSha: sha1,
+          findingId: "U1",
+          findingKey: "a.ts:1:same finding",
+          finding: dgFinding,
+          builderReason: "dispute",
+          arbiterProvider: defaultLock.roles.arbiter.provider,
+          arbiterModel: defaultLock.roles.arbiter.model,
+          arbiterFamily: defaultLock.roles.arbiter.family,
+          builderFamily: defaultLock.roles.builder.family,
+          reviewerFamily: defaultLock.roles.reviewer.family,
+          briefId: "b1",
+          briefSha256: "c".repeat(64),
+          clientRequestId: "cid-u1",
+          ruling: "uphold" as const,
+          agreesWith: "reviewer" as const,
+          category: "retry-edge",
+          precedentEstablishesReading: false,
+          precedentCited: null,
+          reversible: true,
+          decision: "fix",
+          reason: "upheld",
+          outcome: "upheld" as const,
+          recordedSeq: 5,
+          recordedAt: "2026-12-04T00:00:00.000Z",
+        };
+        expect(
+          findUpheldRulingOnHead(dgFinding, sha1, [upheldRec], [
+            {
+              category: "retry-edge",
+              count: 4,
+              stage: "arbiter",
+              round: 1,
+              findingId: "U1",
+              originalSeverity: "uphold",
+              downgradedSeverity: "nit",
+              recordedSeq: 6,
+              recordedAt: "2026-12-04T00:00:00.000Z",
+            },
+          ]),
+        ).toBeUndefined();
+
+        const approveNitStateDir = join(caseDir, "state-approve-3nits");
+        let approveNitReviews = 0;
+        let approveNitFixes = 0;
+        const approveNitFeedbacks: string[] = [];
+        const approveNitFake = startFakeT3Server({
+          requireRegisteredProject: true,
+          outputHandler: (args) => {
+            const title = String(args.title ?? "");
+            if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+              return { status: "no_contract", oracle_command: null, rules: [], reason: "Docs-only." };
+            }
+            if (title.startsWith("fullsend-build-")) {
+              return { head_sha: sha1, branch: "feat/fixg-category-rule", claims: ["Initial"], grade_runner: null };
+            }
+            if (title.includes("reviewer")) {
+              approveNitReviews += 1;
+              if (approveNitReviews === 1) {
+                return {
+                  verdict: "APPROVE",
+                  reviewed_base: baseSha,
+                  reviewed_head: sha1,
+                  findings: [
+                    { id: "N1", severity: "nit", category: "nit-cat", file: "README.md", line: 1, summary: "n1", claim_challenged: null },
+                    { id: "N2", severity: "nit", category: "nit-cat", file: "README.md", line: 1, summary: "n2", claim_challenged: null },
+                    { id: "N3", severity: "nit", category: "nit-cat", file: "README.md", line: 1, summary: "n3", claim_challenged: null },
+                  ],
+                };
+              }
+              return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: sha2, findings: [] };
+            }
+            return {};
+          },
+        });
+        try {
+          approveNitFake.registerProject({ id: "proj-fixg-nits", title: "fixg-nits", workspaceRoot: repoDir });
+          const nitInit = initializeRun({
+            requestBytes: Buffer.from("Clean up error handling.\n", "utf8"),
+            repoRoot: repoDir,
+            repoSlug: "BrettHamlin/tstack",
+            baseSha,
+            baseBranch: "main",
+            proofCommands: ["true"],
+            projectId: "proj-fixg-nits",
+            stateDir: approveNitStateDir,
+            mcpUrl: approveNitFake.mcpUrl,
+            mode: "full",
+          });
+          const nitDone = await runPipeline(nitInit.runId, {
+            stateDir: approveNitStateDir,
+            mcpUrl: approveNitFake.mcpUrl,
+            token: approveNitFake.token,
+            issueFiler: new InMemoryIssueFiler(),
+            prClient: new FakePrClient(),
+            mergeRunner: {
+              async mergePr() {
+                return { merged: true, mergeCommitSha: mergeSha, method: "merge", alreadyMerged: false };
+              },
+            },
+            pushBranch: () => undefined,
+            proofRunner: () => ({ passed: true, commands: ["true"], summary: "ok" }),
+            sweepRunner: () => ({ status: "skipped" as const, reason: "no contract" }),
+            integrityScanner: () => ({ flags: [] }),
+            requestBuilderReply: (ctx) => ({
+              responses: ctx.reviewOutput.findings.map((f) => ({
+                finding_id: f.id,
+                action: "decline" as const,
+                reason: "Nit.",
+              })),
+            }),
+            fixRunner: (fixCtx) => {
+              approveNitFixes += 1;
+              approveNitFeedbacks.push(fixCtx.feedback);
+              return { headSha: sha2, claims: ["General rule applied"] };
+            },
+            ciPollIntervalMs: 0,
+          });
+          expect(nitDone.status).toBe("completed");
+          expect(approveNitReviews).toBe(2);
+          expect(approveNitFixes).toBe(1);
+          expect(approveNitFeedbacks[0]).toContain("'nit-cat'");
+          expect(approveNitFeedbacks[0]).toContain("one code path and one test");
+        } finally {
+          approveNitFake.stop();
+        }
       } finally {
         skipFake.stop();
       }

@@ -1779,6 +1779,22 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
       if (reviewOutput.verdict !== "APPROVE") {
         throw new Error("Journaled approved review round does not have verdict 'APPROVE'.");
       }
+      const approveReplayPrior = computeCategoryStateBeforeSeq(journalPath, approvedRound.completedSeq);
+      const approveReplayPolicy = applyCategoryGeneralRulePolicy({
+        priorCounts: approveReplayPrior.counts,
+        alreadyTriggered: approveReplayPrior.triggeredCategories,
+        items: reviewOutput.findings.map((f) => ({
+          id: f.id,
+          category: f.category,
+          blocking: f.severity !== "nit",
+          originalSeverity: f.severity,
+        })),
+      });
+      if (approveReplayPolicy.newlyTriggered.length > 0) {
+        throw new Error(
+          `Journaled APPROVE review round ${approvedRound.round} newly triggered general-rule category (${approveReplayPolicy.newlyTriggered.map((t) => t.category).join(", ")}) without builder fix and verification.`,
+        );
+      }
       return {
         status: "approved",
         roundsUsed: approvedRound.round,
@@ -2090,15 +2106,29 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
     const verifiedDecisions = postReviewState?.decisionsMade ?? [];
 
     if (reviewOutput.verdict === "APPROVE") {
-      return {
-        status: "approved",
-        roundsUsed: round,
-        headSha: currentHeadSha,
-        reviewOutput,
-        briefSha256,
-        ...(verifiedDecisions.length > 0 ? { decisionsMade: verifiedDecisions } : {}),
-        replayed: false,
-      };
+      // S1: Evaluate category threshold BEFORE approving even when verdict is APPROVE (e.g. 3 nits in one category).
+      const approvePriorCat = computeCategoryStateBeforeSeq(journalPath, roundCompletedSeq);
+      const approveCatPolicy = applyCategoryGeneralRulePolicy({
+        priorCounts: approvePriorCat.counts,
+        alreadyTriggered: approvePriorCat.triggeredCategories,
+        items: reviewOutput.findings.map((f) => ({
+          id: f.id,
+          category: f.category,
+          blocking: f.severity !== "nit",
+          originalSeverity: f.severity,
+        })),
+      });
+      if (approveCatPolicy.newlyTriggered.length === 0) {
+        return {
+          status: "approved",
+          roundsUsed: round,
+          headSha: currentHeadSha,
+          reviewOutput,
+          briefSha256,
+          ...(verifiedDecisions.length > 0 ? { decisionsMade: verifiedDecisions } : {}),
+          replayed: false,
+        };
+      }
     }
 
     // Carry forward verified journaled settled dismissals BEFORE round-limit checks or invoking builder/arbiter.
@@ -2375,6 +2405,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
           finding,
           currentHeadSha,
           postReviewState?.arbiterRulings ?? [],
+          postReviewState?.downgradedFindings,
         );
         if (priorUpheld) {
           const err = new UpheldBlockerRedisputeError(
