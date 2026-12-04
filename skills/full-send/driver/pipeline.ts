@@ -2410,6 +2410,27 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         let ciFixAttempts = replay.state.ciChecks.filter((c) => c.status === "failed").length;
 
         while (true) {
+          if (sharedDeadlineMs !== undefined && clockNow() >= sharedDeadlineMs) {
+            const attempt = replayJournal(runPaths.journalPath).state.ciChecks.length + 1;
+            append("ci_check_recorded", "ci_wait", `${runId}:ci:${attempt}`, {
+              attempt,
+              prNumber: prInfo.number,
+              headSha,
+              status: "timed_out",
+              checks: [],
+              failingChecks: [],
+              summary: `CI wait timed out after ${ciTimeoutMs}ms: shared deadline elapsed before polling.`,
+            });
+            return {
+              ok: false,
+              stoppedState: stopRun(
+                "ci_wait",
+                "ci_wait_timeout",
+                `CI checks on PR #${prInfo.number} (${prInfo.url}) timed out after ${ciTimeoutMs}ms on head ${headSha.slice(0, 12)}. Leaving PR open for owner inspection.`,
+                { prNumber: prInfo.number, prUrl: prInfo.url, headSha },
+              ),
+            };
+          }
           // If the PR was already merged on GitHub for this head (e.g. externally after a gate refusal),
           // skip polling/retrying CI so `merge` can adopt and report the external merge accurately.
           const prBeforeCi = await prClient.getPr({ repo, number: prInfo.number });
@@ -2489,6 +2510,13 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                   if (cooldownMs > 0) await sleepMs(cooldownMs);
                   continue;
                 }
+                const policyReqWorkflows = checksPolicy.requiredWorkflowCount ?? 0;
+                lastPolicyNote =
+                  policyReqWorkflows > 0
+                    ? ` (${policyReqWorkflows} required org workflow(s) configured)`
+                    : !checksPolicy.requiredPolicyResolved
+                      ? ` (required-check policy unresolved: ${checksPolicy.diagnostic ?? "unknown"})`
+                      : "";
               }
               const snap = await prClient.getCheckRuns({
                 repo,
@@ -2503,9 +2531,8 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                 headObservedAtMs = clockNow();
               }
               if (snap.retryAfterMs !== undefined) {
-                lastPolicyNote = "";
                 if (clockNow() >= deadline) {
-                  return stopCiTimeout(snap.summary, "", snap.checks, snap.failingChecks);
+                  return stopCiTimeout(snap.summary, lastPolicyNote, snap.checks, snap.failingChecks);
                 }
                 const cooldownMs = Math.min(
                   Math.max(ciPollIntervalMs, snap.retryAfterMs),
@@ -2749,6 +2776,11 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                     Math.max(0, revalidationDeadlineMs - clockNow()),
                   );
                   if (cooldownMs > 0) await sleepMs(cooldownMs);
+                  if (clockNow() >= revalidationDeadlineMs) {
+                    return stopRevalidationTimeout(
+                      `rate-limited resolving policy (${preMergePolicy.diagnostic ?? "Retry-After"})`,
+                    );
+                  }
                   const rewaited = await waitForCiReady(true, revalidationDeadlineMs);
                   if (!rewaited.ok) return rewaited.stoppedState;
                   currentStage = "merge";
@@ -2775,6 +2807,9 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                     Math.max(0, revalidationDeadlineMs - clockNow()),
                   );
                   if (cooldownMs > 0) await sleepMs(cooldownMs);
+                  if (clockNow() >= revalidationDeadlineMs) {
+                    return stopRevalidationTimeout(preMergeSnap.summary);
+                  }
                   const rewaited = await waitForCiReady(true, revalidationDeadlineMs);
                   if (!rewaited.ok) return rewaited.stoppedState;
                   currentStage = "merge";
@@ -2832,6 +2867,9 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                   if (ciPollIntervalMs > 0) {
                     const backoffMs = Math.min(ciPollIntervalMs, Math.max(0, revalidationDeadlineMs - clockNow()));
                     if (backoffMs > 0) await sleepMs(backoffMs);
+                  }
+                  if (clockNow() >= revalidationDeadlineMs) {
+                    return stopRevalidationTimeout(preMergeSnap.summary);
                   }
                   const rewaited = await waitForCiReady(true, revalidationDeadlineMs);
                   if (!rewaited.ok) return rewaited.stoppedState;

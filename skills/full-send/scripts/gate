@@ -1346,7 +1346,9 @@ def evaluate(repo: str, number: int, *, auto: bool = False) -> list[Json]:
         failing = sorted(n for n, b in buckets.items() if b in ('fail', 'cancel'))
         pending = sorted(n for n, b in buckets.items() if b == 'pending')
         absent = sorted(required - set(buckets))
-        skipped = sorted(n for n in required & set(buckets) if buckets[n] == 'skipping')
+        # GitHub treats a reported `SKIPPED` (`bucket == 'skipping'`) conclusion from a job `if:` condition
+        # as satisfying a required check, while a workflow filtered out by `paths:` never reports a check
+        # and stays caught by `absent` (`required but never reported`).
         waited = ''
         if auto:
             # Auto-merge and merge queues wait only for required checks; a non-required one could still fail after.
@@ -1357,8 +1359,7 @@ def evaluate(repo: str, number: int, *, auto: bool = False) -> list[Json]:
         problems = ([f'failing: {", ".join(failing)}'] if failing else []) + \
                    ([f'still running{" (not required, so auto-merge would not wait)" if auto else ""}: {", ".join(pending)}']
                     if pending else []) + \
-                   ([f'required but never reported: {", ".join(absent)}'] if absent else []) + \
-                   ([f'required but skipped: {", ".join(skipped)}'] if skipped else [])
+                   ([f'required but never reported: {", ".join(absent)}'] if absent else [])
         add('checks', not problems, '; '.join(problems) or waited or f'{len(buckets)} check(s) finished, none failing')
 
     changes = sorted(r['author']['login'] for r in pr.get('latestReviews', {}).get('nodes', []) if r.get('state') == 'CHANGES_REQUESTED')

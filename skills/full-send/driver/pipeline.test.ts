@@ -2712,12 +2712,40 @@ sys.exit(2)
     });
     expect(brokenPage2Policy.requiredPolicyResolved).toBe(false);
 
-    // 5. Sol R1/R2/R3 S4 & T-fe1a189d:
-    //    - REST 429 Retry-After: 5 on /rules/branches/ sets 5_000ms policy cooldown and skips subsequent calls.
-    //    - REST 429 Retry-After: 7 on /check-runs returns pending with 7_000ms cooldown.
+    // 5. Sol R1/R2/R3/R4 S4 & T-fe1a189d / T-65b735d5:
+    //    - REST 429 Retry-After: 5 on /actions/permissions (advisory) sets exact 5_000ms cooldown and makes zero /actions/workflows calls.
+    //    - REST 429 Retry-After: 5 on /rules/branches/ sets exact 5_000ms policy cooldown and skips subsequent calls.
+    //    - REST 429 Retry-After: 7 on /check-runs returns pending with exact 7_000ms cooldown.
     //    - REST secondary rate-limit 403 without headers stops advisory calls & sets 60_000ms cooldown.
     //    - GraphQL HTTP 200 RATE_LIMITED sets 60_000ms cooldown on getCheckRuns.
     //    - `gh pr view` rate-limit error returns pending + 60_000ms cooldown instead of throwing.
+    const rest429AdvisoryCalls: string[] = [];
+    const rest429AdvisoryClient = new GhPrClient({
+      runGh: (args) => {
+        const ep = args[2] ?? "";
+        rest429AdvisoryCalls.push(ep);
+        if (ep.includes("/rules/branches/")) return { exitCode: 0, stdout: "HTTP/2.0 200 OK\r\n\r\n[]", stderr: "" };
+        if (ep.includes("/protection/required_status_checks")) {
+          return { exitCode: 1, stdout: 'HTTP/2.0 404 Not Found\r\n\r\n{"message":"Branch not protected"}', stderr: "" };
+        }
+        if (ep.includes("/actions/permissions")) {
+          return {
+            exitCode: 1,
+            stdout: 'HTTP/2.0 429 Too Many Requests\r\nRetry-After: 5\r\n\r\n{"message":"API rate limit exceeded"}',
+            stderr: "",
+          };
+        }
+        return { exitCode: 0, stdout: "HTTP/2.0 200 OK\r\n\r\n{}", stderr: "" };
+      },
+    });
+    const rest429AdvPolicy = await rest429AdvisoryClient.getChecksPolicy({
+      repo: "BrettHamlin/rl-429-adv",
+      baseBranch: "main",
+      headSha: head,
+    });
+    expect(rest429AdvPolicy.retryAfterMs).toBe(5_000);
+    expect(rest429AdvisoryCalls.some((c) => c.includes("/actions/workflows"))).toBe(false);
+
     const rest429PolicyCalls: string[] = [];
     const rest429PolicyClient = new GhPrClient({
       runGh: (args) => {
@@ -3240,6 +3268,7 @@ sys.exit(2)
       });
       let rlDlClock = 4_500_000;
       let rlDlPolicyCalls = 0;
+      let rlDlCheckRunsCalls = 0;
       const rlDlStopped = await runPipeline(initRlDeadline.runId, {
         stateDir: stateRlDeadline,
         mcpUrl: fakeT3.mcpUrl,
@@ -3250,6 +3279,10 @@ sys.exit(2)
           async getChecksPolicy(): Promise<RepoChecksPolicy> {
             rlDlPolicyCalls += 1;
             return { requiredChecks: [], requiredPolicyResolved: false, retryAfterMs: 60_000, diagnostic: "429" };
+          },
+          async getCheckRuns(query): Promise<PrChecksSnapshot> {
+            rlDlCheckRunsCalls += 1;
+            return noCiPrClient.getCheckRuns(query);
           },
         },
         mergeRunner: {
@@ -3271,7 +3304,141 @@ sys.exit(2)
       expect(rlDlStopped.status).toBe("stopped");
       expect(rlDlStopped.runStopped?.stopReason).toBe("ci_wait_timeout");
       expect(rlDlPolicyCalls).toBe(1);
+      expect(rlDlCheckRunsCalls).toBe(0);
       expect(rlDlClock).toBe(4_510_000);
+
+      // Sol R4 S4:
+      // (1) Check cooldown preserves unresolved policy note on timeout and makes zero extra check calls at deadline.
+      const stateRlNote = join(caseDir, "state-rl-policy-note");
+      const initRlNote = initializeRun({
+        requestBytes: Buffer.from("Test S4 check cooldown preserves policy note.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/rl-policy-note",
+        baseSha,
+        baseBranch: "main",
+        proofCommands: ["true"],
+        projectId: "proj-rl-note",
+        stateDir: stateRlNote,
+        mcpUrl: fakeT3.mcpUrl,
+        mode: "full",
+      });
+      let rlNoteClock = 4_600_000;
+      let rlNoteCheckCalls = 0;
+      const rlNoteStopped = await runPipeline(initRlNote.runId, {
+        stateDir: stateRlNote,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        issueFiler: new InMemoryIssueFiler(),
+        prClient: {
+          ...noCiPrClient,
+          async getChecksPolicy(): Promise<RepoChecksPolicy> {
+            return { requiredChecks: [], requiredPolicyResolved: false, diagnostic: "403 classic protection" };
+          },
+          async getCheckRuns(query): Promise<PrChecksSnapshot> {
+            rlNoteCheckCalls += 1;
+            return {
+              headSha: query.headSha,
+              state: "pending",
+              checks: [],
+              failingChecks: [],
+              retryAfterMs: 60_000,
+              summary: "rate-limited checking runs",
+            };
+          },
+        },
+        mergeRunner: {
+          async mergePr() {
+            throw new Error("must not merge on rate-limited check timeout");
+          },
+        },
+        pushBranch: () => undefined,
+        buildRunner: () => ({ headSha, branch: "feat/fix-f-empty", baseBranch: "main" }),
+        integrityScanner: () => ({ flags: [] }),
+        nowMsFn: () => rlNoteClock,
+        sleepMsFn: async (ms) => {
+          rlNoteClock += ms;
+        },
+        ciPollIntervalMs: 1_000,
+        emptyChecksGraceMs: 60_000,
+        ciTimeoutMs: 10_000,
+      });
+      expect(rlNoteStopped.status).toBe("stopped");
+      expect(rlNoteStopped.runStopped?.stopReason).toBe("ci_wait_timeout");
+      expect(rlNoteStopped.runStopped?.question).toContain("required-check policy unresolved: 403 classic protection");
+      expect(rlNoteCheckCalls).toBe(1);
+      expect(rlNoteClock).toBe(4_610_000);
+
+      // (2) Shortened pre-merge cooldown MUST NOT trigger an extra getPr request at the shared deadline!
+      const statePreMergeRl = join(caseDir, "state-premerge-rl-deadline");
+      const initPreMergeRl = initializeRun({
+        requestBytes: Buffer.from("Test S4 pre-merge shortened cooldown.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/premerge-rl",
+        baseSha,
+        baseBranch: "main",
+        proofCommands: ["true"],
+        projectId: "proj-premerge-rl",
+        stateDir: statePreMergeRl,
+        mcpUrl: fakeT3.mcpUrl,
+        mode: "full",
+      });
+      let pmRlClock = 4_700_000;
+      let pmInMerge = false;
+      let pmGetPrCallsAfterMerge = 0;
+      const pmRlStopped = await runPipeline(initPreMergeRl.runId, {
+        stateDir: statePreMergeRl,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        issueFiler: new InMemoryIssueFiler(),
+        prClient: {
+          ...noCiPrClient,
+          async getPr(query) {
+            if (pmInMerge) pmGetPrCallsAfterMerge += 1;
+            return noCiPrClient.getPr(query);
+          },
+          async getCheckRuns(query): Promise<PrChecksSnapshot> {
+            if (pmInMerge) {
+              return {
+                headSha: query.headSha,
+                state: "pending",
+                checks: [],
+                failingChecks: [],
+                retryAfterMs: 60_000,
+                summary: "pre-merge rate-limited",
+              };
+            }
+            return evaluateStatusCheckRollup(
+              [{ name: "ci", status: "COMPLETED", conclusion: "SUCCESS" }],
+              query.headSha,
+              query.headSha,
+              { mergeStateStatus: "CLEAN" },
+            );
+          },
+        },
+        mergeRunner: {
+          async mergePr() {
+            throw new Error("must not merge after pre-merge rate-limit cooldown reaches deadline");
+          },
+        },
+        pushBranch: () => undefined,
+        buildRunner: () => ({ headSha, branch: "feat/fix-f-empty", baseBranch: "main" }),
+        integrityScanner: () => ({ flags: [] }),
+        onCheckpoint: (pt) => {
+          if (pt === "before_stage:merge") pmInMerge = true;
+        },
+        nowMsFn: () => pmRlClock,
+        sleepMsFn: async (ms) => {
+          pmRlClock += ms;
+        },
+        ciPollIntervalMs: 1_000,
+        emptyChecksGraceMs: 60_000,
+        ciTimeoutMs: 10_000,
+      });
+      expect(pmRlStopped.status).toBe("stopped");
+      expect(pmRlStopped.runStopped?.stopReason).toBe("ci_wait_timeout");
+      // Only the initial getPr at merge-stage entry is allowed; ZERO extra getPr calls after the shortened cooldown!
+      expect(pmGetPrCallsAfterMerge).toBe(1);
+      expect(pmRlClock).toBe(4_710_000);
 
       const stateOsc = join(caseDir, "state-osc-deadline");
       const initOsc = initializeRun({
