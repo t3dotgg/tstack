@@ -3689,6 +3689,11 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
                   rpcOrder.push("interrupt");
                   return rawClient.callTool<T>(name, args);
                 }
+                if (name === "t3_thread_read" && subPageAttempt1Tid && args.threadId === subPageAttempt1Tid) {
+                  const res = await rawClient.callTool<T>(name, args);
+                  rpcOrder.push("confirm_read");
+                  return res;
+                }
                 if (name === "t3_thread_list" && subPageAttempt1Pid && args.projectId === subPageAttempt1Pid) {
                   rpcOrder.push("thread_list");
                   listCallArgs.push(structuredClone(args));
@@ -3750,9 +3755,8 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
             // Attempt 1 was confirmed interrupted (allowing attempt 2 to succeed), while page-2 subagent
             // prevented forced deletion and made preservation sticky!
             expect(subPageRes.clientRequestId).toBe(`${subPageCid}:cap-retry-2`);
-            // S2: interrupt MUST precede every t3_thread_list call!
-            expect(rpcOrder[0]).toBe("interrupt");
-            expect(rpcOrder.slice(1)).toEqual(["thread_list", "thread_list"]);
+            // S2 + T-f2ab111a: interrupt AND terminal confirm_read MUST precede BOTH pages of t3_thread_list!
+            expect(rpcOrder).toEqual(["interrupt", "confirm_read", "thread_list", "thread_list"]);
             // T-33131314: includeSubagents MUST be true on EVERY page!
             expect(listCallArgs).toHaveLength(2);
             expect(listCallArgs.every((a) => a.includeSubagents === true)).toBe(true);
@@ -3768,22 +3772,102 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
                 (c) => c.toolName === "t3_project_delete" && c.args.projectId === subPageAttempt1Pid && c.args.force === true,
               );
             expect(subPageForcedDeletes).toEqual([]);
-            // S4: A malformed t3_thread_list reply (missing threads or missing nextCursor) MUST ALSO refuse forced delete!
-            const malformedListClient: McpToolCaller = {
+            await rawClient.callTool("t3_project_delete", { projectId: subPageAttempt1Pid!, force: true });
+            rmSync(subPageRec.checkoutDir!, { recursive: true, force: true });
+            expect([...fakeT3.projects.keys()]).toEqual([bystanderProj.id]);
+
+            // T-f2ab111a + R19 #2 + S4: On a FRESH confirmed-interrupted project (NOT already preserved):
+            // (a) A malformed t3_thread_list reply ({}) refuses forced deletion without setting projectPreserved.
+            // (b) A page-1 bystander stops pagination IMMEDIATELY without requesting page 2 (so a page-2 failure
+            //     or token expiry can never discard the already-observed bystander!) and sets projectPreserved=true.
+            let freshGuardNow = 71_999;
+            const freshGuardBrief = assembleBrief({
+              runDir: run.runDir,
+              expectedRequestSha256: run.requestSha256,
+              role: "reviewer",
+              briefId: "fixd-r19-fresh-malformed-and-early-stop",
+              baseSha,
+              headSha,
+            });
+            const freshGuardCid = "fullsend:fs-fixd-caps:checker:reviewer:fixd-r19-fresh-malformed-and-early-stop";
+            fakeT3.injectFault("t3_thread_wait", {
+              kind: "wait_timeout",
+              remaining: 50,
+              match: (_args, thread) =>
+                Boolean(thread?.title.includes("fixd-r19-fresh-malformed-and-early-stop") && !thread.title.endsWith("-a2")),
+            });
+            let malformedListReturned = false;
+            const freshMalformedClient: McpToolCaller = {
               async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
-                if (name === "t3_thread_list") {
+                if (name === "t3_thread_wait") {
+                  freshGuardNow += Number(args.timeoutMs ?? 25);
+                }
+                if (name === "t3_thread_list" && !malformedListReturned) {
+                  malformedListReturned = true;
                   return {} as T;
                 }
                 return rawClient.callTool<T>(name, args);
               },
             };
-            await reconcileCappedChecker(malformedListClient, run.journalPath, "fs-fixd-caps", subPageCid);
-            expect(fakeT3.projects.has(subPageAttempt1Pid!)).toBe(true);
-            expect(replayJournal(run.journalPath).state.checkers[subPageCid]?.cleanupDeferredError).toMatch(
-              /missing or non-array threads/u,
-            );
-            await rawClient.callTool("t3_project_delete", { projectId: subPageAttempt1Pid!, force: true });
-            rmSync(subPageRec.checkoutDir!, { recursive: true, force: true });
+            const freshGuardRes = await runChecker({
+              runId: "fs-fixd-caps",
+              runDir: run.runDir,
+              repoRoot: repoDir,
+              role: "reviewer",
+              commitSha: headSha,
+              baseSha,
+              brief: freshGuardBrief,
+              lock,
+              capabilities: DEFAULT_FAKE_CAPABILITIES,
+              client: freshMalformedClient,
+              clientRequestId: freshGuardCid,
+              waitPollTimeoutMs: 25,
+              noProgressTimeoutMs: 60,
+              wallTimeoutMs: 500,
+              now: () => freshGuardNow,
+              sleep: async (ms) => {
+                freshGuardNow += ms;
+              },
+            });
+            expect(freshGuardRes.clientRequestId).toBe(`${freshGuardCid}:cap-retry-2`);
+            const freshGuardRec = replayJournal(run.journalPath).state.checkers[freshGuardCid]!;
+            expect(freshGuardRec.interrupted).toBe(true);
+            expect(freshGuardRec.cleanedUp).toBe(false);
+            expect(freshGuardRec.projectPreserved).toBeUndefined();
+            expect(freshGuardRec.cleanupDeferredError).toMatch(/missing or non-array threads/u);
+            expect(fakeT3.projects.has(freshGuardRec.projectId!)).toBe(true);
+            // R19 #2: Now reconcile with page 1 returning a foreign ID + nextCursor: 1; verify page 2 is NEVER requested!
+            let page2Requested = false;
+            const earlyStopClient: McpToolCaller = {
+              async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
+                if (name === "t3_thread_list") {
+                  if (args.cursor !== undefined) {
+                    page2Requested = true;
+                    throw new TokenExpiredError("page 2 must never be requested after page-1 bystander");
+                  }
+                  return {
+                    projectId: freshGuardRec.projectId!,
+                    threads: [
+                      {
+                        threadId: "foreign-bystander-on-page-1",
+                        projectId: freshGuardRec.projectId!,
+                        title: "bystander",
+                        status: "running",
+                      },
+                    ],
+                    nextCursor: 1,
+                    total: 2,
+                  } as T;
+                }
+                return rawClient.callTool<T>(name, args);
+              },
+            };
+            await reconcileCappedChecker(earlyStopClient, run.journalPath, "fs-fixd-caps", freshGuardCid);
+            expect(page2Requested).toBe(false);
+            expect(replayJournal(run.journalPath).state.checkers[freshGuardCid]?.projectPreserved).toBe(true);
+            expect(fakeT3.projects.has(freshGuardRec.projectId!)).toBe(true);
+            await rawClient.callTool("t3_project_delete", { projectId: freshGuardRec.projectId!, force: true });
+            rmSync(freshGuardRec.checkoutDir!, { recursive: true, force: true });
             expect([...fakeT3.projects.keys()]).toEqual([bystanderProj.id]);
 
             // R18 S3 (Q2=2A): Lost launch reply on ATTEMPT 2 MUST stop with CheckerCapCleanupError
@@ -3828,8 +3912,9 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
                 return rawClient.callTool<T>(name, args, hooks);
               },
             };
-            await expect(
-              runChecker({
+            let s3a2Err: unknown;
+            try {
+              await runChecker({
                 runId: "fs-fixd-caps",
                 runDir: run.runDir,
                 repoRoot: repoDir,
@@ -3854,9 +3939,15 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
                   }
                   return () => {};
                 },
-              }),
-            ).rejects.toThrow(CheckerCapCleanupError);
+              });
+            } catch (err) {
+              s3a2Err = err;
+            }
+            expect(s3a2Err).toBeInstanceOf(CheckerCapCleanupError);
             const s3a2Rec = replayJournal(run.journalPath).state.checkers[`${s3a2Cid}:cap-retry-2`]!;
+            // R19 #3: No-ID cleanup message MUST name temporary projectId and MUST NOT say thread ''.
+            expect((s3a2Err as CheckerCapCleanupError).question).toContain(`temporary project '${s3a2Rec.projectId!}'`);
+            expect((s3a2Err as CheckerCapCleanupError).question).not.toContain("thread ''");
             expect(s3a2Rec.status).toBe("capped");
             expect(s3a2Rec.threadId).toBeUndefined();
             expect(s3a2Rec.cleanedUp).toBe(false);

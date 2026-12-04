@@ -117,10 +117,15 @@ export class CheckerCapCleanupError extends Error {
     readonly interruptError?: string;
     readonly cleanupError?: string;
   }) {
-    const question =
-      `Capped checker '${init.role}' thread '${init.threadId}' could not be confirmed stopped before launching retry ` +
-      `(interruptError=${init.interruptError ?? "unknown"}, cleanupError=${init.cleanupError ?? "unknown"}). ` +
-      `Verify T3 Code connectivity or stop thread '${init.threadId}', then run \`fullsend resume <run-id>\` to reconcile and retry.`;
+    const trimmedThreadId = init.threadId.trim();
+    const projectDesc = init.projectId ? `temporary project '${init.projectId}'` : "temporary project";
+    const question = trimmedThreadId
+      ? `Capped checker '${init.role}' thread '${trimmedThreadId}' could not be confirmed stopped before launching retry ` +
+        `(interruptError=${init.interruptError ?? "unknown"}, cleanupError=${init.cleanupError ?? "unknown"}). ` +
+        `Verify T3 Code connectivity or stop thread '${trimmedThreadId}', then run \`fullsend resume <run-id>\` to reconcile and retry.`
+      : `Capped checker '${init.role}' in ${projectDesc} has no launch-returned threadId and cleanup could not be confirmed ` +
+        `(interruptError=${init.interruptError ?? "unknown"}, cleanupError=${init.cleanupError ?? "unknown"}). ` +
+        `Reconcile ${projectDesc} in T3 Code, then run \`fullsend resume <run-id>\` before proceeding.`;
     super(question);
     this.name = "CheckerCapCleanupError";
     this.role = init.role;
@@ -1074,7 +1079,6 @@ async function verifyDedicatedProjectForCleanup(
   scheduleTimer?: (callback: () => void, delayMs: number) => () => void,
 ): Promise<ProjectCleanupVerification> {
   try {
-    let nonMatchingCount = 0;
     let cursor: number | undefined;
     let exhaustedPages = false;
     for (let page = 0; page < 500; page += 1) {
@@ -1106,7 +1110,14 @@ async function verifyDedicatedProjectForCleanup(
               : undefined;
         const isOwnThread = Boolean(knownThreadId && id && id === knownThreadId);
         if (!isOwnThread) {
-          nonMatchingCount += 1;
+          // Return immediately on the first foreign ID so a later page error or token expiry
+          // can never discard an already-observed bystander thread.
+          return {
+            hasUnverifiedThreads: true,
+            unverifiedReason: knownThreadId
+              ? `Temporary project '${projectId}' contains an unverified thread '${id ?? "unknown"}' other than '${knownThreadId}'; refusing destructive project deletion.`
+              : `Temporary project '${projectId}' contains thread '${id ?? "unknown"}' with no launch-returned threadId; refusing title-based interrupt and destructive project deletion.`,
+          };
         }
       }
       const nextCursor = (res as { nextCursor?: unknown }).nextCursor;
@@ -1126,14 +1137,6 @@ async function verifyDedicatedProjectForCleanup(
         };
       }
       cursor = nextCursor;
-    }
-    if (nonMatchingCount > 0) {
-      return {
-        hasUnverifiedThreads: true,
-        unverifiedReason: knownThreadId
-          ? `Temporary project '${projectId}' contains ${nonMatchingCount} unverified thread(s) other than '${knownThreadId}'; refusing destructive project deletion.`
-          : `Temporary project '${projectId}' contains ${nonMatchingCount} thread(s) with no launch-returned threadId; refusing title-based interrupt and destructive project deletion.`,
-      };
     }
     if (!exhaustedPages) {
       return {
