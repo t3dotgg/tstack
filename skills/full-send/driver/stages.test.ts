@@ -2427,9 +2427,41 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
         expect(res.status).toBe("contract_required");
         if (res.status !== "contract_required") throw new Error("expected contract_required");
         expect(res.lockedSpec?.arbitrated).toBe(true);
-        expect(res.lockedSpec?.entryPoint.name).toBe("formatScore");
+        expect(res.lockedSpec?.entryPoint).toEqual(entryPoint);
         expect(res.oracles).toHaveLength(2);
-        expect(fake.launchedThreads).toHaveLength(5); // 2 Phase 4a + 1 arbiter + 2 Phase 4b
+        expect(
+          fake.launchedThreads.map((t) => ({
+            clientRequestId: t.clientRequestId,
+            provider: t.modelSelection?.provider,
+            model: t.modelSelection?.model,
+          })),
+        ).toEqual([
+          {
+            clientRequestId: `fullsend:${env.runPaths.runId}:key:key_writer_a:${env.repo.baseSha}`,
+            provider: lock.roles.key_writer_a.provider,
+            model: lock.roles.key_writer_a.model,
+          },
+          {
+            clientRequestId: `fullsend:${env.runPaths.runId}:key:key_writer_b:${env.repo.baseSha}`,
+            provider: lock.roles.key_writer_b.provider,
+            model: lock.roles.key_writer_b.model,
+          },
+          {
+            clientRequestId: `fullsend:${env.runPaths.runId}:key:arbitrate:${env.repo.baseSha}`,
+            provider: lock.roles.arbiter.provider,
+            model: lock.roles.arbiter.model,
+          },
+          {
+            clientRequestId: `fullsend:${env.runPaths.runId}:key:oracle:key_writer_a:${env.repo.baseSha}`,
+            provider: lock.roles.key_writer_a.provider,
+            model: lock.roles.key_writer_a.model,
+          },
+          {
+            clientRequestId: `fullsend:${env.runPaths.runId}:key:oracle:key_writer_b:${env.repo.baseSha}`,
+            provider: lock.roles.key_writer_b.provider,
+            model: lock.roles.key_writer_b.model,
+          },
+        ]);
       } finally {
         await client.close();
         fake.stop();

@@ -1687,6 +1687,15 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
     };
 
     let currentStage: JournalStage = "intake";
+    // General rule: every stage helper enters via runInStage so normal returns always restore the caller's stage
+    // while thrown errors (ThreadStalledError, TokenExpiredError, etc.) keep currentStage pinned to the failing stage.
+    const runInStage = async <T>(stage: JournalStage, fn: () => Promise<T>): Promise<T> => {
+      const prev = currentStage;
+      currentStage = stage;
+      const result = await fn();
+      currentStage = prev;
+      return result;
+    };
 
     const runVerificationCycle = async (
       initialHeadSha: string,
@@ -1697,6 +1706,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       | { readonly ok: true; readonly headSha: string; readonly claims?: ReadonlyArray<string> }
       | { readonly ok: false; readonly stoppedState: ReplayedRunState }
     > => {
+      const callerStage = currentStage;
       let headSha = initialHeadSha;
       let claims = initialClaims;
 
@@ -2334,6 +2344,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           await opts.onCheckpoint?.("after_stage:integrity");
         }
 
+        currentStage = callerStage;
         return { ok: true, headSha, claims };
       }
     };
@@ -2346,9 +2357,9 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
     ): Promise<
       | { readonly ok: true; readonly headSha: string; readonly claims?: ReadonlyArray<string> }
       | { readonly ok: false; readonly stoppedState: ReplayedRunState }
-    > => {
-      currentStage = "review";
-      const state = replayJournal(runPaths.journalPath).state;
+    > =>
+      runInStage("review", async () => {
+        const state = replayJournal(runPaths.journalPath).state;
       if (state.reviewLoop?.approved && state.reviewLoop.approved.headSha === targetHeadSha) {
         if (!state.completedStages.includes("review")) {
           append("transition_completed", "review", `${runId}:review:completed`, {
@@ -2477,7 +2488,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       });
       await opts.onCheckpoint?.("after_stage:review");
       return { ok: true, headSha: reviewResult.headSha, claims: updatedClaims };
-    };
+    });
 
     const verifyPrIdentityIfMetadataPresent = (
       pr: PullRequestInfo,
@@ -2499,9 +2510,9 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       headSha: string,
       branch: string,
       baseBranch: string,
-    ): Promise<PullRequestInfo> => {
-      currentStage = "pr";
-      await opts.onCheckpoint?.("before_stage:pr");
+    ): Promise<PullRequestInfo> =>
+      runInStage("pr", async () => {
+        await opts.onCheckpoint?.("before_stage:pr");
       const current = replayJournal(runPaths.journalPath).state;
       // Publication boundary invariant: NEVER push or publish a commit without an APPROVED review on that exact SHA.
       if (current.reviewLoop?.approved?.headSha !== headSha) {
@@ -2666,7 +2677,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       }
       await opts.onCheckpoint?.("after_stage:pr");
       return prInfo;
-    };
+    });
 
     try {
       // === Stage 1: intake ===
@@ -3120,8 +3131,9 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       ): Promise<
         | { readonly ok: true }
         | { readonly ok: false; readonly stoppedState: ReplayedRunState }
-      > => {
-        replay = replayJournal(runPaths.journalPath);
+      > =>
+        runInStage("ci_wait", async () => {
+          replay = replayJournal(runPaths.journalPath);
         const latestCiCheckOnHead = replay.state.ciChecks
           .filter((c) => c.headSha === headSha && c.prNumber === prInfo.number)
           .at(-1);
@@ -3417,7 +3429,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           claims = reReviewed.claims;
           prInfo = await runPrStage(headSha, branch, baseBranch);
         }
-      };
+      });
 
       const initialCi = await waitForCiReady(false);
       if (!initialCi.ok) {

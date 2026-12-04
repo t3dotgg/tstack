@@ -4215,7 +4215,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       const stateDir = join(caseDir, "state-key-ambig");
       const prClient = new FakePrClient();
       const mergeRunner = makeFakeMerge(prClient);
-      const seenKeyMessages: string[] = [];
+      const seenResumedKeyMessages: Record<string, string> = {};
       let seenBuilderPrompt = "";
       const fake = startFakeT3Server({
         requireRegisteredProject: true,
@@ -4223,8 +4223,8 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
           const title = String(args.title ?? "");
           const msg = String(args.message ?? "");
           if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
-            seenKeyMessages.push(msg);
             if (msg.includes("Owner Clarification (Authoritative)")) {
+              seenResumedKeyMessages[title.includes("key_writer_a") ? "key_writer_a" : "key_writer_b"] = msg;
               return {
                 status: "no_contract",
                 oracle_command: null,
@@ -4361,10 +4361,23 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         );
         expect(completed.keyStage?.decision).toBe("skipped_no_contract");
         expect(completed.grades[0]?.reason).toContain("Owner confirmed docs-only edit");
-        expect(seenKeyMessages.some((m) => m.includes("This is strictly a docs-only edit"))).toBe(true);
-        // S4: Default builder prompt received the authoritative owner clarification after `---`, while request.txt stayed verbatim!
-        expect(seenBuilderPrompt).toContain("### Owner Clarification (Authoritative)");
-        expect(seenBuilderPrompt).toContain("This is strictly a docs-only edit; no behavioral contract.");
+        // Assert exact authoritative owner clarification block after `---` in BOTH resumed key writers AND the default builder prompt (S4), while request.txt stayed verbatim!
+        const expectedAnswerSection = [
+          "### Owner Clarification (Authoritative)",
+          "",
+          "The owner provided the following authoritative clarification(s) to resolve earlier stops/ambiguity. Treat these as binding requirements alongside the verbatim user request above:",
+          "1. This is strictly a docs-only edit; no behavioral contract.",
+        ].join("\n");
+        for (const text of [
+          seenResumedKeyMessages.key_writer_a,
+          seenResumedKeyMessages.key_writer_b,
+          seenBuilderPrompt,
+        ]) {
+          expect(typeof text).toBe("string");
+          const sepIdx = text!.indexOf("\n---\n");
+          expect(sepIdx).toBeGreaterThan(-1);
+          expect(text!.slice(sepIdx + 5)).toContain(expectedAnswerSection);
+        }
         expect(readFileSync(init.runPaths.requestPath, "utf8")).toBe("Update CLI help text.\n");
 
         // Completed run rejects extra CLI resume flags.
