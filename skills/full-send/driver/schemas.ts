@@ -80,6 +80,10 @@ export interface OracleDisagreementCase {
   readonly input: unknown;
   readonly expected_a: unknown;
   readonly expected_b: unknown;
+  /** Exact canonical JSON literals from Python/keytool (preserving int `1` vs float `1.0`). */
+  readonly input_json?: string;
+  readonly expected_a_json?: string;
+  readonly expected_b_json?: string;
 }
 
 export type OracleCaseChoice = "pick_a" | "pick_b" | "ambiguous";

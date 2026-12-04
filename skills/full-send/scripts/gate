@@ -733,6 +733,10 @@ def cmd_record(args: argparse.Namespace) -> int:
                     die('cannot record --skip-reason on a branch that already has a graded answer-key receipt')
                 append_receipt_unlocked('answer_key_skip', {'reason': reason}, path=skip_path)
             return 0
+        if getattr(args, 'resolutions', None) and grade_mode != 'oracle-grade':
+            die('--resolutions is only valid with --grade-mode oracle-grade')
+        if getattr(args, 'seed', None) and grade_mode not in ('oracle-grade', 'old-code-grade'):
+            die('--seed is only valid with --grade-mode oracle-grade or old-code-grade')
         if grade_mode in ('oracle-grade', 'old-code-grade'):
             oracle_files = getattr(args, 'oracle_files', None)
             if oracle_files:
@@ -776,8 +780,6 @@ def cmd_record(args: argparse.Namespace) -> int:
             if getattr(args, 'seed', None):
                 grade_cmd += ['--seed', args.seed]
             if getattr(args, 'resolutions', None):
-                if grade_mode != 'oracle-grade':
-                    die('--resolutions is only valid with --grade-mode oracle-grade')
                 grade_cmd += ['--resolutions', args.resolutions]
             if getattr(args, 'require_rules', None):
                 grade_cmd += ['--require-rules', args.require_rules]

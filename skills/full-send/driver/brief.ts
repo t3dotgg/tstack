@@ -151,6 +151,44 @@ export interface IsolatedOracleAuthorCase {
   readonly rule: string;
   readonly input: unknown;
   readonly your_output: unknown;
+  readonly input_json?: string;
+  readonly your_output_json?: string;
+}
+
+function formatRawJsonValue(value: unknown, rawJson?: string): string {
+  if (typeof rawJson === "string" && rawJson.trim().length > 0) {
+    return rawJson.trim();
+  }
+  return JSON.stringify(value);
+}
+
+function renderIsolatedAuthorCasesJson(cases: ReadonlyArray<IsolatedOracleAuthorCase>): string {
+  const rendered = cases.map(
+    (c) =>
+      `  {\n` +
+      `    "layer": ${JSON.stringify(c.layer)},\n` +
+      `    "rule": ${JSON.stringify(c.rule)},\n` +
+      `    "input": ${formatRawJsonValue(c.input, c.input_json)},\n` +
+      `    "your_output": ${formatRawJsonValue(c.your_output, c.your_output_json)}\n` +
+      `  }`,
+  );
+  return `[\n${rendered.join(",\n")}\n]`;
+}
+
+function renderOracleDisagreementsJson(disagreements: ReadonlyArray<OracleDisagreementCase>): string {
+  const rendered = disagreements.map(
+    (d) =>
+      `  {\n` +
+      `    "id": ${JSON.stringify(d.id)},\n` +
+      `    "layer": ${JSON.stringify(d.layer)},\n` +
+      `    "rule_a": ${JSON.stringify(d.rule_a)},\n` +
+      `    "rule_b": ${JSON.stringify(d.rule_b)},\n` +
+      `    "input": ${formatRawJsonValue(d.input, d.input_json)},\n` +
+      `    "expected_a": ${formatRawJsonValue(d.expected_a, d.expected_a_json)},\n` +
+      `    "expected_b": ${formatRawJsonValue(d.expected_b, d.expected_b_json)}\n` +
+      `  }`,
+  );
+  return `[\n${rendered.join(",\n")}\n]`;
 }
 
 export function buildOracleDisagreementRepairInstructions(params: {
@@ -183,7 +221,7 @@ export function buildOracleDisagreementRepairInstructions(params: {
     "",
     "Differing cases (your previous output only):",
     "```json",
-    JSON.stringify(params.cases, null, 2),
+    renderIsolatedAuthorCasesJson(params.cases),
     "```",
   ];
   return lines.join("\n");
@@ -217,7 +255,7 @@ export function buildOracleDisagreementArbitrationInstructions(params: {
     "",
     "Differing cases:",
     "```json",
-    JSON.stringify(params.disagreements, null, 2),
+    renderOracleDisagreementsJson(params.disagreements),
     "```",
   ];
   return lines.join("\n");

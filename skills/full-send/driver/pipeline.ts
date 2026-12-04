@@ -108,7 +108,7 @@ import {
 import {
   assertReplayedKeyStageValid,
   type BuilderReplyProvider,
-  drawSeededInputCases,
+  drawSeededInputCasesFromCommand,
   inferOracleLanguageFromPath,
   type KeyOracleSpec,
   repairOracleAuthorsForDisagreements,
@@ -2264,15 +2264,15 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                     activeReport.disagreements.map((d) => ({ layer: d.layer, rule: d.rule_a, input: d.input })),
                   ),
                 ];
-                const wrapperPathOnDisk = join(oraclesDir, "input-gen-wrapper.py");
                 if (effectiveInputsPath && existsSync(effectiveInputsPath)) {
                   rawValidationSources.push(readFileSync(effectiveInputsPath, "utf8"));
-                } else if (existsSync(wrapperPathOnDisk)) {
-                  const fullDraw = await drawSeededInputCases(
-                    wrapperPathOnDisk,
+                } else if (effectiveInputGen) {
+                  const fullDraw = await drawSeededInputCasesFromCommand(
+                    effectiveInputGen,
                     activeReport.drawSeed,
                     attempt,
                     requiredRules,
+                    repoRoot,
                   );
                   if (fullDraw.ok) {
                     rawValidationSources.push(fullDraw.rawStdout);

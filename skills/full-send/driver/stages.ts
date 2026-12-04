@@ -636,14 +636,51 @@ export async function drawSeededInputCases(
   requiredRules: ReadonlyArray<string>,
   timeoutMs = 30_000,
 ): Promise<SeededDrawResult> {
+  return drawSeededInputCasesFromArgv(["python3", wrapperPath], seed, attempt, requiredRules, undefined, timeoutMs);
+}
+
+export async function drawSeededInputCasesFromCommand(
+  commandStr: string,
+  seed: string,
+  attempt: number,
+  requiredRules: ReadonlyArray<string>,
+  cwd?: string,
+  timeoutMs = 30_000,
+): Promise<SeededDrawResult> {
+  const splitProc = Bun.spawnSync(
+    ["python3", "-c", "import json, shlex, sys; print(json.dumps(shlex.split(sys.argv[1])))", commandStr],
+    { stdout: "pipe", stderr: "pipe" },
+  );
+  if (splitProc.exitCode !== 0) {
+    return {
+      ok: false,
+      reason: `Failed to parse input-gen command '${commandStr}': ${splitProc.stderr.toString("utf8").trim()}`,
+    };
+  }
+  const argv = JSON.parse(splitProc.stdout.toString("utf8").trim()) as string[];
+  if (!Array.isArray(argv) || argv.length === 0) {
+    return { ok: false, reason: `Input-gen command '${commandStr}' parsed to empty argv.` };
+  }
+  return drawSeededInputCasesFromArgv(argv, seed, attempt, requiredRules, cwd, timeoutMs);
+}
+
+async function drawSeededInputCasesFromArgv(
+  baseArgv: ReadonlyArray<string>,
+  seed: string,
+  attempt: number,
+  requiredRules: ReadonlyArray<string>,
+  cwd?: string,
+  timeoutMs = 30_000,
+): Promise<SeededDrawResult> {
   const res = await runSubprocessWithTimeout({
-    argv: ["python3", wrapperPath, "--seed", seed, "--attempt", String(attempt)],
+    argv: [...baseArgv, "--seed", seed, "--attempt", String(attempt)],
+    ...(cwd ? { cwd } : {}),
     timeoutMs,
   });
   if (!res.spawned) {
     return {
       ok: false,
-      reason: `Failed to spawn input generator wrapper (${wrapperPath}): ${res.spawnError ?? "unknown error"}`,
+      reason: `Failed to spawn input generator (${baseArgv.join(" ")}): ${res.spawnError ?? "unknown error"}`,
     };
   }
   if (res.timedOut) {
@@ -1182,12 +1219,16 @@ export async function repairOracleAuthorsForDisagreements(
     rule: d.rule_a,
     input: d.input,
     your_output: d.expected_a,
+    ...(d.input_json ? { input_json: d.input_json } : {}),
+    ...(d.expected_a_json ? { your_output_json: d.expected_a_json } : {}),
   }));
   const casesForB = params.disagreements.map((d) => ({
     layer: d.layer,
     rule: d.rule_b,
     input: d.input,
     your_output: d.expected_b,
+    ...(d.input_json ? { input_json: d.input_json } : {}),
+    ...(d.expected_b_json ? { your_output_json: d.expected_b_json } : {}),
   }));
 
   const instrABase = buildOracleDisagreementRepairInstructions({
@@ -2206,7 +2247,11 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
       if (!smokeA.ok) errsA.push(`oracle_a failed public-fixture protocol check: ${smokeA.reason}`);
       if (!smokeB.ok) errsB.push(`oracle_b failed public-fixture protocol check: ${smokeB.reason}`);
 
-      const seededRawSources: string[] = [JSON.stringify(lockedPublicFixtures)];
+      const drawMergeInputs: Array<{
+        readonly seed: string;
+        readonly sources: ReadonlyArray<string>;
+        readonly includeInMerged: boolean;
+      }> = [];
       for (let i = 0; i < drawSchedule.length; i += 1) {
         const d = drawSchedule[i]!;
         const rA = genResultsA[i]!.res;
@@ -2214,21 +2259,11 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
         if (!rA.ok) errsA.push(`gen_a failed protocol check (seed=${d.seed}:g0, attempt=${d.attempt}): ${rA.reason}`);
         if (!rB.ok) errsB.push(`gen_b failed protocol check (seed=${d.seed}:g1, attempt=${d.attempt}): ${rB.reason}`);
         if (rA.ok && rB.ok) {
-          const combinedRules = new Set<string>([...rA.rules, ...rB.rules]);
-          const missingCombined = lockedRules.filter((r) => !combinedRules.has(r));
-          if (missingCombined.length > 0) {
-            const missingA = missingCombined.filter((r) => !rA.rules.has(r));
-            const missingB = missingCombined.filter((r) => !rB.rules.has(r));
-            if (missingA.length > 0) {
-              errsA.push(`gen_a did not cover locked rule(s) on draw seed=${d.seed}: ${missingA.join(", ")}.`);
-            }
-            if (missingB.length > 0) {
-              errsB.push(`gen_b did not cover locked rule(s) on draw seed=${d.seed}: ${missingB.join(", ")}.`);
-            }
-          }
-          if (!d.isSmoke) {
-            seededRawSources.push(rA.rawStdout, rB.rawStdout);
-          }
+          drawMergeInputs.push({
+            seed: d.seed,
+            sources: [rA.rawStdout, rB.rawStdout],
+            includeInMerged: !d.isSmoke,
+          });
         }
       }
 
@@ -2243,9 +2278,34 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
         };
       }
 
-      // Preserve exact Python JSON types (e.g. int 1 vs float 1.0) across merge, oracle stdin, and comparison.
-      const merged = await mergeRawCasesWithPython({ rawSources: seededRawSources });
+      // Apply the EXACT wrapper merge, dedup, rule-reassignment, and post-dedup rule coverage semantics
+      // per draw (preserving Python int vs float types like `1` vs `1.0`) while keeping diagnostics isolated.
+      const merged = await mergeRawCasesWithPython({
+        draws: drawMergeInputs,
+        publicFixturesJson: JSON.stringify(lockedPublicFixtures),
+        requiredRules: lockedRules,
+      });
       if (!merged.ok) {
+        if (merged.missingByDraw && merged.missingByDraw.length > 0) {
+          const covErrsA: string[] = [];
+          const covErrsB: string[] = [];
+          for (const item of merged.missingByDraw) {
+            covErrsA.push(
+              `gen_a combined draw (seed=${item.seed}) missed locked rule(s) after deduplication: ${item.missing.join(", ")}. Ensure your generator produces distinct inputs covering every locked rule.`,
+            );
+            covErrsB.push(
+              `gen_b combined draw (seed=${item.seed}) missed locked rule(s) after deduplication: ${item.missing.join(", ")}. Ensure your generator produces distinct inputs covering every locked rule.`,
+            );
+          }
+          return {
+            ok: false as const,
+            oracleA: nextOracleA,
+            oracleB: nextOracleB,
+            wrapperPath: nextWrapperPath,
+            errA: covErrsA.join("\n"),
+            errB: covErrsB.join("\n"),
+          };
+        }
         return {
           ok: false as const,
           oracleA: nextOracleA,
@@ -2298,25 +2358,36 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
       };
     };
 
+    // Track single-repair eligibility strictly PER AUTHOR so one author's generator failure never consumes the other author's repair turn.
+    let repairedProtocolA = false;
+    let repairedProtocolB = false;
+    let repairPass = 0;
     let validated = await writeAndValidatePairOnAllDraws();
-    if (!validated.ok) {
-      const repaired = await runProtocolRepairForAuthors({
-        errA: validated.errA,
-        errB: validated.errB,
-        generatorOnly: false,
-        phaseTag: "protocol",
-      });
-      if (repaired.repairedA) {
-        authorA = repaired.repairedA;
-      }
-      if (repaired.repairedB) {
-        authorB = repaired.repairedB;
-      }
-      validated = await writeAndValidatePairOnAllDraws();
-      if (!validated.ok) {
+    while (!validated.ok) {
+      const needA = Boolean(validated.errA);
+      const needB = Boolean(validated.errB);
+      const canRepairA = needA && !repairedProtocolA;
+      const canRepairB = needB && !repairedProtocolB;
+      if ((needA && !canRepairA) || (needB && !canRepairB) || (!canRepairA && !canRepairB)) {
         const combined = [validated.errA, validated.errB].filter(Boolean).join("\n");
         return stopKeyProtocolFailed(`Phase 4b protocol validation failed after author repair:\n${combined}`);
       }
+      repairPass += 1;
+      const repaired = await runProtocolRepairForAuthors({
+        errA: canRepairA ? validated.errA : undefined,
+        errB: canRepairB ? validated.errB : undefined,
+        generatorOnly: false,
+        phaseTag: `protocol-${repairPass}`,
+      });
+      if (repaired.repairedA) {
+        authorA = repaired.repairedA;
+        repairedProtocolA = true;
+      }
+      if (repaired.repairedB) {
+        authorB = repaired.repairedB;
+        repairedProtocolB = true;
+      }
+      validated = await writeAndValidatePairOnAllDraws();
     }
 
     wrapperPath = validated.wrapperPath;

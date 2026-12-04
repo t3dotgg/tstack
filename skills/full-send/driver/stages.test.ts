@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_FAKE_CAPABILITIES, startFakeT3Server } from "./fake_t3.ts";
@@ -4144,6 +4144,7 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
         expect(arbiterPrompt).toContain("A_SEEDED_OUT");
         expect(arbiterPrompt).toContain("B_SEEDED_OUT");
         expect(res.lockedSpec?.resolutionsPath).toBe(join(env.runPaths.runDir, "oracles", "resolutions.json"));
+        expect(statSync(res.lockedSpec!.resolutionsPath!).mode & 0o777).toBe(0o600);
         expect(res.lockedSpec?.oracleResolutions).toEqual({ [expectedDid]: "A" });
         expect(JSON.parse(readFileSync(res.lockedSpec!.resolutionsPath!, "utf8"))).toEqual({ [expectedDid]: "A" });
         const replayed = replayJournal(env.runPaths.journalPath).state;
@@ -4291,14 +4292,14 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
 
       let repairPromptA = "";
       let repairPromptB = "";
-      let arbiterSawFloatDid = false;
+      let arbiterPromptFloat = "";
       const fake = startFakeT3Server({
         requireRegisteredProject: true,
         outputHandler: (args) => {
           const title = String(args.title ?? "");
           const msg = String(args.message ?? "");
           if (title.includes("arbiter")) {
-            arbiterSawFloatDid = msg.includes(expectedFloatDid);
+            arbiterPromptFloat = msg;
             return {
               rulings: [{ id: expectedFloatDid, choice: "pick_b", reason: "Float 1.0 required." }],
               summary: "Picked float 1.0.",
@@ -4347,9 +4348,14 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
         expect(repairPromptA).toContain(genASecret);
         expect(repairPromptB).toContain("returned zero cases");
         expect(repairPromptB).not.toContain(genASecret);
-        // Sol F6: Python comparator detected 1 vs 1.0 disagreement and produced exact keytool.py ID!
-        expect(arbiterSawFloatDid).toBe(true);
+        // Sol F6 & R2 #5: Python comparator detected 1 vs 1.0 disagreement, produced exact keytool.py ID,
+        // AND preserved distinct `1` vs `1.0` JSON literals verbatim in the arbiter prompt!
+        expect(arbiterPromptFloat).toContain(expectedFloatDid);
+        expect(arbiterPromptFloat).toContain('"expected_a": 1,');
+        expect(arbiterPromptFloat).toContain('"expected_b": 1.0');
+        expect(arbiterPromptFloat).toContain('"input": {"x":1.0}');
         expect(res.lockedSpec?.oracleResolutions).toEqual({ [expectedFloatDid]: "B" });
+        expect(statSync(res.lockedSpec!.resolutionsPath!).mode & 0o777).toBe(0o600);
       } finally {
         await client.close();
         fake.stop();
@@ -4357,22 +4363,109 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
       }
     }
 
-    // 2. Sol F7: Stuck generator holding inherited pipes via grandchild exits within bounded timeout (never hangs)!
+    // 2. Sol R2 #4: A's generator failure on pass 1 MUST NOT consume B's repair turn when B's oracle fails on seeded draw on pass 2!
+    {
+      const env = makeTempEnv("fix-i-r2-per-author-repair-budget", "Return x.\n");
+      const genABad = "import sys\nsys.stderr.write('genA broke\\n'); sys.exit(2)\n";
+      const genGood = [
+        "import argparse, json",
+        "ap = argparse.ArgumentParser(); ap.add_argument('--seed', required=True); ap.add_argument('--attempt', required=True); ap.parse_args()",
+        "print(json.dumps({'cases': [{'layer': 'unit', 'rule': 'R1', 'input': {'x': 9}}]}))",
+      ].join("\n");
+      const oracleOk = [
+        "import json, sys",
+        "cases = json.loads(sys.stdin.read())['cases']",
+        "print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': c['input']['x']} for c in cases]}))",
+      ].join("\n");
+      // Oracle B passes smoke (x=2) but crashes on seeded draw (x=9)!
+      const oracleBSeedCrash = [
+        "import json, sys",
+        "cases = json.loads(sys.stdin.read())['cases']",
+        "if any(c['input']['x'] == 9 for c in cases): sys.exit(3)",
+        "print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': c['input']['x']} for c in cases]}))",
+      ].join("\n");
+      let repairedA = 0;
+      let repairedB = 0;
+      const fake = startFakeT3Server({
+        requireRegisteredProject: true,
+        outputHandler: (args) => {
+          const title = String(args.title ?? "");
+          const msg = String(args.message ?? "");
+          if (msg.includes("Protocol Validation Failure")) {
+            if (title.includes("key_writer_a")) {
+              repairedA += 1;
+              return { language: "python3", oracle_source: oracleOk, input_gen_source: genGood, reason: "fixed A gen" };
+            }
+            repairedB += 1;
+            return { language: "python3", oracle_source: oracleOk, input_gen_source: genGood, reason: "fixed B oracle" };
+          }
+          if (msg.includes("Phase 4b: Executable Oracle")) {
+            if (title.includes("key_writer_a")) {
+              return { language: "python3", oracle_source: oracleOk, input_gen_source: genABad, reason: "init A" };
+            }
+            return { language: "python3", oracle_source: oracleBSeedCrash, input_gen_source: genGood, reason: "init B" };
+          }
+          return specOutput;
+        },
+      });
+      const client = new McpClient({ mcpUrl: fake.mcpUrl, token: fake.token });
+      try {
+        await client.initialize();
+        const res = await runKeyStage({
+          runId: env.runPaths.runId,
+          runDir: env.runPaths.runDir,
+          repoRoot: env.repoDir,
+          baseSha: env.repo.baseSha,
+          expectedRequestSha256: env.requestSha256,
+          lock,
+          capabilities: DEFAULT_FAKE_CAPABILITIES,
+          client,
+          oracleCrossCheckSeeds: 1,
+        });
+        expect(res.status).toBe("contract_required");
+        expect(repairedA).toBe(1);
+        expect(repairedB).toBe(1);
+      } finally {
+        await client.close();
+        fake.stop();
+        env.cleanup();
+      }
+    }
+
+    // 3. Sol F7 & R2 #6 + Integrity REPLACE: Stuck generator holding inherited pipes via grandchild terminates its ENTIRE process tree cleanly!
     {
       const tmp = mkdtempSync(join(tmpdir(), "fix-i-stuck-gen-"));
       try {
         const stuckGen = join(tmp, "stuck.py");
+        const grandchildPidFile = join(tmp, "grandchild.pid");
         writeFileSync(
           stuckGen,
-          "import subprocess, time\nsubprocess.Popen(['sleep', '30'])\ntime.sleep(30)\n",
+          [
+            "import subprocess, time",
+            "p = subprocess.Popen(['sleep', '30'])",
+            `open(${JSON.stringify(grandchildPidFile)}, 'w').write(str(p.pid))`,
+            "time.sleep(30)",
+          ].join("\n") + "\n",
           "utf8",
         );
         const t0 = Date.now();
-        const res = await validateSingleInputGenerator("python3", stuckGen, "smoke:g0", 1, 150);
+        const res = await validateSingleInputGenerator("python3", stuckGen, "smoke:g0", 1, 200);
         const elapsed = Date.now() - t0;
-        expect(res.ok).toBe(false);
-        if (!res.ok) expect(res.reason).toContain("timed out after 150ms");
+        expect(res).toEqual({
+          ok: false,
+          reason: `Input generator (python3 ${stuckGen}) timed out after 200ms (seed=smoke:g0).`,
+        });
         expect(elapsed).toBeLessThan(3_500);
+        // Verify grandchild holding inherited pipes was killed by process-group termination!
+        const grandchildPid = Number(readFileSync(grandchildPidFile, "utf8").trim());
+        expect(Number.isInteger(grandchildPid) && grandchildPid > 0).toBe(true);
+        let grandchildAlive = true;
+        try {
+          process.kill(grandchildPid, 0);
+        } catch {
+          grandchildAlive = false;
+        }
+        expect(grandchildAlive).toBe(false);
       } finally {
         rmSync(tmp, { recursive: true, force: true });
       }

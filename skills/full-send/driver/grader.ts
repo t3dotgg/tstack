@@ -1,3 +1,4 @@
+import { spawn as spawnNodeChild } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -217,6 +218,43 @@ function parseOracleDisagreementReport(
   if (!Array.isArray(obj.disagreements) || obj.disagreements.length === 0) {
     throw new Error(`keytool.py oracle-grade exited 3 without non-empty 'disagreements' array: ${stdout.trim()}`);
   }
+  const rawLiteralsById = new Map<
+    string,
+    { readonly input_json?: string; readonly expected_a_json?: string; readonly expected_b_json?: string }
+  >();
+  try {
+    const pyLit = Bun.spawnSync(
+      [
+        "python3",
+        "-c",
+        [
+          "import json, sys",
+          "def canon(o): return json.dumps(o, sort_keys=True, separators=(',', ':'))",
+          "data = json.loads(sys.stdin.read())",
+          "out = []",
+          "for d in (data.get('disagreements') or []):",
+          "    if isinstance(d, dict) and isinstance(d.get('id'), str):",
+          "        out.append({'id': d['id'].strip(), 'input_json': canon(d.get('input')), 'expected_a_json': canon(d.get('expected_a')), 'expected_b_json': canon(d.get('expected_b'))})",
+          "print(json.dumps(out))",
+        ].join("\n"),
+      ],
+      { stdin: Buffer.from(stdout.trim(), "utf8"), stdout: "pipe", stderr: "pipe" },
+    );
+    if (pyLit.exitCode === 0) {
+      const items = JSON.parse(pyLit.stdout.toString("utf8")) as Array<{
+        id: string;
+        input_json?: string;
+        expected_a_json?: string;
+        expected_b_json?: string;
+      }>;
+      for (const item of items) {
+        rawLiteralsById.set(item.id, item);
+      }
+    }
+  } catch {
+    // Fallback to JS-serialized literals if Python helper is unavailable.
+  }
+
   const disagreements: OracleDisagreementCase[] = [];
   for (let i = 0; i < obj.disagreements.length; i += 1) {
     const item = obj.disagreements[i];
@@ -231,6 +269,7 @@ function parseOracleDisagreementReport(
     if (!id || !layer || !ruleA || !("input" in d) || !("expected_a" in d) || !("expected_b" in d)) {
       throw new Error(`keytool.py oracle-grade disagreements[${i}] is missing required fields: ${stdout.trim()}`);
     }
+    const lit = rawLiteralsById.get(id);
     disagreements.push({
       id,
       layer,
@@ -239,6 +278,9 @@ function parseOracleDisagreementReport(
       input: d.input,
       expected_a: d.expected_a,
       expected_b: d.expected_b,
+      ...(lit?.input_json ? { input_json: lit.input_json } : {}),
+      ...(lit?.expected_a_json ? { expected_a_json: lit.expected_a_json } : {}),
+      ...(lit?.expected_b_json ? { expected_b_json: lit.expected_b_json } : {}),
     });
   }
   return {
@@ -542,8 +584,9 @@ export interface SubprocessTimeoutResult {
 }
 
 /**
- * Runs a subprocess directly via execv (NO shell) with bounded owned-stream reads and
- * SIGTERM -> bounded SIGKILL cleanup so a stuck child holding inherited pipes can never hang.
+ * Runs a subprocess directly via execv (NO shell) in its own process group (`detached: true` on POSIX)
+ * with bounded stream reads and process-group `SIGTERM` -> bounded `SIGKILL` cleanup so even
+ * pipe-holding descendants are terminated cleanly on timeout.
  */
 export async function runSubprocessWithTimeout(params: {
   readonly argv: ReadonlyArray<string>;
@@ -554,117 +597,111 @@ export async function runSubprocessWithTimeout(params: {
   readonly killGraceMs?: number;
 }): Promise<SubprocessTimeoutResult> {
   const timeoutMs = params.timeoutMs ?? 30_000;
-  const killGraceMs = params.killGraceMs ?? 2_500;
-
-  let proc: ReturnType<typeof Bun.spawn>;
-  try {
-    proc = Bun.spawn([...params.argv], {
-      ...(params.cwd ? { cwd: params.cwd } : {}),
-      env: { ...process.env, ...(params.env ?? {}), PYTHONDONTWRITEBYTECODE: "1" },
-      ...(params.stdin !== undefined
-        ? { stdin: typeof params.stdin === "string" ? Buffer.from(params.stdin, "utf8") : params.stdin }
-        : {}),
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-  } catch (err) {
-    return {
-      spawned: false,
-      spawnError: err instanceof Error ? err.message : String(err),
-      timedOut: false,
-      exitCode: -1,
-      stdout: "",
-      stderr: "",
-    };
+  const killGraceMs = params.killGraceMs ?? 1_500;
+  if (params.argv.length === 0) {
+    return { spawned: false, spawnError: "empty argv", timedOut: false, exitCode: -1, stdout: "", stderr: "" };
   }
+  const useProcessGroup = process.platform !== "win32";
 
-  const readOwnedStream = (
-    stream: ReadableStream<Uint8Array> | number | null | undefined,
-  ): { readonly promise: Promise<string>; readonly cancel: () => void } => {
-    if (!stream || typeof stream === "number") {
-      return { promise: Promise.resolve(""), cancel: () => undefined };
-    }
-    const reader = stream.getReader();
-    const decoder = new TextDecoder("utf-8");
-    const promise = (async () => {
-      let out = "";
-      try {
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (value) out += decoder.decode(value, { stream: true });
-        }
-        out += decoder.decode();
-      } catch {
-        // stream cancelled on timeout
-      } finally {
-        try {
-          reader.releaseLock();
-        } catch {
-          // ignore
-        }
-      }
-      return out;
-    })();
-    return {
-      promise,
-      cancel: () => {
-        void reader.cancel().catch(() => undefined);
-      },
-    };
-  };
+  return new Promise<SubprocessTimeoutResult>((resolve) => {
+    let settled = false;
+    let timedOut = false;
+    let exitCode = -1;
+    let stdout = "";
+    let stderr = "";
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
 
-  const stdoutReader = readOwnedStream(proc.stdout);
-  const stderrReader = readOwnedStream(proc.stderr);
-
-  let timedOut = false;
-  let timeoutResolve: (() => void) | undefined;
-  const timeoutPromise = new Promise<void>((resolve) => {
-    timeoutResolve = resolve;
-  });
-  let killTimer: ReturnType<typeof setTimeout> | undefined;
-  const timer = setTimeout(() => {
-    timedOut = true;
+    let child: ReturnType<typeof spawnNodeChild>;
     try {
-      proc.kill("SIGTERM");
-    } catch {
-      // ignore
+      child = spawnNodeChild(params.argv[0]!, params.argv.slice(1), {
+        ...(params.cwd ? { cwd: params.cwd } : {}),
+        env: { ...process.env, ...(params.env ?? {}), PYTHONDONTWRITEBYTECODE: "1" },
+        detached: useProcessGroup,
+        stdio: [params.stdin !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
+      });
+    } catch (err) {
+      resolve({
+        spawned: false,
+        spawnError: err instanceof Error ? err.message : String(err),
+        timedOut: false,
+        exitCode: -1,
+        stdout: "",
+        stderr: "",
+      });
+      return;
     }
-    stdoutReader.cancel();
-    stderrReader.cancel();
-    killTimer = setTimeout(() => {
-      try {
-        proc.kill("SIGKILL");
-      } catch {
-        // ignore
+
+    const signalTree = (sig: NodeJS.Signals): void => {
+      const pid = child.pid;
+      if (useProcessGroup && typeof pid === "number" && pid > 0) {
+        try {
+          process.kill(-pid, sig);
+        } catch {
+          // Process group may already have exited.
+        }
       }
-      timeoutResolve?.();
-    }, killGraceMs);
-    killTimer.unref?.();
-    void proc.exited.then(() => {
+      try {
+        child.kill(sig);
+      } catch {
+        // Child may already have exited.
+      }
+    };
+
+    const finish = (result: SubprocessTimeoutResult): void => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
       if (killTimer) clearTimeout(killTimer);
-      timeoutResolve?.();
+      resolve(result);
+    };
+
+    child.stdout?.setEncoding("utf8");
+    child.stderr?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk: string) => {
+      stdout += chunk;
     });
-  }, timeoutMs);
+    child.stderr?.on("data", (chunk: string) => {
+      stderr += chunk;
+    });
 
-  let exitCode = -1;
-  let stdout = "";
-  let stderr = "";
-  try {
-    const donePromise = Promise.all([proc.exited, stdoutReader.promise, stderrReader.promise]).then(
-      ([code, outText, errText]) => {
-        exitCode = code;
-        stdout = outText;
-        stderr = errText;
-      },
-    );
-    await Promise.race([donePromise, timeoutPromise]);
-  } finally {
-    clearTimeout(timer);
-    if (killTimer) clearTimeout(killTimer);
-  }
+    if (params.stdin !== undefined && child.stdin) {
+      child.stdin.on("error", () => undefined);
+      child.stdin.end(typeof params.stdin === "string" ? Buffer.from(params.stdin, "utf8") : params.stdin);
+    }
 
-  return { spawned: true, timedOut, exitCode, stdout, stderr };
+    child.once("error", (err) => {
+      finish({
+        spawned: false,
+        spawnError: err.message,
+        timedOut: false,
+        exitCode: -1,
+        stdout,
+        stderr,
+      });
+    });
+
+    child.once("close", (code) => {
+      exitCode = typeof code === "number" ? code : -1;
+      finish({ spawned: true, timedOut, exitCode, stdout, stderr });
+    });
+
+    timer = setTimeout(() => {
+      timedOut = true;
+      signalTree("SIGTERM");
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      killTimer = setTimeout(() => {
+        signalTree("SIGKILL");
+        // Allow brief reaping tick before resolving so SIGKILL is delivered to the entire process group.
+        const settleTimer = setTimeout(() => {
+          finish({ spawned: true, timedOut: true, exitCode: -1, stdout, stderr });
+        }, 50);
+        settleTimer.unref?.();
+      }, killGraceMs);
+      killTimer.unref?.();
+    }, timeoutMs);
+  });
 }
 
 export type JsonProtocolCheckResult =
@@ -775,9 +812,20 @@ export async function runJsonProtocolCommand(params: {
  * Merges and deduplicates raw JSON case lists using Python's exact `_canon` (preserving
  * int vs float distinctions like `1` vs `1.0` that JS `JSON.parse` collapses) and builds
  * the exact runner stdin JSON payload `{"cases": [{"layer": ..., "input": ...}, ...]}`.
+ *
+ * When `draws` is provided, each draw is merged with the EXACT `input-gen-wrapper.py`
+ * dedup, rule-reassignment, and post-dedup `requiredRules` coverage rules so pre-build
+ * cross-check sees identical `(layer, rule, input)` triples to `keytool.py`.
  */
 export async function mergeRawCasesWithPython(params: {
-  readonly rawSources: ReadonlyArray<string>;
+  readonly rawSources?: ReadonlyArray<string>;
+  readonly draws?: ReadonlyArray<{
+    readonly seed: string;
+    readonly sources: ReadonlyArray<string>;
+    readonly includeInMerged?: boolean;
+  }>;
+  readonly publicFixturesJson?: string;
+  readonly requiredRules?: ReadonlyArray<string>;
   readonly timeoutMs?: number;
 }): Promise<
   | {
@@ -786,19 +834,21 @@ export async function mergeRawCasesWithPython(params: {
       readonly runnerPayloadJson: string;
       readonly caseCount: number;
     }
-  | { readonly ok: false; readonly reason: string }
+  | {
+      readonly ok: false;
+      readonly reason: string;
+      readonly missingByDraw?: ReadonlyArray<{ readonly seed: string; readonly missing: ReadonlyArray<string> }>;
+    }
 > {
   const pyScript = [
     "import json, sys",
     "def canon(obj): return json.dumps(obj, sort_keys=True, separators=(',', ':'))",
-    "sources = json.loads(sys.stdin.read())",
-    "merged = []",
-    "seen = set()",
-    "for raw_src in sources:",
+    "def parse_cases(raw_src):",
     "    parsed = json.loads(raw_src)",
     "    cases = parsed.get('cases') if isinstance(parsed, dict) else parsed",
     "    if not isinstance(cases, list):",
     "        raise ValueError('raw case source must be a list or {\"cases\": [...]}')",
+    "    out = []",
     "    for c in cases:",
     "        if not isinstance(c, dict):",
     "            raise ValueError('case must be a JSON object')",
@@ -807,23 +857,84 @@ export async function mergeRawCasesWithPython(params: {
     "        inp = c.get('input')",
     "        if not isinstance(layer, str) or not layer.strip() or not isinstance(rule, str) or not rule.strip() or not isinstance(inp, dict):",
     "            raise ValueError('case missing string layer/rule or dict input')",
-    "        layer = layer.strip()",
-    "        rule = rule.strip()",
-    "        key = (layer, canon(inp))",
-    "        if key in seen:",
+    "        out.append({'layer': layer.strip(), 'rule': rule.strip(), 'input': inp})",
+    "    return out",
+    "def merge_one_draw(sources, req_rules):",
+    "    merged = []",
+    "    key_to_idx = {}",
+    "    rule_counts = {}",
+    "    for raw_src in sources:",
+    "        for c in parse_cases(raw_src):",
+    "            key = (c['layer'], canon(c['input']))",
+    "            rule = c['rule']",
+    "            if key in key_to_idx:",
+    "                prev_idx = key_to_idx[key]",
+    "                prev_rule = merged[prev_idx]['rule']",
+    "                if prev_rule != rule and rule_counts.get(rule, 0) == 0 and rule_counts.get(prev_rule, 0) > 1:",
+    "                    rule_counts[prev_rule] -= 1",
+    "                    merged[prev_idx]['rule'] = rule",
+    "                    rule_counts[rule] = rule_counts.get(rule, 0) + 1",
+    "                continue",
+    "            key_to_idx[key] = len(merged)",
+    "            rule_counts[rule] = rule_counts.get(rule, 0) + 1",
+    "            merged.append({'layer': c['layer'], 'rule': rule, 'input': c['input']})",
+    "    missing = [r for r in req_rules if rule_counts.get(r, 0) == 0]",
+    "    return merged, missing",
+    "req = json.loads(sys.stdin.read())",
+    "req_rules = req.get('required_rules') or []",
+    "draws = req.get('draws') or []",
+    "all_cases = []",
+    "seen_global = set()",
+    "missing_by_draw = []",
+    "for d in draws:",
+    "    draw_merged, missing = merge_one_draw(d['sources'], req_rules)",
+    "    if missing:",
+    "        missing_by_draw.append({'seed': d['seed'], 'missing': missing})",
+    "    if d.get('include_in_merged', True):",
+    "        for c in draw_merged:",
+    "            gkey = (c['layer'], canon(c['input']))",
+    "            if gkey in seen_global:",
+    "                continue",
+    "            seen_global.add(gkey)",
+    "            all_cases.append(c)",
+    "if missing_by_draw:",
+    "    print(json.dumps({'ok': False, 'missing_by_draw': missing_by_draw}))",
+    "    sys.exit(0)",
+    "pub_json = req.get('public_fixtures_json')",
+    "if pub_json:",
+    "    for c in parse_cases(pub_json):",
+    "        gkey = (c['layer'], canon(c['input']))",
+    "        if gkey in seen_global:",
     "            continue",
-    "        seen.add(key)",
-    "        merged.append({'layer': layer, 'rule': rule, 'input': inp})",
-    "runner_payload = {'cases': [{'layer': c['layer'], 'input': c['input']} for c in merged]}",
+    "        seen_global.add(gkey)",
+    "        all_cases.append(c)",
+    "for raw_src in (req.get('raw_sources') or []):",
+    "    for c in parse_cases(raw_src):",
+    "        gkey = (c['layer'], canon(c['input']))",
+    "        if gkey in seen_global:",
+    "            continue",
+    "        seen_global.add(gkey)",
+    "        all_cases.append(c)",
+    "runner_payload = {'cases': [{'layer': c['layer'], 'input': c['input']} for c in all_cases]}",
     "print(json.dumps({",
-    "    'cases_json': json.dumps(merged, separators=(',', ':')),",
+    "    'ok': True,",
+    "    'cases_json': json.dumps(all_cases, separators=(',', ':')),",
     "    'runner_payload_json': json.dumps(runner_payload, separators=(',', ':')),",
-    "    'case_count': len(merged),",
+    "    'case_count': len(all_cases),",
     "}))",
   ].join("\n");
   const res = await runSubprocessWithTimeout({
     argv: ["python3", "-c", pyScript],
-    stdin: JSON.stringify(params.rawSources),
+    stdin: JSON.stringify({
+      raw_sources: params.rawSources ?? [],
+      draws: (params.draws ?? []).map((d) => ({
+        seed: d.seed,
+        sources: d.sources,
+        include_in_merged: d.includeInMerged ?? true,
+      })),
+      public_fixtures_json: params.publicFixturesJson ?? "",
+      required_rules: params.requiredRules ?? [],
+    }),
     timeoutMs: params.timeoutMs ?? 15_000,
   });
   if (!res.spawned || res.timedOut || res.exitCode !== 0) {
@@ -832,11 +943,17 @@ export async function mergeRawCasesWithPython(params: {
       reason: `Python case merge failed: ${res.spawnError ?? (res.timedOut ? "timed out" : (res.stderr || res.stdout).trim())}`,
     };
   }
-  const out = JSON.parse(res.stdout.trim()) as {
-    cases_json: string;
-    runner_payload_json: string;
-    case_count: number;
-  };
+  const out = JSON.parse(res.stdout.trim()) as
+    | { ok: true; cases_json: string; runner_payload_json: string; case_count: number }
+    | { ok: false; missing_by_draw: Array<{ seed: string; missing: string[] }> };
+  if (!out.ok) {
+    const summary = out.missing_by_draw.map((m) => `seed=${m.seed}: ${m.missing.join(", ")}`).join("; ");
+    return {
+      ok: false,
+      reason: `Merged draw failed post-dedup required rule coverage (${summary}).`,
+      missingByDraw: out.missing_by_draw,
+    };
+  }
   return {
     ok: true,
     casesJson: out.cases_json,
@@ -880,11 +997,14 @@ export async function crossCheckOracleOutputsWithPython(params: {
     "for c, va, vb in zip(cases, vals_a, vals_b):",
     "    if json_equal(va, vb):",
     "        continue",
-    "    did = disagreement_id(req['model_a'], req['model_b'], c['layer'], canon(c['input']), c['rule'], va, c['rule'], vb)",
+    "    inp_c = canon(c['input'])",
+    "    ea_c = canon(va)",
+    "    eb_c = canon(vb)",
+    "    did = disagreement_id(req['model_a'], req['model_b'], c['layer'], inp_c, c['rule'], va, c['rule'], vb)",
     "    if did in seen:",
     "        continue",
     "    seen.add(did)",
-    "    diffs.append({'id': did, 'layer': c['layer'], 'rule_a': c['rule'], 'rule_b': c['rule'], 'input': c['input'], 'expected_a': va, 'expected_b': vb})",
+    "    diffs.append({'id': did, 'layer': c['layer'], 'rule_a': c['rule'], 'rule_b': c['rule'], 'input': c['input'], 'expected_a': va, 'expected_b': vb, 'input_json': inp_c, 'expected_a_json': ea_c, 'expected_b_json': eb_c})",
     "print(json.dumps(diffs))",
   ].join("\n");
   const res = await runSubprocessWithTimeout({
