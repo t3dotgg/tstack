@@ -7,7 +7,15 @@ import { FULL_SHA_RE } from "./schemas.ts";
 
 export const OWNER_DECISION_SCOPE_NOTE = "owner decision 2026-12-03: isolation and anti-tamper deferred" as const;
 export const DEFAULT_EMPTY_CHECKS_GRACE_MS = 60_000;
-export const DEFAULT_SECONDARY_RATE_LIMIT_MS = 60_000;
+
+export class GitHubApiError extends Error {
+  readonly status?: number | null;
+  constructor(message: string, status?: number | null) {
+    super(message);
+    this.name = "GitHubApiError";
+    this.status = status;
+  }
+}
 
 export interface RequiredStatusCheck {
   readonly context: string;
@@ -20,7 +28,6 @@ export interface RepoChecksPolicy {
   readonly requiredWorkflowCount?: number;
   readonly actionsEnabled?: boolean;
   readonly activeWorkflowCount?: number;
-  readonly retryAfterMs?: number;
   readonly diagnostic?: string;
 }
 
@@ -104,7 +111,6 @@ export interface PrChecksSnapshot {
   readonly missingRequiredChecks?: ReadonlyArray<string>;
   readonly headObserved?: boolean;
   readonly mergeStateStatus?: string;
-  readonly retryAfterMs?: number;
   readonly summary: string;
 }
 
@@ -711,7 +717,6 @@ interface ParsedGhApiResponse {
   readonly headers: ReadonlyMap<string, string>;
   readonly body: unknown;
   readonly bodyText: string;
-  readonly retryAfterMs?: number;
 }
 
 const DEFINITIVE_NO_PROTECTION_MESSAGES = new Set([
@@ -719,29 +724,40 @@ const DEFINITIVE_NO_PROTECTION_MESSAGES = new Set([
   "required status checks not enabled",
 ]);
 
-function parseRetryAfterMs(headers: ReadonlyMap<string, string>, nowMs = Date.now()): number | undefined {
-  const retryAfter = headers.get("retry-after")?.trim();
-  if (retryAfter) {
-    if (/^\d+$/u.test(retryAfter)) {
-      return Math.max(0, Number.parseInt(retryAfter, 10) * 1000);
-    }
-    const parsedDate = Date.parse(retryAfter);
-    if (Number.isFinite(parsedDate)) {
-      return Math.max(0, parsedDate - nowMs);
-    }
+function throwIfTransientGitHubError(
+  label: string,
+  raw: { readonly exitCode: number; readonly stderr: string },
+  parsed: ParsedGhApiResponse,
+): void {
+  const bodyMsg =
+    typeof parsed.body === "object" &&
+    parsed.body !== null &&
+    !Array.isArray(parsed.body) &&
+    typeof (parsed.body as Record<string, unknown>).message === "string"
+      ? ((parsed.body as Record<string, unknown>).message as string)
+      : "";
+  const hasGqlErrors =
+    typeof parsed.body === "object" &&
+    parsed.body !== null &&
+    !Array.isArray(parsed.body) &&
+    Array.isArray((parsed.body as Record<string, unknown>).errors) &&
+    ((parsed.body as Record<string, unknown>).errors as ReadonlyArray<unknown>).length > 0;
+  const isRateLimit =
+    parsed.status === 429 ||
+    (parsed.status === 403 && /\brate limit\b|\babuse\b/iu.test(`${bodyMsg} ${raw.stderr}`));
+  const isServerOrTransportError =
+    (parsed.status !== null && parsed.status >= 500) || (raw.exitCode !== 0 && parsed.status === null);
+  if (isRateLimit || isServerOrTransportError || hasGqlErrors) {
+    const detail = (bodyMsg || raw.stderr || parsed.bodyText || `HTTP ${parsed.status ?? "unknown"}`).trim();
+    throw new GitHubApiError(`GitHub API error during ${label}: ${detail.slice(0, 200)}`, parsed.status);
   }
-  const remaining = headers.get("x-ratelimit-remaining")?.trim();
-  const reset = headers.get("x-ratelimit-reset")?.trim();
-  if (remaining === "0" && reset && /^\d+$/u.test(reset)) {
-    return Math.max(1000, Number.parseInt(reset, 10) * 1000 - nowMs);
-  }
-  return undefined;
 }
 
-export function parseGhApiResponse(
-  res: { readonly exitCode: number; readonly stdout: string; readonly stderr: string },
-  nowMs = Date.now(),
-): ParsedGhApiResponse {
+export function parseGhApiResponse(res: {
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
+}): ParsedGhApiResponse {
   const raw = res.stdout ?? "";
   const headers = new Map<string, string>();
   let status: number | null = null;
@@ -782,43 +798,7 @@ export function parseGhApiResponse(
       body = undefined;
     }
   }
-
-  const headerRetryAfterMs =
-    status === 403 || status === 429 || status === 200 ? parseRetryAfterMs(headers, nowMs) : undefined;
-  let retryAfterMs: number | undefined =
-    status === 403 || status === 429 ? headerRetryAfterMs : undefined;
-
-  const rateLimitMessageRe = /\b(?:rate limit|secondary rate limit|abuse detection)\b/iu;
-  if ((status === 403 || status === 429) && retryAfterMs === undefined) {
-    const bodyMsg =
-      typeof body === "object" && body !== null && !Array.isArray(body) && typeof (body as Record<string, unknown>).message === "string"
-        ? ((body as Record<string, unknown>).message as string)
-        : "";
-    if (status === 429 || rateLimitMessageRe.test(bodyMsg) || rateLimitMessageRe.test(res.stderr)) {
-      retryAfterMs = DEFAULT_SECONDARY_RATE_LIMIT_MS;
-    }
-  }
-  if (
-    retryAfterMs === undefined &&
-    typeof body === "object" &&
-    body !== null &&
-    !Array.isArray(body) &&
-    Array.isArray((body as Record<string, unknown>).errors)
-  ) {
-    const errs = (body as Record<string, unknown>).errors as ReadonlyArray<unknown>;
-    const hasRateLimitError = errs.some((e) => {
-      if (typeof e !== "object" || e === null || Array.isArray(e)) return false;
-      const eo = e as Record<string, unknown>;
-      return (
-        eo.type === "RATE_LIMITED" ||
-        (typeof eo.message === "string" && rateLimitMessageRe.test(eo.message))
-      );
-    });
-    if (hasRateLimitError) {
-      retryAfterMs = headerRetryAfterMs ?? DEFAULT_SECONDARY_RATE_LIMIT_MS;
-    }
-  }
-  return { status, headers, body, bodyText: trimmedBody, ...(retryAfterMs !== undefined ? { retryAfterMs } : {}) };
+  return { status, headers, body, bodyText: trimmedBody };
 }
 
 function mergeRequiredChecks(
@@ -1052,7 +1032,7 @@ export class GhPrClient implements PrClient {
       PR_IDENTITY_JSON_FIELDS,
     ]);
     if (res.exitCode !== 0) {
-      throw new Error(
+      throw new GitHubApiError(
         `gh pr view #${query.number} failed (exit ${res.exitCode}): ${(res.stderr || res.stdout).trim()}`,
       );
     }
@@ -1067,12 +1047,6 @@ export class GhPrClient implements PrClient {
     const encodedBase = encodeURIComponent(query.baseBranch);
     const required: RequiredStatusCheck[] = [];
     const diagnostics: string[] = [];
-    let maxRetryAfterMs: number | undefined;
-    const recordRetry = (ms: number | undefined): void => {
-      if (ms !== undefined && (maxRetryAfterMs === undefined || ms > maxRetryAfterMs)) {
-        maxRetryAfterMs = ms;
-      }
-    };
 
     // 1. Rulesets on base branch (paginate across every Link rel="next" page)
     let rulesResolved = true;
@@ -1088,7 +1062,7 @@ export class GhPrClient implements PrClient {
       seenRulesPages.add(nextRulesPath);
       const rulesRaw = this.runGh(["api", "-i", nextRulesPath]);
       const rulesRes = parseGhApiResponse(rulesRaw);
-      recordRetry(rulesRes.retryAfterMs);
+      throwIfTransientGitHubError("rulesets lookup", rulesRaw, rulesRes);
       if (rulesRes.status === 200 && Array.isArray(rulesRes.body)) {
         for (const rule of rulesRes.body) {
           if (typeof rule !== "object" || rule === null || Array.isArray(rule)) continue;
@@ -1124,15 +1098,6 @@ export class GhPrClient implements PrClient {
         diagnostics.push(
           `rulesets status=${rulesRes.status ?? "unknown"} (${(rulesRaw.stderr || rulesRes.bodyText).slice(0, 120)})`,
         );
-        if (rulesRes.retryAfterMs !== undefined) {
-          return {
-            requiredChecks: mergeRequiredChecks(required),
-            requiredPolicyResolved: false,
-            ...(requiredWorkflowCount > 0 ? { requiredWorkflowCount } : {}),
-            retryAfterMs: maxRetryAfterMs,
-            diagnostic: diagnostics.join("; "),
-          };
-        }
         break;
       }
     }
@@ -1145,7 +1110,7 @@ export class GhPrClient implements PrClient {
       `repos/${query.repo}/branches/${encodedBase}/protection/required_status_checks`,
     ]);
     const protRes = parseGhApiResponse(protRaw);
-    recordRetry(protRes.retryAfterMs);
+    throwIfTransientGitHubError("branch protection lookup", protRaw, protRes);
     if (protRes.status === 200 && typeof protRes.body === "object" && protRes.body !== null && !Array.isArray(protRes.body)) {
       protectionResolved = true;
       const protObj = protRes.body as Record<string, unknown>;
@@ -1167,17 +1132,6 @@ export class GhPrClient implements PrClient {
           required.push({ context: ctx.trim(), integrationId: null });
         }
       }
-    } else if (protRes.retryAfterMs !== undefined) {
-      diagnostics.push(
-        `branch protection status=${protRes.status ?? "unknown"} (${(protRaw.stderr || protRes.bodyText).slice(0, 120)})`,
-      );
-      return {
-        requiredChecks: mergeRequiredChecks(required),
-        requiredPolicyResolved: false,
-        ...(requiredWorkflowCount > 0 ? { requiredWorkflowCount } : {}),
-        retryAfterMs: maxRetryAfterMs,
-        diagnostic: diagnostics.join("; "),
-      };
     } else if (protRes.status === 404) {
       const msg =
         typeof protRes.body === "object" &&
@@ -1202,16 +1156,7 @@ export class GhPrClient implements PrClient {
     if (!protectionResolved && (protRes.status === 403 || protRes.status === 404)) {
       const branchRaw = this.runGh(["api", "-i", `repos/${query.repo}/branches/${encodedBase}`]);
       const branchRes = parseGhApiResponse(branchRaw);
-      recordRetry(branchRes.retryAfterMs);
-      if (branchRes.retryAfterMs !== undefined) {
-        return {
-          requiredChecks: mergeRequiredChecks(required),
-          requiredPolicyResolved: false,
-          ...(requiredWorkflowCount > 0 ? { requiredWorkflowCount } : {}),
-          retryAfterMs: maxRetryAfterMs,
-          diagnostic: diagnostics.join("; "),
-        };
-      }
+      throwIfTransientGitHubError("branch metadata lookup", branchRaw, branchRes);
       if (
         branchRes.status === 200 &&
         typeof branchRes.body === "object" &&
@@ -1230,27 +1175,15 @@ export class GhPrClient implements PrClient {
         ) {
           protectionResolved = true;
         }
-        // When `protected === true` and protection is enabled, /branches/{base} omits app/source
-        // bindings for required status checks — keep `protectionResolved = false` so app bindings
-        // are never downgraded to unpinned contexts.
       }
     }
 
-    // 3. GitHub Actions permissions & active workflows (advisory only; stop immediately on rate limit)
+    // 3. GitHub Actions permissions & active workflows (advisory only)
     let actionsEnabled: boolean | undefined;
     let activeWorkflowCount: number | undefined;
     const permRaw = this.runGh(["api", "-i", `repos/${query.repo}/actions/permissions`]);
     const permRes = parseGhApiResponse(permRaw);
-    recordRetry(permRes.retryAfterMs);
-    if (permRes.retryAfterMs !== undefined) {
-      return {
-        requiredChecks: mergeRequiredChecks(required),
-        requiredPolicyResolved: rulesResolved && protectionResolved,
-        ...(requiredWorkflowCount > 0 ? { requiredWorkflowCount } : {}),
-        retryAfterMs: maxRetryAfterMs,
-        ...(diagnostics.length > 0 ? { diagnostic: diagnostics.join("; ") } : {}),
-      };
-    }
+    throwIfTransientGitHubError("actions permissions lookup", permRaw, permRes);
     if (permRes.status === 200 && typeof permRes.body === "object" && permRes.body !== null && !Array.isArray(permRes.body)) {
       const enabled = (permRes.body as Record<string, unknown>).enabled;
       if (typeof enabled === "boolean") actionsEnabled = enabled;
@@ -1259,7 +1192,7 @@ export class GhPrClient implements PrClient {
     if (actionsEnabled !== false) {
       const wfRaw = this.runGh(["api", "-i", `repos/${query.repo}/actions/workflows`]);
       const wfRes = parseGhApiResponse(wfRaw);
-      recordRetry(wfRes.retryAfterMs);
+      throwIfTransientGitHubError("actions workflows lookup", wfRaw, wfRes);
       if (wfRes.status === 200 && typeof wfRes.body === "object" && wfRes.body !== null && !Array.isArray(wfRes.body)) {
         const wfs = (wfRes.body as Record<string, unknown>).workflows;
         if (Array.isArray(wfs)) {
@@ -1278,7 +1211,6 @@ export class GhPrClient implements PrClient {
       ...(requiredWorkflowCount > 0 ? { requiredWorkflowCount } : {}),
       ...(actionsEnabled !== undefined ? { actionsEnabled } : {}),
       ...(activeWorkflowCount !== undefined ? { activeWorkflowCount } : {}),
-      ...(maxRetryAfterMs !== undefined ? { retryAfterMs: maxRetryAfterMs } : {}),
       ...(diagnostics.length > 0 ? { diagnostic: diagnostics.join("; ") } : {}),
     };
   }
@@ -1299,18 +1231,9 @@ export class GhPrClient implements PrClient {
       "headRefOid,mergeStateStatus,statusCheckRollup",
     ]);
     if (res.exitCode !== 0) {
-      const errDetail = (res.stderr || res.stdout).trim();
-      if (/\b(?:rate limit|secondary rate limit|abuse detection)\b/iu.test(errDetail)) {
-        return {
-          headSha: query.headSha,
-          state: "pending",
-          checks: [],
-          failingChecks: [],
-          retryAfterMs: DEFAULT_SECONDARY_RATE_LIMIT_MS,
-          summary: `gh pr view #${query.number} checks rate-limited; honoring cooldown.`,
-        };
-      }
-      throw new Error(`gh pr view #${query.number} checks failed (exit ${res.exitCode}): ${errDetail}`);
+      throw new GitHubApiError(
+        `gh pr view #${query.number} checks failed (exit ${res.exitCode}): ${(res.stderr || res.stdout).trim()}`,
+      );
     }
     const parsed = JSON.parse(res.stdout) as {
       headRefOid?: unknown;
@@ -1321,7 +1244,6 @@ export class GhPrClient implements PrClient {
     const mergeStateStatus = typeof parsed.mergeStateStatus === "string" ? parsed.mergeStateStatus : undefined;
 
     let checkRunsWithApp: EvaluatedCheckRunWithApp[] | undefined;
-    let retryAfterMs: number | undefined;
     const requiredWithApp = (query.requiredChecks ?? []).filter(
       (r) => typeof r.integrationId === "number" && Number.isInteger(r.integrationId),
     );
@@ -1335,10 +1257,7 @@ export class GhPrClient implements PrClient {
         seenPages.add(nextPath);
         const crRaw = this.runGh(["api", "-i", nextPath]);
         const crRes = parseGhApiResponse(crRaw);
-        if (crRes.retryAfterMs !== undefined) {
-          retryAfterMs = crRes.retryAfterMs;
-          break;
-        }
+        throwIfTransientGitHubError("check-runs lookup", crRaw, crRes);
         if (crRes.status === 200 && typeof crRes.body === "object" && crRes.body !== null && !Array.isArray(crRes.body)) {
           const runs = (crRes.body as Record<string, unknown>).check_runs;
           if (Array.isArray(runs)) {
@@ -1362,11 +1281,11 @@ export class GhPrClient implements PrClient {
       }
 
       // If any app-bound required check was not satisfied by check-runs (e.g. a commit status context),
-      // query GraphQL StatusContext/CheckRun with isRequired(pullRequestNumber) unless already rate-limited.
+      // query GraphQL StatusContext/CheckRun with isRequired(pullRequestNumber).
       const hasUnmatchedAppCheck = requiredWithApp.some(
         (req) => !collected.some((c) => c.name === req.context.trim() && c.appId === req.integrationId),
       );
-      if (retryAfterMs === undefined && hasUnmatchedAppCheck) {
+      if (hasUnmatchedAppCheck) {
         const { owner, name } = splitRepoSlug(query.repo);
         let cursor: string | null = null;
         const seenCursors = new Set<string>();
@@ -1387,10 +1306,7 @@ export class GhPrClient implements PrClient {
           if (cursor) gqlArgs.push("-f", `cursor=${cursor}`);
           const gqlRaw = this.runGh(gqlArgs);
           const gqlRes = parseGhApiResponse(gqlRaw);
-          if (gqlRes.retryAfterMs !== undefined) {
-            retryAfterMs = gqlRes.retryAfterMs;
-            break;
-          }
+          throwIfTransientGitHubError("GraphQL statusCheckRollup lookup", gqlRaw, gqlRes);
           if (gqlRes.status !== 200 || typeof gqlRes.body !== "object" || gqlRes.body === null) {
             break;
           }
@@ -1442,21 +1358,12 @@ export class GhPrClient implements PrClient {
       }
     }
 
-    const snap = evaluateStatusCheckRollup(parsed.statusCheckRollup, query.headSha, observedHead, {
+    return evaluateStatusCheckRollup(parsed.statusCheckRollup, query.headSha, observedHead, {
       allowEmptyChecks: this.allowEmptyChecks,
       ...(query.requiredChecks ? { requiredChecks: query.requiredChecks } : {}),
       ...(checkRunsWithApp ? { checkRunsWithApp } : {}),
       ...(mergeStateStatus ? { mergeStateStatus } : {}),
     });
-    if (retryAfterMs !== undefined) {
-      return {
-        ...snap,
-        state: "pending",
-        retryAfterMs,
-        summary: `${snap.summary} (rate-limited; honoring Retry-After)`,
-      };
-    }
-    return snap;
   }
 }
 

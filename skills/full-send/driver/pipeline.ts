@@ -49,6 +49,7 @@ import {
   formatPullRequestTitle,
   GateMergeRunner,
   GhPrClient,
+  GitHubApiError,
   MergeChecksNotReadyError,
   type MergeMethod,
   MergeOwnerActionError,
@@ -2382,6 +2383,50 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       }
 
       // === Stages 12-13: ci_wait & merge (revalidates before merge; pending revalidation returns to bounded CI wait) ===
+      // General rule for any GitHub API error or rate limit: bounded retry (5 tries) with exponential backoff
+      // capped at 2 minutes, then stop the run cleanly with a clear diagnostic reason.
+      const GITHUB_API_MAX_RETRIES = 5;
+      const GITHUB_API_BACKOFF_BASE_MS = 2_000;
+      const GITHUB_API_BACKOFF_CAP_MS = 120_000;
+      const callGitHubWithRetry = async <T>(
+        label: string,
+        fn: () => Promise<T>,
+        meta: { readonly prNumber: number; readonly prUrl: string; readonly headSha: string },
+        deadlineMs?: number,
+      ): Promise<
+        | { readonly ok: true; readonly value: T }
+        | { readonly ok: false; readonly stoppedState: ReplayedRunState }
+      > => {
+        let lastMessage = "unknown GitHub API error";
+        for (let attempt = 1; attempt <= GITHUB_API_MAX_RETRIES; attempt += 1) {
+          try {
+            return { ok: true, value: await fn() };
+          } catch (err) {
+            if (!(err instanceof GitHubApiError)) throw err;
+            lastMessage = err.message;
+            if (attempt >= GITHUB_API_MAX_RETRIES) break;
+            if (deadlineMs !== undefined && clockNow() >= deadlineMs) break;
+            const expBackoffMs = Math.min(
+              GITHUB_API_BACKOFF_CAP_MS,
+              GITHUB_API_BACKOFF_BASE_MS * (2 ** (attempt - 1)),
+            );
+            const sleepForMs =
+              deadlineMs !== undefined ? Math.min(expBackoffMs, Math.max(0, deadlineMs - clockNow())) : expBackoffMs;
+            if (sleepForMs > 0) await sleepMs(sleepForMs);
+            if (deadlineMs !== undefined && clockNow() >= deadlineMs) break;
+          }
+        }
+        return {
+          ok: false,
+          stoppedState: stopRun(
+            "ci_wait",
+            "github_api_error",
+            `GitHub API error during ${label} on PR #${meta.prNumber} (${meta.prUrl}) after ${GITHUB_API_MAX_RETRIES} attempts: ${lastMessage}`,
+            { prNumber: meta.prNumber, prUrl: meta.prUrl, headSha: meta.headSha },
+          ),
+        };
+      };
+
       const waitForCiReady = async (
         forceRecheck: boolean,
         sharedDeadlineMs?: number,
@@ -2433,7 +2478,14 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           }
           // If the PR was already merged on GitHub for this head (e.g. externally after a gate refusal),
           // skip polling/retrying CI so `merge` can adopt and report the external merge accurately.
-          const prBeforeCi = await prClient.getPr({ repo, number: prInfo.number });
+          const prBeforeCiRes = await callGitHubWithRetry(
+            "PR state lookup",
+            () => prClient.getPr({ repo, number: prInfo.number }),
+            { prNumber: prInfo.number, prUrl: prInfo.url, headSha },
+            sharedDeadlineMs,
+          );
+          if (!prBeforeCiRes.ok) return { ok: false, stoppedState: prBeforeCiRes.stoppedState };
+          const prBeforeCi = prBeforeCiRes.value;
           if (prBeforeCi.state === "MERGED") {
             if (prBeforeCi.headSha !== headSha) {
               throw new Error(
@@ -2496,20 +2548,14 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
               }
               polledOnce = true;
               if (prClient.getChecksPolicy && (!checksPolicy || !checksPolicy.requiredPolicyResolved)) {
-                checksPolicy = await prClient.getChecksPolicy({ repo, baseBranch, headSha });
-                if (checksPolicy.retryAfterMs !== undefined) {
-                  lastSnapSummary = `Rate-limited resolving required-check policy (${checksPolicy.diagnostic ?? "Retry-After"}).`;
-                  lastPolicyNote = ` (${lastSnapSummary})`;
-                  if (clockNow() >= deadline) {
-                    return stopCiTimeout(lastSnapSummary, lastPolicyNote, lastSnapChecks, lastSnapFailing);
-                  }
-                  const cooldownMs = Math.min(
-                    Math.max(ciPollIntervalMs, checksPolicy.retryAfterMs),
-                    Math.max(0, deadline - clockNow()),
-                  );
-                  if (cooldownMs > 0) await sleepMs(cooldownMs);
-                  continue;
-                }
+                const policyRes = await callGitHubWithRetry(
+                  "required-check policy lookup",
+                  () => prClient.getChecksPolicy!({ repo, baseBranch, headSha }),
+                  { prNumber: prInfo.number, prUrl: prInfo.url, headSha },
+                  deadline,
+                );
+                if (!policyRes.ok) return { ok: false, stoppedState: policyRes.stoppedState };
+                checksPolicy = policyRes.value;
                 const policyReqWorkflows = checksPolicy.requiredWorkflowCount ?? 0;
                 lastPolicyNote =
                   policyReqWorkflows > 0
@@ -2521,12 +2567,20 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                   return stopCiTimeout(lastSnapSummary, lastPolicyNote, lastSnapChecks, lastSnapFailing);
                 }
               }
-              const snap = await prClient.getCheckRuns({
-                repo,
-                number: prInfo.number,
-                headSha,
-                ...(checksPolicy ? { requiredChecks: checksPolicy.requiredChecks } : {}),
-              });
+              const snapRes = await callGitHubWithRetry(
+                "status checks lookup",
+                () =>
+                  prClient.getCheckRuns({
+                    repo,
+                    number: prInfo.number,
+                    headSha,
+                    ...(checksPolicy ? { requiredChecks: checksPolicy.requiredChecks } : {}),
+                  }),
+                { prNumber: prInfo.number, prUrl: prInfo.url, headSha },
+                deadline,
+              );
+              if (!snapRes.ok) return { ok: false, stoppedState: snapRes.stoppedState };
+              const snap = snapRes.value;
               lastSnapSummary = snap.summary;
               lastSnapChecks = snap.checks;
               lastSnapFailing = snap.failingChecks;
@@ -2535,17 +2589,6 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
               }
               if (sharedDeadlineMs !== undefined && clockNow() >= deadline) {
                 return stopCiTimeout(snap.summary, lastPolicyNote, snap.checks, snap.failingChecks);
-              }
-              if (snap.retryAfterMs !== undefined) {
-                if (clockNow() >= deadline) {
-                  return stopCiTimeout(snap.summary, lastPolicyNote, snap.checks, snap.failingChecks);
-                }
-                const cooldownMs = Math.min(
-                  Math.max(ciPollIntervalMs, snap.retryAfterMs),
-                  Math.max(0, deadline - clockNow()),
-                );
-                if (cooldownMs > 0) await sleepMs(cooldownMs);
-                continue;
               }
               const requiredWorkflowCount = checksPolicy?.requiredWorkflowCount ?? 0;
               const prReadinessConfirmed =
@@ -2729,7 +2772,14 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
             if (revalidationDeadlineMs !== undefined && clockNow() >= revalidationDeadlineMs) {
               return stopRevalidationTimeout("revalidation budget exhausted before recheck");
             }
-            const livePr = await prClient.getPr({ repo, number: prRec.number });
+            const livePrRes = await callGitHubWithRetry(
+              "pre-merge PR lookup",
+              () => prClient.getPr({ repo, number: prRec.number }),
+              { prNumber: prRec.number, prUrl: prRec.url, headSha: currentHeadSha },
+              revalidationDeadlineMs,
+            );
+            if (!livePrRes.ok) return livePrRes.stoppedState;
+            const livePr = livePrRes.value;
             verifyPrIdentityIfMetadataPresent(livePr, { repo, branch, baseBranch }, "PR merge");
             const priorMergeDispatched =
               replay.state.mergeProgress?.phase === "merge_dispatched" &&
@@ -2763,66 +2813,42 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                 if (revalidationDeadlineMs !== undefined && clockNow() >= revalidationDeadlineMs) {
                   return stopRevalidationTimeout("revalidation budget exhausted before recheck");
                 }
-                const preMergePolicy = await prClient.getChecksPolicy({
-                  repo,
-                  baseBranch,
-                  headSha: currentHeadSha,
-                });
+                const preMergePolicyRes = await callGitHubWithRetry(
+                  "pre-merge required-check policy lookup",
+                  () =>
+                    prClient.getChecksPolicy!({
+                      repo,
+                      baseBranch,
+                      headSha: currentHeadSha,
+                    }),
+                  { prNumber: prRec.number, prUrl: prRec.url, headSha: currentHeadSha },
+                  revalidationDeadlineMs,
+                );
+                if (!preMergePolicyRes.ok) return preMergePolicyRes.stoppedState;
+                const preMergePolicy = preMergePolicyRes.value;
                 if (revalidationDeadlineMs !== undefined && clockNow() >= revalidationDeadlineMs) {
                   return stopRevalidationTimeout(
                     `revalidation deadline elapsed during pre-merge policy lookup (${preMergePolicy.diagnostic ?? "policy"})`,
                   );
                 }
-                if (preMergePolicy.retryAfterMs !== undefined) {
-                  revalidationDeadlineMs ??= clockNow() + ciTimeoutMs;
-                  if (clockNow() >= revalidationDeadlineMs) {
-                    return stopRevalidationTimeout(
-                      `rate-limited resolving policy (${preMergePolicy.diagnostic ?? "Retry-After"})`,
-                    );
-                  }
-                  const cooldownMs = Math.min(
-                    Math.max(ciPollIntervalMs, preMergePolicy.retryAfterMs),
-                    Math.max(0, revalidationDeadlineMs - clockNow()),
-                  );
-                  if (cooldownMs > 0) await sleepMs(cooldownMs);
-                  if (clockNow() >= revalidationDeadlineMs) {
-                    return stopRevalidationTimeout(
-                      `rate-limited resolving policy (${preMergePolicy.diagnostic ?? "Retry-After"})`,
-                    );
-                  }
-                  const rewaited = await waitForCiReady(true, revalidationDeadlineMs);
-                  if (!rewaited.ok) return rewaited.stoppedState;
-                  currentStage = "merge";
-                  continue;
-                }
-                const preMergeSnap = await prClient.getCheckRuns({
-                  repo,
-                  number: prRec.number,
-                  headSha: currentHeadSha,
-                  requiredChecks: preMergePolicy.requiredChecks,
-                });
+                const preMergeSnapRes = await callGitHubWithRetry(
+                  "pre-merge status checks lookup",
+                  () =>
+                    prClient.getCheckRuns({
+                      repo,
+                      number: prRec.number,
+                      headSha: currentHeadSha,
+                      requiredChecks: preMergePolicy.requiredChecks,
+                    }),
+                  { prNumber: prRec.number, prUrl: prRec.url, headSha: currentHeadSha },
+                  revalidationDeadlineMs,
+                );
+                if (!preMergeSnapRes.ok) return preMergeSnapRes.stoppedState;
+                const preMergeSnap = preMergeSnapRes.value;
                 if (revalidationDeadlineMs !== undefined && clockNow() >= revalidationDeadlineMs) {
                   return stopRevalidationTimeout(
                     `revalidation deadline elapsed during pre-merge check (${preMergeSnap.summary})`,
                   );
-                }
-                if (preMergeSnap.retryAfterMs !== undefined) {
-                  revalidationDeadlineMs ??= clockNow() + ciTimeoutMs;
-                  if (clockNow() >= revalidationDeadlineMs) {
-                    return stopRevalidationTimeout(preMergeSnap.summary);
-                  }
-                  const cooldownMs = Math.min(
-                    Math.max(ciPollIntervalMs, preMergeSnap.retryAfterMs),
-                    Math.max(0, revalidationDeadlineMs - clockNow()),
-                  );
-                  if (cooldownMs > 0) await sleepMs(cooldownMs);
-                  if (clockNow() >= revalidationDeadlineMs) {
-                    return stopRevalidationTimeout(preMergeSnap.summary);
-                  }
-                  const rewaited = await waitForCiReady(true, revalidationDeadlineMs);
-                  if (!rewaited.ok) return rewaited.stoppedState;
-                  currentStage = "merge";
-                  continue;
                 }
                 const preMergeRequiredWorkflows = preMergePolicy.requiredWorkflowCount ?? 0;
                 const preMergePrReady =
