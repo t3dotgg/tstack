@@ -2200,8 +2200,16 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
               }
               const files = reqOpts?.oracleFiles ?? effectiveOracleFiles;
               const resPath = reqOpts?.resolutionsPath ?? existingResolutionsPath;
+              const existingSharedBrief = join(runPaths.runDir, "shared-brief.md");
               const sharedFiles = keyStage.lockedSpec
-                ? [writeSharedContractBrief(runPaths.runDir, keyStage.lockedSpec)]
+                ? [
+                    existsSync(existingSharedBrief)
+                      ? existingSharedBrief
+                      : writeSharedContractBrief(runPaths.runDir, {
+                          ...keyStage.lockedSpec,
+                          includeProtocolSnippet: false,
+                        }),
+                  ]
                 : undefined;
               return {
                 runId,
@@ -3582,6 +3590,18 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         const buildOwnerClarifications = replay.state.stopResumptions
           .map((r) => r.answer)
           .filter((a): a is string => typeof a === "string" && a.trim().length > 0);
+        // Persist the shared contract & runner-protocol brief at build dispatch for new runs so grading
+        // masks strictly what both builder and oracle authors were handed (while legacy resumed runs
+        // without a persisted file omit the newer reference snippet).
+        if (replay.state.keyStage?.lockedSpec && !existingThreadId) {
+          const sharedBriefPath = join(runPaths.runDir, "shared-brief.md");
+          if (!existsSync(sharedBriefPath)) {
+            writeSharedContractBrief(runPaths.runDir, {
+              ...replay.state.keyStage.lockedSpec,
+              includeProtocolSnippet: true,
+            });
+          }
+        }
         const built = await buildRunner({
           runId,
           runDir: runPaths.runDir,
@@ -4276,8 +4296,16 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
               if (effectiveGateRecorder && replay.state.gateReceipts?.headSha !== currentHeadSha) {
                 const { preflight } = await ensureMcp("merge");
                 const latestState = replayJournal(runPaths.journalPath).state;
+                const existingSharedBrief = join(runPaths.runDir, "shared-brief.md");
                 const sharedFiles = latestState.keyStage?.lockedSpec
-                  ? [writeSharedContractBrief(runPaths.runDir, latestState.keyStage.lockedSpec)]
+                  ? [
+                      existsSync(existingSharedBrief)
+                        ? existingSharedBrief
+                        : writeSharedContractBrief(runPaths.runDir, {
+                            ...latestState.keyStage.lockedSpec,
+                            includeProtocolSnippet: false,
+                          }),
+                    ]
                   : undefined;
                 const receipts = await effectiveGateRecorder.recordAll({
                   runId,

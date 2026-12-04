@@ -830,6 +830,70 @@ function summarizePendingRequestDetails(details: ReadonlyArray<PendingRequestDet
   return ` Pending details: ${parts.join("; ")}.`;
 }
 
+const TERMINAL_PENDING_ITEM_STATUSES = new Set([
+  "completed",
+  "complete",
+  "done",
+  "approved",
+  "accepted",
+  "denied",
+  "rejected",
+  "cancelled",
+  "canceled",
+  "resolved",
+  "answered",
+  "dismissed",
+  "failed",
+  "error",
+  "expired",
+]);
+
+function extractPendingQuestionDetail(
+  rec: Record<string, unknown>,
+  fallbackId?: string,
+): PendingRequestDetail | undefined {
+  const id =
+    readOptionalTrimmedString(rec.requestId) ??
+    readOptionalTrimmedString(rec.id) ??
+    fallbackId;
+  let title =
+    readOptionalTrimmedString(rec.title) ??
+    readOptionalTrimmedString(rec.summary) ??
+    readOptionalTrimmedString(rec.question);
+  let detail =
+    readOptionalTrimmedString(rec.prompt) ??
+    readOptionalTrimmedString(rec.text) ??
+    readOptionalTrimmedString(rec.command);
+  if (!title && Array.isArray(rec.questions)) {
+    const firstQ = rec.questions.find(
+      (q): q is Record<string, unknown> => typeof q === "object" && q !== null && !Array.isArray(q),
+    );
+    if (firstQ) {
+      title =
+        readOptionalTrimmedString(firstQ.header) ??
+        readOptionalTrimmedString(firstQ.title) ??
+        readOptionalTrimmedString(firstQ.question);
+      if (!detail) {
+        detail = readOptionalTrimmedString(firstQ.question) ?? readOptionalTrimmedString(firstQ.prompt);
+      }
+    }
+  }
+  const rawKind = (readOptionalTrimmedString(rec.kind) ?? readOptionalTrimmedString(rec.type) ?? "").toLowerCase();
+  const kind: PendingRequestDetail["kind"] =
+    rawKind.includes("approval") || rawKind.includes("permission")
+      ? "approval"
+      : rawKind.includes("question") || rawKind === ""
+        ? "question"
+        : "unknown";
+  if (!id && !title && !detail) return undefined;
+  return {
+    ...(id ? { id } : {}),
+    kind,
+    ...(title ? { title: title.slice(0, 200) } : {}),
+    ...(detail && detail !== title ? { detail: detail.slice(0, 300) } : {}),
+  };
+}
+
 /**
  * Best-effort inspection of pending approvals / questions on a stalled thread so `run_stopped`
  * journals actionable request details without ever blocking or masking `stalled_on_approval`.
@@ -837,6 +901,7 @@ function summarizePendingRequestDetails(details: ReadonlyArray<PendingRequestDet
 export async function inspectPendingRequestDetails(
   client: McpToolCaller,
   threadId: string,
+  runId?: string,
 ): Promise<ReadonlyArray<PendingRequestDetail>> {
   const details: PendingRequestDetail[] = [];
   const seenIds = new Set<string>();
@@ -849,44 +914,42 @@ export async function inspectPendingRequestDetails(
 
   try {
     const listed = await client.callTool("t3_pending_request", { action: "list", threadId });
-    const rawList = Array.isArray(listed.requests)
-      ? listed.requests
-      : Array.isArray(listed.pendingRequests)
-        ? listed.pendingRequests
-        : Array.isArray(listed.items)
-          ? listed.items
-          : [];
+    const rawList: unknown[] = [];
+    if (Array.isArray(listed.requestIds)) rawList.push(...listed.requestIds);
+    if (Array.isArray(listed.requests)) rawList.push(...listed.requests);
+    if (Array.isArray(listed.pendingRequests)) rawList.push(...listed.pendingRequests);
+    if (Array.isArray(listed.items)) rawList.push(...listed.items);
+
     for (const entry of rawList) {
+      if (details.length >= 5) break;
       if (typeof entry === "string" && entry.trim()) {
-        pushUnique({ id: entry.trim(), kind: "question" });
-      } else if (typeof entry === "object" && entry !== null && !Array.isArray(entry)) {
-        const rec = entry as Record<string, unknown>;
-        const id =
-          readOptionalTrimmedString(rec.requestId) ??
-          readOptionalTrimmedString(rec.id);
-        const title =
-          readOptionalTrimmedString(rec.title) ??
-          readOptionalTrimmedString(rec.summary) ??
-          readOptionalTrimmedString(rec.question);
-        const detail =
-          readOptionalTrimmedString(rec.prompt) ??
-          readOptionalTrimmedString(rec.text) ??
-          readOptionalTrimmedString(rec.command);
-        const rawKind = (readOptionalTrimmedString(rec.kind) ?? readOptionalTrimmedString(rec.type) ?? "").toLowerCase();
-        const kind: PendingRequestDetail["kind"] =
-          rawKind.includes("approval") || rawKind.includes("permission")
-            ? "approval"
-            : rawKind.includes("question") || rawKind === ""
-              ? "question"
-              : "unknown";
-        if (id || title || detail) {
-          pushUnique({
-            ...(id ? { id } : {}),
-            kind,
-            ...(title ? { title: title.slice(0, 200) } : {}),
-            ...(detail && detail !== title ? { detail: detail.slice(0, 300) } : {}),
+        const reqId = entry.trim();
+        if (seenIds.has(reqId)) continue;
+        let readItem: PendingRequestDetail | undefined;
+        try {
+          const readRes = await client.callTool("t3_pending_request", {
+            action: "read",
+            threadId,
+            requestId: reqId,
           });
+          const nested =
+            typeof readRes.request === "object" && readRes.request !== null && !Array.isArray(readRes.request)
+              ? (readRes.request as Record<string, unknown>)
+              : readRes;
+          readItem = extractPendingQuestionDetail(nested, reqId);
+        } catch (readErr) {
+          if (
+            readErr instanceof TokenExpiredError ||
+            readErr instanceof WaitAbortedError ||
+            readErr instanceof CheckerCapExceededError
+          ) {
+            throw readErr;
+          }
         }
+        pushUnique(readItem ?? { id: reqId, kind: "question" });
+      } else if (typeof entry === "object" && entry !== null && !Array.isArray(entry)) {
+        const extracted = extractPendingQuestionDetail(entry as Record<string, unknown>);
+        if (extracted) pushUnique(extracted);
       }
     }
   } catch (err) {
@@ -903,26 +966,30 @@ export async function inspectPendingRequestDetails(
     const activity = await client.callTool("t3_thread_read", {
       threadId,
       view: "activity",
-      limit: 10,
+      limit: 25,
     });
     const items = Array.isArray(activity.items) ? activity.items : [];
     for (const entry of items) {
+      if (details.length >= 5) break;
       if (typeof entry !== "object" || entry === null || Array.isArray(entry)) continue;
       const rec = entry as Record<string, unknown>;
+      const itemRunId = readOptionalTrimmedString(rec.runId);
+      if (runId && itemRunId && itemRunId !== runId) continue;
+      const rawStatus = (readOptionalTrimmedString(rec.status) ?? "").toLowerCase();
+      if (rawStatus && TERMINAL_PENDING_ITEM_STATUSES.has(rawStatus)) continue;
       const rawType = (
         readOptionalTrimmedString(rec.kind) ??
         readOptionalTrimmedString(rec.type) ??
         readOptionalTrimmedString(rec.itemType) ??
         ""
       ).toLowerCase();
-      const rawStatus = (readOptionalTrimmedString(rec.status) ?? "").toLowerCase();
-      const isApproval =
+      const isRequestType =
         rawType.includes("approval") ||
         rawType.includes("permission") ||
         rawType.includes("request") ||
-        rawStatus === "pending" ||
-        rawStatus === "waiting";
-      if (!isApproval) continue;
+        rawType.includes("question");
+      const isWaitingStatus = rawStatus === "pending" || rawStatus === "waiting" || rawStatus === "open";
+      if (!isRequestType && !isWaitingStatus) continue;
       const id =
         readOptionalTrimmedString(rec.requestId) ??
         readOptionalTrimmedString(rec.itemId) ??
@@ -1373,7 +1440,7 @@ export async function waitWithStallDetection(
     });
   };
 
-  const raceInspectWithBudget = (promise: Promise<ThreadReadInspection>): Promise<ThreadReadInspection> => {
+  const raceInspectWithBudget = <T>(promise: Promise<T>): Promise<T> => {
     if (wallDeadline !== undefined) {
       return raceWithWallCap(promise);
     }
@@ -1381,7 +1448,7 @@ export async function waitWithStallDetection(
     if (!useLocalTimers || noProgressTimeoutMs === undefined) return guarded;
     // Fallback bound when noProgressTimeoutMs is set without wallTimeoutMs.
     const fallbackMs = Math.max(1, Math.min(pollCapMs, noProgressTimeoutMs));
-    return new Promise<ThreadReadInspection>((resolve, reject) => {
+    return new Promise<T>((resolve, reject) => {
       let settled = false;
       const cancel = scheduleFn(() => {
         if (settled) return;
@@ -1414,8 +1481,44 @@ export async function waitWithStallDetection(
     threadStatus: string | undefined,
   ): Promise<never> => {
     let pendingRequests: ReadonlyArray<PendingRequestDetail> = [];
+    // Bound best-effort detail enrichment with a short deadline so an unresolved detail RPC
+    // never hangs a confirmed `stalled_on_approval` stop.
+    const rawCap = Math.min(
+      2_000,
+      params.timeoutMs !== undefined ? Math.max(1, params.timeoutMs) : 2_000,
+      wallDeadline !== undefined ? Math.max(1, wallDeadline - now()) : 2_000,
+    );
+    const detailTimeoutMs = Math.max(1, rawCap);
     try {
-      pendingRequests = await raceInspectWithBudget(inspectPendingRequestDetails(client, params.threadId));
+      const lookupPromise = raceWithAbort(
+        inspectPendingRequestDetails(client, params.threadId, activeRunId),
+        params.signal,
+        params.threadId,
+        params.stage,
+      );
+      pendingRequests = await new Promise<ReadonlyArray<PendingRequestDetail>>((resolve, reject) => {
+        let settled = false;
+        const cancel = scheduleFn(() => {
+          if (settled) return;
+          settled = true;
+          lookupPromise.catch(() => {});
+          resolve([]);
+        }, detailTimeoutMs);
+        lookupPromise.then(
+          (value) => {
+            if (settled) return;
+            settled = true;
+            cancel();
+            resolve(value);
+          },
+          (err) => {
+            if (settled) return;
+            settled = true;
+            cancel();
+            reject(err);
+          },
+        );
+      });
     } catch (inspectErr) {
       if (
         inspectErr instanceof TokenExpiredError ||
@@ -1425,7 +1528,9 @@ export async function waitWithStallDetection(
         throw inspectErr;
       }
     }
-    checkWallCap();
+    if (wallDeadline !== undefined) {
+      checkWallCap();
+    }
     const stageLabel = params.stage ? ` in stage '${params.stage}'` : "";
     const countText =
       pendingRequestCount > 0
@@ -1549,20 +1654,20 @@ export async function waitWithStallDetection(
     );
     // S1: Never accept an output or issue a follow-up inspection at or after the wall deadline.
     checkWallCap();
+    const waitPendingCount =
+      typeof waited.pendingRequestCount === "number" &&
+      Number.isInteger(waited.pendingRequestCount) &&
+      waited.pendingRequestCount > 0
+        ? waited.pendingRequestCount
+        : 0;
     if (waited.timedOut !== true) {
       const immediateStatus = readOptionalTrimmedString(waited.status);
-      const immediatePending =
-        typeof waited.pendingRequestCount === "number" &&
-        Number.isInteger(waited.pendingRequestCount) &&
-        waited.pendingRequestCount > 0
-          ? waited.pendingRequestCount
-          : 0;
-      if (immediatePending > 0 || immediateStatus === "waiting") {
+      if (waitPendingCount > 0 || immediateStatus === "waiting") {
         const immediateRunId = readOptionalTrimmedString(waited.runId);
         if (immediateRunId) {
           activeRunId = immediateRunId;
         }
-        await throwStalledOnApproval(immediatePending, immediateStatus);
+        await throwStalledOnApproval(waitPendingCount, immediateStatus);
       }
       return waited;
     }
@@ -1610,8 +1715,9 @@ export async function waitWithStallDetection(
         } else {
           postStatus = fetchedWaitStatus;
         }
-        if (postInspect.pendingRequestCount > 0 || postStatus === "waiting") {
-          await throwStalledOnApproval(postInspect.pendingRequestCount, postStatus);
+        const effectivePostPending = Math.max(postInspect.pendingRequestCount, waitPendingCount);
+        if (effectivePostPending > 0 || postStatus === "waiting") {
+          await throwStalledOnApproval(effectivePostPending, postStatus);
         }
         if (
           postInspect.inspected &&
@@ -1688,8 +1794,9 @@ export async function waitWithStallDetection(
       effectiveStatus = waitStatus;
     }
 
-    if (inspection.pendingRequestCount > 0 || effectiveStatus === "waiting") {
-      await throwStalledOnApproval(inspection.pendingRequestCount, effectiveStatus);
+    const effectivePendingCount = Math.max(inspection.pendingRequestCount, waitPendingCount);
+    if (effectivePendingCount > 0 || effectiveStatus === "waiting") {
+      await throwStalledOnApproval(effectivePendingCount, effectiveStatus);
     }
 
     if (inspection.itemCount !== undefined) {

@@ -92,7 +92,6 @@ export const SHARED_RUNNER_PROTOCOL_SNIPPET = [
   '    out_results.append({"ok": True, "value": value})',
   'json.dump({"status": "ok", "results": out_results}, sys.stdout)',
   'sys.stdout.write("\\n")',
-  'print(json.dumps({"status": "ok", "results": out_results}))',
   "```",
   "```ts",
   'const payload = JSON.parse(readFileSync(0, "utf8"));',
@@ -391,6 +390,7 @@ export function buildSharedContractBriefText(params: {
   readonly entryPoint: EntryPointSpec;
   readonly rules: ReadonlyArray<string>;
   readonly publicFixtures: ReadonlyArray<PublicFixtureCase>;
+  readonly includeProtocolSnippet?: boolean;
 }): string {
   const lines = [
     "### Shared Locked Contract & Runner Protocol",
@@ -402,9 +402,10 @@ export function buildSharedContractBriefText(params: {
     `- Locked rules: ${params.rules.join(", ")}`,
     '- Runner protocol stdin: `{"cases": [{"layer": "...", "input": { ... }}]}`',
     '- Runner protocol stdout: `{"status": "ok", "results": [{"ok": true, "value": ...}]}`',
-    "",
-    SHARED_RUNNER_PROTOCOL_SNIPPET,
   ];
+  if (params.includeProtocolSnippet !== false) {
+    lines.push("", SHARED_RUNNER_PROTOCOL_SNIPPET);
+  }
   if (params.publicFixtures.length > 0) {
     lines.push(
       "- Shared public smoke fixtures:",
@@ -423,6 +424,7 @@ export function writeSharedContractBrief(
     readonly entryPoint: EntryPointSpec;
     readonly rules: ReadonlyArray<string>;
     readonly publicFixtures: ReadonlyArray<PublicFixtureCase>;
+    readonly includeProtocolSnippet?: boolean;
   },
 ): string {
   const sharedBriefPath = join(runDir, "shared-brief.md");
