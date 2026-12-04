@@ -2970,14 +2970,17 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
           nowMs += ms;
         },
       });
+      const { sha256Bytes } = await import("./journal.ts");
+      const idSlug = `B-S3-${sha256Bytes(Buffer.from("B-S3", "utf8")).slice(0, 8)}`;
+      const expectedRetryCid = `fullsend:${env.runPaths.runId}:arbiter:round-1:${idSlug}:${head1}:cap-retry-2`;
       expect(first.action).toBe("dismissed_all");
       expect(first.rulings).toHaveLength(1);
-      expect(first.rulings[0]!.clientRequestId).toMatch(/:cap-retry-2$/u);
+      expect(first.rulings[0]!.clientRequestId).toBe(expectedRetryCid);
 
-      // Verify the journal ALREADY persisted the ruling with the completed :cap-retry-2 ID BEFORE replay!
+      // Verify the journal ALREADY persisted the ruling with the exact completed :cap-retry-2 ID BEFORE replay!
       const persistedBeforeReplay = replayJournal(env.runPaths.journalPath).state.arbiterRulings;
       expect(persistedBeforeReplay).toHaveLength(1);
-      expect(persistedBeforeReplay[0]!.clientRequestId).toBe(first.rulings[0]!.clientRequestId);
+      expect(persistedBeforeReplay[0]!.clientRequestId).toBe(expectedRetryCid);
 
       // Replay MUST validate against the completed :cap-retry-2 checker record cleanly with ZERO new MCP calls!
       const callsBeforeReplay = fake.calls.length;
@@ -2995,7 +2998,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
         client: rawClient,
       });
       expect(replayed.action).toBe("dismissed_all");
-      expect(replayed.rulings[0]!.clientRequestId).toBe(first.rulings[0]!.clientRequestId);
+      expect(replayed.rulings[0]!.clientRequestId).toBe(expectedRetryCid);
       expect(fake.calls.length).toBe(callsBeforeReplay);
 
       // Settled dismissal verification MUST also recognize the :cap-retry-2 ruling!

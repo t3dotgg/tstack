@@ -52,6 +52,7 @@ export interface CheckerRunawayErrorInit {
   readonly baseClientRequestId?: string;
   readonly exhaustedCycle?: number;
   readonly cleanupPending?: boolean;
+  readonly bothInterrupted?: boolean;
   readonly question?: string;
 }
 
@@ -66,15 +67,19 @@ export class CheckerRunawayError extends Error {
   readonly baseClientRequestId?: string;
   readonly exhaustedCycle?: number;
   readonly cleanupPending: boolean;
+  readonly bothInterrupted: boolean;
   readonly question: string;
 
   constructor(init: CheckerRunawayErrorInit) {
     const label = init.capKind === "no_progress" ? "no-progress cap" : "wall-time cap";
     const firstLabel = init.firstCapKind === "no_progress" ? "no-progress cap" : "wall-time cap";
     const cleanupPending = init.cleanupPending === true;
+    const bothInterrupted = init.bothInterrupted ?? !cleanupPending;
     const cleanupSummary = cleanupPending
       ? `Cleanup for one or both capped attempts is still pending on T3 Code (resume will reconcile interruption/project deletion before launching a fresh pair of attempts). `
-      : `Both threads were interrupted by thread ID and cleaned up. `;
+      : bothInterrupted
+        ? `Both threads were interrupted by thread ID and cleaned up. `
+        : `Both temporary projects and checkouts were cleaned up (interrupt confirmation was unavailable for one or both threads before project deletion). `;
     const question =
       init.question ??
       `Checker '${init.role}' hit runaway cap twice (attempt 1: ${firstLabel} on thread '${init.firstThreadId}'; ` +
@@ -92,6 +97,7 @@ export class CheckerRunawayError extends Error {
     this.baseClientRequestId = init.baseClientRequestId;
     this.exhaustedCycle = init.exhaustedCycle;
     this.cleanupPending = cleanupPending;
+    this.bothInterrupted = bothInterrupted;
     this.question = question;
   }
 }
@@ -1325,8 +1331,9 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
         }
         projectId = resolvedProjectId;
 
-        // Persist project + checkout + attempt start BEFORE launch so lost launch replies preserve wall budget.
-        const preparedNowMs = (params.now ?? Date.now)();
+        // Persist project + checkout BEFORE launch without starting the wall clock yet (an abort
+        // before dispatch must not burn attempt 1's budget). Mark launchDispatched=false so we can
+        // distinguish an aborted-before-dispatch prepared record from a legacy pre-Fix-D record.
         appendNextCheckerJournal(journalPath, params.runId, "checker_prepared", clientRequestId, {
           role,
           briefId: brief.briefId,
@@ -1340,8 +1347,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
           modelSelection: pinnedModelSelection,
           provider: pinnedModelSelection.provider,
           model: pinnedModelSelection.model,
-          waitStartedAtMs: preparedNowMs,
-          lastProgressAtMs: preparedNowMs,
+          launchDispatched: false,
         });
         preparedJournaled = true;
         retainForResume = false;
@@ -1355,7 +1361,35 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
         // Preserve prepared project and checkout until launch supplies a valid threadId and checker_started is journaled.
         retainForResume = true;
         const preLaunchRec = lookupExistingChecker(journalPath, clientRequestId);
-        const dispatchStartMs = preLaunchRec?.waitStartedAtMs ?? (params.now ?? Date.now)();
+        let dispatchStartMs = preLaunchRec?.waitStartedAtMs;
+        let dispatchProgressMs = preLaunchRec?.lastProgressAtMs;
+        if (dispatchStartMs === undefined) {
+          // Recover start time from a legacy pre-Fix-D project-bearing checker_prepared entry
+          // (launchDispatched === undefined), or record current clock right before dispatch.
+          const legacyPreparedMs =
+            preLaunchRec?.launchDispatched === undefined && preLaunchRec?.projectId && preLaunchRec.preparedAt
+              ? Date.parse(preLaunchRec.preparedAt)
+              : Number.NaN;
+          dispatchStartMs = Number.isFinite(legacyPreparedMs) ? legacyPreparedMs : (params.now ?? Date.now)();
+          dispatchProgressMs = dispatchProgressMs ?? dispatchStartMs;
+          appendNextCheckerJournal(journalPath, params.runId, "checker_progress", clientRequestId, {
+            role,
+            briefId: brief.briefId,
+            briefSha256: brief.briefSha256,
+            requestSha256: brief.requestSha256,
+            baseSha: effectiveBaseSha,
+            commitSha,
+            clientRequestId,
+            projectId,
+            checkoutDir,
+            modelSelection: pinnedModelSelection,
+            provider: pinnedModelSelection.provider,
+            model: pinnedModelSelection.model,
+            waitStartedAtMs: dispatchStartMs,
+            lastProgressAtMs: dispatchProgressMs,
+            launchDispatched: true,
+          });
+        }
         const launched = await launchGuardedThread(client, capabilities, {
           projectId,
           title: `fullsend-${role}-${brief.briefId}${attemptNumber > 1 ? `-a${attemptNumber}` : ""}`,
@@ -1373,8 +1407,8 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
         }
         threadRunId = typeof launched.runId === "string" && launched.runId.trim() ? launched.runId.trim() : undefined;
 
-        const startedWaitMs = preLaunchRec?.waitStartedAtMs ?? dispatchStartMs;
-        const startedProgressMs = preLaunchRec?.lastProgressAtMs ?? startedWaitMs;
+        const startedWaitMs = dispatchStartMs;
+        const startedProgressMs = dispatchProgressMs ?? startedWaitMs;
         appendNextCheckerJournal(journalPath, params.runId, "checker_started", clientRequestId, {
           role,
           briefId: brief.briefId,
@@ -1744,12 +1778,15 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
   // launching attempt 2 so two attempts of the same checker never run concurrently on T3.
   assertCappedAttemptStopped(attempt1Cid, firstCap.threadId);
 
-  const isCycleCleanupPending = (): boolean => {
+  const getCycleCleanupStatus = (): { readonly cleanupPending: boolean; readonly bothInterrupted: boolean } => {
     const a1 = lookupExistingChecker(journalPath, attempt1Cid);
     const a2 = lookupExistingChecker(journalPath, attempt2Cid);
     const pending = (r: CheckerRunRecord | undefined): boolean =>
-      Boolean(r?.status === "capped" && (!r.cleanedUp || (!r.interrupted && !r.cleanedUp)));
-    return pending(a1) || pending(a2);
+      Boolean(r?.status === "capped" && !r.cleanedUp);
+    return {
+      cleanupPending: pending(a1) || pending(a2),
+      bothInterrupted: a1?.interrupted === true && a2?.interrupted === true,
+    };
   };
 
   const existingAttempt2 = lookupExistingChecker(journalPath, attempt2Cid);
@@ -1763,6 +1800,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
       pinnedModelSelection,
     );
     await reconcileCappedChecker(client, journalPath, params.runId, attempt2Cid);
+    const cleanupStatus = getCycleCleanupStatus();
     throw new CheckerRunawayError({
       role,
       capKind: existingAttempt2.capKind ?? "no_progress",
@@ -1773,7 +1811,8 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
       elapsedMs: existingAttempt2.capElapsedMs ?? 0,
       baseClientRequestId,
       exhaustedCycle: activeCycle,
-      cleanupPending: isCycleCleanupPending(),
+      cleanupPending: cleanupStatus.cleanupPending,
+      bothInterrupted: cleanupStatus.bothInterrupted,
     });
   }
 
@@ -1781,6 +1820,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
     return await runSingleAttempt(attempt2Cid, 2);
   } catch (err) {
     if (err instanceof CheckerCapExceededError) {
+      const cleanupStatus = getCycleCleanupStatus();
       throw new CheckerRunawayError({
         role,
         capKind: err.capKind,
@@ -1791,7 +1831,8 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
         elapsedMs: err.elapsedMs,
         baseClientRequestId,
         exhaustedCycle: activeCycle,
-        cleanupPending: isCycleCleanupPending(),
+        cleanupPending: cleanupStatus.cleanupPending,
+        bothInterrupted: cleanupStatus.bothInterrupted,
       });
     }
     throw err;

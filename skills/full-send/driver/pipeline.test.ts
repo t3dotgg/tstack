@@ -5577,8 +5577,10 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
     const sha1 = commitFile(repoDir, "README.md", "docs update for fix d\n", "docs update");
     const mergeSha = "d".repeat(40);
     const prClient = new FakePrClient();
+    let mergeCallCount = 0;
     const mergeRunner: MergeRunner = {
       async mergePr(input) {
+        mergeCallCount += 1;
         if (prClient.pr) {
           prClient.pr = { ...prClient.pr, state: "MERGED", mergeCommitSha: mergeSha };
         }
@@ -5663,12 +5665,14 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       ]);
       // Only the registered app project remains; both capped reviewer temp projects were cleaned up.
       expect([...fake.projects.keys()]).toEqual(["proj-fixd"]);
+      expect(mergeCallCount).toBe(0);
 
       // Clear the hang and resume -> records stop_resumed, runs reviewer on fresh resumed cycle, and merges cleanly!
       fake.clearFaults();
       const resumed = await runPipeline(init.runId, opts);
       expect(resumed.status).toBe("completed");
       expect(resumed.merge?.mergeCommitSha).toBe(mergeSha);
+      expect(mergeCallCount).toBe(1);
       expect(resumed.stopResumptions.map((r) => r.stopReason)).toEqual(["checker_runaway"]);
       expect(fake.launchedThreads.filter((t) => t.title.includes("reviewer"))).toHaveLength(3);
 

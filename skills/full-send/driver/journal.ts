@@ -207,6 +207,8 @@ export interface CheckerRunRecord {
   readonly waitStartedAtMs?: number;
   readonly lastProgressAtMs?: number;
   readonly lastItemCount?: number;
+  readonly preparedAt?: string;
+  readonly launchDispatched?: boolean;
 }
 
 export type KeyStageDecision =
@@ -1140,6 +1142,8 @@ function mergeCheckerRecord(
       typeof p.lastItemCount === "number" && Number.isInteger(p.lastItemCount) && p.lastItemCount >= 0
         ? p.lastItemCount
         : prev?.lastItemCount;
+    const launchDispatched =
+      typeof p.launchDispatched === "boolean" ? p.launchDispatched : prev?.launchDispatched;
     return {
       role: str("role", prev?.role ?? "")!,
       briefId: str("briefId", prev?.briefId ?? "")!,
@@ -1165,6 +1169,8 @@ function mergeCheckerRecord(
       ...(waitStartedAtMs !== undefined ? { waitStartedAtMs } : {}),
       ...(lastProgressAtMs !== undefined ? { lastProgressAtMs } : {}),
       ...(lastItemCount !== undefined ? { lastItemCount } : {}),
+      ...(prev?.preparedAt ? { preparedAt: prev.preparedAt } : {}),
+      ...(launchDispatched !== undefined ? { launchDispatched } : {}),
     };
   }
 
@@ -1192,6 +1198,16 @@ function mergeCheckerRecord(
     typeof p.lastItemCount === "number" && Number.isInteger(p.lastItemCount) && p.lastItemCount >= 0
       ? p.lastItemCount
       : prev?.lastItemCount;
+  const preparedAt =
+    entry.type === "checker_prepared" && typeof p.projectId === "string" && p.projectId.length > 0
+      ? (prev?.preparedAt ?? entry.ts)
+      : prev?.preparedAt;
+  const launchDispatched =
+    entry.type === "checker_started"
+      ? true
+      : typeof p.launchDispatched === "boolean"
+        ? p.launchDispatched
+        : prev?.launchDispatched;
   return {
     role: str("role", prev?.role ?? "")!,
     briefId: str("briefId", prev?.briefId ?? "")!,
@@ -1223,6 +1239,8 @@ function mergeCheckerRecord(
     ...(waitStartedAtMs !== undefined ? { waitStartedAtMs } : {}),
     ...(lastProgressAtMs !== undefined ? { lastProgressAtMs } : {}),
     ...(lastItemCount !== undefined ? { lastItemCount } : {}),
+    ...(preparedAt ? { preparedAt } : {}),
+    ...(launchDispatched !== undefined ? { launchDispatched } : {}),
   };
 }
 

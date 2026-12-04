@@ -2826,6 +2826,238 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
           const { reconcileAllPendingCappedCheckers } = await import("./checker.ts");
           await reconcileAllPendingCappedCheckers(rawClient, run.journalPath, "fs-fixd-caps");
           expect([...fakeT3.projects.keys()]).toEqual([bystanderProj.id]);
+
+          // R8 #2: Abort BEFORE launch dispatch (during project creation) MUST NOT persist waitStartedAtMs
+          // or burn attempt 1's wall budget when resumed later!
+          {
+            let abortNow = 70_000;
+            const ac = new AbortController();
+            const preAbortBrief = assembleBrief({
+              runDir: run.runDir,
+              expectedRequestSha256: run.requestSha256,
+              role: "reviewer",
+              briefId: "fixd-r8-abort-before-dispatch",
+              baseSha,
+              headSha,
+            });
+            const preAbortCid = "fullsend:fs-fixd-caps:checker:reviewer:fixd-r8-abort-before-dispatch";
+            const abortOnCreateClient: McpToolCaller = {
+              async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
+                const res = await rawClient.callTool<T>(name, args);
+                if (name === "t3_project_create") {
+                  ac.abort();
+                }
+                return res;
+              },
+            };
+            const { WaitAbortedError } = await import("./t3.ts");
+            await expect(
+              runChecker({
+                runId: "fs-fixd-caps",
+                runDir: run.runDir,
+                repoRoot: repoDir,
+                role: "reviewer",
+                commitSha: headSha,
+                baseSha,
+                brief: preAbortBrief,
+                lock,
+                capabilities: DEFAULT_FAKE_CAPABILITIES,
+                client: abortOnCreateClient,
+                clientRequestId: preAbortCid,
+                wallTimeoutMs: 120,
+                noProgressTimeoutMs: 60,
+                now: () => abortNow,
+                signal: ac.signal,
+              }),
+            ).rejects.toThrow(WaitAbortedError);
+            const preAbortRec = replayJournal(run.journalPath).state.checkers[preAbortCid]!;
+            expect(preAbortRec.status).toBe("prepared");
+            expect(preAbortRec.launchDispatched).toBe(false);
+            expect(preAbortRec.waitStartedAtMs).toBeUndefined();
+
+            // Resume 500ms later (> 120ms wallTimeoutMs!): MUST complete on attempt 1 with fresh wall budget!
+            abortNow = 70_500;
+            const resumedAfterPreAbort = await runChecker({
+              runId: "fs-fixd-caps",
+              runDir: run.runDir,
+              repoRoot: repoDir,
+              role: "reviewer",
+              commitSha: headSha,
+              baseSha,
+              brief: preAbortBrief,
+              lock,
+              capabilities: DEFAULT_FAKE_CAPABILITIES,
+              client: rawClient,
+              clientRequestId: preAbortCid,
+              wallTimeoutMs: 120,
+              noProgressTimeoutMs: 60,
+              now: () => abortNow,
+            });
+            expect(resumedAfterPreAbort.clientRequestId).toBe(preAbortCid);
+            expect(resumedAfterPreAbort.output).toEqual(validReviewerOut);
+          }
+
+          // R8 #1: Legacy pre-Fix-D project-bearing checker_prepared record (no launchDispatched / no waitStartedAtMs)
+          // MUST recover waitStartedAtMs from its preparedAt timestamp instead of resetting wall budget!
+          {
+            const legacyPreparedMs = 1_760_000_000_000;
+            const legacyPreparedIso = new Date(legacyPreparedMs).toISOString();
+            const legacyBrief = assembleBrief({
+              runDir: run.runDir,
+              expectedRequestSha256: run.requestSha256,
+              role: "reviewer",
+              briefId: "fixd-r8-legacy-prepared-ts",
+              baseSha,
+              headSha,
+            });
+            const legacyCid = "fullsend:fs-fixd-caps:checker:reviewer:fixd-r8-legacy-prepared-ts";
+            const legacyCheckout = join(tmp, "legacy-checkout-r8");
+            mkdirSync(legacyCheckout, { recursive: true });
+            const legacyProj = await rawClient.callTool<{ id: string }>("t3_project_create", {
+              title: "legacy-prep-r8",
+              workspaceRoot: legacyCheckout,
+            });
+            // Write a raw pre-Fix-D checker_prepared line with exact ts and NO launchDispatched / waitStartedAtMs.
+            const prevLines = readFileSync(run.journalPath, "utf8").trim().split("\n");
+            const nextSeq = prevLines.length + 1;
+            const legacyEntry = {
+              seq: nextSeq,
+              ts: legacyPreparedIso,
+              runId: "fs-fixd-caps",
+              type: "checker_prepared",
+              stage: "review",
+              transitionId: legacyCid,
+              payload: {
+                role: "reviewer",
+                briefId: legacyBrief.briefId,
+                briefSha256: legacyBrief.briefSha256,
+                requestSha256: legacyBrief.requestSha256,
+                baseSha,
+                commitSha: headSha,
+                clientRequestId: legacyCid,
+                projectId: legacyProj.id,
+                checkoutDir: legacyCheckout,
+                modelSelection: r6ModelSelection,
+                provider: r6ModelSelection.provider,
+                model: r6ModelSelection.model,
+              },
+            };
+            writeFileSync(run.journalPath, `${prevLines.join("\n")}\n${JSON.stringify(legacyEntry)}\n`, "utf8");
+            // Recover 80ms after legacyPreparedMs -> ONLY 40ms of 120ms wall budget remains (deadline = legacyPreparedMs + 120)!
+            let legacyNow = legacyPreparedMs + 80;
+            let legacyItems = 1;
+            const legacyInterrupts: number[] = [];
+            fakeT3.injectFault("t3_thread_wait", {
+              kind: "wait_timeout",
+              remaining: 20,
+              match: (_args, thread) =>
+                Boolean(thread?.title.includes("fixd-r8-legacy-prepared-ts") && !thread.title.endsWith("-a2")),
+            });
+            const legacyClient: McpToolCaller = {
+              async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
+                const tid = String(args.threadId ?? "");
+                const thread = fakeT3.launchedThreads.find((t) => t.threadId === tid);
+                if (name === "t3_thread_wait" && thread?.title.includes("fixd-r8-legacy-prepared-ts") && !thread.title.endsWith("-a2")) {
+                  legacyItems += 1;
+                  fakeT3.setThreadState(tid, { itemCount: legacyItems });
+                  legacyNow += Number(args.timeoutMs ?? 20);
+                }
+                if (name === "t3_thread_interrupt") {
+                  legacyInterrupts.push(legacyNow);
+                }
+                return rawClient.callTool<T>(name, args);
+              },
+            };
+            const legacyRes = await runChecker({
+              runId: "fs-fixd-caps",
+              runDir: run.runDir,
+              repoRoot: repoDir,
+              role: "reviewer",
+              commitSha: headSha,
+              baseSha,
+              brief: legacyBrief,
+              lock,
+              capabilities: DEFAULT_FAKE_CAPABILITIES,
+              client: legacyClient,
+              clientRequestId: legacyCid,
+              waitPollTimeoutMs: 20,
+              noProgressTimeoutMs: 200,
+              wallTimeoutMs: 120,
+              now: () => legacyNow,
+              sleep: async (ms) => {
+                legacyNow += ms;
+              },
+            });
+            expect(legacyRes.clientRequestId).toBe(`${legacyCid}:cap-retry-2`);
+            expect(legacyInterrupts).toEqual([legacyPreparedMs + 120]);
+            expect([...fakeT3.projects.keys()]).toEqual([bystanderProj.id]);
+          }
+
+          // R8 #3: Second-cap stop where interrupt was unconfirmed (`interrupted: false`) BUT project deletion
+          // succeeded (`cleanedUp: true`) MUST report cleanup completed WITHOUT falsely claiming both threads
+          // were interrupted by thread ID!
+          {
+            let r8uNow = 72_000;
+            const r8uBrief = assembleBrief({
+              runDir: run.runDir,
+              expectedRequestSha256: run.requestSha256,
+              role: "reviewer",
+              briefId: "fixd-r8-unconfirmed-int-cleaned",
+              baseSha,
+              headSha,
+            });
+            const r8uCid = "fullsend:fs-fixd-caps:checker:reviewer:fixd-r8-unconfirmed-int-cleaned";
+            fakeT3.injectFault("t3_thread_wait", {
+              kind: "wait_timeout",
+              remaining: 50,
+              match: (_args, thread) => Boolean(thread?.title.includes("fixd-r8-unconfirmed-int-cleaned")),
+            });
+            const r8uClient: McpToolCaller = {
+              async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
+                const tid = String(args.threadId ?? "");
+                const thread = fakeT3.launchedThreads.find((t) => t.threadId === tid);
+                if (name === "t3_thread_wait") {
+                  r8uNow += Number(args.timeoutMs ?? 25);
+                }
+                if (name === "t3_thread_interrupt" && thread?.title.endsWith("-a2")) {
+                  return { threadId: tid, runId: "r-a2", status: "interrupt_requested" } as T;
+                }
+                return rawClient.callTool<T>(name, args);
+              },
+            };
+            let r8uErr: unknown;
+            try {
+              await runChecker({
+                runId: "fs-fixd-caps",
+                runDir: run.runDir,
+                repoRoot: repoDir,
+                role: "reviewer",
+                commitSha: headSha,
+                baseSha,
+                brief: r8uBrief,
+                lock,
+                capabilities: DEFAULT_FAKE_CAPABILITIES,
+                client: r8uClient,
+                clientRequestId: r8uCid,
+                waitPollTimeoutMs: 25,
+                noProgressTimeoutMs: 60,
+                wallTimeoutMs: 500,
+                now: () => r8uNow,
+                sleep: async (ms) => {
+                  r8uNow += ms;
+                },
+              });
+            } catch (err) {
+              r8uErr = err;
+            }
+            expect(r8uErr).toBeInstanceOf(CheckerRunawayError);
+            const r8uRunaway = r8uErr as CheckerRunawayError;
+            expect(r8uRunaway.cleanupPending).toBe(false);
+            expect(r8uRunaway.bothInterrupted).toBe(false);
+            expect(r8uRunaway.question).toContain("temporary projects and checkouts were cleaned up");
+            expect(r8uRunaway.question).not.toContain("Both threads were interrupted by thread ID");
+            expect([...fakeT3.projects.keys()]).toEqual([bystanderProj.id]);
+          }
         }
 
         // S1d (R2 #2): Wall deadline beats stalled_on_approval AND covers paginated verifySingleAcceptedSubmission reads!
@@ -2927,15 +3159,18 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
             if (name === "t3_thread_wait") {
               s2Now += Number(args.timeoutMs ?? 25);
             }
+            if (name === "t3_thread_interrupt" && !crashedOnInterrupt) {
+              // Verify BEFORE forwarding the interrupt RPC that checker_capped(interrupted: false, cleanedUp: false)
+              // is ALREADY persisted on disk!
+              const beforeForward = replayJournal(run.journalPath).state.checkers[s2Cid1];
+              sawPreInterruptCappedOnDisk =
+                beforeForward?.status === "capped" &&
+                beforeForward?.interrupted === false &&
+                beforeForward?.cleanedUp === false;
+            }
             const res = await rawClient.callTool<T>(name, args);
             if (name === "t3_thread_interrupt" && !crashedOnInterrupt) {
               crashedOnInterrupt = true;
-              // Verify BEFORE throwing that checker_capped(interrupted: false, cleanedUp: false) is ALREADY on disk!
-              const beforeThrow = replayJournal(run.journalPath).state.checkers[s2Cid1];
-              sawPreInterruptCappedOnDisk =
-                beforeThrow?.status === "capped" &&
-                beforeThrow?.interrupted === false &&
-                beforeThrow?.cleanedUp === false;
               throw new TokenExpiredError("simulated process abort right after interrupt ack");
             }
             return res;

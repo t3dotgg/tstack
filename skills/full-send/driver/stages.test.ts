@@ -3679,12 +3679,14 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
         fake.setThreadState(midEarly.threadId!, { status: "running", itemCount: 4 });
         fake.setThreadState((earlyStall as ThreadStalledError).threadId, { status: "completed", pendingRequestCount: 0 });
         fake.clearFaults();
+        let sawResumedWaitOnOriginalA = false;
         fake.injectFault("t3_thread_wait", {
           kind: "wait_timeout",
           remaining: 1,
           match: (_args, thread) => {
             if (thread?.threadId === midEarly.threadId) {
-              // Verify reattach ALREADY journaled baseline itemCount=4 BEFORE A's first resumed wait!
+              // Verify reattach targeted A's ORIGINAL thread and ALREADY journaled baseline itemCount=4!
+              sawResumedWaitOnOriginalA = true;
               expect(replayJournal(env2.runPaths.journalPath).state.checkers[cidAEarly]?.lastItemCount).toBe(4);
               // On next poll after this slice, A completes!
               fake.setThreadState(midEarly.threadId!, { status: "completed", itemCount: 5 });
@@ -3707,6 +3709,7 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
           wallTimeoutMs: 200,
           now: () => now2,
         });
+        expect(sawResumedWaitOnOriginalA).toBe(true);
         expect(done2.status).toBe("skipped_no_contract");
         expect(replayJournal(env2.runPaths.journalPath).state.checkers[cidAEarly]?.status).toBe("completed");
       } finally {
