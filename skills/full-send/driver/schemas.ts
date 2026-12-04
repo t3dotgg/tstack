@@ -72,6 +72,7 @@ export interface KeyArbitrationOutput {
 
 export const CATEGORY_GENERAL_RULE_THRESHOLD = 3;
 export const MAX_CATEGORY_SLUG_LENGTH = 64;
+export const MISSING_GENERAL_RULE_CATEGORY = "missing-general-rule";
 
 export function normalizeCategorySlug(raw: string): string {
   return raw

@@ -24,6 +24,7 @@ import {
   CATEGORY_GENERAL_RULE_THRESHOLD,
   type EntryPointSpec,
   type KeyGradeMode,
+  MISSING_GENERAL_RULE_CATEGORY,
   normalizeCategorySlug,
   parseArbiterPrecedentCitation,
   type PublicFixtureCase,
@@ -1673,13 +1674,13 @@ export function replayJournal(journalPath: string): ReplayResult {
   const reviewRounds = new Map<number, ReviewRoundRecord>();
   const arbiterRulings: ArbiterRulingRecord[] = [];
   const decisionsMade: RecordedDecisionRecord[] = [];
-  const categoryFindingCounts: Record<string, number> = {};
+  const categoryFindingCounts: Record<string, number> = Object.create(null) as Record<string, number>;
   const generalRuleCategories = new Set<string>();
   const downgradedFindings: DowngradedFindingRecord[] = [];
   const bumpCategoryCount = (rawCategory: unknown): void => {
     if (typeof rawCategory !== "string") return;
     const slug = normalizeCategorySlug(rawCategory);
-    if (!slug) return;
+    if (!slug || slug === MISSING_GENERAL_RULE_CATEGORY) return;
     const next = (categoryFindingCounts[slug] ?? 0) + 1;
     categoryFindingCounts[slug] = next;
     if (next >= CATEGORY_GENERAL_RULE_THRESHOLD) {
@@ -3025,8 +3026,15 @@ export function applyCategoryGeneralRulePolicy(params: {
   readonly alreadyTriggered: ReadonlyArray<string>;
   readonly items: ReadonlyArray<CategoryFindingPolicyItem>;
 }): CategoryFindingPolicyResult {
-  const counts: Record<string, number> = { ...params.priorCounts };
-  const triggered = new Set(params.alreadyTriggered.map(normalizeCategorySlug).filter(Boolean));
+  const counts: Record<string, number> = Object.create(null) as Record<string, number>;
+  for (const [k, v] of Object.entries(params.priorCounts)) {
+    counts[k] = v;
+  }
+  const triggered = new Set(
+    params.alreadyTriggered
+      .map(normalizeCategorySlug)
+      .filter((s) => s.length > 0 && s !== MISSING_GENERAL_RULE_CATEGORY),
+  );
   const newlyTriggered: Array<{ readonly category: string; readonly count: number }> = [];
   const downgraded: Array<{
     readonly findingId: string;
@@ -3037,7 +3045,8 @@ export function applyCategoryGeneralRulePolicy(params: {
 
   for (const item of params.items) {
     const slug = normalizeCategorySlug(item.category);
-    if (!slug) continue;
+    // Exempt general-rule verification failures ('missing-general-rule') so builders can never skip them.
+    if (!slug || slug === MISSING_GENERAL_RULE_CATEGORY) continue;
     const nextCount = (counts[slug] ?? 0) + 1;
     counts[slug] = nextCount;
     if (nextCount === CATEGORY_GENERAL_RULE_THRESHOLD && !triggered.has(slug)) {
@@ -3066,16 +3075,16 @@ export function computeCategoryStateBeforeSeq(
   journalPath: string,
   beforeSeq?: number,
 ): { readonly counts: Readonly<Record<string, number>>; readonly triggeredCategories: ReadonlyArray<string> } {
+  const counts: Record<string, number> = Object.create(null) as Record<string, number>;
   if (!existsSync(journalPath)) {
-    return { counts: {}, triggeredCategories: [] };
+    return { counts, triggeredCategories: [] };
   }
   const { entries } = replayJournal(journalPath);
-  const counts: Record<string, number> = {};
   const triggered = new Set<string>();
   const bump = (rawCategory: unknown): void => {
     if (typeof rawCategory !== "string") return;
     const slug = normalizeCategorySlug(rawCategory);
-    if (!slug) return;
+    if (!slug || slug === MISSING_GENERAL_RULE_CATEGORY) return;
     const next = (counts[slug] ?? 0) + 1;
     counts[slug] = next;
     if (next >= CATEGORY_GENERAL_RULE_THRESHOLD) {
@@ -3111,7 +3120,7 @@ export function computeCategoryStateBeforeSeq(
     } else if (entry.type === "category_general_rule_triggered" || entry.type === "finding_category_downgraded") {
       if (typeof p.category === "string") {
         const slug = normalizeCategorySlug(p.category);
-        if (slug) triggered.add(slug);
+        if (slug && slug !== MISSING_GENERAL_RULE_CATEGORY) triggered.add(slug);
       }
     }
   }

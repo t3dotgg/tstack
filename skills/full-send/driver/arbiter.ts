@@ -4,8 +4,10 @@ import { assembleBrief } from "./brief.ts";
 import { runChecker } from "./checker.ts";
 import {
   appendNextJournalEntry,
+  applyCategoryGeneralRulePolicy,
   type ArbiterRulingRecord,
   type CheckerRunRecord,
+  computeCategoryStateBeforeSeq,
   parseJournalFile,
   type RecordedDecisionRecord,
   repairJournalTail,
@@ -18,8 +20,10 @@ import {
   type ArbiterOutput,
   type ArbiterPrecedentCitation,
   type BuilderFindingResponse,
+  buildGeneralRuleBuilderInstruction,
   formatPrecedentCitation,
   FULL_SHA_RE,
+  normalizeCategorySlug,
   type ReviewerFinding,
   validateCheckerOutput,
 } from "./schemas.ts";
@@ -336,7 +340,20 @@ function rulingMatchesCompletedChecker(
     return false;
   }
   try {
-    const validated = validateCheckerOutput("arbiter", checker.output);
+    // S6: Accept legacy pre-Fix-G stored arbiter receipts that predate the required 'category' field
+    // while strictly validating 'category' whenever present on stored or newly submitted outputs.
+    const rawOutput =
+      typeof checker.output === "object" &&
+      checker.output !== null &&
+      !Array.isArray(checker.output) &&
+      !("category" in checker.output) &&
+      ruling.category === undefined
+        ? { ...(checker.output as Record<string, unknown>), category: "uncategorized" }
+        : checker.output;
+    const validated = validateCheckerOutput("arbiter", rawOutput);
+    if (ruling.category !== undefined && validated.category !== ruling.category) {
+      return false;
+    }
     return (
       validated.ruling === ruling.ruling &&
       validated.agrees_with === ruling.agreesWith &&
@@ -768,11 +785,13 @@ export type ResolveDisputesResult =
       readonly fixFindingIds: ReadonlyArray<string>;
       readonly rulings: ReadonlyArray<ArbiterRulingRecord>;
       readonly decisions: ReadonlyArray<RecordedDecisionRecord>;
+      readonly generalRuleInstruction?: string;
     }
   | {
       readonly action: "dismissed_all";
       readonly rulings: ReadonlyArray<ArbiterRulingRecord>;
       readonly decisions: ReadonlyArray<RecordedDecisionRecord>;
+      readonly generalRuleInstruction?: string;
     }
   | {
       readonly action: "stop";
@@ -780,6 +799,7 @@ export type ResolveDisputesResult =
       readonly details: Readonly<Record<string, unknown>>;
       readonly rulings: ReadonlyArray<ArbiterRulingRecord>;
       readonly decisions: ReadonlyArray<RecordedDecisionRecord>;
+      readonly generalRuleInstruction?: string;
     };
 
 export async function resolveDisputesWithArbiter(params: ResolveDisputesParams): Promise<ResolveDisputesResult> {
@@ -807,6 +827,7 @@ export async function resolveDisputesWithArbiter(params: ResolveDisputesParams):
   const rulings: ArbiterRulingRecord[] = [];
   const decisions: RecordedDecisionRecord[] = [];
   const upheldFindingIds: string[] = [];
+  const newlyTriggeredCategories = new Set<string>();
 
   for (const item of params.disputedBlockers) {
     const replayedRuling = existingRulings.find(
@@ -835,6 +856,7 @@ export async function resolveDisputesWithArbiter(params: ResolveDisputesParams):
         {
           ruling: replayedRuling.ruling,
           agrees_with: replayedRuling.agreesWith,
+          category: replayedRuling.category ?? "uncategorized",
           precedent_establishes_reading: replayedRuling.precedentEstablishesReading,
           precedent_cited: replayedRuling.precedentCited,
           reversible: replayedRuling.reversible,
@@ -886,6 +908,80 @@ export async function resolveDisputesWithArbiter(params: ResolveDisputesParams):
     rulings.push(rulingRecord);
     if (decisionRecord) decisions.push(decisionRecord);
 
+    // S3: Apply the same category threshold policy to any counted arbiter ruling whose category
+    // differs from its underlying reviewer finding category before acting on stop/fix.
+    let downgradedByCategory = false;
+    const arbiterCategory = rulingRecord.category ? normalizeCategorySlug(rulingRecord.category) : "";
+    const findingCategory = normalizeCategorySlug(rulingRecord.finding.category);
+    if (arbiterCategory && arbiterCategory !== findingCategory) {
+      const priorCat = computeCategoryStateBeforeSeq(journalPath, rulingRecord.recordedSeq);
+      const policy = applyCategoryGeneralRulePolicy({
+        priorCounts: priorCat.counts,
+        alreadyTriggered: priorCat.triggeredCategories,
+        items: [
+          {
+            id: rulingRecord.findingId,
+            category: arbiterCategory,
+            blocking: evaluated.stopForOwner || evaluated.mustFix,
+            originalSeverity: rulingRecord.ruling,
+          },
+        ],
+      });
+      const existingTids = new Set(
+        existsSync(journalPath) ? parseJournalFile(journalPath).entries.map((e) => e.transitionId) : [],
+      );
+      for (const trig of policy.newlyTriggered) {
+        newlyTriggeredCategories.add(trig.category);
+        const tid = `${params.runId}:category-rule:${trig.category}`;
+        if (!existingTids.has(tid)) {
+          appendNextJournalEntry(journalPath, {
+            runId: params.runId,
+            type: "category_general_rule_triggered",
+            stage: "arbiter",
+            transitionId: tid,
+            payload: {
+              category: trig.category,
+              count: trig.count,
+              round: params.round,
+              headSha: params.headSha,
+            },
+          });
+          existingTids.add(tid);
+        }
+      }
+      for (const dg of policy.downgraded) {
+        downgradedByCategory = true;
+        const tid = `${params.runId}:arbiter:round-${params.round}:downgrade:${dg.findingId}`;
+        if (!existingTids.has(tid)) {
+          appendNextJournalEntry(journalPath, {
+            runId: params.runId,
+            type: "finding_category_downgraded",
+            stage: "arbiter",
+            transitionId: tid,
+            payload: {
+              category: dg.category,
+              count: dg.count,
+              round: params.round,
+              headSha: params.headSha,
+              findingId: dg.findingId,
+              originalSeverity: dg.originalSeverity,
+              downgradedSeverity: "nit",
+            },
+          });
+          existingTids.add(tid);
+        }
+      }
+    }
+
+    if (downgradedByCategory) {
+      continue;
+    }
+
+    const arbiterGeneralRuleInstruction =
+      newlyTriggeredCategories.size > 0
+        ? buildGeneralRuleBuilderInstruction([...newlyTriggeredCategories])
+        : undefined;
+
     if (evaluated.stopForOwner) {
       return {
         action: "stop",
@@ -905,9 +1001,11 @@ export async function resolveDisputesWithArbiter(params: ResolveDisputesParams):
           reason: rulingRecord.reason,
           stopReasons: evaluated.stopReasons,
           ownerQuestion: buildOwnerQuestion(rulingRecord, evaluated.stopReasons),
+          ...(arbiterGeneralRuleInstruction ? { generalRuleInstruction: arbiterGeneralRuleInstruction } : {}),
         },
         rulings,
         decisions,
+        ...(arbiterGeneralRuleInstruction ? { generalRuleInstruction: arbiterGeneralRuleInstruction } : {}),
       };
     }
 
@@ -916,17 +1014,24 @@ export async function resolveDisputesWithArbiter(params: ResolveDisputesParams):
     }
   }
 
+  const finalGeneralRuleInstruction =
+    newlyTriggeredCategories.size > 0
+      ? buildGeneralRuleBuilderInstruction([...newlyTriggeredCategories])
+      : undefined;
+
   if (upheldFindingIds.length > 0) {
     return {
       action: "fix",
       fixFindingIds: upheldFindingIds,
       rulings,
       decisions,
+      ...(finalGeneralRuleInstruction ? { generalRuleInstruction: finalGeneralRuleInstruction } : {}),
     };
   }
   return {
     action: "dismissed_all",
     rulings,
     decisions,
+    ...(finalGeneralRuleInstruction ? { generalRuleInstruction: finalGeneralRuleInstruction } : {}),
   };
 }

@@ -2298,13 +2298,27 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
             const blocking = latestIntegrityOnHead.rulings.filter(
               (r) => r.ruling === "REPLACE" || r.ruling === "REVERT",
             );
+            const resumedTriggeredCats = [
+              ...new Set(
+                blocking
+                  .map((b) => b.category)
+                  .filter(
+                    (c): c is string =>
+                      typeof c === "string" && postSweepState.generalRuleCategories.includes(c),
+                  ),
+              ),
+            ];
+            const resumedGeneralRule =
+              resumedTriggeredCats.length > 0
+                ? `\n\n${buildGeneralRuleBuilderInstruction(resumedTriggeredCats)}`
+                : "";
             const fixed = await executeDurableFix({
               stage: "integrity",
               attempt: existingIntegrityFailedCount,
               headSha,
               branch,
               baseBranch,
-              feedback: `Test-integrity rulings require changes on commit ${headSha}:\n${blocking.map((b) => `- ${b.flagId} ${b.ruling}: ${b.reason}`).join("\n")}`,
+              feedback: `Test-integrity rulings require changes on commit ${headSha}:\n${blocking.map((b) => `- ${b.flagId} ${b.ruling}${b.category ? ` (category=${b.category})` : ""}: ${b.reason}`).join("\n")}${resumedGeneralRule}`,
             });
             headSha = fixed.newHeadSha;
             if (fixed.claims) claims = fixed.claims;

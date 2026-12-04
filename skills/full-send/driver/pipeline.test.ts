@@ -6008,16 +6008,104 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
 
   test("Fix G (same outcome, one rule): required category slug, cross-round/stage counting, general-rule trigger at 3, next-review verification, and auto-downgrade to non-blocking nit", async () => {
     const {
-      buildGeneralRuleBuilderInstruction,
       CheckerOutputValidationError,
       normalizeCategorySlug,
       validateCheckerOutput,
     } = await import("./schemas.ts");
-    const { GENERAL_RULE_VERIFICATION_HEADING } = await import("./brief.ts");
+    const { applyCategoryGeneralRulePolicy } = await import("./journal.ts");
+    const { isVerifiedSettledDismissal } = await import("./arbiter.ts");
+    const { loadLockFile } = await import("./lock.ts");
 
     // 1. Schema validation requires a short category slug on reviewer, integrity_judge, and arbiter,
     //    rejects missing/empty/punctuation-only/overlong slugs, and normalizes slugs to lowercase hyphens.
     expect(normalizeCategorySlug("  GitHub_Rate Limit!! ")).toBe("github-rate-limit");
+    // S5 + S2: Prototype-named slug ('constructor') counts numerically (never Object.prototype.constructor),
+    // and 'missing-general-rule' is exempt from triggering or downgrading even at 4+ occurrences!
+    const protoPolicy = applyCategoryGeneralRulePolicy({
+      priorCounts: {},
+      alreadyTriggered: [],
+      items: [
+        { id: "C1", category: "constructor", blocking: true, originalSeverity: "blocker" },
+        { id: "C2", category: "constructor", blocking: true, originalSeverity: "blocker" },
+        { id: "C3", category: "constructor", blocking: true, originalSeverity: "blocker" },
+        { id: "C4", category: "constructor", blocking: true, originalSeverity: "blocker" },
+        { id: "M1", category: "missing-general-rule", blocking: true, originalSeverity: "blocker" },
+        { id: "M2", category: "missing-general-rule", blocking: true, originalSeverity: "blocker" },
+        { id: "M3", category: "missing-general-rule", blocking: true, originalSeverity: "blocker" },
+        { id: "M4", category: "missing-general-rule", blocking: true, originalSeverity: "blocker" },
+      ],
+    });
+    expect(protoPolicy.counts["constructor"]).toBe(4);
+    expect(protoPolicy.newlyTriggered).toEqual([{ category: "constructor", count: 3 }]);
+    expect(protoPolicy.downgraded.map((d) => d.findingId)).toEqual(["C4"]);
+    expect(protoPolicy.triggeredCategories).toEqual(["constructor"]);
+
+    // S6: Legacy pre-Fix-G arbiter receipts without 'category' still verify on replay!
+    const { lock: defaultLock } = loadLockFile();
+    const legacyArbOutput = {
+      ruling: "dismiss",
+      agrees_with: "builder",
+      precedent_establishes_reading: false,
+      precedent_cited: null,
+      reversible: true,
+      decision: "keep",
+      reason: "legacy receipt before category field",
+    };
+    const legacyCid = "fullsend:legacy:arbiter:r1:f1";
+    expect(
+      isVerifiedSettledDismissal(
+        {
+          round: 1,
+          headSha: "b".repeat(40),
+          findingId: "F1",
+          findingKey: "k1",
+          finding: {
+            id: "F1",
+            severity: "blocker",
+            category: "uncategorized",
+            file: "a.ts",
+            line: 1,
+            summary: "s",
+            claim_challenged: null,
+          },
+          builderReason: "ok",
+          arbiterProvider: defaultLock.roles.arbiter.provider,
+          arbiterModel: defaultLock.roles.arbiter.model,
+          arbiterFamily: defaultLock.roles.arbiter.family,
+          builderFamily: defaultLock.roles.builder.family,
+          reviewerFamily: defaultLock.roles.reviewer.family,
+          briefId: "b1",
+          briefSha256: "c".repeat(64),
+          clientRequestId: legacyCid,
+          ruling: "dismiss",
+          agreesWith: "builder",
+          precedentEstablishesReading: false,
+          precedentCited: null,
+          reversible: true,
+          decision: "keep",
+          reason: "legacy receipt before category field",
+          outcome: "dismissed",
+          recordedSeq: 1,
+          recordedAt: "2026-12-01T00:00:00.000Z",
+        },
+        defaultLock,
+        {
+          [legacyCid]: {
+            role: "arbiter",
+            briefId: "b1",
+            briefSha256: "c".repeat(64),
+            commitSha: "b".repeat(40),
+            clientRequestId: legacyCid,
+            provider: defaultLock.roles.arbiter.provider,
+            model: defaultLock.roles.arbiter.model,
+            status: "completed",
+            cleanedUp: true,
+            startedSeq: 1,
+            output: legacyArbOutput,
+          },
+        },
+      ),
+    ).toBe(true);
     const baseHex = "a".repeat(40);
     const headHex = "b".repeat(40);
     expect(() =>
@@ -6280,19 +6368,27 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         ciPollIntervalMs: 0,
       });
 
-      const expectedInstruction = buildGeneralRuleBuilderInstruction(["github-rate-limit"]);
       expect(done.status).toBe("completed");
       expect(done.merge?.mergeCommitSha).toBe(mergeSha);
       expect(mergeCalls).toBe(1);
       expect(reviewCalls).toBe(3);
-      // Round 1 (count=2): no trigger yet. Round 2 (count=3): exact fixed general-rule instruction sent!
-      expect(replyGeneralRuleInstructions).toEqual([undefined, expectedInstruction]);
-      expect(fixFeedbacks[2]).toContain(expectedInstruction);
-      // Round 3 brief MUST instruct reviewer to verify one general rule exists for github-rate-limit!
-      expect(reviewerBriefs[0]).not.toContain(GENERAL_RULE_VERIFICATION_HEADING);
-      expect(reviewerBriefs[1]).not.toContain(GENERAL_RULE_VERIFICATION_HEADING);
-      expect(reviewerBriefs[2]).toContain(`### ${GENERAL_RULE_VERIFICATION_HEADING}`);
+      // Round 1 (count=2): no trigger yet. Round 2 (count=3): independent literal verification of
+      // the outbound builder instruction (one code path and one test, one general rule, category slug).
+      expect(replyGeneralRuleInstructions[0]).toBeUndefined();
+      expect(replyGeneralRuleInstructions[1]).toContain("'github-rate-limit'");
+      expect(replyGeneralRuleInstructions[1]).toContain("ONE general rule");
+      expect(replyGeneralRuleInstructions[1]).toContain("one code path and one test");
+      expect(fixFeedbacks[2]).toContain("'github-rate-limit'");
+      expect(fixFeedbacks[2]).toContain("ONE general rule");
+      expect(fixFeedbacks[2]).toContain("one code path and one test");
+      // Round 3 brief MUST independently direct the reviewer to verify ONE general rule (one code path and one test)!
+      expect(reviewerBriefs[0]).not.toContain("### General Rule Verification (Required)");
+      expect(reviewerBriefs[1]).not.toContain("### General Rule Verification (Required)");
+      expect(reviewerBriefs[2]).toContain("### General Rule Verification (Required)");
       expect(reviewerBriefs[2]).toContain("`github-rate-limit`");
+      expect(reviewerBriefs[2]).toContain(
+        "Verify that the code implements ONE general rule (one code path and one test)",
+      );
       expect(reviewerBriefs[2]).toContain("missing-general-rule");
       // Journal records category counts, trigger, and the exact downgrade of RL-4 to nit!
       expect(done.categoryFindingCounts["github-rate-limit"]).toBe(4);
@@ -6310,12 +6406,14 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       expect(done.reviewLoop?.approved?.clearedByCategoryDowngrade).toBe(true);
       expect(done.reviewLoop?.approved?.downgradedFindingIds).toEqual(["RL-4"]);
 
-      // 3. Builder can't skip it: if the next review after trigger emits BOTH a downgraded finding in the
-      //    triggered category AND a 'missing-general-rule' blocker, the run MUST still block/stop (zero merges)!
+      // 3. S1 + S2: Three nits + 1 blocker in the same category in round 1 MUST NOT approve before sending
+      //    the general-rule instruction and running next-review verification; and 3+ 'missing-general-rule'
+      //    blockers across rounds 2 and 3 MUST stay blocking (never downgraded) so the builder can't skip!
       const skipStateDir = join(caseDir, "state-skip-blocked");
       let skipReviewCalls = 0;
       let skipFixCalls = 0;
       let skipMergeCalls = 0;
+      const skipFixFeedbacks: string[] = [];
       const skipFake = startFakeT3Server({
         requireRegisteredProject: true,
         outputHandler: (args) => {
@@ -6329,24 +6427,30 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
           if (title.includes("reviewer")) {
             skipReviewCalls += 1;
             if (skipReviewCalls === 1) {
+              // S1: 3 nits + 1 blocker -> blocker is count 4 (downgraded to nit), leaving ALL findings as nit,
+              // yet newlyTriggered=['retry-edge'] MUST prevent premature approval and force the general-rule fix!
               return {
                 verdict: "CHANGES",
                 reviewed_base: baseSha,
                 reviewed_head: sha1,
                 findings: [
-                  { id: "S1", severity: "blocker", category: "retry-edge", file: "README.md", line: 1, summary: "case 1", claim_challenged: null },
-                  { id: "S2", severity: "blocker", category: "retry-edge", file: "README.md", line: 1, summary: "case 2", claim_challenged: null },
-                  { id: "S3", severity: "blocker", category: "retry-edge", file: "README.md", line: 1, summary: "case 3", claim_challenged: null },
+                  { id: "S1", severity: "nit", category: "retry-edge", file: "README.md", line: 1, summary: "case 1", claim_challenged: null },
+                  { id: "S2", severity: "nit", category: "retry-edge", file: "README.md", line: 1, summary: "case 2", claim_challenged: null },
+                  { id: "S3", severity: "nit", category: "retry-edge", file: "README.md", line: 1, summary: "case 3", claim_challenged: null },
+                  { id: "S4", severity: "blocker", category: "retry-edge", file: "README.md", line: 1, summary: "case 4", claim_challenged: null },
                 ],
               };
             }
+            // S2: Emit 3 'missing-general-rule' blockers in round 2 and 3 more in round 3 -> MUST NEVER downgrade!
             return {
               verdict: "CHANGES",
               reviewed_base: baseSha,
               reviewed_head: skipReviewCalls === 2 ? sha2 : sha3,
               findings: [
                 { id: `S-DG-${skipReviewCalls}`, severity: "blocker", category: "retry-edge", file: "README.md", line: 1, summary: "extra edge", claim_challenged: null },
-                { id: `S-SKIP-${skipReviewCalls}`, severity: "blocker", category: "missing-general-rule", file: "README.md", line: 1, summary: "Builder skipped general rule for retry-edge.", claim_challenged: null },
+                { id: `S-SKIP-${skipReviewCalls}-A`, severity: "blocker", category: "missing-general-rule", file: "README.md", line: 1, summary: "Builder skipped general rule (A).", claim_challenged: null },
+                { id: `S-SKIP-${skipReviewCalls}-B`, severity: "blocker", category: "missing-general-rule", file: "README.md", line: 1, summary: "Builder skipped general rule (B).", claim_challenged: null },
+                { id: `S-SKIP-${skipReviewCalls}-C`, severity: "blocker", category: "missing-general-rule", file: "README.md", line: 1, summary: "Builder skipped general rule (C).", claim_challenged: null },
               ],
             };
           }
@@ -6390,8 +6494,9 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
               reason: f.severity === "nit" ? "Auto-downgraded nit." : "Fixing.",
             })),
           }),
-          fixRunner: () => {
+          fixRunner: (fixCtx) => {
             skipFixCalls += 1;
+            skipFixFeedbacks.push(fixCtx.feedback);
             return { headSha: skipFixCalls === 1 ? sha2 : sha3, claims: [`SkipFix ${skipFixCalls}`] };
           },
           ciPollIntervalMs: 0,
@@ -6399,8 +6504,12 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         expect(skipStopped.status).toBe("stopped");
         expect(skipStopped.runStopped?.stopReason).toBe("review_round_limit_reached");
         expect(skipMergeCalls).toBe(0);
-        // retry-edge findings were downgraded to nit, while missing-general-rule stayed blocking!
-        expect(skipStopped.downgradedFindings.map((d) => d.findingId)).toEqual(["S-DG-2", "S-DG-3"]);
+        expect(skipReviewCalls).toBe(3);
+        // Round 1 (3 nits + 1 downgraded blocker) MUST have sent the general-rule instruction and run fix #1!
+        expect(skipFixFeedbacks[0]).toContain("'retry-edge'");
+        expect(skipFixFeedbacks[0]).toContain("one code path and one test");
+        // Only retry-edge blockers (S4, S-DG-2, S-DG-3) were downgraded; ALL 6 missing-general-rule blockers stayed blocking!
+        expect(skipStopped.downgradedFindings.map((d) => d.findingId)).toEqual(["S4", "S-DG-2", "S-DG-3"]);
       } finally {
         skipFake.stop();
       }

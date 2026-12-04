@@ -1757,7 +1757,11 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
         const effectiveFindings = activeFindings.map((f) =>
           downgradedIds.has(f.id) ? { ...f, severity: "nit" as const } : f,
         );
-        if (policy.downgraded.length === 0 || effectiveFindings.some((f) => f.severity !== "nit")) {
+        if (
+          policy.downgraded.length === 0 ||
+          policy.newlyTriggered.length > 0 ||
+          effectiveFindings.some((f) => f.severity !== "nit")
+        ) {
           throw new Error("Journaled category-downgrade approval still has blocking findings.");
         }
         return {
@@ -1830,7 +1834,11 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
       });
       const downgradedIds = new Set(policy.downgraded.map((d) => d.findingId));
       const effective = activeFindings.map((f) => (downgradedIds.has(f.id) ? { ...f, severity: "nit" as const } : f));
-      return !(policy.downgraded.length > 0 && effective.every((f) => f.severity === "nit"));
+      return !(
+        policy.downgraded.length > 0 &&
+        policy.newlyTriggered.length === 0 &&
+        effective.every((f) => f.severity === "nit")
+      );
     });
     if (maxedOutRound) {
       const prior = priorSettledDismissalsForRound(replayed, maxedOutRound.round, maxedOutRound.startedSeq, params.lock);
@@ -2191,8 +2199,14 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
         ? unsettledFindings.map((f) => (downgradedIdSet.has(f.id) ? { ...f, severity: "nit" as const } : f))
         : unsettledFindings;
 
-    // Downgraded nits never block: if downgrades leave zero blocking/should findings, approve the round.
-    if (categoryPolicy.downgraded.length > 0 && activeFindings.every((f) => f.severity === "nit")) {
+    // Downgraded nits never block: if downgrades leave zero blocking/should findings AND no
+    // general-rule requirement was newly triggered in this round (which still requires builder
+    // implementation + next-review verification), approve the round.
+    if (
+      categoryPolicy.downgraded.length > 0 &&
+      categoryPolicy.newlyTriggered.length === 0 &&
+      activeFindings.every((f) => f.severity === "nit")
+    ) {
       appendNextJournalEntry(journalPath, {
         runId: params.runId,
         type: "review_loop_approved",
@@ -2414,6 +2428,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
       }
     }
 
+    let effectiveGeneralRuleInstruction = generalRuleInstruction;
     let disputeResolution: DisputeHandlerResult | undefined;
     if (disputedBlockers.length > 0) {
       if (params.onDispute) {
@@ -2468,6 +2483,11 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
           waitPollTimeoutMs: params.waitPollTimeoutMs,
           runtimeMode: params.runtimeMode,
         });
+        if (arbiterRes.generalRuleInstruction) {
+          effectiveGeneralRuleInstruction = effectiveGeneralRuleInstruction
+            ? `${effectiveGeneralRuleInstruction}\n${arbiterRes.generalRuleInstruction}`
+            : arbiterRes.generalRuleInstruction;
+        }
         const postArbiterDecisions = readJournalStateIfPresent(journalPath)?.decisionsMade ?? verifiedDecisions;
         if (arbiterRes.action === "stop") {
           return recordStageStop(
@@ -2482,7 +2502,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
           );
         }
         if (arbiterRes.action === "dismissed_all") {
-          if (!hasAnyFix) {
+          if (!hasAnyFix && !effectiveGeneralRuleInstruction) {
             // Design §2: Dispute -> Review with verified settled dismissals carried forward in the next round's brief.
             continue;
           }
@@ -2500,7 +2520,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
           responses,
         };
       }
-    } else if (!hasAnyFix) {
+    } else if (!hasAnyFix && !effectiveGeneralRuleInstruction) {
       return recordStageStop(
         journalPath,
         params.runId,
@@ -2524,7 +2544,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
       reviewOutput: activeReviewOutput,
       responses,
       ...(disputeResolution ? { disputeResolution } : {}),
-      ...(generalRuleInstruction ? { generalRuleInstruction } : {}),
+      ...(effectiveGeneralRuleInstruction ? { generalRuleInstruction: effectiveGeneralRuleInstruction } : {}),
     });
     if (!fixResult || fixResult.proofPassed !== true) {
       const failedHeadSha =
