@@ -862,6 +862,20 @@ function getPairPermanentFailureFlags(
   return [state.checkers[cids[0]]?.status === "failed", state.checkers[cids[1]]?.status === "failed"];
 }
 
+async function retryDeferredCheckerCleanups(
+  client: McpToolCaller,
+  journalPath: string,
+  runId: string,
+  state: ReplayedRunState | undefined,
+): Promise<void> {
+  if (!state) return;
+  const deferredCids = Object.values(state.checkers)
+    .filter((rec) => !rec.cleanedUp && Boolean(rec.cleanupDeferredError) && (rec.projectId || rec.checkoutDir))
+    .map((rec) => rec.clientRequestId);
+  if (deferredCids.length === 0) return;
+  await Promise.allSettled(deferredCids.map((cid) => cleanupRetainedChecker(client, journalPath, runId, cid)));
+}
+
 async function cleanupPairIfAttemptPermanentlyFailed(
   client: McpToolCaller,
   journalPath: string,
@@ -959,6 +973,9 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
       },
     );
   }
+
+  // Drain any deferred checker cleanups (e.g., after reauthentication following an expired-token failure) before proceeding.
+  await retryDeferredCheckerCleanups(params.client, journalPath, params.runId, replayed);
 
   const cidSuffix = attempt > 1 ? `:r${attempt}` : "";
   const phase4aCidA = `fullsend:${params.runId}:key:key_writer_a:${params.baseSha}${cidSuffix}`;

@@ -3302,8 +3302,10 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
       }
     }
 
-    // (b) S5: When A hits TokenExpiredError while B records permanent checker_failed, the pair MUST throw B's permanent
-    // failure (NOT TokenExpiredError) so the pipeline does not advertise an unusable resume.
+    // (b) S5: When the shared token expires while writer B's activity read is in flight and B records permanent checker_failed:
+    // - The pair MUST throw B's permanent failure (NOT TokenExpiredError),
+    // - Deferred project cleanups blocked by the expired token MUST be visible in the journal (cleanupDeferredError + warning),
+    // - Re-running runKeyStage after reauthentication MUST drain and delete BOTH orphaned projects & record checker_cleaned_up!
     {
       const env = makeTempEnv("fix-c-token-vs-perm-fail", "Update README prose only.\n");
       const fake = startFakeT3Server({
@@ -3317,6 +3319,7 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
       const client = new McpClient({ mcpUrl: fake.mcpUrl, token: fake.token });
       try {
         await client.initialize();
+        let tokenExpired = false;
         let resolveBWaitDone!: () => void;
         const bWaitDone = new Promise<void>((resolve) => {
           resolveBWaitDone = resolve;
@@ -3331,11 +3334,16 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
             const thread = fake.launchedThreads.find((t) => t.threadId === args.threadId);
             if (name === "t3_thread_wait" && thread?.title.includes("key_writer_a")) {
               await bWaitDone;
+              tokenExpired = true;
               resolveATokenFailed();
               throw new TokenExpiredError("token expired during A wait", { rpcName: "t3_thread_wait" });
             }
             if (name === "t3_thread_read" && args.view === "activity" && thread?.title.includes("key_writer_b")) {
               await aTokenFailed;
+              return client.callTool<T>(name, args);
+            }
+            if (tokenExpired && (name === "t3_project_delete" || name === "t3_project_list")) {
+              throw new TokenExpiredError("token expired during cleanup", { rpcName: name });
             }
             const res = await client.callTool<T>(name, args);
             if (name === "t3_thread_wait" && thread?.title.includes("key_writer_b")) {
@@ -3362,7 +3370,35 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
         }
         expect(caught).not.toBeInstanceOf(TokenExpiredError);
         expect((caught as Error).message).toMatch(/Invalid key_writer_b output/u);
+        // Both projects remain registered while token is expired, AND deferred cleanup is durably recorded + surfaced as warnings!
+        expect(fake.projects.size).toBe(2);
+        const midState = replayJournal(env.runPaths.journalPath).state;
+        const deferredCheckers = Object.values(midState.checkers).filter((c) => Boolean(c.cleanupDeferredError));
+        expect(deferredCheckers).toHaveLength(2);
+        expect(midState.warnings.filter((w) => w.includes("Deferred checker cleanup"))).toHaveLength(2);
+
+        // After reauthentication (fresh working client), retrying runKeyStage drains BOTH deferred cleanups first
+        // before rejecting the permanently failed attempt!
+        await expect(
+          runKeyStage({
+            runId: env.runPaths.runId,
+            runDir: env.runPaths.runDir,
+            repoRoot: env.repoDir,
+            baseSha: env.repo.baseSha,
+            expectedRequestSha256: env.requestSha256,
+            lock,
+            capabilities: DEFAULT_FAKE_CAPABILITIES,
+            client,
+            waitPollTimeoutMs: 25,
+          }),
+        ).rejects.toThrow(/already failed/u);
         expect(fake.projects.size).toBe(0);
+        expect(fake.deletedProjectIds).toHaveLength(2);
+        const afterReauth = replayJournal(env.runPaths.journalPath).state;
+        for (const rec of Object.values(afterReauth.checkers)) {
+          expect(rec.cleanedUp).toBe(true);
+          expect(rec.cleanupDeferredError).toBeUndefined();
+        }
       } finally {
         await client.close();
         fake.stop();

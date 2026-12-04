@@ -720,6 +720,7 @@ export interface WaitWithStallDetectionParams {
   readonly rewaitOnTimeout?: boolean;
   readonly signal?: AbortSignal;
   readonly now?: () => number;
+  readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly stage?: string;
   readonly timeoutMessage?: string;
 }
@@ -805,6 +806,8 @@ export async function waitWithStallDetection(
   const pollCapMs = params.pollCapMs ?? Math.min(15_000, totalTimeoutMs);
   const untilOutput = params.untilOutput ?? true;
   const now = params.now ?? Date.now;
+  const sleep = (ms: number): Promise<void> =>
+    params.sleep ? params.sleep(ms, params.signal) : sleepWithAbort(ms, params.signal, params.threadId, params.stage);
   const deadline = now() + totalTimeoutMs;
   let activeRunId = readOptionalTrimmedString(params.runId);
   let deadlineBounded = !rewaitOnTimeout;
@@ -906,15 +909,14 @@ export async function waitWithStallDetection(
       if (elapsedMs < 2_000) {
         const backoffMs = params.pollBackoffMs ?? Math.min(500, Math.max(10, pollCapMs));
         if (backoffMs > 0) {
-          await sleepWithAbort(backoffMs, params.signal, params.threadId, params.stage);
+          await sleep(backoffMs);
         }
       }
       continue;
     }
 
     deadlineBounded = true;
-    const isSyntheticImmediateTimeout = elapsedMs < Math.min(500, sliceMs * 0.5);
-    if (now() >= deadline || isSyntheticImmediateTimeout) {
+    const throwWaitTimeout = (): never => {
       const question =
         `Thread '${params.threadId}'${stageLabel} timed out after waiting for output (status=${effectiveStatus ?? "unknown"}, pendingRequestCount=${inspection.pendingRequestCount}). ` +
         `Inspect the thread in T3 Code and run \`fullsend resume <run-id>\` when ready.`;
@@ -930,6 +932,11 @@ export async function waitWithStallDetection(
           params.timeoutMessage ??
           `t3_thread_wait timed out for thread '${params.threadId}' (run=${activeRunId ?? "latest"}); run remains resumable.`,
       });
+    };
+
+    const isSyntheticImmediateTimeout = elapsedMs < Math.min(500, sliceMs * 0.5);
+    if (now() >= deadline || isSyntheticImmediateTimeout) {
+      throwWaitTimeout();
     }
 
     // Bounded backoff before next wait slice, capped to remaining deadline budget.
@@ -938,8 +945,11 @@ export async function waitWithStallDetection(
       const desiredBackoffMs = params.pollBackoffMs ?? Math.min(500, Math.max(50, remainingMs));
       const backoffMs = Math.min(remainingMs, desiredBackoffMs);
       if (backoffMs > 0) {
-        await sleepWithAbort(backoffMs, params.signal, params.threadId, params.stage);
+        await sleep(backoffMs);
       }
+    }
+    if (now() >= deadline) {
+      throwWaitTimeout();
     }
   }
 }

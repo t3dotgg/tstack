@@ -84,6 +84,7 @@ export type JournalEventType =
   | "checker_completed"
   | "checker_failed"
   | "checker_cleaned_up"
+  | "checker_cleanup_deferred"
   | "key_stage_decided"
   | "build_completed"
   | "proof_recorded"
@@ -194,6 +195,7 @@ export interface CheckerRunRecord {
   readonly completedSeq?: number;
   readonly output?: unknown;
   readonly error?: string;
+  readonly cleanupDeferredError?: string;
 }
 
 export type KeyStageDecision =
@@ -684,6 +686,7 @@ const VALID_EVENT_TYPES = new Set<string>([
   "checker_completed",
   "checker_failed",
   "checker_cleaned_up",
+  "checker_cleanup_deferred",
   "key_stage_decided",
   "build_completed",
   "proof_recorded",
@@ -1066,6 +1069,32 @@ function mergeCheckerRecord(
       ...(prev?.completedSeq !== undefined ? { completedSeq: prev.completedSeq } : {}),
       ...(prev?.output !== undefined ? { output: prev.output } : {}),
       ...(prev?.error !== undefined ? { error: prev.error } : {}),
+    };
+  }
+
+  if (entry.type === "checker_cleanup_deferred") {
+    return {
+      role: str("role", prev?.role ?? "")!,
+      briefId: str("briefId", prev?.briefId ?? "")!,
+      briefSha256: str("briefSha256", prev?.briefSha256 ?? "")!,
+      ...(requestSha256 ? { requestSha256 } : {}),
+      ...(baseSha ? { baseSha } : {}),
+      commitSha: str("commitSha", prev?.commitSha ?? "")!,
+      clientRequestId,
+      ...(projectId ? { projectId } : {}),
+      ...(checkoutDir ? { checkoutDir } : {}),
+      ...(threadId ? { threadId } : {}),
+      ...(threadRunId ? { threadRunId } : {}),
+      ...(modelSelection ? { modelSelection } : {}),
+      ...(provider ? { provider } : {}),
+      ...(model ? { model } : {}),
+      status: prev?.status ?? "started",
+      cleanedUp: prev?.cleanedUp ?? false,
+      startedSeq: prev?.startedSeq ?? entry.seq,
+      ...(prev?.completedSeq !== undefined ? { completedSeq: prev.completedSeq } : {}),
+      ...(prev?.output !== undefined ? { output: prev.output } : {}),
+      ...(prev?.error !== undefined ? { error: prev.error } : {}),
+      cleanupDeferredError: str("error", "checker cleanup deferred")!,
     };
   }
 
@@ -1781,9 +1810,17 @@ export function replayJournal(journalPath: string): ReplayResult {
       case "checker_started":
       case "checker_completed":
       case "checker_failed":
-      case "checker_cleaned_up": {
+      case "checker_cleaned_up":
+      case "checker_cleanup_deferred": {
         const clientRequestId = typeof p.clientRequestId === "string" ? p.clientRequestId : entry.transitionId;
         checkers[clientRequestId] = mergeCheckerRecord(checkers[clientRequestId], entry);
+        if (entry.type === "checker_cleanup_deferred") {
+          const rec = checkers[clientRequestId]!;
+          const target = rec.projectId ? `project=${rec.projectId}` : rec.checkoutDir ? `checkout=${rec.checkoutDir}` : clientRequestId;
+          addWarning(
+            `Deferred checker cleanup for ${clientRequestId} (${target}): ${rec.cleanupDeferredError ?? "cleanup failed"}; will retry on next authenticated run.`,
+          );
+        }
         break;
       }
       case "key_stage_decided": {

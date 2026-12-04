@@ -161,7 +161,8 @@ type CheckerJournalEvent =
   | "checker_started"
   | "checker_completed"
   | "checker_failed"
-  | "checker_cleaned_up";
+  | "checker_cleaned_up"
+  | "checker_cleanup_deferred";
 
 function appendNextCheckerJournal(
   journalPath: string,
@@ -756,6 +757,54 @@ async function cleanupCheckerResources(
   }
 }
 
+export function recordDeferredCheckerCleanup(
+  journalPath: string,
+  runId: string,
+  clientRequestId: string,
+  error: unknown,
+  fallback?: {
+    readonly role: CheckerRole;
+    readonly briefId: string;
+    readonly briefSha256: string;
+    readonly requestSha256: string;
+    readonly baseSha: string;
+    readonly commitSha: string;
+    readonly projectId?: string;
+    readonly checkoutDir?: string;
+    readonly modelSelection: ModelSelection;
+  },
+): void {
+  const rec = lookupExistingChecker(journalPath, clientRequestId);
+  const role = rec?.role ?? fallback?.role;
+  const briefId = rec?.briefId ?? fallback?.briefId;
+  const briefSha256 = rec?.briefSha256 ?? fallback?.briefSha256;
+  const commitSha = rec?.commitSha ?? fallback?.commitSha;
+  const modelSelection = rec?.modelSelection ?? fallback?.modelSelection;
+  if (!role || !briefId || !briefSha256 || !commitSha || !modelSelection) return;
+  const projectId = rec?.projectId ?? fallback?.projectId;
+  const checkoutDir = rec?.checkoutDir ?? fallback?.checkoutDir;
+  const errorMsg = error instanceof Error ? error.message : String(error);
+  try {
+    appendNextCheckerJournal(journalPath, runId, "checker_cleanup_deferred", clientRequestId, {
+      role,
+      briefId,
+      briefSha256,
+      requestSha256: rec?.requestSha256 ?? fallback?.requestSha256 ?? "",
+      baseSha: rec?.baseSha ?? fallback?.baseSha ?? commitSha,
+      commitSha,
+      clientRequestId,
+      ...(projectId ? { projectId } : {}),
+      ...(checkoutDir ? { checkoutDir } : {}),
+      modelSelection,
+      provider: modelSelection.provider,
+      model: modelSelection.model,
+      error: errorMsg,
+    });
+  } catch {
+    // Never mask primary error if journal write fails.
+  }
+}
+
 export async function cleanupRetainedChecker(
   client: McpToolCaller,
   journalPath: string,
@@ -766,20 +815,25 @@ export async function cleanupRetainedChecker(
   if (!rec || rec.cleanedUp) return;
   if (!rec.projectId && !rec.checkoutDir) return;
   if (!rec.modelSelection) return;
-  const projectId =
-    rec.projectId ?? (rec.checkoutDir ? (await findProjectByWorkspaceRoot(client, rec.checkoutDir)) ?? undefined : undefined);
-  await cleanupCheckerResources(client, journalPath, runId, clientRequestId, {
-    role: rec.role,
-    briefId: rec.briefId,
-    briefSha256: rec.briefSha256,
-    requestSha256: rec.requestSha256 ?? "",
-    baseSha: rec.baseSha ?? rec.commitSha,
-    commitSha: rec.commitSha,
-    projectId,
-    checkoutDir: rec.checkoutDir,
-    modelSelection: rec.modelSelection,
-    shouldJournal: true,
-  });
+  try {
+    const projectId =
+      rec.projectId ?? (rec.checkoutDir ? (await findProjectByWorkspaceRoot(client, rec.checkoutDir)) ?? undefined : undefined);
+    await cleanupCheckerResources(client, journalPath, runId, clientRequestId, {
+      role: rec.role,
+      briefId: rec.briefId,
+      briefSha256: rec.briefSha256,
+      requestSha256: rec.requestSha256 ?? "",
+      baseSha: rec.baseSha ?? rec.commitSha,
+      commitSha: rec.commitSha,
+      projectId,
+      checkoutDir: rec.checkoutDir,
+      modelSelection: rec.modelSelection,
+      shouldJournal: true,
+    });
+  } catch (err) {
+    recordDeferredCheckerCleanup(journalPath, runId, clientRequestId, err);
+    throw err;
+  }
 }
 
 export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRole[R]>(
@@ -1161,8 +1215,23 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
       } catch (err) {
         cleanupError = err;
       }
-      if (cleanupError && primaryError === undefined) {
-        throw cleanupError;
+      if (cleanupError) {
+        if (primaryError === undefined) {
+          throw cleanupError;
+        }
+        if (preparedJournaled || startedJournaled) {
+          recordDeferredCheckerCleanup(journalPath, params.runId, clientRequestId, cleanupError, {
+            role,
+            briefId: brief.briefId,
+            briefSha256: brief.briefSha256,
+            requestSha256: brief.requestSha256,
+            baseSha: effectiveBaseSha,
+            commitSha,
+            projectId,
+            checkoutDir,
+            modelSelection: pinnedModelSelection,
+          });
+        }
       }
     }
   }

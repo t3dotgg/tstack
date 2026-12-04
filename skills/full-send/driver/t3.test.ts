@@ -684,6 +684,54 @@ describe("full-send driver T3 client (offline)", () => {
       expect(stall.runId).toBe("run-idle");
     }
 
+    // S4a-backoff: When default backoff consumes the entire remaining idle-output deadline, stop immediately BEFORE
+    // issuing a second t3_thread_wait or t3_thread_read after the deadline has elapsed!
+    {
+      let nowMs = 1_000;
+      const rpcCalls: string[] = [];
+      const sleepDurations: number[] = [];
+      let caught: unknown;
+      try {
+        await waitWithStallDetection(
+          {
+            async callTool(name) {
+              rpcCalls.push(name);
+              if (name === "t3_thread_wait") {
+                nowMs += 30;
+                return { threadId: "t-idle-backoff", runId: "run-idle", status: "completed", timedOut: true, output: null };
+              }
+              return {
+                thread: { status: "completed", latestRunId: "run-idle", activeRunId: null, pendingRequestCount: 0 },
+                recentRuns: [{ runId: "run-idle", ordinal: 1, status: "completed" }],
+              };
+            },
+          },
+          {
+            threadId: "t-idle-backoff",
+            runId: "run-idle",
+            untilOutput: true,
+            timeoutMs: 50,
+            pollCapMs: 30,
+            now: () => nowMs,
+            sleep: async (ms) => {
+              sleepDurations.push(ms);
+              nowMs += ms;
+            },
+            stage: "checker:reviewer",
+          },
+        );
+      } catch (err) {
+        caught = err;
+      }
+      expect(rpcCalls).toEqual(["t3_thread_wait", "t3_thread_read"]);
+      expect(sleepDurations).toEqual([20]);
+      expect(nowMs).toBe(1_050);
+      expect(caught).toBeInstanceOf(ThreadStalledError);
+      const stall = caught as ThreadStalledError;
+      expect(stall.stopReason).toBe("wait_timeout");
+      expect(stall.threadStatus).toBe("completed");
+    }
+
     // S4b: Completed run awaiting output while a follow-up run is still active on the thread (activeRunId !== null)
     // MUST keep re-waiting rather than throwing wait_timeout prematurely!
     {
