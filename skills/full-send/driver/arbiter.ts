@@ -1,11 +1,14 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { assembleBrief } from "./brief.ts";
+import { assembleBrief, verifyBriefIntegrity } from "./brief.ts";
 import { runChecker } from "./checker.ts";
 import {
   appendNextJournalEntry,
+  applyCategoryGeneralRulePolicy,
   type ArbiterRulingRecord,
   type CheckerRunRecord,
+  computeCategoryStateBeforeSeq,
+  type DowngradedFindingRecord,
   parseJournalFile,
   type RecordedDecisionRecord,
   repairJournalTail,
@@ -18,8 +21,11 @@ import {
   type ArbiterOutput,
   type ArbiterPrecedentCitation,
   type BuilderFindingResponse,
+  buildGeneralRuleBuilderInstruction,
   formatPrecedentCitation,
   FULL_SHA_RE,
+  MISSING_GENERAL_RULE_CATEGORY,
+  normalizeCategorySlug,
   type ReviewerFinding,
   validateCheckerOutput,
 } from "./schemas.ts";
@@ -336,7 +342,20 @@ function rulingMatchesCompletedChecker(
     return false;
   }
   try {
-    const validated = validateCheckerOutput("arbiter", checker.output);
+    // S6: Accept legacy pre-Fix-G stored arbiter receipts that predate the required 'category' field
+    // while strictly validating 'category' whenever present on stored or newly submitted outputs.
+    const rawOutput =
+      typeof checker.output === "object" &&
+      checker.output !== null &&
+      !Array.isArray(checker.output) &&
+      !("category" in checker.output) &&
+      (ruling.category === undefined || ruling.category === "uncategorized")
+        ? { ...(checker.output as Record<string, unknown>), category: "uncategorized" }
+        : checker.output;
+    const validated = validateCheckerOutput("arbiter", rawOutput);
+    if (ruling.category !== undefined && validated.category !== ruling.category) {
+      return false;
+    }
     return (
       validated.ruling === ruling.ruling &&
       validated.agrees_with === ruling.agreesWith &&
@@ -426,17 +445,30 @@ export function filterSettledDismissals(
   return { activeFindings, settledFindings };
 }
 
+export function isArbiterRulingDowngraded(
+  ruling: Pick<ArbiterRulingRecord, "round" | "findingId">,
+  downgradedFindings?: ReadonlyArray<DowngradedFindingRecord>,
+): boolean {
+  return Boolean(
+    downgradedFindings?.some(
+      (d) => d.stage === "arbiter" && d.round === ruling.round && d.findingId === ruling.findingId,
+    ),
+  );
+}
+
 export function findUpheldRulingOnHead(
   finding: Pick<ReviewerFinding, "id" | "file" | "line" | "summary">,
   headSha: string,
   arbiterRulings: ReadonlyArray<ArbiterRulingRecord>,
+  downgradedFindings?: ReadonlyArray<DowngradedFindingRecord>,
 ): ArbiterRulingRecord | undefined {
   const key = computeFindingKey(finding);
   return arbiterRulings.find(
     (r) =>
       r.headSha === headSha &&
       (r.outcome === "upheld" || r.outcome === "decided_for_reviewer") &&
-      r.findingKey === key,
+      r.findingKey === key &&
+      !isArbiterRulingDowngraded(r, downgradedFindings),
   );
 }
 
@@ -465,6 +497,7 @@ function formatDisputedFindingContext(finding: ReviewerFinding, findingKey: stri
     `- Finding ID: \`${finding.id}\``,
     `- Canonical finding key: \`${findingKey}\``,
     `- Severity: \`${finding.severity}\``,
+    `- Category: \`${finding.category}\``,
     `- Location: \`${loc}\``,
     `- Reviewer summary: ${finding.summary}`,
   ];
@@ -549,32 +582,84 @@ export async function runArbiter(params: RunArbiterParams): Promise<RunArbiterRe
 
   const existingState = readJournalIfPresent(journalPath);
   if (existingState) {
-    const priorUpheld = findUpheldRulingOnHead(params.finding, params.headSha, existingState.arbiterRulings);
+    const priorUpheld = findUpheldRulingOnHead(
+      params.finding,
+      params.headSha,
+      existingState.arbiterRulings,
+      existingState.downgradedFindings,
+    );
     if (priorUpheld) {
       throw new UpheldBlockerRedisputeError(params.finding.id, findingKey, params.headSha);
     }
   }
 
-  const briefId = `arbiter-r${params.round}-${idSlug}-${params.headSha.slice(0, 12)}`;
-  const brief = assembleBrief({
-    runDir: params.runDir,
-    requestPath,
-    expectedRequestSha256: params.expectedRequestSha256,
-    role: "arbiter",
-    briefId,
-    baseSha: params.baseSha,
-    headSha: params.headSha,
-    diffCommand: params.diffCommand,
-    proofSummary: params.proofSummary,
-    sweepGroups: params.sweepGroups,
-    integrityRulings: params.integrityRulings,
-    findingContext: formatDisputedFindingContext(params.finding, findingKey, params.round),
-    // Builder's dispute reason goes STRICTLY under "## Builder's claims: unverified, challenge them".
-    builderClaims: `Builder dispute for finding [${params.finding.id}] (${findingKey}): ${builderReason}`,
-    extraInstructions: buildArbiterExtraInstructions(),
-  });
-
   const clientRequestId = `fullsend:${params.runId}:arbiter:round-${params.round}:${idSlug}:${params.headSha}`;
+  const briefId = `arbiter-r${params.round}-${idSlug}-${params.headSha.slice(0, 12)}`;
+  const existingChecker =
+    existingState?.checkers[clientRequestId] ??
+    Object.values(existingState?.checkers ?? {}).find(
+      (c) =>
+        c.role === "arbiter" &&
+        c.status === "completed" &&
+        (c.clientRequestId === clientRequestId || c.clientRequestId.startsWith(`${clientRequestId}:`)),
+    );
+  let briefRef: {
+    readonly briefId: string;
+    readonly briefPath: string;
+    readonly briefSha256: string;
+    readonly requestSha256: string;
+  };
+  if (
+    existingChecker?.role === "arbiter" &&
+    existingChecker.briefId &&
+    existingChecker.briefSha256 &&
+    existsSync(join(params.runDir, "briefs", `${existingChecker.briefId}.md`))
+  ) {
+    const recordedBriefPath = join(params.runDir, "briefs", `${existingChecker.briefId}.md`);
+    const verified = verifyBriefIntegrity({
+      briefPath: recordedBriefPath,
+      expectedBriefSha256: existingChecker.briefSha256,
+      requestPath,
+      expectedRequestSha256: params.expectedRequestSha256,
+      role: "arbiter",
+    });
+    if (verified.baseSha !== params.baseSha || verified.headSha !== params.headSha) {
+      throw new Error(
+        `Recorded arbiter brief '${existingChecker.briefId}' SHAs (${verified.baseSha}/${verified.headSha ?? "none"}) disagree with requested (${params.baseSha}/${params.headSha}).`,
+      );
+    }
+    briefRef = {
+      briefId: existingChecker.briefId,
+      briefPath: recordedBriefPath,
+      briefSha256: existingChecker.briefSha256,
+      requestSha256: verified.requestSha256,
+    };
+  } else {
+    const assembled = assembleBrief({
+      runDir: params.runDir,
+      requestPath,
+      expectedRequestSha256: params.expectedRequestSha256,
+      role: "arbiter",
+      briefId,
+      baseSha: params.baseSha,
+      headSha: params.headSha,
+      diffCommand: params.diffCommand,
+      proofSummary: params.proofSummary,
+      sweepGroups: params.sweepGroups,
+      integrityRulings: params.integrityRulings,
+      findingContext: formatDisputedFindingContext(params.finding, findingKey, params.round),
+      // Builder's dispute reason goes STRICTLY under "## Builder's claims: unverified, challenge them".
+      builderClaims: `Builder dispute for finding [${params.finding.id}] (${findingKey}): ${builderReason}`,
+      extraInstructions: buildArbiterExtraInstructions(),
+    });
+    briefRef = {
+      briefId: assembled.briefId,
+      briefPath: assembled.briefPath,
+      briefSha256: assembled.briefSha256,
+      requestSha256: assembled.requestSha256,
+    };
+  }
+
   const checked = await runChecker({
     runId: params.runId,
     runDir: params.runDir,
@@ -585,12 +670,7 @@ export async function runArbiter(params: RunArbiterParams): Promise<RunArbiterRe
     role: "arbiter",
     commitSha: params.headSha,
     baseSha: params.baseSha,
-    brief: {
-      briefId: brief.briefId,
-      briefPath: brief.briefPath,
-      briefSha256: brief.briefSha256,
-      requestSha256: brief.requestSha256,
-    },
+    brief: briefRef,
     lock: params.lock,
     capabilities: params.capabilities,
     client: params.client,
@@ -622,11 +702,12 @@ export async function runArbiter(params: RunArbiterParams): Promise<RunArbiterRe
       arbiterFamily: families.arbiterFamily,
       builderFamily: families.builderFamily,
       reviewerFamily: families.reviewerFamily,
-      briefId: brief.briefId,
-      briefSha256: brief.briefSha256,
+      briefId: briefRef.briefId,
+      briefSha256: briefRef.briefSha256,
       clientRequestId: checked.clientRequestId,
       ruling: checked.output.ruling,
       agreesWith: checked.output.agrees_with,
+      category: checked.output.category,
       precedentEstablishesReading: checked.output.precedent_establishes_reading,
       precedentCited: checked.output.precedent_cited,
       reversible: checked.output.reversible,
@@ -648,11 +729,12 @@ export async function runArbiter(params: RunArbiterParams): Promise<RunArbiterRe
     arbiterFamily: families.arbiterFamily,
     builderFamily: families.builderFamily,
     reviewerFamily: families.reviewerFamily,
-    briefId: brief.briefId,
-    briefSha256: brief.briefSha256,
+    briefId: briefRef.briefId,
+    briefSha256: briefRef.briefSha256,
     clientRequestId: checked.clientRequestId,
     ruling: checked.output.ruling,
     agreesWith: checked.output.agrees_with,
+    category: checked.output.category,
     precedentEstablishesReading: checked.output.precedent_establishes_reading,
     precedentCited: checked.output.precedent_cited,
     reversible: checked.output.reversible,
@@ -672,7 +754,7 @@ export async function runArbiter(params: RunArbiterParams): Promise<RunArbiterRe
     rulingRecord,
     ...(decisionRecord ? { decisionRecord } : {}),
     evaluated,
-    briefSha256: brief.briefSha256,
+    briefSha256: briefRef.briefSha256,
     replayed: false,
   };
 }
@@ -765,11 +847,13 @@ export type ResolveDisputesResult =
       readonly fixFindingIds: ReadonlyArray<string>;
       readonly rulings: ReadonlyArray<ArbiterRulingRecord>;
       readonly decisions: ReadonlyArray<RecordedDecisionRecord>;
+      readonly generalRuleInstruction?: string;
     }
   | {
       readonly action: "dismissed_all";
       readonly rulings: ReadonlyArray<ArbiterRulingRecord>;
       readonly decisions: ReadonlyArray<RecordedDecisionRecord>;
+      readonly generalRuleInstruction?: string;
     }
   | {
       readonly action: "stop";
@@ -777,6 +861,7 @@ export type ResolveDisputesResult =
       readonly details: Readonly<Record<string, unknown>>;
       readonly rulings: ReadonlyArray<ArbiterRulingRecord>;
       readonly decisions: ReadonlyArray<RecordedDecisionRecord>;
+      readonly generalRuleInstruction?: string;
     };
 
 export async function resolveDisputesWithArbiter(params: ResolveDisputesParams): Promise<ResolveDisputesResult> {
@@ -785,8 +870,9 @@ export async function resolveDisputesWithArbiter(params: ResolveDisputesParams):
   const initialState = readJournalIfPresent(journalPath);
   const existingRulings = initialState?.arbiterRulings ?? [];
   const existingDecisions = initialState?.decisionsMade ?? [];
+  const existingDowngrades = initialState?.downgradedFindings ?? [];
 
-  // Reject any attempt to re-dispute a blocker that was already upheld on this head in an earlier round.
+  // Reject any attempt to re-dispute a blocker that was already upheld (and not downgraded) on this head in an earlier round.
   for (const item of params.disputedBlockers) {
     const key = computeFindingKey(item.finding);
     const earlierUpheld = existingRulings.find(
@@ -794,7 +880,8 @@ export async function resolveDisputesWithArbiter(params: ResolveDisputesParams):
         r.round < params.round &&
         r.headSha === params.headSha &&
         (r.outcome === "upheld" || r.outcome === "decided_for_reviewer") &&
-        r.findingKey === key,
+        r.findingKey === key &&
+        !isArbiterRulingDowngraded(r, existingDowngrades),
     );
     if (earlierUpheld) {
       throw new UpheldBlockerRedisputeError(item.finding.id, key, params.headSha);
@@ -804,6 +891,7 @@ export async function resolveDisputesWithArbiter(params: ResolveDisputesParams):
   const rulings: ArbiterRulingRecord[] = [];
   const decisions: RecordedDecisionRecord[] = [];
   const upheldFindingIds: string[] = [];
+  const newlyTriggeredCategories = new Set<string>();
 
   for (const item of params.disputedBlockers) {
     const replayedRuling = existingRulings.find(
@@ -832,6 +920,7 @@ export async function resolveDisputesWithArbiter(params: ResolveDisputesParams):
         {
           ruling: replayedRuling.ruling,
           agrees_with: replayedRuling.agreesWith,
+          category: replayedRuling.category ?? "uncategorized",
           precedent_establishes_reading: replayedRuling.precedentEstablishesReading,
           precedent_cited: replayedRuling.precedentCited,
           reversible: replayedRuling.reversible,
@@ -883,6 +972,81 @@ export async function resolveDisputesWithArbiter(params: ResolveDisputesParams):
     rulings.push(rulingRecord);
     if (decisionRecord) decisions.push(decisionRecord);
 
+    // S2 + S3: Apply category threshold policy to counted arbiter rulings whose category differs from
+    // the underlying reviewer finding, EXCEPT when the underlying finding is 'missing-general-rule' (never
+    // downgraded). Mandatory owner stops (stopForOwner) are ALWAYS preserved independently of category count.
+    let downgradedByCategory = false;
+    const arbiterCategory = rulingRecord.category ? normalizeCategorySlug(rulingRecord.category) : "";
+    const findingCategory = normalizeCategorySlug(rulingRecord.finding.category);
+    if (
+      arbiterCategory &&
+      arbiterCategory !== findingCategory &&
+      findingCategory !== MISSING_GENERAL_RULE_CATEGORY
+    ) {
+      const priorCat = computeCategoryStateBeforeSeq(journalPath, rulingRecord.recordedSeq);
+      const policy = applyCategoryGeneralRulePolicy({
+        priorCounts: priorCat.counts,
+        alreadyTriggered: priorCat.triggeredCategories,
+        items: [
+          {
+            id: rulingRecord.findingId,
+            category: arbiterCategory,
+            blocking: evaluated.mustFix && !evaluated.stopForOwner,
+            originalSeverity: rulingRecord.ruling,
+          },
+        ],
+      });
+      const existingTids = new Set(
+        existsSync(journalPath) ? parseJournalFile(journalPath).entries.map((e) => e.transitionId) : [],
+      );
+      for (const trig of policy.newlyTriggered) {
+        newlyTriggeredCategories.add(trig.category);
+        const tid = `${params.runId}:category-rule:${trig.category}`;
+        if (!existingTids.has(tid)) {
+          appendNextJournalEntry(journalPath, {
+            runId: params.runId,
+            type: "category_general_rule_triggered",
+            stage: "arbiter",
+            transitionId: tid,
+            payload: {
+              category: trig.category,
+              count: trig.count,
+              round: params.round,
+              headSha: params.headSha,
+            },
+          });
+          existingTids.add(tid);
+        }
+      }
+      for (const dg of policy.downgraded) {
+        downgradedByCategory = true;
+        const tid = `${params.runId}:arbiter:round-${params.round}:downgrade:${dg.findingId}`;
+        if (!existingTids.has(tid)) {
+          appendNextJournalEntry(journalPath, {
+            runId: params.runId,
+            type: "finding_category_downgraded",
+            stage: "arbiter",
+            transitionId: tid,
+            payload: {
+              category: dg.category,
+              count: dg.count,
+              round: params.round,
+              headSha: params.headSha,
+              findingId: dg.findingId,
+              originalSeverity: dg.originalSeverity,
+              downgradedSeverity: "nit",
+            },
+          });
+          existingTids.add(tid);
+        }
+      }
+    }
+
+    const arbiterGeneralRuleInstruction =
+      newlyTriggeredCategories.size > 0
+        ? buildGeneralRuleBuilderInstruction([...newlyTriggeredCategories])
+        : undefined;
+
     if (evaluated.stopForOwner) {
       return {
         action: "stop",
@@ -902,10 +1066,16 @@ export async function resolveDisputesWithArbiter(params: ResolveDisputesParams):
           reason: rulingRecord.reason,
           stopReasons: evaluated.stopReasons,
           ownerQuestion: buildOwnerQuestion(rulingRecord, evaluated.stopReasons),
+          ...(arbiterGeneralRuleInstruction ? { generalRuleInstruction: arbiterGeneralRuleInstruction } : {}),
         },
         rulings,
         decisions,
+        ...(arbiterGeneralRuleInstruction ? { generalRuleInstruction: arbiterGeneralRuleInstruction } : {}),
       };
+    }
+
+    if (downgradedByCategory) {
+      continue;
     }
 
     if (evaluated.mustFix) {
@@ -913,17 +1083,24 @@ export async function resolveDisputesWithArbiter(params: ResolveDisputesParams):
     }
   }
 
+  const finalGeneralRuleInstruction =
+    newlyTriggeredCategories.size > 0
+      ? buildGeneralRuleBuilderInstruction([...newlyTriggeredCategories])
+      : undefined;
+
   if (upheldFindingIds.length > 0) {
     return {
       action: "fix",
       fixFindingIds: upheldFindingIds,
       rulings,
       decisions,
+      ...(finalGeneralRuleInstruction ? { generalRuleInstruction: finalGeneralRuleInstruction } : {}),
     };
   }
   return {
     action: "dismissed_all",
     rulings,
     decisions,
+    ...(finalGeneralRuleInstruction ? { generalRuleInstruction: finalGeneralRuleInstruction } : {}),
   };
 }

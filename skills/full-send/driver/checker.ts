@@ -1601,7 +1601,18 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
       commitSha,
       pinnedModelSelection,
     );
-    const validated = validateOutput(existing.output);
+    // S6: Accept legacy pre-Fix-G cached arbiter receipts missing 'category' while requiring
+    // 'category' on all new submissions.
+    const cachedOutput =
+      role === "arbiter" &&
+      !params.validateOutputOverride &&
+      typeof existing.output === "object" &&
+      existing.output !== null &&
+      !Array.isArray(existing.output) &&
+      !("category" in existing.output)
+        ? { ...(existing.output as Record<string, unknown>), category: "uncategorized" }
+        : existing.output;
+    const validated = validateOutput(cachedOutput);
     if (role === "reviewer" || !params.validateOutputOverride) {
       assertOutputMatchesBoundShas(role, validated as unknown as CheckerOutputByRole[CheckerRole], effectiveBaseSha, commitSha);
     }

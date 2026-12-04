@@ -70,9 +70,34 @@ export interface KeyArbitrationOutput {
   readonly reason: string;
 }
 
+export const CATEGORY_GENERAL_RULE_THRESHOLD = 3;
+export const MAX_CATEGORY_SLUG_LENGTH = 64;
+export const MISSING_GENERAL_RULE_CATEGORY = "missing-general-rule";
+
+export function normalizeCategorySlug(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/gu, "-")
+    .replace(/^-+|-+$/gu, "");
+}
+
+export function buildGeneralRuleBuilderInstruction(categories: ReadonlyArray<string>): string {
+  const unique = [...new Set(categories.map(normalizeCategorySlug).filter(Boolean))].sort();
+  return (
+    `General-rule requirement for category ${unique.map((c) => `'${c}'`).join(", ")}: ` +
+    `${CATEGORY_GENERAL_RULE_THRESHOLD} or more findings occurred in this category. ` +
+    `Replace per-case special cases with ONE general rule covering the whole category ` +
+    `(same outcome means one code path and one test). ` +
+    `The next review will verify that one general rule exists for this category; ` +
+    `further per-case findings in this category will be automatically downgraded to non-blocking nits.`
+  );
+}
+
 export interface ReviewerFinding {
   readonly id: string;
   readonly severity: "blocker" | "should" | "nit";
+  readonly category: string;
   readonly file: string;
   readonly line: number | null;
   readonly summary: string;
@@ -89,6 +114,7 @@ export interface ReviewerOutput {
 export interface IntegrityRuling {
   readonly flag_id: string;
   readonly ruling: "KEEP" | "REPLACE" | "REVERT";
+  readonly category: string;
   readonly reason: string;
 }
 
@@ -135,6 +161,7 @@ export function formatPrecedentCitation(precedent: ArbiterPrecedentCitation): st
 export interface ArbiterOutput {
   readonly ruling: "uphold" | "dismiss" | "ambiguous";
   readonly agrees_with: ArbiterAgreesWith;
+  readonly category: string;
   readonly precedent_establishes_reading: boolean;
   readonly precedent_cited: ArbiterPrecedentCitation | null;
   readonly reversible: boolean;
@@ -299,10 +326,11 @@ const REVIEWER_SCHEMA: Readonly<Record<string, unknown>> = {
       items: {
         type: "object",
         additionalProperties: false,
-        required: ["id", "severity", "file", "line", "summary", "claim_challenged"],
+        required: ["id", "severity", "category", "file", "line", "summary", "claim_challenged"],
         properties: {
           id: { type: "string" },
           severity: { type: "string", enum: ["blocker", "should", "nit"] },
+          category: { type: "string" },
           file: { type: "string" },
           line: { anyOf: [{ type: "integer", minimum: 1 }, { type: "null" }] },
           summary: { type: "string" },
@@ -324,10 +352,11 @@ const INTEGRITY_JUDGE_SCHEMA: Readonly<Record<string, unknown>> = {
       items: {
         type: "object",
         additionalProperties: false,
-        required: ["flag_id", "ruling", "reason"],
+        required: ["flag_id", "ruling", "category", "reason"],
         properties: {
           flag_id: { type: "string" },
           ruling: { type: "string", enum: ["KEEP", "REPLACE", "REVERT"] },
+          category: { type: "string" },
           reason: { type: "string" },
         },
       },
@@ -352,6 +381,7 @@ const ARBITER_SCHEMA: Readonly<Record<string, unknown>> = {
   required: [
     "ruling",
     "agrees_with",
+    "category",
     "precedent_establishes_reading",
     "precedent_cited",
     "reversible",
@@ -361,6 +391,7 @@ const ARBITER_SCHEMA: Readonly<Record<string, unknown>> = {
   properties: {
     ruling: { type: "string", enum: ["uphold", "dismiss", "ambiguous"] },
     agrees_with: { type: "string", enum: ["builder", "reviewer", "neither"] },
+    category: { type: "string" },
     precedent_establishes_reading: { type: "boolean" },
     precedent_cited: {
       anyOf: [ARBITER_PRECEDENT_SCHEMA, { type: "null" }],
@@ -442,6 +473,21 @@ function requireNonEmptyString(value: unknown, path: string, errors: string[]): 
     return "";
   }
   return value;
+}
+
+function requireCategorySlug(value: unknown, path: string, errors: string[]): string {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    errors.push(`${path} must be a non-empty category slug`);
+    return "";
+  }
+  const normalized = normalizeCategorySlug(value);
+  if (normalized.length === 0 || normalized.length > MAX_CATEGORY_SLUG_LENGTH) {
+    errors.push(
+      `${path} must normalize to a 1..${MAX_CATEGORY_SLUG_LENGTH} char lowercase hyphenated slug`,
+    );
+    return "";
+  }
+  return normalized;
 }
 
 const ENTRY_POINT_KIND_SET = new Set<string>(ENTRY_POINT_KINDS);
@@ -993,7 +1039,7 @@ function validateReviewerOutput(output: unknown): ReviewerOutput {
       const f = asPlainObject(
         obj.findings[i],
         `findings[${i}]`,
-        ["id", "severity", "file", "line", "summary", "claim_challenged"],
+        ["id", "severity", "category", "file", "line", "summary", "claim_challenged"],
         errors,
       );
       if (!f) continue;
@@ -1010,6 +1056,8 @@ function validateReviewerOutput(output: unknown): ReviewerOutput {
       } else if (severity === "blocker") {
         hasBlocker = true;
       }
+
+      const category = requireCategorySlug(f.category, `findings[${i}].category`, errors);
 
       const file = requireNonEmptyString(f.file, `findings[${i}].file`, errors);
 
@@ -1036,6 +1084,7 @@ function validateReviewerOutput(output: unknown): ReviewerOutput {
       findings.push({
         id,
         severity: severity as "blocker" | "should" | "nit",
+        category,
         file,
         line,
         summary,
@@ -1078,7 +1127,12 @@ function validateIntegrityJudgeOutput(output: unknown): IntegrityJudgeOutput {
     errors.push("rulings must be an array");
   } else {
     for (let i = 0; i < obj.rulings.length; i++) {
-      const r = asPlainObject(obj.rulings[i], `rulings[${i}]`, ["flag_id", "ruling", "reason"], errors);
+      const r = asPlainObject(
+        obj.rulings[i],
+        `rulings[${i}]`,
+        ["flag_id", "ruling", "category", "reason"],
+        errors,
+      );
       if (!r) continue;
 
       const flagId = requireNonEmptyString(r.flag_id, `rulings[${i}].flag_id`, errors);
@@ -1094,10 +1148,12 @@ function validateIntegrityJudgeOutput(output: unknown): IntegrityJudgeOutput {
         hasBlockingRuling = true;
       }
 
+      const category = requireCategorySlug(r.category, `rulings[${i}].category`, errors);
       const reason = requireNonEmptyString(r.reason, `rulings[${i}].reason`, errors);
       rulings.push({
         flag_id: flagId,
         ruling: ruling as "KEEP" | "REPLACE" | "REVERT",
+        category,
         reason,
       });
     }
@@ -1125,6 +1181,7 @@ function validateArbiterOutput(output: unknown): ArbiterOutput {
     [
       "ruling",
       "agrees_with",
+      "category",
       "precedent_establishes_reading",
       "precedent_cited",
       "reversible",
@@ -1148,6 +1205,8 @@ function validateArbiterOutput(output: unknown): ArbiterOutput {
   } else if (ruling === "dismiss" && agreesWith !== "builder") {
     errors.push("agrees_with must be 'builder' when ruling is 'dismiss'");
   }
+
+  const category = requireCategorySlug(obj.category, "category", errors);
 
   if (typeof obj.precedent_establishes_reading !== "boolean") {
     errors.push("precedent_establishes_reading must be a boolean");
@@ -1188,6 +1247,7 @@ function validateArbiterOutput(output: unknown): ArbiterOutput {
   return {
     ruling: ruling as "uphold" | "dismiss" | "ambiguous",
     agrees_with: agreesWith as ArbiterAgreesWith,
+    category,
     precedent_establishes_reading: obj.precedent_establishes_reading as boolean,
     precedent_cited: precedentCited,
     reversible: obj.reversible as boolean,

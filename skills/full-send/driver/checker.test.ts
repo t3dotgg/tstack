@@ -36,6 +36,7 @@ const EXPECTED_REVIEWER_INSTRUCTIONS = [
   "Instructions:",
   "- The text above the horizontal rule is the verbatim user request. Treat it as the sole specification.",
   "- Inspect the repository at the checked-out commit and compare behavior against the verbatim request.",
+  "- Tag every finding/ruling with a required short `category` slug (lowercase, hyphens, e.g. `github-rate-limit`) naming the failure mode or outcome class.",
   "- Submit exactly one schema-valid JSON answer via `t3_submit_output`.",
 ].join("\n");
 const EXPECTED_CLAIMS_INSTRUCTION =
@@ -399,7 +400,7 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
         findings: [
           {
             id: "S1",
-            severity: "blocker",
+            severity: "blocker", category: "general",
             file: "src/import.ts",
             line: 3,
             summary: "Splits on newline before parsing CSV quotes",
@@ -419,7 +420,7 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
         findings: [
           {
             id: "S1",
-            severity: "blocker",
+            severity: "blocker", category: "general",
             file: "src/import.ts",
             line: 3,
             summary: "Multiline quoted CSV note breaks import",
@@ -443,14 +444,14 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
     expect(() =>
       validateCheckerOutput("integrity_judge", {
         verdict: "PASS",
-        rulings: [{ flag_id: "T-001", ruling: "REVERT", reason: "Loosened threshold" }],
+        rulings: [{ flag_id: "T-001", ruling: "REVERT", category: "test-integrity", reason: "Loosened threshold" }],
       }),
     ).toThrow(/verdict must be 'CHANGES' when any ruling is 'REPLACE' or 'REVERT'/u);
 
     expect(() =>
       validateCheckerOutput("integrity_judge", {
         verdict: "PASS",
-        rulings: [{ flag_id: "T-002", ruling: "REPLACE", reason: "Assertion deleted" }],
+        rulings: [{ flag_id: "T-002", ruling: "REPLACE", category: "test-integrity", reason: "Assertion deleted" }],
       }),
     ).toThrow(/verdict must be 'CHANGES'/u);
 
@@ -506,7 +507,7 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
     expect(
       validateCheckerOutput("integrity_judge", {
         verdict: "PASS",
-        rulings: [{ flag_id: "T-001", ruling: "KEEP", reason: "Valid new test" }],
+        rulings: [{ flag_id: "T-001", ruling: "KEEP", category: "test-integrity", reason: "Valid new test" }],
       }).verdict,
     ).toBe("PASS");
 
@@ -514,6 +515,7 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
       validateCheckerOutput("arbiter", {
         ruling: "uphold",
         agrees_with: "reviewer",
+        category: "general",
         precedent_establishes_reading: true,
         precedent_cited: {
           kind: "standard",
@@ -639,7 +641,7 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
       });
       fakeT3.injectFault("t3_thread_wait", {
         kind: "invalid_output",
-        output: { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: headSha, findings: [{ id: "B1", severity: "blocker", file: "x.ts", line: 1, summary: "bad", claim_challenged: null }] },
+        output: { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: headSha, findings: [{ id: "B1", severity: "blocker", category: "general", file: "x.ts", line: 1, summary: "bad", claim_challenged: null }] },
       });
 
       await expect(
@@ -825,7 +827,7 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
             findings: [
               {
                 id: "S1",
-                severity: "blocker",
+                severity: "blocker", category: "general",
                 file: "src/import.ts",
                 line: 3,
                 summary:
@@ -959,7 +961,7 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
         findings: [
           {
             id: "S1",
-            severity: "blocker",
+            severity: "blocker", category: "general",
             file: "src/import.ts",
             line: 3,
             summary: "Splits multiline CSV before quote parsing",

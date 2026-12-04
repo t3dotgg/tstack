@@ -23,7 +23,9 @@ import { CheckerRunawayError, cleanupRetainedChecker, reconcileCappedChecker, ru
 import { runJsonProtocolCommand, verifyRunnerShimOnCommit } from "./grader.ts";
 import {
   appendNextJournalEntry,
+  applyCategoryGeneralRulePolicy,
   type ArbiterRulingRecord,
+  computeCategoryStateBeforeSeq,
   type KeyStageDecision,
   type KeyStageRecord,
   type KeyWriterDecisionSummary,
@@ -41,6 +43,7 @@ import {
   type BuilderFindingResponse,
   type BuilderReplyOutput,
   BuilderReplyValidationError,
+  buildGeneralRuleBuilderInstruction,
   type EntryPointSpec,
   entryPointsEqual,
   FULL_SHA_RE,
@@ -166,6 +169,7 @@ export interface BuilderReplyRequestContext {
   readonly reviewOutput: ReviewerOutput;
   readonly briefSha256: string;
   readonly outputSchema: Record<string, unknown>;
+  readonly generalRuleInstruction?: string;
 }
 
 export type BuilderReplyProvider = (ctx: BuilderReplyRequestContext) => Promise<unknown> | unknown;
@@ -200,6 +204,7 @@ export interface FixContext {
   readonly reviewOutput: ReviewerOutput;
   readonly responses: ReadonlyArray<BuilderFindingResponse>;
   readonly disputeResolution?: DisputeHandlerResult;
+  readonly generalRuleInstruction?: string;
 }
 
 export interface FixResult extends ReviewRoundContext {
@@ -250,6 +255,7 @@ export type RunReviewLoopResult =
       readonly reviewOutput: ReviewerOutput;
       readonly briefSha256: string;
       readonly settledFindings?: ReadonlyArray<ReviewerFinding>;
+      readonly downgradedFindings?: ReadonlyArray<ReviewerFinding>;
       readonly decisionsMade?: ReadonlyArray<RecordedDecisionRecord>;
       readonly replayed: boolean;
     }
@@ -298,6 +304,7 @@ export interface RequestBuilderReplyViaT3Params {
   readonly clientRequestId?: string;
   readonly timeoutMs?: number;
   readonly waitPollTimeoutMs?: number;
+  readonly generalRuleInstruction?: string;
 }
 
 function readJournalStateIfPresent(journalPath: string): ReplayedRunState | undefined {
@@ -1452,7 +1459,12 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
   );
 }
 
-function formatBuilderReplyPrompt(round: number, headSha: string, reviewOutput: ReviewerOutput): string {
+function formatBuilderReplyPrompt(
+  round: number,
+  headSha: string,
+  reviewOutput: ReviewerOutput,
+  generalRuleInstruction?: string,
+): string {
   const lines = [
     `## Review Round ${round} Findings (head \`${headSha}\`)`,
     "",
@@ -1462,9 +1474,12 @@ function formatBuilderReplyPrompt(round: number, headSha: string, reviewOutput: 
     "- Include every finding ID exactly once.",
     "",
   ];
+  if (generalRuleInstruction?.trim()) {
+    lines.push(`**Required general rule:** ${generalRuleInstruction.trim()}`, "");
+  }
   for (const f of reviewOutput.findings) {
     const loc = f.line !== null ? `${f.file}:${f.line}` : f.file;
-    lines.push(`- [${f.id}] (${f.severity}) ${loc}: ${f.summary}`);
+    lines.push(`- [${f.id}] (${f.severity}, category=${f.category}) ${loc}: ${f.summary}`);
   }
   return `${lines.join("\n")}\n`;
 }
@@ -1480,7 +1495,12 @@ export async function requestBuilderReplyViaT3(params: RequestBuilderReplyViaT3P
     mode: "queue",
     clientRequestId,
     outputSchema,
-    message: formatBuilderReplyPrompt(params.round, params.headSha, params.reviewOutput),
+    message: formatBuilderReplyPrompt(
+      params.round,
+      params.headSha,
+      params.reviewOutput,
+      params.generalRuleInstruction,
+    ),
   });
   const sentRunId = typeof sent.runId === "string" && sent.runId.trim() ? sent.runId.trim() : undefined;
 
@@ -1702,8 +1722,103 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
           replayed: true,
         };
       }
+      if (existingLoop.approved.clearedByCategoryDowngrade) {
+        if (
+          approvedRound.headSha !== existingLoop.approved.headSha ||
+          approvedRound.briefSha256 !== existingLoop.approved.briefSha256
+        ) {
+          throw new Error("Journaled category-downgrade approval disagrees with its completed review round.");
+        }
+        const priorSettled = priorSettledDismissalsForRound(
+          replayed,
+          approvedRound.round,
+          approvedRound.startedSeq,
+          params.lock,
+        );
+        const { activeFindings, settledFindings } = filterSettledDismissals(
+          reviewOutput.findings,
+          priorSettled,
+          params.lock,
+          replayed?.checkers,
+          { repoRoot: params.repoRoot, headSha: approvedRound.headSha },
+        );
+        const priorCat = computeCategoryStateBeforeSeq(journalPath, approvedRound.completedSeq);
+        const policy = applyCategoryGeneralRulePolicy({
+          priorCounts: priorCat.counts,
+          alreadyTriggered: priorCat.triggeredCategories,
+          items: activeFindings.map((f) => ({
+            id: f.id,
+            category: f.category,
+            blocking: f.severity !== "nit",
+            originalSeverity: f.severity,
+          })),
+        });
+        const downgradedIds = new Set(policy.downgraded.map((d) => d.findingId));
+        const effectiveFindings = activeFindings.map((f) =>
+          downgradedIds.has(f.id) ? { ...f, severity: "nit" as const } : f,
+        );
+        if (
+          policy.downgraded.length === 0 ||
+          policy.newlyTriggered.length > 0 ||
+          effectiveFindings.some((f) => f.severity !== "nit")
+        ) {
+          throw new Error("Journaled category-downgrade approval still has blocking findings.");
+        }
+        return {
+          status: "approved",
+          roundsUsed: approvedRound.round,
+          headSha: approvedRound.headSha,
+          reviewOutput,
+          briefSha256: approvedRound.briefSha256,
+          ...(settledFindings.length > 0 ? { settledFindings: settledFindings.map((s) => s.finding) } : {}),
+          downgradedFindings: effectiveFindings.filter((f) => downgradedIds.has(f.id)),
+          ...(decisionsMade.length > 0 ? { decisionsMade } : {}),
+          replayed: true,
+        };
+      }
       if (reviewOutput.verdict !== "APPROVE") {
         throw new Error("Journaled approved review round does not have verdict 'APPROVE'.");
+      }
+      const approveReplayPrior = computeCategoryStateBeforeSeq(journalPath, approvedRound.completedSeq);
+      // S1: Match journal.ts category eligibility — only count findings that actually stored a
+      // category string in the completed round entry (never synthesized legacy 'uncategorized' defaults).
+      const storedCompletedEntry =
+        approvedRound.completedSeq !== undefined && existsSync(journalPath)
+          ? parseJournalFile(journalPath).entries.find((e) => e.seq === approvedRound.completedSeq)
+          : undefined;
+      const storedRawFindings =
+        storedCompletedEntry && Array.isArray(storedCompletedEntry.payload.findings)
+          ? (storedCompletedEntry.payload.findings as ReadonlyArray<unknown>)
+          : undefined;
+      const eligibleApproveItems = storedRawFindings
+        ? storedRawFindings
+            .map((raw, idx) => {
+              if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
+              const o = raw as Record<string, unknown>;
+              if (typeof o.category !== "string") return undefined;
+              const sev = typeof o.severity === "string" ? o.severity : "nit";
+              const id = typeof o.id === "string" ? o.id : `f-${idx}`;
+              return { id, category: o.category, blocking: sev !== "nit", originalSeverity: sev };
+            })
+            .filter(
+              (item): item is { id: string; category: string; blocking: boolean; originalSeverity: string } =>
+                item !== undefined,
+            )
+        : reviewOutput.findings.map((f) => ({
+            id: f.id,
+            category: f.category,
+            blocking: f.severity !== "nit",
+            originalSeverity: f.severity,
+          }));
+      const approveReplayPolicy = applyCategoryGeneralRulePolicy({
+        priorCounts: approveReplayPrior.counts,
+        alreadyTriggered: approveReplayPrior.triggeredCategories,
+        items: eligibleApproveItems,
+      });
+      if (approveReplayPolicy.newlyTriggered.length > 0) {
+        throw new Error(
+          `Journaled APPROVE review round ${approvedRound.round} newly triggered general-rule category (${approveReplayPolicy.newlyTriggered.map((t) => t.category).join(", ")}) without builder fix and verification.`,
+        );
       }
       return {
         status: "approved",
@@ -1746,7 +1861,25 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
         replayed?.checkers,
         { repoRoot: params.repoRoot, headSha: r.headSha },
       );
-      return activeFindings.length > 0;
+      if (activeFindings.length === 0) return false;
+      const priorCat = computeCategoryStateBeforeSeq(journalPath, r.completedSeq);
+      const policy = applyCategoryGeneralRulePolicy({
+        priorCounts: priorCat.counts,
+        alreadyTriggered: priorCat.triggeredCategories,
+        items: activeFindings.map((f) => ({
+          id: f.id,
+          category: f.category,
+          blocking: f.severity !== "nit",
+          originalSeverity: f.severity,
+        })),
+      });
+      const downgradedIds = new Set(policy.downgraded.map((d) => d.findingId));
+      const effective = activeFindings.map((f) => (downgradedIds.has(f.id) ? { ...f, severity: "nit" as const } : f));
+      return !(
+        policy.downgraded.length > 0 &&
+        policy.newlyTriggered.length === 0 &&
+        effective.every((f) => f.severity === "nit")
+      );
     });
     if (maxedOutRound) {
       const prior = priorSettledDismissalsForRound(replayed, maxedOutRound.round, maxedOutRound.startedSeq, params.lock);
@@ -1849,6 +1982,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
 
     let reviewOutput: ReviewerOutput;
     let briefSha256: string;
+    let roundCompletedSeq: number | undefined;
 
     if (activeResume?.status === "completed") {
       if (!activeResume.briefSha256) {
@@ -1856,6 +1990,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
       }
       reviewOutput = reconstructValidatedReviewerOutput(activeResume, params.baseSha);
       briefSha256 = activeResume.briefSha256;
+      roundCompletedSeq = activeResume.completedSeq;
     } else {
       let briefRef: {
         readonly briefId: string;
@@ -1892,6 +2027,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
         const preRoundState = readJournalStateIfPresent(journalPath);
         const verifiedSettledForBrief = verifiedSettledDismissalsForBrief(preRoundState, params.lock);
         const verifiedDecisionsForBrief = preRoundState?.decisionsMade ?? [];
+        const generalRuleCategoriesForBrief = preRoundState?.generalRuleCategories ?? [];
 
         const briefId = `review-round-${round}-${currentHeadSha.slice(0, 12)}`;
         const brief = assembleBrief({
@@ -1911,6 +2047,9 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
             : {}),
           ...(verifiedDecisionsForBrief.length > 0
             ? { decisionsMade: verifiedDecisionsForBrief.map(formatDecisionMadeForYou) }
+            : {}),
+          ...(generalRuleCategoriesForBrief.length > 0
+            ? { generalRuleCategories: generalRuleCategoriesForBrief }
             : {}),
           builderClaims: effectiveCtx.builderClaims,
           extraInstructions: effectiveCtx.extraInstructions,
@@ -1970,7 +2109,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
       reviewOutput = checked.output;
       briefSha256 = briefRef.briefSha256;
 
-      appendNextJournalEntry(journalPath, {
+      const completedEntry = appendNextJournalEntry(journalPath, {
         runId: params.runId,
         type: "review_round_completed",
         stage: "review",
@@ -1985,34 +2124,49 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
           findings: reviewOutput.findings,
         },
       });
+      roundCompletedSeq = completedEntry.seq;
     }
 
     const postReviewState = readJournalStateIfPresent(journalPath);
     const verifiedDecisions = postReviewState?.decisionsMade ?? [];
 
     if (reviewOutput.verdict === "APPROVE") {
-      return {
-        status: "approved",
-        roundsUsed: round,
-        headSha: currentHeadSha,
-        reviewOutput,
-        briefSha256,
-        ...(verifiedDecisions.length > 0 ? { decisionsMade: verifiedDecisions } : {}),
-        replayed: false,
-      };
+      // S1: Evaluate category threshold BEFORE approving even when verdict is APPROVE (e.g. 3 nits in one category).
+      const approvePriorCat = computeCategoryStateBeforeSeq(journalPath, roundCompletedSeq);
+      const approveCatPolicy = applyCategoryGeneralRulePolicy({
+        priorCounts: approvePriorCat.counts,
+        alreadyTriggered: approvePriorCat.triggeredCategories,
+        items: reviewOutput.findings.map((f) => ({
+          id: f.id,
+          category: f.category,
+          blocking: f.severity !== "nit",
+          originalSeverity: f.severity,
+        })),
+      });
+      if (approveCatPolicy.newlyTriggered.length === 0) {
+        return {
+          status: "approved",
+          roundsUsed: round,
+          headSha: currentHeadSha,
+          reviewOutput,
+          briefSha256,
+          ...(verifiedDecisions.length > 0 ? { decisionsMade: verifiedDecisions } : {}),
+          replayed: false,
+        };
+      }
     }
 
     // Carry forward verified journaled settled dismissals BEFORE round-limit checks or invoking builder/arbiter.
     const currentAnchorCtx = { repoRoot: params.repoRoot, headSha: currentHeadSha };
     const priorSettled = priorSettledDismissalsForRound(postReviewState, round, roundStartedSeq, params.lock);
-    const { activeFindings, settledFindings } = filterSettledDismissals(
+    const { activeFindings: unsettledFindings, settledFindings } = filterSettledDismissals(
       reviewOutput.findings,
       priorSettled,
       params.lock,
       postReviewState?.checkers,
       currentAnchorCtx,
     );
-    if (activeFindings.length === 0) {
+    if (unsettledFindings.length === 0) {
       appendNextJournalEntry(journalPath, {
         runId: params.runId,
         type: "review_loop_approved",
@@ -2038,6 +2192,107 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
       };
     }
 
+    // Fix G ("same outcome, one rule"): count findings per normalized category across all rounds.
+    // At 3 in one category: trigger fixed general-rule instruction to builder; later findings (> 3)
+    // in that category are automatically downgraded to non-blocking nits and recorded in the journal.
+    const priorCategoryState = computeCategoryStateBeforeSeq(journalPath, roundCompletedSeq);
+    const categoryPolicy = applyCategoryGeneralRulePolicy({
+      priorCounts: priorCategoryState.counts,
+      alreadyTriggered: priorCategoryState.triggeredCategories,
+      items: unsettledFindings.map((f) => ({
+        id: f.id,
+        category: f.category,
+        blocking: f.severity !== "nit",
+        originalSeverity: f.severity,
+      })),
+    });
+    const existingTransitions = new Set(
+      existsSync(journalPath) ? parseJournalFile(journalPath).entries.map((e) => e.transitionId) : [],
+    );
+    for (const trig of categoryPolicy.newlyTriggered) {
+      const tid = `${params.runId}:category-rule:${trig.category}`;
+      if (!existingTransitions.has(tid)) {
+        appendNextJournalEntry(journalPath, {
+          runId: params.runId,
+          type: "category_general_rule_triggered",
+          stage: "review",
+          transitionId: tid,
+          payload: {
+            category: trig.category,
+            count: trig.count,
+            round,
+            headSha: currentHeadSha,
+          },
+        });
+        existingTransitions.add(tid);
+      }
+    }
+    for (const dg of categoryPolicy.downgraded) {
+      const tid = `${params.runId}:review:round-${round}:downgrade:${dg.findingId}`;
+      if (!existingTransitions.has(tid)) {
+        appendNextJournalEntry(journalPath, {
+          runId: params.runId,
+          type: "finding_category_downgraded",
+          stage: "review",
+          transitionId: tid,
+          payload: {
+            category: dg.category,
+            count: dg.count,
+            round,
+            headSha: currentHeadSha,
+            findingId: dg.findingId,
+            originalSeverity: dg.originalSeverity,
+            downgradedSeverity: "nit",
+          },
+        });
+        existingTransitions.add(tid);
+      }
+    }
+    const downgradedIdSet = new Set(categoryPolicy.downgraded.map((d) => d.findingId));
+    const activeFindings: ReadonlyArray<ReviewerFinding> =
+      downgradedIdSet.size > 0
+        ? unsettledFindings.map((f) => (downgradedIdSet.has(f.id) ? { ...f, severity: "nit" as const } : f))
+        : unsettledFindings;
+
+    // Downgraded nits never block: if downgrades leave zero blocking/should findings AND no
+    // general-rule requirement was newly triggered in this round (which still requires builder
+    // implementation + next-review verification), approve the round.
+    if (
+      categoryPolicy.downgraded.length > 0 &&
+      categoryPolicy.newlyTriggered.length === 0 &&
+      activeFindings.every((f) => f.severity === "nit")
+    ) {
+      appendNextJournalEntry(journalPath, {
+        runId: params.runId,
+        type: "review_loop_approved",
+        stage: "review",
+        transitionId: `${params.runId}:review:round-${round}:approved`,
+        payload: {
+          round,
+          headSha: currentHeadSha,
+          briefSha256,
+          clearedByCategoryDowngrade: true,
+          downgradedFindingIds: categoryPolicy.downgraded.map((d) => d.findingId),
+        },
+      });
+      return {
+        status: "approved",
+        roundsUsed: round,
+        headSha: currentHeadSha,
+        reviewOutput,
+        briefSha256,
+        ...(settledFindings.length > 0 ? { settledFindings: settledFindings.map((s) => s.finding) } : {}),
+        downgradedFindings: activeFindings.filter((f) => downgradedIdSet.has(f.id)),
+        ...(verifiedDecisions.length > 0 ? { decisionsMade: verifiedDecisions } : {}),
+        replayed: false,
+      };
+    }
+
+    const generalRuleInstruction =
+      categoryPolicy.newlyTriggered.length > 0
+        ? buildGeneralRuleBuilderInstruction(categoryPolicy.newlyTriggered.map((t) => t.category))
+        : undefined;
+
     // Hard round limit enforced by code: never launch round maxRounds + 1.
     if (round >= maxRounds) {
       return recordStageStop(
@@ -2047,13 +2302,15 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
         round,
         currentHeadSha,
         activeFindings,
-        undefined,
+        generalRuleInstruction ? { generalRuleInstruction } : undefined,
         verifiedDecisions,
       );
     }
 
     const activeReviewOutput: ReviewerOutput =
-      settledFindings.length > 0 ? { ...reviewOutput, findings: activeFindings } : reviewOutput;
+      settledFindings.length > 0 || downgradedIdSet.size > 0
+        ? { ...reviewOutput, findings: activeFindings }
+        : reviewOutput;
 
     let responses: ReadonlyArray<BuilderFindingResponse>;
     if (activeResume?.builderReply) {
@@ -2070,6 +2327,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
           reviewOutput: activeReviewOutput,
           briefSha256,
           outputSchema: getBuilderReplyOutputSchema(),
+          ...(generalRuleInstruction ? { generalRuleInstruction } : {}),
         });
       } else if (params.builderThreadId) {
         const existingPending = activeResume?.pendingBuilderReply;
@@ -2113,6 +2371,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
             clientRequestId: pendingAttempt.clientRequestId,
             timeoutMs: params.timeoutMs ?? params.lock.roles.builder.timeoutMs,
             waitPollTimeoutMs: params.waitPollTimeoutMs,
+            ...(generalRuleInstruction ? { generalRuleInstruction } : {}),
           });
         } catch (err) {
           if (err instanceof BuilderReplyTerminalError) {
@@ -2171,6 +2430,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
           finding,
           currentHeadSha,
           postReviewState?.arbiterRulings ?? [],
+          postReviewState?.downgradedFindings,
         );
         if (priorUpheld) {
           const err = new UpheldBlockerRedisputeError(
@@ -2224,6 +2484,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
       }
     }
 
+    let effectiveGeneralRuleInstruction = generalRuleInstruction;
     let disputeResolution: DisputeHandlerResult | undefined;
     if (disputedBlockers.length > 0) {
       if (params.onDispute) {
@@ -2278,6 +2539,11 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
           waitPollTimeoutMs: params.waitPollTimeoutMs,
           runtimeMode: params.runtimeMode,
         });
+        if (arbiterRes.generalRuleInstruction) {
+          effectiveGeneralRuleInstruction = effectiveGeneralRuleInstruction
+            ? `${effectiveGeneralRuleInstruction}\n${arbiterRes.generalRuleInstruction}`
+            : arbiterRes.generalRuleInstruction;
+        }
         const postArbiterDecisions = readJournalStateIfPresent(journalPath)?.decisionsMade ?? verifiedDecisions;
         if (arbiterRes.action === "stop") {
           return recordStageStop(
@@ -2292,7 +2558,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
           );
         }
         if (arbiterRes.action === "dismissed_all") {
-          if (!hasAnyFix) {
+          if (!hasAnyFix && !effectiveGeneralRuleInstruction) {
             // Design §2: Dispute -> Review with verified settled dismissals carried forward in the next round's brief.
             continue;
           }
@@ -2310,7 +2576,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
           responses,
         };
       }
-    } else if (!hasAnyFix) {
+    } else if (!hasAnyFix && !effectiveGeneralRuleInstruction) {
       return recordStageStop(
         journalPath,
         params.runId,
@@ -2331,9 +2597,10 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
       round,
       baseSha: params.baseSha,
       headSha: currentHeadSha,
-      reviewOutput,
+      reviewOutput: activeReviewOutput,
       responses,
       ...(disputeResolution ? { disputeResolution } : {}),
+      ...(effectiveGeneralRuleInstruction ? { generalRuleInstruction: effectiveGeneralRuleInstruction } : {}),
     });
     if (!fixResult || fixResult.proofPassed !== true) {
       const failedHeadSha =
