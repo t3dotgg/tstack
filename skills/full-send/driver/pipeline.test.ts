@@ -3867,12 +3867,14 @@ sys.exit(2)
         join(stateDir, "runs", init.runId, "oracles", "oracle_a.py"),
         join(stateDir, "runs", init.runId, "oracles", "oracle_b.py"),
       ];
+      const expectedPythonCmd = (p: string): string =>
+        /^[A-Za-z0-9_./:@%+=,-]+$/u.test(p) ? `python3 ${p}` : `python3 '${p.replaceAll("'", "'\"'\"'")}'`;
       for (const c of ktCalls) {
         expect(c.commit_sha).toBe(fixedHeadSha);
         expect(c.files).toEqual(["app.py", "scripts/grade_runner.py"]);
         expect(c.oracle_files).toEqual(expectedOracleFiles);
-        expect(c.oracle_a).toBe(`python3 ${expectedOracleFiles[0]}`);
-        expect(c.oracle_b).toBe(`python3 ${expectedOracleFiles[1]}`);
+        expect(c.oracle_a).toBe(expectedPythonCmd(expectedOracleFiles[0]!));
+        expect(c.oracle_b).toBe(expectedPythonCmd(expectedOracleFiles[1]!));
         expect(c.cases).toEqual([
           { layer: "core", rule: "R-DOUBLE", input: { n: 2 } },
           { layer: "core", rule: "R-ZERO", input: { n: 0 } },

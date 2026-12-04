@@ -1748,11 +1748,13 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
         expect(res.lockedSpec?.entryPoint.name).toBe("doubleValue");
         expect(res.lockedSpec?.rules).toEqual(["R1", "R2"]);
         expect(res.lockedSpec?.arbitrated).toBeUndefined();
+        const expectedPythonCmd = (p: string): string =>
+          /^[A-Za-z0-9_./:@%+=,-]+$/u.test(p) ? `python3 ${p}` : `python3 '${p.replaceAll("'", "'\"'\"'")}'`;
         const expectedOracleA = join(env.runPaths.runDir, "oracles", "oracle_a.py");
         const expectedOracleB = join(env.runPaths.runDir, "oracles", "oracle_b.py");
         const expectedWrapper = join(env.runPaths.runDir, "oracles", "input-gen-wrapper.py");
         expect(res.lockedSpec?.oracleFiles).toEqual([expectedOracleA, expectedOracleB]);
-        expect(res.lockedSpec?.inputGenCommand).toBe(`python3 ${expectedWrapper}`);
+        expect(res.lockedSpec?.inputGenCommand).toBe(expectedPythonCmd(expectedWrapper));
         for (const f of [expectedOracleA, expectedOracleB, expectedWrapper]) {
           expect(f.startsWith(env.repoDir)).toBe(false);
           expect(existsSync(f)).toBe(true);
@@ -1989,7 +1991,12 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
         if (kept.res.status !== "contract_required") throw new Error("expected contract_required");
         expect(kept.res.lockedSpec?.gradeMode).toBe("old-code-grade");
         expect(kept.res.lockedSpec?.baseRunner?.entry).toBe("scripts/base_runner.py");
-        expect(kept.res.lockedSpec?.inputGenCommand).toBe(`python3 ${join(kept.runDir, "oracles", "input-gen-wrapper.py")}`);
+        const expectedKeptWrapper = join(kept.runDir, "oracles", "input-gen-wrapper.py");
+        expect(kept.res.lockedSpec?.inputGenCommand).toBe(
+          /^[A-Za-z0-9_./:@%+=,-]+$/u.test(expectedKeptWrapper)
+            ? `python3 ${expectedKeptWrapper}`
+            : `python3 '${expectedKeptWrapper.replaceAll("'", "'\"'\"'")}'`,
+        );
         expect(kept.launches).toBe(3); // 2 Phase 4a + 1 Phase 4b generator
 
         // S2: explicit --grade-mode oracle-grade overrides working old-code-grade BEFORE Phase 4b and produces both oracles!
@@ -2087,7 +2094,11 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
       if (res.status !== "contract_required") throw new Error("expected contract_required");
       expect(res.lockedSpec?.rules).toEqual(["R-EMPTY", "R-HEADER"]);
       const wrapperPath = join(env.runPaths.runDir, "oracles", "input-gen-wrapper.py");
-      expect(res.lockedSpec?.inputGenCommand).toBe(`python3 ${wrapperPath}`);
+      expect(res.lockedSpec?.inputGenCommand).toBe(
+        /^[A-Za-z0-9_./:@%+=,-]+$/u.test(wrapperPath)
+          ? `python3 ${wrapperPath}`
+          : `python3 '${wrapperPath.replaceAll("'", "'\"'\"'")}'`,
+      );
       // Execute the generated wrapper directly and assert the exact merged cases from BOTH generators!
       const wrapProc = Bun.spawnSync(["python3", wrapperPath, "--seed", "test-seed", "--attempt", "1"], {
         stdout: "pipe",
