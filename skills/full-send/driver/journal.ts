@@ -605,6 +605,7 @@ export interface ReplayResult {
 }
 
 const VALID_RUN_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
+const VALID_LOOKUP_RUN_ID = /^[A-Za-z0-9._-]{1,128}$/u;
 const VALID_STAGES = new Set<string>(JOURNAL_STAGES);
 const VALID_EVENT_TYPES = new Set<string>([
   "run_created",
@@ -724,8 +725,18 @@ export function assertStateDirOutsideRepo(stateDir: string, repoRoot: string): v
   }
 }
 
-export function resolveRunPaths(stateDir: string, runId: string): RunPaths {
-  if (!VALID_RUN_ID.test(runId)) {
+export function isValidRunId(runId: string, mode: "create" | "lookup" = "create"): boolean {
+  if (mode === "create") return VALID_RUN_ID.test(runId);
+  return runId !== "." && runId !== ".." && VALID_LOOKUP_RUN_ID.test(runId);
+}
+
+export function resolveRunPaths(
+  stateDir: string,
+  runId: string,
+  opts?: { readonly mode?: "create" | "lookup" },
+): RunPaths {
+  const mode = opts?.mode ?? "lookup";
+  if (!isValidRunId(runId, mode)) {
     throw new Error(`Invalid run ID '${runId}'.`);
   }
   const absState = resolve(stateDir);
@@ -758,6 +769,9 @@ export function writeFileAtomic(filePath: string, data: Uint8Array | string, mod
 }
 
 export function reserveRunDir(runPaths: RunPaths): void {
+  if (!isValidRunId(runPaths.runId, "create")) {
+    throw new Error(`Invalid run ID '${runPaths.runId}'.`);
+  }
   const runsRoot = dirname(runPaths.runDir);
   mkdirSync(runsRoot, { recursive: true, mode: 0o700 });
   try {

@@ -83,6 +83,8 @@ const INTERNAL_RUN_OPTIONS: OptionsConfig = {
   help: { type: "boolean", short: "h" },
 };
 
+const STRICT_BOOLEAN_FLAGS = new Set(["allow-issue-retry", "detach", "foreground"]);
+
 function parseSubcommandArgs(
   args: ReadonlyArray<string>,
   options: OptionsConfig,
@@ -117,7 +119,10 @@ function parseSubcommandArgs(
           const next = tokens[i + 1];
           if (next?.kind === "positional") {
             const lowered = next.value.toLowerCase();
-            if (lowered === "true" || lowered === "false") {
+            const maxPos = values["request-file"] !== undefined ? 0 : 1;
+            const mustReject =
+              STRICT_BOOLEAN_FLAGS.has(tok.name) || parsed.positionals.length > maxPos;
+            if (mustReject && (lowered === "true" || lowered === "false")) {
               throw new Error(
                 `Boolean option '${tok.rawName}' does not take a value ('${next.value}'); omit the value or use '--no-${tok.name}'.`,
               );

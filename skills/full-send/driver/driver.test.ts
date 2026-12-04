@@ -9,11 +9,16 @@ import { DEFAULT_FAKE_CAPABILITIES, startFakeT3Server } from "./fake_t3.ts";
 import { assertCommitLockedGradeResult, type GradeRequest, type GradeResult } from "./grader.ts";
 import { GhIssueFiler, parseGitHubRepoSlug } from "./issue.ts";
 import {
+  appendJournalEntry,
   canonicalizePath,
+  captureRequestVerbatim,
   isPidAlive,
   isRunLockHeld,
+  isValidRunId,
   readWorkerMeta,
   replayJournal,
+  reserveRunDir,
+  resolveRunPaths,
 } from "./journal.ts";
 import { defaultLockPath } from "./lock.ts";
 import { getFileModeOctal } from "./t3.ts";
@@ -1969,6 +1974,203 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
           }
         }
       }
+      fakeT3.stop();
+    }
+  });
+
+  test("leading-dot and leading-dash run IDs work in status/resume/report lookup while creation and traversal stay rejected", async () => {
+    const caseDir = join(tmpDir, "legacy-run-id-lookup");
+    const stateDir = join(caseDir, "state");
+    const ghDbPath = join(caseDir, "gh-db.json");
+    const fakeT3 = startFakeT3Server({ defaultOutput: { status: "ready" } });
+    try {
+      mkdirSync(caseDir, { recursive: true });
+      const fakeGh = createFakeGhScript(caseDir, ghDbPath);
+
+      const cliEnv: Record<string, string | undefined> = {
+        ...process.env,
+        TSTACK_GH: fakeGh,
+        FULLSEND_STATE_DIR: stateDir,
+        FULLSEND_MCP_URL: fakeT3.mcpUrl,
+        FULLSEND_MCP_TOKEN: fakeT3.token,
+        FULLSEND_LOCK_PATH: defaultLockPath(),
+      };
+
+      // Creation validation still rejects leading dot/dash and traversal segments.
+      expect(isValidRunId(".legacy-dot", "create")).toBe(false);
+      expect(isValidRunId("-legacy-dash", "create")).toBe(false);
+      expect(isValidRunId(".legacy-dot", "lookup")).toBe(true);
+      expect(isValidRunId("-legacy-dash", "lookup")).toBe(true);
+      expect(isValidRunId(".", "lookup")).toBe(false);
+      expect(isValidRunId("..", "lookup")).toBe(false);
+      expect(isValidRunId("../escape", "lookup")).toBe(false);
+      expect(isValidRunId("a/b", "lookup")).toBe(false);
+      expect(() => reserveRunDir(resolveRunPaths(stateDir, ".legacy-dot"))).toThrow("Invalid run ID '.legacy-dot'.");
+      expect(() => reserveRunDir(resolveRunPaths(stateDir, "-legacy-dash"))).toThrow("Invalid run ID '-legacy-dash'.");
+
+      // Traversal and dot segments must remain rejected on lookup subcommands.
+      for (const badId of [".", "..", "../escape", "a/b"]) {
+        for (const sub of ["status", "resume", "report"] as const) {
+          const proc = await runCliAsync([sub, "--", badId], cliEnv);
+          expect(proc.exitCode).toBe(1);
+          expect(proc.stderr.trim()).toBe(`fullsend: Invalid run ID '${badId}'.`);
+        }
+      }
+
+      // Seed hypothetical pre-existing runs with leading '.' and '-' directly on disk.
+      for (const legacyId of [".legacy-dot", "-legacy-dash"]) {
+        const runPaths = resolveRunPaths(stateDir, legacyId);
+        mkdirSync(runPaths.runDir, { recursive: true, mode: 0o700 });
+        const reqBytes = Buffer.from(`Legacy run ${legacyId}\n`, "utf8");
+        const captured = captureRequestVerbatim(runPaths, reqBytes);
+        appendJournalEntry(runPaths.journalPath, {
+          seq: 1,
+          ts: new Date().toISOString(),
+          runId: legacyId,
+          type: "run_created",
+          stage: "intake",
+          transitionId: `${legacyId}:init`,
+          payload: {
+            repoRoot: repoDir,
+            repoSlug: "BrettHamlin/tstack",
+            baseSha,
+            projectId: TEST_PROJECT_ID,
+            lockPath: defaultLockPath(),
+            mcpUrl: fakeT3.mcpUrl,
+            requestPath: captured.requestPath,
+            requestSha256: captured.requestSha256,
+            requestBytesLength: captured.bytesLength,
+          },
+        });
+
+        const cliIdArgs = legacyId.startsWith("-") ? ["--", legacyId] : [legacyId];
+
+        const statusProc = await runCliAsync(["status", "--json", ...cliIdArgs], cliEnv);
+        expect(statusProc.exitCode).toBe(0);
+        const statusJson = JSON.parse(statusProc.stdout) as ReturnType<typeof getRunStatus>;
+        expect(statusJson.runId).toBe(legacyId);
+        expect(statusJson.status).toBe("running");
+        expect(statusJson.requestSha256).toBe(captured.requestSha256);
+
+        const resumeProc = await runCliAsync(["resume", "--json", ...cliIdArgs], cliEnv);
+        expect(resumeProc.exitCode).toBe(0);
+        const resumedJson = JSON.parse(resumeProc.stdout) as ReturnType<typeof getRunStatus>;
+        expect(resumedJson.runId).toBe(legacyId);
+        expect(resumedJson.status).toBe("completed");
+        expect(resumedJson.completedStages).toEqual(["intake", "issue", "preflight", "ready"]);
+
+        const reportProc = await runCliAsync(["report", "--json", ...cliIdArgs], cliEnv);
+        expect(reportProc.exitCode).toBe(0);
+        const reportJson = JSON.parse(reportProc.stdout) as { runId: string; status: string };
+        expect(reportJson.runId).toBe(legacyId);
+        expect(reportJson.status).toBe("completed");
+      }
+    } finally {
+      fakeT3.stop();
+    }
+  });
+
+  test("boolean-flag true/false guard allows non-strict --json before sole positional run ID 'false' while still guarding extra positionals and strict flags", async () => {
+    const caseDir = join(tmpDir, "boolean-flag-guard-scope");
+    const stateDir = join(caseDir, "state");
+    const ghDbPath = join(caseDir, "gh-db.json");
+    const reqFilePath = join(caseDir, "req.txt");
+    const fakeT3 = startFakeT3Server({ defaultOutput: { status: "ready" } });
+    try {
+      mkdirSync(caseDir, { recursive: true });
+      const fakeGh = createFakeGhScript(caseDir, ghDbPath);
+      writeFileSync(reqFilePath, "request from file\n", "utf8");
+
+      const cliEnv: Record<string, string | undefined> = {
+        ...process.env,
+        TSTACK_GH: fakeGh,
+        FULLSEND_STATE_DIR: stateDir,
+        FULLSEND_MCP_URL: fakeT3.mcpUrl,
+        FULLSEND_MCP_TOKEN: fakeT3.token,
+        FULLSEND_LOCK_PATH: defaultLockPath(),
+      };
+
+      const init = initializeRun({
+        requestBytes: Buffer.from("Run literally named false.\n", "utf8"),
+        repoRoot: repoDir,
+        projectId: TEST_PROJECT_ID,
+        stateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        runId: "false",
+      });
+
+      // Sole positional run ID 'false' works directly after --json / --no-json without requiring '--'.
+      const statusJsonProc = await runCliAsync(["status", "--json", "false"], cliEnv);
+      expect(statusJsonProc.exitCode).toBe(0);
+      const statusJson = JSON.parse(statusJsonProc.stdout) as ReturnType<typeof getRunStatus>;
+      expect(statusJson.runId).toBe("false");
+      expect(statusJson.requestSha256).toBe(init.requestSha256);
+
+      const statusWithSepProc = await runCliAsync(["status", "--json", "--", "false"], cliEnv);
+      expect(statusWithSepProc.exitCode).toBe(0);
+      expect((JSON.parse(statusWithSepProc.stdout) as ReturnType<typeof getRunStatus>).runId).toBe("false");
+
+      const statusNoJsonProc = await runCliAsync(["status", "--no-json", "false"], cliEnv);
+      expect(statusNoJsonProc.exitCode).toBe(0);
+      expect(statusNoJsonProc.stdout).toContain("run: false");
+
+      const reportJsonProc = await runCliAsync(["report", "--json", "false"], cliEnv);
+      expect(reportJsonProc.exitCode).toBe(0);
+      expect((JSON.parse(reportJsonProc.stdout) as { runId: string }).runId).toBe("false");
+
+      const resumeJsonProc = await runCliAsync(["resume", "--json", "false"], cliEnv);
+      expect(resumeJsonProc.exitCode).toBe(0);
+      const resumed = JSON.parse(resumeJsonProc.stdout) as ReturnType<typeof getRunStatus>;
+      expect(resumed.runId).toBe("false");
+      expect(resumed.status).toBe("completed");
+
+      // Extra positional after --json (or --json false paired with --request-file) is still rejected.
+      const extraStatus = await runCliAsync(["status", "--json", "false", "extra"], cliEnv);
+      expect(extraStatus.exitCode).toBe(1);
+      expect(extraStatus.stderr.trim()).toBe(
+        "fullsend: Boolean option '--json' does not take a value ('false'); omit the value or use '--no-json'.",
+      );
+
+      const trailingBoolStatus = await runCliAsync(["status", "false", "--json", "true"], cliEnv);
+      expect(trailingBoolStatus.exitCode).toBe(1);
+      expect(trailingBoolStatus.stderr.trim()).toBe(
+        "fullsend: Boolean option '--json' does not take a value ('true'); omit the value or use '--no-json'.",
+      );
+
+      const startReqFileBool = await runCliAsync(
+        ["start", "--json", "false", "--request-file", reqFilePath, "--repo-root", repoDir],
+        cliEnv,
+      );
+      expect(startReqFileBool.exitCode).toBe(1);
+      expect(startReqFileBool.stderr.trim()).toBe(
+        "fullsend: Boolean option '--json' does not take a value ('false'); omit the value or use '--no-json'.",
+      );
+
+      // Strict control-flow / safety flags still reject immediately following true/false even with one positional.
+      const resumeDetachFalse = await runCliAsync(["resume", "--detach", "false"], cliEnv);
+      expect(resumeDetachFalse.exitCode).toBe(1);
+      expect(resumeDetachFalse.stderr.trim()).toBe(
+        "fullsend: Boolean option '--detach' does not take a value ('false'); omit the value or use '--no-detach'.",
+      );
+
+      const resumeForegroundFalse = await runCliAsync(["resume", "--foreground", "false"], cliEnv);
+      expect(resumeForegroundFalse.exitCode).toBe(1);
+      expect(resumeForegroundFalse.stderr.trim()).toBe(
+        "fullsend: Boolean option '--foreground' does not take a value ('false'); omit the value or use '--no-foreground'.",
+      );
+
+      const startDetachFalse = await runCliAsync(["start", "--detach", "false", "--repo-root", repoDir], cliEnv);
+      expect(startDetachFalse.exitCode).toBe(1);
+      expect(startDetachFalse.stderr.trim()).toBe(
+        "fullsend: Boolean option '--detach' does not take a value ('false'); omit the value or use '--no-detach'.",
+      );
+
+      const startForegroundTrue = await runCliAsync(["start", "--foreground", "true", "--repo-root", repoDir], cliEnv);
+      expect(startForegroundTrue.exitCode).toBe(1);
+      expect(startForegroundTrue.stderr.trim()).toBe(
+        "fullsend: Boolean option '--foreground' does not take a value ('true'); omit the value or use '--no-foreground'.",
+      );
+    } finally {
       fakeT3.stop();
     }
   });

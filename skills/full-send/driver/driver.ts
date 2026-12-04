@@ -162,7 +162,7 @@ export function initializeRun(opts: InitializeRunOptions): InitializedRun {
   assertStateDirOutsideRepo(stateDir, repoRoot);
 
   const runId = opts.runId?.trim() || generateRunId();
-  const runPaths = resolveRunPaths(stateDir, runId);
+  const runPaths = resolveRunPaths(stateDir, runId, { mode: "create" });
   const baseSha = opts.baseSha?.trim() || resolveBaseShaFromGit(repoRoot);
   const baseBranch = opts.baseBranch?.trim() || undefined;
   const repoSlug = opts.repoSlug?.trim() || env.FULLSEND_REPO?.trim() || resolveRepoSlugFromGit(repoRoot);
