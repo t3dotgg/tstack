@@ -3369,7 +3369,10 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
           caught = err;
         }
         expect(caught).not.toBeInstanceOf(TokenExpiredError);
-        expect((caught as Error).message).toMatch(/Invalid key_writer_b output/u);
+        const originalWriterBError = (caught as Error).message;
+        expect(originalWriterBError).toMatch(/Invalid key_writer_b output/u);
+        const writerBCid = `fullsend:${env.runPaths.runId}:key:key_writer_b:${env.repo.baseSha}`;
+        const expectedRetryError = `Checker '${writerBCid}' already failed (${originalWriterBError}); start a new attempt with a fresh clientRequestId.`;
         // Both projects remain registered while token is expired, AND deferred cleanup is durably recorded + surfaced as warnings!
         expect(fake.projects.size).toBe(2);
         const midState = replayJournal(env.runPaths.journalPath).state;
@@ -3387,8 +3390,9 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
             return client.callTool<T>(name, args);
           },
         };
-        await expect(
-          runKeyStage({
+        let outageRetryErr: unknown;
+        try {
+          await runKeyStage({
             runId: env.runPaths.runId,
             runDir: env.runPaths.runDir,
             repoRoot: env.repoDir,
@@ -3398,15 +3402,19 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
             capabilities: DEFAULT_FAKE_CAPABILITIES,
             client: failingDeleteClient,
             waitPollTimeoutMs: 25,
-          }),
-        ).rejects.toThrow(/already failed/u);
+          });
+        } catch (err) {
+          outageRetryErr = err;
+        }
+        expect((outageRetryErr as Error).message).toBe(expectedRetryError);
         const stillPending = replayJournal(env.runPaths.journalPath).state;
         expect(stillPending.warnings.filter((w) => w.includes("Deferred checker cleanup"))).toHaveLength(2);
 
         // After reauthentication & service recovery (working client), retrying runKeyStage drains BOTH deferred cleanups
         // and clears all deferred-cleanup warnings (zero stale warnings left in status/report)!
-        await expect(
-          runKeyStage({
+        let recoveredRetryErr: unknown;
+        try {
+          await runKeyStage({
             runId: env.runPaths.runId,
             runDir: env.runPaths.runDir,
             repoRoot: env.repoDir,
@@ -3416,8 +3424,11 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
             capabilities: DEFAULT_FAKE_CAPABILITIES,
             client,
             waitPollTimeoutMs: 25,
-          }),
-        ).rejects.toThrow(/already failed/u);
+          });
+        } catch (err) {
+          recoveredRetryErr = err;
+        }
+        expect((recoveredRetryErr as Error).message).toBe(expectedRetryError);
         expect(fake.projects.size).toBe(0);
         expect(fake.deletedProjectIds).toHaveLength(2);
         const afterReauth = replayJournal(env.runPaths.journalPath).state;
