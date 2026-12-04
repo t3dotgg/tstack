@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 export const CHECKER_ROLES = [
   "key_writer_a",
   "key_writer_b",
@@ -69,6 +71,31 @@ export interface KeyArbitrationOutput {
   readonly base_runner: RunnerDescriptor | null;
   readonly reason: string;
 }
+
+export interface OracleDisagreementCase {
+  readonly id: string;
+  readonly layer: string;
+  readonly rule_a: string;
+  readonly rule_b: string;
+  readonly input: unknown;
+  readonly expected_a: unknown;
+  readonly expected_b: unknown;
+}
+
+export type OracleCaseChoice = "pick_a" | "pick_b" | "ambiguous";
+
+export interface OracleCaseRuling {
+  readonly id: string;
+  readonly choice: OracleCaseChoice;
+  readonly reason: string;
+}
+
+export interface KeyOracleArbitrationOutput {
+  readonly rulings: ReadonlyArray<OracleCaseRuling>;
+  readonly summary: string;
+}
+
+export type OracleDisagreementResolutionMap = Readonly<Record<string, "A" | "B">>;
 
 export const CATEGORY_GENERAL_RULE_THRESHOLD = 3;
 export const MAX_CATEGORY_SLUG_LENGTH = 64;
@@ -427,6 +454,32 @@ export function getBuilderReplyOutputSchema(): Record<string, unknown> {
   return structuredClone(BUILDER_REPLY_OUTPUT_SCHEMA) as Record<string, unknown>;
 }
 
+export const KEY_ORACLE_ARBITRATION_OUTPUT_SCHEMA: Readonly<Record<string, unknown>> = {
+  type: "object",
+  additionalProperties: false,
+  required: ["rulings", "summary"],
+  properties: {
+    rulings: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["id", "choice", "reason"],
+        properties: {
+          id: { type: "string" },
+          choice: { type: "string", enum: ["pick_a", "pick_b", "ambiguous"] },
+          reason: { type: "string" },
+        },
+      },
+    },
+    summary: { type: "string" },
+  },
+};
+
+export function getKeyOracleArbitrationOutputSchema(): Record<string, unknown> {
+  return structuredClone(KEY_ORACLE_ARBITRATION_OUTPUT_SCHEMA) as Record<string, unknown>;
+}
+
 const SCHEMAS_BY_ROLE: Readonly<Record<CheckerRole, Readonly<Record<string, unknown>>>> = {
   key_writer_a: KEY_WRITER_SCHEMA,
   key_writer_b: KEY_WRITER_SCHEMA,
@@ -497,6 +550,82 @@ const ORACLE_LANGUAGE_SET = new Set<string>(ORACLE_LANGUAGES);
 
 export function normalizeRuleIds(rules: ReadonlyArray<string>): string[] {
   return [...new Set(rules.map((r) => r.trim()).filter((r) => r.length > 0))].sort();
+}
+
+/**
+ * Matches Python `json.dumps(obj, sort_keys=True, separators=(',', ':'))` (ASCII-escaped,
+ * compact separators, code-point sorted object keys) so disagreement IDs match `keytool.py`.
+ */
+export function canonicalJsonAscii(value: unknown): string {
+  if (typeof value === "string") {
+    return JSON.stringify(value).replace(
+      /[\u007f-\uffff]/g,
+      (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`,
+    );
+  }
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalJsonAscii(item)).join(",")}]`;
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj)
+    .filter((k) => obj[k] !== undefined)
+    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  return `{${keys.map((k) => `${canonicalJsonAscii(k)}:${canonicalJsonAscii(obj[k])}`).join(",")}}`;
+}
+
+/**
+ * Strict recursive JSON equality matching `keytool.py`'s `_json_equal`.
+ */
+export function jsonValuesEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== typeof b) return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    return a.every((item, idx) => jsonValuesEqual(item, b[idx]));
+  }
+  if (typeof a === "object" && typeof b === "object") {
+    const objA = a as Record<string, unknown>;
+    const objB = b as Record<string, unknown>;
+    const keysA = Object.keys(objA).filter((k) => objA[k] !== undefined);
+    const keysB = Object.keys(objB).filter((k) => objB[k] !== undefined);
+    if (keysA.length !== keysB.length) return false;
+    for (const k of keysA) {
+      if (!Object.prototype.hasOwnProperty.call(objB, k)) return false;
+      if (!jsonValuesEqual(objA[k], objB[k])) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Computes the exact `keytool.py` `_disagreement_id` (`D-<10 hex chars>`).
+ */
+export function computeOracleDisagreementId(params: {
+  readonly modelA: string;
+  readonly modelB: string;
+  readonly layer: string;
+  readonly input: unknown;
+  readonly ruleA: string;
+  readonly expectedA: unknown;
+  readonly ruleB: string;
+  readonly expectedB: unknown;
+}): string {
+  const inpCanon = canonicalJsonAscii(params.input);
+  const payload = canonicalJsonAscii([
+    params.modelA,
+    params.modelB,
+    params.layer,
+    inpCanon,
+    params.ruleA,
+    canonicalJsonAscii(params.expectedA),
+    params.ruleB,
+    canonicalJsonAscii(params.expectedB),
+  ]);
+  return `D-${createHash("sha256").update(payload, "utf8").digest("hex").slice(0, 10)}`;
 }
 
 export function rulesEqual(a: ReadonlyArray<string>, b: ReadonlyArray<string>): boolean {
@@ -1007,6 +1136,59 @@ export function validateKeyArbitrationOutput(
     base_runner: baseRunner,
     reason,
   };
+}
+
+export function validateKeyOracleArbitrationOutput(
+  output: unknown,
+  expectedIds: ReadonlyArray<string>,
+): KeyOracleArbitrationOutput {
+  const expectedSet = new Set(expectedIds.map((id) => id.trim()).filter(Boolean));
+  if (expectedSet.size === 0) {
+    throw new CheckerOutputValidationError("arbiter", ["expectedIds must contain at least one disagreement ID"]);
+  }
+  const errors: string[] = [];
+  const obj = asPlainObject(output, "output", ["rulings", "summary"], errors);
+  if (!obj) throw new CheckerOutputValidationError("arbiter", errors);
+
+  const summary = requireNonEmptyString(obj.summary, "summary", errors).trim();
+  const rulings: OracleCaseRuling[] = [];
+  const seenIds = new Set<string>();
+
+  if (!Array.isArray(obj.rulings)) {
+    errors.push("rulings must be an array");
+  } else {
+    for (let i = 0; i < obj.rulings.length; i += 1) {
+      const item = asPlainObject(obj.rulings[i], `rulings[${i}]`, ["id", "choice", "reason"], errors);
+      if (!item) continue;
+      const id = requireNonEmptyString(item.id, `rulings[${i}].id`, errors).trim();
+      const choice = item.choice;
+      if (choice !== "pick_a" && choice !== "pick_b" && choice !== "ambiguous") {
+        errors.push(`rulings[${i}].choice must be 'pick_a', 'pick_b', or 'ambiguous'`);
+      }
+      const reason = requireNonEmptyString(item.reason, `rulings[${i}].reason`, errors).trim();
+      if (id) {
+        if (!expectedSet.has(id)) {
+          errors.push(`rulings[${i}].id '${id}' is not in the expected disagreement ID set`);
+        } else if (seenIds.has(id)) {
+          errors.push(`duplicate ruling for disagreement id '${id}'`);
+        } else {
+          seenIds.add(id);
+        }
+      }
+      if (id && (choice === "pick_a" || choice === "pick_b" || choice === "ambiguous") && reason) {
+        rulings.push({ id, choice, reason });
+      }
+    }
+  }
+
+  for (const id of expectedSet) {
+    if (!seenIds.has(id)) {
+      errors.push(`missing ruling for disagreement id '${id}'`);
+    }
+  }
+
+  if (errors.length > 0) throw new CheckerOutputValidationError("arbiter", errors);
+  return { rulings, summary };
 }
 
 function validateReviewerOutput(output: unknown): ReviewerOutput {

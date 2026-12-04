@@ -8,6 +8,7 @@ import type { ModelFamily } from "./lock.ts";
 import {
   formatRunnerCommandForKeytool,
   FULL_SHA_RE,
+  type OracleDisagreementCase,
   type PublicFixtureCase,
   type RunnerDescriptor,
   runnerDescriptorToExecArgv,
@@ -37,6 +38,36 @@ export interface GradeRequest {
   readonly requiredRules?: ReadonlyArray<string>;
   readonly trackedFiles: ReadonlyArray<string>;
   readonly attempt: number;
+  readonly seed?: string;
+  readonly resolutionsPath?: string;
+}
+
+export interface OracleDisagreementReport {
+  readonly status: "DISAGREEMENTS";
+  readonly mode: "two_family_oracle";
+  readonly attempt: number;
+  readonly commitSha: string;
+  readonly drawSeed: string;
+  readonly inputsSha256: string;
+  readonly modelA: string;
+  readonly familyA: string;
+  readonly modelB: string;
+  readonly familyB: string;
+  readonly agreedCount: number;
+  readonly totalCount: number;
+  readonly disagreements: ReadonlyArray<OracleDisagreementCase>;
+  readonly rawStdout: string;
+}
+
+export class GradeOracleDisagreementError extends Error {
+  constructor(readonly report: OracleDisagreementReport) {
+    super(
+      `keytool.py oracle-grade reported ${report.disagreements.length} oracle disagreement(s) ` +
+        `(agreed ${report.agreedCount}/${report.totalCount}, draw_seed=${report.drawSeed}, ` +
+        `ids=${report.disagreements.map((d) => d.id).join(", ")}).`,
+    );
+    this.name = "GradeOracleDisagreementError";
+  }
 }
 
 export interface GradeFailure {
@@ -98,6 +129,8 @@ export interface KeytoolGraderOptions {
   readonly baseRunnerCommand?: string;
   readonly inputGen?: string;
   readonly inputsPath?: string;
+  readonly seed?: string;
+  readonly resolutionsPath?: string;
   readonly receiptOutDir?: string;
   readonly env?: Record<string, string | undefined>;
   readonly runCommand?: KeytoolCommandRunner;
@@ -146,6 +179,83 @@ function sha256Text(text: string): string {
 function parseStringArray(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [];
   return raw.filter((v): v is string => typeof v === "string" && v.trim().length > 0);
+}
+
+function parseOracleDisagreementReport(
+  stdout: string,
+  fallback: {
+    readonly attempt: number;
+    readonly commitSha: string;
+    readonly modelA: string;
+    readonly familyA: string;
+    readonly modelB: string;
+    readonly familyB: string;
+  },
+): OracleDisagreementReport {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(stdout.trim());
+  } catch (err) {
+    throw new Error(
+      `keytool.py oracle-grade exited 3 (DISAGREEMENTS) with invalid JSON stdout (${err instanceof Error ? err.message : String(err)}): ${stdout.trim()}`,
+    );
+  }
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new Error(`keytool.py oracle-grade exited 3 with non-object JSON stdout: ${stdout.trim()}`);
+  }
+  const obj = raw as Record<string, unknown>;
+  if (obj.status !== "DISAGREEMENTS") {
+    throw new Error(
+      `keytool.py oracle-grade exited 3 with unexpected status '${String(obj.status)}': ${stdout.trim()}`,
+    );
+  }
+  const drawSeed = typeof obj.draw_seed === "string" ? obj.draw_seed.trim() : "";
+  if (!drawSeed) {
+    throw new Error(`keytool.py oracle-grade exited 3 without required 'draw_seed': ${stdout.trim()}`);
+  }
+  if (!Array.isArray(obj.disagreements) || obj.disagreements.length === 0) {
+    throw new Error(`keytool.py oracle-grade exited 3 without non-empty 'disagreements' array: ${stdout.trim()}`);
+  }
+  const disagreements: OracleDisagreementCase[] = [];
+  for (let i = 0; i < obj.disagreements.length; i += 1) {
+    const item = obj.disagreements[i];
+    if (typeof item !== "object" || item === null || Array.isArray(item)) {
+      throw new Error(`keytool.py oracle-grade disagreements[${i}] must be an object: ${stdout.trim()}`);
+    }
+    const d = item as Record<string, unknown>;
+    const id = typeof d.id === "string" ? d.id.trim() : "";
+    const layer = typeof d.layer === "string" ? d.layer.trim() : "";
+    const ruleA = typeof d.rule_a === "string" ? d.rule_a.trim() : "";
+    const ruleB = typeof d.rule_b === "string" ? d.rule_b.trim() : ruleA;
+    if (!id || !layer || !ruleA || !("input" in d) || !("expected_a" in d) || !("expected_b" in d)) {
+      throw new Error(`keytool.py oracle-grade disagreements[${i}] is missing required fields: ${stdout.trim()}`);
+    }
+    disagreements.push({
+      id,
+      layer,
+      rule_a: ruleA,
+      rule_b: ruleB,
+      input: d.input,
+      expected_a: d.expected_a,
+      expected_b: d.expected_b,
+    });
+  }
+  return {
+    status: "DISAGREEMENTS",
+    mode: "two_family_oracle",
+    attempt: typeof obj.attempt === "number" ? obj.attempt : fallback.attempt,
+    commitSha: typeof obj.commit_sha === "string" && obj.commit_sha.trim() ? obj.commit_sha.trim() : fallback.commitSha,
+    drawSeed,
+    inputsSha256: typeof obj.inputs_sha256 === "string" ? obj.inputs_sha256.trim() : "",
+    modelA: typeof obj.model_a === "string" && obj.model_a.trim() ? obj.model_a.trim() : fallback.modelA,
+    familyA: typeof obj.family_a === "string" && obj.family_a.trim() ? obj.family_a.trim() : fallback.familyA,
+    modelB: typeof obj.model_b === "string" && obj.model_b.trim() ? obj.model_b.trim() : fallback.modelB,
+    familyB: typeof obj.family_b === "string" && obj.family_b.trim() ? obj.family_b.trim() : fallback.familyB,
+    agreedCount: typeof obj.agreed_count === "number" ? obj.agreed_count : 0,
+    totalCount: typeof obj.total_count === "number" ? obj.total_count : disagreements.length,
+    disagreements,
+    rawStdout: stdout.trim(),
+  };
 }
 
 /**
@@ -274,6 +384,14 @@ export class KeytoolGrader implements Grader {
     if (this.opts.inputsPath?.trim()) {
       args.push("--inputs", this.opts.inputsPath.trim());
     }
+    const effectiveSeed = request.seed?.trim() || this.opts.seed?.trim();
+    if (effectiveSeed) {
+      args.push("--seed", effectiveSeed);
+    }
+    const effectiveResolutionsPath = request.resolutionsPath?.trim() || this.opts.resolutionsPath?.trim();
+    if (mode === "oracle-grade" && effectiveResolutionsPath) {
+      args.push("--resolutions", effectiveResolutionsPath);
+    }
     if (request.requiredRules && request.requiredRules.length > 0) {
       const normalizedRules = [...new Set(request.requiredRules.map((r) => r.trim()).filter(Boolean))].sort();
       if (normalizedRules.length > 0) {
@@ -301,10 +419,26 @@ export class KeytoolGrader implements Grader {
     args.push("--json");
 
     const res = await this.runCmd(args, request.repoRoot);
+    if (mode === "oracle-grade" && res.exitCode === 3) {
+      const [oracleA, oracleB] = request.oracles;
+      const report = parseOracleDisagreementReport(res.stdout, {
+        attempt: request.attempt,
+        commitSha: request.headCommitSha,
+        modelA: oracleA?.model ?? "oracle_a",
+        familyA: oracleA?.family ?? "unknown",
+        modelB: oracleB?.model ?? "oracle_b",
+        familyB: oracleB?.family ?? "unknown",
+      });
+      throw new GradeOracleDisagreementError(report);
+    }
     if (res.exitCode !== 0 && res.exitCode !== 1) {
-      throw new Error(
-        `keytool.py ${mode} failed with exit ${res.exitCode}: ${(res.stderr || res.stdout).trim().slice(0, 300)}`,
-      );
+      const stderrText = res.stderr.trim();
+      const stdoutText = res.stdout.trim();
+      const detail =
+        stderrText && stdoutText && stderrText !== stdoutText
+          ? `stderr=${stderrText}\nstdout=${stdoutText}`
+          : stderrText || stdoutText;
+      throw new Error(`keytool.py ${mode} failed with exit ${res.exitCode}: ${detail}`);
     }
     let parsed: Record<string, unknown>;
     try {
@@ -315,7 +449,7 @@ export class KeytoolGrader implements Grader {
       parsed = raw as Record<string, unknown>;
     } catch (err) {
       throw new Error(
-        `keytool.py ${mode} returned invalid JSON (exit ${res.exitCode}): ${err instanceof Error ? err.message : String(err)}; stderr=${res.stderr.trim().slice(0, 300)}`,
+        `keytool.py ${mode} returned invalid JSON (exit ${res.exitCode}): ${err instanceof Error ? err.message : String(err)}; stderr=${res.stderr.trim()}; stdout=${res.stdout.trim()}`,
       );
     }
 
@@ -528,7 +662,12 @@ export async function runJsonProtocolCommand(params: {
     return { ok: false, reason: `${label} timed out after ${timeoutMs}ms.` };
   }
   if (exitCode !== 0) {
-    const detail = (stderr || stdout).trim().slice(0, 400);
+    const stderrText = stderr.trim();
+    const stdoutText = stdout.trim();
+    const detail =
+      stderrText && stdoutText && stderrText !== stdoutText
+        ? `stderr=${stderrText}\nstdout=${stdoutText}`
+        : stderrText || stdoutText;
     return { ok: false, reason: `${label} exited ${exitCode}${detail ? `: ${detail}` : ""}` };
   }
 
@@ -538,7 +677,7 @@ export async function runJsonProtocolCommand(params: {
   } catch (err) {
     return {
       ok: false,
-      reason: `${label} wrote non-JSON stdout (${err instanceof Error ? err.message : String(err)}): ${stdout.trim().slice(0, 200)}`,
+      reason: `${label} wrote non-JSON stdout (${err instanceof Error ? err.message : String(err)}): ${stdout.trim()}`,
     };
   }
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {

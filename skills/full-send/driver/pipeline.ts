@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -24,9 +24,12 @@ import {
 import {
   assertCommitLockedGradeResult,
   formatEffectiveRunnerCommand,
+  GradeOracleDisagreementError,
   type Grader,
   type GradeRequest,
+  type GradeResult,
   KeytoolGrader,
+  type OracleDisagreementReport,
   type OracleSpec,
   verifyRunnerShimOnCommit,
 } from "./grader.ts";
@@ -56,6 +59,7 @@ import {
   resolveStateDir,
   sha256Bytes,
   type SweepConfigRecord,
+  writeFileAtomic,
   writeWorkerMeta,
 } from "./journal.ts";
 import {
@@ -93,6 +97,7 @@ import {
   formatRunnerCommandForKeytool,
   FULL_SHA_RE,
   normalizeRuleIds,
+  type PublicFixtureCase,
   type ReviewerFinding,
   RUNNER_DESCRIPTOR_SCHEMA,
   type RunnerDescriptor,
@@ -101,7 +106,10 @@ import {
 import {
   assertReplayedKeyStageValid,
   type BuilderReplyProvider,
+  inferOracleLanguageFromPath,
   type KeyOracleSpec,
+  repairOracleAuthorsForDisagreements,
+  resolveOracleDisagreementsWithArbiter,
   runKeyStage,
   runReviewLoop,
 } from "./stages.ts";
@@ -317,6 +325,7 @@ export interface PipelineOptions extends Omit<DriverOptions, "onCheckpoint"> {
   readonly checkerNoProgressTimeoutMs?: number;
   readonly checkerWallTimeoutMs?: number;
   readonly onCheckpoint?: (point: PipelineCheckpoint) => Promise<void> | void;
+  readonly oracleCrossCheckSeeds?: number;
 }
 
 const BUILD_OUTPUT_SCHEMA: Record<string, unknown> = {
@@ -1205,6 +1214,23 @@ class ReviewFixVerificationStoppedError extends Error {
   }
 }
 
+class CheckpointCrashError extends Error {
+  constructor(
+    readonly point: PipelineCheckpoint,
+    readonly causeError: unknown,
+  ) {
+    super(`Test checkpoint '${point}' threw: ${causeError instanceof Error ? causeError.message : String(causeError)}`);
+    this.name = "CheckpointCrashError";
+  }
+}
+
+export class PipelineInvariantError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "PipelineInvariantError";
+  }
+}
+
 const AUTO_RESUMABLE_STOP_REASONS = new Set([
   "stalled_on_approval",
   "wait_timeout",
@@ -1215,6 +1241,8 @@ const AUTO_RESUMABLE_STOP_REASONS = new Set([
   "token_expired",
   "ci_wait_timeout",
   "github_api_error",
+  "key_oracle_protocol_failed",
+  "unclassified_stage_error",
 ]);
 
 const LIMIT_STOP_REASONS = new Set([
@@ -1229,6 +1257,7 @@ const LIMIT_STOP_REASONS = new Set([
 const AMBIGUITY_STOP_REASONS = new Set([
   "key_spec_ambiguous",
   "key_writer_disagreement",
+  "key_oracle_ambiguous",
   "ambiguous_requires_owner",
   "no_fixes_for_changes_verdict",
 ]);
@@ -1556,6 +1585,15 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       ...(effectiveMcpUrl ? { mcpUrl: effectiveMcpUrl } : {}),
     };
 
+    const checkpoint = async (point: PipelineCheckpoint): Promise<void> => {
+      if (!opts.onCheckpoint) return;
+      try {
+        await opts.onCheckpoint(point);
+      } catch (err) {
+        throw new CheckpointCrashError(point, err);
+      }
+    };
+
     const append = (
       type: JournalEventType,
       stage: JournalStage,
@@ -1647,7 +1685,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           throw new Error(`Resume preflight refused execution: ${pf.errors.join("; ")}`);
         }
         if (!matchesPinnedLockDigest(currentState.lockSha256, pf.lockSha256, pf.legacyLockSha256Candidates)) {
-          throw new Error(
+          throw new PipelineInvariantError(
             `Lock file digest changed since preflight: expected ${currentState.lockSha256}, observed ${pf.lockSha256 ?? "none"}.`,
           );
         }
@@ -1826,7 +1864,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
             });
           }
         } else {
-          await opts.onCheckpoint?.("before_stage:proof");
+          await checkpoint("before_stage:proof");
           const latestProofOnHead = state.proofs.filter((p) => p.headSha === headSha).at(-1);
           const resumedProofLimitAfterFailure =
             latestProofOnHead !== undefined &&
@@ -1906,7 +1944,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           if (!state.completedStages.includes("proof")) {
             append("transition_completed", "proof", `${runId}:proof:completed`, { headSha, summary: proofOut.summary });
           }
-          await opts.onCheckpoint?.("after_stage:proof");
+          await checkpoint("after_stage:proof");
         }
 
         // --- Stage: grade ---
@@ -1920,7 +1958,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
             append("transition_completed", "grade", `${runId}:grade:completed`, { headSha });
           }
         } else {
-          await opts.onCheckpoint?.("before_stage:grade");
+          await checkpoint("before_stage:grade");
           const latestGradeOnHead = postProofState.grades.filter((g) => g.headSha === headSha).at(-1);
           const resumedGradeLimitAfterFailure =
             latestGradeOnHead !== undefined &&
@@ -2045,6 +2083,18 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
               ? normalizeRuleIds(lockedSpec.rules)
               : normalizeRuleIds([...keyStage.keyWriterA.rules, ...keyStage.keyWriterB.rules]);
 
+            const existingResolutionsPath =
+              postProofState.oracleResolutionsPath ?? lockedSpec?.resolutionsPath ?? undefined;
+            const gradeOracleAmbiguityResumptions = postProofState.stopResumptions.filter(
+              (r) => r.stage === "grade" && r.stopReason === "key_oracle_ambiguous",
+            );
+            const resumedGradeSeed =
+              priorStoppedBeforeResume?.stage === "grade" &&
+              priorStoppedBeforeResume.stopReason === "key_oracle_ambiguous" &&
+              priorStoppedBeforeResume.drawSeed
+                ? priorStoppedBeforeResume.drawSeed
+                : undefined;
+
             const activeGrader: Grader =
               opts.grader ??
               new KeytoolGrader({
@@ -2053,6 +2103,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                 baseRunnerCommand: effectiveBaseRunnerCommand,
                 inputsPath: effectiveInputsPath,
                 inputGen: effectiveInputGen,
+                ...(existingResolutionsPath ? { resolutionsPath: existingResolutionsPath } : {}),
                 receiptOutDir: join(runPaths.runDir, "grade-receipts"),
                 env,
               });
@@ -2088,39 +2139,260 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
               });
             }
 
-            const keyOracles: KeyOracleSpec[] = [];
-            if (keyStage.keyWriterA.oracleCommand) {
-              keyOracles.push({
-                role: "key_writer_a",
-                family: keyStage.keyWriterA.family,
-                oracleCommand: keyStage.keyWriterA.oracleCommand,
-                rules: requiredRules,
-                reason: keyStage.keyWriterA.reason,
-              });
-            }
-            if (keyStage.keyWriterB.oracleCommand) {
-              keyOracles.push({
-                role: "key_writer_b",
-                family: keyStage.keyWriterB.family,
-                oracleCommand: keyStage.keyWriterB.oracleCommand,
-                rules: requiredRules,
-                reason: keyStage.keyWriterB.reason,
-              });
-            }
-            const gradeReq: GradeRequest = {
-              runId,
-              repoRoot,
-              baseCommitSha: baseSha,
-              headCommitSha: headSha,
-              requestSha256,
-              oracles: buildOracleSpecsFromKeyStage(keyOracles, lock),
-              ...(effectiveOracleFiles && effectiveOracleFiles.length > 0 ? { oracleFiles: effectiveOracleFiles } : {}),
-              ...(requiredRules.length > 0 ? { requiredRules } : {}),
-              trackedFiles: listExistingChangedFiles(repoRoot, baseSha, headSha),
-              attempt,
+            const buildGradeRequest = (reqOpts?: {
+              readonly oracleACmd?: string | null;
+              readonly oracleBCmd?: string | null;
+              readonly oracleFiles?: ReadonlyArray<string>;
+              readonly seed?: string;
+              readonly resolutionsPath?: string;
+            }): GradeRequest => {
+              const keyOracles: KeyOracleSpec[] = [];
+              const cmdA = reqOpts?.oracleACmd !== undefined ? reqOpts.oracleACmd : keyStage.keyWriterA.oracleCommand;
+              const cmdB = reqOpts?.oracleBCmd !== undefined ? reqOpts.oracleBCmd : keyStage.keyWriterB.oracleCommand;
+              if (cmdA) {
+                keyOracles.push({
+                  role: "key_writer_a",
+                  family: keyStage.keyWriterA.family,
+                  oracleCommand: cmdA,
+                  rules: requiredRules,
+                  reason: keyStage.keyWriterA.reason,
+                });
+              }
+              if (cmdB) {
+                keyOracles.push({
+                  role: "key_writer_b",
+                  family: keyStage.keyWriterB.family,
+                  oracleCommand: cmdB,
+                  rules: requiredRules,
+                  reason: keyStage.keyWriterB.reason,
+                });
+              }
+              const files = reqOpts?.oracleFiles ?? effectiveOracleFiles;
+              const resPath = reqOpts?.resolutionsPath ?? existingResolutionsPath;
+              return {
+                runId,
+                repoRoot,
+                baseCommitSha: baseSha,
+                headCommitSha: headSha,
+                requestSha256,
+                oracles: buildOracleSpecsFromKeyStage(keyOracles, lock),
+                ...(files && files.length > 0 ? { oracleFiles: files } : {}),
+                ...(requiredRules.length > 0 ? { requiredRules } : {}),
+                ...(reqOpts?.seed ? { seed: reqOpts.seed } : {}),
+                ...(resPath ? { resolutionsPath: resPath } : {}),
+                trackedFiles: listExistingChangedFiles(repoRoot, baseSha, headSha),
+                attempt,
+              };
             };
-            const gradeRes = await activeGrader.grade(gradeReq);
-            assertCommitLockedGradeResult(gradeReq, gradeRes);
+
+            let activeGradeReq = buildGradeRequest({
+              ...(resumedGradeSeed ? { seed: resumedGradeSeed } : {}),
+              ...(existingResolutionsPath ? { resolutionsPath: existingResolutionsPath } : {}),
+            });
+            let gradeRes: GradeResult | undefined;
+            try {
+              gradeRes = await activeGrader.grade(activeGradeReq);
+            } catch (gradeErr) {
+              if (!(gradeErr instanceof GradeOracleDisagreementError)) {
+                throw gradeErr;
+              }
+              // Item 5: keytool exit 3 at grade follows the EXACT same path as pre-build cross-check:
+              // 1 independent isolated author repair -> replay exact --seed -> per-case third-family arbiter -> replay --seed --resolutions.
+              const oraclesDir = join(runPaths.runDir, "oracles");
+              const gradeOwnerClarifications = gradeOracleAmbiguityResumptions
+                .map((r) => r.answer)
+                .filter((a): a is string => typeof a === "string" && a.trim().length > 0);
+              const gradeOwnerSection =
+                gradeOwnerClarifications.length > 0
+                  ? buildOwnerClarificationsSection(gradeOwnerClarifications)
+                  : undefined;
+              const resumeGen = gradeOracleAmbiguityResumptions.length;
+              const resumeBriefSuffix = resumeGen > 0 ? `-r${resumeGen}` : "";
+              const resumeCidSuffix = resumeGen > 0 ? `:r${resumeGen}` : "";
+
+              let activeReport: OracleDisagreementReport = gradeErr.report;
+              let activeOracleACmd = keyStage.keyWriterA.oracleCommand;
+              let activeOracleBCmd = keyStage.keyWriterB.oracleCommand;
+              let activeOracleFiles = effectiveOracleFiles;
+              let activeResolutionsPath = existingResolutionsPath;
+
+              // Step 1: 1 independent isolated author repair when Phase 4b oracle files exist on disk.
+              if (
+                effectiveMode === "oracle-grade" &&
+                lockedSpec &&
+                activeOracleFiles &&
+                activeOracleFiles.length >= 2 &&
+                activeOracleACmd &&
+                activeOracleBCmd
+              ) {
+                const validationCases: PublicFixtureCase[] = [...lockedSpec.publicFixtures];
+                for (const d of activeReport.disagreements) {
+                  validationCases.push({ layer: d.layer, rule: d.rule_a, input: d.input });
+                }
+                const pathA = activeOracleFiles[0]!;
+                const pathB = activeOracleFiles[1]!;
+                const repaired = await repairOracleAuthorsForDisagreements({
+                  runId,
+                  runDir: runPaths.runDir,
+                  requestPath: runPaths.requestPath,
+                  journalPath: runPaths.journalPath,
+                  repoRoot,
+                  baseSha,
+                  expectedRequestSha256: requestSha256,
+                  lock,
+                  capabilities: caps,
+                  client,
+                  oraclesDir,
+                  lockedSpec,
+                  disagreements: activeReport.disagreements,
+                  validationCases,
+                  existingOracleA: {
+                    language: inferOracleLanguageFromPath(pathA),
+                    path: pathA,
+                    command: activeOracleACmd,
+                  },
+                  existingOracleB: {
+                    language: inferOracleLanguageFromPath(pathB),
+                    path: pathB,
+                    command: activeOracleBCmd,
+                  },
+                  briefIdPrefix: `grade-oracle-repair-${headSha.slice(0, 12)}-a${attempt}${resumeBriefSuffix}`,
+                  cidPrefix: `fullsend:${runId}:grade:oracle-disagreement-repair:${headSha}:${activeReport.drawSeed}:a${attempt}${resumeCidSuffix}`,
+                  waitPollTimeoutMs: opts.waitPollTimeoutMs,
+                  noProgressTimeoutMs: opts.checkerNoProgressTimeoutMs,
+                  wallTimeoutMs: opts.checkerWallTimeoutMs,
+                  now: opts.nowMsFn,
+                  sleep: opts.sleepMsFn,
+                  runtimeMode: opts.checkerRuntimeMode,
+                  ...(gradeOwnerSection ? { ownerClarificationSection: gradeOwnerSection } : {}),
+                });
+                activeOracleACmd = repaired.oracleA.command;
+                activeOracleBCmd = repaired.oracleB.command;
+                activeOracleFiles = [repaired.oracleA.path, repaired.oracleB.path];
+
+                activeGradeReq = buildGradeRequest({
+                  oracleACmd: activeOracleACmd,
+                  oracleBCmd: activeOracleBCmd,
+                  oracleFiles: activeOracleFiles,
+                  seed: activeReport.drawSeed,
+                  resolutionsPath: activeResolutionsPath,
+                });
+                try {
+                  gradeRes = await activeGrader.grade(activeGradeReq);
+                  append(
+                    "oracle_disagreements_resolved",
+                    "grade",
+                    `${runId}:grade:oracle-repaired:${headSha.slice(0, 12)}:a${attempt}${resumeCidSuffix}`,
+                    {
+                      phase: "grade",
+                      drawSeed: activeReport.drawSeed,
+                      resolvedByAuthorRepair: true,
+                      oracleACommand: activeOracleACmd,
+                      oracleBCommand: activeOracleBCmd,
+                      oracleFiles: activeOracleFiles,
+                    },
+                  );
+                } catch (afterRepairErr) {
+                  if (!(afterRepairErr instanceof GradeOracleDisagreementError)) {
+                    throw afterRepairErr;
+                  }
+                  activeReport = afterRepairErr.report;
+                }
+              }
+
+              // Step 2: Per-case third-family arbiter ruling for any remaining disagreements.
+              if (!gradeRes) {
+                const entryPoint = lockedSpec?.entryPoint ?? {
+                  kind: "function" as const,
+                  name: "contract",
+                  signature: "contract(input) -> output",
+                  input_schema: "JSON object input",
+                  output_schema: "JSON output",
+                };
+                const arbRes = await resolveOracleDisagreementsWithArbiter({
+                  runId,
+                  runDir: runPaths.runDir,
+                  requestPath: runPaths.requestPath,
+                  journalPath: runPaths.journalPath,
+                  repoRoot,
+                  baseSha,
+                  expectedRequestSha256: requestSha256,
+                  lock,
+                  capabilities: caps,
+                  client,
+                  oraclesDir,
+                  journalStage: "grade",
+                  phase: "grade",
+                  entryPoint,
+                  rules: requiredRules,
+                  modelA: activeReport.modelA,
+                  modelB: activeReport.modelB,
+                  disagreements: activeReport.disagreements,
+                  briefId: `grade-oracle-arbiter-${headSha.slice(0, 12)}-a${attempt}${resumeBriefSuffix}`,
+                  clientRequestId: `fullsend:${runId}:grade:oracle-arbiter:${headSha}:${activeReport.drawSeed}:a${attempt}${resumeCidSuffix}`,
+                  transitionId: `${runId}:grade:oracle-disagreements-resolved:${headSha.slice(0, 12)}:a${attempt}${resumeCidSuffix}`,
+                  drawSeed: activeReport.drawSeed,
+                  ...(activeOracleACmd ? { oracleACommand: activeOracleACmd } : {}),
+                  ...(activeOracleBCmd ? { oracleBCommand: activeOracleBCmd } : {}),
+                  ...(activeOracleFiles && activeOracleFiles.length > 0 ? { oracleFiles: activeOracleFiles } : {}),
+                  waitPollTimeoutMs: opts.waitPollTimeoutMs,
+                  noProgressTimeoutMs: opts.checkerNoProgressTimeoutMs,
+                  wallTimeoutMs: opts.checkerWallTimeoutMs,
+                  now: opts.nowMsFn,
+                  sleep: opts.sleepMsFn,
+                  runtimeMode: opts.checkerRuntimeMode,
+                  ...(gradeOwnerSection ? { ownerClarificationSection: gradeOwnerSection } : {}),
+                });
+                if (arbRes.status === "ambiguous") {
+                  const ambIds = arbRes.ambiguousRulings.map((r) => r.id);
+                  return {
+                    ok: false,
+                    stoppedState: stopRun(
+                      "grade",
+                      "key_oracle_ambiguous",
+                      `Independent oracles disagreed on grade draw seed '${activeReport.drawSeed}' and the third-family arbiter ruled ${ambIds.length} case(s) ambiguous (${ambIds.join(", ")}): ${arbRes.reason}. Resume with \`fullsend resume ${runId} --answer "<clarification>"\`.`,
+                      {
+                        headSha,
+                        drawSeed: activeReport.drawSeed,
+                        disagreementIds: ambIds,
+                        reason: arbRes.reason,
+                      },
+                    ),
+                  };
+                }
+                activeResolutionsPath = arbRes.resolutionsPath;
+                activeGradeReq = buildGradeRequest({
+                  oracleACmd: activeOracleACmd,
+                  oracleBCmd: activeOracleBCmd,
+                  oracleFiles: activeOracleFiles,
+                  seed: activeReport.drawSeed,
+                  resolutionsPath: activeResolutionsPath,
+                });
+                try {
+                  gradeRes = await activeGrader.grade(activeGradeReq);
+                } catch (postArbErr) {
+                  if (postArbErr instanceof GradeOracleDisagreementError) {
+                    const remainingIds = postArbErr.report.disagreements.map((d) => d.id);
+                    return {
+                      ok: false,
+                      stoppedState: stopRun(
+                        "grade",
+                        "key_oracle_protocol_failed",
+                        `Oracles still reported unresolved disagreement(s) (${remainingIds.join(", ")}) after author repair and third-family arbiter resolutions on draw seed '${postArbErr.report.drawSeed}' (possible non-deterministic oracle). Resume with \`fullsend resume ${runId}\`.`,
+                        {
+                          headSha,
+                          drawSeed: postArbErr.report.drawSeed,
+                          disagreementIds: remainingIds,
+                          error: postArbErr.message,
+                        },
+                      ),
+                    };
+                  }
+                  throw postArbErr;
+                }
+              }
+            }
+            assertCommitLockedGradeResult(activeGradeReq, gradeRes);
 
             append("grade_recorded", "grade", `${runId}:grade:${attempt}`, {
               attempt,
@@ -2167,7 +2439,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           if (!postProofState.completedStages.includes("grade")) {
             append("transition_completed", "grade", `${runId}:grade:completed`, { headSha });
           }
-          await opts.onCheckpoint?.("after_stage:grade");
+          await checkpoint("after_stage:grade");
         }
 
         // --- Stage: sweep ---
@@ -2184,7 +2456,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
             });
           }
         } else {
-          await opts.onCheckpoint?.("before_stage:sweep");
+          await checkpoint("before_stage:sweep");
           const latestSweepOnHead = postGradeState.sweeps.filter((s) => s.headSha === headSha).at(-1);
           const resumedSweepLimitAfterFailure =
             latestSweepOnHead !== undefined &&
@@ -2271,7 +2543,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           if (!postGradeState.completedStages.includes("sweep")) {
             append("transition_completed", "sweep", `${runId}:sweep:completed`, { headSha, status: sweepOut.status });
           }
-          await opts.onCheckpoint?.("after_stage:sweep");
+          await checkpoint("after_stage:sweep");
         }
 
         // --- Stage: integrity ---
@@ -2285,7 +2557,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
             append("transition_completed", "integrity", `${runId}:integrity:completed`, { headSha });
           }
         } else {
-          await opts.onCheckpoint?.("before_stage:integrity");
+          await checkpoint("before_stage:integrity");
           const latestIntegrityOnHead = postSweepState.integrityRuns.filter((i) => i.headSha === headSha).at(-1);
           const resumedIntegrityLimitAfterFailure =
             latestIntegrityOnHead !== undefined &&
@@ -2499,7 +2771,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           if (!postSweepState.completedStages.includes("integrity")) {
             append("transition_completed", "integrity", `${runId}:integrity:completed`, { headSha });
           }
-          await opts.onCheckpoint?.("after_stage:integrity");
+          await checkpoint("after_stage:integrity");
         }
 
         return { ok: true, headSha, claims };
@@ -2527,7 +2799,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         return { ok: true, headSha: targetHeadSha, claims: currentClaims };
       }
 
-      await opts.onCheckpoint?.("before_stage:review");
+      await checkpoint("before_stage:review");
       const { client, preflight } = await ensureMcp("review");
       const lock = preflight.lock!;
       const caps = preflight.capabilities!;
@@ -2649,7 +2921,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         headSha: reviewResult.headSha,
         roundsUsed: reviewResult.roundsUsed,
       });
-      await opts.onCheckpoint?.("after_stage:review");
+      await checkpoint("after_stage:review");
       return { ok: true, headSha: reviewResult.headSha, claims: updatedClaims };
     });
 
@@ -2675,7 +2947,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       baseBranch: string,
     ): Promise<PullRequestInfo> =>
       runInStage("pr", async () => {
-        await opts.onCheckpoint?.("before_stage:pr");
+        await checkpoint("before_stage:pr");
       const current = replayJournal(runPaths.journalPath).state;
       // Publication boundary invariant: NEVER push or publish a commit without an APPROVED review on that exact SHA.
       if (current.reviewLoop?.approved?.headSha !== headSha) {
@@ -2786,7 +3058,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
             branch,
             baseBranch,
           });
-          await opts.onCheckpoint?.("after_created:pr");
+          await checkpoint("after_created:pr");
         }
         append("pr_recorded", "pr", `${runId}:pr:recorded`, {
           number: prInfo.number,
@@ -2804,7 +3076,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           branch,
           baseBranch,
         });
-        await opts.onCheckpoint?.("after_dispatch:pr");
+        await checkpoint("after_dispatch:pr");
         const existing = await prClient.findExistingPr({ repo, branch, baseBranch, runId });
         if (existing) {
           prInfo = await prClient.updatePr({ repo, number: existing.number, body });
@@ -2819,7 +3091,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           branch,
           baseBranch,
         });
-        await opts.onCheckpoint?.("after_created:pr");
+        await checkpoint("after_created:pr");
         append("pr_recorded", "pr", `${runId}:pr:recorded`, {
           number: prInfo.number,
           url: prInfo.url,
@@ -2838,7 +3110,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           headSha,
         });
       }
-      await opts.onCheckpoint?.("after_stage:pr");
+      await checkpoint("after_stage:pr");
       return prInfo;
     });
 
@@ -2847,13 +3119,13 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       replay = replayJournal(runPaths.journalPath);
       if (!replay.state.completedStages.includes("intake")) {
         currentStage = "intake";
-        await opts.onCheckpoint?.("before_stage:intake");
+        await checkpoint("before_stage:intake");
         const tid = `${runId}:intake:1`;
         append("transition_started", "intake", tid, { clientRequestId: `fullsend:${runId}:intake`, attempt: 1 });
         const requestBytes = readFileSync(runPaths.requestPath);
         const actualSha = sha256Bytes(requestBytes);
         if (replay.state.requestSha256 && actualSha !== replay.state.requestSha256) {
-          throw new Error(
+          throw new PipelineInvariantError(
             `Request hash mismatch on disk: expected ${replay.state.requestSha256}, observed ${actualSha}.`,
           );
         }
@@ -2878,14 +3150,14 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           baseSha,
           projectId,
         });
-        await opts.onCheckpoint?.("after_stage:intake");
+        await checkpoint("after_stage:intake");
       }
 
       // === Stage 2: issue ===
       replay = replayJournal(runPaths.journalPath);
       if (!replay.state.completedStages.includes("issue")) {
         currentStage = "issue";
-        await opts.onCheckpoint?.("before_stage:issue");
+        await checkpoint("before_stage:issue");
         const tid = `${runId}:issue:1`;
         const progress =
           replay.state.inFlightTransition?.stage === "issue"
@@ -2948,14 +3220,14 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           throw new Error(`Filed issue body digest ${filed.bodySha256} does not match ${requestSha256}.`);
         }
         append("transition_completed", "issue", tid, { issue: filed });
-        await opts.onCheckpoint?.("after_stage:issue");
+        await checkpoint("after_stage:issue");
       }
 
       // === Stage 3: preflight ===
       replay = replayJournal(runPaths.journalPath);
       if (!replay.state.completedStages.includes("preflight")) {
         currentStage = "preflight";
-        await opts.onCheckpoint?.("before_stage:preflight");
+        await checkpoint("before_stage:preflight");
         const tid = `${runId}:preflight:1`;
         append("transition_started", "preflight", tid, { clientRequestId: `fullsend:${runId}:preflight`, attempt: 1 });
         const effectiveLockPath = replay.state.lockPath ?? cliLockPath;
@@ -2986,7 +3258,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           warnings: preflight.warnings,
           roles: preflight.roles,
         });
-        await opts.onCheckpoint?.("after_stage:preflight");
+        await checkpoint("after_stage:preflight");
       }
 
       // S5: If any capped checker still has pending interruption or deferred project/checkout cleanup,
@@ -3002,12 +3274,14 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       replay = replayJournal(runPaths.journalPath);
       if (!replay.state.completedStages.includes("key")) {
         currentStage = "key";
-        await opts.onCheckpoint?.("before_stage:key");
+        await checkpoint("before_stage:key");
         const { client, preflight } = await ensureMcp("key");
-        // S2: Only advance attempt for non-transient key re-decision resumptions (owner clarifications);
+        // S2: Advance attempt for key re-decision resumptions (owner clarifications AND oracle protocol failures);
         // transient stops (stalled_on_approval, wait_timeout, token_expired) reattach to attempt N without duplicating checkers.
         const keyReDecisionResumptions = replay.state.stopResumptions.filter(
-          (r) => r.stage === "key" && !AUTO_RESUMABLE_STOP_REASONS.has(r.stopReason),
+          (r) =>
+            r.stage === "key" &&
+            (!AUTO_RESUMABLE_STOP_REASONS.has(r.stopReason) || r.stopReason === "key_oracle_protocol_failed"),
         );
         const keyOwnerClarifications = keyReDecisionResumptions
           .map((r) => r.answer)
@@ -3030,6 +3304,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           sleep: opts.sleepMsFn,
           runtimeMode: opts.checkerRuntimeMode,
           attempt: keyReDecisionResumptions.length + 1,
+          ...(opts.oracleCrossCheckSeeds !== undefined ? { oracleCrossCheckSeeds: opts.oracleCrossCheckSeeds } : {}),
           ...(keyOwnerClarifications.length > 0 ? { ownerClarifications: keyOwnerClarifications } : {}),
           ...(persistedGradeCfg?.mode ? { gradeModeOverride: persistedGradeCfg.mode } : {}),
           ...(persistedGradeCfg?.baseRunnerCommand?.trim() ? { hasCliBaseRunnerOverride: true } : {}),
@@ -3057,27 +3332,59 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
             },
           );
         }
+        if (keyResult.status === "key_oracle_protocol_failed") {
+          return stopRun(
+            "key",
+            "key_oracle_protocol_failed",
+            `Answer-key oracle/generator protocol validation failed after independent author repair: ${keyResult.reason}. Resume with \`fullsend resume ${runId}\` (or pass \`--answer "<guidance>"\`).`,
+            {
+              keyWriterA: keyResult.keyWriterA,
+              keyWriterB: keyResult.keyWriterB,
+              error: keyResult.reason,
+              reason: keyResult.reason,
+            },
+          );
+        }
+        if (keyResult.status === "key_oracle_ambiguous") {
+          return stopRun(
+            "key",
+            "key_oracle_ambiguous",
+            `Independent cross-family oracles disagreed on pre-build cross-check inputs after author repair, and the third-family arbiter ruled one or more cases ambiguous: ${keyResult.reason}. Resume with \`fullsend resume ${runId} --answer "<clarification>"\`.`,
+            {
+              keyWriterA: keyResult.keyWriterA,
+              keyWriterB: keyResult.keyWriterB,
+              ...(keyResult.disagreementIds && keyResult.disagreementIds.length > 0
+                ? { disagreementIds: keyResult.disagreementIds }
+                : {}),
+              reason: keyResult.reason,
+            },
+          );
+        }
         append("transition_completed", "key", `${runId}:key:completed`, {
           decision: keyResult.status,
         });
-        await opts.onCheckpoint?.("after_stage:key");
+        await checkpoint("after_stage:key");
       }
 
       // S1: Unconditionally require and validate a persisted keyStage decision before downstream stages consume it,
       // even when `key` is already in `completedStages` (e.g. on crash-resume or tampered journal).
       replay = replayJournal(runPaths.journalPath);
       if (!replay.state.keyStage) {
-        throw new Error(
+        throw new PipelineInvariantError(
           "Completed key stage is missing a valid journaled key_stage_decided record; refusing to proceed.",
         );
       }
       {
         const { preflight } = await ensureMcp("key");
-        assertReplayedKeyStageValid(replay.state.keyStage, {
-          baseSha: replay.state.baseSha!,
-          expectedRequestSha256: replay.state.requestSha256!,
-          lock: preflight.lock!,
-        });
+        try {
+          assertReplayedKeyStageValid(replay.state.keyStage, {
+            baseSha: replay.state.baseSha!,
+            expectedRequestSha256: replay.state.requestSha256!,
+            lock: preflight.lock!,
+          });
+        } catch (invErr) {
+          throw new PipelineInvariantError(invErr instanceof Error ? invErr.message : String(invErr));
+        }
       }
 
       // === Stage 5: build ===
@@ -3085,7 +3392,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       const baseBranch = opts.baseBranch?.trim() || replay.state.baseBranch || "main";
       if (!replay.state.build) {
         currentStage = "build";
-        await opts.onCheckpoint?.("before_stage:build");
+        await checkpoint("before_stage:build");
         const tid = `${runId}:build:1`;
         const inFlightBuildProgress =
           replay.state.transitions[tid]?.progress ??
@@ -3153,7 +3460,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           headSha: built.headSha,
           branch: validatedBranch,
         });
-        await opts.onCheckpoint?.("after_stage:build");
+        await checkpoint("after_stage:build");
       } else if (!replay.state.completedStages.includes("build")) {
         append("transition_completed", "build", `${runId}:build:1`, {
           headSha: replay.state.build.headSha,
@@ -3192,6 +3499,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
             .filter(
               (r) =>
                 r.answer &&
+                r.stopReason !== "key_oracle_ambiguous" &&
                 (r.stage === "proof" ||
                   r.stage === "grade" ||
                   r.stage === "sweep" ||
@@ -3337,7 +3645,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         }
 
         currentStage = "ci_wait";
-        await opts.onCheckpoint?.("before_stage:ci_wait");
+        await checkpoint("before_stage:ci_wait");
         const repo = replay.state.repoSlug!;
         let ciFixAttempts = replay.state.ciChecks.filter((c) => c.status === "failed").length;
 
@@ -3558,7 +3866,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                 headSha,
                 summary: finalSnap.summary,
               });
-              await opts.onCheckpoint?.("after_stage:ci_wait");
+              await checkpoint("after_stage:ci_wait");
               return { ok: true };
             }
 
@@ -3628,7 +3936,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       replay = replayJournal(runPaths.journalPath);
       if (!replay.state.completedStages.includes("merge")) {
         currentStage = "merge";
-        await opts.onCheckpoint?.("before_stage:merge");
+        await checkpoint("before_stage:merge");
         let revalidationDeadlineMs: number | undefined;
         while (true) {
           replay = replayJournal(runPaths.journalPath);
@@ -3828,7 +4136,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                   headSha: currentHeadSha,
                   method: mergeMethod,
                 });
-                await opts.onCheckpoint?.("after_dispatch:merge");
+                await checkpoint("after_dispatch:merge");
               };
               const usesGateMergeRunner = mergeRunner instanceof GateMergeRunner;
               if (!usesGateMergeRunner) {
@@ -3867,7 +4175,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                     status: mergeErr.isDefinitiveFailure ? "failed" : "pending",
                     checks: [],
                     failingChecks: mergeErr.isDefinitiveFailure ? [mergeErr.checksLine.slice(0, 200)] : [],
-                    summary: `Gate check detected incomplete/failing CI before merge: ${mergeErr.checksLine.slice(0, 300)}`,
+                    summary: `Gate check detected incomplete/failing CI before merge: ${mergeErr.checksLine}`,
                   });
                 }
                 throw mergeErr;
@@ -3877,7 +4185,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                   `Merge runner failed to produce a valid 40-hex mergeCommitSha for PR #${prRec.number}.`,
                 );
               }
-              await opts.onCheckpoint?.("after_side_effect:merge");
+              await checkpoint("after_side_effect:merge");
               append("merge_recorded", "merge", `${runId}:merge:recorded`, {
                 prNumber: prRec.number,
                 prUrl: prRec.url,
@@ -3893,7 +4201,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
             prNumber: prRec.number,
             mergeCommitSha: replayJournal(runPaths.journalPath).state.merge!.mergeCommitSha,
           });
-          await opts.onCheckpoint?.("after_stage:merge");
+          await checkpoint("after_stage:merge");
           break;
         }
       }
@@ -3904,7 +4212,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         const { client } = await ensureMcp("report");
         await reconcileAllPendingCappedCheckers(client, runPaths.journalPath, runId);
       }
-      await opts.onCheckpoint?.("before_finalize");
+      await checkpoint("before_finalize");
       append("transition_completed", "report", `${runId}:report:completed`, { status: "completed" });
       append("run_completed", "report", `${runId}:complete`, {
         completedStages: replayJournal(runPaths.journalPath).state.completedStages,
@@ -3912,6 +4220,12 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       emitReportMarker("completed");
       return replayJournal(runPaths.journalPath).state;
     } catch (err) {
+      if (err instanceof CheckpointCrashError) {
+        throw err.causeError;
+      }
+      if (err instanceof PipelineInvariantError) {
+        throw err;
+      }
       if (err instanceof ThreadStalledError) {
         return stopRun(currentStage, err.stopReason, err.question, {
           threadId: err.threadId,
@@ -3972,11 +4286,54 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           },
         );
       }
-      const message = err instanceof Error ? err.message : String(err);
-      append("transition_failed", currentStage, `${runId}:${currentStage}:failed`, { error: message });
-      append("run_failed", currentStage, `${runId}:${currentStage}:failed`, { error: message });
-      emitReportMarker("failed");
-      throw err;
+      // General backstop (Item 1): any unclassified stage error becomes a resumable stop with
+      // full untruncated logs saved on disk and journaled — NEVER a terminal `run_failed`.
+      const errorName = err instanceof Error && err.name ? err.name : typeof err;
+      const errorMessage = err instanceof Error ? err.message : String(err);
+      const errorStack = err instanceof Error && typeof err.stack === "string" ? err.stack : undefined;
+      const causeText =
+        err instanceof Error && "cause" in err && err.cause !== undefined
+          ? err.cause instanceof Error
+            ? `${err.cause.name}: ${err.cause.message}${err.cause.stack ? `\n${err.cause.stack}` : ""}`
+            : String(err.cause)
+          : undefined;
+      let nextSeq = Date.now();
+      try {
+        nextSeq = replayJournal(runPaths.journalPath).state.lastSeq + 1;
+      } catch {
+        // Fallback to timestamp if journal cannot be replayed.
+      }
+      const logsDir = join(runPaths.runDir, "logs");
+      mkdirSync(logsDir, { recursive: true, mode: 0o700 });
+      chmodSync(logsDir, 0o700);
+      const logPath = join(logsDir, `stage-error-${currentStage}-${nextSeq}.log`);
+      const logBody = [
+        `timestamp: ${new Date().toISOString()}`,
+        `runId: ${runId}`,
+        `stage: ${currentStage}`,
+        `errorName: ${errorName}`,
+        "",
+        "--- message ---",
+        errorMessage,
+        ...(errorStack ? ["", "--- stack ---", errorStack] : []),
+        ...(causeText ? ["", "--- cause ---", causeText] : []),
+        "",
+      ].join("\n");
+      writeFileAtomic(logPath, logBody, 0o600);
+      const question = `Stage '${currentStage}' stopped on an unclassified error (${errorName}): ${errorMessage}\nFull error log: ${logPath}\nResume with \`fullsend resume ${runId}\`.`;
+      return stopRun(currentStage, "unclassified_stage_error", question, {
+        error: errorMessage,
+        errorName,
+        ...(errorStack ? { errorStack } : {}),
+        logPath,
+        details: {
+          error: errorMessage,
+          errorName,
+          ...(errorStack ? { errorStack } : {}),
+          ...(causeText ? { cause: causeText } : {}),
+          logPath,
+        },
+      });
     }
   } finally {
     if (ownedClient) {

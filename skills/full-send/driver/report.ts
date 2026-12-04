@@ -275,6 +275,18 @@ export function formatRunReportMarkdown(report: JournalRunReport): string {
     if (report.stop.prUrl) {
       lines.push(`- **Open PR:** ${report.stop.prUrl}`);
     }
+    if (report.stop.drawSeed) {
+      lines.push(`- **Draw Seed:** \`${report.stop.drawSeed}\``);
+    }
+    if (report.stop.disagreementIds && report.stop.disagreementIds.length > 0) {
+      lines.push(`- **Disagreement IDs:** ${report.stop.disagreementIds.map((id) => `\`${id}\``).join(", ")}`);
+    }
+    if (report.stop.logPath) {
+      lines.push(`- **Log Path:** \`${report.stop.logPath}\``);
+    }
+    if (report.stop.error) {
+      lines.push(`- **Error:** ${report.stop.error}`);
+    }
     lines.push(`- **Question:** ${report.stop.question}`);
   }
 

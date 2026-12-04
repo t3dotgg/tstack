@@ -34,7 +34,7 @@ import {
   type RepoChecksPolicy,
 } from "./pr.ts";
 import { buildRunReport, formatRunReportMarkdown, hashRunReport } from "./report.ts";
-import { CHECKER_ROLES, getCheckerOutputSchema } from "./schemas.ts";
+import { CHECKER_ROLES, computeOracleDisagreementId, getCheckerOutputSchema } from "./schemas.ts";
 import {
   CheckerCapExceededError,
   classifyThreadInspectionIdleState,
@@ -1189,15 +1189,20 @@ sys.exit(2)
         mcpUrl: fakeT3Expired.mcpUrl,
         mode: "full",
       });
-      await expect(
-        runPipeline(init.runId, {
-          stateDir,
-          mcpUrl: fakeT3Expired.mcpUrl,
-          token: expiredToken,
-          nowMs,
-          issueFiler: new InMemoryIssueFiler(),
-        }),
-      ).rejects.toThrow(/expired/iu);
+      const expiredStopped = await runPipeline(init.runId, {
+        stateDir,
+        mcpUrl: fakeT3Expired.mcpUrl,
+        token: expiredToken,
+        nowMs,
+        issueFiler: new InMemoryIssueFiler(),
+      });
+      expect(expiredStopped.status).toBe("stopped");
+      expect(expiredStopped.runStopped?.stopReason).toBe("unclassified_stage_error");
+      expect(expiredStopped.runStopped?.stage).toBe("preflight");
+      expect(expiredStopped.runStopped?.error).toMatch(/expired/iu);
+      expect(expiredStopped.runStopped?.logPath).toBeTruthy();
+      expect(existsSync(expiredStopped.runStopped!.logPath!)).toBe(true);
+      expect(parseJournalFile(init.runPaths.journalPath).entries.some((e) => e.type === "run_failed")).toBe(false);
       expect(fakeT3Expired.calls.length).toBe(0);
       expect(fakeT3Expired.launchedThreads.length).toBe(0);
     } finally {
@@ -2034,8 +2039,13 @@ sys.exit(2)
         ciPollIntervalMs: 0,
       };
 
-      // Step 1: Transient issue verify failure after create -> fails, then resume MUST NOT re-create issue!
-      await expect(runPipeline(init.runId, sharedOpts)).rejects.toThrow(/Transient GitHub 502/u);
+      // Step 1: Transient issue verify failure after create -> stops resumably (never run_failed), then resume MUST NOT re-create issue!
+      const issueErrStopped = await runPipeline(init.runId, sharedOpts);
+      expect(issueErrStopped.status).toBe("stopped");
+      expect(issueErrStopped.runStopped?.stopReason).toBe("unclassified_stage_error");
+      expect(issueErrStopped.runStopped?.stage).toBe("issue");
+      expect(issueErrStopped.runStopped?.error).toMatch(/Transient GitHub 502/u);
+      expect(parseJournalFile(init.runPaths.journalPath).entries.some((e) => e.type === "run_failed")).toBe(false);
       expect(issueCreateCount).toBe(1);
 
       // Step 2: Resume -> runs through A, fails CI on A, fixes to B, and stalls during round 2 review on B!
@@ -2150,7 +2160,13 @@ sys.exit(2)
           maxCiFixRounds: 1,
           ciPollIntervalMs: 0,
         };
-        await expect(runPipeline(ciCrashInit.runId, crashOpts)).rejects.toThrow(/Simulated crash right after ci_check_recorded/u);
+        const fixErrStopped = await runPipeline(ciCrashInit.runId, crashOpts);
+        expect(fixErrStopped.status).toBe("stopped");
+        expect(fixErrStopped.runStopped?.stopReason).toBe("unclassified_stage_error");
+        expect(fixErrStopped.runStopped?.error).toMatch(/Simulated crash right after ci_check_recorded/u);
+        expect(parseJournalFile(ciCrashInit.runPaths.journalPath).entries.some((e) => e.type === "run_failed")).toBe(
+          false,
+        );
         // Explicitly simulate crashing BEFORE pending_fix_started was written by truncating back to ci_check_recorded!
         const rawLines = readFileSync(ciCrashInit.runPaths.journalPath, "utf8").trim().split(/\r?\n/u);
         const ciIdx = rawLines.findIndex((l) => JSON.parse(l).type === "ci_check_recorded");
@@ -2190,79 +2206,82 @@ sys.exit(2)
         getCheckRuns: prClient.getCheckRuns.bind(prClient),
       });
       // 4a. Unrelated open PR (missing marker)
-      await expect(
-        runPipeline(unrelatedInit.runId, {
-          stateDir: unrelatedStateDir,
-          mcpUrl: fakeT3.mcpUrl,
-          token: fakeT3.token,
-          issueFiler: new InMemoryIssueFiler(),
-          prClient: makeGuardedPrClient({
-            number: 999,
-            url: "https://github.com/BrettHamlin/tstack/pull/999",
-            state: "OPEN",
-            headSha: shaA,
-            headRefName: "feat/r2-reg",
-            baseRefName: "main",
-            headRepoOwner: "BrettHamlin",
-            headRepoName: "tstack",
-            body: "Unrelated manual PR with no run marker",
-          }),
-          pushBranch: () => {
-            unrelatedPushed = true;
-          },
-          buildRunner: () => ({ headSha: shaB, branch: "feat/r2-reg", baseBranch: "main" }),
-          integrityScanner: () => ({ flags: [] }),
+      const unrelatedStopped = await runPipeline(unrelatedInit.runId, {
+        stateDir: unrelatedStateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        issueFiler: new InMemoryIssueFiler(),
+        prClient: makeGuardedPrClient({
+          number: 999,
+          url: "https://github.com/BrettHamlin/tstack/pull/999",
+          state: "OPEN",
+          headSha: shaA,
+          headRefName: "feat/r2-reg",
+          baseRefName: "main",
+          headRepoOwner: "BrettHamlin",
+          headRepoName: "tstack",
+          body: "Unrelated manual PR with no run marker",
         }),
-      ).rejects.toThrow(/open PR #999.*does not match expected base/iu);
+        pushBranch: () => {
+          unrelatedPushed = true;
+        },
+        buildRunner: () => ({ headSha: shaB, branch: "feat/r2-reg", baseBranch: "main" }),
+        integrityScanner: () => ({ flags: [] }),
+      });
+      expect(unrelatedStopped.status).toBe("stopped");
+      expect(unrelatedStopped.runStopped?.stopReason).toBe("unclassified_stage_error");
+      expect(unrelatedStopped.runStopped?.error).toMatch(/open PR #999.*does not match expected base/iu);
       expect(unrelatedPushed).toBe(false);
 
       // 4b. Retargeted PR (has run marker, wrong baseRefName) -> refused BEFORE push!
-      await expect(
-        runPipeline(unrelatedInit.runId, {
-          stateDir: unrelatedStateDir,
-          mcpUrl: fakeT3.mcpUrl,
-          token: fakeT3.token,
-          issueFiler: new InMemoryIssueFiler(),
-          prClient: makeGuardedPrClient({
-            number: 998,
-            url: "https://github.com/BrettHamlin/tstack/pull/998",
-            state: "OPEN",
-            headSha: shaA,
-            headRefName: "feat/r2-reg",
-            baseRefName: "release",
-            headRepoOwner: "BrettHamlin",
-            headRepoName: "tstack",
-            body: runIdPrMarker(unrelatedInit.runId),
-          }),
-          pushBranch: () => {
-            unrelatedPushed = true;
-          },
-          buildRunner: () => ({ headSha: shaB, branch: "feat/r2-reg", baseBranch: "main" }),
-          integrityScanner: () => ({ flags: [] }),
+      const retargetedStopped = await runPipeline(unrelatedInit.runId, {
+        stateDir: unrelatedStateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        issueFiler: new InMemoryIssueFiler(),
+        prClient: makeGuardedPrClient({
+          number: 998,
+          url: "https://github.com/BrettHamlin/tstack/pull/998",
+          state: "OPEN",
+          headSha: shaA,
+          headRefName: "feat/r2-reg",
+          baseRefName: "release",
+          headRepoOwner: "BrettHamlin",
+          headRepoName: "tstack",
+          body: runIdPrMarker(unrelatedInit.runId),
         }),
-      ).rejects.toThrow(/open PR #998.*does not match expected base/iu);
+        pushBranch: () => {
+          unrelatedPushed = true;
+        },
+        buildRunner: () => ({ headSha: shaB, branch: "feat/r2-reg", baseBranch: "main" }),
+        integrityScanner: () => ({ flags: [] }),
+      });
+      expect(retargetedStopped.status).toBe("stopped");
+      expect(retargetedStopped.runStopped?.stopReason).toBe("unclassified_stage_error");
+      expect(retargetedStopped.runStopped?.error).toMatch(/open PR #998.*does not match expected base/iu);
       expect(unrelatedPushed).toBe(false);
 
       // 4c. Incomplete PR metadata -> refused BEFORE push!
-      await expect(
-        runPipeline(unrelatedInit.runId, {
-          stateDir: unrelatedStateDir,
-          mcpUrl: fakeT3.mcpUrl,
-          token: fakeT3.token,
-          issueFiler: new InMemoryIssueFiler(),
-          prClient: makeGuardedPrClient({
-            number: 997,
-            url: "https://github.com/BrettHamlin/tstack/pull/997",
-            state: "OPEN",
-            headSha: shaA,
-          }),
-          pushBranch: () => {
-            unrelatedPushed = true;
-          },
-          buildRunner: () => ({ headSha: shaB, branch: "feat/r2-reg", baseBranch: "main" }),
-          integrityScanner: () => ({ flags: [] }),
+      const incompleteStopped = await runPipeline(unrelatedInit.runId, {
+        stateDir: unrelatedStateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        issueFiler: new InMemoryIssueFiler(),
+        prClient: makeGuardedPrClient({
+          number: 997,
+          url: "https://github.com/BrettHamlin/tstack/pull/997",
+          state: "OPEN",
+          headSha: shaA,
         }),
-      ).rejects.toThrow(/open PR #997.*incomplete identity metadata/iu);
+        pushBranch: () => {
+          unrelatedPushed = true;
+        },
+        buildRunner: () => ({ headSha: shaB, branch: "feat/r2-reg", baseBranch: "main" }),
+        integrityScanner: () => ({ flags: [] }),
+      });
+      expect(incompleteStopped.status).toBe("stopped");
+      expect(incompleteStopped.runStopped?.stopReason).toBe("unclassified_stage_error");
+      expect(incompleteStopped.runStopped?.error).toMatch(/open PR #997.*incomplete identity metadata/iu);
       expect(unrelatedPushed).toBe(false);
 
       // Step 5: Rename out of a covered sweep_paths directory STILL triggers required sweep!
@@ -2934,38 +2953,40 @@ sys.exit(2)
           );
         },
       };
-      let lateErr: unknown;
-      try {
-        await runPipeline(initLate.runId, {
-          stateDir: stateLate,
-          mcpUrl: fakeT3.mcpUrl,
-          token: fakeT3.token,
-          issueFiler: new InMemoryIssueFiler(),
-          prClient: latePrClient,
-          mergeRunner: {
-            async mergePr() {
-              throw new Error("must not merge when pre-merge recheck sees failing check");
-            },
+      let mergeCalled = false;
+      const lateStopped = await runPipeline(initLate.runId, {
+        stateDir: stateLate,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        issueFiler: new InMemoryIssueFiler(),
+        prClient: latePrClient,
+        mergeRunner: {
+          async mergePr() {
+            mergeCalled = true;
+            throw new Error("must not merge when pre-merge recheck sees failing check");
           },
-          pushBranch: () => undefined,
-          buildRunner: () => ({ headSha, branch: "feat/fix-f-empty", baseBranch: "main" }),
-          integrityScanner: () => ({ flags: [] }),
-          onCheckpoint: (pt) => {
-            if (pt === "after_stage:ci_wait") lateCheckActive = true;
-          },
-          nowMsFn: () => lateClock,
-          sleepMsFn: async (ms) => {
-            lateClock += ms;
-          },
-          ciPollIntervalMs: 30_000,
-          emptyChecksGraceMs: 60_000,
-          ciTimeoutMs: 600_000,
-        });
-      } catch (err) {
-        lateErr = err;
-      }
-      expect(lateErr).toBeInstanceOf(MergeChecksNotReadyError);
-      expect((lateErr as MergeChecksNotReadyError).checksLine).toBe("FAIL checks: failing: external-bot (FAILURE)");
+        },
+        pushBranch: () => undefined,
+        buildRunner: () => ({ headSha, branch: "feat/fix-f-empty", baseBranch: "main" }),
+        integrityScanner: () => ({ flags: [] }),
+        onCheckpoint: (pt) => {
+          if (pt === "after_stage:ci_wait") lateCheckActive = true;
+        },
+        nowMsFn: () => lateClock,
+        sleepMsFn: async (ms) => {
+          lateClock += ms;
+        },
+        ciPollIntervalMs: 30_000,
+        emptyChecksGraceMs: 60_000,
+        ciTimeoutMs: 600_000,
+      });
+      expect(mergeCalled).toBe(false);
+      expect(lateStopped.status).toBe("stopped");
+      expect(lateStopped.runStopped?.stopReason).toBe("unclassified_stage_error");
+      expect(lateStopped.runStopped?.stage).toBe("merge");
+      expect(lateStopped.runStopped?.errorName).toBe("MergeChecksNotReadyError");
+      expect(lateStopped.runStopped?.error).toContain("FAIL checks: failing: external-bot (FAILURE)");
+      expect(parseJournalFile(initLate.runPaths.journalPath).entries.some((e) => e.type === "run_failed")).toBe(false);
     } finally {
       fakeT3.stop();
     }
@@ -8022,6 +8043,323 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       expect(pipeFake.projects.has(recB2.projectId!)).toBe(true);
     } finally {
       pipeFake.stop();
+    }
+  });
+
+  test("Fix I (Item 5): keytool.py exit 3 (DISAGREEMENTS) at grade routes through 1 isolated author repair -> exact --seed replay -> third-family arbiter -> --resolutions replay, and ambiguous stops resumably with --answer", async () => {
+    const lock = loadLockFile().lock;
+    const caseDir = join(tmpDir, "fix-i-grade-exit3");
+    const repoDir = join(caseDir, "repo");
+    const baseSha = initGitRepo(repoDir);
+    runGit(["checkout", "-b", "feat/fix-i-grade"], repoDir);
+    const runnerScript = [
+      "import json, sys",
+      "cases = json.loads(sys.stdin.read())['cases']",
+      "print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': 'small' if c['input']['x'] < 5 else 'A_GRADE_VAL'} for c in cases]}))",
+    ].join("\n");
+    const headSha = commitFile(repoDir, "runner.py", `${runnerScript}\n`, "add runner shim");
+    const mergeSha = "e".repeat(40);
+
+    // Fake keytool.py: executes real oracle_a & oracle_b on a grade-time drawn input (x=99, unseen during Phase 4b!).
+    // Returns exit 3 with exact DISAGREEMENTS JSON when they disagree and --resolutions doesn't cover the ID;
+    // returns exit 0 accepted JSON once oracles agree or --resolutions covers it.
+    const fakeKeytoolPath = join(caseDir, "fake_keytool.py");
+    const keytoolLogPath = join(caseDir, "keytool_invocations.jsonl");
+    const fakeKeytoolSrc = [
+      "import hashlib, json, shlex, subprocess, sys",
+      "args = sys.argv[1:]",
+      "def get_one(flag):",
+      "    return args[args.index(flag) + 1] if flag in args else ''",
+      "def canon(obj):",
+      "    return json.dumps(obj, sort_keys=True, separators=(',', ':'))",
+      "def did(ma, mb, layer, inp_c, ra, ea, rb, eb):",
+      "    p = [ma, mb, layer, inp_c, ra, canon(ea), rb, canon(eb)]",
+      "    return 'D-' + hashlib.sha256(canon(p).encode()).hexdigest()[:10]",
+      "oa = get_one('--oracle-a')",
+      "ob = get_one('--oracle-b')",
+      "ma = get_one('--model-a')",
+      "mb = get_one('--model-b')",
+      "sha = get_one('--commit-sha')",
+      "seed = get_one('--seed') or 'seed-grade-42'",
+      "res_path = get_one('--resolutions')",
+      "attempt = int(get_one('--attempt') or '1')",
+      "resolutions = json.loads(open(res_path).read()) if res_path else {}",
+      "cases = [{'layer': 'unit', 'rule': 'R1', 'input': {'x': 99}}]",
+      "def run_o(cmd):",
+      "    p = subprocess.run(shlex.split(cmd), input=json.dumps({'cases': cases}), text=True, capture_output=True)",
+      "    assert p.returncode == 0, p.stderr",
+      "    return [r['value'] for r in json.loads(p.stdout)['results']]",
+      "va = run_o(oa)[0]",
+      "vb = run_o(ob)[0]",
+      "with open(" + JSON.stringify(keytoolLogPath) + ", 'a') as lf:",
+      "    lf.write(json.dumps({'seed': get_one('--seed'), 'effective_seed': seed, 'resolutions_path': res_path, 'resolutions': resolutions, 'va': va, 'vb': vb}) + '\\n')",
+      "d_id = did(ma, mb, 'unit', canon(cases[0]['input']), 'R1', va, 'R1', vb)",
+      "if va != vb and d_id not in resolutions:",
+      "    rep = {",
+      "        'status': 'DISAGREEMENTS',",
+      "        'mode': 'two_family_oracle',",
+      "        'attempt': attempt,",
+      "        'commit_sha': sha,",
+      "        'draw_seed': seed,",
+      "        'inputs_sha256': 'a' * 64,",
+      "        'model_a': ma, 'family_a': 'openai',",
+      "        'model_b': mb, 'family_b': 'anthropic',",
+      "        'agreed_count': 0, 'total_count': 1,",
+      "        'disagreements': [{'id': d_id, 'layer': 'unit', 'rule_a': 'R1', 'rule_b': 'R1', 'input': {'x': 99}, 'expected_a': va, 'expected_b': vb}],",
+      "    }",
+      "    print(json.dumps(rep))",
+      "    sys.exit(3)",
+      "print(json.dumps({'accepted': True, 'commit_sha': sha, 'inputs_sha256': 'a' * 64, 'key_sha256': 'b' * 64, 'failing_rules': [], 'canary_leaked': False}))",
+      "sys.exit(0)",
+    ].join("\n");
+    writeFileSync(fakeKeytoolPath, `${fakeKeytoolSrc}\n`, "utf8");
+
+    const specOut = {
+      status: "contract" as const,
+      oracle_command: null,
+      grade_mode: "oracle-grade" as const,
+      entry_point: {
+        kind: "function" as const,
+        name: "classify",
+        signature: "classify(x: int) -> str",
+        input_schema: '{"x": int}',
+        output_schema: "str",
+      },
+      rules: ["R1"],
+      public_fixtures: [{ layer: "unit", rule: "R1", input_json: JSON.stringify({ x: 1 }) }],
+      base_runner: null,
+      reason: "Contract.",
+    };
+    const genSrc = [
+      "import argparse, json",
+      "ap = argparse.ArgumentParser(); ap.add_argument('--seed', required=True); ap.add_argument('--attempt', required=True); ap.parse_args()",
+      "print(json.dumps({'cases': [{'layer': 'unit', 'rule': 'R1', 'input': {'x': 2}}]}))",
+    ].join("\n");
+    // Agree on x<50 (Phase 4b), disagree on x=99 (grade time!)
+    const oracleA = [
+      "import json, sys",
+      "cases = json.loads(sys.stdin.read())['cases']",
+      "print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': 'small' if c['input']['x'] < 5 else 'A_GRADE_VAL'} for c in cases]}))",
+    ].join("\n");
+    const oracleB = [
+      "import json, sys",
+      "cases = json.loads(sys.stdin.read())['cases']",
+      "print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': 'small' if c['input']['x'] < 5 else 'B_GRADE_VAL'} for c in cases]}))",
+    ].join("\n");
+
+    const expectedDid = computeOracleDisagreementId({
+      modelA: lock.roles.key_writer_a.model,
+      modelB: lock.roles.key_writer_b.model,
+      layer: "unit",
+      input: { x: 99 },
+      ruleA: "R1",
+      expectedA: "A_GRADE_VAL",
+      ruleB: "R1",
+      expectedB: "B_GRADE_VAL",
+    });
+
+    // Flow: grade exit 3 -> 1 isolated repair (still disagrees) -> arbiter rules ambiguous -> stops cleanly as key_oracle_ambiguous
+    // -> owner resumes with --answer -> arbiter rules pick_a using owner clarification on SAME --seed -> replays with --resolutions -> MERGED!
+    const stateDir = join(caseDir, "state");
+    const repairPromptsA: string[] = [];
+    const repairPromptsB: string[] = [];
+    let arbiterCallCount = 0;
+    let fixRunnerCalls = 0;
+    const fakeT3 = startFakeT3Server({
+      requireRegisteredProject: true,
+      outputHandler: (args) => {
+        const title = String(args.title ?? "");
+        const msg = String(args.message ?? "");
+        if (title.includes("arbiter")) {
+          arbiterCallCount += 1;
+          if (arbiterCallCount === 1) {
+            return {
+              rulings: [{ id: expectedDid, choice: "ambiguous", reason: "Need owner ruling for x=99." }],
+              summary: "Ambiguous at x=99.",
+            };
+          }
+          expect(msg).toContain("Owner Clarification (Authoritative)");
+          expect(msg).toContain("Use A_GRADE_VAL for x >= 5");
+          return {
+            rulings: [{ id: expectedDid, choice: "pick_a", reason: "Owner clarified A_GRADE_VAL." }],
+            summary: "Resolved to A per owner.",
+          };
+        }
+        if (msg.includes("Independent Oracle Cross-Check Repair")) {
+          if (title.includes("key_writer_a")) {
+            repairPromptsA.push(msg);
+            return { language: "python3", oracle_source: oracleA, input_gen_source: genSrc, reason: "A stands" };
+          }
+          repairPromptsB.push(msg);
+          return { language: "python3", oracle_source: oracleB, input_gen_source: genSrc, reason: "B stands" };
+        }
+        if (msg.includes("Phase 4b: Executable Oracle")) {
+          if (title.includes("key_writer_a")) {
+            return { language: "python3", oracle_source: oracleA, input_gen_source: genSrc, reason: "init A" };
+          }
+          return { language: "python3", oracle_source: oracleB, input_gen_source: genSrc, reason: "init B" };
+        }
+        if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+          return specOut;
+        }
+        return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: headSha, findings: [] };
+      },
+    });
+    try {
+      const init = initializeRun({
+        requestBytes: Buffer.from("Classify x.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/tstack",
+        baseSha,
+        projectId: "proj-fix-i-grade",
+        stateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        mode: "full",
+      });
+      const prClient = new FakePrClient();
+      const commonOpts = {
+        stateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        env: { ...process.env, TSTACK_ANSWER_KEY_TOOL: fakeKeytoolPath },
+        issueFiler: new InMemoryIssueFiler(),
+        prClient,
+        mergeRunner: {
+          mergePr: async () => ({ merged: true, mergeCommitSha: mergeSha, method: "merge" as const, alreadyMerged: false }),
+        },
+        pushBranch: () => undefined,
+        buildRunner: () => ({
+          headSha,
+          branch: "feat/fix-i-grade",
+          baseBranch: "main",
+          gradeRunner: { runtime: "python3" as const, entry: "runner.py", argv: ["runner.py"] },
+        }),
+        fixRunner: () => {
+          fixRunnerCalls += 1;
+          throw new Error("must not dispatch builder fix when resuming key_oracle_ambiguous");
+        },
+        proofRunner: () => ({ passed: true, commands: ["ok"], summary: "proof ok" }),
+        integrityScanner: () => ({ flags: [] }),
+        oracleCrossCheckSeeds: 1,
+      };
+
+      const stopped = await runPipeline(init.runId, commonOpts);
+      expect(stopped.status).toBe("stopped");
+      expect(stopped.runStopped?.stopReason).toBe("key_oracle_ambiguous");
+      expect(stopped.runStopped?.stage).toBe("grade");
+      expect(stopped.runStopped?.drawSeed).toBe("seed-grade-42");
+      expect(stopped.runStopped?.disagreementIds).toEqual([expectedDid]);
+      expect(parseJournalFile(init.runPaths.journalPath).entries.some((e) => e.type === "run_failed")).toBe(false);
+      // Verify strict author isolation on grade-time repair!
+      expect(repairPromptsA.length).toBe(1);
+      expect(repairPromptsB.length).toBe(1);
+      expect(repairPromptsA[0]).toContain("A_GRADE_VAL");
+      expect(repairPromptsA[0]).not.toContain("B_GRADE_VAL");
+      expect(repairPromptsB[0]).toContain("B_GRADE_VAL");
+      expect(repairPromptsB[0]).not.toContain("A_GRADE_VAL");
+
+      // Resume with owner clarification -> resolves to pick_a on SAME draw seed -> completes to MERGED!
+      const done = await runPipeline(init.runId, {
+        ...commonOpts,
+        resumeInput: { answer: "Use A_GRADE_VAL for x >= 5." },
+      });
+      expect(done.status).toBe("completed");
+      expect(done.merge?.mergeCommitSha).toBe(mergeSha);
+      expect(fixRunnerCalls).toBe(0);
+      expect(done.oracleDisagreementResolutions).toEqual({ [expectedDid]: "A" });
+      expect(parseJournalFile(init.runPaths.journalPath).entries.some((e) => e.type === "run_failed")).toBe(false);
+
+      const invocations = readFileSync(keytoolLogPath, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as { seed: string; resolutions_path: string; resolutions: Record<string, string> });
+      // Final invocation replayed exact seed-grade-42 with resolutions.json mapping expectedDid -> "A"!
+      const finalCall = invocations.at(-1)!;
+      expect(finalCall.seed).toBe("seed-grade-42");
+      expect(finalCall.resolutions).toEqual({ [expectedDid]: "A" });
+    } finally {
+      fakeT3.stop();
+    }
+  });
+
+  test("Fix I (Item 1 backstop): unclassified stage error preserves full >5KB log without truncation, never journals run_failed, and resumes cleanly", async () => {
+    const caseDir = join(tmpDir, "fix-i-unclassified-backstop");
+    const repoDir = join(caseDir, "repo");
+    const baseSha = initGitRepo(repoDir);
+    runGit(["checkout", "-b", "feat/fix-i-backstop"], repoDir);
+    const headSha = commitFile(repoDir, "README.md", "backstop update\n", "backstop update");
+    const mergeSha = "c".repeat(40);
+    const stateDir = join(caseDir, "state");
+
+    const hugeTailSentinel = "END_OF_6000_CHAR_UNTRUNCATED_DIAGNOSTIC_TAIL_987654321";
+    const hugeErrorMsg = `Unexpected stage crash: ${"X".repeat(5_500)} :: ${hugeTailSentinel}`;
+    let failProofOnce = true;
+
+    const fakeT3 = startFakeT3Server({
+      outputHandler: (args) => {
+        const title = String(args.title ?? "");
+        if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+          return { status: "no_contract", oracle_command: null, rules: [], reason: "Docs only." };
+        }
+        return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: headSha, findings: [] };
+      },
+    });
+    try {
+      const init = initializeRun({
+        requestBytes: Buffer.from("Update README prose.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/tstack",
+        baseSha,
+        projectId: "proj-fix-i-backstop",
+        stateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        mode: "full",
+      });
+      const prClient = new FakePrClient();
+      const commonOpts = {
+        stateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        issueFiler: new InMemoryIssueFiler(),
+        prClient,
+        mergeRunner: {
+          mergePr: async () => ({ merged: true, mergeCommitSha: mergeSha, method: "merge" as const, alreadyMerged: false }),
+        },
+        pushBranch: () => undefined,
+        buildRunner: () => ({ headSha, branch: "feat/fix-i-backstop", baseBranch: "main" }),
+        proofRunner: () => {
+          if (failProofOnce) {
+            failProofOnce = false;
+            throw new Error(hugeErrorMsg);
+          }
+          return { passed: true, commands: ["ok"], summary: "proof ok" };
+        },
+        integrityScanner: () => ({ flags: [] }),
+      };
+
+      const stopped = await runPipeline(init.runId, commonOpts);
+      expect(stopped.status).toBe("stopped");
+      expect(stopped.runStopped?.stopReason).toBe("unclassified_stage_error");
+      expect(stopped.runStopped?.stage).toBe("proof");
+      // ZERO truncation: entire >5.5 KB error + tail sentinel preserved in journal AND on-disk log!
+      expect(stopped.runStopped?.error).toBe(hugeErrorMsg);
+      expect(stopped.runStopped?.error?.length).toBeGreaterThan(5_500);
+      expect(stopped.runStopped?.error).toContain(hugeTailSentinel);
+      expect(stopped.runStopped?.logPath).toBeTruthy();
+      expect(existsSync(stopped.runStopped!.logPath!)).toBe(true);
+      const logContent = readFileSync(stopped.runStopped!.logPath!, "utf8");
+      expect(logContent).toContain(hugeTailSentinel);
+      expect(logContent).toContain("stage: proof");
+      expect(parseJournalFile(init.runPaths.journalPath).entries.some((e) => e.type === "run_failed")).toBe(false);
+
+      // Bare resume succeeds cleanly and completes to MERGED!
+      const resumed = await runPipeline(init.runId, commonOpts);
+      expect(resumed.status).toBe("completed");
+      expect(resumed.merge?.mergeCommitSha).toBe(mergeSha);
+      expect(resumed.stopResumptions.map((r) => r.stopReason)).toEqual(["unclassified_stage_error"]);
+      expect(parseJournalFile(init.runPaths.journalPath).entries.some((e) => e.type === "run_failed")).toBe(false);
+    } finally {
+      fakeT3.stop();
     }
   });
 });
