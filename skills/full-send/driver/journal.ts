@@ -27,8 +27,42 @@ import {
 import type { ModelSelection } from "./t3.ts";
 
 export const SKELETON_STAGES = ["intake", "issue", "preflight", "ready"] as const;
-export const JOURNAL_STAGES = [...SKELETON_STAGES, "checker", "key", "review", "arbiter"] as const;
+export const PIPELINE_STAGES = [
+  "intake",
+  "issue",
+  "preflight",
+  "key",
+  "build",
+  "proof",
+  "grade",
+  "sweep",
+  "integrity",
+  "review",
+  "pr",
+  "ci_wait",
+  "merge",
+  "report",
+] as const;
+export const JOURNAL_STAGES = [
+  ...SKELETON_STAGES,
+  "checker",
+  "key",
+  "build",
+  "proof",
+  "grade",
+  "sweep",
+  "integrity",
+  "review",
+  "arbiter",
+  "fix",
+  "pr",
+  "ci_wait",
+  "merge",
+  "report",
+] as const;
 export type JournalStage = (typeof JOURNAL_STAGES)[number];
+export type PipelineMode = "skeleton" | "full";
+export type RunStatus = "running" | "completed" | "stopped" | "failed";
 
 export type JournalEventType =
   | "run_created"
@@ -37,12 +71,22 @@ export type JournalEventType =
   | "transition_progress"
   | "transition_completed"
   | "transition_failed"
+  | "token_warning_recorded"
+  | "token_metadata_updated"
   | "checker_prepared"
   | "checker_started"
   | "checker_completed"
   | "checker_failed"
   | "checker_cleaned_up"
   | "key_stage_decided"
+  | "build_completed"
+  | "proof_recorded"
+  | "grade_recorded"
+  | "sweep_recorded"
+  | "integrity_recorded"
+  | "pending_fix_started"
+  | "pending_fix_progress"
+  | "pending_fix_completed"
   | "review_round_started"
   | "review_round_completed"
   | "review_loop_approved"
@@ -52,7 +96,15 @@ export type JournalEventType =
   | "arbiter_ruling_recorded"
   | "decision_recorded"
   | "fix_completed"
+  | "gate_receipts_recorded"
+  | "pr_progress"
+  | "pr_recorded"
+  | "ci_check_recorded"
+  | "merge_progress"
+  | "merge_recorded"
+  | "report_emitted"
   | "stage_stopped"
+  | "run_stopped"
   | "run_completed"
   | "run_failed";
 
@@ -277,14 +329,203 @@ export interface ReviewLoopRecord {
   readonly stopped?: StageStopRecord;
 }
 
+export interface BuildRecord {
+  readonly headSha: string;
+  readonly branch: string;
+  readonly baseBranch?: string;
+  readonly threadId?: string;
+  readonly threadRunId?: string;
+  readonly claims?: ReadonlyArray<string>;
+  readonly completedSeq: number;
+  readonly completedAt: string;
+}
+
+export interface ProofRunRecord {
+  readonly attempt: number;
+  readonly headSha: string;
+  readonly passed: boolean;
+  readonly commands: ReadonlyArray<string>;
+  readonly summary: string;
+  readonly failureReason?: string;
+  readonly recordedSeq: number;
+  readonly recordedAt: string;
+}
+
+export interface GradeRunRecord {
+  readonly attempt: number;
+  readonly headSha: string;
+  readonly status: "passed" | "failed" | "skipped_no_contract";
+  readonly backend?: "local" | "ci" | "remote";
+  readonly keySha256?: string;
+  readonly casesSha256?: string;
+  readonly failedRuleIds: ReadonlyArray<string>;
+  readonly canaryLeaked?: boolean;
+  readonly receiptPath?: string;
+  readonly reason?: string;
+  readonly recordedSeq: number;
+  readonly recordedAt: string;
+}
+
+export interface SweepRunRecord {
+  readonly attempt: number;
+  readonly headSha: string;
+  readonly status: "passed" | "failed" | "skipped";
+  readonly reason: string;
+  readonly contractPath?: string;
+  readonly groups: ReadonlyArray<string>;
+  readonly unexplainedGroups: ReadonlyArray<string>;
+  readonly recordedSeq: number;
+  readonly recordedAt: string;
+}
+
+export interface IntegrityRunRecord {
+  readonly attempt: number;
+  readonly headSha: string;
+  readonly status: "clean" | "passed" | "changes_required";
+  readonly flags: ReadonlyArray<string>;
+  readonly rulings: ReadonlyArray<{
+    readonly flagId: string;
+    readonly ruling: "KEEP" | "REPLACE" | "REVERT";
+    readonly reason: string;
+  }>;
+  readonly judgeModel?: string;
+  readonly recordedSeq: number;
+  readonly recordedAt: string;
+}
+
+export interface PullRequestProgressRecord {
+  readonly phase: "create_dispatched" | "created" | "updated";
+  readonly number?: number;
+  readonly url?: string;
+  readonly headSha?: string;
+  readonly branch?: string;
+  readonly baseBranch?: string;
+  readonly recordedSeq: number;
+}
+
+export interface PullRequestRecord {
+  readonly number: number;
+  readonly url: string;
+  readonly headSha: string;
+  readonly branch: string;
+  readonly baseBranch: string;
+  readonly title: string;
+  readonly decisionsCount: number;
+  readonly recordedSeq: number;
+  readonly recordedAt: string;
+}
+
+export interface CiCheckItemRecord {
+  readonly name: string;
+  readonly status: string;
+  readonly conclusion?: string | null;
+  readonly url?: string;
+}
+
+export interface CiCheckRunRecord {
+  readonly attempt: number;
+  readonly prNumber: number;
+  readonly headSha: string;
+  readonly status: "green" | "failed" | "timed_out" | "pending";
+  readonly checks: ReadonlyArray<CiCheckItemRecord>;
+  readonly failingChecks: ReadonlyArray<string>;
+  readonly summary: string;
+  readonly recordedSeq: number;
+  readonly recordedAt: string;
+}
+
+export interface MergeProgressRecord {
+  readonly phase: "merge_dispatched" | "merge_refused";
+  readonly prNumber: number;
+  readonly headSha: string;
+  readonly method: string;
+  readonly recordedSeq: number;
+}
+
+export interface MergeRecord {
+  readonly prNumber: number;
+  readonly prUrl: string;
+  readonly headSha: string;
+  readonly mergeCommitSha: string;
+  readonly method: string;
+  readonly alreadyMerged: boolean;
+  readonly externalMerge?: boolean;
+  readonly recordedSeq: number;
+  readonly recordedAt: string;
+}
+
+export interface RunStoppedRecord {
+  readonly stopReason: string;
+  readonly stage: JournalStage;
+  readonly question: string;
+  readonly threadId?: string;
+  readonly threadRunId?: string;
+  readonly pendingRequestCount?: number;
+  readonly threadStatus?: string;
+  readonly prNumber?: number;
+  readonly prUrl?: string;
+  readonly headSha?: string;
+  readonly details?: Readonly<Record<string, unknown>>;
+  readonly stoppedSeq: number;
+  readonly stoppedAt: string;
+}
+
+export interface ReportEmittedRecord {
+  readonly status: RunStatus;
+  readonly reportSha256: string;
+  readonly emittedSeq: number;
+  readonly emittedAt: string;
+}
+
+export interface GradeConfigRecord {
+  readonly mode?: "oracle-grade" | "old-code-grade";
+  readonly runnerCommand?: string;
+  readonly baseRunnerCommand?: string;
+  readonly inputsPath?: string;
+  readonly inputGen?: string;
+}
+
+export interface SweepConfigRecord {
+  readonly dir: string;
+  readonly newCmd: string;
+}
+
+export interface PendingFixRecord {
+  readonly stage: "proof" | "grade" | "sweep" | "integrity" | "ci_wait";
+  readonly attempt: number;
+  readonly headSha: string;
+  readonly branch: string;
+  readonly clientRequestId: string;
+  readonly feedback: string;
+  readonly failedRuleIds?: ReadonlyArray<string>;
+  readonly failingChecks?: ReadonlyArray<string>;
+  readonly threadId?: string;
+  readonly threadRunId?: string;
+  readonly startedSeq: number;
+}
+
+export interface GateReceiptsRecord {
+  readonly headSha: string;
+  readonly recordedAt: string;
+  readonly recordedSeq: number;
+  readonly receipts: ReadonlyArray<string>;
+}
+
 export interface ReplayedRunState {
   readonly runId: string;
-  readonly status: "running" | "completed" | "failed";
+  readonly status: RunStatus;
+  readonly pipelineMode: PipelineMode;
   readonly currentStage: JournalStage;
   readonly completedStages: ReadonlyArray<JournalStage>;
   readonly repoRoot?: string;
   readonly repoSlug?: string;
   readonly baseSha?: string;
+  readonly headSha?: string;
+  readonly branch?: string;
+  readonly baseBranch?: string;
+  readonly proofCommands?: ReadonlyArray<string>;
+  readonly gradeConfig?: GradeConfigRecord;
+  readonly sweepConfig?: SweepConfigRecord;
   readonly projectId?: string;
   readonly lockPath?: string;
   readonly mcpUrl?: string;
@@ -293,6 +534,11 @@ export interface ReplayedRunState {
   readonly requestBytesLength?: number;
   readonly bunPath?: string;
   readonly lockSha256?: string;
+  readonly tokenSid?: string;
+  readonly tokenExpiresAt?: string;
+  readonly warnings: ReadonlyArray<string>;
+  readonly recordedTokenWarningKeys?: ReadonlyArray<string>;
+  readonly lastIssueProgress?: Readonly<Record<string, unknown>>;
   readonly issue?: FiledIssueSummary;
   readonly preflight?: Readonly<Record<string, unknown>>;
   readonly ready?: Readonly<Record<string, unknown>>;
@@ -307,11 +553,25 @@ export interface ReplayedRunState {
   readonly transitions: Readonly<Record<string, TransitionRecord>>;
   readonly checkers: Readonly<Record<string, CheckerRunRecord>>;
   readonly keyStage?: KeyStageRecord;
+  readonly build?: BuildRecord;
+  readonly proofs: ReadonlyArray<ProofRunRecord>;
+  readonly grades: ReadonlyArray<GradeRunRecord>;
+  readonly sweeps: ReadonlyArray<SweepRunRecord>;
+  readonly integrityRuns: ReadonlyArray<IntegrityRunRecord>;
+  readonly pendingFix?: PendingFixRecord;
   readonly reviewLoop?: ReviewLoopRecord;
   readonly arbiterRulings: ReadonlyArray<ArbiterRulingRecord>;
   readonly settledDismissals: ReadonlyArray<ArbiterRulingRecord>;
   readonly decisionsMade: ReadonlyArray<RecordedDecisionRecord>;
+  readonly gateReceipts?: GateReceiptsRecord;
+  readonly pr?: PullRequestRecord;
+  readonly prProgress?: PullRequestProgressRecord;
+  readonly ciChecks: ReadonlyArray<CiCheckRunRecord>;
+  readonly merge?: MergeRecord;
+  readonly mergeProgress?: MergeProgressRecord;
+  readonly reportEmitted?: ReportEmittedRecord;
   readonly stopped?: StageStopRecord;
+  readonly runStopped?: RunStoppedRecord;
 }
 
 export type NextAction =
@@ -353,12 +613,22 @@ const VALID_EVENT_TYPES = new Set<string>([
   "transition_progress",
   "transition_completed",
   "transition_failed",
+  "token_warning_recorded",
+  "token_metadata_updated",
   "checker_prepared",
   "checker_started",
   "checker_completed",
   "checker_failed",
   "checker_cleaned_up",
   "key_stage_decided",
+  "build_completed",
+  "proof_recorded",
+  "grade_recorded",
+  "sweep_recorded",
+  "integrity_recorded",
+  "pending_fix_started",
+  "pending_fix_progress",
+  "pending_fix_completed",
   "review_round_started",
   "review_round_completed",
   "review_loop_approved",
@@ -368,7 +638,15 @@ const VALID_EVENT_TYPES = new Set<string>([
   "arbiter_ruling_recorded",
   "decision_recorded",
   "fix_completed",
+  "gate_receipts_recorded",
+  "pr_progress",
+  "pr_recorded",
+  "ci_check_recorded",
+  "merge_progress",
+  "merge_recorded",
+  "report_emitted",
   "stage_stopped",
+  "run_stopped",
   "run_completed",
   "run_failed",
 ]);
@@ -978,7 +1256,8 @@ export function replayJournal(journalPath: string): ReplayResult {
   }
 
   const first = parsed.entries[0]!;
-  let status: "running" | "completed" | "failed" = "running";
+  let status: RunStatus = "running";
+  let pipelineMode: PipelineMode = "skeleton";
   let currentStage: JournalStage = first.stage;
   const completedStages = new Set<JournalStage>();
   const stageAttempts = new Map<JournalStage, number>();
@@ -990,6 +1269,12 @@ export function replayJournal(journalPath: string): ReplayResult {
   let repoRoot: string | undefined;
   let repoSlug: string | undefined;
   let baseSha: string | undefined;
+  let headSha: string | undefined;
+  let branch: string | undefined;
+  let baseBranch: string | undefined;
+  let proofCommands: ReadonlyArray<string> | undefined;
+  let gradeConfig: GradeConfigRecord | undefined;
+  let sweepConfig: SweepConfigRecord | undefined;
   let projectId: string | undefined;
   let lockPath: string | undefined;
   let mcpUrl: string | undefined;
@@ -998,6 +1283,22 @@ export function replayJournal(journalPath: string): ReplayResult {
   let requestBytesLength: number | undefined;
   let bunPath: string | undefined;
   let lockSha256: string | undefined;
+  let tokenSid: string | undefined;
+  let tokenExpiresAt: string | undefined;
+  const warnings: string[] = [];
+  const seenWarnings = new Set<string>();
+  const recordedTokenWarningKeys = new Set<string>();
+  const addWarning = (w: unknown) => {
+    if (typeof w === "string" && w.trim().length > 0 && !seenWarnings.has(w)) {
+      seenWarnings.add(w);
+      warnings.push(w);
+    }
+  };
+  const recordTokenWarningKey = (sid: unknown, exp: unknown) => {
+    if (typeof sid === "string" && sid && typeof exp === "string" && exp) {
+      recordedTokenWarningKeys.add(`${sid}:${exp}`);
+    }
+  };
   let issue: FiledIssueSummary | undefined;
   let preflight: Readonly<Record<string, unknown>> | undefined;
   let ready: Readonly<Record<string, unknown>> | undefined;
@@ -1008,7 +1309,21 @@ export function replayJournal(journalPath: string): ReplayResult {
   let failedStage: JournalStage | undefined;
   let lastError: string | undefined;
   let keyStage: KeyStageRecord | undefined;
+  let build: BuildRecord | undefined;
+  const proofs: ProofRunRecord[] = [];
+  const grades: GradeRunRecord[] = [];
+  const sweeps: SweepRunRecord[] = [];
+  const integrityRuns: IntegrityRunRecord[] = [];
+  let pendingFix: PendingFixRecord | undefined;
+  let gateReceipts: GateReceiptsRecord | undefined;
+  let pr: PullRequestRecord | undefined;
+  let prProgress: PullRequestProgressRecord | undefined;
+  const ciChecks: CiCheckRunRecord[] = [];
+  let merge: MergeRecord | undefined;
+  let mergeProgress: MergeProgressRecord | undefined;
+  let reportEmitted: ReportEmittedRecord | undefined;
   let stopped: StageStopRecord | undefined;
+  let runStopped: RunStoppedRecord | undefined;
   let reviewMaxRounds: number | undefined;
   let reviewBaseSha: string | undefined;
   let reviewCurrentHeadSha: string | undefined;
@@ -1023,9 +1338,31 @@ export function replayJournal(journalPath: string): ReplayResult {
     switch (entry.type) {
       case "run_created": {
         createdAt = entry.ts;
+        if (p.pipelineMode === "full" || p.pipelineMode === "skeleton") pipelineMode = p.pipelineMode;
         if (typeof p.repoRoot === "string") repoRoot = p.repoRoot;
         if (typeof p.repoSlug === "string") repoSlug = p.repoSlug;
         if (typeof p.baseSha === "string") baseSha = p.baseSha;
+        if (typeof p.baseBranch === "string" && p.baseBranch) baseBranch = p.baseBranch;
+        if (typeof p.branch === "string" && p.branch) branch = p.branch;
+        if (Array.isArray(p.proofCommands) && p.proofCommands.every((c) => typeof c === "string")) {
+          proofCommands = [...(p.proofCommands as string[])];
+        }
+        if (typeof p.gradeConfig === "object" && p.gradeConfig !== null && !Array.isArray(p.gradeConfig)) {
+          const gc = p.gradeConfig as Record<string, unknown>;
+          gradeConfig = {
+            ...(gc.mode === "oracle-grade" || gc.mode === "old-code-grade" ? { mode: gc.mode } : {}),
+            ...(typeof gc.runnerCommand === "string" ? { runnerCommand: gc.runnerCommand } : {}),
+            ...(typeof gc.baseRunnerCommand === "string" ? { baseRunnerCommand: gc.baseRunnerCommand } : {}),
+            ...(typeof gc.inputsPath === "string" ? { inputsPath: gc.inputsPath } : {}),
+            ...(typeof gc.inputGen === "string" ? { inputGen: gc.inputGen } : {}),
+          };
+        }
+        if (typeof p.sweepConfig === "object" && p.sweepConfig !== null && !Array.isArray(p.sweepConfig)) {
+          const sc = p.sweepConfig as Record<string, unknown>;
+          if (typeof sc.dir === "string" && sc.dir && typeof sc.newCmd === "string" && sc.newCmd) {
+            sweepConfig = { dir: sc.dir, newCmd: sc.newCmd };
+          }
+        }
         if (typeof p.projectId === "string" && p.projectId) projectId = p.projectId;
         if (typeof p.lockPath === "string" && p.lockPath) lockPath = p.lockPath;
         if (typeof p.mcpUrl === "string" && p.mcpUrl) mcpUrl = p.mcpUrl;
@@ -1041,6 +1378,7 @@ export function replayJournal(journalPath: string): ReplayResult {
       }
       case "transition_started": {
         status = "running";
+        runStopped = undefined;
         currentStage = entry.stage;
         const attempt = typeof p.attempt === "number" ? p.attempt : (stageAttempts.get(entry.stage) ?? 0) + 1;
         stageAttempts.set(entry.stage, Math.max(stageAttempts.get(entry.stage) ?? 0, attempt));
@@ -1118,12 +1456,130 @@ export function replayJournal(journalPath: string): ReplayResult {
           if (typeof p.bunPath === "string") bunPath = p.bunPath;
           if (typeof p.lockPath === "string" && p.lockPath) lockPath = p.lockPath;
           if (typeof p.lockSha256 === "string") lockSha256 = p.lockSha256;
+          if (typeof p.tokenSid === "string") tokenSid = p.tokenSid;
+          if (typeof p.tokenExpiresAt === "string") tokenExpiresAt = p.tokenExpiresAt;
+          if (Array.isArray(p.warnings)) {
+            for (const w of p.warnings) {
+              addWarning(w);
+              if (typeof w === "string" && w.includes("expires in")) {
+                recordTokenWarningKey(tokenSid, tokenExpiresAt);
+              }
+            }
+          }
         } else if (entry.stage === "ready") {
           ready = p;
         }
         if (failedStage === entry.stage) {
           failedStage = undefined;
           lastError = undefined;
+        }
+        break;
+      }
+      case "token_warning_recorded": {
+        if (typeof p.tokenSid === "string") tokenSid = p.tokenSid;
+        if (typeof p.tokenExpiresAt === "string") tokenExpiresAt = p.tokenExpiresAt;
+        let addedAny = false;
+        if (typeof p.warning === "string") {
+          addWarning(p.warning);
+          addedAny = true;
+        }
+        if (Array.isArray(p.warnings)) {
+          for (const w of p.warnings) {
+            addWarning(w);
+            if (typeof w === "string") addedAny = true;
+          }
+        }
+        if (addedAny) recordTokenWarningKey(tokenSid, tokenExpiresAt);
+        break;
+      }
+      case "token_metadata_updated": {
+        const prevSid = tokenSid;
+        if (typeof p.tokenSid === "string") tokenSid = p.tokenSid;
+        if (typeof p.tokenExpiresAt === "string") tokenExpiresAt = p.tokenExpiresAt;
+        if (p.clearPreviousTokenWarnings === true && prevSid && prevSid !== tokenSid) {
+          for (let i = warnings.length - 1; i >= 0; i -= 1) {
+            if (warnings[i]!.includes(`sid=${prevSid}`)) {
+              seenWarnings.delete(warnings[i]!);
+              warnings.splice(i, 1);
+            }
+          }
+          for (const key of [...recordedTokenWarningKeys]) {
+            if (key.startsWith(`${prevSid}:`)) recordedTokenWarningKeys.delete(key);
+          }
+        }
+        let addedAny = false;
+        if (typeof p.warning === "string") {
+          addWarning(p.warning);
+          addedAny = true;
+        }
+        if (Array.isArray(p.warnings)) {
+          for (const w of p.warnings) {
+            addWarning(w);
+            if (typeof w === "string") addedAny = true;
+          }
+        }
+        if (addedAny) recordTokenWarningKey(tokenSid, tokenExpiresAt);
+        break;
+      }
+      case "pending_fix_started": {
+        const st = p.stage;
+        if (
+          (st === "proof" || st === "grade" || st === "sweep" || st === "integrity" || st === "ci_wait") &&
+          typeof p.attempt === "number" &&
+          typeof p.headSha === "string" &&
+          typeof p.branch === "string" &&
+          typeof p.clientRequestId === "string" &&
+          typeof p.feedback === "string"
+        ) {
+          pendingFix = {
+            stage: st,
+            attempt: p.attempt,
+            headSha: p.headSha,
+            branch: p.branch,
+            clientRequestId: p.clientRequestId,
+            feedback: p.feedback,
+            ...(Array.isArray(p.failedRuleIds) && p.failedRuleIds.every((r) => typeof r === "string")
+              ? { failedRuleIds: [...(p.failedRuleIds as string[])] }
+              : {}),
+            ...(Array.isArray(p.failingChecks) && p.failingChecks.every((c) => typeof c === "string")
+              ? { failingChecks: [...(p.failingChecks as string[])] }
+              : {}),
+            ...(typeof p.threadId === "string" && p.threadId ? { threadId: p.threadId } : {}),
+            ...(typeof p.threadRunId === "string" && p.threadRunId ? { threadRunId: p.threadRunId } : {}),
+            startedSeq: entry.seq,
+          };
+        }
+        break;
+      }
+      case "pending_fix_progress": {
+        if (pendingFix && typeof p.clientRequestId === "string" && pendingFix.clientRequestId === p.clientRequestId) {
+          pendingFix = {
+            ...pendingFix,
+            ...(typeof p.threadId === "string" && p.threadId ? { threadId: p.threadId } : {}),
+            ...(typeof p.threadRunId === "string" && p.threadRunId ? { threadRunId: p.threadRunId } : {}),
+          };
+        }
+        break;
+      }
+      case "pending_fix_completed": {
+        if (typeof p.newHeadSha === "string" && p.newHeadSha) {
+          headSha = p.newHeadSha;
+        }
+        pendingFix = undefined;
+        break;
+      }
+      case "gate_receipts_recorded": {
+        if (
+          typeof p.headSha === "string" &&
+          Array.isArray(p.receipts) &&
+          p.receipts.every((r) => typeof r === "string")
+        ) {
+          gateReceipts = {
+            headSha: p.headSha,
+            receipts: [...(p.receipts as string[])],
+            recordedSeq: entry.seq,
+            recordedAt: entry.ts,
+          };
         }
         break;
       }
@@ -1182,6 +1638,277 @@ export function replayJournal(journalPath: string): ReplayResult {
         }
         break;
       }
+      case "build_completed": {
+        if (typeof p.headSha === "string" && typeof p.branch === "string") {
+          headSha = p.headSha;
+          branch = p.branch;
+          if (typeof p.baseBranch === "string" && p.baseBranch) baseBranch = p.baseBranch;
+          const claims =
+            Array.isArray(p.claims) && p.claims.every((c) => typeof c === "string")
+              ? [...(p.claims as string[])]
+              : undefined;
+          build = {
+            headSha: p.headSha,
+            branch: p.branch,
+            ...(typeof p.baseBranch === "string" && p.baseBranch ? { baseBranch: p.baseBranch } : {}),
+            ...(typeof p.threadId === "string" && p.threadId ? { threadId: p.threadId } : {}),
+            ...(typeof p.threadRunId === "string" && p.threadRunId ? { threadRunId: p.threadRunId } : {}),
+            ...(claims ? { claims } : {}),
+            completedSeq: entry.seq,
+            completedAt: entry.ts,
+          };
+        }
+        break;
+      }
+      case "proof_recorded": {
+        if (
+          typeof p.attempt === "number" &&
+          typeof p.headSha === "string" &&
+          typeof p.passed === "boolean" &&
+          typeof p.summary === "string"
+        ) {
+          headSha = p.headSha;
+          proofs.push({
+            attempt: p.attempt,
+            headSha: p.headSha,
+            passed: p.passed,
+            commands:
+              Array.isArray(p.commands) && p.commands.every((c) => typeof c === "string")
+                ? [...(p.commands as string[])]
+                : [],
+            summary: p.summary,
+            ...(typeof p.failureReason === "string" ? { failureReason: p.failureReason } : {}),
+            recordedSeq: entry.seq,
+            recordedAt: entry.ts,
+          });
+        }
+        break;
+      }
+      case "grade_recorded": {
+        if (
+          typeof p.attempt === "number" &&
+          typeof p.headSha === "string" &&
+          (p.status === "passed" || p.status === "failed" || p.status === "skipped_no_contract")
+        ) {
+          headSha = p.headSha;
+          grades.push({
+            attempt: p.attempt,
+            headSha: p.headSha,
+            status: p.status,
+            ...(p.backend === "local" || p.backend === "ci" || p.backend === "remote" ? { backend: p.backend } : {}),
+            ...(typeof p.keySha256 === "string" ? { keySha256: p.keySha256 } : {}),
+            ...(typeof p.casesSha256 === "string" ? { casesSha256: p.casesSha256 } : {}),
+            failedRuleIds:
+              Array.isArray(p.failedRuleIds) && p.failedRuleIds.every((r) => typeof r === "string")
+                ? [...(p.failedRuleIds as string[])]
+                : [],
+            ...(typeof p.canaryLeaked === "boolean" ? { canaryLeaked: p.canaryLeaked } : {}),
+            ...(typeof p.receiptPath === "string" ? { receiptPath: p.receiptPath } : {}),
+            ...(typeof p.reason === "string" ? { reason: p.reason } : {}),
+            recordedSeq: entry.seq,
+            recordedAt: entry.ts,
+          });
+        }
+        break;
+      }
+      case "sweep_recorded": {
+        if (
+          typeof p.attempt === "number" &&
+          typeof p.headSha === "string" &&
+          (p.status === "passed" || p.status === "failed" || p.status === "skipped") &&
+          typeof p.reason === "string"
+        ) {
+          headSha = p.headSha;
+          sweeps.push({
+            attempt: p.attempt,
+            headSha: p.headSha,
+            status: p.status,
+            reason: p.reason,
+            ...(typeof p.contractPath === "string" ? { contractPath: p.contractPath } : {}),
+            groups:
+              Array.isArray(p.groups) && p.groups.every((g) => typeof g === "string")
+                ? [...(p.groups as string[])]
+                : [],
+            unexplainedGroups:
+              Array.isArray(p.unexplainedGroups) && p.unexplainedGroups.every((g) => typeof g === "string")
+                ? [...(p.unexplainedGroups as string[])]
+                : [],
+            recordedSeq: entry.seq,
+            recordedAt: entry.ts,
+          });
+        }
+        break;
+      }
+      case "integrity_recorded": {
+        if (
+          typeof p.attempt === "number" &&
+          typeof p.headSha === "string" &&
+          (p.status === "clean" || p.status === "passed" || p.status === "changes_required")
+        ) {
+          headSha = p.headSha;
+          const rulings: Array<{ readonly flagId: string; readonly ruling: "KEEP" | "REPLACE" | "REVERT"; readonly reason: string }> = [];
+          if (Array.isArray(p.rulings)) {
+            for (const item of p.rulings) {
+              if (typeof item !== "object" || item === null) continue;
+              const o = item as Record<string, unknown>;
+              if (
+                typeof o.flagId === "string" &&
+                (o.ruling === "KEEP" || o.ruling === "REPLACE" || o.ruling === "REVERT") &&
+                typeof o.reason === "string"
+              ) {
+                rulings.push({ flagId: o.flagId, ruling: o.ruling, reason: o.reason });
+              }
+            }
+          }
+          integrityRuns.push({
+            attempt: p.attempt,
+            headSha: p.headSha,
+            status: p.status,
+            flags:
+              Array.isArray(p.flags) && p.flags.every((f) => typeof f === "string")
+                ? [...(p.flags as string[])]
+                : [],
+            rulings,
+            ...(typeof p.judgeModel === "string" ? { judgeModel: p.judgeModel } : {}),
+            recordedSeq: entry.seq,
+            recordedAt: entry.ts,
+          });
+        }
+        break;
+      }
+      case "pr_progress": {
+        if (p.phase === "create_dispatched" || p.phase === "created" || p.phase === "updated") {
+          prProgress = {
+            phase: p.phase,
+            ...(typeof p.number === "number" ? { number: p.number } : {}),
+            ...(typeof p.url === "string" ? { url: p.url } : {}),
+            ...(typeof p.headSha === "string" ? { headSha: p.headSha } : {}),
+            ...(typeof p.branch === "string" ? { branch: p.branch } : {}),
+            ...(typeof p.baseBranch === "string" ? { baseBranch: p.baseBranch } : {}),
+            recordedSeq: entry.seq,
+          };
+        }
+        break;
+      }
+      case "pr_recorded": {
+        if (
+          typeof p.number === "number" &&
+          typeof p.url === "string" &&
+          typeof p.headSha === "string" &&
+          typeof p.branch === "string" &&
+          typeof p.baseBranch === "string" &&
+          typeof p.title === "string"
+        ) {
+          headSha = p.headSha;
+          branch = p.branch;
+          baseBranch = p.baseBranch;
+          pr = {
+            number: p.number,
+            url: p.url,
+            headSha: p.headSha,
+            branch: p.branch,
+            baseBranch: p.baseBranch,
+            title: p.title,
+            decisionsCount: typeof p.decisionsCount === "number" ? p.decisionsCount : 0,
+            recordedSeq: entry.seq,
+            recordedAt: entry.ts,
+          };
+        }
+        break;
+      }
+      case "ci_check_recorded": {
+        if (
+          typeof p.attempt === "number" &&
+          typeof p.prNumber === "number" &&
+          typeof p.headSha === "string" &&
+          (p.status === "green" || p.status === "failed" || p.status === "timed_out" || p.status === "pending") &&
+          typeof p.summary === "string"
+        ) {
+          const checks: CiCheckItemRecord[] = [];
+          if (Array.isArray(p.checks)) {
+            for (const item of p.checks) {
+              if (typeof item !== "object" || item === null) continue;
+              const o = item as Record<string, unknown>;
+              if (typeof o.name === "string" && typeof o.status === "string") {
+                checks.push({
+                  name: o.name,
+                  status: o.status,
+                  ...(typeof o.conclusion === "string" || o.conclusion === null ? { conclusion: o.conclusion as string | null } : {}),
+                  ...(typeof o.url === "string" ? { url: o.url } : {}),
+                });
+              }
+            }
+          }
+          ciChecks.push({
+            attempt: p.attempt,
+            prNumber: p.prNumber,
+            headSha: p.headSha,
+            status: p.status,
+            checks,
+            failingChecks:
+              Array.isArray(p.failingChecks) && p.failingChecks.every((c) => typeof c === "string")
+                ? [...(p.failingChecks as string[])]
+                : [],
+            summary: p.summary,
+            recordedSeq: entry.seq,
+            recordedAt: entry.ts,
+          });
+        }
+        break;
+      }
+      case "merge_progress": {
+        if (
+          (p.phase === "merge_dispatched" || p.phase === "merge_refused") &&
+          typeof p.prNumber === "number" &&
+          typeof p.headSha === "string" &&
+          typeof p.method === "string"
+        ) {
+          mergeProgress = {
+            phase: p.phase,
+            prNumber: p.prNumber,
+            headSha: p.headSha,
+            method: p.method,
+            recordedSeq: entry.seq,
+          };
+        }
+        break;
+      }
+      case "merge_recorded": {
+        if (
+          typeof p.prNumber === "number" &&
+          typeof p.prUrl === "string" &&
+          typeof p.headSha === "string" &&
+          typeof p.mergeCommitSha === "string" &&
+          typeof p.method === "string"
+        ) {
+          merge = {
+            prNumber: p.prNumber,
+            prUrl: p.prUrl,
+            headSha: p.headSha,
+            mergeCommitSha: p.mergeCommitSha,
+            method: p.method,
+            alreadyMerged: p.alreadyMerged === true,
+            ...(p.externalMerge === true ? { externalMerge: true } : {}),
+            recordedSeq: entry.seq,
+            recordedAt: entry.ts,
+          };
+        }
+        break;
+      }
+      case "report_emitted": {
+        if (
+          (p.status === "running" || p.status === "completed" || p.status === "stopped" || p.status === "failed") &&
+          typeof p.reportSha256 === "string"
+        ) {
+          reportEmitted = {
+            status: p.status,
+            reportSha256: p.reportSha256,
+            emittedSeq: entry.seq,
+            emittedAt: entry.ts,
+          };
+        }
+        break;
+      }
       case "review_round_started": {
         const round = typeof p.round === "number" && Number.isInteger(p.round) && p.round >= 1 ? p.round : undefined;
         if (round !== undefined) {
@@ -1192,6 +1919,10 @@ export function replayJournal(journalPath: string): ReplayResult {
           const rHead = typeof p.headSha === "string" ? p.headSha : (reviewCurrentHeadSha ?? "");
           if (rBase) reviewBaseSha = rBase;
           if (rHead) reviewCurrentHeadSha = rHead;
+          if (reviewApproved && rHead && rHead !== reviewApproved.headSha) {
+            reviewApproved = undefined;
+            reviewStopped = undefined;
+          }
           const prev = reviewRounds.get(round);
           const reviewContext = parsePersistedReviewContext(p.reviewContext) ?? prev?.reviewContext;
           reviewRounds.set(round, {
@@ -1249,6 +1980,7 @@ export function replayJournal(journalPath: string): ReplayResult {
           });
           if (verdict === "APPROVE" && rHead && briefSha256) {
             reviewApproved = { round, headSha: rHead, briefSha256 };
+            headSha = rHead;
           }
         }
         break;
@@ -1262,6 +1994,7 @@ export function replayJournal(journalPath: string): ReplayResult {
           typeof p.briefSha256 === "string" &&
           p.briefSha256.length > 0
         ) {
+          headSha = p.headSha;
           reviewApproved = {
             round,
             headSha: p.headSha,
@@ -1358,6 +2091,7 @@ export function replayJournal(journalPath: string): ReplayResult {
           }
           if (fix.proofPassed && fix.newHeadSha) {
             reviewCurrentHeadSha = fix.newHeadSha;
+            headSha = fix.newHeadSha;
           }
         }
         break;
@@ -1383,10 +2117,39 @@ export function replayJournal(journalPath: string): ReplayResult {
         }
         break;
       }
+      case "run_stopped": {
+        status = "stopped";
+        currentStage = entry.stage;
+        inFlightTransition = undefined;
+        const stopReason = typeof p.stopReason === "string" && p.stopReason.length > 0 ? p.stopReason : "stopped";
+        const question =
+          typeof p.question === "string" && p.question.length > 0
+            ? p.question
+            : `Run stopped in stage '${entry.stage}' (${stopReason}).`;
+        runStopped = {
+          stopReason,
+          stage: entry.stage,
+          question,
+          ...(typeof p.threadId === "string" && p.threadId ? { threadId: p.threadId } : {}),
+          ...(typeof p.threadRunId === "string" && p.threadRunId ? { threadRunId: p.threadRunId } : {}),
+          ...(typeof p.pendingRequestCount === "number" ? { pendingRequestCount: p.pendingRequestCount } : {}),
+          ...(typeof p.threadStatus === "string" && p.threadStatus ? { threadStatus: p.threadStatus } : {}),
+          ...(typeof p.prNumber === "number" ? { prNumber: p.prNumber } : {}),
+          ...(typeof p.prUrl === "string" && p.prUrl ? { prUrl: p.prUrl } : {}),
+          ...(typeof p.headSha === "string" && p.headSha ? { headSha: p.headSha } : {}),
+          ...(typeof p.details === "object" && p.details !== null && !Array.isArray(p.details)
+            ? { details: p.details as Readonly<Record<string, unknown>> }
+            : {}),
+          stoppedSeq: entry.seq,
+          stoppedAt: entry.ts,
+        };
+        break;
+      }
       case "run_completed": {
         status = "completed";
         completedAt = entry.ts;
         inFlightTransition = undefined;
+        runStopped = undefined;
         break;
       }
       case "run_failed": {
@@ -1399,9 +2162,16 @@ export function replayJournal(journalPath: string): ReplayResult {
     }
   }
 
-  const orderedCompleted = SKELETON_STAGES.filter((s) => completedStages.has(s));
+  const stageOrder: ReadonlyArray<JournalStage> = pipelineMode === "full" ? PIPELINE_STAGES : SKELETON_STAGES;
+  const orderedCompleted = stageOrder.filter((s) => completedStages.has(s));
+  const isResumableStop =
+    status === "stopped" &&
+    (runStopped?.stopReason === "stalled_on_approval" ||
+      runStopped?.stopReason === "wait_timeout" ||
+      runStopped?.stopReason === "approval_required" ||
+      runStopped?.stopReason === "token_expired");
   let nextAction: NextAction;
-  if (status === "completed") {
+  if (status === "completed" || (status === "stopped" && !isResumableStop)) {
     nextAction = { kind: "done" };
   } else if (inFlightTransition) {
     nextAction = {
@@ -1414,7 +2184,7 @@ export function replayJournal(journalPath: string): ReplayResult {
       ...(inFlightTransition.progress ? { progress: inFlightTransition.progress } : {}),
     };
   } else {
-    const pendingStage = SKELETON_STAGES.find((s) => !completedStages.has(s));
+    const pendingStage = stageOrder.find((s) => !completedStages.has(s));
     if (pendingStage) {
       const priorAttempts = stageAttempts.get(pendingStage) ?? 0;
       const attempt = priorAttempts + 1;
@@ -1454,11 +2224,18 @@ export function replayJournal(journalPath: string): ReplayResult {
     state: {
       runId: first.runId,
       status,
+      pipelineMode,
       currentStage,
       completedStages: orderedCompleted,
       repoRoot,
       repoSlug,
       baseSha,
+      ...(headSha ? { headSha } : {}),
+      ...(branch ? { branch } : {}),
+      ...(baseBranch ? { baseBranch } : {}),
+      ...(proofCommands ? { proofCommands } : {}),
+      ...(gradeConfig ? { gradeConfig } : {}),
+      ...(sweepConfig ? { sweepConfig } : {}),
       projectId,
       lockPath,
       mcpUrl,
@@ -1467,6 +2244,13 @@ export function replayJournal(journalPath: string): ReplayResult {
       requestBytesLength,
       bunPath,
       lockSha256,
+      ...(tokenSid ? { tokenSid } : {}),
+      ...(tokenExpiresAt ? { tokenExpiresAt } : {}),
+      warnings,
+      recordedTokenWarningKeys: [...recordedTokenWarningKeys],
+      ...(!completedStages.has("issue") && stageProgress.get("issue")
+        ? { lastIssueProgress: { ...stageProgress.get("issue")! } }
+        : {}),
       issue,
       preflight,
       ready,
@@ -1481,11 +2265,25 @@ export function replayJournal(journalPath: string): ReplayResult {
       transitions,
       checkers,
       ...(keyStage ? { keyStage } : {}),
+      ...(build ? { build } : {}),
+      proofs,
+      grades,
+      sweeps,
+      integrityRuns,
+      ...(pendingFix ? { pendingFix } : {}),
       ...(reviewLoop ? { reviewLoop } : {}),
       arbiterRulings,
       settledDismissals,
       decisionsMade,
+      ...(gateReceipts ? { gateReceipts } : {}),
+      ...(pr ? { pr } : {}),
+      ...(prProgress ? { prProgress } : {}),
+      ciChecks,
+      ...(merge ? { merge } : {}),
+      ...(mergeProgress ? { mergeProgress } : {}),
+      ...(reportEmitted ? { reportEmitted } : {}),
       ...(stopped ? { stopped } : {}),
+      ...(runStopped ? { runStopped } : {}),
     },
     nextAction,
     truncatedTail: parsed.truncatedTail,

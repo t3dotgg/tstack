@@ -94,6 +94,7 @@ function buildBriefSuffix(params: AssembleBriefParams): string {
       "Instructions:",
       "- Judge solely from the verbatim user request above and the repository at the base commit.",
       "- Decide whether the request defines a deterministic I/O or behavioral contract (`status: \"contract\"`) or not (`status: \"no_contract\"`).",
+      "- When returning `status: \"contract\"`, `oracle_command` must be a self-contained command runnable from the candidate repo root without referencing files created only inside this ephemeral checker checkout.",
       "- Do not invent unrequested restrictions or rely on any builder interpretation.",
       "- Submit exactly one schema-valid JSON answer via `t3_submit_output`.",
     ];

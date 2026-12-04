@@ -1,0 +1,2323 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { assembleBrief } from "./brief.ts";
+import { runChecker } from "./checker.ts";
+import { getRunStatus, initializeRun, runDriver } from "./driver.ts";
+import { DEFAULT_FAKE_CAPABILITIES, makeFakeBearerToken, startFakeT3Server } from "./fake_t3.ts";
+import { KeytoolGrader } from "./grader.ts";
+import type { FiledIssue, IssueFiler } from "./issue.ts";
+import { replayJournal } from "./journal.ts";
+import { loadLockFile } from "./lock.ts";
+import { assertValidFeatureBranch, defaultPushBranch, runPipeline, ShellGateRecorder } from "./pipeline.ts";
+import {
+  evaluateStatusCheckRollup,
+  GateMergeRunner,
+  GhPrClient,
+  OWNER_DECISION_SCOPE_NOTE,
+  runIdPrMarker,
+  type MergePrInput,
+  type MergePrResult,
+  type MergeRunner,
+  type PrChecksSnapshot,
+  type PrClient,
+  type PullRequestInfo,
+} from "./pr.ts";
+import { buildRunReport, formatRunReportMarkdown, hashRunReport } from "./report.ts";
+import { CHECKER_ROLES, getCheckerOutputSchema } from "./schemas.ts";
+import { McpClient } from "./t3.ts";
+
+const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
+const REAL_GATE_PATH = join(SCRIPT_DIR, "..", "scripts", "gate");
+
+function runGit(args: ReadonlyArray<string>, cwd: string): string {
+  const proc = Bun.spawnSync(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
+  if (proc.exitCode !== 0) {
+    throw new Error(`git ${args.join(" ")} failed: ${proc.stderr.toString("utf8")}`);
+  }
+  return proc.stdout.toString("utf8").trim();
+}
+
+function initGitRepo(dir: string): string {
+  mkdirSync(dir, { recursive: true });
+  runGit(["init", "-b", "main"], dir);
+  runGit(["config", "user.name", "tstack-test"], dir);
+  runGit(["config", "user.email", "test@example.invalid"], dir);
+  runGit(["remote", "add", "origin", "https://github.com/BrettHamlin/tstack.git"], dir);
+  writeFileSync(join(dir, "app.ts"), "export const answer = 41;\n");
+  runGit(["add", "app.ts"], dir);
+  runGit(["commit", "-m", "base"], dir);
+  return runGit(["rev-parse", "HEAD"], dir);
+}
+
+function commitFile(dir: string, filename: string, content: string, message: string): string {
+  writeFileSync(join(dir, filename), content);
+  runGit(["add", filename], dir);
+  runGit(["commit", "-m", message], dir);
+  return runGit(["rev-parse", "HEAD"], dir);
+}
+
+function argValue(cmd: ReadonlyArray<string>, flag: string): string | undefined {
+  const idx = cmd.indexOf(flag);
+  if (idx === -1 || idx + 1 >= cmd.length) return undefined;
+  return cmd[idx + 1];
+}
+
+class InMemoryIssueFiler implements IssueFiler {
+  calls = 0;
+  async fileRequestIssue(input: {
+    readonly repo: string;
+    readonly requestSha256: string;
+  }): Promise<FiledIssue> {
+    this.calls += 1;
+    return {
+      number: 70 + this.calls,
+      url: `https://github.com/${input.repo}/issues/${70 + this.calls}`,
+      createdAt: "2026-12-03T18:00:00Z",
+      repo: input.repo,
+      bodySha256: input.requestSha256,
+    };
+  }
+}
+
+class FakePrClient implements PrClient {
+  createCalls = 0;
+  updateCalls = 0;
+  lastCreatedBody = "";
+  lastUpdatedBody = "";
+  currentHeadSha = "0".repeat(40);
+  pr: PullRequestInfo | null = null;
+  checkResponder: (query: { repo: string; number: number; headSha: string }) => PrChecksSnapshot = ({ headSha }) => ({
+    headSha,
+    state: "green",
+    checks: [{ name: "gate", status: "COMPLETED", conclusion: "SUCCESS" }],
+    failingChecks: [],
+    summary: "All 1 check(s) green.",
+  });
+
+  async findExistingPr(query: { readonly runId?: string }): Promise<PullRequestInfo | null> {
+    if (!this.pr || this.pr.state !== "OPEN") return null;
+    if (query.runId && !this.lastCreatedBody.includes(runIdPrMarker(query.runId))) return null;
+    return this.pr;
+  }
+
+  async createPr(input: {
+    readonly repo: string;
+    readonly branch: string;
+    readonly baseBranch: string;
+    readonly title: string;
+    readonly body: string;
+  }): Promise<PullRequestInfo> {
+    this.createCalls += 1;
+    this.lastCreatedBody = input.body;
+    const headMatch = input.body.match(/\*\*Head Commit:\*\* `([0-9a-f]{40})`/u);
+    const headSha = headMatch?.[1] ?? this.currentHeadSha;
+    this.currentHeadSha = headSha;
+    const num = 100 + this.createCalls;
+    this.pr = {
+      number: num,
+      url: `https://github.com/${input.repo}/pull/${num}`,
+      state: "OPEN",
+      headSha,
+    };
+    return this.pr;
+  }
+
+  async updatePr(input: { readonly number: number; readonly body: string }): Promise<PullRequestInfo> {
+    this.updateCalls += 1;
+    this.lastUpdatedBody = input.body;
+    if (!this.pr || this.pr.number !== input.number) {
+      throw new Error(`Unknown PR #${input.number}`);
+    }
+    const headMatch = input.body.match(/\*\*Head Commit:\*\* `([0-9a-f]{40})`/u);
+    if (headMatch?.[1]) {
+      this.currentHeadSha = headMatch[1];
+      this.pr = { ...this.pr, headSha: headMatch[1] };
+    }
+    return this.pr;
+  }
+
+  async getPr(query: { readonly number: number }): Promise<PullRequestInfo> {
+    if (!this.pr || this.pr.number !== query.number) {
+      throw new Error(`Unknown PR #${query.number}`);
+    }
+    return this.pr;
+  }
+
+  async getCheckRuns(query: {
+    readonly repo: string;
+    readonly number: number;
+    readonly headSha: string;
+  }): Promise<PrChecksSnapshot> {
+    return this.checkResponder(query);
+  }
+}
+
+describe("PR 9: full-send end-to-end pipeline, stall detection, token warnings, CI/merge, and crash-resume", () => {
+  let tmpDir: string;
+
+  beforeAll(() => {
+    tmpDir = mkdtempSync(join(tmpdir(), "tstack-pr9-pipeline-"));
+  });
+
+  afterAll(() => {
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  test("full end-to-end happy path on FakeT3Server: token warning, grade rule-id retry, integrity judge, arbiter precedent decision, PR body, CI wait, gate merge, and journal report", async () => {
+    const caseDir = join(tmpDir, "e2e-happy");
+    const repoDir = join(caseDir, "repo");
+    const stateDir = join(caseDir, "state");
+    const baseSha = initGitRepo(repoDir);
+    runGit(["checkout", "-b", "feat/pr9-happy"], repoDir);
+    const buildSha = commitFile(repoDir, "app.ts", "export const answer = 41; // draft\n", "build draft");
+    const gradeFixSha = commitFile(repoDir, "app.ts", "export const answer = 42;\n", "fix grade R-02");
+    const mergeCommitSha = "abcdef0123456789abcdef0123456789abcdef01";
+
+    const nowMs = Date.UTC(2026, 11, 3, 18, 0, 0);
+    const nearExpiryToken = makeFakeBearerToken("sid-warn-e2e", nowMs + 24 * 3_600_000);
+
+    let reviewCalls = 0;
+    let gradeAttempts = 0;
+    let gradeFixFeedbackSeen = "";
+    let ciPollCount = 0;
+    const pushedBranches: string[] = [];
+
+    const fakeT3 = startFakeT3Server({
+      token: nearExpiryToken,
+      outputHandler: (args) => {
+        const title = String(args.title ?? "");
+        if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+          return {
+            status: "contract",
+            oracle_command: "python3 oracle.py",
+            rules: ["R-01", "R-02"],
+            reason: "Deterministic output contract.",
+          };
+        }
+        if (title.includes("integrity_judge")) {
+          return {
+            verdict: "PASS",
+            rulings: [{ flag_id: "T-11112222", ruling: "KEEP", reason: "Strengthened assertion." }],
+          };
+        }
+        if (title.includes("reviewer")) {
+          reviewCalls += 1;
+          if (reviewCalls === 1) {
+            return {
+              verdict: "CHANGES",
+              reviewed_base: baseSha,
+              reviewed_head: gradeFixSha,
+              findings: [
+                {
+                  id: "F-1",
+                  severity: "blocker",
+                  file: "app.ts",
+                  line: 1,
+                  summary: "Export name should be answerValue instead of answer",
+                  claim_challenged: "Kept existing export name",
+                },
+              ],
+            };
+          }
+          return {
+            verdict: "APPROVE",
+            reviewed_base: baseSha,
+            reviewed_head: gradeFixSha,
+            findings: [],
+          };
+        }
+        if (title.includes("arbiter")) {
+          return {
+            ruling: "ambiguous",
+            agrees_with: "builder",
+            precedent_establishes_reading: true,
+            precedent_cited: {
+              kind: "codebase",
+              reference: "app.ts:1",
+              behavior: "Existing module already exports `answer`.",
+            },
+            reversible: true,
+            decision: "Keep exported identifier name `answer`.",
+            reason: "Request does not mandate renaming and existing codebase precedent uses `answer`.",
+          };
+        }
+        return { status: "ready" };
+      },
+    });
+
+    const issueFiler = new InMemoryIssueFiler();
+    const prClient = new FakePrClient();
+    prClient.checkResponder = ({ headSha }) => {
+      ciPollCount += 1;
+      if (ciPollCount === 1) {
+        return {
+          headSha,
+          state: "pending",
+          checks: [{ name: "gate", status: "IN_PROGRESS", conclusion: null }],
+          failingChecks: [],
+          summary: "1 check(s), pending completion.",
+        };
+      }
+      return {
+        headSha,
+        state: "green",
+        checks: [{ name: "gate", status: "COMPLETED", conclusion: "SUCCESS" }],
+        failingChecks: [],
+        summary: "All 1 check(s) green.",
+      };
+    };
+
+    const recordedGateMergeCmds: ReadonlyArray<string>[] = [];
+    const gateMergeRunner = new GateMergeRunner({
+      prClient,
+      gatePath: "/fake/skills/full-send/scripts/gate",
+      execCmd: (cmd) => {
+        recordedGateMergeCmds.push(cmd);
+        prClient.pr = {
+          ...prClient.pr!,
+          state: "MERGED",
+          mergeCommitSha,
+        };
+        return { exitCode: 0, stdout: "merged\n", stderr: "" };
+      },
+    });
+
+    // Strict keytool fixture: verifies exact --commit-sha and --attempt CLI arguments before returning response!
+    const grader = new KeytoolGrader({
+      keytoolPath: "/fake/keytool.py",
+      runCommand: (cmd) => {
+        gradeAttempts += 1;
+        expect(cmd).toContain("oracle-grade");
+        expect(cmd).toContain("--json");
+        const passedSha = argValue(cmd, "--commit-sha");
+        const passedAttempt = argValue(cmd, "--attempt");
+        expect(passedAttempt).toBe(String(gradeAttempts));
+        if (gradeAttempts === 1) {
+          expect(passedSha).toBe(buildSha);
+          return {
+            exitCode: 1,
+            stdout: JSON.stringify({
+              accepted: false,
+              commit_sha: passedSha,
+              inputs_sha256: "2".repeat(64),
+              failing_rules: ["R-02"],
+              secret_oracle_output: "DO_NOT_LEAK_THIS",
+              canary_leaked: false,
+            }),
+            stderr: "",
+          };
+        }
+        expect(passedSha).toBe(gradeFixSha);
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            accepted: true,
+            commit_sha: passedSha,
+            inputs_sha256: "3".repeat(64),
+            failing_rules: [],
+            canary_leaked: false,
+          }),
+          stderr: "",
+        };
+      },
+    });
+
+    try {
+      const init = initializeRun({
+        requestBytes: Buffer.from("Return 42 from app.ts answer export.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/tstack",
+        baseSha,
+        baseBranch: "main",
+        projectId: "proj-e2e",
+        stateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        mode: "full",
+      });
+
+      const finalState = await runPipeline(init.runId, {
+        stateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        nowMs,
+        issueFiler,
+        prClient,
+        mergeRunner: gateMergeRunner,
+        grader,
+        pushBranch: ({ branch }) => {
+          pushedBranches.push(branch);
+        },
+        buildRunner: () => ({
+          headSha: buildSha,
+          branch: "feat/pr9-happy",
+          baseBranch: "main",
+          threadId: "builder-thread-1",
+          claims: ["Kept existing export name"],
+        }),
+        proofRunner: ({ headSha }) => ({
+          passed: true,
+          commands: ["bun test"],
+          summary: `Passed on ${headSha.slice(0, 12)}`,
+        }),
+        fixRunner: (ctx) => {
+          expect(ctx.stage).toBe("grade");
+          expect(ctx.failedRuleIds).toEqual(["R-02"]);
+          gradeFixFeedbackSeen = ctx.feedback;
+          return { headSha: gradeFixSha, claims: ["Fixed R-02 and kept existing export name"] };
+        },
+        integrityScanner: () => ({
+          flags: [{ id: "T-11112222", summary: "app.test.ts: assertion changed" }],
+        }),
+        requestBuilderReply: () => ({
+          responses: [
+            {
+              finding_id: "F-1",
+              action: "dispute",
+              reason: "Existing codebase exports `answer` and the request does not ask to rename it.",
+            },
+          ],
+        }),
+        ciPollIntervalMs: 0,
+      });
+
+      expect(finalState.status).toBe("completed");
+      expect(finalState.completedStages).toEqual([
+        "intake",
+        "issue",
+        "preflight",
+        "key",
+        "build",
+        "proof",
+        "grade",
+        "sweep",
+        "integrity",
+        "review",
+        "pr",
+        "ci_wait",
+        "merge",
+        "report",
+      ]);
+
+      // Rule-id-only grade feedback never leaked secret oracle internals.
+      expect(gradeFixFeedbackSeen).toContain("R-02");
+      expect(gradeFixFeedbackSeen).not.toContain("DO_NOT_LEAK_THIS");
+
+      // PR body is journal-built and contains run marker, verbatim request issue, SHA-256, token warning, scope note, and Decisions made for you.
+      expect(prClient.createCalls).toBe(1);
+      expect(prClient.lastCreatedBody).toContain(runIdPrMarker(init.runId));
+      expect(prClient.lastCreatedBody).toContain(finalState.issue!.url);
+      expect(prClient.lastCreatedBody).toContain(init.requestSha256);
+      expect(prClient.lastCreatedBody).toContain("## Decisions made for you");
+      expect(prClient.lastCreatedBody).toContain("Keep exported identifier name `answer`.");
+      expect(prClient.lastCreatedBody).toContain("expires in 24h");
+      expect(prClient.lastCreatedBody).toContain(OWNER_DECISION_SCOPE_NOTE);
+      expect(prClient.lastCreatedBody).toContain("intended to merge via");
+      expect(pushedBranches).toEqual(["feat/pr9-happy"]);
+
+      // Merge strictly invoked gate merge --method merge (NEVER --admin).
+      expect(recordedGateMergeCmds.length).toBe(1);
+      expect(recordedGateMergeCmds[0]).toEqual([
+        "python3",
+        "/fake/skills/full-send/scripts/gate",
+        "merge",
+        "--repo",
+        "BrettHamlin/tstack",
+        "--pr",
+        "101",
+        "--method",
+        "merge",
+      ]);
+      expect(recordedGateMergeCmds[0]).not.toContain("--admin");
+
+      // Status, report, and finalized report SHA match byte-for-byte.
+      const status = getRunStatus(init.runId, stateDir);
+      expect(status.status).toBe("completed");
+      expect(status.prUrl).toBe("https://github.com/BrettHamlin/tstack/pull/101");
+      expect(status.mergeSha).toBe(mergeCommitSha);
+      expect(status.warnings.some((w) => w.includes("expires in 24h"))).toBe(true);
+
+      const report = buildRunReport(init.runId, stateDir);
+      expect(finalState.reportEmitted?.reportSha256).toBe(hashRunReport(report));
+      expect(report.status).toBe("completed");
+      expect(report.stages.pr?.url).toBe("https://github.com/BrettHamlin/tstack/pull/101");
+      expect(report.stages.merge?.mergeCommitSha).toBe(mergeCommitSha);
+      expect(report.warnings.some((w) => w.includes("expires in 24h"))).toBe(true);
+      expect(report.decisionsMadeForYou.length).toBe(1);
+      expect(report.decisionsMadeForYou[0]!.decision).toBe("Keep exported identifier name `answer`.");
+
+      const md = formatRunReportMarkdown(report);
+      expect(md).toContain("## Warnings");
+      expect(md).toContain("expires in 24h");
+      expect(md).toContain("## Decisions made for you");
+      expect(md).toContain("Keep exported identifier name `answer`.");
+      expect(md).toContain(mergeCommitSha);
+    } finally {
+      fakeT3.stop();
+    }
+  });
+
+  test("real skills/full-send/scripts/gate end-to-end: ShellGateRecorder writes all 5 receipts and real gate merge executes and merges with fake gh", async () => {
+    const caseDir = join(tmpDir, "real-gate-e2e");
+    const bareRemote = join(caseDir, "origin.git");
+    const repoDir = join(caseDir, "repo");
+    const stateDir = join(caseDir, "state");
+    mkdirSync(bareRemote, { recursive: true });
+    runGit(["init", "--bare", "-b", "main"], bareRemote);
+
+    const baseSha = initGitRepo(repoDir);
+    runGit(["remote", "set-url", "origin", bareRemote], repoDir);
+    runGit(["push", "-u", "origin", "main"], repoDir);
+    runGit(["checkout", "-b", "feat/real-gate-test"], repoDir);
+    const headSha = commitFile(repoDir, "app.ts", "export const answer = 42;\n", "update answer");
+    const mergeSha = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+
+    // Create a fake gh binary supporting PR list/create/view/checks/merge for real skills/full-send/scripts/gate!
+    const ghDbPath = join(caseDir, "fake-gh-db.json");
+    const fakeGhPath = join(caseDir, "fake-gh");
+    writeFileSync(
+      ghDbPath,
+      JSON.stringify({
+        created: false,
+        body: "",
+        merged: false,
+        mergeCalls: 0,
+        baseSha,
+        headSha,
+        mergeSha,
+      }),
+    );
+    const fakeGhSrc = `#!/usr/bin/env python3
+import json, sys
+db_path = ${JSON.stringify(ghDbPath)}
+def load():
+    with open(db_path) as f: return json.load(f)
+def save(d):
+    with open(db_path, "w") as f: json.dump(d, f)
+args = sys.argv[1:]
+db = load()
+if args[:2] == ["pr", "list"]:
+    if "--head" in args:
+        head_arg = args[args.index("--head") + 1]
+        if ":" in head_arg:
+            sys.stderr.write(f"unsupported owner:branch filter in gh pr list --head: {head_arg}\\n")
+            sys.exit(2)
+    if db["created"] and not db["merged"]:
+        print(json.dumps([{
+            "number": 77,
+            "url": "https://github.com/BrettHamlin/tstack/pull/77",
+            "state": "OPEN",
+            "headRefOid": db["headSha"],
+            "headRefName": "feat/real-gate-test",
+            "baseRefName": "main",
+            "headRepository": {"name": "tstack"},
+            "headRepositoryOwner": {"login": "BrettHamlin"},
+            "body": db["body"],
+            "mergeCommit": None,
+        }]))
+    else:
+        print(json.dumps([]))
+    sys.exit(0)
+if args[:2] == ["pr", "create"]:
+    db["body"] = sys.stdin.read()
+    db["created"] = True
+    save(db)
+    print("https://github.com/BrettHamlin/tstack/pull/77")
+    sys.exit(0)
+if args[:2] == ["pr", "view"]:
+    state = "MERGED" if db["merged"] else "OPEN"
+    mc = {"oid": db["mergeSha"]} if db["merged"] else None
+    print(json.dumps({
+        "number": 77,
+        "url": "https://github.com/BrettHamlin/tstack/pull/77",
+        "state": state,
+        "isDraft": False,
+        "baseRefName": "main",
+        "baseRefOid": db["baseSha"],
+        "headRefName": "feat/real-gate-test",
+        "headRefOid": db["headSha"],
+        "headRepository": {"name": "tstack"},
+        "headRepositoryOwner": {"login": "BrettHamlin"},
+        "body": db["body"],
+        "mergeStateStatus": "CLEAN",
+        "mergeable": "MERGEABLE",
+        "reviewDecision": "",
+        "reviews": [],
+        "statusCheckRollup": [{"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+        "mergeCommit": mc,
+    }))
+    sys.exit(0)
+if args[:2] == ["pr", "checks"]:
+    print(json.dumps([{"name": "ci", "bucket": "pass", "link": "https://example.invalid/ci"}]))
+    sys.exit(0)
+if args[:2] == ["pr", "merge"]:
+    expected = ["pr", "merge", "77", "-R", "BrettHamlin/tstack", "--merge", "--match-head-commit", db["headSha"]]
+    if args != expected:
+        sys.stderr.write(f"unexpected gh pr merge args: got {args}, expected {expected}\\n")
+        sys.exit(2)
+    db["merged"] = True
+    db["mergeCalls"] += 1
+    save(db)
+    print("Merged pull request #77")
+    sys.exit(0)
+if args[:1] == ["api"]:
+    if "graphql" in args:
+        print(json.dumps({"data": {"repository": {"pullRequest": {
+            "baseRefName": "main",
+            "baseRefOid": db["baseSha"],
+            "headRefName": "feat/real-gate-test",
+            "headRefOid": db["headSha"],
+            "isDraft": False,
+            "state": "MERGED" if db["merged"] else "OPEN",
+            "mergeStateStatus": "CLEAN",
+            "mergeable": "MERGEABLE",
+            "reviewDecision": None,
+            "reviews": {"nodes": []},
+            "reviewThreads": {"nodes": [], "pageInfo": {"hasNextPage": False, "endCursor": None}},
+            "statusCheckRollup": {"contexts": {"nodes": [{"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS", "isRequired": False}], "pageInfo": {"hasNextPage": False, "endCursor": None}}},
+            "commits": {"nodes": [{"commit": {"oid": db["headSha"], "statusCheckRollup": {"contexts": {"nodes": [{"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS", "isRequired": False}], "pageInfo": {"hasNextPage": False, "endCursor": None}}}}}]},
+        }}}}))
+        sys.exit(0)
+    if "rules/branches" in " ".join(args):
+        print("[]")
+        sys.exit(0)
+    if "protection/required_status_checks" in " ".join(args):
+        print(json.dumps({"contexts": ["ci"]}))
+        sys.exit(0)
+    print("{}")
+    sys.exit(0)
+sys.stderr.write(f"unexpected fake-gh args: {args}\\n")
+sys.exit(2)
+`;
+    writeFileSync(fakeGhPath, fakeGhSrc, { mode: 0o700 });
+    chmodSync(fakeGhPath, 0o700);
+
+    const fakeT3 = startFakeT3Server({
+      outputHandler: (args) => {
+        const title = String(args.title ?? "");
+        if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+          return { status: "no_contract", oracle_command: null, rules: [], reason: "simple constant edit" };
+        }
+        return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: headSha, findings: [] };
+      },
+    });
+    const fakeEnv: Record<string, string | undefined> = {
+      ...process.env,
+      TSTACK_GH: fakeGhPath,
+    };
+    const prClient = new GhPrClient({ ghBin: fakeGhPath });
+
+    try {
+      const init = initializeRun({
+        requestBytes: Buffer.from("Update answer constant to 42.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/tstack",
+        baseSha,
+        baseBranch: "main",
+        proofCommands: ["true"],
+        projectId: "proj-real-gate",
+        stateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        mode: "full",
+      });
+
+      const finalState = await runPipeline(init.runId, {
+        stateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        env: fakeEnv,
+        gatePath: REAL_GATE_PATH,
+        issueFiler: new InMemoryIssueFiler(),
+        prClient,
+        gateRecorder: new ShellGateRecorder({ gatePath: REAL_GATE_PATH, env: fakeEnv }),
+        mergeRunner: new GateMergeRunner({
+          prClient,
+          gatePath: REAL_GATE_PATH,
+          execCmd: (cmd, cwd) => {
+            const proc = Bun.spawnSync([...cmd], { cwd, env: fakeEnv, stdout: "pipe", stderr: "pipe" });
+            return { exitCode: proc.exitCode, stdout: proc.stdout.toString("utf8"), stderr: proc.stderr.toString("utf8") };
+          },
+        }),
+        buildRunner: () => ({ headSha, branch: "feat/real-gate-test", baseBranch: "main" }),
+        ciPollIntervalMs: 0,
+      });
+
+      expect(finalState.status).toBe("completed");
+      expect(finalState.gateReceipts?.headSha).toBe(headSha);
+      expect(finalState.gateReceipts?.receipts).toEqual(["proof", "answer-key", "sweep", "integrity", "review"]);
+      expect(finalState.merge?.mergeCommitSha).toBe(mergeSha);
+      const db = JSON.parse(readFileSync(ghDbPath, "utf8")) as { merged: boolean; mergeCalls: number };
+      expect(db.merged).toBe(true);
+      expect(db.mergeCalls).toBe(1);
+    } finally {
+      fakeT3.stop();
+    }
+  });
+
+  test("real skills/full-send/scripts/gate end-to-end with required oracle-grade answer-key AND required checkpoints.json sweep", async () => {
+    const caseDir = join(tmpDir, "real-gate-contract-and-sweep");
+    const bareRemote = join(caseDir, "origin.git");
+    const repoDir = join(caseDir, "repo");
+    const stateDir = join(caseDir, "state");
+    mkdirSync(bareRemote, { recursive: true });
+    runGit(["init", "--bare", "-b", "main"], bareRemote);
+
+    initGitRepo(repoDir);
+    writeFileSync(
+      join(repoDir, "checkpoints.json"),
+      JSON.stringify({ sweep_paths: ["app.ts"] }, null, 2) + "\n",
+    );
+    writeFileSync(join(repoDir, "obsolete.ts"), "export const old = 1;\n");
+    runGit(["add", "checkpoints.json", "obsolete.ts"], repoDir);
+    runGit(["commit", "-m", "add checkpoints contract and obsolete file"], repoDir);
+    const baseSha = runGit(["rev-parse", "HEAD"], repoDir);
+    runGit(["remote", "set-url", "origin", bareRemote], repoDir);
+    runGit(["push", "-u", "origin", "main"], repoDir);
+
+    runGit(["checkout", "-b", "feat/contract-sweep-e2e"], repoDir);
+    // Delete obsolete.ts alongside updating app.ts to verify deleted files are excluded from keytool --files!
+    runGit(["rm", "-q", "obsolete.ts"], repoDir);
+    writeFileSync(join(repoDir, "app.ts"), "export const answer = 42;\n");
+    runGit(["add", "app.ts"], repoDir);
+    runGit(["commit", "-m", "implement contract and remove obsolete"], repoDir);
+    const headSha = runGit(["rev-parse", "HEAD"], repoDir);
+    const mergeSha = "dddddddddddddddddddddddddddddddddddddddd";
+
+    // Build a clean checkout at baseSha + sweep work folder matching real gate record sweep requirements.
+    const baseCheckoutDir = join(caseDir, "base-checkout");
+    runGit(["clone", "-q", bareRemote, baseCheckoutDir], caseDir);
+    runGit(["checkout", "-q", baseSha], baseCheckoutDir);
+    const sweepDir = join(caseDir, "sweep-work");
+    for (const sub of ["run", "directed"]) {
+      mkdirSync(join(sweepDir, sub), { recursive: true });
+      writeFileSync(
+        join(sweepDir, sub, "checkpoints.json"),
+        JSON.stringify({ sweep_paths: ["app.ts"] }, null, 2) + "\n",
+      );
+      writeFileSync(
+        join(sweepDir, sub, "checkpoints.json.verified.json"),
+        JSON.stringify({ cmd: "echo old-capture", cmd_cwd: baseCheckoutDir }) + "\n",
+      );
+      writeFileSync(join(sweepDir, sub, "inputs.jsonl"), '{"id":1}\n');
+      writeFileSync(join(sweepDir, sub, "old.jsonl"), '{"id":1,"out":41}\n');
+      writeFileSync(join(sweepDir, sub, "new.jsonl"), '{"id":1,"out":42}\n');
+      writeFileSync(
+        join(sweepDir, sub, "groups.json"),
+        JSON.stringify({ groups: [{ name: "answer-change", intended: true, reason: "requested update to 42" }] }) + "\n",
+      );
+    }
+    const resolvedSweepDir = realpathSync(sweepDir);
+
+    // Fake checkpoints audit script requiring exact [--handback, resolvedSweepDir, --json] args!
+    const fakeAuditPath = join(caseDir, "fake-audit.py");
+    writeFileSync(
+      fakeAuditPath,
+      `#!/usr/bin/env python3
+import json, sys
+expected = ["--handback", ${JSON.stringify(resolvedSweepDir)}, "--json"]
+if sys.argv[1:] != expected:
+    sys.stderr.write(f"unexpected audit args: got {sys.argv[1:]}, expected {expected}\\n")
+    sys.exit(2)
+print(json.dumps({
+    "ok": True,
+    "isolated": "NA",
+    "isolated_na_reason": "nested",
+    "checks": [{"status": "PASS", "name": "sweep", "detail": "all groups intended"}],
+    "coverage_unaudited": [],
+}))
+`,
+      { mode: 0o700 },
+    );
+    chmodSync(fakeAuditPath, 0o700);
+
+    // Fake keytool.py strictly validating oracle-grade flags, exact preserved trailing-space oracle command,
+    // --require-rules R-1,R-2, --commit-sha, --inputs, and exact --files == ["app.ts"] on the grading call!
+    const inputsPath = join(caseDir, "inputs.json");
+    writeFileSync(
+      inputsPath,
+      JSON.stringify({
+        cases: [
+          { id: "c1", rule: "R-1", input: 1 },
+          { id: "c2", rule: "R-2", input: 2 },
+        ],
+      }),
+    );
+    const keytoolCallsPath = join(caseDir, "keytool-calls.jsonl");
+    const fakeKeytoolPath = join(caseDir, "fake-keytool.py");
+    writeFileSync(
+      fakeKeytoolPath,
+      `#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+with open(${JSON.stringify(keytoolCallsPath)}, "a") as f:
+    f.write(json.dumps(args) + "\\n")
+if not args or args[0] != "oracle-grade":
+    sys.stderr.write(f"expected oracle-grade, got {args}\\n")
+    sys.exit(2)
+def flag(name):
+    if name not in args:
+        sys.stderr.write(f"missing {name}\\n")
+        sys.exit(2)
+    return args[args.index(name) + 1]
+if flag("--commit-sha") != ${JSON.stringify(headSha)}:
+    sys.stderr.write("commit_sha mismatch\\n")
+    sys.exit(2)
+if flag("--runner") != "echo candidate" or flag("--inputs") != ${JSON.stringify(inputsPath)}:
+    sys.stderr.write("runner/inputs mismatch\\n")
+    sys.exit(2)
+if flag("--require-rules") != "R-1,R-2":
+    sys.stderr.write(f"require-rules mismatch: {flag('--require-rules')}\\n")
+    sys.exit(2)
+if flag("--oracle-a") != "echo 'a  b'\\\\ " or flag("--oracle-b") != "echo 'a  b'\\\\ ":
+    sys.stderr.write(f"oracle bytes not preserved: {flag('--oracle-a')!r} / {flag('--oracle-b')!r}\\n")
+    sys.exit(2)
+if "--receipt-out" in args:
+    if "--files" not in args:
+        sys.stderr.write("grading call omitted --files\\n")
+        sys.exit(2)
+    fi = args.index("--files") + 1
+    files = []
+    while fi < len(args) and not args[fi].startswith("--"):
+        files.append(args[fi])
+        fi += 1
+    if files != ["app.ts"]:
+        sys.stderr.write(f"expected --files == ['app.ts'], got {files}\\n")
+        sys.exit(2)
+print(json.dumps({
+    "accepted": True,
+    "commit_sha": ${JSON.stringify(headSha)},
+    "inputs_sha256": "${"a".repeat(64)}",
+    "failing_rules": [],
+    "attempt": int(flag("--attempt")),
+    "canary_leaked": False,
+}))
+`,
+      { mode: 0o700 },
+    );
+    chmodSync(fakeKeytoolPath, 0o700);
+
+    // Fake gh verifying exact PR merge args including --match-head-commit!
+    const ghDbPath = join(caseDir, "fake-gh-db.json");
+    const fakeGhPath = join(caseDir, "fake-gh");
+    writeFileSync(ghDbPath, JSON.stringify({ created: false, body: "", merged: false, mergeCalls: 0 }));
+    writeFileSync(
+      fakeGhPath,
+      `#!/usr/bin/env python3
+import json, sys
+db_path = ${JSON.stringify(ghDbPath)}
+def load():
+    with open(db_path) as f: return json.load(f)
+def save(d):
+    with open(db_path, "w") as f: json.dump(d, f)
+args = sys.argv[1:]
+db = load()
+if args[:2] == ["pr", "list"]:
+    print(json.dumps([]))
+    sys.exit(0)
+if args[:2] == ["pr", "create"]:
+    db["body"] = sys.stdin.read()
+    db["created"] = True
+    save(db)
+    print("https://github.com/BrettHamlin/tstack/pull/88")
+    sys.exit(0)
+if args[:2] == ["pr", "view"]:
+    if not db["created"]:
+        sys.stderr.write('no pull requests found for branch "feat/contract-sweep-e2e"\\n')
+        sys.exit(1)
+    print(json.dumps({
+        "number": 88,
+        "url": "https://github.com/BrettHamlin/tstack/pull/88",
+        "state": "MERGED" if db["merged"] else "OPEN",
+        "isDraft": False,
+        "baseRefName": "main",
+        "baseRefOid": ${JSON.stringify(baseSha)},
+        "headRefName": "feat/contract-sweep-e2e",
+        "headRefOid": ${JSON.stringify(headSha)},
+        "headRepository": {"name": "tstack"},
+        "headRepositoryOwner": {"login": "BrettHamlin"},
+        "body": db["body"],
+        "mergeStateStatus": "CLEAN",
+        "mergeable": "MERGEABLE",
+        "reviewDecision": "",
+        "statusCheckRollup": [{"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+        "mergeCommit": {"oid": ${JSON.stringify(mergeSha)}} if db["merged"] else None,
+    }))
+    sys.exit(0)
+if args[:2] == ["pr", "checks"]:
+    print(json.dumps([{"name": "ci", "bucket": "pass", "link": "https://example.invalid/ci"}]))
+    sys.exit(0)
+if args[:2] == ["pr", "merge"]:
+    expected = ["pr", "merge", "88", "-R", "BrettHamlin/tstack", "--merge", "--match-head-commit", ${JSON.stringify(headSha)}]
+    if args != expected:
+        sys.stderr.write(f"unexpected gh pr merge args: got {args}, expected {expected}\\n")
+        sys.exit(2)
+    db["merged"] = True
+    db["mergeCalls"] += 1
+    save(db)
+    print("Merged pull request #88")
+    sys.exit(0)
+if args[:1] == ["api"]:
+    if "graphql" in args:
+        print(json.dumps({"data": {"repository": {"pullRequest": {
+            "baseRefName": "main",
+            "baseRefOid": ${JSON.stringify(baseSha)},
+            "headRefName": "feat/contract-sweep-e2e",
+            "headRefOid": ${JSON.stringify(headSha)},
+            "isDraft": False,
+            "state": "MERGED" if db["merged"] else "OPEN",
+            "mergeStateStatus": "CLEAN",
+            "mergeable": "MERGEABLE",
+            "reviewDecision": None,
+            "latestReviews": {"nodes": []},
+            "reviewThreads": {"nodes": []},
+        }}}}))
+        sys.exit(0)
+    if "rules/branches" in " ".join(args):
+        print("[]")
+        sys.exit(0)
+    if "protection/required_status_checks" in " ".join(args):
+        print(json.dumps({"contexts": ["ci"]}))
+        sys.exit(0)
+    print("{}")
+    sys.exit(0)
+sys.stderr.write(f"unexpected fake-gh args: {args}\\n")
+sys.exit(2)
+`,
+      { mode: 0o700 },
+    );
+    chmodSync(fakeGhPath, 0o700);
+
+    const fakeT3 = startFakeT3Server({
+      outputHandler: (args) => {
+        const title = String(args.title ?? "");
+        if (title.includes("key_writer_a")) {
+          return { status: "contract", oracle_command: "echo 'a  b'\\ ", rules: ["R-1"], reason: "contract" };
+        }
+        if (title.includes("key_writer_b")) {
+          return { status: "contract", oracle_command: "echo 'a  b'\\ ", rules: ["R-2"], reason: "contract" };
+        }
+        return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: headSha, findings: [] };
+      },
+    });
+    const fakeEnv: Record<string, string | undefined> = {
+      ...process.env,
+      TSTACK_GH: fakeGhPath,
+      TSTACK_ANSWER_KEY_TOOL: fakeKeytoolPath,
+      TSTACK_CHECKPOINTS_AUDIT: fakeAuditPath,
+    };
+    const prClient = new GhPrClient({ ghBin: fakeGhPath });
+
+    try {
+      const init = initializeRun({
+        requestBytes: Buffer.from("Implement deterministic contract with checkpoints sweep.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/tstack",
+        baseSha,
+        baseBranch: "main",
+        proofCommands: ["true"],
+        gradeConfig: {
+          mode: "oracle-grade",
+          runnerCommand: "echo candidate",
+          inputsPath,
+        },
+        sweepConfig: {
+          dir: sweepDir,
+          newCmd: `sh -c 'printf "{\\"id\\":1,\\"out\\":42}\\n" > {out}'`,
+        },
+        projectId: "proj-contract-sweep",
+        stateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        mode: "full",
+      });
+
+      const finalState = await runPipeline(init.runId, {
+        stateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        env: fakeEnv,
+        gatePath: REAL_GATE_PATH,
+        issueFiler: new InMemoryIssueFiler(),
+        prClient,
+        gateRecorder: new ShellGateRecorder({ gatePath: REAL_GATE_PATH, env: fakeEnv }),
+        mergeRunner: new GateMergeRunner({
+          prClient,
+          gatePath: REAL_GATE_PATH,
+          execCmd: (cmd, cwd) => {
+            const proc = Bun.spawnSync([...cmd], { cwd, env: fakeEnv, stdout: "pipe", stderr: "pipe" });
+            return { exitCode: proc.exitCode, stdout: proc.stdout.toString("utf8"), stderr: proc.stderr.toString("utf8") };
+          },
+        }),
+        buildRunner: () => ({ headSha, branch: "feat/contract-sweep-e2e", baseBranch: "main" }),
+        ciPollIntervalMs: 0,
+      });
+
+      expect(finalState.status).toBe("completed");
+      expect(finalState.grades.at(-1)?.status).toBe("passed");
+      expect(finalState.sweeps.at(-1)?.status).toBe("passed");
+      expect(finalState.gateReceipts?.receipts).toEqual(["proof", "answer-key", "sweep", "integrity", "review"]);
+      expect(finalState.merge?.mergeCommitSha).toBe(mergeSha);
+      const db = JSON.parse(readFileSync(ghDbPath, "utf8")) as { merged: boolean; mergeCalls: number };
+      expect(db.merged).toBe(true);
+      expect(db.mergeCalls).toBe(1);
+
+      // Verify on-disk hash-chained gate receipts for HEAD contain the real oracle-grade answer_key and sweep receipts!
+      const receiptsFile = join(repoDir, ".git", "tstack-gate", "feat__contract-sweep-e2e", "receipts.jsonl");
+      const diskReceipts = readFileSync(receiptsFile, "utf8")
+        .trim()
+        .split(/\r?\n/u)
+        .map((line) => JSON.parse(line) as Record<string, unknown>);
+      const akReceipt = diskReceipts.filter((r) => r.kind === "answer_key" && r.head === headSha).at(-1);
+      expect(akReceipt).toBeDefined();
+      expect(akReceipt?.grade_mode).toBe("oracle-grade");
+      expect(akReceipt?.inputs_sha256).toBe("a".repeat(64));
+      expect(akReceipt?.accepted).toBe(true);
+      const sweepReceipt = diskReceipts.filter((r) => r.kind === "sweep" && r.head === headSha).at(-1);
+      expect(sweepReceipt).toBeDefined();
+      expect(sweepReceipt?.ok).toBe(true);
+      expect(sweepReceipt?.dir).toBe(resolvedSweepDir);
+
+      // Verify both grading invocations occurred and the KeytoolGrader call explicitly passed --files ["app.ts"]!
+      const ktCalls = readFileSync(keytoolCallsPath, "utf8")
+        .trim()
+        .split(/\r?\n/u)
+        .map((line) => JSON.parse(line) as string[]);
+      expect(ktCalls.length).toBe(2);
+      const gradeCall = ktCalls.find((argv) => argv.includes("--receipt-out"));
+      expect(gradeCall).toBeDefined();
+      const filesIdx = gradeCall!.indexOf("--files");
+      expect(filesIdx).toBeGreaterThan(-1);
+      expect(gradeCall!.slice(filesIdx + 1, filesIdx + 3)).toEqual(["app.ts", "--receipt-out"]);
+    } finally {
+      fakeT3.stop();
+    }
+  });
+
+  test("stall detection: pendingRequestCount > 0 on wait timeout stops cleanly with stalled_on_approval, surfaces owner question, and resumes cleanly after approval", async () => {
+    const caseDir = join(tmpDir, "stall-detection");
+    const repoDir = join(caseDir, "repo");
+    const stateDir = join(caseDir, "state");
+    const baseSha = initGitRepo(repoDir);
+    runGit(["checkout", "-b", "feat/stall-test"], repoDir);
+    const buildSha = commitFile(repoDir, "app.ts", "export const answer = 99;\n", "build");
+
+    const fakeT3 = startFakeT3Server({
+      outputHandler: (args) => {
+        const title = String(args.title ?? "");
+        if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+          return { status: "no_contract", oracle_command: null, rules: [], reason: "Prose/simple change." };
+        }
+        if (title.includes("fullsend-build-")) {
+          return { head_sha: buildSha, branch: "feat/stall-test", claims: ["Updated answer"] };
+        }
+        if (title.includes("reviewer")) {
+          return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: buildSha, findings: [] };
+        }
+        return { status: "ready" };
+      },
+    });
+    const issueFiler = new InMemoryIssueFiler();
+    const prClient = new FakePrClient();
+    const mergeRunner: MergeRunner = {
+      async mergePr() {
+        return {
+          merged: true,
+          mergeCommitSha: "1234567890abcdef1234567890abcdef12345678",
+          method: "merge",
+          alreadyMerged: false,
+        };
+      },
+    };
+
+    try {
+      const init = initializeRun({
+        requestBytes: Buffer.from("Update answer constant to 99.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/tstack",
+        baseSha,
+        projectId: "proj-stall",
+        stateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        mode: "full",
+      });
+
+      let waitIdx = 0;
+      fakeT3.injectFault("t3_thread_wait", {
+        kind: "on_call",
+        remaining: 2,
+        handler: () => {
+          waitIdx += 1;
+        },
+      });
+      fakeT3.injectFault("t3_thread_wait", {
+        kind: "stalled_on_approval",
+        pendingRequestCount: 2,
+        threadStatus: "waiting",
+        remaining: 1,
+      });
+
+      const stoppedState = await runPipeline(init.runId, {
+        stateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        issueFiler,
+        prClient,
+        mergeRunner,
+        pushBranch: () => undefined,
+        proofRunner: () => ({ passed: true, commands: ["true"], summary: "ok" }),
+        integrityScanner: () => ({ flags: [] }),
+        ciPollIntervalMs: 0,
+      });
+
+      expect(waitIdx).toBe(2);
+      expect(stoppedState.status).toBe("stopped");
+      expect(stoppedState.runStopped?.stopReason).toBe("stalled_on_approval");
+      expect(stoppedState.runStopped?.pendingRequestCount).toBe(2);
+      expect(stoppedState.runStopped?.stage).toBe("build");
+      const stalledThreadId = stoppedState.runStopped?.threadId;
+      expect(typeof stalledThreadId).toBe("string");
+      expect(stoppedState.runStopped?.question).toContain("stalled waiting for user/approval input");
+      expect(stoppedState.runStopped?.question).toContain("2 pending request(s)");
+
+      const status = getRunStatus(init.runId, stateDir);
+      expect(status.status).toBe("stopped");
+      expect(status.stopReason).toBe("stalled_on_approval");
+      expect(status.stopQuestion).toContain("2 pending request(s)");
+
+      const reportMd = formatRunReportMarkdown(buildRunReport(init.runId, stateDir));
+      expect(reportMd).toContain("## Stopped — Owner Action Required");
+      expect(reportMd).toContain("stalled_on_approval");
+      expect(reportMd).toContain(stalledThreadId!);
+
+      fakeT3.setThreadState(stalledThreadId!, { pendingRequestCount: 0, status: "completed" });
+      expect(fakeT3.launchedThreads.filter((t) => t.title.includes("fullsend-build-")).length).toBe(1);
+
+      const resumedState = await runPipeline(init.runId, {
+        stateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        issueFiler,
+        prClient,
+        mergeRunner,
+        pushBranch: () => undefined,
+        proofRunner: () => ({ passed: true, commands: ["true"], summary: "ok" }),
+        integrityScanner: () => ({ flags: [] }),
+        ciPollIntervalMs: 0,
+      });
+
+      expect(resumedState.status).toBe("completed");
+      expect(fakeT3.launchedThreads.filter((t) => t.title.includes("fullsend-build-")).length).toBe(1);
+      expect(resumedState.grades.at(-1)?.status).toBe("skipped_no_contract");
+    } finally {
+      fakeT3.stop();
+    }
+  });
+
+  test("stall detection also stops cleanly in skeleton runDriver when ready thread stalls on approval", async () => {
+    const caseDir = join(tmpDir, "skeleton-stall");
+    const repoDir = join(caseDir, "repo");
+    const stateDir = join(caseDir, "state");
+    const baseSha = initGitRepo(repoDir);
+    const fakeT3 = startFakeT3Server({ defaultOutput: { status: "ready" } });
+    fakeT3.injectFault("t3_thread_wait", {
+      kind: "stalled_on_approval",
+      pendingRequestCount: 1,
+      threadStatus: "waiting",
+      remaining: 1,
+    });
+    const issueFiler = new InMemoryIssueFiler();
+
+    try {
+      const init = initializeRun({
+        requestBytes: Buffer.from("Skeleton stall check.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/tstack",
+        baseSha,
+        projectId: "proj-skel-stall",
+        stateDir,
+        mcpUrl: fakeT3.mcpUrl,
+      });
+      const stopped = await runDriver(init.runId, {
+        stateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        issueFiler,
+      });
+      expect(stopped.status).toBe("stopped");
+      expect(stopped.runStopped?.stopReason).toBe("stalled_on_approval");
+      expect(stopped.runStopped?.pendingRequestCount).toBe(1);
+    } finally {
+      fakeT3.stop();
+    }
+  });
+
+  test("expired token is refused before MCP calls, and long-running resume records newly triggered token-expiry warning", async () => {
+    const caseDir = join(tmpDir, "token-expiry");
+    const repoDir = join(caseDir, "repo");
+    const stateDir = join(caseDir, "state");
+    const baseSha = initGitRepo(repoDir);
+    const nowMs = Date.UTC(2026, 11, 3, 18, 0, 0);
+
+    const expiredToken = makeFakeBearerToken("sid-expired", nowMs - 1_000);
+    const fakeT3Expired = startFakeT3Server({ token: expiredToken });
+    try {
+      const init = initializeRun({
+        requestBytes: Buffer.from("Refuse expired token.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/tstack",
+        baseSha,
+        projectId: "proj-exp",
+        stateDir,
+        mcpUrl: fakeT3Expired.mcpUrl,
+        mode: "full",
+      });
+      await expect(
+        runPipeline(init.runId, {
+          stateDir,
+          mcpUrl: fakeT3Expired.mcpUrl,
+          token: expiredToken,
+          nowMs,
+          issueFiler: new InMemoryIssueFiler(),
+        }),
+      ).rejects.toThrow(/expired/iu);
+      expect(fakeT3Expired.calls.length).toBe(0);
+      expect(fakeT3Expired.launchedThreads.length).toBe(0);
+    } finally {
+      fakeT3Expired.stop();
+    }
+
+    const stateDir2 = join(caseDir, "state-resume-warn");
+    const tokenExpMs = nowMs + 10 * 24 * 3_600_000;
+    const healthyToken = makeFakeBearerToken("sid-resume-warn", tokenExpMs);
+    const fakeT3 = startFakeT3Server({
+      token: healthyToken,
+      outputHandler: (args) => {
+        const title = String(args.title ?? "");
+        if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+          return { status: "no_contract", oracle_command: null, rules: [], reason: "no contract" };
+        }
+        return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: baseSha, findings: [] };
+      },
+    });
+    try {
+      const init = initializeRun({
+        requestBytes: Buffer.from("Long-running token warning propagation.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/tstack",
+        baseSha,
+        projectId: "proj-warn",
+        stateDir: stateDir2,
+        mcpUrl: fakeT3.mcpUrl,
+        mode: "full",
+      });
+
+      await expect(
+        runPipeline(init.runId, {
+          stateDir: stateDir2,
+          mcpUrl: fakeT3.mcpUrl,
+          token: healthyToken,
+          nowMs,
+          issueFiler: new InMemoryIssueFiler(),
+          onCheckpoint: (pt) => {
+            if (pt === "after_stage:preflight") throw new Error("simulated crash after preflight");
+          },
+        }),
+      ).rejects.toThrow("simulated crash after preflight");
+      expect(getRunStatus(init.runId, stateDir2).warnings).toEqual([]);
+
+      const resumedNowMs = nowMs + 8 * 24 * 3_600_000;
+      const buildSha = commitFile(repoDir, "app.ts", "export const answer = 43;\n", "commit");
+      fakeT3.setOutputHandler((args) => {
+        const title = String(args.title ?? "");
+        if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+          return { status: "no_contract", oracle_command: null, rules: [], reason: "no contract" };
+        }
+        return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: buildSha, findings: [] };
+      });
+      const prClient = new FakePrClient();
+      const resumed = await runPipeline(init.runId, {
+        stateDir: stateDir2,
+        mcpUrl: fakeT3.mcpUrl,
+        token: healthyToken,
+        nowMs: resumedNowMs,
+        issueFiler: new InMemoryIssueFiler(),
+        prClient,
+        mergeRunner: {
+          async mergePr() {
+            return {
+              merged: true,
+              mergeCommitSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              method: "merge",
+              alreadyMerged: false,
+            };
+          },
+        },
+        pushBranch: () => undefined,
+        buildRunner: () => ({ headSha: buildSha, branch: "feat/warn-resume", baseBranch: "main" }),
+        proofRunner: () => ({ passed: true, commands: ["true"], summary: "ok" }),
+        integrityScanner: () => ({ flags: [] }),
+        ciPollIntervalMs: 0,
+      });
+
+      expect(resumed.status).toBe("completed");
+      expect(resumed.warnings.some((w) => w.includes("expires in 48h"))).toBe(true);
+      expect(getRunStatus(init.runId, stateDir2).warnings.some((w) => w.includes("expires in 48h"))).toBe(true);
+      expect(formatRunReportMarkdown(buildRunReport(init.runId, stateDir2))).toContain("expires in 48h");
+    } finally {
+      fakeT3.stop();
+    }
+  });
+
+  test("CI failure -> durable fix (survives stall!) -> proof -> fresh review on replacement SHA -> green CI -> merge, and CI failure at limit -> Stop leaving PR open", async () => {
+    const caseDir = join(tmpDir, "ci-retry-and-limit");
+    const repoDir = join(caseDir, "repo");
+    const baseSha = initGitRepo(repoDir);
+    runGit(["checkout", "-b", "feat/ci-test"], repoDir);
+    const sha1 = commitFile(repoDir, "app.ts", "export const answer = 1;\n", "c1");
+    const sha2 = commitFile(repoDir, "app.ts", "export const answer = 2;\n", "c2");
+
+    // Case A: CI fails on sha1 -> fix stalls on approval -> resume finishes pending fix WITHOUT burning budget ->
+    // re-runs proof AND fresh review on sha2 -> green -> merge!
+    const stateA = join(caseDir, "state-a");
+    const reviewedHeads: string[] = [];
+    const fakeT3A = startFakeT3Server({
+      outputHandler: (args) => {
+        const title = String(args.title ?? "");
+        const msg = String(args.message ?? "");
+        if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+          return { status: "no_contract", oracle_command: null, rules: [], reason: "no contract" };
+        }
+        if (title.includes("fullsend-build-")) {
+          return { head_sha: sha1, branch: "feat/ci-test", claims: ["c1"] };
+        }
+        if (msg.includes("## Fix Required (ci_wait")) {
+          return { head_sha: sha2, claims: ["fixed CI"] };
+        }
+        const headMatch = msg.match(/- Head commit: `([0-9a-f]{40})`/u);
+        const reviewedHead = headMatch?.[1] ?? sha1;
+        reviewedHeads.push(reviewedHead);
+        return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: reviewedHead, findings: [] };
+      },
+    });
+    const prClientA = new FakePrClient();
+    prClientA.checkResponder = ({ headSha }) =>
+      headSha === sha1
+        ? {
+            headSha,
+            state: "failed",
+            checks: [{ name: "unit", status: "COMPLETED", conclusion: "FAILURE" }],
+            failingChecks: ["unit (FAILURE)"],
+            summary: "1/1 check(s) failed: unit (FAILURE)",
+          }
+        : {
+            headSha,
+            state: "green",
+            checks: [{ name: "unit", status: "COMPLETED", conclusion: "SUCCESS" }],
+            failingChecks: [],
+            summary: "All 1 check(s) green.",
+          };
+    let mergeCallsA = 0;
+    const proofShasA: string[] = [];
+
+    try {
+      const initA = initializeRun({
+        requestBytes: Buffer.from("CI retry with stall recovery and re-review.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/tstack",
+        baseSha,
+        projectId: "proj-ci-a",
+        stateDir: stateA,
+        mcpUrl: fakeT3A.mcpUrl,
+        mode: "full",
+      });
+
+      // Inject stall on the 5th wait call: keyA(1), keyB(2), build(3), review1(4), ci_wait fix(5)!
+      fakeT3A.injectFault("t3_thread_wait", { kind: "on_call", remaining: 4, handler: () => undefined });
+      fakeT3A.injectFault("t3_thread_wait", {
+        kind: "stalled_on_approval",
+        pendingRequestCount: 1,
+        threadStatus: "waiting",
+        remaining: 1,
+      });
+
+      const sharedOptsA = {
+        stateDir: stateA,
+        mcpUrl: fakeT3A.mcpUrl,
+        token: fakeT3A.token,
+        issueFiler: new InMemoryIssueFiler(),
+        prClient: prClientA,
+        mergeRunner: {
+          async mergePr(input: MergePrInput): Promise<MergePrResult> {
+            mergeCallsA += 1;
+            expect(input.headSha).toBe(sha2);
+            return {
+              merged: true,
+              mergeCommitSha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              method: "merge",
+              alreadyMerged: false,
+            };
+          },
+        },
+        pushBranch: () => undefined,
+        proofRunner: ({ headSha }: { readonly headSha: string }) => {
+          proofShasA.push(headSha);
+          return { passed: true, commands: ["bun test"], summary: "ok" };
+        },
+        integrityScanner: () => ({ flags: [] }),
+        maxCiFixRounds: 1,
+        ciPollIntervalMs: 0,
+      };
+
+      const stalled = await runPipeline(initA.runId, sharedOptsA);
+      expect(stalled.status).toBe("stopped");
+      expect(stalled.runStopped?.stopReason).toBe("stalled_on_approval");
+      expect(stalled.pendingFix?.stage).toBe("ci_wait");
+      expect(stalled.pendingFix?.attempt).toBe(1);
+      const fixThreadId = stalled.runStopped!.threadId!;
+      const sendCountBeforeResume = fakeT3A.calls.filter((c) => c.toolName === "t3_thread_send").length;
+      expect(sendCountBeforeResume).toBe(1);
+
+      // Unblock approval and resume: must NOT re-send t3_thread_send or re-count failed CI!
+      fakeT3A.setThreadState(fixThreadId, { pendingRequestCount: 0, status: "completed" });
+      const resA = await runPipeline(initA.runId, sharedOptsA);
+
+      expect(resA.status).toBe("completed");
+      expect(fakeT3A.calls.filter((c) => c.toolName === "t3_thread_send").length).toBe(1);
+      expect(proofShasA).toEqual([sha1, sha2]);
+      expect(reviewedHeads).toEqual([sha1, sha2]);
+      expect(prClientA.createCalls).toBe(1);
+      expect(prClientA.updateCalls).toBe(1);
+      expect(mergeCallsA).toBe(1);
+      expect(resA.ciChecks.map((c) => c.status)).toEqual(["failed", "green"]);
+    } finally {
+      fakeT3A.stop();
+    }
+
+    // Case B: CI fails beyond limit -> Stop leaving PR open, 0 merge calls
+    const stateB = join(caseDir, "state-b");
+    const fakeT3B = startFakeT3Server({
+      outputHandler: (args) => {
+        const title = String(args.title ?? "");
+        const msg = String(args.message ?? "");
+        if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+          return { status: "no_contract", oracle_command: null, rules: [], reason: "no contract" };
+        }
+        const headMatch = msg.match(/- Head commit: `([0-9a-f]{40})`/u);
+        return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: headMatch?.[1] ?? sha1, findings: [] };
+      },
+    });
+    const prClientB = new FakePrClient();
+    prClientB.checkResponder = ({ headSha }) => ({
+      headSha,
+      state: "failed",
+      checks: [{ name: "gate", status: "COMPLETED", conclusion: "FAILURE" }],
+      failingChecks: ["gate (FAILURE)"],
+      summary: "1/1 check(s) failed: gate (FAILURE)",
+    });
+    let mergeCallsB = 0;
+
+    try {
+      const initB = initializeRun({
+        requestBytes: Buffer.from("CI limit stop path.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/tstack",
+        baseSha,
+        projectId: "proj-ci-b",
+        stateDir: stateB,
+        mcpUrl: fakeT3B.mcpUrl,
+        mode: "full",
+      });
+      const resB = await runPipeline(initB.runId, {
+        stateDir: stateB,
+        mcpUrl: fakeT3B.mcpUrl,
+        token: fakeT3B.token,
+        issueFiler: new InMemoryIssueFiler(),
+        prClient: prClientB,
+        mergeRunner: {
+          async mergePr() {
+            mergeCallsB += 1;
+            return {
+              merged: true,
+              mergeCommitSha: "cccccccccccccccccccccccccccccccccccccccc",
+              method: "merge",
+              alreadyMerged: false,
+            };
+          },
+        },
+        pushBranch: () => undefined,
+        buildRunner: () => ({ headSha: sha1, branch: "feat/ci-test", baseBranch: "main" }),
+        proofRunner: () => ({ passed: true, commands: ["true"], summary: "ok" }),
+        fixRunner: () => ({ headSha: sha2 }),
+        integrityScanner: () => ({ flags: [] }),
+        maxCiFixRounds: 1,
+        ciPollIntervalMs: 0,
+      });
+
+      expect(resB.status).toBe("stopped");
+      expect(resB.runStopped?.stopReason).toBe("ci_fix_limit_reached");
+      expect(resB.runStopped?.prUrl).toBe("https://github.com/BrettHamlin/tstack/pull/101");
+      expect(mergeCallsB).toBe(0);
+      expect(prClientB.pr?.state).toBe("OPEN");
+    } finally {
+      fakeT3B.stop();
+    }
+  });
+
+  test("crash-resume idempotency across pr, ci_wait, and merge never opens duplicate PR or double-merges", async () => {
+    const caseDir = join(tmpDir, "crash-pr-merge");
+    const repoDir = join(caseDir, "repo");
+    const stateDir = join(caseDir, "state");
+    const baseSha = initGitRepo(repoDir);
+    runGit(["checkout", "-b", "feat/idempotent-pr"], repoDir);
+    const buildSha = commitFile(repoDir, "app.ts", "export const answer = 7;\n", "build");
+    const mergeSha = "dddddddddddddddddddddddddddddddddddddddd";
+
+    const fakeT3 = startFakeT3Server({
+      outputHandler: (args) => {
+        const title = String(args.title ?? "");
+        if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+          return { status: "no_contract", oracle_command: null, rules: [], reason: "no contract" };
+        }
+        return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: buildSha, findings: [] };
+      },
+    });
+    const issueFiler = new InMemoryIssueFiler();
+    const prClient = new FakePrClient();
+    let mergeCalls = 0;
+    const mergeRunner: MergeRunner = {
+      async mergePr() {
+        mergeCalls += 1;
+        prClient.pr = { ...prClient.pr!, state: "MERGED", headSha: buildSha, mergeCommitSha: mergeSha };
+        return { merged: true, mergeCommitSha: mergeSha, method: "merge", alreadyMerged: false };
+      },
+    };
+
+    try {
+      const init = initializeRun({
+        requestBytes: Buffer.from("Test crash idempotency in PR and merge.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/tstack",
+        baseSha,
+        projectId: "proj-idem",
+        stateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        mode: "full",
+      });
+
+      const sharedOpts = {
+        stateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        issueFiler,
+        prClient,
+        mergeRunner,
+        pushBranch: () => undefined,
+        buildRunner: () => ({ headSha: buildSha, branch: "feat/idempotent-pr", baseBranch: "main" }),
+        proofRunner: () => ({ passed: true, commands: ["true"], summary: "ok" }),
+        integrityScanner: () => ({ flags: [] }),
+        ciPollIntervalMs: 0,
+      };
+
+      await expect(
+        runPipeline(init.runId, {
+          ...sharedOpts,
+          onCheckpoint: (pt) => {
+            if (pt === "after_created:pr") throw new Error("crash after PR created");
+          },
+        }),
+      ).rejects.toThrow("crash after PR created");
+      expect(prClient.createCalls).toBe(1);
+
+      await expect(
+        runPipeline(init.runId, {
+          ...sharedOpts,
+          onCheckpoint: (pt) => {
+            if (pt === "after_side_effect:merge") throw new Error("crash after merge executed");
+          },
+        }),
+      ).rejects.toThrow("crash after merge executed");
+      expect(prClient.createCalls).toBe(1);
+      expect(mergeCalls).toBe(1);
+
+      const finalState = await runPipeline(init.runId, sharedOpts);
+      expect(finalState.status).toBe("completed");
+      expect(prClient.createCalls).toBe(1);
+      expect(mergeCalls).toBe(1);
+      expect(finalState.merge?.mergeCommitSha).toBe(mergeSha);
+      expect(finalState.merge?.alreadyMerged).toBe(true);
+      expect(replayJournal(init.runPaths.journalPath).state.merge?.mergeCommitSha).toBe(mergeSha);
+    } finally {
+      fakeT3.stop();
+    }
+  });
+
+  test("GhPrClient, evaluateStatusCheckRollup, KeytoolGrader, branch push guards, and GateMergeRunner enforce exact rules", async () => {
+    const head = "1".repeat(40);
+    // Strict rollup: missing head -> pending, mismatched head -> pending, empty [] -> pending, malformed -> throws!
+    expect(evaluateStatusCheckRollup([], head, undefined).state).toBe("pending");
+    expect(evaluateStatusCheckRollup([], head, "2".repeat(40)).state).toBe("pending");
+    expect(evaluateStatusCheckRollup([], head, head).state).toBe("pending");
+    expect(() => evaluateStatusCheckRollup(null, head, head)).toThrow(/malformed non-array statusCheckRollup/iu);
+    expect(
+      evaluateStatusCheckRollup([{ name: "ci", status: "IN_PROGRESS", conclusion: null }], head, head).state,
+    ).toBe("pending");
+    expect(
+      evaluateStatusCheckRollup([{ name: "ci", status: "COMPLETED", conclusion: "FAILURE" }], head, head).state,
+    ).toBe("failed");
+    expect(
+      evaluateStatusCheckRollup([{ name: "ci", status: "COMPLETED", conclusion: "SUCCESS" }], head, head).state,
+    ).toBe("green");
+
+    // Protected branch, remote default branch ('trunk'), & mismatched SHA push guards
+    expect(() => assertValidFeatureBranch("main", "main")).toThrow(/protected\/base\/default branch/iu);
+    expect(() => assertValidFeatureBranch("release", "release")).toThrow(/protected\/base\/default branch/iu);
+    expect(() => assertValidFeatureBranch("trunk", "release", "trunk")).toThrow(/protected\/base\/default branch/iu);
+    const guardBare = join(tmpDir, "push-guard-trunk-origin.git");
+    mkdirSync(guardBare, { recursive: true });
+    runGit(["init", "--bare", "-b", "trunk"], guardBare);
+    const guardRepo = join(tmpDir, "push-guard-repo");
+    mkdirSync(guardRepo, { recursive: true });
+    runGit(["init", "-b", "trunk"], guardRepo);
+    runGit(["config", "user.name", "tstack-test"], guardRepo);
+    runGit(["config", "user.email", "test@example.invalid"], guardRepo);
+    runGit(["remote", "add", "origin", guardBare], guardRepo);
+    const guardBase = commitFile(guardRepo, "README.md", "# trunk\n", "init");
+    runGit(["push", "-u", "origin", "trunk"], guardRepo);
+    expect(() =>
+      defaultPushBranch({ repoRoot: guardRepo, branch: "trunk", baseBranch: "release", headSha: guardBase }),
+    ).toThrow(/protected\/base\/default branch/iu);
+    runGit(["checkout", "-b", "feat/guard"], guardRepo);
+    expect(() =>
+      defaultPushBranch({ repoRoot: guardRepo, branch: "feat/guard", baseBranch: "release", headSha: "9".repeat(40) }),
+    ).toThrow(/does not match journaled headSha/iu);
+    expect(guardBase.length).toBe(40);
+
+    // GhPrClient passes bare branch name to `gh pr list --head`, requires complete identity metadata, and ignores foreign forks
+    const ghCalls: Array<ReadonlyArray<string>> = [];
+    const ghPrClient = new GhPrClient({
+      runGh: (args, stdin) => {
+        ghCalls.push(args);
+        if (args[0] === "pr" && args[1] === "list") {
+          const headIdx = args.indexOf("--head");
+          expect(headIdx).toBeGreaterThan(-1);
+          expect(args[headIdx + 1]).toBe("feat/x");
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify([
+              {
+                // Incomplete identity metadata MUST NOT match!
+                number: 43,
+                url: "https://github.com/BrettHamlin/tstack/pull/43",
+                state: "OPEN",
+                headRefOid: head,
+                body: runIdPrMarker("run-1"),
+              },
+              {
+                number: 44,
+                url: "https://github.com/BrettHamlin/tstack/pull/44",
+                state: "OPEN",
+                headRefOid: head,
+                headRefName: "feat/x",
+                baseRefName: "main",
+                headRepository: { name: "tstack" },
+                headRepositoryOwner: { login: "other-fork" },
+                body: runIdPrMarker("run-1"),
+              },
+              {
+                number: 55,
+                url: "https://github.com/BrettHamlin/tstack/pull/55",
+                state: "OPEN",
+                headRefOid: head,
+                headRefName: "feat/x",
+                baseRefName: "main",
+                headRepository: { name: "tstack" },
+                headRepositoryOwner: { login: "BrettHamlin" },
+                body: runIdPrMarker("run-1"),
+              },
+            ]),
+            stderr: "",
+          };
+        }
+        if (args[0] === "pr" && args[1] === "create") {
+          expect(args).toContain("BrettHamlin:feat/x");
+          expect(Buffer.from(stdin ?? []).toString("utf8")).toContain("body text");
+          return { exitCode: 0, stdout: "https://github.com/BrettHamlin/tstack/pull/55\n", stderr: "" };
+        }
+        if (args[0] === "pr" && args[1] === "view") {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              number: 55,
+              url: "https://github.com/BrettHamlin/tstack/pull/55",
+              state: "OPEN",
+              headRefOid: head,
+              mergeCommit: null,
+            }),
+            stderr: "",
+          };
+        }
+        return { exitCode: 1, stdout: "", stderr: "unexpected" };
+      },
+    });
+    const found = await ghPrClient.findExistingPr({
+      repo: "BrettHamlin/tstack",
+      branch: "feat/x",
+      baseBranch: "main",
+      runId: "run-1",
+    });
+    expect(found?.number).toBe(55);
+    const created = await ghPrClient.createPr({
+      repo: "BrettHamlin/tstack",
+      branch: "feat/x",
+      baseBranch: "main",
+      title: "Test PR",
+      body: "body text",
+    });
+    expect(created.number).toBe(55);
+    expect(ghCalls.every((args) => args.includes("--repo") && args.includes("BrettHamlin/tstack"))).toBe(true);
+
+    // KeytoolGrader rejects empty {} receipt on exit 0 AND rejects same-family oracles
+    const emptyReceiptGrader = new KeytoolGrader({ runCommand: () => ({ exitCode: 0, stdout: "{}", stderr: "" }) });
+    await expect(
+      emptyReceiptGrader.grade({
+        runId: "r1",
+        repoRoot: tmpDir,
+        baseCommitSha: "a".repeat(40),
+        headCommitSha: "b".repeat(40),
+        requestSha256: "c".repeat(64),
+        oracles: [
+          { id: "a", family: "openai", provider: "codex", model: "gpt-6.2-sol", oracleSha256: "1", runnerCommand: ["echo"] },
+          { id: "b", family: "google", provider: "antigravity", model: "gemini-4-neon", oracleSha256: "2", runnerCommand: ["echo"] },
+        ],
+        trackedFiles: [],
+        attempt: 1,
+      }),
+    ).rejects.toThrow(/missing required boolean 'accepted'/iu);
+
+    // KeytoolGrader.isConfigured() enforces exclusive inputsPath vs inputGen and old-code-grade baseRunner
+    expect(
+      new KeytoolGrader({
+        mode: "oracle-grade",
+        runnerCommand: "echo c",
+        inputsPath: "/tmp/in.json",
+        inputGen: "echo gen",
+      }).isConfigured(),
+    ).toBe(false);
+    expect(
+      new KeytoolGrader({
+        mode: "old-code-grade",
+        runnerCommand: "echo c",
+        inputsPath: "/tmp/in.json",
+      }).isConfigured(),
+    ).toBe(false);
+    expect(
+      new KeytoolGrader({
+        mode: "old-code-grade",
+        baseRunnerCommand: "echo base",
+        runnerCommand: "echo c",
+        inputsPath: "/tmp/in.json",
+      }).isConfigured(),
+    ).toBe(true);
+
+    const badGrader = new KeytoolGrader({ runCommand: () => ({ exitCode: 0, stdout: "{}", stderr: "" }) });
+    await expect(
+      badGrader.grade({
+        runId: "r1",
+        repoRoot: tmpDir,
+        baseCommitSha: "a".repeat(40),
+        headCommitSha: "b".repeat(40),
+        requestSha256: "c".repeat(64),
+        oracles: [
+          { id: "a", family: "openai", provider: "codex", model: "gpt-6.2-sol", oracleSha256: "1", runnerCommand: ["echo"] },
+          { id: "b", family: "openai", provider: "codex", model: "gpt-6.2-sol", oracleSha256: "2", runnerCommand: ["echo"] },
+        ],
+        trackedFiles: [],
+        attempt: 1,
+      }),
+    ).rejects.toThrow(/cross-family violation/iu);
+  });
+
+  test("live T3 wire compatibility: checker schemas omit forbidden JSON Schema 'pattern' and accept outputless Antigravity dynamic_tool items strictly once matching waited.output", async () => {
+    const containsPatternKey = (node: unknown): boolean => {
+      if (typeof node !== "object" || node === null) return false;
+      if (Array.isArray(node)) return node.some(containsPatternKey);
+      const rec = node as Record<string, unknown>;
+      if ("pattern" in rec) return true;
+      return Object.values(rec).some(containsPatternKey);
+    };
+    for (const role of CHECKER_ROLES) {
+      expect(containsPatternKey(getCheckerOutputSchema(role))).toBe(false);
+    }
+
+    const caseDir = join(tmpDir, "agy-outputless-submit");
+    const repoDir = join(caseDir, "repo");
+    const stateDir = join(caseDir, "state");
+    const baseSha = initGitRepo(repoDir);
+    const { lock } = loadLockFile();
+    const validKeyOut = { status: "no_contract", oracle_command: null, rules: [], reason: "prose only" };
+    const differentValidKeyOut = { status: "no_contract", oracle_command: null, rules: [], reason: "different reason" };
+    const invalidKeyOut = { status: "contract", oracle_command: null, rules: [], reason: "missing oracle" };
+
+    const init = initializeRun({
+      requestBytes: Buffer.from("Prose typo fix.\n", "utf8"),
+      repoRoot: repoDir,
+      repoSlug: "BrettHamlin/tstack",
+      baseSha,
+      projectId: "proj-agy",
+      stateDir,
+    });
+
+    const fakeT3 = startFakeT3Server({ defaultOutput: validKeyOut });
+    const client = new McpClient({ mcpUrl: fakeT3.mcpUrl, token: fakeT3.token });
+    await client.initialize();
+    try {
+      const briefOk = assembleBrief({
+        runDir: init.runPaths.runDir,
+        expectedRequestSha256: init.requestSha256,
+        role: "key_writer_b",
+        briefId: "agy-one-valid",
+        baseSha,
+      });
+      fakeT3.injectFault("t3_thread_launch", {
+        kind: "activity_submissions",
+        submissions: [
+          { status: "completed", output: invalidKeyOut, omitToolOutput: true },
+          { status: "completed", output: validKeyOut, omitToolOutput: true },
+        ],
+      });
+      const res = await runChecker({
+        runId: init.runId,
+        runDir: init.runPaths.runDir,
+        repoRoot: repoDir,
+        role: "key_writer_b",
+        commitSha: baseSha,
+        brief: briefOk,
+        lock,
+        capabilities: DEFAULT_FAKE_CAPABILITIES,
+        client,
+      });
+      expect(res.output).toEqual(validKeyOut);
+
+      // Two identical valid outputless submissions -> rejected (observed 2)
+      const briefTwo = assembleBrief({
+        runDir: init.runPaths.runDir,
+        expectedRequestSha256: init.requestSha256,
+        role: "key_writer_b",
+        briefId: "agy-two-valid",
+        baseSha,
+      });
+      fakeT3.injectFault("t3_thread_launch", {
+        kind: "activity_submissions",
+        submissions: [
+          { status: "completed", output: validKeyOut, omitToolOutput: true },
+          { status: "completed", output: validKeyOut, omitToolOutput: true },
+        ],
+      });
+      await expect(
+        runChecker({
+          runId: init.runId,
+          runDir: init.runPaths.runDir,
+          repoRoot: repoDir,
+          role: "key_writer_b",
+          commitSha: baseSha,
+          brief: briefTwo,
+          lock,
+          capabilities: DEFAULT_FAKE_CAPABILITIES,
+          client,
+        }),
+      ).rejects.toThrow(/Expected exactly 1 accepted t3_submit_output submission.*observed 2/u);
+
+      // A differing schema-valid outputless submission alongside the final output -> rejected as ambiguous!
+      const briefAmbig = assembleBrief({
+        runDir: init.runPaths.runDir,
+        expectedRequestSha256: init.requestSha256,
+        role: "key_writer_b",
+        briefId: "agy-ambiguous",
+        baseSha,
+      });
+      fakeT3.injectFault("t3_thread_launch", {
+        kind: "activity_submissions",
+        submissions: [
+          { status: "completed", output: differentValidKeyOut, omitToolOutput: true },
+          { status: "completed", output: validKeyOut, omitToolOutput: true },
+        ],
+      });
+      await expect(
+        runChecker({
+          runId: init.runId,
+          runDir: init.runPaths.runDir,
+          repoRoot: repoDir,
+          role: "key_writer_b",
+          commitSha: baseSha,
+          brief: briefAmbig,
+          lock,
+          capabilities: DEFAULT_FAKE_CAPABILITIES,
+          client,
+        }),
+      ).rejects.toThrow(/Ambiguous t3_submit_output activity/u);
+    } finally {
+      await client.close();
+      fakeT3.stop();
+    }
+  });
+
+  test("Round 2 regressions: stalled replacement-SHA review resumes on B, issue recovery avoids duplicates, CI failure crash recovers without double-count, unrelated open PR blocks push, and approval_required stops cleanly", async () => {
+    const caseDir = join(tmpDir, "round2-regressions");
+    const repoDir = join(caseDir, "repo");
+    const stateDir = join(caseDir, "state");
+    const baseSha = initGitRepo(repoDir);
+    runGit(["checkout", "-b", "feat/r2-reg"], repoDir);
+    const shaA = commitFile(repoDir, "app.ts", "export const v = 1;\n", "commit A");
+    const shaB = commitFile(repoDir, "app.ts", "export const v = 2;\n", "commit B");
+    const mergeSha = "cccccccccccccccccccccccccccccccccccccccc";
+
+    // 1. Stalled review of CI replacement SHA B MUST resume review on B (never reuse A's approval!)
+    //    AND transient issue verification error MUST NOT create a duplicate issue on resume!
+    //    AND crash after ci_check_recorded (before pending_fix_started) MUST NOT double-count against maxCiFixRounds=1!
+    //    AND missing GitHub approval stops cleanly with approval_required and resumes once approved!
+    let issueCreateCount = 0;
+    let failFirstVerify = true;
+    const flakyIssueFiler: IssueFiler = {
+      async createRequestIssue(input) {
+        issueCreateCount += 1;
+        return {
+          number: 101,
+          url: `https://github.com/${input.repo}/issues/101`,
+          createdAt: "2026-12-03T18:00:00Z",
+          repo: input.repo,
+          bodySha256: input.requestSha256,
+        };
+      },
+      async verifyRequestIssue(input) {
+        if (failFirstVerify) {
+          failFirstVerify = false;
+          throw new Error("Transient GitHub 502 verifying issue");
+        }
+        return {
+          number: input.number,
+          url: `https://github.com/${input.repo}/issues/${input.number}`,
+          createdAt: "2026-12-03T18:00:00Z",
+          repo: input.repo,
+          bodySha256: input.requestSha256,
+        };
+      },
+    };
+
+    let reviewerCalls = 0;
+    let stallSecondReviewOnce = true;
+    const fakeT3 = startFakeT3Server({
+      outputHandler: (args) => {
+        const title = String(args.title ?? "");
+        if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+          return { status: "no_contract", oracle_command: null, rules: [], reason: "no contract" };
+        }
+        reviewerCalls += 1;
+        return {
+          verdict: "APPROVE",
+          reviewed_base: baseSha,
+          reviewed_head: reviewerCalls === 1 ? shaA : shaB,
+          findings: [],
+        };
+      },
+    });
+    const prClient = new FakePrClient();
+    let ciPollsOnA = 0;
+    prClient.checkResponder = (query) => {
+      if (query.headSha === shaA) {
+        ciPollsOnA += 1;
+        return {
+          headSha: shaA,
+          state: "failed",
+          checks: [{ name: "ci", status: "COMPLETED", conclusion: "FAILURE" }],
+          failingChecks: ["ci (FAILURE)"],
+          summary: "ci failed on A",
+        };
+      }
+      return {
+        headSha: shaB,
+        state: "green",
+        checks: [{ name: "ci", status: "COMPLETED", conclusion: "SUCCESS" }],
+        failingChecks: [],
+        summary: "ci green on B",
+      };
+    };
+    let blockApprovalOnce = true;
+    const gateMergeRunner = new GateMergeRunner({
+      prClient,
+      execCmd: () => {
+        if (blockApprovalOnce) {
+          blockApprovalOnce = false;
+          return {
+            exitCode: 1,
+            stdout: "FAIL merge_state: mergeStateStatus BLOCKED: a required approval is missing (reviewDecision REVIEW_REQUIRED); ask the user\nGATE FAIL\n",
+            stderr: "gate: not merging\n",
+          };
+        }
+        prClient.pr = {
+          ...prClient.pr!,
+          state: "MERGED",
+          mergeCommitSha: mergeSha,
+        };
+        return { exitCode: 0, stdout: "gate: merge requested\n", stderr: "" };
+      },
+    });
+    const pushedShas: string[] = [];
+
+    try {
+      const init = initializeRun({
+        requestBytes: Buffer.from("Round 2 regressions test.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/tstack",
+        baseSha,
+        baseBranch: "main",
+        proofCommands: ["true"],
+        projectId: "proj-r2-reg",
+        stateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        mode: "full",
+      });
+
+      const sharedOpts = {
+        stateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        issueFiler: flakyIssueFiler,
+        prClient,
+        mergeRunner: gateMergeRunner,
+        pushBranch: ({ headSha }: { readonly headSha: string }) => {
+          pushedShas.push(headSha);
+        },
+        buildRunner: () => ({ headSha: shaA, branch: "feat/r2-reg", baseBranch: "main" }),
+        fixRunner: () => ({ headSha: shaB, claims: ["Fixed CI on B"] }),
+        integrityScanner: () => ({ flags: [] }),
+        maxCiFixRounds: 1,
+        ciPollIntervalMs: 0,
+      };
+
+      // Step 1: Transient issue verify failure after create -> fails, then resume MUST NOT re-create issue!
+      await expect(runPipeline(init.runId, sharedOpts)).rejects.toThrow(/Transient GitHub 502/u);
+      expect(issueCreateCount).toBe(1);
+
+      // Step 2: Resume -> runs through A, fails CI on A, fixes to B, and stalls during round 2 review on B!
+      // Inject stall right after round 1 approves A (so round 2 review on B stalls on approval).
+      let injectedStall = false;
+      const stalledOnB = await runPipeline(init.runId, {
+        ...sharedOpts,
+        onCheckpoint: (cp) => {
+          if (cp === "after_stage:pr" && !injectedStall && stallSecondReviewOnce) {
+            injectedStall = true;
+            stallSecondReviewOnce = false;
+            fakeT3.injectFault("t3_thread_wait", { kind: "stalled_on_approval", pendingRequestCount: 1 });
+          }
+        },
+      });
+      expect(issueCreateCount).toBe(1);
+      expect(stalledOnB.status).toBe("stopped");
+      expect(stalledOnB.runStopped?.stopReason).toBe("stalled_on_approval");
+      // Replacement SHA B MUST NOT have been pushed before review approval!
+      expect(pushedShas).toEqual([shaA]);
+
+      // Clear pending approval on the stalled review thread and resume!
+      fakeT3.setThreadState(stalledOnB.runStopped!.threadId!, { status: "completed", pendingRequestCount: 0 });
+      const stoppedOnApproval = await runPipeline(init.runId, sharedOpts);
+      // Review on B completed -> pushed B -> CI green -> merge stopped cleanly on missing GitHub approval!
+      expect(stoppedOnApproval.status).toBe("stopped");
+      expect(stoppedOnApproval.runStopped?.stopReason).toBe("approval_required");
+      expect(stoppedOnApproval.reviewLoop?.approved?.headSha).toBe(shaB);
+      expect(pushedShas).toEqual([shaA, shaB]);
+
+      // Step 3: Resume after GitHub approval -> completes and clears prior stop!
+      const done = await runPipeline(init.runId, sharedOpts);
+      expect(done.status).toBe("completed");
+      expect(done.runStopped).toBeUndefined();
+      expect(done.merge?.mergeCommitSha).toBe(mergeSha);
+      expect(reviewerCalls).toBe(2);
+      expect(ciPollsOnA).toBe(1);
+
+      // Step 3b: Crash after ci_check_recorded (before pending_fix_started) recovers without re-polling or double-counting!
+      const ciCrashStateDir = join(caseDir, "state-ci-crash");
+      const ciCrashInit = initializeRun({
+        requestBytes: Buffer.from("CI failure crash recovery.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/tstack",
+        baseSha,
+        baseBranch: "main",
+        proofCommands: ["true"],
+        projectId: "proj-ci-crash",
+        stateDir: ciCrashStateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        mode: "full",
+      });
+      const ciCrashPrClient = new FakePrClient();
+      let crashPollsOnA = 0;
+      ciCrashPrClient.checkResponder = (query) => {
+        if (query.headSha === shaA) {
+          crashPollsOnA += 1;
+          return {
+            headSha: shaA,
+            state: "failed",
+            checks: [{ name: "ci", status: "COMPLETED", conclusion: "FAILURE" }],
+            failingChecks: ["ci (FAILURE)"],
+            summary: "ci failed on A",
+          };
+        }
+        return {
+          headSha: shaB,
+          state: "green",
+          checks: [{ name: "ci", status: "COMPLETED", conclusion: "SUCCESS" }],
+          failingChecks: [],
+          summary: "ci green on B",
+        };
+      };
+      let failFixDispatchOnce = true;
+      let crashReviewerCalls = 0;
+      const crashFakeT3 = startFakeT3Server({
+        outputHandler: (args) => {
+          const title = String(args.title ?? "");
+          if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+            return { status: "no_contract", oracle_command: null, rules: [], reason: "no contract" };
+          }
+          crashReviewerCalls += 1;
+          return {
+            verdict: "APPROVE",
+            reviewed_base: baseSha,
+            reviewed_head: crashReviewerCalls === 1 ? shaA : shaB,
+            findings: [],
+          };
+        },
+      });
+      try {
+        const crashOpts = {
+          stateDir: ciCrashStateDir,
+          mcpUrl: crashFakeT3.mcpUrl,
+          token: crashFakeT3.token,
+          issueFiler: new InMemoryIssueFiler(),
+          prClient: ciCrashPrClient,
+          mergeRunner: {
+            mergePr: async () => ({ merged: true, mergeCommitSha: mergeSha, method: "merge" as const, alreadyMerged: false }),
+          },
+          pushBranch: () => undefined,
+          buildRunner: () => ({ headSha: shaA, branch: "feat/r2-reg", baseBranch: "main" }),
+          fixRunner: () => {
+            if (failFixDispatchOnce) {
+              failFixDispatchOnce = false;
+              throw new Error("Simulated crash right after ci_check_recorded");
+            }
+            return { headSha: shaB, claims: ["Fixed CI on B"] };
+          },
+          integrityScanner: () => ({ flags: [] }),
+          maxCiFixRounds: 1,
+          ciPollIntervalMs: 0,
+        };
+        await expect(runPipeline(ciCrashInit.runId, crashOpts)).rejects.toThrow(/Simulated crash right after ci_check_recorded/u);
+        // Explicitly simulate crashing BEFORE pending_fix_started was written by truncating back to ci_check_recorded!
+        const rawLines = readFileSync(ciCrashInit.runPaths.journalPath, "utf8").trim().split(/\r?\n/u);
+        const ciIdx = rawLines.findIndex((l) => JSON.parse(l).type === "ci_check_recorded");
+        expect(ciIdx).toBeGreaterThan(-1);
+        writeFileSync(ciCrashInit.runPaths.journalPath, `${rawLines.slice(0, ciIdx + 1).join("\n")}\n`);
+        expect(replayJournal(ciCrashInit.runPaths.journalPath).state.pendingFix).toBeUndefined();
+        expect(crashPollsOnA).toBe(1);
+        const recovered = await runPipeline(ciCrashInit.runId, crashOpts);
+        expect(recovered.status).toBe("completed");
+        // Resuming from ci_check_recorded (with NO pending_fix_started) MUST NOT re-poll shaA or double-count!
+        expect(crashPollsOnA).toBe(1);
+      } finally {
+        crashFakeT3.stop();
+      }
+
+      // Step 4: Pre-push check refuses to push for unrelated PR, retargeted PR (with run marker!), and incomplete metadata!
+      const unrelatedStateDir = join(caseDir, "state-unrelated-pr");
+      const unrelatedInit = initializeRun({
+        requestBytes: Buffer.from("Unrelated PR guard.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/tstack",
+        baseSha,
+        baseBranch: "main",
+        proofCommands: ["true"],
+        projectId: "proj-unrelated",
+        stateDir: unrelatedStateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        mode: "full",
+      });
+      let unrelatedPushed = false;
+      const makeGuardedPrClient = (openPr: PullRequestInfo): PrClient => ({
+        listOpenPrsForBranch: async () => [openPr],
+        findExistingPr: async () => null,
+        createPr: prClient.createPr.bind(prClient),
+        updatePr: prClient.updatePr.bind(prClient),
+        getPr: prClient.getPr.bind(prClient),
+        getCheckRuns: prClient.getCheckRuns.bind(prClient),
+      });
+      // 4a. Unrelated open PR (missing marker)
+      await expect(
+        runPipeline(unrelatedInit.runId, {
+          stateDir: unrelatedStateDir,
+          mcpUrl: fakeT3.mcpUrl,
+          token: fakeT3.token,
+          issueFiler: new InMemoryIssueFiler(),
+          prClient: makeGuardedPrClient({
+            number: 999,
+            url: "https://github.com/BrettHamlin/tstack/pull/999",
+            state: "OPEN",
+            headSha: shaA,
+            headRefName: "feat/r2-reg",
+            baseRefName: "main",
+            headRepoOwner: "BrettHamlin",
+            headRepoName: "tstack",
+            body: "Unrelated manual PR with no run marker",
+          }),
+          pushBranch: () => {
+            unrelatedPushed = true;
+          },
+          buildRunner: () => ({ headSha: shaB, branch: "feat/r2-reg", baseBranch: "main" }),
+          integrityScanner: () => ({ flags: [] }),
+        }),
+      ).rejects.toThrow(/open PR #999.*does not match expected base/iu);
+      expect(unrelatedPushed).toBe(false);
+
+      // 4b. Retargeted PR (has run marker, wrong baseRefName) -> refused BEFORE push!
+      await expect(
+        runPipeline(unrelatedInit.runId, {
+          stateDir: unrelatedStateDir,
+          mcpUrl: fakeT3.mcpUrl,
+          token: fakeT3.token,
+          issueFiler: new InMemoryIssueFiler(),
+          prClient: makeGuardedPrClient({
+            number: 998,
+            url: "https://github.com/BrettHamlin/tstack/pull/998",
+            state: "OPEN",
+            headSha: shaA,
+            headRefName: "feat/r2-reg",
+            baseRefName: "release",
+            headRepoOwner: "BrettHamlin",
+            headRepoName: "tstack",
+            body: runIdPrMarker(unrelatedInit.runId),
+          }),
+          pushBranch: () => {
+            unrelatedPushed = true;
+          },
+          buildRunner: () => ({ headSha: shaB, branch: "feat/r2-reg", baseBranch: "main" }),
+          integrityScanner: () => ({ flags: [] }),
+        }),
+      ).rejects.toThrow(/open PR #998.*does not match expected base/iu);
+      expect(unrelatedPushed).toBe(false);
+
+      // 4c. Incomplete PR metadata -> refused BEFORE push!
+      await expect(
+        runPipeline(unrelatedInit.runId, {
+          stateDir: unrelatedStateDir,
+          mcpUrl: fakeT3.mcpUrl,
+          token: fakeT3.token,
+          issueFiler: new InMemoryIssueFiler(),
+          prClient: makeGuardedPrClient({
+            number: 997,
+            url: "https://github.com/BrettHamlin/tstack/pull/997",
+            state: "OPEN",
+            headSha: shaA,
+          }),
+          pushBranch: () => {
+            unrelatedPushed = true;
+          },
+          buildRunner: () => ({ headSha: shaB, branch: "feat/r2-reg", baseBranch: "main" }),
+          integrityScanner: () => ({ flags: [] }),
+        }),
+      ).rejects.toThrow(/open PR #997.*incomplete identity metadata/iu);
+      expect(unrelatedPushed).toBe(false);
+
+      // Step 5: Rename out of a covered sweep_paths directory STILL triggers required sweep!
+      const renameRepo = join(caseDir, "rename-sweep-repo");
+      initGitRepo(renameRepo);
+      mkdirSync(join(renameRepo, "covered"), { recursive: true });
+      writeFileSync(join(renameRepo, "checkpoints.json"), JSON.stringify({ sweep_paths: ["covered/"] }) + "\n");
+      writeFileSync(join(renameRepo, "covered", "mod.ts"), "export const x = 1;\nexport const y = 2;\nexport const z = 3;\n");
+      runGit(["add", "checkpoints.json", "covered/mod.ts"], renameRepo);
+      runGit(["commit", "-m", "add covered file"], renameRepo);
+      const renameBaseSha = runGit(["rev-parse", "HEAD"], renameRepo);
+      runGit(["checkout", "-b", "feat/rename-out"], renameRepo);
+      mkdirSync(join(renameRepo, "other"), { recursive: true });
+      runGit(["mv", "covered/mod.ts", "other/mod.ts"], renameRepo);
+      runGit(["commit", "-m", "move file out of covered dir"], renameRepo);
+      const renameHeadSha = runGit(["rev-parse", "HEAD"], renameRepo);
+      const renameStateDir = join(caseDir, "state-rename");
+      const renameInit = initializeRun({
+        requestBytes: Buffer.from("Move mod.ts out of covered/.\n", "utf8"),
+        repoRoot: renameRepo,
+        repoSlug: "BrettHamlin/tstack",
+        baseSha: renameBaseSha,
+        baseBranch: "main",
+        proofCommands: ["true"],
+        projectId: "proj-rename",
+        stateDir: renameStateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        mode: "full",
+      });
+      const renameRes = await runPipeline(renameInit.runId, {
+        stateDir: renameStateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        issueFiler: new InMemoryIssueFiler(),
+        buildRunner: () => ({ headSha: renameHeadSha, branch: "feat/rename-out", baseBranch: "main" }),
+      });
+      expect(renameRes.status).toBe("stopped");
+      expect(renameRes.runStopped?.stopReason).toBe("sweep_adapter_required");
+
+      // Step 6: External merge after approval_required refusal MUST record externalMerge=true (never gate merge)!
+      const extStateDir = join(caseDir, "state-ext-after-refusal");
+      const extInit = initializeRun({
+        requestBytes: Buffer.from("External merge after refusal.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/tstack",
+        baseSha,
+        baseBranch: "main",
+        proofCommands: ["true"],
+        projectId: "proj-ext-refusal",
+        stateDir: extStateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        mode: "full",
+      });
+      const extPrClient = new FakePrClient();
+      const extGateRunner = new GateMergeRunner({
+        prClient: extPrClient,
+        execCmd: () => ({
+          exitCode: 1,
+          stdout: "FAIL merge_state: mergeStateStatus BLOCKED: a required approval is missing (reviewDecision REVIEW_REQUIRED); ask the user\nGATE FAIL\n",
+          stderr: "gate: not merging\n",
+        }),
+      });
+      const extStopped = await runPipeline(extInit.runId, {
+        stateDir: extStateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        issueFiler: new InMemoryIssueFiler(),
+        prClient: extPrClient,
+        mergeRunner: extGateRunner,
+        pushBranch: () => undefined,
+        buildRunner: () => ({ headSha: shaB, branch: "feat/r2-reg", baseBranch: "main" }),
+        integrityScanner: () => ({ flags: [] }),
+        ciPollIntervalMs: 0,
+      });
+      expect(extStopped.status).toBe("stopped");
+      expect(extStopped.runStopped?.stopReason).toBe("approval_required");
+      // Owner manually merges on GitHub instead of approving & letting gate merge run!
+      extPrClient.pr = { ...extPrClient.pr!, state: "MERGED", mergeCommitSha: mergeSha };
+      const extResumed = await runPipeline(extInit.runId, {
+        stateDir: extStateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        issueFiler: new InMemoryIssueFiler(),
+        prClient: extPrClient,
+        mergeRunner: extGateRunner,
+        pushBranch: () => undefined,
+        buildRunner: () => ({ headSha: shaB, branch: "feat/r2-reg", baseBranch: "main" }),
+        integrityScanner: () => ({ flags: [] }),
+        ciPollIntervalMs: 0,
+      });
+      expect(extResumed.status).toBe("completed");
+      expect(extResumed.merge?.externalMerge).toBe(true);
+      expect(extResumed.merge?.method).toBe("external");
+    } finally {
+      fakeT3.stop();
+    }
+  });
+});

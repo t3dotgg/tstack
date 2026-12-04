@@ -4,8 +4,18 @@ import { closeSync, constants, existsSync, openSync, readFileSync } from "node:f
 import { fileURLToPath } from "node:url";
 import { parseArgs, type ParseArgsConfig } from "node:util";
 import { getRunStatus, initializeRun, runDriver } from "./driver.ts";
-import { resolveRunPaths, resolveStateDir, writeWorkerMeta } from "./journal.ts";
+import {
+  type GradeConfigRecord,
+  type PipelineMode,
+  replayJournal,
+  resolveRunPaths,
+  resolveStateDir,
+  type SweepConfigRecord,
+  writeWorkerMeta,
+} from "./journal.ts";
+import { runPipeline } from "./pipeline.ts";
 import { runPreflight } from "./preflight.ts";
+import { buildRunReport, formatRunReportMarkdown } from "./report.ts";
 import { resolveBun } from "./t3.ts";
 
 type OptionsConfig = NonNullable<ParseArgsConfig["options"]>;
@@ -27,6 +37,16 @@ const START_OPTIONS: OptionsConfig = {
   "request-file": { type: "string" },
   detach: { type: "boolean" },
   foreground: { type: "boolean" },
+  mode: { type: "string" },
+  "base-branch": { type: "string" },
+  "proof-cmd": { type: "string", multiple: true },
+  "grade-mode": { type: "string" },
+  "grade-runner": { type: "string" },
+  "grade-base-runner": { type: "string" },
+  "grade-inputs": { type: "string" },
+  "grade-input-gen": { type: "string" },
+  "sweep-dir": { type: "string" },
+  "sweep-new-cmd": { type: "string" },
   repo: { type: "string" },
   "repo-root": { type: "string" },
   "base-sha": { type: "string" },
@@ -37,6 +57,10 @@ const START_OPTIONS: OptionsConfig = {
 };
 
 const STATUS_OPTIONS: OptionsConfig = {
+  ...COMMON_OPTIONS,
+};
+
+const REPORT_OPTIONS: OptionsConfig = {
   ...COMMON_OPTIONS,
 };
 
@@ -64,7 +88,7 @@ function parseSubcommandArgs(
   options: OptionsConfig,
   allowPositionals: boolean,
 ): {
-  readonly values: Record<string, string | boolean | undefined>;
+  readonly values: Record<string, string | boolean | ReadonlyArray<string> | undefined>;
   readonly positionals: string[];
 } {
   const parsed = parseArgs({
@@ -75,46 +99,104 @@ function parseSubcommandArgs(
     allowNegative: true,
     tokens: true,
   });
-  const values = parsed.values as Record<string, string | boolean | undefined>;
+  const values = parsed.values as Record<string, string | boolean | ReadonlyArray<string> | undefined>;
   if (values.help !== true) {
     const tokens = parsed.tokens ?? [];
+    const seenSingleOptions = new Set<string>();
     for (let i = 0; i < tokens.length; i += 1) {
       const tok = tokens[i]!;
       if (tok.kind === "option-terminator") break;
-      if (tok.kind === "option" && options[tok.name]?.type === "boolean") {
-        const next = tokens[i + 1];
-        if (next?.kind === "positional") {
-          const lowered = next.value.toLowerCase();
-          if (lowered === "true" || lowered === "false") {
-            throw new Error(
-              `Boolean option '${tok.rawName}' does not take a value ('${next.value}'); omit the value or use '--no-${tok.name}'.`,
-            );
+      if (tok.kind === "option") {
+        if (tok.name === "mode") {
+          if (seenSingleOptions.has("mode")) {
+            throw new Error("Option '--mode' may only be specified once.");
+          }
+          seenSingleOptions.add("mode");
+        }
+        if (options[tok.name]?.type === "boolean") {
+          const next = tokens[i + 1];
+          if (next?.kind === "positional") {
+            const lowered = next.value.toLowerCase();
+            if (lowered === "true" || lowered === "false") {
+              throw new Error(
+                `Boolean option '${tok.rawName}' does not take a value ('${next.value}'); omit the value or use '--no-${tok.name}'.`,
+              );
+            }
           }
         }
       }
     }
     for (const [name, spec] of Object.entries(options)) {
-      if (spec.type === "string" && typeof values[name] === "string" && values[name].trim() === "") {
-        throw new Error(`Option '--${name}' requires a non-empty value.`);
+      const val = values[name];
+      if (spec.type === "string") {
+        if (typeof val === "string" && val.trim() === "") {
+          throw new Error(`Option '--${name}' requires a non-empty value.`);
+        }
+        if (Array.isArray(val) && val.some((v) => typeof v === "string" && v.trim() === "")) {
+          throw new Error(`Option '--${name}' requires a non-empty value.`);
+        }
       }
     }
   }
   return { values, positionals: parsed.positionals };
 }
 
-function strOpt(values: Record<string, string | boolean | undefined>, name: string): string | undefined {
+function strOpt(
+  values: Record<string, string | boolean | ReadonlyArray<string> | undefined>,
+  name: string,
+): string | undefined {
   const val = values[name];
   return typeof val === "string" ? val : undefined;
+}
+
+function strArrayOpt(
+  values: Record<string, string | boolean | ReadonlyArray<string> | undefined>,
+  name: string,
+): ReadonlyArray<string> | undefined {
+  const val = values[name];
+  if (Array.isArray(val)) return val.filter((v): v is string => typeof v === "string");
+  if (typeof val === "string") return [val];
+  return undefined;
 }
 
 function usage(): string {
   return [
     "Usage:",
-    "  fullsend start [\"<request>\" | --request-file <path>] [--detach | --foreground] [--state-dir <dir>] [--repo <owner/repo>] [--repo-root <dir>] [--lock <path>] [--mcp-url <url>] [--project-id <id>] [--json]",
+    "  fullsend start [\"<request>\" | --request-file <path>] [--mode full|skeleton] [--base-branch <branch>] [--base-sha <sha>] [--proof-cmd <cmd>...] [--grade-mode oracle-grade|old-code-grade] [--grade-runner <cmd>] [--grade-base-runner <cmd>] [--grade-inputs <path> | --grade-input-gen <cmd>] [--sweep-dir <dir> --sweep-new-cmd <cmd>] [--detach | --foreground] [--state-dir <dir>] [--repo <owner/repo>] [--repo-root <dir>] [--lock <path>] [--mcp-url <url>] [--project-id <id>] [--json]",
     "  fullsend status <run-id> [--state-dir <dir>] [--json]",
     "  fullsend resume <run-id> [--detach | --foreground] [--allow-issue-retry] [--state-dir <dir>] [--lock <path>] [--mcp-url <url>] [--project-id <id>] [--json]",
+    "  fullsend report <run-id> [--state-dir <dir>] [--json]",
     "  fullsend preflight [--lock <path>] [--state-dir <dir>] [--mcp-url <url>] [--json]",
+    "",
+    "Notes:",
+    "  - --base-sha defaults to local git HEAD; when starting from a feature checkout away from the PR merge base, pass --base-sha <merge-base-sha>.",
+    "  - --grade-mode old-code-grade requires --grade-base-runner, --grade-runner, and either --grade-inputs or --grade-input-gen (mutually exclusive).",
+    "  - Resumable stops (stalled_on_approval, wait_timeout in --mode full, approval_required, token_expired) exit 2; resolve the prompt/approval/token and run `fullsend resume <run-id>`.",
   ].join("\n");
+}
+
+function parsePipelineMode(raw: string | undefined): PipelineMode {
+  if (raw === undefined) return "skeleton";
+  if (raw === "full" || raw === "skeleton") return raw;
+  throw new Error(`Invalid --mode '${raw}'; expected 'full' or 'skeleton'.`);
+}
+
+function executeRunForMode(
+  runId: string,
+  stateDir: string,
+  opts: {
+    readonly lockPath?: string;
+    readonly mcpUrl?: string;
+    readonly projectId?: string;
+    readonly allowIssueRetry?: boolean;
+  },
+) {
+  const runPaths = resolveRunPaths(stateDir, runId);
+  const mode = replayJournal(runPaths.journalPath).state.pipelineMode;
+  if (mode === "full") {
+    return runPipeline(runId, { stateDir, ...opts });
+  }
+  return runDriver(runId, { stateDir, ...opts });
 }
 
 function spawnDetachedWorker(
@@ -239,16 +321,51 @@ export async function runCli(argv: ReadonlyArray<string>): Promise<number> {
     }
     const detach = values.foreground === true ? false : values.detach === false ? false : true;
 
+    const mode = parsePipelineMode(strOpt(values, "mode"));
+    const rawGradeMode = strOpt(values, "grade-mode");
+    if (rawGradeMode !== undefined && rawGradeMode !== "oracle-grade" && rawGradeMode !== "old-code-grade") {
+      throw new Error(`Invalid --grade-mode '${rawGradeMode}'; expected 'oracle-grade' or 'old-code-grade'.`);
+    }
+    const gradeRunner = strOpt(values, "grade-runner");
+    const gradeBaseRunner = strOpt(values, "grade-base-runner");
+    const gradeInputs = strOpt(values, "grade-inputs");
+    const gradeInputGen = strOpt(values, "grade-input-gen");
+    if (gradeInputs && gradeInputGen) {
+      throw new Error("Pass either --grade-inputs or --grade-input-gen, not both.");
+    }
+    const gradeConfig: GradeConfigRecord | undefined =
+      rawGradeMode || gradeRunner || gradeBaseRunner || gradeInputs || gradeInputGen
+        ? {
+            ...(rawGradeMode ? { mode: rawGradeMode } : {}),
+            ...(gradeRunner ? { runnerCommand: gradeRunner } : {}),
+            ...(gradeBaseRunner ? { baseRunnerCommand: gradeBaseRunner } : {}),
+            ...(gradeInputs ? { inputsPath: gradeInputs } : {}),
+            ...(gradeInputGen ? { inputGen: gradeInputGen } : {}),
+          }
+        : undefined;
+    const sweepDir = strOpt(values, "sweep-dir");
+    const sweepNewCmd = strOpt(values, "sweep-new-cmd");
+    if (Boolean(sweepDir) !== Boolean(sweepNewCmd)) {
+      throw new Error("Options --sweep-dir and --sweep-new-cmd must be provided together.");
+    }
+    const sweepConfig: SweepConfigRecord | undefined =
+      sweepDir && sweepNewCmd ? { dir: sweepDir, newCmd: sweepNewCmd } : undefined;
+    const proofCommands = strArrayOpt(values, "proof-cmd");
     const init = initializeRun({
       requestBytes,
       repoRoot: strOpt(values, "repo-root"),
       repoSlug: strOpt(values, "repo"),
       baseSha: strOpt(values, "base-sha"),
+      baseBranch: strOpt(values, "base-branch"),
+      ...(proofCommands && proofCommands.length > 0 ? { proofCommands } : {}),
+      ...(gradeConfig ? { gradeConfig } : {}),
+      ...(sweepConfig ? { sweepConfig } : {}),
       projectId,
       lockPath,
       mcpUrl,
       stateDir,
       runId: strOpt(values, "run-id"),
+      mode,
     });
 
     if (detach) {
@@ -260,6 +377,7 @@ export async function runCli(argv: ReadonlyArray<string>): Promise<number> {
               runId: init.runId,
               pid,
               detached: true,
+              mode,
               requestSha256: init.requestSha256,
               runDir: init.runPaths.runDir,
             },
@@ -273,13 +391,13 @@ export async function runCli(argv: ReadonlyArray<string>): Promise<number> {
       return 0;
     }
 
-    const finalState = await runDriver(init.runId, { stateDir, lockPath, mcpUrl, projectId });
+    const finalState = await executeRunForMode(init.runId, stateDir, { lockPath, mcpUrl, projectId });
     if (asJson) {
       console.log(JSON.stringify(getRunStatus(init.runId, stateDir), null, 2));
     } else {
       console.log(`${finalState.runId}: ${finalState.status} (stage=${finalState.currentStage})`);
     }
-    return finalState.status === "completed" ? 0 : 1;
+    return finalState.status === "completed" ? 0 : finalState.status === "stopped" ? 2 : 1;
   }
 
   if (sub === "status") {
@@ -303,11 +421,18 @@ export async function runCli(argv: ReadonlyArray<string>): Promise<number> {
       console.log(JSON.stringify(status, null, 2));
     } else {
       console.log(`run: ${status.runId}`);
-      console.log(`  status: ${status.status}`);
+      console.log(`  status: ${status.status} (mode: ${status.pipelineMode})`);
       console.log(`  stage: ${status.stage} (completed: ${status.completedStages.join(", ") || "none"})`);
       if (status.requestSha256) console.log(`  request_sha256: ${status.requestSha256}`);
       if (status.baseSha) console.log(`  base_sha: ${status.baseSha}`);
+      if (status.headSha) console.log(`  head_sha: ${status.headSha}`);
       if (status.issueUrl) console.log(`  issue_url: ${status.issueUrl}`);
+      if (status.prUrl) console.log(`  pr_url: ${status.prUrl}`);
+      if (status.mergeSha) console.log(`  merge_sha: ${status.mergeSha}`);
+      if (status.tokenExpiresAt) console.log(`  token_expires_at: ${status.tokenExpiresAt}`);
+      for (const w of status.warnings) console.log(`  warning: ${w}`);
+      if (status.stopReason) console.log(`  stop_reason: ${status.stopReason}`);
+      if (status.stopQuestion) console.log(`  stop_question: ${status.stopQuestion}`);
       if (status.bunPath) console.log(`  bun_path: ${status.bunPath}`);
       if (status.activeTransition) console.log(`  active_transition: ${status.activeTransition}`);
       if (status.activeThreadId) console.log(`  active_thread: ${status.activeThreadId}`);
@@ -316,6 +441,35 @@ export async function runCli(argv: ReadonlyArray<string>): Promise<number> {
       }
       if (status.truncatedTail) console.log("  journal_note: truncated trailing line detected (recoverable)");
       if (status.lastError) console.log(`  last_error: ${status.lastError}`);
+    }
+    return 0;
+  }
+
+  if (sub === "report") {
+    const { values, positionals } = parseSubcommandArgs(rest, REPORT_OPTIONS, true);
+    if (values.help === true) {
+      console.log(usage());
+      return 0;
+    }
+    if (positionals.length !== 1) {
+      throw new Error(
+        positionals.length === 0
+          ? "report requires <run-id>."
+          : `report takes exactly one <run-id> argument; unexpected: ${positionals.slice(1).join(" ")}`,
+      );
+    }
+    const asJson = values.json === true;
+    const stateDir = resolveStateDir(strOpt(values, "state-dir"), process.env);
+    const runId = positionals[0]!;
+    const runPaths = resolveRunPaths(stateDir, runId);
+    if (!existsSync(runPaths.runDir)) {
+      throw new Error(`Run '${runId}' does not exist at '${runPaths.runDir}'.`);
+    }
+    const report = buildRunReport(runId, stateDir);
+    if (asJson) {
+      console.log(JSON.stringify(report, null, 2));
+    } else {
+      process.stdout.write(formatRunReportMarkdown(report));
     }
     return 0;
   }
@@ -356,13 +510,13 @@ export async function runCli(argv: ReadonlyArray<string>): Promise<number> {
       }
       return 0;
     }
-    const finalState = await runDriver(runId, { stateDir, lockPath, mcpUrl, projectId, allowIssueRetry });
+    const finalState = await executeRunForMode(runId, stateDir, { lockPath, mcpUrl, projectId, allowIssueRetry });
     if (asJson) {
       console.log(JSON.stringify(getRunStatus(runId, stateDir), null, 2));
     } else {
       console.log(`${finalState.runId}: ${finalState.status} (stage=${finalState.currentStage})`);
     }
-    return finalState.status === "completed" ? 0 : 1;
+    return finalState.status === "completed" ? 0 : finalState.status === "stopped" ? 2 : 1;
   }
 
   if (sub === "_run") {
@@ -384,8 +538,8 @@ export async function runCli(argv: ReadonlyArray<string>): Promise<number> {
     const projectId = strOpt(values, "project-id");
     const runId = positionals[0]!;
     const allowIssueRetry = values["allow-issue-retry"] === true;
-    const finalState = await runDriver(runId, { stateDir, lockPath, mcpUrl, projectId, allowIssueRetry });
-    return finalState.status === "completed" ? 0 : 1;
+    const finalState = await executeRunForMode(runId, stateDir, { lockPath, mcpUrl, projectId, allowIssueRetry });
+    return finalState.status === "completed" ? 0 : finalState.status === "stopped" ? 2 : 1;
   }
 
   throw new Error(`Unknown subcommand '${sub}'.\n${usage()}`);

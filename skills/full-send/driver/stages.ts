@@ -39,7 +39,7 @@ import {
   validateBuilderReply,
   validateCheckerOutput,
 } from "./schemas.ts";
-import type { McpToolCaller, OrchestratorCapabilities } from "./t3.ts";
+import { type McpToolCaller, type OrchestratorCapabilities, waitWithStallDetection } from "./t3.ts";
 
 export const DEFAULT_REVIEW_MAX_ROUNDS = DEFAULT_REVIEWER_MAX_ROUNDS;
 
@@ -521,27 +521,15 @@ export async function requestBuilderReplyViaT3(params: RequestBuilderReplyViaT3P
 
   const totalTimeoutMs = params.timeoutMs ?? 600_000;
   const pollCapMs = params.waitPollTimeoutMs ?? Math.min(30_000, totalTimeoutMs);
-  const deadline = Date.now() + totalTimeoutMs;
-  let waited: Record<string, unknown>;
-
-  while (true) {
-    const remainingMs = Math.max(1, deadline - Date.now());
-    const sliceMs = Math.min(pollCapMs, remainingMs);
-    const waitStarted = Date.now();
-    waited = await params.client.callTool("t3_thread_wait", {
-      threadId: params.threadId,
-      ...(sentRunId ? { runId: sentRunId } : {}),
-      untilOutput: true,
-      timeoutMs: sliceMs,
-    });
-    if (waited.timedOut !== true) break;
-    const elapsedMs = Date.now() - waitStarted;
-    if (Date.now() >= deadline || elapsedMs < sliceMs * 0.5) {
-      throw new Error(
-        `Builder reply timed out on round ${params.round} (threadId=${params.threadId}, runId=${sentRunId ?? "latest"}).`,
-      );
-    }
-  }
+  const waited = await waitWithStallDetection(params.client, {
+    threadId: params.threadId,
+    runId: sentRunId,
+    untilOutput: true,
+    timeoutMs: totalTimeoutMs,
+    pollCapMs,
+    stage: `review:round-${params.round}:builder-reply`,
+    timeoutMessage: `Builder reply timed out on round ${params.round} (threadId=${params.threadId}, runId=${sentRunId ?? "latest"}).`,
+  });
 
   if (typeof waited.status === "string" && waited.status !== "completed") {
     if (TERMINAL_FAILED_RUN_STATUSES.has(waited.status)) {
@@ -692,7 +680,17 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
         replayed: true,
       };
     }
-    if (existingLoop.approved) {
+    const isApprovedForRequestedHead =
+      Boolean(existingLoop.approved) &&
+      (existingLoop.approved!.headSha === params.headSha ||
+        existingLoop.rounds.some(
+          (r) =>
+            r.headSha === params.headSha &&
+            r.status === "completed" &&
+            r.round < existingLoop.approved!.round,
+        ));
+
+    if (existingLoop.approved && isApprovedForRequestedHead) {
       const approvedRound = existingLoop.rounds.find((r) => r.round === existingLoop.approved!.round);
       if (!approvedRound || approvedRound.status !== "completed" || !approvedRound.briefSha256) {
         throw new Error("Journaled approved review state is missing its completed round record.");
@@ -748,6 +746,26 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
         replayed: true,
       };
     }
+
+    if (!isApprovedForRequestedHead && existingLoop.approved) {
+      // A newer commit (e.g., a post-CI fix) supersedes an earlier head's approval:
+      // start a fresh review round on params.headSha within the cumulative maxRounds budget.
+      const lastRoundNum = existingLoop.rounds.at(-1)?.round ?? existingLoop.approved.round;
+      if (lastRoundNum >= maxRounds) {
+        return recordStageStop(
+          journalPath,
+          params.runId,
+          "review_round_limit_reached",
+          lastRoundNum,
+          params.headSha,
+          [],
+          { reason: "New commit requires review after reaching maxRounds." },
+          replayed?.decisionsMade,
+        );
+      }
+      startRound = lastRoundNum + 1;
+      currentHeadSha = params.headSha;
+    } else {
 
     const maxedOutRound = existingLoop.rounds.find((r) => {
       if (r.round < maxRounds || r.status !== "completed" || r.verdict !== "CHANGES") return false;
@@ -820,6 +838,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
         const prevRound = existingLoop.rounds.find((r) => r.round === lastRound.round - 1);
         latestFixContext = prevRound?.fix?.reviewContext;
       }
+    }
     }
   }
 
