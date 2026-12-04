@@ -4321,7 +4321,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         expect(stopped.runStopped?.stopReason).toBe("key_spec_ambiguous");
         expect(stopped.runStopped?.question).toContain(`fullsend resume ${init.runId} --answer`);
 
-        // Bare CLI resume without --answer stays stopped (exit 2) with zero extra checker launches.
+        // Bare CLI resume without --answer stays stopped (exit 2) with zero extra checker launches and identical stop record.
         const launchesAtStop = fake.launchedThreads.length;
         const bareCode = await runCli(
           ["resume", init.runId, "--state-dir", stateDir, "--mcp-url", fake.mcpUrl],
@@ -4329,6 +4329,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         );
         expect(bareCode).toBe(2);
         expect(fake.launchedThreads).toHaveLength(launchesAtStop);
+        expect(replayJournal(init.runPaths.journalPath).state.runStopped).toEqual(stopped.runStopped);
 
         // CLI --detach without required --answer exits 2 without spawning a worker!
         const detachBlockedCode = await runCli(["resume", init.runId, "--detach", "--state-dir", stateDir]);
@@ -4376,7 +4377,17 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
           expect(typeof text).toBe("string");
           const sepIdx = text!.indexOf("\n---\n");
           expect(sepIdx).toBeGreaterThan(-1);
-          expect(text!.slice(sepIdx + 5)).toContain(expectedAnswerSection);
+          const afterSep = text!.slice(sepIdx + 5);
+          const headingIdx = afterSep.indexOf("### Owner Clarification (Authoritative)");
+          expect(headingIdx).toBeGreaterThan(-1);
+          const restFromHeading = afterSep.slice(headingIdx);
+          const nextSectionMatch = restFromHeading.slice(1).match(/\n##+ /u);
+          const actualSection = (
+            nextSectionMatch?.index !== undefined
+              ? restFromHeading.slice(0, nextSectionMatch.index + 1)
+              : restFromHeading
+          ).trim();
+          expect(actualSection).toBe(expectedAnswerSection);
         }
         expect(readFileSync(init.runPaths.requestPath, "utf8")).toBe("Update CLI help text.\n");
 

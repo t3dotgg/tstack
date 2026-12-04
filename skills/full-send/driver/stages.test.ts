@@ -2335,8 +2335,16 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
         }
         expect(seenMessages.arbiter).toContain("Key Contract vs. No-Contract Split Arbitration");
         expect(seenMessages.arbiter).not.toContain("Unverified Builder Claims");
-        expect(seenMessages.arbiter).toContain('"status": "no_contract"');
-        expect(seenMessages.arbiter).toContain('"status": "contract"');
+        const splitPropAMatch = seenMessages.arbiter!.match(/#### Proposal A\n```json\n([\s\S]*?)\n```/u);
+        const splitPropBMatch = seenMessages.arbiter!.match(/#### Proposal B\n```json\n([\s\S]*?)\n```/u);
+        expect(splitPropAMatch).not.toBeNull();
+        expect(splitPropBMatch).not.toBeNull();
+        const splitParsedA = JSON.parse(splitPropAMatch![1]!) as { role: string; status: string };
+        const splitParsedB = JSON.parse(splitPropBMatch![1]!) as { role: string; status: string };
+        expect(splitParsedA.role).toBe("key_writer_a");
+        expect(splitParsedA.status).toBe("no_contract");
+        expect(splitParsedB.role).toBe("key_writer_b");
+        expect(splitParsedB.status).toBe("contract");
 
         // Replay preserves arbitrated skipped_no_contract and skipReason with zero new launches.
         const launchesBeforeReplay = fake.launchedThreads.length;

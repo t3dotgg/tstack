@@ -1705,10 +1705,10 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
     ): Promise<
       | { readonly ok: true; readonly headSha: string; readonly claims?: ReadonlyArray<string> }
       | { readonly ok: false; readonly stoppedState: ReplayedRunState }
-    > => {
-      const callerStage = currentStage;
-      let headSha = initialHeadSha;
-      let claims = initialClaims;
+    > =>
+      runInStage(currentStage, async () => {
+        let headSha = initialHeadSha;
+        let claims = initialClaims;
 
       while (true) {
         const state = replayJournal(runPaths.journalPath).state;
@@ -2344,10 +2344,9 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           await opts.onCheckpoint?.("after_stage:integrity");
         }
 
-        currentStage = callerStage;
         return { ok: true, headSha, claims };
       }
-    };
+    });
 
     const runReviewForHead = async (
       targetHeadSha: string,
