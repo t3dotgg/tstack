@@ -1,0 +1,244 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:patstack:schema:decision-record:0.1",
+  "title": "Pat Stack decision record",
+  "description": "A structured, attributable record of one choice, command or exception, keyed by topic, with status and provenance. The root validates one record. Records embedded in patstack-decision blocks omit the schema tag; standalone records (ADR front matter, fixtures) carry it.",
+  "$comment": "Owner: core/DECISION-RECORDS.md (PS-DEC-001). Proposed: ADR-0007 (placement in documents), ADR-0012 (exceptions), ADR-0015 (schema tag). The object is closed: records carry no authority, scope or trust field (PS-DEC-008). Conditionals are an allOf of if/then blocks keyed on kind, status, options and selected (PS-DEC-002, PS-DEC-010). Rules outside JSON Schema are static checks: membership of recommended and selected in options[].id and agreement of value with selected (CHK-027), reciprocal supersession (CHK-028), status transitions across revisions (CHK-029), resolution of derived_from (CHK-030), validity of waives and of the exception as a whole (CHK-031), explicit force in baselines (CHK-034), ADR title and field rules (CHK-064).",
+  "type": "object",
+  "required": ["id", "kind", "status", "origin", "statement"],
+  "additionalProperties": false,
+  "patternProperties": {
+    "^x-": {
+      "$comment": "Extension keys without governance effect. PS-GEN-009, PS-GEN-013."
+    }
+  },
+  "properties": {
+    "patstack": {
+      "$comment": "Present on standalone records; enforced for ADRs by CHK-064. PS-GEN-007, PS-GEN-012.",
+      "$ref": "urn:patstack:schema:common:0.1#/$defs/schema-tag-decision-record"
+    },
+    "id": {
+      "$comment": "Unique within its document (CHK-024); never reused. PS-CNT-005.",
+      "$ref": "urn:patstack:schema:common:0.1#/$defs/item-id"
+    },
+    "kind": {
+      "$comment": "choice, command or exception. PS-DEC-002.",
+      "$ref": "urn:patstack:schema:common:0.1#/$defs/record-kind"
+    },
+    "status": {
+      "$comment": "Lifecycle state; transitions follow the status graph (CHK-029). PS-DEC-003, PS-DEC-009.",
+      "$ref": "urn:patstack:schema:common:0.1#/$defs/record-status"
+    },
+    "origin": {
+      "$comment": "Provenance. PS-BST-004, PS-BST-005, PS-GEN-012.",
+      "$ref": "urn:patstack:schema:common:0.1#/$defs/origin"
+    },
+    "statement": {
+      "$comment": "The decision as one normative human-readable sentence. PS-DEC-001.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2000
+    },
+    "title": {
+      "$comment": "Required for ADRs (CHK-064). PS-GEN-012.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 120
+    },
+    "topic": {
+      "$comment": "Reuse and conflict key; required for choice and command records; its prefix equals the document's contract type (CHK-026). PS-DEC-002, PS-DEC-005.",
+      "$ref": "urn:patstack:schema:common:0.1#/$defs/topic"
+    },
+    "force": {
+      "$comment": "Absent in a contract means must; required in baselines (CHK-034). PS-DEC-008, PS-CNT-014, PS-AUT-002.",
+      "$ref": "urn:patstack:schema:common:0.1#/$defs/force"
+    },
+    "value": {
+      "$comment": "Machine-comparable value: an argv for command records; for an option-selected choice, the option's value or, when it has none, its id. Conflict detection uses JSON deep equality. PS-DEC-002, PS-DEC-011, PS-AUT-004."
+    },
+    "question": {
+      "$comment": "The question as asked. PS-INT-003.",
+      "type": "string",
+      "minLength": 1
+    },
+    "options": {
+      "$comment": "Alternatives presented; 2 to 5. Unique ids are CHK-027. PS-INT-003, PS-DEC-010.",
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 5,
+      "uniqueItems": true,
+      "items": { "$ref": "urn:patstack:schema:common:0.1#/$defs/option" }
+    },
+    "recommended": {
+      "$comment": "The agent's recommendation; an option id (CHK-027); required when options are present. PS-DEC-010, PS-INT-003.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]*$",
+      "not": { "const": "other" }
+    },
+    "rationale": {
+      "$comment": "Why; required when options are present and for exceptions. PS-INT-003, PS-INT-005, PS-DEC-002.",
+      "type": "string",
+      "minLength": 1
+    },
+    "selected": {
+      "$comment": "The operator's choice: an option id (CHK-027) or other; required when options are present and the record is approved, superseded or revoked. PS-DEC-010, PS-DEC-011.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]*$"
+    },
+    "other": {
+      "$comment": "The operator's own option; present if and only if selected is other. PS-DEC-010.",
+      "type": "string",
+      "minLength": 1
+    },
+    "assumptions": {
+      "$comment": "Conditions whose change reopens the decision. PS-KNR-009.",
+      "type": "array",
+      "minItems": 1,
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "applies_to": {
+      "$comment": "Repository-relative path globs matched against the subject of an action; required for exceptions; absent means the whole repository. PS-KNR-005, PS-KNR-018, PS-DEC-002.",
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/glob" }
+    },
+    "derived_from": {
+      "$comment": "The baseline record this record adopted and that baseline's version; input of derived-item-changed drift; resolution is CHK-030. PS-BST-004, PS-DRF-002.",
+      "type": "object",
+      "required": ["ref", "version"],
+      "additionalProperties": false,
+      "properties": {
+        "ref": {
+          "$comment": "PS-BST-004.",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/item-ref"
+        },
+        "version": {
+          "$comment": "PS-DRF-002.",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/semver"
+        }
+      }
+    },
+    "waives": {
+      "$comment": "The one mandatory item an exception waives: an item reference whose root is org/<profile-id>; validity is CHK-031. PS-AUT-008, PS-DEC-002.",
+      "allOf": [
+        { "$ref": "urn:patstack:schema:common:0.1#/$defs/item-ref" },
+        { "type": "string", "pattern": "^org/" }
+      ]
+    },
+    "expires": {
+      "$comment": "After this date the record is not effective; required for exceptions. PS-KNR-005, PS-AUT-008, PS-DRF-006.",
+      "$ref": "urn:patstack:schema:common:0.1#/$defs/date"
+    },
+    "approved_by": {
+      "$comment": "The human approver, as named by the run report operator; for exceptions, set only by a human edit; required when approved, superseded or revoked. PS-SKL-011, PS-RPT-008, PS-AUT-010.",
+      "type": "string",
+      "minLength": 1
+    },
+    "approved_on": {
+      "$comment": "Approval date; required when approved, superseded or revoked. PS-GEN-010.",
+      "$ref": "urn:patstack:schema:common:0.1#/$defs/date"
+    },
+    "supersedes": {
+      "$comment": "Records this one replaces, in the same document; reciprocity is CHK-028. PS-DEC-004.",
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "$ref": "urn:patstack:schema:common:0.1#/$defs/item-id" }
+    },
+    "superseded_by": {
+      "$comment": "The replacement; present if and only if status is superseded. PS-DEC-004.",
+      "$ref": "urn:patstack:schema:common:0.1#/$defs/item-id"
+    }
+  },
+  "allOf": [
+    {
+      "$comment": "choice and command records carry a topic. PS-DEC-002.",
+      "if": {
+        "required": ["kind"],
+        "properties": { "kind": { "enum": ["choice", "command"] } }
+      },
+      "then": { "required": ["topic"] }
+    },
+    {
+      "$comment": "A command record's value is an argv, never a shell string. PS-DEC-002, PS-EXE-005.",
+      "if": {
+        "required": ["kind"],
+        "properties": { "kind": { "const": "command" } }
+      },
+      "then": {
+        "required": ["value"],
+        "properties": {
+          "value": { "$ref": "urn:patstack:schema:common:0.1#/$defs/argv" }
+        }
+      }
+    },
+    {
+      "$comment": "A choice record that is or was approved carries its value. PS-DEC-002, PS-DEC-011.",
+      "if": {
+        "required": ["kind", "status"],
+        "properties": {
+          "kind": { "const": "choice" },
+          "status": { "enum": ["approved", "superseded", "revoked"] }
+        }
+      },
+      "then": { "required": ["value"] }
+    },
+    {
+      "$comment": "An exception names what it waives, where, until when and why. PS-DEC-002, PS-AUT-008.",
+      "if": {
+        "required": ["kind"],
+        "properties": { "kind": { "const": "exception" } }
+      },
+      "then": { "required": ["waives", "applies_to", "expires", "rationale"] }
+    },
+    {
+      "$comment": "Options come with a recommendation and a rationale. PS-INT-003, PS-DEC-010.",
+      "if": { "required": ["options"] },
+      "then": { "required": ["recommended", "rationale"] }
+    },
+    {
+      "$comment": "An answered record with options states the operator's selection. PS-DEC-010.",
+      "if": {
+        "required": ["options", "status"],
+        "properties": { "status": { "enum": ["approved", "superseded", "revoked"] } }
+      },
+      "then": { "required": ["selected"] }
+    },
+    {
+      "$comment": "other is present if and only if selected is other. PS-DEC-010.",
+      "if": {
+        "required": ["selected"],
+        "properties": { "selected": { "const": "other" } }
+      },
+      "then": { "required": ["other"] },
+      "else": { "not": { "required": ["other"] } }
+    },
+    {
+      "$comment": "Approved, superseded and revoked records name their approver and date. PS-SKL-011, PS-GEN-012.",
+      "if": {
+        "required": ["status"],
+        "properties": { "status": { "enum": ["approved", "superseded", "revoked"] } }
+      },
+      "then": { "required": ["approved_by", "approved_on"] }
+    },
+    {
+      "$comment": "superseded_by is present if and only if status is superseded. PS-DEC-004.",
+      "if": {
+        "required": ["status"],
+        "properties": { "status": { "const": "superseded" } }
+      },
+      "then": { "required": ["superseded_by"] },
+      "else": { "not": { "required": ["superseded_by"] } }
+    }
+  ],
+  "$defs": {
+    "glob": {
+      "$comment": "A repository-relative POSIX path glob: never absolute and free of .. segments (PS-GEN-011). Matching against the subject of an action is a judgment (PS-KNR-018).",
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[^/]",
+      "not": { "pattern": "(^|/)\\.\\.(/|$)" }
+    }
+  }
+}

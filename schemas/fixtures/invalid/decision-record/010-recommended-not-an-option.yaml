@@ -1,0 +1,19 @@
+patstack: decision-record/0.1
+id: REV-007
+kind: choice
+topic: review.max-nits
+status: proposed
+origin: drafted
+statement: A review reports at most a fixed number of nits.
+question: How many nits may a review report?
+options:
+  - id: three
+    label: At most three nits
+    summary: Keeps reviews focused on consequential findings.
+    value: 3
+  - id: unlimited
+    label: No cap
+    summary: Reports every nit found.
+    value: null
+recommended: five
+rationale: A cap keeps reviewer attention on findings that change the merge decision.

@@ -1,0 +1,1528 @@
+[
+  {
+    "path": "valid/skill-manifest/001-minimal-no-contracts.yaml",
+    "schema": "skill-manifest",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [],
+    "requirements": [
+      "PS-PKG-002",
+      "PS-PKG-014"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "A skill with no contracts, topics or verification checks; every stage core except execute."
+  },
+  {
+    "path": "valid/skill-manifest/002-code-review.yaml",
+    "schema": "skill-manifest",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [],
+    "requirements": [
+      "PS-PKG-002",
+      "PS-PKG-005",
+      "PS-PKG-011",
+      "PS-PKG-013"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "The code-review manifest: one primary and one consumed contract, declared topics with option values, a tool and a command-backed check."
+  },
+  {
+    "path": "valid/skill-manifest/003-vendor-extension.yaml",
+    "schema": "skill-manifest",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [],
+    "requirements": [
+      "PS-GEN-009",
+      "PS-PKG-009"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "Vendor data carried in an x- extension key."
+  },
+  {
+    "path": "valid/skill-manifest/004-json-form.json",
+    "schema": "skill-manifest",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [],
+    "requirements": [
+      "PS-PKG-002"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "The code-review manifest serialized as JSON validates exactly as its YAML form."
+  },
+  {
+    "path": "invalid/skill-manifest/001-missing-validate-stage.yaml",
+    "schema": "skill-manifest",
+    "context": null,
+    "schema_valid": false,
+    "failed_checks": [],
+    "requirements": [
+      "PS-PKG-002",
+      "PS-SKL-001"
+    ],
+    "evaluation_date": "2026-12-03",
+    "expected_error": {
+      "pointer": "/lifecycle",
+      "keyword": "required",
+      "informative": true
+    },
+    "description": "The lifecycle omits the validate stage."
+  },
+  {
+    "path": "invalid/skill-manifest/002-execute-core-only.yaml",
+    "schema": "skill-manifest",
+    "context": null,
+    "schema_valid": false,
+    "failed_checks": [],
+    "requirements": [
+      "PS-PKG-014"
+    ],
+    "evaluation_date": "2026-12-03",
+    "expected_error": {
+      "pointer": "/lifecycle/execute",
+      "keyword": "type",
+      "informative": true
+    },
+    "description": "execute is the string core; it accepts only the steps object form."
+  },
+  {
+    "path": "invalid/skill-manifest/003-patstack-tag-number.yaml",
+    "schema": "skill-manifest",
+    "context": null,
+    "schema_valid": false,
+    "failed_checks": [],
+    "requirements": [
+      "PS-GEN-007",
+      "PS-GEN-010"
+    ],
+    "evaluation_date": "2026-12-03",
+    "expected_error": {
+      "pointer": "/patstack",
+      "keyword": "type",
+      "informative": true
+    },
+    "description": "The schema tag is the YAML number 0.1 instead of skill-manifest/0.1."
+  },
+  {
+    "path": "invalid/skill-manifest/004-interaction-block.yaml",
+    "schema": "skill-manifest",
+    "context": null,
+    "schema_valid": false,
+    "failed_checks": [
+      "CHK-011"
+    ],
+    "requirements": [
+      "PS-SKL-010",
+      "PS-GEN-009"
+    ],
+    "evaluation_date": "2026-12-03",
+    "expected_error": {
+      "pointer": "",
+      "keyword": "additionalProperties",
+      "informative": true
+    },
+    "description": "An interaction block tries to configure question and approval invariants."
+  },
+  {
+    "path": "invalid/skill-manifest/005-primary-without-template.yaml",
+    "schema": "skill-manifest",
+    "context": null,
+    "schema_valid": false,
+    "failed_checks": [
+      "CHK-006"
+    ],
+    "requirements": [
+      "PS-PKG-005"
+    ],
+    "evaluation_date": "2026-12-03",
+    "expected_error": {
+      "pointer": "/contracts/0",
+      "keyword": "required",
+      "informative": true
+    },
+    "description": "The primary contract names no template."
+  },
+  {
+    "path": "invalid/skill-manifest/006-two-primaries.yaml",
+    "schema": "skill-manifest",
+    "context": null,
+    "schema_valid": false,
+    "failed_checks": [
+      "CHK-006"
+    ],
+    "requirements": [
+      "PS-PKG-005"
+    ],
+    "evaluation_date": "2026-12-03",
+    "expected_error": {
+      "pointer": "/contracts",
+      "keyword": "maxContains",
+      "informative": true
+    },
+    "description": "Two contracts have role primary."
+  },
+  {
+    "path": "invalid/skill-manifest/007-unknown-key.yaml",
+    "schema": "skill-manifest",
+    "context": null,
+    "schema_valid": false,
+    "failed_checks": [
+      "CHK-011"
+    ],
+    "requirements": [
+      "PS-GEN-009"
+    ],
+    "evaluation_date": "2026-12-03",
+    "expected_error": {
+      "pointer": "",
+      "keyword": "additionalProperties",
+      "informative": true
+    },
+    "description": "An unknown key without the x- prefix (entry)."
+  },
+  {
+    "path": "invalid/skill-manifest/008-effects-unknown.yaml",
+    "schema": "skill-manifest",
+    "context": null,
+    "schema_valid": false,
+    "failed_checks": [],
+    "requirements": [
+      "PS-PKG-002",
+      "PS-EXE-006"
+    ],
+    "evaluation_date": "2026-12-03",
+    "expected_error": {
+      "pointer": "/effects",
+      "keyword": "enum",
+      "informative": true
+    },
+    "description": "effects is not one of the three effects classes."
+  },
+  {
+    "path": "invalid/skill-manifest/009-path-dotdot.yaml",
+    "schema": "skill-manifest",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [
+      "CHK-005"
+    ],
+    "requirements": [
+      "PS-PKG-004",
+      "PS-GEN-011"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "The template path leaves the package through a .. segment; the pattern allows it and CHK-005 rejects it."
+  },
+  {
+    "path": "invalid/skill-manifest/010-tool-and-command-topic.yaml",
+    "schema": "skill-manifest",
+    "context": null,
+    "schema_valid": false,
+    "failed_checks": [],
+    "requirements": [
+      "PS-PKG-011"
+    ],
+    "evaluation_date": "2026-12-03",
+    "expected_error": {
+      "pointer": "/verification/0",
+      "keyword": "not",
+      "informative": true
+    },
+    "description": "A verification check names both a tool and a command topic."
+  },
+  {
+    "path": "invalid/skill-manifest/011-persist-steps.yaml",
+    "schema": "skill-manifest",
+    "context": null,
+    "schema_valid": false,
+    "failed_checks": [],
+    "requirements": [
+      "PS-PKG-014"
+    ],
+    "evaluation_date": "2026-12-03",
+    "expected_error": {
+      "pointer": "/lifecycle/persist",
+      "keyword": "const",
+      "informative": true
+    },
+    "description": "persist is extended with steps; resolution and approval are never extended."
+  },
+  {
+    "path": "invalid/skill-manifest/012-reserved-contract-type.yaml",
+    "schema": "skill-manifest",
+    "context": null,
+    "schema_valid": false,
+    "failed_checks": [],
+    "requirements": [
+      "PS-CNT-010"
+    ],
+    "evaluation_date": "2026-12-03",
+    "expected_error": {
+      "pointer": "/contracts/0/contract",
+      "keyword": "not",
+      "informative": true
+    },
+    "description": "The reserved contract type agents is declared."
+  },
+  {
+    "path": "invalid/skill-manifest/013-undeclared-command-topic.yaml",
+    "schema": "skill-manifest",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [
+      "CHK-009",
+      "CHK-014"
+    ],
+    "requirements": [
+      "PS-PKG-011",
+      "PS-PKG-013"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "The verification check's command_topic is not declared in topics[]."
+  },
+  {
+    "path": "invalid/skill-manifest/014-task-topic-declared.yaml",
+    "schema": "skill-manifest",
+    "context": null,
+    "schema_valid": false,
+    "failed_checks": [
+      "CHK-014"
+    ],
+    "requirements": [
+      "PS-PKG-013",
+      "PS-INT-014"
+    ],
+    "evaluation_date": "2026-12-03",
+    "expected_error": {
+      "pointer": "/topics/0/topic",
+      "keyword": "not",
+      "informative": true
+    },
+    "description": "A task. topic is declared; task topics are never declared."
+  },
+  {
+    "path": "invalid/skill-manifest/015-required-no-yaml12.yaml",
+    "schema": "skill-manifest",
+    "context": null,
+    "schema_valid": false,
+    "failed_checks": [],
+    "requirements": [
+      "PS-GEN-008"
+    ],
+    "evaluation_date": "2026-12-03",
+    "expected_error": {
+      "pointer": "/verification/0/required",
+      "keyword": "type",
+      "informative": true
+    },
+    "description": "required: no is the string no under YAML 1.2, not a boolean."
+  },
+  {
+    "path": "valid/contract/001-approved-review.md",
+    "schema": "contract",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [],
+    "requirements": [
+      "PS-CNT-001",
+      "PS-CNT-003",
+      "PS-CNT-006",
+      "PS-CNT-012"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "An approved REVIEW.md with rules, a command record and a reconciled organization baseline."
+  },
+  {
+    "path": "valid/contract/002-proposed-template.md",
+    "schema": "contract",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [],
+    "requirements": [
+      "PS-CNT-011",
+      "PS-DEC-009"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "A proposed template with placeholders and an open decision as a proposed record."
+  },
+  {
+    "path": "valid/contract/003-user-tech-stack.md",
+    "schema": "contract",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [],
+    "requirements": [
+      "PS-CNT-001",
+      "PS-DEC-002",
+      "PS-DEC-011"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "A user-scope TECH-STACK.md with a choice record and a command record."
+  },
+  {
+    "path": "valid/contract/004-with-exception.md",
+    "schema": "contract",
+    "context": "org-acme-eng",
+    "schema_valid": true,
+    "failed_checks": [],
+    "requirements": [
+      "PS-AUT-008",
+      "PS-DEC-002"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "An approved exception waiving an organization must item, unexpired, by a listed exception approver."
+  },
+  {
+    "path": "valid/contract/005-crlf-line-endings.md",
+    "schema": "contract",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [],
+    "requirements": [
+      "PS-CNT-013"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "CRLF line endings are normalized before extraction."
+  },
+  {
+    "path": "valid/contract/006-rules-subheadings.md",
+    "schema": "contract",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [],
+    "requirements": [
+      "PS-CNT-004",
+      "PS-CNT-013"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "### subheadings and an informative paragraph inside ## Rules."
+  },
+  {
+    "path": "valid/contract/007-withdrawn-rule.md",
+    "schema": "contract",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [],
+    "requirements": [
+      "PS-CNT-005"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "A withdrawn rule keeps its id with the keyword WITHDRAWN."
+  },
+  {
+    "path": "valid/contract/008-unquoted-date-yaml12.md",
+    "schema": "contract",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [],
+    "requirements": [
+      "PS-GEN-008",
+      "PS-GEN-010"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "An unquoted approved_on date is a string under YAML 1.2 and passes the date pattern."
+  },
+  {
+    "path": "invalid/contract/001-no-front-matter.md",
+    "schema": "contract",
+    "context": null,
+    "schema_valid": false,
+    "failed_checks": [
+      "CHK-019"
+    ],
+    "requirements": [
+      "PS-CNT-001",
+      "PS-CNT-013"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "The document has no front matter."
+  },
+  {
+    "path": "invalid/contract/002-approved-without-approver.md",
+    "schema": "contract",
+    "context": null,
+    "schema_valid": false,
+    "failed_checks": [],
+    "requirements": [
+      "PS-CNT-012"
+    ],
+    "evaluation_date": "2026-12-03",
+    "expected_error": {
+      "pointer": "",
+      "keyword": "required",
+      "informative": true
+    },
+    "description": "An approved contract without approved_by."
+  },
+  {
+    "path": "invalid/contract/003-status-accepted.md",
+    "schema": "contract",
+    "context": null,
+    "schema_valid": false,
+    "failed_checks": [],
+    "requirements": [
+      "PS-GEN-005",
+      "PS-CNT-001"
+    ],
+    "evaluation_date": "2026-12-03",
+    "expected_error": {
+      "pointer": "/status",
+      "keyword": "enum",
+      "informative": true
+    },
+    "description": "The banned status value accepted."
+  },
+  {
+    "path": "invalid/contract/004-authority-field.md",
+    "schema": "contract",
+    "context": null,
+    "schema_valid": false,
+    "failed_checks": [],
+    "requirements": [
+      "PS-CNT-007",
+      "PS-AUT-002"
+    ],
+    "evaluation_date": "2026-12-03",
+    "expected_error": {
+      "pointer": "",
+      "keyword": "additionalProperties",
+      "informative": true
+    },
+    "description": "The front matter declares its own authority."
+  },
+  {
+    "path": "invalid/contract/005-scope-field.md",
+    "schema": "contract",
+    "context": null,
+    "schema_valid": false,
+    "failed_checks": [],
+    "requirements": [
+      "PS-CNT-007"
+    ],
+    "evaluation_date": "2026-12-03",
+    "expected_error": {
+      "pointer": "",
+      "keyword": "additionalProperties",
+      "informative": true
+    },
+    "description": "The front matter declares its own scope."
+  },
+  {
+    "path": "invalid/contract/006-yaml-anchor.md",
+    "schema": "contract",
+    "context": null,
+    "schema_valid": false,
+    "failed_checks": [],
+    "requirements": [
+      "PS-GEN-008"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "The front matter uses a YAML anchor and alias, outside the YAML subset."
+  },
+  {
+    "path": "invalid/contract/007-missing-rules-heading.md",
+    "schema": "contract",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [
+      "CHK-022"
+    ],
+    "requirements": [
+      "PS-CNT-003"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "The ## Rules heading is missing."
+  },
+  {
+    "path": "invalid/contract/008-duplicate-item-id.md",
+    "schema": "contract",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [
+      "CHK-024"
+    ],
+    "requirements": [
+      "PS-CNT-005"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "A rule and a record share the id REV-002."
+  },
+  {
+    "path": "invalid/contract/009-bad-rule-line.md",
+    "schema": "contract",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [
+      "CHK-023"
+    ],
+    "requirements": [
+      "PS-CNT-004"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "A rule line uses the keyword Must, which the rule-line grammar does not accept."
+  },
+  {
+    "path": "invalid/contract/010-copied-mandatory.md",
+    "schema": "contract",
+    "context": "org-acme-eng",
+    "schema_valid": true,
+    "failed_checks": [
+      "CHK-030"
+    ],
+    "requirements": [
+      "PS-CNT-009"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "A repository rule copies an organization must rule verbatim instead of referencing the baseline."
+  },
+  {
+    "path": "invalid/contract/011-topic-prefix-mismatch.md",
+    "schema": "contract",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [
+      "CHK-026"
+    ],
+    "requirements": [
+      "PS-DEC-005"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "A review contract holds a record on a tech-stack topic."
+  },
+  {
+    "path": "invalid/contract/012-byte-order-mark.md",
+    "schema": "contract",
+    "context": null,
+    "schema_valid": false,
+    "failed_checks": [
+      "CHK-019"
+    ],
+    "requirements": [
+      "PS-CNT-001",
+      "PS-CNT-013"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "The file starts with a byte order mark."
+  },
+  {
+    "path": "invalid/contract/013-unclosed-front-matter.md",
+    "schema": "contract",
+    "context": null,
+    "schema_valid": false,
+    "failed_checks": [
+      "CHK-019"
+    ],
+    "requirements": [
+      "PS-CNT-013"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "The front matter has no closing delimiter."
+  },
+  {
+    "path": "invalid/contract/014-tilde-fence-decision.md",
+    "schema": "contract",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [
+      "CHK-019"
+    ],
+    "requirements": [
+      "PS-CNT-006",
+      "PS-CNT-013"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "A decision block opened with tildes."
+  },
+  {
+    "path": "invalid/contract/015-decision-in-list.md",
+    "schema": "contract",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [
+      "CHK-019"
+    ],
+    "requirements": [
+      "PS-CNT-006",
+      "PS-CNT-013"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "A decision block indented inside a list item."
+  },
+  {
+    "path": "invalid/contract/016-decision-in-blockquote.md",
+    "schema": "contract",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [
+      "CHK-019"
+    ],
+    "requirements": [
+      "PS-CNT-006",
+      "PS-CNT-013"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "A decision block inside a blockquote."
+  },
+  {
+    "path": "invalid/contract/017-rule-continuation-line.md",
+    "schema": "contract",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [
+      "CHK-019"
+    ],
+    "requirements": [
+      "PS-CNT-004",
+      "PS-CNT-013"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "A rule continues on a second line."
+  },
+  {
+    "path": "invalid/contract/018-star-bullet-rule.md",
+    "schema": "contract",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [
+      "CHK-019"
+    ],
+    "requirements": [
+      "PS-CNT-004",
+      "PS-CNT-013"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "A rule uses the * list marker."
+  },
+  {
+    "path": "invalid/contract/019-nested-rule-list.md",
+    "schema": "contract",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [
+      "CHK-019"
+    ],
+    "requirements": [
+      "PS-CNT-004",
+      "PS-CNT-013"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "A rule nested under another rule."
+  },
+  {
+    "path": "invalid/contract/020-scope-heading.md",
+    "schema": "contract",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [
+      "CHK-022"
+    ],
+    "requirements": [
+      "PS-CNT-003"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "## Scope is used instead of ## Applicability."
+  },
+  {
+    "path": "invalid/contract/021-unquoted-version-yaml12.md",
+    "schema": "contract",
+    "context": null,
+    "schema_valid": false,
+    "failed_checks": [],
+    "requirements": [
+      "PS-GEN-008",
+      "PS-GEN-010"
+    ],
+    "evaluation_date": "2026-12-03",
+    "expected_error": {
+      "pointer": "/baselines/0/version",
+      "keyword": "type",
+      "informative": true
+    },
+    "description": "An unquoted baseline version 1.0 is a number under YAML 1.2."
+  },
+  {
+    "path": "invalid/contract/022-reserved-contract-type.md",
+    "schema": "contract",
+    "context": null,
+    "schema_valid": false,
+    "failed_checks": [
+      "CHK-021"
+    ],
+    "requirements": [
+      "PS-CNT-010"
+    ],
+    "evaluation_date": "2026-12-03",
+    "expected_error": {
+      "pointer": "/contract",
+      "keyword": "not",
+      "informative": true
+    },
+    "description": "The reserved contract type agents."
+  },
+  {
+    "path": "valid/baseline/001-organization-review.md",
+    "schema": "baseline",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [],
+    "requirements": [
+      "PS-CNT-008",
+      "PS-CNT-014"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "An organization REVIEW.md baseline with exception approvers and explicit force on every record."
+  },
+  {
+    "path": "valid/baseline/002-reference-standard.md",
+    "schema": "baseline",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [],
+    "requirements": [
+      "PS-PKG-006",
+      "PS-CNT-008"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "A reference standard whose profile is the skill id and whose version is its own."
+  },
+  {
+    "path": "invalid/baseline/001-scope-field.md",
+    "schema": "baseline",
+    "context": null,
+    "schema_valid": false,
+    "failed_checks": [],
+    "requirements": [
+      "PS-CNT-007"
+    ],
+    "evaluation_date": "2026-12-03",
+    "expected_error": {
+      "pointer": "",
+      "keyword": "additionalProperties",
+      "informative": true
+    },
+    "description": "The baseline declares its own scope."
+  },
+  {
+    "path": "invalid/baseline/002-status-field.md",
+    "schema": "baseline",
+    "context": null,
+    "schema_valid": false,
+    "failed_checks": [],
+    "requirements": [
+      "PS-CNT-008"
+    ],
+    "evaluation_date": "2026-12-03",
+    "expected_error": {
+      "pointer": "",
+      "keyword": "additionalProperties",
+      "informative": true
+    },
+    "description": "The baseline carries a status; a baseline is effective because it is installed."
+  },
+  {
+    "path": "invalid/baseline/003-version-not-semver.md",
+    "schema": "baseline",
+    "context": null,
+    "schema_valid": false,
+    "failed_checks": [],
+    "requirements": [
+      "PS-CNT-008"
+    ],
+    "evaluation_date": "2026-12-03",
+    "expected_error": {
+      "pointer": "/version",
+      "keyword": "pattern",
+      "informative": true
+    },
+    "description": "The version 2.3 is not SemVer."
+  },
+  {
+    "path": "invalid/baseline/004-record-without-force.md",
+    "schema": "baseline",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [
+      "CHK-034"
+    ],
+    "requirements": [
+      "PS-CNT-014"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "A baseline record omits force."
+  },
+  {
+    "path": "valid/decision-record/001-choice-approved.yaml",
+    "schema": "decision-record",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [],
+    "requirements": [
+      "PS-DEC-001",
+      "PS-DEC-010",
+      "PS-DEC-011"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "An approved choice record whose value is the selected option id."
+  },
+  {
+    "path": "valid/decision-record/002-command-argv.yaml",
+    "schema": "decision-record",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [],
+    "requirements": [
+      "PS-DEC-002",
+      "PS-EXE-005"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "A command record with an argv value."
+  },
+  {
+    "path": "valid/decision-record/003-exception-proposed.yaml",
+    "schema": "decision-record",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [],
+    "requirements": [
+      "PS-DEC-002",
+      "PS-AUT-010"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "A proposed exception with waives, applies_to, expires and rationale."
+  },
+  {
+    "path": "valid/decision-record/004-proposed-open-decision.yaml",
+    "schema": "decision-record",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [],
+    "requirements": [
+      "PS-DEC-009"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "An open decision: a proposed choice record with options and no selection."
+  },
+  {
+    "path": "valid/decision-record/005-superseded.yaml",
+    "schema": "decision-record",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [],
+    "requirements": [
+      "PS-DEC-004"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "A superseded record pointing at its replacement."
+  },
+  {
+    "path": "valid/decision-record/006-adr-proposed.yaml",
+    "schema": "decision-record",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [],
+    "requirements": [
+      "PS-GEN-012"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "Front matter of an agent-drafted proposed ADR (origin drafted), copied from ADR-0008."
+  },
+  {
+    "path": "valid/decision-record/007-json-form.json",
+    "schema": "decision-record",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [],
+    "requirements": [
+      "PS-DEC-001"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "The approved choice record serialized as JSON validates exactly as its YAML form."
+  },
+  {
+    "path": "valid/decision-record/008-adr-approved.yaml",
+    "schema": "decision-record",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [],
+    "requirements": [
+      "PS-GEN-012"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "Front matter of an approved ADR recording a decision the human stated (origin authored), copied from ADR-0001."
+  },
+  {
+    "path": "valid/decision-record/009-option-value.yaml",
+    "schema": "decision-record",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [],
+    "requirements": [
+      "PS-DEC-011"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "A choice record whose value is the selected option's canonical value."
+  },
+  {
+    "path": "valid/decision-record/010-unquoted-date-yaml12.yaml",
+    "schema": "decision-record",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [],
+    "requirements": [
+      "PS-GEN-008",
+      "PS-GEN-010"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "An unquoted approved_on date is a string under YAML 1.2."
+  },
+  {
+    "path": "invalid/decision-record/001-choice-approved-without-value.yaml",
+    "schema": "decision-record",
+    "context": null,
+    "schema_valid": false,
+    "failed_checks": [],
+    "requirements": [
+      "PS-DEC-002"
+    ],
+    "evaluation_date": "2026-12-03",
+    "expected_error": {
+      "pointer": "",
+      "keyword": "required",
+      "informative": true
+    },
+    "description": "An approved choice record without value."
+  },
+  {
+    "path": "invalid/decision-record/002-single-option.yaml",
+    "schema": "decision-record",
+    "context": null,
+    "schema_valid": false,
+    "failed_checks": [],
+    "requirements": [
+      "PS-INT-003"
+    ],
+    "evaluation_date": "2026-12-03",
+    "expected_error": {
+      "pointer": "/options",
+      "keyword": "minItems",
+      "informative": true
+    },
+    "description": "A record with a single option."
+  },
+  {
+    "path": "invalid/decision-record/003-exception-without-expires.yaml",
+    "schema": "decision-record",
+    "context": null,
+    "schema_valid": false,
+    "failed_checks": [],
+    "requirements": [
+      "PS-DEC-002",
+      "PS-AUT-008"
+    ],
+    "evaluation_date": "2026-12-03",
+    "expected_error": {
+      "pointer": "",
+      "keyword": "required",
+      "informative": true
+    },
+    "description": "An exception without expires."
+  },
+  {
+    "path": "invalid/decision-record/004-authority-field.yaml",
+    "schema": "decision-record",
+    "context": null,
+    "schema_valid": false,
+    "failed_checks": [],
+    "requirements": [
+      "PS-DEC-008"
+    ],
+    "evaluation_date": "2026-12-03",
+    "expected_error": {
+      "pointer": "",
+      "keyword": "additionalProperties",
+      "informative": true
+    },
+    "description": "A record declares its own authority."
+  },
+  {
+    "path": "invalid/decision-record/005-scope-task.yaml",
+    "schema": "decision-record",
+    "context": null,
+    "schema_valid": false,
+    "failed_checks": [],
+    "requirements": [
+      "PS-DEC-008"
+    ],
+    "evaluation_date": "2026-12-03",
+    "expected_error": {
+      "pointer": "",
+      "keyword": "additionalProperties",
+      "informative": true
+    },
+    "description": "A record declares a scope."
+  },
+  {
+    "path": "invalid/decision-record/006-command-shell-string.yaml",
+    "schema": "decision-record",
+    "context": null,
+    "schema_valid": false,
+    "failed_checks": [],
+    "requirements": [
+      "PS-DEC-002",
+      "PS-EXE-005"
+    ],
+    "evaluation_date": "2026-12-03",
+    "expected_error": {
+      "pointer": "/value",
+      "keyword": "type",
+      "informative": true
+    },
+    "description": "A command record's value is a shell string instead of an argv."
+  },
+  {
+    "path": "invalid/decision-record/007-approved-without-approver.yaml",
+    "schema": "decision-record",
+    "context": null,
+    "schema_valid": false,
+    "failed_checks": [],
+    "requirements": [
+      "PS-DEC-001",
+      "PS-SKL-011"
+    ],
+    "evaluation_date": "2026-12-03",
+    "expected_error": {
+      "pointer": "",
+      "keyword": "required",
+      "informative": true
+    },
+    "description": "An approved record without approved_by."
+  },
+  {
+    "path": "invalid/decision-record/008-superseded-without-pointer.yaml",
+    "schema": "decision-record",
+    "context": null,
+    "schema_valid": false,
+    "failed_checks": [],
+    "requirements": [
+      "PS-DEC-004"
+    ],
+    "evaluation_date": "2026-12-03",
+    "expected_error": {
+      "pointer": "",
+      "keyword": "required",
+      "informative": true
+    },
+    "description": "A superseded record without superseded_by."
+  },
+  {
+    "path": "invalid/decision-record/009-date-unpadded.yaml",
+    "schema": "decision-record",
+    "context": null,
+    "schema_valid": false,
+    "failed_checks": [],
+    "requirements": [
+      "PS-GEN-010"
+    ],
+    "evaluation_date": "2026-12-03",
+    "expected_error": {
+      "pointer": "/approved_on",
+      "keyword": "pattern",
+      "informative": true
+    },
+    "description": "approved_on 2026-11-5 is not zero-padded."
+  },
+  {
+    "path": "invalid/decision-record/010-recommended-not-an-option.yaml",
+    "schema": "decision-record",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [
+      "CHK-027"
+    ],
+    "requirements": [
+      "PS-DEC-010"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "recommended names no option id."
+  },
+  {
+    "path": "invalid/decision-record/011-waives-without-fragment.yaml",
+    "schema": "decision-record",
+    "context": null,
+    "schema_valid": false,
+    "failed_checks": [],
+    "requirements": [
+      "PS-DEC-002",
+      "PS-AUT-008"
+    ],
+    "evaluation_date": "2026-12-03",
+    "expected_error": {
+      "pointer": "/waives",
+      "keyword": "pattern",
+      "informative": true
+    },
+    "description": "waives is a path token without an item id."
+  },
+  {
+    "path": "invalid/decision-record/012-value-disagrees-with-selected.yaml",
+    "schema": "decision-record",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [
+      "CHK-027"
+    ],
+    "requirements": [
+      "PS-DEC-011"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "value 5 disagrees with the selected option's value 3."
+  },
+  {
+    "path": "invalid/decision-record/013-exception-without-applies-to.yaml",
+    "schema": "decision-record",
+    "context": null,
+    "schema_valid": false,
+    "failed_checks": [],
+    "requirements": [
+      "PS-DEC-002"
+    ],
+    "evaluation_date": "2026-12-03",
+    "expected_error": {
+      "pointer": "",
+      "keyword": "required",
+      "informative": true
+    },
+    "description": "An exception without applies_to."
+  },
+  {
+    "path": "invalid/decision-record/014-unquoted-version-yaml12.yaml",
+    "schema": "decision-record",
+    "context": null,
+    "schema_valid": false,
+    "failed_checks": [],
+    "requirements": [
+      "PS-GEN-008",
+      "PS-GEN-010"
+    ],
+    "evaluation_date": "2026-12-03",
+    "expected_error": {
+      "pointer": "/derived_from/version",
+      "keyword": "type",
+      "informative": true
+    },
+    "description": "derived_from.version 1.0 is a number under YAML 1.2."
+  },
+  {
+    "path": "valid/run-report/001-contract-execution-no-questions.json",
+    "schema": "run-report",
+    "context": "code-review-manifest",
+    "schema_valid": true,
+    "failed_checks": [],
+    "requirements": [
+      "PS-RPT-001",
+      "PS-RPT-003",
+      "PS-SKL-003",
+      "PS-EXE-009",
+      "PS-AUT-003"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "Contract execution with no questions; a blocking domain finding on a project must rule leaves the outcome succeeded."
+  },
+  {
+    "path": "valid/run-report/002-raw-bootstrap-question-and-write.json",
+    "schema": "run-report",
+    "context": "code-review-manifest",
+    "schema_valid": true,
+    "failed_checks": [],
+    "requirements": [
+      "PS-INT-003",
+      "PS-INT-008",
+      "PS-INT-010",
+      "PS-SKL-005",
+      "PS-KNR-015"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "Raw bootstrap with one decision question kept at repository scope and one approved contract creation."
+  },
+  {
+    "path": "valid/run-report/003-verification-failed.json",
+    "schema": "run-report",
+    "context": "code-review-manifest",
+    "schema_valid": true,
+    "failed_checks": [],
+    "requirements": [
+      "PS-EXE-004",
+      "PS-SKL-008"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "A required check exits non-zero and the outcome is failed."
+  },
+  {
+    "path": "valid/run-report/004-non-interactive-blocked.json",
+    "schema": "run-report",
+    "context": "code-review-manifest",
+    "schema_valid": true,
+    "failed_checks": [],
+    "requirements": [
+      "PS-INT-011",
+      "PS-EXE-005",
+      "PS-SKL-008"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "Non-interactive run: an undecided topic blocks its action and a repository command is not-run."
+  },
+  {
+    "path": "valid/run-report/005-partial-blocking.json",
+    "schema": "run-report",
+    "context": "code-review-manifest",
+    "schema_valid": true,
+    "failed_checks": [],
+    "requirements": [
+      "PS-SKL-012",
+      "PS-AUT-004",
+      "PS-AUT-005"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "A mandatory versus project conflict blocks one action while the others proceed; stages stay completed."
+  },
+  {
+    "path": "valid/run-report/006-provisional-question-in-discover.json",
+    "schema": "run-report",
+    "context": "code-review-manifest",
+    "schema_valid": true,
+    "failed_checks": [],
+    "requirements": [
+      "PS-AUT-007",
+      "PS-SKL-006"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "The single patstack.provisional question asked in discover, answered use-trusted."
+  },
+  {
+    "path": "valid/run-report/007-approval-with-excluded.json",
+    "schema": "run-report",
+    "context": "code-review-manifest",
+    "schema_valid": true,
+    "failed_checks": [],
+    "requirements": [
+      "PS-INT-013",
+      "PS-BST-005"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "A bootstrap write approved except one observed item, which is not written."
+  },
+  {
+    "path": "valid/run-report/008-repo-command-approval-in-validate.json",
+    "schema": "run-report",
+    "context": "code-review-manifest",
+    "schema_valid": true,
+    "failed_checks": [],
+    "requirements": [
+      "PS-EXE-005",
+      "PS-SKL-006"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "A repository command record runs in validate after an approval question with an argv target."
+  },
+  {
+    "path": "valid/run-report/009-task-only-proposal.json",
+    "schema": "run-report",
+    "context": "code-review-manifest",
+    "schema_valid": true,
+    "failed_checks": [],
+    "requirements": [
+      "PS-BST-009"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "A bootstrap proposal answered task-only: nothing written, resolutions cite proposal items with authority instruction."
+  },
+  {
+    "path": "invalid/run-report/001-succeeded-with-failed-check.json",
+    "schema": "run-report",
+    "context": "code-review-manifest",
+    "schema_valid": false,
+    "failed_checks": [
+      "CHK-047"
+    ],
+    "requirements": [
+      "PS-SKL-008"
+    ],
+    "evaluation_date": "2026-12-03",
+    "expected_error": {
+      "pointer": "/outcome",
+      "keyword": "enum",
+      "informative": true
+    },
+    "description": "The outcome is succeeded although a required check failed."
+  },
+  {
+    "path": "invalid/run-report/002-single-option-question.json",
+    "schema": "run-report",
+    "context": "code-review-manifest",
+    "schema_valid": false,
+    "failed_checks": [
+      "CHK-043"
+    ],
+    "requirements": [
+      "PS-INT-003"
+    ],
+    "evaluation_date": "2026-12-03",
+    "expected_error": {
+      "pointer": "/questions/0/options",
+      "keyword": "minItems",
+      "informative": true
+    },
+    "description": "A decision question with a single option."
+  },
+  {
+    "path": "invalid/run-report/003-write-team-scope.json",
+    "schema": "run-report",
+    "context": "code-review-manifest",
+    "schema_valid": false,
+    "failed_checks": [
+      "CHK-045"
+    ],
+    "requirements": [
+      "PS-AUT-010"
+    ],
+    "evaluation_date": "2026-12-03",
+    "expected_error": {
+      "pointer": "/writes/0/scope",
+      "keyword": "enum",
+      "informative": true
+    },
+    "description": "A knowledge write at team scope."
+  },
+  {
+    "path": "invalid/run-report/004-non-interactive-with-write.json",
+    "schema": "run-report",
+    "context": "code-review-manifest",
+    "schema_valid": false,
+    "failed_checks": [
+      "CHK-045",
+      "CHK-049"
+    ],
+    "requirements": [
+      "PS-INT-011",
+      "PS-SKL-005"
+    ],
+    "evaluation_date": "2026-12-03",
+    "expected_error": {
+      "pointer": "/writes",
+      "keyword": "maxItems",
+      "informative": true
+    },
+    "description": "A non-interactive run that writes."
+  },
+  {
+    "path": "invalid/run-report/005-blocking-on-recommendation.json",
+    "schema": "run-report",
+    "context": "code-review-manifest",
+    "schema_valid": false,
+    "failed_checks": [
+      "CHK-051"
+    ],
+    "requirements": [
+      "PS-EXE-009"
+    ],
+    "evaluation_date": "2026-12-03",
+    "expected_error": {
+      "pointer": "/findings/0/basis_authority",
+      "keyword": "enum",
+      "informative": true
+    },
+    "description": "A blocking finding whose basis is a recommendation."
+  },
+  {
+    "path": "invalid/run-report/006-asked-resolved-topic.json",
+    "schema": "run-report",
+    "context": "code-review-manifest",
+    "schema_valid": true,
+    "failed_checks": [
+      "CHK-042"
+    ],
+    "requirements": [
+      "PS-INT-001"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "A decision question on a topic an effective repository item already resolves."
+  },
+  {
+    "path": "invalid/run-report/007-stage-after-final-persist.json",
+    "schema": "run-report",
+    "context": "code-review-manifest",
+    "schema_valid": true,
+    "failed_checks": [
+      "CHK-040"
+    ],
+    "requirements": [
+      "PS-SKL-001"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "An execute entry after the final persist that follows validate."
+  },
+  {
+    "path": "invalid/run-report/008-severity-mismatch.json",
+    "schema": "run-report",
+    "context": "code-review-manifest",
+    "schema_valid": false,
+    "failed_checks": [
+      "CHK-052"
+    ],
+    "requirements": [
+      "PS-RPT-007"
+    ],
+    "evaluation_date": "2026-12-03",
+    "expected_error": {
+      "pointer": "/findings/2/severity",
+      "keyword": "const",
+      "informative": true
+    },
+    "description": "An expired drift finding marked blocking; its code fixes warning."
+  },
+  {
+    "path": "invalid/run-report/009-two-provisional-questions.json",
+    "schema": "run-report",
+    "context": "code-review-manifest",
+    "schema_valid": true,
+    "failed_checks": [
+      "CHK-044"
+    ],
+    "requirements": [
+      "PS-SKL-006",
+      "PS-AUT-007"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "Two patstack.provisional questions in discover."
+  },
+  {
+    "path": "invalid/run-report/010-blocked-stage-then-execute.json",
+    "schema": "run-report",
+    "context": "code-review-manifest",
+    "schema_valid": true,
+    "failed_checks": [
+      "CHK-040"
+    ],
+    "requirements": [
+      "PS-SKL-007"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "execute completes after a blocked resolve instead of being skipped with upstream-blocked."
+  },
+  {
+    "path": "invalid/run-report/011-write-includes-excluded-item.json",
+    "schema": "run-report",
+    "context": "code-review-manifest",
+    "schema_valid": true,
+    "failed_checks": [
+      "CHK-045"
+    ],
+    "requirements": [
+      "PS-INT-013"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "A write includes an item the operator excluded from the approval."
+  }
+]

@@ -1,0 +1,149 @@
+{
+  "patstack": "run-report/0.1",
+  "skill": {
+    "id": "code-review",
+    "version": "0.1.0"
+  },
+  "run_id": "run-2026-12-03-009",
+  "operator": "Jane Doe",
+  "evaluation_date": "2026-12-03",
+  "interactive": true,
+  "mode": "raw-bootstrap",
+  "stages": [
+    {
+      "stage": "discover",
+      "status": "completed"
+    },
+    {
+      "stage": "bootstrap",
+      "status": "completed"
+    },
+    {
+      "stage": "resolve",
+      "status": "completed"
+    },
+    {
+      "stage": "persist",
+      "status": "completed"
+    },
+    {
+      "stage": "execute",
+      "status": "completed"
+    },
+    {
+      "stage": "validate",
+      "status": "completed"
+    }
+  ],
+  "sources": [
+    {
+      "path": "skill/code-review:patstack.yaml",
+      "trust": "trusted",
+      "valid": true,
+      "loaded_in": "discover",
+      "kind": "skill-manifest",
+      "version": "0.1.0"
+    },
+    {
+      "path": "skill/code-review:references/REVIEW.md",
+      "trust": "trusted",
+      "valid": true,
+      "loaded_in": "discover",
+      "kind": "baseline",
+      "contract": "review",
+      "version": "1.0.0"
+    },
+    {
+      "path": "user:REVIEW.md",
+      "trust": "trusted",
+      "valid": true,
+      "loaded_in": "discover",
+      "kind": "contract",
+      "contract": "review",
+      "status": "approved"
+    }
+  ],
+  "instructions": [
+    {
+      "id": "I-001",
+      "text": "Review the changes on this branch against main."
+    }
+  ],
+  "resolved": [
+    {
+      "topic": "review.max-nits",
+      "source": "task:P-001#REV-004",
+      "authority": "instruction",
+      "value": 3
+    },
+    {
+      "topic": "review.verify-command",
+      "source": "user:REVIEW.md#PREF-001",
+      "authority": "preference",
+      "value": [
+        "make",
+        "verify"
+      ]
+    }
+  ],
+  "overridden": [],
+  "questions": [
+    {
+      "id": "Q-001",
+      "stage": "persist",
+      "kind": "approval",
+      "target": "repo:REVIEW.md",
+      "prompt": "Create REVIEW.md from the bootstrap proposal P-001.",
+      "answer": {
+        "source": "human",
+        "selected": "task-only"
+      }
+    }
+  ],
+  "writes": [],
+  "proposals": [
+    {
+      "id": "P-001",
+      "scope": "repository",
+      "target": "repo:REVIEW.md",
+      "summary": "Bootstrap proposal for REVIEW.md, applied for this task only and not written.",
+      "content": "---\npatstack: contract/0.1\ncontract: review\nstatus: proposed\nbaselines:\n  - source: skill/code-review\n    version: \"1.0.0\"\n---\n\n# Code review contract\n\n## Applicability\n\nApplies to all production code in this repository.\n\n## Rules\n\n- [REV-001] MUST: Authentication boundaries remain intact.\n- [REV-002] MUST: Every public API change includes regression tests.\n- [REV-003] SHOULD: A pull request changes fewer than 400 lines.\n\n## Decisions\n\n```patstack-decision\nid: REV-004\nkind: choice\ntopic: review.max-nits\nstatus: approved\norigin: bootstrapped\nstatement: A review reports at most three nits.\nvalue: 3\nderived_from:\n  ref: skill/code-review:references/REVIEW.md#CR-003\n  version: \"1.0.0\"\napproved_by: Jane Doe\napproved_on: \"2026-12-03\"\n```\n"
+    }
+  ],
+  "findings": [
+    {
+      "id": "F-001",
+      "kind": "knowledge-gap",
+      "code": "contract-missing",
+      "severity": "info",
+      "summary": "The consumed contract type architecture has no contract at any scope root.",
+      "evidence": [
+        "list-directory repo:. found no ARCHITECTURE.md",
+        "list-directory user:. found no ARCHITECTURE.md"
+      ]
+    }
+  ],
+  "verification": [
+    {
+      "check": "canonical-verify",
+      "required": true,
+      "status": "passed",
+      "command": [
+        "make",
+        "verify"
+      ],
+      "source": "user:REVIEW.md#PREF-001",
+      "exit_code": 0,
+      "evidence": [
+        "make verify exited with code 0"
+      ]
+    }
+  ],
+  "blocked_actions": [],
+  "effects": {
+    "declared": "read-only",
+    "observed": "read-only",
+    "escalation_approved": false
+  },
+  "outcome": "succeeded"
+}

@@ -1,0 +1,10 @@
+patstack: decision-record/0.1
+id: REV-005
+kind: command
+topic: review.verify-command
+status: approved
+origin: authored
+statement: The canonical verification command is make verify.
+value: make verify
+approved_by: Jane Doe
+approved_on: "2026-11-20"

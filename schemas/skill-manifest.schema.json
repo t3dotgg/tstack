@@ -1,0 +1,261 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:patstack:schema:skill-manifest:0.1",
+  "title": "Pat Stack skill manifest",
+  "description": "The machine-readable declaration of a skill: identity, core version, lifecycle extensions, information contracts, topics, reference standards, effects, tools and verification checks. Proposed file: patstack.yaml at the package root.",
+  "$comment": "Owner: core/SKILL-PACKAGE.md (PS-PKG-002). Proposed: ADR-0008 (file, serialization and shape), ADR-0015 (schema tag). The object is closed (PS-GEN-009): there is no field for any core invariant (PS-SKL-010), so interaction settings, validation switches, authority, scope, mandatory flags, contract paths, schema_version and entry cannot be declared. Rules outside JSON Schema are static checks: path safety and steps anchors (CHK-005), template validity (CHK-007), reference standard validity (CHK-008), verification references and unique verification ids (CHK-009), topic declarations, family prefixes and unique topics (CHK-014), declarations of shared topics copied from the owning skill (CHK-015), repo: references (CHK-016). uniqueItems rejects identical array entries only; uniqueness by a single key is a cross-item rule.",
+  "type": "object",
+  "required": ["patstack", "id", "version", "summary", "lifecycle", "contracts", "topics", "effects", "verification"],
+  "additionalProperties": false,
+  "patternProperties": {
+    "^x-": {
+      "$comment": "Extension keys without governance effect (PS-GEN-009, PS-GEN-013); vendor data of adapters lives here or in adapter-owned files (PS-PKG-009)."
+    }
+  },
+  "properties": {
+    "patstack": {
+      "$comment": "Kind and core version implemented. PS-GEN-007, PS-PKG-008.",
+      "$ref": "urn:patstack:schema:common:0.1#/$defs/schema-tag-skill-manifest"
+    },
+    "id": {
+      "$comment": "Skill id; equals the package directory name and the SKILL.md name (CHK-003). PS-PKG-003.",
+      "$ref": "urn:patstack:schema:common:0.1#/$defs/kebab-id"
+    },
+    "version": {
+      "$comment": "Skill release version, independent of reference standard versions. PS-PKG-008.",
+      "$ref": "urn:patstack:schema:common:0.1#/$defs/semver"
+    },
+    "summary": {
+      "$comment": "One-line purpose; adapters reuse it as the vendor description. PS-PKG-009.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 280
+    },
+    "lifecycle": {
+      "$comment": "How each of the six stages is implemented. resolve and persist are never extended; execute always carries steps. PS-PKG-014, PS-SKL-001.",
+      "type": "object",
+      "required": ["discover", "bootstrap", "resolve", "persist", "execute", "validate"],
+      "additionalProperties": false,
+      "properties": {
+        "discover": {
+          "$comment": "core, or core plus observation steps. PS-PKG-014.",
+          "$ref": "#/$defs/stage-extension"
+        },
+        "bootstrap": {
+          "$comment": "core, or core plus skill steps. PS-PKG-014.",
+          "$ref": "#/$defs/stage-extension"
+        },
+        "resolve": {
+          "$comment": "Resolution is never extended. PS-PKG-014.",
+          "const": "core"
+        },
+        "persist": {
+          "$comment": "Approval and writes are never extended. PS-PKG-014.",
+          "const": "core"
+        },
+        "execute": {
+          "$comment": "The specialization; object form only. PS-PKG-014.",
+          "$ref": "#/$defs/steps-object"
+        },
+        "validate": {
+          "$comment": "core, or core plus skill steps. PS-PKG-014.",
+          "$ref": "#/$defs/stage-extension"
+        }
+      }
+    },
+    "contracts": {
+      "$comment": "Information contract types the skill reads or persists into; may be empty. At most one primary (also CHK-006). PS-PKG-005, PS-PKG-013.",
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/contract-entry" },
+      "contains": {
+        "type": "object",
+        "required": ["role"],
+        "properties": { "role": { "const": "primary" } }
+      },
+      "minContains": 0,
+      "maxContains": 1
+    },
+    "topics": {
+      "$comment": "Every topic the skill may ask or resolve, except task. and patstack. topics, each declared singly or through a topic family <contract-type>.*; may be empty. Unique topics, declared prefixes and unique option ids are CHK-014. PS-PKG-013.",
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/topic-declaration" }
+    },
+    "reference_standards": {
+      "$comment": "Bundled baselines (kind baseline, profile equal to the skill id, own version), capped at recommendation authority. Validity is CHK-008. PS-PKG-006, PS-KNR-012.",
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "$ref": "urn:patstack:schema:common:0.1#/$defs/rel-path" }
+    },
+    "effects": {
+      "$comment": "Maximum side effect of execute. PS-EXE-006.",
+      "$ref": "urn:patstack:schema:common:0.1#/$defs/effects"
+    },
+    "tools": {
+      "$comment": "Deterministic tools shipped with the skill; declared tools run without an approval question. PS-EXE-003, PS-EXE-005, PS-EXE-013.",
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/tool" }
+    },
+    "verification": {
+      "$comment": "Checks run in validate; may be empty, with the reason stated in SKILL.md. Unique ids and references are CHK-009. PS-PKG-011, PS-EXE-004.",
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/verification-check" }
+    }
+  },
+  "$defs": {
+    "steps-object": {
+      "$comment": "Core procedure plus the skill steps at a SKILL.md heading or another package file. PS-PKG-004.",
+      "type": "object",
+      "required": ["steps"],
+      "additionalProperties": false,
+      "properties": {
+        "steps": {
+          "$comment": "Anchor resolution is CHK-005. PS-PKG-004.",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/steps-path"
+        }
+      }
+    },
+    "stage-extension": {
+      "$comment": "The string core (shared core procedure only) or a steps object. PS-PKG-014.",
+      "oneOf": [
+        { "const": "core" },
+        { "$ref": "#/$defs/steps-object" }
+      ]
+    },
+    "contract-entry": {
+      "$comment": "One contract type and the skill's role for it. PS-PKG-005.",
+      "type": "object",
+      "required": ["contract", "role"],
+      "additionalProperties": false,
+      "properties": {
+        "contract": {
+          "$comment": "Contract type; the filename derives from it, so there is no path field. PS-CNT-002, PS-CNT-010.",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/contract-type"
+        },
+        "role": {
+          "$comment": "primary (bootstrapped; its repository copy selects the mode) or consumed. PS-PKG-005, PS-SKL-003.",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/contract-role"
+        },
+        "template": {
+          "$comment": "Template of the primary contract; present if and only if role is primary. Validity is CHK-007. PS-PKG-005.",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/rel-path"
+        }
+      },
+      "if": {
+        "required": ["role"],
+        "properties": { "role": { "const": "primary" } }
+      },
+      "then": { "required": ["template"] },
+      "else": { "not": { "required": ["template"] } }
+    },
+    "topic-declaration": {
+      "$comment": "A topic the skill may ask or resolve, or a topic family covering every <contract-type>.<subject> topic of one contract type; its kind and, for a choice topic, its option ids and values. PS-PKG-013.",
+      "type": "object",
+      "required": ["topic", "kind"],
+      "additionalProperties": false,
+      "properties": {
+        "topic": {
+          "$comment": "A topic, or a topic family <contract-type>.* whose prefix is a declared contract type (CHK-014). Prefixes task. and patstack. are never declared. PS-PKG-013, PS-INT-014.",
+          "type": "string",
+          "anyOf": [
+            { "$ref": "urn:patstack:schema:common:0.1#/$defs/topic" },
+            { "type": "string", "pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)*\\.\\*$" }
+          ],
+          "not": { "type": "string", "pattern": "^(task|patstack)\\." }
+        },
+        "kind": {
+          "$comment": "PS-PKG-013.",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/topic-kind"
+        },
+        "options": {
+          "$comment": "Only on choice topics; 2 to 5 options. Unique ids are CHK-014. PS-PKG-013, PS-INT-003.",
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 5,
+          "uniqueItems": true,
+          "items": { "$ref": "urn:patstack:schema:common:0.1#/$defs/option" }
+        }
+      },
+      "allOf": [
+        {
+          "$comment": "Options are declared only on choice topics. PS-PKG-013.",
+          "if": {
+            "type": "object",
+            "required": ["kind"],
+            "properties": { "kind": { "const": "choice" } }
+          },
+          "then": true,
+          "else": { "not": { "required": ["options"] } }
+        },
+        {
+          "$comment": "A topic family is an open choice or an information topic, and declares no options. PS-PKG-013.",
+          "if": {
+            "type": "object",
+            "required": ["topic"],
+            "properties": { "topic": { "type": "string", "pattern": "\\.\\*$" } }
+          },
+          "then": {
+            "properties": { "kind": { "enum": ["choice", "information"] } },
+            "not": { "required": ["options"] }
+          }
+        }
+      ]
+    },
+    "tool": {
+      "$comment": "A deterministic tool shipped in the package. PS-EXE-003, PS-EXE-005.",
+      "type": "object",
+      "required": ["id", "path", "summary"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$comment": "PS-PKG-011.",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/kebab-id"
+        },
+        "path": {
+          "$comment": "Package-relative path; CHK-005. PS-PKG-004.",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/rel-path"
+        },
+        "summary": {
+          "$comment": "PS-PKG-011.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 280
+        }
+      }
+    },
+    "verification-check": {
+      "$comment": "A check run in validate. tool and command_topic are mutually exclusive; with neither, the procedure is in the validate steps. PS-PKG-011, PS-EXE-005.",
+      "type": "object",
+      "required": ["id", "summary", "required"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$comment": "Unique among checks (CHK-009). PS-PKG-011.",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/kebab-id"
+        },
+        "summary": {
+          "$comment": "PS-PKG-011.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 280
+        },
+        "required": {
+          "$comment": "A required check that is failed or error makes the outcome failed; not-run makes it blocked. PS-SKL-008.",
+          "type": "boolean"
+        },
+        "tool": {
+          "$comment": "A declared tool id (CHK-009). PS-PKG-011.",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/kebab-id"
+        },
+        "command_topic": {
+          "$comment": "A declared topic of kind command whose record supplies the argv (CHK-009); approval rule PS-EXE-005. PS-PKG-011.",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/topic"
+        }
+      },
+      "not": { "required": ["tool", "command_topic"] }
+    }
+  }
+}

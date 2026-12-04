@@ -1,0 +1,1006 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:patstack:schema:run-report:0.1",
+  "title": "Pat Stack run report",
+  "description": "The structured record of one run: operator, mode, stages, sources, instructions, resolutions, questions, writes, proposals, findings, verification, blocked actions, effects and outcome. A run report is a claim that conformance tooling corroborates; it is never a knowledge source.",
+  "$comment": "Owner: core/RUN-REPORT.md (PS-RPT-001). Proposed: ADR-0023 (the run report as evidence), ADR-0019 (delivery and run context), ADR-0015 (schema tag). Invariants I4, I10, I12 and I13 are expressed here with if/then, and I8 in part (outcome consistency with stages, required checks and blocked actions; exit code consistency). The other invariants are static checks CHK-040 to CHK-052, which also restate the schema-enforced ones; CHK-041 and CHK-047 need the skill manifest as context. Paths are path tokens, task tokens or proposal item references, never absolute paths (PS-RPT-004). Every object is closed; extension keys are allowed only at the top level.",
+  "type": "object",
+  "required": [
+    "patstack", "skill", "run_id", "operator", "evaluation_date", "interactive", "mode", "stages",
+    "sources", "instructions", "resolved", "overridden", "questions", "writes",
+    "proposals", "findings", "verification", "blocked_actions", "effects", "outcome"
+  ],
+  "additionalProperties": false,
+  "patternProperties": {
+    "^x-": {
+      "$comment": "Extension keys without governance effect. PS-GEN-009, PS-GEN-013."
+    }
+  },
+  "properties": {
+    "patstack": {
+      "$comment": "Kind and core version. PS-GEN-007.",
+      "$ref": "urn:patstack:schema:common:0.1#/$defs/schema-tag-run-report"
+    },
+    "skill": {
+      "$comment": "The skill under run. PS-PKG-003.",
+      "type": "object",
+      "required": ["id", "version"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$comment": "PS-PKG-003.",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/kebab-id"
+        },
+        "version": {
+          "$comment": "PS-PKG-008.",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/semver"
+        }
+      }
+    },
+    "run_id": {
+      "$comment": "Opaque; excluded from every comparison between runs. PS-KNR-007.",
+      "type": "string",
+      "minLength": 1
+    },
+    "operator": {
+      "$comment": "The human who answers in this run; never the agent. PS-RPT-008, PS-SKL-011.",
+      "type": "string",
+      "minLength": 1
+    },
+    "evaluation_date": {
+      "$comment": "UTC calendar date used for every expiry and drift comparison. PS-KNR-013, PS-EXE-012.",
+      "$ref": "urn:patstack:schema:common:0.1#/$defs/date"
+    },
+    "interactive": {
+      "$comment": "From the run context. PS-KNR-013, PS-INT-011.",
+      "type": "boolean"
+    },
+    "mode": {
+      "$comment": "Selected at the end of discover by the mode table (CHK-041). PS-SKL-003.",
+      "$ref": "urn:patstack:schema:common:0.1#/$defs/mode"
+    },
+    "stages": {
+      "$comment": "Ordered stage entries including re-entries and skipped entries; the sequence grammar and upstream blocking are CHK-040 (invariant I1). discover and validate are always recorded. PS-SKL-001, PS-SKL-002, PS-SKL-007, PS-SKL-012.",
+      "type": "array",
+      "minItems": 2,
+      "items": { "$ref": "#/$defs/stage-entry" }
+    },
+    "sources": {
+      "$comment": "Every consulted source, and every document this run's persist wrote. PS-KNR-003, PS-KNR-004, PS-KNR-015.",
+      "type": "array",
+      "items": { "$ref": "#/$defs/source" }
+    },
+    "instructions": {
+      "$comment": "Task instructions recognized in the run (invocation text only). PS-AUT-015, PS-SKL-014.",
+      "type": "array",
+      "items": { "$ref": "#/$defs/instruction" }
+    },
+    "resolved": {
+      "$comment": "The resolution of each topic used. Item references belong to valid, non-untrusted sources (CHK-050, invariant I11). PS-KNR-006, PS-KNR-007.",
+      "type": "array",
+      "items": { "$ref": "#/$defs/resolution" }
+    },
+    "overridden": {
+      "$comment": "Effective items displaced by a higher-ranked item or by a binding must item. PS-AUT-003, PS-KNR-006.",
+      "type": "array",
+      "items": { "$ref": "#/$defs/override" }
+    },
+    "questions": {
+      "$comment": "Every question shown, in order (invariants I3 to I5). PS-INT-001 to PS-INT-015, PS-SKL-006.",
+      "type": "array",
+      "items": { "$ref": "#/$defs/question" }
+    },
+    "writes": {
+      "$comment": "Knowledge writes, each approved in persist (invariants I6, I7; CHK-045, CHK-046). PS-SKL-005, PS-AUT-010, PS-AUT-012, PS-INT-010.",
+      "type": "array",
+      "items": { "$ref": "#/$defs/write" }
+    },
+    "proposals": {
+      "$comment": "Proposals not written in this run: promotions offered to standards owners, and repository or user proposals left unwritten. PS-AUT-010, PS-BST-009.",
+      "type": "array",
+      "items": { "$ref": "#/$defs/proposal" }
+    },
+    "findings": {
+      "$comment": "Structured observations; severity is fixed per code (invariant I13) and blocking with a basis needs a binding must basis (invariant I12). PS-RPT-007, PS-EXE-009.",
+      "type": "array",
+      "items": { "$ref": "#/$defs/finding" }
+    },
+    "verification": {
+      "$comment": "One entry per declared check (invariant I8, CHK-047); a repository command carries its source and approval. PS-EXE-004, PS-EXE-005.",
+      "type": "array",
+      "items": { "$ref": "#/$defs/verification-entry" }
+    },
+    "blocked_actions": {
+      "$comment": "Requested actions not performed, each with the finding that blocked it. PS-SKL-012.",
+      "type": "array",
+      "items": { "$ref": "#/$defs/blocked-action" }
+    },
+    "effects": {
+      "$comment": "Declared and observed effects of execute; the run report write is not counted (invariant I9, CHK-048). PS-EXE-006.",
+      "type": "object",
+      "required": ["declared", "observed", "escalation_approved"],
+      "additionalProperties": false,
+      "properties": {
+        "declared": {
+          "$comment": "The manifest's effects. PS-EXE-006.",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/effects"
+        },
+        "observed": {
+          "$comment": "The highest effect execute produced. PS-EXE-006.",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/effects"
+        },
+        "escalation_approved": {
+          "$comment": "True only after an approval question with an effects target answered approve. PS-EXE-006, PS-AUT-012.",
+          "type": "boolean"
+        }
+      }
+    },
+    "outcome": {
+      "$comment": "Derived after the last stage entry (CHK-047). PS-SKL-008.",
+      "$ref": "urn:patstack:schema:common:0.1#/$defs/outcome"
+    }
+  },
+  "allOf": [
+    {
+      "$comment": "Invariant I10: a non-interactive run has no human answer and no write. PS-INT-011.",
+      "if": {
+        "required": ["interactive"],
+        "properties": { "interactive": { "const": false } }
+      },
+      "then": {
+        "properties": {
+          "writes": { "type": "array", "maxItems": 0 },
+          "questions": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "answer": {
+                  "type": "object",
+                  "properties": { "source": { "not": { "const": "human" } } }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "$comment": "Invariant I8, outcome part: a failed stage makes the outcome failed unless the operator ended the run. PS-SKL-008.",
+      "if": {
+        "required": ["stages"],
+        "properties": {
+          "stages": {
+            "type": "array",
+            "contains": {
+              "type": "object",
+              "required": ["status"],
+              "properties": { "status": { "const": "failed" } }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": { "outcome": { "enum": ["failed", "cancelled"] } }
+      }
+    },
+    {
+      "$comment": "Invariant I8, outcome part: a required check that is failed or error makes the outcome failed unless the operator ended the run. PS-SKL-008.",
+      "if": {
+        "required": ["verification"],
+        "properties": {
+          "verification": {
+            "type": "array",
+            "contains": {
+              "type": "object",
+              "required": ["required", "status"],
+              "properties": {
+                "required": { "const": true },
+                "status": { "enum": ["failed", "error"] }
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": { "outcome": { "enum": ["failed", "cancelled"] } }
+      }
+    },
+    {
+      "$comment": "Invariant I8, outcome part: a blocked stage, a blocked action or a required check that is not-run rules out succeeded. PS-SKL-008.",
+      "if": {
+        "anyOf": [
+          {
+            "required": ["stages"],
+            "properties": {
+              "stages": {
+                "type": "array",
+                "contains": {
+                  "type": "object",
+                  "required": ["status"],
+                  "properties": { "status": { "const": "blocked" } }
+                }
+              }
+            }
+          },
+          {
+            "required": ["blocked_actions"],
+            "properties": { "blocked_actions": { "type": "array", "minItems": 1 } }
+          },
+          {
+            "required": ["verification"],
+            "properties": {
+              "verification": {
+                "type": "array",
+                "contains": {
+                  "type": "object",
+                  "required": ["required", "status"],
+                  "properties": {
+                    "required": { "const": true },
+                    "status": { "const": "not-run" }
+                  }
+                }
+              }
+            }
+          }
+        ]
+      },
+      "then": {
+        "properties": { "outcome": { "enum": ["failed", "blocked", "cancelled"] } }
+      }
+    }
+  ],
+  "$defs": {
+    "binding-authority": {
+      "$comment": "The binding subset of the authority enumeration, as defined by PS-AUT-001. Used by invariant I12 and by the practice-divergence severity rule (PS-EXE-009).",
+      "allOf": [
+        { "$ref": "urn:patstack:schema:common:0.1#/$defs/authority" },
+        { "enum": ["mandatory", "project", "instruction"] }
+      ]
+    },
+    "effects-target": {
+      "$comment": "Target of an effects escalation approval: effects:<class>. PS-EXE-006.",
+      "type": "string",
+      "pattern": "^effects:(read-only|workspace-write|external-write)$"
+    },
+    "reference": {
+      "$comment": "What a resolution or override can cite: an item reference, a task token or a proposal item reference. PS-RPT-004.",
+      "anyOf": [
+        { "$ref": "urn:patstack:schema:common:0.1#/$defs/item-ref" },
+        { "$ref": "urn:patstack:schema:common:0.1#/$defs/task-token" },
+        { "$ref": "urn:patstack:schema:common:0.1#/$defs/proposal-item-ref" }
+      ]
+    },
+    "stage-entry": {
+      "$comment": "One stage entry; reason is present if and only if status is skipped. PS-SKL-002.",
+      "type": "object",
+      "required": ["stage", "status"],
+      "additionalProperties": false,
+      "properties": {
+        "stage": {
+          "$comment": "PS-SKL-001.",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/stage"
+        },
+        "status": {
+          "$comment": "PS-SKL-002, PS-SKL-012.",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/stage-status"
+        },
+        "reason": {
+          "$comment": "PS-SKL-002, PS-SKL-007, PS-BST-001.",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/skip-reason"
+        }
+      },
+      "if": {
+        "required": ["status"],
+        "properties": { "status": { "const": "skipped" } }
+      },
+      "then": { "required": ["reason"] },
+      "else": { "not": { "required": ["reason"] } }
+    },
+    "source": {
+      "$comment": "One consulted or written source. PS-KNR-003, PS-KNR-004, PS-KNR-015.",
+      "type": "object",
+      "required": ["path", "trust", "valid", "loaded_in"],
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "$comment": "PS-RPT-004.",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/path-token"
+        },
+        "trust": {
+          "$comment": "Assigned by location. PS-AUT-006.",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/trust"
+        },
+        "valid": {
+          "$comment": "False when the source failed validation and was excluded. PS-KNR-004.",
+          "type": "boolean"
+        },
+        "loaded_in": {
+          "$comment": "discover, or persist for a document this run wrote. PS-KNR-015.",
+          "allOf": [
+            { "$ref": "urn:patstack:schema:common:0.1#/$defs/stage" },
+            { "enum": ["discover", "persist"] }
+          ]
+        },
+        "kind": {
+          "$comment": "Kind from the schema tag; run-report-local list of the kinds a source can have. PS-KNR-002.",
+          "type": "string",
+          "enum": ["contract", "baseline", "skill-manifest"]
+        },
+        "contract": {
+          "$comment": "Contract type of a contract or baseline; input of the mode check (CHK-041). PS-SKL-003.",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/contract-type"
+        },
+        "status": {
+          "$comment": "Status of a contract; input of the mode check (CHK-041). PS-SKL-003.",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/contract-status"
+        },
+        "version": {
+          "$comment": "Version of a baseline or skill manifest. PS-DRF-002.",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/semver"
+        }
+      }
+    },
+    "instruction": {
+      "$comment": "One task instruction, quoted from the invocation text. PS-AUT-015.",
+      "type": "object",
+      "required": ["id", "text"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$comment": "Cited as task:I-NNN. PS-RPT-004.",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/instruction-id"
+        },
+        "text": {
+          "$comment": "PS-AUT-015.",
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "resolution": {
+      "$comment": "The resolution of one topic. PS-KNR-006.",
+      "type": "object",
+      "required": ["topic", "source", "authority"],
+      "additionalProperties": false,
+      "properties": {
+        "topic": {
+          "$comment": "PS-KNR-006.",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/topic"
+        },
+        "source": {
+          "$comment": "PS-KNR-006, PS-BST-009.",
+          "$ref": "#/$defs/reference"
+        },
+        "authority": {
+          "$comment": "Derived by the authority-by-source table. PS-AUT-002.",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/authority"
+        },
+        "value": {
+          "$comment": "The resolved value, when the topic has one. PS-DEC-011."
+        }
+      }
+    },
+    "override": {
+      "$comment": "One displaced effective item and what displaced it. PS-AUT-003.",
+      "type": "object",
+      "required": ["item", "by"],
+      "additionalProperties": false,
+      "properties": {
+        "item": {
+          "$comment": "PS-AUT-003.",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/item-ref"
+        },
+        "by": {
+          "$comment": "PS-AUT-003.",
+          "$ref": "#/$defs/reference"
+        }
+      }
+    },
+    "persistence-offer": {
+      "$comment": "The scopes offered and the recommended one; an unanswered offer means task. PS-INT-008.",
+      "type": "object",
+      "required": ["scopes", "recommended"],
+      "additionalProperties": false,
+      "properties": {
+        "scopes": {
+          "$comment": "PS-INT-008.",
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "$ref": "urn:patstack:schema:common:0.1#/$defs/scope" }
+        },
+        "recommended": {
+          "$comment": "PS-INT-008.",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/scope"
+        }
+      }
+    },
+    "answer": {
+      "$comment": "How a question was answered. PS-INT-011, PS-INT-013.",
+      "type": "object",
+      "required": ["source"],
+      "additionalProperties": false,
+      "properties": {
+        "source": {
+          "$comment": "PS-INT-011.",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/answer-source"
+        },
+        "selected": {
+          "$comment": "An option id, other, or an approval answer. PS-INT-003, PS-INT-013.",
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]*$"
+        },
+        "other": {
+          "$comment": "The operator's own option when selected is other. PS-INT-003.",
+          "type": "string",
+          "minLength": 1
+        },
+        "text": {
+          "$comment": "The fact supplied to an information question, or the change requested with modify. PS-INT-013.",
+          "type": "string",
+          "minLength": 1
+        },
+        "scope": {
+          "$comment": "The scope the operator kept the answer at; absent means task. PS-INT-008, PS-INT-009.",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/scope"
+        },
+        "excluded": {
+          "$comment": "Item ids not to write in an approved multi-item write. PS-INT-013.",
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "$ref": "urn:patstack:schema:common:0.1#/$defs/item-id" }
+        }
+      },
+      "if": {
+        "required": ["selected"],
+        "properties": { "selected": { "const": "other" } }
+      },
+      "then": { "required": ["other"] },
+      "else": { "not": { "required": ["other"] } }
+    },
+    "question": {
+      "$comment": "One question shown in the run. PS-INT-002, PS-INT-003, PS-INT-006, PS-INT-008, PS-SKL-006.",
+      "type": "object",
+      "required": ["id", "stage", "kind", "prompt", "answer"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$comment": "Cited as task:Q-NNN. PS-RPT-004.",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/question-id"
+        },
+        "stage": {
+          "$comment": "Questions are asked only in the stages PS-SKL-006 allows (CHK-044).",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/stage"
+        },
+        "kind": {
+          "$comment": "PS-INT-002.",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/question-kind"
+        },
+        "topic": {
+          "$comment": "A declared topic, a task. topic, or patstack.provisional. PS-INT-002.",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/topic"
+        },
+        "reason": {
+          "$comment": "PS-INT-006.",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/question-reason"
+        },
+        "reopens": {
+          "$comment": "The record a reopened question challenges. PS-INT-001, PS-KNR-009.",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/item-ref"
+        },
+        "target": {
+          "$comment": "Target of an approval: a path token for a write, an argv for a command, effects:<class> for an escalation. PS-INT-010, PS-EXE-005, PS-EXE-006.",
+          "anyOf": [
+            { "$ref": "urn:patstack:schema:common:0.1#/$defs/path-token" },
+            { "$ref": "urn:patstack:schema:common:0.1#/$defs/argv" },
+            { "$ref": "#/$defs/effects-target" }
+          ]
+        },
+        "prompt": {
+          "$comment": "PS-INT-003.",
+          "type": "string",
+          "minLength": 1
+        },
+        "options": {
+          "$comment": "2 to 5 options with distinct ids (CHK-043). PS-INT-003.",
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 5,
+          "uniqueItems": true,
+          "items": { "$ref": "urn:patstack:schema:common:0.1#/$defs/option" }
+        },
+        "recommended": {
+          "$comment": "Exactly one recommended option id (CHK-043). PS-INT-003.",
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]*$",
+          "not": { "const": "other" }
+        },
+        "rationale": {
+          "$comment": "PS-INT-003, PS-INT-005.",
+          "type": "string",
+          "minLength": 1
+        },
+        "persistence_offer": {
+          "$comment": "Present on a decision question if and only if its topic is neither a task. nor a patstack. topic. PS-INT-008, PS-INT-014.",
+          "$ref": "#/$defs/persistence-offer"
+        },
+        "answer": {
+          "$comment": "PS-INT-011, PS-INT-013.",
+          "$ref": "#/$defs/answer"
+        }
+      },
+      "allOf": [
+        {
+          "$comment": "Invariant I4: a decision question has a topic, a reason, 2 to 5 options, a recommendation and a non-empty rationale. PS-INT-002, PS-INT-003, PS-INT-006.",
+          "if": {
+            "required": ["kind"],
+            "properties": { "kind": { "const": "decision" } }
+          },
+          "then": { "required": ["topic", "reason", "options", "recommended", "rationale"] }
+        },
+        {
+          "$comment": "Invariant I4: the persistence offer is part of a decision question on a declared topic and absent for task. and patstack. topics. PS-INT-008, PS-INT-014.",
+          "if": {
+            "required": ["kind", "topic"],
+            "properties": {
+              "kind": { "const": "decision" },
+              "topic": { "type": "string", "pattern": "^(task|patstack)\\." }
+            }
+          },
+          "then": { "not": { "required": ["persistence_offer"] } }
+        },
+        {
+          "$comment": "Invariant I4, declared topics. PS-INT-008.",
+          "if": {
+            "required": ["kind", "topic"],
+            "properties": {
+              "kind": { "const": "decision" },
+              "topic": { "type": "string", "not": { "type": "string", "pattern": "^(task|patstack)\\." } }
+            }
+          },
+          "then": { "required": ["persistence_offer"] }
+        },
+        {
+          "$comment": "An information question has a topic and a reason. PS-INT-002, PS-INT-006.",
+          "if": {
+            "required": ["kind"],
+            "properties": { "kind": { "const": "information" } }
+          },
+          "then": { "required": ["topic", "reason"] }
+        },
+        {
+          "$comment": "An approval question has a target, and its answer is an approval answer. PS-INT-010, PS-INT-013.",
+          "if": {
+            "required": ["kind"],
+            "properties": { "kind": { "const": "approval" } }
+          },
+          "then": {
+            "required": ["target"],
+            "properties": {
+              "answer": {
+                "type": "object",
+                "properties": {
+                  "selected": { "$ref": "urn:patstack:schema:common:0.1#/$defs/approval-answer" }
+                }
+              }
+            }
+          }
+        },
+        {
+          "$comment": "A reopened question cites the record it reopens. PS-INT-001.",
+          "if": {
+            "required": ["reason"],
+            "properties": { "reason": { "const": "reopened" } }
+          },
+          "then": { "required": ["reopens"] }
+        }
+      ]
+    },
+    "write": {
+      "$comment": "One knowledge write. Scope is repository or user only; team and organization changes are proposals. PS-AUT-010, PS-INT-010.",
+      "type": "object",
+      "required": ["path", "scope", "action", "items", "approval"],
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "$comment": "PS-RPT-004.",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/path-token"
+        },
+        "scope": {
+          "$comment": "Writes happen only at repository or user scope. PS-AUT-010.",
+          "allOf": [
+            { "$ref": "urn:patstack:schema:common:0.1#/$defs/scope" },
+            { "enum": ["repository", "user"] }
+          ]
+        },
+        "action": {
+          "$comment": "PS-DEC-004, PS-DEC-013.",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/write-action"
+        },
+        "items": {
+          "$comment": "Item ids written; equal to the items shown minus answer.excluded (CHK-045). PS-INT-013.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "$ref": "urn:patstack:schema:common:0.1#/$defs/item-id" }
+        },
+        "approval": {
+          "$comment": "The approval question answered approve by the operator (CHK-045). PS-AUT-012, PS-INT-010.",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/question-id"
+        }
+      }
+    },
+    "proposal": {
+      "$comment": "A proposal not written in this run. PS-AUT-010, PS-BST-009.",
+      "type": "object",
+      "required": ["id", "scope", "summary", "content"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$comment": "Cited by proposal item references task:P-NNN#<item-id>. PS-BST-009.",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/proposal-id"
+        },
+        "scope": {
+          "$comment": "Every scope except task. PS-AUT-010.",
+          "allOf": [
+            { "$ref": "urn:patstack:schema:common:0.1#/$defs/scope" },
+            { "enum": ["repository", "user", "team", "organization"] }
+          ]
+        },
+        "target": {
+          "$comment": "PS-RPT-004.",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/path-token"
+        },
+        "summary": {
+          "$comment": "PS-AUT-010.",
+          "type": "string",
+          "minLength": 1
+        },
+        "content": {
+          "$comment": "The full proposed text or diff. PS-AUT-010, PS-EXE-010.",
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "finding": {
+      "$comment": "One finding. code is required except for conflicts and is constrained per kind; severity is fixed per code, or for a conflict by its resolution (invariant I13); a blocking finding with a basis rests on a binding must item (invariant I12). PS-RPT-007, PS-EXE-009, PS-AUT-004.",
+      "type": "object",
+      "required": ["id", "kind", "severity", "summary", "evidence"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$comment": "PS-RPT-007.",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/finding-id"
+        },
+        "kind": {
+          "$comment": "PS-RPT-007.",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/finding-kind"
+        },
+        "code": {
+          "$comment": "Constrained per kind below. PS-RPT-007, PS-DRF-002, PS-KNR-004.",
+          "type": "string"
+        },
+        "severity": {
+          "$comment": "PS-RPT-007, PS-EXE-009.",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/severity"
+        },
+        "basis": {
+          "$comment": "The item the finding rests on. PS-EXE-009.",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/item-ref"
+        },
+        "basis_authority": {
+          "$comment": "Authority of the basis in this run. PS-EXE-009, PS-AUT-002.",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/authority"
+        },
+        "basis_force": {
+          "$comment": "Force of the basis. PS-EXE-009.",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/force"
+        },
+        "items": {
+          "$comment": "For a conflict, the contradicting items (item references, task tokens or proposal item references). PS-AUT-004.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/reference" }
+        },
+        "resolution": {
+          "$comment": "How a conflict ended. PS-AUT-004, PS-AUT-014.",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/conflict-resolution"
+        },
+        "summary": {
+          "$comment": "PS-RPT-007.",
+          "type": "string",
+          "minLength": 1
+        },
+        "evidence": {
+          "$comment": "Tool output, comparisons and item references that support the finding. PS-EXE-002.",
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        }
+      },
+      "dependentRequired": {
+        "basis": ["basis_authority", "basis_force"]
+      },
+      "allOf": [
+        {
+          "$comment": "A conflict cites at least two items and its resolution and carries no code; every other finding carries a code and no resolution. PS-AUT-004.",
+          "if": {
+            "required": ["kind"],
+            "properties": { "kind": { "const": "conflict" } }
+          },
+          "then": {
+            "required": ["items", "resolution"],
+            "properties": { "items": { "type": "array", "minItems": 2 } },
+            "not": { "required": ["code"] }
+          },
+          "else": {
+            "required": ["code"],
+            "not": { "required": ["resolution"] }
+          }
+        },
+        {
+          "$comment": "Invariant I13: a blocked conflict is blocking. PS-AUT-004.",
+          "if": {
+            "required": ["kind", "resolution"],
+            "properties": {
+              "kind": { "const": "conflict" },
+              "resolution": { "const": "blocked" }
+            }
+          },
+          "then": { "properties": { "severity": { "const": "blocking" } } }
+        },
+        {
+          "$comment": "Invariant I13: an answered conflict or a deviation is info. PS-AUT-004, PS-AUT-014.",
+          "if": {
+            "required": ["kind", "resolution"],
+            "properties": {
+              "kind": { "const": "conflict" },
+              "resolution": { "enum": ["answered", "deviation"] }
+            }
+          },
+          "then": { "properties": { "severity": { "const": "info" } } }
+        },
+        {
+          "$comment": "Drift codes. PS-DRF-002.",
+          "if": {
+            "required": ["kind"],
+            "properties": { "kind": { "const": "drift" } }
+          },
+          "then": {
+            "properties": {
+              "code": { "$ref": "urn:patstack:schema:common:0.1#/$defs/drift-code" }
+            }
+          }
+        },
+        {
+          "$comment": "Invariant I13: these drift codes are warning. PS-DRF-002.",
+          "if": {
+            "required": ["kind", "code"],
+            "properties": {
+              "kind": { "const": "drift" },
+              "code": { "enum": ["baseline-updated", "baseline-older", "baseline-unavailable", "derived-item-changed", "expired"] }
+            }
+          },
+          "then": { "properties": { "severity": { "const": "warning" } } }
+        },
+        {
+          "$comment": "Invariant I13: version-incompatible drift is blocking. PS-DRF-006, PS-PKG-008.",
+          "if": {
+            "required": ["kind", "code"],
+            "properties": {
+              "kind": { "const": "drift" },
+              "code": { "const": "version-incompatible" }
+            }
+          },
+          "then": { "properties": { "severity": { "const": "blocking" } } }
+        },
+        {
+          "$comment": "Invariant I13: practice-divergence rests on the contradicted item and is blocking exactly when that item is binding with force must, otherwise warning. PS-DRF-007, PS-EXE-009.",
+          "if": {
+            "required": ["kind", "code"],
+            "properties": {
+              "kind": { "const": "drift" },
+              "code": { "const": "practice-divergence" }
+            }
+          },
+          "then": {
+            "required": ["basis"],
+            "if": {
+              "required": ["basis_authority", "basis_force"],
+              "properties": {
+                "basis_authority": { "$ref": "#/$defs/binding-authority" },
+                "basis_force": { "const": "must" }
+              }
+            },
+            "then": { "properties": { "severity": { "const": "blocking" } } },
+            "else": { "properties": { "severity": { "const": "warning" } } }
+          }
+        },
+        {
+          "$comment": "Authority codes. Owner: core/AUTHORITY.md.",
+          "if": {
+            "required": ["kind"],
+            "properties": { "kind": { "const": "authority" } }
+          },
+          "then": {
+            "properties": {
+              "code": { "$ref": "urn:patstack:schema:common:0.1#/$defs/authority-code" }
+            }
+          }
+        },
+        {
+          "$comment": "Invariant I13: these authority codes are warning. PS-AUT-007, PS-AUT-008, PS-AUT-009, PS-SKL-014.",
+          "if": {
+            "required": ["kind", "code"],
+            "properties": {
+              "kind": { "const": "authority" },
+              "code": { "enum": ["untrusted-instruction", "exception-invalid", "provisional-unconfirmed"] }
+            }
+          },
+          "then": { "properties": { "severity": { "const": "warning" } } }
+        },
+        {
+          "$comment": "Invariant I13: these authority codes are blocking. PS-AUT-007, PS-EXE-006, PS-KNR-014.",
+          "if": {
+            "required": ["kind", "code"],
+            "properties": {
+              "kind": { "const": "authority" },
+              "code": { "enum": ["no-trusted-revision", "effects-exceeded", "context-in-repository"] }
+            }
+          },
+          "then": { "properties": { "severity": { "const": "blocking" } } }
+        },
+        {
+          "$comment": "Invariant I13: invalid-source findings are warning. PS-KNR-004, PS-KNR-019.",
+          "if": {
+            "required": ["kind"],
+            "properties": { "kind": { "const": "invalid-source" } }
+          },
+          "then": {
+            "properties": {
+              "code": { "$ref": "urn:patstack:schema:common:0.1#/$defs/invalid-source-code" },
+              "severity": { "const": "warning" }
+            }
+          }
+        },
+        {
+          "$comment": "Invariant I13: knowledge-gap findings are info. PS-DRF-009, PS-KNR-017.",
+          "if": {
+            "required": ["kind"],
+            "properties": { "kind": { "const": "knowledge-gap" } }
+          },
+          "then": {
+            "properties": {
+              "code": { "$ref": "urn:patstack:schema:common:0.1#/$defs/knowledge-gap-code" },
+              "severity": { "const": "info" }
+            }
+          }
+        },
+        {
+          "$comment": "Domain codes are <skill-id>.<code>; the skill maps its own scale onto the three severities.",
+          "if": {
+            "required": ["kind"],
+            "properties": { "kind": { "const": "domain" } }
+          },
+          "then": {
+            "properties": {
+              "code": { "$ref": "urn:patstack:schema:common:0.1#/$defs/domain-code" }
+            }
+          }
+        },
+        {
+          "$comment": "Invariant I12: a blocking finding with a basis rests on a binding item with force must. PS-EXE-009.",
+          "if": {
+            "required": ["severity", "basis"],
+            "properties": { "severity": { "const": "blocking" } }
+          },
+          "then": {
+            "required": ["basis_authority", "basis_force"],
+            "properties": {
+              "basis_authority": { "$ref": "#/$defs/binding-authority" },
+              "basis_force": { "const": "must" }
+            }
+          }
+        },
+        {
+          "$comment": "Invariant I12: a blocking domain finding has a basis. PS-EXE-009.",
+          "if": {
+            "required": ["kind", "severity"],
+            "properties": {
+              "kind": { "const": "domain" },
+              "severity": { "const": "blocking" }
+            }
+          },
+          "then": { "required": ["basis"] }
+        }
+      ]
+    },
+    "verification-entry": {
+      "$comment": "One declared check and its evidence. PS-EXE-004, PS-EXE-005.",
+      "type": "object",
+      "required": ["check", "required", "status", "evidence"],
+      "additionalProperties": false,
+      "properties": {
+        "check": {
+          "$comment": "A declared verification id. PS-PKG-011.",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/kebab-id"
+        },
+        "required": {
+          "$comment": "As declared. PS-SKL-008.",
+          "type": "boolean"
+        },
+        "status": {
+          "$comment": "Derived from the process result. PS-EXE-004.",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/verification-status"
+        },
+        "command": {
+          "$comment": "The argv run, or that would have run. PS-EXE-005.",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/argv"
+        },
+        "source": {
+          "$comment": "The command record that supplied the argv. PS-EXE-005.",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/item-ref"
+        },
+        "approval": {
+          "$comment": "The approval question of a repository command. PS-EXE-005, PS-AUT-012.",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/question-id"
+        },
+        "exit_code": {
+          "$comment": "Process exit code; null when the process was terminated by a signal or a timeout. PS-EXE-004.",
+          "type": ["integer", "null"]
+        },
+        "evidence": {
+          "$comment": "Tool evidence the status rests on. PS-EXE-002, PS-EXE-004.",
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        }
+      },
+      "allOf": [
+        {
+          "$comment": "passed means exit code 0. PS-EXE-004.",
+          "if": {
+            "required": ["status", "exit_code"],
+            "properties": { "status": { "const": "passed" } }
+          },
+          "then": { "properties": { "exit_code": { "const": 0 } } }
+        },
+        {
+          "$comment": "failed means a non-zero exit code. PS-EXE-004.",
+          "if": {
+            "required": ["status", "exit_code"],
+            "properties": { "status": { "const": "failed" } }
+          },
+          "then": {
+            "properties": { "exit_code": { "type": "integer", "not": { "const": 0 } } }
+          }
+        },
+        {
+          "$comment": "not-run means no process was started. PS-EXE-004.",
+          "if": {
+            "required": ["status"],
+            "properties": { "status": { "const": "not-run" } }
+          },
+          "then": { "not": { "required": ["exit_code"] } }
+        }
+      ]
+    },
+    "blocked-action": {
+      "$comment": "A requested action not performed and the finding that blocked it. PS-SKL-012.",
+      "type": "object",
+      "required": ["action", "finding"],
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "$comment": "PS-SKL-012.",
+          "type": "string",
+          "minLength": 1
+        },
+        "finding": {
+          "$comment": "PS-SKL-012.",
+          "$ref": "urn:patstack:schema:common:0.1#/$defs/finding-id"
+        }
+      }
+    }
+  }
+}

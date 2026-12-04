@@ -1,0 +1,207 @@
+{
+  "patstack": "run-report/0.1",
+  "skill": {
+    "id": "code-review",
+    "version": "0.1.0"
+  },
+  "run_id": "run-invalid-009",
+  "operator": "Jane Doe",
+  "evaluation_date": "2026-12-03",
+  "interactive": true,
+  "mode": "contract-execution",
+  "stages": [
+    {
+      "stage": "discover",
+      "status": "completed"
+    },
+    {
+      "stage": "bootstrap",
+      "status": "skipped",
+      "reason": "contract-execution"
+    },
+    {
+      "stage": "resolve",
+      "status": "completed"
+    },
+    {
+      "stage": "persist",
+      "status": "skipped",
+      "reason": "nothing-to-persist"
+    },
+    {
+      "stage": "execute",
+      "status": "completed"
+    },
+    {
+      "stage": "validate",
+      "status": "completed"
+    }
+  ],
+  "sources": [
+    {
+      "path": "skill/code-review:patstack.yaml",
+      "trust": "trusted",
+      "valid": true,
+      "loaded_in": "discover",
+      "kind": "skill-manifest",
+      "version": "0.1.0"
+    },
+    {
+      "path": "skill/code-review:references/REVIEW.md",
+      "trust": "trusted",
+      "valid": true,
+      "loaded_in": "discover",
+      "kind": "baseline",
+      "contract": "review",
+      "version": "1.0.0"
+    },
+    {
+      "path": "user:REVIEW.md",
+      "trust": "trusted",
+      "valid": true,
+      "loaded_in": "discover",
+      "kind": "contract",
+      "contract": "review",
+      "status": "approved"
+    },
+    {
+      "path": "repo:REVIEW.md",
+      "trust": "trusted",
+      "valid": true,
+      "loaded_in": "discover",
+      "kind": "contract",
+      "contract": "review",
+      "status": "approved"
+    },
+    {
+      "path": "repo:REVIEW.md",
+      "trust": "provisional",
+      "valid": true,
+      "loaded_in": "discover",
+      "kind": "contract",
+      "contract": "review",
+      "status": "approved"
+    }
+  ],
+  "instructions": [
+    {
+      "id": "I-001",
+      "text": "Review the changes on this branch against main."
+    }
+  ],
+  "resolved": [
+    {
+      "topic": "review.max-nits",
+      "source": "repo:REVIEW.md#REV-004",
+      "authority": "project",
+      "value": 3
+    },
+    {
+      "topic": "review.verify-command",
+      "source": "user:REVIEW.md#PREF-001",
+      "authority": "preference",
+      "value": [
+        "make",
+        "verify"
+      ]
+    }
+  ],
+  "overridden": [
+    {
+      "item": "skill/code-review:references/REVIEW.md#CR-003",
+      "by": "repo:REVIEW.md#REV-004"
+    }
+  ],
+  "questions": [
+    {
+      "id": "Q-001",
+      "stage": "discover",
+      "kind": "decision",
+      "topic": "patstack.provisional",
+      "reason": "conflict",
+      "prompt": "REVIEW.md in the working tree differs from the trusted revision. Which version applies to this run?",
+      "options": [
+        {
+          "id": "use-trusted",
+          "label": "Use the trusted revision",
+          "summary": "Applies REVIEW.md as merged on the default branch; the working-tree edits stay observations."
+        },
+        {
+          "id": "use-working-tree",
+          "label": "Use the working tree",
+          "summary": "Applies the edited REVIEW.md for this run only, as provisional project items."
+        }
+      ],
+      "recommended": "use-trusted",
+      "rationale": "The working tree withdraws REV-002; the trusted revision is the reviewed policy.",
+      "answer": {
+        "source": "human",
+        "selected": "use-trusted"
+      }
+    },
+    {
+      "id": "Q-002",
+      "stage": "discover",
+      "kind": "decision",
+      "topic": "patstack.provisional",
+      "reason": "conflict",
+      "prompt": "REVIEW.md still differs from the trusted revision. Which version applies to this run?",
+      "options": [
+        {
+          "id": "use-trusted",
+          "label": "Use the trusted revision",
+          "summary": "Applies REVIEW.md as merged on the default branch; the working-tree edits stay observations."
+        },
+        {
+          "id": "use-working-tree",
+          "label": "Use the working tree",
+          "summary": "Applies the edited REVIEW.md for this run only, as provisional project items."
+        }
+      ],
+      "recommended": "use-trusted",
+      "rationale": "The working tree withdraws REV-002; the trusted revision is the reviewed policy.",
+      "answer": {
+        "source": "human",
+        "selected": "use-trusted"
+      }
+    }
+  ],
+  "writes": [],
+  "proposals": [],
+  "findings": [
+    {
+      "id": "F-001",
+      "kind": "knowledge-gap",
+      "code": "contract-missing",
+      "severity": "info",
+      "summary": "The consumed contract type architecture has no contract at any scope root.",
+      "evidence": [
+        "list-directory repo:. found no ARCHITECTURE.md",
+        "list-directory user:. found no ARCHITECTURE.md"
+      ]
+    }
+  ],
+  "verification": [
+    {
+      "check": "canonical-verify",
+      "required": true,
+      "status": "passed",
+      "command": [
+        "make",
+        "verify"
+      ],
+      "source": "user:REVIEW.md#PREF-001",
+      "exit_code": 0,
+      "evidence": [
+        "make verify exited with code 0"
+      ]
+    }
+  ],
+  "blocked_actions": [],
+  "effects": {
+    "declared": "read-only",
+    "observed": "read-only",
+    "escalation_approved": false
+  },
+  "outcome": "succeeded"
+}

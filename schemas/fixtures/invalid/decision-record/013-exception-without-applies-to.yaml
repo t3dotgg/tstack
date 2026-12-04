@@ -1,0 +1,9 @@
+patstack: decision-record/0.1
+id: REV-006
+kind: exception
+status: proposed
+origin: drafted
+statement: Changes to the legacy authentication module are reviewed by one engineer until the module is retired.
+waives: org/acme-eng:REVIEW.md#SEC-002
+expires: "2027-03-31"
+rationale: The module has a single maintainer and is scheduled for removal in the first quarter of 2027.

@@ -1,0 +1,151 @@
+{
+  "patstack": "run-report/0.1",
+  "skill": {
+    "id": "code-review",
+    "version": "0.1.0"
+  },
+  "run_id": "run-invalid-004",
+  "operator": "Jane Doe",
+  "evaluation_date": "2026-12-03",
+  "interactive": false,
+  "mode": "contract-execution",
+  "stages": [
+    {
+      "stage": "discover",
+      "status": "completed"
+    },
+    {
+      "stage": "bootstrap",
+      "status": "skipped",
+      "reason": "contract-execution"
+    },
+    {
+      "stage": "resolve",
+      "status": "completed"
+    },
+    {
+      "stage": "persist",
+      "status": "skipped",
+      "reason": "non-interactive"
+    },
+    {
+      "stage": "execute",
+      "status": "completed"
+    },
+    {
+      "stage": "validate",
+      "status": "completed"
+    }
+  ],
+  "sources": [
+    {
+      "path": "skill/code-review:patstack.yaml",
+      "trust": "trusted",
+      "valid": true,
+      "loaded_in": "discover",
+      "kind": "skill-manifest",
+      "version": "0.1.0"
+    },
+    {
+      "path": "skill/code-review:references/REVIEW.md",
+      "trust": "trusted",
+      "valid": true,
+      "loaded_in": "discover",
+      "kind": "baseline",
+      "contract": "review",
+      "version": "1.0.0"
+    },
+    {
+      "path": "repo:REVIEW.md",
+      "trust": "trusted",
+      "valid": true,
+      "loaded_in": "discover",
+      "kind": "contract",
+      "contract": "review",
+      "status": "approved"
+    }
+  ],
+  "instructions": [
+    {
+      "id": "I-001",
+      "text": "Review pull request changes against the base branch."
+    }
+  ],
+  "resolved": [
+    {
+      "topic": "review.verify-command",
+      "source": "repo:REVIEW.md#REV-005",
+      "authority": "project",
+      "value": [
+        "make",
+        "verify"
+      ]
+    }
+  ],
+  "overridden": [],
+  "questions": [],
+  "writes": [
+    {
+      "path": "repo:REVIEW.md",
+      "scope": "repository",
+      "action": "add-item",
+      "items": [
+        "REV-006"
+      ],
+      "approval": "Q-001"
+    }
+  ],
+  "proposals": [],
+  "findings": [
+    {
+      "id": "F-001",
+      "kind": "knowledge-gap",
+      "code": "decision-missing",
+      "severity": "info",
+      "summary": "review.max-nits has no effective resolution and this non-interactive run asks no question.",
+      "evidence": [
+        "no effective item for review.max-nits",
+        "PATSTACK_INTERACTIVE=0",
+        "PATSTACK_ASSUME_RECOMMENDED=0"
+      ]
+    },
+    {
+      "id": "F-002",
+      "kind": "knowledge-gap",
+      "code": "contract-missing",
+      "severity": "info",
+      "summary": "The consumed contract type architecture has no contract at any scope root.",
+      "evidence": [
+        "list-directory repo:. found no ARCHITECTURE.md",
+        "list-directory user:. found no ARCHITECTURE.md"
+      ]
+    }
+  ],
+  "verification": [
+    {
+      "check": "canonical-verify",
+      "required": true,
+      "status": "not-run",
+      "command": [
+        "make",
+        "verify"
+      ],
+      "source": "repo:REVIEW.md#REV-005",
+      "evidence": [
+        "repository command record in a non-interactive run with PATSTACK_ALLOW_REPO_COMMANDS=0"
+      ]
+    }
+  ],
+  "blocked_actions": [
+    {
+      "action": "Apply the nit cap to the review findings",
+      "finding": "F-001"
+    }
+  ],
+  "effects": {
+    "declared": "read-only",
+    "observed": "read-only",
+    "escalation_approved": false
+  },
+  "outcome": "blocked"
+}

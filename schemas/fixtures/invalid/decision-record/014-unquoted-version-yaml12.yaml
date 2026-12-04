@@ -1,0 +1,13 @@
+patstack: decision-record/0.1
+id: REV-009
+kind: choice
+topic: review.max-nits
+status: approved
+origin: bootstrapped
+statement: A review reports at most three nits.
+value: 3
+derived_from:
+  ref: skill/code-review:references/REVIEW.md#CR-003
+  version: 1.0
+approved_by: Jane Doe
+approved_on: "2026-11-20"

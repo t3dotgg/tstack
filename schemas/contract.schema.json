@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:patstack:schema:contract:0.1",
+  "title": "Pat Stack information contract front matter",
+  "description": "The front matter of an information contract: a Markdown document that holds the rules and decision records for one contract type at one scope root. The body is read by the extraction grammar, not by this schema.",
+  "$comment": "Owner: core/INFORMATION-CONTRACTS.md (PS-CNT-001). Proposed: ADR-0006 (representation), ADR-0015 (schema tag). The object is closed (PS-GEN-009): authority, scope, trust, mandatory, force, exceptions, decisions, schema_version and baseline_version cannot be declared, because authority and trust come from location (PS-CNT-007, PS-AUT-002, PS-AUT-006). Body rules are static checks: extraction grammar (CHK-019), filename and reserved types (CHK-021), required headings and placeholders (CHK-022), rule lines (CHK-023), unique item ids and no deletion after approval (CHK-024, CHK-029), embedded records (CHK-025), one effective record per topic and topic prefix (CHK-026), option membership and canonical values (CHK-027), supersession (CHK-028), copied mandatory items (CHK-030), exceptions (CHK-031). uniqueItems on baselines rejects identical entries only; one entry per source is a cross-item rule.",
+  "type": "object",
+  "required": ["patstack", "contract", "status"],
+  "additionalProperties": false,
+  "patternProperties": {
+    "^x-": {
+      "$comment": "Extension keys without governance effect. PS-GEN-009, PS-GEN-013."
+    }
+  },
+  "properties": {
+    "patstack": {
+      "$comment": "Kind and core version of the format. PS-GEN-007, PS-KNR-002.",
+      "$ref": "urn:patstack:schema:common:0.1#/$defs/schema-tag-contract"
+    },
+    "contract": {
+      "$comment": "Contract type; the filename is its upper-case form plus .md (CHK-021). PS-CNT-002, PS-CNT-010.",
+      "$ref": "urn:patstack:schema:common:0.1#/$defs/contract-type"
+    },
+    "status": {
+      "$comment": "proposed until the operator approves; only approved contracts are effective. PS-CNT-011, PS-CNT-012, PS-KNR-005.",
+      "$ref": "urn:patstack:schema:common:0.1#/$defs/contract-status"
+    },
+    "approved_by": {
+      "$comment": "The human who approved the contract; present if and only if status is approved. Trust still comes from location and revision, not from this field. PS-CNT-012, PS-SKL-011.",
+      "type": "string",
+      "minLength": 1
+    },
+    "approved_on": {
+      "$comment": "Approval date; present if and only if status is approved. PS-CNT-012, PS-GEN-010.",
+      "$ref": "urn:patstack:schema:common:0.1#/$defs/date"
+    },
+    "baselines": {
+      "$comment": "The baselines of this contract's type and the version of each that this contract was last reconciled against; input of baseline-updated, baseline-older and baseline-unavailable drift. PS-CNT-009, PS-BST-007, PS-BST-008, PS-DRF-002, PS-DRF-004.",
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "object",
+        "required": ["source", "version"],
+        "additionalProperties": false,
+        "properties": {
+          "source": {
+            "$comment": "org/<profile-id>, team/<profile-id> or skill/<skill-id>. PS-BST-007, PS-BST-008.",
+            "$ref": "urn:patstack:schema:common:0.1#/$defs/baseline-source"
+          },
+          "version": {
+            "$comment": "The baseline's own SemVer version. PS-CNT-008, PS-DRF-002.",
+            "$ref": "urn:patstack:schema:common:0.1#/$defs/semver"
+          }
+        }
+      }
+    }
+  },
+  "if": {
+    "required": ["status"],
+    "properties": { "status": { "const": "approved" } }
+  },
+  "then": { "required": ["approved_by", "approved_on"] },
+  "else": {
+    "not": {
+      "anyOf": [
+        { "required": ["approved_by"] },
+        { "required": ["approved_on"] }
+      ]
+    }
+  }
+}

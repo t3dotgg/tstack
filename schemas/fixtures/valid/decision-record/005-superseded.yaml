@@ -1,0 +1,24 @@
+patstack: decision-record/0.1
+id: TS-004
+kind: choice
+topic: tech-stack.database
+status: superseded
+origin: asked
+statement: Services in this repository store relational data in SQLite.
+question: Which database do services in this repository use?
+options:
+  - id: postgresql
+    label: PostgreSQL
+    summary: Mature relational database with strong transactional guarantees; needs a server.
+  - id: sqlite
+    label: SQLite
+    summary: Embedded and free of administration; limited concurrent writes.
+recommended: sqlite
+rationale: A single process writes, and an embedded database removes a server to operate.
+selected: sqlite
+value: sqlite
+assumptions:
+  - Only one process writes to the database.
+approved_by: Jane Doe
+approved_on: "2026-03-02"
+superseded_by: TS-009

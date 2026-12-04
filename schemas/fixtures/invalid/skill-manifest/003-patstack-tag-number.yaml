@@ -1,0 +1,16 @@
+patstack: 0.1
+id: changelog-entry
+version: "0.1.0"
+summary: Drafts a changelog entry for the staged changes.
+lifecycle:
+  discover: core
+  bootstrap: core
+  resolve: core
+  persist: core
+  execute:
+    steps: SKILL.md#execution
+  validate: core
+contracts: []
+topics: []
+effects: read-only
+verification: []

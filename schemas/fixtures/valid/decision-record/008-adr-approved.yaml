@@ -1,0 +1,37 @@
+patstack: decision-record/0.1
+id: ADR-0001
+kind: choice
+status: approved
+origin: authored
+title: Licence
+topic: patstack.licence
+statement: >-
+  Pat Stack is distributed under the MIT licence with a dual copyright notice:
+  Patrick Chouinard for Pat Stack, and Theo Browne for the material under
+  reference/tstack/, which is derived from t3dotgg/tstack.
+question: Under which licence and notices is Pat Stack distributed?
+options:
+  - id: mit-dual-copyright
+    label: MIT with a dual copyright notice
+    summary: >-
+      One permissive licence for the whole repository; the root LICENSE names
+      Patrick Chouinard and, for reference/tstack/, Theo Browne.
+  - id: apache-new-mit-prior-art
+    label: Apache-2.0 for new work, MIT kept for the prior art
+    summary: >-
+      Adds an explicit patent grant and a NOTICE convention for new work, at
+      the cost of two licences in one repository.
+  - id: mpl-2
+    label: MPL-2.0
+    summary: >-
+      File-level copyleft: modified Pat Stack files stay open, while larger
+      works that include them may use any licence.
+recommended: mit-dual-copyright
+rationale: >-
+  The maintainer decided this option. It is permissive, identical to the
+  upstream licence of the forked material, and needs no compatibility
+  analysis between two licences inside one repository.
+selected: mit-dual-copyright
+value: mit-dual-copyright
+approved_by: Patrick Chouinard
+approved_on: "2026-12-03"
