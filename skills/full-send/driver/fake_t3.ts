@@ -10,11 +10,13 @@ export interface FakeActivityItem {
   readonly text: string;
 }
 
-export type FakeFault =
+export type FakeFaultMatcher = (args: Record<string, unknown>, thread?: FakeThreadRecord) => boolean;
+
+export type FakeFault = (
   | { readonly kind: "http_error"; readonly status: number; readonly message?: string; remaining?: number }
   | { readonly kind: "rpc_error"; readonly code?: number; readonly message: string; remaining?: number }
   | { readonly kind: "tool_error"; readonly message: string; remaining?: number }
-  | { readonly kind: "wait_timeout"; remaining?: number }
+  | { readonly kind: "wait_timeout"; readonly threadStatus?: string; remaining?: number }
   | {
       readonly kind: "stalled_on_approval";
       readonly pendingRequestCount?: number;
@@ -44,7 +46,10 @@ export type FakeFault =
       readonly kind: "on_call";
       readonly handler: (args: Record<string, unknown>, callIndex: number) => Promise<void> | void;
       remaining?: number;
-    };
+    }
+) & {
+  readonly match?: FakeFaultMatcher;
+};
 
 export interface FakeToolCallRecord {
   readonly toolName: string;
@@ -64,6 +69,7 @@ export interface FakeThreadRecord {
   readonly activityItems: FakeActivityItem[];
   pendingRequestCount: number;
   status: string;
+  transientStatus?: string;
   output: unknown;
 }
 
@@ -87,6 +93,8 @@ export interface FakeT3Options {
   readonly projectListPageSize?: number;
   readonly activityPageSize?: number;
   readonly activityMaxCharsPerItem?: number;
+  readonly onInitializedNotification?: () => Promise<void> | void;
+  readonly requireInitializedNotification?: boolean;
 }
 
 export const DEFAULT_FAKE_CAPABILITIES: OrchestratorCapabilities = {
@@ -154,6 +162,11 @@ export interface FakeT3Server {
   readonly projects: ReadonlyMap<string, FakeProjectRecord>;
   readonly createdProjects: ReadonlyArray<FakeProjectRecord>;
   readonly deletedProjectIds: ReadonlyArray<string>;
+  readonly handshakeCounts: {
+    readonly initialize: number;
+    readonly initializedNotification: number;
+    readonly uninitializedToolCalls: number;
+  };
   setCapabilities(caps: OrchestratorCapabilities): void;
   setDefaultOutput(output: unknown): void;
   setOutputHandler(handler?: FakeOutputHandler): void;
@@ -179,6 +192,12 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
   const activityMaxCharsPerItem = opts.activityMaxCharsPerItem ?? 20_000;
 
   const activeSessions = new Set<string>();
+  const initializedSessions = new Set<string>();
+  const handshakeCounts = {
+    initialize: 0,
+    initializedNotification: 0,
+    uninitializedToolCalls: 0,
+  };
   const calls: FakeToolCallRecord[] = [];
   const threads = new Map<string, FakeThreadRecord>();
   const threadsByClientRequestId = new Map<string, FakeThreadRecord>();
@@ -198,17 +217,20 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
   let runSeq = 0;
   let projectSeq = 0;
 
-  function popFault(toolName: string): FakeFault | undefined {
+  function popFault(toolName: string, args: Record<string, unknown>): FakeFault | undefined {
     const queue = faults.get(toolName);
     if (!queue || queue.length === 0) return undefined;
-    const head = queue[0]!;
-    if (head.remaining !== undefined) {
-      head.remaining -= 1;
-      if (head.remaining <= 0) queue.shift();
+    const thread = typeof args.threadId === "string" ? threads.get(args.threadId) : undefined;
+    const idx = queue.findIndex((entry) => !entry.match || entry.match(args, thread));
+    if (idx < 0) return undefined;
+    const entry = queue[idx]!;
+    if (entry.remaining !== undefined) {
+      entry.remaining -= 1;
+      if (entry.remaining <= 0) queue.splice(idx, 1);
     } else {
-      queue.shift();
+      queue.splice(idx, 1);
     }
-    return head;
+    return entry;
   }
 
   const server = Bun.serve({
@@ -233,6 +255,7 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
 
       const rpc = (await req.json()) as { id?: number; method: string; params?: Record<string, unknown> };
       if (rpc.method === "initialize") {
+        handshakeCounts.initialize += 1;
         const sid = `fake-mcp-sess-${++sessionSeq}`;
         activeSessions.add(sid);
         return Response.json(
@@ -245,12 +268,24 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
         );
       }
       if (rpc.method === "notifications/initialized") {
+        handshakeCounts.initializedNotification += 1;
+        const initSid = req.headers.get("mcp-session-id") ?? "";
+        if (opts.onInitializedNotification) {
+          await opts.onInitializedNotification();
+        }
+        if (initSid) initializedSessions.add(initSid);
         return new Response(null, { status: 202 });
       }
 
       const sid = req.headers.get("mcp-session-id") ?? "";
       if (!activeSessions.has(sid)) {
         return new Response("unknown mcp session", { status: 404 });
+      }
+      if (!initializedSessions.has(sid)) {
+        handshakeCounts.uninitializedToolCalls += 1;
+        if (opts.requireInitializedNotification) {
+          return new Response("session not initialized", { status: 400 });
+        }
       }
       if (rpc.method !== "tools/call") {
         return Response.json({ jsonrpc: "2.0", id: rpc.id, error: { code: -32601, message: "method not found" } });
@@ -260,7 +295,7 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
       const args = (rpc.params?.arguments ?? {}) as Record<string, unknown>;
       const callIndex = calls.push({ toolName, args: structuredClone(args), ts: new Date().toISOString() });
 
-      const fault = popFault(toolName);
+      const fault = popFault(toolName, args);
       if (fault) {
         if (fault.kind === "delay") {
           await Bun.sleep(fault.ms);
@@ -514,15 +549,18 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
             return toolErr(`Unknown runId '${args.runId}' for thread '${threadId}' (expected '${thread.runId}').`);
           }
           if (fault?.kind === "wait_timeout") {
+            const timeoutStatus = fault.threadStatus ?? "running";
+            thread.transientStatus = timeoutStatus;
             return ok({
               threadId: thread.threadId,
               runId: thread.runId,
-              status: "running",
+              status: timeoutStatus,
               timedOut: true,
               output: null,
             });
           }
           if (fault?.kind === "stalled_on_approval") {
+            thread.transientStatus = undefined;
             thread.pendingRequestCount = fault.pendingRequestCount ?? 1;
             thread.status = fault.threadStatus ?? "waiting";
             return ok({
@@ -534,6 +572,7 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
             });
           }
           if (fault?.kind === "invalid_output") {
+            thread.transientStatus = undefined;
             return ok({
               threadId: thread.threadId,
               runId: thread.runId,
@@ -542,6 +581,7 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
               output: structuredClone(fault.output),
             });
           }
+          thread.transientStatus = undefined;
           if (waitDelayMs > 0) await Bun.sleep(waitDelayMs);
           return ok({
             threadId: thread.threadId,
@@ -570,13 +610,25 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
           const thread = threads.get(threadId);
           if (!thread) return toolErr(`Unknown thread '${threadId}'.`);
           const view = typeof args.view === "string" ? args.view : "messages";
+          const effectiveStatus = thread.transientStatus ?? thread.status;
           const threadMeta = {
             threadId: thread.threadId,
             title: thread.title,
-            status: thread.status,
+            status: effectiveStatus,
             pendingRequestCount: thread.pendingRequestCount,
             latestRunId: thread.runId,
+            activeRunId:
+              effectiveStatus === "running" || effectiveStatus === "waiting" || effectiveStatus === "starting"
+                ? thread.runId
+                : null,
           };
+          const recentRuns = [
+            {
+              runId: thread.runId,
+              ordinal: 1,
+              status: effectiveStatus,
+            },
+          ];
           if (view === "activity") {
             const maxChars =
               typeof args.maxCharsPerItem === "number" && Number.isInteger(args.maxCharsPerItem) && args.maxCharsPerItem > 0
@@ -635,6 +687,7 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
           return ok({
             ...threadMeta,
             thread: threadMeta,
+            recentRuns,
             items: thread.messages.map((text, idx) => ({
               itemId: `msg-${idx + 1}`,
               type: "message",
@@ -694,6 +747,7 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
     projects,
     createdProjects,
     deletedProjectIds,
+    handshakeCounts,
     setCapabilities(caps) {
       capabilities = structuredClone(caps);
     },
@@ -710,7 +764,10 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
       const rec = threads.get(threadId);
       if (!rec) throw new Error(`Unknown fake thread '${threadId}'.`);
       if (patch.pendingRequestCount !== undefined) rec.pendingRequestCount = patch.pendingRequestCount;
-      if (patch.status !== undefined) rec.status = patch.status;
+      if (patch.status !== undefined) {
+        rec.status = patch.status;
+        rec.transientStatus = undefined;
+      }
       if (patch.output !== undefined) rec.output = structuredClone(patch.output);
     },
     injectFault(toolName, fault) {

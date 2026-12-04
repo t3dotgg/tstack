@@ -125,6 +125,7 @@ export interface BuildContext {
   readonly existingThreadRunId?: string;
   readonly lockedKeySpec?: LockedKeySpecRecord;
   readonly ownerClarifications?: ReadonlyArray<string>;
+  readonly waitPollTimeoutMs?: number;
   readonly onThreadStarted?: (info: { readonly threadId: string; readonly threadRunId?: string }) => void;
 }
 
@@ -153,6 +154,7 @@ export interface PipelineFixContext {
   readonly existingThreadId?: string;
   readonly existingThreadRunId?: string;
   readonly lockedKeySpec?: LockedKeySpecRecord;
+  readonly waitPollTimeoutMs?: number;
   readonly onDispatched?: (info: { readonly threadId: string; readonly threadRunId?: string }) => void;
   readonly feedback: string;
   readonly failedRuleIds?: ReadonlyArray<string>;
@@ -515,8 +517,12 @@ async function runDefaultT3Build(ctx: BuildContext): Promise<BuildOutput> {
     runId: threadRunId,
     untilOutput: true,
     timeoutMs: ctx.lock.roles.builder.timeoutMs,
+    ...(ctx.waitPollTimeoutMs !== undefined ? { pollCapMs: ctx.waitPollTimeoutMs } : {}),
     stage: "build",
   });
+  if (typeof waited.status === "string" && waited.status !== "completed") {
+    throw new Error(`Builder thread '${threadId}' ended with non-completed status '${waited.status}'.`);
+  }
   const out = (waited.output ?? {}) as Record<string, unknown>;
   const headSha = typeof out.head_sha === "string" ? out.head_sha.trim() : "";
   if (!FULL_SHA_RE.test(headSha)) {
@@ -585,8 +591,12 @@ async function runDefaultT3Fix(ctx: PipelineFixContext): Promise<PipelineFixOutp
     runId: runIdToWait,
     untilOutput: true,
     timeoutMs: ctx.lock.roles.builder.timeoutMs,
+    ...(ctx.waitPollTimeoutMs !== undefined ? { pollCapMs: ctx.waitPollTimeoutMs } : {}),
     stage: `fix:${ctx.stage}`,
   });
+  if (typeof waited.status === "string" && waited.status !== "completed") {
+    throw new Error(`Fix thread '${threadId}' for '${ctx.stage}' ended with non-completed status '${waited.status}'.`);
+  }
   const out = (waited.output ?? {}) as Record<string, unknown>;
   const headSha = typeof out.head_sha === "string" ? out.head_sha.trim() : "";
   if (!FULL_SHA_RE.test(headSha)) {
@@ -1650,6 +1660,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         existingThreadId: params.existingPending?.threadId,
         existingThreadRunId: params.existingPending?.threadRunId,
         ...(state.keyStage?.lockedSpec ? { lockedKeySpec: state.keyStage.lockedSpec } : {}),
+        ...(opts.waitPollTimeoutMs !== undefined ? { waitPollTimeoutMs: opts.waitPollTimeoutMs } : {}),
         onDispatched: ({ threadId, threadRunId }) => {
           append("pending_fix_progress", params.stage, `${runId}:fix:${params.stage}:${params.attempt}:progress`, {
             clientRequestId,
@@ -2951,6 +2962,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           existingThreadRunId,
           ...(replay.state.keyStage?.lockedSpec ? { lockedKeySpec: replay.state.keyStage.lockedSpec } : {}),
           ...(buildOwnerClarifications.length > 0 ? { ownerClarifications: buildOwnerClarifications } : {}),
+          ...(opts.waitPollTimeoutMs !== undefined ? { waitPollTimeoutMs: opts.waitPollTimeoutMs } : {}),
           onThreadStarted: ({ threadId, threadRunId }) => {
             append("transition_progress", "build", tid, {
               threadId,

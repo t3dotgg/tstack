@@ -31,6 +31,7 @@ import {
   ThreadStalledError,
   TokenExpiredError,
   validateModelSelection,
+  WaitAbortedError,
   waitWithStallDetection,
 } from "./t3.ts";
 
@@ -63,6 +64,7 @@ export interface RunCheckerParams<R extends CheckerRole = CheckerRole, Out = Che
   readonly clientRequestId?: string;
   readonly timeoutMs?: number;
   readonly waitPollTimeoutMs?: number;
+  readonly signal?: AbortSignal;
   readonly runtimeMode?: "approval-required" | "auto";
   readonly baseOnly?: boolean;
   readonly outputSchemaOverride?: Record<string, unknown>;
@@ -159,7 +161,8 @@ type CheckerJournalEvent =
   | "checker_started"
   | "checker_completed"
   | "checker_failed"
-  | "checker_cleaned_up";
+  | "checker_cleaned_up"
+  | "checker_cleanup_deferred";
 
 function appendNextCheckerJournal(
   journalPath: string,
@@ -754,6 +757,85 @@ async function cleanupCheckerResources(
   }
 }
 
+export function recordDeferredCheckerCleanup(
+  journalPath: string,
+  runId: string,
+  clientRequestId: string,
+  error: unknown,
+  fallback?: {
+    readonly role: CheckerRole;
+    readonly briefId: string;
+    readonly briefSha256: string;
+    readonly requestSha256: string;
+    readonly baseSha: string;
+    readonly commitSha: string;
+    readonly projectId?: string;
+    readonly checkoutDir?: string;
+    readonly modelSelection: ModelSelection;
+  },
+): void {
+  const rec = lookupExistingChecker(journalPath, clientRequestId);
+  const role = rec?.role ?? fallback?.role;
+  const briefId = rec?.briefId ?? fallback?.briefId;
+  const briefSha256 = rec?.briefSha256 ?? fallback?.briefSha256;
+  const commitSha = rec?.commitSha ?? fallback?.commitSha;
+  const modelSelection = rec?.modelSelection ?? fallback?.modelSelection;
+  if (!role || !briefId || !briefSha256 || !commitSha || !modelSelection) return;
+  const projectId = rec?.projectId ?? fallback?.projectId;
+  const checkoutDir = rec?.checkoutDir ?? fallback?.checkoutDir;
+  const errorMsg = error instanceof Error ? error.message : String(error);
+  try {
+    appendNextCheckerJournal(journalPath, runId, "checker_cleanup_deferred", clientRequestId, {
+      role,
+      briefId,
+      briefSha256,
+      requestSha256: rec?.requestSha256 ?? fallback?.requestSha256 ?? "",
+      baseSha: rec?.baseSha ?? fallback?.baseSha ?? commitSha,
+      commitSha,
+      clientRequestId,
+      ...(projectId ? { projectId } : {}),
+      ...(checkoutDir ? { checkoutDir } : {}),
+      modelSelection,
+      provider: modelSelection.provider,
+      model: modelSelection.model,
+      error: errorMsg,
+    });
+  } catch {
+    // Never mask primary error if journal write fails.
+  }
+}
+
+export async function cleanupRetainedChecker(
+  client: McpToolCaller,
+  journalPath: string,
+  runId: string,
+  clientRequestId: string,
+): Promise<void> {
+  const rec = lookupExistingChecker(journalPath, clientRequestId);
+  if (!rec || rec.cleanedUp) return;
+  if (!rec.projectId && !rec.checkoutDir) return;
+  if (!rec.modelSelection) return;
+  try {
+    const projectId =
+      rec.projectId ?? (rec.checkoutDir ? (await findProjectByWorkspaceRoot(client, rec.checkoutDir)) ?? undefined : undefined);
+    await cleanupCheckerResources(client, journalPath, runId, clientRequestId, {
+      role: rec.role,
+      briefId: rec.briefId,
+      briefSha256: rec.briefSha256,
+      requestSha256: rec.requestSha256 ?? "",
+      baseSha: rec.baseSha ?? rec.commitSha,
+      commitSha: rec.commitSha,
+      projectId,
+      checkoutDir: rec.checkoutDir,
+      modelSelection: rec.modelSelection,
+      shouldJournal: true,
+    });
+  } catch (err) {
+    recordDeferredCheckerCleanup(journalPath, runId, clientRequestId, err);
+    throw err;
+  }
+}
+
 export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRole[R]>(
   params: RunCheckerParams<R, Out>,
 ): Promise<RunCheckerResult<R, Out>> {
@@ -832,18 +914,11 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
     );
     if (existing.status === "failed") {
       if (!existing.cleanedUp && (existing.projectId || existing.checkoutDir)) {
-        await cleanupCheckerResources(client, journalPath, params.runId, clientRequestId, {
-          role,
-          briefId: brief.briefId,
-          briefSha256: brief.briefSha256,
-          requestSha256: brief.requestSha256,
-          baseSha: effectiveBaseSha,
-          commitSha,
-          projectId: existing.projectId,
-          checkoutDir: existing.checkoutDir,
-          modelSelection: pinnedModelSelection,
-          shouldJournal: true,
-        });
+        try {
+          await cleanupRetainedChecker(client, journalPath, params.runId, clientRequestId);
+        } catch {
+          // Deferred cleanup failure is already journaled; surface the recorded permanent checker error.
+        }
       }
       throw new Error(
         `Checker '${clientRequestId}' already failed (${existing.error ?? "unknown error"}); start a new attempt with a fresh clientRequestId.`,
@@ -899,6 +974,9 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
 
   try {
     if (!checkoutDir) {
+      if (params.signal?.aborted) {
+        throw new WaitAbortedError(clientRequestId, `checker:${role}`);
+      }
       const checkout = createIsolatedCheckout(params.repoRoot, commitSha, workRoot);
       checkoutDir = checkout.checkoutDir;
 
@@ -920,6 +998,10 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
     }
 
     if (!projectId) {
+      if (params.signal?.aborted) {
+        retainForResume = true;
+        throw new WaitAbortedError(clientRequestId, `checker:${role}`);
+      }
       // Preserve checkout if project registration commits before reply is received.
       retainForResume = true;
       let resolvedProjectId =
@@ -953,6 +1035,10 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
     }
 
     if (!threadId) {
+      if (params.signal?.aborted) {
+        retainForResume = true;
+        throw new WaitAbortedError(clientRequestId, `checker:${role}`);
+      }
       // Preserve prepared project and checkout until launch supplies a valid threadId and checker_started is journaled.
       retainForResume = true;
       const launched = await launchGuardedThread(client, capabilities, {
@@ -1002,11 +1088,12 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
         untilOutput: true,
         timeoutMs: totalTimeoutMs,
         pollCapMs,
+        signal: params.signal,
         stage: `checker:${role}`,
         timeoutMessage: `Checker '${role}' timed out waiting for output (threadId=${threadId}, clientRequestId=${clientRequestId}); temporary project retained for resume.`,
       });
     } catch (err) {
-      if (err instanceof ThreadStalledError) {
+      if (err instanceof ThreadStalledError || err instanceof WaitAbortedError) {
         retainForResume = true;
       }
       throw err;
@@ -1073,10 +1160,10 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
     };
   } catch (err) {
     primaryError = err;
-    if (err instanceof TokenExpiredError) {
+    if (err instanceof TokenExpiredError || err instanceof WaitAbortedError) {
       retainForResume = true;
     }
-    if (startedJournaled && !retainForResume) {
+    if (startedJournaled && !retainForResume && !(err instanceof WaitAbortedError)) {
       const errorMsg = err instanceof Error ? err.message : String(err);
       try {
         appendNextCheckerJournal(journalPath, params.runId, "checker_failed", clientRequestId, {
@@ -1121,8 +1208,23 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
       } catch (err) {
         cleanupError = err;
       }
-      if (cleanupError && primaryError === undefined) {
-        throw cleanupError;
+      if (cleanupError) {
+        if (primaryError === undefined) {
+          throw cleanupError;
+        }
+        if (preparedJournaled || startedJournaled) {
+          recordDeferredCheckerCleanup(journalPath, params.runId, clientRequestId, cleanupError, {
+            role,
+            briefId: brief.briefId,
+            briefSha256: brief.briefSha256,
+            requestSha256: brief.requestSha256,
+            baseSha: effectiveBaseSha,
+            commitSha,
+            projectId,
+            checkoutDir,
+            modelSelection: pinnedModelSelection,
+          });
+        }
       }
     }
   }
