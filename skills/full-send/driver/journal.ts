@@ -2471,7 +2471,8 @@ export function replayJournal(journalPath: string): ReplayResult {
         const rec = parseArbiterRulingRecord(entry);
         if (rec) {
           arbiterRulings.push(rec);
-          if (rec.category && rec.category !== normalizeCategorySlug(rec.finding.category)) {
+          const findingCat = normalizeCategorySlug(rec.finding.category);
+          if (rec.category && rec.category !== findingCat && findingCat !== MISSING_GENERAL_RULE_CATEGORY) {
             bumpCategoryCount(rec.category);
           }
         }
@@ -2480,7 +2481,7 @@ export function replayJournal(journalPath: string): ReplayResult {
       case "category_general_rule_triggered": {
         if (typeof p.category === "string") {
           const slug = normalizeCategorySlug(p.category);
-          if (slug) generalRuleCategories.add(slug);
+          if (slug && slug !== MISSING_GENERAL_RULE_CATEGORY) generalRuleCategories.add(slug);
         }
         break;
       }
@@ -3116,7 +3117,7 @@ export function computeCategoryStateBeforeSeq(
         typeof p.finding === "object" && p.finding !== null && typeof (p.finding as Record<string, unknown>).category === "string"
           ? normalizeCategorySlug((p.finding as Record<string, unknown>).category as string)
           : "";
-      if (cat && cat !== findingCat) {
+      if (cat && cat !== findingCat && findingCat !== MISSING_GENERAL_RULE_CATEGORY) {
         bump(cat);
       }
     } else if (entry.type === "category_general_rule_triggered" || entry.type === "finding_category_downgraded") {

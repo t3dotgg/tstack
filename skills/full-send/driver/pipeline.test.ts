@@ -6512,8 +6512,8 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         expect(skipStopped.downgradedFindings.map((d) => d.findingId)).toEqual(["S4", "S-DG-2", "S-DG-3"]);
 
         // 4. S1 + S7: APPROVE with 3 nits in one category MUST NOT approve on round 1 (forces general-rule fix
-        //    + round 2 verification); and findUpheldRulingOnHead ignores downgraded arbiter rulings!
-        const { findUpheldRulingOnHead } = await import("./arbiter.ts");
+        //    + round 2 verification); and findUpheldRulingOnHead matches before downgrade and ignores after downgrade!
+        const { computeFindingKey, findUpheldRulingOnHead } = await import("./arbiter.ts");
         const dgFinding = {
           id: "U1",
           severity: "blocker" as const,
@@ -6527,7 +6527,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
           round: 1,
           headSha: sha1,
           findingId: "U1",
-          findingKey: "a.ts:1:same finding",
+          findingKey: computeFindingKey(dgFinding),
           finding: dgFinding,
           builderReason: "dispute",
           arbiterProvider: defaultLock.roles.arbiter.provider,
@@ -6550,6 +6550,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
           recordedSeq: 5,
           recordedAt: "2026-12-04T00:00:00.000Z",
         };
+        expect(findUpheldRulingOnHead(dgFinding, sha1, [upheldRec], [])).toEqual(upheldRec);
         expect(
           findUpheldRulingOnHead(dgFinding, sha1, [upheldRec], [
             {
@@ -6570,10 +6571,12 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         let approveNitReviews = 0;
         let approveNitFixes = 0;
         const approveNitFeedbacks: string[] = [];
+        const approveNitBriefs: string[] = [];
         const approveNitFake = startFakeT3Server({
           requireRegisteredProject: true,
           outputHandler: (args) => {
             const title = String(args.title ?? "");
+            const msg = String(args.message ?? "");
             if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
               return { status: "no_contract", oracle_command: null, rules: [], reason: "Docs-only." };
             }
@@ -6582,6 +6585,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
             }
             if (title.includes("reviewer")) {
               approveNitReviews += 1;
+              approveNitBriefs.push(msg);
               if (approveNitReviews === 1) {
                 return {
                   verdict: "APPROVE",
@@ -6647,6 +6651,11 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
           expect(approveNitFixes).toBe(1);
           expect(approveNitFeedbacks[0]).toContain("'nit-cat'");
           expect(approveNitFeedbacks[0]).toContain("one code path and one test");
+          expect(approveNitBriefs[1]).toContain("### General Rule Verification (Required)");
+          expect(approveNitBriefs[1]).toContain("`nit-cat`");
+          expect(approveNitBriefs[1]).toContain(
+            "Verify that the code implements ONE general rule (one code path and one test)",
+          );
         } finally {
           approveNitFake.stop();
         }

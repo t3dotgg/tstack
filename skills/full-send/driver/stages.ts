@@ -1780,15 +1780,40 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
         throw new Error("Journaled approved review round does not have verdict 'APPROVE'.");
       }
       const approveReplayPrior = computeCategoryStateBeforeSeq(journalPath, approvedRound.completedSeq);
+      // S1: Match journal.ts category eligibility — only count findings that actually stored a
+      // category string in the completed round entry (never synthesized legacy 'uncategorized' defaults).
+      const storedCompletedEntry =
+        approvedRound.completedSeq !== undefined && existsSync(journalPath)
+          ? parseJournalFile(journalPath).entries.find((e) => e.seq === approvedRound.completedSeq)
+          : undefined;
+      const storedRawFindings =
+        storedCompletedEntry && Array.isArray(storedCompletedEntry.payload.findings)
+          ? (storedCompletedEntry.payload.findings as ReadonlyArray<unknown>)
+          : undefined;
+      const eligibleApproveItems = storedRawFindings
+        ? storedRawFindings
+            .map((raw, idx) => {
+              if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
+              const o = raw as Record<string, unknown>;
+              if (typeof o.category !== "string") return undefined;
+              const sev = typeof o.severity === "string" ? o.severity : "nit";
+              const id = typeof o.id === "string" ? o.id : `f-${idx}`;
+              return { id, category: o.category, blocking: sev !== "nit", originalSeverity: sev };
+            })
+            .filter(
+              (item): item is { id: string; category: string; blocking: boolean; originalSeverity: string } =>
+                item !== undefined,
+            )
+        : reviewOutput.findings.map((f) => ({
+            id: f.id,
+            category: f.category,
+            blocking: f.severity !== "nit",
+            originalSeverity: f.severity,
+          }));
       const approveReplayPolicy = applyCategoryGeneralRulePolicy({
         priorCounts: approveReplayPrior.counts,
         alreadyTriggered: approveReplayPrior.triggeredCategories,
-        items: reviewOutput.findings.map((f) => ({
-          id: f.id,
-          category: f.category,
-          blocking: f.severity !== "nit",
-          originalSeverity: f.severity,
-        })),
+        items: eligibleApproveItems,
       });
       if (approveReplayPolicy.newlyTriggered.length > 0) {
         throw new Error(
