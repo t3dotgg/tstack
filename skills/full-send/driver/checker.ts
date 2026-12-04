@@ -1360,14 +1360,15 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
         }
         // Preserve prepared project and checkout until launch supplies a valid threadId and checker_started is journaled.
         retainForResume = true;
-        // Run any local pre-RPC guard (e.g. token expiry check) BEFORE persisting launchDispatched / wall clock!
-        client.assertCanCall?.("t3_thread_launch");
         const preLaunchRec = lookupExistingChecker(journalPath, clientRequestId);
         let dispatchStartMs = preLaunchRec?.waitStartedAtMs;
         let dispatchProgressMs = preLaunchRec?.lastProgressAtMs;
-        if (dispatchStartMs === undefined) {
+        let dispatchPersisted = dispatchStartMs !== undefined;
+        const persistDispatchBeforeForward = (): void => {
+          if (dispatchPersisted) return;
           // Recover start time from a legacy pre-Fix-D project-bearing checker_prepared entry
-          // (launchDispatched === undefined), or record current clock right before dispatch.
+          // (launchDispatched === undefined), or record current clock right after all local
+          // guards pass and immediately before forwarding the launch RPC.
           const legacyPreparedMs =
             preLaunchRec?.launchDispatched === undefined && preLaunchRec?.projectId && preLaunchRec.preparedAt
               ? Date.parse(preLaunchRec.preparedAt)
@@ -1391,17 +1392,26 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
             lastProgressAtMs: dispatchProgressMs,
             launchDispatched: true,
           });
+          dispatchPersisted = true;
+        };
+        if (!client.supportsBeforeForwardHook) {
+          persistDispatchBeforeForward();
         }
-        const launched = await launchGuardedThread(client, capabilities, {
-          projectId,
-          title: `fullsend-${role}-${brief.briefId}${attemptNumber > 1 ? `-a${attemptNumber}` : ""}`,
-          modelSelection: pinnedModelSelection,
-          runtimeMode: params.runtimeMode ?? "auto",
-          workspaceStrategy: { type: "root" },
-          clientRequestId,
-          outputSchema: effectiveOutputSchema,
-          message: verified.briefText,
-        });
+        const launched = await launchGuardedThread(
+          client,
+          capabilities,
+          {
+            projectId,
+            title: `fullsend-${role}-${brief.briefId}${attemptNumber > 1 ? `-a${attemptNumber}` : ""}`,
+            modelSelection: pinnedModelSelection,
+            runtimeMode: params.runtimeMode ?? "auto",
+            workspaceStrategy: { type: "root" },
+            clientRequestId,
+            outputSchema: effectiveOutputSchema,
+            message: verified.briefText,
+          },
+          client.supportsBeforeForwardHook ? { onBeforeForward: persistDispatchBeforeForward } : undefined,
+        );
         if (launched.deduplicated === true) reattached = true;
         threadId = typeof launched.threadId === "string" && launched.threadId.trim() ? launched.threadId.trim() : "";
         if (!threadId) {
@@ -1409,7 +1419,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
         }
         threadRunId = typeof launched.runId === "string" && launched.runId.trim() ? launched.runId.trim() : undefined;
 
-        const startedWaitMs = dispatchStartMs;
+        const startedWaitMs = dispatchStartMs ?? (params.now ?? Date.now)();
         const startedProgressMs = dispatchProgressMs ?? startedWaitMs;
         appendNextCheckerJournal(journalPath, params.runId, "checker_started", clientRequestId, {
           role,

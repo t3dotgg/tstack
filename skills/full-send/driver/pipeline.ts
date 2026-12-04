@@ -1161,21 +1161,21 @@ function wrapClientWithPerRpcTokenExpiryGuard(
   warnWindowMs: number,
 ): McpToolCaller {
   if (!claims) return client;
-  const assertCanCall = (name: string): void => {
-    const check = checkTokenExpiry(claims, getNowMs(), warnWindowMs);
-    if (!check.ok && check.error) {
-      throw new TokenExpiredError(`T3 token expired before MCP RPC '${name}': ${check.error}`, {
-        rpcName: name,
-        tokenSid: claims.sid,
-        tokenExpiresAt: check.expiresAt,
-      });
-    }
-    client.assertCanCall?.(name);
-  };
   return {
-    assertCanCall,
-    async callTool(name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
-      assertCanCall(name);
+    supportsBeforeForwardHook: true as const,
+    async callTool(name: string, args: Record<string, unknown>, hooks): Promise<Record<string, unknown>> {
+      const check = checkTokenExpiry(claims, getNowMs(), warnWindowMs);
+      if (!check.ok && check.error) {
+        throw new TokenExpiredError(`T3 token expired before MCP RPC '${name}': ${check.error}`, {
+          rpcName: name,
+          tokenSid: claims.sid,
+          tokenExpiresAt: check.expiresAt,
+        });
+      }
+      if (client.supportsBeforeForwardHook) {
+        return client.callTool(name, args, hooks);
+      }
+      hooks?.onBeforeForward?.();
       return client.callTool(name, args);
     },
   };

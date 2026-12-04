@@ -422,8 +422,15 @@ export class McpClient {
     return this.initPromise;
   }
 
-  async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown> = {}): Promise<T> {
+  readonly supportsBeforeForwardHook = true as const;
+
+  async callTool<T = Record<string, unknown>>(
+    name: string,
+    args: Record<string, unknown> = {},
+    hooks?: McpToolCallHooks,
+  ): Promise<T> {
     if (!this.initialized) await this.initialize();
+    hooks?.onBeforeForward?.();
     const rpc = await this.postRpc("tools/call", { name, arguments: args });
     const result = (rpc?.result ?? {}) as {
       isError?: boolean;
@@ -532,10 +539,18 @@ export function validateModelSelection(
   return { ok: true };
 }
 
+export interface McpToolCallHooks {
+  /** Invoked strictly after all local guards (e.g. token expiry, initialization) pass and immediately before forwarding the RPC. */
+  readonly onBeforeForward?: () => void;
+}
+
 export interface McpToolCaller {
-  callTool(name: string, args?: Record<string, unknown>): Promise<Record<string, unknown>>;
-  /** Optional local preflight check (e.g. bearer-token expiry guard) before persisting pre-dispatch journal state. */
-  assertCanCall?(name: string): void;
+  readonly supportsBeforeForwardHook?: true;
+  callTool(
+    name: string,
+    args?: Record<string, unknown>,
+    hooks?: McpToolCallHooks,
+  ): Promise<Record<string, unknown>>;
 }
 
 export interface CreatedT3Project {
@@ -570,12 +585,13 @@ export async function launchGuardedThread(
   client: McpToolCaller,
   capabilities: OrchestratorCapabilities,
   params: Record<string, unknown> & { readonly modelSelection: ModelSelection },
+  hooks?: McpToolCallHooks,
 ): Promise<Record<string, unknown>> {
   const verdict = validateModelSelection(params.modelSelection, capabilities);
   if (!verdict.ok) {
     throw new Error(`Model lock rejected launch: ${verdict.reason}`);
   }
-  return client.callTool("t3_thread_launch", params);
+  return client.callTool("t3_thread_launch", params, hooks);
 }
 
 export type StallReason = "stalled_on_approval" | "wait_timeout";

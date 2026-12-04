@@ -2911,16 +2911,16 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
             const tokCid = "fullsend:fs-fixd-caps:checker:reviewer:fixd-r9-token-expiry-before-dispatch";
             const tokLaunchesBefore = fakeT3.launchedThreads.length;
             const tokenGuardedClient: McpToolCaller = {
-              assertCanCall(name) {
+              supportsBeforeForwardHook: true as const,
+              async callTool<T = Record<string, unknown>>(
+                name: string,
+                args: Record<string, unknown>,
+                hooks?: { readonly onBeforeForward?: () => void },
+              ): Promise<T> {
                 if (tokenExpired) {
                   throw new TokenExpiredError(`token expired before ${name}`, { rpcName: name });
                 }
-              },
-              async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
-                if (tokenExpired) {
-                  throw new TokenExpiredError(`token expired before ${name}`, { rpcName: name });
-                }
-                const res = await rawClient.callTool<T>(name, args);
+                const res = await rawClient.callTool<T>(name, args, hooks);
                 if (name === "t3_project_create") {
                   tokenExpired = true;
                 }
