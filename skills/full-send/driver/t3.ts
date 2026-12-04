@@ -945,6 +945,33 @@ export function createWallBudgetGuard(params: {
 
 const ACTIVE_THREAD_STATUSES = new Set(["preparing", "queued", "starting", "running", "waiting"]);
 
+export type ThreadIdleClassification = "idle" | "active" | "unknown";
+
+/**
+ * General rule ("unknown is not idle"): every decision on thread state (repair, retry, delete)
+ * MUST classify a `ThreadReadInspection` through this single helper.
+ * - `"unknown"`: inspection failed (`!inspected`) or reported neither `threadStatus` nor `runStatus`
+ *   with no active indicators. NEVER act (repair, retry, delete) on `"unknown"`.
+ * - `"active"`: `pendingRequestCount > 0`, `activeRunId` is present, or `threadStatus`/`runStatus`
+ *   is an active status.
+ * - `"idle"`: inspection succeeded, no pending requests or `activeRunId`, and at least one
+ *   non-active status (`runStatus` or `threadStatus`) was observed.
+ */
+export function classifyThreadInspectionIdleState(insp: ThreadReadInspection): ThreadIdleClassification {
+  if (!insp.inspected) return "unknown";
+  if (insp.pendingRequestCount > 0 || Boolean(insp.activeRunId)) return "active";
+  if (
+    (insp.threadStatus !== undefined && ACTIVE_THREAD_STATUSES.has(insp.threadStatus)) ||
+    (insp.runStatus !== undefined && ACTIVE_THREAD_STATUSES.has(insp.runStatus))
+  ) {
+    return "active";
+  }
+  if (insp.runStatus === undefined && insp.threadStatus === undefined) {
+    return "unknown";
+  }
+  return "idle";
+}
+
 function buildWaitAbortedError(
   _signal: AbortSignal | undefined,
   threadId: string,
@@ -1226,9 +1253,7 @@ export async function waitWithStallDetection(
   };
 
   const isCompletedIdleInspection = (insp: ThreadReadInspection): boolean =>
-    insp.inspected &&
-    !insp.activeRunId &&
-    (!insp.threadStatus || !ACTIVE_THREAD_STATUSES.has(insp.threadStatus));
+    classifyThreadInspectionIdleState(insp) === "idle";
 
   let completedOutputFetchAttempted = false;
   let forceCompletedFetchOnce = false;
@@ -1626,15 +1651,11 @@ export async function waitWithStallDetection(
     // S1: Enforce runaway caps across all timeout paths before idle-output or re-wait branching.
     checkRunawayCaps();
 
-    const hasActiveThreadWork =
-      inspection.inspected &&
-      (Boolean(inspection.activeRunId) ||
-        (inspection.threadStatus !== undefined && ACTIVE_THREAD_STATUSES.has(inspection.threadStatus)));
-    const isCompletedMissingOutput = untilOutput && effectiveStatus === "completed" && !hasActiveThreadWork;
-    // Fix H: Only confirm idleMissingOutput (which triggers repair) when a fresh inspection
-    // succeeded and confirmed the thread is idle — never on a failed t3_thread_read.
-    const isConfirmedIdleMissingOutput =
-      untilOutput && effectiveStatus === "completed" && isCompletedIdleInspection(inspection);
+    const inspIdleState = classifyThreadInspectionIdleState(inspection);
+    const isCompletedMissingOutput = untilOutput && effectiveStatus === "completed" && inspIdleState !== "active";
+    // General rule ("unknown is not idle"): only confirm idleMissingOutput (which triggers repair)
+    // when inspection succeeded and classified the thread as "idle" — never on "unknown" or "active".
+    const isConfirmedIdleMissingOutput = untilOutput && effectiveStatus === "completed" && inspIdleState === "idle";
 
     if (rewaitOnTimeout && !isCompletedMissingOutput) {
       if (elapsedMs < 2_000) {

@@ -23,6 +23,7 @@ import {
 import {
   CheckerCapExceededError,
   type CheckerCapKind,
+  classifyThreadInspectionIdleState,
   createProject,
   createWallBudgetGuard,
   deleteProject,
@@ -663,6 +664,7 @@ async function readDiagnosticFullItemText(
     readonly scheduleTimer?: (callback: () => void, delayMs: number) => () => void;
     readonly signal?: AbortSignal;
     readonly stage?: string;
+    readonly wallGuard?: WallBudgetGuard;
     readonly view?: "activity" | "messages";
   },
 ): Promise<string> {
@@ -685,7 +687,9 @@ async function readDiagnosticFullItemText(
       CAP_RECOVERY_RPC_TIMEOUT_MS,
       `t3_thread_read(${view}:item)`,
       opts?.scheduleTimer,
-      opts?.signal ? { signal: opts.signal, threadId, stage: opts.stage } : undefined,
+      opts?.signal || opts?.wallGuard
+        ? { signal: opts.signal, threadId, stage: opts.stage, wallGuard: opts.wallGuard }
+        : undefined,
     );
     const chunkItem =
       (chunk as { item?: ActivityItem }).item ??
@@ -770,12 +774,18 @@ async function readBestEffortSubmissionRejectionError(
     readonly scheduleTimer?: (callback: () => void, delayMs: number) => () => void;
     readonly signal?: AbortSignal;
     readonly stage?: string;
+    readonly wallGuard?: WallBudgetGuard;
   },
 ): Promise<string | undefined> {
   if (!threadId.trim()) return undefined;
   if (opts?.signal?.aborted) {
     throw new WaitAbortedError(threadId, opts.stage);
   }
+  opts?.wallGuard?.check();
+  const stageCtx =
+    opts?.signal || opts?.wallGuard
+      ? { signal: opts.signal, threadId, stage: opts.stage, wallGuard: opts.wallGuard }
+      : undefined;
   try {
     let targetRunId = runId;
     let bestWithPos: { readonly position: number; readonly error: string } | undefined;
@@ -801,7 +811,7 @@ async function readBestEffortSubmissionRejectionError(
         CAP_RECOVERY_RPC_TIMEOUT_MS,
         "t3_thread_read(activity)",
         opts?.scheduleTimer,
-        opts?.signal ? { signal: opts.signal, threadId, stage: opts.stage } : undefined,
+        stageCtx,
       );
       const items = Array.isArray((res as { items?: unknown }).items)
         ? ((res as { items: ReadonlyArray<ActivityItem> }).items)
@@ -897,7 +907,9 @@ async function readBestEffortSubmissionRejectionError(
 
     return bestWithPos?.error ?? firstWithoutPos;
   } catch (err) {
-    if (err instanceof TokenExpiredError || err instanceof WaitAbortedError) throw err;
+    if (err instanceof CheckerCapExceededError || err instanceof TokenExpiredError || err instanceof WaitAbortedError) {
+      throw err;
+    }
     return undefined;
   }
 }
@@ -953,12 +965,17 @@ async function reconcileCommittedRepairRun(
     readonly scheduleTimer?: (callback: () => void, delayMs: number) => () => void;
     readonly signal?: AbortSignal;
     readonly stage?: string;
+    readonly wallGuard?: WallBudgetGuard;
   },
 ): Promise<{ readonly committed: boolean; readonly runId?: string }> {
   if (opts.signal?.aborted) {
     throw new WaitAbortedError(threadId, opts.stage);
   }
-  const abortCtx = opts.signal ? { signal: opts.signal, threadId, stage: opts.stage } : undefined;
+  opts.wallGuard?.check();
+  const stageCtx =
+    opts.signal || opts.wallGuard
+      ? { signal: opts.signal, threadId, stage: opts.stage, wallGuard: opts.wallGuard }
+      : undefined;
   const res = (await raceWithShortTimeout(
     client.callTool("t3_thread_read", {
       threadId,
@@ -969,7 +986,7 @@ async function reconcileCommittedRepairRun(
     CAP_RECOVERY_RPC_TIMEOUT_MS,
     "t3_thread_read(messages:repair-reconcile)",
     opts.scheduleTimer,
-    abortCtx,
+    stageCtx,
   )) as Record<string, unknown>;
 
   const nestedThread =
@@ -1032,10 +1049,17 @@ async function reconcileCommittedRepairRun(
           scheduleTimer: opts.scheduleTimer,
           signal: opts.signal,
           stage: opts.stage,
+          wallGuard: opts.wallGuard,
           view: "messages",
         });
       } catch (err) {
-        if (err instanceof TokenExpiredError || err instanceof WaitAbortedError) throw err;
+        if (
+          err instanceof CheckerCapExceededError ||
+          err instanceof TokenExpiredError ||
+          err instanceof WaitAbortedError
+        ) {
+          throw err;
+        }
       }
     }
     if (text.trim() === expectedTrimmed) {
@@ -1087,13 +1111,18 @@ async function readLastAssistantMessage(
     readonly scheduleTimer?: (callback: () => void, delayMs: number) => () => void;
     readonly signal?: AbortSignal;
     readonly stage?: string;
+    readonly wallGuard?: WallBudgetGuard;
   },
 ): Promise<string | undefined> {
   if (!threadId.trim()) return undefined;
   if (opts?.signal?.aborted) {
     throw new WaitAbortedError(threadId, opts.stage);
   }
-  const abortCtx = opts?.signal ? { signal: opts.signal, threadId, stage: opts.stage } : undefined;
+  opts?.wallGuard?.check();
+  const stageCtx =
+    opts?.signal || opts?.wallGuard
+      ? { signal: opts.signal, threadId, stage: opts.stage, wallGuard: opts.wallGuard }
+      : undefined;
   try {
     const msgRes = await raceWithShortTimeout(
       client.callTool("t3_thread_read", {
@@ -1105,7 +1134,7 @@ async function readLastAssistantMessage(
       CAP_RECOVERY_RPC_TIMEOUT_MS,
       "t3_thread_read(messages)",
       opts?.scheduleTimer,
-      abortCtx,
+      stageCtx,
     );
     const msgItems = Array.isArray((msgRes as { items?: unknown }).items)
       ? ((msgRes as { items: ReadonlyArray<unknown> }).items)
@@ -1115,7 +1144,9 @@ async function readLastAssistantMessage(
       return truncateUtf8Bytes(fromMessages, MAX_LAST_ASSISTANT_MESSAGE_BYTES);
     }
   } catch (err) {
-    if (err instanceof TokenExpiredError || err instanceof WaitAbortedError) throw err;
+    if (err instanceof CheckerCapExceededError || err instanceof TokenExpiredError || err instanceof WaitAbortedError) {
+      throw err;
+    }
     // Best-effort fallback to activity view below.
   }
 
@@ -1139,7 +1170,7 @@ async function readLastAssistantMessage(
         CAP_RECOVERY_RPC_TIMEOUT_MS,
         "t3_thread_read(activity)",
         opts?.scheduleTimer,
-        abortCtx,
+        stageCtx,
       );
       const actItems = Array.isArray((actRes as { items?: unknown }).items)
         ? ((actRes as { items: ReadonlyArray<unknown> }).items)
@@ -1186,7 +1217,9 @@ async function readLastAssistantMessage(
     const chosen = best?.text ?? firstWithoutPos;
     return chosen ? truncateUtf8Bytes(chosen, MAX_LAST_ASSISTANT_MESSAGE_BYTES) : undefined;
   } catch (err) {
-    if (err instanceof TokenExpiredError || err instanceof WaitAbortedError) throw err;
+    if (err instanceof CheckerCapExceededError || err instanceof TokenExpiredError || err instanceof WaitAbortedError) {
+      throw err;
+    }
     return undefined;
   }
 }
@@ -1385,20 +1418,39 @@ const TERMINAL_INTERRUPT_STATUSES = new Set([
   "idle",
 ]);
 
-const ACTIVE_CHECKER_STATUSES = new Set(["preparing", "queued", "starting", "running", "waiting"]);
 const CAP_RECOVERY_RPC_TIMEOUT_MS = 5_000;
 
+/**
+ * General rule ("every call inside a capped stage gets the remaining stage budget"):
+ * accepts an optional stage `wallGuard` alongside abort/per-RPC bounds so EVERY read or
+ * wait inside a capped checker attempt is automatically bounded by the remaining stage
+ * wall deadline and propagates `CheckerCapExceededError`.
+ */
 function raceWithShortTimeout<T>(
   promise: Promise<T>,
   timeoutMs: number,
   label: string,
   scheduleTimer?: (callback: () => void, delayMs: number) => () => void,
-  abortOpts?: { readonly signal?: AbortSignal; readonly threadId?: string; readonly stage?: string },
+  stageOpts?: {
+    readonly signal?: AbortSignal;
+    readonly threadId?: string;
+    readonly stage?: string;
+    readonly wallGuard?: WallBudgetGuard;
+  },
 ): Promise<T> {
-  if (abortOpts?.signal?.aborted) {
+  if (stageOpts?.signal?.aborted) {
     promise.catch(() => {});
-    return Promise.reject(new WaitAbortedError(abortOpts.threadId ?? "", abortOpts.stage));
+    return Promise.reject(new WaitAbortedError(stageOpts.threadId ?? "", stageOpts.stage));
   }
+  if (stageOpts?.wallGuard) {
+    try {
+      stageOpts.wallGuard.check();
+    } catch (capErr) {
+      promise.catch(() => {});
+      return Promise.reject(capErr);
+    }
+  }
+  const guarded = stageOpts?.wallGuard ? stageOpts.wallGuard.race(promise) : promise;
   const schedule =
     scheduleTimer ??
     ((cb: () => void, ms: number): (() => void) => {
@@ -1411,22 +1463,22 @@ function raceWithShortTimeout<T>(
       if (settled) return;
       settled = true;
       cancel();
-      promise.catch(() => {});
-      reject(new WaitAbortedError(abortOpts?.threadId ?? "", abortOpts?.stage));
+      guarded.catch(() => {});
+      reject(new WaitAbortedError(stageOpts?.threadId ?? "", stageOpts?.stage));
     };
     const cleanup = (): void => {
       cancel();
-      abortOpts?.signal?.removeEventListener("abort", onAbort);
+      stageOpts?.signal?.removeEventListener("abort", onAbort);
     };
     const cancel = schedule(() => {
       if (settled) return;
       settled = true;
-      abortOpts?.signal?.removeEventListener("abort", onAbort);
-      promise.catch(() => {});
+      stageOpts?.signal?.removeEventListener("abort", onAbort);
+      guarded.catch(() => {});
       reject(new Error(`${label} timed out after ${timeoutMs}ms.`));
     }, timeoutMs);
-    abortOpts?.signal?.addEventListener("abort", onAbort, { once: true });
-    promise.then(
+    stageOpts?.signal?.addEventListener("abort", onAbort, { once: true });
+    guarded.then(
       (value) => {
         if (settled) return;
         settled = true;
@@ -1610,12 +1662,8 @@ async function requestAndConfirmInterrupt(
       lastReadError = undefined;
       const effective = inspected.runStatus ?? inspected.threadStatus;
       lastEffective = effective;
-      if (
-        inspected.inspected &&
-        !inspected.activeRunId &&
-        effective !== undefined &&
-        !ACTIVE_CHECKER_STATUSES.has(effective)
-      ) {
+      // General rule ("unknown is not idle"): confirm stopped ONLY through the single shared idle classifier.
+      if (classifyThreadInspectionIdleState(inspected) === "idle") {
         return { interrupted: true };
       }
     } catch (inspectErr) {
@@ -2374,6 +2422,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
           scheduleTimer: params.scheduleTimer,
           signal: params.signal,
           stage: `checker:${role}`,
+          wallGuard,
         };
 
         const raceWithAbortAndWall = async <T>(call: Promise<T>): Promise<T> => {
@@ -2471,13 +2520,11 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
           } catch (waitErr) {
             if (waitErr instanceof ThreadStalledError && waitErr.idleMissingOutput) {
               const effectiveNoOutRunId = waitErr.runId ?? targetRunId;
-              const rejErr = await raceWithAbortAndWall(
-                readBestEffortSubmissionRejectionError(
-                  client,
-                  threadId!,
-                  effectiveNoOutRunId,
-                  diagnosticOpts,
-                ),
+              const rejErr = await readBestEffortSubmissionRejectionError(
+                client,
+                threadId!,
+                effectiveNoOutRunId,
+                diagnosticOpts,
               );
               throw new CheckerTurnNoOutputError(
                 `Checker '${role}' thread '${threadId}' ended its turn without an accepted t3_submit_output.`,
@@ -2495,13 +2542,11 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
           // as the sole source of truth for whether the checker submitted output. Validate every
           // non-null terminal receipt BEFORE consulting status to explain a missing receipt.
           if (waited.output === undefined || waited.output === null) {
-            const rejErr = await raceWithAbortAndWall(
-              readBestEffortSubmissionRejectionError(
-                client,
-                threadId!,
-                resolvedRunId,
-                diagnosticOpts,
-              ),
+            const rejErr = await readBestEffortSubmissionRejectionError(
+              client,
+              threadId!,
+              resolvedRunId,
+              diagnosticOpts,
             );
             const reason =
               typeof waited.status === "string" && waited.status !== "completed"
@@ -2591,16 +2636,12 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
             if (params.signal?.aborted) {
               throw new WaitAbortedError(threadId ?? clientRequestId, `checker:${role}`);
             }
-            const rec = await raceWithAbortAndWall(
-              reconcileCommittedRepairRun(client, threadId!, {
-                initialRunId: initialThreadRunId,
-                expectedRepairMessage: msg,
-                expectedRepairClientRequestId: repairCid,
-                scheduleTimer: params.scheduleTimer,
-                signal: params.signal,
-                stage: `checker:${role}`,
-              }),
-            );
+            const rec = await reconcileCommittedRepairRun(client, threadId!, {
+              initialRunId: initialThreadRunId,
+              expectedRepairMessage: msg,
+              expectedRepairClientRequestId: repairCid,
+              ...diagnosticOpts,
+            });
             if (rec.committed) {
               if (!rec.runId) {
                 throw new Error(
@@ -2715,14 +2756,12 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
           let baselineItemCount: number | undefined;
           let baselinePending = false;
           try {
-            const snap = await raceWithAbortAndWall(
-              raceWithShortTimeout(
-                inspectThreadStallState(client, threadId!, sentRunId),
-                CAP_RECOVERY_RPC_TIMEOUT_MS,
-                "t3_thread_read(repair-baseline)",
-                params.scheduleTimer,
-                params.signal ? { signal: params.signal, threadId: threadId!, stage: `checker:${role}` } : undefined,
-              ),
+            const snap = await raceWithShortTimeout(
+              inspectThreadStallState(client, threadId!, sentRunId),
+              CAP_RECOVERY_RPC_TIMEOUT_MS,
+              "t3_thread_read(repair-baseline)",
+              params.scheduleTimer,
+              { signal: params.signal, threadId: threadId!, stage: `checker:${role}`, wallGuard },
             );
             if (snap.itemCount !== undefined) {
               baselineItemCount = snap.itemCount;
@@ -2827,9 +2866,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
                 retainForResume = true;
                 throw new WaitAbortedError(threadId ?? clientRequestId, `checker:${role}`);
               }
-              const beforeRepairMsg = await raceWithAbortAndWall(
-                readLastAssistantMessage(client, threadId, diagnosticOpts),
-              );
+              const beforeRepairMsg = await readLastAssistantMessage(client, threadId, diagnosticOpts);
               if (params.signal?.aborted) {
                 retainForResume = true;
                 throw new WaitAbortedError(threadId ?? clientRequestId, `checker:${role}`);
@@ -2882,9 +2919,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
             }
             let lastAssistantMessage: string | undefined;
             try {
-              lastAssistantMessage = await raceWithAbortAndWall(
-                readLastAssistantMessage(client, threadId, diagnosticOpts),
-              );
+              lastAssistantMessage = await readLastAssistantMessage(client, threadId, diagnosticOpts);
             } catch (diagErr) {
               if (diagErr instanceof CheckerCapExceededError) {
                 throw diagErr;

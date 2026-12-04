@@ -37,6 +37,7 @@ import { buildRunReport, formatRunReportMarkdown, hashRunReport } from "./report
 import { CHECKER_ROLES, getCheckerOutputSchema } from "./schemas.ts";
 import {
   CheckerCapExceededError,
+  classifyThreadInspectionIdleState,
   McpClient,
   ThreadStalledError,
   TokenExpiredError,
@@ -7242,9 +7243,26 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       expect(contErr).toBeInstanceOf(CheckerCapExceededError);
       expect((contErr as CheckerCapExceededError).capKind).toBe("no_progress");
 
-      // 1a-R3c2: Failed t3_thread_read after a 'completed' wait timeout MUST NOT set idleMissingOutput=true
-      // (thread could still have active work): synthetic immediate timeout raises wait_timeout with idleMissingOutput=false
-      // (never triggering repair), and a real timed wait slice re-waits cleanly and accepts the output!
+      // 1a-R3c2 (General rule "unknown is not idle"): failed or status-less inspection classifies as "unknown"
+      // (never "idle"), so a failed t3_thread_read after a 'completed' wait timeout NEVER sets idleMissingOutput=true
+      // (synthetic timeout raises wait_timeout with idleMissingOutput=false; real wait slice re-waits cleanly)!
+      expect(classifyThreadInspectionIdleState({ inspected: false, pendingRequestCount: 0 })).toBe("unknown");
+      expect(classifyThreadInspectionIdleState({ inspected: true, pendingRequestCount: 0 })).toBe("unknown");
+      expect(
+        classifyThreadInspectionIdleState({
+          inspected: true,
+          pendingRequestCount: 0,
+          activeRunId: "r-active",
+          threadStatus: "completed",
+        }),
+      ).toBe("active");
+      expect(
+        classifyThreadInspectionIdleState({
+          inspected: true,
+          pendingRequestCount: 0,
+          threadStatus: "completed",
+        }),
+      ).toBe("idle");
       {
         const synFailClient = {
           async callTool<T = Record<string, unknown>>(name: string): Promise<T> {
