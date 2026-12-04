@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve as resolvePath } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -6,6 +6,8 @@ import {
   assembleBrief,
   buildLockedEntryPointBuilderSection,
   buildOwnerClarificationsSection,
+  SHARED_RUNNER_PROTOCOL_SNIPPET,
+  writeSharedContractBrief,
 } from "./brief.ts";
 import {
   CheckerCapCleanupError,
@@ -151,6 +153,7 @@ export interface BuildContext {
   readonly client: McpToolCaller;
   readonly existingThreadId?: string;
   readonly existingThreadRunId?: string;
+  readonly runtimeMode?: "auto" | "full-access";
   readonly lockedKeySpec?: LockedKeySpecRecord;
   readonly ownerClarifications?: ReadonlyArray<string>;
   readonly waitPollTimeoutMs?: number;
@@ -181,6 +184,7 @@ export interface PipelineFixContext {
   readonly clientRequestId?: string;
   readonly existingThreadId?: string;
   readonly existingThreadRunId?: string;
+  readonly runtimeMode?: "auto" | "full-access";
   readonly lockedKeySpec?: LockedKeySpecRecord;
   readonly waitPollTimeoutMs?: number;
   readonly onDispatched?: (info: { readonly threadId: string; readonly threadRunId?: string }) => void;
@@ -273,6 +277,7 @@ export interface GateRecordContext {
   readonly headSha: string;
   readonly prNumber?: number;
   readonly requestPath?: string;
+  readonly sharedFiles?: ReadonlyArray<string>;
   readonly lock: LockFile;
   readonly state: ReplayedRunState;
 }
@@ -533,7 +538,7 @@ async function runDefaultT3Build(ctx: BuildContext): Promise<BuildOutput> {
       projectId: ctx.projectId,
       modelSelection: ctx.lock.roles.builder,
       clientRequestId,
-      runtimeMode: "auto",
+      runtimeMode: ctx.runtimeMode ?? "full-access",
       workspaceStrategy: { type: "root" },
       outputSchema: BUILD_OUTPUT_SCHEMA,
       message: prompt,
@@ -1031,6 +1036,15 @@ export class ShellGateRecorder implements GateRecorder {
       }
       if (gradeMode === "oracle-grade" && ctx.requestPath?.trim()) {
         akArgs.push("--request-file", ctx.requestPath.trim());
+      }
+      if (gradeMode === "oracle-grade" && ctx.sharedFiles && ctx.sharedFiles.length > 0) {
+        const seenShared = new Set<string>(ctx.requestPath?.trim() ? [ctx.requestPath.trim()] : []);
+        for (const rawShared of ctx.sharedFiles) {
+          const trimmed = rawShared.trim();
+          if (!trimmed || seenShared.has(trimmed)) continue;
+          seenShared.add(trimmed);
+          akArgs.push("--shared-file", trimmed);
+        }
       }
       const requiredRules =
         plan && plan.requiredRules.length > 0
@@ -2187,6 +2201,17 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
               }
               const files = reqOpts?.oracleFiles ?? effectiveOracleFiles;
               const resPath = reqOpts?.resolutionsPath ?? existingResolutionsPath;
+              const existingSharedBrief = join(runPaths.runDir, "shared-brief.md");
+              const sharedFiles = keyStage.lockedSpec
+                ? [
+                    existsSync(existingSharedBrief)
+                      ? existingSharedBrief
+                      : writeSharedContractBrief(runPaths.runDir, {
+                          ...keyStage.lockedSpec,
+                          includeProtocolSnippet: false,
+                        }),
+                  ]
+                : undefined;
               return {
                 runId,
                 repoRoot,
@@ -2199,6 +2224,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                 ...(reqOpts?.seed ? { seed: reqOpts.seed } : {}),
                 ...(resPath ? { resolutionsPath: resPath } : {}),
                 requestPath: runPaths.requestPath,
+                ...(sharedFiles ? { sharedFiles } : {}),
                 trackedFiles: listExistingChangedFiles(repoRoot, baseSha, headSha),
                 attempt,
               };
@@ -3565,6 +3591,29 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         const buildOwnerClarifications = replay.state.stopResumptions
           .map((r) => r.answer)
           .filter((a): a is string => typeof a === "string" && a.trim().length > 0);
+        // Persist the shared contract & runner-protocol brief at build dispatch for new runs.
+        // Include SHARED_RUNNER_PROTOCOL_SNIPPET ONLY when recorded oracle briefs establish that both
+        // oracle authors actually received it (so upgrading between Phase 4b and build never masks unshared code).
+        if (replay.state.keyStage?.lockedSpec && !existingThreadId) {
+          const sharedBriefPath = join(runPaths.runDir, "shared-brief.md");
+          if (!existsSync(sharedBriefPath)) {
+            const briefsDir = join(runPaths.runDir, "briefs");
+            let bothOraclesSawSnippet = false;
+            if (existsSync(briefsDir)) {
+              const briefNames = readdirSync(briefsDir);
+              const oracleABriefs = briefNames.filter((n) => n.startsWith("key-writer-a-oracle-") && n.endsWith(".md"));
+              const oracleBBriefs = briefNames.filter((n) => n.startsWith("key-writer-b-oracle-") && n.endsWith(".md"));
+              const hasSnippet = (names: string[]): boolean =>
+                names.length > 0 &&
+                names.some((n) => readFileSync(join(briefsDir, n), "utf8").includes(SHARED_RUNNER_PROTOCOL_SNIPPET));
+              bothOraclesSawSnippet = hasSnippet(oracleABriefs) && hasSnippet(oracleBBriefs);
+            }
+            writeSharedContractBrief(runPaths.runDir, {
+              ...replay.state.keyStage.lockedSpec,
+              includeProtocolSnippet: bothOraclesSawSnippet,
+            });
+          }
+        }
         const built = await buildRunner({
           runId,
           runDir: runPaths.runDir,
@@ -3579,6 +3628,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           client,
           existingThreadId,
           existingThreadRunId,
+          runtimeMode: replay.state.pipelineMode === "full" ? "full-access" : "auto",
           ...(replay.state.keyStage?.lockedSpec ? { lockedKeySpec: replay.state.keyStage.lockedSpec } : {}),
           ...(buildOwnerClarifications.length > 0 ? { ownerClarifications: buildOwnerClarifications } : {}),
           ...(opts.waitPollTimeoutMs !== undefined ? { waitPollTimeoutMs: opts.waitPollTimeoutMs } : {}),
@@ -4258,6 +4308,17 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
               if (effectiveGateRecorder && replay.state.gateReceipts?.headSha !== currentHeadSha) {
                 const { preflight } = await ensureMcp("merge");
                 const latestState = replayJournal(runPaths.journalPath).state;
+                const existingSharedBrief = join(runPaths.runDir, "shared-brief.md");
+                const sharedFiles = latestState.keyStage?.lockedSpec
+                  ? [
+                      existsSync(existingSharedBrief)
+                        ? existingSharedBrief
+                        : writeSharedContractBrief(runPaths.runDir, {
+                            ...latestState.keyStage.lockedSpec,
+                            includeProtocolSnippet: false,
+                          }),
+                    ]
+                  : undefined;
                 const receipts = await effectiveGateRecorder.recordAll({
                   runId,
                   repoRoot,
@@ -4267,6 +4328,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                   headSha: currentHeadSha,
                   prNumber: prRec.number,
                   requestPath: runPaths.requestPath,
+                  ...(sharedFiles ? { sharedFiles } : {}),
                   lock: preflight.lock!,
                   state: latestState,
                 });
@@ -4378,6 +4440,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           threadId: err.threadId,
           ...(err.runId ? { threadRunId: err.runId } : {}),
           pendingRequestCount: err.pendingRequestCount,
+          ...(err.pendingRequests && err.pendingRequests.length > 0 ? { pendingRequests: err.pendingRequests } : {}),
           ...(err.threadStatus ? { threadStatus: err.threadStatus } : {}),
         });
       }

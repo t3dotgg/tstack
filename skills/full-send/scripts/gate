@@ -721,7 +721,8 @@ def cmd_record(args: argparse.Namespace) -> int:
                     or getattr(args, 'oracle_files', None)
                     or getattr(args, 'seed', None) is not None
                     or getattr(args, 'resolutions', None) is not None
-                    or getattr(args, 'request_file', None) is not None):
+                    or getattr(args, 'request_file', None) is not None
+                    or getattr(args, 'shared_file', None) is not None):
                 die('pass either --skip-reason or grading flags, not both')
             reason = args.skip_reason.strip()
             if not reason:
@@ -745,6 +746,12 @@ def cmd_record(args: argparse.Namespace) -> int:
                 die('--request-file is only valid with --grade-mode oracle-grade')
             if not args.request_file.strip():
                 die('--request-file must be non-empty')
+        if getattr(args, 'shared_file', None) is not None:
+            if grade_mode != 'oracle-grade':
+                die('--shared-file is only valid with --grade-mode oracle-grade')
+            for sf in args.shared_file:
+                if not sf.strip():
+                    die('--shared-file must be non-empty')
         if getattr(args, 'seed', None) is not None:
             if grade_mode not in ('oracle-grade', 'old-code-grade'):
                 die('--seed is only valid with --grade-mode oracle-grade or old-code-grade')
@@ -796,6 +803,8 @@ def cmd_record(args: argparse.Namespace) -> int:
                 grade_cmd += ['--resolutions', args.resolutions]
             if getattr(args, 'request_file', None):
                 grade_cmd += ['--request-file', args.request_file]
+            for sf in (getattr(args, 'shared_file', None) or []):
+                grade_cmd += ['--shared-file', sf]
             if getattr(args, 'require_rules', None):
                 grade_cmd += ['--require-rules', args.require_rules]
             if args.files:
@@ -1515,6 +1524,7 @@ def main(argv: list[str] | None = None) -> int:
     ra.add_argument('--seed', help='explicit draw seed passed to keytool.py (oracle-grade / old-code-grade mode)')
     ra.add_argument('--resolutions', help='path to arbiter oracle-disagreement resolutions JSON (oracle-grade mode)')
     ra.add_argument('--request-file', help='path to run request text file passed to keytool.py for copy-check masking (oracle-grade mode)')
+    ra.add_argument('--shared-file', action='append', default=None, help='repeatable path to shared brief/spec file passed to keytool.py for copy-check masking (oracle-grade mode)')
     ra.add_argument('--require-rules', help='comma-separated contract rule IDs that inputs must cover (oracle-grade / old-code-grade)')
     ra.add_argument('--runner', help='deterministic JSON runner command passed to keytool.py')
     ra.add_argument('--files', nargs='+', help='tracked repo files covered by the answer-key grade')

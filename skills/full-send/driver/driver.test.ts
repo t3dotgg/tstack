@@ -907,196 +907,212 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
     },
   ];
 
-  async function verifySigkillAcrossAllCheckpoints(truncateTail: boolean): Promise<void> {
-    const requestBytes = Buffer.from("Implement deterministic crash recovery across every transition.\n", "utf8");
-    const independentDigest = expectedSha256(requestBytes);
+  const SIGKILL_REQUEST_BYTES = Buffer.from(
+    "Implement deterministic crash recovery across every transition.\n",
+    "utf8",
+  );
+  const SIGKILL_INDEPENDENT_DIGEST = expectedSha256(SIGKILL_REQUEST_BYTES);
+  const SIGKILL_BASELINE_COMPLETED_STAGES = ["intake", "issue", "preflight", "ready"] as const;
 
-    const baseDir = join(tmpDir, `sigkill-baseline-${truncateTail ? "trunc" : "clean"}`);
+  async function verifySigkillBaseline(tag: string): Promise<void> {
+    const baseDir = join(tmpDir, `sigkill-baseline-${tag}`);
     mkdirSync(baseDir, { recursive: true });
     const baseGhDb = join(baseDir, "gh-db.json");
     const baseGh = createFakeGhScript(baseDir, baseGhDb);
     const baselineServer = startFakeT3Server({ defaultOutput: { status: "ready" } });
-    const baselineStateDir = join(baseDir, "state");
-    const baselineInit = initializeRun({
-      requestBytes,
-      repoRoot: repoDir,
-      projectId: TEST_PROJECT_ID,
-      stateDir: baselineStateDir,
-    });
-    const baselineFinal = await runDriver(baselineInit.runId, {
-      stateDir: baselineStateDir,
-      mcpUrl: baselineServer.mcpUrl,
-      token: baselineServer.token,
-      issueFiler: new GhIssueFiler({ ghBin: baseGh }),
-    });
-    expect(baselineFinal.status).toBe("completed");
-    expect(baselineFinal.completedStages).toEqual(["intake", "issue", "preflight", "ready"]);
-    expect(baselineFinal.requestSha256).toBe(independentDigest);
-    expect(readGhCreateCalls(baseGhDb)).toBe(1);
-    expect(baselineServer.launchedThreads.length).toBe(1);
-    baselineServer.stop();
-
-    for (const spec of CHECKPOINT_SPECS) {
-      const { checkpoint } = spec;
-      const caseDir = join(
-        tmpDir,
-        `sigkill-${checkpoint.replace(/:/gu, "-")}-${truncateTail ? "trunc" : "clean"}`,
-      );
-      mkdirSync(caseDir, { recursive: true });
-      const ghDbPath = join(caseDir, "gh-db.json");
-      const fakeGh = createFakeGhScript(caseDir, ghDbPath);
-      const stateDir = join(caseDir, "state");
-      const fakeT3 = startFakeT3Server({ defaultOutput: { status: "ready" } });
-
-      try {
-        const init = initializeRun({
-          requestBytes,
-          repoRoot: repoDir,
-          projectId: TEST_PROJECT_ID,
-          stateDir,
-        });
-        const killedWorkerPid = await spawnAndSigkillAtCheckpoint({
-          runId: init.runId,
-          stateDir,
-          journalPath: init.runPaths.journalPath,
-          lockPath: init.runPaths.lockPath,
-          mcpUrl: fakeT3.mcpUrl,
-          token: fakeT3.token,
-          fakeGh,
-          stopAt: checkpoint,
-          beforeKillAssert: (workerPid) => {
-            expect(readRawJournalRecords(init.runPaths.journalPath)).toEqual(
-              expectedRawRecords(init.runId, spec.expectedEvents, [workerPid]),
-            );
-            expect(readGhCreateCalls(ghDbPath)).toBe(spec.expectedIssueCreates);
-            expect(fakeT3.launchedThreads.length).toBe(spec.expectedLaunchedThreads);
-            expect(fakeT3.calls.map((c) => c.toolName)).toEqual([...spec.expectedMcpTools]);
-          },
-        });
-
-        const committedPrefixBytes = readFileSync(init.runPaths.journalPath);
-        if (truncateTail) {
-          appendFileSync(init.runPaths.journalPath, '{"seq":999,"ts":"2026-12-03T12:00:00Z","type":"trun');
-        }
-
-        // Pure deterministic replay matches complete expected action, transitionIds, and is identical across calls.
-        const replayA = replayJournal(init.runPaths.journalPath);
-        const replayB = replayJournal(init.runPaths.journalPath);
-        expect(replayA.nextAction).toEqual(replayB.nextAction);
-        expect(replayA.state).toEqual(replayB.state);
-        expect(replayA.truncatedTail).toBe(truncateTail);
-        expect(
-          replayA.entries.map((e) => ({
-            seq: e.seq,
-            runId: e.runId,
-            type: e.type,
-            stage: e.stage,
-            transitionId: e.transitionId,
-            ...(e.type === "worker_started" ? { workerPid: e.payload.pid as number } : {}),
-          })),
-        ).toEqual(expectedRawRecords(init.runId, spec.expectedEvents, [killedWorkerPid]));
-
-        if (spec.expectedNextAction.kind === "finalize_run") {
-          expect(replayA.nextAction).toEqual({
-            kind: "finalize_run",
-            transitionId: `${init.runId}:complete`,
-          });
-        } else {
-          const launched = fakeT3.launchedThreads[0];
-          const expectedProgress =
-            checkpoint === "after_created:issue" || checkpoint === "after_side_effect:issue"
-              ? {
-                  progress: {
-                    phase: "created",
-                    number: 41,
-                    url: "https://github.com/BrettHamlin/tstack/issues/41",
-                  },
-                }
-              : checkpoint === "after_progress:ready" || checkpoint === "after_side_effect:ready"
-                ? {
-                    progress: {
-                      threadId: launched!.threadId,
-                      threadRunId: launched!.runId,
-                      clientRequestId: `fullsend:${init.runId}:ready`,
-                    },
-                  }
-                : {};
-          expect(replayA.nextAction).toEqual({
-            kind: "run_stage",
-            stage: spec.expectedNextAction.stage,
-            transitionId: `${init.runId}:${spec.expectedNextAction.stage}:1`,
-            clientRequestId: `fullsend:${init.runId}:${spec.expectedNextAction.stage}`,
-            attempt: 1,
-            recovering: spec.expectedNextAction.recovering,
-            ...expectedProgress,
-          });
-        }
-
-        // Resume acquires kernel flock, repairs truncated tail, and completes without duplicate side effects.
-        const resumed = await runDriver(init.runId, {
-          stateDir,
-          mcpUrl: fakeT3.mcpUrl,
-          token: fakeT3.token,
-          issueFiler: new GhIssueFiler({ ghBin: fakeGh }),
-        });
-        expect(resumed.status).toBe("completed");
-        expect(resumed.completedStages).toEqual(baselineFinal.completedStages);
-        expect(resumed.requestSha256).toBe(independentDigest);
-        expect(resumed.baseSha).toBe(baseSha);
-        expect(resumed.projectId).toBe(TEST_PROJECT_ID);
-        expect(resumed.issue?.bodySha256).toBe(independentDigest);
-        expect(resumed.ready).toEqual({
-          threadId: fakeT3.launchedThreads[0]!.threadId,
-          threadRunId: fakeT3.launchedThreads[0]!.runId,
-          clientRequestId: `fullsend:${init.runId}:ready`,
-          status: "completed",
-          output: { status: "ready" },
-        });
-        expect(isRunLockHeld(init.runPaths.lockPath)).toBe(false);
-
-        const ghDb = JSON.parse(readFileSync(ghDbPath, "utf8")) as { create_calls: number; issues: unknown[] };
-        expect(ghDb.create_calls).toBe(1);
-        expect(ghDb.issues.length).toBe(1);
-        expect(fakeT3.launchedThreads.length).toBe(1);
-        expect(fakeT3.launchedThreads[0]!.projectId).toBe(TEST_PROJECT_ID);
-        const expectedWaitCalls = checkpoint === "after_side_effect:ready" ? 2 : 1;
-        assertWaitTargetedLaunchedRun(fakeT3.calls, fakeT3.launchedThreads[0]!, expectedWaitCalls);
-        const resumedJournalBytes = readFileSync(init.runPaths.journalPath);
-        expect(resumedJournalBytes.subarray(0, committedPrefixBytes.length).equals(committedPrefixBytes)).toBe(true);
-        expect(readRawJournalRecords(init.runPaths.journalPath)).toEqual(
-          expectedRawRecords(init.runId, expectedPostRecoveryEvents(spec.expectedEvents), [
-            killedWorkerPid,
-            process.pid,
-          ]),
-        );
-
-        // Resuming an already completed run is an idempotent no-op (journal stays byte-for-byte identical, zero new T3 calls).
-        const journalBeforeSecondResume = readFileSync(init.runPaths.journalPath);
-        const callsBeforeSecondResume = fakeT3.calls.length;
-        const secondResume = await runDriver(init.runId, {
-          stateDir,
-          mcpUrl: fakeT3.mcpUrl,
-          token: fakeT3.token,
-          issueFiler: new GhIssueFiler({ ghBin: fakeGh }),
-        });
-        expect(secondResume).toEqual(resumed);
-        expect(fakeT3.calls.length).toBe(callsBeforeSecondResume);
-        expect(readFileSync(init.runPaths.journalPath).equals(journalBeforeSecondResume)).toBe(true);
-        expect(readGhCreateCalls(ghDbPath)).toBe(1);
-        expect(fakeT3.launchedThreads.length).toBe(1);
-      } finally {
-        fakeT3.stop();
-      }
+    try {
+      const baselineStateDir = join(baseDir, "state");
+      const baselineInit = initializeRun({
+        requestBytes: SIGKILL_REQUEST_BYTES,
+        repoRoot: repoDir,
+        projectId: TEST_PROJECT_ID,
+        stateDir: baselineStateDir,
+      });
+      const baselineFinal = await runDriver(baselineInit.runId, {
+        stateDir: baselineStateDir,
+        mcpUrl: baselineServer.mcpUrl,
+        token: baselineServer.token,
+        issueFiler: new GhIssueFiler({ ghBin: baseGh }),
+      });
+      expect(baselineFinal.status).toBe("completed");
+      expect(baselineFinal.completedStages).toEqual([...SIGKILL_BASELINE_COMPLETED_STAGES]);
+      expect(baselineFinal.requestSha256).toBe(SIGKILL_INDEPENDENT_DIGEST);
+      expect(readGhCreateCalls(baseGhDb)).toBe(1);
+      expect(baselineServer.launchedThreads.length).toBe(1);
+    } finally {
+      baselineServer.stop();
     }
   }
 
-  test("planted SIGKILL of a separate worker at EVERY transition reclaims flock and executes side effects at most once", async () => {
-    await verifySigkillAcrossAllCheckpoints(false);
+  async function verifySigkillAtCheckpoint(
+    spec: (typeof CHECKPOINT_SPECS)[number],
+    truncateTail: boolean,
+  ): Promise<void> {
+    const { checkpoint } = spec;
+    const caseDir = join(
+      tmpDir,
+      `sigkill-${checkpoint.replace(/:/gu, "-")}-${truncateTail ? "trunc" : "clean"}`,
+    );
+    mkdirSync(caseDir, { recursive: true });
+    const ghDbPath = join(caseDir, "gh-db.json");
+    const fakeGh = createFakeGhScript(caseDir, ghDbPath);
+    const stateDir = join(caseDir, "state");
+    const fakeT3 = startFakeT3Server({ defaultOutput: { status: "ready" } });
+
+    try {
+      const init = initializeRun({
+        requestBytes: SIGKILL_REQUEST_BYTES,
+        repoRoot: repoDir,
+        projectId: TEST_PROJECT_ID,
+        stateDir,
+      });
+      const killedWorkerPid = await spawnAndSigkillAtCheckpoint({
+        runId: init.runId,
+        stateDir,
+        journalPath: init.runPaths.journalPath,
+        lockPath: init.runPaths.lockPath,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        fakeGh,
+        stopAt: checkpoint,
+        beforeKillAssert: (workerPid) => {
+          expect(readRawJournalRecords(init.runPaths.journalPath)).toEqual(
+            expectedRawRecords(init.runId, spec.expectedEvents, [workerPid]),
+          );
+          expect(readGhCreateCalls(ghDbPath)).toBe(spec.expectedIssueCreates);
+          expect(fakeT3.launchedThreads.length).toBe(spec.expectedLaunchedThreads);
+          expect(fakeT3.calls.map((c) => c.toolName)).toEqual([...spec.expectedMcpTools]);
+        },
+      });
+
+      const committedPrefixBytes = readFileSync(init.runPaths.journalPath);
+      if (truncateTail) {
+        appendFileSync(init.runPaths.journalPath, '{"seq":999,"ts":"2026-12-03T12:00:00Z","type":"trun');
+      }
+
+      // Pure deterministic replay matches complete expected action, transitionIds, and is identical across calls.
+      const replayA = replayJournal(init.runPaths.journalPath);
+      const replayB = replayJournal(init.runPaths.journalPath);
+      expect(replayA.nextAction).toEqual(replayB.nextAction);
+      expect(replayA.state).toEqual(replayB.state);
+      expect(replayA.truncatedTail).toBe(truncateTail);
+      expect(
+        replayA.entries.map((e) => ({
+          seq: e.seq,
+          runId: e.runId,
+          type: e.type,
+          stage: e.stage,
+          transitionId: e.transitionId,
+          ...(e.type === "worker_started" ? { workerPid: e.payload.pid as number } : {}),
+        })),
+      ).toEqual(expectedRawRecords(init.runId, spec.expectedEvents, [killedWorkerPid]));
+
+      if (spec.expectedNextAction.kind === "finalize_run") {
+        expect(replayA.nextAction).toEqual({
+          kind: "finalize_run",
+          transitionId: `${init.runId}:complete`,
+        });
+      } else {
+        const launched = fakeT3.launchedThreads[0];
+        const expectedProgress =
+          checkpoint === "after_created:issue" || checkpoint === "after_side_effect:issue"
+            ? {
+                progress: {
+                  phase: "created",
+                  number: 41,
+                  url: "https://github.com/BrettHamlin/tstack/issues/41",
+                },
+              }
+            : checkpoint === "after_progress:ready" || checkpoint === "after_side_effect:ready"
+              ? {
+                  progress: {
+                    threadId: launched!.threadId,
+                    threadRunId: launched!.runId,
+                    clientRequestId: `fullsend:${init.runId}:ready`,
+                  },
+                }
+              : {};
+        expect(replayA.nextAction).toEqual({
+          kind: "run_stage",
+          stage: spec.expectedNextAction.stage,
+          transitionId: `${init.runId}:${spec.expectedNextAction.stage}:1`,
+          clientRequestId: `fullsend:${init.runId}:${spec.expectedNextAction.stage}`,
+          attempt: 1,
+          recovering: spec.expectedNextAction.recovering,
+          ...expectedProgress,
+        });
+      }
+
+      // Resume acquires kernel flock, repairs truncated tail, and completes without duplicate side effects.
+      const resumed = await runDriver(init.runId, {
+        stateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        issueFiler: new GhIssueFiler({ ghBin: fakeGh }),
+      });
+      expect(resumed.status).toBe("completed");
+      expect(resumed.completedStages).toEqual([...SIGKILL_BASELINE_COMPLETED_STAGES]);
+      expect(resumed.requestSha256).toBe(SIGKILL_INDEPENDENT_DIGEST);
+      expect(resumed.baseSha).toBe(baseSha);
+      expect(resumed.projectId).toBe(TEST_PROJECT_ID);
+      expect(resumed.issue?.bodySha256).toBe(SIGKILL_INDEPENDENT_DIGEST);
+      expect(resumed.ready).toEqual({
+        threadId: fakeT3.launchedThreads[0]!.threadId,
+        threadRunId: fakeT3.launchedThreads[0]!.runId,
+        clientRequestId: `fullsend:${init.runId}:ready`,
+        status: "completed",
+        output: { status: "ready" },
+      });
+      expect(isRunLockHeld(init.runPaths.lockPath)).toBe(false);
+
+      const ghDb = JSON.parse(readFileSync(ghDbPath, "utf8")) as { create_calls: number; issues: unknown[] };
+      expect(ghDb.create_calls).toBe(1);
+      expect(ghDb.issues.length).toBe(1);
+      expect(fakeT3.launchedThreads.length).toBe(1);
+      expect(fakeT3.launchedThreads[0]!.projectId).toBe(TEST_PROJECT_ID);
+      const expectedWaitCalls = checkpoint === "after_side_effect:ready" ? 2 : 1;
+      assertWaitTargetedLaunchedRun(fakeT3.calls, fakeT3.launchedThreads[0]!, expectedWaitCalls);
+      const resumedJournalBytes = readFileSync(init.runPaths.journalPath);
+      expect(resumedJournalBytes.subarray(0, committedPrefixBytes.length).equals(committedPrefixBytes)).toBe(true);
+      expect(readRawJournalRecords(init.runPaths.journalPath)).toEqual(
+        expectedRawRecords(init.runId, expectedPostRecoveryEvents(spec.expectedEvents), [
+          killedWorkerPid,
+          process.pid,
+        ]),
+      );
+
+      // Resuming an already completed run is an idempotent no-op (journal stays byte-for-byte identical, zero new T3 calls).
+      const journalBeforeSecondResume = readFileSync(init.runPaths.journalPath);
+      const callsBeforeSecondResume = fakeT3.calls.length;
+      const secondResume = await runDriver(init.runId, {
+        stateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        issueFiler: new GhIssueFiler({ ghBin: fakeGh }),
+      });
+      expect(secondResume).toEqual(resumed);
+      expect(fakeT3.calls.length).toBe(callsBeforeSecondResume);
+      expect(readFileSync(init.runPaths.journalPath).equals(journalBeforeSecondResume)).toBe(true);
+      expect(readGhCreateCalls(ghDbPath)).toBe(1);
+      expect(fakeT3.launchedThreads.length).toBe(1);
+    } finally {
+      fakeT3.stop();
+    }
+  }
+
+  test("SIGKILL baseline run completes deterministically with exact side effects and digest", async () => {
+    await verifySigkillBaseline("clean");
   });
 
-  test("planted SIGKILL at EVERY transition with a truncated trailing journal line recovers cleanly with at-most-once side effects", async () => {
-    await verifySigkillAcrossAllCheckpoints(true);
-  });
+  for (const spec of CHECKPOINT_SPECS) {
+    test(`planted SIGKILL at ${spec.checkpoint} reclaims flock and executes side effects at most once`, async () => {
+      await verifySigkillAtCheckpoint(spec, false);
+    });
+
+    test(`planted SIGKILL at ${spec.checkpoint} with a truncated trailing journal line recovers cleanly with at-most-once side effects`, async () => {
+      await verifySigkillAtCheckpoint(spec, true);
+    });
+  }
 
   test("SIGKILL right after t3_thread_launch succeeded on server (before progress journaled) deduplicates via clientRequestId", async () => {
     const caseDir = join(tmpDir, "sigkill-launch-dedup");

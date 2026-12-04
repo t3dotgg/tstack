@@ -596,11 +596,19 @@ export async function launchGuardedThread(
 
 export type StallReason = "stalled_on_approval" | "wait_timeout";
 
+export interface PendingRequestDetail {
+  readonly id?: string;
+  readonly kind: "question" | "approval" | "unknown";
+  readonly title?: string;
+  readonly detail?: string;
+}
+
 export interface ThreadStalledErrorInit {
   readonly stopReason: StallReason;
   readonly threadId: string;
   readonly runId?: string;
   readonly pendingRequestCount: number;
+  readonly pendingRequests?: ReadonlyArray<PendingRequestDetail>;
   readonly threadStatus?: string;
   readonly stage?: string;
   readonly idleMissingOutput?: boolean;
@@ -613,6 +621,7 @@ export class ThreadStalledError extends Error {
   readonly threadId: string;
   readonly runId?: string;
   readonly pendingRequestCount: number;
+  readonly pendingRequests?: ReadonlyArray<PendingRequestDetail>;
   readonly threadStatus?: string;
   readonly stage?: string;
   readonly idleMissingOutput: boolean;
@@ -625,6 +634,7 @@ export class ThreadStalledError extends Error {
     this.threadId = init.threadId;
     this.runId = init.runId;
     this.pendingRequestCount = init.pendingRequestCount;
+    this.pendingRequests = init.pendingRequests && init.pendingRequests.length > 0 ? [...init.pendingRequests] : undefined;
     this.threadStatus = init.threadStatus;
     this.stage = init.stage;
     this.idleMissingOutput = init.idleMissingOutput === true;
@@ -807,6 +817,330 @@ export async function inspectThreadStallState(
     ...(activeRunId ? { activeRunId } : {}),
     ...(itemCount !== undefined ? { itemCount } : {}),
     inspected: true,
+  };
+}
+
+function summarizePendingRequestDetails(details: ReadonlyArray<PendingRequestDetail>): string {
+  if (details.length === 0) return "";
+  const parts = details.map((d) => {
+    const label = [d.kind, d.id ? `#${d.id}` : undefined].filter(Boolean).join(" ");
+    const text = [d.title, d.detail].filter(Boolean).join(": ").slice(0, 180);
+    return text ? `[${label}] ${text}` : `[${label}]`;
+  });
+  return ` Pending details: ${parts.join("; ")}.`;
+}
+
+const ACTIONABLE_PENDING_ITEM_STATUSES = new Set([
+  "pending",
+  "waiting",
+  "open",
+  "active",
+  "requested",
+  "awaiting_approval",
+  "awaiting_input",
+]);
+
+function extractPendingQuestionDetail(
+  rec: Record<string, unknown>,
+  fallbackId?: string,
+): PendingRequestDetail | undefined {
+  const id =
+    readOptionalTrimmedString(rec.requestId) ??
+    readOptionalTrimmedString(rec.id) ??
+    fallbackId;
+  let title =
+    readOptionalTrimmedString(rec.title) ??
+    readOptionalTrimmedString(rec.summary) ??
+    readOptionalTrimmedString(rec.question);
+  let detail =
+    readOptionalTrimmedString(rec.prompt) ??
+    readOptionalTrimmedString(rec.text) ??
+    readOptionalTrimmedString(rec.command);
+  if (!title && Array.isArray(rec.questions)) {
+    const firstQ = rec.questions.find(
+      (q): q is Record<string, unknown> => typeof q === "object" && q !== null && !Array.isArray(q),
+    );
+    if (firstQ) {
+      title =
+        readOptionalTrimmedString(firstQ.header) ??
+        readOptionalTrimmedString(firstQ.title) ??
+        readOptionalTrimmedString(firstQ.question);
+      if (!detail) {
+        detail = readOptionalTrimmedString(firstQ.question) ?? readOptionalTrimmedString(firstQ.prompt);
+      }
+    }
+  }
+  const rawKind = (readOptionalTrimmedString(rec.kind) ?? readOptionalTrimmedString(rec.type) ?? "").toLowerCase();
+  const kind: PendingRequestDetail["kind"] =
+    rawKind.includes("approval") || rawKind.includes("permission")
+      ? "approval"
+      : rawKind.includes("question") || rawKind === ""
+        ? "question"
+        : "unknown";
+  if (!id && !title && !detail) return undefined;
+  return {
+    ...(id ? { id } : {}),
+    kind,
+    ...(title ? { title: title.slice(0, 200) } : {}),
+    ...(detail && detail !== title ? { detail: detail.slice(0, 300) } : {}),
+  };
+}
+
+function pendingQuestionSignatures(
+  item: PendingRequestDetail,
+  rawQuestions?: ReadonlyArray<unknown>,
+): ReadonlyArray<string> {
+  const sigs: string[] = [];
+  if (rawQuestions && rawQuestions.length > 0) {
+    const normalized = rawQuestions.map((q) => {
+      if (typeof q === "object" && q !== null && !Array.isArray(q)) {
+        const rec = q as Record<string, unknown>;
+        return [
+          (readOptionalTrimmedString(rec.header) ?? "").toLowerCase(),
+          (readOptionalTrimmedString(rec.title) ?? "").toLowerCase(),
+          (readOptionalTrimmedString(rec.question) ?? "").toLowerCase(),
+          (readOptionalTrimmedString(rec.prompt) ?? "").toLowerCase(),
+        ];
+      }
+      return [String(q).trim().toLowerCase()];
+    });
+    sigs.push(`questions|${JSON.stringify(normalized)}`);
+  }
+  if ((!rawQuestions || rawQuestions.length <= 1) && (item.title || item.detail)) {
+    sigs.push(`${item.kind}|${(item.title ?? "").trim().toLowerCase()}|${(item.detail ?? "").trim().toLowerCase()}`);
+  }
+  return sigs;
+}
+
+export interface PendingRequestInspection {
+  readonly pendingRequests: ReadonlyArray<PendingRequestDetail>;
+  readonly observedPendingCount: number;
+}
+
+/**
+ * Best-effort inspection of pending approvals / questions on a stalled thread so `run_stopped`
+ * journals actionable request details without ever blocking or masking `stalled_on_approval`.
+ */
+export async function inspectPendingRequestDetails(
+  client: McpToolCaller,
+  threadId: string,
+  runId?: string,
+): Promise<PendingRequestInspection> {
+  const details: PendingRequestDetail[] = [];
+  let observedPendingCount = 0;
+  const seenIds = new Set<string>();
+  const seenPendingRequestSignatures = new Set<string>();
+  const pushUnique = (
+    item: PendingRequestDetail,
+    opts?: {
+      readonly extraIds?: ReadonlyArray<string>;
+      readonly rawQuestions?: ReadonlyArray<unknown>;
+      readonly dedupeByPendingSignature?: boolean;
+    },
+  ): void => {
+    if (details.length >= 5) return;
+    if (item.id && seenIds.has(item.id)) return;
+    if (opts?.extraIds?.some((eid) => seenIds.has(eid))) return;
+    const sigs = pendingQuestionSignatures(item, opts?.rawQuestions);
+    if (opts?.dedupeByPendingSignature && sigs.some((sig) => seenPendingRequestSignatures.has(sig))) return;
+    if (item.id) seenIds.add(item.id);
+    if (opts?.extraIds) {
+      for (const eid of opts.extraIds) {
+        if (eid) seenIds.add(eid);
+      }
+    }
+    if (!opts?.dedupeByPendingSignature) {
+      for (const sig of sigs) seenPendingRequestSignatures.add(sig);
+    }
+    details.push(item);
+  };
+
+  try {
+    const listed = await client.callTool("t3_pending_request", { action: "list", threadId });
+    const rawList: unknown[] = [];
+    if (Array.isArray(listed.requestIds)) rawList.push(...listed.requestIds);
+    if (Array.isArray(listed.requests)) rawList.push(...listed.requests);
+    if (Array.isArray(listed.pendingRequests)) rawList.push(...listed.pendingRequests);
+    if (Array.isArray(listed.items)) rawList.push(...listed.items);
+
+    for (const entry of rawList) {
+      if (details.length >= 5) break;
+      if (typeof entry === "string" && entry.trim()) {
+        const reqId = entry.trim();
+        if (seenIds.has(reqId)) continue;
+        let readItem: PendingRequestDetail | undefined;
+        let readQuestions: ReadonlyArray<unknown> | undefined;
+        try {
+          const readRes = await client.callTool("t3_pending_request", {
+            action: "read",
+            threadId,
+            requestId: reqId,
+          });
+          const nested =
+            typeof readRes.request === "object" && readRes.request !== null && !Array.isArray(readRes.request)
+              ? (readRes.request as Record<string, unknown>)
+              : readRes;
+          if (Array.isArray(nested.questions)) readQuestions = nested.questions;
+          readItem = extractPendingQuestionDetail(nested, reqId);
+        } catch (readErr) {
+          if (
+            readErr instanceof TokenExpiredError ||
+            readErr instanceof WaitAbortedError ||
+            readErr instanceof CheckerCapExceededError
+          ) {
+            throw readErr;
+          }
+        }
+        pushUnique(readItem ?? { id: reqId, kind: "question" }, { rawQuestions: readQuestions });
+      } else if (typeof entry === "object" && entry !== null && !Array.isArray(entry)) {
+        const rec = entry as Record<string, unknown>;
+        const extracted = extractPendingQuestionDetail(rec);
+        if (extracted) {
+          pushUnique(extracted, {
+            rawQuestions: Array.isArray(rec.questions) ? rec.questions : undefined,
+          });
+        }
+      }
+    }
+  } catch (err) {
+    if (
+      err instanceof TokenExpiredError ||
+      err instanceof WaitAbortedError ||
+      err instanceof CheckerCapExceededError
+    ) {
+      throw err;
+    }
+  }
+
+  try {
+    const activity = await client.callTool("t3_thread_read", {
+      threadId,
+      view: "activity",
+      limit: 25,
+    });
+    const nestedThread =
+      typeof activity.thread === "object" && activity.thread !== null && !Array.isArray(activity.thread)
+        ? (activity.thread as Record<string, unknown>)
+        : undefined;
+    const rawPendingCount =
+      typeof nestedThread?.pendingRequestCount === "number"
+        ? nestedThread.pendingRequestCount
+        : typeof activity.pendingRequestCount === "number"
+          ? activity.pendingRequestCount
+          : 0;
+    if (Number.isInteger(rawPendingCount) && rawPendingCount > observedPendingCount) {
+      observedPendingCount = rawPendingCount;
+    }
+    const items = Array.isArray(activity.items) ? activity.items : [];
+    for (const entry of items) {
+      if (details.length >= 5) break;
+      if (typeof entry !== "object" || entry === null || Array.isArray(entry)) continue;
+      const rec = entry as Record<string, unknown>;
+      const itemRunId = readOptionalTrimmedString(rec.runId);
+      if (runId && itemRunId && itemRunId !== runId) continue;
+      const rawStatus = (readOptionalTrimmedString(rec.status) ?? "").toLowerCase();
+      if (rawStatus && !ACTIONABLE_PENDING_ITEM_STATUSES.has(rawStatus)) continue;
+      const rawType = (
+        readOptionalTrimmedString(rec.kind) ??
+        readOptionalTrimmedString(rec.type) ??
+        readOptionalTrimmedString(rec.itemType) ??
+        ""
+      ).toLowerCase();
+      const isRequestType =
+        rawType.includes("approval") ||
+        rawType.includes("permission") ||
+        rawType.includes("request") ||
+        rawType.includes("question") ||
+        rawType.includes("user_input");
+      const isWaitingStatus = rawStatus !== "" && ACTIONABLE_PENDING_ITEM_STATUSES.has(rawStatus);
+      if (!isRequestType && !isWaitingStatus) continue;
+      const nestedObj = (key: string): Record<string, unknown> | undefined => {
+        const v = rec[key];
+        return typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined;
+      };
+      let parsedTextRequestId: string | undefined;
+      let parsedQuestions: ReadonlyArray<unknown> | undefined = Array.isArray(rec.questions) ? rec.questions : undefined;
+      let parsedQuestionDetail: PendingRequestDetail | undefined;
+      const rawText = readOptionalTrimmedString(rec.text);
+      if (rawText?.startsWith("[")) {
+        try {
+          const parsed = JSON.parse(rawText) as unknown;
+          if (Array.isArray(parsed)) {
+            parsedQuestions = parsed;
+            parsedQuestionDetail = extractPendingQuestionDetail({ questions: parsed });
+          }
+        } catch {
+          // Plain non-JSON text; ignore.
+        }
+      } else if (rawText?.startsWith("{")) {
+        try {
+          const parsed = JSON.parse(rawText) as Record<string, unknown>;
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            parsedTextRequestId =
+              readOptionalTrimmedString(parsed.requestId) ?? readOptionalTrimmedString(parsed.id);
+            if (Array.isArray(parsed.questions)) parsedQuestions = parsed.questions;
+            parsedQuestionDetail = extractPendingQuestionDetail(parsed);
+          }
+        } catch {
+          // Plain non-JSON text; ignore.
+        }
+      } else if (parsedQuestions) {
+        parsedQuestionDetail = extractPendingQuestionDetail({ questions: parsedQuestions });
+      }
+      const reqId =
+        readOptionalTrimmedString(rec.requestId) ??
+        readOptionalTrimmedString(nestedObj("data")?.requestId) ??
+        readOptionalTrimmedString(nestedObj("input")?.requestId) ??
+        readOptionalTrimmedString(nestedObj("payload")?.requestId) ??
+        parsedTextRequestId;
+      const itemId = readOptionalTrimmedString(rec.itemId) ?? readOptionalTrimmedString(rec.id);
+      const id = reqId ?? itemId;
+      const title =
+        readOptionalTrimmedString(rec.title) ??
+        readOptionalTrimmedString(rec.toolName) ??
+        readOptionalTrimmedString(rec.summary) ??
+        parsedQuestionDetail?.title;
+      const detail =
+        readOptionalTrimmedString(rec.command) ??
+        parsedQuestionDetail?.detail ??
+        (parsedQuestionDetail ? undefined : rawText) ??
+        readOptionalTrimmedString(rec.detail) ??
+        readOptionalTrimmedString(rec.message);
+      const kind: PendingRequestDetail["kind"] =
+        rawType.includes("approval") || rawType.includes("permission")
+          ? "approval"
+          : rawType.includes("question") || rawType.includes("user_input")
+            ? "question"
+            : "unknown";
+      if (id || title || detail) {
+        pushUnique(
+          {
+            ...(id ? { id } : {}),
+            kind,
+            ...(title ? { title: title.slice(0, 200) } : {}),
+            ...(detail && detail !== title ? { detail: detail.slice(0, 300) } : {}),
+          },
+          {
+            extraIds: [reqId, itemId].filter((v): v is string => Boolean(v)),
+            rawQuestions: parsedQuestions,
+            dedupeByPendingSignature: true,
+          },
+        );
+      }
+    }
+  } catch (err) {
+    if (
+      err instanceof TokenExpiredError ||
+      err instanceof WaitAbortedError ||
+      err instanceof CheckerCapExceededError
+    ) {
+      throw err;
+    }
+  }
+
+  return {
+    pendingRequests: details,
+    observedPendingCount,
   };
 }
 
@@ -1219,7 +1553,7 @@ export async function waitWithStallDetection(
     });
   };
 
-  const raceInspectWithBudget = (promise: Promise<ThreadReadInspection>): Promise<ThreadReadInspection> => {
+  const raceInspectWithBudget = <T>(promise: Promise<T>): Promise<T> => {
     if (wallDeadline !== undefined) {
       return raceWithWallCap(promise);
     }
@@ -1227,7 +1561,7 @@ export async function waitWithStallDetection(
     if (!useLocalTimers || noProgressTimeoutMs === undefined) return guarded;
     // Fallback bound when noProgressTimeoutMs is set without wallTimeoutMs.
     const fallbackMs = Math.max(1, Math.min(pollCapMs, noProgressTimeoutMs));
-    return new Promise<ThreadReadInspection>((resolve, reject) => {
+    return new Promise<T>((resolve, reject) => {
       let settled = false;
       const cancel = scheduleFn(() => {
         if (settled) return;
@@ -1254,6 +1588,84 @@ export async function waitWithStallDetection(
 
   const isCompletedIdleInspection = (insp: ThreadReadInspection): boolean =>
     classifyThreadInspectionIdleState(insp) === "idle";
+
+  const throwStalledOnApproval = async (
+    pendingRequestCount: number,
+    threadStatus: string | undefined,
+  ): Promise<never> => {
+    let pendingRequests: ReadonlyArray<PendingRequestDetail> = [];
+    let effectivePendingRequestCount = pendingRequestCount;
+    // Bound best-effort detail enrichment with a short deadline so an unresolved detail RPC
+    // never hangs a confirmed `stalled_on_approval` stop.
+    const rawCap = Math.min(
+      2_000,
+      params.timeoutMs !== undefined ? Math.max(1, params.timeoutMs) : 2_000,
+      wallDeadline !== undefined ? Math.max(1, wallDeadline - now()) : 2_000,
+    );
+    const detailTimeoutMs = Math.max(1, rawCap);
+    try {
+      const lookupPromise = raceWithAbort(
+        inspectPendingRequestDetails(client, params.threadId, activeRunId),
+        params.signal,
+        params.threadId,
+        params.stage,
+      );
+      const enriched = await new Promise<PendingRequestInspection>((resolve, reject) => {
+        let settled = false;
+        const cancel = scheduleFn(() => {
+          if (settled) return;
+          settled = true;
+          lookupPromise.catch(() => {});
+          resolve({ pendingRequests: [], observedPendingCount: 0 });
+        }, detailTimeoutMs);
+        lookupPromise.then(
+          (value) => {
+            if (settled) return;
+            settled = true;
+            cancel();
+            resolve(value);
+          },
+          (err) => {
+            if (settled) return;
+            settled = true;
+            cancel();
+            reject(err);
+          },
+        );
+      });
+      pendingRequests = enriched.pendingRequests;
+      if (enriched.observedPendingCount > effectivePendingRequestCount) {
+        effectivePendingRequestCount = enriched.observedPendingCount;
+      }
+    } catch (inspectErr) {
+      if (
+        inspectErr instanceof TokenExpiredError ||
+        inspectErr instanceof WaitAbortedError
+      ) {
+        throw inspectErr;
+      }
+      // Preserve the already-confirmed `stalled_on_approval` stop even if optional enrichment
+      // fails or consumes the remaining wall budget.
+    }
+    const stageLabel = params.stage ? ` in stage '${params.stage}'` : "";
+    const countText =
+      effectivePendingRequestCount > 0
+        ? `${effectivePendingRequestCount} pending request(s)`
+        : `thread status '${threadStatus ?? "waiting"}'`;
+    const detailsText = summarizePendingRequestDetails(pendingRequests);
+    throw new ThreadStalledError({
+      stopReason: "stalled_on_approval",
+      threadId: params.threadId,
+      runId: activeRunId,
+      pendingRequestCount: effectivePendingRequestCount,
+      ...(pendingRequests.length > 0 ? { pendingRequests } : {}),
+      threadStatus,
+      stage: params.stage,
+      question:
+        `Thread '${params.threadId}'${stageLabel} is stalled waiting for user/approval input (${countText}).${detailsText} ` +
+        `Approve or answer the pending prompt in T3 Code, then run \`fullsend resume <run-id>\`.`,
+    });
+  };
 
   let completedOutputFetchAttempted = false;
   let forceCompletedFetchOnce = false;
@@ -1307,24 +1719,9 @@ export async function waitWithStallDetection(
         throw makeNoProgressCapError(now());
       }
       consecutiveFailedDeadlineReads = 0;
-      const stageLabel = params.stage ? ` in stage '${params.stage}'` : "";
       const preStatus = preInspect.runStatus ?? preInspect.threadStatus;
       if (preInspect.pendingRequestCount > 0 || preStatus === "waiting") {
-        const countText =
-          preInspect.pendingRequestCount > 0
-            ? `${preInspect.pendingRequestCount} pending request(s)`
-            : `thread status '${preStatus}'`;
-        throw new ThreadStalledError({
-          stopReason: "stalled_on_approval",
-          threadId: params.threadId,
-          runId: activeRunId,
-          pendingRequestCount: preInspect.pendingRequestCount,
-          threadStatus: preStatus,
-          stage: params.stage,
-          question:
-            `Thread '${params.threadId}'${stageLabel} is stalled waiting for user/approval input (${countText}). ` +
-            `Approve or answer the pending prompt in T3 Code, then run \`fullsend resume <run-id>\`.`,
-        });
+        await throwStalledOnApproval(preInspect.pendingRequestCount, preStatus);
       }
       if (preInspect.itemCount !== undefined && params.baselinePending === true && lastObservedItemCount === undefined) {
         // Fix H: establish pending repair baseline on first successful sample without resetting lastProgressAt.
@@ -1373,6 +1770,22 @@ export async function waitWithStallDetection(
     );
     // S1: Never accept an output or issue a follow-up inspection at or after the wall deadline.
     checkWallCap();
+    const waitPendingCount =
+      typeof waited.pendingRequestCount === "number" &&
+      Number.isInteger(waited.pendingRequestCount) &&
+      waited.pendingRequestCount > 0
+        ? waited.pendingRequestCount
+        : 0;
+    const waitImmediateStatus = readOptionalTrimmedString(waited.status);
+    // Classify positive approval/waiting evidence directly from t3_thread_wait BEFORE any follow-up
+    // summary read or post-no-progress fallback so a hanging summary read never blocks a confirmed stall.
+    if (waitPendingCount > 0 || waitImmediateStatus === "waiting") {
+      const immediateRunId = readOptionalTrimmedString(waited.runId);
+      if (immediateRunId) {
+        activeRunId = immediateRunId;
+      }
+      await throwStalledOnApproval(waitPendingCount, waitImmediateStatus);
+    }
     if (waited.timedOut !== true) {
       return waited;
     }
@@ -1420,22 +1833,9 @@ export async function waitWithStallDetection(
         } else {
           postStatus = fetchedWaitStatus;
         }
-        if (postInspect.pendingRequestCount > 0 || postStatus === "waiting") {
-          const countText =
-            postInspect.pendingRequestCount > 0
-              ? `${postInspect.pendingRequestCount} pending request(s)`
-              : `thread status '${postStatus}'`;
-          throw new ThreadStalledError({
-            stopReason: "stalled_on_approval",
-            threadId: params.threadId,
-            runId: activeRunId,
-            pendingRequestCount: postInspect.pendingRequestCount,
-            threadStatus: postStatus,
-            stage: params.stage,
-            question:
-              `Thread '${params.threadId}'${stageLabel} is stalled waiting for user/approval input (${countText}). ` +
-              `Approve or answer the pending prompt in T3 Code, then run \`fullsend resume <run-id>\`.`,
-          });
+        const effectivePostPending = Math.max(postInspect.pendingRequestCount, waitPendingCount);
+        if (effectivePostPending > 0 || postStatus === "waiting") {
+          await throwStalledOnApproval(effectivePostPending, postStatus);
         }
         if (
           postInspect.inspected &&
@@ -1512,23 +1912,9 @@ export async function waitWithStallDetection(
       effectiveStatus = waitStatus;
     }
 
-    if (inspection.pendingRequestCount > 0 || effectiveStatus === "waiting") {
-      const countText =
-        inspection.pendingRequestCount > 0
-          ? `${inspection.pendingRequestCount} pending request(s)`
-          : `thread status '${effectiveStatus}'`;
-      const question =
-        `Thread '${params.threadId}'${stageLabel} is stalled waiting for user/approval input (${countText}). ` +
-        `Approve or answer the pending prompt in T3 Code, then run \`fullsend resume <run-id>\`.`;
-      throw new ThreadStalledError({
-        stopReason: "stalled_on_approval",
-        threadId: params.threadId,
-        runId: activeRunId,
-        pendingRequestCount: inspection.pendingRequestCount,
-        threadStatus: effectiveStatus,
-        stage: params.stage,
-        question,
-      });
+    const effectivePendingCount = Math.max(inspection.pendingRequestCount, waitPendingCount);
+    if (effectivePendingCount > 0 || effectiveStatus === "waiting") {
+      await throwStalledOnApproval(effectivePendingCount, effectiveStatus);
     }
 
     if (inspection.itemCount !== undefined) {
@@ -1581,21 +1967,7 @@ export async function waitWithStallDetection(
         latestSampledStatus = freshStatus;
       }
       if (freshInspect.pendingRequestCount > 0 || freshStatus === "waiting") {
-        const countText =
-          freshInspect.pendingRequestCount > 0
-            ? `${freshInspect.pendingRequestCount} pending request(s)`
-            : `thread status '${freshStatus}'`;
-        throw new ThreadStalledError({
-          stopReason: "stalled_on_approval",
-          threadId: params.threadId,
-          runId: activeRunId,
-          pendingRequestCount: freshInspect.pendingRequestCount,
-          threadStatus: freshStatus,
-          stage: params.stage,
-          question:
-            `Thread '${params.threadId}'${stageLabel} is stalled waiting for user/approval input (${countText}). ` +
-            `Approve or answer the pending prompt in T3 Code, then run \`fullsend resume <run-id>\`.`,
-        });
+        await throwStalledOnApproval(freshInspect.pendingRequestCount, freshStatus);
       }
       if (freshInspect.itemCount !== undefined) {
         if (params.baselinePending === true && lastObservedItemCount === undefined) {

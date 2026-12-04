@@ -9,6 +9,7 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -3299,6 +3300,53 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
     } finally {
       await rawClient.close();
       fakeT3.stop();
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("Batch PR 2 (R-P11): createIsolatedCheckout clones via pack protocol, ignores transient .git/objects/tmp_objdir-* entries, and checks out unreferenced commits", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "fullsend-rp11-"));
+    try {
+      // Include a space in repoRoot to verify file:// URL percent-encoding.
+      const repoDir = join(tmp, "repo with space");
+      const workRoot = join(tmp, "work");
+      mkdirSync(repoDir, { recursive: true });
+      runGit(["init", "-b", "main"], repoDir);
+      runGit(["config", "user.name", "Test"], repoDir);
+      runGit(["config", "user.email", "test@example.com"], repoDir);
+      writeFileSync(join(repoDir, "file.txt"), "base-v1\n", "utf8");
+      runGit(["add", "file.txt"], repoDir);
+      runGit(["commit", "-m", "c1"], repoDir);
+      const c1 = runGit(["rev-parse", "HEAD"], repoDir);
+
+      writeFileSync(join(repoDir, "file.txt"), "orphan-v2\n", "utf8");
+      runGit(["add", "file.txt"], repoDir);
+      runGit(["commit", "-m", "c2-orphan"], repoDir);
+      const c2 = runGit(["rev-parse", "HEAD"], repoDir);
+      // Reset main back to c1 so c2 is an unreferenced/reflog-only commit.
+      runGit(["reset", "--hard", c1], repoDir);
+
+      // Plant a transient T3 checkpoint tmp_objdir containing a dangling symlink inside .git/objects/
+      // (local-path `git clone --no-hardlinks` fails or errors on vanishing/broken tmp_objdir entries;
+      // pack-protocol `file://` ignores .git/objects/tmp_objdir-* completely).
+      const transientObjDir = join(repoDir, ".git", "objects", "tmp_objdir-t3-checkpoint-race");
+      mkdirSync(transientObjDir, { recursive: true });
+      symlinkSync(join(tmp, "vanished-pack-file"), join(transientObjDir, "pack-vanished.tmp"));
+
+      const out1 = createIsolatedCheckout(repoDir, c1, workRoot);
+      expect(out1.commitSha).toBe(c1);
+      expect(runGit(["rev-parse", "HEAD"], out1.checkoutDir)).toBe(c1);
+      expect(runGit(["remote"], out1.checkoutDir)).toBe("");
+      expect(runGit(["status", "--porcelain"], out1.checkoutDir)).toBe("");
+      expect(readFileSync(join(out1.checkoutDir, "file.txt"), "utf8")).toBe("base-v1\n");
+
+      const out2 = createIsolatedCheckout(repoDir, c2, workRoot);
+      expect(out2.commitSha).toBe(c2);
+      expect(runGit(["rev-parse", "HEAD"], out2.checkoutDir)).toBe(c2);
+      expect(runGit(["remote"], out2.checkoutDir)).toBe("");
+      expect(runGit(["status", "--porcelain"], out2.checkoutDir)).toBe("");
+      expect(readFileSync(join(out2.checkoutDir, "file.txt"), "utf8")).toBe("orphan-v2\n");
+    } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
   });

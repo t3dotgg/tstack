@@ -272,6 +272,13 @@ export function formatRunReportMarkdown(report: JournalRunReport): string {
     if (report.stop.pendingRequestCount !== undefined) {
       lines.push(`- **Pending Requests:** ${report.stop.pendingRequestCount}`);
     }
+    if (report.stop.pendingRequests && report.stop.pendingRequests.length > 0) {
+      for (const req of report.stop.pendingRequests) {
+        const label = [req.kind, req.id ? `#${req.id}` : undefined].filter(Boolean).join(" ");
+        const desc = [req.title, req.detail].filter(Boolean).join(": ");
+        lines.push(`- **Pending Request Detail:** [${label}]${desc ? ` ${desc}` : ""}`);
+      }
+    }
     if (report.stop.prUrl) {
       lines.push(`- **Open PR:** ${report.stop.prUrl}`);
     }

@@ -1,5 +1,6 @@
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { verifyBriefIntegrity } from "./brief.ts";
 import {
   appendJournalEntry,
@@ -320,8 +321,30 @@ export function createIsolatedCheckout(
   chmodSync(checkoutDir, 0o700);
 
   try {
-    runGit(["clone", "--quiet", "--no-hardlinks", "--no-checkout", repoRoot, checkoutDir]);
-    runGit(["-C", checkoutDir, "checkout", "--quiet", "--detach", commitSha]);
+    // Use Git's pack-upload protocol (`file://`) instead of raw local-path file copying so transient
+    // `.git/objects/tmp_objdir-*` directories created concurrently (e.g. T3 checkpoints) never cause ENOENT.
+    const repoFileUrl = pathToFileURL(resolve(repoRoot)).href;
+    runGit(["clone", "--quiet", "--no-checkout", "--no-tags", repoFileUrl, checkoutDir]);
+    const directCheckout = Bun.spawnSync(["git", "-C", checkoutDir, "checkout", "--quiet", "--detach", commitSha], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    if (directCheckout.exitCode !== 0) {
+      // If commitSha is not on any advertised ref (e.g. detached/unreferenced commit after rebase),
+      // fetch it directly over the pack protocol without copying raw `.git/objects/` files.
+      runGit([
+        "-C",
+        checkoutDir,
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--upload-pack",
+        "git -c uploadpack.allowAnySHA1InWant=true upload-pack",
+        repoFileUrl,
+        commitSha,
+      ]);
+      runGit(["-C", checkoutDir, "checkout", "--quiet", "--detach", commitSha]);
+    }
 
     const remotes = runGit(["-C", checkoutDir, "remote"])
       .split(/\r?\n/u)
