@@ -41,6 +41,7 @@ export interface GradeRequest {
   readonly attempt: number;
   readonly seed?: string;
   readonly resolutionsPath?: string;
+  readonly requestPath?: string;
 }
 
 export interface OracleDisagreementReport {
@@ -133,6 +134,7 @@ export interface KeytoolGraderOptions {
   readonly inputsPath?: string;
   readonly seed?: string;
   readonly resolutionsPath?: string;
+  readonly requestPath?: string;
   readonly receiptOutDir?: string;
   readonly env?: Record<string, string | undefined>;
   readonly runCommand?: KeytoolCommandRunner;
@@ -434,6 +436,10 @@ export class KeytoolGrader implements Grader {
     const effectiveResolutionsPath = request.resolutionsPath?.trim() || this.opts.resolutionsPath?.trim();
     if (mode === "oracle-grade" && effectiveResolutionsPath) {
       args.push("--resolutions", effectiveResolutionsPath);
+    }
+    const effectiveRequestPath = request.requestPath?.trim() || this.opts.requestPath?.trim();
+    if (mode === "oracle-grade" && effectiveRequestPath) {
+      args.push("--request-file", effectiveRequestPath);
     }
     if (request.requiredRules && request.requiredRules.length > 0) {
       const normalizedRules = [...new Set(request.requiredRules.map((r) => r.trim()).filter(Boolean))].sort();

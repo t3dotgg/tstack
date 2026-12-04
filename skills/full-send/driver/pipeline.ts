@@ -272,6 +272,7 @@ export interface GateRecordContext {
   readonly baseSha: string;
   readonly headSha: string;
   readonly prNumber?: number;
+  readonly requestPath?: string;
   readonly lock: LockFile;
   readonly state: ReplayedRunState;
 }
@@ -1027,6 +1028,9 @@ export class ShellGateRecorder implements GateRecorder {
         plan?.resolutionsPath?.trim();
       if (gradeMode === "oracle-grade" && effectiveResolutions) {
         akArgs.push("--resolutions", effectiveResolutions);
+      }
+      if (gradeMode === "oracle-grade" && ctx.requestPath?.trim()) {
+        akArgs.push("--request-file", ctx.requestPath.trim());
       }
       const requiredRules =
         plan && plan.requiredRules.length > 0
@@ -2194,6 +2198,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                 ...(requiredRules.length > 0 ? { requiredRules } : {}),
                 ...(reqOpts?.seed ? { seed: reqOpts.seed } : {}),
                 ...(resPath ? { resolutionsPath: resPath } : {}),
+                requestPath: runPaths.requestPath,
                 trackedFiles: listExistingChangedFiles(repoRoot, baseSha, headSha),
                 attempt,
               };
@@ -4261,6 +4266,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                   baseSha: latestState.baseSha!,
                   headSha: currentHeadSha,
                   prNumber: prRec.number,
+                  requestPath: runPaths.requestPath,
                   lock: preflight.lock!,
                   state: latestState,
                 });

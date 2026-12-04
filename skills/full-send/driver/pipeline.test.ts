@@ -8599,4 +8599,163 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       fakeT3.stop();
     }
   });
+
+  test("R-P8 wiring: driver and gate pass --request-file <runPaths.requestPath> to keytool.py oracle-grade and gate enforces mode/skip guards", async () => {
+    const caseDir = join(tmpDir, "rp8-request-file-wiring");
+    const repoDir = join(caseDir, "repo");
+    const baseSha = initGitRepo(repoDir);
+    runGit(["checkout", "-b", "feat/rp8-request-file"], repoDir);
+    const runnerScript = [
+      "import json, sys",
+      "cases = json.loads(sys.stdin.read())['cases']",
+      "print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': c['input']['x'] * 2} for c in cases]}))",
+    ].join("\n");
+    const headSha = commitFile(repoDir, "runner.py", `${runnerScript}\n`, "add runner");
+    const mergeSha = "d".repeat(40);
+    const stateDir = join(caseDir, "state");
+
+    const keytoolLogPath = join(caseDir, "keytool_req_calls.jsonl");
+    const fakeKeytoolPath = join(caseDir, "fake_keytool_req.py");
+    const fakeKeytoolSrc = [
+      "import json, sys",
+      "args = sys.argv[1:]",
+      "def get_one(flag):",
+      "    return args[args.index(flag) + 1] if flag in args else ''",
+      "req_file = get_one('--request-file')",
+      "sha = get_one('--commit-sha')",
+      "with open(" + JSON.stringify(keytoolLogPath) + ", 'a') as lf:",
+      "    lf.write(json.dumps({'subcommand': args[0] if args else '', 'request_file': req_file}) + '\\n')",
+      "print(json.dumps({'accepted': True, 'commit_sha': sha, 'inputs_sha256': 'a' * 64, 'key_sha256': 'b' * 64, 'draw_seed': 'seed-rp8', 'failing_rules': [], 'canary_leaked': False}))",
+    ].join("\n");
+    writeFileSync(fakeKeytoolPath, `${fakeKeytoolSrc}\n`, "utf8");
+
+    const fakeGhPath = join(caseDir, "fake-gh.py");
+    writeFileSync(
+      fakeGhPath,
+      [
+        "#!/usr/bin/env python3",
+        "import json",
+        `print(json.dumps({"number": 1, "baseRefName": "main", "baseRefOid": ${JSON.stringify(baseSha)}, "headRefOid": ${JSON.stringify(headSha)}, "headRefName": "feat/rp8-request-file"}))`,
+      ].join("\n") + "\n",
+      { mode: 0o700 },
+    );
+    chmodSync(fakeGhPath, 0o700);
+    const fakeGateEnv = { ...process.env, TSTACK_ANSWER_KEY_TOOL: fakeKeytoolPath, TSTACK_GH: fakeGhPath };
+
+    const specOut = {
+      status: "contract" as const,
+      oracle_command: null,
+      grade_mode: "oracle-grade" as const,
+      entry_point: {
+        kind: "function" as const,
+        name: "double_x",
+        signature: "double_x(x: int) -> int",
+        input_schema: '{"x": int}',
+        output_schema: "int",
+      },
+      rules: ["R1"],
+      public_fixtures: [{ layer: "unit", rule: "R1", input_json: JSON.stringify({ x: 2 }) }],
+      base_runner: null,
+      reason: "Contract.",
+    };
+    const genSrc = [
+      "import argparse, json",
+      "ap = argparse.ArgumentParser(); ap.add_argument('--seed', required=True); ap.add_argument('--attempt', required=True); ap.parse_args()",
+      "print(json.dumps({'cases': [{'layer': 'unit', 'rule': 'R1', 'input': {'x': 3}}]}))",
+    ].join("\n");
+    const oracleSrc = [
+      "import json, sys",
+      "cases = json.loads(sys.stdin.read())['cases']",
+      "print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': c['input']['x'] * 2} for c in cases]}))",
+    ].join("\n");
+    const fakeT3 = startFakeT3Server({
+      requireRegisteredProject: true,
+      outputHandler: (args) => {
+        const title = String(args.title ?? "");
+        const msg = String(args.message ?? "");
+        if (msg.includes("Phase 4b: Executable Oracle")) {
+          return { language: "python3", oracle_source: oracleSrc, input_gen_source: genSrc, reason: "oracle" };
+        }
+        if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+          return specOut;
+        }
+        return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: headSha, findings: [] };
+      },
+    });
+    try {
+      const requestBody = "Double integer x cleanly.\n";
+      const init = initializeRun({
+        requestBytes: Buffer.from(requestBody, "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/tstack",
+        baseSha,
+        projectId: "proj-rp8",
+        stateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        mode: "full",
+      });
+      const done = await runPipeline(init.runId, {
+        stateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        env: fakeGateEnv,
+        issueFiler: new InMemoryIssueFiler(),
+        prClient: new FakePrClient(),
+        mergeRunner: {
+          mergePr: async () => ({ merged: true, mergeCommitSha: mergeSha, method: "merge" as const, alreadyMerged: false }),
+        },
+        pushBranch: () => undefined,
+        buildRunner: () => ({
+          headSha,
+          branch: "feat/rp8-request-file",
+          baseBranch: "main",
+          gradeRunner: { runtime: "python3" as const, entry: "runner.py", argv: ["runner.py"] },
+        }),
+        proofRunner: () => ({ passed: true, commands: ["true"], summary: "proof ok" }),
+        gateRecorder: new ShellGateRecorder({ gatePath: REAL_GATE_PATH, env: fakeGateEnv }),
+        integrityScanner: () => ({ flags: [] }),
+        oracleCrossCheckSeeds: 1,
+      });
+      expect(done.status).toBe("completed");
+      expect(done.gateReceipts?.receipts).toEqual(["proof", "answer-key", "sweep", "integrity", "review"]);
+
+      const calls = readFileSync(keytoolLogPath, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as { subcommand: string; request_file: string });
+      // Call 0 = KeytoolGrader.grade, Call 1 = ShellGateRecorder -> real gate -> keytool.py oracle-grade
+      expect(calls).toEqual([
+        { subcommand: "oracle-grade", request_file: init.runPaths.requestPath },
+        { subcommand: "oracle-grade", request_file: init.runPaths.requestPath },
+      ]);
+      expect(readFileSync(calls[0]!.request_file, "utf8")).toBe(requestBody);
+
+      // Gate guards: reject --request-file in legacy grade mode (non-empty and empty), empty value in oracle-grade mode,
+      // and alongside --skip-reason (including explicitly empty --skip-reason "") with exact exit code 2 and exact stderr.
+      for (const badReqVal of [init.runPaths.requestPath, ""]) {
+        const legacyRes = Bun.spawnSync(
+          ["python3", REAL_GATE_PATH, "record", "answer-key", "--key", "missing.json", "--runner", "true", "--request-file", badReqVal],
+          { cwd: repoDir, env: fakeGateEnv, stdout: "pipe", stderr: "pipe" },
+        );
+        expect(legacyRes.exitCode).toBe(2);
+        expect(legacyRes.stderr.toString("utf8").trim()).toBe("gate: --request-file is only valid with --grade-mode oracle-grade");
+      }
+      const emptyOracleModeRes = Bun.spawnSync(
+        ["python3", REAL_GATE_PATH, "record", "answer-key", "--grade-mode", "oracle-grade", "--request-file", ""],
+        { cwd: repoDir, env: fakeGateEnv, stdout: "pipe", stderr: "pipe" },
+      );
+      expect(emptyOracleModeRes.exitCode).toBe(2);
+      expect(emptyOracleModeRes.stderr.toString("utf8").trim()).toBe("gate: --request-file must be non-empty");
+      for (const skipVal of ["no contract", ""]) {
+        const skipConflictRes = Bun.spawnSync(
+          ["python3", REAL_GATE_PATH, "record", "answer-key", "--skip-reason", skipVal, "--request-file", ""],
+          { cwd: repoDir, env: fakeGateEnv, stdout: "pipe", stderr: "pipe" },
+        );
+        expect(skipConflictRes.exitCode).toBe(2);
+        expect(skipConflictRes.stderr.toString("utf8").trim()).toBe("gate: pass either --skip-reason or grading flags, not both");
+      }
+    } finally {
+      fakeT3.stop();
+    }
+  });
 });
