@@ -7,6 +7,7 @@ import { FULL_SHA_RE } from "./schemas.ts";
 
 export const OWNER_DECISION_SCOPE_NOTE = "owner decision 2026-12-03: isolation and anti-tamper deferred" as const;
 export const DEFAULT_EMPTY_CHECKS_GRACE_MS = 60_000;
+export const DEFAULT_SECONDARY_RATE_LIMIT_MS = 60_000;
 
 export interface RequiredStatusCheck {
   readonly context: string;
@@ -16,6 +17,7 @@ export interface RequiredStatusCheck {
 export interface RepoChecksPolicy {
   readonly requiredChecks: ReadonlyArray<RequiredStatusCheck>;
   readonly requiredPolicyResolved: boolean;
+  readonly requiredWorkflowCount?: number;
   readonly actionsEnabled?: boolean;
   readonly activeWorkflowCount?: number;
   readonly retryAfterMs?: number;
@@ -439,30 +441,47 @@ export function evaluateStatusCheckRollup(
     isRequired: r.isRequired,
     kind: r.kind ?? "check_run",
   }));
+  const allEntries = [...checkEntries, ...normalizedAppRuns];
+  const consumedStatusContextIndices = new Set<number>();
 
-  for (const req of requiredChecks) {
+  // Match exact-appId and unpinned requirements first so app-pinned StatusContext fallback
+  // consumes each distinct StatusContext entry at most once (1 StatusContext cannot satisfy 2 distinct apps).
+  const orderedRequired = [
+    ...requiredChecks.filter((r) => typeof r.integrationId === "number" && Number.isInteger(r.integrationId)),
+    ...requiredChecks.filter((r) => typeof r.integrationId !== "number" || !Number.isInteger(r.integrationId)),
+  ];
+
+  for (const req of orderedRequired) {
     const context = req.context.trim();
     if (!context) continue;
     const requiresApp = typeof req.integrationId === "number" && Number.isInteger(req.integrationId);
     const label = requiresApp ? `${context} (app ${req.integrationId})` : context;
-    const matchesAppEntry = (c: {
-      readonly name: string;
-      readonly appId: number | null;
-      readonly isRequired?: boolean;
-      readonly kind: "check_run" | "status_context";
-    }): boolean => {
-      if (c.name !== context) return false;
-      if (!requiresApp) return true;
-      if (c.appId === req.integrationId) return true;
-      // GitHub's GraphQL StatusContext.isRequired(pullRequestNumber) enforces the exact required app/creator
-      // identity for app-bound commit statuses (REST /commits/{sha}/status omits app.id).
-      if (c.kind === "status_context" && c.isRequired === true) return true;
-      return false;
-    };
-    const matchingEntries = [
-      ...checkEntries.filter(matchesAppEntry),
-      ...normalizedAppRuns.filter(matchesAppEntry),
-    ];
+    let matchingEntries: Array<(typeof allEntries)[number]>;
+    if (!requiresApp) {
+      matchingEntries = allEntries.filter((c) => c.name === context);
+    } else {
+      const exactAppMatches = allEntries.filter((c) => c.name === context && c.appId === req.integrationId);
+      if (exactAppMatches.length > 0) {
+        matchingEntries = exactAppMatches;
+      } else {
+        // GitHub's GraphQL StatusContext.isRequired(pullRequestNumber) enforces the exact required app/creator
+        // identity for app-bound commit statuses, but exposes no integer appId. Consume at most one unconsumed
+        // required StatusContext per distinct app-bound requirement for the same context name.
+        const idx = allEntries.findIndex(
+          (c, i) =>
+            !consumedStatusContextIndices.has(i) &&
+            c.name === context &&
+            c.kind === "status_context" &&
+            c.isRequired === true,
+        );
+        if (idx >= 0) {
+          consumedStatusContextIndices.add(idx);
+          matchingEntries = [allEntries[idx]!];
+        } else {
+          matchingEntries = [];
+        }
+      }
+    }
 
     if (matchingEntries.length === 0) {
       missingRequiredChecks.push(label);
@@ -709,8 +728,41 @@ export function parseGhApiResponse(
     }
   }
 
-  const retryAfterMs =
-    status === 403 || status === 429 ? parseRetryAfterMs(headers, nowMs) : undefined;
+  const headerRetryAfterMs =
+    status === 403 || status === 429 || status === 200 ? parseRetryAfterMs(headers, nowMs) : undefined;
+  let retryAfterMs: number | undefined =
+    status === 403 || status === 429 ? headerRetryAfterMs : undefined;
+
+  const rateLimitMessageRe = /\b(?:rate limit|secondary rate limit|abuse detection)\b/iu;
+  if ((status === 403 || status === 429) && retryAfterMs === undefined) {
+    const bodyMsg =
+      typeof body === "object" && body !== null && !Array.isArray(body) && typeof (body as Record<string, unknown>).message === "string"
+        ? ((body as Record<string, unknown>).message as string)
+        : "";
+    if (status === 429 || rateLimitMessageRe.test(bodyMsg) || rateLimitMessageRe.test(res.stderr)) {
+      retryAfterMs = DEFAULT_SECONDARY_RATE_LIMIT_MS;
+    }
+  }
+  if (
+    retryAfterMs === undefined &&
+    typeof body === "object" &&
+    body !== null &&
+    !Array.isArray(body) &&
+    Array.isArray((body as Record<string, unknown>).errors)
+  ) {
+    const errs = (body as Record<string, unknown>).errors as ReadonlyArray<unknown>;
+    const hasRateLimitError = errs.some((e) => {
+      if (typeof e !== "object" || e === null || Array.isArray(e)) return false;
+      const eo = e as Record<string, unknown>;
+      return (
+        eo.type === "RATE_LIMITED" ||
+        (typeof eo.message === "string" && rateLimitMessageRe.test(eo.message))
+      );
+    });
+    if (hasRateLimitError) {
+      retryAfterMs = headerRetryAfterMs ?? DEFAULT_SECONDARY_RATE_LIMIT_MS;
+    }
+  }
   return { status, headers, body, bodyText: trimmedBody, ...(retryAfterMs !== undefined ? { retryAfterMs } : {}) };
 }
 
@@ -969,6 +1021,7 @@ export class GhPrClient implements PrClient {
 
     // 1. Rulesets on base branch (paginate across every Link rel="next" page)
     let rulesResolved = true;
+    let requiredWorkflowCount = 0;
     const seenRulesPages = new Set<string>();
     let nextRulesPath: string | null = `repos/${query.repo}/rules/branches/${encodedBase}?per_page=100`;
     while (nextRulesPath) {
@@ -985,11 +1038,18 @@ export class GhPrClient implements PrClient {
         for (const rule of rulesRes.body) {
           if (typeof rule !== "object" || rule === null || Array.isArray(rule)) continue;
           const r = rule as Record<string, unknown>;
-          if (r.type !== "required_status_checks") continue;
           const params =
             typeof r.parameters === "object" && r.parameters !== null && !Array.isArray(r.parameters)
               ? (r.parameters as Record<string, unknown>)
               : undefined;
+          if (r.type === "workflows") {
+            const wfs = Array.isArray(params?.workflows) ? params.workflows : [];
+            if (wfs.length > 0) {
+              requiredWorkflowCount += wfs.length;
+            }
+            continue;
+          }
+          if (r.type !== "required_status_checks") continue;
           const checksArr = Array.isArray(params?.required_status_checks) ? params.required_status_checks : [];
           for (const c of checksArr) {
             if (typeof c !== "object" || c === null || Array.isArray(c)) continue;
@@ -1013,6 +1073,7 @@ export class GhPrClient implements PrClient {
           return {
             requiredChecks: mergeRequiredChecks(required),
             requiredPolicyResolved: false,
+            ...(requiredWorkflowCount > 0 ? { requiredWorkflowCount } : {}),
             retryAfterMs: maxRetryAfterMs,
             diagnostic: diagnostics.join("; "),
           };
@@ -1021,7 +1082,7 @@ export class GhPrClient implements PrClient {
       }
     }
 
-    // 2. Classic branch protection required status checks
+    // 2. Classic branch protection required status checks (with branch metadata fallback for tokens lacking Administration:read)
     let protectionResolved = false;
     const protRaw = this.runGh([
       "api",
@@ -1051,6 +1112,17 @@ export class GhPrClient implements PrClient {
           required.push({ context: ctx.trim(), integrationId: null });
         }
       }
+    } else if (protRes.retryAfterMs !== undefined) {
+      diagnostics.push(
+        `branch protection status=${protRes.status ?? "unknown"} (${(protRaw.stderr || protRes.bodyText).slice(0, 120)})`,
+      );
+      return {
+        requiredChecks: mergeRequiredChecks(required),
+        requiredPolicyResolved: false,
+        ...(requiredWorkflowCount > 0 ? { requiredWorkflowCount } : {}),
+        retryAfterMs: maxRetryAfterMs,
+        diagnostic: diagnostics.join("; "),
+      };
     } else if (protRes.status === 404) {
       const msg =
         typeof protRes.body === "object" &&
@@ -1068,13 +1140,56 @@ export class GhPrClient implements PrClient {
       diagnostics.push(
         `branch protection status=${protRes.status ?? "unknown"} (${(protRaw.stderr || protRes.bodyText).slice(0, 120)})`,
       );
-      if (protRes.retryAfterMs !== undefined) {
+    }
+
+    // Fallback: GET /repos/{repo}/branches/{base} requires only Contents:read and reports `protected: false`
+    // for unprotected branches even when the token lacks Administration:read for /protection.
+    if (!protectionResolved && (protRes.status === 403 || protRes.status === 404)) {
+      const branchRaw = this.runGh(["api", "-i", `repos/${query.repo}/branches/${encodedBase}`]);
+      const branchRes = parseGhApiResponse(branchRaw);
+      recordRetry(branchRes.retryAfterMs);
+      if (branchRes.retryAfterMs !== undefined) {
         return {
           requiredChecks: mergeRequiredChecks(required),
           requiredPolicyResolved: false,
+          ...(requiredWorkflowCount > 0 ? { requiredWorkflowCount } : {}),
           retryAfterMs: maxRetryAfterMs,
           diagnostic: diagnostics.join("; "),
         };
+      }
+      if (
+        branchRes.status === 200 &&
+        typeof branchRes.body === "object" &&
+        branchRes.body !== null &&
+        !Array.isArray(branchRes.body)
+      ) {
+        const bObj = branchRes.body as Record<string, unknown>;
+        if (bObj.protected === false) {
+          protectionResolved = true;
+        } else if (
+          bObj.protected === true &&
+          typeof bObj.protection === "object" &&
+          bObj.protection !== null &&
+          !Array.isArray(bObj.protection)
+        ) {
+          const pObj = bObj.protection as Record<string, unknown>;
+          if (pObj.enabled === false) {
+            protectionResolved = true;
+          } else if (
+            typeof pObj.required_status_checks === "object" &&
+            pObj.required_status_checks !== null &&
+            !Array.isArray(pObj.required_status_checks)
+          ) {
+            const rsc = pObj.required_status_checks as Record<string, unknown>;
+            const ctxs = Array.isArray(rsc.contexts) ? rsc.contexts : [];
+            for (const ctx of ctxs) {
+              if (typeof ctx === "string" && ctx.trim()) {
+                required.push({ context: ctx.trim(), integrationId: null });
+              }
+            }
+            protectionResolved = true;
+          }
+        }
       }
     }
 
@@ -1088,6 +1203,7 @@ export class GhPrClient implements PrClient {
       return {
         requiredChecks: mergeRequiredChecks(required),
         requiredPolicyResolved: rulesResolved && protectionResolved,
+        ...(requiredWorkflowCount > 0 ? { requiredWorkflowCount } : {}),
         retryAfterMs: maxRetryAfterMs,
         ...(diagnostics.length > 0 ? { diagnostic: diagnostics.join("; ") } : {}),
       };
@@ -1116,6 +1232,7 @@ export class GhPrClient implements PrClient {
     return {
       requiredChecks: mergeRequiredChecks(required),
       requiredPolicyResolved: rulesResolved && protectionResolved,
+      ...(requiredWorkflowCount > 0 ? { requiredWorkflowCount } : {}),
       ...(actionsEnabled !== undefined ? { actionsEnabled } : {}),
       ...(activeWorkflowCount !== undefined ? { activeWorkflowCount } : {}),
       ...(maxRetryAfterMs !== undefined ? { retryAfterMs: maxRetryAfterMs } : {}),
