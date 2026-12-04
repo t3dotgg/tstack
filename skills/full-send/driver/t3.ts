@@ -1219,8 +1219,14 @@ export async function waitWithStallDetection(
     });
   };
 
+  const isCompletedIdleInspection = (insp: ThreadReadInspection): boolean =>
+    insp.inspected &&
+    !insp.activeRunId &&
+    (!insp.threadStatus || !ACTIVE_THREAD_STATUSES.has(insp.threadStatus));
+
   let completedOutputFetchAttempted = false;
   let forceCompletedFetchOnce = false;
+  let forceCompletedFetchUntilOutputFalse = false;
   let consecutiveFailedDeadlineReads = 0;
   let idleMissingOutputObserved = false;
 
@@ -1230,9 +1236,14 @@ export async function waitWithStallDetection(
     }
     checkWallCap();
     let skipNoProgressRaceOnce = false;
+    let effectiveUntilOutput = untilOutput;
     if (forceCompletedFetchOnce) {
       skipNoProgressRaceOnce = true;
+      if (forceCompletedFetchUntilOutputFalse) {
+        effectiveUntilOutput = false;
+      }
       forceCompletedFetchOnce = false;
+      forceCompletedFetchUntilOutputFalse = false;
     } else if (noProgressTimeoutMs !== undefined && now() >= lastProgressAt + noProgressTimeoutMs) {
       // Sample progress once before enforcing no_progress (e.g. after reattach following a pause).
       let preInspect: ThreadReadInspection = { pendingRequestCount: 0, inspected: false };
@@ -1299,6 +1310,9 @@ export async function waitWithStallDetection(
       } else if (preStatus === "completed" && !completedOutputFetchAttempted) {
         completedOutputFetchAttempted = true;
         skipNoProgressRaceOnce = true;
+        if (params.failFastOnIdleMissingOutput === true && isCompletedIdleInspection(preInspect)) {
+          effectiveUntilOutput = false;
+        }
       } else {
         throw makeNoProgressCapError(now());
       }
@@ -1316,7 +1330,7 @@ export async function waitWithStallDetection(
       client.callTool("t3_thread_wait", {
         threadId: params.threadId,
         ...(activeRunId ? { runId: activeRunId } : {}),
-        untilOutput,
+        untilOutput: effectiveUntilOutput,
         timeoutMs: sliceMs,
       }),
       skipNoProgressRaceOnce,
@@ -1327,8 +1341,27 @@ export async function waitWithStallDetection(
       return waited;
     }
     // If this was the single permitted post-deadline output fetch for a completed run and it still
-    // timed out without output, raise no_progress immediately without issuing another t3_thread_read.
+    // timed out without output: when confirmed idle for a checker (Fix H), hand off idleMissingOutput
+    // instead of wrongly capping & deleting the completed checker; otherwise raise no_progress.
     if (skipNoProgressRaceOnce) {
+      if (!effectiveUntilOutput && params.failFastOnIdleMissingOutput === true) {
+        const stageLabel = params.stage ? ` in stage '${params.stage}'` : "";
+        throw new ThreadStalledError({
+          stopReason: "wait_timeout",
+          threadId: params.threadId,
+          runId: activeRunId,
+          pendingRequestCount: 0,
+          threadStatus: "completed",
+          stage: params.stage,
+          idleMissingOutput: true,
+          question:
+            `Thread '${params.threadId}'${stageLabel} completed without submitting required output. ` +
+            `Inspect the thread in T3 Code and run \`fullsend resume <run-id>\` when ready.`,
+          message:
+            params.timeoutMessage ??
+            `t3_thread_wait timed out for completed idle thread '${params.threadId}' (run=${activeRunId ?? "latest"}).`,
+        });
+      }
       throw makeNoProgressCapError(now());
     }
 
@@ -1422,6 +1455,7 @@ export async function waitWithStallDetection(
     // or from a failed read (`inspected === false`).
     let latestSampledStatus = effectiveStatus;
     let deadlineSampleSucceeded = inspection.inspected;
+    let latestDeadlineInspection = inspection;
     if (
       noProgressTimeoutMs !== undefined &&
       now() >= lastProgressAt + noProgressTimeoutMs &&
@@ -1442,6 +1476,7 @@ export async function waitWithStallDetection(
       }
       checkWallCap();
       deadlineSampleSucceeded = freshInspect.inspected;
+      latestDeadlineInspection = freshInspect;
       const freshStatus = freshInspect.runStatus ?? freshInspect.threadStatus;
       if (freshStatus) {
         latestSampledStatus = freshStatus;
@@ -1507,6 +1542,8 @@ export async function waitWithStallDetection(
     ) {
       completedOutputFetchAttempted = true;
       forceCompletedFetchOnce = true;
+      forceCompletedFetchUntilOutputFalse =
+        params.failFastOnIdleMissingOutput === true && isCompletedIdleInspection(latestDeadlineInspection);
       continue;
     }
 

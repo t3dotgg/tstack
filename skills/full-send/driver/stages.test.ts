@@ -3127,19 +3127,25 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
         const callsAfterFail = fake.calls.length;
         await Bun.sleep(60);
         expect(fake.calls.length).toBe(callsAfterFail);
+        expect(fake.createdProjects).toHaveLength(2);
+        const projA = fake.createdProjects.find((p) => p.title.includes("key-writer-a"))!;
+        const projB = fake.createdProjects.find((p) => p.title.includes("key-writer-b"))!;
+        expect(projA?.workspaceRoot).toBeTruthy();
+        expect(projB?.workspaceRoot).toBeTruthy();
         expect(fake.projects.size).toBe(1);
-        expect(fake.deletedProjectIds).toHaveLength(1);
+        expect(fake.deletedProjectIds).toEqual([projB.id]);
+        expect(fake.projects.has(projA.id)).toBe(true);
+        expect(fake.projects.has(projB.id)).toBe(false);
+        expect(existsSync(projA.workspaceRoot!)).toBe(true);
+        expect(existsSync(projB.workspaceRoot!)).toBe(false);
         const stateAfterFail = replayJournal(env.runPaths.journalPath).state;
+        expect(Object.values(stateAfterFail.checkers)).toHaveLength(2);
         const recA = Object.values(stateAfterFail.checkers).find((c) => c.role === "key_writer_a")!;
         const recB = Object.values(stateAfterFail.checkers).find((c) => c.role === "key_writer_b")!;
         expect(recA.status).toBe("failed");
         expect(recA.projectPreserved).toBe(true);
         expect(recA.cleanedUp).toBe(false);
-        expect(fake.projects.has(recA.projectId!)).toBe(true);
-        expect(existsSync(recA.checkoutDir!)).toBe(true);
         expect(recB.cleanedUp).toBe(true);
-        expect(fake.projects.has(recB.projectId!)).toBe(false);
-        expect(existsSync(recB.checkoutDir!)).toBe(false);
       } finally {
         await client.close();
         fake.stop();
@@ -3147,7 +3153,7 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
       }
     }
 
-    // 5. S1 reverse ordering: writer A stalls on approval BEFORE writer B fails permanently!
+    // 5. S1 reverse ordering: writer A stalls on approval BEFORE writer B finishes permanent failure!
     // Post-settle reconciliation MUST clean up A's retained non-failed project & checkout while keeping B's failed project (Fix H).
     {
       const env = makeTempEnv("fix-c-stall-then-permanent-fail", "Update README prose only.\n");
@@ -3158,14 +3164,15 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
       const client = new McpClient({ mcpUrl: fake.mcpUrl, token: fake.token });
       try {
         await client.initialize();
-        let resolveAStalled!: () => void;
-        const aStalled = new Promise<void>((resolve) => {
-          resolveAStalled = resolve;
+        let resolveBWaitThrew!: () => void;
+        const bWaitThrew = new Promise<void>((resolve) => {
+          resolveBWaitThrew = resolve;
         });
-        let resolveBFailed!: () => void;
-        const bFailed = new Promise<void>((resolve) => {
-          resolveBFailed = resolve;
+        let resolveAStallSettled!: () => void;
+        const aStallSettled = new Promise<void>((resolve) => {
+          resolveAStallSettled = resolve;
         });
+        const eventOrder: string[] = [];
 
         fake.injectFault("t3_thread_wait", {
           kind: "stalled_on_approval",
@@ -3180,26 +3187,35 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
         });
 
         // Order events deterministically:
-        // 1) A enters t3_thread_read(view="messages") after stalled_on_approval wait timeout and signals aStalled.
-        // 2) B's t3_thread_wait proceeds and fails with permanent tool_error (signaling bFailed).
-        // 3) A's stall read completes -> pair sees BOTH A's stall and B's permanent failure -> throws B's error, cleans up A, preserves B!
+        // 1) B's t3_thread_wait fails immediately with tool_error, entering B's post-error diagnostic read.
+        // 2) Hold B's post-error diagnostic read (t3_thread_read) until A's approval stall has ALREADY settled!
+        // 3) Release B's diagnostic read -> B journals checker_failed & rejects AFTER A settled -> pair throws B's error, cleans up A, preserves B!
         const orderedClient: McpToolCaller = {
           async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
             const thread = fake.launchedThreads.find((t) => t.threadId === args.threadId);
-            if (name === "t3_thread_wait" && thread?.title.includes("key_writer_b")) {
-              await aStalled;
-              try {
-                return await client.callTool<T>(name, args);
-              } finally {
-                resolveBFailed();
+            if (name === "t3_thread_wait" && thread?.title.includes("key_writer_a")) {
+              await bWaitThrew;
+            }
+            if (name === "t3_thread_read" && thread?.title.includes("key_writer_b")) {
+              await aStallSettled;
+              eventOrder.push("b_post_error_diag");
+            }
+            try {
+              const res = await client.callTool<T>(name, args);
+              if (name === "t3_thread_read" && args.view === "messages" && thread?.title.includes("key_writer_a")) {
+                // Release B only on the next macrotask after A's stall inspection returns so A's ThreadStalledError settles first.
+                setTimeout(() => {
+                  eventOrder.push("a_stall_settled");
+                  resolveAStallSettled();
+                }, 10);
               }
+              return res;
+            } catch (err) {
+              if (name === "t3_thread_wait" && thread?.title.includes("key_writer_b")) {
+                resolveBWaitThrew();
+              }
+              throw err;
             }
-            const res = await client.callTool<T>(name, args);
-            if (name === "t3_thread_read" && args.view === "messages" && thread?.title.includes("key_writer_a")) {
-              resolveAStalled();
-              await bFailed;
-            }
-            return res;
           },
         };
 
@@ -3217,19 +3233,26 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
           }),
         ).rejects.toThrow(/Permanent provider error on key_writer_b/u);
 
-        // Non-failed A's initially retained project & checkout MUST be cleaned up; failed B's project preserved (Fix H).
+        expect(eventOrder[0]).toBe("a_stall_settled");
+        expect(eventOrder[1]).toBe("b_post_error_diag");
+        // Non-failed A's initially retained concrete workspace & project MUST be cleaned up; failed B's preserved (Fix H).
+        expect(fake.createdProjects).toHaveLength(2);
+        const projA = fake.createdProjects.find((p) => p.title.includes("key-writer-a"))!;
+        const projB = fake.createdProjects.find((p) => p.title.includes("key-writer-b"))!;
         expect(fake.projects.size).toBe(1);
-        expect(fake.deletedProjectIds).toHaveLength(1);
+        expect(fake.deletedProjectIds).toEqual([projA.id]);
+        expect(fake.projects.has(projA.id)).toBe(false);
+        expect(fake.projects.has(projB.id)).toBe(true);
+        expect(existsSync(projA.workspaceRoot!)).toBe(false);
+        expect(existsSync(projB.workspaceRoot!)).toBe(true);
         const stateAfterFail = replayJournal(env.runPaths.journalPath).state;
+        expect(Object.values(stateAfterFail.checkers)).toHaveLength(2);
         const recA = Object.values(stateAfterFail.checkers).find((c) => c.role === "key_writer_a")!;
         const recB = Object.values(stateAfterFail.checkers).find((c) => c.role === "key_writer_b")!;
         expect(recA.cleanedUp).toBe(true);
-        expect(existsSync(recA.checkoutDir!)).toBe(false);
         expect(recB.status).toBe("failed");
         expect(recB.projectPreserved).toBe(true);
         expect(recB.cleanedUp).toBe(false);
-        expect(fake.projects.has(recB.projectId!)).toBe(true);
-        expect(existsSync(recB.checkoutDir!)).toBe(true);
       } finally {
         await client.close();
         fake.stop();
@@ -3292,16 +3315,21 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
           }),
         ).rejects.toThrow(/Permanent provider error on key_writer_b/u);
         expect(fake.createdProjects).toHaveLength(2);
+        const projA = fake.createdProjects.find((p) => p.title.includes("key-writer-a"))!;
+        const projB = fake.createdProjects.find((p) => p.title.includes("key-writer-b"))!;
         expect(fake.projects.size).toBe(1);
-        expect(fake.deletedProjectIds).toHaveLength(1);
+        expect(fake.deletedProjectIds).toEqual([projA.id]);
+        expect(fake.projects.has(projA.id)).toBe(false);
+        expect(fake.projects.has(projB.id)).toBe(true);
+        expect(existsSync(projA.workspaceRoot!)).toBe(false);
+        expect(existsSync(projB.workspaceRoot!)).toBe(true);
         const stateAfterFail = replayJournal(env.runPaths.journalPath).state;
         const recA = Object.values(stateAfterFail.checkers).find((c) => c.role === "key_writer_a")!;
         const recB = Object.values(stateAfterFail.checkers).find((c) => c.role === "key_writer_b")!;
         expect(recA.cleanedUp).toBe(true);
-        expect(existsSync(recA.checkoutDir!)).toBe(false);
         expect(recB.status).toBe("failed");
         expect(recB.projectPreserved).toBe(true);
-        expect(fake.projects.has(recB.projectId!)).toBe(true);
+        expect(recB.cleanedUp).toBe(false);
       } finally {
         await client.close();
         fake.stop();
@@ -3454,6 +3482,8 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
         expect(finalA.cleanupDeferredError).toBeUndefined();
         expect(finalB.status).toBe("failed");
         expect(finalB.projectPreserved).toBe(true);
+        expect(finalB.cleanedUp).toBe(false);
+        expect(finalB.cleanupDeferredError).toBeUndefined();
         expect(fake.projects.has(finalB.projectId!)).toBe(true);
       } finally {
         await client.close();

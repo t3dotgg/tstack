@@ -637,6 +637,8 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
         headSha,
       });
       const invalidCheckoutDirs: string[] = [];
+      const invalidSendsBefore = fakeT3.calls.filter((c) => c.toolName === "t3_thread_send").length;
+      const invalidThreadsBefore = fakeT3.launchedThreads.length;
       fakeT3.injectFault("t3_thread_launch", {
         kind: "on_call",
         remaining: 2,
@@ -670,17 +672,32 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
       }
       expect(invalidErr).toBeInstanceOf(CheckerNoOutputError);
       expect((invalidErr as Error).message).toMatch(/verdict must be 'CHANGES' when any finding has severity 'blocker'/u);
-      // Both failed attempts' projects + checkouts are preserved for inspection.
+      // Exactly 2 attempts launched and 1 repair send to EACH attempt's thread carrying the verbatim validation error!
+      const invalidThreads = fakeT3.launchedThreads.slice(invalidThreadsBefore);
+      expect(invalidThreads).toHaveLength(2);
+      const invalidRepairSends = fakeT3.calls.filter((c) => c.toolName === "t3_thread_send").slice(invalidSendsBefore);
+      expect(invalidRepairSends).toHaveLength(2);
+      expect(invalidRepairSends.map((c) => c.args.threadId)).toEqual(invalidThreads.map((t) => t.threadId));
+      for (const sendCall of invalidRepairSends) {
+        expect(String(sendCall.args.message)).toContain(CHECKER_NO_OUTPUT_REPAIR_PROMPT);
+        expect(String(sendCall.args.message)).toMatch(/verdict must be 'CHANGES' when any finding has severity 'blocker'/u);
+      }
+      // Both failed attempts' projects + checkouts are preserved for inspection, and both journal records are no_output.
       expect(fakeT3.projects.size).toBe(2);
       expect(invalidCheckoutDirs).toHaveLength(2);
       for (const dir of invalidCheckoutDirs) {
         expect(existsSync(dir)).toBe(true);
       }
-      const revInvalidRec =
-        replayJournal(run.journalPath).state.checkers["fullsend:fs-checker-test-1:checker:reviewer:rev-invalid-1"];
-      expect(revInvalidRec?.status).toBe("no_output");
-      expect(revInvalidRec?.projectPreserved).toBe(true);
-      expect(revInvalidRec?.cleanedUp).toBe(false);
+      const afterInvalidState = replayJournal(run.journalPath).state;
+      const revInvalidRec1 = afterInvalidState.checkers["fullsend:fs-checker-test-1:checker:reviewer:rev-invalid-1"];
+      const revInvalidRec2 =
+        afterInvalidState.checkers["fullsend:fs-checker-test-1:checker:reviewer:rev-invalid-1:cap-retry-2"];
+      expect(revInvalidRec1?.status).toBe("no_output");
+      expect(revInvalidRec1?.projectPreserved).toBe(true);
+      expect(revInvalidRec1?.cleanedUp).toBe(false);
+      expect(revInvalidRec2?.status).toBe("no_output");
+      expect(revInvalidRec2?.projectPreserved).toBe(true);
+      expect(revInvalidRec2?.cleanedUp).toBe(false);
 
       // In-flight stall retains temp project for idempotent re-attach, then cleans up on completion.
       const resumeBrief = assembleBrief({

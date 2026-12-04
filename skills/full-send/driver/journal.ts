@@ -1193,7 +1193,10 @@ function mergeCheckerRecord(
     const repairMessage = str("repairMessage", prev?.repairMessage);
     const lastAssistantMessage = str("lastAssistantMessage", prev?.lastAssistantMessage);
     const lastProgressAtMs = typeof p.lastProgressAtMs === "number" ? p.lastProgressAtMs : prev?.lastProgressAtMs;
-    const resetItemCount = repairRunId !== undefined && repairRunId !== prev?.repairRunId;
+    const lastItemCount =
+      typeof p.lastItemCount === "number" && Number.isInteger(p.lastItemCount) && p.lastItemCount >= 0
+        ? p.lastItemCount
+        : prev?.lastItemCount;
     return {
       role: str("role", prev?.role ?? "")!,
       briefId: str("briefId", prev?.briefId ?? "")!,
@@ -1218,7 +1221,7 @@ function mergeCheckerRecord(
       ...(prev?.cleanupDeferredError ? { cleanupDeferredError: prev.cleanupDeferredError } : {}),
       ...(prev?.waitStartedAtMs !== undefined ? { waitStartedAtMs: prev.waitStartedAtMs } : {}),
       ...(lastProgressAtMs !== undefined ? { lastProgressAtMs } : {}),
-      ...(!resetItemCount && prev?.lastItemCount !== undefined ? { lastItemCount: prev.lastItemCount } : {}),
+      ...(lastItemCount !== undefined ? { lastItemCount } : {}),
       ...(prev?.preparedAt ? { preparedAt: prev.preparedAt } : {}),
       ...(prev?.startedAt ? { startedAt: prev.startedAt } : {}),
       ...(prev?.launchDispatched !== undefined ? { launchDispatched: prev.launchDispatched } : {}),
