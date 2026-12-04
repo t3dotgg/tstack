@@ -1,6 +1,6 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve as resolvePath } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   assembleBrief,
@@ -2270,10 +2270,15 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                 ];
                 let fullDrawReplayErr: string | undefined;
                 if (effectiveInputsPath) {
-                  if (!existsSync(effectiveInputsPath)) {
-                    fullDrawReplayErr = `Locked grade inputs file is missing for grade-repair validation: ${effectiveInputsPath}`;
+                  const resolvedInputsPath = resolvePath(repoRoot, effectiveInputsPath);
+                  if (!existsSync(resolvedInputsPath)) {
+                    fullDrawReplayErr = `Locked grade inputs file is missing for grade-repair validation: ${resolvedInputsPath}`;
                   } else {
-                    rawValidationSources.push(readFileSync(effectiveInputsPath, "utf8"));
+                    try {
+                      rawValidationSources.push(readFileSync(resolvedInputsPath, "utf8"));
+                    } catch (readErr) {
+                      fullDrawReplayErr = `Failed to read locked grade inputs file for grade-repair validation (${resolvedInputsPath}): ${readErr instanceof Error ? readErr.message : String(readErr)}`;
+                    }
                   }
                 } else if (effectiveInputGen) {
                   const fullDraw = await drawSeededInputCasesFromCommand(

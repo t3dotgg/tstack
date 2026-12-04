@@ -4399,6 +4399,8 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
       ].join("\n");
       let repairedA = 0;
       let repairedB = 0;
+      const repairOrder: string[] = [];
+      const repairPromptsB: string[] = [];
       const fake = startFakeT3Server({
         requireRegisteredProject: true,
         outputHandler: (args) => {
@@ -4407,9 +4409,12 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
           if (msg.includes("Protocol Validation Failure")) {
             if (title.includes("key_writer_a")) {
               repairedA += 1;
+              repairOrder.push("A");
               return { language: "python3", oracle_source: oracleOk, input_gen_source: genACollide, reason: "fixed A gen" };
             }
             repairedB += 1;
+            repairOrder.push("B");
+            repairPromptsB.push(msg);
             return { language: "python3", oracle_source: oracleOk, input_gen_source: genBRepaired, reason: "resolved collision in B gen" };
           }
           if (msg.includes("Phase 4b: Executable Oracle")) {
@@ -4438,6 +4443,8 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
         expect(res.status).toBe("contract_required");
         expect(repairedA).toBe(1);
         expect(repairedB).toBe(1);
+        expect(repairOrder).toEqual(["A", "B"]);
+        expect(repairPromptsB[0]).toContain("missed locked rule(s) after deduplication: R2");
       } finally {
         await client.close();
         fake.stop();

@@ -710,12 +710,10 @@ export async function runSubprocessWithTimeout(params: {
       if (!useProcessGroup || typeof pid !== "number" || pid <= 0) {
         killTimer = setTimeout(() => {
           signalTree("SIGKILL");
-          const settleTimer = setTimeout(() => {
+          killTimer = setTimeout(() => {
             finish({ spawned: true, timedOut: true, exitCode: -1, stdout, stderr });
           }, 50);
-          settleTimer.unref?.();
         }, killGraceMs);
-        killTimer.unref?.();
         return;
       }
       const deadline = Date.now() + killGraceMs;
@@ -737,10 +735,8 @@ export async function runSubprocessWithTimeout(params: {
           return;
         }
         killTimer = setTimeout(pollCleanup, 25);
-        killTimer.unref?.();
       };
       killTimer = setTimeout(pollCleanup, 25);
-      killTimer.unref?.();
     }, timeoutMs);
   });
 }
