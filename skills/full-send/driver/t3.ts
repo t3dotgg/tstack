@@ -339,6 +339,8 @@ export class McpClient {
   private readonly token: string;
   private readonly fetchImpl: typeof fetch;
   private sessionId: string | undefined;
+  private initialized = false;
+  private initResult: Record<string, unknown> | undefined;
   private initPromise: Promise<Record<string, unknown>> | undefined;
   private nextId = 1;
 
@@ -395,6 +397,7 @@ export class McpClient {
   }
 
   async initialize(clientInfo = { name: "tstack-fullsend", version: "0.1.0" }): Promise<Record<string, unknown>> {
+    if (this.initialized) return this.initResult ?? {};
     if (this.initPromise) return this.initPromise;
     this.initPromise = (async () => {
       try {
@@ -404,9 +407,15 @@ export class McpClient {
           clientInfo,
         });
         await this.postRpc("notifications/initialized", undefined, true);
-        return (rpc?.result as Record<string, unknown>) ?? {};
+        const result = (rpc?.result as Record<string, unknown>) ?? {};
+        this.initResult = result;
+        this.initialized = true;
+        return result;
       } catch (err) {
         this.initPromise = undefined;
+        this.initResult = undefined;
+        this.sessionId = undefined;
+        this.initialized = false;
         throw err;
       }
     })();
@@ -414,7 +423,7 @@ export class McpClient {
   }
 
   async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown> = {}): Promise<T> {
-    if (!this.sessionId) await this.initialize();
+    if (!this.initialized) await this.initialize();
     const rpc = await this.postRpc("tools/call", { name, arguments: args });
     const result = (rpc?.result ?? {}) as {
       isError?: boolean;
@@ -440,6 +449,8 @@ export class McpClient {
 
   async close(): Promise<void> {
     this.initPromise = undefined;
+    this.initResult = undefined;
+    this.initialized = false;
     if (!this.sessionId) return;
     const sid = this.sessionId;
     this.sessionId = undefined;
@@ -614,10 +625,29 @@ export class TokenExpiredError extends Error {
   }
 }
 
+export class WaitAbortedError extends Error {
+  readonly threadId: string;
+  readonly stage?: string;
+
+  constructor(threadId: string, stage?: string, message?: string) {
+    super(message ?? `Wait aborted for thread '${threadId}'${stage ? ` in stage '${stage}'` : ""}.`);
+    this.name = "WaitAbortedError";
+    this.threadId = threadId;
+    this.stage = stage;
+  }
+}
+
 export interface ThreadReadInspection {
   readonly pendingRequestCount: number;
   readonly threadStatus?: string;
   readonly runStatus?: string;
+  readonly latestRunId?: string;
+  readonly activeRunId?: string;
+  readonly inspected: boolean;
+}
+
+function readOptionalTrimmedString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
 }
 
 export async function inspectThreadStallState(
@@ -642,24 +672,36 @@ export async function inspectThreadStallState(
         : 0;
   const pendingRequestCount = Number.isInteger(rawCount) && rawCount > 0 ? rawCount : 0;
   const threadStatus =
-    typeof nestedThread?.status === "string"
-      ? nestedThread.status
-      : typeof read.status === "string"
-        ? read.status
-        : undefined;
+    readOptionalTrimmedString(nestedThread?.status) ?? readOptionalTrimmedString(read.status);
+  const latestRunId =
+    readOptionalTrimmedString(nestedThread?.latestRunId) ?? readOptionalTrimmedString(read.latestRunId);
+  const activeRunId =
+    readOptionalTrimmedString(nestedThread?.activeRunId) ?? readOptionalTrimmedString(read.activeRunId);
   let runStatus: string | undefined;
-  if (runId && Array.isArray(read.runs)) {
-    for (const run of read.runs) {
+  if (runId) {
+    const runLists: ReadonlyArray<unknown> = [
+      ...(Array.isArray(read.recentRuns) ? read.recentRuns : []),
+      ...(Array.isArray(read.runs) ? read.runs : []),
+    ];
+    for (const run of runLists) {
       if (typeof run === "object" && run !== null && !Array.isArray(run)) {
         const rec = run as Record<string, unknown>;
-        if (rec.id === runId && typeof rec.status === "string") {
-          runStatus = rec.status;
-          break;
+        const recRunId = readOptionalTrimmedString(rec.runId) ?? readOptionalTrimmedString(rec.id);
+        if (recRunId === runId) {
+          runStatus = readOptionalTrimmedString(rec.status);
+          if (runStatus) break;
         }
       }
     }
   }
-  return { pendingRequestCount, threadStatus, ...(runStatus ? { runStatus } : {}) };
+  return {
+    pendingRequestCount,
+    ...(threadStatus ? { threadStatus } : {}),
+    ...(runStatus ? { runStatus } : {}),
+    ...(latestRunId ? { latestRunId } : {}),
+    ...(activeRunId ? { activeRunId } : {}),
+    inspected: true,
+  };
 }
 
 export interface WaitWithStallDetectionParams {
@@ -676,11 +718,63 @@ export interface WaitWithStallDetectionParams {
    * remains an explicit resumable timeout.
    */
   readonly rewaitOnTimeout?: boolean;
+  readonly signal?: AbortSignal;
   readonly stage?: string;
   readonly timeoutMessage?: string;
 }
 
 const TERMINAL_FAILED_THREAD_STATUSES = new Set(["failed", "cancelled", "interrupted", "rolled_back"]);
+
+function raceWithAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+  threadId: string,
+  stage?: string,
+): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    promise.catch(() => {});
+    return Promise.reject(new WaitAbortedError(threadId, stage));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      promise.catch(() => {});
+      reject(new WaitAbortedError(threadId, stage));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+function sleepWithAbort(
+  ms: number,
+  signal: AbortSignal | undefined,
+  threadId: string,
+  stage?: string,
+): Promise<void> {
+  if (!signal) return Bun.sleep(ms);
+  if (signal.aborted) return Promise.reject(new WaitAbortedError(threadId, stage));
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(new WaitAbortedError(threadId, stage));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
 
 /**
  * Shared stall-aware wait helper (proof row 5 + Design §2 + Fix C R-P1).
@@ -700,33 +794,73 @@ export async function waitWithStallDetection(
   const pollCapMs = params.pollCapMs ?? Math.min(15_000, totalTimeoutMs);
   const untilOutput = params.untilOutput ?? true;
   const deadline = Date.now() + totalTimeoutMs;
+  let activeRunId = readOptionalTrimmedString(params.runId);
 
   while (true) {
+    if (params.signal?.aborted) {
+      throw new WaitAbortedError(params.threadId, params.stage);
+    }
     const sliceMs = rewaitOnTimeout ? Math.max(1, pollCapMs) : Math.min(pollCapMs, Math.max(1, deadline - Date.now()));
     const waitStarted = Date.now();
-    const waited = await client.callTool("t3_thread_wait", {
-      threadId: params.threadId,
-      ...(params.runId ? { runId: params.runId } : {}),
-      untilOutput,
-      timeoutMs: sliceMs,
-    });
+    const waited = await raceWithAbort(
+      client.callTool("t3_thread_wait", {
+        threadId: params.threadId,
+        ...(activeRunId ? { runId: activeRunId } : {}),
+        untilOutput,
+        timeoutMs: sliceMs,
+      }),
+      params.signal,
+      params.threadId,
+      params.stage,
+    );
     if (waited.timedOut !== true) {
       return waited;
     }
 
+    if (params.signal?.aborted) {
+      throw new WaitAbortedError(params.threadId, params.stage);
+    }
+    const waitRunId = readOptionalTrimmedString(waited.runId);
+    if (waitRunId) {
+      activeRunId = waitRunId;
+    }
+    const waitStatus = readOptionalTrimmedString(waited.status);
     const elapsedMs = Date.now() - waitStarted;
-    let inspection: ThreadReadInspection = { pendingRequestCount: 0 };
+    let inspection: ThreadReadInspection = { pendingRequestCount: 0, inspected: false };
     try {
-      inspection = await inspectThreadStallState(client, params.threadId, params.runId);
+      inspection = await raceWithAbort(
+        inspectThreadStallState(client, params.threadId, activeRunId),
+        params.signal,
+        params.threadId,
+        params.stage,
+      );
     } catch (inspectErr) {
-      if (inspectErr instanceof TokenExpiredError) {
+      if (inspectErr instanceof TokenExpiredError || inspectErr instanceof WaitAbortedError) {
         throw inspectErr;
       }
-      // If t3_thread_read itself fails during stall check, fall through to timeout/re-wait handling.
+      // If t3_thread_read itself fails during stall check, preserve waitStatus and fall through.
     }
 
     const stageLabel = params.stage ? ` in stage '${params.stage}'` : "";
-    const effectiveStatus = inspection.runStatus ?? inspection.threadStatus;
+    let effectiveStatus: string | undefined;
+    if (inspection.inspected) {
+      if (activeRunId) {
+        if (inspection.runStatus) {
+          effectiveStatus = inspection.runStatus;
+        } else if (inspection.activeRunId || inspection.latestRunId) {
+          if (activeRunId === inspection.activeRunId || activeRunId === inspection.latestRunId) {
+            effectiveStatus = inspection.threadStatus;
+          }
+        } else {
+          effectiveStatus = inspection.threadStatus;
+        }
+      } else {
+        effectiveStatus = inspection.threadStatus;
+      }
+    } else {
+      effectiveStatus = waitStatus;
+    }
+
     if (inspection.pendingRequestCount > 0 || effectiveStatus === "waiting") {
       const countText =
         inspection.pendingRequestCount > 0
@@ -738,7 +872,7 @@ export async function waitWithStallDetection(
       throw new ThreadStalledError({
         stopReason: "stalled_on_approval",
         threadId: params.threadId,
-        runId: params.runId,
+        runId: activeRunId,
         pendingRequestCount: inspection.pendingRequestCount,
         threadStatus: effectiveStatus,
         stage: params.stage,
@@ -756,7 +890,7 @@ export async function waitWithStallDetection(
       if (elapsedMs < 2_000) {
         const backoffMs = params.pollBackoffMs ?? Math.min(500, Math.max(10, pollCapMs));
         if (backoffMs > 0) {
-          await Bun.sleep(backoffMs);
+          await sleepWithAbort(backoffMs, params.signal, params.threadId, params.stage);
         }
       }
       continue;
@@ -765,25 +899,25 @@ export async function waitWithStallDetection(
     const isSyntheticImmediateTimeout = elapsedMs < Math.min(500, sliceMs * 0.5);
     if (Date.now() >= deadline || isSyntheticImmediateTimeout) {
       const question =
-        `Thread '${params.threadId}'${stageLabel} timed out after waiting for output (status=${inspection.threadStatus ?? "unknown"}, pendingRequestCount=${inspection.pendingRequestCount}). ` +
+        `Thread '${params.threadId}'${stageLabel} timed out after waiting for output (status=${effectiveStatus ?? "unknown"}, pendingRequestCount=${inspection.pendingRequestCount}). ` +
         `Inspect the thread in T3 Code and run \`fullsend resume <run-id>\` when ready.`;
       throw new ThreadStalledError({
         stopReason: "wait_timeout",
         threadId: params.threadId,
-        runId: params.runId,
+        runId: activeRunId,
         pendingRequestCount: inspection.pendingRequestCount,
-        threadStatus: inspection.threadStatus,
+        threadStatus: effectiveStatus,
         stage: params.stage,
         question,
         message:
           params.timeoutMessage ??
-          `t3_thread_wait timed out for thread '${params.threadId}' (run=${params.runId ?? "latest"}); run remains resumable.`,
+          `t3_thread_wait timed out for thread '${params.threadId}' (run=${activeRunId ?? "latest"}); run remains resumable.`,
       });
     }
 
     // Bounded backoff before next wait slice when T3 returned early while still running.
     if (elapsedMs < 2_000) {
-      await Bun.sleep(Math.min(500, Math.max(50, deadline - Date.now())));
+      await sleepWithAbort(Math.min(500, Math.max(50, deadline - Date.now())), params.signal, params.threadId, params.stage);
     }
   }
 }

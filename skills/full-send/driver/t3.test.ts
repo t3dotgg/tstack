@@ -12,8 +12,10 @@ import {
   McpToolError,
   type OrchestratorCapabilities,
   resolveBun,
+  ThreadStalledError,
   validateJsonSchema,
   validateModelSelection,
+  waitWithStallDetection,
 } from "./t3.ts";
 import { findMatchingCommandApproval, isExactCommandApproval } from "./proof.ts";
 
@@ -419,5 +421,217 @@ describe("full-send driver T3 client (offline)", () => {
         ["/tmp"],
       ),
     ).toBeNull();
+  });
+
+  test("Fix C S2/S3: McpClient waits for notifications/initialized on concurrent calls and waitWithStallDetection scopes status to the waited runId", async () => {
+    // S3a: Hold notifications/initialized open; a concurrent callTool arriving after initialize assigned sessionId
+    // MUST still await notifications/initialized before sending tools/call.
+    {
+      let initCount = 0;
+      let notifCount = 0;
+      let toolCallBeforeNotif = false;
+      let notifDone = false;
+      let releaseNotif!: () => void;
+      const notifGate = new Promise<void>((resolve) => {
+        releaseNotif = resolve;
+      });
+      let markNotifArrived!: () => void;
+      const notifArrived = new Promise<void>((resolve) => {
+        markNotifArrived = resolve;
+      });
+
+      const customFetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const rpc = JSON.parse(String(init?.body ?? "{}")) as { id?: number; method: string };
+        if (rpc.method === "initialize") {
+          initCount += 1;
+          return Response.json(
+            { jsonrpc: "2.0", id: rpc.id, result: { protocolVersion: "2025-06-18" } },
+            { headers: { "mcp-session-id": `sess-${initCount}` } },
+          );
+        }
+        if (rpc.method === "notifications/initialized") {
+          notifCount += 1;
+          markNotifArrived();
+          await notifGate;
+          notifDone = true;
+          return new Response(null, { status: 202 });
+        }
+        if (!notifDone) {
+          toolCallBeforeNotif = true;
+          return new Response("session not initialized", { status: 400 });
+        }
+        return Response.json({
+          jsonrpc: "2.0",
+          id: rpc.id,
+          result: { structuredContent: { ok: true, id: rpc.id } },
+        });
+      }) as typeof fetch;
+
+      const client = new McpClient({ mcpUrl: "http://127.0.0.1:1/mcp", token: "tok", fetchImpl: customFetch });
+      const p1 = client.callTool<{ ok: boolean }>("ping", {});
+      await notifArrived;
+      // Second caller arrives AFTER initialize set sessionId, while notifications/initialized is still in flight!
+      const p2 = client.callTool<{ ok: boolean }>("pong", {});
+      await Bun.sleep(20);
+      expect(toolCallBeforeNotif).toBe(false);
+      releaseNotif();
+      const [r1, r2] = await Promise.all([p1, p2]);
+      expect(r1.ok).toBe(true);
+      expect(r2.ok).toBe(true);
+      expect(initCount).toBe(1);
+      expect(notifCount).toBe(1);
+      expect(toolCallBeforeNotif).toBe(false);
+    }
+
+    // S3b: If notifications/initialized fails, partial sessionId is cleared and next callTool re-initializes cleanly.
+    {
+      let initCount = 0;
+      let notifAttempts = 0;
+      const seenSessionIds: Array<string | null> = [];
+      const customFetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const rpc = JSON.parse(String(init?.body ?? "{}")) as { id?: number; method: string };
+        const hdrs = (init?.headers ?? {}) as Record<string, string>;
+        if (rpc.method === "initialize") {
+          initCount += 1;
+          seenSessionIds.push(hdrs["mcp-session-id"] ?? null);
+          return Response.json(
+            { jsonrpc: "2.0", id: rpc.id, result: { protocolVersion: "2025-06-18" } },
+            { headers: { "mcp-session-id": `sess-retry-${initCount}` } },
+          );
+        }
+        if (rpc.method === "notifications/initialized") {
+          notifAttempts += 1;
+          if (notifAttempts === 1) {
+            return new Response("transient init error", { status: 500 });
+          }
+          return new Response(null, { status: 202 });
+        }
+        return Response.json({
+          jsonrpc: "2.0",
+          id: rpc.id,
+          result: { structuredContent: { session: hdrs["mcp-session-id"] } },
+        });
+      }) as typeof fetch;
+
+      const client = new McpClient({ mcpUrl: "http://127.0.0.1:1/mcp", token: "tok", fetchImpl: customFetch });
+      await expect(client.callTool("ping", {})).rejects.toThrow(/MCP HTTP 500 on notifications\/initialized/u);
+      const recovered = await client.callTool<{ session: string }>("ping", {});
+      expect(initCount).toBe(2);
+      expect(seenSessionIds).toEqual([null, null]);
+      expect(recovered.session).toBe("sess-retry-2");
+    }
+
+    // S2a: Reused thread — waiting for earlier run-1 (completed, awaiting output) while a later run-2 failed
+    // MUST inspect recentRuns[].runId and NOT fail from thread summary status 'failed'!
+    {
+      let waitCalls = 0;
+      const result = await waitWithStallDetection(
+        {
+          async callTool(name, args) {
+            if (name === "t3_thread_wait") {
+              waitCalls += 1;
+              expect(args?.runId).toBe("run-1");
+              if (waitCalls === 1) {
+                return { threadId: "t-reused", runId: "run-1", status: "failed", timedOut: true, output: null };
+              }
+              return { threadId: "t-reused", runId: "run-1", status: "completed", timedOut: false, output: { ok: 1 } };
+            }
+            return {
+              thread: { status: "failed", latestRunId: "run-2", activeRunId: null, pendingRequestCount: 0 },
+              recentRuns: [
+                { runId: "run-2", ordinal: 2, status: "failed" },
+                { runId: "run-1", ordinal: 1, status: "completed" },
+              ],
+            };
+          },
+        },
+        { threadId: "t-reused", runId: "run-1", pollCapMs: 10, pollBackoffMs: 0 },
+      );
+      expect(waitCalls).toBe(2);
+      expect(result).toEqual({
+        threadId: "t-reused",
+        runId: "run-1",
+        status: "completed",
+        timedOut: false,
+        output: { ok: 1 },
+      });
+    }
+
+    // S2b: When recentRuns omits run-1 and latestRunId is run-2 ('failed'), thread summary status MUST NOT be borrowed for run-1.
+    {
+      let waitCalls = 0;
+      const result = await waitWithStallDetection(
+        {
+          async callTool(name) {
+            if (name === "t3_thread_wait") {
+              waitCalls += 1;
+              if (waitCalls === 1) {
+                return { threadId: "t-reused-2", runId: "run-1", status: "failed", timedOut: true, output: null };
+              }
+              return { threadId: "t-reused-2", runId: "run-1", status: "completed", timedOut: false, output: { ok: 2 } };
+            }
+            return {
+              thread: { status: "failed", latestRunId: "run-2", activeRunId: null, pendingRequestCount: 0 },
+              recentRuns: [{ runId: "run-2", ordinal: 2, status: "failed" }],
+            };
+          },
+        },
+        { threadId: "t-reused-2", runId: "run-1", pollCapMs: 10, pollBackoffMs: 0 },
+      );
+      expect(waitCalls).toBe(2);
+      expect(result.output).toEqual({ ok: 2 });
+    }
+
+    // S2c: Restarted run — t3_thread_wait returns a newer runId ('run-restarted'); driver follows that runId on subsequent wait & recentRuns lookup.
+    {
+      const waitedRunIds: Array<unknown> = [];
+      let waitCalls = 0;
+      const result = await waitWithStallDetection(
+        {
+          async callTool(name, args) {
+            if (name === "t3_thread_wait") {
+              waitCalls += 1;
+              waitedRunIds.push(args?.runId);
+              return { threadId: "t-restart", runId: "run-restarted", status: "running", timedOut: true, output: null };
+            }
+            return {
+              thread: { status: "running", latestRunId: "run-restarted", activeRunId: "run-restarted", pendingRequestCount: 0 },
+              recentRuns: [
+                { runId: "run-restarted", ordinal: 2, status: waitCalls === 1 ? "running" : "failed" },
+                { runId: "run-original", ordinal: 1, status: "interrupted" },
+              ],
+            };
+          },
+        },
+        { threadId: "t-restart", runId: "run-original", pollCapMs: 10, pollBackoffMs: 0 },
+      );
+      expect(waitedRunIds).toEqual(["run-original", "run-restarted"]);
+      expect(result).toEqual({ status: "failed", output: null });
+    }
+
+    // S2d: When follow-up t3_thread_read fails, waitWithStallDetection preserves waited.status === 'waiting' -> stalled_on_approval!
+    {
+      let caught: unknown;
+      try {
+        await waitWithStallDetection(
+          {
+            async callTool(name) {
+              if (name === "t3_thread_wait") {
+                return { threadId: "t-read-fail", runId: "run-w", status: "waiting", timedOut: true, output: null };
+              }
+              throw new Error("transient t3_thread_read failure");
+            },
+          },
+          { threadId: "t-read-fail", runId: "run-w", pollCapMs: 10, pollBackoffMs: 0, stage: "build" },
+        );
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(ThreadStalledError);
+      const stall = caught as ThreadStalledError;
+      expect(stall.stopReason).toBe("stalled_on_approval");
+      expect(stall.threadStatus).toBe("waiting");
+      expect(stall.runId).toBe("run-w");
+    }
   });
 });

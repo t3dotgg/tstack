@@ -5372,10 +5372,22 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       });
       try {
         fake.registerProject({ id: "proj-fixc-1", title: "fixc-1", workspaceRoot: repoDir });
-        // Inject 6 consecutive wait_timeouts (while pendingRequestCount===0) spanning key, build, and review!
-        for (let i = 0; i < 6; i += 1) {
-          fake.injectFault("t3_thread_wait", { kind: "wait_timeout" });
-        }
+        // Inject 2 wait_timeouts PER STAGE (key_writer_a, default T3 build, and reviewer) so every stage proves auto re-wait!
+        fake.injectFault("t3_thread_wait", {
+          kind: "wait_timeout",
+          remaining: 2,
+          match: (_args, thread) => Boolean(thread?.title.includes("key_writer_a")),
+        });
+        fake.injectFault("t3_thread_wait", {
+          kind: "wait_timeout",
+          remaining: 2,
+          match: (_args, thread) => Boolean(thread?.title.startsWith("fullsend-build-")),
+        });
+        fake.injectFault("t3_thread_wait", {
+          kind: "wait_timeout",
+          remaining: 2,
+          match: (_args, thread) => Boolean(thread?.title.includes("reviewer")),
+        });
         const init = initializeRun({
           requestBytes: Buffer.from("Update README wording.\n", "utf8"),
           repoRoot: repoDir,
@@ -5406,10 +5418,35 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         expect(done.merge?.mergeCommitSha).toBe(mergeSha);
         expect(done.runStopped).toBeUndefined();
         expect(done.stopResumptions).toEqual([]);
-        // 4 threads (key_writer_a, key_writer_b, build, reviewer) + 6 timed-out waits = 10 total t3_thread_wait calls!
+        // Assert exact per-stage re-waits on the SAME (threadId, runId) across key, build, and review!
         const waitCalls = fake.calls.filter((c) => c.toolName === "t3_thread_wait");
         expect(waitCalls).toHaveLength(10);
-        // Every timed-out wait triggered a t3_thread_read stall check (6 inspections + 1 reviewer submission verify = 7 reads).
+        const findThread = (pred: (title: string) => boolean) => {
+          const found = fake.launchedThreads.find((t) => pred(t.title));
+          if (!found) throw new Error("expected launched thread");
+          return found;
+        };
+        const keyAThread = findThread((t) => t.includes("key_writer_a"));
+        const keyBThread = findThread((t) => t.includes("key_writer_b"));
+        const buildThread = findThread((t) => t.startsWith("fullsend-build-"));
+        const reviewerThread = findThread((t) => t.includes("reviewer"));
+        const waitsFor = (tid: string) => waitCalls.filter((c) => c.args.threadId === tid);
+        expect(waitsFor(keyAThread.threadId).map((c) => c.args.runId)).toEqual([
+          keyAThread.runId,
+          keyAThread.runId,
+          keyAThread.runId,
+        ]);
+        expect(waitsFor(keyBThread.threadId).map((c) => c.args.runId)).toEqual([keyBThread.runId]);
+        expect(waitsFor(buildThread.threadId).map((c) => c.args.runId)).toEqual([
+          buildThread.runId,
+          buildThread.runId,
+          buildThread.runId,
+        ]);
+        expect(waitsFor(reviewerThread.threadId).map((c) => c.args.runId)).toEqual([
+          reviewerThread.runId,
+          reviewerThread.runId,
+          reviewerThread.runId,
+        ]);
         const stallReadCalls = fake.calls.filter((c) => c.toolName === "t3_thread_read" && c.args.view === "messages");
         expect(stallReadCalls).toHaveLength(6);
       } finally {
@@ -5417,7 +5454,8 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       }
     }
 
-    // 2. Two wait_timeouts followed by stalled_on_approval -> re-waits through timeouts, stops immediately on pendingRequestCount > 0, and resumes cleanly!
+    // 2. Two wait_timeouts followed by stalled_on_approval (status='running' + pendingRequestCount=2 to isolate pendingRequestCount > 0)
+    // -> re-waits through timeouts, stops immediately on pendingRequestCount > 0, and resumes cleanly!
     {
       const stateDir = join(caseDir, "state-rewait-then-stall");
       const prClient = new FakePrClient();
@@ -5469,9 +5507,17 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
           onCheckpoint: (pt: string) => {
             if (pt === "before_stage:build" && !injectedBuildFaults) {
               injectedBuildFaults = true;
-              fake.injectFault("t3_thread_wait", { kind: "wait_timeout" });
-              fake.injectFault("t3_thread_wait", { kind: "wait_timeout" });
-              fake.injectFault("t3_thread_wait", { kind: "stalled_on_approval", pendingRequestCount: 2 });
+              fake.injectFault("t3_thread_wait", {
+                kind: "wait_timeout",
+                remaining: 2,
+                match: (_args, thread) => Boolean(thread?.title.startsWith("fullsend-build-")),
+              });
+              fake.injectFault("t3_thread_wait", {
+                kind: "stalled_on_approval",
+                pendingRequestCount: 2,
+                threadStatus: "running",
+                match: (_args, thread) => Boolean(thread?.title.startsWith("fullsend-build-")),
+              });
             }
           },
         };
@@ -5480,6 +5526,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         expect(stopped.runStopped?.stage).toBe("build");
         expect(stopped.runStopped?.stopReason).toBe("stalled_on_approval");
         expect(stopped.runStopped?.pendingRequestCount).toBe(2);
+        expect(stopped.runStopped?.threadStatus).toBe("running");
         // 2 key waits + 2 build wait_timeouts + 1 build stalled_on_approval = 5 waits before stopping!
         expect(fake.calls.filter((c) => c.toolName === "t3_thread_wait")).toHaveLength(5);
 

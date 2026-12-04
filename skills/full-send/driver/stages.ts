@@ -66,6 +66,7 @@ import {
   type OrchestratorCapabilities,
   ThreadStalledError,
   TokenExpiredError,
+  WaitAbortedError,
   waitWithStallDetection,
 } from "./t3.ts";
 
@@ -723,6 +724,7 @@ async function runOneKeyWriter(
   journalPath: string,
   attempt: number,
   ownerClarificationSection?: string,
+  signal?: AbortSignal,
 ): Promise<KeyWriterDecisionSummary> {
   // Design §3 & §4: builder claims / skip requests are NEVER forwarded to key writers and NEVER skip this stage.
   const briefSuffix = attempt > 1 ? `-r${attempt}` : "";
@@ -767,6 +769,7 @@ async function runOneKeyWriter(
     clientRequestId,
     timeoutMs: params.timeoutMs,
     waitPollTimeoutMs: params.waitPollTimeoutMs,
+    signal,
     runtimeMode: params.runtimeMode,
   });
   return {
@@ -797,6 +800,7 @@ async function runKeyOracleAuthor(
   extraInstructions: string,
   allowEmptyOracle: boolean,
   attempt: number,
+  signal?: AbortSignal,
 ): Promise<KeyOracleAuthorOutput> {
   const briefSuffix = attempt > 1 ? `-r${attempt}` : "";
   const cidSuffix = attempt > 1 ? `:r${attempt}` : "";
@@ -840,6 +844,7 @@ async function runKeyOracleAuthor(
     clientRequestId,
     timeoutMs: params.timeoutMs,
     waitPollTimeoutMs: params.waitPollTimeoutMs,
+    signal,
     runtimeMode: params.runtimeMode,
     baseOnly: true,
     outputSchemaOverride: getKeyOracleAuthorOutputSchema(),
@@ -849,16 +854,23 @@ async function runKeyOracleAuthor(
 }
 
 /**
- * Fix C (R-P1): run both cross-family key writers in parallel via Promise.allSettled so
- * wall time is bounded by max(A, B) instead of A + B, while still waiting for both
- * promises to settle cleanly (releasing temp projects/checkouts and avoiding dangling
- * writes to journal.jsonl) if either stalls or fails.
+ * Fix C (R-P1): run both cross-family key writers in parallel so wall time is bounded by
+ * max(A, B) instead of A + B. If either writer stalls or fails, abort the sibling's local
+ * wait immediately (retaining its journaled T3 thread/checkout for reattachment) and drain
+ * both local tasks via Promise.allSettled before returning so no dangling waits or cleanups
+ * outlive the stage call.
  */
 async function runKeyWriterPairInParallel<T>(
-  runA: () => Promise<T>,
-  runB: () => Promise<T>,
+  runA: (signal: AbortSignal) => Promise<T>,
+  runB: (signal: AbortSignal) => Promise<T>,
 ): Promise<[T, T]> {
-  const [resA, resB] = await Promise.allSettled([runA(), runB()]);
+  const abortController = new AbortController();
+  const wrap = (fn: (signal: AbortSignal) => Promise<T>): Promise<T> =>
+    fn(abortController.signal).catch((err) => {
+      abortController.abort();
+      throw err;
+    });
+  const [resA, resB] = await Promise.allSettled([wrap(runA), wrap(runB)]);
   if (resA.status === "fulfilled" && resB.status === "fulfilled") {
     return [resA.value, resB.value];
   }
@@ -867,8 +879,10 @@ async function runKeyWriterPairInParallel<T>(
   if (resB.status === "rejected") errors.push(resB.reason);
   const tokenErr = errors.find((e) => e instanceof TokenExpiredError);
   if (tokenErr) throw tokenErr;
-  const hardErr = errors.find((e) => !(e instanceof ThreadStalledError));
+  const hardErr = errors.find((e) => !(e instanceof ThreadStalledError) && !(e instanceof WaitAbortedError));
   if (hardErr) throw hardErr;
+  const stallErr = errors.find((e) => e instanceof ThreadStalledError);
+  if (stallErr) throw stallErr;
   throw errors[0];
 }
 
@@ -910,8 +924,10 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
   }
 
   let [keyWriterA, keyWriterB] = await runKeyWriterPairInParallel(
-    () => runOneKeyWriter("key_writer_a", params, requestPath, journalPath, attempt, ownerClarificationSection),
-    () => runOneKeyWriter("key_writer_b", params, requestPath, journalPath, attempt, ownerClarificationSection),
+    (signal) =>
+      runOneKeyWriter("key_writer_a", params, requestPath, journalPath, attempt, ownerClarificationSection, signal),
+    (signal) =>
+      runOneKeyWriter("key_writer_b", params, requestPath, journalPath, attempt, ownerClarificationSection, signal),
   );
   const initialDecision = decideKeyStage(keyWriterA.status, keyWriterB.status);
 
@@ -1220,8 +1236,10 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
 
   if (lockedGradeMode === "oracle-grade") {
     const [authorA, authorB] = await runKeyWriterPairInParallel(
-      () => runKeyOracleAuthor("key_writer_a", params, requestPath, journalPath, oraclePhaseInstructions, false, attempt),
-      () => runKeyOracleAuthor("key_writer_b", params, requestPath, journalPath, oraclePhaseInstructions, false, attempt),
+      (signal) =>
+        runKeyOracleAuthor("key_writer_a", params, requestPath, journalPath, oraclePhaseInstructions, false, attempt, signal),
+      (signal) =>
+        runKeyOracleAuthor("key_writer_b", params, requestPath, journalPath, oraclePhaseInstructions, false, attempt, signal),
     );
 
     const oracleAPath = writeOracleFile(`oracle_a.${extFor(authorA.language)}`, authorA.oracle_source);

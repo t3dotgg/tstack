@@ -31,6 +31,7 @@ import {
   ThreadStalledError,
   TokenExpiredError,
   validateModelSelection,
+  WaitAbortedError,
   waitWithStallDetection,
 } from "./t3.ts";
 
@@ -63,6 +64,7 @@ export interface RunCheckerParams<R extends CheckerRole = CheckerRole, Out = Che
   readonly clientRequestId?: string;
   readonly timeoutMs?: number;
   readonly waitPollTimeoutMs?: number;
+  readonly signal?: AbortSignal;
   readonly runtimeMode?: "approval-required" | "auto";
   readonly baseOnly?: boolean;
   readonly outputSchemaOverride?: Record<string, unknown>;
@@ -899,6 +901,9 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
 
   try {
     if (!checkoutDir) {
+      if (params.signal?.aborted) {
+        throw new WaitAbortedError(clientRequestId, `checker:${role}`);
+      }
       const checkout = createIsolatedCheckout(params.repoRoot, commitSha, workRoot);
       checkoutDir = checkout.checkoutDir;
 
@@ -920,6 +925,10 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
     }
 
     if (!projectId) {
+      if (params.signal?.aborted) {
+        retainForResume = true;
+        throw new WaitAbortedError(clientRequestId, `checker:${role}`);
+      }
       // Preserve checkout if project registration commits before reply is received.
       retainForResume = true;
       let resolvedProjectId =
@@ -953,6 +962,10 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
     }
 
     if (!threadId) {
+      if (params.signal?.aborted) {
+        retainForResume = true;
+        throw new WaitAbortedError(clientRequestId, `checker:${role}`);
+      }
       // Preserve prepared project and checkout until launch supplies a valid threadId and checker_started is journaled.
       retainForResume = true;
       const launched = await launchGuardedThread(client, capabilities, {
@@ -1002,11 +1015,12 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
         untilOutput: true,
         timeoutMs: totalTimeoutMs,
         pollCapMs,
+        signal: params.signal,
         stage: `checker:${role}`,
         timeoutMessage: `Checker '${role}' timed out waiting for output (threadId=${threadId}, clientRequestId=${clientRequestId}); temporary project retained for resume.`,
       });
     } catch (err) {
-      if (err instanceof ThreadStalledError) {
+      if (err instanceof ThreadStalledError || err instanceof WaitAbortedError) {
         retainForResume = true;
       }
       throw err;
@@ -1073,7 +1087,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
     };
   } catch (err) {
     primaryError = err;
-    if (err instanceof TokenExpiredError) {
+    if (err instanceof TokenExpiredError || err instanceof WaitAbortedError) {
       retainForResume = true;
     }
     if (startedJournaled && !retainForResume) {
