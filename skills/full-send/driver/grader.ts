@@ -1,10 +1,18 @@
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { createIsolatedCheckout } from "./checker.ts";
 import type { ModelFamily } from "./lock.ts";
-import { FULL_SHA_RE } from "./schemas.ts";
+import {
+  formatRunnerCommandForKeytool,
+  FULL_SHA_RE,
+  type PublicFixtureCase,
+  type RunnerDescriptor,
+  runnerDescriptorToExecArgv,
+  validateRunnerDescriptor,
+} from "./schemas.ts";
 
 export interface OracleSpec {
   readonly id: string;
@@ -25,6 +33,7 @@ export interface GradeRequest {
   readonly keyPath?: string;
   readonly keySha256?: string;
   readonly oracles: ReadonlyArray<OracleSpec>;
+  readonly oracleFiles?: ReadonlyArray<string>;
   readonly requiredRules?: ReadonlyArray<string>;
   readonly trackedFiles: ReadonlyArray<string>;
   readonly attempt: number;
@@ -273,6 +282,15 @@ export class KeytoolGrader implements Grader {
     }
     if (request.trackedFiles.length > 0) {
       args.push("--files", ...request.trackedFiles);
+      if (mode === "oracle-grade" && request.oracleFiles && request.oracleFiles.length > 0) {
+        const textCandidates = filterUtf8TextTrackedFiles(request.repoRoot, request.trackedFiles);
+        if (textCandidates.length === 0) {
+          throw new Error(
+            "KeytoolGrader (oracle-grade) --oracle-files requires at least one UTF-8 text file in trackedFiles.",
+          );
+        }
+        args.push("--candidate-files", ...textCandidates, "--oracle-files", ...request.oracleFiles);
+      }
     }
     const receiptPath = this.opts.receiptOutDir
       ? join(this.opts.receiptOutDir, `grade-attempt-${request.attempt}-${request.headCommitSha.slice(0, 12)}.json`)
@@ -370,5 +388,395 @@ export class KeytoolGrader implements Grader {
 
     assertCommitLockedGradeResult(request, result);
     return result;
+  }
+}
+
+export type JsonProtocolCheckResult =
+  | { readonly ok: true; readonly values: ReadonlyArray<unknown> }
+  | { readonly ok: false; readonly reason: string };
+
+/**
+ * Runs a keytool-compatible JSON runner or oracle directly via execv (NO shell),
+ * feeding `{ cases: [{ layer, input }, ...] }` on stdin and validating
+ * `{ status: "ok", results: [{ ok: true, value: ... }, ...] }` on stdout.
+ */
+export async function runJsonProtocolCommand(params: {
+  readonly argv: ReadonlyArray<string>;
+  readonly cwd: string;
+  readonly fixtures: ReadonlyArray<PublicFixtureCase>;
+  readonly env?: Record<string, string | undefined>;
+  readonly timeoutMs?: number;
+  readonly label?: string;
+}): Promise<JsonProtocolCheckResult> {
+  const label = params.label ?? "runner";
+  if (params.argv.length === 0) {
+    return { ok: false, reason: `${label} argv is empty.` };
+  }
+  if (params.fixtures.length === 0) {
+    return { ok: false, reason: `${label} probe requires at least one public fixture.` };
+  }
+  const payload = JSON.stringify({
+    cases: params.fixtures.map((f) => ({ layer: f.layer, input: f.input })),
+  });
+  const timeoutMs = params.timeoutMs ?? 30_000;
+
+  let proc: ReturnType<typeof Bun.spawn>;
+  try {
+    proc = Bun.spawn([...params.argv], {
+      cwd: params.cwd,
+      env: { ...process.env, ...(params.env ?? {}), PYTHONDONTWRITEBYTECODE: "1" },
+      stdin: Buffer.from(payload, "utf8"),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      reason: `Failed to spawn ${label} (${params.argv[0]}): ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
+  const readOwnedStream = (
+    stream: ReadableStream<Uint8Array> | number | null | undefined,
+  ): { readonly promise: Promise<string>; readonly cancel: () => void } => {
+    if (!stream || typeof stream === "number") {
+      return { promise: Promise.resolve(""), cancel: () => undefined };
+    }
+    const reader = stream.getReader();
+    const decoder = new TextDecoder("utf-8");
+    const promise = (async () => {
+      let out = "";
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) out += decoder.decode(value, { stream: true });
+        }
+        out += decoder.decode();
+      } catch {
+        // stream cancelled on timeout
+      } finally {
+        try {
+          reader.releaseLock();
+        } catch {
+          // ignore
+        }
+      }
+      return out;
+    })();
+    return {
+      promise,
+      cancel: () => {
+        void reader.cancel().catch(() => undefined);
+      },
+    };
+  };
+
+  const stdoutReader = readOwnedStream(proc.stdout);
+  const stderrReader = readOwnedStream(proc.stderr);
+
+  let timedOut = false;
+  let timeoutResolve: (() => void) | undefined;
+  const timeoutPromise = new Promise<void>((resolve) => {
+    timeoutResolve = resolve;
+  });
+  let killTimer: ReturnType<typeof setTimeout> | undefined;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    try {
+      proc.kill("SIGTERM");
+    } catch {
+      // ignore
+    }
+    // Cancel our owned stream readers immediately so inherited child pipes cannot keep Bun alive.
+    stdoutReader.cancel();
+    stderrReader.cancel();
+    // Give supervisors (such as starter tools.py) a bounded grace window to reap child sessions on SIGTERM.
+    killTimer = setTimeout(() => {
+      try {
+        proc.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+      timeoutResolve?.();
+    }, 2_500);
+    killTimer.unref?.();
+    void proc.exited.then(() => {
+      if (killTimer) clearTimeout(killTimer);
+      timeoutResolve?.();
+    });
+  }, timeoutMs);
+
+  let exitCode = -1;
+  let stdout = "";
+  let stderr = "";
+  try {
+    const donePromise = Promise.all([proc.exited, stdoutReader.promise, stderrReader.promise]).then(
+      ([code, outText, errText]) => {
+        exitCode = code;
+        stdout = outText;
+        stderr = errText;
+      },
+    );
+    await Promise.race([donePromise, timeoutPromise]);
+  } finally {
+    clearTimeout(timer);
+    if (killTimer) clearTimeout(killTimer);
+  }
+
+  if (timedOut) {
+    return { ok: false, reason: `${label} timed out after ${timeoutMs}ms.` };
+  }
+  if (exitCode !== 0) {
+    const detail = (stderr || stdout).trim().slice(0, 400);
+    return { ok: false, reason: `${label} exited ${exitCode}${detail ? `: ${detail}` : ""}` };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stdout.trim());
+  } catch (err) {
+    return {
+      ok: false,
+      reason: `${label} wrote non-JSON stdout (${err instanceof Error ? err.message : String(err)}): ${stdout.trim().slice(0, 200)}`,
+    };
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return { ok: false, reason: `${label} stdout must be a JSON object.` };
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (obj.status !== "ok") {
+    return { ok: false, reason: `${label} returned status '${String(obj.status)}' (expected 'ok').` };
+  }
+  if (!Array.isArray(obj.results) || obj.results.length !== params.fixtures.length) {
+    return {
+      ok: false,
+      reason: `${label} returned ${Array.isArray(obj.results) ? obj.results.length : "non-array"} result(s), expected ${params.fixtures.length}.`,
+    };
+  }
+  const values: unknown[] = [];
+  for (let i = 0; i < obj.results.length; i += 1) {
+    const item = obj.results[i];
+    if (typeof item !== "object" || item === null || Array.isArray(item)) {
+      return { ok: false, reason: `${label} results[${i}] must be a JSON object.` };
+    }
+    const r = item as Record<string, unknown>;
+    if (r.ok !== true) {
+      return {
+        ok: false,
+        reason: `${label} results[${i}] reported ok=${String(r.ok)}${typeof r.error === "string" ? ` (${r.error})` : ""}.`,
+      };
+    }
+    if (!("value" in r)) {
+      return { ok: false, reason: `${label} results[${i}] is missing required 'value' field.` };
+    }
+    values.push(r.value);
+  }
+  return { ok: true, values };
+}
+
+function filterUtf8TextTrackedFiles(repoRoot: string, trackedFiles: ReadonlyArray<string>): string[] {
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  const textFiles: string[] = [];
+  for (const rel of trackedFiles) {
+    const abs = join(repoRoot, rel);
+    if (!existsSync(abs)) continue;
+    try {
+      const buf = readFileSync(abs);
+      if (buf.includes(0)) continue;
+      decoder.decode(buf);
+      textFiles.push(rel);
+    } catch {
+      // Binary or non-UTF-8 asset: stays hashed in `--files`, excluded from text-only copy scan.
+    }
+  }
+  return textFiles;
+}
+
+function quotePosixShellArg(arg: string): string {
+  if (/^[A-Za-z0-9_./:=+-]+$/u.test(arg)) return arg;
+  return `'${arg.replaceAll("'", "'\\''")}'`;
+}
+
+function commitHasTypeScriptStarterTools(repoRoot: string, commitSha: string): boolean {
+  const hasTools =
+    Bun.spawnSync(["git", "cat-file", "-e", `${commitSha}:scripts/tools.py`], {
+      cwd: repoRoot,
+      stdout: "pipe",
+      stderr: "pipe",
+    }).exitCode === 0;
+  const hasLock =
+    Bun.spawnSync(["git", "cat-file", "-e", `${commitSha}:pnpm-lock.yaml`], {
+      cwd: repoRoot,
+      stdout: "pipe",
+      stderr: "pipe",
+    }).exitCode === 0;
+  return hasTools && hasLock;
+}
+
+/**
+ * Writes a driver-owned wrapper under `<runDir>/oracles/ts-runner-wrapper.py` so probe,
+ * hidden grading (both oracle-grade and old-code-grade exported base trees), and gate
+ * receipt recording all provision pinned TS starter dependencies identically before running
+ * `bun`/`node` shims.
+ */
+export function ensureTypeScriptRunnerWrapper(runDir: string): string {
+  const dir = join(runDir, "oracles");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  chmodSync(dir, 0o700);
+  const wrapperPath = join(dir, "ts-runner-wrapper.py");
+  const src = [
+    "#!/usr/bin/env python3",
+    "import os",
+    "import signal",
+    "import subprocess",
+    "import sys",
+    "",
+    "def main() -> int:",
+    "    argv = sys.argv[1:]",
+    "    if not argv:",
+    "        sys.stderr.write('ts-runner-wrapper: missing runner argv\\n')",
+    "        return 2",
+    "    env = dict(os.environ)",
+    "    env['PYTHONDONTWRITEBYTECODE'] = '1'",
+    "    if os.path.isfile('scripts/tools.py') and os.path.isfile('pnpm-lock.yaml'):",
+    "        if not os.path.isdir('node_modules'):",
+    "            class _Terminated(BaseException):",
+    "                pass",
+    "            inst = subprocess.Popen([sys.executable, 'scripts/tools.py', 'install'], stdout=sys.stderr, stderr=sys.stderr, env=env, start_new_session=True)",
+    "            def _on_term(_sig, _frame):",
+    "                raise _Terminated()",
+    "            signal.signal(signal.SIGTERM, _on_term)",
+    "            try:",
+    "                rc = inst.wait()",
+    "            except _Terminated:",
+    "                signal.signal(signal.SIGTERM, signal.SIG_IGN)",
+    "                try:",
+    "                    inst.terminate()",
+    "                except OSError:",
+    "                    pass",
+    "                try:",
+    "                    inst.wait(timeout=2.0)",
+    "                except subprocess.TimeoutExpired:",
+    "                    try:",
+    "                        os.killpg(inst.pid, signal.SIGKILL)",
+    "                    except OSError:",
+    "                        pass",
+    "                    try:",
+    "                        inst.wait(timeout=0.5)",
+    "                    except subprocess.TimeoutExpired:",
+    "                        pass",
+    "                sys.exit(124)",
+    "            finally:",
+    "                signal.signal(signal.SIGTERM, signal.SIG_DFL)",
+    "            if rc != 0:",
+    "                return rc",
+    "        if argv[0] == 'node':",
+    "            np = subprocess.run([sys.executable, 'scripts/tools.py', 'node'], capture_output=True, text=True, env=env)",
+    "            node_bin = np.stdout.strip() if np.returncode == 0 else ''",
+    "            if node_bin:",
+    "                env['PATH'] = os.path.dirname(node_bin) + os.pathsep + env.get('PATH', '')",
+    "    os.execvpe(argv[0], argv, env)",
+    "",
+    "if __name__ == '__main__':",
+    "    sys.exit(main())",
+    "",
+  ].join("\n");
+  writeFileSync(wrapperPath, src, { encoding: "utf8", mode: 0o700 });
+  chmodSync(wrapperPath, 0o700);
+  return wrapperPath;
+}
+
+export function buildEffectiveRunnerExecArgv(
+  desc: RunnerDescriptor,
+  ctx: { readonly repoRoot: string; readonly commitSha: string; readonly runDir?: string },
+): string[] {
+  const baseArgv = runnerDescriptorToExecArgv(desc);
+  if (
+    ctx.runDir &&
+    (desc.runtime === "bun" || desc.runtime === "node") &&
+    commitHasTypeScriptStarterTools(ctx.repoRoot, ctx.commitSha)
+  ) {
+    return ["python3", ensureTypeScriptRunnerWrapper(ctx.runDir), ...baseArgv];
+  }
+  return baseArgv;
+}
+
+export function formatEffectiveRunnerCommand(
+  desc: RunnerDescriptor,
+  ctx: { readonly repoRoot: string; readonly commitSha: string; readonly runDir?: string },
+): string {
+  const argv = buildEffectiveRunnerExecArgv(desc, ctx);
+  if (argv[0] === desc.runtime) {
+    return formatRunnerCommandForKeytool(desc);
+  }
+  return argv.map(quotePosixShellArg).join(" ");
+}
+
+/**
+ * Verifies a candidate or base runner shim on an exact committed git SHA:
+ * 1) `runner` validates cleanly against RunnerDescriptor rules (safe runtime, repo-relative entry, bound argv)
+ * 2) `runner.entry` exists as a regular tracked file blob on `commitSha` (`git ls-tree`)
+ * 3) Running the exact effective runner argv in a clean isolated checkout of `commitSha` (NO shell) speaks the
+ *    exact `keytool.py` JSON protocol across all `fixtures`.
+ */
+export async function verifyRunnerShimOnCommit(params: {
+  readonly repoRoot: string;
+  readonly commitSha: string;
+  readonly workRoot: string;
+  readonly runDir?: string;
+  readonly runner: RunnerDescriptor;
+  readonly fixtures: ReadonlyArray<PublicFixtureCase>;
+  readonly timeoutMs?: number;
+  readonly label?: string;
+}): Promise<JsonProtocolCheckResult> {
+  const label = params.label ?? "candidate runner shim";
+  if (!FULL_SHA_RE.test(params.commitSha)) {
+    return { ok: false, reason: `Invalid commit SHA '${params.commitSha}' for ${label} verification.` };
+  }
+  const errors: string[] = [];
+  const validated = validateRunnerDescriptor(params.runner, label, errors);
+  if (errors.length > 0 || !validated) {
+    return { ok: false, reason: errors.join("; ") || `Invalid ${label} descriptor.` };
+  }
+  // Verify `validated.entry` is a regular tracked file blob (mode 100644/100755, NOT symlink/submodule/tree) on `commitSha`.
+  const tree = Bun.spawnSync(["git", "ls-tree", "-z", params.commitSha, "--", validated.entry], {
+    cwd: params.repoRoot,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const treeEntry = tree.exitCode === 0 ? tree.stdout.toString("utf8").split("\0").find(Boolean) : undefined;
+  const tabIdx = treeEntry ? treeEntry.indexOf("\t") : -1;
+  const metaParts = tabIdx > 0 ? treeEntry!.slice(0, tabIdx).split(/\s+/u) : [];
+  const treeMode = metaParts[0];
+  const treeType = metaParts[1];
+  const treePath = tabIdx > 0 ? treeEntry!.slice(tabIdx + 1) : "";
+  if (
+    tree.exitCode !== 0 ||
+    treePath !== validated.entry ||
+    treeType !== "blob" ||
+    (treeMode !== "100644" && treeMode !== "100755")
+  ) {
+    return {
+      ok: false,
+      reason: `${label} entry '${validated.entry}' is missing, untracked, or not a regular file blob on commit ${params.commitSha.slice(0, 12)}.`,
+    };
+  }
+  const checkout = createIsolatedCheckout(params.repoRoot, params.commitSha, params.workRoot);
+  try {
+    const argv = buildEffectiveRunnerExecArgv(validated, {
+      repoRoot: params.repoRoot,
+      commitSha: params.commitSha,
+      runDir: params.runDir ?? dirname(params.workRoot),
+    });
+    return await runJsonProtocolCommand({
+      argv,
+      cwd: checkout.checkoutDir,
+      fixtures: params.fixtures,
+      timeoutMs: params.timeoutMs,
+      label: `${label} (${validated.entry})`,
+    });
+  } finally {
+    rmSync(checkout.checkoutDir, { recursive: true, force: true });
   }
 }

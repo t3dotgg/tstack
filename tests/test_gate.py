@@ -2255,6 +2255,121 @@ class GateTests(unittest.TestCase):
         self.assertEqual(chk2.returncode, 0, checks2)
         self.assertEqual(checks2['answer_key'][0], 'PASS', checks2)
 
+    def test_answer_key_oracle_files_forwarded_and_rejected_with_skip(self) -> None:
+        f = self.world()
+        head = f.head()
+        fake_kt = f.root / 'fake_keytool_of.py'
+        oa = f.root / 'oracle_a.py'
+        ob = f.root / 'oracle_b.py'
+        oa.write_text('print("{}")\n')
+        ob.write_text('print("{}")\n')
+        inputs_file = f.root / 'inputs.json'
+        inputs_file.write_text('{"cases": []}\n')
+        fake_kt.write_text(
+            'import json, sys\n'
+            'args = sys.argv[1:]\n'
+            'idx = args.index("--oracle-files")\n'
+            f'assert args[idx + 1:idx + 3] == [{str(oa)!r}, {str(ob)!r}], args\n'
+            f'print(json.dumps({{"accepted": True, "commit_sha": {head!r}, "inputs_sha256": "c" * 64, "failing_rules": [], "attempt": 1, "canary_leaked": False}}))\n'
+        )
+        env = f.env()
+        env['TSTACK_ANSWER_KEY_TOOL'] = str(fake_kt)
+        bad_skip = f.gate('record', 'answer-key', '--skip-reason', 'not allowed', '--oracle-files', str(oa), env=env)
+        self.assertEqual(bad_skip.returncode, 2, bad_skip.stdout + bad_skip.stderr)
+        self.assertEqual(bad_skip.stderr.strip(), 'gate: pass either --skip-reason or grading flags, not both')
+
+        # Bare --oracle-files with zero paths MUST be rejected by argparse (nargs='+')
+        bare_flag = f.gate('record', 'answer-key', '--skip-reason', 'not allowed', '--oracle-files', env=env)
+        self.assertEqual(bare_flag.returncode, 2, bare_flag.stdout + bare_flag.stderr)
+        self.assertEqual(
+            bare_flag.stderr.strip().splitlines()[-1],
+            'gate record answer-key: error: argument --oracle-files: expected at least one argument',
+        )
+
+        # --oracle-files without --files MUST be rejected cleanly (never silently dropped)
+        bad_no_files = f.gate(
+            'record', 'answer-key', '--grade-mode', 'oracle-grade',
+            '--oracle-a', 'echo oa', '--model-a', 'gpt-6.2-sol',
+            '--oracle-b', 'echo ob', '--model-b', 'gemini-4-neon',
+            '--runner', 'echo cand', '--inputs', str(inputs_file),
+            '--oracle-files', str(oa), str(ob),
+            env=env,
+        )
+        self.assertEqual(bad_no_files.returncode, 2, bad_no_files.stdout + bad_no_files.stderr)
+        self.assertEqual(bad_no_files.stderr.strip(), 'gate: --oracle-files requires --files')
+
+        # --oracle-files outside oracle-grade mode MUST be rejected
+        bad_mode = f.gate(
+            'record', 'answer-key', '--grade-mode', 'old-code-grade',
+            '--base-runner', 'echo base', '--base-ref', f.base(),
+            '--runner', 'echo cand', '--inputs', str(inputs_file),
+            '--files', 'app.py', '--oracle-files', str(oa),
+            env=env,
+        )
+        self.assertEqual(bad_mode.returncode, 2, bad_mode.stdout + bad_mode.stderr)
+        self.assertEqual(bad_mode.stderr.strip(), 'gate: --oracle-files is only valid with --grade-mode oracle-grade')
+
+        # Binary assets stay hashed in --files while --candidate-files forwards only UTF-8 text files!
+        (f.work / 'icon.png').write_bytes(b'\x89PNG\r\n\x1a\n\x00\xff')
+        subprocess.run(['git', '-C', str(f.work), 'add', 'icon.png'], check=True)
+        subprocess.run(['git', '-C', str(f.work), 'commit', '-q', '-m', 'add binary icon'], check=True)
+        head = f.head()
+
+        # Binary-only --files with explicit --oracle-files MUST be rejected cleanly (never silently dropped)
+        bad_binary_only = f.gate(
+            'record', 'answer-key', '--grade-mode', 'oracle-grade',
+            '--oracle-a', 'echo oa', '--model-a', 'gpt-6.2-sol',
+            '--oracle-b', 'echo ob', '--model-b', 'gemini-4-neon',
+            '--runner', 'echo cand', '--inputs', str(inputs_file),
+            '--files', 'icon.png', '--oracle-files', str(oa), str(ob),
+            env=env,
+        )
+        self.assertEqual(bad_binary_only.returncode, 2, bad_binary_only.stdout + bad_binary_only.stderr)
+        self.assertEqual(
+            bad_binary_only.stderr.strip(),
+            'gate: --oracle-files requires at least one UTF-8 text file in --files',
+        )
+
+        fake_kt.write_text(
+            'import json, sys\n'
+            'args = sys.argv[1:]\n'
+            'def get_list(flag):\n'
+            '    i = args.index(flag) + 1\n'
+            '    out = []\n'
+            '    while i < len(args) and not args[i].startswith("--"):\n'
+            '        out.append(args[i])\n'
+            '        i += 1\n'
+            '    return out\n'
+            f'assert get_list("--oracle-files") == [{str(oa)!r}, {str(ob)!r}], args\n'
+            'assert get_list("--files") == ["app.py", "icon.png"], args\n'
+            'assert get_list("--candidate-files") == ["app.py"], args\n'
+            f'print(json.dumps({{"accepted": True, "commit_sha": {head!r}, "inputs_sha256": "c" * 64, "failing_rules": [], "attempt": 1, "canary_leaked": False}}))\n'
+        )
+        receipts_log = next((f.work / '.git' / 'tstack-gate').rglob('receipts.jsonl'))
+        before_ak = [r for r in map(json.loads, receipts_log.read_text().splitlines()) if r.get('kind') == 'answer_key']
+        proc = f.gate(
+            'record', 'answer-key', '--grade-mode', 'oracle-grade',
+            '--oracle-a', 'echo oa', '--model-a', 'gpt-6.2-sol',
+            '--oracle-b', 'echo ob', '--model-b', 'gemini-4-neon',
+            '--runner', 'echo cand', '--inputs', str(inputs_file),
+            '--files', 'app.py', 'icon.png', '--oracle-files', str(oa), str(ob),
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        after_ak = [r for r in map(json.loads, receipts_log.read_text().splitlines()) if r.get('kind') == 'answer_key']
+        self.assertEqual(len(after_ak), len(before_ak) + 1)
+        latest = after_ak[-1]
+        self.assertEqual(latest['head'], head)
+        self.assertEqual(latest['inputs_sha256'], 'c' * 64)
+        self.assertIs(latest['accepted'], True)
+        self.assertEqual(
+            latest['files'],
+            {
+                'app.py': hashlib.sha256((f.work / 'app.py').read_bytes()).hexdigest(),
+                'icon.png': hashlib.sha256((f.work / 'icon.png').read_bytes()).hexdigest(),
+            },
+        )
+
 
 if __name__ == '__main__':
     unittest.main()

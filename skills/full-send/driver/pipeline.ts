@@ -2,7 +2,7 @@ import { existsSync, readFileSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { assembleBrief } from "./brief.ts";
+import { assembleBrief, buildLockedEntryPointBuilderSection } from "./brief.ts";
 import { createIsolatedCheckout, runChecker } from "./checker.ts";
 import {
   createAndVerifyIssue,
@@ -12,10 +12,12 @@ import {
 } from "./driver.ts";
 import {
   assertCommitLockedGradeResult,
+  formatEffectiveRunnerCommand,
   type Grader,
   type GradeRequest,
   KeytoolGrader,
   type OracleSpec,
+  verifyRunnerShimOnCommit,
 } from "./grader.ts";
 import {
   type FiledIssue,
@@ -29,6 +31,7 @@ import {
   appendNextJournalEntry,
   type JournalEventType,
   type JournalStage,
+  type LockedKeySpecRecord,
   type PendingFixRecord,
   repairJournalTail,
   replayJournal,
@@ -64,7 +67,15 @@ import {
 } from "./pr.ts";
 import { checkTokenExpiry, DEFAULT_TOKEN_WARN_WINDOW_MS, type PreflightResult, runPreflight } from "./preflight.ts";
 import { buildRunReportFromState, hashRunReport } from "./report.ts";
-import { FULL_SHA_RE, type ReviewerFinding } from "./schemas.ts";
+import {
+  formatRunnerCommandForKeytool,
+  FULL_SHA_RE,
+  normalizeRuleIds,
+  type ReviewerFinding,
+  RUNNER_DESCRIPTOR_SCHEMA,
+  type RunnerDescriptor,
+  validateRunnerDescriptor,
+} from "./schemas.ts";
 import { type BuilderReplyProvider, type KeyOracleSpec, runKeyStage, runReviewLoop } from "./stages.ts";
 import {
   getFileModeOctal,
@@ -101,6 +112,7 @@ export interface BuildContext {
   readonly client: McpToolCaller;
   readonly existingThreadId?: string;
   readonly existingThreadRunId?: string;
+  readonly lockedKeySpec?: LockedKeySpecRecord;
   readonly onThreadStarted?: (info: { readonly threadId: string; readonly threadRunId?: string }) => void;
 }
 
@@ -111,6 +123,7 @@ export interface BuildOutput {
   readonly threadId?: string;
   readonly threadRunId?: string;
   readonly claims?: ReadonlyArray<string>;
+  readonly gradeRunner?: RunnerDescriptor;
 }
 
 export type BuildRunner = (ctx: BuildContext) => Promise<BuildOutput> | BuildOutput;
@@ -127,6 +140,7 @@ export interface PipelineFixContext {
   readonly clientRequestId?: string;
   readonly existingThreadId?: string;
   readonly existingThreadRunId?: string;
+  readonly lockedKeySpec?: LockedKeySpecRecord;
   readonly onDispatched?: (info: { readonly threadId: string; readonly threadRunId?: string }) => void;
   readonly feedback: string;
   readonly failedRuleIds?: ReadonlyArray<string>;
@@ -139,6 +153,7 @@ export interface PipelineFixContext {
 export interface PipelineFixOutput {
   readonly headSha: string;
   readonly claims?: ReadonlyArray<string>;
+  readonly gradeRunner?: RunnerDescriptor;
   readonly summary?: string;
 }
 
@@ -265,21 +280,23 @@ export interface PipelineOptions extends Omit<DriverOptions, "onCheckpoint"> {
 const BUILD_OUTPUT_SCHEMA: Record<string, unknown> = {
   type: "object",
   additionalProperties: false,
-  required: ["head_sha", "branch", "claims"],
+  required: ["head_sha", "branch", "claims", "grade_runner"],
   properties: {
     head_sha: { type: "string" },
     branch: { type: "string" },
     claims: { type: "array", items: { type: "string" } },
+    grade_runner: { anyOf: [RUNNER_DESCRIPTOR_SCHEMA, { type: "null" }] },
   },
 };
 
 const FIX_OUTPUT_SCHEMA: Record<string, unknown> = {
   type: "object",
   additionalProperties: false,
-  required: ["head_sha", "claims"],
+  required: ["head_sha", "claims", "grade_runner"],
   properties: {
     head_sha: { type: "string" },
     claims: { type: "array", items: { type: "string" } },
+    grade_runner: { anyOf: [RUNNER_DESCRIPTOR_SCHEMA, { type: "null" }] },
   },
 };
 
@@ -401,6 +418,22 @@ export function defaultPushBranch(ctx: {
   }
 }
 
+function isTypeScriptStarterRepo(repoRoot: string, baseSha: string): boolean {
+  const hasTsConfig = runGitSync(["cat-file", "-e", `${baseSha}:tsconfig.base.json`], repoRoot).exitCode === 0;
+  const hasArchScript = runGitSync(["cat-file", "-e", `${baseSha}:scripts/arch.py`], repoRoot).exitCode === 0;
+  return hasTsConfig && hasArchScript;
+}
+
+function parseOptionalGradeRunner(raw: unknown, label: string): RunnerDescriptor | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const errors: string[] = [];
+  const parsed = validateRunnerDescriptor(raw, label, errors);
+  if (errors.length > 0 || !parsed) {
+    throw new Error(`Invalid ${label}: ${errors.join("; ")}`);
+  }
+  return parsed;
+}
+
 async function runDefaultT3Build(ctx: BuildContext): Promise<BuildOutput> {
   const requestText = readFileSync(ctx.requestPath, "utf8");
   let threadId = ctx.existingThreadId;
@@ -408,7 +441,7 @@ async function runDefaultT3Build(ctx: BuildContext): Promise<BuildOutput> {
   const clientRequestId = `fullsend:${ctx.runId}:build`;
 
   if (!threadId) {
-    const prompt = [
+    const promptLines = [
       requestText,
       "",
       "---",
@@ -418,8 +451,21 @@ async function runDefaultT3Build(ctx: BuildContext): Promise<BuildOutput> {
       `- Base commit: \`${ctx.baseSha}\` (base branch: \`${ctx.baseBranch}\`)`,
       "- Create a dedicated feature branch (never commit directly to the base/default branch) and commit your changes.",
       "- Do NOT skip required stages, close review blockers, or record gate receipts directly.",
-      "- Submit your final 40-character `head_sha`, feature `branch` name, and labelled `claims` via `t3_submit_output`.",
-    ].join("\n");
+      "- Submit your final 40-character `head_sha`, feature `branch` name, labelled `claims`, and `grade_runner` (or `null` when no contract entry point was locked) via `t3_submit_output`.",
+    ];
+    if (ctx.lockedKeySpec) {
+      promptLines.push(
+        "",
+        buildLockedEntryPointBuilderSection({
+          gradeMode: ctx.lockedKeySpec.gradeMode,
+          entryPoint: ctx.lockedKeySpec.entryPoint,
+          rules: ctx.lockedKeySpec.rules,
+          publicFixtures: ctx.lockedKeySpec.publicFixtures,
+          isTypeScriptRepo: isTypeScriptStarterRepo(ctx.repoRoot, ctx.baseSha),
+        }),
+      );
+    }
+    const prompt = promptLines.join("\n");
 
     const launched = await launchGuardedThread(ctx.client, ctx.capabilities, {
       title: `fullsend-build-${ctx.runId}`,
@@ -453,6 +499,7 @@ async function runDefaultT3Build(ctx: BuildContext): Promise<BuildOutput> {
   const claims = Array.isArray(out.claims)
     ? out.claims.filter((c): c is string => typeof c === "string" && c.trim().length > 0)
     : [];
+  const gradeRunner = parseOptionalGradeRunner(out.grade_runner, "builder grade_runner");
   return {
     headSha,
     branch,
@@ -460,6 +507,7 @@ async function runDefaultT3Build(ctx: BuildContext): Promise<BuildOutput> {
     threadId,
     threadRunId,
     claims,
+    ...(gradeRunner ? { gradeRunner } : {}),
   };
 }
 
@@ -478,9 +526,23 @@ async function runDefaultT3Fix(ctx: PipelineFixContext): Promise<PipelineFixOutp
       `- Current head: \`${ctx.headSha}\` on branch \`${ctx.branch}\``,
       "",
       ctx.feedback,
-      "",
-      "Commit your fix on the branch and submit the new 40-character `head_sha` and updated `claims` via `t3_submit_output`.",
     ];
+    if (ctx.stage === "grade" && ctx.lockedKeySpec) {
+      lines.push(
+        "",
+        buildLockedEntryPointBuilderSection({
+          gradeMode: ctx.lockedKeySpec.gradeMode,
+          entryPoint: ctx.lockedKeySpec.entryPoint,
+          rules: ctx.lockedKeySpec.rules,
+          publicFixtures: ctx.lockedKeySpec.publicFixtures,
+          isTypeScriptRepo: isTypeScriptStarterRepo(ctx.repoRoot, ctx.baseSha),
+        }),
+      );
+    }
+    lines.push(
+      "",
+      "Commit your fix on the branch and submit the new 40-character `head_sha`, updated `claims`, and `grade_runner` (or `null` if unchanged) via `t3_submit_output`.",
+    );
     const sent = await ctx.client.callTool("t3_thread_send", {
       threadId,
       mode: "queue",
@@ -506,7 +568,12 @@ async function runDefaultT3Fix(ctx: PipelineFixContext): Promise<PipelineFixOutp
   const claims = Array.isArray(out.claims)
     ? out.claims.filter((c): c is string => typeof c === "string" && c.trim().length > 0)
     : undefined;
-  return { headSha, ...(claims ? { claims } : {}) };
+  const gradeRunner = parseOptionalGradeRunner(out.grade_runner, "fix grade_runner");
+  return {
+    headSha,
+    ...(claims ? { claims } : {}),
+    ...(gradeRunner ? { gradeRunner } : {}),
+  };
 }
 
 function defaultProofRunner(ctx: ProofContext): ProofOutput {
@@ -824,9 +891,25 @@ export class ShellGateRecorder implements GateRecorder {
       if (!latestGrade) {
         throw new Error(`Cannot record gate answer-key receipt: no passing grade recorded on ${ctx.headSha}.`);
       }
+      const plan = ctx.state.gradePlans?.[ctx.headSha];
       const gc = ctx.state.gradeConfig;
-      const gradeMode = gc?.mode ?? "oracle-grade";
-      if (!gc?.runnerCommand?.trim() || Boolean(gc.inputsPath?.trim()) === Boolean(gc.inputGen?.trim())) {
+      const lockedSpec = ctx.state.keyStage.lockedSpec;
+      const gradeMode = plan?.mode ?? lockedSpec?.gradeMode ?? gc?.mode ?? "oracle-grade";
+      const runnerCommand =
+        plan?.runnerCommand ??
+        gc?.runnerCommand?.trim() ??
+        (ctx.state.build?.gradeRunner ? formatRunnerCommandForKeytool(ctx.state.build.gradeRunner) : undefined);
+      const baseRunnerCommand =
+        plan?.baseRunnerCommand ??
+        gc?.baseRunnerCommand?.trim() ??
+        (lockedSpec?.baseRunner ? formatRunnerCommandForKeytool(lockedSpec.baseRunner) : undefined);
+      const inputsPath = plan ? plan.inputsPath : gc?.inputsPath?.trim() || undefined;
+      const inputGen = plan
+        ? plan.inputGen
+        : inputsPath
+          ? undefined
+          : gc?.inputGen?.trim() || lockedSpec?.inputGenCommand || undefined;
+      if (!runnerCommand?.trim() || Boolean(inputsPath?.trim()) === Boolean(inputGen?.trim())) {
         throw new Error(
           `Cannot record gate answer-key receipt (${gradeMode}): missing persisted --grade-runner or exclusive --grade-inputs/--grade-input-gen.`,
         );
@@ -837,7 +920,7 @@ export class ShellGateRecorder implements GateRecorder {
         "--grade-mode",
         gradeMode,
         "--runner",
-        gc.runnerCommand.trim(),
+        runnerCommand.trim(),
         "--attempt",
         String(latestGrade.attempt),
       ];
@@ -858,21 +941,29 @@ export class ShellGateRecorder implements GateRecorder {
           ctx.state.keyStage.keyWriterB.model,
         );
       } else {
-        if (!gc.baseRunnerCommand?.trim()) {
+        if (!baseRunnerCommand?.trim()) {
           throw new Error("Cannot record gate answer-key (old-code-grade): missing --grade-base-runner.");
         }
-        akArgs.push("--base-runner", gc.baseRunnerCommand.trim(), "--base-ref", ctx.baseSha);
+        akArgs.push("--base-runner", baseRunnerCommand.trim(), "--base-ref", ctx.baseSha);
       }
-      if (gc.inputsPath?.trim()) akArgs.push("--inputs", gc.inputsPath.trim());
-      if (gc.inputGen?.trim()) akArgs.push("--input-gen", gc.inputGen.trim());
-      const requiredRules = [
-        ...new Set([
-          ...ctx.state.keyStage.keyWriterA.rules.map((r) => r.trim()),
-          ...ctx.state.keyStage.keyWriterB.rules.map((r) => r.trim()),
-        ].filter(Boolean)),
-      ].sort();
+      if (inputsPath?.trim()) akArgs.push("--inputs", inputsPath.trim());
+      if (inputGen?.trim()) akArgs.push("--input-gen", inputGen.trim());
+      const requiredRules =
+        plan && plan.requiredRules.length > 0
+          ? normalizeRuleIds(plan.requiredRules)
+          : lockedSpec && lockedSpec.rules.length > 0
+            ? normalizeRuleIds(lockedSpec.rules)
+            : normalizeRuleIds([...ctx.state.keyStage.keyWriterA.rules, ...ctx.state.keyStage.keyWriterB.rules]);
       if (requiredRules.length > 0) {
         akArgs.push("--require-rules", requiredRules.join(","));
+      }
+      const trackedFiles = listExistingChangedFiles(ctx.repoRoot, ctx.baseSha, ctx.headSha);
+      if (trackedFiles.length > 0) {
+        akArgs.push("--files", ...trackedFiles);
+        const oracleFiles = plan?.oracleFiles ?? (gradeMode === "oracle-grade" ? lockedSpec?.oracleFiles : undefined);
+        if (gradeMode === "oracle-grade" && oracleFiles && oracleFiles.length > 0) {
+          akArgs.push("--oracle-files", ...oracleFiles);
+        }
       }
       this.runGate(akArgs, ctx.repoRoot);
       recorded.push("answer-key");
@@ -1109,17 +1200,6 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
 
     const effectiveProofCommands = opts.proofCommands ?? replay.state.proofCommands ?? [];
     const persistedGradeCfg = replay.state.gradeConfig;
-    const grader: Grader =
-      opts.grader ??
-      new KeytoolGrader({
-        mode: persistedGradeCfg?.mode,
-        runnerCommand: persistedGradeCfg?.runnerCommand,
-        baseRunnerCommand: persistedGradeCfg?.baseRunnerCommand,
-        inputsPath: persistedGradeCfg?.inputsPath,
-        inputGen: persistedGradeCfg?.inputGen,
-        receiptOutDir: join(runPaths.runDir, "grade-receipts"),
-        env,
-      });
 
     const effectiveMcpUrl = opts.mcpUrl?.trim() || replay.state.mcpUrl || env.FULLSEND_MCP_URL?.trim();
     const driverOpts: DriverOptions = {
@@ -1293,6 +1373,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         clientRequestId,
         existingThreadId: params.existingPending?.threadId,
         existingThreadRunId: params.existingPending?.threadRunId,
+        ...(state.keyStage?.lockedSpec ? { lockedKeySpec: state.keyStage.lockedSpec } : {}),
         onDispatched: ({ threadId, threadRunId }) => {
           append("pending_fix_progress", params.stage, `${runId}:fix:${params.stage}:${params.attempt}:progress`, {
             clientRequestId,
@@ -1315,6 +1396,8 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         clientRequestId,
         previousHeadSha: params.headSha,
         newHeadSha: fixed.headSha,
+        ...(fixed.claims ? { claims: fixed.claims } : {}),
+        ...(fixed.gradeRunner ? { gradeRunner: fixed.gradeRunner } : {}),
       });
       append("build_completed", "build", `${runId}:build:fix-${params.stage}-${params.attempt}`, {
         headSha: fixed.headSha,
@@ -1322,6 +1405,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         baseBranch: params.baseBranch,
         ...(builderThreadId ? { threadId: builderThreadId } : {}),
         ...(fixed.claims ? { claims: fixed.claims } : {}),
+        ...(fixed.gradeRunner ? { gradeRunner: fixed.gradeRunner } : {}),
       });
       return { newHeadSha: fixed.headSha, claims: fixed.claims };
     };
@@ -1463,9 +1547,104 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
             if (!keyStage || keyStage.decision !== "contract_required") {
               throw new Error("Grade stage requires a completed key stage decision.");
             }
-            if (grader instanceof KeytoolGrader && !grader.isConfigured()) {
+            const lockedSpec = keyStage.lockedSpec;
+            // S2: Mode was resolved once in runKeyStage (including any CLI override and base-probe fallback); honor lockedSpec.gradeMode.
+            const effectiveMode = lockedSpec ? lockedSpec.gradeMode : (persistedGradeCfg?.mode ?? "oracle-grade");
+            const cliRunner = persistedGradeCfg?.runnerCommand?.trim() || undefined;
+            const candidateRunner = postProofState.build?.gradeRunner;
+
+            if (!opts.grader && lockedSpec && !cliRunner) {
+              let shimError: string | undefined;
+              if (!candidateRunner) {
+                shimError =
+                  `Builder did not report a structured grade_runner descriptor for locked entry point '${lockedSpec.entryPoint.name}' (${lockedSpec.entryPoint.kind}). Commit a tracked runner shim and submit grade_runner via t3_submit_output.`;
+              } else {
+                const shimCheck = await verifyRunnerShimOnCommit({
+                  repoRoot,
+                  commitSha: headSha,
+                  workRoot: join(runPaths.runDir, "shim-verify"),
+                  runDir: runPaths.runDir,
+                  runner: candidateRunner,
+                  fixtures: lockedSpec.publicFixtures,
+                  label: "candidate runner shim",
+                });
+                if (!shimCheck.ok) {
+                  shimError = `Candidate runner shim verification failed on commit ${headSha.slice(0, 12)}: ${shimCheck.reason}`;
+                }
+              }
+              if (shimError) {
+                append("grade_recorded", "grade", `${runId}:grade:${attempt}`, {
+                  attempt,
+                  headSha,
+                  status: "failed",
+                  backend: "local",
+                  failedRuleIds: ["runner_shim_invalid"],
+                  canaryLeaked: false,
+                  reason: shimError,
+                });
+                const failedCount = replayJournal(runPaths.journalPath).state.grades.filter(
+                  (g) => g.status === "failed",
+                ).length;
+                if (failedCount > maxGradeFixRounds) {
+                  return {
+                    ok: false,
+                    stoppedState: stopRun(
+                      "grade",
+                      "grade_fix_limit_reached",
+                      `Candidate runner shim verification failed on head ${headSha.slice(0, 12)} after ${failedCount} attempt(s): ${shimError}`,
+                      { headSha, failedRuleIds: ["runner_shim_invalid"] },
+                    ),
+                  };
+                }
+                const fixed = await executeDurableFix({
+                  stage: "grade",
+                  attempt: failedCount,
+                  headSha,
+                  branch,
+                  baseBranch,
+                  failedRuleIds: ["runner_shim_invalid"],
+                  feedback: shimError,
+                });
+                headSha = fixed.newHeadSha;
+                if (fixed.claims) claims = fixed.claims;
+                continue;
+              }
+            }
+
+            const effectiveRunnerCommand =
+              cliRunner ??
+              (candidateRunner
+                ? formatEffectiveRunnerCommand(candidateRunner, { repoRoot, commitSha: headSha, runDir: runPaths.runDir })
+                : undefined);
+            const effectiveBaseRunnerCommand =
+              persistedGradeCfg?.baseRunnerCommand?.trim() ||
+              (lockedSpec?.baseRunner
+                ? formatEffectiveRunnerCommand(lockedSpec.baseRunner, { repoRoot, commitSha: baseSha, runDir: runPaths.runDir })
+                : undefined);
+            const effectiveInputsPath = persistedGradeCfg?.inputsPath?.trim() || undefined;
+            const effectiveInputGen = effectiveInputsPath
+              ? undefined
+              : persistedGradeCfg?.inputGen?.trim() || lockedSpec?.inputGenCommand || undefined;
+            const effectiveOracleFiles = effectiveMode === "oracle-grade" ? lockedSpec?.oracleFiles : undefined;
+            const requiredRules = lockedSpec
+              ? normalizeRuleIds(lockedSpec.rules)
+              : normalizeRuleIds([...keyStage.keyWriterA.rules, ...keyStage.keyWriterB.rules]);
+
+            const activeGrader: Grader =
+              opts.grader ??
+              new KeytoolGrader({
+                mode: effectiveMode,
+                runnerCommand: effectiveRunnerCommand,
+                baseRunnerCommand: effectiveBaseRunnerCommand,
+                inputsPath: effectiveInputsPath,
+                inputGen: effectiveInputGen,
+                receiptOutDir: join(runPaths.runDir, "grade-receipts"),
+                env,
+              });
+
+            if (activeGrader instanceof KeytoolGrader && !activeGrader.isConfigured()) {
               const modeHint =
-                persistedGradeCfg?.mode === "old-code-grade"
+                effectiveMode === "old-code-grade"
                   ? `For old-code-grade, provide --grade-base-runner "<cmd>", --grade-runner "<cmd>", and either --grade-inputs <path> or --grade-input-gen "<cmd>" (not both).`
                   : `Provide --grade-runner "<cmd>" and either --grade-inputs <path> or --grade-input-gen "<cmd>" (not both; for old-code-grade also pass --grade-mode old-code-grade --grade-base-runner "<cmd>").`;
               return {
@@ -1478,28 +1657,41 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                 ),
               };
             }
-            const keyOracles: KeyOracleSpec[] = [
-              {
+
+            if (effectiveRunnerCommand) {
+              append("grade_plan_recorded", "grade", `${runId}:grade:plan:${attempt}:${headSha.slice(0, 12)}`, {
+                headSha,
+                mode: effectiveMode,
+                runnerCommand: effectiveRunnerCommand,
+                ...(effectiveBaseRunnerCommand ? { baseRunnerCommand: effectiveBaseRunnerCommand } : {}),
+                ...(effectiveInputsPath ? { inputsPath: effectiveInputsPath } : {}),
+                ...(effectiveInputGen ? { inputGen: effectiveInputGen } : {}),
+                ...(effectiveOracleFiles && effectiveOracleFiles.length > 0
+                  ? { oracleFiles: effectiveOracleFiles }
+                  : {}),
+                requiredRules,
+              });
+            }
+
+            const keyOracles: KeyOracleSpec[] = [];
+            if (keyStage.keyWriterA.oracleCommand) {
+              keyOracles.push({
                 role: "key_writer_a",
                 family: keyStage.keyWriterA.family,
-                oracleCommand: keyStage.keyWriterA.oracleCommand ?? "",
-                rules: keyStage.keyWriterA.rules,
+                oracleCommand: keyStage.keyWriterA.oracleCommand,
+                rules: requiredRules,
                 reason: keyStage.keyWriterA.reason,
-              },
-              {
+              });
+            }
+            if (keyStage.keyWriterB.oracleCommand) {
+              keyOracles.push({
                 role: "key_writer_b",
                 family: keyStage.keyWriterB.family,
-                oracleCommand: keyStage.keyWriterB.oracleCommand ?? "",
-                rules: keyStage.keyWriterB.rules,
+                oracleCommand: keyStage.keyWriterB.oracleCommand,
+                rules: requiredRules,
                 reason: keyStage.keyWriterB.reason,
-              },
-            ];
-            const requiredRules = [
-              ...new Set([
-                ...keyStage.keyWriterA.rules.map((r) => r.trim()),
-                ...keyStage.keyWriterB.rules.map((r) => r.trim()),
-              ].filter(Boolean)),
-            ].sort();
+              });
+            }
             const gradeReq: GradeRequest = {
               runId,
               repoRoot,
@@ -1507,11 +1699,12 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
               headCommitSha: headSha,
               requestSha256,
               oracles: buildOracleSpecsFromKeyStage(keyOracles, lock),
+              ...(effectiveOracleFiles && effectiveOracleFiles.length > 0 ? { oracleFiles: effectiveOracleFiles } : {}),
               ...(requiredRules.length > 0 ? { requiredRules } : {}),
               trackedFiles: listExistingChangedFiles(repoRoot, baseSha, headSha),
               attempt,
             };
-            const gradeRes = await grader.grade(gradeReq);
+            const gradeRes = await activeGrader.grade(gradeReq);
             assertCommitLockedGradeResult(gradeReq, gradeRes);
 
             append("grade_recorded", "grade", `${runId}:grade:${attempt}`, {
@@ -1827,6 +2020,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
             headSha: fixCtx.headSha,
             branch,
             builderThreadId: state.build?.threadId,
+            ...(state.keyStage?.lockedSpec ? { lockedKeySpec: state.keyStage.lockedSpec } : {}),
             findings: fixCtx.reviewOutput.findings,
             feedback: `Address review round ${fixCtx.round} findings on ${fixCtx.headSha}.`,
             client,
@@ -1835,6 +2029,14 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           if (!FULL_SHA_RE.test(fixed.headSha) || fixed.headSha === fixCtx.headSha) {
             return { proofPassed: false, headSha: fixCtx.headSha, failureReason: "Fix did not advance headSha." };
           }
+          append("build_completed", "build", `${runId}:build:fix-review-${fixCtx.round}`, {
+            headSha: fixed.headSha,
+            branch,
+            baseBranch,
+            ...(state.build?.threadId ? { threadId: state.build.threadId } : {}),
+            ...(fixed.claims ? { claims: fixed.claims } : {}),
+            ...(fixed.gradeRunner ? { gradeRunner: fixed.gradeRunner } : {}),
+          });
           const recheck = await runVerificationCycle(fixed.headSha, branch, baseBranch, fixed.claims ?? updatedClaims);
           if (!recheck.ok) {
             return {
@@ -2238,6 +2440,8 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           client,
           waitPollTimeoutMs: opts.waitPollTimeoutMs,
           runtimeMode: opts.checkerRuntimeMode,
+          ...(persistedGradeCfg?.mode ? { gradeModeOverride: persistedGradeCfg.mode } : {}),
+          ...(persistedGradeCfg?.baseRunnerCommand?.trim() ? { hasCliBaseRunnerOverride: true } : {}),
         });
         if (keyResult.status === "key_writer_disagreement") {
           return stopRun(
@@ -2247,6 +2451,18 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
             {
               keyWriterA: keyResult.keyWriterA,
               keyWriterB: keyResult.keyWriterB,
+            },
+          );
+        }
+        if (keyResult.status === "key_spec_ambiguous") {
+          return stopRun(
+            "key",
+            "key_spec_ambiguous",
+            `Independent cross-family key writers disagreed on the entry point or contract rules, and the third-family arbiter ruled the specification ambiguous: ${keyResult.reason}. Clarify the expected entry point and behavior.`,
+            {
+              keyWriterA: keyResult.keyWriterA,
+              keyWriterB: keyResult.keyWriterB,
+              reason: keyResult.reason,
             },
           );
         }
@@ -2294,6 +2510,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           client,
           existingThreadId,
           existingThreadRunId,
+          ...(replay.state.keyStage?.lockedSpec ? { lockedKeySpec: replay.state.keyStage.lockedSpec } : {}),
           onThreadStarted: ({ threadId, threadRunId }) => {
             append("transition_progress", "build", tid, {
               threadId,
@@ -2312,6 +2529,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           ...(built.threadId ? { threadId: built.threadId } : {}),
           ...(built.threadRunId ? { threadRunId: built.threadRunId } : {}),
           ...(built.claims ? { claims: built.claims } : {}),
+          ...(built.gradeRunner ? { gradeRunner: built.gradeRunner } : {}),
         });
         append("transition_completed", "build", tid, {
           headSha: built.headSha,

@@ -10,10 +10,63 @@ export type CheckerRole = (typeof CHECKER_ROLES)[number];
 
 export const FULL_SHA_RE = /^[0-9a-f]{40}$/u;
 
+export const ENTRY_POINT_KINDS = ["function", "command", "ui_action"] as const;
+export type EntryPointKind = (typeof ENTRY_POINT_KINDS)[number];
+
+export interface EntryPointSpec {
+  readonly kind: EntryPointKind;
+  readonly name: string;
+  readonly signature: string;
+  readonly input_schema: string;
+  readonly output_schema: string;
+}
+
+export const RUNNER_RUNTIMES = ["python3", "bun", "node", "cargo", "swift"] as const;
+export type RunnerRuntime = (typeof RUNNER_RUNTIMES)[number];
+
+export interface RunnerDescriptor {
+  readonly runtime: RunnerRuntime;
+  readonly entry: string;
+  readonly argv: ReadonlyArray<string>;
+}
+
+export const KEY_GRADE_MODES = ["oracle-grade", "old-code-grade"] as const;
+export type KeyGradeMode = (typeof KEY_GRADE_MODES)[number];
+
+export interface PublicFixtureCase {
+  readonly layer: string;
+  readonly rule: string;
+  readonly input: unknown;
+}
+
 export interface KeyWriterOutput {
   readonly status: "contract" | "no_contract";
   readonly oracle_command: string | null;
   readonly rules: ReadonlyArray<string>;
+  readonly reason: string;
+  readonly grade_mode?: KeyGradeMode | null;
+  readonly entry_point?: EntryPointSpec | null;
+  readonly base_runner?: RunnerDescriptor | null;
+  readonly public_fixtures?: ReadonlyArray<PublicFixtureCase>;
+}
+
+export const ORACLE_LANGUAGES = ["python3", "bun"] as const;
+export type OracleLanguage = (typeof ORACLE_LANGUAGES)[number];
+
+export interface KeyOracleAuthorOutput {
+  readonly language: OracleLanguage;
+  readonly oracle_source: string;
+  readonly input_gen_source: string;
+  readonly reason: string;
+}
+
+export interface KeyArbitrationOutput {
+  readonly ruling: "select_a" | "select_b" | "synthesize" | "ambiguous";
+  readonly grade_mode: KeyGradeMode;
+  readonly entry_point: EntryPointSpec;
+  readonly rules: ReadonlyArray<string>;
+  readonly public_fixtures: ReadonlyArray<PublicFixtureCase>;
+  readonly base_runner: RunnerDescriptor | null;
   readonly reason: string;
 }
 
@@ -138,17 +191,100 @@ export function isCheckerRole(role: string): role is CheckerRole {
   return CHECKER_ROLE_SET.has(role);
 }
 
+export const ENTRY_POINT_SCHEMA: Readonly<Record<string, unknown>> = {
+  type: "object",
+  additionalProperties: false,
+  required: ["kind", "name", "signature", "input_schema", "output_schema"],
+  properties: {
+    kind: { type: "string", enum: [...ENTRY_POINT_KINDS] },
+    name: { type: "string" },
+    signature: { type: "string" },
+    input_schema: { type: "string" },
+    output_schema: { type: "string" },
+  },
+};
+
+export const RUNNER_DESCRIPTOR_SCHEMA: Readonly<Record<string, unknown>> = {
+  type: "object",
+  additionalProperties: false,
+  required: ["runtime", "entry", "argv"],
+  properties: {
+    runtime: { type: "string", enum: [...RUNNER_RUNTIMES] },
+    entry: { type: "string" },
+    argv: { type: "array", items: { type: "string" } },
+  },
+};
+
+const PUBLIC_FIXTURE_SCHEMA: Readonly<Record<string, unknown>> = {
+  type: "object",
+  additionalProperties: false,
+  required: ["layer", "rule", "input_json"],
+  properties: {
+    layer: { type: "string" },
+    rule: { type: "string" },
+    input_json: { type: "string" },
+  },
+};
+
 const KEY_WRITER_SCHEMA: Readonly<Record<string, unknown>> = {
   type: "object",
   additionalProperties: false,
-  required: ["status", "oracle_command", "rules", "reason"],
+  required: [
+    "status",
+    "oracle_command",
+    "rules",
+    "reason",
+    "grade_mode",
+    "entry_point",
+    "base_runner",
+    "public_fixtures",
+  ],
   properties: {
     status: { type: "string", enum: ["contract", "no_contract"] },
     oracle_command: { type: ["string", "null"] },
     rules: { type: "array", items: { type: "string" } },
     reason: { type: "string" },
+    grade_mode: { anyOf: [{ type: "string", enum: [...KEY_GRADE_MODES] }, { type: "null" }] },
+    entry_point: { anyOf: [ENTRY_POINT_SCHEMA, { type: "null" }] },
+    base_runner: { anyOf: [RUNNER_DESCRIPTOR_SCHEMA, { type: "null" }] },
+    public_fixtures: { type: "array", items: PUBLIC_FIXTURE_SCHEMA },
   },
 };
+
+export const KEY_ORACLE_AUTHOR_SCHEMA: Readonly<Record<string, unknown>> = {
+  type: "object",
+  additionalProperties: false,
+  required: ["language", "oracle_source", "input_gen_source", "reason"],
+  properties: {
+    language: { type: "string", enum: [...ORACLE_LANGUAGES] },
+    oracle_source: { type: "string" },
+    input_gen_source: { type: "string" },
+    reason: { type: "string" },
+  },
+};
+
+export const KEY_ARBITRATION_SCHEMA: Readonly<Record<string, unknown>> = {
+  type: "object",
+  additionalProperties: false,
+  required: ["ruling", "grade_mode", "entry_point", "rules", "public_fixtures", "base_runner", "reason"],
+  properties: {
+    ruling: { type: "string", enum: ["select_a", "select_b", "synthesize", "ambiguous"] },
+    grade_mode: { type: "string", enum: [...KEY_GRADE_MODES] },
+    entry_point: ENTRY_POINT_SCHEMA,
+    rules: { type: "array", items: { type: "string" } },
+    public_fixtures: { type: "array", items: PUBLIC_FIXTURE_SCHEMA },
+    base_runner: { anyOf: [RUNNER_DESCRIPTOR_SCHEMA, { type: "null" }] },
+    reason: { type: "string" },
+  },
+};
+
+export function getKeyOracleAuthorOutputSchema(): Record<string, unknown> {
+  return structuredClone(KEY_ORACLE_AUTHOR_SCHEMA) as Record<string, unknown>;
+}
+
+export function getKeyArbitrationOutputSchema(): Record<string, unknown> {
+  return structuredClone(KEY_ARBITRATION_SCHEMA) as Record<string, unknown>;
+}
 
 const REVIEWER_SCHEMA: Readonly<Record<string, unknown>> = {
   type: "object",
@@ -308,10 +444,306 @@ function requireNonEmptyString(value: unknown, path: string, errors: string[]): 
   return value;
 }
 
+const ENTRY_POINT_KIND_SET = new Set<string>(ENTRY_POINT_KINDS);
+const RUNNER_RUNTIME_SET = new Set<string>(RUNNER_RUNTIMES);
+const KEY_GRADE_MODE_SET = new Set<string>(KEY_GRADE_MODES);
+const ORACLE_LANGUAGE_SET = new Set<string>(ORACLE_LANGUAGES);
+
+export function normalizeRuleIds(rules: ReadonlyArray<string>): string[] {
+  return [...new Set(rules.map((r) => r.trim()).filter((r) => r.length > 0))].sort();
+}
+
+export function rulesEqual(a: ReadonlyArray<string>, b: ReadonlyArray<string>): boolean {
+  const na = normalizeRuleIds(a);
+  const nb = normalizeRuleIds(b);
+  return na.length === nb.length && na.every((v, i) => v === nb[i]);
+}
+
+function normalizeSpecField(value: string): string {
+  return value.trim().replace(/\s+/gu, " ");
+}
+
+export function entryPointsEqual(a: EntryPointSpec, b: EntryPointSpec): boolean {
+  return (
+    a.kind === b.kind &&
+    normalizeSpecField(a.name) === normalizeSpecField(b.name) &&
+    normalizeSpecField(a.signature) === normalizeSpecField(b.signature) &&
+    normalizeSpecField(a.input_schema) === normalizeSpecField(b.input_schema) &&
+    normalizeSpecField(a.output_schema) === normalizeSpecField(b.output_schema)
+  );
+}
+
+export function validateEntryPointSpec(raw: unknown, path: string, errors: string[]): EntryPointSpec | null {
+  const obj = asPlainObject(raw, path, ["kind", "name", "signature", "input_schema", "output_schema"], errors);
+  if (!obj) return null;
+  const kind = obj.kind;
+  if (typeof kind !== "string" || !ENTRY_POINT_KIND_SET.has(kind)) {
+    errors.push(`${path}.kind must be one of ${ENTRY_POINT_KINDS.join(", ")}`);
+  }
+  const name = requireNonEmptyString(obj.name, `${path}.name`, errors).trim();
+  const signature = requireNonEmptyString(obj.signature, `${path}.signature`, errors).trim();
+  const input_schema = requireNonEmptyString(obj.input_schema, `${path}.input_schema`, errors).trim();
+  const output_schema = requireNonEmptyString(obj.output_schema, `${path}.output_schema`, errors).trim();
+  if (errors.length > 0 && (!kind || !name || !signature || !input_schema || !output_schema)) return null;
+  return {
+    kind: kind as EntryPointKind,
+    name,
+    signature,
+    input_schema,
+    output_schema,
+  };
+}
+
+const ALLOWED_PYTHON_LEADING_FLAGS = new Set(["-u", "-B", "-E", "-s", "-S"]);
+const ALLOWED_NODE_LEADING_FLAGS = new Set(["--no-warnings", "--experimental-strip-types"]);
+
+export function validateRunnerDescriptor(raw: unknown, path: string, errors: string[]): RunnerDescriptor | null {
+  const obj = asPlainObject(raw, path, ["runtime", "entry", "argv"], errors);
+  if (!obj) return null;
+  const runtime = obj.runtime;
+  if (typeof runtime !== "string" || !RUNNER_RUNTIME_SET.has(runtime)) {
+    errors.push(`${path}.runtime must be one of ${RUNNER_RUNTIMES.join(", ")}`);
+  }
+  const entry = requireNonEmptyString(obj.entry, `${path}.entry`, errors).trim();
+  const entrySegments = entry ? entry.split(/[\\/]+/u) : [];
+  if (
+    entry &&
+    (entry.startsWith("/") ||
+      entry.startsWith("\\") ||
+      entry.includes("\\") ||
+      entry.includes("\0") ||
+      entrySegments.some((seg) => seg === "" || seg === "." || seg === ".."))
+  ) {
+    errors.push(`${path}.entry must be a clean normalized repo-relative file path without '.', '..', or backslashes`);
+  }
+  const argv: string[] = [];
+  if (!Array.isArray(obj.argv)) {
+    errors.push(`${path}.argv must be an array of strings`);
+  } else {
+    for (let i = 0; i < obj.argv.length; i += 1) {
+      const a = obj.argv[i];
+      if (typeof a !== "string" || a.includes("\0")) {
+        errors.push(`${path}.argv[${i}] must be a valid string without NUL bytes`);
+      } else {
+        argv.push(a);
+      }
+    }
+  }
+  if (!runtime || !RUNNER_RUNTIME_SET.has(String(runtime)) || !entry) return null;
+  const rt = runtime as RunnerRuntime;
+  // General rule: bind executed argv strictly to the verified tracked `entry` using ONLY explicit operand-free leading flags.
+  if (rt === "python3" || rt === "node") {
+    const allowedLeading = rt === "python3" ? ALLOWED_PYTHON_LEADING_FLAGS : ALLOWED_NODE_LEADING_FLAGS;
+    if (argv.length > 0) {
+      let idx = 0;
+      while (idx < argv.length && argv[idx]!.startsWith("-")) {
+        if (!allowedLeading.has(argv[idx]!)) {
+          errors.push(`${path}.argv contains unsupported leading flag '${argv[idx]}' before '${entry}' for runtime '${rt}'`);
+          break;
+        }
+        idx += 1;
+      }
+      if (argv[idx] !== entry) {
+        errors.push(`${path}.argv script target must equal ${path}.entry ('${entry}') for runtime '${rt}'`);
+      }
+    }
+  } else if (rt === "bun") {
+    const validDirect = argv.length === 0 || argv[0] === entry;
+    const validRun = argv.length >= 2 && argv[0] === "run" && argv[1] === entry;
+    if (!validDirect && !validRun) {
+      errors.push(`${path}.argv must be empty, start with '${entry}', or start with ['run', '${entry}'] for runtime 'bun'`);
+    }
+  } else if (rt === "cargo") {
+    if (entry !== "Cargo.toml" && !entry.endsWith("/Cargo.toml")) {
+      errors.push(`${path}.entry must point to a Cargo.toml manifest for runtime 'cargo'`);
+    }
+    if (argv.length === 0 || argv[0] !== "run") {
+      errors.push(`${path}.argv must start with 'run' for runtime 'cargo'`);
+    }
+    for (let i = 1; i < argv.length; i += 1) {
+      const tok = argv[i]!;
+      if (tok === "--") break;
+      if (tok === "--manifest-path") {
+        if (argv[i + 1] !== entry) {
+          errors.push(`${path}.argv --manifest-path must equal ${path}.entry ('${entry}')`);
+        }
+        i += 1;
+      } else if (tok.startsWith("--manifest-path=")) {
+        if (tok.slice("--manifest-path=".length) !== entry) {
+          errors.push(`${path}.argv --manifest-path must equal ${path}.entry ('${entry}')`);
+        }
+      }
+    }
+  } else if (rt === "swift") {
+    if (entry === "Package.swift" || entry.endsWith("/Package.swift")) {
+      if (argv.length === 0 || argv[0] !== "run") {
+        errors.push(`${path}.argv must start with 'run' for swift package execution`);
+      }
+      const pkgDir = entry === "Package.swift" ? "." : entry.slice(0, -"/Package.swift".length);
+      for (let i = 1; i < argv.length; i += 1) {
+        const tok = argv[i]!;
+        if (tok === "--") break;
+        if (tok === "--package-path") {
+          if (argv[i + 1] !== pkgDir) {
+            errors.push(`${path}.argv --package-path must equal '${pkgDir}' for '${entry}'`);
+          }
+          i += 1;
+        } else if (tok.startsWith("--package-path=")) {
+          if (tok.slice("--package-path=".length) !== pkgDir) {
+            errors.push(`${path}.argv --package-path must equal '${pkgDir}' for '${entry}'`);
+          }
+        }
+      }
+    } else if (entry.endsWith(".swift")) {
+      if (argv.length > 0 && argv[0] !== entry) {
+        errors.push(`${path}.argv[0] must equal ${path}.entry ('${entry}') for swift script execution`);
+      }
+    } else {
+      errors.push(`${path}.entry must be a .swift file or Package.swift for runtime 'swift'`);
+    }
+  }
+  return { runtime: rt, entry, argv };
+}
+
+export function runnerDescriptorToExecArgv(desc: RunnerDescriptor): string[] {
+  // General rule: construct execution argv deterministically from verified `(runtime, entry, argv)`.
+  if (desc.runtime === "python3" || desc.runtime === "node") {
+    const allowedLeading = desc.runtime === "python3" ? ALLOWED_PYTHON_LEADING_FLAGS : ALLOWED_NODE_LEADING_FLAGS;
+    const leading: string[] = [];
+    let idx = 0;
+    while (idx < desc.argv.length && allowedLeading.has(desc.argv[idx]!)) {
+      leading.push(desc.argv[idx]!);
+      idx += 1;
+    }
+    const rest = desc.argv[idx] === desc.entry ? desc.argv.slice(idx + 1) : desc.argv.slice(idx);
+    return [desc.runtime, ...leading, desc.entry, ...rest];
+  }
+  if (desc.runtime === "bun") {
+    if (desc.argv.length === 0) return ["bun", "run", desc.entry];
+    if (desc.argv[0] === "run" && desc.argv[1] === desc.entry) return ["bun", "run", desc.entry, ...desc.argv.slice(2)];
+    const rest = desc.argv[0] === desc.entry ? desc.argv.slice(1) : desc.argv;
+    return ["bun", desc.entry, ...rest];
+  }
+  if (desc.runtime === "cargo") {
+    const cleaned: string[] = [];
+    let pastDashDash = false;
+    for (let i = 1; i < desc.argv.length; i += 1) {
+      const tok = desc.argv[i]!;
+      if (tok === "--") pastDashDash = true;
+      if (!pastDashDash && tok === "--manifest-path") {
+        i += 1;
+        continue;
+      }
+      if (!pastDashDash && tok.startsWith("--manifest-path=")) continue;
+      cleaned.push(tok);
+    }
+    return ["cargo", "run", "--manifest-path", desc.entry, ...cleaned];
+  }
+  if (desc.runtime === "swift" && (desc.entry === "Package.swift" || desc.entry.endsWith("/Package.swift"))) {
+    const pkgDir = desc.entry === "Package.swift" ? "." : desc.entry.slice(0, -"/Package.swift".length);
+    const cleaned: string[] = [];
+    let pastDashDash = false;
+    for (let i = 1; i < desc.argv.length; i += 1) {
+      const tok = desc.argv[i]!;
+      if (tok === "--") pastDashDash = true;
+      if (!pastDashDash && tok === "--package-path") {
+        i += 1;
+        continue;
+      }
+      if (!pastDashDash && tok.startsWith("--package-path=")) continue;
+      cleaned.push(tok);
+    }
+    return ["swift", "run", "--package-path", pkgDir, ...cleaned];
+  }
+  if (desc.argv.length === 0) {
+    return [desc.runtime, desc.entry];
+  }
+  return [desc.runtime, desc.entry, ...(desc.argv[0] === desc.entry ? desc.argv.slice(1) : desc.argv)];
+}
+
+function posixShellQuote(arg: string): string {
+  if (/^[A-Za-z0-9_./:=+-]+$/u.test(arg)) return arg;
+  return `'${arg.replaceAll("'", "'\\''")}'`;
+}
+
+export function formatRunnerCommandForKeytool(desc: RunnerDescriptor): string {
+  return runnerDescriptorToExecArgv(desc).map(posixShellQuote).join(" ");
+}
+
+function parsePublicFixtures(raw: unknown, path: string, errors: string[]): PublicFixtureCase[] {
+  if (!Array.isArray(raw)) {
+    errors.push(`${path} must be an array`);
+    return [];
+  }
+  const out: PublicFixtureCase[] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const item = raw[i];
+    if (typeof item !== "object" || item === null || Array.isArray(item)) {
+      errors.push(`${path}[${i}] must be an object`);
+      continue;
+    }
+    const obj = item as Record<string, unknown>;
+    const hasInputJson = Object.prototype.hasOwnProperty.call(obj, "input_json");
+    const hasRawInput = Object.prototype.hasOwnProperty.call(obj, "input");
+    const allowedKeys = new Set(["layer", "rule", hasInputJson ? "input_json" : "input"]);
+    for (const k of Object.keys(obj)) {
+      if (!allowedKeys.has(k)) errors.push(`${path}[${i}] has unexpected property '${k}'`);
+    }
+    const layer = requireNonEmptyString(obj.layer, `${path}[${i}].layer`, errors).trim();
+    const rule = requireNonEmptyString(obj.rule, `${path}[${i}].rule`, errors).trim();
+    let inputVal: unknown;
+    if (hasInputJson) {
+      if (typeof obj.input_json !== "string" || obj.input_json.trim().length === 0) {
+        errors.push(`${path}[${i}].input_json must be a non-empty JSON string`);
+      } else {
+        try {
+          inputVal = JSON.parse(obj.input_json);
+          if (typeof inputVal !== "object" || inputVal === null || Array.isArray(inputVal)) {
+            errors.push(`${path}[${i}].input_json must parse to a JSON object (required by keytool.py)`);
+            inputVal = undefined;
+          }
+        } catch (err) {
+          errors.push(
+            `${path}[${i}].input_json is invalid JSON: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+    } else if (hasRawInput) {
+      if (typeof obj.input !== "object" || obj.input === null || Array.isArray(obj.input)) {
+        errors.push(`${path}[${i}].input must be a JSON object (required by keytool.py)`);
+      } else {
+        inputVal = obj.input;
+      }
+    } else {
+      errors.push(`${path}[${i}] missing required 'input_json' (or 'input')`);
+    }
+    if (layer && rule && (hasInputJson || hasRawInput)) {
+      out.push({ layer, rule, input: inputVal });
+    }
+  }
+  return out;
+}
+
 function validateKeyWriterOutput(role: "key_writer_a" | "key_writer_b", output: unknown): KeyWriterOutput {
   const errors: string[] = [];
-  const obj = asPlainObject(output, "output", ["status", "oracle_command", "rules", "reason"], errors);
-  if (!obj) throw new CheckerOutputValidationError(role, errors);
+  if (typeof output !== "object" || output === null || Array.isArray(output)) {
+    throw new CheckerOutputValidationError(role, ["output must be a JSON object"]);
+  }
+  const obj = output as Record<string, unknown>;
+  const baseRequired = ["status", "oracle_command", "rules", "reason"];
+  const optionalFixAKeys = new Set(["grade_mode", "entry_point", "base_runner", "public_fixtures"]);
+  const allowedKeys = new Set([...baseRequired, ...optionalFixAKeys]);
+  for (const key of baseRequired) {
+    if (!Object.prototype.hasOwnProperty.call(obj, key)) {
+      errors.push(`output missing required property '${key}'`);
+    }
+  }
+  for (const key of Object.keys(obj)) {
+    if (!allowedKeys.has(key)) {
+      errors.push(`output has unexpected property '${key}'`);
+    }
+  }
+  if (errors.length > 0) throw new CheckerOutputValidationError(role, errors);
 
   const status = obj.status;
   if (status !== "contract" && status !== "no_contract") {
@@ -334,12 +766,48 @@ function validateKeyWriterOutput(role: "key_writer_a" | "key_writer_b", output: 
     }
   }
 
+  const hasTwoPhaseSpec =
+    obj.entry_point !== undefined && obj.entry_point !== null;
+  let gradeMode: KeyGradeMode | null | undefined;
+  if (obj.grade_mode !== undefined) {
+    if (obj.grade_mode === null) {
+      gradeMode = null;
+    } else if (typeof obj.grade_mode === "string" && KEY_GRADE_MODE_SET.has(obj.grade_mode)) {
+      gradeMode = obj.grade_mode as KeyGradeMode;
+    } else {
+      errors.push(`grade_mode must be one of ${KEY_GRADE_MODES.join(", ")} or null`);
+    }
+  }
+
+  let entryPoint: EntryPointSpec | null | undefined;
+  if (obj.entry_point !== undefined) {
+    entryPoint = obj.entry_point === null ? null : validateEntryPointSpec(obj.entry_point, "entry_point", errors);
+  }
+
+  let baseRunner: RunnerDescriptor | null | undefined;
+  if (obj.base_runner !== undefined) {
+    baseRunner = obj.base_runner === null ? null : validateRunnerDescriptor(obj.base_runner, "base_runner", errors);
+  }
+
+  let publicFixtures: PublicFixtureCase[] | undefined;
+  if (obj.public_fixtures !== undefined) {
+    publicFixtures = parsePublicFixtures(obj.public_fixtures, "public_fixtures", errors);
+  }
+
   if (status === "contract") {
-    if (typeof oracleCommand !== "string" || oracleCommand.trim().length === 0) {
+    if (!hasTwoPhaseSpec && (typeof oracleCommand !== "string" || oracleCommand.trim().length === 0)) {
       errors.push("oracle_command must be a non-empty string when status is 'contract'");
     }
     if (Array.isArray(obj.rules) && obj.rules.length === 0) {
       errors.push("rules must be non-empty when status is 'contract'");
+    }
+    if (hasTwoPhaseSpec) {
+      if (!gradeMode) {
+        errors.push("grade_mode must be 'oracle-grade' or 'old-code-grade' when entry_point is provided");
+      }
+      if (!publicFixtures || publicFixtures.length === 0) {
+        errors.push("public_fixtures must be non-empty when entry_point is provided");
+      }
     }
   } else if (status === "no_contract") {
     if (oracleCommand !== null) {
@@ -348,6 +816,12 @@ function validateKeyWriterOutput(role: "key_writer_a" | "key_writer_b", output: 
     if (Array.isArray(obj.rules) && obj.rules.length > 0) {
       errors.push("rules must be empty when status is 'no_contract'");
     }
+    if (entryPoint !== undefined && entryPoint !== null) {
+      errors.push("entry_point must be null when status is 'no_contract'");
+    }
+    if (gradeMode !== undefined && gradeMode !== null) {
+      errors.push("grade_mode must be null when status is 'no_contract'");
+    }
   }
 
   if (errors.length > 0) throw new CheckerOutputValidationError(role, errors);
@@ -355,6 +829,86 @@ function validateKeyWriterOutput(role: "key_writer_a" | "key_writer_b", output: 
     status: status as "contract" | "no_contract",
     oracle_command: oracleCommand as string | null,
     rules,
+    reason,
+    ...(gradeMode !== undefined ? { grade_mode: gradeMode } : {}),
+    ...(entryPoint !== undefined ? { entry_point: entryPoint } : {}),
+    ...(baseRunner !== undefined ? { base_runner: baseRunner } : {}),
+    ...(publicFixtures !== undefined ? { public_fixtures: publicFixtures } : {}),
+  };
+}
+
+export function validateKeyOracleAuthorOutput(
+  role: "key_writer_a" | "key_writer_b",
+  output: unknown,
+  allowEmptyOracle = false,
+): KeyOracleAuthorOutput {
+  const errors: string[] = [];
+  const obj = asPlainObject(output, "output", ["language", "oracle_source", "input_gen_source", "reason"], errors);
+  if (!obj) throw new CheckerOutputValidationError(role, errors);
+
+  const language = obj.language;
+  if (typeof language !== "string" || !ORACLE_LANGUAGE_SET.has(language)) {
+    errors.push(`language must be one of ${ORACLE_LANGUAGES.join(", ")}`);
+  }
+  const oracle_source = allowEmptyOracle
+    ? typeof obj.oracle_source === "string"
+      ? obj.oracle_source
+      : (errors.push("oracle_source must be a string"), "")
+    : requireNonEmptyString(obj.oracle_source, "oracle_source", errors);
+  const input_gen_source = requireNonEmptyString(obj.input_gen_source, "input_gen_source", errors);
+  const reason = requireNonEmptyString(obj.reason, "reason", errors);
+  if (errors.length > 0) throw new CheckerOutputValidationError(role, errors);
+  return {
+    language: language as OracleLanguage,
+    oracle_source,
+    input_gen_source,
+    reason,
+  };
+}
+
+export function validateKeyArbitrationOutput(output: unknown): KeyArbitrationOutput {
+  const errors: string[] = [];
+  const obj = asPlainObject(
+    output,
+    "output",
+    ["ruling", "grade_mode", "entry_point", "rules", "public_fixtures", "base_runner", "reason"],
+    errors,
+  );
+  if (!obj) throw new CheckerOutputValidationError("arbiter", errors);
+
+  const ruling = obj.ruling;
+  if (ruling !== "select_a" && ruling !== "select_b" && ruling !== "synthesize" && ruling !== "ambiguous") {
+    errors.push("ruling must be 'select_a', 'select_b', 'synthesize', or 'ambiguous'");
+  }
+  const gradeMode = obj.grade_mode;
+  if (typeof gradeMode !== "string" || !KEY_GRADE_MODE_SET.has(gradeMode)) {
+    errors.push(`grade_mode must be one of ${KEY_GRADE_MODES.join(", ")}`);
+  }
+  const entryPoint = validateEntryPointSpec(obj.entry_point, "entry_point", errors);
+  const rules: string[] = [];
+  if (!Array.isArray(obj.rules) || obj.rules.length === 0) {
+    errors.push("rules must be a non-empty array of strings");
+  } else {
+    for (let i = 0; i < obj.rules.length; i += 1) {
+      const r = requireNonEmptyString(obj.rules[i], `rules[${i}]`, errors);
+      if (r) rules.push(r.trim());
+    }
+  }
+  const publicFixtures = parsePublicFixtures(obj.public_fixtures, "public_fixtures", errors);
+  if (publicFixtures.length === 0) {
+    errors.push("public_fixtures must be non-empty");
+  }
+  const baseRunner = obj.base_runner === null ? null : validateRunnerDescriptor(obj.base_runner, "base_runner", errors);
+  const reason = requireNonEmptyString(obj.reason, "reason", errors);
+
+  if (errors.length > 0 || !entryPoint) throw new CheckerOutputValidationError("arbiter", errors);
+  return {
+    ruling: ruling as KeyArbitrationOutput["ruling"],
+    grade_mode: gradeMode as KeyGradeMode,
+    entry_point: entryPoint,
+    rules: normalizeRuleIds(rules),
+    public_fixtures: publicFixtures,
+    base_runner: baseRunner,
     reason,
   };
 }

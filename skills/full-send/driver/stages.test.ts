@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_FAKE_CAPABILITIES, startFakeT3Server } from "./fake_t3.ts";
@@ -1661,6 +1661,532 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
       expect(sendCalls[2]!.args.clientRequestId).toBe(
         `fullsend:${env.runPaths.runId}:builder-reply:round-1:${env.repo.headSha1}:attempt-2`,
       );
+    } finally {
+      await client.close();
+      fake.stop();
+      env.cleanup();
+    }
+  });
+
+  test("Fix A (two-phase key stage): agreement writes outside-repo oracles + input-gen, disagreement invokes third-family arbiter, and old-code-grade probes baseSha with oracle-grade fallback", async () => {
+    const { lock } = loadLockFile();
+    const validOraclePy = [
+      "import json, sys",
+      "data = json.load(sys.stdin)",
+      "out = [{'ok': True, 'value': int(c['input']['n']) * 2} for c in data['cases']]",
+      "print(json.dumps({'status': 'ok', 'results': out}))",
+    ].join("\n");
+    const makeGenPy = (offset: number) =>
+      [
+        "import argparse, json",
+        "ap = argparse.ArgumentParser()",
+        "ap.add_argument('--seed', required=True)",
+        "ap.add_argument('--attempt', required=True)",
+        "args = ap.parse_args()",
+        `print(json.dumps({'cases': [{'layer': 'core', 'rule': 'R1', 'input': {'n': ${offset}}}, {'layer': 'core', 'rule': 'R2', 'input': {'n': ${offset + 10}}}]}))`,
+      ].join("\n");
+
+    const entryPointA = {
+      kind: "function" as const,
+      name: "doubleValue",
+      signature: "doubleValue(n: number): number",
+      input_schema: "{ n: integer }",
+      output_schema: "integer 2*n",
+    };
+    const publicFixtures = [
+      { layer: "core", rule: "R1", input_json: '{"n": 3}' },
+      { layer: "core", rule: "R2", input_json: '{"n": 7}' },
+    ];
+
+    // 1. Agreement path (oracle-grade) -> Phase 4b writes executable scripts in <runDir>/oracles/ (outside repo), smoke-tests them, and replays cleanly.
+    {
+      const env = makeTempEnv("fix-a-agree");
+      const fake = startFakeT3Server({
+        requireRegisteredProject: true,
+        outputHandler: (args) => {
+          const title = String(args.title ?? "");
+          const msg = String(args.message ?? "");
+          if (msg.includes("Phase 4b: Executable Oracle")) {
+            // S7: Phase 4b brief must not include contradictory Phase 4a submission instructions.
+            expect(msg).not.toContain('status: "contract"');
+            return {
+              language: "python3",
+              oracle_source: validOraclePy,
+              input_gen_source: makeGenPy(title.includes("key_writer_a") ? 2 : 5),
+              reason: "authored python3 oracle and generator",
+            };
+          }
+          return {
+            status: "contract",
+            oracle_command: null,
+            rules: ["R2", "R1"],
+            reason: "Deterministic numeric transform.",
+            grade_mode: "oracle-grade",
+            entry_point: entryPointA,
+            base_runner: null,
+            public_fixtures: publicFixtures,
+          };
+        },
+      });
+      const client = new McpClient({ mcpUrl: fake.mcpUrl, token: fake.token });
+      try {
+        await client.initialize();
+        const res = await runKeyStage({
+          runId: env.runPaths.runId,
+          runDir: env.runPaths.runDir,
+          repoRoot: env.repoDir,
+          baseSha: env.repo.baseSha,
+          expectedRequestSha256: env.requestSha256,
+          lock,
+          capabilities: DEFAULT_FAKE_CAPABILITIES,
+          client,
+        });
+        expect(res.status).toBe("contract_required");
+        if (res.status !== "contract_required") throw new Error("expected contract_required");
+        expect(res.replayed).toBe(false);
+        expect(res.lockedSpec?.gradeMode).toBe("oracle-grade");
+        expect(res.lockedSpec?.entryPoint.name).toBe("doubleValue");
+        expect(res.lockedSpec?.rules).toEqual(["R1", "R2"]);
+        expect(res.lockedSpec?.arbitrated).toBeUndefined();
+        const expectedPythonCmd = (p: string): string =>
+          /^[A-Za-z0-9_./:@%+=,-]+$/u.test(p) ? `python3 ${p}` : `python3 '${p.replaceAll("'", "'\"'\"'")}'`;
+        const expectedOracleA = join(env.runPaths.runDir, "oracles", "oracle_a.py");
+        const expectedOracleB = join(env.runPaths.runDir, "oracles", "oracle_b.py");
+        const expectedWrapper = join(env.runPaths.runDir, "oracles", "input-gen-wrapper.py");
+        expect(res.lockedSpec?.oracleFiles).toEqual([expectedOracleA, expectedOracleB]);
+        expect(res.lockedSpec?.inputGenCommand).toBe(expectedPythonCmd(expectedWrapper));
+        for (const f of [expectedOracleA, expectedOracleB, expectedWrapper]) {
+          expect(f.startsWith(env.repoDir)).toBe(false);
+          expect(existsSync(f)).toBe(true);
+        }
+        expect(res.oracles).toHaveLength(2);
+        expect(fake.launchedThreads).toHaveLength(4); // 2 Phase 4a + 2 Phase 4b
+
+        // Replay returns identical lockedSpec with zero new launches.
+        const again = await runKeyStage({
+          runId: env.runPaths.runId,
+          runDir: env.runPaths.runDir,
+          repoRoot: env.repoDir,
+          baseSha: env.repo.baseSha,
+          expectedRequestSha256: env.requestSha256,
+          lock,
+          capabilities: DEFAULT_FAKE_CAPABILITIES,
+          client,
+        });
+        expect(again.status).toBe("contract_required");
+        if (again.status !== "contract_required") throw new Error("expected replayed contract_required");
+        expect(again.replayed).toBe(true);
+        expect(again.lockedSpec).toEqual(res.lockedSpec);
+        expect(fake.launchedThreads).toHaveLength(4);
+      } finally {
+        await client.close();
+        fake.stop();
+        env.cleanup();
+      }
+    }
+
+    // 2. Entry-point disagreement -> third-family arbiter (checked against BOTH key-writer families) locks canonical spec!
+    {
+      const env = makeTempEnv("fix-a-arbiter");
+      const entryPointB = { ...entryPointA, name: "multiplyByTwo" };
+      const fake = startFakeT3Server({
+        requireRegisteredProject: true,
+        outputHandler: (args) => {
+          const title = String(args.title ?? "");
+          const msg = String(args.message ?? "");
+          if (title.includes("arbiter")) {
+            // Key arbitration must be base-only with zero builder claims, exact parsed proposals, and independently verified SHA-256 digests!
+            expect(msg).not.toContain("Unverified Builder Claims");
+            const digestAMatch = msg.match(/- Proposal A digest: `([0-9a-f]{64})`/u);
+            const digestBMatch = msg.match(/- Proposal B digest: `([0-9a-f]{64})`/u);
+            expect(digestAMatch).not.toBeNull();
+            expect(digestBMatch).not.toBeNull();
+            const propAMatch = msg.match(/#### Proposal A\n```json\n([\s\S]*?)\n```/u);
+            const propBMatch = msg.match(/#### Proposal B\n```json\n([\s\S]*?)\n```/u);
+            expect(propAMatch).not.toBeNull();
+            expect(propBMatch).not.toBeNull();
+            const parsedA = JSON.parse(propAMatch![1]!) as Record<string, unknown>;
+            const parsedB = JSON.parse(propBMatch![1]!) as Record<string, unknown>;
+            const expectedFixtures = [
+              { layer: "core", rule: "R1", input: { n: 3 } },
+              { layer: "core", rule: "R2", input: { n: 7 } },
+            ];
+            const expectedProposalA = {
+              role: "key_writer_a",
+              grade_mode: "oracle-grade",
+              entry_point: entryPointA,
+              rules: ["R1", "R2"],
+              base_runner: null,
+              public_fixtures: expectedFixtures,
+              reason: "Deterministic transform.",
+            };
+            const expectedProposalB = {
+              role: "key_writer_b",
+              grade_mode: "oracle-grade",
+              entry_point: entryPointB,
+              rules: ["R1", "R2"],
+              base_runner: null,
+              public_fixtures: expectedFixtures,
+              reason: "Deterministic transform.",
+            };
+            expect(parsedA).toEqual(expectedProposalA);
+            expect(parsedB).toEqual(expectedProposalB);
+            const canonicalize = (v: unknown): string => {
+              if (v === null || typeof v !== "object") return JSON.stringify(v);
+              if (Array.isArray(v)) return `[${v.map(canonicalize).join(",")}]`;
+              const o = v as Record<string, unknown>;
+              return `{${Object.keys(o).sort().map((k) => `${JSON.stringify(k)}:${canonicalize(o[k])}`).join(",")}}`;
+            };
+            const { createHash } = require("node:crypto") as typeof import("node:crypto");
+            expect(digestAMatch![1]).toBe(createHash("sha256").update(canonicalize(expectedProposalA), "utf8").digest("hex"));
+            expect(digestBMatch![1]).toBe(createHash("sha256").update(canonicalize(expectedProposalB), "utf8").digest("hex"));
+            return {
+              ruling: "select_a",
+              grade_mode: "oracle-grade",
+              entry_point: entryPointA,
+              rules: ["R1", "R2"],
+              public_fixtures: publicFixtures,
+              base_runner: null,
+              reason: "doubleValue matches request terminology.",
+            };
+          }
+          if (msg.includes("Phase 4b: Executable Oracle")) {
+            return {
+              language: "python3",
+              oracle_source: validOraclePy,
+              input_gen_source: makeGenPy(title.includes("key_writer_a") ? 1 : 4),
+              reason: "oracle built against arbitrated entry point",
+            };
+          }
+          return {
+            status: "contract",
+            oracle_command: null,
+            rules: ["R1", "R2"],
+            reason: "Deterministic transform.",
+            grade_mode: "oracle-grade",
+            entry_point: title.includes("key_writer_a") ? entryPointA : entryPointB,
+            base_runner: null,
+            public_fixtures: publicFixtures,
+          };
+        },
+      });
+      const client = new McpClient({ mcpUrl: fake.mcpUrl, token: fake.token });
+      try {
+        await client.initialize();
+        // First confirm same-family arbiter (matching key_writer_b family) is rejected!
+        const badArbiterLock: LockFile = {
+          ...lock,
+          roles: {
+            ...lock.roles,
+            arbiter: { ...lock.roles.key_writer_b },
+          },
+        };
+        await expect(
+          runKeyStage({
+            runId: `${env.runPaths.runId}-bad`,
+            runDir: env.runPaths.runDir,
+            repoRoot: env.repoDir,
+            baseSha: env.repo.baseSha,
+            expectedRequestSha256: env.requestSha256,
+            lock: badArbiterLock,
+            capabilities: DEFAULT_FAKE_CAPABILITIES,
+            client,
+          }),
+        ).rejects.toThrow(/Third-family arbiter violation/u);
+
+        // Fresh env with proper third-family lock succeeds via arbitration.
+        const env2 = makeTempEnv("fix-a-arbiter-ok");
+        try {
+          const res = await runKeyStage({
+            runId: env2.runPaths.runId,
+            runDir: env2.runPaths.runDir,
+            repoRoot: env2.repoDir,
+            baseSha: env2.repo.baseSha,
+            expectedRequestSha256: env2.requestSha256,
+            lock,
+            capabilities: DEFAULT_FAKE_CAPABILITIES,
+            client,
+          });
+          expect(res.status).toBe("contract_required");
+          if (res.status !== "contract_required") throw new Error("expected contract_required");
+          expect(res.lockedSpec?.arbitrated).toBe(true);
+          expect(res.lockedSpec?.entryPoint.name).toBe("doubleValue");
+        } finally {
+          env2.cleanup();
+        }
+      } finally {
+        await client.close();
+        fake.stop();
+        env.cleanup();
+      }
+    }
+
+    // 3. old-code-grade probe: working base runner stays old-code-grade (even when HEAD breaks it!); missing base runner falls back to oracle-grade!
+    {
+      const env = makeTempEnv("fix-a-old-code");
+      mkdirSync(join(env.repoDir, "scripts"), { recursive: true });
+      const baseWithRunner = env.repo.commitChange("scripts/base_runner.py", `${validOraclePy}\n`, "add base runner");
+      // Move HEAD past baseWithRunner with a BROKEN runner so probing HEAD instead of baseSha would fail!
+      env.repo.commitChange("scripts/base_runner.py", "import sys; sys.exit(99)\n", "break runner on HEAD");
+      const workingBaseRunner = { runtime: "python3" as const, entry: "scripts/base_runner.py", argv: ["scripts/base_runner.py"] };
+      const missingBaseRunner = { runtime: "python3" as const, entry: "scripts/nonexistent.py", argv: ["scripts/nonexistent.py"] };
+
+      const runModeCase = async (
+        label: string,
+        baseRunner: typeof workingBaseRunner,
+        gradeModeOverride?: "oracle-grade" | "old-code-grade",
+      ) => {
+        const subEnv = makeTempEnv(label);
+        const fake = startFakeT3Server({
+          requireRegisteredProject: true,
+          outputHandler: (args) => {
+            const title = String(args.title ?? "");
+            const msg = String(args.message ?? "");
+            if (msg.includes("Phase 4b: Executable Oracle")) {
+              expect(msg).not.toContain('status: "contract"');
+              return {
+                language: "python3",
+                oracle_source: msg.includes("Locked grade mode: `old-code-grade`") ? "" : validOraclePy,
+                input_gen_source: makeGenPy(title.includes("key_writer_a") ? 3 : 6),
+                reason: "phase 4b artifact",
+              };
+            }
+            return {
+              status: "contract",
+              oracle_command: null,
+              rules: ["R1", "R2"],
+              reason: "Regression port against base.",
+              grade_mode: "old-code-grade",
+              entry_point: entryPointA,
+              base_runner: baseRunner,
+              public_fixtures: publicFixtures,
+            };
+          },
+        });
+        const client = new McpClient({ mcpUrl: fake.mcpUrl, token: fake.token });
+        try {
+          await client.initialize();
+          const res = await runKeyStage({
+            runId: subEnv.runPaths.runId,
+            runDir: subEnv.runPaths.runDir,
+            repoRoot: env.repoDir,
+            baseSha: baseWithRunner,
+            expectedRequestSha256: subEnv.requestSha256,
+            lock,
+            capabilities: DEFAULT_FAKE_CAPABILITIES,
+            client,
+            ...(gradeModeOverride ? { gradeModeOverride } : {}),
+          });
+          return { res, launches: fake.launchedThreads.length, runDir: subEnv.runPaths.runDir };
+        } finally {
+          await client.close();
+          fake.stop();
+          subEnv.cleanup();
+        }
+      };
+
+      try {
+        const kept = await runModeCase("fix-a-old-code-keep", workingBaseRunner);
+        expect(kept.res.status).toBe("contract_required");
+        if (kept.res.status !== "contract_required") throw new Error("expected contract_required");
+        expect(kept.res.lockedSpec?.gradeMode).toBe("old-code-grade");
+        expect(kept.res.lockedSpec?.baseRunner?.entry).toBe("scripts/base_runner.py");
+        const expectedKeptWrapper = join(kept.runDir, "oracles", "input-gen-wrapper.py");
+        expect(kept.res.lockedSpec?.inputGenCommand).toBe(
+          /^[A-Za-z0-9_./:@%+=,-]+$/u.test(expectedKeptWrapper)
+            ? `python3 ${expectedKeptWrapper}`
+            : `python3 '${expectedKeptWrapper.replaceAll("'", "'\"'\"'")}'`,
+        );
+        expect(kept.launches).toBe(3); // 2 Phase 4a + 1 Phase 4b generator
+
+        // S2: explicit --grade-mode oracle-grade overrides working old-code-grade BEFORE Phase 4b and produces both oracles!
+        const forcedOracle = await runModeCase("fix-a-force-oracle", workingBaseRunner, "oracle-grade");
+        expect(forcedOracle.res.status).toBe("contract_required");
+        if (forcedOracle.res.status !== "contract_required") throw new Error("expected contract_required");
+        expect(forcedOracle.res.lockedSpec?.gradeMode).toBe("oracle-grade");
+        expect(forcedOracle.res.lockedSpec?.oracleFiles).toHaveLength(2);
+        expect(forcedOracle.res.oracles).toHaveLength(2);
+        expect(forcedOracle.launches).toBe(4);
+
+        const fallback = await runModeCase("fix-a-old-code-fallback", missingBaseRunner);
+        expect(fallback.res.status).toBe("contract_required");
+        if (fallback.res.status !== "contract_required") throw new Error("expected contract_required");
+        expect(fallback.res.lockedSpec?.gradeMode).toBe("oracle-grade");
+        expect(fallback.res.lockedSpec?.baseRunner).toBeUndefined();
+        expect(fallback.res.lockedSpec?.oracleFiles).toHaveLength(2);
+        expect(fallback.launches).toBe(4); // 2 Phase 4a + 2 Phase 4b dual oracles
+      } finally {
+        env.cleanup();
+      }
+    }
+  });
+
+  test("Fix A regressions (S3 upgrade-safe brief reuse & S6 generator shared-edge-case collision)", async () => {
+    const { lock } = loadLockFile();
+    const env = makeTempEnv("fix-a-s3-s6");
+    const validOraclePy = [
+      "import json, sys",
+      "data = json.load(sys.stdin)",
+      "out = [{'ok': True, 'value': len(str(c['input']['text']))} for c in data['cases']]",
+      "print(json.dumps({'status': 'ok', 'results': out}))",
+    ].join("\n");
+    // S6: Both generators emit identical edge case input={"text":""} with DIFFERENT rule tags (R-EMPTY vs R-HEADER) plus distinct cases!
+    const genCollisionPy = (tagForEmpty: string, uniqueInput: string) =>
+      [
+        "import argparse, json",
+        "ap = argparse.ArgumentParser(); ap.add_argument('--seed'); ap.add_argument('--attempt'); ap.parse_args()",
+        `print(json.dumps({'cases': [{'layer': 'core', 'rule': '${tagForEmpty}', 'input': {'text': ''}}, {'layer': 'core', 'rule': 'R-EMPTY', 'input': {'text': ' '}}, {'layer': 'core', 'rule': 'R-HEADER', 'input': {'text': '${uniqueInput}'}}]}))`,
+      ].join("\n");
+
+    const entryPoint = {
+      kind: "function" as const,
+      name: "measureText",
+      signature: "measureText(s: string): number",
+      input_schema: "{ text: string }",
+      output_schema: "integer length",
+    };
+    const publicFixtures = [
+      { layer: "core", rule: "R-EMPTY", input_json: '{"text": ""}' },
+      { layer: "core", rule: "R-HEADER", input_json: '{"text": "a,b"}' },
+    ];
+
+    const fake = startFakeT3Server({
+      requireRegisteredProject: true,
+      outputHandler: (args) => {
+        const title = String(args.title ?? "");
+        const msg = String(args.message ?? "");
+        if (msg.includes("Phase 4b: Executable Oracle")) {
+          return {
+            language: "python3",
+            oracle_source: validOraclePy,
+            input_gen_source: title.includes("key_writer_a")
+              ? genCollisionPy("R-EMPTY", "a,b")
+              : genCollisionPy("R-HEADER", "x,y"),
+            reason: "collision test generator",
+          };
+        }
+        return {
+          status: "contract",
+          oracle_command: null,
+          rules: ["R-EMPTY", "R-HEADER"],
+          reason: "text contract",
+          grade_mode: "oracle-grade",
+          entry_point: entryPoint,
+          base_runner: null,
+          public_fixtures: publicFixtures,
+        };
+      },
+    });
+    const client = new McpClient({ mcpUrl: fake.mcpUrl, token: fake.token });
+    try {
+      await client.initialize();
+      const res = await runKeyStage({
+        runId: env.runPaths.runId,
+        runDir: env.runPaths.runDir,
+        repoRoot: env.repoDir,
+        baseSha: env.repo.baseSha,
+        expectedRequestSha256: env.requestSha256,
+        lock,
+        capabilities: DEFAULT_FAKE_CAPABILITIES,
+        client,
+      });
+      expect(res.status).toBe("contract_required");
+      if (res.status !== "contract_required") throw new Error("expected contract_required");
+      expect(res.lockedSpec?.rules).toEqual(["R-EMPTY", "R-HEADER"]);
+      const wrapperPath = join(env.runPaths.runDir, "oracles", "input-gen-wrapper.py");
+      expect(res.lockedSpec?.inputGenCommand).toBe(
+        /^[A-Za-z0-9_./:@%+=,-]+$/u.test(wrapperPath)
+          ? `python3 ${wrapperPath}`
+          : `python3 '${wrapperPath.replaceAll("'", "'\"'\"'")}'`,
+      );
+      // Execute the generated wrapper directly and assert the exact merged cases from BOTH generators!
+      const wrapProc = Bun.spawnSync(["python3", wrapperPath, "--seed", "test-seed", "--attempt", "1"], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(wrapProc.exitCode).toBe(0);
+      const wrapJson = JSON.parse(wrapProc.stdout.toString("utf8")) as {
+        cases: Array<{ layer: string; rule: string; input: unknown }>;
+      };
+      expect(wrapJson.cases).toEqual([
+        { layer: "core", rule: "R-EMPTY", input: { text: "" } },
+        { layer: "core", rule: "R-EMPTY", input: { text: " " } },
+        { layer: "core", rule: "R-HEADER", input: { text: "a,b" } },
+        { layer: "core", rule: "R-HEADER", input: { text: "x,y" } },
+      ]);
+
+      // S3: Simulate resuming a run where writer A already completed under a prior brief format (different bytes on disk matching journaled briefSha256).
+      const envS3 = makeTempEnv("fix-a-s3-resume");
+      try {
+        const legacyBriefId = `key-writer-a-${envS3.repo.baseSha.slice(0, 12)}`;
+        const legacyBriefDir = join(envS3.runPaths.runDir, "briefs");
+        mkdirSync(legacyBriefDir, { recursive: true });
+        const legacyBriefPath = join(legacyBriefDir, `${legacyBriefId}.md`);
+        const legacyContent = `${SAMPLE_REQUEST}\n\n---\n\n## Checker Role: key_writer_a\n\nBase commit: \`${envS3.repo.baseSha}\`\n\nLegacy instructions.\n`;
+        writeFileSync(legacyBriefPath, legacyContent, "utf8");
+        const { createHash } = await import("node:crypto");
+        const legacyBriefSha = createHash("sha256").update(legacyContent, "utf8").digest("hex");
+        const { appendNextJournalEntry } = await import("./journal.ts");
+        const cidA = `fullsend:${envS3.runPaths.runId}:key:key_writer_a:${envS3.repo.baseSha}`;
+        appendNextJournalEntry(envS3.runPaths.journalPath, {
+          runId: envS3.runPaths.runId,
+          type: "checker_completed",
+          stage: "key",
+          transitionId: cidA,
+          payload: {
+            role: "key_writer_a",
+            briefId: legacyBriefId,
+            briefSha256: legacyBriefSha,
+            requestSha256: envS3.requestSha256,
+            baseSha: envS3.repo.baseSha,
+            commitSha: envS3.repo.baseSha,
+            clientRequestId: cidA,
+            modelSelection: {
+              provider: lock.roles.key_writer_a.provider,
+              model: lock.roles.key_writer_a.model,
+              ...(lock.roles.key_writer_a.options ? { options: lock.roles.key_writer_a.options } : {}),
+            },
+            output: {
+              status: "no_contract",
+              oracle_command: null,
+              rules: [],
+              reason: "legacy completed writer A",
+            },
+          },
+        });
+        const fakeS3 = startFakeT3Server({
+          requireRegisteredProject: true,
+          outputHandler: () => ({
+            status: "no_contract",
+            oracle_command: null,
+            rules: [],
+            reason: "writer B no_contract",
+          }),
+        });
+        const clientS3 = new McpClient({ mcpUrl: fakeS3.mcpUrl, token: fakeS3.token });
+        try {
+          await clientS3.initialize();
+          const resumed = await runKeyStage({
+            runId: envS3.runPaths.runId,
+            runDir: envS3.runPaths.runDir,
+            repoRoot: envS3.repoDir,
+            baseSha: envS3.repo.baseSha,
+            expectedRequestSha256: envS3.requestSha256,
+            lock,
+            capabilities: DEFAULT_FAKE_CAPABILITIES,
+            client: clientS3,
+          });
+          expect(resumed.status).toBe("skipped_no_contract");
+          // Writer A was reused from journal without overwriting its legacy brief!
+          expect(fakeS3.launchedThreads).toHaveLength(1);
+          expect(readFileSync(legacyBriefPath, "utf8")).toBe(legacyContent);
+        } finally {
+          await clientS3.close();
+          fakeS3.stop();
+        }
+      } finally {
+        envS3.cleanup();
+      }
     } finally {
       await client.close();
       fake.stop();

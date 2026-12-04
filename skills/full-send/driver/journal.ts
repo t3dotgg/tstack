@@ -21,8 +21,14 @@ import {
   type ArbiterAgreesWith,
   type ArbiterPrecedentCitation,
   type BuilderFindingResponse,
+  type EntryPointSpec,
+  type KeyGradeMode,
   parseArbiterPrecedentCitation,
+  type PublicFixtureCase,
   type ReviewerFinding,
+  type RunnerDescriptor,
+  validateEntryPointSpec,
+  validateRunnerDescriptor,
 } from "./schemas.ts";
 import type { ModelSelection } from "./t3.ts";
 
@@ -81,6 +87,7 @@ export type JournalEventType =
   | "key_stage_decided"
   | "build_completed"
   | "proof_recorded"
+  | "grade_plan_recorded"
   | "grade_recorded"
   | "sweep_recorded"
   | "integrity_recorded"
@@ -188,7 +195,23 @@ export interface CheckerRunRecord {
   readonly error?: string;
 }
 
-export type KeyStageDecision = "skipped_no_contract" | "contract_required" | "key_writer_disagreement";
+export type KeyStageDecision =
+  | "skipped_no_contract"
+  | "contract_required"
+  | "key_writer_disagreement"
+  | "key_spec_ambiguous";
+
+export interface LockedKeySpecRecord {
+  readonly gradeMode: KeyGradeMode;
+  readonly entryPoint: EntryPointSpec;
+  readonly rules: ReadonlyArray<string>;
+  readonly publicFixtures: ReadonlyArray<PublicFixtureCase>;
+  readonly baseRunner?: RunnerDescriptor;
+  readonly inputGenCommand?: string;
+  readonly oracleFiles?: ReadonlyArray<string>;
+  readonly arbitrated?: boolean;
+  readonly arbitrationReason?: string;
+}
 
 export interface KeyWriterDecisionSummary {
   readonly role: "key_writer_a" | "key_writer_b";
@@ -201,6 +224,10 @@ export interface KeyWriterDecisionSummary {
   readonly oracleCommand: string | null;
   readonly rules: ReadonlyArray<string>;
   readonly reason: string;
+  readonly gradeMode?: KeyGradeMode;
+  readonly entryPoint?: EntryPointSpec;
+  readonly baseRunner?: RunnerDescriptor;
+  readonly publicFixtures?: ReadonlyArray<PublicFixtureCase>;
 }
 
 export interface KeyStageRecord {
@@ -209,6 +236,8 @@ export interface KeyStageRecord {
   readonly requestSha256: string;
   readonly keyWriterA: KeyWriterDecisionSummary;
   readonly keyWriterB: KeyWriterDecisionSummary;
+  readonly lockedSpec?: LockedKeySpecRecord;
+  readonly ambiguityReason?: string;
   readonly decidedSeq: number;
   readonly decidedAt: string;
 }
@@ -336,8 +365,22 @@ export interface BuildRecord {
   readonly threadId?: string;
   readonly threadRunId?: string;
   readonly claims?: ReadonlyArray<string>;
+  readonly gradeRunner?: RunnerDescriptor;
   readonly completedSeq: number;
   readonly completedAt: string;
+}
+
+export interface EffectiveGradePlanRecord {
+  readonly headSha: string;
+  readonly mode: KeyGradeMode;
+  readonly runnerCommand: string;
+  readonly baseRunnerCommand?: string;
+  readonly inputsPath?: string;
+  readonly inputGen?: string;
+  readonly oracleFiles?: ReadonlyArray<string>;
+  readonly requiredRules: ReadonlyArray<string>;
+  readonly recordedSeq: number;
+  readonly recordedAt: string;
 }
 
 export interface ProofRunRecord {
@@ -555,6 +598,7 @@ export interface ReplayedRunState {
   readonly keyStage?: KeyStageRecord;
   readonly build?: BuildRecord;
   readonly proofs: ReadonlyArray<ProofRunRecord>;
+  readonly gradePlans?: Readonly<Record<string, EffectiveGradePlanRecord>>;
   readonly grades: ReadonlyArray<GradeRunRecord>;
   readonly sweeps: ReadonlyArray<SweepRunRecord>;
   readonly integrityRuns: ReadonlyArray<IntegrityRunRecord>;
@@ -624,6 +668,7 @@ const VALID_EVENT_TYPES = new Set<string>([
   "key_stage_decided",
   "build_completed",
   "proof_recorded",
+  "grade_plan_recorded",
   "grade_recorded",
   "sweep_recorded",
   "integrity_recorded",
@@ -1037,6 +1082,68 @@ function mergeCheckerRecord(
   };
 }
 
+function parseStoredRunnerDescriptor(raw: unknown): RunnerDescriptor | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const errors: string[] = [];
+  const parsed = validateRunnerDescriptor(raw, "runner", errors);
+  return errors.length === 0 ? parsed : undefined;
+}
+
+function parseStoredEntryPoint(raw: unknown): EntryPointSpec | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const errors: string[] = [];
+  const parsed = validateEntryPointSpec(raw, "entryPoint", errors);
+  return errors.length === 0 ? parsed : undefined;
+}
+
+function parseStoredPublicFixtures(raw: unknown): PublicFixtureCase[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: PublicFixtureCase[] = [];
+  for (const item of raw) {
+    if (typeof item !== "object" || item === null || Array.isArray(item)) return undefined;
+    const o = item as Record<string, unknown>;
+    if (typeof o.layer !== "string" || !o.layer.trim() || typeof o.rule !== "string" || !o.rule.trim()) {
+      return undefined;
+    }
+    if (!("input" in o)) return undefined;
+    out.push({ layer: o.layer.trim(), rule: o.rule.trim(), input: o.input });
+  }
+  return out;
+}
+
+function parseLockedKeySpec(raw: unknown): LockedKeySpecRecord | undefined {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
+  const o = raw as Record<string, unknown>;
+  if (o.gradeMode !== "oracle-grade" && o.gradeMode !== "old-code-grade") return undefined;
+  const entryPoint = parseStoredEntryPoint(o.entryPoint);
+  if (!entryPoint) return undefined;
+  if (!Array.isArray(o.rules) || !o.rules.every((r) => typeof r === "string" && r.trim().length > 0)) {
+    return undefined;
+  }
+  const publicFixtures = parseStoredPublicFixtures(o.publicFixtures);
+  if (!publicFixtures || publicFixtures.length === 0) return undefined;
+  const baseRunner = parseStoredRunnerDescriptor(o.baseRunner);
+  const oracleFiles =
+    Array.isArray(o.oracleFiles) && o.oracleFiles.every((f) => typeof f === "string" && f.trim().length > 0)
+      ? [...(o.oracleFiles as string[])]
+      : undefined;
+  return {
+    gradeMode: o.gradeMode,
+    entryPoint,
+    rules: [...(o.rules as string[])],
+    publicFixtures,
+    ...(baseRunner ? { baseRunner } : {}),
+    ...(typeof o.inputGenCommand === "string" && o.inputGenCommand.trim()
+      ? { inputGenCommand: o.inputGenCommand.trim() }
+      : {}),
+    ...(oracleFiles && oracleFiles.length > 0 ? { oracleFiles } : {}),
+    ...(typeof o.arbitrated === "boolean" ? { arbitrated: o.arbitrated } : {}),
+    ...(typeof o.arbitrationReason === "string" && o.arbitrationReason.trim()
+      ? { arbitrationReason: o.arbitrationReason.trim() }
+      : {}),
+  };
+}
+
 function parseKeyWriterSummary(
   raw: unknown,
   expectedRole: "key_writer_a" | "key_writer_b",
@@ -1058,6 +1165,11 @@ function parseKeyWriterSummary(
   ) {
     return undefined;
   }
+  const gradeMode =
+    o.gradeMode === "oracle-grade" || o.gradeMode === "old-code-grade" ? o.gradeMode : undefined;
+  const entryPoint = parseStoredEntryPoint(o.entryPoint);
+  const baseRunner = parseStoredRunnerDescriptor(o.baseRunner);
+  const publicFixtures = parseStoredPublicFixtures(o.publicFixtures);
   return {
     role: expectedRole,
     family: o.family,
@@ -1069,6 +1181,10 @@ function parseKeyWriterSummary(
     oracleCommand: o.oracleCommand,
     rules: [...(o.rules as string[])],
     reason: o.reason,
+    ...(gradeMode ? { gradeMode } : {}),
+    ...(entryPoint ? { entryPoint } : {}),
+    ...(baseRunner ? { baseRunner } : {}),
+    ...(publicFixtures ? { publicFixtures } : {}),
   };
 }
 
@@ -1325,6 +1441,7 @@ export function replayJournal(journalPath: string): ReplayResult {
   let keyStage: KeyStageRecord | undefined;
   let build: BuildRecord | undefined;
   const proofs: ProofRunRecord[] = [];
+  const gradePlans: Record<string, EffectiveGradePlanRecord> = {};
   const grades: GradeRunRecord[] = [];
   const sweeps: SweepRunRecord[] = [];
   const integrityRuns: IntegrityRunRecord[] = [];
@@ -1578,6 +1695,21 @@ export function replayJournal(journalPath: string): ReplayResult {
       case "pending_fix_completed": {
         if (typeof p.newHeadSha === "string" && p.newHeadSha) {
           headSha = p.newHeadSha;
+          const fixClaims =
+            Array.isArray(p.claims) && p.claims.every((c) => typeof c === "string")
+              ? [...(p.claims as string[])]
+              : undefined;
+          const fixGradeRunner = parseStoredRunnerDescriptor(p.gradeRunner);
+          if (build) {
+            build = {
+              ...build,
+              headSha: p.newHeadSha,
+              ...(fixClaims ? { claims: fixClaims } : {}),
+              ...(fixGradeRunner ? { gradeRunner: fixGradeRunner } : {}),
+              completedSeq: entry.seq,
+              completedAt: entry.ts,
+            };
+          }
         }
         pendingFix = undefined;
         break;
@@ -1631,10 +1763,12 @@ export function replayJournal(journalPath: string): ReplayResult {
         const decision = p.decision;
         const writerA = parseKeyWriterSummary(p.keyWriterA, "key_writer_a");
         const writerB = parseKeyWriterSummary(p.keyWriterB, "key_writer_b");
+        const lockedSpec = parseLockedKeySpec(p.lockedSpec);
         if (
           (decision === "skipped_no_contract" ||
             decision === "contract_required" ||
-            decision === "key_writer_disagreement") &&
+            decision === "key_writer_disagreement" ||
+            decision === "key_spec_ambiguous") &&
           typeof p.baseSha === "string" &&
           typeof p.requestSha256 === "string" &&
           writerA &&
@@ -1646,6 +1780,10 @@ export function replayJournal(journalPath: string): ReplayResult {
             requestSha256: p.requestSha256,
             keyWriterA: writerA,
             keyWriterB: writerB,
+            ...(lockedSpec ? { lockedSpec } : {}),
+            ...(typeof p.ambiguityReason === "string" && p.ambiguityReason.trim()
+              ? { ambiguityReason: p.ambiguityReason.trim() }
+              : {}),
             decidedSeq: entry.seq,
             decidedAt: entry.ts,
           };
@@ -1661,6 +1799,7 @@ export function replayJournal(journalPath: string): ReplayResult {
             Array.isArray(p.claims) && p.claims.every((c) => typeof c === "string")
               ? [...(p.claims as string[])]
               : undefined;
+          const gradeRunner = parseStoredRunnerDescriptor(p.gradeRunner) ?? build?.gradeRunner;
           build = {
             headSha: p.headSha,
             branch: p.branch,
@@ -1668,8 +1807,41 @@ export function replayJournal(journalPath: string): ReplayResult {
             ...(typeof p.threadId === "string" && p.threadId ? { threadId: p.threadId } : {}),
             ...(typeof p.threadRunId === "string" && p.threadRunId ? { threadRunId: p.threadRunId } : {}),
             ...(claims ? { claims } : {}),
+            ...(gradeRunner ? { gradeRunner } : {}),
             completedSeq: entry.seq,
             completedAt: entry.ts,
+          };
+        }
+        break;
+      }
+      case "grade_plan_recorded": {
+        if (
+          typeof p.headSha === "string" &&
+          (p.mode === "oracle-grade" || p.mode === "old-code-grade") &&
+          typeof p.runnerCommand === "string" &&
+          p.runnerCommand.trim().length > 0
+        ) {
+          const oracleFiles =
+            Array.isArray(p.oracleFiles) && p.oracleFiles.every((f) => typeof f === "string" && f.trim().length > 0)
+              ? [...(p.oracleFiles as string[])]
+              : undefined;
+          const requiredRules =
+            Array.isArray(p.requiredRules) && p.requiredRules.every((r) => typeof r === "string")
+              ? [...(p.requiredRules as string[])]
+              : [];
+          gradePlans[p.headSha] = {
+            headSha: p.headSha,
+            mode: p.mode,
+            runnerCommand: p.runnerCommand.trim(),
+            ...(typeof p.baseRunnerCommand === "string" && p.baseRunnerCommand.trim()
+              ? { baseRunnerCommand: p.baseRunnerCommand.trim() }
+              : {}),
+            ...(typeof p.inputsPath === "string" && p.inputsPath.trim() ? { inputsPath: p.inputsPath.trim() } : {}),
+            ...(typeof p.inputGen === "string" && p.inputGen.trim() ? { inputGen: p.inputGen.trim() } : {}),
+            ...(oracleFiles && oracleFiles.length > 0 ? { oracleFiles } : {}),
+            requiredRules,
+            recordedSeq: entry.seq,
+            recordedAt: entry.ts,
           };
         }
         break;
@@ -2281,6 +2453,7 @@ export function replayJournal(journalPath: string): ReplayResult {
       ...(keyStage ? { keyStage } : {}),
       ...(build ? { build } : {}),
       proofs,
+      ...(Object.keys(gradePlans).length > 0 ? { gradePlans } : {}),
       grades,
       sweeps,
       integrityRuns,
