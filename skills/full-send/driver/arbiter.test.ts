@@ -123,6 +123,7 @@ function makeFailedNonzeroResizeBlocker(id = "B1", line = 19): ReviewerFinding {
   return {
     id,
     severity: "blocker",
+    category: "general",
     file: "src/memmgr.ts",
     line,
     summary: "Failed nonzero resize frees source block instead of preserving it",
@@ -238,6 +239,7 @@ function makeV2W4Blocker(id = "B1", line = 1, summary = "Resize may purge its ow
   return {
     id,
     severity: "blocker",
+    category: "general",
     file: "src/memmgr.ts",
     line,
     summary,
@@ -266,6 +268,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
           return {
             ruling: "dismiss",
             agrees_with: "builder",
+            category: "general",
             precedent_establishes_reading: true,
             precedent_cited: LEGACY_MEMMGR_PRECEDENT,
             reversible: true,
@@ -451,6 +454,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
           return {
             ruling: "ambiguous",
             agrees_with: "builder",
+            category: "general",
             precedent_establishes_reading: true,
             precedent_cited: expectedPrecedent,
             reversible: true,
@@ -468,7 +472,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
               makeV2W4Blocker("B1", 1),
               {
                 id: "S1",
-                severity: "should",
+                severity: "should", category: "general",
                 file: "README.md",
                 line: 1,
                 summary: "Add resize usage notes",
@@ -591,6 +595,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
           return {
             ruling: "ambiguous",
             agrees_with: "reviewer",
+            category: "general",
             precedent_establishes_reading: true,
             precedent_cited: POSIX_REALLOC_PRECEDENT,
             reversible: true,
@@ -829,6 +834,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
       {
         ruling: "uphold",
         agrees_with: "builder",
+        category: "general",
         precedent_establishes_reading: false,
         precedent_cited: null,
         reversible: true,
@@ -838,6 +844,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
       {
         ruling: "dismiss",
         agrees_with: "reviewer",
+        category: "general",
         precedent_establishes_reading: false,
         precedent_cited: null,
         reversible: true,
@@ -847,6 +854,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
       {
         ruling: "ambiguous",
         agrees_with: "builder",
+        category: "general",
         precedent_establishes_reading: true,
         precedent_cited: null,
         reversible: true,
@@ -856,6 +864,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
       {
         ruling: "ambiguous",
         agrees_with: "builder",
+        category: "general",
         precedent_establishes_reading: true,
         precedent_cited: { kind: "codebase", reference: "   ", behavior: "Copies block" },
         reversible: true,
@@ -865,6 +874,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
       {
         ruling: "ambiguous",
         agrees_with: "builder",
+        category: "general",
         precedent_establishes_reading: true,
         precedent_cited: { kind: "standard", reference: "RFC 4180 §2.6", behavior: " \t " },
         reversible: true,
@@ -874,6 +884,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
       {
         ruling: "ambiguous",
         agrees_with: "builder",
+        category: "general",
         precedent_establishes_reading: true,
         precedent_cited: { kind: "opinion", reference: "src/memmgr.ts:1", behavior: "Purges block" },
         reversible: true,
@@ -883,6 +894,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
       {
         ruling: "ambiguous",
         agrees_with: "builder",
+        category: "general",
         precedent_establishes_reading: true,
         precedent_cited: { kind: "codebase", reference: "src/memmgr.ts:1", behavior: "Purges block", extra: true },
         reversible: true,
@@ -892,6 +904,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
       {
         ruling: "ambiguous",
         agrees_with: "builder",
+        category: "general",
         precedent_establishes_reading: true,
         precedent_cited: "src/memmgr.ts:1 purges source block",
         reversible: true,
@@ -908,6 +921,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
       {
         ruling: "ambiguous",
         agrees_with: "builder",
+        category: "general",
         precedent_establishes_reading: false,
         precedent_cited: {
           kind: "codebase",
@@ -939,6 +953,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
         arbiterOutput: {
           ruling: "ambiguous",
           agrees_with: "builder",
+          category: "general",
           precedent_establishes_reading: false,
           precedent_cited: null,
           reversible: true,
@@ -952,6 +967,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
         arbiterOutput: {
           ruling: "ambiguous",
           agrees_with: "builder",
+          category: "general",
           precedent_establishes_reading: false,
           precedent_cited: {
             kind: "codebase",
@@ -969,6 +985,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
         arbiterOutput: {
           ruling: "ambiguous",
           agrees_with: "builder",
+          category: "general",
           precedent_establishes_reading: true,
           precedent_cited: LEGACY_MEMMGR_PRECEDENT,
           reversible: false,
@@ -982,6 +999,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
         arbiterOutput: {
           ruling: "ambiguous",
           agrees_with: "neither",
+          category: "general",
           precedent_establishes_reading: true,
           precedent_cited: LEGACY_MEMMGR_PRECEDENT,
           reversible: true,
@@ -1164,6 +1182,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
           return {
             ruling: "uphold",
             agrees_with: "reviewer",
+            category: "general",
             precedent_establishes_reading: false,
             precedent_cited: null,
             reversible: true,
@@ -1281,6 +1300,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
           return {
             ruling: "ambiguous",
             agrees_with: "builder",
+            category: "general",
             precedent_establishes_reading: true,
             precedent_cited: LEGACY_MEMMGR_PRECEDENT,
             reversible: true,
@@ -1521,7 +1541,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
     );
     const b1Null: ReviewerFinding = {
       id: "B1",
-      severity: "blocker",
+      severity: "blocker", category: "general",
       file: "src/nulls.ts",
       line: 2,
       summary: "Missing null check.",
@@ -1529,7 +1549,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
     };
     const b2Null: ReviewerFinding = {
       id: "B2",
-      severity: "blocker",
+      severity: "blocker", category: "general",
       file: "src/nulls.ts",
       line: 6,
       summary: "Missing null check.",
@@ -1548,6 +1568,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
             return {
               ruling: "dismiss",
               agrees_with: "builder",
+              category: "general",
               precedent_establishes_reading: true,
               precedent_cited: {
                 kind: "codebase",
@@ -1562,6 +1583,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
           return {
             ruling: "uphold",
             agrees_with: "reviewer",
+            category: "general",
             precedent_establishes_reading: false,
             precedent_cited: null,
             reversible: true,
@@ -1588,7 +1610,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
               { ...b1Null, id: "R2-B1" },
               {
                 id: "R2-B2",
-                severity: "blocker",
+                severity: "blocker", category: "general",
                 file: "src/nulls.ts",
                 line: 6,
                 summary: "Missing null check.",
@@ -1782,6 +1804,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
           return {
             ruling: "dismiss",
             agrees_with: "builder",
+            category: "general",
             precedent_establishes_reading: true,
             precedent_cited: {
               kind: "codebase",
@@ -1802,7 +1825,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
             findings: [
               {
                 id: "B1",
-                severity: "blocker",
+                severity: "blocker", category: "general",
                 file: "src/values.ts",
                 line: 2,
                 summary: "Missing null check.",
@@ -1810,7 +1833,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
               },
               {
                 id: "S1",
-                severity: "should",
+                severity: "should", category: "general",
                 file: "src/values.ts",
                 line: 6,
                 summary: "Refactor fnA/fnB",
@@ -1827,7 +1850,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
             findings: [
               {
                 id: "R2-B1",
-                severity: "blocker",
+                severity: "blocker", category: "general",
                 file: "src/values.ts",
                 line: 6,
                 summary: "Missing null check.",
@@ -1934,6 +1957,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
           return {
             ruling: "dismiss",
             agrees_with: "builder",
+            category: "general",
             precedent_establishes_reading: true,
             precedent_cited: {
               kind: "codebase",
@@ -1954,7 +1978,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
             findings: [
               {
                 id: "B1",
-                severity: "blocker",
+                severity: "blocker", category: "general",
                 file: "src/guarded.ts",
                 line: 4,
                 summary: "Missing null check.",
@@ -1962,7 +1986,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
               },
               {
                 id: "S1",
-                severity: "should",
+                severity: "should", category: "general",
                 file: "src/guarded.ts",
                 line: 1,
                 summary: "Simplify formatUser",
@@ -1980,7 +2004,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
             findings: [
               {
                 id: "R2-B1",
-                severity: "blocker",
+                severity: "blocker", category: "general",
                 file: "src/guarded.ts",
                 line: 3,
                 summary: "Missing null check.",
@@ -2091,6 +2115,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
           return {
             ruling: "dismiss",
             agrees_with: "builder",
+            category: "general",
             precedent_establishes_reading: true,
             precedent_cited: {
               kind: "codebase",
@@ -2111,7 +2136,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
             findings: [
               {
                 id: "B1",
-                severity: "blocker",
+                severity: "blocker", category: "general",
                 file: "src/user_box.ts",
                 line: 4,
                 summary: "Missing null check.",
@@ -2119,7 +2144,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
               },
               {
                 id: "S1",
-                severity: "should",
+                severity: "should", category: "general",
                 file: "src/user_box.ts",
                 line: 2,
                 summary: "Adjust default user state",
@@ -2136,7 +2161,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
             findings: [
               {
                 id: "R2-B1",
-                severity: "blocker",
+                severity: "blocker", category: "general",
                 file: "src/user_box.ts",
                 line: 4,
                 summary: "Missing null check.",
@@ -2245,6 +2270,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
           return {
             ruling: "dismiss",
             agrees_with: "builder",
+            category: "general",
             precedent_establishes_reading: true,
             precedent_cited: {
               kind: "codebase",
@@ -2265,7 +2291,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
             findings: [
               {
                 id: "B1",
-                severity: "blocker",
+                severity: "blocker", category: "general",
                 file: "src/insert_scope.ts",
                 line: 3,
                 summary: "Missing null check.",
@@ -2273,7 +2299,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
               },
               {
                 id: "S1",
-                severity: "should",
+                severity: "should", category: "general",
                 file: "src/insert_scope.ts",
                 line: 2,
                 summary: "Document prefix",
@@ -2290,7 +2316,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
             findings: [
               {
                 id: "R2-B1",
-                severity: "blocker",
+                severity: "blocker", category: "general",
                 file: "src/insert_scope.ts",
                 line: 4,
                 summary: "Missing null check.",
@@ -2386,6 +2412,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
           return {
             ruling: "dismiss",
             agrees_with: "builder",
+            category: "general",
             precedent_establishes_reading: true,
             precedent_cited: {
               kind: "codebase",
@@ -2406,7 +2433,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
             findings: [
               {
                 id: "B1",
-                severity: "blocker",
+                severity: "blocker", category: "general",
                 file: "src/above.ts",
                 line: 1,
                 summary: "Missing null check.",
@@ -2414,7 +2441,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
               },
               {
                 id: "S1",
-                severity: "should",
+                severity: "should", category: "general",
                 file: "src/above.ts",
                 line: 1,
                 summary: "Add header comment",
@@ -2431,7 +2458,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
             findings: [
               {
                 id: "R2-B1",
-                severity: "blocker",
+                severity: "blocker", category: "general",
                 file: "src/above.ts",
                 line: 3,
                 summary: "Missing null check.",
@@ -2516,6 +2543,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
           return {
             ruling: "dismiss",
             agrees_with: "builder",
+            category: "general",
             precedent_establishes_reading: true,
             precedent_cited: {
               kind: "codebase",
@@ -2536,7 +2564,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
             findings: [
               {
                 id: "B1",
-                severity: "blocker",
+                severity: "blocker", category: "general",
                 file: "src/eof.ts",
                 line: 1,
                 summary: "Missing null check.",
@@ -2544,7 +2572,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
               },
               {
                 id: "S1",
-                severity: "should",
+                severity: "should", category: "general",
                 file: "src/eof.ts",
                 line: 1,
                 summary: "Return user name",
@@ -2561,7 +2589,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
             findings: [
               {
                 id: "R2-B1",
-                severity: "blocker",
+                severity: "blocker", category: "general",
                 file: "src/eof.ts",
                 line: 1,
                 summary: "Missing null check.",
@@ -2639,6 +2667,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
           return {
             ruling: "dismiss",
             agrees_with: "builder",
+            category: "general",
             precedent_establishes_reading: true,
             precedent_cited: LEGACY_MEMMGR_PRECEDENT,
             reversible: true,
@@ -2837,6 +2866,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
           return {
             ruling: "ambiguous",
             agrees_with: "reviewer",
+            category: "general",
             precedent_establishes_reading: true,
             precedent_cited: POSIX_REALLOC_PRECEDENT,
             reversible: true,
@@ -2916,6 +2946,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
     const dismissOutput: ArbiterOutput = {
       ruling: "dismiss",
       agrees_with: "builder",
+      category: "general",
       precedent_establishes_reading: false,
       precedent_cited: null,
       reversible: true,
@@ -2944,7 +2975,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
       };
       const finding: ReviewerFinding = {
         id: "B-S3",
-        severity: "blocker",
+        severity: "blocker", category: "general",
         file: "src/memmgr.ts",
         line: 10,
         summary: "Disputed style blocker",

@@ -39,10 +39,13 @@ import {
 import {
   acquireRunLock,
   appendNextJournalEntry,
+  applyCategoryGeneralRulePolicy,
+  computeCategoryStateBeforeSeq,
   type GradeConfigRecord,
   type JournalEventType,
   type JournalStage,
   type LockedKeySpecRecord,
+  parseJournalFile,
   type PendingFixRecord,
   repairJournalTail,
   replayJournal,
@@ -84,6 +87,8 @@ import {
 import { checkTokenExpiry, DEFAULT_TOKEN_WARN_WINDOW_MS, type PreflightResult, runPreflight } from "./preflight.ts";
 import { buildRunReportFromState, hashRunReport } from "./report.ts";
 import {
+  buildGeneralRuleBuilderInstruction,
+  CATEGORY_GENERAL_RULE_THRESHOLD,
   formatRunnerCommandForKeytool,
   FULL_SHA_RE,
   normalizeRuleIds,
@@ -2367,13 +2372,44 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
               );
             }
 
-            const rulings = checked.output.rulings.map((r) => ({
-              flagId: r.flag_id,
-              ruling: r.ruling,
-              reason: r.reason,
-            }));
+            const priorCategoryState = computeCategoryStateBeforeSeq(runPaths.journalPath);
+            const blockingRaw = checked.output.rulings.filter(
+              (r) => r.ruling === "REPLACE" || r.ruling === "REVERT",
+            );
+            const integrityCategoryPolicy = applyCategoryGeneralRulePolicy({
+              priorCounts: priorCategoryState.counts,
+              alreadyTriggered: priorCategoryState.triggeredCategories,
+              items: blockingRaw.map((r) => ({
+                id: r.flag_id,
+                category: r.category,
+                blocking: true,
+                originalSeverity: r.ruling,
+              })),
+            });
+            const downgradedIntegrityIds = new Set(integrityCategoryPolicy.downgraded.map((d) => d.findingId));
+            const rulings = checked.output.rulings.map((r) => {
+              if (downgradedIntegrityIds.has(r.flag_id) && (r.ruling === "REPLACE" || r.ruling === "REVERT")) {
+                return {
+                  flagId: r.flag_id,
+                  ruling: "KEEP" as const,
+                  category: r.category,
+                  originalRuling: r.ruling,
+                  downgradedToNit: true,
+                  reason: `[downgraded to nit: category '${r.category}' reached ${CATEGORY_GENERAL_RULE_THRESHOLD}+] ${r.reason}`,
+                };
+              }
+              return {
+                flagId: r.flag_id,
+                ruling: r.ruling,
+                category: r.category,
+                reason: r.reason,
+              };
+            });
             const blocking = rulings.filter((r) => r.ruling === "REPLACE" || r.ruling === "REVERT");
-            const status = checked.output.verdict === "PASS" && blocking.length === 0 ? "passed" : "changes_required";
+            const status =
+              (checked.output.verdict === "PASS" || downgradedIntegrityIds.size > 0) && blocking.length === 0
+                ? "passed"
+                : "changes_required";
             append("integrity_recorded", "integrity", `${runId}:integrity:${attempt}`, {
               attempt,
               headSha,
@@ -2382,6 +2418,36 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
               rulings,
               judgeModel: checked.model,
             });
+            const existingIntegrityTids = new Set(
+              parseJournalFile(runPaths.journalPath).entries.map((e) => e.transitionId),
+            );
+            for (const trig of integrityCategoryPolicy.newlyTriggered) {
+              const tid = `${runId}:category-rule:${trig.category}`;
+              if (!existingIntegrityTids.has(tid)) {
+                append("category_general_rule_triggered", "integrity", tid, {
+                  category: trig.category,
+                  count: trig.count,
+                  attempt,
+                  headSha,
+                });
+                existingIntegrityTids.add(tid);
+              }
+            }
+            for (const dg of integrityCategoryPolicy.downgraded) {
+              const tid = `${runId}:integrity:attempt-${attempt}:downgrade:${dg.findingId}`;
+              if (!existingIntegrityTids.has(tid)) {
+                append("finding_category_downgraded", "integrity", tid, {
+                  category: dg.category,
+                  count: dg.count,
+                  attempt,
+                  headSha,
+                  findingId: dg.findingId,
+                  originalSeverity: dg.originalSeverity,
+                  downgradedSeverity: "nit",
+                });
+                existingIntegrityTids.add(tid);
+              }
+            }
             if (status === "changes_required") {
               const failedCount = replayJournal(runPaths.journalPath).state.integrityRuns.filter(
                 (i) => i.status === "changes_required",
@@ -2397,13 +2463,17 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                   ),
                 };
               }
+              const integrityGeneralRule =
+                integrityCategoryPolicy.newlyTriggered.length > 0
+                  ? `\n\n${buildGeneralRuleBuilderInstruction(integrityCategoryPolicy.newlyTriggered.map((t) => t.category))}`
+                  : "";
               const fixed = await executeDurableFix({
                 stage: "integrity",
                 attempt: failedCount,
                 headSha,
                 branch,
                 baseBranch,
-                feedback: `Test-integrity rulings require changes on commit ${headSha}:\n${blocking.map((b) => `- ${b.flagId} ${b.ruling}: ${b.reason}`).join("\n")}`,
+                feedback: `Test-integrity rulings require changes on commit ${headSha}:\n${blocking.map((b) => `- ${b.flagId} ${b.ruling} (category=${b.category}): ${b.reason}`).join("\n")}${integrityGeneralRule}`,
               });
               headSha = fixed.newHeadSha;
               if (fixed.claims) claims = fixed.claims;
@@ -2497,7 +2567,9 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
               builderThreadId: state.build?.threadId,
               ...(state.keyStage?.lockedSpec ? { lockedKeySpec: state.keyStage.lockedSpec } : {}),
               findings: fixCtx.reviewOutput.findings,
-              feedback: `Address review round ${fixCtx.round} findings on ${fixCtx.headSha}.`,
+              feedback: fixCtx.generalRuleInstruction
+                ? `Address review round ${fixCtx.round} findings on ${fixCtx.headSha}.\n\n${fixCtx.generalRuleInstruction}`
+                : `Address review round ${fixCtx.round} findings on ${fixCtx.headSha}.`,
               client,
               lock,
             });

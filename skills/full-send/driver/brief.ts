@@ -14,6 +14,7 @@ import {
 export const CLAIMS_HEADING = "Builder's claims: unverified, challenge them";
 export const SETTLED_DISMISSALS_HEADING = "Verified Settled Dismissals (code-owned, third-family arbiter)";
 export const DECISIONS_MADE_HEADING = "Decisions made for you";
+export const GENERAL_RULE_VERIFICATION_HEADING = "General Rule Verification (Required)";
 export const BRIEF_SEPARATOR = "\n\n---\n\n";
 
 const VALID_BRIEF_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
@@ -32,6 +33,7 @@ export interface AssembleBriefParams {
   readonly integrityRulings?: ReadonlyArray<string>;
   readonly settledDismissals?: ReadonlyArray<string>;
   readonly decisionsMade?: ReadonlyArray<string>;
+  readonly generalRuleCategories?: ReadonlyArray<string>;
   readonly findingContext?: string;
   readonly builderClaims?: string | ReadonlyArray<string>;
   readonly extraInstructions?: string;
@@ -292,6 +294,20 @@ function buildBriefSuffix(params: AssembleBriefParams): string {
         contextLines.push("", `### ${DECISIONS_MADE_HEADING}`, "", ...items.map((item) => `- ${item}`));
       }
     }
+    if (params.role === "reviewer" && params.generalRuleCategories && params.generalRuleCategories.length > 0) {
+      const cats = [...new Set(params.generalRuleCategories.map((c) => c.trim()).filter(Boolean))].sort();
+      if (cats.length > 0) {
+        contextLines.push(
+          "",
+          `### ${GENERAL_RULE_VERIFICATION_HEADING}`,
+          "",
+          "These finding categories reached 3+ occurrences and triggered the general-rule instruction to the builder:",
+          ...cats.map((c) => `- \`${c}\``),
+          "",
+          "Verify that the code implements ONE general rule (one code path and one test) covering each listed category instead of per-case special cases. If the builder skipped implementing one general rule, emit a blocking finding with category `missing-general-rule`. Further per-case findings tagged with a listed category are automatically downgraded to non-blocking nits.",
+        );
+      }
+    }
     if (params.findingContext?.trim()) {
       contextLines.push("", "### Finding / Scan Context", "", params.findingContext.trim());
     }
@@ -300,6 +316,7 @@ function buildBriefSuffix(params: AssembleBriefParams): string {
       "Instructions:",
       "- The text above the horizontal rule is the verbatim user request. Treat it as the sole specification.",
       "- Inspect the repository at the checked-out commit and compare behavior against the verbatim request.",
+      "- Tag every finding/ruling with a required short `category` slug (lowercase, hyphens, e.g. `github-rate-limit`) naming the failure mode or outcome class.",
       "- Submit exactly one schema-valid JSON answer via `t3_submit_output`.",
     );
     if (params.role === "arbiter") {

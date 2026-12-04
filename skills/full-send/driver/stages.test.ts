@@ -108,6 +108,7 @@ function makeBlocker(id: string, summary = "Multiline quoted field is split prem
   return {
     id,
     severity: "blocker",
+    category: "general",
     file: "src/csv.ts",
     line: 1,
     summary,
@@ -119,6 +120,7 @@ function makeShould(id: string, summary = "Consider streaming large files"): Rev
   return {
     id,
     severity: "should",
+    category: "general",
     file: "src/csv.ts",
     line: 2,
     summary,
@@ -131,7 +133,7 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
     const findings: ReadonlyArray<ReviewerFinding> = [
       makeBlocker("B1"),
       makeShould("S1"),
-      { id: "N1", severity: "nit", file: "src/csv.ts", line: null, summary: "Rename temp var", claim_challenged: null },
+      { id: "N1", severity: "nit", category: "general", file: "src/csv.ts", line: null, summary: "Rename temp var", claim_challenged: null },
     ];
 
     // Planted free-text "approved" and non-object shapes

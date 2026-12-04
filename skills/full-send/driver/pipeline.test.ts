@@ -203,7 +203,7 @@ describe("PR 9: full-send end-to-end pipeline, stall detection, token warnings, 
         if (title.includes("integrity_judge")) {
           return {
             verdict: "PASS",
-            rulings: [{ flag_id: "T-11112222", ruling: "KEEP", reason: "Strengthened assertion." }],
+            rulings: [{ flag_id: "T-11112222", ruling: "KEEP", category: "test-integrity", reason: "Strengthened assertion." }],
           };
         }
         if (title.includes("reviewer")) {
@@ -216,7 +216,7 @@ describe("PR 9: full-send end-to-end pipeline, stall detection, token warnings, 
               findings: [
                 {
                   id: "F-1",
-                  severity: "blocker",
+                  severity: "blocker", category: "general",
                   file: "app.ts",
                   line: 1,
                   summary: "Export name should be answerValue instead of answer",
@@ -236,6 +236,7 @@ describe("PR 9: full-send end-to-end pipeline, stall detection, token warnings, 
           return {
             ruling: "ambiguous",
             agrees_with: "builder",
+            category: "general",
             precedent_establishes_reading: true,
             precedent_cited: {
               kind: "codebase",
@@ -4425,6 +4426,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
           if (title.includes("arbiter")) {
             return {
               ruling: "ambiguous",
+              category: "general",
               reason: "Both interpretations of the error format are plausible without owner decision.",
               precedent_establishes_reading: false,
               precedent_cited: null,
@@ -4445,7 +4447,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
               findings: [
                 {
                   id: "F1",
-                  severity: "blocker",
+                  severity: "blocker", category: "general",
                   file: "feature.txt",
                   line: 1,
                   summary: "Error format unclear.",
@@ -4585,7 +4587,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
               findings: [
                 {
                   id: "F1",
-                  severity: "blocker",
+                  severity: "blocker", category: "general",
                   file: "feature.txt",
                   line: 1,
                   summary: "Fix typo.",
@@ -5120,7 +5122,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
               findings: [
                 {
                   id: "F1",
-                  severity: "blocker",
+                  severity: "blocker", category: "general",
                   file: "feature.txt",
                   line: 1,
                   summary: "Fix edge case.",
@@ -5209,7 +5211,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
           if (title.includes("integrity_judge")) {
             return {
               verdict: "PASS",
-              rulings: [{ flag_id: "T-11111111", ruling: "KEEP", reason: "Legitimate test addition." }],
+              rulings: [{ flag_id: "T-11111111", ruling: "KEEP", category: "test-integrity", reason: "Legitimate test addition." }],
             };
           }
           if (title.includes("reviewer")) {
@@ -5223,7 +5225,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
               findings: [
                 {
                   id: "F1",
-                  severity: "blocker",
+                  severity: "blocker", category: "general",
                   file: "feature.txt",
                   line: 1,
                   summary: "Fix edge case.",
@@ -5998,6 +6000,409 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         } finally {
           await rawMcp.close();
         }
+      }
+    } finally {
+      fake.stop();
+    }
+  });
+
+  test("Fix G (same outcome, one rule): required category slug, cross-round/stage counting, general-rule trigger at 3, next-review verification, and auto-downgrade to non-blocking nit", async () => {
+    const {
+      buildGeneralRuleBuilderInstruction,
+      CheckerOutputValidationError,
+      normalizeCategorySlug,
+      validateCheckerOutput,
+    } = await import("./schemas.ts");
+    const { GENERAL_RULE_VERIFICATION_HEADING } = await import("./brief.ts");
+
+    // 1. Schema validation requires a short category slug on reviewer, integrity_judge, and arbiter,
+    //    rejects missing/empty/punctuation-only/overlong slugs, and normalizes slugs to lowercase hyphens.
+    expect(normalizeCategorySlug("  GitHub_Rate Limit!! ")).toBe("github-rate-limit");
+    const baseHex = "a".repeat(40);
+    const headHex = "b".repeat(40);
+    expect(() =>
+      validateCheckerOutput("reviewer", {
+        verdict: "CHANGES",
+        reviewed_base: baseHex,
+        reviewed_head: headHex,
+        findings: [{ id: "F1", severity: "blocker", file: "a.ts", line: 1, summary: "x", claim_challenged: null }],
+      }),
+    ).toThrow(CheckerOutputValidationError);
+    expect(() =>
+      validateCheckerOutput("reviewer", {
+        verdict: "CHANGES",
+        reviewed_base: baseHex,
+        reviewed_head: headHex,
+        findings: [
+          { id: "F1", severity: "blocker", category: "!!!", file: "a.ts", line: 1, summary: "x", claim_challenged: null },
+        ],
+      }),
+    ).toThrow(CheckerOutputValidationError);
+    expect(() =>
+      validateCheckerOutput("reviewer", {
+        verdict: "CHANGES",
+        reviewed_base: baseHex,
+        reviewed_head: headHex,
+        findings: [
+          {
+            id: "F1",
+            severity: "blocker",
+            category: "a".repeat(65),
+            file: "a.ts",
+            line: 1,
+            summary: "x",
+            claim_challenged: null,
+          },
+        ],
+      }),
+    ).toThrow(CheckerOutputValidationError);
+    expect(() =>
+      validateCheckerOutput("integrity_judge", {
+        verdict: "PASS",
+        rulings: [{ flag_id: "T-1", ruling: "KEEP", reason: "ok" }],
+      }),
+    ).toThrow(CheckerOutputValidationError);
+    expect(() =>
+      validateCheckerOutput("arbiter", {
+        ruling: "dismiss",
+        agrees_with: "builder",
+        precedent_establishes_reading: false,
+        precedent_cited: null,
+        reversible: true,
+        decision: "keep",
+        reason: "ok",
+      }),
+    ).toThrow(CheckerOutputValidationError);
+    const normalizedRev = validateCheckerOutput("reviewer", {
+      verdict: "CHANGES",
+      reviewed_base: baseHex,
+      reviewed_head: headHex,
+      findings: [
+        {
+          id: "F1",
+          severity: "blocker",
+          category: "  GitHub_Rate Limit  ",
+          file: "a.ts",
+          line: 1,
+          summary: "handle 429",
+          claim_challenged: null,
+        },
+      ],
+    });
+    expect(normalizedRev.findings[0]!.category).toBe("github-rate-limit");
+    const normalizedInt = validateCheckerOutput("integrity_judge", {
+      verdict: "CHANGES",
+      rulings: [{ flag_id: "T-1", ruling: "REPLACE", category: "GitHub Rate Limit", reason: "check retry" }],
+    });
+    expect(normalizedInt.rulings[0]!.category).toBe("github-rate-limit");
+    const normalizedArb = validateCheckerOutput("arbiter", {
+      ruling: "dismiss",
+      agrees_with: "builder",
+      category: "GitHub_Rate_Limit",
+      precedent_establishes_reading: false,
+      precedent_cited: null,
+      reversible: true,
+      decision: "generalize",
+      reason: "covered",
+    });
+    expect(normalizedArb.category).toBe("github-rate-limit");
+
+    // 2. End-to-end pipeline: 1 integrity finding ("GitHub Rate Limit", count=1) + review round 1 ("github_rate_limit", count=2)
+    //    + review round 2 ("github-rate-limit", count=3 -> TRIGGER!) -> sends fixed general-rule instruction to builder
+    //    -> review round 3 brief requires checking one general rule exists -> review round 3 emits 4th finding
+    //    ("GITHUB-RATE-LIMIT", blocker, count=4) -> auto-downgraded to non-blocking nit, recorded in journal,
+    //    and pipeline completes cleanly to MERGED!
+    const caseDir = join(tmpDir, "fix-g-same-outcome-one-rule");
+    const repoDir = join(caseDir, "repo");
+    const stateDir = join(caseDir, "state");
+    const baseSha = initGitRepo(repoDir);
+    runGit(["checkout", "-b", "feat/fixg-category-rule"], repoDir);
+    const sha1 = commitFile(repoDir, "README.md", "v1\n", "v1");
+    const sha2 = commitFile(repoDir, "README.md", "v2\n", "v2");
+    const sha3 = commitFile(repoDir, "README.md", "v3\n", "v3");
+    const sha4 = commitFile(repoDir, "README.md", "v4\n", "v4");
+    const mergeSha = "g".replace("g", "e").repeat(40);
+
+    const reviewerBriefs: string[] = [];
+    const replyGeneralRuleInstructions: Array<string | undefined> = [];
+    const fixFeedbacks: string[] = [];
+    let integrityCalls = 0;
+    let reviewCalls = 0;
+    let fixCalls = 0;
+    let mergeCalls = 0;
+    const prClient = new FakePrClient();
+    const mergeRunner: MergeRunner = {
+      async mergePr(input) {
+        mergeCalls += 1;
+        if (prClient.pr) {
+          prClient.pr = { ...prClient.pr, state: "MERGED", mergeCommitSha: mergeSha };
+        }
+        return { merged: true, mergeCommitSha: mergeSha, method: input.method, alreadyMerged: false };
+      },
+    };
+
+    const fake = startFakeT3Server({
+      requireRegisteredProject: true,
+      outputHandler: (args) => {
+        const title = String(args.title ?? "");
+        const msg = String(args.message ?? "");
+        if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+          return { status: "no_contract", oracle_command: null, rules: [], reason: "Docs-only edit." };
+        }
+        if (title.startsWith("fullsend-build-")) {
+          return { head_sha: sha1, branch: "feat/fixg-category-rule", claims: ["Initial impl"], grade_runner: null };
+        }
+        if (title.includes("integrity_judge")) {
+          integrityCalls += 1;
+          if (integrityCalls === 1) {
+            return {
+              verdict: "CHANGES",
+              rulings: [
+                {
+                  flag_id: "T-0001",
+                  ruling: "REPLACE",
+                  category: "GitHub Rate Limit",
+                  reason: "Retry test for 429 missing backoff check.",
+                },
+              ],
+            };
+          }
+          return {
+            verdict: "PASS",
+            rulings: [{ flag_id: "T-0001", ruling: "KEEP", category: "test-integrity", reason: "Clean." }],
+          };
+        }
+        if (title.includes("reviewer")) {
+          reviewCalls += 1;
+          reviewerBriefs.push(msg);
+          if (reviewCalls === 1) {
+            return {
+              verdict: "CHANGES",
+              reviewed_base: baseSha,
+              reviewed_head: sha2,
+              findings: [
+                {
+                  id: "RL-2",
+                  severity: "blocker",
+                  category: "github_rate_limit",
+                  file: "README.md",
+                  line: 1,
+                  summary: "Secondary 403 rate-limit response unhandled.",
+                  claim_challenged: null,
+                },
+              ],
+            };
+          }
+          if (reviewCalls === 2) {
+            return {
+              verdict: "CHANGES",
+              reviewed_base: baseSha,
+              reviewed_head: sha3,
+              findings: [
+                {
+                  id: "RL-3",
+                  severity: "blocker",
+                  category: "github-rate-limit",
+                  file: "README.md",
+                  line: 1,
+                  summary: "Retry-After header missing on 429.",
+                  claim_challenged: null,
+                },
+              ],
+            };
+          }
+          // Round 3: 4th finding in same normalized category -> auto-downgraded to non-blocking nit!
+          return {
+            verdict: "CHANGES",
+            reviewed_base: baseSha,
+            reviewed_head: sha4,
+            findings: [
+              {
+                id: "RL-4",
+                severity: "blocker",
+                category: "GITHUB-RATE-LIMIT",
+                file: "README.md",
+                line: 1,
+                summary: "Another edge-case retry status code.",
+                claim_challenged: null,
+              },
+            ],
+          };
+        }
+        return {};
+      },
+    });
+
+    try {
+      fake.registerProject({ id: "proj-fixg", title: "fixg", workspaceRoot: repoDir });
+      const init = initializeRun({
+        requestBytes: Buffer.from("Handle GitHub API errors consistently.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/tstack",
+        baseSha,
+        baseBranch: "main",
+        proofCommands: ["true"],
+        projectId: "proj-fixg",
+        stateDir,
+        mcpUrl: fake.mcpUrl,
+        mode: "full",
+      });
+
+      const done = await runPipeline(init.runId, {
+        stateDir,
+        mcpUrl: fake.mcpUrl,
+        token: fake.token,
+        issueFiler: new InMemoryIssueFiler(),
+        prClient,
+        mergeRunner,
+        pushBranch: () => undefined,
+        proofRunner: () => ({ passed: true, commands: ["true"], summary: "ok" }),
+        sweepRunner: () => ({ status: "skipped" as const, reason: "no contract" }),
+        integrityScanner: ({ headSha }) => ({
+          flags: headSha === sha1 ? [{ id: "T-0001", summary: "retry test check" }] : [],
+        }),
+        requestBuilderReply: (ctx) => {
+          replyGeneralRuleInstructions.push(ctx.generalRuleInstruction);
+          return {
+            responses: ctx.reviewOutput.findings.map((f) => ({
+              finding_id: f.id,
+              action: "fix" as const,
+              reason: "Fixing finding.",
+            })),
+          };
+        },
+        fixRunner: (fixCtx) => {
+          fixCalls += 1;
+          fixFeedbacks.push(fixCtx.feedback);
+          const nextSha = fixCalls === 1 ? sha2 : fixCalls === 2 ? sha3 : sha4;
+          return { headSha: nextSha, claims: [`Fix ${fixCalls}`] };
+        },
+        ciPollIntervalMs: 0,
+      });
+
+      const expectedInstruction = buildGeneralRuleBuilderInstruction(["github-rate-limit"]);
+      expect(done.status).toBe("completed");
+      expect(done.merge?.mergeCommitSha).toBe(mergeSha);
+      expect(mergeCalls).toBe(1);
+      expect(reviewCalls).toBe(3);
+      // Round 1 (count=2): no trigger yet. Round 2 (count=3): exact fixed general-rule instruction sent!
+      expect(replyGeneralRuleInstructions).toEqual([undefined, expectedInstruction]);
+      expect(fixFeedbacks[2]).toContain(expectedInstruction);
+      // Round 3 brief MUST instruct reviewer to verify one general rule exists for github-rate-limit!
+      expect(reviewerBriefs[0]).not.toContain(GENERAL_RULE_VERIFICATION_HEADING);
+      expect(reviewerBriefs[1]).not.toContain(GENERAL_RULE_VERIFICATION_HEADING);
+      expect(reviewerBriefs[2]).toContain(`### ${GENERAL_RULE_VERIFICATION_HEADING}`);
+      expect(reviewerBriefs[2]).toContain("`github-rate-limit`");
+      expect(reviewerBriefs[2]).toContain("missing-general-rule");
+      // Journal records category counts, trigger, and the exact downgrade of RL-4 to nit!
+      expect(done.categoryFindingCounts["github-rate-limit"]).toBe(4);
+      expect(done.generalRuleCategories).toEqual(["github-rate-limit"]);
+      expect(done.downgradedFindings).toHaveLength(1);
+      expect(done.downgradedFindings[0]).toMatchObject({
+        category: "github-rate-limit",
+        count: 4,
+        stage: "review",
+        round: 3,
+        findingId: "RL-4",
+        originalSeverity: "blocker",
+        downgradedSeverity: "nit",
+      });
+      expect(done.reviewLoop?.approved?.clearedByCategoryDowngrade).toBe(true);
+      expect(done.reviewLoop?.approved?.downgradedFindingIds).toEqual(["RL-4"]);
+
+      // 3. Builder can't skip it: if the next review after trigger emits BOTH a downgraded finding in the
+      //    triggered category AND a 'missing-general-rule' blocker, the run MUST still block/stop (zero merges)!
+      const skipStateDir = join(caseDir, "state-skip-blocked");
+      let skipReviewCalls = 0;
+      let skipFixCalls = 0;
+      let skipMergeCalls = 0;
+      const skipFake = startFakeT3Server({
+        requireRegisteredProject: true,
+        outputHandler: (args) => {
+          const title = String(args.title ?? "");
+          if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+            return { status: "no_contract", oracle_command: null, rules: [], reason: "Docs-only edit." };
+          }
+          if (title.startsWith("fullsend-build-")) {
+            return { head_sha: sha1, branch: "feat/fixg-category-rule", claims: ["Initial"], grade_runner: null };
+          }
+          if (title.includes("reviewer")) {
+            skipReviewCalls += 1;
+            if (skipReviewCalls === 1) {
+              return {
+                verdict: "CHANGES",
+                reviewed_base: baseSha,
+                reviewed_head: sha1,
+                findings: [
+                  { id: "S1", severity: "blocker", category: "retry-edge", file: "README.md", line: 1, summary: "case 1", claim_challenged: null },
+                  { id: "S2", severity: "blocker", category: "retry-edge", file: "README.md", line: 1, summary: "case 2", claim_challenged: null },
+                  { id: "S3", severity: "blocker", category: "retry-edge", file: "README.md", line: 1, summary: "case 3", claim_challenged: null },
+                ],
+              };
+            }
+            return {
+              verdict: "CHANGES",
+              reviewed_base: baseSha,
+              reviewed_head: skipReviewCalls === 2 ? sha2 : sha3,
+              findings: [
+                { id: `S-DG-${skipReviewCalls}`, severity: "blocker", category: "retry-edge", file: "README.md", line: 1, summary: "extra edge", claim_challenged: null },
+                { id: `S-SKIP-${skipReviewCalls}`, severity: "blocker", category: "missing-general-rule", file: "README.md", line: 1, summary: "Builder skipped general rule for retry-edge.", claim_challenged: null },
+              ],
+            };
+          }
+          return {};
+        },
+      });
+      try {
+        skipFake.registerProject({ id: "proj-fixg-skip", title: "fixg-skip", workspaceRoot: repoDir });
+        const skipInit = initializeRun({
+          requestBytes: Buffer.from("Handle retry errors with one general rule.\n", "utf8"),
+          repoRoot: repoDir,
+          repoSlug: "BrettHamlin/tstack",
+          baseSha,
+          baseBranch: "main",
+          proofCommands: ["true"],
+          projectId: "proj-fixg-skip",
+          stateDir: skipStateDir,
+          mcpUrl: skipFake.mcpUrl,
+          mode: "full",
+        });
+        const skipStopped = await runPipeline(skipInit.runId, {
+          stateDir: skipStateDir,
+          mcpUrl: skipFake.mcpUrl,
+          token: skipFake.token,
+          issueFiler: new InMemoryIssueFiler(),
+          prClient: new FakePrClient(),
+          mergeRunner: {
+            async mergePr() {
+              skipMergeCalls += 1;
+              return { merged: true, mergeCommitSha: mergeSha, method: "merge", alreadyMerged: false };
+            },
+          },
+          pushBranch: () => undefined,
+          proofRunner: () => ({ passed: true, commands: ["true"], summary: "ok" }),
+          sweepRunner: () => ({ status: "skipped" as const, reason: "no contract" }),
+          integrityScanner: () => ({ flags: [] }),
+          requestBuilderReply: (ctx) => ({
+            responses: ctx.reviewOutput.findings.map((f) => ({
+              finding_id: f.id,
+              action: f.severity === "nit" ? ("decline" as const) : ("fix" as const),
+              reason: f.severity === "nit" ? "Auto-downgraded nit." : "Fixing.",
+            })),
+          }),
+          fixRunner: () => {
+            skipFixCalls += 1;
+            return { headSha: skipFixCalls === 1 ? sha2 : sha3, claims: [`SkipFix ${skipFixCalls}`] };
+          },
+          ciPollIntervalMs: 0,
+        });
+        expect(skipStopped.status).toBe("stopped");
+        expect(skipStopped.runStopped?.stopReason).toBe("review_round_limit_reached");
+        expect(skipMergeCalls).toBe(0);
+        // retry-edge findings were downgraded to nit, while missing-general-rule stayed blocking!
+        expect(skipStopped.downgradedFindings.map((d) => d.findingId)).toEqual(["S-DG-2", "S-DG-3"]);
+      } finally {
+        skipFake.stop();
       }
     } finally {
       fake.stop();

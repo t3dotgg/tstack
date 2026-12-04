@@ -21,8 +21,10 @@ import {
   type ArbiterAgreesWith,
   type ArbiterPrecedentCitation,
   type BuilderFindingResponse,
+  CATEGORY_GENERAL_RULE_THRESHOLD,
   type EntryPointSpec,
   type KeyGradeMode,
+  normalizeCategorySlug,
   parseArbiterPrecedentCitation,
   type PublicFixtureCase,
   type ReviewerFinding,
@@ -104,6 +106,8 @@ export type JournalEventType =
   | "builder_reply_rejected"
   | "builder_reply_recorded"
   | "arbiter_ruling_recorded"
+  | "category_general_rule_triggered"
+  | "finding_category_downgraded"
   | "decision_recorded"
   | "fix_completed"
   | "gate_receipts_recorded"
@@ -338,6 +342,7 @@ export interface ArbiterRulingRecord {
   readonly clientRequestId: string;
   readonly ruling: "uphold" | "dismiss" | "ambiguous";
   readonly agreesWith: ArbiterAgreesWith;
+  readonly category?: string;
   readonly precedentEstablishesReading: boolean;
   readonly precedentCited: ArbiterPrecedentCitation | null;
   readonly reversible: boolean;
@@ -374,6 +379,8 @@ export interface ReviewLoopRecord {
     readonly headSha: string;
     readonly briefSha256: string;
     readonly clearedBySettledDismissals?: boolean;
+    readonly clearedByCategoryDowngrade?: boolean;
+    readonly downgradedFindingIds?: ReadonlyArray<string>;
   };
   readonly stopped?: StageStopRecord;
 }
@@ -449,9 +456,25 @@ export interface IntegrityRunRecord {
   readonly rulings: ReadonlyArray<{
     readonly flagId: string;
     readonly ruling: "KEEP" | "REPLACE" | "REVERT";
+    readonly category?: string;
+    readonly originalRuling?: "REPLACE" | "REVERT";
+    readonly downgradedToNit?: boolean;
     readonly reason: string;
   }>;
   readonly judgeModel?: string;
+  readonly recordedSeq: number;
+  readonly recordedAt: string;
+}
+
+export interface DowngradedFindingRecord {
+  readonly category: string;
+  readonly count: number;
+  readonly stage: JournalStage;
+  readonly round?: number;
+  readonly attempt?: number;
+  readonly findingId: string;
+  readonly originalSeverity: string;
+  readonly downgradedSeverity: "nit";
   readonly recordedSeq: number;
   readonly recordedAt: string;
 }
@@ -645,6 +668,9 @@ export interface ReplayedRunState {
   readonly arbiterRulings: ReadonlyArray<ArbiterRulingRecord>;
   readonly settledDismissals: ReadonlyArray<ArbiterRulingRecord>;
   readonly decisionsMade: ReadonlyArray<RecordedDecisionRecord>;
+  readonly categoryFindingCounts: Readonly<Record<string, number>>;
+  readonly generalRuleCategories: ReadonlyArray<string>;
+  readonly downgradedFindings: ReadonlyArray<DowngradedFindingRecord>;
   readonly gateReceipts?: GateReceiptsRecord;
   readonly pr?: PullRequestRecord;
   readonly prProgress?: PullRequestProgressRecord;
@@ -725,6 +751,8 @@ const VALID_EVENT_TYPES = new Set<string>([
   "builder_reply_rejected",
   "builder_reply_recorded",
   "arbiter_ruling_recorded",
+  "category_general_rule_triggered",
+  "finding_category_downgraded",
   "decision_recorded",
   "fix_completed",
   "gate_receipts_recorded",
@@ -1398,9 +1426,12 @@ function parseReviewerFinding(raw: unknown): ReviewerFinding | undefined {
   ) {
     return undefined;
   }
+  const normalizedCategory =
+    typeof o.category === "string" ? normalizeCategorySlug(o.category) : "";
   return {
     id: o.id,
     severity: o.severity,
+    category: normalizedCategory || "uncategorized",
     file: o.file,
     line: o.line,
     summary: o.summary,
@@ -1479,6 +1510,10 @@ function parseArbiterRulingRecord(entry: JournalEntry): ArbiterRulingRecord | un
   if (expectedOutcome === null || p.outcome !== expectedOutcome) {
     return undefined;
   }
+  const category =
+    typeof p.category === "string" && normalizeCategorySlug(p.category)
+      ? normalizeCategorySlug(p.category)
+      : undefined;
   return {
     round,
     headSha: p.headSha,
@@ -1496,6 +1531,7 @@ function parseArbiterRulingRecord(entry: JournalEntry): ArbiterRulingRecord | un
     clientRequestId: p.clientRequestId,
     ruling,
     agreesWith,
+    ...(category ? { category } : {}),
     precedentEstablishesReading,
     precedentCited,
     reversible: p.reversible,
@@ -1637,6 +1673,19 @@ export function replayJournal(journalPath: string): ReplayResult {
   const reviewRounds = new Map<number, ReviewRoundRecord>();
   const arbiterRulings: ArbiterRulingRecord[] = [];
   const decisionsMade: RecordedDecisionRecord[] = [];
+  const categoryFindingCounts: Record<string, number> = {};
+  const generalRuleCategories = new Set<string>();
+  const downgradedFindings: DowngradedFindingRecord[] = [];
+  const bumpCategoryCount = (rawCategory: unknown): void => {
+    if (typeof rawCategory !== "string") return;
+    const slug = normalizeCategorySlug(rawCategory);
+    if (!slug) return;
+    const next = (categoryFindingCounts[slug] ?? 0) + 1;
+    categoryFindingCounts[slug] = next;
+    if (next >= CATEGORY_GENERAL_RULE_THRESHOLD) {
+      generalRuleCategories.add(slug);
+    }
+  };
 
   for (const entry of parsed.entries) {
     const p = entry.payload;
@@ -2118,7 +2167,14 @@ export function replayJournal(journalPath: string): ReplayResult {
           (p.status === "clean" || p.status === "passed" || p.status === "changes_required")
         ) {
           headSha = p.headSha;
-          const rulings: Array<{ readonly flagId: string; readonly ruling: "KEEP" | "REPLACE" | "REVERT"; readonly reason: string }> = [];
+          const rulings: Array<{
+            readonly flagId: string;
+            readonly ruling: "KEEP" | "REPLACE" | "REVERT";
+            readonly category?: string;
+            readonly originalRuling?: "REPLACE" | "REVERT";
+            readonly downgradedToNit?: boolean;
+            readonly reason: string;
+          }> = [];
           if (Array.isArray(p.rulings)) {
             for (const item of p.rulings) {
               if (typeof item !== "object" || item === null) continue;
@@ -2128,7 +2184,24 @@ export function replayJournal(journalPath: string): ReplayResult {
                 (o.ruling === "KEEP" || o.ruling === "REPLACE" || o.ruling === "REVERT") &&
                 typeof o.reason === "string"
               ) {
-                rulings.push({ flagId: o.flagId, ruling: o.ruling, reason: o.reason });
+                const cat =
+                  typeof o.category === "string" && normalizeCategorySlug(o.category)
+                    ? normalizeCategorySlug(o.category)
+                    : undefined;
+                const origRuling =
+                  o.originalRuling === "REPLACE" || o.originalRuling === "REVERT" ? o.originalRuling : undefined;
+                const downgraded = o.downgradedToNit === true;
+                rulings.push({
+                  flagId: o.flagId,
+                  ruling: o.ruling,
+                  ...(cat ? { category: cat } : {}),
+                  ...(origRuling ? { originalRuling: origRuling } : {}),
+                  ...(downgraded ? { downgradedToNit: true } : {}),
+                  reason: o.reason,
+                });
+                if (cat && (o.ruling === "REPLACE" || o.ruling === "REVERT" || origRuling !== undefined)) {
+                  bumpCategoryCount(cat);
+                }
               }
             }
           }
@@ -2328,7 +2401,18 @@ export function replayJournal(journalPath: string): ReplayResult {
           const verdict = p.verdict === "APPROVE" || p.verdict === "CHANGES" ? p.verdict : undefined;
           const briefId = typeof p.briefId === "string" ? p.briefId : prev?.briefId;
           const briefSha256 = typeof p.briefSha256 === "string" ? p.briefSha256 : prev?.briefSha256;
-          const findings = Array.isArray(p.findings) ? (p.findings as ReadonlyArray<ReviewerFinding>) : prev?.findings;
+          const findings = Array.isArray(p.findings)
+            ? (p.findings as ReadonlyArray<unknown>)
+                .map((item) => parseReviewerFinding(item))
+                .filter((item): item is ReviewerFinding => item !== undefined)
+            : prev?.findings;
+          if (Array.isArray(p.findings)) {
+            for (const item of p.findings) {
+              if (typeof item === "object" && item !== null && !Array.isArray(item)) {
+                bumpCategoryCount((item as Record<string, unknown>).category);
+              }
+            }
+          }
           if (rBase) reviewBaseSha = rBase;
           if (rHead) reviewCurrentHeadSha = rHead;
           reviewRounds.set(round, {
@@ -2372,6 +2456,10 @@ export function replayJournal(journalPath: string): ReplayResult {
             headSha: p.headSha,
             briefSha256: p.briefSha256,
             ...(p.clearedBySettledDismissals === true ? { clearedBySettledDismissals: true } : {}),
+            ...(p.clearedByCategoryDowngrade === true ? { clearedByCategoryDowngrade: true } : {}),
+            ...(Array.isArray(p.downgradedFindingIds) && p.downgradedFindingIds.every((id) => typeof id === "string")
+              ? { downgradedFindingIds: [...(p.downgradedFindingIds as string[])] }
+              : {}),
           };
         }
         break;
@@ -2380,6 +2468,42 @@ export function replayJournal(journalPath: string): ReplayResult {
         const rec = parseArbiterRulingRecord(entry);
         if (rec) {
           arbiterRulings.push(rec);
+          if (rec.category && rec.category !== normalizeCategorySlug(rec.finding.category)) {
+            bumpCategoryCount(rec.category);
+          }
+        }
+        break;
+      }
+      case "category_general_rule_triggered": {
+        if (typeof p.category === "string") {
+          const slug = normalizeCategorySlug(p.category);
+          if (slug) generalRuleCategories.add(slug);
+        }
+        break;
+      }
+      case "finding_category_downgraded": {
+        const slug = typeof p.category === "string" ? normalizeCategorySlug(p.category) : "";
+        if (
+          slug &&
+          typeof p.count === "number" &&
+          typeof p.findingId === "string" &&
+          p.findingId.length > 0 &&
+          typeof p.originalSeverity === "string" &&
+          p.downgradedSeverity === "nit"
+        ) {
+          generalRuleCategories.add(slug);
+          downgradedFindings.push({
+            category: slug,
+            count: p.count,
+            stage: entry.stage,
+            ...(typeof p.round === "number" ? { round: p.round } : {}),
+            ...(typeof p.attempt === "number" ? { attempt: p.attempt } : {}),
+            findingId: p.findingId,
+            originalSeverity: p.originalSeverity,
+            downgradedSeverity: "nit",
+            recordedSeq: entry.seq,
+            recordedAt: entry.ts,
+          });
         }
         break;
       }
@@ -2779,6 +2903,9 @@ export function replayJournal(journalPath: string): ReplayResult {
       arbiterRulings,
       settledDismissals,
       decisionsMade,
+      categoryFindingCounts,
+      generalRuleCategories: [...generalRuleCategories].sort(),
+      downgradedFindings,
       ...(gateReceipts ? { gateReceipts } : {}),
       ...(pr ? { pr } : {}),
       ...(prProgress ? { prProgress } : {}),
@@ -2872,4 +2999,121 @@ export function isRunLockHeld(lockPath: string): boolean {
   } finally {
     closeSync(fd);
   }
+}
+
+export interface CategoryFindingPolicyItem {
+  readonly id: string;
+  readonly category: string;
+  readonly blocking: boolean;
+  readonly originalSeverity: string;
+}
+
+export interface CategoryFindingPolicyResult {
+  readonly counts: Readonly<Record<string, number>>;
+  readonly newlyTriggered: ReadonlyArray<{ readonly category: string; readonly count: number }>;
+  readonly downgraded: ReadonlyArray<{
+    readonly findingId: string;
+    readonly category: string;
+    readonly count: number;
+    readonly originalSeverity: string;
+  }>;
+  readonly triggeredCategories: ReadonlyArray<string>;
+}
+
+export function applyCategoryGeneralRulePolicy(params: {
+  readonly priorCounts: Readonly<Record<string, number>>;
+  readonly alreadyTriggered: ReadonlyArray<string>;
+  readonly items: ReadonlyArray<CategoryFindingPolicyItem>;
+}): CategoryFindingPolicyResult {
+  const counts: Record<string, number> = { ...params.priorCounts };
+  const triggered = new Set(params.alreadyTriggered.map(normalizeCategorySlug).filter(Boolean));
+  const newlyTriggered: Array<{ readonly category: string; readonly count: number }> = [];
+  const downgraded: Array<{
+    readonly findingId: string;
+    readonly category: string;
+    readonly count: number;
+    readonly originalSeverity: string;
+  }> = [];
+
+  for (const item of params.items) {
+    const slug = normalizeCategorySlug(item.category);
+    if (!slug) continue;
+    const nextCount = (counts[slug] ?? 0) + 1;
+    counts[slug] = nextCount;
+    if (nextCount === CATEGORY_GENERAL_RULE_THRESHOLD && !triggered.has(slug)) {
+      triggered.add(slug);
+      newlyTriggered.push({ category: slug, count: nextCount });
+    } else if (nextCount > CATEGORY_GENERAL_RULE_THRESHOLD && item.blocking) {
+      triggered.add(slug);
+      downgraded.push({
+        findingId: item.id,
+        category: slug,
+        count: nextCount,
+        originalSeverity: item.originalSeverity,
+      });
+    }
+  }
+
+  return {
+    counts,
+    newlyTriggered,
+    downgraded,
+    triggeredCategories: [...triggered].sort(),
+  };
+}
+
+export function computeCategoryStateBeforeSeq(
+  journalPath: string,
+  beforeSeq?: number,
+): { readonly counts: Readonly<Record<string, number>>; readonly triggeredCategories: ReadonlyArray<string> } {
+  if (!existsSync(journalPath)) {
+    return { counts: {}, triggeredCategories: [] };
+  }
+  const { entries } = replayJournal(journalPath);
+  const counts: Record<string, number> = {};
+  const triggered = new Set<string>();
+  const bump = (rawCategory: unknown): void => {
+    if (typeof rawCategory !== "string") return;
+    const slug = normalizeCategorySlug(rawCategory);
+    if (!slug) return;
+    const next = (counts[slug] ?? 0) + 1;
+    counts[slug] = next;
+    if (next >= CATEGORY_GENERAL_RULE_THRESHOLD) {
+      triggered.add(slug);
+    }
+  };
+  for (const entry of entries) {
+    if (beforeSeq !== undefined && entry.seq >= beforeSeq) break;
+    const p = entry.payload;
+    if (entry.type === "review_round_completed" && Array.isArray(p.findings)) {
+      for (const item of p.findings) {
+        if (typeof item === "object" && item !== null && !Array.isArray(item)) {
+          bump((item as Record<string, unknown>).category);
+        }
+      }
+    } else if (entry.type === "integrity_recorded" && Array.isArray(p.rulings)) {
+      for (const item of p.rulings) {
+        if (typeof item !== "object" || item === null || Array.isArray(item)) continue;
+        const o = item as Record<string, unknown>;
+        if (o.ruling === "REPLACE" || o.ruling === "REVERT" || o.originalRuling === "REPLACE" || o.originalRuling === "REVERT") {
+          bump(o.category);
+        }
+      }
+    } else if (entry.type === "arbiter_ruling_recorded") {
+      const cat = typeof p.category === "string" ? normalizeCategorySlug(p.category) : "";
+      const findingCat =
+        typeof p.finding === "object" && p.finding !== null && typeof (p.finding as Record<string, unknown>).category === "string"
+          ? normalizeCategorySlug((p.finding as Record<string, unknown>).category as string)
+          : "";
+      if (cat && cat !== findingCat) {
+        bump(cat);
+      }
+    } else if (entry.type === "category_general_rule_triggered" || entry.type === "finding_category_downgraded") {
+      if (typeof p.category === "string") {
+        const slug = normalizeCategorySlug(p.category);
+        if (slug) triggered.add(slug);
+      }
+    }
+  }
+  return { counts, triggeredCategories: [...triggered].sort() };
 }

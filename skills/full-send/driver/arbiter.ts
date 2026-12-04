@@ -465,6 +465,7 @@ function formatDisputedFindingContext(finding: ReviewerFinding, findingKey: stri
     `- Finding ID: \`${finding.id}\``,
     `- Canonical finding key: \`${findingKey}\``,
     `- Severity: \`${finding.severity}\``,
+    `- Category: \`${finding.category}\``,
     `- Location: \`${loc}\``,
     `- Reviewer summary: ${finding.summary}`,
   ];
@@ -627,6 +628,7 @@ export async function runArbiter(params: RunArbiterParams): Promise<RunArbiterRe
       clientRequestId: checked.clientRequestId,
       ruling: checked.output.ruling,
       agreesWith: checked.output.agrees_with,
+      category: checked.output.category,
       precedentEstablishesReading: checked.output.precedent_establishes_reading,
       precedentCited: checked.output.precedent_cited,
       reversible: checked.output.reversible,
@@ -653,6 +655,7 @@ export async function runArbiter(params: RunArbiterParams): Promise<RunArbiterRe
     clientRequestId: checked.clientRequestId,
     ruling: checked.output.ruling,
     agreesWith: checked.output.agrees_with,
+    category: checked.output.category,
     precedentEstablishesReading: checked.output.precedent_establishes_reading,
     precedentCited: checked.output.precedent_cited,
     reversible: checked.output.reversible,
