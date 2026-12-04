@@ -524,6 +524,8 @@ export interface RunStoppedRecord {
   readonly prNumber?: number;
   readonly prUrl?: string;
   readonly headSha?: string;
+  readonly checkerClientRequestId?: string;
+  readonly exhaustedCycle?: number;
   readonly details?: Readonly<Record<string, unknown>>;
   readonly stoppedSeq: number;
   readonly stoppedAt: string;
@@ -553,6 +555,8 @@ export interface StopResumedRecord {
   readonly stopSeq: number;
   readonly stopReason: string;
   readonly stage: JournalStage;
+  readonly checkerClientRequestId?: string;
+  readonly exhaustedCycle?: number;
   readonly answer?: string;
   readonly answerSha256?: string;
   readonly extraRounds?: number;
@@ -2477,6 +2481,12 @@ export function replayJournal(journalPath: string): ReplayResult {
           ...(typeof p.prNumber === "number" ? { prNumber: p.prNumber } : {}),
           ...(typeof p.prUrl === "string" && p.prUrl ? { prUrl: p.prUrl } : {}),
           ...(typeof p.headSha === "string" && p.headSha ? { headSha: p.headSha } : {}),
+          ...(typeof p.checkerClientRequestId === "string" && p.checkerClientRequestId
+            ? { checkerClientRequestId: p.checkerClientRequestId }
+            : {}),
+          ...(typeof p.exhaustedCycle === "number" && Number.isInteger(p.exhaustedCycle) && p.exhaustedCycle >= 0
+            ? { exhaustedCycle: p.exhaustedCycle }
+            : {}),
           ...(typeof p.details === "object" && p.details !== null && !Array.isArray(p.details)
             ? { details: p.details as Readonly<Record<string, unknown>> }
             : {}),
@@ -2490,6 +2500,18 @@ export function replayJournal(journalPath: string): ReplayResult {
           typeof p.stopSeq === "number" && Number.isInteger(p.stopSeq) && p.stopSeq >= 1 ? p.stopSeq : undefined;
         const stopReason = typeof p.stopReason === "string" && p.stopReason.trim() ? p.stopReason.trim() : undefined;
         if (stopSeq !== undefined && stopReason && !stopResumptions.some((r) => r.stopSeq === stopSeq)) {
+          const checkerClientRequestId =
+            typeof p.checkerClientRequestId === "string" && p.checkerClientRequestId.trim()
+              ? p.checkerClientRequestId.trim()
+              : runStopped?.stoppedSeq === stopSeq
+                ? runStopped.checkerClientRequestId
+                : undefined;
+          const exhaustedCycle =
+            typeof p.exhaustedCycle === "number" && Number.isInteger(p.exhaustedCycle) && p.exhaustedCycle >= 0
+              ? p.exhaustedCycle
+              : runStopped?.stoppedSeq === stopSeq
+                ? runStopped.exhaustedCycle
+                : undefined;
           const answer = typeof p.answer === "string" && p.answer.trim() ? p.answer.trim() : undefined;
           const answerSha256 =
             typeof p.answerSha256 === "string" && p.answerSha256.trim() ? p.answerSha256.trim() : undefined;
@@ -2532,6 +2554,8 @@ export function replayJournal(journalPath: string): ReplayResult {
             stopSeq,
             stopReason,
             stage: entry.stage,
+            ...(checkerClientRequestId ? { checkerClientRequestId } : {}),
+            ...(exhaustedCycle !== undefined ? { exhaustedCycle } : {}),
             ...(answer ? { answer } : {}),
             ...(answerSha256 ? { answerSha256 } : {}),
             ...(extraRounds ? { extraRounds } : {}),

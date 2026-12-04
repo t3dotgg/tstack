@@ -3602,6 +3602,101 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
       expect(finalState.checkers[cidA1]?.capElapsedMs).toBe(120);
       expect(finalState.checkers[`${cidA1}:cap-retry-2`]?.status).toBe("completed");
       expect(fake.projects.size).toBe(0);
+
+      // R2 #3 (S4 missing baseline): Early sibling abort BEFORE writer A ever polled leaves lastItemCount undefined.
+      // On overdue reattach (now - lastProgressAt >= noProgressTimeoutMs, still < wallTimeoutMs), writer A
+      // establishes its itemCount baseline instead of falsely declaring no_progress, while preserving wallDeadline!
+      const env2 = makeTempEnv("fix-d-s4-missing-baseline");
+      try {
+        let now2 = 2_000;
+        let resolveAStarted!: () => void;
+        const aStarted = new Promise<void>((resolve) => {
+          resolveAStarted = resolve;
+        });
+        fake.clearFaults();
+        fake.injectFault("t3_thread_wait", {
+          kind: "stalled_on_approval",
+          pendingRequestCount: 1,
+          threadStatus: "running",
+          match: (_args, thread) => Boolean(thread?.title.includes("key_writer_b") && !thread.title.includes(env.runPaths.runId)),
+        });
+        const earlyAbortClient: McpToolCaller = {
+          async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
+            const tid = String(args.threadId ?? "");
+            const thread = fake.launchedThreads.find((t) => t.threadId === tid);
+            if (name === "t3_thread_wait" && thread?.title.includes("key_writer_a")) {
+              resolveAStarted();
+              // Hold A's VERY FIRST wait in flight until B's stall aborts it (zero t3_thread_read polls -> no baseline!).
+              return new Promise<T>(() => {});
+            }
+            if (name === "t3_thread_wait" && thread?.title.includes("key_writer_b")) {
+              await aStarted;
+            }
+            return rawClient.callTool<T>(name, args);
+          },
+        };
+        let earlyStall: unknown;
+        try {
+          await runKeyStage({
+            runId: env2.runPaths.runId,
+            runDir: env2.runPaths.runDir,
+            repoRoot: env2.repoDir,
+            baseSha: env2.repo.baseSha,
+            expectedRequestSha256: env2.requestSha256,
+            lock,
+            capabilities: DEFAULT_FAKE_CAPABILITIES,
+            client: earlyAbortClient,
+            waitPollTimeoutMs: 20,
+            noProgressTimeoutMs: 60,
+            wallTimeoutMs: 200,
+            now: () => now2,
+          });
+        } catch (err) {
+          earlyStall = err;
+        }
+        expect(earlyStall).toBeInstanceOf(ThreadStalledError);
+        const cidAEarly = `fullsend:${env2.runPaths.runId}:key:key_writer_a:${env2.repo.baseSha}`;
+        const midEarly = replayJournal(env2.runPaths.journalPath).state.checkers[cidAEarly]!;
+        expect(midEarly.status).toBe("started");
+        expect(midEarly.lastItemCount).toBeUndefined();
+        // Advance past noProgressTimeoutMs (2_080 >= 2_000 + 60) while still inside wallTimeoutMs (2_200),
+        // simulate A still running with items produced while paused, and approve B -> A establishes baseline,
+        // does NOT declare false no_progress, and completes cleanly!
+        now2 = 2_080;
+        fake.setThreadState(midEarly.threadId!, { status: "running", itemCount: 4 });
+        fake.setThreadState((earlyStall as ThreadStalledError).threadId, { status: "completed", pendingRequestCount: 0 });
+        fake.clearFaults();
+        fake.injectFault("t3_thread_wait", {
+          kind: "wait_timeout",
+          remaining: 1,
+          match: (_args, thread) => {
+            if (thread?.threadId === midEarly.threadId) {
+              // On next poll after this slice, A completes!
+              fake.setThreadState(midEarly.threadId!, { status: "completed", itemCount: 5 });
+              return true;
+            }
+            return false;
+          },
+        });
+        const done2 = await runKeyStage({
+          runId: env2.runPaths.runId,
+          runDir: env2.runPaths.runDir,
+          repoRoot: env2.repoDir,
+          baseSha: env2.repo.baseSha,
+          expectedRequestSha256: env2.requestSha256,
+          lock,
+          capabilities: DEFAULT_FAKE_CAPABILITIES,
+          client: rawClient,
+          waitPollTimeoutMs: 20,
+          noProgressTimeoutMs: 60,
+          wallTimeoutMs: 200,
+          now: () => now2,
+        });
+        expect(done2.status).toBe("skipped_no_contract");
+        expect(replayJournal(env2.runPaths.journalPath).state.checkers[cidAEarly]?.status).toBe("completed");
+      } finally {
+        env2.cleanup();
+      }
     } finally {
       await rawClient.close();
       fake.stop();

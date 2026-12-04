@@ -147,11 +147,21 @@ function validateRoleConfig(
 function validateCheckerCaps(
   raw: unknown,
 ): { readonly ok: true; readonly checkerCaps: CheckerCapsConfig } | { readonly ok: false; readonly errors: ReadonlyArray<string> } {
+  // Backward compatibility: legacy version-1 lockfiles without checkerCaps use the Fix D defaults.
+  if (raw === undefined) {
+    return {
+      ok: true,
+      checkerCaps: {
+        noProgressTimeoutMs: DEFAULT_CHECKER_NO_PROGRESS_TIMEOUT_MS,
+        wallTimeoutMs: DEFAULT_CHECKER_WALL_TIMEOUT_MS,
+      },
+    };
+  }
   const errors: string[] = [];
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
     return {
       ok: false,
-      errors: ["Lock file missing required 'checkerCaps' object (noProgressTimeoutMs, wallTimeoutMs)."],
+      errors: ["Lock file 'checkerCaps' must be an object (noProgressTimeoutMs, wallTimeoutMs)."],
     };
   }
   const obj = raw as Record<string, unknown>;
@@ -274,4 +284,43 @@ export function loadLockFile(lockPath = defaultLockPath()): {
     throw new Error(`Invalid lock file (${lockPath}): ${verdict.errors.join("; ")}`);
   }
   return { lock: verdict.lock, lockPath: raw.lockPath, lockSha256: raw.lockSha256 };
+}
+
+/**
+ * Upgrade-path digest check for saved runs started before Fix D added `checkerCaps`
+ * to version-1 `lock.json`: returns true ONLY when removing the top-level `checkerCaps`
+ * field from the current lockfile reproduces the exact recorded SHA-256 digest,
+ * preserving full cryptographic pinning of `version` and every role's model/options/timeouts.
+ */
+export function matchesPreFixDLockDigest(lockPath: string, expectedLockSha256: string): boolean {
+  try {
+    const rawText = readFileSync(lockPath, "utf8");
+    const parsed = JSON.parse(rawText) as unknown;
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return false;
+    const obj = parsed as Record<string, unknown>;
+    if (!("checkerCaps" in obj)) return false;
+    const candidates = new Set<string>();
+    // 1) Raw-text removal preserving original indentation/line endings/key order.
+    const strippedTrailingComma = rawText.replace(/^[ \t]*"checkerCaps"\s*:\s*\{[^{}]*\}\s*,\r?\n/mu, "");
+    if (strippedTrailingComma !== rawText) candidates.add(strippedTrailingComma);
+    const strippedLeadingComma = rawText.replace(/,\r?\n[ \t]*"checkerCaps"\s*:\s*\{[^{}]*\}(?=\r?\n)/mu, "");
+    if (strippedLeadingComma !== rawText) candidates.add(strippedLeadingComma);
+    // 2) Standard 2-space JSON serialization (with and without trailing newline) and compact JSON.
+    const withoutCaps: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(obj)) {
+      if (k !== "checkerCaps") withoutCaps[k] = v;
+    }
+    const pretty = JSON.stringify(withoutCaps, null, 2);
+    candidates.add(`${pretty}\n`);
+    candidates.add(pretty);
+    candidates.add(JSON.stringify(withoutCaps));
+    for (const candidate of candidates) {
+      if (createHash("sha256").update(Buffer.from(candidate, "utf8")).digest("hex") === expectedLockSha256) {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
 }

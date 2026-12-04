@@ -24,6 +24,7 @@ import {
   CheckerCapExceededError,
   type CheckerCapKind,
   createProject,
+  createWallBudgetGuard,
   deleteProject,
   interruptThread,
   launchGuardedThread,
@@ -35,6 +36,7 @@ import {
   TokenExpiredError,
   validateModelSelection,
   WaitAbortedError,
+  type WallBudgetGuard,
   waitWithStallDetection,
 } from "./t3.ts";
 
@@ -46,6 +48,8 @@ export interface CheckerRunawayErrorInit {
   readonly firstCapKind: CheckerCapKind;
   readonly capMs: number;
   readonly elapsedMs: number;
+  readonly baseClientRequestId?: string;
+  readonly exhaustedCycle?: number;
   readonly question?: string;
 }
 
@@ -57,6 +61,8 @@ export class CheckerRunawayError extends Error {
   readonly firstCapKind: CheckerCapKind;
   readonly capMs: number;
   readonly elapsedMs: number;
+  readonly baseClientRequestId?: string;
+  readonly exhaustedCycle?: number;
   readonly question: string;
 
   constructor(init: CheckerRunawayErrorInit) {
@@ -66,7 +72,7 @@ export class CheckerRunawayError extends Error {
       init.question ??
       `Checker '${init.role}' hit runaway cap twice (attempt 1: ${firstLabel} on thread '${init.firstThreadId}'; ` +
         `attempt 2: ${label} on thread '${init.threadId}', ${init.elapsedMs}ms >= ${init.capMs}ms). ` +
-        `Both threads were interrupted by thread ID and cleaned up. Inspect T3 Code or adjust lock.json checkerCaps, then run \`fullsend resume <run-id>\`.`;
+        `Both threads were interrupted by thread ID and cleaned up. Inspect the threads in T3 Code, then run \`fullsend resume <run-id>\` to retry with a fresh pair of attempts (lock.json is digest-pinned for this run; start a new run to use different caps).`;
     super(question);
     this.name = "CheckerRunawayError";
     this.role = init.role;
@@ -76,6 +82,8 @@ export class CheckerRunawayError extends Error {
     this.firstCapKind = init.firstCapKind;
     this.capMs = init.capMs;
     this.elapsedMs = init.elapsedMs;
+    this.baseClientRequestId = init.baseClientRequestId;
+    this.exhaustedCycle = init.exhaustedCycle;
     this.question = question;
   }
 }
@@ -113,6 +121,7 @@ export interface RunCheckerParams<R extends CheckerRole = CheckerRole, Out = Che
   readonly wallTimeoutMs?: number;
   readonly now?: () => number;
   readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  readonly scheduleTimer?: (callback: () => void, delayMs: number) => () => void;
   readonly signal?: AbortSignal;
   readonly runtimeMode?: "approval-required" | "auto";
   readonly baseOnly?: boolean;
@@ -412,6 +421,7 @@ async function readFullActivityItemText(
   client: McpToolCaller,
   threadId: string,
   item: ActivityItem,
+  wallGuard?: WallBudgetGuard,
 ): Promise<string> {
   let fullText = typeof item.text === "string" ? item.text : "";
   let truncated = item.textTruncated === true;
@@ -425,13 +435,16 @@ async function readFullActivityItemText(
       );
     }
     seenOffsets.add(nextOffset);
-    const chunk = await client.callTool("t3_thread_read", {
+    wallGuard?.check();
+    const call = client.callTool("t3_thread_read", {
       threadId,
       view: "activity",
       itemId: item.itemId,
       textOffset: nextOffset,
       maxCharsPerItem: 20_000,
     });
+    const chunk = wallGuard ? await wallGuard.race(call) : await call;
+    wallGuard?.check();
     const chunkItem =
       (chunk as { item?: ActivityItem }).item ??
       (Array.isArray((chunk as { items?: unknown }).items)
@@ -680,6 +693,7 @@ async function verifySingleAcceptedSubmission(
   runId: string | undefined,
   expectedOutput: unknown,
   validateOutput: (raw: unknown) => unknown,
+  wallGuard?: WallBudgetGuard,
 ): Promise<void> {
   let afterPosition = -1;
   const seenPositions = new Set<number>();
@@ -688,12 +702,15 @@ async function verifySingleAcceptedSubmission(
   let ambiguousCount = 0;
 
   while (true) {
-    const res = await client.callTool("t3_thread_read", {
+    wallGuard?.check();
+    const call = client.callTool("t3_thread_read", {
       threadId,
       view: "activity",
       afterPosition,
       limit: 100,
     });
+    const res = wallGuard ? await wallGuard.race(call) : await call;
+    wallGuard?.check();
     const threadObj = (res as { thread?: { latestRunId?: unknown } }).thread;
     if (!targetRunId && typeof threadObj?.latestRunId === "string" && threadObj.latestRunId.trim()) {
       targetRunId = threadObj.latestRunId.trim();
@@ -712,12 +729,12 @@ async function verifySingleAcceptedSubmission(
       let isSubmit = isSubmitOutputToolItem(item);
       let fullText: string | undefined;
       if (!isSubmit && item.textTruncated === true && typeof item.text === "string" && !/"(?:toolName|name)"\s*:/u.test(item.text)) {
-        fullText = await readFullActivityItemText(client, threadId, item);
+        fullText = await readFullActivityItemText(client, threadId, item, wallGuard);
         isSubmit = isSubmitOutputToolItem({ ...item, text: fullText });
       }
       if (!isSubmit) continue;
       if (fullText === undefined) {
-        fullText = await readFullActivityItemText(client, threadId, item);
+        fullText = await readFullActivityItemText(client, threadId, item, wallGuard);
       }
       const verdict = evaluateSubmissionActivityItem(item, fullText, targetRunId, role, expectedOutput, validateOutput);
       if (verdict === "accepted") {
@@ -944,8 +961,29 @@ export async function reconcileCappedChecker(
   if (refreshed && !refreshed.cleanedUp && (refreshed.projectId || refreshed.checkoutDir)) {
     try {
       await cleanupRetainedChecker(client, journalPath, runId, clientRequestId);
-    } catch {
+    } catch (cleanupErr) {
+      if (cleanupErr instanceof TokenExpiredError) {
+        throw cleanupErr;
+      }
       // Deferred cleanup failure is already journaled; do not mask primary outcome.
+    }
+  }
+}
+
+/**
+ * S5: Drains every pending capped checker cleanup/interruption across the entire run
+ * on authenticated resume BEFORE stage caches can bypass `runChecker`.
+ */
+export async function reconcileAllPendingCappedCheckers(
+  client: McpToolCaller,
+  journalPath: string,
+  runId: string,
+): Promise<void> {
+  const cur = readCheckerJournalState(journalPath);
+  if (!cur) return;
+  for (const [cid, rec] of Object.entries(cur.checkers)) {
+    if (rec.status === "capped" && (!rec.interrupted || (!rec.cleanedUp && (rec.projectId || rec.checkoutDir)))) {
+      await reconcileCappedChecker(client, journalPath, runId, cid);
     }
   }
 }
@@ -1018,8 +1056,11 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
   }
 
   const replayedState = readCheckerJournalState(journalPath);
-  const runawayResumptions =
-    replayedState?.stopResumptions.filter((r) => r.stopReason === "checker_runaway").length ?? 0;
+  // Match ONLY checker_runaway resumptions belonging to THIS specific checker (baseClientRequestId).
+  const matchingRunawayResumptions =
+    replayedState?.stopResumptions.filter(
+      (r) => r.stopReason === "checker_runaway" && r.checkerClientRequestId === baseClientRequestId,
+    ) ?? [];
 
   const returnCachedCompleted = async (
     cachedCid: string,
@@ -1073,7 +1114,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
   const reconcileAllCappedForBaseCid = async (): Promise<void> => {
     const cur = readCheckerJournalState(journalPath);
     if (!cur) return;
-    for (let c = 0; c <= runawayResumptions; c += 1) {
+    for (let c = 0; c <= matchingRunawayResumptions.length; c += 1) {
       const pfx = cyclePrefixFor(c);
       for (const candidateCid of [pfx, `${pfx}:cap-retry-2`]) {
         const rec = cur.checkers[candidateCid];
@@ -1087,7 +1128,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
   // Reuse any already-completed result across prior cycles/attempts (e.g., sibling already finished before runaway stop),
   // reconciling any outstanding capped attempts (e.g., transient delete failure on attempt 1) before returning cached output.
   if (replayedState) {
-    for (let c = 0; c <= runawayResumptions; c += 1) {
+    for (let c = 0; c <= matchingRunawayResumptions.length; c += 1) {
       const prefix = cyclePrefixFor(c);
       for (const candidateCid of [prefix, `${prefix}:cap-retry-2`]) {
         const rec = replayedState.checkers[candidateCid];
@@ -1251,7 +1292,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
       }
 
       const persistedForTiming = lookupExistingChecker(journalPath, clientRequestId);
-      const persistedWaitStartMs = persistedForTiming?.waitStartedAtMs;
+      const effectiveWaitStartMs = persistedForTiming?.waitStartedAtMs ?? (params.now ?? Date.now)();
       const persistedLastProgressMs = persistedForTiming?.lastProgressAtMs;
       const persistedLastItemCount = persistedForTiming?.lastItemCount;
 
@@ -1260,6 +1301,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
       const noProgressTimeoutMs = params.noProgressTimeoutMs ?? lock.checkerCaps.noProgressTimeoutMs;
       const wallTimeoutMs = params.wallTimeoutMs ?? lock.checkerCaps.wallTimeoutMs;
       let waited: Record<string, unknown>;
+      let effectiveRunId: string | undefined;
       try {
         waited = await waitWithStallDetection(client, {
           threadId,
@@ -1269,7 +1311,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
           pollCapMs,
           noProgressTimeoutMs,
           wallTimeoutMs,
-          ...(persistedWaitStartMs !== undefined ? { initialWaitStartMs: persistedWaitStartMs } : {}),
+          initialWaitStartMs: effectiveWaitStartMs,
           ...(persistedLastProgressMs !== undefined ? { initialLastProgressAtMs: persistedLastProgressMs } : {}),
           ...(persistedLastItemCount !== undefined ? { initialLastItemCount: persistedLastItemCount } : {}),
           onProgress: ({ itemCount, observedAtMs }) => {
@@ -1289,7 +1331,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
                 modelSelection: pinnedModelSelection,
                 provider: pinnedModelSelection.provider,
                 model: pinnedModelSelection.model,
-                ...(persistedWaitStartMs !== undefined ? { waitStartedAtMs: persistedWaitStartMs } : {}),
+                waitStartedAtMs: effectiveWaitStartMs,
                 lastProgressAtMs: observedAtMs,
                 lastItemCount: itemCount,
               });
@@ -1299,10 +1341,39 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
           },
           now: params.now,
           sleep: params.sleep,
+          scheduleTimer: params.scheduleTimer,
           signal: params.signal,
           stage: `checker:${role}`,
           timeoutMessage: `Checker '${role}' timed out waiting for output (threadId=${threadId}, clientRequestId=${clientRequestId}); temporary project retained for resume.`,
         });
+
+        if (typeof waited.status === "string" && waited.status !== "completed") {
+          throw new Error(`Checker '${role}' thread '${threadId}' ended with non-completed status '${waited.status}'.`);
+        }
+        if (waited.output === undefined || waited.output === null) {
+          throw new Error(`Checker '${role}' thread '${threadId}' completed with no structured output.`);
+        }
+
+        effectiveRunId =
+          typeof waited.runId === "string" && waited.runId.trim() ? waited.runId.trim() : threadRunId;
+        const wallGuard = createWallBudgetGuard({
+          threadId,
+          runId: effectiveRunId,
+          waitStartMs: effectiveWaitStartMs,
+          wallTimeoutMs,
+          stage: `checker:${role}`,
+          now: params.now,
+          scheduleTimer: params.scheduleTimer,
+        });
+        await verifySingleAcceptedSubmission(
+          client,
+          role,
+          threadId,
+          effectiveRunId,
+          waited.output,
+          validateOutput,
+          wallGuard,
+        );
       } catch (err) {
         if (err instanceof ThreadStalledError || err instanceof WaitAbortedError) {
           retainForResume = true;
@@ -1364,17 +1435,6 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
         }
         throw err;
       }
-
-      if (typeof waited.status === "string" && waited.status !== "completed") {
-        throw new Error(`Checker '${role}' thread '${threadId}' ended with non-completed status '${waited.status}'.`);
-      }
-      if (waited.output === undefined || waited.output === null) {
-        throw new Error(`Checker '${role}' thread '${threadId}' completed with no structured output.`);
-      }
-
-      const effectiveRunId =
-        typeof waited.runId === "string" && waited.runId.trim() ? waited.runId.trim() : threadRunId;
-      await verifySingleAcceptedSubmission(client, role, threadId, effectiveRunId, waited.output, validateOutput);
 
       const validated = validateOutput(waited.output);
       if (role === "reviewer" || !params.validateOutputOverride) {
@@ -1502,16 +1562,19 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
   };
 
   // Fix D (R-P5): advance to a resumed cycle ONLY when this specific checker already exhausted
-  // both capped attempts in the prior cycle and the owner resumed a `checker_runaway` stop.
+  // both capped attempts in the prior cycle and the owner resumed THIS checker's `checker_runaway` stop.
   // An innocent sibling still `prepared`/`started` in cycle 0 reattaches cleanly with 0 leaks.
   await reconcileAllCappedForBaseCid();
   let activeCycle = 0;
   if (replayedState) {
-    while (activeCycle < runawayResumptions) {
+    while (true) {
       const pfx = cyclePrefixFor(activeCycle);
       const r1 = replayedState.checkers[pfx];
       const r2 = replayedState.checkers[`${pfx}:cap-retry-2`];
-      if (r1?.status === "capped" && r2?.status === "capped") {
+      const authorizedForCycle = matchingRunawayResumptions.some(
+        (res) => res.exhaustedCycle === undefined || res.exhaustedCycle === activeCycle,
+      );
+      if (r1?.status === "capped" && r2?.status === "capped" && authorizedForCycle && activeCycle < matchingRunawayResumptions.length) {
         activeCycle += 1;
       } else {
         break;
@@ -1575,6 +1638,8 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
       firstCapKind: firstCap.capKind,
       capMs: existingAttempt2.capLimitMs ?? firstCap.capMs,
       elapsedMs: existingAttempt2.capElapsedMs ?? 0,
+      baseClientRequestId,
+      exhaustedCycle: activeCycle,
     });
   }
 
@@ -1590,6 +1655,8 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
         firstCapKind: firstCap.capKind,
         capMs: err.capMs,
         elapsedMs: err.elapsedMs,
+        baseClientRequestId,
+        exhaustedCycle: activeCycle,
       });
     }
     throw err;

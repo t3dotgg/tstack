@@ -7,7 +7,12 @@ import {
   buildLockedEntryPointBuilderSection,
   buildOwnerClarificationsSection,
 } from "./brief.ts";
-import { CheckerRunawayError, createIsolatedCheckout, runChecker } from "./checker.ts";
+import {
+  CheckerRunawayError,
+  createIsolatedCheckout,
+  reconcileAllPendingCappedCheckers,
+  runChecker,
+} from "./checker.ts";
 import {
   createAndVerifyIssue,
   type DriverOptions,
@@ -48,7 +53,12 @@ import {
   type SweepConfigRecord,
   writeWorkerMeta,
 } from "./journal.ts";
-import { DEFAULT_REVIEWER_MAX_ROUNDS, defaultLockPath, type LockFile } from "./lock.ts";
+import {
+  DEFAULT_REVIEWER_MAX_ROUNDS,
+  defaultLockPath,
+  type LockFile,
+  matchesPreFixDLockDigest,
+} from "./lock.ts";
 import {
   assertPullRequestIdentity,
   buildPullRequestBody,
@@ -1354,6 +1364,8 @@ function applyStopResumptionInLock(
     payload: {
       stopSeq: stop.stoppedSeq,
       stopReason: reason,
+      ...(stop.checkerClientRequestId ? { checkerClientRequestId: stop.checkerClientRequestId } : {}),
+      ...(stop.exhaustedCycle !== undefined ? { exhaustedCycle: stop.exhaustedCycle } : {}),
       ...(input?.answer ? { answer: input.answer, answerSha256 } : {}),
       ...(grantedExtraRounds !== undefined ? { extraRounds: grantedExtraRounds } : {}),
       ...(input?.proofCommands ? { proofCommands: input.proofCommands } : {}),
@@ -1586,7 +1598,11 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         if (!pf.ok) {
           throw new Error(`Resume preflight refused execution: ${pf.errors.join("; ")}`);
         }
-        if (currentState.lockSha256 && pf.lockSha256 !== currentState.lockSha256) {
+        if (
+          currentState.lockSha256 &&
+          pf.lockSha256 !== currentState.lockSha256 &&
+          !matchesPreFixDLockDigest(pf.lockPath, currentState.lockSha256)
+        ) {
           throw new Error(
             `Lock file digest changed since preflight: expected ${currentState.lockSha256}, observed ${pf.lockSha256 ?? "none"}.`,
           );
@@ -1607,6 +1623,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           });
         }
         cachedPreflight = pf;
+        await reconcileAllPendingCappedCheckers(activeClient, runPaths.journalPath, runId);
       }
       return { client: activeClient, preflight: cachedPreflight };
     };
@@ -2847,6 +2864,18 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         await opts.onCheckpoint?.("after_stage:preflight");
       }
 
+      // S5: If any capped checker still has pending interruption or deferred project/checkout cleanup,
+      // authenticate and drain it before any stage cache can bypass `runChecker`.
+      {
+        const preDrainState = replayJournal(runPaths.journalPath).state;
+        const hasPendingCapped = Object.values(preDrainState.checkers).some(
+          (c) => c.status === "capped" && (!c.interrupted || (!c.cleanedUp && (c.projectId || c.checkoutDir))),
+        );
+        if (hasPendingCapped) {
+          await ensureMcp(preDrainState.currentStage);
+        }
+      }
+
       // === Stage 4: key ===
       replay = replayJournal(runPaths.journalPath);
       if (!replay.state.completedStages.includes("key")) {
@@ -3763,6 +3792,8 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           firstCapKind: err.firstCapKind,
           capMs: err.capMs,
           elapsedMs: err.elapsedMs,
+          ...(err.baseClientRequestId ? { checkerClientRequestId: err.baseClientRequestId } : {}),
+          ...(err.exhaustedCycle !== undefined ? { exhaustedCycle: err.exhaustedCycle } : {}),
         });
       }
       if (err instanceof MergeOwnerActionError) {

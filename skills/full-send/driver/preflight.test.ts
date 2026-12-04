@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DEFAULT_FAKE_CAPABILITIES, type FakeT3Server, makeFakeBearerToken, startFakeT3Server } from "./fake_t3.ts";
-import { defaultLockPath, loadLockFile, validateLockFile } from "./lock.ts";
+import { defaultLockPath, loadLockFile, matchesPreFixDLockDigest, validateLockFile } from "./lock.ts";
 import { checkTokenExpiry, DEFAULT_TOKEN_WARN_WINDOW_MS, runPreflight } from "./preflight.ts";
 import type { OrchestratorCapabilities } from "./t3.ts";
 
@@ -347,18 +347,41 @@ describe("full-send lock file and preflight", () => {
     expect(failJson.errors).toEqual(["Role 'reviewer': Unpinned model alias 'latest' is rejected by lock."]);
   });
 
-  test("Fix D (R-P5): lock.json pins 15m no-progress and 60m wall checker caps, and validator rejects missing/invalid caps", () => {
+  test("Fix D (R-P5): lock.json pins 15m no-progress and 60m wall checker caps, preserves legacy v1 locks with defaults, and rejects invalid caps", () => {
     const loaded = loadLockFile();
     expect(loaded.lock.checkerCaps).toEqual({
       noProgressTimeoutMs: 900_000,
       wallTimeoutMs: 3_600_000,
     });
 
-    const missingCaps = cloneDefaultLock();
-    delete missingCaps.checkerCaps;
-    expect(validateLockFile(missingCaps)).toEqual({
+    // Legacy version-1 lockfile without checkerCaps validates cleanly with the Fix D defaults.
+    const legacyLock = cloneDefaultLock();
+    delete legacyLock.checkerCaps;
+    const legacyCheck = validateLockFile(legacyLock);
+    expect(legacyCheck.ok).toBe(true);
+    if (!legacyCheck.ok) throw new Error("expected legacy lock to validate");
+    expect(legacyCheck.lock.checkerCaps).toEqual({
+      noProgressTimeoutMs: 900_000,
+      wallTimeoutMs: 3_600_000,
+    });
+
+    // Upgrade-path digest check matches exact legacy digest and rejects any role/model edit!
+    const legacyBytes = Buffer.from(`${JSON.stringify(legacyLock, null, 2)}\n`, "utf8");
+    const legacyDigest = createHash("sha256").update(legacyBytes).digest("hex");
+    expect(matchesPreFixDLockDigest(loaded.lockPath, legacyDigest)).toBe(true);
+    const tamperedLegacy = cloneDefaultLock();
+    delete tamperedLegacy.checkerCaps;
+    ((tamperedLegacy.roles as Record<string, Record<string, unknown>>).reviewer!).model = "gpt-9.9-other";
+    const tamperedDigest = createHash("sha256")
+      .update(Buffer.from(`${JSON.stringify(tamperedLegacy, null, 2)}\n`, "utf8"))
+      .digest("hex");
+    expect(matchesPreFixDLockDigest(loaded.lockPath, tamperedDigest)).toBe(false);
+
+    const nullCaps = cloneDefaultLock();
+    nullCaps.checkerCaps = null;
+    expect(validateLockFile(nullCaps)).toEqual({
       ok: false,
-      errors: ["Lock file missing required 'checkerCaps' object (noProgressTimeoutMs, wallTimeoutMs)."],
+      errors: ["Lock file 'checkerCaps' must be an object (noProgressTimeoutMs, wallTimeoutMs)."],
     });
 
     const badNoProgress = cloneDefaultLock();
