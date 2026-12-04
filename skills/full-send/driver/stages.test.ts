@@ -2959,6 +2959,11 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
             bCleanupFinished = true;
           },
         });
+        let resolveAStallInspected!: () => void;
+        const aStallInspected = new Promise<void>((resolve) => {
+          resolveAStallInspected = resolve;
+        });
+
         fake.injectFault("t3_thread_wait", {
           kind: "stalled_on_approval",
           pendingRequestCount: 1,
@@ -2967,13 +2972,15 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
         });
         const gatedCleanupClient: McpToolCaller = {
           async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
-            if (name === "t3_thread_wait") {
-              const thread = fake.launchedThreads.find((t) => t.threadId === args.threadId);
-              if (thread?.title.includes("key_writer_a")) {
-                await bCleanupStarted;
-              }
+            const thread = fake.launchedThreads.find((t) => t.threadId === args.threadId);
+            if (name === "t3_thread_wait" && thread?.title.includes("key_writer_a")) {
+              await bCleanupStarted;
             }
-            return client.callTool<T>(name, args);
+            const res = await client.callTool<T>(name, args);
+            if (name === "t3_thread_read" && args.view === "messages" && thread?.title.includes("key_writer_a")) {
+              resolveAStallInspected();
+            }
+            return res;
           },
         };
 
@@ -2999,8 +3006,9 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
         );
 
         await bCleanupStarted;
-        await Bun.sleep(40);
-        // While B's cleanup is still held, runKeyStage MUST NOT have returned yet!
+        await aStallInspected;
+        await new Promise((r) => setTimeout(r, 0));
+        // Even after A's stall inspection has already completed and rejected A, B's held cleanup MUST keep runKeyStage pending!
         expect(settled).toBe(false);
         releaseBCleanup();
 
@@ -3037,6 +3045,87 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
         expect(done.status).toBe("skipped_no_contract");
         expect(fake.launchedThreads).toHaveLength(2);
         expect(fake.projects.size).toBe(0);
+      } finally {
+        await client.close();
+        fake.stop();
+        env.cleanup();
+      }
+    }
+
+    // 4. S1 permanent-failure cleanup: when writer A fails schema validation (permanent failure making this attempt unusable)
+    // while writer B is polling indefinitely, B's wait MUST be aborted AND B's temp project + checkout MUST be cleaned up (never stranded)!
+    {
+      const env = makeTempEnv("fix-c-permanent-failure-cleanup", "Update README prose only.\n");
+      const fake = startFakeT3Server({
+        requireRegisteredProject: true,
+        outputHandler: (args) => {
+          const isA = String(args.title ?? "").includes("key_writer_a");
+          if (isA) {
+            return { status: "bogus_invalid_status" };
+          }
+          return { status: "no_contract", oracle_command: null, rules: [], reason: "B sees docs only." };
+        },
+      });
+      const client = new McpClient({ mcpUrl: fake.mcpUrl, token: fake.token });
+      try {
+        await client.initialize();
+        let sawBWait = false;
+        let resolveBStarted!: () => void;
+        const bStarted = new Promise<void>((resolve) => {
+          resolveBStarted = resolve;
+        });
+        fake.injectFault("t3_thread_wait", {
+          kind: "wait_timeout",
+          remaining: 999,
+          match: (_args, thread) => {
+            if (thread?.title.includes("key_writer_b")) {
+              if (!sawBWait) {
+                sawBWait = true;
+                resolveBStarted();
+              }
+              return true;
+            }
+            return false;
+          },
+        });
+        const gatedClient: McpToolCaller = {
+          async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
+            if (name === "t3_thread_wait") {
+              const thread = fake.launchedThreads.find((t) => t.threadId === args.threadId);
+              if (thread?.title.includes("key_writer_a")) {
+                await bStarted;
+              }
+            }
+            return client.callTool<T>(name, args);
+          },
+        };
+        await expect(
+          runKeyStage({
+            runId: env.runPaths.runId,
+            runDir: env.runPaths.runDir,
+            repoRoot: env.repoDir,
+            baseSha: env.repo.baseSha,
+            expectedRequestSha256: env.requestSha256,
+            lock,
+            capabilities: DEFAULT_FAKE_CAPABILITIES,
+            client: gatedClient,
+            waitPollTimeoutMs: 25,
+          }),
+        ).rejects.toThrow(/Invalid key_writer_a output/u);
+
+        // Both temp projects AND checkouts MUST be cleaned up, and B's polling loop MUST be drained.
+        const callsAfterFail = fake.calls.length;
+        await Bun.sleep(60);
+        expect(fake.calls.length).toBe(callsAfterFail);
+        expect(fake.projects.size).toBe(0);
+        expect(fake.deletedProjectIds).toHaveLength(2);
+        const stateAfterFail = replayJournal(env.runPaths.journalPath).state;
+        for (const rec of Object.values(stateAfterFail.checkers)) {
+          expect(rec.cleanedUp).toBe(true);
+          if (rec.checkoutDir) {
+            expect(existsSync(rec.checkoutDir)).toBe(false);
+          }
+        }
       } finally {
         await client.close();
         fake.stop();

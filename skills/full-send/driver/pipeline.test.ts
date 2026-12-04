@@ -5539,22 +5539,32 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       }
     }
 
-    // 3. Terminal failed thread status observed during wait_timeout exits cleanly instead of spinning forever.
+    // 3. Settled terminal failure from T3 after a timed-out poll exits cleanly with T3's terminal status.
     {
       const { waitWithStallDetection } = await import("./t3.ts");
       const calls: string[] = [];
+      let waits = 0;
       const res = await waitWithStallDetection(
         {
           async callTool(name) {
             calls.push(name);
-            if (name === "t3_thread_wait") return { timedOut: true, status: "running", output: null };
-            return { thread: { status: "failed", pendingRequestCount: 0 } };
+            if (name === "t3_thread_wait") {
+              waits += 1;
+              if (waits === 1) {
+                return { timedOut: true, runId: "run-term", status: "running", output: null };
+              }
+              return { timedOut: false, runId: "run-term", status: "failed", output: null };
+            }
+            return {
+              thread: { status: "running", latestRunId: "run-term", activeRunId: "run-term", pendingRequestCount: 0 },
+              recentRuns: [{ runId: "run-term", ordinal: 1, status: "running" }],
+            };
           },
         },
-        { threadId: "t-terminal", pollCapMs: 10, pollBackoffMs: 0 },
+        { threadId: "t-terminal", runId: "run-term", pollCapMs: 10, pollBackoffMs: 0 },
       );
-      expect(res).toEqual({ status: "failed", output: null });
-      expect(calls).toEqual(["t3_thread_wait", "t3_thread_read"]);
+      expect(res).toEqual({ timedOut: false, runId: "run-term", status: "failed", output: null });
+      expect(calls).toEqual(["t3_thread_wait", "t3_thread_read", "t3_thread_wait"]);
     }
   });
 });

@@ -867,7 +867,10 @@ async function runKeyWriterPairInParallel<T>(
   const abortController = new AbortController();
   const wrap = (fn: (signal: AbortSignal) => Promise<T>): Promise<T> =>
     fn(abortController.signal).catch((err) => {
-      abortController.abort();
+      if (!(err instanceof WaitAbortedError)) {
+        const resumable = err instanceof ThreadStalledError || err instanceof TokenExpiredError;
+        abortController.abort(resumable ? "retain" : "cleanup");
+      }
       throw err;
     });
   const [resA, resB] = await Promise.allSettled([wrap(runA), wrap(runB)]);

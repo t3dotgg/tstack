@@ -902,7 +902,9 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
   try {
     if (!checkoutDir) {
       if (params.signal?.aborted) {
-        throw new WaitAbortedError(clientRequestId, `checker:${role}`);
+        throw new WaitAbortedError(clientRequestId, `checker:${role}`, {
+          cleanupOnly: params.signal.reason === "cleanup",
+        });
       }
       const checkout = createIsolatedCheckout(params.repoRoot, commitSha, workRoot);
       checkoutDir = checkout.checkoutDir;
@@ -926,8 +928,9 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
 
     if (!projectId) {
       if (params.signal?.aborted) {
-        retainForResume = true;
-        throw new WaitAbortedError(clientRequestId, `checker:${role}`);
+        const cleanupOnly = params.signal.reason === "cleanup";
+        retainForResume = !cleanupOnly;
+        throw new WaitAbortedError(clientRequestId, `checker:${role}`, { cleanupOnly });
       }
       // Preserve checkout if project registration commits before reply is received.
       retainForResume = true;
@@ -963,8 +966,9 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
 
     if (!threadId) {
       if (params.signal?.aborted) {
-        retainForResume = true;
-        throw new WaitAbortedError(clientRequestId, `checker:${role}`);
+        const cleanupOnly = params.signal.reason === "cleanup";
+        retainForResume = !cleanupOnly;
+        throw new WaitAbortedError(clientRequestId, `checker:${role}`, { cleanupOnly });
       }
       // Preserve prepared project and checkout until launch supplies a valid threadId and checker_started is journaled.
       retainForResume = true;
@@ -1020,8 +1024,10 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
         timeoutMessage: `Checker '${role}' timed out waiting for output (threadId=${threadId}, clientRequestId=${clientRequestId}); temporary project retained for resume.`,
       });
     } catch (err) {
-      if (err instanceof ThreadStalledError || err instanceof WaitAbortedError) {
+      if (err instanceof ThreadStalledError) {
         retainForResume = true;
+      } else if (err instanceof WaitAbortedError) {
+        retainForResume = !err.cleanupOnly;
       }
       throw err;
     }
@@ -1087,10 +1093,12 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
     };
   } catch (err) {
     primaryError = err;
-    if (err instanceof TokenExpiredError || err instanceof WaitAbortedError) {
+    if (err instanceof TokenExpiredError) {
       retainForResume = true;
+    } else if (err instanceof WaitAbortedError) {
+      retainForResume = !err.cleanupOnly;
     }
-    if (startedJournaled && !retainForResume) {
+    if (startedJournaled && !retainForResume && !(err instanceof WaitAbortedError)) {
       const errorMsg = err instanceof Error ? err.message : String(err);
       try {
         appendNextCheckerJournal(journalPath, params.runId, "checker_failed", clientRequestId, {

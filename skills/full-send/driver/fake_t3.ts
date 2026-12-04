@@ -69,6 +69,7 @@ export interface FakeThreadRecord {
   readonly activityItems: FakeActivityItem[];
   pendingRequestCount: number;
   status: string;
+  transientStatus?: string;
   output: unknown;
 }
 
@@ -548,6 +549,7 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
             return toolErr(`Unknown runId '${args.runId}' for thread '${threadId}' (expected '${thread.runId}').`);
           }
           if (fault?.kind === "wait_timeout") {
+            thread.transientStatus = "running";
             return ok({
               threadId: thread.threadId,
               runId: thread.runId,
@@ -557,6 +559,7 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
             });
           }
           if (fault?.kind === "stalled_on_approval") {
+            thread.transientStatus = undefined;
             thread.pendingRequestCount = fault.pendingRequestCount ?? 1;
             thread.status = fault.threadStatus ?? "waiting";
             return ok({
@@ -568,6 +571,7 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
             });
           }
           if (fault?.kind === "invalid_output") {
+            thread.transientStatus = undefined;
             return ok({
               threadId: thread.threadId,
               runId: thread.runId,
@@ -576,6 +580,7 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
               output: structuredClone(fault.output),
             });
           }
+          thread.transientStatus = undefined;
           if (waitDelayMs > 0) await Bun.sleep(waitDelayMs);
           return ok({
             threadId: thread.threadId,
@@ -604,14 +609,15 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
           const thread = threads.get(threadId);
           if (!thread) return toolErr(`Unknown thread '${threadId}'.`);
           const view = typeof args.view === "string" ? args.view : "messages";
+          const effectiveStatus = thread.transientStatus ?? thread.status;
           const threadMeta = {
             threadId: thread.threadId,
             title: thread.title,
-            status: thread.status,
+            status: effectiveStatus,
             pendingRequestCount: thread.pendingRequestCount,
             latestRunId: thread.runId,
             activeRunId:
-              thread.status === "running" || thread.status === "waiting" || thread.status === "starting"
+              effectiveStatus === "running" || effectiveStatus === "waiting" || effectiveStatus === "starting"
                 ? thread.runId
                 : null,
           };
@@ -619,7 +625,7 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
             {
               runId: thread.runId,
               ordinal: 1,
-              status: thread.status,
+              status: effectiveStatus,
             },
           ];
           if (view === "activity") {
@@ -757,7 +763,10 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
       const rec = threads.get(threadId);
       if (!rec) throw new Error(`Unknown fake thread '${threadId}'.`);
       if (patch.pendingRequestCount !== undefined) rec.pendingRequestCount = patch.pendingRequestCount;
-      if (patch.status !== undefined) rec.status = patch.status;
+      if (patch.status !== undefined) {
+        rec.status = patch.status;
+        rec.transientStatus = undefined;
+      }
       if (patch.output !== undefined) rec.output = structuredClone(patch.output);
     },
     injectFault(toolName, fault) {

@@ -521,68 +521,8 @@ describe("full-send driver T3 client (offline)", () => {
       expect(recovered.session).toBe("sess-retry-2");
     }
 
-    // S2a: Reused thread — waiting for earlier run-1 (completed, awaiting output) while a later run-2 failed
-    // MUST inspect recentRuns[].runId and NOT fail from thread summary status 'failed'!
-    {
-      let waitCalls = 0;
-      const result = await waitWithStallDetection(
-        {
-          async callTool(name, args) {
-            if (name === "t3_thread_wait") {
-              waitCalls += 1;
-              expect(args?.runId).toBe("run-1");
-              if (waitCalls === 1) {
-                return { threadId: "t-reused", runId: "run-1", status: "failed", timedOut: true, output: null };
-              }
-              return { threadId: "t-reused", runId: "run-1", status: "completed", timedOut: false, output: { ok: 1 } };
-            }
-            return {
-              thread: { status: "failed", latestRunId: "run-2", activeRunId: null, pendingRequestCount: 0 },
-              recentRuns: [
-                { runId: "run-2", ordinal: 2, status: "failed" },
-                { runId: "run-1", ordinal: 1, status: "completed" },
-              ],
-            };
-          },
-        },
-        { threadId: "t-reused", runId: "run-1", pollCapMs: 10, pollBackoffMs: 0 },
-      );
-      expect(waitCalls).toBe(2);
-      expect(result).toEqual({
-        threadId: "t-reused",
-        runId: "run-1",
-        status: "completed",
-        timedOut: false,
-        output: { ok: 1 },
-      });
-    }
-
-    // S2b: When recentRuns omits run-1 and latestRunId is run-2 ('failed'), thread summary status MUST NOT be borrowed for run-1.
-    {
-      let waitCalls = 0;
-      const result = await waitWithStallDetection(
-        {
-          async callTool(name) {
-            if (name === "t3_thread_wait") {
-              waitCalls += 1;
-              if (waitCalls === 1) {
-                return { threadId: "t-reused-2", runId: "run-1", status: "failed", timedOut: true, output: null };
-              }
-              return { threadId: "t-reused-2", runId: "run-1", status: "completed", timedOut: false, output: { ok: 2 } };
-            }
-            return {
-              thread: { status: "failed", latestRunId: "run-2", activeRunId: null, pendingRequestCount: 0 },
-              recentRuns: [{ runId: "run-2", ordinal: 2, status: "failed" }],
-            };
-          },
-        },
-        { threadId: "t-reused-2", runId: "run-1", pollCapMs: 10, pollBackoffMs: 0 },
-      );
-      expect(waitCalls).toBe(2);
-      expect(result.output).toEqual({ ok: 2 });
-    }
-
-    // S2c: Restarted run — t3_thread_wait returns a newer runId ('run-restarted'); driver follows that runId on subsequent wait & recentRuns lookup.
+    // S2a: Pending restart continuation — T3 returns timedOut:true with the cut run's ID ('cancelled' in recentRuns)
+    // while its continuation is pending; driver MUST re-wait and let T3 settle the continuation instead of failing early!
     {
       const waitedRunIds: Array<unknown> = [];
       let waitCalls = 0;
@@ -592,24 +532,71 @@ describe("full-send driver T3 client (offline)", () => {
             if (name === "t3_thread_wait") {
               waitCalls += 1;
               waitedRunIds.push(args?.runId);
-              return { threadId: "t-restart", runId: "run-restarted", status: "running", timedOut: true, output: null };
+              if (waitCalls === 1) {
+                return { threadId: "t-restart", runId: "run-cut", status: "cancelled", timedOut: true, output: null };
+              }
+              return {
+                threadId: "t-restart",
+                runId: "run-cont",
+                status: "completed",
+                timedOut: false,
+                output: { ok: 1 },
+              };
             }
             return {
-              thread: { status: "running", latestRunId: "run-restarted", activeRunId: "run-restarted", pendingRequestCount: 0 },
+              thread: { status: "running", latestRunId: "run-cont", activeRunId: "run-cont", pendingRequestCount: 0 },
               recentRuns: [
-                { runId: "run-restarted", ordinal: 2, status: waitCalls === 1 ? "running" : "failed" },
-                { runId: "run-original", ordinal: 1, status: "interrupted" },
+                { runId: "run-cont", ordinal: 2, status: "running" },
+                { runId: "run-cut", ordinal: 1, status: "cancelled" },
               ],
             };
           },
         },
-        { threadId: "t-restart", runId: "run-original", pollCapMs: 10, pollBackoffMs: 0 },
+        { threadId: "t-restart", runId: "run-cut", pollCapMs: 10, pollBackoffMs: 0 },
       );
-      expect(waitedRunIds).toEqual(["run-original", "run-restarted"]);
-      expect(result).toEqual({ status: "failed", output: null });
+      expect(waitedRunIds).toEqual(["run-cut", "run-cut"]);
+      expect(result).toEqual({
+        threadId: "t-restart",
+        runId: "run-cont",
+        status: "completed",
+        timedOut: false,
+        output: { ok: 1 },
+      });
     }
 
-    // S2d: When follow-up t3_thread_read fails, waitWithStallDetection preserves waited.status === 'waiting' -> stalled_on_approval!
+    // S2b: Historical recentRuns entry governs effectiveStatus — waiting on older run-1 whose recentRuns status is
+    // 'waiting' MUST stop with stalled_on_approval even while the thread summary reports a newer active run-2 as 'running'!
+    {
+      let caught: unknown;
+      try {
+        await waitWithStallDetection(
+          {
+            async callTool(name) {
+              if (name === "t3_thread_wait") {
+                return { threadId: "t-hist", runId: "run-1", status: "running", timedOut: true, output: null };
+              }
+              return {
+                thread: { status: "running", latestRunId: "run-2", activeRunId: "run-2", pendingRequestCount: 0 },
+                recentRuns: [
+                  { runId: "run-2", ordinal: 2, status: "running" },
+                  { runId: "run-1", ordinal: 1, status: "waiting" },
+                ],
+              };
+            },
+          },
+          { threadId: "t-hist", runId: "run-1", pollCapMs: 10, pollBackoffMs: 0, stage: "build" },
+        );
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(ThreadStalledError);
+      const stall = caught as ThreadStalledError;
+      expect(stall.stopReason).toBe("stalled_on_approval");
+      expect(stall.threadStatus).toBe("waiting");
+      expect(stall.runId).toBe("run-1");
+    }
+
+    // S2c: When follow-up t3_thread_read fails, waitWithStallDetection preserves waited.status === 'waiting' -> stalled_on_approval!
     {
       let caught: unknown;
       try {
@@ -632,6 +619,70 @@ describe("full-send driver T3 client (offline)", () => {
       expect(stall.stopReason).toBe("stalled_on_approval");
       expect(stall.threadStatus).toBe("waiting");
       expect(stall.runId).toBe("run-w");
+    }
+
+    // S4a: Idle completed run missing required output (untilOutput: true, activeRunId: null, thread completed)
+    // MUST preserve the resumable wait_timeout deadline instead of polling forever!
+    {
+      let caught: unknown;
+      try {
+        await waitWithStallDetection(
+          {
+            async callTool(name) {
+              if (name === "t3_thread_wait") {
+                return { threadId: "t-idle-no-out", runId: "run-idle", status: "completed", timedOut: true, output: null };
+              }
+              return {
+                thread: { status: "completed", latestRunId: "run-idle", activeRunId: null, pendingRequestCount: 0 },
+                recentRuns: [{ runId: "run-idle", ordinal: 1, status: "completed" }],
+              };
+            },
+          },
+          { threadId: "t-idle-no-out", runId: "run-idle", untilOutput: true, timeoutMs: 50, pollCapMs: 25, pollBackoffMs: 0, stage: "checker:reviewer" },
+        );
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(ThreadStalledError);
+      const stall = caught as ThreadStalledError;
+      expect(stall.stopReason).toBe("wait_timeout");
+      expect(stall.threadStatus).toBe("completed");
+      expect(stall.runId).toBe("run-idle");
+    }
+
+    // S4b: Completed run awaiting output while a follow-up run is still active on the thread (activeRunId !== null)
+    // MUST keep re-waiting rather than throwing wait_timeout prematurely!
+    {
+      let waitCalls = 0;
+      const result = await waitWithStallDetection(
+        {
+          async callTool(name) {
+            if (name === "t3_thread_wait") {
+              waitCalls += 1;
+              if (waitCalls === 1) {
+                return { threadId: "t-followup-active", runId: "run-1", status: "running", timedOut: true, output: null };
+              }
+              return {
+                threadId: "t-followup-active",
+                runId: "run-1",
+                status: "completed",
+                timedOut: false,
+                output: { ok: 2 },
+              };
+            }
+            return {
+              thread: { status: "running", latestRunId: "run-2", activeRunId: "run-2", pendingRequestCount: 0 },
+              recentRuns: [
+                { runId: "run-2", ordinal: 2, status: "running" },
+                { runId: "run-1", ordinal: 1, status: "completed" },
+              ],
+            };
+          },
+        },
+        { threadId: "t-followup-active", runId: "run-1", untilOutput: true, timeoutMs: 20, pollCapMs: 10, pollBackoffMs: 0 },
+      );
+      expect(waitCalls).toBe(2);
+      expect(result.output).toEqual({ ok: 2 });
     }
   });
 });
