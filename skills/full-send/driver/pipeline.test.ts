@@ -2324,9 +2324,8 @@ sys.exit(2)
     }
   });
 
-  test("Fix F: empty GitHub checks policy, registration grace window, required-check app identity, ambiguous 404/403, rate limits, and pre-merge recheck", async () => {
+  test("Fix F (unit): policy resolution, required-check app identity, SKIPPED conclusion, and rate-limit handling", async () => {
     const head = "a".repeat(40);
-    const otherHead = "b".repeat(40);
 
     // 1. Unit tests for parseGhApiResponse (Retry-After and X-RateLimit-Reset) and evaluateStatusCheckRollup required app identity.
     const rateLimited = parseGhApiResponse(
@@ -2376,14 +2375,22 @@ sys.exit(2)
     );
     expect(authentic.state).toBe("green");
 
-    // Required check with SKIPPED fails even though non-required SKIPPED passes!
+    // Sol R3 S7: GitHub treats SKIPPED as passing for required checks; absent required checks remain pending.
     const requiredSkipped = evaluateStatusCheckRollup(
       [{ name: "gate", status: "COMPLETED", conclusion: "SKIPPED" }],
       head,
       head,
       { requiredChecks: [{ context: "gate", integrationId: null }] },
     );
-    expect(requiredSkipped.state).toBe("failed");
+    expect(requiredSkipped.state).toBe("green");
+    const requiredMissing = evaluateStatusCheckRollup(
+      [],
+      head,
+      head,
+      { requiredChecks: [{ context: "gate", integrationId: null }] },
+    );
+    expect(requiredMissing.state).toBe("pending");
+    expect(requiredMissing.missingRequiredChecks).toEqual(["gate"]);
 
     // 2. GhPrClient.getChecksPolicy: definitive unprotected vs ambiguous 404/403 vs ruleset+protection required checks
     const unprotectedClient = new GhPrClient({
@@ -2492,7 +2499,356 @@ sys.exit(2)
     });
     expect(rulesetSnap.state).toBe("green");
 
-    // 3. Pipeline E2E with no configured checks: passes after emptyChecksGraceMs (NOT 30-min timeout) and merges!
+    // 3. Sol R1/R2/R3 S1: app-bound required commit status (StatusContext) resolved via GraphQL isRequired(pullRequestNumber);
+    //    - One StatusContext with isRequired=true MUST NOT satisfy two distinct app requirements for the same context name.
+    //    - A green CheckRun from App A plus a same-name StatusContext(isRequired=true) from App A MUST NOT satisfy missing App B when PR is BLOCKED!
+    const statusCtxClient = new GhPrClient({
+      runGh: (args) => {
+        if (args[0] === "pr" && args[1] === "view") {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              headRefOid: head,
+              mergeStateStatus: "CLEAN",
+              statusCheckRollup: [{ __typename: "StatusContext", context: "ci/app-status", state: "SUCCESS" }],
+            }),
+            stderr: "",
+          };
+        }
+        if (args[0] === "api" && args[2]?.includes("/check-runs")) {
+          return { exitCode: 0, stdout: 'HTTP/2.0 200 OK\r\n\r\n{"check_runs":[]}', stderr: "" };
+        }
+        if (args[0] === "api" && args[2] === "graphql") {
+          return {
+            exitCode: 0,
+            stdout:
+              'HTTP/2.0 200 OK\r\n\r\n' +
+              JSON.stringify({
+                data: {
+                  repository: {
+                    pullRequest: {
+                      commits: {
+                        nodes: [
+                          {
+                            commit: {
+                              oid: head,
+                              statusCheckRollup: {
+                                contexts: {
+                                  pageInfo: { hasNextPage: false, endCursor: null },
+                                  nodes: [
+                                    {
+                                      __typename: "StatusContext",
+                                      context: "ci/app-status",
+                                      state: "SUCCESS",
+                                      isRequired: true,
+                                    },
+                                  ],
+                                },
+                              },
+                            },
+                          },
+                        ],
+                      },
+                    },
+                  },
+                },
+              }),
+            stderr: "",
+          };
+        }
+        return { exitCode: 0, stdout: "HTTP/2.0 200 OK\r\n\r\n{}", stderr: "" };
+      },
+    });
+    const statusCtxSnap = await statusCtxClient.getCheckRuns({
+      repo: "BrettHamlin/status-ctx",
+      number: 5,
+      headSha: head,
+      requiredChecks: [{ context: "ci/app-status", integrationId: 12345 }],
+    });
+    expect(statusCtxSnap.state).toBe("green");
+    const dualAppStatusSnap = await statusCtxClient.getCheckRuns({
+      repo: "BrettHamlin/status-ctx",
+      number: 5,
+      headSha: head,
+      requiredChecks: [
+        { context: "ci/app-status", integrationId: 12345 },
+        { context: "ci/app-status", integrationId: 67890 },
+      ],
+    });
+    expect(dualAppStatusSnap.state).toBe("pending");
+    expect(dualAppStatusSnap.missingRequiredChecks).toEqual(["ci/app-status (app 67890)"]);
+
+    // R3 S1 reproduction: App A CheckRun + App A StatusContext(isRequired=true) with PR BLOCKED -> App B MUST stay missing!
+    const crossAppBlocked = evaluateStatusCheckRollup(
+      [
+        { __typename: "CheckRun", name: "ci", status: "COMPLETED", conclusion: "SUCCESS" },
+        { __typename: "StatusContext", context: "ci", state: "SUCCESS" },
+      ],
+      head,
+      head,
+      {
+        mergeStateStatus: "BLOCKED",
+        requiredChecks: [
+          { context: "ci", integrationId: 12345 },
+          { context: "ci", integrationId: 67890 },
+        ],
+        checkRunsWithApp: [
+          { name: "ci", status: "COMPLETED", conclusion: "SUCCESS", appId: 12345, kind: "check_run" },
+          { name: "ci", status: "COMPLETED", conclusion: "SUCCESS", appId: null, isRequired: true, kind: "status_context" },
+        ],
+      },
+    );
+    expect(crossAppBlocked.state).toBe("pending");
+    expect(crossAppBlocked.missingRequiredChecks).toEqual(["ci (app 67890)"]);
+
+    // 4. Sol R1/R2 S2 & S6: paginated rulesets collect page 2 required checks & org `workflows` rules; failing page 2 keeps policy unresolved
+    const pagedRulesClient = new GhPrClient({
+      runGh: (args) => {
+        const ep = args[2] ?? "";
+        if (ep.includes("/rules/branches/") && !ep.includes("page=2")) {
+          return {
+            exitCode: 0,
+            stdout:
+              'HTTP/2.0 200 OK\r\nLink: <https://api.github.com/repos/BrettHamlin/paged/rules/branches/main?per_page=100&page=2>; rel="next"\r\n\r\n[{"type":"workflows","parameters":{"workflows":[{"path":".github/workflows/org.yml","repository_id":1}]}}]',
+            stderr: "",
+          };
+        }
+        if (ep.includes("page=2")) {
+          return {
+            exitCode: 0,
+            stdout:
+              'HTTP/2.0 200 OK\r\n\r\n[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"page2-check","integration_id":15368}]}}]',
+            stderr: "",
+          };
+        }
+        if (ep.includes("/protection/required_status_checks")) {
+          return { exitCode: 1, stdout: 'HTTP/2.0 404 Not Found\r\n\r\n{"message":"Branch not protected"}', stderr: "" };
+        }
+        return { exitCode: 0, stdout: 'HTTP/2.0 200 OK\r\n\r\n{"enabled":false}', stderr: "" };
+      },
+    });
+    const pagedPolicy = await pagedRulesClient.getChecksPolicy({
+      repo: "BrettHamlin/paged",
+      baseBranch: "main",
+      headSha: head,
+    });
+    expect(pagedPolicy.requiredPolicyResolved).toBe(true);
+    expect(pagedPolicy.requiredChecks).toEqual([{ context: "page2-check", integrationId: 15368 }]);
+    expect(pagedPolicy.requiredWorkflowCount).toBe(1);
+
+    // Sol R2/R3 S3: fine-grained token without Administration:read gets 403 on /protection:
+    // - protected=false on branch metadata resolves policy with [].
+    // - protected=true with enabled protection MUST keep policy unresolved (never downgrade app bindings to null).
+    const branchMetaFallbackClient = new GhPrClient({
+      runGh: (args) => {
+        const ep = args[2] ?? "";
+        if (ep.includes("/rules/branches/")) return { exitCode: 0, stdout: "HTTP/2.0 200 OK\r\n\r\n[]", stderr: "" };
+        if (ep.includes("/protection/required_status_checks")) {
+          return { exitCode: 1, stdout: 'HTTP/2.0 403 Forbidden\r\n\r\n{"message":"Resource not accessible by integration"}', stderr: "" };
+        }
+        if (ep === "repos/BrettHamlin/fg/branches/main") {
+          return { exitCode: 0, stdout: 'HTTP/2.0 200 OK\r\n\r\n{"name":"main","protected":false}', stderr: "" };
+        }
+        return { exitCode: 0, stdout: 'HTTP/2.0 200 OK\r\n\r\n{"enabled":false}', stderr: "" };
+      },
+    });
+    const branchMetaPolicy = await branchMetaFallbackClient.getChecksPolicy({
+      repo: "BrettHamlin/fg",
+      baseBranch: "main",
+      headSha: head,
+    });
+    expect(branchMetaPolicy.requiredPolicyResolved).toBe(true);
+    expect(branchMetaPolicy.requiredChecks).toEqual([]);
+
+    const protectedBranchFallbackClient = new GhPrClient({
+      runGh: (args) => {
+        const ep = args[2] ?? "";
+        if (ep.includes("/rules/branches/")) return { exitCode: 0, stdout: "HTTP/2.0 200 OK\r\n\r\n[]", stderr: "" };
+        if (ep.includes("/protection/required_status_checks")) {
+          return { exitCode: 1, stdout: 'HTTP/2.0 403 Forbidden\r\n\r\n{"message":"Resource not accessible by integration"}', stderr: "" };
+        }
+        if (ep === "repos/BrettHamlin/fg-prot/branches/main") {
+          return {
+            exitCode: 0,
+            stdout:
+              'HTTP/2.0 200 OK\r\n\r\n{"name":"main","protected":true,"protection":{"enabled":true,"required_status_checks":{"contexts":["ci"]}}}',
+            stderr: "",
+          };
+        }
+        return { exitCode: 0, stdout: 'HTTP/2.0 200 OK\r\n\r\n{"enabled":false}', stderr: "" };
+      },
+    });
+    const protectedBranchPolicy = await protectedBranchFallbackClient.getChecksPolicy({
+      repo: "BrettHamlin/fg-prot",
+      baseBranch: "main",
+      headSha: head,
+    });
+    expect(protectedBranchPolicy.requiredPolicyResolved).toBe(false);
+
+    const brokenPage2Client = new GhPrClient({
+      runGh: (args) => {
+        const ep = args[2] ?? "";
+        if (ep.includes("/rules/branches/") && !ep.includes("page=2")) {
+          return {
+            exitCode: 0,
+            stdout:
+              'HTTP/2.0 200 OK\r\nLink: <https://api.github.com/repos/BrettHamlin/paged/rules/branches/main?per_page=100&page=2>; rel="next"\r\n\r\n[]',
+            stderr: "",
+          };
+        }
+        if (ep.includes("page=2")) {
+          return { exitCode: 1, stdout: "HTTP/2.0 500 Internal Server Error\r\n\r\n{}", stderr: "HTTP 500" };
+        }
+        if (ep.includes("/protection/required_status_checks")) {
+          return { exitCode: 1, stdout: 'HTTP/2.0 404 Not Found\r\n\r\n{"message":"Branch not protected"}', stderr: "" };
+        }
+        return { exitCode: 0, stdout: 'HTTP/2.0 200 OK\r\n\r\n{"enabled":false}', stderr: "" };
+      },
+    });
+    const brokenPage2Policy = await brokenPage2Client.getChecksPolicy({
+      repo: "BrettHamlin/paged",
+      baseBranch: "main",
+      headSha: head,
+    });
+    expect(brokenPage2Policy.requiredPolicyResolved).toBe(false);
+
+    // 5. Sol R1/R2/R3 S4 & T-fe1a189d:
+    //    - REST 429 Retry-After: 5 on /rules/branches/ sets 5_000ms policy cooldown and skips subsequent calls.
+    //    - REST 429 Retry-After: 7 on /check-runs returns pending with 7_000ms cooldown.
+    //    - REST secondary rate-limit 403 without headers stops advisory calls & sets 60_000ms cooldown.
+    //    - GraphQL HTTP 200 RATE_LIMITED sets 60_000ms cooldown on getCheckRuns.
+    //    - `gh pr view` rate-limit error returns pending + 60_000ms cooldown instead of throwing.
+    const rest429PolicyCalls: string[] = [];
+    const rest429PolicyClient = new GhPrClient({
+      runGh: (args) => {
+        const ep = args[2] ?? "";
+        rest429PolicyCalls.push(ep);
+        if (ep.includes("/rules/branches/")) {
+          return {
+            exitCode: 1,
+            stdout: 'HTTP/2.0 429 Too Many Requests\r\nRetry-After: 5\r\n\r\n{"message":"API rate limit exceeded"}',
+            stderr: "",
+          };
+        }
+        return { exitCode: 0, stdout: "HTTP/2.0 200 OK\r\n\r\n{}", stderr: "" };
+      },
+    });
+    const rest429Policy = await rest429PolicyClient.getChecksPolicy({
+      repo: "BrettHamlin/rl-429",
+      baseBranch: "main",
+      headSha: head,
+    });
+    expect(rest429Policy.requiredPolicyResolved).toBe(false);
+    expect(rest429Policy.retryAfterMs).toBe(5_000);
+    expect(rest429PolicyCalls.some((c) => c.includes("/protection/required_status_checks"))).toBe(false);
+
+    const rest429CheckRunsClient = new GhPrClient({
+      runGh: (args) => {
+        if (args[0] === "pr" && args[1] === "view") {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              headRefOid: head,
+              mergeStateStatus: "BLOCKED",
+              statusCheckRollup: [{ name: "ci", status: "COMPLETED", conclusion: "SUCCESS" }],
+            }),
+            stderr: "",
+          };
+        }
+        return {
+          exitCode: 1,
+          stdout: 'HTTP/2.0 429 Too Many Requests\r\nRetry-After: 7\r\n\r\n{"message":"API rate limit exceeded"}',
+          stderr: "",
+        };
+      },
+    });
+    const rest429CheckRunsSnap = await rest429CheckRunsClient.getCheckRuns({
+      repo: "BrettHamlin/rl-429",
+      number: 1,
+      headSha: head,
+      requiredChecks: [{ context: "ci", integrationId: 15368 }],
+    });
+    expect(rest429CheckRunsSnap.state).toBe("pending");
+    expect(rest429CheckRunsSnap.retryAfterMs).toBe(7_000);
+
+    const advisoryCalls: string[] = [];
+    const secondaryRateLimitClient = new GhPrClient({
+      runGh: (args) => {
+        const ep = args[2] ?? "";
+        advisoryCalls.push(ep);
+        if (ep.includes("/rules/branches/")) return { exitCode: 0, stdout: "HTTP/2.0 200 OK\r\n\r\n[]", stderr: "" };
+        if (ep.includes("/protection/required_status_checks")) {
+          return { exitCode: 1, stdout: 'HTTP/2.0 404 Not Found\r\n\r\n{"message":"Branch not protected"}', stderr: "" };
+        }
+        if (ep.includes("/actions/permissions")) {
+          return {
+            exitCode: 1,
+            stdout: 'HTTP/2.0 403 Forbidden\r\n\r\n{"message":"You have exceeded a secondary rate limit. Please wait a few minutes before you try again."}',
+            stderr: "",
+          };
+        }
+        return { exitCode: 0, stdout: "HTTP/2.0 200 OK\r\n\r\n{}", stderr: "" };
+      },
+    });
+    const rlAdvPolicy = await secondaryRateLimitClient.getChecksPolicy({
+      repo: "BrettHamlin/rl",
+      baseBranch: "main",
+      headSha: head,
+    });
+    expect(rlAdvPolicy.retryAfterMs).toBe(60_000);
+    expect(advisoryCalls.some((c) => c.includes("/actions/workflows"))).toBe(false);
+
+    const gqlRateLimitClient = new GhPrClient({
+      runGh: (args) => {
+        if (args[0] === "pr" && args[1] === "view") {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              headRefOid: head,
+              mergeStateStatus: "BLOCKED",
+              statusCheckRollup: [{ __typename: "StatusContext", context: "ci", state: "SUCCESS" }],
+            }),
+            stderr: "",
+          };
+        }
+        if (args[0] === "api" && args[2]?.includes("/check-runs")) {
+          return { exitCode: 0, stdout: 'HTTP/2.0 200 OK\r\n\r\n{"check_runs":[]}', stderr: "" };
+        }
+        return {
+          exitCode: 0,
+          stdout: 'HTTP/2.0 200 OK\r\n\r\n{"errors":[{"type":"RATE_LIMITED","message":"API rate limit exceeded"}]}',
+          stderr: "",
+        };
+      },
+    });
+    const gqlRlSnap = await gqlRateLimitClient.getCheckRuns({
+      repo: "BrettHamlin/rl",
+      number: 1,
+      headSha: head,
+      requiredChecks: [{ context: "ci", integrationId: 15368 }],
+    });
+    expect(gqlRlSnap.state).toBe("pending");
+    expect(gqlRlSnap.retryAfterMs).toBe(60_000);
+
+    const prViewRateLimitClient = new GhPrClient({
+      runGh: () => ({
+        exitCode: 1,
+        stdout: "",
+        stderr: "GraphQL: You have exceeded a secondary rate limit. Please wait a few minutes before you try again.",
+      }),
+    });
+    const prViewRlSnap = await prViewRateLimitClient.getCheckRuns({
+      repo: "BrettHamlin/rl",
+      number: 1,
+      headSha: head,
+    });
+    expect(prViewRlSnap.state).toBe("pending");
+    expect(prViewRlSnap.retryAfterMs).toBe(60_000);
+  });
+
+  test("Fix F (pipeline — grace window, unresolved policy, and late failing check)", async () => {
+    const otherHead = "b".repeat(40);
+    // Pipeline E2E with no configured checks: passes after emptyChecksGraceMs (NOT 30-min timeout) and merges!
     const caseDir = join(tmpDir, "fix-f-empty-checks");
     const repoDir = join(caseDir, "repo");
     const baseSha = initGitRepo(repoDir);
@@ -2522,7 +2878,7 @@ sys.exit(2)
         mcpUrl: fakeT3.mcpUrl,
         mode: "full",
       });
-      // 3. Pipeline E2E with controlled clock: grace timer MUST NOT start before headObserved and MUST NOT pass before emptyChecksGraceMs!
+      // 1. Controlled clock: grace timer MUST NOT start before headObserved and MUST NOT pass before emptyChecksGraceMs!
       let graceClock = 1_000_000;
       const graceSleeps: number[] = [];
       let headLagPolls = 0;
@@ -2586,13 +2942,11 @@ sys.exit(2)
       });
       expect(noCiFinal.status).toBe("completed");
       expect(noCiFinal.merge?.mergeCommitSha).toBe(mergeCommitSha);
-      // Poll 1 (stale head) sleeps 20s -> Poll 2 observes head at t=1_020_000 -> sleeps 20s (t=1_040_000),
-      // sleeps 20s (t=1_060_000), sleeps 20s (t=1_080_000 = 60s after headObserved) -> passes & revalidates!
       expect(graceSleeps).toEqual([20_000, 20_000, 20_000, 20_000]);
       expect(gracePassClockAtMerge).toBe(1_080_000);
       expect(headLagPolls).toBe(6);
 
-      // 4. Pipeline E2E with unresolved required-check policy (403/ambiguous 404): MUST NOT pass empty checks!
+      // 2. Unresolved required-check policy (403/ambiguous 404): MUST NOT pass empty checks!
       const stateUnknown = join(caseDir, "state-unknown-policy");
       const initUnknown = initializeRun({
         requestBytes: Buffer.from("Update docs (unknown policy).\n", "utf8"),
@@ -2647,7 +3001,7 @@ sys.exit(2)
       expect(unknownStopped.runStopped?.question).toContain("required-check policy unresolved");
       expect(unknownClock).toBe(2_120_000);
 
-      // 5. Pipeline E2E: late check appearing right before merge is caught by pre-merge recheck!
+      // 3. Late failing check appearing right before merge is caught by pre-merge recheck!
       const stateLate = join(caseDir, "state-late-check");
       const initLate = initializeRun({
         requestBytes: Buffer.from("Update docs (late check).\n", "utf8"),
@@ -2703,231 +3057,57 @@ sys.exit(2)
           ciTimeoutMs: 600_000,
         }),
       ).rejects.toBeInstanceOf(MergeChecksNotReadyError);
+    } finally {
+      fakeT3.stop();
+    }
+  });
 
-      // 6. Sol R1/R2 S1: app-bound required commit status (StatusContext) resolved via GraphQL isRequired(pullRequestNumber);
-      //    one StatusContext with isRequired=true MUST NOT satisfy two distinct app requirements for the same context name!
-      const statusCtxClient = new GhPrClient({
-        runGh: (args) => {
-          if (args[0] === "pr" && args[1] === "view") {
-            return {
-              exitCode: 0,
-              stdout: JSON.stringify({
-                headRefOid: head,
-                mergeStateStatus: "CLEAN",
-                statusCheckRollup: [{ __typename: "StatusContext", context: "ci/app-status", state: "SUCCESS" }],
-              }),
-              stderr: "",
-            };
-          }
-          if (args[0] === "api" && args[2]?.includes("/check-runs")) {
-            return { exitCode: 0, stdout: 'HTTP/2.0 200 OK\r\n\r\n{"check_runs":[]}', stderr: "" };
-          }
-          if (args[0] === "api" && args[2] === "graphql") {
-            return {
-              exitCode: 0,
-              stdout:
-                'HTTP/2.0 200 OK\r\n\r\n' +
-                JSON.stringify({
-                  data: {
-                    repository: {
-                      pullRequest: {
-                        commits: {
-                          nodes: [
-                            {
-                              commit: {
-                                oid: head,
-                                statusCheckRollup: {
-                                  contexts: {
-                                    pageInfo: { hasNextPage: false, endCursor: null },
-                                    nodes: [
-                                      {
-                                        __typename: "StatusContext",
-                                        context: "ci/app-status",
-                                        state: "SUCCESS",
-                                        isRequired: true,
-                                      },
-                                    ],
-                                  },
-                                },
-                              },
-                            },
-                          ],
-                        },
-                      },
-                    },
-                  },
-                }),
-              stderr: "",
-            };
-          }
-          return { exitCode: 0, stdout: "HTTP/2.0 200 OK\r\n\r\n{}", stderr: "" };
-        },
-      });
-      const statusCtxSnap = await statusCtxClient.getCheckRuns({
-        repo: "BrettHamlin/status-ctx",
-        number: 5,
-        headSha: head,
-        requiredChecks: [{ context: "ci/app-status", integrationId: 12345 }],
-      });
-      expect(statusCtxSnap.state).toBe("green");
-      const dualAppStatusSnap = await statusCtxClient.getCheckRuns({
-        repo: "BrettHamlin/status-ctx",
-        number: 5,
-        headSha: head,
-        requiredChecks: [
-          { context: "ci/app-status", integrationId: 12345 },
-          { context: "ci/app-status", integrationId: 67890 },
-        ],
-      });
-      expect(dualAppStatusSnap.state).toBe("pending");
-      expect(dualAppStatusSnap.missingRequiredChecks).toEqual(["ci/app-status (app 67890)"]);
-
-      // 7. Sol R1/R2 S2 & S6: paginated rulesets collect page 2 required checks & org `workflows` rules; failing page 2 keeps policy unresolved
-      const pagedRulesClient = new GhPrClient({
-        runGh: (args) => {
-          const ep = args[2] ?? "";
-          if (ep.includes("/rules/branches/") && !ep.includes("page=2")) {
-            return {
-              exitCode: 0,
-              stdout:
-                'HTTP/2.0 200 OK\r\nLink: <https://api.github.com/repos/BrettHamlin/paged/rules/branches/main?per_page=100&page=2>; rel="next"\r\n\r\n[{"type":"workflows","parameters":{"workflows":[{"path":".github/workflows/org.yml","repository_id":1}]}}]',
-              stderr: "",
-            };
-          }
-          if (ep.includes("page=2")) {
-            return {
-              exitCode: 0,
-              stdout:
-                'HTTP/2.0 200 OK\r\n\r\n[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"page2-check","integration_id":15368}]}}]',
-              stderr: "",
-            };
-          }
-          if (ep.includes("/protection/required_status_checks")) {
-            return { exitCode: 1, stdout: 'HTTP/2.0 404 Not Found\r\n\r\n{"message":"Branch not protected"}', stderr: "" };
-          }
-          return { exitCode: 0, stdout: 'HTTP/2.0 200 OK\r\n\r\n{"enabled":false}', stderr: "" };
-        },
-      });
-      const pagedPolicy = await pagedRulesClient.getChecksPolicy({
-        repo: "BrettHamlin/paged",
-        baseBranch: "main",
-        headSha: head,
-      });
-      expect(pagedPolicy.requiredPolicyResolved).toBe(true);
-      expect(pagedPolicy.requiredChecks).toEqual([{ context: "page2-check", integrationId: 15368 }]);
-      expect(pagedPolicy.requiredWorkflowCount).toBe(1);
-
-      // Sol R2 S3: fine-grained token without Administration:read gets 403 on /protection, falls back to branch metadata protected=false
-      const branchMetaFallbackClient = new GhPrClient({
-        runGh: (args) => {
-          const ep = args[2] ?? "";
-          if (ep.includes("/rules/branches/")) return { exitCode: 0, stdout: "HTTP/2.0 200 OK\r\n\r\n[]", stderr: "" };
-          if (ep.includes("/protection/required_status_checks")) {
-            return { exitCode: 1, stdout: 'HTTP/2.0 403 Forbidden\r\n\r\n{"message":"Resource not accessible by integration"}', stderr: "" };
-          }
-          if (ep === "repos/BrettHamlin/fg/branches/main") {
-            return { exitCode: 0, stdout: 'HTTP/2.0 200 OK\r\n\r\n{"name":"main","protected":false}', stderr: "" };
-          }
-          return { exitCode: 0, stdout: 'HTTP/2.0 200 OK\r\n\r\n{"enabled":false}', stderr: "" };
-        },
-      });
-      const branchMetaPolicy = await branchMetaFallbackClient.getChecksPolicy({
-        repo: "BrettHamlin/fg",
-        baseBranch: "main",
-        headSha: head,
-      });
-      expect(branchMetaPolicy.requiredPolicyResolved).toBe(true);
-      expect(branchMetaPolicy.requiredChecks).toEqual([]);
-
-      const brokenPage2Client = new GhPrClient({
-        runGh: (args) => {
-          const ep = args[2] ?? "";
-          if (ep.includes("/rules/branches/") && !ep.includes("page=2")) {
-            return {
-              exitCode: 0,
-              stdout:
-                'HTTP/2.0 200 OK\r\nLink: <https://api.github.com/repos/BrettHamlin/paged/rules/branches/main?per_page=100&page=2>; rel="next"\r\n\r\n[]',
-              stderr: "",
-            };
-          }
-          if (ep.includes("page=2")) {
-            return { exitCode: 1, stdout: "HTTP/2.0 500 Internal Server Error\r\n\r\n{}", stderr: "HTTP 500" };
-          }
-          if (ep.includes("/protection/required_status_checks")) {
-            return { exitCode: 1, stdout: 'HTTP/2.0 404 Not Found\r\n\r\n{"message":"Branch not protected"}', stderr: "" };
-          }
-          return { exitCode: 0, stdout: 'HTTP/2.0 200 OK\r\n\r\n{"enabled":false}', stderr: "" };
-        },
-      });
-      const brokenPage2Policy = await brokenPage2Client.getChecksPolicy({
-        repo: "BrettHamlin/paged",
-        baseBranch: "main",
-        headSha: head,
-      });
-      expect(brokenPage2Policy.requiredPolicyResolved).toBe(false);
-
-      // 8. Sol R1/R2 S4: REST secondary rate-limit 403 without headers stops advisory calls & sets cooldown;
-      //    GraphQL HTTP 200 RATE_LIMITED sets cooldown on getCheckRuns!
-      const advisoryCalls: string[] = [];
-      const secondaryRateLimitClient = new GhPrClient({
-        runGh: (args) => {
-          const ep = args[2] ?? "";
-          advisoryCalls.push(ep);
-          if (ep.includes("/rules/branches/")) return { exitCode: 0, stdout: "HTTP/2.0 200 OK\r\n\r\n[]", stderr: "" };
-          if (ep.includes("/protection/required_status_checks")) {
-            return { exitCode: 1, stdout: 'HTTP/2.0 404 Not Found\r\n\r\n{"message":"Branch not protected"}', stderr: "" };
-          }
-          if (ep.includes("/actions/permissions")) {
-            return {
-              exitCode: 1,
-              stdout: 'HTTP/2.0 403 Forbidden\r\n\r\n{"message":"You have exceeded a secondary rate limit. Please wait a few minutes before you try again."}',
-              stderr: "",
-            };
-          }
-          return { exitCode: 0, stdout: "HTTP/2.0 200 OK\r\n\r\n{}", stderr: "" };
-        },
-      });
-      const rlAdvPolicy = await secondaryRateLimitClient.getChecksPolicy({
-        repo: "BrettHamlin/rl",
-        baseBranch: "main",
-        headSha: head,
-      });
-      expect(rlAdvPolicy.retryAfterMs).toBe(60_000);
-      expect(advisoryCalls.some((c) => c.includes("/actions/workflows"))).toBe(false);
-
-      const gqlRateLimitClient = new GhPrClient({
-        runGh: (args) => {
-          if (args[0] === "pr" && args[1] === "view") {
-            return {
-              exitCode: 0,
-              stdout: JSON.stringify({
-                headRefOid: head,
-                mergeStateStatus: "BLOCKED",
-                statusCheckRollup: [{ __typename: "StatusContext", context: "ci", state: "SUCCESS" }],
-              }),
-              stderr: "",
-            };
-          }
-          if (args[0] === "api" && args[2]?.includes("/check-runs")) {
-            return { exitCode: 0, stdout: 'HTTP/2.0 200 OK\r\n\r\n{"check_runs":[]}', stderr: "" };
-          }
-          return {
-            exitCode: 0,
-            stdout: 'HTTP/2.0 200 OK\r\n\r\n{"errors":[{"type":"RATE_LIMITED","message":"API rate limit exceeded"}]}',
-            stderr: "",
-          };
-        },
-      });
-      const gqlRlSnap = await gqlRateLimitClient.getCheckRuns({
-        repo: "BrettHamlin/rl",
-        number: 1,
-        headSha: head,
-        requiredChecks: [{ context: "ci", integrationId: 15368 }],
-      });
-      expect(gqlRlSnap.state).toBe("pending");
-      expect(gqlRlSnap.retryAfterMs).toBe(60_000);
-
-      // 9. Controlled-clock E2E for S3 + S4 + S5 + T-68d6b509:
+  test("Fix F (pipeline — rate limits, pre-merge revalidation deadlines, and org workflows)", async () => {
+    const caseDir = join(tmpDir, "fix-f-reval-checks");
+    const repoDir = join(caseDir, "repo");
+    const baseSha = initGitRepo(repoDir);
+    runGit(["checkout", "-b", "feat/fix-f-empty"], repoDir);
+    const headSha = commitFile(repoDir, "doc.md", "docs update\n", "docs update");
+    const mergeCommitSha = "f".repeat(40);
+    const fakeT3 = startFakeT3Server({
+      outputHandler: (args) => {
+        const title = String(args.title ?? "");
+        if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+          return { status: "no_contract", oracle_command: null, rules: [], reason: "Docs only." };
+        }
+        return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: headSha, findings: [] };
+      },
+    });
+    const noCiPrClient: PrClient = {
+      ...new FakePrClient(),
+      async findExistingPr() {
+        return null;
+      },
+      async createPr(input) {
+        return { number: 7, url: `https://github.com/${input.repo}/pull/7`, state: "OPEN", headSha };
+      },
+      async updatePr(input) {
+        return { number: input.number, url: `https://github.com/${input.repo}/pull/${input.number}`, state: "OPEN", headSha };
+      },
+      async getPr(query) {
+        return { number: query.number, url: `https://github.com/${query.repo}/pull/${query.number}`, state: "OPEN", headSha };
+      },
+      async getChecksPolicy(): Promise<RepoChecksPolicy> {
+        return {
+          requiredChecks: [],
+          requiredPolicyResolved: true,
+          actionsEnabled: false,
+          activeWorkflowCount: 0,
+        };
+      },
+      async getCheckRuns(query): Promise<PrChecksSnapshot> {
+        return evaluateStatusCheckRollup([], query.headSha, query.headSha, {
+          requiredChecks: query.requiredChecks,
+        });
+      },
+    };
+    try {
+      // 1. Controlled-clock E2E for S3 + S4 + S5 + T-68d6b509:
       //    - Policy Retry-After sleeps >= 5_000ms BEFORE retry & BEFORE getCheckRuns
       //    - Fine-grained token (requiredPolicyResolved=false) with green visible check + CLEAN passes ci_wait
       //    - Pre-merge revalidation sees pending -> returns to ci_wait -> waits -> fresh green pre-merge revalidation -> THEN merge!
@@ -3022,9 +3202,6 @@ sys.exit(2)
       });
       expect(s3s5Final.status).toBe("completed");
       expect(s3s5Final.merge?.mergeCommitSha).toBe(mergeCommitSha);
-      // Exact sequence: policy:1 (429 Retry-After 5000) -> sleep 5000 -> policy:2 -> ci:green ->
-      // pre-merge reval:pending -> sleep 1000 -> rewait:pending -> sleep 1000 -> ci:green ->
-      // fresh pre-merge reval:green -> merge!
       expect(s3s5Timeline).toEqual([
         "policy:1@4000000",
         "sleep:5000",
@@ -3043,9 +3220,59 @@ sys.exit(2)
         "merge@4007000",
       ]);
 
-      // 10. Sol R2 S5 + S6:
-      //     (a) Repeated pre-merge pending / ci_wait green oscillation stops at shared revalidationDeadlineMs!
-      //     (b) Org `workflows` ruleset (requiredWorkflowCount > 0) blocks empty rollup pass after grace window!
+      // 5. Sol R2/R3 S4 + S5 + S6:
+      //    (a) Shortened rate-limit cooldown MUST stop at deadline without issuing a second request!
+      //    (b) Repeated pre-merge pending / ci_wait green oscillation stops at shared revalidationDeadlineMs!
+      //    (c) Pre-merge revalidation call finishing AFTER shared deadline MUST stop instead of merging!
+      //    (d) Org `workflows` ruleset (requiredWorkflowCount > 0) blocks empty rollup pass after grace window!
+      const stateRlDeadline = join(caseDir, "state-rl-deadline");
+      const initRlDeadline = initializeRun({
+        requestBytes: Buffer.from("Test S4 shortened cooldown.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/rl-deadline",
+        baseSha,
+        baseBranch: "main",
+        proofCommands: ["true"],
+        projectId: "proj-rl-dl",
+        stateDir: stateRlDeadline,
+        mcpUrl: fakeT3.mcpUrl,
+        mode: "full",
+      });
+      let rlDlClock = 4_500_000;
+      let rlDlPolicyCalls = 0;
+      const rlDlStopped = await runPipeline(initRlDeadline.runId, {
+        stateDir: stateRlDeadline,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        issueFiler: new InMemoryIssueFiler(),
+        prClient: {
+          ...noCiPrClient,
+          async getChecksPolicy(): Promise<RepoChecksPolicy> {
+            rlDlPolicyCalls += 1;
+            return { requiredChecks: [], requiredPolicyResolved: false, retryAfterMs: 60_000, diagnostic: "429" };
+          },
+        },
+        mergeRunner: {
+          async mergePr() {
+            throw new Error("must not merge after shortened cooldown reaches deadline");
+          },
+        },
+        pushBranch: () => undefined,
+        buildRunner: () => ({ headSha, branch: "feat/fix-f-empty", baseBranch: "main" }),
+        integrityScanner: () => ({ flags: [] }),
+        nowMsFn: () => rlDlClock,
+        sleepMsFn: async (ms) => {
+          rlDlClock += ms;
+        },
+        ciPollIntervalMs: 1_000,
+        emptyChecksGraceMs: 60_000,
+        ciTimeoutMs: 10_000,
+      });
+      expect(rlDlStopped.status).toBe("stopped");
+      expect(rlDlStopped.runStopped?.stopReason).toBe("ci_wait_timeout");
+      expect(rlDlPolicyCalls).toBe(1);
+      expect(rlDlClock).toBe(4_510_000);
+
       const stateOsc = join(caseDir, "state-osc-deadline");
       const initOsc = initializeRun({
         requestBytes: Buffer.from("Test S5 oscillation deadline.\n", "utf8"),
@@ -3109,6 +3336,76 @@ sys.exit(2)
       expect(oscStopped.status).toBe("stopped");
       expect(oscStopped.runStopped?.stopReason).toBe("ci_wait_timeout");
       expect(oscClock).toBe(5_030_000);
+
+      // R3 S5: pre-merge revalidation call finishing AFTER shared deadline MUST stop instead of merging!
+      const stateLateFinish = join(caseDir, "state-late-reval-finish");
+      const initLateFinish = initializeRun({
+        requestBytes: Buffer.from("Test S5 slow pre-merge check.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/slow-reval",
+        baseSha,
+        baseBranch: "main",
+        proofCommands: ["true"],
+        projectId: "proj-slow-reval",
+        stateDir: stateLateFinish,
+        mcpUrl: fakeT3.mcpUrl,
+        mode: "full",
+      });
+      let slowClock = 5_500_000;
+      let slowStageInMerge = false;
+      let slowRevalCount = 0;
+      const slowStopped = await runPipeline(initLateFinish.runId, {
+        stateDir: stateLateFinish,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        issueFiler: new InMemoryIssueFiler(),
+        prClient: {
+          ...noCiPrClient,
+          async getCheckRuns(query): Promise<PrChecksSnapshot> {
+            if (slowStageInMerge) {
+              slowRevalCount += 1;
+              if (slowRevalCount === 1) {
+                return evaluateStatusCheckRollup(
+                  [{ name: "late", status: "IN_PROGRESS", conclusion: null }],
+                  query.headSha,
+                  query.headSha,
+                  { mergeStateStatus: "BLOCKED" },
+                );
+              }
+              // Second pre-merge check starts before deadline (at +10s of 20s) but finishes past deadline (+25s)!
+              slowClock += 15_000;
+            }
+            return evaluateStatusCheckRollup(
+              [{ name: "ci", status: "COMPLETED", conclusion: "SUCCESS" }],
+              query.headSha,
+              query.headSha,
+              { mergeStateStatus: "CLEAN" },
+            );
+          },
+        },
+        mergeRunner: {
+          async mergePr() {
+            throw new Error("must not merge when pre-merge check finishes past revalidation deadline");
+          },
+        },
+        pushBranch: () => undefined,
+        buildRunner: () => ({ headSha, branch: "feat/fix-f-empty", baseBranch: "main" }),
+        integrityScanner: () => ({ flags: [] }),
+        onCheckpoint: (pt) => {
+          if (pt === "before_stage:merge" || pt === "after_stage:ci_wait") slowStageInMerge = true;
+          if (pt === "before_stage:ci_wait") slowStageInMerge = false;
+        },
+        nowMsFn: () => slowClock,
+        sleepMsFn: async (ms) => {
+          slowClock += ms;
+        },
+        ciPollIntervalMs: 10_000,
+        emptyChecksGraceMs: 60_000,
+        ciTimeoutMs: 20_000,
+      });
+      expect(slowStopped.status).toBe("stopped");
+      expect(slowStopped.runStopped?.stopReason).toBe("ci_wait_timeout");
+      expect(slowClock).toBe(5_525_000);
 
       const stateOrgWf = join(caseDir, "state-org-wf");
       const initOrgWf = initializeRun({

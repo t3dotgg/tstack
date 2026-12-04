@@ -2439,54 +2439,48 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
             let checksPolicy: RepoChecksPolicy | undefined;
             let headObservedAtMs: number | undefined;
             let lastSnapSummary = "Waiting for status checks.";
+            let lastPolicyNote = "";
             let lastSnapChecks: ReadonlyArray<{ readonly name: string; readonly status: string; readonly conclusion?: string | null; readonly url?: string }> = [];
             let lastSnapFailing: ReadonlyArray<string> = [];
+            const stopCiTimeout = (
+              summary: string,
+              policyNote: string,
+              checks: ReadonlyArray<{ readonly name: string; readonly status: string; readonly conclusion?: string | null; readonly url?: string }>,
+              failingChecks: ReadonlyArray<string>,
+            ): { readonly ok: false; readonly stoppedState: RunState } => {
+              const attempt = replayJournal(runPaths.journalPath).state.ciChecks.length + 1;
+              append("ci_check_recorded", "ci_wait", `${runId}:ci:${attempt}`, {
+                attempt,
+                prNumber: prInfo.number,
+                headSha,
+                status: "timed_out",
+                checks,
+                failingChecks,
+                summary: `CI wait timed out after ${ciTimeoutMs}ms: ${summary}${policyNote}`,
+              });
+              return {
+                ok: false,
+                stoppedState: stopRun(
+                  "ci_wait",
+                  "ci_wait_timeout",
+                  `CI checks on PR #${prInfo.number} (${prInfo.url}) timed out after ${ciTimeoutMs}ms on head ${headSha.slice(0, 12)}${policyNote}. Leaving PR open for owner inspection.`,
+                  { prNumber: prInfo.number, prUrl: prInfo.url, headSha },
+                ),
+              };
+            };
+            let polledOnce = false;
             while (true) {
-              if (sharedDeadlineMs !== undefined && clockNow() >= deadline) {
-                const attempt = replayJournal(runPaths.journalPath).state.ciChecks.length + 1;
-                append("ci_check_recorded", "ci_wait", `${runId}:ci:${attempt}`, {
-                  attempt,
-                  prNumber: prInfo.number,
-                  headSha,
-                  status: "timed_out",
-                  checks: lastSnapChecks,
-                  failingChecks: lastSnapFailing,
-                  summary: `CI wait timed out after ${ciTimeoutMs}ms: ${lastSnapSummary}`,
-                });
-                return {
-                  ok: false,
-                  stoppedState: stopRun(
-                    "ci_wait",
-                    "ci_wait_timeout",
-                    `CI checks on PR #${prInfo.number} (${prInfo.url}) timed out after ${ciTimeoutMs}ms on head ${headSha.slice(0, 12)}. Leaving PR open for owner inspection.`,
-                    { prNumber: prInfo.number, prUrl: prInfo.url, headSha },
-                  ),
-                };
+              if ((polledOnce || sharedDeadlineMs !== undefined) && clockNow() >= deadline) {
+                return stopCiTimeout(lastSnapSummary, lastPolicyNote, lastSnapChecks, lastSnapFailing);
               }
+              polledOnce = true;
               if (prClient.getChecksPolicy && (!checksPolicy || !checksPolicy.requiredPolicyResolved)) {
                 checksPolicy = await prClient.getChecksPolicy({ repo, baseBranch, headSha });
                 if (checksPolicy.retryAfterMs !== undefined) {
                   lastSnapSummary = `Rate-limited resolving required-check policy (${checksPolicy.diagnostic ?? "Retry-After"}).`;
+                  lastPolicyNote = ` (${lastSnapSummary})`;
                   if (clockNow() >= deadline) {
-                    const attempt = replayJournal(runPaths.journalPath).state.ciChecks.length + 1;
-                    append("ci_check_recorded", "ci_wait", `${runId}:ci:${attempt}`, {
-                      attempt,
-                      prNumber: prInfo.number,
-                      headSha,
-                      status: "timed_out",
-                      checks: lastSnapChecks,
-                      failingChecks: lastSnapFailing,
-                      summary: `CI wait timed out after ${ciTimeoutMs}ms: ${lastSnapSummary}`,
-                    });
-                    return {
-                      ok: false,
-                      stoppedState: stopRun(
-                        "ci_wait",
-                        "ci_wait_timeout",
-                        `CI checks on PR #${prInfo.number} (${prInfo.url}) timed out after ${ciTimeoutMs}ms on head ${headSha.slice(0, 12)} (${lastSnapSummary}). Leaving PR open for owner inspection.`,
-                        { prNumber: prInfo.number, prUrl: prInfo.url, headSha },
-                      ),
-                    };
+                    return stopCiTimeout(lastSnapSummary, lastPolicyNote, lastSnapChecks, lastSnapFailing);
                   }
                   const cooldownMs = Math.min(
                     Math.max(ciPollIntervalMs, checksPolicy.retryAfterMs),
@@ -2509,26 +2503,9 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                 headObservedAtMs = clockNow();
               }
               if (snap.retryAfterMs !== undefined) {
+                lastPolicyNote = "";
                 if (clockNow() >= deadline) {
-                  const attempt = replayJournal(runPaths.journalPath).state.ciChecks.length + 1;
-                  append("ci_check_recorded", "ci_wait", `${runId}:ci:${attempt}`, {
-                    attempt,
-                    prNumber: prInfo.number,
-                    headSha,
-                    status: "timed_out",
-                    checks: snap.checks,
-                    failingChecks: snap.failingChecks,
-                    summary: `CI wait timed out after ${ciTimeoutMs}ms: ${snap.summary}`,
-                  });
-                  return {
-                    ok: false,
-                    stoppedState: stopRun(
-                      "ci_wait",
-                      "ci_wait_timeout",
-                      `CI checks on PR #${prInfo.number} (${prInfo.url}) timed out after ${ciTimeoutMs}ms on head ${headSha.slice(0, 12)}. Leaving PR open for owner inspection.`,
-                      { prNumber: prInfo.number, prUrl: prInfo.url, headSha },
-                    ),
-                  };
+                  return stopCiTimeout(snap.summary, "", snap.checks, snap.failingChecks);
                 }
                 const cooldownMs = Math.min(
                   Math.max(ciPollIntervalMs, snap.retryAfterMs),
@@ -2547,6 +2524,13 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
               const policyBlocksEmptyPass =
                 Boolean(prClient.getChecksPolicy) &&
                 (checksPolicy?.requiredPolicyResolved !== true || requiredWorkflowCount > 0);
+              const policyBlocked = snap.checks.length > 0 ? policyBlocksNonEmptyGreen : policyBlocksEmptyPass;
+              lastPolicyNote =
+                requiredWorkflowCount > 0
+                  ? ` (${requiredWorkflowCount} required org workflow(s) configured)`
+                  : policyBlocked
+                    ? ` (required-check policy unresolved: ${checksPolicy?.diagnostic ?? "unknown"})`
+                    : "";
               if (snap.state === "failed") {
                 finalSnap = snap;
                 break;
@@ -2586,32 +2570,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                 break;
               }
               if (clockNow() >= deadline) {
-                const attempt = replayJournal(runPaths.journalPath).state.ciChecks.length + 1;
-                const policyBlocked = snap.checks.length > 0 ? policyBlocksNonEmptyGreen : policyBlocksEmptyPass;
-                const policyNote =
-                  requiredWorkflowCount > 0
-                    ? ` (${requiredWorkflowCount} required org workflow(s) configured)`
-                    : policyBlocked
-                      ? ` (required-check policy unresolved: ${checksPolicy?.diagnostic ?? "unknown"})`
-                      : "";
-                append("ci_check_recorded", "ci_wait", `${runId}:ci:${attempt}`, {
-                  attempt,
-                  prNumber: prInfo.number,
-                  headSha,
-                  status: "timed_out",
-                  checks: snap.checks,
-                  failingChecks: snap.failingChecks,
-                  summary: `CI wait timed out after ${ciTimeoutMs}ms: ${snap.summary}${policyNote}`,
-                });
-                return {
-                  ok: false,
-                  stoppedState: stopRun(
-                    "ci_wait",
-                    "ci_wait_timeout",
-                    `CI checks on PR #${prInfo.number} (${prInfo.url}) timed out after ${ciTimeoutMs}ms on head ${headSha.slice(0, 12)}${policyNote}. Leaving PR open for owner inspection.`,
-                    { prNumber: prInfo.number, prUrl: prInfo.url, headSha },
-                  ),
-                };
+                return stopCiTimeout(snap.summary, lastPolicyNote, snap.checks, snap.failingChecks);
               }
               const nextSleepMs = Math.min(ciPollIntervalMs, Math.max(0, deadline - clockNow()));
               if (nextSleepMs > 0) {
@@ -2773,6 +2732,11 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                   baseBranch,
                   headSha: currentHeadSha,
                 });
+                if (revalidationDeadlineMs !== undefined && clockNow() >= revalidationDeadlineMs) {
+                  return stopRevalidationTimeout(
+                    `revalidation deadline elapsed during pre-merge policy lookup (${preMergePolicy.diagnostic ?? "policy"})`,
+                  );
+                }
                 if (preMergePolicy.retryAfterMs !== undefined) {
                   revalidationDeadlineMs ??= clockNow() + ciTimeoutMs;
                   if (clockNow() >= revalidationDeadlineMs) {
@@ -2796,6 +2760,11 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                   headSha: currentHeadSha,
                   requiredChecks: preMergePolicy.requiredChecks,
                 });
+                if (revalidationDeadlineMs !== undefined && clockNow() >= revalidationDeadlineMs) {
+                  return stopRevalidationTimeout(
+                    `revalidation deadline elapsed during pre-merge check (${preMergeSnap.summary})`,
+                  );
+                }
                 if (preMergeSnap.retryAfterMs !== undefined) {
                   revalidationDeadlineMs ??= clockNow() + ciTimeoutMs;
                   if (clockNow() >= revalidationDeadlineMs) {

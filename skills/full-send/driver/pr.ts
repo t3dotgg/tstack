@@ -444,8 +444,29 @@ export function evaluateStatusCheckRollup(
   const allEntries = [...checkEntries, ...normalizedAppRuns];
   const consumedStatusContextIndices = new Set<number>();
 
+  const reqKeysByContext = new Map<string, Set<string>>();
+  for (const req of requiredChecks) {
+    const ctx = req.context.trim();
+    if (!ctx) continue;
+    const key =
+      typeof req.integrationId === "number" && Number.isInteger(req.integrationId)
+        ? String(req.integrationId)
+        : "*";
+    let set = reqKeysByContext.get(ctx);
+    if (!set) {
+      set = new Set<string>();
+      reqKeysByContext.set(ctx, set);
+    }
+    set.add(key);
+  }
+  const prMergeStateReady =
+    mergeStateStatus !== undefined && PR_READY_MERGE_STATES.has(mergeStateStatus);
+
   // Match exact-appId and unpinned requirements first so app-pinned StatusContext fallback
-  // consumes each distinct StatusContext entry at most once (1 StatusContext cannot satisfy 2 distinct apps).
+  // consumes each distinct StatusContext entry at most once. When >1 distinct source rules
+  // require the same context name (e.g., two apps, or an app rule plus an unpinned rule),
+  // StatusContext.isRequired cannot distinguish which rule it satisfied, so only allow the
+  // StatusContext fallback if GitHub's PR mergeStateStatus confirms readiness.
   const orderedRequired = [
     ...requiredChecks.filter((r) => typeof r.integrationId === "number" && Number.isInteger(r.integrationId)),
     ...requiredChecks.filter((r) => typeof r.integrationId !== "number" || !Number.isInteger(r.integrationId)),
@@ -463,10 +484,7 @@ export function evaluateStatusCheckRollup(
       const exactAppMatches = allEntries.filter((c) => c.name === context && c.appId === req.integrationId);
       if (exactAppMatches.length > 0) {
         matchingEntries = exactAppMatches;
-      } else {
-        // GitHub's GraphQL StatusContext.isRequired(pullRequestNumber) enforces the exact required app/creator
-        // identity for app-bound commit statuses, but exposes no integer appId. Consume at most one unconsumed
-        // required StatusContext per distinct app-bound requirement for the same context name.
+      } else if ((reqKeysByContext.get(context)?.size ?? 0) === 1 || prMergeStateReady) {
         const idx = allEntries.findIndex(
           (c, i) =>
             !consumedStatusContextIndices.has(i) &&
@@ -480,6 +498,8 @@ export function evaluateStatusCheckRollup(
         } else {
           matchingEntries = [];
         }
+      } else {
+        matchingEntries = [];
       }
     }
 
@@ -499,15 +519,9 @@ export function evaluateStatusCheckRollup(
         (c.status === "COMPLETED" &&
           c.conclusion !== null &&
           c.conclusion !== undefined &&
-          (FAILING_CONCLUSIONS.has(c.conclusion) || c.conclusion === "SKIPPED" || !PASSING_CONCLUSIONS.has(c.conclusion))),
+          (FAILING_CONCLUSIONS.has(c.conclusion) || !PASSING_CONCLUSIONS.has(c.conclusion))),
     );
-    const allSkipped = matchingEntries.every(
-      (c) => c.status === "COMPLETED" && c.conclusion === "SKIPPED",
-    );
-    if (allSkipped) {
-      const skippedMsg = `${label} (REQUIRED_SKIPPED)`;
-      if (!failingChecks.includes(skippedMsg)) failingChecks.push(skippedMsg);
-    } else if (anyPending) {
+    if (anyPending) {
       hasPending = true;
     } else if (anyFailing) {
       const failMsg = `${label} (REQUIRED_FAILED)`;
@@ -1170,26 +1184,14 @@ export class GhPrClient implements PrClient {
           bObj.protected === true &&
           typeof bObj.protection === "object" &&
           bObj.protection !== null &&
-          !Array.isArray(bObj.protection)
+          !Array.isArray(bObj.protection) &&
+          (bObj.protection as Record<string, unknown>).enabled === false
         ) {
-          const pObj = bObj.protection as Record<string, unknown>;
-          if (pObj.enabled === false) {
-            protectionResolved = true;
-          } else if (
-            typeof pObj.required_status_checks === "object" &&
-            pObj.required_status_checks !== null &&
-            !Array.isArray(pObj.required_status_checks)
-          ) {
-            const rsc = pObj.required_status_checks as Record<string, unknown>;
-            const ctxs = Array.isArray(rsc.contexts) ? rsc.contexts : [];
-            for (const ctx of ctxs) {
-              if (typeof ctx === "string" && ctx.trim()) {
-                required.push({ context: ctx.trim(), integrationId: null });
-              }
-            }
-            protectionResolved = true;
-          }
+          protectionResolved = true;
         }
+        // When `protected === true` and protection is enabled, /branches/{base} omits app/source
+        // bindings for required status checks — keep `protectionResolved = false` so app bindings
+        // are never downgraded to unpinned contexts.
       }
     }
 
@@ -1256,9 +1258,18 @@ export class GhPrClient implements PrClient {
       "headRefOid,mergeStateStatus,statusCheckRollup",
     ]);
     if (res.exitCode !== 0) {
-      throw new Error(
-        `gh pr view #${query.number} checks failed (exit ${res.exitCode}): ${(res.stderr || res.stdout).trim()}`,
-      );
+      const errDetail = (res.stderr || res.stdout).trim();
+      if (/\b(?:rate limit|secondary rate limit|abuse detection)\b/iu.test(errDetail)) {
+        return {
+          headSha: query.headSha,
+          state: "pending",
+          checks: [],
+          failingChecks: [],
+          retryAfterMs: DEFAULT_SECONDARY_RATE_LIMIT_MS,
+          summary: `gh pr view #${query.number} checks rate-limited; honoring cooldown.`,
+        };
+      }
+      throw new Error(`gh pr view #${query.number} checks failed (exit ${res.exitCode}): ${errDetail}`);
     }
     const parsed = JSON.parse(res.stdout) as {
       headRefOid?: unknown;
