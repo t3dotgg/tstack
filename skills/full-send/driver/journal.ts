@@ -2572,6 +2572,8 @@ export function replayJournal(journalPath: string): ReplayResult {
           const isTransientStop =
             stopReason === "stalled_on_approval" ||
             stopReason === "wait_timeout" ||
+            stopReason === "checker_runaway" ||
+            stopReason === "checker_cap_cleanup_pending" ||
             stopReason === "approval_required" ||
             stopReason === "token_expired" ||
             stopReason === "ci_wait_timeout" ||

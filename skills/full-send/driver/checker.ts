@@ -88,6 +88,36 @@ export class CheckerRunawayError extends Error {
   }
 }
 
+export class CheckerCapCleanupError extends Error {
+  readonly role: CheckerRole;
+  readonly threadId: string;
+  readonly projectId?: string;
+  readonly interruptError?: string;
+  readonly cleanupError?: string;
+  readonly question: string;
+
+  constructor(init: {
+    readonly role: CheckerRole;
+    readonly threadId: string;
+    readonly projectId?: string;
+    readonly interruptError?: string;
+    readonly cleanupError?: string;
+  }) {
+    const question =
+      `Capped checker '${init.role}' thread '${init.threadId}' could not be confirmed stopped before launching retry ` +
+      `(interruptError=${init.interruptError ?? "unknown"}, cleanupError=${init.cleanupError ?? "unknown"}). ` +
+      `Verify T3 Code connectivity or stop thread '${init.threadId}', then run \`fullsend resume <run-id>\` to reconcile and retry.`;
+    super(question);
+    this.name = "CheckerCapCleanupError";
+    this.role = init.role;
+    this.threadId = init.threadId;
+    this.projectId = init.projectId;
+    this.interruptError = init.interruptError;
+    this.cleanupError = init.cleanupError;
+    this.question = question;
+  }
+}
+
 export interface IsolatedCheckout {
   readonly checkoutDir: string;
   readonly commitSha: string;
@@ -1619,6 +1649,19 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
         elapsedMs: err.elapsedMs,
       };
     }
+  }
+
+  // Require confirmed thread interruption OR confirmed project deletion on attempt 1 BEFORE
+  // launching attempt 2 so two attempts of the same checker never run concurrently on T3.
+  const settledAttempt1 = lookupExistingChecker(journalPath, attempt1Cid);
+  if (settledAttempt1?.status === "capped" && !settledAttempt1.interrupted && !settledAttempt1.cleanedUp) {
+    throw new CheckerCapCleanupError({
+      role,
+      threadId: settledAttempt1.threadId ?? firstCap.threadId,
+      projectId: settledAttempt1.projectId,
+      interruptError: settledAttempt1.interruptError,
+      cleanupError: settledAttempt1.cleanupDeferredError,
+    });
   }
 
   const existingAttempt2 = lookupExistingChecker(journalPath, attempt2Cid);

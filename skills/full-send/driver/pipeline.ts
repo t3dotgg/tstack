@@ -8,6 +8,7 @@ import {
   buildOwnerClarificationsSection,
 } from "./brief.ts";
 import {
+  CheckerCapCleanupError,
   CheckerRunawayError,
   createIsolatedCheckout,
   reconcileAllPendingCappedCheckers,
@@ -1186,6 +1187,7 @@ const AUTO_RESUMABLE_STOP_REASONS = new Set([
   "stalled_on_approval",
   "wait_timeout",
   "checker_runaway",
+  "checker_cap_cleanup_pending",
   "approval_required",
   "token_expired",
   "ci_wait_timeout",
@@ -3801,6 +3803,15 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           ...(err.runId ? { threadRunId: err.runId } : {}),
           pendingRequestCount: err.pendingRequestCount,
           ...(err.threadStatus ? { threadStatus: err.threadStatus } : {}),
+        });
+      }
+      if (err instanceof CheckerCapCleanupError) {
+        return stopRun(currentStage, "checker_cap_cleanup_pending", err.question, {
+          role: err.role,
+          threadId: err.threadId,
+          ...(err.projectId ? { projectId: err.projectId } : {}),
+          ...(err.interruptError ? { interruptError: err.interruptError } : {}),
+          ...(err.cleanupError ? { cleanupError: err.cleanupError } : {}),
         });
       }
       if (err instanceof CheckerRunawayError) {

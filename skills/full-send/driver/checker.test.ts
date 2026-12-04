@@ -2376,6 +2376,171 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
           expect(waitCalls).toBe(2);
         }
 
+        // S1c-completed-at-deadline (R5 #1): Deadline sample reporting status='completed' with unchanged itemCount
+        // MUST get ONE output fetch within the remaining wall budget to retrieve accepted output!
+        {
+          let compNow = 76_900;
+          let waitCalls = 0;
+          const res = await waitWithStallDetection(
+            {
+              async callTool(name) {
+                if (name === "t3_thread_wait") {
+                  waitCalls += 1;
+                  if (waitCalls === 1) {
+                    compNow += 60;
+                    return { timedOut: true, runId: "r-comp", status: "running" };
+                  }
+                  return { threadId: "t-comp", runId: "r-comp", status: "completed", timedOut: false, output: { ok: "completed-fetch" } };
+                }
+                return {
+                  thread: { status: "completed", latestRunId: "r-comp", activeRunId: null, pendingRequestCount: 0, itemCount: 1 },
+                };
+              },
+            },
+            {
+              threadId: "t-comp",
+              pollCapMs: 60,
+              pollBackoffMs: 0,
+              noProgressTimeoutMs: 60,
+              wallTimeoutMs: 200,
+              initialLastItemCount: 1,
+              now: () => compNow,
+            },
+          );
+          expect(res.output).toEqual({ ok: "completed-fetch" });
+          expect(waitCalls).toBe(2);
+
+          // If that single output fetch STILL times out without output, no_progress fires immediately (no loop)!
+          let compMissingNow = 76_950;
+          let missingWaitCalls = 0;
+          let missingErr: unknown;
+          try {
+            await waitWithStallDetection(
+              {
+                async callTool(name) {
+                  if (name === "t3_thread_wait") {
+                    missingWaitCalls += 1;
+                    if (missingWaitCalls === 1) compMissingNow += 60;
+                    return { timedOut: true, runId: "r-comp-miss", status: "completed" };
+                  }
+                  return {
+                    thread: { status: "completed", latestRunId: "r-comp-miss", activeRunId: null, pendingRequestCount: 0, itemCount: 1 },
+                  };
+                },
+              },
+              {
+                threadId: "t-comp-miss",
+                pollCapMs: 60,
+                pollBackoffMs: 0,
+                noProgressTimeoutMs: 60,
+                wallTimeoutMs: 200,
+                initialLastItemCount: 1,
+                now: () => compMissingNow,
+              },
+            );
+          } catch (err) {
+            missingErr = err;
+          }
+          expect(missingWaitCalls).toBe(2);
+          expect(missingErr).toBeInstanceOf(CheckerCapExceededError);
+          expect((missingErr as InstanceType<typeof CheckerCapExceededError>).capKind).toBe("no_progress");
+        }
+
+        // R5 #2: When BOTH t3_thread_interrupt AND t3_project_delete fail on attempt 1, MUST refuse
+        // launching attempt 2 (throwing CheckerCapCleanupError) and leave attempt 1 resumable until reconciled!
+        {
+          const { CheckerCapCleanupError } = await import("./checker.ts");
+          let bothFailNow = 77_200;
+          const bothFailBrief = assembleBrief({
+            runDir: run.runDir,
+            expectedRequestSha256: run.requestSha256,
+            role: "reviewer",
+            briefId: "fixd-r5-both-stop-and-delete-fail",
+            baseSha,
+            headSha,
+          });
+          const bothFailCid1 = "fullsend:fs-fixd-caps:checker:reviewer:fixd-r5-both-stop-and-delete-fail";
+          const bothFailCid2 = `${bothFailCid1}:cap-retry-2`;
+          fakeT3.injectFault("t3_thread_wait", {
+            kind: "wait_timeout",
+            remaining: 20,
+            match: (_args, thread) =>
+              Boolean(thread?.title.includes("fixd-r5-both-stop-and-delete-fail") && !thread.title.endsWith("-a2")),
+          });
+          const launchesBeforeBothFail = fakeT3.launchedThreads.length;
+          const bothFailClient: McpToolCaller = {
+            async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
+              if (name === "t3_thread_wait") {
+                bothFailNow += Number(args.timeoutMs ?? 25);
+              }
+              if (name === "t3_thread_interrupt") {
+                throw new Error("interrupt outage");
+              }
+              if (name === "t3_project_delete") {
+                throw new Error("delete outage");
+              }
+              return rawClient.callTool<T>(name, args);
+            },
+          };
+          await expect(
+            runChecker({
+              runId: "fs-fixd-caps",
+              runDir: run.runDir,
+              repoRoot: repoDir,
+              role: "reviewer",
+              commitSha: headSha,
+              baseSha,
+              brief: bothFailBrief,
+              lock,
+              capabilities: DEFAULT_FAKE_CAPABILITIES,
+              client: bothFailClient,
+              clientRequestId: bothFailCid1,
+              waitPollTimeoutMs: 25,
+              noProgressTimeoutMs: 60,
+              wallTimeoutMs: 500,
+              now: () => bothFailNow,
+              sleep: async (ms) => {
+                bothFailNow += ms;
+              },
+            }),
+          ).rejects.toThrow(CheckerCapCleanupError);
+          // Strictly ONLY attempt 1 was launched (attempt 2 refused while attempt 1 is still potentially running!).
+          expect(fakeT3.launchedThreads.length).toBe(launchesBeforeBothFail + 1);
+          const midBothFail = replayJournal(run.journalPath).state.checkers[bothFailCid1]!;
+          expect(midBothFail.status).toBe("capped");
+          expect(midBothFail.interrupted).toBe(false);
+          expect(midBothFail.cleanedUp).toBe(false);
+          expect(fakeT3.projects.size).toBe(2); // bystander + attempt 1
+
+          // Once T3 recovers, resume reconciles attempt 1 (interrupts + deletes project) and completes attempt 2!
+          const recoveredBothFail = await runChecker({
+            runId: "fs-fixd-caps",
+            runDir: run.runDir,
+            repoRoot: repoDir,
+            role: "reviewer",
+            commitSha: headSha,
+            baseSha,
+            brief: bothFailBrief,
+            lock,
+            capabilities: DEFAULT_FAKE_CAPABILITIES,
+            client: rawClient,
+            clientRequestId: bothFailCid1,
+            waitPollTimeoutMs: 25,
+            noProgressTimeoutMs: 60,
+            wallTimeoutMs: 500,
+            now: () => bothFailNow,
+            sleep: async (ms) => {
+              bothFailNow += ms;
+            },
+          });
+          expect(recoveredBothFail.clientRequestId).toBe(bothFailCid2);
+          expect(recoveredBothFail.output).toEqual(validReviewerOut);
+          const afterBothFail = replayJournal(run.journalPath).state.checkers[bothFailCid1]!;
+          expect(afterBothFail.interrupted).toBe(true);
+          expect(afterBothFail.cleanedUp).toBe(true);
+          expect([...fakeT3.projects.keys()]).toEqual([bystanderProj.id]);
+        }
+
         // S1d (R2 #2): Wall deadline beats stalled_on_approval AND covers paginated verifySingleAcceptedSubmission reads!
         {
           let stallAtWallNow = 77_000;

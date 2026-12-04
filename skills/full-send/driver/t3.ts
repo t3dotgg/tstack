@@ -1191,13 +1191,19 @@ export async function waitWithStallDetection(
     });
   };
 
+  let completedOutputFetchAttempted = false;
+  let forceCompletedFetchOnce = false;
+
   while (true) {
     if (params.signal?.aborted) {
       throw buildWaitAbortedError(params.signal, params.threadId, params.stage);
     }
     checkWallCap();
     let skipNoProgressRaceOnce = false;
-    if (noProgressTimeoutMs !== undefined && now() >= lastProgressAt + noProgressTimeoutMs) {
+    if (forceCompletedFetchOnce) {
+      skipNoProgressRaceOnce = true;
+      forceCompletedFetchOnce = false;
+    } else if (noProgressTimeoutMs !== undefined && now() >= lastProgressAt + noProgressTimeoutMs) {
       // Sample progress once before enforcing no_progress (e.g. after reattach following a pause).
       let preInspect: ThreadReadInspection = { pendingRequestCount: 0, inspected: false };
       try {
@@ -1239,8 +1245,10 @@ export async function waitWithStallDetection(
         // instead of falsely declaring no_progress, while preserving the original wallDeadline.
         lastObservedItemCount = preInspect.itemCount;
         lastProgressAt = now();
+        completedOutputFetchAttempted = false;
         params.onProgress?.({ itemCount: lastObservedItemCount, observedAtMs: lastProgressAt });
-      } else if (preStatus === "completed") {
+      } else if (preStatus === "completed" && !completedOutputFetchAttempted) {
+        completedOutputFetchAttempted = true;
         skipNoProgressRaceOnce = true;
       } else {
         throw makeNoProgressCapError(now());
@@ -1342,6 +1350,7 @@ export async function waitWithStallDetection(
       } else if (inspection.itemCount > lastObservedItemCount) {
         lastObservedItemCount = inspection.itemCount;
         lastProgressAt = now();
+        completedOutputFetchAttempted = false;
         params.onProgress?.({ itemCount: lastObservedItemCount, observedAtMs: lastProgressAt });
       }
     }
@@ -1349,6 +1358,7 @@ export async function waitWithStallDetection(
     // General rule (S1): never declare no_progress from an activity sample whose read started
     // BEFORE the no-progress deadline (its snapshot could predate an item emitted before expiry).
     // Take one fresh sample started at/after the deadline (within wall budget) before capping.
+    let latestSampledStatus = effectiveStatus;
     if (
       noProgressTimeoutMs !== undefined &&
       now() >= lastProgressAt + noProgressTimeoutMs &&
@@ -1369,6 +1379,9 @@ export async function waitWithStallDetection(
       }
       checkWallCap();
       const freshStatus = freshInspect.runStatus ?? freshInspect.threadStatus;
+      if (freshStatus) {
+        latestSampledStatus = freshStatus;
+      }
       if (freshInspect.pendingRequestCount > 0 || freshStatus === "waiting") {
         const countText =
           freshInspect.pendingRequestCount > 0
@@ -1392,8 +1405,23 @@ export async function waitWithStallDetection(
       ) {
         lastObservedItemCount = freshInspect.itemCount;
         lastProgressAt = now();
+        completedOutputFetchAttempted = false;
         params.onProgress?.({ itemCount: lastObservedItemCount, observedAtMs: lastProgressAt });
       }
+    }
+
+    // General rule: if a deadline sample reports the run already completed, allow ONE output
+    // fetch within the remaining wall budget before enforcing no_progress.
+    checkWallCap();
+    if (
+      noProgressTimeoutMs !== undefined &&
+      now() >= lastProgressAt + noProgressTimeoutMs &&
+      latestSampledStatus === "completed" &&
+      !completedOutputFetchAttempted
+    ) {
+      completedOutputFetchAttempted = true;
+      forceCompletedFetchOnce = true;
+      continue;
     }
 
     // S1: Enforce runaway caps across all timeout paths before idle-output or re-wait branching.
