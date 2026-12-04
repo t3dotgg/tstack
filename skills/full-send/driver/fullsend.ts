@@ -83,10 +83,13 @@ const INTERNAL_RUN_OPTIONS: OptionsConfig = {
   help: { type: "boolean", short: "h" },
 };
 
+const STRICT_BOOLEAN_FLAGS = new Set(["allow-issue-retry", "detach", "foreground"]);
+
 function parseSubcommandArgs(
   args: ReadonlyArray<string>,
   options: OptionsConfig,
   allowPositionals: boolean,
+  allowSoleRunIdAfterNonStrictBool = false,
 ): {
   readonly values: Record<string, string | boolean | ReadonlyArray<string> | undefined>;
   readonly positionals: string[];
@@ -117,7 +120,11 @@ function parseSubcommandArgs(
           const next = tokens[i + 1];
           if (next?.kind === "positional") {
             const lowered = next.value.toLowerCase();
-            if (lowered === "true" || lowered === "false") {
+            const allowAsSoleRunId =
+              allowSoleRunIdAfterNonStrictBool &&
+              !STRICT_BOOLEAN_FLAGS.has(tok.name) &&
+              parsed.positionals.length === 1;
+            if (!allowAsSoleRunId && (lowered === "true" || lowered === "false")) {
               throw new Error(
                 `Boolean option '${tok.rawName}' does not take a value ('${next.value}'); omit the value or use '--no-${tok.name}'.`,
               );
@@ -401,7 +408,7 @@ export async function runCli(argv: ReadonlyArray<string>): Promise<number> {
   }
 
   if (sub === "status") {
-    const { values, positionals } = parseSubcommandArgs(rest, STATUS_OPTIONS, true);
+    const { values, positionals } = parseSubcommandArgs(rest, STATUS_OPTIONS, true, true);
     if (values.help === true) {
       console.log(usage());
       return 0;
@@ -446,7 +453,7 @@ export async function runCli(argv: ReadonlyArray<string>): Promise<number> {
   }
 
   if (sub === "report") {
-    const { values, positionals } = parseSubcommandArgs(rest, REPORT_OPTIONS, true);
+    const { values, positionals } = parseSubcommandArgs(rest, REPORT_OPTIONS, true, true);
     if (values.help === true) {
       console.log(usage());
       return 0;
@@ -475,7 +482,7 @@ export async function runCli(argv: ReadonlyArray<string>): Promise<number> {
   }
 
   if (sub === "resume") {
-    const { values, positionals } = parseSubcommandArgs(rest, RESUME_OPTIONS, true);
+    const { values, positionals } = parseSubcommandArgs(rest, RESUME_OPTIONS, true, true);
     if (values.help === true) {
       console.log(usage());
       return 0;
