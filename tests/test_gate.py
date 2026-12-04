@@ -2281,6 +2281,7 @@ class GateTests(unittest.TestCase):
         # Bare --oracle-files with zero paths MUST be rejected by argparse (nargs='+')
         bare_flag = f.gate('record', 'answer-key', '--skip-reason', 'not allowed', '--oracle-files', env=env)
         self.assertEqual(bare_flag.returncode, 2, bare_flag.stdout + bare_flag.stderr)
+        self.assertIn('error: argument --oracle-files: expected at least one argument', bare_flag.stderr)
 
         # --oracle-files without --files MUST be rejected cleanly (never silently dropped)
         bad_no_files = f.gate(
@@ -2341,6 +2342,8 @@ class GateTests(unittest.TestCase):
             'assert get_list("--candidate-files") == ["app.py"], args\n'
             f'print(json.dumps({{"accepted": True, "commit_sha": {head!r}, "inputs_sha256": "c" * 64, "failing_rules": [], "attempt": 1, "canary_leaked": False}}))\n'
         )
+        receipts_log = next((f.work / '.git' / 'tstack-gate').rglob('receipts.jsonl'))
+        before_ak = [r for r in map(json.loads, receipts_log.read_text().splitlines()) if r.get('kind') == 'answer_key']
         proc = f.gate(
             'record', 'answer-key', '--grade-mode', 'oracle-grade',
             '--oracle-a', 'echo oa', '--model-a', 'gpt-6.2-sol',
@@ -2350,6 +2353,19 @@ class GateTests(unittest.TestCase):
             env=env,
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        after_ak = [r for r in map(json.loads, receipts_log.read_text().splitlines()) if r.get('kind') == 'answer_key']
+        self.assertEqual(len(after_ak), len(before_ak) + 1)
+        latest = after_ak[-1]
+        self.assertEqual(latest['head'], head)
+        self.assertEqual(latest['inputs_sha256'], 'c' * 64)
+        self.assertEqual(latest['accepted'], True)
+        self.assertEqual(
+            latest['files'],
+            {
+                'app.py': hashlib.sha256((f.work / 'app.py').read_bytes()).hexdigest(),
+                'icon.png': hashlib.sha256((f.work / 'icon.png').read_bytes()).hexdigest(),
+            },
+        )
 
 
 if __name__ == '__main__':

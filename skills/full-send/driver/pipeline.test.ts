@@ -3830,8 +3830,9 @@ sys.exit(2)
       });
 
       expect(sawLockedSpecInBuild).toBe(true);
-      expect(seenFixFeedback).toHaveLength(1);
-      expect(seenFixFeedback[0]).toContain("grade_runner");
+      expect(seenFixFeedback).toEqual([
+        "Builder did not report a structured grade_runner descriptor for locked entry point 'double_value' (function). Commit a tracked runner shim and submit grade_runner via t3_submit_output.",
+      ]);
       expect(finalState.status).toBe("completed");
       expect(finalState.merge?.mergeCommitSha).toBe(mergeSha);
       expect(finalState.gradePlans?.[fixedHeadSha]?.mode).toBe("oracle-grade");
@@ -3855,14 +3856,16 @@ sys.exit(2)
             },
         );
       expect(ktCalls).toHaveLength(2);
+      const expectedOracleFiles = [
+        join(stateDir, "runs", init.runId, "oracles", "oracle_a.py"),
+        join(stateDir, "runs", init.runId, "oracles", "oracle_b.py"),
+      ];
       for (const c of ktCalls) {
         expect(c.commit_sha).toBe(fixedHeadSha);
-        expect(c.files).toContain("app.py");
-        expect(c.files).toContain("scripts/grade_runner.py");
-        expect(c.oracle_files).toHaveLength(2);
-        expect(c.oracle_files[0]).not.toBe(c.oracle_files[1]);
-        expect(c.oracle_a).toContain(c.oracle_files[0]!);
-        expect(c.oracle_b).toContain(c.oracle_files[1]!);
+        expect(c.files).toEqual(["app.py", "scripts/grade_runner.py"]);
+        expect(c.oracle_files).toEqual(expectedOracleFiles);
+        expect(c.oracle_a).toBe(`python3 ${expectedOracleFiles[0]}`);
+        expect(c.oracle_b).toBe(`python3 ${expectedOracleFiles[1]}`);
         expect(c.cases).toEqual([
           { layer: "core", rule: "R-DOUBLE", input: { n: 2 } },
           { layer: "core", rule: "R-ZERO", input: { n: 0 } },

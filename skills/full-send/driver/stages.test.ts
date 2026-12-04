@@ -1748,10 +1748,12 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
         expect(res.lockedSpec?.entryPoint.name).toBe("doubleValue");
         expect(res.lockedSpec?.rules).toEqual(["R1", "R2"]);
         expect(res.lockedSpec?.arbitrated).toBeUndefined();
-        expect(res.lockedSpec?.oracleFiles).toHaveLength(2);
-        expect(res.lockedSpec?.inputGenCommand).toContain("input-gen-wrapper.py");
-        for (const f of res.lockedSpec!.oracleFiles!) {
-          expect(f.startsWith(join(env.runPaths.runDir, "oracles"))).toBe(true);
+        const expectedOracleA = join(env.runPaths.runDir, "oracles", "oracle_a.py");
+        const expectedOracleB = join(env.runPaths.runDir, "oracles", "oracle_b.py");
+        const expectedWrapper = join(env.runPaths.runDir, "oracles", "input-gen-wrapper.py");
+        expect(res.lockedSpec?.oracleFiles).toEqual([expectedOracleA, expectedOracleB]);
+        expect(res.lockedSpec?.inputGenCommand).toBe(`python3 ${expectedWrapper}`);
+        for (const f of [expectedOracleA, expectedOracleB, expectedWrapper]) {
           expect(f.startsWith(env.repoDir)).toBe(false);
           expect(existsSync(f)).toBe(true);
         }
@@ -1791,12 +1793,29 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
           const title = String(args.title ?? "");
           const msg = String(args.message ?? "");
           if (title.includes("arbiter")) {
-            // Key arbitration must be base-only with zero builder claims, proposal SHA-256 digests, and full proposal JSON!
+            // Key arbitration must be base-only with zero builder claims, exact parsed proposals, and independently verified SHA-256 digests!
             expect(msg).not.toContain("Unverified Builder Claims");
-            expect(msg).toContain("Proposal A digest:");
-            expect(msg).toContain("Proposal B digest:");
-            expect(msg).toContain('"doubleValue"');
-            expect(msg).toContain('"multiplyByTwo"');
+            const digestAMatch = msg.match(/- Proposal A digest: `([0-9a-f]{64})`/u);
+            const digestBMatch = msg.match(/- Proposal B digest: `([0-9a-f]{64})`/u);
+            expect(digestAMatch).not.toBeNull();
+            expect(digestBMatch).not.toBeNull();
+            const propAMatch = msg.match(/#### Proposal A\n```json\n([\s\S]*?)\n```/u);
+            const propBMatch = msg.match(/#### Proposal B\n```json\n([\s\S]*?)\n```/u);
+            expect(propAMatch).not.toBeNull();
+            expect(propBMatch).not.toBeNull();
+            const parsedA = JSON.parse(propAMatch![1]!) as Record<string, unknown>;
+            const parsedB = JSON.parse(propBMatch![1]!) as Record<string, unknown>;
+            expect(parsedA.entry_point).toEqual(entryPointA);
+            expect(parsedB.entry_point).toEqual(entryPointB);
+            const canonicalize = (v: unknown): string => {
+              if (v === null || typeof v !== "object") return JSON.stringify(v);
+              if (Array.isArray(v)) return `[${v.map(canonicalize).join(",")}]`;
+              const o = v as Record<string, unknown>;
+              return `{${Object.keys(o).sort().map((k) => `${JSON.stringify(k)}:${canonicalize(o[k])}`).join(",")}}`;
+            };
+            const { createHash } = require("node:crypto") as typeof import("node:crypto");
+            expect(digestAMatch![1]).toBe(createHash("sha256").update(canonicalize(parsedA), "utf8").digest("hex"));
+            expect(digestBMatch![1]).toBe(createHash("sha256").update(canonicalize(parsedB), "utf8").digest("hex"));
             return {
               ruling: "select_a",
               grade_mode: "oracle-grade",

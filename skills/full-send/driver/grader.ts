@@ -441,6 +441,7 @@ export async function runJsonProtocolCommand(params: {
   const timeoutPromise = new Promise<void>((resolve) => {
     timeoutResolve = resolve;
   });
+  let killTimer: ReturnType<typeof setTimeout> | undefined;
   const timer = setTimeout(() => {
     timedOut = true;
     try {
@@ -448,14 +449,23 @@ export async function runJsonProtocolCommand(params: {
     } catch {
       // ignore
     }
-    setTimeout(() => {
+    // Close our captured stdout/stderr readers so inherited child pipes cannot keep Bun alive.
+    void (proc.stdout as ReadableStream | null)?.cancel().catch(() => undefined);
+    void (proc.stderr as ReadableStream | null)?.cancel().catch(() => undefined);
+    // Give supervisors (such as starter tools.py) a bounded grace window to reap child sessions on SIGTERM.
+    killTimer = setTimeout(() => {
       try {
         proc.kill("SIGKILL");
       } catch {
         // ignore
       }
-    }, 100);
-    timeoutResolve?.();
+      timeoutResolve?.();
+    }, 2_500);
+    killTimer.unref?.();
+    void proc.exited.then(() => {
+      if (killTimer) clearTimeout(killTimer);
+      timeoutResolve?.();
+    });
   }, timeoutMs);
 
   let exitCode = -1;
@@ -464,8 +474,8 @@ export async function runJsonProtocolCommand(params: {
   try {
     const donePromise = Promise.all([
       proc.exited,
-      proc.stdout ? new Response(proc.stdout).text() : Promise.resolve(""),
-      proc.stderr ? new Response(proc.stderr).text() : Promise.resolve(""),
+      proc.stdout ? new Response(proc.stdout).text().catch(() => "") : Promise.resolve(""),
+      proc.stderr ? new Response(proc.stderr).text().catch(() => "") : Promise.resolve(""),
     ]).then(([code, outText, errText]) => {
       exitCode = code;
       stdout = outText;
@@ -474,6 +484,7 @@ export async function runJsonProtocolCommand(params: {
     await Promise.race([donePromise, timeoutPromise]);
   } finally {
     clearTimeout(timer);
+    if (killTimer) clearTimeout(killTimer);
   }
 
   if (timedOut) {
@@ -596,9 +607,20 @@ export function ensureTypeScriptRunnerWrapper(runDir: string): string {
     "            inst = subprocess.Popen([sys.executable, 'scripts/tools.py', 'install'], stdout=sys.stderr, stderr=sys.stderr, env=env, start_new_session=True)",
     "            def _reap(_sig, _frame):",
     "                try:",
-    "                    os.killpg(inst.pid, signal.SIGKILL)",
+    "                    inst.terminate()",
     "                except OSError:",
     "                    pass",
+    "                try:",
+    "                    inst.wait(timeout=2.0)",
+    "                except subprocess.TimeoutExpired:",
+    "                    try:",
+    "                        os.killpg(inst.pid, signal.SIGKILL)",
+    "                    except OSError:",
+    "                        pass",
+    "                    try:",
+    "                        inst.wait(timeout=0.5)",
+    "                    except subprocess.TimeoutExpired:",
+    "                        pass",
     "                sys.exit(124)",
     "            signal.signal(signal.SIGTERM, _reap)",
     "            rc = inst.wait()",
