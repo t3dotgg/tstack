@@ -2392,6 +2392,17 @@ sys.exit(2)
     expect(requiredMissing.state).toBe("pending");
     expect(requiredMissing.missingRequiredChecks).toEqual(["gate"]);
 
+    // Completed failure MUST NOT be masked as pending by a missing required check when no check is pending.
+    const failedWithMissingRequired = evaluateStatusCheckRollup(
+      [{ name: "lint", status: "COMPLETED", conclusion: "FAILURE" }],
+      head,
+      head,
+      { requiredChecks: [{ context: "gate", integrationId: null }] },
+    );
+    expect(failedWithMissingRequired.state).toBe("failed");
+    expect(failedWithMissingRequired.failingChecks).toEqual(["lint (FAILURE)"]);
+    expect(failedWithMissingRequired.missingRequiredChecks).toEqual(["gate"]);
+
     // 2. GhPrClient.getChecksPolicy: definitive unprotected vs ambiguous 404/403 vs ruleset+protection required checks
     const unprotectedClient = new GhPrClient({
       runGh: (args) => {
@@ -3122,8 +3133,9 @@ sys.exit(2)
           );
         },
       };
-      await expect(
-        runPipeline(initLate.runId, {
+      let lateErr: unknown;
+      try {
+        await runPipeline(initLate.runId, {
           stateDir: stateLate,
           mcpUrl: fakeT3.mcpUrl,
           token: fakeT3.token,
@@ -3147,8 +3159,12 @@ sys.exit(2)
           ciPollIntervalMs: 30_000,
           emptyChecksGraceMs: 60_000,
           ciTimeoutMs: 600_000,
-        }),
-      ).rejects.toBeInstanceOf(MergeChecksNotReadyError);
+        });
+      } catch (err) {
+        lateErr = err;
+      }
+      expect(lateErr).toBeInstanceOf(MergeChecksNotReadyError);
+      expect((lateErr as MergeChecksNotReadyError).checksLine).toBe("FAIL checks: failing: external-bot (FAILURE)");
     } finally {
       fakeT3.stop();
     }

@@ -565,7 +565,7 @@ export function evaluateStatusCheckRollup(
       summary: `Waiting for status checks to register on ${expectedHeadSha.slice(0, 12)}.`,
     };
   }
-  if (hasPending || missingRequiredChecks.length > 0) {
+  if (hasPending) {
     const missingSuffix =
       missingRequiredChecks.length > 0
         ? `; waiting for required check(s): ${missingRequiredChecks.join(", ")}`
@@ -587,9 +587,22 @@ export function evaluateStatusCheckRollup(
       state: "failed",
       checks,
       failingChecks,
+      ...(missingRequiredChecks.length > 0 ? { missingRequiredChecks } : {}),
       headObserved: true,
       ...(mergeStateStatus ? { mergeStateStatus } : {}),
       summary: `${failingChecks.length}/${checks.length} check(s) failed: ${failingChecks.join(", ")}`,
+    };
+  }
+  if (missingRequiredChecks.length > 0) {
+    return {
+      headSha: expectedHeadSha,
+      state: "pending",
+      checks,
+      failingChecks: [],
+      missingRequiredChecks,
+      headObserved: true,
+      ...(mergeStateStatus ? { mergeStateStatus } : {}),
+      summary: `${checks.length} check(s), pending completion; waiting for required check(s): ${missingRequiredChecks.join(", ")}.`,
     };
   }
   return {
