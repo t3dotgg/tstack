@@ -2065,6 +2065,59 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
         expect(reportJson.runId).toBe(legacyId);
         expect(reportJson.status).toBe("completed");
       }
+
+      // Detached resume also handles a leading-dash run ID end-to-end via worker `-- <run-id>`.
+      const detachedDashId = "-legacy-dash-detach";
+      const detachedPaths = resolveRunPaths(stateDir, detachedDashId);
+      mkdirSync(detachedPaths.runDir, { recursive: true, mode: 0o700 });
+      const detachedReq = captureRequestVerbatim(detachedPaths, Buffer.from("Detached dash legacy run\n", "utf8"));
+      appendJournalEntry(detachedPaths.journalPath, {
+        seq: 1,
+        ts: new Date().toISOString(),
+        runId: detachedDashId,
+        type: "run_created",
+        stage: "intake",
+        transitionId: `${detachedDashId}:init`,
+        payload: {
+          repoRoot: repoDir,
+          repoSlug: "BrettHamlin/tstack",
+          baseSha,
+          projectId: TEST_PROJECT_ID,
+          lockPath: defaultLockPath(),
+          mcpUrl: fakeT3.mcpUrl,
+          requestPath: detachedReq.requestPath,
+          requestSha256: detachedReq.requestSha256,
+          requestBytesLength: detachedReq.bytesLength,
+        },
+      });
+      let detachedPid: number | undefined;
+      try {
+        const detachedResumeProc = await runCliAsync(["resume", "--detach", "--json", "--", detachedDashId], cliEnv);
+        expect(detachedResumeProc.exitCode).toBe(0);
+        const detachedStart = JSON.parse(detachedResumeProc.stdout) as {
+          runId: string;
+          pid: number;
+          detached: boolean;
+        };
+        detachedPid = detachedStart.pid;
+        expect(detachedStart.runId).toBe(detachedDashId);
+        expect(detachedStart.detached).toBe(true);
+        const doneDeadline = Date.now() + 10_000;
+        let detachedStatus = getRunStatus(detachedDashId, stateDir);
+        while ((detachedStatus.status !== "completed" || isPidAlive(detachedStart.pid)) && Date.now() < doneDeadline) {
+          await Bun.sleep(25);
+          detachedStatus = getRunStatus(detachedDashId, stateDir);
+        }
+        expect(detachedStatus.runId).toBe(detachedDashId);
+        expect(detachedStatus.status).toBe("completed");
+        expect(detachedStatus.completedStages).toEqual(["intake", "issue", "preflight", "ready"]);
+        expect(isPidAlive(detachedStart.pid)).toBe(false);
+        detachedPid = undefined;
+      } finally {
+        if (detachedPid && isPidAlive(detachedPid) && readWorkerMeta(detachedPaths.workerMetaPath)?.pid === detachedPid) {
+          process.kill(detachedPid, "SIGKILL");
+        }
+      }
     } finally {
       fakeT3.stop();
     }
@@ -2136,6 +2189,41 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
       expect(trailingBoolStatus.stderr.trim()).toBe(
         "fullsend: Boolean option '--json' does not take a value ('true'); omit the value or use '--no-json'.",
       );
+
+      // `start` keeps the boolean-flag guard unconditionally before `--` so `start --json false` never creates run state.
+      const ghCallsBeforeStart = readGhCreateCalls(ghDbPath);
+      const startJsonFalse = await runCliAsync(
+        ["start", "--json", "false", "--run-id", "fs-start-json-false", "--repo-root", repoDir, "--project-id", TEST_PROJECT_ID],
+        cliEnv,
+      );
+      expect(startJsonFalse.exitCode).toBe(1);
+      expect(startJsonFalse.stderr.trim()).toBe(
+        "fullsend: Boolean option '--json' does not take a value ('false'); omit the value or use '--no-json'.",
+      );
+      expect(existsSync(join(stateDir, "runs", "fs-start-json-false"))).toBe(false);
+      expect(readGhCreateCalls(ghDbPath)).toBe(ghCallsBeforeStart);
+
+      // Explicit `--` still permits a literal 'false' request on `start`.
+      const startJsonSepFalse = await runCliAsync(
+        [
+          "start",
+          "--foreground",
+          "--json",
+          "--run-id",
+          "fs-start-json-sep-false",
+          "--repo-root",
+          repoDir,
+          "--project-id",
+          TEST_PROJECT_ID,
+          "--",
+          "false",
+        ],
+        cliEnv,
+      );
+      expect(startJsonSepFalse.exitCode).toBe(0);
+      const startedSepJson = JSON.parse(startJsonSepFalse.stdout) as ReturnType<typeof getRunStatus>;
+      expect(startedSepJson.runId).toBe("fs-start-json-sep-false");
+      expect(startedSepJson.status).toBe("completed");
 
       const startReqFileBool = await runCliAsync(
         ["start", "--json", "false", "--request-file", reqFilePath, "--repo-root", repoDir],
