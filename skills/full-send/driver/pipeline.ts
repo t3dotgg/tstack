@@ -12,6 +12,7 @@ import {
 } from "./driver.ts";
 import {
   assertCommitLockedGradeResult,
+  formatEffectiveRunnerCommand,
   type Grader,
   type GradeRequest,
   KeytoolGrader,
@@ -893,7 +894,7 @@ export class ShellGateRecorder implements GateRecorder {
       const plan = ctx.state.gradePlans?.[ctx.headSha];
       const gc = ctx.state.gradeConfig;
       const lockedSpec = ctx.state.keyStage.lockedSpec;
-      const gradeMode = plan?.mode ?? gc?.mode ?? lockedSpec?.gradeMode ?? "oracle-grade";
+      const gradeMode = plan?.mode ?? lockedSpec?.gradeMode ?? gc?.mode ?? "oracle-grade";
       const runnerCommand =
         plan?.runnerCommand ??
         gc?.runnerCommand?.trim() ??
@@ -1547,7 +1548,8 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
               throw new Error("Grade stage requires a completed key stage decision.");
             }
             const lockedSpec = keyStage.lockedSpec;
-            const effectiveMode = persistedGradeCfg?.mode ?? lockedSpec?.gradeMode ?? "oracle-grade";
+            // S2: Mode was resolved once in runKeyStage (including any CLI override and base-probe fallback); honor lockedSpec.gradeMode.
+            const effectiveMode = lockedSpec ? lockedSpec.gradeMode : (persistedGradeCfg?.mode ?? "oracle-grade");
             const cliRunner = persistedGradeCfg?.runnerCommand?.trim() || undefined;
             const candidateRunner = postProofState.build?.gradeRunner;
 
@@ -1561,6 +1563,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                   repoRoot,
                   commitSha: headSha,
                   workRoot: join(runPaths.runDir, "shim-verify"),
+                  runDir: runPaths.runDir,
                   runner: candidateRunner,
                   fixtures: lockedSpec.publicFixtures,
                   label: "candidate runner shim",
@@ -1609,10 +1612,15 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
             }
 
             const effectiveRunnerCommand =
-              cliRunner ?? (candidateRunner ? formatRunnerCommandForKeytool(candidateRunner) : undefined);
+              cliRunner ??
+              (candidateRunner
+                ? formatEffectiveRunnerCommand(candidateRunner, { repoRoot, commitSha: headSha, runDir: runPaths.runDir })
+                : undefined);
             const effectiveBaseRunnerCommand =
               persistedGradeCfg?.baseRunnerCommand?.trim() ||
-              (lockedSpec?.baseRunner ? formatRunnerCommandForKeytool(lockedSpec.baseRunner) : undefined);
+              (lockedSpec?.baseRunner
+                ? formatEffectiveRunnerCommand(lockedSpec.baseRunner, { repoRoot, commitSha: baseSha, runDir: runPaths.runDir })
+                : undefined);
             const effectiveInputsPath = persistedGradeCfg?.inputsPath?.trim() || undefined;
             const effectiveInputGen = effectiveInputsPath
               ? undefined

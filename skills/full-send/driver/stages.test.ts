@@ -1982,12 +1982,12 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
       "out = [{'ok': True, 'value': len(str(c['input']))} for c in data['cases']]",
       "print(json.dumps({'status': 'ok', 'results': out}))",
     ].join("\n");
-    // S6: Both generators emit identical edge case input="" with DIFFERENT rule tags (R-EMPTY vs R-HEADER)!
-    const genCollisionPy = (tagForEmpty: string) =>
+    // S6: Both generators emit identical edge case input="" with DIFFERENT rule tags (R-EMPTY vs R-HEADER) plus distinct cases!
+    const genCollisionPy = (tagForEmpty: string, uniqueInput: string) =>
       [
         "import argparse, json",
         "ap = argparse.ArgumentParser(); ap.add_argument('--seed'); ap.add_argument('--attempt'); ap.parse_args()",
-        `print(json.dumps({'cases': [{'layer': 'core', 'rule': '${tagForEmpty}', 'input': ''}, {'layer': 'core', 'rule': 'R-EMPTY', 'input': ' '}, {'layer': 'core', 'rule': 'R-HEADER', 'input': 'a,b'}]}))`,
+        `print(json.dumps({'cases': [{'layer': 'core', 'rule': '${tagForEmpty}', 'input': ''}, {'layer': 'core', 'rule': 'R-EMPTY', 'input': ' '}, {'layer': 'core', 'rule': 'R-HEADER', 'input': '${uniqueInput}'}]}))`,
       ].join("\n");
 
     const entryPoint = {
@@ -2011,7 +2011,9 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
           return {
             language: "python3",
             oracle_source: validOraclePy,
-            input_gen_source: genCollisionPy(title.includes("key_writer_a") ? "R-EMPTY" : "R-HEADER"),
+            input_gen_source: title.includes("key_writer_a")
+              ? genCollisionPy("R-EMPTY", "a,b")
+              : genCollisionPy("R-HEADER", "x,y"),
             reason: "collision test generator",
           };
         }
@@ -2044,6 +2046,22 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
       if (res.status !== "contract_required") throw new Error("expected contract_required");
       expect(res.lockedSpec?.rules).toEqual(["R-EMPTY", "R-HEADER"]);
       expect(res.lockedSpec?.inputGenCommand).toContain("input-gen-wrapper.py");
+      // Execute the generated wrapper directly and assert the exact merged cases from BOTH generators!
+      const wrapperPath = join(env.runPaths.runDir, "oracles", "input-gen-wrapper.py");
+      const wrapProc = Bun.spawnSync(["python3", wrapperPath, "--seed", "test-seed", "--attempt", "1"], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(wrapProc.exitCode).toBe(0);
+      const wrapJson = JSON.parse(wrapProc.stdout.toString("utf8")) as {
+        cases: Array<{ layer: string; rule: string; input: unknown }>;
+      };
+      expect(wrapJson.cases).toEqual([
+        { layer: "core", rule: "R-EMPTY", input: "" },
+        { layer: "core", rule: "R-EMPTY", input: " " },
+        { layer: "core", rule: "R-HEADER", input: "a,b" },
+        { layer: "core", rule: "R-HEADER", input: "x,y" },
+      ]);
 
       // S3: Simulate resuming a run where writer A already completed under a prior brief format (different bytes on disk matching journaled briefSha256).
       const envS3 = makeTempEnv("fix-a-s3-resume");

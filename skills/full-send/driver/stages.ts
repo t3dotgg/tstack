@@ -996,6 +996,7 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
         repoRoot: params.repoRoot,
         commitSha: params.baseSha,
         workRoot: params.workRoot ?? join(params.runDir, "key-probes"),
+        runDir: params.runDir,
         runner: lockedBaseRunner,
         fixtures: lockedPublicFixtures,
         label: "base runner probe",

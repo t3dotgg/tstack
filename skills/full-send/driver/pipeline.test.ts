@@ -4029,8 +4029,8 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       expect(done.gradePlans?.[headSha]?.inputsPath).toBe(overrideInputs);
       expect(done.gradePlans?.[headSha]?.inputGen).toBeUndefined();
 
-      // S1: Runner descriptor validation rejects entry/argv mismatch (cannot verify one file and execute another).
-      const { validateRunnerDescriptor } = await import("./schemas.ts");
+      // S1 & S3: Runner descriptor binds argv to entry, handles Swift Package.swift before .swift, and accepts safe flags like `python3 -u`.
+      const { validateRunnerDescriptor, runnerDescriptorToExecArgv } = await import("./schemas.ts");
       const s1Errors: string[] = [];
       validateRunnerDescriptor(
         { runtime: "python3", entry: "README.md", argv: ["scripts/actual_runner.py"] },
@@ -4038,6 +4038,69 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         s1Errors,
       );
       expect(s1Errors.join("; ")).toContain("must equal runner.entry");
+
+      const swiftErrors: string[] = [];
+      const swiftPkg = validateRunnerDescriptor(
+        { runtime: "swift", entry: "Package.swift", argv: ["run", "GradeRunner"] },
+        "swiftPkg",
+        swiftErrors,
+      );
+      expect(swiftErrors).toEqual([]);
+      expect(runnerDescriptorToExecArgv(swiftPkg!)).toEqual(["swift", "run", "GradeRunner"]);
+
+      const pyFlagErrors: string[] = [];
+      const pyUnbuffered = validateRunnerDescriptor(
+        { runtime: "python3", entry: "scripts/grade_runner.py", argv: ["-u", "scripts/grade_runner.py"] },
+        "pyUnbuffered",
+        pyFlagErrors,
+      );
+      expect(pyFlagErrors).toEqual([]);
+      expect(runnerDescriptorToExecArgv(pyUnbuffered!)).toEqual(["python3", "-u", "scripts/grade_runner.py"]);
+
+      // S8: Binary assets stay in `--files` while `--candidate-files` passes only UTF-8 text files when `--oracle-files` is set!
+      const pngPath = join(repoDir, "icon.png");
+      writeFileSync(pngPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff]));
+      const { KeytoolGrader: KTGrader } = await import("./grader.ts");
+      let capturedBinaryArgs: ReadonlyArray<string> = [];
+      const binGrader = new KTGrader({
+        mode: "oracle-grade",
+        runnerCommand: "python3 scripts/grade_runner.py",
+        inputsPath: overrideInputs,
+        runCommand: (cmd) => {
+          capturedBinaryArgs = cmd;
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              accepted: true,
+              commit_sha: headSha,
+              inputs_sha256: "e".repeat(64),
+              failing_rules: [],
+              canary_leaked: false,
+            }),
+            stderr: "",
+          };
+        },
+      });
+      await binGrader.grade({
+        runId: "s8-bin",
+        repoRoot: repoDir,
+        baseCommitSha: baseSha,
+        headCommitSha: headSha,
+        requestSha256: "1".repeat(64),
+        oracles: [
+          { id: "a", family: "openai", provider: "codex", model: "gpt-6.2-sol", oracleSha256: "a".repeat(64), runnerCommand: ["python3", "oa.py"] },
+          { id: "b", family: "google", provider: "antigravity", model: "gemini-4-neon", oracleSha256: "b".repeat(64), runnerCommand: ["python3", "ob.py"] },
+        ],
+        oracleFiles: ["/tmp/oa.py", "/tmp/ob.py"],
+        trackedFiles: ["app.py", "icon.png"],
+        attempt: 1,
+      });
+      const filesIdx = capturedBinaryArgs.indexOf("--files");
+      const candIdx = capturedBinaryArgs.indexOf("--candidate-files");
+      expect(capturedBinaryArgs.slice(filesIdx + 1, filesIdx + 3)).toEqual(["app.py", "icon.png"]);
+      expect(capturedBinaryArgs[candIdx + 1]).toBe("app.py");
+      expect(capturedBinaryArgs.slice(candIdx + 1, candIdx + 3)).not.toContain("icon.png");
+      rmSync(pngPath, { force: true });
 
       // S4: Replay after pending_fix_completed (before build_completed) atomically restores newHeadSha, claims, and gradeRunner!
       const s4StateDir = join(caseDir, "state-s4");

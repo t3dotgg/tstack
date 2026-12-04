@@ -2276,7 +2276,11 @@ class GateTests(unittest.TestCase):
         env['TSTACK_ANSWER_KEY_TOOL'] = str(fake_kt)
         bad_skip = f.gate('record', 'answer-key', '--skip-reason', 'not allowed', '--oracle-files', str(oa), env=env)
         self.assertEqual(bad_skip.returncode, 2, bad_skip.stdout + bad_skip.stderr)
-        self.assertIn('pass either --skip-reason or grading flags, not both', bad_skip.stderr)
+        self.assertEqual(bad_skip.stderr.strip(), 'gate: pass either --skip-reason or grading flags, not both')
+
+        # Bare --oracle-files with zero paths MUST be rejected by argparse (nargs='+')
+        bare_flag = f.gate('record', 'answer-key', '--skip-reason', 'not allowed', '--oracle-files', env=env)
+        self.assertEqual(bare_flag.returncode, 2, bare_flag.stdout + bare_flag.stderr)
 
         # --oracle-files without --files MUST be rejected cleanly (never silently dropped)
         bad_no_files = f.gate(
@@ -2288,7 +2292,7 @@ class GateTests(unittest.TestCase):
             env=env,
         )
         self.assertEqual(bad_no_files.returncode, 2, bad_no_files.stdout + bad_no_files.stderr)
-        self.assertIn('--oracle-files requires --files', bad_no_files.stderr)
+        self.assertEqual(bad_no_files.stderr.strip(), 'gate: --oracle-files requires --files')
 
         # --oracle-files outside oracle-grade mode MUST be rejected
         bad_mode = f.gate(
@@ -2299,14 +2303,30 @@ class GateTests(unittest.TestCase):
             env=env,
         )
         self.assertEqual(bad_mode.returncode, 2, bad_mode.stdout + bad_mode.stderr)
-        self.assertIn('--oracle-files is only valid with --grade-mode oracle-grade', bad_mode.stderr)
+        self.assertEqual(bad_mode.stderr.strip(), 'gate: --oracle-files is only valid with --grade-mode oracle-grade')
 
+        # Binary assets stay hashed in --files while --candidate-files forwards only UTF-8 text files!
+        (f.work / 'icon.png').write_bytes(b'\x89PNG\r\n\x1a\n\x00\xff')
+        subprocess.run(['git', '-C', str(f.work), 'add', 'icon.png'], check=True)
+        subprocess.run(['git', '-C', str(f.work), 'commit', '-q', '-m', 'add binary icon'], check=True)
+        head = f.head()
+        fake_kt.write_text(
+            'import json, sys\n'
+            'args = sys.argv[1:]\n'
+            'idx = args.index("--oracle-files")\n'
+            f'assert args[idx + 1:idx + 3] == [{str(oa)!r}, {str(ob)!r}], args\n'
+            'fidx = args.index("--files")\n'
+            'assert args[fidx + 1:fidx + 3] == ["app.py", "icon.png"], args\n'
+            'cidx = args.index("--candidate-files")\n'
+            'assert args[cidx + 1:cidx + 2] == ["app.py"] and args[cidx + 2] == "--oracle-files", args\n'
+            f'print(json.dumps({{"accepted": True, "commit_sha": {head!r}, "inputs_sha256": "c" * 64, "failing_rules": [], "attempt": 1, "canary_leaked": False}}))\n'
+        )
         proc = f.gate(
             'record', 'answer-key', '--grade-mode', 'oracle-grade',
             '--oracle-a', 'echo oa', '--model-a', 'gpt-6.2-sol',
             '--oracle-b', 'echo ob', '--model-b', 'gemini-4-neon',
             '--runner', 'echo cand', '--inputs', str(inputs_file),
-            '--files', 'app.py', '--oracle-files', str(oa), str(ob),
+            '--files', 'app.py', 'icon.png', '--oracle-files', str(oa), str(ob),
             env=env,
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)

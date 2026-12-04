@@ -1,11 +1,12 @@
 import { createHash } from "node:crypto";
-import { existsSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createIsolatedCheckout } from "./checker.ts";
 import type { ModelFamily } from "./lock.ts";
 import {
+  formatRunnerCommandForKeytool,
   FULL_SHA_RE,
   type PublicFixtureCase,
   type RunnerDescriptor,
@@ -282,7 +283,10 @@ export class KeytoolGrader implements Grader {
     if (request.trackedFiles.length > 0) {
       args.push("--files", ...request.trackedFiles);
       if (mode === "oracle-grade" && request.oracleFiles && request.oracleFiles.length > 0) {
-        args.push("--oracle-files", ...request.oracleFiles);
+        const textCandidates = filterUtf8TextTrackedFiles(request.repoRoot, request.trackedFiles);
+        if (textCandidates.length > 0) {
+          args.push("--candidate-files", ...textCandidates, "--oracle-files", ...request.oracleFiles);
+        }
       }
     }
     const receiptPath = this.opts.receiptOutDir
@@ -506,17 +510,129 @@ export async function runJsonProtocolCommand(params: {
   return { ok: true, values };
 }
 
+function filterUtf8TextTrackedFiles(repoRoot: string, trackedFiles: ReadonlyArray<string>): string[] {
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  const textFiles: string[] = [];
+  for (const rel of trackedFiles) {
+    const abs = join(repoRoot, rel);
+    if (!existsSync(abs)) continue;
+    try {
+      const buf = readFileSync(abs);
+      if (buf.includes(0)) continue;
+      decoder.decode(buf);
+      textFiles.push(rel);
+    } catch {
+      // Binary or non-UTF-8 asset: stays hashed in `--files`, excluded from text-only copy scan.
+    }
+  }
+  return textFiles;
+}
+
+function quotePosixShellArg(arg: string): string {
+  if (/^[A-Za-z0-9_./:=+-]+$/u.test(arg)) return arg;
+  return `'${arg.replaceAll("'", "'\\''")}'`;
+}
+
+function commitHasTypeScriptStarterTools(repoRoot: string, commitSha: string): boolean {
+  const hasTools =
+    Bun.spawnSync(["git", "cat-file", "-e", `${commitSha}:scripts/tools.py`], {
+      cwd: repoRoot,
+      stdout: "pipe",
+      stderr: "pipe",
+    }).exitCode === 0;
+  const hasLock =
+    Bun.spawnSync(["git", "cat-file", "-e", `${commitSha}:pnpm-lock.yaml`], {
+      cwd: repoRoot,
+      stdout: "pipe",
+      stderr: "pipe",
+    }).exitCode === 0;
+  return hasTools && hasLock;
+}
+
+/**
+ * Writes a driver-owned wrapper under `<runDir>/oracles/ts-runner-wrapper.py` so probe,
+ * hidden grading (both oracle-grade and old-code-grade exported base trees), and gate
+ * receipt recording all provision pinned TS starter dependencies identically before running
+ * `bun`/`node` shims.
+ */
+export function ensureTypeScriptRunnerWrapper(runDir: string): string {
+  const dir = join(runDir, "oracles");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  chmodSync(dir, 0o700);
+  const wrapperPath = join(dir, "ts-runner-wrapper.py");
+  const src = [
+    "#!/usr/bin/env python3",
+    "import os",
+    "import subprocess",
+    "import sys",
+    "",
+    "def main() -> int:",
+    "    argv = sys.argv[1:]",
+    "    if not argv:",
+    "        sys.stderr.write('ts-runner-wrapper: missing runner argv\\n')",
+    "        return 2",
+    "    env = dict(os.environ)",
+    "    env['PYTHONDONTWRITEBYTECODE'] = '1'",
+    "    if os.path.isfile('scripts/tools.py') and os.path.isfile('pnpm-lock.yaml'):",
+    "        if not os.path.isdir('node_modules'):",
+    "            inst = subprocess.run([sys.executable, 'scripts/tools.py', 'install'], stdout=sys.stderr, stderr=sys.stderr, env=env)",
+    "            if inst.returncode != 0:",
+    "                return inst.returncode",
+    "        if argv[0] == 'node':",
+    "            np = subprocess.run([sys.executable, 'scripts/tools.py', 'node'], capture_output=True, text=True, env=env)",
+    "            node_bin = np.stdout.strip() if np.returncode == 0 else ''",
+    "            if node_bin:",
+    "                env['PATH'] = os.path.dirname(node_bin) + os.pathsep + env.get('PATH', '')",
+    "    proc = subprocess.run(argv, env=env)",
+    "    return proc.returncode",
+    "",
+    "if __name__ == '__main__':",
+    "    sys.exit(main())",
+    "",
+  ].join("\n");
+  writeFileSync(wrapperPath, src, { encoding: "utf8", mode: 0o700 });
+  chmodSync(wrapperPath, 0o700);
+  return wrapperPath;
+}
+
+export function buildEffectiveRunnerExecArgv(
+  desc: RunnerDescriptor,
+  ctx: { readonly repoRoot: string; readonly commitSha: string; readonly runDir?: string },
+): string[] {
+  const baseArgv = runnerDescriptorToExecArgv(desc);
+  if (
+    ctx.runDir &&
+    (desc.runtime === "bun" || desc.runtime === "node") &&
+    commitHasTypeScriptStarterTools(ctx.repoRoot, ctx.commitSha)
+  ) {
+    return ["python3", ensureTypeScriptRunnerWrapper(ctx.runDir), ...baseArgv];
+  }
+  return baseArgv;
+}
+
+export function formatEffectiveRunnerCommand(
+  desc: RunnerDescriptor,
+  ctx: { readonly repoRoot: string; readonly commitSha: string; readonly runDir?: string },
+): string {
+  const argv = buildEffectiveRunnerExecArgv(desc, ctx);
+  if (argv[0] === desc.runtime) {
+    return formatRunnerCommandForKeytool(desc);
+  }
+  return argv.map(quotePosixShellArg).join(" ");
+}
+
 /**
  * Verifies a candidate or base runner shim on an exact committed git SHA:
- * 1) `runner` validates cleanly against RunnerDescriptor rules (safe runtime, repo-relative entry, safe argv)
- * 2) `runner.entry` exists as a tracked blob on `commitSha` (`git cat-file -e <commitSha>:<entry>`)
- * 3) Running `[runtime, ...argv]` in a clean isolated checkout of `commitSha` (NO shell) speaks the
+ * 1) `runner` validates cleanly against RunnerDescriptor rules (safe runtime, repo-relative entry, bound argv)
+ * 2) `runner.entry` exists as a regular tracked file blob on `commitSha` (`git ls-tree`)
+ * 3) Running the exact effective runner argv in a clean isolated checkout of `commitSha` (NO shell) speaks the
  *    exact `keytool.py` JSON protocol across all `fixtures`.
  */
 export async function verifyRunnerShimOnCommit(params: {
   readonly repoRoot: string;
   readonly commitSha: string;
   readonly workRoot: string;
+  readonly runDir?: string;
   readonly runner: RunnerDescriptor;
   readonly fixtures: ReadonlyArray<PublicFixtureCase>;
   readonly timeoutMs?: number;
@@ -556,44 +672,15 @@ export async function verifyRunnerShimOnCommit(params: {
   }
   const checkout = createIsolatedCheckout(params.repoRoot, params.commitSha, params.workRoot);
   try {
-    let probeEnv: Record<string, string | undefined> | undefined;
-    // Provision pinned TypeScript starter dependencies inside the isolated checkout so workspace/Effect imports resolve consistently with grading.
-    if (
-      (validated.runtime === "bun" || validated.runtime === "node") &&
-      existsSync(join(checkout.checkoutDir, "scripts", "tools.py")) &&
-      existsSync(join(checkout.checkoutDir, "pnpm-lock.yaml"))
-    ) {
-      const installProc = Bun.spawnSync(["python3", "scripts/tools.py", "install"], {
-        cwd: checkout.checkoutDir,
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      if (installProc.exitCode !== 0) {
-        const detail = (installProc.stderr.toString("utf8") || installProc.stdout.toString("utf8")).trim().slice(0, 400);
-        return {
-          ok: false,
-          reason: `Failed to provision TypeScript starter dependencies for ${label} probe (scripts/tools.py install exit ${installProc.exitCode}): ${detail}`,
-        };
-      }
-      if (validated.runtime === "node") {
-        const nodeProc = Bun.spawnSync(["python3", "scripts/tools.py", "node"], {
-          cwd: checkout.checkoutDir,
-          stdout: "pipe",
-          stderr: "pipe",
-        });
-        const nodePath = nodeProc.exitCode === 0 ? nodeProc.stdout.toString("utf8").trim() : "";
-        if (nodePath) {
-          probeEnv = {
-            PATH: `${dirname(nodePath)}:${process.env.PATH ?? ""}`,
-          };
-        }
-      }
-    }
+    const argv = buildEffectiveRunnerExecArgv(validated, {
+      repoRoot: params.repoRoot,
+      commitSha: params.commitSha,
+      runDir: params.runDir ?? dirname(params.workRoot),
+    });
     return await runJsonProtocolCommand({
-      argv: runnerDescriptorToExecArgv(validated),
+      argv,
       cwd: checkout.checkoutDir,
       fixtures: params.fixtures,
-      env: probeEnv,
       timeoutMs: params.timeoutMs,
       label: `${label} (${validated.entry})`,
     });

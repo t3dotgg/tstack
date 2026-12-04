@@ -761,6 +761,9 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
   if (!isCheckerRole(role)) {
     throw new Error(`Role '${String(role)}' is not a valid checker role.`);
   }
+  if (params.baseOnly === true && !isKeyWriterRole(role) && role !== "arbiter") {
+    throw new Error(`baseOnly mode is forbidden for role '${role}'; '${role}' must always bind to headSha.`);
+  }
   if (role === "reviewer" && (params.validateOutputOverride || params.outputSchemaOverride)) {
     throw new Error("Custom output schema/validator overrides are forbidden for reviewer role.");
   }

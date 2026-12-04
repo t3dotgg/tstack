@@ -530,8 +530,24 @@ export function validateRunnerDescriptor(raw: unknown, path: string, errors: str
   const rt = runtime as RunnerRuntime;
   // Bind executed argv strictly to the verified tracked `entry` path (prevent verifying one file and executing another).
   if (rt === "python3" || rt === "node") {
-    if (argv.length > 0 && argv[0] !== entry) {
-      errors.push(`${path}.argv[0] must equal ${path}.entry ('${entry}') for runtime '${rt}'`);
+    if (argv.length > 0) {
+      const forbiddenFlags =
+        rt === "python3"
+          ? new Set(["-c", "-m", "-"])
+          : new Set(["-e", "--eval", "-p", "--print", "-"]);
+      let firstPositional: string | undefined;
+      for (const token of argv) {
+        if (forbiddenFlags.has(token) || (rt === "python3" && (token.startsWith("-c") || token.startsWith("-m")))) {
+          errors.push(`${path}.argv contains forbidden code-execution flag '${token}' for runtime '${rt}'`);
+          break;
+        }
+        if (token.startsWith("-")) continue;
+        firstPositional = token;
+        break;
+      }
+      if (firstPositional !== entry) {
+        errors.push(`${path}.argv first script argument must equal ${path}.entry ('${entry}') for runtime '${rt}'`);
+      }
     }
   } else if (rt === "bun") {
     const validDirect = argv.length === 0 || argv[0] === entry;
@@ -554,13 +570,21 @@ export function validateRunnerDescriptor(raw: unknown, path: string, errors: str
       errors.push(`${path}.argv must include ['--manifest-path', '${entry}'] when entry is not root Cargo.toml`);
     }
   } else if (rt === "swift") {
-    if (entry.endsWith(".swift")) {
-      if (argv.length > 0 && argv[0] !== entry) {
-        errors.push(`${path}.argv[0] must equal ${path}.entry ('${entry}') for swift script execution`);
-      }
-    } else if (entry === "Package.swift" || entry.endsWith("/Package.swift")) {
+    if (entry === "Package.swift" || entry.endsWith("/Package.swift")) {
       if (argv.length === 0 || argv[0] !== "run") {
         errors.push(`${path}.argv must start with 'run' for swift package execution`);
+      }
+      const pkgDir = entry === "Package.swift" ? "." : entry.slice(0, -"/Package.swift".length);
+      const ppIdx = argv.indexOf("--package-path");
+      if (ppIdx !== -1 && argv[ppIdx + 1] !== pkgDir) {
+        errors.push(`${path}.argv --package-path must equal '${pkgDir}' for '${entry}'`);
+      }
+      if (entry !== "Package.swift" && ppIdx === -1) {
+        errors.push(`${path}.argv must include ['--package-path', '${pkgDir}'] when entry is not root Package.swift`);
+      }
+    } else if (entry.endsWith(".swift")) {
+      if (argv.length > 0 && argv[0] !== entry) {
+        errors.push(`${path}.argv[0] must equal ${path}.entry ('${entry}') for swift script execution`);
       }
     } else {
       errors.push(`${path}.entry must be a .swift file or Package.swift for runtime 'swift'`);
@@ -572,8 +596,8 @@ export function validateRunnerDescriptor(raw: unknown, path: string, errors: str
 export function runnerDescriptorToExecArgv(desc: RunnerDescriptor): string[] {
   // Always execute without a shell, bound to the verified `desc.entry`.
   if (desc.runtime === "python3" || desc.runtime === "node") {
-    const extra = desc.argv[0] === desc.entry ? desc.argv.slice(1) : desc.argv;
-    return [desc.runtime, desc.entry, ...extra];
+    if (desc.argv.length === 0) return [desc.runtime, desc.entry];
+    return [desc.runtime, ...desc.argv];
   }
   if (desc.runtime === "bun") {
     if (desc.argv.length === 0) return ["bun", "run", desc.entry];
