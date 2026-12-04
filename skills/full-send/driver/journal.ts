@@ -1814,13 +1814,6 @@ export function replayJournal(journalPath: string): ReplayResult {
       case "checker_cleanup_deferred": {
         const clientRequestId = typeof p.clientRequestId === "string" ? p.clientRequestId : entry.transitionId;
         checkers[clientRequestId] = mergeCheckerRecord(checkers[clientRequestId], entry);
-        if (entry.type === "checker_cleanup_deferred") {
-          const rec = checkers[clientRequestId]!;
-          const target = rec.projectId ? `project=${rec.projectId}` : rec.checkoutDir ? `checkout=${rec.checkoutDir}` : clientRequestId;
-          addWarning(
-            `Deferred checker cleanup for ${clientRequestId} (${target}): ${rec.cleanupDeferredError ?? "cleanup failed"}; will retry on next authenticated run.`,
-          );
-        }
         break;
       }
       case "key_stage_decided": {
@@ -2568,6 +2561,20 @@ export function replayJournal(journalPath: string): ReplayResult {
   const settledDismissals = arbiterRulings.filter(
     (r) => r.outcome === "dismissed" || r.outcome === "decided_for_builder",
   );
+
+  // Surface deferred checker cleanup warnings strictly from records whose cleanup is still pending.
+  for (const rec of Object.values(checkers)) {
+    if (!rec.cleanedUp && rec.cleanupDeferredError) {
+      const target = rec.projectId
+        ? `project=${rec.projectId}`
+        : rec.checkoutDir
+          ? `checkout=${rec.checkoutDir}`
+          : rec.clientRequestId;
+      addWarning(
+        `Deferred checker cleanup for ${rec.clientRequestId} (${target}): ${rec.cleanupDeferredError}; will retry on next authenticated run.`,
+      );
+    }
+  }
 
   return {
     state: {

@@ -3377,8 +3377,34 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
         expect(deferredCheckers).toHaveLength(2);
         expect(midState.warnings.filter((w) => w.includes("Deferred checker cleanup"))).toHaveLength(2);
 
-        // After reauthentication (fresh working client), retrying runKeyStage drains BOTH deferred cleanups first
-        // before rejecting the permanently failed attempt!
+        // If project deletion fails again during a retry (transient cleanup outage), the recorded permanent failure MUST
+        // stay primary (never obscured by the cleanup error) while keeping the deferred-cleanup warning visible.
+        const failingDeleteClient: McpToolCaller = {
+          async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
+            if (name === "t3_project_delete") {
+              throw new Error("Cleanup service temporarily unavailable");
+            }
+            return client.callTool<T>(name, args);
+          },
+        };
+        await expect(
+          runKeyStage({
+            runId: env.runPaths.runId,
+            runDir: env.runPaths.runDir,
+            repoRoot: env.repoDir,
+            baseSha: env.repo.baseSha,
+            expectedRequestSha256: env.requestSha256,
+            lock,
+            capabilities: DEFAULT_FAKE_CAPABILITIES,
+            client: failingDeleteClient,
+            waitPollTimeoutMs: 25,
+          }),
+        ).rejects.toThrow(/already failed/u);
+        const stillPending = replayJournal(env.runPaths.journalPath).state;
+        expect(stillPending.warnings.filter((w) => w.includes("Deferred checker cleanup"))).toHaveLength(2);
+
+        // After reauthentication & service recovery (working client), retrying runKeyStage drains BOTH deferred cleanups
+        // and clears all deferred-cleanup warnings (zero stale warnings left in status/report)!
         await expect(
           runKeyStage({
             runId: env.runPaths.runId,
@@ -3395,6 +3421,7 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
         expect(fake.projects.size).toBe(0);
         expect(fake.deletedProjectIds).toHaveLength(2);
         const afterReauth = replayJournal(env.runPaths.journalPath).state;
+        expect(afterReauth.warnings.filter((w) => w.includes("Deferred checker cleanup"))).toHaveLength(0);
         for (const rec of Object.values(afterReauth.checkers)) {
           expect(rec.cleanedUp).toBe(true);
           expect(rec.cleanupDeferredError).toBeUndefined();

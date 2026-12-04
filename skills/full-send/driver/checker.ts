@@ -914,18 +914,11 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
     );
     if (existing.status === "failed") {
       if (!existing.cleanedUp && (existing.projectId || existing.checkoutDir)) {
-        await cleanupCheckerResources(client, journalPath, params.runId, clientRequestId, {
-          role,
-          briefId: brief.briefId,
-          briefSha256: brief.briefSha256,
-          requestSha256: brief.requestSha256,
-          baseSha: effectiveBaseSha,
-          commitSha,
-          projectId: existing.projectId,
-          checkoutDir: existing.checkoutDir,
-          modelSelection: pinnedModelSelection,
-          shouldJournal: true,
-        });
+        try {
+          await cleanupRetainedChecker(client, journalPath, params.runId, clientRequestId);
+        } catch {
+          // Deferred cleanup failure is already journaled; surface the recorded permanent checker error.
+        }
       }
       throw new Error(
         `Checker '${clientRequestId}' already failed (${existing.error ?? "unknown error"}); start a new attempt with a fresh clientRequestId.`,
