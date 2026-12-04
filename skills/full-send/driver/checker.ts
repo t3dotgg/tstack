@@ -103,6 +103,7 @@ export class CheckerRunawayError extends Error {
 }
 
 export class CheckerCapCleanupError extends Error {
+  readonly stopReason = "checker_cleanup_uncertain" as const;
   readonly role: CheckerRole;
   readonly threadId: string;
   readonly projectId?: string;
@@ -1263,6 +1264,48 @@ async function requestAndConfirmInterrupt(
   };
 }
 
+function safeAppendCheckerJournal(
+  journalPath: string,
+  runId: string,
+  type:
+    | "checker_prepared"
+    | "checker_started"
+    | "checker_progress"
+    | "checker_completed"
+    | "checker_failed"
+    | "checker_capped"
+    | "checker_cleaned_up"
+    | "checker_cleanup_deferred",
+  clientRequestId: string,
+  payload: Record<string, unknown>,
+): { readonly ok: boolean; readonly error?: string } {
+  try {
+    appendNextCheckerJournal(journalPath, runId, type, clientRequestId, payload);
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+async function isProjectConfirmedAbsent(
+  client: McpToolCaller,
+  projectId: string,
+  scheduleTimer?: (callback: () => void, delayMs: number) => () => void,
+): Promise<boolean> {
+  try {
+    const registered = await raceWithShortTimeout(
+      listRegisteredProjects(client),
+      CAP_RECOVERY_RPC_TIMEOUT_MS,
+      "t3_project_list",
+      scheduleTimer,
+    );
+    return !registered.some((p) => p.id === projectId);
+  } catch (err) {
+    if (err instanceof TokenExpiredError) throw err;
+    return false;
+  }
+}
+
 export async function reconcileCappedChecker(
   client: McpToolCaller,
   journalPath: string,
@@ -1293,9 +1336,31 @@ export async function reconcileCappedChecker(
       deferCleanupReason = err instanceof Error ? err.message : String(err);
     }
   }
+  // General rule (uncertain cleanup/recovery): on resume, if t3_project_list confirms the
+  // project is already gone, remove the local checkout and treat cleanup as done.
+  if (resolvedProjectId && (await isProjectConfirmedAbsent(client, resolvedProjectId, scheduleTimer))) {
+    if (rec.checkoutDir && existsSync(rec.checkoutDir)) {
+      rmSync(rec.checkoutDir, { recursive: true, force: true });
+    }
+    if (rec.modelSelection) {
+      safeAppendCheckerJournal(journalPath, runId, "checker_cleaned_up", clientRequestId, {
+        role: rec.role,
+        briefId: rec.briefId,
+        briefSha256: rec.briefSha256,
+        requestSha256: rec.requestSha256 ?? "",
+        baseSha: rec.baseSha ?? rec.commitSha,
+        commitSha: rec.commitSha,
+        clientRequestId,
+        projectId: resolvedProjectId,
+        ...(rec.checkoutDir ? { checkoutDir: rec.checkoutDir } : {}),
+        modelSelection: rec.modelSelection,
+        provider: rec.modelSelection.provider,
+        model: rec.modelSelection.model,
+      });
+    }
+    return;
+  }
   let confirmedInterrupted = rec.interrupted === true;
-  // S2: Confirm the targeted stop FIRST, THEN require a complete post-stop listing of every
-  // page of t3_thread_list(includeSubagents: true) before allowing force:true.
   if (!confirmedInterrupted && effectiveThreadId && rec.modelSelection) {
     let interrupted = false;
     let interruptError: string | undefined;
@@ -1319,7 +1384,7 @@ export async function reconcileCappedChecker(
       interruptError = intErr instanceof Error ? intErr.message : String(intErr);
     }
     confirmedInterrupted = interrupted;
-    appendNextCheckerJournal(journalPath, runId, "checker_capped", clientRequestId, {
+    safeAppendCheckerJournal(journalPath, runId, "checker_capped", clientRequestId, {
       role: rec.role,
       briefId: rec.briefId,
       briefSha256: rec.briefSha256,
@@ -1344,11 +1409,13 @@ export async function reconcileCappedChecker(
       error: rec.error ?? "checker capped",
     });
   }
-  // S2 + Q1=1A: When we have a launch-returned threadId whose stop is not yet confirmed,
-  // defer project deletion without issuing a force:false call against our own live thread, so
-  // healthy resume can confirm the stop and clean up the dedicated project. Otherwise run a
-  // complete post-stop listing of every page of t3_thread_list(includeSubagents: true).
-  if (effectiveThreadId && !confirmedInterrupted) {
+  // General rule: if cleanup was already preserved/uncertain and project still exists on T3,
+  // never force-delete — keep checkout and stop again with checker_cleanup_uncertain.
+  if (preserveProjectFlag && resolvedProjectId) {
+    deferCleanupReason =
+      deferCleanupReason ??
+      `Temporary project '${resolvedProjectId}' is preserved due to uncertain cleanup; refusing forced deletion while it still exists in T3 Code.`;
+  } else if (effectiveThreadId && !confirmedInterrupted) {
     deferCleanupReason =
       deferCleanupReason ??
       `Checker thread '${effectiveThreadId}' is not confirmed stopped; deferring project deletion until stop is confirmed.`;
@@ -1384,10 +1451,6 @@ export async function reconcileCappedChecker(
       return;
     }
     try {
-      // Q1 = 1A exact gate: allow force:true ONLY after the checker is confirmed stopped by its
-      // own launch-returned ID, every page of post-stop t3_thread_list showed only that ID, and
-      // projectPreserved has never been set. Otherwise use force:false only (and every non-forced
-      // refusal makes preservation sticky).
       const allowForceDelete = Boolean(effectiveThreadId) && confirmedInterrupted && !preserveProjectFlag;
       await cleanupCheckerResources(client, journalPath, runId, clientRequestId, {
         role: refreshed.role,
@@ -1421,7 +1484,6 @@ export async function reconcileCappedChecker(
         modelSelection: refreshed.modelSelection,
         projectPreserved: preserveProjectFlag || !allowForceDelete,
       });
-      // Deferred cleanup failure is already journaled; do not mask primary outcome.
     }
   }
 }
@@ -1640,6 +1702,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
     let startedJournaled = existing?.status === "started";
     let cleanedUp = existing?.cleanedUp ?? false;
     let retainForResume = false;
+    let capRecoveryEntered = false;
     let deferDestructiveCleanupReason: string | undefined;
     let preserveProjectOnDefer = existing?.projectPreserved === true;
     let attemptInterrupted = existing?.interrupted === true;
@@ -1942,16 +2005,12 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
         if (err instanceof ThreadStalledError || err instanceof WaitAbortedError) {
           retainForResume = true;
         } else if (err instanceof CheckerCapExceededError) {
-          // Ensure finally runs cleanup (deleting temp project + any server-side thread accepted
-          // during a hung launch) even if the cap fired while retainForResume was true during launch.
+          // General rule (uncertain cleanup/recovery): enter cap recovery and fail closed on
+          // destructive deletion BEFORE any journal write or RPC so any failure keeps checkout,
+          // never force-deletes, journals best-effort, and stops with checker_cleanup_uncertain.
+          capRecoveryEntered = true;
           retainForResume = false;
-          // Fix D (R-P5 / S2): journal checker_capped BEFORE calling t3_thread_interrupt so a crash
-          // after interrupt ack still recovers cleanly to attempt 2 instead of reattaching to a killed thread.
-          // Sol Design Ruling (Q1 = 1A, Q2 = 2A) + S2:
-          // 1. Journal checker_capped(interrupted: false) BEFORE calling t3_thread_interrupt.
-          // 2. Interrupt ONLY the launch-returned threadId and confirm stop.
-          // 3. ONLY AFTER stop is confirmed (or when !threadId), run a complete post-stop listing
-          //    of every page of t3_thread_list(includeSubagents: true) before allowing force:true.
+          deferDestructiveCleanupReason = "Checker cap recovery did not complete cleanup verification.";
           const capPayloadBase = {
             role,
             briefId: brief.briefId,
@@ -1974,10 +2033,21 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
             ...(preserveProjectOnDefer ? { projectPreserved: true } : {}),
             error: err.message,
           };
-          appendNextCheckerJournal(journalPath, params.runId, "checker_capped", clientRequestId, {
+          const preJournal = safeAppendCheckerJournal(journalPath, params.runId, "checker_capped", clientRequestId, {
             ...capPayloadBase,
             interrupted: false,
           });
+          if (!preJournal.ok) {
+            preserveProjectOnDefer = true;
+            deferDestructiveCleanupReason = `Failed to journal checker cap before recovery: ${preJournal.error}`;
+            throw new CheckerCapCleanupError({
+              role,
+              threadId: threadId ?? "",
+              projectId,
+              interruptError: preJournal.error,
+              cleanupError: deferDestructiveCleanupReason,
+            });
+          }
           let interrupted = false;
           let interruptError: string | undefined;
           if (threadId) {
@@ -1997,7 +2067,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
             } catch (intErr) {
               if (intErr instanceof TokenExpiredError) {
                 retainForResume = true;
-                appendNextCheckerJournal(journalPath, params.runId, "checker_capped", clientRequestId, {
+                safeAppendCheckerJournal(journalPath, params.runId, "checker_capped", clientRequestId, {
                   ...capPayloadBase,
                   interrupted: false,
                   interruptError: intErr.message,
@@ -2011,9 +2081,6 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
               "t3_thread_launch returned no threadId; requiring confirmed non-forced project deletion before retry.";
           }
           attemptInterrupted = interrupted;
-          // S2 + Q1=1A: Defer project deletion while our launch-returned threadId is not yet
-          // confirmed stopped (avoiding a guaranteed non-forced refusal against our own thread).
-          // Once stop is confirmed (or when !threadId), run a complete post-stop listing before cleanup.
           if (threadId && !interrupted) {
             deferDestructiveCleanupReason =
               interruptError ??
@@ -2036,14 +2103,29 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
               if (!threadId) {
                 interruptError = verification.lookupError;
               }
+            } else {
+              deferDestructiveCleanupReason = undefined;
             }
+          } else {
+            deferDestructiveCleanupReason = undefined;
           }
-          appendNextCheckerJournal(journalPath, params.runId, "checker_capped", clientRequestId, {
+          const postJournal = safeAppendCheckerJournal(journalPath, params.runId, "checker_capped", clientRequestId, {
             ...capPayloadBase,
             ...(preserveProjectOnDefer ? { projectPreserved: true } : {}),
             interrupted,
             ...(interruptError ? { interruptError } : {}),
           });
+          if (!postJournal.ok) {
+            preserveProjectOnDefer = true;
+            deferDestructiveCleanupReason = `Failed to journal checker cap recovery state: ${postJournal.error}`;
+            throw new CheckerCapCleanupError({
+              role,
+              threadId: threadId ?? "",
+              projectId,
+              interruptError: interruptError ?? postJournal.error,
+              cleanupError: deferDestructiveCleanupReason,
+            });
+          }
         }
         throw err;
       }
@@ -2104,8 +2186,10 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
       if (
         startedJournaled &&
         !retainForResume &&
+        !capRecoveryEntered &&
         !(err instanceof WaitAbortedError) &&
-        !(err instanceof CheckerCapExceededError)
+        !(err instanceof CheckerCapExceededError) &&
+        !(err instanceof CheckerCapCleanupError)
       ) {
         const errorMsg = err instanceof Error ? err.message : String(err);
         try {
@@ -2137,7 +2221,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
         if (deferDestructiveCleanupReason) {
           cleanupError = new Error(deferDestructiveCleanupReason);
         } else {
-          const isCapRecovery = primaryError instanceof CheckerCapExceededError;
+          const isCapRecovery = capRecoveryEntered || primaryError instanceof CheckerCapExceededError;
           try {
             await cleanupCheckerResources(client, journalPath, params.runId, clientRequestId, {
               role,

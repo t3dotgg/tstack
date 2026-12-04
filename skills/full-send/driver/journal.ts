@@ -2595,7 +2595,7 @@ export function replayJournal(journalPath: string): ReplayResult {
             stopReason === "stalled_on_approval" ||
             stopReason === "wait_timeout" ||
             stopReason === "checker_runaway" ||
-            stopReason === "checker_cap_cleanup_pending" ||
+            stopReason === "checker_cleanup_uncertain" ||
             stopReason === "approval_required" ||
             stopReason === "token_expired" ||
             stopReason === "ci_wait_timeout" ||

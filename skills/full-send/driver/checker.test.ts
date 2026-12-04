@@ -17,9 +17,7 @@ import { assembleBrief, BRIEF_SEPARATOR, CLAIMS_HEADING, verifyBriefIntegrity } 
 import {
   CheckerCapCleanupError,
   CheckerRunawayError,
-  cleanupRetainedChecker,
   createIsolatedCheckout,
-  reconcileCappedChecker,
   runChecker,
 } from "./checker.ts";
 import { DEFAULT_FAKE_CAPABILITIES, startFakeT3Server } from "./fake_t3.ts";
@@ -2498,348 +2496,44 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
           expect(flakyWaitCalls).toBe(2);
         }
 
-        // R5 #2: When BOTH t3_thread_interrupt AND t3_project_delete fail on attempt 1, MUST refuse
-        // launching attempt 2 (throwing CheckerCapCleanupError) and leave attempt 1 resumable until reconciled!
+        // General Rule (Coordinator Ruling — Uncertain Cleanup / Recovery):
+        // If any step of cap recovery or checker cleanup throws, times out, or has an unknown outcome
+        // (including an unwritable journal or an unverified/archived thread), NEVER force-delete:
+        // keep the checkout, journal best-effort, and stop with CheckerCapCleanupError (checker_cleanup_uncertain).
+        // On resume: if t3_project_list confirms the project is gone, remove the checkout and treat cleanup as done;
+        // otherwise keep the checkout and stop again without force-deleting.
         {
-          const { CheckerCapCleanupError } = await import("./checker.ts");
-          let bothFailNow = 77_200;
-          const bothFailBrief = assembleBrief({
+          // (a) Failed journal write during cap recovery MUST NOT fall through to forced deletion!
+          let jFailNow = 77_100;
+          const jFailBrief = assembleBrief({
             runDir: run.runDir,
             expectedRequestSha256: run.requestSha256,
             role: "reviewer",
-            briefId: "fixd-r5-both-stop-and-delete-fail",
+            briefId: "fixd-general-journal-fail-cap",
             baseSha,
             headSha,
           });
-          const bothFailCid1 = "fullsend:fs-fixd-caps:checker:reviewer:fixd-r5-both-stop-and-delete-fail";
-          const bothFailCid2 = `${bothFailCid1}:cap-retry-2`;
-          fakeT3.injectFault("t3_thread_wait", {
-            kind: "wait_timeout",
-            remaining: 20,
-            match: (_args, thread) =>
-              Boolean(thread?.title.includes("fixd-r5-both-stop-and-delete-fail") && !thread.title.endsWith("-a2")),
-          });
-          const launchesBeforeBothFail = fakeT3.launchedThreads.length;
-          const bothFailClient: McpToolCaller = {
-            async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
-              if (name === "t3_thread_wait") {
-                bothFailNow += Number(args.timeoutMs ?? 25);
-              }
-              if (name === "t3_thread_interrupt") {
-                // R6 #2: Live T3 returns non-terminal 'interrupt_requested' while thread is still running!
-                return { threadId: String(args.threadId ?? ""), runId: "r-active", status: "interrupt_requested" } as T;
-              }
-              if (name === "t3_project_delete") {
-                throw new Error("delete outage");
-              }
-              return rawClient.callTool<T>(name, args);
-            },
-          };
-          await expect(
-            runChecker({
-              runId: "fs-fixd-caps",
-              runDir: run.runDir,
-              repoRoot: repoDir,
-              role: "reviewer",
-              commitSha: headSha,
-              baseSha,
-              brief: bothFailBrief,
-              lock,
-              capabilities: DEFAULT_FAKE_CAPABILITIES,
-              client: bothFailClient,
-              clientRequestId: bothFailCid1,
-              waitPollTimeoutMs: 25,
-              noProgressTimeoutMs: 60,
-              wallTimeoutMs: 500,
-              now: () => bothFailNow,
-              sleep: async (ms) => {
-                bothFailNow += ms;
-              },
-            }),
-          ).rejects.toThrow(CheckerCapCleanupError);
-          // Strictly ONLY attempt 1 was launched (attempt 2 refused while attempt 1 is still potentially running!).
-          expect(fakeT3.launchedThreads.length).toBe(launchesBeforeBothFail + 1);
-          const midBothFail = replayJournal(run.journalPath).state.checkers[bothFailCid1]!;
-          expect(midBothFail.status).toBe("capped");
-          expect(midBothFail.interrupted).toBe(false);
-          expect(midBothFail.cleanedUp).toBe(false);
-          expect(fakeT3.projects.size).toBe(2); // bystander + attempt 1
-
-          // Once T3 recovers, resume reconciles attempt 1 (interrupts + deletes project) and completes attempt 2!
-          const recoveredBothFail = await runChecker({
-            runId: "fs-fixd-caps",
-            runDir: run.runDir,
-            repoRoot: repoDir,
-            role: "reviewer",
-            commitSha: headSha,
-            baseSha,
-            brief: bothFailBrief,
-            lock,
-            capabilities: DEFAULT_FAKE_CAPABILITIES,
-            client: rawClient,
-            clientRequestId: bothFailCid1,
-            waitPollTimeoutMs: 25,
-            noProgressTimeoutMs: 60,
-            wallTimeoutMs: 500,
-            now: () => bothFailNow,
-            sleep: async (ms) => {
-              bothFailNow += ms;
-            },
-          });
-          expect(recoveredBothFail.clientRequestId).toBe(bothFailCid2);
-          expect(recoveredBothFail.output).toEqual(validReviewerOut);
-          const afterBothFail = replayJournal(run.journalPath).state.checkers[bothFailCid1]!;
-          expect(afterBothFail.interrupted).toBe(true);
-          expect(afterBothFail.cleanedUp).toBe(true);
-          expect([...fakeT3.projects.keys()]).toEqual([bystanderProj.id]);
-
-          // R6 #3: Resuming checker_runaway MUST NOT advance to a new cycle while prior cycle's attempt 2
-          // is still unconfirmed stopped (interrupted: false, cleanedUp: false)!
-          const { appendNextJournalEntry } = await import("./journal.ts");
-          const r6Brief = assembleBrief({
-            runDir: run.runDir,
-            expectedRequestSha256: run.requestSha256,
-            role: "reviewer",
-            briefId: "fixd-r6-unreconciled-cycle-gate",
-            baseSha,
-            headSha,
-          });
-          const r6BaseCid = "fullsend:fs-fixd-caps:checker:reviewer:fixd-r6-unreconciled-cycle-gate";
-          const r6ModelSelection = {
-            provider: lock.roles.reviewer.provider,
-            model: lock.roles.reviewer.model,
-            options: lock.roles.reviewer.options,
-          };
-          appendNextJournalEntry(run.journalPath, {
-            runId: "fs-fixd-caps",
-            type: "checker_capped",
-            stage: "review",
-            transitionId: "fs-fixd-caps:r6-3-a1-capped",
-            payload: {
-              role: "reviewer",
-              briefId: r6Brief.briefId,
-              briefSha256: r6Brief.briefSha256,
-              requestSha256: r6Brief.requestSha256,
-              baseSha,
-              commitSha: headSha,
-              clientRequestId: r6BaseCid,
-              projectId: "proj-r6-a1",
-              threadId: "thread-r6-a1",
-              modelSelection: r6ModelSelection,
-              attempt: 1,
-              capKind: "no_progress",
-              elapsedMs: 60,
-              capMs: 60,
-              interrupted: true,
-              error: "capped",
-            },
-          });
-          appendNextJournalEntry(run.journalPath, {
-            runId: "fs-fixd-caps",
-            type: "checker_cleaned_up",
-            stage: "review",
-            transitionId: "fs-fixd-caps:r6-3-a1-cleaned",
-            payload: {
-              role: "reviewer",
-              briefId: r6Brief.briefId,
-              briefSha256: r6Brief.briefSha256,
-              requestSha256: r6Brief.requestSha256,
-              baseSha,
-              commitSha: headSha,
-              clientRequestId: r6BaseCid,
-              projectId: "proj-r6-a1",
-              modelSelection: r6ModelSelection,
-            },
-          });
-          appendNextJournalEntry(run.journalPath, {
-            runId: "fs-fixd-caps",
-            type: "checker_capped",
-            stage: "review",
-            transitionId: "fs-fixd-caps:r6-3-unreconciled-a2",
-            payload: {
-              role: "reviewer",
-              briefId: r6Brief.briefId,
-              briefSha256: r6Brief.briefSha256,
-              requestSha256: r6Brief.requestSha256,
-              baseSha,
-              commitSha: headSha,
-              clientRequestId: `${r6BaseCid}:cap-retry-2`,
-              projectId: "proj-r6-a2-still-alive",
-              threadId: "thread-r6-a2-still-alive",
-              modelSelection: r6ModelSelection,
-              attempt: 2,
-              capKind: "wall_timeout",
-              elapsedMs: 120,
-              capMs: 120,
-              interrupted: false,
-              interruptError: "503",
-              error: "capped",
-            },
-          });
-          appendNextJournalEntry(run.journalPath, {
-            runId: "fs-fixd-caps",
-            type: "stop_resumed",
-            stage: "review",
-            transitionId: "fs-fixd-caps:stop-resumed:1001",
-            payload: {
-              stopSeq: 1001,
-              stopReason: "checker_runaway",
-              checkerClientRequestId: r6BaseCid,
-              exhaustedCycle: 0,
-            },
-          });
-          const outageClient: McpToolCaller = {
-            async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
-              if (name === "t3_thread_interrupt" || name === "t3_project_delete") {
-                throw new Error("503 cleanup outage");
-              }
-              return rawClient.callTool<T>(name, args);
-            },
-          };
-          const launchesBeforeCycleAdvance = fakeT3.launchedThreads.length;
-          await expect(
-            runChecker({
-              runId: "fs-fixd-caps",
-              runDir: run.runDir,
-              repoRoot: repoDir,
-              role: "reviewer",
-              commitSha: headSha,
-              baseSha,
-              brief: r6Brief,
-              lock,
-              capabilities: DEFAULT_FAKE_CAPABILITIES,
-              client: outageClient,
-              clientRequestId: r6BaseCid,
-            }),
-          ).rejects.toThrow(CheckerCapCleanupError);
-          expect(fakeT3.launchedThreads.length).toBe(launchesBeforeCycleAdvance);
-
-          // R7 #1: Lost launch reply (`drop_after_launch`) at t=60_000 recovered at t=60_080 MUST preserve
-          // waitStartedAtMs=60_000 and hit wall_timeout at exact t=60_120 (NOT 60_080 + 120 = 60_200)!
-          let r7Now = 60_000;
-          let r7Items = 1;
-          const r7InterruptTimes: number[] = [];
-          const r7Brief = assembleBrief({
-            runDir: run.runDir,
-            expectedRequestSha256: run.requestSha256,
-            role: "reviewer",
-            briefId: "fixd-r7-lost-launch-wall",
-            baseSha,
-            headSha,
-          });
-          const r7Cid1 = "fullsend:fs-fixd-caps:checker:reviewer:fixd-r7-lost-launch-wall";
-          fakeT3.injectFault("t3_thread_launch", {
-            kind: "drop_after_launch",
-            status: 502,
-            remaining: 1,
-            match: (args) => String(args.title ?? "").includes("fixd-r7-lost-launch-wall"),
-          });
-          await expect(
-            runChecker({
-              runId: "fs-fixd-caps",
-              runDir: run.runDir,
-              repoRoot: repoDir,
-              role: "reviewer",
-              commitSha: headSha,
-              baseSha,
-              brief: r7Brief,
-              lock,
-              capabilities: DEFAULT_FAKE_CAPABILITIES,
-              client: rawClient,
-              clientRequestId: r7Cid1,
-              waitPollTimeoutMs: 20,
-              noProgressTimeoutMs: 200,
-              wallTimeoutMs: 120,
-              now: () => r7Now,
-            }),
-          ).rejects.toThrow(/502/u);
-          expect(replayJournal(run.journalPath).state.checkers[r7Cid1]?.waitStartedAtMs).toBe(60_000);
-
-          // Recover 80ms later: ONLY 40ms of original 120ms wall budget remains (deadline = 60_120)!
-          r7Now = 60_080;
-          fakeT3.injectFault("t3_thread_wait", {
-            kind: "wait_timeout",
-            remaining: 20,
-            match: (_args, thread) =>
-              Boolean(thread?.title.includes("fixd-r7-lost-launch-wall") && !thread.title.endsWith("-a2")),
-          });
-          const r7Client: McpToolCaller = {
-            async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
-              const tid = String(args.threadId ?? "");
-              const thread = fakeT3.launchedThreads.find((t) => t.threadId === tid);
-              if (name === "t3_thread_wait" && thread?.title.includes("fixd-r7-lost-launch-wall") && !thread.title.endsWith("-a2")) {
-                r7Items += 1;
-                fakeT3.setThreadState(tid, { itemCount: r7Items });
-                r7Now += Number(args.timeoutMs ?? 20);
-              }
-              if (name === "t3_thread_interrupt") {
-                r7InterruptTimes.push(r7Now);
-              }
-              return rawClient.callTool<T>(name, args);
-            },
-          };
-          const r7Res = await runChecker({
-            runId: "fs-fixd-caps",
-            runDir: run.runDir,
-            repoRoot: repoDir,
-            role: "reviewer",
-            commitSha: headSha,
-            baseSha,
-            brief: r7Brief,
-            lock,
-            capabilities: DEFAULT_FAKE_CAPABILITIES,
-            client: r7Client,
-            clientRequestId: r7Cid1,
-            waitPollTimeoutMs: 20,
-            noProgressTimeoutMs: 200,
-            wallTimeoutMs: 120,
-            now: () => r7Now,
-            sleep: async (ms) => {
-              r7Now += ms;
-            },
-          });
-          expect(r7Res.clientRequestId).toBe(`${r7Cid1}:cap-retry-2`);
-          expect(r7InterruptTimes).toEqual([60_120]);
-          expect(replayJournal(run.journalPath).state.checkers[r7Cid1]?.capKind).toBe("wall_timeout");
-          expect(replayJournal(run.journalPath).state.checkers[r7Cid1]?.capElapsedMs).toBe(120);
-
-          // R7 #2: Second-cap stop with failed interrupt + failed delete reports pending cleanup in question
-          // instead of falsely claiming both threads were cleaned up, while preserving both cap labels & thread IDs!
-          let r7pNow = 65_000;
-          const r7pBrief = assembleBrief({
-            runDir: run.runDir,
-            expectedRequestSha256: run.requestSha256,
-            role: "reviewer",
-            briefId: "fixd-r7-second-cap-cleanup-pending",
-            baseSha,
-            headSha,
-          });
-          const r7pCid1 = "fullsend:fs-fixd-caps:checker:reviewer:fixd-r7-second-cap-cleanup-pending";
+          const jFailCid = "fullsend:fs-fixd-caps:checker:reviewer:fixd-general-journal-fail-cap";
           fakeT3.injectFault("t3_thread_wait", {
             kind: "wait_timeout",
             remaining: 50,
-            match: (_args, thread) => Boolean(thread?.title.includes("fixd-r7-second-cap-cleanup-pending")),
+            match: (_args, thread) => Boolean(thread?.title.includes("fixd-general-journal-fail-cap")),
           });
-          const r7pClient: McpToolCaller = {
+          let madeJournalReadOnly = false;
+          const callsBeforeJFail = fakeT3.calls.length;
+          const jFailClient: McpToolCaller = {
             async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
-              const tid = String(args.threadId ?? "");
-              const thread = fakeT3.launchedThreads.find((t) => t.threadId === tid);
               if (name === "t3_thread_wait") {
-                r7pNow += Number(args.timeoutMs ?? 25);
-              }
-              if (name === "t3_thread_interrupt" && thread?.title.endsWith("-a2")) {
-                return { threadId: tid, runId: "r-a2", status: "interrupt_requested" } as T;
-              }
-              if (name === "t3_project_delete") {
-                const pid = String(args.projectId ?? "");
-                if (fakeT3.launchedThreads.some((t) => t.projectId === pid && t.title.includes("fixd-r7-second-cap-cleanup-pending") && t.title.endsWith("-a2"))) {
-                  throw new Error("a2 delete outage");
+                jFailNow += Number(args.timeoutMs ?? 25);
+                if (!madeJournalReadOnly && jFailNow >= 77_160) {
+                  madeJournalReadOnly = true;
+                  chmodSync(run.journalPath, 0o400);
                 }
               }
               return rawClient.callTool<T>(name, args);
             },
           };
-          let r7pErr: unknown;
+          let jFailErr: unknown;
           try {
             await runChecker({
               runId: "fs-fixd-caps",
@@ -2848,1494 +2542,253 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
               role: "reviewer",
               commitSha: headSha,
               baseSha,
-              brief: r7pBrief,
+              brief: jFailBrief,
               lock,
               capabilities: DEFAULT_FAKE_CAPABILITIES,
-              client: r7pClient,
-              clientRequestId: r7pCid1,
+              client: jFailClient,
+              clientRequestId: jFailCid,
               waitPollTimeoutMs: 25,
               noProgressTimeoutMs: 60,
               wallTimeoutMs: 500,
-              now: () => r7pNow,
+              now: () => jFailNow,
               sleep: async (ms) => {
-                r7pNow += ms;
+                jFailNow += ms;
               },
             });
           } catch (err) {
-            r7pErr = err;
+            jFailErr = err;
+          } finally {
+            chmodSync(run.journalPath, 0o600);
           }
-          expect(r7pErr).toBeInstanceOf(CheckerRunawayError);
-          const r7pRunaway = r7pErr as CheckerRunawayError;
-          expect(r7pRunaway.cleanupPending).toBe(true);
-          expect(r7pRunaway.question).toContain("still pending on T3 Code");
-          expect(r7pRunaway.question).not.toContain("Both threads were interrupted by thread ID and cleaned up.");
-          expect(r7pRunaway.question).toContain(`attempt 1: no-progress cap on thread '${r7pRunaway.firstThreadId}'`);
-          expect(r7pRunaway.question).toContain(`attempt 2: no-progress cap on thread '${r7pRunaway.threadId}'`);
-          // Clean up attempt 2's stranded project so bystander invariant stays clean for subsequent assertions.
-          const { reconcileAllPendingCappedCheckers } = await import("./checker.ts");
-          await reconcileAllPendingCappedCheckers(rawClient, run.journalPath, "fs-fixd-caps");
+          expect(jFailErr).toBeInstanceOf(CheckerCapCleanupError);
+          expect((jFailErr as CheckerCapCleanupError).stopReason).toBe("checker_cleanup_uncertain");
+          const jFailRec = replayJournal(run.journalPath).state.checkers[jFailCid]!;
+          const jFailDeletes = fakeT3.calls
+            .slice(callsBeforeJFail)
+            .filter((c) => c.toolName === "t3_project_delete" && c.args.projectId === jFailRec.projectId);
+          expect(jFailDeletes).toEqual([]);
+          expect(fakeT3.projects.has(jFailRec.projectId!)).toBe(true);
+          expect(existsSync(jFailRec.checkoutDir!)).toBe(true);
+          await rawClient.callTool("t3_project_delete", { projectId: jFailRec.projectId!, force: true });
+          rmSync(jFailRec.checkoutDir!, { recursive: true, force: true });
           expect([...fakeT3.projects.keys()]).toEqual([bystanderProj.id]);
 
-          // R8 #2: Abort BEFORE launch dispatch (during project creation) MUST NOT persist waitStartedAtMs
-          // or burn attempt 1's wall budget when resumed later!
-          {
-            let abortNow = 70_000;
-            const ac = new AbortController();
-            const preAbortBrief = assembleBrief({
-              runDir: run.runDir,
-              expectedRequestSha256: run.requestSha256,
-              role: "reviewer",
-              briefId: "fixd-r8-abort-before-dispatch",
-              baseSha,
-              headSha,
-            });
-            const preAbortCid = "fullsend:fs-fixd-caps:checker:reviewer:fixd-r8-abort-before-dispatch";
-            const abortOnCreateClient: McpToolCaller = {
-              async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
-                const res = await rawClient.callTool<T>(name, args);
-                if (name === "t3_project_create") {
-                  ac.abort();
-                }
-                return res;
-              },
-            };
-            const { WaitAbortedError } = await import("./t3.ts");
-            await expect(
-              runChecker({
-                runId: "fs-fixd-caps",
-                runDir: run.runDir,
-                repoRoot: repoDir,
-                role: "reviewer",
-                commitSha: headSha,
-                baseSha,
-                brief: preAbortBrief,
-                lock,
-                capabilities: DEFAULT_FAKE_CAPABILITIES,
-                client: abortOnCreateClient,
-                clientRequestId: preAbortCid,
-                wallTimeoutMs: 120,
-                noProgressTimeoutMs: 60,
-                now: () => abortNow,
-                signal: ac.signal,
-              }),
-            ).rejects.toThrow(WaitAbortedError);
-            const preAbortRec = replayJournal(run.journalPath).state.checkers[preAbortCid]!;
-            expect(preAbortRec.status).toBe("prepared");
-            expect(preAbortRec.launchDispatched).toBe(false);
-            expect(preAbortRec.waitStartedAtMs).toBeUndefined();
-
-            // Resume 500ms later (> 120ms wallTimeoutMs!): MUST complete on attempt 1 with fresh wall budget!
-            abortNow = 70_500;
-            const resumedAfterPreAbort = await runChecker({
+          // (b) Uncertain no-ID cleanup (archived bystander -> non-forced refusal) keeps checkout & stops
+          // with checker_cleanup_uncertain; resume while project still exists stops again without force:true;
+          // resume once project is gone from t3_project_list removes checkout, marks cleanedUp, and completes attempt 2!
+          let uncNow = 77_200;
+          const uncBrief = assembleBrief({
+            runDir: run.runDir,
+            expectedRequestSha256: run.requestSha256,
+            role: "reviewer",
+            briefId: "fixd-general-uncertain-cleanup",
+            baseSha,
+            headSha,
+          });
+          const uncCid = "fullsend:fs-fixd-caps:checker:reviewer:fixd-general-uncertain-cleanup";
+          const failFirstLaunchClient: McpToolCaller = {
+            supportsBeforeForwardHook: true as const,
+            async callTool<T = Record<string, unknown>>(
+              name: string,
+              args: Record<string, unknown>,
+              hooks?: { readonly onBeforeForward?: () => void },
+            ): Promise<T> {
+              if (name === "t3_thread_launch") {
+                hooks?.onBeforeForward?.();
+                throw new Error("network error before reaching T3");
+              }
+              return rawClient.callTool<T>(name, args, hooks);
+            },
+          };
+          await expect(
+            runChecker({
               runId: "fs-fixd-caps",
               runDir: run.runDir,
               repoRoot: repoDir,
               role: "reviewer",
               commitSha: headSha,
               baseSha,
-              brief: preAbortBrief,
+              brief: uncBrief,
               lock,
               capabilities: DEFAULT_FAKE_CAPABILITIES,
-              client: rawClient,
-              clientRequestId: preAbortCid,
-              wallTimeoutMs: 120,
-              noProgressTimeoutMs: 60,
-              now: () => abortNow,
-            });
-            expect(resumedAfterPreAbort.clientRequestId).toBe(preAbortCid);
-            expect(resumedAfterPreAbort.output).toEqual(validReviewerOut);
-
-            // R9 #1: Token expiry guard rejecting launch locally BEFORE dispatch MUST NOT persist
-            // launchDispatched=true or waitStartedAtMs, so resuming after wallTimeoutMs completes on attempt 1!
-            let tokNow = 71_000;
-            let tokenExpired = false;
-            const tokBrief = assembleBrief({
-              runDir: run.runDir,
-              expectedRequestSha256: run.requestSha256,
-              role: "reviewer",
-              briefId: "fixd-r9-token-expiry-before-dispatch",
-              baseSha,
-              headSha,
-            });
-            const tokCid = "fullsend:fs-fixd-caps:checker:reviewer:fixd-r9-token-expiry-before-dispatch";
-            const tokLaunchesBefore = fakeT3.launchedThreads.length;
-            const tokenGuardedClient: McpToolCaller = {
-              supportsBeforeForwardHook: true as const,
-              async callTool<T = Record<string, unknown>>(
-                name: string,
-                args: Record<string, unknown>,
-                hooks?: { readonly onBeforeForward?: () => void },
-              ): Promise<T> {
-                if (tokenExpired) {
-                  throw new TokenExpiredError(`token expired before ${name}`, { rpcName: name });
-                }
-                const res = await rawClient.callTool<T>(name, args, hooks);
-                if (name === "t3_project_create") {
-                  tokenExpired = true;
-                }
-                return res;
-              },
-            };
-            await expect(
-              runChecker({
-                runId: "fs-fixd-caps",
-                runDir: run.runDir,
-                repoRoot: repoDir,
-                role: "reviewer",
-                commitSha: headSha,
-                baseSha,
-                brief: tokBrief,
-                lock,
-                capabilities: DEFAULT_FAKE_CAPABILITIES,
-                client: tokenGuardedClient,
-                clientRequestId: tokCid,
-                wallTimeoutMs: 120,
-                noProgressTimeoutMs: 60,
-                now: () => tokNow,
-              }),
-            ).rejects.toThrow(TokenExpiredError);
-            expect(fakeT3.launchedThreads.length).toBe(tokLaunchesBefore);
-            const tokMid = replayJournal(run.journalPath).state.checkers[tokCid]!;
-            expect(tokMid.status).toBe("prepared");
-            expect(tokMid.launchDispatched).toBe(false);
-            expect(tokMid.waitStartedAtMs).toBeUndefined();
-
-            // Re-auth and resume 500ms later (> 120ms wallTimeoutMs): completes on attempt 1!
-            tokNow = 71_500;
-            const tokResumed = await runChecker({
-              runId: "fs-fixd-caps",
-              runDir: run.runDir,
-              repoRoot: repoDir,
-              role: "reviewer",
-              commitSha: headSha,
-              baseSha,
-              brief: tokBrief,
-              lock,
-              capabilities: DEFAULT_FAKE_CAPABILITIES,
-              client: rawClient,
-              clientRequestId: tokCid,
-              wallTimeoutMs: 120,
-              noProgressTimeoutMs: 60,
-              now: () => tokNow,
-            });
-            expect(tokResumed.clientRequestId).toBe(tokCid);
-            expect(tokResumed.output).toEqual(validReviewerOut);
-
-            // R11 #2 + Sol Design Ruling Q2=2A: Hung t3_thread_launch creates a live thread on T3 WITHOUT
-            // returning a threadId -> wall timer fires at 60ms, recovery MUST NOT guess/interrupt by title,
-            // MUST retain project & checkout, MUST NOT launch attempt 2, and MUST stop with CheckerCapCleanupError!
-            let hungLaunchNow = 71_800;
-            const hungLaunchDelays: number[] = [];
-            let fireLaunchWallTimer: (() => void) | undefined;
-            let liveAttempt1ThreadId: string | undefined;
-            const hungLaunchBrief = assembleBrief({
-              runDir: run.runDir,
-              expectedRequestSha256: run.requestSha256,
-              role: "reviewer",
-              briefId: "fixd-r11-hung-launch-wall",
-              baseSha,
-              headSha,
-            });
-            const hungLaunchCid = "fullsend:fs-fixd-caps:checker:reviewer:fixd-r11-hung-launch-wall";
-            let hungAttempt1 = false;
-            const interruptsBeforeHungLaunch = fakeT3.interruptedThreads.length;
-            const launchesBeforeHungLaunch = fakeT3.launchedThreads.length;
-            const hungLaunchClient: McpToolCaller = {
-              supportsBeforeForwardHook: true as const,
-              async callTool<T = Record<string, unknown>>(
-                name: string,
-                args: Record<string, unknown>,
-                hooks?: { readonly onBeforeForward?: () => void },
-              ): Promise<T> {
-                if (name === "t3_thread_launch" && !hungAttempt1) {
-                  hungAttempt1 = true;
-                  // 1) Run onBeforeForward (arms the 60ms wall timer without firing it yet),
-                  // 2) Establish the live attempt-1 thread on T3,
-                  // 3) ONLY AFTER the live thread exists, fire the 60ms wall timer while holding the reply!
-                  hooks?.onBeforeForward?.();
-                  const created = await rawClient.callTool<{ threadId: string }>(name, args);
-                  liveAttempt1ThreadId = created.threadId;
-                  fakeT3.setThreadState(liveAttempt1ThreadId, { status: "running" });
-                  hungLaunchNow += 60;
-                  fireLaunchWallTimer?.();
-                  return new Promise<T>(() => {});
-                }
-                return rawClient.callTool<T>(name, args, hooks);
-              },
-            };
-            await expect(
-              runChecker({
-                runId: "fs-fixd-caps",
-                runDir: run.runDir,
-                repoRoot: repoDir,
-                role: "reviewer",
-                commitSha: headSha,
-                baseSha,
-                brief: hungLaunchBrief,
-                lock,
-                capabilities: DEFAULT_FAKE_CAPABILITIES,
-                client: hungLaunchClient,
-                clientRequestId: hungLaunchCid,
-                noProgressTimeoutMs: 60,
-                wallTimeoutMs: 60,
-                now: () => hungLaunchNow,
-                scheduleTimer: (cb, delayMs) => {
-                  hungLaunchDelays.push(delayMs);
-                  if (hungLaunchDelays.length === 1) {
-                    fireLaunchWallTimer = cb;
-                  }
-                  return () => {};
-                },
-              }),
-            ).rejects.toThrow(CheckerCapCleanupError);
-            expect(liveAttempt1ThreadId).toBeDefined();
-            expect(hungLaunchDelays[0]).toBe(60);
-            // Q2=2A: Zero title-guessed interrupts, zero attempt-2 launches, project + checkout retained!
-            expect(fakeT3.interruptedThreads.slice(interruptsBeforeHungLaunch)).toEqual([]);
-            expect(fakeT3.launchedThreads.length).toBe(launchesBeforeHungLaunch + 1);
-            const hungLaunchRec = replayJournal(run.journalPath).state.checkers[hungLaunchCid]!;
-            expect(hungLaunchRec.capKind).toBe("wall_timeout");
-            expect(hungLaunchRec.threadId).toBeUndefined();
-            expect(hungLaunchRec.interrupted).toBe(false);
-            expect(hungLaunchRec.cleanedUp).toBe(false);
-            expect(hungLaunchRec.projectPreserved).toBe(true);
-            expect(fakeT3.projects.has(hungLaunchRec.projectId!)).toBe(true);
-            expect(existsSync(hungLaunchRec.checkoutDir!)).toBe(true);
-            // Clean up synthetic hung-launch project so bystander invariant stays clean for subsequent checks.
-            await rawClient.callTool("t3_project_delete", { projectId: hungLaunchRec.projectId!, force: true });
-            rmSync(hungLaunchRec.checkoutDir!, { recursive: true, force: true });
-            expect([...fakeT3.projects.keys()]).toEqual([bystanderProj.id]);
-
-            // R12 #1a: Expired launch on resume (after dispatchStartMs + wallTimeoutMs) MUST fail BEFORE
-            // forwarding t3_thread_launch (zero expired attempt-1 thread created on T3), clean up, and run attempt 2!
-            let expLaunchNow = 71_900;
-            const expBrief = assembleBrief({
-              runDir: run.runDir,
-              expectedRequestSha256: run.requestSha256,
-              role: "reviewer",
-              briefId: "fixd-r12-expired-launch-no-forward",
-              baseSha,
-              headSha,
-            });
-            const expCid = "fullsend:fs-fixd-caps:checker:reviewer:fixd-r12-expired-launch-no-forward";
-            const launchesBeforeExp = fakeT3.launchedThreads.length;
-            const failFirstLaunchClient: McpToolCaller = {
-              supportsBeforeForwardHook: true as const,
-              async callTool<T = Record<string, unknown>>(
-                name: string,
-                args: Record<string, unknown>,
-                hooks?: { readonly onBeforeForward?: () => void },
-              ): Promise<T> {
-                if (name === "t3_thread_launch") {
-                  hooks?.onBeforeForward?.();
-                  throw new Error("network error before reaching T3");
-                }
-                return rawClient.callTool<T>(name, args, hooks);
-              },
-            };
-            await expect(
-              runChecker({
-                runId: "fs-fixd-caps",
-                runDir: run.runDir,
-                repoRoot: repoDir,
-                role: "reviewer",
-                commitSha: headSha,
-                baseSha,
-                brief: expBrief,
-                lock,
-                capabilities: DEFAULT_FAKE_CAPABILITIES,
-                client: failFirstLaunchClient,
-                clientRequestId: expCid,
-                noProgressTimeoutMs: 60,
-                wallTimeoutMs: 60,
-                now: () => expLaunchNow,
-              }),
-            ).rejects.toThrow(/network error before reaching T3/u);
-            expect(fakeT3.launchedThreads.length).toBe(launchesBeforeExp);
-            // Resume AFTER the 60ms wall deadline: attempt 1 MUST cap WITHOUT sending t3_thread_launch;
-            // strictly ONE launch occurs (attempt 2 `-a2`)!
-            expLaunchNow = 71_980;
-            const expRes = await runChecker({
-              runId: "fs-fixd-caps",
-              runDir: run.runDir,
-              repoRoot: repoDir,
-              role: "reviewer",
-              commitSha: headSha,
-              baseSha,
-              brief: expBrief,
-              lock,
-              capabilities: DEFAULT_FAKE_CAPABILITIES,
-              client: rawClient,
-              clientRequestId: expCid,
+              client: failFirstLaunchClient,
+              clientRequestId: uncCid,
               noProgressTimeoutMs: 60,
               wallTimeoutMs: 60,
-              now: () => expLaunchNow,
-            });
-            expect(expRes.clientRequestId).toBe(`${expCid}:cap-retry-2`);
-            const expLaunched = fakeT3.launchedThreads.slice(launchesBeforeExp);
-            expect(expLaunched).toHaveLength(1);
-            expect(expLaunched[0]!.title).toMatch(/-a2$/u);
-            expect([...fakeT3.projects.keys()]).toEqual([bystanderProj.id]);
-
-            // R12 #1b + Sol Design Ruling Q1=1A: If t3_thread_interrupt returns "interrupt_requested" and
-            // the confirmation read stalls, the bounded 5_000ms timeout aborts the read; because interrupt
-            // is NOT confirmed, Q1=1A enforces force:false (preserving project & checkout) and stops cleanly
-            // with CheckerCapCleanupError; healthy resume confirms interrupt, force-deletes, and completes attempt 2!
-            let confirmStallNow = 71_990;
-            const confirmStallBrief = assembleBrief({
-              runDir: run.runDir,
-              expectedRequestSha256: run.requestSha256,
-              role: "reviewer",
-              briefId: "fixd-r12-stalled-interrupt-confirm",
-              baseSha,
-              headSha,
-            });
-            const confirmStallCid = "fullsend:fs-fixd-caps:checker:reviewer:fixd-r12-stalled-interrupt-confirm";
-            fakeT3.injectFault("t3_thread_wait", {
-              kind: "wait_timeout",
-              remaining: 50,
-              match: (_args, thread) =>
-                Boolean(thread?.title.includes("fixd-r12-stalled-interrupt-confirm") && !thread.title.endsWith("-a2")),
-            });
-            let sawInterruptRequested = false;
-            let stalledConfirmReadCalled = false;
-            let firedConfirmTimeout = false;
-            const confirmStallDelays: number[] = [];
-            const confirmStallClient: McpToolCaller = {
-              async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
-                const tid = String(args.threadId ?? "");
-                const thread = fakeT3.launchedThreads.find((t) => t.threadId === tid);
-                if (name === "t3_thread_wait") {
-                  confirmStallNow += Number(args.timeoutMs ?? 25);
-                }
-                if (name === "t3_thread_interrupt" && thread?.title.includes("fixd-r12-stalled-interrupt-confirm") && !thread.title.endsWith("-a2")) {
-                  sawInterruptRequested = true;
-                  return { threadId: tid, runId: "r-cs", status: "interrupt_requested" } as T;
-                }
-                if (
-                  name === "t3_thread_read" &&
-                  sawInterruptRequested &&
-                  thread?.title.includes("fixd-r12-stalled-interrupt-confirm") &&
-                  !thread.title.endsWith("-a2")
-                ) {
-                  stalledConfirmReadCalled = true;
-                  return new Promise<T>(() => {});
-                }
-                return rawClient.callTool<T>(name, args);
-              },
-            };
-            const callsBeforeConfirmStall = fakeT3.calls.length;
-            await expect(
-              runChecker({
-                runId: "fs-fixd-caps",
-                runDir: run.runDir,
-                repoRoot: repoDir,
-                role: "reviewer",
-                commitSha: headSha,
-                baseSha,
-                brief: confirmStallBrief,
-                lock,
-                capabilities: DEFAULT_FAKE_CAPABILITIES,
-                client: confirmStallClient,
-                clientRequestId: confirmStallCid,
-                waitPollTimeoutMs: 25,
-                noProgressTimeoutMs: 60,
-                wallTimeoutMs: 500,
-                now: () => confirmStallNow,
-                sleep: async (ms) => {
-                  confirmStallNow += ms;
-                },
-                scheduleTimer: (cb, delayMs) => {
-                  confirmStallDelays.push(delayMs);
-                  // Fire the 5_000ms timeout ONLY for the stalled confirmation read (not real HTTP RPCs).
-                  if (delayMs === 5_000 && stalledConfirmReadCalled && !firedConfirmTimeout) {
-                    firedConfirmTimeout = true;
-                    queueMicrotask(cb);
-                  }
-                  return () => {};
-                },
-              }),
-            ).rejects.toThrow(CheckerCapCleanupError);
-            expect(stalledConfirmReadCalled).toBe(true);
-            expect(confirmStallDelays).toContain(5_000);
-            const confirmStallMid = replayJournal(run.journalPath).state.checkers[confirmStallCid]!;
-            expect(confirmStallMid.interrupted).toBe(false);
-            expect(confirmStallMid.cleanedUp).toBe(false);
-            // Q1=1A: While launch-returned threadId is not yet confirmed stopped, defer deletion cleanly
-            // (zero t3_project_delete calls) so healthy resume can confirm stop and clean up the project.
-            const confirmStallDeletes = fakeT3.calls
-              .slice(callsBeforeConfirmStall)
-              .filter((c) => c.toolName === "t3_project_delete" && c.args.projectId === confirmStallMid.projectId);
-            expect(confirmStallDeletes).toEqual([]);
-            expect(fakeT3.projects.has(confirmStallMid.projectId!)).toBe(true);
-            // Healthy resume confirms interrupt, cleans up dedicated project, and completes attempt 2!
-            const confirmStallRes = await runChecker({
+              now: () => uncNow,
+            }),
+          ).rejects.toThrow(/network error before reaching T3/u);
+          const uncPre = replayJournal(run.journalPath).state.checkers[uncCid]!;
+          const uncProjId = uncPre.projectId!;
+          const uncCheckoutSentinel = join(uncPre.checkoutDir!, "keep-intact.txt");
+          writeFileSync(uncCheckoutSentinel, "preserve-me\n", "utf8");
+          const uncArchived = await rawClient.callTool<{ threadId: string }>("t3_thread_launch", {
+            projectId: uncProjId,
+            title: "archived-bystander-thread",
+            modelSelection: { provider: lock.roles.reviewer.provider, model: lock.roles.reviewer.model, options: lock.roles.reviewer.options },
+            runtimeMode: "auto",
+            workspaceStrategy: { type: "root" },
+            clientRequestId: "unc-archived-bystander-cid",
+            message: "bystander",
+          });
+          fakeT3.setThreadState(uncArchived.threadId, { archived: true });
+          const callsBeforeUnc = fakeT3.calls.length;
+          uncNow += 80;
+          let uncErr1: unknown;
+          try {
+            await runChecker({
               runId: "fs-fixd-caps",
               runDir: run.runDir,
               repoRoot: repoDir,
               role: "reviewer",
               commitSha: headSha,
               baseSha,
-              brief: confirmStallBrief,
+              brief: uncBrief,
               lock,
               capabilities: DEFAULT_FAKE_CAPABILITIES,
               client: rawClient,
-              clientRequestId: confirmStallCid,
-              waitPollTimeoutMs: 25,
+              clientRequestId: uncCid,
               noProgressTimeoutMs: 60,
-              wallTimeoutMs: 500,
-              now: () => confirmStallNow,
-              sleep: async (ms) => {
-                confirmStallNow += ms;
-              },
+              wallTimeoutMs: 60,
+              now: () => uncNow,
             });
-            expect(confirmStallRes.clientRequestId).toBe(`${confirmStallCid}:cap-retry-2`);
-            expect(confirmStallRes.output).toEqual(validReviewerOut);
-            const confirmStallRec = replayJournal(run.journalPath).state.checkers[confirmStallCid]!;
-            expect(confirmStallRec.interrupted).toBe(true);
-            expect(confirmStallRec.cleanedUp).toBe(true);
-            expect([...fakeT3.projects.keys()]).toEqual([bystanderProj.id]);
+          } catch (err) {
+            uncErr1 = err;
+          }
+          expect(uncErr1).toBeInstanceOf(CheckerCapCleanupError);
+          expect((uncErr1 as CheckerCapCleanupError).stopReason).toBe("checker_cleanup_uncertain");
+          expect(
+            fakeT3.calls
+              .slice(callsBeforeUnc)
+              .filter((c) => c.toolName === "t3_project_delete" && c.args.projectId === uncProjId && c.args.force === true),
+          ).toEqual([]);
+          expect(fakeT3.projects.has(uncProjId)).toBe(true);
+          expect(existsSync(uncCheckoutSentinel)).toBe(true);
+          expect(replayJournal(run.journalPath).state.checkers[uncCid]?.projectPreserved).toBe(true);
 
-            // R13 #1: Unified bounded RPC policy across cap recovery — hung t3_thread_interrupt AND hung
-            // t3_project_delete MUST each register their own 5_000ms timer, time out promptly, and record
-            // unresolved cleanup; subsequent healthy resume reconciles & completes cleanly!
-            let hungRecNow = 71_995;
-            const hungRecBrief = assembleBrief({
-              runDir: run.runDir,
-              expectedRequestSha256: run.requestSha256,
-              role: "reviewer",
-              briefId: "fixd-r13-bounded-cap-recovery",
-              baseSha,
-              headSha,
-            });
-            const hungRecCid = "fullsend:fs-fixd-caps:checker:reviewer:fixd-r13-bounded-cap-recovery";
-            fakeT3.injectFault("t3_thread_wait", {
-              kind: "wait_timeout",
-              remaining: 50,
-              match: (_args, thread) =>
-                Boolean(thread?.title.includes("fixd-r13-bounded-cap-recovery") && !thread.title.endsWith("-a2")),
-            });
-            let activeHungRpc: "none" | "interrupt" | "delete" = "none";
-            const interruptTimerDelays: number[] = [];
-            const deleteTimerDelays: number[] = [];
-            const hungInterruptClient: McpToolCaller = {
-              async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
-                if (name === "t3_thread_wait") {
-                  hungRecNow += Number(args.timeoutMs ?? 25);
-                }
-                if (name === "t3_thread_interrupt") {
-                  activeHungRpc = "interrupt";
-                  return new Promise<T>(() => {});
-                }
-                return rawClient.callTool<T>(name, args);
-              },
-            };
-            await expect(
-              runChecker({
-                runId: "fs-fixd-caps",
-                runDir: run.runDir,
-                repoRoot: repoDir,
-                role: "reviewer",
-                commitSha: headSha,
-                baseSha,
-                brief: hungRecBrief,
-                lock,
-                capabilities: DEFAULT_FAKE_CAPABILITIES,
-                client: hungInterruptClient,
-                clientRequestId: hungRecCid,
-                waitPollTimeoutMs: 25,
-                noProgressTimeoutMs: 60,
-                wallTimeoutMs: 500,
-                now: () => hungRecNow,
-                sleep: async (ms) => {
-                  hungRecNow += ms;
-                },
-                scheduleTimer: (cb, delayMs) => {
-                  if (activeHungRpc === "interrupt") {
-                    interruptTimerDelays.push(delayMs);
-                    if (delayMs === 5_000) {
-                      activeHungRpc = "none";
-                      queueMicrotask(cb);
-                    }
-                  }
-                  return () => {};
-                },
-              }),
-            ).rejects.toThrow(CheckerCapCleanupError);
-            expect(interruptTimerDelays).toEqual([5_000]);
-            const hungRecMid = replayJournal(run.journalPath).state.checkers[hungRecCid]!;
-            expect(hungRecMid.status).toBe("capped");
-            expect(hungRecMid.interrupted).toBe(false);
-            expect(hungRecMid.interruptError).toMatch(/t3_thread_interrupt timed out after 5000ms/u);
-            expect(hungRecMid.cleanedUp).toBe(false);
-            // Pass 2: Interrupt succeeds, hung t3_project_delete hits its own 5_000ms timer -> deferred cleanly while attempt 2 completes!
-            const hungDeleteClient: McpToolCaller = {
-              async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
-                if (name === "t3_project_delete" && args.projectId === hungRecMid.projectId) {
-                  activeHungRpc = "delete";
-                  return new Promise<T>(() => {});
-                }
-                return rawClient.callTool<T>(name, args);
-              },
-            };
-            const hungRecResumed = await runChecker({
+          // Resume while project still exists in T3 -> stops again without force-deleting and keeps checkout!
+          const callsBeforeUncResumeStillThere = fakeT3.calls.length;
+          await expect(
+            runChecker({
               runId: "fs-fixd-caps",
               runDir: run.runDir,
               repoRoot: repoDir,
               role: "reviewer",
               commitSha: headSha,
               baseSha,
-              brief: hungRecBrief,
+              brief: uncBrief,
               lock,
               capabilities: DEFAULT_FAKE_CAPABILITIES,
-              client: hungDeleteClient,
-              clientRequestId: hungRecCid,
-              waitPollTimeoutMs: 25,
+              client: rawClient,
+              clientRequestId: uncCid,
               noProgressTimeoutMs: 60,
-              wallTimeoutMs: 500,
-              now: () => hungRecNow,
-              sleep: async (ms) => {
-                hungRecNow += ms;
-              },
-              scheduleTimer: (cb, delayMs) => {
-                if (activeHungRpc === "delete") {
-                  deleteTimerDelays.push(delayMs);
-                  if (delayMs === 5_000) {
-                    activeHungRpc = "none";
-                    queueMicrotask(cb);
-                  }
-                }
-                return () => {};
-              },
-            });
-            expect(deleteTimerDelays).toEqual([5_000, 5_000]);
-            expect(hungRecResumed.clientRequestId).toBe(`${hungRecCid}:cap-retry-2`);
-            expect(replayJournal(run.journalPath).state.checkers[hungRecCid]?.interrupted).toBe(true);
-            expect(replayJournal(run.journalPath).state.checkers[hungRecCid]?.cleanedUp).toBe(false);
-            expect(replayJournal(run.journalPath).state.checkers[hungRecCid]?.cleanupDeferredError).toMatch(
-              /t3_project_delete timed out after 5000ms/u,
-            );
-            // Pass 3: Healthy reconcile deletes attempt 1's stranded project cleanly!
-            await reconcileCappedChecker(rawClient, run.journalPath, "fs-fixd-caps", hungRecCid);
-            expect(replayJournal(run.journalPath).state.checkers[hungRecCid]?.cleanedUp).toBe(true);
-            expect([...fakeT3.projects.keys()]).toEqual([bystanderProj.id]);
+              wallTimeoutMs: 60,
+              now: () => uncNow,
+            }),
+          ).rejects.toThrow(CheckerCapCleanupError);
+          expect(
+            fakeT3.calls
+              .slice(callsBeforeUncResumeStillThere)
+              .filter((c) => c.toolName === "t3_project_delete" && c.args.projectId === uncProjId),
+          ).toEqual([]);
+          expect(fakeT3.projects.has(uncProjId)).toBe(true);
+          expect(existsSync(uncCheckoutSentinel)).toBe(true);
 
-            // R20 #1: Timed-out non-forced t3_project_delete (unknown outcome on !threadId) MUST persist
-            // projectPreserved=true so subsequent reconciliation NEVER escalates to force:true!
-            let nfTimeoutNow = 71_995;
-            const nfTimeoutBrief = assembleBrief({
-              runDir: run.runDir,
-              expectedRequestSha256: run.requestSha256,
-              role: "reviewer",
-              briefId: "fixd-r20-nonforced-delete-timeout-preserves",
-              baseSha,
-              headSha,
-            });
-            const nfTimeoutCid = "fullsend:fs-fixd-caps:checker:reviewer:fixd-r20-nonforced-delete-timeout-preserves";
-            await expect(
-              runChecker({
-                runId: "fs-fixd-caps",
-                runDir: run.runDir,
-                repoRoot: repoDir,
-                role: "reviewer",
-                commitSha: headSha,
-                baseSha,
-                brief: nfTimeoutBrief,
-                lock,
-                capabilities: DEFAULT_FAKE_CAPABILITIES,
-                client: failFirstLaunchClient,
-                clientRequestId: nfTimeoutCid,
-                noProgressTimeoutMs: 60,
-                wallTimeoutMs: 60,
-                now: () => nfTimeoutNow,
-              }),
-            ).rejects.toThrow(/network error before reaching T3/u);
-            const nfTimeoutProjId = replayJournal(run.journalPath).state.checkers[nfTimeoutCid]!.projectId!;
-            const nfArchived = await rawClient.callTool<{ threadId: string }>("t3_thread_launch", {
-              projectId: nfTimeoutProjId,
-              title: "nf-timeout-archived-bystander",
-              modelSelection: r6ModelSelection,
-              runtimeMode: "auto",
-              workspaceStrategy: { type: "root" },
-              clientRequestId: "nf-timeout-archived-bystander-cid",
-              message: "archived bystander",
-            });
-            fakeT3.setThreadState(nfArchived.threadId, { archived: true });
-            let nfDeleteHanging = false;
-            const nfTimeoutDelays: number[] = [];
-            const nfTimeoutClient: McpToolCaller = {
-              async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
-                if (name === "t3_project_delete" && args.projectId === nfTimeoutProjId) {
-                  nfDeleteHanging = true;
-                  return new Promise<T>(() => {});
-                }
-                return rawClient.callTool<T>(name, args);
-              },
-            };
-            nfTimeoutNow += 80;
-            await expect(
-              runChecker({
-                runId: "fs-fixd-caps",
-                runDir: run.runDir,
-                repoRoot: repoDir,
-                role: "reviewer",
-                commitSha: headSha,
-                baseSha,
-                brief: nfTimeoutBrief,
-                lock,
-                capabilities: DEFAULT_FAKE_CAPABILITIES,
-                client: nfTimeoutClient,
-                clientRequestId: nfTimeoutCid,
-                noProgressTimeoutMs: 60,
-                wallTimeoutMs: 60,
-                now: () => nfTimeoutNow,
-                scheduleTimer: (cb, delayMs) => {
-                  if (nfDeleteHanging && delayMs === 5_000) {
-                    nfTimeoutDelays.push(delayMs);
-                    nfDeleteHanging = false;
-                    queueMicrotask(cb);
-                  }
-                  return () => {};
-                },
-              }),
-            ).rejects.toThrow(CheckerCapCleanupError);
-            expect(nfTimeoutDelays).toEqual([5_000]);
-            const nfTimeoutRec = replayJournal(run.journalPath).state.checkers[nfTimeoutCid]!;
-            expect(nfTimeoutRec.projectPreserved).toBe(true);
-            expect(nfTimeoutRec.cleanedUp).toBe(false);
-            expect(fakeT3.projects.has(nfTimeoutProjId)).toBe(true);
-            const callsBeforeNfResume = fakeT3.calls.length;
-            await reconcileCappedChecker(rawClient, run.journalPath, "fs-fixd-caps", nfTimeoutCid);
-            const nfResumedDeletes = fakeT3.calls
-              .slice(callsBeforeNfResume)
-              .filter((c) => c.toolName === "t3_project_delete" && c.args.projectId === nfTimeoutProjId);
-            expect(nfResumedDeletes.length).toBeGreaterThanOrEqual(1);
-            expect(nfResumedDeletes.every((c) => c.args.force === false)).toBe(true);
-            expect(fakeT3.projects.has(nfTimeoutProjId)).toBe(true);
-            await rawClient.callTool("t3_project_delete", { projectId: nfTimeoutProjId, force: true });
-            rmSync(nfTimeoutRec.checkoutDir!, { recursive: true, force: true });
-            expect([...fakeT3.projects.keys()]).toEqual([bystanderProj.id]);
+          // Once the project is gone from T3 (e.g., lost delete reply or manual cleanup), resume confirms
+          // absence via t3_project_list, removes local checkout, marks cleanedUp=true, and completes attempt 2!
+          await rawClient.callTool("t3_project_delete", { projectId: uncProjId, force: true });
+          const uncResumedDone = await runChecker({
+            runId: "fs-fixd-caps",
+            runDir: run.runDir,
+            repoRoot: repoDir,
+            role: "reviewer",
+            commitSha: headSha,
+            baseSha,
+            brief: uncBrief,
+            lock,
+            capabilities: DEFAULT_FAKE_CAPABILITIES,
+            client: rawClient,
+            clientRequestId: uncCid,
+            noProgressTimeoutMs: 60,
+            wallTimeoutMs: 60,
+            now: () => uncNow,
+          });
+          expect(uncResumedDone.clientRequestId).toBe(`${uncCid}:cap-retry-2`);
+          expect(uncResumedDone.output).toEqual(validReviewerOut);
+          expect(existsSync(uncPre.checkoutDir!)).toBe(false);
+          expect(replayJournal(run.journalPath).state.checkers[uncCid]?.cleanedUp).toBe(true);
+          expect([...fakeT3.projects.keys()]).toEqual([bystanderProj.id]);
 
-            // R20 #2: Normal live T3 asynchronous interrupt — t3_thread_interrupt returns "interrupt_requested"
-            // while the thread is still "running" on read 1 and transitions to "interrupted" on read 2 within
-            // the 5_000ms confirmation deadline -> MUST poll, confirm interrupted=true, force-delete the clean
-            // dedicated project, and automatically retry + complete attempt 2!
-            let asyncIntNow = 71_996;
-            const asyncIntBrief = assembleBrief({
-              runDir: run.runDir,
-              expectedRequestSha256: run.requestSha256,
-              role: "reviewer",
-              briefId: "fixd-r20-async-interrupt-poll-confirm",
-              baseSha,
-              headSha,
-            });
-            const asyncIntCid = "fullsend:fs-fixd-caps:checker:reviewer:fixd-r20-async-interrupt-poll-confirm";
-            fakeT3.injectFault("t3_thread_wait", {
-              kind: "wait_timeout",
-              remaining: 50,
-              match: (_args, thread) =>
-                Boolean(thread?.title.includes("fixd-r20-async-interrupt-poll-confirm") && !thread.title.endsWith("-a2")),
-            });
-            let asyncIntRequested = false;
-            let asyncConfirmReadCount = 0;
-            const asyncPollSleeps: number[] = [];
-            const asyncIntClient: McpToolCaller = {
-              async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
-                const tid = String(args.threadId ?? "");
-                const thread = fakeT3.launchedThreads.find((t) => t.threadId === tid);
-                if (name === "t3_thread_wait") {
-                  asyncIntNow += Number(args.timeoutMs ?? 25);
-                }
-                if (
-                  name === "t3_thread_interrupt" &&
-                  thread?.title.includes("fixd-r20-async-interrupt-poll-confirm") &&
-                  !thread.title.endsWith("-a2")
-                ) {
-                  asyncIntRequested = true;
-                  // Keep thread running immediately after interrupt_requested ack (realistic async stop).
-                  fakeT3.setThreadState(tid, { status: "running" });
-                  return { threadId: tid, runId: thread.runId, status: "interrupt_requested" } as T;
-                }
-                if (
-                  name === "t3_thread_read" &&
-                  asyncIntRequested &&
-                  thread?.title.includes("fixd-r20-async-interrupt-poll-confirm") &&
-                  !thread.title.endsWith("-a2")
-                ) {
-                  asyncConfirmReadCount += 1;
-                  if (asyncConfirmReadCount === 1) {
-                    // Still stopping on first confirmation sample!
-                    return {
-                      thread: { status: "running", latestRunId: thread.runId, activeRunId: thread.runId, pendingRequestCount: 0 },
-                    } as T;
-                  }
-                  // Provider reaches terminal interrupted state on second confirmation sample!
-                  fakeT3.setThreadState(tid, { status: "interrupted" });
-                  return rawClient.callTool<T>(name, args);
-                }
-                return rawClient.callTool<T>(name, args);
-              },
-            };
-            const asyncIntRes = await runChecker({
-              runId: "fs-fixd-caps",
-              runDir: run.runDir,
-              repoRoot: repoDir,
-              role: "reviewer",
-              commitSha: headSha,
-              baseSha,
-              brief: asyncIntBrief,
-              lock,
-              capabilities: DEFAULT_FAKE_CAPABILITIES,
-              client: asyncIntClient,
-              clientRequestId: asyncIntCid,
-              waitPollTimeoutMs: 25,
-              noProgressTimeoutMs: 60,
-              wallTimeoutMs: 500,
-              now: () => asyncIntNow,
-              sleep: async (ms) => {
-                if (asyncIntRequested && asyncConfirmReadCount === 1) {
-                  asyncPollSleeps.push(ms);
-                }
-                asyncIntNow += ms;
-              },
-            });
-            expect(asyncConfirmReadCount).toBe(2);
-            expect(asyncPollSleeps).toEqual([200]);
-            expect(asyncIntRes.clientRequestId).toBe(`${asyncIntCid}:cap-retry-2`);
-            expect(asyncIntRes.output).toEqual(validReviewerOut);
-            const asyncIntRec = replayJournal(run.journalPath).state.checkers[asyncIntCid]!;
-            expect(asyncIntRec.interrupted).toBe(true);
-            expect(asyncIntRec.cleanedUp).toBe(true);
-            expect([...fakeT3.projects.keys()]).toEqual([bystanderProj.id]);
-
-            // R13 #2 + R14 #1/#2 + Sol Design Ruling Q2=2A: With no launch-returned threadId, even an
-            // exact-title match supplies ZERO interrupt authority — recovery MUST NOT interrupt any thread
-            // by title, MUST preserve project + checkout across reconcileCappedChecker & cleanupRetainedChecker,
-            // and MUST stop cleanly with CheckerCapCleanupError!
-            let unvNow = 71_998;
-            const unvBrief = assembleBrief({
-              runDir: run.runDir,
-              expectedRequestSha256: run.requestSha256,
-              role: "reviewer",
-              briefId: "fixd-r13-unverified-thread-safe",
-              baseSha,
-              headSha,
-            });
-            const unvCid = "fullsend:fs-fixd-caps:checker:reviewer:fixd-r13-unverified-thread-safe";
-            await expect(
-              runChecker({
-                runId: "fs-fixd-caps",
-                runDir: run.runDir,
-                repoRoot: repoDir,
-                role: "reviewer",
-                commitSha: headSha,
-                baseSha,
-                brief: unvBrief,
-                lock,
-                capabilities: DEFAULT_FAKE_CAPABILITIES,
-                client: failFirstLaunchClient,
-                clientRequestId: unvCid,
-                noProgressTimeoutMs: 60,
-                wallTimeoutMs: 60,
-                now: () => unvNow,
-              }),
-            ).rejects.toThrow(/network error before reaching T3/u);
-            const unvProjId = replayJournal(run.journalPath).state.checkers[unvCid]!.projectId!;
-            // Plant a thread with the EXACT checker title launched under a different request ID (Q2=2A).
-            const sameTitleBystander = await rawClient.callTool<{ threadId: string }>("t3_thread_launch", {
-              projectId: unvProjId,
-              title: "fullsend-reviewer-fixd-r13-unverified-thread-safe",
-              modelSelection: r6ModelSelection,
-              runtimeMode: "auto",
-              workspaceStrategy: { type: "root" },
-              clientRequestId: "unrelated-same-title-bystander-cid",
-              message: "unrelated work sharing the same title",
-            });
-            fakeT3.setThreadState(sameTitleBystander.threadId, { status: "running" });
-            const interruptsBeforeUnv = fakeT3.interruptedThreads.length;
-            unvNow += 80; // past 60ms wall cap
-            await expect(
-              runChecker({
-                runId: "fs-fixd-caps",
-                runDir: run.runDir,
-                repoRoot: repoDir,
-                role: "reviewer",
-                commitSha: headSha,
-                baseSha,
-                brief: unvBrief,
-                lock,
-                capabilities: DEFAULT_FAKE_CAPABILITIES,
-                client: rawClient,
-                clientRequestId: unvCid,
-                noProgressTimeoutMs: 60,
-                wallTimeoutMs: 60,
-                now: () => unvNow,
-              }),
-            ).rejects.toThrow(CheckerCapCleanupError);
-            // Q2=2A: Same-title bystander MUST survive untouched (zero interrupts, threadId unset, project preserved)!
-            expect(fakeT3.interruptedThreads.slice(interruptsBeforeUnv)).toEqual([]);
-            const unvRec = replayJournal(run.journalPath).state.checkers[unvCid]!;
-            expect(unvRec.status).toBe("capped");
-            expect(unvRec.threadId).toBeUndefined();
-            expect(unvRec.interrupted).toBe(false);
-            expect(unvRec.cleanedUp).toBe(false);
-            expect(unvRec.projectPreserved).toBe(true);
-            expect(unvRec.cleanupDeferredError).toMatch(/no launch-returned threadId/u);
-            expect(fakeT3.projects.has(unvProjId)).toBe(true);
-            const mixedCheckoutFile = join(unvRec.checkoutDir!, "bystander-work.txt");
-            writeFileSync(mixedCheckoutFile, "preserve-me\n", "utf8");
-            const listAfterUnv = await rawClient.callTool<{ threads: Array<{ threadId: string; status: string }> }>(
-              "t3_thread_list",
-              { projectId: unvProjId },
-            );
-            expect(listAfterUnv.threads.map((t) => ({ threadId: t.threadId, status: t.status }))).toEqual([
-              { threadId: sameTitleBystander.threadId, status: "running" },
-            ]);
-            // Repeated passes through BOTH reconcileCappedChecker and cleanupRetainedChecker MUST keep
-            // zero interrupts and keep project + checkout intact — even after archiving the bystander!
-            await reconcileCappedChecker(rawClient, run.journalPath, "fs-fixd-caps", unvCid);
-            await cleanupRetainedChecker(rawClient, run.journalPath, "fs-fixd-caps", unvCid);
-            expect(fakeT3.interruptedThreads.slice(interruptsBeforeUnv)).toEqual([]);
-            expect(fakeT3.projects.has(unvProjId)).toBe(true);
-            expect(existsSync(mixedCheckoutFile)).toBe(true);
-            fakeT3.setThreadState(sameTitleBystander.threadId, { archived: true });
-            const callsBeforeStickyPass = fakeT3.calls.length;
-            await reconcileCappedChecker(rawClient, run.journalPath, "fs-fixd-caps", unvCid);
-            await cleanupRetainedChecker(rawClient, run.journalPath, "fs-fixd-caps", unvCid);
-            const stickyDeletes = fakeT3.calls
-              .slice(callsBeforeStickyPass)
-              .filter((c) => c.toolName === "t3_project_delete" && c.args.projectId === unvProjId);
-            expect(stickyDeletes.length).toBeGreaterThanOrEqual(2);
-            expect(stickyDeletes.every((c) => c.args.force === false)).toBe(true);
-            expect(fakeT3.projects.has(unvProjId)).toBe(true);
-            expect(existsSync(mixedCheckoutFile)).toBe(true);
-            expect(replayJournal(run.journalPath).state.checkers[unvCid]?.cleanedUp).toBe(false);
-            await rawClient.callTool("t3_project_delete", { projectId: unvProjId, force: true });
-            rmSync(unvRec.checkoutDir!, { recursive: true, force: true });
-            expect([...fakeT3.projects.keys()]).toEqual([bystanderProj.id]);
-
-            // R14 #3 + R15 #2: Archived bystander thread (omitted from t3_thread_list) in an apparently empty
-            // project MUST be protected by non-forced delete (force: false) -> T3 rejects deletion, project AND
-            // checkout file BOTH survive intact, cleanup is deferred, and runChecker stops with CheckerCapCleanupError!
-            let archNow = 71_999;
-            const archBrief = assembleBrief({
-              runDir: run.runDir,
-              expectedRequestSha256: run.requestSha256,
-              role: "reviewer",
-              briefId: "fixd-r14-archived-bystander-safe",
-              baseSha,
-              headSha,
-            });
-            const archCid = "fullsend:fs-fixd-caps:checker:reviewer:fixd-r14-archived-bystander-safe";
-            await expect(
-              runChecker({
-                runId: "fs-fixd-caps",
-                runDir: run.runDir,
-                repoRoot: repoDir,
-                role: "reviewer",
-                commitSha: headSha,
-                baseSha,
-                brief: archBrief,
-                lock,
-                capabilities: DEFAULT_FAKE_CAPABILITIES,
-                client: failFirstLaunchClient,
-                clientRequestId: archCid,
-                noProgressTimeoutMs: 60,
-                wallTimeoutMs: 60,
-                now: () => archNow,
-              }),
-            ).rejects.toThrow(/network error before reaching T3/u);
-            const archPreRec = replayJournal(run.journalPath).state.checkers[archCid]!;
-            const archProjId = archPreRec.projectId!;
-            const archCheckoutSentinel = join(archPreRec.checkoutDir!, "archived-bystander-file.txt");
-            writeFileSync(archCheckoutSentinel, "keep-checkout-intact\n", "utf8");
-            const archivedBystander = await rawClient.callTool<{ threadId: string }>("t3_thread_launch", {
-              projectId: archProjId,
-              title: "archived-bystander-thread",
-              modelSelection: r6ModelSelection,
-              runtimeMode: "auto",
-              workspaceStrategy: { type: "root" },
-              clientRequestId: "archived-bystander-cid",
-              message: "archived work",
-            });
-            fakeT3.setThreadState(archivedBystander.threadId, { archived: true });
-            // Verify t3_thread_list omits the archived thread (returns empty list), matching live T3.
-            const archList = await rawClient.callTool<{ threads: unknown[] }>("t3_thread_list", {
-              projectId: archProjId,
-            });
-            expect(archList.threads).toEqual([]);
-            const callsBeforeArchDelete = fakeT3.calls.length;
-            // R16 #2: Token expiry during follow-up t3_project_list after refused force:false delete MUST
-            // ALREADY have persisted projectPreserved=true on disk, so even if a checker thread later
-            // becomes visible, resumed cleanup still uses force:false and preserves project + checkout!
-            let expiredOnListFollowUp = false;
-            let sawPreservedBeforeList = false;
-            const expireOnListClient: McpToolCaller = {
-              async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
-                if (name === "t3_project_list" && !expiredOnListFollowUp) {
-                  sawPreservedBeforeList = replayJournal(run.journalPath).state.checkers[archCid]?.projectPreserved === true;
-                  expiredOnListFollowUp = true;
-                  throw new TokenExpiredError("token expired during t3_project_list follow-up");
-                }
-                return rawClient.callTool<T>(name, args);
-              },
-            };
-            archNow += 80;
-            await expect(
-              runChecker({
-                runId: "fs-fixd-caps",
-                runDir: run.runDir,
-                repoRoot: repoDir,
-                role: "reviewer",
-                commitSha: headSha,
-                baseSha,
-                brief: archBrief,
-                lock,
-                capabilities: DEFAULT_FAKE_CAPABILITIES,
-                client: expireOnListClient,
-                clientRequestId: archCid,
-                noProgressTimeoutMs: 60,
-                wallTimeoutMs: 60,
-                now: () => archNow,
-              }),
-            ).rejects.toThrow(CheckerCapCleanupError);
-            expect(expiredOnListFollowUp).toBe(true);
-            expect(sawPreservedBeforeList).toBe(true);
-            const archInitialDeletes = fakeT3.calls
-              .slice(callsBeforeArchDelete)
-              .filter((c) => c.toolName === "t3_project_delete" && c.args.projectId === archProjId);
-            expect(archInitialDeletes.length).toBeGreaterThanOrEqual(1);
-            expect(archInitialDeletes.every((c) => c.args.force === false)).toBe(true);
-            // T-1d17f7b6: Split delete trace at resume — resume MUST issue its own delete with force:false,
-            // preserve the archived bystander + checkout sentinel, and stop with CheckerCapCleanupError!
-            const callsBeforeArchResume = fakeT3.calls.length;
-            await expect(
-              runChecker({
-                runId: "fs-fixd-caps",
-                runDir: run.runDir,
-                repoRoot: repoDir,
-                role: "reviewer",
-                commitSha: headSha,
-                baseSha,
-                brief: archBrief,
-                lock,
-                capabilities: DEFAULT_FAKE_CAPABILITIES,
-                client: rawClient,
-                clientRequestId: archCid,
-                noProgressTimeoutMs: 60,
-                wallTimeoutMs: 60,
-                now: () => archNow,
-              }),
-            ).rejects.toThrow(CheckerCapCleanupError);
-            const archResumedDeletes = fakeT3.calls
-              .slice(callsBeforeArchResume)
-              .filter((c) => c.toolName === "t3_project_delete" && c.args.projectId === archProjId);
-            expect(archResumedDeletes.length).toBeGreaterThanOrEqual(1);
-            expect(archResumedDeletes.every((c) => c.args.force === false)).toBe(true);
-            expect(fakeT3.projects.has(archProjId)).toBe(true);
-            // R15 #2: refused project deletion MUST NOT remove the local checkout!
-            expect(existsSync(archCheckoutSentinel)).toBe(true);
-            expect(readFileSync(archCheckoutSentinel, "utf8")).toBe("keep-checkout-intact\n");
-            const archRec = replayJournal(run.journalPath).state.checkers[archCid]!;
-            expect(archRec.cleanedUp).toBe(false);
-            expect(archRec.projectPreserved).toBe(true);
-            expect(archRec.cleanupDeferredError).toMatch(/not empty/u);
-            await rawClient.callTool("t3_project_delete", { projectId: archProjId, force: true });
-            rmSync(archPreRec.checkoutDir!, { recursive: true, force: true });
-            expect([...fakeT3.projects.keys()]).toEqual([bystanderProj.id]);
-
-            // R18 S2 + T-33131314 (Post-stop listing + paginated later-page subagent + S4 malformed list guard):
-            // 1. Listing MUST run AFTER interrupt stop is confirmed (so a subagent spawned during stop is caught).
-            // 2. Every page of t3_thread_list MUST pass includeSubagents: true.
-            // 3. A subagent on page 2 (after nextCursor: 1) MUST reject forced deletion despite confirmed
-            //    interruption of the launch-returned ID, persist projectPreserved=true, and keep project + checkout!
-            let subPageNow = 71_999;
-            const subPageBrief = assembleBrief({
-              runDir: run.runDir,
-              expectedRequestSha256: run.requestSha256,
-              role: "reviewer",
-              briefId: "fixd-r18-post-stop-subagent-pages",
-              baseSha,
-              headSha,
-            });
-            const subPageCid = "fullsend:fs-fixd-caps:checker:reviewer:fixd-r18-post-stop-subagent-pages";
-            fakeT3.injectFault("t3_thread_wait", {
-              kind: "wait_timeout",
-              remaining: 50,
-              match: (_args, thread) =>
-                Boolean(thread?.title.includes("fixd-r18-post-stop-subagent-pages") && !thread.title.endsWith("-a2")),
-            });
-            const rpcOrder: string[] = [];
-            const listCallArgs: Array<Record<string, unknown>> = [];
-            let subPageAttempt1Pid: string | undefined;
-            let subPageAttempt1Tid: string | undefined;
-            const subPageClient: McpToolCaller = {
-              async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
-                if (name === "t3_thread_wait") {
-                  subPageNow += Number(args.timeoutMs ?? 25);
-                }
-                if (name === "t3_thread_interrupt") {
-                  const rec = replayJournal(run.journalPath).state.checkers[subPageCid];
-                  subPageAttempt1Pid = rec?.projectId;
-                  subPageAttempt1Tid = rec?.threadId;
-                  rpcOrder.push("interrupt");
-                  return rawClient.callTool<T>(name, args);
-                }
-                if (name === "t3_thread_read" && subPageAttempt1Tid && args.threadId === subPageAttempt1Tid) {
-                  const res = await rawClient.callTool<T>(name, args);
-                  rpcOrder.push("confirm_read");
-                  return res;
-                }
-                if (name === "t3_thread_list" && subPageAttempt1Pid && args.projectId === subPageAttempt1Pid) {
-                  rpcOrder.push("thread_list");
-                  listCallArgs.push(structuredClone(args));
-                  if (args.cursor === undefined) {
-                    return {
-                      projectId: subPageAttempt1Pid,
-                      threads: [
-                        {
-                          threadId: subPageAttempt1Tid!,
-                          projectId: subPageAttempt1Pid,
-                          title: "fullsend-reviewer-fixd-r18-post-stop-subagent-pages",
-                          status: "interrupted",
-                        },
-                      ],
-                      nextCursor: 1,
-                      total: 2,
-                    } as T;
-                  }
-                  if (args.cursor === 1) {
-                    return {
-                      projectId: subPageAttempt1Pid,
-                      threads: [
-                        {
-                          threadId: "fake-subagent-late-page-2",
-                          projectId: subPageAttempt1Pid,
-                          title: "spawned-subagent",
-                          status: "running",
-                        },
-                      ],
-                      nextCursor: null,
-                      total: 2,
-                    } as T;
-                  }
-                }
-                return rawClient.callTool<T>(name, args);
-              },
-            };
-            const callsBeforeSubPage = fakeT3.calls.length;
-            const subPageRes = await runChecker({
-              runId: "fs-fixd-caps",
-              runDir: run.runDir,
-              repoRoot: repoDir,
-              role: "reviewer",
-              commitSha: headSha,
-              baseSha,
-              brief: subPageBrief,
-              lock,
-              capabilities: DEFAULT_FAKE_CAPABILITIES,
-              client: subPageClient,
-              clientRequestId: subPageCid,
-              waitPollTimeoutMs: 25,
-              noProgressTimeoutMs: 60,
-              wallTimeoutMs: 500,
-              now: () => subPageNow,
-              sleep: async (ms) => {
-                subPageNow += ms;
-              },
-            });
-            // Attempt 1 was confirmed interrupted (allowing attempt 2 to succeed), while page-2 subagent
-            // prevented forced deletion and made preservation sticky!
-            expect(subPageRes.clientRequestId).toBe(`${subPageCid}:cap-retry-2`);
-            // S2 + T-f2ab111a: interrupt AND terminal confirm_read MUST precede BOTH pages of t3_thread_list!
-            expect(rpcOrder).toEqual(["interrupt", "confirm_read", "thread_list", "thread_list"]);
-            // T-33131314: includeSubagents MUST be true on EVERY page!
-            expect(listCallArgs).toHaveLength(2);
-            expect(listCallArgs.every((a) => a.includeSubagents === true)).toBe(true);
-            const subPageRec = replayJournal(run.journalPath).state.checkers[subPageCid]!;
-            expect(subPageRec.interrupted).toBe(true);
-            expect(subPageRec.cleanedUp).toBe(false);
-            expect(subPageRec.projectPreserved).toBe(true);
-            expect(fakeT3.projects.has(subPageAttempt1Pid!)).toBe(true);
-            expect(existsSync(subPageRec.checkoutDir!)).toBe(true);
-            const subPageForcedDeletes = fakeT3.calls
-              .slice(callsBeforeSubPage)
-              .filter(
-                (c) => c.toolName === "t3_project_delete" && c.args.projectId === subPageAttempt1Pid && c.args.force === true,
-              );
-            expect(subPageForcedDeletes).toEqual([]);
-            await rawClient.callTool("t3_project_delete", { projectId: subPageAttempt1Pid!, force: true });
-            rmSync(subPageRec.checkoutDir!, { recursive: true, force: true });
-            expect([...fakeT3.projects.keys()]).toEqual([bystanderProj.id]);
-
-            // T-f2ab111a + R19 #2 + S4: On a FRESH confirmed-interrupted project (NOT already preserved):
-            // (a) A malformed t3_thread_list reply ({}) refuses forced deletion without setting projectPreserved.
-            // (b) A page-1 bystander stops pagination IMMEDIATELY without requesting page 2 (so a page-2 failure
-            //     or token expiry can never discard the already-observed bystander!) and sets projectPreserved=true.
-            let freshGuardNow = 71_999;
-            const freshGuardBrief = assembleBrief({
-              runDir: run.runDir,
-              expectedRequestSha256: run.requestSha256,
-              role: "reviewer",
-              briefId: "fixd-r19-fresh-malformed-and-early-stop",
-              baseSha,
-              headSha,
-            });
-            const freshGuardCid = "fullsend:fs-fixd-caps:checker:reviewer:fixd-r19-fresh-malformed-and-early-stop";
-            fakeT3.injectFault("t3_thread_wait", {
-              kind: "wait_timeout",
-              remaining: 50,
-              match: (_args, thread) =>
-                Boolean(thread?.title.includes("fixd-r19-fresh-malformed-and-early-stop") && !thread.title.endsWith("-a2")),
-            });
-            let malformedListReturned = false;
-            const freshMalformedClient: McpToolCaller = {
-              async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
-                if (name === "t3_thread_wait") {
-                  freshGuardNow += Number(args.timeoutMs ?? 25);
-                }
-                if (name === "t3_thread_list" && !malformedListReturned) {
-                  malformedListReturned = true;
-                  return {} as T;
-                }
-                return rawClient.callTool<T>(name, args);
-              },
-            };
-            const freshGuardRes = await runChecker({
-              runId: "fs-fixd-caps",
-              runDir: run.runDir,
-              repoRoot: repoDir,
-              role: "reviewer",
-              commitSha: headSha,
-              baseSha,
-              brief: freshGuardBrief,
-              lock,
-              capabilities: DEFAULT_FAKE_CAPABILITIES,
-              client: freshMalformedClient,
-              clientRequestId: freshGuardCid,
-              waitPollTimeoutMs: 25,
-              noProgressTimeoutMs: 60,
-              wallTimeoutMs: 500,
-              now: () => freshGuardNow,
-              sleep: async (ms) => {
-                freshGuardNow += ms;
-              },
-            });
-            expect(freshGuardRes.clientRequestId).toBe(`${freshGuardCid}:cap-retry-2`);
-            const freshGuardRec = replayJournal(run.journalPath).state.checkers[freshGuardCid]!;
-            expect(freshGuardRec.interrupted).toBe(true);
-            expect(freshGuardRec.cleanedUp).toBe(false);
-            expect(freshGuardRec.projectPreserved).toBeUndefined();
-            expect(freshGuardRec.cleanupDeferredError).toMatch(/missing or non-array threads/u);
-            expect(fakeT3.projects.has(freshGuardRec.projectId!)).toBe(true);
-            // R19 #2: Now reconcile with page 1 returning a foreign ID + nextCursor: 1; verify page 2 is NEVER requested!
-            let page2Requested = false;
-            const earlyStopClient: McpToolCaller = {
-              async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
-                if (name === "t3_thread_list") {
-                  if (args.cursor !== undefined) {
-                    page2Requested = true;
-                    throw new TokenExpiredError("page 2 must never be requested after page-1 bystander");
-                  }
+          // (c) Normal async live-T3 interrupt_requested polls until terminal within 5s recovery deadline,
+          // cleans up the dedicated project, and automatically retries attempt 2!
+          let asyncIntNow = 77_400;
+          const asyncIntBrief = assembleBrief({
+            runDir: run.runDir,
+            expectedRequestSha256: run.requestSha256,
+            role: "reviewer",
+            briefId: "fixd-async-interrupt-poll",
+            baseSha,
+            headSha,
+          });
+          const asyncIntCid = "fullsend:fs-fixd-caps:checker:reviewer:fixd-async-interrupt-poll";
+          fakeT3.injectFault("t3_thread_wait", {
+            kind: "wait_timeout",
+            remaining: 50,
+            match: (_args, thread) =>
+              Boolean(thread?.title.includes("fixd-async-interrupt-poll") && !thread.title.endsWith("-a2")),
+          });
+          let asyncIntRequested = false;
+          let asyncConfirmReadCount = 0;
+          const asyncIntClient: McpToolCaller = {
+            async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
+              const tid = String(args.threadId ?? "");
+              const thread = fakeT3.launchedThreads.find((t) => t.threadId === tid);
+              if (name === "t3_thread_wait") {
+                asyncIntNow += Number(args.timeoutMs ?? 25);
+              }
+              if (name === "t3_thread_interrupt" && thread?.title.includes("fixd-async-interrupt-poll") && !thread.title.endsWith("-a2")) {
+                asyncIntRequested = true;
+                fakeT3.setThreadState(tid, { status: "running" });
+                return { threadId: tid, runId: thread.runId, status: "interrupt_requested" } as T;
+              }
+              if (name === "t3_thread_read" && asyncIntRequested && thread?.title.includes("fixd-async-interrupt-poll") && !thread.title.endsWith("-a2")) {
+                asyncConfirmReadCount += 1;
+                if (asyncConfirmReadCount === 1) {
                   return {
-                    projectId: freshGuardRec.projectId!,
-                    threads: [
-                      {
-                        threadId: "foreign-bystander-on-page-1",
-                        projectId: freshGuardRec.projectId!,
-                        title: "bystander",
-                        status: "running",
-                      },
-                    ],
-                    nextCursor: 1,
-                    total: 2,
+                    thread: { status: "running", latestRunId: thread.runId, activeRunId: thread.runId, pendingRequestCount: 0 },
                   } as T;
                 }
+                fakeT3.setThreadState(tid, { status: "interrupted" });
                 return rawClient.callTool<T>(name, args);
-              },
-            };
-            await reconcileCappedChecker(earlyStopClient, run.journalPath, "fs-fixd-caps", freshGuardCid);
-            expect(page2Requested).toBe(false);
-            expect(replayJournal(run.journalPath).state.checkers[freshGuardCid]?.projectPreserved).toBe(true);
-            expect(fakeT3.projects.has(freshGuardRec.projectId!)).toBe(true);
-            await rawClient.callTool("t3_project_delete", { projectId: freshGuardRec.projectId!, force: true });
-            rmSync(freshGuardRec.checkoutDir!, { recursive: true, force: true });
-            expect([...fakeT3.projects.keys()]).toEqual([bystanderProj.id]);
-
-            // R18 S3 (Q2=2A): Lost launch reply on ATTEMPT 2 MUST stop with CheckerCapCleanupError
-            // (checker_cap_cleanup_pending) on BOTH immediate run AND replay — NOT CheckerRunawayError!
-            let s3a2Now = 71_999;
-            const s3a2Brief = assembleBrief({
-              runDir: run.runDir,
-              expectedRequestSha256: run.requestSha256,
-              role: "reviewer",
-              briefId: "fixd-r18-s3-attempt2-hung-launch",
-              baseSha,
-              headSha,
-            });
-            const s3a2Cid = "fullsend:fs-fixd-caps:checker:reviewer:fixd-r18-s3-attempt2-hung-launch";
-            fakeT3.injectFault("t3_thread_wait", {
-              kind: "wait_timeout",
-              remaining: 50,
-              match: (_args, thread) =>
-                Boolean(thread?.title.includes("fixd-r18-s3-attempt2-hung-launch") && !thread.title.endsWith("-a2")),
-            });
-            let fireA2LaunchWallTimer: (() => void) | undefined;
-            let hungA2 = false;
-            const s3a2Client: McpToolCaller = {
-              supportsBeforeForwardHook: true as const,
-              async callTool<T = Record<string, unknown>>(
-                name: string,
-                args: Record<string, unknown>,
-                hooks?: { readonly onBeforeForward?: () => void },
-              ): Promise<T> {
-                if (name === "t3_thread_wait") {
-                  s3a2Now += Number(args.timeoutMs ?? 25);
-                }
-                if (name === "t3_thread_launch" && String(args.title ?? "").endsWith("-a2") && !hungA2) {
-                  hungA2 = true;
-                  hooks?.onBeforeForward?.();
-                  const created = await rawClient.callTool<{ threadId: string }>(name, args);
-                  fakeT3.setThreadState(created.threadId, { status: "running" });
-                  s3a2Now += 500;
-                  fireA2LaunchWallTimer?.();
-                  return new Promise<T>(() => {});
-                }
-                return rawClient.callTool<T>(name, args, hooks);
-              },
-            };
-            let s3a2Err: unknown;
-            try {
-              await runChecker({
-                runId: "fs-fixd-caps",
-                runDir: run.runDir,
-                repoRoot: repoDir,
-                role: "reviewer",
-                commitSha: headSha,
-                baseSha,
-                brief: s3a2Brief,
-                lock,
-                capabilities: DEFAULT_FAKE_CAPABILITIES,
-                client: s3a2Client,
-                clientRequestId: s3a2Cid,
-                waitPollTimeoutMs: 25,
-                noProgressTimeoutMs: 60,
-                wallTimeoutMs: 500,
-                now: () => s3a2Now,
-                sleep: async (ms) => {
-                  s3a2Now += ms;
-                },
-                scheduleTimer: (cb, delayMs) => {
-                  if (hungA2 && delayMs === 500 && !fireA2LaunchWallTimer) {
-                    fireA2LaunchWallTimer = cb;
-                  }
-                  return () => {};
-                },
-              });
-            } catch (err) {
-              s3a2Err = err;
-            }
-            expect(s3a2Err).toBeInstanceOf(CheckerCapCleanupError);
-            const s3a2Rec = replayJournal(run.journalPath).state.checkers[`${s3a2Cid}:cap-retry-2`]!;
-            // R19 #3: No-ID cleanup message MUST name temporary projectId and MUST NOT say thread ''.
-            expect((s3a2Err as CheckerCapCleanupError).question).toContain(`temporary project '${s3a2Rec.projectId!}'`);
-            expect((s3a2Err as CheckerCapCleanupError).question).not.toContain("thread ''");
-            expect(s3a2Rec.status).toBe("capped");
-            expect(s3a2Rec.threadId).toBeUndefined();
-            expect(s3a2Rec.cleanedUp).toBe(false);
-            expect(fakeT3.projects.has(s3a2Rec.projectId!)).toBe(true);
-            // Replay MUST ALSO stop with CheckerCapCleanupError (NOT CheckerRunawayError)!
-            await expect(
-              runChecker({
-                runId: "fs-fixd-caps",
-                runDir: run.runDir,
-                repoRoot: repoDir,
-                role: "reviewer",
-                commitSha: headSha,
-                baseSha,
-                brief: s3a2Brief,
-                lock,
-                capabilities: DEFAULT_FAKE_CAPABILITIES,
-                client: rawClient,
-                clientRequestId: s3a2Cid,
-                waitPollTimeoutMs: 25,
-                noProgressTimeoutMs: 60,
-                wallTimeoutMs: 500,
-                now: () => s3a2Now,
-              }),
-            ).rejects.toThrow(CheckerCapCleanupError);
-            await rawClient.callTool("t3_project_delete", { projectId: s3a2Rec.projectId!, force: true });
-            rmSync(s3a2Rec.checkoutDir!, { recursive: true, force: true });
-            expect([...fakeT3.projects.keys()]).toEqual([bystanderProj.id]);
-          }
-
-          // R8 #1: Legacy pre-Fix-D project-bearing checker_prepared record (no launchDispatched / no waitStartedAtMs)
-          // MUST recover waitStartedAtMs from its preparedAt timestamp instead of resetting wall budget!
-          {
-            const legacyPreparedMs = 1_760_000_000_000;
-            const legacyPreparedIso = new Date(legacyPreparedMs).toISOString();
-            const legacyBrief = assembleBrief({
-              runDir: run.runDir,
-              expectedRequestSha256: run.requestSha256,
-              role: "reviewer",
-              briefId: "fixd-r8-legacy-prepared-ts",
-              baseSha,
-              headSha,
-            });
-            const legacyCid = "fullsend:fs-fixd-caps:checker:reviewer:fixd-r8-legacy-prepared-ts";
-            const legacyCheckout = join(tmp, "legacy-checkout-r8");
-            mkdirSync(legacyCheckout, { recursive: true });
-            const legacyProj = await rawClient.callTool<{ id: string }>("t3_project_create", {
-              title: "legacy-prep-r8",
-              workspaceRoot: legacyCheckout,
-            });
-            // Write a raw pre-Fix-D checker_prepared line with exact ts and NO launchDispatched / waitStartedAtMs.
-            const prevLines = readFileSync(run.journalPath, "utf8").trim().split("\n");
-            const nextSeq = prevLines.length + 1;
-            const legacyEntry = {
-              seq: nextSeq,
-              ts: legacyPreparedIso,
-              runId: "fs-fixd-caps",
-              type: "checker_prepared",
-              stage: "review",
-              transitionId: legacyCid,
-              payload: {
-                role: "reviewer",
-                briefId: legacyBrief.briefId,
-                briefSha256: legacyBrief.briefSha256,
-                requestSha256: legacyBrief.requestSha256,
-                baseSha,
-                commitSha: headSha,
-                clientRequestId: legacyCid,
-                projectId: legacyProj.id,
-                checkoutDir: legacyCheckout,
-                modelSelection: r6ModelSelection,
-                provider: r6ModelSelection.provider,
-                model: r6ModelSelection.model,
-              },
-            };
-            writeFileSync(run.journalPath, `${prevLines.join("\n")}\n${JSON.stringify(legacyEntry)}\n`, "utf8");
-            // Recover 80ms after legacyPreparedMs -> ONLY 40ms of 120ms wall budget remains (deadline = legacyPreparedMs + 120)!
-            let legacyNow = legacyPreparedMs + 80;
-            let legacyItems = 1;
-            const legacyInterrupts: number[] = [];
-            fakeT3.injectFault("t3_thread_wait", {
-              kind: "wait_timeout",
-              remaining: 20,
-              match: (_args, thread) =>
-                Boolean(thread?.title.includes("fixd-r8-legacy-prepared-ts") && !thread.title.endsWith("-a2")),
-            });
-            const legacyClient: McpToolCaller = {
-              async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
-                const tid = String(args.threadId ?? "");
-                const thread = fakeT3.launchedThreads.find((t) => t.threadId === tid);
-                if (name === "t3_thread_wait" && thread?.title.includes("fixd-r8-legacy-prepared-ts") && !thread.title.endsWith("-a2")) {
-                  legacyItems += 1;
-                  fakeT3.setThreadState(tid, { itemCount: legacyItems });
-                  legacyNow += Number(args.timeoutMs ?? 20);
-                }
-                if (name === "t3_thread_interrupt") {
-                  legacyInterrupts.push(legacyNow);
-                }
-                return rawClient.callTool<T>(name, args);
-              },
-            };
-            const legacyRes = await runChecker({
-              runId: "fs-fixd-caps",
-              runDir: run.runDir,
-              repoRoot: repoDir,
-              role: "reviewer",
-              commitSha: headSha,
-              baseSha,
-              brief: legacyBrief,
-              lock,
-              capabilities: DEFAULT_FAKE_CAPABILITIES,
-              client: legacyClient,
-              clientRequestId: legacyCid,
-              waitPollTimeoutMs: 20,
-              noProgressTimeoutMs: 200,
-              wallTimeoutMs: 120,
-              now: () => legacyNow,
-              sleep: async (ms) => {
-                legacyNow += ms;
-              },
-            });
-            expect(legacyRes.clientRequestId).toBe(`${legacyCid}:cap-retry-2`);
-            expect(legacyInterrupts).toEqual([legacyPreparedMs + 120]);
-            expect([...fakeT3.projects.keys()]).toEqual([bystanderProj.id]);
-          }
-
-          // R8 #3: Second-cap stop where interrupt was unconfirmed (`interrupted: false`) BUT project deletion
-          // succeeded (`cleanedUp: true`) MUST report cleanup completed WITHOUT falsely claiming both threads
-          // were interrupted by thread ID!
-          {
-            let r8uNow = 72_000;
-            const r8uBrief = assembleBrief({
-              runDir: run.runDir,
-              expectedRequestSha256: run.requestSha256,
-              role: "reviewer",
-              briefId: "fixd-r8-unconfirmed-int-cleaned",
-              baseSha,
-              headSha,
-            });
-            const r8uCid = "fullsend:fs-fixd-caps:checker:reviewer:fixd-r8-unconfirmed-int-cleaned";
-            fakeT3.injectFault("t3_thread_wait", {
-              kind: "wait_timeout",
-              remaining: 50,
-              match: (_args, thread) => Boolean(thread?.title.includes("fixd-r8-unconfirmed-int-cleaned")),
-            });
-            const r8uClient: McpToolCaller = {
-              async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
-                const tid = String(args.threadId ?? "");
-                const thread = fakeT3.launchedThreads.find((t) => t.threadId === tid);
-                if (name === "t3_thread_wait") {
-                  r8uNow += Number(args.timeoutMs ?? 25);
-                }
-                if (name === "t3_thread_interrupt" && thread?.title.endsWith("-a2")) {
-                  return { threadId: tid, runId: "r-a2", status: "interrupt_requested" } as T;
-                }
-                return rawClient.callTool<T>(name, args);
-              },
-            };
-            let r8uErr: unknown;
-            try {
-              await runChecker({
-                runId: "fs-fixd-caps",
-                runDir: run.runDir,
-                repoRoot: repoDir,
-                role: "reviewer",
-                commitSha: headSha,
-                baseSha,
-                brief: r8uBrief,
-                lock,
-                capabilities: DEFAULT_FAKE_CAPABILITIES,
-                client: r8uClient,
-                clientRequestId: r8uCid,
-                waitPollTimeoutMs: 25,
-                noProgressTimeoutMs: 60,
-                wallTimeoutMs: 500,
-                now: () => r8uNow,
-                sleep: async (ms) => {
-                  r8uNow += ms;
-                },
-              });
-            } catch (err) {
-              r8uErr = err;
-            }
-            expect(r8uErr).toBeInstanceOf(CheckerRunawayError);
-            const r8uRunaway = r8uErr as CheckerRunawayError;
-            // Q1=1A: Unconfirmed interrupt on attempt 2 uses force:false, so T3 refuses deletion and
-            // cleanup stays pending (neither cleanupPending=false nor bothInterrupted=true is claimed!).
-            expect(r8uRunaway.cleanupPending).toBe(true);
-            expect(r8uRunaway.bothInterrupted).toBe(false);
-            expect(r8uRunaway.question).toContain("still pending on T3 Code");
-            expect(r8uRunaway.question).not.toContain("Both threads were interrupted by thread ID");
-            // Healthy reconciliation confirms attempt 2 interrupted and deletes its dedicated project cleanly.
-            await reconcileCappedChecker(rawClient, run.journalPath, "fs-fixd-caps", `${r8uCid}:cap-retry-2`);
-            expect(replayJournal(run.journalPath).state.checkers[`${r8uCid}:cap-retry-2`]?.interrupted).toBe(true);
-            expect(replayJournal(run.journalPath).state.checkers[`${r8uCid}:cap-retry-2`]?.cleanedUp).toBe(true);
-            expect([...fakeT3.projects.keys()]).toEqual([bystanderProj.id]);
-          }
+              }
+              return rawClient.callTool<T>(name, args);
+            },
+          };
+          const asyncIntRes = await runChecker({
+            runId: "fs-fixd-caps",
+            runDir: run.runDir,
+            repoRoot: repoDir,
+            role: "reviewer",
+            commitSha: headSha,
+            baseSha,
+            brief: asyncIntBrief,
+            lock,
+            capabilities: DEFAULT_FAKE_CAPABILITIES,
+            client: asyncIntClient,
+            clientRequestId: asyncIntCid,
+            waitPollTimeoutMs: 25,
+            noProgressTimeoutMs: 60,
+            wallTimeoutMs: 500,
+            now: () => asyncIntNow,
+            sleep: async (ms) => {
+              asyncIntNow += ms;
+            },
+          });
+          expect(asyncConfirmReadCount).toBe(2);
+          expect(asyncIntRes.clientRequestId).toBe(`${asyncIntCid}:cap-retry-2`);
+          expect(replayJournal(run.journalPath).state.checkers[asyncIntCid]?.interrupted).toBe(true);
+          expect(replayJournal(run.journalPath).state.checkers[asyncIntCid]?.cleanedUp).toBe(true);
+          expect([...fakeT3.projects.keys()]).toEqual([bystanderProj.id]);
         }
 
         // S1d (R2 #2): Wall deadline beats stalled_on_approval AND covers paginated verifySingleAcceptedSubmission reads!

@@ -1203,7 +1203,7 @@ const AUTO_RESUMABLE_STOP_REASONS = new Set([
   "stalled_on_approval",
   "wait_timeout",
   "checker_runaway",
-  "checker_cap_cleanup_pending",
+  "checker_cleanup_uncertain",
   "approval_required",
   "token_expired",
   "ci_wait_timeout",
@@ -3822,7 +3822,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         });
       }
       if (err instanceof CheckerCapCleanupError) {
-        return stopRun(currentStage, "checker_cap_cleanup_pending", err.question, {
+        return stopRun(currentStage, "checker_cleanup_uncertain", err.question, {
           role: err.role,
           threadId: err.threadId,
           ...(err.projectId ? { projectId: err.projectId } : {}),
