@@ -832,7 +832,6 @@ async function cleanupCheckerResources(
     readonly modelSelection: ModelSelection;
     readonly shouldJournal: boolean;
     readonly forceDelete?: boolean;
-    readonly preserveOnNonForcedRefusal?: boolean;
     readonly rpcTimeoutMs?: number;
     readonly scheduleTimer?: (callback: () => void, delayMs: number) => () => void;
   },
@@ -846,9 +845,9 @@ async function cleanupCheckerResources(
       await boundRpc(deleteProject(client, ctx.projectId, ctx.forceDelete ?? true), "t3_project_delete");
     } catch (err) {
       if (err instanceof McpToolError) {
-        // Persist preservation BEFORE the follow-up t3_project_list RPC when a non-forced delete
-        // on an unknown-ID or preserved project is refused so token expiry during list cannot lose it.
-        if (ctx.forceDelete === false && ctx.preserveOnNonForcedRefusal && ctx.shouldJournal) {
+        // Q1 = 1A: EVERY non-forced delete refusal makes project preservation sticky BEFORE
+        // the follow-up t3_project_list RPC so token expiry or resume can never escalate to force:true.
+        if (ctx.forceDelete === false && ctx.shouldJournal) {
           recordDeferredCheckerCleanup(journalPath, runId, clientRequestId, err, {
             role: ctx.role,
             briefId: ctx.briefId,
@@ -1089,9 +1088,15 @@ async function verifyDedicatedProjectForCleanup(
         "t3_thread_list",
         scheduleTimer,
       );
-      const list = Array.isArray((res as { threads?: unknown }).threads)
-        ? ((res as { threads: ReadonlyArray<Record<string, unknown>> }).threads)
-        : [];
+      const rawThreads = (res as { threads?: unknown }).threads;
+      if (!Array.isArray(rawThreads)) {
+        return {
+          hasUnverifiedThreads: false,
+          lookupFailed: true,
+          lookupError: `t3_thread_list for temporary project '${projectId}' returned a missing or non-array threads payload; refusing forced deletion.`,
+        };
+      }
+      const list = rawThreads as ReadonlyArray<Record<string, unknown>>;
       for (const item of list) {
         const id =
           typeof item?.threadId === "string" && item.threadId.trim()
@@ -1105,9 +1110,20 @@ async function verifyDedicatedProjectForCleanup(
         }
       }
       const nextCursor = (res as { nextCursor?: unknown }).nextCursor;
-      if (typeof nextCursor !== "number" || nextCursor === cursor) {
+      if (nextCursor === null) {
         exhaustedPages = true;
         break;
+      }
+      if (
+        typeof nextCursor !== "number" ||
+        !Number.isInteger(nextCursor) ||
+        (cursor !== undefined && nextCursor <= cursor)
+      ) {
+        return {
+          hasUnverifiedThreads: false,
+          lookupFailed: true,
+          lookupError: `t3_thread_list for temporary project '${projectId}' returned an invalid or non-advancing nextCursor (${String(nextCursor)}); refusing forced deletion.`,
+        };
       }
       cursor = nextCursor;
     }
@@ -1229,39 +1245,9 @@ export async function reconcileCappedChecker(
       deferCleanupReason = err instanceof Error ? err.message : String(err);
     }
   }
-  // Always revalidate every page of t3_thread_list(includeSubagents: true) before deleting a capped
-  // checker's project, matching ONLY the launch-returned threadId (Q1 = 1A, Q2 = 2A).
-  if (resolvedProjectId && !deferCleanupReason) {
-    const verification = await verifyDedicatedProjectForCleanup(
-      client,
-      resolvedProjectId,
-      effectiveThreadId,
-      scheduleTimer,
-    );
-    if (verification.hasUnverifiedThreads) {
-      deferCleanupReason = verification.unverifiedReason;
-      preserveProjectFlag = true;
-      // Persist projectPreserved BEFORE attempting interrupt so token expiry during interrupt
-      // can never lose an observed bystander thread on subsequent reconciliation passes.
-      if (!rec.projectPreserved && rec.modelSelection) {
-        recordDeferredCheckerCleanup(journalPath, runId, clientRequestId, new Error(verification.unverifiedReason!), {
-          role: rec.role,
-          briefId: rec.briefId,
-          briefSha256: rec.briefSha256,
-          requestSha256: rec.requestSha256 ?? "",
-          baseSha: rec.baseSha ?? rec.commitSha,
-          commitSha: rec.commitSha,
-          projectId: resolvedProjectId,
-          checkoutDir: rec.checkoutDir,
-          modelSelection: rec.modelSelection,
-          projectPreserved: true,
-        });
-      }
-    } else if (verification.lookupFailed) {
-      deferCleanupReason = verification.lookupError;
-    }
-  }
   let confirmedInterrupted = rec.interrupted === true;
+  // S2: Confirm the targeted stop FIRST, THEN require a complete post-stop listing of every
+  // page of t3_thread_list(includeSubagents: true) before allowing force:true.
   if (!confirmedInterrupted && effectiveThreadId && rec.modelSelection) {
     let interrupted = false;
     let interruptError: string | undefined;
@@ -1308,6 +1294,23 @@ export async function reconcileCappedChecker(
       error: rec.error ?? "checker capped",
     });
   }
+  // Post-stop verification: inspect every page of t3_thread_list(includeSubagents: true) AFTER
+  // the targeted interrupt is confirmed (or when !effectiveThreadId), so a subagent spawned
+  // immediately before stop cannot slip past an earlier listing.
+  if (resolvedProjectId && !deferCleanupReason) {
+    const verification = await verifyDedicatedProjectForCleanup(
+      client,
+      resolvedProjectId,
+      effectiveThreadId,
+      scheduleTimer,
+    );
+    if (verification.hasUnverifiedThreads) {
+      deferCleanupReason = verification.unverifiedReason;
+      preserveProjectFlag = true;
+    } else if (verification.lookupFailed) {
+      deferCleanupReason = verification.lookupError;
+    }
+  }
   const refreshed = lookupExistingChecker(journalPath, clientRequestId);
   if (refreshed && !refreshed.cleanedUp && (resolvedProjectId || refreshed.checkoutDir) && refreshed.modelSelection) {
     if (deferCleanupReason) {
@@ -1327,10 +1330,10 @@ export async function reconcileCappedChecker(
     }
     try {
       // Q1 = 1A exact gate: allow force:true ONLY after the checker is confirmed stopped by its
-      // own launch-returned ID, every page of t3_thread_list showed only that ID, and
-      // projectPreserved has never been set. Otherwise use force:false only.
+      // own launch-returned ID, every page of post-stop t3_thread_list showed only that ID, and
+      // projectPreserved has never been set. Otherwise use force:false only (and every non-forced
+      // refusal makes preservation sticky).
       const allowForceDelete = Boolean(effectiveThreadId) && confirmedInterrupted && !preserveProjectFlag;
-      const preserveOnNonForcedRefusal = !effectiveThreadId || preserveProjectFlag;
       await cleanupCheckerResources(client, journalPath, runId, clientRequestId, {
         role: refreshed.role,
         briefId: refreshed.briefId,
@@ -1343,7 +1346,6 @@ export async function reconcileCappedChecker(
         modelSelection: refreshed.modelSelection,
         shouldJournal: true,
         forceDelete: allowForceDelete,
-        preserveOnNonForcedRefusal,
         rpcTimeoutMs: CAP_RECOVERY_RPC_TIMEOUT_MS,
         scheduleTimer,
       });
@@ -1351,7 +1353,8 @@ export async function reconcileCappedChecker(
       if (cleanupErr instanceof TokenExpiredError) {
         throw cleanupErr;
       }
-      const refusedNonForced = !effectiveThreadId && cleanupErr instanceof McpToolError;
+      const allowForceDelete = Boolean(effectiveThreadId) && confirmedInterrupted && !preserveProjectFlag;
+      const refusedNonForced = !allowForceDelete && cleanupErr instanceof McpToolError;
       recordDeferredCheckerCleanup(journalPath, runId, clientRequestId, cleanupErr, {
         role: refreshed.role,
         briefId: refreshed.briefId,
@@ -1887,24 +1890,11 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
           retainForResume = false;
           // Fix D (R-P5 / S2): journal checker_capped BEFORE calling t3_thread_interrupt so a crash
           // after interrupt ack still recovers cleanly to attempt 2 instead of reattaching to a killed thread.
-          // Sol Design Ruling (Q1 = 1A, Q2 = 2A):
-          // - Interrupt ONLY the launch-returned threadId (never infer a threadId from a title match).
-          // - Inspect every page of t3_thread_list(includeSubagents: true) before allowing forced
-          //   deletion of this attempt's dedicated project.
-          if (projectId) {
-            const verification = await verifyDedicatedProjectForCleanup(
-              client,
-              projectId,
-              threadId,
-              params.scheduleTimer,
-            );
-            if (verification.hasUnverifiedThreads) {
-              deferDestructiveCleanupReason = verification.unverifiedReason;
-              preserveProjectOnDefer = true;
-            } else if (verification.lookupFailed) {
-              deferDestructiveCleanupReason = verification.lookupError;
-            }
-          }
+          // Sol Design Ruling (Q1 = 1A, Q2 = 2A) + S2:
+          // 1. Journal checker_capped(interrupted: false) BEFORE calling t3_thread_interrupt.
+          // 2. Interrupt ONLY the launch-returned threadId and confirm stop.
+          // 3. ONLY AFTER stop is confirmed (or when !threadId), run a complete post-stop listing
+          //    of every page of t3_thread_list(includeSubagents: true) before allowing force:true.
           const capPayloadBase = {
             role,
             briefId: brief.briefId,
@@ -1957,15 +1947,37 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
               }
               interruptError = intErr instanceof Error ? intErr.message : String(intErr);
             }
-          } else if (deferDestructiveCleanupReason) {
-            interruptError = deferDestructiveCleanupReason;
           } else {
             interruptError =
               "t3_thread_launch returned no threadId; requiring confirmed non-forced project deletion before retry.";
           }
           attemptInterrupted = interrupted;
+          // Post-stop verification: inspect every page of t3_thread_list(includeSubagents: true)
+          // AFTER the targeted stop is confirmed (or when !threadId), so a subagent spawned
+          // immediately before stop cannot slip past an earlier listing.
+          if (projectId) {
+            const verification = await verifyDedicatedProjectForCleanup(
+              client,
+              projectId,
+              threadId,
+              params.scheduleTimer,
+            );
+            if (verification.hasUnverifiedThreads) {
+              deferDestructiveCleanupReason = verification.unverifiedReason;
+              preserveProjectOnDefer = true;
+              if (!threadId) {
+                interruptError = verification.unverifiedReason;
+              }
+            } else if (verification.lookupFailed) {
+              deferDestructiveCleanupReason = verification.lookupError;
+              if (!threadId) {
+                interruptError = verification.lookupError;
+              }
+            }
+          }
           appendNextCheckerJournal(journalPath, params.runId, "checker_capped", clientRequestId, {
             ...capPayloadBase,
+            ...(preserveProjectOnDefer ? { projectPreserved: true } : {}),
             interrupted,
             ...(interruptError ? { interruptError } : {}),
           });
@@ -2078,10 +2090,9 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
               ...(isCapRecovery
                 ? {
                     // Q1 = 1A exact gate: allow force:true ONLY after the checker is confirmed stopped
-                    // by its own launch-returned ID, every page of t3_thread_list showed only that ID,
-                    // and projectPreserved has never been set. Otherwise use force:false only.
+                    // by its own launch-returned ID, every page of post-stop t3_thread_list showed only
+                    // that ID, and projectPreserved has never been set. Otherwise use force:false only.
                     forceDelete: Boolean(threadId) && attemptInterrupted && !preserveProjectOnDefer,
-                    preserveOnNonForcedRefusal: !threadId || preserveProjectOnDefer,
                     rpcTimeoutMs: CAP_RECOVERY_RPC_TIMEOUT_MS,
                     scheduleTimer: params.scheduleTimer,
                   }
@@ -2089,7 +2100,8 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
             });
             cleanedUp = true;
           } catch (err) {
-            if (isCapRecovery && !threadId && err instanceof McpToolError) {
+            const allowForceDelete = Boolean(threadId) && attemptInterrupted && !preserveProjectOnDefer;
+            if (isCapRecovery && !allowForceDelete && err instanceof McpToolError) {
               preserveProjectOnDefer = true;
             }
             cleanupError = err;
@@ -2167,7 +2179,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
       commitSha,
       pinnedModelSelection,
     );
-    await reconcileCappedChecker(client, journalPath, params.runId, attempt1Cid);
+    await reconcileCappedChecker(client, journalPath, params.runId, attempt1Cid, params.scheduleTimer);
     firstCap = {
       capKind: existingAttempt1.capKind ?? "no_progress",
       threadId: existingAttempt1.threadId ?? "",
@@ -2205,6 +2217,13 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
     };
   };
 
+  const assertAttempt2NoIdCleanupResolved = (): void => {
+    const a2 = lookupExistingChecker(journalPath, attempt2Cid);
+    if (a2?.status === "capped" && !a2.threadId && !a2.cleanedUp) {
+      assertCappedAttemptStopped(attempt2Cid, "");
+    }
+  };
+
   const existingAttempt2 = lookupExistingChecker(journalPath, attempt2Cid);
   if (existingAttempt2?.status === "capped") {
     assertCheckerRecordMatches(
@@ -2215,7 +2234,10 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
       commitSha,
       pinnedModelSelection,
     );
-    await reconcileCappedChecker(client, journalPath, params.runId, attempt2Cid);
+    await reconcileCappedChecker(client, journalPath, params.runId, attempt2Cid, params.scheduleTimer);
+    // S3 (Q2 = 2A): Unresolved no-ID cleanup on attempt 2 must stop with CheckerCapCleanupError
+    // (checker_cap_cleanup_pending) before reporting checker_runaway exhaustion.
+    assertAttempt2NoIdCleanupResolved();
     const cleanupStatus = getCycleCleanupStatus();
     throw new CheckerRunawayError({
       role,
@@ -2236,6 +2258,8 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
     return await runSingleAttempt(attempt2Cid, 2);
   } catch (err) {
     if (err instanceof CheckerCapExceededError) {
+      // S3 (Q2 = 2A): Unresolved no-ID cleanup on attempt 2 stops with CheckerCapCleanupError.
+      assertAttempt2NoIdCleanupResolved();
       const cleanupStatus = getCycleCleanupStatus();
       throw new CheckerRunawayError({
         role,
