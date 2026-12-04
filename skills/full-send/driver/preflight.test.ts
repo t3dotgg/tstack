@@ -365,10 +365,10 @@ describe("full-send lock file and preflight", () => {
       wallTimeoutMs: 3_600_000,
     });
 
-    // Upgrade-path digest check matches exact legacy digest and rejects any role/model edit!
-    const legacyBytes = Buffer.from(`${JSON.stringify(legacyLock, null, 2)}\n`, "utf8");
-    const legacyDigest = createHash("sha256").update(legacyBytes).digest("hex");
-    expect(matchesPreFixDLockDigest(loaded.lockPath, legacyDigest)).toBe(true);
+    // Upgrade-path digest check matches the EXACT SHA-256 of the pre-Fix-D lock.json bytes on main
+    // and rejects any role/model edit or non-default caps!
+    const PRE_FIX_D_LOCK_SHA256 = "b089e490cc6cbefd055f8c32f648e10f7deb0840ca559479e0faf207e647f401";
+    expect(matchesPreFixDLockDigest(loaded.lockPath, PRE_FIX_D_LOCK_SHA256)).toBe(true);
     const tamperedLegacy = cloneDefaultLock();
     delete tamperedLegacy.checkerCaps;
     ((tamperedLegacy.roles as Record<string, Record<string, unknown>>).reviewer!).model = "gpt-9.9-other";
@@ -380,7 +380,7 @@ describe("full-send lock file and preflight", () => {
     const inflatedCapsLock = cloneDefaultLock();
     inflatedCapsLock.checkerCaps = { noProgressTimeoutMs: 900_000, wallTimeoutMs: 36_000_000 };
     const inflatedPath = writeTempLock("inflated-caps-lock", inflatedCapsLock);
-    expect(matchesPreFixDLockDigest(inflatedPath, legacyDigest)).toBe(false);
+    expect(matchesPreFixDLockDigest(inflatedPath, PRE_FIX_D_LOCK_SHA256)).toBe(false);
 
     const nullCaps = cloneDefaultLock();
     nullCaps.checkerCaps = null;

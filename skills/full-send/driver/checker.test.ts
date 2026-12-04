@@ -2982,15 +2982,46 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
             .slice(callsBeforeS2StillThere)
             .filter((c) => c.toolName === "t3_project_delete" && c.args.projectId === midS2.projectId),
         ).toEqual([]);
+        expect(
+          fakeT3.calls
+            .slice(callsBeforeS2StillThere)
+            .filter((c) => c.toolName === "t3_thread_interrupt"),
+        ).toEqual([]);
         expect(fakeT3.launchedThreads.length).toBe(launchesBeforeS2 + 1);
         expect(existsSync(midS2.checkoutDir!)).toBe(true);
         expect(fakeT3.projects.has(midS2.projectId!)).toBe(true);
 
-        // Once the project is removed from T3, resume confirms absence via t3_project_list,
-        // removes local checkout, marks cleanedUp=true, and completes attempt 2!
+        // Once the project is removed from T3, hold the t3_project_list absence response to prove
+        // checkout remains, cleanup stays pending, and attempt 2 starts ONLY after t3_project_list confirms absence!
         await rawClient.callTool("t3_project_delete", { projectId: midS2.projectId!, force: true });
-        const callsBeforeS2Resume = fakeT3.calls.length;
-        const s2Resumed = await runChecker({
+        let s2ListHeld = false;
+        let releaseS2List!: () => void;
+        let s2StateDuringHeldList:
+          | { checkoutExists: boolean; cleanedUp: boolean | undefined; launches: number }
+          | undefined;
+        const s2ListStarted = new Promise<void>((resolve) => {
+          releaseS2List = resolve;
+        });
+        let unblockS2List!: () => void;
+        const s2ListGate = new Promise<void>((resolve) => {
+          unblockS2List = resolve;
+        });
+        const s2HeldListClient: McpToolCaller = {
+          async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
+            if (name === "t3_project_list" && !s2ListHeld) {
+              s2ListHeld = true;
+              releaseS2List();
+              await s2ListGate;
+              s2StateDuringHeldList = {
+                checkoutExists: existsSync(midS2.checkoutDir!),
+                cleanedUp: replayJournal(run.journalPath).state.checkers[s2Cid1]?.cleanedUp,
+                launches: fakeT3.launchedThreads.length,
+              };
+            }
+            return rawClient.callTool<T>(name, args);
+          },
+        };
+        const s2ResumePromise = runChecker({
           runId: "fs-fixd-caps",
           runDir: run.runDir,
           repoRoot: repoDir,
@@ -3000,7 +3031,7 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
           brief: s2Brief,
           lock,
           capabilities: DEFAULT_FAKE_CAPABILITIES,
-          client: rawClient,
+          client: s2HeldListClient,
           clientRequestId: s2Cid1,
           waitPollTimeoutMs: 25,
           noProgressTimeoutMs: 60,
@@ -3010,7 +3041,18 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
             s2Now += ms;
           },
         });
-        expect(fakeT3.calls.slice(callsBeforeS2Resume).some((c) => c.toolName === "t3_project_list")).toBe(true);
+        await s2ListStarted;
+        await Promise.resolve();
+        expect(existsSync(midS2.checkoutDir!)).toBe(true);
+        expect(replayJournal(run.journalPath).state.checkers[s2Cid1]?.cleanedUp).toBe(false);
+        expect(fakeT3.launchedThreads.length).toBe(launchesBeforeS2 + 1);
+        unblockS2List();
+        const s2Resumed = await s2ResumePromise;
+        expect(s2StateDuringHeldList).toEqual({
+          checkoutExists: true,
+          cleanedUp: false,
+          launches: launchesBeforeS2 + 1,
+        });
         expect(s2Resumed.clientRequestId).toBe(s2Cid2);
         expect(s2Resumed.output).toEqual(validReviewerOut);
         expect(existsSync(midS2.checkoutDir!)).toBe(false);
@@ -3318,11 +3360,37 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
         expect(fakeT3.launchedThreads.length).toBe(launchesBeforeS5 + 1);
         expect(existsSync(midS5.checkoutDir!)).toBe(true);
 
-        // Once project is absent from T3, resume confirms absence via t3_project_list, removes checkout,
-        // marks cleanedUp=true, and runs + completes attempt 2!
+        // Once project is absent from T3, hold t3_project_list response to prove checkout stays,
+        // cleanup remains pending, and attempt 2 starts ONLY after t3_project_list confirms absence!
         await rawClient.callTool("t3_project_delete", { projectId: midS5.projectId!, force: true });
-        const callsBeforeS5Resume = fakeT3.calls.length;
-        const s5Resumed = await runChecker({
+        let s5ListHeld = false;
+        let markS5ListStarted!: () => void;
+        const s5ListStarted = new Promise<void>((resolve) => {
+          markS5ListStarted = resolve;
+        });
+        let unblockS5List!: () => void;
+        const s5ListGate = new Promise<void>((resolve) => {
+          unblockS5List = resolve;
+        });
+        let s5StateDuringHeldList:
+          | { checkoutExists: boolean; cleanedUp: boolean | undefined; launches: number }
+          | undefined;
+        const s5HeldListClient: McpToolCaller = {
+          async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
+            if (name === "t3_project_list" && !s5ListHeld) {
+              s5ListHeld = true;
+              markS5ListStarted();
+              await s5ListGate;
+              s5StateDuringHeldList = {
+                checkoutExists: existsSync(midS5.checkoutDir!),
+                cleanedUp: replayJournal(run.journalPath).state.checkers[s5Cid1]?.cleanedUp,
+                launches: fakeT3.launchedThreads.length,
+              };
+            }
+            return rawClient.callTool<T>(name, args);
+          },
+        };
+        const s5ResumePromise = runChecker({
           runId: "fs-fixd-caps",
           runDir: run.runDir,
           repoRoot: repoDir,
@@ -3332,10 +3400,21 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
           brief: s5Brief,
           lock,
           capabilities: DEFAULT_FAKE_CAPABILITIES,
-          client: rawClient,
+          client: s5HeldListClient,
           clientRequestId: s5Cid1,
         });
-        expect(fakeT3.calls.slice(callsBeforeS5Resume).some((c) => c.toolName === "t3_project_list")).toBe(true);
+        await s5ListStarted;
+        await Promise.resolve();
+        expect(existsSync(midS5.checkoutDir!)).toBe(true);
+        expect(replayJournal(run.journalPath).state.checkers[s5Cid1]?.cleanedUp).toBe(false);
+        expect(fakeT3.launchedThreads.length).toBe(launchesBeforeS5 + 1);
+        unblockS5List();
+        const s5Resumed = await s5ResumePromise;
+        expect(s5StateDuringHeldList).toEqual({
+          checkoutExists: true,
+          cleanedUp: false,
+          launches: launchesBeforeS5 + 1,
+        });
         expect(s5Resumed.clientRequestId).toBe(s5Cid2);
         expect(s5Resumed.output).toEqual(validReviewerOut);
         expect(existsSync(midS5.checkoutDir!)).toBe(false);

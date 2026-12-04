@@ -5776,19 +5776,13 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
           expect(strandedRec.projectPreserved).toBe(true);
           expect(existsSync(strandedRec.checkoutDir!)).toBe(true);
 
-          // Also replace the journaled lockSha256 with the exact pre-Fix-D lock.json digest (without checkerCaps)
-          // to prove saved pre-Fix-D runs upgrade cleanly on resume!
-          const { createHash } = await import("node:crypto");
-          const { defaultLockPath } = await import("./lock.ts");
-          const curLockObj = JSON.parse(readFileSync(defaultLockPath(), "utf8")) as Record<string, unknown>;
-          delete curLockObj.checkerCaps;
-          const legacySha = createHash("sha256")
-            .update(Buffer.from(`${JSON.stringify(curLockObj, null, 2)}\n`, "utf8"))
-            .digest("hex");
+          // Replace the journaled lockSha256 with the EXACT SHA-256 of the actual pre-Fix-D lock.json bytes
+          // on main to prove saved pre-Fix-D runs upgrade cleanly on resume!
+          const PRE_FIX_D_LOCK_SHA256 = "b089e490cc6cbefd055f8c32f648e10f7deb0840ca559479e0faf207e647f401";
           const rawJournal = readFileSync(s5Init.runPaths.journalPath, "utf8");
           writeFileSync(
             s5Init.runPaths.journalPath,
-            rawJournal.replaceAll(midS5.lockSha256!, legacySha),
+            rawJournal.replaceAll(midS5.lockSha256!, PRE_FIX_D_LOCK_SHA256),
             "utf8",
           );
 
@@ -5823,15 +5817,43 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
           expect(fake.projects.has(strandedRec.projectId!)).toBe(true);
           expect(existsSync(strandedRec.checkoutDir!)).toBe(true);
 
-          // Once the project is confirmed absent via t3_project_list, resume removes local checkout,
-          // runs attempt 2, and completes to MERGED (strictly 1 merge call)!
+          // Once the project is deleted from T3, hold t3_project_list's absence response to prove
+          // checkout stays intact, cleanup remains pending, zero retry launches and zero merges happen
+          // until t3_project_list confirms absence, after which attempt 2 runs and completes to MERGED!
           await rawMcp.callTool("t3_project_delete", { projectId: strandedRec.projectId!, force: true });
-          const callsBeforeDoneS5 = fake.calls.length;
-          const doneS5 = await runPipeline(s5Init.runId, {
+          let pListHeld = false;
+          let markPListStarted!: () => void;
+          const pListStarted = new Promise<void>((resolve) => {
+            markPListStarted = resolve;
+          });
+          let unblockPList!: () => void;
+          const pListGate = new Promise<void>((resolve) => {
+            unblockPList = resolve;
+          });
+          let pStateDuringHeldList:
+            | { checkoutExists: boolean; cleanedUp: boolean | undefined; reviewerLaunches: number; merges: number }
+            | undefined;
+          const heldListMcp = {
+            async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
+              if (name === "t3_project_list" && !pListHeld) {
+                pListHeld = true;
+                markPListStarted();
+                await pListGate;
+                pStateDuringHeldList = {
+                  checkoutExists: existsSync(strandedRec.checkoutDir!),
+                  cleanedUp: replayJournal(s5Init.runPaths.journalPath).state.checkers[strandedRec.clientRequestId]?.cleanedUp,
+                  reviewerLaunches: fake.launchedThreads.filter((t) => t.title.includes("reviewer")).length,
+                  merges: s5MergeCalls,
+                };
+              }
+              return rawMcp.callTool<T>(name, args);
+            },
+          };
+          const doneS5Promise = runPipeline(s5Init.runId, {
             stateDir: s5StateDir,
             mcpUrl: fake.mcpUrl,
             token: fake.token,
-            client: rawMcp,
+            client: heldListMcp,
             issueFiler: new InMemoryIssueFiler(),
             prClient: s5PrClient,
             mergeRunner: s5Merge,
@@ -5841,7 +5863,22 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
             integrityScanner: () => ({ flags: [] }),
             ciPollIntervalMs: 0,
           });
-          expect(fake.calls.slice(callsBeforeDoneS5).some((c) => c.toolName === "t3_project_list")).toBe(true);
+          await pListStarted;
+          await Promise.resolve();
+          expect(existsSync(strandedRec.checkoutDir!)).toBe(true);
+          expect(replayJournal(s5Init.runPaths.journalPath).state.checkers[strandedRec.clientRequestId]?.cleanedUp).toBe(false);
+          expect(fake.launchedThreads.filter((t) => t.title.includes("reviewer"))).toHaveLength(
+            reviewerLaunchesBeforeS5 + 1,
+          );
+          expect(s5MergeCalls).toBe(0);
+          unblockPList();
+          const doneS5 = await doneS5Promise;
+          expect(pStateDuringHeldList).toEqual({
+            checkoutExists: true,
+            cleanedUp: false,
+            reviewerLaunches: reviewerLaunchesBeforeS5 + 1,
+            merges: 0,
+          });
           expect(existsSync(strandedRec.checkoutDir!)).toBe(false);
           expect(fake.launchedThreads.filter((t) => t.title.includes("reviewer"))).toHaveLength(
             reviewerLaunchesBeforeS5 + 2,
@@ -5907,6 +5944,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
 
           // R3 #2 (TOCTOU lock-digest check): swapping lock.json back to matching legacy bytes DURING
           // preflight's orchestrator_capabilities RPC MUST NOT approve a modified lock that preflight parsed!
+          const { defaultLockPath } = await import("./lock.ts");
           const toctouDir = join(caseDir, "state-toctou-lock");
           const tempLockPath = join(caseDir, "toctou-lock.json");
           const goodLockText = readFileSync(defaultLockPath(), "utf8");
@@ -5931,7 +5969,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
             type: "transition_completed",
             stage: "preflight",
             transitionId: `${toctouInit.runId}:preflight:1`,
-            payload: { lockPath: tempLockPath, lockSha256: legacySha },
+            payload: { lockPath: tempLockPath, lockSha256: PRE_FIX_D_LOCK_SHA256 },
           });
           const toctouClient = {
             async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
