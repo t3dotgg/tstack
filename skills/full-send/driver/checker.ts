@@ -831,6 +831,7 @@ async function cleanupCheckerResources(
     readonly checkoutDir?: string;
     readonly modelSelection: ModelSelection;
     readonly shouldJournal: boolean;
+    readonly forceDelete?: boolean;
     readonly rpcTimeoutMs?: number;
     readonly scheduleTimer?: (callback: () => void, delayMs: number) => () => void;
   },
@@ -842,7 +843,7 @@ async function cleanupCheckerResources(
   try {
     if (ctx.projectId) {
       try {
-        await boundRpc(deleteProject(client, ctx.projectId, true), "t3_project_delete");
+        await boundRpc(deleteProject(client, ctx.projectId, ctx.forceDelete ?? true), "t3_project_delete");
       } catch (err) {
         if (err instanceof McpToolError) {
           const registered = await boundRpc(listRegisteredProjects(client), "t3_project_list");
@@ -939,6 +940,12 @@ export async function cleanupRetainedChecker(
 ): Promise<void> {
   const rec = lookupExistingChecker(journalPath, clientRequestId);
   if (!rec || rec.cleanedUp) return;
+  // General rule: capped checkers ALWAYS go through bounded, verified cap reconciliation
+  // so no caller can bypass positive thread verification or bounded recovery RPCs.
+  if (rec.status === "capped") {
+    await reconcileCappedChecker(client, journalPath, runId, clientRequestId, options?.scheduleTimer);
+    return;
+  }
   if (!rec.projectId && !rec.checkoutDir) return;
   if (!rec.modelSelection) return;
   try {
@@ -1040,6 +1047,7 @@ async function discoverThreadIdInProject(
   projectId: string,
   expectedTitle: string,
   scheduleTimer?: (callback: () => void, delayMs: number) => () => void,
+  knownThreadId?: string,
 ): Promise<ProjectThreadDiscovery> {
   try {
     const matchingIds: string[] = [];
@@ -1066,7 +1074,10 @@ async function discoverThreadIdInProject(
             : typeof item?.id === "string" && item.id.trim()
               ? item.id.trim()
               : undefined;
-        if (typeof item?.title === "string" && item.title === expectedTitle && id) {
+        const matches = knownThreadId
+          ? Boolean(id && id === knownThreadId)
+          : Boolean(typeof item?.title === "string" && item.title === expectedTitle && id);
+        if (matches && id) {
           matchingIds.push(id);
         } else {
           nonMatchingCount += 1;
@@ -1078,7 +1089,7 @@ async function discoverThreadIdInProject(
       }
       cursor = nextCursor;
     }
-    if (matchingIds.length > 1) {
+    if (!knownThreadId && matchingIds.length > 1) {
       return {
         hasUnverifiedThreads: true,
         unverifiedReason: `Temporary project '${projectId}' has ${matchingIds.length} threads matching '${expectedTitle}'; refusing ambiguous interrupt and destructive project deletion.`,
@@ -1088,7 +1099,7 @@ async function discoverThreadIdInProject(
       return {
         ...(matchingIds.length === 1 ? { matchedThreadId: matchingIds[0] } : {}),
         hasUnverifiedThreads: true,
-        unverifiedReason: `Temporary project '${projectId}' contains ${nonMatchingCount} unverified thread(s) not matching '${expectedTitle}'; refusing destructive project deletion.`,
+        unverifiedReason: `Temporary project '${projectId}' contains ${nonMatchingCount} unverified thread(s) not matching '${knownThreadId ?? expectedTitle}'; refusing destructive project deletion.`,
       };
     }
     return {
@@ -1180,11 +1191,34 @@ export async function reconcileCappedChecker(
   // so once cleanedUp is true there is no live thread or project left to reconcile.
   if (!rec || rec.status !== "capped" || rec.cleanedUp) return;
   let effectiveThreadId = rec.threadId;
+  let resolvedProjectId = rec.projectId;
   let deferCleanupReason: string | undefined;
-  if (!effectiveThreadId && rec.projectId) {
+  if (!resolvedProjectId && rec.checkoutDir) {
+    try {
+      resolvedProjectId =
+        (await raceWithShortTimeout(
+          findProjectByWorkspaceRoot(client, rec.checkoutDir),
+          CAP_RECOVERY_RPC_TIMEOUT_MS,
+          "t3_project_list",
+          scheduleTimer,
+        )) ?? undefined;
+    } catch (err) {
+      if (err instanceof TokenExpiredError) throw err;
+      deferCleanupReason = err instanceof Error ? err.message : String(err);
+    }
+  }
+  // Always revalidate project contents before deleting a capped checker's project, EVEN when
+  // rec.threadId is already stored, so a mixed project preserved on pass 1 stays protected on pass 2.
+  if (resolvedProjectId && !deferCleanupReason) {
     const expectedTitle = formatExpectedCheckerTitle(rec.role, rec.briefId, rec.capAttempt ?? 1);
-    const discovery = await discoverThreadIdInProject(client, rec.projectId, expectedTitle, scheduleTimer);
-    if (discovery.matchedThreadId) {
+    const discovery = await discoverThreadIdInProject(
+      client,
+      resolvedProjectId,
+      expectedTitle,
+      scheduleTimer,
+      effectiveThreadId,
+    );
+    if (!effectiveThreadId && discovery.matchedThreadId) {
       effectiveThreadId = discovery.matchedThreadId;
     }
     if (discovery.hasUnverifiedThreads) {
@@ -1221,7 +1255,7 @@ export async function reconcileCappedChecker(
       baseSha: rec.baseSha ?? rec.commitSha,
       commitSha: rec.commitSha,
       clientRequestId,
-      ...(rec.projectId ? { projectId: rec.projectId } : {}),
+      ...(resolvedProjectId ? { projectId: resolvedProjectId } : {}),
       ...(rec.checkoutDir ? { checkoutDir: rec.checkoutDir } : {}),
       threadId: effectiveThreadId,
       ...(rec.threadRunId ? { threadRunId: rec.threadRunId } : {}),
@@ -1238,13 +1272,26 @@ export async function reconcileCappedChecker(
     });
   }
   const refreshed = lookupExistingChecker(journalPath, clientRequestId);
-  if (refreshed && !refreshed.cleanedUp && (refreshed.projectId || refreshed.checkoutDir)) {
+  if (refreshed && !refreshed.cleanedUp && (resolvedProjectId || refreshed.checkoutDir) && refreshed.modelSelection) {
     if (deferCleanupReason) {
       recordDeferredCheckerCleanup(journalPath, runId, clientRequestId, new Error(deferCleanupReason));
       return;
     }
     try {
-      await cleanupRetainedChecker(client, journalPath, runId, clientRequestId, {
+      // When no checker thread was positively identified (apparently empty project), use non-forced
+      // deletion (force: false) so T3 rejects deletion if any archived bystander thread remains.
+      await cleanupCheckerResources(client, journalPath, runId, clientRequestId, {
+        role: refreshed.role,
+        briefId: refreshed.briefId,
+        briefSha256: refreshed.briefSha256,
+        requestSha256: refreshed.requestSha256 ?? "",
+        baseSha: refreshed.baseSha ?? refreshed.commitSha,
+        commitSha: refreshed.commitSha,
+        projectId: resolvedProjectId,
+        checkoutDir: refreshed.checkoutDir,
+        modelSelection: refreshed.modelSelection,
+        shouldJournal: true,
+        forceDelete: Boolean(effectiveThreadId),
         rpcTimeoutMs: CAP_RECOVERY_RPC_TIMEOUT_MS,
         scheduleTimer,
       });
@@ -1252,6 +1299,7 @@ export async function reconcileCappedChecker(
       if (cleanupErr instanceof TokenExpiredError) {
         throw cleanupErr;
       }
+      recordDeferredCheckerCleanup(journalPath, runId, clientRequestId, cleanupErr);
       // Deferred cleanup failure is already journaled; do not mask primary outcome.
     }
   }
@@ -1773,13 +1821,21 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
           retainForResume = false;
           // Fix D (R-P5 / S2): journal checker_capped BEFORE calling t3_thread_interrupt so a crash
           // after interrupt ack still recovers cleanly to attempt 2 instead of reattaching to a killed thread.
-          // If launch timed out before returning threadId, inspect t3_thread_list(projectId) and require
-          // positive exact-title identification before interrupting; if any unverified thread exists in the
-          // project (or inspection fails), defer destructive project deletion instead of interrupting or deleting it.
-          if (!threadId && projectId) {
+          // Always inspect t3_thread_list(projectId) before deleting a capped checker's project:
+          // - If launch timed out before returning threadId, require positive exact-title identification
+          //   before interrupting.
+          // - Whether threadId is known or discovered, if any unverified thread exists in the project
+          //   (or inspection fails), defer destructive project deletion instead of deleting it.
+          if (projectId) {
             const expectedTitle = formatExpectedCheckerTitle(role, brief.briefId, attemptNumber);
-            const discovery = await discoverThreadIdInProject(client, projectId, expectedTitle, params.scheduleTimer);
-            if (discovery.matchedThreadId) {
+            const discovery = await discoverThreadIdInProject(
+              client,
+              projectId,
+              expectedTitle,
+              params.scheduleTimer,
+              threadId,
+            );
+            if (!threadId && discovery.matchedThreadId) {
               threadId = discovery.matchedThreadId;
             }
             if (discovery.hasUnverifiedThreads) {
@@ -1957,6 +2013,9 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
               shouldJournal: preparedJournaled || startedJournaled,
               ...(isCapRecovery
                 ? {
+                    // Use non-forced delete when no checker thread was positively identified so T3
+                    // refuses deletion if any archived bystander thread remains in the project.
+                    forceDelete: Boolean(threadId),
                     rpcTimeoutMs: CAP_RECOVERY_RPC_TIMEOUT_MS,
                     scheduleTimer: params.scheduleTimer,
                   }

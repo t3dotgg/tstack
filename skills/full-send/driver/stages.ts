@@ -19,7 +19,7 @@ import {
   buildOwnerClarificationsSection,
   verifyBriefIntegrity,
 } from "./brief.ts";
-import { CheckerRunawayError, cleanupRetainedChecker, runChecker } from "./checker.ts";
+import { CheckerRunawayError, cleanupRetainedChecker, reconcileCappedChecker, runChecker } from "./checker.ts";
 import { runJsonProtocolCommand, verifyRunnerShimOnCommit } from "./grader.ts";
 import {
   appendNextJournalEntry,
@@ -891,11 +891,17 @@ async function retryDeferredCheckerCleanups(
   state: ReplayedRunState | undefined,
 ): Promise<void> {
   if (!state) return;
-  const deferredCids = Object.values(state.checkers)
-    .filter((rec) => !rec.cleanedUp && Boolean(rec.cleanupDeferredError) && (rec.projectId || rec.checkoutDir))
-    .map((rec) => rec.clientRequestId);
-  if (deferredCids.length === 0) return;
-  await Promise.allSettled(deferredCids.map((cid) => cleanupRetainedChecker(client, journalPath, runId, cid)));
+  const deferredRecs = Object.values(state.checkers).filter(
+    (rec) => !rec.cleanedUp && Boolean(rec.cleanupDeferredError) && (rec.projectId || rec.checkoutDir),
+  );
+  if (deferredRecs.length === 0) return;
+  await Promise.allSettled(
+    deferredRecs.map((rec) =>
+      rec.status === "capped"
+        ? reconcileCappedChecker(client, journalPath, runId, rec.clientRequestId)
+        : cleanupRetainedChecker(client, journalPath, runId, rec.clientRequestId),
+    ),
+  );
 }
 
 async function cleanupPairIfAttemptPermanentlyFailed(
@@ -909,7 +915,13 @@ async function cleanupPairIfAttemptPermanentlyFailed(
   const [aFailed, bFailed] = getPairPermanentFailureFlags(journalPath, cids);
   if (!aFailed && !bFailed) return;
   const allCids = [...findCheckerCidsForBaseCid(state, cids[0]), ...findCheckerCidsForBaseCid(state, cids[1])];
-  await Promise.allSettled(allCids.map((cid) => cleanupRetainedChecker(client, journalPath, runId, cid)));
+  await Promise.allSettled(
+    allCids.map((cid) =>
+      state.checkers[cid]?.status === "capped"
+        ? reconcileCappedChecker(client, journalPath, runId, cid)
+        : cleanupRetainedChecker(client, journalPath, runId, cid),
+    ),
+  );
 }
 
 /**

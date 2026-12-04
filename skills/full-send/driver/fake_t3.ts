@@ -71,6 +71,7 @@ export interface FakeThreadRecord {
   status: string;
   transientStatus?: string;
   itemCountOverride?: number;
+  archived?: boolean;
   output: unknown;
 }
 
@@ -184,6 +185,7 @@ export interface FakeT3Server {
       readonly pendingRequestCount?: number;
       readonly status?: string;
       readonly itemCount?: number;
+      readonly archived?: boolean;
       readonly output?: unknown;
     },
   ): void;
@@ -721,8 +723,9 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
 
         case "t3_thread_list": {
           const projectId = typeof args.projectId === "string" ? args.projectId : undefined;
+          // Mirror live T3 ThreadManagementService: archived threads are omitted from t3_thread_list.
           const matching = [...threads.values()]
-            .filter((t) => !projectId || t.projectId === projectId)
+            .filter((t) => (!projectId || t.projectId === projectId) && !t.archived)
             .map((t) => ({
               threadId: t.threadId,
               projectId: t.projectId,
@@ -776,7 +779,17 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
 
         case "t3_project_delete": {
           const projectId = String(args.projectId ?? "");
-          if (!projects.delete(projectId)) return toolErr(`Unknown project '${projectId}'.`);
+          if (!projects.has(projectId)) return toolErr(`Unknown project '${projectId}'.`);
+          const projectThreads = [...threads.values()].filter((t) => t.projectId === projectId);
+          if (args.force !== true && projectThreads.length > 0) {
+            return toolErr(
+              `Project '${projectId}' is not empty (${projectThreads.length} thread(s) including archived); pass force=true to delete.`,
+            );
+          }
+          projects.delete(projectId);
+          for (const t of projectThreads) {
+            threads.delete(t.threadId);
+          }
           deletedProjectIds.push(projectId);
           deletedProjectIdSet.add(projectId);
           if (fault?.kind === "drop_after_delete") {
@@ -831,6 +844,7 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
         rec.transientStatus = undefined;
       }
       if (patch.itemCount !== undefined) rec.itemCountOverride = patch.itemCount;
+      if (patch.archived !== undefined) rec.archived = patch.archived;
       if (patch.output !== undefined) rec.output = structuredClone(patch.output);
     },
     injectFault(toolName, fault) {
