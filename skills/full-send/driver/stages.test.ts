@@ -345,7 +345,8 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
     // Case 2: Single-writer no_contract (A=no_contract, B=contract AND A=contract, B=no_contract) ->
     // NEVER unilaterally skips; routes to third-family arbiter (which rules ambiguous here -> key_spec_ambiguous, NOT skipped_no_contract)!
     for (const writerANoContract of [true, false]) {
-      const env = makeTempEnv(`key-single-no-contract-${writerANoContract ? "a" : "b"}`);
+      const ambiguousRequest = "Improve CLI output formatting.\n";
+      const env = makeTempEnv(`key-single-no-contract-${writerANoContract ? "a" : "b"}`, ambiguousRequest);
       const fake = startFakeT3Server({
         requireRegisteredProject: true,
         outputHandler: (args) => {
@@ -358,7 +359,7 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
               rules: [],
               public_fixtures: [],
               base_runner: null,
-              reason: "Request does not specify whether CSV parsing output should be deterministic.",
+              reason: "Request does not specify concrete output formatting rules or whether behavior changes.",
             };
           }
           const isA = title.includes("key_writer_a");
@@ -2324,10 +2325,15 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
         if (res.status !== "skipped_no_contract") throw new Error("expected skipped_no_contract");
         expect(res.arbitrated).toBe(true);
         expect(res.skipReason).toContain("Request only updates README prose (category 1 docs/prose).");
-        expect(seenMessages.a).toContain("Contract vs. no-contract rule:");
-        expect(seenMessages.b).toContain("Contract vs. no-contract rule:");
+        const { CONTRACT_VS_NO_CONTRACT_RULE_LINES } = await import("./brief.ts");
+        for (const msg of [seenMessages.a, seenMessages.b, seenMessages.arbiter]) {
+          for (const ruleLine of CONTRACT_VS_NO_CONTRACT_RULE_LINES) {
+            expect(msg).toContain(ruleLine);
+          }
+          expect(msg).toContain("even when no entry point exists yet");
+          expect(msg).toContain("(1) docs or prose, (2) pure config or formatting, or (3) one-line edits with no behavior change");
+        }
         expect(seenMessages.arbiter).toContain("Key Contract vs. No-Contract Split Arbitration");
-        expect(seenMessages.arbiter).toContain("Contract vs. no-contract rule:");
         expect(seenMessages.arbiter).not.toContain("Unverified Builder Claims");
         expect(seenMessages.arbiter).toContain('"status": "no_contract"');
         expect(seenMessages.arbiter).toContain('"status": "contract"');
@@ -2359,7 +2365,8 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
 
     // 2. Contract/no-contract split -> arbiter rules select_b (contract) -> locks spec and runs Phase 4b with both writers!
     {
-      const env = makeTempEnv("fix-b-split-contract");
+      const formatScoreRequest = "Add formatScore(n: number): string returning 'score=<n>'.\n";
+      const env = makeTempEnv("fix-b-split-contract", formatScoreRequest);
       const fake = startFakeT3Server({
         requireRegisteredProject: true,
         outputHandler: (args) => {
@@ -2432,7 +2439,8 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
 
     // 3. When BOTH key writers agree status='contract' (spec disagreement only), arbiter ruling 'no_contract' is REJECTED!
     {
-      const env = makeTempEnv("fix-b-no-drop-unanimous-contract");
+      const formatScoreRequest = "Add formatScore(n: number): string returning 'score=<n>'.\n";
+      const env = makeTempEnv("fix-b-no-drop-unanimous-contract", formatScoreRequest);
       const fake = startFakeT3Server({
         requireRegisteredProject: true,
         outputHandler: (args) => {

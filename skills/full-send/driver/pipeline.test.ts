@@ -4611,12 +4611,25 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       }
     }
 
-    // 4. All config & limit & transient stops via CLI:
+    // 4. All config & limit & transient stops via CLI (exercising the REAL KeytoolGrader with deterministic fixtures!):
     //    proof_command_required -> CLI --proof-cmd, proof_fix_limit_reached -> CLI --extend-limit 1 (no double-count!),
-    //    grade_config_required -> CLI --grade-mode/--grade-runner/--grade-inputs,
+    //    grade_config_required -> CLI --grade-mode/--grade-runner/--grade-inputs (real keytool.py!),
     //    sweep_adapter_required -> CLI --sweep-dir/--sweep-new-cmd, and ci_wait_timeout -> bare CLI resume!
     {
       const stateDir = join(caseDir, "state-cfg-lim-ci");
+      const repo4Dir = join(caseDir, "repo-real-grade");
+      const base4Sha = initGitRepo(repo4Dir);
+      runGit(["checkout", "-b", "feat/fixb-multi-stop"], repo4Dir);
+      const r4Sha1 = commitFile(repo4Dir, "feature.txt", "v1\n", "commit 1");
+      const deterministicPy = [
+        "import json, sys",
+        "data = json.load(sys.stdin)",
+        "out = [{'ok': True, 'value': c['input']['n'] * 2} for c in data['cases']]",
+        "print(json.dumps({'status': 'ok', 'results': out}))",
+      ].join("\n");
+      const r4Sha2 = commitFile(repo4Dir, "runner.py", `${deterministicPy}\n`, "add deterministic runner");
+      const oracleScriptPath = join(caseDir, "real-oracle.py");
+      writeFileSync(oracleScriptPath, `${deterministicPy}\n`, "utf8");
       const prClient = new FakePrClient();
       const mergeRunner = makeFakeMerge(prClient);
       const proofHeadsSeen: string[] = [];
@@ -4637,7 +4650,16 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         return origGetCheckRuns(params);
       };
       const gradeInputsPath = join(caseDir, "grade-inputs.json");
-      writeFileSync(gradeInputsPath, JSON.stringify({ cases: [{ layer: "core", rule: "R1", input: { n: 1 } }] }), "utf8");
+      writeFileSync(
+        gradeInputsPath,
+        JSON.stringify({
+          cases: [
+            { layer: "core", rule: "R1", input: { n: 3 } },
+            { layer: "core", rule: "R1", input: { n: 7 } },
+          ],
+        }),
+        "utf8",
+      );
       const sweepDirPath = join(caseDir, "sweep-work");
       mkdirSync(sweepDirPath, { recursive: true });
       const fake = startFakeT3Server({
@@ -4647,30 +4669,30 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
           if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
             return {
               status: "contract",
-              oracle_command: "python3 -c 'print(1)'",
+              oracle_command: `python3 ${oracleScriptPath}`,
               rules: ["R1"],
-              reason: "Deterministic contract.",
+              reason: "Deterministic doubling contract.",
             };
           }
           if (title.includes("reviewer")) {
-            return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: sha2, findings: [] };
+            return { verdict: "APPROVE", reviewed_base: base4Sha, reviewed_head: r4Sha2, findings: [] };
           }
           return {};
         },
       });
       try {
         const init = initializeRun({
-          requestBytes: Buffer.from("Proof, grade, sweep config, fix limit, and CI timeout resume.\n", "utf8"),
-          repoRoot: repoDir,
+          requestBytes: Buffer.from("Double input integer n via runner.py.\n", "utf8"),
+          repoRoot: repo4Dir,
           repoSlug: "BrettHamlin/tstack",
-          baseSha,
+          baseSha: base4Sha,
           baseBranch: "main",
           projectId: "proj-fixb-4",
           stateDir,
           mcpUrl: fake.mcpUrl,
           mode: "full",
         });
-        const makeSharedOpts = (useFakeGrader: boolean, ciTimeoutMs: number) => ({
+        const makeSharedOpts = (ciTimeoutMs: number) => ({
           stateDir,
           mcpUrl: fake.mcpUrl,
           token: fake.token,
@@ -4678,8 +4700,8 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
           prClient,
           mergeRunner,
           pushBranch: () => undefined,
-          buildRunner: () => ({ headSha: sha1, branch: "feat/fixb-multi-stop", baseBranch: "main" }),
-          fixRunner: () => ({ headSha: sha2 }),
+          buildRunner: () => ({ headSha: r4Sha1, branch: "feat/fixb-multi-stop", baseBranch: "main" }),
+          fixRunner: () => ({ headSha: r4Sha2 }),
           proofRunner: (ctx: { readonly headSha: string; readonly commands: ReadonlyArray<string> }) => {
             if (ctx.commands.length === 0) {
               return {
@@ -4691,26 +4713,12 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
               };
             }
             proofHeadsSeen.push(ctx.headSha);
-            if (ctx.headSha === sha1) {
+            if (ctx.headSha === r4Sha1) {
               return { passed: false, commands: ctx.commands, summary: "fail on sha1", failureReason: "fail on sha1" };
             }
             return { passed: true, commands: ctx.commands, summary: "pass on sha2" };
           },
-          ...(useFakeGrader
-            ? {
-                grader: {
-                  grade: (req: GradeRequest) => ({
-                    backend: "local" as const,
-                    accepted: true,
-                    headCommitSha: req.headCommitSha,
-                    keySha256: "a".repeat(64),
-                    casesSha256: "b".repeat(64),
-                    failedRuleIds: [],
-                    canaryLeaked: false,
-                  }),
-                },
-              }
-            : {}),
+          // No fake grader override: real KeytoolGrader executes keytool.py with the CLI-resumed runner & inputs!
           sweepRunner: (ctx: { readonly sweepConfig?: { readonly dir: string; readonly newCmd: string } }) => {
             seenSweepConfigs.push(ctx.sweepConfig);
             if (!ctx.sweepConfig) {
@@ -4731,34 +4739,34 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         });
 
         // Step A: stops on proof_command_required.
-        const stopA = await runPipeline(init.runId, makeSharedOpts(false, 0));
+        const stopA = await runPipeline(init.runId, makeSharedOpts(0));
         expect(stopA.status).toBe("stopped");
         expect(stopA.runStopped?.stopReason).toBe("proof_command_required");
 
-        // Step B: CLI `resume --proof-cmd` -> runs proof on sha1 -> fails -> proof_fix_limit_reached!
+        // Step B: CLI `resume --proof-cmd` -> runs proof on r4Sha1 -> fails -> proof_fix_limit_reached!
         expect(
           await runCli(
             ["resume", init.runId, "--proof-cmd", "bun test", "--state-dir", stateDir, "--mcp-url", fake.mcpUrl],
-            { pipeline: makeSharedOpts(false, 0) },
+            { pipeline: makeSharedOpts(0) },
           ),
         ).toBe(2);
         const stopB = replayJournal(init.runPaths.journalPath).state;
         expect(stopB.runStopped?.stopReason).toBe("proof_fix_limit_reached");
         expect(stopB.proofCommands).toEqual(["bun test"]);
-        expect(proofHeadsSeen).toEqual([sha1]);
+        expect(proofHeadsSeen).toEqual([r4Sha1]);
 
-        // Step C: CLI `resume --extend-limit 1` -> fixes sha1->sha2 WITHOUT re-running sha1 -> proof passes -> hits grade_config_required!
+        // Step C: CLI `resume --extend-limit 1` -> fixes r4Sha1->r4Sha2 WITHOUT re-running r4Sha1 -> proof passes -> hits grade_config_required!
         expect(
           await runCli(
             ["resume", init.runId, "--extend-limit", "1", "--state-dir", stateDir, "--mcp-url", fake.mcpUrl],
-            { pipeline: makeSharedOpts(false, 0) },
+            { pipeline: makeSharedOpts(0) },
           ),
         ).toBe(2);
         const stopC = replayJournal(init.runPaths.journalPath).state;
         expect(stopC.runStopped?.stopReason).toBe("grade_config_required");
-        expect(proofHeadsSeen).toEqual([sha1, sha2]);
+        expect(proofHeadsSeen).toEqual([r4Sha1, r4Sha2]);
 
-        // Step D: CLI `resume --grade-mode ... --grade-runner ... --grade-inputs ...` persists gradeConfig -> grade passes -> hits sweep_adapter_required!
+        // Step D: CLI `resume --grade-mode ... --grade-runner ... --grade-inputs ...` runs REAL KeytoolGrader -> passes -> hits sweep_adapter_required!
         expect(
           await runCli(
             [
@@ -4775,7 +4783,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
               "--mcp-url",
               fake.mcpUrl,
             ],
-            { pipeline: makeSharedOpts(true, 0) },
+            { pipeline: makeSharedOpts(0) },
           ),
         ).toBe(2);
         const stopD = replayJournal(init.runPaths.journalPath).state;
@@ -4785,6 +4793,15 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
           runnerCommand: "python3 runner.py",
           inputsPath: gradeInputsPath,
         });
+        const realGradeRec = stopD.grades.find((g) => g.headSha === r4Sha2 && g.status === "passed");
+        expect(realGradeRec?.backend).toBe("local");
+        expect(typeof realGradeRec?.receiptPath).toBe("string");
+        const realReceipt = JSON.parse(readFileSync(realGradeRec!.receiptPath!, "utf8")) as {
+          accepted: boolean;
+          commit_sha: string;
+        };
+        expect(realReceipt.accepted).toBe(true);
+        expect(realReceipt.commit_sha).toBe(r4Sha2);
 
         // Step E: CLI `resume --sweep-dir ... --sweep-new-cmd ...` persists sweepConfig -> sweep passes -> review approves -> hits ci_wait_timeout!
         expect(
@@ -4801,7 +4818,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
               "--mcp-url",
               fake.mcpUrl,
             ],
-            { pipeline: makeSharedOpts(true, 0) },
+            { pipeline: makeSharedOpts(0) },
           ),
         ).toBe(2);
         const stopE = replayJournal(init.runPaths.journalPath).state;
@@ -4812,12 +4829,12 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         // Step F: bare CLI `resume` on ci_wait_timeout retries CI polling -> green -> merges -> completed!
         expect(
           await runCli(["resume", init.runId, "--state-dir", stateDir, "--mcp-url", fake.mcpUrl], {
-            pipeline: makeSharedOpts(true, 5_000),
+            pipeline: makeSharedOpts(5_000),
           }),
         ).toBe(0);
         const done = replayJournal(init.runPaths.journalPath).state;
         expect(done.status).toBe("completed");
-        expect(done.headSha).toBe(sha2);
+        expect(done.headSha).toBe(r4Sha2);
         expect(done.merge?.mergeCommitSha).toBe(mergeSha);
         expect(done.stopResumptions.map((r) => r.stopReason)).toEqual([
           "proof_command_required",
@@ -4909,6 +4926,32 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
             },
           }),
         ).rejects.toThrow(/disagrees with writer statuses/u);
+        expect(buildCalled).toBe(false);
+
+        // S1b: Stripping keyWriterB completely (so replay drops keyStage while completedStages still has 'key') MUST also refuse before build!
+        const lines = rawJournal.trim().split("\n");
+        const strippedB = lines
+          .map((line) => {
+            const obj = JSON.parse(line) as { type?: string; payload?: Record<string, unknown> };
+            if (obj.type === "key_stage_decided" && obj.payload) {
+              delete obj.payload.keyWriterB;
+            }
+            return JSON.stringify(obj);
+          })
+          .join("\n") + "\n";
+        writeFileSync(s1Init.runPaths.journalPath, strippedB, "utf8");
+        await expect(
+          runPipeline(s1Init.runId, {
+            stateDir: s1StateDir,
+            mcpUrl: fakeS1.mcpUrl,
+            token: fakeS1.token,
+            issueFiler: new InMemoryIssueFiler(),
+            buildRunner: () => {
+              buildCalled = true;
+              return { headSha: sha1, branch: "feat/s1", baseBranch: "main" };
+            },
+          }),
+        ).rejects.toThrow(/missing a valid journaled key_stage_decided record/u);
         expect(buildCalled).toBe(false);
       } finally {
         fakeS1.stop();
@@ -5078,6 +5121,104 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         expect(s3Done.reviewLoop?.approved?.headSha).toBe(sha3);
       } finally {
         fakeS3.stop();
+      }
+
+      // S3b: Transient stall inside integrity judge during review onFix records stage='integrity' (not 'review') and resumes cleanly!
+      const s3bStateDir = join(caseDir, "state-s3b-integrity-stall");
+      const s3bPrClient = new FakePrClient();
+      const s3bMerge = makeFakeMerge(s3bPrClient);
+      let injectIntegrityStall = true;
+      const fakeS3b = startFakeT3Server({
+        requireRegisteredProject: true,
+        outputHandler: (args) => {
+          const title = String(args.title ?? "");
+          const msg = String(args.message ?? "");
+          if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+            return { status: "no_contract", oracle_command: null, rules: [], reason: "Docs only." };
+          }
+          if (title.includes("integrity_judge")) {
+            return {
+              verdict: "PASS",
+              rulings: [{ flag_id: "T-11111111", ruling: "KEEP", reason: "Legitimate test addition." }],
+            };
+          }
+          if (title.includes("reviewer")) {
+            if (msg.includes(sha2)) {
+              return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: sha2, findings: [] };
+            }
+            return {
+              verdict: "CHANGES",
+              reviewed_base: baseSha,
+              reviewed_head: sha1,
+              findings: [
+                {
+                  id: "F1",
+                  severity: "blocker",
+                  file: "feature.txt",
+                  line: 1,
+                  summary: "Fix edge case.",
+                  claim_challenged: null,
+                },
+              ],
+            };
+          }
+          return {};
+        },
+      });
+      try {
+        const s3bInit = initializeRun({
+          requestBytes: Buffer.from("Review fix stalls inside integrity judge.\n", "utf8"),
+          repoRoot: repoDir,
+          repoSlug: "BrettHamlin/tstack",
+          baseSha,
+          baseBranch: "main",
+          proofCommands: ["true"],
+          projectId: "proj-s3b",
+          stateDir: s3bStateDir,
+          mcpUrl: fakeS3b.mcpUrl,
+          mode: "full",
+        });
+        const s3bOpts = {
+          stateDir: s3bStateDir,
+          mcpUrl: fakeS3b.mcpUrl,
+          token: fakeS3b.token,
+          issueFiler: new InMemoryIssueFiler(),
+          prClient: s3bPrClient,
+          mergeRunner: s3bMerge,
+          pushBranch: () => undefined,
+          buildRunner: () => ({ headSha: sha1, branch: "feat/s3b-int-stall", baseBranch: "main" }),
+          fixRunner: () => ({ headSha: sha2 }),
+          requestBuilderReply: () => ({ responses: [{ finding_id: "F1", action: "fix", reason: "Fixing." }] }),
+          proofRunner: () => ({ passed: true, commands: ["true"], summary: "ok" }),
+          sweepRunner: () => ({ status: "skipped" as const, reason: "no contract" }),
+          integrityScanner: (ctx: { readonly headSha: string }) => {
+            if (ctx.headSha === sha2) {
+              if (injectIntegrityStall) {
+                injectIntegrityStall = false;
+                fakeS3b.injectFault("t3_thread_wait", { kind: "stalled_on_approval", pendingRequestCount: 1 });
+              }
+              return { flags: [{ id: "T-11111111", summary: "new test" }] };
+            }
+            return { flags: [] };
+          },
+          ciPollIntervalMs: 0,
+        };
+        const s3bStopped = await runPipeline(s3bInit.runId, s3bOpts);
+        expect(s3bStopped.status).toBe("stopped");
+        expect(s3bStopped.runStopped?.stage).toBe("integrity");
+        expect(s3bStopped.runStopped?.stopReason).toBe("stalled_on_approval");
+        fakeS3b.setThreadState(s3bStopped.runStopped!.threadId!, { status: "completed", pendingRequestCount: 0 });
+        expect(
+          await runCli(["resume", s3bInit.runId, "--state-dir", s3bStateDir, "--mcp-url", fakeS3b.mcpUrl], {
+            pipeline: s3bOpts,
+          }),
+        ).toBe(0);
+        const s3bDone = replayJournal(s3bInit.runPaths.journalPath).state;
+        expect(s3bDone.status).toBe("completed");
+        expect(s3bDone.headSha).toBe(sha2);
+        expect(s3bDone.stopResumptions[0]?.stage).toBe("integrity");
+      } finally {
+        fakeS3b.stop();
       }
 
       // S5: Skeleton stalled_on_approval resumed via CLI records stop_resumed and completes!

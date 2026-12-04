@@ -1686,6 +1686,8 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       return { newHeadSha: fixed.headSha, claims: fixed.claims };
     };
 
+    let currentStage: JournalStage = "intake";
+
     const runVerificationCycle = async (
       initialHeadSha: string,
       branch: string,
@@ -1704,6 +1706,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         // If a fix for proof/grade/sweep/integrity was interrupted by a stall or crash, resume THAT fix first!
         if (state.pendingFix && state.pendingFix.stage !== "ci_wait") {
           const pf = state.pendingFix;
+          currentStage = pf.stage;
           const resumed = await executeDurableFix({
             stage: pf.stage,
             attempt: pf.attempt,
@@ -1728,6 +1731,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         const caps = preflight.capabilities!;
 
         // --- Stage: proof ---
+        currentStage = "proof";
         const passedProofOnHead = state.proofs.find((p) => p.headSha === headSha && p.passed);
         if (passedProofOnHead) {
           if (!state.completedStages.includes("proof")) {
@@ -1821,6 +1825,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         }
 
         // --- Stage: grade ---
+        currentStage = "grade";
         const postProofState = replayJournal(runPaths.journalPath).state;
         const passedGradeOnHead = postProofState.grades.find(
           (g) => g.headSha === headSha && (g.status === "passed" || g.status === "skipped_no_contract"),
@@ -2081,6 +2086,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         }
 
         // --- Stage: sweep ---
+        currentStage = "sweep";
         const postGradeState = replayJournal(runPaths.journalPath).state;
         const passedSweepOnHead = postGradeState.sweeps.find(
           (s) => s.headSha === headSha && (s.status === "passed" || s.status === "skipped"),
@@ -2184,6 +2190,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         }
 
         // --- Stage: integrity ---
+        currentStage = "integrity";
         const postSweepState = replayJournal(runPaths.journalPath).state;
         const passedIntegrityOnHead = postSweepState.integrityRuns.find(
           (i) => i.headSha === headSha && (i.status === "clean" || i.status === "passed"),
@@ -2419,6 +2426,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
               ...(fixed.gradeRunner ? { gradeRunner: fixed.gradeRunner } : {}),
             });
             const recheck = await runVerificationCycle(fixed.headSha, branch, baseBranch, fixed.claims ?? updatedClaims);
+            currentStage = "review";
             if (!recheck.ok) {
               // S3: Preserve the underlying verification Stop (proof/grade/sweep/integrity) instead of
               // overwriting it with review/fix_proof_failed so --extend-limit / config flags target the real stage.
@@ -2658,7 +2666,6 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       return prInfo;
     };
 
-    let currentStage: JournalStage = "intake";
     try {
       // === Stage 1: intake ===
       replay = replayJournal(runPaths.journalPath);
@@ -2867,10 +2874,15 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         await opts.onCheckpoint?.("after_stage:key");
       }
 
-      // S1: Unconditionally validate any persisted keyStage decision before downstream stages consume it,
-      // even when `key` is already in `completedStages` (e.g. on crash-resume).
+      // S1: Unconditionally require and validate a persisted keyStage decision before downstream stages consume it,
+      // even when `key` is already in `completedStages` (e.g. on crash-resume or tampered journal).
       replay = replayJournal(runPaths.journalPath);
-      if (replay.state.keyStage) {
+      if (!replay.state.keyStage) {
+        throw new Error(
+          "Completed key stage is missing a valid journaled key_stage_decided record; refusing to proceed.",
+        );
+      }
+      {
         const { preflight } = await ensureMcp("key");
         assertReplayedKeyStageValid(replay.state.keyStage, {
           baseSha: replay.state.baseSha!,
