@@ -6,6 +6,21 @@ import type { CiCheckItemRecord, ReplayedRunState } from "./journal.ts";
 import { FULL_SHA_RE } from "./schemas.ts";
 
 export const OWNER_DECISION_SCOPE_NOTE = "owner decision 2026-12-03: isolation and anti-tamper deferred" as const;
+export const DEFAULT_EMPTY_CHECKS_GRACE_MS = 60_000;
+
+export interface RequiredStatusCheck {
+  readonly context: string;
+  readonly integrationId?: number | null;
+}
+
+export interface RepoChecksPolicy {
+  readonly requiredChecks: ReadonlyArray<RequiredStatusCheck>;
+  readonly requiredPolicyResolved: boolean;
+  readonly actionsEnabled?: boolean;
+  readonly activeWorkflowCount?: number;
+  readonly retryAfterMs?: number;
+  readonly diagnostic?: string;
+}
 
 export type PullRequestState = "OPEN" | "CLOSED" | "MERGED";
 export type MergeMethod = "merge" | "squash" | "rebase";
@@ -82,6 +97,8 @@ export interface PrChecksSnapshot {
   readonly state: "pending" | "green" | "failed";
   readonly checks: ReadonlyArray<CiCheckItemRecord>;
   readonly failingChecks: ReadonlyArray<string>;
+  readonly missingRequiredChecks?: ReadonlyArray<string>;
+  readonly headObserved?: boolean;
   readonly summary: string;
 }
 
@@ -114,7 +131,13 @@ export interface PrClient {
     readonly repo: string;
     readonly number: number;
     readonly headSha: string;
+    readonly requiredChecks?: ReadonlyArray<RequiredStatusCheck>;
   }): Promise<PrChecksSnapshot>;
+  getChecksPolicy?(query: {
+    readonly repo: string;
+    readonly baseBranch: string;
+    readonly headSha: string;
+  }): Promise<RepoChecksPolicy>;
 }
 
 export interface MergePrInput {
@@ -253,11 +276,41 @@ function parsePullRequestJson(raw: unknown): ParsedPrDetails {
   };
 }
 
+function extractItemAppId(item: Record<string, unknown>): number | null {
+  if (typeof item.integrationId === "number" && Number.isInteger(item.integrationId)) return item.integrationId;
+  if (typeof item.appId === "number" && Number.isInteger(item.appId)) return item.appId;
+  if (typeof item.app === "object" && item.app !== null && !Array.isArray(item.app)) {
+    const app = item.app as Record<string, unknown>;
+    if (typeof app.id === "number" && Number.isInteger(app.id)) return app.id;
+    if (typeof app.databaseId === "number" && Number.isInteger(app.databaseId)) return app.databaseId;
+  }
+  if (typeof item.checkSuite === "object" && item.checkSuite !== null && !Array.isArray(item.checkSuite)) {
+    const cs = item.checkSuite as Record<string, unknown>;
+    if (typeof cs.app === "object" && cs.app !== null && !Array.isArray(cs.app)) {
+      const app = cs.app as Record<string, unknown>;
+      if (typeof app.databaseId === "number" && Number.isInteger(app.databaseId)) return app.databaseId;
+      if (typeof app.id === "number" && Number.isInteger(app.id)) return app.id;
+    }
+  }
+  return null;
+}
+
+export interface EvaluatedCheckRunWithApp {
+  readonly name: string;
+  readonly status: string;
+  readonly conclusion?: string | null;
+  readonly appId: number | null;
+}
+
 export function evaluateStatusCheckRollup(
   rollupRaw: unknown,
   expectedHeadSha: string,
   observedHeadSha?: string,
-  opts?: { readonly allowEmptyChecks?: boolean },
+  opts?: {
+    readonly allowEmptyChecks?: boolean;
+    readonly requiredChecks?: ReadonlyArray<RequiredStatusCheck>;
+    readonly checkRunsWithApp?: ReadonlyArray<EvaluatedCheckRunWithApp>;
+  },
 ): PrChecksSnapshot {
   if (!observedHeadSha || !FULL_SHA_RE.test(observedHeadSha)) {
     return {
@@ -265,6 +318,7 @@ export function evaluateStatusCheckRollup(
       state: "pending",
       checks: [],
       failingChecks: [],
+      headObserved: false,
       summary: `Waiting for PR headRefOid to report expected commit ${expectedHeadSha.slice(0, 12)}.`,
     };
   }
@@ -274,6 +328,7 @@ export function evaluateStatusCheckRollup(
       state: "pending",
       checks: [],
       failingChecks: [],
+      headObserved: false,
       summary: `Waiting for PR head to advance from ${observedHeadSha.slice(0, 12)} to ${expectedHeadSha.slice(0, 12)}.`,
     };
   }
@@ -281,6 +336,12 @@ export function evaluateStatusCheckRollup(
     throw new Error("gh pr view returned malformed non-array statusCheckRollup.");
   }
   const checks: CiCheckItemRecord[] = [];
+  const checkEntries: Array<{
+    readonly name: string;
+    readonly status: string;
+    readonly conclusion?: string | null;
+    readonly appId: number | null;
+  }> = [];
   const failingChecks: string[] = [];
   let hasPending = false;
 
@@ -313,12 +374,19 @@ export function evaluateStatusCheckRollup(
         : typeof item.targetUrl === "string"
           ? item.targetUrl
           : undefined;
+    const appId = extractItemAppId(item);
 
     checks.push({
       name,
       status: rawStatus,
       ...(rawConclusion !== undefined ? { conclusion: rawConclusion } : {}),
       ...(url ? { url } : {}),
+    });
+    checkEntries.push({
+      name,
+      status: rawStatus,
+      ...(rawConclusion !== undefined ? { conclusion: rawConclusion } : {}),
+      appId,
     });
 
     if (PENDING_STATUSES.has(rawStatus)) {
@@ -338,13 +406,84 @@ export function evaluateStatusCheckRollup(
     }
   }
 
+  const requiredChecks = opts?.requiredChecks ?? [];
+  const missingRequiredChecks: string[] = [];
+  const normalizedAppRuns = (opts?.checkRunsWithApp ?? []).map((r) => ({
+    name: r.name.trim(),
+    status: r.status.toUpperCase(),
+    conclusion:
+      typeof r.conclusion === "string" && r.conclusion.trim() ? r.conclusion.toUpperCase() : r.conclusion ?? null,
+    appId: r.appId,
+  }));
+
+  for (const req of requiredChecks) {
+    const context = req.context.trim();
+    if (!context) continue;
+    const requiresApp = typeof req.integrationId === "number" && Number.isInteger(req.integrationId);
+    const label = requiresApp ? `${context} (app ${req.integrationId})` : context;
+    const matchingEntries = requiresApp
+      ? [
+          ...checkEntries.filter((c) => c.name === context && c.appId === req.integrationId),
+          ...normalizedAppRuns.filter((c) => c.name === context && c.appId === req.integrationId),
+        ]
+      : [
+          ...checkEntries.filter((c) => c.name === context),
+          ...normalizedAppRuns.filter((c) => c.name === context),
+        ];
+
+    if (matchingEntries.length === 0) {
+      missingRequiredChecks.push(label);
+      continue;
+    }
+
+    const anyPending = matchingEntries.some(
+      (c) =>
+        PENDING_STATUSES.has(c.status) ||
+        (c.status === "COMPLETED" && (!c.conclusion || PENDING_STATUSES.has(c.conclusion))),
+    );
+    const anyFailing = matchingEntries.some(
+      (c) =>
+        FAILING_CONCLUSIONS.has(c.status) ||
+        (c.status === "COMPLETED" &&
+          c.conclusion !== null &&
+          c.conclusion !== undefined &&
+          (FAILING_CONCLUSIONS.has(c.conclusion) || c.conclusion === "SKIPPED" || !PASSING_CONCLUSIONS.has(c.conclusion))),
+    );
+    const allSkipped = matchingEntries.every(
+      (c) => c.status === "COMPLETED" && c.conclusion === "SKIPPED",
+    );
+    if (allSkipped) {
+      const skippedMsg = `${label} (REQUIRED_SKIPPED)`;
+      if (!failingChecks.includes(skippedMsg)) failingChecks.push(skippedMsg);
+    } else if (anyPending) {
+      hasPending = true;
+    } else if (anyFailing) {
+      const failMsg = `${label} (REQUIRED_FAILED)`;
+      if (!failingChecks.some((f) => f.startsWith(`${context} (`))) {
+        failingChecks.push(failMsg);
+      }
+    }
+  }
+
   if (checks.length === 0) {
+    if (missingRequiredChecks.length > 0) {
+      return {
+        headSha: expectedHeadSha,
+        state: "pending",
+        checks: [],
+        failingChecks: [],
+        missingRequiredChecks,
+        headObserved: true,
+        summary: `Waiting for required status check(s) on ${expectedHeadSha.slice(0, 12)}: ${missingRequiredChecks.join(", ")}.`,
+      };
+    }
     if (opts?.allowEmptyChecks === true) {
       return {
         headSha: expectedHeadSha,
         state: "green",
         checks: [],
         failingChecks: [],
+        headObserved: true,
         summary: "No status checks reported (explicitly allowed).",
       };
     }
@@ -353,16 +492,23 @@ export function evaluateStatusCheckRollup(
       state: "pending",
       checks: [],
       failingChecks: [],
+      headObserved: true,
       summary: `Waiting for status checks to register on ${expectedHeadSha.slice(0, 12)}.`,
     };
   }
-  if (hasPending) {
+  if (hasPending || missingRequiredChecks.length > 0) {
+    const missingSuffix =
+      missingRequiredChecks.length > 0
+        ? `; waiting for required check(s): ${missingRequiredChecks.join(", ")}`
+        : "";
     return {
       headSha: expectedHeadSha,
       state: "pending",
       checks,
       failingChecks,
-      summary: `${checks.length} check(s), pending completion.`,
+      ...(missingRequiredChecks.length > 0 ? { missingRequiredChecks } : {}),
+      headObserved: true,
+      summary: `${checks.length} check(s), pending completion${missingSuffix}.`,
     };
   }
   if (failingChecks.length > 0) {
@@ -371,6 +517,7 @@ export function evaluateStatusCheckRollup(
       state: "failed",
       checks,
       failingChecks,
+      headObserved: true,
       summary: `${failingChecks.length}/${checks.length} check(s) failed: ${failingChecks.join(", ")}`,
     };
   }
@@ -379,6 +526,7 @@ export function evaluateStatusCheckRollup(
     state: "green",
     checks,
     failingChecks: [],
+    headObserved: true,
     summary: `All ${checks.length} check(s) green.`,
   };
 }
@@ -443,6 +591,108 @@ export function assertPullRequestIdentity(
       `${context}: PR #${pr.number} (${pr.url}) failed identity verification (${failures.join("; ")}).`,
     );
   }
+}
+
+interface ParsedGhApiResponse {
+  readonly status: number | null;
+  readonly headers: ReadonlyMap<string, string>;
+  readonly body: unknown;
+  readonly bodyText: string;
+  readonly retryAfterMs?: number;
+}
+
+const DEFINITIVE_NO_PROTECTION_MESSAGES = new Set([
+  "branch not protected",
+  "required status checks not enabled",
+]);
+
+function parseRetryAfterMs(headers: ReadonlyMap<string, string>, nowMs = Date.now()): number | undefined {
+  const retryAfter = headers.get("retry-after")?.trim();
+  if (retryAfter) {
+    if (/^\d+$/u.test(retryAfter)) {
+      return Math.max(0, Number.parseInt(retryAfter, 10) * 1000);
+    }
+    const parsedDate = Date.parse(retryAfter);
+    if (Number.isFinite(parsedDate)) {
+      return Math.max(0, parsedDate - nowMs);
+    }
+  }
+  const remaining = headers.get("x-ratelimit-remaining")?.trim();
+  const reset = headers.get("x-ratelimit-reset")?.trim();
+  if (remaining === "0" && reset && /^\d+$/u.test(reset)) {
+    return Math.max(1000, Number.parseInt(reset, 10) * 1000 - nowMs);
+  }
+  return undefined;
+}
+
+export function parseGhApiResponse(
+  res: { readonly exitCode: number; readonly stdout: string; readonly stderr: string },
+  nowMs = Date.now(),
+): ParsedGhApiResponse {
+  const raw = res.stdout ?? "";
+  const headers = new Map<string, string>();
+  let status: number | null = null;
+  let bodyText = raw;
+
+  if (/^HTTP\/\d(?:\.\d)?\s+\d{3}/u.test(raw)) {
+    const splitMatch = raw.match(/\r?\n\r?\n/u);
+    const headerBlock = splitMatch ? raw.slice(0, splitMatch.index) : raw;
+    bodyText = splitMatch ? raw.slice((splitMatch.index ?? 0) + splitMatch[0].length) : "";
+    const lines = headerBlock.split(/\r?\n/u);
+    const statusMatch = lines[0]?.match(/^HTTP\/\d(?:\.\d)?\s+(\d{3})/u);
+    if (statusMatch?.[1]) {
+      status = Number.parseInt(statusMatch[1], 10);
+    }
+    for (let i = 1; i < lines.length; i += 1) {
+      const idx = lines[i]!.indexOf(":");
+      if (idx > 0) {
+        const key = lines[i]!.slice(0, idx).trim().toLowerCase();
+        const val = lines[i]!.slice(idx + 1).trim();
+        headers.set(key, val);
+      }
+    }
+  } else {
+    const stderrStatus = res.stderr.match(/HTTP\s+(\d{3})/u);
+    if (stderrStatus?.[1]) {
+      status = Number.parseInt(stderrStatus[1], 10);
+    } else if (res.exitCode === 0) {
+      status = 200;
+    }
+  }
+
+  let body: unknown = undefined;
+  const trimmedBody = bodyText.trim();
+  if (trimmedBody.length > 0) {
+    try {
+      body = JSON.parse(trimmedBody);
+    } catch {
+      body = undefined;
+    }
+  }
+
+  const retryAfterMs =
+    status === 403 || status === 429 ? parseRetryAfterMs(headers, nowMs) : undefined;
+  return { status, headers, body, bodyText: trimmedBody, ...(retryAfterMs !== undefined ? { retryAfterMs } : {}) };
+}
+
+function mergeRequiredChecks(
+  list: ReadonlyArray<RequiredStatusCheck>,
+): ReadonlyArray<RequiredStatusCheck> {
+  const out: RequiredStatusCheck[] = [];
+  const seen = new Set<string>();
+  for (const item of list) {
+    const context = item.context.trim();
+    if (!context) continue;
+    const integrationId =
+      typeof item.integrationId === "number" && Number.isInteger(item.integrationId)
+        ? item.integrationId
+        : null;
+    const key = `${context}\0${integrationId ?? "any"}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(integrationId !== null ? { context, integrationId } : { context, integrationId: null });
+  }
+  return out;
 }
 
 export class GhPrClient implements PrClient {
@@ -609,10 +859,162 @@ export class GhPrClient implements PrClient {
     return parsePullRequestJson(JSON.parse(res.stdout));
   }
 
+  async getChecksPolicy(query: {
+    readonly repo: string;
+    readonly baseBranch: string;
+    readonly headSha: string;
+  }): Promise<RepoChecksPolicy> {
+    const encodedBase = encodeURIComponent(query.baseBranch);
+    const required: RequiredStatusCheck[] = [];
+    const diagnostics: string[] = [];
+    let maxRetryAfterMs: number | undefined;
+    const recordRetry = (ms: number | undefined): void => {
+      if (ms !== undefined && (maxRetryAfterMs === undefined || ms > maxRetryAfterMs)) {
+        maxRetryAfterMs = ms;
+      }
+    };
+
+    // 1. Rulesets on base branch
+    let rulesResolved = false;
+    const rulesRaw = this.runGh(["api", "-i", `repos/${query.repo}/rules/branches/${encodedBase}`]);
+    const rulesRes = parseGhApiResponse(rulesRaw);
+    recordRetry(rulesRes.retryAfterMs);
+    if (rulesRes.status === 200 && Array.isArray(rulesRes.body)) {
+      rulesResolved = true;
+      for (const rule of rulesRes.body) {
+        if (typeof rule !== "object" || rule === null || Array.isArray(rule)) continue;
+        const r = rule as Record<string, unknown>;
+        if (r.type !== "required_status_checks") continue;
+        const params =
+          typeof r.parameters === "object" && r.parameters !== null && !Array.isArray(r.parameters)
+            ? (r.parameters as Record<string, unknown>)
+            : undefined;
+        const checksArr = Array.isArray(params?.required_status_checks) ? params.required_status_checks : [];
+        for (const c of checksArr) {
+          if (typeof c !== "object" || c === null || Array.isArray(c)) continue;
+          const co = c as Record<string, unknown>;
+          if (typeof co.context === "string" && co.context.trim()) {
+            const integrationId =
+              typeof co.integration_id === "number" && Number.isInteger(co.integration_id)
+                ? co.integration_id
+                : null;
+            required.push({ context: co.context.trim(), integrationId });
+          }
+        }
+      }
+    } else {
+      diagnostics.push(
+        `rulesets status=${rulesRes.status ?? "unknown"} (${(rulesRaw.stderr || rulesRes.bodyText).slice(0, 120)})`,
+      );
+      if (rulesRes.retryAfterMs !== undefined) {
+        return {
+          requiredChecks: [],
+          requiredPolicyResolved: false,
+          retryAfterMs: rulesRes.retryAfterMs,
+          diagnostic: diagnostics.join("; "),
+        };
+      }
+    }
+
+    // 2. Classic branch protection required status checks
+    let protectionResolved = false;
+    const protRaw = this.runGh([
+      "api",
+      "-i",
+      `repos/${query.repo}/branches/${encodedBase}/protection/required_status_checks`,
+    ]);
+    const protRes = parseGhApiResponse(protRaw);
+    recordRetry(protRes.retryAfterMs);
+    if (protRes.status === 200 && typeof protRes.body === "object" && protRes.body !== null && !Array.isArray(protRes.body)) {
+      protectionResolved = true;
+      const protObj = protRes.body as Record<string, unknown>;
+      const checksArr = Array.isArray(protObj.checks) ? protObj.checks : [];
+      const contextsWithApp = new Set<string>();
+      for (const c of checksArr) {
+        if (typeof c !== "object" || c === null || Array.isArray(c)) continue;
+        const co = c as Record<string, unknown>;
+        if (typeof co.context === "string" && co.context.trim()) {
+          const ctx = co.context.trim();
+          const appId = typeof co.app_id === "number" && Number.isInteger(co.app_id) ? co.app_id : null;
+          contextsWithApp.add(ctx);
+          required.push({ context: ctx, integrationId: appId });
+        }
+      }
+      const contextsArr = Array.isArray(protObj.contexts) ? protObj.contexts : [];
+      for (const ctx of contextsArr) {
+        if (typeof ctx === "string" && ctx.trim() && !contextsWithApp.has(ctx.trim())) {
+          required.push({ context: ctx.trim(), integrationId: null });
+        }
+      }
+    } else if (protRes.status === 404) {
+      const msg =
+        typeof protRes.body === "object" &&
+        protRes.body !== null &&
+        !Array.isArray(protRes.body) &&
+        typeof (protRes.body as Record<string, unknown>).message === "string"
+          ? ((protRes.body as Record<string, unknown>).message as string).trim().toLowerCase()
+          : "";
+      if (DEFINITIVE_NO_PROTECTION_MESSAGES.has(msg)) {
+        protectionResolved = true;
+      } else {
+        diagnostics.push(`branch protection ambiguous 404 (${msg || protRaw.stderr.slice(0, 120)})`);
+      }
+    } else {
+      diagnostics.push(
+        `branch protection status=${protRes.status ?? "unknown"} (${(protRaw.stderr || protRes.bodyText).slice(0, 120)})`,
+      );
+      if (protRes.retryAfterMs !== undefined) {
+        return {
+          requiredChecks: mergeRequiredChecks(required),
+          requiredPolicyResolved: false,
+          retryAfterMs: maxRetryAfterMs,
+          diagnostic: diagnostics.join("; "),
+        };
+      }
+    }
+
+    // 3. GitHub Actions permissions & active workflows (advisory only; external apps can still post checks)
+    let actionsEnabled: boolean | undefined;
+    let activeWorkflowCount: number | undefined;
+    const permRaw = this.runGh(["api", "-i", `repos/${query.repo}/actions/permissions`]);
+    const permRes = parseGhApiResponse(permRaw);
+    recordRetry(permRes.retryAfterMs);
+    if (permRes.status === 200 && typeof permRes.body === "object" && permRes.body !== null && !Array.isArray(permRes.body)) {
+      const enabled = (permRes.body as Record<string, unknown>).enabled;
+      if (typeof enabled === "boolean") actionsEnabled = enabled;
+    }
+
+    if (actionsEnabled !== false) {
+      const wfRaw = this.runGh(["api", "-i", `repos/${query.repo}/actions/workflows`]);
+      const wfRes = parseGhApiResponse(wfRaw);
+      recordRetry(wfRes.retryAfterMs);
+      if (wfRes.status === 200 && typeof wfRes.body === "object" && wfRes.body !== null && !Array.isArray(wfRes.body)) {
+        const wfs = (wfRes.body as Record<string, unknown>).workflows;
+        if (Array.isArray(wfs)) {
+          activeWorkflowCount = wfs.filter(
+            (w) => typeof w === "object" && w !== null && (w as Record<string, unknown>).state === "active",
+          ).length;
+        }
+      }
+    } else {
+      activeWorkflowCount = 0;
+    }
+
+    return {
+      requiredChecks: mergeRequiredChecks(required),
+      requiredPolicyResolved: rulesResolved && protectionResolved,
+      ...(actionsEnabled !== undefined ? { actionsEnabled } : {}),
+      ...(activeWorkflowCount !== undefined ? { activeWorkflowCount } : {}),
+      ...(maxRetryAfterMs !== undefined ? { retryAfterMs: maxRetryAfterMs } : {}),
+      ...(diagnostics.length > 0 ? { diagnostic: diagnostics.join("; ") } : {}),
+    };
+  }
+
   async getCheckRuns(query: {
     readonly repo: string;
     readonly number: number;
     readonly headSha: string;
+    readonly requiredChecks?: ReadonlyArray<RequiredStatusCheck>;
   }): Promise<PrChecksSnapshot> {
     const res = this.runGh([
       "pr",
@@ -630,8 +1032,41 @@ export class GhPrClient implements PrClient {
     }
     const parsed = JSON.parse(res.stdout) as { headRefOid?: unknown; statusCheckRollup?: unknown };
     const observedHead = typeof parsed.headRefOid === "string" ? parsed.headRefOid : undefined;
+
+    let checkRunsWithApp: EvaluatedCheckRunWithApp[] | undefined;
+    const needsAppIdentity =
+      observedHead === query.headSha &&
+      (query.requiredChecks ?? []).some((r) => typeof r.integrationId === "number" && Number.isInteger(r.integrationId));
+    if (needsAppIdentity) {
+      const crRaw = this.runGh([
+        "api",
+        "-i",
+        `repos/${query.repo}/commits/${query.headSha}/check-runs?per_page=100`,
+      ]);
+      const crRes = parseGhApiResponse(crRaw);
+      if (crRes.status === 200 && typeof crRes.body === "object" && crRes.body !== null && !Array.isArray(crRes.body)) {
+        const runs = (crRes.body as Record<string, unknown>).check_runs;
+        if (Array.isArray(runs)) {
+          checkRunsWithApp = [];
+          for (const run of runs) {
+            if (typeof run !== "object" || run === null || Array.isArray(run)) continue;
+            const r = run as Record<string, unknown>;
+            if (typeof r.name !== "string" || !r.name.trim()) continue;
+            checkRunsWithApp.push({
+              name: r.name.trim(),
+              status: typeof r.status === "string" ? r.status : "PENDING",
+              conclusion: typeof r.conclusion === "string" ? r.conclusion : null,
+              appId: extractItemAppId(r),
+            });
+          }
+        }
+      }
+    }
+
     return evaluateStatusCheckRollup(parsed.statusCheckRollup, query.headSha, observedHead, {
       allowEmptyChecks: this.allowEmptyChecks,
+      ...(query.requiredChecks ? { requiredChecks: query.requiredChecks } : {}),
+      ...(checkRunsWithApp ? { checkRunsWithApp } : {}),
     });
   }
 }
