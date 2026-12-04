@@ -2473,6 +2473,17 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
             summaryForFix = finalSnap.summary;
           }
 
+          // Re-check live PR state before acting on a CI failure (in case the PR merged during polling).
+          const prAfterCiFailure = await prClient.getPr({ repo, number: prInfo.number });
+          if (prAfterCiFailure.state === "MERGED") {
+            if (prAfterCiFailure.headSha !== headSha) {
+              throw new Error(
+                `PR #${prInfo.number} is already MERGED at head '${prAfterCiFailure.headSha}', not expected '${headSha}'; refusing to adopt unrelated merge.`,
+              );
+            }
+            break;
+          }
+
           if (ciFixAttempts > maxCiFixRounds) {
             return stopRun(
               "ci_wait",
