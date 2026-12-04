@@ -7655,6 +7655,14 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         baseSha,
         headSha: sha1,
       });
+      const dlLaunchesBefore = unitFake.launchedThreads.length;
+      const dlSendsBefore = unitFake.calls.filter((c) => c.toolName === "t3_thread_send").length;
+      unitFake.injectFault("t3_thread_launch", {
+        kind: "activity_submissions",
+        submissions: [],
+        clearOutput: true,
+        assistantMessage: "Deadline turn ended without output.",
+      });
       let dlNow = 50_000;
       const dlWaitUntilOutputs: boolean[] = [];
       let dlFirstWaitDone = false;
@@ -7703,6 +7711,12 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       // Poll 1 observes initial activity baseline (itemCount=2 > 1), Poll 2 crosses no_progress with unchanged
       // itemCount on a completed idle run, and Poll 3 fetches with untilOutput=false -> enters Fix H repair!
       expect(dlWaitUntilOutputs).toEqual([true, true, false]);
+      const dlThreads = unitFake.launchedThreads.slice(dlLaunchesBefore);
+      expect(dlThreads).toHaveLength(1);
+      const dlRepairSends = unitFake.calls.filter((c) => c.toolName === "t3_thread_send").slice(dlSendsBefore);
+      expect(dlRepairSends).toHaveLength(1);
+      expect(dlRepairSends[0]!.args.threadId).toBe(dlThreads[0]!.threadId);
+      expect(dlRepairSends[0]!.args.message).toBe(CHECKER_NO_OUTPUT_REPAIR_PROMPT);
       expect(dlRes.clientRequestId).toBe(`fullsend:${unitInit.runId}:checker:reviewer:fixh-deadline-completed-no-output`);
       expect(dlRes.output).toEqual(validReviewerOut);
       expect(unitFake.projects.size).toBe(0);
