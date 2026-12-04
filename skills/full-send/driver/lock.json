@@ -1,5 +1,9 @@
 {
   "version": 1,
+  "checkerCaps": {
+    "noProgressTimeoutMs": 900000,
+    "wallTimeoutMs": 3600000
+  },
   "roles": {
     "builder": {
       "provider": "antigravity",

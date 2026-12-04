@@ -422,8 +422,15 @@ export class McpClient {
     return this.initPromise;
   }
 
-  async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown> = {}): Promise<T> {
+  readonly supportsBeforeForwardHook = true as const;
+
+  async callTool<T = Record<string, unknown>>(
+    name: string,
+    args: Record<string, unknown> = {},
+    hooks?: McpToolCallHooks,
+  ): Promise<T> {
     if (!this.initialized) await this.initialize();
+    hooks?.onBeforeForward?.();
     const rpc = await this.postRpc("tools/call", { name, arguments: args });
     const result = (rpc?.result ?? {}) as {
       isError?: boolean;
@@ -532,8 +539,18 @@ export function validateModelSelection(
   return { ok: true };
 }
 
+export interface McpToolCallHooks {
+  /** Invoked strictly after all local guards (e.g. token expiry, initialization) pass and immediately before forwarding the RPC. */
+  readonly onBeforeForward?: () => void;
+}
+
 export interface McpToolCaller {
-  callTool(name: string, args?: Record<string, unknown>): Promise<Record<string, unknown>>;
+  readonly supportsBeforeForwardHook?: true;
+  callTool(
+    name: string,
+    args?: Record<string, unknown>,
+    hooks?: McpToolCallHooks,
+  ): Promise<Record<string, unknown>>;
 }
 
 export interface CreatedT3Project {
@@ -568,12 +585,13 @@ export async function launchGuardedThread(
   client: McpToolCaller,
   capabilities: OrchestratorCapabilities,
   params: Record<string, unknown> & { readonly modelSelection: ModelSelection },
+  hooks?: McpToolCallHooks,
 ): Promise<Record<string, unknown>> {
   const verdict = validateModelSelection(params.modelSelection, capabilities);
   if (!verdict.ok) {
     throw new Error(`Model lock rejected launch: ${verdict.reason}`);
   }
-  return client.callTool("t3_thread_launch", params);
+  return client.callTool("t3_thread_launch", params, hooks);
 }
 
 export type StallReason = "stalled_on_approval" | "wait_timeout";
@@ -637,12 +655,74 @@ export class WaitAbortedError extends Error {
   }
 }
 
+export type CheckerCapKind = "no_progress" | "wall_timeout";
+
+export interface CheckerCapExceededErrorInit {
+  readonly capKind: CheckerCapKind;
+  readonly threadId: string;
+  readonly runId?: string;
+  readonly elapsedMs: number;
+  readonly capMs: number;
+  readonly lastItemCount?: number;
+  readonly stage?: string;
+  readonly message?: string;
+}
+
+export class CheckerCapExceededError extends Error {
+  readonly capKind: CheckerCapKind;
+  readonly threadId: string;
+  readonly runId?: string;
+  readonly elapsedMs: number;
+  readonly capMs: number;
+  readonly lastItemCount?: number;
+  readonly stage?: string;
+
+  constructor(init: CheckerCapExceededErrorInit) {
+    const label = init.capKind === "no_progress" ? "no-progress cap" : "wall-time cap";
+    const stageText = init.stage ? ` in stage '${init.stage}'` : "";
+    super(
+      init.message ??
+        `Checker thread '${init.threadId}'${stageText} exceeded ${label} (${init.elapsedMs}ms >= ${init.capMs}ms).`,
+    );
+    this.name = "CheckerCapExceededError";
+    this.capKind = init.capKind;
+    this.threadId = init.threadId;
+    this.runId = init.runId;
+    this.elapsedMs = init.elapsedMs;
+    this.capMs = init.capMs;
+    this.lastItemCount = init.lastItemCount;
+    this.stage = init.stage;
+  }
+}
+
+export async function interruptThread(
+  client: McpToolCaller,
+  params: {
+    readonly threadId: string;
+    readonly reason?: string;
+    readonly stop?: boolean;
+    readonly clientRequestId?: string;
+  },
+): Promise<Record<string, unknown>> {
+  const tid = params.threadId.trim();
+  if (!tid) {
+    throw new Error("interruptThread requires a non-empty threadId.");
+  }
+  return client.callTool("t3_thread_interrupt", {
+    threadId: tid,
+    stop: params.stop ?? true,
+    ...(params.reason ? { reason: params.reason } : {}),
+    ...(params.clientRequestId ? { clientRequestId: params.clientRequestId } : {}),
+  });
+}
+
 export interface ThreadReadInspection {
   readonly pendingRequestCount: number;
   readonly threadStatus?: string;
   readonly runStatus?: string;
   readonly latestRunId?: string;
   readonly activeRunId?: string;
+  readonly itemCount?: number;
   readonly inspected: boolean;
 }
 
@@ -677,6 +757,28 @@ export async function inspectThreadStallState(
     readOptionalTrimmedString(nestedThread?.latestRunId) ?? readOptionalTrimmedString(read.latestRunId);
   const activeRunId =
     readOptionalTrimmedString(nestedThread?.activeRunId) ?? readOptionalTrimmedString(read.activeRunId);
+  const rawItemCount =
+    typeof nestedThread?.itemCount === "number"
+      ? nestedThread.itemCount
+      : typeof read.itemCount === "number"
+        ? read.itemCount
+        : undefined;
+  let itemCount: number | undefined =
+    typeof rawItemCount === "number" && Number.isInteger(rawItemCount) && rawItemCount >= 0
+      ? rawItemCount
+      : undefined;
+  if (itemCount === undefined && Array.isArray(read.items) && read.items.length > 0) {
+    let maxPos = -1;
+    for (const item of read.items) {
+      if (typeof item === "object" && item !== null && !Array.isArray(item)) {
+        const pos = (item as Record<string, unknown>).position;
+        if (typeof pos === "number" && Number.isInteger(pos) && pos > maxPos) {
+          maxPos = pos;
+        }
+      }
+    }
+    if (maxPos >= 0) itemCount = maxPos + 1;
+  }
   let runStatus: string | undefined;
   if (runId) {
     const runLists: ReadonlyArray<unknown> = [
@@ -700,6 +802,7 @@ export async function inspectThreadStallState(
     ...(runStatus ? { runStatus } : {}),
     ...(latestRunId ? { latestRunId } : {}),
     ...(activeRunId ? { activeRunId } : {}),
+    ...(itemCount !== undefined ? { itemCount } : {}),
     inspected: true,
   };
 }
@@ -718,11 +821,110 @@ export interface WaitWithStallDetectionParams {
    * remains an explicit resumable timeout.
    */
   readonly rewaitOnTimeout?: boolean;
+  /**
+   * Fix D (R-P5): optional runaway caps (sourced from lock.json checkerCaps for checkers).
+   * - `noProgressTimeoutMs`: abort with CheckerCapExceededError("no_progress") when no new
+   *   items appear on the thread for this duration.
+   * - `wallTimeoutMs`: abort with CheckerCapExceededError("wall_timeout") when total wait
+   *   wall time reaches this duration regardless of activity.
+   */
+  readonly noProgressTimeoutMs?: number;
+  readonly wallTimeoutMs?: number;
+  readonly initialWaitStartMs?: number;
+  readonly initialLastProgressAtMs?: number;
+  readonly initialLastItemCount?: number;
+  readonly onProgress?: (info: { readonly itemCount: number; readonly observedAtMs: number }) => void;
   readonly signal?: AbortSignal;
   readonly now?: () => number;
   readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  /**
+   * Optional deterministic timer scheduler for tests; returns a cancel function.
+   * When omitted on the real clock (`now === undefined`), defaults to `setTimeout`/`clearTimeout`.
+   */
+  readonly scheduleTimer?: (callback: () => void, delayMs: number) => () => void;
   readonly stage?: string;
   readonly timeoutMessage?: string;
+}
+
+export interface WallBudgetGuard {
+  readonly check: () => void;
+  readonly race: <T>(promise: Promise<T>) => Promise<T>;
+}
+
+export function createWallBudgetGuard(params: {
+  readonly threadId: string;
+  readonly runId?: string;
+  readonly waitStartMs: number;
+  readonly wallTimeoutMs?: number;
+  readonly stage?: string;
+  readonly signal?: AbortSignal;
+  readonly now?: () => number;
+  readonly scheduleTimer?: (callback: () => void, delayMs: number) => () => void;
+}): WallBudgetGuard {
+  const now = params.now ?? Date.now;
+  const useLocalTimers = params.scheduleTimer !== undefined || params.now === undefined;
+  const scheduleFn =
+    params.scheduleTimer ??
+    ((cb: () => void, delayMs: number): (() => void) => {
+      const t = setTimeout(cb, delayMs);
+      return () => clearTimeout(t);
+    });
+  const wallTimeoutMs = params.wallTimeoutMs;
+  const wallDeadline = wallTimeoutMs !== undefined ? params.waitStartMs + wallTimeoutMs : undefined;
+
+  const makeWallError = (currentNow: number): CheckerCapExceededError =>
+    new CheckerCapExceededError({
+      capKind: "wall_timeout",
+      threadId: params.threadId,
+      runId: params.runId,
+      elapsedMs: currentNow - params.waitStartMs,
+      capMs: wallTimeoutMs!,
+      stage: params.stage,
+    });
+
+  const check = (): void => {
+    const currentNow = now();
+    if (wallDeadline !== undefined && wallTimeoutMs !== undefined && currentNow >= wallDeadline) {
+      throw makeWallError(currentNow);
+    }
+  };
+
+  const race = <T>(promise: Promise<T>): Promise<T> => {
+    const guarded = raceWithAbort(promise, params.signal, params.threadId, params.stage);
+    if (!useLocalTimers || wallDeadline === undefined || wallTimeoutMs === undefined) {
+      return guarded;
+    }
+    const remaining = wallDeadline - now();
+    if (remaining <= 0) {
+      guarded.catch(() => {});
+      return Promise.reject(makeWallError(now()));
+    }
+    return new Promise<T>((resolve, reject) => {
+      let settled = false;
+      const cancel = scheduleFn(() => {
+        if (settled) return;
+        settled = true;
+        guarded.catch(() => {});
+        reject(makeWallError(now()));
+      }, remaining);
+      guarded.then(
+        (value) => {
+          if (settled) return;
+          settled = true;
+          cancel();
+          resolve(value);
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          cancel();
+          reject(err);
+        },
+      );
+    });
+  };
+
+  return { check, race };
 }
 
 const ACTIVE_THREAD_STATUSES = new Set(["preparing", "queued", "starting", "running", "waiting"]);
@@ -806,31 +1008,314 @@ export async function waitWithStallDetection(
   const pollCapMs = params.pollCapMs ?? Math.min(15_000, totalTimeoutMs);
   const untilOutput = params.untilOutput ?? true;
   const now = params.now ?? Date.now;
+  const useLocalTimers = params.scheduleTimer !== undefined || params.now === undefined;
+  const scheduleFn =
+    params.scheduleTimer ??
+    ((cb: () => void, delayMs: number): (() => void) => {
+      const t = setTimeout(cb, delayMs);
+      return () => clearTimeout(t);
+    });
   const sleep = (ms: number): Promise<void> =>
-    params.sleep ? params.sleep(ms, params.signal) : sleepWithAbort(ms, params.signal, params.threadId, params.stage);
+    params.sleep
+      ? raceWithAbort(params.sleep(ms, params.signal), params.signal, params.threadId, params.stage)
+      : sleepWithAbort(ms, params.signal, params.threadId, params.stage);
+  const waitStart = params.initialWaitStartMs ?? now();
   const deadline = now() + totalTimeoutMs;
+  const wallTimeoutMs = params.wallTimeoutMs;
+  const noProgressTimeoutMs = params.noProgressTimeoutMs;
+  const wallDeadline = wallTimeoutMs !== undefined ? waitStart + wallTimeoutMs : undefined;
+  let lastProgressAt = params.initialLastProgressAtMs ?? waitStart;
+  let lastObservedItemCount: number | undefined = params.initialLastItemCount;
   let activeRunId = readOptionalTrimmedString(params.runId);
   let deadlineBounded = !rewaitOnTimeout;
+
+  const nextCapDeadline = (): number | undefined => {
+    const noProgressDeadline = noProgressTimeoutMs !== undefined ? lastProgressAt + noProgressTimeoutMs : undefined;
+    if (wallDeadline !== undefined && noProgressDeadline !== undefined) {
+      return Math.min(wallDeadline, noProgressDeadline);
+    }
+    return wallDeadline ?? noProgressDeadline;
+  };
+
+  const makeWallCapError = (currentNow: number): CheckerCapExceededError =>
+    new CheckerCapExceededError({
+      capKind: "wall_timeout",
+      threadId: params.threadId,
+      runId: activeRunId,
+      elapsedMs: currentNow - waitStart,
+      capMs: wallTimeoutMs!,
+      lastItemCount: lastObservedItemCount,
+      stage: params.stage,
+    });
+
+  const makeNoProgressCapError = (currentNow: number): CheckerCapExceededError =>
+    new CheckerCapExceededError({
+      capKind: "no_progress",
+      threadId: params.threadId,
+      runId: activeRunId,
+      elapsedMs: currentNow - lastProgressAt,
+      capMs: noProgressTimeoutMs!,
+      lastItemCount: lastObservedItemCount,
+      stage: params.stage,
+    });
+
+  const checkWallCap = (): void => {
+    const currentNow = now();
+    if (wallDeadline !== undefined && wallTimeoutMs !== undefined && currentNow >= wallDeadline) {
+      throw makeWallCapError(currentNow);
+    }
+  };
+
+  const checkRunawayCaps = (): void => {
+    checkWallCap();
+    const currentNow = now();
+    if (noProgressTimeoutMs !== undefined && currentNow >= lastProgressAt + noProgressTimeoutMs) {
+      throw makeNoProgressCapError(currentNow);
+    }
+  };
+
+  /**
+   * Unified RPC deadline guard (Fix D S1):
+   * - `wallDeadline` is always a hard cap rejecting with `wall_timeout`.
+   * - On `t3_thread_wait` (`allowNoProgressSample: true`), reaching `noProgressDeadline`
+   *   resolves a synthetic timeout sentinel so the loop samples `inspectThreadStallState`
+   *   within the remaining wall budget before declaring `no_progress`.
+   */
+  const raceWithWallCap = <T>(promise: Promise<T>): Promise<T> => {
+    const guarded = raceWithAbort(promise, params.signal, params.threadId, params.stage);
+    if (!useLocalTimers || wallDeadline === undefined || wallTimeoutMs === undefined) {
+      return guarded;
+    }
+    const remaining = wallDeadline - now();
+    if (remaining <= 0) {
+      guarded.catch(() => {});
+      return Promise.reject(makeWallCapError(now()));
+    }
+    return new Promise<T>((resolve, reject) => {
+      let settled = false;
+      const cancel = scheduleFn(() => {
+        if (settled) return;
+        settled = true;
+        guarded.catch(() => {});
+        reject(makeWallCapError(now()));
+      }, remaining);
+      guarded.then(
+        (value) => {
+          if (settled) return;
+          settled = true;
+          cancel();
+          resolve(value);
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          cancel();
+          reject(err);
+        },
+      );
+    });
+  };
+
+  const raceWaitWithCaps = (
+    promise: Promise<Record<string, unknown>>,
+    skipNoProgressTimer: boolean,
+  ): Promise<Record<string, unknown>> => {
+    const guarded = raceWithAbort(promise, params.signal, params.threadId, params.stage);
+    if (!useLocalTimers) return guarded;
+    const noProgressDeadline =
+      !skipNoProgressTimer && noProgressTimeoutMs !== undefined ? lastProgressAt + noProgressTimeoutMs : undefined;
+    const hasWall = wallDeadline !== undefined && wallTimeoutMs !== undefined;
+    if (!hasWall && noProgressDeadline === undefined) return guarded;
+    const currentNow = now();
+    if (hasWall && currentNow >= wallDeadline) {
+      guarded.catch(() => {});
+      return Promise.reject(makeWallCapError(currentNow));
+    }
+    // Pick the earliest active deadline: wall (hard reject) vs noProgress (sample sentinel).
+    const useNoProgressFirst =
+      noProgressDeadline !== undefined && (!hasWall || noProgressDeadline < wallDeadline);
+    const targetDeadline = useNoProgressFirst ? noProgressDeadline! : wallDeadline!;
+    const remaining = targetDeadline - currentNow;
+    if (remaining <= 0) {
+      guarded.catch(() => {});
+      if (useNoProgressFirst) {
+        return Promise.resolve({ timedOut: true, __noProgressSample: true });
+      }
+      return Promise.reject(makeWallCapError(currentNow));
+    }
+    return new Promise<Record<string, unknown>>((resolve, reject) => {
+      let settled = false;
+      const cancel = scheduleFn(() => {
+        if (settled) return;
+        settled = true;
+        guarded.catch(() => {});
+        const firedNow = now();
+        if (hasWall && firedNow >= wallDeadline) {
+          reject(makeWallCapError(firedNow));
+        } else if (useNoProgressFirst) {
+          // Sample progress via t3_thread_read within the remaining wall budget before declaring no_progress.
+          resolve({ timedOut: true, __noProgressSample: true });
+        } else {
+          reject(makeWallCapError(firedNow));
+        }
+      }, remaining);
+      guarded.then(
+        (value) => {
+          if (settled) return;
+          settled = true;
+          cancel();
+          resolve(value);
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          cancel();
+          reject(err);
+        },
+      );
+    });
+  };
+
+  const raceInspectWithBudget = (promise: Promise<ThreadReadInspection>): Promise<ThreadReadInspection> => {
+    if (wallDeadline !== undefined) {
+      return raceWithWallCap(promise);
+    }
+    const guarded = raceWithAbort(promise, params.signal, params.threadId, params.stage);
+    if (!useLocalTimers || noProgressTimeoutMs === undefined) return guarded;
+    // Fallback bound when noProgressTimeoutMs is set without wallTimeoutMs.
+    const fallbackMs = Math.max(1, Math.min(pollCapMs, noProgressTimeoutMs));
+    return new Promise<ThreadReadInspection>((resolve, reject) => {
+      let settled = false;
+      const cancel = scheduleFn(() => {
+        if (settled) return;
+        settled = true;
+        guarded.catch(() => {});
+        reject(makeNoProgressCapError(now()));
+      }, fallbackMs);
+      guarded.then(
+        (value) => {
+          if (settled) return;
+          settled = true;
+          cancel();
+          resolve(value);
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          cancel();
+          reject(err);
+        },
+      );
+    });
+  };
+
+  let completedOutputFetchAttempted = false;
+  let forceCompletedFetchOnce = false;
+  let consecutiveFailedDeadlineReads = 0;
 
   while (true) {
     if (params.signal?.aborted) {
       throw buildWaitAbortedError(params.signal, params.threadId, params.stage);
     }
-    const sliceMs = deadlineBounded ? Math.min(pollCapMs, Math.max(1, deadline - now())) : Math.max(1, pollCapMs);
+    checkWallCap();
+    let skipNoProgressRaceOnce = false;
+    if (forceCompletedFetchOnce) {
+      skipNoProgressRaceOnce = true;
+      forceCompletedFetchOnce = false;
+    } else if (noProgressTimeoutMs !== undefined && now() >= lastProgressAt + noProgressTimeoutMs) {
+      // Sample progress once before enforcing no_progress (e.g. after reattach following a pause).
+      let preInspect: ThreadReadInspection = { pendingRequestCount: 0, inspected: false };
+      try {
+        preInspect = await raceInspectWithBudget(inspectThreadStallState(client, params.threadId, activeRunId));
+      } catch (inspectErr) {
+        if (
+          inspectErr instanceof TokenExpiredError ||
+          inspectErr instanceof WaitAbortedError ||
+          inspectErr instanceof CheckerCapExceededError
+        ) {
+          throw inspectErr;
+        }
+      }
+      checkWallCap();
+      if (!preInspect.inspected) {
+        // General rule: require a successful activity sample before declaring no_progress;
+        // retry within the remaining wall budget (or bounded retries when no wall cap is set).
+        consecutiveFailedDeadlineReads += 1;
+        if (wallDeadline !== undefined || consecutiveFailedDeadlineReads < 3) {
+          const desiredRetryMs = params.pollBackoffMs ?? Math.min(500, Math.max(10, pollCapMs));
+          const retryMs =
+            wallDeadline !== undefined ? Math.min(desiredRetryMs, Math.max(0, wallDeadline - now())) : desiredRetryMs;
+          if (retryMs > 0) {
+            await sleep(retryMs);
+          }
+          checkWallCap();
+          continue;
+        }
+        throw makeNoProgressCapError(now());
+      }
+      consecutiveFailedDeadlineReads = 0;
+      const stageLabel = params.stage ? ` in stage '${params.stage}'` : "";
+      const preStatus = preInspect.runStatus ?? preInspect.threadStatus;
+      if (preInspect.pendingRequestCount > 0 || preStatus === "waiting") {
+        const countText =
+          preInspect.pendingRequestCount > 0
+            ? `${preInspect.pendingRequestCount} pending request(s)`
+            : `thread status '${preStatus}'`;
+        throw new ThreadStalledError({
+          stopReason: "stalled_on_approval",
+          threadId: params.threadId,
+          runId: activeRunId,
+          pendingRequestCount: preInspect.pendingRequestCount,
+          threadStatus: preStatus,
+          stage: params.stage,
+          question:
+            `Thread '${params.threadId}'${stageLabel} is stalled waiting for user/approval input (${countText}). ` +
+            `Approve or answer the pending prompt in T3 Code, then run \`fullsend resume <run-id>\`.`,
+        });
+      }
+      if (
+        preInspect.itemCount !== undefined &&
+        (lastObservedItemCount === undefined
+          ? preInspect.itemCount > 1
+          : preInspect.itemCount > lastObservedItemCount)
+      ) {
+        // S4: If aborted before any baseline itemCount was ever observed, establish the baseline here
+        // only when actual progress beyond the launch prompt (> 1) is visible, while preserving wallDeadline.
+        lastObservedItemCount = preInspect.itemCount;
+        lastProgressAt = now();
+        completedOutputFetchAttempted = false;
+        params.onProgress?.({ itemCount: lastObservedItemCount, observedAtMs: lastProgressAt });
+      } else if (preStatus === "completed" && !completedOutputFetchAttempted) {
+        completedOutputFetchAttempted = true;
+        skipNoProgressRaceOnce = true;
+      } else {
+        throw makeNoProgressCapError(now());
+      }
+    }
+    let sliceMs = deadlineBounded ? Math.min(pollCapMs, Math.max(1, deadline - now())) : Math.max(1, pollCapMs);
+    const capDeadline = skipNoProgressRaceOnce ? wallDeadline : nextCapDeadline();
+    if (capDeadline !== undefined) {
+      sliceMs = Math.min(sliceMs, Math.max(1, capDeadline - now()));
+    }
     const waitStarted = now();
-    const waited = await raceWithAbort(
+    const waited = await raceWaitWithCaps(
       client.callTool("t3_thread_wait", {
         threadId: params.threadId,
         ...(activeRunId ? { runId: activeRunId } : {}),
         untilOutput,
         timeoutMs: sliceMs,
       }),
-      params.signal,
-      params.threadId,
-      params.stage,
+      skipNoProgressRaceOnce,
     );
+    // S1: Never accept an output or issue a follow-up inspection at or after the wall deadline.
+    checkWallCap();
     if (waited.timedOut !== true) {
       return waited;
+    }
+    // If this was the single permitted post-deadline output fetch for a completed run and it still
+    // timed out without output, raise no_progress immediately without issuing another t3_thread_read.
+    if (skipNoProgressRaceOnce) {
+      throw makeNoProgressCapError(now());
     }
 
     if (params.signal?.aborted) {
@@ -842,20 +1327,22 @@ export async function waitWithStallDetection(
     }
     const waitStatus = readOptionalTrimmedString(waited.status);
     const elapsedMs = now() - waitStarted;
+    const inspectStartedAt = now();
     let inspection: ThreadReadInspection = { pendingRequestCount: 0, inspected: false };
     try {
-      inspection = await raceWithAbort(
-        inspectThreadStallState(client, params.threadId, activeRunId),
-        params.signal,
-        params.threadId,
-        params.stage,
-      );
+      inspection = await raceInspectWithBudget(inspectThreadStallState(client, params.threadId, activeRunId));
     } catch (inspectErr) {
-      if (inspectErr instanceof TokenExpiredError || inspectErr instanceof WaitAbortedError) {
+      if (
+        inspectErr instanceof TokenExpiredError ||
+        inspectErr instanceof WaitAbortedError ||
+        inspectErr instanceof CheckerCapExceededError
+      ) {
         throw inspectErr;
       }
       // If t3_thread_read itself fails during stall check, preserve waitStatus and fall through.
     }
+    // S1: Wall deadline always takes precedence over stall classification or further work.
+    checkWallCap();
 
     const stageLabel = params.stage ? ` in stage '${params.stage}'` : "";
     let effectiveStatus: string | undefined;
@@ -899,6 +1386,119 @@ export async function waitWithStallDetection(
       });
     }
 
+    if (inspection.itemCount !== undefined) {
+      if (lastObservedItemCount === undefined) {
+        lastObservedItemCount = inspection.itemCount;
+        // Items beyond the initial launch prompt (> 1) mean real progress already occurred
+        // before the first poll; reset lastProgressAt so we never cut the no-progress window short.
+        if (inspection.itemCount > 1) {
+          lastProgressAt = now();
+        }
+        params.onProgress?.({ itemCount: lastObservedItemCount, observedAtMs: lastProgressAt });
+      } else if (inspection.itemCount > lastObservedItemCount) {
+        lastObservedItemCount = inspection.itemCount;
+        lastProgressAt = now();
+        completedOutputFetchAttempted = false;
+        params.onProgress?.({ itemCount: lastObservedItemCount, observedAtMs: lastProgressAt });
+      }
+    }
+
+    // General rule (S1): never declare no_progress from an activity sample whose read started
+    // BEFORE the no-progress deadline (its snapshot could predate an item emitted before expiry)
+    // or from a failed read (`inspected === false`).
+    let latestSampledStatus = effectiveStatus;
+    let deadlineSampleSucceeded = inspection.inspected;
+    if (
+      noProgressTimeoutMs !== undefined &&
+      now() >= lastProgressAt + noProgressTimeoutMs &&
+      inspectStartedAt < lastProgressAt + noProgressTimeoutMs
+    ) {
+      checkWallCap();
+      let freshInspect: ThreadReadInspection = { pendingRequestCount: 0, inspected: false };
+      try {
+        freshInspect = await raceInspectWithBudget(inspectThreadStallState(client, params.threadId, activeRunId));
+      } catch (inspectErr) {
+        if (
+          inspectErr instanceof TokenExpiredError ||
+          inspectErr instanceof WaitAbortedError ||
+          inspectErr instanceof CheckerCapExceededError
+        ) {
+          throw inspectErr;
+        }
+      }
+      checkWallCap();
+      deadlineSampleSucceeded = freshInspect.inspected;
+      const freshStatus = freshInspect.runStatus ?? freshInspect.threadStatus;
+      if (freshStatus) {
+        latestSampledStatus = freshStatus;
+      }
+      if (freshInspect.pendingRequestCount > 0 || freshStatus === "waiting") {
+        const countText =
+          freshInspect.pendingRequestCount > 0
+            ? `${freshInspect.pendingRequestCount} pending request(s)`
+            : `thread status '${freshStatus}'`;
+        throw new ThreadStalledError({
+          stopReason: "stalled_on_approval",
+          threadId: params.threadId,
+          runId: activeRunId,
+          pendingRequestCount: freshInspect.pendingRequestCount,
+          threadStatus: freshStatus,
+          stage: params.stage,
+          question:
+            `Thread '${params.threadId}'${stageLabel} is stalled waiting for user/approval input (${countText}). ` +
+            `Approve or answer the pending prompt in T3 Code, then run \`fullsend resume <run-id>\`.`,
+        });
+      }
+      if (
+        freshInspect.itemCount !== undefined &&
+        (lastObservedItemCount === undefined || freshInspect.itemCount > lastObservedItemCount)
+      ) {
+        lastObservedItemCount = freshInspect.itemCount;
+        lastProgressAt = now();
+        completedOutputFetchAttempted = false;
+        params.onProgress?.({ itemCount: lastObservedItemCount, observedAtMs: lastProgressAt });
+      }
+    }
+
+    // General rule: if a deadline sample failed transiently (`!deadlineSampleSucceeded`), retry
+    // sampling within the remaining wall budget instead of declaring false no_progress!
+    checkWallCap();
+    if (
+      noProgressTimeoutMs !== undefined &&
+      now() >= lastProgressAt + noProgressTimeoutMs &&
+      !deadlineSampleSucceeded
+    ) {
+      consecutiveFailedDeadlineReads += 1;
+      if (wallDeadline !== undefined || consecutiveFailedDeadlineReads < 3) {
+        const desiredRetryMs = params.pollBackoffMs ?? Math.min(500, Math.max(10, pollCapMs));
+        const retryMs =
+          wallDeadline !== undefined ? Math.min(desiredRetryMs, Math.max(0, wallDeadline - now())) : desiredRetryMs;
+        if (retryMs > 0) {
+          await sleep(retryMs);
+        }
+        checkWallCap();
+        continue;
+      }
+      throw makeNoProgressCapError(now());
+    }
+    consecutiveFailedDeadlineReads = 0;
+
+    // General rule: if a deadline sample reports the run already completed, allow ONE output
+    // fetch within the remaining wall budget before enforcing no_progress.
+    if (
+      noProgressTimeoutMs !== undefined &&
+      now() >= lastProgressAt + noProgressTimeoutMs &&
+      latestSampledStatus === "completed" &&
+      !completedOutputFetchAttempted
+    ) {
+      completedOutputFetchAttempted = true;
+      forceCompletedFetchOnce = true;
+      continue;
+    }
+
+    // S1: Enforce runaway caps across all timeout paths before idle-output or re-wait branching.
+    checkRunawayCaps();
+
     const hasActiveThreadWork =
       inspection.inspected &&
       (Boolean(inspection.activeRunId) ||
@@ -907,11 +1507,18 @@ export async function waitWithStallDetection(
 
     if (rewaitOnTimeout && !isIdleMissingOutput) {
       if (elapsedMs < 2_000) {
-        const backoffMs = params.pollBackoffMs ?? Math.min(500, Math.max(10, pollCapMs));
+        const capDead = nextCapDeadline();
+        const remainingCapMs = capDead !== undefined ? Math.max(0, capDead - now()) : undefined;
+        const desiredBackoffMs = params.pollBackoffMs ?? Math.min(500, Math.max(10, pollCapMs));
+        const backoffMs =
+          remainingCapMs !== undefined ? Math.min(remainingCapMs, desiredBackoffMs) : desiredBackoffMs;
         if (backoffMs > 0) {
           await sleep(backoffMs);
         }
       }
+      // Enforce wall deadline immediately after backoff; let the next loop iteration sample
+      // activity via t3_thread_read before declaring no_progress so items added during backoff count.
+      checkWallCap();
       continue;
     }
 
@@ -939,15 +1546,19 @@ export async function waitWithStallDetection(
       throwWaitTimeout();
     }
 
-    // Bounded backoff before next wait slice, capped to remaining deadline budget.
+    // Bounded backoff before next wait slice, capped to remaining deadline and cap budgets.
     if (elapsedMs < 2_000) {
-      const remainingMs = Math.max(0, deadline - now());
+      const capDead = nextCapDeadline();
+      const remainingDeadlineMs = Math.max(0, deadline - now());
+      const remainingCapMs = capDead !== undefined ? Math.max(0, capDead - now()) : remainingDeadlineMs;
+      const remainingMs = Math.min(remainingDeadlineMs, remainingCapMs);
       const desiredBackoffMs = params.pollBackoffMs ?? Math.min(500, Math.max(50, remainingMs));
       const backoffMs = Math.min(remainingMs, desiredBackoffMs);
       if (backoffMs > 0) {
         await sleep(backoffMs);
       }
     }
+    checkWallCap();
     if (now() >= deadline) {
       throwWaitTimeout();
     }

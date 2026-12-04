@@ -7,7 +7,13 @@ import {
   buildLockedEntryPointBuilderSection,
   buildOwnerClarificationsSection,
 } from "./brief.ts";
-import { createIsolatedCheckout, runChecker } from "./checker.ts";
+import {
+  CheckerCapCleanupError,
+  CheckerRunawayError,
+  createIsolatedCheckout,
+  reconcileAllPendingCappedCheckers,
+  runChecker,
+} from "./checker.ts";
 import {
   createAndVerifyIssue,
   type DriverOptions,
@@ -48,7 +54,12 @@ import {
   type SweepConfigRecord,
   writeWorkerMeta,
 } from "./journal.ts";
-import { DEFAULT_REVIEWER_MAX_ROUNDS, defaultLockPath, type LockFile } from "./lock.ts";
+import {
+  DEFAULT_REVIEWER_MAX_ROUNDS,
+  defaultLockPath,
+  type LockFile,
+  matchesPinnedLockDigest,
+} from "./lock.ts";
 import {
   assertPullRequestIdentity,
   buildPullRequestBody,
@@ -297,6 +308,8 @@ export interface PipelineOptions extends Omit<DriverOptions, "onCheckpoint"> {
   readonly sleepMsFn?: (ms: number) => Promise<void>;
   readonly checkerRuntimeMode?: "approval-required" | "auto";
   readonly waitPollTimeoutMs?: number;
+  readonly checkerNoProgressTimeoutMs?: number;
+  readonly checkerWallTimeoutMs?: number;
   readonly onCheckpoint?: (point: PipelineCheckpoint) => Promise<void> | void;
 }
 
@@ -1148,16 +1161,32 @@ function wrapClientWithPerRpcTokenExpiryGuard(
   warnWindowMs: number,
 ): McpToolCaller {
   if (!claims) return client;
+  const assertTokenFresh = (name: string): void => {
+    const check = checkTokenExpiry(claims, getNowMs(), warnWindowMs);
+    if (!check.ok && check.error) {
+      throw new TokenExpiredError(`T3 token expired before MCP RPC '${name}': ${check.error}`, {
+        rpcName: name,
+        tokenSid: claims.sid,
+        tokenExpiresAt: check.expiresAt,
+      });
+    }
+  };
   return {
-    async callTool(name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
-      const check = checkTokenExpiry(claims, getNowMs(), warnWindowMs);
-      if (!check.ok && check.error) {
-        throw new TokenExpiredError(`T3 token expired before MCP RPC '${name}': ${check.error}`, {
-          rpcName: name,
-          tokenSid: claims.sid,
-          tokenExpiresAt: check.expiresAt,
+    supportsBeforeForwardHook: true as const,
+    async callTool(name: string, args: Record<string, unknown>, hooks): Promise<Record<string, unknown>> {
+      // Fast-fail before transport initialization if token is already expired.
+      assertTokenFresh(name);
+      if (client.supportsBeforeForwardHook) {
+        // Run the final expiry check and caller's pre-dispatch hook atomically at the transport
+        // boundary AFTER initialization completes and IMMEDIATELY BEFORE forwarding the RPC.
+        return client.callTool(name, args, {
+          onBeforeForward: () => {
+            assertTokenFresh(name);
+            hooks?.onBeforeForward?.();
+          },
         });
       }
+      hooks?.onBeforeForward?.();
       return client.callTool(name, args);
     },
   };
@@ -1173,6 +1202,8 @@ class ReviewFixVerificationStoppedError extends Error {
 const AUTO_RESUMABLE_STOP_REASONS = new Set([
   "stalled_on_approval",
   "wait_timeout",
+  "checker_runaway",
+  "checker_cleanup_uncertain",
   "approval_required",
   "token_expired",
   "ci_wait_timeout",
@@ -1351,6 +1382,8 @@ function applyStopResumptionInLock(
     payload: {
       stopSeq: stop.stoppedSeq,
       stopReason: reason,
+      ...(stop.checkerClientRequestId ? { checkerClientRequestId: stop.checkerClientRequestId } : {}),
+      ...(stop.exhaustedCycle !== undefined ? { exhaustedCycle: stop.exhaustedCycle } : {}),
       ...(input?.answer ? { answer: input.answer, answerSha256 } : {}),
       ...(grantedExtraRounds !== undefined ? { extraRounds: grantedExtraRounds } : {}),
       ...(input?.proofCommands ? { proofCommands: input.proofCommands } : {}),
@@ -1359,6 +1392,12 @@ function applyStopResumptionInLock(
     },
   });
   return { canResume: true, state: replayJournal(journalPath).state };
+}
+
+function hasPendingCappedCleanup(state: ReplayedRunState): boolean {
+  return Object.values(state.checkers).some(
+    (c) => c.status === "capped" && !c.cleanedUp && (!c.interrupted || Boolean(c.projectId || c.checkoutDir)),
+  );
 }
 
 /**
@@ -1383,7 +1422,7 @@ export function prepareDetachedResume(
       if (hasResumeInput(resumeInput)) {
         throw new Error(`Run '${runId}' is already 'completed'; cannot apply resume inputs.`);
       }
-      return { ready: false, state: replay.state };
+      return { ready: hasPendingCappedCleanup(replay.state), state: replay.state };
     }
     if (replay.state.status !== "stopped") {
       if (hasResumeInput(resumeInput)) {
@@ -1448,6 +1487,23 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
     if (replay.state.status === "completed") {
       if (hasResumeInput(opts.resumeInput)) {
         throw new Error(`Run '${runId}' is already 'completed'; cannot apply resume inputs.`);
+      }
+      if (hasPendingCappedCleanup(replay.state)) {
+        const effectiveMcpUrl = opts.mcpUrl?.trim() || replay.state.mcpUrl || env.FULLSEND_MCP_URL?.trim();
+        const completedDriverOpts: DriverOptions = {
+          ...opts,
+          ...(effectiveMcpUrl ? { mcpUrl: effectiveMcpUrl } : {}),
+        };
+        const conn = await openMcpClient(completedDriverOpts, stateDir, env);
+        ownedClient = conn.owned;
+        const guardedClient = wrapClientWithPerRpcTokenExpiryGuard(
+          conn.client,
+          conn.tokenClaims,
+          () => opts.nowMs ?? Date.now(),
+          warnWindowMs,
+        );
+        await reconcileAllPendingCappedCheckers(guardedClient, runPaths.journalPath, runId);
+        replay = replayJournal(runPaths.journalPath);
       }
       if (replay.state.reportEmitted?.status !== "completed") {
         const finalReport = buildRunReportFromState(replay.state, runPaths.runDir);
@@ -1583,7 +1639,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         if (!pf.ok) {
           throw new Error(`Resume preflight refused execution: ${pf.errors.join("; ")}`);
         }
-        if (currentState.lockSha256 && pf.lockSha256 !== currentState.lockSha256) {
+        if (!matchesPinnedLockDigest(currentState.lockSha256, pf.lockSha256, pf.legacyLockSha256Candidates)) {
           throw new Error(
             `Lock file digest changed since preflight: expected ${currentState.lockSha256}, observed ${pf.lockSha256 ?? "none"}.`,
           );
@@ -1604,6 +1660,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           });
         }
         cachedPreflight = pf;
+        await reconcileAllPendingCappedCheckers(activeClient, runPaths.journalPath, runId);
       }
       return { client: activeClient, preflight: cachedPreflight };
     };
@@ -2292,6 +2349,10 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
               client,
               clientRequestId: `fullsend:${runId}:integrity:${attempt}:${headSha}`,
               waitPollTimeoutMs: opts.waitPollTimeoutMs,
+              noProgressTimeoutMs: opts.checkerNoProgressTimeoutMs,
+              wallTimeoutMs: opts.checkerWallTimeoutMs,
+              now: opts.nowMsFn,
+              sleep: opts.sleepMsFn,
               runtimeMode: opts.checkerRuntimeMode,
             });
 
@@ -2419,6 +2480,10 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           ...(ownerClarifications ? { extraInstructions: ownerClarifications } : {}),
           ...(state.extraLimits.review ? { extraMaxRounds: state.extraLimits.review } : {}),
           waitPollTimeoutMs: opts.waitPollTimeoutMs,
+          noProgressTimeoutMs: opts.checkerNoProgressTimeoutMs,
+          wallTimeoutMs: opts.checkerWallTimeoutMs,
+          now: opts.nowMsFn,
+          sleep: opts.sleepMsFn,
           runtimeMode: opts.checkerRuntimeMode,
           onFix: async (fixCtx) => {
             const fixed = await fixRunner({
@@ -2836,6 +2901,15 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         await opts.onCheckpoint?.("after_stage:preflight");
       }
 
+      // S5: If any capped checker still has pending interruption or deferred project/checkout cleanup,
+      // authenticate and drain it before any stage cache can bypass `runChecker`.
+      {
+        const preDrainState = replayJournal(runPaths.journalPath).state;
+        if (hasPendingCappedCleanup(preDrainState)) {
+          await ensureMcp(preDrainState.currentStage);
+        }
+      }
+
       // === Stage 4: key ===
       replay = replayJournal(runPaths.journalPath);
       if (!replay.state.completedStages.includes("key")) {
@@ -2862,6 +2936,10 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           capabilities: preflight.capabilities!,
           client,
           waitPollTimeoutMs: opts.waitPollTimeoutMs,
+          noProgressTimeoutMs: opts.checkerNoProgressTimeoutMs,
+          wallTimeoutMs: opts.checkerWallTimeoutMs,
+          now: opts.nowMsFn,
+          sleep: opts.sleepMsFn,
           runtimeMode: opts.checkerRuntimeMode,
           attempt: keyReDecisionResumptions.length + 1,
           ...(keyOwnerClarifications.length > 0 ? { ownerClarifications: keyOwnerClarifications } : {}),
@@ -3723,6 +3801,10 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
 
       // === Stage 14: report & finalize (hash the finalized completed state!) ===
       currentStage = "report";
+      if (hasPendingCappedCleanup(replayJournal(runPaths.journalPath).state)) {
+        const { client } = await ensureMcp("report");
+        await reconcileAllPendingCappedCheckers(client, runPaths.journalPath, runId);
+      }
       await opts.onCheckpoint?.("before_finalize");
       append("transition_completed", "report", `${runId}:report:completed`, { status: "completed" });
       append("run_completed", "report", `${runId}:complete`, {
@@ -3737,6 +3819,28 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           ...(err.runId ? { threadRunId: err.runId } : {}),
           pendingRequestCount: err.pendingRequestCount,
           ...(err.threadStatus ? { threadStatus: err.threadStatus } : {}),
+        });
+      }
+      if (err instanceof CheckerCapCleanupError) {
+        return stopRun(currentStage, "checker_cleanup_uncertain", err.question, {
+          role: err.role,
+          threadId: err.threadId,
+          ...(err.projectId ? { projectId: err.projectId } : {}),
+          ...(err.interruptError ? { interruptError: err.interruptError } : {}),
+          ...(err.cleanupError ? { cleanupError: err.cleanupError } : {}),
+        });
+      }
+      if (err instanceof CheckerRunawayError) {
+        return stopRun(currentStage, "checker_runaway", err.question, {
+          role: err.role,
+          capKind: err.capKind,
+          threadId: err.threadId,
+          firstThreadId: err.firstThreadId,
+          firstCapKind: err.firstCapKind,
+          capMs: err.capMs,
+          elapsedMs: err.elapsedMs,
+          ...(err.baseClientRequestId ? { checkerClientRequestId: err.baseClientRequestId } : {}),
+          ...(err.exhaustedCycle !== undefined ? { exhaustedCycle: err.exhaustedCycle } : {}),
         });
       }
       if (err instanceof MergeOwnerActionError) {

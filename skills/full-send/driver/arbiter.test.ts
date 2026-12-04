@@ -7,7 +7,9 @@ import {
   computeFindingKey,
   evaluateArbiterRuling,
   filterSettledDismissals,
+  isVerifiedSettledDismissal,
   matchesSettledDismissal,
+  resolveDisputesWithArbiter,
   runArbiter,
   ThirdFamilyViolationError,
   UpheldBlockerRedisputeError,
@@ -31,7 +33,7 @@ import {
   validateCheckerOutput,
 } from "./schemas.ts";
 import { runReviewLoop } from "./stages.ts";
-import { McpClient } from "./t3.ts";
+import { McpClient, type McpToolCaller } from "./t3.ts";
 
 const V2_W4_REQUEST = `# Memory Manager Resize
 
@@ -2903,6 +2905,109 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
       await s4Client.close();
       s4Fake.stop();
       s4Env.cleanup();
+    }
+  });
+
+  test("Fix D S3: arbiter ruling produced on :cap-retry-2 records completed clientRequestId so replay and settled dismissals succeed", async () => {
+    const { lock } = loadLockFile();
+    const env = makeTempEnv("fix-d-s3-arbiter-retry");
+    const head1 = env.repo.headSha1;
+    let nowMs = 20_000;
+    const dismissOutput: ArbiterOutput = {
+      ruling: "dismiss",
+      agrees_with: "builder",
+      precedent_establishes_reading: false,
+      precedent_cited: null,
+      reversible: true,
+      decision: "Dismiss style blocker as outside the request.",
+      reason: "Blocker does not violate the request.",
+    };
+    const fake = startFakeT3Server({
+      requireRegisteredProject: true,
+      defaultOutput: dismissOutput,
+    });
+    const rawClient = new McpClient({ mcpUrl: fake.mcpUrl, token: fake.token });
+    try {
+      await rawClient.initialize();
+      fake.injectFault("t3_thread_wait", {
+        kind: "wait_timeout",
+        remaining: 20,
+        match: (_args, thread) => Boolean(thread?.title.includes("fullsend-arbiter-") && !thread.title.endsWith("-a2")),
+      });
+      const clockClient: McpToolCaller = {
+        async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
+          if (name === "t3_thread_wait") {
+            nowMs += Number(args.timeoutMs ?? 25);
+          }
+          return rawClient.callTool<T>(name, args);
+        },
+      };
+      const finding: ReviewerFinding = {
+        id: "B-S3",
+        severity: "blocker",
+        file: "src/memmgr.ts",
+        line: 10,
+        summary: "Disputed style blocker",
+        claim_challenged: null,
+      };
+      const first = await resolveDisputesWithArbiter({
+        runId: env.runPaths.runId,
+        runDir: env.runPaths.runDir,
+        repoRoot: env.repoDir,
+        round: 1,
+        baseSha: env.repo.baseSha,
+        headSha: head1,
+        expectedRequestSha256: env.requestSha256,
+        disputedBlockers: [{ finding, response: { finding_id: "B-S3", action: "dispute", reason: "Not required." } }],
+        lock,
+        capabilities: DEFAULT_FAKE_CAPABILITIES,
+        client: clockClient,
+        waitPollTimeoutMs: 25,
+        noProgressTimeoutMs: 60,
+        wallTimeoutMs: 500,
+        now: () => nowMs,
+        sleep: async (ms) => {
+          nowMs += ms;
+        },
+      });
+      const { sha256Bytes } = await import("./journal.ts");
+      const idSlug = `B-S3-${sha256Bytes(Buffer.from("B-S3", "utf8")).slice(0, 8)}`;
+      const expectedRetryCid = `fullsend:${env.runPaths.runId}:arbiter:round-1:${idSlug}:${head1}:cap-retry-2`;
+      expect(first.action).toBe("dismissed_all");
+      expect(first.rulings).toHaveLength(1);
+      expect(first.rulings[0]!.clientRequestId).toBe(expectedRetryCid);
+
+      // Verify the journal ALREADY persisted the ruling with the exact completed :cap-retry-2 ID BEFORE replay!
+      const persistedBeforeReplay = replayJournal(env.runPaths.journalPath).state.arbiterRulings;
+      expect(persistedBeforeReplay).toHaveLength(1);
+      expect(persistedBeforeReplay[0]!.clientRequestId).toBe(expectedRetryCid);
+
+      // Replay MUST validate against the completed :cap-retry-2 checker record cleanly with ZERO new MCP calls!
+      const callsBeforeReplay = fake.calls.length;
+      const replayed = await resolveDisputesWithArbiter({
+        runId: env.runPaths.runId,
+        runDir: env.runPaths.runDir,
+        repoRoot: env.repoDir,
+        round: 1,
+        baseSha: env.repo.baseSha,
+        headSha: head1,
+        expectedRequestSha256: env.requestSha256,
+        disputedBlockers: [{ finding, response: { finding_id: "B-S3", action: "dispute", reason: "Not required." } }],
+        lock,
+        capabilities: DEFAULT_FAKE_CAPABILITIES,
+        client: rawClient,
+      });
+      expect(replayed.action).toBe("dismissed_all");
+      expect(replayed.rulings[0]!.clientRequestId).toBe(expectedRetryCid);
+      expect(fake.calls.length).toBe(callsBeforeReplay);
+
+      // Settled dismissal verification MUST also recognize the :cap-retry-2 ruling!
+      const state = replayJournal(env.runPaths.journalPath).state;
+      expect(isVerifiedSettledDismissal(first.rulings[0]!, lock, state.checkers)).toBe(true);
+    } finally {
+      await rawClient.close();
+      fake.stop();
+      env.cleanup();
     }
   });
 });

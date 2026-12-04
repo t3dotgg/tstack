@@ -35,7 +35,7 @@ import {
   type SweepConfigRecord,
   writeWorkerMeta,
 } from "./journal.ts";
-import { defaultLockPath } from "./lock.ts";
+import { defaultLockPath, matchesPinnedLockDigest } from "./lock.ts";
 import { checkTokenExpiry, type PreflightResult, runPreflight } from "./preflight.ts";
 import {
   authenticateHeadless,
@@ -681,7 +681,13 @@ export async function runDriver(runId: string, opts: DriverOptions = {}): Promis
               if (!activePreflight.ok) {
                 throw new Error(`Resume preflight refused launch: ${activePreflight.errors.join("; ")}`);
               }
-              if (state.lockSha256 && activePreflight.lockSha256 !== state.lockSha256) {
+              if (
+                !matchesPinnedLockDigest(
+                  state.lockSha256,
+                  activePreflight.lockSha256,
+                  activePreflight.legacyLockSha256Candidates,
+                )
+              ) {
                 throw new Error(
                   `Lock file digest changed since preflight: expected ${state.lockSha256}, observed ${activePreflight.lockSha256 ?? "none"}.`,
                 );
