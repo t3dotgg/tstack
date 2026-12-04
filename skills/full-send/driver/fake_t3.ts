@@ -634,7 +634,9 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
           if (!thread) return toolErr(`Unknown thread '${threadId}'.`);
           const view = typeof args.view === "string" ? args.view : "messages";
           const effectiveStatus = thread.transientStatus ?? thread.status;
-          const itemCount = thread.itemCountOverride ?? thread.activityItems.length;
+          const itemCount =
+            thread.itemCountOverride ??
+            (thread.transientStatus === "running" ? 1 : thread.activityItems.length);
           const threadMeta = {
             threadId: thread.threadId,
             title: thread.title,

@@ -3008,8 +3008,126 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
           expect(fakeT3.launchedThreads.length).toBe(launchesBefore);
         }
 
-        // S5: Transient t3_project_delete error on attempt 1 MUST preserve cap metadata on checker_cleanup_deferred
-        // AND reconcile + delete attempt 1's stranded project when replay returns cached attempt 2!
+        // Sol #1: Items emitted BEFORE the first poll (> 1) MUST advance lastProgressAt so the full
+        // no-progress window runs from observed progress (never capping 10s early on a 15s first poll)!
+        {
+          let fpNow = 89_000;
+          let fpWaitCalls = 0;
+          const fpRes = await waitWithStallDetection(
+            {
+              async callTool(name) {
+                if (name === "t3_thread_wait") {
+                  fpWaitCalls += 1;
+                  if (fpWaitCalls === 1) {
+                    fpNow += 15; // First poll at t=15s (checker emitted item #2 at t=10s)
+                    return { timedOut: true, runId: "r-fp", status: "running" };
+                  }
+                  if (fpWaitCalls === 2) {
+                    fpNow += 50; // t=65s: only 50s since t=15s (< 60s window!), would falsely cap if baseline stayed at t=0!
+                    return { timedOut: true, runId: "r-fp", status: "running" };
+                  }
+                  return { threadId: "t-fp", runId: "r-fp", status: "completed", timedOut: false, output: { ok: "first-poll-progress" } };
+                }
+                return {
+                  thread: { status: "running", latestRunId: "r-fp", activeRunId: "r-fp", pendingRequestCount: 0, itemCount: 2 },
+                };
+              },
+            },
+            { threadId: "t-fp", pollCapMs: 50, pollBackoffMs: 0, noProgressTimeoutMs: 60, wallTimeoutMs: 200, now: () => fpNow },
+          );
+          expect(fpRes.output).toEqual({ ok: "first-poll-progress" });
+          expect(fpWaitCalls).toBe(3);
+        }
+
+        // Sol #2: Resuming a legacy pre-Fix-D checker_started entry (missing waitStartedAtMs) MUST derive
+        // its wall budget from checker_started's timestamp instead of granting a fresh 60m budget!
+        {
+          const legacyStartMs = 1_760_000_000_000;
+          const legacyStartIso = new Date(legacyStartMs).toISOString();
+          const legacyBrief = assembleBrief({
+            runDir: run.runDir,
+            expectedRequestSha256: run.requestSha256,
+            role: "reviewer",
+            briefId: "fixd-legacy-started-wall",
+            baseSha,
+            headSha,
+          });
+          const legacyCid = "fullsend:fs-fixd-caps:checker:reviewer:fixd-legacy-started-wall";
+          const legacyCheckout = join(tmp, "legacy-started-checkout");
+          mkdirSync(legacyCheckout, { recursive: true });
+          const legacyProj = await rawClient.callTool<{ id: string }>("t3_project_create", {
+            title: "legacy-started-proj",
+            workspaceRoot: legacyCheckout,
+          });
+          const legacyThread = await rawClient.callTool<{ threadId: string }>("t3_thread_launch", {
+            projectId: legacyProj.id,
+            title: "fullsend-reviewer-fixd-legacy-started-wall",
+            modelSelection: { provider: lock.roles.reviewer.provider, model: lock.roles.reviewer.model, options: lock.roles.reviewer.options },
+            runtimeMode: "auto",
+            workspaceStrategy: { type: "root" },
+            clientRequestId: legacyCid,
+            message: "legacy started checker",
+          });
+          const prevLines = readFileSync(run.journalPath, "utf8").trim().split("\n");
+          const legacyEntry = {
+            seq: prevLines.length + 1,
+            ts: legacyStartIso,
+            runId: "fs-fixd-caps",
+            type: "checker_started",
+            stage: "review",
+            transitionId: legacyCid,
+            payload: {
+              role: "reviewer",
+              briefId: legacyBrief.briefId,
+              briefSha256: legacyBrief.briefSha256,
+              requestSha256: legacyBrief.requestSha256,
+              baseSha,
+              commitSha: headSha,
+              clientRequestId: legacyCid,
+              projectId: legacyProj.id,
+              checkoutDir: legacyCheckout,
+              threadId: legacyThread.threadId,
+              modelSelection: { provider: lock.roles.reviewer.provider, model: lock.roles.reviewer.model, options: lock.roles.reviewer.options },
+              provider: lock.roles.reviewer.provider,
+              model: lock.roles.reviewer.model,
+            },
+          };
+          writeFileSync(run.journalPath, `${prevLines.join("\n")}\n${JSON.stringify(legacyEntry)}\n`, "utf8");
+          let waitCalledOnExpiredLegacy = false;
+          const legacyCheckClient: McpToolCaller = {
+            async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
+              if (name === "t3_thread_wait" && args.threadId === legacyThread.threadId) {
+                waitCalledOnExpiredLegacy = true;
+              }
+              return rawClient.callTool<T>(name, args);
+            },
+          };
+          // Resume 61 minutes after legacyStartMs -> MUST cap immediately WITHOUT calling t3_thread_wait!
+          const legacyRes = await runChecker({
+            runId: "fs-fixd-caps",
+            runDir: run.runDir,
+            repoRoot: repoDir,
+            role: "reviewer",
+            commitSha: headSha,
+            baseSha,
+            brief: legacyBrief,
+            lock,
+            capabilities: DEFAULT_FAKE_CAPABILITIES,
+            client: legacyCheckClient,
+            clientRequestId: legacyCid,
+            wallTimeoutMs: 60 * 60_000,
+            noProgressTimeoutMs: 15 * 60_000,
+            now: () => legacyStartMs + 61 * 60_000,
+          });
+          expect(waitCalledOnExpiredLegacy).toBe(false);
+          expect(legacyRes.clientRequestId).toBe(`${legacyCid}:cap-retry-2`);
+          expect(replayJournal(run.journalPath).state.checkers[legacyCid]?.capKind).toBe("wall_timeout");
+          expect([...fakeT3.projects.keys()]).toEqual([bystanderProj.id]);
+        }
+
+        // S5 + T-64912fbc: Delete failure during cap cleanup MUST follow the general uncertain-cleanup rule:
+        // stop with CheckerCapCleanupError (checker_cleanup_uncertain), retain checkout, launch ZERO retries,
+        // and require confirmed project absence from t3_project_list before marking cleanedUp & retrying!
         let s5Now = 90_000;
         const s5Brief = assembleBrief({
           runDir: run.runDir,
@@ -3027,6 +3145,7 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
           match: (_args, thread) =>
             Boolean(thread?.title.includes("fixd-s5-deferred-cap-cleanup") && !thread.title.endsWith("-a2")),
         });
+        const launchesBeforeS5 = fakeT3.launchedThreads.length;
         let failedFirstDelete = false;
         const flakyDeleteClient: McpToolCaller = {
           async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
@@ -3040,29 +3159,36 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
             return rawClient.callTool<T>(name, args);
           },
         };
-        const s5First = await runChecker({
-          runId: "fs-fixd-caps",
-          runDir: run.runDir,
-          repoRoot: repoDir,
-          role: "reviewer",
-          commitSha: headSha,
-          baseSha,
-          brief: s5Brief,
-          lock,
-          capabilities: DEFAULT_FAKE_CAPABILITIES,
-          client: flakyDeleteClient,
-          clientRequestId: s5Cid1,
-          waitPollTimeoutMs: 25,
-          noProgressTimeoutMs: 60,
-          wallTimeoutMs: 500,
-          now: () => s5Now,
-          sleep: async (ms) => {
-            s5Now += ms;
-          },
-        });
-        expect(s5First.clientRequestId).toBe(s5Cid2);
-        // Attempt 1's project is temporarily stranded, AND its cap metadata MUST be intact!
-        expect(fakeT3.projects.size).toBe(2); // bystander + stranded attempt-1
+        let s5Err: unknown;
+        try {
+          await runChecker({
+            runId: "fs-fixd-caps",
+            runDir: run.runDir,
+            repoRoot: repoDir,
+            role: "reviewer",
+            commitSha: headSha,
+            baseSha,
+            brief: s5Brief,
+            lock,
+            capabilities: DEFAULT_FAKE_CAPABILITIES,
+            client: flakyDeleteClient,
+            clientRequestId: s5Cid1,
+            waitPollTimeoutMs: 25,
+            noProgressTimeoutMs: 60,
+            wallTimeoutMs: 500,
+            now: () => s5Now,
+            sleep: async (ms) => {
+              s5Now += ms;
+            },
+          });
+        } catch (err) {
+          s5Err = err;
+        }
+        expect(s5Err).toBeInstanceOf(CheckerCapCleanupError);
+        expect((s5Err as CheckerCapCleanupError).stopReason).toBe("checker_cleanup_uncertain");
+        // Strictly ZERO retry launches while attempt 1's cleanup is unresolved!
+        expect(fakeT3.launchedThreads.length).toBe(launchesBeforeS5 + 1);
+        expect(fakeT3.projects.size).toBe(2); // bystander + attempt-1
         const midS5 = replayJournal(run.journalPath).state.checkers[s5Cid1]!;
         expect(midS5.status).toBe("capped");
         expect(midS5.capKind).toBe("no_progress");
@@ -3070,10 +3196,33 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
         expect(midS5.capElapsedMs).toBe(60);
         expect(midS5.capLimitMs).toBe(60);
         expect(midS5.cleanedUp).toBe(false);
+        expect(midS5.projectPreserved).toBe(true);
         expect(midS5.cleanupDeferredError).toBe("transient project delete failure");
+        expect(existsSync(midS5.checkoutDir!)).toBe(true);
 
-        // Replay returns cached attempt 2 AND reconciles + deletes attempt 1's stranded project!
-        const s5Replayed = await runChecker({
+        // Resume while attempt 1's project STILL exists -> stops again without force-deleting or retrying!
+        await expect(
+          runChecker({
+            runId: "fs-fixd-caps",
+            runDir: run.runDir,
+            repoRoot: repoDir,
+            role: "reviewer",
+            commitSha: headSha,
+            baseSha,
+            brief: s5Brief,
+            lock,
+            capabilities: DEFAULT_FAKE_CAPABILITIES,
+            client: rawClient,
+            clientRequestId: s5Cid1,
+          }),
+        ).rejects.toThrow(CheckerCapCleanupError);
+        expect(fakeT3.launchedThreads.length).toBe(launchesBeforeS5 + 1);
+        expect(existsSync(midS5.checkoutDir!)).toBe(true);
+
+        // Once project is absent from T3, resume confirms absence via t3_project_list, removes checkout,
+        // marks cleanedUp=true, and runs + completes attempt 2!
+        await rawClient.callTool("t3_project_delete", { projectId: midS5.projectId!, force: true });
+        const s5Resumed = await runChecker({
           runId: "fs-fixd-caps",
           runDir: run.runDir,
           repoRoot: repoDir,
@@ -3086,8 +3235,9 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
           client: rawClient,
           clientRequestId: s5Cid1,
         });
-        expect(s5Replayed.reattached).toBe(true);
-        expect(s5Replayed.clientRequestId).toBe(s5Cid2);
+        expect(s5Resumed.clientRequestId).toBe(s5Cid2);
+        expect(s5Resumed.output).toEqual(validReviewerOut);
+        expect(existsSync(midS5.checkoutDir!)).toBe(false);
         expect([...fakeT3.projects.keys()]).toEqual([bystanderProj.id]);
         const afterS5 = replayJournal(run.journalPath).state.checkers[s5Cid1]!;
         expect(afterS5.cleanedUp).toBe(true);

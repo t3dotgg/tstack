@@ -1471,7 +1471,8 @@ export async function reconcileCappedChecker(
       if (cleanupErr instanceof TokenExpiredError) {
         throw cleanupErr;
       }
-      const allowForceDelete = Boolean(effectiveThreadId) && confirmedInterrupted && !preserveProjectFlag;
+      // General rule: any failed/timed-out cap cleanup marks projectPreserved=true so resume
+      // never force-deletes; cleanup finishes once t3_project_list confirms the project is gone.
       recordDeferredCheckerCleanup(journalPath, runId, clientRequestId, cleanupErr, {
         role: refreshed.role,
         briefId: refreshed.briefId,
@@ -1482,7 +1483,7 @@ export async function reconcileCappedChecker(
         projectId: resolvedProjectId,
         checkoutDir: refreshed.checkoutDir,
         modelSelection: refreshed.modelSelection,
-        projectPreserved: preserveProjectFlag || !allowForceDelete,
+        projectPreserved: true,
       });
     }
   }
@@ -1926,7 +1927,12 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
         }
 
         const persistedForTiming = lookupExistingChecker(journalPath, clientRequestId);
-        const effectiveWaitStartMs = persistedForTiming?.waitStartedAtMs ?? nowFn();
+        // Derive fallback start time from legacy pre-Fix-D checker_started / checker_prepared
+        // timestamps so resuming an older started checker never grants a fresh wall budget.
+        const legacyStartIso = persistedForTiming?.startedAt ?? persistedForTiming?.preparedAt;
+        const legacyStartMs = legacyStartIso ? Date.parse(legacyStartIso) : Number.NaN;
+        const effectiveWaitStartMs =
+          persistedForTiming?.waitStartedAtMs ?? (Number.isFinite(legacyStartMs) ? legacyStartMs : nowFn());
         const persistedLastProgressMs = persistedForTiming?.lastProgressAtMs;
         const persistedLastItemCount = persistedForTiming?.lastItemCount;
 
@@ -2247,8 +2253,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
             });
             cleanedUp = true;
           } catch (err) {
-            const allowForceDelete = Boolean(threadId) && attemptInterrupted && !preserveProjectOnDefer;
-            if (isCapRecovery && !allowForceDelete) {
+            if (isCapRecovery) {
               preserveProjectOnDefer = true;
             }
             cleanupError = err;
@@ -2283,7 +2288,9 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
   await reconcileAllCappedForBaseCid();
   const assertCappedAttemptStopped = (cid: string, fallbackThreadId = ""): void => {
     const rec = lookupExistingChecker(journalPath, cid);
-    if (rec?.status === "capped" && !rec.interrupted && !rec.cleanedUp) {
+    // General rule (uncertain cleanup/recovery): require confirmed cleanup (!rec.cleanedUp stops
+    // with checker_cleanup_uncertain) before launching a retry or advancing.
+    if (rec?.status === "capped" && !rec.cleanedUp) {
       throw new CheckerCapCleanupError({
         role,
         threadId: rec.threadId ?? fallbackThreadId,

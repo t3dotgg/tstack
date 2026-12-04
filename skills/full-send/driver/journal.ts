@@ -208,6 +208,7 @@ export interface CheckerRunRecord {
   readonly lastProgressAtMs?: number;
   readonly lastItemCount?: number;
   readonly preparedAt?: string;
+  readonly startedAt?: string;
   readonly launchDispatched?: boolean;
   readonly projectPreserved?: boolean;
 }
@@ -1132,6 +1133,8 @@ function mergeCheckerRecord(
       ...(prev?.waitStartedAtMs !== undefined ? { waitStartedAtMs: prev.waitStartedAtMs } : {}),
       ...(prev?.lastProgressAtMs !== undefined ? { lastProgressAtMs: prev.lastProgressAtMs } : {}),
       ...(prev?.lastItemCount !== undefined ? { lastItemCount: prev.lastItemCount } : {}),
+      ...(prev?.preparedAt ? { preparedAt: prev.preparedAt } : {}),
+      ...(prev?.startedAt ? { startedAt: prev.startedAt } : {}),
       ...(prev?.projectPreserved === true || p.projectPreserved === true ? { projectPreserved: true } : {}),
       cleanupDeferredError: str("error", "checker cleanup deferred")!,
     };
@@ -1172,6 +1175,7 @@ function mergeCheckerRecord(
       ...(lastProgressAtMs !== undefined ? { lastProgressAtMs } : {}),
       ...(lastItemCount !== undefined ? { lastItemCount } : {}),
       ...(prev?.preparedAt ? { preparedAt: prev.preparedAt } : {}),
+      ...(prev?.startedAt ? { startedAt: prev.startedAt } : {}),
       ...(launchDispatched !== undefined ? { launchDispatched } : {}),
       ...(prev?.projectPreserved === true ? { projectPreserved: true } : {}),
     };
@@ -1205,6 +1209,7 @@ function mergeCheckerRecord(
     entry.type === "checker_prepared" && typeof p.projectId === "string" && p.projectId.length > 0
       ? (prev?.preparedAt ?? entry.ts)
       : prev?.preparedAt;
+  const startedAt = entry.type === "checker_started" ? (prev?.startedAt ?? entry.ts) : prev?.startedAt;
   const launchDispatched =
     entry.type === "checker_started"
       ? true
@@ -1243,6 +1248,7 @@ function mergeCheckerRecord(
     ...(lastProgressAtMs !== undefined ? { lastProgressAtMs } : {}),
     ...(lastItemCount !== undefined ? { lastItemCount } : {}),
     ...(preparedAt ? { preparedAt } : {}),
+    ...(startedAt ? { startedAt } : {}),
     ...(launchDispatched !== undefined ? { launchDispatched } : {}),
     ...(prev?.projectPreserved === true || p.projectPreserved === true ? { projectPreserved: true } : {}),
   };

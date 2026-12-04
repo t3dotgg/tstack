@@ -1387,6 +1387,11 @@ export async function waitWithStallDetection(
     if (inspection.itemCount !== undefined) {
       if (lastObservedItemCount === undefined) {
         lastObservedItemCount = inspection.itemCount;
+        // Items beyond the initial launch prompt (> 1) mean real progress already occurred
+        // before the first poll; reset lastProgressAt so we never cut the no-progress window short.
+        if (inspection.itemCount > 1) {
+          lastProgressAt = now();
+        }
         params.onProgress?.({ itemCount: lastObservedItemCount, observedAtMs: lastProgressAt });
       } else if (inspection.itemCount > lastObservedItemCount) {
         lastObservedItemCount = inspection.itemCount;

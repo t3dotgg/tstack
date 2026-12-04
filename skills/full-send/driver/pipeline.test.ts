@@ -5685,8 +5685,10 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       {
         const s5StateDir = join(caseDir, "state-s5-cached-review-drain");
         const s5PrClient = new FakePrClient();
+        let s5MergeCalls = 0;
         const s5Merge: MergeRunner = {
           async mergePr(input) {
+            s5MergeCalls += 1;
             if (s5PrClient.pr) {
               s5PrClient.pr = { ...s5PrClient.pr, state: "MERGED", mergeCommitSha: mergeSha };
             }
@@ -5735,40 +5737,38 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
               return rawMcp.callTool<T>(name, args);
             },
           };
-          await expect(
-            runPipeline(s5Init.runId, {
-              stateDir: s5StateDir,
-              mcpUrl: fake.mcpUrl,
-              token: fake.token,
-              client: flakyDeleteMcp,
-              issueFiler: new InMemoryIssueFiler(),
-              prClient: s5PrClient,
-              mergeRunner: s5Merge,
-              pushBranch: () => undefined,
-              proofRunner: () => ({ passed: true, commands: ["true"], summary: "ok" }),
-              sweepRunner: () => ({ status: "skipped" as const, reason: "no contract" }),
-              integrityScanner: () => ({ flags: [] }),
-              waitPollTimeoutMs: 25,
-              checkerNoProgressTimeoutMs: 60,
-              checkerWallTimeoutMs: 120,
-              nowMsFn: () => s5Now,
-              sleepMsFn: async (ms: number) => {
-                s5Now += ms;
-              },
-              ciPollIntervalMs: 0,
-              onCheckpoint: (pt) => {
-                // Crash AFTER review_loop_approved is recorded so resume hits the review cache and bypasses runChecker!
-                if (pt === "after_stage:review") throw new Error("Simulated crash after cached review approval");
-              },
-            }),
-          ).rejects.toThrow(/Simulated crash after cached review approval/u);
-
-          // Confirm attempt 1's reviewer project is currently stranded AND review is already cached!
+          // T-c5555ca0 + General Rule: cleanup delete failure MUST stop the pipeline immediately with
+          // checker_cleanup_uncertain (zero review approval, zero merges, project & checkout preserved)!
+          const stoppedUncertain = await runPipeline(s5Init.runId, {
+            stateDir: s5StateDir,
+            mcpUrl: fake.mcpUrl,
+            token: fake.token,
+            client: flakyDeleteMcp,
+            issueFiler: new InMemoryIssueFiler(),
+            prClient: s5PrClient,
+            mergeRunner: s5Merge,
+            pushBranch: () => undefined,
+            proofRunner: () => ({ passed: true, commands: ["true"], summary: "ok" }),
+            sweepRunner: () => ({ status: "skipped" as const, reason: "no contract" }),
+            integrityScanner: () => ({ flags: [] }),
+            waitPollTimeoutMs: 25,
+            checkerNoProgressTimeoutMs: 60,
+            checkerWallTimeoutMs: 120,
+            nowMsFn: () => s5Now,
+            sleepMsFn: async (ms: number) => {
+              s5Now += ms;
+            },
+            ciPollIntervalMs: 0,
+          });
+          expect(stoppedUncertain.status).toBe("stopped");
+          expect(stoppedUncertain.runStopped?.stopReason).toBe("checker_cleanup_uncertain");
+          expect(stoppedUncertain.completedStages).not.toContain("review");
+          expect(s5MergeCalls).toBe(0);
           expect(fake.projects.size).toBe(2); // proj-fixd + stranded capped attempt 1
           const midS5 = replayJournal(s5Init.runPaths.journalPath).state;
-          expect(midS5.completedStages).toContain("review");
-          const strandedRec = Object.values(midS5.checkers).find((c) => c.status === "capped");
-          expect(strandedRec?.cleanedUp).toBe(false);
+          const strandedRec = Object.values(midS5.checkers).find((c) => c.status === "capped")!;
+          expect(strandedRec.cleanedUp).toBe(false);
+          expect(strandedRec.projectPreserved).toBe(true);
 
           // Also replace the journaled lockSha256 with the exact pre-Fix-D lock.json digest (without checkerCaps)
           // to prove saved pre-Fix-D runs upgrade cleanly on resume!
@@ -5786,8 +5786,29 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
             "utf8",
           );
 
-          // Resume with healthy client: MUST accept the legacy lockSha256 upgrade, drain the stranded capped
-          // project BEFORE bypassing runChecker via the review cache, and complete to MERGED!
+          // Resuming while the preserved project STILL exists MUST stop again with checker_cleanup_uncertain and zero merges!
+          const stoppedAgain = await runPipeline(s5Init.runId, {
+            stateDir: s5StateDir,
+            mcpUrl: fake.mcpUrl,
+            token: fake.token,
+            client: rawMcp,
+            issueFiler: new InMemoryIssueFiler(),
+            prClient: s5PrClient,
+            mergeRunner: s5Merge,
+            pushBranch: () => undefined,
+            proofRunner: () => ({ passed: true, commands: ["true"], summary: "ok" }),
+            sweepRunner: () => ({ status: "skipped" as const, reason: "no contract" }),
+            integrityScanner: () => ({ flags: [] }),
+            ciPollIntervalMs: 0,
+          });
+          expect(stoppedAgain.status).toBe("stopped");
+          expect(stoppedAgain.runStopped?.stopReason).toBe("checker_cleanup_uncertain");
+          expect(s5MergeCalls).toBe(0);
+          expect(fake.projects.has(strandedRec.projectId!)).toBe(true);
+
+          // Once the project is confirmed absent from T3, resume treats cleanup as done, removes checkout,
+          // runs attempt 2, and completes to MERGED (strictly 1 merge call)!
+          await rawMcp.callTool("t3_project_delete", { projectId: strandedRec.projectId!, force: true });
           const doneS5 = await runPipeline(s5Init.runId, {
             stateDir: s5StateDir,
             mcpUrl: fake.mcpUrl,
@@ -5803,9 +5824,63 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
             ciPollIntervalMs: 0,
           });
           expect(doneS5.status).toBe("completed");
+          expect(s5MergeCalls).toBe(1);
           expect([...fake.projects.keys()]).toEqual(["proj-fixd"]);
-          const cleanedRec = doneS5.checkers[strandedRec!.clientRequestId]!;
+          const cleanedRec = doneS5.checkers[strandedRec.clientRequestId]!;
           expect(cleanedRec.cleanedUp).toBe(true);
+
+          // R4 #3: Confirmed deletion (cleanedUp: true) is terminal even if interrupt failed earlier ->
+          // prepareDetachedResume MUST return ready: false instead of spawning endless cleanup workers!
+          const { prepareDetachedResume } = await import("./pipeline.ts");
+          const { appendNextJournalEntry } = await import("./journal.ts");
+          appendNextJournalEntry(s5Init.runPaths.journalPath, {
+            runId: s5Init.runId,
+            type: "checker_capped",
+            stage: "review",
+            transitionId: `${s5Init.runId}:checker:capped:failed-int-after-delete`,
+            payload: {
+              role: cleanedRec.role,
+              briefId: cleanedRec.briefId,
+              briefSha256: cleanedRec.briefSha256,
+              requestSha256: cleanedRec.requestSha256 ?? "",
+              baseSha: cleanedRec.baseSha ?? baseSha,
+              commitSha: cleanedRec.commitSha,
+              clientRequestId: cleanedRec.clientRequestId,
+              projectId: cleanedRec.projectId,
+              checkoutDir: cleanedRec.checkoutDir,
+              threadId: cleanedRec.threadId,
+              modelSelection: cleanedRec.modelSelection,
+              attempt: 1,
+              capKind: "no_progress",
+              elapsedMs: 60,
+              capMs: 60,
+              interrupted: false,
+              interruptError: "thread already deleted with project",
+              error: "capped",
+            },
+          });
+          appendNextJournalEntry(s5Init.runPaths.journalPath, {
+            runId: s5Init.runId,
+            type: "checker_cleaned_up",
+            stage: "review",
+            transitionId: `${s5Init.runId}:checker:cleaned:terminal`,
+            payload: {
+              role: cleanedRec.role,
+              briefId: cleanedRec.briefId,
+              briefSha256: cleanedRec.briefSha256,
+              requestSha256: cleanedRec.requestSha256 ?? "",
+              baseSha: cleanedRec.baseSha ?? baseSha,
+              commitSha: cleanedRec.commitSha,
+              clientRequestId: cleanedRec.clientRequestId,
+              projectId: cleanedRec.projectId,
+              checkoutDir: cleanedRec.checkoutDir,
+              modelSelection: cleanedRec.modelSelection,
+            },
+          });
+          const prep = prepareDetachedResume(s5Init.runId, s5StateDir);
+          expect(prep.ready).toBe(false);
+          expect(prep.state.checkers[cleanedRec.clientRequestId]?.interrupted).toBe(false);
+          expect(prep.state.checkers[cleanedRec.clientRequestId]?.cleanedUp).toBe(true);
 
           // R3 #2 (TOCTOU lock-digest check): swapping lock.json back to matching legacy bytes DURING
           // preflight's orchestrator_capabilities RPC MUST NOT approve a modified lock that preflight parsed!
@@ -5828,7 +5903,6 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
             mcpUrl: fake.mcpUrl,
             mode: "full",
           });
-          const { appendNextJournalEntry } = await import("./journal.ts");
           appendNextJournalEntry(toctouInit.runPaths.journalPath, {
             runId: toctouInit.runId,
             type: "transition_completed",
@@ -5839,7 +5913,6 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
           const toctouClient = {
             async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
               if (name === "orchestrator_capabilities") {
-                // Restore the original unmodified lock AFTER preflight already read the mutated lock!
                 writeFileSync(tempLockPath, goodLockText, "utf8");
               }
               return rawMcp.callTool<T>(name, args);
@@ -5861,154 +5934,6 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
               ciPollIntervalMs: 0,
             }),
           ).rejects.toThrow(/Lock file digest changed since preflight/u);
-
-          // R3 #3: A completed run with a still-stranded capped project MUST reconcile and delete that
-          // project when resumed, even though status is already 'completed'!
-          const doneCleanupDir = join(caseDir, "state-completed-capped-cleanup");
-          const donePrClient = new FakePrClient();
-          const doneMerge: MergeRunner = {
-            async mergePr(input) {
-              if (donePrClient.pr) {
-                donePrClient.pr = { ...donePrClient.pr, state: "MERGED", mergeCommitSha: mergeSha };
-              }
-              return { merged: true, mergeCommitSha: mergeSha, method: input.method, alreadyMerged: false };
-            },
-          };
-          let cNow = 1_800_000_000_000;
-          fake.clearFaults();
-          fake.injectFault("t3_thread_wait", {
-            kind: "wait_timeout",
-            remaining: 50,
-            match: (args, thread) => {
-              if (thread?.title.includes("reviewer") && !thread.title.endsWith("-a2")) {
-                cNow += Number(args.timeoutMs ?? 25);
-                return true;
-              }
-              return false;
-            },
-          });
-          const doneInit = initializeRun({
-            requestBytes: Buffer.from("Completed run with deferred capped cleanup.\n", "utf8"),
-            repoRoot: repoDir,
-            repoSlug: "BrettHamlin/tstack",
-            baseSha,
-            baseBranch: "main",
-            proofCommands: ["true"],
-            projectId: "proj-fixd",
-            stateDir: doneCleanupDir,
-            mcpUrl: fake.mcpUrl,
-            mode: "full",
-          });
-          // Fail EVERY delete of attempt 1's reviewer project throughout the initial run so it finishes
-          // 'completed' with attempt 1's project still stranded!
-          let strandedProjId: string | undefined;
-          const persistentDeleteOutageClient = {
-            async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
-              if (name === "t3_project_delete") {
-                const pid = String(args.projectId ?? "");
-                if (
-                  strandedProjId === pid ||
-                  (!strandedProjId && fake.launchedThreads.some((t) => t.projectId === pid && t.title.includes("reviewer") && !t.title.endsWith("-a2")))
-                ) {
-                  strandedProjId = pid;
-                  throw new Error("persistent delete outage during initial run");
-                }
-              }
-              return rawMcp.callTool<T>(name, args);
-            },
-          };
-          const finishedWithLeak = await runPipeline(doneInit.runId, {
-            stateDir: doneCleanupDir,
-            mcpUrl: fake.mcpUrl,
-            token: fake.token,
-            client: persistentDeleteOutageClient,
-            issueFiler: new InMemoryIssueFiler(),
-            prClient: donePrClient,
-            mergeRunner: doneMerge,
-            pushBranch: () => undefined,
-            proofRunner: () => ({ passed: true, commands: ["true"], summary: "ok" }),
-            sweepRunner: () => ({ status: "skipped" as const, reason: "no contract" }),
-            integrityScanner: () => ({ flags: [] }),
-            waitPollTimeoutMs: 25,
-            checkerNoProgressTimeoutMs: 60,
-            checkerWallTimeoutMs: 120,
-            nowMsFn: () => cNow,
-            sleepMsFn: async (ms: number) => {
-              cNow += ms;
-            },
-            ciPollIntervalMs: 0,
-          });
-          expect(finishedWithLeak.status).toBe("completed");
-          expect(strandedProjId).toBeDefined();
-          expect(fake.projects.has(strandedProjId!)).toBe(true);
-          // Resuming the already-completed run MUST reconcile and delete the stranded capped project!
-          const reconciledCompleted = await runPipeline(doneInit.runId, {
-            stateDir: doneCleanupDir,
-            mcpUrl: fake.mcpUrl,
-            token: fake.token,
-            client: rawMcp,
-            issueFiler: new InMemoryIssueFiler(),
-            prClient: donePrClient,
-            mergeRunner: doneMerge,
-            pushBranch: () => undefined,
-            ciPollIntervalMs: 0,
-          });
-          expect(reconciledCompleted.status).toBe("completed");
-          expect(fake.projects.has(strandedProjId!)).toBe(false);
-          expect([...fake.projects.keys()]).toEqual(["proj-fixd"]);
-
-          // R4 #3: Confirmed deletion (cleanedUp: true) is terminal even if interrupt failed earlier ->
-          // prepareDetachedResume MUST return ready: false instead of spawning endless cleanup workers!
-          const { prepareDetachedResume } = await import("./pipeline.ts");
-          const cappedRec = Object.values(reconciledCompleted.checkers).find((c) => c.status === "capped")!;
-          appendNextJournalEntry(doneInit.runPaths.journalPath, {
-            runId: doneInit.runId,
-            type: "checker_capped",
-            stage: "review",
-            transitionId: `${doneInit.runId}:checker:capped:failed-int-after-delete`,
-            payload: {
-              role: cappedRec.role,
-              briefId: cappedRec.briefId,
-              briefSha256: cappedRec.briefSha256,
-              requestSha256: cappedRec.requestSha256 ?? "",
-              baseSha: cappedRec.baseSha ?? baseSha,
-              commitSha: cappedRec.commitSha,
-              clientRequestId: cappedRec.clientRequestId,
-              projectId: cappedRec.projectId,
-              checkoutDir: cappedRec.checkoutDir,
-              threadId: cappedRec.threadId,
-              modelSelection: cappedRec.modelSelection,
-              attempt: 1,
-              capKind: "no_progress",
-              elapsedMs: 60,
-              capMs: 60,
-              interrupted: false,
-              interruptError: "thread already deleted with project",
-              error: "capped",
-            },
-          });
-          appendNextJournalEntry(doneInit.runPaths.journalPath, {
-            runId: doneInit.runId,
-            type: "checker_cleaned_up",
-            stage: "review",
-            transitionId: `${doneInit.runId}:checker:cleaned:terminal`,
-            payload: {
-              role: cappedRec.role,
-              briefId: cappedRec.briefId,
-              briefSha256: cappedRec.briefSha256,
-              requestSha256: cappedRec.requestSha256 ?? "",
-              baseSha: cappedRec.baseSha ?? baseSha,
-              commitSha: cappedRec.commitSha,
-              clientRequestId: cappedRec.clientRequestId,
-              projectId: cappedRec.projectId,
-              checkoutDir: cappedRec.checkoutDir,
-              modelSelection: cappedRec.modelSelection,
-            },
-          });
-          const prep = prepareDetachedResume(doneInit.runId, doneCleanupDir);
-          expect(prep.ready).toBe(false);
-          expect(prep.state.checkers[cappedRec.clientRequestId]?.interrupted).toBe(false);
-          expect(prep.state.checkers[cappedRec.clientRequestId]?.cleanedUp).toBe(true);
         } finally {
           await rawMcp.close();
         }
