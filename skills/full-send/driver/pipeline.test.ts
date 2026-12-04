@@ -3243,4 +3243,293 @@ sys.exit(2)
       fakeT3.stop();
     }
   });
+
+  test("Fix F (pipeline — pre-merge oscillation and CI deadline boundaries)", async () => {
+    const caseDir = join(tmpDir, "fix-f-deadlines");
+    const repoDir = join(caseDir, "repo");
+    const baseSha = initGitRepo(repoDir);
+    runGit(["checkout", "-b", "feat/fix-f-deadlines"], repoDir);
+    const headSha = commitFile(repoDir, "doc.md", "docs deadlines\n", "docs deadlines");
+    const fakeT3 = startFakeT3Server({
+      outputHandler: (args) => {
+        const title = String(args.title ?? "");
+        if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+          return { status: "no_contract", oracle_command: null, rules: [], reason: "Docs only." };
+        }
+        return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: headSha, findings: [] };
+      },
+    });
+    const basePrClient: PrClient = {
+      ...new FakePrClient(),
+      async findExistingPr() {
+        return null;
+      },
+      async createPr(input) {
+        return { number: 9, url: `https://github.com/${input.repo}/pull/9`, state: "OPEN", headSha };
+      },
+      async updatePr(input) {
+        return { number: input.number, url: `https://github.com/${input.repo}/pull/${input.number}`, state: "OPEN", headSha };
+      },
+      async getPr(query) {
+        return { number: query.number, url: `https://github.com/${query.repo}/pull/${query.number}`, state: "OPEN", headSha };
+      },
+      async getChecksPolicy(): Promise<RepoChecksPolicy> {
+        return { requiredChecks: [], requiredPolicyResolved: true, actionsEnabled: false, activeWorkflowCount: 0 };
+      },
+      async getCheckRuns(query): Promise<PrChecksSnapshot> {
+        return evaluateStatusCheckRollup(
+          [{ name: "ci", status: "COMPLETED", conclusion: "SUCCESS" }],
+          query.headSha,
+          query.headSha,
+          { mergeStateStatus: "CLEAN" },
+        );
+      },
+    };
+    try {
+      // 1. Repeated pre-merge pending / ci_wait green oscillation stops at shared revalidation deadline.
+      const stateOsc = join(caseDir, "state-osc");
+      const initOsc = initializeRun({
+        requestBytes: Buffer.from("Oscillation deadline.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/osc-repo",
+        baseSha,
+        baseBranch: "main",
+        proofCommands: ["true"],
+        projectId: "proj-osc",
+        stateDir: stateOsc,
+        mcpUrl: fakeT3.mcpUrl,
+        mode: "full",
+      });
+      let oscClock = 5_000_000;
+      let oscInMerge = false;
+      const oscStopped = await runPipeline(initOsc.runId, {
+        stateDir: stateOsc,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        issueFiler: new InMemoryIssueFiler(),
+        prClient: {
+          ...basePrClient,
+          async getCheckRuns(query): Promise<PrChecksSnapshot> {
+            if (oscInMerge) {
+              return evaluateStatusCheckRollup(
+                [{ name: "flapping", status: "IN_PROGRESS", conclusion: null }],
+                query.headSha,
+                query.headSha,
+                { mergeStateStatus: "BLOCKED" },
+              );
+            }
+            return basePrClient.getCheckRuns(query);
+          },
+        },
+        mergeRunner: {
+          async mergePr() {
+            throw new Error("must not merge while pre-merge revalidation oscillates pending");
+          },
+        },
+        pushBranch: () => undefined,
+        buildRunner: () => ({ headSha, branch: "feat/fix-f-deadlines", baseBranch: "main" }),
+        integrityScanner: () => ({ flags: [] }),
+        onCheckpoint: (pt) => {
+          if (pt === "before_stage:merge" || pt === "after_stage:ci_wait") oscInMerge = true;
+          if (pt === "before_stage:ci_wait") oscInMerge = false;
+        },
+        nowMsFn: () => oscClock,
+        sleepMsFn: async (ms) => {
+          oscClock += ms;
+        },
+        ciPollIntervalMs: 10_000,
+        emptyChecksGraceMs: 60_000,
+        ciTimeoutMs: 30_000,
+      });
+      expect(oscStopped.status).toBe("stopped");
+      expect(oscStopped.runStopped?.stopReason).toBe("ci_wait_timeout");
+      expect(oscClock).toBe(5_030_000);
+
+      // 2. Pre-merge recheck finishing after shared deadline stops instead of merging.
+      const stateLateFinish = join(caseDir, "state-late-finish");
+      const initLateFinish = initializeRun({
+        requestBytes: Buffer.from("Slow pre-merge check.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/slow-reval",
+        baseSha,
+        baseBranch: "main",
+        proofCommands: ["true"],
+        projectId: "proj-slow-reval",
+        stateDir: stateLateFinish,
+        mcpUrl: fakeT3.mcpUrl,
+        mode: "full",
+      });
+      let slowClock = 5_500_000;
+      let slowInMerge = false;
+      let slowRevalCount = 0;
+      const slowStopped = await runPipeline(initLateFinish.runId, {
+        stateDir: stateLateFinish,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        issueFiler: new InMemoryIssueFiler(),
+        prClient: {
+          ...basePrClient,
+          async getCheckRuns(query): Promise<PrChecksSnapshot> {
+            if (slowInMerge) {
+              slowRevalCount += 1;
+              if (slowRevalCount === 1) {
+                return evaluateStatusCheckRollup(
+                  [{ name: "late", status: "IN_PROGRESS", conclusion: null }],
+                  query.headSha,
+                  query.headSha,
+                  { mergeStateStatus: "BLOCKED" },
+                );
+              }
+              slowClock += 15_000;
+            }
+            return basePrClient.getCheckRuns(query);
+          },
+        },
+        mergeRunner: {
+          async mergePr() {
+            throw new Error("must not merge when pre-merge check finishes past revalidation deadline");
+          },
+        },
+        pushBranch: () => undefined,
+        buildRunner: () => ({ headSha, branch: "feat/fix-f-deadlines", baseBranch: "main" }),
+        integrityScanner: () => ({ flags: [] }),
+        onCheckpoint: (pt) => {
+          if (pt === "before_stage:merge" || pt === "after_stage:ci_wait") slowInMerge = true;
+          if (pt === "before_stage:ci_wait") slowInMerge = false;
+        },
+        nowMsFn: () => slowClock,
+        sleepMsFn: async (ms) => {
+          slowClock += ms;
+        },
+        ciPollIntervalMs: 10_000,
+        emptyChecksGraceMs: 60_000,
+        ciTimeoutMs: 20_000,
+      });
+      expect(slowStopped.status).toBe("stopped");
+      expect(slowStopped.runStopped?.stopReason).toBe("ci_wait_timeout");
+      expect(slowClock).toBe(5_525_000);
+
+      // 3. Policy lookup returning at deadline stops with zero getCheckRuns calls.
+      const stateSlowPolicy = join(caseDir, "state-slow-policy");
+      const initSlowPolicy = initializeRun({
+        requestBytes: Buffer.from("Slow policy at deadline.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/slow-policy",
+        baseSha,
+        baseBranch: "main",
+        proofCommands: ["true"],
+        projectId: "proj-slow-pol",
+        stateDir: stateSlowPolicy,
+        mcpUrl: fakeT3.mcpUrl,
+        mode: "full",
+      });
+      let slowPolClock = 7_000_000;
+      let slowPolCheckCalls = 0;
+      const slowPolStopped = await runPipeline(initSlowPolicy.runId, {
+        stateDir: stateSlowPolicy,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        issueFiler: new InMemoryIssueFiler(),
+        prClient: {
+          ...basePrClient,
+          async getChecksPolicy(): Promise<RepoChecksPolicy> {
+            slowPolClock += 10_000;
+            return { requiredChecks: [], requiredPolicyResolved: true, actionsEnabled: false, activeWorkflowCount: 0 };
+          },
+          async getCheckRuns(query): Promise<PrChecksSnapshot> {
+            slowPolCheckCalls += 1;
+            return basePrClient.getCheckRuns(query);
+          },
+        },
+        mergeRunner: {
+          async mergePr() {
+            throw new Error("must not merge when policy lookup returns at deadline");
+          },
+        },
+        pushBranch: () => undefined,
+        buildRunner: () => ({ headSha, branch: "feat/fix-f-deadlines", baseBranch: "main" }),
+        integrityScanner: () => ({ flags: [] }),
+        nowMsFn: () => slowPolClock,
+        sleepMsFn: async (ms) => {
+          slowPolClock += ms;
+        },
+        ciPollIntervalMs: 1_000,
+        emptyChecksGraceMs: 60_000,
+        ciTimeoutMs: 10_000,
+      });
+      expect(slowPolStopped.status).toBe("stopped");
+      expect(slowPolStopped.runStopped?.stopReason).toBe("ci_wait_timeout");
+      expect(slowPolCheckCalls).toBe(0);
+
+      // 4. Revalidation check returning at shared deadline stops with zero merge-reentry getPr calls.
+      const stateReentry = join(caseDir, "state-reentry-deadline");
+      const initReentry = initializeRun({
+        requestBytes: Buffer.from("Revalidation at shared deadline.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/reentry-dl",
+        baseSha,
+        baseBranch: "main",
+        proofCommands: ["true"],
+        projectId: "proj-reentry",
+        stateDir: stateReentry,
+        mcpUrl: fakeT3.mcpUrl,
+        mode: "full",
+      });
+      let reentryClock = 8_000_000;
+      let inMergeStage = false;
+      let sawPreMergePending = false;
+      let mergeGetPrCalls = 0;
+      const reentryStopped = await runPipeline(initReentry.runId, {
+        stateDir: stateReentry,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        issueFiler: new InMemoryIssueFiler(),
+        prClient: {
+          ...basePrClient,
+          async getPr(query) {
+            if (inMergeStage) mergeGetPrCalls += 1;
+            return basePrClient.getPr(query);
+          },
+          async getCheckRuns(query): Promise<PrChecksSnapshot> {
+            if (inMergeStage && !sawPreMergePending) {
+              sawPreMergePending = true;
+              return evaluateStatusCheckRollup(
+                [{ name: "late", status: "IN_PROGRESS", conclusion: null }],
+                query.headSha,
+                query.headSha,
+                { mergeStateStatus: "BLOCKED" },
+              );
+            }
+            if (sawPreMergePending) {
+              reentryClock = 8_010_000;
+            }
+            return basePrClient.getCheckRuns(query);
+          },
+        },
+        mergeRunner: {
+          async mergePr() {
+            throw new Error("must not merge when revalidation check returns at shared deadline");
+          },
+        },
+        pushBranch: () => undefined,
+        buildRunner: () => ({ headSha, branch: "feat/fix-f-deadlines", baseBranch: "main" }),
+        integrityScanner: () => ({ flags: [] }),
+        onCheckpoint: (pt) => {
+          if (pt === "before_stage:merge") inMergeStage = true;
+        },
+        nowMsFn: () => reentryClock,
+        sleepMsFn: async (ms) => {
+          reentryClock += ms;
+        },
+        ciPollIntervalMs: 1_000,
+        emptyChecksGraceMs: 60_000,
+        ciTimeoutMs: 10_000,
+      });
+      expect(reentryStopped.status).toBe("stopped");
+      expect(reentryStopped.runStopped?.stopReason).toBe("ci_wait_timeout");
+      expect(mergeGetPrCalls).toBe(2);
+    } finally {
+      fakeT3.stop();
+    }
+  });
 });
