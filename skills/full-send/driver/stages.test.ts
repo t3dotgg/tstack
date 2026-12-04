@@ -2325,13 +2325,13 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
         if (res.status !== "skipped_no_contract") throw new Error("expected skipped_no_contract");
         expect(res.arbitrated).toBe(true);
         expect(res.skipReason).toContain("Request only updates README prose (category 1 docs/prose).");
-        const { CONTRACT_VS_NO_CONTRACT_RULE_LINES } = await import("./brief.ts");
+        const expectedContractRule =
+          '- **Contract vs. no-contract rule:** A change has a contract (`status: "contract"`) if you can name its inputs and expected outputs or observable effects — **even when no entry point exists yet** (in that case, define one in `entry_point`).';
+        const expectedNoContractRule =
+          '- Return `status: "no_contract"` **ONLY** for: (1) docs or prose, (2) pure config or formatting, or (3) one-line edits with no behavior change. Every other behavioral change has a contract.';
         for (const msg of [seenMessages.a, seenMessages.b, seenMessages.arbiter]) {
-          for (const ruleLine of CONTRACT_VS_NO_CONTRACT_RULE_LINES) {
-            expect(msg).toContain(ruleLine);
-          }
-          expect(msg).toContain("even when no entry point exists yet");
-          expect(msg).toContain("(1) docs or prose, (2) pure config or formatting, or (3) one-line edits with no behavior change");
+          expect(msg).toContain(expectedContractRule);
+          expect(msg).toContain(expectedNoContractRule);
         }
         expect(seenMessages.arbiter).toContain("Key Contract vs. No-Contract Split Arbitration");
         expect(seenMessages.arbiter).not.toContain("Unverified Builder Claims");

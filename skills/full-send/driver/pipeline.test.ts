@@ -2017,6 +2017,7 @@ sys.exit(2)
       });
       expect(issueCreateCount).toBe(1);
       expect(stalledOnB.status).toBe("stopped");
+      expect(stalledOnB.runStopped?.stage).toBe("review");
       expect(stalledOnB.runStopped?.stopReason).toBe("stalled_on_approval");
       // Replacement SHA B MUST NOT have been pushed before review approval!
       expect(pushedShas).toEqual([shaA]);
@@ -4633,6 +4634,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       const prClient = new FakePrClient();
       const mergeRunner = makeFakeMerge(prClient);
       const proofHeadsSeen: string[] = [];
+      const proofCommandsSeen: Array<ReadonlyArray<string>> = [];
       const seenSweepConfigs: Array<{ dir: string; newCmd: string } | undefined> = [];
       let ciTimeoutOnce = true;
       const origGetCheckRuns = prClient.getCheckRuns.bind(prClient);
@@ -4713,6 +4715,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
               };
             }
             proofHeadsSeen.push(ctx.headSha);
+            proofCommandsSeen.push([...ctx.commands]);
             if (ctx.headSha === r4Sha1) {
               return { passed: false, commands: ctx.commands, summary: "fail on sha1", failureReason: "fail on sha1" };
             }
@@ -4754,6 +4757,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         expect(stopB.runStopped?.stopReason).toBe("proof_fix_limit_reached");
         expect(stopB.proofCommands).toEqual(["bun test"]);
         expect(proofHeadsSeen).toEqual([r4Sha1]);
+        expect(proofCommandsSeen).toEqual([["bun test"]]);
 
         // Step C: CLI `resume --extend-limit 1` -> fixes r4Sha1->r4Sha2 WITHOUT re-running r4Sha1 -> proof passes -> hits grade_config_required!
         expect(
@@ -4765,6 +4769,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         const stopC = replayJournal(init.runPaths.journalPath).state;
         expect(stopC.runStopped?.stopReason).toBe("grade_config_required");
         expect(proofHeadsSeen).toEqual([r4Sha1, r4Sha2]);
+        expect(proofCommandsSeen).toEqual([["bun test"], ["bun test"]]);
 
         // Step D: CLI `resume --grade-mode ... --grade-runner ... --grade-inputs ...` runs REAL KeytoolGrader -> passes -> hits sweep_adapter_required!
         expect(
@@ -4796,12 +4801,24 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         const realGradeRec = stopD.grades.find((g) => g.headSha === r4Sha2 && g.status === "passed");
         expect(realGradeRec?.backend).toBe("local");
         expect(typeof realGradeRec?.receiptPath).toBe("string");
+        const { createHash } = await import("node:crypto");
+        const expectedInputsSha = createHash("sha256")
+          .update(
+            JSON.stringify([
+              ["core", "R1", '{"n":3}'],
+              ["core", "R1", '{"n":7}'],
+            ]),
+            "utf8",
+          )
+          .digest("hex");
         const realReceipt = JSON.parse(readFileSync(realGradeRec!.receiptPath!, "utf8")) as {
           accepted: boolean;
           commit_sha: string;
+          inputs_sha256: string;
         };
         expect(realReceipt.accepted).toBe(true);
         expect(realReceipt.commit_sha).toBe(r4Sha2);
+        expect(realReceipt.inputs_sha256).toBe(expectedInputsSha);
 
         // Step E: CLI `resume --sweep-dir ... --sweep-new-cmd ...` persists sweepConfig -> sweep passes -> review approves -> hits ci_wait_timeout!
         expect(

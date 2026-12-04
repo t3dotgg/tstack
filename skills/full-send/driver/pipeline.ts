@@ -2347,6 +2347,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       | { readonly ok: true; readonly headSha: string; readonly claims?: ReadonlyArray<string> }
       | { readonly ok: false; readonly stoppedState: ReplayedRunState }
     > => {
+      currentStage = "review";
       const state = replayJournal(runPaths.journalPath).state;
       if (state.reviewLoop?.approved && state.reviewLoop.approved.headSha === targetHeadSha) {
         if (!state.completedStages.includes("review")) {
@@ -2499,6 +2500,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       branch: string,
       baseBranch: string,
     ): Promise<PullRequestInfo> => {
+      currentStage = "pr";
       await opts.onCheckpoint?.("before_stage:pr");
       const current = replayJournal(runPaths.journalPath).state;
       // Publication boundary invariant: NEVER push or publish a commit without an APPROVED review on that exact SHA.
