@@ -1276,6 +1276,7 @@ export async function waitWithStallDetection(
     }
     const waitStatus = readOptionalTrimmedString(waited.status);
     const elapsedMs = now() - waitStarted;
+    const inspectStartedAt = now();
     let inspection: ThreadReadInspection = { pendingRequestCount: 0, inspected: false };
     try {
       inspection = await raceInspectWithBudget(inspectThreadStallState(client, params.threadId, activeRunId));
@@ -1340,6 +1341,56 @@ export async function waitWithStallDetection(
         params.onProgress?.({ itemCount: lastObservedItemCount, observedAtMs: lastProgressAt });
       } else if (inspection.itemCount > lastObservedItemCount) {
         lastObservedItemCount = inspection.itemCount;
+        lastProgressAt = now();
+        params.onProgress?.({ itemCount: lastObservedItemCount, observedAtMs: lastProgressAt });
+      }
+    }
+
+    // General rule (S1): never declare no_progress from an activity sample whose read started
+    // BEFORE the no-progress deadline (its snapshot could predate an item emitted before expiry).
+    // Take one fresh sample started at/after the deadline (within wall budget) before capping.
+    if (
+      noProgressTimeoutMs !== undefined &&
+      now() >= lastProgressAt + noProgressTimeoutMs &&
+      inspectStartedAt < lastProgressAt + noProgressTimeoutMs
+    ) {
+      checkWallCap();
+      let freshInspect: ThreadReadInspection = { pendingRequestCount: 0, inspected: false };
+      try {
+        freshInspect = await raceInspectWithBudget(inspectThreadStallState(client, params.threadId, activeRunId));
+      } catch (inspectErr) {
+        if (
+          inspectErr instanceof TokenExpiredError ||
+          inspectErr instanceof WaitAbortedError ||
+          inspectErr instanceof CheckerCapExceededError
+        ) {
+          throw inspectErr;
+        }
+      }
+      checkWallCap();
+      const freshStatus = freshInspect.runStatus ?? freshInspect.threadStatus;
+      if (freshInspect.pendingRequestCount > 0 || freshStatus === "waiting") {
+        const countText =
+          freshInspect.pendingRequestCount > 0
+            ? `${freshInspect.pendingRequestCount} pending request(s)`
+            : `thread status '${freshStatus}'`;
+        throw new ThreadStalledError({
+          stopReason: "stalled_on_approval",
+          threadId: params.threadId,
+          runId: activeRunId,
+          pendingRequestCount: freshInspect.pendingRequestCount,
+          threadStatus: freshStatus,
+          stage: params.stage,
+          question:
+            `Thread '${params.threadId}'${stageLabel} is stalled waiting for user/approval input (${countText}). ` +
+            `Approve or answer the pending prompt in T3 Code, then run \`fullsend resume <run-id>\`.`,
+        });
+      }
+      if (
+        freshInspect.itemCount !== undefined &&
+        (lastObservedItemCount === undefined || freshInspect.itemCount > lastObservedItemCount)
+      ) {
+        lastObservedItemCount = freshInspect.itemCount;
         lastProgressAt = now();
         params.onProgress?.({ itemCount: lastObservedItemCount, observedAtMs: lastProgressAt });
       }

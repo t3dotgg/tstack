@@ -2329,6 +2329,53 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
           expect(waitCalls).toBe(2);
         }
 
+        // S1c-straddle (R4 #1): An activity read started BEFORE the no_progress deadline that returns
+        // AFTER it with a stale count MUST take a fresh sample at/after the deadline before capping!
+        {
+          let straddleNow = 76_800;
+          let waitCalls = 0;
+          let readCalls = 0;
+          const res = await waitWithStallDetection(
+            {
+              async callTool(name) {
+                if (name === "t3_thread_wait") {
+                  waitCalls += 1;
+                  if (waitCalls === 1) {
+                    // Wait returns 5ms BEFORE the 60ms no_progress deadline (76_855 < 76_860).
+                    straddleNow += 55;
+                    return { timedOut: true, runId: "r-str", status: "running" };
+                  }
+                  return { threadId: "t-str", runId: "r-str", status: "completed", timedOut: false, output: { ok: "straddle" } };
+                }
+                readCalls += 1;
+                if (readCalls === 1) {
+                  // Read started at 76_855 (< 76_860), returns at 76_865 (>= 76_860) with stale count=1!
+                  straddleNow += 10;
+                  return {
+                    thread: { status: "running", latestRunId: "r-str", activeRunId: "r-str", pendingRequestCount: 0, itemCount: 1 },
+                  };
+                }
+                // Fresh follow-up read started at 76_865 observes the item emitted before expiry (itemCount=2)!
+                return {
+                  thread: { status: "running", latestRunId: "r-str", activeRunId: "r-str", pendingRequestCount: 0, itemCount: 2 },
+                };
+              },
+            },
+            {
+              threadId: "t-str",
+              pollCapMs: 55,
+              pollBackoffMs: 0,
+              noProgressTimeoutMs: 60,
+              wallTimeoutMs: 200,
+              initialLastItemCount: 1,
+              now: () => straddleNow,
+            },
+          );
+          expect(res.output).toEqual({ ok: "straddle" });
+          expect(readCalls).toBe(2);
+          expect(waitCalls).toBe(2);
+        }
+
         // S1d (R2 #2): Wall deadline beats stalled_on_approval AND covers paginated verifySingleAcceptedSubmission reads!
         {
           let stallAtWallNow = 77_000;

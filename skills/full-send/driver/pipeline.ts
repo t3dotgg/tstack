@@ -1378,7 +1378,7 @@ function applyStopResumptionInLock(
 
 function hasPendingCappedCleanup(state: ReplayedRunState): boolean {
   return Object.values(state.checkers).some(
-    (c) => c.status === "capped" && (!c.interrupted || (!c.cleanedUp && (c.projectId || c.checkoutDir))),
+    (c) => c.status === "capped" && !c.cleanedUp && (!c.interrupted || Boolean(c.projectId || c.checkoutDir)),
   );
 }
 

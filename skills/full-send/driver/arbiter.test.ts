@@ -2948,6 +2948,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
         file: "src/memmgr.ts",
         line: 10,
         summary: "Disputed style blocker",
+        claim_challenged: null,
       };
       const first = await resolveDisputesWithArbiter({
         runId: env.runPaths.runId,
@@ -2973,7 +2974,13 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
       expect(first.rulings).toHaveLength(1);
       expect(first.rulings[0]!.clientRequestId).toMatch(/:cap-retry-2$/u);
 
-      // Replay MUST validate against the completed :cap-retry-2 checker record cleanly!
+      // Verify the journal ALREADY persisted the ruling with the completed :cap-retry-2 ID BEFORE replay!
+      const persistedBeforeReplay = replayJournal(env.runPaths.journalPath).state.arbiterRulings;
+      expect(persistedBeforeReplay).toHaveLength(1);
+      expect(persistedBeforeReplay[0]!.clientRequestId).toBe(first.rulings[0]!.clientRequestId);
+
+      // Replay MUST validate against the completed :cap-retry-2 checker record cleanly with ZERO new MCP calls!
+      const callsBeforeReplay = fake.calls.length;
       const replayed = await resolveDisputesWithArbiter({
         runId: env.runPaths.runId,
         runDir: env.runPaths.runDir,
@@ -2989,6 +2996,7 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
       });
       expect(replayed.action).toBe("dismissed_all");
       expect(replayed.rulings[0]!.clientRequestId).toBe(first.rulings[0]!.clientRequestId);
+      expect(fake.calls.length).toBe(callsBeforeReplay);
 
       // Settled dismissal verification MUST also recognize the :cap-retry-2 ruling!
       const state = replayJournal(env.runPaths.journalPath).state;

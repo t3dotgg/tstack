@@ -5951,6 +5951,59 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
           expect(reconciledCompleted.status).toBe("completed");
           expect(fake.projects.has(strandedProjId!)).toBe(false);
           expect([...fake.projects.keys()]).toEqual(["proj-fixd"]);
+
+          // R4 #3: Confirmed deletion (cleanedUp: true) is terminal even if interrupt failed earlier ->
+          // prepareDetachedResume MUST return ready: false instead of spawning endless cleanup workers!
+          const { prepareDetachedResume } = await import("./pipeline.ts");
+          const cappedRec = Object.values(reconciledCompleted.checkers).find((c) => c.status === "capped")!;
+          appendNextJournalEntry(doneInit.runPaths.journalPath, {
+            runId: doneInit.runId,
+            type: "checker_capped",
+            stage: "review",
+            transitionId: `${doneInit.runId}:checker:capped:failed-int-after-delete`,
+            payload: {
+              role: cappedRec.role,
+              briefId: cappedRec.briefId,
+              briefSha256: cappedRec.briefSha256,
+              requestSha256: cappedRec.requestSha256 ?? "",
+              baseSha: cappedRec.baseSha ?? baseSha,
+              commitSha: cappedRec.commitSha,
+              clientRequestId: cappedRec.clientRequestId,
+              projectId: cappedRec.projectId,
+              checkoutDir: cappedRec.checkoutDir,
+              threadId: cappedRec.threadId,
+              modelSelection: cappedRec.modelSelection,
+              attempt: 1,
+              capKind: "no_progress",
+              elapsedMs: 60,
+              capMs: 60,
+              interrupted: false,
+              interruptError: "thread already deleted with project",
+              error: "capped",
+            },
+          });
+          appendNextJournalEntry(doneInit.runPaths.journalPath, {
+            runId: doneInit.runId,
+            type: "checker_cleaned_up",
+            stage: "review",
+            transitionId: `${doneInit.runId}:checker:cleaned:terminal`,
+            payload: {
+              role: cappedRec.role,
+              briefId: cappedRec.briefId,
+              briefSha256: cappedRec.briefSha256,
+              requestSha256: cappedRec.requestSha256 ?? "",
+              baseSha: cappedRec.baseSha ?? baseSha,
+              commitSha: cappedRec.commitSha,
+              clientRequestId: cappedRec.clientRequestId,
+              projectId: cappedRec.projectId,
+              checkoutDir: cappedRec.checkoutDir,
+              modelSelection: cappedRec.modelSelection,
+            },
+          });
+          const prep = prepareDetachedResume(doneInit.runId, doneCleanupDir);
+          expect(prep.ready).toBe(false);
+          expect(prep.state.checkers[cappedRec.clientRequestId]?.interrupted).toBe(false);
+          expect(prep.state.checkers[cappedRec.clientRequestId]?.cleanedUp).toBe(true);
         } finally {
           await rawMcp.close();
         }

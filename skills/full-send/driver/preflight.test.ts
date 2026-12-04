@@ -376,6 +376,11 @@ describe("full-send lock file and preflight", () => {
       .update(Buffer.from(`${JSON.stringify(tamperedLegacy, null, 2)}\n`, "utf8"))
       .digest("hex");
     expect(matchesPreFixDLockDigest(loaded.lockPath, tamperedDigest)).toBe(false);
+    // R4 #2: Legacy migration ONLY accepts the exact Fix D default caps (15m/60m), NOT arbitrary caps like 10h!
+    const inflatedCapsLock = cloneDefaultLock();
+    inflatedCapsLock.checkerCaps = { noProgressTimeoutMs: 900_000, wallTimeoutMs: 36_000_000 };
+    const inflatedPath = writeTempLock("inflated-caps-lock", inflatedCapsLock);
+    expect(matchesPreFixDLockDigest(inflatedPath, legacyDigest)).toBe(false);
 
     const nullCaps = cloneDefaultLock();
     nullCaps.checkerCaps = null;

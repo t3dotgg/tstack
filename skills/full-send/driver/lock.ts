@@ -266,6 +266,18 @@ export function computePreFixDLockDigestsFromText(rawText: string, parsed: unkno
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return [];
   const obj = parsed as Record<string, unknown>;
   if (!("checkerCaps" in obj)) return [];
+  // Restrict legacy pre-Fix-D digest migration strictly to the exact Fix D default caps so
+  // checkerCaps stays cryptographically pinned across resumes instead of accepting arbitrary edits.
+  const caps = obj.checkerCaps;
+  if (
+    typeof caps !== "object" ||
+    caps === null ||
+    Array.isArray(caps) ||
+    (caps as Record<string, unknown>).noProgressTimeoutMs !== DEFAULT_CHECKER_NO_PROGRESS_TIMEOUT_MS ||
+    (caps as Record<string, unknown>).wallTimeoutMs !== DEFAULT_CHECKER_WALL_TIMEOUT_MS
+  ) {
+    return [];
+  }
   const candidates = new Set<string>();
   // 1) Raw-text removal preserving original indentation/line endings/key order.
   const strippedTrailingComma = rawText.replace(/^[ \t]*"checkerCaps"\s*:\s*\{[^{}]*\}\s*,\r?\n/mu, "");

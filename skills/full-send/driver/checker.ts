@@ -915,7 +915,9 @@ export async function reconcileCappedChecker(
   clientRequestId: string,
 ): Promise<void> {
   const rec = lookupExistingChecker(journalPath, clientRequestId);
-  if (!rec || rec.status !== "capped") return;
+  // Confirmed project/checkout deletion is terminal: T3 deletes the checker thread with its project,
+  // so once cleanedUp is true there is no live thread or project left to reconcile.
+  if (!rec || rec.status !== "capped" || rec.cleanedUp) return;
   if (!rec.interrupted && rec.threadId && rec.modelSelection) {
     let interrupted = false;
     let interruptError: string | undefined;
@@ -982,7 +984,7 @@ export async function reconcileAllPendingCappedCheckers(
   const cur = readCheckerJournalState(journalPath);
   if (!cur) return;
   for (const [cid, rec] of Object.entries(cur.checkers)) {
-    if (rec.status === "capped" && (!rec.interrupted || (!rec.cleanedUp && (rec.projectId || rec.checkoutDir)))) {
+    if (rec.status === "capped" && !rec.cleanedUp && (!rec.interrupted || Boolean(rec.projectId || rec.checkoutDir))) {
       await reconcileCappedChecker(client, journalPath, runId, cid);
     }
   }

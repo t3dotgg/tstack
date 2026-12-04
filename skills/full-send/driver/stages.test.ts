@@ -3671,6 +3671,8 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
           remaining: 1,
           match: (_args, thread) => {
             if (thread?.threadId === midEarly.threadId) {
+              // Verify reattach ALREADY journaled baseline itemCount=4 BEFORE A's first resumed wait!
+              expect(replayJournal(env2.runPaths.journalPath).state.checkers[cidAEarly]?.lastItemCount).toBe(4);
               // On next poll after this slice, A completes!
               fake.setThreadState(midEarly.threadId!, { status: "completed", itemCount: 5 });
               return true;
