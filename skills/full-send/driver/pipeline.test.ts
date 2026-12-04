@@ -8730,27 +8730,30 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       ]);
       expect(readFileSync(calls[0]!.request_file, "utf8")).toBe(requestBody);
 
-      // Gate guards: reject --request-file in legacy grade mode (non-empty and empty) and alongside --skip-reason.
+      // Gate guards: reject --request-file in legacy grade mode (non-empty and empty), empty value in oracle-grade mode,
+      // and alongside --skip-reason (including explicitly empty --skip-reason "") with exact exit code 2 and exact stderr.
       for (const badReqVal of [init.runPaths.requestPath, ""]) {
         const legacyRes = Bun.spawnSync(
           ["python3", REAL_GATE_PATH, "record", "answer-key", "--key", "missing.json", "--runner", "true", "--request-file", badReqVal],
           { cwd: repoDir, env: fakeGateEnv, stdout: "pipe", stderr: "pipe" },
         );
-        expect(legacyRes.exitCode).not.toBe(0);
-        expect(legacyRes.stderr.toString("utf8")).toContain("--request-file is only valid with --grade-mode oracle-grade");
+        expect(legacyRes.exitCode).toBe(2);
+        expect(legacyRes.stderr.toString("utf8").trim()).toBe("gate: --request-file is only valid with --grade-mode oracle-grade");
       }
       const emptyOracleModeRes = Bun.spawnSync(
         ["python3", REAL_GATE_PATH, "record", "answer-key", "--grade-mode", "oracle-grade", "--request-file", ""],
         { cwd: repoDir, env: fakeGateEnv, stdout: "pipe", stderr: "pipe" },
       );
-      expect(emptyOracleModeRes.exitCode).not.toBe(0);
-      expect(emptyOracleModeRes.stderr.toString("utf8")).toContain("--request-file must be non-empty");
-      const skipConflictRes = Bun.spawnSync(
-        ["python3", REAL_GATE_PATH, "record", "answer-key", "--skip-reason", "no contract", "--request-file", ""],
-        { cwd: repoDir, env: fakeGateEnv, stdout: "pipe", stderr: "pipe" },
-      );
-      expect(skipConflictRes.exitCode).not.toBe(0);
-      expect(skipConflictRes.stderr.toString("utf8")).toContain("pass either --skip-reason or grading flags, not both");
+      expect(emptyOracleModeRes.exitCode).toBe(2);
+      expect(emptyOracleModeRes.stderr.toString("utf8").trim()).toBe("gate: --request-file must be non-empty");
+      for (const skipVal of ["no contract", ""]) {
+        const skipConflictRes = Bun.spawnSync(
+          ["python3", REAL_GATE_PATH, "record", "answer-key", "--skip-reason", skipVal, "--request-file", ""],
+          { cwd: repoDir, env: fakeGateEnv, stdout: "pipe", stderr: "pipe" },
+        );
+        expect(skipConflictRes.exitCode).toBe(2);
+        expect(skipConflictRes.stderr.toString("utf8").trim()).toBe("gate: pass either --skip-reason or grading flags, not both");
+      }
     } finally {
       fakeT3.stop();
     }

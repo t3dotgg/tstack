@@ -2198,7 +2198,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                 ...(requiredRules.length > 0 ? { requiredRules } : {}),
                 ...(reqOpts?.seed ? { seed: reqOpts.seed } : {}),
                 ...(resPath ? { resolutionsPath: resPath } : {}),
-                ...(existsSync(runPaths.requestPath) ? { requestPath: runPaths.requestPath } : {}),
+                requestPath: runPaths.requestPath,
                 trackedFiles: listExistingChangedFiles(repoRoot, baseSha, headSha),
                 attempt,
               };
@@ -4266,7 +4266,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                   baseSha: latestState.baseSha!,
                   headSha: currentHeadSha,
                   prNumber: prRec.number,
-                  ...(existsSync(runPaths.requestPath) ? { requestPath: runPaths.requestPath } : {}),
+                  requestPath: runPaths.requestPath,
                   lock: preflight.lock!,
                   state: latestState,
                 });

@@ -711,7 +711,7 @@ def cmd_record(args: argparse.Namespace) -> int:
     if args.step == 'answer-key':
         require_clean('answer-key')
         grade_mode = getattr(args, 'grade_mode', None) or 'grade'
-        if args.skip_reason:
+        if args.skip_reason is not None:
             if (args.key or args.runner or args.files or args.manifest or args.redraw_cmd
                     or grade_mode != 'grade' or getattr(args, 'oracle_a', None)
                     or getattr(args, 'model_a', None) or getattr(args, 'oracle_b', None)
