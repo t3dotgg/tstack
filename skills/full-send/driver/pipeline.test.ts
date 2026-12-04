@@ -2403,6 +2403,18 @@ sys.exit(2)
     expect(failedWithMissingRequired.failingChecks).toEqual(["lint (FAILURE)"]);
     expect(failedWithMissingRequired.missingRequiredChecks).toEqual(["gate"]);
 
+    // Even when statusCheckRollup is empty, a completed failure in checkRunsWithApp MUST NOT be masked as pending!
+    const emptyRollupFailedApp = evaluateStatusCheckRollup([], head, head, {
+      requiredChecks: [
+        { context: "lint", integrationId: 15368 },
+        { context: "gate", integrationId: 15368 },
+      ],
+      checkRunsWithApp: [{ name: "lint", status: "COMPLETED", conclusion: "FAILURE", appId: 15368 }],
+    });
+    expect(emptyRollupFailedApp.state).toBe("failed");
+    expect(emptyRollupFailedApp.failingChecks).toEqual(["lint (app 15368) (REQUIRED_FAILED)"]);
+    expect(emptyRollupFailedApp.missingRequiredChecks).toEqual(["gate (app 15368)"]);
+
     // 2. GhPrClient.getChecksPolicy: definitive unprotected vs ambiguous 404/403 vs ruleset+protection required checks
     const unprotectedClient = new GhPrClient({
       runGh: (args) => {

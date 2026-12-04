@@ -532,6 +532,34 @@ export function evaluateStatusCheckRollup(
   }
 
   if (checks.length === 0) {
+    if (hasPending) {
+      const missingSuffix =
+        missingRequiredChecks.length > 0
+          ? `; waiting for required check(s): ${missingRequiredChecks.join(", ")}`
+          : "";
+      return {
+        headSha: expectedHeadSha,
+        state: "pending",
+        checks: [],
+        failingChecks,
+        ...(missingRequiredChecks.length > 0 ? { missingRequiredChecks } : {}),
+        headObserved: true,
+        ...(mergeStateStatus ? { mergeStateStatus } : {}),
+        summary: `Required check(s) pending completion on ${expectedHeadSha.slice(0, 12)}${missingSuffix}.`,
+      };
+    }
+    if (failingChecks.length > 0) {
+      return {
+        headSha: expectedHeadSha,
+        state: "failed",
+        checks: [],
+        failingChecks,
+        ...(missingRequiredChecks.length > 0 ? { missingRequiredChecks } : {}),
+        headObserved: true,
+        ...(mergeStateStatus ? { mergeStateStatus } : {}),
+        summary: `${failingChecks.length} required check(s) failed: ${failingChecks.join(", ")}`,
+      };
+    }
     if (missingRequiredChecks.length > 0) {
       return {
         headSha: expectedHeadSha,
