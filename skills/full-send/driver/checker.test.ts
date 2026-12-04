@@ -15,7 +15,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { assembleBrief, BRIEF_SEPARATOR, CLAIMS_HEADING, verifyBriefIntegrity } from "./brief.ts";
 import {
+  CHECKER_NO_OUTPUT_REPAIR_PROMPT,
   CheckerCapCleanupError,
+  CheckerNoOutputError,
   CheckerRunawayError,
   createIsolatedCheckout,
   runChecker,
@@ -623,7 +625,9 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
       expect(rec?.commitSha).toBe(headSha);
       expect(rec?.output).toEqual(validReviewerOut);
 
-      // Cleanup also runs when checker output fails schema validation.
+      // Fix H: when checker output repeatedly fails schema validation across repair + fresh-thread retry,
+      // the driver stops with CheckerNoOutputError (carrying the verbatim schema validation error) and
+      // KEEPS the failed checker's projects for inspection instead of deleting them.
       const invalidBrief = assembleBrief({
         runDir: run.runDir,
         expectedRequestSha256: run.requestSha256,
@@ -632,20 +636,24 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
         baseSha,
         headSha,
       });
-      let invalidCheckoutDir: string | undefined;
+      const invalidCheckoutDirs: string[] = [];
       fakeT3.injectFault("t3_thread_launch", {
         kind: "on_call",
+        remaining: 2,
         handler(args) {
-          invalidCheckoutDir = fakeT3.projects.get(String(args.projectId))?.workspaceRoot;
+          const root = fakeT3.projects.get(String(args.projectId))?.workspaceRoot;
+          if (root) invalidCheckoutDirs.push(root);
         },
       });
       fakeT3.injectFault("t3_thread_wait", {
         kind: "invalid_output",
+        remaining: 4,
         output: { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: headSha, findings: [{ id: "B1", severity: "blocker", category: "general", file: "x.ts", line: 1, summary: "bad", claim_challenged: null }] },
       });
 
-      await expect(
-        runChecker({
+      let invalidErr: unknown;
+      try {
+        await runChecker({
           runId: "fs-checker-test-1",
           runDir: run.runDir,
           repoRoot: repoDir,
@@ -656,15 +664,25 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
           lock,
           capabilities: DEFAULT_FAKE_CAPABILITIES,
           client,
-        }),
-      ).rejects.toThrow(/verdict must be 'CHANGES' when any finding has severity 'blocker'/u);
-      expect(fakeT3.projects.size).toBe(0);
-      expect(invalidCheckoutDir && existsSync(invalidCheckoutDir)).toBe(false);
-      expect(replayJournal(run.journalPath).state.checkers["fullsend:fs-checker-test-1:checker:reviewer:rev-invalid-1"]?.status).toBe(
-        "failed",
-      );
+        });
+      } catch (err) {
+        invalidErr = err;
+      }
+      expect(invalidErr).toBeInstanceOf(CheckerNoOutputError);
+      expect((invalidErr as Error).message).toMatch(/verdict must be 'CHANGES' when any finding has severity 'blocker'/u);
+      // Both failed attempts' projects + checkouts are preserved for inspection.
+      expect(fakeT3.projects.size).toBe(2);
+      expect(invalidCheckoutDirs).toHaveLength(2);
+      for (const dir of invalidCheckoutDirs) {
+        expect(existsSync(dir)).toBe(true);
+      }
+      const revInvalidRec =
+        replayJournal(run.journalPath).state.checkers["fullsend:fs-checker-test-1:checker:reviewer:rev-invalid-1"];
+      expect(revInvalidRec?.status).toBe("no_output");
+      expect(revInvalidRec?.projectPreserved).toBe(true);
+      expect(revInvalidRec?.cleanedUp).toBe(false);
 
-      // Timeout retains temp project for idempotent re-attach, then cleans up on completion.
+      // In-flight stall retains temp project for idempotent re-attach, then cleans up on completion.
       const resumeBrief = assembleBrief({
         runDir: run.runDir,
         expectedRequestSha256: run.requestSha256,
@@ -675,7 +693,8 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
       });
       const launchesBefore = fakeT3.launchedThreads.length;
       const projectsBefore = fakeT3.createdProjects.length;
-      fakeT3.injectFault("t3_thread_wait", { kind: "wait_timeout", threadStatus: "completed" });
+      const activeProjectsBefore = fakeT3.projects.size;
+      fakeT3.injectFault("t3_thread_wait", { kind: "stalled_on_approval", pendingRequestCount: 1 });
 
       let firstWaitErr: unknown;
       try {
@@ -696,12 +715,14 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
         firstWaitErr = err;
       }
       expect(firstWaitErr).toBeInstanceOf(ThreadStalledError);
-      expect((firstWaitErr as ThreadStalledError).stopReason).toBe("wait_timeout");
-      expect((firstWaitErr as Error).message).toMatch(/timed out waiting for output/u);
+      expect((firstWaitErr as ThreadStalledError).stopReason).toBe("stalled_on_approval");
       // Temp project retained while in-flight
-      expect(fakeT3.projects.size).toBe(1);
-      const retainedProj = [...fakeT3.projects.values()][0]!;
+      expect(fakeT3.projects.size).toBe(activeProjectsBefore + 1);
+      const retainedProj = fakeT3.createdProjects.at(-1)!;
+      expect(fakeT3.projects.has(retainedProj.id)).toBe(true);
       expect(existsSync(retainedProj.workspaceRoot!)).toBe(true);
+      const stalledThread = fakeT3.launchedThreads.at(-1)!;
+      fakeT3.setThreadState(stalledThread.threadId, { status: "completed", pendingRequestCount: 0 });
 
       // Resume re-attaches without creating a second project or thread, then deletes temp project + clone.
       const resumed = await runChecker({
@@ -721,7 +742,8 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
       expect(resumed.output).toEqual(validReviewerOut);
       expect(fakeT3.launchedThreads.length).toBe(launchesBefore + 1);
       expect(fakeT3.createdProjects.length).toBe(projectsBefore + 1);
-      expect(fakeT3.projects.size).toBe(0);
+      expect(fakeT3.projects.size).toBe(activeProjectsBefore);
+      expect(fakeT3.projects.has(retainedProj.id)).toBe(false);
       expect(existsSync(retainedProj.workspaceRoot!)).toBe(false);
 
       // Builder repo .git/config and hooks hashes are byte-for-byte unchanged after all checker runs!
@@ -976,42 +998,54 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
         findings: [],
       };
 
-      // S1a: Two conflicting accepted submissions in one run (2nd pushed onto a later activity page) must be rejected.
-      const multiBrief = assembleBrief({
+      // Fix H: Trust T3's own output receipt (non-null waited.output) even when activity items are truncated
+      // or provider-shaped (e.g. Antigravity input-first dynamic_tool items), while missing/null output triggers
+      // repair turn -> fresh retry -> CheckerNoOutputError with failed projects preserved.
+      const truncatedReceiptBrief = assembleBrief({
         runDir: run.runDir,
         expectedRequestSha256: run.requestSha256,
         role: "reviewer",
-        briefId: "s1-multi",
+        briefId: "s1-trust-t3-receipt",
         baseSha,
         headSha,
       });
+      const hugeBlockerOut: ReviewerOutput = {
+        verdict: "CHANGES",
+        reviewed_base: baseSha,
+        reviewed_head: headSha,
+        findings: [
+          {
+            id: "S1",
+            severity: "blocker",
+            category: "general",
+            file: "src/import.ts",
+            line: 3,
+            summary: `{"name":"not_submit","toolName":"also_not_submit"} ${"x".repeat(600)}`,
+            claim_challenged: "D1",
+          },
+        ],
+      };
       fakeT3.injectFault("t3_thread_launch", {
         kind: "activity_submissions",
-        extraPaddingItems: 3,
         submissions: [
-          { status: "completed", output: blockerOut },
-          { status: "completed", output: approveOut },
+          { status: "completed", output: hugeBlockerOut, omitToolOutput: true, inputFirst: true },
         ],
       });
-      await expect(
-        runChecker({
-          runId: "fs-s1-s2",
-          runDir: run.runDir,
-          repoRoot: repoDir,
-          role: "reviewer",
-          commitSha: headSha,
-          brief: multiBrief,
-          lock,
-          capabilities: DEFAULT_FAKE_CAPABILITIES,
-          client,
-        }),
-      ).rejects.toThrow(/Expected exactly 1 accepted t3_submit_output submission.*observed 2/u);
+      const receiptRes = await runChecker({
+        runId: "fs-s1-s2",
+        runDir: run.runDir,
+        repoRoot: repoDir,
+        role: "reviewer",
+        commitSha: headSha,
+        brief: truncatedReceiptBrief,
+        lock,
+        capabilities: DEFAULT_FAKE_CAPABILITIES,
+        client,
+      });
+      expect(receiptRes.output).toEqual(hugeBlockerOut);
       expect(fakeT3.projects.size).toBe(0);
-      expect(replayJournal(run.journalPath).state.checkers["fullsend:fs-s1-s2:checker:reviewer:s1-multi"]?.status).toBe(
-        "failed",
-      );
 
-      // S1b: Zero accepted submissions must be rejected.
+      // Missing output (null waited.output) across repair + retry throws CheckerNoOutputError and preserves failed projects.
       const zeroBrief = assembleBrief({
         runDir: run.runDir,
         expectedRequestSha256: run.requestSha256,
@@ -1020,13 +1054,24 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
         baseSha,
         headSha,
       });
-      fakeT3.setDefaultOutput(approveOut);
+      fakeT3.setDefaultOutput(null);
       fakeT3.injectFault("t3_thread_launch", {
         kind: "activity_submissions",
+        remaining: 2,
         submissions: [],
+        clearOutput: true,
+        assistantMessage: "Did not call submit tool.",
       });
-      await expect(
-        runChecker({
+      fakeT3.injectFault("t3_thread_send", {
+        kind: "activity_submissions",
+        remaining: 2,
+        submissions: [],
+        clearOutput: true,
+        assistantMessage: "Still did not call submit tool.",
+      });
+      let zeroErr: unknown;
+      try {
+        await runChecker({
           runId: "fs-s1-s2",
           runDir: run.runDir,
           repoRoot: repoDir,
@@ -1036,227 +1081,20 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
           lock,
           capabilities: DEFAULT_FAKE_CAPABILITIES,
           client,
-        }),
-      ).rejects.toThrow(/Expected exactly 1 accepted t3_submit_output submission.*observed 0/u);
-      expect(fakeT3.projects.size).toBe(0);
-
-      // S1c: A T3-rejected submission marked status="completed" with output.isError=true past the truncation boundary,
-      // plus an extra accepted submission belonging to a different runId, followed by one accepted submission for the target run succeeds.
-      const retryOkBrief = assembleBrief({
-        runDir: run.runDir,
-        expectedRequestSha256: run.requestSha256,
-        role: "reviewer",
-        briefId: "s1-failed-then-ok",
-        baseSha,
-        headSha,
-      });
-      fakeT3.injectFault("t3_thread_launch", {
-        kind: "activity_submissions",
-        submissions: [
-          {
-            status: "completed",
-            output: { bad: "x".repeat(200) },
-            toolOutput: { isError: true, error: "schema validation failed" },
-          },
-          { status: "completed", output: blockerOut, runId: "other-run-id" },
-          { status: "completed", output: approveOut },
-        ],
-      });
-      const callsBeforeTrunc = fakeT3.calls.length;
-      const okRes = await runChecker({
-        runId: "fs-s1-s2",
-        runDir: run.runDir,
-        repoRoot: repoDir,
-        role: "reviewer",
-        commitSha: headSha,
-        brief: retryOkBrief,
-        lock,
-        capabilities: DEFAULT_FAKE_CAPABILITIES,
-        client,
-      });
-      expect(okRes.output).toEqual(approveOut);
-      // Verify continuation reads (itemId + textOffset) fetched both target-run truncated submissions and skipped other-run items.
-      const continuationItemIds = [
-        ...new Set(
-          fakeT3.calls
-            .slice(callsBeforeTrunc)
-            .filter((c) => c.toolName === "t3_thread_read" && typeof c.args.itemId === "string")
-            .map((c) => String(c.args.itemId)),
-        ),
-      ].sort();
-      expect(continuationItemIds).toEqual([`${okRes.threadId}:submit:1`, `${okRes.threadId}:submit:3`]);
-      expect(fakeT3.projects.size).toBe(0);
-
-      // S1d: Single valid submission returning a raw MCP content-block array with T3's { runId } receipt passes.
-      const singleArrayBrief = assembleBrief({
-        runDir: run.runDir,
-        expectedRequestSha256: run.requestSha256,
-        role: "reviewer",
-        briefId: "s1-single-array",
-        baseSha,
-        headSha,
-      });
-      fakeT3.injectFault("t3_thread_launch", {
-        kind: "activity_submissions",
-        submissions: [
-          {
-            status: "completed",
-            output: approveOut,
-            toolOutput: (rid: string) => [{ type: "text", text: JSON.stringify({ runId: rid }) }],
-          },
-        ],
-      });
-      const singleArrayRes = await runChecker({
-        runId: "fs-s1-s2",
-        runDir: run.runDir,
-        repoRoot: repoDir,
-        role: "reviewer",
-        commitSha: headSha,
-        brief: singleArrayBrief,
-        lock,
-        capabilities: DEFAULT_FAKE_CAPABILITIES,
-        client,
-      });
-      expect(singleArrayRes.output).toEqual(approveOut);
-      expect(fakeT3.projects.size).toBe(0);
-
-      // S1e: Two valid submissions where one returns a raw MCP content-block array ({ runId }) and one returns
-      // a wrapped { content: [{ type: "text", text: '{"runId":...}' }] } receipt are rejected (observed 2).
-      const mixedTwoBrief = assembleBrief({
-        runDir: run.runDir,
-        expectedRequestSha256: run.requestSha256,
-        role: "reviewer",
-        briefId: "s1-mixed-array-object",
-        baseSha,
-        headSha,
-      });
-      fakeT3.injectFault("t3_thread_launch", {
-        kind: "activity_submissions",
-        submissions: [
-          {
-            status: "completed",
-            output: blockerOut,
-            toolOutput: (rid: string) => [{ type: "text", text: JSON.stringify({ runId: rid }) }],
-          },
-          {
-            status: "completed",
-            output: approveOut,
-            toolOutput: (rid: string) => ({
-              content: [{ type: "text", text: JSON.stringify({ runId: rid }) }],
-            }),
-          },
-        ],
-      });
-      await expect(
-        runChecker({
-          runId: "fs-s1-s2",
-          runDir: run.runDir,
-          repoRoot: repoDir,
-          role: "reviewer",
-          commitSha: headSha,
-          brief: mixedTwoBrief,
-          lock,
-          capabilities: DEFAULT_FAKE_CAPABILITIES,
-          client,
-        }),
-      ).rejects.toThrow(/Expected exactly 1 accepted t3_submit_output submission.*observed 2/u);
-      expect(fakeT3.projects.size).toBe(0);
-
-      // S1f: Raw MCP content-block array with { runId } AND an error block is rejected (error precedence; observed 0).
-      const errorArrayBrief = assembleBrief({
-        runDir: run.runDir,
-        expectedRequestSha256: run.requestSha256,
-        role: "reviewer",
-        briefId: "s1-error-array",
-        baseSha,
-        headSha,
-      });
-      fakeT3.setDefaultOutput(approveOut);
-      fakeT3.injectFault("t3_thread_launch", {
-        kind: "activity_submissions",
-        submissions: [
-          {
-            status: "completed",
-            output: approveOut,
-            toolOutput: (rid: string) => [
-              { type: "text", text: JSON.stringify({ runId: rid }) },
-              { type: "text", text: JSON.stringify({ isError: true, error: "schema rejected" }) },
-            ],
-          },
-        ],
-      });
-      await expect(
-        runChecker({
-          runId: "fs-s1-s2",
-          runDir: run.runDir,
-          repoRoot: repoDir,
-          role: "reviewer",
-          commitSha: headSha,
-          brief: errorArrayBrief,
-          lock,
-          capabilities: DEFAULT_FAKE_CAPABILITIES,
-          client,
-        }),
-      ).rejects.toThrow(/Expected exactly 1 accepted t3_submit_output submission.*observed 0/u);
-      expect(fakeT3.projects.size).toBe(0);
-
-      // S1g: Direct, raw-array, and wrapped { isError: false, content } receipts with a WRONG or BLANK runId are all rejected (observed 0).
-      const wrongReceiptRunCases: ReadonlyArray<{ readonly id: string; readonly toolOutput: unknown }> = [
-        { id: "s1-wrong-runid-direct", toolOutput: { runId: "wrong-run-id" } },
-        { id: "s1-wrong-runid-array", toolOutput: [{ type: "text", text: JSON.stringify({ runId: "wrong-run-id" }) }] },
-        {
-          id: "s1-wrong-runid-wrapped",
-          toolOutput: {
-            isError: false,
-            content: [{ type: "text", text: JSON.stringify({ runId: "wrong-run-id" }) }],
-          },
-        },
-        {
-          id: "s1-blank-runid-empty-wrapped",
-          toolOutput: {
-            isError: false,
-            content: [{ type: "text", text: JSON.stringify({ runId: "" }) }],
-          },
-        },
-        {
-          id: "s1-blank-runid-spaces-wrapped",
-          toolOutput: {
-            isError: false,
-            content: [{ type: "text", text: JSON.stringify({ runId: "   " }) }],
-          },
-        },
-      ];
-      for (const tc of wrongReceiptRunCases) {
-        const wrongRunBrief = assembleBrief({
-          runDir: run.runDir,
-          expectedRequestSha256: run.requestSha256,
-          role: "reviewer",
-          briefId: tc.id,
-          baseSha,
-          headSha,
         });
-        fakeT3.setDefaultOutput(approveOut);
-        fakeT3.injectFault("t3_thread_launch", {
-          kind: "activity_submissions",
-          submissions: [{ status: "completed", output: approveOut, toolOutput: tc.toolOutput }],
-        });
-        await expect(
-          runChecker({
-            runId: "fs-s1-s2",
-            runDir: run.runDir,
-            repoRoot: repoDir,
-            role: "reviewer",
-            commitSha: headSha,
-            brief: wrongRunBrief,
-            lock,
-            capabilities: DEFAULT_FAKE_CAPABILITIES,
-            client,
-          }),
-        ).rejects.toThrow(/Expected exactly 1 accepted t3_submit_output submission.*observed 0/u);
-        expect(fakeT3.projects.size).toBe(0);
+      } catch (err) {
+        zeroErr = err;
       }
+      expect(zeroErr).toBeInstanceOf(CheckerNoOutputError);
+      expect((zeroErr as Error).message).toMatch(/completed with no structured output/u);
+      expect(fakeT3.projects.size).toBe(2);
+      const zeroRec1 = replayJournal(run.journalPath).state.checkers["fullsend:fs-s1-s2:checker:reviewer:s1-zero"];
+      expect(zeroRec1?.status).toBe("no_output");
+      expect(zeroRec1?.projectPreserved).toBe(true);
+      expect(zeroRec1?.lastAssistantMessage).toBe("Still did not call submit tool.");
 
       // S2a: Omitting baseSha still rejects reviewer output whose reviewed_base disagrees with the verified brief.
+      const projectsBeforeS2a = fakeT3.projects.size;
       const wrongBaseBrief = assembleBrief({
         runDir: run.runDir,
         expectedRequestSha256: run.requestSha256,
@@ -1284,7 +1122,8 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
           client,
         }),
       ).rejects.toThrow(/expected brief-bound baseSha/u);
-      expect(fakeT3.projects.size).toBe(0);
+      // Both failed attempts' projects are preserved for inspection.
+      expect(fakeT3.projects.size).toBe(projectsBeforeS2a + 2);
 
       // S2b: Caller passing wrong commitSha vs brief-bound headSha fails before any MCP call.
       const callsBefore = fakeT3.calls.length;
@@ -1583,7 +1422,7 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
         baseSha,
         headSha,
       });
-      fakeT3.injectFault("t3_thread_wait", { kind: "wait_timeout", threadStatus: "completed" });
+      fakeT3.injectFault("t3_thread_wait", { kind: "stalled_on_approval", pendingRequestCount: 1 });
       let s4WaitErr: unknown;
       try {
         await runChecker({
@@ -1603,8 +1442,7 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
         s4WaitErr = err;
       }
       expect(s4WaitErr).toBeInstanceOf(ThreadStalledError);
-      expect((s4WaitErr as ThreadStalledError).stopReason).toBe("wait_timeout");
-      expect((s4WaitErr as Error).message).toMatch(/timed out/u);
+      expect((s4WaitErr as ThreadStalledError).stopReason).toBe("stalled_on_approval");
 
       const driftedLock = {
         ...lock,
@@ -1632,6 +1470,10 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
       ).rejects.toThrow(/modelSelection.*disagrees with locked role/u);
 
       // Resume with original lock completes and cleans up; subsequent cached replay under drifted lock also refused.
+      fakeT3.setThreadState(fakeT3.launchedThreads.at(-1)!.threadId, {
+        status: "completed",
+        pendingRequestCount: 0,
+      });
       const s4Completed = await runChecker({
         runId: "fs-s3-s4-s5",
         runDir: run.runDir,
@@ -2820,7 +2662,7 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
           expect(stallAtWallErr).toBeInstanceOf(CheckerCapExceededError);
           expect((stallAtWallErr as InstanceType<typeof CheckerCapExceededError>).capKind).toBe("wall_timeout");
 
-          // Submission verification crossing wall deadline triggers wall_timeout -> interrupts & retries attempt 2!
+          // Repair turn crossing wall deadline triggers wall_timeout -> interrupts & retries attempt 2!
           let subNow = 78_000;
           const subBrief = assembleBrief({
             runDir: run.runDir,
@@ -2831,6 +2673,12 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
             headSha,
           });
           const subCid1 = "fullsend:fs-fixd-caps:checker:reviewer:fixd-s1-verify-wall";
+          fakeT3.injectFault("t3_thread_wait", {
+            kind: "invalid_output",
+            output: null,
+            match: (_args, thread) =>
+              Boolean(thread?.title.includes("fixd-s1-verify-wall") && !thread.title.endsWith("-a2")),
+          });
           const subClient: McpToolCaller = {
             async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
               const tid = String(args.threadId ?? "");
@@ -2838,8 +2686,8 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
               if (name === "t3_thread_wait" && thread?.title.includes("fixd-s1-verify-wall") && !thread.title.endsWith("-a2")) {
                 subNow += 110;
               }
-              if (name === "t3_thread_read" && thread?.title.includes("fixd-s1-verify-wall") && !thread.title.endsWith("-a2")) {
-                // Activity read finishes at wall deadline (78_120) -> must trigger wall_timeout!
+              if (name === "t3_thread_send" && thread?.title.includes("fixd-s1-verify-wall") && !thread.title.endsWith("-a2")) {
+                // Repair send finishes at wall deadline (78_120) -> must trigger wall_timeout!
                 subNow += 10;
               }
               return rawClient.callTool<T>(name, args);

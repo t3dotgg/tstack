@@ -1,15 +1,20 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { assembleBrief } from "./brief.ts";
-import { runChecker } from "./checker.ts";
+import {
+  CHECKER_NO_OUTPUT_REPAIR_PROMPT,
+  CheckerNoOutputError,
+  MAX_LAST_ASSISTANT_MESSAGE_BYTES,
+  runChecker,
+} from "./checker.ts";
 import { getRunStatus, initializeRun, runDriver } from "./driver.ts";
 import { DEFAULT_FAKE_CAPABILITIES, makeFakeBearerToken, startFakeT3Server } from "./fake_t3.ts";
 import { KeytoolGrader } from "./grader.ts";
 import type { FiledIssue, IssueFiler } from "./issue.ts";
-import { replayJournal } from "./journal.ts";
+import { parseJournalFile, replayJournal } from "./journal.ts";
 import { loadLockFile } from "./lock.ts";
 import { assertValidFeatureBranch, defaultPushBranch, runPipeline, ShellGateRecorder } from "./pipeline.ts";
 import {
@@ -1803,63 +1808,81 @@ sys.exit(2)
       });
       expect(res.output).toEqual(validKeyOut);
 
-      // Two identical valid outputless submissions -> rejected (observed 2)
-      const briefTwo = assembleBrief({
+      // Fix H: Trust T3's own output receipt (non-null waited.output) even for large truncated
+      // input-first Antigravity payloads whose inner JSON contains "name"/"toolName" keys!
+      const briefLarge = assembleBrief({
         runDir: init.runPaths.runDir,
         expectedRequestSha256: init.requestSha256,
         role: "key_writer_b",
-        briefId: "agy-two-valid",
+        briefId: "agy-large-truncated-receipt",
         baseSha,
       });
+      const largeKeyOut = {
+        ...validKeyOut,
+        reason: `{"name":"inner_key","toolName":"inner_tool"} ${"a".repeat(25_000)}`,
+      };
       fakeT3.injectFault("t3_thread_launch", {
         kind: "activity_submissions",
         submissions: [
-          { status: "completed", output: validKeyOut, omitToolOutput: true },
-          { status: "completed", output: validKeyOut, omitToolOutput: true },
+          { status: "completed", output: largeKeyOut, omitToolOutput: true, inputFirst: true },
         ],
       });
-      await expect(
-        runChecker({
-          runId: init.runId,
-          runDir: init.runPaths.runDir,
-          repoRoot: repoDir,
-          role: "key_writer_b",
-          commitSha: baseSha,
-          brief: briefTwo,
-          lock,
-          capabilities: DEFAULT_FAKE_CAPABILITIES,
-          client,
-        }),
-      ).rejects.toThrow(/Expected exactly 1 accepted t3_submit_output submission.*observed 2/u);
+      const largeRes = await runChecker({
+        runId: init.runId,
+        runDir: init.runPaths.runDir,
+        repoRoot: repoDir,
+        role: "key_writer_b",
+        commitSha: baseSha,
+        brief: briefLarge,
+        lock,
+        capabilities: DEFAULT_FAKE_CAPABILITIES,
+        client,
+      });
+      expect(largeRes.output).toEqual(largeKeyOut);
+      expect(fakeT3.projects.size).toBe(0);
 
-      // A differing schema-valid outputless submission alongside the final output -> rejected as ambiguous!
-      const briefAmbig = assembleBrief({
+      // When T3 returns null output (no accepted t3_submit_output) across repair + retry,
+      // Fix H stops with CheckerNoOutputError and preserves the failed checker's projects!
+      const briefNoOut = assembleBrief({
         runDir: init.runPaths.runDir,
         expectedRequestSha256: init.requestSha256,
         role: "key_writer_b",
-        briefId: "agy-ambiguous",
+        briefId: "agy-null-output",
         baseSha,
       });
+      fakeT3.setDefaultOutput(null);
       fakeT3.injectFault("t3_thread_launch", {
         kind: "activity_submissions",
-        submissions: [
-          { status: "completed", output: differentValidKeyOut, omitToolOutput: true },
-          { status: "completed", output: validKeyOut, omitToolOutput: true },
-        ],
+        remaining: 2,
+        submissions: [],
+        clearOutput: true,
+        assistantMessage: "Finished in prose without submitting.",
       });
-      await expect(
-        runChecker({
+      fakeT3.injectFault("t3_thread_send", {
+        kind: "activity_submissions",
+        remaining: 2,
+        submissions: [],
+        clearOutput: true,
+        assistantMessage: "Still forgot to call t3_submit_output.",
+      });
+      let nullOutErr: unknown;
+      try {
+        await runChecker({
           runId: init.runId,
           runDir: init.runPaths.runDir,
           repoRoot: repoDir,
           role: "key_writer_b",
           commitSha: baseSha,
-          brief: briefAmbig,
+          brief: briefNoOut,
           lock,
           capabilities: DEFAULT_FAKE_CAPABILITIES,
           client,
-        }),
-      ).rejects.toThrow(/Ambiguous t3_submit_output activity/u);
+        });
+      } catch (err) {
+        nullOutErr = err;
+      }
+      expect(nullOutErr).toBeInstanceOf(CheckerNoOutputError);
+      expect(fakeT3.projects.size).toBe(2);
     } finally {
       await client.close();
       fakeT3.stop();
@@ -6664,6 +6687,282 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       }
     } finally {
       fake.stop();
+    }
+  });
+
+  test("Fix H: trusts T3 output receipt, sends 1 repair turn with verbatim schema error, retries once on fresh thread, keeps failed projects, journals <=2KB assistant message, and stops/resumes checker_no_output cleanly", async () => {
+    const caseDir = join(tmpDir, "fix-h-checker-no-output");
+    const repoDir = join(caseDir, "repo");
+    const stateDir = join(caseDir, "state");
+    const baseSha = initGitRepo(repoDir);
+    runGit(["checkout", "-b", "feat/fix-h"], repoDir);
+    const sha1 = commitFile(repoDir, "app.ts", "export const ok = true;\n", "initial change");
+    const mergeSha = "dddddddddddddddddddddddddddddddddddddddd";
+    const { lock } = loadLockFile();
+
+    const longAssistantMsg = `Root-cause explanation: ${"M".repeat(3500)} END`;
+    const schemaErrFromT3 = "Output did not match schema: /findings/0/category must be string";
+    const validReviewerOut = {
+      verdict: "APPROVE",
+      reviewed_base: baseSha,
+      reviewed_head: sha1,
+      findings: [],
+    };
+    const validKeyOut = {
+      status: "no_contract",
+      oracle_command: null,
+      rules: [],
+      reason: "Docs-only change.",
+    };
+
+    // Part 1: Repair turn succeeds on same thread (echoing verbatim T3 schema rejection error) with strictly 1 repair turn;
+    // Part 2: Repair turn fails -> keeps attempt 1's failed project + journals <=2KB last assistant message -> fresh retry succeeds!
+    const unitFake = startFakeT3Server({ requireRegisteredProject: true });
+    const unitClient = new McpClient({ mcpUrl: unitFake.mcpUrl, token: unitFake.token });
+    try {
+      await unitClient.initialize();
+      const unitInit = initializeRun({
+        requestBytes: Buffer.from("Update README prose.\n", "utf8"),
+        repo: "BrettHamlin/test-repo",
+        repoRoot: repoDir,
+        stateDir,
+        mcpUrl: unitFake.mcpUrl,
+        lockPath: undefined,
+        mode: "full",
+      });
+
+      // 1a. Idle missing output after T3 rejected t3_submit_output -> repair turn includes fixed prompt + verbatim T3 schema error -> succeeds!
+      const repairOkBrief = assembleBrief({
+        runDir: unitInit.runPaths.runDir,
+        expectedRequestSha256: unitInit.requestSha256,
+        role: "reviewer",
+        briefId: "fixh-repair-ok",
+        baseSha,
+        headSha: sha1,
+      });
+      unitFake.setDefaultOutput(validReviewerOut);
+      unitFake.injectFault("t3_thread_launch", {
+        kind: "activity_submissions",
+        submissions: [
+          {
+            status: "failed",
+            output: { verdict: "APPROVE" },
+            toolOutput: { isError: true, error: schemaErrFromT3 },
+          },
+        ],
+        clearOutput: true,
+        assistantMessage: "I tried submitting but T3 rejected my JSON.",
+      });
+      unitFake.injectFault("t3_thread_wait", {
+        kind: "wait_timeout",
+        threadStatus: "completed",
+      });
+      const sendsBefore1a = unitFake.calls.filter((c) => c.toolName === "t3_thread_send").length;
+      const repairedRes = await runChecker({
+        runId: unitInit.runId,
+        runDir: unitInit.runPaths.runDir,
+        repoRoot: repoDir,
+        role: "reviewer",
+        commitSha: sha1,
+        baseSha,
+        brief: repairOkBrief,
+        lock,
+        capabilities: DEFAULT_FAKE_CAPABILITIES,
+        client: unitClient,
+      });
+      expect(repairedRes.clientRequestId).toBe(`fullsend:${unitInit.runId}:checker:reviewer:fixh-repair-ok`);
+      expect(repairedRes.output).toEqual(validReviewerOut);
+      const repairSends1a = unitFake.calls.slice(0).filter((c) => c.toolName === "t3_thread_send").slice(sendsBefore1a);
+      expect(repairSends1a).toHaveLength(1);
+      expect(String(repairSends1a[0]!.args.message)).toContain(CHECKER_NO_OUTPUT_REPAIR_PROMPT);
+      expect(String(repairSends1a[0]!.args.message)).toContain(schemaErrFromT3);
+      expect(unitFake.projects.size).toBe(0);
+
+      // 1b. Attempt 1 + repair turn BOTH fail -> Attempt 1's failed project is KEPT + <=2KB lastAssistantMessage journaled -> Attempt 2 succeeds & cleans up Attempt 2 only!
+      const retryOkBrief = assembleBrief({
+        runDir: unitInit.runPaths.runDir,
+        expectedRequestSha256: unitInit.requestSha256,
+        role: "reviewer",
+        briefId: "fixh-retry-ok",
+        baseSha,
+        headSha: sha1,
+      });
+      unitFake.injectFault("t3_thread_launch", {
+        kind: "activity_submissions",
+        submissions: [],
+        clearOutput: true,
+        assistantMessage: longAssistantMsg,
+        match: (args) => !String(args.title ?? "").endsWith("-a2"),
+      });
+      unitFake.injectFault("t3_thread_send", {
+        kind: "activity_submissions",
+        submissions: [],
+        clearOutput: true,
+        assistantMessage: longAssistantMsg,
+      });
+      const retryOkRes = await runChecker({
+        runId: unitInit.runId,
+        runDir: unitInit.runPaths.runDir,
+        repoRoot: repoDir,
+        role: "reviewer",
+        commitSha: sha1,
+        baseSha,
+        brief: retryOkBrief,
+        lock,
+        capabilities: DEFAULT_FAKE_CAPABILITIES,
+        client: unitClient,
+      });
+      const cid1b = `fullsend:${unitInit.runId}:checker:reviewer:fixh-retry-ok`;
+      expect(retryOkRes.clientRequestId).toBe(`${cid1b}:cap-retry-2`);
+      expect(retryOkRes.output).toEqual(validReviewerOut);
+      const unitState = replayJournal(unitInit.runPaths.journalPath).state;
+      const attempt1Rec = unitState.checkers[cid1b]!;
+      const attempt2Rec = unitState.checkers[`${cid1b}:cap-retry-2`]!;
+      expect(attempt1Rec.status).toBe("no_output");
+      expect(attempt1Rec.projectPreserved).toBe(true);
+      expect(attempt1Rec.cleanedUp).toBe(false);
+      expect(unitFake.projects.has(attempt1Rec.projectId!)).toBe(true);
+      expect(existsSync(attempt1Rec.checkoutDir!)).toBe(true);
+      expect(attempt1Rec.lastAssistantMessage).toBeDefined();
+      expect(Buffer.byteLength(attempt1Rec.lastAssistantMessage!, "utf8")).toBeLessThanOrEqual(
+        MAX_LAST_ASSISTANT_MESSAGE_BYTES,
+      );
+      expect(attempt1Rec.lastAssistantMessage!).toContain("Root-cause explanation:");
+      expect(attempt1Rec.lastAssistantMessage!).toEndWith("\n...[truncated]");
+      expect(attempt2Rec.status).toBe("completed");
+      expect(attempt2Rec.cleanedUp).toBe(true);
+      expect(unitFake.projects.has(attempt2Rec.projectId!)).toBe(false);
+    } finally {
+      await unitClient.close();
+      unitFake.stop();
+    }
+
+    // Part 3: Full pipeline end-to-end (key_writer_b fails attempt 1 + repair AND attempt 2 + repair ->
+    // keeps BOTH failed projects, journals both <=2KB assistant messages, stops cleanly with checker_no_output,
+    // zero merges -> bare resumePipeline authorizes fresh cycle and completes to MERGED!).
+    const pipeStateDir = join(caseDir, "pipe-state");
+    let keyWriterBLaunches = 0;
+    const pipeFake = startFakeT3Server({
+      requireRegisteredProject: true,
+      initialProjects: [{ id: "proj-fix-h", title: "fix-h", workspaceRoot: repoDir }],
+      outputHandler: (args) => {
+        const title = String(args.title ?? "");
+        if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+          return validKeyOut;
+        }
+        if (title.includes("reviewer")) {
+          return validReviewerOut;
+        }
+        return { status: "ready" };
+      },
+    });
+    // Force key_writer_b's first 2 attempts (+ their 2 repair turns) to end with null output and a >2KB assistant message!
+    pipeFake.injectFault("t3_thread_launch", {
+      kind: "activity_submissions",
+      remaining: 2,
+      submissions: [],
+      clearOutput: true,
+      assistantMessage: longAssistantMsg,
+      match: (args) => {
+        const isB = String(args.title ?? "").includes("key_writer_b");
+        if (isB) keyWriterBLaunches += 1;
+        return isB;
+      },
+    });
+    pipeFake.injectFault("t3_thread_send", {
+      kind: "activity_submissions",
+      remaining: 2,
+      submissions: [],
+      clearOutput: true,
+      assistantMessage: longAssistantMsg,
+      match: (_args, thread) => Boolean(thread?.title.includes("key_writer_b")),
+    });
+
+    try {
+      const pipeInit = initializeRun({
+        requestBytes: Buffer.from("Update README wording.\n", "utf8"),
+        repoSlug: "BrettHamlin/test-repo",
+        repoRoot: repoDir,
+        baseSha,
+        baseBranch: "main",
+        proofCommands: ["true"],
+        projectId: "proj-fix-h",
+        stateDir: pipeStateDir,
+        mcpUrl: pipeFake.mcpUrl,
+        mode: "full",
+      });
+      let mergeCount = 0;
+      const issueFiler = new InMemoryIssueFiler();
+      const prClient = new FakePrClient();
+      const commonOpts = {
+        stateDir: pipeStateDir,
+        mcpUrl: pipeFake.mcpUrl,
+        token: pipeFake.token,
+        issueFiler,
+        prClient,
+        mergeRunner: {
+          async mergePr() {
+            mergeCount += 1;
+            return { merged: true, mergeCommitSha: mergeSha, method: "merge", alreadyMerged: false };
+          },
+        },
+        pushBranch: () => undefined,
+        buildRunner: () => ({ headSha: sha1, branch: "feat/fix-h", claims: ["Updated README wording"] }),
+        proofRunner: () => ({ passed: true, commands: ["true"], summary: "ok" }),
+        sweepRunner: () => ({ status: "skipped" as const, reason: "no contract" }),
+        integrityScanner: () => ({ flags: [] }),
+        ciPollIntervalMs: 0,
+      };
+
+      const stopped = await runPipeline(pipeInit.runId, commonOpts);
+      expect(stopped.status).toBe("stopped");
+      expect(stopped.runStopped?.stopReason).toBe("checker_no_output");
+      expect(mergeCount).toBe(0);
+      expect(keyWriterBLaunches).toBe(2);
+
+      // Verify exactly 1 repair send per failed attempt (2 total sends to key_writer_b across 2 attempts),
+      // both failed projects KEPT in T3, and journal entries recorded with <=2KB assistant message.
+      const repairSendsB = pipeFake.calls.filter(
+        (c) =>
+          c.toolName === "t3_thread_send" &&
+          String(c.args.clientRequestId ?? "").includes(":no-output-repair"),
+      );
+      expect(repairSendsB).toHaveLength(2);
+      const bCid1 = stopped.runStopped?.checkerClientRequestId ?? "";
+      expect(bCid1).toContain(`fullsend:${pipeInit.runId}:key:`);
+      expect(bCid1).toContain("key_writer_b");
+      const bCid2 = `${bCid1}:cap-retry-2`;
+      const recB1 = stopped.checkers[bCid1]!;
+      const recB2 = stopped.checkers[bCid2]!;
+      expect(recB1.status).toBe("no_output");
+      expect(recB2.status).toBe("no_output");
+      expect(recB1.projectPreserved).toBe(true);
+      expect(recB2.projectPreserved).toBe(true);
+      expect(pipeFake.projects.has(recB1.projectId!)).toBe(true);
+      expect(pipeFake.projects.has(recB2.projectId!)).toBe(true);
+      expect(Buffer.byteLength(recB1.lastAssistantMessage!, "utf8")).toBeLessThanOrEqual(
+        MAX_LAST_ASSISTANT_MESSAGE_BYTES,
+      );
+      expect(Buffer.byteLength(recB2.lastAssistantMessage!, "utf8")).toBeLessThanOrEqual(
+        MAX_LAST_ASSISTANT_MESSAGE_BYTES,
+      );
+      // Verify journal contains both repair and no_output entries for both attempts.
+      const entries = parseJournalFile(pipeInit.runPaths.journalPath).entries;
+      expect(entries.filter((e) => e.type === "checker_no_output_repair_requested").length).toBeGreaterThanOrEqual(2);
+      expect(entries.filter((e) => e.type === "checker_no_output")).toHaveLength(2);
+
+      // Bare runPipeline resume authorizes fresh cycle (:resumed-1) and completes end-to-end to MERGED!
+      const resumed = await runPipeline(pipeInit.runId, commonOpts);
+      expect(resumed.status).toBe("completed");
+      expect(resumed.stopResumptions.map((r) => r.stopReason)).toEqual(["checker_no_output"]);
+      expect(resumed.checkers[`${bCid1}:resumed-1`]?.status).toBe("completed");
+      expect(resumed.checkers[`${bCid1}:resumed-1`]?.cleanedUp).toBe(true);
+      expect(mergeCount).toBe(1);
+      // Failed attempt projects remain preserved for post-mortem inspection even after resumed success!
+      expect(pipeFake.projects.has(recB1.projectId!)).toBe(true);
+      expect(pipeFake.projects.has(recB2.projectId!)).toBe(true);
+    } finally {
+      pipeFake.stop();
     }
   });
 });

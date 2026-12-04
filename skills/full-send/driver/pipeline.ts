@@ -9,6 +9,7 @@ import {
 } from "./brief.ts";
 import {
   CheckerCapCleanupError,
+  CheckerNoOutputError,
   CheckerRunawayError,
   createIsolatedCheckout,
   reconcileAllPendingCappedCheckers,
@@ -1208,6 +1209,7 @@ const AUTO_RESUMABLE_STOP_REASONS = new Set([
   "stalled_on_approval",
   "wait_timeout",
   "checker_runaway",
+  "checker_no_output",
   "checker_cleanup_uncertain",
   "approval_required",
   "token_expired",
@@ -3936,6 +3938,18 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           firstCapKind: err.firstCapKind,
           capMs: err.capMs,
           elapsedMs: err.elapsedMs,
+          ...(err.baseClientRequestId ? { checkerClientRequestId: err.baseClientRequestId } : {}),
+          ...(err.exhaustedCycle !== undefined ? { exhaustedCycle: err.exhaustedCycle } : {}),
+        });
+      }
+      if (err instanceof CheckerNoOutputError) {
+        return stopRun(currentStage, "checker_no_output", err.question, {
+          role: err.role,
+          threadId: err.threadId,
+          firstThreadId: err.firstThreadId,
+          lastError: err.lastError,
+          ...(err.firstError ? { firstError: err.firstError } : {}),
+          ...(err.lastAssistantMessage ? { lastAssistantMessage: err.lastAssistantMessage } : {}),
           ...(err.baseClientRequestId ? { checkerClientRequestId: err.baseClientRequestId } : {}),
           ...(err.exhaustedCycle !== undefined ? { exhaustedCycle: err.exhaustedCycle } : {}),
         });

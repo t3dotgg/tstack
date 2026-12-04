@@ -603,6 +603,7 @@ export interface ThreadStalledErrorInit {
   readonly pendingRequestCount: number;
   readonly threadStatus?: string;
   readonly stage?: string;
+  readonly idleMissingOutput?: boolean;
   readonly question: string;
   readonly message?: string;
 }
@@ -614,6 +615,7 @@ export class ThreadStalledError extends Error {
   readonly pendingRequestCount: number;
   readonly threadStatus?: string;
   readonly stage?: string;
+  readonly idleMissingOutput: boolean;
   readonly question: string;
 
   constructor(init: ThreadStalledErrorInit) {
@@ -625,6 +627,7 @@ export class ThreadStalledError extends Error {
     this.pendingRequestCount = init.pendingRequestCount;
     this.threadStatus = init.threadStatus;
     this.stage = init.stage;
+    this.idleMissingOutput = init.idleMissingOutput === true;
     this.question = init.question;
   }
 }
@@ -821,6 +824,13 @@ export interface WaitWithStallDetectionParams {
    * remains an explicit resumable timeout.
    */
   readonly rewaitOnTimeout?: boolean;
+  /**
+   * Fix H: when `true` (used by checkers), an idle completed run missing required output
+   * (`untilOutput: true`, `status === "completed"`, `activeRunId === null`, `pendingRequestCount === 0`)
+   * performs at most one brief confirmation wait (<= 1s) and then surfaces `ThreadStalledError`
+   * with `idleMissingOutput: true` immediately instead of sitting idle until `timeoutMs`.
+   */
+  readonly failFastOnIdleMissingOutput?: boolean;
   /**
    * Fix D (R-P5): optional runaway caps (sourced from lock.json checkerCaps for checkers).
    * - `noProgressTimeoutMs`: abort with CheckerCapExceededError("no_progress") when no new
@@ -1212,6 +1222,7 @@ export async function waitWithStallDetection(
   let completedOutputFetchAttempted = false;
   let forceCompletedFetchOnce = false;
   let consecutiveFailedDeadlineReads = 0;
+  let idleMissingOutputObserved = false;
 
   while (true) {
     if (params.signal?.aborted) {
@@ -1293,6 +1304,9 @@ export async function waitWithStallDetection(
       }
     }
     let sliceMs = deadlineBounded ? Math.min(pollCapMs, Math.max(1, deadline - now())) : Math.max(1, pollCapMs);
+    if (idleMissingOutputObserved && params.failFastOnIdleMissingOutput === true) {
+      sliceMs = Math.min(sliceMs, 1_000);
+    }
     const capDeadline = skipNoProgressRaceOnce ? wallDeadline : nextCapDeadline();
     if (capDeadline !== undefined) {
       sliceMs = Math.min(sliceMs, Math.max(1, capDeadline - now()));
@@ -1534,6 +1548,7 @@ export async function waitWithStallDetection(
         pendingRequestCount: inspection.pendingRequestCount,
         threadStatus: effectiveStatus,
         stage: params.stage,
+        idleMissingOutput: isIdleMissingOutput,
         question,
         message:
           params.timeoutMessage ??
@@ -1542,7 +1557,12 @@ export async function waitWithStallDetection(
     };
 
     const isSyntheticImmediateTimeout = elapsedMs < Math.min(500, sliceMs * 0.5);
-    if (now() >= deadline || isSyntheticImmediateTimeout) {
+    if (isIdleMissingOutput && params.failFastOnIdleMissingOutput === true) {
+      if (idleMissingOutputObserved || now() >= deadline || isSyntheticImmediateTimeout) {
+        throwWaitTimeout();
+      }
+      idleMissingOutputObserved = true;
+    } else if (now() >= deadline || isSyntheticImmediateTimeout) {
       throwWaitTimeout();
     }
 

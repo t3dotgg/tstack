@@ -138,6 +138,77 @@ export class CheckerCapCleanupError extends Error {
   }
 }
 
+export const CHECKER_NO_OUTPUT_REPAIR_PROMPT =
+  "Your turn ended without an accepted t3_submit_output. Submit your result now in the required schema.";
+
+export const MAX_LAST_ASSISTANT_MESSAGE_BYTES = 2048;
+
+export interface CheckerNoOutputErrorInit {
+  readonly role: CheckerRole;
+  readonly threadId: string;
+  readonly firstThreadId: string;
+  readonly lastError: string;
+  readonly firstError?: string;
+  readonly lastAssistantMessage?: string;
+  readonly baseClientRequestId?: string;
+  readonly exhaustedCycle?: number;
+  readonly question?: string;
+}
+
+export class CheckerNoOutputError extends Error {
+  readonly stopReason = "checker_no_output" as const;
+  readonly role: CheckerRole;
+  readonly threadId: string;
+  readonly firstThreadId: string;
+  readonly lastError: string;
+  readonly firstError?: string;
+  readonly lastAssistantMessage?: string;
+  readonly baseClientRequestId?: string;
+  readonly exhaustedCycle?: number;
+  readonly question: string;
+
+  constructor(init: CheckerNoOutputErrorInit) {
+    const question =
+      init.question ??
+      `Checker '${init.role}' ended without an accepted valid t3_submit_output after repair turn and fresh-thread retry ` +
+        `(attempt 1 thread '${init.firstThreadId}'; attempt 2 thread '${init.threadId}'): ${init.lastError} ` +
+        `Both attempts and their last assistant messages were journaled before cleanup. Inspect the journal, then run \`fullsend resume <run-id>\` to retry with a fresh pair of attempts.`;
+    super(question);
+    this.name = "CheckerNoOutputError";
+    this.role = init.role;
+    this.threadId = init.threadId;
+    this.firstThreadId = init.firstThreadId;
+    this.lastError = init.lastError;
+    this.firstError = init.firstError;
+    this.lastAssistantMessage = init.lastAssistantMessage;
+    this.baseClientRequestId = init.baseClientRequestId;
+    this.exhaustedCycle = init.exhaustedCycle;
+    this.question = question;
+  }
+}
+
+class CheckerTurnNoOutputError extends Error {
+  readonly rejectionError?: string;
+  constructor(message: string, rejectionError?: string) {
+    super(message);
+    this.name = "CheckerTurnNoOutputError";
+    this.rejectionError = rejectionError;
+  }
+}
+
+class CheckerAttemptNoOutputError extends Error {
+  readonly threadId: string;
+  readonly lastError: string;
+  readonly lastAssistantMessage?: string;
+  constructor(init: { readonly threadId: string; readonly lastError: string; readonly lastAssistantMessage?: string }) {
+    super(init.lastError);
+    this.name = "CheckerAttemptNoOutputError";
+    this.threadId = init.threadId;
+    this.lastError = init.lastError;
+    this.lastAssistantMessage = init.lastAssistantMessage;
+  }
+}
+
 export interface IsolatedCheckout {
   readonly checkoutDir: string;
   readonly commitSha: string;
@@ -194,10 +265,6 @@ export interface RunCheckerResult<R extends CheckerRole = CheckerRole, Out = Che
   readonly reattached: boolean;
   readonly output: Out;
 }
-
-const SUBMIT_OUTPUT_TOOL_RE = /(?:^|[.:/_-])t3_submit_output$/u;
-const SUBMIT_OUTPUT_TITLE_RE = /(?:^|[\s.:/_-])t3_submit_output(?:$|[\s(])/u;
-const SUBMIT_OUTPUT_ITEM_TYPES = new Set(["dynamic_tool", "mcp_tool_call", "tool_call", "output_submitted"]);
 
 function isKeyWriterRole(role: CheckerRole): boolean {
   return role === "key_writer_a" || role === "key_writer_b";
@@ -271,6 +338,8 @@ type CheckerJournalEvent =
   | "checker_completed"
   | "checker_failed"
   | "checker_capped"
+  | "checker_no_output_repair_requested"
+  | "checker_no_output"
   | "checker_cleaned_up"
   | "checker_cleanup_deferred";
 
@@ -448,376 +517,323 @@ async function findProjectByWorkspaceRoot(client: McpToolCaller, workspaceRoot: 
   return null;
 }
 
-function isSubmitOutputToolItem(item: ActivityItem): boolean {
-  if (typeof item.type !== "string" || !SUBMIT_OUTPUT_ITEM_TYPES.has(item.type)) return false;
-  if (item.type === "output_submitted") return true;
-  if (typeof item.toolName === "string" && SUBMIT_OUTPUT_TOOL_RE.test(item.toolName.trim())) return true;
-  if (typeof item.title === "string" && SUBMIT_OUTPUT_TITLE_RE.test(item.title.trim())) return true;
-  if (typeof item.text === "string" && item.text.trim().startsWith("{")) {
-    try {
-      const parsed = JSON.parse(item.text) as { toolName?: unknown; name?: unknown };
-      if (typeof parsed.toolName === "string" && SUBMIT_OUTPUT_TOOL_RE.test(parsed.toolName.trim())) return true;
-      if (typeof parsed.name === "string" && SUBMIT_OUTPUT_TOOL_RE.test(parsed.name.trim())) return true;
-    } catch {
-      // Truncated JSON prefix may still carry toolName.
-      const m = item.text.match(/"(?:toolName|name)"\s*:\s*"([^"]+)"/u);
-      if (m?.[1] && SUBMIT_OUTPUT_TOOL_RE.test(m[1].trim())) return true;
-    }
-  }
-  return false;
-}
+const REJECTED_SUBMIT_TOOL_RE = /t3_submit_output/u;
 
-async function readFullActivityItemText(
-  client: McpToolCaller,
-  threadId: string,
-  item: ActivityItem,
-  wallGuard?: WallBudgetGuard,
-): Promise<string> {
-  let fullText = typeof item.text === "string" ? item.text : "";
-  let truncated = item.textTruncated === true;
-  let nextOffset = typeof item.nextTextOffset === "number" ? item.nextTextOffset : undefined;
-  const seenOffsets = new Set<number>();
-
-  while (truncated) {
-    if (!item.itemId || nextOffset === undefined || seenOffsets.has(nextOffset)) {
-      throw new Error(
-        `Truncated t3_submit_output activity item '${item.itemId ?? "unknown"}' on thread '${threadId}' cannot be fully read.`,
-      );
-    }
-    seenOffsets.add(nextOffset);
-    wallGuard?.check();
-    const call = client.callTool("t3_thread_read", {
-      threadId,
-      view: "activity",
-      itemId: item.itemId,
-      textOffset: nextOffset,
-      maxCharsPerItem: 20_000,
-    });
-    const chunk = wallGuard ? await wallGuard.race(call) : await call;
-    wallGuard?.check();
-    const chunkItem =
-      (chunk as { item?: ActivityItem }).item ??
-      (Array.isArray((chunk as { items?: unknown }).items)
-        ? ((chunk as { items: ReadonlyArray<ActivityItem> }).items.find((i) => i.itemId === item.itemId) ??
-          (chunk as { items: ReadonlyArray<ActivityItem> }).items[0])
-        : undefined);
-    const piece =
-      typeof (chunk as { text?: unknown }).text === "string"
-        ? (chunk as { text: string }).text
-        : typeof chunkItem?.text === "string"
-          ? chunkItem.text
-          : "";
-    if (piece.length === 0) {
-      throw new Error(
-        `Truncated t3_submit_output activity item '${item.itemId}' on thread '${threadId}' returned empty continuation at offset ${nextOffset}.`,
-      );
-    }
-    fullText += piece;
-    truncated = (chunk as { textTruncated?: unknown }).textTruncated === true || chunkItem?.textTruncated === true;
-    nextOffset =
-      typeof (chunk as { nextTextOffset?: unknown }).nextTextOffset === "number"
-        ? (chunk as { nextTextOffset: number }).nextTextOffset
-        : typeof chunkItem?.nextTextOffset === "number"
-          ? chunkItem.nextTextOffset
-          : undefined;
-  }
-
-  return fullText;
-}
-
-const ACCEPTED_STATUS_RE = /^(?:accepted|ok|submitted|stored)$/iu;
-const REJECTION_TEXT_RE =
-  /\b(?:rejected|not accepted|did not accept|cannot accept|invalid|validation error|schema error|did not fit|does not match|isError|failed|error)\b/iu;
-const ACCEPTANCE_TEXT_RE = /\b(?:accepted|submitted|recorded|stored)\b/iu;
-
-function hasObjectErrorFlag(obj: Record<string, unknown>, targetRunId: string): boolean {
-  if (obj.isError === true || obj.accepted === false || obj.ok === false) return true;
-  if (typeof obj.error === "string" && obj.error.trim().length > 0) return true;
-  if (typeof obj.error === "object" && obj.error !== null) return true;
-  if (typeof obj.status === "string" && /\b(?:rejected|error|failed|invalid)\b/iu.test(obj.status)) return true;
-  if (
-    Object.prototype.hasOwnProperty.call(obj, "runId") &&
-    (typeof obj.runId !== "string" || obj.runId.trim() !== targetRunId)
-  ) {
-    return true;
-  }
-  if (typeof obj.structuredContent === "object" && obj.structuredContent !== null && !Array.isArray(obj.structuredContent)) {
-    if (hasObjectErrorFlag(obj.structuredContent as Record<string, unknown>, targetRunId)) return true;
-  }
-  return false;
-}
-
-function hasExplicitAcceptanceReceipt(obj: Record<string, unknown>, targetRunId: string): boolean {
-  if (typeof obj.runId === "string" && obj.runId.trim() === targetRunId) return true;
-  if (obj.accepted === true || obj.ok === true || obj.isError === false) return true;
-  if (typeof obj.status === "string" && ACCEPTED_STATUS_RE.test(obj.status.trim())) return true;
-  if (typeof obj.structuredContent === "object" && obj.structuredContent !== null && !Array.isArray(obj.structuredContent)) {
-    if (hasExplicitAcceptanceReceipt(obj.structuredContent as Record<string, unknown>, targetRunId)) return true;
-  }
-  return false;
-}
-
-type BlockDecodeVerdict = "accepted" | "rejected" | "none";
-
-function decodeContentBlockArray(
-  blocks: ReadonlyArray<unknown>,
-  targetRunId: string,
-  depth = 0,
-): BlockDecodeVerdict {
-  if (depth > 3 || blocks.length === 0) return "none";
-  let sawAccepted = false;
-
-  for (const block of blocks) {
-    if (typeof block !== "object" || block === null || Array.isArray(block)) {
-      return "rejected";
-    }
-    const b = block as Record<string, unknown>;
-    if (hasObjectErrorFlag(b, targetRunId)) return "rejected";
-    if (hasExplicitAcceptanceReceipt(b, targetRunId)) sawAccepted = true;
-
-    if (typeof b.text === "string") {
-      const trimmed = b.text.trim();
-      if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
-        let inner: unknown;
-        try {
-          inner = JSON.parse(trimmed);
-        } catch {
-          return "rejected";
-        }
-        if (Array.isArray(inner)) {
-          const nested = decodeContentBlockArray(inner, targetRunId, depth + 1);
-          if (nested === "rejected") return "rejected";
-          if (nested === "accepted") sawAccepted = true;
-        } else if (typeof inner === "object" && inner !== null) {
-          const innerObj = inner as Record<string, unknown>;
-          if (hasObjectErrorFlag(innerObj, targetRunId)) return "rejected";
-          if (Array.isArray(innerObj.content)) {
-            const nested = decodeContentBlockArray(innerObj.content, targetRunId, depth + 1);
-            if (nested === "rejected") return "rejected";
-            if (nested === "accepted") sawAccepted = true;
-          }
-          if (hasExplicitAcceptanceReceipt(innerObj, targetRunId)) sawAccepted = true;
-        } else {
-          return "rejected";
-        }
-      } else {
-        if (REJECTION_TEXT_RE.test(trimmed)) return "rejected";
-        if (ACCEPTANCE_TEXT_RE.test(trimmed)) sawAccepted = true;
-      }
-    }
-  }
-
-  return sawAccepted ? "accepted" : "none";
-}
-
-function decodeToolResultAcceptance(toolResult: unknown, targetRunId: string, depth = 0): boolean {
-  if (depth > 3 || toolResult === null || toolResult === undefined) return false;
-  if (Array.isArray(toolResult)) {
-    return decodeContentBlockArray(toolResult, targetRunId, depth) === "accepted";
-  }
-  if (typeof toolResult === "object") {
-    const resObj = toolResult as Record<string, unknown>;
-    if (hasObjectErrorFlag(resObj, targetRunId)) return false;
-    if (Array.isArray(resObj.content)) {
-      const contentVerdict = decodeContentBlockArray(resObj.content, targetRunId, depth + 1);
-      if (contentVerdict === "rejected") return false;
-      if (contentVerdict === "accepted") return true;
-    }
-    return hasExplicitAcceptanceReceipt(resObj, targetRunId);
-  }
-  if (typeof toolResult === "string") {
-    const trimmed = toolResult.trim();
+function extractErrorFromToolValue(value: unknown, depth = 0): string | undefined {
+  if (depth > 3 || value === null || value === undefined) return undefined;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return undefined;
     if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
       try {
-        return decodeToolResultAcceptance(JSON.parse(trimmed), targetRunId, depth + 1);
+        const inner = JSON.parse(trimmed);
+        const extracted = extractErrorFromToolValue(inner, depth + 1);
+        if (extracted) return extracted;
       } catch {
-        return false;
+        // Plain text starting with brace/bracket.
       }
     }
-    if (REJECTION_TEXT_RE.test(trimmed)) return false;
-    return ACCEPTANCE_TEXT_RE.test(trimmed);
+    return trimmed;
   }
-  return false;
-}
-
-function jsonValuesEqual(a: unknown, b: unknown): boolean {
-  if (Object.is(a, b)) return true;
-  if (typeof a !== typeof b || a === null || b === null) return false;
-  if (Array.isArray(a) || Array.isArray(b)) {
-    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
-    return a.every((item, i) => jsonValuesEqual(item, b[i]));
-  }
-  if (typeof a === "object" && typeof b === "object") {
-    const objA = a as Record<string, unknown>;
-    const objB = b as Record<string, unknown>;
-    const keysA = Object.keys(objA);
-    const keysB = Object.keys(objB);
-    if (keysA.length !== keysB.length) return false;
-    return keysA.every((k) => Object.prototype.hasOwnProperty.call(objB, k) && jsonValuesEqual(objA[k], objB[k]));
-  }
-  return false;
-}
-
-type SubmissionCheckVerdict = "accepted" | "rejected" | "ambiguous";
-
-function evaluateSubmissionActivityItem(
-  item: ActivityItem,
-  fullText: string,
-  targetRunId: string,
-  role: CheckerRole,
-  expectedOutput: unknown,
-  validateOutput: (raw: unknown) => unknown,
-): SubmissionCheckVerdict {
-  if (item.status !== "completed" || item.isError === true) return "rejected";
-  if (item.type === "output_submitted") {
-    if (fullText.trim().startsWith("{")) {
-      const parsed = JSON.parse(fullText) as unknown;
-      if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
-        return !hasObjectErrorFlag(parsed as Record<string, unknown>, targetRunId) ? "accepted" : "rejected";
+  if (Array.isArray(value)) {
+    const parts: string[] = [];
+    for (const block of value) {
+      if (typeof block !== "object" || block === null || Array.isArray(block)) continue;
+      const b = block as Record<string, unknown>;
+      if (typeof b.error === "string" && b.error.trim()) {
+        parts.push(b.error.trim());
+        continue;
+      }
+      if (typeof b.text === "string" && b.text.trim()) {
+        const t = b.text.trim();
+        if (t.startsWith("{") || t.startsWith("[")) {
+          try {
+            const inner = JSON.parse(t);
+            if (typeof inner === "object" && inner !== null && !Array.isArray(inner)) {
+              const obj = inner as Record<string, unknown>;
+              if (typeof obj.error === "string" && obj.error.trim()) {
+                parts.push(obj.error.trim());
+                continue;
+              }
+              if (typeof obj.message === "string" && obj.message.trim()) {
+                parts.push(obj.message.trim());
+                continue;
+              }
+              if (obj.isError === true || obj.accepted === false || obj.ok === false) {
+                parts.push(t);
+                continue;
+              }
+              if (Object.keys(obj).every((k) => k === "runId")) continue;
+            }
+          } catch {
+            // Fall through to raw text.
+          }
+        }
+        parts.push(t);
       }
     }
-    return "accepted";
+    return parts.length > 0 ? parts.join("\n") : undefined;
   }
-
-  let parsedRaw: unknown;
-  try {
-    parsedRaw = JSON.parse(fullText);
-  } catch {
-    throw new Error(
-      `Could not decode t3_submit_output activity item '${item.itemId ?? "unknown"}' JSON text.`,
-    );
-  }
-  if (typeof parsedRaw !== "object" || parsedRaw === null || Array.isArray(parsedRaw)) {
-    return "rejected";
-  }
-  const parsed = parsedRaw as Record<string, unknown>;
-  if (hasObjectErrorFlag(parsed, targetRunId)) return "rejected";
-
-  const toolResult =
-    parsed.output !== undefined
-      ? parsed.output
-      : parsed.result !== undefined
-        ? parsed.result
-        : parsed.response;
-
-  if (toolResult !== undefined) {
-    return decodeToolResultAcceptance(toolResult, targetRunId) ? "accepted" : "rejected";
-  }
-
-  if (Array.isArray(parsed.content)) {
-    const contentVerdict = decodeContentBlockArray(parsed.content, targetRunId);
-    if (contentVerdict === "rejected") return "rejected";
-    if (contentVerdict === "accepted") return "accepted";
-  }
-
-  if (hasExplicitAcceptanceReceipt(parsed, targetRunId)) {
-    return "accepted";
-  }
-
-  // Some T3 providers (e.g. Antigravity ACP) omit tool `output` on completed `dynamic_tool`
-  // activity items and include only `{ toolName, input: { json } }`. Accept ONLY when `input.json`
-  // parses, strictly passes the role's output schema validator, AND structurally equals T3's
-  // persisted `waited.output`. A schema-valid submission whose payload differs from `waited.output`
-  // is treated as ambiguous (rejecting the run).
-  if (typeof parsed.input === "object" && parsed.input !== null && !Array.isArray(parsed.input)) {
-    const rawJson = (parsed.input as Record<string, unknown>).json;
-    if (typeof rawJson === "string" && rawJson.trim().length > 0) {
-      let decoded: unknown;
-      try {
-        decoded = JSON.parse(rawJson);
-        validateOutput(decoded);
-      } catch {
-        return "rejected";
-      }
-      return jsonValuesEqual(decoded, expectedOutput) ? "accepted" : "ambiguous";
+  if (typeof value === "object") {
+    const obj = value as Record<string, unknown>;
+    if (typeof obj.error === "string" && obj.error.trim()) return obj.error.trim();
+    if (typeof obj.error === "object" && obj.error !== null) {
+      const nested = extractErrorFromToolValue(obj.error, depth + 1);
+      if (nested) return nested;
+    }
+    if (typeof obj.message === "string" && obj.message.trim()) return obj.message.trim();
+    if (Array.isArray(obj.content)) {
+      const nested = extractErrorFromToolValue(obj.content, depth + 1);
+      if (nested) return nested;
+    }
+    if (typeof obj.structuredContent === "object" && obj.structuredContent !== null) {
+      const nested = extractErrorFromToolValue(obj.structuredContent, depth + 1);
+      if (nested) return nested;
     }
   }
-
-  return "rejected";
+  return undefined;
 }
 
-async function verifySingleAcceptedSubmission(
+/**
+ * Best-effort diagnostic helper invoked ONLY after T3 returned no output (never to decide whether
+ * output exists): scans the target run's activity for a rejected `t3_submit_output` call so the
+ * repair turn can echo T3's exact schema validation error verbatim.
+ */
+async function readBestEffortSubmissionRejectionError(
   client: McpToolCaller,
-  role: CheckerRole,
   threadId: string,
   runId: string | undefined,
-  expectedOutput: unknown,
-  validateOutput: (raw: unknown) => unknown,
-  wallGuard?: WallBudgetGuard,
-): Promise<void> {
-  let afterPosition = -1;
-  const seenPositions = new Set<number>();
-  let targetRunId = runId;
-  let acceptedCount = 0;
-  let ambiguousCount = 0;
-
-  while (true) {
-    wallGuard?.check();
-    const call = client.callTool("t3_thread_read", {
-      threadId,
-      view: "activity",
-      afterPosition,
-      limit: 100,
-    });
-    const res = wallGuard ? await wallGuard.race(call) : await call;
-    wallGuard?.check();
-    const threadObj = (res as { thread?: { latestRunId?: unknown } }).thread;
-    if (!targetRunId && typeof threadObj?.latestRunId === "string" && threadObj.latestRunId.trim()) {
-      targetRunId = threadObj.latestRunId.trim();
-    }
+  scheduleTimer?: (callback: () => void, delayMs: number) => () => void,
+): Promise<string | undefined> {
+  if (!threadId.trim()) return undefined;
+  try {
+    const res = await raceWithShortTimeout(
+      client.callTool("t3_thread_read", {
+        threadId,
+        view: "activity",
+        limit: 100,
+        maxCharsPerItem: 20_000,
+      }),
+      CAP_RECOVERY_RPC_TIMEOUT_MS,
+      "t3_thread_read(activity)",
+      scheduleTimer,
+    );
     const items = Array.isArray((res as { items?: unknown }).items)
       ? ((res as { items: ReadonlyArray<ActivityItem> }).items)
       : [];
-
+    const threadObj = (res as { thread?: { latestRunId?: unknown } }).thread;
+    const targetRunId =
+      runId ?? (typeof threadObj?.latestRunId === "string" && threadObj.latestRunId.trim() ? threadObj.latestRunId.trim() : undefined);
+    let lastError: string | undefined;
     for (const item of items) {
-      if (!targetRunId) {
-        throw new Error(`Cannot verify single submission for checker '${role}' without target runId.`);
-      }
-      if (item.runId !== targetRunId) continue;
-      if (item.status !== "completed" || item.isError === true) continue;
-      if (typeof item.type !== "string" || !SUBMIT_OUTPUT_ITEM_TYPES.has(item.type)) continue;
-      let isSubmit = isSubmitOutputToolItem(item);
-      let fullText: string | undefined;
-      if (!isSubmit && item.textTruncated === true && typeof item.text === "string" && !/"(?:toolName|name)"\s*:/u.test(item.text)) {
-        fullText = await readFullActivityItemText(client, threadId, item, wallGuard);
-        isSubmit = isSubmitOutputToolItem({ ...item, text: fullText });
-      }
-      if (!isSubmit) continue;
-      if (fullText === undefined) {
-        fullText = await readFullActivityItemText(client, threadId, item, wallGuard);
-      }
-      const verdict = evaluateSubmissionActivityItem(item, fullText, targetRunId, role, expectedOutput, validateOutput);
-      if (verdict === "accepted") {
-        acceptedCount += 1;
-      } else if (verdict === "ambiguous") {
-        ambiguousCount += 1;
+      if (targetRunId && item.runId && item.runId !== targetRunId) continue;
+      const toolHint = `${item.toolName ?? ""} ${item.title ?? ""} ${typeof item.text === "string" ? item.text.slice(0, 512) : ""}`;
+      if (!REJECTED_SUBMIT_TOOL_RE.test(toolHint)) continue;
+      if (typeof item.text === "string" && item.text.trim().startsWith("{")) {
+        try {
+          const parsedRaw = JSON.parse(item.text) as unknown;
+          if (typeof parsedRaw === "object" && parsedRaw !== null && !Array.isArray(parsedRaw)) {
+            const parsed = parsedRaw as Record<string, unknown>;
+            const toolResult =
+              parsed.output !== undefined
+                ? parsed.output
+                : parsed.result !== undefined
+                  ? parsed.result
+                  : parsed.response;
+            const hasRejectionSignal =
+              item.status !== "completed" ||
+              item.isError === true ||
+              parsed.isError === true ||
+              (typeof toolResult === "object" &&
+                toolResult !== null &&
+                !Array.isArray(toolResult) &&
+                ((toolResult as Record<string, unknown>).isError === true ||
+                  typeof (toolResult as Record<string, unknown>).error === "string")) ||
+              (Array.isArray(toolResult) &&
+                toolResult.some(
+                  (b) =>
+                    typeof b === "object" &&
+                    b !== null &&
+                    ((b as Record<string, unknown>).isError === true ||
+                      (typeof (b as Record<string, unknown>).text === "string" &&
+                        /"isError"\s*:\s*true/u.test((b as Record<string, unknown>).text as string))),
+                ));
+            if (hasRejectionSignal) {
+              const extracted =
+                (toolResult !== undefined ? extractErrorFromToolValue(toolResult) : undefined) ??
+                (Array.isArray(parsed.content) ? extractErrorFromToolValue(parsed.content) : undefined) ??
+                (typeof parsed.error === "string" && parsed.error.trim() ? parsed.error.trim() : undefined);
+              if (extracted) lastError = extracted;
+            }
+          }
+        } catch {
+          // Ignore truncated/non-JSON diagnostic items.
+        }
       }
     }
+    return lastError;
+  } catch (err) {
+    if (err instanceof TokenExpiredError) throw err;
+    return undefined;
+  }
+}
 
-    const hasMore = (res as { hasMore?: unknown }).hasMore === true;
-    const nextPosition = (res as { nextPosition?: unknown }).nextPosition;
-    if (
-      !hasMore ||
-      typeof nextPosition !== "number" ||
-      !Number.isInteger(nextPosition) ||
-      nextPosition <= afterPosition ||
-      seenPositions.has(nextPosition)
-    ) {
-      break;
+function truncateUtf8Bytes(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  const suffix = "\n...[truncated]";
+  const budget = Math.max(0, maxBytes - Buffer.byteLength(suffix, "utf8"));
+  let end = Math.min(text.length, budget);
+  while (end > 0 && Buffer.byteLength(text.slice(0, end), "utf8") > budget) {
+    end -= 1;
+  }
+  // Avoid splitting a UTF-16 surrogate pair at the truncation boundary.
+  if (end > 0) {
+    const code = text.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      end -= 1;
     }
-    seenPositions.add(nextPosition);
-    afterPosition = nextPosition;
+  }
+  return `${text.slice(0, end)}${suffix}`;
+}
+
+function buildNoOutputRepairMessage(rejectionError?: string): string {
+  const trimmed = rejectionError?.trim();
+  if (!trimmed) return CHECKER_NO_OUTPUT_REPAIR_PROMPT;
+  return `${CHECKER_NO_OUTPUT_REPAIR_PROMPT}\n\nRejected submission validation error:\n${trimmed}`;
+}
+
+function isAssistantThreadItem(item: Record<string, unknown>): boolean {
+  const role = typeof item.role === "string" ? item.role.trim().toLowerCase() : "";
+  const author = typeof item.author === "string" ? item.author.trim().toLowerCase() : "";
+  const type = typeof item.type === "string" ? item.type.trim().toLowerCase() : "";
+  return (
+    role === "assistant" ||
+    author === "assistant" ||
+    type === "assistant_message" ||
+    type === "assistant"
+  );
+}
+
+function pickLastAssistantMessageFromItems(items: ReadonlyArray<unknown>): string | undefined {
+  let bestWithPosition: { readonly position: number; readonly text: string } | undefined;
+  const withoutPosition: string[] = [];
+  for (const raw of items) {
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) continue;
+    const item = raw as Record<string, unknown>;
+    if (!isAssistantThreadItem(item)) continue;
+    const text = typeof item.text === "string" ? item.text.trim() : "";
+    if (!text) continue;
+    if (typeof item.position === "number" && Number.isFinite(item.position)) {
+      if (!bestWithPosition || item.position >= bestWithPosition.position) {
+        bestWithPosition = { position: item.position, text };
+      }
+    } else {
+      withoutPosition.push(text);
+    }
+  }
+  if (bestWithPosition) return bestWithPosition.text;
+  // T3 messages view returns newest-first by default when position is absent.
+  return withoutPosition[0];
+}
+
+async function readLastAssistantMessage(
+  client: McpToolCaller,
+  threadId: string,
+  scheduleTimer?: (callback: () => void, delayMs: number) => () => void,
+): Promise<string | undefined> {
+  if (!threadId.trim()) return undefined;
+  try {
+    const msgRes = await raceWithShortTimeout(
+      client.callTool("t3_thread_read", {
+        threadId,
+        view: "messages",
+        limit: 20,
+        maxCharsPerItem: 4096,
+      }),
+      CAP_RECOVERY_RPC_TIMEOUT_MS,
+      "t3_thread_read(messages)",
+      scheduleTimer,
+    );
+    const msgItems = Array.isArray((msgRes as { items?: unknown }).items)
+      ? ((msgRes as { items: ReadonlyArray<unknown> }).items)
+      : [];
+    const fromMessages = pickLastAssistantMessageFromItems(msgItems);
+    if (fromMessages) {
+      return truncateUtf8Bytes(fromMessages, MAX_LAST_ASSISTANT_MESSAGE_BYTES);
+    }
+  } catch (err) {
+    if (err instanceof TokenExpiredError) throw err;
+    // Best-effort fallback to activity view below.
   }
 
-  if (ambiguousCount > 0) {
-    throw new Error(
-      `Ambiguous t3_submit_output activity for checker '${role}' (threadId=${threadId}, runId=${targetRunId ?? "unknown"}): observed ${ambiguousCount} schema-valid outputless submission(s) differing from T3 persisted output.`,
-    );
-  }
-  if (acceptedCount !== 1) {
-    throw new Error(
-      `Expected exactly 1 accepted t3_submit_output submission for checker '${role}' (threadId=${threadId}, runId=${targetRunId ?? "unknown"}), observed ${acceptedCount}.`,
-    );
+  try {
+    let best: { readonly position: number; readonly text: string } | undefined;
+    let firstWithoutPos: string | undefined;
+    let afterPosition: number | undefined;
+    const seenPositions = new Set<number>();
+    for (let page = 0; page < 10; page += 1) {
+      const args: Record<string, unknown> = {
+        threadId,
+        view: "activity",
+        limit: 100,
+        maxCharsPerItem: 4096,
+      };
+      if (afterPosition !== undefined) {
+        args.afterPosition = afterPosition;
+      }
+      const actRes = await raceWithShortTimeout(
+        client.callTool("t3_thread_read", args),
+        CAP_RECOVERY_RPC_TIMEOUT_MS,
+        "t3_thread_read(activity)",
+        scheduleTimer,
+      );
+      const actItems = Array.isArray((actRes as { items?: unknown }).items)
+        ? ((actRes as { items: ReadonlyArray<unknown> }).items)
+        : [];
+      for (const raw of actItems) {
+        if (typeof raw !== "object" || raw === null || Array.isArray(raw)) continue;
+        const item = raw as Record<string, unknown>;
+        if (!isAssistantThreadItem(item)) continue;
+        const text = typeof item.text === "string" ? item.text.trim() : "";
+        if (!text) continue;
+        if (typeof item.position === "number" && Number.isFinite(item.position)) {
+          if (!best || item.position >= best.position) {
+            best = { position: item.position, text };
+          }
+        } else if (firstWithoutPos === undefined) {
+          firstWithoutPos = text;
+        }
+      }
+      const hasMore = (actRes as { hasMore?: unknown }).hasMore === true;
+      const nextPosition = (actRes as { nextPosition?: unknown }).nextPosition;
+      // Only paginate forward when items are returned in ascending position order.
+      const firstPos =
+        actItems.length > 0 && typeof (actItems[0] as { position?: unknown }).position === "number"
+          ? ((actItems[0] as { position: number }).position)
+          : undefined;
+      const lastPos =
+        actItems.length > 0 && typeof (actItems.at(-1) as { position?: unknown }).position === "number"
+          ? ((actItems.at(-1) as { position: number }).position)
+          : undefined;
+      const isAscending = firstPos !== undefined && lastPos !== undefined && lastPos >= firstPos;
+      if (
+        !hasMore ||
+        !isAscending ||
+        typeof nextPosition !== "number" ||
+        !Number.isInteger(nextPosition) ||
+        (afterPosition !== undefined && nextPosition <= afterPosition) ||
+        seenPositions.has(nextPosition)
+      ) {
+        break;
+      }
+      seenPositions.add(nextPosition);
+      afterPosition = nextPosition;
+    }
+    const chosen = best?.text ?? firstWithoutPos;
+    return chosen ? truncateUtf8Bytes(chosen, MAX_LAST_ASSISTANT_MESSAGE_BYTES) : undefined;
+  } catch (err) {
+    if (err instanceof TokenExpiredError) throw err;
+    return undefined;
   }
 }
 
@@ -1583,10 +1599,12 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
   }
 
   const replayedState = readCheckerJournalState(journalPath);
-  // Match ONLY checker_runaway resumptions belonging to THIS specific checker (baseClientRequestId).
-  const matchingRunawayResumptions =
+  // Match ONLY checker_runaway / checker_no_output resumptions belonging to THIS specific checker (baseClientRequestId).
+  const matchingCycleResumptions =
     replayedState?.stopResumptions.filter(
-      (r) => r.stopReason === "checker_runaway" && r.checkerClientRequestId === baseClientRequestId,
+      (r) =>
+        (r.stopReason === "checker_runaway" || r.stopReason === "checker_no_output") &&
+        r.checkerClientRequestId === baseClientRequestId,
     ) ?? [];
 
   const returnCachedCompleted = async (
@@ -1653,7 +1671,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
   const reconcileAllCappedForBaseCid = async (): Promise<void> => {
     const cur = readCheckerJournalState(journalPath);
     if (!cur) return;
-    for (let c = 0; c <= matchingRunawayResumptions.length; c += 1) {
+    for (let c = 0; c <= matchingCycleResumptions.length; c += 1) {
       const pfx = cyclePrefixFor(c);
       for (const candidateCid of [pfx, `${pfx}:cap-retry-2`]) {
         const rec = cur.checkers[candidateCid];
@@ -1667,10 +1685,10 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
     }
   };
 
-  // Reuse any already-completed result across prior cycles/attempts (e.g., sibling already finished before runaway stop),
+  // Reuse any already-completed result across prior cycles/attempts (e.g., sibling already finished before runaway/no-output stop),
   // reconciling any outstanding capped attempts (e.g., transient delete failure on attempt 1) before returning cached output.
   if (replayedState) {
-    for (let c = 0; c <= matchingRunawayResumptions.length; c += 1) {
+    for (let c = 0; c <= matchingCycleResumptions.length; c += 1) {
       const prefix = cyclePrefixFor(c);
       for (const candidateCid of [prefix, `${prefix}:cap-retry-2`]) {
         const rec = replayedState.checkers[candidateCid];
@@ -1696,7 +1714,9 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
         pinnedModelSelection,
       );
       if (existing.status === "failed") {
-        if (!existing.cleanedUp && (existing.projectId || existing.checkoutDir)) {
+        // Fix H: failed checker projects marked projectPreserved=true are kept for inspection;
+        // only drain legacy unpreserved deferred cleanups.
+        if (!existing.cleanedUp && !existing.projectPreserved && (existing.projectId || existing.checkoutDir)) {
           try {
             await cleanupRetainedChecker(client, journalPath, params.runId, clientRequestId);
           } catch {
@@ -1721,10 +1741,14 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
     let startedJournaled = existing?.status === "started";
     let cleanedUp = existing?.cleanedUp ?? false;
     let retainForResume = false;
+    let preserveProjectOnFailure = false;
     let capRecoveryEntered = false;
     let deferDestructiveCleanupReason: string | undefined;
     let preserveProjectOnDefer = existing?.projectPreserved === true;
     let attemptInterrupted = existing?.interrupted === true;
+    let repairRequested = existing?.repairRequested === true;
+    let repairRunId: string | undefined = existing?.repairRunId;
+    let repairMessage: string | undefined = existing?.repairMessage;
     let primaryError: unknown;
 
     try {
@@ -1805,7 +1829,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
           return () => clearTimeout(t);
         });
 
-      let waited: Record<string, unknown>;
+      let validated!: Out;
       let effectiveRunId: string | undefined;
       try {
         if (!threadId) {
@@ -1954,20 +1978,206 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
         const persistedLastProgressMs = persistedForTiming?.lastProgressAtMs;
         const persistedLastItemCount = persistedForTiming?.lastItemCount;
 
-        waited = await waitWithStallDetection(client, {
+        const wallGuard = createWallBudgetGuard({
           threadId,
-          runId: threadRunId,
-          untilOutput: true,
-          timeoutMs: totalTimeoutMs,
-          pollCapMs,
-          noProgressTimeoutMs,
+          runId: repairRunId ?? threadRunId,
+          waitStartMs: effectiveWaitStartMs,
           wallTimeoutMs,
-          initialWaitStartMs: effectiveWaitStartMs,
-          ...(persistedLastProgressMs !== undefined ? { initialLastProgressAtMs: persistedLastProgressMs } : {}),
-          ...(persistedLastItemCount !== undefined ? { initialLastItemCount: persistedLastItemCount } : {}),
-          onProgress: ({ itemCount, observedAtMs }) => {
+          stage: `checker:${role}`,
+          now: params.now,
+          scheduleTimer: params.scheduleTimer,
+        });
+
+        const waitAndValidateTurn = async (
+          targetRunId: string | undefined,
+          waitOpts: { readonly freshProgressWindow: boolean },
+        ): Promise<{ readonly validated: Out; readonly effectiveRunId: string | undefined }> => {
+          let waited: Record<string, unknown>;
+          try {
+            waited = await waitWithStallDetection(client, {
+              threadId: threadId!,
+              runId: targetRunId,
+              untilOutput: true,
+              failFastOnIdleMissingOutput: true,
+              timeoutMs: totalTimeoutMs,
+              pollCapMs,
+              noProgressTimeoutMs,
+              wallTimeoutMs,
+              initialWaitStartMs: effectiveWaitStartMs,
+              ...(waitOpts.freshProgressWindow
+                ? { initialLastProgressAtMs: nowFn() }
+                : {
+                    ...(persistedLastProgressMs !== undefined ? { initialLastProgressAtMs: persistedLastProgressMs } : {}),
+                    ...(persistedLastItemCount !== undefined ? { initialLastItemCount: persistedLastItemCount } : {}),
+                  }),
+              onProgress: ({ itemCount, observedAtMs }) => {
+                try {
+                  appendNextCheckerJournal(journalPath, params.runId, "checker_progress", clientRequestId, {
+                    role,
+                    briefId: brief.briefId,
+                    briefSha256: brief.briefSha256,
+                    requestSha256: brief.requestSha256,
+                    baseSha: effectiveBaseSha,
+                    commitSha,
+                    clientRequestId,
+                    ...(projectId ? { projectId } : {}),
+                    ...(checkoutDir ? { checkoutDir } : {}),
+                    threadId,
+                    ...(targetRunId ? { threadRunId: targetRunId } : {}),
+                    modelSelection: pinnedModelSelection,
+                    provider: pinnedModelSelection.provider,
+                    model: pinnedModelSelection.model,
+                    waitStartedAtMs: effectiveWaitStartMs,
+                    lastProgressAtMs: observedAtMs,
+                    lastItemCount: itemCount,
+                  });
+                } catch {
+                  // Progress persistence is best-effort; never disrupt wait loop.
+                }
+              },
+              now: params.now,
+              sleep: params.sleep,
+              scheduleTimer: params.scheduleTimer,
+              signal: params.signal,
+              stage: `checker:${role}`,
+              timeoutMessage: `Checker '${role}' timed out waiting for output (threadId=${threadId}, clientRequestId=${clientRequestId}); temporary project retained for resume.`,
+            });
+          } catch (waitErr) {
+            if (waitErr instanceof ThreadStalledError && waitErr.idleMissingOutput) {
+              const rejErr = await readBestEffortSubmissionRejectionError(
+                client,
+                threadId!,
+                waitErr.runId ?? targetRunId,
+                params.scheduleTimer,
+              );
+              throw new CheckerTurnNoOutputError(
+                `Checker '${role}' thread '${threadId}' ended its turn without an accepted t3_submit_output.`,
+                rejErr,
+              );
+            }
+            throw waitErr;
+          }
+
+          const resolvedRunId =
+            typeof waited.runId === "string" && waited.runId.trim() ? waited.runId.trim() : targetRunId;
+
+          if (typeof waited.status === "string" && waited.status !== "completed") {
+            const rejErr = await readBestEffortSubmissionRejectionError(
+              client,
+              threadId!,
+              resolvedRunId,
+              params.scheduleTimer,
+            );
+            throw new CheckerTurnNoOutputError(
+              `Checker '${role}' thread '${threadId}' ended with non-completed status '${waited.status}'.`,
+              rejErr,
+            );
+          }
+
+          // Fix H: Trust T3's own output receipt (non-null output from t3_thread_wait / outputSchema)
+          // as the sole source of truth for whether the checker submitted output.
+          if (waited.output === undefined || waited.output === null) {
+            const rejErr = await readBestEffortSubmissionRejectionError(
+              client,
+              threadId!,
+              resolvedRunId,
+              params.scheduleTimer,
+            );
+            throw new CheckerTurnNoOutputError(
+              `Checker '${role}' thread '${threadId}' completed with no structured output.`,
+              rejErr,
+            );
+          }
+
+          let parsedOut: Out;
+          try {
+            parsedOut = validateOutput(waited.output);
+            if (role === "reviewer" || !params.validateOutputOverride) {
+              assertOutputMatchesBoundShas(
+                role,
+                parsedOut as unknown as CheckerOutputByRole[CheckerRole],
+                effectiveBaseSha,
+                commitSha,
+              );
+            }
+          } catch (valErr) {
+            const valMsg = valErr instanceof Error ? valErr.message : String(valErr);
+            throw new CheckerTurnNoOutputError(valMsg, valMsg);
+          }
+
+          return { validated: parsedOut, effectiveRunId: resolvedRunId };
+        };
+
+        const dispatchRepairTurn = async (msg: string): Promise<string | undefined> => {
+          wallGuard.check();
+          retainForResume = true;
+          let sent: Record<string, unknown>;
+          try {
+            const sendCall = client.callTool("t3_thread_send", {
+              threadId,
+              mode: "queue",
+              clientRequestId: `${clientRequestId}:no-output-repair`,
+              outputSchema: effectiveOutputSchema,
+              message: msg,
+            });
+            sent = await wallGuard.race(sendCall);
+          } catch (sendErr) {
+            if (sendErr instanceof McpToolError) {
+              retainForResume = false;
+              throw new CheckerTurnNoOutputError(
+                `Failed to deliver repair turn to checker '${role}' thread '${threadId}': ${sendErr.message}`,
+              );
+            }
+            throw sendErr;
+          }
+          wallGuard.check();
+          const sentRunId = typeof sent.runId === "string" && sent.runId.trim() ? sent.runId.trim() : undefined;
+          repairRunId = sentRunId;
+          if (sentRunId) threadRunId = sentRunId;
+          appendNextCheckerJournal(journalPath, params.runId, "checker_no_output_repair_requested", clientRequestId, {
+            role,
+            briefId: brief.briefId,
+            briefSha256: brief.briefSha256,
+            requestSha256: brief.requestSha256,
+            baseSha: effectiveBaseSha,
+            commitSha,
+            clientRequestId,
+            ...(projectId ? { projectId } : {}),
+            ...(checkoutDir ? { checkoutDir } : {}),
+            threadId,
+            ...(sentRunId ? { threadRunId: sentRunId, repairRunId: sentRunId } : {}),
+            modelSelection: pinnedModelSelection,
+            provider: pinnedModelSelection.provider,
+            model: pinnedModelSelection.model,
+            attempt: attemptNumber,
+            repairMessage: msg,
+            lastProgressAtMs: nowFn(),
+          });
+          retainForResume = false;
+          return sentRunId;
+        };
+
+        try {
+          let turnResult: { readonly validated: Out; readonly effectiveRunId: string | undefined };
+          if (repairRequested) {
+            // Crash-resume idempotency: strictly one repair turn per attempt.
+            const resumingExistingRepairRun = Boolean(repairRunId);
+            if (!repairRunId) {
+              await dispatchRepairTurn(repairMessage ?? CHECKER_NO_OUTPUT_REPAIR_PROMPT);
+            }
+            turnResult = await waitAndValidateTurn(repairRunId, {
+              freshProgressWindow: !resumingExistingRepairRun,
+            });
+          } else {
             try {
-              appendNextCheckerJournal(journalPath, params.runId, "checker_progress", clientRequestId, {
+              turnResult = await waitAndValidateTurn(threadRunId, { freshProgressWindow: false });
+            } catch (firstErr) {
+              if (!(firstErr instanceof CheckerTurnNoOutputError)) {
+                throw firstErr;
+              }
+              const beforeRepairMsg = await readLastAssistantMessage(client, threadId, params.scheduleTimer);
+              const builtRepairMsg = buildNoOutputRepairMessage(firstErr.rejectionError);
+              appendNextCheckerJournal(journalPath, params.runId, "checker_no_output_repair_requested", clientRequestId, {
                 role,
                 briefId: brief.briefId,
                 briefSha256: brief.briefSha256,
@@ -1982,49 +2192,54 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
                 modelSelection: pinnedModelSelection,
                 provider: pinnedModelSelection.provider,
                 model: pinnedModelSelection.model,
-                waitStartedAtMs: effectiveWaitStartMs,
-                lastProgressAtMs: observedAtMs,
-                lastItemCount: itemCount,
+                attempt: attemptNumber,
+                error: firstErr.message,
+                ...(firstErr.rejectionError ? { rejectionError: firstErr.rejectionError } : {}),
+                repairMessage: builtRepairMsg,
+                ...(beforeRepairMsg ? { lastAssistantMessage: beforeRepairMsg } : {}),
               });
-            } catch {
-              // Progress persistence is best-effort; never disrupt wait loop.
+              repairRequested = true;
+              repairMessage = builtRepairMsg;
+              const sentRunId = await dispatchRepairTurn(builtRepairMsg);
+              turnResult = await waitAndValidateTurn(sentRunId, { freshProgressWindow: true });
             }
-          },
-          now: params.now,
-          sleep: params.sleep,
-          scheduleTimer: params.scheduleTimer,
-          signal: params.signal,
-          stage: `checker:${role}`,
-          timeoutMessage: `Checker '${role}' timed out waiting for output (threadId=${threadId}, clientRequestId=${clientRequestId}); temporary project retained for resume.`,
-        });
-
-        if (typeof waited.status === "string" && waited.status !== "completed") {
-          throw new Error(`Checker '${role}' thread '${threadId}' ended with non-completed status '${waited.status}'.`);
+          }
+          validated = turnResult.validated;
+          effectiveRunId = turnResult.effectiveRunId;
+        } catch (noOutErr) {
+          if (noOutErr instanceof CheckerTurnNoOutputError) {
+            const lastAssistantMessage = await readLastAssistantMessage(client, threadId, params.scheduleTimer);
+            preserveProjectOnFailure = true;
+            appendNextCheckerJournal(journalPath, params.runId, "checker_no_output", clientRequestId, {
+              role,
+              briefId: brief.briefId,
+              briefSha256: brief.briefSha256,
+              requestSha256: brief.requestSha256,
+              baseSha: effectiveBaseSha,
+              commitSha,
+              clientRequestId,
+              ...(projectId ? { projectId } : {}),
+              ...(checkoutDir ? { checkoutDir } : {}),
+              threadId,
+              ...(repairRunId ? { threadRunId: repairRunId, repairRunId } : threadRunId ? { threadRunId } : {}),
+              modelSelection: pinnedModelSelection,
+              provider: pinnedModelSelection.provider,
+              model: pinnedModelSelection.model,
+              attempt: attemptNumber,
+              repairAttempted: true,
+              ...(repairMessage ? { repairMessage } : {}),
+              ...(lastAssistantMessage ? { lastAssistantMessage } : {}),
+              projectPreserved: true,
+              error: noOutErr.message,
+            });
+            throw new CheckerAttemptNoOutputError({
+              threadId,
+              lastError: noOutErr.message,
+              lastAssistantMessage,
+            });
+          }
+          throw noOutErr;
         }
-        if (waited.output === undefined || waited.output === null) {
-          throw new Error(`Checker '${role}' thread '${threadId}' completed with no structured output.`);
-        }
-
-        effectiveRunId =
-          typeof waited.runId === "string" && waited.runId.trim() ? waited.runId.trim() : threadRunId;
-        const wallGuard = createWallBudgetGuard({
-          threadId,
-          runId: effectiveRunId,
-          waitStartMs: effectiveWaitStartMs,
-          wallTimeoutMs,
-          stage: `checker:${role}`,
-          now: params.now,
-          scheduleTimer: params.scheduleTimer,
-        });
-        await verifySingleAcceptedSubmission(
-          client,
-          role,
-          threadId,
-          effectiveRunId,
-          waited.output,
-          validateOutput,
-          wallGuard,
-        );
       } catch (err) {
         if (err instanceof ThreadStalledError || err instanceof WaitAbortedError) {
           retainForResume = true;
@@ -2147,11 +2362,6 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
         throw err;
       }
 
-      const validated = validateOutput(waited.output);
-      if (role === "reviewer" || !params.validateOutputOverride) {
-        assertOutputMatchesBoundShas(role, validated as unknown as CheckerOutputByRole[CheckerRole], effectiveBaseSha, commitSha);
-      }
-
       // Post-run belt-and-suspenders check that brief and request remained untouched on disk.
       verifyBriefIntegrity({
         briefPath: brief.briefPath,
@@ -2177,6 +2387,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
         modelSelection: pinnedModelSelection,
         provider: pinnedModelSelection.provider,
         model: pinnedModelSelection.model,
+        ...(repairRequested ? { repairAttempted: true } : {}),
         output: validated,
       });
 
@@ -2199,6 +2410,8 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
       primaryError = err;
       if (err instanceof TokenExpiredError || err instanceof WaitAbortedError) {
         retainForResume = true;
+      } else if (err instanceof CheckerAttemptNoOutputError) {
+        preserveProjectOnFailure = true;
       }
       if (
         startedJournaled &&
@@ -2206,9 +2419,21 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
         !capRecoveryEntered &&
         !(err instanceof WaitAbortedError) &&
         !(err instanceof CheckerCapExceededError) &&
-        !(err instanceof CheckerCapCleanupError)
+        !(err instanceof CheckerCapCleanupError) &&
+        !(err instanceof CheckerAttemptNoOutputError)
       ) {
+        // Fix H: Keep the checker's project when it fails, instead of deleting it,
+        // and journal its last assistant message (~2 KB) for diagnosis.
+        preserveProjectOnFailure = true;
         const errorMsg = err instanceof Error ? err.message : String(err);
+        let lastAssistantMessage: string | undefined;
+        if (threadId) {
+          try {
+            lastAssistantMessage = await readLastAssistantMessage(client, threadId, params.scheduleTimer);
+          } catch {
+            // Never mask primary error if best-effort diagnostic read fails.
+          }
+        }
         try {
           appendNextCheckerJournal(journalPath, params.runId, "checker_failed", clientRequestId, {
             role,
@@ -2225,6 +2450,8 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
             modelSelection: pinnedModelSelection,
             provider: pinnedModelSelection.provider,
             model: pinnedModelSelection.model,
+            ...(lastAssistantMessage ? { lastAssistantMessage } : {}),
+            projectPreserved: true,
             error: errorMsg,
           });
         } catch {
@@ -2233,7 +2460,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
       }
       throw err;
     } finally {
-      if (!retainForResume && !cleanedUp && (projectId || checkoutDir)) {
+      if (!retainForResume && !preserveProjectOnFailure && !cleanedUp && (projectId || checkoutDir)) {
         let cleanupError: unknown;
         if (deferDestructiveCleanupReason) {
           cleanupError = new Error(deferDestructiveCleanupReason);
@@ -2293,10 +2520,12 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
     }
   };
 
-  // Fix D (R-P5): advance to a resumed cycle ONLY when this specific checker already exhausted
-  // both capped attempts in the prior cycle, the owner resumed THIS checker's `checker_runaway` stop,
-  // AND every prior capped attempt is confirmed stopped (interrupted=true or cleanedUp=true).
+  // Fix D (R-P5) + Fix H: advance to a resumed cycle ONLY when this specific checker already exhausted
+  // both retryable attempts (capped or no_output) in the prior cycle, the owner resumed THIS checker's
+  // stop, AND every prior capped attempt is confirmed stopped (interrupted=true or cleanedUp=true).
   await reconcileAllCappedForBaseCid();
+  const isRetryableAttemptStatus = (s: CheckerRunRecord["status"] | undefined): boolean =>
+    s === "capped" || s === "no_output";
   const assertCappedAttemptStopped = (cid: string, fallbackThreadId = ""): void => {
     const rec = lookupExistingChecker(journalPath, cid);
     // General rule (uncertain cleanup/recovery): require confirmed cleanup (!rec.cleanedUp stops
@@ -2317,10 +2546,18 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
       const pfx = cyclePrefixFor(activeCycle);
       const r1 = replayedState.checkers[pfx];
       const r2 = replayedState.checkers[`${pfx}:cap-retry-2`];
-      const authorizedForCycle = matchingRunawayResumptions.some(
-        (res) => res.exhaustedCycle === undefined || res.exhaustedCycle === activeCycle,
+      const expectedStopReason = r2?.status === "no_output" ? "checker_no_output" : "checker_runaway";
+      const authorizedForCycle = matchingCycleResumptions.some(
+        (res) =>
+          res.stopReason === expectedStopReason &&
+          (res.exhaustedCycle === undefined || res.exhaustedCycle === activeCycle),
       );
-      if (r1?.status === "capped" && r2?.status === "capped" && authorizedForCycle && activeCycle < matchingRunawayResumptions.length) {
+      if (
+        isRetryableAttemptStatus(r1?.status) &&
+        isRetryableAttemptStatus(r2?.status) &&
+        authorizedForCycle &&
+        activeCycle < matchingCycleResumptions.length
+      ) {
         assertCappedAttemptStopped(pfx);
         assertCappedAttemptStopped(`${pfx}:cap-retry-2`);
         activeCycle += 1;
@@ -2333,7 +2570,11 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
   const attempt1Cid = cyclePrefix;
   const attempt2Cid = `${cyclePrefix}:cap-retry-2`;
 
-  let firstCap: { capKind: CheckerCapKind; threadId: string; capMs: number; elapsedMs: number } | undefined;
+  type FirstAttemptFailure =
+    | { readonly kind: "capped"; readonly capKind: CheckerCapKind; readonly threadId: string; readonly capMs: number; readonly elapsedMs: number }
+    | { readonly kind: "no_output"; readonly threadId: string; readonly error: string; readonly lastAssistantMessage?: string };
+
+  let firstFailure: FirstAttemptFailure | undefined;
   const existingAttempt1 = lookupExistingChecker(journalPath, attempt1Cid);
   if (existingAttempt1?.status === "capped") {
     assertCheckerRecordMatches(
@@ -2348,31 +2589,58 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
       now: params.now,
       sleep: params.sleep,
     });
-    firstCap = {
+    firstFailure = {
+      kind: "capped",
       capKind: existingAttempt1.capKind ?? "no_progress",
       threadId: existingAttempt1.threadId ?? "",
       capMs: existingAttempt1.capLimitMs ?? (params.noProgressTimeoutMs ?? lock.checkerCaps.noProgressTimeoutMs),
       elapsedMs: existingAttempt1.capElapsedMs ?? 0,
     };
+  } else if (existingAttempt1?.status === "no_output") {
+    assertCheckerRecordMatches(
+      existingAttempt1,
+      role,
+      brief.briefSha256,
+      effectiveBaseSha,
+      commitSha,
+      pinnedModelSelection,
+    );
+    firstFailure = {
+      kind: "no_output",
+      threadId: existingAttempt1.threadId ?? "",
+      error: existingAttempt1.error ?? "checker ended without valid output",
+      lastAssistantMessage: existingAttempt1.lastAssistantMessage,
+    };
   } else {
     try {
       return await runSingleAttempt(attempt1Cid, 1);
     } catch (err) {
-      if (!(err instanceof CheckerCapExceededError)) {
+      if (err instanceof CheckerCapExceededError) {
+        firstFailure = {
+          kind: "capped",
+          capKind: err.capKind,
+          threadId: err.threadId,
+          capMs: err.capMs,
+          elapsedMs: err.elapsedMs,
+        };
+      } else if (err instanceof CheckerAttemptNoOutputError) {
+        firstFailure = {
+          kind: "no_output",
+          threadId: err.threadId,
+          error: err.lastError,
+          lastAssistantMessage: err.lastAssistantMessage,
+        };
+      } else {
         throw err;
       }
-      firstCap = {
-        capKind: err.capKind,
-        threadId: err.threadId,
-        capMs: err.capMs,
-        elapsedMs: err.elapsedMs,
-      };
     }
   }
 
-  // Require confirmed thread interruption OR confirmed project deletion on attempt 1 BEFORE
+  // Require confirmed thread interruption OR confirmed project deletion on capped attempt 1 BEFORE
   // launching attempt 2 so two attempts of the same checker never run concurrently on T3.
-  assertCappedAttemptStopped(attempt1Cid, firstCap.threadId);
+  if (firstFailure.kind === "capped") {
+    assertCappedAttemptStopped(attempt1Cid, firstFailure.threadId);
+  }
 
   const getCycleCleanupStatus = (): { readonly cleanupPending: boolean; readonly bothInterrupted: boolean } => {
     const a1 = lookupExistingChecker(journalPath, attempt1Cid);
@@ -2407,21 +2675,46 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
       sleep: params.sleep,
     });
     // S3 (Q2 = 2A): Unresolved no-ID cleanup on attempt 2 must stop with CheckerCapCleanupError
-    // (checker_cap_cleanup_pending) before reporting checker_runaway exhaustion.
+    // (checker_cleanup_uncertain) before reporting checker_runaway exhaustion.
     assertAttempt2NoIdCleanupResolved();
     const cleanupStatus = getCycleCleanupStatus();
     throw new CheckerRunawayError({
       role,
       capKind: existingAttempt2.capKind ?? "no_progress",
       threadId: existingAttempt2.threadId ?? "",
-      firstThreadId: firstCap.threadId,
-      firstCapKind: firstCap.capKind,
-      capMs: existingAttempt2.capLimitMs ?? firstCap.capMs,
+      firstThreadId: firstFailure.threadId,
+      firstCapKind: firstFailure.kind === "capped" ? firstFailure.capKind : (existingAttempt2.capKind ?? "no_progress"),
+      capMs:
+        existingAttempt2.capLimitMs ??
+        (firstFailure.kind === "capped"
+          ? firstFailure.capMs
+          : (params.noProgressTimeoutMs ?? lock.checkerCaps.noProgressTimeoutMs)),
       elapsedMs: existingAttempt2.capElapsedMs ?? 0,
       baseClientRequestId,
       exhaustedCycle: activeCycle,
       cleanupPending: cleanupStatus.cleanupPending,
       bothInterrupted: cleanupStatus.bothInterrupted,
+    });
+  }
+  if (existingAttempt2?.status === "no_output") {
+    assertCheckerRecordMatches(
+      existingAttempt2,
+      role,
+      brief.briefSha256,
+      effectiveBaseSha,
+      commitSha,
+      pinnedModelSelection,
+    );
+    throw new CheckerNoOutputError({
+      role,
+      threadId: existingAttempt2.threadId ?? "",
+      firstThreadId: firstFailure.threadId,
+      lastError: existingAttempt2.error ?? "checker ended without valid output",
+      firstError:
+        firstFailure.kind === "no_output" ? firstFailure.error : `Attempt 1 hit ${firstFailure.capKind} cap`,
+      lastAssistantMessage: existingAttempt2.lastAssistantMessage,
+      baseClientRequestId,
+      exhaustedCycle: activeCycle,
     });
   }
 
@@ -2436,14 +2729,27 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
         role,
         capKind: err.capKind,
         threadId: err.threadId,
-        firstThreadId: firstCap.threadId,
-        firstCapKind: firstCap.capKind,
+        firstThreadId: firstFailure.threadId,
+        firstCapKind: firstFailure.kind === "capped" ? firstFailure.capKind : err.capKind,
         capMs: err.capMs,
         elapsedMs: err.elapsedMs,
         baseClientRequestId,
         exhaustedCycle: activeCycle,
         cleanupPending: cleanupStatus.cleanupPending,
         bothInterrupted: cleanupStatus.bothInterrupted,
+      });
+    }
+    if (err instanceof CheckerAttemptNoOutputError) {
+      throw new CheckerNoOutputError({
+        role,
+        threadId: err.threadId,
+        firstThreadId: firstFailure.threadId,
+        lastError: err.lastError,
+        firstError:
+          firstFailure.kind === "no_output" ? firstFailure.error : `Attempt 1 hit ${firstFailure.capKind} cap`,
+        lastAssistantMessage: err.lastAssistantMessage,
+        baseClientRequestId,
+        exhaustedCycle: activeCycle,
       });
     }
     throw err;

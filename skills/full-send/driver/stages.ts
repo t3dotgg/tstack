@@ -19,7 +19,13 @@ import {
   buildOwnerClarificationsSection,
   verifyBriefIntegrity,
 } from "./brief.ts";
-import { CheckerRunawayError, cleanupRetainedChecker, reconcileCappedChecker, runChecker } from "./checker.ts";
+import {
+  CheckerNoOutputError,
+  CheckerRunawayError,
+  cleanupRetainedChecker,
+  reconcileCappedChecker,
+  runChecker,
+} from "./checker.ts";
 import { runJsonProtocolCommand, verifyRunnerShimOnCommit } from "./grader.ts";
 import {
   appendNextJournalEntry,
@@ -921,7 +927,16 @@ async function cleanupPairIfAttemptPermanentlyFailed(
   if (!state) return;
   const [aFailed, bFailed] = getPairPermanentFailureFlags(journalPath, cids);
   if (!aFailed && !bFailed) return;
-  const allCids = [...findCheckerCidsForBaseCid(state, cids[0]), ...findCheckerCidsForBaseCid(state, cids[1])];
+  const allCids = [...findCheckerCidsForBaseCid(state, cids[0]), ...findCheckerCidsForBaseCid(state, cids[1])].filter(
+    (cid) => {
+      const rec = state.checkers[cid];
+      if (!rec) return false;
+      // Fix H: Keep failed / no_output / projectPreserved checker projects for inspection;
+      // only clean up non-failed aborted sibling resources.
+      if (rec.projectPreserved === true || rec.status === "failed" || rec.status === "no_output") return false;
+      return true;
+    },
+  );
   await Promise.allSettled(
     allCids.map((cid) =>
       state.checkers[cid]?.status === "capped"
@@ -971,13 +986,16 @@ async function runKeyWriterPairInParallel<T>(
     (e) =>
       !(e instanceof ThreadStalledError) &&
       !(e instanceof CheckerRunawayError) &&
+      !(e instanceof CheckerNoOutputError) &&
       !(e instanceof WaitAbortedError) &&
       !(e instanceof TokenExpiredError),
   );
-  const runawayErr = errors.find((e) => e instanceof CheckerRunawayError);
+  const runawayOrNoOutputErr = errors.find(
+    (e) => e instanceof CheckerRunawayError || e instanceof CheckerNoOutputError,
+  );
   const stallErr = errors.find((e) => e instanceof ThreadStalledError);
   const winningErr =
-    permErrors.length > 0 ? permErrors[0] : (tokenErr ?? hardErr ?? runawayErr ?? stallErr ?? errors[0]);
+    permErrors.length > 0 ? permErrors[0] : (tokenErr ?? hardErr ?? runawayOrNoOutputErr ?? stallErr ?? errors[0]);
   try {
     await opts.reconcileAfterError();
   } catch {
