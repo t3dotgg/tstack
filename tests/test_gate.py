@@ -2140,6 +2140,68 @@ class GateTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
         self.assertFalse((f.gh_dir / 'merged.txt').exists())
 
+    def test_integrity_accepts_suffixed_flag_ids(self) -> None:
+        f = self.world()
+        fake_scan = f.root / 'suffixed_scan.py'
+        fake_scan.write_text(
+            'import json, sys\n'
+            'print(json.dumps({"flags": [{"id": "T-1234abcd"}, {"id": "T-1234abcd-2"}]}))\n'
+            'sys.exit(1)\n'
+        )
+        rulings = f.root / 'suffixed_rulings.txt'
+        rulings.write_text('T-1234abcd KEEP R7 fine\nT-1234abcd-2 KEEP R7 fine too\n')
+        env = f.env()
+        env['TSTACK_TEST_INTEGRITY_SCAN'] = str(fake_scan)
+        proc = f.gate('record', 'integrity', '--base', 'main', '--judge-model', 'gpt-6.2-sol',
+                      '--author-model', 'claude-opus-5-5', '--rulings', str(rulings), env=env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        chk = f.gate('check', '--repo', 'owner/app', '--pr', '7', '--json', env=env)
+        checks = {c['name']: (c['status'], c['detail']) for c in json.loads(chk.stdout)['checks']}
+        self.assertEqual(checks['integrity'], ('PASS', '2 flag(s), all KEEP, judged by gpt-6.2-sol'), checks)
+
+    def test_answer_key_oracle_grade_and_old_code_grade_record_and_pass(self) -> None:
+        f = self.world()
+        head = f.head()
+        base = f.base()
+        fake_kt = f.root / 'fake_keytool_modes.py'
+        fake_kt.write_text(
+            'import json, sys\n'
+            'args = sys.argv[1:]\n'
+            'mode = args[0]\n'
+            'def flag(n):\n'
+            '    return args[args.index(n) + 1]\n'
+            'assert mode in ("oracle-grade", "old-code-grade"), args\n'
+            f'assert flag("--commit-sha") == {head!r}, args\n'
+            'if mode == "oracle-grade":\n'
+            '    assert flag("--oracle-a") == "echo oa" and flag("--oracle-b") == "echo ob"\n'
+            'else:\n'
+            f'    assert flag("--base-runner") == "echo base" and flag("--base-ref") == {base!r}\n'
+            'print(json.dumps({"accepted": True, "commit_sha": flag("--commit-sha"), '
+            '"inputs_sha256": "a" * 64, "failing_rules": [], "attempt": 1, "canary_leaked": False}))\n'
+        )
+        inputs_file = f.root / 'inputs.json'
+        inputs_file.write_text('{"cases": []}\n')
+        env = f.env()
+        env['TSTACK_ANSWER_KEY_TOOL'] = str(fake_kt)
+        proc1 = f.gate('record', 'answer-key', '--grade-mode', 'oracle-grade',
+                       '--oracle-a', 'echo oa', '--model-a', 'gpt-6.2-sol',
+                       '--oracle-b', 'echo ob', '--model-b', 'gemini-4-neon',
+                       '--runner', 'echo cand', '--inputs', str(inputs_file), env=env)
+        self.assertEqual(proc1.returncode, 0, proc1.stdout + proc1.stderr)
+        chk1 = f.gate('check', '--repo', 'owner/app', '--pr', '7', '--json', env=env)
+        checks1 = {c['name']: (c['status'], c['detail']) for c in json.loads(chk1.stdout)['checks']}
+        self.assertEqual(chk1.returncode, 0, checks1)
+        self.assertEqual(checks1['answer_key'][0], 'PASS', checks1)
+
+        proc2 = f.gate('record', 'answer-key', '--grade-mode', 'old-code-grade',
+                       '--base-runner', 'echo base', '--base-ref', base,
+                       '--runner', 'echo cand', '--inputs', str(inputs_file), env=env)
+        self.assertEqual(proc2.returncode, 0, proc2.stdout + proc2.stderr)
+        chk2 = f.gate('check', '--repo', 'owner/app', '--pr', '7', '--json', env=env)
+        checks2 = {c['name']: (c['status'], c['detail']) for c in json.loads(chk2.stdout)['checks']}
+        self.assertEqual(chk2.returncode, 0, checks2)
+        self.assertEqual(checks2['answer_key'][0], 'PASS', checks2)
+
 
 if __name__ == '__main__':
     unittest.main()

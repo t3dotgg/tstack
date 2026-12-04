@@ -89,7 +89,7 @@ FAMILIES = (
     ('google', ('gemini', 'neon')),
     ('xai', ('grok',)),
 )
-RULING = re.compile(r'^[\s>*\-+`]*(?:\d+[.)]\s*)?[*`]*(T-[0-9a-f]{8})[*`]*\s*(?:[:\-\u2013\u2014]\s*)?[*`]*(KEEP|REPLACE|REVERT)\b', re.MULTILINE)
+RULING = re.compile(r'^[\s>*\-+`]*(?:\d+[.)]\s*)?[*`]*(T-[0-9a-f]{8}(?:-\d+)?)[*`]*\s*(?:[:\-\u2013\u2014]\s*)?[*`]*(KEEP|REPLACE|REVERT)\b', re.MULTILINE)
 GH_QUERY = """
 query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
@@ -710,9 +710,13 @@ def cmd_record(args: argparse.Namespace) -> int:
         return proc.returncode
     if args.step == 'answer-key':
         require_clean('answer-key')
+        grade_mode = getattr(args, 'grade_mode', None) or 'grade'
         if args.skip_reason:
-            if args.key or args.runner or args.files or args.manifest or args.redraw_cmd:
-                die('pass either --skip-reason or --key/--runner/--files, not both')
+            if (args.key or args.runner or args.files or args.manifest or args.redraw_cmd
+                    or grade_mode != 'grade' or getattr(args, 'oracle_a', None)
+                    or getattr(args, 'oracle_b', None) or getattr(args, 'base_runner', None)
+                    or getattr(args, 'inputs', None) or getattr(args, 'input_gen', None)):
+                die('pass either --skip-reason or grading flags, not both')
             reason = args.skip_reason.strip()
             if not reason:
                 die('--skip-reason must be non-empty')
@@ -725,8 +729,92 @@ def cmd_record(args: argparse.Namespace) -> int:
                     die('cannot record --skip-reason on a branch that already has a graded answer-key receipt')
                 append_receipt_unlocked('answer_key_skip', {'reason': reason}, path=skip_path)
             return 0
+        if grade_mode in ('oracle-grade', 'old-code-grade'):
+            if bool(args.inputs) == bool(args.input_gen):
+                die(f'usage: gate record answer-key --grade-mode {grade_mode} requires exactly one of --inputs or --input-gen')
+            if not args.runner:
+                die(f'usage: gate record answer-key --grade-mode {grade_mode} requires --runner')
+            start_head = git('rev-parse', 'HEAD')
+            start_ref = run(['git', 'symbolic-ref', '--quiet', 'HEAD']).stdout.strip()
+            start_receipts_path = receipts_path()
+            repo_root = Path(git('rev-parse', '--show-toplevel')).resolve()
+            tracked_files = _verify_tracked_files(args.files) if args.files else {}
+            kt = keytool_script()
+            grade_cmd = [sys.executable, kt, grade_mode]
+            if grade_mode == 'oracle-grade':
+                if not (args.oracle_a and args.model_a and args.oracle_b and args.model_b):
+                    die('usage: gate record answer-key --grade-mode oracle-grade requires --oracle-a --model-a --oracle-b --model-b --runner (--inputs | --input-gen)')
+                different_families(args.model_a, args.model_b, 'oracle writer')
+                grade_cmd += [
+                    '--oracle-a', args.oracle_a, '--model-a', args.model_a,
+                    '--oracle-b', args.oracle_b, '--model-b', args.model_b,
+                    '--runner', args.runner,
+                ]
+            else:
+                if not (args.base_runner and args.base_ref):
+                    die('usage: gate record answer-key --grade-mode old-code-grade requires --base-runner --base-ref --runner (--inputs | --input-gen)')
+                base_sha = full_commit_sha(args.base_ref, '--base-ref')
+                grade_cmd += [
+                    '--base-runner', args.base_runner, '--runner', args.runner,
+                    '--base-ref', base_sha,
+                ]
+            grade_cmd += ['--repo', str(repo_root), '--commit-sha', start_head, '--attempt', str(args.attempt)]
+            if args.inputs:
+                grade_cmd += ['--inputs', args.inputs]
+            if args.input_gen:
+                grade_cmd += ['--input-gen', args.input_gen]
+            if args.files:
+                grade_cmd += ['--files', *args.files]
+            grade_cmd += ['--json']
+            gproc = run(grade_cmd)
+            if gproc.returncode != 0:
+                die(f'answer-key {grade_mode} failed (exit {gproc.returncode}): {gproc.stderr.strip() or gproc.stdout.strip()}', 1)
+            try:
+                rec_data = json.loads(gproc.stdout)
+            except ValueError:
+                die(f'answer-key {grade_mode} returned invalid JSON: {gproc.stdout[:200]}')
+            if not isinstance(rec_data, dict):
+                die(f'answer-key {grade_mode} returned non-object JSON')
+            if (rec_data.get('accepted') is not True
+                    or rec_data.get('canary_leaked') is True
+                    or rec_data.get('failing_rules')):
+                die(f'answer-key {grade_mode} did not accept cleanly', 1)
+            rec_commit = str(rec_data.get('commit_sha') or '').strip()
+            if rec_commit != start_head:
+                die(f'answer-key {grade_mode} commit_sha ({rec_commit[:12]}) does not match HEAD ({start_head[:12]})', 1)
+            key_digest = (
+                str(rec_data.get('inputs_sha256') or '').strip()
+                or str(rec_data.get('key_sha256') or '').strip()
+                or hashlib.sha256(gproc.stdout.encode()).hexdigest()
+            )
+            with receipt_lock(start_receipts_path):
+                require_clean('answer-key')
+                if (git('rev-parse', 'HEAD') != start_head
+                        or run(['git', 'symbolic-ref', '--quiet', 'HEAD']).stdout.strip() != start_ref
+                        or receipts_path() != start_receipts_path):
+                    die('HEAD or branch changed while recording answer-key receipt', 1)
+                if args.files and _verify_tracked_files(args.files) != tracked_files:
+                    die('graded file(s) changed while recording answer-key receipt', 1)
+                existing, chain_err = read_receipts(start_receipts_path)
+                if chain_err:
+                    die(chain_err)
+                prev_layers = _prior_manifest_layers(existing)
+                if prev_layers:
+                    die('cannot drop previously locked layers; use --key/--manifest to preserve accepted layers', 1)
+                append_receipt_unlocked('answer_key', {
+                    'grade_mode': grade_mode,
+                    'key_sha256': key_digest,
+                    'inputs_sha256': str(rec_data.get('inputs_sha256') or ''),
+                    'attempt': rec_data.get('attempt', args.attempt),
+                    'accepted': True,
+                    'canary_leaked': False,
+                    'files': tracked_files,
+                    'manifest': '',
+                    'manifest_layers': {},
+                }, head=start_head, path=start_receipts_path)
+            return 0
         if not (args.key and args.runner and args.files):
-            die('usage: gate record answer-key --key FILE --runner CMD --files PATH... [--manifest FILE] (or --skip-reason TEXT)')
+            die('usage: gate record answer-key --key FILE --runner CMD --files PATH... [--manifest FILE] (or --grade-mode oracle-grade|old-code-grade ... or --skip-reason TEXT)')
         key_p = Path(args.key).resolve()
         if not key_p.is_file():
             die(f'locked answer-key not found: {args.key}')
@@ -1361,13 +1449,23 @@ def main(argv: list[str] | None = None) -> int:
     rp = rsub.add_parser('proof', help='run a proof command and record its result')
     rp.add_argument('command', nargs=argparse.REMAINDER,
                     help='the command and its arguments, run without a shell; wrap pipes, && or VAR=x in `sh -c "..."`')
-    ra = rsub.add_parser('answer-key', help='run keytool.py grade and record a passing answer-key receipt (or skip reason)')
-    ra.add_argument('--key', help='path to the locked answer-key JSON in the vault')
-    ra.add_argument('--runner', help='deterministic JSON runner command passed to keytool.py grade')
+    ra = rsub.add_parser('answer-key', help='run keytool.py grade/oracle-grade/old-code-grade and record a passing answer-key receipt (or skip reason)')
+    ra.add_argument('--grade-mode', choices=['grade', 'oracle-grade', 'old-code-grade'], default='grade',
+                    help='keytool subcommand to execute (default: grade)')
+    ra.add_argument('--key', help='path to the locked answer-key JSON in the vault (grade mode)')
+    ra.add_argument('--oracle-a', help='oracle A runner command (oracle-grade mode)')
+    ra.add_argument('--model-a', help='oracle A writer model (oracle-grade mode)')
+    ra.add_argument('--oracle-b', help='oracle B runner command (oracle-grade mode)')
+    ra.add_argument('--model-b', help='oracle B writer model (oracle-grade mode)')
+    ra.add_argument('--base-runner', help='base-commit runner command (old-code-grade mode)')
+    ra.add_argument('--base-ref', help='base commit SHA (old-code-grade mode)')
+    ra.add_argument('--inputs', help='inputs JSON file (oracle-grade / old-code-grade mode)')
+    ra.add_argument('--input-gen', help='input generator command (oracle-grade / old-code-grade mode)')
+    ra.add_argument('--runner', help='deterministic JSON runner command passed to keytool.py')
     ra.add_argument('--files', nargs='+', help='tracked repo files covered by the answer-key grade')
     ra.add_argument('--manifest', help='optional layers.json manifest verified via keytool.py check-layers')
     ra.add_argument('--redraw-cmd', help='optional redraw generator command passed to keytool.py grade')
-    ra.add_argument('--attempt', type=int, default=1, help='attempt number for keytool.py grade')
+    ra.add_argument('--attempt', type=int, default=1, help='attempt number for keytool.py')
     ra.add_argument('--skip-reason', help='why answer-key was skipped (refused if a graded receipt already exists)')
     rs = rsub.add_parser('sweep', help='run the checkpoints audit on a regression sweep and record the result (or a skip reason)')
     rs.add_argument('--dir', help='the sweep\'s work folder (run/, isolated/, directed/; no isolated/ when the audit '

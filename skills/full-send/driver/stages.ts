@@ -680,12 +680,17 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
         replayed: true,
       };
     }
-    const isNewPostApprovalHead =
+    const isApprovedForRequestedHead =
       Boolean(existingLoop.approved) &&
-      existingLoop.approved!.headSha !== params.headSha &&
-      !existingLoop.rounds.some((r) => r.headSha === params.headSha);
+      (existingLoop.approved!.headSha === params.headSha ||
+        existingLoop.rounds.some(
+          (r) =>
+            r.headSha === params.headSha &&
+            r.status === "completed" &&
+            r.round < existingLoop.approved!.round,
+        ));
 
-    if (existingLoop.approved && !isNewPostApprovalHead) {
+    if (existingLoop.approved && isApprovedForRequestedHead) {
       const approvedRound = existingLoop.rounds.find((r) => r.round === existingLoop.approved!.round);
       if (!approvedRound || approvedRound.status !== "completed" || !approvedRound.briefSha256) {
         throw new Error("Journaled approved review state is missing its completed round record.");
@@ -742,7 +747,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
       };
     }
 
-    if (isNewPostApprovalHead && existingLoop.approved) {
+    if (!isApprovedForRequestedHead && existingLoop.approved) {
       // A newer commit (e.g., a post-CI fix) supersedes an earlier head's approval:
       // start a fresh review round on params.headSha within the cumulative maxRounds budget.
       const lastRoundNum = existingLoop.rounds.at(-1)?.round ?? existingLoop.approved.round;

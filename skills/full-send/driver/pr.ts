@@ -16,6 +16,32 @@ export interface PullRequestInfo {
   readonly state: PullRequestState;
   readonly headSha: string;
   readonly mergeCommitSha?: string;
+  readonly headRefName?: string;
+  readonly baseRefName?: string;
+  readonly headRepoOwner?: string;
+  readonly headRepoName?: string;
+  readonly body?: string;
+}
+
+export class MergeOwnerActionError extends Error {
+  readonly stopReason: string;
+  readonly question: string;
+  readonly prNumber: number;
+  readonly prUrl?: string;
+
+  constructor(params: {
+    readonly stopReason: string;
+    readonly question: string;
+    readonly prNumber: number;
+    readonly prUrl?: string;
+  }) {
+    super(params.question);
+    this.name = "MergeOwnerActionError";
+    this.stopReason = params.stopReason;
+    this.question = params.question;
+    this.prNumber = params.prNumber;
+    this.prUrl = params.prUrl;
+  }
 }
 
 export interface PrChecksSnapshot {
@@ -33,6 +59,10 @@ export interface PrClient {
     readonly baseBranch: string;
     readonly runId?: string;
   }): Promise<PullRequestInfo | null>;
+  listOpenPrsForBranch?(query: {
+    readonly repo: string;
+    readonly branch: string;
+  }): Promise<ReadonlyArray<PullRequestInfo>>;
   createPr(input: {
     readonly repo: string;
     readonly branch: string;
@@ -60,13 +90,15 @@ export interface MergePrInput {
   readonly headSha: string;
   readonly method?: MergeMethod;
   readonly repoRoot: string;
+  readonly priorMergeDispatched?: boolean;
 }
 
 export interface MergePrResult {
   readonly merged: boolean;
   readonly mergeCommitSha: string;
-  readonly method: MergeMethod;
+  readonly method: MergeMethod | "external";
   readonly alreadyMerged: boolean;
+  readonly externalMerge?: boolean;
 }
 
 export interface MergeRunner {
@@ -317,6 +349,68 @@ export function evaluateStatusCheckRollup(
   };
 }
 
+const PR_IDENTITY_JSON_FIELDS =
+  "number,url,state,headRefOid,headRefName,baseRefName,headRepository,headRepositoryOwner,body,mergeCommit";
+
+/**
+ * Verifies that a pull request matches the exact origin repository, head branch,
+ * target base branch, and durable `fullsend-run-id` marker.
+ * Rejects incomplete metadata (never treats missing fields as matching).
+ */
+export function prMatchesIdentity(
+  pr: PullRequestInfo,
+  expected: {
+    readonly repo: string;
+    readonly branch: string;
+    readonly baseBranch: string;
+    readonly runId: string;
+  },
+): boolean {
+  const { owner, name } = splitRepoSlug(expected.repo);
+  const marker = runIdPrMarker(expected.runId);
+  if (pr.headRefName !== expected.branch) return false;
+  if (pr.baseRefName !== expected.baseBranch) return false;
+  if (!pr.headRepoOwner || pr.headRepoOwner.toLowerCase() !== owner.toLowerCase()) return false;
+  if (!pr.headRepoName || pr.headRepoName.toLowerCase() !== name.toLowerCase()) return false;
+  if (!pr.body || !pr.body.includes(marker)) return false;
+  return true;
+}
+
+export function assertPullRequestIdentity(
+  pr: PullRequestInfo,
+  expected: {
+    readonly repo: string;
+    readonly branch: string;
+    readonly baseBranch: string;
+    readonly runId: string;
+  },
+  context: string,
+): void {
+  const { owner, name } = splitRepoSlug(expected.repo);
+  const marker = runIdPrMarker(expected.runId);
+  const failures: string[] = [];
+  if (pr.headRefName !== expected.branch) {
+    failures.push(`headRefName='${pr.headRefName ?? "<missing>"}' != '${expected.branch}'`);
+  }
+  if (pr.baseRefName !== expected.baseBranch) {
+    failures.push(`baseRefName='${pr.baseRefName ?? "<missing>"}' != '${expected.baseBranch}'`);
+  }
+  if (!pr.headRepoOwner || pr.headRepoOwner.toLowerCase() !== owner.toLowerCase()) {
+    failures.push(`headRepoOwner='${pr.headRepoOwner ?? "<missing>"}' != '${owner}'`);
+  }
+  if (!pr.headRepoName || pr.headRepoName.toLowerCase() !== name.toLowerCase()) {
+    failures.push(`headRepoName='${pr.headRepoName ?? "<missing>"}' != '${name}'`);
+  }
+  if (!pr.body || !pr.body.includes(marker)) {
+    failures.push(`body missing run marker '${marker}'`);
+  }
+  if (failures.length > 0) {
+    throw new Error(
+      `${context}: PR #${pr.number} (${pr.url}) failed identity verification (${failures.join("; ")}).`,
+    );
+  }
+}
+
 export class GhPrClient implements PrClient {
   private readonly runGh: GhRunner;
   private readonly allowEmptyChecks: boolean;
@@ -329,6 +423,37 @@ export class GhPrClient implements PrClient {
     const ghBin = opts?.ghBin?.trim() || process.env.TSTACK_GH?.trim() || "gh";
     this.runGh = opts?.runGh ?? defaultGhRunner(ghBin);
     this.allowEmptyChecks = opts?.allowEmptyChecks ?? false;
+  }
+
+  async listOpenPrsForBranch(query: {
+    readonly repo: string;
+    readonly branch: string;
+  }): Promise<ReadonlyArray<PullRequestInfo>> {
+    // `gh pr list --head` accepts a branch name (not `owner:branch`); we filter repo owner/name locally.
+    const res = this.runGh([
+      "pr",
+      "list",
+      "--repo",
+      query.repo,
+      "--head",
+      query.branch,
+      "--state",
+      "open",
+      "--json",
+      PR_IDENTITY_JSON_FIELDS,
+      "--limit",
+      "50",
+    ]);
+    if (res.exitCode !== 0) {
+      throw new Error(
+        `gh pr list failed (exit ${res.exitCode}): ${(res.stderr || res.stdout).trim()}`,
+      );
+    }
+    const items = JSON.parse(res.stdout) as unknown;
+    if (!Array.isArray(items)) {
+      throw new Error("gh pr list returned non-array JSON.");
+    }
+    return items.map(parsePullRequestJson);
   }
 
   async findExistingPr(query: {
@@ -344,15 +469,15 @@ export class GhPrClient implements PrClient {
       "--repo",
       query.repo,
       "--head",
-      `${owner}:${query.branch}`,
+      query.branch,
       "--base",
       query.baseBranch,
       "--state",
       "open",
       "--json",
-      "number,url,state,headRefOid,headRefName,baseRefName,headRepository,headRepositoryOwner,body,mergeCommit",
+      PR_IDENTITY_JSON_FIELDS,
       "--limit",
-      "20",
+      "50",
     ]);
     if (res.exitCode !== 0) {
       throw new Error(
@@ -367,10 +492,10 @@ export class GhPrClient implements PrClient {
     const parsed = items.map(parsePullRequestJson);
     const matched = parsed.find((pr) => {
       if (pr.state !== "OPEN") return false;
-      if (pr.headRefName !== undefined && pr.headRefName !== query.branch) return false;
-      if (pr.baseRefName !== undefined && pr.baseRefName !== query.baseBranch) return false;
-      if (pr.headRepoOwner !== undefined && pr.headRepoOwner.toLowerCase() !== owner.toLowerCase()) return false;
-      if (pr.headRepoName !== undefined && pr.headRepoName.toLowerCase() !== name.toLowerCase()) return false;
+      if (pr.headRefName !== query.branch) return false;
+      if (pr.baseRefName !== query.baseBranch) return false;
+      if (!pr.headRepoOwner || pr.headRepoOwner.toLowerCase() !== owner.toLowerCase()) return false;
+      if (!pr.headRepoName || pr.headRepoName.toLowerCase() !== name.toLowerCase()) return false;
       if (marker && (!pr.body || !pr.body.includes(marker))) return false;
       return true;
     });
@@ -447,7 +572,7 @@ export class GhPrClient implements PrClient {
       "--repo",
       query.repo,
       "--json",
-      "number,url,state,headRefOid,mergeCommit",
+      PR_IDENTITY_JSON_FIELDS,
     ]);
     if (res.exitCode !== 0) {
       throw new Error(
@@ -521,7 +646,8 @@ export class GateMergeRunner implements MergeRunner {
       throw new Error(`Invalid expected headSha '${input.headSha}' for gate merge.`);
     }
 
-    // Idempotent check: if PR is already merged on GitHub for this exact head, adopt its mergeCommitSha.
+    // Idempotent check: if PR is already merged on GitHub for this exact head, adopt its mergeCommitSha
+    // and distinguish prior gate dispatch from an externally observed merge.
     const before = await this.prClient.getPr({ repo: input.repo, number: input.prNumber });
     if (before.state === "MERGED") {
       if (before.headSha !== input.headSha) {
@@ -534,11 +660,13 @@ export class GateMergeRunner implements MergeRunner {
           `PR #${input.prNumber} is already MERGED, but GitHub returned no valid 40-hex mergeCommitSha.`,
         );
       }
+      const externalMerge = input.priorMergeDispatched !== true;
       return {
         merged: true,
         mergeCommitSha: before.mergeCommitSha,
-        method,
+        method: externalMerge ? "external" : method,
         alreadyMerged: true,
+        externalMerge,
       };
     }
 
@@ -570,6 +698,16 @@ export class GateMergeRunner implements MergeRunner {
     const res = await this.execCmd(cmd, input.repoRoot);
     if (res.exitCode !== 0) {
       const detail = [res.stderr.trim(), res.stdout.trim()].filter(Boolean).join("\n");
+      if (detail.includes("a required approval is missing")) {
+        throw new MergeOwnerActionError({
+          stopReason: "approval_required",
+          prNumber: input.prNumber,
+          prUrl: before.url,
+          question:
+            `PR #${input.prNumber} (${before.url}) is blocked on a required GitHub approval before \`gate merge\` can proceed. ` +
+            `Approve the PR on GitHub, then run \`fullsend resume <run-id>\`.`,
+        });
+      }
       throw new Error(
         `gate merge failed for PR #${input.prNumber} (exit ${res.exitCode}): ${detail}`,
       );

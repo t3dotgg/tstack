@@ -160,8 +160,10 @@ export class KeytoolGrader implements Grader {
   isConfigured(): boolean {
     if (this.opts.runCommand) return true;
     const mode = this.opts.mode ?? "oracle-grade";
-    const hasInput = Boolean(this.opts.inputsPath?.trim() || this.opts.inputGen?.trim());
-    if (!hasInput || !this.opts.runnerCommand?.trim()) return false;
+    const hasInputsPath = Boolean(this.opts.inputsPath?.trim());
+    const hasInputGen = Boolean(this.opts.inputGen?.trim());
+    const hasExclusiveInput = hasInputsPath !== hasInputGen;
+    if (!hasExclusiveInput || !this.opts.runnerCommand?.trim()) return false;
     if (mode === "old-code-grade") {
       return Boolean(this.opts.baseRunnerCommand?.trim());
     }
@@ -234,7 +236,14 @@ export class KeytoolGrader implements Grader {
       );
     }
 
-    if (!this.opts.runCommand && !this.opts.inputGen?.trim() && !this.opts.inputsPath?.trim()) {
+    const hasInputsPath = Boolean(this.opts.inputsPath?.trim());
+    const hasInputGen = Boolean(this.opts.inputGen?.trim());
+    if (hasInputsPath && hasInputGen) {
+      throw new Error(
+        `KeytoolGrader (${mode}) accepts either --grade-inputs or --grade-input-gen, not both.`,
+      );
+    }
+    if (!this.opts.runCommand && !hasInputGen && !hasInputsPath) {
       throw new Error(
         `KeytoolGrader (${mode}) requires an input source (--grade-inputs or --grade-input-gen).`,
       );

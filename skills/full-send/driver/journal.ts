@@ -449,6 +449,7 @@ export interface MergeRecord {
   readonly mergeCommitSha: string;
   readonly method: string;
   readonly alreadyMerged: boolean;
+  readonly externalMerge?: boolean;
   readonly recordedSeq: number;
   readonly recordedAt: string;
 }
@@ -482,6 +483,11 @@ export interface GradeConfigRecord {
   readonly baseRunnerCommand?: string;
   readonly inputsPath?: string;
   readonly inputGen?: string;
+}
+
+export interface SweepConfigRecord {
+  readonly dir: string;
+  readonly newCmd: string;
 }
 
 export interface PendingFixRecord {
@@ -519,6 +525,7 @@ export interface ReplayedRunState {
   readonly baseBranch?: string;
   readonly proofCommands?: ReadonlyArray<string>;
   readonly gradeConfig?: GradeConfigRecord;
+  readonly sweepConfig?: SweepConfigRecord;
   readonly projectId?: string;
   readonly lockPath?: string;
   readonly mcpUrl?: string;
@@ -530,6 +537,8 @@ export interface ReplayedRunState {
   readonly tokenSid?: string;
   readonly tokenExpiresAt?: string;
   readonly warnings: ReadonlyArray<string>;
+  readonly recordedTokenWarningKeys?: ReadonlyArray<string>;
+  readonly lastIssueProgress?: Readonly<Record<string, unknown>>;
   readonly issue?: FiledIssueSummary;
   readonly preflight?: Readonly<Record<string, unknown>>;
   readonly ready?: Readonly<Record<string, unknown>>;
@@ -1265,6 +1274,7 @@ export function replayJournal(journalPath: string): ReplayResult {
   let baseBranch: string | undefined;
   let proofCommands: ReadonlyArray<string> | undefined;
   let gradeConfig: GradeConfigRecord | undefined;
+  let sweepConfig: SweepConfigRecord | undefined;
   let projectId: string | undefined;
   let lockPath: string | undefined;
   let mcpUrl: string | undefined;
@@ -1277,10 +1287,16 @@ export function replayJournal(journalPath: string): ReplayResult {
   let tokenExpiresAt: string | undefined;
   const warnings: string[] = [];
   const seenWarnings = new Set<string>();
+  const recordedTokenWarningKeys = new Set<string>();
   const addWarning = (w: unknown) => {
     if (typeof w === "string" && w.trim().length > 0 && !seenWarnings.has(w)) {
       seenWarnings.add(w);
       warnings.push(w);
+    }
+  };
+  const recordTokenWarningKey = (sid: unknown, exp: unknown) => {
+    if (typeof sid === "string" && sid && typeof exp === "string" && exp) {
+      recordedTokenWarningKeys.add(`${sid}:${exp}`);
     }
   };
   let issue: FiledIssueSummary | undefined;
@@ -1340,6 +1356,12 @@ export function replayJournal(journalPath: string): ReplayResult {
             ...(typeof gc.inputsPath === "string" ? { inputsPath: gc.inputsPath } : {}),
             ...(typeof gc.inputGen === "string" ? { inputGen: gc.inputGen } : {}),
           };
+        }
+        if (typeof p.sweepConfig === "object" && p.sweepConfig !== null && !Array.isArray(p.sweepConfig)) {
+          const sc = p.sweepConfig as Record<string, unknown>;
+          if (typeof sc.dir === "string" && sc.dir && typeof sc.newCmd === "string" && sc.newCmd) {
+            sweepConfig = { dir: sc.dir, newCmd: sc.newCmd };
+          }
         }
         if (typeof p.projectId === "string" && p.projectId) projectId = p.projectId;
         if (typeof p.lockPath === "string" && p.lockPath) lockPath = p.lockPath;
@@ -1437,7 +1459,12 @@ export function replayJournal(journalPath: string): ReplayResult {
           if (typeof p.tokenSid === "string") tokenSid = p.tokenSid;
           if (typeof p.tokenExpiresAt === "string") tokenExpiresAt = p.tokenExpiresAt;
           if (Array.isArray(p.warnings)) {
-            for (const w of p.warnings) addWarning(w);
+            for (const w of p.warnings) {
+              addWarning(w);
+              if (typeof w === "string" && w.includes("expires in")) {
+                recordTokenWarningKey(tokenSid, tokenExpiresAt);
+              }
+            }
           }
         } else if (entry.stage === "ready") {
           ready = p;
@@ -1451,10 +1478,18 @@ export function replayJournal(journalPath: string): ReplayResult {
       case "token_warning_recorded": {
         if (typeof p.tokenSid === "string") tokenSid = p.tokenSid;
         if (typeof p.tokenExpiresAt === "string") tokenExpiresAt = p.tokenExpiresAt;
-        if (typeof p.warning === "string") addWarning(p.warning);
-        if (Array.isArray(p.warnings)) {
-          for (const w of p.warnings) addWarning(w);
+        let addedAny = false;
+        if (typeof p.warning === "string") {
+          addWarning(p.warning);
+          addedAny = true;
         }
+        if (Array.isArray(p.warnings)) {
+          for (const w of p.warnings) {
+            addWarning(w);
+            if (typeof w === "string") addedAny = true;
+          }
+        }
+        if (addedAny) recordTokenWarningKey(tokenSid, tokenExpiresAt);
         break;
       }
       case "token_metadata_updated": {
@@ -1468,11 +1503,22 @@ export function replayJournal(journalPath: string): ReplayResult {
               warnings.splice(i, 1);
             }
           }
+          for (const key of [...recordedTokenWarningKeys]) {
+            if (key.startsWith(`${prevSid}:`)) recordedTokenWarningKeys.delete(key);
+          }
         }
-        if (typeof p.warning === "string") addWarning(p.warning);
+        let addedAny = false;
+        if (typeof p.warning === "string") {
+          addWarning(p.warning);
+          addedAny = true;
+        }
         if (Array.isArray(p.warnings)) {
-          for (const w of p.warnings) addWarning(w);
+          for (const w of p.warnings) {
+            addWarning(w);
+            if (typeof w === "string") addedAny = true;
+          }
         }
+        if (addedAny) recordTokenWarningKey(tokenSid, tokenExpiresAt);
         break;
       }
       case "pending_fix_started": {
@@ -1842,6 +1888,7 @@ export function replayJournal(journalPath: string): ReplayResult {
             mergeCommitSha: p.mergeCommitSha,
             method: p.method,
             alreadyMerged: p.alreadyMerged === true,
+            ...(p.externalMerge === true ? { externalMerge: true } : {}),
             recordedSeq: entry.seq,
             recordedAt: entry.ts,
           };
@@ -1872,6 +1919,10 @@ export function replayJournal(journalPath: string): ReplayResult {
           const rHead = typeof p.headSha === "string" ? p.headSha : (reviewCurrentHeadSha ?? "");
           if (rBase) reviewBaseSha = rBase;
           if (rHead) reviewCurrentHeadSha = rHead;
+          if (reviewApproved && rHead && rHead !== reviewApproved.headSha) {
+            reviewApproved = undefined;
+            reviewStopped = undefined;
+          }
           const prev = reviewRounds.get(round);
           const reviewContext = parsePersistedReviewContext(p.reviewContext) ?? prev?.reviewContext;
           reviewRounds.set(round, {
@@ -2098,6 +2149,7 @@ export function replayJournal(journalPath: string): ReplayResult {
         status = "completed";
         completedAt = entry.ts;
         inFlightTransition = undefined;
+        runStopped = undefined;
         break;
       }
       case "run_failed": {
@@ -2114,7 +2166,9 @@ export function replayJournal(journalPath: string): ReplayResult {
   const orderedCompleted = stageOrder.filter((s) => completedStages.has(s));
   const isResumableStop =
     status === "stopped" &&
-    (runStopped?.stopReason === "stalled_on_approval" || runStopped?.stopReason === "wait_timeout");
+    (runStopped?.stopReason === "stalled_on_approval" ||
+      runStopped?.stopReason === "wait_timeout" ||
+      runStopped?.stopReason === "approval_required");
   let nextAction: NextAction;
   if (status === "completed" || (status === "stopped" && !isResumableStop)) {
     nextAction = { kind: "done" };
@@ -2180,6 +2234,7 @@ export function replayJournal(journalPath: string): ReplayResult {
       ...(baseBranch ? { baseBranch } : {}),
       ...(proofCommands ? { proofCommands } : {}),
       ...(gradeConfig ? { gradeConfig } : {}),
+      ...(sweepConfig ? { sweepConfig } : {}),
       projectId,
       lockPath,
       mcpUrl,
@@ -2191,6 +2246,10 @@ export function replayJournal(journalPath: string): ReplayResult {
       ...(tokenSid ? { tokenSid } : {}),
       ...(tokenExpiresAt ? { tokenExpiresAt } : {}),
       warnings,
+      recordedTokenWarningKeys: [...recordedTokenWarningKeys],
+      ...(!completedStages.has("issue") && stageProgress.get("issue")
+        ? { lastIssueProgress: { ...stageProgress.get("issue")! } }
+        : {}),
       issue,
       preflight,
       ready,

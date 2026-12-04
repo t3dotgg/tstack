@@ -1,7 +1,6 @@
 import { formatDecisionMadeForYou } from "./arbiter.ts";
 import {
   type ArbiterRulingRecord,
-  type BuildRecord,
   type CiCheckRunRecord,
   type GradeRunRecord,
   type IntegrityRunRecord,
@@ -38,6 +37,16 @@ export interface ReportDecisionItem {
   readonly formatted: string;
 }
 
+export interface ReportBuildSummary {
+  readonly headSha: string;
+  readonly branch: string;
+  readonly baseBranch?: string;
+  readonly threadId?: string;
+  readonly threadRunId?: string;
+  readonly completedSeq: number;
+  readonly completedAt: string;
+}
+
 export interface JournalRunReport {
   readonly runId: string;
   readonly runDir?: string;
@@ -71,7 +80,7 @@ export interface JournalRunReport {
   };
   readonly stages: {
     readonly key?: KeyStageRecord;
-    readonly build?: BuildRecord;
+    readonly build?: ReportBuildSummary;
     readonly proofs: ReadonlyArray<ProofRunRecord>;
     readonly grades: ReadonlyArray<GradeRunRecord>;
     readonly sweeps: ReadonlyArray<SweepRunRecord>;
@@ -151,7 +160,7 @@ export function buildRunReportFromState(
       ...(state.tokenExpiresAt ? { tokenExpiresAt: state.tokenExpiresAt } : {}),
     },
     warnings: [...state.warnings],
-    ...(state.runStopped ? { stop: state.runStopped } : {}),
+    ...(state.runStopped && state.status !== "completed" ? { stop: state.runStopped } : {}),
     ...(state.status === "failed" && state.lastError
       ? {
           error: {
@@ -162,7 +171,19 @@ export function buildRunReportFromState(
       : {}),
     stages: {
       ...(state.keyStage ? { key: state.keyStage } : {}),
-      ...(state.build ? { build: state.build } : {}),
+      ...(state.build
+        ? {
+            build: {
+              headSha: state.build.headSha,
+              branch: state.build.branch,
+              ...(state.build.baseBranch ? { baseBranch: state.build.baseBranch } : {}),
+              ...(state.build.threadId ? { threadId: state.build.threadId } : {}),
+              ...(state.build.threadRunId ? { threadRunId: state.build.threadRunId } : {}),
+              completedSeq: state.build.completedSeq,
+              completedAt: state.build.completedAt,
+            },
+          }
+        : {}),
       proofs: [...state.proofs],
       grades: [...state.grades],
       sweeps: [...state.sweeps],
@@ -223,8 +244,11 @@ export function formatRunReportMarkdown(report: JournalRunReport): string {
     lines.push(`- **Pull Request (Open):** ${report.stop.prUrl}`);
   }
   if (report.stages.merge) {
+    const isExternal = report.stages.merge.externalMerge === true || report.stages.merge.method === "external";
     lines.push(
-      `- **Merge Commit:** \`${report.stages.merge.mergeCommitSha}\` (method: \`${report.stages.merge.method}\`${report.stages.merge.alreadyMerged ? ", already merged on resume" : ""})`,
+      isExternal
+        ? `- **Merge Commit:** \`${report.stages.merge.mergeCommitSha}\` (observed externally on GitHub)`
+        : `- **Merge Commit:** \`${report.stages.merge.mergeCommitSha}\` (method: \`${report.stages.merge.method}\`${report.stages.merge.alreadyMerged ? ", already merged on resume" : ""})`,
     );
   }
   if (report.preflight.tokenExpiresAt) {
@@ -319,8 +343,11 @@ export function formatRunReportMarkdown(report: JournalRunReport): string {
     );
   }
   if (report.stages.merge) {
+    const isExternal = report.stages.merge.externalMerge === true || report.stages.merge.method === "external";
     lines.push(
-      `- **Merge:** MERGED via \`gate merge --method ${report.stages.merge.method}\` (\`${report.stages.merge.mergeCommitSha}\`)`,
+      isExternal
+        ? `- **Merge:** MERGED externally (observed on GitHub, not dispatched via \`gate merge\`) (\`${report.stages.merge.mergeCommitSha}\`)`
+        : `- **Merge:** MERGED via \`gate merge --method ${report.stages.merge.method}\` (\`${report.stages.merge.mergeCommitSha}\`)`,
     );
   }
 

@@ -37,19 +37,23 @@ import {
   resolveRunPaths,
   resolveStateDir,
   sha256Bytes,
+  type SweepConfigRecord,
   writeWorkerMeta,
 } from "./journal.ts";
 import { defaultLockPath, type LockFile } from "./lock.ts";
 import {
+  assertPullRequestIdentity,
   buildPullRequestBody,
   defaultGatePath,
   formatPullRequestTitle,
   GateMergeRunner,
   GhPrClient,
   type MergeMethod,
+  MergeOwnerActionError,
   type MergeRunner,
   type PrClient,
   type PullRequestInfo,
+  runIdPrMarker,
 } from "./pr.ts";
 import { checkTokenExpiry, DEFAULT_TOKEN_WARN_WINDOW_MS, type PreflightResult, runPreflight } from "./preflight.ts";
 import { buildRunReportFromState, hashRunReport } from "./report.ts";
@@ -134,6 +138,7 @@ export type PipelineFixRunner = (ctx: PipelineFixContext) => Promise<PipelineFix
 
 export interface ProofContext {
   readonly runId: string;
+  readonly runDir?: string;
   readonly repoRoot: string;
   readonly baseSha: string;
   readonly headSha: string;
@@ -156,6 +161,10 @@ export interface SweepContext {
   readonly repoRoot: string;
   readonly baseSha: string;
   readonly headSha: string;
+  readonly baseBranch?: string;
+  readonly sweepConfig?: SweepConfigRecord;
+  readonly gatePath?: string;
+  readonly env?: Record<string, string | undefined>;
   readonly attempt: number;
 }
 
@@ -274,14 +283,35 @@ function runGitSync(args: ReadonlyArray<string>, cwd: string): { exitCode: numbe
   };
 }
 
-export function assertValidFeatureBranch(branch: string, baseBranch: string): string {
+export function detectRemoteDefaultBranch(repoRoot: string): string | undefined {
+  const remoteSymref = runGitSync(["ls-remote", "--symref", "origin", "HEAD"], repoRoot);
+  if (remoteSymref.exitCode === 0 && remoteSymref.stdout) {
+    const match = remoteSymref.stdout.match(/^ref:\s+refs\/heads\/([^\s]+)\s+HEAD$/mu);
+    if (match?.[1]) return match[1].trim();
+  }
+  const localOriginHead = runGitSync(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], repoRoot);
+  if (localOriginHead.exitCode === 0 && localOriginHead.stdout.startsWith("origin/")) {
+    return localOriginHead.stdout.slice("origin/".length).trim() || undefined;
+  }
+  return undefined;
+}
+
+export function assertValidFeatureBranch(
+  branch: string,
+  baseBranch: string,
+  remoteDefaultBranch?: string,
+): string {
   const trimmed = branch.trim();
   if (!trimmed) {
     throw new Error("Builder must report a non-empty feature branch name.");
   }
-  if (trimmed === baseBranch.trim() || RESERVED_BRANCHES.has(trimmed)) {
+  if (
+    trimmed === baseBranch.trim() ||
+    (remoteDefaultBranch && trimmed === remoteDefaultBranch.trim()) ||
+    RESERVED_BRANCHES.has(trimmed)
+  ) {
     throw new Error(
-      `Refusing to use protected/base branch '${trimmed}' (baseBranch='${baseBranch}'); use a dedicated feature branch.`,
+      `Refusing to use protected/base/default branch '${trimmed}' (baseBranch='${baseBranch}'${remoteDefaultBranch ? `, remoteDefault='${remoteDefaultBranch}'` : ""}); use a dedicated feature branch.`,
     );
   }
   if (/[\s~^:?*[\]\\]/u.test(trimmed) || trimmed.startsWith("-") || trimmed.includes("..")) {
@@ -320,7 +350,8 @@ export function defaultPushBranch(ctx: {
   readonly baseBranch: string;
   readonly headSha: string;
 }): void {
-  const branch = assertValidFeatureBranch(ctx.branch, ctx.baseBranch);
+  const remoteDefault = detectRemoteDefaultBranch(ctx.repoRoot);
+  const branch = assertValidFeatureBranch(ctx.branch, ctx.baseBranch, remoteDefault);
   if (!FULL_SHA_RE.test(ctx.headSha)) {
     throw new Error(`Refusing to push invalid headSha '${ctx.headSha}'.`);
   }
@@ -330,7 +361,7 @@ export function defaultPushBranch(ctx: {
       `Refusing to push branch '${branch}': local ref tip (${tip.stdout || "missing"}) does not match journaled headSha '${ctx.headSha}'.`,
     );
   }
-  // Fork hygiene: push the exact journaled SHA to origin's explicit feature branch ref (NEVER upstream or base branch).
+  // Fork hygiene: push the exact journaled SHA to origin's explicit feature branch ref (NEVER upstream or base/default branch).
   const res = runGitSync(["push", "-u", "origin", `${ctx.headSha}:refs/heads/${branch}`], ctx.repoRoot);
   if (res.exitCode !== 0) {
     throw new Error(
@@ -466,20 +497,24 @@ function defaultProofRunner(ctx: ProofContext): ProofOutput {
     };
   }
 
-  assertCleanCheckoutAtSha(ctx.repoRoot, ctx.headSha, "Proof pre-check");
-  for (const cmd of cmds) {
-    const proc = Bun.spawnSync(["sh", "-c", cmd], { cwd: ctx.repoRoot, stdout: "pipe", stderr: "pipe" });
-    if (proc.exitCode !== 0) {
-      const detail = (proc.stderr.toString("utf8") || proc.stdout.toString("utf8")).trim().slice(0, 400);
-      return {
-        passed: false,
-        commands: cmds,
-        summary: `Command failed (exit ${proc.exitCode}): ${cmd}`,
-        failureReason: `${cmd} exited ${proc.exitCode}${detail ? `: ${detail}` : ""}`,
-      };
+  const workRoot = ctx.runDir ? join(ctx.runDir, "proof-checkouts") : join(dirname(ctx.repoRoot), ".fullsend-proof-checkouts");
+  const checkout = createIsolatedCheckout(ctx.repoRoot, ctx.headSha, workRoot);
+  try {
+    for (const cmd of cmds) {
+      const proc = Bun.spawnSync(["sh", "-c", cmd], { cwd: checkout.checkoutDir, stdout: "pipe", stderr: "pipe" });
+      if (proc.exitCode !== 0) {
+        const detail = (proc.stderr.toString("utf8") || proc.stdout.toString("utf8")).trim().slice(0, 400);
+        return {
+          passed: false,
+          commands: cmds,
+          summary: `Command failed (exit ${proc.exitCode}): ${cmd}`,
+          failureReason: `${cmd} exited ${proc.exitCode}${detail ? `: ${detail}` : ""}`,
+        };
+      }
     }
+  } finally {
+    rmSync(checkout.checkoutDir, { recursive: true, force: true });
   }
-  assertCleanCheckoutAtSha(ctx.repoRoot, ctx.headSha, "Proof post-check");
 
   return {
     passed: true,
@@ -491,6 +526,57 @@ function defaultProofRunner(ctx: ProofContext): ProofOutput {
 function pathMatchesSweepRule(changedPath: string, rule: string): boolean {
   if (rule.endsWith("/")) return changedPath.startsWith(rule);
   return changedPath === rule;
+}
+
+function runConfiguredSweepViaGate(ctx: SweepContext, contractPath: string): SweepOutput {
+  if (!ctx.sweepConfig) {
+    return {
+      status: "failed",
+      needsAdapter: true,
+      reason: `Contract '${contractPath}' requires a regression sweep; pass --sweep-dir <work folder> --sweep-new-cmd '<cmd>'.`,
+      contractPath,
+      unexplainedGroups: [`sweep-required:${contractPath}`],
+    };
+  }
+  assertCleanCheckoutAtSha(ctx.repoRoot, ctx.headSha, "Sweep verification");
+  const gatePath = ctx.gatePath?.trim() || defaultGatePath();
+  const args = [
+    "python3",
+    gatePath,
+    "record",
+    "sweep",
+    "--dir",
+    ctx.sweepConfig.dir,
+    "--new-cmd",
+    ctx.sweepConfig.newCmd,
+  ];
+  if (ctx.baseBranch) {
+    args.push("--base", ctx.baseBranch);
+  }
+  const proc = Bun.spawnSync(args, {
+    cwd: ctx.repoRoot,
+    env: ctx.env ?? process.env,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const detail = [proc.stderr.toString("utf8").trim(), proc.stdout.toString("utf8").trim()]
+    .filter(Boolean)
+    .join(" | ")
+    .slice(0, 400);
+  if (proc.exitCode === 0) {
+    return {
+      status: "passed",
+      reason: `Regression sweep passed for '${contractPath}' (${ctx.sweepConfig.dir}).`,
+      contractPath,
+      groups: [],
+    };
+  }
+  return {
+    status: "failed",
+    reason: `Regression sweep failed for '${contractPath}' (exit ${proc.exitCode}): ${detail}`,
+    contractPath,
+    unexplainedGroups: [detail || `sweep-failed:${contractPath}`],
+  };
 }
 
 function defaultSweepRunner(ctx: SweepContext): SweepOutput {
@@ -509,10 +595,11 @@ function defaultSweepRunner(ctx: SweepContext): SweepOutput {
   const changed = listChangedFiles(ctx.repoRoot, ctx.baseSha, ctx.headSha);
   for (const contractPath of contracts) {
     if (changed.includes(contractPath)) {
+      if (ctx.sweepConfig) return runConfiguredSweepViaGate(ctx, contractPath);
       return {
         status: "failed",
         needsAdapter: true,
-        reason: `Contract '${contractPath}' changed; regression sweep adapter required.`,
+        reason: `Contract '${contractPath}' changed; pass --sweep-dir <work folder> --sweep-new-cmd '<cmd>'.`,
         contractPath,
         unexplainedGroups: [`contract-changed:${contractPath}`],
       };
@@ -523,10 +610,11 @@ function defaultSweepRunner(ctx: SweepContext): SweepOutput {
     try {
       parsed = JSON.parse(blob.stdout) as { sweep_paths?: unknown };
     } catch {
+      if (ctx.sweepConfig) return runConfiguredSweepViaGate(ctx, contractPath);
       return {
         status: "failed",
         needsAdapter: true,
-        reason: `Contract '${contractPath}' is invalid JSON; regression sweep required.`,
+        reason: `Contract '${contractPath}' is invalid JSON; pass --sweep-dir <work folder> --sweep-new-cmd '<cmd>'.`,
         contractPath,
         unexplainedGroups: [`invalid-contract:${contractPath}`],
       };
@@ -537,20 +625,22 @@ function defaultSweepRunner(ctx: SweepContext): SweepOutput {
       sweepPaths.length > 0 &&
       sweepPaths.every((p): p is string => typeof p === "string" && p.trim().length > 0);
     if (!validPaths) {
+      if (ctx.sweepConfig) return runConfiguredSweepViaGate(ctx, contractPath);
       return {
         status: "failed",
         needsAdapter: true,
-        reason: `Contract '${contractPath}' has no valid sweep_paths; regression sweep required for every PR.`,
+        reason: `Contract '${contractPath}' has no valid sweep_paths; pass --sweep-dir <work folder> --sweep-new-cmd '<cmd>'.`,
         contractPath,
         unexplainedGroups: [`sweep-required:${contractPath}`],
       };
     }
     const touched = changed.filter((f) => sweepPaths.some((rule) => pathMatchesSweepRule(f, rule)));
     if (touched.length > 0) {
+      if (ctx.sweepConfig) return runConfiguredSweepViaGate(ctx, contractPath);
       return {
         status: "failed",
         needsAdapter: true,
-        reason: `Contract '${contractPath}' sweep_paths matched changed files (${touched.join(", ")}); regression sweep required.`,
+        reason: `Contract '${contractPath}' sweep_paths matched changed files (${touched.join(", ")}); pass --sweep-dir <work folder> --sweep-new-cmd '<cmd>'.`,
         contractPath,
         unexplainedGroups: touched,
       };
@@ -702,24 +792,87 @@ export class ShellGateRecorder implements GateRecorder {
         ctx.repoRoot,
       );
       recorded.push("answer-key");
+    } else if (ctx.state.keyStage?.decision === "contract_required") {
+      const latestGrade = ctx.state.grades.filter((g) => g.headSha === ctx.headSha && g.status === "passed").at(-1);
+      if (!latestGrade) {
+        throw new Error(`Cannot record gate answer-key receipt: no passing grade recorded on ${ctx.headSha}.`);
+      }
+      const gc = ctx.state.gradeConfig;
+      const gradeMode = gc?.mode ?? "oracle-grade";
+      if (!gc?.runnerCommand?.trim() || Boolean(gc.inputsPath?.trim()) === Boolean(gc.inputGen?.trim())) {
+        throw new Error(
+          `Cannot record gate answer-key receipt (${gradeMode}): missing persisted --grade-runner or exclusive --grade-inputs/--grade-input-gen.`,
+        );
+      }
+      const akArgs: string[] = [
+        "record",
+        "answer-key",
+        "--grade-mode",
+        gradeMode,
+        "--runner",
+        gc.runnerCommand.trim(),
+        "--attempt",
+        String(latestGrade.attempt),
+      ];
+      if (gradeMode === "oracle-grade") {
+        const oracleA = ctx.state.keyStage.keyWriterA.oracleCommand?.trim();
+        const oracleB = ctx.state.keyStage.keyWriterB.oracleCommand?.trim();
+        if (!oracleA || !oracleB) {
+          throw new Error("Cannot record gate answer-key (oracle-grade): missing key-writer oracle commands.");
+        }
+        akArgs.push(
+          "--oracle-a",
+          oracleA,
+          "--model-a",
+          ctx.state.keyStage.keyWriterA.model,
+          "--oracle-b",
+          oracleB,
+          "--model-b",
+          ctx.state.keyStage.keyWriterB.model,
+        );
+      } else {
+        if (!gc.baseRunnerCommand?.trim()) {
+          throw new Error("Cannot record gate answer-key (old-code-grade): missing --grade-base-runner.");
+        }
+        akArgs.push("--base-runner", gc.baseRunnerCommand.trim(), "--base-ref", ctx.baseSha);
+      }
+      if (gc.inputsPath?.trim()) akArgs.push("--inputs", gc.inputsPath.trim());
+      if (gc.inputGen?.trim()) akArgs.push("--input-gen", gc.inputGen.trim());
+      this.runGate(akArgs, ctx.repoRoot);
+      recorded.push("answer-key");
     } else {
-      throw new Error(
-        "Automatic gate record answer-key for contract_required runs requires a key JSON file; supply a custom gateRecorder or record answer-key receipt via keytool.",
-      );
+      throw new Error("Cannot record gate answer-key receipt: key stage decision is missing or unresolved.");
     }
 
     // 3. sweep
     const latestSweep = ctx.state.sweeps.filter((s) => s.headSha === ctx.headSha).at(-1);
-    if (!latestSweep || latestSweep.status !== "skipped") {
+    if (latestSweep?.status === "skipped") {
+      this.runGate(
+        ["record", "sweep", "--skip-reason", latestSweep.reason, "--base", ctx.baseBranch, ...prArgs],
+        ctx.repoRoot,
+      );
+      recorded.push("sweep");
+    } else if (latestSweep?.status === "passed" && ctx.state.sweepConfig) {
+      this.runGate(
+        [
+          "record",
+          "sweep",
+          "--dir",
+          ctx.state.sweepConfig.dir,
+          "--new-cmd",
+          ctx.state.sweepConfig.newCmd,
+          "--base",
+          ctx.baseBranch,
+          ...prArgs,
+        ],
+        ctx.repoRoot,
+      );
+      recorded.push("sweep");
+    } else {
       throw new Error(
-        `Cannot record automatic gate sweep receipt on ${ctx.headSha}: status is '${latestSweep?.status ?? "missing"}' (supply a custom gateRecorder for full sweep directories).`,
+        `Cannot record automatic gate sweep receipt on ${ctx.headSha}: status is '${latestSweep?.status ?? "missing"}' (pass --sweep-dir and --sweep-new-cmd for required sweeps).`,
       );
     }
-    this.runGate(
-      ["record", "sweep", "--skip-reason", latestSweep.reason, "--base", ctx.baseBranch, ...prArgs],
-      ctx.repoRoot,
-    );
-    recorded.push("sweep");
 
     // 4. integrity
     const latestIntegrity = ctx.state.integrityRuns.filter((i) => i.headSha === ctx.headSha).at(-1);
@@ -807,7 +960,12 @@ function syncResumeTokenMetadata(
   }
   const sidChanged = state.tokenSid !== claims.sid;
   const expChanged = state.tokenExpiresAt !== check.expiresAt;
-  const newWarning = check.warning && !state.warnings.includes(check.warning) ? check.warning : undefined;
+  const tokenWarnKey = `${claims.sid}:${check.expiresAt}`;
+  const alreadyWarnedForToken = (state.recordedTokenWarningKeys ?? []).includes(tokenWarnKey);
+  const newWarning =
+    check.warning && !alreadyWarnedForToken && !state.warnings.includes(check.warning)
+      ? check.warning
+      : undefined;
   if (sidChanged || expChanged || newWarning) {
     append("token_metadata_updated", stage, `${state.runId}:token-meta:${stage}`, {
       tokenSid: claims.sid,
@@ -816,6 +974,24 @@ function syncResumeTokenMetadata(
       ...(newWarning ? { warning: newWarning } : {}),
     });
   }
+}
+
+function wrapClientWithPerRpcTokenExpiryGuard(
+  client: McpToolCaller,
+  claims: TokenClaims | undefined,
+  getNowMs: () => number,
+  warnWindowMs: number,
+): McpToolCaller {
+  if (!claims) return client;
+  return {
+    async callTool(name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+      const check = checkTokenExpiry(claims, getNowMs(), warnWindowMs);
+      if (!check.ok && check.error) {
+        throw new Error(`T3 token expired before MCP RPC '${name}': ${check.error}`);
+      }
+      return client.callTool(name, args);
+    },
+  };
 }
 
 /**
@@ -861,12 +1037,27 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
     repairJournalTail(runPaths.journalPath);
     let replay = replayJournal(runPaths.journalPath);
     if (replay.state.status === "completed") {
+      if (replay.state.reportEmitted?.status !== "completed") {
+        const finalReport = buildRunReportFromState(replay.state, runPaths.runDir);
+        appendNextJournalEntry(runPaths.journalPath, {
+          runId,
+          type: "report_emitted",
+          stage: "report",
+          transitionId: `${runId}:report:completed`,
+          payload: {
+            status: "completed",
+            reportSha256: hashRunReport(finalReport),
+          },
+        });
+        replay = replayJournal(runPaths.journalPath);
+      }
       return replay.state;
     }
     const isResumableStop =
       replay.state.status === "stopped" &&
       (replay.state.runStopped?.stopReason === "stalled_on_approval" ||
-        replay.state.runStopped?.stopReason === "wait_timeout");
+        replay.state.runStopped?.stopReason === "wait_timeout" ||
+        replay.state.runStopped?.stopReason === "approval_required");
     if (replay.state.status === "stopped" && !isResumableStop) {
       return replay.state;
     }
@@ -946,8 +1137,13 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       if (!activeClient) {
         const conn = await openMcpClient(driverOpts, stateDir, env);
         ownedClient = conn.owned;
-        activeClient = conn.client;
         activeTokenClaims = conn.tokenClaims;
+        activeClient = wrapClientWithPerRpcTokenExpiryGuard(
+          conn.client,
+          activeTokenClaims,
+          () => opts.nowMs ?? Date.now(),
+          warnWindowMs,
+        );
       }
       const currentState = replayJournal(runPaths.journalPath).state;
       syncResumeTokenMetadata(
@@ -982,7 +1178,13 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           );
         }
         const refreshedState = replayJournal(runPaths.journalPath).state;
-        const newWarnings = pf.warnings.filter((w) => !refreshedState.warnings.includes(w));
+        const tokenWarnKey = pf.tokenSid && pf.tokenExpiresAt ? `${pf.tokenSid}:${pf.tokenExpiresAt}` : undefined;
+        const alreadyWarnedForToken = tokenWarnKey
+          ? (refreshedState.recordedTokenWarningKeys ?? []).includes(tokenWarnKey)
+          : false;
+        const newWarnings = alreadyWarnedForToken
+          ? []
+          : pf.warnings.filter((w) => !refreshedState.warnings.includes(w));
         if (newWarnings.length > 0) {
           append("token_warning_recorded", stage, `${runId}:preflight-resume-warning`, {
             ...(pf.tokenSid ? { tokenSid: pf.tokenSid } : {}),
@@ -1134,6 +1336,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           const attempt = state.proofs.length + 1;
           const proofOut = await proofRunner({
             runId,
+            runDir: runPaths.runDir,
             repoRoot,
             baseSha,
             headSha,
@@ -1216,12 +1419,16 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
               throw new Error("Grade stage requires a completed key stage decision.");
             }
             if (grader instanceof KeytoolGrader && !grader.isConfigured()) {
+              const modeHint =
+                persistedGradeCfg?.mode === "old-code-grade"
+                  ? `For old-code-grade, provide --grade-base-runner "<cmd>", --grade-runner "<cmd>", and either --grade-inputs <path> or --grade-input-gen "<cmd>" (not both).`
+                  : `Provide --grade-runner "<cmd>" and either --grade-inputs <path> or --grade-input-gen "<cmd>" (not both; for old-code-grade also pass --grade-mode old-code-grade --grade-base-runner "<cmd>").`;
               return {
                 ok: false,
                 stoppedState: stopRun(
                   "grade",
                   "grade_config_required",
-                  `Key writers determined a deterministic contract is required, but no candidate grader configuration was supplied. Provide --grade-runner "<cmd>" and --grade-inputs <path> (or --grade-input-gen "<cmd>").`,
+                  `Key writers determined a deterministic contract is required, but candidate grader configuration is missing or invalid. ${modeHint}`,
                   { headSha },
                 ),
               };
@@ -1318,7 +1525,17 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         } else {
           await opts.onCheckpoint?.("before_stage:sweep");
           const attempt = postGradeState.sweeps.length + 1;
-          const sweepOut = await sweepRunner({ runId, repoRoot, baseSha, headSha, attempt });
+          const sweepOut = await sweepRunner({
+            runId,
+            repoRoot,
+            baseSha,
+            headSha,
+            baseBranch,
+            sweepConfig: postGradeState.sweepConfig,
+            gatePath: opts.gatePath,
+            env,
+            attempt,
+          });
           const unexplained = sweepOut.unexplainedGroups ?? [];
           const sweepPassed =
             sweepOut.status === "skipped" || (sweepOut.status === "passed" && unexplained.length === 0);
@@ -1338,7 +1555,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                 stoppedState: stopRun(
                   "sweep",
                   "sweep_adapter_required",
-                  `A regression sweep is required for this change (${sweepOut.reason}), but no sweep runner is configured in CLI mode. Run the checkpoints sweep externally and record it with \`gate record sweep\`.`,
+                  `A regression sweep is required for this change (${sweepOut.reason}), but no sweep configuration was supplied. Pass --sweep-dir <work folder> --sweep-new-cmd "<cmd>" to run and record the sweep automatically.`,
                   { headSha, contractPath: sweepOut.contractPath, unexplainedGroups: unexplained },
                 ),
               };
@@ -1614,6 +1831,22 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       return { ok: true, headSha: reviewResult.headSha, claims: updatedClaims };
     };
 
+    const verifyPrIdentityIfMetadataPresent = (
+      pr: PullRequestInfo,
+      expected: { readonly repo: string; readonly branch: string; readonly baseBranch: string },
+      context: string,
+    ): void => {
+      const hasAnyIdentityField =
+        pr.headRefName !== undefined ||
+        pr.baseRefName !== undefined ||
+        pr.headRepoOwner !== undefined ||
+        pr.headRepoName !== undefined ||
+        pr.body !== undefined;
+      if (hasAnyIdentityField) {
+        assertPullRequestIdentity(pr, { ...expected, runId }, context);
+      }
+    };
+
     const runPrStage = async (
       headSha: string,
       branch: string,
@@ -1621,11 +1854,37 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
     ): Promise<PullRequestInfo> => {
       await opts.onCheckpoint?.("before_stage:pr");
       const current = replayJournal(runPaths.journalPath).state;
+      // Publication boundary invariant: NEVER push or publish a commit without an APPROVED review on that exact SHA.
+      if (current.reviewLoop?.approved?.headSha !== headSha) {
+        throw new Error(
+          `Refusing to publish commit '${headSha}': latest approved review is on '${current.reviewLoop?.approved?.headSha ?? "none"}'.`,
+        );
+      }
       const repo = current.repoSlug!;
       const repoRoot = current.repoRoot!;
       const requestBytes = readFileSync(runPaths.requestPath);
       const title = formatPullRequestTitle(runId, requestBytes);
       const body = buildPullRequestBody(current, { headSha, baseBranch });
+
+      // Check remote branch PR ownership BEFORE pushing so we never clobber an unrelated open PR.
+      if (prClient.listOpenPrsForBranch) {
+        const [ownerRaw, nameRaw] = repo.split("/");
+        const owner = ownerRaw?.toLowerCase();
+        const name = nameRaw?.toLowerCase();
+        const marker = runIdPrMarker(runId);
+        const openOnBranch = await prClient.listOpenPrsForBranch({ repo, branch });
+        for (const openPr of openOnBranch) {
+          const sameOriginRepo =
+            openPr.headRefName === branch &&
+            openPr.headRepoOwner?.toLowerCase() === owner &&
+            openPr.headRepoName?.toLowerCase() === name;
+          if (sameOriginRepo && (!openPr.body || !openPr.body.includes(marker))) {
+            throw new Error(
+              `Refusing to push branch '${branch}': unrelated open PR #${openPr.number} (${openPr.url}) exists on ${repo}:${branch} without run marker '${marker}'.`,
+            );
+          }
+        }
+      }
 
       await pushBranch({ repoRoot, branch, baseBranch, headSha });
 
@@ -1639,6 +1898,8 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
             headSha: current.pr.headSha,
           };
         } else {
+          const existingPr = await prClient.getPr({ repo, number: current.pr.number });
+          verifyPrIdentityIfMetadataPresent(existingPr, { repo, branch, baseBranch }, "PR update");
           prInfo = await prClient.updatePr({ repo, number: current.pr.number, body });
           append("pr_progress", "pr", `${runId}:pr:updated:${headSha.slice(0, 12)}`, {
             phase: "updated",
@@ -1659,6 +1920,8 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           });
         }
       } else if (current.prProgress?.phase === "created" && current.prProgress.number !== undefined) {
+        const existingPr = await prClient.getPr({ repo, number: current.prProgress.number });
+        verifyPrIdentityIfMetadataPresent(existingPr, { repo, branch, baseBranch }, "PR resume update");
         prInfo = await prClient.updatePr({ repo, number: current.prProgress.number, body });
         append("pr_recorded", "pr", `${runId}:pr:recorded`, {
           number: prInfo.number,
@@ -1794,7 +2057,9 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         await opts.onCheckpoint?.("before_stage:issue");
         const tid = `${runId}:issue:1`;
         const progress =
-          replay.state.inFlightTransition?.stage === "issue" ? replay.state.inFlightTransition.progress : undefined;
+          replay.state.inFlightTransition?.stage === "issue"
+            ? replay.state.inFlightTransition.progress
+            : replay.state.lastIssueProgress;
         if (replay.state.inFlightTransition?.stage !== "issue") {
           append("transition_started", "issue", tid, { clientRequestId: `fullsend:${runId}:issue`, attempt: 1 });
         }
@@ -2075,69 +2340,85 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         let ciFixAttempts = replay.state.ciChecks.filter((c) => c.status === "failed").length;
 
         while (true) {
-          const deadline = Date.now() + ciTimeoutMs;
-          let finalSnap: Awaited<ReturnType<PrClient["getCheckRuns"]>> | undefined;
-          while (true) {
-            const snap = await prClient.getCheckRuns({ repo, number: prInfo.number, headSha });
-            if (snap.state !== "pending") {
-              finalSnap = snap;
-              break;
-            }
-            if (Date.now() >= deadline) {
-              const attempt = replayJournal(runPaths.journalPath).state.ciChecks.length + 1;
-              append("ci_check_recorded", "ci_wait", `${runId}:ci:${attempt}`, {
-                attempt,
-                prNumber: prInfo.number,
-                headSha,
-                status: "timed_out",
-                checks: snap.checks,
-                failingChecks: snap.failingChecks,
-                summary: `CI wait timed out after ${ciTimeoutMs}ms: ${snap.summary}`,
-              });
-              return stopRun(
-                "ci_wait",
-                "ci_wait_timeout",
-                `CI checks on PR #${prInfo.number} (${prInfo.url}) timed out after ${ciTimeoutMs}ms on head ${headSha.slice(0, 12)}. Leaving PR open for owner inspection.`,
-                { prNumber: prInfo.number, prUrl: prInfo.url, headSha },
-              );
-            }
-            if (ciPollIntervalMs > 0) {
-              await Bun.sleep(ciPollIntervalMs);
-            }
-          }
+          // Recover an already-recorded CI failure on this head without re-polling or double-counting it.
+          const latestStateForCi = replayJournal(runPaths.journalPath).state;
+          const latestCiOnHead = latestStateForCi.ciChecks
+            .filter((c) => c.headSha === headSha && c.prNumber === prInfo.number)
+            .at(-1);
+          let failingChecksForFix: ReadonlyArray<string> | undefined;
+          let summaryForFix: string | undefined;
 
-          const attempt = replayJournal(runPaths.journalPath).state.ciChecks.length + 1;
-          append("ci_check_recorded", "ci_wait", `${runId}:ci:${attempt}`, {
-            attempt,
-            prNumber: prInfo.number,
-            headSha,
-            status: finalSnap.state === "green" ? "green" : "failed",
-            checks: finalSnap.checks,
-            failingChecks: finalSnap.failingChecks,
-            summary: finalSnap.summary,
-          });
+          if (latestCiOnHead && latestCiOnHead.status === "failed") {
+            failingChecksForFix = latestCiOnHead.failingChecks;
+            summaryForFix = latestCiOnHead.summary;
+          } else {
+            const deadline = Date.now() + ciTimeoutMs;
+            let finalSnap: Awaited<ReturnType<PrClient["getCheckRuns"]>> | undefined;
+            while (true) {
+              const snap = await prClient.getCheckRuns({ repo, number: prInfo.number, headSha });
+              if (snap.state !== "pending") {
+                finalSnap = snap;
+                break;
+              }
+              if (Date.now() >= deadline) {
+                const attempt = replayJournal(runPaths.journalPath).state.ciChecks.length + 1;
+                append("ci_check_recorded", "ci_wait", `${runId}:ci:${attempt}`, {
+                  attempt,
+                  prNumber: prInfo.number,
+                  headSha,
+                  status: "timed_out",
+                  checks: snap.checks,
+                  failingChecks: snap.failingChecks,
+                  summary: `CI wait timed out after ${ciTimeoutMs}ms: ${snap.summary}`,
+                });
+                return stopRun(
+                  "ci_wait",
+                  "ci_wait_timeout",
+                  `CI checks on PR #${prInfo.number} (${prInfo.url}) timed out after ${ciTimeoutMs}ms on head ${headSha.slice(0, 12)}. Leaving PR open for owner inspection.`,
+                  { prNumber: prInfo.number, prUrl: prInfo.url, headSha },
+                );
+              }
+              if (ciPollIntervalMs > 0) {
+                await Bun.sleep(ciPollIntervalMs);
+              }
+            }
 
-          if (finalSnap.state === "green") {
-            append("transition_completed", "ci_wait", `${runId}:ci_wait:completed`, {
+            const attempt = replayJournal(runPaths.journalPath).state.ciChecks.length + 1;
+            append("ci_check_recorded", "ci_wait", `${runId}:ci:${attempt}`, {
+              attempt,
               prNumber: prInfo.number,
               headSha,
+              status: finalSnap.state === "green" ? "green" : "failed",
+              checks: finalSnap.checks,
+              failingChecks: finalSnap.failingChecks,
               summary: finalSnap.summary,
             });
-            await opts.onCheckpoint?.("after_stage:ci_wait");
-            break;
+
+            if (finalSnap.state === "green") {
+              append("transition_completed", "ci_wait", `${runId}:ci_wait:completed`, {
+                prNumber: prInfo.number,
+                headSha,
+                summary: finalSnap.summary,
+              });
+              await opts.onCheckpoint?.("after_stage:ci_wait");
+              break;
+            }
+
+            ciFixAttempts += 1;
+            failingChecksForFix = finalSnap.failingChecks;
+            summaryForFix = finalSnap.summary;
           }
 
-          ciFixAttempts += 1;
           if (ciFixAttempts > maxCiFixRounds) {
             return stopRun(
               "ci_wait",
               "ci_fix_limit_reached",
-              `CI checks failed on PR #${prInfo.number} (${prInfo.url}) on head ${headSha.slice(0, 12)} after ${maxCiFixRounds} fix round(s): ${finalSnap.failingChecks.join(", ") || finalSnap.summary}. Leaving PR open (not merged).`,
+              `CI checks failed on PR #${prInfo.number} (${prInfo.url}) on head ${headSha.slice(0, 12)} after ${maxCiFixRounds} fix round(s): ${(failingChecksForFix ?? []).join(", ") || summaryForFix || "unknown failure"}. Leaving PR open (not merged).`,
               {
                 prNumber: prInfo.number,
                 prUrl: prInfo.url,
                 headSha,
-                failingChecks: finalSnap.failingChecks,
+                failingChecks: failingChecksForFix ?? [],
               },
             );
           }
@@ -2148,8 +2429,8 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
             headSha,
             branch,
             baseBranch,
-            failingChecks: finalSnap.failingChecks,
-            feedback: `CI failed on PR #${prInfo.number} (head ${headSha}): ${finalSnap.summary}`,
+            failingChecks: failingChecksForFix ?? [],
+            feedback: `CI failed on PR #${prInfo.number} (head ${headSha}): ${summaryForFix ?? "CI failure"}`,
           });
           const recheck = await runVerificationCycle(fixed.newHeadSha, branch, baseBranch, fixed.claims ?? claims);
           if (!recheck.ok) {
@@ -2178,6 +2459,11 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
 
         if (!replay.state.merge) {
           const livePr = await prClient.getPr({ repo, number: prRec.number });
+          verifyPrIdentityIfMetadataPresent(livePr, { repo, branch, baseBranch }, "PR merge");
+          const priorMergeDispatched =
+            replay.state.mergeProgress?.phase === "merge_dispatched" &&
+            replay.state.mergeProgress.prNumber === prRec.number &&
+            replay.state.mergeProgress.headSha === currentHeadSha;
           if (livePr.state === "MERGED") {
             if (livePr.headSha !== currentHeadSha) {
               throw new Error(
@@ -2189,13 +2475,15 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                 `PR #${prRec.number} is already MERGED, but GitHub returned no valid 40-hex mergeCommitSha.`,
               );
             }
+            const externalMerge = !priorMergeDispatched;
             append("merge_recorded", "merge", `${runId}:merge:recorded`, {
               prNumber: prRec.number,
               prUrl: prRec.url,
               headSha: currentHeadSha,
               mergeCommitSha: livePr.mergeCommitSha,
-              method: mergeMethod,
+              method: externalMerge ? "external" : (replay.state.mergeProgress?.method ?? mergeMethod),
               alreadyMerged: true,
+              ...(externalMerge ? { externalMerge: true } : {}),
             });
           } else {
             // Record hash-chained gate receipts on currentHeadSha so `gate merge` has complete evidence!
@@ -2232,6 +2520,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
               headSha: currentHeadSha,
               method: mergeMethod,
               repoRoot,
+              priorMergeDispatched: true,
             });
             if (!merged.merged || !FULL_SHA_RE.test(merged.mergeCommitSha)) {
               throw new Error(
@@ -2246,6 +2535,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
               mergeCommitSha: merged.mergeCommitSha,
               method: merged.method,
               alreadyMerged: merged.alreadyMerged,
+              ...(merged.externalMerge ? { externalMerge: true } : {}),
             });
           }
         }
@@ -2272,6 +2562,12 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           ...(err.runId ? { threadRunId: err.runId } : {}),
           pendingRequestCount: err.pendingRequestCount,
           ...(err.threadStatus ? { threadStatus: err.threadStatus } : {}),
+        });
+      }
+      if (err instanceof MergeOwnerActionError) {
+        return stopRun("merge", err.stopReason, err.question, {
+          prNumber: err.prNumber,
+          ...(err.prUrl ? { prUrl: err.prUrl } : {}),
         });
       }
       const message = err instanceof Error ? err.message : String(err);

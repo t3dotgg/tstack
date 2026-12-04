@@ -151,6 +151,16 @@ describe("PR 9: journal-built report and strict CLI fullsend report", () => {
     });
     appendNextJournalEntry(jp, {
       runId: init.runId,
+      type: "run_stopped",
+      stage: "ci_wait",
+      transitionId: `${init.runId}:ci_wait:stopped:stalled_on_approval`,
+      payload: {
+        stopReason: "stalled_on_approval",
+        question: "Approve pending prompt in T3 Code.",
+      },
+    });
+    appendNextJournalEntry(jp, {
+      runId: init.runId,
       type: "merge_recorded",
       stage: "merge",
       transitionId: `${init.runId}:merge:1`,
@@ -173,19 +183,47 @@ describe("PR 9: journal-built report and strict CLI fullsend report", () => {
 
     const report = buildRunReport(init.runId, stateDir);
     expect(report.status).toBe("completed");
+    expect(report.stop).toBeUndefined();
     expect(report.request.issueUrl).toBe("https://github.com/BrettHamlin/tstack/issues/99");
     expect(report.request.sha256).toBe(init.requestSha256);
     expect(report.stages.pr?.url).toBe("https://github.com/BrettHamlin/tstack/pull/202");
     expect(report.stages.merge?.mergeCommitSha).toBe(mergeSha);
-    expect(report.warnings.length).toBe(1);
+    expect(report.warnings).toEqual([
+      "T3 bearer token (sid=sid-report) expires in 48h (at 2026-12-05T18:00:00.000Z); re-authenticate soon.",
+    ]);
     expect(report.decisionsMadeForYou.length).toBe(1);
     expect(report.decisionsMadeForYou[0]!.decision).toBe("Use ISO-8601 UTC timestamps in report output.");
+    // Raw builder prose MUST NOT leak into JSON report or Markdown.
+    expect(JSON.stringify(report)).not.toContain("BUILDER_PROSE_DECISION");
+    expect("claims" in (report.stages.build ?? {})).toBe(false);
 
     const md = formatRunReportMarkdown(report);
-    expect(md).toContain("## Warnings");
-    expect(md).toContain("expires in 48h");
-    expect(md).toContain("## Decisions made for you");
-    expect(md).toContain("Use ISO-8601 UTC timestamps in report output.");
+    const extractSection = (markdown: string, heading: string): string => {
+      const start = markdown.indexOf(heading);
+      expect(start).toBeGreaterThan(-1);
+      const rest = markdown.slice(start);
+      const nextHeading = rest.indexOf("\n## ", heading.length);
+      const nextFooter = rest.indexOf(`\n_${OWNER_DECISION_SCOPE_NOTE}_`);
+      const endCandidates = [nextHeading, nextFooter].filter((idx) => idx > 0);
+      const end = endCandidates.length > 0 ? Math.min(...endCandidates) : rest.length;
+      return rest.slice(0, end).trim();
+    };
+
+    expect(extractSection(md, "## Warnings")).toBe(
+      [
+        "## Warnings",
+        "",
+        "- T3 bearer token (sid=sid-report) expires in 48h (at 2026-12-05T18:00:00.000Z); re-authenticate soon.",
+      ].join("\n"),
+    );
+    expect(extractSection(md, "## Decisions made for you")).toBe(
+      [
+        "## Decisions made for you",
+        "",
+        "- [fk-0123456789abcdef] Use ISO-8601 UTC timestamps in report output. (precedent: codebase (journal.ts:338): Journal entries record ISO-8601 UTC timestamps.; reversible: yes; agreed by anthropic + google)",
+      ].join("\n"),
+    );
+    expect(md).not.toContain("## Stopped — Owner Action Required");
     expect(md).not.toContain("BUILDER_PROSE_DECISION");
     expect(md).toContain(OWNER_DECISION_SCOPE_NOTE);
 
@@ -193,8 +231,10 @@ describe("PR 9: journal-built report and strict CLI fullsend report", () => {
     const cliEnv = { ...process.env, FULLSEND_STATE_DIR: stateDir };
     const reportJsonRes = await runCli(["report", init.runId, "--json"], cliEnv);
     expect(reportJsonRes.exitCode).toBe(0);
+    expect(reportJsonRes.stdout).not.toContain("BUILDER_PROSE_DECISION");
     const parsedJson = JSON.parse(reportJsonRes.stdout) as JournalRunReport;
     expect(parsedJson.runId).toBe(init.runId);
+    expect(parsedJson.stop).toBeUndefined();
     expect(parsedJson.stages.merge?.mergeCommitSha).toBe(mergeSha);
 
     const reportMdRes = await runCli(["report", init.runId], cliEnv);
@@ -206,6 +246,48 @@ describe("PR 9: journal-built report and strict CLI fullsend report", () => {
     expect(statusTextRes.stdout).toContain("pr_url: https://github.com/BrettHamlin/tstack/pull/202");
     expect(statusTextRes.stdout).toContain(`merge_sha: ${mergeSha}`);
     expect(statusTextRes.stdout).toContain("warning: T3 bearer token");
+
+    // External merge MUST NOT be attributed to `gate merge`.
+    const extStateDir = join(tmpDir, "state-external-merge");
+    const extInit = initializeRun({
+      runId: "fs-report-external-merge",
+      requestBytes: Buffer.from("External merge test.\n", "utf8"),
+      repoRoot: repoDir,
+      repoSlug: "BrettHamlin/tstack",
+      baseSha,
+      baseBranch: "main",
+      projectId: "proj-ext",
+      stateDir: extStateDir,
+      mode: "full",
+    });
+    appendNextJournalEntry(extInit.runPaths.journalPath, {
+      runId: extInit.runId,
+      type: "merge_recorded",
+      stage: "merge",
+      transitionId: `${extInit.runId}:merge:1`,
+      payload: {
+        prNumber: 205,
+        prUrl: "https://github.com/BrettHamlin/tstack/pull/205",
+        headSha,
+        mergeCommitSha: mergeSha,
+        method: "external",
+        alreadyMerged: true,
+        externalMerge: true,
+      },
+    });
+    appendNextJournalEntry(extInit.runPaths.journalPath, {
+      runId: extInit.runId,
+      type: "run_completed",
+      stage: "report",
+      transitionId: `${extInit.runId}:complete`,
+      payload: {},
+    });
+    const extMd = formatRunReportMarkdown(buildRunReport(extInit.runId, extStateDir));
+    expect(extMd).toContain(`- **Merge Commit:** \`${mergeSha}\` (observed externally on GitHub)`);
+    expect(extMd).toContain(
+      `- **Merge:** MERGED externally (observed on GitHub, not dispatched via \`gate merge\`) (\`${mergeSha}\`)`,
+    );
+    expect(extMd).not.toContain("MERGED via `gate merge");
   });
 
   test("strict parseArgs on fullsend report rejects unknown flags, extra positionals, empty --state-dir=, boolean values, and unknown run IDs", async () => {
@@ -247,5 +329,30 @@ describe("PR 9: journal-built report and strict CLI fullsend report", () => {
     );
     expect(dupMode.exitCode).toBe(1);
     expect(dupMode.stderr).toContain("Option '--mode' may only be specified once.");
+
+    const bothGradeInputs = await runCli(
+      [
+        "start",
+        "hello",
+        "--mode",
+        "full",
+        "--grade-inputs",
+        "/tmp/in.json",
+        "--grade-input-gen",
+        "python3 gen.py",
+        "--repo-root",
+        repoDir,
+      ],
+      cliEnv,
+    );
+    expect(bothGradeInputs.exitCode).toBe(1);
+    expect(bothGradeInputs.stderr).toContain("Pass either --grade-inputs or --grade-input-gen, not both.");
+
+    const partialSweep = await runCli(
+      ["start", "hello", "--mode", "full", "--sweep-dir", "/tmp/sweep", "--repo-root", repoDir],
+      cliEnv,
+    );
+    expect(partialSweep.exitCode).toBe(1);
+    expect(partialSweep.stderr).toContain("Options --sweep-dir and --sweep-new-cmd must be provided together.");
   });
 });

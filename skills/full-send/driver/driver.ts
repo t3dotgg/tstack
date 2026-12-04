@@ -32,6 +32,7 @@ import {
   type RunPaths,
   type RunStatus,
   sha256Bytes,
+  type SweepConfigRecord,
   writeWorkerMeta,
 } from "./journal.ts";
 import { defaultLockPath } from "./lock.ts";
@@ -74,6 +75,7 @@ export interface InitializeRunOptions {
   readonly mode?: PipelineMode;
   readonly proofCommands?: ReadonlyArray<string>;
   readonly gradeConfig?: GradeConfigRecord;
+  readonly sweepConfig?: SweepConfigRecord;
   readonly env?: Record<string, string | undefined>;
 }
 
@@ -188,6 +190,7 @@ export function initializeRun(opts: InitializeRunOptions): InitializedRun {
       ...(baseBranch ? { baseBranch } : {}),
       ...(opts.proofCommands && opts.proofCommands.length > 0 ? { proofCommands: [...opts.proofCommands] } : {}),
       ...(opts.gradeConfig ? { gradeConfig: opts.gradeConfig } : {}),
+      ...(opts.sweepConfig ? { sweepConfig: opts.sweepConfig } : {}),
       ...(projectId ? { projectId } : {}),
       lockPath,
       ...(mcpUrl ? { mcpUrl } : {}),

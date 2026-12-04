@@ -10,6 +10,7 @@ import {
   replayJournal,
   resolveRunPaths,
   resolveStateDir,
+  type SweepConfigRecord,
   writeWorkerMeta,
 } from "./journal.ts";
 import { runPipeline } from "./pipeline.ts";
@@ -44,6 +45,8 @@ const START_OPTIONS: OptionsConfig = {
   "grade-base-runner": { type: "string" },
   "grade-inputs": { type: "string" },
   "grade-input-gen": { type: "string" },
+  "sweep-dir": { type: "string" },
+  "sweep-new-cmd": { type: "string" },
   repo: { type: "string" },
   "repo-root": { type: "string" },
   "base-sha": { type: "string" },
@@ -159,7 +162,7 @@ function strArrayOpt(
 function usage(): string {
   return [
     "Usage:",
-    "  fullsend start [\"<request>\" | --request-file <path>] [--mode full|skeleton] [--base-branch <branch>] [--base-sha <sha>] [--proof-cmd <cmd>...] [--grade-mode oracle-grade|old-code-grade] [--grade-runner <cmd>] [--grade-base-runner <cmd>] [--grade-inputs <path>] [--grade-input-gen <cmd>] [--detach | --foreground] [--state-dir <dir>] [--repo <owner/repo>] [--repo-root <dir>] [--lock <path>] [--mcp-url <url>] [--project-id <id>] [--json]",
+    "  fullsend start [\"<request>\" | --request-file <path>] [--mode full|skeleton] [--base-branch <branch>] [--base-sha <sha>] [--proof-cmd <cmd>...] [--grade-mode oracle-grade|old-code-grade] [--grade-runner <cmd>] [--grade-base-runner <cmd>] [--grade-inputs <path> | --grade-input-gen <cmd>] [--sweep-dir <dir> --sweep-new-cmd <cmd>] [--detach | --foreground] [--state-dir <dir>] [--repo <owner/repo>] [--repo-root <dir>] [--lock <path>] [--mcp-url <url>] [--project-id <id>] [--json]",
     "  fullsend status <run-id> [--state-dir <dir>] [--json]",
     "  fullsend resume <run-id> [--detach | --foreground] [--allow-issue-retry] [--state-dir <dir>] [--lock <path>] [--mcp-url <url>] [--project-id <id>] [--json]",
     "  fullsend report <run-id> [--state-dir <dir>] [--json]",
@@ -322,6 +325,9 @@ export async function runCli(argv: ReadonlyArray<string>): Promise<number> {
     const gradeBaseRunner = strOpt(values, "grade-base-runner");
     const gradeInputs = strOpt(values, "grade-inputs");
     const gradeInputGen = strOpt(values, "grade-input-gen");
+    if (gradeInputs && gradeInputGen) {
+      throw new Error("Pass either --grade-inputs or --grade-input-gen, not both.");
+    }
     const gradeConfig: GradeConfigRecord | undefined =
       rawGradeMode || gradeRunner || gradeBaseRunner || gradeInputs || gradeInputGen
         ? {
@@ -332,6 +338,13 @@ export async function runCli(argv: ReadonlyArray<string>): Promise<number> {
             ...(gradeInputGen ? { inputGen: gradeInputGen } : {}),
           }
         : undefined;
+    const sweepDir = strOpt(values, "sweep-dir");
+    const sweepNewCmd = strOpt(values, "sweep-new-cmd");
+    if (Boolean(sweepDir) !== Boolean(sweepNewCmd)) {
+      throw new Error("Options --sweep-dir and --sweep-new-cmd must be provided together.");
+    }
+    const sweepConfig: SweepConfigRecord | undefined =
+      sweepDir && sweepNewCmd ? { dir: sweepDir, newCmd: sweepNewCmd } : undefined;
     const proofCommands = strArrayOpt(values, "proof-cmd");
     const init = initializeRun({
       requestBytes,
@@ -341,6 +354,7 @@ export async function runCli(argv: ReadonlyArray<string>): Promise<number> {
       baseBranch: strOpt(values, "base-branch"),
       ...(proofCommands && proofCommands.length > 0 ? { proofCommands } : {}),
       ...(gradeConfig ? { gradeConfig } : {}),
+      ...(sweepConfig ? { sweepConfig } : {}),
       projectId,
       lockPath,
       mcpUrl,
