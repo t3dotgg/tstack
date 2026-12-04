@@ -2323,8 +2323,9 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
         });
         expect(res.status).toBe("skipped_no_contract");
         if (res.status !== "skipped_no_contract") throw new Error("expected skipped_no_contract");
+        const expectedArbitratedSkipReason = `Third-family arbiter (${lock.roles.arbiter.model}) resolved contract/no-contract split as no_contract: Request only updates README prose (category 1 docs/prose).`;
         expect(res.arbitrated).toBe(true);
-        expect(res.skipReason).toContain("Request only updates README prose (category 1 docs/prose).");
+        expect(res.skipReason).toBe(expectedArbitratedSkipReason);
         const expectedContractRule =
           '- **Contract vs. no-contract rule:** A change has a contract (`status: "contract"`) if you can name its inputs and expected outputs or observable effects — **even when no entry point exists yet** (in that case, define one in `entry_point`).';
         const expectedNoContractRule =
@@ -2378,7 +2379,7 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
         if (replayed.status !== "skipped_no_contract") throw new Error("expected replayed skipped_no_contract");
         expect(replayed.replayed).toBe(true);
         expect(replayed.arbitrated).toBe(true);
-        expect(replayed.skipReason).toBe(res.skipReason);
+        expect(replayed.skipReason).toBe(expectedArbitratedSkipReason);
         expect(fake.launchedThreads).toHaveLength(launchesBeforeReplay);
       } finally {
         await client.close();

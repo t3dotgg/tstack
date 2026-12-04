@@ -4319,7 +4319,9 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         const stopped = await runPipeline(init.runId, sharedOpts);
         expect(stopped.status).toBe("stopped");
         expect(stopped.runStopped?.stopReason).toBe("key_spec_ambiguous");
-        expect(stopped.runStopped?.question).toContain(`fullsend resume ${init.runId} --answer`);
+        expect(stopped.runStopped?.question).toBe(
+          `Independent cross-family key writers disagreed on the entry point or contract rules, and the third-family arbiter ruled the specification ambiguous: Request does not clarify whether docs-only or behavioral change.. Resume with \`fullsend resume ${init.runId} --answer "<clarification>"\`.`,
+        );
 
         // Bare CLI resume without --answer stays stopped (exit 2) with zero extra checker launches and identical stop record.
         const launchesAtStop = fake.launchedThreads.length;
@@ -4361,7 +4363,9 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
           "This is strictly a docs-only edit; no behavioral contract.",
         );
         expect(completed.keyStage?.decision).toBe("skipped_no_contract");
-        expect(completed.grades[0]?.reason).toContain("Owner confirmed docs-only edit");
+        expect(completed.grades[0]?.reason).toBe(
+          "Both independent cross-family key writers returned no_contract: Owner confirmed docs-only edit with no behavioral contract.",
+        );
         // Assert exact authoritative owner clarification block after `---` in BOTH resumed key writers AND the default builder prompt (S4), while request.txt stayed verbatim!
         const expectedAnswerSection = [
           "### Owner Clarification (Authoritative)",
@@ -4490,8 +4494,8 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         const stopped = await runPipeline(init.runId, sharedOpts);
         expect(stopped.status).toBe("stopped");
         expect(stopped.runStopped?.stopReason).toBe("ambiguous_requires_owner");
-        expect(stopped.runStopped?.question).toContain(
-          "Both interpretations of the error format are plausible without owner decision.",
+        expect(stopped.runStopped?.question).toBe(
+          'Owner decision required for ambiguous blocker [F1] at feature.txt:1 ("Error format unclear."): cannot auto-decide (no_precedent_cited, irreversible, no_two_family_agreement). Arbiter (claude-fable-5-2): Both interpretations of the error format are plausible without owner decision.',
         );
 
         expect(
