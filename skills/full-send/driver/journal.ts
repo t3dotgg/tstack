@@ -2422,7 +2422,14 @@ export function replayJournal(journalPath: string): ReplayResult {
           currentStage = entry.stage;
           runStopped = undefined;
           stopped = undefined;
-          if (entry.stage === "key") {
+          const isTransientStop =
+            stopReason === "stalled_on_approval" ||
+            stopReason === "wait_timeout" ||
+            stopReason === "approval_required" ||
+            stopReason === "token_expired" ||
+            stopReason === "ci_wait_timeout" ||
+            stopReason === "github_api_error";
+          if (entry.stage === "key" && !isTransientStop) {
             keyStage = undefined;
             completedStages.delete("key");
           }

@@ -395,7 +395,16 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
 
         expect(result.status).toBe("key_spec_ambiguous");
         expect(result.status).not.toBe("skipped_no_contract");
-        expect(fake.launchedThreads).toHaveLength(3);
+        expect(
+          fake.launchedThreads.map((t) => ({
+            provider: t.modelSelection?.provider,
+            model: t.modelSelection?.model,
+          })),
+        ).toEqual([
+          { provider: lock.roles.key_writer_a.provider, model: lock.roles.key_writer_a.model },
+          { provider: lock.roles.key_writer_b.provider, model: lock.roles.key_writer_b.model },
+          { provider: lock.roles.arbiter.provider, model: lock.roles.arbiter.model },
+        ]);
         const replayed = replayJournal(env.runPaths.journalPath).state;
         expect(replayed.keyStage?.decision).toBe("key_spec_ambiguous");
       } finally {
@@ -2230,9 +2239,10 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
         `print(json.dumps({'cases': [{'layer': 'core', 'rule': 'R1', 'input': {'n': ${n}}}]}))`,
       ].join("\n");
 
-    // 1. Contract/no-contract split -> arbiter rules no_contract -> skipped_no_contract with arbitrated=true and concrete skipReason.
+    // 1. Contract/no-contract split on a docs-only request -> arbiter rules no_contract -> skipped_no_contract with arbitrated=true and concrete skipReason.
     {
-      const env = makeTempEnv("fix-b-split-no-contract");
+      const docsOnlyRequest = "Update README documentation examples only; do not change code behavior.\n";
+      const env = makeTempEnv("fix-b-split-no-contract", docsOnlyRequest);
       const seenMessages: Record<string, string> = {};
       const fake = startFakeT3Server({
         requireRegisteredProject: true,
@@ -2276,12 +2286,12 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
       const client = new McpClient({ mcpUrl: fake.mcpUrl, token: fake.token });
       try {
         await client.initialize();
-        // Same-family arbiter MUST be rejected before launching arbiter!
+        // Same-family arbiter MUST be rejected BEFORE dispatching any arbiter thread!
         const sameFamilyArbiterLock: LockFile = {
           ...lock,
           roles: { ...lock.roles, arbiter: { ...lock.roles.key_writer_a } },
         };
-        const badEnv = makeTempEnv("fix-b-split-bad-arbiter");
+        const badEnv = makeTempEnv("fix-b-split-bad-arbiter", docsOnlyRequest);
         try {
           await expect(
             runKeyStage({
@@ -2295,6 +2305,7 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
               client,
             }),
           ).rejects.toThrow(/Third-family arbiter violation/u);
+          expect(fake.launchedThreads.filter((t) => String(t.title ?? "").includes("arbiter"))).toHaveLength(0);
         } finally {
           badEnv.cleanup();
         }

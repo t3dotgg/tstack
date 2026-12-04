@@ -81,7 +81,13 @@ import {
   type RunnerDescriptor,
   validateRunnerDescriptor,
 } from "./schemas.ts";
-import { type BuilderReplyProvider, type KeyOracleSpec, runKeyStage, runReviewLoop } from "./stages.ts";
+import {
+  assertReplayedKeyStageValid,
+  type BuilderReplyProvider,
+  type KeyOracleSpec,
+  runKeyStage,
+  runReviewLoop,
+} from "./stages.ts";
 import {
   getFileModeOctal,
   launchGuardedThread,
@@ -118,6 +124,7 @@ export interface BuildContext {
   readonly existingThreadId?: string;
   readonly existingThreadRunId?: string;
   readonly lockedKeySpec?: LockedKeySpecRecord;
+  readonly ownerClarifications?: ReadonlyArray<string>;
   readonly onThreadStarted?: (info: { readonly threadId: string; readonly threadRunId?: string }) => void;
 }
 
@@ -478,6 +485,12 @@ async function runDefaultT3Build(ctx: BuildContext): Promise<BuildOutput> {
           isTypeScriptRepo: isTypeScriptStarterRepo(ctx.repoRoot, ctx.baseSha),
         }),
       );
+    }
+    const ownerSection = ctx.ownerClarifications
+      ? buildOwnerClarificationsSection(ctx.ownerClarifications)
+      : undefined;
+    if (ownerSection) {
+      promptLines.push("", ownerSection);
     }
     const prompt = promptLines.join("\n");
 
@@ -1138,6 +1151,13 @@ function wrapClientWithPerRpcTokenExpiryGuard(
       return client.callTool(name, args);
     },
   };
+}
+
+class ReviewFixVerificationStoppedError extends Error {
+  constructor(readonly stoppedState: ReplayedRunState) {
+    super(stoppedState.runStopped?.question ?? "Verification stopped during review fix.");
+    this.name = "ReviewFixVerificationStoppedError";
+  }
 }
 
 const AUTO_RESUMABLE_STOP_REASONS = new Set([
@@ -2346,78 +2366,84 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           .map((r) => r.answer)
           .filter((a): a is string => typeof a === "string" && a.trim().length > 0),
       );
-      const reviewResult = await runReviewLoop({
-        runId,
-        runDir: runPaths.runDir,
-        requestPath: runPaths.requestPath,
-        journalPath: runPaths.journalPath,
-        repoRoot: state.repoRoot!,
-        baseSha: state.baseSha!,
-        headSha: targetHeadSha,
-        expectedRequestSha256: state.requestSha256!,
-        lock,
-        capabilities: caps,
-        client,
-        builderThreadId: state.build?.threadId,
-        requestBuilderReply: opts.requestBuilderReply,
-        enableArbiter: true,
-        proofSummary: latestProof?.summary,
-        sweepGroups: latestSweep?.groups,
-        integrityRulings: latestIntegrity?.rulings.map((r) => `${r.flagId} ${r.ruling}: ${r.reason}`),
-        builderClaims: currentClaims,
-        ...(ownerClarifications ? { extraInstructions: ownerClarifications } : {}),
-        ...(state.extraLimits.review ? { extraMaxRounds: state.extraLimits.review } : {}),
-        waitPollTimeoutMs: opts.waitPollTimeoutMs,
-        runtimeMode: opts.checkerRuntimeMode,
-        onFix: async (fixCtx) => {
-          const fixed = await fixRunner({
-            runId,
-            stage: "review",
-            attempt: fixCtx.round,
-            repoRoot: state.repoRoot!,
-            baseSha: fixCtx.baseSha,
-            headSha: fixCtx.headSha,
-            branch,
-            builderThreadId: state.build?.threadId,
-            ...(state.keyStage?.lockedSpec ? { lockedKeySpec: state.keyStage.lockedSpec } : {}),
-            findings: fixCtx.reviewOutput.findings,
-            feedback: `Address review round ${fixCtx.round} findings on ${fixCtx.headSha}.`,
-            client,
-            lock,
-          });
-          if (!FULL_SHA_RE.test(fixed.headSha) || fixed.headSha === fixCtx.headSha) {
-            return { proofPassed: false, headSha: fixCtx.headSha, failureReason: "Fix did not advance headSha." };
-          }
-          append("build_completed", "build", `${runId}:build:fix-review-${fixCtx.round}`, {
-            headSha: fixed.headSha,
-            branch,
-            baseBranch,
-            ...(state.build?.threadId ? { threadId: state.build.threadId } : {}),
-            ...(fixed.claims ? { claims: fixed.claims } : {}),
-            ...(fixed.gradeRunner ? { gradeRunner: fixed.gradeRunner } : {}),
-          });
-          const recheck = await runVerificationCycle(fixed.headSha, branch, baseBranch, fixed.claims ?? updatedClaims);
-          if (!recheck.ok) {
-            return {
-              proofPassed: false,
+      let reviewResult: Awaited<ReturnType<typeof runReviewLoop>>;
+      try {
+        reviewResult = await runReviewLoop({
+          runId,
+          runDir: runPaths.runDir,
+          requestPath: runPaths.requestPath,
+          journalPath: runPaths.journalPath,
+          repoRoot: state.repoRoot!,
+          baseSha: state.baseSha!,
+          headSha: targetHeadSha,
+          expectedRequestSha256: state.requestSha256!,
+          lock,
+          capabilities: caps,
+          client,
+          builderThreadId: state.build?.threadId,
+          requestBuilderReply: opts.requestBuilderReply,
+          enableArbiter: true,
+          proofSummary: latestProof?.summary,
+          sweepGroups: latestSweep?.groups,
+          integrityRulings: latestIntegrity?.rulings.map((r) => `${r.flagId} ${r.ruling}: ${r.reason}`),
+          builderClaims: currentClaims,
+          ...(ownerClarifications ? { extraInstructions: ownerClarifications } : {}),
+          ...(state.extraLimits.review ? { extraMaxRounds: state.extraLimits.review } : {}),
+          waitPollTimeoutMs: opts.waitPollTimeoutMs,
+          runtimeMode: opts.checkerRuntimeMode,
+          onFix: async (fixCtx) => {
+            const fixed = await fixRunner({
+              runId,
+              stage: "review",
+              attempt: fixCtx.round,
+              repoRoot: state.repoRoot!,
+              baseSha: fixCtx.baseSha,
+              headSha: fixCtx.headSha,
+              branch,
+              builderThreadId: state.build?.threadId,
+              ...(state.keyStage?.lockedSpec ? { lockedKeySpec: state.keyStage.lockedSpec } : {}),
+              findings: fixCtx.reviewOutput.findings,
+              feedback: `Address review round ${fixCtx.round} findings on ${fixCtx.headSha}.`,
+              client,
+              lock,
+            });
+            if (!FULL_SHA_RE.test(fixed.headSha) || fixed.headSha === fixCtx.headSha) {
+              return { proofPassed: false, headSha: fixCtx.headSha, failureReason: "Fix did not advance headSha." };
+            }
+            append("build_completed", "build", `${runId}:build:fix-review-${fixCtx.round}`, {
               headSha: fixed.headSha,
-              failureReason: recheck.stoppedState.runStopped?.question ?? "Post-fix verification stopped.",
+              branch,
+              baseBranch,
+              ...(state.build?.threadId ? { threadId: state.build.threadId } : {}),
+              ...(fixed.claims ? { claims: fixed.claims } : {}),
+              ...(fixed.gradeRunner ? { gradeRunner: fixed.gradeRunner } : {}),
+            });
+            const recheck = await runVerificationCycle(fixed.headSha, branch, baseBranch, fixed.claims ?? updatedClaims);
+            if (!recheck.ok) {
+              // S3: Preserve the underlying verification Stop (proof/grade/sweep/integrity) instead of
+              // overwriting it with review/fix_proof_failed so --extend-limit / config flags target the real stage.
+              throw new ReviewFixVerificationStoppedError(recheck.stoppedState);
+            }
+            const refreshed = replayJournal(runPaths.journalPath).state;
+            updatedClaims = recheck.claims;
+            return {
+              proofPassed: true,
+              headSha: recheck.headSha,
+              proofSummary: refreshed.proofs.at(-1)?.summary,
+              sweepGroups: refreshed.sweeps.at(-1)?.groups,
+              integrityRulings: refreshed.integrityRuns
+                .at(-1)
+                ?.rulings.map((r) => `${r.flagId} ${r.ruling}: ${r.reason}`),
+              builderClaims: recheck.claims,
             };
-          }
-          const refreshed = replayJournal(runPaths.journalPath).state;
-          updatedClaims = recheck.claims;
-          return {
-            proofPassed: true,
-            headSha: recheck.headSha,
-            proofSummary: refreshed.proofs.at(-1)?.summary,
-            sweepGroups: refreshed.sweeps.at(-1)?.groups,
-            integrityRulings: refreshed.integrityRuns
-              .at(-1)
-              ?.rulings.map((r) => `${r.flagId} ${r.ruling}: ${r.reason}`),
-            builderClaims: recheck.claims,
-          };
-        },
-      });
+          },
+        });
+      } catch (err) {
+        if (err instanceof ReviewFixVerificationStoppedError) {
+          return { ok: false, stoppedState: err.stoppedState };
+        }
+        throw err;
+      }
 
       if (reviewResult.status === "stopped") {
         const ownerQ =
@@ -2786,8 +2812,12 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         currentStage = "key";
         await opts.onCheckpoint?.("before_stage:key");
         const { client, preflight } = await ensureMcp("key");
-        const keyResumptions = replay.state.stopResumptions.filter((r) => r.stage === "key");
-        const keyOwnerClarifications = keyResumptions
+        // S2: Only advance attempt for non-transient key re-decision resumptions (owner clarifications);
+        // transient stops (stalled_on_approval, wait_timeout, token_expired) reattach to attempt N without duplicating checkers.
+        const keyReDecisionResumptions = replay.state.stopResumptions.filter(
+          (r) => r.stage === "key" && !AUTO_RESUMABLE_STOP_REASONS.has(r.stopReason),
+        );
+        const keyOwnerClarifications = keyReDecisionResumptions
           .map((r) => r.answer)
           .filter((a): a is string => typeof a === "string" && a.trim().length > 0);
         const keyResult = await runKeyStage({
@@ -2803,7 +2833,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           client,
           waitPollTimeoutMs: opts.waitPollTimeoutMs,
           runtimeMode: opts.checkerRuntimeMode,
-          attempt: keyResumptions.length + 1,
+          attempt: keyReDecisionResumptions.length + 1,
           ...(keyOwnerClarifications.length > 0 ? { ownerClarifications: keyOwnerClarifications } : {}),
           ...(persistedGradeCfg?.mode ? { gradeModeOverride: persistedGradeCfg.mode } : {}),
           ...(persistedGradeCfg?.baseRunnerCommand?.trim() ? { hasCliBaseRunnerOverride: true } : {}),
@@ -2837,6 +2867,18 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         await opts.onCheckpoint?.("after_stage:key");
       }
 
+      // S1: Unconditionally validate any persisted keyStage decision before downstream stages consume it,
+      // even when `key` is already in `completedStages` (e.g. on crash-resume).
+      replay = replayJournal(runPaths.journalPath);
+      if (replay.state.keyStage) {
+        const { preflight } = await ensureMcp("key");
+        assertReplayedKeyStageValid(replay.state.keyStage, {
+          baseSha: replay.state.baseSha!,
+          expectedRequestSha256: replay.state.requestSha256!,
+          lock: preflight.lock!,
+        });
+      }
+
       // === Stage 5: build ===
       replay = replayJournal(runPaths.journalPath);
       const baseBranch = opts.baseBranch?.trim() || replay.state.baseBranch || "main";
@@ -2865,6 +2907,10 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                 : undefined;
         append("transition_started", "build", tid, { clientRequestId: `fullsend:${runId}:build`, attempt: 1 });
         const { client, preflight } = await ensureMcp("build");
+        // S4: Pass durable owner clarifications (e.g. after key_spec_ambiguous --answer) to builder after `---`.
+        const buildOwnerClarifications = replay.state.stopResumptions
+          .map((r) => r.answer)
+          .filter((a): a is string => typeof a === "string" && a.trim().length > 0);
         const built = await buildRunner({
           runId,
           runDir: runPaths.runDir,
@@ -2880,6 +2926,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           existingThreadId,
           existingThreadRunId,
           ...(replay.state.keyStage?.lockedSpec ? { lockedKeySpec: replay.state.keyStage.lockedSpec } : {}),
+          ...(buildOwnerClarifications.length > 0 ? { ownerClarifications: buildOwnerClarifications } : {}),
           onThreadStarted: ({ threadId, threadRunId }) => {
             append("transition_progress", "build", tid, {
               threadId,

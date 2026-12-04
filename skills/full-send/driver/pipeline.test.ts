@@ -4189,14 +4189,16 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
     }
   });
 
-  test("Fix B (pipeline & CLI — every Stop resumable via --answer, --answer-file, --extend-limit, config flags, and bare transient retry)", async () => {
+  test("Fix B (pipeline & CLI — every Stop resumable via CLI flags, grade/sweep recovery, and S1-S5 regressions)", async () => {
     const caseDir = join(tmpDir, "fix-b-pipeline-resume");
     const repoDir = join(caseDir, "repo");
     const baseSha = initGitRepo(repoDir);
     runGit(["checkout", "-b", "feat/fixb"], repoDir);
     const sha1 = commitFile(repoDir, "feature.txt", "v1\n", "commit 1");
     const sha2 = commitFile(repoDir, "feature.txt", "v2\n", "commit 2");
+    const sha3 = commitFile(repoDir, "feature.txt", "v3\n", "commit 3");
     const mergeSha = "9".repeat(40);
+    const { runCli } = await import("./fullsend.ts");
     const makeFakeMerge = (client: FakePrClient): MergeRunner => ({
       async mergePr(input) {
         if (client.pr) {
@@ -4206,12 +4208,14 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       },
     });
 
-    // 1. key_spec_ambiguous -> bare resume stays stopped -> resume --answer-file re-runs key with authoritative clarification and merges!
+    // 1. key_spec_ambiguous -> bare CLI resume stays stopped (exit 2) -> CLI `resume --answer-file`
+    //    re-runs key with authoritative clarification, forwards clarification to default T3 builder (S4), and merges!
     {
       const stateDir = join(caseDir, "state-key-ambig");
       const prClient = new FakePrClient();
       const mergeRunner = makeFakeMerge(prClient);
       const seenKeyMessages: string[] = [];
+      let seenBuilderPrompt = "";
       const fake = startFakeT3Server({
         requireRegisteredProject: true,
         outputHandler: (args) => {
@@ -4263,6 +4267,15 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
               reason: "Request does not clarify whether docs-only or behavioral change.",
             };
           }
+          if (title.startsWith("fullsend-build-")) {
+            seenBuilderPrompt = msg;
+            return {
+              head_sha: sha1,
+              branch: "feat/fixb-key",
+              claims: ["Updated README example only"],
+              grade_runner: null,
+            };
+          }
           if (title.includes("reviewer")) {
             return {
               verdict: "APPROVE",
@@ -4275,6 +4288,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         },
       });
       try {
+        fake.registerProject({ id: "proj-fixb-1", title: "fixb-1", workspaceRoot: repoDir });
         const init = initializeRun({
           requestBytes: Buffer.from("Update CLI help text.\n", "utf8"),
           repoRoot: repoDir,
@@ -4295,7 +4309,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
           prClient,
           mergeRunner,
           pushBranch: () => undefined,
-          buildRunner: () => ({ headSha: sha1, branch: "feat/fixb-key", baseBranch: "main" }),
+          // Default T3 buildRunner is intentionally used here so S4 is verified on the real builder prompt!
           proofRunner: () => ({ passed: true, commands: ["true"], summary: "ok" }),
           sweepRunner: () => ({ status: "skipped" as const, reason: "no contract" }),
           integrityScanner: () => ({ flags: [] }),
@@ -4306,15 +4320,16 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         expect(stopped.runStopped?.stopReason).toBe("key_spec_ambiguous");
         expect(stopped.runStopped?.question).toContain(`fullsend resume ${init.runId} --answer`);
 
-        // Bare resume without --answer keeps the run stopped with zero extra checker launches.
+        // Bare CLI resume without --answer stays stopped (exit 2) with zero extra checker launches.
         const launchesAtStop = fake.launchedThreads.length;
-        const stillStopped = await runPipeline(init.runId, sharedOpts);
-        expect(stillStopped.status).toBe("stopped");
-        expect(stillStopped.runStopped?.stopReason).toBe("key_spec_ambiguous");
+        const bareCode = await runCli(
+          ["resume", init.runId, "--state-dir", stateDir, "--mcp-url", fake.mcpUrl],
+          { pipeline: sharedOpts },
+        );
+        expect(bareCode).toBe(2);
         expect(fake.launchedThreads).toHaveLength(launchesAtStop);
 
         // CLI --detach without required --answer exits 2 without spawning a worker!
-        const { runCli } = await import("./fullsend.ts");
         const detachBlockedCode = await runCli(["resume", init.runId, "--detach", "--state-dir", stateDir]);
         expect(detachBlockedCode).toBe(2);
         expect(fake.launchedThreads).toHaveLength(launchesAtStop);
@@ -4329,31 +4344,41 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
           runCli(["resume", init.runId, "--extend-limit", "0", "--state-dir", stateDir]),
         ).rejects.toThrow(/Invalid --extend-limit/u);
 
-        // Resume with --answer resumes key stage with authoritative clarification (request.txt unchanged!) and completes!
-        const completed = await runPipeline(init.runId, {
-          ...sharedOpts,
-          resumeInput: { answer: readFileSync(answerFilePath, "utf8").trim() },
-        });
+        // Real CLI `resume --answer-file` persists stop_resumed, re-runs key, passes clarification to default builder (S4), and completes!
+        const resumedCode = await runCli(
+          ["resume", init.runId, "--answer-file", answerFilePath, "--state-dir", stateDir, "--mcp-url", fake.mcpUrl],
+          { pipeline: sharedOpts },
+        );
+        expect(resumedCode).toBe(0);
+        const completed = replayJournal(init.runPaths.journalPath).state;
         expect(completed.status).toBe("completed");
         expect(completed.merge?.mergeCommitSha).toBe(mergeSha);
         expect(completed.stopResumptions).toHaveLength(1);
         expect(completed.stopResumptions[0]?.stopReason).toBe("key_spec_ambiguous");
+        expect(completed.stopResumptions[0]?.answer).toBe(
+          "This is strictly a docs-only edit; no behavioral contract.",
+        );
         expect(completed.keyStage?.decision).toBe("skipped_no_contract");
         expect(completed.grades[0]?.reason).toContain("Owner confirmed docs-only edit");
         expect(seenKeyMessages.some((m) => m.includes("This is strictly a docs-only edit"))).toBe(true);
-        // Request bytes on disk remained verbatim.
+        // S4: Default builder prompt received the authoritative owner clarification after `---`, while request.txt stayed verbatim!
+        expect(seenBuilderPrompt).toContain("### Owner Clarification (Authoritative)");
+        expect(seenBuilderPrompt).toContain("This is strictly a docs-only edit; no behavioral contract.");
         expect(readFileSync(init.runPaths.requestPath, "utf8")).toBe("Update CLI help text.\n");
 
-        // Completed run rejects extra resume flags.
+        // Completed run rejects extra CLI resume flags.
         await expect(
-          runPipeline(init.runId, { ...sharedOpts, resumeInput: { answer: "too late" } }),
+          runCli(
+            ["resume", init.runId, "--answer", "too late", "--state-dir", stateDir, "--mcp-url", fake.mcpUrl],
+            { pipeline: sharedOpts },
+          ),
         ).rejects.toThrow(/already 'completed'/u);
       } finally {
         fake.stop();
       }
     }
 
-    // 2. ambiguous_requires_owner in review -> bare resume stays stopped -> resume --answer runs builder fix, re-verifies, reviews new head with owner ruling, and merges!
+    // 2. ambiguous_requires_owner in review -> CLI `resume --answer` runs builder fix, re-verifies, reviews new head with owner ruling, and merges!
     {
       const stateDir = join(caseDir, "state-review-owner");
       const prClient = new FakePrClient();
@@ -4444,17 +4469,31 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
           "Both interpretations of the error format are plausible without owner decision.",
         );
 
-        // Bare resume stays stopped.
-        expect((await runPipeline(init.runId, sharedOpts)).status).toBe("stopped");
+        expect(
+          await runCli(["resume", init.runId, "--state-dir", stateDir, "--mcp-url", fake.mcpUrl], {
+            pipeline: sharedOpts,
+          }),
+        ).toBe(2);
 
-        // Resume with --answer applies builder fix -> re-verifies -> reviews sha2 with owner ruling -> merges!
-        const completed = await runPipeline(init.runId, {
-          ...sharedOpts,
-          resumeInput: { answer: "Always print plain text errors." },
-        });
+        const code = await runCli(
+          [
+            "resume",
+            init.runId,
+            "--answer",
+            "Always print plain text errors.",
+            "--state-dir",
+            stateDir,
+            "--mcp-url",
+            fake.mcpUrl,
+          ],
+          { pipeline: sharedOpts },
+        );
+        expect(code).toBe(0);
+        const completed = replayJournal(init.runPaths.journalPath).state;
         expect(completed.status).toBe("completed");
         expect(completed.headSha).toBe(sha2);
         expect(completed.merge?.mergeCommitSha).toBe(mergeSha);
+        expect(completed.stopResumptions[0]?.answer).toBe("Always print plain text errors.");
         expect(fixFeedbacks).toHaveLength(1);
         expect(fixFeedbacks[0]).toContain("Always print plain text errors.");
         expect(reviewerSawOwnerRuling).toBe(true);
@@ -4463,7 +4502,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       }
     }
 
-    // 3. review_round_limit_reached -> bare resume stays stopped -> resume --extend-limit 1 extends review budget and merges!
+    // 3. review_round_limit_reached -> CLI `resume --extend-limit 1` extends review budget and merges!
     {
       const stateDir = join(caseDir, "state-review-limit");
       const prClient = new FakePrClient();
@@ -4539,14 +4578,32 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         const stopped = await runPipeline(init.runId, sharedOpts);
         expect(stopped.status).toBe("stopped");
         expect(stopped.runStopped?.stopReason).toBe("review_round_limit_reached");
-        expect((await runPipeline(init.runId, sharedOpts)).status).toBe("stopped");
+        expect(
+          await runCli(["resume", init.runId, "--state-dir", stateDir, "--lock", customLockPath, "--mcp-url", fake.mcpUrl], {
+            pipeline: sharedOpts,
+          }),
+        ).toBe(2);
 
-        const completed = await runPipeline(init.runId, {
-          ...sharedOpts,
-          resumeInput: { extraRounds: 1 },
-        });
+        const code = await runCli(
+          [
+            "resume",
+            init.runId,
+            "--extend-limit",
+            "1",
+            "--state-dir",
+            stateDir,
+            "--lock",
+            customLockPath,
+            "--mcp-url",
+            fake.mcpUrl,
+          ],
+          { pipeline: sharedOpts },
+        );
+        expect(code).toBe(0);
+        const completed = replayJournal(init.runPaths.journalPath).state;
         expect(completed.status).toBe("completed");
         expect(completed.headSha).toBe(sha2);
+        expect(completed.stopResumptions[0]?.extraRounds).toBe(1);
         expect(completed.reviewLoop?.maxRounds).toBe(2);
         expect(completed.reviewLoop?.approved?.round).toBe(2);
       } finally {
@@ -4554,12 +4611,16 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       }
     }
 
-    // 4. proof_command_required -> resume --proof-cmd, proof_fix_limit_reached -> resume --extend-limit 1 (no double-count!), and ci_wait_timeout -> bare resume!
+    // 4. All config & limit & transient stops via CLI:
+    //    proof_command_required -> CLI --proof-cmd, proof_fix_limit_reached -> CLI --extend-limit 1 (no double-count!),
+    //    grade_config_required -> CLI --grade-mode/--grade-runner/--grade-inputs,
+    //    sweep_adapter_required -> CLI --sweep-dir/--sweep-new-cmd, and ci_wait_timeout -> bare CLI resume!
     {
       const stateDir = join(caseDir, "state-cfg-lim-ci");
       const prClient = new FakePrClient();
       const mergeRunner = makeFakeMerge(prClient);
       const proofHeadsSeen: string[] = [];
+      const seenSweepConfigs: Array<{ dir: string; newCmd: string } | undefined> = [];
       let ciTimeoutOnce = true;
       const origGetCheckRuns = prClient.getCheckRuns.bind(prClient);
       prClient.getCheckRuns = async (params) => {
@@ -4575,12 +4636,21 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         }
         return origGetCheckRuns(params);
       };
+      const gradeInputsPath = join(caseDir, "grade-inputs.json");
+      writeFileSync(gradeInputsPath, JSON.stringify({ cases: [{ layer: "core", rule: "R1", input: { n: 1 } }] }), "utf8");
+      const sweepDirPath = join(caseDir, "sweep-work");
+      mkdirSync(sweepDirPath, { recursive: true });
       const fake = startFakeT3Server({
         requireRegisteredProject: true,
         outputHandler: (args) => {
           const title = String(args.title ?? "");
           if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
-            return { status: "no_contract", oracle_command: null, rules: [], reason: "Docs only." };
+            return {
+              status: "contract",
+              oracle_command: "python3 -c 'print(1)'",
+              rules: ["R1"],
+              reason: "Deterministic contract.",
+            };
           }
           if (title.includes("reviewer")) {
             return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: sha2, findings: [] };
@@ -4590,7 +4660,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       });
       try {
         const init = initializeRun({
-          requestBytes: Buffer.from("Proof config, fix limit, and CI timeout resume.\n", "utf8"),
+          requestBytes: Buffer.from("Proof, grade, sweep config, fix limit, and CI timeout resume.\n", "utf8"),
           repoRoot: repoDir,
           repoSlug: "BrettHamlin/tstack",
           baseSha,
@@ -4600,7 +4670,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
           mcpUrl: fake.mcpUrl,
           mode: "full",
         });
-        const sharedOpts = {
+        const makeSharedOpts = (useFakeGrader: boolean, ciTimeoutMs: number) => ({
           stateDir,
           mcpUrl: fake.mcpUrl,
           token: fake.token,
@@ -4626,48 +4696,428 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
             }
             return { passed: true, commands: ctx.commands, summary: "pass on sha2" };
           },
-          sweepRunner: () => ({ status: "skipped" as const, reason: "no contract" }),
+          ...(useFakeGrader
+            ? {
+                grader: {
+                  grade: (req: GradeRequest) => ({
+                    backend: "local" as const,
+                    accepted: true,
+                    headCommitSha: req.headCommitSha,
+                    keySha256: "a".repeat(64),
+                    casesSha256: "b".repeat(64),
+                    failedRuleIds: [],
+                    canaryLeaked: false,
+                  }),
+                },
+              }
+            : {}),
+          sweepRunner: (ctx: { readonly sweepConfig?: { readonly dir: string; readonly newCmd: string } }) => {
+            seenSweepConfigs.push(ctx.sweepConfig);
+            if (!ctx.sweepConfig) {
+              return {
+                status: "failed" as const,
+                needsAdapter: true,
+                reason: "sweep required",
+                contractPath: "checkpoints.json",
+                unexplainedGroups: ["sweep-required:checkpoints.json"],
+              };
+            }
+            return { status: "passed" as const, reason: "sweep green", groups: ["core"], unexplainedGroups: [] };
+          },
           integrityScanner: () => ({ flags: [] }),
           maxProofFixRounds: 0,
           ciPollIntervalMs: 0,
-          ciTimeoutMs: 0,
-        };
+          ciTimeoutMs,
+        });
 
         // Step A: stops on proof_command_required.
-        const stopA = await runPipeline(init.runId, sharedOpts);
+        const stopA = await runPipeline(init.runId, makeSharedOpts(false, 0));
         expect(stopA.status).toBe("stopped");
         expect(stopA.runStopped?.stopReason).toBe("proof_command_required");
 
-        // Step B: resume with --proof-cmd runs proof on sha1 -> fails -> hits proof_fix_limit_reached (maxProofFixRounds=0 + 1 config-stop credit = 1, 2 failed entries total -> limit!).
-        const stopB = await runPipeline(init.runId, {
-          ...sharedOpts,
-          resumeInput: { proofCommands: ["bun test"] },
-        });
-        expect(stopB.status).toBe("stopped");
+        // Step B: CLI `resume --proof-cmd` -> runs proof on sha1 -> fails -> proof_fix_limit_reached!
+        expect(
+          await runCli(
+            ["resume", init.runId, "--proof-cmd", "bun test", "--state-dir", stateDir, "--mcp-url", fake.mcpUrl],
+            { pipeline: makeSharedOpts(false, 0) },
+          ),
+        ).toBe(2);
+        const stopB = replayJournal(init.runPaths.journalPath).state;
         expect(stopB.runStopped?.stopReason).toBe("proof_fix_limit_reached");
+        expect(stopB.proofCommands).toEqual(["bun test"]);
         expect(proofHeadsSeen).toEqual([sha1]);
 
-        // Step C: resume with --extend-limit 1 dispatches fix WITHOUT re-running failing sha1, passes proof on sha2, approves review, opens PR, hits ci_wait_timeout!
-        const stopC = await runPipeline(init.runId, {
-          ...sharedOpts,
-          resumeInput: { extraRounds: 1 },
-        });
-        expect(stopC.status).toBe("stopped");
-        expect(stopC.runStopped?.stopReason).toBe("ci_wait_timeout");
-        expect(proofHeadsSeen).toEqual([sha1, sha2]); // sha1 was NOT re-run or double-counted!
+        // Step C: CLI `resume --extend-limit 1` -> fixes sha1->sha2 WITHOUT re-running sha1 -> proof passes -> hits grade_config_required!
+        expect(
+          await runCli(
+            ["resume", init.runId, "--extend-limit", "1", "--state-dir", stateDir, "--mcp-url", fake.mcpUrl],
+            { pipeline: makeSharedOpts(false, 0) },
+          ),
+        ).toBe(2);
+        const stopC = replayJournal(init.runPaths.journalPath).state;
+        expect(stopC.runStopped?.stopReason).toBe("grade_config_required");
+        expect(proofHeadsSeen).toEqual([sha1, sha2]);
 
-        // Step D: bare resume on ci_wait_timeout retries CI polling -> green -> merges -> completed!
-        const done = await runPipeline(init.runId, { ...sharedOpts, ciTimeoutMs: 5_000 });
+        // Step D: CLI `resume --grade-mode ... --grade-runner ... --grade-inputs ...` persists gradeConfig -> grade passes -> hits sweep_adapter_required!
+        expect(
+          await runCli(
+            [
+              "resume",
+              init.runId,
+              "--grade-mode",
+              "oracle-grade",
+              "--grade-runner",
+              "python3 runner.py",
+              "--grade-inputs",
+              gradeInputsPath,
+              "--state-dir",
+              stateDir,
+              "--mcp-url",
+              fake.mcpUrl,
+            ],
+            { pipeline: makeSharedOpts(true, 0) },
+          ),
+        ).toBe(2);
+        const stopD = replayJournal(init.runPaths.journalPath).state;
+        expect(stopD.runStopped?.stopReason).toBe("sweep_adapter_required");
+        expect(stopD.gradeConfig).toEqual({
+          mode: "oracle-grade",
+          runnerCommand: "python3 runner.py",
+          inputsPath: gradeInputsPath,
+        });
+
+        // Step E: CLI `resume --sweep-dir ... --sweep-new-cmd ...` persists sweepConfig -> sweep passes -> review approves -> hits ci_wait_timeout!
+        expect(
+          await runCli(
+            [
+              "resume",
+              init.runId,
+              "--sweep-dir",
+              sweepDirPath,
+              "--sweep-new-cmd",
+              "python3 capture.py",
+              "--state-dir",
+              stateDir,
+              "--mcp-url",
+              fake.mcpUrl,
+            ],
+            { pipeline: makeSharedOpts(true, 0) },
+          ),
+        ).toBe(2);
+        const stopE = replayJournal(init.runPaths.journalPath).state;
+        expect(stopE.runStopped?.stopReason).toBe("ci_wait_timeout");
+        expect(stopE.sweepConfig).toEqual({ dir: sweepDirPath, newCmd: "python3 capture.py" });
+        expect(seenSweepConfigs.at(-1)).toEqual({ dir: sweepDirPath, newCmd: "python3 capture.py" });
+
+        // Step F: bare CLI `resume` on ci_wait_timeout retries CI polling -> green -> merges -> completed!
+        expect(
+          await runCli(["resume", init.runId, "--state-dir", stateDir, "--mcp-url", fake.mcpUrl], {
+            pipeline: makeSharedOpts(true, 5_000),
+          }),
+        ).toBe(0);
+        const done = replayJournal(init.runPaths.journalPath).state;
         expect(done.status).toBe("completed");
         expect(done.headSha).toBe(sha2);
         expect(done.merge?.mergeCommitSha).toBe(mergeSha);
         expect(done.stopResumptions.map((r) => r.stopReason)).toEqual([
           "proof_command_required",
           "proof_fix_limit_reached",
+          "grade_config_required",
+          "sweep_adapter_required",
           "ci_wait_timeout",
         ]);
       } finally {
         fake.stop();
+      }
+    }
+
+    // 5. S1, S2, S3, S5 regressions:
+    //    - S1: tampered completed keyStage (arbitrated stripped on a split) refused BEFORE build/grade
+    //    - S2: transient key-stage stall resumes WITHOUT incrementing attempt or duplicating writer launches
+    //    - S3: proof_fix_limit_reached inside review onFix preserves stage='proof', extends proof, no double-count, approves review
+    //    - S5: skeleton stalled_on_approval resumed via CLI records stop_resumed
+    {
+      // S1: Tampered completed keyStage
+      const s1StateDir = join(caseDir, "state-s1-tamper");
+      const fakeS1 = startFakeT3Server({
+        requireRegisteredProject: true,
+        outputHandler: (args) => {
+          const title = String(args.title ?? "");
+          if (title.includes("key_writer_a")) {
+            return { status: "no_contract", oracle_command: null, rules: [], reason: "Docs only." };
+          }
+          if (title.includes("key_writer_b")) {
+            return {
+              status: "contract",
+              oracle_command: "python3 -c 'print(1)'",
+              rules: ["R1"],
+              reason: "Contract.",
+            };
+          }
+          return {
+            ruling: "no_contract",
+            grade_mode: null,
+            entry_point: null,
+            rules: [],
+            public_fixtures: [],
+            base_runner: null,
+            reason: "Docs-only change.",
+          };
+        },
+      });
+      try {
+        const s1Init = initializeRun({
+          requestBytes: Buffer.from("Update README only.\n", "utf8"),
+          repoRoot: repoDir,
+          repoSlug: "BrettHamlin/tstack",
+          baseSha,
+          baseBranch: "main",
+          proofCommands: ["true"],
+          projectId: "proj-s1",
+          stateDir: s1StateDir,
+          mcpUrl: fakeS1.mcpUrl,
+          mode: "full",
+        });
+        await expect(
+          runPipeline(s1Init.runId, {
+            stateDir: s1StateDir,
+            mcpUrl: fakeS1.mcpUrl,
+            token: fakeS1.token,
+            issueFiler: new InMemoryIssueFiler(),
+            onCheckpoint: (pt) => {
+              if (pt === "after_stage:key") throw new Error("Simulated crash after completed key stage");
+            },
+          }),
+        ).rejects.toThrow(/Simulated crash after completed key stage/u);
+
+        // Tamper with journal.jsonl: strip arbitrated:true from the completed key_stage_decided entry!
+        const rawJournal = readFileSync(s1Init.runPaths.journalPath, "utf8");
+        const tampered = rawJournal.replace('"arbitrated":true,', "").replace(',"arbitrated":true', "");
+        expect(tampered).not.toBe(rawJournal);
+        writeFileSync(s1Init.runPaths.journalPath, tampered, "utf8");
+
+        let buildCalled = false;
+        await expect(
+          runPipeline(s1Init.runId, {
+            stateDir: s1StateDir,
+            mcpUrl: fakeS1.mcpUrl,
+            token: fakeS1.token,
+            issueFiler: new InMemoryIssueFiler(),
+            buildRunner: () => {
+              buildCalled = true;
+              return { headSha: sha1, branch: "feat/s1", baseBranch: "main" };
+            },
+          }),
+        ).rejects.toThrow(/disagrees with writer statuses/u);
+        expect(buildCalled).toBe(false);
+      } finally {
+        fakeS1.stop();
+      }
+
+      // S2: Transient key-stage stall resumes cleanly with ZERO duplicate key-writer launches
+      const s2StateDir = join(caseDir, "state-s2-key-stall");
+      const s2PrClient = new FakePrClient();
+      const s2Merge = makeFakeMerge(s2PrClient);
+      const fakeS2 = startFakeT3Server({
+        requireRegisteredProject: true,
+        outputHandler: (args) => {
+          const title = String(args.title ?? "");
+          if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+            return { status: "no_contract", oracle_command: null, rules: [], reason: "Docs only." };
+          }
+          if (title.includes("reviewer")) {
+            return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: sha1, findings: [] };
+          }
+          return {};
+        },
+      });
+      try {
+        fakeS2.injectFault("t3_thread_wait", { kind: "stalled_on_approval", pendingRequestCount: 1 });
+        const s2Init = initializeRun({
+          requestBytes: Buffer.from("Docs edit with transient stall.\n", "utf8"),
+          repoRoot: repoDir,
+          repoSlug: "BrettHamlin/tstack",
+          baseSha,
+          baseBranch: "main",
+          proofCommands: ["true"],
+          projectId: "proj-s2",
+          stateDir: s2StateDir,
+          mcpUrl: fakeS2.mcpUrl,
+          mode: "full",
+        });
+        const s2Opts = {
+          stateDir: s2StateDir,
+          mcpUrl: fakeS2.mcpUrl,
+          token: fakeS2.token,
+          issueFiler: new InMemoryIssueFiler(),
+          prClient: s2PrClient,
+          mergeRunner: s2Merge,
+          pushBranch: () => undefined,
+          buildRunner: () => ({ headSha: sha1, branch: "feat/s2-stall", baseBranch: "main" }),
+          proofRunner: () => ({ passed: true, commands: ["true"], summary: "ok" }),
+          sweepRunner: () => ({ status: "skipped" as const, reason: "no contract" }),
+          integrityScanner: () => ({ flags: [] }),
+          ciPollIntervalMs: 0,
+        };
+        const stalled = await runPipeline(s2Init.runId, s2Opts);
+        expect(stalled.status).toBe("stopped");
+        expect(stalled.runStopped?.stage).toBe("key");
+        expect(stalled.runStopped?.stopReason).toBe("stalled_on_approval");
+        expect(fakeS2.launchedThreads).toHaveLength(1);
+
+        // Approve the stalled thread and resume bare via CLI -> exact 2 key launches total (never 3 or 4)!
+        fakeS2.setThreadState(stalled.runStopped!.threadId!, { status: "completed", pendingRequestCount: 0 });
+        expect(
+          await runCli(["resume", s2Init.runId, "--state-dir", s2StateDir, "--mcp-url", fakeS2.mcpUrl], {
+            pipeline: s2Opts,
+          }),
+        ).toBe(0);
+        const s2KeyLaunches = fakeS2.launchedThreads.filter(
+          (t) => String(t.title ?? "").includes("key_writer_a") || String(t.title ?? "").includes("key_writer_b"),
+        );
+        expect(s2KeyLaunches).toHaveLength(2);
+        const s2Done = replayJournal(s2Init.runPaths.journalPath).state;
+        expect(s2Done.status).toBe("completed");
+        expect(s2Done.stopResumptions[0]?.stopReason).toBe("stalled_on_approval");
+      } finally {
+        fakeS2.stop();
+      }
+
+      // S3: Proof fix limit hit inside review onFix preserves stage='proof', extends proof, no double-count, then approves review!
+      const s3StateDir = join(caseDir, "state-s3-review-proof-limit");
+      const s3PrClient = new FakePrClient();
+      const s3Merge = makeFakeMerge(s3PrClient);
+      const s3ProofHeads: string[] = [];
+      const fakeS3 = startFakeT3Server({
+        requireRegisteredProject: true,
+        outputHandler: (args) => {
+          const title = String(args.title ?? "");
+          const msg = String(args.message ?? "");
+          if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+            return { status: "no_contract", oracle_command: null, rules: [], reason: "Docs only." };
+          }
+          if (title.includes("reviewer")) {
+            if (msg.includes(sha3)) {
+              return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: sha3, findings: [] };
+            }
+            return {
+              verdict: "CHANGES",
+              reviewed_base: baseSha,
+              reviewed_head: sha1,
+              findings: [
+                {
+                  id: "F1",
+                  severity: "blocker",
+                  file: "feature.txt",
+                  line: 1,
+                  summary: "Fix edge case.",
+                  claim_challenged: null,
+                },
+              ],
+            };
+          }
+          return {};
+        },
+      });
+      try {
+        const s3Init = initializeRun({
+          requestBytes: Buffer.from("Review fix hits proof limit.\n", "utf8"),
+          repoRoot: repoDir,
+          repoSlug: "BrettHamlin/tstack",
+          baseSha,
+          baseBranch: "main",
+          proofCommands: ["true"],
+          projectId: "proj-s3",
+          stateDir: s3StateDir,
+          mcpUrl: fakeS3.mcpUrl,
+          mode: "full",
+        });
+        const s3Opts = {
+          stateDir: s3StateDir,
+          mcpUrl: fakeS3.mcpUrl,
+          token: fakeS3.token,
+          issueFiler: new InMemoryIssueFiler(),
+          prClient: s3PrClient,
+          mergeRunner: s3Merge,
+          pushBranch: () => undefined,
+          buildRunner: () => ({ headSha: sha1, branch: "feat/s3-proof-in-rev", baseBranch: "main" }),
+          fixRunner: (ctx: { readonly headSha: string }) => ({ headSha: ctx.headSha === sha1 ? sha2 : sha3 }),
+          requestBuilderReply: () => ({ responses: [{ finding_id: "F1", action: "fix", reason: "Fixing edge case." }] }),
+          proofRunner: (ctx: { readonly headSha: string; readonly commands: ReadonlyArray<string> }) => {
+            s3ProofHeads.push(ctx.headSha);
+            if (ctx.headSha === sha2) {
+              return { passed: false, commands: ctx.commands, summary: "sha2 proof fail", failureReason: "sha2 proof fail" };
+            }
+            return { passed: true, commands: ctx.commands, summary: "ok" };
+          },
+          sweepRunner: () => ({ status: "skipped" as const, reason: "no contract" }),
+          integrityScanner: () => ({ flags: [] }),
+          maxProofFixRounds: 0,
+          ciPollIntervalMs: 0,
+        };
+        const s3Stopped = await runPipeline(s3Init.runId, s3Opts);
+        expect(s3Stopped.status).toBe("stopped");
+        // Underlying proof stop MUST be preserved instead of overwritten by review/fix_proof_failed!
+        expect(s3Stopped.runStopped?.stage).toBe("proof");
+        expect(s3Stopped.runStopped?.stopReason).toBe("proof_fix_limit_reached");
+        expect(s3ProofHeads).toEqual([sha1, sha2]);
+
+        expect(
+          await runCli(
+            ["resume", s3Init.runId, "--extend-limit", "1", "--state-dir", s3StateDir, "--mcp-url", fakeS3.mcpUrl],
+            { pipeline: s3Opts },
+          ),
+        ).toBe(0);
+        const s3Done = replayJournal(s3Init.runPaths.journalPath).state;
+        expect(s3Done.status).toBe("completed");
+        expect(s3Done.headSha).toBe(sha3);
+        expect(s3Done.extraLimits.proof).toBe(1);
+        expect(s3Done.extraLimits.review ?? 0).toBe(0);
+        // sha2 was NOT re-run or double-counted; builder fixed sha2 -> sha3 directly!
+        expect(s3ProofHeads).toEqual([sha1, sha2, sha3]);
+        expect(s3Done.reviewLoop?.approved?.headSha).toBe(sha3);
+      } finally {
+        fakeS3.stop();
+      }
+
+      // S5: Skeleton stalled_on_approval resumed via CLI records stop_resumed and completes!
+      const s5StateDir = join(caseDir, "state-s5-skeleton");
+      const fakeS5 = startFakeT3Server({ requireRegisteredProject: true });
+      try {
+        fakeS5.registerProject({ id: "proj-s5", title: "fixb-s5", workspaceRoot: repoDir });
+        fakeS5.injectFault("t3_thread_wait", { kind: "stalled_on_approval", pendingRequestCount: 1 });
+        const s5Init = initializeRun({
+          requestBytes: Buffer.from("Skeleton stop_resumed check.\n", "utf8"),
+          repoRoot: repoDir,
+          repoSlug: "BrettHamlin/tstack",
+          baseSha,
+          baseBranch: "main",
+          projectId: "proj-s5",
+          stateDir: s5StateDir,
+          mcpUrl: fakeS5.mcpUrl,
+          mode: "skeleton",
+        });
+        const s5Opts = {
+          stateDir: s5StateDir,
+          mcpUrl: fakeS5.mcpUrl,
+          token: fakeS5.token,
+          issueFiler: new InMemoryIssueFiler(),
+        };
+        const s5Stopped = await runDriver(s5Init.runId, s5Opts);
+        expect(s5Stopped.status).toBe("stopped");
+        expect(s5Stopped.runStopped?.stopReason).toBe("stalled_on_approval");
+        fakeS5.setThreadState(s5Stopped.runStopped!.threadId!, { status: "completed", pendingRequestCount: 0 });
+        expect(
+          await runCli(["resume", s5Init.runId, "--state-dir", s5StateDir, "--mcp-url", fakeS5.mcpUrl], {
+            driver: s5Opts,
+          }),
+        ).toBe(0);
+        const s5Done = replayJournal(s5Init.runPaths.journalPath).state;
+        expect(s5Done.status).toBe("completed");
+        expect(s5Done.stopResumptions).toHaveLength(1);
+        expect(s5Done.stopResumptions[0]?.stopReason).toBe("stalled_on_approval");
+      } finally {
+        fakeS5.stop();
       }
     }
   });

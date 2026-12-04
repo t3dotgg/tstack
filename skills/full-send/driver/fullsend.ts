@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { closeSync, constants, existsSync, openSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { parseArgs, type ParseArgsConfig } from "node:util";
-import { getRunStatus, initializeRun, runDriver } from "./driver.ts";
+import { type DriverOptions, getRunStatus, initializeRun, runDriver } from "./driver.ts";
 import {
   type GradeConfigRecord,
   type PipelineMode,
@@ -13,7 +13,7 @@ import {
   type SweepConfigRecord,
   writeWorkerMeta,
 } from "./journal.ts";
-import { hasResumeInput, prepareDetachedResume, type ResumeInput, runPipeline } from "./pipeline.ts";
+import { hasResumeInput, type PipelineOptions, prepareDetachedResume, type ResumeInput, runPipeline } from "./pipeline.ts";
 import { runPreflight } from "./preflight.ts";
 import { buildRunReport, formatRunReportMarkdown } from "./report.ts";
 import { resolveBun } from "./t3.ts";
@@ -242,6 +242,11 @@ function parsePipelineMode(raw: string | undefined): PipelineMode {
   throw new Error(`Invalid --mode '${raw}'; expected 'full' or 'skeleton'.`);
 }
 
+export interface CliExecutionOverrides {
+  readonly pipeline?: Partial<PipelineOptions>;
+  readonly driver?: Partial<DriverOptions>;
+}
+
 function executeRunForMode(
   runId: string,
   stateDir: string,
@@ -252,16 +257,17 @@ function executeRunForMode(
     readonly allowIssueRetry?: boolean;
     readonly resumeInput?: ResumeInput;
   },
+  overrides?: CliExecutionOverrides,
 ) {
   const runPaths = resolveRunPaths(stateDir, runId);
   const mode = replayJournal(runPaths.journalPath).state.pipelineMode;
   if (mode === "full") {
-    return runPipeline(runId, { stateDir, ...opts });
+    return runPipeline(runId, { ...(overrides?.pipeline ?? {}), stateDir, ...opts });
   }
   if (hasResumeInput(opts.resumeInput)) {
     throw new Error("Resume inputs (--answer, --extend-limit, config overrides) are supported only in --mode full runs.");
   }
-  return runDriver(runId, { stateDir, ...opts });
+  return runDriver(runId, { ...(overrides?.driver ?? {}), stateDir, ...opts });
 }
 
 function spawnDetachedWorker(
@@ -305,7 +311,10 @@ function spawnDetachedWorker(
   }
 }
 
-export async function runCli(argv: ReadonlyArray<string>): Promise<number> {
+export async function runCli(
+  argv: ReadonlyArray<string>,
+  overrides?: CliExecutionOverrides,
+): Promise<number> {
   const sub = argv[0];
   if (!sub || sub === "--help" || sub === "-h" || sub === "help") {
     console.log(usage());
@@ -428,7 +437,12 @@ export async function runCli(argv: ReadonlyArray<string>): Promise<number> {
       return 0;
     }
 
-    const finalState = await executeRunForMode(init.runId, stateDir, { lockPath, mcpUrl, projectId });
+    const finalState = await executeRunForMode(
+      init.runId,
+      stateDir,
+      { lockPath, mcpUrl, projectId },
+      overrides,
+    );
     if (asJson) {
       console.log(JSON.stringify(getRunStatus(init.runId, stateDir), null, 2));
     } else {
@@ -593,13 +607,18 @@ export async function runCli(argv: ReadonlyArray<string>): Promise<number> {
       }
       return 0;
     }
-    const finalState = await executeRunForMode(runId, stateDir, {
-      lockPath,
-      mcpUrl,
-      projectId,
-      allowIssueRetry,
-      ...(resumeInput ? { resumeInput } : {}),
-    });
+    const finalState = await executeRunForMode(
+      runId,
+      stateDir,
+      {
+        lockPath,
+        mcpUrl,
+        projectId,
+        allowIssueRetry,
+        ...(resumeInput ? { resumeInput } : {}),
+      },
+      overrides,
+    );
     if (asJson) {
       console.log(JSON.stringify(getRunStatus(runId, stateDir), null, 2));
     } else {

@@ -639,9 +639,9 @@ function buildKeyStageResult(
   return { status: "key_writer_disagreement", baseSha, requestSha256, keyWriterA, keyWriterB, replayed };
 }
 
-function assertReplayedKeyStageValid(
+export function assertReplayedKeyStageValid(
   record: KeyStageRecord,
-  params: RunKeyStageParams,
+  params: Pick<RunKeyStageParams, "baseSha" | "expectedRequestSha256" | "lock">,
 ): void {
   if (record.baseSha !== params.baseSha || record.requestSha256 !== params.expectedRequestSha256) {
     throw new Error(
