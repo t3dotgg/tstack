@@ -1630,9 +1630,13 @@ export async function waitWithStallDetection(
       inspection.inspected &&
       (Boolean(inspection.activeRunId) ||
         (inspection.threadStatus !== undefined && ACTIVE_THREAD_STATUSES.has(inspection.threadStatus)));
-    const isIdleMissingOutput = untilOutput && effectiveStatus === "completed" && !hasActiveThreadWork;
+    const isCompletedMissingOutput = untilOutput && effectiveStatus === "completed" && !hasActiveThreadWork;
+    // Fix H: Only confirm idleMissingOutput (which triggers repair) when a fresh inspection
+    // succeeded and confirmed the thread is idle — never on a failed t3_thread_read.
+    const isConfirmedIdleMissingOutput =
+      untilOutput && effectiveStatus === "completed" && isCompletedIdleInspection(inspection);
 
-    if (rewaitOnTimeout && !isIdleMissingOutput) {
+    if (rewaitOnTimeout && !isCompletedMissingOutput) {
       if (elapsedMs < 2_000) {
         const capDead = nextCapDeadline();
         const remainingCapMs = capDead !== undefined ? Math.max(0, capDead - now()) : undefined;
@@ -1661,7 +1665,7 @@ export async function waitWithStallDetection(
         pendingRequestCount: inspection.pendingRequestCount,
         threadStatus: effectiveStatus,
         stage: params.stage,
-        idleMissingOutput: isIdleMissingOutput,
+        idleMissingOutput: isConfirmedIdleMissingOutput,
         question,
         message:
           params.timeoutMessage ??
@@ -1670,7 +1674,7 @@ export async function waitWithStallDetection(
     };
 
     const isSyntheticImmediateTimeout = elapsedMs < Math.min(500, sliceMs * 0.5);
-    if (isIdleMissingOutput && params.failFastOnIdleMissingOutput === true) {
+    if (isConfirmedIdleMissingOutput && params.failFastOnIdleMissingOutput === true) {
       if (idleMissingOutputObserved || now() >= deadline || isSyntheticImmediateTimeout) {
         throwWaitTimeout();
       }

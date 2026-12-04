@@ -6902,7 +6902,9 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
           const res = await unitClient.callTool<T>(name, args, hooks);
           if (name === "t3_thread_send") {
             // Repair already committed on T3; simulate auth expiry / lost reply before driver receives runId!
-            throw new TokenExpiredError(Date.now() - 1_000, "MCP token expired before repair reply arrived");
+            throw new TokenExpiredError("MCP token expired before repair reply arrived", {
+              rpcName: "t3_thread_send",
+            });
           }
           return res;
         },
@@ -6986,7 +6988,9 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
             // Fire onBeforeForward (marking repairDispatched=true) while holding the actual send in flight!
             hooks?.onBeforeForward?.();
             deferredSendArgs = structuredClone(args);
-            throw new TokenExpiredError(Date.now() - 1_000, "reauth needed while repair send still in flight");
+            throw new TokenExpiredError("reauth needed while repair send still in flight", {
+              rpcName: "t3_thread_send",
+            });
           }
           return unitClient.callTool<T>(name, args, hooks);
         },
@@ -7238,6 +7242,68 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       expect(contErr).toBeInstanceOf(CheckerCapExceededError);
       expect((contErr as CheckerCapExceededError).capKind).toBe("no_progress");
 
+      // 1a-R3c2: Failed t3_thread_read after a 'completed' wait timeout MUST NOT set idleMissingOutput=true
+      // (thread could still have active work): synthetic immediate timeout raises wait_timeout with idleMissingOutput=false
+      // (never triggering repair), and a real timed wait slice re-waits cleanly and accepts the output!
+      {
+        const synFailClient = {
+          async callTool<T = Record<string, unknown>>(name: string): Promise<T> {
+            if (name === "t3_thread_wait") {
+              return { threadId: "t-fi-syn", runId: "r-fi-syn", status: "completed", timedOut: true, output: null } as unknown as T;
+            }
+            throw new Error("transient t3_thread_read failure");
+          },
+        };
+        let synErr: unknown;
+        try {
+          await waitWithStallDetection(synFailClient, {
+            threadId: "t-fi-syn",
+            runId: "r-fi-syn",
+            untilOutput: true,
+            failFastOnIdleMissingOutput: true,
+            timeoutMs: 10_000,
+            pollCapMs: 50,
+            pollBackoffMs: 0,
+            sleep: async () => undefined,
+          });
+        } catch (err) {
+          synErr = err;
+        }
+        expect(synErr).toBeInstanceOf(ThreadStalledError);
+        expect((synErr as ThreadStalledError).stopReason).toBe("wait_timeout");
+        expect((synErr as ThreadStalledError).idleMissingOutput).toBe(false);
+      }
+      {
+        let failInspNow = 10_000;
+        let failInspPoll = 0;
+        const failInspClient = {
+          async callTool<T = Record<string, unknown>>(name: string): Promise<T> {
+            if (name === "t3_thread_wait") {
+              failInspPoll += 1;
+              failInspNow += 50;
+              if (failInspPoll === 1) {
+                return { threadId: "t-fi", runId: "r-fi", status: "completed", timedOut: true, output: null } as unknown as T;
+              }
+              return { threadId: "t-fi", runId: "r-fi", status: "completed", timedOut: false, output: validReviewerOut } as unknown as T;
+            }
+            throw new Error("transient t3_thread_read failure");
+          },
+        };
+        const failInspRes = await waitWithStallDetection(failInspClient, {
+          threadId: "t-fi",
+          runId: "r-fi",
+          untilOutput: true,
+          failFastOnIdleMissingOutput: true,
+          timeoutMs: 10_000,
+          pollCapMs: 50,
+          pollBackoffMs: 0,
+          now: () => failInspNow,
+          sleep: async () => undefined,
+        });
+        expect(failInspPoll).toBe(2);
+        expect(failInspRes.output).toEqual(validReviewerOut);
+      }
+
       // 1a-R3d: Repair baselinePending: when repair baseline read fails, pre-repair items observed on the
       // first wait poll establish the baseline WITHOUT resetting lastProgressAt!
       let bpNow = 80_000;
@@ -7279,8 +7345,8 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       // First sample establishes itemCount=7 while preserving dispatch lastProgressAtMs=80_000 (NOT resetting to 80_060)!
       expect(bpProgressEvents).toEqual([{ itemCount: 7, observedAtMs: 80_000 }]);
 
-      // 1a-R3d2 (Sol R3 S2): Held-open repair baseline read is bounded by remaining wall budget ->
-      // triggers wall_timeout interrupt immediately (not waiting 5s) and persists baselinePending=true!
+      // 1a-R3d2 (Sol R3 S2): Held-open repair baseline read is bounded by the exact 400ms wall cap
+      // (deterministic injected clock + timer) -> interrupts exact attempt-1 thread and persists baselinePending=true!
       const wallBaselineBrief = assembleBrief({
         runDir: unitInit.runPaths.runDir,
         expectedRequestSha256: unitInit.requestSha256,
@@ -7296,8 +7362,11 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         assistantMessage: "No output before wall-bounded baseline read.",
         match: (args) => !String(args.title ?? "").endsWith("-a2"),
       });
+      let wbNow = 100_000;
       let wbRepairSent = false;
       let wbBaselineHung = false;
+      const wbScheduledDelays: number[] = [];
+      let wbPendingWallCb: (() => void) | undefined;
       const wbInterruptsBefore = unitFake.interruptedThreads.length;
       const wbClient = {
         async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
@@ -7307,13 +7376,17 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
           }
           if (wbRepairSent && !wbBaselineHung && name === "t3_thread_read") {
             wbBaselineHung = true;
-            // Hang longer than the remaining wall budget while staying far below 5000ms RPC cap!
-            await new Promise(() => {});
+            // Advance deterministic clock to exact 400ms wall deadline and fire ONLY the wall-guard timer!
+            return new Promise<T>(() => {
+              queueMicrotask(() => {
+                wbNow = 100_400;
+                wbPendingWallCb?.();
+              });
+            });
           }
           return unitClient.callTool<T>(name, args);
         },
       };
-      const wbStarted = Date.now();
       const wbRes = await runChecker({
         runId: unitInit.runId,
         runDir: unitInit.runPaths.runDir,
@@ -7327,17 +7400,117 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         client: wbClient,
         wallTimeoutMs: 400,
         noProgressTimeoutMs: 5_000,
+        now: () => wbNow,
+        scheduleTimer: (cb, delayMs) => {
+          wbScheduledDelays.push(delayMs);
+          if (delayMs === 400) {
+            wbPendingWallCb = cb;
+          }
+          return () => {
+            if (wbPendingWallCb === cb) wbPendingWallCb = undefined;
+          };
+        },
       });
-      const wbElapsed = Date.now() - wbStarted;
       expect(wbBaselineHung).toBe(true);
-      expect(wbElapsed).toBeLessThan(2_500);
-      expect(unitFake.interruptedThreads.length).toBeGreaterThan(wbInterruptsBefore);
+      expect(wbScheduledDelays).toContain(400);
       const wbCid1 = `fullsend:${unitInit.runId}:checker:reviewer:fixh-wall-baseline-read`;
       expect(wbRes.clientRequestId).toBe(`${wbCid1}:cap-retry-2`);
       expect(wbRes.output).toEqual(validReviewerOut);
       const wbRec1 = replayJournal(unitInit.runPaths.journalPath).state.checkers[wbCid1]!;
       expect(wbRec1.status).toBe("capped");
+      expect(wbRec1.capKind).toBe("wall_timeout");
+      expect(wbRec1.capLimitMs).toBe(400);
+      expect(wbRec1.capElapsedMs).toBe(400);
       expect(wbRec1.repairBaselinePending).toBe(true);
+      expect(unitFake.interruptedThreads.slice(wbInterruptsBefore).map((i) => i.threadId)).toEqual([
+        wbRec1.threadId!,
+      ]);
+      expect(unitFake.projects.size).toBe(0);
+
+      // 1a-R3d3: Post-repair diagnostic readLastAssistantMessage is ALSO bounded by remaining wall cap ->
+      // interrupts attempt-1 thread and records capped (NOT no_output) when wall cap expires during diagnostic read!
+      const wallDiagBrief = assembleBrief({
+        runDir: unitInit.runPaths.runDir,
+        expectedRequestSha256: unitInit.requestSha256,
+        role: "reviewer",
+        briefId: "fixh-wall-post-repair-diag",
+        baseSha,
+        headSha: sha1,
+      });
+      unitFake.injectFault("t3_thread_launch", {
+        kind: "activity_submissions",
+        submissions: [],
+        clearOutput: true,
+        assistantMessage: "Initial miss.",
+        match: (args) => !String(args.title ?? "").endsWith("-a2"),
+      });
+      unitFake.injectFault("t3_thread_send", {
+        kind: "activity_submissions",
+        submissions: [],
+        clearOutput: true,
+        assistantMessage: "Repair miss.",
+      });
+      let wdNow = 200_000;
+      let wdRepairSent = false;
+      let wdPostRepairBaselineDone = false;
+      let wdDiagHung = false;
+      let wdPendingWallCb: (() => void) | undefined;
+      const wdInterruptsBefore = unitFake.interruptedThreads.length;
+      const wdClient = {
+        async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
+          if (name === "t3_thread_send") {
+            wdRepairSent = true;
+            return unitClient.callTool<T>(name, args);
+          }
+          if (wdRepairSent && name === "t3_thread_read" && args.view === "messages") {
+            if (!wdPostRepairBaselineDone) {
+              wdPostRepairBaselineDone = true;
+              return unitClient.callTool<T>(name, args);
+            }
+            if (!wdDiagHung) {
+              wdDiagHung = true;
+              return new Promise<T>(() => {
+                queueMicrotask(() => {
+                  wdNow = 200_400;
+                  wdPendingWallCb?.();
+                });
+              });
+            }
+          }
+          return unitClient.callTool<T>(name, args);
+        },
+      };
+      const wdRes = await runChecker({
+        runId: unitInit.runId,
+        runDir: unitInit.runPaths.runDir,
+        repoRoot: repoDir,
+        role: "reviewer",
+        commitSha: sha1,
+        baseSha,
+        brief: wallDiagBrief,
+        lock,
+        capabilities: DEFAULT_FAKE_CAPABILITIES,
+        client: wdClient,
+        wallTimeoutMs: 400,
+        noProgressTimeoutMs: 5_000,
+        now: () => wdNow,
+        scheduleTimer: (cb, delayMs) => {
+          if (delayMs === 400) wdPendingWallCb = cb;
+          return () => {
+            if (wdPendingWallCb === cb) wdPendingWallCb = undefined;
+          };
+        },
+      });
+      expect(wdDiagHung).toBe(true);
+      const wdCid1 = `fullsend:${unitInit.runId}:checker:reviewer:fixh-wall-post-repair-diag`;
+      expect(wdRes.clientRequestId).toBe(`${wdCid1}:cap-retry-2`);
+      expect(wdRes.output).toEqual(validReviewerOut);
+      const wdRec1 = replayJournal(unitInit.runPaths.journalPath).state.checkers[wdCid1]!;
+      expect(wdRec1.status).toBe("capped");
+      expect(wdRec1.capKind).toBe("wall_timeout");
+      expect(unitFake.interruptedThreads.slice(wdInterruptsBefore).map((i) => i.threadId)).toEqual([
+        wdRec1.threadId!,
+      ]);
       expect(unitFake.projects.size).toBe(0);
 
       // 1a-R2c: Completed idle run hitting no-progress deadline fetches with untilOutput=false and enters Fix H repair (NOT Fix D cap)!

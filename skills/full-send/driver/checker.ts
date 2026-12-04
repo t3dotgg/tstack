@@ -2376,6 +2376,39 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
           stage: `checker:${role}`,
         };
 
+        const raceWithAbortAndWall = async <T>(call: Promise<T>): Promise<T> => {
+          if (params.signal?.aborted) {
+            call.catch(() => {});
+            throw new WaitAbortedError(threadId ?? clientRequestId, `checker:${role}`);
+          }
+          const wallRaced = wallGuard.race(call);
+          if (!params.signal) return wallRaced;
+          return new Promise<T>((resolve, reject) => {
+            let settled = false;
+            const onAbort = (): void => {
+              if (settled) return;
+              settled = true;
+              wallRaced.catch(() => {});
+              reject(new WaitAbortedError(threadId ?? clientRequestId, `checker:${role}`));
+            };
+            params.signal!.addEventListener("abort", onAbort, { once: true });
+            wallRaced.then(
+              (val) => {
+                if (settled) return;
+                settled = true;
+                params.signal!.removeEventListener("abort", onAbort);
+                resolve(val);
+              },
+              (err) => {
+                if (settled) return;
+                settled = true;
+                params.signal!.removeEventListener("abort", onAbort);
+                reject(err);
+              },
+            );
+          });
+        };
+
         const waitAndValidateTurn = async (
           targetRunId: string | undefined,
           waitOpts: {
@@ -2438,11 +2471,13 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
           } catch (waitErr) {
             if (waitErr instanceof ThreadStalledError && waitErr.idleMissingOutput) {
               const effectiveNoOutRunId = waitErr.runId ?? targetRunId;
-              const rejErr = await readBestEffortSubmissionRejectionError(
-                client,
-                threadId!,
-                effectiveNoOutRunId,
-                diagnosticOpts,
+              const rejErr = await raceWithAbortAndWall(
+                readBestEffortSubmissionRejectionError(
+                  client,
+                  threadId!,
+                  effectiveNoOutRunId,
+                  diagnosticOpts,
+                ),
               );
               throw new CheckerTurnNoOutputError(
                 `Checker '${role}' thread '${threadId}' ended its turn without an accepted t3_submit_output.`,
@@ -2460,11 +2495,13 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
           // as the sole source of truth for whether the checker submitted output. Validate every
           // non-null terminal receipt BEFORE consulting status to explain a missing receipt.
           if (waited.output === undefined || waited.output === null) {
-            const rejErr = await readBestEffortSubmissionRejectionError(
-              client,
-              threadId!,
-              resolvedRunId,
-              diagnosticOpts,
+            const rejErr = await raceWithAbortAndWall(
+              readBestEffortSubmissionRejectionError(
+                client,
+                threadId!,
+                resolvedRunId,
+                diagnosticOpts,
+              ),
             );
             const reason =
               typeof waited.status === "string" && waited.status !== "completed"
@@ -2490,39 +2527,6 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
           }
 
           return { validated: parsedOut, effectiveRunId: resolvedRunId };
-        };
-
-        const raceWithAbortAndWall = async <T>(call: Promise<T>): Promise<T> => {
-          if (params.signal?.aborted) {
-            call.catch(() => {});
-            throw new WaitAbortedError(threadId ?? clientRequestId, `checker:${role}`);
-          }
-          const wallRaced = wallGuard.race(call);
-          if (!params.signal) return wallRaced;
-          return new Promise<T>((resolve, reject) => {
-            let settled = false;
-            const onAbort = (): void => {
-              if (settled) return;
-              settled = true;
-              wallRaced.catch(() => {});
-              reject(new WaitAbortedError(threadId ?? clientRequestId, `checker:${role}`));
-            };
-            params.signal!.addEventListener("abort", onAbort, { once: true });
-            wallRaced.then(
-              (val) => {
-                if (settled) return;
-                settled = true;
-                params.signal!.removeEventListener("abort", onAbort);
-                resolve(val);
-              },
-              (err) => {
-                if (settled) return;
-                settled = true;
-                params.signal!.removeEventListener("abort", onAbort);
-                reject(err);
-              },
-            );
-          });
         };
 
         const dispatchRepairTurn = async (
@@ -2823,7 +2827,9 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
                 retainForResume = true;
                 throw new WaitAbortedError(threadId ?? clientRequestId, `checker:${role}`);
               }
-              const beforeRepairMsg = await readLastAssistantMessage(client, threadId, diagnosticOpts);
+              const beforeRepairMsg = await raceWithAbortAndWall(
+                readLastAssistantMessage(client, threadId, diagnosticOpts),
+              );
               if (params.signal?.aborted) {
                 retainForResume = true;
                 throw new WaitAbortedError(threadId ?? clientRequestId, `checker:${role}`);
@@ -2876,8 +2882,13 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
             }
             let lastAssistantMessage: string | undefined;
             try {
-              lastAssistantMessage = await readLastAssistantMessage(client, threadId, diagnosticOpts);
+              lastAssistantMessage = await raceWithAbortAndWall(
+                readLastAssistantMessage(client, threadId, diagnosticOpts),
+              );
             } catch (diagErr) {
+              if (diagErr instanceof CheckerCapExceededError) {
+                throw diagErr;
+              }
               if (diagErr instanceof TokenExpiredError || diagErr instanceof WaitAbortedError) {
                 retainForResume = true;
                 throw diagErr;

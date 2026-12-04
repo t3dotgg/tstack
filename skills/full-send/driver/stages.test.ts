@@ -3243,7 +3243,11 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
         expect(fake.deletedProjectIds).toEqual([projA.id]);
         expect(fake.projects.has(projA.id)).toBe(false);
         expect(fake.projects.has(projB.id)).toBe(true);
+        expect(typeof projA.workspaceRoot).toBe("string");
+        expect(projA.workspaceRoot!.length).toBeGreaterThan(0);
         expect(existsSync(projA.workspaceRoot!)).toBe(false);
+        expect(typeof projB.workspaceRoot).toBe("string");
+        expect(projB.workspaceRoot!.length).toBeGreaterThan(0);
         expect(existsSync(projB.workspaceRoot!)).toBe(true);
         const stateAfterFail = replayJournal(env.runPaths.journalPath).state;
         expect(Object.values(stateAfterFail.checkers)).toHaveLength(2);
@@ -3321,7 +3325,11 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
         expect(fake.deletedProjectIds).toEqual([projA.id]);
         expect(fake.projects.has(projA.id)).toBe(false);
         expect(fake.projects.has(projB.id)).toBe(true);
+        expect(typeof projA.workspaceRoot).toBe("string");
+        expect(projA.workspaceRoot!.length).toBeGreaterThan(0);
         expect(existsSync(projA.workspaceRoot!)).toBe(false);
+        expect(typeof projB.workspaceRoot).toBe("string");
+        expect(projB.workspaceRoot!.length).toBeGreaterThan(0);
         expect(existsSync(projB.workspaceRoot!)).toBe(true);
         const stateAfterFail = replayJournal(env.runPaths.journalPath).state;
         const recA = Object.values(stateAfterFail.checkers).find((c) => c.role === "key_writer_a")!;
