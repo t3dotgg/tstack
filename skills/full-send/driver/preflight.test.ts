@@ -346,4 +346,40 @@ describe("full-send lock file and preflight", () => {
     expect(failJson.ok).toBe(false);
     expect(failJson.errors).toEqual(["Role 'reviewer': Unpinned model alias 'latest' is rejected by lock."]);
   });
+
+  test("Fix D (R-P5): lock.json pins 15m no-progress and 60m wall checker caps, and validator rejects missing/invalid caps", () => {
+    const loaded = loadLockFile();
+    expect(loaded.lock.checkerCaps).toEqual({
+      noProgressTimeoutMs: 900_000,
+      wallTimeoutMs: 3_600_000,
+    });
+
+    const missingCaps = cloneDefaultLock();
+    delete missingCaps.checkerCaps;
+    expect(validateLockFile(missingCaps)).toEqual({
+      ok: false,
+      errors: ["Lock file missing required 'checkerCaps' object (noProgressTimeoutMs, wallTimeoutMs)."],
+    });
+
+    const badNoProgress = cloneDefaultLock();
+    badNoProgress.checkerCaps = { noProgressTimeoutMs: 0, wallTimeoutMs: 3_600_000 };
+    expect(validateLockFile(badNoProgress)).toEqual({
+      ok: false,
+      errors: ["Lock file checkerCaps.noProgressTimeoutMs must be a positive integer."],
+    });
+
+    const badWall = cloneDefaultLock();
+    badWall.checkerCaps = { noProgressTimeoutMs: 900_000, wallTimeoutMs: -1 };
+    expect(validateLockFile(badWall)).toEqual({
+      ok: false,
+      errors: ["Lock file checkerCaps.wallTimeoutMs must be a positive integer."],
+    });
+
+    const invertedCaps = cloneDefaultLock();
+    invertedCaps.checkerCaps = { noProgressTimeoutMs: 120_000, wallTimeoutMs: 60_000 };
+    expect(validateLockFile(invertedCaps)).toEqual({
+      ok: false,
+      errors: ["Lock file checkerCaps.noProgressTimeoutMs (120000) cannot exceed checkerCaps.wallTimeoutMs (60000)."],
+    });
+  });
 });

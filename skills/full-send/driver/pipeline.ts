@@ -7,7 +7,7 @@ import {
   buildLockedEntryPointBuilderSection,
   buildOwnerClarificationsSection,
 } from "./brief.ts";
-import { createIsolatedCheckout, runChecker } from "./checker.ts";
+import { CheckerRunawayError, createIsolatedCheckout, runChecker } from "./checker.ts";
 import {
   createAndVerifyIssue,
   type DriverOptions,
@@ -297,6 +297,8 @@ export interface PipelineOptions extends Omit<DriverOptions, "onCheckpoint"> {
   readonly sleepMsFn?: (ms: number) => Promise<void>;
   readonly checkerRuntimeMode?: "approval-required" | "auto";
   readonly waitPollTimeoutMs?: number;
+  readonly checkerNoProgressTimeoutMs?: number;
+  readonly checkerWallTimeoutMs?: number;
   readonly onCheckpoint?: (point: PipelineCheckpoint) => Promise<void> | void;
 }
 
@@ -1173,6 +1175,7 @@ class ReviewFixVerificationStoppedError extends Error {
 const AUTO_RESUMABLE_STOP_REASONS = new Set([
   "stalled_on_approval",
   "wait_timeout",
+  "checker_runaway",
   "approval_required",
   "token_expired",
   "ci_wait_timeout",
@@ -2292,6 +2295,10 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
               client,
               clientRequestId: `fullsend:${runId}:integrity:${attempt}:${headSha}`,
               waitPollTimeoutMs: opts.waitPollTimeoutMs,
+              noProgressTimeoutMs: opts.checkerNoProgressTimeoutMs,
+              wallTimeoutMs: opts.checkerWallTimeoutMs,
+              now: opts.nowMsFn,
+              sleep: opts.sleepMsFn,
               runtimeMode: opts.checkerRuntimeMode,
             });
 
@@ -2419,6 +2426,10 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           ...(ownerClarifications ? { extraInstructions: ownerClarifications } : {}),
           ...(state.extraLimits.review ? { extraMaxRounds: state.extraLimits.review } : {}),
           waitPollTimeoutMs: opts.waitPollTimeoutMs,
+          noProgressTimeoutMs: opts.checkerNoProgressTimeoutMs,
+          wallTimeoutMs: opts.checkerWallTimeoutMs,
+          now: opts.nowMsFn,
+          sleep: opts.sleepMsFn,
           runtimeMode: opts.checkerRuntimeMode,
           onFix: async (fixCtx) => {
             const fixed = await fixRunner({
@@ -2862,6 +2873,10 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           capabilities: preflight.capabilities!,
           client,
           waitPollTimeoutMs: opts.waitPollTimeoutMs,
+          noProgressTimeoutMs: opts.checkerNoProgressTimeoutMs,
+          wallTimeoutMs: opts.checkerWallTimeoutMs,
+          now: opts.nowMsFn,
+          sleep: opts.sleepMsFn,
           runtimeMode: opts.checkerRuntimeMode,
           attempt: keyReDecisionResumptions.length + 1,
           ...(keyOwnerClarifications.length > 0 ? { ownerClarifications: keyOwnerClarifications } : {}),
@@ -3737,6 +3752,17 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           ...(err.runId ? { threadRunId: err.runId } : {}),
           pendingRequestCount: err.pendingRequestCount,
           ...(err.threadStatus ? { threadStatus: err.threadStatus } : {}),
+        });
+      }
+      if (err instanceof CheckerRunawayError) {
+        return stopRun(currentStage, "checker_runaway", err.question, {
+          role: err.role,
+          capKind: err.capKind,
+          threadId: err.threadId,
+          firstThreadId: err.firstThreadId,
+          firstCapKind: err.firstCapKind,
+          capMs: err.capMs,
+          elapsedMs: err.elapsedMs,
         });
       }
       if (err instanceof MergeOwnerActionError) {

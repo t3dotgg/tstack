@@ -14,7 +14,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { assembleBrief, BRIEF_SEPARATOR, CLAIMS_HEADING, verifyBriefIntegrity } from "./brief.ts";
-import { createIsolatedCheckout, runChecker } from "./checker.ts";
+import { CheckerRunawayError, createIsolatedCheckout, runChecker } from "./checker.ts";
 import { DEFAULT_FAKE_CAPABILITIES, startFakeT3Server } from "./fake_t3.ts";
 import { captureRequestVerbatim, type CheckerRunRecord, replayJournal, resolveRunPaths, sha256Bytes } from "./journal.ts";
 import { loadLockFile } from "./lock.ts";
@@ -1864,6 +1864,280 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
       expect(replayJournal(run.journalPath).state.checkers[s5BadListKey]?.cleanedUp).toBe(true);
     } finally {
       await client.close();
+      fakeT3.stop();
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("Fix D (R-P5): runaway checker caps reset on new items, interrupt ONLY own threadId, journal + retry once, and stop cleanly on 2nd cap", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "tstack-fixd-checker-"));
+    const repoDir = join(tmp, "repo");
+    const { baseSha, headSha } = createFixtureRepo(repoDir);
+    const { lock } = loadLockFile();
+    const validReviewerOut: ReviewerOutput = {
+      verdict: "APPROVE",
+      reviewed_base: baseSha,
+      reviewed_head: headSha,
+      findings: [],
+    };
+    const run = setupRunFixture(tmp);
+
+    const fakeT3 = startFakeT3Server({
+      requireRegisteredProject: true,
+      defaultOutput: validReviewerOut,
+    });
+    const rawClient = new McpClient({ mcpUrl: fakeT3.mcpUrl, token: fakeT3.token });
+    try {
+      await rawClient.initialize();
+      // Launch an unrelated bystander thread on a separate project to prove cap kills NEVER touch other threads!
+      const bystanderProj = await rawClient.callTool<{ id: string }>("t3_project_create", {
+        title: "unrelated-bystander-proj",
+        workspaceRoot: tmp,
+      });
+      const bystanderThread = await rawClient.callTool<{ threadId: string }>("t3_thread_launch", {
+        projectId: bystanderProj.id,
+        title: "unrelated-bystander",
+        modelSelection: { provider: "codex", model: "gpt-6.2-sol" },
+        message: "bystander",
+      });
+
+      // Case 1: New items reset no-progress timer so a working checker completes without tripping no_progress!
+      {
+        let nowMs = 1_000;
+        let pollIndex = 0;
+        const brief = assembleBrief({
+          runDir: run.runDir,
+          expectedRequestSha256: run.requestSha256,
+          role: "reviewer",
+          briefId: "fixd-progress-resets",
+          baseSha,
+          headSha,
+        });
+        fakeT3.injectFault("t3_thread_wait", { kind: "wait_timeout", remaining: 3 });
+        const clockClient: McpToolCaller = {
+          async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
+            if (name === "t3_thread_wait") {
+              nowMs += 20;
+              pollIndex += 1;
+              const tid = String(args.threadId ?? "");
+              fakeT3.setThreadState(tid, { itemCount: pollIndex });
+            }
+            return rawClient.callTool<T>(name, args);
+          },
+        };
+        // 3 polls x (20ms wait + 20ms backoff) = 120ms > noProgressTimeoutMs (60ms),
+        // but itemCount grows every 40ms (< 60ms) -> resets timer and completes cleanly!
+        const okRes = await runChecker({
+          runId: "fs-fixd-caps",
+          runDir: run.runDir,
+          repoRoot: repoDir,
+          role: "reviewer",
+          commitSha: headSha,
+          baseSha,
+          brief,
+          lock,
+          capabilities: DEFAULT_FAKE_CAPABILITIES,
+          client: clockClient,
+          waitPollTimeoutMs: 20,
+          noProgressTimeoutMs: 60,
+          wallTimeoutMs: 500,
+          now: () => nowMs,
+          sleep: async (ms) => {
+            nowMs += ms;
+          },
+        });
+        expect(okRes.output).toEqual(validReviewerOut);
+        expect(fakeT3.interruptedThreads).toHaveLength(0);
+      }
+
+      // Case 2: Attempt 1 stalls with zero new items -> hits no_progress, kills ONLY attempt-1 threadId,
+      // cleans up attempt-1 project+checkout, journals checker_capped, retries ONCE on fresh attempt 2, and succeeds!
+      {
+        let nowMs = 10_000;
+        const brief = assembleBrief({
+          runDir: run.runDir,
+          expectedRequestSha256: run.requestSha256,
+          role: "reviewer",
+          briefId: "fixd-retry-once-succeeds",
+          baseSha,
+          headSha,
+        });
+        const cid1 = "fullsend:fs-fixd-caps:checker:reviewer:fixd-retry-once-succeeds";
+        const cid2 = `${cid1}:cap-retry-2`;
+        const projectsBefore = fakeT3.createdProjects.length;
+        // Hold ONLY attempt 1 (title does NOT end in -a2) in endless wait_timeout with constant itemCount=1.
+        fakeT3.injectFault("t3_thread_wait", {
+          kind: "wait_timeout",
+          remaining: 50,
+          match: (_args, thread) => Boolean(thread?.title.includes("fixd-retry-once-succeeds") && !thread.title.endsWith("-a2")),
+        });
+        const clockClient: McpToolCaller = {
+          async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
+            if (name === "t3_thread_wait") {
+              nowMs += Number(args.timeoutMs ?? 25);
+            }
+            return rawClient.callTool<T>(name, args);
+          },
+        };
+        const recovered = await runChecker({
+          runId: "fs-fixd-caps",
+          runDir: run.runDir,
+          repoRoot: repoDir,
+          role: "reviewer",
+          commitSha: headSha,
+          baseSha,
+          brief,
+          lock,
+          capabilities: DEFAULT_FAKE_CAPABILITIES,
+          client: clockClient,
+          clientRequestId: cid1,
+          waitPollTimeoutMs: 25,
+          noProgressTimeoutMs: 60,
+          wallTimeoutMs: 500,
+          now: () => nowMs,
+          sleep: async (ms) => {
+            nowMs += ms;
+          },
+        });
+        expect(recovered.output).toEqual(validReviewerOut);
+        expect(recovered.clientRequestId).toBe(cid2);
+        const state = replayJournal(run.journalPath).state;
+        const rec1 = state.checkers[cid1]!;
+        const rec2 = state.checkers[cid2]!;
+        expect(rec1.status).toBe("capped");
+        expect(rec1.capKind).toBe("no_progress");
+        expect(rec1.capAttempt).toBe(1);
+        expect(rec1.interrupted).toBe(true);
+        expect(rec1.cleanedUp).toBe(true);
+        expect(existsSync(rec1.checkoutDir!)).toBe(false);
+        expect(rec2.status).toBe("completed");
+        expect(rec2.cleanedUp).toBe(true);
+        expect(rec2.threadId).not.toBe(rec1.threadId);
+        // Strictly attempt 1's own threadId was interrupted (NEVER the bystander thread!).
+        expect(fakeT3.interruptedThreads).toEqual([
+          {
+            threadId: rec1.threadId!,
+            stop: true,
+            reason: expect.stringMatching(/no-progress cap/u),
+            clientRequestId: `${cid1}:interrupt`,
+          },
+        ]);
+        expect(fakeT3.interruptedThreads.some((i) => i.threadId === bystanderThread.threadId)).toBe(false);
+        // Only the bystander project remains registered.
+        expect([...fakeT3.projects.keys()]).toEqual([bystanderProj.id]);
+        expect(fakeT3.createdProjects.length).toBe(projectsBefore + 2);
+      }
+
+      // Case 3: Attempt 1 hits no_progress AND attempt 2 hits wall_timeout (even while emitting new items!) ->
+      // interrupts BOTH own threadIds, cleans up BOTH projects+checkouts, throws CheckerRunawayError,
+      // and a subsequent direct call refuses to launch attempt 3!
+      {
+        let nowMs = 50_000;
+        let attempt2Items = 1;
+        const brief = assembleBrief({
+          runDir: run.runDir,
+          expectedRequestSha256: run.requestSha256,
+          role: "reviewer",
+          briefId: "fixd-double-cap-stops",
+          baseSha,
+          headSha,
+        });
+        const cid1 = "fullsend:fs-fixd-caps:checker:reviewer:fixd-double-cap-stops";
+        const cid2 = `${cid1}:cap-retry-2`;
+        const interruptsBefore = fakeT3.interruptedThreads.length;
+        fakeT3.injectFault("t3_thread_wait", {
+          kind: "wait_timeout",
+          remaining: 100,
+          match: (_args, thread) => Boolean(thread?.title.includes("fixd-double-cap-stops")),
+        });
+        const clockClient: McpToolCaller = {
+          async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
+            if (name === "t3_thread_wait") {
+              nowMs += Number(args.timeoutMs ?? 25);
+              const tid = String(args.threadId ?? "");
+              const rec = fakeT3.launchedThreads.find((t) => t.threadId === tid);
+              // On attempt 2 (-a2), keep incrementing itemCount every poll so ONLY wall_timeout can stop it!
+              if (rec?.title.endsWith("-a2")) {
+                attempt2Items += 1;
+                fakeT3.setThreadState(tid, { itemCount: attempt2Items });
+              }
+            }
+            return rawClient.callTool<T>(name, args);
+          },
+        };
+        let runawayErr: unknown;
+        try {
+          await runChecker({
+            runId: "fs-fixd-caps",
+            runDir: run.runDir,
+            repoRoot: repoDir,
+            role: "reviewer",
+            commitSha: headSha,
+            baseSha,
+            brief,
+            lock,
+            capabilities: DEFAULT_FAKE_CAPABILITIES,
+            client: clockClient,
+            clientRequestId: cid1,
+            waitPollTimeoutMs: 25,
+            noProgressTimeoutMs: 60,
+            wallTimeoutMs: 120,
+            now: () => nowMs,
+            sleep: async (ms) => {
+              nowMs += ms;
+            },
+          });
+        } catch (err) {
+          runawayErr = err;
+        }
+        expect(runawayErr).toBeInstanceOf(CheckerRunawayError);
+        const re = runawayErr as CheckerRunawayError;
+        const state = replayJournal(run.journalPath).state;
+        const rec1 = state.checkers[cid1]!;
+        const rec2 = state.checkers[cid2]!;
+        expect(rec1.status).toBe("capped");
+        expect(rec1.capKind).toBe("no_progress");
+        expect(rec1.capAttempt).toBe(1);
+        expect(rec1.cleanedUp).toBe(true);
+        expect(existsSync(rec1.checkoutDir!)).toBe(false);
+        expect(rec2.status).toBe("capped");
+        expect(rec2.capKind).toBe("wall_timeout");
+        expect(rec2.capAttempt).toBe(2);
+        expect(rec2.cleanedUp).toBe(true);
+        expect(existsSync(rec2.checkoutDir!)).toBe(false);
+        expect(re.role).toBe("reviewer");
+        expect(re.firstThreadId).toBe(rec1.threadId!);
+        expect(re.firstCapKind).toBe("no_progress");
+        expect(re.threadId).toBe(rec2.threadId!);
+        expect(re.capKind).toBe("wall_timeout");
+        const newInterrupts = fakeT3.interruptedThreads.slice(interruptsBefore);
+        expect(newInterrupts.map((i) => ({ threadId: i.threadId, stop: i.stop }))).toEqual([
+          { threadId: rec1.threadId!, stop: true },
+          { threadId: rec2.threadId!, stop: true },
+        ]);
+        expect([...fakeT3.projects.keys()]).toEqual([bystanderProj.id]);
+
+        // Re-calling runChecker directly without a stop_resumed MUST refuse launching attempt 3!
+        const launchesBeforeRecheck = fakeT3.launchedThreads.length;
+        await expect(
+          runChecker({
+            runId: "fs-fixd-caps",
+            runDir: run.runDir,
+            repoRoot: repoDir,
+            role: "reviewer",
+            commitSha: headSha,
+            baseSha,
+            brief,
+            lock,
+            capabilities: DEFAULT_FAKE_CAPABILITIES,
+            client: rawClient,
+            clientRequestId: cid1,
+          }),
+        ).rejects.toThrow(CheckerRunawayError);
+        expect(fakeT3.launchedThreads.length).toBe(launchesBeforeRecheck);
+      }
+    } finally {
+      await rawClient.close();
       fakeT3.stop();
       rmSync(tmp, { recursive: true, force: true });
     }

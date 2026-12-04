@@ -21,8 +21,11 @@ import {
   validateCheckerOutput,
 } from "./schemas.ts";
 import {
+  CheckerCapExceededError,
+  type CheckerCapKind,
   createProject,
   deleteProject,
+  interruptThread,
   launchGuardedThread,
   McpToolError,
   type McpToolCaller,
@@ -34,6 +37,48 @@ import {
   WaitAbortedError,
   waitWithStallDetection,
 } from "./t3.ts";
+
+export interface CheckerRunawayErrorInit {
+  readonly role: CheckerRole;
+  readonly capKind: CheckerCapKind;
+  readonly threadId: string;
+  readonly firstThreadId: string;
+  readonly firstCapKind: CheckerCapKind;
+  readonly capMs: number;
+  readonly elapsedMs: number;
+  readonly question?: string;
+}
+
+export class CheckerRunawayError extends Error {
+  readonly role: CheckerRole;
+  readonly capKind: CheckerCapKind;
+  readonly threadId: string;
+  readonly firstThreadId: string;
+  readonly firstCapKind: CheckerCapKind;
+  readonly capMs: number;
+  readonly elapsedMs: number;
+  readonly question: string;
+
+  constructor(init: CheckerRunawayErrorInit) {
+    const label = init.capKind === "no_progress" ? "no-progress cap" : "wall-time cap";
+    const firstLabel = init.firstCapKind === "no_progress" ? "no-progress cap" : "wall-time cap";
+    const question =
+      init.question ??
+      `Checker '${init.role}' hit runaway cap twice (attempt 1: ${firstLabel} on thread '${init.firstThreadId}'; ` +
+        `attempt 2: ${label} on thread '${init.threadId}', ${init.elapsedMs}ms >= ${init.capMs}ms). ` +
+        `Both threads were interrupted by thread ID and cleaned up. Inspect T3 Code or adjust lock.json checkerCaps, then run \`fullsend resume <run-id>\`.`;
+    super(question);
+    this.name = "CheckerRunawayError";
+    this.role = init.role;
+    this.capKind = init.capKind;
+    this.threadId = init.threadId;
+    this.firstThreadId = init.firstThreadId;
+    this.firstCapKind = init.firstCapKind;
+    this.capMs = init.capMs;
+    this.elapsedMs = init.elapsedMs;
+    this.question = question;
+  }
+}
 
 export interface IsolatedCheckout {
   readonly checkoutDir: string;
@@ -64,6 +109,10 @@ export interface RunCheckerParams<R extends CheckerRole = CheckerRole, Out = Che
   readonly clientRequestId?: string;
   readonly timeoutMs?: number;
   readonly waitPollTimeoutMs?: number;
+  readonly noProgressTimeoutMs?: number;
+  readonly wallTimeoutMs?: number;
+  readonly now?: () => number;
+  readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly signal?: AbortSignal;
   readonly runtimeMode?: "approval-required" | "auto";
   readonly baseOnly?: boolean;
@@ -161,6 +210,7 @@ type CheckerJournalEvent =
   | "checker_started"
   | "checker_completed"
   | "checker_failed"
+  | "checker_capped"
   | "checker_cleaned_up"
   | "checker_cleanup_deferred";
 
@@ -188,12 +238,16 @@ function appendNextCheckerJournal(
   });
 }
 
-function lookupExistingChecker(journalPath: string, clientRequestId: string): CheckerRunRecord | undefined {
+function readCheckerJournalState(journalPath: string) {
   if (!existsSync(journalPath)) return undefined;
   repairJournalTail(journalPath);
   const parsed = parseJournalFile(journalPath);
   if (parsed.entries.length === 0) return undefined;
-  return replayJournal(journalPath).state.checkers[clientRequestId];
+  return replayJournal(journalPath).state;
+}
+
+function lookupExistingChecker(journalPath: string, clientRequestId: string): CheckerRunRecord | undefined {
+  return readCheckerJournalState(journalPath)?.checkers[clientRequestId];
 }
 
 function normalizeModelOptions(
@@ -877,7 +931,8 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
   const requestPath = params.requestPath ?? join(params.runDir, "request.txt");
   const journalPath = params.journalPath ?? join(params.runDir, "journal.jsonl");
   const workRoot = params.workRoot ?? join(params.runDir, "checkouts");
-  const clientRequestId = params.clientRequestId?.trim() || `fullsend:${params.runId}:checker:${role}:${brief.briefId}`;
+  const baseClientRequestId =
+    params.clientRequestId?.trim() || `fullsend:${params.runId}:checker:${role}:${brief.briefId}`;
 
   // Verify brief integrity and extract bound commit SHAs BEFORE creating any clone, project, or thread.
   const verified = verifyBriefIntegrity({
@@ -902,8 +957,14 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
     );
   }
 
-  const existing = lookupExistingChecker(journalPath, clientRequestId);
-  if (existing) {
+  const replayedState = readCheckerJournalState(journalPath);
+  const runawayResumptions =
+    replayedState?.stopResumptions.filter((r) => r.stopReason === "checker_runaway").length ?? 0;
+
+  const returnCachedCompleted = async (
+    cachedCid: string,
+    existing: CheckerRunRecord,
+  ): Promise<RunCheckerResult<R, Out>> => {
     assertCheckerRecordMatches(
       existing,
       role,
@@ -912,261 +973,106 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
       commitSha,
       pinnedModelSelection,
     );
-    if (existing.status === "failed") {
-      if (!existing.cleanedUp && (existing.projectId || existing.checkoutDir)) {
-        try {
-          await cleanupRetainedChecker(client, journalPath, params.runId, clientRequestId);
-        } catch {
-          // Deferred cleanup failure is already journaled; surface the recorded permanent checker error.
-        }
-      }
-      throw new Error(
-        `Checker '${clientRequestId}' already failed (${existing.error ?? "unknown error"}); start a new attempt with a fresh clientRequestId.`,
-      );
-    }
-    if (existing.status === "completed") {
-      const validated = validateOutput(existing.output);
-      if (role === "reviewer" || !params.validateOutputOverride) {
-        assertOutputMatchesBoundShas(role, validated as unknown as CheckerOutputByRole[CheckerRole], effectiveBaseSha, commitSha);
-      }
-      if (!existing.cleanedUp && (existing.projectId || existing.checkoutDir)) {
-        await cleanupCheckerResources(client, journalPath, params.runId, clientRequestId, {
-          role,
-          briefId: brief.briefId,
-          briefSha256: brief.briefSha256,
-          requestSha256: brief.requestSha256,
-          baseSha: effectiveBaseSha,
-          commitSha,
-          projectId: existing.projectId,
-          checkoutDir: existing.checkoutDir,
-          modelSelection: pinnedModelSelection,
-          shouldJournal: true,
-        });
-      }
-      return {
-        role,
-        briefId: brief.briefId,
-        briefSha256: brief.briefSha256,
-        requestSha256: brief.requestSha256,
-        commitSha,
-        clientRequestId,
-        projectId: existing.projectId,
-        threadId: existing.threadId ?? "",
-        threadRunId: existing.threadRunId,
-        provider: existing.modelSelection!.provider,
-        model: existing.modelSelection!.model,
-        reattached: true,
-        output: validated,
-      };
-    }
-  }
-
-  let checkoutDir: string | undefined = existing?.checkoutDir;
-  let projectId: string | undefined = existing?.projectId;
-  let threadId: string | undefined = existing?.threadId || undefined;
-  let threadRunId: string | undefined = existing?.threadRunId;
-  let reattached = Boolean(threadId);
-  let preparedJournaled = Boolean(existing);
-  let startedJournaled = existing?.status === "started";
-  let cleanedUp = existing?.cleanedUp ?? false;
-  let retainForResume = false;
-  let primaryError: unknown;
-
-  try {
-    if (!checkoutDir) {
-      if (params.signal?.aborted) {
-        throw new WaitAbortedError(clientRequestId, `checker:${role}`);
-      }
-      const checkout = createIsolatedCheckout(params.repoRoot, commitSha, workRoot);
-      checkoutDir = checkout.checkoutDir;
-
-      // Journal checkout BEFORE project registration so a lost create reply can reconcile by workspaceRoot.
-      appendNextCheckerJournal(journalPath, params.runId, "checker_prepared", clientRequestId, {
-        role,
-        briefId: brief.briefId,
-        briefSha256: brief.briefSha256,
-        requestSha256: brief.requestSha256,
-        baseSha: effectiveBaseSha,
-        commitSha,
-        clientRequestId,
-        checkoutDir,
-        modelSelection: pinnedModelSelection,
-        provider: pinnedModelSelection.provider,
-        model: pinnedModelSelection.model,
-      });
-      preparedJournaled = true;
-    }
-
-    if (!projectId) {
-      if (params.signal?.aborted) {
-        retainForResume = true;
-        throw new WaitAbortedError(clientRequestId, `checker:${role}`);
-      }
-      // Preserve checkout if project registration commits before reply is received.
-      retainForResume = true;
-      let resolvedProjectId =
-        existing && !existing.projectId ? await findProjectByWorkspaceRoot(client, checkoutDir) : null;
-      if (!resolvedProjectId) {
-        const created = await createProject(client, {
-          title: `fullsend-checker-${params.runId}-${brief.briefId}`,
-          workspaceRoot: checkoutDir,
-        });
-        resolvedProjectId = created.id;
-      }
-      projectId = resolvedProjectId;
-
-      // Persist project + checkout BEFORE launch so ambiguous launch retries reuse the original project.
-      appendNextCheckerJournal(journalPath, params.runId, "checker_prepared", clientRequestId, {
-        role,
-        briefId: brief.briefId,
-        briefSha256: brief.briefSha256,
-        requestSha256: brief.requestSha256,
-        baseSha: effectiveBaseSha,
-        commitSha,
-        clientRequestId,
-        projectId,
-        checkoutDir,
-        modelSelection: pinnedModelSelection,
-        provider: pinnedModelSelection.provider,
-        model: pinnedModelSelection.model,
-      });
-      preparedJournaled = true;
-      retainForResume = false;
-    }
-
-    if (!threadId) {
-      if (params.signal?.aborted) {
-        retainForResume = true;
-        throw new WaitAbortedError(clientRequestId, `checker:${role}`);
-      }
-      // Preserve prepared project and checkout until launch supplies a valid threadId and checker_started is journaled.
-      retainForResume = true;
-      const launched = await launchGuardedThread(client, capabilities, {
-        projectId,
-        title: `fullsend-${role}-${brief.briefId}`,
-        modelSelection: pinnedModelSelection,
-        runtimeMode: params.runtimeMode ?? "auto",
-        workspaceStrategy: { type: "root" },
-        clientRequestId,
-        outputSchema: effectiveOutputSchema,
-        message: verified.briefText,
-      });
-      if (launched.deduplicated === true) reattached = true;
-      threadId = typeof launched.threadId === "string" && launched.threadId.trim() ? launched.threadId.trim() : "";
-      if (!threadId) {
-        throw new Error(`t3_thread_launch for checker '${role}' returned no threadId.`);
-      }
-      threadRunId = typeof launched.runId === "string" && launched.runId.trim() ? launched.runId.trim() : undefined;
-
-      appendNextCheckerJournal(journalPath, params.runId, "checker_started", clientRequestId, {
-        role,
-        briefId: brief.briefId,
-        briefSha256: brief.briefSha256,
-        requestSha256: brief.requestSha256,
-        baseSha: effectiveBaseSha,
-        commitSha,
-        clientRequestId,
-        projectId,
-        checkoutDir,
-        threadId,
-        ...(threadRunId ? { threadRunId } : {}),
-        modelSelection: pinnedModelSelection,
-        provider: pinnedModelSelection.provider,
-        model: pinnedModelSelection.model,
-      });
-      startedJournaled = true;
-      retainForResume = false;
-    }
-
-    const totalTimeoutMs = params.timeoutMs ?? roleConfig.timeoutMs;
-    const pollCapMs = params.waitPollTimeoutMs ?? Math.min(30_000, totalTimeoutMs);
-    let waited: Record<string, unknown>;
-    try {
-      waited = await waitWithStallDetection(client, {
-        threadId,
-        runId: threadRunId,
-        untilOutput: true,
-        timeoutMs: totalTimeoutMs,
-        pollCapMs,
-        signal: params.signal,
-        stage: `checker:${role}`,
-        timeoutMessage: `Checker '${role}' timed out waiting for output (threadId=${threadId}, clientRequestId=${clientRequestId}); temporary project retained for resume.`,
-      });
-    } catch (err) {
-      if (err instanceof ThreadStalledError || err instanceof WaitAbortedError) {
-        retainForResume = true;
-      }
-      throw err;
-    }
-
-    if (typeof waited.status === "string" && waited.status !== "completed") {
-      throw new Error(`Checker '${role}' thread '${threadId}' ended with non-completed status '${waited.status}'.`);
-    }
-    if (waited.output === undefined || waited.output === null) {
-      throw new Error(`Checker '${role}' thread '${threadId}' completed with no structured output.`);
-    }
-
-    const effectiveRunId =
-      typeof waited.runId === "string" && waited.runId.trim() ? waited.runId.trim() : threadRunId;
-    await verifySingleAcceptedSubmission(client, role, threadId, effectiveRunId, waited.output, validateOutput);
-
-    const validated = validateOutput(waited.output);
+    const validated = validateOutput(existing.output);
     if (role === "reviewer" || !params.validateOutputOverride) {
       assertOutputMatchesBoundShas(role, validated as unknown as CheckerOutputByRole[CheckerRole], effectiveBaseSha, commitSha);
     }
-
-    // Post-run belt-and-suspenders check that brief and request remained untouched on disk.
-    verifyBriefIntegrity({
-      briefPath: brief.briefPath,
-      expectedBriefSha256: brief.briefSha256,
-      requestPath,
-      expectedRequestSha256: brief.requestSha256,
-      role,
-      baseOnly: isBaseOnly,
-    });
-
-    appendNextCheckerJournal(journalPath, params.runId, "checker_completed", clientRequestId, {
-      role,
-      briefId: brief.briefId,
-      briefSha256: brief.briefSha256,
-      requestSha256: brief.requestSha256,
-      baseSha: effectiveBaseSha,
-      commitSha,
-      clientRequestId,
-      ...(projectId ? { projectId } : {}),
-      ...(checkoutDir ? { checkoutDir } : {}),
-      threadId,
-      ...(effectiveRunId ? { threadRunId: effectiveRunId } : {}),
-      modelSelection: pinnedModelSelection,
-      provider: pinnedModelSelection.provider,
-      model: pinnedModelSelection.model,
-      output: validated,
-    });
-
+    if (!existing.cleanedUp && (existing.projectId || existing.checkoutDir)) {
+      await cleanupCheckerResources(client, journalPath, params.runId, cachedCid, {
+        role,
+        briefId: brief.briefId,
+        briefSha256: brief.briefSha256,
+        requestSha256: brief.requestSha256,
+        baseSha: effectiveBaseSha,
+        commitSha,
+        projectId: existing.projectId,
+        checkoutDir: existing.checkoutDir,
+        modelSelection: pinnedModelSelection,
+        shouldJournal: true,
+      });
+    }
     return {
       role,
       briefId: brief.briefId,
       briefSha256: brief.briefSha256,
       requestSha256: brief.requestSha256,
       commitSha,
-      clientRequestId,
-      projectId,
-      threadId,
-      threadRunId: effectiveRunId,
-      provider: pinnedModelSelection.provider,
-      model: pinnedModelSelection.model,
-      reattached,
+      clientRequestId: cachedCid,
+      projectId: existing.projectId,
+      threadId: existing.threadId ?? "",
+      threadRunId: existing.threadRunId,
+      provider: existing.modelSelection!.provider,
+      model: existing.modelSelection!.model,
+      reattached: true,
       output: validated,
     };
-  } catch (err) {
-    primaryError = err;
-    if (err instanceof TokenExpiredError || err instanceof WaitAbortedError) {
-      retainForResume = true;
+  };
+
+  // Reuse any already-completed result across prior cycles/attempts (e.g., sibling already finished before runaway stop).
+  if (replayedState) {
+    for (let c = 0; c <= runawayResumptions; c += 1) {
+      const prefix = c === 0 ? baseClientRequestId : `${baseClientRequestId}:resumed-${c}`;
+      for (const candidateCid of [prefix, `${prefix}:cap-retry-2`]) {
+        const rec = replayedState.checkers[candidateCid];
+        if (rec?.status === "completed") {
+          return returnCachedCompleted(candidateCid, rec);
+        }
+      }
     }
-    if (startedJournaled && !retainForResume && !(err instanceof WaitAbortedError)) {
-      const errorMsg = err instanceof Error ? err.message : String(err);
-      try {
-        appendNextCheckerJournal(journalPath, params.runId, "checker_failed", clientRequestId, {
+  }
+
+  const runSingleAttempt = async (
+    clientRequestId: string,
+    attemptNumber: 1 | 2,
+  ): Promise<RunCheckerResult<R, Out>> => {
+    const existing = lookupExistingChecker(journalPath, clientRequestId);
+    if (existing) {
+      assertCheckerRecordMatches(
+        existing,
+        role,
+        brief.briefSha256,
+        effectiveBaseSha,
+        commitSha,
+        pinnedModelSelection,
+      );
+      if (existing.status === "failed") {
+        if (!existing.cleanedUp && (existing.projectId || existing.checkoutDir)) {
+          try {
+            await cleanupRetainedChecker(client, journalPath, params.runId, clientRequestId);
+          } catch {
+            // Deferred cleanup failure is already journaled; surface the recorded permanent checker error.
+          }
+        }
+        throw new Error(
+          `Checker '${clientRequestId}' already failed (${existing.error ?? "unknown error"}); start a new attempt with a fresh clientRequestId.`,
+        );
+      }
+      if (existing.status === "completed") {
+        return returnCachedCompleted(clientRequestId, existing);
+      }
+    }
+
+    let checkoutDir: string | undefined = existing?.checkoutDir;
+    let projectId: string | undefined = existing?.projectId;
+    let threadId: string | undefined = existing?.threadId || undefined;
+    let threadRunId: string | undefined = existing?.threadRunId;
+    let reattached = Boolean(threadId);
+    let preparedJournaled = Boolean(existing);
+    let startedJournaled = existing?.status === "started";
+    let cleanedUp = existing?.cleanedUp ?? false;
+    let retainForResume = false;
+    let primaryError: unknown;
+
+    try {
+      if (!checkoutDir) {
+        if (params.signal?.aborted) {
+          throw new WaitAbortedError(clientRequestId, `checker:${role}`);
+        }
+        const checkout = createIsolatedCheckout(params.repoRoot, commitSha, workRoot);
+        checkoutDir = checkout.checkoutDir;
+
+        // Journal checkout BEFORE project registration so a lost create reply can reconcile by workspaceRoot.
+        appendNextCheckerJournal(journalPath, params.runId, "checker_prepared", clientRequestId, {
           role,
           briefId: brief.briefId,
           briefSha256: brief.briefSha256,
@@ -1174,46 +1080,263 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
           baseSha: effectiveBaseSha,
           commitSha,
           clientRequestId,
-          ...(projectId ? { projectId } : {}),
-          ...(checkoutDir ? { checkoutDir } : {}),
-          ...(threadId ? { threadId } : {}),
-          ...(threadRunId ? { threadRunId } : {}),
+          checkoutDir,
           modelSelection: pinnedModelSelection,
           provider: pinnedModelSelection.provider,
           model: pinnedModelSelection.model,
-          error: errorMsg,
         });
-      } catch {
-        // Do not mask primary error if journal write fails.
+        preparedJournaled = true;
       }
-    }
-    throw err;
-  } finally {
-    if (!retainForResume && !cleanedUp && (projectId || checkoutDir)) {
-      let cleanupError: unknown;
-      try {
-        await cleanupCheckerResources(client, journalPath, params.runId, clientRequestId, {
+
+      if (!projectId) {
+        if (params.signal?.aborted) {
+          retainForResume = true;
+          throw new WaitAbortedError(clientRequestId, `checker:${role}`);
+        }
+        // Preserve checkout if project registration commits before reply is received.
+        retainForResume = true;
+        let resolvedProjectId =
+          existing && !existing.projectId ? await findProjectByWorkspaceRoot(client, checkoutDir) : null;
+        if (!resolvedProjectId) {
+          const created = await createProject(client, {
+            title: `fullsend-checker-${params.runId}-${brief.briefId}${attemptNumber > 1 ? `-a${attemptNumber}` : ""}`,
+            workspaceRoot: checkoutDir,
+          });
+          resolvedProjectId = created.id;
+        }
+        projectId = resolvedProjectId;
+
+        // Persist project + checkout BEFORE launch so ambiguous launch retries reuse the original project.
+        appendNextCheckerJournal(journalPath, params.runId, "checker_prepared", clientRequestId, {
           role,
           briefId: brief.briefId,
           briefSha256: brief.briefSha256,
           requestSha256: brief.requestSha256,
           baseSha: effectiveBaseSha,
           commitSha,
+          clientRequestId,
           projectId,
           checkoutDir,
           modelSelection: pinnedModelSelection,
-          shouldJournal: preparedJournaled || startedJournaled,
+          provider: pinnedModelSelection.provider,
+          model: pinnedModelSelection.model,
         });
-        cleanedUp = true;
-      } catch (err) {
-        cleanupError = err;
+        preparedJournaled = true;
+        retainForResume = false;
       }
-      if (cleanupError) {
-        if (primaryError === undefined) {
-          throw cleanupError;
+
+      if (!threadId) {
+        if (params.signal?.aborted) {
+          retainForResume = true;
+          throw new WaitAbortedError(clientRequestId, `checker:${role}`);
         }
-        if (preparedJournaled || startedJournaled) {
-          recordDeferredCheckerCleanup(journalPath, params.runId, clientRequestId, cleanupError, {
+        // Preserve prepared project and checkout until launch supplies a valid threadId and checker_started is journaled.
+        retainForResume = true;
+        const launched = await launchGuardedThread(client, capabilities, {
+          projectId,
+          title: `fullsend-${role}-${brief.briefId}${attemptNumber > 1 ? `-a${attemptNumber}` : ""}`,
+          modelSelection: pinnedModelSelection,
+          runtimeMode: params.runtimeMode ?? "auto",
+          workspaceStrategy: { type: "root" },
+          clientRequestId,
+          outputSchema: effectiveOutputSchema,
+          message: verified.briefText,
+        });
+        if (launched.deduplicated === true) reattached = true;
+        threadId = typeof launched.threadId === "string" && launched.threadId.trim() ? launched.threadId.trim() : "";
+        if (!threadId) {
+          throw new Error(`t3_thread_launch for checker '${role}' returned no threadId.`);
+        }
+        threadRunId = typeof launched.runId === "string" && launched.runId.trim() ? launched.runId.trim() : undefined;
+
+        appendNextCheckerJournal(journalPath, params.runId, "checker_started", clientRequestId, {
+          role,
+          briefId: brief.briefId,
+          briefSha256: brief.briefSha256,
+          requestSha256: brief.requestSha256,
+          baseSha: effectiveBaseSha,
+          commitSha,
+          clientRequestId,
+          projectId,
+          checkoutDir,
+          threadId,
+          ...(threadRunId ? { threadRunId } : {}),
+          modelSelection: pinnedModelSelection,
+          provider: pinnedModelSelection.provider,
+          model: pinnedModelSelection.model,
+        });
+        startedJournaled = true;
+        retainForResume = false;
+      }
+
+      const totalTimeoutMs = params.timeoutMs ?? roleConfig.timeoutMs;
+      const pollCapMs = params.waitPollTimeoutMs ?? Math.min(30_000, totalTimeoutMs);
+      const noProgressTimeoutMs = params.noProgressTimeoutMs ?? lock.checkerCaps.noProgressTimeoutMs;
+      const wallTimeoutMs = params.wallTimeoutMs ?? lock.checkerCaps.wallTimeoutMs;
+      let waited: Record<string, unknown>;
+      try {
+        waited = await waitWithStallDetection(client, {
+          threadId,
+          runId: threadRunId,
+          untilOutput: true,
+          timeoutMs: totalTimeoutMs,
+          pollCapMs,
+          noProgressTimeoutMs,
+          wallTimeoutMs,
+          now: params.now,
+          sleep: params.sleep,
+          signal: params.signal,
+          stage: `checker:${role}`,
+          timeoutMessage: `Checker '${role}' timed out waiting for output (threadId=${threadId}, clientRequestId=${clientRequestId}); temporary project retained for resume.`,
+        });
+      } catch (err) {
+        if (err instanceof ThreadStalledError || err instanceof WaitAbortedError) {
+          retainForResume = true;
+        } else if (err instanceof CheckerCapExceededError) {
+          // Fix D (R-P5): stop ONLY this checker's own thread by threadId, journal checker_capped, and clean up.
+          let interrupted = false;
+          let interruptError: string | undefined;
+          try {
+            await interruptThread(client, {
+              threadId,
+              stop: true,
+              reason: err.message,
+              clientRequestId: `${clientRequestId}:interrupt`,
+            });
+            interrupted = true;
+          } catch (intErr) {
+            if (intErr instanceof TokenExpiredError) {
+              retainForResume = true;
+              throw intErr;
+            }
+            interruptError = intErr instanceof Error ? intErr.message : String(intErr);
+          }
+          appendNextCheckerJournal(journalPath, params.runId, "checker_capped", clientRequestId, {
+            role,
+            briefId: brief.briefId,
+            briefSha256: brief.briefSha256,
+            requestSha256: brief.requestSha256,
+            baseSha: effectiveBaseSha,
+            commitSha,
+            clientRequestId,
+            ...(projectId ? { projectId } : {}),
+            ...(checkoutDir ? { checkoutDir } : {}),
+            threadId,
+            ...(threadRunId ? { threadRunId } : {}),
+            modelSelection: pinnedModelSelection,
+            provider: pinnedModelSelection.provider,
+            model: pinnedModelSelection.model,
+            attempt: attemptNumber,
+            capKind: err.capKind,
+            elapsedMs: err.elapsedMs,
+            capMs: err.capMs,
+            interrupted,
+            ...(interruptError ? { interruptError } : {}),
+            error: err.message,
+          });
+        }
+        throw err;
+      }
+
+      if (typeof waited.status === "string" && waited.status !== "completed") {
+        throw new Error(`Checker '${role}' thread '${threadId}' ended with non-completed status '${waited.status}'.`);
+      }
+      if (waited.output === undefined || waited.output === null) {
+        throw new Error(`Checker '${role}' thread '${threadId}' completed with no structured output.`);
+      }
+
+      const effectiveRunId =
+        typeof waited.runId === "string" && waited.runId.trim() ? waited.runId.trim() : threadRunId;
+      await verifySingleAcceptedSubmission(client, role, threadId, effectiveRunId, waited.output, validateOutput);
+
+      const validated = validateOutput(waited.output);
+      if (role === "reviewer" || !params.validateOutputOverride) {
+        assertOutputMatchesBoundShas(role, validated as unknown as CheckerOutputByRole[CheckerRole], effectiveBaseSha, commitSha);
+      }
+
+      // Post-run belt-and-suspenders check that brief and request remained untouched on disk.
+      verifyBriefIntegrity({
+        briefPath: brief.briefPath,
+        expectedBriefSha256: brief.briefSha256,
+        requestPath,
+        expectedRequestSha256: brief.requestSha256,
+        role,
+        baseOnly: isBaseOnly,
+      });
+
+      appendNextCheckerJournal(journalPath, params.runId, "checker_completed", clientRequestId, {
+        role,
+        briefId: brief.briefId,
+        briefSha256: brief.briefSha256,
+        requestSha256: brief.requestSha256,
+        baseSha: effectiveBaseSha,
+        commitSha,
+        clientRequestId,
+        ...(projectId ? { projectId } : {}),
+        ...(checkoutDir ? { checkoutDir } : {}),
+        threadId,
+        ...(effectiveRunId ? { threadRunId: effectiveRunId } : {}),
+        modelSelection: pinnedModelSelection,
+        provider: pinnedModelSelection.provider,
+        model: pinnedModelSelection.model,
+        output: validated,
+      });
+
+      return {
+        role,
+        briefId: brief.briefId,
+        briefSha256: brief.briefSha256,
+        requestSha256: brief.requestSha256,
+        commitSha,
+        clientRequestId,
+        projectId,
+        threadId,
+        threadRunId: effectiveRunId,
+        provider: pinnedModelSelection.provider,
+        model: pinnedModelSelection.model,
+        reattached,
+        output: validated,
+      };
+    } catch (err) {
+      primaryError = err;
+      if (err instanceof TokenExpiredError || err instanceof WaitAbortedError) {
+        retainForResume = true;
+      }
+      if (
+        startedJournaled &&
+        !retainForResume &&
+        !(err instanceof WaitAbortedError) &&
+        !(err instanceof CheckerCapExceededError)
+      ) {
+        const errorMsg = err instanceof Error ? err.message : String(err);
+        try {
+          appendNextCheckerJournal(journalPath, params.runId, "checker_failed", clientRequestId, {
+            role,
+            briefId: brief.briefId,
+            briefSha256: brief.briefSha256,
+            requestSha256: brief.requestSha256,
+            baseSha: effectiveBaseSha,
+            commitSha,
+            clientRequestId,
+            ...(projectId ? { projectId } : {}),
+            ...(checkoutDir ? { checkoutDir } : {}),
+            ...(threadId ? { threadId } : {}),
+            ...(threadRunId ? { threadRunId } : {}),
+            modelSelection: pinnedModelSelection,
+            provider: pinnedModelSelection.provider,
+            model: pinnedModelSelection.model,
+            error: errorMsg,
+          });
+        } catch {
+          // Do not mask primary error if journal write fails.
+        }
+      }
+      throw err;
+    } finally {
+      if (!retainForResume && !cleanedUp && (projectId || checkoutDir)) {
+        let cleanupError: unknown;
+        try {
+          await cleanupCheckerResources(client, journalPath, params.runId, clientRequestId, {
             role,
             briefId: brief.briefId,
             briefSha256: brief.briefSha256,
@@ -1223,9 +1346,137 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
             projectId,
             checkoutDir,
             modelSelection: pinnedModelSelection,
+            shouldJournal: preparedJournaled || startedJournaled,
           });
+          cleanedUp = true;
+        } catch (err) {
+          cleanupError = err;
+        }
+        if (cleanupError) {
+          if (primaryError === undefined) {
+            throw cleanupError;
+          }
+          if (preparedJournaled || startedJournaled) {
+            recordDeferredCheckerCleanup(journalPath, params.runId, clientRequestId, cleanupError, {
+              role,
+              briefId: brief.briefId,
+              briefSha256: brief.briefSha256,
+              requestSha256: brief.requestSha256,
+              baseSha: effectiveBaseSha,
+              commitSha,
+              projectId,
+              checkoutDir,
+              modelSelection: pinnedModelSelection,
+            });
+          }
         }
       }
     }
+  };
+
+  // Fix D (R-P5): advance to a resumed cycle ONLY when this specific checker already exhausted
+  // both capped attempts in the prior cycle and the owner resumed a `checker_runaway` stop.
+  // An innocent sibling still `prepared`/`started` in cycle 0 reattaches cleanly with 0 leaks.
+  const cyclePrefixFor = (c: number): string => (c === 0 ? baseClientRequestId : `${baseClientRequestId}:resumed-${c}`);
+  let activeCycle = 0;
+  if (replayedState) {
+    while (activeCycle < runawayResumptions) {
+      const pfx = cyclePrefixFor(activeCycle);
+      const r1 = replayedState.checkers[pfx];
+      const r2 = replayedState.checkers[`${pfx}:cap-retry-2`];
+      if (r1?.status === "capped" && r2?.status === "capped") {
+        activeCycle += 1;
+      } else {
+        break;
+      }
+    }
+  }
+  const cyclePrefix = cyclePrefixFor(activeCycle);
+  const attempt1Cid = cyclePrefix;
+  const attempt2Cid = `${cyclePrefix}:cap-retry-2`;
+
+  let firstCap: { capKind: CheckerCapKind; threadId: string; capMs: number; elapsedMs: number } | undefined;
+  const existingAttempt1 = lookupExistingChecker(journalPath, attempt1Cid);
+  if (existingAttempt1?.status === "capped") {
+    assertCheckerRecordMatches(
+      existingAttempt1,
+      role,
+      brief.briefSha256,
+      effectiveBaseSha,
+      commitSha,
+      pinnedModelSelection,
+    );
+    if (!existingAttempt1.cleanedUp && (existingAttempt1.projectId || existingAttempt1.checkoutDir)) {
+      try {
+        await cleanupRetainedChecker(client, journalPath, params.runId, attempt1Cid);
+      } catch {
+        // Deferred cleanup failure is already journaled.
+      }
+    }
+    firstCap = {
+      capKind: existingAttempt1.capKind ?? "no_progress",
+      threadId: existingAttempt1.threadId ?? "",
+      capMs: existingAttempt1.capLimitMs ?? (params.noProgressTimeoutMs ?? lock.checkerCaps.noProgressTimeoutMs),
+      elapsedMs: existingAttempt1.capElapsedMs ?? 0,
+    };
+  } else {
+    try {
+      return await runSingleAttempt(attempt1Cid, 1);
+    } catch (err) {
+      if (!(err instanceof CheckerCapExceededError)) {
+        throw err;
+      }
+      firstCap = {
+        capKind: err.capKind,
+        threadId: err.threadId,
+        capMs: err.capMs,
+        elapsedMs: err.elapsedMs,
+      };
+    }
+  }
+
+  const existingAttempt2 = lookupExistingChecker(journalPath, attempt2Cid);
+  if (existingAttempt2?.status === "capped") {
+    assertCheckerRecordMatches(
+      existingAttempt2,
+      role,
+      brief.briefSha256,
+      effectiveBaseSha,
+      commitSha,
+      pinnedModelSelection,
+    );
+    if (!existingAttempt2.cleanedUp && (existingAttempt2.projectId || existingAttempt2.checkoutDir)) {
+      try {
+        await cleanupRetainedChecker(client, journalPath, params.runId, attempt2Cid);
+      } catch {
+        // Deferred cleanup failure is already journaled.
+      }
+    }
+    throw new CheckerRunawayError({
+      role,
+      capKind: existingAttempt2.capKind ?? "no_progress",
+      threadId: existingAttempt2.threadId ?? "",
+      firstThreadId: firstCap.threadId,
+      firstCapKind: firstCap.capKind,
+      capMs: existingAttempt2.capLimitMs ?? firstCap.capMs,
+      elapsedMs: existingAttempt2.capElapsedMs ?? 0,
+    });
+  }
+
+  try {
+    return await runSingleAttempt(attempt2Cid, 2);
+  } catch (err) {
+    if (err instanceof CheckerCapExceededError) {
+      throw new CheckerRunawayError({
+        role,
+        capKind: err.capKind,
+        threadId: err.threadId,
+        firstThreadId: firstCap.threadId,
+        firstCapKind: firstCap.capKind,
+        capMs: err.capMs,
+        elapsedMs: err.elapsedMs,
+      });
+    }
+    throw err;
   }
 }

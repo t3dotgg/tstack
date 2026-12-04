@@ -24,6 +24,13 @@ export const MODEL_FAMILIES = ["anthropic", "openai", "google", "xai"] as const;
 export type ModelFamily = (typeof MODEL_FAMILIES)[number];
 
 export const DEFAULT_REVIEWER_MAX_ROUNDS = 3;
+export const DEFAULT_CHECKER_NO_PROGRESS_TIMEOUT_MS = 900_000; // 15 minutes
+export const DEFAULT_CHECKER_WALL_TIMEOUT_MS = 3_600_000; // 60 minutes
+
+export interface CheckerCapsConfig {
+  readonly noProgressTimeoutMs: number;
+  readonly wallTimeoutMs: number;
+}
 
 export interface RoleLockConfig extends ModelSelection {
   readonly family: ModelFamily;
@@ -33,6 +40,7 @@ export interface RoleLockConfig extends ModelSelection {
 
 export interface LockFile {
   readonly version: 1;
+  readonly checkerCaps: CheckerCapsConfig;
   readonly roles: Readonly<Record<RoleName, RoleLockConfig>>;
 }
 
@@ -136,6 +144,40 @@ function validateRoleConfig(
   };
 }
 
+function validateCheckerCaps(
+  raw: unknown,
+): { readonly ok: true; readonly checkerCaps: CheckerCapsConfig } | { readonly ok: false; readonly errors: ReadonlyArray<string> } {
+  const errors: string[] = [];
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return {
+      ok: false,
+      errors: ["Lock file missing required 'checkerCaps' object (noProgressTimeoutMs, wallTimeoutMs)."],
+    };
+  }
+  const obj = raw as Record<string, unknown>;
+  const noProgress = obj.noProgressTimeoutMs;
+  const wall = obj.wallTimeoutMs;
+  if (typeof noProgress !== "number" || !Number.isInteger(noProgress) || noProgress <= 0) {
+    errors.push("Lock file checkerCaps.noProgressTimeoutMs must be a positive integer.");
+  }
+  if (typeof wall !== "number" || !Number.isInteger(wall) || wall <= 0) {
+    errors.push("Lock file checkerCaps.wallTimeoutMs must be a positive integer.");
+  }
+  if (errors.length === 0 && (noProgress as number) > (wall as number)) {
+    errors.push(
+      `Lock file checkerCaps.noProgressTimeoutMs (${String(noProgress)}) cannot exceed checkerCaps.wallTimeoutMs (${String(wall)}).`,
+    );
+  }
+  if (errors.length > 0) return { ok: false, errors };
+  return {
+    ok: true,
+    checkerCaps: {
+      noProgressTimeoutMs: noProgress as number,
+      wallTimeoutMs: wall as number,
+    },
+  };
+}
+
 export function validateLockFile(
   raw: unknown,
 ): { readonly ok: true; readonly lock: LockFile } | { readonly ok: false; readonly errors: ReadonlyArray<string> } {
@@ -146,6 +188,10 @@ export function validateLockFile(
   const obj = raw as Record<string, unknown>;
   if (obj.version !== 1) {
     errors.push(`Unsupported lock file version '${String(obj.version)}' (expected 1).`);
+  }
+  const capsCheck = validateCheckerCaps(obj.checkerCaps);
+  if (!capsCheck.ok) {
+    errors.push(...capsCheck.errors);
   }
   if (typeof obj.roles !== "object" || obj.roles === null || Array.isArray(obj.roles)) {
     return { ok: false, errors: [...errors, "Lock file missing 'roles' object."] };
@@ -187,8 +233,8 @@ export function validateLockFile(
     errors.push(`Cross-family violation: arbiter and reviewer share family '${roles.reviewer.family}'.`);
   }
 
-  if (errors.length > 0) return { ok: false, errors };
-  return { ok: true, lock: { version: 1, roles } };
+  if (errors.length > 0 || !capsCheck.ok) return { ok: false, errors };
+  return { ok: true, lock: { version: 1, checkerCaps: capsCheck.checkerCaps, roles } };
 }
 
 export function validateLockCapabilities(

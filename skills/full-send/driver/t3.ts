@@ -637,12 +637,74 @@ export class WaitAbortedError extends Error {
   }
 }
 
+export type CheckerCapKind = "no_progress" | "wall_timeout";
+
+export interface CheckerCapExceededErrorInit {
+  readonly capKind: CheckerCapKind;
+  readonly threadId: string;
+  readonly runId?: string;
+  readonly elapsedMs: number;
+  readonly capMs: number;
+  readonly lastItemCount?: number;
+  readonly stage?: string;
+  readonly message?: string;
+}
+
+export class CheckerCapExceededError extends Error {
+  readonly capKind: CheckerCapKind;
+  readonly threadId: string;
+  readonly runId?: string;
+  readonly elapsedMs: number;
+  readonly capMs: number;
+  readonly lastItemCount?: number;
+  readonly stage?: string;
+
+  constructor(init: CheckerCapExceededErrorInit) {
+    const label = init.capKind === "no_progress" ? "no-progress cap" : "wall-time cap";
+    const stageText = init.stage ? ` in stage '${init.stage}'` : "";
+    super(
+      init.message ??
+        `Checker thread '${init.threadId}'${stageText} exceeded ${label} (${init.elapsedMs}ms >= ${init.capMs}ms).`,
+    );
+    this.name = "CheckerCapExceededError";
+    this.capKind = init.capKind;
+    this.threadId = init.threadId;
+    this.runId = init.runId;
+    this.elapsedMs = init.elapsedMs;
+    this.capMs = init.capMs;
+    this.lastItemCount = init.lastItemCount;
+    this.stage = init.stage;
+  }
+}
+
+export async function interruptThread(
+  client: McpToolCaller,
+  params: {
+    readonly threadId: string;
+    readonly reason?: string;
+    readonly stop?: boolean;
+    readonly clientRequestId?: string;
+  },
+): Promise<Record<string, unknown>> {
+  const tid = params.threadId.trim();
+  if (!tid) {
+    throw new Error("interruptThread requires a non-empty threadId.");
+  }
+  return client.callTool("t3_thread_interrupt", {
+    threadId: tid,
+    stop: params.stop ?? true,
+    ...(params.reason ? { reason: params.reason } : {}),
+    ...(params.clientRequestId ? { clientRequestId: params.clientRequestId } : {}),
+  });
+}
+
 export interface ThreadReadInspection {
   readonly pendingRequestCount: number;
   readonly threadStatus?: string;
   readonly runStatus?: string;
   readonly latestRunId?: string;
   readonly activeRunId?: string;
+  readonly itemCount?: number;
   readonly inspected: boolean;
 }
 
@@ -677,6 +739,28 @@ export async function inspectThreadStallState(
     readOptionalTrimmedString(nestedThread?.latestRunId) ?? readOptionalTrimmedString(read.latestRunId);
   const activeRunId =
     readOptionalTrimmedString(nestedThread?.activeRunId) ?? readOptionalTrimmedString(read.activeRunId);
+  const rawItemCount =
+    typeof nestedThread?.itemCount === "number"
+      ? nestedThread.itemCount
+      : typeof read.itemCount === "number"
+        ? read.itemCount
+        : undefined;
+  let itemCount: number | undefined =
+    typeof rawItemCount === "number" && Number.isInteger(rawItemCount) && rawItemCount >= 0
+      ? rawItemCount
+      : undefined;
+  if (itemCount === undefined && Array.isArray(read.items) && read.items.length > 0) {
+    let maxPos = -1;
+    for (const item of read.items) {
+      if (typeof item === "object" && item !== null && !Array.isArray(item)) {
+        const pos = (item as Record<string, unknown>).position;
+        if (typeof pos === "number" && Number.isInteger(pos) && pos > maxPos) {
+          maxPos = pos;
+        }
+      }
+    }
+    if (maxPos >= 0) itemCount = maxPos + 1;
+  }
   let runStatus: string | undefined;
   if (runId) {
     const runLists: ReadonlyArray<unknown> = [
@@ -700,6 +784,7 @@ export async function inspectThreadStallState(
     ...(runStatus ? { runStatus } : {}),
     ...(latestRunId ? { latestRunId } : {}),
     ...(activeRunId ? { activeRunId } : {}),
+    ...(itemCount !== undefined ? { itemCount } : {}),
     inspected: true,
   };
 }
@@ -718,6 +803,15 @@ export interface WaitWithStallDetectionParams {
    * remains an explicit resumable timeout.
    */
   readonly rewaitOnTimeout?: boolean;
+  /**
+   * Fix D (R-P5): optional runaway caps (sourced from lock.json checkerCaps for checkers).
+   * - `noProgressTimeoutMs`: abort with CheckerCapExceededError("no_progress") when no new
+   *   items appear on the thread for this duration.
+   * - `wallTimeoutMs`: abort with CheckerCapExceededError("wall_timeout") when total wait
+   *   wall time reaches this duration regardless of activity.
+   */
+  readonly noProgressTimeoutMs?: number;
+  readonly wallTimeoutMs?: number;
   readonly signal?: AbortSignal;
   readonly now?: () => number;
   readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
@@ -808,15 +902,59 @@ export async function waitWithStallDetection(
   const now = params.now ?? Date.now;
   const sleep = (ms: number): Promise<void> =>
     params.sleep ? params.sleep(ms, params.signal) : sleepWithAbort(ms, params.signal, params.threadId, params.stage);
-  const deadline = now() + totalTimeoutMs;
+  const waitStart = now();
+  const deadline = waitStart + totalTimeoutMs;
+  const wallTimeoutMs = params.wallTimeoutMs;
+  const noProgressTimeoutMs = params.noProgressTimeoutMs;
+  const wallDeadline = wallTimeoutMs !== undefined ? waitStart + wallTimeoutMs : undefined;
+  let lastProgressAt = waitStart;
+  let lastObservedItemCount: number | undefined;
   let activeRunId = readOptionalTrimmedString(params.runId);
   let deadlineBounded = !rewaitOnTimeout;
+
+  const nextCapDeadline = (): number | undefined => {
+    const noProgressDeadline = noProgressTimeoutMs !== undefined ? lastProgressAt + noProgressTimeoutMs : undefined;
+    if (wallDeadline !== undefined && noProgressDeadline !== undefined) {
+      return Math.min(wallDeadline, noProgressDeadline);
+    }
+    return wallDeadline ?? noProgressDeadline;
+  };
+
+  const checkRunawayCaps = (): void => {
+    const currentNow = now();
+    if (wallDeadline !== undefined && wallTimeoutMs !== undefined && currentNow >= wallDeadline) {
+      throw new CheckerCapExceededError({
+        capKind: "wall_timeout",
+        threadId: params.threadId,
+        runId: activeRunId,
+        elapsedMs: currentNow - waitStart,
+        capMs: wallTimeoutMs,
+        lastItemCount: lastObservedItemCount,
+        stage: params.stage,
+      });
+    }
+    if (noProgressTimeoutMs !== undefined && currentNow >= lastProgressAt + noProgressTimeoutMs) {
+      throw new CheckerCapExceededError({
+        capKind: "no_progress",
+        threadId: params.threadId,
+        runId: activeRunId,
+        elapsedMs: currentNow - lastProgressAt,
+        capMs: noProgressTimeoutMs,
+        lastItemCount: lastObservedItemCount,
+        stage: params.stage,
+      });
+    }
+  };
 
   while (true) {
     if (params.signal?.aborted) {
       throw buildWaitAbortedError(params.signal, params.threadId, params.stage);
     }
-    const sliceMs = deadlineBounded ? Math.min(pollCapMs, Math.max(1, deadline - now())) : Math.max(1, pollCapMs);
+    let sliceMs = deadlineBounded ? Math.min(pollCapMs, Math.max(1, deadline - now())) : Math.max(1, pollCapMs);
+    const capDeadline = nextCapDeadline();
+    if (capDeadline !== undefined) {
+      sliceMs = Math.min(sliceMs, Math.max(1, capDeadline - now()));
+    }
     const waitStarted = now();
     const waited = await raceWithAbort(
       client.callTool("t3_thread_wait", {
@@ -899,6 +1037,15 @@ export async function waitWithStallDetection(
       });
     }
 
+    if (inspection.itemCount !== undefined) {
+      if (lastObservedItemCount === undefined) {
+        lastObservedItemCount = inspection.itemCount;
+      } else if (inspection.itemCount > lastObservedItemCount) {
+        lastObservedItemCount = inspection.itemCount;
+        lastProgressAt = now();
+      }
+    }
+
     const hasActiveThreadWork =
       inspection.inspected &&
       (Boolean(inspection.activeRunId) ||
@@ -906,12 +1053,18 @@ export async function waitWithStallDetection(
     const isIdleMissingOutput = untilOutput && effectiveStatus === "completed" && !hasActiveThreadWork;
 
     if (rewaitOnTimeout && !isIdleMissingOutput) {
+      checkRunawayCaps();
       if (elapsedMs < 2_000) {
-        const backoffMs = params.pollBackoffMs ?? Math.min(500, Math.max(10, pollCapMs));
+        const capDead = nextCapDeadline();
+        const remainingCapMs = capDead !== undefined ? Math.max(0, capDead - now()) : undefined;
+        const desiredBackoffMs = params.pollBackoffMs ?? Math.min(500, Math.max(10, pollCapMs));
+        const backoffMs =
+          remainingCapMs !== undefined ? Math.min(remainingCapMs, desiredBackoffMs) : desiredBackoffMs;
         if (backoffMs > 0) {
           await sleep(backoffMs);
         }
       }
+      checkRunawayCaps();
       continue;
     }
 

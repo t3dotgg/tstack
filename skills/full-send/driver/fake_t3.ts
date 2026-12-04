@@ -70,6 +70,7 @@ export interface FakeThreadRecord {
   pendingRequestCount: number;
   status: string;
   transientStatus?: string;
+  itemCountOverride?: number;
   output: unknown;
 }
 
@@ -162,6 +163,12 @@ export interface FakeT3Server {
   readonly projects: ReadonlyMap<string, FakeProjectRecord>;
   readonly createdProjects: ReadonlyArray<FakeProjectRecord>;
   readonly deletedProjectIds: ReadonlyArray<string>;
+  readonly interruptedThreads: ReadonlyArray<{
+    readonly threadId: string;
+    readonly stop?: boolean;
+    readonly reason?: string;
+    readonly clientRequestId?: string;
+  }>;
   readonly handshakeCounts: {
     readonly initialize: number;
     readonly initializedNotification: number;
@@ -171,7 +178,15 @@ export interface FakeT3Server {
   setDefaultOutput(output: unknown): void;
   setOutputHandler(handler?: FakeOutputHandler): void;
   registerProject(project: FakeProjectRecord): void;
-  setThreadState(threadId: string, patch: { readonly pendingRequestCount?: number; readonly status?: string; readonly output?: unknown }): void;
+  setThreadState(
+    threadId: string,
+    patch: {
+      readonly pendingRequestCount?: number;
+      readonly status?: string;
+      readonly itemCount?: number;
+      readonly output?: unknown;
+    },
+  ): void;
   injectFault(toolName: string, fault: FakeFault): void;
   clearFaults(): void;
   stop(): void;
@@ -207,6 +222,12 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
   const createdProjects: FakeProjectRecord[] = [];
   const deletedProjectIds: string[] = [];
   const deletedProjectIdSet = new Set<string>();
+  const interruptedThreads: Array<{
+    readonly threadId: string;
+    readonly stop?: boolean;
+    readonly reason?: string;
+    readonly clientRequestId?: string;
+  }> = [];
   for (const proj of opts.initialProjects ?? []) {
     projects.set(proj.id, proj);
   }
@@ -611,11 +632,13 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
           if (!thread) return toolErr(`Unknown thread '${threadId}'.`);
           const view = typeof args.view === "string" ? args.view : "messages";
           const effectiveStatus = thread.transientStatus ?? thread.status;
+          const itemCount = thread.itemCountOverride ?? thread.activityItems.length;
           const threadMeta = {
             threadId: thread.threadId,
             title: thread.title,
             status: effectiveStatus,
             pendingRequestCount: thread.pendingRequestCount,
+            itemCount,
             latestRunId: thread.runId,
             activeRunId:
               effectiveStatus === "running" || effectiveStatus === "waiting" || effectiveStatus === "starting"
@@ -696,6 +719,25 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
           });
         }
 
+        case "t3_thread_interrupt": {
+          const threadId = String(args.threadId ?? "");
+          const thread = threads.get(threadId);
+          if (!thread) return toolErr(`Unknown thread '${threadId}'.`);
+          interruptedThreads.push({
+            threadId,
+            ...(typeof args.stop === "boolean" ? { stop: args.stop } : {}),
+            ...(typeof args.reason === "string" ? { reason: args.reason } : {}),
+            ...(typeof args.clientRequestId === "string" ? { clientRequestId: args.clientRequestId } : {}),
+          });
+          thread.status = "interrupted";
+          thread.transientStatus = undefined;
+          return ok({
+            threadId: thread.threadId,
+            runId: thread.runId,
+            status: "interrupt_requested",
+          });
+        }
+
         case "t3_project_create": {
           const id = `fake-project-${++projectSeq}`;
           const rec: FakeProjectRecord = {
@@ -747,6 +789,7 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
     projects,
     createdProjects,
     deletedProjectIds,
+    interruptedThreads,
     handshakeCounts,
     setCapabilities(caps) {
       capabilities = structuredClone(caps);
@@ -768,6 +811,7 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
         rec.status = patch.status;
         rec.transientStatus = undefined;
       }
+      if (patch.itemCount !== undefined) rec.itemCountOverride = patch.itemCount;
       if (patch.output !== undefined) rec.output = structuredClone(patch.output);
     },
     injectFault(toolName, fault) {

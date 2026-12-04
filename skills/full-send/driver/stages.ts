@@ -19,7 +19,7 @@ import {
   buildOwnerClarificationsSection,
   verifyBriefIntegrity,
 } from "./brief.ts";
-import { cleanupRetainedChecker, runChecker } from "./checker.ts";
+import { CheckerRunawayError, cleanupRetainedChecker, runChecker } from "./checker.ts";
 import { runJsonProtocolCommand, verifyRunnerShimOnCommit } from "./grader.ts";
 import {
   appendNextJournalEntry,
@@ -91,6 +91,10 @@ export interface RunKeyStageParams {
   readonly builderClaims?: string | ReadonlyArray<string>;
   readonly timeoutMs?: number;
   readonly waitPollTimeoutMs?: number;
+  readonly noProgressTimeoutMs?: number;
+  readonly wallTimeoutMs?: number;
+  readonly now?: () => number;
+  readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly runtimeMode?: "approval-required" | "auto";
   readonly gradeModeOverride?: KeyGradeMode;
   readonly hasCliBaseRunnerOverride?: boolean;
@@ -230,6 +234,10 @@ export interface RunReviewLoopParams extends ReviewRoundContext {
   }) => Promise<ReviewRoundContext | undefined> | ReviewRoundContext | undefined;
   readonly timeoutMs?: number;
   readonly waitPollTimeoutMs?: number;
+  readonly noProgressTimeoutMs?: number;
+  readonly wallTimeoutMs?: number;
+  readonly now?: () => number;
+  readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly runtimeMode?: "approval-required" | "auto";
   readonly extraMaxRounds?: number;
 }
@@ -769,6 +777,10 @@ async function runOneKeyWriter(
     clientRequestId,
     timeoutMs: params.timeoutMs,
     waitPollTimeoutMs: params.waitPollTimeoutMs,
+    noProgressTimeoutMs: params.noProgressTimeoutMs,
+    wallTimeoutMs: params.wallTimeoutMs,
+    now: params.now,
+    sleep: params.sleep,
     signal,
     runtimeMode: params.runtimeMode,
   });
@@ -844,6 +856,10 @@ async function runKeyOracleAuthor(
     clientRequestId,
     timeoutMs: params.timeoutMs,
     waitPollTimeoutMs: params.waitPollTimeoutMs,
+    noProgressTimeoutMs: params.noProgressTimeoutMs,
+    wallTimeoutMs: params.wallTimeoutMs,
+    now: params.now,
+    sleep: params.sleep,
     signal,
     runtimeMode: params.runtimeMode,
     baseOnly: true,
@@ -853,13 +869,19 @@ async function runKeyOracleAuthor(
   return checked.output as KeyOracleAuthorOutput;
 }
 
+function findCheckerCidsForBaseCid(state: ReplayedRunState, baseCid: string): string[] {
+  return Object.keys(state.checkers).filter((cid) => cid === baseCid || cid.startsWith(`${baseCid}:`));
+}
+
 function getPairPermanentFailureFlags(
   journalPath: string,
   cids: readonly [string, string],
 ): readonly [boolean, boolean] {
   const state = readJournalStateIfPresent(journalPath);
   if (!state) return [false, false];
-  return [state.checkers[cids[0]]?.status === "failed", state.checkers[cids[1]]?.status === "failed"];
+  const hasFailed = (baseCid: string): boolean =>
+    findCheckerCidsForBaseCid(state, baseCid).some((cid) => state.checkers[cid]?.status === "failed");
+  return [hasFailed(cids[0]), hasFailed(cids[1])];
 }
 
 async function retryDeferredCheckerCleanups(
@@ -882,9 +904,12 @@ async function cleanupPairIfAttemptPermanentlyFailed(
   runId: string,
   cids: readonly [string, string],
 ): Promise<void> {
+  const state = readJournalStateIfPresent(journalPath);
+  if (!state) return;
   const [aFailed, bFailed] = getPairPermanentFailureFlags(journalPath, cids);
   if (!aFailed && !bFailed) return;
-  await Promise.allSettled(cids.map((cid) => cleanupRetainedChecker(client, journalPath, runId, cid)));
+  const allCids = [...findCheckerCidsForBaseCid(state, cids[0]), ...findCheckerCidsForBaseCid(state, cids[1])];
+  await Promise.allSettled(allCids.map((cid) => cleanupRetainedChecker(client, journalPath, runId, cid)));
 }
 
 /**
@@ -924,11 +949,16 @@ async function runKeyWriterPairInParallel<T>(
   if (resB.status === "rejected") errors.push(resB.reason);
   const tokenErr = errors.find((e) => e instanceof TokenExpiredError);
   const hardErr = errors.find(
-    (e) => !(e instanceof ThreadStalledError) && !(e instanceof WaitAbortedError) && !(e instanceof TokenExpiredError),
+    (e) =>
+      !(e instanceof ThreadStalledError) &&
+      !(e instanceof CheckerRunawayError) &&
+      !(e instanceof WaitAbortedError) &&
+      !(e instanceof TokenExpiredError),
   );
+  const runawayErr = errors.find((e) => e instanceof CheckerRunawayError);
   const stallErr = errors.find((e) => e instanceof ThreadStalledError);
   const winningErr =
-    permErrors.length > 0 ? permErrors[0] : (tokenErr ?? hardErr ?? stallErr ?? errors[0]);
+    permErrors.length > 0 ? permErrors[0] : (tokenErr ?? hardErr ?? runawayErr ?? stallErr ?? errors[0]);
   try {
     await opts.reconcileAfterError();
   } catch {
@@ -1161,6 +1191,10 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
       clientRequestId: arbClientRequestId,
       timeoutMs: params.timeoutMs,
       waitPollTimeoutMs: params.waitPollTimeoutMs,
+      noProgressTimeoutMs: params.noProgressTimeoutMs,
+      wallTimeoutMs: params.wallTimeoutMs,
+      now: params.now,
+      sleep: params.sleep,
       runtimeMode: params.runtimeMode,
       baseOnly: true,
       outputSchemaOverride: getKeyArbitrationOutputSchema(),
@@ -1914,6 +1948,10 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
         clientRequestId: `fullsend:${params.runId}:review:round-${round}:${currentHeadSha}`,
         timeoutMs: params.timeoutMs,
         waitPollTimeoutMs: params.waitPollTimeoutMs,
+        noProgressTimeoutMs: params.noProgressTimeoutMs,
+        wallTimeoutMs: params.wallTimeoutMs,
+        now: params.now,
+        sleep: params.sleep,
         runtimeMode: params.runtimeMode,
       });
 

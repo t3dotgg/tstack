@@ -130,6 +130,7 @@ The driver stops cleanly (`status: "stopped"`, exit code `2`), leaves any opened
 - **Transient / external stops (resume bare with `fullsend resume <run-id>`):**
   - `stalled_on_approval`: approve or answer the pending prompt in T3 Code, then run `fullsend resume <run-id>`.
   - `wait_timeout`: in `--mode full`, per-wait timeouts act as polling intervals and **automatically re-wait** while the thread is still working (with `pendingRequestCount === 0`), while preserving a resumable `wait_timeout` stop if a run completes without submitting required structured output and the thread is idle. In `--mode skeleton`, a non-approval wait timeout exits `1` as `failed` and remains resumable via `fullsend resume`.
+  - `checker_runaway`: checkers enforce two runaway caps from `lock.json` (`checkerCaps.noProgressTimeoutMs`: 15 minutes with no new timeline items; `checkerCaps.wallTimeoutMs`: 60 minutes wall time). On the first cap hit, the driver interrupts that checker's thread by its own `threadId` only (`t3_thread_interrupt`), cleans up its temp project/checkout, records `checker_capped`, and retries once on a fresh thread. A second cap hit interrupts and cleans up the retry thread and stops cleanly with `checker_runaway`; inspect and run `fullsend resume <run-id>`.
   - `approval_required`: approve the PR on GitHub, then run `fullsend resume <run-id>`.
   - `token_expired`: re-authenticate headless T3 credentials, then run `fullsend resume <run-id>`.
   - `ci_wait_timeout` / `github_api_error`: retry CI polling and merge via `fullsend resume <run-id>`.

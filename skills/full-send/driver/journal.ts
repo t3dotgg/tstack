@@ -83,6 +83,7 @@ export type JournalEventType =
   | "checker_started"
   | "checker_completed"
   | "checker_failed"
+  | "checker_capped"
   | "checker_cleaned_up"
   | "checker_cleanup_deferred"
   | "key_stage_decided"
@@ -189,13 +190,19 @@ export interface CheckerRunRecord {
   readonly modelSelection?: ModelSelection;
   readonly provider?: string;
   readonly model?: string;
-  readonly status: "prepared" | "started" | "completed" | "failed";
+  readonly status: "prepared" | "started" | "completed" | "failed" | "capped";
   readonly cleanedUp: boolean;
   readonly startedSeq: number;
   readonly completedSeq?: number;
   readonly output?: unknown;
   readonly error?: string;
   readonly cleanupDeferredError?: string;
+  readonly capKind?: "no_progress" | "wall_timeout";
+  readonly capAttempt?: number;
+  readonly capElapsedMs?: number;
+  readonly capLimitMs?: number;
+  readonly interrupted?: boolean;
+  readonly interruptError?: string;
 }
 
 export type KeyStageDecision =
@@ -685,6 +692,7 @@ const VALID_EVENT_TYPES = new Set<string>([
   "checker_started",
   "checker_completed",
   "checker_failed",
+  "checker_capped",
   "checker_cleaned_up",
   "checker_cleanup_deferred",
   "key_stage_decided",
@@ -1069,6 +1077,12 @@ function mergeCheckerRecord(
       ...(prev?.completedSeq !== undefined ? { completedSeq: prev.completedSeq } : {}),
       ...(prev?.output !== undefined ? { output: prev.output } : {}),
       ...(prev?.error !== undefined ? { error: prev.error } : {}),
+      ...(prev?.capKind ? { capKind: prev.capKind } : {}),
+      ...(prev?.capAttempt !== undefined ? { capAttempt: prev.capAttempt } : {}),
+      ...(prev?.capElapsedMs !== undefined ? { capElapsedMs: prev.capElapsedMs } : {}),
+      ...(prev?.capLimitMs !== undefined ? { capLimitMs: prev.capLimitMs } : {}),
+      ...(prev?.interrupted !== undefined ? { interrupted: prev.interrupted } : {}),
+      ...(prev?.interruptError ? { interruptError: prev.interruptError } : {}),
     };
   }
 
@@ -1105,8 +1119,16 @@ function mergeCheckerRecord(
         ? "started"
         : entry.type === "checker_completed"
           ? "completed"
-          : "failed";
-  const isTerminal = status === "completed" || status === "failed";
+          : entry.type === "checker_capped"
+            ? "capped"
+            : "failed";
+  const isTerminal = status === "completed" || status === "failed" || status === "capped";
+  const capKind = p.capKind === "no_progress" || p.capKind === "wall_timeout" ? p.capKind : prev?.capKind;
+  const capAttempt = typeof p.attempt === "number" && Number.isInteger(p.attempt) ? p.attempt : prev?.capAttempt;
+  const capElapsedMs = typeof p.elapsedMs === "number" ? p.elapsedMs : prev?.capElapsedMs;
+  const capLimitMs = typeof p.capMs === "number" ? p.capMs : prev?.capLimitMs;
+  const interrupted = typeof p.interrupted === "boolean" ? p.interrupted : prev?.interrupted;
+  const interruptError = typeof p.interruptError === "string" ? p.interruptError : prev?.interruptError;
   return {
     role: str("role", prev?.role ?? "")!,
     briefId: str("briefId", prev?.briefId ?? "")!,
@@ -1127,7 +1149,13 @@ function mergeCheckerRecord(
     startedSeq: prev?.startedSeq ?? entry.seq,
     ...(isTerminal ? { completedSeq: entry.seq } : {}),
     ...(status === "completed" ? { output: p.output } : {}),
-    ...(status === "failed" ? { error: str("error", "checker failed") } : {}),
+    ...(status === "failed" || status === "capped" ? { error: str("error", "checker failed") } : {}),
+    ...(capKind ? { capKind } : {}),
+    ...(capAttempt !== undefined ? { capAttempt } : {}),
+    ...(capElapsedMs !== undefined ? { capElapsedMs } : {}),
+    ...(capLimitMs !== undefined ? { capLimitMs } : {}),
+    ...(interrupted !== undefined ? { interrupted } : {}),
+    ...(interruptError ? { interruptError } : {}),
   };
 }
 
@@ -1810,6 +1838,7 @@ export function replayJournal(journalPath: string): ReplayResult {
       case "checker_started":
       case "checker_completed":
       case "checker_failed":
+      case "checker_capped":
       case "checker_cleaned_up":
       case "checker_cleanup_deferred": {
         const clientRequestId = typeof p.clientRequestId === "string" ? p.clientRequestId : entry.transitionId;

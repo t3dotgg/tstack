@@ -5567,4 +5567,111 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       expect(calls).toEqual(["t3_thread_wait", "t3_thread_read", "t3_thread_wait"]);
     }
   });
+
+  test("Fix D (R-P5): runaway reviewer caps interrupt own thread twice, stop pipeline with checker_runaway, and resume cleanly to merge", async () => {
+    const caseDir = join(tmpDir, "fix-d-pipeline-runaway");
+    const repoDir = join(caseDir, "repo");
+    const stateDir = join(caseDir, "state");
+    const baseSha = initGitRepo(repoDir);
+    runGit(["checkout", "-b", "feat/fixd-runaway"], repoDir);
+    const sha1 = commitFile(repoDir, "README.md", "docs update for fix d\n", "docs update");
+    const mergeSha = "d".repeat(40);
+    const prClient = new FakePrClient();
+    const mergeRunner: MergeRunner = {
+      async mergePr(input) {
+        if (prClient.pr) {
+          prClient.pr = { ...prClient.pr, state: "MERGED", mergeCommitSha: mergeSha };
+        }
+        return { merged: true, mergeCommitSha: mergeSha, method: input.method, alreadyMerged: false };
+      },
+    };
+
+    let nowMs = 1_800_000_000_000;
+    const fake = startFakeT3Server({
+      requireRegisteredProject: true,
+      outputHandler: (args) => {
+        const title = String(args.title ?? "");
+        if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+          return { status: "no_contract", oracle_command: null, rules: [], reason: "Docs-only edit." };
+        }
+        if (title.startsWith("fullsend-build-")) {
+          return { head_sha: sha1, branch: "feat/fixd-runaway", claims: ["Updated README"], grade_runner: null };
+        }
+        if (title.includes("reviewer")) {
+          return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: sha1, findings: [] };
+        }
+        return {};
+      },
+    });
+    try {
+      fake.registerProject({ id: "proj-fixd", title: "fixd", workspaceRoot: repoDir });
+      // Force BOTH reviewer attempts to hang with wait_timeout (advancing virtual clock on every wait).
+      fake.injectFault("t3_thread_wait", {
+        kind: "wait_timeout",
+        remaining: 100,
+        match: (args, thread) => {
+          if (thread?.title.includes("reviewer")) {
+            nowMs += Number(args.timeoutMs ?? 25);
+            return true;
+          }
+          return false;
+        },
+      });
+      const init = initializeRun({
+        requestBytes: Buffer.from("Update README wording.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/tstack",
+        baseSha,
+        baseBranch: "main",
+        proofCommands: ["true"],
+        projectId: "proj-fixd",
+        stateDir,
+        mcpUrl: fake.mcpUrl,
+        mode: "full",
+      });
+      const opts = {
+        stateDir,
+        mcpUrl: fake.mcpUrl,
+        token: fake.token,
+        issueFiler: new InMemoryIssueFiler(),
+        prClient,
+        mergeRunner,
+        pushBranch: () => undefined,
+        proofRunner: () => ({ passed: true, commands: ["true"], summary: "ok" }),
+        sweepRunner: () => ({ status: "skipped" as const, reason: "no contract" }),
+        integrityScanner: () => ({ flags: [] }),
+        waitPollTimeoutMs: 25,
+        checkerNoProgressTimeoutMs: 60,
+        checkerWallTimeoutMs: 120,
+        nowMsFn: () => nowMs,
+        sleepMsFn: async (ms: number) => {
+          nowMs += ms;
+        },
+        ciPollIntervalMs: 0,
+      };
+      const stopped = await runPipeline(init.runId, opts);
+      expect(stopped.status).toBe("stopped");
+      expect(stopped.runStopped?.stage).toBe("review");
+      expect(stopped.runStopped?.stopReason).toBe("checker_runaway");
+      expect(stopped.runStopped?.question).toMatch(/Checker 'reviewer' hit runaway cap twice/u);
+      const reviewerThreads = fake.launchedThreads.filter((t) => t.title.includes("reviewer"));
+      expect(reviewerThreads).toHaveLength(2);
+      expect(fake.interruptedThreads.map((i) => ({ threadId: i.threadId, stop: i.stop }))).toEqual([
+        { threadId: reviewerThreads[0]!.threadId, stop: true },
+        { threadId: reviewerThreads[1]!.threadId, stop: true },
+      ]);
+      // Only the registered app project remains; both capped reviewer temp projects were cleaned up.
+      expect([...fake.projects.keys()]).toEqual(["proj-fixd"]);
+
+      // Clear the hang and resume -> records stop_resumed, runs reviewer on fresh resumed cycle, and merges cleanly!
+      fake.clearFaults();
+      const resumed = await runPipeline(init.runId, opts);
+      expect(resumed.status).toBe("completed");
+      expect(resumed.merge?.mergeCommitSha).toBe(mergeSha);
+      expect(resumed.stopResumptions.map((r) => r.stopReason)).toEqual(["checker_runaway"]);
+      expect(fake.launchedThreads.filter((t) => t.title.includes("reviewer"))).toHaveLength(3);
+    } finally {
+      fake.stop();
+    }
+  });
 });
