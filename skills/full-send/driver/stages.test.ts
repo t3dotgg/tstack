@@ -3561,11 +3561,17 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
       // (NOT 1_100 + 120 = 1_220!), interrupt attempt 1, and complete on fresh attempt 2!
       nowMs = 1_100;
       fake.setThreadState(bThreadId, { status: "completed", pendingRequestCount: 0 });
+      let resolveBDone!: () => void;
+      const bDone = new Promise<void>((resolve) => {
+        resolveBDone = resolve;
+      });
       const phase2Client: McpToolCaller = {
         async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
           const tid = String(args.threadId ?? "");
           const thread = fake.launchedThreads.find((t) => t.threadId === tid);
           if (name === "t3_thread_wait" && thread?.title.includes("key_writer_a") && !thread.title.endsWith("-a2")) {
+            // Let B finish at t=1_100 (< 1_120) before A's final 20ms wait advances virtual clock to 1_120.
+            await bDone;
             aItems += 1;
             fake.setThreadState(tid, { itemCount: aItems });
             nowMs += Number(args.timeoutMs ?? 20);
@@ -3573,7 +3579,14 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
           if (name === "t3_thread_interrupt") {
             interruptTimes.push(nowMs);
           }
-          return rawClient.callTool<T>(name, args);
+          const res = await rawClient.callTool<T>(name, args);
+          if (name === "t3_project_delete") {
+            const pid = String(args.projectId ?? "");
+            if (fake.launchedThreads.some((t) => t.projectId === pid && t.threadId === bThreadId)) {
+              resolveBDone();
+            }
+          }
+          return res;
         },
       };
       const done = await runKeyStage({

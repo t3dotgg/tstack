@@ -2664,6 +2664,168 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
             }),
           ).rejects.toThrow(CheckerCapCleanupError);
           expect(fakeT3.launchedThreads.length).toBe(launchesBeforeCycleAdvance);
+
+          // R7 #1: Lost launch reply (`drop_after_launch`) at t=60_000 recovered at t=60_080 MUST preserve
+          // waitStartedAtMs=60_000 and hit wall_timeout at exact t=60_120 (NOT 60_080 + 120 = 60_200)!
+          let r7Now = 60_000;
+          let r7Items = 1;
+          const r7InterruptTimes: number[] = [];
+          const r7Brief = assembleBrief({
+            runDir: run.runDir,
+            expectedRequestSha256: run.requestSha256,
+            role: "reviewer",
+            briefId: "fixd-r7-lost-launch-wall",
+            baseSha,
+            headSha,
+          });
+          const r7Cid1 = "fullsend:fs-fixd-caps:checker:reviewer:fixd-r7-lost-launch-wall";
+          fakeT3.injectFault("t3_thread_launch", {
+            kind: "drop_after_launch",
+            status: 502,
+            remaining: 1,
+            match: (args) => String(args.title ?? "").includes("fixd-r7-lost-launch-wall"),
+          });
+          await expect(
+            runChecker({
+              runId: "fs-fixd-caps",
+              runDir: run.runDir,
+              repoRoot: repoDir,
+              role: "reviewer",
+              commitSha: headSha,
+              baseSha,
+              brief: r7Brief,
+              lock,
+              capabilities: DEFAULT_FAKE_CAPABILITIES,
+              client: rawClient,
+              clientRequestId: r7Cid1,
+              waitPollTimeoutMs: 20,
+              noProgressTimeoutMs: 200,
+              wallTimeoutMs: 120,
+              now: () => r7Now,
+            }),
+          ).rejects.toThrow(/502/u);
+          expect(replayJournal(run.journalPath).state.checkers[r7Cid1]?.waitStartedAtMs).toBe(60_000);
+
+          // Recover 80ms later: ONLY 40ms of original 120ms wall budget remains (deadline = 60_120)!
+          r7Now = 60_080;
+          fakeT3.injectFault("t3_thread_wait", {
+            kind: "wait_timeout",
+            remaining: 20,
+            match: (_args, thread) =>
+              Boolean(thread?.title.includes("fixd-r7-lost-launch-wall") && !thread.title.endsWith("-a2")),
+          });
+          const r7Client: McpToolCaller = {
+            async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
+              const tid = String(args.threadId ?? "");
+              const thread = fakeT3.launchedThreads.find((t) => t.threadId === tid);
+              if (name === "t3_thread_wait" && thread?.title.includes("fixd-r7-lost-launch-wall") && !thread.title.endsWith("-a2")) {
+                r7Items += 1;
+                fakeT3.setThreadState(tid, { itemCount: r7Items });
+                r7Now += Number(args.timeoutMs ?? 20);
+              }
+              if (name === "t3_thread_interrupt") {
+                r7InterruptTimes.push(r7Now);
+              }
+              return rawClient.callTool<T>(name, args);
+            },
+          };
+          const r7Res = await runChecker({
+            runId: "fs-fixd-caps",
+            runDir: run.runDir,
+            repoRoot: repoDir,
+            role: "reviewer",
+            commitSha: headSha,
+            baseSha,
+            brief: r7Brief,
+            lock,
+            capabilities: DEFAULT_FAKE_CAPABILITIES,
+            client: r7Client,
+            clientRequestId: r7Cid1,
+            waitPollTimeoutMs: 20,
+            noProgressTimeoutMs: 200,
+            wallTimeoutMs: 120,
+            now: () => r7Now,
+            sleep: async (ms) => {
+              r7Now += ms;
+            },
+          });
+          expect(r7Res.clientRequestId).toBe(`${r7Cid1}:cap-retry-2`);
+          expect(r7InterruptTimes).toEqual([60_120]);
+          expect(replayJournal(run.journalPath).state.checkers[r7Cid1]?.capKind).toBe("wall_timeout");
+          expect(replayJournal(run.journalPath).state.checkers[r7Cid1]?.capElapsedMs).toBe(120);
+
+          // R7 #2: Second-cap stop with failed interrupt + failed delete reports pending cleanup in question
+          // instead of falsely claiming both threads were cleaned up, while preserving both cap labels & thread IDs!
+          let r7pNow = 65_000;
+          const r7pBrief = assembleBrief({
+            runDir: run.runDir,
+            expectedRequestSha256: run.requestSha256,
+            role: "reviewer",
+            briefId: "fixd-r7-second-cap-cleanup-pending",
+            baseSha,
+            headSha,
+          });
+          const r7pCid1 = "fullsend:fs-fixd-caps:checker:reviewer:fixd-r7-second-cap-cleanup-pending";
+          fakeT3.injectFault("t3_thread_wait", {
+            kind: "wait_timeout",
+            remaining: 50,
+            match: (_args, thread) => Boolean(thread?.title.includes("fixd-r7-second-cap-cleanup-pending")),
+          });
+          const r7pClient: McpToolCaller = {
+            async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
+              const tid = String(args.threadId ?? "");
+              const thread = fakeT3.launchedThreads.find((t) => t.threadId === tid);
+              if (name === "t3_thread_wait") {
+                r7pNow += Number(args.timeoutMs ?? 25);
+              }
+              if (name === "t3_thread_interrupt" && thread?.title.endsWith("-a2")) {
+                return { threadId: tid, runId: "r-a2", status: "interrupt_requested" } as T;
+              }
+              if (name === "t3_project_delete") {
+                const pid = String(args.projectId ?? "");
+                if (fakeT3.launchedThreads.some((t) => t.projectId === pid && t.title.includes("fixd-r7-second-cap-cleanup-pending") && t.title.endsWith("-a2"))) {
+                  throw new Error("a2 delete outage");
+                }
+              }
+              return rawClient.callTool<T>(name, args);
+            },
+          };
+          let r7pErr: unknown;
+          try {
+            await runChecker({
+              runId: "fs-fixd-caps",
+              runDir: run.runDir,
+              repoRoot: repoDir,
+              role: "reviewer",
+              commitSha: headSha,
+              baseSha,
+              brief: r7pBrief,
+              lock,
+              capabilities: DEFAULT_FAKE_CAPABILITIES,
+              client: r7pClient,
+              clientRequestId: r7pCid1,
+              waitPollTimeoutMs: 25,
+              noProgressTimeoutMs: 60,
+              wallTimeoutMs: 500,
+              now: () => r7pNow,
+              sleep: async (ms) => {
+                r7pNow += ms;
+              },
+            });
+          } catch (err) {
+            r7pErr = err;
+          }
+          expect(r7pErr).toBeInstanceOf(CheckerRunawayError);
+          const r7pRunaway = r7pErr as CheckerRunawayError;
+          expect(r7pRunaway.cleanupPending).toBe(true);
+          expect(r7pRunaway.question).toContain("still pending on T3 Code");
+          expect(r7pRunaway.question).not.toContain("Both threads were interrupted by thread ID and cleaned up.");
+          expect(r7pRunaway.question).toContain(`attempt 1: no-progress cap on thread '${r7pRunaway.firstThreadId}'`);
+          expect(r7pRunaway.question).toContain(`attempt 2: no-progress cap on thread '${r7pRunaway.threadId}'`);
+          // Clean up attempt 2's stranded project so bystander invariant stays clean for subsequent assertions.
+          const { reconcileAllPendingCappedCheckers } = await import("./checker.ts");
+          await reconcileAllPendingCappedCheckers(rawClient, run.journalPath, "fs-fixd-caps");
+          expect([...fakeT3.projects.keys()]).toEqual([bystanderProj.id]);
         }
 
         // S1d (R2 #2): Wall deadline beats stalled_on_approval AND covers paginated verifySingleAcceptedSubmission reads!
