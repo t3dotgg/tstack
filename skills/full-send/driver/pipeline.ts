@@ -6,6 +6,7 @@ import {
   assembleBrief,
   buildLockedEntryPointBuilderSection,
   buildOwnerClarificationsSection,
+  writeSharedContractBrief,
 } from "./brief.ts";
 import {
   CheckerCapCleanupError,
@@ -151,6 +152,7 @@ export interface BuildContext {
   readonly client: McpToolCaller;
   readonly existingThreadId?: string;
   readonly existingThreadRunId?: string;
+  readonly runtimeMode?: "auto" | "full-access";
   readonly lockedKeySpec?: LockedKeySpecRecord;
   readonly ownerClarifications?: ReadonlyArray<string>;
   readonly waitPollTimeoutMs?: number;
@@ -181,6 +183,7 @@ export interface PipelineFixContext {
   readonly clientRequestId?: string;
   readonly existingThreadId?: string;
   readonly existingThreadRunId?: string;
+  readonly runtimeMode?: "auto" | "full-access";
   readonly lockedKeySpec?: LockedKeySpecRecord;
   readonly waitPollTimeoutMs?: number;
   readonly onDispatched?: (info: { readonly threadId: string; readonly threadRunId?: string }) => void;
@@ -273,6 +276,7 @@ export interface GateRecordContext {
   readonly headSha: string;
   readonly prNumber?: number;
   readonly requestPath?: string;
+  readonly sharedFiles?: ReadonlyArray<string>;
   readonly lock: LockFile;
   readonly state: ReplayedRunState;
 }
@@ -533,7 +537,7 @@ async function runDefaultT3Build(ctx: BuildContext): Promise<BuildOutput> {
       projectId: ctx.projectId,
       modelSelection: ctx.lock.roles.builder,
       clientRequestId,
-      runtimeMode: "auto",
+      runtimeMode: ctx.runtimeMode ?? "full-access",
       workspaceStrategy: { type: "root" },
       outputSchema: BUILD_OUTPUT_SCHEMA,
       message: prompt,
@@ -1031,6 +1035,15 @@ export class ShellGateRecorder implements GateRecorder {
       }
       if (gradeMode === "oracle-grade" && ctx.requestPath?.trim()) {
         akArgs.push("--request-file", ctx.requestPath.trim());
+      }
+      if (gradeMode === "oracle-grade" && ctx.sharedFiles && ctx.sharedFiles.length > 0) {
+        const seenShared = new Set<string>(ctx.requestPath?.trim() ? [ctx.requestPath.trim()] : []);
+        for (const rawShared of ctx.sharedFiles) {
+          const trimmed = rawShared.trim();
+          if (!trimmed || seenShared.has(trimmed)) continue;
+          seenShared.add(trimmed);
+          akArgs.push("--shared-file", trimmed);
+        }
       }
       const requiredRules =
         plan && plan.requiredRules.length > 0
@@ -2187,6 +2200,9 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
               }
               const files = reqOpts?.oracleFiles ?? effectiveOracleFiles;
               const resPath = reqOpts?.resolutionsPath ?? existingResolutionsPath;
+              const sharedFiles = keyStage.lockedSpec
+                ? [writeSharedContractBrief(runPaths.runDir, keyStage.lockedSpec)]
+                : undefined;
               return {
                 runId,
                 repoRoot,
@@ -2199,6 +2215,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                 ...(reqOpts?.seed ? { seed: reqOpts.seed } : {}),
                 ...(resPath ? { resolutionsPath: resPath } : {}),
                 requestPath: runPaths.requestPath,
+                ...(sharedFiles ? { sharedFiles } : {}),
                 trackedFiles: listExistingChangedFiles(repoRoot, baseSha, headSha),
                 attempt,
               };
@@ -3579,6 +3596,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           client,
           existingThreadId,
           existingThreadRunId,
+          runtimeMode: replay.state.pipelineMode === "full" ? "full-access" : "auto",
           ...(replay.state.keyStage?.lockedSpec ? { lockedKeySpec: replay.state.keyStage.lockedSpec } : {}),
           ...(buildOwnerClarifications.length > 0 ? { ownerClarifications: buildOwnerClarifications } : {}),
           ...(opts.waitPollTimeoutMs !== undefined ? { waitPollTimeoutMs: opts.waitPollTimeoutMs } : {}),
@@ -4258,6 +4276,9 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
               if (effectiveGateRecorder && replay.state.gateReceipts?.headSha !== currentHeadSha) {
                 const { preflight } = await ensureMcp("merge");
                 const latestState = replayJournal(runPaths.journalPath).state;
+                const sharedFiles = latestState.keyStage?.lockedSpec
+                  ? [writeSharedContractBrief(runPaths.runDir, latestState.keyStage.lockedSpec)]
+                  : undefined;
                 const receipts = await effectiveGateRecorder.recordAll({
                   runId,
                   repoRoot,
@@ -4267,6 +4288,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                   headSha: currentHeadSha,
                   prNumber: prRec.number,
                   requestPath: runPaths.requestPath,
+                  ...(sharedFiles ? { sharedFiles } : {}),
                   lock: preflight.lock!,
                   state: latestState,
                 });
@@ -4378,6 +4400,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           threadId: err.threadId,
           ...(err.runId ? { threadRunId: err.runId } : {}),
           pendingRequestCount: err.pendingRequestCount,
+          ...(err.pendingRequests && err.pendingRequests.length > 0 ? { pendingRequests: err.pendingRequests } : {}),
           ...(err.threadStatus ? { threadStatus: err.threadStatus } : {}),
         });
       }

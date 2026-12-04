@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { assembleBrief } from "./brief.ts";
+import { assembleBrief, SHARED_RUNNER_PROTOCOL_SNIPPET } from "./brief.ts";
 import {
   CHECKER_NO_OUTPUT_REPAIR_PROMPT,
   CheckerNoOutputError,
@@ -38,6 +38,7 @@ import { CHECKER_ROLES, computeOracleDisagreementId, getCheckerOutputSchema } fr
 import {
   CheckerCapExceededError,
   classifyThreadInspectionIdleState,
+  getFileModeOctal,
   McpClient,
   ThreadStalledError,
   TokenExpiredError,
@@ -8754,6 +8755,374 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         expect(skipConflictRes.exitCode).toBe(2);
         expect(skipConflictRes.stderr.toString("utf8").trim()).toBe("gate: pass either --skip-reason or grading flags, not both");
       }
+    } finally {
+      fakeT3.stop();
+    }
+  });
+
+  test("Batch PR 2 (Group 1b): driver writes shared-brief.md (0600) and forwards --shared-file alongside --request-file through grader and gate, with gate mode/empty/skip guards", async () => {
+    const caseDir = join(tmpDir, "batch2-shared-file-wiring");
+    const repoDir = join(caseDir, "repo");
+    const baseSha = initGitRepo(repoDir);
+    runGit(["checkout", "-b", "feat/batch2-shared-file"], repoDir);
+    const runnerScript = [
+      "import json, sys",
+      "cases = json.loads(sys.stdin.read())['cases']",
+      "print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': c['input']['x'] + 1} for c in cases]}))",
+    ].join("\n");
+    const headSha = commitFile(repoDir, "runner.py", `${runnerScript}\n`, "add runner");
+    const mergeSha = "e".repeat(40);
+    const stateDir = join(caseDir, "state");
+
+    const keytoolLogPath = join(caseDir, "keytool_shared_calls.jsonl");
+    const fakeKeytoolPath = join(caseDir, "fake_keytool_shared.py");
+    const fakeKeytoolSrc = [
+      "import json, sys",
+      "args = sys.argv[1:]",
+      "def get_one(flag):",
+      "    return args[args.index(flag) + 1] if flag in args else ''",
+      "def get_all(flag):",
+      "    return [args[i + 1] for i, a in enumerate(args) if a == flag and i + 1 < len(args)]",
+      "req_file = get_one('--request-file')",
+      "shared_files = get_all('--shared-file')",
+      "sha = get_one('--commit-sha')",
+      "with open(" + JSON.stringify(keytoolLogPath) + ", 'a') as lf:",
+      "    lf.write(json.dumps({'subcommand': args[0] if args else '', 'request_file': req_file, 'shared_files': shared_files}) + '\\n')",
+      "print(json.dumps({'accepted': True, 'commit_sha': sha, 'inputs_sha256': 'a' * 64, 'key_sha256': 'b' * 64, 'draw_seed': 'seed-shared', 'failing_rules': [], 'canary_leaked': False}))",
+    ].join("\n");
+    writeFileSync(fakeKeytoolPath, `${fakeKeytoolSrc}\n`, "utf8");
+
+    const fakeGhPath = join(caseDir, "fake-gh.py");
+    writeFileSync(
+      fakeGhPath,
+      [
+        "#!/usr/bin/env python3",
+        "import json",
+        `print(json.dumps({"number": 2, "baseRefName": "main", "baseRefOid": ${JSON.stringify(baseSha)}, "headRefOid": ${JSON.stringify(headSha)}, "headRefName": "feat/batch2-shared-file"}))`,
+      ].join("\n") + "\n",
+      { mode: 0o700 },
+    );
+    chmodSync(fakeGhPath, 0o700);
+    const fakeGateEnv = { ...process.env, TSTACK_ANSWER_KEY_TOOL: fakeKeytoolPath, TSTACK_GH: fakeGhPath };
+
+    const specOut = {
+      status: "contract" as const,
+      oracle_command: null,
+      grade_mode: "oracle-grade" as const,
+      entry_point: {
+        kind: "function" as const,
+        name: "inc_x",
+        signature: "inc_x(x: int) -> int",
+        input_schema: '{"x": int}',
+        output_schema: "int",
+      },
+      rules: ["R1"],
+      public_fixtures: [{ layer: "unit", rule: "R1", input_json: JSON.stringify({ x: 4 }) }],
+      base_runner: null,
+      reason: "Contract.",
+    };
+    const genSrc = [
+      "import argparse, json",
+      "ap = argparse.ArgumentParser(); ap.add_argument('--seed', required=True); ap.add_argument('--attempt', required=True); ap.parse_args()",
+      "print(json.dumps({'cases': [{'layer': 'unit', 'rule': 'R1', 'input': {'x': 5}}]}))",
+    ].join("\n");
+    const oracleSrc = [
+      "import json, sys",
+      "cases = json.loads(sys.stdin.read())['cases']",
+      "print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': c['input']['x'] + 1} for c in cases]}))",
+    ].join("\n");
+    const fakeT3 = startFakeT3Server({
+      requireRegisteredProject: true,
+      outputHandler: (args) => {
+        const title = String(args.title ?? "");
+        const msg = String(args.message ?? "");
+        if (msg.includes("Phase 4b: Executable Oracle")) {
+          return { language: "python3", oracle_source: oracleSrc, input_gen_source: genSrc, reason: "oracle" };
+        }
+        if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+          return specOut;
+        }
+        return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: headSha, findings: [] };
+      },
+    });
+
+    try {
+      const requestBody = "Increment integer x by one.\n";
+      const init = initializeRun({
+        requestBytes: Buffer.from(requestBody, "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/tstack",
+        baseSha,
+        projectId: "proj-shared-file",
+        stateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        mode: "full",
+      });
+      const done = await runPipeline(init.runId, {
+        stateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        env: fakeGateEnv,
+        issueFiler: new InMemoryIssueFiler(),
+        prClient: new FakePrClient(),
+        mergeRunner: {
+          mergePr: async () => ({ merged: true, mergeCommitSha: mergeSha, method: "merge" as const, alreadyMerged: false }),
+        },
+        pushBranch: () => undefined,
+        buildRunner: () => ({
+          headSha,
+          branch: "feat/batch2-shared-file",
+          baseBranch: "main",
+          gradeRunner: { runtime: "python3" as const, entry: "runner.py", argv: ["runner.py"] },
+        }),
+        proofRunner: () => ({ passed: true, commands: ["true"], summary: "proof ok" }),
+        gateRecorder: new ShellGateRecorder({ gatePath: REAL_GATE_PATH, env: fakeGateEnv }),
+        integrityScanner: () => ({ flags: [] }),
+        oracleCrossCheckSeeds: 1,
+      });
+      expect(done.status).toBe("completed");
+
+      const expectedSharedBriefPath = join(init.runPaths.runDir, "shared-brief.md");
+      expect(existsSync(expectedSharedBriefPath)).toBe(true);
+      expect(getFileModeOctal(expectedSharedBriefPath)).toBe(0o600);
+      const sharedBriefText = readFileSync(expectedSharedBriefPath, "utf8");
+      expect(sharedBriefText).toContain("inc_x(x: int) -> int");
+      expect(sharedBriefText).toContain('{"status": "ok", "results": [{"ok": true, "value": ...}]}');
+      expect(sharedBriefText).toContain(SHARED_RUNNER_PROTOCOL_SNIPPET);
+      expect(sharedBriefText).not.toContain("Builder's claims");
+
+      const calls = readFileSync(keytoolLogPath, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as { subcommand: string; request_file: string; shared_files: string[] });
+      expect(calls).toEqual([
+        { subcommand: "oracle-grade", request_file: init.runPaths.requestPath, shared_files: [expectedSharedBriefPath] },
+        { subcommand: "oracle-grade", request_file: init.runPaths.requestPath, shared_files: [expectedSharedBriefPath] },
+      ]);
+
+      // Gate guards for --shared-file: reject in legacy grade mode, reject empty/whitespace values (even on 2nd flag),
+      // and reject alongside --skip-reason (including explicitly empty --skip-reason "").
+      for (const badVal of [expectedSharedBriefPath, ""]) {
+        const legacyRes = Bun.spawnSync(
+          ["python3", REAL_GATE_PATH, "record", "answer-key", "--key", "missing.json", "--runner", "true", "--shared-file", badVal],
+          { cwd: repoDir, env: fakeGateEnv, stdout: "pipe", stderr: "pipe" },
+        );
+        expect(legacyRes.exitCode).toBe(2);
+        expect(legacyRes.stderr.toString("utf8").trim()).toBe("gate: --shared-file is only valid with --grade-mode oracle-grade");
+      }
+      for (const badEmpty of ["", "   "]) {
+        const emptyRes = Bun.spawnSync(
+          [
+            "python3",
+            REAL_GATE_PATH,
+            "record",
+            "answer-key",
+            "--grade-mode",
+            "oracle-grade",
+            "--shared-file",
+            expectedSharedBriefPath,
+            "--shared-file",
+            badEmpty,
+          ],
+          { cwd: repoDir, env: fakeGateEnv, stdout: "pipe", stderr: "pipe" },
+        );
+        expect(emptyRes.exitCode).toBe(2);
+        expect(emptyRes.stderr.toString("utf8").trim()).toBe("gate: --shared-file must be non-empty");
+      }
+      for (const skipVal of ["no contract", ""]) {
+        const skipConflictRes = Bun.spawnSync(
+          ["python3", REAL_GATE_PATH, "record", "answer-key", "--skip-reason", skipVal, "--shared-file", expectedSharedBriefPath],
+          { cwd: repoDir, env: fakeGateEnv, stdout: "pipe", stderr: "pipe" },
+        );
+        expect(skipConflictRes.exitCode).toBe(2);
+        expect(skipConflictRes.stderr.toString("utf8").trim()).toBe("gate: pass either --skip-reason or grading flags, not both");
+      }
+    } finally {
+      fakeT3.stop();
+    }
+  });
+
+  test("Batch PR 2 (Group 2 / R-P10): full-mode builder launches with runtimeMode full-access, and stalled_on_approval backstop journals pending request details on run_stopped", async () => {
+    const caseDir = join(tmpDir, "batch2-rp10-full-access");
+    const repoDir = join(caseDir, "repo");
+    const stateDir = join(caseDir, "state");
+    const baseSha = initGitRepo(repoDir);
+    runGit(["checkout", "-b", "feat/rp10-full-access"], repoDir);
+    const buildSha = commitFile(repoDir, "app.ts", "export const v = 42;\n", "build");
+
+    const fakeT3 = startFakeT3Server({
+      outputHandler: (args) => {
+        const title = String(args.title ?? "");
+        if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+          return { status: "no_contract", oracle_command: null, rules: [], reason: "Simple change." };
+        }
+        if (title.includes("fullsend-build-")) {
+          return { head_sha: buildSha, branch: "feat/rp10-full-access", claims: ["Updated v"], grade_runner: null };
+        }
+        if (title.includes("reviewer")) {
+          return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: buildSha, findings: [] };
+        }
+        return { status: "ready" };
+      },
+    });
+    const issueFiler = new InMemoryIssueFiler();
+    const prClient = new FakePrClient();
+    const mergeRunner: MergeRunner = {
+      async mergePr() {
+        return {
+          merged: true,
+          mergeCommitSha: "f".repeat(40),
+          method: "merge",
+          alreadyMerged: false,
+        };
+      },
+    };
+
+    try {
+      const init = initializeRun({
+        requestBytes: Buffer.from("Set v to 42.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/tstack",
+        baseSha,
+        projectId: "proj-rp10",
+        stateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        mode: "full",
+      });
+
+      // Let the two key writers complete, then stall the builder thread with a pending approval activity item.
+      fakeT3.injectFault("t3_thread_wait", { kind: "on_call", remaining: 2, handler: () => undefined });
+      fakeT3.injectFault("t3_thread_wait", {
+        kind: "stalled_on_approval",
+        pendingRequestCount: 1,
+        threadStatus: "waiting",
+        remaining: 1,
+      });
+
+      const stopped = await runPipeline(init.runId, {
+        stateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        issueFiler,
+        prClient,
+        mergeRunner,
+        pushBranch: () => undefined,
+        proofRunner: () => ({ passed: true, commands: ["true"], summary: "ok" }),
+        integrityScanner: () => ({ flags: [] }),
+        ciPollIntervalMs: 0,
+      });
+
+      // 1. Builder thread MUST be launched with runtimeMode: "full-access" in mode === "full".
+      const buildLaunchCall = fakeT3.calls.find(
+        (c) => c.toolName === "t3_thread_launch" && String(c.args.title ?? "").includes("fullsend-build-"),
+      );
+      expect(buildLaunchCall).toBeDefined();
+      expect(buildLaunchCall!.args.runtimeMode).toBe("full-access");
+
+      // 2. Backstop: stalled_on_approval stops resumably even in full mode.
+      expect(stopped.status).toBe("stopped");
+      expect(stopped.runStopped?.stopReason).toBe("stalled_on_approval");
+      expect(stopped.runStopped?.pendingRequestCount).toBe(1);
+
+      // 3. Direct backstop verification: immediate waiting response (timedOut: false) AND pending request details
+      // from t3_pending_request + t3_thread_read(view: "activity") are surfaced on ThreadStalledError and never waited silently.
+      let caughtImmediate: unknown;
+      try {
+        await waitWithStallDetection(
+          {
+            async callTool(name, args) {
+              if (name === "t3_thread_wait") {
+                return { threadId: "t-imm", runId: "r-imm", status: "waiting", pendingRequestCount: 1, timedOut: false };
+              }
+              if (name === "t3_pending_request") {
+                return { requests: [{ requestId: "req-q1", title: "Confirm flag", prompt: "Proceed with flag?" }] };
+              }
+              if (name === "t3_thread_read" && args.view === "activity") {
+                return {
+                  items: [
+                    {
+                      itemId: "appr-1",
+                      type: "approval_request",
+                      status: "pending",
+                      title: "Command approval",
+                      command: "bun test --timeout 30000",
+                    },
+                  ],
+                };
+              }
+              return {};
+            },
+          },
+          { threadId: "t-imm", runId: "r-imm", stage: "build" },
+        );
+      } catch (err) {
+        caughtImmediate = err;
+      }
+      expect(caughtImmediate).toBeInstanceOf(ThreadStalledError);
+      const stallErr = caughtImmediate as ThreadStalledError;
+      expect(stallErr.stopReason).toBe("stalled_on_approval");
+      expect(stallErr.pendingRequestCount).toBe(1);
+      expect(stallErr.pendingRequests).toEqual([
+        { id: "req-q1", kind: "question", title: "Confirm flag", detail: "Proceed with flag?" },
+        { id: "appr-1", kind: "approval", title: "Command approval", detail: "bun test --timeout 30000" },
+      ]);
+      expect(stallErr.question).toContain("Command approval");
+      expect(stallErr.question).toContain("bun test --timeout 30000");
+
+      // 4. Verify journal replay + markdown report preserve pendingRequests on run_stopped.
+      const buildThread = fakeT3.launchedThreads.find((t) => t.title.includes("fullsend-build-"))!;
+      buildThread.activityItems.push({
+        position: buildThread.activityItems.length,
+        itemId: "appr-live-1",
+        runId: buildThread.runId,
+        type: "approval_request",
+        status: "pending",
+        title: "Shell approval",
+        text: "bun -e check",
+      });
+      fakeT3.injectFault("t3_thread_wait", {
+        kind: "stalled_on_approval",
+        pendingRequestCount: 1,
+        threadStatus: "waiting",
+        remaining: 1,
+      });
+      const stoppedWithDetails = await runPipeline(init.runId, {
+        stateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        issueFiler,
+        prClient,
+        mergeRunner,
+        pushBranch: () => undefined,
+        proofRunner: () => ({ passed: true, commands: ["true"], summary: "ok" }),
+        integrityScanner: () => ({ flags: [] }),
+        ciPollIntervalMs: 0,
+      });
+      expect(stoppedWithDetails.status).toBe("stopped");
+      expect(stoppedWithDetails.runStopped?.stopReason).toBe("stalled_on_approval");
+      expect(stoppedWithDetails.runStopped?.pendingRequests).toEqual([
+        { id: "appr-live-1", kind: "approval", title: "Shell approval", detail: "bun -e check" },
+      ]);
+      const reportMd = formatRunReportMarkdown(buildRunReport(init.runId, stateDir));
+      expect(reportMd).toContain("Pending Request Detail");
+      expect(reportMd).toContain("Shell approval");
+      expect(reportMd).toContain("bun -e check");
+
+      // Clear stall and confirm full completion on resume.
+      fakeT3.setThreadState(buildThread.threadId, { pendingRequestCount: 0, status: "completed" });
+      const resumed = await runPipeline(init.runId, {
+        stateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        issueFiler,
+        prClient,
+        mergeRunner,
+        pushBranch: () => undefined,
+        proofRunner: () => ({ passed: true, commands: ["true"], summary: "ok" }),
+        integrityScanner: () => ({ flags: [] }),
+        ciPollIntervalMs: 0,
+      });
+      expect(resumed.status).toBe("completed");
     } finally {
       fakeT3.stop();
     }

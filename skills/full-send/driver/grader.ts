@@ -42,6 +42,7 @@ export interface GradeRequest {
   readonly seed?: string;
   readonly resolutionsPath?: string;
   readonly requestPath?: string;
+  readonly sharedFiles?: ReadonlyArray<string>;
 }
 
 export interface OracleDisagreementReport {
@@ -135,6 +136,7 @@ export interface KeytoolGraderOptions {
   readonly seed?: string;
   readonly resolutionsPath?: string;
   readonly requestPath?: string;
+  readonly sharedFiles?: ReadonlyArray<string>;
   readonly receiptOutDir?: string;
   readonly env?: Record<string, string | undefined>;
   readonly runCommand?: KeytoolCommandRunner;
@@ -440,6 +442,15 @@ export class KeytoolGrader implements Grader {
     const effectiveRequestPath = request.requestPath?.trim() || this.opts.requestPath?.trim();
     if (mode === "oracle-grade" && effectiveRequestPath) {
       args.push("--request-file", effectiveRequestPath);
+    }
+    if (mode === "oracle-grade") {
+      const seenShared = new Set<string>(effectiveRequestPath ? [effectiveRequestPath] : []);
+      for (const rawShared of [...(this.opts.sharedFiles ?? []), ...(request.sharedFiles ?? [])]) {
+        const trimmed = rawShared.trim();
+        if (!trimmed || seenShared.has(trimmed)) continue;
+        seenShared.add(trimmed);
+        args.push("--shared-file", trimmed);
+      }
     }
     if (request.requiredRules && request.requiredRules.length > 0) {
       const normalizedRules = [...new Set(request.requiredRules.map((r) => r.trim()).filter(Boolean))].sort();

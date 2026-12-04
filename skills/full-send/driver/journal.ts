@@ -576,6 +576,12 @@ export interface RunStoppedRecord {
   readonly threadId?: string;
   readonly threadRunId?: string;
   readonly pendingRequestCount?: number;
+  readonly pendingRequests?: ReadonlyArray<{
+    readonly id?: string;
+    readonly kind: "question" | "approval" | "unknown";
+    readonly title?: string;
+    readonly detail?: string;
+  }>;
   readonly threadStatus?: string;
   readonly prNumber?: number;
   readonly prUrl?: string;
@@ -2897,6 +2903,21 @@ export function replayJournal(journalPath: string): ReplayResult {
           ...(typeof p.threadId === "string" && p.threadId ? { threadId: p.threadId } : {}),
           ...(typeof p.threadRunId === "string" && p.threadRunId ? { threadRunId: p.threadRunId } : {}),
           ...(typeof p.pendingRequestCount === "number" ? { pendingRequestCount: p.pendingRequestCount } : {}),
+          ...(Array.isArray(p.pendingRequests)
+            ? {
+                pendingRequests: p.pendingRequests
+                  .filter((item): item is Record<string, unknown> => typeof item === "object" && item !== null && !Array.isArray(item))
+                  .map((item) => ({
+                    ...(typeof item.id === "string" && item.id ? { id: item.id } : {}),
+                    kind:
+                      item.kind === "question" || item.kind === "approval" || item.kind === "unknown"
+                        ? item.kind
+                        : ("unknown" as const),
+                    ...(typeof item.title === "string" && item.title ? { title: item.title } : {}),
+                    ...(typeof item.detail === "string" && item.detail ? { detail: item.detail } : {}),
+                  })),
+              }
+            : {}),
           ...(typeof p.threadStatus === "string" && p.threadStatus ? { threadStatus: p.threadStatus } : {}),
           ...(typeof p.prNumber === "number" ? { prNumber: p.prNumber } : {}),
           ...(typeof p.prUrl === "string" && p.prUrl ? { prUrl: p.prUrl } : {}),

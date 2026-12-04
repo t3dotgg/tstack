@@ -82,6 +82,25 @@ function isBaseOnlyRole(role: CheckerRole, keyArbitration?: boolean): boolean {
   return isKeyWriter(role) || (role === "arbiter" && keyArbitration === true);
 }
 
+export const SHARED_RUNNER_PROTOCOL_SNIPPET = [
+  "Reference runner JSON I/O envelope (stdin -> stdout):",
+  "```python",
+  'payload = json.load(sys.stdin)',
+  'out_results = []',
+  'for case in payload["cases"]:',
+  '    value = evaluate_case(case["input"])',
+  '    out_results.append({"ok": True, "value": value})',
+  'json.dump({"status": "ok", "results": out_results}, sys.stdout)',
+  'sys.stdout.write("\\n")',
+  'print(json.dumps({"status": "ok", "results": out_results}))',
+  "```",
+  "```ts",
+  'const payload = JSON.parse(readFileSync(0, "utf8"));',
+  'const out_results = payload.cases.map((c: { input: unknown }) => ({ ok: true, value: evaluateCase(c.input) }));',
+  'console.log(JSON.stringify({ status: "ok", results: out_results }));',
+  "```",
+].join("\n");
+
 export function buildKeyOraclePhaseInstructions(params: {
   readonly gradeMode: KeyGradeMode;
   readonly entryPoint: EntryPointSpec;
@@ -109,6 +128,8 @@ export function buildKeyOraclePhaseInstructions(params: {
       : "- `oracle_source` MUST be a self-contained executable script (no external network/packages) that reads JSON `{\"cases\": [{\"layer\": ..., \"input\": { ... }}]}` from stdin (where each `input` is a JSON object) and writes JSON `{\"status\": \"ok\", \"results\": [{\"ok\": true, \"value\": ...}]}` to stdout with one result per case in exact order, implementing the locked entry point behavior strictly from the verbatim user request.",
     "- `input_gen_source` MUST be a self-contained executable script accepting `--seed <string> --attempt <int>` (using the seed deterministically via hash/PRNG) and writing JSON `{\"cases\": [{\"layer\": \"...\", \"rule\": \"...\", \"input\": { ... }}]}` to stdout where EVERY case's `input` is a JSON object (required by `keytool.py`), covering EVERY locked rule ID above with non-trivial edge cases and NO conflicting rules for identical `(layer, input)`.",
     "- Do NOT write files to the candidate repo; return `{ \"language\", \"oracle_source\", \"input_gen_source\", \"reason\" }` via `t3_submit_output`.",
+    "",
+    SHARED_RUNNER_PROTOCOL_SNIPPET,
   ];
   return lines.join("\n");
 }
@@ -356,7 +377,57 @@ export function buildLockedEntryPointBuilderSection(params: {
       "```",
     );
   }
+  lines.push("", SHARED_RUNNER_PROTOCOL_SNIPPET);
   return lines.join("\n");
+}
+
+/**
+ * Formats ONLY the contract specification and runner-protocol text handed to BOTH the builder
+ * and oracle authors, so `keytool.py --shared-file` can exclude text both sides were given
+ * without masking non-shared logic or answer tables.
+ */
+export function buildSharedContractBriefText(params: {
+  readonly gradeMode: KeyGradeMode;
+  readonly entryPoint: EntryPointSpec;
+  readonly rules: ReadonlyArray<string>;
+  readonly publicFixtures: ReadonlyArray<PublicFixtureCase>;
+}): string {
+  const lines = [
+    "### Shared Locked Contract & Runner Protocol",
+    "",
+    `- Grade mode: \`${params.gradeMode}\``,
+    `- Entry point (${params.entryPoint.kind}): \`${params.entryPoint.name}\` — \`${params.entryPoint.signature}\``,
+    `- Input schema: ${params.entryPoint.input_schema}`,
+    `- Output schema: ${params.entryPoint.output_schema}`,
+    `- Locked rules: ${params.rules.join(", ")}`,
+    '- Runner protocol stdin: `{"cases": [{"layer": "...", "input": { ... }}]}`',
+    '- Runner protocol stdout: `{"status": "ok", "results": [{"ok": true, "value": ...}]}`',
+    "",
+    SHARED_RUNNER_PROTOCOL_SNIPPET,
+  ];
+  if (params.publicFixtures.length > 0) {
+    lines.push(
+      "- Shared public smoke fixtures:",
+      "```json",
+      JSON.stringify(params.publicFixtures.slice(0, 5), null, 2),
+      "```",
+    );
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+export function writeSharedContractBrief(
+  runDir: string,
+  params: {
+    readonly gradeMode: KeyGradeMode;
+    readonly entryPoint: EntryPointSpec;
+    readonly rules: ReadonlyArray<string>;
+    readonly publicFixtures: ReadonlyArray<PublicFixtureCase>;
+  },
+): string {
+  const sharedBriefPath = join(runDir, "shared-brief.md");
+  writeFileAtomic(sharedBriefPath, buildSharedContractBriefText(params), 0o600);
+  return sharedBriefPath;
 }
 
 function sanitizeClaimText(text: string): string {
