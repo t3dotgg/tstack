@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve as resolvePath } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -6,6 +6,7 @@ import {
   assembleBrief,
   buildLockedEntryPointBuilderSection,
   buildOwnerClarificationsSection,
+  SHARED_RUNNER_PROTOCOL_SNIPPET,
   writeSharedContractBrief,
 } from "./brief.ts";
 import {
@@ -3590,15 +3591,26 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         const buildOwnerClarifications = replay.state.stopResumptions
           .map((r) => r.answer)
           .filter((a): a is string => typeof a === "string" && a.trim().length > 0);
-        // Persist the shared contract & runner-protocol brief at build dispatch for new runs so grading
-        // masks strictly what both builder and oracle authors were handed (while legacy resumed runs
-        // without a persisted file omit the newer reference snippet).
+        // Persist the shared contract & runner-protocol brief at build dispatch for new runs.
+        // Include SHARED_RUNNER_PROTOCOL_SNIPPET ONLY when recorded oracle briefs establish that both
+        // oracle authors actually received it (so upgrading between Phase 4b and build never masks unshared code).
         if (replay.state.keyStage?.lockedSpec && !existingThreadId) {
           const sharedBriefPath = join(runPaths.runDir, "shared-brief.md");
           if (!existsSync(sharedBriefPath)) {
+            const briefsDir = join(runPaths.runDir, "briefs");
+            let bothOraclesSawSnippet = false;
+            if (existsSync(briefsDir)) {
+              const briefNames = readdirSync(briefsDir);
+              const oracleABriefs = briefNames.filter((n) => n.startsWith("key-writer-a-oracle-") && n.endsWith(".md"));
+              const oracleBBriefs = briefNames.filter((n) => n.startsWith("key-writer-b-oracle-") && n.endsWith(".md"));
+              const hasSnippet = (names: string[]): boolean =>
+                names.length > 0 &&
+                names.some((n) => readFileSync(join(briefsDir, n), "utf8").includes(SHARED_RUNNER_PROTOCOL_SNIPPET));
+              bothOraclesSawSnippet = hasSnippet(oracleABriefs) && hasSnippet(oracleBBriefs);
+            }
             writeSharedContractBrief(runPaths.runDir, {
               ...replay.state.keyStage.lockedSpec,
-              includeProtocolSnippet: true,
+              includeProtocolSnippet: bothOraclesSawSnippet,
             });
           }
         }

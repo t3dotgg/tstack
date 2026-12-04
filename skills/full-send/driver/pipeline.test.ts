@@ -9073,15 +9073,24 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
           mergePr: async () => ({ merged: true, mergeCommitSha: "e".repeat(40), method: "merge" as const, alreadyMerged: false }),
         },
         pushBranch: () => undefined,
-        buildRunner: () => {
-          // Simulate a legacy run whose build completed before shared-brief.md existed.
-          rmSync(join(init.runPaths.runDir, "shared-brief.md"), { force: true });
-          return {
-            headSha,
-            branch: "feat/batch2-legacy-shared",
-            baseBranch: "main",
-            gradeRunner: { runtime: "python3" as const, entry: "runner.py", argv: ["runner.py"] },
-          };
+        buildRunner: () => ({
+          headSha,
+          branch: "feat/batch2-legacy-shared",
+          baseBranch: "main",
+          gradeRunner: { runtime: "python3" as const, entry: "runner.py", argv: ["runner.py"] },
+        }),
+        onCheckpoint: (point) => {
+          if (point === "before_stage:build") {
+            // Strip the newer snippet from recorded Phase 4b oracle briefs to simulate upgrading between key and build.
+            const briefsDir = join(init.runPaths.runDir, "briefs");
+            for (const name of ["key-writer-a-oracle-", "key-writer-b-oracle-"]) {
+              const p = join(briefsDir, `${name}${baseSha.slice(0, 12)}.md`);
+              if (existsSync(p)) {
+                const stripped = readFileSync(p, "utf8").split("Reference runner JSON I/O envelope")[0]!;
+                writeFileSync(p, stripped, { mode: 0o600 });
+              }
+            }
+          }
         },
         proofRunner: () => ({ passed: true, commands: ["true"], summary: "proof ok" }),
         gateRecorder: { recordAll: () => ["proof", "answer-key", "sweep", "integrity", "review"] },
@@ -9196,7 +9205,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
 
       // 3. Direct backstop verifications:
       // 3a: Immediate waiting response (timedOut: false), T3 `requestIds` list + `read` by ID, and activity
-      // filtering (ignoring completed approvals and items from other runs so active requests are never crowded out).
+      // filtering (ignoring completed/interrupted approvals, items from other runs, and duplicate user_input_request).
       let caughtImmediate: unknown;
       try {
         await waitWithStallDetection(
@@ -9205,16 +9214,17 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
               if (name === "t3_thread_wait") {
                 return { threadId: "t-imm", runId: "r-imm", status: "waiting", pendingRequestCount: 1, timedOut: false };
               }
-              if (name === "t3_pending_request" && args.action === "list") {
+              if (name === "t3_pending_request" && args?.action === "list") {
                 return { requestIds: ["req-q1"] };
               }
-              if (name === "t3_pending_request" && args.action === "read" && args.requestId === "req-q1") {
+              if (name === "t3_pending_request" && args?.action === "read" && args?.requestId === "req-q1") {
                 return { requestId: "req-q1", title: "Confirm flag", prompt: "Proceed with flag?" };
               }
-              if (name === "t3_thread_read" && args.view === "activity") {
+              if (name === "t3_thread_read" && args?.view === "activity") {
                 return {
                   items: [
-                    // 5 completed approvals + 1 pending item from a different run MUST all be filtered out.
+                    // 5 completed approvals, 1 interrupted approval, 1 other-run pending item, and 1 duplicate
+                    // user_input_request referencing req-q1 MUST all be filtered/deduplicated out.
                     ...Array.from({ length: 5 }, (_, idx) => ({
                       itemId: `done-appr-${idx}`,
                       runId: "r-imm",
@@ -9224,12 +9234,27 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
                       command: "echo old",
                     })),
                     {
+                      itemId: "interrupted-appr",
+                      runId: "r-imm",
+                      type: "approval_request",
+                      status: "interrupted",
+                      title: "Interrupted approval",
+                      command: "echo stale",
+                    },
+                    {
                       itemId: "other-run-appr",
                       runId: "r-other",
                       type: "approval_request",
                       status: "pending",
                       title: "Other run approval",
                       command: "echo other",
+                    },
+                    {
+                      itemId: "timeline-q1",
+                      runId: "r-imm",
+                      type: "user_input_request",
+                      status: "pending",
+                      text: JSON.stringify({ requestId: "req-q1", prompt: "Proceed with flag?" }),
                     },
                     {
                       itemId: "appr-1",
@@ -9261,7 +9286,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       expect(stallErr.question).toContain("Command approval");
       expect(stallErr.question).toContain("bun test --timeout 30000");
 
-      // 3b: An unresolved detail RPC MUST NOT hang a confirmed stalled_on_approval stop.
+      // 3b: An unresolved detail RPC MUST NOT hang a confirmed stalled_on_approval stop (both immediate and timed-out).
       const hangStart = Date.now();
       let caughtBounded: unknown;
       try {
@@ -9284,7 +9309,9 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       expect((caughtBounded as ThreadStalledError).stopReason).toBe("stalled_on_approval");
       expect((caughtBounded as ThreadStalledError).pendingRequestCount).toBe(1);
 
-      // 3c: Timed-out wait with pendingRequestCount > 0 and failing follow-up read MUST stop as stalled_on_approval.
+      // 3c: Timed-out wait with pendingRequestCount > 0 MUST stop immediately as stalled_on_approval even when
+      // follow-up summary/detail reads hang, and even if enrichment consumes the remaining wall budget.
+      const tpStart = Date.now();
       let caughtTimedPending: unknown;
       try {
         await waitWithStallDetection(
@@ -9293,14 +9320,15 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
               if (name === "t3_thread_wait") {
                 return { threadId: "t-tp", runId: "r-tp", status: "running", pendingRequestCount: 2, timedOut: true };
               }
-              throw new Error("follow-up read failed");
+              return new Promise<Record<string, unknown>>(() => {});
             },
           },
-          { threadId: "t-tp", runId: "r-tp", timeoutMs: 80, pollCapMs: 20, stage: "build" },
+          { threadId: "t-tp", runId: "r-tp", timeoutMs: 80, pollCapMs: 20, wallTimeoutMs: 60, stage: "build" },
         );
       } catch (err) {
         caughtTimedPending = err;
       }
+      expect(Date.now() - tpStart).toBeLessThan(1_000);
       expect(caughtTimedPending).toBeInstanceOf(ThreadStalledError);
       expect((caughtTimedPending as ThreadStalledError).stopReason).toBe("stalled_on_approval");
       expect((caughtTimedPending as ThreadStalledError).pendingRequestCount).toBe(2);
