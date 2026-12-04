@@ -2392,6 +2392,18 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         let ciFixAttempts = replay.state.ciChecks.filter((c) => c.status === "failed").length;
 
         while (true) {
+          // If the PR was already merged on GitHub for this head (e.g. externally after a gate refusal),
+          // skip polling/retrying CI so `merge` can adopt and report the external merge accurately.
+          const prBeforeCi = await prClient.getPr({ repo, number: prInfo.number });
+          if (prBeforeCi.state === "MERGED") {
+            if (prBeforeCi.headSha !== headSha) {
+              throw new Error(
+                `PR #${prInfo.number} is already MERGED at head '${prBeforeCi.headSha}', not expected '${headSha}'; refusing to adopt unrelated merge.`,
+              );
+            }
+            break;
+          }
+
           // Recover an already-recorded CI failure on this head without re-polling or double-counting it.
           const latestStateForCi = replayJournal(runPaths.journalPath).state;
           const latestCiOnHead = latestStateForCi.ciChecks
@@ -2559,13 +2571,19 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
               });
             }
 
-            append("merge_progress", "merge", `${runId}:merge:dispatch`, {
-              phase: "merge_dispatched",
-              prNumber: prRec.number,
-              headSha: currentHeadSha,
-              method: mergeMethod,
-            });
-            await opts.onCheckpoint?.("after_dispatch:merge");
+            const recordDispatch = async () => {
+              append("merge_progress", "merge", `${runId}:merge:dispatch`, {
+                phase: "merge_dispatched",
+                prNumber: prRec.number,
+                headSha: currentHeadSha,
+                method: mergeMethod,
+              });
+              await opts.onCheckpoint?.("after_dispatch:merge");
+            };
+            const usesGateMergeRunner = mergeRunner instanceof GateMergeRunner;
+            if (!usesGateMergeRunner) {
+              await recordDispatch();
+            }
             let merged: Awaited<ReturnType<MergeRunner["mergePr"]>>;
             try {
               merged = await mergeRunner.mergePr({
@@ -2575,6 +2593,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                 method: mergeMethod,
                 repoRoot,
                 priorMergeDispatched,
+                ...(usesGateMergeRunner ? { onBeforeGateInvoke: recordDispatch } : {}),
               });
             } catch (mergeErr) {
               if (
@@ -2597,8 +2616,8 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                   headSha: currentHeadSha,
                   status: mergeErr.isDefinitiveFailure ? "failed" : "pending",
                   checks: [],
-                  failingChecks: mergeErr.isDefinitiveFailure ? [mergeErr.detail.slice(0, 200)] : [],
-                  summary: `Gate check detected incomplete/failing CI before merge: ${mergeErr.detail.slice(0, 300)}`,
+                  failingChecks: mergeErr.isDefinitiveFailure ? [mergeErr.checksLine.slice(0, 200)] : [],
+                  summary: `Gate check detected incomplete/failing CI before merge: ${mergeErr.checksLine.slice(0, 300)}`,
                 });
               }
               throw mergeErr;

@@ -47,14 +47,21 @@ export class MergeOwnerActionError extends Error {
 export class MergeChecksNotReadyError extends Error {
   readonly prNumber: number;
   readonly detail: string;
+  readonly checksLine: string;
   readonly isDefinitiveFailure: boolean;
 
   constructor(prNumber: number, detail: string) {
-    super(`gate merge refused PR #${prNumber} because CI checks are not ready: ${detail}`);
+    const checksLine =
+      detail
+        .split(/\r?\n/u)
+        .map((line) => line.trim())
+        .find((line) => line.startsWith("FAIL checks:")) ?? detail;
+    super(`gate merge refused PR #${prNumber} because CI checks are not ready: ${checksLine}`);
     this.name = "MergeChecksNotReadyError";
     this.prNumber = prNumber;
     this.detail = detail;
-    this.isDefinitiveFailure = /\bfailing:|required but skipped:/u.test(detail);
+    this.checksLine = checksLine;
+    this.isDefinitiveFailure = /\bfailing:|required but skipped:/u.test(checksLine);
   }
 }
 
@@ -117,6 +124,7 @@ export interface MergePrInput {
   readonly method?: MergeMethod;
   readonly repoRoot: string;
   readonly priorMergeDispatched?: boolean;
+  readonly onBeforeGateInvoke?: () => Promise<void> | void;
 }
 
 export interface MergePrResult {
@@ -714,6 +722,7 @@ export class GateMergeRunner implements MergeRunner {
       "--method",
       method,
     ];
+    await input.onBeforeGateInvoke?.();
     const res = await this.execCmd(cmd, input.repoRoot);
     if (res.exitCode !== 0) {
       const detail = [res.stderr.trim(), res.stdout.trim()].filter(Boolean).join("\n");
