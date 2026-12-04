@@ -1211,6 +1211,7 @@ export async function waitWithStallDetection(
 
   let completedOutputFetchAttempted = false;
   let forceCompletedFetchOnce = false;
+  let consecutiveFailedDeadlineReads = 0;
 
   while (true) {
     if (params.signal?.aborted) {
@@ -1236,6 +1237,23 @@ export async function waitWithStallDetection(
         }
       }
       checkWallCap();
+      if (!preInspect.inspected) {
+        // General rule: require a successful activity sample before declaring no_progress;
+        // retry within the remaining wall budget (or bounded retries when no wall cap is set).
+        consecutiveFailedDeadlineReads += 1;
+        if (wallDeadline !== undefined || consecutiveFailedDeadlineReads < 3) {
+          const desiredRetryMs = params.pollBackoffMs ?? Math.min(500, Math.max(10, pollCapMs));
+          const retryMs =
+            wallDeadline !== undefined ? Math.min(desiredRetryMs, Math.max(0, wallDeadline - now())) : desiredRetryMs;
+          if (retryMs > 0) {
+            await sleep(retryMs);
+          }
+          checkWallCap();
+          continue;
+        }
+        throw makeNoProgressCapError(now());
+      }
+      consecutiveFailedDeadlineReads = 0;
       const stageLabel = params.stage ? ` in stage '${params.stage}'` : "";
       const preStatus = preInspect.runStatus ?? preInspect.threadStatus;
       if (preInspect.pendingRequestCount > 0 || preStatus === "waiting") {
@@ -1379,9 +1397,10 @@ export async function waitWithStallDetection(
     }
 
     // General rule (S1): never declare no_progress from an activity sample whose read started
-    // BEFORE the no-progress deadline (its snapshot could predate an item emitted before expiry).
-    // Take one fresh sample started at/after the deadline (within wall budget) before capping.
+    // BEFORE the no-progress deadline (its snapshot could predate an item emitted before expiry)
+    // or from a failed read (`inspected === false`).
     let latestSampledStatus = effectiveStatus;
+    let deadlineSampleSucceeded = inspection.inspected;
     if (
       noProgressTimeoutMs !== undefined &&
       now() >= lastProgressAt + noProgressTimeoutMs &&
@@ -1401,6 +1420,7 @@ export async function waitWithStallDetection(
         }
       }
       checkWallCap();
+      deadlineSampleSucceeded = freshInspect.inspected;
       const freshStatus = freshInspect.runStatus ?? freshInspect.threadStatus;
       if (freshStatus) {
         latestSampledStatus = freshStatus;
@@ -1433,9 +1453,31 @@ export async function waitWithStallDetection(
       }
     }
 
+    // General rule: if a deadline sample failed transiently (`!deadlineSampleSucceeded`), retry
+    // sampling within the remaining wall budget instead of declaring false no_progress!
+    checkWallCap();
+    if (
+      noProgressTimeoutMs !== undefined &&
+      now() >= lastProgressAt + noProgressTimeoutMs &&
+      !deadlineSampleSucceeded
+    ) {
+      consecutiveFailedDeadlineReads += 1;
+      if (wallDeadline !== undefined || consecutiveFailedDeadlineReads < 3) {
+        const desiredRetryMs = params.pollBackoffMs ?? Math.min(500, Math.max(10, pollCapMs));
+        const retryMs =
+          wallDeadline !== undefined ? Math.min(desiredRetryMs, Math.max(0, wallDeadline - now())) : desiredRetryMs;
+        if (retryMs > 0) {
+          await sleep(retryMs);
+        }
+        checkWallCap();
+        continue;
+      }
+      throw makeNoProgressCapError(now());
+    }
+    consecutiveFailedDeadlineReads = 0;
+
     // General rule: if a deadline sample reports the run already completed, allow ONE output
     // fetch within the remaining wall budget before enforcing no_progress.
-    checkWallCap();
     if (
       noProgressTimeoutMs !== undefined &&
       now() >= lastProgressAt + noProgressTimeoutMs &&

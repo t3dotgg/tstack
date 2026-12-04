@@ -2447,6 +2447,48 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
           expect(missingReadCalls).toBe(1);
           expect(missingErr).toBeInstanceOf(CheckerCapExceededError);
           expect((missingErr as InstanceType<typeof CheckerCapExceededError>).capKind).toBe("no_progress");
+
+          // R11 #3: Transient HTTP 502 on the deadline activity read MUST retry within the remaining
+          // wall budget instead of falsely declaring no_progress on a working checker!
+          let flakyNow = 77_000;
+          let flakyWaitCalls = 0;
+          let flakyReadCalls = 0;
+          const flakyRes = await waitWithStallDetection(
+            {
+              async callTool(name) {
+                if (name === "t3_thread_wait") {
+                  flakyWaitCalls += 1;
+                  if (flakyWaitCalls === 1) {
+                    flakyNow += 60;
+                    return { timedOut: true, runId: "r-flaky", status: "running" };
+                  }
+                  return { threadId: "t-flaky", runId: "r-flaky", status: "completed", timedOut: false, output: { ok: "recovered-read" } };
+                }
+                flakyReadCalls += 1;
+                if (flakyReadCalls === 1) {
+                  throw new Error("HTTP 502 transient read outage");
+                }
+                return {
+                  thread: { status: "running", latestRunId: "r-flaky", activeRunId: "r-flaky", pendingRequestCount: 0, itemCount: 2 },
+                };
+              },
+            },
+            {
+              threadId: "t-flaky",
+              pollCapMs: 60,
+              pollBackoffMs: 10,
+              noProgressTimeoutMs: 60,
+              wallTimeoutMs: 200,
+              initialLastItemCount: 1,
+              now: () => flakyNow,
+              sleep: async (ms) => {
+                flakyNow += ms;
+              },
+            },
+          );
+          expect(flakyRes.output).toEqual({ ok: "recovered-read" });
+          expect(flakyReadCalls).toBe(2);
+          expect(flakyWaitCalls).toBe(2);
         }
 
         // R5 #2: When BOTH t3_thread_interrupt AND t3_project_delete fail on attempt 1, MUST refuse
@@ -2971,6 +3013,70 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
             });
             expect(tokResumed.clientRequestId).toBe(tokCid);
             expect(tokResumed.output).toEqual(validReviewerOut);
+
+            // R11 #2: Hung t3_thread_launch response is bounded by wallTimeoutMs from dispatch,
+            // cleans up attempt 1's temp project, and completes cleanly on fresh attempt 2!
+            let hungLaunchNow = 71_800;
+            const hungLaunchDelays: number[] = [];
+            const hungLaunchBrief = assembleBrief({
+              runDir: run.runDir,
+              expectedRequestSha256: run.requestSha256,
+              role: "reviewer",
+              briefId: "fixd-r11-hung-launch-wall",
+              baseSha,
+              headSha,
+            });
+            const hungLaunchCid = "fullsend:fs-fixd-caps:checker:reviewer:fixd-r11-hung-launch-wall";
+            let hungAttempt1 = false;
+            const hungLaunchClient: McpToolCaller = {
+              supportsBeforeForwardHook: true as const,
+              async callTool<T = Record<string, unknown>>(
+                name: string,
+                args: Record<string, unknown>,
+                hooks?: { readonly onBeforeForward?: () => void },
+              ): Promise<T> {
+                if (name === "t3_thread_launch" && !hungAttempt1) {
+                  hungAttempt1 = true;
+                  // Server accepts launch, runs onBeforeForward, then holds the reply indefinitely!
+                  hooks?.onBeforeForward?.();
+                  await rawClient.callTool(name, args);
+                  return new Promise<T>(() => {});
+                }
+                return rawClient.callTool<T>(name, args, hooks);
+              },
+            };
+            const hungLaunchRes = await runChecker({
+              runId: "fs-fixd-caps",
+              runDir: run.runDir,
+              repoRoot: repoDir,
+              role: "reviewer",
+              commitSha: headSha,
+              baseSha,
+              brief: hungLaunchBrief,
+              lock,
+              capabilities: DEFAULT_FAKE_CAPABILITIES,
+              client: hungLaunchClient,
+              clientRequestId: hungLaunchCid,
+              noProgressTimeoutMs: 60,
+              wallTimeoutMs: 60,
+              now: () => hungLaunchNow,
+              scheduleTimer: (cb, delayMs) => {
+                hungLaunchDelays.push(delayMs);
+                if (hungLaunchDelays.length === 1) {
+                  queueMicrotask(() => {
+                    hungLaunchNow += delayMs;
+                    cb();
+                  });
+                }
+                return () => {};
+              },
+            });
+            expect(hungLaunchDelays[0]).toBe(60);
+            expect(hungLaunchRes.clientRequestId).toBe(`${hungLaunchCid}:cap-retry-2`);
+            expect(hungLaunchRes.output).toEqual(validReviewerOut);
+            expect(replayJournal(run.journalPath).state.checkers[hungLaunchCid]?.capKind).toBe("wall_timeout");
+            expect(replayJournal(run.journalPath).state.checkers[hungLaunchCid]?.cleanedUp).toBe(true);
+            expect([...fakeT3.projects.keys()]).toEqual([bystanderProj.id]);
           }
 
           // R8 #1: Legacy pre-Fix-D project-bearing checker_prepared record (no launchDispatched / no waitStartedAtMs)

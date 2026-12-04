@@ -1161,19 +1161,30 @@ function wrapClientWithPerRpcTokenExpiryGuard(
   warnWindowMs: number,
 ): McpToolCaller {
   if (!claims) return client;
+  const assertTokenFresh = (name: string): void => {
+    const check = checkTokenExpiry(claims, getNowMs(), warnWindowMs);
+    if (!check.ok && check.error) {
+      throw new TokenExpiredError(`T3 token expired before MCP RPC '${name}': ${check.error}`, {
+        rpcName: name,
+        tokenSid: claims.sid,
+        tokenExpiresAt: check.expiresAt,
+      });
+    }
+  };
   return {
     supportsBeforeForwardHook: true as const,
     async callTool(name: string, args: Record<string, unknown>, hooks): Promise<Record<string, unknown>> {
-      const check = checkTokenExpiry(claims, getNowMs(), warnWindowMs);
-      if (!check.ok && check.error) {
-        throw new TokenExpiredError(`T3 token expired before MCP RPC '${name}': ${check.error}`, {
-          rpcName: name,
-          tokenSid: claims.sid,
-          tokenExpiresAt: check.expiresAt,
-        });
-      }
+      // Fast-fail before transport initialization if token is already expired.
+      assertTokenFresh(name);
       if (client.supportsBeforeForwardHook) {
-        return client.callTool(name, args, hooks);
+        // Run the final expiry check and caller's pre-dispatch hook atomically at the transport
+        // boundary AFTER initialization completes and IMMEDIATELY BEFORE forwarding the RPC.
+        return client.callTool(name, args, {
+          onBeforeForward: () => {
+            assertTokenFresh(name);
+            hooks?.onBeforeForward?.();
+          },
+        });
       }
       hooks?.onBeforeForward?.();
       return client.callTool(name, args);

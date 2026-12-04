@@ -1353,29 +1353,133 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
         retainForResume = false;
       }
 
-      if (!threadId) {
-        if (params.signal?.aborted) {
+      const totalTimeoutMs = params.timeoutMs ?? roleConfig.timeoutMs;
+      const pollCapMs = params.waitPollTimeoutMs ?? Math.min(30_000, totalTimeoutMs);
+      const noProgressTimeoutMs = params.noProgressTimeoutMs ?? lock.checkerCaps.noProgressTimeoutMs;
+      const wallTimeoutMs = params.wallTimeoutMs ?? lock.checkerCaps.wallTimeoutMs;
+      const nowFn = params.now ?? Date.now;
+      const useLaunchWallTimer = params.scheduleTimer !== undefined || params.now === undefined;
+      const scheduleLaunchTimer =
+        params.scheduleTimer ??
+        ((cb: () => void, delayMs: number): (() => void) => {
+          const t = setTimeout(cb, delayMs);
+          return () => clearTimeout(t);
+        });
+
+      let waited: Record<string, unknown>;
+      let effectiveRunId: string | undefined;
+      try {
+        if (!threadId) {
+          if (params.signal?.aborted) {
+            retainForResume = true;
+            throw new WaitAbortedError(clientRequestId, `checker:${role}`);
+          }
+          // Preserve prepared project and checkout until launch supplies a valid threadId and checker_started is journaled.
           retainForResume = true;
-          throw new WaitAbortedError(clientRequestId, `checker:${role}`);
-        }
-        // Preserve prepared project and checkout until launch supplies a valid threadId and checker_started is journaled.
-        retainForResume = true;
-        const preLaunchRec = lookupExistingChecker(journalPath, clientRequestId);
-        let dispatchStartMs = preLaunchRec?.waitStartedAtMs;
-        let dispatchProgressMs = preLaunchRec?.lastProgressAtMs;
-        let dispatchPersisted = dispatchStartMs !== undefined;
-        const persistDispatchBeforeForward = (): void => {
-          if (dispatchPersisted) return;
-          // Recover start time from a legacy pre-Fix-D project-bearing checker_prepared entry
-          // (launchDispatched === undefined), or record current clock right after all local
-          // guards pass and immediately before forwarding the launch RPC.
-          const legacyPreparedMs =
-            preLaunchRec?.launchDispatched === undefined && preLaunchRec?.projectId && preLaunchRec.preparedAt
-              ? Date.parse(preLaunchRec.preparedAt)
-              : Number.NaN;
-          dispatchStartMs = Number.isFinite(legacyPreparedMs) ? legacyPreparedMs : (params.now ?? Date.now)();
-          dispatchProgressMs = dispatchProgressMs ?? dispatchStartMs;
-          appendNextCheckerJournal(journalPath, params.runId, "checker_progress", clientRequestId, {
+          const preLaunchRec = lookupExistingChecker(journalPath, clientRequestId);
+          let dispatchStartMs = preLaunchRec?.waitStartedAtMs;
+          let dispatchProgressMs = preLaunchRec?.lastProgressAtMs;
+          let dispatchPersisted = dispatchStartMs !== undefined;
+          let launchWallReject: ((err: Error) => void) | undefined;
+          let cancelLaunchWallTimer: (() => void) | undefined;
+          let launchWallArmed = false;
+          const launchWallPromise = new Promise<never>((_resolve, reject) => {
+            launchWallReject = reject;
+          });
+          launchWallPromise.catch(() => {});
+
+          const armLaunchWallTimer = (startMs: number): void => {
+            if (launchWallArmed || !useLaunchWallTimer || wallTimeoutMs === undefined) return;
+            launchWallArmed = true;
+            const remaining = startMs + wallTimeoutMs - nowFn();
+            const makeWallErr = (): CheckerCapExceededError =>
+              new CheckerCapExceededError({
+                capKind: "wall_timeout",
+                threadId: "",
+                elapsedMs: nowFn() - startMs,
+                capMs: wallTimeoutMs,
+                stage: `checker:${role}`,
+              });
+            if (remaining <= 0) {
+              launchWallReject?.(makeWallErr());
+              return;
+            }
+            cancelLaunchWallTimer = scheduleLaunchTimer(() => {
+              launchWallReject?.(makeWallErr());
+            }, remaining);
+          };
+
+          const persistDispatchBeforeForward = (): void => {
+            if (!dispatchPersisted) {
+              // Recover start time from a legacy pre-Fix-D project-bearing checker_prepared entry
+              // (launchDispatched === undefined), or record current clock right after all local
+              // guards pass and immediately before forwarding the launch RPC.
+              const legacyPreparedMs =
+                preLaunchRec?.launchDispatched === undefined && preLaunchRec?.projectId && preLaunchRec.preparedAt
+                  ? Date.parse(preLaunchRec.preparedAt)
+                  : Number.NaN;
+              dispatchStartMs = Number.isFinite(legacyPreparedMs) ? legacyPreparedMs : nowFn();
+              dispatchProgressMs = dispatchProgressMs ?? dispatchStartMs;
+              appendNextCheckerJournal(journalPath, params.runId, "checker_progress", clientRequestId, {
+                role,
+                briefId: brief.briefId,
+                briefSha256: brief.briefSha256,
+                requestSha256: brief.requestSha256,
+                baseSha: effectiveBaseSha,
+                commitSha,
+                clientRequestId,
+                projectId,
+                checkoutDir,
+                modelSelection: pinnedModelSelection,
+                provider: pinnedModelSelection.provider,
+                model: pinnedModelSelection.model,
+                waitStartedAtMs: dispatchStartMs,
+                lastProgressAtMs: dispatchProgressMs,
+                launchDispatched: true,
+              });
+              dispatchPersisted = true;
+            }
+            armLaunchWallTimer(dispatchStartMs!);
+          };
+
+          if (dispatchPersisted) {
+            armLaunchWallTimer(dispatchStartMs!);
+          } else if (!client.supportsBeforeForwardHook) {
+            persistDispatchBeforeForward();
+          }
+
+          let launched: Record<string, unknown>;
+          try {
+            const launchCall = launchGuardedThread(
+              client,
+              capabilities,
+              {
+                projectId,
+                title: `fullsend-${role}-${brief.briefId}${attemptNumber > 1 ? `-a${attemptNumber}` : ""}`,
+                modelSelection: pinnedModelSelection,
+                runtimeMode: params.runtimeMode ?? "auto",
+                workspaceStrategy: { type: "root" },
+                clientRequestId,
+                outputSchema: effectiveOutputSchema,
+                message: verified.briefText,
+              },
+              client.supportsBeforeForwardHook ? { onBeforeForward: persistDispatchBeforeForward } : undefined,
+            );
+            launchCall.catch(() => {});
+            launched = await Promise.race([launchCall, launchWallPromise]);
+          } finally {
+            cancelLaunchWallTimer?.();
+          }
+          if (launched.deduplicated === true) reattached = true;
+          threadId = typeof launched.threadId === "string" && launched.threadId.trim() ? launched.threadId.trim() : "";
+          if (!threadId) {
+            throw new Error(`t3_thread_launch for checker '${role}' returned no threadId.`);
+          }
+          threadRunId = typeof launched.runId === "string" && launched.runId.trim() ? launched.runId.trim() : undefined;
+
+          const startedWaitMs = dispatchStartMs ?? nowFn();
+          const startedProgressMs = dispatchProgressMs ?? startedWaitMs;
+          appendNextCheckerJournal(journalPath, params.runId, "checker_started", clientRequestId, {
             role,
             briefId: brief.briefId,
             briefSha256: brief.briefSha256,
@@ -1385,76 +1489,23 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
             clientRequestId,
             projectId,
             checkoutDir,
+            threadId,
+            ...(threadRunId ? { threadRunId } : {}),
             modelSelection: pinnedModelSelection,
             provider: pinnedModelSelection.provider,
             model: pinnedModelSelection.model,
-            waitStartedAtMs: dispatchStartMs,
-            lastProgressAtMs: dispatchProgressMs,
-            launchDispatched: true,
+            waitStartedAtMs: startedWaitMs,
+            lastProgressAtMs: startedProgressMs,
           });
-          dispatchPersisted = true;
-        };
-        if (!client.supportsBeforeForwardHook) {
-          persistDispatchBeforeForward();
+          startedJournaled = true;
+          retainForResume = false;
         }
-        const launched = await launchGuardedThread(
-          client,
-          capabilities,
-          {
-            projectId,
-            title: `fullsend-${role}-${brief.briefId}${attemptNumber > 1 ? `-a${attemptNumber}` : ""}`,
-            modelSelection: pinnedModelSelection,
-            runtimeMode: params.runtimeMode ?? "auto",
-            workspaceStrategy: { type: "root" },
-            clientRequestId,
-            outputSchema: effectiveOutputSchema,
-            message: verified.briefText,
-          },
-          client.supportsBeforeForwardHook ? { onBeforeForward: persistDispatchBeforeForward } : undefined,
-        );
-        if (launched.deduplicated === true) reattached = true;
-        threadId = typeof launched.threadId === "string" && launched.threadId.trim() ? launched.threadId.trim() : "";
-        if (!threadId) {
-          throw new Error(`t3_thread_launch for checker '${role}' returned no threadId.`);
-        }
-        threadRunId = typeof launched.runId === "string" && launched.runId.trim() ? launched.runId.trim() : undefined;
 
-        const startedWaitMs = dispatchStartMs ?? (params.now ?? Date.now)();
-        const startedProgressMs = dispatchProgressMs ?? startedWaitMs;
-        appendNextCheckerJournal(journalPath, params.runId, "checker_started", clientRequestId, {
-          role,
-          briefId: brief.briefId,
-          briefSha256: brief.briefSha256,
-          requestSha256: brief.requestSha256,
-          baseSha: effectiveBaseSha,
-          commitSha,
-          clientRequestId,
-          projectId,
-          checkoutDir,
-          threadId,
-          ...(threadRunId ? { threadRunId } : {}),
-          modelSelection: pinnedModelSelection,
-          provider: pinnedModelSelection.provider,
-          model: pinnedModelSelection.model,
-          waitStartedAtMs: startedWaitMs,
-          lastProgressAtMs: startedProgressMs,
-        });
-        startedJournaled = true;
-        retainForResume = false;
-      }
+        const persistedForTiming = lookupExistingChecker(journalPath, clientRequestId);
+        const effectiveWaitStartMs = persistedForTiming?.waitStartedAtMs ?? nowFn();
+        const persistedLastProgressMs = persistedForTiming?.lastProgressAtMs;
+        const persistedLastItemCount = persistedForTiming?.lastItemCount;
 
-      const persistedForTiming = lookupExistingChecker(journalPath, clientRequestId);
-      const effectiveWaitStartMs = persistedForTiming?.waitStartedAtMs ?? (params.now ?? Date.now)();
-      const persistedLastProgressMs = persistedForTiming?.lastProgressAtMs;
-      const persistedLastItemCount = persistedForTiming?.lastItemCount;
-
-      const totalTimeoutMs = params.timeoutMs ?? roleConfig.timeoutMs;
-      const pollCapMs = params.waitPollTimeoutMs ?? Math.min(30_000, totalTimeoutMs);
-      const noProgressTimeoutMs = params.noProgressTimeoutMs ?? lock.checkerCaps.noProgressTimeoutMs;
-      const wallTimeoutMs = params.wallTimeoutMs ?? lock.checkerCaps.wallTimeoutMs;
-      let waited: Record<string, unknown>;
-      let effectiveRunId: string | undefined;
-      try {
         waited = await waitWithStallDetection(client, {
           threadId,
           runId: threadRunId,
@@ -1530,6 +1581,9 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
         if (err instanceof ThreadStalledError || err instanceof WaitAbortedError) {
           retainForResume = true;
         } else if (err instanceof CheckerCapExceededError) {
+          // Ensure finally runs cleanup (deleting temp project + any server-side thread accepted
+          // during a hung launch) even if the cap fired while retainForResume was true during launch.
+          retainForResume = false;
           // Fix D (R-P5 / S2): journal checker_capped BEFORE calling t3_thread_interrupt so a crash
           // after interrupt ack still recovers cleanly to attempt 2 instead of reattaching to a killed thread.
           const capPayloadBase = {
@@ -1542,7 +1596,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
             clientRequestId,
             ...(projectId ? { projectId } : {}),
             ...(checkoutDir ? { checkoutDir } : {}),
-            threadId,
+            ...(threadId ? { threadId } : {}),
             ...(threadRunId ? { threadRunId } : {}),
             modelSelection: pinnedModelSelection,
             provider: pinnedModelSelection.provider,
@@ -1559,26 +1613,30 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
           });
           let interrupted = false;
           let interruptError: string | undefined;
-          try {
-            const outcome = await requestAndConfirmInterrupt(client, {
-              threadId,
-              runId: threadRunId,
-              reason: err.message,
-              clientRequestId: `${clientRequestId}:interrupt`,
-            });
-            interrupted = outcome.interrupted;
-            interruptError = outcome.interruptError;
-          } catch (intErr) {
-            if (intErr instanceof TokenExpiredError) {
-              retainForResume = true;
-              appendNextCheckerJournal(journalPath, params.runId, "checker_capped", clientRequestId, {
-                ...capPayloadBase,
-                interrupted: false,
-                interruptError: intErr.message,
+          if (threadId) {
+            try {
+              const outcome = await requestAndConfirmInterrupt(client, {
+                threadId,
+                runId: threadRunId,
+                reason: err.message,
+                clientRequestId: `${clientRequestId}:interrupt`,
               });
-              throw intErr;
+              interrupted = outcome.interrupted;
+              interruptError = outcome.interruptError;
+            } catch (intErr) {
+              if (intErr instanceof TokenExpiredError) {
+                retainForResume = true;
+                appendNextCheckerJournal(journalPath, params.runId, "checker_capped", clientRequestId, {
+                  ...capPayloadBase,
+                  interrupted: false,
+                  interruptError: intErr.message,
+                });
+                throw intErr;
+              }
+              interruptError = intErr instanceof Error ? intErr.message : String(intErr);
             }
-            interruptError = intErr instanceof Error ? intErr.message : String(intErr);
+          } else {
+            interruptError = "t3_thread_launch timed out before returning a threadId; project deletion required for cleanup.";
           }
           appendNextCheckerJournal(journalPath, params.runId, "checker_capped", clientRequestId, {
             ...capPayloadBase,
