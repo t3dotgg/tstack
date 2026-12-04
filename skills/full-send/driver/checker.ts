@@ -676,6 +676,7 @@ async function readDiagnosticFullItemText(
   for (let chunkIdx = 0; truncated && chunkIdx < 20; chunkIdx += 1) {
     if (!item.itemId || nextOffset === undefined || seenOffsets.has(nextOffset)) break;
     seenOffsets.add(nextOffset);
+    opts?.wallGuard?.check();
     const chunk = await raceWithShortTimeout(
       client.callTool("t3_thread_read", {
         threadId,
@@ -691,6 +692,7 @@ async function readDiagnosticFullItemText(
         ? { signal: opts.signal, threadId, stage: opts.stage, wallGuard: opts.wallGuard }
         : undefined,
     );
+    opts?.wallGuard?.check();
     const chunkItem =
       (chunk as { item?: ActivityItem }).item ??
       (Array.isArray((chunk as { items?: unknown }).items)
@@ -806,6 +808,7 @@ async function readBestEffortSubmissionRejectionError(
       } else if (afterPosition !== undefined) {
         args.afterPosition = afterPosition;
       }
+      opts?.wallGuard?.check();
       const res = await raceWithShortTimeout(
         client.callTool("t3_thread_read", args),
         CAP_RECOVERY_RPC_TIMEOUT_MS,
@@ -813,6 +816,7 @@ async function readBestEffortSubmissionRejectionError(
         opts?.scheduleTimer,
         stageCtx,
       );
+      opts?.wallGuard?.check();
       const items = Array.isArray((res as { items?: unknown }).items)
         ? ((res as { items: ReadonlyArray<ActivityItem> }).items)
         : [];
@@ -988,6 +992,7 @@ async function reconcileCommittedRepairRun(
     opts.scheduleTimer,
     stageCtx,
   )) as Record<string, unknown>;
+  opts.wallGuard?.check();
 
   const nestedThread =
     typeof res.thread === "object" && res.thread !== null && !Array.isArray(res.thread)
@@ -1124,6 +1129,7 @@ async function readLastAssistantMessage(
       ? { signal: opts.signal, threadId, stage: opts.stage, wallGuard: opts.wallGuard }
       : undefined;
   try {
+    opts?.wallGuard?.check();
     const msgRes = await raceWithShortTimeout(
       client.callTool("t3_thread_read", {
         threadId,
@@ -1136,6 +1142,7 @@ async function readLastAssistantMessage(
       opts?.scheduleTimer,
       stageCtx,
     );
+    opts?.wallGuard?.check();
     const msgItems = Array.isArray((msgRes as { items?: unknown }).items)
       ? ((msgRes as { items: ReadonlyArray<unknown> }).items)
       : [];
@@ -1165,6 +1172,7 @@ async function readLastAssistantMessage(
       if (afterPosition !== undefined) {
         args.afterPosition = afterPosition;
       }
+      opts?.wallGuard?.check();
       const actRes = await raceWithShortTimeout(
         client.callTool("t3_thread_read", args),
         CAP_RECOVERY_RPC_TIMEOUT_MS,
@@ -1172,6 +1180,7 @@ async function readLastAssistantMessage(
         opts?.scheduleTimer,
         stageCtx,
       );
+      opts?.wallGuard?.check();
       const actItems = Array.isArray((actRes as { items?: unknown }).items)
         ? ((actRes as { items: ReadonlyArray<unknown> }).items)
         : [];

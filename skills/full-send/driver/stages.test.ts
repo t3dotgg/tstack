@@ -3130,8 +3130,10 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
         expect(fake.createdProjects).toHaveLength(2);
         const projA = fake.createdProjects.find((p) => p.title.includes("key-writer-a"))!;
         const projB = fake.createdProjects.find((p) => p.title.includes("key-writer-b"))!;
-        expect(projA?.workspaceRoot).toBeTruthy();
-        expect(projB?.workspaceRoot).toBeTruthy();
+        expect(typeof projA.workspaceRoot).toBe("string");
+        expect(projA.workspaceRoot!.length).toBeGreaterThan(0);
+        expect(typeof projB.workspaceRoot).toBe("string");
+        expect(projB.workspaceRoot!.length).toBeGreaterThan(0);
         expect(fake.projects.size).toBe(1);
         expect(fake.deletedProjectIds).toEqual([projB.id]);
         expect(fake.projects.has(projA.id)).toBe(true);

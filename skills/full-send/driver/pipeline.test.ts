@@ -6712,7 +6712,8 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
     const mergeSha = "dddddddddddddddddddddddddddddddddddddddd";
     const { lock } = loadLockFile();
 
-    const longAssistantMsg = `Root-cause explanation: ${"M".repeat(3500)} END`;
+    const longLaunchAssistantMsg = `Launch-turn prose without submit: ${"L".repeat(3500)} LAUNCH_END`;
+    const longAssistantMsg = `Repair-turn prose without submit: ${"M".repeat(3500)} REPAIR_END`;
     // Include trailing spaces + newline to verify verbatim preservation inside closing delimiter (Fix H R3).
     const schemaErrFromT3 = "Output did not match schema: /findings/0/category must be string   \n";
     const validReviewerOut = {
@@ -7726,7 +7727,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         kind: "activity_submissions",
         submissions: [],
         clearOutput: true,
-        assistantMessage: longAssistantMsg,
+        assistantMessage: longLaunchAssistantMsg,
         match: (args) => !String(args.title ?? "").endsWith("-a2"),
       });
       unitFake.injectFault("t3_thread_send", {
@@ -7863,13 +7864,13 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         return { status: "ready" };
       },
     });
-    // Force key_writer_b's first 2 attempts (+ their 2 repair turns) to end with null output and a >2KB assistant message!
+    // Force key_writer_b's first 2 attempts (+ their 2 repair turns) to end with null output and distinct >2KB launch vs repair prose!
     pipeFake.injectFault("t3_thread_launch", {
       kind: "activity_submissions",
       remaining: 2,
       submissions: [],
       clearOutput: true,
-      assistantMessage: longAssistantMsg,
+      assistantMessage: longLaunchAssistantMsg,
       match: (args) => {
         const isB = String(args.title ?? "").includes("key_writer_b");
         if (isB) keyWriterBLaunches += 1;
@@ -7944,9 +7945,8 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       expect(repairSendsB.map((c) => c.args.threadId)).toEqual([bThreads[0]!.threadId, bThreads[1]!.threadId]);
       expect(repairSendsB[0]!.args.message).toBe(CHECKER_NO_OUTPUT_REPAIR_PROMPT);
       expect(repairSendsB[1]!.args.message).toBe(CHECKER_NO_OUTPUT_REPAIR_PROMPT);
-      const bCid1 = stopped.runStopped?.checkerClientRequestId ?? "";
-      expect(bCid1).toContain(`fullsend:${pipeInit.runId}:key:`);
-      expect(bCid1).toContain("key_writer_b");
+      const bCid1 = `fullsend:${pipeInit.runId}:key:key_writer_b:${baseSha}`;
+      expect(stopped.runStopped?.checkerClientRequestId).toBe(bCid1);
       const bCid2 = `${bCid1}:cap-retry-2`;
       expect(repairSendsB.map((c) => c.args.clientRequestId)).toEqual([
         `${bCid1}:no-output-repair`,
@@ -7964,16 +7964,22 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       expect(pipeFake.projects.has(recB2.projectId!)).toBe(true);
       expect(recB1.lastAssistantMessage).toBe(expectedTruncPipe);
       expect(recB2.lastAssistantMessage).toBe(expectedTruncPipe);
-      // Verify exact ordered journal events for each distinct attempt (attempt 1 finishes before attempt 2 starts).
+      // Verify exact ordered journal event sequences for each distinct attempt (attempt 1 finishes before attempt 2 starts).
       const entries = parseJournalFile(pipeInit.runPaths.journalPath).entries;
       const b1Events = entries.filter((e) => e.transitionId === bCid1).map((e) => e.type);
       const b2Events = entries.filter((e) => e.transitionId === bCid2).map((e) => e.type);
-      expect(b1Events).toContain("checker_started");
-      expect(b1Events).toContain("checker_no_output_repair_requested");
-      expect(b1Events).toContain("checker_no_output");
-      expect(b2Events).toContain("checker_started");
-      expect(b2Events).toContain("checker_no_output_repair_requested");
-      expect(b2Events).toContain("checker_no_output");
+      const expectedAttemptEvents = [
+        "checker_prepared",
+        "checker_prepared",
+        "checker_progress",
+        "checker_started",
+        "checker_no_output_repair_requested",
+        "checker_no_output_repair_requested",
+        "checker_no_output_repair_requested",
+        "checker_no_output",
+      ];
+      expect(b1Events).toEqual(expectedAttemptEvents);
+      expect(b2Events).toEqual(expectedAttemptEvents);
       const b1StartSeq = entries.find((e) => e.transitionId === bCid1 && e.type === "checker_started")!.seq;
       const b1NoOutSeq = entries.find((e) => e.transitionId === bCid1 && e.type === "checker_no_output")!.seq;
       const b1RepairSeq = entries.find(
