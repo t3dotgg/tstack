@@ -733,6 +733,12 @@ def cmd_record(args: argparse.Namespace) -> int:
                 append_receipt_unlocked('answer_key_skip', {'reason': reason}, path=skip_path)
             return 0
         if grade_mode in ('oracle-grade', 'old-code-grade'):
+            oracle_files = getattr(args, 'oracle_files', None)
+            if oracle_files:
+                if grade_mode != 'oracle-grade':
+                    die('--oracle-files is only valid with --grade-mode oracle-grade')
+                if not args.files:
+                    die('--oracle-files requires --files')
             if bool(args.inputs) == bool(args.input_gen):
                 die(f'usage: gate record answer-key --grade-mode {grade_mode} requires exactly one of --inputs or --input-gen')
             if not args.runner:
@@ -821,6 +827,8 @@ def cmd_record(args: argparse.Namespace) -> int:
                     'manifest_layers': {},
                 }, head=start_head, path=start_receipts_path)
             return 0
+        if getattr(args, 'oracle_files', None):
+            die('--oracle-files is only valid with --grade-mode oracle-grade')
         if not (args.key and args.runner and args.files):
             die('usage: gate record answer-key --key FILE --runner CMD --files PATH... [--manifest FILE] (or --grade-mode oracle-grade|old-code-grade ... or --skip-reason TEXT)')
         key_p = Path(args.key).resolve()

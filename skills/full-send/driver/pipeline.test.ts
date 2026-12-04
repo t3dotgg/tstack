@@ -3603,14 +3603,24 @@ require_rules = get_one("--require-rules")
 files = get_many("--files")
 oracle_files = get_many("--oracle-files")
 assert len(files) > 0, "expected non-empty --files"
-assert len(oracle_files) == 2, f"expected 2 --oracle-files, got {oracle_files}"
+assert len(oracle_files) == 2 and oracle_files[0] != oracle_files[1], f"expected 2 distinct --oracle-files, got {oracle_files}"
 for of in oracle_files:
     assert os.path.isfile(of), f"oracle file missing: {of}"
     assert not os.path.abspath(of).startswith(os.path.abspath(repo)), f"oracle file inside repo: {of}"
+oa_argv = shlex.split(oracle_a)
+ob_argv = shlex.split(oracle_b)
+assert os.path.abspath(oa_argv[1]) == os.path.abspath(oracle_files[0]), f"oracle_a {oa_argv} != {oracle_files[0]}"
+assert os.path.abspath(ob_argv[1]) == os.path.abspath(oracle_files[1]), f"oracle_b {ob_argv} != {oracle_files[1]}"
 
 gen_proc = subprocess.run([*shlex.split(input_gen), "--seed", f"seed-{commit_sha[:8]}", "--attempt", str(attempt)], capture_output=True, text=True)
 assert gen_proc.returncode == 0, f"input-gen failed: {gen_proc.stderr}"
 cases = json.loads(gen_proc.stdout)["cases"]
+expected_cases = [
+    {"layer": "core", "rule": "R-DOUBLE", "input": 2},
+    {"layer": "core", "rule": "R-ZERO", "input": 0},
+    {"layer": "core", "rule": "R-DOUBLE", "input": 5},
+]
+assert cases == expected_cases, f"unexpected drawn cases: {cases}"
 payload = json.dumps({"cases": [{"layer": c["layer"], "input": c["input"]} for c in cases]})
 
 def run_cmd(cmd_str, cwd):
@@ -3623,10 +3633,11 @@ def run_cmd(cmd_str, cwd):
 res_a = run_cmd(oracle_a, repo)
 res_b = run_cmd(oracle_b, repo)
 res_c = run_cmd(runner, repo)
-assert res_a == res_b == res_c, f"mismatch: a={res_a} b={res_b} c={res_c}"
+expected_results = {"status": "ok", "results": [{"ok": True, "value": 4}, {"ok": True, "value": 0}, {"ok": True, "value": 10}]}
+assert res_a == res_b == res_c == expected_results, f"mismatch: a={res_a} b={res_b} c={res_c}"
 
 with open(${JSON.stringify(keytoolLogPath)}, "a") as lf:
-    lf.write(json.dumps({"commit_sha": commit_sha, "files": files, "oracle_files": oracle_files, "require_rules": require_rules}) + "\\n")
+    lf.write(json.dumps({"commit_sha": commit_sha, "files": files, "oracle_files": oracle_files, "oracle_a": oracle_a, "oracle_b": oracle_b, "cases": cases, "require_rules": require_rules}) + "\\n")
 
 receipt = {
     "accepted": True,
@@ -3829,13 +3840,32 @@ sys.exit(2)
       const ktCalls = readFileSync(keytoolLogPath, "utf8")
         .trim()
         .split("\n")
-        .map((line) => JSON.parse(line) as { commit_sha: string; files: string[]; oracle_files: string[]; require_rules: string });
+        .map(
+          (line) =>
+            JSON.parse(line) as {
+              commit_sha: string;
+              files: string[];
+              oracle_files: string[];
+              oracle_a: string;
+              oracle_b: string;
+              cases: Array<{ layer: string; rule: string; input: number }>;
+              require_rules: string;
+            },
+        );
       expect(ktCalls).toHaveLength(2);
       for (const c of ktCalls) {
         expect(c.commit_sha).toBe(fixedHeadSha);
         expect(c.files).toContain("app.py");
         expect(c.files).toContain("scripts/grade_runner.py");
         expect(c.oracle_files).toHaveLength(2);
+        expect(c.oracle_files[0]).not.toBe(c.oracle_files[1]);
+        expect(c.oracle_a).toContain(c.oracle_files[0]!);
+        expect(c.oracle_b).toContain(c.oracle_files[1]!);
+        expect(c.cases).toEqual([
+          { layer: "core", rule: "R-DOUBLE", input: 2 },
+          { layer: "core", rule: "R-ZERO", input: 0 },
+          { layer: "core", rule: "R-DOUBLE", input: 5 },
+        ]);
         expect(c.require_rules).toBe("R-DOUBLE,R-ZERO");
       }
     } finally {
@@ -3998,6 +4028,62 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       expect(done.gradePlans?.[headSha]?.runnerCommand).toBe("python3 custom_cli_runner.py");
       expect(done.gradePlans?.[headSha]?.inputsPath).toBe(overrideInputs);
       expect(done.gradePlans?.[headSha]?.inputGen).toBeUndefined();
+
+      // S1: Runner descriptor validation rejects entry/argv mismatch (cannot verify one file and execute another).
+      const { validateRunnerDescriptor } = await import("./schemas.ts");
+      const s1Errors: string[] = [];
+      validateRunnerDescriptor(
+        { runtime: "python3", entry: "README.md", argv: ["scripts/actual_runner.py"] },
+        "runner",
+        s1Errors,
+      );
+      expect(s1Errors.join("; ")).toContain("must equal runner.entry");
+
+      // S4: Replay after pending_fix_completed (before build_completed) atomically restores newHeadSha, claims, and gradeRunner!
+      const s4StateDir = join(caseDir, "state-s4");
+      const s4Init = initializeRun({
+        requestBytes: Buffer.from("Test S4 atomic fix completion.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/tstack",
+        baseSha,
+        baseBranch: "main",
+        proofCommands: ["true"],
+        projectId: "proj-s4",
+        stateDir: s4StateDir,
+        mcpUrl: fakeOverride.mcpUrl,
+        mode: "full",
+      });
+      const { appendNextJournalEntry, resolveRunPaths } = await import("./journal.ts");
+      const s4JournalPath = resolveRunPaths(s4StateDir, s4Init.runId).journalPath;
+      appendNextJournalEntry(s4JournalPath, {
+        runId: s4Init.runId,
+        type: "build_completed",
+        stage: "build",
+        transitionId: `${s4Init.runId}:build:1`,
+        payload: { headSha: baseSha, branch: "feat/s4", baseBranch: "main", claims: ["initial"] },
+      });
+      appendNextJournalEntry(s4JournalPath, {
+        runId: s4Init.runId,
+        type: "pending_fix_completed",
+        stage: "grade",
+        transitionId: `${s4Init.runId}:fix:grade:1:done`,
+        payload: {
+          clientRequestId: `fullsend:${s4Init.runId}:fix:grade:1:${baseSha}`,
+          previousHeadSha: baseSha,
+          newHeadSha: headSha,
+          claims: ["fixed-shim"],
+          gradeRunner: { runtime: "python3", entry: "scripts/grade_runner.py", argv: ["scripts/grade_runner.py"] },
+        },
+      });
+      const s4Replayed = replayJournal(s4JournalPath).state;
+      expect(s4Replayed.headSha).toBe(headSha);
+      expect(s4Replayed.build?.headSha).toBe(headSha);
+      expect(s4Replayed.build?.claims).toEqual(["fixed-shim"]);
+      expect(s4Replayed.build?.gradeRunner).toEqual({
+        runtime: "python3",
+        entry: "scripts/grade_runner.py",
+        argv: ["scripts/grade_runner.py"],
+      });
     } finally {
       fakeOverride.stop();
     }

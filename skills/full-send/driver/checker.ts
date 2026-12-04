@@ -758,13 +758,16 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
   params: RunCheckerParams<R, Out>,
 ): Promise<RunCheckerResult<R, Out>> {
   const { role, commitSha, brief, lock, capabilities, client } = params;
+  if (!isCheckerRole(role)) {
+    throw new Error(`Role '${String(role)}' is not a valid checker role.`);
+  }
+  if (role === "reviewer" && (params.validateOutputOverride || params.outputSchemaOverride)) {
+    throw new Error("Custom output schema/validator overrides are forbidden for reviewer role.");
+  }
   const validateOutput = (raw: unknown): Out =>
     params.validateOutputOverride ? params.validateOutputOverride(raw) : (validateCheckerOutput(role, raw) as unknown as Out);
   const effectiveOutputSchema = params.outputSchemaOverride ?? getCheckerOutputSchema(role);
   const isBaseOnly = isKeyWriterRole(role) || params.baseOnly === true;
-  if (!isCheckerRole(role)) {
-    throw new Error(`Role '${String(role)}' is not a valid checker role.`);
-  }
   if (!FULL_SHA_RE.test(commitSha)) {
     throw new Error(`Invalid commitSha '${commitSha}' (expected 40-hex SHA).`);
   }
@@ -845,7 +848,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
     }
     if (existing.status === "completed") {
       const validated = validateOutput(existing.output);
-      if (!params.validateOutputOverride) {
+      if (role === "reviewer" || !params.validateOutputOverride) {
         assertOutputMatchesBoundShas(role, validated as unknown as CheckerOutputByRole[CheckerRole], effectiveBaseSha, commitSha);
       }
       if (!existing.cleanedUp && (existing.projectId || existing.checkoutDir)) {
@@ -1018,7 +1021,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
     await verifySingleAcceptedSubmission(client, role, threadId, effectiveRunId, waited.output, validateOutput);
 
     const validated = validateOutput(waited.output);
-    if (!params.validateOutputOverride) {
+    if (role === "reviewer" || !params.validateOutputOverride) {
       assertOutputMatchesBoundShas(role, validated as unknown as CheckerOutputByRole[CheckerRole], effectiveBaseSha, commitSha);
     }
 

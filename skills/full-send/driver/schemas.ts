@@ -502,14 +502,16 @@ export function validateRunnerDescriptor(raw: unknown, path: string, errors: str
     errors.push(`${path}.runtime must be one of ${RUNNER_RUNTIMES.join(", ")}`);
   }
   const entry = requireNonEmptyString(obj.entry, `${path}.entry`, errors).trim();
+  const entrySegments = entry ? entry.split(/[\\/]+/u) : [];
   if (
     entry &&
     (entry.startsWith("/") ||
       entry.startsWith("\\") ||
+      entry.includes("\\") ||
       entry.includes("\0") ||
-      entry.split(/[\\/]+/u).includes(".."))
+      entrySegments.some((seg) => seg === "" || seg === "." || seg === ".."))
   ) {
-    errors.push(`${path}.entry must be a clean repo-relative file path without '..'`);
+    errors.push(`${path}.entry must be a clean normalized repo-relative file path without '.', '..', or backslashes`);
   }
   const argv: string[] = [];
   if (!Array.isArray(obj.argv)) {
@@ -525,13 +527,61 @@ export function validateRunnerDescriptor(raw: unknown, path: string, errors: str
     }
   }
   if (!runtime || !RUNNER_RUNTIME_SET.has(String(runtime)) || !entry) return null;
-  return { runtime: runtime as RunnerRuntime, entry, argv };
+  const rt = runtime as RunnerRuntime;
+  // Bind executed argv strictly to the verified tracked `entry` path (prevent verifying one file and executing another).
+  if (rt === "python3" || rt === "node") {
+    if (argv.length > 0 && argv[0] !== entry) {
+      errors.push(`${path}.argv[0] must equal ${path}.entry ('${entry}') for runtime '${rt}'`);
+    }
+  } else if (rt === "bun") {
+    const validDirect = argv.length === 0 || argv[0] === entry;
+    const validRun = argv.length >= 2 && argv[0] === "run" && argv[1] === entry;
+    if (!validDirect && !validRun) {
+      errors.push(`${path}.argv must be empty, start with '${entry}', or start with ['run', '${entry}'] for runtime 'bun'`);
+    }
+  } else if (rt === "cargo") {
+    if (entry !== "Cargo.toml" && !entry.endsWith("/Cargo.toml")) {
+      errors.push(`${path}.entry must point to a Cargo.toml manifest for runtime 'cargo'`);
+    }
+    if (argv.length === 0 || argv[0] !== "run") {
+      errors.push(`${path}.argv must start with 'run' for runtime 'cargo'`);
+    }
+    const mpIdx = argv.indexOf("--manifest-path");
+    if (mpIdx !== -1 && argv[mpIdx + 1] !== entry) {
+      errors.push(`${path}.argv --manifest-path must equal ${path}.entry ('${entry}')`);
+    }
+    if (entry !== "Cargo.toml" && mpIdx === -1) {
+      errors.push(`${path}.argv must include ['--manifest-path', '${entry}'] when entry is not root Cargo.toml`);
+    }
+  } else if (rt === "swift") {
+    if (entry.endsWith(".swift")) {
+      if (argv.length > 0 && argv[0] !== entry) {
+        errors.push(`${path}.argv[0] must equal ${path}.entry ('${entry}') for swift script execution`);
+      }
+    } else if (entry === "Package.swift" || entry.endsWith("/Package.swift")) {
+      if (argv.length === 0 || argv[0] !== "run") {
+        errors.push(`${path}.argv must start with 'run' for swift package execution`);
+      }
+    } else {
+      errors.push(`${path}.entry must be a .swift file or Package.swift for runtime 'swift'`);
+    }
+  }
+  return { runtime: rt, entry, argv };
 }
 
 export function runnerDescriptorToExecArgv(desc: RunnerDescriptor): string[] {
-  // Always execute without a shell. Include `entry` automatically when argv does not already reference it.
+  // Always execute without a shell, bound to the verified `desc.entry`.
+  if (desc.runtime === "python3" || desc.runtime === "node") {
+    const extra = desc.argv[0] === desc.entry ? desc.argv.slice(1) : desc.argv;
+    return [desc.runtime, desc.entry, ...extra];
+  }
+  if (desc.runtime === "bun") {
+    if (desc.argv.length === 0) return ["bun", "run", desc.entry];
+    if (desc.argv[0] === "run" && desc.argv[1] === desc.entry) return ["bun", ...desc.argv];
+    const extra = desc.argv[0] === desc.entry ? desc.argv.slice(1) : desc.argv;
+    return ["bun", desc.entry, ...extra];
+  }
   if (desc.argv.length === 0) {
-    if (desc.runtime === "bun") return ["bun", "run", desc.entry];
     return [desc.runtime, desc.entry];
   }
   return [desc.runtime, ...desc.argv];

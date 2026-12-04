@@ -2276,6 +2276,31 @@ class GateTests(unittest.TestCase):
         env['TSTACK_ANSWER_KEY_TOOL'] = str(fake_kt)
         bad_skip = f.gate('record', 'answer-key', '--skip-reason', 'not allowed', '--oracle-files', str(oa), env=env)
         self.assertEqual(bad_skip.returncode, 2, bad_skip.stdout + bad_skip.stderr)
+        self.assertIn('pass either --skip-reason or grading flags, not both', bad_skip.stderr)
+
+        # --oracle-files without --files MUST be rejected cleanly (never silently dropped)
+        bad_no_files = f.gate(
+            'record', 'answer-key', '--grade-mode', 'oracle-grade',
+            '--oracle-a', 'echo oa', '--model-a', 'gpt-6.2-sol',
+            '--oracle-b', 'echo ob', '--model-b', 'gemini-4-neon',
+            '--runner', 'echo cand', '--inputs', str(inputs_file),
+            '--oracle-files', str(oa), str(ob),
+            env=env,
+        )
+        self.assertEqual(bad_no_files.returncode, 2, bad_no_files.stdout + bad_no_files.stderr)
+        self.assertIn('--oracle-files requires --files', bad_no_files.stderr)
+
+        # --oracle-files outside oracle-grade mode MUST be rejected
+        bad_mode = f.gate(
+            'record', 'answer-key', '--grade-mode', 'old-code-grade',
+            '--base-runner', 'echo base', '--base-ref', f.base(),
+            '--runner', 'echo cand', '--inputs', str(inputs_file),
+            '--files', 'app.py', '--oracle-files', str(oa),
+            env=env,
+        )
+        self.assertEqual(bad_mode.returncode, 2, bad_mode.stdout + bad_mode.stderr)
+        self.assertIn('--oracle-files is only valid with --grade-mode oracle-grade', bad_mode.stderr)
+
         proc = f.gate(
             'record', 'answer-key', '--grade-mode', 'oracle-grade',
             '--oracle-a', 'echo oa', '--model-a', 'gpt-6.2-sol',

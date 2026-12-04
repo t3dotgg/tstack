@@ -84,6 +84,8 @@ export interface RunKeyStageParams {
   readonly timeoutMs?: number;
   readonly waitPollTimeoutMs?: number;
   readonly runtimeMode?: "approval-required" | "auto";
+  readonly gradeModeOverride?: KeyGradeMode;
+  readonly hasCliBaseRunnerOverride?: boolean;
 }
 
 export interface KeyOracleSpec {
@@ -422,10 +424,10 @@ function buildInputGenWrapperSource(
     "    ap.add_argument('--attempt', required=True)",
     "    args = ap.parse_args()",
     "    merged = []",
-    "    seen: dict[tuple[str, str], str] = {}",
-    "    seen_rules: set[str] = set()",
-    "    for cmd in GENERATORS:",
-    "        proc = subprocess.run([*cmd, '--seed', str(args.seed), '--attempt', str(args.attempt)], capture_output=True, text=True)",
+    "    key_to_idx: dict[tuple[str, str], int] = {}",
+    "    rule_counts: dict[str, int] = {}",
+    "    for idx, cmd in enumerate(GENERATORS):",
+    "        proc = subprocess.run([*cmd, '--seed', f'{args.seed}:g{idx}', '--attempt', str(args.attempt)], capture_output=True, text=True)",
     "        if proc.returncode != 0:",
     "            sys.stderr.write(f'generator {cmd} exited {proc.returncode}: {proc.stderr or proc.stdout}\\n')",
     "            return 2",
@@ -444,15 +446,18 @@ function buildInputGenWrapperSource(
     "                sys.stderr.write('generator case missing layer, rule, or input\\n')",
     "                return 2",
     "            key = (layer, json.dumps(c['input'], sort_keys=True, separators=(',', ':')))",
-    "            if key in seen:",
-    "                if seen[key] != rule:",
-    "                    sys.stderr.write(f'conflicting rules {seen[key]!r} vs {rule!r} for same (layer, input)\\n')",
-    "                    return 2",
+    "            if key in key_to_idx:",
+    "                prev_idx = key_to_idx[key]",
+    "                prev_rule = merged[prev_idx]['rule']",
+    "                if prev_rule != rule and rule_counts.get(rule, 0) == 0 and rule_counts.get(prev_rule, 0) > 1:",
+    "                    rule_counts[prev_rule] -= 1",
+    "                    merged[prev_idx]['rule'] = rule",
+    "                    rule_counts[rule] = rule_counts.get(rule, 0) + 1",
     "                continue",
-    "            seen[key] = rule",
-    "            seen_rules.add(rule)",
+    "            key_to_idx[key] = len(merged)",
+    "            rule_counts[rule] = rule_counts.get(rule, 0) + 1",
     "            merged.append({'layer': layer, 'rule': rule, 'input': c['input']})",
-    "    missing = [r for r in REQUIRED_RULES if r not in seen_rules]",
+    "    missing = [r for r in REQUIRED_RULES if rule_counts.get(r, 0) == 0]",
     "    if missing:",
     "        sys.stderr.write(f'input generator did not cover required rules: {missing}\\n')",
     "        return 2",
@@ -630,6 +635,37 @@ function assertReplayedKeyStageValid(
   }
 }
 
+function resolveOrAssembleKeyBrief(params: {
+  readonly runDir: string;
+  readonly journalPath: string;
+  readonly clientRequestId: string;
+  readonly assemble: () => {
+    readonly briefId: string;
+    readonly briefPath: string;
+    readonly briefSha256: string;
+    readonly requestSha256: string;
+  };
+}): {
+  readonly briefId: string;
+  readonly briefPath: string;
+  readonly briefSha256: string;
+  readonly requestSha256: string;
+} {
+  const existing = readJournalStateIfPresent(params.journalPath)?.checkers[params.clientRequestId];
+  if (existing && existing.briefId && existing.briefSha256) {
+    const existingBriefPath = join(params.runDir, "briefs", `${existing.briefId}.md`);
+    if (existsSync(existingBriefPath)) {
+      return {
+        briefId: existing.briefId,
+        briefPath: existingBriefPath,
+        briefSha256: existing.briefSha256,
+        requestSha256: existing.requestSha256 ?? "",
+      };
+    }
+  }
+  return params.assemble();
+}
+
 async function runOneKeyWriter(
   role: "key_writer_a" | "key_writer_b",
   params: RunKeyStageParams,
@@ -638,13 +674,21 @@ async function runOneKeyWriter(
 ): Promise<KeyWriterDecisionSummary> {
   // Design §3 & §4: builder claims / skip requests are NEVER forwarded to key writers and NEVER skip this stage.
   const briefId = `${role.replaceAll("_", "-")}-${params.baseSha.slice(0, 12)}`;
-  const brief = assembleBrief({
+  const clientRequestId = `fullsend:${params.runId}:key:${role}:${params.baseSha}`;
+  const brief = resolveOrAssembleKeyBrief({
     runDir: params.runDir,
-    requestPath,
-    expectedRequestSha256: params.expectedRequestSha256,
-    role,
-    briefId,
-    baseSha: params.baseSha,
+    journalPath,
+    clientRequestId,
+    assemble: () =>
+      assembleBrief({
+        runDir: params.runDir,
+        requestPath,
+        expectedRequestSha256: params.expectedRequestSha256,
+        role,
+        briefId,
+        baseSha: params.baseSha,
+        keyPhase: "spec",
+      }),
   });
   const checked = await runChecker({
     runId: params.runId,
@@ -660,12 +704,12 @@ async function runOneKeyWriter(
       briefId: brief.briefId,
       briefPath: brief.briefPath,
       briefSha256: brief.briefSha256,
-      requestSha256: brief.requestSha256,
+      requestSha256: brief.requestSha256 || params.expectedRequestSha256,
     },
     lock: params.lock,
     capabilities: params.capabilities,
     client: params.client,
-    clientRequestId: `fullsend:${params.runId}:key:${role}:${params.baseSha}`,
+    clientRequestId,
     timeoutMs: params.timeoutMs,
     waitPollTimeoutMs: params.waitPollTimeoutMs,
     runtimeMode: params.runtimeMode,
@@ -699,14 +743,22 @@ async function runKeyOracleAuthor(
   allowEmptyOracle: boolean,
 ): Promise<KeyOracleAuthorOutput> {
   const briefId = `${role.replaceAll("_", "-")}-oracle-${params.baseSha.slice(0, 12)}`;
-  const brief = assembleBrief({
+  const clientRequestId = `fullsend:${params.runId}:key:oracle:${role}:${params.baseSha}`;
+  const brief = resolveOrAssembleKeyBrief({
     runDir: params.runDir,
-    requestPath,
-    expectedRequestSha256: params.expectedRequestSha256,
-    role,
-    briefId,
-    baseSha: params.baseSha,
-    extraInstructions,
+    journalPath,
+    clientRequestId,
+    assemble: () =>
+      assembleBrief({
+        runDir: params.runDir,
+        requestPath,
+        expectedRequestSha256: params.expectedRequestSha256,
+        role,
+        briefId,
+        baseSha: params.baseSha,
+        keyPhase: "oracle",
+        extraInstructions,
+      }),
   });
   const checked = await runChecker({
     runId: params.runId,
@@ -722,12 +774,12 @@ async function runKeyOracleAuthor(
       briefId: brief.briefId,
       briefPath: brief.briefPath,
       briefSha256: brief.briefSha256,
-      requestSha256: brief.requestSha256,
+      requestSha256: brief.requestSha256 || params.expectedRequestSha256,
     },
     lock: params.lock,
     capabilities: params.capabilities,
     client: params.client,
-    clientRequestId: `fullsend:${params.runId}:key:oracle:${role}:${params.baseSha}`,
+    clientRequestId,
     timeoutMs: params.timeoutMs,
     waitPollTimeoutMs: params.waitPollTimeoutMs,
     runtimeMode: params.runtimeMode,
@@ -839,20 +891,27 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
     const proposalBSha256 = sha256Text(canonicalJson(proposalBObj));
 
     const arbBriefId = `key-arbiter-${params.baseSha.slice(0, 12)}`;
-    const arbBrief = assembleBrief({
+    const arbClientRequestId = `fullsend:${params.runId}:key:arbitrate:${params.baseSha}`;
+    const arbBrief = resolveOrAssembleKeyBrief({
       runDir: params.runDir,
-      requestPath,
-      expectedRequestSha256: params.expectedRequestSha256,
-      role: "arbiter",
-      briefId: arbBriefId,
-      baseSha: params.baseSha,
-      keyArbitration: true,
-      extraInstructions: buildKeyArbitrationInstructions({
-        proposalA: proposalAObj,
-        proposalB: proposalBObj,
-        proposalASha256,
-        proposalBSha256,
-      }),
+      journalPath,
+      clientRequestId: arbClientRequestId,
+      assemble: () =>
+        assembleBrief({
+          runDir: params.runDir,
+          requestPath,
+          expectedRequestSha256: params.expectedRequestSha256,
+          role: "arbiter",
+          briefId: arbBriefId,
+          baseSha: params.baseSha,
+          keyArbitration: true,
+          extraInstructions: buildKeyArbitrationInstructions({
+            proposalA: proposalAObj,
+            proposalB: proposalBObj,
+            proposalASha256,
+            proposalBSha256,
+          }),
+        }),
     });
     const arbChecked = await runChecker({
       runId: params.runId,
@@ -917,10 +976,21 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
     arbitrationReason = arbOut.reason;
   }
 
-  // Probe base_runner on baseSha when old-code-grade is selected; fall back to oracle-grade if base cannot run it.
+  // Apply explicit CLI --grade-mode override BEFORE base probing and Phase 4b so Phase 4b produces the artifacts the effective mode needs.
+  if (params.gradeModeOverride) {
+    lockedGradeMode = params.gradeModeOverride;
+    if (lockedGradeMode === "oracle-grade") {
+      lockedBaseRunner = undefined;
+    }
+  }
+
+  // Probe base_runner on baseSha when old-code-grade is selected; fall back to oracle-grade if base cannot run it
+  // (unless caller explicitly forced old-code-grade with a CLI --grade-base-runner override).
   if (lockedGradeMode === "old-code-grade") {
     if (!lockedBaseRunner) {
-      lockedGradeMode = "oracle-grade";
+      if (!params.hasCliBaseRunnerOverride) {
+        lockedGradeMode = "oracle-grade";
+      }
     } else {
       const baseProbe = await verifyRunnerShimOnCommit({
         repoRoot: params.repoRoot,
@@ -931,8 +1001,10 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
         label: "base runner probe",
       });
       if (!baseProbe.ok) {
-        lockedGradeMode = "oracle-grade";
-        lockedBaseRunner = undefined;
+        if (!params.hasCliBaseRunnerOverride) {
+          lockedGradeMode = "oracle-grade";
+          lockedBaseRunner = undefined;
+        }
       }
     }
   }
@@ -947,6 +1019,7 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
     entryPoint: lockedEntryPoint,
     rules: lockedRules,
     publicFixtures: lockedPublicFixtures,
+    generatorOnly: lockedGradeMode === "old-code-grade",
   });
 
   const extFor = (lang: OracleLanguage): string => (lang === "python3" ? "py" : "ts");

@@ -1695,6 +1695,21 @@ export function replayJournal(journalPath: string): ReplayResult {
       case "pending_fix_completed": {
         if (typeof p.newHeadSha === "string" && p.newHeadSha) {
           headSha = p.newHeadSha;
+          const fixClaims =
+            Array.isArray(p.claims) && p.claims.every((c) => typeof c === "string")
+              ? [...(p.claims as string[])]
+              : undefined;
+          const fixGradeRunner = parseStoredRunnerDescriptor(p.gradeRunner);
+          if (build) {
+            build = {
+              ...build,
+              headSha: p.newHeadSha,
+              ...(fixClaims ? { claims: fixClaims } : {}),
+              ...(fixGradeRunner ? { gradeRunner: fixGradeRunner } : {}),
+              completedSeq: entry.seq,
+              completedAt: entry.ts,
+            };
+          }
         }
         pendingFix = undefined;
         break;

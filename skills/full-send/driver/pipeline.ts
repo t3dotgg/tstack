@@ -1395,6 +1395,8 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         clientRequestId,
         previousHeadSha: params.headSha,
         newHeadSha: fixed.headSha,
+        ...(fixed.claims ? { claims: fixed.claims } : {}),
+        ...(fixed.gradeRunner ? { gradeRunner: fixed.gradeRunner } : {}),
       });
       append("build_completed", "build", `${runId}:build:fix-${params.stage}-${params.attempt}`, {
         headSha: fixed.headSha,
@@ -2430,6 +2432,8 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           client,
           waitPollTimeoutMs: opts.waitPollTimeoutMs,
           runtimeMode: opts.checkerRuntimeMode,
+          ...(persistedGradeCfg?.mode ? { gradeModeOverride: persistedGradeCfg.mode } : {}),
+          ...(persistedGradeCfg?.baseRunnerCommand?.trim() ? { hasCliBaseRunnerOverride: true } : {}),
         });
         if (keyResult.status === "key_writer_disagreement") {
           return stopRun(

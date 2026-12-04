@@ -36,6 +36,7 @@ export interface AssembleBriefParams {
   readonly builderClaims?: string | ReadonlyArray<string>;
   readonly extraInstructions?: string;
   readonly keyArbitration?: boolean;
+  readonly keyPhase?: "spec" | "oracle";
 }
 
 export interface AssembledBrief {
@@ -99,11 +100,11 @@ export function buildKeyOraclePhaseInstructions(params: {
     "",
     "Protocol requirements:",
     "- Choose `language: \"python3\"` (preferred, stdlib only) or `\"bun\"`.",
-    params.generatorOnly
-      ? "- For `old-code-grade`, `oracle_source` may be a minimal pass-through stub implementing the runner protocol below, while `input_gen_source` MUST be a complete deterministic seeded generator."
+    params.generatorOnly || params.gradeMode === "old-code-grade"
+      ? "- For `old-code-grade`, set `oracle_source: \"\"` (the base commit IS the oracle) and return only a complete deterministic seeded generator in `input_gen_source`."
       : "- `oracle_source` MUST be a self-contained executable script (no external network/packages) that reads JSON `{\"cases\": [{\"layer\": ..., \"input\": ...}]}` from stdin and writes JSON `{\"status\": \"ok\", \"results\": [{\"ok\": true, \"value\": ...}]}` to stdout with one result per case in exact order, implementing the locked entry point behavior strictly from the verbatim user request.",
     "- `input_gen_source` MUST be a self-contained executable script accepting `--seed <string> --attempt <int>` (using the seed deterministically via hash/PRNG) and writing JSON `{\"cases\": [{\"layer\": \"...\", \"rule\": \"...\", \"input\": ...}]}` to stdout covering EVERY locked rule ID above with non-trivial edge cases and NO conflicting rules for identical `(layer, input)`.",
-    "- Do NOT write files to the candidate repo; return both scripts in JSON via `t3_submit_output`.",
+    "- Do NOT write files to the candidate repo; return `{ \"language\", \"oracle_source\", \"input_gen_source\", \"reason\" }` via `t3_submit_output`.",
   ];
   return lines.join("\n");
 }
@@ -160,7 +161,7 @@ export function buildLockedEntryPointBuilderSection(params: {
   ];
   if (params.isTypeScriptRepo) {
     lines.push(
-      "- **TypeScript architecture rule:** place stdin/stdout I/O in a `.ts` file inside the starter's adapter layer (e.g. `src/adapters/grade-runner.ts`), never `.js` and never inside pure logic modules.",
+      "- **TypeScript architecture rule:** place stdin/stdout I/O in a `.ts` file inside an allowed Node.js platform package (for example `packages/platform/<name>/src/grade-runner.ts`), never `.js` and never inside pure logic modules (`packages/contracts/` or `packages/features/`).",
     );
   }
   if (params.publicFixtures.length > 0) {
@@ -205,7 +206,7 @@ function buildBriefSuffix(params: AssembleBriefParams): string {
       "Instructions:",
       "- Judge solely from the verbatim user request above and the repository at the base commit.",
     ];
-    if (isKeyWriter(params.role)) {
+    if (isKeyWriter(params.role) && params.keyPhase !== "oracle") {
       lines.push(
         "- Decide whether the request defines a deterministic I/O or behavioral contract (`status: \"contract\"`) or not (`status: \"no_contract\"`).",
         "- When `status: \"contract\"`, define a concrete `entry_point` (`kind`, `name`, `signature`, `input_schema`, `output_schema`), select `grade_mode` (`\"oracle-grade\"` for new features or when base has no callable entry point; `\"old-code-grade\"` for ports/regressions with a callable `base_runner` on the base commit), list non-empty rule IDs in `rules`, provide non-empty `public_fixtures` (`{ layer, rule, input_json }`), and set `oracle_command: null` (Phase 4b will author executable oracles against the locked entry point).",

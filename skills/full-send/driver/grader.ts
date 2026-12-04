@@ -397,6 +397,7 @@ export async function runJsonProtocolCommand(params: {
   readonly argv: ReadonlyArray<string>;
   readonly cwd: string;
   readonly fixtures: ReadonlyArray<PublicFixtureCase>;
+  readonly env?: Record<string, string | undefined>;
   readonly timeoutMs?: number;
   readonly label?: string;
 }): Promise<JsonProtocolCheckResult> {
@@ -416,6 +417,7 @@ export async function runJsonProtocolCommand(params: {
   try {
     proc = Bun.spawn([...params.argv], {
       cwd: params.cwd,
+      env: { ...process.env, ...(params.env ?? {}), PYTHONDONTWRITEBYTECODE: "1" },
       stdin: Buffer.from(payload, "utf8"),
       stdout: "pipe",
       stderr: "pipe",
@@ -529,23 +531,69 @@ export async function verifyRunnerShimOnCommit(params: {
   if (errors.length > 0 || !validated) {
     return { ok: false, reason: errors.join("; ") || `Invalid ${label} descriptor.` };
   }
-  const cat = Bun.spawnSync(["git", "cat-file", "-e", `${params.commitSha}:${validated.entry}`], {
+  // Verify `validated.entry` is a regular tracked file blob (mode 100644/100755, NOT symlink/submodule/tree) on `commitSha`.
+  const tree = Bun.spawnSync(["git", "ls-tree", "-z", params.commitSha, "--", validated.entry], {
     cwd: params.repoRoot,
     stdout: "pipe",
     stderr: "pipe",
   });
-  if (cat.exitCode !== 0) {
+  const treeEntry = tree.exitCode === 0 ? tree.stdout.toString("utf8").split("\0").find(Boolean) : undefined;
+  const tabIdx = treeEntry ? treeEntry.indexOf("\t") : -1;
+  const metaParts = tabIdx > 0 ? treeEntry!.slice(0, tabIdx).split(/\s+/u) : [];
+  const treeMode = metaParts[0];
+  const treeType = metaParts[1];
+  const treePath = tabIdx > 0 ? treeEntry!.slice(tabIdx + 1) : "";
+  if (
+    tree.exitCode !== 0 ||
+    treePath !== validated.entry ||
+    treeType !== "blob" ||
+    (treeMode !== "100644" && treeMode !== "100755")
+  ) {
     return {
       ok: false,
-      reason: `${label} entry '${validated.entry}' is missing or untracked on commit ${params.commitSha.slice(0, 12)}.`,
+      reason: `${label} entry '${validated.entry}' is missing, untracked, or not a regular file blob on commit ${params.commitSha.slice(0, 12)}.`,
     };
   }
   const checkout = createIsolatedCheckout(params.repoRoot, params.commitSha, params.workRoot);
   try {
+    let probeEnv: Record<string, string | undefined> | undefined;
+    // Provision pinned TypeScript starter dependencies inside the isolated checkout so workspace/Effect imports resolve consistently with grading.
+    if (
+      (validated.runtime === "bun" || validated.runtime === "node") &&
+      existsSync(join(checkout.checkoutDir, "scripts", "tools.py")) &&
+      existsSync(join(checkout.checkoutDir, "pnpm-lock.yaml"))
+    ) {
+      const installProc = Bun.spawnSync(["python3", "scripts/tools.py", "install"], {
+        cwd: checkout.checkoutDir,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      if (installProc.exitCode !== 0) {
+        const detail = (installProc.stderr.toString("utf8") || installProc.stdout.toString("utf8")).trim().slice(0, 400);
+        return {
+          ok: false,
+          reason: `Failed to provision TypeScript starter dependencies for ${label} probe (scripts/tools.py install exit ${installProc.exitCode}): ${detail}`,
+        };
+      }
+      if (validated.runtime === "node") {
+        const nodeProc = Bun.spawnSync(["python3", "scripts/tools.py", "node"], {
+          cwd: checkout.checkoutDir,
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const nodePath = nodeProc.exitCode === 0 ? nodeProc.stdout.toString("utf8").trim() : "";
+        if (nodePath) {
+          probeEnv = {
+            PATH: `${dirname(nodePath)}:${process.env.PATH ?? ""}`,
+          };
+        }
+      }
+    }
     return await runJsonProtocolCommand({
       argv: runnerDescriptorToExecArgv(validated),
       cwd: checkout.checkoutDir,
       fixtures: params.fixtures,
+      env: probeEnv,
       timeoutMs: params.timeoutMs,
       label: `${label} (${validated.entry})`,
     });
