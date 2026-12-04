@@ -831,15 +831,21 @@ async function cleanupCheckerResources(
     readonly checkoutDir?: string;
     readonly modelSelection: ModelSelection;
     readonly shouldJournal: boolean;
+    readonly rpcTimeoutMs?: number;
+    readonly scheduleTimer?: (callback: () => void, delayMs: number) => () => void;
   },
 ): Promise<void> {
+  const boundRpc = <T>(promise: Promise<T>, label: string): Promise<T> =>
+    ctx.rpcTimeoutMs !== undefined
+      ? raceWithShortTimeout(promise, ctx.rpcTimeoutMs, label, ctx.scheduleTimer)
+      : promise;
   try {
     if (ctx.projectId) {
       try {
-        await deleteProject(client, ctx.projectId, true);
+        await boundRpc(deleteProject(client, ctx.projectId, true), "t3_project_delete");
       } catch (err) {
         if (err instanceof McpToolError) {
-          const registered = await listRegisteredProjects(client);
+          const registered = await boundRpc(listRegisteredProjects(client), "t3_project_list");
           const stillExists = registered.some((p) => p.id === ctx.projectId);
           if (stillExists) {
             throw err;
@@ -926,6 +932,10 @@ export async function cleanupRetainedChecker(
   journalPath: string,
   runId: string,
   clientRequestId: string,
+  options?: {
+    readonly rpcTimeoutMs?: number;
+    readonly scheduleTimer?: (callback: () => void, delayMs: number) => () => void;
+  },
 ): Promise<void> {
   const rec = lookupExistingChecker(journalPath, clientRequestId);
   if (!rec || rec.cleanedUp) return;
@@ -933,7 +943,17 @@ export async function cleanupRetainedChecker(
   if (!rec.modelSelection) return;
   try {
     const projectId =
-      rec.projectId ?? (rec.checkoutDir ? (await findProjectByWorkspaceRoot(client, rec.checkoutDir)) ?? undefined : undefined);
+      rec.projectId ??
+      (rec.checkoutDir
+        ? (await (options?.rpcTimeoutMs !== undefined
+            ? raceWithShortTimeout(
+                findProjectByWorkspaceRoot(client, rec.checkoutDir),
+                options.rpcTimeoutMs,
+                "t3_project_list",
+                options.scheduleTimer,
+              )
+            : findProjectByWorkspaceRoot(client, rec.checkoutDir))) ?? undefined
+        : undefined);
     await cleanupCheckerResources(client, journalPath, runId, clientRequestId, {
       role: rec.role,
       briefId: rec.briefId,
@@ -945,6 +965,8 @@ export async function cleanupRetainedChecker(
       checkoutDir: rec.checkoutDir,
       modelSelection: rec.modelSelection,
       shouldJournal: true,
+      ...(options?.rpcTimeoutMs !== undefined ? { rpcTimeoutMs: options.rpcTimeoutMs } : {}),
+      ...(options?.scheduleTimer ? { scheduleTimer: options.scheduleTimer } : {}),
     });
   } catch (err) {
     recordDeferredCheckerCleanup(journalPath, runId, clientRequestId, err);
@@ -962,7 +984,7 @@ const TERMINAL_INTERRUPT_STATUSES = new Set([
 ]);
 
 const ACTIVE_CHECKER_STATUSES = new Set(["preparing", "queued", "starting", "running", "waiting"]);
-const INTERRUPT_CONFIRM_TIMEOUT_MS = 5_000;
+const CAP_RECOVERY_RPC_TIMEOUT_MS = 5_000;
 
 function raceWithShortTimeout<T>(
   promise: Promise<T>,
@@ -1001,36 +1023,86 @@ function raceWithShortTimeout<T>(
   });
 }
 
+interface ProjectThreadDiscovery {
+  readonly matchedThreadId?: string;
+  readonly hasUnverifiedThreads: boolean;
+  readonly unverifiedReason?: string;
+  readonly lookupFailed?: boolean;
+  readonly lookupError?: string;
+}
+
+function formatExpectedCheckerTitle(role: CheckerRole, briefId: string, attemptNumber: number): string {
+  return `fullsend-${role}-${briefId}${attemptNumber > 1 ? `-a${attemptNumber}` : ""}`;
+}
+
 async function discoverThreadIdInProject(
   client: McpToolCaller,
   projectId: string,
-  expectedTitle?: string,
+  expectedTitle: string,
   scheduleTimer?: (callback: () => void, delayMs: number) => () => void,
-): Promise<string | undefined> {
+): Promise<ProjectThreadDiscovery> {
   try {
-    const res = await raceWithShortTimeout(
-      client.callTool("t3_thread_list", { projectId, limit: 20 }),
-      INTERRUPT_CONFIRM_TIMEOUT_MS,
-      "t3_thread_list",
-      scheduleTimer,
-    );
-    const list = Array.isArray((res as { threads?: unknown }).threads)
-      ? ((res as { threads: ReadonlyArray<Record<string, unknown>> }).threads)
-      : [];
-    const byTitle = expectedTitle
-      ? list.find((t) => typeof t.title === "string" && t.title === expectedTitle)
-      : undefined;
-    const picked = byTitle ?? list[0];
-    const id =
-      typeof picked?.threadId === "string" && picked.threadId.trim()
-        ? picked.threadId.trim()
-        : typeof picked?.id === "string" && picked.id.trim()
-          ? picked.id.trim()
-          : undefined;
-    return id;
+    const matchingIds: string[] = [];
+    let nonMatchingCount = 0;
+    let cursor: number | undefined;
+    for (let page = 0; page < 50; page += 1) {
+      const args: Record<string, unknown> = { projectId, limit: 50 };
+      if (cursor !== undefined) {
+        args.cursor = cursor;
+      }
+      const res = await raceWithShortTimeout(
+        client.callTool("t3_thread_list", args),
+        CAP_RECOVERY_RPC_TIMEOUT_MS,
+        "t3_thread_list",
+        scheduleTimer,
+      );
+      const list = Array.isArray((res as { threads?: unknown }).threads)
+        ? ((res as { threads: ReadonlyArray<Record<string, unknown>> }).threads)
+        : [];
+      for (const item of list) {
+        const id =
+          typeof item?.threadId === "string" && item.threadId.trim()
+            ? item.threadId.trim()
+            : typeof item?.id === "string" && item.id.trim()
+              ? item.id.trim()
+              : undefined;
+        if (typeof item?.title === "string" && item.title === expectedTitle && id) {
+          matchingIds.push(id);
+        } else {
+          nonMatchingCount += 1;
+        }
+      }
+      const nextCursor = (res as { nextCursor?: unknown }).nextCursor;
+      if (typeof nextCursor !== "number" || nextCursor === cursor) {
+        break;
+      }
+      cursor = nextCursor;
+    }
+    if (matchingIds.length > 1) {
+      return {
+        hasUnverifiedThreads: true,
+        unverifiedReason: `Temporary project '${projectId}' has ${matchingIds.length} threads matching '${expectedTitle}'; refusing ambiguous interrupt and destructive project deletion.`,
+      };
+    }
+    if (nonMatchingCount > 0) {
+      return {
+        ...(matchingIds.length === 1 ? { matchedThreadId: matchingIds[0] } : {}),
+        hasUnverifiedThreads: true,
+        unverifiedReason: `Temporary project '${projectId}' contains ${nonMatchingCount} unverified thread(s) not matching '${expectedTitle}'; refusing destructive project deletion.`,
+      };
+    }
+    return {
+      ...(matchingIds.length === 1 ? { matchedThreadId: matchingIds[0] } : {}),
+      hasUnverifiedThreads: false,
+    };
   } catch (err) {
     if (err instanceof TokenExpiredError) throw err;
-    return undefined;
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      hasUnverifiedThreads: false,
+      lookupFailed: true,
+      lookupError: `Failed to inspect temporary project '${projectId}' threads before cleanup: ${msg}`,
+    };
   }
 }
 
@@ -1041,27 +1113,33 @@ async function requestAndConfirmInterrupt(
     readonly runId?: string;
     readonly reason: string;
     readonly clientRequestId: string;
-    readonly confirmTimeoutMs?: number;
+    readonly rpcTimeoutMs?: number;
     readonly scheduleTimer?: (callback: () => void, delayMs: number) => () => void;
   },
 ): Promise<{ readonly interrupted: boolean; readonly interruptError?: string }> {
-  const res = await interruptThread(client, {
-    threadId: params.threadId,
-    stop: true,
-    reason: params.reason,
-    clientRequestId: params.clientRequestId,
-  });
+  const timeoutMs = params.rpcTimeoutMs ?? CAP_RECOVERY_RPC_TIMEOUT_MS;
+  const res = await raceWithShortTimeout(
+    interruptThread(client, {
+      threadId: params.threadId,
+      stop: true,
+      reason: params.reason,
+      clientRequestId: params.clientRequestId,
+    }),
+    timeoutMs,
+    "t3_thread_interrupt",
+    params.scheduleTimer,
+  );
   const rawStatus = typeof res.status === "string" ? res.status.trim() : "";
   if (rawStatus && TERMINAL_INTERRUPT_STATUSES.has(rawStatus)) {
     return { interrupted: true };
   }
   // Live T3 returns `status: "interrupt_requested"` while stop is still in flight; verify
-  // whether the thread reached a terminal state within a short bounded timeout so cleanup
-  // (project deletion) can never stall indefinitely on a hung read.
+  // whether the thread reached a terminal state within the same bounded recovery timeout so
+  // cleanup can never stall indefinitely on a hung read.
   try {
     const inspected = await raceWithShortTimeout(
       inspectThreadStallState(client, params.threadId, params.runId),
-      params.confirmTimeoutMs ?? INTERRUPT_CONFIRM_TIMEOUT_MS,
+      timeoutMs,
       "interrupt confirmation read",
       params.scheduleTimer,
     );
@@ -1095,20 +1173,37 @@ export async function reconcileCappedChecker(
   journalPath: string,
   runId: string,
   clientRequestId: string,
+  scheduleTimer?: (callback: () => void, delayMs: number) => () => void,
 ): Promise<void> {
   const rec = lookupExistingChecker(journalPath, clientRequestId);
   // Confirmed project/checkout deletion is terminal: T3 deletes the checker thread with its project,
   // so once cleanedUp is true there is no live thread or project left to reconcile.
   if (!rec || rec.status !== "capped" || rec.cleanedUp) return;
-  if (!rec.interrupted && rec.threadId && rec.modelSelection) {
+  let effectiveThreadId = rec.threadId;
+  let deferCleanupReason: string | undefined;
+  if (!effectiveThreadId && rec.projectId) {
+    const expectedTitle = formatExpectedCheckerTitle(rec.role, rec.briefId, rec.capAttempt ?? 1);
+    const discovery = await discoverThreadIdInProject(client, rec.projectId, expectedTitle, scheduleTimer);
+    if (discovery.matchedThreadId) {
+      effectiveThreadId = discovery.matchedThreadId;
+    }
+    if (discovery.hasUnverifiedThreads) {
+      deferCleanupReason = discovery.unverifiedReason;
+    } else if (discovery.lookupFailed) {
+      deferCleanupReason = discovery.lookupError;
+    }
+  }
+  if (!rec.interrupted && effectiveThreadId && rec.modelSelection) {
     let interrupted = false;
     let interruptError: string | undefined;
     try {
       const outcome = await requestAndConfirmInterrupt(client, {
-        threadId: rec.threadId,
+        threadId: effectiveThreadId,
         runId: rec.threadRunId,
         reason: rec.error ?? "Runaway checker cap reconciliation.",
         clientRequestId: `${clientRequestId}:interrupt`,
+        rpcTimeoutMs: CAP_RECOVERY_RPC_TIMEOUT_MS,
+        scheduleTimer,
       });
       interrupted = outcome.interrupted;
       interruptError = outcome.interruptError;
@@ -1128,7 +1223,7 @@ export async function reconcileCappedChecker(
       clientRequestId,
       ...(rec.projectId ? { projectId: rec.projectId } : {}),
       ...(rec.checkoutDir ? { checkoutDir: rec.checkoutDir } : {}),
-      threadId: rec.threadId,
+      threadId: effectiveThreadId,
       ...(rec.threadRunId ? { threadRunId: rec.threadRunId } : {}),
       modelSelection: rec.modelSelection,
       provider: rec.modelSelection.provider,
@@ -1144,8 +1239,15 @@ export async function reconcileCappedChecker(
   }
   const refreshed = lookupExistingChecker(journalPath, clientRequestId);
   if (refreshed && !refreshed.cleanedUp && (refreshed.projectId || refreshed.checkoutDir)) {
+    if (deferCleanupReason) {
+      recordDeferredCheckerCleanup(journalPath, runId, clientRequestId, new Error(deferCleanupReason));
+      return;
+    }
     try {
-      await cleanupRetainedChecker(client, journalPath, runId, clientRequestId);
+      await cleanupRetainedChecker(client, journalPath, runId, clientRequestId, {
+        rpcTimeoutMs: CAP_RECOVERY_RPC_TIMEOUT_MS,
+        scheduleTimer,
+      });
     } catch (cleanupErr) {
       if (cleanupErr instanceof TokenExpiredError) {
         throw cleanupErr;
@@ -1163,12 +1265,13 @@ export async function reconcileAllPendingCappedCheckers(
   client: McpToolCaller,
   journalPath: string,
   runId: string,
+  scheduleTimer?: (callback: () => void, delayMs: number) => () => void,
 ): Promise<void> {
   const cur = readCheckerJournalState(journalPath);
   if (!cur) return;
   for (const [cid, rec] of Object.entries(cur.checkers)) {
     if (rec.status === "capped" && !rec.cleanedUp && (!rec.interrupted || Boolean(rec.projectId || rec.checkoutDir))) {
-      await reconcileCappedChecker(client, journalPath, runId, cid);
+      await reconcileCappedChecker(client, journalPath, runId, cid, scheduleTimer);
     }
   }
 }
@@ -1305,7 +1408,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
       for (const candidateCid of [pfx, `${pfx}:cap-retry-2`]) {
         const rec = cur.checkers[candidateCid];
         if (rec?.status === "capped" && (!rec.interrupted || !rec.cleanedUp)) {
-          await reconcileCappedChecker(client, journalPath, params.runId, candidateCid);
+          await reconcileCappedChecker(client, journalPath, params.runId, candidateCid, params.scheduleTimer);
         }
       }
     }
@@ -1365,6 +1468,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
     let startedJournaled = existing?.status === "started";
     let cleanedUp = existing?.cleanedUp ?? false;
     let retainForResume = false;
+    let deferDestructiveCleanupReason: string | undefined;
     let primaryError: unknown;
 
     try {
@@ -1491,7 +1595,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
             }, remaining);
           };
 
-          const expectedLaunchTitle = `fullsend-${role}-${brief.briefId}${attemptNumber > 1 ? `-a${attemptNumber}` : ""}`;
+          const expectedLaunchTitle = formatExpectedCheckerTitle(role, brief.briefId, attemptNumber);
           const persistDispatchBeforeForward = (): void => {
             if (!dispatchPersisted) {
               // Recover start time from a legacy pre-Fix-D project-bearing checker_prepared entry
@@ -1669,13 +1773,19 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
           retainForResume = false;
           // Fix D (R-P5 / S2): journal checker_capped BEFORE calling t3_thread_interrupt so a crash
           // after interrupt ack still recovers cleanly to attempt 2 instead of reattaching to a killed thread.
-          // If launch timed out before returning threadId, check t3_thread_list(projectId) so any
-          // server-accepted thread still gets a targeted interrupt + terminal confirmation before project deletion.
+          // If launch timed out before returning threadId, inspect t3_thread_list(projectId) and require
+          // positive exact-title identification before interrupting; if any unverified thread exists in the
+          // project (or inspection fails), defer destructive project deletion instead of interrupting or deleting it.
           if (!threadId && projectId) {
-            const expectedTitle = `fullsend-${role}-${brief.briefId}${attemptNumber > 1 ? `-a${attemptNumber}` : ""}`;
-            const discovered = await discoverThreadIdInProject(client, projectId, expectedTitle, params.scheduleTimer);
-            if (discovered) {
-              threadId = discovered;
+            const expectedTitle = formatExpectedCheckerTitle(role, brief.briefId, attemptNumber);
+            const discovery = await discoverThreadIdInProject(client, projectId, expectedTitle, params.scheduleTimer);
+            if (discovery.matchedThreadId) {
+              threadId = discovery.matchedThreadId;
+            }
+            if (discovery.hasUnverifiedThreads) {
+              deferDestructiveCleanupReason = discovery.unverifiedReason;
+            } else if (discovery.lookupFailed) {
+              deferDestructiveCleanupReason = discovery.lookupError;
             }
           }
           const capPayloadBase = {
@@ -1712,6 +1822,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
                 runId: threadRunId,
                 reason: err.message,
                 clientRequestId: `${clientRequestId}:interrupt`,
+                rpcTimeoutMs: CAP_RECOVERY_RPC_TIMEOUT_MS,
                 scheduleTimer: params.scheduleTimer,
               });
               interrupted = outcome.interrupted;
@@ -1728,6 +1839,8 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
               }
               interruptError = intErr instanceof Error ? intErr.message : String(intErr);
             }
+          } else if (deferDestructiveCleanupReason) {
+            interruptError = deferDestructiveCleanupReason;
           } else {
             interruptError = "t3_thread_launch timed out before creating a thread; project deletion completes cleanup.";
           }
@@ -1826,22 +1939,33 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
     } finally {
       if (!retainForResume && !cleanedUp && (projectId || checkoutDir)) {
         let cleanupError: unknown;
-        try {
-          await cleanupCheckerResources(client, journalPath, params.runId, clientRequestId, {
-            role,
-            briefId: brief.briefId,
-            briefSha256: brief.briefSha256,
-            requestSha256: brief.requestSha256,
-            baseSha: effectiveBaseSha,
-            commitSha,
-            projectId,
-            checkoutDir,
-            modelSelection: pinnedModelSelection,
-            shouldJournal: preparedJournaled || startedJournaled,
-          });
-          cleanedUp = true;
-        } catch (err) {
-          cleanupError = err;
+        if (deferDestructiveCleanupReason) {
+          cleanupError = new Error(deferDestructiveCleanupReason);
+        } else {
+          const isCapRecovery = primaryError instanceof CheckerCapExceededError;
+          try {
+            await cleanupCheckerResources(client, journalPath, params.runId, clientRequestId, {
+              role,
+              briefId: brief.briefId,
+              briefSha256: brief.briefSha256,
+              requestSha256: brief.requestSha256,
+              baseSha: effectiveBaseSha,
+              commitSha,
+              projectId,
+              checkoutDir,
+              modelSelection: pinnedModelSelection,
+              shouldJournal: preparedJournaled || startedJournaled,
+              ...(isCapRecovery
+                ? {
+                    rpcTimeoutMs: CAP_RECOVERY_RPC_TIMEOUT_MS,
+                    scheduleTimer: params.scheduleTimer,
+                  }
+                : {}),
+            });
+            cleanedUp = true;
+          } catch (err) {
+            cleanupError = err;
+          }
         }
         if (cleanupError) {
           if (primaryError === undefined) {

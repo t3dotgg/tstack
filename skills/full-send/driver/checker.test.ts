@@ -14,7 +14,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { assembleBrief, BRIEF_SEPARATOR, CLAIMS_HEADING, verifyBriefIntegrity } from "./brief.ts";
-import { CheckerRunawayError, createIsolatedCheckout, runChecker } from "./checker.ts";
+import { CheckerCapCleanupError, CheckerRunawayError, createIsolatedCheckout, runChecker } from "./checker.ts";
 import { DEFAULT_FAKE_CAPABILITIES, startFakeT3Server } from "./fake_t3.ts";
 import { captureRequestVerbatim, type CheckerRunRecord, replayJournal, resolveRunPaths, sha256Bytes } from "./journal.ts";
 import { loadLockFile } from "./lock.ts";
@@ -3188,6 +3188,7 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
             });
             let sawInterruptRequested = false;
             let stalledConfirmReadCalled = false;
+            let firedConfirmTimeout = false;
             const confirmStallDelays: number[] = [];
             const confirmStallClient: McpToolCaller = {
               async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
@@ -3233,8 +3234,9 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
               },
               scheduleTimer: (cb, delayMs) => {
                 confirmStallDelays.push(delayMs);
-                // Fire the 5_000ms interrupt confirmation timeout asynchronously so cleanup proceeds promptly.
-                if (delayMs === 5_000) {
+                // Fire the 5_000ms timeout ONLY for the stalled confirmation read (not real HTTP RPCs).
+                if (delayMs === 5_000 && stalledConfirmReadCalled && !firedConfirmTimeout) {
+                  firedConfirmTimeout = true;
                   queueMicrotask(cb);
                 }
                 return () => {};
@@ -3247,6 +3249,182 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
             const confirmStallRec = replayJournal(run.journalPath).state.checkers[confirmStallCid]!;
             expect(confirmStallRec.interrupted).toBe(false);
             expect(confirmStallRec.cleanedUp).toBe(true);
+            expect([...fakeT3.projects.keys()]).toEqual([bystanderProj.id]);
+
+            // R13 #1: Unified bounded RPC policy across cap recovery — hung t3_thread_interrupt AND hung
+            // t3_project_delete MUST both time out promptly, record unresolved cleanup, and stop with
+            // CheckerCapCleanupError instead of hanging; subsequent healthy resume reconciles & completes attempt 2!
+            let hungRecNow = 71_995;
+            const hungRecBrief = assembleBrief({
+              runDir: run.runDir,
+              expectedRequestSha256: run.requestSha256,
+              role: "reviewer",
+              briefId: "fixd-r13-bounded-cap-recovery",
+              baseSha,
+              headSha,
+            });
+            const hungRecCid = "fullsend:fs-fixd-caps:checker:reviewer:fixd-r13-bounded-cap-recovery";
+            fakeT3.injectFault("t3_thread_wait", {
+              kind: "wait_timeout",
+              remaining: 50,
+              match: (_args, thread) =>
+                Boolean(thread?.title.includes("fixd-r13-bounded-cap-recovery") && !thread.title.endsWith("-a2")),
+            });
+            let hungInterruptCalled = false;
+            let hungDeleteCalled = false;
+            const hungRecDelays: number[] = [];
+            const hungRecClient: McpToolCaller = {
+              async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
+                if (name === "t3_thread_wait") {
+                  hungRecNow += Number(args.timeoutMs ?? 25);
+                }
+                if (name === "t3_thread_interrupt") {
+                  hungInterruptCalled = true;
+                  return new Promise<T>(() => {});
+                }
+                if (name === "t3_project_delete") {
+                  hungDeleteCalled = true;
+                  return new Promise<T>(() => {});
+                }
+                return rawClient.callTool<T>(name, args);
+              },
+            };
+            await expect(
+              runChecker({
+                runId: "fs-fixd-caps",
+                runDir: run.runDir,
+                repoRoot: repoDir,
+                role: "reviewer",
+                commitSha: headSha,
+                baseSha,
+                brief: hungRecBrief,
+                lock,
+                capabilities: DEFAULT_FAKE_CAPABILITIES,
+                client: hungRecClient,
+                clientRequestId: hungRecCid,
+                waitPollTimeoutMs: 25,
+                noProgressTimeoutMs: 60,
+                wallTimeoutMs: 500,
+                now: () => hungRecNow,
+                sleep: async (ms) => {
+                  hungRecNow += ms;
+                },
+                scheduleTimer: (cb, delayMs) => {
+                  hungRecDelays.push(delayMs);
+                  if (delayMs === 5_000) {
+                    queueMicrotask(cb);
+                  }
+                  return () => {};
+                },
+              }),
+            ).rejects.toThrow(CheckerCapCleanupError);
+            expect(hungInterruptCalled).toBe(true);
+            expect(hungDeleteCalled).toBe(true);
+            expect(hungRecDelays.filter((d) => d === 5_000).length).toBeGreaterThanOrEqual(2);
+            const hungRecMid = replayJournal(run.journalPath).state.checkers[hungRecCid]!;
+            expect(hungRecMid.status).toBe("capped");
+            expect(hungRecMid.interrupted).toBe(false);
+            expect(hungRecMid.interruptError).toMatch(/t3_thread_interrupt timed out after 5000ms/u);
+            expect(hungRecMid.cleanedUp).toBe(false);
+            expect(hungRecMid.cleanupDeferredError).toMatch(/t3_project_delete timed out after 5000ms/u);
+            // Healthy resume reconciles attempt 1 and completes attempt 2!
+            const hungRecResumed = await runChecker({
+              runId: "fs-fixd-caps",
+              runDir: run.runDir,
+              repoRoot: repoDir,
+              role: "reviewer",
+              commitSha: headSha,
+              baseSha,
+              brief: hungRecBrief,
+              lock,
+              capabilities: DEFAULT_FAKE_CAPABILITIES,
+              client: rawClient,
+              clientRequestId: hungRecCid,
+              waitPollTimeoutMs: 25,
+              noProgressTimeoutMs: 60,
+              wallTimeoutMs: 500,
+              now: () => hungRecNow,
+              sleep: async (ms) => {
+                hungRecNow += ms;
+              },
+            });
+            expect(hungRecResumed.clientRequestId).toBe(`${hungRecCid}:cap-retry-2`);
+            expect(replayJournal(run.journalPath).state.checkers[hungRecCid]?.cleanedUp).toBe(true);
+            expect([...fakeT3.projects.keys()]).toEqual([bystanderProj.id]);
+
+            // R13 #2: Launch recovery MUST require positive exact-title identification before interrupting
+            // and MUST defer destructive project deletion if the temp project contains an unverified thread!
+            let unvNow = 71_998;
+            const unvBrief = assembleBrief({
+              runDir: run.runDir,
+              expectedRequestSha256: run.requestSha256,
+              role: "reviewer",
+              briefId: "fixd-r13-unverified-thread-safe",
+              baseSha,
+              headSha,
+            });
+            const unvCid = "fullsend:fs-fixd-caps:checker:reviewer:fixd-r13-unverified-thread-safe";
+            await expect(
+              runChecker({
+                runId: "fs-fixd-caps",
+                runDir: run.runDir,
+                repoRoot: repoDir,
+                role: "reviewer",
+                commitSha: headSha,
+                baseSha,
+                brief: unvBrief,
+                lock,
+                capabilities: DEFAULT_FAKE_CAPABILITIES,
+                client: failFirstLaunchClient,
+                clientRequestId: unvCid,
+                noProgressTimeoutMs: 60,
+                wallTimeoutMs: 60,
+                now: () => unvNow,
+              }),
+            ).rejects.toThrow(/network error before reaching T3/u);
+            const unvProjId = replayJournal(run.journalPath).state.checkers[unvCid]!.projectId!;
+            // Plant an unrelated thread inside the temporary project (different title).
+            const unrelatedThread = await rawClient.callTool<{ threadId: string }>("t3_thread_launch", {
+              projectId: unvProjId,
+              title: "unrelated-bystander-thread",
+              modelSelection: r6ModelSelection,
+              runtimeMode: "auto",
+              workspaceStrategy: { type: "root" },
+              clientRequestId: "unrelated-bystander-cid",
+              message: "unrelated work",
+            });
+            const interruptsBeforeUnv = fakeT3.interruptedThreads.length;
+            unvNow += 80; // past 60ms wall cap
+            await expect(
+              runChecker({
+                runId: "fs-fixd-caps",
+                runDir: run.runDir,
+                repoRoot: repoDir,
+                role: "reviewer",
+                commitSha: headSha,
+                baseSha,
+                brief: unvBrief,
+                lock,
+                capabilities: DEFAULT_FAKE_CAPABILITIES,
+                client: rawClient,
+                clientRequestId: unvCid,
+                noProgressTimeoutMs: 60,
+                wallTimeoutMs: 60,
+                now: () => unvNow,
+              }),
+            ).rejects.toThrow(CheckerCapCleanupError);
+            // Unrelated thread MUST NOT be interrupted, MUST NOT be recorded as threadId, and project MUST NOT be deleted!
+            expect(fakeT3.interruptedThreads.slice(interruptsBeforeUnv)).toEqual([]);
+            const unvRec = replayJournal(run.journalPath).state.checkers[unvCid]!;
+            expect(unvRec.status).toBe("capped");
+            expect(unvRec.threadId).toBeUndefined();
+            expect(unvRec.interrupted).toBe(false);
+            expect(unvRec.cleanedUp).toBe(false);
+            expect(unvRec.cleanupDeferredError).toMatch(/unverified thread/u);
+            expect(fakeT3.projects.has(unvProjId)).toBe(true);
+            expect(unrelatedThread.threadId).toBeTruthy();
+            // Clean up synthetic test project so remaining assertions see only bystanderProj.
+            await rawClient.callTool("t3_project_delete", { projectId: unvProjId, force: true });
             expect([...fakeT3.projects.keys()]).toEqual([bystanderProj.id]);
           }
 
