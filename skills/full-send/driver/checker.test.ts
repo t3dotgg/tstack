@@ -2864,8 +2864,10 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
           expect(replayJournal(run.journalPath).state.checkers[subCid1]?.capKind).toBe("wall_timeout");
         }
 
-        // S2 (R2 #7): Assert checker_capped(interrupted: false, cleanedUp: false) is ALREADY persisted on disk
-        // INSIDE the interrupt ack hook BEFORE throwing, then verify resume reconciles and completes attempt 2!
+        // S2 (R2 #7) + General Rule: Assert checker_capped(interrupted: false, cleanedUp: false) is ALREADY persisted
+        // on disk BEFORE the interrupt RPC is forwarded; when the interrupt reply fails, obey the general uncertain-cleanup
+        // rule (CheckerCapCleanupError / checker_cleanup_uncertain, checkout retained, zero retries while project exists),
+        // and only mark cleanedUp + run attempt 2 once t3_project_list confirms the project is absent!
         let s2Now = 80_000;
         const s2Brief = assembleBrief({
           runDir: run.runDir,
@@ -2883,6 +2885,7 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
           match: (_args, thread) =>
             Boolean(thread?.title.includes("fixd-s2-crash-after-interrupt") && !thread.title.endsWith("-a2")),
         });
+        const launchesBeforeS2 = fakeT3.launchedThreads.length;
         let crashedOnInterrupt = false;
         let sawPreInterruptCappedOnDisk = false;
         const crashAfterInterruptClient: McpToolCaller = {
@@ -2902,13 +2905,14 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
             const res = await rawClient.callTool<T>(name, args);
             if (name === "t3_thread_interrupt" && !crashedOnInterrupt) {
               crashedOnInterrupt = true;
-              throw new TokenExpiredError("simulated process abort right after interrupt ack");
+              throw new TokenExpiredError("simulated lost interrupt reply");
             }
             return res;
           },
         };
-        await expect(
-          runChecker({
+        let s2Err: unknown;
+        try {
+          await runChecker({
             runId: "fs-fixd-caps",
             runDir: run.runDir,
             repoRoot: repoDir,
@@ -2927,16 +2931,65 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
             sleep: async (ms) => {
               s2Now += ms;
             },
-          }),
-        ).rejects.toThrow(TokenExpiredError);
+          });
+        } catch (err) {
+          s2Err = err;
+        }
+        expect(s2Err).toBeInstanceOf(CheckerCapCleanupError);
+        expect((s2Err as CheckerCapCleanupError).stopReason).toBe("checker_cleanup_uncertain");
         expect(sawPreInterruptCappedOnDisk).toBe(true);
+        expect(fakeT3.launchedThreads.length).toBe(launchesBeforeS2 + 1);
         const midS2 = replayJournal(run.journalPath).state.checkers[s2Cid1]!;
         expect(midS2.status).toBe("capped");
         expect(midS2.interrupted).toBe(false);
         expect(midS2.cleanedUp).toBe(false);
+        expect(midS2.projectPreserved).toBe(true);
+        expect(existsSync(midS2.checkoutDir!)).toBe(true);
         expect(fakeT3.projects.size).toBe(2); // bystander + attempt 1
 
-        // Resume with healthy client: MUST reconcile attempt 1 (interrupt + cleanup) and complete attempt 2!
+        // Resume while attempt 1's project STILL exists -> MUST stop again with checker_cleanup_uncertain,
+        // NEVER force-delete, keep checkout, and launch ZERO retry threads!
+        const callsBeforeS2StillThere = fakeT3.calls.length;
+        let s2StillErr: unknown;
+        try {
+          await runChecker({
+            runId: "fs-fixd-caps",
+            runDir: run.runDir,
+            repoRoot: repoDir,
+            role: "reviewer",
+            commitSha: headSha,
+            baseSha,
+            brief: s2Brief,
+            lock,
+            capabilities: DEFAULT_FAKE_CAPABILITIES,
+            client: rawClient,
+            clientRequestId: s2Cid1,
+            waitPollTimeoutMs: 25,
+            noProgressTimeoutMs: 60,
+            wallTimeoutMs: 500,
+            now: () => s2Now,
+            sleep: async (ms) => {
+              s2Now += ms;
+            },
+          });
+        } catch (err) {
+          s2StillErr = err;
+        }
+        expect(s2StillErr).toBeInstanceOf(CheckerCapCleanupError);
+        expect((s2StillErr as CheckerCapCleanupError).stopReason).toBe("checker_cleanup_uncertain");
+        expect(
+          fakeT3.calls
+            .slice(callsBeforeS2StillThere)
+            .filter((c) => c.toolName === "t3_project_delete" && c.args.projectId === midS2.projectId),
+        ).toEqual([]);
+        expect(fakeT3.launchedThreads.length).toBe(launchesBeforeS2 + 1);
+        expect(existsSync(midS2.checkoutDir!)).toBe(true);
+        expect(fakeT3.projects.has(midS2.projectId!)).toBe(true);
+
+        // Once the project is removed from T3, resume confirms absence via t3_project_list,
+        // removes local checkout, marks cleanedUp=true, and completes attempt 2!
+        await rawClient.callTool("t3_project_delete", { projectId: midS2.projectId!, force: true });
+        const callsBeforeS2Resume = fakeT3.calls.length;
         const s2Resumed = await runChecker({
           runId: "fs-fixd-caps",
           runDir: run.runDir,
@@ -2957,11 +3010,12 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
             s2Now += ms;
           },
         });
+        expect(fakeT3.calls.slice(callsBeforeS2Resume).some((c) => c.toolName === "t3_project_list")).toBe(true);
         expect(s2Resumed.clientRequestId).toBe(s2Cid2);
         expect(s2Resumed.output).toEqual(validReviewerOut);
+        expect(existsSync(midS2.checkoutDir!)).toBe(false);
         const afterS2 = replayJournal(run.journalPath).state.checkers[s2Cid1]!;
         expect(afterS2.status).toBe("capped");
-        expect(afterS2.interrupted).toBe(true);
         expect(afterS2.cleanedUp).toBe(true);
         expect([...fakeT3.projects.keys()]).toEqual([bystanderProj.id]);
 
@@ -3037,6 +3091,40 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
           );
           expect(fpRes.output).toEqual({ ok: "first-poll-progress" });
           expect(fpWaitCalls).toBe(3);
+
+          // Overdue resumed checker with NO saved itemCount whose first read shows ONLY the launch prompt
+          // (itemCount === 1) MUST cap immediately with no_progress (never grant a fresh 15m window)!
+          let overdueWaitCalls = 0;
+          let overdueErr: unknown;
+          try {
+            await waitWithStallDetection(
+              {
+                async callTool(name) {
+                  if (name === "t3_thread_wait") {
+                    overdueWaitCalls += 1;
+                    return { threadId: "t-overdue", runId: "r-ov", status: "completed", timedOut: false, output: { ok: "bad" } };
+                  }
+                  return {
+                    thread: { status: "running", latestRunId: "r-ov", activeRunId: "r-ov", pendingRequestCount: 0, itemCount: 1 },
+                  };
+                },
+              },
+              {
+                threadId: "t-overdue",
+                pollCapMs: 50,
+                noProgressTimeoutMs: 60,
+                wallTimeoutMs: 200,
+                initialWaitStartedAtMs: 89_000,
+                initialLastProgressAtMs: 89_000,
+                now: () => 89_070,
+              },
+            );
+          } catch (err) {
+            overdueErr = err;
+          }
+          expect(overdueWaitCalls).toBe(0);
+          expect(overdueErr).toBeInstanceOf(CheckerCapExceededError);
+          expect((overdueErr as InstanceType<typeof CheckerCapExceededError>).capKind).toBe("no_progress");
         }
 
         // Sol #2: Resuming a legacy pre-Fix-D checker_started entry (missing waitStartedAtMs) MUST derive
@@ -3201,8 +3289,10 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
         expect(existsSync(midS5.checkoutDir!)).toBe(true);
 
         // Resume while attempt 1's project STILL exists -> stops again without force-deleting or retrying!
-        await expect(
-          runChecker({
+        const callsBeforeS5StillThere = fakeT3.calls.length;
+        let s5StillErr: unknown;
+        try {
+          await runChecker({
             runId: "fs-fixd-caps",
             runDir: run.runDir,
             repoRoot: repoDir,
@@ -3214,14 +3304,24 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
             capabilities: DEFAULT_FAKE_CAPABILITIES,
             client: rawClient,
             clientRequestId: s5Cid1,
-          }),
-        ).rejects.toThrow(CheckerCapCleanupError);
+          });
+        } catch (err) {
+          s5StillErr = err;
+        }
+        expect(s5StillErr).toBeInstanceOf(CheckerCapCleanupError);
+        expect((s5StillErr as CheckerCapCleanupError).stopReason).toBe("checker_cleanup_uncertain");
+        expect(
+          fakeT3.calls
+            .slice(callsBeforeS5StillThere)
+            .filter((c) => c.toolName === "t3_project_delete" && c.args.projectId === midS5.projectId),
+        ).toEqual([]);
         expect(fakeT3.launchedThreads.length).toBe(launchesBeforeS5 + 1);
         expect(existsSync(midS5.checkoutDir!)).toBe(true);
 
         // Once project is absent from T3, resume confirms absence via t3_project_list, removes checkout,
         // marks cleanedUp=true, and runs + completes attempt 2!
         await rawClient.callTool("t3_project_delete", { projectId: midS5.projectId!, force: true });
+        const callsBeforeS5Resume = fakeT3.calls.length;
         const s5Resumed = await runChecker({
           runId: "fs-fixd-caps",
           runDir: run.runDir,
@@ -3235,6 +3335,7 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
           client: rawClient,
           clientRequestId: s5Cid1,
         });
+        expect(fakeT3.calls.slice(callsBeforeS5Resume).some((c) => c.toolName === "t3_project_list")).toBe(true);
         expect(s5Resumed.clientRequestId).toBe(s5Cid2);
         expect(s5Resumed.output).toEqual(validReviewerOut);
         expect(existsSync(midS5.checkoutDir!)).toBe(false);

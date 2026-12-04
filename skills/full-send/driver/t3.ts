@@ -1275,10 +1275,12 @@ export async function waitWithStallDetection(
       }
       if (
         preInspect.itemCount !== undefined &&
-        (lastObservedItemCount === undefined || preInspect.itemCount > lastObservedItemCount)
+        (lastObservedItemCount === undefined
+          ? preInspect.itemCount > 1
+          : preInspect.itemCount > lastObservedItemCount)
       ) {
         // S4: If aborted before any baseline itemCount was ever observed, establish the baseline here
-        // instead of falsely declaring no_progress, while preserving the original wallDeadline.
+        // only when actual progress beyond the launch prompt (> 1) is visible, while preserving wallDeadline.
         lastObservedItemCount = preInspect.itemCount;
         lastProgressAt = now();
         completedOutputFetchAttempted = false;

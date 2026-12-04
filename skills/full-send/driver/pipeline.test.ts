@@ -5738,7 +5738,9 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
             },
           };
           // T-c5555ca0 + General Rule: cleanup delete failure MUST stop the pipeline immediately with
-          // checker_cleanup_uncertain (zero review approval, zero merges, project & checkout preserved)!
+          // checker_cleanup_uncertain (zero review approval, zero retry launches, zero merges, project & checkout preserved)!
+          const { existsSync } = await import("node:fs");
+          const reviewerLaunchesBeforeS5 = fake.launchedThreads.filter((t) => t.title.includes("reviewer")).length;
           const stoppedUncertain = await runPipeline(s5Init.runId, {
             stateDir: s5StateDir,
             mcpUrl: fake.mcpUrl,
@@ -5764,11 +5766,15 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
           expect(stoppedUncertain.runStopped?.stopReason).toBe("checker_cleanup_uncertain");
           expect(stoppedUncertain.completedStages).not.toContain("review");
           expect(s5MergeCalls).toBe(0);
+          expect(fake.launchedThreads.filter((t) => t.title.includes("reviewer"))).toHaveLength(
+            reviewerLaunchesBeforeS5 + 1,
+          );
           expect(fake.projects.size).toBe(2); // proj-fixd + stranded capped attempt 1
           const midS5 = replayJournal(s5Init.runPaths.journalPath).state;
           const strandedRec = Object.values(midS5.checkers).find((c) => c.status === "capped")!;
           expect(strandedRec.cleanedUp).toBe(false);
           expect(strandedRec.projectPreserved).toBe(true);
+          expect(existsSync(strandedRec.checkoutDir!)).toBe(true);
 
           // Also replace the journaled lockSha256 with the exact pre-Fix-D lock.json digest (without checkerCaps)
           // to prove saved pre-Fix-D runs upgrade cleanly on resume!
@@ -5786,7 +5792,9 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
             "utf8",
           );
 
-          // Resuming while the preserved project STILL exists MUST stop again with checker_cleanup_uncertain and zero merges!
+          // Resuming while the preserved project STILL exists MUST stop again with checker_cleanup_uncertain,
+          // keep checkout, launch ZERO retry threads, never call t3_project_delete, and perform zero merges!
+          const callsBeforeStop2 = fake.calls.length;
           const stoppedAgain = await runPipeline(s5Init.runId, {
             stateDir: s5StateDir,
             mcpUrl: fake.mcpUrl,
@@ -5804,11 +5812,21 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
           expect(stoppedAgain.status).toBe("stopped");
           expect(stoppedAgain.runStopped?.stopReason).toBe("checker_cleanup_uncertain");
           expect(s5MergeCalls).toBe(0);
+          expect(fake.launchedThreads.filter((t) => t.title.includes("reviewer"))).toHaveLength(
+            reviewerLaunchesBeforeS5 + 1,
+          );
+          expect(
+            fake.calls
+              .slice(callsBeforeStop2)
+              .filter((c) => c.toolName === "t3_project_delete" && c.args.projectId === strandedRec.projectId),
+          ).toEqual([]);
           expect(fake.projects.has(strandedRec.projectId!)).toBe(true);
+          expect(existsSync(strandedRec.checkoutDir!)).toBe(true);
 
-          // Once the project is confirmed absent from T3, resume treats cleanup as done, removes checkout,
+          // Once the project is confirmed absent via t3_project_list, resume removes local checkout,
           // runs attempt 2, and completes to MERGED (strictly 1 merge call)!
           await rawMcp.callTool("t3_project_delete", { projectId: strandedRec.projectId!, force: true });
+          const callsBeforeDoneS5 = fake.calls.length;
           const doneS5 = await runPipeline(s5Init.runId, {
             stateDir: s5StateDir,
             mcpUrl: fake.mcpUrl,
@@ -5823,6 +5841,11 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
             integrityScanner: () => ({ flags: [] }),
             ciPollIntervalMs: 0,
           });
+          expect(fake.calls.slice(callsBeforeDoneS5).some((c) => c.toolName === "t3_project_list")).toBe(true);
+          expect(existsSync(strandedRec.checkoutDir!)).toBe(false);
+          expect(fake.launchedThreads.filter((t) => t.title.includes("reviewer"))).toHaveLength(
+            reviewerLaunchesBeforeS5 + 2,
+          );
           expect(doneS5.status).toBe("completed");
           expect(s5MergeCalls).toBe(1);
           expect([...fake.projects.keys()]).toEqual(["proj-fixd"]);

@@ -1360,8 +1360,15 @@ export async function reconcileCappedChecker(
     }
     return;
   }
+  // General rule: if cleanup was already preserved/uncertain and project still exists on T3,
+  // never force-delete or retry recovery — keep checkout and stop again with checker_cleanup_uncertain.
+  if (preserveProjectFlag && resolvedProjectId) {
+    deferCleanupReason =
+      deferCleanupReason ??
+      `Temporary project '${resolvedProjectId}' is preserved due to uncertain cleanup; refusing forced deletion while it still exists in T3 Code.`;
+  }
   let confirmedInterrupted = rec.interrupted === true;
-  if (!confirmedInterrupted && effectiveThreadId && rec.modelSelection) {
+  if (!preserveProjectFlag && !confirmedInterrupted && effectiveThreadId && rec.modelSelection) {
     let interrupted = false;
     let interruptError: string | undefined;
     try {
@@ -1378,12 +1385,12 @@ export async function reconcileCappedChecker(
       interrupted = outcome.interrupted;
       interruptError = outcome.interruptError;
     } catch (intErr) {
-      if (intErr instanceof TokenExpiredError) {
-        throw intErr;
-      }
       interruptError = intErr instanceof Error ? intErr.message : String(intErr);
     }
     confirmedInterrupted = interrupted;
+    if (!interrupted) {
+      preserveProjectFlag = true;
+    }
     safeAppendCheckerJournal(journalPath, runId, "checker_capped", clientRequestId, {
       role: rec.role,
       briefId: rec.briefId,
@@ -1409,13 +1416,12 @@ export async function reconcileCappedChecker(
       error: rec.error ?? "checker capped",
     });
   }
-  // General rule: if cleanup was already preserved/uncertain and project still exists on T3,
-  // never force-delete — keep checkout and stop again with checker_cleanup_uncertain.
   if (preserveProjectFlag && resolvedProjectId) {
     deferCleanupReason =
       deferCleanupReason ??
       `Temporary project '${resolvedProjectId}' is preserved due to uncertain cleanup; refusing forced deletion while it still exists in T3 Code.`;
   } else if (effectiveThreadId && !confirmedInterrupted) {
+    preserveProjectFlag = true;
     deferCleanupReason =
       deferCleanupReason ??
       `Checker thread '${effectiveThreadId}' is not confirmed stopped; deferring project deletion until stop is confirmed.`;
@@ -1431,6 +1437,7 @@ export async function reconcileCappedChecker(
       preserveProjectFlag = true;
     } else if (verification.lookupFailed) {
       deferCleanupReason = verification.lookupError;
+      preserveProjectFlag = true;
     }
   }
   const refreshed = lookupExistingChecker(journalPath, clientRequestId);
@@ -2071,15 +2078,6 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
               interrupted = outcome.interrupted;
               interruptError = outcome.interruptError;
             } catch (intErr) {
-              if (intErr instanceof TokenExpiredError) {
-                retainForResume = true;
-                safeAppendCheckerJournal(journalPath, params.runId, "checker_capped", clientRequestId, {
-                  ...capPayloadBase,
-                  interrupted: false,
-                  interruptError: intErr.message,
-                });
-                throw intErr;
-              }
               interruptError = intErr instanceof Error ? intErr.message : String(intErr);
             }
           } else {
@@ -2088,6 +2086,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
           }
           attemptInterrupted = interrupted;
           if (threadId && !interrupted) {
+            preserveProjectOnDefer = true;
             deferDestructiveCleanupReason =
               interruptError ??
               `Checker thread '${threadId}' is not confirmed stopped; deferring project deletion until stop is confirmed.`;
@@ -2106,6 +2105,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
               }
             } else if (verification.lookupFailed) {
               deferDestructiveCleanupReason = verification.lookupError;
+              preserveProjectOnDefer = true;
               if (!threadId) {
                 interruptError = verification.lookupError;
               }
