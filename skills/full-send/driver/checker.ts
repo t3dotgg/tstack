@@ -2176,7 +2176,126 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
     let repairRunId: string | undefined = existing?.repairRunId;
     let repairMessage: string | undefined = existing?.repairMessage;
     let initialThreadRunId: string | undefined = existing?.initialThreadRunId ?? existing?.threadRunId;
+    let activeWallGuard: WallBudgetGuard | undefined;
     let primaryError: unknown;
+
+    const runCapRecovery = async (capErr: CheckerCapExceededError): Promise<void> => {
+      // General rule (uncertain cleanup/recovery): enter cap recovery and fail closed on
+      // destructive deletion BEFORE any journal write or RPC so any failure keeps checkout,
+      // never force-deletes, journals best-effort, and stops with checker_cleanup_uncertain.
+      capRecoveryEntered = true;
+      retainForResume = false;
+      preserveProjectOnFailure = false;
+      deferDestructiveCleanupReason = "Checker cap recovery did not complete cleanup verification.";
+      const capPayloadBase = {
+        role,
+        briefId: brief.briefId,
+        briefSha256: brief.briefSha256,
+        requestSha256: brief.requestSha256,
+        baseSha: effectiveBaseSha,
+        commitSha,
+        clientRequestId,
+        ...(projectId ? { projectId } : {}),
+        ...(checkoutDir ? { checkoutDir } : {}),
+        ...(threadId ? { threadId } : {}),
+        ...(threadRunId ? { threadRunId } : {}),
+        modelSelection: pinnedModelSelection,
+        provider: pinnedModelSelection.provider,
+        model: pinnedModelSelection.model,
+        attempt: attemptNumber,
+        capKind: capErr.capKind,
+        elapsedMs: capErr.elapsedMs,
+        capMs: capErr.capMs,
+        ...(preserveProjectOnDefer ? { projectPreserved: true } : {}),
+        error: capErr.message,
+      };
+      const preJournal = safeAppendCheckerJournal(journalPath, params.runId, "checker_capped", clientRequestId, {
+        ...capPayloadBase,
+        interrupted: false,
+      });
+      if (!preJournal.ok) {
+        preserveProjectOnDefer = true;
+        deferDestructiveCleanupReason = `Failed to journal checker cap before recovery: ${preJournal.error}`;
+        throw new CheckerCapCleanupError({
+          role,
+          threadId: threadId ?? "",
+          projectId,
+          interruptError: preJournal.error,
+          cleanupError: deferDestructiveCleanupReason,
+        });
+      }
+      let interrupted = false;
+      let interruptError: string | undefined;
+      if (threadId) {
+        try {
+          const outcome = await requestAndConfirmInterrupt(client, {
+            threadId,
+            runId: threadRunId,
+            reason: capErr.message,
+            clientRequestId: `${clientRequestId}:interrupt`,
+            rpcTimeoutMs: CAP_RECOVERY_RPC_TIMEOUT_MS,
+            now: params.now,
+            sleep: params.sleep,
+            scheduleTimer: params.scheduleTimer,
+          });
+          interrupted = outcome.interrupted;
+          interruptError = outcome.interruptError;
+        } catch (intErr) {
+          interruptError = intErr instanceof Error ? intErr.message : String(intErr);
+        }
+      } else {
+        interruptError =
+          "t3_thread_launch returned no threadId; requiring confirmed non-forced project deletion before retry.";
+      }
+      attemptInterrupted = interrupted;
+      if (threadId && !interrupted) {
+        preserveProjectOnDefer = true;
+        deferDestructiveCleanupReason =
+          interruptError ??
+          `Checker thread '${threadId}' is not confirmed stopped; deferring project deletion until stop is confirmed.`;
+      } else if (projectId) {
+        const verification = await verifyDedicatedProjectForCleanup(
+          client,
+          projectId,
+          threadId,
+          params.scheduleTimer,
+        );
+        if (verification.hasUnverifiedThreads) {
+          deferDestructiveCleanupReason = verification.unverifiedReason;
+          preserveProjectOnDefer = true;
+          if (!threadId) {
+            interruptError = verification.unverifiedReason;
+          }
+        } else if (verification.lookupFailed) {
+          deferDestructiveCleanupReason = verification.lookupError;
+          preserveProjectOnDefer = true;
+          if (!threadId) {
+            interruptError = verification.lookupError;
+          }
+        } else {
+          deferDestructiveCleanupReason = undefined;
+        }
+      } else {
+        deferDestructiveCleanupReason = undefined;
+      }
+      const postJournal = safeAppendCheckerJournal(journalPath, params.runId, "checker_capped", clientRequestId, {
+        ...capPayloadBase,
+        ...(preserveProjectOnDefer ? { projectPreserved: true } : {}),
+        interrupted,
+        ...(interruptError ? { interruptError } : {}),
+      });
+      if (!postJournal.ok) {
+        preserveProjectOnDefer = true;
+        deferDestructiveCleanupReason = `Failed to journal checker cap recovery state: ${postJournal.error}`;
+        throw new CheckerCapCleanupError({
+          role,
+          threadId: threadId ?? "",
+          projectId,
+          interruptError: interruptError ?? postJournal.error,
+          cleanupError: deferDestructiveCleanupReason,
+        });
+      }
+    };
 
     try {
       if (!checkoutDir) {
@@ -2417,6 +2536,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
           now: params.now,
           scheduleTimer: params.scheduleTimer,
         });
+        activeWallGuard = wallGuard;
 
         const diagnosticOpts = {
           scheduleTimer: params.scheduleTimer,
@@ -2542,6 +2662,51 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
           // as the sole source of truth for whether the checker submitted output. Validate every
           // non-null terminal receipt BEFORE consulting status to explain a missing receipt.
           if (waited.output === undefined || waited.output === null) {
+            const waitedStatus = typeof waited.status === "string" ? waited.status.trim() : "";
+            const waitStatusState = classifyThreadInspectionIdleState({
+              inspected: waitedStatus.length > 0,
+              pendingRequestCount: 0,
+              ...(waitedStatus ? { runStatus: waitedStatus } : {}),
+            });
+            if (waitStatusState !== "idle") {
+              // General rule ("unknown is not idle"): a status-less or active wait reply with null
+              // output MUST confirm idle state via fresh inspection before triggering repair.
+              let confirmedIdle = false;
+              let confirmedStatus: string | undefined = waitedStatus || undefined;
+              try {
+                const insp = await raceWithShortTimeout(
+                  inspectThreadStallState(client, threadId!, resolvedRunId),
+                  CAP_RECOVERY_RPC_TIMEOUT_MS,
+                  "t3_thread_read(no-output-idle-check)",
+                  params.scheduleTimer,
+                  { signal: params.signal, threadId: threadId!, stage: `checker:${role}`, wallGuard },
+                );
+                confirmedStatus = insp.runStatus ?? insp.threadStatus ?? confirmedStatus;
+                confirmedIdle = classifyThreadInspectionIdleState(insp) === "idle";
+              } catch (inspErr) {
+                if (
+                  inspErr instanceof CheckerCapExceededError ||
+                  inspErr instanceof TokenExpiredError ||
+                  inspErr instanceof WaitAbortedError
+                ) {
+                  throw inspErr;
+                }
+              }
+              if (!confirmedIdle) {
+                throw new ThreadStalledError({
+                  stopReason: "wait_timeout",
+                  threadId: threadId!,
+                  runId: resolvedRunId,
+                  pendingRequestCount: 0,
+                  ...(confirmedStatus ? { threadStatus: confirmedStatus } : {}),
+                  stage: `checker:${role}`,
+                  idleMissingOutput: false,
+                  question:
+                    `Checker '${role}' thread '${threadId}' returned no output without confirmed idle/terminal status ` +
+                    `(status=${confirmedStatus ?? "unknown"}). Inspect the thread in T3 Code and run \`fullsend resume ${params.runId}\` when ready.`,
+                });
+              }
+            }
             const rejErr = await readBestEffortSubmissionRejectionError(
               client,
               threadId!,
@@ -2549,8 +2714,8 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
               diagnosticOpts,
             );
             const reason =
-              typeof waited.status === "string" && waited.status !== "completed"
-                ? `Checker '${role}' thread '${threadId}' ended with non-completed status '${waited.status}' and no structured output.`
+              waitedStatus && waitedStatus !== "completed"
+                ? `Checker '${role}' thread '${threadId}' ended with non-completed status '${waitedStatus}' and no structured output.`
                 : `Checker '${role}' thread '${threadId}' completed with no structured output.`;
             throw new CheckerTurnNoOutputError(reason, rejErr, resolvedRunId);
           }
@@ -2969,120 +3134,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
         if (err instanceof ThreadStalledError || err instanceof WaitAbortedError || err instanceof TokenExpiredError) {
           retainForResume = true;
         } else if (err instanceof CheckerCapExceededError) {
-          // General rule (uncertain cleanup/recovery): enter cap recovery and fail closed on
-          // destructive deletion BEFORE any journal write or RPC so any failure keeps checkout,
-          // never force-deletes, journals best-effort, and stops with checker_cleanup_uncertain.
-          capRecoveryEntered = true;
-          retainForResume = false;
-          deferDestructiveCleanupReason = "Checker cap recovery did not complete cleanup verification.";
-          const capPayloadBase = {
-            role,
-            briefId: brief.briefId,
-            briefSha256: brief.briefSha256,
-            requestSha256: brief.requestSha256,
-            baseSha: effectiveBaseSha,
-            commitSha,
-            clientRequestId,
-            ...(projectId ? { projectId } : {}),
-            ...(checkoutDir ? { checkoutDir } : {}),
-            ...(threadId ? { threadId } : {}),
-            ...(threadRunId ? { threadRunId } : {}),
-            modelSelection: pinnedModelSelection,
-            provider: pinnedModelSelection.provider,
-            model: pinnedModelSelection.model,
-            attempt: attemptNumber,
-            capKind: err.capKind,
-            elapsedMs: err.elapsedMs,
-            capMs: err.capMs,
-            ...(preserveProjectOnDefer ? { projectPreserved: true } : {}),
-            error: err.message,
-          };
-          const preJournal = safeAppendCheckerJournal(journalPath, params.runId, "checker_capped", clientRequestId, {
-            ...capPayloadBase,
-            interrupted: false,
-          });
-          if (!preJournal.ok) {
-            preserveProjectOnDefer = true;
-            deferDestructiveCleanupReason = `Failed to journal checker cap before recovery: ${preJournal.error}`;
-            throw new CheckerCapCleanupError({
-              role,
-              threadId: threadId ?? "",
-              projectId,
-              interruptError: preJournal.error,
-              cleanupError: deferDestructiveCleanupReason,
-            });
-          }
-          let interrupted = false;
-          let interruptError: string | undefined;
-          if (threadId) {
-            try {
-              const outcome = await requestAndConfirmInterrupt(client, {
-                threadId,
-                runId: threadRunId,
-                reason: err.message,
-                clientRequestId: `${clientRequestId}:interrupt`,
-                rpcTimeoutMs: CAP_RECOVERY_RPC_TIMEOUT_MS,
-                now: params.now,
-                sleep: params.sleep,
-                scheduleTimer: params.scheduleTimer,
-              });
-              interrupted = outcome.interrupted;
-              interruptError = outcome.interruptError;
-            } catch (intErr) {
-              interruptError = intErr instanceof Error ? intErr.message : String(intErr);
-            }
-          } else {
-            interruptError =
-              "t3_thread_launch returned no threadId; requiring confirmed non-forced project deletion before retry.";
-          }
-          attemptInterrupted = interrupted;
-          if (threadId && !interrupted) {
-            preserveProjectOnDefer = true;
-            deferDestructiveCleanupReason =
-              interruptError ??
-              `Checker thread '${threadId}' is not confirmed stopped; deferring project deletion until stop is confirmed.`;
-          } else if (projectId) {
-            const verification = await verifyDedicatedProjectForCleanup(
-              client,
-              projectId,
-              threadId,
-              params.scheduleTimer,
-            );
-            if (verification.hasUnverifiedThreads) {
-              deferDestructiveCleanupReason = verification.unverifiedReason;
-              preserveProjectOnDefer = true;
-              if (!threadId) {
-                interruptError = verification.unverifiedReason;
-              }
-            } else if (verification.lookupFailed) {
-              deferDestructiveCleanupReason = verification.lookupError;
-              preserveProjectOnDefer = true;
-              if (!threadId) {
-                interruptError = verification.lookupError;
-              }
-            } else {
-              deferDestructiveCleanupReason = undefined;
-            }
-          } else {
-            deferDestructiveCleanupReason = undefined;
-          }
-          const postJournal = safeAppendCheckerJournal(journalPath, params.runId, "checker_capped", clientRequestId, {
-            ...capPayloadBase,
-            ...(preserveProjectOnDefer ? { projectPreserved: true } : {}),
-            interrupted,
-            ...(interruptError ? { interruptError } : {}),
-          });
-          if (!postJournal.ok) {
-            preserveProjectOnDefer = true;
-            deferDestructiveCleanupReason = `Failed to journal checker cap recovery state: ${postJournal.error}`;
-            throw new CheckerCapCleanupError({
-              role,
-              threadId: threadId ?? "",
-              projectId,
-              interruptError: interruptError ?? postJournal.error,
-              cleanupError: deferDestructiveCleanupReason,
-            });
-          }
+          await runCapRecovery(err);
         }
         throw err;
       }
@@ -3156,8 +3208,15 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
           try {
             lastAssistantMessage = await readLastAssistantMessage(client, threadId, {
               scheduleTimer: params.scheduleTimer,
+              stage: `checker:${role}`,
+              wallGuard: activeWallGuard,
             });
-          } catch {
+          } catch (diagErr) {
+            if (diagErr instanceof CheckerCapExceededError) {
+              primaryError = diagErr;
+              await runCapRecovery(diagErr);
+              throw diagErr;
+            }
             // Never mask primary error if best-effort diagnostic read fails.
           }
         }

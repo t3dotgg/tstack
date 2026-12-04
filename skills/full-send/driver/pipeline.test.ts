@@ -7321,6 +7321,54 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         expect(failInspPoll).toBe(2);
         expect(failInspRes.output).toEqual(validReviewerOut);
       }
+      // Status-less wait reply (timedOut: false, no status, output: null) + status-less read ->
+      // "unknown is not idle": stops resumably with ThreadStalledError and ZERO repair sends!
+      {
+        const statuslessBrief = assembleBrief({
+          runDir: unitInit.runPaths.runDir,
+          expectedRequestSha256: unitInit.requestSha256,
+          role: "reviewer",
+          briefId: "fixh-statusless-wait-reply",
+          baseSha,
+          headSha: sha1,
+        });
+        const sendsBeforeSL = unitFake.calls.filter((c) => c.toolName === "t3_thread_send").length;
+        const slClient = {
+          async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
+            if (name === "t3_thread_wait") {
+              return { threadId: String(args.threadId), runId: String(args.runId ?? "r-sl"), timedOut: false, output: null } as unknown as T;
+            }
+            if (name === "t3_thread_read") {
+              return { thread: { threadId: String(args.threadId), pendingRequestCount: 0 } } as unknown as T;
+            }
+            return unitClient.callTool<T>(name, args);
+          },
+        };
+        let slErr: unknown;
+        try {
+          await runChecker({
+            runId: unitInit.runId,
+            runDir: unitInit.runPaths.runDir,
+            repoRoot: repoDir,
+            role: "reviewer",
+            commitSha: sha1,
+            baseSha,
+            brief: statuslessBrief,
+            lock,
+            capabilities: DEFAULT_FAKE_CAPABILITIES,
+            client: slClient,
+          });
+        } catch (err) {
+          slErr = err;
+        }
+        expect(slErr).toBeInstanceOf(ThreadStalledError);
+        expect((slErr as ThreadStalledError).idleMissingOutput).toBe(false);
+        expect(unitFake.calls.filter((c) => c.toolName === "t3_thread_send").length).toBe(sendsBeforeSL);
+        // Clean up retained resumable project in unitFake so downstream assertions start at 0 projects.
+        const slCid = `fullsend:${unitInit.runId}:checker:reviewer:fixh-statusless-wait-reply`;
+        const slRec = replayJournal(unitInit.runPaths.journalPath).state.checkers[slCid]!;
+        if (slRec.projectId) unitFake.projects.delete(slRec.projectId);
+      }
 
       // 1a-R3d: Repair baselinePending: when repair baseline read fails, pre-repair items observed on the
       // first wait poll establish the baseline WITHOUT resetting lastProgressAt!
@@ -7528,6 +7576,72 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       expect(wdRec1.capKind).toBe("wall_timeout");
       expect(unitFake.interruptedThreads.slice(wdInterruptsBefore).map((i) => i.threadId)).toEqual([
         wdRec1.threadId!,
+      ]);
+      expect(unitFake.projects.size).toBe(0);
+
+      // 1a-R3d4: Outer failure-handler readLastAssistantMessage is ALSO bounded by remaining stage wall budget ->
+      // routes CheckerCapExceededError through cap recovery (interrupts attempt-1 thread, journals capped, retries cleanly)!
+      const outerFailDiagBrief = assembleBrief({
+        runDir: unitInit.runPaths.runDir,
+        expectedRequestSha256: unitInit.requestSha256,
+        role: "reviewer",
+        briefId: "fixh-outer-fail-diag-wall",
+        baseSha,
+        headSha: sha1,
+      });
+      let ofNow = 300_000;
+      let ofWaitFailed = false;
+      let ofDiagHung = false;
+      let ofPendingWallCb: (() => void) | undefined;
+      const ofInterruptsBefore = unitFake.interruptedThreads.length;
+      const ofClient = {
+        async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
+          if (name === "t3_thread_wait" && !ofWaitFailed) {
+            ofWaitFailed = true;
+            throw new Error("Simulated permanent provider error before outer diagnostic read");
+          }
+          if (ofWaitFailed && !ofDiagHung && name === "t3_thread_read") {
+            ofDiagHung = true;
+            return new Promise<T>(() => {
+              queueMicrotask(() => {
+                ofNow = 300_400;
+                ofPendingWallCb?.();
+              });
+            });
+          }
+          return unitClient.callTool<T>(name, args);
+        },
+      };
+      const ofRes = await runChecker({
+        runId: unitInit.runId,
+        runDir: unitInit.runPaths.runDir,
+        repoRoot: repoDir,
+        role: "reviewer",
+        commitSha: sha1,
+        baseSha,
+        brief: outerFailDiagBrief,
+        lock,
+        capabilities: DEFAULT_FAKE_CAPABILITIES,
+        client: ofClient,
+        wallTimeoutMs: 400,
+        noProgressTimeoutMs: 5_000,
+        now: () => ofNow,
+        scheduleTimer: (cb, delayMs) => {
+          if (delayMs === 400) ofPendingWallCb = cb;
+          return () => {
+            if (ofPendingWallCb === cb) ofPendingWallCb = undefined;
+          };
+        },
+      });
+      expect(ofDiagHung).toBe(true);
+      const ofCid1 = `fullsend:${unitInit.runId}:checker:reviewer:fixh-outer-fail-diag-wall`;
+      expect(ofRes.clientRequestId).toBe(`${ofCid1}:cap-retry-2`);
+      expect(ofRes.output).toEqual(validReviewerOut);
+      const ofRec1 = replayJournal(unitInit.runPaths.journalPath).state.checkers[ofCid1]!;
+      expect(ofRec1.status).toBe("capped");
+      expect(ofRec1.capKind).toBe("wall_timeout");
+      expect(unitFake.interruptedThreads.slice(ofInterruptsBefore).map((i) => i.threadId)).toEqual([
+        ofRec1.threadId!,
       ]);
       expect(unitFake.projects.size).toBe(0);
 
