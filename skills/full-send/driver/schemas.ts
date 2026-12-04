@@ -61,9 +61,9 @@ export interface KeyOracleAuthorOutput {
 }
 
 export interface KeyArbitrationOutput {
-  readonly ruling: "select_a" | "select_b" | "synthesize" | "ambiguous";
-  readonly grade_mode: KeyGradeMode;
-  readonly entry_point: EntryPointSpec;
+  readonly ruling: "select_a" | "select_b" | "synthesize" | "no_contract" | "ambiguous";
+  readonly grade_mode: KeyGradeMode | null;
+  readonly entry_point: EntryPointSpec | null;
   readonly rules: ReadonlyArray<string>;
   readonly public_fixtures: ReadonlyArray<PublicFixtureCase>;
   readonly base_runner: RunnerDescriptor | null;
@@ -268,9 +268,9 @@ export const KEY_ARBITRATION_SCHEMA: Readonly<Record<string, unknown>> = {
   additionalProperties: false,
   required: ["ruling", "grade_mode", "entry_point", "rules", "public_fixtures", "base_runner", "reason"],
   properties: {
-    ruling: { type: "string", enum: ["select_a", "select_b", "synthesize", "ambiguous"] },
-    grade_mode: { type: "string", enum: [...KEY_GRADE_MODES] },
-    entry_point: ENTRY_POINT_SCHEMA,
+    ruling: { type: "string", enum: ["select_a", "select_b", "synthesize", "no_contract", "ambiguous"] },
+    grade_mode: { anyOf: [{ type: "string", enum: [...KEY_GRADE_MODES] }, { type: "null" }] },
+    entry_point: { anyOf: [ENTRY_POINT_SCHEMA, { type: "null" }] },
     rules: { type: "array", items: { type: "string" } },
     public_fixtures: { type: "array", items: PUBLIC_FIXTURE_SCHEMA },
     base_runner: { anyOf: [RUNNER_DESCRIPTOR_SCHEMA, { type: "null" }] },
@@ -866,7 +866,10 @@ export function validateKeyOracleAuthorOutput(
   };
 }
 
-export function validateKeyArbitrationOutput(output: unknown): KeyArbitrationOutput {
+export function validateKeyArbitrationOutput(
+  output: unknown,
+  opts?: { readonly allowNoContract?: boolean },
+): KeyArbitrationOutput {
   const errors: string[] = [];
   const obj = asPlainObject(
     output,
@@ -876,35 +879,82 @@ export function validateKeyArbitrationOutput(output: unknown): KeyArbitrationOut
   );
   if (!obj) throw new CheckerOutputValidationError("arbiter", errors);
 
+  const allowNoContract = opts?.allowNoContract ?? true;
   const ruling = obj.ruling;
-  if (ruling !== "select_a" && ruling !== "select_b" && ruling !== "synthesize" && ruling !== "ambiguous") {
-    errors.push("ruling must be 'select_a', 'select_b', 'synthesize', or 'ambiguous'");
+  if (
+    ruling !== "select_a" &&
+    ruling !== "select_b" &&
+    ruling !== "synthesize" &&
+    ruling !== "no_contract" &&
+    ruling !== "ambiguous"
+  ) {
+    errors.push("ruling must be 'select_a', 'select_b', 'synthesize', 'no_contract', or 'ambiguous'");
+  } else if (ruling === "no_contract" && !allowNoContract) {
+    errors.push("ruling 'no_contract' is only allowed when key writers split on contract vs no_contract");
   }
-  const gradeMode = obj.grade_mode;
-  if (typeof gradeMode !== "string" || !KEY_GRADE_MODE_SET.has(gradeMode)) {
-    errors.push(`grade_mode must be one of ${KEY_GRADE_MODES.join(", ")}`);
+  const requiresSpec = ruling === "select_a" || ruling === "select_b" || ruling === "synthesize";
+  let gradeMode: KeyGradeMode | null = null;
+  if (obj.grade_mode === null) {
+    if (requiresSpec) {
+      errors.push(`grade_mode must be one of ${KEY_GRADE_MODES.join(", ")} when ruling is '${String(ruling)}'`);
+    }
+  } else if (typeof obj.grade_mode === "string" && KEY_GRADE_MODE_SET.has(obj.grade_mode)) {
+    if (ruling === "no_contract") {
+      errors.push("grade_mode must be null when ruling is 'no_contract'");
+    }
+    gradeMode = obj.grade_mode as KeyGradeMode;
+  } else {
+    errors.push(`grade_mode must be one of ${KEY_GRADE_MODES.join(", ")} or null`);
   }
-  const entryPoint = validateEntryPointSpec(obj.entry_point, "entry_point", errors);
+
+  let entryPoint: EntryPointSpec | null = null;
+  if (obj.entry_point === null) {
+    if (requiresSpec) {
+      errors.push(`entry_point must be non-null when ruling is '${String(ruling)}'`);
+    }
+  } else {
+    if (ruling === "no_contract") {
+      errors.push("entry_point must be null when ruling is 'no_contract'");
+    }
+    entryPoint = validateEntryPointSpec(obj.entry_point, "entry_point", errors);
+  }
+
   const rules: string[] = [];
-  if (!Array.isArray(obj.rules) || obj.rules.length === 0) {
-    errors.push("rules must be a non-empty array of strings");
+  if (!Array.isArray(obj.rules)) {
+    errors.push("rules must be an array of strings");
   } else {
     for (let i = 0; i < obj.rules.length; i += 1) {
       const r = requireNonEmptyString(obj.rules[i], `rules[${i}]`, errors);
       if (r) rules.push(r.trim());
     }
+    if (requiresSpec && rules.length === 0) {
+      errors.push(`rules must be non-empty when ruling is '${String(ruling)}'`);
+    }
+    if (ruling === "no_contract" && obj.rules.length > 0) {
+      errors.push("rules must be empty when ruling is 'no_contract'");
+    }
   }
+
   const publicFixtures = parsePublicFixtures(obj.public_fixtures, "public_fixtures", errors);
-  if (publicFixtures.length === 0) {
-    errors.push("public_fixtures must be non-empty");
+  if (requiresSpec && publicFixtures.length === 0) {
+    errors.push(`public_fixtures must be non-empty when ruling is '${String(ruling)}'`);
   }
+  if (ruling === "no_contract" && publicFixtures.length > 0) {
+    errors.push("public_fixtures must be empty when ruling is 'no_contract'");
+  }
+
   const baseRunner = obj.base_runner === null ? null : validateRunnerDescriptor(obj.base_runner, "base_runner", errors);
+  if (ruling === "no_contract" && baseRunner !== null) {
+    errors.push("base_runner must be null when ruling is 'no_contract'");
+  }
   const reason = requireNonEmptyString(obj.reason, "reason", errors);
 
-  if (errors.length > 0 || !entryPoint) throw new CheckerOutputValidationError("arbiter", errors);
+  if (errors.length > 0 || (requiresSpec && (!entryPoint || !gradeMode))) {
+    throw new CheckerOutputValidationError("arbiter", errors);
+  }
   return {
     ruling: ruling as KeyArbitrationOutput["ruling"],
-    grade_mode: gradeMode as KeyGradeMode,
+    grade_mode: gradeMode,
     entry_point: entryPoint,
     rules: normalizeRuleIds(rules),
     public_fixtures: publicFixtures,

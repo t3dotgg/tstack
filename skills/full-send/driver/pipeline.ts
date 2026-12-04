@@ -2,7 +2,11 @@ import { existsSync, readFileSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { assembleBrief, buildLockedEntryPointBuilderSection } from "./brief.ts";
+import {
+  assembleBrief,
+  buildLockedEntryPointBuilderSection,
+  buildOwnerClarificationsSection,
+} from "./brief.ts";
 import { createIsolatedCheckout, runChecker } from "./checker.ts";
 import {
   createAndVerifyIssue,
@@ -29,6 +33,7 @@ import {
 import {
   acquireRunLock,
   appendNextJournalEntry,
+  type GradeConfigRecord,
   type JournalEventType,
   type JournalStage,
   type LockedKeySpecRecord,
@@ -43,7 +48,7 @@ import {
   type SweepConfigRecord,
   writeWorkerMeta,
 } from "./journal.ts";
-import { defaultLockPath, type LockFile } from "./lock.ts";
+import { DEFAULT_REVIEWER_MAX_ROUNDS, defaultLockPath, type LockFile } from "./lock.ts";
 import {
   assertPullRequestIdentity,
   buildPullRequestBody,
@@ -245,9 +250,18 @@ export type PushBranchRunner = (ctx: {
   readonly headSha: string;
 }) => Promise<void> | void;
 
+export interface ResumeInput {
+  readonly answer?: string;
+  readonly extraRounds?: number;
+  readonly proofCommands?: ReadonlyArray<string>;
+  readonly gradeConfig?: GradeConfigRecord;
+  readonly sweepConfig?: SweepConfigRecord;
+}
+
 export interface PipelineOptions extends Omit<DriverOptions, "onCheckpoint"> {
   readonly baseBranch?: string;
   readonly proofCommands?: ReadonlyArray<string>;
+  readonly resumeInput?: ResumeInput;
   readonly buildRunner?: BuildRunner;
   readonly fixRunner?: PipelineFixRunner;
   readonly proofRunner?: ProofRunner;
@@ -881,7 +895,7 @@ export class ShellGateRecorder implements GateRecorder {
           "record",
           "answer-key",
           "--skip-reason",
-          "Two independent cross-family key writers returned no_contract.",
+          ctx.state.keyStage.skipReason ?? "Two independent cross-family key writers returned no_contract.",
         ],
         ctx.repoRoot,
       );
@@ -1126,6 +1140,236 @@ function wrapClientWithPerRpcTokenExpiryGuard(
   };
 }
 
+const AUTO_RESUMABLE_STOP_REASONS = new Set([
+  "stalled_on_approval",
+  "wait_timeout",
+  "approval_required",
+  "token_expired",
+  "ci_wait_timeout",
+  "github_api_error",
+]);
+
+const LIMIT_STOP_REASONS = new Set([
+  "proof_fix_limit_reached",
+  "grade_fix_limit_reached",
+  "sweep_fix_limit_reached",
+  "integrity_fix_limit_reached",
+  "review_round_limit_reached",
+  "ci_fix_limit_reached",
+]);
+
+const AMBIGUITY_STOP_REASONS = new Set([
+  "key_spec_ambiguous",
+  "key_writer_disagreement",
+  "ambiguous_requires_owner",
+  "no_fixes_for_changes_verdict",
+]);
+
+function hasGradeConfigValue(gc?: GradeConfigRecord): boolean {
+  if (!gc) return false;
+  return Boolean(
+    gc.mode ||
+      gc.runnerCommand?.trim() ||
+      gc.baseRunnerCommand?.trim() ||
+      gc.inputsPath?.trim() ||
+      gc.inputGen?.trim(),
+  );
+}
+
+export function hasResumeInput(input?: ResumeInput): boolean {
+  if (!input) return false;
+  return Boolean(
+    input.answer?.trim() ||
+      input.extraRounds !== undefined ||
+      (input.proofCommands && input.proofCommands.length > 0) ||
+      hasGradeConfigValue(input.gradeConfig) ||
+      (input.sweepConfig?.dir?.trim() && input.sweepConfig?.newCmd?.trim()),
+  );
+}
+
+function validateResumeInput(input?: ResumeInput): ResumeInput | undefined {
+  if (!input || !hasResumeInput(input)) return undefined;
+  const answer = input.answer !== undefined ? input.answer.trim() : undefined;
+  if (input.answer !== undefined && !answer) {
+    throw new Error("Resume --answer must be non-empty.");
+  }
+  let extraRounds: number | undefined;
+  if (input.extraRounds !== undefined) {
+    if (!Number.isInteger(input.extraRounds) || input.extraRounds < 1) {
+      throw new Error(`Invalid --extend-limit '${String(input.extraRounds)}': expected a positive integer.`);
+    }
+    extraRounds = input.extraRounds;
+  }
+  let proofCommands: ReadonlyArray<string> | undefined;
+  if (input.proofCommands !== undefined) {
+    const cleaned = input.proofCommands.map((c) => c.trim()).filter(Boolean);
+    if (cleaned.length !== input.proofCommands.length || cleaned.length === 0) {
+      throw new Error("Resume --proof-cmd values must be non-empty.");
+    }
+    proofCommands = cleaned;
+  }
+  let gradeConfig: GradeConfigRecord | undefined;
+  if (hasGradeConfigValue(input.gradeConfig)) {
+    const gc = input.gradeConfig!;
+    if (gc.inputsPath?.trim() && gc.inputGen?.trim()) {
+      throw new Error("Pass either --grade-inputs or --grade-input-gen, not both.");
+    }
+    gradeConfig = {
+      ...(gc.mode ? { mode: gc.mode } : {}),
+      ...(gc.runnerCommand?.trim() ? { runnerCommand: gc.runnerCommand.trim() } : {}),
+      ...(gc.baseRunnerCommand?.trim() ? { baseRunnerCommand: gc.baseRunnerCommand.trim() } : {}),
+      ...(gc.inputsPath?.trim() ? { inputsPath: gc.inputsPath.trim() } : {}),
+      ...(gc.inputGen?.trim() ? { inputGen: gc.inputGen.trim() } : {}),
+    };
+  }
+  let sweepConfig: SweepConfigRecord | undefined;
+  if (input.sweepConfig) {
+    const dir = input.sweepConfig.dir?.trim();
+    const newCmd = input.sweepConfig.newCmd?.trim();
+    if (!dir || !newCmd) {
+      throw new Error("Options --sweep-dir and --sweep-new-cmd must both be non-empty.");
+    }
+    sweepConfig = { dir, newCmd };
+  }
+  return {
+    ...(answer ? { answer } : {}),
+    ...(extraRounds !== undefined ? { extraRounds } : {}),
+    ...(proofCommands ? { proofCommands } : {}),
+    ...(gradeConfig ? { gradeConfig } : {}),
+    ...(sweepConfig ? { sweepConfig } : {}),
+  };
+}
+
+function applyStopResumptionInLock(
+  runId: string,
+  journalPath: string,
+  state: ReplayedRunState,
+  rawInput?: ResumeInput,
+): { readonly canResume: boolean; readonly state: ReplayedRunState } {
+  const input = validateResumeInput(rawInput);
+  if (state.status !== "stopped") {
+    if (input) {
+      throw new Error(
+        `Run '${runId}' is '${state.status}', not 'stopped'; resume inputs (--answer, --extend-limit, config overrides) apply only to stopped runs.`,
+      );
+    }
+    return { canResume: state.status !== "completed", state };
+  }
+  const stop = state.runStopped;
+  if (!stop) {
+    return { canResume: false, state };
+  }
+  const reason = stop.stopReason;
+  const stage = stop.stage;
+  const hasAnswer = Boolean(input?.answer);
+  const hasExtraRounds = Boolean(input?.extraRounds && input.extraRounds >= 1);
+  const hasProofCfg = Boolean(input?.proofCommands && input.proofCommands.length > 0);
+  const hasGradeCfg = Boolean(input?.gradeConfig);
+  const hasSweepCfg = Boolean(input?.sweepConfig);
+  const hasAnyInput = Boolean(input);
+
+  let canResume = false;
+  let grantedExtraRounds = input?.extraRounds;
+
+  if (AUTO_RESUMABLE_STOP_REASONS.has(reason)) {
+    canResume = true;
+  } else if (reason === "proof_command_required") {
+    canResume = hasProofCfg;
+    if (canResume) {
+      grantedExtraRounds = Math.max(grantedExtraRounds ?? 0, 1);
+    }
+  } else if (reason === "grade_config_required") {
+    canResume = hasGradeCfg || hasAnswer;
+  } else if (reason === "sweep_adapter_required") {
+    canResume = hasSweepCfg;
+    if (canResume) {
+      grantedExtraRounds = Math.max(grantedExtraRounds ?? 0, 1);
+    }
+  } else if (LIMIT_STOP_REASONS.has(reason)) {
+    canResume = hasExtraRounds || hasAnswer;
+    if (canResume && !grantedExtraRounds) {
+      grantedExtraRounds = 1;
+    }
+  } else if (reason === "fix_proof_failed") {
+    canResume = hasAnyInput;
+  } else if (AMBIGUITY_STOP_REASONS.has(reason)) {
+    canResume = hasAnswer;
+  } else {
+    // General fallback: any stop reason not listed above can be resumed by providing an answer, limit extension, or config update.
+    canResume = hasAnyInput;
+  }
+
+  if (!canResume) {
+    return { canResume: false, state };
+  }
+
+  // Ensure a resumed review stop at or beyond maxRounds has room for at least one follow-up review round.
+  if (stage === "review" && !AUTO_RESUMABLE_STOP_REASONS.has(reason)) {
+    const usedRounds = state.reviewLoop?.rounds.length ?? 0;
+    const currentMax = state.reviewLoop?.maxRounds ?? DEFAULT_REVIEWER_MAX_ROUNDS;
+    if (usedRounds >= currentMax && !grantedExtraRounds) {
+      grantedExtraRounds = 1;
+    }
+  }
+
+  const answerSha256 = input?.answer ? sha256Bytes(Buffer.from(input.answer, "utf8")) : undefined;
+  appendNextJournalEntry(journalPath, {
+    runId,
+    type: "stop_resumed",
+    stage,
+    transitionId: `${runId}:stop-resumed:${stop.stoppedSeq}`,
+    payload: {
+      stopSeq: stop.stoppedSeq,
+      stopReason: reason,
+      ...(input?.answer ? { answer: input.answer, answerSha256 } : {}),
+      ...(grantedExtraRounds !== undefined ? { extraRounds: grantedExtraRounds } : {}),
+      ...(input?.proofCommands ? { proofCommands: input.proofCommands } : {}),
+      ...(input?.gradeConfig ? { gradeConfig: input.gradeConfig } : {}),
+      ...(input?.sweepConfig ? { sweepConfig: input.sweepConfig } : {}),
+    },
+  });
+  return { canResume: true, state: replayJournal(journalPath).state };
+}
+
+/**
+ * Validates and persists a `stop_resumed` journal event before spawning a detached resume worker,
+ * ensuring invalid/insufficient resume flags fail synchronously without detaching and avoiding
+ * leaking arbitrary owner `--answer` text on child process command lines.
+ */
+export function prepareDetachedResume(
+  runId: string,
+  stateDir: string,
+  resumeInput?: ResumeInput,
+): { readonly ready: boolean; readonly state: ReplayedRunState } {
+  const runPaths = resolveRunPaths(stateDir, runId);
+  if (!existsSync(runPaths.runDir)) {
+    throw new Error(`Run '${runId}' does not exist at '${runPaths.runDir}'.`);
+  }
+  const lockHandle = acquireRunLock(runPaths.lockPath);
+  try {
+    repairJournalTail(runPaths.journalPath);
+    const replay = replayJournal(runPaths.journalPath);
+    if (replay.state.status === "completed") {
+      if (hasResumeInput(resumeInput)) {
+        throw new Error(`Run '${runId}' is already 'completed'; cannot apply resume inputs.`);
+      }
+      return { ready: false, state: replay.state };
+    }
+    if (replay.state.status !== "stopped") {
+      if (hasResumeInput(resumeInput)) {
+        throw new Error(
+          `Run '${runId}' is '${replay.state.status}', not 'stopped'; resume inputs (--answer, --extend-limit, config overrides) apply only to stopped runs.`,
+        );
+      }
+      return { ready: true, state: replay.state };
+    }
+    const res = applyStopResumptionInLock(runId, runPaths.journalPath, replay.state, resumeInput);
+    return { ready: res.canResume, state: res.state };
+  } finally {
+    lockHandle.release();
+  }
+}
+
 /**
  * Full end-to-end crash-resumable pipeline orchestrator (PR 9).
  *
@@ -1149,11 +1393,11 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
   const effectiveGateRecorder: GateRecorder | undefined =
     opts.gateRecorder ?? (opts.mergeRunner ? undefined : new ShellGateRecorder({ gatePath: opts.gatePath, env }));
   const cliLockPath = opts.lockPath?.trim() || env.FULLSEND_LOCK_PATH?.trim() || defaultLockPath();
-  const maxProofFixRounds = opts.maxProofFixRounds ?? 3;
-  const maxGradeFixRounds = opts.maxGradeFixRounds ?? 3;
-  const maxSweepFixRounds = opts.maxSweepFixRounds ?? 2;
-  const maxIntegrityFixRounds = opts.maxIntegrityFixRounds ?? 2;
-  const maxCiFixRounds = opts.maxCiFixRounds ?? 2;
+  const baseMaxProofFixRounds = opts.maxProofFixRounds ?? 3;
+  const baseMaxGradeFixRounds = opts.maxGradeFixRounds ?? 3;
+  const baseMaxSweepFixRounds = opts.maxSweepFixRounds ?? 2;
+  const baseMaxIntegrityFixRounds = opts.maxIntegrityFixRounds ?? 2;
+  const baseMaxCiFixRounds = opts.maxCiFixRounds ?? 2;
   const ciPollIntervalMs = opts.ciPollIntervalMs ?? 10_000;
   const ciTimeoutMs = opts.ciTimeoutMs ?? 1_800_000;
   const emptyChecksGraceMs = opts.emptyChecksGraceMs ?? DEFAULT_EMPTY_CHECKS_GRACE_MS;
@@ -1172,6 +1416,9 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
     repairJournalTail(runPaths.journalPath);
     let replay = replayJournal(runPaths.journalPath);
     if (replay.state.status === "completed") {
+      if (hasResumeInput(opts.resumeInput)) {
+        throw new Error(`Run '${runId}' is already 'completed'; cannot apply resume inputs.`);
+      }
       if (replay.state.reportEmitted?.status !== "completed") {
         const finalReport = buildRunReportFromState(replay.state, runPaths.runDir);
         appendNextJournalEntry(runPaths.journalPath, {
@@ -1188,15 +1435,24 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       }
       return replay.state;
     }
-    const isResumableStop =
-      replay.state.status === "stopped" &&
-      (replay.state.runStopped?.stopReason === "stalled_on_approval" ||
-        replay.state.runStopped?.stopReason === "wait_timeout" ||
-        replay.state.runStopped?.stopReason === "approval_required" ||
-        replay.state.runStopped?.stopReason === "token_expired");
-    if (replay.state.status === "stopped" && !isResumableStop) {
-      return replay.state;
+    const priorStoppedBeforeResume = replay.state.runStopped;
+    if (replay.state.status === "stopped") {
+      const resumed = applyStopResumptionInLock(runId, runPaths.journalPath, replay.state, opts.resumeInput);
+      if (!resumed.canResume) {
+        return resumed.state;
+      }
+      replay = replayJournal(runPaths.journalPath);
+    } else if (hasResumeInput(opts.resumeInput)) {
+      throw new Error(
+        `Run '${runId}' is '${replay.state.status}', not 'stopped'; resume inputs (--answer, --extend-limit, config overrides) apply only to stopped runs.`,
+      );
     }
+
+    const maxProofFixRounds = baseMaxProofFixRounds + (replay.state.extraLimits.proof ?? 0);
+    const maxGradeFixRounds = baseMaxGradeFixRounds + (replay.state.extraLimits.grade ?? 0);
+    const maxSweepFixRounds = baseMaxSweepFixRounds + (replay.state.extraLimits.sweep ?? 0);
+    const maxIntegrityFixRounds = baseMaxIntegrityFixRounds + (replay.state.extraLimits.integrity ?? 0);
+    const maxCiFixRounds = baseMaxCiFixRounds + (replay.state.extraLimits.ci_wait ?? 0);
 
     const effectiveProofCommands = opts.proofCommands ?? replay.state.proofCommands ?? [];
     const persistedGradeCfg = replay.state.gradeConfig;
@@ -1462,6 +1718,28 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           }
         } else {
           await opts.onCheckpoint?.("before_stage:proof");
+          const latestProofOnHead = state.proofs.filter((p) => p.headSha === headSha).at(-1);
+          const resumedProofLimitAfterFailure =
+            latestProofOnHead !== undefined &&
+            !latestProofOnHead.passed &&
+            latestProofOnHead.commands.length > 0 &&
+            state.stopResumptions.some(
+              (r) => r.stage === "proof" && r.recordedSeq > latestProofOnHead.recordedSeq && !r.proofCommands,
+            );
+          const existingProofFailedCount = state.proofs.filter((p) => !p.passed).length;
+          if (resumedProofLimitAfterFailure && existingProofFailedCount <= maxProofFixRounds) {
+            const fixed = await executeDurableFix({
+              stage: "proof",
+              attempt: existingProofFailedCount,
+              headSha,
+              branch,
+              baseBranch,
+              feedback: `Proof failed on commit ${headSha}: ${latestProofOnHead.failureReason ?? latestProofOnHead.summary}`,
+            });
+            headSha = fixed.newHeadSha;
+            if (fixed.claims) claims = fixed.claims;
+            continue;
+          }
           const attempt = state.proofs.length + 1;
           const proofOut = await proofRunner({
             runId,
@@ -1487,7 +1765,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                 stoppedState: stopRun(
                   "proof",
                   "proof_command_required",
-                  `No base-commit proof command was found at '${baseSha.slice(0, 12)}' (no scripts/check.py and no --proof-cmd provided). Start a run with --proof-cmd "<command>".`,
+                  `No base-commit proof command was found at '${baseSha.slice(0, 12)}' (no scripts/check.py and no --proof-cmd provided). Resume with \`fullsend resume ${runId} --proof-cmd "<command>"\`.`,
                   { headSha },
                 ),
               };
@@ -1499,7 +1777,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                 stoppedState: stopRun(
                   "proof",
                   "proof_fix_limit_reached",
-                  `Proof failed on head ${headSha.slice(0, 12)} after ${failedCount} attempt(s) (limit ${maxProofFixRounds}): ${proofOut.failureReason ?? proofOut.summary}. This stop is terminal; inspect the failure and start a new run once resolved.`,
+                  `Proof failed on head ${headSha.slice(0, 12)} after ${failedCount} attempt(s) (limit ${maxProofFixRounds}): ${proofOut.failureReason ?? proofOut.summary}. Resume with \`fullsend resume ${runId} --extend-limit <N>\` or \`--answer "<guidance>"\`.`,
                   { headSha },
                 ),
               };
@@ -1533,6 +1811,31 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           }
         } else {
           await opts.onCheckpoint?.("before_stage:grade");
+          const latestGradeOnHead = postProofState.grades.filter((g) => g.headSha === headSha).at(-1);
+          const resumedGradeLimitAfterFailure =
+            latestGradeOnHead !== undefined &&
+            latestGradeOnHead.status === "failed" &&
+            postProofState.stopResumptions.some(
+              (r) => r.stage === "grade" && r.recordedSeq > latestGradeOnHead.recordedSeq && !r.gradeConfig,
+            );
+          const existingGradeFailedCount = postProofState.grades.filter((g) => g.status === "failed").length;
+          if (resumedGradeLimitAfterFailure && existingGradeFailedCount <= maxGradeFixRounds) {
+            const ruleList = latestGradeOnHead.failedRuleIds.join(", ");
+            const fixed = await executeDurableFix({
+              stage: "grade",
+              attempt: existingGradeFailedCount,
+              headSha,
+              branch,
+              baseBranch,
+              failedRuleIds: latestGradeOnHead.failedRuleIds,
+              feedback:
+                latestGradeOnHead.reason ??
+                `Answer-key grade failed on commit ${headSha}. Failed rule IDs: ${ruleList || "(none)"}.`,
+            });
+            headSha = fixed.newHeadSha;
+            if (fixed.claims) claims = fixed.claims;
+            continue;
+          }
           const attempt = postProofState.grades.length + 1;
           if (postProofState.keyStage?.decision === "skipped_no_contract") {
             append("grade_recorded", "grade", `${runId}:grade:${attempt}`, {
@@ -1540,7 +1843,9 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
               headSha,
               status: "skipped_no_contract",
               failedRuleIds: [],
-              reason: "Both independent cross-family key writers returned no_contract.",
+              reason:
+                postProofState.keyStage.skipReason ??
+                "Both independent cross-family key writers returned no_contract.",
             });
           } else {
             const keyStage = postProofState.keyStage;
@@ -1591,7 +1896,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                     stoppedState: stopRun(
                       "grade",
                       "grade_fix_limit_reached",
-                      `Candidate runner shim verification failed on head ${headSha.slice(0, 12)} after ${failedCount} attempt(s): ${shimError}`,
+                      `Candidate runner shim verification failed on head ${headSha.slice(0, 12)} after ${failedCount} attempt(s): ${shimError}. Resume with \`fullsend resume ${runId} --extend-limit <N>\` or \`--answer "<guidance>"\`.`,
                       { headSha, failedRuleIds: ["runner_shim_invalid"] },
                     ),
                   };
@@ -1652,7 +1957,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                 stoppedState: stopRun(
                   "grade",
                   "grade_config_required",
-                  `Key writers determined a deterministic contract is required, but candidate grader configuration is missing or invalid. ${modeHint}`,
+                  `Key writers determined a deterministic contract is required, but candidate grader configuration is missing or invalid. Resume with \`fullsend resume ${runId}\` and: ${modeHint}`,
                   { headSha },
                 ),
               };
@@ -1729,7 +2034,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                   stoppedState: stopRun(
                     "grade",
                     "grade_fix_limit_reached",
-                    `Grading failed on head ${headSha.slice(0, 12)} after ${failedCount} attempt(s) (failed rules: ${gradeRes.failedRuleIds.join(", ") || "canary/unknown"}). This stop is terminal; inspect the failing rules and decide how to proceed.`,
+                    `Grading failed on head ${headSha.slice(0, 12)} after ${failedCount} attempt(s) (failed rules: ${gradeRes.failedRuleIds.join(", ") || "canary/unknown"}). Resume with \`fullsend resume ${runId} --extend-limit <N>\` or \`--answer "<guidance>"\`.`,
                     { headSha, failedRuleIds: gradeRes.failedRuleIds },
                   ),
                 };
@@ -1769,6 +2074,27 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           }
         } else {
           await opts.onCheckpoint?.("before_stage:sweep");
+          const latestSweepOnHead = postGradeState.sweeps.filter((s) => s.headSha === headSha).at(-1);
+          const resumedSweepLimitAfterFailure =
+            latestSweepOnHead !== undefined &&
+            latestSweepOnHead.status === "failed" &&
+            postGradeState.stopResumptions.some(
+              (r) => r.stage === "sweep" && r.recordedSeq > latestSweepOnHead.recordedSeq && !r.sweepConfig,
+            );
+          const existingSweepFailedCount = postGradeState.sweeps.filter((s) => s.status === "failed").length;
+          if (resumedSweepLimitAfterFailure && existingSweepFailedCount <= maxSweepFixRounds) {
+            const fixed = await executeDurableFix({
+              stage: "sweep",
+              attempt: existingSweepFailedCount,
+              headSha,
+              branch,
+              baseBranch,
+              feedback: `Regression sweep failed on commit ${headSha}: ${latestSweepOnHead.reason}${latestSweepOnHead.unexplainedGroups.length > 0 ? ` (unexplained: ${latestSweepOnHead.unexplainedGroups.join(", ")})` : ""}`,
+            });
+            headSha = fixed.newHeadSha;
+            if (fixed.claims) claims = fixed.claims;
+            continue;
+          }
           const attempt = postGradeState.sweeps.length + 1;
           const sweepOut = await sweepRunner({
             runId,
@@ -1800,7 +2126,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                 stoppedState: stopRun(
                   "sweep",
                   "sweep_adapter_required",
-                  `A regression sweep is required for this change (${sweepOut.reason}), but no sweep configuration was supplied. Pass --sweep-dir <work folder> --sweep-new-cmd "<cmd>" to run and record the sweep automatically.`,
+                  `A regression sweep is required for this change (${sweepOut.reason}), but no sweep configuration was supplied. Resume with \`fullsend resume ${runId} --sweep-dir <work folder> --sweep-new-cmd "<cmd>"\`.`,
                   { headSha, contractPath: sweepOut.contractPath, unexplainedGroups: unexplained },
                 ),
               };
@@ -1814,7 +2140,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                 stoppedState: stopRun(
                   "sweep",
                   "sweep_fix_limit_reached",
-                  `Regression sweep found unexplained groups on head ${headSha.slice(0, 12)} (${unexplained.join(", ") || sweepOut.reason}) after ${failedCount} attempt(s).`,
+                  `Regression sweep found unexplained groups on head ${headSha.slice(0, 12)} (${unexplained.join(", ") || sweepOut.reason}) after ${failedCount} attempt(s). Resume with \`fullsend resume ${runId} --extend-limit <N>\` or \`--answer "<guidance>"\`.`,
                   { headSha, unexplainedGroups: unexplained },
                 ),
               };
@@ -1848,6 +2174,32 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           }
         } else {
           await opts.onCheckpoint?.("before_stage:integrity");
+          const latestIntegrityOnHead = postSweepState.integrityRuns.filter((i) => i.headSha === headSha).at(-1);
+          const resumedIntegrityLimitAfterFailure =
+            latestIntegrityOnHead !== undefined &&
+            latestIntegrityOnHead.status === "changes_required" &&
+            postSweepState.stopResumptions.some(
+              (r) => r.stage === "integrity" && r.recordedSeq > latestIntegrityOnHead.recordedSeq,
+            );
+          const existingIntegrityFailedCount = postSweepState.integrityRuns.filter(
+            (i) => i.status === "changes_required",
+          ).length;
+          if (resumedIntegrityLimitAfterFailure && existingIntegrityFailedCount <= maxIntegrityFixRounds) {
+            const blocking = latestIntegrityOnHead.rulings.filter(
+              (r) => r.ruling === "REPLACE" || r.ruling === "REVERT",
+            );
+            const fixed = await executeDurableFix({
+              stage: "integrity",
+              attempt: existingIntegrityFailedCount,
+              headSha,
+              branch,
+              baseBranch,
+              feedback: `Test-integrity rulings require changes on commit ${headSha}:\n${blocking.map((b) => `- ${b.flagId} ${b.ruling}: ${b.reason}`).join("\n")}`,
+            });
+            headSha = fixed.newHeadSha;
+            if (fixed.claims) claims = fixed.claims;
+            continue;
+          }
           const attempt = postSweepState.integrityRuns.length + 1;
           const scan = await integrityScanner({ runId, runDir: runPaths.runDir, repoRoot, baseSha, headSha, attempt });
           if (scan.flags.length === 0) {
@@ -1931,7 +2283,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                   stoppedState: stopRun(
                     "integrity",
                     "integrity_fix_limit_reached",
-                    `Test-integrity judge ruled REPLACE/REVERT on head ${headSha.slice(0, 12)} after ${failedCount} attempt(s): ${blocking.map((b) => `${b.flagId}=${b.ruling}`).join(", ")}.`,
+                    `Test-integrity judge ruled REPLACE/REVERT on head ${headSha.slice(0, 12)} after ${failedCount} attempt(s): ${blocking.map((b) => `${b.flagId}=${b.ruling}`).join(", ")}. Resume with \`fullsend resume ${runId} --extend-limit <N>\` or \`--answer "<guidance>"\`.`,
                     { headSha, blockingRulings: blocking },
                   ),
                 };
@@ -1989,6 +2341,11 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         state.integrityRuns.filter((i) => i.headSha === targetHeadSha).at(-1) ?? state.integrityRuns.at(-1);
       let updatedClaims = currentClaims;
 
+      const ownerClarifications = buildOwnerClarificationsSection(
+        state.stopResumptions
+          .map((r) => r.answer)
+          .filter((a): a is string => typeof a === "string" && a.trim().length > 0),
+      );
       const reviewResult = await runReviewLoop({
         runId,
         runDir: runPaths.runDir,
@@ -2008,6 +2365,8 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         sweepGroups: latestSweep?.groups,
         integrityRulings: latestIntegrity?.rulings.map((r) => `${r.flagId} ${r.ruling}: ${r.reason}`),
         builderClaims: currentClaims,
+        ...(ownerClarifications ? { extraInstructions: ownerClarifications } : {}),
+        ...(state.extraLimits.review ? { extraMaxRounds: state.extraLimits.review } : {}),
         waitPollTimeoutMs: opts.waitPollTimeoutMs,
         runtimeMode: opts.checkerRuntimeMode,
         onFix: async (fixCtx) => {
@@ -2064,7 +2423,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         const ownerQ =
           typeof reviewResult.details?.ownerQuestion === "string" && reviewResult.details.ownerQuestion.trim()
             ? reviewResult.details.ownerQuestion.trim()
-            : `Review stopped after ${reviewResult.roundsUsed} round(s) (${reviewResult.reason}) with ${reviewResult.openFindings.length} open finding(s) on head ${reviewResult.headSha.slice(0, 12)}. Please review and decide.`;
+            : `Review stopped after ${reviewResult.roundsUsed} round(s) (${reviewResult.reason}) with ${reviewResult.openFindings.length} open finding(s) on head ${reviewResult.headSha.slice(0, 12)}. Resume with \`fullsend resume ${runId} --answer "<decision>"\` or \`--extend-limit <N>\`.`;
         return {
           ok: false,
           stoppedState: stopRun("review", reviewResult.reason, ownerQ, {
@@ -2427,6 +2786,10 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         currentStage = "key";
         await opts.onCheckpoint?.("before_stage:key");
         const { client, preflight } = await ensureMcp("key");
+        const keyResumptions = replay.state.stopResumptions.filter((r) => r.stage === "key");
+        const keyOwnerClarifications = keyResumptions
+          .map((r) => r.answer)
+          .filter((a): a is string => typeof a === "string" && a.trim().length > 0);
         const keyResult = await runKeyStage({
           runId,
           runDir: runPaths.runDir,
@@ -2440,6 +2803,8 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           client,
           waitPollTimeoutMs: opts.waitPollTimeoutMs,
           runtimeMode: opts.checkerRuntimeMode,
+          attempt: keyResumptions.length + 1,
+          ...(keyOwnerClarifications.length > 0 ? { ownerClarifications: keyOwnerClarifications } : {}),
           ...(persistedGradeCfg?.mode ? { gradeModeOverride: persistedGradeCfg.mode } : {}),
           ...(persistedGradeCfg?.baseRunnerCommand?.trim() ? { hasCliBaseRunnerOverride: true } : {}),
         });
@@ -2447,7 +2812,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           return stopRun(
             "key",
             "key_writer_disagreement",
-            `Independent cross-family key writers disagreed on whether this request has a deterministic contract (${keyResult.keyWriterA.model}=${keyResult.keyWriterA.status}, ${keyResult.keyWriterB.model}=${keyResult.keyWriterB.status}). Clarify whether an answer-key contract is required.`,
+            `Independent cross-family key writers disagreed on whether this request has a deterministic contract (${keyResult.keyWriterA.model}=${keyResult.keyWriterA.status}, ${keyResult.keyWriterB.model}=${keyResult.keyWriterB.status}). Resume with \`fullsend resume ${runId} --answer "<clarification>"\`.`,
             {
               keyWriterA: keyResult.keyWriterA,
               keyWriterB: keyResult.keyWriterB,
@@ -2458,7 +2823,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           return stopRun(
             "key",
             "key_spec_ambiguous",
-            `Independent cross-family key writers disagreed on the entry point or contract rules, and the third-family arbiter ruled the specification ambiguous: ${keyResult.reason}. Clarify the expected entry point and behavior.`,
+            `Independent cross-family key writers disagreed on the entry point or contract rules, and the third-family arbiter ruled the specification ambiguous: ${keyResult.reason}. Resume with \`fullsend resume ${runId} --answer "<clarification>"\`.`,
             {
               keyWriterA: keyResult.keyWriterA,
               keyWriterB: keyResult.keyWriterB,
@@ -2487,13 +2852,17 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
             ? inFlightBuildProgress.threadId
             : replay.state.runStopped?.stage === "build"
               ? replay.state.runStopped.threadId
-              : undefined;
+              : priorStoppedBeforeResume?.stage === "build"
+                ? priorStoppedBeforeResume.threadId
+                : undefined;
         const existingThreadRunId =
           typeof inFlightBuildProgress?.threadRunId === "string"
             ? inFlightBuildProgress.threadRunId
             : replay.state.runStopped?.stage === "build"
               ? replay.state.runStopped.threadRunId
-              : undefined;
+              : priorStoppedBeforeResume?.stage === "build"
+                ? priorStoppedBeforeResume.threadRunId
+                : undefined;
         append("transition_started", "build", tid, { clientRequestId: `fullsend:${runId}:build`, attempt: 1 });
         const { client, preflight } = await ensureMcp("build");
         const built = await buildRunner({
@@ -2561,6 +2930,45 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           feedback: pf.feedback,
           failingChecks: pf.failingChecks,
           existingPending: pf,
+        });
+        headSha = fixed.newHeadSha;
+        if (fixed.claims) claims = fixed.claims;
+      }
+
+      // If an owner resumed a post-build stop with --answer, apply their authoritative ruling as a durable fix
+      // before running verification & review (skipped if already completed after the stop_resumed event).
+      replay = replayJournal(runPaths.journalPath);
+      const pendingOwnerAnswerFix = !replay.state.pendingFix
+        ? replay.state.stopResumptions
+            .filter(
+              (r) =>
+                r.answer &&
+                (r.stage === "proof" ||
+                  r.stage === "grade" ||
+                  r.stage === "sweep" ||
+                  r.stage === "integrity" ||
+                  r.stage === "review" ||
+                  r.stage === "ci_wait") &&
+                (replay.state.build?.completedSeq ?? 0) < r.recordedSeq,
+            )
+            .at(-1)
+        : undefined;
+      if (pendingOwnerAnswerFix && pendingOwnerAnswerFix.answer) {
+        const fixStage = pendingOwnerAnswerFix.stage as PendingFixRecord["stage"];
+        currentStage = fixStage;
+        const fixed = await executeDurableFix({
+          stage: fixStage,
+          attempt: pendingOwnerAnswerFix.stopSeq,
+          headSha,
+          branch,
+          baseBranch,
+          feedback: [
+            `Owner authoritative ruling to unblock ${fixStage} stop (${pendingOwnerAnswerFix.stopReason}):`,
+            "",
+            pendingOwnerAnswerFix.answer,
+            "",
+            `Apply this ruling on commit ${headSha} and commit the updated changes.`,
+          ].join("\n"),
         });
         headSha = fixed.newHeadSha;
         if (fixed.claims) claims = fixed.claims;

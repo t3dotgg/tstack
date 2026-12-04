@@ -109,14 +109,34 @@ export function buildKeyOraclePhaseInstructions(params: {
   return lines.join("\n");
 }
 
+export const CONTRACT_VS_NO_CONTRACT_RULE_LINES: ReadonlyArray<string> = [
+  "- **Contract vs. no-contract rule:** A change has a contract (`status: \"contract\"`) if you can name its inputs and expected outputs or observable effects — **even when no entry point exists yet** (in that case, define one in `entry_point`).",
+  "- Return `status: \"no_contract\"` **ONLY** for: (1) docs or prose, (2) pure config or formatting, or (3) one-line edits with no behavior change. Every other behavioral change has a contract.",
+];
+
+export function buildOwnerClarificationsSection(answers: ReadonlyArray<string>): string | undefined {
+  const cleaned = answers.map((a) => a.trim()).filter(Boolean);
+  if (cleaned.length === 0) return undefined;
+  const lines = [
+    "### Owner Clarification (Authoritative)",
+    "",
+    "The owner provided the following authoritative clarification(s) to resolve earlier stops/ambiguity. Treat these as binding requirements alongside the verbatim user request above:",
+    ...cleaned.map((a, idx) => `${idx + 1}. ${a}`),
+  ];
+  return lines.join("\n");
+}
+
 export function buildKeyArbitrationInstructions(params: {
   readonly proposalASha256: string;
   readonly proposalBSha256: string;
   readonly proposalA: unknown;
   readonly proposalB: unknown;
+  readonly isContractSplit?: boolean;
 }): string {
-  return [
-    "### Key Entry-Point & Spec Arbitration",
+  const lines = [
+    params.isContractSplit
+      ? "### Key Contract vs. No-Contract Split Arbitration"
+      : "### Key Entry-Point & Spec Arbitration",
     "",
     `- Proposal A digest: \`${params.proposalASha256}\``,
     `- Proposal B digest: \`${params.proposalBSha256}\``,
@@ -133,10 +153,22 @@ export function buildKeyArbitrationInstructions(params: {
     "",
     "Instructions:",
     "- Judge solely from the verbatim user request above, the base commit checkout, and the two proposals.",
-    "- Resolve disagreements on `grade_mode`, `entry_point`, `rules`, `base_runner`, and `public_fixtures`.",
-    "- Return `ruling: \"select_a\"`, `\"select_b\"`, or `\"synthesize\"` with the canonical locked spec, or `\"ambiguous\"` ONLY if the verbatim request has a genuine behavioral ambiguity that cannot be resolved without owner input.",
-    "- Submit exactly one schema-valid JSON answer via `t3_submit_output`.",
-  ].join("\n");
+    ...CONTRACT_VS_NO_CONTRACT_RULE_LINES,
+  ];
+  if (params.isContractSplit) {
+    lines.push(
+      "- If the change has a deterministic behavioral contract under the rule above, return `ruling: \"select_a\"`, `\"select_b\"`, or `\"synthesize\"` with the canonical `grade_mode`, `entry_point`, `rules`, `public_fixtures`, and `base_runner`.",
+      "- If the change qualifies for `no_contract` under the strict rule above, return `ruling: \"no_contract\"` with `grade_mode: null`, `entry_point: null`, `base_runner: null`, `rules: []`, `public_fixtures: []`, and a concrete `reason`.",
+      "- Return `ruling: \"ambiguous\"` ONLY if the verbatim request has a genuine behavioral ambiguity that cannot be resolved without owner input.",
+    );
+  } else {
+    lines.push(
+      "- Resolve disagreements on `grade_mode`, `entry_point`, `rules`, `base_runner`, and `public_fixtures`.",
+      "- Return `ruling: \"select_a\"`, `\"select_b\"`, or `\"synthesize\"` with the canonical locked spec, or `\"ambiguous\"` ONLY if the verbatim request has a genuine behavioral ambiguity that cannot be resolved without owner input.",
+    );
+  }
+  lines.push("- Submit exactly one schema-valid JSON answer via `t3_submit_output`.");
+  return lines.join("\n");
 }
 
 export function buildLockedEntryPointBuilderSection(params: {
@@ -208,7 +240,7 @@ function buildBriefSuffix(params: AssembleBriefParams): string {
     ];
     if (isKeyWriter(params.role) && params.keyPhase !== "oracle") {
       lines.push(
-        "- Decide whether the request defines a deterministic I/O or behavioral contract (`status: \"contract\"`) or not (`status: \"no_contract\"`).",
+        ...CONTRACT_VS_NO_CONTRACT_RULE_LINES,
         "- When `status: \"contract\"`, define a concrete `entry_point` (`kind`, `name`, `signature`, `input_schema`, `output_schema`), select `grade_mode` (`\"oracle-grade\"` for new features or when base has no callable entry point; `\"old-code-grade\"` for ports/regressions with a callable `base_runner` on the base commit), list non-empty rule IDs in `rules`, provide non-empty `public_fixtures` (`{ layer, rule, input_json }` where `input_json` encodes a JSON object as required by `keytool.py`), and set `oracle_command: null` (Phase 4b will author executable oracles against the locked entry point).",
         "- When `status: \"no_contract\"`, set `oracle_command: null`, `grade_mode: null`, `entry_point: null`, `base_runner: null`, `rules: []`, `public_fixtures: []`.",
         "- Do not invent unrequested restrictions or rely on any builder interpretation.",

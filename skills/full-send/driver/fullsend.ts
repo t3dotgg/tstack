@@ -13,7 +13,7 @@ import {
   type SweepConfigRecord,
   writeWorkerMeta,
 } from "./journal.ts";
-import { runPipeline } from "./pipeline.ts";
+import { hasResumeInput, prepareDetachedResume, type ResumeInput, runPipeline } from "./pipeline.ts";
 import { runPreflight } from "./preflight.ts";
 import { buildRunReport, formatRunReportMarkdown } from "./report.ts";
 import { resolveBun } from "./t3.ts";
@@ -69,6 +69,17 @@ const RESUME_OPTIONS: OptionsConfig = {
   detach: { type: "boolean" },
   foreground: { type: "boolean" },
   "allow-issue-retry": { type: "boolean" },
+  answer: { type: "string" },
+  "answer-file": { type: "string" },
+  "extend-limit": { type: "string" },
+  "proof-cmd": { type: "string", multiple: true },
+  "grade-mode": { type: "string" },
+  "grade-runner": { type: "string" },
+  "grade-base-runner": { type: "string" },
+  "grade-inputs": { type: "string" },
+  "grade-input-gen": { type: "string" },
+  "sweep-dir": { type: "string" },
+  "sweep-new-cmd": { type: "string" },
   lock: { type: "string" },
   "mcp-url": { type: "string" },
   "project-id": { type: "string" },
@@ -166,19 +177,62 @@ function strArrayOpt(
   return undefined;
 }
 
+function parseGradeAndSweepOptions(
+  values: Record<string, string | boolean | ReadonlyArray<string> | undefined>,
+): {
+  readonly proofCommands?: ReadonlyArray<string>;
+  readonly gradeConfig?: GradeConfigRecord;
+  readonly sweepConfig?: SweepConfigRecord;
+} {
+  const rawGradeMode = strOpt(values, "grade-mode");
+  if (rawGradeMode !== undefined && rawGradeMode !== "oracle-grade" && rawGradeMode !== "old-code-grade") {
+    throw new Error(`Invalid --grade-mode '${rawGradeMode}'; expected 'oracle-grade' or 'old-code-grade'.`);
+  }
+  const gradeRunner = strOpt(values, "grade-runner");
+  const gradeBaseRunner = strOpt(values, "grade-base-runner");
+  const gradeInputs = strOpt(values, "grade-inputs");
+  const gradeInputGen = strOpt(values, "grade-input-gen");
+  if (gradeInputs && gradeInputGen) {
+    throw new Error("Pass either --grade-inputs or --grade-input-gen, not both.");
+  }
+  const gradeConfig: GradeConfigRecord | undefined =
+    rawGradeMode || gradeRunner || gradeBaseRunner || gradeInputs || gradeInputGen
+      ? {
+          ...(rawGradeMode ? { mode: rawGradeMode } : {}),
+          ...(gradeRunner ? { runnerCommand: gradeRunner } : {}),
+          ...(gradeBaseRunner ? { baseRunnerCommand: gradeBaseRunner } : {}),
+          ...(gradeInputs ? { inputsPath: gradeInputs } : {}),
+          ...(gradeInputGen ? { inputGen: gradeInputGen } : {}),
+        }
+      : undefined;
+  const sweepDir = strOpt(values, "sweep-dir");
+  const sweepNewCmd = strOpt(values, "sweep-new-cmd");
+  if (Boolean(sweepDir) !== Boolean(sweepNewCmd)) {
+    throw new Error("Options --sweep-dir and --sweep-new-cmd must be provided together.");
+  }
+  const sweepConfig: SweepConfigRecord | undefined =
+    sweepDir && sweepNewCmd ? { dir: sweepDir, newCmd: sweepNewCmd } : undefined;
+  const proofCommands = strArrayOpt(values, "proof-cmd");
+  return {
+    ...(proofCommands && proofCommands.length > 0 ? { proofCommands } : {}),
+    ...(gradeConfig ? { gradeConfig } : {}),
+    ...(sweepConfig ? { sweepConfig } : {}),
+  };
+}
+
 function usage(): string {
   return [
     "Usage:",
     "  fullsend start [\"<request>\" | --request-file <path>] [--mode full|skeleton] [--base-branch <branch>] [--base-sha <sha>] [--proof-cmd <cmd>...] [--grade-mode oracle-grade|old-code-grade] [--grade-runner <cmd>] [--grade-base-runner <cmd>] [--grade-inputs <path> | --grade-input-gen <cmd>] [--sweep-dir <dir> --sweep-new-cmd <cmd>] [--detach | --foreground] [--state-dir <dir>] [--repo <owner/repo>] [--repo-root <dir>] [--lock <path>] [--mcp-url <url>] [--project-id <id>] [--json]",
     "  fullsend status <run-id> [--state-dir <dir>] [--json]",
-    "  fullsend resume <run-id> [--detach | --foreground] [--allow-issue-retry] [--state-dir <dir>] [--lock <path>] [--mcp-url <url>] [--project-id <id>] [--json]",
+    "  fullsend resume <run-id> [--answer <text> | --answer-file <path>] [--extend-limit <N>] [--proof-cmd <cmd>...] [--grade-mode oracle-grade|old-code-grade] [--grade-runner <cmd>] [--grade-base-runner <cmd>] [--grade-inputs <path> | --grade-input-gen <cmd>] [--sweep-dir <dir> --sweep-new-cmd <cmd>] [--detach | --foreground] [--allow-issue-retry] [--state-dir <dir>] [--lock <path>] [--mcp-url <url>] [--project-id <id>] [--json]",
     "  fullsend report <run-id> [--state-dir <dir>] [--json]",
     "  fullsend preflight [--lock <path>] [--state-dir <dir>] [--mcp-url <url>] [--json]",
     "",
     "Notes:",
     "  - --base-sha defaults to local git HEAD; when starting from a feature checkout away from the PR merge base, pass --base-sha <merge-base-sha>.",
     "  - --grade-mode old-code-grade requires --grade-base-runner, --grade-runner, and either --grade-inputs or --grade-input-gen (mutually exclusive).",
-    "  - Resumable stops (stalled_on_approval, wait_timeout in --mode full, approval_required, token_expired) exit 2; resolve the prompt/approval/token and run `fullsend resume <run-id>`.",
+    "  - Stops exit 2; every Stop is resumable via `fullsend resume <run-id>` (transient stops bare; ambiguity/owner stops with --answer/--answer-file; limit stops with --extend-limit <N> or --answer; missing-config stops with --proof-cmd / --grade-* / --sweep-*).",
   ].join("\n");
 }
 
@@ -196,12 +250,16 @@ function executeRunForMode(
     readonly mcpUrl?: string;
     readonly projectId?: string;
     readonly allowIssueRetry?: boolean;
+    readonly resumeInput?: ResumeInput;
   },
 ) {
   const runPaths = resolveRunPaths(stateDir, runId);
   const mode = replayJournal(runPaths.journalPath).state.pipelineMode;
   if (mode === "full") {
     return runPipeline(runId, { stateDir, ...opts });
+  }
+  if (hasResumeInput(opts.resumeInput)) {
+    throw new Error("Resume inputs (--answer, --extend-limit, config overrides) are supported only in --mode full runs.");
   }
   return runDriver(runId, { stateDir, ...opts });
 }
@@ -329,35 +387,7 @@ export async function runCli(argv: ReadonlyArray<string>): Promise<number> {
     const detach = values.foreground === true ? false : values.detach === false ? false : true;
 
     const mode = parsePipelineMode(strOpt(values, "mode"));
-    const rawGradeMode = strOpt(values, "grade-mode");
-    if (rawGradeMode !== undefined && rawGradeMode !== "oracle-grade" && rawGradeMode !== "old-code-grade") {
-      throw new Error(`Invalid --grade-mode '${rawGradeMode}'; expected 'oracle-grade' or 'old-code-grade'.`);
-    }
-    const gradeRunner = strOpt(values, "grade-runner");
-    const gradeBaseRunner = strOpt(values, "grade-base-runner");
-    const gradeInputs = strOpt(values, "grade-inputs");
-    const gradeInputGen = strOpt(values, "grade-input-gen");
-    if (gradeInputs && gradeInputGen) {
-      throw new Error("Pass either --grade-inputs or --grade-input-gen, not both.");
-    }
-    const gradeConfig: GradeConfigRecord | undefined =
-      rawGradeMode || gradeRunner || gradeBaseRunner || gradeInputs || gradeInputGen
-        ? {
-            ...(rawGradeMode ? { mode: rawGradeMode } : {}),
-            ...(gradeRunner ? { runnerCommand: gradeRunner } : {}),
-            ...(gradeBaseRunner ? { baseRunnerCommand: gradeBaseRunner } : {}),
-            ...(gradeInputs ? { inputsPath: gradeInputs } : {}),
-            ...(gradeInputGen ? { inputGen: gradeInputGen } : {}),
-          }
-        : undefined;
-    const sweepDir = strOpt(values, "sweep-dir");
-    const sweepNewCmd = strOpt(values, "sweep-new-cmd");
-    if (Boolean(sweepDir) !== Boolean(sweepNewCmd)) {
-      throw new Error("Options --sweep-dir and --sweep-new-cmd must be provided together.");
-    }
-    const sweepConfig: SweepConfigRecord | undefined =
-      sweepDir && sweepNewCmd ? { dir: sweepDir, newCmd: sweepNewCmd } : undefined;
-    const proofCommands = strArrayOpt(values, "proof-cmd");
+    const { proofCommands, gradeConfig, sweepConfig } = parseGradeAndSweepOptions(values);
     const init = initializeRun({
       requestBytes,
       repoRoot: strOpt(values, "repo-root"),
@@ -508,7 +538,53 @@ export async function runCli(argv: ReadonlyArray<string>): Promise<number> {
       throw new Error(`Run '${runId}' does not exist at '${runPaths.runDir}'.`);
     }
     const allowIssueRetry = values["allow-issue-retry"] === true;
+    const rawAnswer = strOpt(values, "answer");
+    const answerFile = strOpt(values, "answer-file");
+    if (rawAnswer !== undefined && answerFile !== undefined) {
+      throw new Error("Pass either --answer or --answer-file, not both.");
+    }
+    let answer = rawAnswer;
+    if (answerFile !== undefined) {
+      answer = readFileSync(answerFile, "utf8").trim();
+      if (!answer) {
+        throw new Error(`Answer file '${answerFile}' is empty.`);
+      }
+    }
+    const rawExtendLimit = strOpt(values, "extend-limit");
+    let extraRounds: number | undefined;
+    if (rawExtendLimit !== undefined) {
+      if (!/^[1-9][0-9]*$/u.test(rawExtendLimit.trim())) {
+        throw new Error(`Invalid --extend-limit '${rawExtendLimit}'; expected a positive integer.`);
+      }
+      extraRounds = Number(rawExtendLimit.trim());
+    }
+    const { proofCommands, gradeConfig, sweepConfig } = parseGradeAndSweepOptions(values);
+    const resumeInput: ResumeInput | undefined =
+      answer !== undefined || extraRounds !== undefined || proofCommands || gradeConfig || sweepConfig
+        ? {
+            ...(answer !== undefined ? { answer } : {}),
+            ...(extraRounds !== undefined ? { extraRounds } : {}),
+            ...(proofCommands ? { proofCommands } : {}),
+            ...(gradeConfig ? { gradeConfig } : {}),
+            ...(sweepConfig ? { sweepConfig } : {}),
+          }
+        : undefined;
+
     if (values.detach === true) {
+      const mode = replayJournal(runPaths.journalPath).state.pipelineMode;
+      if (mode === "full") {
+        const prep = prepareDetachedResume(runId, stateDir, resumeInput);
+        if (!prep.ready) {
+          if (asJson) {
+            console.log(JSON.stringify(getRunStatus(runId, stateDir), null, 2));
+          } else {
+            console.log(`${prep.state.runId}: ${prep.state.status} (stage=${prep.state.currentStage})`);
+          }
+          return prep.state.status === "completed" ? 0 : prep.state.status === "stopped" ? 2 : 1;
+        }
+      } else if (hasResumeInput(resumeInput)) {
+        throw new Error("Resume inputs (--answer, --extend-limit, config overrides) are supported only in --mode full runs.");
+      }
       const { pid } = spawnDetachedWorker(runId, stateDir, { lockPath, mcpUrl, projectId, allowIssueRetry });
       if (asJson) {
         console.log(JSON.stringify({ runId, pid, detached: true }, null, 2));
@@ -517,7 +593,13 @@ export async function runCli(argv: ReadonlyArray<string>): Promise<number> {
       }
       return 0;
     }
-    const finalState = await executeRunForMode(runId, stateDir, { lockPath, mcpUrl, projectId, allowIssueRetry });
+    const finalState = await executeRunForMode(runId, stateDir, {
+      lockPath,
+      mcpUrl,
+      projectId,
+      allowIssueRetry,
+      ...(resumeInput ? { resumeInput } : {}),
+    });
     if (asJson) {
       console.log(JSON.stringify(getRunStatus(runId, stateDir), null, 2));
     } else {

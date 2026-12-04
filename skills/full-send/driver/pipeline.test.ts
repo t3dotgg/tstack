@@ -4188,4 +4188,487 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       fakeOverride.stop();
     }
   });
+
+  test("Fix B (pipeline & CLI — every Stop resumable via --answer, --answer-file, --extend-limit, config flags, and bare transient retry)", async () => {
+    const caseDir = join(tmpDir, "fix-b-pipeline-resume");
+    const repoDir = join(caseDir, "repo");
+    const baseSha = initGitRepo(repoDir);
+    runGit(["checkout", "-b", "feat/fixb"], repoDir);
+    const sha1 = commitFile(repoDir, "feature.txt", "v1\n", "commit 1");
+    const sha2 = commitFile(repoDir, "feature.txt", "v2\n", "commit 2");
+    const mergeSha = "9".repeat(40);
+    const makeFakeMerge = (client: FakePrClient): MergeRunner => ({
+      async mergePr(input) {
+        if (client.pr) {
+          client.pr = { ...client.pr, state: "MERGED", mergeCommitSha: mergeSha };
+        }
+        return { merged: true, mergeCommitSha: mergeSha, method: input.method, alreadyMerged: false };
+      },
+    });
+
+    // 1. key_spec_ambiguous -> bare resume stays stopped -> resume --answer-file re-runs key with authoritative clarification and merges!
+    {
+      const stateDir = join(caseDir, "state-key-ambig");
+      const prClient = new FakePrClient();
+      const mergeRunner = makeFakeMerge(prClient);
+      const seenKeyMessages: string[] = [];
+      const fake = startFakeT3Server({
+        requireRegisteredProject: true,
+        outputHandler: (args) => {
+          const title = String(args.title ?? "");
+          const msg = String(args.message ?? "");
+          if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+            seenKeyMessages.push(msg);
+            if (msg.includes("Owner Clarification (Authoritative)")) {
+              return {
+                status: "no_contract",
+                oracle_command: null,
+                rules: [],
+                reason: "Owner confirmed docs-only edit with no behavioral contract.",
+              };
+            }
+            if (title.includes("key_writer_a")) {
+              return {
+                status: "no_contract",
+                oracle_command: null,
+                rules: [],
+                reason: "Looks like docs.",
+              };
+            }
+            return {
+              status: "contract",
+              oracle_command: null,
+              rules: ["R1"],
+              reason: "Looks like behavior.",
+              grade_mode: "oracle-grade",
+              entry_point: {
+                kind: "command",
+                name: "help",
+                signature: "cli --help",
+                input_schema: "{ args: string[] }",
+                output_schema: "string",
+              },
+              base_runner: null,
+              public_fixtures: [{ layer: "core", rule: "R1", input_json: '{"args": ["--help"]}' }],
+            };
+          }
+          if (title.includes("arbiter")) {
+            return {
+              ruling: "ambiguous",
+              grade_mode: null,
+              entry_point: null,
+              rules: [],
+              public_fixtures: [],
+              base_runner: null,
+              reason: "Request does not clarify whether docs-only or behavioral change.",
+            };
+          }
+          if (title.includes("reviewer")) {
+            return {
+              verdict: "APPROVE",
+              reviewed_base: baseSha,
+              reviewed_head: sha1,
+              findings: [],
+            };
+          }
+          return {};
+        },
+      });
+      try {
+        const init = initializeRun({
+          requestBytes: Buffer.from("Update CLI help text.\n", "utf8"),
+          repoRoot: repoDir,
+          repoSlug: "BrettHamlin/tstack",
+          baseSha,
+          baseBranch: "main",
+          proofCommands: ["true"],
+          projectId: "proj-fixb-1",
+          stateDir,
+          mcpUrl: fake.mcpUrl,
+          mode: "full",
+        });
+        const sharedOpts = {
+          stateDir,
+          mcpUrl: fake.mcpUrl,
+          token: fake.token,
+          issueFiler: new InMemoryIssueFiler(),
+          prClient,
+          mergeRunner,
+          pushBranch: () => undefined,
+          buildRunner: () => ({ headSha: sha1, branch: "feat/fixb-key", baseBranch: "main" }),
+          proofRunner: () => ({ passed: true, commands: ["true"], summary: "ok" }),
+          sweepRunner: () => ({ status: "skipped" as const, reason: "no contract" }),
+          integrityScanner: () => ({ flags: [] }),
+          ciPollIntervalMs: 0,
+        };
+        const stopped = await runPipeline(init.runId, sharedOpts);
+        expect(stopped.status).toBe("stopped");
+        expect(stopped.runStopped?.stopReason).toBe("key_spec_ambiguous");
+        expect(stopped.runStopped?.question).toContain(`fullsend resume ${init.runId} --answer`);
+
+        // Bare resume without --answer keeps the run stopped with zero extra checker launches.
+        const launchesAtStop = fake.launchedThreads.length;
+        const stillStopped = await runPipeline(init.runId, sharedOpts);
+        expect(stillStopped.status).toBe("stopped");
+        expect(stillStopped.runStopped?.stopReason).toBe("key_spec_ambiguous");
+        expect(fake.launchedThreads).toHaveLength(launchesAtStop);
+
+        // CLI --detach without required --answer exits 2 without spawning a worker!
+        const { runCli } = await import("./fullsend.ts");
+        const detachBlockedCode = await runCli(["resume", init.runId, "--detach", "--state-dir", stateDir]);
+        expect(detachBlockedCode).toBe(2);
+        expect(fake.launchedThreads).toHaveLength(launchesAtStop);
+
+        // CLI validation checks: mutually exclusive --answer/--answer-file and invalid --extend-limit 0.
+        const answerFilePath = join(caseDir, "owner-answer.txt");
+        writeFileSync(answerFilePath, "This is strictly a docs-only edit; no behavioral contract.\n", "utf8");
+        await expect(
+          runCli(["resume", init.runId, "--answer", "hi", "--answer-file", answerFilePath, "--state-dir", stateDir]),
+        ).rejects.toThrow(/either --answer or --answer-file/u);
+        await expect(
+          runCli(["resume", init.runId, "--extend-limit", "0", "--state-dir", stateDir]),
+        ).rejects.toThrow(/Invalid --extend-limit/u);
+
+        // Resume with --answer resumes key stage with authoritative clarification (request.txt unchanged!) and completes!
+        const completed = await runPipeline(init.runId, {
+          ...sharedOpts,
+          resumeInput: { answer: readFileSync(answerFilePath, "utf8").trim() },
+        });
+        expect(completed.status).toBe("completed");
+        expect(completed.merge?.mergeCommitSha).toBe(mergeSha);
+        expect(completed.stopResumptions).toHaveLength(1);
+        expect(completed.stopResumptions[0]?.stopReason).toBe("key_spec_ambiguous");
+        expect(completed.keyStage?.decision).toBe("skipped_no_contract");
+        expect(completed.grades[0]?.reason).toContain("Owner confirmed docs-only edit");
+        expect(seenKeyMessages.some((m) => m.includes("This is strictly a docs-only edit"))).toBe(true);
+        // Request bytes on disk remained verbatim.
+        expect(readFileSync(init.runPaths.requestPath, "utf8")).toBe("Update CLI help text.\n");
+
+        // Completed run rejects extra resume flags.
+        await expect(
+          runPipeline(init.runId, { ...sharedOpts, resumeInput: { answer: "too late" } }),
+        ).rejects.toThrow(/already 'completed'/u);
+      } finally {
+        fake.stop();
+      }
+    }
+
+    // 2. ambiguous_requires_owner in review -> bare resume stays stopped -> resume --answer runs builder fix, re-verifies, reviews new head with owner ruling, and merges!
+    {
+      const stateDir = join(caseDir, "state-review-owner");
+      const prClient = new FakePrClient();
+      const mergeRunner = makeFakeMerge(prClient);
+      const fixFeedbacks: string[] = [];
+      let reviewerSawOwnerRuling = false;
+      const fake = startFakeT3Server({
+        requireRegisteredProject: true,
+        outputHandler: (args) => {
+          const title = String(args.title ?? "");
+          const msg = String(args.message ?? "");
+          if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+            return { status: "no_contract", oracle_command: null, rules: [], reason: "Docs only." };
+          }
+          if (title.includes("arbiter")) {
+            return {
+              ruling: "ambiguous",
+              reason: "Both interpretations of the error format are plausible without owner decision.",
+              precedent_establishes_reading: false,
+              precedent_cited: null,
+              reversible: false,
+              agrees_with: "neither",
+              decision: "Should errors print JSON or plain text?",
+            };
+          }
+          if (title.includes("reviewer")) {
+            if (msg.includes(sha2)) {
+              reviewerSawOwnerRuling = msg.includes("Always print plain text errors.");
+              return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: sha2, findings: [] };
+            }
+            return {
+              verdict: "CHANGES",
+              reviewed_base: baseSha,
+              reviewed_head: sha1,
+              findings: [
+                {
+                  id: "F1",
+                  severity: "blocker",
+                  file: "feature.txt",
+                  line: 1,
+                  summary: "Error format unclear.",
+                  claim_challenged: null,
+                },
+              ],
+            };
+          }
+          return {};
+        },
+      });
+      try {
+        const init = initializeRun({
+          requestBytes: Buffer.from("Format CLI error output.\n", "utf8"),
+          repoRoot: repoDir,
+          repoSlug: "BrettHamlin/tstack",
+          baseSha,
+          baseBranch: "main",
+          proofCommands: ["true"],
+          projectId: "proj-fixb-2",
+          stateDir,
+          mcpUrl: fake.mcpUrl,
+          mode: "full",
+        });
+        const sharedOpts = {
+          stateDir,
+          mcpUrl: fake.mcpUrl,
+          token: fake.token,
+          issueFiler: new InMemoryIssueFiler(),
+          prClient,
+          mergeRunner,
+          pushBranch: () => undefined,
+          buildRunner: () => ({ headSha: sha1, branch: "feat/fixb-review-ans", baseBranch: "main" }),
+          fixRunner: (ctx: { readonly feedback: string }) => {
+            fixFeedbacks.push(ctx.feedback);
+            return { headSha: sha2 };
+          },
+          requestBuilderReply: () => ({
+            responses: [{ finding_id: "F1", action: "dispute", reason: "Plain text matches CLI style." }],
+          }),
+          proofRunner: () => ({ passed: true, commands: ["true"], summary: "ok" }),
+          sweepRunner: () => ({ status: "skipped" as const, reason: "no contract" }),
+          integrityScanner: () => ({ flags: [] }),
+          ciPollIntervalMs: 0,
+        };
+        const stopped = await runPipeline(init.runId, sharedOpts);
+        expect(stopped.status).toBe("stopped");
+        expect(stopped.runStopped?.stopReason).toBe("ambiguous_requires_owner");
+        expect(stopped.runStopped?.question).toContain(
+          "Both interpretations of the error format are plausible without owner decision.",
+        );
+
+        // Bare resume stays stopped.
+        expect((await runPipeline(init.runId, sharedOpts)).status).toBe("stopped");
+
+        // Resume with --answer applies builder fix -> re-verifies -> reviews sha2 with owner ruling -> merges!
+        const completed = await runPipeline(init.runId, {
+          ...sharedOpts,
+          resumeInput: { answer: "Always print plain text errors." },
+        });
+        expect(completed.status).toBe("completed");
+        expect(completed.headSha).toBe(sha2);
+        expect(completed.merge?.mergeCommitSha).toBe(mergeSha);
+        expect(fixFeedbacks).toHaveLength(1);
+        expect(fixFeedbacks[0]).toContain("Always print plain text errors.");
+        expect(reviewerSawOwnerRuling).toBe(true);
+      } finally {
+        fake.stop();
+      }
+    }
+
+    // 3. review_round_limit_reached -> bare resume stays stopped -> resume --extend-limit 1 extends review budget and merges!
+    {
+      const stateDir = join(caseDir, "state-review-limit");
+      const prClient = new FakePrClient();
+      const mergeRunner = makeFakeMerge(prClient);
+      const customLockPath = join(caseDir, "lock-1-round.json");
+      const baseLock = JSON.parse(readFileSync(join(import.meta.dir, "lock.json"), "utf8")) as Record<string, unknown>;
+      const rolesObj = { ...(baseLock.roles as Record<string, Record<string, unknown>>) };
+      rolesObj.reviewer = { ...rolesObj.reviewer, maxRounds: 1 };
+      writeFileSync(customLockPath, JSON.stringify({ ...baseLock, roles: rolesObj }, null, 2), "utf8");
+
+      const fake = startFakeT3Server({
+        requireRegisteredProject: true,
+        outputHandler: (args) => {
+          const title = String(args.title ?? "");
+          const msg = String(args.message ?? "");
+          if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+            return { status: "no_contract", oracle_command: null, rules: [], reason: "Docs only." };
+          }
+          if (title.includes("reviewer")) {
+            if (msg.includes(sha2)) {
+              return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: sha2, findings: [] };
+            }
+            return {
+              verdict: "CHANGES",
+              reviewed_base: baseSha,
+              reviewed_head: sha1,
+              findings: [
+                {
+                  id: "F1",
+                  severity: "blocker",
+                  file: "feature.txt",
+                  line: 1,
+                  summary: "Fix typo.",
+                  claim_challenged: null,
+                },
+              ],
+            };
+          }
+          return {};
+        },
+      });
+      try {
+        const init = initializeRun({
+          requestBytes: Buffer.from("Fix typo.\n", "utf8"),
+          repoRoot: repoDir,
+          repoSlug: "BrettHamlin/tstack",
+          baseSha,
+          baseBranch: "main",
+          proofCommands: ["true"],
+          projectId: "proj-fixb-3",
+          lockPath: customLockPath,
+          stateDir,
+          mcpUrl: fake.mcpUrl,
+          mode: "full",
+        });
+        const sharedOpts = {
+          stateDir,
+          lockPath: customLockPath,
+          mcpUrl: fake.mcpUrl,
+          token: fake.token,
+          issueFiler: new InMemoryIssueFiler(),
+          prClient,
+          mergeRunner,
+          pushBranch: () => undefined,
+          buildRunner: () => ({ headSha: sha1, branch: "feat/fixb-rev-lim", baseBranch: "main" }),
+          fixRunner: () => ({ headSha: sha2 }),
+          requestBuilderReply: () => ({ responses: [{ finding_id: "F1", action: "fix", reason: "Fixing typo." }] }),
+          proofRunner: () => ({ passed: true, commands: ["true"], summary: "ok" }),
+          sweepRunner: () => ({ status: "skipped" as const, reason: "no contract" }),
+          integrityScanner: () => ({ flags: [] }),
+          ciPollIntervalMs: 0,
+        };
+        const stopped = await runPipeline(init.runId, sharedOpts);
+        expect(stopped.status).toBe("stopped");
+        expect(stopped.runStopped?.stopReason).toBe("review_round_limit_reached");
+        expect((await runPipeline(init.runId, sharedOpts)).status).toBe("stopped");
+
+        const completed = await runPipeline(init.runId, {
+          ...sharedOpts,
+          resumeInput: { extraRounds: 1 },
+        });
+        expect(completed.status).toBe("completed");
+        expect(completed.headSha).toBe(sha2);
+        expect(completed.reviewLoop?.maxRounds).toBe(2);
+        expect(completed.reviewLoop?.approved?.round).toBe(2);
+      } finally {
+        fake.stop();
+      }
+    }
+
+    // 4. proof_command_required -> resume --proof-cmd, proof_fix_limit_reached -> resume --extend-limit 1 (no double-count!), and ci_wait_timeout -> bare resume!
+    {
+      const stateDir = join(caseDir, "state-cfg-lim-ci");
+      const prClient = new FakePrClient();
+      const mergeRunner = makeFakeMerge(prClient);
+      const proofHeadsSeen: string[] = [];
+      let ciTimeoutOnce = true;
+      const origGetCheckRuns = prClient.getCheckRuns.bind(prClient);
+      prClient.getCheckRuns = async (params) => {
+        if (ciTimeoutOnce) {
+          ciTimeoutOnce = false;
+          return {
+            headSha: params.headSha,
+            state: "pending",
+            checks: [{ name: "ci", status: "IN_PROGRESS", conclusion: null }],
+            failingChecks: [],
+            summary: "CI still running.",
+          };
+        }
+        return origGetCheckRuns(params);
+      };
+      const fake = startFakeT3Server({
+        requireRegisteredProject: true,
+        outputHandler: (args) => {
+          const title = String(args.title ?? "");
+          if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+            return { status: "no_contract", oracle_command: null, rules: [], reason: "Docs only." };
+          }
+          if (title.includes("reviewer")) {
+            return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: sha2, findings: [] };
+          }
+          return {};
+        },
+      });
+      try {
+        const init = initializeRun({
+          requestBytes: Buffer.from("Proof config, fix limit, and CI timeout resume.\n", "utf8"),
+          repoRoot: repoDir,
+          repoSlug: "BrettHamlin/tstack",
+          baseSha,
+          baseBranch: "main",
+          projectId: "proj-fixb-4",
+          stateDir,
+          mcpUrl: fake.mcpUrl,
+          mode: "full",
+        });
+        const sharedOpts = {
+          stateDir,
+          mcpUrl: fake.mcpUrl,
+          token: fake.token,
+          issueFiler: new InMemoryIssueFiler(),
+          prClient,
+          mergeRunner,
+          pushBranch: () => undefined,
+          buildRunner: () => ({ headSha: sha1, branch: "feat/fixb-multi-stop", baseBranch: "main" }),
+          fixRunner: () => ({ headSha: sha2 }),
+          proofRunner: (ctx: { readonly headSha: string; readonly commands: ReadonlyArray<string> }) => {
+            if (ctx.commands.length === 0) {
+              return {
+                passed: false,
+                needsConfig: true,
+                commands: [],
+                summary: "missing proof cmd",
+                failureReason: "missing proof cmd",
+              };
+            }
+            proofHeadsSeen.push(ctx.headSha);
+            if (ctx.headSha === sha1) {
+              return { passed: false, commands: ctx.commands, summary: "fail on sha1", failureReason: "fail on sha1" };
+            }
+            return { passed: true, commands: ctx.commands, summary: "pass on sha2" };
+          },
+          sweepRunner: () => ({ status: "skipped" as const, reason: "no contract" }),
+          integrityScanner: () => ({ flags: [] }),
+          maxProofFixRounds: 0,
+          ciPollIntervalMs: 0,
+          ciTimeoutMs: 0,
+        };
+
+        // Step A: stops on proof_command_required.
+        const stopA = await runPipeline(init.runId, sharedOpts);
+        expect(stopA.status).toBe("stopped");
+        expect(stopA.runStopped?.stopReason).toBe("proof_command_required");
+
+        // Step B: resume with --proof-cmd runs proof on sha1 -> fails -> hits proof_fix_limit_reached (maxProofFixRounds=0 + 1 config-stop credit = 1, 2 failed entries total -> limit!).
+        const stopB = await runPipeline(init.runId, {
+          ...sharedOpts,
+          resumeInput: { proofCommands: ["bun test"] },
+        });
+        expect(stopB.status).toBe("stopped");
+        expect(stopB.runStopped?.stopReason).toBe("proof_fix_limit_reached");
+        expect(proofHeadsSeen).toEqual([sha1]);
+
+        // Step C: resume with --extend-limit 1 dispatches fix WITHOUT re-running failing sha1, passes proof on sha2, approves review, opens PR, hits ci_wait_timeout!
+        const stopC = await runPipeline(init.runId, {
+          ...sharedOpts,
+          resumeInput: { extraRounds: 1 },
+        });
+        expect(stopC.status).toBe("stopped");
+        expect(stopC.runStopped?.stopReason).toBe("ci_wait_timeout");
+        expect(proofHeadsSeen).toEqual([sha1, sha2]); // sha1 was NOT re-run or double-counted!
+
+        // Step D: bare resume on ci_wait_timeout retries CI polling -> green -> merges -> completed!
+        const done = await runPipeline(init.runId, { ...sharedOpts, ciTimeoutMs: 5_000 });
+        expect(done.status).toBe("completed");
+        expect(done.headSha).toBe(sha2);
+        expect(done.merge?.mergeCommitSha).toBe(mergeSha);
+        expect(done.stopResumptions.map((r) => r.stopReason)).toEqual([
+          "proof_command_required",
+          "proof_fix_limit_reached",
+          "ci_wait_timeout",
+        ]);
+      } finally {
+        fake.stop();
+      }
+    }
+  });
 });

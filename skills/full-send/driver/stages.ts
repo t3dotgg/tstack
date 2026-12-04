@@ -16,6 +16,7 @@ import {
   assembleBrief,
   buildKeyArbitrationInstructions,
   buildKeyOraclePhaseInstructions,
+  buildOwnerClarificationsSection,
   verifyBriefIntegrity,
 } from "./brief.ts";
 import { runChecker } from "./checker.ts";
@@ -86,6 +87,8 @@ export interface RunKeyStageParams {
   readonly runtimeMode?: "approval-required" | "auto";
   readonly gradeModeOverride?: KeyGradeMode;
   readonly hasCliBaseRunnerOverride?: boolean;
+  readonly ownerClarifications?: ReadonlyArray<string>;
+  readonly attempt?: number;
 }
 
 export interface KeyOracleSpec {
@@ -103,6 +106,8 @@ export type RunKeyStageResult =
       readonly requestSha256: string;
       readonly keyWriterA: KeyWriterDecisionSummary;
       readonly keyWriterB: KeyWriterDecisionSummary;
+      readonly skipReason?: string;
+      readonly arbitrated?: boolean;
       readonly replayed: boolean;
     }
   | {
@@ -219,6 +224,7 @@ export interface RunReviewLoopParams extends ReviewRoundContext {
   readonly timeoutMs?: number;
   readonly waitPollTimeoutMs?: number;
   readonly runtimeMode?: "approval-required" | "auto";
+  readonly extraMaxRounds?: number;
 }
 
 export type RunReviewLoopResult =
@@ -546,6 +552,21 @@ async function smokeTestInputGenWrapper(
   }
 }
 
+function formatUnanimousNoContractReason(
+  keyWriterA: KeyWriterDecisionSummary,
+  keyWriterB: KeyWriterDecisionSummary,
+): string {
+  const reasonA = keyWriterA.reason.trim();
+  const reasonB = keyWriterB.reason.trim();
+  if (reasonA && reasonB && reasonA !== reasonB) {
+    return `Both independent cross-family key writers returned no_contract (${keyWriterA.model}: ${reasonA}; ${keyWriterB.model}: ${reasonB}).`;
+  }
+  if (reasonA) {
+    return `Both independent cross-family key writers returned no_contract: ${reasonA}`;
+  }
+  return "Both independent cross-family key writers returned no_contract.";
+}
+
 function buildKeyStageResult(
   decision: KeyStageDecision,
   baseSha: string,
@@ -555,9 +576,19 @@ function buildKeyStageResult(
   replayed: boolean,
   lockedSpec?: LockedKeySpecRecord,
   ambiguityReason?: string,
+  skipMeta?: { readonly skipReason?: string; readonly arbitrated?: boolean },
 ): RunKeyStageResult {
   if (decision === "skipped_no_contract") {
-    return { status: "skipped_no_contract", baseSha, requestSha256, keyWriterA, keyWriterB, replayed };
+    return {
+      status: "skipped_no_contract",
+      baseSha,
+      requestSha256,
+      keyWriterA,
+      keyWriterB,
+      ...(skipMeta?.skipReason ? { skipReason: skipMeta.skipReason } : {}),
+      ...(skipMeta?.arbitrated ? { arbitrated: true } : {}),
+      replayed,
+    };
   }
   if (decision === "key_spec_ambiguous") {
     return {
@@ -636,7 +667,12 @@ function assertReplayedKeyStageValid(
   }
   const expectedDecision = decideKeyStage(record.keyWriterA.status, record.keyWriterB.status);
   const allowedAmbiguous = expectedDecision === "contract_required" && record.decision === "key_spec_ambiguous";
-  if (record.decision !== expectedDecision && !allowedAmbiguous) {
+  const allowedArbitratedSplit =
+    expectedDecision === "key_writer_disagreement" &&
+    (record.decision === "key_spec_ambiguous" ||
+      (record.decision === "skipped_no_contract" && record.arbitrated === true) ||
+      (record.decision === "contract_required" && record.lockedSpec?.arbitrated === true));
+  if (record.decision !== expectedDecision && !allowedAmbiguous && !allowedArbitratedSplit) {
     throw new Error(
       `Journaled key_stage_decided decision '${record.decision}' disagrees with writer statuses (${record.keyWriterA.status}/${record.keyWriterB.status} -> '${expectedDecision}').`,
     );
@@ -679,10 +715,14 @@ async function runOneKeyWriter(
   params: RunKeyStageParams,
   requestPath: string,
   journalPath: string,
+  attempt: number,
+  ownerClarificationSection?: string,
 ): Promise<KeyWriterDecisionSummary> {
   // Design §3 & §4: builder claims / skip requests are NEVER forwarded to key writers and NEVER skip this stage.
-  const briefId = `${role.replaceAll("_", "-")}-${params.baseSha.slice(0, 12)}`;
-  const clientRequestId = `fullsend:${params.runId}:key:${role}:${params.baseSha}`;
+  const briefSuffix = attempt > 1 ? `-r${attempt}` : "";
+  const cidSuffix = attempt > 1 ? `:r${attempt}` : "";
+  const briefId = `${role.replaceAll("_", "-")}-${params.baseSha.slice(0, 12)}${briefSuffix}`;
+  const clientRequestId = `fullsend:${params.runId}:key:${role}:${params.baseSha}${cidSuffix}`;
   const brief = resolveOrAssembleKeyBrief({
     runDir: params.runDir,
     journalPath,
@@ -696,6 +736,7 @@ async function runOneKeyWriter(
         briefId,
         baseSha: params.baseSha,
         keyPhase: "spec",
+        ...(ownerClarificationSection ? { extraInstructions: ownerClarificationSection } : {}),
       }),
   });
   const checked = await runChecker({
@@ -749,9 +790,12 @@ async function runKeyOracleAuthor(
   journalPath: string,
   extraInstructions: string,
   allowEmptyOracle: boolean,
+  attempt: number,
 ): Promise<KeyOracleAuthorOutput> {
-  const briefId = `${role.replaceAll("_", "-")}-oracle-${params.baseSha.slice(0, 12)}`;
-  const clientRequestId = `fullsend:${params.runId}:key:oracle:${role}:${params.baseSha}`;
+  const briefSuffix = attempt > 1 ? `-r${attempt}` : "";
+  const cidSuffix = attempt > 1 ? `:r${attempt}` : "";
+  const briefId = `${role.replaceAll("_", "-")}-oracle-${params.baseSha.slice(0, 12)}${briefSuffix}`;
+  const clientRequestId = `fullsend:${params.runId}:key:oracle:${role}:${params.baseSha}${cidSuffix}`;
   const brief = resolveOrAssembleKeyBrief({
     runDir: params.runDir,
     journalPath,
@@ -806,6 +850,15 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
 
   const requestPath = params.requestPath ?? join(params.runDir, "request.txt");
   const journalPath = params.journalPath ?? join(params.runDir, "journal.jsonl");
+  const attempt = params.attempt ?? 1;
+  if (!Number.isInteger(attempt) || attempt < 1) {
+    throw new Error(`Invalid key stage attempt '${String(attempt)}' (expected positive integer).`);
+  }
+  const ownerClarificationSection = params.ownerClarifications
+    ? buildOwnerClarificationsSection(params.ownerClarifications)
+    : undefined;
+  const decidedTransitionId =
+    attempt > 1 ? `${params.runId}:key:decided:r${attempt}` : `${params.runId}:key:decided`;
 
   const replayed = readJournalStateIfPresent(journalPath);
   if (replayed?.keyStage) {
@@ -819,33 +872,78 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
       true,
       replayed.keyStage.lockedSpec,
       replayed.keyStage.ambiguityReason,
+      {
+        ...(replayed.keyStage.skipReason ? { skipReason: replayed.keyStage.skipReason } : {}),
+        ...(replayed.keyStage.arbitrated ? { arbitrated: true } : {}),
+      },
     );
   }
 
-  let keyWriterA = await runOneKeyWriter("key_writer_a", params, requestPath, journalPath);
-  let keyWriterB = await runOneKeyWriter("key_writer_b", params, requestPath, journalPath);
-  const decision = decideKeyStage(keyWriterA.status, keyWriterB.status);
+  let keyWriterA = await runOneKeyWriter("key_writer_a", params, requestPath, journalPath, attempt, ownerClarificationSection);
+  let keyWriterB = await runOneKeyWriter("key_writer_b", params, requestPath, journalPath, attempt, ownerClarificationSection);
+  const initialDecision = decideKeyStage(keyWriterA.status, keyWriterB.status);
 
-  if (decision !== "contract_required" || (!keyWriterA.entryPoint && !keyWriterB.entryPoint)) {
+  // Unanimous no_contract -> skip answer key with recorded rationale from both writers.
+  if (initialDecision === "skipped_no_contract") {
+    const skipReason = formatUnanimousNoContractReason(keyWriterA, keyWriterB);
     appendNextJournalEntry(journalPath, {
       runId: params.runId,
       type: "key_stage_decided",
       stage: "key",
-      transitionId: `${params.runId}:key:decided`,
+      transitionId: decidedTransitionId,
       payload: {
-        decision,
+        decision: "skipped_no_contract",
+        baseSha: params.baseSha,
+        requestSha256: params.expectedRequestSha256,
+        keyWriterA,
+        keyWriterB,
+        skipReason,
+      },
+    });
+    return buildKeyStageResult(
+      "skipped_no_contract",
+      params.baseSha,
+      params.expectedRequestSha256,
+      keyWriterA,
+      keyWriterB,
+      false,
+      undefined,
+      undefined,
+      { skipReason },
+    );
+  }
+
+  // Legacy pre-Fix-A contract flow where both writers directly returned oracle_command without structured entry_point.
+  if (initialDecision === "contract_required" && !keyWriterA.entryPoint && !keyWriterB.entryPoint) {
+    appendNextJournalEntry(journalPath, {
+      runId: params.runId,
+      type: "key_stage_decided",
+      stage: "key",
+      transitionId: decidedTransitionId,
+      payload: {
+        decision: "contract_required",
         baseSha: params.baseSha,
         requestSha256: params.expectedRequestSha256,
         keyWriterA,
         keyWriterB,
       },
     });
-    return buildKeyStageResult(decision, params.baseSha, params.expectedRequestSha256, keyWriterA, keyWriterB, false);
+    return buildKeyStageResult(
+      "contract_required",
+      params.baseSha,
+      params.expectedRequestSha256,
+      keyWriterA,
+      keyWriterB,
+      false,
+    );
   }
 
-  // Two-phase Fix A flow: lock canonical entry point, rules, grade mode, and public fixtures.
+  // Fix A + Fix B flow: both writers returned contract (lock/arbitrate spec) OR writers split contract vs no_contract
+  // (route split to third-family arbiter, NEVER unilaterally skip).
+  const isContractSplit = initialDecision === "key_writer_disagreement";
   const bothStructured = Boolean(
-    keyWriterA.entryPoint &&
+    !isContractSplit &&
+      keyWriterA.entryPoint &&
       keyWriterB.entryPoint &&
       keyWriterA.gradeMode &&
       keyWriterB.gradeMode &&
@@ -879,6 +977,7 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
     assertThirdFamilyKeyArbiter(params.lock);
     const proposalAObj = {
       role: "key_writer_a",
+      ...(isContractSplit ? { status: keyWriterA.status } : {}),
       grade_mode: keyWriterA.gradeMode ?? null,
       entry_point: keyWriterA.entryPoint ?? null,
       rules: normalizeRuleIds(keyWriterA.rules),
@@ -888,6 +987,7 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
     };
     const proposalBObj = {
       role: "key_writer_b",
+      ...(isContractSplit ? { status: keyWriterB.status } : {}),
       grade_mode: keyWriterB.gradeMode ?? null,
       entry_point: keyWriterB.entryPoint ?? null,
       rules: normalizeRuleIds(keyWriterB.rules),
@@ -898,8 +998,20 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
     const proposalASha256 = sha256Text(canonicalJson(proposalAObj));
     const proposalBSha256 = sha256Text(canonicalJson(proposalBObj));
 
-    const arbBriefId = `key-arbiter-${params.baseSha.slice(0, 12)}`;
-    const arbClientRequestId = `fullsend:${params.runId}:key:arbitrate:${params.baseSha}`;
+    const briefSuffix = attempt > 1 ? `-r${attempt}` : "";
+    const cidSuffix = attempt > 1 ? `:r${attempt}` : "";
+    const arbBriefId = `key-arbiter-${params.baseSha.slice(0, 12)}${briefSuffix}`;
+    const arbClientRequestId = `fullsend:${params.runId}:key:arbitrate:${params.baseSha}${cidSuffix}`;
+    const arbInstructionsBase = buildKeyArbitrationInstructions({
+      proposalA: proposalAObj,
+      proposalB: proposalBObj,
+      proposalASha256,
+      proposalBSha256,
+      ...(isContractSplit ? { isContractSplit: true } : {}),
+    });
+    const arbInstructions = ownerClarificationSection
+      ? `${arbInstructionsBase}\n\n${ownerClarificationSection}`
+      : arbInstructionsBase;
     const arbBrief = resolveOrAssembleKeyBrief({
       runDir: params.runDir,
       journalPath,
@@ -913,14 +1025,10 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
           briefId: arbBriefId,
           baseSha: params.baseSha,
           keyArbitration: true,
-          extraInstructions: buildKeyArbitrationInstructions({
-            proposalA: proposalAObj,
-            proposalB: proposalBObj,
-            proposalASha256,
-            proposalBSha256,
-          }),
+          extraInstructions: arbInstructions,
         }),
     });
+    const validateArb = (raw: unknown) => validateKeyArbitrationOutput(raw, { allowNoContract: isContractSplit });
     const arbChecked = await runChecker({
       runId: params.runId,
       runDir: params.runDir,
@@ -940,21 +1048,50 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
       lock: params.lock,
       capabilities: params.capabilities,
       client: params.client,
-      clientRequestId: `fullsend:${params.runId}:key:arbitrate:${params.baseSha}`,
+      clientRequestId: arbClientRequestId,
       timeoutMs: params.timeoutMs,
       waitPollTimeoutMs: params.waitPollTimeoutMs,
       runtimeMode: params.runtimeMode,
       baseOnly: true,
       outputSchemaOverride: getKeyArbitrationOutputSchema(),
-      validateOutputOverride: validateKeyArbitrationOutput,
+      validateOutputOverride: validateArb,
     });
-    const arbOut = validateKeyArbitrationOutput(arbChecked.output);
+    const arbOut = validateArb(arbChecked.output);
+    if (arbOut.ruling === "no_contract") {
+      const skipReason = `Third-family arbiter (${arbChecked.model}) resolved contract/no-contract split as no_contract: ${arbOut.reason}`;
+      appendNextJournalEntry(journalPath, {
+        runId: params.runId,
+        type: "key_stage_decided",
+        stage: "key",
+        transitionId: decidedTransitionId,
+        payload: {
+          decision: "skipped_no_contract",
+          baseSha: params.baseSha,
+          requestSha256: params.expectedRequestSha256,
+          keyWriterA,
+          keyWriterB,
+          skipReason,
+          arbitrated: true,
+        },
+      });
+      return buildKeyStageResult(
+        "skipped_no_contract",
+        params.baseSha,
+        params.expectedRequestSha256,
+        keyWriterA,
+        keyWriterB,
+        false,
+        undefined,
+        undefined,
+        { skipReason, arbitrated: true },
+      );
+    }
     if (arbOut.ruling === "ambiguous") {
       appendNextJournalEntry(journalPath, {
         runId: params.runId,
         type: "key_stage_decided",
         stage: "key",
-        transitionId: `${params.runId}:key:decided`,
+        transitionId: decidedTransitionId,
         payload: {
           decision: "key_spec_ambiguous",
           baseSha: params.baseSha,
@@ -975,14 +1112,16 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
         arbOut.reason,
       );
     }
-    lockedGradeMode = arbOut.grade_mode;
-    lockedEntryPoint = arbOut.entry_point;
+    lockedGradeMode = arbOut.grade_mode!;
+    lockedEntryPoint = arbOut.entry_point!;
     lockedRules = normalizeRuleIds(arbOut.rules);
     lockedPublicFixtures = arbOut.public_fixtures;
     lockedBaseRunner = arbOut.base_runner ?? undefined;
     arbitrated = true;
     arbitrationReason = arbOut.reason;
   }
+
+  const finalDecision: KeyStageDecision = "contract_required";
 
   // Apply explicit CLI --grade-mode override BEFORE base probing and Phase 4b so Phase 4b produces the artifacts the effective mode needs.
   if (params.gradeModeOverride) {
@@ -1023,13 +1162,16 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
   mkdirSync(oraclesDir, { recursive: true, mode: 0o700 });
   chmodSync(oraclesDir, 0o700);
 
-  const oraclePhaseInstructions = buildKeyOraclePhaseInstructions({
+  const oraclePhaseBase = buildKeyOraclePhaseInstructions({
     gradeMode: lockedGradeMode,
     entryPoint: lockedEntryPoint,
     rules: lockedRules,
     publicFixtures: lockedPublicFixtures,
     generatorOnly: lockedGradeMode === "old-code-grade",
   });
+  const oraclePhaseInstructions = ownerClarificationSection
+    ? `${oraclePhaseBase}\n\n${ownerClarificationSection}`
+    : oraclePhaseBase;
 
   const extFor = (lang: OracleLanguage): string => (lang === "python3" ? "py" : "ts");
   const writeOracleFile = (filename: string, content: string, mode = 0o600): string => {
@@ -1045,8 +1187,8 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
   const generators: Array<{ readonly runtime: OracleLanguage; readonly scriptPath: string }> = [];
 
   if (lockedGradeMode === "oracle-grade") {
-    const authorA = await runKeyOracleAuthor("key_writer_a", params, requestPath, journalPath, oraclePhaseInstructions, false);
-    const authorB = await runKeyOracleAuthor("key_writer_b", params, requestPath, journalPath, oraclePhaseInstructions, false);
+    const authorA = await runKeyOracleAuthor("key_writer_a", params, requestPath, journalPath, oraclePhaseInstructions, false, attempt);
+    const authorB = await runKeyOracleAuthor("key_writer_b", params, requestPath, journalPath, oraclePhaseInstructions, false, attempt);
 
     const oracleAPath = writeOracleFile(`oracle_a.${extFor(authorA.language)}`, authorA.oracle_source);
     const oracleBPath = writeOracleFile(`oracle_b.${extFor(authorB.language)}`, authorB.oracle_source);
@@ -1087,7 +1229,7 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
       { runtime: authorB.language, scriptPath: genBPath },
     );
   } else {
-    const authorA = await runKeyOracleAuthor("key_writer_a", params, requestPath, journalPath, oraclePhaseInstructions, true);
+    const authorA = await runKeyOracleAuthor("key_writer_a", params, requestPath, journalPath, oraclePhaseInstructions, true, attempt);
     const genAPath = writeOracleFile(`gen_a.${extFor(authorA.language)}`, authorA.input_gen_source);
     generators.push({ runtime: authorA.language, scriptPath: genAPath });
     oracleACommand = null;
@@ -1121,9 +1263,9 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
     runId: params.runId,
     type: "key_stage_decided",
     stage: "key",
-    transitionId: `${params.runId}:key:decided`,
+    transitionId: decidedTransitionId,
     payload: {
-      decision,
+      decision: finalDecision,
       baseSha: params.baseSha,
       requestSha256: params.expectedRequestSha256,
       keyWriterA,
@@ -1133,7 +1275,7 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
   });
 
   return buildKeyStageResult(
-    decision,
+    finalDecision,
     params.baseSha,
     params.expectedRequestSha256,
     keyWriterA,
@@ -1297,7 +1439,11 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
   if (params.enableArbiter) {
     assertThirdFamilyArbiter(params.lock);
   }
-  const maxRounds = resolveReviewerMaxRounds(params.lock);
+  const extraMaxRounds = params.extraMaxRounds ?? 0;
+  if (!Number.isInteger(extraMaxRounds) || extraMaxRounds < 0) {
+    throw new Error(`Invalid extraMaxRounds '${String(extraMaxRounds)}' (expected non-negative integer).`);
+  }
+  const maxRounds = resolveReviewerMaxRounds(params.lock) + extraMaxRounds;
 
   const requestPath = params.requestPath ?? join(params.runDir, "request.txt");
   const journalPath = params.journalPath ?? join(params.runDir, "journal.jsonl");
@@ -1458,7 +1604,31 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
 
     const lastRound = existingLoop.rounds.at(-1);
     if (lastRound) {
-      if (lastRound.fix && !lastRound.fix.proofPassed) {
+      const resumedReviewAfterLastRound = (replayed?.stopResumptions ?? []).some(
+        (r) =>
+          r.stage === "review" &&
+          (lastRound.startedSeq === undefined || r.recordedSeq > lastRound.startedSeq),
+      );
+      const advancedPastLastRound =
+        lastRound.status === "completed" &&
+        params.headSha !== lastRound.headSha &&
+        (!lastRound.fix || params.headSha !== lastRound.fix.newHeadSha || resumedReviewAfterLastRound);
+      if (advancedPastLastRound) {
+        if (lastRound.round >= maxRounds) {
+          return recordStageStop(
+            journalPath,
+            params.runId,
+            "review_round_limit_reached",
+            lastRound.round,
+            params.headSha,
+            [],
+            { reason: "New commit requires review after reaching maxRounds." },
+            replayed?.decisionsMade,
+          );
+        }
+        startRound = lastRound.round + 1;
+        currentHeadSha = params.headSha;
+      } else if (lastRound.fix && !lastRound.fix.proofPassed && !resumedReviewAfterLastRound) {
         const failureReason = lastRound.fix.failureReason ?? "fix proof failed";
         return recordStageStop(
           journalPath,
@@ -1470,23 +1640,22 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
           { failureReason },
           replayed?.decisionsMade,
         );
-      }
-      if (lastRound.fix?.proofPassed) {
+      } else if (lastRound.fix?.proofPassed || (lastRound.fix && !lastRound.fix.proofPassed && resumedReviewAfterLastRound)) {
         if (lastRound.round >= maxRounds) {
           return recordStageStop(
             journalPath,
             params.runId,
             "review_round_limit_reached",
             lastRound.round,
-            lastRound.fix.newHeadSha,
+            params.headSha,
             lastRound.findings ?? [],
             undefined,
             replayed?.decisionsMade,
           );
         }
         startRound = lastRound.round + 1;
-        currentHeadSha = lastRound.fix.newHeadSha;
-        latestFixContext = lastRound.fix.reviewContext;
+        currentHeadSha = lastRound.fix.proofPassed ? lastRound.fix.newHeadSha : params.headSha;
+        latestFixContext = lastRound.fix.proofPassed ? lastRound.fix.reviewContext : undefined;
       } else {
         startRound = lastRound.round;
         currentHeadSha = lastRound.headSha;

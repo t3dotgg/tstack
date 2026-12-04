@@ -112,6 +112,7 @@ export type JournalEventType =
   | "report_emitted"
   | "stage_stopped"
   | "run_stopped"
+  | "stop_resumed"
   | "run_completed"
   | "run_failed";
 
@@ -237,6 +238,8 @@ export interface KeyStageRecord {
   readonly keyWriterA: KeyWriterDecisionSummary;
   readonly keyWriterB: KeyWriterDecisionSummary;
   readonly lockedSpec?: LockedKeySpecRecord;
+  readonly skipReason?: string;
+  readonly arbitrated?: boolean;
   readonly ambiguityReason?: string;
   readonly decidedSeq: number;
   readonly decidedAt: string;
@@ -533,8 +536,22 @@ export interface SweepConfigRecord {
   readonly newCmd: string;
 }
 
+export interface StopResumedRecord {
+  readonly stopSeq: number;
+  readonly stopReason: string;
+  readonly stage: JournalStage;
+  readonly answer?: string;
+  readonly answerSha256?: string;
+  readonly extraRounds?: number;
+  readonly proofCommands?: ReadonlyArray<string>;
+  readonly gradeConfig?: GradeConfigRecord;
+  readonly sweepConfig?: SweepConfigRecord;
+  readonly recordedSeq: number;
+  readonly recordedAt: string;
+}
+
 export interface PendingFixRecord {
-  readonly stage: "proof" | "grade" | "sweep" | "integrity" | "ci_wait";
+  readonly stage: "proof" | "grade" | "sweep" | "integrity" | "review" | "ci_wait";
   readonly attempt: number;
   readonly headSha: string;
   readonly branch: string;
@@ -616,6 +633,8 @@ export interface ReplayedRunState {
   readonly reportEmitted?: ReportEmittedRecord;
   readonly stopped?: StageStopRecord;
   readonly runStopped?: RunStoppedRecord;
+  readonly stopResumptions: ReadonlyArray<StopResumedRecord>;
+  readonly extraLimits: Readonly<Record<string, number>>;
 }
 
 export type NextAction =
@@ -693,6 +712,7 @@ const VALID_EVENT_TYPES = new Set<string>([
   "report_emitted",
   "stage_stopped",
   "run_stopped",
+  "stop_resumed",
   "run_completed",
   "run_failed",
 ]);
@@ -1455,6 +1475,8 @@ export function replayJournal(journalPath: string): ReplayResult {
   let reportEmitted: ReportEmittedRecord | undefined;
   let stopped: StageStopRecord | undefined;
   let runStopped: RunStoppedRecord | undefined;
+  const stopResumptions: StopResumedRecord[] = [];
+  const extraLimits: Record<string, number> = {};
   let reviewMaxRounds: number | undefined;
   let reviewBaseSha: string | undefined;
   let reviewCurrentHeadSha: string | undefined;
@@ -1655,7 +1677,12 @@ export function replayJournal(journalPath: string): ReplayResult {
       case "pending_fix_started": {
         const st = p.stage;
         if (
-          (st === "proof" || st === "grade" || st === "sweep" || st === "integrity" || st === "ci_wait") &&
+          (st === "proof" ||
+            st === "grade" ||
+            st === "sweep" ||
+            st === "integrity" ||
+            st === "review" ||
+            st === "ci_wait") &&
           typeof p.attempt === "number" &&
           typeof p.headSha === "string" &&
           typeof p.branch === "string" &&
@@ -1781,6 +1808,10 @@ export function replayJournal(journalPath: string): ReplayResult {
             keyWriterA: writerA,
             keyWriterB: writerB,
             ...(lockedSpec ? { lockedSpec } : {}),
+            ...(typeof p.skipReason === "string" && p.skipReason.trim()
+              ? { skipReason: p.skipReason.trim() }
+              : {}),
+            ...(p.arbitrated === true ? { arbitrated: true } : {}),
             ...(typeof p.ambiguityReason === "string" && p.ambiguityReason.trim()
               ? { ambiguityReason: p.ambiguityReason.trim() }
               : {}),
@@ -2331,6 +2362,92 @@ export function replayJournal(journalPath: string): ReplayResult {
         };
         break;
       }
+      case "stop_resumed": {
+        const stopSeq =
+          typeof p.stopSeq === "number" && Number.isInteger(p.stopSeq) && p.stopSeq >= 1 ? p.stopSeq : undefined;
+        const stopReason = typeof p.stopReason === "string" && p.stopReason.trim() ? p.stopReason.trim() : undefined;
+        if (stopSeq !== undefined && stopReason && !stopResumptions.some((r) => r.stopSeq === stopSeq)) {
+          const answer = typeof p.answer === "string" && p.answer.trim() ? p.answer.trim() : undefined;
+          const answerSha256 =
+            typeof p.answerSha256 === "string" && p.answerSha256.trim() ? p.answerSha256.trim() : undefined;
+          const extraRounds =
+            typeof p.extraRounds === "number" && Number.isInteger(p.extraRounds) && p.extraRounds >= 1
+              ? p.extraRounds
+              : undefined;
+          const updatedProofCommands =
+            Array.isArray(p.proofCommands) &&
+            p.proofCommands.length > 0 &&
+            p.proofCommands.every((c) => typeof c === "string" && c.trim().length > 0)
+              ? [...(p.proofCommands as string[])]
+              : undefined;
+          let updatedGradeConfig: GradeConfigRecord | undefined;
+          if (typeof p.gradeConfig === "object" && p.gradeConfig !== null && !Array.isArray(p.gradeConfig)) {
+            const gc = p.gradeConfig as Record<string, unknown>;
+            updatedGradeConfig = {
+              ...(gc.mode === "oracle-grade" || gc.mode === "old-code-grade" ? { mode: gc.mode } : {}),
+              ...(typeof gc.runnerCommand === "string" && gc.runnerCommand.trim()
+                ? { runnerCommand: gc.runnerCommand.trim() }
+                : {}),
+              ...(typeof gc.baseRunnerCommand === "string" && gc.baseRunnerCommand.trim()
+                ? { baseRunnerCommand: gc.baseRunnerCommand.trim() }
+                : {}),
+              ...(typeof gc.inputsPath === "string" && gc.inputsPath.trim()
+                ? { inputsPath: gc.inputsPath.trim() }
+                : {}),
+              ...(typeof gc.inputGen === "string" && gc.inputGen.trim() ? { inputGen: gc.inputGen.trim() } : {}),
+            };
+          }
+          let updatedSweepConfig: SweepConfigRecord | undefined;
+          if (typeof p.sweepConfig === "object" && p.sweepConfig !== null && !Array.isArray(p.sweepConfig)) {
+            const sc = p.sweepConfig as Record<string, unknown>;
+            if (typeof sc.dir === "string" && sc.dir.trim() && typeof sc.newCmd === "string" && sc.newCmd.trim()) {
+              updatedSweepConfig = { dir: sc.dir.trim(), newCmd: sc.newCmd.trim() };
+            }
+          }
+
+          stopResumptions.push({
+            stopSeq,
+            stopReason,
+            stage: entry.stage,
+            ...(answer ? { answer } : {}),
+            ...(answerSha256 ? { answerSha256 } : {}),
+            ...(extraRounds ? { extraRounds } : {}),
+            ...(updatedProofCommands ? { proofCommands: updatedProofCommands } : {}),
+            ...(updatedGradeConfig ? { gradeConfig: updatedGradeConfig } : {}),
+            ...(updatedSweepConfig ? { sweepConfig: updatedSweepConfig } : {}),
+            recordedSeq: entry.seq,
+            recordedAt: entry.ts,
+          });
+          status = "running";
+          currentStage = entry.stage;
+          runStopped = undefined;
+          stopped = undefined;
+          if (entry.stage === "key") {
+            keyStage = undefined;
+            completedStages.delete("key");
+          }
+          if (entry.stage === "review") {
+            reviewStopped = undefined;
+            if (extraRounds && reviewMaxRounds !== undefined) {
+              reviewMaxRounds += extraRounds;
+            }
+          }
+          if (updatedProofCommands) proofCommands = updatedProofCommands;
+          if (updatedGradeConfig) {
+            gradeConfig = {
+              ...(gradeConfig ?? {}),
+              ...updatedGradeConfig,
+              ...(updatedGradeConfig.inputsPath ? { inputGen: undefined } : {}),
+              ...(updatedGradeConfig.inputGen ? { inputsPath: undefined } : {}),
+            };
+          }
+          if (updatedSweepConfig) sweepConfig = updatedSweepConfig;
+          if (extraRounds) {
+            extraLimits[entry.stage] = (extraLimits[entry.stage] ?? 0) + extraRounds;
+          }
+        }
+        break;
+      }
       case "run_completed": {
         status = "completed";
         completedAt = entry.ts;
@@ -2355,7 +2472,9 @@ export function replayJournal(journalPath: string): ReplayResult {
     (runStopped?.stopReason === "stalled_on_approval" ||
       runStopped?.stopReason === "wait_timeout" ||
       runStopped?.stopReason === "approval_required" ||
-      runStopped?.stopReason === "token_expired");
+      runStopped?.stopReason === "token_expired" ||
+      runStopped?.stopReason === "ci_wait_timeout" ||
+      runStopped?.stopReason === "github_api_error");
   let nextAction: NextAction;
   if (status === "completed" || (status === "stopped" && !isResumableStop)) {
     nextAction = { kind: "done" };
@@ -2471,6 +2590,8 @@ export function replayJournal(journalPath: string): ReplayResult {
       ...(reportEmitted ? { reportEmitted } : {}),
       ...(stopped ? { stopped } : {}),
       ...(runStopped ? { runStopped } : {}),
+      stopResumptions,
+      extraLimits,
     },
     nextAction,
     truncatedTail: parsed.truncatedTail,
