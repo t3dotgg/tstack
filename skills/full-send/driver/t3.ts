@@ -886,6 +886,32 @@ function extractPendingQuestionDetail(
   };
 }
 
+function pendingQuestionSignatures(
+  item: PendingRequestDetail,
+  rawQuestions?: ReadonlyArray<unknown>,
+): ReadonlyArray<string> {
+  const sigs: string[] = [];
+  if (rawQuestions && rawQuestions.length > 0) {
+    const normalized = rawQuestions.map((q) => {
+      if (typeof q === "object" && q !== null && !Array.isArray(q)) {
+        const rec = q as Record<string, unknown>;
+        return [
+          (readOptionalTrimmedString(rec.header) ?? "").toLowerCase(),
+          (readOptionalTrimmedString(rec.title) ?? "").toLowerCase(),
+          (readOptionalTrimmedString(rec.question) ?? "").toLowerCase(),
+          (readOptionalTrimmedString(rec.prompt) ?? "").toLowerCase(),
+        ];
+      }
+      return [String(q).trim().toLowerCase()];
+    });
+    sigs.push(`questions|${JSON.stringify(normalized)}`);
+  }
+  if ((!rawQuestions || rawQuestions.length <= 1) && (item.title || item.detail)) {
+    sigs.push(`${item.kind}|${(item.title ?? "").trim().toLowerCase()}|${(item.detail ?? "").trim().toLowerCase()}`);
+  }
+  return sigs;
+}
+
 export interface PendingRequestInspection {
   readonly pendingRequests: ReadonlyArray<PendingRequestDetail>;
   readonly observedPendingCount: number;
@@ -903,20 +929,29 @@ export async function inspectPendingRequestDetails(
   const details: PendingRequestDetail[] = [];
   let observedPendingCount = 0;
   const seenIds = new Set<string>();
-  const seenSignatures = new Set<string>();
-  const pushUnique = (item: PendingRequestDetail, extraIds?: ReadonlyArray<string>): void => {
+  const seenPendingRequestSignatures = new Set<string>();
+  const pushUnique = (
+    item: PendingRequestDetail,
+    opts?: {
+      readonly extraIds?: ReadonlyArray<string>;
+      readonly rawQuestions?: ReadonlyArray<unknown>;
+      readonly dedupeByPendingSignature?: boolean;
+    },
+  ): void => {
     if (details.length >= 5) return;
     if (item.id && seenIds.has(item.id)) return;
-    if (extraIds?.some((eid) => seenIds.has(eid))) return;
-    const sig = `${item.kind}|${(item.title ?? "").trim().toLowerCase()}|${(item.detail ?? "").trim().toLowerCase()}`;
-    if ((item.title || item.detail) && seenSignatures.has(sig)) return;
+    if (opts?.extraIds?.some((eid) => seenIds.has(eid))) return;
+    const sigs = pendingQuestionSignatures(item, opts?.rawQuestions);
+    if (opts?.dedupeByPendingSignature && sigs.some((sig) => seenPendingRequestSignatures.has(sig))) return;
     if (item.id) seenIds.add(item.id);
-    if (extraIds) {
-      for (const eid of extraIds) {
+    if (opts?.extraIds) {
+      for (const eid of opts.extraIds) {
         if (eid) seenIds.add(eid);
       }
     }
-    if (item.title || item.detail) seenSignatures.add(sig);
+    if (!opts?.dedupeByPendingSignature) {
+      for (const sig of sigs) seenPendingRequestSignatures.add(sig);
+    }
     details.push(item);
   };
 
@@ -934,6 +969,7 @@ export async function inspectPendingRequestDetails(
         const reqId = entry.trim();
         if (seenIds.has(reqId)) continue;
         let readItem: PendingRequestDetail | undefined;
+        let readQuestions: ReadonlyArray<unknown> | undefined;
         try {
           const readRes = await client.callTool("t3_pending_request", {
             action: "read",
@@ -944,6 +980,7 @@ export async function inspectPendingRequestDetails(
             typeof readRes.request === "object" && readRes.request !== null && !Array.isArray(readRes.request)
               ? (readRes.request as Record<string, unknown>)
               : readRes;
+          if (Array.isArray(nested.questions)) readQuestions = nested.questions;
           readItem = extractPendingQuestionDetail(nested, reqId);
         } catch (readErr) {
           if (
@@ -954,10 +991,15 @@ export async function inspectPendingRequestDetails(
             throw readErr;
           }
         }
-        pushUnique(readItem ?? { id: reqId, kind: "question" });
+        pushUnique(readItem ?? { id: reqId, kind: "question" }, { rawQuestions: readQuestions });
       } else if (typeof entry === "object" && entry !== null && !Array.isArray(entry)) {
-        const extracted = extractPendingQuestionDetail(entry as Record<string, unknown>);
-        if (extracted) pushUnique(extracted);
+        const rec = entry as Record<string, unknown>;
+        const extracted = extractPendingQuestionDetail(rec);
+        if (extracted) {
+          pushUnique(extracted, {
+            rawQuestions: Array.isArray(rec.questions) ? rec.questions : undefined,
+          });
+        }
       }
     }
   } catch (err) {
@@ -1017,15 +1059,33 @@ export async function inspectPendingRequestDetails(
         return typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined;
       };
       let parsedTextRequestId: string | undefined;
+      let parsedQuestions: ReadonlyArray<unknown> | undefined = Array.isArray(rec.questions) ? rec.questions : undefined;
+      let parsedQuestionDetail: PendingRequestDetail | undefined;
       const rawText = readOptionalTrimmedString(rec.text);
-      if (rawText?.startsWith("{")) {
+      if (rawText?.startsWith("[")) {
         try {
-          const parsed = JSON.parse(rawText) as Record<string, unknown>;
-          parsedTextRequestId =
-            readOptionalTrimmedString(parsed.requestId) ?? readOptionalTrimmedString(parsed.id);
+          const parsed = JSON.parse(rawText) as unknown;
+          if (Array.isArray(parsed)) {
+            parsedQuestions = parsed;
+            parsedQuestionDetail = extractPendingQuestionDetail({ questions: parsed });
+          }
         } catch {
           // Plain non-JSON text; ignore.
         }
+      } else if (rawText?.startsWith("{")) {
+        try {
+          const parsed = JSON.parse(rawText) as Record<string, unknown>;
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            parsedTextRequestId =
+              readOptionalTrimmedString(parsed.requestId) ?? readOptionalTrimmedString(parsed.id);
+            if (Array.isArray(parsed.questions)) parsedQuestions = parsed.questions;
+            parsedQuestionDetail = extractPendingQuestionDetail(parsed);
+          }
+        } catch {
+          // Plain non-JSON text; ignore.
+        }
+      } else if (parsedQuestions) {
+        parsedQuestionDetail = extractPendingQuestionDetail({ questions: parsedQuestions });
       }
       const reqId =
         readOptionalTrimmedString(rec.requestId) ??
@@ -1038,10 +1098,12 @@ export async function inspectPendingRequestDetails(
       const title =
         readOptionalTrimmedString(rec.title) ??
         readOptionalTrimmedString(rec.toolName) ??
-        readOptionalTrimmedString(rec.summary);
+        readOptionalTrimmedString(rec.summary) ??
+        parsedQuestionDetail?.title;
       const detail =
         readOptionalTrimmedString(rec.command) ??
-        rawText ??
+        parsedQuestionDetail?.detail ??
+        (parsedQuestionDetail ? undefined : rawText) ??
         readOptionalTrimmedString(rec.detail) ??
         readOptionalTrimmedString(rec.message);
       const kind: PendingRequestDetail["kind"] =
@@ -1058,7 +1120,11 @@ export async function inspectPendingRequestDetails(
             ...(title ? { title: title.slice(0, 200) } : {}),
             ...(detail && detail !== title ? { detail: detail.slice(0, 300) } : {}),
           },
-          [reqId, itemId].filter((v): v is string => Boolean(v)),
+          {
+            extraIds: [reqId, itemId].filter((v): v is string => Boolean(v)),
+            rawQuestions: parsedQuestions,
+            dedupeByPendingSignature: true,
+          },
         );
       }
     }

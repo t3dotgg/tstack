@@ -8988,136 +8988,147 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
     }
   });
 
-  test("Batch PR 2 (Group 1b legacy resume): regenerating missing shared-brief.md omits the newer reference protocol snippet", async () => {
-    const caseDir = join(tmpDir, "batch2-legacy-shared-brief");
-    const repoDir = join(caseDir, "repo");
-    const baseSha = initGitRepo(repoDir);
-    runGit(["checkout", "-b", "feat/batch2-legacy-shared"], repoDir);
-    const runnerScript = [
-      "import json, sys",
-      "cases = json.loads(sys.stdin.read())['cases']",
-      "print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': c['input']['x'] + 1} for c in cases]}))",
+  test("Batch PR 2 (Group 1b legacy resume): both pre-build upgrade and post-build missing-brief fallback omit the newer reference protocol snippet", async () => {
+    const expectedLegacyBriefText = [
+      "### Shared Locked Contract & Runner Protocol",
+      "",
+      "- Grade mode: `oracle-grade`",
+      "- Entry point (function): `inc_x` — `inc_x(x: int) -> int`",
+      '- Input schema: {"x": int}',
+      "- Output schema: int",
+      "- Locked rules: R1",
+      '- Runner protocol stdin: `{"cases": [{"layer": "...", "input": { ... }}]}`',
+      '- Runner protocol stdout: `{"status": "ok", "results": [{"ok": true, "value": ...}]}`',
+      "- Shared public smoke fixtures:",
+      "```json",
+      JSON.stringify([{ layer: "unit", rule: "R1", input: { x: 4 } }], null, 2),
+      "```",
+      "",
     ].join("\n");
-    const headSha = commitFile(repoDir, "runner.py", `${runnerScript}\n`, "add runner");
-    const stateDir = join(caseDir, "state");
-    const fakeKeytoolPath = join(caseDir, "fake_keytool_legacy.py");
-    writeFileSync(
-      fakeKeytoolPath,
-      [
+
+    for (const scenario of ["pre-build-upgrade", "post-build-missing-brief"] as const) {
+      const caseDir = join(tmpDir, `batch2-legacy-shared-brief-${scenario}`);
+      const repoDir = join(caseDir, "repo");
+      const baseSha = initGitRepo(repoDir);
+      runGit(["checkout", "-b", `feat/batch2-legacy-${scenario}`], repoDir);
+      const runnerScript = [
         "import json, sys",
-        "args = sys.argv[1:]",
-        "sha = args[args.index('--commit-sha') + 1]",
-        "print(json.dumps({'accepted': True, 'commit_sha': sha, 'inputs_sha256': 'a' * 64, 'key_sha256': 'b' * 64, 'draw_seed': 'seed-leg', 'failing_rules': [], 'canary_leaked': False}))",
-      ].join("\n") + "\n",
-      "utf8",
-    );
-    const specOut = {
-      status: "contract" as const,
-      oracle_command: null,
-      grade_mode: "oracle-grade" as const,
-      entry_point: {
-        kind: "function" as const,
-        name: "inc_x",
-        signature: "inc_x(x: int) -> int",
-        input_schema: '{"x": int}',
-        output_schema: "int",
-      },
-      rules: ["R1"],
-      public_fixtures: [{ layer: "unit", rule: "R1", input_json: JSON.stringify({ x: 4 }) }],
-      base_runner: null,
-      reason: "Contract.",
-    };
-    const genSrc = [
-      "import argparse, json",
-      "ap = argparse.ArgumentParser(); ap.add_argument('--seed', required=True); ap.add_argument('--attempt', required=True); ap.parse_args()",
-      "print(json.dumps({'cases': [{'layer': 'unit', 'rule': 'R1', 'input': {'x': 5}}]}))",
-    ].join("\n");
-    const oracleSrc = [
-      "import json, sys",
-      "cases = json.loads(sys.stdin.read())['cases']",
-      "print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': c['input']['x'] + 1} for c in cases]}))",
-    ].join("\n");
-    const fakeT3 = startFakeT3Server({
-      requireRegisteredProject: true,
-      outputHandler: (args) => {
-        const title = String(args.title ?? "");
-        const msg = String(args.message ?? "");
-        if (msg.includes("Phase 4b: Executable Oracle")) {
-          return { language: "python3", oracle_source: oracleSrc, input_gen_source: genSrc, reason: "oracle" };
-        }
-        if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
-          return specOut;
-        }
-        return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: headSha, findings: [] };
-      },
-    });
-    try {
-      const init = initializeRun({
-        requestBytes: Buffer.from("Increment integer x by one.\n", "utf8"),
-        repoRoot: repoDir,
-        repoSlug: "BrettHamlin/tstack",
-        baseSha,
-        projectId: "proj-legacy-shared",
-        stateDir,
-        mcpUrl: fakeT3.mcpUrl,
-        mode: "full",
-      });
-      const done = await runPipeline(init.runId, {
-        stateDir,
-        mcpUrl: fakeT3.mcpUrl,
-        token: fakeT3.token,
-        env: { ...process.env, TSTACK_ANSWER_KEY_TOOL: fakeKeytoolPath },
-        issueFiler: new InMemoryIssueFiler(),
-        prClient: new FakePrClient(),
-        mergeRunner: {
-          mergePr: async () => ({ merged: true, mergeCommitSha: "e".repeat(40), method: "merge" as const, alreadyMerged: false }),
+        "cases = json.loads(sys.stdin.read())['cases']",
+        "print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': c['input']['x'] + 1} for c in cases]}))",
+      ].join("\n");
+      const headSha = commitFile(repoDir, "runner.py", `${runnerScript}\n`, "add runner");
+      const stateDir = join(caseDir, "state");
+      const fakeKeytoolPath = join(caseDir, "fake_keytool_legacy.py");
+      writeFileSync(
+        fakeKeytoolPath,
+        [
+          "import json, sys",
+          "args = sys.argv[1:]",
+          "sha = args[args.index('--commit-sha') + 1]",
+          "print(json.dumps({'accepted': True, 'commit_sha': sha, 'inputs_sha256': 'a' * 64, 'key_sha256': 'b' * 64, 'draw_seed': 'seed-leg', 'failing_rules': [], 'canary_leaked': False}))",
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      const specOut = {
+        status: "contract" as const,
+        oracle_command: null,
+        grade_mode: "oracle-grade" as const,
+        entry_point: {
+          kind: "function" as const,
+          name: "inc_x",
+          signature: "inc_x(x: int) -> int",
+          input_schema: '{"x": int}',
+          output_schema: "int",
         },
-        pushBranch: () => undefined,
-        buildRunner: () => ({
-          headSha,
-          branch: "feat/batch2-legacy-shared",
-          baseBranch: "main",
-          gradeRunner: { runtime: "python3" as const, entry: "runner.py", argv: ["runner.py"] },
-        }),
-        onCheckpoint: (point) => {
-          if (point === "before_stage:build") {
-            // Strip the newer snippet from recorded Phase 4b oracle briefs to simulate upgrading between key and build.
-            const briefsDir = join(init.runPaths.runDir, "briefs");
-            for (const name of ["key-writer-a-oracle-", "key-writer-b-oracle-"]) {
-              const p = join(briefsDir, `${name}${baseSha.slice(0, 12)}.md`);
-              if (existsSync(p)) {
-                const stripped = readFileSync(p, "utf8").split("Reference runner JSON I/O envelope")[0]!;
-                writeFileSync(p, stripped, { mode: 0o600 });
+        rules: ["R1"],
+        public_fixtures: [{ layer: "unit", rule: "R1", input_json: JSON.stringify({ x: 4 }) }],
+        base_runner: null,
+        reason: "Contract.",
+      };
+      const genSrc = [
+        "import argparse, json",
+        "ap = argparse.ArgumentParser(); ap.add_argument('--seed', required=True); ap.add_argument('--attempt', required=True); ap.parse_args()",
+        "print(json.dumps({'cases': [{'layer': 'unit', 'rule': 'R1', 'input': {'x': 5}}]}))",
+      ].join("\n");
+      const oracleSrc = [
+        "import json, sys",
+        "cases = json.loads(sys.stdin.read())['cases']",
+        "print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': c['input']['x'] + 1} for c in cases]}))",
+      ].join("\n");
+      const fakeT3 = startFakeT3Server({
+        requireRegisteredProject: true,
+        outputHandler: (args) => {
+          const title = String(args.title ?? "");
+          const msg = String(args.message ?? "");
+          if (msg.includes("Phase 4b: Executable Oracle")) {
+            return { language: "python3", oracle_source: oracleSrc, input_gen_source: genSrc, reason: "oracle" };
+          }
+          if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+            return specOut;
+          }
+          return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: headSha, findings: [] };
+        },
+      });
+      try {
+        const init = initializeRun({
+          requestBytes: Buffer.from("Increment integer x by one.\n", "utf8"),
+          repoRoot: repoDir,
+          repoSlug: "BrettHamlin/tstack",
+          baseSha,
+          projectId: `proj-legacy-shared-${scenario}`,
+          stateDir,
+          mcpUrl: fakeT3.mcpUrl,
+          mode: "full",
+        });
+        const sharedBriefPath = join(init.runPaths.runDir, "shared-brief.md");
+        const done = await runPipeline(init.runId, {
+          stateDir,
+          mcpUrl: fakeT3.mcpUrl,
+          token: fakeT3.token,
+          env: { ...process.env, TSTACK_ANSWER_KEY_TOOL: fakeKeytoolPath },
+          issueFiler: new InMemoryIssueFiler(),
+          prClient: new FakePrClient(),
+          mergeRunner: {
+            mergePr: async () => ({ merged: true, mergeCommitSha: "e".repeat(40), method: "merge" as const, alreadyMerged: false }),
+          },
+          pushBranch: () => undefined,
+          buildRunner: () => {
+            if (scenario === "post-build-missing-brief") {
+              // Simulate a legacy run whose build ran before Batch PR 2 and therefore has no shared-brief.md on disk at grade time.
+              rmSync(sharedBriefPath, { force: true });
+            }
+            return {
+              headSha,
+              branch: `feat/batch2-legacy-${scenario}`,
+              baseBranch: "main",
+              gradeRunner: { runtime: "python3" as const, entry: "runner.py", argv: ["runner.py"] },
+            };
+          },
+          onCheckpoint: (point) => {
+            if (scenario === "pre-build-upgrade" && point === "before_stage:build") {
+              // Strip the newer snippet from recorded Phase 4b oracle briefs to simulate upgrading between key and build.
+              const briefsDir = join(init.runPaths.runDir, "briefs");
+              for (const name of ["key-writer-a-oracle-", "key-writer-b-oracle-"]) {
+                const p = join(briefsDir, `${name}${baseSha.slice(0, 12)}.md`);
+                if (existsSync(p)) {
+                  const stripped = readFileSync(p, "utf8").split("Reference runner JSON I/O envelope")[0]!;
+                  writeFileSync(p, stripped, { mode: 0o600 });
+                }
               }
             }
-          }
-        },
-        proofRunner: () => ({ passed: true, commands: ["true"], summary: "proof ok" }),
-        gateRecorder: { recordAll: () => ["proof", "answer-key", "sweep", "integrity", "review"] },
-        integrityScanner: () => ({ flags: [] }),
-        oracleCrossCheckSeeds: 1,
-      });
-      expect(done.status).toBe("completed");
-      const legacyBriefText = readFileSync(join(init.runPaths.runDir, "shared-brief.md"), "utf8");
-      const expectedLegacyBriefText = [
-        "### Shared Locked Contract & Runner Protocol",
-        "",
-        "- Grade mode: `oracle-grade`",
-        "- Entry point (function): `inc_x` — `inc_x(x: int) -> int`",
-        '- Input schema: {"x": int}',
-        "- Output schema: int",
-        "- Locked rules: R1",
-        '- Runner protocol stdin: `{"cases": [{"layer": "...", "input": { ... }}]}`',
-        '- Runner protocol stdout: `{"status": "ok", "results": [{"ok": true, "value": ...}]}`',
-        "- Shared public smoke fixtures:",
-        "```json",
-        JSON.stringify([{ layer: "unit", rule: "R1", input: { x: 4 } }], null, 2),
-        "```",
-        "",
-      ].join("\n");
-      expect(legacyBriefText).toBe(expectedLegacyBriefText);
-    } finally {
-      fakeT3.stop();
+          },
+          proofRunner: () => ({ passed: true, commands: ["true"], summary: "proof ok" }),
+          gateRecorder: { recordAll: () => ["proof", "answer-key", "sweep", "integrity", "review"] },
+          integrityScanner: () => ({ flags: [] }),
+          oracleCrossCheckSeeds: 1,
+        });
+        expect(done.status).toBe("completed");
+        expect(existsSync(sharedBriefPath)).toBe(true);
+        expect(getFileModeOctal(sharedBriefPath)).toBe(0o600);
+        expect(readFileSync(sharedBriefPath, "utf8")).toBe(expectedLegacyBriefText);
+      } finally {
+        fakeT3.stop();
+      }
     }
   });
 
@@ -9204,27 +9215,36 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       expect(stopped.runStopped?.pendingRequestCount).toBe(1);
 
       // 3. Direct backstop verifications:
-      // 3a: Immediate waiting response (timedOut: false), T3 `requestIds` list + `read` by ID, and activity
-      // filtering (ignoring completed/interrupted approvals, items from other runs, and duplicate user_input_request).
+      // 3a: Immediate waiting response (timedOut: false), T3 `requestIds` list + `read` by ID (preserving
+      // two distinct requestIds with identical wording), and activity filtering (ignoring completed/interrupted
+      // approvals, items from other runs, and duplicate user_input_request serialized as a JSON question array).
       let caughtImmediate: unknown;
       try {
         await waitWithStallDetection(
           {
             async callTool(name, args) {
               if (name === "t3_thread_wait") {
-                return { threadId: "t-imm", runId: "r-imm", status: "waiting", pendingRequestCount: 1, timedOut: false };
+                return { threadId: "t-imm", runId: "r-imm", status: "waiting", pendingRequestCount: 2, timedOut: false };
               }
               if (name === "t3_pending_request" && args?.action === "list") {
-                return { requestIds: ["req-q1"] };
+                return { requestIds: ["req-q1", "req-q2"] };
               }
-              if (name === "t3_pending_request" && args?.action === "read" && args?.requestId === "req-q1") {
-                return { requestId: "req-q1", title: "Confirm flag", prompt: "Proceed with flag?" };
+              if (
+                name === "t3_pending_request" &&
+                args?.action === "read" &&
+                (args?.requestId === "req-q1" || args?.requestId === "req-q2")
+              ) {
+                return {
+                  requestId: args.requestId,
+                  questions: [{ header: "Confirm flag", question: "Proceed with flag?" }],
+                };
               }
               if (name === "t3_thread_read" && args?.view === "activity") {
                 return {
                   items: [
-                    // 5 completed approvals, 1 interrupted approval, 1 other-run pending item, and 1 duplicate
-                    // user_input_request referencing req-q1 MUST all be filtered/deduplicated out.
+                    // 5 completed approvals, 1 interrupted approval, 1 other-run pending item, and duplicate
+                    // user_input_request items (real T3 wire shape: JSON array of questions, no requestId)
+                    // MUST all be filtered/deduplicated out while preserving both distinct requestIds above.
                     ...Array.from({ length: 5 }, (_, idx) => ({
                       itemId: `done-appr-${idx}`,
                       runId: "r-imm",
@@ -9254,7 +9274,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
                       runId: "r-imm",
                       type: "user_input_request",
                       status: "pending",
-                      text: JSON.stringify({ requestId: "req-q1", prompt: "Proceed with flag?" }),
+                      text: JSON.stringify([{ header: "Confirm flag", question: "Proceed with flag?" }], null, 2),
                     },
                     {
                       itemId: "appr-1",
@@ -9278,9 +9298,10 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       expect(caughtImmediate).toBeInstanceOf(ThreadStalledError);
       const stallErr = caughtImmediate as ThreadStalledError;
       expect(stallErr.stopReason).toBe("stalled_on_approval");
-      expect(stallErr.pendingRequestCount).toBe(1);
+      expect(stallErr.pendingRequestCount).toBe(2);
       expect(stallErr.pendingRequests).toEqual([
         { id: "req-q1", kind: "question", title: "Confirm flag", detail: "Proceed with flag?" },
+        { id: "req-q2", kind: "question", title: "Confirm flag", detail: "Proceed with flag?" },
         { id: "appr-1", kind: "approval", title: "Command approval", detail: "bun test --timeout 30000" },
       ]);
       expect(stallErr.question).toContain("Command approval");
