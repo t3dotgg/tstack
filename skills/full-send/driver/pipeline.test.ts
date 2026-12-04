@@ -3554,12 +3554,12 @@ sys.exit(2)
       "sys.path.insert(0, os.getcwd())",
       "from app import double_value",
       "data = json.load(sys.stdin)",
-      "print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': double_value(int(c['input']))} for c in data['cases']]}))",
+      "print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': double_value(int(c['input']['n']))} for c in data['cases']]}))",
     ].join("\n") + "\n";
     const oraclePy = [
       "import json, sys",
       "data = json.load(sys.stdin)",
-      "print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': int(c['input']) * 2} for c in data['cases']]}))",
+      "print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': int(c['input']['n']) * 2} for c in data['cases']]}))",
     ].join("\n") + "\n";
     const makeGenPy = (start: number) =>
       [
@@ -3568,7 +3568,7 @@ sys.exit(2)
         "ap.add_argument('--seed', required=True)",
         "ap.add_argument('--attempt', required=True)",
         "args = ap.parse_args()",
-        `print(json.dumps({'cases': [{'layer': 'core', 'rule': 'R-DOUBLE', 'input': ${start}}, {'layer': 'core', 'rule': 'R-ZERO', 'input': 0}]}))`,
+        `print(json.dumps({'cases': [{'layer': 'core', 'rule': 'R-DOUBLE', 'input': {'n': ${start}}}, {'layer': 'core', 'rule': 'R-ZERO', 'input': {'n': 0}}]}))`,
       ].join("\n") + "\n";
 
     // Executable keytool.py harness that ACTUALLY runs --input-gen, --oracle-a, --oracle-b, and --runner,
@@ -3615,10 +3615,12 @@ assert os.path.abspath(ob_argv[1]) == os.path.abspath(oracle_files[1]), f"oracle
 gen_proc = subprocess.run([*shlex.split(input_gen), "--seed", f"seed-{commit_sha[:8]}", "--attempt", str(attempt)], capture_output=True, text=True)
 assert gen_proc.returncode == 0, f"input-gen failed: {gen_proc.stderr}"
 cases = json.loads(gen_proc.stdout)["cases"]
+for c in cases:
+    assert isinstance(c.get("input"), dict), f"keytool requires JSON object input, got {c!r}"
 expected_cases = [
-    {"layer": "core", "rule": "R-DOUBLE", "input": 2},
-    {"layer": "core", "rule": "R-ZERO", "input": 0},
-    {"layer": "core", "rule": "R-DOUBLE", "input": 5},
+    {"layer": "core", "rule": "R-DOUBLE", "input": {"n": 2}},
+    {"layer": "core", "rule": "R-ZERO", "input": {"n": 0}},
+    {"layer": "core", "rule": "R-DOUBLE", "input": {"n": 5}},
 ]
 assert cases == expected_cases, f"unexpected drawn cases: {cases}"
 payload = json.dumps({"cases": [{"layer": c["layer"], "input": c["input"]} for c in cases]})
@@ -3748,8 +3750,8 @@ sys.exit(2)
             },
             base_runner: null,
             public_fixtures: [
-              { layer: "core", rule: "R-DOUBLE", input_json: "4" },
-              { layer: "core", rule: "R-ZERO", input_json: "0" },
+              { layer: "core", rule: "R-DOUBLE", input_json: '{"n": 4}' },
+              { layer: "core", rule: "R-ZERO", input_json: '{"n": 0}' },
             ],
           };
         }
@@ -3862,9 +3864,9 @@ sys.exit(2)
         expect(c.oracle_a).toContain(c.oracle_files[0]!);
         expect(c.oracle_b).toContain(c.oracle_files[1]!);
         expect(c.cases).toEqual([
-          { layer: "core", rule: "R-DOUBLE", input: 2 },
-          { layer: "core", rule: "R-ZERO", input: 0 },
-          { layer: "core", rule: "R-DOUBLE", input: 5 },
+          { layer: "core", rule: "R-DOUBLE", input: { n: 2 } },
+          { layer: "core", rule: "R-ZERO", input: { n: 0 } },
+          { layer: "core", rule: "R-DOUBLE", input: { n: 5 } },
         ]);
         expect(c.require_rules).toBe("R-DOUBLE,R-ZERO");
       }
@@ -3896,7 +3898,7 @@ sys.exit(2)
               output_schema: "int",
             },
             rules: ["R1"],
-            public_fixtures: [{ layer: "core", rule: "R1", input_json: "1" }],
+            public_fixtures: [{ layer: "core", rule: "R1", input_json: '{"n": 1}' }],
             base_runner: null,
             reason: "Request does not specify whether negative numbers clamp or negate.",
           };
@@ -3911,11 +3913,11 @@ sys.exit(2)
             kind: "function",
             name: title.includes("key_writer_a") ? "clampValue" : "negateValue",
             signature: "fn(n: int) -> int",
-            input_schema: "int",
+            input_schema: "{ n: int }",
             output_schema: "int",
           },
           base_runner: null,
-          public_fixtures: [{ layer: "core", rule: "R1", input_json: "-1" }],
+          public_fixtures: [{ layer: "core", rule: "R1", input_json: '{"n": -1}' }],
         };
       },
     });
@@ -3950,10 +3952,10 @@ sys.exit(2)
     }
 
     // 2. Explicit CLI --grade-runner and --grade-inputs override auto-derived lockedSpec values.
-    const oraclePy = "import json, sys\nd = json.load(sys.stdin)\nprint(json.dumps({'status':'ok','results':[{'ok':True,'value':int(c['input'])*2} for c in d['cases']]}))\n";
-    const genPy = "import argparse, json\nap=argparse.ArgumentParser(); ap.add_argument('--seed'); ap.add_argument('--attempt'); ap.parse_args()\nprint(json.dumps({'cases':[{'layer':'core','rule':'R1','input':2}]}))\n";
+    const oraclePy = "import json, sys\nd = json.load(sys.stdin)\nprint(json.dumps({'status':'ok','results':[{'ok':True,'value':int(c['input']['n'])*2} for c in d['cases']]}))\n";
+    const genPy = "import argparse, json\nap=argparse.ArgumentParser(); ap.add_argument('--seed'); ap.add_argument('--attempt'); ap.parse_args()\nprint(json.dumps({'cases':[{'layer':'core','rule':'R1','input':{'n':2}}]}))\n";
     const overrideInputs = join(caseDir, "override-inputs.json");
-    writeFileSync(overrideInputs, JSON.stringify({ cases: [{ layer: "core", rule: "R1", input: 5 }] }));
+    writeFileSync(overrideInputs, JSON.stringify({ cases: [{ layer: "core", rule: "R1", input: { n: 5 } }] }));
     const overrideKt = join(caseDir, "override-kt.py");
     writeFileSync(
       overrideKt,
@@ -3982,9 +3984,9 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
             rules: ["R1"],
             reason: "contract",
             grade_mode: "oracle-grade",
-            entry_point: { kind: "function", name: "f", signature: "f(n)", input_schema: "int", output_schema: "int" },
+            entry_point: { kind: "function", name: "f", signature: "f(n)", input_schema: "{ n: int }", output_schema: "int" },
             base_runner: null,
-            public_fixtures: [{ layer: "core", rule: "R1", input_json: "2" }],
+            public_fixtures: [{ layer: "core", rule: "R1", input_json: '{"n": 2}' }],
           };
         }
         return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: headSha, findings: [] };
@@ -4029,7 +4031,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       expect(done.gradePlans?.[headSha]?.inputsPath).toBe(overrideInputs);
       expect(done.gradePlans?.[headSha]?.inputGen).toBeUndefined();
 
-      // S1 & S3: Runner descriptor binds argv to entry, handles Swift Package.swift before .swift, and accepts safe flags like `python3 -u`.
+      // S1 & S3: Runner descriptor binds argv to entry via explicit allowlist, handles Swift Package.swift before .swift, rejects conflicting selectors/unsupported leading flags, and accepts `python3 -u`.
       const { validateRunnerDescriptor, runnerDescriptorToExecArgv } = await import("./schemas.ts");
       const s1Errors: string[] = [];
       validateRunnerDescriptor(
@@ -4039,6 +4041,14 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       );
       expect(s1Errors.join("; ")).toContain("must equal runner.entry");
 
+      const unsupportedFlagErrors: string[] = [];
+      validateRunnerDescriptor(
+        { runtime: "python3", entry: "scripts/grade_runner.py", argv: ["-W", "ignore", "scripts/grade_runner.py"] },
+        "runner",
+        unsupportedFlagErrors,
+      );
+      expect(unsupportedFlagErrors.join("; ")).toContain("unsupported leading flag '-W'");
+
       const swiftErrors: string[] = [];
       const swiftPkg = validateRunnerDescriptor(
         { runtime: "swift", entry: "Package.swift", argv: ["run", "GradeRunner"] },
@@ -4046,7 +4056,15 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         swiftErrors,
       );
       expect(swiftErrors).toEqual([]);
-      expect(runnerDescriptorToExecArgv(swiftPkg!)).toEqual(["swift", "run", "GradeRunner"]);
+      expect(runnerDescriptorToExecArgv(swiftPkg!)).toEqual(["swift", "run", "--package-path", ".", "GradeRunner"]);
+
+      const badSwiftErrors: string[] = [];
+      validateRunnerDescriptor(
+        { runtime: "swift", entry: "Package.swift", argv: ["run", "--package-path=other", "GradeRunner"] },
+        "swiftPkg",
+        badSwiftErrors,
+      );
+      expect(badSwiftErrors.join("; ")).toContain("--package-path must equal '.'");
 
       const pyFlagErrors: string[] = [];
       const pyUnbuffered = validateRunnerDescriptor(
@@ -4057,7 +4075,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       expect(pyFlagErrors).toEqual([]);
       expect(runnerDescriptorToExecArgv(pyUnbuffered!)).toEqual(["python3", "-u", "scripts/grade_runner.py"]);
 
-      // S8: Binary assets stay in `--files` while `--candidate-files` passes only UTF-8 text files when `--oracle-files` is set!
+      // S8: Binary assets stay in `--files` while `--candidate-files` passes only UTF-8 text files and `--oracle-files` forwards the complete oracle list!
       const pngPath = join(repoDir, "icon.png");
       writeFileSync(pngPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff]));
       const { KeytoolGrader: KTGrader } = await import("./grader.ts");
@@ -4095,11 +4113,18 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         trackedFiles: ["app.py", "icon.png"],
         attempt: 1,
       });
-      const filesIdx = capturedBinaryArgs.indexOf("--files");
-      const candIdx = capturedBinaryArgs.indexOf("--candidate-files");
-      expect(capturedBinaryArgs.slice(filesIdx + 1, filesIdx + 3)).toEqual(["app.py", "icon.png"]);
-      expect(capturedBinaryArgs[candIdx + 1]).toBe("app.py");
-      expect(capturedBinaryArgs.slice(candIdx + 1, candIdx + 3)).not.toContain("icon.png");
+      const extractFlagList = (argv: ReadonlyArray<string>, flag: string): string[] => {
+        const start = argv.indexOf(flag);
+        if (start === -1) return [];
+        const vals: string[] = [];
+        for (let i = start + 1; i < argv.length && !argv[i]!.startsWith("--"); i += 1) {
+          vals.push(argv[i]!);
+        }
+        return vals;
+      };
+      expect(extractFlagList(capturedBinaryArgs, "--files")).toEqual(["app.py", "icon.png"]);
+      expect(extractFlagList(capturedBinaryArgs, "--candidate-files")).toEqual(["app.py"]);
+      expect(extractFlagList(capturedBinaryArgs, "--oracle-files")).toEqual(["/tmp/oa.py", "/tmp/ob.py"]);
       rmSync(pngPath, { force: true });
 
       // S4: Replay after pending_fix_completed (before build_completed) atomically restores newHeadSha, claims, and gradeRunner!

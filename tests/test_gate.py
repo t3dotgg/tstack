@@ -2310,15 +2310,35 @@ class GateTests(unittest.TestCase):
         subprocess.run(['git', '-C', str(f.work), 'add', 'icon.png'], check=True)
         subprocess.run(['git', '-C', str(f.work), 'commit', '-q', '-m', 'add binary icon'], check=True)
         head = f.head()
+
+        # Binary-only --files with explicit --oracle-files MUST be rejected cleanly (never silently dropped)
+        bad_binary_only = f.gate(
+            'record', 'answer-key', '--grade-mode', 'oracle-grade',
+            '--oracle-a', 'echo oa', '--model-a', 'gpt-6.2-sol',
+            '--oracle-b', 'echo ob', '--model-b', 'gemini-4-neon',
+            '--runner', 'echo cand', '--inputs', str(inputs_file),
+            '--files', 'icon.png', '--oracle-files', str(oa), str(ob),
+            env=env,
+        )
+        self.assertEqual(bad_binary_only.returncode, 2, bad_binary_only.stdout + bad_binary_only.stderr)
+        self.assertEqual(
+            bad_binary_only.stderr.strip(),
+            'gate: --oracle-files requires at least one UTF-8 text file in --files',
+        )
+
         fake_kt.write_text(
             'import json, sys\n'
             'args = sys.argv[1:]\n'
-            'idx = args.index("--oracle-files")\n'
-            f'assert args[idx + 1:idx + 3] == [{str(oa)!r}, {str(ob)!r}], args\n'
-            'fidx = args.index("--files")\n'
-            'assert args[fidx + 1:fidx + 3] == ["app.py", "icon.png"], args\n'
-            'cidx = args.index("--candidate-files")\n'
-            'assert args[cidx + 1:cidx + 2] == ["app.py"] and args[cidx + 2] == "--oracle-files", args\n'
+            'def get_list(flag):\n'
+            '    i = args.index(flag) + 1\n'
+            '    out = []\n'
+            '    while i < len(args) and not args[i].startswith("--"):\n'
+            '        out.append(args[i])\n'
+            '        i += 1\n'
+            '    return out\n'
+            f'assert get_list("--oracle-files") == [{str(oa)!r}, {str(ob)!r}], args\n'
+            'assert get_list("--files") == ["app.py", "icon.png"], args\n'
+            'assert get_list("--candidate-files") == ["app.py"], args\n'
             f'print(json.dumps({{"accepted": True, "commit_sha": {head!r}, "inputs_sha256": "c" * 64, "failing_rules": [], "attempt": 1, "canary_leaked": False}}))\n'
         )
         proc = f.gate(

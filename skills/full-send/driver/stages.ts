@@ -442,8 +442,8 @@ function buildInputGenWrapperSource(
     "                return 2",
     "            layer = str(c.get('layer') or '').strip()",
     "            rule = str(c.get('rule') or '').strip()",
-    "            if not layer or not rule or 'input' not in c:",
-    "                sys.stderr.write('generator case missing layer, rule, or input\\n')",
+    "            if not layer or not rule or not isinstance(c.get('input'), dict):",
+    "                sys.stderr.write('generator case missing layer, rule, or JSON object input\\n')",
     "                return 2",
     "            key = (layer, json.dumps(c['input'], sort_keys=True, separators=(',', ':')))",
     "            if key in key_to_idx:",
@@ -527,9 +527,17 @@ async function smokeTestInputGenWrapper(
     throw new Error("Input generator smoke test returned zero cases.");
   }
   const covered = new Set<string>();
-  for (const c of cases) {
-    if (typeof c === "object" && c !== null && typeof (c as { rule?: unknown }).rule === "string") {
-      covered.add(((c as { rule: string }).rule).trim());
+  for (let i = 0; i < cases.length; i += 1) {
+    const c = cases[i];
+    if (typeof c !== "object" || c === null || Array.isArray(c)) {
+      throw new Error(`Input generator smoke test case #${i} must be a JSON object.`);
+    }
+    const obj = c as { rule?: unknown; input?: unknown };
+    if (typeof obj.input !== "object" || obj.input === null || Array.isArray(obj.input)) {
+      throw new Error(`Input generator smoke test case #${i} 'input' must be a JSON object (required by keytool.py).`);
+    }
+    if (typeof obj.rule === "string") {
+      covered.add(obj.rule.trim());
     }
   }
   const missing = requiredRules.filter((r) => !covered.has(r));

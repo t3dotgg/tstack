@@ -494,6 +494,9 @@ export function validateEntryPointSpec(raw: unknown, path: string, errors: strin
   };
 }
 
+const ALLOWED_PYTHON_LEADING_FLAGS = new Set(["-u", "-B", "-E", "-s", "-S"]);
+const ALLOWED_NODE_LEADING_FLAGS = new Set(["--no-warnings", "--experimental-strip-types"]);
+
 export function validateRunnerDescriptor(raw: unknown, path: string, errors: string[]): RunnerDescriptor | null {
   const obj = asPlainObject(raw, path, ["runtime", "entry", "argv"], errors);
   if (!obj) return null;
@@ -528,25 +531,20 @@ export function validateRunnerDescriptor(raw: unknown, path: string, errors: str
   }
   if (!runtime || !RUNNER_RUNTIME_SET.has(String(runtime)) || !entry) return null;
   const rt = runtime as RunnerRuntime;
-  // Bind executed argv strictly to the verified tracked `entry` path (prevent verifying one file and executing another).
+  // General rule: bind executed argv strictly to the verified tracked `entry` using ONLY explicit operand-free leading flags.
   if (rt === "python3" || rt === "node") {
+    const allowedLeading = rt === "python3" ? ALLOWED_PYTHON_LEADING_FLAGS : ALLOWED_NODE_LEADING_FLAGS;
     if (argv.length > 0) {
-      const forbiddenFlags =
-        rt === "python3"
-          ? new Set(["-c", "-m", "-"])
-          : new Set(["-e", "--eval", "-p", "--print", "-"]);
-      let firstPositional: string | undefined;
-      for (const token of argv) {
-        if (forbiddenFlags.has(token) || (rt === "python3" && (token.startsWith("-c") || token.startsWith("-m")))) {
-          errors.push(`${path}.argv contains forbidden code-execution flag '${token}' for runtime '${rt}'`);
+      let idx = 0;
+      while (idx < argv.length && argv[idx]!.startsWith("-")) {
+        if (!allowedLeading.has(argv[idx]!)) {
+          errors.push(`${path}.argv contains unsupported leading flag '${argv[idx]}' before '${entry}' for runtime '${rt}'`);
           break;
         }
-        if (token.startsWith("-")) continue;
-        firstPositional = token;
-        break;
+        idx += 1;
       }
-      if (firstPositional !== entry) {
-        errors.push(`${path}.argv first script argument must equal ${path}.entry ('${entry}') for runtime '${rt}'`);
+      if (argv[idx] !== entry) {
+        errors.push(`${path}.argv script target must equal ${path}.entry ('${entry}') for runtime '${rt}'`);
       }
     }
   } else if (rt === "bun") {
@@ -562,12 +560,19 @@ export function validateRunnerDescriptor(raw: unknown, path: string, errors: str
     if (argv.length === 0 || argv[0] !== "run") {
       errors.push(`${path}.argv must start with 'run' for runtime 'cargo'`);
     }
-    const mpIdx = argv.indexOf("--manifest-path");
-    if (mpIdx !== -1 && argv[mpIdx + 1] !== entry) {
-      errors.push(`${path}.argv --manifest-path must equal ${path}.entry ('${entry}')`);
-    }
-    if (entry !== "Cargo.toml" && mpIdx === -1) {
-      errors.push(`${path}.argv must include ['--manifest-path', '${entry}'] when entry is not root Cargo.toml`);
+    for (let i = 1; i < argv.length; i += 1) {
+      const tok = argv[i]!;
+      if (tok === "--") break;
+      if (tok === "--manifest-path") {
+        if (argv[i + 1] !== entry) {
+          errors.push(`${path}.argv --manifest-path must equal ${path}.entry ('${entry}')`);
+        }
+        i += 1;
+      } else if (tok.startsWith("--manifest-path=")) {
+        if (tok.slice("--manifest-path=".length) !== entry) {
+          errors.push(`${path}.argv --manifest-path must equal ${path}.entry ('${entry}')`);
+        }
+      }
     }
   } else if (rt === "swift") {
     if (entry === "Package.swift" || entry.endsWith("/Package.swift")) {
@@ -575,12 +580,19 @@ export function validateRunnerDescriptor(raw: unknown, path: string, errors: str
         errors.push(`${path}.argv must start with 'run' for swift package execution`);
       }
       const pkgDir = entry === "Package.swift" ? "." : entry.slice(0, -"/Package.swift".length);
-      const ppIdx = argv.indexOf("--package-path");
-      if (ppIdx !== -1 && argv[ppIdx + 1] !== pkgDir) {
-        errors.push(`${path}.argv --package-path must equal '${pkgDir}' for '${entry}'`);
-      }
-      if (entry !== "Package.swift" && ppIdx === -1) {
-        errors.push(`${path}.argv must include ['--package-path', '${pkgDir}'] when entry is not root Package.swift`);
+      for (let i = 1; i < argv.length; i += 1) {
+        const tok = argv[i]!;
+        if (tok === "--") break;
+        if (tok === "--package-path") {
+          if (argv[i + 1] !== pkgDir) {
+            errors.push(`${path}.argv --package-path must equal '${pkgDir}' for '${entry}'`);
+          }
+          i += 1;
+        } else if (tok.startsWith("--package-path=")) {
+          if (tok.slice("--package-path=".length) !== pkgDir) {
+            errors.push(`${path}.argv --package-path must equal '${pkgDir}' for '${entry}'`);
+          }
+        }
       }
     } else if (entry.endsWith(".swift")) {
       if (argv.length > 0 && argv[0] !== entry) {
@@ -594,21 +606,59 @@ export function validateRunnerDescriptor(raw: unknown, path: string, errors: str
 }
 
 export function runnerDescriptorToExecArgv(desc: RunnerDescriptor): string[] {
-  // Always execute without a shell, bound to the verified `desc.entry`.
+  // General rule: construct execution argv deterministically from verified `(runtime, entry, argv)`.
   if (desc.runtime === "python3" || desc.runtime === "node") {
-    if (desc.argv.length === 0) return [desc.runtime, desc.entry];
-    return [desc.runtime, ...desc.argv];
+    const allowedLeading = desc.runtime === "python3" ? ALLOWED_PYTHON_LEADING_FLAGS : ALLOWED_NODE_LEADING_FLAGS;
+    const leading: string[] = [];
+    let idx = 0;
+    while (idx < desc.argv.length && allowedLeading.has(desc.argv[idx]!)) {
+      leading.push(desc.argv[idx]!);
+      idx += 1;
+    }
+    const rest = desc.argv[idx] === desc.entry ? desc.argv.slice(idx + 1) : desc.argv.slice(idx);
+    return [desc.runtime, ...leading, desc.entry, ...rest];
   }
   if (desc.runtime === "bun") {
     if (desc.argv.length === 0) return ["bun", "run", desc.entry];
-    if (desc.argv[0] === "run" && desc.argv[1] === desc.entry) return ["bun", ...desc.argv];
-    const extra = desc.argv[0] === desc.entry ? desc.argv.slice(1) : desc.argv;
-    return ["bun", desc.entry, ...extra];
+    if (desc.argv[0] === "run" && desc.argv[1] === desc.entry) return ["bun", "run", desc.entry, ...desc.argv.slice(2)];
+    const rest = desc.argv[0] === desc.entry ? desc.argv.slice(1) : desc.argv;
+    return ["bun", desc.entry, ...rest];
+  }
+  if (desc.runtime === "cargo") {
+    const cleaned: string[] = [];
+    let pastDashDash = false;
+    for (let i = 1; i < desc.argv.length; i += 1) {
+      const tok = desc.argv[i]!;
+      if (tok === "--") pastDashDash = true;
+      if (!pastDashDash && tok === "--manifest-path") {
+        i += 1;
+        continue;
+      }
+      if (!pastDashDash && tok.startsWith("--manifest-path=")) continue;
+      cleaned.push(tok);
+    }
+    return ["cargo", "run", "--manifest-path", desc.entry, ...cleaned];
+  }
+  if (desc.runtime === "swift" && (desc.entry === "Package.swift" || desc.entry.endsWith("/Package.swift"))) {
+    const pkgDir = desc.entry === "Package.swift" ? "." : desc.entry.slice(0, -"/Package.swift".length);
+    const cleaned: string[] = [];
+    let pastDashDash = false;
+    for (let i = 1; i < desc.argv.length; i += 1) {
+      const tok = desc.argv[i]!;
+      if (tok === "--") pastDashDash = true;
+      if (!pastDashDash && tok === "--package-path") {
+        i += 1;
+        continue;
+      }
+      if (!pastDashDash && tok.startsWith("--package-path=")) continue;
+      cleaned.push(tok);
+    }
+    return ["swift", "run", "--package-path", pkgDir, ...cleaned];
   }
   if (desc.argv.length === 0) {
     return [desc.runtime, desc.entry];
   }
-  return [desc.runtime, ...desc.argv];
+  return [desc.runtime, desc.entry, ...(desc.argv[0] === desc.entry ? desc.argv.slice(1) : desc.argv)];
 }
 
 function posixShellQuote(arg: string): string {
@@ -648,6 +698,10 @@ function parsePublicFixtures(raw: unknown, path: string, errors: string[]): Publ
       } else {
         try {
           inputVal = JSON.parse(obj.input_json);
+          if (typeof inputVal !== "object" || inputVal === null || Array.isArray(inputVal)) {
+            errors.push(`${path}[${i}].input_json must parse to a JSON object (required by keytool.py)`);
+            inputVal = undefined;
+          }
         } catch (err) {
           errors.push(
             `${path}[${i}].input_json is invalid JSON: ${err instanceof Error ? err.message : String(err)}`,
@@ -655,7 +709,11 @@ function parsePublicFixtures(raw: unknown, path: string, errors: string[]): Publ
         }
       }
     } else if (hasRawInput) {
-      inputVal = obj.input;
+      if (typeof obj.input !== "object" || obj.input === null || Array.isArray(obj.input)) {
+        errors.push(`${path}[${i}].input must be a JSON object (required by keytool.py)`);
+      } else {
+        inputVal = obj.input;
+      }
     } else {
       errors.push(`${path}[${i}] missing required 'input_json' (or 'input')`);
     }

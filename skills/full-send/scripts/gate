@@ -787,8 +787,9 @@ def cmd_record(args: argparse.Namespace) -> int:
                         except UnicodeDecodeError:
                             continue
                         text_candidates.append(rel)
-                    if text_candidates:
-                        grade_cmd += ['--candidate-files', *text_candidates, '--oracle-files', *oracle_files]
+                    if not text_candidates:
+                        die('--oracle-files requires at least one UTF-8 text file in --files')
+                    grade_cmd += ['--candidate-files', *text_candidates, '--oracle-files', *oracle_files]
             grade_cmd += ['--json']
             gproc = run(grade_cmd)
             if gproc.returncode != 0:

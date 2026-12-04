@@ -1673,7 +1673,7 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
     const validOraclePy = [
       "import json, sys",
       "data = json.load(sys.stdin)",
-      "out = [{'ok': True, 'value': int(c['input']) * 2} for c in data['cases']]",
+      "out = [{'ok': True, 'value': int(c['input']['n']) * 2} for c in data['cases']]",
       "print(json.dumps({'status': 'ok', 'results': out}))",
     ].join("\n");
     const makeGenPy = (offset: number) =>
@@ -1683,19 +1683,19 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
         "ap.add_argument('--seed', required=True)",
         "ap.add_argument('--attempt', required=True)",
         "args = ap.parse_args()",
-        `print(json.dumps({'cases': [{'layer': 'core', 'rule': 'R1', 'input': ${offset}}, {'layer': 'core', 'rule': 'R2', 'input': ${offset + 10}}]}))`,
+        `print(json.dumps({'cases': [{'layer': 'core', 'rule': 'R1', 'input': {'n': ${offset}}}, {'layer': 'core', 'rule': 'R2', 'input': {'n': ${offset + 10}}}]}))`,
       ].join("\n");
 
     const entryPointA = {
       kind: "function" as const,
       name: "doubleValue",
       signature: "doubleValue(n: number): number",
-      input_schema: "integer n",
+      input_schema: "{ n: integer }",
       output_schema: "integer 2*n",
     };
     const publicFixtures = [
-      { layer: "core", rule: "R1", input_json: "3" },
-      { layer: "core", rule: "R2", input_json: "7" },
+      { layer: "core", rule: "R1", input_json: '{"n": 3}' },
+      { layer: "core", rule: "R2", input_json: '{"n": 7}' },
     ];
 
     // 1. Agreement path (oracle-grade) -> Phase 4b writes executable scripts in <runDir>/oracles/ (outside repo), smoke-tests them, and replays cleanly.
@@ -1979,27 +1979,27 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
     const validOraclePy = [
       "import json, sys",
       "data = json.load(sys.stdin)",
-      "out = [{'ok': True, 'value': len(str(c['input']))} for c in data['cases']]",
+      "out = [{'ok': True, 'value': len(str(c['input']['text']))} for c in data['cases']]",
       "print(json.dumps({'status': 'ok', 'results': out}))",
     ].join("\n");
-    // S6: Both generators emit identical edge case input="" with DIFFERENT rule tags (R-EMPTY vs R-HEADER) plus distinct cases!
+    // S6: Both generators emit identical edge case input={"text":""} with DIFFERENT rule tags (R-EMPTY vs R-HEADER) plus distinct cases!
     const genCollisionPy = (tagForEmpty: string, uniqueInput: string) =>
       [
         "import argparse, json",
         "ap = argparse.ArgumentParser(); ap.add_argument('--seed'); ap.add_argument('--attempt'); ap.parse_args()",
-        `print(json.dumps({'cases': [{'layer': 'core', 'rule': '${tagForEmpty}', 'input': ''}, {'layer': 'core', 'rule': 'R-EMPTY', 'input': ' '}, {'layer': 'core', 'rule': 'R-HEADER', 'input': '${uniqueInput}'}]}))`,
+        `print(json.dumps({'cases': [{'layer': 'core', 'rule': '${tagForEmpty}', 'input': {'text': ''}}, {'layer': 'core', 'rule': 'R-EMPTY', 'input': {'text': ' '}}, {'layer': 'core', 'rule': 'R-HEADER', 'input': {'text': '${uniqueInput}'}}]}))`,
       ].join("\n");
 
     const entryPoint = {
       kind: "function" as const,
       name: "measureText",
       signature: "measureText(s: string): number",
-      input_schema: "string",
+      input_schema: "{ text: string }",
       output_schema: "integer length",
     };
     const publicFixtures = [
-      { layer: "core", rule: "R-EMPTY", input_json: '""' },
-      { layer: "core", rule: "R-HEADER", input_json: '"a,b"' },
+      { layer: "core", rule: "R-EMPTY", input_json: '{"text": ""}' },
+      { layer: "core", rule: "R-HEADER", input_json: '{"text": "a,b"}' },
     ];
 
     const fake = startFakeT3Server({
@@ -2057,10 +2057,10 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
         cases: Array<{ layer: string; rule: string; input: unknown }>;
       };
       expect(wrapJson.cases).toEqual([
-        { layer: "core", rule: "R-EMPTY", input: "" },
-        { layer: "core", rule: "R-EMPTY", input: " " },
-        { layer: "core", rule: "R-HEADER", input: "a,b" },
-        { layer: "core", rule: "R-HEADER", input: "x,y" },
+        { layer: "core", rule: "R-EMPTY", input: { text: "" } },
+        { layer: "core", rule: "R-EMPTY", input: { text: " " } },
+        { layer: "core", rule: "R-HEADER", input: { text: "a,b" } },
+        { layer: "core", rule: "R-HEADER", input: { text: "x,y" } },
       ]);
 
       // S3: Simulate resuming a run where writer A already completed under a prior brief format (different bytes on disk matching journaled briefSha256).

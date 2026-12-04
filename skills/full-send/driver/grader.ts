@@ -284,9 +284,12 @@ export class KeytoolGrader implements Grader {
       args.push("--files", ...request.trackedFiles);
       if (mode === "oracle-grade" && request.oracleFiles && request.oracleFiles.length > 0) {
         const textCandidates = filterUtf8TextTrackedFiles(request.repoRoot, request.trackedFiles);
-        if (textCandidates.length > 0) {
-          args.push("--candidate-files", ...textCandidates, "--oracle-files", ...request.oracleFiles);
+        if (textCandidates.length === 0) {
+          throw new Error(
+            "KeytoolGrader (oracle-grade) --oracle-files requires at least one UTF-8 text file in trackedFiles.",
+          );
         }
+        args.push("--candidate-files", ...textCandidates, "--oracle-files", ...request.oracleFiles);
       }
     }
     const receiptPath = this.opts.receiptOutDir
@@ -434,27 +437,41 @@ export async function runJsonProtocolCommand(params: {
   }
 
   let timedOut = false;
+  let timeoutResolve: (() => void) | undefined;
+  const timeoutPromise = new Promise<void>((resolve) => {
+    timeoutResolve = resolve;
+  });
   const timer = setTimeout(() => {
     timedOut = true;
     try {
-      proc.kill();
+      proc.kill("SIGTERM");
     } catch {
-      // ignore kill error
+      // ignore
     }
+    setTimeout(() => {
+      try {
+        proc.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+    }, 100);
+    timeoutResolve?.();
   }, timeoutMs);
 
-  let exitCode: number;
+  let exitCode = -1;
   let stdout = "";
   let stderr = "";
   try {
-    const [code, outText, errText] = await Promise.all([
+    const donePromise = Promise.all([
       proc.exited,
       proc.stdout ? new Response(proc.stdout).text() : Promise.resolve(""),
       proc.stderr ? new Response(proc.stderr).text() : Promise.resolve(""),
-    ]);
-    exitCode = code;
-    stdout = outText;
-    stderr = errText;
+    ]).then(([code, outText, errText]) => {
+      exitCode = code;
+      stdout = outText;
+      stderr = errText;
+    });
+    await Promise.race([donePromise, timeoutPromise]);
   } finally {
     clearTimeout(timer);
   }
@@ -563,6 +580,7 @@ export function ensureTypeScriptRunnerWrapper(runDir: string): string {
   const src = [
     "#!/usr/bin/env python3",
     "import os",
+    "import signal",
     "import subprocess",
     "import sys",
     "",
@@ -575,16 +593,24 @@ export function ensureTypeScriptRunnerWrapper(runDir: string): string {
     "    env['PYTHONDONTWRITEBYTECODE'] = '1'",
     "    if os.path.isfile('scripts/tools.py') and os.path.isfile('pnpm-lock.yaml'):",
     "        if not os.path.isdir('node_modules'):",
-    "            inst = subprocess.run([sys.executable, 'scripts/tools.py', 'install'], stdout=sys.stderr, stderr=sys.stderr, env=env)",
-    "            if inst.returncode != 0:",
-    "                return inst.returncode",
+    "            inst = subprocess.Popen([sys.executable, 'scripts/tools.py', 'install'], stdout=sys.stderr, stderr=sys.stderr, env=env, start_new_session=True)",
+    "            def _reap(_sig, _frame):",
+    "                try:",
+    "                    os.killpg(inst.pid, signal.SIGKILL)",
+    "                except OSError:",
+    "                    pass",
+    "                sys.exit(124)",
+    "            signal.signal(signal.SIGTERM, _reap)",
+    "            rc = inst.wait()",
+    "            signal.signal(signal.SIGTERM, signal.SIG_DFL)",
+    "            if rc != 0:",
+    "                return rc",
     "        if argv[0] == 'node':",
     "            np = subprocess.run([sys.executable, 'scripts/tools.py', 'node'], capture_output=True, text=True, env=env)",
     "            node_bin = np.stdout.strip() if np.returncode == 0 else ''",
     "            if node_bin:",
     "                env['PATH'] = os.path.dirname(node_bin) + os.pathsep + env.get('PATH', '')",
-    "    proc = subprocess.run(argv, env=env)",
-    "    return proc.returncode",
+    "    os.execvpe(argv[0], argv, env)",
     "",
     "if __name__ == '__main__':",
     "    sys.exit(main())",
