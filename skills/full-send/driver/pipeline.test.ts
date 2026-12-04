@@ -4409,7 +4409,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       const prClient = new FakePrClient();
       const mergeRunner = makeFakeMerge(prClient);
       const fixFeedbacks: string[] = [];
-      let reviewerSawOwnerRuling = false;
+      let reviewerMsgOnSha2 = "";
       const fake = startFakeT3Server({
         requireRegisteredProject: true,
         outputHandler: (args) => {
@@ -4431,7 +4431,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
           }
           if (title.includes("reviewer")) {
             if (msg.includes(sha2)) {
-              reviewerSawOwnerRuling = msg.includes("Always print plain text errors.");
+              reviewerMsgOnSha2 = msg;
               return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: sha2, findings: [] };
             }
             return {
@@ -4519,9 +4519,33 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         expect(completed.headSha).toBe(sha2);
         expect(completed.merge?.mergeCommitSha).toBe(mergeSha);
         expect(completed.stopResumptions[0]?.answer).toBe("Always print plain text errors.");
-        expect(fixFeedbacks).toHaveLength(1);
-        expect(fixFeedbacks[0]).toContain("Always print plain text errors.");
-        expect(reviewerSawOwnerRuling).toBe(true);
+        expect(fixFeedbacks).toEqual([
+          [
+            "Owner authoritative ruling to unblock review stop (ambiguous_requires_owner):",
+            "",
+            "Always print plain text errors.",
+            "",
+            `Apply this ruling on commit ${sha1} and commit the updated changes.`,
+          ].join("\n"),
+        ]);
+        const revSepIdx = reviewerMsgOnSha2.indexOf("\n---\n");
+        expect(revSepIdx).toBeGreaterThan(-1);
+        const revAfterSep = reviewerMsgOnSha2.slice(revSepIdx + 5);
+        const revHeadingIdx = revAfterSep.indexOf("### Owner Clarification (Authoritative)");
+        expect(revHeadingIdx).toBeGreaterThan(-1);
+        const revRest = revAfterSep.slice(revHeadingIdx);
+        const revNextMatch = revRest.slice(1).match(/\n##+ /u);
+        const revActualSection = (
+          revNextMatch?.index !== undefined ? revRest.slice(0, revNextMatch.index + 1) : revRest
+        ).trim();
+        expect(revActualSection).toBe(
+          [
+            "### Owner Clarification (Authoritative)",
+            "",
+            "The owner provided the following authoritative clarification(s) to resolve earlier stops/ambiguity. Treat these as binding requirements alongside the verbatim user request above:",
+            "1. Always print plain text errors.",
+          ].join("\n"),
+        );
       } finally {
         fake.stop();
       }

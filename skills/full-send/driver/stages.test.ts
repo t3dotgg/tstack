@@ -2339,12 +2339,28 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
         const splitPropBMatch = seenMessages.arbiter!.match(/#### Proposal B\n```json\n([\s\S]*?)\n```/u);
         expect(splitPropAMatch).not.toBeNull();
         expect(splitPropBMatch).not.toBeNull();
-        const splitParsedA = JSON.parse(splitPropAMatch![1]!) as { role: string; status: string };
-        const splitParsedB = JSON.parse(splitPropBMatch![1]!) as { role: string; status: string };
-        expect(splitParsedA.role).toBe("key_writer_a");
-        expect(splitParsedA.status).toBe("no_contract");
-        expect(splitParsedB.role).toBe("key_writer_b");
-        expect(splitParsedB.status).toBe("contract");
+        const splitParsedA = JSON.parse(splitPropAMatch![1]!) as Record<string, unknown>;
+        const splitParsedB = JSON.parse(splitPropBMatch![1]!) as Record<string, unknown>;
+        expect(splitParsedA).toEqual({
+          role: "key_writer_a",
+          status: "no_contract",
+          grade_mode: null,
+          entry_point: null,
+          rules: [],
+          base_runner: null,
+          public_fixtures: [],
+          reason: "Pure README prose edit.",
+        });
+        expect(splitParsedB).toEqual({
+          role: "key_writer_b",
+          status: "contract",
+          grade_mode: "oracle-grade",
+          entry_point: entryPoint,
+          rules: ["R1"],
+          base_runner: null,
+          public_fixtures: [{ layer: "core", rule: "R1", input: { n: 42 } }],
+          reason: "Thought there might be a formatter.",
+        });
 
         // Replay preserves arbitrated skipped_no_contract and skipReason with zero new launches.
         const launchesBeforeReplay = fake.launchedThreads.length;
