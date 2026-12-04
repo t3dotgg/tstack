@@ -3679,15 +3679,27 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
         fake.setThreadState(midEarly.threadId!, { status: "running", itemCount: 4 });
         fake.setThreadState((earlyStall as ThreadStalledError).threadId, { status: "completed", pendingRequestCount: 0 });
         fake.clearFaults();
-        let sawResumedWaitOnOriginalA = false;
+        // Capture writer A's VERY FIRST resumed wait BEFORE forwarding it to prove reattach
+        // targeted A's original thread (never a replacement thread) and ALREADY persisted baseline=4!
+        let firstResumedWaitA: { threadId: string; baselineItemCount: number | undefined } | undefined;
+        const resumedInspectClient: McpToolCaller = {
+          async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
+            const tid = String(args.threadId ?? "");
+            const thread = fake.launchedThreads.find((t) => t.threadId === tid);
+            if (name === "t3_thread_wait" && thread?.title.includes("key_writer_a") && !firstResumedWaitA) {
+              firstResumedWaitA = {
+                threadId: tid,
+                baselineItemCount: replayJournal(env2.runPaths.journalPath).state.checkers[cidAEarly]?.lastItemCount,
+              };
+            }
+            return rawClient.callTool<T>(name, args);
+          },
+        };
         fake.injectFault("t3_thread_wait", {
           kind: "wait_timeout",
           remaining: 1,
           match: (_args, thread) => {
             if (thread?.threadId === midEarly.threadId) {
-              // Verify reattach targeted A's ORIGINAL thread and ALREADY journaled baseline itemCount=4!
-              sawResumedWaitOnOriginalA = true;
-              expect(replayJournal(env2.runPaths.journalPath).state.checkers[cidAEarly]?.lastItemCount).toBe(4);
               // On next poll after this slice, A completes!
               fake.setThreadState(midEarly.threadId!, { status: "completed", itemCount: 5 });
               return true;
@@ -3703,13 +3715,16 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
           expectedRequestSha256: env2.requestSha256,
           lock,
           capabilities: DEFAULT_FAKE_CAPABILITIES,
-          client: rawClient,
+          client: resumedInspectClient,
           waitPollTimeoutMs: 20,
           noProgressTimeoutMs: 60,
           wallTimeoutMs: 200,
           now: () => now2,
         });
-        expect(sawResumedWaitOnOriginalA).toBe(true);
+        expect(firstResumedWaitA).toEqual({
+          threadId: midEarly.threadId!,
+          baselineItemCount: 4,
+        });
         expect(done2.status).toBe("skipped_no_contract");
         expect(replayJournal(env2.runPaths.journalPath).state.checkers[cidAEarly]?.status).toBe("completed");
       } finally {

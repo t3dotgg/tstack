@@ -534,6 +534,8 @@ export function validateModelSelection(
 
 export interface McpToolCaller {
   callTool(name: string, args?: Record<string, unknown>): Promise<Record<string, unknown>>;
+  /** Optional local preflight check (e.g. bearer-token expiry guard) before persisting pre-dispatch journal state. */
+  assertCanCall?(name: string): void;
 }
 
 export interface CreatedT3Project {

@@ -2895,6 +2895,82 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
             });
             expect(resumedAfterPreAbort.clientRequestId).toBe(preAbortCid);
             expect(resumedAfterPreAbort.output).toEqual(validReviewerOut);
+
+            // R9 #1: Token expiry guard rejecting launch locally BEFORE dispatch MUST NOT persist
+            // launchDispatched=true or waitStartedAtMs, so resuming after wallTimeoutMs completes on attempt 1!
+            let tokNow = 71_000;
+            let tokenExpired = false;
+            const tokBrief = assembleBrief({
+              runDir: run.runDir,
+              expectedRequestSha256: run.requestSha256,
+              role: "reviewer",
+              briefId: "fixd-r9-token-expiry-before-dispatch",
+              baseSha,
+              headSha,
+            });
+            const tokCid = "fullsend:fs-fixd-caps:checker:reviewer:fixd-r9-token-expiry-before-dispatch";
+            const tokLaunchesBefore = fakeT3.launchedThreads.length;
+            const tokenGuardedClient: McpToolCaller = {
+              assertCanCall(name) {
+                if (tokenExpired) {
+                  throw new TokenExpiredError(`token expired before ${name}`, { rpcName: name });
+                }
+              },
+              async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
+                if (tokenExpired) {
+                  throw new TokenExpiredError(`token expired before ${name}`, { rpcName: name });
+                }
+                const res = await rawClient.callTool<T>(name, args);
+                if (name === "t3_project_create") {
+                  tokenExpired = true;
+                }
+                return res;
+              },
+            };
+            await expect(
+              runChecker({
+                runId: "fs-fixd-caps",
+                runDir: run.runDir,
+                repoRoot: repoDir,
+                role: "reviewer",
+                commitSha: headSha,
+                baseSha,
+                brief: tokBrief,
+                lock,
+                capabilities: DEFAULT_FAKE_CAPABILITIES,
+                client: tokenGuardedClient,
+                clientRequestId: tokCid,
+                wallTimeoutMs: 120,
+                noProgressTimeoutMs: 60,
+                now: () => tokNow,
+              }),
+            ).rejects.toThrow(TokenExpiredError);
+            expect(fakeT3.launchedThreads.length).toBe(tokLaunchesBefore);
+            const tokMid = replayJournal(run.journalPath).state.checkers[tokCid]!;
+            expect(tokMid.status).toBe("prepared");
+            expect(tokMid.launchDispatched).toBe(false);
+            expect(tokMid.waitStartedAtMs).toBeUndefined();
+
+            // Re-auth and resume 500ms later (> 120ms wallTimeoutMs): completes on attempt 1!
+            tokNow = 71_500;
+            const tokResumed = await runChecker({
+              runId: "fs-fixd-caps",
+              runDir: run.runDir,
+              repoRoot: repoDir,
+              role: "reviewer",
+              commitSha: headSha,
+              baseSha,
+              brief: tokBrief,
+              lock,
+              capabilities: DEFAULT_FAKE_CAPABILITIES,
+              client: rawClient,
+              clientRequestId: tokCid,
+              wallTimeoutMs: 120,
+              noProgressTimeoutMs: 60,
+              now: () => tokNow,
+            });
+            expect(tokResumed.clientRequestId).toBe(tokCid);
+            expect(tokResumed.output).toEqual(validReviewerOut);
           }
 
           // R8 #1: Legacy pre-Fix-D project-bearing checker_prepared record (no launchDispatched / no waitStartedAtMs)

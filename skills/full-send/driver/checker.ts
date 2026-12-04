@@ -1360,6 +1360,8 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
         }
         // Preserve prepared project and checkout until launch supplies a valid threadId and checker_started is journaled.
         retainForResume = true;
+        // Run any local pre-RPC guard (e.g. token expiry check) BEFORE persisting launchDispatched / wall clock!
+        client.assertCanCall?.("t3_thread_launch");
         const preLaunchRec = lookupExistingChecker(journalPath, clientRequestId);
         let dispatchStartMs = preLaunchRec?.waitStartedAtMs;
         let dispatchProgressMs = preLaunchRec?.lastProgressAtMs;
