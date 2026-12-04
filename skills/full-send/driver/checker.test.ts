@@ -2279,6 +2279,56 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
           expect(sampledDelays).toEqual([30, 170, 30, 140, 60]);
         }
 
+        // S1c-backoff (R3 #1): Item added during final polling backoff (reaching no_progress deadline)
+        // MUST be sampled on the next loop iteration before declaring no_progress!
+        {
+          let backoffNow = 76_500;
+          let waitCalls = 0;
+          let readCalls = 0;
+          let itemCount = 1;
+          const res = await waitWithStallDetection(
+            {
+              async callTool(name) {
+                if (name === "t3_thread_wait") {
+                  waitCalls += 1;
+                  if (waitCalls === 1) {
+                    backoffNow += 30;
+                    return { timedOut: true, runId: "r-bo", status: "running" };
+                  }
+                  return { threadId: "t-bo", runId: "r-bo", status: "completed", timedOut: false, output: { ok: "backoff" } };
+                }
+                readCalls += 1;
+                return {
+                  thread: {
+                    status: "running",
+                    latestRunId: "r-bo",
+                    activeRunId: "r-bo",
+                    pendingRequestCount: 0,
+                    itemCount,
+                  },
+                };
+              },
+            },
+            {
+              threadId: "t-bo",
+              pollCapMs: 30,
+              pollBackoffMs: 30,
+              noProgressTimeoutMs: 60,
+              wallTimeoutMs: 200,
+              now: () => backoffNow,
+              sleep: async (ms) => {
+                // Backoff consumes the entire remaining 30ms to reach no_progress deadline (76_560),
+                // and the checker emits item #2 during that backoff!
+                backoffNow += ms;
+                itemCount = 2;
+              },
+            },
+          );
+          expect(res.output).toEqual({ ok: "backoff" });
+          expect(readCalls).toBe(2);
+          expect(waitCalls).toBe(2);
+        }
+
         // S1d (R2 #2): Wall deadline beats stalled_on_approval AND covers paginated verifySingleAcceptedSubmission reads!
         {
           let stallAtWallNow = 77_000;

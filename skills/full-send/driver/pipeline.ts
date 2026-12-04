@@ -57,7 +57,7 @@ import {
   DEFAULT_REVIEWER_MAX_ROUNDS,
   defaultLockPath,
   type LockFile,
-  matchesPreFixDLockDigest,
+  matchesPinnedLockDigest,
 } from "./lock.ts";
 import {
   assertPullRequestIdentity,
@@ -1376,6 +1376,12 @@ function applyStopResumptionInLock(
   return { canResume: true, state: replayJournal(journalPath).state };
 }
 
+function hasPendingCappedCleanup(state: ReplayedRunState): boolean {
+  return Object.values(state.checkers).some(
+    (c) => c.status === "capped" && (!c.interrupted || (!c.cleanedUp && (c.projectId || c.checkoutDir))),
+  );
+}
+
 /**
  * Validates and persists a `stop_resumed` journal event before spawning a detached resume worker,
  * ensuring invalid/insufficient resume flags fail synchronously without detaching and avoiding
@@ -1398,7 +1404,7 @@ export function prepareDetachedResume(
       if (hasResumeInput(resumeInput)) {
         throw new Error(`Run '${runId}' is already 'completed'; cannot apply resume inputs.`);
       }
-      return { ready: false, state: replay.state };
+      return { ready: hasPendingCappedCleanup(replay.state), state: replay.state };
     }
     if (replay.state.status !== "stopped") {
       if (hasResumeInput(resumeInput)) {
@@ -1463,6 +1469,23 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
     if (replay.state.status === "completed") {
       if (hasResumeInput(opts.resumeInput)) {
         throw new Error(`Run '${runId}' is already 'completed'; cannot apply resume inputs.`);
+      }
+      if (hasPendingCappedCleanup(replay.state)) {
+        const effectiveMcpUrl = opts.mcpUrl?.trim() || replay.state.mcpUrl || env.FULLSEND_MCP_URL?.trim();
+        const completedDriverOpts: DriverOptions = {
+          ...opts,
+          ...(effectiveMcpUrl ? { mcpUrl: effectiveMcpUrl } : {}),
+        };
+        const conn = await openMcpClient(completedDriverOpts, stateDir, env);
+        ownedClient = conn.owned;
+        const guardedClient = wrapClientWithPerRpcTokenExpiryGuard(
+          conn.client,
+          conn.tokenClaims,
+          () => opts.nowMs ?? Date.now(),
+          warnWindowMs,
+        );
+        await reconcileAllPendingCappedCheckers(guardedClient, runPaths.journalPath, runId);
+        replay = replayJournal(runPaths.journalPath);
       }
       if (replay.state.reportEmitted?.status !== "completed") {
         const finalReport = buildRunReportFromState(replay.state, runPaths.runDir);
@@ -1598,11 +1621,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         if (!pf.ok) {
           throw new Error(`Resume preflight refused execution: ${pf.errors.join("; ")}`);
         }
-        if (
-          currentState.lockSha256 &&
-          pf.lockSha256 !== currentState.lockSha256 &&
-          !matchesPreFixDLockDigest(pf.lockPath, currentState.lockSha256)
-        ) {
+        if (!matchesPinnedLockDigest(currentState.lockSha256, pf.lockSha256, pf.legacyLockSha256Candidates)) {
           throw new Error(
             `Lock file digest changed since preflight: expected ${currentState.lockSha256}, observed ${pf.lockSha256 ?? "none"}.`,
           );
@@ -2868,10 +2887,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       // authenticate and drain it before any stage cache can bypass `runChecker`.
       {
         const preDrainState = replayJournal(runPaths.journalPath).state;
-        const hasPendingCapped = Object.values(preDrainState.checkers).some(
-          (c) => c.status === "capped" && (!c.interrupted || (!c.cleanedUp && (c.projectId || c.checkoutDir))),
-        );
-        if (hasPendingCapped) {
+        if (hasPendingCappedCleanup(preDrainState)) {
           await ensureMcp(preDrainState.currentStage);
         }
       }
@@ -3767,6 +3783,10 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
 
       // === Stage 14: report & finalize (hash the finalized completed state!) ===
       currentStage = "report";
+      if (hasPendingCappedCleanup(replayJournal(runPaths.journalPath).state)) {
+        const { client } = await ensureMcp("report");
+        await reconcileAllPendingCappedCheckers(client, runPaths.journalPath, runId);
+      }
       await opts.onCheckpoint?.("before_finalize");
       append("transition_completed", "report", `${runId}:report:completed`, { status: "completed" });
       append("run_completed", "report", `${runId}:complete`, {

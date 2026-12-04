@@ -1365,7 +1365,9 @@ export async function waitWithStallDetection(
           await sleep(backoffMs);
         }
       }
-      checkRunawayCaps();
+      // Enforce wall deadline immediately after backoff; let the next loop iteration sample
+      // activity via t3_thread_read before declaring no_progress so items added during backoff count.
+      checkWallCap();
       continue;
     }
 
@@ -1405,7 +1407,7 @@ export async function waitWithStallDetection(
         await sleep(backoffMs);
       }
     }
-    checkRunawayCaps();
+    checkWallCap();
     if (now() >= deadline) {
       throwWaitTimeout();
     }

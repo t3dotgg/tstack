@@ -5801,6 +5801,156 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
           expect([...fake.projects.keys()]).toEqual(["proj-fixd"]);
           const cleanedRec = doneS5.checkers[strandedRec!.clientRequestId]!;
           expect(cleanedRec.cleanedUp).toBe(true);
+
+          // R3 #2 (TOCTOU lock-digest check): swapping lock.json back to matching legacy bytes DURING
+          // preflight's orchestrator_capabilities RPC MUST NOT approve a modified lock that preflight parsed!
+          const toctouDir = join(caseDir, "state-toctou-lock");
+          const tempLockPath = join(caseDir, "toctou-lock.json");
+          const goodLockText = readFileSync(defaultLockPath(), "utf8");
+          const mutatedObj = JSON.parse(goodLockText) as Record<string, unknown>;
+          ((mutatedObj.roles as Record<string, Record<string, unknown>>).reviewer!).timeoutMs = 123_456;
+          writeFileSync(tempLockPath, `${JSON.stringify(mutatedObj, null, 2)}\n`, "utf8");
+          const toctouInit = initializeRun({
+            requestBytes: Buffer.from("TOCTOU lock check.\n", "utf8"),
+            repoRoot: repoDir,
+            repoSlug: "BrettHamlin/tstack",
+            baseSha,
+            baseBranch: "main",
+            proofCommands: ["true"],
+            projectId: "proj-fixd",
+            lockPath: tempLockPath,
+            stateDir: toctouDir,
+            mcpUrl: fake.mcpUrl,
+            mode: "full",
+          });
+          const { appendNextJournalEntry } = await import("./journal.ts");
+          appendNextJournalEntry(toctouInit.runPaths.journalPath, {
+            runId: toctouInit.runId,
+            type: "transition_completed",
+            stage: "preflight",
+            transitionId: `${toctouInit.runId}:preflight:1`,
+            payload: { lockPath: tempLockPath, lockSha256: legacySha },
+          });
+          const toctouClient = {
+            async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
+              if (name === "orchestrator_capabilities") {
+                // Restore the original unmodified lock AFTER preflight already read the mutated lock!
+                writeFileSync(tempLockPath, goodLockText, "utf8");
+              }
+              return rawMcp.callTool<T>(name, args);
+            },
+          };
+          await expect(
+            runPipeline(toctouInit.runId, {
+              stateDir: toctouDir,
+              mcpUrl: fake.mcpUrl,
+              token: fake.token,
+              client: toctouClient,
+              issueFiler: new InMemoryIssueFiler(),
+              prClient: new FakePrClient(),
+              mergeRunner: s5Merge,
+              pushBranch: () => undefined,
+              proofRunner: () => ({ passed: true, commands: ["true"], summary: "ok" }),
+              sweepRunner: () => ({ status: "skipped" as const, reason: "no contract" }),
+              integrityScanner: () => ({ flags: [] }),
+              ciPollIntervalMs: 0,
+            }),
+          ).rejects.toThrow(/Lock file digest changed since preflight/u);
+
+          // R3 #3: A completed run with a still-stranded capped project MUST reconcile and delete that
+          // project when resumed, even though status is already 'completed'!
+          const doneCleanupDir = join(caseDir, "state-completed-capped-cleanup");
+          const donePrClient = new FakePrClient();
+          const doneMerge: MergeRunner = {
+            async mergePr(input) {
+              if (donePrClient.pr) {
+                donePrClient.pr = { ...donePrClient.pr, state: "MERGED", mergeCommitSha: mergeSha };
+              }
+              return { merged: true, mergeCommitSha: mergeSha, method: input.method, alreadyMerged: false };
+            },
+          };
+          let cNow = 1_800_000_000_000;
+          fake.clearFaults();
+          fake.injectFault("t3_thread_wait", {
+            kind: "wait_timeout",
+            remaining: 50,
+            match: (args, thread) => {
+              if (thread?.title.includes("reviewer") && !thread.title.endsWith("-a2")) {
+                cNow += Number(args.timeoutMs ?? 25);
+                return true;
+              }
+              return false;
+            },
+          });
+          const doneInit = initializeRun({
+            requestBytes: Buffer.from("Completed run with deferred capped cleanup.\n", "utf8"),
+            repoRoot: repoDir,
+            repoSlug: "BrettHamlin/tstack",
+            baseSha,
+            baseBranch: "main",
+            proofCommands: ["true"],
+            projectId: "proj-fixd",
+            stateDir: doneCleanupDir,
+            mcpUrl: fake.mcpUrl,
+            mode: "full",
+          });
+          // Fail EVERY delete of attempt 1's reviewer project throughout the initial run so it finishes
+          // 'completed' with attempt 1's project still stranded!
+          let strandedProjId: string | undefined;
+          const persistentDeleteOutageClient = {
+            async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
+              if (name === "t3_project_delete") {
+                const pid = String(args.projectId ?? "");
+                if (
+                  strandedProjId === pid ||
+                  (!strandedProjId && fake.launchedThreads.some((t) => t.projectId === pid && t.title.includes("reviewer") && !t.title.endsWith("-a2")))
+                ) {
+                  strandedProjId = pid;
+                  throw new Error("persistent delete outage during initial run");
+                }
+              }
+              return rawMcp.callTool<T>(name, args);
+            },
+          };
+          const finishedWithLeak = await runPipeline(doneInit.runId, {
+            stateDir: doneCleanupDir,
+            mcpUrl: fake.mcpUrl,
+            token: fake.token,
+            client: persistentDeleteOutageClient,
+            issueFiler: new InMemoryIssueFiler(),
+            prClient: donePrClient,
+            mergeRunner: doneMerge,
+            pushBranch: () => undefined,
+            proofRunner: () => ({ passed: true, commands: ["true"], summary: "ok" }),
+            sweepRunner: () => ({ status: "skipped" as const, reason: "no contract" }),
+            integrityScanner: () => ({ flags: [] }),
+            waitPollTimeoutMs: 25,
+            checkerNoProgressTimeoutMs: 60,
+            checkerWallTimeoutMs: 120,
+            nowMsFn: () => cNow,
+            sleepMsFn: async (ms: number) => {
+              cNow += ms;
+            },
+            ciPollIntervalMs: 0,
+          });
+          expect(finishedWithLeak.status).toBe("completed");
+          expect(strandedProjId).toBeDefined();
+          expect(fake.projects.has(strandedProjId!)).toBe(true);
+          // Resuming the already-completed run MUST reconcile and delete the stranded capped project!
+          const reconciledCompleted = await runPipeline(doneInit.runId, {
+            stateDir: doneCleanupDir,
+            mcpUrl: fake.mcpUrl,
+            token: fake.token,
+            client: rawMcp,
+            issueFiler: new InMemoryIssueFiler(),
+            prClient: donePrClient,
+            mergeRunner: doneMerge,
+            pushBranch: () => undefined,
+            ciPollIntervalMs: 0,
+          });
+          expect(reconciledCompleted.status).toBe("completed");
+          expect(fake.projects.has(strandedProjId!)).toBe(false);
+          expect([...fake.projects.keys()]).toEqual(["proj-fixd"]);
         } finally {
           await rawMcp.close();
         }

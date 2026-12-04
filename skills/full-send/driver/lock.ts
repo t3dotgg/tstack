@@ -262,65 +262,86 @@ export function validateLockCapabilities(
   return errors.length === 0 ? { ok: true } : { ok: false, errors };
 }
 
+export function computePreFixDLockDigestsFromText(rawText: string, parsed: unknown): ReadonlyArray<string> {
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return [];
+  const obj = parsed as Record<string, unknown>;
+  if (!("checkerCaps" in obj)) return [];
+  const candidates = new Set<string>();
+  // 1) Raw-text removal preserving original indentation/line endings/key order.
+  const strippedTrailingComma = rawText.replace(/^[ \t]*"checkerCaps"\s*:\s*\{[^{}]*\}\s*,\r?\n/mu, "");
+  if (strippedTrailingComma !== rawText) candidates.add(strippedTrailingComma);
+  const strippedLeadingComma = rawText.replace(/,\r?\n[ \t]*"checkerCaps"\s*:\s*\{[^{}]*\}(?=\r?\n)/mu, "");
+  if (strippedLeadingComma !== rawText) candidates.add(strippedLeadingComma);
+  // 2) Standard 2-space JSON serialization (with and without trailing newline) and compact JSON.
+  const withoutCaps: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (k !== "checkerCaps") withoutCaps[k] = v;
+  }
+  const pretty = JSON.stringify(withoutCaps, null, 2);
+  candidates.add(`${pretty}\n`);
+  candidates.add(pretty);
+  candidates.add(JSON.stringify(withoutCaps));
+  const digests: string[] = [];
+  for (const candidate of candidates) {
+    digests.push(createHash("sha256").update(Buffer.from(candidate, "utf8")).digest("hex"));
+  }
+  return digests;
+}
+
 export function readLockFileRaw(lockPath = defaultLockPath()): {
   readonly lockPath: string;
   readonly lockSha256: string;
+  readonly legacyLockSha256Candidates: ReadonlyArray<string>;
   readonly parsed: unknown;
 } {
   const bytes = readFileSync(lockPath);
+  const rawText = bytes.toString("utf8");
   const lockSha256 = createHash("sha256").update(bytes).digest("hex");
-  const parsed = JSON.parse(bytes.toString("utf8")) as unknown;
-  return { lockPath, lockSha256, parsed };
+  const parsed = JSON.parse(rawText) as unknown;
+  const legacyLockSha256Candidates = computePreFixDLockDigestsFromText(rawText, parsed);
+  return { lockPath, lockSha256, legacyLockSha256Candidates, parsed };
 }
 
 export function loadLockFile(lockPath = defaultLockPath()): {
   readonly lock: LockFile;
   readonly lockPath: string;
   readonly lockSha256: string;
+  readonly legacyLockSha256Candidates: ReadonlyArray<string>;
 } {
   const raw = readLockFileRaw(lockPath);
   const verdict = validateLockFile(raw.parsed);
   if (!verdict.ok) {
     throw new Error(`Invalid lock file (${lockPath}): ${verdict.errors.join("; ")}`);
   }
-  return { lock: verdict.lock, lockPath: raw.lockPath, lockSha256: raw.lockSha256 };
+  return {
+    lock: verdict.lock,
+    lockPath: raw.lockPath,
+    lockSha256: raw.lockSha256,
+    legacyLockSha256Candidates: raw.legacyLockSha256Candidates,
+  };
 }
 
 /**
  * Upgrade-path digest check for saved runs started before Fix D added `checkerCaps`
  * to version-1 `lock.json`: returns true ONLY when removing the top-level `checkerCaps`
- * field from the current lockfile reproduces the exact recorded SHA-256 digest,
+ * field from the parsed lockfile reproduces the exact recorded SHA-256 digest,
  * preserving full cryptographic pinning of `version` and every role's model/options/timeouts.
  */
 export function matchesPreFixDLockDigest(lockPath: string, expectedLockSha256: string): boolean {
   try {
-    const rawText = readFileSync(lockPath, "utf8");
-    const parsed = JSON.parse(rawText) as unknown;
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return false;
-    const obj = parsed as Record<string, unknown>;
-    if (!("checkerCaps" in obj)) return false;
-    const candidates = new Set<string>();
-    // 1) Raw-text removal preserving original indentation/line endings/key order.
-    const strippedTrailingComma = rawText.replace(/^[ \t]*"checkerCaps"\s*:\s*\{[^{}]*\}\s*,\r?\n/mu, "");
-    if (strippedTrailingComma !== rawText) candidates.add(strippedTrailingComma);
-    const strippedLeadingComma = rawText.replace(/,\r?\n[ \t]*"checkerCaps"\s*:\s*\{[^{}]*\}(?=\r?\n)/mu, "");
-    if (strippedLeadingComma !== rawText) candidates.add(strippedLeadingComma);
-    // 2) Standard 2-space JSON serialization (with and without trailing newline) and compact JSON.
-    const withoutCaps: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(obj)) {
-      if (k !== "checkerCaps") withoutCaps[k] = v;
-    }
-    const pretty = JSON.stringify(withoutCaps, null, 2);
-    candidates.add(`${pretty}\n`);
-    candidates.add(pretty);
-    candidates.add(JSON.stringify(withoutCaps));
-    for (const candidate of candidates) {
-      if (createHash("sha256").update(Buffer.from(candidate, "utf8")).digest("hex") === expectedLockSha256) {
-        return true;
-      }
-    }
-    return false;
+    const raw = readLockFileRaw(lockPath);
+    return raw.legacyLockSha256Candidates.includes(expectedLockSha256);
   } catch {
     return false;
   }
+}
+
+export function matchesPinnedLockDigest(
+  expectedLockSha256: string | undefined,
+  observedLockSha256: string | undefined,
+  legacyCandidates?: ReadonlyArray<string>,
+): boolean {
+  if (!expectedLockSha256) return true;
+  if (observedLockSha256 === expectedLockSha256) return true;
+  return Boolean(legacyCandidates?.includes(expectedLockSha256));
 }
