@@ -1805,8 +1805,30 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
             expect(propBMatch).not.toBeNull();
             const parsedA = JSON.parse(propAMatch![1]!) as Record<string, unknown>;
             const parsedB = JSON.parse(propBMatch![1]!) as Record<string, unknown>;
-            expect(parsedA.entry_point).toEqual(entryPointA);
-            expect(parsedB.entry_point).toEqual(entryPointB);
+            const expectedFixtures = [
+              { layer: "core", rule: "R1", input: { n: 3 } },
+              { layer: "core", rule: "R2", input: { n: 7 } },
+            ];
+            const expectedProposalA = {
+              role: "key_writer_a",
+              grade_mode: "oracle-grade",
+              entry_point: entryPointA,
+              rules: ["R1", "R2"],
+              base_runner: null,
+              public_fixtures: expectedFixtures,
+              reason: "Deterministic transform.",
+            };
+            const expectedProposalB = {
+              role: "key_writer_b",
+              grade_mode: "oracle-grade",
+              entry_point: entryPointB,
+              rules: ["R1", "R2"],
+              base_runner: null,
+              public_fixtures: expectedFixtures,
+              reason: "Deterministic transform.",
+            };
+            expect(parsedA).toEqual(expectedProposalA);
+            expect(parsedB).toEqual(expectedProposalB);
             const canonicalize = (v: unknown): string => {
               if (v === null || typeof v !== "object") return JSON.stringify(v);
               if (Array.isArray(v)) return `[${v.map(canonicalize).join(",")}]`;
@@ -1814,8 +1836,8 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
               return `{${Object.keys(o).sort().map((k) => `${JSON.stringify(k)}:${canonicalize(o[k])}`).join(",")}}`;
             };
             const { createHash } = require("node:crypto") as typeof import("node:crypto");
-            expect(digestAMatch![1]).toBe(createHash("sha256").update(canonicalize(parsedA), "utf8").digest("hex"));
-            expect(digestBMatch![1]).toBe(createHash("sha256").update(canonicalize(parsedB), "utf8").digest("hex"));
+            expect(digestAMatch![1]).toBe(createHash("sha256").update(canonicalize(expectedProposalA), "utf8").digest("hex"));
+            expect(digestBMatch![1]).toBe(createHash("sha256").update(canonicalize(expectedProposalB), "utf8").digest("hex"));
             return {
               ruling: "select_a",
               grade_mode: "oracle-grade",

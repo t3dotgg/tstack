@@ -3580,6 +3580,10 @@ sys.exit(2)
       `#!/usr/bin/env python3
 import hashlib, json, os, shlex, subprocess, sys
 args = sys.argv[1:]
+# Log every invocation on entry (before any assertions) so failed early invocations can never escape the count!
+with open(${JSON.stringify(keytoolLogPath)}, "a") as lf:
+    entry_sha = args[args.index("--commit-sha") + 1] if "--commit-sha" in args else ""
+    lf.write(json.dumps({"event": "entry", "commit_sha": entry_sha}) + "\\n")
 mode = args[0]
 assert mode == "oracle-grade", f"expected oracle-grade, got {mode}"
 def get_one(flag):
@@ -3639,7 +3643,7 @@ expected_results = {"status": "ok", "results": [{"ok": True, "value": 4}, {"ok":
 assert res_a == res_b == res_c == expected_results, f"mismatch: a={res_a} b={res_b} c={res_c}"
 
 with open(${JSON.stringify(keytoolLogPath)}, "a") as lf:
-    lf.write(json.dumps({"commit_sha": commit_sha, "files": files, "oracle_files": oracle_files, "oracle_a": oracle_a, "oracle_b": oracle_b, "cases": cases, "require_rules": require_rules}) + "\\n")
+    lf.write(json.dumps({"event": "completed", "commit_sha": commit_sha, "files": files, "oracle_files": oracle_files, "oracle_a": oracle_a, "oracle_b": oracle_b, "cases": cases, "require_rules": require_rules}) + "\\n")
 
 receipt = {
     "accepted": True,
@@ -3839,22 +3843,25 @@ sys.exit(2)
       expect(finalState.gradePlans?.[fixedHeadSha]?.oracleFiles).toHaveLength(2);
       expect(finalState.gateReceipts?.receipts).toEqual(["proof", "answer-key", "sweep", "integrity", "review"]);
 
-      // Both driver grade stage AND ShellGateRecorder (`gate record answer-key`) ran keytool.py with --oracle-files and --files!
-      const ktCalls = readFileSync(keytoolLogPath, "utf8")
+      // Both driver grade stage AND ShellGateRecorder (`gate record answer-key`) ran keytool.py with --oracle-files and --files, and ZERO failed early invocations occurred!
+      const ktRecords = readFileSync(keytoolLogPath, "utf8")
         .trim()
         .split("\n")
-        .map(
-          (line) =>
-            JSON.parse(line) as {
-              commit_sha: string;
-              files: string[];
-              oracle_files: string[];
-              oracle_a: string;
-              oracle_b: string;
-              cases: Array<{ layer: string; rule: string; input: number }>;
-              require_rules: string;
-            },
-        );
+        .map((line) => JSON.parse(line) as Record<string, unknown>);
+      const ktEntries = ktRecords.filter((r) => r.event === "entry");
+      const ktCalls = ktRecords.filter((r) => r.event === "completed") as Array<{
+        commit_sha: string;
+        files: string[];
+        oracle_files: string[];
+        oracle_a: string;
+        oracle_b: string;
+        cases: Array<{ layer: string; rule: string; input: { n: number } }>;
+        require_rules: string;
+      }>;
+      expect(ktEntries).toEqual([
+        { event: "entry", commit_sha: fixedHeadSha },
+        { event: "entry", commit_sha: fixedHeadSha },
+      ]);
       expect(ktCalls).toHaveLength(2);
       const expectedOracleFiles = [
         join(stateDir, "runs", init.runId, "oracles", "oracle_a.py"),

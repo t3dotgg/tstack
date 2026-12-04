@@ -2281,7 +2281,10 @@ class GateTests(unittest.TestCase):
         # Bare --oracle-files with zero paths MUST be rejected by argparse (nargs='+')
         bare_flag = f.gate('record', 'answer-key', '--skip-reason', 'not allowed', '--oracle-files', env=env)
         self.assertEqual(bare_flag.returncode, 2, bare_flag.stdout + bare_flag.stderr)
-        self.assertIn('error: argument --oracle-files: expected at least one argument', bare_flag.stderr)
+        self.assertEqual(
+            bare_flag.stderr.strip().splitlines()[-1],
+            'gate record answer-key: error: argument --oracle-files: expected at least one argument',
+        )
 
         # --oracle-files without --files MUST be rejected cleanly (never silently dropped)
         bad_no_files = f.gate(
@@ -2358,7 +2361,7 @@ class GateTests(unittest.TestCase):
         latest = after_ak[-1]
         self.assertEqual(latest['head'], head)
         self.assertEqual(latest['inputs_sha256'], 'c' * 64)
-        self.assertEqual(latest['accepted'], True)
+        self.assertIs(latest['accepted'], True)
         self.assertEqual(
             latest['files'],
             {

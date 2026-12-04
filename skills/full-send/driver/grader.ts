@@ -436,6 +436,45 @@ export async function runJsonProtocolCommand(params: {
     };
   }
 
+  const readOwnedStream = (
+    stream: ReadableStream<Uint8Array> | number | null | undefined,
+  ): { readonly promise: Promise<string>; readonly cancel: () => void } => {
+    if (!stream || typeof stream === "number") {
+      return { promise: Promise.resolve(""), cancel: () => undefined };
+    }
+    const reader = stream.getReader();
+    const decoder = new TextDecoder("utf-8");
+    const promise = (async () => {
+      let out = "";
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) out += decoder.decode(value, { stream: true });
+        }
+        out += decoder.decode();
+      } catch {
+        // stream cancelled on timeout
+      } finally {
+        try {
+          reader.releaseLock();
+        } catch {
+          // ignore
+        }
+      }
+      return out;
+    })();
+    return {
+      promise,
+      cancel: () => {
+        void reader.cancel().catch(() => undefined);
+      },
+    };
+  };
+
+  const stdoutReader = readOwnedStream(proc.stdout);
+  const stderrReader = readOwnedStream(proc.stderr);
+
   let timedOut = false;
   let timeoutResolve: (() => void) | undefined;
   const timeoutPromise = new Promise<void>((resolve) => {
@@ -449,9 +488,9 @@ export async function runJsonProtocolCommand(params: {
     } catch {
       // ignore
     }
-    // Close our captured stdout/stderr readers so inherited child pipes cannot keep Bun alive.
-    void (proc.stdout as ReadableStream | null)?.cancel().catch(() => undefined);
-    void (proc.stderr as ReadableStream | null)?.cancel().catch(() => undefined);
+    // Cancel our owned stream readers immediately so inherited child pipes cannot keep Bun alive.
+    stdoutReader.cancel();
+    stderrReader.cancel();
     // Give supervisors (such as starter tools.py) a bounded grace window to reap child sessions on SIGTERM.
     killTimer = setTimeout(() => {
       try {
@@ -472,15 +511,13 @@ export async function runJsonProtocolCommand(params: {
   let stdout = "";
   let stderr = "";
   try {
-    const donePromise = Promise.all([
-      proc.exited,
-      proc.stdout ? new Response(proc.stdout).text().catch(() => "") : Promise.resolve(""),
-      proc.stderr ? new Response(proc.stderr).text().catch(() => "") : Promise.resolve(""),
-    ]).then(([code, outText, errText]) => {
-      exitCode = code;
-      stdout = outText;
-      stderr = errText;
-    });
+    const donePromise = Promise.all([proc.exited, stdoutReader.promise, stderrReader.promise]).then(
+      ([code, outText, errText]) => {
+        exitCode = code;
+        stdout = outText;
+        stderr = errText;
+      },
+    );
     await Promise.race([donePromise, timeoutPromise]);
   } finally {
     clearTimeout(timer);
@@ -604,8 +641,16 @@ export function ensureTypeScriptRunnerWrapper(runDir: string): string {
     "    env['PYTHONDONTWRITEBYTECODE'] = '1'",
     "    if os.path.isfile('scripts/tools.py') and os.path.isfile('pnpm-lock.yaml'):",
     "        if not os.path.isdir('node_modules'):",
+    "            class _Terminated(BaseException):",
+    "                pass",
     "            inst = subprocess.Popen([sys.executable, 'scripts/tools.py', 'install'], stdout=sys.stderr, stderr=sys.stderr, env=env, start_new_session=True)",
-    "            def _reap(_sig, _frame):",
+    "            def _on_term(_sig, _frame):",
+    "                raise _Terminated()",
+    "            signal.signal(signal.SIGTERM, _on_term)",
+    "            try:",
+    "                rc = inst.wait()",
+    "            except _Terminated:",
+    "                signal.signal(signal.SIGTERM, signal.SIG_IGN)",
     "                try:",
     "                    inst.terminate()",
     "                except OSError:",
@@ -622,9 +667,8 @@ export function ensureTypeScriptRunnerWrapper(runDir: string): string {
     "                    except subprocess.TimeoutExpired:",
     "                        pass",
     "                sys.exit(124)",
-    "            signal.signal(signal.SIGTERM, _reap)",
-    "            rc = inst.wait()",
-    "            signal.signal(signal.SIGTERM, signal.SIG_DFL)",
+    "            finally:",
+    "                signal.signal(signal.SIGTERM, signal.SIG_DFL)",
     "            if rc != 0:",
     "                return rc",
     "        if argv[0] == 'node':",
