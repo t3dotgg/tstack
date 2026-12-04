@@ -408,6 +408,15 @@ export async function runDriver(runId: string, opts: DriverOptions = {}): Promis
       });
     };
 
+    if (replay.state.status === "stopped" && replay.state.runStopped) {
+      const stop = replay.state.runStopped;
+      append("stop_resumed", stop.stage, `${runId}:stop-resumed:${stop.stoppedSeq}`, {
+        stopSeq: stop.stoppedSeq,
+        stopReason: stop.stopReason,
+      });
+      replay = replayJournal(runPaths.journalPath);
+    }
+
     const workerStartedAt = new Date().toISOString();
     writeWorkerMeta(runPaths.workerMetaPath, { pid: process.pid, startedAt: workerStartedAt });
     append("worker_started", replay.state.currentStage, `${runId}:worker:${process.pid}`, {

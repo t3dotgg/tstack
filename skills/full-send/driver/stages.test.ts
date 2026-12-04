@@ -342,13 +342,27 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
       }
     }
 
-    // Case 2: Single-writer no_contract (A=no_contract, B=contract AND A=contract, B=no_contract) -> REFUSES skip!
+    // Case 2: Single-writer no_contract (A=no_contract, B=contract AND A=contract, B=no_contract) ->
+    // NEVER unilaterally skips; routes to third-family arbiter (which rules ambiguous here -> key_spec_ambiguous, NOT skipped_no_contract)!
     for (const writerANoContract of [true, false]) {
-      const env = makeTempEnv(`key-single-no-contract-${writerANoContract ? "a" : "b"}`);
+      const ambiguousRequest = "Improve CLI output formatting.\n";
+      const env = makeTempEnv(`key-single-no-contract-${writerANoContract ? "a" : "b"}`, ambiguousRequest);
       const fake = startFakeT3Server({
         requireRegisteredProject: true,
         outputHandler: (args) => {
-          const isA = String(args.title ?? "").includes("key_writer_a");
+          const title = String(args.title ?? "");
+          if (title.includes("arbiter")) {
+            return {
+              ruling: "ambiguous",
+              grade_mode: null,
+              entry_point: null,
+              rules: [],
+              public_fixtures: [],
+              base_runner: null,
+              reason: "Request does not specify concrete output formatting rules or whether behavior changes.",
+            };
+          }
+          const isA = title.includes("key_writer_a");
           const noContract = isA ? writerANoContract : !writerANoContract;
           if (noContract) {
             return {
@@ -380,11 +394,20 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
           client,
         });
 
-        expect(result.status).toBe("key_writer_disagreement");
+        expect(result.status).toBe("key_spec_ambiguous");
         expect(result.status).not.toBe("skipped_no_contract");
-        expect(fake.launchedThreads).toHaveLength(2);
+        expect(
+          fake.launchedThreads.map((t) => ({
+            provider: t.modelSelection?.provider,
+            model: t.modelSelection?.model,
+          })),
+        ).toEqual([
+          { provider: lock.roles.key_writer_a.provider, model: lock.roles.key_writer_a.model },
+          { provider: lock.roles.key_writer_b.provider, model: lock.roles.key_writer_b.model },
+          { provider: lock.roles.arbiter.provider, model: lock.roles.arbiter.model },
+        ]);
         const replayed = replayJournal(env.runPaths.journalPath).state;
-        expect(replayed.keyStage?.decision).toBe("key_writer_disagreement");
+        expect(replayed.keyStage?.decision).toBe("key_spec_ambiguous");
       } finally {
         await client.close();
         fake.stop();
@@ -2191,6 +2214,399 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
       await client.close();
       fake.stop();
       env.cleanup();
+    }
+  });
+
+  test("Fix B: contract vs no-contract rule in briefs, split routed to third-family arbiter (no_contract / contract / ambiguous), and tampered-replay refusal", async () => {
+    const { lock } = loadLockFile();
+    const entryPoint = {
+      kind: "function" as const,
+      name: "formatScore",
+      signature: "formatScore(n: number): string",
+      input_schema: "{ n: number }",
+      output_schema: "string",
+    };
+    const publicFixtures = [{ layer: "core", rule: "R1", input_json: '{"n": 42}' }];
+    const validOraclePy = [
+      "import json, sys",
+      "data = json.load(sys.stdin)",
+      "out = [{'ok': True, 'value': f'score={c[\"input\"][\"n\"]}'} for c in data['cases']]",
+      "print(json.dumps({'status': 'ok', 'results': out}))",
+    ].join("\n");
+    const makeGenPy = (n: number) =>
+      [
+        "import argparse, json",
+        "ap = argparse.ArgumentParser(); ap.add_argument('--seed'); ap.add_argument('--attempt'); ap.parse_args()",
+        `print(json.dumps({'cases': [{'layer': 'core', 'rule': 'R1', 'input': {'n': ${n}}}]}))`,
+      ].join("\n");
+
+    // 1. Contract/no-contract split on a docs-only request -> arbiter rules no_contract -> skipped_no_contract with arbitrated=true and concrete skipReason.
+    {
+      const docsOnlyRequest = "Update README documentation examples only; do not change code behavior.\n";
+      const env = makeTempEnv("fix-b-split-no-contract", docsOnlyRequest);
+      const seenMessages: Record<string, string> = {};
+      const fake = startFakeT3Server({
+        requireRegisteredProject: true,
+        outputHandler: (args) => {
+          const title = String(args.title ?? "");
+          const msg = String(args.message ?? "");
+          if (title.includes("key_writer_a")) {
+            seenMessages.a = msg;
+            return {
+              status: "no_contract",
+              oracle_command: null,
+              rules: [],
+              reason: "Pure README prose edit.",
+            };
+          }
+          if (title.includes("key_writer_b")) {
+            seenMessages.b = msg;
+            return {
+              status: "contract",
+              oracle_command: null,
+              rules: ["R1"],
+              reason: "Thought there might be a formatter.",
+              grade_mode: "oracle-grade",
+              entry_point: entryPoint,
+              base_runner: null,
+              public_fixtures: publicFixtures,
+            };
+          }
+          seenMessages.arbiter = msg;
+          return {
+            ruling: "no_contract",
+            grade_mode: null,
+            entry_point: null,
+            rules: [],
+            public_fixtures: [],
+            base_runner: null,
+            reason: "Request only updates README prose (category 1 docs/prose).",
+          };
+        },
+      });
+      const client = new McpClient({ mcpUrl: fake.mcpUrl, token: fake.token });
+      try {
+        await client.initialize();
+        // Same-family arbiter MUST be rejected BEFORE dispatching any arbiter thread!
+        const sameFamilyArbiterLock: LockFile = {
+          ...lock,
+          roles: { ...lock.roles, arbiter: { ...lock.roles.key_writer_a } },
+        };
+        const badEnv = makeTempEnv("fix-b-split-bad-arbiter", docsOnlyRequest);
+        try {
+          await expect(
+            runKeyStage({
+              runId: badEnv.runPaths.runId,
+              runDir: badEnv.runPaths.runDir,
+              repoRoot: badEnv.repoDir,
+              baseSha: badEnv.repo.baseSha,
+              expectedRequestSha256: badEnv.requestSha256,
+              lock: sameFamilyArbiterLock,
+              capabilities: DEFAULT_FAKE_CAPABILITIES,
+              client,
+            }),
+          ).rejects.toThrow(/Third-family arbiter violation/u);
+          expect(fake.launchedThreads.filter((t) => String(t.title ?? "").includes("arbiter"))).toHaveLength(0);
+        } finally {
+          badEnv.cleanup();
+        }
+
+        const res = await runKeyStage({
+          runId: env.runPaths.runId,
+          runDir: env.runPaths.runDir,
+          repoRoot: env.repoDir,
+          baseSha: env.repo.baseSha,
+          expectedRequestSha256: env.requestSha256,
+          lock,
+          capabilities: DEFAULT_FAKE_CAPABILITIES,
+          client,
+        });
+        expect(res.status).toBe("skipped_no_contract");
+        if (res.status !== "skipped_no_contract") throw new Error("expected skipped_no_contract");
+        const expectedArbitratedSkipReason = `Third-family arbiter (${lock.roles.arbiter.model}) resolved contract/no-contract split as no_contract: Request only updates README prose (category 1 docs/prose).`;
+        expect(res.arbitrated).toBe(true);
+        expect(res.skipReason).toBe(expectedArbitratedSkipReason);
+        const expectedContractRule =
+          '- **Contract vs. no-contract rule:** A change has a contract (`status: "contract"`) if you can name its inputs and expected outputs or observable effects — **even when no entry point exists yet** (in that case, define one in `entry_point`).';
+        const expectedNoContractRule =
+          '- Return `status: "no_contract"` **ONLY** for: (1) docs or prose, (2) pure config or formatting, or (3) one-line edits with no behavior change. Every other behavioral change has a contract.';
+        for (const msg of [seenMessages.a, seenMessages.b, seenMessages.arbiter]) {
+          expect(msg).toContain(expectedContractRule);
+          expect(msg).toContain(expectedNoContractRule);
+        }
+        expect(seenMessages.arbiter).toContain("Key Contract vs. No-Contract Split Arbitration");
+        expect(seenMessages.arbiter).not.toContain("Unverified Builder Claims");
+        const splitPropAMatch = seenMessages.arbiter!.match(/#### Proposal A\n```json\n([\s\S]*?)\n```/u);
+        const splitPropBMatch = seenMessages.arbiter!.match(/#### Proposal B\n```json\n([\s\S]*?)\n```/u);
+        expect(splitPropAMatch).not.toBeNull();
+        expect(splitPropBMatch).not.toBeNull();
+        const splitParsedA = JSON.parse(splitPropAMatch![1]!) as Record<string, unknown>;
+        const splitParsedB = JSON.parse(splitPropBMatch![1]!) as Record<string, unknown>;
+        expect(splitParsedA).toEqual({
+          role: "key_writer_a",
+          status: "no_contract",
+          grade_mode: null,
+          entry_point: null,
+          rules: [],
+          base_runner: null,
+          public_fixtures: [],
+          reason: "Pure README prose edit.",
+        });
+        expect(splitParsedB).toEqual({
+          role: "key_writer_b",
+          status: "contract",
+          grade_mode: "oracle-grade",
+          entry_point: entryPoint,
+          rules: ["R1"],
+          base_runner: null,
+          public_fixtures: [{ layer: "core", rule: "R1", input: { n: 42 } }],
+          reason: "Thought there might be a formatter.",
+        });
+
+        // Replay preserves arbitrated skipped_no_contract and skipReason with zero new launches.
+        const launchesBeforeReplay = fake.launchedThreads.length;
+        const replayed = await runKeyStage({
+          runId: env.runPaths.runId,
+          runDir: env.runPaths.runDir,
+          repoRoot: env.repoDir,
+          baseSha: env.repo.baseSha,
+          expectedRequestSha256: env.requestSha256,
+          lock,
+          capabilities: DEFAULT_FAKE_CAPABILITIES,
+          client,
+        });
+        expect(replayed.status).toBe("skipped_no_contract");
+        if (replayed.status !== "skipped_no_contract") throw new Error("expected replayed skipped_no_contract");
+        expect(replayed.replayed).toBe(true);
+        expect(replayed.arbitrated).toBe(true);
+        expect(replayed.skipReason).toBe(expectedArbitratedSkipReason);
+        expect(fake.launchedThreads).toHaveLength(launchesBeforeReplay);
+      } finally {
+        await client.close();
+        fake.stop();
+        env.cleanup();
+      }
+    }
+
+    // 2. Contract/no-contract split -> arbiter rules select_b (contract) -> locks spec and runs Phase 4b with both writers!
+    {
+      const formatScoreRequest = "Add formatScore(n: number): string returning 'score=<n>'.\n";
+      const env = makeTempEnv("fix-b-split-contract", formatScoreRequest);
+      const fake = startFakeT3Server({
+        requireRegisteredProject: true,
+        outputHandler: (args) => {
+          const title = String(args.title ?? "");
+          const msg = String(args.message ?? "");
+          if (title.includes("arbiter")) {
+            return {
+              ruling: "select_b",
+              grade_mode: "oracle-grade",
+              entry_point: entryPoint,
+              rules: ["R1"],
+              public_fixtures: publicFixtures,
+              base_runner: null,
+              reason: "Request has deterministic input/output behavior even though entry point is new.",
+            };
+          }
+          if (msg.includes("Phase 4b: Executable Oracle")) {
+            return {
+              language: "python3",
+              oracle_source: validOraclePy,
+              input_gen_source: makeGenPy(title.includes("key_writer_a") ? 10 : 20),
+              reason: "oracle after split arbitration",
+            };
+          }
+          if (title.includes("key_writer_a")) {
+            return {
+              status: "no_contract",
+              oracle_command: null,
+              rules: [],
+              reason: "No existing entry point.",
+            };
+          }
+          return {
+            status: "contract",
+            oracle_command: null,
+            rules: ["R1"],
+            reason: "Deterministic formatting contract.",
+            grade_mode: "oracle-grade",
+            entry_point: entryPoint,
+            base_runner: null,
+            public_fixtures: publicFixtures,
+          };
+        },
+      });
+      const client = new McpClient({ mcpUrl: fake.mcpUrl, token: fake.token });
+      try {
+        await client.initialize();
+        const res = await runKeyStage({
+          runId: env.runPaths.runId,
+          runDir: env.runPaths.runDir,
+          repoRoot: env.repoDir,
+          baseSha: env.repo.baseSha,
+          expectedRequestSha256: env.requestSha256,
+          lock,
+          capabilities: DEFAULT_FAKE_CAPABILITIES,
+          client,
+        });
+        expect(res.status).toBe("contract_required");
+        if (res.status !== "contract_required") throw new Error("expected contract_required");
+        expect(res.lockedSpec?.arbitrated).toBe(true);
+        expect(res.lockedSpec?.entryPoint).toEqual(entryPoint);
+        expect(res.oracles).toHaveLength(2);
+        expect(
+          fake.launchedThreads.map((t) => ({
+            clientRequestId: t.clientRequestId,
+            provider: t.modelSelection?.provider,
+            model: t.modelSelection?.model,
+          })),
+        ).toEqual([
+          {
+            clientRequestId: `fullsend:${env.runPaths.runId}:key:key_writer_a:${env.repo.baseSha}`,
+            provider: lock.roles.key_writer_a.provider,
+            model: lock.roles.key_writer_a.model,
+          },
+          {
+            clientRequestId: `fullsend:${env.runPaths.runId}:key:key_writer_b:${env.repo.baseSha}`,
+            provider: lock.roles.key_writer_b.provider,
+            model: lock.roles.key_writer_b.model,
+          },
+          {
+            clientRequestId: `fullsend:${env.runPaths.runId}:key:arbitrate:${env.repo.baseSha}`,
+            provider: lock.roles.arbiter.provider,
+            model: lock.roles.arbiter.model,
+          },
+          {
+            clientRequestId: `fullsend:${env.runPaths.runId}:key:oracle:key_writer_a:${env.repo.baseSha}`,
+            provider: lock.roles.key_writer_a.provider,
+            model: lock.roles.key_writer_a.model,
+          },
+          {
+            clientRequestId: `fullsend:${env.runPaths.runId}:key:oracle:key_writer_b:${env.repo.baseSha}`,
+            provider: lock.roles.key_writer_b.provider,
+            model: lock.roles.key_writer_b.model,
+          },
+        ]);
+      } finally {
+        await client.close();
+        fake.stop();
+        env.cleanup();
+      }
+    }
+
+    // 3. When BOTH key writers agree status='contract' (spec disagreement only), arbiter ruling 'no_contract' is REJECTED!
+    {
+      const formatScoreRequest = "Add formatScore(n: number): string returning 'score=<n>'.\n";
+      const env = makeTempEnv("fix-b-no-drop-unanimous-contract", formatScoreRequest);
+      const fake = startFakeT3Server({
+        requireRegisteredProject: true,
+        outputHandler: (args) => {
+          const title = String(args.title ?? "");
+          if (title.includes("arbiter")) {
+            return {
+              ruling: "no_contract",
+              grade_mode: null,
+              entry_point: null,
+              rules: [],
+              public_fixtures: [],
+              base_runner: null,
+              reason: "Trying to cancel a unanimous contract.",
+            };
+          }
+          return {
+            status: "contract",
+            oracle_command: null,
+            rules: ["R1"],
+            reason: "Deterministic contract.",
+            grade_mode: "oracle-grade",
+            entry_point: title.includes("key_writer_a") ? entryPoint : { ...entryPoint, name: "renderScore" },
+            base_runner: null,
+            public_fixtures: publicFixtures,
+          };
+        },
+      });
+      const client = new McpClient({ mcpUrl: fake.mcpUrl, token: fake.token });
+      try {
+        await client.initialize();
+        await expect(
+          runKeyStage({
+            runId: env.runPaths.runId,
+            runDir: env.runPaths.runDir,
+            repoRoot: env.repoDir,
+            baseSha: env.repo.baseSha,
+            expectedRequestSha256: env.requestSha256,
+            lock,
+            capabilities: DEFAULT_FAKE_CAPABILITIES,
+            client,
+          }),
+        ).rejects.toThrow(/only allowed when key writers split/u);
+      } finally {
+        await client.close();
+        fake.stop();
+        env.cleanup();
+      }
+    }
+
+    // 4. Tampered journal claiming skipped_no_contract on a split WITHOUT arbitrated=true is rejected on replay!
+    {
+      const env = makeTempEnv("fix-b-tampered-split-skip");
+      const { appendNextJournalEntry } = await import("./journal.ts");
+      appendNextJournalEntry(env.runPaths.journalPath, {
+        runId: env.runPaths.runId,
+        type: "key_stage_decided",
+        stage: "key",
+        transitionId: `${env.runPaths.runId}:key:decided`,
+        payload: {
+          decision: "skipped_no_contract",
+          baseSha: env.repo.baseSha,
+          requestSha256: env.requestSha256,
+          keyWriterA: {
+            role: "key_writer_a",
+            family: lock.roles.key_writer_a.family,
+            provider: lock.roles.key_writer_a.provider,
+            model: lock.roles.key_writer_a.model,
+            briefId: "a",
+            briefSha256: "a".repeat(64),
+            status: "no_contract",
+            oracleCommand: null,
+            rules: [],
+            reason: "no contract",
+          },
+          keyWriterB: {
+            role: "key_writer_b",
+            family: lock.roles.key_writer_b.family,
+            provider: lock.roles.key_writer_b.provider,
+            model: lock.roles.key_writer_b.model,
+            briefId: "b",
+            briefSha256: "b".repeat(64),
+            status: "contract",
+            oracleCommand: "python3 ob.py",
+            rules: ["R1"],
+            reason: "contract",
+          },
+        },
+      });
+      const fake = startFakeT3Server({ requireRegisteredProject: true });
+      const client = new McpClient({ mcpUrl: fake.mcpUrl, token: fake.token });
+      try {
+        await client.initialize();
+        await expect(
+          runKeyStage({
+            runId: env.runPaths.runId,
+            runDir: env.runPaths.runDir,
+            repoRoot: env.repoDir,
+            baseSha: env.repo.baseSha,
+            expectedRequestSha256: env.requestSha256,
+            lock,
+            capabilities: DEFAULT_FAKE_CAPABILITIES,
+            client,
+          }),
+        ).rejects.toThrow(/disagrees with writer statuses/u);
+      } finally {
+        await client.close();
+        fake.stop();
+        env.cleanup();
+      }
     }
   });
 });

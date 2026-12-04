@@ -27,7 +27,7 @@ Full-send is orchestrated by the code-controlled driver at `skills/full-send/scr
 | --- | --- | --- |
 | Request capture & issue | Captures verbatim request bytes (`request.txt`, SHA-256) and files/verifies the request issue via `gh` | Reads the verbatim request; never edits `request.txt` or checker briefs |
 | Model lock & auth | Validates `lock.json`, cross-family rules, live T3 capabilities, and T3 bearer token expiry before opening MCP sessions | Never chooses checker models or overrides `lock.json` |
-| Answer-key & grading | Runs two independent cross-family key writers on base commit (requiring self-contained `oracle_command` runnable from the candidate repo root); skips grading **only** if both independently return `no_contract`; grades with `KeytoolGrader` (`keytool.py`) locked to `head_sha` and returns **rule IDs only** on failure | Implements the change and fixes failing rule IDs; never requests an answer-key skip |
+| Answer-key & grading | Runs two independent cross-family key writers on base commit using the strict contract vs. no-contract rule; routes contract/no-contract or spec splits to the third-family arbiter (never unilaterally skipping); skips grading **only** on unanimous `no_contract` or an arbitrated `no_contract` ruling; grades with `KeytoolGrader` (`keytool.py`) locked to `head_sha` and returns **rule IDs only** on failure | Implements the change and fixes failing rule IDs; never requests an answer-key skip |
 | Proof, sweep & integrity | Runs fixed base-commit proof commands inside a clean detached checkout at `head_sha`, checks `checkpoints.json` `sweep_paths` (executing `gate record sweep` when `--sweep-dir` and `--sweep-new-cmd` are configured), and runs `test-integrity/scan.py` (in a clean detached clone at `head_sha`) + cross-family judge when flags appear | Produces commits on a dedicated feature branch (never `main`, `master`, base, or the remote default branch) and labelled `claims` (treated as unverified by checkers); never weakens tests or fakes receipts |
 | Review & disputes | Runs cross-family reviewer in a separate detached clone (bounded by `lock.json`'s `roles.reviewer.maxRounds`, default 3) and third-family arbiter on disputed blockers; carries forward verified settled dismissals only while file blobs are byte-for-byte unchanged | Replies to every finding with structured `fix` / `dispute` / `decline`; never declines a blocker, closes a blocker itself, or re-disputes an upheld blocker on the same head commit |
 | PR, CI wait, receipts & merge | Verifies approved review on exact `head_sha`, checks remote default branch and PR ownership before pushing `<head_sha>:refs/heads/<branch>` to `origin`, opens/updates the PR idempotently with a journal-built body, waits for CI checks (re-verifying and re-reviewing CI fix commits), records hash-chained `scripts/gate` receipts on the final head, and merges via `scripts/gate merge --method merge` (never `--admin`) | Fixes CI failures when invoked by the driver; never merges directly |
@@ -65,8 +65,16 @@ skills/full-send/scripts/fullsend start ["<request>" | --request-file <path>] \
 skills/full-send/scripts/fullsend status <run-id> [--state-dir <dir>] [--json]
 
 # 4. Crash-safe idempotent resume (defaults to --foreground; automatically uses the run's persisted mode,
-#    proof commands, and grade config without duplicating issues, threads, pending fixes, PRs, or merges)
-skills/full-send/scripts/fullsend resume <run-id> [--detach | --foreground] [--allow-issue-retry] \
+#    proof commands, and grade config without duplicating issues, threads, pending fixes, PRs, or merges).
+#    Every Stop is resumable: pass --answer/--answer-file for owner/ambiguity stops, --extend-limit <N>
+#    for limit stops, or --proof-cmd / --grade-* / --sweep-* for missing-config stops.
+skills/full-send/scripts/fullsend resume <run-id> \
+  [--answer <text> | --answer-file <path>] [--extend-limit <N>] \
+  [--proof-cmd <cmd>...] \
+  [--grade-mode oracle-grade|old-code-grade] [--grade-runner <cmd>] [--grade-base-runner <cmd>] \
+  [--grade-inputs <path> | --grade-input-gen <cmd>] \
+  [--sweep-dir <dir> --sweep-new-cmd <cmd>] \
+  [--detach | --foreground] [--allow-issue-retry] \
   [--state-dir <dir>] [--lock <path>] [--mcp-url <url>] [--project-id <id>] [--json]
 
 # 5. Render the journal-built final report on demand (Markdown by default, or structured JSON with --json)
@@ -89,7 +97,7 @@ In `--mode full`, the driver executes crash-resumable, idempotent stages in orde
 1. **`intake`** — Verifies verbatim `request.txt` digest and `0600` permissions; resolves repo root, repo slug, base SHA, and T3 `projectId`.
 2. **`issue`** — Files the verbatim request as a GitHub issue via `gh` and verifies its body SHA-256 byte-for-byte.
 3. **`preflight`** — Checks `bun`, validates `lock.json` and cross-family constraints, checks T3 bearer token expiry before opening MCP sessions, and validates live T3 `orchestrator_capabilities`.
-4. **`key`** — Runs two independent cross-family answer-key writers (`key_writer_a`, `key_writer_b`) on the base commit with zero builder claims. Any returned `oracle_command` must be self-contained and runnable from the candidate repo root (not dependent on files created only in the ephemeral checker checkout). Disagreement stops for the owner (`key_writer_disagreement`).
+4. **`key`** — Runs two independent cross-family answer-key writers (`key_writer_a`, `key_writer_b`) on the base commit with zero builder claims under the strict contract vs. no-contract rule (a change has a contract if you can name its inputs and expected outputs or observable effects, even when no entry point exists yet; `no_contract` is only for docs/prose, pure config/formatting, or one-line edits with no behavior change). Unanimous `no_contract` skips grading; a contract/no-contract split or entry-point/rule disagreement routes to the third-family `arbiter` (which rules `select_a`/`select_b`/`synthesize`, `no_contract` with rationale on a split, or `ambiguous` -> stops as `key_spec_ambiguous` for owner `--answer`).
 5. **`build`** — Runs the builder thread to produce a dedicated feature branch (never `main`, `master`, `baseBranch`, or `origin`'s default branch), commit `head_sha`, and labelled unverified claims.
 6. **`proof`** — Runs fixed base-commit proof commands (`--proof-cmd` or `scripts/check.py` resolved from `baseSha`) inside a clean detached checkout at `head_sha`. If no proof command exists at base and none was configured, stops cleanly (`proof_command_required`). Failures route through a journaled durable `fix -> proof` loop up to the configured limit.
 7. **`grade`** — Skipped **only** when `key` recorded `skipped_no_contract`. Otherwise the driver verifies the builder's tracked runner shim on committed `head_sha`, derives the effective `KeytoolGrader` plan automatically from the locked key and entry point (no `--grade-*` flags required; explicit `--grade-mode`, `--grade-runner`, `--grade-base-runner`, `--grade-inputs`, or `--grade-input-gen` flags remain optional overrides), and validates the strict `keytool.py --json` receipt locked to `head_sha`. Failure sends **rule IDs only** (`failing_rules`) to `fix -> proof`.
@@ -117,17 +125,24 @@ If you are acting as the **builder** inside a driver-managed run:
 
 The driver stops cleanly (`status: "stopped"`, exit code `2`), leaves any opened PR unmerged, records a structured `run_stopped` entry in `journal.jsonl`, and surfaces the exact owner question in `fullsend status` and `fullsend report`.
 
-**Resumable stops** (`fullsend resume <run-id>` reattaches to the saved thread / pending fix without re-counting failures or launching duplicates):
-- **Stalled on approval (`stalled_on_approval`):** `t3_thread_wait` timed out and `t3_thread_read` reported `pendingRequestCount > 0` or `status === "waiting"`. Approve or answer the pending prompt in T3 Code, then run `fullsend resume <run-id>`.
-- **Wait timeout (`wait_timeout`, full mode):** A T3 thread wait timed out without a pending approval prompt; inspect the thread and run `fullsend resume <run-id>`. (In `--mode skeleton`, a non-approval wait timeout exits `1` as `failed` and remains resumable via `fullsend resume`.)
-- **GitHub approval required (`approval_required`):** `gate merge` reported a missing required GitHub approval (`reviewDecision REVIEW_REQUIRED`). Approve the PR on GitHub, then run `fullsend resume <run-id>`.
-- **Token expired mid-run (`token_expired`):** The active T3 bearer token expired before an MCP RPC (preserving any in-progress checker thread and detached checkout). Re-authenticate headless T3 credentials, then run `fullsend resume <run-id>`.
+**Every Stop is resumable** through `fullsend resume <run-id>` (each resumption records a durable `stop_resumed` journal entry tied to the stop's sequence number without re-running completed stages or duplicating side effects):
 
-**Terminal stops** (calling `fullsend resume` returns the saved `stopped` state unchanged; resolve the issue or supply missing config and start a new run):
-- **Answer-key disagreement (`key_writer_disagreement`):** Cross-family key writers disagreed on `contract` vs. `no_contract`.
-- **Ambiguity requiring owner (`ambiguous_requires_owner`):** The third-family arbiter ruled `ambiguous` without satisfying **all three** auto-decide conditions: (1) `precedent_establishes_reading: true` with a structured `{ kind, reference, behavior }` citation, (2) `reversible: true`, and (3) two distinct model families agree.
-- **Missing required CLI verification config:** `proof_command_required`, `grade_config_required`, or `sweep_adapter_required`.
-- **Hard round or fix limits reached:** `review_round_limit_reached` (bounded by `lock.json`'s `roles.reviewer.maxRounds`, default 3), `proof_fix_limit_reached`, `grade_fix_limit_reached`, `sweep_fix_limit_reached`, `integrity_fix_limit_reached`, `ci_fix_limit_reached`, or `ci_wait_timeout`.
+- **Transient / external stops (resume bare with `fullsend resume <run-id>`):**
+  - `stalled_on_approval`: approve or answer the pending prompt in T3 Code, then run `fullsend resume <run-id>`.
+  - `wait_timeout` (full mode): inspect the thread and run `fullsend resume <run-id>`. (In `--mode skeleton`, a non-approval wait timeout exits `1` as `failed` and remains resumable via `fullsend resume`.)
+  - `approval_required`: approve the PR on GitHub, then run `fullsend resume <run-id>`.
+  - `token_expired`: re-authenticate headless T3 credentials, then run `fullsend resume <run-id>`.
+  - `ci_wait_timeout` / `github_api_error`: retry CI polling and merge via `fullsend resume <run-id>`.
+- **Ambiguity / owner-decision stops (resume with `--answer "<decision>"` or `--answer-file <path>`):**
+  - `key_spec_ambiguous` (and legacy `key_writer_disagreement`): re-runs the `key` stage with the owner's authoritative clarification appended after the brief separator (leaving `request.txt` unchanged).
+  - `ambiguous_requires_owner`, `no_fixes_for_changes_verdict`: records the owner's ruling, applies it via a durable builder fix, re-verifies, and runs follow-up review with the owner's ruling in context.
+- **Missing configuration stops (resume with the missing config flags):**
+  - `proof_command_required`: resume with `--proof-cmd "<command>"`.
+  - `grade_config_required`: resume with `--grade-runner`, `--grade-mode`, `--grade-base-runner`, `--grade-inputs` / `--grade-input-gen` (or `--answer`).
+  - `sweep_adapter_required`: resume with `--sweep-dir <dir> --sweep-new-cmd "<cmd>"`.
+- **Round or fix limit stops (resume with `--extend-limit <N>` and/or `--answer "<guidance>"`):**
+  - `review_round_limit_reached`, `proof_fix_limit_reached`, `grade_fix_limit_reached`, `sweep_fix_limit_reached`, `integrity_fix_limit_reached`, `ci_fix_limit_reached`, and `fix_proof_failed`: extends the stage's budget by `N` (or applies the owner's `--answer` and grants at least 1 follow-up round) and continues from the stopped head without double-counting prior failures.
+- Calling bare `fullsend resume <run-id>` without the required `--answer`, `--extend-limit`, or config flag leaves the run `stopped` (exit `2`) with the exact owner question intact.
 
 ## `"Decisions made for you"` Provenance
 
