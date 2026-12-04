@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, wri
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_FAKE_CAPABILITIES, startFakeT3Server } from "./fake_t3.ts";
+import { mergeRawCasesWithPython } from "./grader.ts";
 import {
   captureRequestVerbatim,
   parseJournalFile,
@@ -4352,7 +4353,7 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
         // AND preserved distinct `1` vs `1.0` JSON literals verbatim in the arbiter prompt!
         expect(arbiterPromptFloat).toContain(expectedFloatDid);
         expect(arbiterPromptFloat).toContain('"expected_a": 1,');
-        expect(arbiterPromptFloat).toContain('"expected_b": 1.0');
+        expect(arbiterPromptFloat).toMatch(/"expected_b": 1\.0(?=\r?\n\s*\})/u);
         expect(arbiterPromptFloat).toContain('"input": {"x":1.0}');
         expect(res.lockedSpec?.oracleResolutions).toEqual({ [expectedFloatDid]: "B" });
         expect(statSync(res.lockedSpec!.resolutionsPath!).mode & 0o777).toBe(0o600);
@@ -4363,25 +4364,37 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
       }
     }
 
-    // 2. Sol R2 #4: A's generator failure on pass 1 MUST NOT consume B's repair turn when B's oracle fails on seeded draw on pass 2!
+    // 2. Sol R2 #4 & R3 #4: A's repair must NOT consume B's repair turn, including when a shared post-dedup coverage failure hits after A already repaired!
     {
       const env = makeTempEnv("fix-i-r2-per-author-repair-budget", "Return x.\n");
+      const twoRuleSpec = {
+        ...specOutput,
+        rules: ["R1", "R2"],
+        public_fixtures: [
+          { layer: "unit", rule: "R1", input_json: JSON.stringify({ x: 1 }) },
+          { layer: "unit", rule: "R2", input_json: JSON.stringify({ x: 2 }) },
+        ],
+      };
       const genABad = "import sys\nsys.stderr.write('genA broke\\n'); sys.exit(2)\n";
-      const genGood = [
+      // After A repairs, A emits x=9 for R1 and x=10 for R1 — colliding with B's ONLY R2 case (x=9) so post-dedup drops R2!
+      const genACollide = [
         "import argparse, json",
         "ap = argparse.ArgumentParser(); ap.add_argument('--seed', required=True); ap.add_argument('--attempt', required=True); ap.parse_args()",
         "print(json.dumps({'cases': [{'layer': 'unit', 'rule': 'R1', 'input': {'x': 9}}]}))",
       ].join("\n");
+      const genBInitial = [
+        "import argparse, json",
+        "ap = argparse.ArgumentParser(); ap.add_argument('--seed', required=True); ap.add_argument('--attempt', required=True); ap.parse_args()",
+        "print(json.dumps({'cases': [{'layer': 'unit', 'rule': 'R2', 'input': {'x': 9}}]}))",
+      ].join("\n");
+      const genBRepaired = [
+        "import argparse, json",
+        "ap = argparse.ArgumentParser(); ap.add_argument('--seed', required=True); ap.add_argument('--attempt', required=True); ap.parse_args()",
+        "print(json.dumps({'cases': [{'layer': 'unit', 'rule': 'R2', 'input': {'x': 12}}]}))",
+      ].join("\n");
       const oracleOk = [
         "import json, sys",
         "cases = json.loads(sys.stdin.read())['cases']",
-        "print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': c['input']['x']} for c in cases]}))",
-      ].join("\n");
-      // Oracle B passes smoke (x=2) but crashes on seeded draw (x=9)!
-      const oracleBSeedCrash = [
-        "import json, sys",
-        "cases = json.loads(sys.stdin.read())['cases']",
-        "if any(c['input']['x'] == 9 for c in cases): sys.exit(3)",
         "print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': c['input']['x']} for c in cases]}))",
       ].join("\n");
       let repairedA = 0;
@@ -4394,18 +4407,18 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
           if (msg.includes("Protocol Validation Failure")) {
             if (title.includes("key_writer_a")) {
               repairedA += 1;
-              return { language: "python3", oracle_source: oracleOk, input_gen_source: genGood, reason: "fixed A gen" };
+              return { language: "python3", oracle_source: oracleOk, input_gen_source: genACollide, reason: "fixed A gen" };
             }
             repairedB += 1;
-            return { language: "python3", oracle_source: oracleOk, input_gen_source: genGood, reason: "fixed B oracle" };
+            return { language: "python3", oracle_source: oracleOk, input_gen_source: genBRepaired, reason: "resolved collision in B gen" };
           }
           if (msg.includes("Phase 4b: Executable Oracle")) {
             if (title.includes("key_writer_a")) {
               return { language: "python3", oracle_source: oracleOk, input_gen_source: genABad, reason: "init A" };
             }
-            return { language: "python3", oracle_source: oracleBSeedCrash, input_gen_source: genGood, reason: "init B" };
+            return { language: "python3", oracle_source: oracleOk, input_gen_source: genBInitial, reason: "init B" };
           }
-          return specOutput;
+          return twoRuleSpec;
         },
       });
       const client = new McpClient({ mcpUrl: fake.mcpUrl, token: fake.token });
@@ -4432,7 +4445,27 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
       }
     }
 
-    // 3. Sol F7 & R2 #6 + Integrity REPLACE: Stuck generator holding inherited pipes via grandchild terminates its ENTIRE process tree cleanly!
+    // 3. Sol R3 #3: Cross-draw dedup MUST preserve distinct (layer, rule, canonical input) triples across draws!
+    {
+      const draw1 = JSON.stringify([{ layer: "unit", rule: "R1", input: { x: 7 } }]);
+      const draw2 = JSON.stringify([{ layer: "unit", rule: "R2", input: { x: 7 } }]);
+      const merged = await mergeRawCasesWithPython({
+        draws: [
+          { seed: "s1", sources: [draw1], includeInMerged: true },
+          { seed: "s2", sources: [draw2], includeInMerged: true },
+        ],
+        requiredRules: [],
+      });
+      expect(merged.ok).toBe(true);
+      if (!merged.ok) throw new Error("expected ok");
+      const mergedCases = JSON.parse(merged.casesJson) as Array<{ layer: string; rule: string; input: { x: number } }>;
+      expect(mergedCases).toEqual([
+        { layer: "unit", rule: "R1", input: { x: 7 } },
+        { layer: "unit", rule: "R2", input: { x: 7 } },
+      ]);
+    }
+
+    // 4. Sol F7, R2 #6 & R3 #5: Leader exits on SIGTERM while grandchild IGNORES SIGTERM -> process-group SIGKILL MUST still kill grandchild (ESRCH)!
     {
       const tmp = mkdtempSync(join(tmpdir(), "fix-i-stuck-gen-"));
       try {
@@ -4441,31 +4474,31 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
         writeFileSync(
           stuckGen,
           [
-            "import subprocess, time",
-            "p = subprocess.Popen(['sleep', '30'])",
-            `open(${JSON.stringify(grandchildPidFile)}, 'w').write(str(p.pid))`,
+            "import subprocess, sys, time",
+            `grandchild_code = "import signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); open(sys.argv[1], 'w').write(str(__import__('os').getpid())); time.sleep(30)"`,
+            `subprocess.Popen([sys.executable, '-c', grandchild_code, ${JSON.stringify(grandchildPidFile)}])`,
             "time.sleep(30)",
           ].join("\n") + "\n",
           "utf8",
         );
         const t0 = Date.now();
-        const res = await validateSingleInputGenerator("python3", stuckGen, "smoke:g0", 1, 200);
+        const res = await validateSingleInputGenerator("python3", stuckGen, "smoke:g0", 1, 350);
         const elapsed = Date.now() - t0;
         expect(res).toEqual({
           ok: false,
-          reason: `Input generator (python3 ${stuckGen}) timed out after 200ms (seed=smoke:g0).`,
+          reason: `Input generator (python3 ${stuckGen}) timed out after 350ms (seed=smoke:g0).`,
         });
         expect(elapsed).toBeLessThan(3_500);
-        // Verify grandchild holding inherited pipes was killed by process-group termination!
+        // Verify grandchild that ignored SIGTERM was killed by process-group SIGKILL (exact ESRCH)!
         const grandchildPid = Number(readFileSync(grandchildPidFile, "utf8").trim());
         expect(Number.isInteger(grandchildPid) && grandchildPid > 0).toBe(true);
-        let grandchildAlive = true;
+        let probeErr: NodeJS.ErrnoException | undefined;
         try {
           process.kill(grandchildPid, 0);
-        } catch {
-          grandchildAlive = false;
+        } catch (err) {
+          probeErr = err as NodeJS.ErrnoException;
         }
-        expect(grandchildAlive).toBe(false);
+        expect(probeErr?.code).toBe("ESRCH");
       } finally {
         rmSync(tmp, { recursive: true, force: true });
       }

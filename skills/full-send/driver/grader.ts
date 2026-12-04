@@ -648,6 +648,15 @@ export async function runSubprocessWithTimeout(params: {
       }
     };
 
+    const isProcessGroupAlive = (pid: number): boolean => {
+      try {
+        process.kill(-pid, 0);
+        return true;
+      } catch (err) {
+        return (err as NodeJS.ErrnoException).code === "EPERM";
+      }
+    };
+
     const finish = (result: SubprocessTimeoutResult): void => {
       if (settled) return;
       settled = true;
@@ -683,6 +692,12 @@ export async function runSubprocessWithTimeout(params: {
 
     child.once("close", (code) => {
       exitCode = typeof code === "number" ? code : -1;
+      const pid = child.pid;
+      if (timedOut && useProcessGroup && typeof pid === "number" && pid > 0 && isProcessGroupAlive(pid)) {
+        // Leader exited after SIGTERM, but descendants in the process group are still running (e.g. ignoring SIGTERM).
+        // Keep the escalation timer active so SIGKILL terminates the entire process group.
+        return;
+      }
       finish({ spawned: true, timedOut, exitCode, stdout, stderr });
     });
 
@@ -691,14 +706,40 @@ export async function runSubprocessWithTimeout(params: {
       signalTree("SIGTERM");
       child.stdout?.destroy();
       child.stderr?.destroy();
-      killTimer = setTimeout(() => {
-        signalTree("SIGKILL");
-        // Allow brief reaping tick before resolving so SIGKILL is delivered to the entire process group.
-        const settleTimer = setTimeout(() => {
+      const pid = child.pid;
+      if (!useProcessGroup || typeof pid !== "number" || pid <= 0) {
+        killTimer = setTimeout(() => {
+          signalTree("SIGKILL");
+          const settleTimer = setTimeout(() => {
+            finish({ spawned: true, timedOut: true, exitCode: -1, stdout, stderr });
+          }, 50);
+          settleTimer.unref?.();
+        }, killGraceMs);
+        killTimer.unref?.();
+        return;
+      }
+      const deadline = Date.now() + killGraceMs;
+      let sigkillSent = false;
+      let sigkillDeadline = 0;
+      const pollCleanup = (): void => {
+        if (settled) return;
+        if (!isProcessGroupAlive(pid)) {
           finish({ spawned: true, timedOut: true, exitCode: -1, stdout, stderr });
-        }, 50);
-        settleTimer.unref?.();
-      }, killGraceMs);
+          return;
+        }
+        const now = Date.now();
+        if (!sigkillSent && now >= deadline) {
+          sigkillSent = true;
+          signalTree("SIGKILL");
+          sigkillDeadline = now + 500;
+        } else if (sigkillSent && now >= sigkillDeadline) {
+          finish({ spawned: true, timedOut: true, exitCode: -1, stdout, stderr });
+          return;
+        }
+        killTimer = setTimeout(pollCleanup, 25);
+        killTimer.unref?.();
+      };
+      killTimer = setTimeout(pollCleanup, 25);
       killTimer.unref?.();
     }, timeoutMs);
   });
@@ -892,7 +933,7 @@ export async function mergeRawCasesWithPython(params: {
     "        missing_by_draw.append({'seed': d['seed'], 'missing': missing})",
     "    if d.get('include_in_merged', True):",
     "        for c in draw_merged:",
-    "            gkey = (c['layer'], canon(c['input']))",
+    "            gkey = (c['layer'], c['rule'], canon(c['input']))",
     "            if gkey in seen_global:",
     "                continue",
     "            seen_global.add(gkey)",
@@ -903,14 +944,14 @@ export async function mergeRawCasesWithPython(params: {
     "pub_json = req.get('public_fixtures_json')",
     "if pub_json:",
     "    for c in parse_cases(pub_json):",
-    "        gkey = (c['layer'], canon(c['input']))",
+    "        gkey = (c['layer'], c['rule'], canon(c['input']))",
     "        if gkey in seen_global:",
     "            continue",
     "        seen_global.add(gkey)",
     "        all_cases.append(c)",
     "for raw_src in (req.get('raw_sources') or []):",
     "    for c in parse_cases(raw_src):",
-    "        gkey = (c['layer'], canon(c['input']))",
+    "        gkey = (c['layer'], c['rule'], canon(c['input']))",
     "        if gkey in seen_global:",
     "            continue",
     "        seen_global.add(gkey)",

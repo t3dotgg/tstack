@@ -2258,14 +2258,23 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                 lockedOracleACmd &&
                 lockedOracleBCmd
               ) {
+                const rawDisagreementCasesJson = `[${activeReport.disagreements
+                  .map((d) => {
+                    const rawInput = d.input_json ?? JSON.stringify(d.input);
+                    return `{"layer":${JSON.stringify(d.layer)},"rule":${JSON.stringify(d.rule_a)},"input":${rawInput}}`;
+                  })
+                  .join(",")}]`;
                 const rawValidationSources: string[] = [
                   JSON.stringify(lockedSpec.publicFixtures),
-                  JSON.stringify(
-                    activeReport.disagreements.map((d) => ({ layer: d.layer, rule: d.rule_a, input: d.input })),
-                  ),
+                  rawDisagreementCasesJson,
                 ];
-                if (effectiveInputsPath && existsSync(effectiveInputsPath)) {
-                  rawValidationSources.push(readFileSync(effectiveInputsPath, "utf8"));
+                let fullDrawReplayErr: string | undefined;
+                if (effectiveInputsPath) {
+                  if (!existsSync(effectiveInputsPath)) {
+                    fullDrawReplayErr = `Locked grade inputs file is missing for grade-repair validation: ${effectiveInputsPath}`;
+                  } else {
+                    rawValidationSources.push(readFileSync(effectiveInputsPath, "utf8"));
+                  }
                 } else if (effectiveInputGen) {
                   const fullDraw = await drawSeededInputCasesFromCommand(
                     effectiveInputGen,
@@ -2274,11 +2283,36 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                     requiredRules,
                     repoRoot,
                   );
-                  if (fullDraw.ok) {
+                  if (!fullDraw.ok) {
+                    fullDrawReplayErr = `Failed to replay pinned grade draw (seed=${activeReport.drawSeed}, attempt=${attempt}) via ${effectiveInputGen}: ${fullDraw.reason}`;
+                  } else {
                     rawValidationSources.push(fullDraw.rawStdout);
                   }
                 }
+                if (fullDrawReplayErr) {
+                  return {
+                    ok: false,
+                    stoppedState: stopRun("grade", "key_oracle_protocol_failed", fullDrawReplayErr, {
+                      headSha,
+                      drawSeed: activeReport.drawSeed,
+                      disagreementIds: activeReport.disagreements.map((d) => d.id),
+                      error: fullDrawReplayErr,
+                    }),
+                  };
+                }
                 const mergedValidation = await mergeRawCasesWithPython({ rawSources: rawValidationSources });
+                if (!mergedValidation.ok) {
+                  const mergeErr = `Failed to assemble full grade-repair validation batch (seed=${activeReport.drawSeed}, attempt=${attempt}): ${mergedValidation.reason}`;
+                  return {
+                    ok: false,
+                    stoppedState: stopRun("grade", "key_oracle_protocol_failed", mergeErr, {
+                      headSha,
+                      drawSeed: activeReport.drawSeed,
+                      disagreementIds: activeReport.disagreements.map((d) => d.id),
+                      error: mergeErr,
+                    }),
+                  };
+                }
                 const validationCases: PublicFixtureCase[] = [
                   ...lockedSpec.publicFixtures,
                   ...activeReport.disagreements.map((d) => ({ layer: d.layer, rule: d.rule_a, input: d.input })),
@@ -2301,12 +2335,8 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                   lockedSpec,
                   disagreements: activeReport.disagreements,
                   validationCases,
-                  ...(mergedValidation.ok
-                    ? {
-                        validationPayloadJson: mergedValidation.runnerPayloadJson,
-                        validationExpectedCount: mergedValidation.caseCount,
-                      }
-                    : {}),
+                  validationPayloadJson: mergedValidation.runnerPayloadJson,
+                  validationExpectedCount: mergedValidation.caseCount,
                   outputPathPrefix: repairPathPrefix,
                   existingOracleA: {
                     language: inferOracleLanguageFromPath(pathA),

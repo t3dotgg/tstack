@@ -707,8 +707,9 @@ async function drawSeededInputCasesFromArgv(
       reason: `Input generator wrapper emitted invalid JSON (seed=${seed}): ${err instanceof Error ? err.message : String(err)}; stdout=${res.stdout.trim()}`,
     };
   }
-  const rawCases =
-    typeof parsed === "object" && parsed !== null && Array.isArray((parsed as { cases?: unknown }).cases)
+  const rawCases = Array.isArray(parsed)
+    ? parsed
+    : typeof parsed === "object" && parsed !== null && Array.isArray((parsed as { cases?: unknown }).cases)
       ? (parsed as { cases: unknown[] }).cases
       : null;
   if (!rawCases || rawCases.length === 0) {
@@ -2273,6 +2274,7 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
           oracleA: nextOracleA,
           oracleB: nextOracleB,
           wrapperPath: nextWrapperPath,
+          sharedFailure: false,
           errA: errsA.length > 0 ? errsA.join("\n") : undefined,
           errB: errsB.length > 0 ? errsB.join("\n") : undefined,
         };
@@ -2302,6 +2304,7 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
             oracleA: nextOracleA,
             oracleB: nextOracleB,
             wrapperPath: nextWrapperPath,
+            sharedFailure: true,
             errA: covErrsA.join("\n"),
             errB: covErrsB.join("\n"),
           };
@@ -2311,6 +2314,7 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
           oracleA: nextOracleA,
           oracleB: nextOracleB,
           wrapperPath: nextWrapperPath,
+          sharedFailure: true,
           errA: `Failed to merge cross-check cases: ${merged.reason}`,
           errB: `Failed to merge cross-check cases: ${merged.reason}`,
         };
@@ -2342,6 +2346,7 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
           oracleA: nextOracleA,
           oracleB: nextOracleB,
           wrapperPath: nextWrapperPath,
+          sharedFailure: false,
           errA: errsA.length > 0 ? errsA.join("\n") : undefined,
           errB: errsB.length > 0 ? errsB.join("\n") : undefined,
         };
@@ -2359,6 +2364,7 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
     };
 
     // Track single-repair eligibility strictly PER AUTHOR so one author's generator failure never consumes the other author's repair turn.
+    // Shared post-dedup coverage failures remain repairable as long as at least one author still has an unused repair turn.
     let repairedProtocolA = false;
     let repairedProtocolB = false;
     let repairPass = 0;
@@ -2368,7 +2374,10 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
       const needB = Boolean(validated.errB);
       const canRepairA = needA && !repairedProtocolA;
       const canRepairB = needB && !repairedProtocolB;
-      if ((needA && !canRepairA) || (needB && !canRepairB) || (!canRepairA && !canRepairB)) {
+      const blocked = validated.sharedFailure
+        ? !canRepairA && !canRepairB
+        : (needA && !canRepairA) || (needB && !canRepairB) || (!canRepairA && !canRepairB);
+      if (blocked) {
         const combined = [validated.errA, validated.errB].filter(Boolean).join("\n");
         return stopKeyProtocolFailed(`Phase 4b protocol validation failed after author repair:\n${combined}`);
       }

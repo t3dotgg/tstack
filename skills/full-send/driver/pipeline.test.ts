@@ -8074,7 +8074,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
     const runnerScript = [
       "import json, sys",
       "cases = json.loads(sys.stdin.read())['cases']",
-      "print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': 'small' if c['input']['x'] < 5 else 'A_GRADE_VAL'} for c in cases]}))",
+      "print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': 'small' if c['input']['x'] < 5 else 'A_REPAIRED_VAL'} for c in cases]}))",
     ].join("\n");
     const headSha = commitFile(repoDir, "runner.py", `${runnerScript}\n`, "add runner shim");
     const mergeSha = "e".repeat(40);
@@ -8110,8 +8110,6 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       "    return [r['value'] for r in json.loads(p.stdout)['results']]",
       "va = run_o(oa)[0]",
       "vb = run_o(ob)[0]",
-      "with open(" + JSON.stringify(keytoolLogPath) + ", 'a') as lf:",
-      "    lf.write(json.dumps({'seed': get_one('--seed'), 'effective_seed': seed, 'resolutions_path': res_path, 'resolutions': resolutions, 'oracle_a': oa, 'oracle_b': ob, 'va': va, 'vb': vb}) + '\\n')",
       "d_id = did(ma, mb, 'unit', canon(cases[0]['input']), 'R1', va, 'R1', vb)",
       "if va != vb and d_id not in resolutions:",
       "    rep = {",
@@ -8127,8 +8125,12 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       "        'disagreements': [{'id': d_id, 'layer': 'unit', 'rule_a': 'R1', 'rule_b': 'R1', 'input': {'x': 99}, 'expected_a': va, 'expected_b': vb}],",
       "    }",
       "    print(json.dumps(rep))",
+      "    with open(" + JSON.stringify(keytoolLogPath) + ", 'a') as lf:",
+      "        lf.write(json.dumps({'exit_code': 3, 'disagreement_id': d_id, 'seed': get_one('--seed'), 'effective_seed': seed, 'resolutions_path': res_path, 'resolutions': resolutions, 'oracle_a': oa, 'oracle_b': ob, 'va': va, 'vb': vb}) + '\\n')",
       "    sys.exit(3)",
       "print(json.dumps({'accepted': True, 'commit_sha': sha, 'inputs_sha256': 'a' * 64, 'key_sha256': 'b' * 64, 'failing_rules': [], 'canary_leaked': False}))",
+      "with open(" + JSON.stringify(keytoolLogPath) + ", 'a') as lf:",
+      "    lf.write(json.dumps({'exit_code': 0, 'disagreement_id': d_id, 'seed': get_one('--seed'), 'effective_seed': seed, 'resolutions_path': res_path, 'resolutions': resolutions, 'oracle_a': oa, 'oracle_b': ob, 'va': va, 'vb': vb}) + '\\n')",
       "sys.exit(0)",
     ].join("\n");
     writeFileSync(fakeKeytoolPath, `${fakeKeytoolSrc}\n`, "utf8");
@@ -8165,8 +8167,16 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       "cases = json.loads(sys.stdin.read())['cases']",
       "print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': 'small' if c['input']['x'] < 5 else 'B_GRADE_VAL'} for c in cases]}))",
     ].join("\n");
+    // Repaired oracle A emits a distinct value on x=99 so post-repair disagreement ID differs from initialDid!
+    const repairedOracleA = [
+      "# grade-repaired-a",
+      "import json, sys",
+      "cases = json.loads(sys.stdin.read())['cases']",
+      "print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': 'small' if c['input']['x'] < 5 else 'A_REPAIRED_VAL'} for c in cases]}))",
+    ].join("\n");
+    const repairedOracleB = `# grade-repaired-b\n${oracleB}`;
 
-    const expectedDid = computeOracleDisagreementId({
+    const initialDid = computeOracleDisagreementId({
       modelA: lock.roles.key_writer_a.model,
       modelB: lock.roles.key_writer_b.model,
       layer: "unit",
@@ -8176,17 +8186,26 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       ruleB: "R1",
       expectedB: "B_GRADE_VAL",
     });
+    const repairedDid = computeOracleDisagreementId({
+      modelA: lock.roles.key_writer_a.model,
+      modelB: lock.roles.key_writer_b.model,
+      layer: "unit",
+      input: { x: 99 },
+      ruleA: "R1",
+      expectedA: "A_REPAIRED_VAL",
+      ruleB: "R1",
+      expectedB: "B_GRADE_VAL",
+    });
+    expect(repairedDid).not.toBe(initialDid);
 
-    // Flow: grade exit 3 -> 1 isolated repair (still disagrees) -> arbiter rules ambiguous -> stops cleanly as key_oracle_ambiguous
-    // -> owner resumes with --answer -> arbiter rules pick_a using owner clarification on SAME --seed -> replays with --resolutions -> MERGED!
+    // Flow: grade exit 3 (initialDid) -> 1 isolated repair (repairedDid) -> exact-seed replay (exit 3) -> arbiter rules ambiguous on repairedDid
+    // -> stops cleanly as key_oracle_ambiguous -> owner resumes with --answer -> arbiter rules pick_a on repairedDid on SAME --seed -> replays with --resolutions -> MERGED!
     const stateDir = join(caseDir, "state");
     const repairPromptsA: string[] = [];
     const repairPromptsB: string[] = [];
     const callTimeline: string[] = [];
     let arbiterCallCount = 0;
     let fixRunnerCalls = 0;
-    const repairedOracleA = `# grade-repaired-a\n${oracleA}`;
-    const repairedOracleB = `# grade-repaired-b\n${oracleB}`;
     const fakeT3 = startFakeT3Server({
       requireRegisteredProject: true,
       outputHandler: (args) => {
@@ -8198,16 +8217,20 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
             ? readFileSync(keytoolLogPath, "utf8").trim().split("\n").filter(Boolean).length
             : 0;
           callTimeline.push(`arbiter_${arbiterCallCount}:after_keytool_${invCountNow}`);
+          // Prove arbitration received the COMPLETED post-repair replay's distinct disagreement ID (NOT initialDid)!
+          expect(msg).toContain(repairedDid);
+          expect(msg).toContain("A_REPAIRED_VAL");
+          expect(msg).not.toContain(initialDid);
           if (arbiterCallCount === 1) {
             return {
-              rulings: [{ id: expectedDid, choice: "ambiguous", reason: "Need owner ruling for x=99." }],
+              rulings: [{ id: repairedDid, choice: "ambiguous", reason: "Need owner ruling for x=99." }],
               summary: "Ambiguous at x=99.",
             };
           }
           expect(msg).toContain("Owner Clarification (Authoritative)");
-          expect(msg).toContain("Use A_GRADE_VAL for x >= 5");
+          expect(msg).toContain("Use A_REPAIRED_VAL for x >= 5");
           return {
-            rulings: [{ id: expectedDid, choice: "pick_a", reason: "Owner clarified A_GRADE_VAL." }],
+            rulings: [{ id: repairedDid, choice: "pick_a", reason: "Owner clarified A_REPAIRED_VAL." }],
             summary: "Resolved to A per owner.",
           };
         }
@@ -8290,7 +8313,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       expect(stopped.runStopped?.stopReason).toBe("key_oracle_ambiguous");
       expect(stopped.runStopped?.stage).toBe("grade");
       expect(stopped.runStopped?.drawSeed).toBe("seed-grade-42");
-      expect(stopped.runStopped?.disagreementIds).toEqual([expectedDid]);
+      expect(stopped.runStopped?.disagreementIds).toEqual([repairedDid]);
       expect(parseJournalFile(init.runPaths.journalPath).entries.some((e) => e.type === "run_failed")).toBe(false);
       // Verify strict author isolation on grade-time repair AND exact-seed replay after repair BEFORE arbitration!
       expect(repairPromptsA.length).toBe(1);
@@ -8302,6 +8325,8 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       expect(stopped.pinnedGradeDraws?.[`${headSha}:1`]).toBe("seed-grade-42");
 
       type LoggedKeytoolCall = {
+        exit_code: number;
+        disagreement_id: string;
         seed: string;
         resolutions_path: string;
         resolutions: Record<string, string>;
@@ -8321,9 +8346,13 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         .split("\n")
         .map((line) => JSON.parse(line) as LoggedKeytoolCall);
       expect(preResumeInvocations.length).toBe(2);
+      expect(preResumeInvocations[0]!.exit_code).toBe(3);
+      expect(preResumeInvocations[0]!.disagreement_id).toBe(initialDid);
       expect(preResumeInvocations[0]!.seed).toBe("");
       expect(preResumeInvocations[0]!.oracle_a).toBe(`python3 ${lockedOracleAPath}`);
       expect(preResumeInvocations[0]!.oracle_b).toBe(`python3 ${lockedOracleBPath}`);
+      expect(preResumeInvocations[1]!.exit_code).toBe(3);
+      expect(preResumeInvocations[1]!.disagreement_id).toBe(repairedDid);
       expect(preResumeInvocations[1]!.seed).toBe("seed-grade-42");
       expect(preResumeInvocations[1]!.resolutions).toEqual({});
       expect(preResumeInvocations[1]!.oracle_a).toBe(`python3 ${repairAPath0}`);
@@ -8338,7 +8367,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
 
       // Simulate detached resume: prepareDetachedResume consumes the stop BEFORE runPipeline starts -> pinnedGradeDraws MUST preserve seed-grade-42!
       const detached = prepareDetachedResume(init.runId, stateDir, {
-        answer: "Use A_GRADE_VAL for x >= 5.",
+        answer: "Use A_REPAIRED_VAL for x >= 5.",
       });
       expect(detached.ready).toBe(true);
       expect(detached.state.status).toBe("running");
@@ -8349,50 +8378,60 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       expect(done.status).toBe("completed");
       expect(done.merge?.mergeCommitSha).toBe(mergeSha);
       expect(fixRunnerCalls).toBe(0);
-      expect(done.oracleDisagreementResolutions).toEqual({ [expectedDid]: "A" });
+      expect(done.oracleDisagreementResolutions).toEqual({ [repairedDid]: "A" });
       expect(parseJournalFile(init.runPaths.journalPath).entries.some((e) => e.type === "run_failed")).toBe(false);
 
       const invocations = readFileSync(keytoolLogPath, "utf8")
         .trim()
         .split("\n")
         .map((line) => JSON.parse(line) as LoggedKeytoolCall);
-      // Exact 6-call sequence with verified oracle paths and arbiter positions:
-      // [0] initial locked exit 3 -> repair -> [1] repaired replay exit 3 -> arbiter_1 -> detached resume ->
-      // [2] resumed pinned-seed exit 3 -> repair -> [3] repaired replay exit 3 -> arbiter_2 ->
-      // [4] post-arbiter repaired+resolutions pass -> [5] real ShellGateRecorder -> real gate pass!
+      // Exact 6-call sequence with verified oracle paths, exit codes, disagreement IDs, and arbiter positions:
+      // [0] initial locked exit 3 (initialDid) -> repair -> [1] repaired replay exit 3 (repairedDid) -> arbiter_1 -> detached resume ->
+      // [2] resumed pinned-seed exit 3 (initialDid) -> repair -> [3] repaired replay exit 3 (repairedDid) -> arbiter_2 ->
+      // [4] post-arbiter repaired+resolutions pass (exit 0) -> [5] real ShellGateRecorder -> real gate pass (exit 0)!
       expect(invocations.length).toBe(6);
       expect(callTimeline).toEqual(["arbiter_1:after_keytool_2", "arbiter_2:after_keytool_4"]);
+      expect(invocations[2]!.exit_code).toBe(3);
+      expect(invocations[2]!.disagreement_id).toBe(initialDid);
       expect(invocations[2]!.seed).toBe("seed-grade-42");
       expect(invocations[2]!.oracle_a).toBe(`python3 ${lockedOracleAPath}`);
       expect(invocations[2]!.oracle_b).toBe(`python3 ${lockedOracleBPath}`);
+      expect(invocations[3]!.exit_code).toBe(3);
+      expect(invocations[3]!.disagreement_id).toBe(repairedDid);
       expect(invocations[3]!.seed).toBe("seed-grade-42");
       expect(invocations[3]!.oracle_a).toBe(`python3 ${repairAPathR1}`);
       expect(invocations[3]!.oracle_b).toBe(`python3 ${repairBPathR1}`);
+      expect(invocations[4]!.exit_code).toBe(0);
       expect(invocations[4]!.seed).toBe("seed-grade-42");
       expect(invocations[4]!.oracle_a).toBe(`python3 ${repairAPathR1}`);
       expect(invocations[4]!.oracle_b).toBe(`python3 ${repairBPathR1}`);
-      expect(invocations[4]!.resolutions).toEqual({ [expectedDid]: "A" });
+      expect(invocations[4]!.resolutions).toEqual({ [repairedDid]: "A" });
       // Real ShellGateRecorder -> real skills/full-send/scripts/gate passed exact post-repair oracles, --seed, and --resolutions!
       const gateCall = invocations[5]!;
+      expect(gateCall.exit_code).toBe(0);
       expect(gateCall.seed).toBe("seed-grade-42");
       expect(gateCall.oracle_a).toBe(`python3 ${repairAPathR1}`);
       expect(gateCall.oracle_b).toBe(`python3 ${repairBPathR1}`);
-      expect(gateCall.resolutions).toEqual({ [expectedDid]: "A" });
+      expect(gateCall.resolutions).toEqual({ [repairedDid]: "A" });
       expect(done.gateReceipts?.receipts).toEqual(["proof", "answer-key", "sweep", "integrity", "review"]);
 
-      // Sol R2 F1: Legacy `--grade-mode grade` MUST reject `--resolutions` and `--seed` immediately!
-      const badResGate = Bun.spawnSync(
-        ["python3", REAL_GATE_PATH, "record", "answer-key", "--key", "missing.json", "--runner", "true", "--resolutions", "missing-res.json"],
-        { cwd: repoDir, env: fakeGateEnv, stdout: "pipe", stderr: "pipe" },
-      );
-      expect(badResGate.exitCode).not.toBe(0);
-      expect(badResGate.stderr.toString("utf8")).toContain("--resolutions is only valid with --grade-mode oracle-grade");
-      const badSeedGate = Bun.spawnSync(
-        ["python3", REAL_GATE_PATH, "record", "answer-key", "--key", "missing.json", "--runner", "true", "--seed", "s1"],
-        { cwd: repoDir, env: fakeGateEnv, stdout: "pipe", stderr: "pipe" },
-      );
-      expect(badSeedGate.exitCode).not.toBe(0);
-      expect(badSeedGate.stderr.toString("utf8")).toContain("--seed is only valid with --grade-mode oracle-grade or old-code-grade");
+      // Sol R2 F1 & R3 #1: Legacy `--grade-mode grade` MUST reject `--resolutions` and `--seed` immediately (including empty values)!
+      for (const badResVal of ["missing-res.json", ""]) {
+        const badResGate = Bun.spawnSync(
+          ["python3", REAL_GATE_PATH, "record", "answer-key", "--key", "missing.json", "--runner", "true", "--resolutions", badResVal],
+          { cwd: repoDir, env: fakeGateEnv, stdout: "pipe", stderr: "pipe" },
+        );
+        expect(badResGate.exitCode).not.toBe(0);
+        expect(badResGate.stderr.toString("utf8")).toContain("--resolutions is only valid with --grade-mode oracle-grade");
+      }
+      for (const badSeedVal of ["s1", ""]) {
+        const badSeedGate = Bun.spawnSync(
+          ["python3", REAL_GATE_PATH, "record", "answer-key", "--key", "missing.json", "--runner", "true", "--seed", badSeedVal],
+          { cwd: repoDir, env: fakeGateEnv, stdout: "pipe", stderr: "pipe" },
+        );
+        expect(badSeedGate.exitCode).not.toBe(0);
+        expect(badSeedGate.stderr.toString("utf8")).toContain("--seed is only valid with --grade-mode oracle-grade or old-code-grade");
+      }
     } finally {
       fakeT3.stop();
     }
