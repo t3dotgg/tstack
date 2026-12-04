@@ -1975,7 +1975,7 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
             client,
             ...(gradeModeOverride ? { gradeModeOverride } : {}),
           });
-          return { res, launches: fake.launchedThreads.length };
+          return { res, launches: fake.launchedThreads.length, runDir: subEnv.runPaths.runDir };
         } finally {
           await client.close();
           fake.stop();
@@ -1989,7 +1989,7 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
         if (kept.res.status !== "contract_required") throw new Error("expected contract_required");
         expect(kept.res.lockedSpec?.gradeMode).toBe("old-code-grade");
         expect(kept.res.lockedSpec?.baseRunner?.entry).toBe("scripts/base_runner.py");
-        expect(kept.res.lockedSpec?.inputGenCommand).toContain("input-gen-wrapper.py");
+        expect(kept.res.lockedSpec?.inputGenCommand).toBe(`python3 ${join(kept.runDir, "oracles", "input-gen-wrapper.py")}`);
         expect(kept.launches).toBe(3); // 2 Phase 4a + 1 Phase 4b generator
 
         // S2: explicit --grade-mode oracle-grade overrides working old-code-grade BEFORE Phase 4b and produces both oracles!
@@ -2086,9 +2086,9 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
       expect(res.status).toBe("contract_required");
       if (res.status !== "contract_required") throw new Error("expected contract_required");
       expect(res.lockedSpec?.rules).toEqual(["R-EMPTY", "R-HEADER"]);
-      expect(res.lockedSpec?.inputGenCommand).toContain("input-gen-wrapper.py");
-      // Execute the generated wrapper directly and assert the exact merged cases from BOTH generators!
       const wrapperPath = join(env.runPaths.runDir, "oracles", "input-gen-wrapper.py");
+      expect(res.lockedSpec?.inputGenCommand).toBe(`python3 ${wrapperPath}`);
+      // Execute the generated wrapper directly and assert the exact merged cases from BOTH generators!
       const wrapProc = Bun.spawnSync(["python3", wrapperPath, "--seed", "test-seed", "--attempt", "1"], {
         stdout: "pipe",
         stderr: "pipe",
