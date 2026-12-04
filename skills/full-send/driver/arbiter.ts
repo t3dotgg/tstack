@@ -506,6 +506,10 @@ export interface RunArbiterParams {
   readonly client: McpToolCaller;
   readonly timeoutMs?: number;
   readonly waitPollTimeoutMs?: number;
+  readonly noProgressTimeoutMs?: number;
+  readonly wallTimeoutMs?: number;
+  readonly now?: () => number;
+  readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly runtimeMode?: "approval-required" | "auto";
 }
 
@@ -593,6 +597,10 @@ export async function runArbiter(params: RunArbiterParams): Promise<RunArbiterRe
     clientRequestId,
     timeoutMs: params.timeoutMs,
     waitPollTimeoutMs: params.waitPollTimeoutMs,
+    noProgressTimeoutMs: params.noProgressTimeoutMs,
+    wallTimeoutMs: params.wallTimeoutMs,
+    now: params.now,
+    sleep: params.sleep,
     runtimeMode: params.runtimeMode,
   });
 
@@ -616,7 +624,7 @@ export async function runArbiter(params: RunArbiterParams): Promise<RunArbiterRe
       reviewerFamily: families.reviewerFamily,
       briefId: brief.briefId,
       briefSha256: brief.briefSha256,
-      clientRequestId,
+      clientRequestId: checked.clientRequestId,
       ruling: checked.output.ruling,
       agreesWith: checked.output.agrees_with,
       precedentEstablishesReading: checked.output.precedent_establishes_reading,
@@ -642,7 +650,7 @@ export async function runArbiter(params: RunArbiterParams): Promise<RunArbiterRe
     reviewerFamily: families.reviewerFamily,
     briefId: brief.briefId,
     briefSha256: brief.briefSha256,
-    clientRequestId,
+    clientRequestId: checked.clientRequestId,
     ruling: checked.output.ruling,
     agreesWith: checked.output.agrees_with,
     precedentEstablishesReading: checked.output.precedent_establishes_reading,
@@ -744,6 +752,10 @@ export interface ResolveDisputesParams {
   readonly client: McpToolCaller;
   readonly timeoutMs?: number;
   readonly waitPollTimeoutMs?: number;
+  readonly noProgressTimeoutMs?: number;
+  readonly wallTimeoutMs?: number;
+  readonly now?: () => number;
+  readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly runtimeMode?: "approval-required" | "auto";
 }
 
@@ -857,6 +869,10 @@ export async function resolveDisputesWithArbiter(params: ResolveDisputesParams):
         client: params.client,
         timeoutMs: params.timeoutMs,
         waitPollTimeoutMs: params.waitPollTimeoutMs,
+        noProgressTimeoutMs: params.noProgressTimeoutMs,
+        wallTimeoutMs: params.wallTimeoutMs,
+        now: params.now,
+        sleep: params.sleep,
         runtimeMode: params.runtimeMode,
       });
       rulingRecord = ran.rulingRecord;

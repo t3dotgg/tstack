@@ -1950,10 +1950,12 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
         expect(fakeT3.interruptedThreads).toHaveLength(0);
       }
 
-      // Case 2: Attempt 1 stalls with zero new items -> hits no_progress, kills ONLY attempt-1 threadId,
-      // cleans up attempt-1 project+checkout, journals checker_capped, retries ONCE on fresh attempt 2, and succeeds!
+      // Case 2: Attempt 1 stalls with zero new items -> hits no_progress at EXACTLY 60ms of inactivity,
+      // kills ONLY attempt-1 threadId, cleans up attempt-1 project+checkout, journals checker_capped,
+      // retries ONCE on fresh attempt 2, and succeeds!
       {
         let nowMs = 10_000;
+        const interruptTimes: number[] = [];
         const brief = assembleBrief({
           runDir: run.runDir,
           expectedRequestSha256: run.requestSha256,
@@ -1975,6 +1977,9 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
           async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
             if (name === "t3_thread_wait") {
               nowMs += Number(args.timeoutMs ?? 25);
+            }
+            if (name === "t3_thread_interrupt") {
+              interruptTimes.push(nowMs);
             }
             return rawClient.callTool<T>(name, args);
           },
@@ -2001,12 +2006,15 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
         });
         expect(recovered.output).toEqual(validReviewerOut);
         expect(recovered.clientRequestId).toBe(cid2);
+        expect(interruptTimes).toEqual([10_060]);
         const state = replayJournal(run.journalPath).state;
         const rec1 = state.checkers[cid1]!;
         const rec2 = state.checkers[cid2]!;
         expect(rec1.status).toBe("capped");
         expect(rec1.capKind).toBe("no_progress");
         expect(rec1.capAttempt).toBe(1);
+        expect(rec1.capElapsedMs).toBe(60);
+        expect(rec1.capLimitMs).toBe(60);
         expect(rec1.interrupted).toBe(true);
         expect(rec1.cleanedUp).toBe(true);
         expect(existsSync(rec1.checkoutDir!)).toBe(false);
@@ -2028,12 +2036,15 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
         expect(fakeT3.createdProjects.length).toBe(projectsBefore + 2);
       }
 
-      // Case 3: Attempt 1 hits no_progress AND attempt 2 hits wall_timeout (even while emitting new items!) ->
-      // interrupts BOTH own threadIds, cleans up BOTH projects+checkouts, throws CheckerRunawayError,
+      // Case 3: Attempt 1 hits no_progress at EXACTLY 60ms (50_060) AND attempt 2 hits wall_timeout at EXACTLY 120ms (50_180)
+      // even while emitting new items AND without issuing any t3_thread_read at/after the wall deadline (S1)!
+      // Interrupts BOTH own threadIds, cleans up BOTH projects+checkouts, throws CheckerRunawayError,
       // and a subsequent direct call refuses to launch attempt 3!
       {
         let nowMs = 50_000;
         let attempt2Items = 1;
+        const interruptTimes: number[] = [];
+        const attempt2ReadTimes: number[] = [];
         const brief = assembleBrief({
           runDir: run.runDir,
           expectedRequestSha256: run.requestSha256,
@@ -2052,15 +2063,21 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
         });
         const clockClient: McpToolCaller = {
           async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
+            const tid = String(args.threadId ?? "");
+            const rec = fakeT3.launchedThreads.find((t) => t.threadId === tid);
             if (name === "t3_thread_wait") {
               nowMs += Number(args.timeoutMs ?? 25);
-              const tid = String(args.threadId ?? "");
-              const rec = fakeT3.launchedThreads.find((t) => t.threadId === tid);
               // On attempt 2 (-a2), keep incrementing itemCount every poll so ONLY wall_timeout can stop it!
               if (rec?.title.endsWith("-a2")) {
                 attempt2Items += 1;
                 fakeT3.setThreadState(tid, { itemCount: attempt2Items });
               }
+            }
+            if (name === "t3_thread_read" && rec?.title.endsWith("-a2")) {
+              attempt2ReadTimes.push(nowMs);
+            }
+            if (name === "t3_thread_interrupt") {
+              interruptTimes.push(nowMs);
             }
             return rawClient.callTool<T>(name, args);
           },
@@ -2091,6 +2108,11 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
           runawayErr = err;
         }
         expect(runawayErr).toBeInstanceOf(CheckerRunawayError);
+        // Attempt 1 interrupted at exactly 50_000 + 60 = 50_060; Attempt 2 interrupted at exactly 50_060 + 120 = 50_180!
+        expect(interruptTimes).toEqual([50_060, 50_180]);
+        // S1: ZERO t3_thread_read calls started at or after attempt 2's wall deadline (50_180)!
+        expect(attempt2ReadTimes.length).toBeGreaterThan(0);
+        expect(attempt2ReadTimes.every((ts) => ts < 50_180)).toBe(true);
         const re = runawayErr as CheckerRunawayError;
         const state = replayJournal(run.journalPath).state;
         const rec1 = state.checkers[cid1]!;
@@ -2098,11 +2120,15 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
         expect(rec1.status).toBe("capped");
         expect(rec1.capKind).toBe("no_progress");
         expect(rec1.capAttempt).toBe(1);
+        expect(rec1.capElapsedMs).toBe(60);
+        expect(rec1.capLimitMs).toBe(60);
         expect(rec1.cleanedUp).toBe(true);
         expect(existsSync(rec1.checkoutDir!)).toBe(false);
         expect(rec2.status).toBe("capped");
         expect(rec2.capKind).toBe("wall_timeout");
         expect(rec2.capAttempt).toBe(2);
+        expect(rec2.capElapsedMs).toBe(120);
+        expect(rec2.capLimitMs).toBe(120);
         expect(rec2.cleanedUp).toBe(true);
         expect(existsSync(rec2.checkoutDir!)).toBe(false);
         expect(re.role).toBe("reviewer");
@@ -2135,6 +2161,227 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
           }),
         ).rejects.toThrow(CheckerRunawayError);
         expect(fakeT3.launchedThreads.length).toBe(launchesBeforeRecheck);
+      }
+
+      // Case 4 (S1 late-output rejection + S2 crash after interrupt ack + S5 deferred cleanup reconciliation):
+      {
+        // S1: Output returned at/after wall deadline MUST be rejected with CheckerCapExceededError("wall_timeout")!
+        const { CheckerCapExceededError, TokenExpiredError, waitWithStallDetection } = await import("./t3.ts");
+        let lateNow = 70_000;
+        let lateErr: unknown;
+        try {
+          await waitWithStallDetection(
+            {
+              async callTool() {
+                lateNow += 120;
+                return { threadId: "t-late", runId: "r-late", status: "completed", timedOut: false, output: { ok: 1 } };
+              },
+            },
+            { threadId: "t-late", pollCapMs: 120, wallTimeoutMs: 120, now: () => lateNow },
+          );
+        } catch (err) {
+          lateErr = err;
+        }
+        expect(lateErr).toBeInstanceOf(CheckerCapExceededError);
+        expect((lateErr as InstanceType<typeof CheckerCapExceededError>).capKind).toBe("wall_timeout");
+
+        // S1b: Real-clock local deadline enforces wallTimeoutMs even when an in-flight RPC hangs indefinitely!
+        let hungErr: unknown;
+        const hungStart = Date.now();
+        try {
+          await waitWithStallDetection(
+            {
+              callTool() {
+                return new Promise(() => {
+                  // Intentionally never settles
+                });
+              },
+            },
+            { threadId: "t-hung", pollCapMs: 5_000, wallTimeoutMs: 40 },
+          );
+        } catch (err) {
+          hungErr = err;
+        }
+        expect(Date.now() - hungStart).toBeLessThan(1_000);
+        expect(hungErr).toBeInstanceOf(CheckerCapExceededError);
+        expect((hungErr as InstanceType<typeof CheckerCapExceededError>).capKind).toBe("wall_timeout");
+
+        // S2: Crash right after fake server acks t3_thread_interrupt (before post-interrupt journal update) ->
+        // leaves checker_capped(interrupted: false, cleanedUp: false) on disk; resume reconciles attempt 1
+        // as capped + interrupted + cleaned up and runs attempt 2 to completion!
+        let s2Now = 80_000;
+        const s2Brief = assembleBrief({
+          runDir: run.runDir,
+          expectedRequestSha256: run.requestSha256,
+          role: "reviewer",
+          briefId: "fixd-s2-crash-after-interrupt",
+          baseSha,
+          headSha,
+        });
+        const s2Cid1 = "fullsend:fs-fixd-caps:checker:reviewer:fixd-s2-crash-after-interrupt";
+        const s2Cid2 = `${s2Cid1}:cap-retry-2`;
+        fakeT3.injectFault("t3_thread_wait", {
+          kind: "wait_timeout",
+          remaining: 20,
+          match: (_args, thread) =>
+            Boolean(thread?.title.includes("fixd-s2-crash-after-interrupt") && !thread.title.endsWith("-a2")),
+        });
+        let crashedOnInterrupt = false;
+        const crashAfterInterruptClient: McpToolCaller = {
+          async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
+            if (name === "t3_thread_wait") {
+              s2Now += Number(args.timeoutMs ?? 25);
+            }
+            const res = await rawClient.callTool<T>(name, args);
+            if (name === "t3_thread_interrupt" && !crashedOnInterrupt) {
+              crashedOnInterrupt = true;
+              // Abort right after server acks interrupt, BEFORE checker.ts can record interrupted:true or delete project!
+              throw new TokenExpiredError("simulated process abort right after interrupt ack");
+            }
+            return res;
+          },
+        };
+        await expect(
+          runChecker({
+            runId: "fs-fixd-caps",
+            runDir: run.runDir,
+            repoRoot: repoDir,
+            role: "reviewer",
+            commitSha: headSha,
+            baseSha,
+            brief: s2Brief,
+            lock,
+            capabilities: DEFAULT_FAKE_CAPABILITIES,
+            client: crashAfterInterruptClient,
+            clientRequestId: s2Cid1,
+            waitPollTimeoutMs: 25,
+            noProgressTimeoutMs: 60,
+            wallTimeoutMs: 500,
+            now: () => s2Now,
+            sleep: async (ms) => {
+              s2Now += ms;
+            },
+          }),
+        ).rejects.toThrow(TokenExpiredError);
+        const midS2 = replayJournal(run.journalPath).state.checkers[s2Cid1]!;
+        expect(midS2.status).toBe("capped");
+        expect(midS2.interrupted).toBe(false);
+        expect(midS2.cleanedUp).toBe(false);
+        expect(fakeT3.projects.size).toBe(2); // bystander + attempt 1
+
+        // Resume with healthy client: MUST reconcile attempt 1 (interrupt + cleanup) and complete attempt 2!
+        const s2Resumed = await runChecker({
+          runId: "fs-fixd-caps",
+          runDir: run.runDir,
+          repoRoot: repoDir,
+          role: "reviewer",
+          commitSha: headSha,
+          baseSha,
+          brief: s2Brief,
+          lock,
+          capabilities: DEFAULT_FAKE_CAPABILITIES,
+          client: rawClient,
+          clientRequestId: s2Cid1,
+          waitPollTimeoutMs: 25,
+          noProgressTimeoutMs: 60,
+          wallTimeoutMs: 500,
+          now: () => s2Now,
+          sleep: async (ms) => {
+            s2Now += ms;
+          },
+        });
+        expect(s2Resumed.clientRequestId).toBe(s2Cid2);
+        expect(s2Resumed.output).toEqual(validReviewerOut);
+        const afterS2 = replayJournal(run.journalPath).state.checkers[s2Cid1]!;
+        expect(afterS2.status).toBe("capped");
+        expect(afterS2.interrupted).toBe(true);
+        expect(afterS2.cleanedUp).toBe(true);
+        expect([...fakeT3.projects.keys()]).toEqual([bystanderProj.id]);
+
+        // S5: Transient t3_project_delete error on attempt 1 MUST preserve cap metadata on checker_cleanup_deferred
+        // AND reconcile + delete attempt 1's stranded project when replay returns cached attempt 2!
+        let s5Now = 90_000;
+        const s5Brief = assembleBrief({
+          runDir: run.runDir,
+          expectedRequestSha256: run.requestSha256,
+          role: "reviewer",
+          briefId: "fixd-s5-deferred-cap-cleanup",
+          baseSha,
+          headSha,
+        });
+        const s5Cid1 = "fullsend:fs-fixd-caps:checker:reviewer:fixd-s5-deferred-cap-cleanup";
+        const s5Cid2 = `${s5Cid1}:cap-retry-2`;
+        fakeT3.injectFault("t3_thread_wait", {
+          kind: "wait_timeout",
+          remaining: 20,
+          match: (_args, thread) =>
+            Boolean(thread?.title.includes("fixd-s5-deferred-cap-cleanup") && !thread.title.endsWith("-a2")),
+        });
+        let failedFirstDelete = false;
+        const flakyDeleteClient: McpToolCaller = {
+          async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
+            if (name === "t3_thread_wait") {
+              s5Now += Number(args.timeoutMs ?? 25);
+            }
+            if (name === "t3_project_delete" && !failedFirstDelete) {
+              failedFirstDelete = true;
+              throw new Error("transient project delete failure");
+            }
+            return rawClient.callTool<T>(name, args);
+          },
+        };
+        const s5First = await runChecker({
+          runId: "fs-fixd-caps",
+          runDir: run.runDir,
+          repoRoot: repoDir,
+          role: "reviewer",
+          commitSha: headSha,
+          baseSha,
+          brief: s5Brief,
+          lock,
+          capabilities: DEFAULT_FAKE_CAPABILITIES,
+          client: flakyDeleteClient,
+          clientRequestId: s5Cid1,
+          waitPollTimeoutMs: 25,
+          noProgressTimeoutMs: 60,
+          wallTimeoutMs: 500,
+          now: () => s5Now,
+          sleep: async (ms) => {
+            s5Now += ms;
+          },
+        });
+        expect(s5First.clientRequestId).toBe(s5Cid2);
+        // Attempt 1's project is temporarily stranded, AND its cap metadata MUST be intact!
+        expect(fakeT3.projects.size).toBe(2); // bystander + stranded attempt-1
+        const midS5 = replayJournal(run.journalPath).state.checkers[s5Cid1]!;
+        expect(midS5.status).toBe("capped");
+        expect(midS5.capKind).toBe("no_progress");
+        expect(midS5.capAttempt).toBe(1);
+        expect(midS5.capElapsedMs).toBe(60);
+        expect(midS5.capLimitMs).toBe(60);
+        expect(midS5.cleanedUp).toBe(false);
+        expect(midS5.cleanupDeferredError).toBe("transient project delete failure");
+
+        // Replay returns cached attempt 2 AND reconciles + deletes attempt 1's stranded project!
+        const s5Replayed = await runChecker({
+          runId: "fs-fixd-caps",
+          runDir: run.runDir,
+          repoRoot: repoDir,
+          role: "reviewer",
+          commitSha: headSha,
+          baseSha,
+          brief: s5Brief,
+          lock,
+          capabilities: DEFAULT_FAKE_CAPABILITIES,
+          client: rawClient,
+          clientRequestId: s5Cid1,
+        });
+        expect(s5Replayed.reattached).toBe(true);
+        expect(s5Replayed.clientRequestId).toBe(s5Cid2);
+        expect([...fakeT3.projects.keys()]).toEqual([bystanderProj.id]);
+        const afterS5 = replayJournal(run.journalPath).state.checkers[s5Cid1]!;
+        expect(afterS5.cleanedUp).toBe(true);
+        expect(afterS5.cleanupDeferredError).toBeUndefined();
       }
     } finally {
       await rawClient.close();

@@ -208,6 +208,7 @@ export function createIsolatedCheckout(
 type CheckerJournalEvent =
   | "checker_prepared"
   | "checker_started"
+  | "checker_progress"
   | "checker_completed"
   | "checker_failed"
   | "checker_capped"
@@ -890,6 +891,65 @@ export async function cleanupRetainedChecker(
   }
 }
 
+export async function reconcileCappedChecker(
+  client: McpToolCaller,
+  journalPath: string,
+  runId: string,
+  clientRequestId: string,
+): Promise<void> {
+  const rec = lookupExistingChecker(journalPath, clientRequestId);
+  if (!rec || rec.status !== "capped") return;
+  if (!rec.interrupted && rec.threadId && rec.modelSelection) {
+    let interrupted = false;
+    let interruptError: string | undefined;
+    try {
+      await interruptThread(client, {
+        threadId: rec.threadId,
+        stop: true,
+        reason: rec.error ?? "Runaway checker cap reconciliation.",
+        clientRequestId: `${clientRequestId}:interrupt`,
+      });
+      interrupted = true;
+    } catch (intErr) {
+      if (intErr instanceof TokenExpiredError) {
+        throw intErr;
+      }
+      interruptError = intErr instanceof Error ? intErr.message : String(intErr);
+    }
+    appendNextCheckerJournal(journalPath, runId, "checker_capped", clientRequestId, {
+      role: rec.role,
+      briefId: rec.briefId,
+      briefSha256: rec.briefSha256,
+      requestSha256: rec.requestSha256 ?? "",
+      baseSha: rec.baseSha ?? rec.commitSha,
+      commitSha: rec.commitSha,
+      clientRequestId,
+      ...(rec.projectId ? { projectId: rec.projectId } : {}),
+      ...(rec.checkoutDir ? { checkoutDir: rec.checkoutDir } : {}),
+      threadId: rec.threadId,
+      ...(rec.threadRunId ? { threadRunId: rec.threadRunId } : {}),
+      modelSelection: rec.modelSelection,
+      provider: rec.modelSelection.provider,
+      model: rec.modelSelection.model,
+      ...(rec.capAttempt !== undefined ? { attempt: rec.capAttempt } : {}),
+      ...(rec.capKind ? { capKind: rec.capKind } : {}),
+      ...(rec.capElapsedMs !== undefined ? { elapsedMs: rec.capElapsedMs } : {}),
+      ...(rec.capLimitMs !== undefined ? { capMs: rec.capLimitMs } : {}),
+      interrupted,
+      ...(interruptError ? { interruptError } : {}),
+      error: rec.error ?? "checker capped",
+    });
+  }
+  const refreshed = lookupExistingChecker(journalPath, clientRequestId);
+  if (refreshed && !refreshed.cleanedUp && (refreshed.projectId || refreshed.checkoutDir)) {
+    try {
+      await cleanupRetainedChecker(client, journalPath, runId, clientRequestId);
+    } catch {
+      // Deferred cleanup failure is already journaled; do not mask primary outcome.
+    }
+  }
+}
+
 export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRole[R]>(
   params: RunCheckerParams<R, Out>,
 ): Promise<RunCheckerResult<R, Out>> {
@@ -1008,13 +1068,31 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
     };
   };
 
-  // Reuse any already-completed result across prior cycles/attempts (e.g., sibling already finished before runaway stop).
+  const cyclePrefixFor = (c: number): string => (c === 0 ? baseClientRequestId : `${baseClientRequestId}:resumed-${c}`);
+
+  const reconcileAllCappedForBaseCid = async (): Promise<void> => {
+    const cur = readCheckerJournalState(journalPath);
+    if (!cur) return;
+    for (let c = 0; c <= runawayResumptions; c += 1) {
+      const pfx = cyclePrefixFor(c);
+      for (const candidateCid of [pfx, `${pfx}:cap-retry-2`]) {
+        const rec = cur.checkers[candidateCid];
+        if (rec?.status === "capped" && (!rec.interrupted || !rec.cleanedUp)) {
+          await reconcileCappedChecker(client, journalPath, params.runId, candidateCid);
+        }
+      }
+    }
+  };
+
+  // Reuse any already-completed result across prior cycles/attempts (e.g., sibling already finished before runaway stop),
+  // reconciling any outstanding capped attempts (e.g., transient delete failure on attempt 1) before returning cached output.
   if (replayedState) {
     for (let c = 0; c <= runawayResumptions; c += 1) {
-      const prefix = c === 0 ? baseClientRequestId : `${baseClientRequestId}:resumed-${c}`;
+      const prefix = cyclePrefixFor(c);
       for (const candidateCid of [prefix, `${prefix}:cap-retry-2`]) {
         const rec = replayedState.checkers[candidateCid];
         if (rec?.status === "completed") {
+          await reconcileAllCappedForBaseCid();
           return returnCachedCompleted(candidateCid, rec);
         }
       }
@@ -1149,6 +1227,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
         }
         threadRunId = typeof launched.runId === "string" && launched.runId.trim() ? launched.runId.trim() : undefined;
 
+        const startedNowMs = (params.now ?? Date.now)();
         appendNextCheckerJournal(journalPath, params.runId, "checker_started", clientRequestId, {
           role,
           briefId: brief.briefId,
@@ -1164,10 +1243,17 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
           modelSelection: pinnedModelSelection,
           provider: pinnedModelSelection.provider,
           model: pinnedModelSelection.model,
+          waitStartedAtMs: startedNowMs,
+          lastProgressAtMs: startedNowMs,
         });
         startedJournaled = true;
         retainForResume = false;
       }
+
+      const persistedForTiming = lookupExistingChecker(journalPath, clientRequestId);
+      const persistedWaitStartMs = persistedForTiming?.waitStartedAtMs;
+      const persistedLastProgressMs = persistedForTiming?.lastProgressAtMs;
+      const persistedLastItemCount = persistedForTiming?.lastItemCount;
 
       const totalTimeoutMs = params.timeoutMs ?? roleConfig.timeoutMs;
       const pollCapMs = params.waitPollTimeoutMs ?? Math.min(30_000, totalTimeoutMs);
@@ -1183,6 +1269,34 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
           pollCapMs,
           noProgressTimeoutMs,
           wallTimeoutMs,
+          ...(persistedWaitStartMs !== undefined ? { initialWaitStartMs: persistedWaitStartMs } : {}),
+          ...(persistedLastProgressMs !== undefined ? { initialLastProgressAtMs: persistedLastProgressMs } : {}),
+          ...(persistedLastItemCount !== undefined ? { initialLastItemCount: persistedLastItemCount } : {}),
+          onProgress: ({ itemCount, observedAtMs }) => {
+            try {
+              appendNextCheckerJournal(journalPath, params.runId, "checker_progress", clientRequestId, {
+                role,
+                briefId: brief.briefId,
+                briefSha256: brief.briefSha256,
+                requestSha256: brief.requestSha256,
+                baseSha: effectiveBaseSha,
+                commitSha,
+                clientRequestId,
+                ...(projectId ? { projectId } : {}),
+                ...(checkoutDir ? { checkoutDir } : {}),
+                threadId,
+                ...(threadRunId ? { threadRunId } : {}),
+                modelSelection: pinnedModelSelection,
+                provider: pinnedModelSelection.provider,
+                model: pinnedModelSelection.model,
+                ...(persistedWaitStartMs !== undefined ? { waitStartedAtMs: persistedWaitStartMs } : {}),
+                lastProgressAtMs: observedAtMs,
+                lastItemCount: itemCount,
+              });
+            } catch {
+              // Progress persistence is best-effort; never disrupt wait loop.
+            }
+          },
           now: params.now,
           sleep: params.sleep,
           signal: params.signal,
@@ -1193,25 +1307,9 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
         if (err instanceof ThreadStalledError || err instanceof WaitAbortedError) {
           retainForResume = true;
         } else if (err instanceof CheckerCapExceededError) {
-          // Fix D (R-P5): stop ONLY this checker's own thread by threadId, journal checker_capped, and clean up.
-          let interrupted = false;
-          let interruptError: string | undefined;
-          try {
-            await interruptThread(client, {
-              threadId,
-              stop: true,
-              reason: err.message,
-              clientRequestId: `${clientRequestId}:interrupt`,
-            });
-            interrupted = true;
-          } catch (intErr) {
-            if (intErr instanceof TokenExpiredError) {
-              retainForResume = true;
-              throw intErr;
-            }
-            interruptError = intErr instanceof Error ? intErr.message : String(intErr);
-          }
-          appendNextCheckerJournal(journalPath, params.runId, "checker_capped", clientRequestId, {
+          // Fix D (R-P5 / S2): journal checker_capped BEFORE calling t3_thread_interrupt so a crash
+          // after interrupt ack still recovers cleanly to attempt 2 instead of reattaching to a killed thread.
+          const capPayloadBase = {
             role,
             briefId: brief.briefId,
             briefSha256: brief.briefSha256,
@@ -1230,9 +1328,38 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
             capKind: err.capKind,
             elapsedMs: err.elapsedMs,
             capMs: err.capMs,
+            error: err.message,
+          };
+          appendNextCheckerJournal(journalPath, params.runId, "checker_capped", clientRequestId, {
+            ...capPayloadBase,
+            interrupted: false,
+          });
+          let interrupted = false;
+          let interruptError: string | undefined;
+          try {
+            await interruptThread(client, {
+              threadId,
+              stop: true,
+              reason: err.message,
+              clientRequestId: `${clientRequestId}:interrupt`,
+            });
+            interrupted = true;
+          } catch (intErr) {
+            if (intErr instanceof TokenExpiredError) {
+              retainForResume = true;
+              appendNextCheckerJournal(journalPath, params.runId, "checker_capped", clientRequestId, {
+                ...capPayloadBase,
+                interrupted: false,
+                interruptError: intErr.message,
+              });
+              throw intErr;
+            }
+            interruptError = intErr instanceof Error ? intErr.message : String(intErr);
+          }
+          appendNextCheckerJournal(journalPath, params.runId, "checker_capped", clientRequestId, {
+            ...capPayloadBase,
             interrupted,
             ...(interruptError ? { interruptError } : {}),
-            error: err.message,
           });
         }
         throw err;
@@ -1377,7 +1504,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
   // Fix D (R-P5): advance to a resumed cycle ONLY when this specific checker already exhausted
   // both capped attempts in the prior cycle and the owner resumed a `checker_runaway` stop.
   // An innocent sibling still `prepared`/`started` in cycle 0 reattaches cleanly with 0 leaks.
-  const cyclePrefixFor = (c: number): string => (c === 0 ? baseClientRequestId : `${baseClientRequestId}:resumed-${c}`);
+  await reconcileAllCappedForBaseCid();
   let activeCycle = 0;
   if (replayedState) {
     while (activeCycle < runawayResumptions) {
@@ -1406,13 +1533,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
       commitSha,
       pinnedModelSelection,
     );
-    if (!existingAttempt1.cleanedUp && (existingAttempt1.projectId || existingAttempt1.checkoutDir)) {
-      try {
-        await cleanupRetainedChecker(client, journalPath, params.runId, attempt1Cid);
-      } catch {
-        // Deferred cleanup failure is already journaled.
-      }
-    }
+    await reconcileCappedChecker(client, journalPath, params.runId, attempt1Cid);
     firstCap = {
       capKind: existingAttempt1.capKind ?? "no_progress",
       threadId: existingAttempt1.threadId ?? "",
@@ -1445,13 +1566,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
       commitSha,
       pinnedModelSelection,
     );
-    if (!existingAttempt2.cleanedUp && (existingAttempt2.projectId || existingAttempt2.checkoutDir)) {
-      try {
-        await cleanupRetainedChecker(client, journalPath, params.runId, attempt2Cid);
-      } catch {
-        // Deferred cleanup failure is already journaled.
-      }
-    }
+    await reconcileCappedChecker(client, journalPath, params.runId, attempt2Cid);
     throw new CheckerRunawayError({
       role,
       capKind: existingAttempt2.capKind ?? "no_progress",
