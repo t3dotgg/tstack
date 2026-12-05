@@ -18,6 +18,7 @@ import {
   reconcileAllPendingCappedCheckers,
   runChecker,
 } from "./checker.ts";
+import { isRecord, omitUndefined, readInt, readNumber, readString, readStringArray, readTrimmed } from "./codec.ts";
 import {
   createAndVerifyIssue,
   type DriverOptions,
@@ -424,9 +425,8 @@ function baseIntegrityFlagId(flagId: string): string {
 }
 
 export function computeIntegrityFlagContentHash(baseSha: string, flag: IntegrityScanFlag): string {
-  if (typeof flag.contentHash === "string" && flag.contentHash.trim().length > 0) {
-    return flag.contentHash.trim();
-  }
+  const existing = readTrimmed(flag.contentHash);
+  if (existing) return existing;
   return sha256Bytes(
     Buffer.from(
       JSON.stringify({
@@ -823,25 +823,24 @@ function validateBuilderTurnSubmission(params: {
     }
   | { readonly ok: false; readonly error: string } {
   const errors: string[] = [];
-  if (typeof params.waited.status === "string" && params.waited.status !== "completed") {
+  if (params.waited.status && params.waited.status !== "completed") {
     errors.push(`Builder turn ended with non-completed status '${params.waited.status}'.`);
   }
   const rawOut = params.waited.output;
-  if (typeof rawOut !== "object" || rawOut === null || Array.isArray(rawOut)) {
-    errors.push("Builder did not submit a structured JSON object via t3_submit_output.");
-  }
   let claims: string[] = [];
   let gradeRunner: RunnerDescriptor | undefined;
-  if (typeof rawOut === "object" && rawOut !== null && !Array.isArray(rawOut)) {
-    const out = rawOut as Record<string, unknown>;
-    if (!Array.isArray(out.claims) || !out.claims.every((c) => typeof c === "string")) {
+  if (!isRecord(rawOut)) {
+    errors.push("Builder did not submit a structured JSON object via t3_submit_output.");
+  } else {
+    const rawClaims = readStringArray(rawOut.claims);
+    if (!rawClaims) {
       errors.push(`${params.label}.claims must be an array of strings.`);
     } else {
-      claims = out.claims.map((c) => c.trim()).filter((c) => c.length > 0);
+      claims = rawClaims.map((c) => c.trim()).filter(Boolean);
     }
-    if (out.grade_runner !== undefined && out.grade_runner !== null) {
+    if (rawOut.grade_runner !== undefined && rawOut.grade_runner !== null) {
       const runnerErrors: string[] = [];
-      const composed = composeBuilderGradeRunner(out.grade_runner, `${params.label}.grade_runner`, runnerErrors);
+      const composed = composeBuilderGradeRunner(rawOut.grade_runner, `${params.label}.grade_runner`, runnerErrors);
       if (runnerErrors.length > 0 || !composed) {
         errors.push(`Invalid ${params.label}.grade_runner: ${runnerErrors.join("; ")}`);
       } else {
@@ -1147,10 +1146,9 @@ async function runDefaultT3Build(ctx: BuildContext): Promise<BuildOutput> {
         outputSchema: BUILD_OUTPUT_SCHEMA,
         message: buildPrompt(),
       });
-      const tid = typeof launched.threadId === "string" && launched.threadId.trim() ? launched.threadId.trim() : "";
+      const tid = launched.threadId ?? "";
       if (!tid) throw new Error("t3_thread_launch for builder returned no threadId.");
-      const rid = typeof launched.runId === "string" && launched.runId.trim() ? launched.runId.trim() : undefined;
-      return { threadId: tid, threadRunId: rid };
+      return { threadId: tid, threadRunId: launched.runId };
     },
     buildFreshRetryPrompt: (defect) => buildPrompt(defect),
     retryTitle: `fullsend-build-${ctx.runId}-retry`,
@@ -1491,36 +1489,28 @@ export function makeDefaultIntegrityScanner(
       let gitRawEntries: Map<string, string> | undefined;
       const flags: IntegrityScanFlag[] = [];
       for (const item of rawFlags) {
-        if (typeof item !== "object" || item === null) continue;
-        const o = item as Record<string, unknown>;
-        const id = typeof o.id === "string" ? o.id : typeof o.flag_id === "string" ? o.flag_id : "";
+        if (!isRecord(item)) continue;
+        const id = readString(item.id) ?? readString(item.flag_id) ?? "";
         if (!id) continue;
-        const file = typeof o.file === "string" ? o.file : "";
-        const line = typeof o.line === "number" && Number.isInteger(o.line) ? o.line : undefined;
-        const reasons = Array.isArray(o.reasons) ? o.reasons.filter((r): r is string => typeof r === "string") : [];
-        const kind =
-          reasons.length > 0
-            ? reasons.join("; ")
-            : typeof o.kind === "string"
-              ? o.kind
-              : typeof o.reason === "string"
-                ? o.reason
-                : "flagged";
-        const removed = Array.isArray(o.removed) ? o.removed.filter((l): l is string => typeof l === "string") : [];
-        const added = Array.isArray(o.added) ? o.added.filter((l): l is string => typeof l === "string") : [];
-        const addedTotal = typeof o.added_total === "number" ? o.added_total : added.length;
-        const removedTotal = typeof o.removed_total === "number" ? o.removed_total : removed.length;
-        const baseFlagFields = {
+        const file = readString(item.file) ?? "";
+        const line = readInt(item.line);
+        const reasons = Array.isArray(item.reasons) ? item.reasons.filter((r): r is string => typeof r === "string") : [];
+        const kind = reasons.length > 0 ? reasons.join("; ") : readString(item.kind) ?? readString(item.reason) ?? "flagged";
+        const removed = Array.isArray(item.removed) ? item.removed.filter((l): l is string => typeof l === "string") : [];
+        const added = Array.isArray(item.added) ? item.added.filter((l): l is string => typeof l === "string") : [];
+        const addedTotal = readNumber(item.added_total) ?? added.length;
+        const removedTotal = readNumber(item.removed_total) ?? removed.length;
+        const baseFlagFields = omitUndefined({
           id,
           summary: file ? `${file}: ${kind}` : kind,
-          ...(file ? { file } : {}),
-          ...(line !== undefined ? { line } : {}),
-          ...(reasons.length > 0 ? { reasons } : {}),
+          file: file || undefined,
+          line,
+          reasons: reasons.length > 0 ? reasons : undefined,
           removed,
           added,
           removedTotal,
           addedTotal,
-        };
+        });
         const isNoTextDiff =
           (removed.length === 0 && added.length === 0) ||
           reasons.some((r) => r.includes("binary or mode change"));
@@ -3126,9 +3116,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                   },
                 );
               }
-              const gradeOwnerClarifications = gradeOracleAmbiguityResumptions
-                .map((r) => r.answer)
-                .filter((a): a is string => typeof a === "string" && a.trim().length > 0);
+              const gradeOwnerClarifications = gradeOracleAmbiguityResumptions.flatMap((r) => (r.answer ? [r.answer] : []));
               const gradeOwnerSection =
                 gradeOwnerClarifications.length > 0
                   ? buildOwnerClarificationsSection(gradeOwnerClarifications)
@@ -3619,10 +3607,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
               ...new Set(
                 blocking
                   .map((b) => b.category)
-                  .filter(
-                    (c): c is string =>
-                      typeof c === "string" && postSweepState.generalRuleCategories.includes(c),
-                  ),
+                  .filter((c): c is string => Boolean(c && postSweepState.generalRuleCategories.includes(c))),
               ),
             ];
             const resumedGeneralRule =
@@ -4001,9 +3986,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       let updatedClaims = currentClaims;
 
       const ownerClarifications = buildOwnerClarificationsSection(
-        state.stopResumptions
-          .map((r) => r.answer)
-          .filter((a): a is string => typeof a === "string" && a.trim().length > 0),
+        state.stopResumptions.flatMap((r) => (r.answer ? [r.answer] : [])),
       );
       let reviewResult: Awaited<ReturnType<typeof runReviewLoop>>;
       try {
@@ -4095,9 +4078,8 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
 
       if (reviewResult.status === "stopped") {
         const ownerQ =
-          typeof reviewResult.details?.ownerQuestion === "string" && reviewResult.details.ownerQuestion.trim()
-            ? reviewResult.details.ownerQuestion.trim()
-            : `Review stopped after ${reviewResult.roundsUsed} round(s) (${reviewResult.reason}) with ${reviewResult.openFindings.length} open finding(s) on head ${reviewResult.headSha.slice(0, 12)}. Resume with \`fullsend resume ${runId} --answer "<decision>"\` or \`--extend-limit <N>\`.`;
+          readTrimmed(reviewResult.details?.ownerQuestion) ??
+          `Review stopped after ${reviewResult.roundsUsed} round(s) (${reviewResult.reason}) with ${reviewResult.openFindings.length} open finding(s) on head ${reviewResult.headSha.slice(0, 12)}. Resume with \`fullsend resume ${runId} --answer "<decision>"\` or \`--extend-limit <N>\`.`;
         return {
           ok: false,
           stoppedState: stopRun("review", reviewResult.reason, ownerQ, {
@@ -4364,8 +4346,8 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         const requestBytes = readFileSync(runPaths.requestPath);
         const requestSha256 = replay.state.requestSha256 ?? sha256Bytes(requestBytes);
         const repoSlug = replay.state.repoSlug!;
-        const phase = typeof progress?.phase === "string" ? progress.phase : undefined;
-        const persistedNumber = typeof progress?.number === "number" ? progress.number : undefined;
+        const phase = readString(progress?.phase);
+        const persistedNumber = readNumber(progress?.number);
         let filed: FiledIssue | null = null;
 
         if (phase === "created" && persistedNumber !== undefined && issueFiler.verifyRequestIssue) {
@@ -4495,9 +4477,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
             r.stage === "key" &&
             (!AUTO_RESUMABLE_STOP_REASONS.has(r.stopReason) || r.stopReason === "key_oracle_protocol_failed"),
         );
-        const keyOwnerClarifications = keyReDecisionResumptions
-          .map((r) => r.answer)
-          .filter((a): a is string => typeof a === "string" && a.trim().length > 0);
+        const keyOwnerClarifications = keyReDecisionResumptions.flatMap((r) => (r.answer ? [r.answer] : []));
         const keyResult = await runKeyStage({
           runId,
           runDir: runPaths.runDir,
@@ -4612,26 +4592,17 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         const buildNoOutputResumptions = replay.state.stopResumptions.filter(
           (r) => r.stage === "build" && r.stopReason === "builder_no_output",
         ).length;
-        const progressResumedCycle =
-          typeof inFlightBuildProgress?.resumedCycle === "number" ? inFlightBuildProgress.resumedCycle : 0;
+        const progressResumedCycle = readNumber(inFlightBuildProgress?.resumedCycle) ?? 0;
         const buildResumedFromNoOutput =
           buildNoOutputResumptions > 0 && progressResumedCycle < buildNoOutputResumptions;
-        const rawExistingThreadId =
-          typeof inFlightBuildProgress?.threadId === "string"
-            ? inFlightBuildProgress.threadId
-            : replay.state.runStopped?.stage === "build"
-              ? replay.state.runStopped.threadId
-              : priorStoppedBeforeResume?.stage === "build"
-                ? priorStoppedBeforeResume.threadId
-                : undefined;
-        const rawExistingThreadRunId =
-          typeof inFlightBuildProgress?.threadRunId === "string"
-            ? inFlightBuildProgress.threadRunId
-            : replay.state.runStopped?.stage === "build"
-              ? replay.state.runStopped.threadRunId
-              : priorStoppedBeforeResume?.stage === "build"
-                ? priorStoppedBeforeResume.threadRunId
-                : undefined;
+        const buildStopped =
+          replay.state.runStopped?.stage === "build"
+            ? replay.state.runStopped
+            : priorStoppedBeforeResume?.stage === "build"
+              ? priorStoppedBeforeResume
+              : undefined;
+        const rawExistingThreadId = readString(inFlightBuildProgress?.threadId) ?? buildStopped?.threadId;
+        const rawExistingThreadRunId = readString(inFlightBuildProgress?.threadRunId) ?? buildStopped?.threadRunId;
         const rawExistingRecoveryPhase =
           inFlightBuildProgress?.recoveryPhase === "initial" ||
           inFlightBuildProgress?.recoveryPhase === "repair" ||
@@ -4641,24 +4612,12 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         const existingThreadId = buildResumedFromNoOutput ? undefined : rawExistingThreadId;
         const existingThreadRunId = buildResumedFromNoOutput ? undefined : rawExistingThreadRunId;
         const existingRecoveryPhase = buildResumedFromNoOutput ? undefined : rawExistingRecoveryPhase;
-        const existingFirstThreadId =
-          buildResumedFromNoOutput
-            ? undefined
-            : typeof inFlightBuildProgress?.firstThreadId === "string"
-              ? inFlightBuildProgress.firstThreadId
-              : undefined;
-        const existingFirstError =
-          buildResumedFromNoOutput
-            ? undefined
-            : typeof inFlightBuildProgress?.firstError === "string"
-              ? inFlightBuildProgress.firstError
-              : undefined;
+        const existingFirstThreadId = buildResumedFromNoOutput ? undefined : readString(inFlightBuildProgress?.firstThreadId);
+        const existingFirstError = buildResumedFromNoOutput ? undefined : readString(inFlightBuildProgress?.firstError);
         append("transition_started", "build", tid, { clientRequestId: `fullsend:${runId}:build`, attempt: 1 });
         const { client, preflight } = await ensureMcp("build");
         // S4: Pass durable owner clarifications (e.g. after key_spec_ambiguous --answer) to builder after `---`.
-        const buildOwnerClarifications = replay.state.stopResumptions
-          .map((r) => r.answer)
-          .filter((a): a is string => typeof a === "string" && a.trim().length > 0);
+        const buildOwnerClarifications = replay.state.stopResumptions.flatMap((r) => (r.answer ? [r.answer] : []));
         // Persist the shared contract & runner-protocol brief at build dispatch for new runs.
         // Include SHARED_RUNNER_PROTOCOL_SNIPPET ONLY when recorded oracle briefs establish that both
         // oracle authors actually received it (so upgrading between Phase 4b and build never masks unshared code).

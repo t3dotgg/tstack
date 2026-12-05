@@ -5,6 +5,7 @@ name: ci
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, edited]
   push:
     branches: [main]
 
@@ -117,3 +118,22 @@ jobs:
           echo "TSTACK_ANSWER_KEY_TOOL=$RUNNER_TEMP/keytool.py" >> "$GITHUB_ENV"
       - name: Tier 1 replay canary (standard + moving_base)
         run: ./skills/full-send/scripts/replay-canary
+
+  refactor-size:
+    if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'refactor/')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Enforce net-negative production line count on refactor/ PRs
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          python3 skills/full-send/scripts/check_refactor_size.py \
+            --base "${{ github.event.pull_request.base.sha }}" \
+            --head "${{ github.event.pull_request.head.sha }}"

@@ -2,6 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { isRecord, omitUndefined, readNonEmpty, readNumber, readString, readTrimmed } from "./codec.ts";
 import {
   createT3Port,
   type T3ThreadInterruptReply,
@@ -104,13 +105,13 @@ export function readServerRuntime(t3Home?: string): ServerRuntime {
   const home = t3Home?.trim() || process.env.T3CODE_HOME?.trim() || join(homedir(), ".t3");
   const runtimePath = join(home, "userdata", "server-runtime.json");
   const raw = JSON.parse(readFileSync(runtimePath, "utf8")) as Record<string, unknown>;
-  const origin = typeof raw.origin === "string" && raw.origin.trim() ? raw.origin.trim().replace(/\/+$/u, "") : "";
+  const origin = readTrimmed(raw.origin)?.replace(/\/+$/u, "") ?? "";
   if (!origin) throw new Error(`Missing origin in ${runtimePath}.`);
   return {
     origin,
     mcpUrl: `${origin}/mcp`,
-    serverVersion: typeof raw.serverVersion === "string" ? raw.serverVersion : undefined,
-    pid: typeof raw.pid === "number" ? raw.pid : undefined,
+    serverVersion: readString(raw.serverVersion),
+    pid: readNumber(raw.pid),
   };
 }
 
@@ -121,13 +122,13 @@ export function decodeTokenClaims(token: string): TokenClaims {
   }
   const jsonText = Buffer.from(parts[0], "base64url").toString("utf8");
   const parsed = JSON.parse(jsonText) as Record<string, unknown>;
-  const sid = typeof parsed.sid === "string" && parsed.sid.length > 0 ? parsed.sid : "";
-  const exp = typeof parsed.exp === "number" && Number.isFinite(parsed.exp) ? parsed.exp : NaN;
+  const sid = readNonEmpty(parsed.sid);
+  const exp = readNumber(parsed.exp);
   if (!sid) throw new Error("Token payload missing string 'sid' claim.");
-  if (!Number.isFinite(exp)) throw new Error("Token payload missing numeric 'exp' claim.");
+  if (exp === undefined) throw new Error("Token payload missing numeric 'exp' claim.");
   // T3 stores epoch ms; normalize if a server ever emits epoch seconds.
   const expMs = exp < 1e12 ? exp * 1000 : exp;
-  const iatRaw = typeof parsed.iat === "number" && Number.isFinite(parsed.iat) ? parsed.iat : undefined;
+  const iatRaw = readNumber(parsed.iat);
   const iatMs = iatRaw !== undefined ? (iatRaw < 1e12 ? iatRaw * 1000 : iatRaw) : undefined;
   return { sid, expMs, iatMs, raw: parsed };
 }
@@ -135,16 +136,13 @@ export function decodeTokenClaims(token: string): TokenClaims {
 export function readCachedToken(cachePath: string, expectedOrigin: string, minRemainingMs = 60_000): CachedTokenRecord | null {
   if (!existsSync(cachePath)) return null;
   const raw = JSON.parse(readFileSync(cachePath, "utf8")) as Partial<CachedTokenRecord>;
-  if (
-    raw.origin !== expectedOrigin ||
-    typeof raw.token !== "string" ||
-    !raw.token ||
-    typeof raw.sid !== "string" ||
-    typeof raw.expiresAtMs !== "number"
-  ) {
+  const token = readNonEmpty(raw.token);
+  const sid = readString(raw.sid);
+  const expiresAtMs = readNumber(raw.expiresAtMs);
+  if (raw.origin !== expectedOrigin || !token || sid === undefined || expiresAtMs === undefined) {
     return null;
   }
-  if (raw.expiresAtMs <= Date.now() + minRemainingMs) return null;
+  if (expiresAtMs <= Date.now() + minRemainingMs) return null;
   return raw as CachedTokenRecord;
 }
 
@@ -173,14 +171,7 @@ export function createPairingCodeViaCli(t3Bin: string, label = "fullsend-driver"
     throw new Error(`t3 auth pairing create failed (exit ${proc.exitCode}): ${proc.stderr.toString().trim()}`);
   }
   const parsed = JSON.parse(proc.stdout.toString().trim()) as Record<string, unknown>;
-  const code =
-    typeof parsed.credential === "string"
-      ? parsed.credential
-      : typeof parsed.token === "string"
-        ? parsed.token
-        : typeof parsed.code === "string"
-          ? parsed.code
-          : "";
+  const code = readString(parsed.credential) ?? readString(parsed.token) ?? readString(parsed.code) ?? "";
   if (!code) throw new Error("t3 auth pairing create --json returned no pairing credential field.");
   return code;
 }
@@ -738,10 +729,6 @@ export interface ThreadReadInspection {
   readonly inspected: boolean;
 }
 
-function readOptionalTrimmedString(value: unknown): string | undefined {
-  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
-}
-
 export async function inspectThreadStallState(
   client: McpToolCaller,
   threadId: string,
@@ -752,24 +739,16 @@ export async function inspectThreadStallState(
     view: "messages",
     limit: 1,
   });
-  let runStatus: string | undefined;
-  if (runId) {
-    for (const run of read.recentRuns) {
-      if (run.runId === runId && run.status) {
-        runStatus = run.status;
-        break;
-      }
-    }
-  }
-  return {
+  const runStatus = runId ? read.recentRuns.find((r) => r.runId === runId && r.status)?.status : undefined;
+  return omitUndefined({
     pendingRequestCount: read.pendingRequestCount,
-    ...(read.threadStatus ? { threadStatus: read.threadStatus } : {}),
-    ...(runStatus ? { runStatus } : {}),
-    ...(read.latestRunId ? { latestRunId: read.latestRunId } : {}),
-    ...(read.activeRunId ? { activeRunId: read.activeRunId } : {}),
-    ...(read.itemCount !== undefined ? { itemCount: read.itemCount } : {}),
+    threadStatus: read.threadStatus,
+    runStatus,
+    latestRunId: read.latestRunId,
+    activeRunId: read.activeRunId,
+    itemCount: read.itemCount,
     inspected: true,
-  };
+  });
 }
 
 function summarizePendingRequestDetails(details: ReadonlyArray<PendingRequestDetail>): string {
@@ -793,36 +772,20 @@ const ACTIONABLE_PENDING_ITEM_STATUSES = new Set([
 ]);
 
 function extractPendingQuestionDetail(
-  rec: Record<string, unknown>,
+  rec: Readonly<Record<string, unknown>>,
   fallbackId?: string,
 ): PendingRequestDetail | undefined {
-  const id =
-    readOptionalTrimmedString(rec.requestId) ??
-    readOptionalTrimmedString(rec.id) ??
-    fallbackId;
-  let title =
-    readOptionalTrimmedString(rec.title) ??
-    readOptionalTrimmedString(rec.summary) ??
-    readOptionalTrimmedString(rec.question);
-  let detail =
-    readOptionalTrimmedString(rec.prompt) ??
-    readOptionalTrimmedString(rec.text) ??
-    readOptionalTrimmedString(rec.command);
+  const id = readTrimmed(rec.requestId) ?? readTrimmed(rec.id) ?? fallbackId;
+  let title = readTrimmed(rec.title) ?? readTrimmed(rec.summary) ?? readTrimmed(rec.question);
+  let detail = readTrimmed(rec.prompt) ?? readTrimmed(rec.text) ?? readTrimmed(rec.command);
   if (!title && Array.isArray(rec.questions)) {
-    const firstQ = rec.questions.find(
-      (q): q is Record<string, unknown> => typeof q === "object" && q !== null && !Array.isArray(q),
-    );
+    const firstQ = rec.questions.find(isRecord);
     if (firstQ) {
-      title =
-        readOptionalTrimmedString(firstQ.header) ??
-        readOptionalTrimmedString(firstQ.title) ??
-        readOptionalTrimmedString(firstQ.question);
-      if (!detail) {
-        detail = readOptionalTrimmedString(firstQ.question) ?? readOptionalTrimmedString(firstQ.prompt);
-      }
+      title = readTrimmed(firstQ.header) ?? readTrimmed(firstQ.title) ?? readTrimmed(firstQ.question);
+      detail ??= readTrimmed(firstQ.question) ?? readTrimmed(firstQ.prompt);
     }
   }
-  const rawKind = (readOptionalTrimmedString(rec.kind) ?? readOptionalTrimmedString(rec.type) ?? "").toLowerCase();
+  const rawKind = (readTrimmed(rec.kind) ?? readTrimmed(rec.type) ?? "").toLowerCase();
   const kind: PendingRequestDetail["kind"] =
     rawKind.includes("approval") || rawKind.includes("permission")
       ? "approval"
@@ -830,12 +793,12 @@ function extractPendingQuestionDetail(
         ? "question"
         : "unknown";
   if (!id && !title && !detail) return undefined;
-  return {
-    ...(id ? { id } : {}),
+  return omitUndefined({
+    id,
     kind,
-    ...(title ? { title: title.slice(0, 200) } : {}),
-    ...(detail && detail !== title ? { detail: detail.slice(0, 300) } : {}),
-  };
+    title: title ? title.slice(0, 200) : undefined,
+    detail: detail && detail !== title ? detail.slice(0, 300) : undefined,
+  });
 }
 
 function pendingQuestionSignatures(
@@ -844,18 +807,16 @@ function pendingQuestionSignatures(
 ): ReadonlyArray<string> {
   const sigs: string[] = [];
   if (rawQuestions && rawQuestions.length > 0) {
-    const normalized = rawQuestions.map((q) => {
-      if (typeof q === "object" && q !== null && !Array.isArray(q)) {
-        const rec = q as Record<string, unknown>;
-        return [
-          (readOptionalTrimmedString(rec.header) ?? "").toLowerCase(),
-          (readOptionalTrimmedString(rec.title) ?? "").toLowerCase(),
-          (readOptionalTrimmedString(rec.question) ?? "").toLowerCase(),
-          (readOptionalTrimmedString(rec.prompt) ?? "").toLowerCase(),
-        ];
-      }
-      return [String(q).trim().toLowerCase()];
-    });
+    const normalized = rawQuestions.map((q) =>
+      isRecord(q)
+        ? [
+            (readTrimmed(q.header) ?? "").toLowerCase(),
+            (readTrimmed(q.title) ?? "").toLowerCase(),
+            (readTrimmed(q.question) ?? "").toLowerCase(),
+            (readTrimmed(q.prompt) ?? "").toLowerCase(),
+          ]
+        : [String(q).trim().toLowerCase()],
+    );
     sigs.push(`questions|${JSON.stringify(normalized)}`);
   }
   if ((!rawQuestions || rawQuestions.length <= 1) && (item.title || item.detail)) {
@@ -913,15 +874,15 @@ export async function inspectPendingRequestDetails(
     const listed = await port.listPendingRequests(threadId);
     for (const entry of listed.entries) {
       if (details.length >= 5) break;
-      if (typeof entry === "string" && entry.trim()) {
-        const reqId = entry.trim();
+      const reqId = readTrimmed(entry);
+      if (reqId) {
         if (seenIds.has(reqId)) continue;
         let readItem: PendingRequestDetail | undefined;
         let readQuestions: ReadonlyArray<unknown> | undefined;
         try {
           const readRes = await port.readPendingRequest(threadId, reqId);
           readQuestions = readRes.questions;
-          readItem = extractPendingQuestionDetail(readRes.request as Record<string, unknown>, reqId);
+          readItem = extractPendingQuestionDetail(readRes.request, reqId);
         } catch (readErr) {
           if (
             readErr instanceof TokenExpiredError ||
@@ -932,12 +893,11 @@ export async function inspectPendingRequestDetails(
           }
         }
         pushUnique(readItem ?? { id: reqId, kind: "question" }, { rawQuestions: readQuestions });
-      } else if (typeof entry === "object" && entry !== null && !Array.isArray(entry)) {
-        const rec = entry as Record<string, unknown>;
-        const extracted = extractPendingQuestionDetail(rec);
+      } else if (isRecord(entry)) {
+        const extracted = extractPendingQuestionDetail(entry);
         if (extracted) {
           pushUnique(extracted, {
-            rawQuestions: Array.isArray(rec.questions) ? rec.questions : undefined,
+            rawQuestions: Array.isArray(entry.questions) ? entry.questions : undefined,
           });
         }
       }
@@ -963,7 +923,6 @@ export async function inspectPendingRequestDetails(
     }
     for (const parsedItem of activity.items) {
       if (details.length >= 5) break;
-      const rec = parsedItem.raw;
       if (runId && parsedItem.runId && parsedItem.runId !== runId) continue;
       const rawStatus = (parsedItem.status ?? "").toLowerCase();
       if (rawStatus && !ACTIONABLE_PENDING_ITEM_STATUSES.has(rawStatus)) continue;
@@ -976,30 +935,18 @@ export async function inspectPendingRequestDetails(
         rawType.includes("user_input");
       const isWaitingStatus = rawStatus !== "" && ACTIONABLE_PENDING_ITEM_STATUSES.has(rawStatus);
       if (!isRequestType && !isWaitingStatus) continue;
-      const nestedObj = (key: string): Record<string, unknown> | undefined => {
-        const v = rec[key];
-        return typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined;
-      };
       let parsedTextRequestId: string | undefined;
       let parsedQuestions: ReadonlyArray<unknown> | undefined = parsedItem.questions;
       let parsedQuestionDetail: PendingRequestDetail | undefined;
-      const rawText = readOptionalTrimmedString(parsedItem.text);
-      if (rawText?.startsWith("[")) {
+      const rawText = readTrimmed(parsedItem.text);
+      if (rawText?.startsWith("[") || rawText?.startsWith("{")) {
         try {
           const parsed = JSON.parse(rawText) as unknown;
           if (Array.isArray(parsed)) {
             parsedQuestions = parsed;
             parsedQuestionDetail = extractPendingQuestionDetail({ questions: parsed });
-          }
-        } catch {
-          // Plain non-JSON text; ignore.
-        }
-      } else if (rawText?.startsWith("{")) {
-        try {
-          const parsed = JSON.parse(rawText) as Record<string, unknown>;
-          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-            parsedTextRequestId =
-              readOptionalTrimmedString(parsed.requestId) ?? readOptionalTrimmedString(parsed.id);
+          } else if (isRecord(parsed)) {
+            parsedTextRequestId = readTrimmed(parsed.requestId) ?? readTrimmed(parsed.id);
             if (Array.isArray(parsed.questions)) parsedQuestions = parsed.questions;
             parsedQuestionDetail = extractPendingQuestionDetail(parsed);
           }
@@ -1009,17 +956,12 @@ export async function inspectPendingRequestDetails(
       } else if (parsedQuestions) {
         parsedQuestionDetail = extractPendingQuestionDetail({ questions: parsedQuestions });
       }
-      const reqId =
-        parsedItem.requestId ??
-        readOptionalTrimmedString(nestedObj("data")?.requestId) ??
-        readOptionalTrimmedString(nestedObj("input")?.requestId) ??
-        readOptionalTrimmedString(nestedObj("payload")?.requestId) ??
-        parsedTextRequestId;
+      const reqId = parsedItem.requestId ?? parsedTextRequestId;
       const itemId = parsedItem.itemId ?? parsedItem.id;
       const id = reqId ?? itemId;
       const title =
-        readOptionalTrimmedString(parsedItem.title) ??
-        readOptionalTrimmedString(parsedItem.toolName) ??
+        readTrimmed(parsedItem.title) ??
+        readTrimmed(parsedItem.toolName) ??
         parsedItem.summary ??
         parsedQuestionDetail?.title;
       const detail =
@@ -1036,12 +978,12 @@ export async function inspectPendingRequestDetails(
             : "unknown";
       if (id || title || detail) {
         pushUnique(
-          {
-            ...(id ? { id } : {}),
+          omitUndefined({
+            id,
             kind,
-            ...(title ? { title: title.slice(0, 200) } : {}),
-            ...(detail && detail !== title ? { detail: detail.slice(0, 300) } : {}),
-          },
+            title: title ? title.slice(0, 200) : undefined,
+            detail: detail && detail !== title ? detail.slice(0, 300) : undefined,
+          }),
           {
             extraIds: [reqId, itemId].filter((v): v is string => Boolean(v)),
             rawQuestions: parsedQuestions,
@@ -1327,7 +1269,7 @@ export async function waitWithStallDetection(
   const wallDeadline = wallTimeoutMs !== undefined ? waitStart + wallTimeoutMs : undefined;
   let lastProgressAt = params.initialLastProgressAtMs ?? waitStart;
   let lastObservedItemCount: number | undefined = params.initialLastItemCount;
-  let activeRunId = readOptionalTrimmedString(params.runId);
+  let activeRunId = readTrimmed(params.runId);
   let deadlineBounded = !rewaitOnTimeout;
 
   const nextCapDeadline = (): number | undefined => {
@@ -1717,11 +1659,11 @@ export async function waitWithStallDetection(
     // fresh inspection confirms the selected run is completed and idle.
     if (skipNoProgressRaceOnce) {
       if (!effectiveUntilOutput && params.failFastOnIdleMissingOutput === true) {
-        const fetchedRunId = readOptionalTrimmedString(waited.runId);
+        const fetchedRunId = waited.runId;
         if (fetchedRunId) {
           activeRunId = fetchedRunId;
         }
-        const fetchedWaitStatus = readOptionalTrimmedString(waited.status);
+        const fetchedWaitStatus = waited.status;
         let postInspect: ThreadReadInspection = { pendingRequestCount: 0, inspected: false };
         try {
           postInspect = await raceInspectWithBudget(inspectThreadStallState(client, params.threadId, activeRunId));
@@ -1788,11 +1730,11 @@ export async function waitWithStallDetection(
     if (params.signal?.aborted) {
       throw buildWaitAbortedError(params.signal, params.threadId, params.stage);
     }
-    const waitRunId = readOptionalTrimmedString(waited.runId);
+    const waitRunId = waited.runId;
     if (waitRunId) {
       activeRunId = waitRunId;
     }
-    const waitStatus = readOptionalTrimmedString(waited.status);
+    const waitStatus = waited.status;
     const elapsedMs = now() - waitStarted;
     const inspectStartedAt = now();
     let inspection: ThreadReadInspection = { pendingRequestCount: 0, inspected: false };
@@ -2037,10 +1979,10 @@ export function validateJsonSchema(
   schema: SimpleJsonSchema,
 ): { readonly ok: true } | { readonly ok: false; readonly errors: ReadonlyArray<string> } {
   const errors: string[] = [];
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+  if (!isRecord(value)) {
     return { ok: false, errors: ["Expected a JSON object."] };
   }
-  const obj = value as Record<string, unknown>;
+  const obj = value;
   for (const key of schema.required) {
     if (!(key in obj)) errors.push(`Missing required key '${key}'.`);
   }

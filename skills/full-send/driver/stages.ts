@@ -29,6 +29,7 @@ import {
   reconcileCappedChecker,
   runChecker,
 } from "./checker.ts";
+import { isRecord, omitUndefined, readString, readTrimmed } from "./codec.ts";
 import {
   crossCheckOracleOutputsWithPython,
   mergeRawCasesWithPython,
@@ -50,9 +51,8 @@ import {
   type PersistedReviewContext,
   PipelineInvariantError,
   type RecordedDecisionRecord,
-  repairJournalTail,
-  replayJournal,
   type ReplayedRunState,
+  replayJournalIfPresent,
   type ReviewRoundRecord,
   writeFileAtomic,
 } from "./journal.ts";
@@ -360,14 +360,6 @@ export interface RequestBuilderReplyViaT3Params {
   readonly generalRuleInstruction?: string;
 }
 
-function readJournalStateIfPresent(journalPath: string): ReplayedRunState | undefined {
-  if (!existsSync(journalPath)) return undefined;
-  repairJournalTail(journalPath);
-  const parsed = parseJournalFile(journalPath);
-  if (parsed.entries.length === 0) return undefined;
-  return replayJournal(journalPath).state;
-}
-
 function assertRoleFamilyConsistent(roleName: string, model: string, family: string): void {
   const inferred = inferModelFamily(model);
   if (inferred !== null && inferred !== family) {
@@ -557,6 +549,56 @@ export type SeededDrawResult =
   | { readonly ok: true; readonly cases: ReadonlyArray<PublicFixtureCase>; readonly rawStdout: string }
   | { readonly ok: false; readonly reason: string };
 
+function parseInputGeneratorCases(
+  stdout: string,
+  label: string,
+  seed: string,
+  opts: { readonly zeroMessage: string; readonly invalidJsonFormat: (err: string, raw: string) => string; readonly inputNote: string },
+):
+  | { readonly ok: true; readonly cases: PublicFixtureCase[]; readonly rules: Set<string>; readonly rawStdout: string }
+  | { readonly ok: false; readonly reason: string } {
+  const rawStdout = stdout.trim();
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawStdout);
+  } catch (err) {
+    return {
+      ok: false,
+      reason: opts.invalidJsonFormat(err instanceof Error ? err.message : String(err), rawStdout),
+    };
+  }
+  const rawCases = Array.isArray(parsed)
+    ? parsed
+    : isRecord(parsed) && Array.isArray(parsed.cases)
+      ? parsed.cases
+      : null;
+  if (!rawCases || rawCases.length === 0) {
+    return { ok: false, reason: opts.zeroMessage };
+  }
+  const cases: PublicFixtureCase[] = [];
+  const rules = new Set<string>();
+  for (let i = 0; i < rawCases.length; i += 1) {
+    const c = rawCases[i];
+    if (!isRecord(c)) {
+      return { ok: false, reason: `${label} case #${i} must be a JSON object (seed=${seed}).` };
+    }
+    const layer = readTrimmed(c.layer);
+    if (!layer) {
+      return { ok: false, reason: `${label} case #${i} is missing non-empty string 'layer' (seed=${seed}).` };
+    }
+    const rule = readTrimmed(c.rule);
+    if (!rule) {
+      return { ok: false, reason: `${label} case #${i} is missing non-empty string 'rule' (seed=${seed}).` };
+    }
+    if (!isRecord(c.input)) {
+      return { ok: false, reason: `${label} case #${i} 'input' must be a JSON object (${opts.inputNote}).` };
+    }
+    rules.add(rule);
+    cases.push({ layer, rule, input: c.input });
+  }
+  return { ok: true, cases, rules, rawStdout };
+}
+
 export async function validateSingleInputGenerator(
   runtime: OracleLanguage,
   scriptPath: string,
@@ -567,6 +609,7 @@ export async function validateSingleInputGenerator(
   | { readonly ok: true; readonly rules: ReadonlySet<string>; readonly caseCount: number; readonly rawStdout: string }
   | { readonly ok: false; readonly reason: string }
 > {
+  const label = `Input generator (${runtime} ${scriptPath})`;
   const res = await runSubprocessWithTimeout({
     argv: [runtime, scriptPath, "--seed", seed, "--attempt", String(attempt)],
     timeoutMs,
@@ -578,7 +621,7 @@ export async function validateSingleInputGenerator(
     };
   }
   if (res.timedOut) {
-    return { ok: false, reason: `Input generator (${runtime} ${scriptPath}) timed out after ${timeoutMs}ms (seed=${seed}).` };
+    return { ok: false, reason: `${label} timed out after ${timeoutMs}ms (seed=${seed}).` };
   }
   if (res.exitCode !== 0) {
     const stderrText = res.stderr.trim();
@@ -589,51 +632,16 @@ export async function validateSingleInputGenerator(
         : stderrText || stdoutText;
     return {
       ok: false,
-      reason: `Input generator (${runtime} ${scriptPath}) exited ${res.exitCode} (seed=${seed})${detail ? `: ${detail}` : ""}`,
+      reason: `${label} exited ${res.exitCode} (seed=${seed})${detail ? `: ${detail}` : ""}`,
     };
   }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(res.stdout.trim());
-  } catch (err) {
-    return {
-      ok: false,
-      reason: `Input generator (${runtime} ${scriptPath}) emitted invalid JSON (seed=${seed}, ${err instanceof Error ? err.message : String(err)}): ${res.stdout.trim()}`,
-    };
-  }
-  const cases = Array.isArray(parsed)
-    ? parsed
-    : typeof parsed === "object" && parsed !== null && Array.isArray((parsed as { cases?: unknown }).cases)
-      ? (parsed as { cases: unknown[] }).cases
-      : null;
-  if (!cases || cases.length === 0) {
-    return {
-      ok: false,
-      reason: `Input generator (${runtime} ${scriptPath}) returned zero cases (seed=${seed}; expected non-empty JSON array or {"cases": [...]}).`,
-    };
-  }
-  const rules = new Set<string>();
-  for (let i = 0; i < cases.length; i += 1) {
-    const c = cases[i];
-    if (typeof c !== "object" || c === null || Array.isArray(c)) {
-      return { ok: false, reason: `Input generator (${runtime} ${scriptPath}) case #${i} must be a JSON object (seed=${seed}).` };
-    }
-    const obj = c as { layer?: unknown; rule?: unknown; input?: unknown };
-    if (typeof obj.layer !== "string" || !obj.layer.trim()) {
-      return { ok: false, reason: `Input generator (${runtime} ${scriptPath}) case #${i} is missing non-empty string 'layer' (seed=${seed}).` };
-    }
-    if (typeof obj.rule !== "string" || !obj.rule.trim()) {
-      return { ok: false, reason: `Input generator (${runtime} ${scriptPath}) case #${i} is missing non-empty string 'rule' (seed=${seed}).` };
-    }
-    if (typeof obj.input !== "object" || obj.input === null || Array.isArray(obj.input)) {
-      return {
-        ok: false,
-        reason: `Input generator (${runtime} ${scriptPath}) case #${i} 'input' must be a JSON object (seed=${seed}, required by keytool.py).`,
-      };
-    }
-    rules.add(obj.rule.trim());
-  }
-  return { ok: true, rules, caseCount: cases.length, rawStdout: res.stdout.trim() };
+  const parsed = parseInputGeneratorCases(res.stdout, label, seed, {
+    zeroMessage: `${label} returned zero cases (seed=${seed}; expected non-empty JSON array or {"cases": [...]}).`,
+    invalidJsonFormat: (err, raw) => `${label} emitted invalid JSON (seed=${seed}, ${err}): ${raw}`,
+    inputNote: `seed=${seed}, required by keytool.py`,
+  });
+  if (!parsed.ok) return parsed;
+  return { ok: true, rules: parsed.rules, caseCount: parsed.cases.length, rawStdout: parsed.rawStdout };
 }
 
 export async function drawSeededInputCases(
@@ -705,53 +713,17 @@ async function drawSeededInputCasesFromArgv(
       reason: `Input generator wrapper failed (exit ${res.exitCode}, seed=${seed}): ${detail}`,
     };
   }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(res.stdout.trim());
-  } catch (err) {
-    return {
-      ok: false,
-      reason: `Input generator wrapper emitted invalid JSON (seed=${seed}): ${err instanceof Error ? err.message : String(err)}; stdout=${res.stdout.trim()}`,
-    };
-  }
-  const rawCases = Array.isArray(parsed)
-    ? parsed
-    : typeof parsed === "object" && parsed !== null && Array.isArray((parsed as { cases?: unknown }).cases)
-      ? (parsed as { cases: unknown[] }).cases
-      : null;
-  if (!rawCases || rawCases.length === 0) {
-    return { ok: false, reason: `Input generator wrapper returned zero cases (seed=${seed}).` };
-  }
-  const cases: PublicFixtureCase[] = [];
-  const covered = new Set<string>();
-  for (let i = 0; i < rawCases.length; i += 1) {
-    const c = rawCases[i];
-    if (typeof c !== "object" || c === null || Array.isArray(c)) {
-      return { ok: false, reason: `Input generator wrapper case #${i} must be a JSON object (seed=${seed}).` };
-    }
-    const obj = c as { layer?: unknown; rule?: unknown; input?: unknown };
-    if (typeof obj.layer !== "string" || !obj.layer.trim()) {
-      return { ok: false, reason: `Input generator wrapper case #${i} is missing non-empty string 'layer' (seed=${seed}).` };
-    }
-    if (typeof obj.rule !== "string" || !obj.rule.trim()) {
-      return { ok: false, reason: `Input generator wrapper case #${i} is missing non-empty string 'rule' (seed=${seed}).` };
-    }
-    if (typeof obj.input !== "object" || obj.input === null || Array.isArray(obj.input)) {
-      return {
-        ok: false,
-        reason: `Input generator wrapper case #${i} 'input' must be a JSON object (required by keytool.py, seed=${seed}).`,
-      };
-    }
-    const layer = obj.layer.trim();
-    const rule = obj.rule.trim();
-    covered.add(rule);
-    cases.push({ layer, rule, input: obj.input });
-  }
-  const missing = requiredRules.filter((r) => !covered.has(r));
+  const parsed = parseInputGeneratorCases(res.stdout, "Input generator wrapper", seed, {
+    zeroMessage: `Input generator wrapper returned zero cases (seed=${seed}).`,
+    invalidJsonFormat: (err, raw) => `Input generator wrapper emitted invalid JSON (seed=${seed}): ${err}; stdout=${raw}`,
+    inputNote: `required by keytool.py, seed=${seed}`,
+  });
+  if (!parsed.ok) return parsed;
+  const missing = requiredRules.filter((r) => !parsed.rules.has(r));
   if (missing.length > 0) {
     return { ok: false, reason: `Input generator wrapper missed locked rules (seed=${seed}): ${missing.join(", ")}.` };
   }
-  return { ok: true, cases, rawStdout: res.stdout.trim() };
+  return { ok: true, cases: parsed.cases, rawStdout: parsed.rawStdout };
 }
 
 export function writeOracleResolutionsFile(
@@ -768,8 +740,8 @@ export function writeOracleResolutionsFile(
   if (existsSync(resolutionsPath)) {
     try {
       const existing = JSON.parse(readFileSync(resolutionsPath, "utf8")) as unknown;
-      if (typeof existing === "object" && existing !== null && !Array.isArray(existing)) {
-        for (const [k, v] of Object.entries(existing as Record<string, unknown>)) {
+      if (isRecord(existing)) {
+        for (const [k, v] of Object.entries(existing)) {
           if (k.trim() && (v === "A" || v === "B")) {
             merged[k.trim()] = v;
           }
@@ -963,7 +935,7 @@ function resolveOrAssembleKeyBrief(params: {
   readonly briefSha256: string;
   readonly requestSha256: string;
 } {
-  const existing = readJournalStateIfPresent(params.journalPath)?.checkers[params.clientRequestId];
+  const existing = replayJournalIfPresent(params.journalPath)?.checkers[params.clientRequestId];
   if (existing && existing.briefId && existing.briefSha256) {
     const existingBriefPath = join(params.runDir, "briefs", `${existing.briefId}.md`);
     if (existsSync(existingBriefPath)) {
@@ -1543,7 +1515,7 @@ function getPairPermanentFailureFlags(
   journalPath: string,
   cids: readonly [string, string],
 ): readonly [boolean, boolean] {
-  const state = readJournalStateIfPresent(journalPath);
+  const state = replayJournalIfPresent(journalPath);
   if (!state) return [false, false];
   const hasFailed = (baseCid: string): boolean =>
     findCheckerCidsForBaseCid(state, baseCid).some((cid) => state.checkers[cid]?.status === "failed");
@@ -1576,7 +1548,7 @@ async function cleanupPairIfAttemptPermanentlyFailed(
   runId: string,
   cids: readonly [string, string],
 ): Promise<void> {
-  const state = readJournalStateIfPresent(journalPath);
+  const state = replayJournalIfPresent(journalPath);
   if (!state) return;
   const [aFailed, bFailed] = getPairPermanentFailureFlags(journalPath, cids);
   if (!aFailed && !bFailed) return;
@@ -1675,7 +1647,7 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
   const decidedTransitionId =
     attempt > 1 ? `${params.runId}:key:decided:r${attempt}` : `${params.runId}:key:decided`;
 
-  const replayed = readJournalStateIfPresent(journalPath);
+  const replayed = replayJournalIfPresent(journalPath);
   if (replayed?.keyStage) {
     assertReplayedKeyStageValid(replayed.keyStage, params);
     return buildKeyStageResult(
@@ -2639,7 +2611,7 @@ export async function requestBuilderReplyViaT3(params: RequestBuilderReplyViaT3P
     timeoutMessage: `Builder reply timed out on round ${params.round} (threadId=${params.threadId}, runId=${sentRunId ?? "latest"}).`,
   });
 
-  if (typeof waited.status === "string" && waited.status !== "completed") {
+  if (waited.status && waited.status !== "completed") {
     if (TERMINAL_FAILED_RUN_STATUSES.has(waited.status)) {
       throw new BuilderReplyTerminalError(params.threadId, waited.status);
     }
@@ -2758,7 +2730,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
   const requestPath = params.requestPath ?? join(params.runDir, "request.txt");
   const journalPath = params.journalPath ?? join(params.runDir, "journal.jsonl");
 
-  const replayed = readJournalStateIfPresent(journalPath);
+  const replayed = replayJournalIfPresent(journalPath);
   const existingLoop = replayed?.reviewLoop;
 
   let startRound = 1;
@@ -2946,19 +2918,14 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
           ? (storedCompletedEntry.payload.findings as ReadonlyArray<unknown>)
           : undefined;
       const eligibleApproveItems = storedRawFindings
-        ? storedRawFindings
-            .map((raw, idx) => {
-              if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
-              const o = raw as Record<string, unknown>;
-              if (typeof o.category !== "string") return undefined;
-              const sev = typeof o.severity === "string" ? o.severity : "nit";
-              const id = typeof o.id === "string" ? o.id : `f-${idx}`;
-              return { id, category: o.category, blocking: sev !== "nit", originalSeverity: sev };
-            })
-            .filter(
-              (item): item is { id: string; category: string; blocking: boolean; originalSeverity: string } =>
-                item !== undefined,
-            )
+        ? storedRawFindings.flatMap((raw, idx) => {
+            if (!isRecord(raw)) return [];
+            const category = readString(raw.category);
+            if (category === undefined) return [];
+            const sev = readString(raw.severity) ?? "nit";
+            const id = readString(raw.id) ?? `f-${idx}`;
+            return [{ id, category, blocking: sev !== "nit", originalSeverity: sev }];
+          })
         : reviewOutput.findings.map((f) => ({
             id: f.id,
             category: f.category,
@@ -3190,7 +3157,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
         const effectiveCtx: ReviewRoundContext = dynamicCtx ?? roundContext;
         roundContext = effectiveCtx;
 
-        const preRoundState = readJournalStateIfPresent(journalPath);
+        const preRoundState = replayJournalIfPresent(journalPath);
         const verifiedSettledForBrief = verifiedSettledDismissalsForBrief(preRoundState, params.lock);
         const verifiedDecisionsForBrief = preRoundState?.decisionsMade ?? [];
         const generalRuleCategoriesForBrief = preRoundState?.generalRuleCategories ?? [];
@@ -3293,7 +3260,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
       roundCompletedSeq = completedEntry.seq;
     }
 
-    const postReviewState = readJournalStateIfPresent(journalPath);
+    const postReviewState = replayJournalIfPresent(journalPath);
     const verifiedDecisions = postReviewState?.decisionsMade ?? [];
 
     if (reviewOutput.verdict === "APPROVE") {
@@ -3710,7 +3677,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
             ? `${effectiveGeneralRuleInstruction}\n${arbiterRes.generalRuleInstruction}`
             : arbiterRes.generalRuleInstruction;
         }
-        const postArbiterDecisions = readJournalStateIfPresent(journalPath)?.decisionsMade ?? verifiedDecisions;
+        const postArbiterDecisions = replayJournalIfPresent(journalPath)?.decisionsMade ?? verifiedDecisions;
         if (arbiterRes.action === "stop") {
           return recordStageStop(
             journalPath,
@@ -3780,14 +3747,8 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
       ...(effectiveGeneralRuleInstruction ? { generalRuleInstruction: effectiveGeneralRuleInstruction } : {}),
     });
     if (!fixResult || fixResult.proofPassed !== true) {
-      const failedHeadSha =
-        typeof fixResult?.headSha === "string" && FULL_SHA_RE.test(fixResult.headSha)
-          ? fixResult.headSha
-          : currentHeadSha;
-      const failureReason =
-        typeof fixResult?.failureReason === "string" && fixResult.failureReason.trim().length > 0
-          ? fixResult.failureReason.trim()
-          : "fix proof failed";
+      const failedHeadSha = fixResult?.headSha && FULL_SHA_RE.test(fixResult.headSha) ? fixResult.headSha : currentHeadSha;
+      const failureReason = readTrimmed(fixResult?.failureReason) ?? "fix proof failed";
       appendJournalEvent(journalPath, {
         runId: params.runId,
         type: "fix_completed",
@@ -3801,7 +3762,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
           failureReason,
         },
       });
-      const postFixDecisions = readJournalStateIfPresent(journalPath)?.decisionsMade ?? verifiedDecisions;
+      const postFixDecisions = replayJournalIfPresent(journalPath)?.decisionsMade ?? verifiedDecisions;
       return recordStageStop(
         journalPath,
         params.runId,
@@ -3814,7 +3775,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
       );
     }
 
-    if (typeof fixResult.headSha !== "string" || !FULL_SHA_RE.test(fixResult.headSha)) {
+    if (!fixResult.headSha || !FULL_SHA_RE.test(fixResult.headSha)) {
       throw new Error(
         `Fix handler for round ${round} returned proofPassed=true with invalid headSha '${String(fixResult.headSha)}'.`,
       );
@@ -3862,6 +3823,6 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
     currentHeadSha,
     [],
     undefined,
-    readJournalStateIfPresent(journalPath)?.decisionsMade,
+    replayJournalIfPresent(journalPath)?.decisionsMade,
   );
 }
