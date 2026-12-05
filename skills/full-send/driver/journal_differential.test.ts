@@ -893,10 +893,8 @@ describe("Step 2: codec, typed journal events, and split reducer", () => {
       });
 
       const parsed = parseJournalFile(jp);
-      expect(new Set(parsed.entries.map((e) => e.type)).size).toBe(JOURNAL_EVENT_TYPES.length);
-
-      // Replay every prefix 1..N and compare the FULL replayed state against the
-      // base-reducer golden fixture captured from `origin/main`.
+      // Replay every prefix 1..N of the 52 baseline event types and compare the FULL replayed state
+      // against the base-reducer golden fixture captured from `origin/main`.
       const fixturePath = join(dirname(import.meta.path), "fixtures", "journal_prefix_states.json");
       const lines = readFileSync(jp, "utf8").trim().split("\n");
       const expectedFixture = JSON.parse(readFileSync(fixturePath, "utf8")) as {
@@ -915,6 +913,32 @@ describe("Step 2: codec, typed journal events, and split reducer", () => {
         expect(Object.getPrototypeOf(r.state.categoryFindingCounts)).toBeNull();
         expect(serializeWithOwnUndefined(r.state)).toEqual(expectedFixture.prefixStates[k - 1]);
       }
+
+      // Append Fix E's checker_transcript_scanned event after the 52-event golden fixture so
+      // exhaustive coverage holds across all JOURNAL_EVENT_TYPES without mutating the baseline fixture.
+      append(jp, {
+        runId,
+        type: "checker_transcript_scanned",
+        stage: "checker",
+        transitionId: cid3,
+        payload: {
+          role: "arbiter",
+          briefId: "a1",
+          briefSha256: briefSha,
+          requestSha256: reqSha,
+          baseSha,
+          commitSha: head1,
+          clientRequestId: cid3,
+          threadId: "th-3",
+          modelSelection,
+          ok: true,
+          scannedItems: 4,
+          violations: [],
+        },
+      });
+      const parsedWithFixE = parseJournalFile(jp);
+      expect(new Set(parsedWithFixE.entries.map((e) => e.type)).size).toBe(JOURNAL_EVENT_TYPES.length);
+      expect(parsed.entries.length).toBe(expectedFixture.eventCount);
 
       const final = replayJournal(jp).state;
       expect(final.status).toBe("completed");

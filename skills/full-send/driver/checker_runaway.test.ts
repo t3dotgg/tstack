@@ -183,7 +183,7 @@ describe("Fix D (R-P5): runaway checker caps and retry limits", () => {
           s.fakeT3.setThreadState(thread!.threadId, { status: "running" });
           return Promise.resolve({ threadId: thread!.threadId, runId: thread!.runId, status: "interrupt_requested" });
         }
-        if (name === "t3_thread_read" && intRequested && isAttempt1) {
+        if (name === "t3_thread_read" && args.view === "messages" && intRequested && isAttempt1) {
           if (++confirmReadCount === 1) return Promise.resolve(threadReply(thread!.runId));
           s.fakeT3.setThreadState(thread!.threadId, { status: "interrupted" });
         }

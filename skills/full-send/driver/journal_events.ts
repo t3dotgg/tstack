@@ -62,6 +62,7 @@ export const JOURNAL_EVENT_TYPES = [
   "checker_capped",
   "checker_no_output_repair_requested",
   "checker_no_output",
+  "checker_transcript_scanned",
   "checker_cleaned_up",
   "checker_cleanup_deferred",
   "key_stage_decided",
@@ -111,6 +112,7 @@ export type CheckerJournalEventType =
   | "checker_capped"
   | "checker_no_output_repair_requested"
   | "checker_no_output"
+  | "checker_transcript_scanned"
   | "checker_cleaned_up"
   | "checker_cleanup_deferred";
 
@@ -390,6 +392,17 @@ export interface CheckerNoOutputPayload extends CheckerBasePayload {
   readonly error: string;
 }
 
+export interface CheckerForbiddenToolViolation {
+  readonly toolName: string;
+  readonly itemId: string | null;
+}
+
+export interface CheckerTranscriptScannedPayload extends CheckerBasePayload {
+  readonly ok: boolean;
+  readonly scannedItems: number;
+  readonly violations: ReadonlyArray<CheckerForbiddenToolViolation>;
+}
+
 export type CheckerCleanedUpPayload = CheckerBasePayload;
 
 export interface CheckerCleanupDeferredPayload extends CheckerBasePayload {
@@ -429,6 +442,9 @@ export interface CheckerRunRecord extends CheckerBasePayload {
   readonly repairBaselinePending?: boolean;
   readonly initialThreadRunId?: string;
   readonly lastAssistantMessage?: string;
+  readonly transcriptScanned?: boolean;
+  readonly transcriptScanOk?: boolean;
+  readonly forbiddenToolViolations?: ReadonlyArray<CheckerForbiddenToolViolation>;
 }
 
 export interface KeyStageBase {
@@ -920,6 +936,8 @@ export interface RunStoppedPayload extends RunStoppedBase {
   readonly lastAssistantMessage?: string;
   readonly projectId?: string;
   readonly checkoutDir?: string;
+  readonly scannedItems?: number;
+  readonly violations?: ReadonlyArray<CheckerForbiddenToolViolation>;
 }
 
 export interface RunStoppedRecord extends RunStoppedBase {
@@ -1043,6 +1061,7 @@ export interface JournalEventPayloadMap {
   readonly checker_capped: CheckerCappedPayload;
   readonly checker_no_output_repair_requested: CheckerNoOutputRepairRequestedPayload;
   readonly checker_no_output: CheckerNoOutputPayload;
+  readonly checker_transcript_scanned: CheckerTranscriptScannedPayload;
   readonly checker_cleaned_up: CheckerCleanedUpPayload;
   readonly checker_cleanup_deferred: CheckerCleanupDeferredPayload;
   readonly key_stage_decided: KeyStageDecidedPayload;

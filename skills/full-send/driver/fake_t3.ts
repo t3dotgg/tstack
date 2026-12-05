@@ -77,6 +77,7 @@ export type FakeFault = (
         readonly inputFirst?: boolean;
       }>;
       readonly extraPaddingItems?: number;
+      readonly extraActivityItems?: ReadonlyArray<Record<string, unknown>>;
       readonly assistantMessage?: string;
       readonly clearOutput?: boolean;
       remaining?: number;
@@ -119,6 +120,10 @@ export interface FakeThreadRecord {
   transientStatus?: string;
   itemCountOverride?: number;
   archived?: boolean;
+  settled?: boolean;
+  delegatedWorkSettled?: boolean;
+  pendingBackgroundTasks?: number;
+  activeDelegatedTasks?: number;
   output: unknown;
   readonly createdAt: string;
   updatedAt: string;
@@ -350,9 +355,14 @@ export interface FakeT3Server {
       readonly status?: string;
       readonly itemCount?: number;
       readonly archived?: boolean;
+      readonly settled?: boolean;
+      readonly delegatedWorkSettled?: boolean;
+      readonly pendingBackgroundTasks?: number;
+      readonly activeDelegatedTasks?: number;
       readonly output?: unknown;
     },
   ): void;
+  appendActivityItem(threadId: string, item: Record<string, unknown>): void;
   injectFault(toolName: string, fault: FakeFault): void;
   clearFaults(): void;
   stop(): void;
@@ -735,6 +745,28 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
               if (fault.clearOutput) {
                 computedOutput = null;
               }
+              if (Array.isArray(fault.extraActivityItems)) {
+                for (const rawExtra of fault.extraActivityItems) {
+                  const pos = activityItems.length;
+                  activityItems.push({
+                    ...makeActivityItem(
+                      { threadId },
+                      {
+                        position: pos,
+                        itemId: typeof rawExtra.itemId === "string" ? rawExtra.itemId : `${threadId}:extra:${pos}`,
+                        runId: typeof rawExtra.runId === "string" ? rawExtra.runId : runId,
+                        type: typeof rawExtra.type === "string" ? rawExtra.type : "mcp_tool_call",
+                        status: typeof rawExtra.status === "string" ? rawExtra.status : "completed",
+                        title: typeof rawExtra.title === "string" ? rawExtra.title : null,
+                        text: typeof rawExtra.text === "string" ? rawExtra.text : "",
+                        updatedAt: nowIso,
+                      },
+                    ),
+                    ...rawExtra,
+                    position: pos,
+                  } as FakeActivityItem);
+                }
+              }
               if (typeof fault.assistantMessage === "string" && fault.assistantMessage.length > 0) {
                 const pos = activityItems.length;
                 activityItems.push(
@@ -1115,13 +1147,18 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
             itemCount,
             pendingRequestCount: thread.pendingRequestCount,
             archived: Boolean(thread.archived),
-            settled: false,
+            settled: thread.settled ?? false,
+            ...(thread.delegatedWorkSettled !== undefined ? { delegatedWorkSettled: thread.delegatedWorkSettled } : {}),
             settledAt: null,
             snoozed: false,
             snoozedUntil: null,
             pinned: false,
             blockedOnThreadWait: false,
-            pendingBackgroundTasks: [],
+            pendingBackgroundTasks:
+              (thread.pendingBackgroundTasks ?? 0) > 0
+                ? Array.from({ length: thread.pendingBackgroundTasks ?? 0 }, (_, idx) => ({ id: `bg-${idx}`, status: "running" }))
+                : [],
+            ...(thread.activeDelegatedTasks !== undefined ? { activeDelegatedTasks: thread.activeDelegatedTasks } : {}),
             createdAt: thread.createdAt,
             updatedAt: thread.updatedAt,
           };
@@ -1148,7 +1185,9 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
           const formatItem = (item: FakeActivityItem, offset = 0): Record<string, unknown> => {
             const slice = item.text.slice(offset, offset + maxChars);
             const nextTextOffset = offset + slice.length < item.text.length ? offset + slice.length : null;
+            const rawExtra = item as unknown as Record<string, unknown>;
             return {
+              ...rawExtra,
               position: item.position,
               visibility: item.visibility,
               sourceThreadId: item.sourceThreadId,
@@ -1313,6 +1352,8 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
           }
           thread.status = "interrupted";
           thread.transientStatus = undefined;
+          thread.pendingRequestCount = 0;
+          thread.pendingRequests.length = 0;
           thread.updatedAt = new Date().toISOString();
           return ok({
             threadId: thread.threadId,
@@ -1547,7 +1588,30 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
       }
       if (patch.itemCount !== undefined) rec.itemCountOverride = patch.itemCount;
       if (patch.archived !== undefined) rec.archived = patch.archived;
+      if (patch.settled !== undefined) rec.settled = patch.settled;
+      if (patch.delegatedWorkSettled !== undefined) rec.delegatedWorkSettled = patch.delegatedWorkSettled;
+      if (patch.pendingBackgroundTasks !== undefined) rec.pendingBackgroundTasks = patch.pendingBackgroundTasks;
+      if (patch.activeDelegatedTasks !== undefined) rec.activeDelegatedTasks = patch.activeDelegatedTasks;
       if (patch.output !== undefined) rec.output = structuredClone(patch.output);
+    },
+    appendActivityItem(threadId, item) {
+      const rec = threads.get(threadId);
+      if (!rec) throw new Error(`Unknown fake thread '${threadId}'.`);
+      const pos = rec.activityItems.length;
+      rec.activityItems.push({
+        ...makeActivityItem(rec, {
+          position: pos,
+          itemId: typeof item.itemId === "string" ? item.itemId : `${threadId}:appended:${pos}`,
+          runId: typeof item.runId === "string" ? item.runId : rec.runId,
+          type: typeof item.type === "string" ? item.type : "mcp_tool_call",
+          status: typeof item.status === "string" ? item.status : "completed",
+          title: typeof item.title === "string" ? item.title : null,
+          text: typeof item.text === "string" ? item.text : "",
+          updatedAt: new Date().toISOString(),
+        }),
+        ...item,
+        position: pos,
+      } as FakeActivityItem);
     },
     injectFault(toolName, fault) {
       const queue = faults.get(toolName) ?? [];
