@@ -21,7 +21,9 @@ import {
   CheckerNoOutputError,
   CheckerRunawayError,
   createIsolatedCheckout,
+  OVERSIZED_BRIEF_PATH,
   runChecker,
+  T3_MESSAGE_MAX_CHARS,
 } from "./checker.ts";
 import { DEFAULT_FAKE_CAPABILITIES, startFakeT3Server } from "./fake_t3.ts";
 import { captureRequestVerbatim, type CheckerRunRecord, replayJournal, resolveRunPaths, sha256Bytes } from "./journal.ts";
@@ -29,8 +31,10 @@ import { loadLockFile } from "./lock.ts";
 import {
   CheckerOutputValidationError,
   getCheckerOutputSchema,
+  getIntegrityJudgeOutputSchema,
   type ReviewerOutput,
   validateCheckerOutput,
+  validateIntegrityJudgeOutput,
 } from "./schemas.ts";
 import { getFileModeOctal, McpClient, type McpToolCaller, ThreadStalledError } from "./t3.ts";
 
@@ -3320,6 +3324,89 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
       expect(runGit(["status", "--porcelain"], out2.checkoutDir)).toBe("");
       expect(readFileSync(join(out2.checkoutDir, "file.txt"), "utf8")).toBe("orphan-v2\n");
     } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("R-P20: a brief over T3's message limit is sent whole through the checkout, never inline or truncated", () => {
+  test("an integrity judge with 122 flags over 120,000 characters launches and reads every flag, in order, from the checkout", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "tstack-rp20-oversized-brief-"));
+    const fakeT3 = startFakeT3Server({ requireRegisteredProject: true });
+    const client = new McpClient({ mcpUrl: fakeT3.mcpUrl, token: fakeT3.token });
+    try {
+      const repoDir = join(tmp, "builder-repo");
+      const { baseSha, headSha } = createFixtureRepo(repoDir);
+      const run = setupRunFixture(tmp);
+      const { lock } = loadLockFile();
+      const flagIds = Array.from({ length: 122 }, (_, i) => `T-${i.toString(16).padStart(8, "0")}`);
+      const flags = flagIds.map((id) => `${id} tests/import.test.ts:12  [test code removed or changed]\n  - ${"assertion context ".repeat(60).trim()}`);
+      const brief = assembleBrief({
+        runDir: run.runDir,
+        expectedRequestSha256: run.requestSha256,
+        role: "integrity_judge",
+        briefId: "integrity-rp20-oversized",
+        baseSha,
+        headSha,
+        findingContext: `Test-integrity scan flags:\n${flags.join("\n\n")}\n\nEarlier rulings: none`,
+      });
+      const briefText = readFileSync(brief.briefPath, "utf8");
+      expect(briefText.length).toBeGreaterThan(120_000);
+
+      // The fake judge follows the launch message: it opens the file the message names and rules on the flags it finds.
+      let attachment: string | undefined;
+      let statusInCheckout: string | undefined;
+      let headInCheckout: string | undefined;
+      fakeT3.injectFault("t3_thread_launch", {
+        kind: "on_call",
+        handler(args) {
+          const checkout = fakeT3.projects.get(String(args.projectId))!.workspaceRoot!;
+          const named = /`([^`]+)` under the root of this workspace/u.exec(String(args.message ?? ""));
+          attachment = readFileSync(join(checkout, named![1]!), "utf8");
+          statusInCheckout = runGit(["-C", checkout, "status", "--porcelain", "--ignored"]);
+          headInCheckout = runGit(["-C", checkout, "rev-parse", "HEAD"]);
+          const judged = [...attachment.matchAll(/^(T-[0-9a-f]{8}) /gmu)].map((m) => m[1]!);
+          fakeT3.setDefaultOutput({
+            verdict: "PASS",
+            rulings: judged.map((id) => ({ flag_id: id, ruling: "KEEP", rule: "R7", category: "new-test", reason: "ok", alternative: null })),
+            claim_rulings: [],
+          });
+        },
+      });
+
+      const res = await runChecker({
+        runId: "fs-checker-rp20",
+        runDir: run.runDir,
+        repoRoot: repoDir,
+        role: "integrity_judge",
+        commitSha: headSha,
+        baseSha,
+        brief,
+        lock,
+        capabilities: DEFAULT_FAKE_CAPABILITIES,
+        client,
+        outputSchemaOverride: getIntegrityJudgeOutputSchema({ expectedFlagIds: flagIds, includeClaimRulings: true }),
+        validateOutputOverride: (raw) => validateIntegrityJudgeOutput(raw, { expectedFlagIds: flagIds }),
+      });
+
+      const message = String(fakeT3.calls.find((c) => c.toolName === "t3_thread_launch")!.args.message ?? "");
+      expect(message.length).toBeLessThanOrEqual(T3_MESSAGE_MAX_CHARS);
+      expect(message).toContain(`\`${OVERSIZED_BRIEF_PATH}\` under the root of this workspace (sha256 \`${brief.briefSha256}\`)`);
+      // The judge got the whole brief byte for byte, with all 122 flags in their original order.
+      expect(attachment).toBe(briefText);
+      const scanSection = attachment!.slice(
+        attachment!.indexOf("Test-integrity scan flags:\n") + "Test-integrity scan flags:\n".length,
+        attachment!.indexOf("\n\nEarlier rulings: none"),
+      );
+      expect(scanSection).toBe(flags.join("\n\n"));
+      expect(res.output.rulings.map((r) => r.flag_id)).toEqual(flagIds);
+      // The attachment lives inside .git/, so the checked-out tree is exactly the pinned commit.
+      expect(OVERSIZED_BRIEF_PATH.startsWith(".git/")).toBe(true);
+      expect(headInCheckout).toBe(headSha);
+      expect(statusInCheckout).toBe("");
+    } finally {
+      await client.close();
+      fakeT3.stop();
       rmSync(tmp, { recursive: true, force: true });
     }
   });

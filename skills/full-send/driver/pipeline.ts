@@ -3755,6 +3755,10 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           proofSummary: latestProof?.summary,
           sweepGroups: latestSweep?.groups,
           integrityRulings: latestIntegrity?.rulings.map((r) => `${r.flagId} ${r.ruling}: ${r.reason}`),
+          getDriverRequiredFiles: () => {
+            const runner = replayJournal(runPaths.journalPath).state.build?.gradeRunner;
+            return runner ? [runner.entry] : [];
+          },
           builderClaims: currentClaims,
           ...(ownerClarifications ? { extraInstructions: ownerClarifications } : {}),
           ...(state.extraLimits.review ? { extraMaxRounds: state.extraLimits.review } : {}),

@@ -571,6 +571,12 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
           return ok(formatCapabilitiesResponse(capabilities));
 
         case "t3_thread_launch": {
+          // Mirrors the recorded T3 schema (fixtures/t3/t3_thread_launch.json: message.maxLength 120000).
+          if (typeof args.message === "string" && args.message.length > 120000) {
+            return toolErr(
+              `Invalid parameters for tool 't3_thread_launch': Expected a value with a length of at most 120000 at ["message"]`,
+            );
+          }
           const projectId = typeof args.projectId === "string" ? args.projectId.trim() : "";
           if (!projectId) {
             return toolErr("t3_thread_launch requires projectId for external MCP clients.");

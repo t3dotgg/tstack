@@ -298,6 +298,8 @@ export interface RunReviewLoopParams extends ReviewRoundContext {
   readonly runtimeMode?: "approval-required" | "auto";
   readonly extraMaxRounds?: number;
   readonly allowBaseShaAdvance?: boolean;
+  /** Files the driver itself made the builder commit, resolved for each reviewed head (R-P18). */
+  readonly getDriverRequiredFiles?: (info: { readonly round: number; readonly headSha: string }) => ReadonlyArray<string>;
 }
 
 export type RunReviewLoopResult =
@@ -3116,6 +3118,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
     let reviewOutput: ReviewerOutput;
     let briefSha256: string;
     let roundCompletedSeq: number | undefined;
+    const driverRequiredFiles = params.getDriverRequiredFiles?.({ round, headSha: currentHeadSha }) ?? [];
 
     if (activeResume?.status === "completed") {
       if (!activeResume.briefSha256) {
@@ -3175,6 +3178,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
           proofSummary: effectiveCtx.proofSummary,
           sweepGroups: effectiveCtx.sweepGroups,
           integrityRulings: effectiveCtx.integrityRulings,
+          ...(driverRequiredFiles.length > 0 ? { driverRequiredFiles } : {}),
           ...(verifiedSettledForBrief.length > 0
             ? { settledDismissals: verifiedSettledForBrief.map(formatSettledDismissalForBrief) }
             : {}),
@@ -3553,12 +3557,12 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
         throw err;
       }
 
-      // Reject any attempt to re-dispute a blocker already upheld by the arbiter on this head.
+      // Reject any attempt to re-dispute a finding already upheld by the arbiter on this head.
       const activeFindingById = new Map(activeFindings.map((f) => [f.id, f] as const));
       for (const resp of validatedReply.responses) {
         if (resp.action !== "dispute") continue;
         const finding = activeFindingById.get(resp.finding_id);
-        if (!finding || finding.severity !== "blocker") continue;
+        if (!finding) continue;
         const priorUpheld = findUpheldRulingOnHead(
           finding,
           currentHeadSha,
@@ -3612,7 +3616,8 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
     for (const resp of responses) {
       const finding = findingById.get(resp.finding_id)!;
       if (resp.action === "fix") hasAnyFix = true;
-      if (finding.severity === "blocker" && resp.action === "dispute") {
+      // R-P19: every dispute goes to the arbiter, whatever the finding's severity.
+      if (resp.action === "dispute") {
         disputedBlockers.push({ finding, response: resp });
       }
     }
@@ -3665,6 +3670,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
           proofSummary: roundContext.proofSummary,
           sweepGroups: roundContext.sweepGroups,
           integrityRulings: roundContext.integrityRulings,
+          ...(driverRequiredFiles.length > 0 ? { driverRequiredFiles } : {}),
           lock: params.lock,
           capabilities: params.capabilities,
           client: params.client,

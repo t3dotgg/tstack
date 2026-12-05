@@ -3802,6 +3802,7 @@ sys.exit(2)
     );
     chmodSync(fakeGhPath, 0o700);
 
+    const reviewerBriefs: string[] = [];
     const fakeT3 = startFakeT3Server({
       outputHandler: (args) => {
         const title = String(args.title ?? "");
@@ -3835,6 +3836,7 @@ sys.exit(2)
             ],
           };
         }
+        reviewerBriefs.push(msg);
         return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: fixedHeadSha, findings: [] };
       },
     });
@@ -3918,6 +3920,27 @@ sys.exit(2)
       expect(finalState.gradePlans?.[fixedHeadSha]?.mode).toBe("oracle-grade");
       expect(finalState.gradePlans?.[fixedHeadSha]?.oracleFiles).toHaveLength(2);
       expect(finalState.gateReceipts?.receipts).toEqual(["proof", "answer-key", "sweep", "integrity", "review"]);
+
+      // R-P18: the reviewer is told the driver required the runner shim, so it never asks to delete it.
+      expect(reviewerBriefs).toHaveLength(1);
+      // Whole section, bounded by a blank line before its heading and the next heading or `Instructions:` after it.
+      const sectionHeading = "### Driver-Required Files (not unrequested scope)";
+      const expectedDriverRequiredSection = [
+        sectionHeading,
+        "",
+        "The full-send driver required the builder to commit these files (for example the grading runner shim for the locked test entry point). They are part of the pipeline's contract, not scope the builder added on its own: never ask to delete or move them out of the change. Real defects inside them may still be reported.",
+        "- `scripts/grade_runner.py`",
+      ].join("\n");
+      const reviewerBrief = reviewerBriefs[0]!;
+      expect(reviewerBrief.split(sectionHeading)).toHaveLength(2);
+      const sectionOpening = `\n\n${sectionHeading}\n`;
+      expect(reviewerBrief.includes(sectionOpening)).toBe(true);
+      const sectionStart = reviewerBrief.indexOf(sectionOpening) + 2;
+      const sectionBoundaries = ["\n\n### ", "\n\nInstructions:"]
+        .map((boundary) => reviewerBrief.indexOf(boundary, sectionStart + sectionHeading.length))
+        .filter((index) => index !== -1);
+      expect(sectionBoundaries).not.toHaveLength(0);
+      expect(reviewerBrief.slice(sectionStart, Math.min(...sectionBoundaries))).toBe(expectedDriverRequiredSection);
 
       // Both driver grade stage AND ShellGateRecorder (`gate record answer-key`) ran keytool.py with --oracle-files and --files, and ZERO failed early invocations occurred!
       const ktRecords = readFileSync(keytoolLogPath, "utf8")

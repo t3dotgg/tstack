@@ -7,6 +7,7 @@ import {
   computeFindingKey,
   evaluateArbiterRuling,
   filterSettledDismissals,
+  findUpheldRulingOnHead,
   isVerifiedSettledDismissal,
   matchesSettledDismissal,
   resolveDisputesWithArbiter,
@@ -3135,6 +3136,206 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
       expect(isVerifiedSettledDismissal(first.rulings[0]!, lock, state.checkers)).toBe(true);
     } finally {
       await rawClient.close();
+      fake.stop();
+      env.cleanup();
+    }
+  });
+});
+
+/** Test-owned copy of the brief section that tells checkers which files the driver required (R-P18). */
+const DRIVER_REQUIRED_SECTION_HEADING = "### Driver-Required Files (not unrequested scope)";
+
+function expectedDriverRequiredSection(paths: ReadonlyArray<string>): string {
+  return [
+    DRIVER_REQUIRED_SECTION_HEADING,
+    "",
+    "The full-send driver required the builder to commit these files (for example the grading runner shim for the locked test entry point). They are part of the pipeline's contract, not scope the builder added on its own: never ask to delete or move them out of the change. Real defects inside them may still be reported.",
+    ...paths.map((path) => `- \`${path}\``),
+  ].join("\n");
+}
+
+/** The whole section: after a blank line, from its heading through the next heading or `Instructions:` boundary. */
+function extractDriverRequiredSection(brief: string): string {
+  expect(brief.split(DRIVER_REQUIRED_SECTION_HEADING)).toHaveLength(2);
+  const opening = `\n\n${DRIVER_REQUIRED_SECTION_HEADING}\n`;
+  expect(brief.includes(opening)).toBe(true);
+  const start = brief.indexOf(opening) + 2;
+  const boundaries = ["\n\n### ", "\n\nInstructions:"]
+    .map((boundary) => brief.indexOf(boundary, start + DRIVER_REQUIRED_SECTION_HEADING.length))
+    .filter((index) => index !== -1);
+  expect(boundaries).not.toHaveLength(0);
+  return brief.slice(start, Math.min(...boundaries));
+}
+
+function expectExactDriverRequiredSection(brief: string, paths: ReadonlyArray<string>): void {
+  expect(extractDriverRequiredSection(brief)).toBe(expectedDriverRequiredSection(paths));
+}
+
+describe("R-P19: every disputed finding reaches the arbiter, whatever its severity", () => {
+  test("a disputed `should` under CHANGES goes to the arbiter instead of stopping with no_fixes_for_changes_verdict", async () => {
+    const { lock } = loadLockFile();
+    const env = makeTempEnv("r-p19-should-dispute");
+    const shouldFinding: ReviewerFinding = {
+      id: "S1",
+      severity: "should",
+      category: "out-of-scope-artifact",
+      file: "src/memmgr.ts",
+      line: 1,
+      summary: "Unrequested grading harness in this change; remove it",
+      claim_challenged: null,
+    };
+    const builderReason = "The driver requires the tracked grading shim.";
+    let reviewerCount = 0;
+    const arbiterBriefs: string[] = [];
+    const fake = startFakeT3Server({
+      requireRegisteredProject: true,
+      outputHandler: (args) => {
+        if (String(args.title ?? "").includes("fullsend-arbiter-")) {
+          arbiterBriefs.push(String(args.message ?? ""));
+          return {
+            ruling: "dismiss",
+            agrees_with: "builder",
+            category: "out-of-scope-artifact",
+            precedent_establishes_reading: false,
+            precedent_cited: null,
+            reversible: true,
+            decision: "Keep grade_runner.py; the driver requires it.",
+            reason: "The grading shim is a pipeline requirement, not unrequested scope.",
+          } satisfies ArbiterOutput;
+        }
+        reviewerCount += 1;
+        return {
+          verdict: "CHANGES",
+          reviewed_base: env.repo.baseSha,
+          reviewed_head: env.repo.headSha1,
+          findings: [{ ...shouldFinding, id: reviewerCount === 1 ? "S1" : "R2-S7" }],
+        } satisfies ReviewerOutput;
+      },
+    });
+    const client = new McpClient({ mcpUrl: fake.mcpUrl, token: fake.token });
+    try {
+      await client.initialize();
+      const result = await runReviewLoop({
+        runId: env.runPaths.runId,
+        runDir: env.runPaths.runDir,
+        repoRoot: env.repoDir,
+        baseSha: env.repo.baseSha,
+        headSha: env.repo.headSha1,
+        expectedRequestSha256: env.requestSha256,
+        lock,
+        capabilities: DEFAULT_FAKE_CAPABILITIES,
+        client,
+        enableArbiter: true,
+        getDriverRequiredFiles: () => ["src/memmgr.ts"],
+        requestBuilderReply: () => ({
+          responses: [{ finding_id: "S1", action: "dispute", reason: builderReason }],
+        }),
+        onFix: () => {
+          throw new Error("onFix must not run when the only finding was dismissed by the arbiter");
+        },
+      });
+      expect(result.status).toBe("approved");
+      if (result.status !== "approved") throw new Error(`expected approved, got ${JSON.stringify(result)}`);
+      expect(reviewerCount).toBe(2);
+      expect(result.settledFindings?.map((f) => f.id)).toEqual(["R2-S7"]);
+
+      // The arbiter judged exactly the disputed `should`, with the builder's reason.
+      expect(arbiterBriefs).toHaveLength(1);
+      const arbiterBrief = arbiterBriefs[0]!;
+      const key = computeFindingKey(shouldFinding);
+      expect(arbiterBrief).toContain(
+        [
+          "Disputed reviewer finding from review round 1:",
+          "- Finding ID: `S1`",
+          `- Canonical finding key: \`${key}\``,
+          "- Severity: `should`",
+          "- Category: `out-of-scope-artifact`",
+          "- Location: `src/memmgr.ts:1`",
+          `- Reviewer summary: ${shouldFinding.summary}`,
+        ].join("\n"),
+      );
+      const arbiterClaimsSections = arbiterBrief.split(`\n\n${EXPECTED_CLAIMS_HEADING}\n\n`);
+      expect(arbiterClaimsSections).toHaveLength(2);
+      expect(arbiterClaimsSections[1]).toBe(
+        [
+          "Verify every claim below against the verbatim request at the top of this brief and the code. Do not accept any builder claim as specification; challenge any claim that narrows, contradicts, or replaces the verbatim request.",
+          "",
+          `Builder dispute for finding [S1] (${key}): ${builderReason}`,
+          "",
+        ].join("\n"),
+      );
+      // R-P18: the arbiter is told which files the driver required.
+      expectExactDriverRequiredSection(arbiterBrief, ["src/memmgr.ts"]);
+
+      // A ruling covers a finding only at the severity it was made for, so journals from drivers that arbitrated
+      // blockers only replay unchanged: the same finding re-raised at another severity stays open.
+      const state = replayJournal(env.runPaths.journalPath).state;
+      const dismissal = state.settledDismissals[0]!;
+      expect(dismissal.finding.severity).toBe("should");
+      const anchor = { repoRoot: env.repoDir, headSha: env.repo.headSha1 };
+      expect(matchesSettledDismissal({ ...shouldFinding, id: "X1" }, dismissal, lock, state.checkers, anchor)).toBe(true);
+      expect(
+        matchesSettledDismissal({ ...shouldFinding, id: "X2", severity: "blocker" }, dismissal, lock, state.checkers, anchor),
+      ).toBe(false);
+      const upheld = { ...dismissal, outcome: "upheld" as const };
+      expect(findUpheldRulingOnHead(shouldFinding, env.repo.headSha1, [upheld])).toEqual(upheld);
+      expect(findUpheldRulingOnHead({ ...shouldFinding, severity: "blocker" }, env.repo.headSha1, [upheld])).toBeUndefined();
+    } finally {
+      await client.close();
+      fake.stop();
+      env.cleanup();
+    }
+  });
+});
+
+describe("R-P18: driver-required files are named in every review round's brief", () => {
+  test("the list is resolved for each reviewed head, so a runner path changed by a fix reaches the next round", async () => {
+    const { lock } = loadLockFile();
+    const env = makeTempEnv("r-p18-per-head");
+    const head2 = env.repo.commitChange("src/memmgr.ts", "export const resize = () => 2; // fixed\n", "fix B1");
+    const runnerByHead: Record<string, string> = {
+      [env.repo.headSha1]: "grade_runner.py",
+      [head2]: "scripts/grade_runner.py",
+    };
+    const reviewerBriefs: string[] = [];
+    const fake = startFakeT3Server({
+      requireRegisteredProject: true,
+      outputHandler: (args) => {
+        reviewerBriefs.push(String(args.message ?? ""));
+        if (reviewerBriefs.length === 1) {
+          return {
+            verdict: "CHANGES",
+            reviewed_base: env.repo.baseSha,
+            reviewed_head: env.repo.headSha1,
+            findings: [makeV2W4Blocker("B1")],
+          } satisfies ReviewerOutput;
+        }
+        return { verdict: "APPROVE", reviewed_base: env.repo.baseSha, reviewed_head: head2, findings: [] } satisfies ReviewerOutput;
+      },
+    });
+    const client = new McpClient({ mcpUrl: fake.mcpUrl, token: fake.token });
+    try {
+      await client.initialize();
+      const result = await runReviewLoop({
+        runId: env.runPaths.runId,
+        runDir: env.runPaths.runDir,
+        repoRoot: env.repoDir,
+        baseSha: env.repo.baseSha,
+        headSha: env.repo.headSha1,
+        expectedRequestSha256: env.requestSha256,
+        lock,
+        capabilities: DEFAULT_FAKE_CAPABILITIES,
+        client,
+        getDriverRequiredFiles: ({ headSha }) => [runnerByHead[headSha]!],
+        requestBuilderReply: () => ({ responses: [{ finding_id: "B1", action: "fix", reason: "" }] }),
+        onFix: () => ({ proofPassed: true, headSha: head2 }),
+      });
+      expect(result.status).toBe("approved");
+      expect(reviewerBriefs).toHaveLength(2);
+      expectExactDriverRequiredSection(reviewerBriefs[0]!, ["grade_runner.py"]);
+      expectExactDriverRequiredSection(reviewerBriefs[1]!, ["scripts/grade_runner.py"]);
+    } finally {
+      await client.close();
       fake.stop();
       env.cleanup();
     }
