@@ -1,0 +1,628 @@
+{
+  "schemaVersion": 1,
+  "tool": "t3_project_list",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "environmentId": {
+        "type": "string"
+      },
+      "cursor": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 1
+      }
+    }
+  },
+  "outputSchema": {
+    "type": "object",
+    "properties": {
+      "projects": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            },
+            "workspaceRoot": {
+              "type": "string"
+            },
+            "repositoryIdentity": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "canonicalKey": {
+                      "type": "string"
+                    },
+                    "locator": {
+                      "type": "object",
+                      "properties": {
+                        "source": {
+                          "type": "string",
+                          "enum": [
+                            "git-remote"
+                          ]
+                        },
+                        "remoteName": {
+                          "type": "string"
+                        },
+                        "remoteUrl": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "source",
+                        "remoteName",
+                        "remoteUrl"
+                      ],
+                      "additionalProperties": true
+                    },
+                    "webUrl": {
+                      "type": "string"
+                    },
+                    "rootPath": {
+                      "type": "string"
+                    },
+                    "displayName": {
+                      "type": "string"
+                    },
+                    "provider": {
+                      "type": "string"
+                    },
+                    "owner": {
+                      "type": "string"
+                    },
+                    "name": {
+                      "type": "string"
+                    },
+                    "origin": {
+                      "type": "object",
+                      "properties": {
+                        "canonicalKey": {
+                          "type": "string"
+                        },
+                        "remoteUrl": {
+                          "type": "string"
+                        },
+                        "displayName": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "canonicalKey"
+                      ],
+                      "additionalProperties": true
+                    }
+                  },
+                  "required": [
+                    "canonicalKey",
+                    "locator"
+                  ],
+                  "additionalProperties": true
+                },
+                {
+                  "type": "null"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "faviconPath": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "projectIcon": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string",
+                      "enum": [
+                        "lucide"
+                      ]
+                    },
+                    "name": {
+                      "type": "string"
+                    },
+                    "color": {
+                      "type": "string",
+                      "enum": [
+                        "gray",
+                        "red",
+                        "orange",
+                        "amber",
+                        "yellow",
+                        "lime",
+                        "green",
+                        "emerald",
+                        "teal",
+                        "cyan",
+                        "sky",
+                        "blue",
+                        "indigo",
+                        "violet",
+                        "purple",
+                        "fuchsia",
+                        "pink",
+                        "rose"
+                      ]
+                    },
+                    "monogramText": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "monogram": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "name",
+                    "color"
+                  ],
+                  "additionalProperties": true
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string",
+                      "enum": [
+                        "emoji"
+                      ]
+                    },
+                    "emoji": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "emoji"
+                  ],
+                  "additionalProperties": true
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string",
+                      "enum": [
+                        "monogram"
+                      ]
+                    },
+                    "text": {
+                      "type": "string"
+                    },
+                    "color": {
+                      "type": "string",
+                      "enum": [
+                        "gray",
+                        "red",
+                        "orange",
+                        "amber",
+                        "yellow",
+                        "lime",
+                        "green",
+                        "emerald",
+                        "teal",
+                        "cyan",
+                        "sky",
+                        "blue",
+                        "indigo",
+                        "violet",
+                        "purple",
+                        "fuchsia",
+                        "pink",
+                        "rose"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "text",
+                    "color"
+                  ],
+                  "additionalProperties": true
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ],
+                  "additionalProperties": true
+                },
+                {
+                  "type": "null"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "defaultModelSelection": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "provider": {
+                      "anyOf": [
+                        {},
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "instanceId": {
+                      "anyOf": [
+                        {},
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "model": {},
+                    "options": {
+                      "anyOf": [
+                        {},
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "model"
+                  ],
+                  "additionalProperties": true
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "defaultThreadEnvMode": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "enum": [
+                    "local",
+                    "worktree"
+                  ]
+                },
+                {
+                  "type": "null"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "autoPull": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "scripts": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "command": {
+                    "type": "string"
+                  },
+                  "icon": {
+                    "type": "string",
+                    "enum": [
+                      "play",
+                      "test",
+                      "lint",
+                      "configure",
+                      "build",
+                      "debug"
+                    ]
+                  },
+                  "runOnWorktreeCreate": {
+                    "type": "boolean"
+                  },
+                  "runOnSettle": {
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "stopOnSettle": {
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "async": {
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "previewUrl": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "autoOpenPreview": {
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "id",
+                  "name",
+                  "command",
+                  "icon",
+                  "runOnWorktreeCreate"
+                ],
+                "additionalProperties": true
+              }
+            },
+            "trackedFolders": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "path": {
+                        "type": "string"
+                      },
+                      "name": {
+                        "type": "string"
+                      },
+                      "discovered": {
+                        "anyOf": [
+                          {
+                            "type": "boolean"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "path",
+                      "name"
+                    ],
+                    "additionalProperties": true
+                  },
+                  "maxItems": 128
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "pinnedAt": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "archivedAt": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "createdAt": {
+              "type": "string"
+            },
+            "updatedAt": {
+              "type": "string"
+            },
+            "deletedAt": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "title",
+            "workspaceRoot",
+            "defaultModelSelection",
+            "scripts",
+            "createdAt",
+            "updatedAt",
+            "deletedAt"
+          ],
+          "additionalProperties": true
+        }
+      },
+      "nextCursor": {
+        "anyOf": [
+          {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          {
+            "type": "null"
+          }
+        ]
+      }
+    },
+    "required": [
+      "projects",
+      "nextCursor"
+    ],
+    "additionalProperties": true
+  },
+  "exchanges": [
+    {
+      "name": "paginated_page",
+      "description": "Paginated t3_project_list response",
+      "request": {
+        "method": "tools/call",
+        "params": {
+          "name": "t3_project_list",
+          "arguments": {
+            "limit": 2
+          }
+        }
+      },
+      "response": {
+        "projects": [
+          {
+            "id": "mcp:fixture-project-1",
+            "title": "fixture-project-1",
+            "workspaceRoot": "/tmp/t3-fixture-workspace-1",
+            "repositoryIdentity": {
+              "canonicalKey": "github:example/fixture-repo-1",
+              "locator": {
+                "source": "git-remote",
+                "remoteName": "origin",
+                "remoteUrl": "https://github.com/example/fixture-repo-1.git"
+              },
+              "rootPath": "/tmp/t3-fixture-workspace-1",
+              "displayName": "example/fixture-repo-1",
+              "provider": "github",
+              "owner": "example",
+              "name": "fixture-repo-1"
+            },
+            "faviconPath": null,
+            "projectIcon": null,
+            "defaultModelSelection": null,
+            "defaultThreadEnvMode": null,
+            "autoPull": false,
+            "scripts": [],
+            "trackedFolders": [],
+            "pinnedAt": null,
+            "archivedAt": null,
+            "createdAt": "2026-01-01T00:00:00.000Z",
+            "updatedAt": "2026-01-01T00:00:00.000Z",
+            "deletedAt": null
+          },
+          {
+            "id": "mcp:fixture-project-2",
+            "title": "fixture-project-2",
+            "workspaceRoot": "/tmp/t3-fixture-workspace-2",
+            "repositoryIdentity": {
+              "canonicalKey": "github:example/fixture-repo-2",
+              "locator": {
+                "source": "git-remote",
+                "remoteName": "origin",
+                "remoteUrl": "https://github.com/example/fixture-repo-2.git"
+              },
+              "rootPath": "/tmp/t3-fixture-workspace-2",
+              "displayName": "example/fixture-repo-2",
+              "provider": "github",
+              "owner": "example",
+              "name": "fixture-repo-2"
+            },
+            "faviconPath": null,
+            "projectIcon": null,
+            "defaultModelSelection": null,
+            "defaultThreadEnvMode": null,
+            "autoPull": false,
+            "scripts": [],
+            "trackedFolders": [],
+            "pinnedAt": null,
+            "archivedAt": null,
+            "createdAt": "2026-01-01T00:00:00.000Z",
+            "updatedAt": "2026-01-01T00:00:00.000Z",
+            "deletedAt": null
+          }
+        ],
+        "nextCursor": 2
+      }
+    }
+  ]
+}

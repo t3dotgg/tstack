@@ -2,12 +2,49 @@ import { decodeTokenClaims, type OrchestratorCapabilities, type TokenClaims } fr
 
 export interface FakeActivityItem {
   readonly position: number;
+  readonly visibility: "local" | "inherited" | "synthetic";
+  readonly sourceThreadId: string;
   readonly itemId: string;
-  readonly runId: string;
+  readonly runId: string | null;
+  readonly messageId: string | null;
+  readonly createdBy: "user" | "agent" | "system" | null;
+  readonly creationSource: "web" | "mobile" | "mcp" | "provider" | "server" | null;
   readonly type: string;
   readonly status: string;
   readonly title: string | null;
   readonly text: string;
+  readonly updatedAt: string;
+}
+
+export interface FakePendingQuestionOption {
+  readonly label: string;
+  readonly description: string;
+  readonly value: string;
+}
+
+export interface FakePendingQuestion {
+  readonly id: string;
+  readonly header: string;
+  readonly question: string;
+  readonly options: ReadonlyArray<FakePendingQuestionOption>;
+  readonly required: boolean;
+}
+
+export interface FakePendingRequestRecord {
+  readonly requestId: string;
+  readonly questions: ReadonlyArray<FakePendingQuestion>;
+}
+
+export interface FakeRunRecord {
+  readonly runId: string;
+  readonly ordinal: number;
+  status: string;
+  readonly providerInstanceId: string;
+  readonly model: string;
+  readonly executedModel: string | null;
+  readonly requestedAt: string;
+  readonly startedAt: string | null;
+  completedAt: string | null;
 }
 
 export type FakeFaultMatcher = (args: Record<string, unknown>, thread?: FakeThreadRecord) => boolean;
@@ -62,26 +99,38 @@ export interface FakeToolCallRecord {
 
 export interface FakeThreadRecord {
   readonly threadId: string;
-  runId: string;
+  runId: string | null;
   readonly title: string;
-  readonly projectId?: string;
+  readonly link: string;
+  readonly projectId: string;
+  readonly providerInstanceId: string;
+  readonly model: string;
+  readonly runtimeMode: string;
+  readonly interactionMode: string;
   readonly modelSelection?: Record<string, unknown>;
   readonly outputSchema?: Record<string, unknown>;
   readonly clientRequestId?: string;
   readonly messages: string[];
   readonly activityItems: FakeActivityItem[];
+  readonly runs: FakeRunRecord[];
+  readonly pendingRequests: FakePendingRequestRecord[];
   pendingRequestCount: number;
   status: string;
   transientStatus?: string;
   itemCountOverride?: number;
   archived?: boolean;
   output: unknown;
+  readonly createdAt: string;
+  updatedAt: string;
 }
 
 export interface FakeProjectRecord {
   readonly id: string;
   readonly title: string;
   readonly workspaceRoot?: string;
+  readonly repositoryIdentity?: Record<string, unknown> | null;
+  readonly createdAt?: string;
+  readonly updatedAt?: string;
 }
 
 export type FakeOutputHandler = (args: Record<string, unknown>) => unknown;
@@ -101,6 +150,17 @@ export interface FakeT3Options {
   readonly onInitializedNotification?: () => Promise<void> | void;
   readonly requireInitializedNotification?: boolean;
 }
+
+const DEFAULT_CAPABILITIES_FEATURES = {
+  appOwnedSubagents: true,
+  asyncPolling: true,
+  cancellation: true,
+  batchThreadCreation: true,
+  threadManagement: true,
+  incrementalThreadRead: true,
+  scheduledTasks: true,
+  maxBatchThreads: 20,
+} as const;
 
 export const DEFAULT_FAKE_CAPABILITIES: OrchestratorCapabilities = {
   providers: [
@@ -152,6 +212,97 @@ export const DEFAULT_FAKE_CAPABILITIES: OrchestratorCapabilities = {
   ],
 };
 
+function formatCapabilitiesResponse(caps: OrchestratorCapabilities): Record<string, unknown> {
+  const raw = caps as unknown as Record<string, unknown>;
+  return {
+    parentThreadId: raw.parentThreadId ?? null,
+    inheritedProviderInstanceId: raw.inheritedProviderInstanceId ?? null,
+    inheritedModel: raw.inheritedModel ?? null,
+    inheritedOptions: Array.isArray(raw.inheritedOptions) ? raw.inheritedOptions : [],
+    runtimeMode: typeof raw.runtimeMode === "string" ? raw.runtimeMode : "full-access",
+    interactionMode: typeof raw.interactionMode === "string" ? raw.interactionMode : "default",
+    providers: caps.providers.map((p) => {
+      const pRaw = p as unknown as Record<string, unknown>;
+      return {
+        providerInstanceId: p.providerInstanceId,
+        driverKind: p.driverKind ?? p.providerInstanceId,
+        displayName: typeof pRaw.displayName === "string" ? pRaw.displayName : p.providerInstanceId,
+        models: (p.models ?? []).map((m) => ({
+          id: m.id,
+          ...(m.label !== undefined ? { label: m.label } : {}),
+          ...(m.options !== undefined ? { options: m.options } : {}),
+        })),
+        ...(typeof pRaw.omittedModels === "number" ? { omittedModels: pRaw.omittedModels } : {}),
+        ...(Array.isArray(pRaw.runtimeModes) ? { runtimeModes: pRaw.runtimeModes } : {}),
+        canRunChildTask: p.canRunChildTask ?? true,
+        canRunCrossProviderChildTask:
+          typeof pRaw.canRunCrossProviderChildTask === "boolean"
+            ? pRaw.canRunCrossProviderChildTask
+            : (p.canRunChildTask ?? true),
+        constraints: [...(p.constraints ?? [])],
+      };
+    }),
+    features:
+      typeof raw.features === "object" && raw.features !== null && !Array.isArray(raw.features)
+        ? raw.features
+        : { ...DEFAULT_CAPABILITIES_FEATURES },
+  };
+}
+
+function formatProjectResponse(proj: FakeProjectRecord, deletedAt: string | null = null): Record<string, unknown> {
+  const nowIso = proj.createdAt ?? new Date().toISOString();
+  const updatedIso = deletedAt ?? proj.updatedAt ?? nowIso;
+  return {
+    id: proj.id,
+    title: proj.title,
+    workspaceRoot: proj.workspaceRoot ?? "",
+    repositoryIdentity: proj.repositoryIdentity ?? null,
+    faviconPath: null,
+    projectIcon: null,
+    defaultModelSelection: null,
+    defaultThreadEnvMode: null,
+    autoPull: false,
+    scripts: [],
+    trackedFolders: [],
+    pinnedAt: null,
+    archivedAt: null,
+    createdAt: nowIso,
+    updatedAt: updatedIso,
+    deletedAt,
+  };
+}
+
+function formatThreadLink(threadId: string): string {
+  return `https://app.t3.codes/threads/fake-env-1/${encodeURIComponent(threadId)}`;
+}
+
+function normalizeModelSelectionResponse(raw: unknown): {
+  readonly response: Record<string, unknown>;
+  readonly providerInstanceId: string;
+  readonly model: string;
+} {
+  if (typeof raw === "object" && raw !== null && !Array.isArray(raw)) {
+    const obj = raw as Record<string, unknown>;
+    const instanceId =
+      typeof obj.instanceId === "string" && obj.instanceId.trim()
+        ? obj.instanceId.trim()
+        : typeof obj.provider === "string" && obj.provider.trim()
+          ? obj.provider.trim()
+          : "codex";
+    const model = typeof obj.model === "string" && obj.model.trim() ? obj.model.trim() : "gpt-6.2-sol";
+    const response: Record<string, unknown> = { instanceId, model };
+    if (Array.isArray(obj.options) && obj.options.length > 0) {
+      response.options = structuredClone(obj.options);
+    }
+    return { response, providerInstanceId: instanceId, model };
+  }
+  return {
+    response: { instanceId: "codex", model: "gpt-6.2-sol" },
+    providerInstanceId: "codex",
+    model: "gpt-6.2-sol",
+  };
+}
+
 export function makeFakeBearerToken(sid: string, expMs: number): string {
   const payload = Buffer.from(JSON.stringify({ sid, exp: expMs, iat: Date.now() })).toString("base64url");
   return `${payload}.fake_signature`;
@@ -186,6 +337,7 @@ export interface FakeT3Server {
     threadId: string,
     patch: {
       readonly pendingRequestCount?: number;
+      readonly pendingRequests?: ReadonlyArray<FakePendingRequestRecord>;
       readonly status?: string;
       readonly itemCount?: number;
       readonly archived?: boolean;
@@ -220,8 +372,8 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
   };
   const calls: FakeToolCallRecord[] = [];
   const threads = new Map<string, FakeThreadRecord>();
-  const threadsByClientRequestId = new Map<string, FakeThreadRecord>();
-  const sendsByClientRequestId = new Map<string, { threadId: string; runId: string }>();
+  const threadsByClientRequestId = new Map<string, { rec: FakeThreadRecord; launchResponse: Record<string, unknown> }>();
+  const sendsByClientRequestId = new Map<string, Record<string, unknown>>();
   const launchedThreads: FakeThreadRecord[] = [];
   const projects = new Map<string, FakeProjectRecord>();
   const createdProjects: FakeProjectRecord[] = [];
@@ -234,13 +386,15 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
     readonly clientRequestId?: string;
   }> = [];
   for (const proj of opts.initialProjects ?? []) {
-    projects.set(proj.id, proj);
+    const nowIso = new Date().toISOString();
+    projects.set(proj.id, { ...proj, createdAt: proj.createdAt ?? nowIso, updatedAt: proj.updatedAt ?? nowIso });
   }
   const faults = new Map<string, FakeFault[]>();
 
   let sessionSeq = 0;
   let threadSeq = 0;
   let runSeq = 0;
+  let msgSeq = 0;
   let projectSeq = 0;
 
   function popFault(toolName: string, args: Record<string, unknown>): FakeFault | undefined {
@@ -257,6 +411,39 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
       queue.splice(idx, 1);
     }
     return entry;
+  }
+
+  function makeActivityItem(
+    thread: { readonly threadId: string },
+    init: {
+      readonly position: number;
+      readonly itemId: string;
+      readonly runId: string | null;
+      readonly messageId?: string | null;
+      readonly createdBy?: "user" | "agent" | "system" | null;
+      readonly creationSource?: "web" | "mobile" | "mcp" | "provider" | "server" | null;
+      readonly type: string;
+      readonly status: string;
+      readonly title: string | null;
+      readonly text: string;
+      readonly updatedAt?: string;
+    },
+  ): FakeActivityItem {
+    return {
+      position: init.position,
+      visibility: "local",
+      sourceThreadId: thread.threadId,
+      itemId: init.itemId,
+      runId: init.runId,
+      messageId: init.messageId ?? null,
+      createdBy: init.createdBy ?? null,
+      creationSource: init.creationSource ?? null,
+      type: init.type,
+      status: init.status,
+      title: init.title,
+      text: init.text,
+      updatedAt: init.updatedAt ?? new Date().toISOString(),
+    };
   }
 
   const server = Bun.serve({
@@ -288,7 +475,15 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
           {
             jsonrpc: "2.0",
             id: rpc.id,
-            result: { protocolVersion: "2025-06-18", serverInfo: { name: "fake-t3-mcp", version: "1.0.0" } },
+            result: {
+              protocolVersion: "2025-06-18",
+              capabilities: {
+                logging: {},
+                tools: { listChanged: true },
+                completions: {},
+              },
+              serverInfo: { name: "fake-t3-mcp", version: "0.1.13" },
+            },
           },
           { headers: { "mcp-session-id": sid } },
         );
@@ -356,7 +551,7 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
 
       switch (toolName) {
         case "orchestrator_capabilities":
-          return ok(capabilities as unknown as Record<string, unknown>);
+          return ok(formatCapabilitiesResponse(capabilities));
 
         case "t3_thread_launch": {
           const projectId = typeof args.projectId === "string" ? args.projectId.trim() : "";
@@ -376,141 +571,223 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
           if (clientRequestId) {
             const existing = threadsByClientRequestId.get(clientRequestId);
             if (existing) {
-              if (existing.projectId !== projectId) {
+              if (existing.rec.projectId !== projectId) {
                 return toolErr(
-                  `clientRequestId '${clientRequestId}' is already bound to project '${existing.projectId ?? ""}', cannot replay with project '${projectId}'.`,
+                  `clientRequestId '${clientRequestId}' is already bound to project '${existing.rec.projectId}', cannot replay with project '${projectId}'.`,
                 );
               }
-              return ok({
-                threadId: existing.threadId,
-                runId: existing.runId,
-                status: existing.status,
-                deduplicated: true,
-                link: `[${existing.title}](t3://thread/${existing.threadId})`,
-              });
+              return ok(structuredClone(existing.launchResponse));
             }
           }
+          const nowIso = new Date().toISOString();
           const threadId = `fake-thread-${++threadSeq}`;
-          const runId = `fake-run-${++runSeq}`;
+          const link = formatThreadLink(threadId);
           const title = typeof args.title === "string" ? args.title : threadId;
-          let computedOutput = outputHandler ? structuredClone(outputHandler(args)) : structuredClone(defaultOutput);
-          const activityItems: FakeActivityItem[] = [
-            {
-              position: 0,
-              itemId: `${threadId}:msg:0`,
+          const hasInitialMessage = typeof args.message === "string";
+          const runId = hasInitialMessage ? `fake-run-${++runSeq}` : null;
+          const normModel = normalizeModelSelectionResponse(args.modelSelection);
+          const runtimeMode = typeof args.runtimeMode === "string" ? args.runtimeMode : "full-access";
+          const interactionMode = typeof args.interactionMode === "string" ? args.interactionMode : "default";
+
+          let computedOutput: unknown = null;
+          const activityItems: FakeActivityItem[] = [];
+          const runs: FakeRunRecord[] = [];
+
+          if (hasInitialMessage && runId !== null) {
+            computedOutput = outputHandler ? structuredClone(outputHandler(args)) : structuredClone(defaultOutput);
+            runs.push({
               runId,
-              type: "user_message",
+              ordinal: 1,
               status: "completed",
-              title: null,
-              text: typeof args.message === "string" ? args.message : "",
-            },
-          ];
-          if (fault?.kind === "activity_submissions") {
-            const padding = fault.extraPaddingItems ?? 0;
-            for (let i = 0; i < fault.submissions.length; i++) {
-              const sub = fault.submissions[i]!;
-              if (i === 1 && padding > 0) {
-                for (let p = 0; p < padding; p++) {
-                  const pos = activityItems.length;
-                  activityItems.push({
-                    position: pos,
-                    itemId: `${threadId}:pad:${pos}`,
+              providerInstanceId: normModel.providerInstanceId,
+              model: normModel.model,
+              executedModel: normModel.model,
+              requestedAt: nowIso,
+              startedAt: nowIso,
+              completedAt: nowIso,
+            });
+            activityItems.push(
+              makeActivityItem(
+                { threadId },
+                {
+                  position: 0,
+                  itemId: `${threadId}:msg:0`,
+                  runId,
+                  messageId: threadId,
+                  createdBy: "agent",
+                  creationSource: "mcp",
+                  type: "user_message",
+                  status: "completed",
+                  title: null,
+                  text: args.message as string,
+                  updatedAt: nowIso,
+                },
+              ),
+            );
+            if (fault?.kind === "activity_submissions") {
+              const padding = fault.extraPaddingItems ?? 0;
+              for (let i = 0; i < fault.submissions.length; i++) {
+                const sub = fault.submissions[i]!;
+                if (i === 1 && padding > 0) {
+                  for (let p = 0; p < padding; p++) {
+                    const pos = activityItems.length;
+                    activityItems.push(
+                      makeActivityItem(
+                        { threadId },
+                        {
+                          position: pos,
+                          itemId: `${threadId}:pad:${pos}`,
+                          runId,
+                          messageId: `message:provider:fake-msg-${++msgSeq}`,
+                          createdBy: "agent",
+                          creationSource: "provider",
+                          type: "assistant_message",
+                          status: "completed",
+                          title: null,
+                          text: `padding ${p}`,
+                          updatedAt: nowIso,
+                        },
+                      ),
+                    );
+                  }
+                }
+                const pos = activityItems.length;
+                const subRunId = sub.runId ?? runId;
+                const toolOutput: unknown =
+                  sub.toolOutput !== undefined
+                    ? typeof sub.toolOutput === "function"
+                      ? (sub.toolOutput as (rid: string) => unknown)(subRunId)
+                      : sub.toolOutput
+                    : sub.status === "completed"
+                      ? { runId: subRunId }
+                      : { isError: true, error: "submission rejected" };
+                const textObj: Record<string, unknown> = sub.inputFirst
+                  ? {
+                      input: { json: JSON.stringify(sub.output) },
+                      toolName: "t3-code.t3_submit_output",
+                    }
+                  : {
+                      toolName: "t3-code.t3_submit_output",
+                      input: { json: JSON.stringify(sub.output) },
+                    };
+                if (!sub.omitToolOutput) {
+                  textObj.output = toolOutput;
+                }
+                activityItems.push(
+                  makeActivityItem(
+                    { threadId },
+                    {
+                      position: pos,
+                      itemId: `${threadId}:submit:${pos}`,
+                      runId: subRunId,
+                      type: "dynamic_tool",
+                      status: sub.status,
+                      title: null,
+                      text: JSON.stringify(textObj, null, 2),
+                      updatedAt: nowIso,
+                    },
+                  ),
+                );
+                const hasTopLevelError =
+                  !sub.omitToolOutput &&
+                  typeof toolOutput === "object" &&
+                  toolOutput !== null &&
+                  !Array.isArray(toolOutput) &&
+                  (toolOutput as Record<string, unknown>).isError === true;
+                const hasArrayError =
+                  !sub.omitToolOutput &&
+                  Array.isArray(toolOutput) &&
+                  toolOutput.some(
+                    (b) =>
+                      typeof b === "object" &&
+                      b !== null &&
+                      ((b as Record<string, unknown>).isError === true ||
+                        (typeof (b as Record<string, unknown>).text === "string" &&
+                          /"isError"\s*:\s*true/u.test((b as Record<string, unknown>).text as string))),
+                  );
+                if (sub.status === "completed" && !hasTopLevelError && !hasArrayError) {
+                  computedOutput = structuredClone(sub.output);
+                }
+              }
+              if (fault.clearOutput) {
+                computedOutput = null;
+              }
+              if (typeof fault.assistantMessage === "string" && fault.assistantMessage.length > 0) {
+                const pos = activityItems.length;
+                activityItems.push(
+                  makeActivityItem(
+                    { threadId },
+                    {
+                      position: pos,
+                      itemId: `${threadId}:assistant:${pos}`,
+                      runId,
+                      messageId: `message:provider:fake-msg-${++msgSeq}`,
+                      createdBy: "agent",
+                      creationSource: "provider",
+                      type: "assistant_message",
+                      status: "completed",
+                      title: null,
+                      text: fault.assistantMessage,
+                      updatedAt: nowIso,
+                    },
+                  ),
+                );
+              }
+            } else {
+              activityItems.push(
+                makeActivityItem(
+                  { threadId },
+                  {
+                    position: 1,
+                    itemId: `${threadId}:submit:1`,
                     runId,
+                    type: "dynamic_tool",
+                    status: "completed",
+                    title: null,
+                    text: JSON.stringify(
+                      {
+                        toolName: "t3-code.t3_submit_output",
+                        input: { json: JSON.stringify(computedOutput) },
+                        output: { runId },
+                      },
+                      null,
+                      2,
+                    ),
+                    updatedAt: nowIso,
+                  },
+                ),
+              );
+              activityItems.push(
+                makeActivityItem(
+                  { threadId },
+                  {
+                    position: 2,
+                    itemId: `${threadId}:assistant:2`,
+                    runId,
+                    messageId: `message:provider:fake-msg-${++msgSeq}`,
+                    createdBy: "agent",
+                    creationSource: "provider",
                     type: "assistant_message",
                     status: "completed",
                     title: null,
-                    text: `padding ${p}`,
-                  });
-                }
-              }
-              const pos = activityItems.length;
-              const subRunId = sub.runId ?? runId;
-              const toolOutput: unknown =
-                sub.toolOutput !== undefined
-                  ? typeof sub.toolOutput === "function"
-                    ? (sub.toolOutput as (rid: string) => unknown)(subRunId)
-                    : sub.toolOutput
-                  : sub.status === "completed"
-                    ? { runId: subRunId }
-                    : { isError: true, error: "submission rejected" };
-              const textObj: Record<string, unknown> = sub.inputFirst
-                ? {
-                    input: { json: JSON.stringify(sub.output) },
-                    toolName: "t3-code.t3_submit_output",
-                  }
-                : {
-                    toolName: "t3-code.t3_submit_output",
-                    input: { json: JSON.stringify(sub.output) },
-                  };
-              if (!sub.omitToolOutput) {
-                textObj.output = toolOutput;
-              }
-              activityItems.push({
-                position: pos,
-                itemId: `${threadId}:submit:${pos}`,
-                runId: subRunId,
-                type: "dynamic_tool",
-                status: sub.status,
-                title: null,
-                text: JSON.stringify(textObj),
-              });
-              const hasTopLevelError =
-                !sub.omitToolOutput &&
-                typeof toolOutput === "object" &&
-                toolOutput !== null &&
-                !Array.isArray(toolOutput) &&
-                (toolOutput as Record<string, unknown>).isError === true;
-              const hasArrayError =
-                !sub.omitToolOutput &&
-                Array.isArray(toolOutput) &&
-                toolOutput.some(
-                  (b) =>
-                    typeof b === "object" &&
-                    b !== null &&
-                    ((b as Record<string, unknown>).isError === true ||
-                      (typeof (b as Record<string, unknown>).text === "string" &&
-                        /"isError"\s*:\s*true/u.test((b as Record<string, unknown>).text as string))),
-                );
-              if (sub.status === "completed" && !hasTopLevelError && !hasArrayError) {
-                computedOutput = structuredClone(sub.output);
-              }
+                    text: "",
+                    updatedAt: nowIso,
+                  },
+                ),
+              );
             }
-            if (fault.clearOutput) {
-              computedOutput = null;
-            }
-            if (typeof fault.assistantMessage === "string" && fault.assistantMessage.length > 0) {
-              const pos = activityItems.length;
-              activityItems.push({
-                position: pos,
-                itemId: `${threadId}:assistant:${pos}`,
-                runId,
-                type: "assistant_message",
-                status: "completed",
-                title: null,
-                text: fault.assistantMessage,
-              });
-            }
-          } else {
-            activityItems.push({
-              position: 1,
-              itemId: `${threadId}:submit:1`,
-              runId,
-              type: "dynamic_tool",
-              status: "completed",
-              title: null,
-              text: JSON.stringify({
-                toolName: "t3-code.t3_submit_output",
-                input: { json: JSON.stringify(computedOutput) },
-                output: { runId },
-              }),
-            });
           }
 
           const rec: FakeThreadRecord = {
             threadId,
             runId,
             title,
+            link,
             projectId,
+            providerInstanceId: normModel.providerInstanceId,
+            model: normModel.model,
+            runtimeMode,
+            interactionMode,
             modelSelection:
               typeof args.modelSelection === "object" && args.modelSelection !== null
                 ? structuredClone(args.modelSelection as Record<string, unknown>)
@@ -520,15 +797,27 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
                 ? structuredClone(args.outputSchema as Record<string, unknown>)
                 : undefined,
             clientRequestId,
-            messages: typeof args.message === "string" ? [args.message] : [],
+            messages: hasInitialMessage ? [args.message as string] : [],
             activityItems,
+            runs,
+            pendingRequests: [],
             pendingRequestCount: 0,
-            status: "completed",
+            status: hasInitialMessage ? "completed" : "idle",
             output: computedOutput,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          };
+          const launchResponse: Record<string, unknown> = {
+            threadId,
+            link,
+            projectId,
+            modelSelection: structuredClone(normModel.response),
+            runId,
+            status: hasInitialMessage ? "preparing" : null,
           };
           threads.set(threadId, rec);
           launchedThreads.push(rec);
-          if (clientRequestId) threadsByClientRequestId.set(clientRequestId, rec);
+          if (clientRequestId) threadsByClientRequestId.set(clientRequestId, { rec, launchResponse });
           if (fault?.kind === "drop_after_launch") {
             return new Response(fault.message ?? "dropped reply after launch accepted", {
               status: fault.status ?? 502,
@@ -537,13 +826,7 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
           if (fault?.kind === "empty_launch_reply") {
             return ok({});
           }
-          return ok({
-            threadId,
-            runId,
-            status: "running",
-            deduplicated: false,
-            link: `[${title}](t3://thread/${threadId})`,
-          });
+          return ok(launchResponse);
         }
 
         case "t3_thread_send": {
@@ -556,11 +839,42 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
               : undefined;
           if (clientRequestId) {
             const prev = sendsByClientRequestId.get(clientRequestId);
-            if (prev) return ok({ ...prev, deduplicated: true });
+            if (prev) return ok(structuredClone(prev));
           }
+          const nowIso = new Date().toISOString();
+          const msgText = typeof args.message === "string" ? args.message : "";
           if (typeof args.message === "string") thread.messages.push(args.message);
           const runId = `fake-run-${++runSeq}`;
+          const messageId = `message:mcp:fake-client:thread-send:${clientRequestId ?? ++msgSeq}`;
           thread.runId = runId;
+          thread.status = "completed";
+          thread.updatedAt = nowIso;
+          thread.runs.push({
+            runId,
+            ordinal: thread.runs.length + 1,
+            status: "completed",
+            providerInstanceId: thread.providerInstanceId,
+            model: thread.model,
+            executedModel: thread.model,
+            requestedAt: nowIso,
+            startedAt: nowIso,
+            completedAt: nowIso,
+          });
+          thread.activityItems.push(
+            makeActivityItem(thread, {
+              position: thread.activityItems.length,
+              itemId: `${threadId}:msg:${thread.activityItems.length}`,
+              runId,
+              messageId,
+              createdBy: "agent",
+              creationSource: "mcp",
+              type: "user_message",
+              status: "completed",
+              title: null,
+              text: msgText,
+              updatedAt: nowIso,
+            }),
+          );
           if (outputHandler) {
             const isCheckerThread = /^fullsend-(?:key_writer_[ab]|reviewer|integrity_judge|arbiter)-/u.test(thread.title);
             const handlerArgs = isCheckerThread ? { title: thread.title, ...args } : args;
@@ -585,15 +899,18 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
                 input: { json: JSON.stringify(sub.output) },
               };
               if (!sub.omitToolOutput) textObj.output = toolOutput;
-              thread.activityItems.push({
-                position: pos,
-                itemId: `${threadId}:submit:${pos}`,
-                runId: subRunId,
-                type: "dynamic_tool",
-                status: sub.status,
-                title: null,
-                text: JSON.stringify(textObj),
-              });
+              thread.activityItems.push(
+                makeActivityItem(thread, {
+                  position: pos,
+                  itemId: `${threadId}:submit:${pos}`,
+                  runId: subRunId,
+                  type: "dynamic_tool",
+                  status: sub.status,
+                  title: null,
+                  text: JSON.stringify(textObj, null, 2),
+                  updatedAt: nowIso,
+                }),
+              );
               if (sub.status === "completed") {
                 thread.output = structuredClone(sub.output);
               }
@@ -603,39 +920,60 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
             }
             if (typeof fault.assistantMessage === "string" && fault.assistantMessage.length > 0) {
               const pos = thread.activityItems.length;
-              thread.activityItems.push({
-                position: pos,
-                itemId: `${threadId}:assistant:${pos}`,
-                runId,
-                type: "assistant_message",
-                status: "completed",
-                title: null,
-                text: fault.assistantMessage,
-              });
+              thread.activityItems.push(
+                makeActivityItem(thread, {
+                  position: pos,
+                  itemId: `${threadId}:assistant:${pos}`,
+                  runId,
+                  messageId: `message:provider:fake-msg-${++msgSeq}`,
+                  createdBy: "agent",
+                  creationSource: "provider",
+                  type: "assistant_message",
+                  status: "completed",
+                  title: null,
+                  text: fault.assistantMessage,
+                  updatedAt: nowIso,
+                }),
+              );
             }
           } else {
             const pos = thread.activityItems.length;
-            thread.activityItems.push({
-              position: pos,
-              itemId: `${threadId}:submit:${pos}`,
-              runId,
-              type: "dynamic_tool",
-              status: "completed",
-              title: null,
-              text: JSON.stringify({
-                toolName: "t3-code.t3_submit_output",
-                input: { json: JSON.stringify(thread.output) },
-                output: { runId },
+            thread.activityItems.push(
+              makeActivityItem(thread, {
+                position: pos,
+                itemId: `${threadId}:submit:${pos}`,
+                runId,
+                type: "dynamic_tool",
+                status: "completed",
+                title: null,
+                text: JSON.stringify(
+                  {
+                    toolName: "t3-code.t3_submit_output",
+                    input: { json: JSON.stringify(thread.output) },
+                    output: { runId },
+                  },
+                  null,
+                  2,
+                ),
+                updatedAt: nowIso,
               }),
-            });
+            );
           }
-          if (clientRequestId) sendsByClientRequestId.set(clientRequestId, { threadId, runId });
+          const sendResponse: Record<string, unknown> = {
+            threadId,
+            link: thread.link,
+            messageId,
+            runId,
+            status: "starting",
+            delivery: "started",
+          };
+          if (clientRequestId) sendsByClientRequestId.set(clientRequestId, sendResponse);
           if (fault?.kind === "drop_after_send") {
             return new Response(fault.message ?? "dropped reply after send accepted", {
               status: fault.status ?? 502,
             });
           }
-          return ok({ threadId, runId, deduplicated: false });
+          return ok(sendResponse);
         }
 
         case "t3_thread_wait": {
@@ -643,7 +981,7 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
           const thread = threads.get(threadId);
           if (!thread) return toolErr(`Unknown thread '${threadId}'.`);
           if (typeof args.runId === "string" && args.runId !== thread.runId) {
-            return toolErr(`Unknown runId '${args.runId}' for thread '${threadId}' (expected '${thread.runId}').`);
+            return toolErr(`Unknown runId '${args.runId}' for thread '${threadId}' (expected '${thread.runId ?? ""}').`);
           }
           if (fault?.kind === "wait_timeout") {
             const timeoutStatus = fault.threadStatus ?? "running";
@@ -653,7 +991,6 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
               runId: thread.runId,
               status: timeoutStatus,
               timedOut: true,
-              output: null,
             });
           }
           if (fault?.kind === "stalled_on_approval") {
@@ -665,7 +1002,6 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
               runId: thread.runId,
               status: thread.status,
               timedOut: true,
-              output: null,
             });
           }
           if (fault?.kind === "invalid_output") {
@@ -680,17 +1016,25 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
           }
           thread.transientStatus = undefined;
           if (waitDelayMs > 0) await Bun.sleep(waitDelayMs);
+          if (thread.runId === null || thread.status === "idle") {
+            return ok({
+              threadId: thread.threadId,
+              runId: null,
+              status: "idle",
+              timedOut: false,
+            });
+          }
           return ok({
             threadId: thread.threadId,
             runId: thread.runId,
             status: thread.status,
             timedOut: false,
-            output: thread.output,
+            ...(thread.output !== undefined && thread.output !== null ? { output: thread.output } : {}),
           });
         }
 
         case "t3_project_list": {
-          const all = [...projects.values()];
+          const all = [...projects.values()].map((p) => formatProjectResponse(p, null));
           const start =
             typeof args.cursor === "number" && Number.isInteger(args.cursor) && args.cursor >= 0 ? args.cursor : 0;
           const limit =
@@ -711,122 +1055,219 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
           const itemCount =
             thread.itemCountOverride ??
             (thread.transientStatus === "running" ? 1 : thread.activityItems.length);
-          const threadMeta = {
+          const isActiveStatus =
+            effectiveStatus === "preparing" ||
+            effectiveStatus === "queued" ||
+            effectiveStatus === "starting" ||
+            effectiveStatus === "running" ||
+            effectiveStatus === "waiting";
+          const isIncrementalRead =
+            (typeof args.itemId === "string" && args.itemId.length > 0) ||
+            (typeof args.afterPosition === "number" && Number.isInteger(args.afterPosition)) ||
+            (typeof args.beforePosition === "number" && Number.isInteger(args.beforePosition));
+          const threadMeta: Record<string, unknown> = {
             threadId: thread.threadId,
+            projectId: thread.projectId,
             title: thread.title,
+            link: thread.link,
+            createdBy: "agent",
+            creationSource: "mcp",
             status: effectiveStatus,
-            pendingRequestCount: thread.pendingRequestCount,
-            itemCount,
             latestRunId: thread.runId,
-            activeRunId:
-              effectiveStatus === "running" || effectiveStatus === "waiting" || effectiveStatus === "starting"
-                ? thread.runId
-                : null,
+            activeRunId: isActiveStatus ? thread.runId : null,
+            providerInstanceId: thread.providerInstanceId,
+            model: thread.model,
+            runtimeMode: thread.runtimeMode,
+            interactionMode: thread.interactionMode,
+            linkedPullRequest: null,
+            ...(isIncrementalRead ? {} : { pullRequests: [], openPullRequestCount: 0 }),
+            pullRequestCount: 0,
+            titleRegeneration: null,
+            lastTitleRegeneration: null,
+            branch: null,
+            worktreePath: null,
+            parentThreadId: null,
+            relationshipToParent: null,
+            runCount: thread.runs.length,
+            itemCount,
+            pendingRequestCount: thread.pendingRequestCount,
+            archived: Boolean(thread.archived),
+            settled: false,
+            settledAt: null,
+            snoozed: false,
+            snoozedUntil: null,
+            pinned: false,
+            blockedOnThreadWait: false,
+            pendingBackgroundTasks: [],
+            createdAt: thread.createdAt,
+            updatedAt: thread.updatedAt,
           };
-          const recentRuns = [
-            {
-              runId: thread.runId,
-              ordinal: 1,
-              status: effectiveStatus,
-            },
-          ];
-          if (view === "activity") {
-            const maxChars =
-              typeof args.maxCharsPerItem === "number" && Number.isInteger(args.maxCharsPerItem) && args.maxCharsPerItem > 0
-                ? Math.min(args.maxCharsPerItem, activityMaxCharsPerItem)
-                : activityMaxCharsPerItem;
-            if (typeof args.itemId === "string" && args.itemId) {
-              const target = thread.activityItems.find((item) => item.itemId === args.itemId);
-              if (!target) return toolErr(`Unknown activity item '${args.itemId}'.`);
-              const offset =
-                typeof args.textOffset === "number" && Number.isInteger(args.textOffset) && args.textOffset >= 0
-                  ? args.textOffset
-                  : 0;
-              const slice = target.text.slice(offset, offset + maxChars);
-              const nextTextOffset = offset + slice.length < target.text.length ? offset + slice.length : null;
-              return ok({
-                ...threadMeta,
-                thread: threadMeta,
-                item: {
-                  ...target,
-                  text: slice,
-                  textTruncated: nextTextOffset !== null,
-                  nextTextOffset,
-                },
-                text: slice,
-                textTruncated: nextTextOffset !== null,
-                nextTextOffset,
-              });
-            }
-            const afterPosition =
-              typeof args.afterPosition === "number" && Number.isInteger(args.afterPosition) ? args.afterPosition : -1;
-            const limit =
-              typeof args.limit === "number" && Number.isInteger(args.limit) && args.limit > 0
-                ? Math.min(args.limit, activityPageSize)
-                : activityPageSize;
-            const matching = thread.activityItems.filter((item) => item.position > afterPosition);
-            const page = matching.slice(0, limit).map((item) => {
-              const slice = item.text.slice(0, maxChars);
-              const truncated = slice.length < item.text.length;
-              return {
-                ...item,
-                text: slice,
-                textTruncated: truncated,
-                nextTextOffset: truncated ? slice.length : null,
-              };
-            });
-            const hasMore = matching.length > page.length;
-            const nextPosition = page.length > 0 ? page.at(-1)!.position : afterPosition;
+          const recentRuns = thread.runs.map((r, idx) => {
+            const isLatest = idx === thread.runs.length - 1;
+            const runStatus = isLatest ? effectiveStatus : r.status;
+            const runActive =
+              runStatus === "preparing" ||
+              runStatus === "queued" ||
+              runStatus === "starting" ||
+              runStatus === "running" ||
+              runStatus === "waiting";
+            return {
+              ...r,
+              status: runStatus,
+              executedModel: runActive ? null : r.executedModel,
+              completedAt: runActive ? null : r.completedAt,
+            };
+          });
+          const maxChars =
+            typeof args.maxCharsPerItem === "number" && Number.isInteger(args.maxCharsPerItem) && args.maxCharsPerItem > 0
+              ? Math.min(args.maxCharsPerItem, activityMaxCharsPerItem)
+              : activityMaxCharsPerItem;
+          const formatItem = (item: FakeActivityItem, offset = 0): Record<string, unknown> => {
+            const slice = item.text.slice(offset, offset + maxChars);
+            const nextTextOffset = offset + slice.length < item.text.length ? offset + slice.length : null;
+            return {
+              position: item.position,
+              visibility: item.visibility,
+              sourceThreadId: item.sourceThreadId,
+              itemId: item.itemId,
+              runId: item.runId,
+              messageId: item.messageId,
+              createdBy: item.createdBy,
+              creationSource: item.creationSource,
+              type: item.type,
+              status: item.status,
+              title: item.title,
+              text: slice,
+              textTruncated: nextTextOffset !== null,
+              nextTextOffset,
+              updatedAt: item.updatedAt,
+            };
+          };
+
+          if (typeof args.itemId === "string" && args.itemId) {
+            const target = thread.activityItems.find((item) => item.itemId === args.itemId);
+            if (!target) return toolErr(`Unknown activity item '${args.itemId}'.`);
+            const offset =
+              typeof args.textOffset === "number" && Number.isInteger(args.textOffset) && args.textOffset >= 0
+                ? args.textOffset
+                : 0;
             return ok({
-              ...threadMeta,
               thread: threadMeta,
+              recentRuns,
+              items: [formatItem(target, offset)],
+              nextPosition: target.position,
+              hasMore: false,
+              earlierPosition: null,
+            });
+          }
+
+          const sourceItems =
+            view === "activity"
+              ? thread.activityItems
+              : thread.activityItems.filter(
+                  (item) => item.type === "user_message" || item.type === "assistant_message",
+                );
+          const limit =
+            typeof args.limit === "number" && Number.isInteger(args.limit) && args.limit > 0
+              ? Math.min(args.limit, activityPageSize)
+              : activityPageSize;
+
+          if (typeof args.afterPosition === "number" && Number.isInteger(args.afterPosition)) {
+            const afterPosition = args.afterPosition;
+            const matching = sourceItems.filter((item) => item.position > afterPosition);
+            const page = matching.slice(0, limit).map((item) => formatItem(item, 0));
+            const hasMore = matching.length > page.length;
+            const nextPosition = page.length > 0 ? (page.at(-1)!.position as number) : null;
+            return ok({
+              thread: threadMeta,
+              recentRuns,
               items: page,
               nextPosition,
               hasMore,
+              earlierPosition: null,
             });
           }
-          const assistantMsgs = thread.activityItems
-            .filter((item) => item.type === "assistant_message")
-            .map((item) => ({
-              itemId: item.itemId,
-              position: item.position,
-              type: "assistant_message",
-              role: "assistant",
-              text: item.text,
-            }));
+
+          if (typeof args.beforePosition === "number" && Number.isInteger(args.beforePosition)) {
+            const beforePosition = args.beforePosition;
+            const matching = sourceItems.filter((item) => item.position < beforePosition);
+            const startIdx = Math.max(0, matching.length - limit);
+            const page = matching.slice(startIdx).map((item) => formatItem(item, 0));
+            const earlierPosition = startIdx > 0 && page.length > 0 ? (page[0]!.position as number) : null;
+            const hasMore = sourceItems.some((item) => item.position >= beforePosition);
+            const nextPosition = page.length > 0 ? (page.at(-1)!.position as number) : null;
+            return ok({
+              thread: threadMeta,
+              recentRuns,
+              items: page,
+              nextPosition,
+              hasMore,
+              earlierPosition,
+            });
+          }
+
+          const startIdx = Math.max(0, sourceItems.length - limit);
+          const page = sourceItems.slice(startIdx).map((item) => formatItem(item, 0));
+          const earlierPosition = startIdx > 0 && page.length > 0 ? (page[0]!.position as number) : null;
+          const nextPosition = page.length > 0 ? (page.at(-1)!.position as number) : null;
           return ok({
-            ...threadMeta,
             thread: threadMeta,
             recentRuns,
-            items: [
-              ...thread.messages.map((text, idx) => ({
-                itemId: `msg-${idx + 1}`,
-                type: "message",
-                role: "user",
-                text,
-              })),
-              ...assistantMsgs,
-            ],
+            items: page,
+            nextPosition,
+            hasMore: false,
+            earlierPosition,
           });
         }
 
         case "t3_thread_list": {
           const projectId = typeof args.projectId === "string" ? args.projectId : undefined;
           // Mirror live T3 ThreadManagementService: archived threads are omitted from t3_thread_list.
-          const matching = [...threads.values()]
+          const allMatching = [...threads.values()]
             .filter((t) => (!projectId || t.projectId === projectId) && !t.archived)
+            .reverse()
             .map((t) => ({
               threadId: t.threadId,
               projectId: t.projectId,
               title: t.title,
+              link: t.link,
+              createdBy: "agent",
+              creationSource: "mcp",
               status: t.transientStatus ?? t.status,
               latestRunId: t.runId,
+              providerInstanceId: t.providerInstanceId,
+              model: t.model,
+              runtimeMode: t.runtimeMode,
+              interactionMode: t.interactionMode,
+              linkedPullRequest: null,
+              pullRequests: [],
+              pullRequestCount: 0,
+              openPullRequestCount: 0,
+              settled: false,
+              settledAt: null,
+              snoozed: false,
+              snoozedUntil: null,
+              pinned: false,
+              blockedOnThreadWait: false,
+              pendingBackgroundTasks: [],
+              parentThreadId: null,
+              relationshipToParent: null,
+              itemCount: t.itemCountOverride ?? t.activityItems.length,
+              createdAt: t.createdAt,
+              updatedAt: t.updatedAt,
             }));
+          const start =
+            typeof args.cursor === "number" && Number.isInteger(args.cursor) && args.cursor >= 0 ? args.cursor : 0;
+          const limit =
+            typeof args.limit === "number" && Number.isInteger(args.limit) && args.limit > 0 ? args.limit : 50;
+          const page = allMatching.slice(start, start + limit);
+          const nextCursor = start + page.length < allMatching.length ? start + page.length : null;
           return ok({
             projectId: projectId ?? null,
-            threads: matching,
-            nextCursor: null,
-            total: matching.length,
+            currentThreadId: null,
+            threads: page,
+            nextCursor,
+            total: allMatching.length,
           });
         }
 
@@ -840,8 +1281,16 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
             ...(typeof args.reason === "string" ? { reason: args.reason } : {}),
             ...(typeof args.clientRequestId === "string" ? { clientRequestId: args.clientRequestId } : {}),
           });
+          if (thread.runId === null || thread.status === "idle") {
+            return ok({
+              threadId: thread.threadId,
+              runId: null,
+              status: "no_active_run",
+            });
+          }
           thread.status = "interrupted";
           thread.transientStatus = undefined;
+          thread.updatedAt = new Date().toISOString();
           return ok({
             threadId: thread.threadId,
             runId: thread.runId,
@@ -849,12 +1298,49 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
           });
         }
 
+        case "t3_pending_request": {
+          const action = typeof args.action === "string" ? args.action : "";
+          const threadId = typeof args.threadId === "string" ? args.threadId.trim() : "";
+          if (!threadId) {
+            return toolErr(
+              JSON.stringify({
+                _tag: "OrchestratorMcpFailure",
+                code: "target_required",
+                message: "Pass threadId: this MCP client is not running inside a T3 thread.",
+              }),
+            );
+          }
+          const thread = threads.get(threadId);
+          if (!thread) return toolErr(`Unknown thread '${threadId}'.`);
+          if (action === "list") {
+            return ok({
+              requestIds: thread.pendingRequests.map((r) => r.requestId),
+            });
+          }
+          if (action === "read") {
+            const requestId = typeof args.requestId === "string" ? args.requestId.trim() : "";
+            const found = thread.pendingRequests.find((r) => r.requestId === requestId);
+            if (!found) {
+              return toolErr(`Unknown pending request '${requestId}' for thread '${threadId}'.`);
+            }
+            return ok({
+              requestId: found.requestId,
+              questions: structuredClone(found.questions),
+            });
+          }
+          return toolErr(`Unsupported t3_pending_request action '${action}'.`);
+        }
+
         case "t3_project_create": {
+          const nowIso = new Date().toISOString();
           const id = `fake-project-${++projectSeq}`;
           const rec: FakeProjectRecord = {
             id,
             title: String(args.title ?? id),
-            workspaceRoot: typeof args.workspaceRoot === "string" ? args.workspaceRoot : undefined,
+            workspaceRoot: typeof args.workspaceRoot === "string" ? args.workspaceRoot : "",
+            repositoryIdentity: null,
+            createdAt: nowIso,
+            updatedAt: nowIso,
           };
           projects.set(id, rec);
           createdProjects.push(rec);
@@ -863,12 +1349,13 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
               status: fault.status ?? 502,
             });
           }
-          return ok({ id: rec.id, title: rec.title, workspaceRoot: rec.workspaceRoot });
+          return ok(formatProjectResponse(rec, null));
         }
 
         case "t3_project_delete": {
           const projectId = String(args.projectId ?? "");
-          if (!projects.has(projectId)) return toolErr(`Unknown project '${projectId}'.`);
+          const existing = projects.get(projectId);
+          if (!existing) return toolErr(`Unknown project '${projectId}'.`);
           const projectThreads = [...threads.values()].filter((t) => t.projectId === projectId);
           if (args.force !== true && projectThreads.length > 0) {
             return toolErr(
@@ -886,7 +1373,7 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
               status: fault.status ?? 502,
             });
           }
-          return ok({ deleted: true, projectId });
+          return ok(formatProjectResponse(existing, new Date().toISOString()));
         }
 
         default:
@@ -922,12 +1409,38 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
       outputHandler = handler;
     },
     registerProject(project) {
-      projects.set(project.id, project);
+      const nowIso = new Date().toISOString();
+      projects.set(project.id, {
+        ...project,
+        createdAt: project.createdAt ?? nowIso,
+        updatedAt: project.updatedAt ?? nowIso,
+      });
     },
     setThreadState(threadId, patch) {
       const rec = threads.get(threadId);
       if (!rec) throw new Error(`Unknown fake thread '${threadId}'.`);
-      if (patch.pendingRequestCount !== undefined) rec.pendingRequestCount = patch.pendingRequestCount;
+      if (patch.pendingRequests !== undefined) {
+        rec.pendingRequests.length = 0;
+        rec.pendingRequests.push(...structuredClone(patch.pendingRequests));
+        rec.pendingRequestCount = patch.pendingRequestCount ?? patch.pendingRequests.length;
+        const nowIso = new Date().toISOString();
+        for (const req of patch.pendingRequests) {
+          rec.activityItems.push(
+            makeActivityItem(rec, {
+              position: rec.activityItems.length,
+              itemId: `${threadId}:user_input:${rec.activityItems.length}`,
+              runId: rec.runId,
+              type: "user_input_request",
+              status: "waiting",
+              title: null,
+              text: JSON.stringify(req.questions, null, 2),
+              updatedAt: nowIso,
+            }),
+          );
+        }
+      } else if (patch.pendingRequestCount !== undefined) {
+        rec.pendingRequestCount = patch.pendingRequestCount;
+      }
       if (patch.status !== undefined) {
         rec.status = patch.status;
         rec.transientStatus = undefined;

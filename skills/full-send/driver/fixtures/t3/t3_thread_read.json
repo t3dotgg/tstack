@@ -1,0 +1,1543 @@
+{
+  "schemaVersion": 1,
+  "tool": "t3_thread_read",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "environmentId": {
+        "type": "string"
+      },
+      "threadId": {
+        "type": "string"
+      },
+      "itemId": {
+        "type": "string"
+      },
+      "textOffset": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "view": {
+        "type": "string",
+        "enum": [
+          "messages",
+          "activity"
+        ]
+      },
+      "afterPosition": {
+        "type": "integer",
+        "minimum": -1
+      },
+      "beforePosition": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 1,
+        "description": "Max 100."
+      },
+      "runLimit": {
+        "type": "integer",
+        "minimum": 1,
+        "description": "Max 50."
+      },
+      "maxCharsPerItem": {
+        "type": "integer",
+        "minimum": 1,
+        "description": "Max 20000."
+      }
+    },
+    "required": [
+      "threadId"
+    ]
+  },
+  "outputSchema": {
+    "type": "object",
+    "properties": {
+      "thread": {
+        "type": "object",
+        "properties": {
+          "threadId": {
+            "type": "string"
+          },
+          "projectId": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "link": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "createdBy": {
+            "type": "string",
+            "enum": [
+              "user",
+              "agent",
+              "system"
+            ]
+          },
+          "creationSource": {
+            "type": "string",
+            "enum": [
+              "web",
+              "mobile",
+              "mcp",
+              "provider",
+              "server"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "idle",
+              "preparing",
+              "queued",
+              "starting",
+              "running",
+              "waiting",
+              "completed",
+              "interrupted",
+              "failed",
+              "cancelled",
+              "rolled_back"
+            ]
+          },
+          "latestRunId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "activeRunId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "providerInstanceId": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "runtimeMode": {
+            "type": "string",
+            "enum": [
+              "approval-required",
+              "auto-accept-edits",
+              "auto",
+              "full-access"
+            ]
+          },
+          "interactionMode": {
+            "type": "string",
+            "enum": [
+              "default",
+              "plan"
+            ]
+          },
+          "linkedPullRequest": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "projectId": {
+                    "type": "string"
+                  },
+                  "repository": {
+                    "type": "string"
+                  },
+                  "number": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 9007199254740991
+                  },
+                  "url": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "projectId",
+                  "repository",
+                  "number",
+                  "url"
+                ],
+                "additionalProperties": true
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "pullRequests": {
+            "anyOf": [
+              {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "host": {
+                      "type": "string"
+                    },
+                    "repository": {
+                      "type": "string"
+                    },
+                    "number": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 9007199254740991
+                    },
+                    "url": {
+                      "type": "string"
+                    },
+                    "source": {
+                      "type": "string",
+                      "enum": [
+                        "manual",
+                        "created",
+                        "agent",
+                        "stack",
+                        "stack-dismissed"
+                      ]
+                    },
+                    "state": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "enum": [
+                            "open",
+                            "closed",
+                            "merged"
+                          ]
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "watching": {
+                      "type": "boolean"
+                    },
+                    "watchStartedAt": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "host",
+                    "repository",
+                    "number",
+                    "url",
+                    "source",
+                    "state",
+                    "watching",
+                    "watchStartedAt"
+                  ],
+                  "additionalProperties": true
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "pullRequestCount": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "openPullRequestCount": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "titleRegeneration": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "requestId": {
+                    "type": "string"
+                  },
+                  "startedAt": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "requestId",
+                  "startedAt"
+                ],
+                "additionalProperties": true
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "lastTitleRegeneration": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "status": {
+                    "type": "string",
+                    "enum": [
+                      "renamed",
+                      "unchanged",
+                      "failed"
+                    ]
+                  },
+                  "message": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "requestId": {
+                    "type": "string"
+                  },
+                  "completedAt": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "status",
+                  "requestId",
+                  "completedAt"
+                ],
+                "additionalProperties": true
+              },
+              {
+                "type": "null"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "branch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "worktreePath": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "parentThreadId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "relationshipToParent": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "fork",
+                  "subagent"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "delegatedFrom": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "environmentId": {
+                    "type": "string"
+                  },
+                  "threadId": {
+                    "type": "string"
+                  },
+                  "title": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "environmentId",
+                  "threadId",
+                  "title"
+                ],
+                "additionalProperties": true
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "runCount": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "itemCount": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "pendingRequestCount": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "archived": {
+            "type": "boolean"
+          },
+          "settled": {
+            "type": "boolean"
+          },
+          "settledAt": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "snoozed": {
+            "type": "boolean"
+          },
+          "snoozedUntil": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "pinned": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "blockedOnThreadWait": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "pendingBackgroundTasks": {
+            "anyOf": [
+              {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "taskId": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "type": "string",
+                      "enum": [
+                        "subagent",
+                        "command",
+                        "monitor",
+                        "background_task"
+                      ]
+                    },
+                    "description": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "awaited": {
+                      "anyOf": [
+                        {
+                          "type": "boolean",
+                          "enum": [
+                            true
+                          ]
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "childThreadId": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "taskId",
+                    "kind"
+                  ],
+                  "additionalProperties": true
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "createdAt": {
+            "type": "string"
+          },
+          "updatedAt": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "threadId",
+          "projectId",
+          "title",
+          "createdBy",
+          "creationSource",
+          "status",
+          "latestRunId",
+          "activeRunId",
+          "providerInstanceId",
+          "model",
+          "runtimeMode",
+          "interactionMode",
+          "linkedPullRequest",
+          "titleRegeneration",
+          "branch",
+          "worktreePath",
+          "parentThreadId",
+          "relationshipToParent",
+          "runCount",
+          "itemCount",
+          "pendingRequestCount",
+          "archived",
+          "settled",
+          "settledAt",
+          "snoozed",
+          "snoozedUntil",
+          "createdAt",
+          "updatedAt"
+        ],
+        "additionalProperties": true
+      },
+      "recentRuns": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "runId": {
+              "type": "string"
+            },
+            "ordinal": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "preparing",
+                "queued",
+                "starting",
+                "running",
+                "waiting",
+                "completed",
+                "interrupted",
+                "failed",
+                "cancelled",
+                "rolled_back"
+              ]
+            },
+            "providerInstanceId": {
+              "type": "string"
+            },
+            "model": {
+              "type": "string"
+            },
+            "executedModel": {
+              "anyOf": [
+                {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Model the provider reported running, or null when unavailable. Can differ from the requested `model`."
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "requestedAt": {
+              "type": "string"
+            },
+            "startedAt": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "completedAt": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "runId",
+            "ordinal",
+            "status",
+            "providerInstanceId",
+            "model",
+            "requestedAt",
+            "startedAt",
+            "completedAt"
+          ],
+          "additionalProperties": true
+        }
+      },
+      "items": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "position": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "visibility": {
+              "type": "string",
+              "enum": [
+                "local",
+                "inherited",
+                "synthetic"
+              ]
+            },
+            "sourceThreadId": {
+              "type": "string"
+            },
+            "itemId": {
+              "type": "string"
+            },
+            "subagentId": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "runId": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "messageId": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "createdBy": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "enum": [
+                    "user",
+                    "agent",
+                    "system"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "creationSource": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "enum": [
+                    "web",
+                    "mobile",
+                    "mcp",
+                    "provider",
+                    "server"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "senderThreadId": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": {
+              "type": "string"
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "idle",
+                "pending",
+                "running",
+                "waiting",
+                "completed",
+                "failed",
+                "cancelled",
+                "interrupted"
+              ]
+            },
+            "title": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "text": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "textTruncated": {
+              "type": "boolean"
+            },
+            "nextTextOffset": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                {
+                  "type": "null"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "updatedAt": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "position",
+            "visibility",
+            "sourceThreadId",
+            "itemId",
+            "runId",
+            "messageId",
+            "createdBy",
+            "creationSource",
+            "type",
+            "status",
+            "title",
+            "text",
+            "textTruncated",
+            "updatedAt"
+          ],
+          "additionalProperties": true
+        }
+      },
+      "nextPosition": {
+        "anyOf": [
+          {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "hasMore": {
+        "type": "boolean"
+      },
+      "earlierPosition": {
+        "anyOf": [
+          {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          {
+            "type": "null"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      }
+    },
+    "required": [
+      "thread",
+      "recentRuns",
+      "items",
+      "nextPosition",
+      "hasMore"
+    ],
+    "additionalProperties": true
+  },
+  "exchanges": [
+    {
+      "name": "messages_default",
+      "description": "t3_thread_read view=messages returns nested thread, recentRuns, items, nextPosition, hasMore, earlierPosition",
+      "request": {
+        "method": "tools/call",
+        "params": {
+          "name": "t3_thread_read",
+          "arguments": {
+            "threadId": "mcp:launch:fixture-thread-2",
+            "view": "messages",
+            "limit": 10
+          }
+        }
+      },
+      "response": {
+        "thread": {
+          "threadId": "mcp:launch:fixture-thread-2",
+          "projectId": "mcp:fixture-project-1",
+          "title": "fixture-active-submit",
+          "link": "https://app.t3.codes/threads/fixture-env-1/mcp%3Alaunch%3Afixture-thread-2",
+          "createdBy": "agent",
+          "creationSource": "mcp",
+          "status": "completed",
+          "latestRunId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
+          "activeRunId": null,
+          "providerInstanceId": "codex",
+          "model": "gpt-6.2-sol",
+          "runtimeMode": "full-access",
+          "interactionMode": "default",
+          "linkedPullRequest": null,
+          "pullRequests": [],
+          "pullRequestCount": 0,
+          "openPullRequestCount": 0,
+          "titleRegeneration": null,
+          "lastTitleRegeneration": null,
+          "branch": null,
+          "worktreePath": null,
+          "parentThreadId": null,
+          "relationshipToParent": null,
+          "runCount": 1,
+          "itemCount": 6,
+          "pendingRequestCount": 0,
+          "archived": false,
+          "settled": false,
+          "settledAt": null,
+          "snoozed": false,
+          "snoozedUntil": null,
+          "pinned": false,
+          "blockedOnThreadWait": false,
+          "pendingBackgroundTasks": [],
+          "createdAt": "2026-01-01T00:00:00.000Z",
+          "updatedAt": "2026-01-01T00:00:00.000Z"
+        },
+        "recentRuns": [
+          {
+            "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
+            "ordinal": 1,
+            "status": "completed",
+            "providerInstanceId": "codex",
+            "model": "gpt-6.2-sol",
+            "executedModel": "gpt-6.2-sol",
+            "requestedAt": "2026-01-01T00:00:00.000Z",
+            "startedAt": "2026-01-01T00:00:00.000Z",
+            "completedAt": "2026-01-01T00:00:00.000Z"
+          }
+        ],
+        "items": [
+          {
+            "position": 0,
+            "visibility": "local",
+            "sourceThreadId": "mcp:launch:fixture-thread-2",
+            "itemId": "turn-item:fixture-item-1",
+            "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
+            "messageId": "mcp:launch:fixture-thread-2",
+            "createdBy": "agent",
+            "creationSource": "mcp",
+            "type": "user_message",
+            "status": "completed",
+            "title": null,
+            "text": "Call t3_submit_output immediately with JSON {\"ok\":true} and nothing else.",
+            "textTruncated": false,
+            "nextTextOffset": null,
+            "updatedAt": "2026-01-01T00:00:00.000Z"
+          },
+          {
+            "position": 5,
+            "visibility": "local",
+            "sourceThreadId": "mcp:launch:fixture-thread-2",
+            "itemId": "turn-item:fixture-item-2",
+            "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
+            "messageId": "message:provider:fixture-msg-1",
+            "createdBy": "agent",
+            "creationSource": "provider",
+            "type": "assistant_message",
+            "status": "completed",
+            "title": null,
+            "text": "",
+            "textTruncated": false,
+            "nextTextOffset": null,
+            "updatedAt": "2026-01-01T00:00:00.000Z"
+          }
+        ],
+        "nextPosition": 5,
+        "hasMore": false,
+        "earlierPosition": null
+      }
+    },
+    {
+      "name": "activity_after_position",
+      "description": "t3_thread_read view=activity with afterPosition=-1 paginates forward ascending",
+      "request": {
+        "method": "tools/call",
+        "params": {
+          "name": "t3_thread_read",
+          "arguments": {
+            "threadId": "mcp:launch:fixture-thread-2",
+            "view": "activity",
+            "afterPosition": -1,
+            "limit": 3
+          }
+        }
+      },
+      "response": {
+        "thread": {
+          "threadId": "mcp:launch:fixture-thread-2",
+          "projectId": "mcp:fixture-project-1",
+          "title": "fixture-active-submit",
+          "link": "https://app.t3.codes/threads/fixture-env-1/mcp%3Alaunch%3Afixture-thread-2",
+          "createdBy": "agent",
+          "creationSource": "mcp",
+          "status": "completed",
+          "latestRunId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
+          "activeRunId": null,
+          "providerInstanceId": "codex",
+          "model": "gpt-6.2-sol",
+          "runtimeMode": "full-access",
+          "interactionMode": "default",
+          "linkedPullRequest": null,
+          "pullRequestCount": 0,
+          "titleRegeneration": null,
+          "lastTitleRegeneration": null,
+          "branch": null,
+          "worktreePath": null,
+          "parentThreadId": null,
+          "relationshipToParent": null,
+          "runCount": 1,
+          "itemCount": 6,
+          "pendingRequestCount": 0,
+          "archived": false,
+          "settled": false,
+          "settledAt": null,
+          "snoozed": false,
+          "snoozedUntil": null,
+          "pinned": false,
+          "blockedOnThreadWait": false,
+          "pendingBackgroundTasks": [],
+          "createdAt": "2026-01-01T00:00:00.000Z",
+          "updatedAt": "2026-01-01T00:00:00.000Z"
+        },
+        "recentRuns": [
+          {
+            "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
+            "ordinal": 1,
+            "status": "completed",
+            "providerInstanceId": "codex",
+            "model": "gpt-6.2-sol",
+            "executedModel": "gpt-6.2-sol",
+            "requestedAt": "2026-01-01T00:00:00.000Z",
+            "startedAt": "2026-01-01T00:00:00.000Z",
+            "completedAt": "2026-01-01T00:00:00.000Z"
+          }
+        ],
+        "items": [
+          {
+            "position": 0,
+            "visibility": "local",
+            "sourceThreadId": "mcp:launch:fixture-thread-2",
+            "itemId": "turn-item:fixture-item-1",
+            "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
+            "messageId": "mcp:launch:fixture-thread-2",
+            "createdBy": "agent",
+            "creationSource": "mcp",
+            "type": "user_message",
+            "status": "completed",
+            "title": null,
+            "text": "Call t3_submit_output immediately with JSON {\"ok\":true} and nothing else.",
+            "textTruncated": false,
+            "nextTextOffset": null,
+            "updatedAt": "2026-01-01T00:00:00.000Z"
+          },
+          {
+            "position": 1,
+            "visibility": "local",
+            "sourceThreadId": "mcp:launch:fixture-thread-2",
+            "itemId": "turn-item:fixture-item-3",
+            "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
+            "messageId": null,
+            "createdBy": null,
+            "creationSource": null,
+            "type": "command_execution",
+            "status": "completed",
+            "title": "Workspace ready",
+            "text": "$ Preparing workspace\nWorkspace preparation completed.",
+            "textTruncated": false,
+            "nextTextOffset": null,
+            "updatedAt": "2026-01-01T00:00:00.000Z"
+          }
+        ],
+        "nextPosition": 2,
+        "hasMore": true,
+        "earlierPosition": null
+      }
+    },
+    {
+      "name": "activity_default",
+      "description": "t3_thread_read view=activity default returns newest window ascending with earlierPosition and truncation",
+      "request": {
+        "method": "tools/call",
+        "params": {
+          "name": "t3_thread_read",
+          "arguments": {
+            "threadId": "mcp:launch:fixture-thread-2",
+            "view": "activity",
+            "limit": 3,
+            "maxCharsPerItem": 20
+          }
+        }
+      },
+      "response": {
+        "thread": {
+          "threadId": "mcp:launch:fixture-thread-2",
+          "projectId": "mcp:fixture-project-1",
+          "title": "fixture-active-submit",
+          "link": "https://app.t3.codes/threads/fixture-env-1/mcp%3Alaunch%3Afixture-thread-2",
+          "createdBy": "agent",
+          "creationSource": "mcp",
+          "status": "completed",
+          "latestRunId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
+          "activeRunId": null,
+          "providerInstanceId": "codex",
+          "model": "gpt-6.2-sol",
+          "runtimeMode": "full-access",
+          "interactionMode": "default",
+          "linkedPullRequest": null,
+          "pullRequests": [],
+          "pullRequestCount": 0,
+          "openPullRequestCount": 0,
+          "titleRegeneration": null,
+          "lastTitleRegeneration": null,
+          "branch": null,
+          "worktreePath": null,
+          "parentThreadId": null,
+          "relationshipToParent": null,
+          "runCount": 1,
+          "itemCount": 6,
+          "pendingRequestCount": 0,
+          "archived": false,
+          "settled": false,
+          "settledAt": null,
+          "snoozed": false,
+          "snoozedUntil": null,
+          "pinned": false,
+          "blockedOnThreadWait": false,
+          "pendingBackgroundTasks": [],
+          "createdAt": "2026-01-01T00:00:00.000Z",
+          "updatedAt": "2026-01-01T00:00:00.000Z"
+        },
+        "recentRuns": [
+          {
+            "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
+            "ordinal": 1,
+            "status": "completed",
+            "providerInstanceId": "codex",
+            "model": "gpt-6.2-sol",
+            "executedModel": "gpt-6.2-sol",
+            "requestedAt": "2026-01-01T00:00:00.000Z",
+            "startedAt": "2026-01-01T00:00:00.000Z",
+            "completedAt": "2026-01-01T00:00:00.000Z"
+          }
+        ],
+        "items": [
+          {
+            "position": 4,
+            "visibility": "local",
+            "sourceThreadId": "mcp:launch:fixture-thread-2",
+            "itemId": "turn-item:fixture-item-6",
+            "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
+            "messageId": null,
+            "createdBy": null,
+            "creationSource": null,
+            "type": "dynamic_tool",
+            "status": "completed",
+            "title": null,
+            "text": "{\n  \"toolName\": \"t3-",
+            "textTruncated": true,
+            "nextTextOffset": 20,
+            "updatedAt": "2026-01-01T00:00:00.000Z"
+          },
+          {
+            "position": 5,
+            "visibility": "local",
+            "sourceThreadId": "mcp:launch:fixture-thread-2",
+            "itemId": "turn-item:fixture-item-2",
+            "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
+            "messageId": "message:provider:fixture-msg-1",
+            "createdBy": "agent",
+            "creationSource": "provider",
+            "type": "assistant_message",
+            "status": "completed",
+            "title": null,
+            "text": "",
+            "textTruncated": false,
+            "nextTextOffset": null,
+            "updatedAt": "2026-01-01T00:00:00.000Z"
+          }
+        ],
+        "nextPosition": 5,
+        "hasMore": false,
+        "earlierPosition": 3
+      }
+    },
+    {
+      "name": "activity_before_position",
+      "description": "t3_thread_read view=activity with beforePosition paginates backward",
+      "request": {
+        "method": "tools/call",
+        "params": {
+          "name": "t3_thread_read",
+          "arguments": {
+            "threadId": "mcp:launch:fixture-thread-2",
+            "view": "activity",
+            "beforePosition": 3,
+            "limit": 2
+          }
+        }
+      },
+      "response": {
+        "thread": {
+          "threadId": "mcp:launch:fixture-thread-2",
+          "projectId": "mcp:fixture-project-1",
+          "title": "fixture-active-submit",
+          "link": "https://app.t3.codes/threads/fixture-env-1/mcp%3Alaunch%3Afixture-thread-2",
+          "createdBy": "agent",
+          "creationSource": "mcp",
+          "status": "completed",
+          "latestRunId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
+          "activeRunId": null,
+          "providerInstanceId": "codex",
+          "model": "gpt-6.2-sol",
+          "runtimeMode": "full-access",
+          "interactionMode": "default",
+          "linkedPullRequest": null,
+          "pullRequestCount": 0,
+          "titleRegeneration": null,
+          "lastTitleRegeneration": null,
+          "branch": null,
+          "worktreePath": null,
+          "parentThreadId": null,
+          "relationshipToParent": null,
+          "runCount": 1,
+          "itemCount": 6,
+          "pendingRequestCount": 0,
+          "archived": false,
+          "settled": false,
+          "settledAt": null,
+          "snoozed": false,
+          "snoozedUntil": null,
+          "pinned": false,
+          "blockedOnThreadWait": false,
+          "pendingBackgroundTasks": [],
+          "createdAt": "2026-01-01T00:00:00.000Z",
+          "updatedAt": "2026-01-01T00:00:00.000Z"
+        },
+        "recentRuns": [
+          {
+            "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
+            "ordinal": 1,
+            "status": "completed",
+            "providerInstanceId": "codex",
+            "model": "gpt-6.2-sol",
+            "executedModel": "gpt-6.2-sol",
+            "requestedAt": "2026-01-01T00:00:00.000Z",
+            "startedAt": "2026-01-01T00:00:00.000Z",
+            "completedAt": "2026-01-01T00:00:00.000Z"
+          }
+        ],
+        "items": [
+          {
+            "position": 1,
+            "visibility": "local",
+            "sourceThreadId": "mcp:launch:fixture-thread-2",
+            "itemId": "turn-item:fixture-item-3",
+            "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
+            "messageId": null,
+            "createdBy": null,
+            "creationSource": null,
+            "type": "command_execution",
+            "status": "completed",
+            "title": "Workspace ready",
+            "text": "$ Preparing workspace\nWorkspace preparation completed.",
+            "textTruncated": false,
+            "nextTextOffset": null,
+            "updatedAt": "2026-01-01T00:00:00.000Z"
+          }
+        ],
+        "nextPosition": 2,
+        "hasMore": true,
+        "earlierPosition": 1
+      }
+    },
+    {
+      "name": "activity_item_continuation",
+      "description": "t3_thread_read with itemId + textOffset returns standard envelope with single-element items array (no top-level item/text)",
+      "request": {
+        "method": "tools/call",
+        "params": {
+          "name": "t3_thread_read",
+          "arguments": {
+            "threadId": "mcp:launch:fixture-thread-2",
+            "view": "activity",
+            "itemId": "turn-item:fixture-item-6",
+            "textOffset": 20,
+            "maxCharsPerItem": 20
+          }
+        }
+      },
+      "response": {
+        "thread": {
+          "threadId": "mcp:launch:fixture-thread-2",
+          "projectId": "mcp:fixture-project-1",
+          "title": "fixture-active-submit",
+          "link": "https://app.t3.codes/threads/fixture-env-1/mcp%3Alaunch%3Afixture-thread-2",
+          "createdBy": "agent",
+          "creationSource": "mcp",
+          "status": "completed",
+          "latestRunId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
+          "activeRunId": null,
+          "providerInstanceId": "codex",
+          "model": "gpt-6.2-sol",
+          "runtimeMode": "full-access",
+          "interactionMode": "default",
+          "linkedPullRequest": null,
+          "pullRequestCount": 0,
+          "titleRegeneration": null,
+          "lastTitleRegeneration": null,
+          "branch": null,
+          "worktreePath": null,
+          "parentThreadId": null,
+          "relationshipToParent": null,
+          "runCount": 1,
+          "itemCount": 6,
+          "pendingRequestCount": 0,
+          "archived": false,
+          "settled": false,
+          "settledAt": null,
+          "snoozed": false,
+          "snoozedUntil": null,
+          "pinned": false,
+          "blockedOnThreadWait": false,
+          "pendingBackgroundTasks": [],
+          "createdAt": "2026-01-01T00:00:00.000Z",
+          "updatedAt": "2026-01-01T00:00:00.000Z"
+        },
+        "recentRuns": [
+          {
+            "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
+            "ordinal": 1,
+            "status": "completed",
+            "providerInstanceId": "codex",
+            "model": "gpt-6.2-sol",
+            "executedModel": "gpt-6.2-sol",
+            "requestedAt": "2026-01-01T00:00:00.000Z",
+            "startedAt": "2026-01-01T00:00:00.000Z",
+            "completedAt": "2026-01-01T00:00:00.000Z"
+          }
+        ],
+        "items": [
+          {
+            "position": 4,
+            "visibility": "local",
+            "sourceThreadId": "mcp:launch:fixture-thread-2",
+            "itemId": "turn-item:fixture-item-6",
+            "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
+            "messageId": null,
+            "createdBy": null,
+            "creationSource": null,
+            "type": "dynamic_tool",
+            "status": "completed",
+            "title": null,
+            "text": "code.t3_submit_outpu",
+            "textTruncated": true,
+            "nextTextOffset": 40,
+            "updatedAt": "2026-01-01T00:00:00.000Z"
+          }
+        ],
+        "nextPosition": 4,
+        "hasMore": false,
+        "earlierPosition": null
+      }
+    },
+    {
+      "name": "activity_waiting_request",
+      "description": "t3_thread_read view=activity while thread has pendingRequestCount=1 and user_input_request item",
+      "request": {
+        "method": "tools/call",
+        "params": {
+          "name": "t3_thread_read",
+          "arguments": {
+            "threadId": "mcp:launch:fixture-thread-3",
+            "view": "activity",
+            "limit": 10
+          }
+        }
+      },
+      "response": {
+        "thread": {
+          "threadId": "mcp:launch:fixture-thread-3",
+          "projectId": "mcp:fixture-project-1",
+          "title": "fixture-pending-question",
+          "link": "https://app.t3.codes/threads/fixture-env-1/mcp%3Alaunch%3Afixture-thread-3",
+          "createdBy": "agent",
+          "creationSource": "mcp",
+          "status": "running",
+          "latestRunId": "run:thread:mcp%3Alaunch%3Afixture-thread-3:ordinal:1",
+          "activeRunId": "run:thread:mcp%3Alaunch%3Afixture-thread-3:ordinal:1",
+          "providerInstanceId": "antigravity",
+          "model": "gemini-4-neon",
+          "runtimeMode": "full-access",
+          "interactionMode": "default",
+          "linkedPullRequest": null,
+          "pullRequests": [],
+          "pullRequestCount": 0,
+          "openPullRequestCount": 0,
+          "titleRegeneration": null,
+          "lastTitleRegeneration": null,
+          "branch": null,
+          "worktreePath": null,
+          "parentThreadId": null,
+          "relationshipToParent": null,
+          "runCount": 1,
+          "itemCount": 4,
+          "pendingRequestCount": 1,
+          "archived": false,
+          "settled": false,
+          "settledAt": null,
+          "snoozed": false,
+          "snoozedUntil": null,
+          "pinned": false,
+          "blockedOnThreadWait": false,
+          "pendingBackgroundTasks": [],
+          "createdAt": "2026-01-01T00:00:00.000Z",
+          "updatedAt": "2026-01-01T00:00:00.000Z"
+        },
+        "recentRuns": [
+          {
+            "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-3:ordinal:1",
+            "ordinal": 1,
+            "status": "running",
+            "providerInstanceId": "antigravity",
+            "model": "gemini-4-neon",
+            "executedModel": null,
+            "requestedAt": "2026-01-01T00:00:00.000Z",
+            "startedAt": "2026-01-01T00:00:00.000Z",
+            "completedAt": null
+          }
+        ],
+        "items": [
+          {
+            "position": 0,
+            "visibility": "local",
+            "sourceThreadId": "mcp:launch:fixture-thread-3",
+            "itemId": "turn-item:fixture-item-7",
+            "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-3:ordinal:1",
+            "messageId": "mcp:launch:fixture-thread-3",
+            "createdBy": "agent",
+            "creationSource": "mcp",
+            "type": "user_message",
+            "status": "completed",
+            "title": null,
+            "text": "Call the ask_question tool right now with one question \"Proceed?\" and two options [\"Yes\", \"No\"]. Do not run any other tools.",
+            "textTruncated": false,
+            "nextTextOffset": null,
+            "updatedAt": "2026-01-01T00:00:00.000Z"
+          },
+          {
+            "position": 1,
+            "visibility": "local",
+            "sourceThreadId": "mcp:launch:fixture-thread-3",
+            "itemId": "turn-item:fixture-item-8",
+            "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-3:ordinal:1",
+            "messageId": null,
+            "createdBy": null,
+            "creationSource": null,
+            "type": "command_execution",
+            "status": "completed",
+            "title": "Workspace ready",
+            "text": "$ Preparing workspace\nWorkspace preparation completed.",
+            "textTruncated": false,
+            "nextTextOffset": null,
+            "updatedAt": "2026-01-01T00:00:00.000Z"
+          },
+          {
+            "position": 2,
+            "visibility": "local",
+            "sourceThreadId": "mcp:launch:fixture-thread-3",
+            "itemId": "turn-item:fixture-item-9",
+            "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-3:ordinal:1",
+            "messageId": null,
+            "createdBy": null,
+            "creationSource": null,
+            "type": "dynamic_tool",
+            "status": "pending",
+            "title": "Run ask_question",
+            "text": "{\n  \"toolName\": \"Run ask_question\",\n  \"input\": {\n    \"questions\": [\n      {\n        \"options\": [\n          \"Yes\",\n          \"No\"\n        ],\n        \"question\": \"Proceed?\"\n      }\n    ]\n  }\n}",
+            "textTruncated": false,
+            "nextTextOffset": null,
+            "updatedAt": "2026-01-01T00:00:00.000Z"
+          },
+          {
+            "position": 3,
+            "visibility": "local",
+            "sourceThreadId": "mcp:launch:fixture-thread-3",
+            "itemId": "turn-item:fixture-item-10",
+            "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-3:ordinal:1",
+            "messageId": null,
+            "createdBy": null,
+            "creationSource": null,
+            "type": "user_input_request",
+            "status": "waiting",
+            "title": null,
+            "text": "[\n  {\n    \"id\": \"q1\",\n    \"header\": \"Question 1\",\n    \"question\": \"Proceed?\",\n    \"options\": [\n      {\n        \"label\": \"Yes\",\n        \"description\": \"Yes\",\n        \"value\": \"1\"\n      },\n      {\n        \"label\": \"No\",\n        \"description\": \"No\",\n        \"value\": \"2\"\n      }\n    ],\n    \"required\": false\n  }\n]",
+            "textTruncated": false,
+            "nextTextOffset": null,
+            "updatedAt": "2026-01-01T00:00:00.000Z"
+          }
+        ],
+        "nextPosition": 3,
+        "hasMore": false,
+        "earlierPosition": null
+      }
+    }
+  ]
+}

@@ -1,0 +1,110 @@
+{
+  "schemaVersion": 1,
+  "tool": "t3_thread_interrupt",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "environmentId": {
+        "type": "string"
+      },
+      "threadId": {
+        "type": "string"
+      },
+      "runId": {
+        "type": "string"
+      },
+      "reason": {
+        "type": "string",
+        "maxLength": 2000
+      },
+      "stop": {
+        "type": "boolean"
+      },
+      "clientRequestId": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "threadId"
+    ]
+  },
+  "outputSchema": {
+    "type": "object",
+    "properties": {
+      "threadId": {
+        "type": "string"
+      },
+      "runId": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "status": {
+        "type": "string",
+        "enum": [
+          "interrupt_requested",
+          "no_active_run",
+          "completed",
+          "failed",
+          "cancelled",
+          "interrupted",
+          "rolled_back"
+        ]
+      }
+    },
+    "required": [
+      "threadId",
+      "runId",
+      "status"
+    ],
+    "additionalProperties": true
+  },
+  "exchanges": [
+    {
+      "name": "no_active_run",
+      "description": "Interrupting an idle thread returns status=no_active_run and runId=null",
+      "request": {
+        "method": "tools/call",
+        "params": {
+          "name": "t3_thread_interrupt",
+          "arguments": {
+            "threadId": "mcp:launch:fixture-thread-1",
+            "stop": true,
+            "reason": "fixture idle interrupt"
+          }
+        }
+      },
+      "response": {
+        "threadId": "mcp:launch:fixture-thread-1",
+        "runId": null,
+        "status": "no_active_run"
+      }
+    },
+    {
+      "name": "active_run",
+      "description": "Interrupting an active thread returns status=interrupt_requested and non-null runId",
+      "request": {
+        "method": "tools/call",
+        "params": {
+          "name": "t3_thread_interrupt",
+          "arguments": {
+            "threadId": "mcp:launch:fixture-thread-3",
+            "stop": true,
+            "reason": "fixture active interrupt",
+            "clientRequestId": "fixture-interrupt-active"
+          }
+        }
+      },
+      "response": {
+        "threadId": "mcp:launch:fixture-thread-3",
+        "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-3:ordinal:1",
+        "status": "interrupt_requested"
+      }
+    }
+  ]
+}

@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "tool": "initialize",
+  "exchanges": [
+    {
+      "name": "handshake",
+      "description": "MCP initialize handshake",
+      "request": {
+        "method": "initialize",
+        "params": {
+          "protocolVersion": "2025-06-18",
+          "capabilities": {},
+          "clientInfo": {
+            "name": "tstack-fullsend-fixture-recorder",
+            "version": "0.1.0"
+          }
+        }
+      },
+      "response": {
+        "protocolVersion": "2025-06-18",
+        "capabilities": {
+          "logging": {},
+          "tools": {
+            "listChanged": true
+          },
+          "completions": {}
+        },
+        "serverInfo": {
+          "name": "T3 Code",
+          "version": "0.1.13"
+        }
+      }
+    }
+  ]
+}

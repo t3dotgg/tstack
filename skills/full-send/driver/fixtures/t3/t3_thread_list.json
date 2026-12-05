@@ -1,0 +1,618 @@
+{
+  "schemaVersion": 1,
+  "tool": "t3_thread_list",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "environmentId": {
+        "type": "string"
+      },
+      "projectId": {
+        "type": "string"
+      },
+      "allProjects": {
+        "type": "boolean"
+      },
+      "statuses": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "enum": [
+            "idle",
+            "preparing",
+            "queued",
+            "starting",
+            "running",
+            "waiting",
+            "completed",
+            "interrupted",
+            "failed",
+            "cancelled",
+            "rolled_back"
+          ]
+        },
+        "maxItems": 10
+      },
+      "titleContains": {
+        "type": "string"
+      },
+      "settled": {
+        "type": "boolean"
+      },
+      "snoozed": {
+        "type": "boolean"
+      },
+      "includeSubagents": {
+        "type": "boolean"
+      },
+      "cursor": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 1
+      }
+    }
+  },
+  "outputSchema": {
+    "type": "object",
+    "properties": {
+      "projectId": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "currentThreadId": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "threads": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "threadId": {
+              "type": "string"
+            },
+            "projectId": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            },
+            "link": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "createdBy": {
+              "type": "string",
+              "enum": [
+                "user",
+                "agent",
+                "system"
+              ]
+            },
+            "creationSource": {
+              "type": "string",
+              "enum": [
+                "web",
+                "mobile",
+                "mcp",
+                "provider",
+                "server"
+              ]
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "idle",
+                "preparing",
+                "queued",
+                "starting",
+                "running",
+                "waiting",
+                "completed",
+                "interrupted",
+                "failed",
+                "cancelled",
+                "rolled_back"
+              ]
+            },
+            "latestRunId": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "providerInstanceId": {
+              "type": "string"
+            },
+            "model": {
+              "type": "string"
+            },
+            "runtimeMode": {
+              "type": "string",
+              "enum": [
+                "approval-required",
+                "auto-accept-edits",
+                "auto",
+                "full-access"
+              ]
+            },
+            "interactionMode": {
+              "type": "string",
+              "enum": [
+                "default",
+                "plan"
+              ]
+            },
+            "linkedPullRequest": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "projectId": {
+                      "type": "string"
+                    },
+                    "repository": {
+                      "type": "string"
+                    },
+                    "number": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 9007199254740991
+                    },
+                    "url": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "projectId",
+                    "repository",
+                    "number",
+                    "url"
+                  ],
+                  "additionalProperties": true
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "pullRequests": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "host": {
+                        "type": "string"
+                      },
+                      "repository": {
+                        "type": "string"
+                      },
+                      "number": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 9007199254740991
+                      },
+                      "url": {
+                        "type": "string"
+                      },
+                      "source": {
+                        "type": "string",
+                        "enum": [
+                          "manual",
+                          "created",
+                          "agent",
+                          "stack",
+                          "stack-dismissed"
+                        ]
+                      },
+                      "state": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "enum": [
+                              "open",
+                              "closed",
+                              "merged"
+                            ]
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "watching": {
+                        "type": "boolean"
+                      },
+                      "watchStartedAt": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "host",
+                      "repository",
+                      "number",
+                      "url",
+                      "source",
+                      "state",
+                      "watching",
+                      "watchStartedAt"
+                    ],
+                    "additionalProperties": true
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "pullRequestCount": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "openPullRequestCount": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "settled": {
+              "type": "boolean"
+            },
+            "settledAt": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "snoozed": {
+              "type": "boolean"
+            },
+            "snoozedUntil": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "pinned": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "blockedOnThreadWait": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "pendingBackgroundTasks": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "taskId": {
+                        "type": "string"
+                      },
+                      "kind": {
+                        "type": "string",
+                        "enum": [
+                          "subagent",
+                          "command",
+                          "monitor",
+                          "background_task"
+                        ]
+                      },
+                      "description": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "awaited": {
+                        "anyOf": [
+                          {
+                            "type": "boolean",
+                            "enum": [
+                              true
+                            ]
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "childThreadId": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "taskId",
+                      "kind"
+                    ],
+                    "additionalProperties": true
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "parentThreadId": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "relationshipToParent": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "enum": [
+                    "fork",
+                    "subagent"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "delegatedFrom": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "environmentId": {
+                      "type": "string"
+                    },
+                    "threadId": {
+                      "type": "string"
+                    },
+                    "title": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "environmentId",
+                    "threadId",
+                    "title"
+                  ],
+                  "additionalProperties": true
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "itemCount": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "createdAt": {
+              "type": "string"
+            },
+            "updatedAt": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "threadId",
+            "projectId",
+            "title",
+            "createdBy",
+            "creationSource",
+            "status",
+            "latestRunId",
+            "providerInstanceId",
+            "model",
+            "runtimeMode",
+            "interactionMode",
+            "linkedPullRequest",
+            "settled",
+            "settledAt",
+            "snoozed",
+            "snoozedUntil",
+            "parentThreadId",
+            "relationshipToParent",
+            "itemCount",
+            "createdAt",
+            "updatedAt"
+          ],
+          "additionalProperties": true
+        }
+      },
+      "nextCursor": {
+        "anyOf": [
+          {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "total": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 9007199254740991
+      }
+    },
+    "required": [
+      "projectId",
+      "currentThreadId",
+      "threads",
+      "nextCursor",
+      "total"
+    ],
+    "additionalProperties": true
+  },
+  "exchanges": [
+    {
+      "name": "by_project",
+      "description": "t3_thread_list scoped to a projectId",
+      "request": {
+        "method": "tools/call",
+        "params": {
+          "name": "t3_thread_list",
+          "arguments": {
+            "projectId": "mcp:fixture-project-1",
+            "limit": 50,
+            "includeSubagents": true
+          }
+        }
+      },
+      "response": {
+        "projectId": "mcp:fixture-project-1",
+        "currentThreadId": null,
+        "threads": [
+          {
+            "threadId": "mcp:launch:fixture-thread-2",
+            "projectId": "mcp:fixture-project-1",
+            "title": "fixture-active-submit",
+            "link": "https://app.t3.codes/threads/fixture-env-1/mcp%3Alaunch%3Afixture-thread-2",
+            "createdBy": "agent",
+            "creationSource": "mcp",
+            "status": "starting",
+            "latestRunId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:2",
+            "providerInstanceId": "codex",
+            "model": "gpt-6.2-sol",
+            "runtimeMode": "full-access",
+            "interactionMode": "default",
+            "linkedPullRequest": null,
+            "pullRequests": [],
+            "pullRequestCount": 0,
+            "openPullRequestCount": 0,
+            "settled": false,
+            "settledAt": null,
+            "snoozed": false,
+            "snoozedUntil": null,
+            "pinned": false,
+            "blockedOnThreadWait": false,
+            "pendingBackgroundTasks": [],
+            "parentThreadId": null,
+            "relationshipToParent": null,
+            "itemCount": 8,
+            "createdAt": "2026-01-01T00:00:00.000Z",
+            "updatedAt": "2026-01-01T00:00:00.000Z"
+          },
+          {
+            "threadId": "mcp:launch:fixture-thread-1",
+            "projectId": "mcp:fixture-project-1",
+            "title": "fixture-idle-thread",
+            "link": "https://app.t3.codes/threads/fixture-env-1/mcp%3Alaunch%3Afixture-thread-1",
+            "createdBy": "agent",
+            "creationSource": "mcp",
+            "status": "idle",
+            "latestRunId": null,
+            "providerInstanceId": "codex",
+            "model": "gpt-6.2-sol",
+            "runtimeMode": "full-access",
+            "interactionMode": "default",
+            "linkedPullRequest": null,
+            "pullRequests": [],
+            "pullRequestCount": 0,
+            "openPullRequestCount": 0,
+            "settled": false,
+            "settledAt": null,
+            "snoozed": false,
+            "snoozedUntil": null,
+            "pinned": false,
+            "blockedOnThreadWait": false,
+            "pendingBackgroundTasks": [],
+            "parentThreadId": null,
+            "relationshipToParent": null,
+            "itemCount": 0,
+            "createdAt": "2026-01-01T00:00:00.000Z",
+            "updatedAt": "2026-01-01T00:00:00.000Z"
+          }
+        ],
+        "nextCursor": null,
+        "total": 2
+      }
+    }
+  ]
+}

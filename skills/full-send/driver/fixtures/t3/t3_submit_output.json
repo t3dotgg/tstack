@@ -1,0 +1,50 @@
+{
+  "schemaVersion": 1,
+  "tool": "t3_submit_output",
+  "exchanges": [
+    {
+      "name": "accepted_activity_item",
+      "description": "In-thread t3_submit_output recorded as a dynamic_tool activity item and surfaced as t3_thread_wait.output",
+      "request": {
+        "method": "tools/call",
+        "params": {
+          "name": "t3_submit_output",
+          "arguments": {
+            "json": "{\"ok\":true}"
+          }
+        }
+      },
+      "response": {
+        "activityItem": {
+          "position": 4,
+          "visibility": "local",
+          "sourceThreadId": "mcp:launch:fixture-thread-2",
+          "itemId": "turn-item:fixture-item-6",
+          "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
+          "messageId": null,
+          "createdBy": null,
+          "creationSource": null,
+          "type": "dynamic_tool",
+          "status": "completed",
+          "title": null,
+          "text": "{\n  \"toolName\": \"t3-code.t3_submit_output\",\n  \"input\": {\n    \"json\": \"{\\\"ok\\\":true}\"\n  },\n  \"output\": {\n    \"runId\": \"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1\"\n  }\n}",
+          "textTruncated": false,
+          "nextTextOffset": null,
+          "updatedAt": "2026-01-01T00:00:00.000Z"
+        },
+        "parsedText": {
+          "toolName": "t3-code.t3_submit_output",
+          "input": {
+            "json": "{\"ok\":true}"
+          },
+          "output": {
+            "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1"
+          }
+        },
+        "waitOutput": {
+          "ok": true
+        }
+      }
+    }
+  ]
+}
