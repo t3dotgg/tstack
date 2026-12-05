@@ -47,7 +47,6 @@ export class PipelineInvariantError extends Error {
   }
 }
 
-export const SKELETON_STAGES = ["intake", "issue", "preflight", "ready"] as const;
 export const PIPELINE_STAGES = [
   "intake",
   "issue",
@@ -65,25 +64,14 @@ export const PIPELINE_STAGES = [
   "report",
 ] as const;
 export const JOURNAL_STAGES = [
-  ...SKELETON_STAGES,
+  ...PIPELINE_STAGES,
   "checker",
-  "key",
-  "build",
-  "proof",
-  "grade",
-  "sweep",
-  "integrity",
-  "review",
   "arbiter",
   "fix",
-  "pr",
-  "ci_wait",
-  "merge",
-  "report",
 ] as const;
 export type JournalStage = (typeof JOURNAL_STAGES)[number];
-export type PipelineMode = "skeleton" | "full";
-export type RunStatus = "running" | "completed" | "stopped" | "failed";
+export type PipelineMode = "full";
+export type RunStatus = "running" | "completed" | "stopped";
 
 export type JournalEventType =
   | "run_created"
@@ -137,8 +125,7 @@ export type JournalEventType =
   | "stage_stopped"
   | "run_stopped"
   | "stop_resumed"
-  | "run_completed"
-  | "run_failed";
+  | "run_completed";
 
 export interface JournalEntry {
   readonly seq: number;
@@ -705,13 +692,11 @@ export interface ReplayedRunState {
   readonly lastIssueProgress?: Readonly<Record<string, unknown>>;
   readonly issue?: FiledIssueSummary;
   readonly preflight?: Readonly<Record<string, unknown>>;
-  readonly ready?: Readonly<Record<string, unknown>>;
   readonly workerPid?: number;
   readonly workerStartedAt?: string;
   readonly lastSeq: number;
   readonly createdAt?: string;
   readonly completedAt?: string;
-  readonly failedStage?: JournalStage;
   readonly lastError?: string;
   readonly inFlightTransition?: InFlightTransition;
   readonly transitions: Readonly<Record<string, TransitionRecord>>;
@@ -748,19 +733,6 @@ export interface ReplayedRunState {
   readonly extraLimits: Readonly<Record<string, number>>;
 }
 
-export type NextAction =
-  | { readonly kind: "done" }
-  | {
-      readonly kind: "run_stage";
-      readonly stage: JournalStage;
-      readonly transitionId: string;
-      readonly clientRequestId: string;
-      readonly attempt: number;
-      readonly recovering: boolean;
-      readonly progress?: Readonly<Record<string, unknown>>;
-    }
-  | { readonly kind: "finalize_run"; readonly transitionId: string };
-
 export interface ParsedJournalFile {
   readonly entries: ReadonlyArray<JournalEntry>;
   readonly truncatedTail: boolean;
@@ -771,7 +743,6 @@ export interface ParsedJournalFile {
 
 export interface ReplayResult {
   readonly state: ReplayedRunState;
-  readonly nextAction: NextAction;
   readonly truncatedTail: boolean;
   readonly truncatedText?: string;
   readonly validByteOffset: number;
@@ -834,7 +805,6 @@ const VALID_EVENT_TYPES = new Set<string>([
   "run_stopped",
   "stop_resumed",
   "run_completed",
-  "run_failed",
 ]);
 
 const FLOCK_LOCK_EX = 2;
@@ -1800,7 +1770,7 @@ export function replayJournal(journalPath: string): ReplayResult {
 
   const first = parsed.entries[0]!;
   let status: RunStatus = "running";
-  let pipelineMode: PipelineMode = "skeleton";
+  const pipelineMode: PipelineMode = "full";
   let currentStage: JournalStage = first.stage;
   const completedStages = new Set<JournalStage>();
   const stageAttempts = new Map<JournalStage, number>();
@@ -1844,12 +1814,10 @@ export function replayJournal(journalPath: string): ReplayResult {
   };
   let issue: FiledIssueSummary | undefined;
   let preflight: Readonly<Record<string, unknown>> | undefined;
-  let ready: Readonly<Record<string, unknown>> | undefined;
   let workerPid: number | undefined;
   let workerStartedAt: string | undefined;
   let createdAt: string | undefined;
   let completedAt: string | undefined;
-  let failedStage: JournalStage | undefined;
   let lastError: string | undefined;
   let keyStage: KeyStageRecord | undefined;
   let oracleResolutionsPath: string | undefined;
@@ -1901,7 +1869,6 @@ export function replayJournal(journalPath: string): ReplayResult {
     switch (entry.type) {
       case "run_created": {
         createdAt = entry.ts;
-        if (p.pipelineMode === "full" || p.pipelineMode === "skeleton") pipelineMode = p.pipelineMode;
         if (typeof p.repoRoot === "string") repoRoot = p.repoRoot;
         if (typeof p.repoSlug === "string") repoSlug = p.repoSlug;
         if (typeof p.baseSha === "string") baseSha = p.baseSha;
@@ -2029,12 +1996,6 @@ export function replayJournal(journalPath: string): ReplayResult {
               }
             }
           }
-        } else if (entry.stage === "ready") {
-          ready = p;
-        }
-        if (failedStage === entry.stage) {
-          failedStage = undefined;
-          lastError = undefined;
         }
         break;
       }
@@ -2182,7 +2143,6 @@ export function replayJournal(journalPath: string): ReplayResult {
       }
       case "transition_failed": {
         currentStage = entry.stage;
-        failedStage = entry.stage;
         lastError = typeof p.error === "string" ? p.error : "transition failed";
         const existing = transitions[entry.transitionId];
         transitions[entry.transitionId] = {
@@ -2694,7 +2654,7 @@ export function replayJournal(journalPath: string): ReplayResult {
       }
       case "report_emitted": {
         if (
-          (p.status === "running" || p.status === "completed" || p.status === "stopped" || p.status === "failed") &&
+          (p.status === "running" || p.status === "completed" || p.status === "stopped") &&
           typeof p.reportSha256 === "string"
         ) {
           reportEmitted = {
@@ -3149,69 +3109,10 @@ export function replayJournal(journalPath: string): ReplayResult {
         runStopped = undefined;
         break;
       }
-      case "run_failed": {
-        status = "failed";
-        failedStage = entry.stage;
-        if (typeof p.error === "string") lastError = p.error;
-        inFlightTransition = undefined;
-        break;
-      }
     }
   }
 
-  const stageOrder: ReadonlyArray<JournalStage> = pipelineMode === "full" ? PIPELINE_STAGES : SKELETON_STAGES;
-  const orderedCompleted = stageOrder.filter((s) => completedStages.has(s));
-  const isResumableStop =
-    status === "stopped" &&
-    (runStopped?.stopReason === "stalled_on_approval" ||
-      runStopped?.stopReason === "wait_timeout" ||
-      runStopped?.stopReason === "checker_runaway" ||
-      runStopped?.stopReason === "checker_no_output" ||
-      runStopped?.stopReason === "checker_cleanup_uncertain" ||
-      runStopped?.stopReason === "approval_required" ||
-      runStopped?.stopReason === "merge_checks_not_ready" ||
-      runStopped?.stopReason === "merge_precheck_refused" ||
-      runStopped?.stopReason === "merge_blocked_reviews" ||
-      runStopped?.stopReason === "merge_unresolved_threads" ||
-      runStopped?.stopReason === "merge_method_not_allowed" ||
-      runStopped?.stopReason === "merge_base_update_required" ||
-      runStopped?.stopReason === "token_expired" ||
-      runStopped?.stopReason === "ci_wait_timeout" ||
-      runStopped?.stopReason === "github_api_error" ||
-      runStopped?.stopReason === "key_oracle_protocol_failed" ||
-      runStopped?.stopReason === "unclassified_stage_error");
-  let nextAction: NextAction;
-  if (status === "completed" || (status === "stopped" && !isResumableStop)) {
-    nextAction = { kind: "done" };
-  } else if (inFlightTransition) {
-    nextAction = {
-      kind: "run_stage",
-      stage: inFlightTransition.stage,
-      transitionId: inFlightTransition.transitionId,
-      clientRequestId: inFlightTransition.clientRequestId,
-      attempt: inFlightTransition.attempt,
-      recovering: true,
-      ...(inFlightTransition.progress ? { progress: inFlightTransition.progress } : {}),
-    };
-  } else {
-    const pendingStage = stageOrder.find((s) => !completedStages.has(s));
-    if (pendingStage) {
-      const priorAttempts = stageAttempts.get(pendingStage) ?? 0;
-      const attempt = priorAttempts + 1;
-      const priorProgress = stageProgress.get(pendingStage);
-      nextAction = {
-        kind: "run_stage",
-        stage: pendingStage,
-        transitionId: `${first.runId}:${pendingStage}:${attempt}`,
-        clientRequestId: clientRequestIdForStage(first.runId, pendingStage),
-        attempt,
-        recovering: priorAttempts > 0,
-        ...(priorProgress ? { progress: { ...priorProgress } } : {}),
-      };
-    } else {
-      nextAction = { kind: "finalize_run", transitionId: `${first.runId}:complete` };
-    }
-  }
+  const orderedCompleted = PIPELINE_STAGES.filter((s) => completedStages.has(s));
 
   const orderedReviewRounds = [...reviewRounds.values()].sort((a, b) => a.round - b.round);
   const reviewLoop: ReviewLoopRecord | undefined =
@@ -3277,13 +3178,11 @@ export function replayJournal(journalPath: string): ReplayResult {
         : {}),
       issue,
       preflight,
-      ready,
       workerPid,
       workerStartedAt,
       lastSeq: parsed.entries.at(-1)!.seq,
       createdAt,
       completedAt,
-      failedStage,
       lastError,
       inFlightTransition,
       transitions,
@@ -3321,7 +3220,6 @@ export function replayJournal(journalPath: string): ReplayResult {
       stopResumptions,
       extraLimits,
     },
-    nextAction,
     truncatedTail: parsed.truncatedTail,
     truncatedText: parsed.truncatedText,
     validByteOffset: parsed.validByteOffset,

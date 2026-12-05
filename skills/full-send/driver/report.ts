@@ -74,10 +74,6 @@ export interface JournalRunReport {
   };
   readonly warnings: ReadonlyArray<string>;
   readonly stop?: RunStoppedRecord;
-  readonly error?: {
-    readonly failedStage?: string;
-    readonly message: string;
-  };
   readonly stages: {
     readonly key?: KeyStageRecord;
     readonly build?: ReportBuildSummary;
@@ -161,14 +157,6 @@ export function buildRunReportFromState(
     },
     warnings: [...state.warnings],
     ...(state.runStopped && state.status !== "completed" ? { stop: state.runStopped } : {}),
-    ...(state.status === "failed" && state.lastError
-      ? {
-          error: {
-            ...(state.failedStage ? { failedStage: state.failedStage } : {}),
-            message: state.lastError,
-          },
-        }
-      : {}),
     stages: {
       ...(state.keyStage ? { key: state.keyStage } : {}),
       ...(state.build
@@ -295,14 +283,6 @@ export function formatRunReportMarkdown(report: JournalRunReport): string {
       lines.push(`- **Error:** ${report.stop.error}`);
     }
     lines.push(`- **Question:** ${report.stop.question}`);
-  }
-
-  if (report.error) {
-    lines.push("", "## Failure", "");
-    if (report.error.failedStage) {
-      lines.push(`- **Failed Stage:** \`${report.error.failedStage}\``);
-    }
-    lines.push(`- **Error:** ${report.error.message}`);
   }
 
   lines.push("", "## Stage Ledger", "");

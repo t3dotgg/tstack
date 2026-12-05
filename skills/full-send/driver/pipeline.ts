@@ -144,6 +144,7 @@ import {
 export type PipelineCheckpoint =
   | `before_stage:${JournalStage}`
   | `after_stage:${JournalStage}`
+  | "after_snapshot:preflight"
   | "after_dispatch:pr"
   | "after_created:pr"
   | "after_dispatch:merge"
@@ -485,7 +486,7 @@ export interface ResumeInput {
   readonly sweepConfig?: SweepConfigRecord;
 }
 
-export interface PipelineOptions extends Omit<DriverOptions, "onCheckpoint"> {
+export interface PipelineOptions extends DriverOptions {
   readonly baseBranch?: string;
   readonly proofCommands?: ReadonlyArray<string>;
   readonly resumeInput?: ResumeInput;
@@ -3874,6 +3875,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         if (!snapshotAlreadyExists) {
           writeFileAtomic(runPaths.lockSnapshotPath, preflight.lockBytes, 0o600);
         }
+        await checkpoint("after_snapshot:preflight");
         cachedPreflight = { ...preflight, lockPath: runPaths.lockSnapshotPath };
         append("transition_completed", "preflight", tid, {
           bunPath: preflight.bunPath,
@@ -4084,7 +4086,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           client,
           existingThreadId,
           existingThreadRunId,
-          runtimeMode: replay.state.pipelineMode === "full" ? "full-access" : "auto",
+          runtimeMode: "full-access",
           ...(replay.state.keyStage?.lockedSpec ? { lockedKeySpec: replay.state.keyStage.lockedSpec } : {}),
           ...(buildOwnerClarifications.length > 0 ? { ownerClarifications: buildOwnerClarifications } : {}),
           ...(opts.waitPollTimeoutMs !== undefined ? { waitPollTimeoutMs: opts.waitPollTimeoutMs } : {}),

@@ -10,7 +10,7 @@ import {
   CheckerRunawayError,
   runChecker,
 } from "./checker.ts";
-import { getRunStatus, initializeRun, runDriver } from "./driver.ts";
+import { getRunStatus, initializeRun } from "./driver.ts";
 import { DEFAULT_FAKE_CAPABILITIES, makeFakeBearerToken, startFakeT3Server } from "./fake_t3.ts";
 import { KeytoolGrader } from "./grader.ts";
 import type { FiledIssue, IssueFiler } from "./issue.ts";
@@ -1144,44 +1144,6 @@ sys.exit(2)
       expect(resumedState.status).toBe("completed");
       expect(fakeT3.launchedThreads.filter((t) => t.title.includes("fullsend-build-")).length).toBe(1);
       expect(resumedState.grades.at(-1)?.status).toBe("skipped_no_contract");
-    } finally {
-      fakeT3.stop();
-    }
-  });
-
-  test("stall detection also stops cleanly in skeleton runDriver when ready thread stalls on approval", async () => {
-    const caseDir = join(tmpDir, "skeleton-stall");
-    const repoDir = join(caseDir, "repo");
-    const stateDir = join(caseDir, "state");
-    const baseSha = initGitRepo(repoDir);
-    const fakeT3 = startFakeT3Server({ defaultOutput: { status: "ready" } });
-    fakeT3.injectFault("t3_thread_wait", {
-      kind: "stalled_on_approval",
-      pendingRequestCount: 1,
-      threadStatus: "waiting",
-      remaining: 1,
-    });
-    const issueFiler = new InMemoryIssueFiler();
-
-    try {
-      const init = initializeRun({
-        requestBytes: Buffer.from("Skeleton stall check.\n", "utf8"),
-        repoRoot: repoDir,
-        repoSlug: "BrettHamlin/tstack",
-        baseSha,
-        projectId: "proj-skel-stall",
-        stateDir,
-        mcpUrl: fakeT3.mcpUrl,
-      });
-      const stopped = await runDriver(init.runId, {
-        stateDir,
-        mcpUrl: fakeT3.mcpUrl,
-        token: fakeT3.token,
-        issueFiler,
-      });
-      expect(stopped.status).toBe("stopped");
-      expect(stopped.runStopped?.stopReason).toBe("stalled_on_approval");
-      expect(stopped.runStopped?.pendingRequestCount).toBe(1);
     } finally {
       fakeT3.stop();
     }
@@ -5393,46 +5355,6 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         expect(s3bDone.stopResumptions[0]?.stage).toBe("integrity");
       } finally {
         fakeS3b.stop();
-      }
-
-      // S5: Skeleton stalled_on_approval resumed via CLI records stop_resumed and completes!
-      const s5StateDir = join(caseDir, "state-s5-skeleton");
-      const fakeS5 = startFakeT3Server({ requireRegisteredProject: true });
-      try {
-        fakeS5.registerProject({ id: "proj-s5", title: "fixb-s5", workspaceRoot: repoDir });
-        fakeS5.injectFault("t3_thread_wait", { kind: "stalled_on_approval", pendingRequestCount: 1 });
-        const s5Init = initializeRun({
-          requestBytes: Buffer.from("Skeleton stop_resumed check.\n", "utf8"),
-          repoRoot: repoDir,
-          repoSlug: "BrettHamlin/tstack",
-          baseSha,
-          baseBranch: "main",
-          projectId: "proj-s5",
-          stateDir: s5StateDir,
-          mcpUrl: fakeS5.mcpUrl,
-          mode: "skeleton",
-        });
-        const s5Opts = {
-          stateDir: s5StateDir,
-          mcpUrl: fakeS5.mcpUrl,
-          token: fakeS5.token,
-          issueFiler: new InMemoryIssueFiler(),
-        };
-        const s5Stopped = await runDriver(s5Init.runId, s5Opts);
-        expect(s5Stopped.status).toBe("stopped");
-        expect(s5Stopped.runStopped?.stopReason).toBe("stalled_on_approval");
-        fakeS5.setThreadState(s5Stopped.runStopped!.threadId!, { status: "completed", pendingRequestCount: 0 });
-        expect(
-          await runCli(["resume", s5Init.runId, "--state-dir", s5StateDir, "--mcp-url", fakeS5.mcpUrl], {
-            driver: s5Opts,
-          }),
-        ).toBe(0);
-        const s5Done = replayJournal(s5Init.runPaths.journalPath).state;
-        expect(s5Done.status).toBe("completed");
-        expect(s5Done.stopResumptions).toHaveLength(1);
-        expect(s5Done.stopResumptions[0]?.stopReason).toBe("stalled_on_approval");
-      } finally {
-        fakeS5.stop();
       }
     }
   });
@@ -9830,46 +9752,55 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       const crashStateDir = join(caseDir, "state-crash-before-preflight-complete");
       const sourceLockCrashPath = join(caseDir, "source-crash-lock.json");
       writeFileSync(sourceLockCrashPath, originalLockBytes);
-      const { runDriver } = await import("./driver.ts");
-      const fakeT3Crash = startFakeT3Server({ outputHandler: () => ({ status: "ready" }) });
-      try {
-        const crashInit = initializeRun({
-          requestBytes: Buffer.from("Crash after preflight snapshot write.\n", "utf8"),
-          repoRoot: repoDir,
-          repoSlug: "BrettHamlin/tstack",
-          baseSha: baseWithLockSha,
-          projectId: "proj-rp13-crash",
-          lockPath: sourceLockCrashPath,
+      const crashInit = initializeRun({
+        requestBytes: Buffer.from("Crash after preflight snapshot write.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/tstack",
+        baseSha: baseWithLockSha,
+        projectId: "proj-rp13-crash",
+        lockPath: sourceLockCrashPath,
+        stateDir: crashStateDir,
+        mcpUrl: fakeT3.mcpUrl,
+      });
+      await expect(
+        runPipeline(crashInit.runId, {
           stateDir: crashStateDir,
-          mcpUrl: fakeT3Crash.mcpUrl,
-          mode: "skeleton",
-        });
-        await expect(
-          runDriver(crashInit.runId, {
-            stateDir: crashStateDir,
-            mcpUrl: fakeT3Crash.mcpUrl,
-            token: fakeT3Crash.token,
-            issueFiler: new InMemoryIssueFiler(),
-            onCheckpoint: (pt) => {
-              if (pt === "after_side_effect:preflight") throw new Error("crash before preflight completion");
-            },
-          }),
-        ).rejects.toThrow("crash before preflight completion");
-        expect(existsSync(crashInit.runPaths.lockSnapshotPath)).toBe(true);
-        // Now mutate the external source lock BEFORE resuming incomplete preflight!
-        writeFileSync(sourceLockCrashPath, mutatedBytes);
-        const crashResumed = await runDriver(crashInit.runId, {
-          stateDir: crashStateDir,
-          mcpUrl: fakeT3Crash.mcpUrl,
-          token: fakeT3Crash.token,
+          mcpUrl: fakeT3.mcpUrl,
+          token: fakeT3.token,
           issueFiler: new InMemoryIssueFiler(),
-        });
-        expect(crashResumed.status).toBe("completed");
-        expect(readFileSync(crashInit.runPaths.lockSnapshotPath).equals(originalLockBytes)).toBe(true);
-        expect(crashResumed.lockSha256).toBe(sha256Bytes(originalLockBytes));
-      } finally {
-        fakeT3Crash.stop();
-      }
+          prClient: new FakePrClient(),
+          pushBranch: () => undefined,
+          buildRunner: () => ({ headSha, branch: "feat/batch3-rp13", baseBranch: "main" }),
+          proofRunner: () => ({ passed: true, commands: ["true"], summary: "ok" }),
+          gateRecorder: { recordAll: () => ["proof", "answer-key", "sweep", "integrity", "review"] },
+          integrityScanner: () => ({ flags: [] }),
+          onCheckpoint: (pt) => {
+            if (pt === "after_snapshot:preflight") throw new Error("crash before preflight completion");
+          },
+        }),
+      ).rejects.toThrow("crash before preflight completion");
+      expect(existsSync(crashInit.runPaths.lockSnapshotPath)).toBe(true);
+      // Now mutate the external source lock BEFORE resuming incomplete preflight!
+      writeFileSync(sourceLockCrashPath, mutatedBytes);
+      const crashResumed = await runPipeline(crashInit.runId, {
+        stateDir: crashStateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        issueFiler: new InMemoryIssueFiler(),
+        prClient: new FakePrClient(),
+        mergeRunner: {
+          mergePr: async () => ({ merged: true, mergeCommitSha: "e".repeat(40), method: "merge" as const, alreadyMerged: false }),
+        },
+        pushBranch: () => undefined,
+        buildRunner: () => ({ headSha, branch: "feat/batch3-rp13", baseBranch: "main" }),
+        proofRunner: () => ({ passed: true, commands: ["true"], summary: "ok" }),
+        gateRecorder: { recordAll: () => ["proof", "answer-key", "sweep", "integrity", "review"] },
+        integrityScanner: () => ({ flags: [] }),
+        ciPollIntervalMs: 0,
+      });
+      expect(crashResumed.status).toBe("completed");
+      expect(readFileSync(crashInit.runPaths.lockSnapshotPath).equals(originalLockBytes)).toBe(true);
+      expect(crashResumed.lockSha256).toBe(sha256Bytes(originalLockBytes));
 
       // 5) R1 S2b + R2 S2 + T-364d0daa: Deleting <runDir>/lock.json mid-run at after_stage:preflight,
       //    at before_stage:merge, at after_dispatch:merge, OR inside GateMergeRunner's prClient.getPr window
