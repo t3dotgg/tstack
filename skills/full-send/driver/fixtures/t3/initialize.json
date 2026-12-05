@@ -5,6 +5,8 @@
     {
       "name": "handshake",
       "description": "MCP initialize handshake",
+      "source": "wire",
+      "responseKind": "result",
       "request": {
         "method": "initialize",
         "params": {

@@ -901,6 +901,8 @@
     {
       "name": "messages_default",
       "description": "t3_thread_read view=messages returns nested thread, recentRuns, items, nextPosition, hasMore, earlierPosition",
+      "source": "wire",
+      "responseKind": "result",
       "request": {
         "method": "tools/call",
         "params": {
@@ -916,7 +918,7 @@
         "content": [
           {
             "type": "text",
-            "text": "{\"thread\":{\"threadId\":\"mcp:launch:fixture-thread-2\",\"projectId\":\"mcp:fixture-project-1\",\"title\":\"fixture-active-submit\",\"link\":\"https://app.t3.codes/threads/fixture-env-1/mcp%3Alaunch%3Afixture-thread-2\",\"createdBy\":\"agent\",\"creationSource\":\"mcp\",\"status\":\"completed\",\"latestRunId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1\",\"activeRunId\":null,\"providerInstanceId\":\"codex\",\"model\":\"gpt-6.2-sol\",\"runtimeMode\":\"full-access\",\"interactionMode\":\"default\",\"linkedPullRequest\":null,\"pullRequests\":[],\"pullRequestCount\":0,\"openPullRequestCount\":0,\"titleRegeneration\":null,\"lastTitleRegeneration\":null,\"branch\":null,\"worktreePath\":null,\"parentThreadId\":null,\"relationshipToParent\":null,\"runCount\":1,\"itemCount\":6,\"pendingRequestCount\":0,\"archived\":false,\"settled\":false,\"settledAt\":null,\"snoozed\":false,\"snoozedUntil\":null,\"pinned\":false,\"blockedOnThreadWait\":false,\"pendingBackgroundTasks\":[],\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\"},\"recentRuns\":[{\"runId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1\",\"ordinal\":1,\"status\":\"completed\",\"providerInstanceId\":\"codex\",\"model\":\"gpt-6.2-sol\",\"executedModel\":\"gpt-6.2-sol\",\"requestedAt\":\"2026-01-01T00:00:00.000Z\",\"startedAt\":\"2026-01-01T00:00:00.000Z\",\"completedAt\":\"2026-01-01T00:00:00.000Z\"}],\"items\":[{\"position\":0,\"visibility\":\"local\",\"sourceThreadId\":\"mcp:launch:fixture-thread-2\",\"itemId\":\"turn-item:fixture-item-1\",\"runId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1\",\"messageId\":\"mcp:launch:fixture-thread-2\",\"createdBy\":\"agent\",\"creationSource\":\"mcp\",\"type\":\"user_message\",\"status\":\"completed\",\"title\":null,\"text\":\"Call t3_submit_output immediately with JSON {\\\"ok\\\":true} and nothing else.\",\"textTruncated\":false,\"nextTextOffset\":null,\"updatedAt\":\"2026-01-01T00:00:00.000Z\"},{\"position\":5,\"visibility\":\"local\",\"sourceThreadId\":\"mcp:launch:fixture-thread-2\",\"itemId\":\"turn-item:fixture-item-2\",\"runId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1\",\"messageId\":\"message:provider:fixture-msg-1\",\"createdBy\":\"agent\",\"creationSource\":\"provider\",\"type\":\"assistant_message\",\"status\":\"completed\",\"title\":null,\"text\":\"\",\"textTruncated\":false,\"nextTextOffset\":null,\"updatedAt\":\"2026-01-01T00:00:00.000Z\"}],\"nextPosition\":5,\"hasMore\":false,\"earlierPosition\":null}"
+            "text": "{\"thread\":{\"threadId\":\"mcp:launch:fixture-thread-2\",\"projectId\":\"mcp:fixture-project-1\",\"title\":\"fixture-active-submit\",\"link\":\"https://app.t3.codes/threads/fixture-env-1/mcp%3Alaunch%3Afixture-thread-2\",\"createdBy\":\"agent\",\"creationSource\":\"mcp\",\"status\":\"completed\",\"latestRunId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1\",\"activeRunId\":null,\"providerInstanceId\":\"codex\",\"model\":\"gpt-6.2-sol\",\"runtimeMode\":\"full-access\",\"interactionMode\":\"default\",\"linkedPullRequest\":null,\"pullRequests\":[],\"pullRequestCount\":0,\"openPullRequestCount\":0,\"titleRegeneration\":null,\"lastTitleRegeneration\":null,\"branch\":null,\"worktreePath\":null,\"parentThreadId\":null,\"relationshipToParent\":null,\"runCount\":1,\"itemCount\":7,\"pendingRequestCount\":0,\"archived\":false,\"settled\":false,\"settledAt\":null,\"snoozed\":false,\"snoozedUntil\":null,\"pinned\":false,\"blockedOnThreadWait\":false,\"pendingBackgroundTasks\":[],\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\"},\"recentRuns\":[{\"runId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1\",\"ordinal\":1,\"status\":\"completed\",\"providerInstanceId\":\"codex\",\"model\":\"gpt-6.2-sol\",\"executedModel\":\"gpt-6.2-sol\",\"requestedAt\":\"2026-01-01T00:00:00.000Z\",\"startedAt\":\"2026-01-01T00:00:00.000Z\",\"completedAt\":\"2026-01-01T00:00:00.000Z\"}],\"items\":[{\"position\":0,\"visibility\":\"local\",\"sourceThreadId\":\"mcp:launch:fixture-thread-2\",\"itemId\":\"turn-item:fixture-item-1\",\"runId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1\",\"messageId\":\"mcp:launch:fixture-thread-2\",\"createdBy\":\"agent\",\"creationSource\":\"mcp\",\"type\":\"user_message\",\"status\":\"completed\",\"title\":null,\"text\":\"Call t3_submit_output immediately with JSON {\\\"ok\\\":true} and nothing else.\",\"textTruncated\":false,\"nextTextOffset\":null,\"updatedAt\":\"2026-01-01T00:00:00.000Z\"},{\"position\":4,\"visibility\":\"local\",\"sourceThreadId\":\"mcp:launch:fixture-thread-2\",\"itemId\":\"turn-item:fixture-item-2\",\"runId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1\",\"messageId\":\"message:provider:fixture-msg-1\",\"createdBy\":\"agent\",\"creationSource\":\"provider\",\"type\":\"assistant_message\",\"status\":\"completed\",\"title\":null,\"text\":\"Submitted structured output.\",\"textTruncated\":false,\"nextTextOffset\":null,\"updatedAt\":\"2026-01-01T00:00:00.000Z\"},{\"position\":6,\"visibility\":\"local\",\"sourceThreadId\":\"mcp:launch:fixture-thread-2\",\"itemId\":\"turn-item:fixture-item-3\",\"runId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1\",\"messageId\":\"message:provider:fixture-msg-2\",\"createdBy\":\"agent\",\"creationSource\":\"provider\",\"type\":\"assistant_message\",\"status\":\"completed\",\"title\":null,\"text\":\"\",\"textTruncated\":false,\"nextTextOffset\":null,\"updatedAt\":\"2026-01-01T00:00:00.000Z\"}],\"nextPosition\":6,\"hasMore\":false,\"earlierPosition\":null}"
           }
         ],
         "structuredContent": {
@@ -945,7 +947,7 @@
             "parentThreadId": null,
             "relationshipToParent": null,
             "runCount": 1,
-            "itemCount": 6,
+            "itemCount": 7,
             "pendingRequestCount": 0,
             "archived": false,
             "settled": false,
@@ -990,12 +992,29 @@
               "updatedAt": "2026-01-01T00:00:00.000Z"
             },
             {
-              "position": 5,
+              "position": 4,
               "visibility": "local",
               "sourceThreadId": "mcp:launch:fixture-thread-2",
               "itemId": "turn-item:fixture-item-2",
               "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
               "messageId": "message:provider:fixture-msg-1",
+              "createdBy": "agent",
+              "creationSource": "provider",
+              "type": "assistant_message",
+              "status": "completed",
+              "title": null,
+              "text": "Submitted structured output.",
+              "textTruncated": false,
+              "nextTextOffset": null,
+              "updatedAt": "2026-01-01T00:00:00.000Z"
+            },
+            {
+              "position": 6,
+              "visibility": "local",
+              "sourceThreadId": "mcp:launch:fixture-thread-2",
+              "itemId": "turn-item:fixture-item-3",
+              "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
+              "messageId": "message:provider:fixture-msg-2",
               "createdBy": "agent",
               "creationSource": "provider",
               "type": "assistant_message",
@@ -1007,7 +1026,7 @@
               "updatedAt": "2026-01-01T00:00:00.000Z"
             }
           ],
-          "nextPosition": 5,
+          "nextPosition": 6,
           "hasMore": false,
           "earlierPosition": null
         },
@@ -1017,6 +1036,8 @@
     {
       "name": "activity_after_position",
       "description": "t3_thread_read view=activity with afterPosition=-1 paginates forward ascending",
+      "source": "wire",
+      "responseKind": "result",
       "request": {
         "method": "tools/call",
         "params": {
@@ -1033,355 +1054,7 @@
         "content": [
           {
             "type": "text",
-            "text": "{\"thread\":{\"threadId\":\"mcp:launch:fixture-thread-2\",\"projectId\":\"mcp:fixture-project-1\",\"title\":\"fixture-active-submit\",\"link\":\"https://app.t3.codes/threads/fixture-env-1/mcp%3Alaunch%3Afixture-thread-2\",\"createdBy\":\"agent\",\"creationSource\":\"mcp\",\"status\":\"completed\",\"latestRunId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1\",\"activeRunId\":null,\"providerInstanceId\":\"codex\",\"model\":\"gpt-6.2-sol\",\"runtimeMode\":\"full-access\",\"interactionMode\":\"default\",\"linkedPullRequest\":null,\"pullRequestCount\":0,\"titleRegeneration\":null,\"lastTitleRegeneration\":null,\"branch\":null,\"worktreePath\":null,\"parentThreadId\":null,\"relationshipToParent\":null,\"runCount\":1,\"itemCount\":6,\"pendingRequestCount\":0,\"archived\":false,\"settled\":false,\"settledAt\":null,\"snoozed\":false,\"snoozedUntil\":null,\"pinned\":false,\"blockedOnThreadWait\":false,\"pendingBackgroundTasks\":[],\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\"},\"recentRuns\":[{\"runId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1\",\"ordinal\":1,\"status\":\"completed\",\"providerInstanceId\":\"codex\",\"model\":\"gpt-6.2-sol\",\"executedModel\":\"gpt-6.2-sol\",\"requestedAt\":\"2026-01-01T00:00:00.000Z\",\"startedAt\":\"2026-01-01T00:00:00.000Z\",\"completedAt\":\"2026-01-01T00:00:00.000Z\"}],\"items\":[{\"position\":0,\"visibility\":\"local\",\"sourceThreadId\":\"mcp:launch:fixture-thread-2\",\"itemId\":\"turn-item:fixture-item-1\",\"runId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1\",\"messageId\":\"mcp:launch:fixture-thread-2\",\"createdBy\":\"agent\",\"creationSource\":\"mcp\",\"type\":\"user_message\",\"status\":\"completed\",\"title\":null,\"text\":\"Call t3_submit_output immediately with JSON {\\\"ok\\\":true} and nothing else.\",\"textTruncated\":false,\"nextTextOffset\":null,\"updatedAt\":\"2026-01-01T00:00:00.000Z\"},{\"position\":1,\"visibility\":\"local\",\"sourceThreadId\":\"mcp:launch:fixture-thread-2\",\"itemId\":\"turn-item:fixture-item-3\",\"runId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1\",\"messageId\":null,\"createdBy\":null,\"creationSource\":null,\"type\":\"command_execution\",\"status\":\"completed\",\"title\":\"Workspace ready\",\"text\":\"$ Preparing workspace\\nWorkspace preparation completed.\",\"textTruncated\":false,\"nextTextOffset\":null,\"updatedAt\":\"2026-01-01T00:00:00.000Z\"}],\"nextPosition\":1,\"hasMore\":true,\"earlierPosition\":null}"
-          }
-        ],
-        "structuredContent": {
-          "thread": {
-            "threadId": "mcp:launch:fixture-thread-2",
-            "projectId": "mcp:fixture-project-1",
-            "title": "fixture-active-submit",
-            "link": "https://app.t3.codes/threads/fixture-env-1/mcp%3Alaunch%3Afixture-thread-2",
-            "createdBy": "agent",
-            "creationSource": "mcp",
-            "status": "completed",
-            "latestRunId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
-            "activeRunId": null,
-            "providerInstanceId": "codex",
-            "model": "gpt-6.2-sol",
-            "runtimeMode": "full-access",
-            "interactionMode": "default",
-            "linkedPullRequest": null,
-            "pullRequestCount": 0,
-            "titleRegeneration": null,
-            "lastTitleRegeneration": null,
-            "branch": null,
-            "worktreePath": null,
-            "parentThreadId": null,
-            "relationshipToParent": null,
-            "runCount": 1,
-            "itemCount": 6,
-            "pendingRequestCount": 0,
-            "archived": false,
-            "settled": false,
-            "settledAt": null,
-            "snoozed": false,
-            "snoozedUntil": null,
-            "pinned": false,
-            "blockedOnThreadWait": false,
-            "pendingBackgroundTasks": [],
-            "createdAt": "2026-01-01T00:00:00.000Z",
-            "updatedAt": "2026-01-01T00:00:00.000Z"
-          },
-          "recentRuns": [
-            {
-              "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
-              "ordinal": 1,
-              "status": "completed",
-              "providerInstanceId": "codex",
-              "model": "gpt-6.2-sol",
-              "executedModel": "gpt-6.2-sol",
-              "requestedAt": "2026-01-01T00:00:00.000Z",
-              "startedAt": "2026-01-01T00:00:00.000Z",
-              "completedAt": "2026-01-01T00:00:00.000Z"
-            }
-          ],
-          "items": [
-            {
-              "position": 0,
-              "visibility": "local",
-              "sourceThreadId": "mcp:launch:fixture-thread-2",
-              "itemId": "turn-item:fixture-item-1",
-              "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
-              "messageId": "mcp:launch:fixture-thread-2",
-              "createdBy": "agent",
-              "creationSource": "mcp",
-              "type": "user_message",
-              "status": "completed",
-              "title": null,
-              "text": "Call t3_submit_output immediately with JSON {\"ok\":true} and nothing else.",
-              "textTruncated": false,
-              "nextTextOffset": null,
-              "updatedAt": "2026-01-01T00:00:00.000Z"
-            },
-            {
-              "position": 1,
-              "visibility": "local",
-              "sourceThreadId": "mcp:launch:fixture-thread-2",
-              "itemId": "turn-item:fixture-item-3",
-              "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
-              "messageId": null,
-              "createdBy": null,
-              "creationSource": null,
-              "type": "command_execution",
-              "status": "completed",
-              "title": "Workspace ready",
-              "text": "$ Preparing workspace\nWorkspace preparation completed.",
-              "textTruncated": false,
-              "nextTextOffset": null,
-              "updatedAt": "2026-01-01T00:00:00.000Z"
-            }
-          ],
-          "nextPosition": 1,
-          "hasMore": true,
-          "earlierPosition": null
-        },
-        "isError": false
-      }
-    },
-    {
-      "name": "activity_default",
-      "description": "t3_thread_read view=activity default returns newest window ascending with earlierPosition and truncation",
-      "request": {
-        "method": "tools/call",
-        "params": {
-          "name": "t3_thread_read",
-          "arguments": {
-            "threadId": "mcp:launch:fixture-thread-2",
-            "view": "activity",
-            "limit": 2,
-            "maxCharsPerItem": 20
-          }
-        }
-      },
-      "response": {
-        "content": [
-          {
-            "type": "text",
-            "text": "{\"thread\":{\"threadId\":\"mcp:launch:fixture-thread-2\",\"projectId\":\"mcp:fixture-project-1\",\"title\":\"fixture-active-submit\",\"link\":\"https://app.t3.codes/threads/fixture-env-1/mcp%3Alaunch%3Afixture-thread-2\",\"createdBy\":\"agent\",\"creationSource\":\"mcp\",\"status\":\"completed\",\"latestRunId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1\",\"activeRunId\":null,\"providerInstanceId\":\"codex\",\"model\":\"gpt-6.2-sol\",\"runtimeMode\":\"full-access\",\"interactionMode\":\"default\",\"linkedPullRequest\":null,\"pullRequests\":[],\"pullRequestCount\":0,\"openPullRequestCount\":0,\"titleRegeneration\":null,\"lastTitleRegeneration\":null,\"branch\":null,\"worktreePath\":null,\"parentThreadId\":null,\"relationshipToParent\":null,\"runCount\":1,\"itemCount\":6,\"pendingRequestCount\":0,\"archived\":false,\"settled\":false,\"settledAt\":null,\"snoozed\":false,\"snoozedUntil\":null,\"pinned\":false,\"blockedOnThreadWait\":false,\"pendingBackgroundTasks\":[],\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\"},\"recentRuns\":[{\"runId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1\",\"ordinal\":1,\"status\":\"completed\",\"providerInstanceId\":\"codex\",\"model\":\"gpt-6.2-sol\",\"executedModel\":\"gpt-6.2-sol\",\"requestedAt\":\"2026-01-01T00:00:00.000Z\",\"startedAt\":\"2026-01-01T00:00:00.000Z\",\"completedAt\":\"2026-01-01T00:00:00.000Z\"}],\"items\":[{\"position\":4,\"visibility\":\"local\",\"sourceThreadId\":\"mcp:launch:fixture-thread-2\",\"itemId\":\"turn-item:fixture-item-4\",\"runId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1\",\"messageId\":null,\"createdBy\":null,\"creationSource\":null,\"type\":\"dynamic_tool\",\"status\":\"completed\",\"title\":null,\"text\":\"{\\n  \\\"toolName\\\": \\\"t3-\",\"textTruncated\":true,\"nextTextOffset\":20,\"updatedAt\":\"2026-01-01T00:00:00.000Z\"},{\"position\":5,\"visibility\":\"local\",\"sourceThreadId\":\"mcp:launch:fixture-thread-2\",\"itemId\":\"turn-item:fixture-item-2\",\"runId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1\",\"messageId\":\"message:provider:fixture-msg-1\",\"createdBy\":\"agent\",\"creationSource\":\"provider\",\"type\":\"assistant_message\",\"status\":\"completed\",\"title\":null,\"text\":\"\",\"textTruncated\":false,\"nextTextOffset\":null,\"updatedAt\":\"2026-01-01T00:00:00.000Z\"}],\"nextPosition\":5,\"hasMore\":false,\"earlierPosition\":4}"
-          }
-        ],
-        "structuredContent": {
-          "thread": {
-            "threadId": "mcp:launch:fixture-thread-2",
-            "projectId": "mcp:fixture-project-1",
-            "title": "fixture-active-submit",
-            "link": "https://app.t3.codes/threads/fixture-env-1/mcp%3Alaunch%3Afixture-thread-2",
-            "createdBy": "agent",
-            "creationSource": "mcp",
-            "status": "completed",
-            "latestRunId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
-            "activeRunId": null,
-            "providerInstanceId": "codex",
-            "model": "gpt-6.2-sol",
-            "runtimeMode": "full-access",
-            "interactionMode": "default",
-            "linkedPullRequest": null,
-            "pullRequests": [],
-            "pullRequestCount": 0,
-            "openPullRequestCount": 0,
-            "titleRegeneration": null,
-            "lastTitleRegeneration": null,
-            "branch": null,
-            "worktreePath": null,
-            "parentThreadId": null,
-            "relationshipToParent": null,
-            "runCount": 1,
-            "itemCount": 6,
-            "pendingRequestCount": 0,
-            "archived": false,
-            "settled": false,
-            "settledAt": null,
-            "snoozed": false,
-            "snoozedUntil": null,
-            "pinned": false,
-            "blockedOnThreadWait": false,
-            "pendingBackgroundTasks": [],
-            "createdAt": "2026-01-01T00:00:00.000Z",
-            "updatedAt": "2026-01-01T00:00:00.000Z"
-          },
-          "recentRuns": [
-            {
-              "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
-              "ordinal": 1,
-              "status": "completed",
-              "providerInstanceId": "codex",
-              "model": "gpt-6.2-sol",
-              "executedModel": "gpt-6.2-sol",
-              "requestedAt": "2026-01-01T00:00:00.000Z",
-              "startedAt": "2026-01-01T00:00:00.000Z",
-              "completedAt": "2026-01-01T00:00:00.000Z"
-            }
-          ],
-          "items": [
-            {
-              "position": 4,
-              "visibility": "local",
-              "sourceThreadId": "mcp:launch:fixture-thread-2",
-              "itemId": "turn-item:fixture-item-4",
-              "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
-              "messageId": null,
-              "createdBy": null,
-              "creationSource": null,
-              "type": "dynamic_tool",
-              "status": "completed",
-              "title": null,
-              "text": "{\n  \"toolName\": \"t3-",
-              "textTruncated": true,
-              "nextTextOffset": 20,
-              "updatedAt": "2026-01-01T00:00:00.000Z"
-            },
-            {
-              "position": 5,
-              "visibility": "local",
-              "sourceThreadId": "mcp:launch:fixture-thread-2",
-              "itemId": "turn-item:fixture-item-2",
-              "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
-              "messageId": "message:provider:fixture-msg-1",
-              "createdBy": "agent",
-              "creationSource": "provider",
-              "type": "assistant_message",
-              "status": "completed",
-              "title": null,
-              "text": "",
-              "textTruncated": false,
-              "nextTextOffset": null,
-              "updatedAt": "2026-01-01T00:00:00.000Z"
-            }
-          ],
-          "nextPosition": 5,
-          "hasMore": false,
-          "earlierPosition": 4
-        },
-        "isError": false
-      }
-    },
-    {
-      "name": "activity_before_position",
-      "description": "t3_thread_read view=activity with beforePosition paginates backward",
-      "request": {
-        "method": "tools/call",
-        "params": {
-          "name": "t3_thread_read",
-          "arguments": {
-            "threadId": "mcp:launch:fixture-thread-2",
-            "view": "activity",
-            "beforePosition": 4,
-            "limit": 10
-          }
-        }
-      },
-      "response": {
-        "content": [
-          {
-            "type": "text",
-            "text": "{\"thread\":{\"threadId\":\"mcp:launch:fixture-thread-2\",\"projectId\":\"mcp:fixture-project-1\",\"title\":\"fixture-active-submit\",\"link\":\"https://app.t3.codes/threads/fixture-env-1/mcp%3Alaunch%3Afixture-thread-2\",\"createdBy\":\"agent\",\"creationSource\":\"mcp\",\"status\":\"completed\",\"latestRunId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1\",\"activeRunId\":null,\"providerInstanceId\":\"codex\",\"model\":\"gpt-6.2-sol\",\"runtimeMode\":\"full-access\",\"interactionMode\":\"default\",\"linkedPullRequest\":null,\"pullRequestCount\":0,\"titleRegeneration\":null,\"lastTitleRegeneration\":null,\"branch\":null,\"worktreePath\":null,\"parentThreadId\":null,\"relationshipToParent\":null,\"runCount\":1,\"itemCount\":6,\"pendingRequestCount\":0,\"archived\":false,\"settled\":false,\"settledAt\":null,\"snoozed\":false,\"snoozedUntil\":null,\"pinned\":false,\"blockedOnThreadWait\":false,\"pendingBackgroundTasks\":[],\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\"},\"recentRuns\":[{\"runId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1\",\"ordinal\":1,\"status\":\"completed\",\"providerInstanceId\":\"codex\",\"model\":\"gpt-6.2-sol\",\"executedModel\":\"gpt-6.2-sol\",\"requestedAt\":\"2026-01-01T00:00:00.000Z\",\"startedAt\":\"2026-01-01T00:00:00.000Z\",\"completedAt\":\"2026-01-01T00:00:00.000Z\"}],\"items\":[{\"position\":0,\"visibility\":\"local\",\"sourceThreadId\":\"mcp:launch:fixture-thread-2\",\"itemId\":\"turn-item:fixture-item-1\",\"runId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1\",\"messageId\":\"mcp:launch:fixture-thread-2\",\"createdBy\":\"agent\",\"creationSource\":\"mcp\",\"type\":\"user_message\",\"status\":\"completed\",\"title\":null,\"text\":\"Call t3_submit_output immediately with JSON {\\\"ok\\\":true} and nothing else.\",\"textTruncated\":false,\"nextTextOffset\":null,\"updatedAt\":\"2026-01-01T00:00:00.000Z\"},{\"position\":1,\"visibility\":\"local\",\"sourceThreadId\":\"mcp:launch:fixture-thread-2\",\"itemId\":\"turn-item:fixture-item-3\",\"runId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1\",\"messageId\":null,\"createdBy\":null,\"creationSource\":null,\"type\":\"command_execution\",\"status\":\"completed\",\"title\":\"Workspace ready\",\"text\":\"$ Preparing workspace\\nWorkspace preparation completed.\",\"textTruncated\":false,\"nextTextOffset\":null,\"updatedAt\":\"2026-01-01T00:00:00.000Z\"}],\"nextPosition\":3,\"hasMore\":true,\"earlierPosition\":null}"
-          }
-        ],
-        "structuredContent": {
-          "thread": {
-            "threadId": "mcp:launch:fixture-thread-2",
-            "projectId": "mcp:fixture-project-1",
-            "title": "fixture-active-submit",
-            "link": "https://app.t3.codes/threads/fixture-env-1/mcp%3Alaunch%3Afixture-thread-2",
-            "createdBy": "agent",
-            "creationSource": "mcp",
-            "status": "completed",
-            "latestRunId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
-            "activeRunId": null,
-            "providerInstanceId": "codex",
-            "model": "gpt-6.2-sol",
-            "runtimeMode": "full-access",
-            "interactionMode": "default",
-            "linkedPullRequest": null,
-            "pullRequestCount": 0,
-            "titleRegeneration": null,
-            "lastTitleRegeneration": null,
-            "branch": null,
-            "worktreePath": null,
-            "parentThreadId": null,
-            "relationshipToParent": null,
-            "runCount": 1,
-            "itemCount": 6,
-            "pendingRequestCount": 0,
-            "archived": false,
-            "settled": false,
-            "settledAt": null,
-            "snoozed": false,
-            "snoozedUntil": null,
-            "pinned": false,
-            "blockedOnThreadWait": false,
-            "pendingBackgroundTasks": [],
-            "createdAt": "2026-01-01T00:00:00.000Z",
-            "updatedAt": "2026-01-01T00:00:00.000Z"
-          },
-          "recentRuns": [
-            {
-              "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
-              "ordinal": 1,
-              "status": "completed",
-              "providerInstanceId": "codex",
-              "model": "gpt-6.2-sol",
-              "executedModel": "gpt-6.2-sol",
-              "requestedAt": "2026-01-01T00:00:00.000Z",
-              "startedAt": "2026-01-01T00:00:00.000Z",
-              "completedAt": "2026-01-01T00:00:00.000Z"
-            }
-          ],
-          "items": [
-            {
-              "position": 0,
-              "visibility": "local",
-              "sourceThreadId": "mcp:launch:fixture-thread-2",
-              "itemId": "turn-item:fixture-item-1",
-              "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
-              "messageId": "mcp:launch:fixture-thread-2",
-              "createdBy": "agent",
-              "creationSource": "mcp",
-              "type": "user_message",
-              "status": "completed",
-              "title": null,
-              "text": "Call t3_submit_output immediately with JSON {\"ok\":true} and nothing else.",
-              "textTruncated": false,
-              "nextTextOffset": null,
-              "updatedAt": "2026-01-01T00:00:00.000Z"
-            },
-            {
-              "position": 1,
-              "visibility": "local",
-              "sourceThreadId": "mcp:launch:fixture-thread-2",
-              "itemId": "turn-item:fixture-item-3",
-              "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
-              "messageId": null,
-              "createdBy": null,
-              "creationSource": null,
-              "type": "command_execution",
-              "status": "completed",
-              "title": "Workspace ready",
-              "text": "$ Preparing workspace\nWorkspace preparation completed.",
-              "textTruncated": false,
-              "nextTextOffset": null,
-              "updatedAt": "2026-01-01T00:00:00.000Z"
-            }
-          ],
-          "nextPosition": 3,
-          "hasMore": true,
-          "earlierPosition": null
-        },
-        "isError": false
-      }
-    },
-    {
-      "name": "activity_item_continuation",
-      "description": "t3_thread_read with itemId + textOffset returns standard envelope with single-element items array (no top-level item/text)",
-      "request": {
-        "method": "tools/call",
-        "params": {
-          "name": "t3_thread_read",
-          "arguments": {
-            "threadId": "mcp:launch:fixture-thread-2",
-            "view": "activity",
-            "itemId": "turn-item:fixture-item-4",
-            "textOffset": 20,
-            "maxCharsPerItem": 20
-          }
-        }
-      },
-      "response": {
-        "content": [
-          {
-            "type": "text",
-            "text": "{\"thread\":{\"threadId\":\"mcp:launch:fixture-thread-2\",\"projectId\":\"mcp:fixture-project-1\",\"title\":\"fixture-active-submit\",\"link\":\"https://app.t3.codes/threads/fixture-env-1/mcp%3Alaunch%3Afixture-thread-2\",\"createdBy\":\"agent\",\"creationSource\":\"mcp\",\"status\":\"completed\",\"latestRunId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1\",\"activeRunId\":null,\"providerInstanceId\":\"codex\",\"model\":\"gpt-6.2-sol\",\"runtimeMode\":\"full-access\",\"interactionMode\":\"default\",\"linkedPullRequest\":null,\"pullRequestCount\":0,\"titleRegeneration\":null,\"lastTitleRegeneration\":null,\"branch\":null,\"worktreePath\":null,\"parentThreadId\":null,\"relationshipToParent\":null,\"runCount\":1,\"itemCount\":7,\"pendingRequestCount\":0,\"archived\":false,\"settled\":false,\"settledAt\":null,\"snoozed\":false,\"snoozedUntil\":null,\"pinned\":false,\"blockedOnThreadWait\":false,\"pendingBackgroundTasks\":[],\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\"},\"recentRuns\":[{\"runId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1\",\"ordinal\":1,\"status\":\"completed\",\"providerInstanceId\":\"codex\",\"model\":\"gpt-6.2-sol\",\"executedModel\":\"gpt-6.2-sol\",\"requestedAt\":\"2026-01-01T00:00:00.000Z\",\"startedAt\":\"2026-01-01T00:00:00.000Z\",\"completedAt\":\"2026-01-01T00:00:00.000Z\"}],\"items\":[{\"position\":4,\"visibility\":\"local\",\"sourceThreadId\":\"mcp:launch:fixture-thread-2\",\"itemId\":\"turn-item:fixture-item-4\",\"runId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1\",\"messageId\":null,\"createdBy\":null,\"creationSource\":null,\"type\":\"dynamic_tool\",\"status\":\"completed\",\"title\":null,\"text\":\"code.t3_submit_outpu\",\"textTruncated\":true,\"nextTextOffset\":40,\"updatedAt\":\"2026-01-01T00:00:00.000Z\"}],\"nextPosition\":4,\"hasMore\":false,\"earlierPosition\":null}"
+            "text": "{\"thread\":{\"threadId\":\"mcp:launch:fixture-thread-2\",\"projectId\":\"mcp:fixture-project-1\",\"title\":\"fixture-active-submit\",\"link\":\"https://app.t3.codes/threads/fixture-env-1/mcp%3Alaunch%3Afixture-thread-2\",\"createdBy\":\"agent\",\"creationSource\":\"mcp\",\"status\":\"completed\",\"latestRunId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1\",\"activeRunId\":null,\"providerInstanceId\":\"codex\",\"model\":\"gpt-6.2-sol\",\"runtimeMode\":\"full-access\",\"interactionMode\":\"default\",\"linkedPullRequest\":null,\"pullRequestCount\":0,\"titleRegeneration\":null,\"lastTitleRegeneration\":null,\"branch\":null,\"worktreePath\":null,\"parentThreadId\":null,\"relationshipToParent\":null,\"runCount\":1,\"itemCount\":7,\"pendingRequestCount\":0,\"archived\":false,\"settled\":false,\"settledAt\":null,\"snoozed\":false,\"snoozedUntil\":null,\"pinned\":false,\"blockedOnThreadWait\":false,\"pendingBackgroundTasks\":[],\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\"},\"recentRuns\":[{\"runId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1\",\"ordinal\":1,\"status\":\"completed\",\"providerInstanceId\":\"codex\",\"model\":\"gpt-6.2-sol\",\"executedModel\":\"gpt-6.2-sol\",\"requestedAt\":\"2026-01-01T00:00:00.000Z\",\"startedAt\":\"2026-01-01T00:00:00.000Z\",\"completedAt\":\"2026-01-01T00:00:00.000Z\"}],\"items\":[{\"position\":0,\"visibility\":\"local\",\"sourceThreadId\":\"mcp:launch:fixture-thread-2\",\"itemId\":\"turn-item:fixture-item-1\",\"runId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1\",\"messageId\":\"mcp:launch:fixture-thread-2\",\"createdBy\":\"agent\",\"creationSource\":\"mcp\",\"type\":\"user_message\",\"status\":\"completed\",\"title\":null,\"text\":\"Call t3_submit_output immediately with JSON {\\\"ok\\\":true} and nothing else.\",\"textTruncated\":false,\"nextTextOffset\":null,\"updatedAt\":\"2026-01-01T00:00:00.000Z\"},{\"position\":1,\"visibility\":\"local\",\"sourceThreadId\":\"mcp:launch:fixture-thread-2\",\"itemId\":\"turn-item:fixture-item-4\",\"runId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1\",\"messageId\":null,\"createdBy\":null,\"creationSource\":null,\"type\":\"command_execution\",\"status\":\"completed\",\"title\":\"Workspace ready\",\"text\":\"$ Preparing workspace\\nWorkspace preparation completed.\",\"textTruncated\":false,\"nextTextOffset\":null,\"updatedAt\":\"2026-01-01T00:00:00.000Z\"}],\"nextPosition\":1,\"hasMore\":true,\"earlierPosition\":null}"
           }
         ],
         "structuredContent": {
@@ -1436,10 +1109,416 @@
           ],
           "items": [
             {
-              "position": 4,
+              "position": 0,
+              "visibility": "local",
+              "sourceThreadId": "mcp:launch:fixture-thread-2",
+              "itemId": "turn-item:fixture-item-1",
+              "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
+              "messageId": "mcp:launch:fixture-thread-2",
+              "createdBy": "agent",
+              "creationSource": "mcp",
+              "type": "user_message",
+              "status": "completed",
+              "title": null,
+              "text": "Call t3_submit_output immediately with JSON {\"ok\":true} and nothing else.",
+              "textTruncated": false,
+              "nextTextOffset": null,
+              "updatedAt": "2026-01-01T00:00:00.000Z"
+            },
+            {
+              "position": 1,
               "visibility": "local",
               "sourceThreadId": "mcp:launch:fixture-thread-2",
               "itemId": "turn-item:fixture-item-4",
+              "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
+              "messageId": null,
+              "createdBy": null,
+              "creationSource": null,
+              "type": "command_execution",
+              "status": "completed",
+              "title": "Workspace ready",
+              "text": "$ Preparing workspace\nWorkspace preparation completed.",
+              "textTruncated": false,
+              "nextTextOffset": null,
+              "updatedAt": "2026-01-01T00:00:00.000Z"
+            }
+          ],
+          "nextPosition": 1,
+          "hasMore": true,
+          "earlierPosition": null
+        },
+        "isError": false
+      }
+    },
+    {
+      "name": "activity_default",
+      "description": "t3_thread_read view=activity default returns newest window ascending with earlierPosition and truncation",
+      "source": "wire",
+      "responseKind": "result",
+      "request": {
+        "method": "tools/call",
+        "params": {
+          "name": "t3_thread_read",
+          "arguments": {
+            "threadId": "mcp:launch:fixture-thread-2",
+            "view": "activity",
+            "limit": 2,
+            "maxCharsPerItem": 20
+          }
+        }
+      },
+      "response": {
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"thread\":{\"threadId\":\"mcp:launch:fixture-thread-2\",\"projectId\":\"mcp:fixture-project-1\",\"title\":\"fixture-active-submit\",\"link\":\"https://app.t3.codes/threads/fixture-env-1/mcp%3Alaunch%3Afixture-thread-2\",\"createdBy\":\"agent\",\"creationSource\":\"mcp\",\"status\":\"completed\",\"latestRunId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1\",\"activeRunId\":null,\"providerInstanceId\":\"codex\",\"model\":\"gpt-6.2-sol\",\"runtimeMode\":\"full-access\",\"interactionMode\":\"default\",\"linkedPullRequest\":null,\"pullRequests\":[],\"pullRequestCount\":0,\"openPullRequestCount\":0,\"titleRegeneration\":null,\"lastTitleRegeneration\":null,\"branch\":null,\"worktreePath\":null,\"parentThreadId\":null,\"relationshipToParent\":null,\"runCount\":1,\"itemCount\":7,\"pendingRequestCount\":0,\"archived\":false,\"settled\":false,\"settledAt\":null,\"snoozed\":false,\"snoozedUntil\":null,\"pinned\":false,\"blockedOnThreadWait\":false,\"pendingBackgroundTasks\":[],\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\"},\"recentRuns\":[{\"runId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1\",\"ordinal\":1,\"status\":\"completed\",\"providerInstanceId\":\"codex\",\"model\":\"gpt-6.2-sol\",\"executedModel\":\"gpt-6.2-sol\",\"requestedAt\":\"2026-01-01T00:00:00.000Z\",\"startedAt\":\"2026-01-01T00:00:00.000Z\",\"completedAt\":\"2026-01-01T00:00:00.000Z\"}],\"items\":[{\"position\":5,\"visibility\":\"local\",\"sourceThreadId\":\"mcp:launch:fixture-thread-2\",\"itemId\":\"turn-item:fixture-item-5\",\"runId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1\",\"messageId\":null,\"createdBy\":null,\"creationSource\":null,\"type\":\"dynamic_tool\",\"status\":\"completed\",\"title\":null,\"text\":\"{\\n  \\\"toolName\\\": \\\"t3-\",\"textTruncated\":true,\"nextTextOffset\":20,\"updatedAt\":\"2026-01-01T00:00:00.000Z\"},{\"position\":6,\"visibility\":\"local\",\"sourceThreadId\":\"mcp:launch:fixture-thread-2\",\"itemId\":\"turn-item:fixture-item-3\",\"runId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1\",\"messageId\":\"message:provider:fixture-msg-2\",\"createdBy\":\"agent\",\"creationSource\":\"provider\",\"type\":\"assistant_message\",\"status\":\"completed\",\"title\":null,\"text\":\"\",\"textTruncated\":false,\"nextTextOffset\":null,\"updatedAt\":\"2026-01-01T00:00:00.000Z\"}],\"nextPosition\":6,\"hasMore\":false,\"earlierPosition\":5}"
+          }
+        ],
+        "structuredContent": {
+          "thread": {
+            "threadId": "mcp:launch:fixture-thread-2",
+            "projectId": "mcp:fixture-project-1",
+            "title": "fixture-active-submit",
+            "link": "https://app.t3.codes/threads/fixture-env-1/mcp%3Alaunch%3Afixture-thread-2",
+            "createdBy": "agent",
+            "creationSource": "mcp",
+            "status": "completed",
+            "latestRunId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
+            "activeRunId": null,
+            "providerInstanceId": "codex",
+            "model": "gpt-6.2-sol",
+            "runtimeMode": "full-access",
+            "interactionMode": "default",
+            "linkedPullRequest": null,
+            "pullRequests": [],
+            "pullRequestCount": 0,
+            "openPullRequestCount": 0,
+            "titleRegeneration": null,
+            "lastTitleRegeneration": null,
+            "branch": null,
+            "worktreePath": null,
+            "parentThreadId": null,
+            "relationshipToParent": null,
+            "runCount": 1,
+            "itemCount": 7,
+            "pendingRequestCount": 0,
+            "archived": false,
+            "settled": false,
+            "settledAt": null,
+            "snoozed": false,
+            "snoozedUntil": null,
+            "pinned": false,
+            "blockedOnThreadWait": false,
+            "pendingBackgroundTasks": [],
+            "createdAt": "2026-01-01T00:00:00.000Z",
+            "updatedAt": "2026-01-01T00:00:00.000Z"
+          },
+          "recentRuns": [
+            {
+              "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
+              "ordinal": 1,
+              "status": "completed",
+              "providerInstanceId": "codex",
+              "model": "gpt-6.2-sol",
+              "executedModel": "gpt-6.2-sol",
+              "requestedAt": "2026-01-01T00:00:00.000Z",
+              "startedAt": "2026-01-01T00:00:00.000Z",
+              "completedAt": "2026-01-01T00:00:00.000Z"
+            }
+          ],
+          "items": [
+            {
+              "position": 5,
+              "visibility": "local",
+              "sourceThreadId": "mcp:launch:fixture-thread-2",
+              "itemId": "turn-item:fixture-item-5",
+              "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
+              "messageId": null,
+              "createdBy": null,
+              "creationSource": null,
+              "type": "dynamic_tool",
+              "status": "completed",
+              "title": null,
+              "text": "{\n  \"toolName\": \"t3-",
+              "textTruncated": true,
+              "nextTextOffset": 20,
+              "updatedAt": "2026-01-01T00:00:00.000Z"
+            },
+            {
+              "position": 6,
+              "visibility": "local",
+              "sourceThreadId": "mcp:launch:fixture-thread-2",
+              "itemId": "turn-item:fixture-item-3",
+              "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
+              "messageId": "message:provider:fixture-msg-2",
+              "createdBy": "agent",
+              "creationSource": "provider",
+              "type": "assistant_message",
+              "status": "completed",
+              "title": null,
+              "text": "",
+              "textTruncated": false,
+              "nextTextOffset": null,
+              "updatedAt": "2026-01-01T00:00:00.000Z"
+            }
+          ],
+          "nextPosition": 6,
+          "hasMore": false,
+          "earlierPosition": 5
+        },
+        "isError": false
+      }
+    },
+    {
+      "name": "activity_before_position",
+      "description": "t3_thread_read view=activity with beforePosition paginates backward",
+      "source": "wire",
+      "responseKind": "result",
+      "request": {
+        "method": "tools/call",
+        "params": {
+          "name": "t3_thread_read",
+          "arguments": {
+            "threadId": "mcp:launch:fixture-thread-2",
+            "view": "activity",
+            "beforePosition": 5,
+            "limit": 10,
+            "maxCharsPerItem": 20000
+          }
+        }
+      },
+      "response": {
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"thread\":{\"threadId\":\"mcp:launch:fixture-thread-2\",\"projectId\":\"mcp:fixture-project-1\",\"title\":\"fixture-active-submit\",\"link\":\"https://app.t3.codes/threads/fixture-env-1/mcp%3Alaunch%3Afixture-thread-2\",\"createdBy\":\"agent\",\"creationSource\":\"mcp\",\"status\":\"completed\",\"latestRunId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1\",\"activeRunId\":null,\"providerInstanceId\":\"codex\",\"model\":\"gpt-6.2-sol\",\"runtimeMode\":\"full-access\",\"interactionMode\":\"default\",\"linkedPullRequest\":null,\"pullRequestCount\":0,\"titleRegeneration\":null,\"lastTitleRegeneration\":null,\"branch\":null,\"worktreePath\":null,\"parentThreadId\":null,\"relationshipToParent\":null,\"runCount\":1,\"itemCount\":7,\"pendingRequestCount\":0,\"archived\":false,\"settled\":false,\"settledAt\":null,\"snoozed\":false,\"snoozedUntil\":null,\"pinned\":false,\"blockedOnThreadWait\":false,\"pendingBackgroundTasks\":[],\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\"},\"recentRuns\":[{\"runId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1\",\"ordinal\":1,\"status\":\"completed\",\"providerInstanceId\":\"codex\",\"model\":\"gpt-6.2-sol\",\"executedModel\":\"gpt-6.2-sol\",\"requestedAt\":\"2026-01-01T00:00:00.000Z\",\"startedAt\":\"2026-01-01T00:00:00.000Z\",\"completedAt\":\"2026-01-01T00:00:00.000Z\"}],\"items\":[{\"position\":0,\"visibility\":\"local\",\"sourceThreadId\":\"mcp:launch:fixture-thread-2\",\"itemId\":\"turn-item:fixture-item-1\",\"runId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1\",\"messageId\":\"mcp:launch:fixture-thread-2\",\"createdBy\":\"agent\",\"creationSource\":\"mcp\",\"type\":\"user_message\",\"status\":\"completed\",\"title\":null,\"text\":\"Call t3_submit_output immediately with JSON {\\\"ok\\\":true} and nothing else.\",\"textTruncated\":false,\"nextTextOffset\":null,\"updatedAt\":\"2026-01-01T00:00:00.000Z\"},{\"position\":1,\"visibility\":\"local\",\"sourceThreadId\":\"mcp:launch:fixture-thread-2\",\"itemId\":\"turn-item:fixture-item-4\",\"runId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1\",\"messageId\":null,\"createdBy\":null,\"creationSource\":null,\"type\":\"command_execution\",\"status\":\"completed\",\"title\":\"Workspace ready\",\"text\":\"$ Preparing workspace\\nWorkspace preparation completed.\",\"textTruncated\":false,\"nextTextOffset\":null,\"updatedAt\":\"2026-01-01T00:00:00.000Z\"},{\"position\":2,\"visibility\":\"local\",\"sourceThreadId\":\"mcp:launch:fixture-thread-2\",\"itemId\":\"turn-item:fixture-item-6\",\"runId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1\",\"messageId\":null,\"createdBy\":null,\"creationSource\":null,\"type\":\"system_notice\",\"status\":\"completed\",\"title\":\"MCP notice\",\"text\":\"Sanitized system notice.\",\"textTruncated\":false,\"nextTextOffset\":null,\"updatedAt\":\"2026-01-01T00:00:00.000Z\"},{\"position\":3,\"visibility\":\"local\",\"sourceThreadId\":\"mcp:launch:fixture-thread-2\",\"itemId\":\"turn-item:fixture-item-7\",\"runId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1\",\"messageId\":null,\"createdBy\":null,\"creationSource\":null,\"type\":\"system_notice\",\"status\":\"completed\",\"title\":\"MCP notice\",\"text\":\"Sanitized system notice.\",\"textTruncated\":false,\"nextTextOffset\":null,\"updatedAt\":\"2026-01-01T00:00:00.000Z\"},{\"position\":4,\"visibility\":\"local\",\"sourceThreadId\":\"mcp:launch:fixture-thread-2\",\"itemId\":\"turn-item:fixture-item-2\",\"runId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1\",\"messageId\":\"message:provider:fixture-msg-1\",\"createdBy\":\"agent\",\"creationSource\":\"provider\",\"type\":\"assistant_message\",\"status\":\"completed\",\"title\":null,\"text\":\"Submitted structured output.\",\"textTruncated\":false,\"nextTextOffset\":null,\"updatedAt\":\"2026-01-01T00:00:00.000Z\"}],\"nextPosition\":4,\"hasMore\":true,\"earlierPosition\":null}"
+          }
+        ],
+        "structuredContent": {
+          "thread": {
+            "threadId": "mcp:launch:fixture-thread-2",
+            "projectId": "mcp:fixture-project-1",
+            "title": "fixture-active-submit",
+            "link": "https://app.t3.codes/threads/fixture-env-1/mcp%3Alaunch%3Afixture-thread-2",
+            "createdBy": "agent",
+            "creationSource": "mcp",
+            "status": "completed",
+            "latestRunId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
+            "activeRunId": null,
+            "providerInstanceId": "codex",
+            "model": "gpt-6.2-sol",
+            "runtimeMode": "full-access",
+            "interactionMode": "default",
+            "linkedPullRequest": null,
+            "pullRequestCount": 0,
+            "titleRegeneration": null,
+            "lastTitleRegeneration": null,
+            "branch": null,
+            "worktreePath": null,
+            "parentThreadId": null,
+            "relationshipToParent": null,
+            "runCount": 1,
+            "itemCount": 7,
+            "pendingRequestCount": 0,
+            "archived": false,
+            "settled": false,
+            "settledAt": null,
+            "snoozed": false,
+            "snoozedUntil": null,
+            "pinned": false,
+            "blockedOnThreadWait": false,
+            "pendingBackgroundTasks": [],
+            "createdAt": "2026-01-01T00:00:00.000Z",
+            "updatedAt": "2026-01-01T00:00:00.000Z"
+          },
+          "recentRuns": [
+            {
+              "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
+              "ordinal": 1,
+              "status": "completed",
+              "providerInstanceId": "codex",
+              "model": "gpt-6.2-sol",
+              "executedModel": "gpt-6.2-sol",
+              "requestedAt": "2026-01-01T00:00:00.000Z",
+              "startedAt": "2026-01-01T00:00:00.000Z",
+              "completedAt": "2026-01-01T00:00:00.000Z"
+            }
+          ],
+          "items": [
+            {
+              "position": 0,
+              "visibility": "local",
+              "sourceThreadId": "mcp:launch:fixture-thread-2",
+              "itemId": "turn-item:fixture-item-1",
+              "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
+              "messageId": "mcp:launch:fixture-thread-2",
+              "createdBy": "agent",
+              "creationSource": "mcp",
+              "type": "user_message",
+              "status": "completed",
+              "title": null,
+              "text": "Call t3_submit_output immediately with JSON {\"ok\":true} and nothing else.",
+              "textTruncated": false,
+              "nextTextOffset": null,
+              "updatedAt": "2026-01-01T00:00:00.000Z"
+            },
+            {
+              "position": 1,
+              "visibility": "local",
+              "sourceThreadId": "mcp:launch:fixture-thread-2",
+              "itemId": "turn-item:fixture-item-4",
+              "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
+              "messageId": null,
+              "createdBy": null,
+              "creationSource": null,
+              "type": "command_execution",
+              "status": "completed",
+              "title": "Workspace ready",
+              "text": "$ Preparing workspace\nWorkspace preparation completed.",
+              "textTruncated": false,
+              "nextTextOffset": null,
+              "updatedAt": "2026-01-01T00:00:00.000Z"
+            },
+            {
+              "position": 2,
+              "visibility": "local",
+              "sourceThreadId": "mcp:launch:fixture-thread-2",
+              "itemId": "turn-item:fixture-item-6",
+              "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
+              "messageId": null,
+              "createdBy": null,
+              "creationSource": null,
+              "type": "system_notice",
+              "status": "completed",
+              "title": "MCP notice",
+              "text": "Sanitized system notice.",
+              "textTruncated": false,
+              "nextTextOffset": null,
+              "updatedAt": "2026-01-01T00:00:00.000Z"
+            },
+            {
+              "position": 3,
+              "visibility": "local",
+              "sourceThreadId": "mcp:launch:fixture-thread-2",
+              "itemId": "turn-item:fixture-item-7",
+              "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
+              "messageId": null,
+              "createdBy": null,
+              "creationSource": null,
+              "type": "system_notice",
+              "status": "completed",
+              "title": "MCP notice",
+              "text": "Sanitized system notice.",
+              "textTruncated": false,
+              "nextTextOffset": null,
+              "updatedAt": "2026-01-01T00:00:00.000Z"
+            },
+            {
+              "position": 4,
+              "visibility": "local",
+              "sourceThreadId": "mcp:launch:fixture-thread-2",
+              "itemId": "turn-item:fixture-item-2",
+              "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
+              "messageId": "message:provider:fixture-msg-1",
+              "createdBy": "agent",
+              "creationSource": "provider",
+              "type": "assistant_message",
+              "status": "completed",
+              "title": null,
+              "text": "Submitted structured output.",
+              "textTruncated": false,
+              "nextTextOffset": null,
+              "updatedAt": "2026-01-01T00:00:00.000Z"
+            }
+          ],
+          "nextPosition": 4,
+          "hasMore": true,
+          "earlierPosition": null
+        },
+        "isError": false
+      }
+    },
+    {
+      "name": "activity_item_continuation",
+      "description": "t3_thread_read with itemId + textOffset returns standard envelope with single-element items array (no top-level item/text)",
+      "source": "wire",
+      "responseKind": "result",
+      "request": {
+        "method": "tools/call",
+        "params": {
+          "name": "t3_thread_read",
+          "arguments": {
+            "threadId": "mcp:launch:fixture-thread-2",
+            "view": "activity",
+            "itemId": "turn-item:fixture-item-5",
+            "textOffset": 20,
+            "maxCharsPerItem": 20
+          }
+        }
+      },
+      "response": {
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"thread\":{\"threadId\":\"mcp:launch:fixture-thread-2\",\"projectId\":\"mcp:fixture-project-1\",\"title\":\"fixture-active-submit\",\"link\":\"https://app.t3.codes/threads/fixture-env-1/mcp%3Alaunch%3Afixture-thread-2\",\"createdBy\":\"agent\",\"creationSource\":\"mcp\",\"status\":\"completed\",\"latestRunId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1\",\"activeRunId\":null,\"providerInstanceId\":\"codex\",\"model\":\"gpt-6.2-sol\",\"runtimeMode\":\"full-access\",\"interactionMode\":\"default\",\"linkedPullRequest\":null,\"pullRequestCount\":0,\"titleRegeneration\":null,\"lastTitleRegeneration\":null,\"branch\":null,\"worktreePath\":null,\"parentThreadId\":null,\"relationshipToParent\":null,\"runCount\":1,\"itemCount\":8,\"pendingRequestCount\":0,\"archived\":false,\"settled\":false,\"settledAt\":null,\"snoozed\":false,\"snoozedUntil\":null,\"pinned\":false,\"blockedOnThreadWait\":false,\"pendingBackgroundTasks\":[],\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\"},\"recentRuns\":[{\"runId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1\",\"ordinal\":1,\"status\":\"completed\",\"providerInstanceId\":\"codex\",\"model\":\"gpt-6.2-sol\",\"executedModel\":\"gpt-6.2-sol\",\"requestedAt\":\"2026-01-01T00:00:00.000Z\",\"startedAt\":\"2026-01-01T00:00:00.000Z\",\"completedAt\":\"2026-01-01T00:00:00.000Z\"}],\"items\":[{\"position\":5,\"visibility\":\"local\",\"sourceThreadId\":\"mcp:launch:fixture-thread-2\",\"itemId\":\"turn-item:fixture-item-5\",\"runId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1\",\"messageId\":null,\"createdBy\":null,\"creationSource\":null,\"type\":\"dynamic_tool\",\"status\":\"completed\",\"title\":null,\"text\":\"code.t3_submit_outpu\",\"textTruncated\":true,\"nextTextOffset\":40,\"updatedAt\":\"2026-01-01T00:00:00.000Z\"}],\"nextPosition\":5,\"hasMore\":false,\"earlierPosition\":null}"
+          }
+        ],
+        "structuredContent": {
+          "thread": {
+            "threadId": "mcp:launch:fixture-thread-2",
+            "projectId": "mcp:fixture-project-1",
+            "title": "fixture-active-submit",
+            "link": "https://app.t3.codes/threads/fixture-env-1/mcp%3Alaunch%3Afixture-thread-2",
+            "createdBy": "agent",
+            "creationSource": "mcp",
+            "status": "completed",
+            "latestRunId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
+            "activeRunId": null,
+            "providerInstanceId": "codex",
+            "model": "gpt-6.2-sol",
+            "runtimeMode": "full-access",
+            "interactionMode": "default",
+            "linkedPullRequest": null,
+            "pullRequestCount": 0,
+            "titleRegeneration": null,
+            "lastTitleRegeneration": null,
+            "branch": null,
+            "worktreePath": null,
+            "parentThreadId": null,
+            "relationshipToParent": null,
+            "runCount": 1,
+            "itemCount": 8,
+            "pendingRequestCount": 0,
+            "archived": false,
+            "settled": false,
+            "settledAt": null,
+            "snoozed": false,
+            "snoozedUntil": null,
+            "pinned": false,
+            "blockedOnThreadWait": false,
+            "pendingBackgroundTasks": [],
+            "createdAt": "2026-01-01T00:00:00.000Z",
+            "updatedAt": "2026-01-01T00:00:00.000Z"
+          },
+          "recentRuns": [
+            {
+              "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
+              "ordinal": 1,
+              "status": "completed",
+              "providerInstanceId": "codex",
+              "model": "gpt-6.2-sol",
+              "executedModel": "gpt-6.2-sol",
+              "requestedAt": "2026-01-01T00:00:00.000Z",
+              "startedAt": "2026-01-01T00:00:00.000Z",
+              "completedAt": "2026-01-01T00:00:00.000Z"
+            }
+          ],
+          "items": [
+            {
+              "position": 5,
+              "visibility": "local",
+              "sourceThreadId": "mcp:launch:fixture-thread-2",
+              "itemId": "turn-item:fixture-item-5",
               "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
               "messageId": null,
               "createdBy": null,
@@ -1453,7 +1532,7 @@
               "updatedAt": "2026-01-01T00:00:00.000Z"
             }
           ],
-          "nextPosition": 4,
+          "nextPosition": 5,
           "hasMore": false,
           "earlierPosition": null
         },
@@ -1463,6 +1542,8 @@
     {
       "name": "activity_waiting_request",
       "description": "t3_thread_read view=activity while thread has pendingRequestCount=1 and user_input_request item",
+      "source": "wire",
+      "responseKind": "result",
       "request": {
         "method": "tools/call",
         "params": {
@@ -1478,7 +1559,7 @@
         "content": [
           {
             "type": "text",
-            "text": "{\"thread\":{\"threadId\":\"mcp:launch:fixture-thread-3\",\"projectId\":\"mcp:fixture-project-1\",\"title\":\"fixture-pending-question\",\"link\":\"https://app.t3.codes/threads/fixture-env-1/mcp%3Alaunch%3Afixture-thread-3\",\"createdBy\":\"agent\",\"creationSource\":\"mcp\",\"status\":\"running\",\"latestRunId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-3:ordinal:1\",\"activeRunId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-3:ordinal:1\",\"providerInstanceId\":\"antigravity\",\"model\":\"gemini-4-neon\",\"runtimeMode\":\"full-access\",\"interactionMode\":\"default\",\"linkedPullRequest\":null,\"pullRequests\":[],\"pullRequestCount\":0,\"openPullRequestCount\":0,\"titleRegeneration\":null,\"lastTitleRegeneration\":null,\"branch\":null,\"worktreePath\":null,\"parentThreadId\":null,\"relationshipToParent\":null,\"runCount\":1,\"itemCount\":4,\"pendingRequestCount\":1,\"archived\":false,\"settled\":false,\"settledAt\":null,\"snoozed\":false,\"snoozedUntil\":null,\"pinned\":false,\"blockedOnThreadWait\":false,\"pendingBackgroundTasks\":[],\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\"},\"recentRuns\":[{\"runId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-3:ordinal:1\",\"ordinal\":1,\"status\":\"running\",\"providerInstanceId\":\"antigravity\",\"model\":\"gemini-4-neon\",\"executedModel\":null,\"requestedAt\":\"2026-01-01T00:00:00.000Z\",\"startedAt\":\"2026-01-01T00:00:00.000Z\",\"completedAt\":null}],\"items\":[{\"position\":0,\"visibility\":\"local\",\"sourceThreadId\":\"mcp:launch:fixture-thread-3\",\"itemId\":\"turn-item:fixture-item-7\",\"runId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-3:ordinal:1\",\"messageId\":\"mcp:launch:fixture-thread-3\",\"createdBy\":\"agent\",\"creationSource\":\"mcp\",\"type\":\"user_message\",\"status\":\"completed\",\"title\":null,\"text\":\"Call the ask_question tool right now with one question \\\"Proceed?\\\" and two options [\\\"Yes\\\", \\\"No\\\"]. Do not run any other tools.\",\"textTruncated\":false,\"nextTextOffset\":null,\"updatedAt\":\"2026-01-01T00:00:00.000Z\"},{\"position\":1,\"visibility\":\"local\",\"sourceThreadId\":\"mcp:launch:fixture-thread-3\",\"itemId\":\"turn-item:fixture-item-8\",\"runId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-3:ordinal:1\",\"messageId\":null,\"createdBy\":null,\"creationSource\":null,\"type\":\"command_execution\",\"status\":\"completed\",\"title\":\"Workspace ready\",\"text\":\"$ Preparing workspace\\nWorkspace preparation completed.\",\"textTruncated\":false,\"nextTextOffset\":null,\"updatedAt\":\"2026-01-01T00:00:00.000Z\"},{\"position\":2,\"visibility\":\"local\",\"sourceThreadId\":\"mcp:launch:fixture-thread-3\",\"itemId\":\"turn-item:fixture-item-9\",\"runId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-3:ordinal:1\",\"messageId\":null,\"createdBy\":null,\"creationSource\":null,\"type\":\"dynamic_tool\",\"status\":\"pending\",\"title\":\"Run ask_question\",\"text\":\"{\\n  \\\"toolName\\\": \\\"Run ask_question\\\",\\n  \\\"input\\\": {\\n    \\\"questions\\\": [\\n      {\\n        \\\"options\\\": [\\n          \\\"Yes\\\",\\n          \\\"No\\\"\\n        ],\\n        \\\"question\\\": \\\"Proceed?\\\"\\n      }\\n    ]\\n  }\\n}\",\"textTruncated\":false,\"nextTextOffset\":null,\"updatedAt\":\"2026-01-01T00:00:00.000Z\"},{\"position\":3,\"visibility\":\"local\",\"sourceThreadId\":\"mcp:launch:fixture-thread-3\",\"itemId\":\"turn-item:fixture-item-10\",\"runId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-3:ordinal:1\",\"messageId\":null,\"createdBy\":null,\"creationSource\":null,\"type\":\"user_input_request\",\"status\":\"waiting\",\"title\":null,\"text\":\"[\\n  {\\n    \\\"id\\\": \\\"q1\\\",\\n    \\\"header\\\": \\\"Question 1\\\",\\n    \\\"question\\\": \\\"Proceed?\\\",\\n    \\\"options\\\": [\\n      {\\n        \\\"label\\\": \\\"Yes\\\",\\n        \\\"description\\\": \\\"Yes\\\",\\n        \\\"value\\\": \\\"1\\\"\\n      },\\n      {\\n        \\\"label\\\": \\\"No\\\",\\n        \\\"description\\\": \\\"No\\\",\\n        \\\"value\\\": \\\"2\\\"\\n      }\\n    ],\\n    \\\"required\\\": false\\n  }\\n]\",\"textTruncated\":false,\"nextTextOffset\":null,\"updatedAt\":\"2026-01-01T00:00:00.000Z\"}],\"nextPosition\":3,\"hasMore\":false,\"earlierPosition\":null}"
+            "text": "{\"thread\":{\"threadId\":\"mcp:launch:fixture-thread-3\",\"projectId\":\"mcp:fixture-project-1\",\"title\":\"fixture-pending-question\",\"link\":\"https://app.t3.codes/threads/fixture-env-1/mcp%3Alaunch%3Afixture-thread-3\",\"createdBy\":\"agent\",\"creationSource\":\"mcp\",\"status\":\"running\",\"latestRunId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-3:ordinal:1\",\"activeRunId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-3:ordinal:1\",\"providerInstanceId\":\"antigravity\",\"model\":\"gemini-4-neon\",\"runtimeMode\":\"full-access\",\"interactionMode\":\"default\",\"linkedPullRequest\":null,\"pullRequests\":[],\"pullRequestCount\":0,\"openPullRequestCount\":0,\"titleRegeneration\":null,\"lastTitleRegeneration\":null,\"branch\":null,\"worktreePath\":null,\"parentThreadId\":null,\"relationshipToParent\":null,\"runCount\":1,\"itemCount\":4,\"pendingRequestCount\":1,\"archived\":false,\"settled\":false,\"settledAt\":null,\"snoozed\":false,\"snoozedUntil\":null,\"pinned\":false,\"blockedOnThreadWait\":false,\"pendingBackgroundTasks\":[],\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\"},\"recentRuns\":[{\"runId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-3:ordinal:1\",\"ordinal\":1,\"status\":\"running\",\"providerInstanceId\":\"antigravity\",\"model\":\"gemini-4-neon\",\"executedModel\":null,\"requestedAt\":\"2026-01-01T00:00:00.000Z\",\"startedAt\":\"2026-01-01T00:00:00.000Z\",\"completedAt\":null}],\"items\":[{\"position\":0,\"visibility\":\"local\",\"sourceThreadId\":\"mcp:launch:fixture-thread-3\",\"itemId\":\"turn-item:fixture-item-8\",\"runId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-3:ordinal:1\",\"messageId\":\"mcp:launch:fixture-thread-3\",\"createdBy\":\"agent\",\"creationSource\":\"mcp\",\"type\":\"user_message\",\"status\":\"completed\",\"title\":null,\"text\":\"Call the ask_question tool right now with one question \\\"Proceed?\\\" and two options [\\\"Yes\\\", \\\"No\\\"]. Do not run any other tools.\",\"textTruncated\":false,\"nextTextOffset\":null,\"updatedAt\":\"2026-01-01T00:00:00.000Z\"},{\"position\":1,\"visibility\":\"local\",\"sourceThreadId\":\"mcp:launch:fixture-thread-3\",\"itemId\":\"turn-item:fixture-item-9\",\"runId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-3:ordinal:1\",\"messageId\":null,\"createdBy\":null,\"creationSource\":null,\"type\":\"command_execution\",\"status\":\"completed\",\"title\":\"Workspace ready\",\"text\":\"$ Preparing workspace\\nWorkspace preparation completed.\",\"textTruncated\":false,\"nextTextOffset\":null,\"updatedAt\":\"2026-01-01T00:00:00.000Z\"},{\"position\":2,\"visibility\":\"local\",\"sourceThreadId\":\"mcp:launch:fixture-thread-3\",\"itemId\":\"turn-item:fixture-item-10\",\"runId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-3:ordinal:1\",\"messageId\":null,\"createdBy\":null,\"creationSource\":null,\"type\":\"dynamic_tool\",\"status\":\"pending\",\"title\":\"Run ask_question\",\"text\":\"{\\n  \\\"toolName\\\": \\\"Run ask_question\\\",\\n  \\\"input\\\": {\\n    \\\"questions\\\": [\\n      {\\n        \\\"options\\\": [\\n          \\\"Yes\\\",\\n          \\\"No\\\"\\n        ],\\n        \\\"question\\\": \\\"Proceed?\\\"\\n      }\\n    ]\\n  }\\n}\",\"textTruncated\":false,\"nextTextOffset\":null,\"updatedAt\":\"2026-01-01T00:00:00.000Z\"},{\"position\":3,\"visibility\":\"local\",\"sourceThreadId\":\"mcp:launch:fixture-thread-3\",\"itemId\":\"turn-item:fixture-item-11\",\"runId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-3:ordinal:1\",\"messageId\":null,\"createdBy\":null,\"creationSource\":null,\"type\":\"user_input_request\",\"status\":\"waiting\",\"title\":null,\"text\":\"[\\n  {\\n    \\\"id\\\": \\\"q1\\\",\\n    \\\"header\\\": \\\"Question 1\\\",\\n    \\\"question\\\": \\\"Proceed?\\\",\\n    \\\"options\\\": [\\n      {\\n        \\\"label\\\": \\\"Yes\\\",\\n        \\\"description\\\": \\\"Yes\\\",\\n        \\\"value\\\": \\\"1\\\"\\n      },\\n      {\\n        \\\"label\\\": \\\"No\\\",\\n        \\\"description\\\": \\\"No\\\",\\n        \\\"value\\\": \\\"2\\\"\\n      }\\n    ],\\n    \\\"required\\\": false\\n  }\\n]\",\"textTruncated\":false,\"nextTextOffset\":null,\"updatedAt\":\"2026-01-01T00:00:00.000Z\"}],\"nextPosition\":3,\"hasMore\":false,\"earlierPosition\":null}"
           }
         ],
         "structuredContent": {
@@ -1538,7 +1619,7 @@
               "position": 0,
               "visibility": "local",
               "sourceThreadId": "mcp:launch:fixture-thread-3",
-              "itemId": "turn-item:fixture-item-7",
+              "itemId": "turn-item:fixture-item-8",
               "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-3:ordinal:1",
               "messageId": "mcp:launch:fixture-thread-3",
               "createdBy": "agent",
@@ -1555,7 +1636,7 @@
               "position": 1,
               "visibility": "local",
               "sourceThreadId": "mcp:launch:fixture-thread-3",
-              "itemId": "turn-item:fixture-item-8",
+              "itemId": "turn-item:fixture-item-9",
               "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-3:ordinal:1",
               "messageId": null,
               "createdBy": null,
@@ -1572,7 +1653,7 @@
               "position": 2,
               "visibility": "local",
               "sourceThreadId": "mcp:launch:fixture-thread-3",
-              "itemId": "turn-item:fixture-item-9",
+              "itemId": "turn-item:fixture-item-10",
               "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-3:ordinal:1",
               "messageId": null,
               "createdBy": null,
@@ -1589,7 +1670,7 @@
               "position": 3,
               "visibility": "local",
               "sourceThreadId": "mcp:launch:fixture-thread-3",
-              "itemId": "turn-item:fixture-item-10",
+              "itemId": "turn-item:fixture-item-11",
               "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-3:ordinal:1",
               "messageId": null,
               "createdBy": null,

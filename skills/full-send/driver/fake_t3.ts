@@ -1399,7 +1399,7 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
             return Response.json({
               jsonrpc: "2.0",
               id: rpc.id,
-              error: { code: -32601, message: "Tool 't3_submit_output' not found" },
+              error: { code: -32602, message: "Tool 't3_submit_output' not found" },
             });
           }
           const thread = threads.get(callerThreadId);

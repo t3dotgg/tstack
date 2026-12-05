@@ -622,6 +622,8 @@
     {
       "name": "create_temp_project",
       "description": "Register a temporary workspace project for isolated checkers",
+      "source": "wire",
+      "responseKind": "result",
       "request": {
         "method": "tools/call",
         "params": {

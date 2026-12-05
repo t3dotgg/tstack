@@ -313,6 +313,8 @@
     {
       "name": "default",
       "description": "Live orchestrator_capabilities discovery response",
+      "source": "wire",
+      "responseKind": "result",
       "request": {
         "method": "tools/call",
         "params": {

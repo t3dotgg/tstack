@@ -109,6 +109,8 @@
     {
       "name": "queue",
       "description": "Queueing a follow-up turn returns threadId, link, messageId, runId, status, delivery",
+      "source": "wire",
+      "responseKind": "result",
       "request": {
         "method": "tools/call",
         "params": {
@@ -154,6 +156,8 @@
     {
       "name": "deduplicated_replay",
       "description": "Replaying t3_thread_send with the same clientRequestId returns the same shape (no deduplicated field)",
+      "source": "wire",
+      "responseKind": "result",
       "request": {
         "method": "tools/call",
         "params": {

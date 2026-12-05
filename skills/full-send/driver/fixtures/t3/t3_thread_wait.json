@@ -130,6 +130,8 @@
     {
       "name": "idle",
       "description": "Waiting on an idle thread returns immediately with status=idle and runId=null",
+      "source": "wire",
+      "responseKind": "result",
       "request": {
         "method": "tools/call",
         "params": {
@@ -159,6 +161,8 @@
     {
       "name": "timed_out",
       "description": "Short t3_thread_wait while run is active returns timedOut=true without output field",
+      "source": "wire",
+      "responseKind": "result",
       "request": {
         "method": "tools/call",
         "params": {
@@ -190,6 +194,8 @@
     {
       "name": "completed_with_output",
       "description": "Completed t3_thread_wait with structured output submitted via t3_submit_output",
+      "source": "wire",
+      "responseKind": "result",
       "request": {
         "method": "tools/call",
         "params": {

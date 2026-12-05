@@ -6,6 +6,7 @@ import {
   FixtureSanitizer,
   findFixtureSanitizationViolations,
   REQUIRED_RECORDED_EXCHANGES,
+  sanitizeObservedEnvelope,
   type FixtureManifest,
   type RecordedExchange,
   type ToolFixtureFile,
@@ -228,7 +229,16 @@ function validateAgainstJsonSchema(value: unknown, schema: Record<string, unknow
     return errors;
   }
   if (type === "string") {
-    if (typeof value !== "string") errors.push(`${path}: expected string, got ${jsonKind(value)}`);
+    if (typeof value !== "string") {
+      errors.push(`${path}: expected string, got ${jsonKind(value)}`);
+    } else {
+      if (typeof schema.minLength === "number" && value.length < schema.minLength) {
+        errors.push(`${path}: string length ${value.length} < minLength ${schema.minLength}`);
+      }
+      if (typeof schema.maxLength === "number" && value.length > schema.maxLength) {
+        errors.push(`${path}: string length ${value.length} > maxLength ${schema.maxLength}`);
+      }
+    }
   } else if (type === "boolean") {
     if (typeof value !== "boolean") errors.push(`${path}: expected boolean, got ${jsonKind(value)}`);
   } else if (type === "integer") {
@@ -324,7 +334,7 @@ class RawFakeMcpCaller {
     this.token = token;
   }
 
-  async rpc(
+  async rpcRaw(
     method: string,
     params?: Record<string, unknown>,
     opts?: { readonly isNotification?: boolean; readonly extraHeaders?: Record<string, string> },
@@ -351,8 +361,30 @@ class RawFakeMcpCaller {
     const parsed = (await res.json()) as Record<string, unknown>;
     expect(parsed.jsonrpc).toBe("2.0");
     expect(parsed.id).toBe(id);
+    return parsed;
+  }
+
+  async rpc(
+    method: string,
+    params?: Record<string, unknown>,
+    opts?: { readonly isNotification?: boolean; readonly extraHeaders?: Record<string, string> },
+  ): Promise<Record<string, unknown>> {
+    const parsed = await this.rpcRaw(method, params, opts);
+    if (opts?.isNotification) return {};
     expect(parsed.error).toBeUndefined();
     return parsed.result as Record<string, unknown>;
+  }
+
+  async callToolExpectRpcError(
+    name: string,
+    args: Record<string, unknown>,
+    extraHeaders?: Record<string, string>,
+  ): Promise<{ readonly error: Record<string, unknown> }> {
+    const parsed = await this.rpcRaw("tools/call", { name, arguments: args }, { extraHeaders });
+    expect(parsed.result).toBeUndefined();
+    expect(typeof parsed.error).toBe("object");
+    expect(parsed.error).not.toBeNull();
+    return { error: parsed.error as Record<string, unknown> };
   }
 
   async callToolEnvelope(
@@ -437,9 +469,16 @@ describe("T3 MCP real-traffic contract tests", () => {
     // Verify every driver-called tool matches the exact audited inventory.
     expect(discoverDriverCalledTools()).toEqual(EXPECTED_DRIVER_TOOLS);
 
-    // Negative check: scanner catches refresh tokens, /opt paths, operator names, emails, bearer tokens WITHOUT echoing values.
+    // Negative check: scanner catches refresh/access/session tokens (including inside nested JSON strings),
+    // /opt paths, operator names, emails, bearer tokens WITHOUT echoing values.
     const sensitiveSample = {
       refresh_token: "rt_superSecretRefreshToken999999",
+      accessToken: "opaqueAccessTokenValue12345",
+      sessionToken: "opaqueSessionTokenValue67890",
+      nestedJsonPayload: JSON.stringify({
+        refresh_token: "opaqueNestedRefreshVal98765",
+        accessToken: "opaqueNestedAccessVal54321",
+      }),
       auth: "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.abcdef1234567890",
       email: "alice.operator@example.org",
       homePath: "/Users/alice/secret-workspace/repo",
@@ -457,10 +496,22 @@ describe("T3 MCP real-traffic contract tests", () => {
       "oauth_refresh_or_access_token",
       "operator_or_local_identifier",
       "sensitive_token_field",
+      "sensitive_token_field",
+      "sensitive_token_field",
+      "sensitive_token_field",
+      "sensitive_token_field",
       "signed_bearer_payload",
     ]);
+    expect(rawViolations.map((v) => v.path)).toContain("$.accessToken");
+    expect(rawViolations.map((v) => v.path)).toContain("$.sessionToken");
+    expect(rawViolations.map((v) => v.path)).toContain("$.nestedJsonPayload<json>.refresh_token");
+    expect(rawViolations.map((v) => v.path)).toContain("$.nestedJsonPayload<json>.accessToken");
     const violationText = JSON.stringify(rawViolations);
     expect(violationText).not.toContain("rt_superSecretRefreshToken999999");
+    expect(violationText).not.toContain("opaqueAccessTokenValue12345");
+    expect(violationText).not.toContain("opaqueSessionTokenValue67890");
+    expect(violationText).not.toContain("opaqueNestedRefreshVal98765");
+    expect(violationText).not.toContain("opaqueNestedAccessVal54321");
     expect(violationText).not.toContain("alice.operator@example.org");
     expect(violationText).not.toContain("AliceOperator");
     expect(violationText).not.toContain("/opt/internal-tool");
@@ -472,6 +523,12 @@ describe("T3 MCP real-traffic contract tests", () => {
       link: "https://app.t3.codes/threads/11111111-2222-4333-8444-555555555555/mcp%3Alaunch%3Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     }) as Record<string, string>;
     expect(scrubbed.refresh_token).toBe("[REDACTED]");
+    expect(scrubbed.accessToken).toBe("[REDACTED]");
+    expect(scrubbed.sessionToken).toBe("[REDACTED]");
+    expect(JSON.parse(scrubbed.nestedJsonPayload!)).toEqual({
+      refresh_token: "[REDACTED]",
+      accessToken: "[REDACTED]",
+    });
     expect(scrubbed.auth).toBe("Bearer [REDACTED]");
     expect(scrubbed.email).toBe("[REDACTED_EMAIL]");
     expect(scrubbed.homePath).toBe("/tmp/t3-fixture-workspace/repo");
@@ -481,6 +538,23 @@ describe("T3 MCP real-traffic contract tests", () => {
     expect(scrubbed.msgId).toBe("message:provider:fixture-msg-1");
     expect(scrubbed.link).toBe("https://app.t3.codes/threads/fixture-env-1/mcp%3Alaunch%3Afixture-thread-1");
     expect(findFixtureSanitizationViolations(scrubbed, ["alice", "AliceOperator"])).toEqual([]);
+
+    // Verify observed envelope sanitizer preserves unknown envelope fields and extra content blocks verbatim.
+    const rawEnvelope = {
+      content: [
+        { type: "text", text: JSON.stringify({ id: "mcp:11111111-2222-4333-8444-555555555555", accessToken: "secret-123" }) },
+        { type: "resource", uri: "file:///Users/alice/secret-workspace/doc.md" },
+      ],
+      structuredContent: { id: "mcp:11111111-2222-4333-8444-555555555555", accessToken: "secret-123" },
+      isError: false,
+      _meta: { traceId: "trace-1", sessionToken: "secret-456" },
+    };
+    const scrubbedEnv = sanitizeObservedEnvelope(rawEnvelope, sanitizer);
+    expect(Object.keys(scrubbedEnv).sort()).toEqual(["_meta", "content", "isError", "structuredContent"]);
+    expect((scrubbedEnv.content as unknown[]).length).toBe(2);
+    expect((scrubbedEnv._meta as Record<string, unknown>).sessionToken).toBe("[REDACTED]");
+    expect((scrubbedEnv.structuredContent as Record<string, unknown>).accessToken).toBe("[REDACTED]");
+    expect(findFixtureSanitizationViolations(scrubbedEnv, ["alice", "AliceOperator"])).toEqual([]);
   });
 
   test("shape comparator & schema validator catch drift: missing/extra fields, wrong nesting, dropped variant, array vs object, bounds, and additionalProperties", () => {
@@ -522,19 +596,26 @@ describe("T3 MCP real-traffic contract tests", () => {
       assertExactShapeMatch(real, { ...real, thread: { threadId: "", pendingRequestCount: 0 } }, "case"),
     ).toThrow(/ID field must be a non-empty string/u);
 
-    // Schema validator checks minimum, maximum, maxItems, additionalProperties=false.
+    // Schema validator checks minimum, maximum, minLength, maxLength, maxItems, additionalProperties=false.
     const strictSchema = {
       type: "object",
       properties: {
         count: { type: "integer", minimum: 1, maximum: 5 },
+        label: { type: "string", minLength: 2, maxLength: 4 },
         tags: { type: "array", maxItems: 2, items: { type: "string" } },
       },
       required: ["count", "tags"],
       additionalProperties: false,
     };
-    expect(validateAgainstJsonSchema({ count: 1, tags: ["a"] }, strictSchema)).toEqual([]);
+    expect(validateAgainstJsonSchema({ count: 1, label: "ok", tags: ["a"] }, strictSchema)).toEqual([]);
     expect(validateAgainstJsonSchema({ count: 0, tags: ["a"] }, strictSchema)).toEqual(["$.count: integer 0 < minimum 1"]);
     expect(validateAgainstJsonSchema({ count: 6, tags: ["a"] }, strictSchema)).toEqual(["$.count: integer 6 > maximum 5"]);
+    expect(validateAgainstJsonSchema({ count: 1, label: "x", tags: ["a"] }, strictSchema)).toEqual([
+      "$.label: string length 1 < minLength 2",
+    ]);
+    expect(validateAgainstJsonSchema({ count: 1, label: "too-long", tags: ["a"] }, strictSchema)).toEqual([
+      "$.label: string length 8 > maxLength 4",
+    ]);
     expect(validateAgainstJsonSchema({ count: 1, tags: ["a", "b", "c"] }, strictSchema)).toEqual([
       "$.tags: array length 3 > maxItems 2",
     ]);
@@ -574,48 +655,35 @@ describe("T3 MCP real-traffic contract tests", () => {
       assertExactShapeMatch(ex.response, fakeEnvelope, `${fixture.tool}.${ex.name}`, opts);
     };
 
+    const capsFix = loadToolFixture("orchestrator_capabilities");
+    const capsEx = getExchange(capsFix, "default");
+    const recordedCaps = structuredClone(
+      capsEx.response.structuredContent as unknown as import("./t3.ts").OrchestratorCapabilities,
+    );
+    const projListFix = loadToolFixture("t3_project_list");
+    const projListEx = getExchange(projListFix, "paginated_page");
+    const recordedProjectList = (
+      projListEx.response.structuredContent as {
+        projects: Array<{
+          id: string;
+          title: string;
+          workspaceRoot: string;
+          repositoryIdentity?: Record<string, unknown> | null;
+        }>;
+      }
+    ).projects;
+
     const fakeT3 = startFakeT3Server({
+      capabilities: recordedCaps,
       requireRegisteredProject: true,
       projectListPageSize: 2,
       defaultOutput: { ok: true },
-      initialProjects: [
-        {
-          id: "fake-init-project-1",
-          title: "fixture-project-1",
-          workspaceRoot: "/tmp/t3-fixture-workspace-1",
-          repositoryIdentity: {
-            canonicalKey: "github:example/fixture-repo-1",
-            locator: {
-              source: "git-remote",
-              remoteName: "origin",
-              remoteUrl: "https://github.com/example/fixture-repo-1.git",
-            },
-            rootPath: "/tmp/t3-fixture-workspace-1",
-            displayName: "example/fixture-repo-1",
-            provider: "github",
-            owner: "example",
-            name: "fixture-repo-1",
-          },
-        },
-        {
-          id: "fake-init-project-2",
-          title: "fixture-project-2",
-          workspaceRoot: "/tmp/t3-fixture-workspace-2",
-          repositoryIdentity: {
-            canonicalKey: "github:example/fixture-repo-2",
-            locator: {
-              source: "git-remote",
-              remoteName: "origin",
-              remoteUrl: "https://github.com/example/fixture-repo-2.git",
-            },
-            rootPath: "/tmp/t3-fixture-workspace-2",
-            displayName: "example/fixture-repo-2",
-            provider: "github",
-            owner: "example",
-            name: "fixture-repo-2",
-          },
-        },
-      ],
+      initialProjects: recordedProjectList.map((p, idx) => ({
+        id: `fake-init-project-${idx + 1}`,
+        title: p.title,
+        workspaceRoot: p.workspaceRoot,
+        repositoryIdentity: p.repositoryIdentity ? structuredClone(p.repositoryIdentity) : null,
+      })),
     });
     const caller = new RawFakeMcpCaller(fakeT3.mcpUrl, fakeT3.token);
 
@@ -628,25 +696,10 @@ describe("T3 MCP real-traffic contract tests", () => {
       assertExactShapeMatch(initEx.response, fakeInit, "initialize.handshake");
       covered.add("initialize:handshake");
 
-      // 2. orchestrator_capabilities
-      const capsFix = loadToolFixture("orchestrator_capabilities");
-      const capsEx = getExchange(capsFix, "default");
+      // 2. orchestrator_capabilities (exact 1-to-1 match across every provider, model, option, runtimeModes, omittedModels, features)
       const capsArgs = structuredClone(capsEx.request.params.arguments as Record<string, unknown>);
       const fakeCaps = await caller.callToolEnvelope("orchestrator_capabilities", capsArgs);
-      verifyExchange(capsFix, capsEx, capsArgs, fakeCaps.envelope, fakeCaps.structured, {
-        relaxedArrayLengthPaths: new Set([
-          "orchestrator_capabilities.default.structuredContent.providers",
-          "orchestrator_capabilities.default.structuredContent.providers[].models",
-          "orchestrator_capabilities.default.structuredContent.providers[].models[].options",
-          "orchestrator_capabilities.default.structuredContent.providers[].models[].options[].values",
-          "orchestrator_capabilities.default.structuredContent.providers[].constraints",
-        ]),
-        optionalKeysAtPath: new Map([
-          ["orchestrator_capabilities.default.structuredContent.providers[]", new Set(["omittedModels", "runtimeModes"])],
-          ["orchestrator_capabilities.default.structuredContent.providers[].models[]", new Set(["label", "options"])],
-          ["orchestrator_capabilities.default.structuredContent.providers[].models[].options[]", new Set(["default"])],
-        ]),
-      });
+      verifyExchange(capsFix, capsEx, capsArgs, fakeCaps.envelope, fakeCaps.structured);
 
       // 3. t3_project_create
       const projCreateFix = loadToolFixture("t3_project_create");
@@ -657,8 +710,6 @@ describe("T3 MCP real-traffic contract tests", () => {
       const projectId = String(fakeProj.structured.id);
 
       // 4. t3_project_list
-      const projListFix = loadToolFixture("t3_project_list");
-      const projListEx = getExchange(projListFix, "paginated_page");
       const projListArgs = structuredClone(projListEx.request.params.arguments as Record<string, unknown>);
       const fakeProjList = await caller.callToolEnvelope("t3_project_list", projListArgs);
       verifyExchange(projListFix, projListEx, projListArgs, fakeProjList.envelope, fakeProjList.structured);
@@ -698,29 +749,43 @@ describe("T3 MCP real-traffic contract tests", () => {
       const activeThreadId = String(fakeActiveLaunch.structured.threadId);
       const activeRunId = String(fakeActiveLaunch.structured.runId);
 
-      // Seed activeThread with exact recorded pre-submit items (user_message, command_execution),
-      // then invoke in-thread t3_submit_output directly against fake_t3.ts (appending dynamic_tool),
-      // and append the trailing assistant_message so every view matches real T3 1-to-1.
+      // Seed activeThread with exact recorded pre-submit items from the fixture (`activity_before_position`),
+      // then exercise BOTH t3_submit_output exchanges:
+      //   (a) wire external_client_rejected (-32601 JSON-RPC error without caller thread header)
+      //   (b) activity_observed in-thread invocation + dynamic_tool activity item + wait output
       const submitFix = loadToolFixture("t3_submit_output");
-      const submitEx = getExchange(submitFix, "accepted_activity_item");
+      expect(submitFix.inputSchema).toBeUndefined();
+      expect(submitFix.outputSchema).toBeUndefined();
+
+      const extSubmitEx = getExchange(submitFix, "external_client_rejected");
+      expect(extSubmitEx.source).toBe("wire");
+      expect(extSubmitEx.responseKind).toBe("jsonrpc_error");
+      const extSubmitArgs = structuredClone(extSubmitEx.request.params.arguments as Record<string, unknown>);
+      const fakeExtSubmitErr = await caller.callToolExpectRpcError("t3_submit_output", extSubmitArgs);
+      assertExactShapeMatch(extSubmitEx.response, fakeExtSubmitErr, "t3_submit_output.external_client_rejected");
+      expect(fakeExtSubmitErr.error).toEqual(extSubmitEx.response.error as Record<string, unknown>);
+      covered.add("t3_submit_output:external_client_rejected");
+
+      const submitEx = getExchange(submitFix, "observed_in_thread_activity");
+      expect(submitEx.source).toBe("activity_observed");
+      expect(submitEx.responseKind).toBe("activity_observed");
+      const observedExpected = submitEx.response as Record<string, unknown>;
+      const readFix = loadToolFixture("t3_thread_read");
+      const actBeforeSeedItems = (
+        getExchange(readFix, "activity_before_position").response.structuredContent as {
+          items: Array<Record<string, unknown>>;
+        }
+      ).items.map((item) => ({
+        type: String(item.type),
+        status: String(item.status),
+        title: (item.title as string | null) ?? null,
+        text: String(item.text ?? ""),
+        messageId: item.messageId === null ? null : activeThreadId,
+        createdBy: (item.createdBy as "user" | "agent" | "system" | null) ?? null,
+        creationSource: (item.creationSource as "web" | "mobile" | "mcp" | "provider" | "server" | null) ?? null,
+      }));
       fakeT3.setThreadState(activeThreadId, {
-        activityItems: [
-          {
-            type: "user_message",
-            status: "completed",
-            title: null,
-            text: String(activeLaunchArgs.message),
-            messageId: activeThreadId,
-            createdBy: "agent",
-            creationSource: "mcp",
-          },
-          {
-            type: "command_execution",
-            status: "completed",
-            title: "Workspace ready",
-            text: "$ Preparing workspace\nWorkspace preparation completed.",
-          },
-        ],
+        activityItems: actBeforeSeedItems,
       });
 
       // 6. t3_submit_output: replay the recorded in-thread request directly against fake_t3.ts in caller thread context!
@@ -728,10 +793,14 @@ describe("T3 MCP real-traffic contract tests", () => {
       const fakeSubmitCall = await caller.callToolEnvelope("t3_submit_output", submitArgs, {
         "x-t3-thread-id": activeThreadId,
       });
-      verifyExchange(submitFix, submitEx, submitArgs, fakeSubmitCall.envelope, fakeSubmitCall.structured);
+      assertExactShapeMatch(
+        observedExpected.toolOutput,
+        fakeSubmitCall.structured,
+        "t3_submit_output.observed_in_thread_activity.toolOutput",
+      );
       expect(fakeSubmitCall.structured.runId).toBe(activeRunId);
 
-      // Append trailing assistant message matching real T3's completed thread tail (pos 4)
+      // Append trailing items after the dynamic_tool item from recorded activity_default so all views/positions match 1-to-1
       const activeBeforeTail = await caller.callToolEnvelope("t3_thread_read", {
         threadId: activeThreadId,
         view: "activity",
@@ -748,18 +817,23 @@ describe("T3 MCP real-traffic contract tests", () => {
         createdBy: (i.createdBy as "user" | "agent" | "system" | null) ?? null,
         creationSource: (i.creationSource as "web" | "mobile" | "mcp" | "provider" | "server" | null) ?? null,
       }));
+      const recordedDefaultTail = (
+        getExchange(readFix, "activity_default").response.structuredContent as {
+          items: Array<Record<string, unknown>>;
+        }
+      ).items.filter((i) => Number(i.position) >= existingItems.length);
       fakeT3.setThreadState(activeThreadId, {
         activityItems: [
           ...existingItems,
-          {
-            type: "assistant_message",
-            status: "completed",
-            title: null,
-            text: "",
-            messageId: "message:provider:fake-msg-seeded-2",
-            createdBy: "agent",
-            creationSource: "provider",
-          },
+          ...recordedDefaultTail.map((item, idx) => ({
+            type: String(item.type),
+            status: String(item.status),
+            title: (item.title as string | null) ?? null,
+            text: String(item.text ?? ""),
+            messageId: item.messageId === null ? null : `message:provider:fake-msg-seeded-${idx + 2}`,
+            createdBy: (item.createdBy as "user" | "agent" | "system" | null) ?? null,
+            creationSource: (item.creationSource as "web" | "mobile" | "mcp" | "provider" | "server" | null) ?? null,
+          })),
         ],
       });
 
@@ -774,20 +848,20 @@ describe("T3 MCP real-traffic contract tests", () => {
         (i) => i.type === "dynamic_tool" && typeof i.text === "string" && i.text.includes("t3_submit_output"),
       );
       expect(fakeSubmitItem).toBeDefined();
-      const observedExpected = submitEx.observed as Record<string, unknown>;
       assertExactShapeMatch(
         observedExpected.activityItem,
         fakeSubmitItem!,
-        "t3_submit_output.observed.activityItem",
+        "t3_submit_output.observed_in_thread_activity.activityItem",
       );
       const fakeSubmitParsed = JSON.parse(String(fakeSubmitItem!.text)) as Record<string, unknown>;
       assertExactShapeMatch(
         observedExpected.parsedText,
         fakeSubmitParsed,
-        "t3_submit_output.observed.parsedText",
+        "t3_submit_output.observed_in_thread_activity.parsedText",
       );
       expect(fakeSubmitParsed.toolName).toBe("t3-code.t3_submit_output");
       expect((fakeSubmitParsed.output as Record<string, unknown>).runId).toBe(activeRunId);
+      covered.add("t3_submit_output:observed_in_thread_activity");
 
       // 7. t3_thread_wait (idle, timed_out, completed_with_output)
       const waitFix = loadToolFixture("t3_thread_wait");
@@ -823,9 +897,7 @@ describe("T3 MCP real-traffic contract tests", () => {
       verifyExchange(waitFix, completedWaitEx, completedWaitArgs, fakeCompletedWait.envelope, fakeCompletedWait.structured);
       expect(fakeCompletedWait.structured.output).toEqual(observedExpected.waitOutput);
 
-      // 8. t3_thread_read (all 6 views/paginations with exact positional + discriminator matching!)
-      const readFix = loadToolFixture("t3_thread_read");
-
+      // 8. t3_thread_read (all 6 views/paginations with exact positional, discriminator, and pagination position matching!)
       const msgReadEx = getExchange(readFix, "messages_default");
       const msgReadArgs = {
         ...(structuredClone(msgReadEx.request.params.arguments) as Record<string, unknown>),
@@ -837,7 +909,11 @@ describe("T3 MCP real-traffic contract tests", () => {
           ["t3_thread_read.messages_default.structuredContent.items", ["type", "status"]],
         ]),
       });
+      const expectedMsgRead = msgReadEx.response.structuredContent as Record<string, unknown>;
       expect((fakeMsgRead.structured.thread as Record<string, unknown>).threadId).toBe(activeThreadId);
+      expect(fakeMsgRead.structured.nextPosition).toBe(expectedMsgRead.nextPosition);
+      expect(fakeMsgRead.structured.hasMore).toBe(expectedMsgRead.hasMore);
+      expect(fakeMsgRead.structured.earlierPosition).toBe(expectedMsgRead.earlierPosition);
       expect("status" in fakeMsgRead.structured).toBe(false);
 
       const actAfterEx = getExchange(readFix, "activity_after_position");
@@ -858,11 +934,13 @@ describe("T3 MCP real-traffic contract tests", () => {
           ]),
         },
       );
-      expect(fakeActAfter.structured.hasMore).toBe(true);
-      expect(fakeActAfter.structured.earlierPosition).toBeNull();
-      const afterPositions = (fakeActAfter.structured.items as Array<{ position: number }>).map((i) => i.position);
-      expect(afterPositions).toEqual([0, 1]);
-      expect(fakeActAfter.structured.nextPosition).toBe(1);
+      const expectedAfter = actAfterEx.response.structuredContent as Record<string, unknown>;
+      expect(fakeActAfter.structured.hasMore).toBe(expectedAfter.hasMore);
+      expect(fakeActAfter.structured.earlierPosition).toBe(expectedAfter.earlierPosition);
+      expect(fakeActAfter.structured.nextPosition).toBe(expectedAfter.nextPosition);
+      expect((fakeActAfter.structured.items as Array<{ position: number }>).map((i) => i.position)).toEqual(
+        (expectedAfter.items as Array<{ position: number }>).map((i) => i.position),
+      );
 
       const actDefaultEx = getExchange(readFix, "activity_default");
       const actDefaultArgs = {
@@ -882,18 +960,19 @@ describe("T3 MCP real-traffic contract tests", () => {
           ]),
         },
       );
-      expect(fakeActDefault.structured.hasMore).toBe(false);
-      expect(typeof fakeActDefault.structured.earlierPosition).toBe("number");
-      const defaultPositions = (fakeActDefault.structured.items as Array<{ position: number }>).map((i) => i.position);
-      expect(defaultPositions).toEqual([2, 3]);
-      expect(fakeActDefault.structured.earlierPosition).toBe(2);
-      expect(fakeActDefault.structured.nextPosition).toBe(3);
+      const expectedDefault = actDefaultEx.response.structuredContent as Record<string, unknown>;
+      expect(fakeActDefault.structured.hasMore).toBe(expectedDefault.hasMore);
+      expect(fakeActDefault.structured.earlierPosition).toBe(expectedDefault.earlierPosition);
+      expect(fakeActDefault.structured.nextPosition).toBe(expectedDefault.nextPosition);
+      expect((fakeActDefault.structured.items as Array<{ position: number }>).map((i) => i.position)).toEqual(
+        (expectedDefault.items as Array<{ position: number }>).map((i) => i.position),
+      );
 
       const actBeforeEx = getExchange(readFix, "activity_before_position");
+      // Replay exact recorded beforePosition verbatim — only generated threadId is remapped!
       const actBeforeArgs = {
         ...(structuredClone(actBeforeEx.request.params.arguments) as Record<string, unknown>),
         threadId: activeThreadId,
-        beforePosition: fakeActDefault.structured.earlierPosition as number,
       };
       const fakeActBefore = await caller.callToolEnvelope("t3_thread_read", actBeforeArgs);
       verifyExchange(
@@ -908,10 +987,13 @@ describe("T3 MCP real-traffic contract tests", () => {
           ]),
         },
       );
-      const beforePositions = (fakeActBefore.structured.items as Array<{ position: number }>).map((i) => i.position);
-      expect(beforePositions).toEqual([0, 1]);
-      expect(fakeActBefore.structured.hasMore).toBe(true);
-      expect(fakeActBefore.structured.earlierPosition).toBeNull();
+      const expectedBefore = actBeforeEx.response.structuredContent as Record<string, unknown>;
+      expect((fakeActBefore.structured.items as Array<{ position: number }>).map((i) => i.position)).toEqual(
+        (expectedBefore.items as Array<{ position: number }>).map((i) => i.position),
+      );
+      expect(fakeActBefore.structured.nextPosition).toBe(expectedBefore.nextPosition);
+      expect(fakeActBefore.structured.hasMore).toBe(expectedBefore.hasMore);
+      expect(fakeActBefore.structured.earlierPosition).toBe(expectedBefore.earlierPosition);
 
       const contEx = getExchange(readFix, "activity_item_continuation");
       const contArgs = {

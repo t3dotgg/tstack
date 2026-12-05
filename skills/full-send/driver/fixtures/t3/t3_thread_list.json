@@ -534,6 +534,8 @@
     {
       "name": "by_project",
       "description": "t3_thread_list scoped to a projectId",
+      "source": "wire",
+      "responseKind": "result",
       "request": {
         "method": "tools/call",
         "params": {
@@ -549,7 +551,7 @@
         "content": [
           {
             "type": "text",
-            "text": "{\"projectId\":\"mcp:fixture-project-1\",\"currentThreadId\":null,\"threads\":[{\"threadId\":\"mcp:launch:fixture-thread-2\",\"projectId\":\"mcp:fixture-project-1\",\"title\":\"fixture-active-submit\",\"link\":\"https://app.t3.codes/threads/fixture-env-1/mcp%3Alaunch%3Afixture-thread-2\",\"createdBy\":\"agent\",\"creationSource\":\"mcp\",\"status\":\"starting\",\"latestRunId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:2\",\"providerInstanceId\":\"codex\",\"model\":\"gpt-6.2-sol\",\"runtimeMode\":\"full-access\",\"interactionMode\":\"default\",\"linkedPullRequest\":null,\"pullRequests\":[],\"pullRequestCount\":0,\"openPullRequestCount\":0,\"settled\":false,\"settledAt\":null,\"snoozed\":false,\"snoozedUntil\":null,\"pinned\":false,\"blockedOnThreadWait\":false,\"pendingBackgroundTasks\":[],\"parentThreadId\":null,\"relationshipToParent\":null,\"itemCount\":8,\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\"},{\"threadId\":\"mcp:launch:fixture-thread-1\",\"projectId\":\"mcp:fixture-project-1\",\"title\":\"fixture-idle-thread\",\"link\":\"https://app.t3.codes/threads/fixture-env-1/mcp%3Alaunch%3Afixture-thread-1\",\"createdBy\":\"agent\",\"creationSource\":\"mcp\",\"status\":\"idle\",\"latestRunId\":null,\"providerInstanceId\":\"codex\",\"model\":\"gpt-6.2-sol\",\"runtimeMode\":\"full-access\",\"interactionMode\":\"default\",\"linkedPullRequest\":null,\"pullRequests\":[],\"pullRequestCount\":0,\"openPullRequestCount\":0,\"settled\":false,\"settledAt\":null,\"snoozed\":false,\"snoozedUntil\":null,\"pinned\":false,\"blockedOnThreadWait\":false,\"pendingBackgroundTasks\":[],\"parentThreadId\":null,\"relationshipToParent\":null,\"itemCount\":0,\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\"}],\"nextCursor\":null,\"total\":2}"
+            "text": "{\"projectId\":\"mcp:fixture-project-1\",\"currentThreadId\":null,\"threads\":[{\"threadId\":\"mcp:launch:fixture-thread-2\",\"projectId\":\"mcp:fixture-project-1\",\"title\":\"fixture-active-submit\",\"link\":\"https://app.t3.codes/threads/fixture-env-1/mcp%3Alaunch%3Afixture-thread-2\",\"createdBy\":\"agent\",\"creationSource\":\"mcp\",\"status\":\"starting\",\"latestRunId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:2\",\"providerInstanceId\":\"codex\",\"model\":\"gpt-6.2-sol\",\"runtimeMode\":\"full-access\",\"interactionMode\":\"default\",\"linkedPullRequest\":null,\"pullRequests\":[],\"pullRequestCount\":0,\"openPullRequestCount\":0,\"settled\":false,\"settledAt\":null,\"snoozed\":false,\"snoozedUntil\":null,\"pinned\":false,\"blockedOnThreadWait\":false,\"pendingBackgroundTasks\":[],\"parentThreadId\":null,\"relationshipToParent\":null,\"itemCount\":9,\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\"},{\"threadId\":\"mcp:launch:fixture-thread-1\",\"projectId\":\"mcp:fixture-project-1\",\"title\":\"fixture-idle-thread\",\"link\":\"https://app.t3.codes/threads/fixture-env-1/mcp%3Alaunch%3Afixture-thread-1\",\"createdBy\":\"agent\",\"creationSource\":\"mcp\",\"status\":\"idle\",\"latestRunId\":null,\"providerInstanceId\":\"codex\",\"model\":\"gpt-6.2-sol\",\"runtimeMode\":\"full-access\",\"interactionMode\":\"default\",\"linkedPullRequest\":null,\"pullRequests\":[],\"pullRequestCount\":0,\"openPullRequestCount\":0,\"settled\":false,\"settledAt\":null,\"snoozed\":false,\"snoozedUntil\":null,\"pinned\":false,\"blockedOnThreadWait\":false,\"pendingBackgroundTasks\":[],\"parentThreadId\":null,\"relationshipToParent\":null,\"itemCount\":0,\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\"}],\"nextCursor\":null,\"total\":2}"
           }
         ],
         "structuredContent": {
@@ -582,7 +584,7 @@
               "pendingBackgroundTasks": [],
               "parentThreadId": null,
               "relationshipToParent": null,
-              "itemCount": 8,
+              "itemCount": 9,
               "createdAt": "2026-01-01T00:00:00.000Z",
               "updatedAt": "2026-01-01T00:00:00.000Z"
             },

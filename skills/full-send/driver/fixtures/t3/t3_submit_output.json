@@ -1,34 +1,12 @@
 {
   "schemaVersion": 1,
   "tool": "t3_submit_output",
-  "inputSchema": {
-    "type": "object",
-    "properties": {
-      "json": {
-        "type": "string"
-      }
-    },
-    "required": [
-      "json"
-    ],
-    "additionalProperties": false
-  },
-  "outputSchema": {
-    "type": "object",
-    "properties": {
-      "runId": {
-        "type": "string"
-      }
-    },
-    "required": [
-      "runId"
-    ],
-    "additionalProperties": true
-  },
   "exchanges": [
     {
-      "name": "accepted_activity_item",
-      "description": "In-thread t3_submit_output call returns { runId } envelope, records dynamic_tool activity item, and sets t3_thread_wait.output",
+      "name": "external_client_rejected",
+      "description": "External MCP client calling in-thread-only t3_submit_output receives JSON-RPC -32602 error",
+      "source": "wire",
+      "responseKind": "jsonrpc_error",
       "request": {
         "method": "tools/call",
         "params": {
@@ -39,23 +17,35 @@
         }
       },
       "response": {
-        "content": [
-          {
-            "type": "text",
-            "text": "{\"runId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1\"}"
+        "error": {
+          "code": -32602,
+          "message": "Tool 't3_submit_output' not found"
+        }
+      }
+    },
+    {
+      "name": "observed_in_thread_activity",
+      "description": "Observed in-thread t3_submit_output dynamic_tool activity item and resulting t3_thread_wait.output (activity-derived, not synthesized wire envelope)",
+      "source": "activity_observed",
+      "responseKind": "activity_observed",
+      "request": {
+        "method": "tools/call",
+        "params": {
+          "name": "t3_submit_output",
+          "arguments": {
+            "json": "{\"ok\":true}"
           }
-        ],
-        "structuredContent": {
+        }
+      },
+      "response": {
+        "toolOutput": {
           "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1"
         },
-        "isError": false
-      },
-      "observed": {
         "activityItem": {
-          "position": 4,
+          "position": 5,
           "visibility": "local",
           "sourceThreadId": "mcp:launch:fixture-thread-2",
-          "itemId": "turn-item:fixture-item-4",
+          "itemId": "turn-item:fixture-item-5",
           "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
           "messageId": null,
           "createdBy": null,

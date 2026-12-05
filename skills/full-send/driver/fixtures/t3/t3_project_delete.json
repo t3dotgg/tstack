@@ -525,6 +525,8 @@
     {
       "name": "force_delete",
       "description": "Deleting a temporary project returns the full project record with non-null deletedAt",
+      "source": "wire",
+      "responseKind": "result",
       "request": {
         "method": "tools/call",
         "params": {

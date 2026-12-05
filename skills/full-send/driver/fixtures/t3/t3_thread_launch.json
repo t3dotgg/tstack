@@ -311,6 +311,8 @@
     {
       "name": "idle",
       "description": "Launch an idle thread without an initial message",
+      "source": "wire",
+      "responseKind": "result",
       "request": {
         "method": "tools/call",
         "params": {
@@ -352,6 +354,8 @@
     {
       "name": "deduplicated_replay",
       "description": "Replaying t3_thread_launch with the same clientRequestId returns the same shape (no deduplicated field)",
+      "source": "wire",
+      "responseKind": "result",
       "request": {
         "method": "tools/call",
         "params": {
@@ -393,6 +397,8 @@
     {
       "name": "active",
       "description": "Launch an active thread with message, modelSelection options, and outputSchema",
+      "source": "wire",
+      "responseKind": "result",
       "request": {
         "method": "tools/call",
         "params": {

@@ -33,6 +33,8 @@
     {
       "name": "list_empty",
       "description": "Listing pending requests on a thread with none returns empty requestIds array",
+      "source": "wire",
+      "responseKind": "result",
       "request": {
         "method": "tools/call",
         "params": {
@@ -59,6 +61,8 @@
     {
       "name": "list_non_empty",
       "description": "Listing pending requests while a user question is active",
+      "source": "wire",
+      "responseKind": "result",
       "request": {
         "method": "tools/call",
         "params": {
@@ -87,6 +91,8 @@
     {
       "name": "read",
       "description": "Reading a pending user question returns requestId and questions array",
+      "source": "wire",
+      "responseKind": "result",
       "request": {
         "method": "tools/call",
         "params": {

@@ -7,14 +7,14 @@ import { authenticateHeadless, readServerRuntime } from "./t3.ts";
 export interface RecordedExchange {
   readonly name: string;
   readonly description: string;
+  readonly source?: "wire" | "activity_observed";
   readonly request: {
     readonly method: string;
     readonly params: Record<string, unknown>;
   };
-  /** Exact sanitized MCP JSON-RPC `result` envelope (`{ protocolVersion, capabilities, serverInfo }` for initialize; `{ content, structuredContent, isError }` for tools/call). */
+  /** Exact sanitized MCP JSON-RPC `result` (or `{ error }` when `responseKind === "jsonrpc_error"`), or observed activity/wait records for `source === "activity_observed"`. */
   readonly response: Record<string, unknown>;
-  /** For in-thread tools such as `t3_submit_output`, optional sanitized side-effect observations. */
-  readonly observed?: Record<string, unknown>;
+  readonly responseKind?: "result" | "jsonrpc_error" | "activity_observed";
 }
 
 export interface ToolFixtureFile {
@@ -55,15 +55,41 @@ const FORBIDDEN_SECRET_PATTERNS: ReadonlyArray<{ readonly category: string; read
   { category: "local_private_var_path", re: /\/(?:private\/)?var\/folders\/[^\s"']+/u },
 ];
 
-const SENSITIVE_FIELD_NAMES = new Set([
-  "access_token",
-  "refresh_token",
-  "id_token",
+const NORMALIZED_SENSITIVE_FIELD_NAMES = new Set([
+  "accesstoken",
+  "refreshtoken",
+  "sessiontoken",
+  "idtoken",
+  "bearertoken",
+  "authtoken",
+  "apikey",
+  "clientsecret",
   "authorization",
   "secret",
   "password",
+  "passwd",
   "token",
 ]);
+
+function isSensitiveFieldName(key: string): boolean {
+  const normalized = key.toLowerCase().replace(/[^a-z0-9]/gu, "");
+  return NORMALIZED_SENSITIVE_FIELD_NAMES.has(normalized);
+}
+
+function tryParseEmbeddedJson(value: string): unknown | undefined {
+  const trimmed = value.trim();
+  if (
+    (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+    (trimmed.startsWith("[") && trimmed.endsWith("]"))
+  ) {
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
 
 function scanValueForSanitizationViolations(
   value: unknown,
@@ -72,6 +98,11 @@ function scanValueForSanitizationViolations(
   out: SanitizationViolation[],
 ): void {
   if (typeof value === "string") {
+    const embedded = tryParseEmbeddedJson(value);
+    if (embedded !== undefined) {
+      scanValueForSanitizationViolations(embedded, `${path}<json>`, extraForbiddenTerms, out);
+      return;
+    }
     for (const pat of FORBIDDEN_SECRET_PATTERNS) {
       if (pat.re.test(value)) {
         out.push({ path, category: pat.category });
@@ -95,12 +126,7 @@ function scanValueForSanitizationViolations(
   if (typeof value === "object" && value !== null) {
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
       const childPath = `${path}.${k}`;
-      if (
-        SENSITIVE_FIELD_NAMES.has(k.toLowerCase()) &&
-        typeof v === "string" &&
-        v.trim().length > 0 &&
-        v !== "[REDACTED]"
-      ) {
+      if (isSensitiveFieldName(k) && typeof v === "string" && v.trim().length > 0 && v !== "[REDACTED]") {
         out.push({ path: childPath, category: "sensitive_token_field" });
       }
       scanValueForSanitizationViolations(v, childPath, extraForbiddenTerms, out);
@@ -109,8 +135,8 @@ function scanValueForSanitizationViolations(
 }
 
 /**
- * Audits a parsed fixture object or JSON string for secrets, tokens, emails, local paths, and operator names.
- * Reports ONLY `{ path, category }` — NEVER echoes matched secret or PII values.
+ * Audits a parsed fixture object or JSON string (including nested JSON strings) for secrets, tokens,
+ * emails, local paths, and operator names. Reports ONLY `{ path, category }` — NEVER echoes values.
  */
 export function findFixtureSanitizationViolations(
   input: unknown,
@@ -137,7 +163,10 @@ function collectLocalOperatorTerms(): ReadonlyArray<string> {
     if (!t || t.length < 3) return;
     terms.add(t);
     for (const part of t.split(/[\s._@/-]+/u)) {
-      if (part.length >= 4 && !["gmail", "mail", "example", "local", "users", "admin", "root"].includes(part.toLowerCase())) {
+      if (
+        part.length >= 4 &&
+        !["gmail", "mail", "example", "local", "users", "admin", "root"].includes(part.toLowerCase())
+      ) {
         terms.add(part);
       }
     }
@@ -184,7 +213,7 @@ export class FixtureSanitizer {
     return mapped;
   }
 
-  sanitizeString(input: string): string {
+  sanitizePlainString(input: string): string {
     let out = input;
 
     for (const p of this.extraPaths) {
@@ -199,7 +228,7 @@ export class FixtureSanitizer {
       (_m, envId: string, encodedTid: string) => {
         const mappedEnv = this.mapToken("env", envId, (n) => `fixture-env-${n}`);
         const decodedTid = decodeURIComponent(encodedTid);
-        const mappedTid = this.sanitizeString(decodedTid);
+        const mappedTid = this.sanitizePlainString(decodedTid);
         return `https://app.t3.codes/threads/${mappedEnv}/${encodeURIComponent(mappedTid)}`;
       },
     );
@@ -207,7 +236,7 @@ export class FixtureSanitizer {
     // Run IDs: run:thread:<encoded-tid>:ordinal:<N>
     out = out.replace(/run:thread:([^:\s"']+):ordinal:(\d+)/gu, (_m, encodedTid: string, ord: string) => {
       const decodedTid = decodeURIComponent(encodedTid);
-      const mappedTid = this.sanitizeString(decodedTid);
+      const mappedTid = this.sanitizePlainString(decodedTid);
       return `run:thread:${encodeURIComponent(mappedTid)}:ordinal:${ord}`;
     });
 
@@ -269,8 +298,18 @@ export class FixtureSanitizer {
     return out;
   }
 
+  sanitizeString(input: string): string {
+    const embedded = tryParseEmbeddedJson(input);
+    if (embedded !== undefined) {
+      const sanitizedObj = this.sanitizeValue(embedded);
+      const pretty = input.includes("\n");
+      return pretty ? JSON.stringify(sanitizedObj, null, 2) : JSON.stringify(sanitizedObj);
+    }
+    return this.sanitizePlainString(input);
+  }
+
   sanitizeValue(value: unknown, keyName?: string): unknown {
-    if (keyName && SENSITIVE_FIELD_NAMES.has(keyName.toLowerCase()) && typeof value === "string" && value.length > 0) {
+    if (keyName && isSensitiveFieldName(keyName) && typeof value === "string" && value.length > 0) {
       return "[REDACTED]";
     }
     if (typeof value === "string") {
@@ -335,35 +374,75 @@ function sanitizeProjectRecord(
 
 function sanitizeThreadReadStructured(readResponse: Record<string, unknown>): Record<string, unknown> {
   if (!Array.isArray(readResponse.items)) return readResponse;
-  const filtered = (readResponse.items as Array<Record<string, unknown>>)
-    .filter((item) => typeof item === "object" && item !== null && item.type !== "system_notice")
-    .map((item) => {
-      if (item.type === "assistant_message" && typeof item.text === "string" && item.text.length > 0) {
-        return {
-          ...item,
-          text: item.textTruncated === true ? "Submitted structured" : "Submitted structured output.",
-        };
-      }
-      return item;
-    });
-  return { ...readResponse, items: filtered };
+  const sanitized = (readResponse.items as Array<Record<string, unknown>>).map((item) => {
+    if (typeof item !== "object" || item === null) return item;
+    if (item.type === "system_notice") {
+      const origLen = typeof item.text === "string" ? item.text.length : 24;
+      const base = "Sanitized system notice. ";
+      const text =
+        item.textTruncated === true
+          ? base.repeat(Math.ceil(origLen / base.length)).slice(0, origLen)
+          : "Sanitized system notice.";
+      return {
+        ...item,
+        title: typeof item.title === "string" ? "MCP notice" : null,
+        text,
+      };
+    }
+    if (item.type === "assistant_message" && typeof item.text === "string" && item.text.length > 0) {
+      const origLen = item.text.length;
+      const base = "Submitted structured output. ";
+      return {
+        ...item,
+        text:
+          item.textTruncated === true
+            ? base.repeat(Math.ceil(origLen / base.length)).slice(0, origLen)
+            : "Submitted structured output.",
+      };
+    }
+    return item;
+  });
+  return { ...readResponse, items: sanitized };
 }
 
-function makeMcpResultEnvelope(
+/**
+ * Preserves the exact observed MCP result envelope (including any extra/unknown fields and every
+ * content block), sanitizing every field in place rather than rebuilding a synthetic envelope.
+ */
+export function sanitizeObservedEnvelope(
   rawEnvelope: Record<string, unknown>,
-  sanitizedStructured: Record<string, unknown>,
+  sanitizer: FixtureSanitizer,
+  transformStructured?: (structured: Record<string, unknown>) => Record<string, unknown>,
 ): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  if ("content" in rawEnvelope) {
-    out.content = [{ type: "text", text: JSON.stringify(sanitizedStructured) }];
+  const sanitizedEnvelope = sanitizer.sanitizeValue(rawEnvelope) as Record<string, unknown>;
+  if (
+    transformStructured &&
+    typeof sanitizedEnvelope.structuredContent === "object" &&
+    sanitizedEnvelope.structuredContent !== null &&
+    !Array.isArray(sanitizedEnvelope.structuredContent)
+  ) {
+    const origStructuredJson = JSON.stringify(sanitizedEnvelope.structuredContent);
+    const transformed = transformStructured(sanitizedEnvelope.structuredContent as Record<string, unknown>);
+    sanitizedEnvelope.structuredContent = transformed;
+    if (Array.isArray(sanitizedEnvelope.content)) {
+      sanitizedEnvelope.content = sanitizedEnvelope.content.map((block) => {
+        if (
+          typeof block === "object" &&
+          block !== null &&
+          !Array.isArray(block) &&
+          (block as Record<string, unknown>).type === "text" &&
+          typeof (block as Record<string, unknown>).text === "string"
+        ) {
+          const parsedBlock = tryParseEmbeddedJson((block as Record<string, unknown>).text as string);
+          if (parsedBlock !== undefined && JSON.stringify(parsedBlock) === origStructuredJson) {
+            return { ...(block as Record<string, unknown>), text: JSON.stringify(transformed) };
+          }
+        }
+        return block;
+      });
+    }
   }
-  if ("structuredContent" in rawEnvelope) {
-    out.structuredContent = sanitizedStructured;
-  }
-  if ("isError" in rawEnvelope) {
-    out.isError = Boolean(rawEnvelope.isError);
-  }
-  return out;
+  return sanitizedEnvelope;
 }
 
 interface RawToolCallResult {
@@ -401,6 +480,7 @@ class RawRecordingMcpClient {
     method: string,
     params?: Record<string, unknown>,
     isNotification = false,
+    allowJsonRpcError = false,
   ): Promise<Record<string, unknown> | null> {
     const id = isNotification ? undefined : this.nextId++;
     const payload: Record<string, unknown> = { jsonrpc: "2.0", method };
@@ -439,9 +519,9 @@ class RawRecordingMcpClient {
       rpc = JSON.parse(text) as Record<string, unknown>;
     }
     if (!rpc) throw new Error(`Empty JSON-RPC response for ${method}`);
-    if (rpc.error && typeof rpc.error === "object") {
+    if (rpc.error && typeof rpc.error === "object" && !allowJsonRpcError) {
       const err = rpc.error as { code?: number; message?: string };
-      const safeMsg = err.message ? this.sanitizer.sanitizeString(err.message) : "JSON-RPC error";
+      const safeMsg = err.message ? this.sanitizer.sanitizePlainString(err.message) : "JSON-RPC error";
       throw new Error(`JSON-RPC error (${String(err.code ?? "unknown")}) on ${method}: ${safeMsg}`);
     }
     return rpc;
@@ -472,7 +552,7 @@ class RawRecordingMcpClient {
       : undefined;
     const textBlock = content?.find((c) => c.type === "text" && typeof c.text === "string")?.text;
     if (envelope.isError === true) {
-      const safeDetail = this.sanitizer.sanitizeString(textBlock ?? "tool error");
+      const safeDetail = this.sanitizer.sanitizePlainString(textBlock ?? "tool error");
       throw new Error(`MCP tool ${name} failed: ${safeDetail}`);
     }
     const structured =
@@ -484,6 +564,14 @@ class RawRecordingMcpClient {
           ? (JSON.parse(textBlock) as Record<string, unknown>)
           : {};
     return { envelope, structured };
+  }
+
+  async callToolExpectRpcError(name: string, args: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
+    const rpc = await this.postRaw("tools/call", { name, arguments: args }, false, true);
+    if (!rpc || typeof rpc.error !== "object" || rpc.error === null) {
+      throw new Error(`Expected JSON-RPC error for ${name} on external MCP client.`);
+    }
+    return { error: rpc.error as Record<string, unknown> };
   }
 
   async close(): Promise<void> {
@@ -508,7 +596,7 @@ export const REQUIRED_RECORDED_EXCHANGES: Readonly<Record<string, ReadonlyArray<
   t3_project_create: ["create_temp_project"],
   t3_project_delete: ["force_delete"],
   t3_project_list: ["paginated_page"],
-  t3_submit_output: ["accepted_activity_item"],
+  t3_submit_output: ["external_client_rejected", "observed_in_thread_activity"],
   t3_thread_interrupt: ["no_active_run", "active_run"],
   t3_thread_launch: ["idle", "deduplicated_replay", "active"],
   t3_thread_list: ["by_project"],
@@ -544,13 +632,19 @@ export async function recordLiveT3Fixtures(opts: RecordFixturesOptions = {}): Pr
     token = auth.token;
   }
 
-  const tmpWorkspace = mkdtempSync(join(tmpdir(), "t3-fixture-rec-"));
+  const tmpRoot = mkdtempSync(join(tmpdir(), "t3-fixture-rec-"));
+  const tmpWorkspaces = [1, 2, 3].map((n) => {
+    const dir = join(tmpRoot, `proj-${n}`);
+    mkdirSync(dir, { recursive: true });
+    return dir;
+  });
+  const tmpWorkspace = tmpWorkspaces[0]!;
   const recNonce = randomBytes(6).toString("hex");
   const cid = (suffix: string): string => `fixture-rec-${recNonce}-${suffix}`;
   const operatorTerms = collectLocalOperatorTerms();
-  const sanitizer = new FixtureSanitizer([tmpWorkspace, homedir()], operatorTerms);
+  const sanitizer = new FixtureSanitizer([...tmpWorkspaces, tmpRoot, homedir()], operatorTerms);
   const client = new RawRecordingMcpClient(rt.mcpUrl, token, sanitizer);
-  let createdProjectId: string | undefined;
+  const createdProjectIds: string[] = [];
 
   const toolSchemas = new Map<string, { inputSchema?: Record<string, unknown>; outputSchema?: Record<string, unknown> }>();
   const toolExchanges = new Map<string, RecordedExchange[]>();
@@ -572,6 +666,8 @@ export async function recordLiveT3Fixtures(opts: RecordFixturesOptions = {}): Pr
     addExchange("initialize", {
       name: "handshake",
       description: "MCP initialize handshake",
+      source: "wire",
+      responseKind: "result",
       request: { method: "initialize", params: sanitizer.sanitizeValue(init.request) as Record<string, unknown> },
       response: sanitizer.sanitizeValue(init.response) as Record<string, unknown>,
     });
@@ -593,21 +689,25 @@ export async function recordLiveT3Fixtures(opts: RecordFixturesOptions = {}): Pr
     // 2. orchestrator_capabilities
     const capsReq = {};
     const capsRaw = await client.callToolRaw("orchestrator_capabilities", capsReq);
-    const capsSanitized = sanitizer.sanitizeValue(capsRaw.structured) as Record<string, unknown>;
     addExchange("orchestrator_capabilities", {
       name: "default",
       description: "Live orchestrator_capabilities discovery response",
+      source: "wire",
+      responseKind: "result",
       request: { method: "tools/call", params: { name: "orchestrator_capabilities", arguments: capsReq } },
-      response: makeMcpResultEnvelope(capsRaw.envelope, capsSanitized),
+      response: sanitizeObservedEnvelope(capsRaw.envelope, sanitizer),
     });
 
-    // 3. t3_project_create
+    // 3. t3_project_create (create 3 controlled projects so pagination works even on an empty T3 installation)
     const createProjArgs = { title: "t3-fixture-project", workspaceRoot: tmpWorkspace };
     const createdProjRaw = await client.callToolRaw("t3_project_create", createProjArgs);
-    createdProjectId = String(createdProjRaw.structured.id);
+    const createdProjectId = String(createdProjRaw.structured.id);
+    createdProjectIds.push(createdProjectId);
     addExchange("t3_project_create", {
       name: "create_temp_project",
       description: "Register a temporary workspace project for isolated checkers",
+      source: "wire",
+      responseKind: "result",
       request: {
         method: "tools/call",
         params: {
@@ -615,29 +715,41 @@ export async function recordLiveT3Fixtures(opts: RecordFixturesOptions = {}): Pr
           arguments: sanitizer.sanitizeValue(createProjArgs) as Record<string, unknown>,
         },
       },
-      response: makeMcpResultEnvelope(
-        createdProjRaw.envelope,
-        sanitizer.sanitizeValue(createdProjRaw.structured) as Record<string, unknown>,
-      ),
+      response: sanitizeObservedEnvelope(createdProjRaw.envelope, sanitizer),
     });
 
-    // 4. t3_project_list
+    for (let i = 1; i < tmpWorkspaces.length; i += 1) {
+      const extraProj = await client.callToolRaw("t3_project_create", {
+        title: `t3-fixture-page-project-${i + 1}`,
+        workspaceRoot: tmpWorkspaces[i]!,
+      });
+      createdProjectIds.push(String(extraProj.structured.id));
+    }
+
+    // 4. t3_project_list (guaranteed >= 3 projects so limit: 2 returns 2 rows and non-null nextCursor: 2)
     const listProjArgs = { limit: 2 };
     const listProjRaw = await client.callToolRaw("t3_project_list", listProjArgs);
-    const sanitizedProjList: Record<string, unknown> = {
-      projects: Array.isArray(listProjRaw.structured.projects)
-        ? (listProjRaw.structured.projects as Array<Record<string, unknown>>).map((p, idx) =>
-            sanitizeProjectRecord(p, idx + 1, sanitizer),
-          )
-        : [],
-      nextCursor: listProjRaw.structured.nextCursor ?? null,
-    };
     addExchange("t3_project_list", {
       name: "paginated_page",
-      description: "Paginated t3_project_list response",
+      description: "Paginated t3_project_list response (with >= 3 controlled projects guaranteeing nextCursor=2)",
+      source: "wire",
+      responseKind: "result",
       request: { method: "tools/call", params: { name: "t3_project_list", arguments: listProjArgs } },
-      response: makeMcpResultEnvelope(listProjRaw.envelope, sanitizedProjList),
+      response: sanitizeObservedEnvelope(listProjRaw.envelope, sanitizer, (structured) => ({
+        ...structured,
+        projects: Array.isArray(structured.projects)
+          ? (structured.projects as Array<Record<string, unknown>>).map((p, idx) =>
+              sanitizeProjectRecord(p, idx + 1, sanitizer),
+            )
+          : [],
+      })),
     });
+
+    // Clean up the 2 extra pagination helper projects immediately
+    while (createdProjectIds.length > 1) {
+      const extraId = createdProjectIds.pop()!;
+      await client.callToolRaw("t3_project_delete", { projectId: extraId, force: true });
+    }
 
     // 5. t3_thread_launch (idle + deduplicated replay)
     const idleLaunchArgs = {
@@ -653,28 +765,26 @@ export async function recordLiveT3Fixtures(opts: RecordFixturesOptions = {}): Pr
     addExchange("t3_thread_launch", {
       name: "idle",
       description: "Launch an idle thread without an initial message",
+      source: "wire",
+      responseKind: "result",
       request: {
         method: "tools/call",
         params: { name: "t3_thread_launch", arguments: sanitizer.sanitizeValue(idleLaunchArgs) as Record<string, unknown> },
       },
-      response: makeMcpResultEnvelope(
-        idleLaunchRaw.envelope,
-        sanitizer.sanitizeValue(idleLaunchRaw.structured) as Record<string, unknown>,
-      ),
+      response: sanitizeObservedEnvelope(idleLaunchRaw.envelope, sanitizer),
     });
 
     const idleDedupRaw = await client.callToolRaw("t3_thread_launch", idleLaunchArgs);
     addExchange("t3_thread_launch", {
       name: "deduplicated_replay",
       description: "Replaying t3_thread_launch with the same clientRequestId returns the same shape (no deduplicated field)",
+      source: "wire",
+      responseKind: "result",
       request: {
         method: "tools/call",
         params: { name: "t3_thread_launch", arguments: sanitizer.sanitizeValue(idleLaunchArgs) as Record<string, unknown> },
       },
-      response: makeMcpResultEnvelope(
-        idleDedupRaw.envelope,
-        sanitizer.sanitizeValue(idleDedupRaw.structured) as Record<string, unknown>,
-      ),
+      response: sanitizeObservedEnvelope(idleDedupRaw.envelope, sanitizer),
     });
 
     // 6. t3_thread_wait (idle), t3_thread_interrupt (no_active_run), t3_pending_request (list empty)
@@ -683,14 +793,13 @@ export async function recordLiveT3Fixtures(opts: RecordFixturesOptions = {}): Pr
     addExchange("t3_thread_wait", {
       name: "idle",
       description: "Waiting on an idle thread returns immediately with status=idle and runId=null",
+      source: "wire",
+      responseKind: "result",
       request: {
         method: "tools/call",
         params: { name: "t3_thread_wait", arguments: sanitizer.sanitizeValue(idleWaitArgs) as Record<string, unknown> },
       },
-      response: makeMcpResultEnvelope(
-        idleWaitRaw.envelope,
-        sanitizer.sanitizeValue(idleWaitRaw.structured) as Record<string, unknown>,
-      ),
+      response: sanitizeObservedEnvelope(idleWaitRaw.envelope, sanitizer),
     });
 
     const idleInterruptArgs = { threadId: idleThreadId, stop: true, reason: "fixture idle interrupt" };
@@ -698,6 +807,8 @@ export async function recordLiveT3Fixtures(opts: RecordFixturesOptions = {}): Pr
     addExchange("t3_thread_interrupt", {
       name: "no_active_run",
       description: "Interrupting an idle thread returns status=no_active_run and runId=null",
+      source: "wire",
+      responseKind: "result",
       request: {
         method: "tools/call",
         params: {
@@ -705,10 +816,7 @@ export async function recordLiveT3Fixtures(opts: RecordFixturesOptions = {}): Pr
           arguments: sanitizer.sanitizeValue(idleInterruptArgs) as Record<string, unknown>,
         },
       },
-      response: makeMcpResultEnvelope(
-        idleInterruptRaw.envelope,
-        sanitizer.sanitizeValue(idleInterruptRaw.structured) as Record<string, unknown>,
-      ),
+      response: sanitizeObservedEnvelope(idleInterruptRaw.envelope, sanitizer),
     });
 
     const emptyPendingArgs = { action: "list", threadId: idleThreadId };
@@ -716,6 +824,8 @@ export async function recordLiveT3Fixtures(opts: RecordFixturesOptions = {}): Pr
     addExchange("t3_pending_request", {
       name: "list_empty",
       description: "Listing pending requests on a thread with none returns empty requestIds array",
+      source: "wire",
+      responseKind: "result",
       request: {
         method: "tools/call",
         params: {
@@ -723,10 +833,7 @@ export async function recordLiveT3Fixtures(opts: RecordFixturesOptions = {}): Pr
           arguments: sanitizer.sanitizeValue(emptyPendingArgs) as Record<string, unknown>,
         },
       },
-      response: makeMcpResultEnvelope(
-        emptyPendingRaw.envelope,
-        sanitizer.sanitizeValue(emptyPendingRaw.structured) as Record<string, unknown>,
-      ),
+      response: sanitizeObservedEnvelope(emptyPendingRaw.envelope, sanitizer),
     });
 
     // 7. Active launch with outputSchema -> wait timed_out -> wait completed with t3_submit_output
@@ -756,6 +863,8 @@ export async function recordLiveT3Fixtures(opts: RecordFixturesOptions = {}): Pr
     addExchange("t3_thread_launch", {
       name: "active",
       description: "Launch an active thread with message, modelSelection options, and outputSchema",
+      source: "wire",
+      responseKind: "result",
       request: {
         method: "tools/call",
         params: {
@@ -763,10 +872,7 @@ export async function recordLiveT3Fixtures(opts: RecordFixturesOptions = {}): Pr
           arguments: sanitizer.sanitizeValue(activeLaunchArgs) as Record<string, unknown>,
         },
       },
-      response: makeMcpResultEnvelope(
-        activeLaunchRaw.envelope,
-        sanitizer.sanitizeValue(activeLaunchRaw.structured) as Record<string, unknown>,
-      ),
+      response: sanitizeObservedEnvelope(activeLaunchRaw.envelope, sanitizer),
     });
 
     const shortWaitArgs = { threadId: activeThreadId, runId: activeRunId, untilOutput: true, timeoutMs: 25 };
@@ -777,6 +883,8 @@ export async function recordLiveT3Fixtures(opts: RecordFixturesOptions = {}): Pr
       addExchange("t3_thread_wait", {
         name: "timed_out",
         description: "Short t3_thread_wait while run is active returns timedOut=true without output field",
+        source: "wire",
+        responseKind: "result",
         request: {
           method: "tools/call",
           params: {
@@ -784,10 +892,7 @@ export async function recordLiveT3Fixtures(opts: RecordFixturesOptions = {}): Pr
             arguments: sanitizer.sanitizeValue(shortWaitArgs) as Record<string, unknown>,
           },
         },
-        response: makeMcpResultEnvelope(
-          shortWaitRaw.envelope,
-          sanitizer.sanitizeValue(shortWaitRaw.structured) as Record<string, unknown>,
-        ),
+        response: sanitizeObservedEnvelope(shortWaitRaw.envelope, sanitizer),
       });
       doneWaitArgs = { threadId: activeThreadId, runId: activeRunId, untilOutput: true, timeoutMs: 15_000 };
       for (let i = 0; i < 12 && doneWaitRaw.structured.timedOut === true; i += 1) {
@@ -804,6 +909,8 @@ export async function recordLiveT3Fixtures(opts: RecordFixturesOptions = {}): Pr
     addExchange("t3_thread_wait", {
       name: "completed_with_output",
       description: "Completed t3_thread_wait with structured output submitted via t3_submit_output",
+      source: "wire",
+      responseKind: "result",
       request: {
         method: "tools/call",
         params: {
@@ -811,10 +918,7 @@ export async function recordLiveT3Fixtures(opts: RecordFixturesOptions = {}): Pr
           arguments: sanitizer.sanitizeValue(doneWaitArgs) as Record<string, unknown>,
         },
       },
-      response: makeMcpResultEnvelope(
-        doneWaitRaw.envelope,
-        sanitizer.sanitizeValue(doneWaitRaw.structured) as Record<string, unknown>,
-      ),
+      response: sanitizeObservedEnvelope(doneWaitRaw.envelope, sanitizer),
     });
 
     // 8. t3_thread_read (messages, activity afterPosition, default, beforePosition, itemId+textOffset)
@@ -823,14 +927,13 @@ export async function recordLiveT3Fixtures(opts: RecordFixturesOptions = {}): Pr
     addExchange("t3_thread_read", {
       name: "messages_default",
       description: "t3_thread_read view=messages returns nested thread, recentRuns, items, nextPosition, hasMore, earlierPosition",
+      source: "wire",
+      responseKind: "result",
       request: {
         method: "tools/call",
         params: { name: "t3_thread_read", arguments: sanitizer.sanitizeValue(msgReadArgs) as Record<string, unknown> },
       },
-      response: makeMcpResultEnvelope(
-        msgReadRaw.envelope,
-        sanitizeThreadReadStructured(sanitizer.sanitizeValue(msgReadRaw.structured) as Record<string, unknown>),
-      ),
+      response: sanitizeObservedEnvelope(msgReadRaw.envelope, sanitizer, sanitizeThreadReadStructured),
     });
 
     const actAfterArgs = { threadId: activeThreadId, view: "activity", afterPosition: -1, limit: 2 };
@@ -838,14 +941,13 @@ export async function recordLiveT3Fixtures(opts: RecordFixturesOptions = {}): Pr
     addExchange("t3_thread_read", {
       name: "activity_after_position",
       description: "t3_thread_read view=activity with afterPosition=-1 paginates forward ascending",
+      source: "wire",
+      responseKind: "result",
       request: {
         method: "tools/call",
         params: { name: "t3_thread_read", arguments: sanitizer.sanitizeValue(actAfterArgs) as Record<string, unknown> },
       },
-      response: makeMcpResultEnvelope(
-        actAfterRaw.envelope,
-        sanitizeThreadReadStructured(sanitizer.sanitizeValue(actAfterRaw.structured) as Record<string, unknown>),
-      ),
+      response: sanitizeObservedEnvelope(actAfterRaw.envelope, sanitizer, sanitizeThreadReadStructured),
     });
 
     const actDefaultArgs = { threadId: activeThreadId, view: "activity", limit: 2, maxCharsPerItem: 20 };
@@ -853,30 +955,35 @@ export async function recordLiveT3Fixtures(opts: RecordFixturesOptions = {}): Pr
     addExchange("t3_thread_read", {
       name: "activity_default",
       description: "t3_thread_read view=activity default returns newest window ascending with earlierPosition and truncation",
+      source: "wire",
+      responseKind: "result",
       request: {
         method: "tools/call",
         params: { name: "t3_thread_read", arguments: sanitizer.sanitizeValue(actDefaultArgs) as Record<string, unknown> },
       },
-      response: makeMcpResultEnvelope(
-        actDefaultRaw.envelope,
-        sanitizeThreadReadStructured(sanitizer.sanitizeValue(actDefaultRaw.structured) as Record<string, unknown>),
-      ),
+      response: sanitizeObservedEnvelope(actDefaultRaw.envelope, sanitizer, sanitizeThreadReadStructured),
     });
 
-    const earlierPos = typeof actDefaultRaw.structured.earlierPosition === "number" ? actDefaultRaw.structured.earlierPosition : 2;
-    const actBeforeArgs = { threadId: activeThreadId, view: "activity", beforePosition: earlierPos, limit: 10 };
+    const earlierPos =
+      typeof actDefaultRaw.structured.earlierPosition === "number" ? actDefaultRaw.structured.earlierPosition : 2;
+    const actBeforeArgs = {
+      threadId: activeThreadId,
+      view: "activity",
+      beforePosition: earlierPos,
+      limit: 10,
+      maxCharsPerItem: 20_000,
+    };
     const actBeforeRaw = await client.callToolRaw("t3_thread_read", actBeforeArgs);
     addExchange("t3_thread_read", {
       name: "activity_before_position",
       description: "t3_thread_read view=activity with beforePosition paginates backward",
+      source: "wire",
+      responseKind: "result",
       request: {
         method: "tools/call",
         params: { name: "t3_thread_read", arguments: sanitizer.sanitizeValue(actBeforeArgs) as Record<string, unknown> },
       },
-      response: makeMcpResultEnvelope(
-        actBeforeRaw.envelope,
-        sanitizeThreadReadStructured(sanitizer.sanitizeValue(actBeforeRaw.structured) as Record<string, unknown>),
-      ),
+      response: sanitizeObservedEnvelope(actBeforeRaw.envelope, sanitizer, sanitizeThreadReadStructured),
     });
 
     const fullActRaw = await client.callToolRaw("t3_thread_read", {
@@ -907,40 +1014,43 @@ export async function recordLiveT3Fixtures(opts: RecordFixturesOptions = {}): Pr
     addExchange("t3_thread_read", {
       name: "activity_item_continuation",
       description: "t3_thread_read with itemId + textOffset returns standard envelope with single-element items array (no top-level item/text)",
+      source: "wire",
+      responseKind: "result",
       request: {
         method: "tools/call",
         params: { name: "t3_thread_read", arguments: sanitizer.sanitizeValue(contArgs) as Record<string, unknown> },
       },
-      response: makeMcpResultEnvelope(
-        contRaw.envelope,
-        sanitizeThreadReadStructured(sanitizer.sanitizeValue(contRaw.structured) as Record<string, unknown>),
-      ),
+      response: sanitizeObservedEnvelope(contRaw.envelope, sanitizer, sanitizeThreadReadStructured),
     });
 
-    // 9. t3_submit_output (in-thread call contract captured from real dynamic_tool item + wait output)
+    // 9. t3_submit_output:
+    //    (a) real wire response when external MCP client calls t3_submit_output (-32601 tool not found)
+    //    (b) clearly labelled activity_observed evidence captured from real in-thread dynamic_tool item + wait output
+    const extSubmitArgs = { json: '{"ok":true}' };
+    const extSubmitErr = await client.callToolExpectRpcError("t3_submit_output", extSubmitArgs);
+    addExchange("t3_submit_output", {
+      name: "external_client_rejected",
+      description: "External MCP client calling in-thread-only t3_submit_output receives JSON-RPC -32602 error",
+      source: "wire",
+      responseKind: "jsonrpc_error",
+      request: {
+        method: "tools/call",
+        params: { name: "t3_submit_output", arguments: extSubmitArgs },
+      },
+      response: sanitizer.sanitizeValue(extSubmitErr) as Record<string, unknown>,
+    });
+
     const sanitizedSubmitItem = sanitizer.sanitizeValue(submitItem) as Record<string, unknown>;
     const sanitizedSubmitPayload = JSON.parse(String(sanitizedSubmitItem.text)) as {
       toolName: string;
       input: Record<string, unknown>;
       output: Record<string, unknown>;
     };
-    toolSchemas.set("t3_submit_output", {
-      inputSchema: {
-        type: "object",
-        properties: { json: { type: "string" } },
-        required: ["json"],
-        additionalProperties: false,
-      },
-      outputSchema: {
-        type: "object",
-        properties: { runId: { type: "string" } },
-        required: ["runId"],
-        additionalProperties: true,
-      },
-    });
     addExchange("t3_submit_output", {
-      name: "accepted_activity_item",
-      description: "In-thread t3_submit_output call returns { runId } envelope, records dynamic_tool activity item, and sets t3_thread_wait.output",
+      name: "observed_in_thread_activity",
+      description: "Observed in-thread t3_submit_output dynamic_tool activity item and resulting t3_thread_wait.output (activity-derived, not synthesized wire envelope)",
+      source: "activity_observed",
+      responseKind: "activity_observed",
       request: {
         method: "tools/call",
         params: {
@@ -949,11 +1059,7 @@ export async function recordLiveT3Fixtures(opts: RecordFixturesOptions = {}): Pr
         },
       },
       response: {
-        content: [{ type: "text", text: JSON.stringify(sanitizedSubmitPayload.output) }],
-        structuredContent: sanitizedSubmitPayload.output,
-        isError: false,
-      },
-      observed: {
+        toolOutput: sanitizedSubmitPayload.output,
         activityItem: sanitizedSubmitItem,
         parsedText: sanitizedSubmitPayload,
         waitOutput: sanitizer.sanitizeValue(doneWaitRaw.structured.output) as Record<string, unknown>,
@@ -972,28 +1078,26 @@ export async function recordLiveT3Fixtures(opts: RecordFixturesOptions = {}): Pr
     addExchange("t3_thread_send", {
       name: "queue",
       description: "Queueing a follow-up turn returns threadId, link, messageId, runId, status, delivery",
+      source: "wire",
+      responseKind: "result",
       request: {
         method: "tools/call",
         params: { name: "t3_thread_send", arguments: sanitizer.sanitizeValue(sendArgs) as Record<string, unknown> },
       },
-      response: makeMcpResultEnvelope(
-        sendRaw.envelope,
-        sanitizer.sanitizeValue(sendRaw.structured) as Record<string, unknown>,
-      ),
+      response: sanitizeObservedEnvelope(sendRaw.envelope, sanitizer),
     });
 
     const sendDedupRaw = await client.callToolRaw("t3_thread_send", sendArgs);
     addExchange("t3_thread_send", {
       name: "deduplicated_replay",
       description: "Replaying t3_thread_send with the same clientRequestId returns the same shape (no deduplicated field)",
+      source: "wire",
+      responseKind: "result",
       request: {
         method: "tools/call",
         params: { name: "t3_thread_send", arguments: sanitizer.sanitizeValue(sendArgs) as Record<string, unknown> },
       },
-      response: makeMcpResultEnvelope(
-        sendDedupRaw.envelope,
-        sanitizer.sanitizeValue(sendDedupRaw.structured) as Record<string, unknown>,
-      ),
+      response: sanitizeObservedEnvelope(sendDedupRaw.envelope, sanitizer),
     });
 
     // 11. t3_thread_list (by project)
@@ -1002,6 +1106,8 @@ export async function recordLiveT3Fixtures(opts: RecordFixturesOptions = {}): Pr
     addExchange("t3_thread_list", {
       name: "by_project",
       description: "t3_thread_list scoped to a projectId",
+      source: "wire",
+      responseKind: "result",
       request: {
         method: "tools/call",
         params: {
@@ -1009,10 +1115,7 @@ export async function recordLiveT3Fixtures(opts: RecordFixturesOptions = {}): Pr
           arguments: sanitizer.sanitizeValue(listThreadsArgs) as Record<string, unknown>,
         },
       },
-      response: makeMcpResultEnvelope(
-        listThreadsRaw.envelope,
-        sanitizer.sanitizeValue(listThreadsRaw.structured) as Record<string, unknown>,
-      ),
+      response: sanitizeObservedEnvelope(listThreadsRaw.envelope, sanitizer),
     });
 
     // 12. Pending user question via ask_question (captures t3_pending_request list/read + waiting activity + active interrupt + fallback timed_out if needed)
@@ -1031,7 +1134,6 @@ export async function recordLiveT3Fixtures(opts: RecordFixturesOptions = {}): Pr
     });
     const qThreadId = String(qLaunchRaw.structured.threadId);
     const qRunId = String(qLaunchRaw.structured.runId);
-    // If active thread finished before 25ms wait timed out, capture timed_out cleanly on this running thread with its exact request.
     if (!(toolExchanges.get("t3_thread_wait") ?? []).some((e) => e.name === "timed_out")) {
       const qShortWaitArgs = { threadId: qThreadId, runId: qRunId, untilOutput: false, timeoutMs: 25 };
       const qShortWaitRaw = await client.callToolRaw("t3_thread_wait", qShortWaitArgs);
@@ -1039,6 +1141,8 @@ export async function recordLiveT3Fixtures(opts: RecordFixturesOptions = {}): Pr
         addExchange("t3_thread_wait", {
           name: "timed_out",
           description: "Short t3_thread_wait while run is active returns timedOut=true without output field",
+          source: "wire",
+          responseKind: "result",
           request: {
             method: "tools/call",
             params: {
@@ -1046,10 +1150,7 @@ export async function recordLiveT3Fixtures(opts: RecordFixturesOptions = {}): Pr
               arguments: sanitizer.sanitizeValue(qShortWaitArgs) as Record<string, unknown>,
             },
           },
-          response: makeMcpResultEnvelope(
-            qShortWaitRaw.envelope,
-            sanitizer.sanitizeValue(qShortWaitRaw.structured) as Record<string, unknown>,
-          ),
+          response: sanitizeObservedEnvelope(qShortWaitRaw.envelope, sanitizer),
         });
       }
     }
@@ -1062,6 +1163,8 @@ export async function recordLiveT3Fixtures(opts: RecordFixturesOptions = {}): Pr
         addExchange("t3_pending_request", {
           name: "list_non_empty",
           description: "Listing pending requests while a user question is active",
+          source: "wire",
+          responseKind: "result",
           request: {
             method: "tools/call",
             params: {
@@ -1069,16 +1172,15 @@ export async function recordLiveT3Fixtures(opts: RecordFixturesOptions = {}): Pr
               arguments: sanitizer.sanitizeValue(pListArgs) as Record<string, unknown>,
             },
           },
-          response: makeMcpResultEnvelope(
-            pListRaw.envelope,
-            sanitizer.sanitizeValue(pListRaw.structured) as Record<string, unknown>,
-          ),
+          response: sanitizeObservedEnvelope(pListRaw.envelope, sanitizer),
         });
         const pReadArgs = { action: "read", threadId: qThreadId, requestId: ids[0]! };
         const pReadRaw = await client.callToolRaw("t3_pending_request", pReadArgs);
         addExchange("t3_pending_request", {
           name: "read",
           description: "Reading a pending user question returns requestId and questions array",
+          source: "wire",
+          responseKind: "result",
           request: {
             method: "tools/call",
             params: {
@@ -1086,16 +1188,15 @@ export async function recordLiveT3Fixtures(opts: RecordFixturesOptions = {}): Pr
               arguments: sanitizer.sanitizeValue(pReadArgs) as Record<string, unknown>,
             },
           },
-          response: makeMcpResultEnvelope(
-            pReadRaw.envelope,
-            sanitizer.sanitizeValue(pReadRaw.structured) as Record<string, unknown>,
-          ),
+          response: sanitizeObservedEnvelope(pReadRaw.envelope, sanitizer),
         });
         const waitingActArgs = { threadId: qThreadId, view: "activity", limit: 10 };
         const waitingActRaw = await client.callToolRaw("t3_thread_read", waitingActArgs);
         addExchange("t3_thread_read", {
           name: "activity_waiting_request",
           description: "t3_thread_read view=activity while thread has pendingRequestCount=1 and user_input_request item",
+          source: "wire",
+          responseKind: "result",
           request: {
             method: "tools/call",
             params: {
@@ -1103,10 +1204,7 @@ export async function recordLiveT3Fixtures(opts: RecordFixturesOptions = {}): Pr
               arguments: sanitizer.sanitizeValue(waitingActArgs) as Record<string, unknown>,
             },
           },
-          response: makeMcpResultEnvelope(
-            waitingActRaw.envelope,
-            sanitizeThreadReadStructured(sanitizer.sanitizeValue(waitingActRaw.structured) as Record<string, unknown>),
-          ),
+          response: sanitizeObservedEnvelope(waitingActRaw.envelope, sanitizer, sanitizeThreadReadStructured),
         });
         const activeIntArgs = {
           threadId: qThreadId,
@@ -1118,6 +1216,8 @@ export async function recordLiveT3Fixtures(opts: RecordFixturesOptions = {}): Pr
         addExchange("t3_thread_interrupt", {
           name: "active_run",
           description: "Interrupting an active thread returns status=interrupt_requested and non-null runId",
+          source: "wire",
+          responseKind: "result",
           request: {
             method: "tools/call",
             params: {
@@ -1125,10 +1225,7 @@ export async function recordLiveT3Fixtures(opts: RecordFixturesOptions = {}): Pr
               arguments: sanitizer.sanitizeValue(activeIntArgs) as Record<string, unknown>,
             },
           },
-          response: makeMcpResultEnvelope(
-            activeIntRaw.envelope,
-            sanitizer.sanitizeValue(activeIntRaw.structured) as Record<string, unknown>,
-          ),
+          response: sanitizeObservedEnvelope(activeIntRaw.envelope, sanitizer),
         });
         capturedPending = true;
         break;
@@ -1143,18 +1240,17 @@ export async function recordLiveT3Fixtures(opts: RecordFixturesOptions = {}): Pr
     // 13. t3_project_delete
     const delArgs = { projectId: createdProjectId, force: true };
     const delRaw = await client.callToolRaw("t3_project_delete", delArgs);
-    createdProjectId = undefined;
+    createdProjectIds.length = 0;
     addExchange("t3_project_delete", {
       name: "force_delete",
       description: "Deleting a temporary project returns the full project record with non-null deletedAt",
+      source: "wire",
+      responseKind: "result",
       request: {
         method: "tools/call",
         params: { name: "t3_project_delete", arguments: sanitizer.sanitizeValue(delArgs) as Record<string, unknown> },
       },
-      response: makeMcpResultEnvelope(
-        delRaw.envelope,
-        sanitizer.sanitizeValue(delRaw.structured) as Record<string, unknown>,
-      ),
+      response: sanitizeObservedEnvelope(delRaw.envelope, sanitizer),
     });
 
     // Validate completeness + zero sanitization violations for EVERY fixture BEFORE writing any file to disk
@@ -1192,21 +1288,21 @@ export async function recordLiveT3Fixtures(opts: RecordFixturesOptions = {}): Pr
     };
     stagedFiles.set("manifest.json", `${JSON.stringify(manifest, null, 2)}\n`);
 
-    // Atomic-per-set write only after ALL fixtures passed completeness & sanitization checks
     mkdirSync(outDir, { recursive: true });
     for (const [filename, content] of stagedFiles) {
       writeFileSync(join(outDir, filename), content, "utf8");
     }
     return manifest;
   } finally {
-    if (createdProjectId) {
+    while (createdProjectIds.length > 0) {
+      const pid = createdProjectIds.pop()!;
       try {
-        await client.callToolRaw("t3_project_delete", { projectId: createdProjectId, force: true });
+        await client.callToolRaw("t3_project_delete", { projectId: pid, force: true });
       } catch {
         // best effort cleanup
       }
     }
-    rmSync(tmpWorkspace, { recursive: true, force: true });
+    rmSync(tmpRoot, { recursive: true, force: true });
     await client.close();
   }
 }

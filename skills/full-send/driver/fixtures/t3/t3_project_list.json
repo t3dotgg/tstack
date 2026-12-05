@@ -548,7 +548,9 @@
   "exchanges": [
     {
       "name": "paginated_page",
-      "description": "Paginated t3_project_list response",
+      "description": "Paginated t3_project_list response (with >= 3 controlled projects guaranteeing nextCursor=2)",
+      "source": "wire",
+      "responseKind": "result",
       "request": {
         "method": "tools/call",
         "params": {
