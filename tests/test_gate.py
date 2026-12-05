@@ -2954,7 +2954,12 @@ class GateTests(unittest.TestCase):
         receipts_anc = [json.loads(l) for l in (f.work / '.git' / 'tstack-gate' / 'feature' / 'receipts.jsonl').read_text().splitlines()]
         e2e_rec_anc = [r for r in receipts_anc if r['kind'] == 'e2e'][-1]
         self.assertEqual(e2e_rec_anc['match_mode'], 'frozen_commit_ancestor')
-        self.assertIn('skills/full-send/SKILL.md', e2e_rec_anc['tree_mismatch_reason'])
+        self.assertEqual(
+            e2e_rec_anc['tree_mismatch_reason'],
+            f'skills/full-send/ tree differed ({expected_driver_tree[:12]} vs {expected_anc_head_tree[:12]}) '
+            'due to non-driver changes (skills/full-send/SKILL.md); verified frozen driver commit '
+            f'{driver_commit[:12]} is an ancestor of {anc_head[:12]} with no skills/full-send/driver/ changes since',
+        )
         self.assertEqual(e2e_rec_anc['driver_tree_sha'], expected_driver_tree)
         self.assertEqual(e2e_rec_anc['head_tree_sha'], expected_anc_head_tree)
         self.assertEqual(e2e_rec_anc['driver_commit_sha'], driver_commit)
