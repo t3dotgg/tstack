@@ -4257,24 +4257,26 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
         "ap = argparse.ArgumentParser(); ap.add_argument('--seed', required=True); ap.add_argument('--attempt', required=True); ap.parse_args()",
         "print(json.dumps({'cases': []}))",
       ].join("\n");
-      // Sol F6: valid generator emits x: 1.0 (float) and oracles emit int 1 vs float 1.0 so Python comparator distinguishes them!
+      // Sol F6 + FB-4: generator emits x: 1.0 (A returns 1, B returns 1.0 -> MUST AGREE under FB-4 numeric parity)
+      // AND x: 3.0 (A returns 1, B returns True -> MUST DISAGREE because bool != int in JSON / b-stack#70)!
       const validFloatGen = [
         "import argparse, json",
         "ap = argparse.ArgumentParser(); ap.add_argument('--seed', required=True); ap.add_argument('--attempt', required=True); ap.parse_args()",
-        "print('{\"cases\":[{\"layer\":\"unit\",\"rule\":\"R1\",\"input\":{\"x\":1.0}}]}')",
+        "print('{\"cases\":[{\"layer\":\"unit\",\"rule\":\"R1\",\"input\":{\"x\":1.0}},{\"layer\":\"unit\",\"rule\":\"R1\",\"input\":{\"x\":3.0}}]}')",
       ].join("\n");
       const oracleInt = [
         "import json, sys",
         "cases = json.loads(sys.stdin.read())['cases']",
-        "print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': 1 if c['input']['x'] == 1 else 2} for c in cases]}))",
+        "print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': 1 if c['input']['x'] in (1, 3) else 2} for c in cases]}))",
       ].join("\n");
       const oracleFloat = [
         "import json, sys",
         "cases = json.loads(sys.stdin.read())['cases']",
-        "print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': 1.0 if c['input']['x'] == 1 else 2} for c in cases]}))",
+        "print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': 1.0 if c['input']['x'] == 1 else (True if c['input']['x'] == 3 else 2)} for c in cases]}))",
       ].join("\n");
 
-      // Compute Python exact disagreement ID for input {"x":1.0}, expected_a=1 (int), expected_b=1.0 (float)!
+      // Compute Python exact disagreement ID for input {"x":3.0}, expected_a=1 (int), expected_b=True (bool);
+      // 1 vs 1.0 on {"x":1.0} must produce ZERO disagreement!
       const pyIdProc = Bun.spawnSync(
         [
           "python3",
@@ -4283,15 +4285,15 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
             "import hashlib, json, sys",
             "def canon(o): return json.dumps(o, sort_keys=True, separators=(',', ':'))",
             `ma, mb = ${JSON.stringify(lock.roles.key_writer_a.model)}, ${JSON.stringify(lock.roles.key_writer_b.model)}`,
-            "inp = json.loads('{\"x\":1.0}')",
-            "p = [ma, mb, 'unit', canon(inp), 'R1', canon(1), 'R1', canon(1.0)]",
+            "inp = json.loads('{\"x\":3.0}')",
+            "p = [ma, mb, 'unit', canon(inp), 'R1', canon(1), 'R1', canon(True)]",
             "print('D-' + hashlib.sha256(canon(p).encode()).hexdigest()[:10])",
           ].join("\n"),
         ],
         { stdout: "pipe", stderr: "pipe" },
       );
       expect(pyIdProc.exitCode).toBe(0);
-      const expectedFloatDid = pyIdProc.stdout.toString("utf8").trim();
+      const expectedBoolDid = pyIdProc.stdout.toString("utf8").trim();
 
       let repairPromptA = "";
       let repairPromptB = "";
@@ -4304,8 +4306,8 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
           if (title.includes("arbiter")) {
             arbiterPromptFloat = msg;
             return {
-              rulings: [{ id: expectedFloatDid, choice: "pick_b", reason: "Float 1.0 required." }],
-              summary: "Picked float 1.0.",
+              rulings: [{ id: expectedBoolDid, choice: "pick_b", reason: "Boolean true required for x=3.0." }],
+              summary: "Picked bool true.",
             };
           }
           if (msg.includes("Protocol Validation Failure")) {
@@ -4320,7 +4322,7 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
             if (title.includes("key_writer_a")) {
               return { language: "python3", oracle_source: oracleInt, input_gen_source: validFloatGen, reason: "A keeps int" };
             }
-            return { language: "python3", oracle_source: oracleFloat, input_gen_source: validFloatGen, reason: "B keeps float" };
+            return { language: "python3", oracle_source: oracleFloat, input_gen_source: validFloatGen, reason: "B keeps bool" };
           }
           if (msg.includes("Phase 4b: Executable Oracle")) {
             if (title.includes("key_writer_a")) {
@@ -4351,14 +4353,33 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
         expect(repairPromptA).toContain(genASecret);
         expect(repairPromptB).toContain("returned zero cases");
         expect(repairPromptB).not.toContain(genASecret);
-        // Sol F6 & R2 #5: Python comparator detected 1 vs 1.0 disagreement, produced exact keytool.py ID,
-        // AND preserved distinct `1` vs `1.0` JSON literals verbatim in the arbiter prompt!
-        expect(arbiterPromptFloat).toContain(expectedFloatDid);
+        // FB-4 + Sol F6: 1 vs 1.0 agreed (NOT sent to arbiter), while 1 vs true disagreed with exact keytool.py ID
+        // AND preserved distinct `1` vs `true` + `{"x":3.0}` JSON literals verbatim in the arbiter prompt!
+        expect(arbiterPromptFloat).toContain(expectedBoolDid);
         expect(arbiterPromptFloat).toContain('"expected_a": 1,');
-        expect(arbiterPromptFloat).toMatch(/"expected_b": 1\.0(?=\r?\n\s*\})/u);
-        expect(arbiterPromptFloat).toContain('"input": {"x":1.0}');
-        expect(res.lockedSpec?.oracleResolutions).toEqual({ [expectedFloatDid]: "B" });
+        expect(arbiterPromptFloat).toMatch(/"expected_b": true(?=\r?\n\s*\})/u);
+        expect(arbiterPromptFloat).toContain('"input": {"x":3.0}');
+        expect(arbiterPromptFloat).not.toContain('"input": {"x":1.0}');
+        expect(res.lockedSpec?.oracleResolutions).toEqual({ [expectedBoolDid]: "B" });
         expect(statSync(res.lockedSpec!.resolutionsPath!).mode & 0o777).toBe(0o600);
+
+        // DT-2: verify runSubprocessWithTimeout pins deterministic Python/TZ env vars even when caller overrides differ.
+        const { runSubprocessWithTimeout } = await import("./grader.ts");
+        const envProbe = await runSubprocessWithTimeout({
+          argv: [
+            "python3",
+            "-c",
+            "import json, os; print(json.dumps({k: os.environ.get(k) for k in ['PYTHONHASHSEED','TZ','PYTHONUTF8','PYTHONDONTWRITEBYTECODE']}))",
+          ],
+          env: { PYTHONHASHSEED: "random", TZ: "America/New_York", PYTHONUTF8: "0" },
+        });
+        expect(envProbe.exitCode).toBe(0);
+        expect(JSON.parse(envProbe.stdout)).toEqual({
+          PYTHONHASHSEED: "0",
+          TZ: "UTC",
+          PYTHONUTF8: "1",
+          PYTHONDONTWRITEBYTECODE: "1",
+        });
       } finally {
         await client.close();
         fake.stop();
