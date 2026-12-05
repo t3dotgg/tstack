@@ -3153,9 +3153,17 @@ function expectedDriverRequiredSection(paths: ReadonlyArray<string>): string {
   ].join("\n");
 }
 
+/** The whole section, from its heading up to the blank line that ends it. */
+function extractDriverRequiredSection(brief: string): string {
+  const heading = `### ${DRIVER_REQUIRED_FILES_HEADING}`;
+  expect(brief.split(heading)).toHaveLength(2);
+  const start = brief.indexOf(heading);
+  const end = brief.indexOf("\n\n", start + heading.length + 2);
+  return brief.slice(start, end === -1 ? undefined : end);
+}
+
 function expectExactDriverRequiredSection(brief: string, paths: ReadonlyArray<string>): void {
-  expect(brief.split(`### ${DRIVER_REQUIRED_FILES_HEADING}`)).toHaveLength(2);
-  expect(brief).toContain(`\n\n${expectedDriverRequiredSection(paths)}\n\n`);
+  expect(extractDriverRequiredSection(brief)).toBe(expectedDriverRequiredSection(paths));
 }
 
 describe("R-P19: every disputed finding reaches the arbiter, whatever its severity", () => {
@@ -3241,7 +3249,16 @@ describe("R-P19: every disputed finding reaches the arbiter, whatever its severi
           `- Reviewer summary: ${shouldFinding.summary}`,
         ].join("\n"),
       );
-      expect(arbiterBrief).toContain(`Builder dispute for finding [S1] (${key}): ${builderReason}`);
+      const arbiterClaimsSections = arbiterBrief.split(`\n\n${EXPECTED_CLAIMS_HEADING}\n\n`);
+      expect(arbiterClaimsSections).toHaveLength(2);
+      expect(arbiterClaimsSections[1]).toBe(
+        [
+          "Verify every claim below against the verbatim request at the top of this brief and the code. Do not accept any builder claim as specification; challenge any claim that narrows, contradicts, or replaces the verbatim request.",
+          "",
+          `Builder dispute for finding [S1] (${key}): ${builderReason}`,
+          "",
+        ].join("\n"),
+      );
       // R-P18: the arbiter is told which files the driver required.
       expectExactDriverRequiredSection(arbiterBrief, ["src/memmgr.ts"]);
 

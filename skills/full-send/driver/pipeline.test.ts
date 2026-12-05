@@ -3929,8 +3929,13 @@ sys.exit(2)
         "The full-send driver required the builder to commit these files (for example the grading runner shim for the locked test entry point). They are part of the pipeline's contract, not scope the builder added on its own: never ask to delete or move them out of the change. Real defects inside them may still be reported.",
         "- `scripts/grade_runner.py`",
       ].join("\n");
-      expect(reviewerBriefs[0]!.split(`### ${DRIVER_REQUIRED_FILES_HEADING}`)).toHaveLength(2);
-      expect(reviewerBriefs[0]).toContain(`\n\n${expectedDriverRequiredSection}\n\n`);
+      const reviewerBrief = reviewerBriefs[0]!;
+      const sectionHeading = `### ${DRIVER_REQUIRED_FILES_HEADING}`;
+      expect(reviewerBrief.split(sectionHeading)).toHaveLength(2);
+      const sectionStart = reviewerBrief.indexOf(sectionHeading);
+      const sectionEnd = reviewerBrief.indexOf("\n\n", sectionStart + sectionHeading.length + 2);
+      expect(sectionEnd).toBeGreaterThan(sectionStart);
+      expect(reviewerBrief.slice(sectionStart, sectionEnd)).toBe(expectedDriverRequiredSection);
 
       // Both driver grade stage AND ShellGateRecorder (`gate record answer-key`) ran keytool.py with --oracle-files and --files, and ZERO failed early invocations occurred!
       const ktRecords = readFileSync(keytoolLogPath, "utf8")
