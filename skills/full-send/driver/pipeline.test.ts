@@ -10541,16 +10541,11 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
     runGit(["checkout", "-b", "feat/fb2-moved-base"], repoDir);
     const headSha = commitFile(repoDir, "app.ts", "export const answer = 42;\n", "update answer");
 
-    // Push an unrelated commit to remote `main` from a separate clone so `repoDir` lacks `baseSha2` locally.
+    // Prepare peer clone on baseSha1; it will push baseSha2 AFTER build completes (via onCheckpoint).
     runGit(["clone", bareRemote, peerDir], caseDir);
     runGit(["config", "user.name", "peer"], peerDir);
     runGit(["config", "user.email", "peer@example.invalid"], peerDir);
-    const baseSha2 = commitFile(peerDir, "other.ts", "export const other = 1;\n", "parallel PR merged to main");
-    runGit(["push", "origin", "main"], peerDir);
-
-    // Verify `repoDir` truly does NOT have `baseSha2` before the merge stage runs!
-    const hasBase2Before = Bun.spawnSync(["git", "-C", repoDir, "cat-file", "-e", `${baseSha2}^{commit}`]);
-    expect(hasBase2Before.exitCode).not.toBe(0);
+    let baseSha2 = "";
 
     const mergeSha = "abababababababababababababababababababab";
     const ghDbPath = join(caseDir, "fake-gh-db.json");
@@ -10562,7 +10557,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         body: "",
         merged: false,
         mergeCalls: 0,
-        baseSha: baseSha2,
+        baseSha: baseSha1,
         headSha,
         mergeSha,
       }),
@@ -10701,6 +10696,9 @@ sys.exit(2)
         mode: "full",
       });
       const prClient = new GhPrClient({ ghBin: join(fakeBinDir, "gh") });
+      const mergeEvents: string[] = [];
+      let baseSha3 = "";
+      const realGateRecorder = new ShellGateRecorder({ gatePath: REAL_GATE_PATH, env: gateEnv });
       const finalState = await runPipeline(init.runId, {
         stateDir,
         mcpUrl: fakeT3.mcpUrl,
@@ -10709,10 +10707,16 @@ sys.exit(2)
         gatePath: REAL_GATE_PATH,
         issueFiler: new InMemoryIssueFiler(),
         prClient,
+        fetchBase: (r, b, e, o) => {
+          const res = fetchOriginBaseBranch(r, b, e, o);
+          if (res.attempted && res.ok) mergeEvents.push("fetch");
+          return res;
+        },
         mergeRunner: new GateMergeRunner({
           prClient,
           gatePath: REAL_GATE_PATH,
           execCmd: (cmd, cwd) => {
+            if (cmd.includes("merge")) mergeEvents.push("gate_merge");
             const proc = Bun.spawnSync([...cmd], { cwd, env: gateEnv, stdout: "pipe", stderr: "pipe" });
             return {
               exitCode: proc.exitCode,
@@ -10720,9 +10724,38 @@ sys.exit(2)
               stderr: proc.stderr.toString("utf8"),
             };
           },
-          fetchBase: (r, b) => fetchOriginBaseBranch(r, b, gateEnv),
+          fetchBase: (r, b) => {
+            const res = fetchOriginBaseBranch(r, b, gateEnv);
+            if (res.attempted && res.ok) mergeEvents.push("gate_merge_fetch");
+            return res;
+          },
         }),
-        gateRecorder: new ShellGateRecorder({ gatePath: REAL_GATE_PATH, env: gateEnv }),
+        gateRecorder: {
+          recordAll: (ctx) => {
+            mergeEvents.push("record_receipts");
+            const out = realGateRecorder.recordAll(ctx);
+            // Advance remote `main` a SECOND time after receipts so `gate merge` itself must fetch `baseSha3`!
+            baseSha3 = commitFile(peerDir, "other2.ts", "export const other2 = 2;\n", "second parallel PR merged");
+            runGit(["push", "origin", "main"], peerDir);
+            const hasBase3BeforeMerge = Bun.spawnSync(["git", "-C", repoDir, "cat-file", "-e", `${baseSha3}^{commit}`]);
+            expect(hasBase3BeforeMerge.exitCode).not.toBe(0);
+            const db = JSON.parse(readFileSync(ghDbPath, "utf8")) as Record<string, unknown>;
+            db.baseSha = baseSha3;
+            writeFileSync(ghDbPath, JSON.stringify(db));
+            return out;
+          },
+        },
+        onCheckpoint: (pt) => {
+          if (pt === "after_stage:build") {
+            baseSha2 = commitFile(peerDir, "other.ts", "export const other = 1;\n", "parallel PR merged to main");
+            runGit(["push", "origin", "main"], peerDir);
+            const hasBase2Before = Bun.spawnSync(["git", "-C", repoDir, "cat-file", "-e", `${baseSha2}^{commit}`]);
+            expect(hasBase2Before.exitCode).not.toBe(0);
+            const db = JSON.parse(readFileSync(ghDbPath, "utf8")) as Record<string, unknown>;
+            db.baseSha = baseSha2;
+            writeFileSync(ghDbPath, JSON.stringify(db));
+          }
+        },
         buildRunner: () => ({ headSha, branch: "feat/fb2-moved-base", baseBranch: "main" }),
         integrityScanner: () => ({ flags: [] }),
         ciPollIntervalMs: 1,
@@ -10731,8 +10764,16 @@ sys.exit(2)
       expect(finalState.status).toBe("completed");
       expect(finalState.gateReceipts?.receipts).toEqual(["proof", "answer-key", "sweep", "integrity", "review"]);
       expect(finalState.merge?.mergeCommitSha).toBe(mergeSha);
+      const firstReceiptIdx = mergeEvents.indexOf("record_receipts");
+      const firstMergeIdx = mergeEvents.indexOf("gate_merge");
+      expect(firstReceiptIdx).toBeGreaterThan(0);
+      expect(mergeEvents.slice(0, firstReceiptIdx)).toContain("fetch");
+      expect(firstMergeIdx).toBeGreaterThan(firstReceiptIdx);
+      expect(mergeEvents.slice(firstReceiptIdx + 1, firstMergeIdx).some((e) => e === "fetch" || e === "gate_merge_fetch")).toBe(true);
       const hasBase2After = Bun.spawnSync(["git", "-C", repoDir, "cat-file", "-e", `${baseSha2}^{commit}`]);
       expect(hasBase2After.exitCode).toBe(0);
+      const hasBase3After = Bun.spawnSync(["git", "-C", repoDir, "cat-file", "-e", `${baseSha3}^{commit}`]);
+      expect(hasBase3After.exitCode).toBe(0);
     } finally {
       fakeT3.stop();
     }
@@ -10749,7 +10790,10 @@ sys.exit(2)
         ],
       }),
     );
-    expect(parsedJson?.length).toBe(2);
+    expect(parsedJson).toEqual([
+      { name: "clean", status: "PASS", detail: "working tree clean" },
+      { name: "threads", status: "FAIL", detail: "unresolved: app.ts:10" },
+    ]);
 
     const fetchErr = classifyGateRefusal({
       checks: [{ name: "integrity", status: "FAIL", detail: "fetch the PR base (abc): run `git fetch origin main`" }],
@@ -10770,12 +10814,22 @@ sys.exit(2)
     expect(threadsErr).toBeInstanceOf(MergeOwnerActionError);
     expect((threadsErr as MergeOwnerActionError).stopReason).toBe("merge_unresolved_threads");
 
+    // When both `reviews` (CHANGES_REQUESTED) and `merge_state` (a required approval is missing) fail,
+    // route to `merge_blocked_reviews` rather than `approval_required`.
     const reviewsErr = classifyGateRefusal({
-      checks: [{ name: "reviews", status: "FAIL", detail: "changes requested by alice" }],
+      checks: [
+        { name: "reviews", status: "FAIL", detail: "changes requested by alice" },
+        {
+          name: "merge_state",
+          status: "FAIL",
+          detail: "mergeStateStatus BLOCKED: a required approval is missing (reviewDecision CHANGES_REQUESTED); ask the user",
+        },
+      ],
       rawDetail: "GATE FAIL",
       prNumber: 9,
       method: "merge",
     });
+    expect(reviewsErr).toBeInstanceOf(MergeOwnerActionError);
     expect((reviewsErr as MergeOwnerActionError).stopReason).toBe("merge_blocked_reviews");
 
     const methodErr = classifyGateRefusal({
@@ -10794,6 +10848,55 @@ sys.exit(2)
     });
     expect(dirtyErr).toBeInstanceOf(MergeBaseUpdateRequiredError);
     expect((dirtyErr as MergeBaseUpdateRequiredError).mergeState).toBe("DIRTY");
+
+    // If CI clears between `gate merge` refusing with `FAIL checks: still running` and the follow-up
+    // `gate check --json` returning all PASS, preserve the original pending checks refusal instead of owner-stopping.
+    const transientPrClient = new FakePrClient();
+    const transientSha = "1".repeat(40);
+    transientPrClient.pr = {
+      number: 55,
+      url: "https://github.com/BrettHamlin/tstack/pull/55",
+      state: "OPEN",
+      headSha: transientSha,
+      baseRefName: "main",
+    };
+    const transientGateRunner = new GateMergeRunner({
+      prClient: transientPrClient,
+      execCmd: (cmd) => {
+        if (cmd.includes("merge")) {
+          return {
+            exitCode: 1,
+            stdout: "PASS clean: working tree clean\nFAIL checks: still running: ci\nGATE FAIL\n",
+            stderr: "gate: not merging\n",
+          };
+        }
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            ok: true,
+            checks: [
+              { name: "clean", status: "PASS", detail: "working tree clean" },
+              { name: "checks", status: "PASS", detail: "1 check(s) finished, none failing" },
+            ],
+          }),
+          stderr: "",
+        };
+      },
+    });
+    let transientCaught: unknown;
+    try {
+      await transientGateRunner.mergePr({
+        repo: "BrettHamlin/tstack",
+        prNumber: 55,
+        headSha: transientSha,
+        method: "merge",
+        repoRoot: tmpDir,
+      });
+    } catch (e) {
+      transientCaught = e;
+    }
+    expect(transientCaught).toBeInstanceOf(MergeChecksNotReadyError);
+    expect((transientCaught as MergeChecksNotReadyError).isDefinitiveFailure).toBe(false);
 
     // 2. End-to-end pipeline: GateMergeRunner parses `gate check --json` BEHIND -> builder merges origin/main ->
     //    re-verifies & re-reviews against new merge-base -> merges cleanly; unresolved threads stop cleanly & resume.
@@ -10814,8 +10917,8 @@ sys.exit(2)
     runGit(["clone", bareRemote, peerDir], caseDir);
     runGit(["config", "user.name", "peer"], peerDir);
     runGit(["config", "user.email", "peer@example.invalid"], peerDir);
-    const baseSha2 = commitFile(peerDir, "peer.ts", "export const peer = 2;\n", "base moved");
-    runGit(["push", "origin", "main"], peerDir);
+    let baseSha2 = "";
+    let peerPushed = false;
 
     let currentHead = headSha1;
     let reviewedBases: string[] = [];
@@ -10919,6 +11022,13 @@ sys.exit(2)
         prClient: fakePrClient,
         mergeRunner: gateMergeRunner,
         pushBranch: () => undefined,
+        onCheckpoint: (pt: string) => {
+          if (pt === "after_stage:build" && !peerPushed) {
+            peerPushed = true;
+            baseSha2 = commitFile(peerDir, "peer.ts", "export const peer = 2;\n", "base moved");
+            runGit(["push", "origin", "main"], peerDir);
+          }
+        },
         buildRunner: () => ({ headSha: headSha1, branch: "feat/fb2-behind", baseBranch: "main" }),
         fixRunner: (fixCtx: { stage: string; feedback: string }) => {
           expect(fixCtx.stage).toBe("merge");

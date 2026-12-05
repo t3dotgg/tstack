@@ -342,20 +342,8 @@ export function classifyGateRefusal(params: {
     return new MergeBaseFetchRequiredError(prNumber, summary, failed, prUrl);
   }
 
-  // 2. Owner-blocking PR state: missing approval, requested changes, unresolved review threads.
-  const mergeState = byName.get("merge_state");
-  if (mergeState && mergeState.detail.includes("a required approval is missing")) {
-    return new MergeOwnerActionError({
-      stopReason: "approval_required",
-      prNumber,
-      prUrl,
-      failedChecks: failed,
-      question:
-        `${prLabel} is blocked on a required GitHub approval before \`gate merge\` can proceed (${mergeState.detail}). ` +
-        `Approve the PR on GitHub, then run \`fullsend resume <run-id>\`.`,
-    });
-  }
-
+  // 2. Owner-blocking PR state: requested changes first (GitHub also sets reviewDecision=CHANGES_REQUESTED
+  // on merge_state), then missing approval, then unresolved review threads.
   const reviewsFail = byName.get("reviews");
   if (reviewsFail) {
     return new MergeOwnerActionError({
@@ -366,6 +354,19 @@ export function classifyGateRefusal(params: {
       question:
         `${prLabel} cannot merge because GitHub reviews request changes (${reviewsFail.detail}). ` +
         `Resolve or dismiss the requested changes on GitHub, then run \`fullsend resume <run-id>\`.`,
+    });
+  }
+
+  const mergeState = byName.get("merge_state");
+  if (mergeState && mergeState.detail.includes("a required approval is missing")) {
+    return new MergeOwnerActionError({
+      stopReason: "approval_required",
+      prNumber,
+      prUrl,
+      failedChecks: failed,
+      question:
+        `${prLabel} is blocked on a required GitHub approval before \`gate merge\` can proceed (${mergeState.detail}). ` +
+        `Approve the PR on GitHub, then run \`fullsend resume <run-id>\`.`,
     });
   }
 
@@ -1814,7 +1815,14 @@ export class GateMergeRunner implements MergeRunner {
       let checks: ReadonlyArray<GateCheckItem> = [];
       try {
         const checkRes = await this.execCmd(checkCmd, input.repoRoot);
-        checks = parseGateCheckJson(checkRes.stdout) ?? parseGateCheckText(detail);
+        const jsonChecks = parseGateCheckJson(checkRes.stdout);
+        // If a transient failure (e.g. `FAIL checks: still running`) cleared between `gate merge`
+        // and `gate check --json`, preserve the original `gate merge` refusal rows so it routes
+        // through the matching retry/CI path instead of falling back to `merge_precheck_refused`.
+        checks =
+          jsonChecks && jsonChecks.some((c) => c.status === "FAIL")
+            ? jsonChecks
+            : parseGateCheckText(detail);
       } catch {
         checks = parseGateCheckText(detail);
       }

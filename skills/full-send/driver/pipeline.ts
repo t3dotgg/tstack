@@ -1106,26 +1106,15 @@ export class ShellGateRecorder implements GateRecorder {
     // Fetch origin/<baseBranch> first so GitHub's latest baseRefOid exists in the local object store
     // before `gate record sweep|integrity|review` verifies it via `pr_scope_base`.
     fetchOriginBaseBranch(ctx.repoRoot, ctx.baseBranch, this.env);
-    try {
-      return this.recordAllOnce(ctx);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes("fetch the PR base")) {
-        const fetched = fetchOriginBaseBranch(ctx.repoRoot, ctx.baseBranch, this.env, { force: true });
-        if (fetched.attempted && !fetched.ok) {
-          throw new Error(`${msg} (retry fetch also failed: ${fetched.detail})`);
-        }
-        return this.recordAllOnce(ctx);
-      }
-      throw err;
-    }
-  }
-
-  private recordAllOnce(ctx: GateRecordContext): ReadonlyArray<string> {
-    assertCleanCheckoutAtSha(ctx.repoRoot, ctx.headSha, "Gate receipt recording");
     const recorded: string[] = [];
     const prArgs = ctx.prNumber !== undefined ? ["--pr", String(ctx.prNumber)] : [];
-    const diffBaseSha = resolveEffectiveDiffBase(ctx.repoRoot, ctx.baseBranch, ctx.headSha, ctx.baseSha, this.env);
+    const approved = ctx.state.reviewLoop?.approved;
+    const approvedRound = approved
+      ? ctx.state.reviewLoop?.rounds.find((r) => r.round === approved.round)
+      : undefined;
+    const approvedBaseSha = approvedRound?.baseSha || ctx.state.reviewLoop?.baseSha || ctx.baseSha;
+    const liveMergeBase = resolveEffectiveDiffBase(ctx.repoRoot, ctx.baseBranch, ctx.headSha, ctx.baseSha, this.env);
+    const diffBaseSha = approvedBaseSha;
 
     // 1. proof
     const latestProof = ctx.state.proofs.filter((p) => p.headSha === ctx.headSha && p.passed).at(-1);
@@ -1313,9 +1302,14 @@ export class ShellGateRecorder implements GateRecorder {
     recorded.push("integrity");
 
     // 5. review
-    const approved = ctx.state.reviewLoop?.approved;
     if (!approved || approved.headSha !== ctx.headSha) {
       throw new Error(`Cannot record gate review receipt: no APPROVED review on head '${ctx.headSha}'.`);
+    }
+    if (liveMergeBase !== approvedBaseSha) {
+      throw new MergePrecheckRefusedError(
+        ctx.prNumber ?? 0,
+        `PR merge-base is '${liveMergeBase}', but the approved review on head '${ctx.headSha}' covered base '${approvedBaseSha}'; a fresh review is required before certifying this diff.`,
+      );
     }
     this.runGate(
       [
@@ -1330,7 +1324,7 @@ export class ShellGateRecorder implements GateRecorder {
         "--rounds",
         String(approved.round),
         "--reviewed-base",
-        diffBaseSha,
+        approvedBaseSha,
         "--reviewed-head",
         ctx.headSha,
         ...prArgs,
@@ -4714,7 +4708,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                   repoRoot,
                   repoSlug: repo,
                   baseBranch,
-                  baseSha: resolveEffectiveDiffBase(repoRoot, baseBranch, currentHeadSha, latestState.baseSha!, env),
+                  baseSha: latestState.baseSha!,
                   headSha: currentHeadSha,
                   prNumber: prRec.number,
                   requestPath: runPaths.requestPath,
@@ -4726,13 +4720,43 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                 try {
                   receipts = await effectiveGateRecorder.recordAll(recordCtx);
                 } catch (recErr) {
+                  if (recErr instanceof MergePrecheckRefusedError) {
+                    throw new MergePrecheckRefusedError(
+                      prRec.number,
+                      recErr.detail,
+                      recErr.failedChecks,
+                      prRec.url,
+                    );
+                  }
                   const msg = recErr instanceof Error ? recErr.message : String(recErr);
                   if (msg.includes("fetch the PR base")) {
-                    fetchBase?.(repoRoot, baseBranch, env, { force: true });
-                    receipts = await effectiveGateRecorder.recordAll({
-                      ...recordCtx,
-                      baseSha: resolveEffectiveDiffBase(repoRoot, baseBranch, currentHeadSha, latestState.baseSha!, env),
-                    });
+                    const fetched = fetchBase
+                      ? fetchBase(repoRoot, baseBranch, env, { force: true })
+                      : { attempted: false, ok: false, detail: "no fetchBase configured" };
+                    if (!fetched.ok) {
+                      throw new MergePrecheckRefusedError(
+                        prRec.number,
+                        `PR base '${baseBranch}' could not be fetched for gate receipt recording (${fetched.detail}; original error: ${msg})`,
+                        undefined,
+                        prRec.url,
+                      );
+                    }
+                    try {
+                      receipts = await effectiveGateRecorder.recordAll(recordCtx);
+                    } catch (retryErr) {
+                      const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr);
+                      if (retryErr instanceof MergePrecheckRefusedError || retryMsg.includes("fetch the PR base")) {
+                        throw new MergePrecheckRefusedError(
+                          prRec.number,
+                          retryErr instanceof MergePrecheckRefusedError
+                            ? retryErr.detail
+                            : `Gate receipt recording still requires PR base '${baseBranch}' after forced fetch: ${retryMsg}`,
+                          undefined,
+                          prRec.url,
+                        );
+                      }
+                      throw retryErr;
+                    }
                   } else {
                     throw recErr;
                   }
