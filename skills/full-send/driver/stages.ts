@@ -24,6 +24,7 @@ import {
   verifyBriefIntegrity,
 } from "./brief.ts";
 import {
+  CheckerForbiddenToolError,
   CheckerNoOutputError,
   CheckerRunawayError,
   cleanupRetainedChecker,
@@ -1534,13 +1535,19 @@ async function retryDeferredCheckerCleanups(
     (rec) => !rec.cleanedUp && Boolean(rec.cleanupDeferredError) && (rec.projectId || rec.checkoutDir),
   );
   if (deferredRecs.length === 0) return;
-  await Promise.allSettled(
+  const results = await Promise.allSettled(
     deferredRecs.map((rec) =>
       rec.status === "capped"
         ? reconcileCappedChecker(client, journalPath, runId, rec.clientRequestId)
         : cleanupRetainedChecker(client, journalPath, runId, rec.clientRequestId),
     ),
   );
+  const forbiddenRejection = results.find(
+    (r): r is PromiseRejectedResult => r.status === "rejected" && r.reason instanceof CheckerForbiddenToolError,
+  );
+  if (forbiddenRejection) {
+    throw forbiddenRejection.reason;
+  }
 }
 
 async function cleanupPairIfAttemptPermanentlyFailed(
@@ -1563,13 +1570,19 @@ async function cleanupPairIfAttemptPermanentlyFailed(
       return true;
     },
   );
-  await Promise.allSettled(
+  const results = await Promise.allSettled(
     allCids.map((cid) =>
       state.checkers[cid]?.status === "capped"
         ? reconcileCappedChecker(client, journalPath, runId, cid)
         : cleanupRetainedChecker(client, journalPath, runId, cid),
     ),
   );
+  const forbiddenRejection = results.find(
+    (r): r is PromiseRejectedResult => r.status === "rejected" && r.reason instanceof CheckerForbiddenToolError,
+  );
+  if (forbiddenRejection) {
+    throw forbiddenRejection.reason;
+  }
 }
 
 /**
@@ -1607,10 +1620,12 @@ async function runKeyWriterPairInParallel<T>(
   const errors: unknown[] = [];
   if (resA.status === "rejected") errors.push(resA.reason);
   if (resB.status === "rejected") errors.push(resB.reason);
+  const forbiddenErr = errors.find((e) => e instanceof CheckerForbiddenToolError);
   const tokenErr = errors.find((e) => e instanceof TokenExpiredError);
   const hardErr = errors.find(
     (e) =>
       !(e instanceof ThreadStalledError) &&
+      !(e instanceof CheckerForbiddenToolError) &&
       !(e instanceof CheckerRunawayError) &&
       !(e instanceof CheckerNoOutputError) &&
       !(e instanceof WaitAbortedError) &&
@@ -1621,10 +1636,14 @@ async function runKeyWriterPairInParallel<T>(
   );
   const stallErr = errors.find((e) => e instanceof ThreadStalledError);
   const winningErr =
-    permErrors.length > 0 ? permErrors[0] : (tokenErr ?? hardErr ?? runawayOrNoOutputErr ?? stallErr ?? errors[0]);
+    forbiddenErr ??
+    (permErrors.length > 0 ? permErrors[0] : (tokenErr ?? hardErr ?? runawayOrNoOutputErr ?? stallErr ?? errors[0]));
   try {
     await opts.reconcileAfterError();
-  } catch {
+  } catch (reconcileErr) {
+    if (reconcileErr instanceof CheckerForbiddenToolError && !forbiddenErr) {
+      throw reconcileErr;
+    }
     // Never mask the primary failure if best-effort reconciliation cleanup fails.
   }
   throw winningErr;

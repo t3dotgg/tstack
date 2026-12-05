@@ -8,7 +8,12 @@
  */
 
 import { omitUndefined, readBool, readEnum, readInt, readNumber, readString } from "../codec.ts";
-import type { CheckerJournalEventType, CheckerRunRecord, JournalEntryOf } from "../journal_events.ts";
+import type {
+  CheckerForbiddenToolViolation,
+  CheckerJournalEventType,
+  CheckerRunRecord,
+  JournalEntryOf,
+} from "../journal_events.ts";
 import { type EventReducerTable, parseStoredModelSelection, type ReducerContext } from "./types.ts";
 
 const CAP_KINDS = ["no_progress", "wall_timeout"] as const;
@@ -71,6 +76,27 @@ function carriedCapFields(prev: CheckerRunRecord | undefined) {
     capLimitMs: prev?.capLimitMs,
     interrupted: prev?.interrupted,
     interruptError: nonEmpty(prev?.interruptError),
+  };
+}
+
+function parseForbiddenToolViolations(raw: unknown): ReadonlyArray<CheckerForbiddenToolViolation> | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: CheckerForbiddenToolViolation[] = [];
+  for (const item of raw) {
+    if (typeof item !== "object" || item === null || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    if (typeof rec.toolName !== "string" || rec.toolName.trim().length === 0) continue;
+    const itemId = typeof rec.itemId === "string" && rec.itemId.length > 0 ? rec.itemId : null;
+    out.push({ toolName: rec.toolName, itemId });
+  }
+  return out;
+}
+
+function carriedTranscriptScan(prev: CheckerRunRecord | undefined) {
+  return {
+    transcriptScanned: prev?.transcriptScanned,
+    transcriptScanOk: prev?.transcriptScanOk,
+    forbiddenToolViolations: prev?.forbiddenToolViolations,
   };
 }
 
@@ -147,6 +173,7 @@ function reduceLifecycle<T extends CheckerLifecycleEventType>(
     repairMessage: nonEmpty(str("repairMessage", prev?.repairMessage)),
     lastAssistantMessage: nonEmpty(str("lastAssistantMessage", prev?.lastAssistantMessage)),
     softCapRequested: prev?.softCapRequested,
+    ...carriedTranscriptScan(prev),
   });
 
   // Preserve own `output` property on `checker_completed` even when `p.output === undefined`.
@@ -182,6 +209,7 @@ export const CHECKER_REDUCERS: EventReducerTable<CheckerJournalEventType> = {
       launchDispatched: readBool(p.launchDispatched) ?? prev?.launchDispatched,
       projectPreserved: prev?.projectPreserved === true ? true : undefined,
       ...carriedRepairMetadata(prev),
+      ...carriedTranscriptScan(prev),
       repairBaselinePending: measuredItemCount !== undefined ? false : prev?.repairBaselinePending,
       softCapRequested: readBool(p.softCapRequested) === true ? true : prev?.softCapRequested,
     });
@@ -229,6 +257,39 @@ export const CHECKER_REDUCERS: EventReducerTable<CheckerJournalEventType> = {
       repairMessage: nonEmpty(str("repairMessage", prev?.repairMessage)),
       lastAssistantMessage: nonEmpty(str("lastAssistantMessage", prev?.lastAssistantMessage)),
       softCapRequested: prev?.softCapRequested,
+      ...carriedTranscriptScan(prev),
+    });
+  },
+
+  checker_transcript_scanned(ctx, entry, p) {
+    const clientRequestId = readString(p.clientRequestId) ?? entry.transitionId;
+    const prev = ctx.checkers[clientRequestId];
+    const { base } = extractCommonFields(prev, entry, p);
+    const parsedViolations = parseForbiddenToolViolations(p.violations);
+    const scanOk = readBool(p.ok) ?? prev?.transcriptScanOk;
+    const violations =
+      parsedViolations !== undefined ? parsedViolations : scanOk === true ? [] : prev?.forbiddenToolViolations;
+    ctx.checkers[clientRequestId] = omitUndefined({
+      ...base,
+      status: prev?.status ?? "started",
+      cleanedUp: prev?.cleanedUp ?? false,
+      completedSeq: prev?.completedSeq,
+      output: prev?.output,
+      error: prev?.error,
+      cleanupDeferredError: nonEmpty(prev?.cleanupDeferredError),
+      ...carriedCapFields(prev),
+      waitStartedAtMs: prev?.waitStartedAtMs,
+      lastProgressAtMs: prev?.lastProgressAtMs,
+      lastItemCount: prev?.lastItemCount,
+      preparedAt: nonEmpty(prev?.preparedAt),
+      startedAt: nonEmpty(prev?.startedAt),
+      launchDispatched: prev?.launchDispatched,
+      projectPreserved: prev?.projectPreserved === true ? true : undefined,
+      ...carriedRepairMetadata(prev),
+      softCapRequested: prev?.softCapRequested,
+      transcriptScanned: true,
+      transcriptScanOk: scanOk,
+      forbiddenToolViolations: violations,
     });
   },
 
@@ -248,6 +309,8 @@ export const CHECKER_REDUCERS: EventReducerTable<CheckerJournalEventType> = {
       lastProgressAtMs: prev?.lastProgressAtMs,
       lastItemCount: prev?.lastItemCount,
       ...carriedRepairMetadata(prev),
+      softCapRequested: prev?.softCapRequested,
+      ...carriedTranscriptScan(prev),
     });
   },
 
@@ -270,6 +333,8 @@ export const CHECKER_REDUCERS: EventReducerTable<CheckerJournalEventType> = {
       startedAt: nonEmpty(prev?.startedAt),
       projectPreserved: prev?.projectPreserved === true || p.projectPreserved === true ? true : undefined,
       ...carriedRepairMetadata(prev),
+      softCapRequested: prev?.softCapRequested,
+      ...carriedTranscriptScan(prev),
       cleanupDeferredError: str("error", "checker cleanup deferred")!,
     });
   },

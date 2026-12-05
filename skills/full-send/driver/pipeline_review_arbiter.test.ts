@@ -1292,7 +1292,8 @@ describe("checker_no_output repair, fresh-thread retry, and wall/idle boundaries
         const entries = parseJournalFile(init.runPaths.journalPath).entries;
         const expectedAttemptEvents: JournalEventType[] = [
           "checker_prepared", "checker_prepared", "checker_progress", "checker_started",
-          "checker_no_output_repair_requested", "checker_no_output_repair_requested", "checker_no_output_repair_requested", "checker_no_output",
+          "checker_no_output_repair_requested", "checker_no_output_repair_requested", "checker_no_output_repair_requested",
+          "checker_transcript_scanned", "checker_no_output",
         ];
         expect(entries.filter((e) => e.transitionId === bCid1).map((e) => e.type)).toEqual(expectedAttemptEvents);
         expect(entries.filter((e) => e.transitionId === bCid2).map((e) => e.type)).toEqual(expectedAttemptEvents);

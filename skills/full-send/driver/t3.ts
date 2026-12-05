@@ -742,6 +742,7 @@ export interface ThreadReadInspection {
   readonly latestRunId?: string;
   readonly activeRunId?: string;
   readonly itemCount?: number;
+  readonly unsettled?: boolean;
   readonly inspected: boolean;
 }
 
@@ -763,6 +764,7 @@ export async function inspectThreadStallState(
     latestRunId: read.latestRunId,
     activeRunId: read.activeRunId,
     itemCount: read.itemCount,
+    unsettled: read.unsettled,
     inspected: true,
   });
 }
