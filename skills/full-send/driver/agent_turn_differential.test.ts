@@ -764,6 +764,20 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
     expectCids: ["seed:none"],
   },
   {
+    name: "build: resume in repair phase with thread but no run waits on the thread's latest run",
+    script: [[/^seed:none$/u, "none"], [/^build:retry$/u, "commit"]],
+    setup: (e) => seedThread(e, "none"),
+    run: (e, i) => build(e, i, { existingThreadId: e.seed?.threadId, existingRecoveryPhase: "repair", existingFirstError: "x" }),
+    expectCids: ["seed:none", `${CID_PREFIX}build:retry`],
+  },
+  {
+    name: "build: resume in retry phase with thread but no run waits on the thread's latest run",
+    script: [[/^seed:none$/u, "none"]],
+    setup: (e) => seedThread(e, "none"),
+    run: (e, i) => build(e, i, { existingThreadId: e.seed?.threadId, existingRecoveryPhase: "retry" }),
+    expectCids: ["seed:none"],
+  },
+  {
     name: "build: resume in repair phase without threadId",
     script: [],
     run: (e, i) => build(e, i, { existingRecoveryPhase: "repair" }),
@@ -806,6 +820,20 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
       return fix(e, i, { existingThreadRunId: sent.runId, existingRecoveryPhase: "repair", existingFirstError: "x" });
     },
     expectCids: ["seed", "<fix>", "<fix>:retry"],
+  },
+  {
+    name: "fix: resume in repair phase with thread but no run clears the thread",
+    script: [],
+    setup: featureHead,
+    run: (e, i) => fix(e, i, { existingThreadId: e.seed?.threadId, existingRecoveryPhase: "repair" }),
+    expectCids: ["seed"],
+  },
+  {
+    name: "fix: resume in retry phase with thread but no run clears the thread",
+    script: [],
+    setup: featureHead,
+    run: (e, i) => fix(e, i, { existingThreadId: e.seed?.threadId, existingRecoveryPhase: "retry" }),
+    expectCids: ["seed"],
   },
   {
     name: "reply: completed turn returns the output",
@@ -884,7 +912,11 @@ async function trace(s: Scenario, impl: Impl): Promise<{ readonly cids: string[]
       .map((c) => String(c.args.clientRequestId))
       .map((cid) => (fixCid && cid.startsWith(fixCid) ? `<fix>${cid.slice(fixCid.length)}` : cid));
     const calls = fake.calls.map((c) => ({ toolName: c.toolName, args: c.args }));
-    const text = JSON.stringify({ calls, progress: env.progress, outcome, head: git(repo, "rev-parse", "HEAD") });
+    // Keep own keys whose value is undefined, so a payload that gains or loses such a key is a difference.
+    const text = JSON.stringify(
+      { calls, progress: env.progress, outcome, head: git(repo, "rev-parse", "HEAD") },
+      (_key, value: unknown) => (value === undefined ? "<undefined>" : value),
+    );
     return { cids, record: JSON.parse(text.split(repo).join("<repo>")) };
   } finally {
     fake.stop();
@@ -898,8 +930,6 @@ describe("Step 7: one agent-turn runner, T3 call-trace differential against the 
       const legacy = await trace(s, "legacy");
       const next = await trace(s, "new");
       expect(legacy.cids).toEqual([...s.expectCids]);
-      const o = (legacy.record as { outcome: Record<string, unknown> }).outcome;
-      console.log("OUTCOME", s.name, "=>", "ok" in o ? "ok " + JSON.stringify(o.ok).slice(0, 80) : `${o.name}: ${String(o.message).slice(0, 160)}`);
       expect(next.record).toEqual(legacy.record);
     });
   }
