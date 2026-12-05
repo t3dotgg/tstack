@@ -781,10 +781,19 @@ function deriveBuilderGitFacts(params: {
         `No new commit was created beyond base commit '${params.baseSha}'; commit your changes on your feature branch before submitting.`,
       );
     }
-    if (params.priorHeadSha && headSha === params.priorHeadSha) {
-      errors.push(
-        `Fix turn did not advance git HEAD past '${params.priorHeadSha}'; commit your fix on branch '${params.expectedBranch ?? branch}' before submitting.`,
-      );
+    if (params.priorHeadSha) {
+      if (headSha === params.priorHeadSha) {
+        errors.push(
+          `Fix turn did not advance git HEAD past '${params.priorHeadSha}'; commit your fix on branch '${params.expectedBranch ?? branch}' before submitting.`,
+        );
+      } else {
+        const rewindRes = runGitSync(["merge-base", "--is-ancestor", headSha, params.priorHeadSha], params.repoRoot);
+        if (rewindRes.exitCode === 0) {
+          errors.push(
+            `Fix turn rewound git HEAD to ancestor '${headSha}' of previous head '${params.priorHeadSha}'; commit a new fix instead of resetting to an earlier commit.`,
+          );
+        }
+      }
     }
   }
   if (errors.length > 0 || !branch || !FULL_SHA_RE.test(headSha)) {
@@ -2550,6 +2559,9 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
      * Journals and runs (or resumes) a durable pending fix so approval stalls / crashes
      * never re-count the same failure or dispatch a duplicate fix.
      */
+    const isReviewRoundPendingFix = (pf: PendingFixRecord): boolean =>
+      pf.stage === "review" && pf.clientRequestId.includes(":fix:review:round-");
+
     const executeDurableFix = async (params: {
       readonly stage: PendingFixRecord["stage"];
       readonly attempt: number;
@@ -2557,6 +2569,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       readonly branch: string;
       readonly baseBranch: string;
       readonly baseShaOverride?: string;
+      readonly clientRequestIdOverride?: string;
       readonly feedback: string;
       readonly failedRuleIds?: ReadonlyArray<string>;
       readonly findings?: ReadonlyArray<ReviewerFinding>;
@@ -2576,6 +2589,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       const lock = preflight.lock!;
       const clientRequestId =
         params.existingPending?.clientRequestId ??
+        params.clientRequestIdOverride ??
         `fullsend:${runId}:fix:${params.stage}:${params.attempt}:${params.headSha}`;
 
       if (!params.existingPending) {
@@ -2697,12 +2711,13 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       while (true) {
         const state = replayJournal(runPaths.journalPath).state;
 
-        // If a fix for proof/grade/sweep/integrity was interrupted by a stall or crash, resume THAT fix first!
+        // If a fix for proof/grade/sweep/integrity (or an owner-directed review fix) was interrupted by a stall,
+        // crash, or builder_no_output, resume THAT fix first! Round-level review fixes are resumed inside runReviewLoop's onFix.
         if (
           state.pendingFix &&
           state.pendingFix.stage !== "ci_wait" &&
           state.pendingFix.stage !== "merge" &&
-          state.pendingFix.stage !== "review"
+          !isReviewRoundPendingFix(state.pendingFix)
         ) {
           const pf = state.pendingFix;
           currentStage = pf.stage;
@@ -4018,10 +4033,11 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           runtimeMode: opts.checkerRuntimeMode,
           onFix: async (fixCtx) => {
             const latestBeforeReviewFix = replayJournal(runPaths.journalPath).state;
+            const roundFixCid = `fullsend:${runId}:fix:review:round-${fixCtx.round}:${fixCtx.headSha}`;
             const existingReviewPending =
-              latestBeforeReviewFix.pendingFix?.stage === "review" &&
-              latestBeforeReviewFix.pendingFix.attempt === fixCtx.round &&
-              latestBeforeReviewFix.pendingFix.headSha === fixCtx.headSha
+              latestBeforeReviewFix.pendingFix &&
+              isReviewRoundPendingFix(latestBeforeReviewFix.pendingFix) &&
+              latestBeforeReviewFix.pendingFix.clientRequestId === roundFixCid
                 ? latestBeforeReviewFix.pendingFix
                 : undefined;
             const fixed = await executeDurableFix({
@@ -4031,6 +4047,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
               branch,
               baseBranch,
               baseShaOverride: fixCtx.baseSha,
+              clientRequestIdOverride: roundFixCid,
               feedback: buildReviewFixFeedback(fixCtx),
               findings: fixCtx.reviewOutput.findings,
               existingPending: existingReviewPending,

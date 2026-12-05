@@ -12989,31 +12989,38 @@ sys.exit(2)
       expect(resumed.status).toBe("completed");
       expect(resumed.headSha).toBe(sha2);
       expect(resumed.merge?.mergeCommitSha).toBe(mergeSha);
-      const sendCids = fake.calls
-        .filter((c) => c.toolName === "t3_thread_send")
-        .map((c) => c.args.clientRequestId);
-      expect(sendCids).toEqual([
-        `fullsend:${init.runId}:fix:review:1:${sha1}`,
-        `fullsend:${init.runId}:fix:review:1:${sha1}:repair`,
-        `fullsend:${init.runId}:fix:review:1:${sha1}:resumed-1`,
+      const reviewFixRpcs = fake.calls
+        .filter(
+          (c) =>
+            (c.toolName === "t3_thread_send" || c.toolName === "t3_thread_launch") &&
+            String(c.args.clientRequestId ?? "").includes(`:fix:review:round-1:${sha1}`),
+        )
+        .map((c) => `${c.toolName}:${String(c.args.clientRequestId ?? "")}`);
+      expect(reviewFixRpcs).toEqual([
+        `t3_thread_send:fullsend:${init.runId}:fix:review:round-1:${sha1}`,
+        `t3_thread_send:fullsend:${init.runId}:fix:review:round-1:${sha1}:repair`,
+        `t3_thread_launch:fullsend:${init.runId}:fix:review:round-1:${sha1}:retry`,
+        `t3_thread_send:fullsend:${init.runId}:fix:review:round-1:${sha1}:resumed-1`,
       ]);
     } finally {
       fake.stop();
     }
   });
 
-  test("Bootstrap R-P16/R-P17 (6): completed idle builder turn with no t3_submit_output routes to same-thread repair (zero wait_timeout stops) and fix resetting to baseSha is rejected", async () => {
+  test("Bootstrap R-P16/R-P17 (6): completed idle builder turn with no t3_submit_output routes to repair, and fix rewinding to baseSha or earlier feature commit A is rejected", async () => {
     const caseDir = join(tmpDir, "bootstrap-rp16-idle-no-output-and-reset-to-base");
     const repoDir = join(caseDir, "repo");
     const stateDir = join(caseDir, "state");
     const baseSha = initGitRepo(repoDir);
     runGit(["checkout", "-b", "feat/idle-and-base-guard"], repoDir);
-    const sha1 = commitFile(repoDir, "app.py", "x = 1\n", "c1");
-    let sha2 = "";
+    const shaA = commitFile(repoDir, "app.py", "x = 0\n", "feature commit A");
+    const shaB = commitFile(repoDir, "app.py", "x = 1\n", "feature commit B");
+    let shaC = "";
     const mergeSha = "e".repeat(40);
 
     const repairPrompts: string[] = [];
     let buildRepairSeen = false;
+    let fixRetryPrompt = "";
     const fake = startFakeT3Server({
       requireRegisteredProject: true,
       outputHandler: (args) => {
@@ -13025,10 +13032,17 @@ sys.exit(2)
         if (title.startsWith("fullsend-build-")) {
           return { claims: ["Initial"], grade_runner: null };
         }
+        if (title.startsWith("fullsend-fix-")) {
+          fixRetryPrompt = msg;
+          // Fresh retry: restore B and commit real fix C on top of B!
+          runGit(["reset", "--hard", shaB], repoDir);
+          shaC = commitFile(repoDir, "app.py", "x = 2\n", "real fix C");
+          return { claims: ["Committed real fix C"], grade_runner: null };
+        }
         if (msg.includes("## Fix Required (proof")) {
-          // Deliberately reset branch back to baseSha (Sol Blocker 3 probe)!
-          runGit(["reset", "--hard", baseSha], repoDir);
-          return { claims: ["Reset to base"], grade_runner: null };
+          // Sol R2 Blocker 2 probe: rewind from B back to earlier feature commit A!
+          runGit(["reset", "--hard", shaA], repoDir);
+          return { claims: ["Rewound to A"], grade_runner: null };
         }
         if (msg.includes("Same-Thread Repair Turn")) {
           repairPrompts.push(msg);
@@ -13036,13 +13050,12 @@ sys.exit(2)
             buildRepairSeen = true;
             return { claims: ["Submitted on repair"], grade_runner: null };
           }
-          // Proof fix repair: commit real fix on top of sha1 (not baseSha)!
-          runGit(["reset", "--hard", sha1], repoDir);
-          sha2 = commitFile(repoDir, "app.py", "x = 2\n", "real fix");
-          return { claims: ["Committed real fix"], grade_runner: null };
+          // Proof fix repair: reset all the way to baseSha (Sol R1 Blocker 3 probe) — must ALSO be rejected!
+          runGit(["reset", "--hard", baseSha], repoDir);
+          return { claims: ["Reset to base"], grade_runner: null };
         }
         if (title.includes("reviewer")) {
-          return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: sha2, findings: [] };
+          return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: shaC, findings: [] };
         }
         return {};
       },
@@ -13097,7 +13110,7 @@ sys.exit(2)
         mergeRunner,
         pushBranch: () => undefined,
         proofRunner: ({ headSha }: { readonly headSha: string }) =>
-          headSha === sha1
+          headSha === shaB
             ? { passed: false, commands: ["true"], summary: "fail", failureReason: "x must be 2" }
             : { passed: true, commands: ["true"], summary: "ok" },
         sweepRunner: () => ({ status: "skipped", reason: "none" }),
@@ -13107,12 +13120,170 @@ sys.exit(2)
       });
 
       expect(done.status).toBe("completed");
-      expect(done.headSha).toBe(sha2);
+      expect(done.headSha).toBe(shaC);
+      expect(done.headSha).not.toBe(shaA);
       expect(done.headSha).not.toBe(baseSha);
       expect(done.merge?.mergeCommitSha).toBe(mergeSha);
       expect(repairPrompts).toHaveLength(2);
       expect(repairPrompts[0]).toContain("completed without submitting required structured output via t3_submit_output");
-      expect(repairPrompts[1]).toContain(`No new commit was created beyond base commit '${baseSha}'`);
+      expect(repairPrompts[1]).toContain(`Fix turn rewound git HEAD to ancestor '${shaA}' of previous head '${shaB}'`);
+      expect(fixRetryPrompt).toContain(`No new commit was created beyond base commit '${baseSha}'`);
+    } finally {
+      fake.stop();
+    }
+  });
+
+  test("Bootstrap R-P16/R-P17 (7): bare resume resumes a pending owner-directed review fix after builder_no_output instead of re-stopping on ambiguous_requires_owner", async () => {
+    const caseDir = join(tmpDir, "bootstrap-rp16-owner-review-fix-resume");
+    const repoDir = join(caseDir, "repo");
+    const stateDir = join(caseDir, "state");
+    const baseSha = initGitRepo(repoDir);
+    runGit(["checkout", "-b", "feat/owner-review-fix"], repoDir);
+    const sha1 = commitFile(repoDir, "app.py", "x = 1\n", "c1");
+    let sha2 = "";
+    const mergeSha = "f".repeat(40);
+
+    let ownerFixSendCount = 0;
+    let ownerFixRetryLaunches = 0;
+    const fake = startFakeT3Server({
+      requireRegisteredProject: true,
+      outputHandler: (args) => {
+        const title = String(args.title ?? "");
+        const msg = String(args.message ?? "");
+        if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+          return { status: "no_contract", oracle_command: null, rules: [], reason: "Simple." };
+        }
+        if (title.startsWith("fullsend-build-")) {
+          return { claims: ["Initial"], grade_runner: null };
+        }
+        if (title.includes("arbiter")) {
+          return {
+            ruling: "ambiguous",
+            category: "correctness",
+            decision: "Unclear whether x should be 2 or 3.",
+            reason: "Request does not specify.",
+            precedent_cited: null,
+            precedent_establishes_reading: false,
+            reversible: false,
+            agrees_with: "neither",
+          };
+        }
+        if (title.startsWith("fullsend-fix-")) {
+          ownerFixRetryLaunches += 1;
+          return { claims: ["Owner fix retry failed"], grade_runner: null };
+        }
+        if (msg.includes("Owner authoritative ruling to unblock review stop")) {
+          ownerFixSendCount += 1;
+          if (ownerFixSendCount === 1) {
+            return { claims: ["Forgot commit on owner fix"], grade_runner: null };
+          }
+          // Bare resume (:resumed-1): commits sha2 cleanly!
+          sha2 = commitFile(repoDir, "app.py", "x = 2\n", "owner ruling commit");
+          return { claims: ["Applied owner ruling"], grade_runner: null };
+        }
+        if (msg.includes("Same-Thread Repair Turn")) {
+          return { claims: ["Repair also forgot commit"], grade_runner: null };
+        }
+        if (title.includes("reviewer")) {
+          const headMatch = msg.match(/- Head commit: `([0-9a-f]{40})`/u);
+          const reviewedHead = headMatch?.[1] ?? sha1;
+          if (reviewedHead === sha1) {
+            return {
+              verdict: "CHANGES",
+              reviewed_base: baseSha,
+              reviewed_head: sha1,
+              findings: [
+                {
+                  id: "AMB-1",
+                  severity: "blocker",
+                  category: "correctness",
+                  file: "app.py",
+                  line: 1,
+                  summary: "Value of x is ambiguous.",
+                  claim_challenged: null,
+                },
+              ],
+            };
+          }
+          return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: sha2, findings: [] };
+        }
+        return {};
+      },
+    });
+    const prClient = new FakePrClient();
+    const mergeRunner: MergeRunner = {
+      async mergePr(input) {
+        if (prClient.pr) prClient.pr = { ...prClient.pr, state: "MERGED", mergeCommitSha: mergeSha };
+        return { merged: true, mergeCommitSha: mergeSha, method: input.method, alreadyMerged: false };
+      },
+    };
+    try {
+      fake.registerProject({ id: "proj-rp16-owner", title: "rp16-owner", workspaceRoot: repoDir });
+      const init = initializeRun({
+        requestBytes: Buffer.from("Set x appropriately.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/tstack",
+        baseSha,
+        baseBranch: "main",
+        proofCommands: ["true"],
+        projectId: "proj-rp16-owner",
+        stateDir,
+        mcpUrl: fake.mcpUrl,
+      });
+      const sharedOpts = {
+        stateDir,
+        mcpUrl: fake.mcpUrl,
+        token: fake.token,
+        issueFiler: new InMemoryIssueFiler(),
+        prClient,
+        mergeRunner,
+        pushBranch: () => undefined,
+        proofRunner: () => ({ passed: true, commands: ["true"], summary: "ok" }),
+        sweepRunner: () => ({ status: "skipped" as const, reason: "none" }),
+        integrityScanner: () => ({ flags: [] }),
+        requestBuilderReply: () => ({
+          responses: [{ finding_id: "AMB-1", action: "dispute" as const, reason: "Spec is ambiguous." }],
+        }),
+        ciPollIntervalMs: 0,
+      };
+
+      // Step 1: Review arbiter stops with ambiguous_requires_owner.
+      const ambigStopped = await runPipeline(init.runId, sharedOpts);
+      expect(ambigStopped.status).toBe("stopped");
+      expect(ambigStopped.runStopped?.stage).toBe("review");
+      expect(ambigStopped.runStopped?.stopReason).toBe("ambiguous_requires_owner");
+      const ownerStopSeq = ambigStopped.runStopped!.stoppedSeq;
+
+      // Step 2: Owner resumes with --answer -> owner-directed review fix exhausts initial + repair + retry -> builder_no_output!
+      const fixStopped = await runPipeline(init.runId, {
+        ...sharedOpts,
+        resumeInput: { answer: "Set x = 2." },
+      });
+      expect(fixStopped.status).toBe("stopped");
+      expect(fixStopped.runStopped?.stage).toBe("review");
+      expect(fixStopped.runStopped?.stopReason).toBe("builder_no_output");
+      expect(ownerFixRetryLaunches).toBe(1);
+      expect(fixStopped.pendingFix?.stage).toBe("review");
+      expect(fixStopped.pendingFix?.attempt).toBe(ownerStopSeq);
+
+      // Step 3: Bare resume MUST resume the pending owner-directed review fix (NOT re-stop on ambiguous_requires_owner!) and complete!
+      const done = await runPipeline(init.runId, sharedOpts);
+      expect(done.status).toBe("completed");
+      expect(done.headSha).toBe(sha2);
+      expect(done.merge?.mergeCommitSha).toBe(mergeSha);
+      const ownerFixRpcs = fake.calls
+        .filter(
+          (c) =>
+            (c.toolName === "t3_thread_send" || c.toolName === "t3_thread_launch") &&
+            String(c.args.clientRequestId ?? "").includes(`:fix:review:${ownerStopSeq}:${sha1}`),
+        )
+        .map((c) => `${c.toolName}:${String(c.args.clientRequestId ?? "")}`);
+      expect(ownerFixRpcs).toEqual([
+        `t3_thread_send:fullsend:${init.runId}:fix:review:${ownerStopSeq}:${sha1}`,
+        `t3_thread_send:fullsend:${init.runId}:fix:review:${ownerStopSeq}:${sha1}:repair`,
+        `t3_thread_launch:fullsend:${init.runId}:fix:review:${ownerStopSeq}:${sha1}:retry`,
+        `t3_thread_send:fullsend:${init.runId}:fix:review:${ownerStopSeq}:${sha1}:resumed-1`,
+      ]);
     } finally {
       fake.stop();
     }
