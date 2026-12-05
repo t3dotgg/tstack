@@ -11985,4 +11985,355 @@ sys.exit(2)
       fakeT3.stop();
     }
   });
+
+  test("FB-3 + PY-2: review fix prompt forwards arbiter upheld/dismissed rulings and builder-reply / oracle-arbiter schemas constrain exact IDs and blocker actions", async () => {
+    const {
+      getBuilderReplyOutputSchema,
+      getKeyOracleArbitrationOutputSchema,
+    } = await import("./schemas.ts");
+    const { buildReviewFixFeedback } = await import("./pipeline.ts");
+    const { resolveOracleDisagreementsWithArbiter } = await import("./stages.ts");
+
+    // 1. PY-2 unit assertions on dynamic ID-constrained schemas (no forbidden `pattern` keyword; verbatim IDs preserved).
+    const mixedSchema = getBuilderReplyOutputSchema([
+      { id: "B1", severity: "blocker" },
+      { id: "B2", severity: "blocker" },
+      { id: "N1", severity: "nit" },
+    ]);
+    expect(JSON.stringify(mixedSchema)).not.toContain('"pattern"');
+    const mixedResp = (mixedSchema.properties as Record<string, Record<string, unknown>>).responses!;
+    expect(mixedResp.minItems).toBe(3);
+    expect(mixedResp.maxItems).toBe(3);
+    const anyOfBranches = (mixedResp.items as { anyOf: Array<Record<string, Record<string, Record<string, unknown>>>> }).anyOf;
+    expect(anyOfBranches.length).toBe(2);
+    expect(anyOfBranches[0]!.properties!.finding_id!.enum).toEqual(["B1", "B2"]);
+    expect(anyOfBranches[0]!.properties!.action!.enum).toEqual(["fix", "dispute"]);
+    expect(anyOfBranches[1]!.properties!.finding_id!.enum).toEqual(["N1"]);
+    expect(anyOfBranches[1]!.properties!.action!.enum).toEqual(["fix", "dispute", "decline"]);
+
+    const blockerOnlySchema = getBuilderReplyOutputSchema([{ id: "B1 ", severity: "blocker" }]);
+    const blockerOnlyResp = (blockerOnlySchema.properties as Record<string, Record<string, unknown>>).responses!;
+    expect(blockerOnlyResp.minItems).toBe(1);
+    expect(blockerOnlyResp.maxItems).toBe(1);
+    const blockerOnlyProps = (blockerOnlyResp.items as Record<string, Record<string, Record<string, unknown>>>).properties!;
+    expect(blockerOnlyProps.finding_id!.enum).toEqual(["B1 "]);
+    expect(blockerOnlyProps.action!.enum).toEqual(["fix", "dispute"]);
+
+    const oracleArbSchema = getKeyOracleArbitrationOutputSchema(["D-1111111111", "D-2222222222 "]);
+    expect(JSON.stringify(oracleArbSchema)).not.toContain('"pattern"');
+    const oracleRulings = (oracleArbSchema.properties as Record<string, Record<string, unknown>>).rulings!;
+    expect(oracleRulings.minItems).toBe(2);
+    expect(oracleRulings.maxItems).toBe(2);
+    const oracleIdEnum = (oracleRulings.items as Record<string, Record<string, Record<string, unknown>>>).properties!.id!.enum;
+    expect(oracleIdEnum).toEqual(["D-1111111111", "D-2222222222 "]);
+
+    // 1b. FB-3 downgraded-finding check: an upheld ruling excluded from fixFindingIds by category policy
+    //     must NEVER be labeled MUST FIX; only fixFindingIds determines mandatory fixes.
+    const downgradedFeedback = buildReviewFixFeedback({
+      round: 2,
+      headSha: "a".repeat(40),
+      reviewOutput: {
+        verdict: "CHANGES",
+        reviewed_base: "b".repeat(40),
+        reviewed_head: "a".repeat(40),
+        findings: [
+          {
+            id: "B3",
+            severity: "blocker",
+            category: "naming-style",
+            file: "app.ts",
+            line: 2,
+            summary: "Prefer explicit name",
+            claim_challenged: null,
+          },
+          {
+            id: "N1",
+            severity: "nit",
+            category: "comment-clarity",
+            file: "app.ts",
+            line: 1,
+            summary: "Clarify JSDoc comment",
+            claim_challenged: null,
+          },
+        ],
+      },
+      responses: [
+        { finding_id: "B3", action: "dispute", reason: "Style preference." },
+        { finding_id: "N1", action: "fix", reason: "Will update doc." },
+      ],
+      disputeResolution: {
+        action: "fix",
+        fixFindingIds: [],
+        rulings: [
+          {
+            findingId: "B3",
+            findingKey: "naming-style:app.ts:2",
+            outcome: "upheld",
+            decision: "Optional rename.",
+            reason: "Downgraded by category policy after repeated naming disputes.",
+          },
+        ],
+      },
+    });
+    expect(downgradedFeedback).toBe(
+      [
+        `Address review round 2 findings on ${"a".repeat(40)}.`,
+        "",
+        "Agreed findings to fix:",
+        "- [N1] (nit) app.ts:1: Clarify JSDoc comment (planned fix: Will update doc.)",
+        "",
+        "Arbiter-downgraded findings (non-mandatory — fix optional):",
+        "- [B3] Arbiter upheld but downgraded to non-mandatory (fix optional): Downgraded by category policy after repeated naming disputes. | Decision: Optional rename.",
+      ].join("\n"),
+    );
+
+    // 2. End-to-end pipeline: builder disputes B1 & B2 and agrees to fix N1; arbiter upholds B1 & dismisses B2 ->
+    //    builder_reply receives PY-2 constrained schema, and fixRunner feedback receives B1 upheld reason/decision,
+    //    N1 agreed fix, and B2 settled dismissal!
+    const caseDir = join(tmpDir, "fb3-py2-review-arbiter");
+    const repoDir = join(caseDir, "repo");
+    const stateDir = join(caseDir, "state");
+    mkdirSync(caseDir, { recursive: true });
+    const baseSha = initGitRepo(repoDir);
+    runGit(["checkout", "-b", "feat/fb3-py2"], repoDir);
+    const sha1 = commitFile(repoDir, "app.ts", "export function f(x: string) { return x[0]; }\n", "initial impl");
+    let currentHead = sha1;
+    let reviewCalls = 0;
+    const seenReplySchemas: Array<Record<string, unknown>> = [];
+    const seenFixFeedbacks: string[] = [];
+    const seenOracleArbSchemas: Array<Record<string, unknown>> = [];
+
+    const fakeT3 = startFakeT3Server({
+      outputHandler: (args) => {
+        const title = String(args.title ?? "");
+        const message = String(args.message ?? "");
+        const outputSchema = (args.outputSchema ?? {}) as Record<string, unknown>;
+        if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+          return {
+            status: "no_contract",
+            grade_mode: null,
+            entry_point: null,
+            oracle_command: null,
+            base_runner: null,
+            rules: [],
+            public_fixtures: [],
+            reason: "Simple guard fix.",
+          };
+        }
+        if (title.includes("reviewer")) {
+          reviewCalls += 1;
+          if (reviewCalls === 1) {
+            return {
+              verdict: "CHANGES",
+              reviewed_base: baseSha,
+              reviewed_head: sha1,
+              findings: [
+                {
+                  id: "B1",
+                  severity: "blocker",
+                  category: "null-guard",
+                  file: "app.ts",
+                  line: 1,
+                  summary: "Missing empty-input guard",
+                  claim_challenged: null,
+                },
+                {
+                  id: "B2",
+                  severity: "blocker",
+                  category: "naming-style",
+                  file: "app.ts",
+                  line: 1,
+                  summary: "Rename internal helper",
+                  claim_challenged: null,
+                },
+                {
+                  id: "N1",
+                  severity: "nit",
+                  category: "comment-clarity",
+                  file: "app.ts",
+                  line: 1,
+                  summary: "Clarify JSDoc comment",
+                  claim_challenged: null,
+                },
+              ],
+            };
+          }
+          return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: currentHead, findings: [] };
+        }
+        if (title.includes("arbiter")) {
+          if (message.includes("D-aaaaaaaaaa")) {
+            seenOracleArbSchemas.push(outputSchema);
+            return {
+              rulings: [{ id: "D-aaaaaaaaaa", choice: "pick_a", reason: "Oracle A matches spec." }],
+              summary: "Picked A.",
+            };
+          }
+          if (message.includes("[B1]") || message.includes("Missing empty-input guard")) {
+            return {
+              ruling: "uphold",
+              agrees_with: "reviewer",
+              category: "null-guard",
+              precedent_establishes_reading: false,
+              precedent_cited: null,
+              reversible: true,
+              decision: "Return null when input string is empty.",
+              reason: "Spec explicitly requires returning null on empty input.",
+            };
+          }
+          return {
+            ruling: "dismiss",
+            agrees_with: "builder",
+            category: "naming-style",
+            precedent_establishes_reading: false,
+            precedent_cited: null,
+            reversible: true,
+            decision: "Keep internal helper name as-is.",
+            reason: "Helper name is internal and outside the request scope.",
+          };
+        }
+        throw new Error(`Unexpected checker title: ${title}`);
+      },
+    });
+    try {
+      const init = initializeRun({
+        requestBytes: Buffer.from("Implement f(x) returning null on empty input.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/tstack",
+        baseSha,
+        baseBranch: "main",
+        proofCommands: ["true"],
+        projectId: "proj-fb3-py2",
+        stateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        mode: "full",
+      });
+      const completed = await runPipeline(init.runId, {
+        stateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        issueFiler: new InMemoryIssueFiler(),
+        prClient: new FakePrClient(),
+        mergeRunner: {
+          mergePr: async () => ({
+            merged: true,
+            mergeCommitSha: "d".repeat(40),
+            method: "merge" as const,
+            alreadyMerged: false,
+          }),
+        },
+        gateRecorder: { recordAll: () => ["proof", "answer-key", "sweep", "integrity", "review"] },
+        pushBranch: () => undefined,
+        buildRunner: () => ({ headSha: sha1, branch: "feat/fb3-py2", baseBranch: "main" }),
+        requestBuilderReply: (ctx) => {
+          seenReplySchemas.push(ctx.outputSchema);
+          return {
+            responses: [
+              { finding_id: "B1", action: "dispute", reason: "Caller always passes non-empty string." },
+              { finding_id: "B2", action: "dispute", reason: "Helper name is purely internal." },
+              { finding_id: "N1", action: "fix", reason: "Will add JSDoc return note." },
+            ],
+          };
+        },
+        fixRunner: (fixCtx: { stage: string; feedback: string }) => {
+          expect(fixCtx.stage).toBe("review");
+          seenFixFeedbacks.push(fixCtx.feedback);
+          currentHead = commitFile(
+            repoDir,
+            "app.ts",
+            "/** Returns first char or null. */\nexport function f(x: string) { return x.length === 0 ? null : x[0]; }\n",
+            "guard empty input and add doc",
+          );
+          return { headSha: currentHead };
+        },
+        integrityScanner: () => ({ flags: [] }),
+        ciPollIntervalMs: 1,
+      });
+
+      expect(completed.runStopped).toBeUndefined();
+      expect(completed.status).toBe("completed");
+      expect(seenReplySchemas.length).toBe(1);
+      const wiredResp = (seenReplySchemas[0]!.properties as Record<string, Record<string, unknown>>).responses!;
+      expect(wiredResp.minItems).toBe(3);
+      expect(wiredResp.maxItems).toBe(3);
+      const wiredAnyOf = (wiredResp.items as { anyOf: Array<Record<string, Record<string, Record<string, unknown>>>> }).anyOf;
+      expect(wiredAnyOf[0]!.properties!.finding_id!.enum).toEqual(["B1", "B2"]);
+      expect(wiredAnyOf[0]!.properties!.action!.enum).toEqual(["fix", "dispute"]);
+      expect(wiredAnyOf[1]!.properties!.finding_id!.enum).toEqual(["N1"]);
+      expect(wiredAnyOf[1]!.properties!.action!.enum).toEqual(["fix", "dispute", "decline"]);
+
+      expect(seenFixFeedbacks.length).toBe(1);
+      const fb = seenFixFeedbacks[0]!;
+      expect(fb).toBe(
+        [
+          `Address review round 1 findings on ${sha1}.`,
+          "",
+          "Arbiter-upheld blockers (MUST FIX):",
+          "- [B1] (blocker) app.ts:1: Missing empty-input guard — Arbiter upheld — MUST FIX: Spec explicitly requires returning null on empty input. | Decision: Return null when input string is empty.",
+          "",
+          "Agreed findings to fix:",
+          "- [N1] (nit) app.ts:1: Clarify JSDoc comment (planned fix: Will add JSDoc return note.)",
+          "",
+          "Arbiter-dismissed disputes (settled — no fix required unless needed for another fix):",
+          "- [B2] Arbiter dismissed (settled): Helper name is internal and outside the request scope. | Decision: Keep internal helper name as-is.",
+        ].join("\n"),
+      );
+
+      // 3. PY-2 live wiring for `resolveOracleDisagreementsWithArbiter`: verify outputSchema constrains `id` enum & length.
+      const { McpClient } = await import("./t3.ts");
+      const { readLockFileRaw } = await import("./lock.ts");
+      const { runPreflight } = await import("./preflight.ts");
+      const client = new McpClient({ mcpUrl: fakeT3.mcpUrl, token: fakeT3.token });
+      const preflight = await runPreflight({
+        client,
+        repoRoot: repoDir,
+        lockPath: join(process.cwd(), "skills/full-send/driver/lock.json"),
+      });
+      const arbRes = await resolveOracleDisagreementsWithArbiter({
+        runId: init.runId,
+        runDir: init.runPaths.runDir,
+        oraclesDir: join(init.runPaths.runDir, "oracles"),
+        requestPath: init.runPaths.requestPath,
+        journalPath: init.runPaths.journalPath,
+        repoRoot: repoDir,
+        baseSha,
+        expectedRequestSha256: init.requestSha256,
+        entryPoint: {
+          kind: "function",
+          name: "f",
+          signature: "f(x: string) -> string | null",
+          input_schema: "string",
+          output_schema: "string | null",
+        },
+        rules: ["R-EMPTY"],
+        modelA: "gpt-6.2-sol",
+        modelB: "gemini-4-neon",
+        disagreements: [
+          {
+            id: "D-aaaaaaaaaa",
+            layer: "core",
+            rule_a: "R-EMPTY",
+            rule_b: "R-EMPTY",
+            input: { x: "" },
+            expected_a: null,
+            expected_b: "",
+          },
+        ],
+        briefId: "key-oracle-arb-py2",
+        clientRequestId: `fullsend:${init.runId}:key:oracle-arb:py2`,
+        lock: preflight.lock ?? readLockFileRaw(join(process.cwd(), "skills/full-send/driver/lock.json")),
+        capabilities: preflight.capabilities!,
+        client,
+      });
+      expect(arbRes.status).toBe("resolved");
+      expect(seenOracleArbSchemas.length).toBe(1);
+      const wiredOracleRulings = (seenOracleArbSchemas[0]!.properties as Record<string, Record<string, unknown>>).rulings!;
+      expect(wiredOracleRulings.minItems).toBe(1);
+      expect(wiredOracleRulings.maxItems).toBe(1);
+      expect(
+        (wiredOracleRulings.items as Record<string, Record<string, Record<string, unknown>>>).properties!.id!.enum,
+      ).toEqual(["D-aaaaaaaaaa"]);
+    } finally {
+      fakeT3.stop();
+    }
+  });
 });
