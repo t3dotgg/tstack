@@ -94,6 +94,79 @@ function tryParseEmbeddedJson(value: string): unknown | undefined {
   return undefined;
 }
 
+function findEmbeddedJsonSlices(
+  value: string,
+): Array<{ readonly start: number; readonly end: number; readonly parsed: unknown }> {
+  const slices: Array<{ readonly start: number; readonly end: number; readonly parsed: unknown }> = [];
+  let i = 0;
+  while (i < value.length) {
+    const ch = value[i];
+    if (ch !== "{" && ch !== "[") {
+      i += 1;
+      continue;
+    }
+    const stack: string[] = [ch === "{" ? "}" : "]"];
+    let inString = false;
+    let escaped = false;
+    let end = -1;
+    for (let j = i + 1; j < value.length; j += 1) {
+      const c = value[j]!;
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (c === "\\") {
+          escaped = true;
+        } else if (c === '"') {
+          inString = false;
+        }
+        continue;
+      }
+      if (c === '"') {
+        inString = true;
+      } else if (c === "{") {
+        stack.push("}");
+      } else if (c === "[") {
+        stack.push("]");
+      } else if (c === "}" || c === "]") {
+        if (stack.length === 0 || stack[stack.length - 1] !== c) {
+          break;
+        }
+        stack.pop();
+        if (stack.length === 0) {
+          end = j + 1;
+          break;
+        }
+      }
+    }
+    if (end !== -1) {
+      try {
+        const parsed = JSON.parse(value.slice(i, end));
+        if (typeof parsed === "object" && parsed !== null) {
+          slices.push({ start: i, end, parsed });
+          i = end;
+          continue;
+        }
+      } catch {
+        // Not valid JSON; advance past opening delimiter and keep scanning.
+      }
+    }
+    i += 1;
+  }
+  return slices;
+}
+
+function isSensitiveDiagnosticKey(key: string, extraForbiddenTerms: ReadonlyArray<string>): boolean {
+  for (const pat of FORBIDDEN_SECRET_PATTERNS) {
+    if (pat.re.test(key)) return true;
+  }
+  const lower = key.toLowerCase();
+  for (const term of extraForbiddenTerms) {
+    const trimmed = term.trim().toLowerCase();
+    if (trimmed.length >= 3 && lower.includes(trimmed)) return true;
+  }
+  return false;
+}
+
 function scanTextForSecretPatterns(
   text: string,
   path: string,
@@ -140,6 +213,28 @@ function scanValueForSanitizationViolations(
       );
       return;
     }
+    const slices = findEmbeddedJsonSlices(value);
+    if (slices.length > 0) {
+      let cursor = 0;
+      for (let idx = 0; idx < slices.length; idx += 1) {
+        const s = slices[idx]!;
+        if (s.start > cursor) {
+          scanTextForSecretPatterns(value.slice(cursor, s.start), path, extraForbiddenTerms, out);
+        }
+        scanValueForSanitizationViolations(
+          s.parsed,
+          `${path}<embedded-json[${idx}]>`,
+          extraForbiddenTerms,
+          out,
+          insideSensitiveSubtree,
+        );
+        cursor = s.end;
+      }
+      if (cursor < value.length) {
+        scanTextForSecretPatterns(value.slice(cursor), path, extraForbiddenTerms, out);
+      }
+      return;
+    }
     scanTextForSecretPatterns(value, path, extraForbiddenTerms, out);
     return;
   }
@@ -157,8 +252,9 @@ function scanValueForSanitizationViolations(
   }
   if (typeof value === "object" && value !== null) {
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      const childPath = `${path}.${k}`;
-      // Scan object keys too (catches emails, local paths, tokens, or operator terms in keys)
+      const safeKeySegment = isSensitiveDiagnosticKey(k, extraForbiddenTerms) ? "[REDACTED_KEY]" : k;
+      const childPath = `${path}.${safeKeySegment}`;
+      // Scan object keys too (catches emails, local paths, tokens, or operator terms in keys without echoing them)
       scanTextForSecretPatterns(k, `${path}<key>`, extraForbiddenTerms, out);
       const sensitiveChild = insideSensitiveSubtree || isSensitiveFieldName(k);
       scanValueForSanitizationViolations(v, childPath, extraForbiddenTerms, out, sensitiveChild);
@@ -352,6 +448,24 @@ export class FixtureSanitizer {
       const sanitizedObj = this.sanitizeValue(embedded);
       const pretty = input.includes("\n");
       return pretty ? JSON.stringify(sanitizedObj, null, 2) : JSON.stringify(sanitizedObj);
+    }
+    const slices = findEmbeddedJsonSlices(input);
+    if (slices.length > 0) {
+      let out = "";
+      let cursor = 0;
+      for (const s of slices) {
+        if (s.start > cursor) {
+          out += this.sanitizePlainString(input.slice(cursor, s.start));
+        }
+        const rawSlice = input.slice(s.start, s.end);
+        const sanitizedSlice = this.sanitizeValue(s.parsed);
+        out += rawSlice.includes("\n") ? JSON.stringify(sanitizedSlice, null, 2) : JSON.stringify(sanitizedSlice);
+        cursor = s.end;
+      }
+      if (cursor < input.length) {
+        out += this.sanitizePlainString(input.slice(cursor));
+      }
+      return out;
     }
     return this.sanitizePlainString(input);
   }
