@@ -11768,119 +11768,112 @@ sys.exit(2)
 
       // P1 regression: a completed integrity_judge receipt stored under `:cap-retry-2` (after attempt 1
       // ended with `checker_no_output`) must replay cleanly without launching another judge.
-      const stateDirCapRetry = join(caseDir, "state-cap-retry");
-      const initCapRetry = initializeRun({
+      const stateDirLegacyRetry = join(caseDir, "state-legacy-cap-retry");
+      const initLeg = initializeRun({
         requestBytes: Buffer.from("Add regression test for 2 + 3 == 5.\n", "utf8"),
         repoRoot: repoDir,
         repoSlug: "BrettHamlin/tstack",
         baseSha,
         baseBranch: "main",
         proofCommands: ["true"],
-        projectId: "proj-cap-retry",
-        stateDir: stateDirCapRetry,
+        projectId: "proj-legacy-cap-retry",
+        stateDir: stateDirLegacyRetry,
         mcpUrl: fakeT3.mcpUrl,
         mode: "full",
       });
-      const retryCidBase = `fullsend:${initCapRetry.runId}:integrity:1:${sha2}`;
-      const retryCid = `${retryCidBase}:cap-retry-2`;
-      const retryBrief = assembleBrief({
-        runDir: initCapRetry.runPaths.runDir,
-        requestPath: initCapRetry.runPaths.requestPath,
-        expectedRequestSha256: initCapRetry.requestSha256,
+      const legCidBase = `fullsend:${initLeg.runId}:integrity:1:${sha2}`;
+      const legCidRetry = `${legCidBase}:cap-retry-2`;
+      const legBrief = assembleBrief({
+        runDir: initLeg.runPaths.runDir,
+        requestPath: initLeg.runPaths.requestPath,
+        expectedRequestSha256: initLeg.requestSha256,
         role: "integrity_judge",
         briefId: `integrity-1-${sha2.slice(0, 12)}`,
         baseSha,
         headSha: sha2,
         findingContext: `Test-integrity scan flags:\n- [${expectedEdgeFlagId}] edge.test.ts:1  [new test file added]`,
       });
-      appendNextJournalEntry(initCapRetry.runPaths.journalPath, {
-        runId: initCapRetry.runId,
+      appendNextJournalEntry(initLeg.runPaths.journalPath, {
+        runId: initLeg.runId,
         type: "build_completed",
         stage: "build",
-        transitionId: `${initCapRetry.runId}:build:completed`,
+        transitionId: `${initLeg.runId}:build:completed`,
         payload: { headSha: sha2, branch: "feat/fb1-py1", baseBranch: "main" },
       });
-      appendNextJournalEntry(initCapRetry.runPaths.journalPath, {
-        runId: initCapRetry.runId,
+      appendNextJournalEntry(initLeg.runPaths.journalPath, {
+        runId: initLeg.runId,
         type: "proof_recorded",
         stage: "proof",
-        transitionId: `${initCapRetry.runId}:proof:1`,
+        transitionId: `${initLeg.runId}:proof:1`,
         payload: { attempt: 1, headSha: sha2, passed: true, commands: ["true"], summary: "ok" },
       });
-      appendNextJournalEntry(initCapRetry.runPaths.journalPath, {
-        runId: initCapRetry.runId,
+      appendNextJournalEntry(initLeg.runPaths.journalPath, {
+        runId: initLeg.runId,
         type: "transition_completed",
         stage: "proof",
-        transitionId: `${initCapRetry.runId}:proof:completed`,
+        transitionId: `${initLeg.runId}:proof:completed`,
         payload: { headSha: sha2 },
       });
-      appendNextJournalEntry(initCapRetry.runPaths.journalPath, {
-        runId: initCapRetry.runId,
+      appendNextJournalEntry(initLeg.runPaths.journalPath, {
+        runId: initLeg.runId,
         type: "checker_no_output",
         stage: "checker",
-        transitionId: `${retryCidBase}:no_output`,
+        transitionId: `${legCidBase}:no_output`,
         payload: {
           role: "integrity_judge",
-          briefId: retryBrief.briefId,
-          briefSha256: retryBrief.briefSha256,
-          requestSha256: initCapRetry.requestSha256,
+          briefId: legBrief.briefId,
+          briefSha256: legBrief.briefSha256,
+          requestSha256: initLeg.requestSha256,
           baseSha,
           commitSha: sha2,
-          clientRequestId: retryCidBase,
+          clientRequestId: legCidBase,
           modelSelection: { provider: "codex", model: "gpt-6.2-sol", options: [{ id: "reasoningEffort", value: "high" }] },
           provider: "codex",
           model: "gpt-6.2-sol",
           error: "attempt 1 produced no output",
         },
       });
-      appendNextJournalEntry(initCapRetry.runPaths.journalPath, {
-        runId: initCapRetry.runId,
+      appendNextJournalEntry(initLeg.runPaths.journalPath, {
+        runId: initLeg.runId,
         type: "checker_completed",
         stage: "checker",
-        transitionId: `${retryCid}:completed`,
+        transitionId: `${legCidRetry}:completed`,
         payload: {
           role: "integrity_judge",
-          briefId: retryBrief.briefId,
-          briefSha256: retryBrief.briefSha256,
-          requestSha256: initCapRetry.requestSha256,
+          briefId: legBrief.briefId,
+          briefSha256: legBrief.briefSha256,
+          requestSha256: initLeg.requestSha256,
           baseSha,
           commitSha: sha2,
-          clientRequestId: retryCid,
+          clientRequestId: legCidRetry,
           modelSelection: { provider: "codex", model: "gpt-6.2-sol", options: [{ id: "reasoningEffort", value: "high" }] },
           provider: "codex",
           model: "gpt-6.2-sol",
           output: {
             verdict: "PASS",
             rulings: [
-              {
-                flag_id: expectedEdgeFlagId,
-                ruling: "KEEP",
-                rule: "R7",
-                category: "new-test",
-                reason: "Retry KEEP.",
-                alternative: null,
-              },
+              { flag_id: expectedEdgeFlagId, ruling: "KEEP", rule: "R7", category: "new-test", reason: "Legacy retry KEEP.", alternative: null },
             ],
           },
         },
       });
-      appendNextJournalEntry(initCapRetry.runPaths.journalPath, {
-        runId: initCapRetry.runId,
+      appendNextJournalEntry(initLeg.runPaths.journalPath, {
+        runId: initLeg.runId,
         type: "checker_cleaned_up",
         stage: "checker",
-        transitionId: `${retryCid}:cleaned_up`,
+        transitionId: `${legCidRetry}:cleaned_up`,
         payload: {
           role: "integrity_judge",
-          briefId: retryBrief.briefId,
-          briefSha256: retryBrief.briefSha256,
-          requestSha256: initCapRetry.requestSha256,
+          briefId: legBrief.briefId,
+          briefSha256: legBrief.briefSha256,
+          requestSha256: initLeg.requestSha256,
           baseSha,
           commitSha: sha2,
-          clientRequestId: retryCid,
+          clientRequestId: legCidRetry,
         },
       });
-      const retryDone = await runPipeline(initCapRetry.runId, {
-        stateDir: stateDirCapRetry,
+      const legDone = await runPipeline(initLeg.runId, {
+        stateDir: stateDirLegacyRetry,
         mcpUrl: fakeT3.mcpUrl,
         token: fakeT3.token,
         issueFiler: new InMemoryIssueFiler(),
@@ -11902,10 +11895,10 @@ sys.exit(2)
         }),
         ciPollIntervalMs: 1,
       });
-      expect(retryDone.runStopped).toBeUndefined();
-      expect(retryDone.status).toBe("completed");
-      expect(retryDone.integrityRuns.at(-1)?.rulings[0]?.ruling).toBe("KEEP");
-      expect(retryDone.integrityRuns.at(-1)?.rulings[0]?.reason).toBe("Retry KEEP.");
+      expect(legDone.runStopped).toBeUndefined();
+      expect(legDone.status).toBe("completed");
+      expect(legDone.integrityRuns.at(-1)?.rulings[0]?.ruling).toBe("KEEP");
+      expect(legDone.integrityRuns.at(-1)?.rulings[0]?.reason).toBe("Legacy retry KEEP.");
       // Replay must reuse the completed `:cap-retry-2` journal receipt without launching a 3rd integrity judge.
       expect(judgeCalls.length).toBe(2);
     } finally {
