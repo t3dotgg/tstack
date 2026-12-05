@@ -1,0 +1,554 @@
+/**
+ * Typed T3 MCP port: parses every T3 tool reply once at the boundary.
+ *
+ * Covers all 11 T3 tools used by the driver without changing wire arguments
+ * or call order. Verified directly against the recorded fixtures under
+ * `fixtures/t3/`.
+ */
+
+import { isRecord, omitUndefined, readBool, readInt, readNumber, readString, readTrimmed } from "./codec.ts";
+import type {
+  CreatedT3Project,
+  McpToolCaller,
+  McpToolCallHooks,
+  ModelSelection,
+  OrchestratorCapabilities,
+} from "./t3.ts";
+
+// --- Parsed reply types for all 11 T3 tools ---
+
+export interface T3ListedProject {
+  readonly id: string;
+  readonly title?: string;
+  readonly workspaceRoot?: string;
+}
+
+export interface T3ProjectListPage {
+  readonly projects: ReadonlyArray<T3ListedProject>;
+  readonly nextCursor: number | null;
+  readonly hasExplicitNextCursor: boolean;
+  readonly rawNextCursor: unknown;
+}
+
+export interface T3ProjectDeleteReply {
+  readonly id?: string;
+  readonly deletedAt?: string | null;
+}
+
+export interface T3ListedThread {
+  readonly threadId?: string;
+  readonly id?: string;
+  readonly projectId?: string;
+  readonly status?: string;
+  readonly title?: string;
+  readonly link?: string;
+}
+
+export interface T3ThreadListPage {
+  readonly hasThreadsArray: boolean;
+  readonly threads: ReadonlyArray<T3ListedThread>;
+  readonly nextCursor?: number | null;
+  readonly rawNextCursor?: unknown;
+  readonly projectId?: string;
+  readonly total?: number;
+}
+
+export interface T3ThreadLaunchReply {
+  readonly threadId?: string;
+  readonly runId?: string;
+  readonly status?: string;
+  readonly projectId?: string;
+  readonly link?: string;
+  readonly deduplicated?: boolean;
+}
+
+export interface T3ThreadSendReply {
+  readonly threadId?: string;
+  readonly runId?: string;
+  readonly status?: string;
+  readonly messageId?: string;
+  readonly delivery?: string;
+  readonly link?: string;
+}
+
+export interface T3ThreadWaitReply {
+  readonly threadId?: string;
+  readonly runId?: string;
+  readonly status?: string;
+  readonly timedOut: boolean;
+  readonly pendingRequestCount?: number;
+  readonly output?: unknown;
+}
+
+export interface T3ThreadInterruptReply {
+  readonly threadId?: string;
+  readonly runId?: string;
+  readonly status?: string;
+}
+
+export interface T3ThreadRunSummary {
+  readonly runId?: string;
+  readonly status?: string;
+  readonly clientRequestId?: string;
+  readonly ordinal?: number;
+}
+
+export interface T3ThreadSummary {
+  readonly threadId?: string;
+  readonly status?: string;
+  readonly pendingRequestCount?: number;
+  readonly latestRunId?: string;
+  readonly activeRunId?: string;
+  readonly itemCount?: number;
+  readonly providerInstanceId?: string;
+  readonly model?: string;
+  readonly link?: string;
+}
+
+export interface T3ThreadItem {
+  readonly itemId?: string;
+  readonly id?: string;
+  readonly runId?: string;
+  readonly clientRequestId?: string;
+  readonly position?: number;
+  readonly kind?: string;
+  readonly type?: string;
+  readonly itemType?: string;
+  readonly role?: string;
+  readonly author?: string;
+  readonly status?: string;
+  readonly title?: string;
+  readonly toolName?: string;
+  readonly summary?: string;
+  readonly command?: string;
+  readonly detail?: string;
+  readonly message?: string;
+  readonly text?: string;
+  readonly textTruncated?: boolean;
+  readonly nextTextOffset?: number;
+  readonly isError?: boolean;
+  readonly requestId?: string;
+  readonly questions?: ReadonlyArray<unknown>;
+  readonly raw: Readonly<Record<string, unknown>>;
+}
+
+export interface T3ThreadReadReply {
+  readonly thread?: T3ThreadSummary;
+  readonly items: ReadonlyArray<T3ThreadItem>;
+  readonly item?: T3ThreadItem;
+  readonly text?: string;
+  readonly textTruncated?: boolean;
+  readonly nextTextOffset?: number;
+  readonly recentRuns: ReadonlyArray<T3ThreadRunSummary>;
+  readonly hasMore: boolean;
+  readonly nextPosition?: number;
+  readonly earlierPosition?: number;
+  readonly pendingRequestCount: number;
+  readonly threadStatus?: string;
+  readonly latestRunId?: string;
+  readonly activeRunId?: string;
+  readonly itemCount?: number;
+}
+
+export interface T3PendingRequestListReply {
+  readonly entries: ReadonlyArray<string | Readonly<Record<string, unknown>>>;
+}
+
+export interface T3PendingRequestReadReply {
+  readonly request: Readonly<Record<string, unknown>>;
+  readonly requestId?: string;
+  readonly questions?: ReadonlyArray<unknown>;
+}
+
+// --- Boundary parsers (exported for contract testing against fixtures/t3/) ---
+
+export function parseCapabilitiesReply(raw: unknown): OrchestratorCapabilities {
+  if (!isRecord(raw) || !Array.isArray(raw.providers)) {
+    throw new Error("orchestrator_capabilities returned no providers array.");
+  }
+  return raw as unknown as OrchestratorCapabilities;
+}
+
+export function parseProjectCreateReply(
+  raw: unknown,
+  fallback?: { readonly title?: string; readonly workspaceRoot?: string },
+): CreatedT3Project {
+  const obj = isRecord(raw) ? raw : {};
+  const id = readTrimmed(obj.id);
+  if (!id) throw new Error("t3_project_create returned no project id.");
+  return omitUndefined({
+    id,
+    title: readString(obj.title) ?? fallback?.title ?? "",
+    workspaceRoot: readString(obj.workspaceRoot) ?? fallback?.workspaceRoot,
+  });
+}
+
+export function parseProjectDeleteReply(raw: unknown): T3ProjectDeleteReply {
+  if (!isRecord(raw)) return {};
+  return omitUndefined({
+    id: readTrimmed(raw.id),
+    deletedAt: raw.deletedAt === null ? null : readString(raw.deletedAt),
+  });
+}
+
+export function parseProjectListPageReply(
+  raw: unknown,
+  opts?: { readonly strict?: boolean },
+): T3ProjectListPage {
+  const strict = opts?.strict === true;
+  if (!isRecord(raw)) {
+    if (strict) throw new Error("t3_project_list returned a non-object response.");
+    return { projects: [], nextCursor: null, hasExplicitNextCursor: false, rawNextCursor: undefined };
+  }
+  if (!Array.isArray(raw.projects)) {
+    if (strict) throw new Error("t3_project_list response missing 'projects' array.");
+    return {
+      projects: [],
+      nextCursor: readInt(raw.nextCursor) ?? null,
+      hasExplicitNextCursor: Object.prototype.hasOwnProperty.call(raw, "nextCursor"),
+      rawNextCursor: raw.nextCursor,
+    };
+  }
+  const projects: T3ListedProject[] = [];
+  for (const proj of raw.projects) {
+    if (!isRecord(proj)) {
+      if (strict) throw new Error("t3_project_list returned a malformed project entry.");
+      continue;
+    }
+    const id = readTrimmed(proj.id);
+    if (!id) {
+      if (strict) throw new Error("t3_project_list returned a project entry without a valid id.");
+      continue;
+    }
+    projects.push(
+      omitUndefined({
+        id,
+        title: readString(proj.title),
+        workspaceRoot: readString(proj.workspaceRoot),
+      }),
+    );
+  }
+  const hasExplicitNextCursor = Object.prototype.hasOwnProperty.call(raw, "nextCursor");
+  const nextCursor = readInt(raw.nextCursor) ?? null;
+  return {
+    projects,
+    nextCursor,
+    hasExplicitNextCursor,
+    rawNextCursor: raw.nextCursor,
+  };
+}
+
+export function parseThreadListPageReply(raw: unknown): T3ThreadListPage {
+  if (!isRecord(raw) || !Array.isArray(raw.threads)) {
+    return {
+      hasThreadsArray: false,
+      threads: [],
+      nextCursor: undefined,
+      rawNextCursor: isRecord(raw) ? raw.nextCursor : undefined,
+    };
+  }
+  const threads: T3ListedThread[] = raw.threads.map((item) => {
+    if (!isRecord(item)) return {};
+    return omitUndefined({
+      threadId: readTrimmed(item.threadId),
+      id: readTrimmed(item.id),
+      projectId: readTrimmed(item.projectId),
+      status: readTrimmed(item.status),
+      title: readString(item.title),
+      link: readString(item.link),
+    });
+  });
+  const nextCursor = raw.nextCursor === null ? null : readInt(raw.nextCursor);
+  return omitUndefined({
+    hasThreadsArray: true,
+    threads,
+    nextCursor,
+    rawNextCursor: raw.nextCursor,
+    projectId: readTrimmed(raw.projectId),
+    total: readInt(raw.total, 0),
+  });
+}
+
+export function parseThreadLaunchReply(raw: unknown): T3ThreadLaunchReply {
+  if (!isRecord(raw)) return {};
+  return omitUndefined({
+    threadId: readTrimmed(raw.threadId),
+    runId: readTrimmed(raw.runId),
+    status: readTrimmed(raw.status),
+    projectId: readTrimmed(raw.projectId),
+    link: readString(raw.link),
+    deduplicated: readBool(raw.deduplicated),
+  });
+}
+
+export function parseThreadSendReply(raw: unknown): T3ThreadSendReply {
+  if (!isRecord(raw)) return {};
+  return omitUndefined({
+    threadId: readTrimmed(raw.threadId),
+    runId: readTrimmed(raw.runId),
+    status: readTrimmed(raw.status),
+    messageId: readTrimmed(raw.messageId),
+    delivery: readTrimmed(raw.delivery),
+    link: readString(raw.link),
+  });
+}
+
+export function parseThreadWaitReply(raw: unknown): T3ThreadWaitReply {
+  const obj = isRecord(raw) ? raw : {};
+  const pendingRequestCount = readInt(obj.pendingRequestCount, 1);
+  const hasOutput = Object.prototype.hasOwnProperty.call(obj, "output");
+  const base = omitUndefined({
+    threadId: readTrimmed(obj.threadId),
+    runId: readTrimmed(obj.runId),
+    status: readTrimmed(obj.status),
+    timedOut: obj.timedOut === true,
+    pendingRequestCount,
+  });
+  return hasOutput ? { ...base, output: obj.output } : base;
+}
+
+export function parseThreadInterruptReply(raw: unknown): T3ThreadInterruptReply {
+  if (!isRecord(raw)) return {};
+  return omitUndefined({
+    threadId: readTrimmed(raw.threadId),
+    runId: readTrimmed(raw.runId),
+    status: readTrimmed(raw.status),
+  });
+}
+
+function parseThreadItem(raw: Record<string, unknown>): T3ThreadItem {
+  return omitUndefined({
+    itemId: readTrimmed(raw.itemId),
+    id: readTrimmed(raw.id),
+    runId: readTrimmed(raw.runId),
+    clientRequestId: readTrimmed(raw.clientRequestId),
+    position: typeof raw.position === "number" && Number.isFinite(raw.position) ? raw.position : undefined,
+    kind: readTrimmed(raw.kind),
+    type: readTrimmed(raw.type),
+    itemType: readTrimmed(raw.itemType),
+    role: readTrimmed(raw.role),
+    author: readTrimmed(raw.author),
+    status: readTrimmed(raw.status),
+    title: readString(raw.title),
+    toolName: readString(raw.toolName),
+    summary: readTrimmed(raw.summary),
+    command: readTrimmed(raw.command),
+    detail: readTrimmed(raw.detail),
+    message: readTrimmed(raw.message),
+    text: readString(raw.text),
+    textTruncated: readBool(raw.textTruncated),
+    nextTextOffset: readNumber(raw.nextTextOffset),
+    isError: readBool(raw.isError),
+    requestId: readTrimmed(raw.requestId),
+    questions: Array.isArray(raw.questions) ? raw.questions : undefined,
+    raw,
+  });
+}
+
+function parseThreadRunSummary(raw: Record<string, unknown>): T3ThreadRunSummary {
+  return omitUndefined({
+    runId: readTrimmed(raw.runId) ?? readTrimmed(raw.id),
+    status: readTrimmed(raw.status),
+    clientRequestId: readTrimmed(raw.clientRequestId),
+    ordinal: typeof raw.ordinal === "number" && Number.isFinite(raw.ordinal) ? raw.ordinal : undefined,
+  });
+}
+
+export function parseThreadReadReply(raw: unknown): T3ThreadReadReply {
+  const obj = isRecord(raw) ? raw : {};
+  const nested = isRecord(obj.thread) ? obj.thread : undefined;
+  const thread: T3ThreadSummary | undefined = nested
+    ? omitUndefined({
+        threadId: readTrimmed(nested.threadId),
+        status: readTrimmed(nested.status),
+        pendingRequestCount: readInt(nested.pendingRequestCount, 0),
+        latestRunId: readTrimmed(nested.latestRunId),
+        activeRunId: readTrimmed(nested.activeRunId),
+        itemCount: readInt(nested.itemCount, 0),
+        providerInstanceId: readTrimmed(nested.providerInstanceId),
+        model: readTrimmed(nested.model),
+        link: readString(nested.link),
+      })
+    : undefined;
+
+  const rawItems = Array.isArray(obj.items) ? obj.items : [];
+  const items: T3ThreadItem[] = [];
+  for (const entry of rawItems) {
+    if (isRecord(entry)) items.push(parseThreadItem(entry));
+  }
+  const item = isRecord(obj.item) ? parseThreadItem(obj.item) : undefined;
+
+  const rawRuns: unknown[] = [
+    ...(Array.isArray(obj.recentRuns) ? obj.recentRuns : []),
+    ...(Array.isArray(obj.runs) ? obj.runs : []),
+  ];
+  const recentRuns: T3ThreadRunSummary[] = [];
+  for (const r of rawRuns) {
+    if (isRecord(r)) recentRuns.push(parseThreadRunSummary(r));
+  }
+
+  const rawPending =
+    typeof nested?.pendingRequestCount === "number"
+      ? nested.pendingRequestCount
+      : typeof obj.pendingRequestCount === "number"
+        ? obj.pendingRequestCount
+        : 0;
+  const pendingRequestCount = Number.isInteger(rawPending) && rawPending > 0 ? rawPending : 0;
+
+  let itemCount =
+    readInt(nested?.itemCount, 0) ?? readInt(obj.itemCount, 0);
+  if (itemCount === undefined && items.length > 0) {
+    let maxPos = -1;
+    for (const it of items) {
+      if (it.position !== undefined && Number.isInteger(it.position) && it.position > maxPos) {
+        maxPos = it.position;
+      }
+    }
+    if (maxPos >= 0) itemCount = maxPos + 1;
+  }
+
+  return omitUndefined({
+    thread,
+    items,
+    item,
+    text: readString(obj.text),
+    textTruncated: readBool(obj.textTruncated),
+    nextTextOffset: readNumber(obj.nextTextOffset),
+    recentRuns,
+    hasMore: obj.hasMore === true,
+    nextPosition: readInt(obj.nextPosition),
+    earlierPosition: readInt(obj.earlierPosition),
+    pendingRequestCount,
+    threadStatus: thread?.status ?? readTrimmed(obj.status),
+    latestRunId: thread?.latestRunId ?? readTrimmed(obj.latestRunId),
+    activeRunId: thread?.activeRunId ?? readTrimmed(obj.activeRunId),
+    itemCount,
+  });
+}
+
+export function parsePendingRequestListReply(raw: unknown): T3PendingRequestListReply {
+  if (!isRecord(raw)) return { entries: [] };
+  const entries: Array<string | Readonly<Record<string, unknown>>> = [];
+  for (const key of ["requestIds", "requests", "pendingRequests", "items"] as const) {
+    const arr = raw[key];
+    if (!Array.isArray(arr)) continue;
+    for (const item of arr) {
+      if (typeof item === "string" || isRecord(item)) {
+        entries.push(item);
+      }
+    }
+  }
+  return { entries };
+}
+
+export function parsePendingRequestReadReply(raw: unknown): T3PendingRequestReadReply {
+  const obj = isRecord(raw) ? raw : {};
+  const request = isRecord(obj.request) ? obj.request : obj;
+  return omitUndefined({
+    request,
+    requestId: readTrimmed(request.requestId) ?? readTrimmed(obj.requestId),
+    questions: Array.isArray(request.questions) ? request.questions : undefined,
+  });
+}
+
+// --- Typed T3Port interface and factory ---
+
+export interface T3Port {
+  capabilities(args?: { readonly search?: string }): Promise<OrchestratorCapabilities>;
+  createProject(args: { readonly title: string; readonly workspaceRoot: string }): Promise<CreatedT3Project>;
+  deleteProject(args: { readonly projectId: string; readonly force?: boolean }): Promise<T3ProjectDeleteReply>;
+  listProjects(args?: { readonly cursor?: number; readonly limit?: number }, opts?: { readonly strict?: boolean }): Promise<T3ProjectListPage>;
+  listThreads(args: {
+    readonly projectId?: string;
+    readonly cursor?: number;
+    readonly limit?: number;
+    readonly includeSubagents?: boolean;
+  }): Promise<T3ThreadListPage>;
+  launchThread(
+    args: Record<string, unknown> & { readonly modelSelection?: ModelSelection },
+    hooks?: McpToolCallHooks,
+  ): Promise<T3ThreadLaunchReply>;
+  sendThread(
+    args: {
+      readonly threadId: string;
+      readonly message: string;
+      readonly mode?: "auto" | "queue" | "steer" | "restart";
+      readonly clientRequestId?: string;
+      readonly outputSchema?: Readonly<Record<string, unknown>>;
+    },
+    hooks?: McpToolCallHooks,
+  ): Promise<T3ThreadSendReply>;
+  waitThread(
+    args: {
+      readonly threadId: string;
+      readonly runId?: string;
+      readonly untilOutput?: boolean;
+      readonly timeoutMs?: number;
+    },
+    hooks?: McpToolCallHooks,
+  ): Promise<T3ThreadWaitReply>;
+  readThread(args: {
+    readonly threadId: string;
+    readonly view?: "messages" | "activity";
+    readonly limit?: number;
+    readonly maxCharsPerItem?: number;
+    readonly itemId?: string;
+    readonly textOffset?: number;
+    readonly beforePosition?: number;
+    readonly afterPosition?: number;
+  }): Promise<T3ThreadReadReply>;
+  interruptThread(args: {
+    readonly threadId: string;
+    readonly stop?: boolean;
+    readonly reason?: string;
+    readonly clientRequestId?: string;
+  }): Promise<T3ThreadInterruptReply>;
+  listPendingRequests(threadId: string): Promise<T3PendingRequestListReply>;
+  readPendingRequest(threadId: string, requestId: string): Promise<T3PendingRequestReadReply>;
+}
+
+export function createT3Port(client: McpToolCaller): T3Port {
+  return {
+    async capabilities(args) {
+      return parseCapabilitiesReply(await client.callTool("orchestrator_capabilities", args ?? {}));
+    },
+    async createProject(args) {
+      return parseProjectCreateReply(await client.callTool("t3_project_create", args), args);
+    },
+    async deleteProject(args) {
+      return parseProjectDeleteReply(await client.callTool("t3_project_delete", args));
+    },
+    async listProjects(args, opts) {
+      return parseProjectListPageReply(
+        await client.callTool("t3_project_list", args ? omitUndefined({ ...args }) : {}),
+        opts,
+      );
+    },
+    async listThreads(args) {
+      return parseThreadListPageReply(await client.callTool("t3_thread_list", omitUndefined({ ...args })));
+    },
+    async launchThread(args, hooks) {
+      return parseThreadLaunchReply(await client.callTool("t3_thread_launch", args, hooks));
+    },
+    async sendThread(args, hooks) {
+      return parseThreadSendReply(await client.callTool("t3_thread_send", omitUndefined({ ...args }), hooks));
+    },
+    async waitThread(args, hooks) {
+      return parseThreadWaitReply(await client.callTool("t3_thread_wait", omitUndefined({ ...args }), hooks));
+    },
+    async readThread(args) {
+      return parseThreadReadReply(await client.callTool("t3_thread_read", omitUndefined({ ...args })));
+    },
+    async interruptThread(args) {
+      return parseThreadInterruptReply(await client.callTool("t3_thread_interrupt", omitUndefined({ ...args })));
+    },
+    async listPendingRequests(threadId) {
+      return parsePendingRequestListReply(await client.callTool("t3_pending_request", { action: "list", threadId }));
+    },
+    async readPendingRequest(threadId, requestId) {
+      return parsePendingRequestReadReply(
+        await client.callTool("t3_pending_request", { action: "read", threadId, requestId }),
+      );
+    },
+  };
+}

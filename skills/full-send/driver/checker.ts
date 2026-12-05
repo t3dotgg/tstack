@@ -44,6 +44,13 @@ import {
   type WallBudgetGuard,
   waitWithStallDetection,
 } from "./t3.ts";
+import {
+  createT3Port,
+  type T3ThreadItem,
+  type T3ThreadLaunchReply,
+  type T3ThreadSendReply,
+  type T3ThreadWaitReply,
+} from "./t3_port.ts";
 
 export interface CheckerRunawayErrorInit {
   readonly role: CheckerRole;
@@ -493,45 +500,28 @@ interface ListedT3Project {
 }
 
 async function listRegisteredProjects(client: McpToolCaller): Promise<ReadonlyArray<ListedT3Project>> {
+  const port = createT3Port(client);
   const out: ListedT3Project[] = [];
   let cursor: number | undefined;
   let lastCursor = -1;
   while (true) {
-    const res = await client.callTool("t3_project_list", cursor !== undefined ? { cursor } : {});
-    if (typeof res !== "object" || res === null || Array.isArray(res)) {
-      throw new Error("t3_project_list returned a non-object response.");
+    const page = await port.listProjects(cursor !== undefined ? { cursor } : undefined, { strict: true });
+    for (const proj of page.projects) {
+      out.push({ id: proj.id, workspaceRoot: proj.workspaceRoot });
     }
-    const obj = res as Record<string, unknown>;
-    if (!Array.isArray(obj.projects)) {
-      throw new Error("t3_project_list response missing 'projects' array.");
-    }
-    for (const proj of obj.projects) {
-      if (typeof proj !== "object" || proj === null || Array.isArray(proj)) {
-        throw new Error("t3_project_list returned a malformed project entry.");
-      }
-      const p = proj as Record<string, unknown>;
-      if (typeof p.id !== "string" || !p.id.trim()) {
-        throw new Error("t3_project_list returned a project entry without a valid id.");
-      }
-      out.push({
-        id: p.id.trim(),
-        workspaceRoot: typeof p.workspaceRoot === "string" ? p.workspaceRoot : undefined,
-      });
-    }
-    if (!Object.prototype.hasOwnProperty.call(obj, "nextCursor")) {
+    if (!page.hasExplicitNextCursor) {
       throw new Error("t3_project_list response missing explicit 'nextCursor' field.");
     }
-    const nextCursor = obj.nextCursor;
-    if (nextCursor === null) {
+    if (page.rawNextCursor === null) {
       break;
     }
-    if (typeof nextCursor !== "number" || !Number.isInteger(nextCursor) || nextCursor <= lastCursor) {
+    if (page.nextCursor === null || page.nextCursor <= lastCursor) {
       throw new Error(
-        `t3_project_list returned invalid or non-advancing nextCursor '${String(nextCursor)}' (previous cursor: ${lastCursor}).`,
+        `t3_project_list returned invalid or non-advancing nextCursor '${String(page.rawNextCursor)}' (previous cursor: ${lastCursor}).`,
       );
     }
-    lastCursor = nextCursor;
-    cursor = nextCursor;
+    lastCursor = page.nextCursor;
+    cursor = page.nextCursor;
   }
   return out;
 }
@@ -677,6 +667,7 @@ async function readDiagnosticFullItemText(
   },
 ): Promise<string> {
   const view = opts?.view ?? "activity";
+  const port = createT3Port(client);
   let fullText = typeof item.text === "string" ? item.text : "";
   let truncated = item.textTruncated === true;
   let nextOffset = typeof item.nextTextOffset === "number" ? item.nextTextOffset : undefined;
@@ -686,7 +677,7 @@ async function readDiagnosticFullItemText(
     seenOffsets.add(nextOffset);
     opts?.wallGuard?.check();
     const chunk = await raceWithShortTimeout(
-      client.callTool("t3_thread_read", {
+      port.readThread({
         threadId,
         view,
         itemId: item.itemId,
@@ -702,26 +693,12 @@ async function readDiagnosticFullItemText(
     );
     opts?.wallGuard?.check();
     const chunkItem =
-      (chunk as { item?: ActivityItem }).item ??
-      (Array.isArray((chunk as { items?: unknown }).items)
-        ? ((chunk as { items: ReadonlyArray<ActivityItem> }).items.find((i) => i.itemId === item.itemId) ??
-          (chunk as { items: ReadonlyArray<ActivityItem> }).items[0])
-        : undefined);
-    const piece =
-      typeof (chunk as { text?: unknown }).text === "string"
-        ? (chunk as { text: string }).text
-        : typeof chunkItem?.text === "string"
-          ? chunkItem.text
-          : "";
+      chunk.item ?? chunk.items.find((i) => i.itemId === item.itemId) ?? chunk.items[0];
+    const piece = chunk.text ?? chunkItem?.text ?? "";
     if (piece.length === 0) break;
     fullText += piece;
-    truncated = (chunk as { textTruncated?: unknown }).textTruncated === true || chunkItem?.textTruncated === true;
-    nextOffset =
-      typeof (chunk as { nextTextOffset?: unknown }).nextTextOffset === "number"
-        ? (chunk as { nextTextOffset: number }).nextTextOffset
-        : typeof chunkItem?.nextTextOffset === "number"
-          ? chunkItem.nextTextOffset
-          : undefined;
+    truncated = chunk.textTruncated === true || chunkItem?.textTruncated === true;
+    nextOffset = chunk.nextTextOffset ?? chunkItem?.nextTextOffset;
   }
   return fullText;
 }
@@ -804,40 +781,37 @@ async function readBestEffortSubmissionRejectionError(
     let afterPosition: number | undefined;
     const seenCursors = new Set<string>();
 
+    const port = createT3Port(client);
     for (let page = 0; page < 10; page += 1) {
-      const args: Record<string, unknown> = {
-        threadId,
-        view: "activity",
-        limit: 100,
-        maxCharsPerItem: 20_000,
-      };
-      if (beforePosition !== undefined) {
-        args.beforePosition = beforePosition;
-      } else if (afterPosition !== undefined) {
-        args.afterPosition = afterPosition;
-      }
       opts?.wallGuard?.check();
       const res = await raceWithShortTimeout(
-        client.callTool("t3_thread_read", args),
+        port.readThread({
+          threadId,
+          view: "activity",
+          limit: 100,
+          maxCharsPerItem: 20_000,
+          ...(beforePosition !== undefined
+            ? { beforePosition }
+            : afterPosition !== undefined
+              ? { afterPosition }
+              : {}),
+        }),
         CAP_RECOVERY_RPC_TIMEOUT_MS,
         "t3_thread_read(activity)",
         opts?.scheduleTimer,
         stageCtx,
       );
       opts?.wallGuard?.check();
-      const items = Array.isArray((res as { items?: unknown }).items)
-        ? ((res as { items: ReadonlyArray<ActivityItem> }).items)
-        : [];
-      const threadObj = (res as { thread?: { latestRunId?: unknown } }).thread;
-      if (!targetRunId && typeof threadObj?.latestRunId === "string" && threadObj.latestRunId.trim()) {
-        targetRunId = threadObj.latestRunId.trim();
+      const items: ReadonlyArray<ActivityItem> = res.items;
+      if (!targetRunId && res.latestRunId) {
+        targetRunId = res.latestRunId;
       }
 
       // Inspect items from newest to oldest within the page when positions are available.
       const indexed = items.map((item, idx) => ({
         item,
         idx,
-        pos: typeof item.position === "number" && Number.isFinite(item.position) ? item.position : undefined,
+        pos: item.position,
       }));
       const firstPos = indexed[0]?.pos;
       const lastPos = indexed.at(-1)?.pos;
@@ -882,36 +856,27 @@ async function readBestEffortSubmissionRejectionError(
         break;
       }
 
-      const earlierPosition = (res as { earlierPosition?: unknown }).earlierPosition;
-      const hasEarlier =
-        (res as { hasEarlier?: unknown }).hasEarlier === true ||
-        (typeof earlierPosition === "number" && Number.isInteger(earlierPosition));
       if (
-        hasEarlier &&
-        typeof earlierPosition === "number" &&
-        Number.isInteger(earlierPosition) &&
-        (beforePosition === undefined || earlierPosition < beforePosition)
+        res.earlierPosition !== undefined &&
+        (beforePosition === undefined || res.earlierPosition < beforePosition)
       ) {
-        const key = `b:${earlierPosition}`;
+        const key = `b:${res.earlierPosition}`;
         if (seenCursors.has(key)) break;
         seenCursors.add(key);
-        beforePosition = earlierPosition;
+        beforePosition = res.earlierPosition;
         continue;
       }
 
-      const hasMore = (res as { hasMore?: unknown }).hasMore === true;
-      const nextPosition = (res as { nextPosition?: unknown }).nextPosition;
       if (
         !isDescending &&
-        hasMore &&
-        typeof nextPosition === "number" &&
-        Number.isInteger(nextPosition) &&
-        (afterPosition === undefined || nextPosition > afterPosition)
+        res.hasMore &&
+        res.nextPosition !== undefined &&
+        (afterPosition === undefined || res.nextPosition > afterPosition)
       ) {
-        const key = `a:${nextPosition}`;
+        const key = `a:${res.nextPosition}`;
         if (seenCursors.has(key)) break;
         seenCursors.add(key);
-        afterPosition = nextPosition;
+        afterPosition = res.nextPosition;
         continue;
       }
       break;
@@ -988,8 +953,9 @@ async function reconcileCommittedRepairRun(
     opts.signal || opts.wallGuard
       ? { signal: opts.signal, threadId, stage: opts.stage, wallGuard: opts.wallGuard }
       : undefined;
-  const res = (await raceWithShortTimeout(
-    client.callTool("t3_thread_read", {
+  const port = createT3Port(client);
+  const res = await raceWithShortTimeout(
+    port.readThread({
       threadId,
       view: "messages",
       limit: 100,
@@ -999,40 +965,27 @@ async function reconcileCommittedRepairRun(
     "t3_thread_read(messages:repair-reconcile)",
     opts.scheduleTimer,
     stageCtx,
-  )) as Record<string, unknown>;
+  );
   opts.wallGuard?.check();
 
-  const nestedThread =
-    typeof res.thread === "object" && res.thread !== null && !Array.isArray(res.thread)
-      ? (res.thread as Record<string, unknown>)
-      : undefined;
-  const latestRunId = readOptionalTrimmedStr(nestedThread?.latestRunId) ?? readOptionalTrimmedStr(res.latestRunId);
-  const activeRunId = readOptionalTrimmedStr(nestedThread?.activeRunId) ?? readOptionalTrimmedStr(res.activeRunId);
+  const latestRunId = res.latestRunId;
+  const activeRunId = res.activeRunId;
 
-  const runLists: ReadonlyArray<unknown> = [
-    ...(Array.isArray(res.recentRuns) ? res.recentRuns : []),
-    ...(Array.isArray(res.runs) ? res.runs : []),
-  ];
   let bestNonInitialRunId: string | undefined;
   let bestNonInitialOrdinal = -1;
-  for (const rawRun of runLists) {
-    if (typeof rawRun !== "object" || rawRun === null || Array.isArray(rawRun)) continue;
-    const rec = rawRun as Record<string, unknown>;
-    const recRunId = readOptionalTrimmedStr(rec.runId) ?? readOptionalTrimmedStr(rec.id);
-    const recCid = readOptionalTrimmedStr(rec.clientRequestId);
-    if (recCid === opts.expectedRepairClientRequestId) {
-      return { committed: true, ...(recRunId ? { runId: recRunId } : {}) };
+  for (const rec of res.recentRuns) {
+    if (rec.clientRequestId === opts.expectedRepairClientRequestId) {
+      return { committed: true, ...(rec.runId ? { runId: rec.runId } : {}) };
     }
-    if (!recRunId) continue;
-    if (opts.initialRunId && recRunId === opts.initialRunId) continue;
-    const ordinal = typeof rec.ordinal === "number" && Number.isFinite(rec.ordinal) ? rec.ordinal : undefined;
-    if (ordinal !== undefined) {
-      if (ordinal >= bestNonInitialOrdinal) {
-        bestNonInitialOrdinal = ordinal;
-        bestNonInitialRunId = recRunId;
+    if (!rec.runId) continue;
+    if (opts.initialRunId && rec.runId === opts.initialRunId) continue;
+    if (rec.ordinal !== undefined) {
+      if (rec.ordinal >= bestNonInitialOrdinal) {
+        bestNonInitialOrdinal = rec.ordinal;
+        bestNonInitialRunId = rec.runId;
       }
     } else if (!bestNonInitialRunId) {
-      bestNonInitialRunId = recRunId;
+      bestNonInitialRunId = rec.runId;
     }
   }
 
@@ -1045,20 +998,15 @@ async function reconcileCommittedRepairRun(
   };
 
   const expectedTrimmed = opts.expectedRepairMessage.trim();
-  const items = Array.isArray(res.items) ? res.items : [];
-  for (const raw of items) {
-    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) continue;
-    const item = raw as Record<string, unknown>;
-    const itemCid = readOptionalTrimmedStr(item.clientRequestId);
-    const itemRunId = readOptionalTrimmedStr(item.runId);
-    if (itemCid === opts.expectedRepairClientRequestId) {
-      return { committed: true, runId: pickDistinctRunId(itemRunId) };
+  for (const item of res.items) {
+    if (item.clientRequestId === opts.expectedRepairClientRequestId) {
+      return { committed: true, runId: pickDistinctRunId(item.runId) };
     }
-    if (!isUserThreadItem(item)) continue;
-    let text = typeof item.text === "string" ? item.text : "";
-    if (item.textTruncated === true && typeof item.itemId === "string") {
+    if (!isUserThreadItem(item.raw as Record<string, unknown>)) continue;
+    let text = item.text ?? "";
+    if (item.textTruncated === true && item.itemId) {
       try {
-        text = await readDiagnosticFullItemText(client, threadId, item as unknown as ActivityItem, {
+        text = await readDiagnosticFullItemText(client, threadId, item, {
           scheduleTimer: opts.scheduleTimer,
           signal: opts.signal,
           stage: opts.stage,
@@ -1076,7 +1024,7 @@ async function reconcileCommittedRepairRun(
       }
     }
     if (text.trim() === expectedTrimmed) {
-      return { committed: true, runId: pickDistinctRunId(itemRunId) };
+      return { committed: true, runId: pickDistinctRunId(item.runId) };
     }
   }
 
@@ -1095,16 +1043,14 @@ function isAssistantThreadItem(item: Record<string, unknown>): boolean {
   );
 }
 
-function pickLastAssistantMessageFromItems(items: ReadonlyArray<unknown>): string | undefined {
+function pickLastAssistantMessageFromItems(items: ReadonlyArray<T3ThreadItem>): string | undefined {
   let bestWithPosition: { readonly position: number; readonly text: string } | undefined;
   const withoutPosition: string[] = [];
-  for (const raw of items) {
-    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) continue;
-    const item = raw as Record<string, unknown>;
-    if (!isAssistantThreadItem(item)) continue;
-    const text = typeof item.text === "string" ? item.text.trim() : "";
+  for (const item of items) {
+    if (!isAssistantThreadItem(item.raw as Record<string, unknown>)) continue;
+    const text = item.text?.trim() ?? "";
     if (!text) continue;
-    if (typeof item.position === "number" && Number.isFinite(item.position)) {
+    if (item.position !== undefined) {
       if (!bestWithPosition || item.position >= bestWithPosition.position) {
         bestWithPosition = { position: item.position, text };
       }
@@ -1136,10 +1082,11 @@ async function readLastAssistantMessage(
     opts?.signal || opts?.wallGuard
       ? { signal: opts.signal, threadId, stage: opts.stage, wallGuard: opts.wallGuard }
       : undefined;
+  const port = createT3Port(client);
   try {
     opts?.wallGuard?.check();
     const msgRes = await raceWithShortTimeout(
-      client.callTool("t3_thread_read", {
+      port.readThread({
         threadId,
         view: "messages",
         limit: 20,
@@ -1151,10 +1098,7 @@ async function readLastAssistantMessage(
       stageCtx,
     );
     opts?.wallGuard?.check();
-    const msgItems = Array.isArray((msgRes as { items?: unknown }).items)
-      ? ((msgRes as { items: ReadonlyArray<unknown> }).items)
-      : [];
-    const fromMessages = pickLastAssistantMessageFromItems(msgItems);
+    const fromMessages = pickLastAssistantMessageFromItems(msgRes.items);
     if (fromMessages) {
       return truncateUtf8Bytes(fromMessages, MAX_LAST_ASSISTANT_MESSAGE_BYTES);
     }
@@ -1171,34 +1115,26 @@ async function readLastAssistantMessage(
     let afterPosition: number | undefined;
     const seenPositions = new Set<number>();
     for (let page = 0; page < 10; page += 1) {
-      const args: Record<string, unknown> = {
-        threadId,
-        view: "activity",
-        limit: 100,
-        maxCharsPerItem: 4096,
-      };
-      if (afterPosition !== undefined) {
-        args.afterPosition = afterPosition;
-      }
       opts?.wallGuard?.check();
       const actRes = await raceWithShortTimeout(
-        client.callTool("t3_thread_read", args),
+        port.readThread({
+          threadId,
+          view: "activity",
+          limit: 100,
+          maxCharsPerItem: 4096,
+          ...(afterPosition !== undefined ? { afterPosition } : {}),
+        }),
         CAP_RECOVERY_RPC_TIMEOUT_MS,
         "t3_thread_read(activity)",
         opts?.scheduleTimer,
         stageCtx,
       );
       opts?.wallGuard?.check();
-      const actItems = Array.isArray((actRes as { items?: unknown }).items)
-        ? ((actRes as { items: ReadonlyArray<unknown> }).items)
-        : [];
-      for (const raw of actItems) {
-        if (typeof raw !== "object" || raw === null || Array.isArray(raw)) continue;
-        const item = raw as Record<string, unknown>;
-        if (!isAssistantThreadItem(item)) continue;
-        const text = typeof item.text === "string" ? item.text.trim() : "";
+      for (const item of actRes.items) {
+        if (!isAssistantThreadItem(item.raw as Record<string, unknown>)) continue;
+        const text = item.text?.trim() ?? "";
         if (!text) continue;
-        if (typeof item.position === "number" && Number.isFinite(item.position)) {
+        if (item.position !== undefined) {
           if (!best || item.position >= best.position) {
             best = { position: item.position, text };
           }
@@ -1206,30 +1142,21 @@ async function readLastAssistantMessage(
           firstWithoutPos = text;
         }
       }
-      const hasMore = (actRes as { hasMore?: unknown }).hasMore === true;
-      const nextPosition = (actRes as { nextPosition?: unknown }).nextPosition;
       // Only paginate forward when items are returned in ascending position order.
-      const firstPos =
-        actItems.length > 0 && typeof (actItems[0] as { position?: unknown }).position === "number"
-          ? ((actItems[0] as { position: number }).position)
-          : undefined;
-      const lastPos =
-        actItems.length > 0 && typeof (actItems.at(-1) as { position?: unknown }).position === "number"
-          ? ((actItems.at(-1) as { position: number }).position)
-          : undefined;
+      const firstPos = actRes.items[0]?.position;
+      const lastPos = actRes.items.at(-1)?.position;
       const isAscending = firstPos !== undefined && lastPos !== undefined && lastPos >= firstPos;
       if (
-        !hasMore ||
+        !actRes.hasMore ||
         !isAscending ||
-        typeof nextPosition !== "number" ||
-        !Number.isInteger(nextPosition) ||
-        (afterPosition !== undefined && nextPosition <= afterPosition) ||
-        seenPositions.has(nextPosition)
+        actRes.nextPosition === undefined ||
+        (afterPosition !== undefined && actRes.nextPosition <= afterPosition) ||
+        seenPositions.has(actRes.nextPosition)
       ) {
         break;
       }
-      seenPositions.add(nextPosition);
-      afterPosition = nextPosition;
+      seenPositions.add(actRes.nextPosition);
+      afterPosition = actRes.nextPosition;
     }
     const chosen = best?.text ?? firstWithoutPos;
     return chosen ? truncateUtf8Bytes(chosen, MAX_LAST_ASSISTANT_MESSAGE_BYTES) : undefined;
@@ -1537,36 +1464,31 @@ async function verifyDedicatedProjectForCleanup(
   knownThreadId: string | undefined,
   scheduleTimer?: (callback: () => void, delayMs: number) => () => void,
 ): Promise<ProjectCleanupVerification> {
+  const port = createT3Port(client);
   try {
     let cursor: number | undefined;
     let exhaustedPages = false;
     for (let page = 0; page < 500; page += 1) {
-      const args: Record<string, unknown> = { projectId, limit: 50, includeSubagents: true };
-      if (cursor !== undefined) {
-        args.cursor = cursor;
-      }
       const res = await raceWithShortTimeout(
-        client.callTool("t3_thread_list", args),
+        port.listThreads({
+          projectId,
+          limit: 50,
+          includeSubagents: true,
+          ...(cursor !== undefined ? { cursor } : {}),
+        }),
         CAP_RECOVERY_RPC_TIMEOUT_MS,
         "t3_thread_list",
         scheduleTimer,
       );
-      const rawThreads = (res as { threads?: unknown }).threads;
-      if (!Array.isArray(rawThreads)) {
+      if (!res.hasThreadsArray) {
         return {
           hasUnverifiedThreads: false,
           lookupFailed: true,
           lookupError: `t3_thread_list for temporary project '${projectId}' returned a missing or non-array threads payload; refusing forced deletion.`,
         };
       }
-      const list = rawThreads as ReadonlyArray<Record<string, unknown>>;
-      for (const item of list) {
-        const id =
-          typeof item?.threadId === "string" && item.threadId.trim()
-            ? item.threadId.trim()
-            : typeof item?.id === "string" && item.id.trim()
-              ? item.id.trim()
-              : undefined;
+      for (const item of res.threads) {
+        const id = item.threadId ?? item.id;
         const isOwnThread = Boolean(knownThreadId && id && id === knownThreadId);
         if (!isOwnThread) {
           // Return immediately on the first foreign ID so a later page error or token expiry
@@ -1579,23 +1501,22 @@ async function verifyDedicatedProjectForCleanup(
           };
         }
       }
-      const nextCursor = (res as { nextCursor?: unknown }).nextCursor;
-      if (nextCursor === null) {
+      if (res.rawNextCursor === null) {
         exhaustedPages = true;
         break;
       }
       if (
-        typeof nextCursor !== "number" ||
-        !Number.isInteger(nextCursor) ||
-        (cursor !== undefined && nextCursor <= cursor)
+        res.nextCursor === undefined ||
+        res.nextCursor === null ||
+        (cursor !== undefined && res.nextCursor <= cursor)
       ) {
         return {
           hasUnverifiedThreads: false,
           lookupFailed: true,
-          lookupError: `t3_thread_list for temporary project '${projectId}' returned an invalid or non-advancing nextCursor (${String(nextCursor)}); refusing forced deletion.`,
+          lookupError: `t3_thread_list for temporary project '${projectId}' returned an invalid or non-advancing nextCursor (${String(res.rawNextCursor)}); refusing forced deletion.`,
         };
       }
-      cursor = nextCursor;
+      cursor = res.nextCursor;
     }
     if (!exhaustedPages) {
       return {
@@ -2454,7 +2375,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
             persistDispatchBeforeForward();
           }
 
-          let launched: Record<string, unknown>;
+          let launched: T3ThreadLaunchReply;
           try {
             const launchCall = launchGuardedThread(
               client,
@@ -2477,11 +2398,11 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
             cancelLaunchWallTimer?.();
           }
           if (launched.deduplicated === true || preLaunchRec?.launchDispatched === true) reattached = true;
-          threadId = typeof launched.threadId === "string" && launched.threadId.trim() ? launched.threadId.trim() : "";
+          threadId = launched.threadId ?? "";
           if (!threadId) {
             throw new Error(`t3_thread_launch for checker '${role}' returned no threadId.`);
           }
-          threadRunId = typeof launched.runId === "string" && launched.runId.trim() ? launched.runId.trim() : undefined;
+          threadRunId = launched.runId;
           if (!initialThreadRunId && threadRunId) {
             initialThreadRunId = threadRunId;
           }
@@ -2574,7 +2495,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
             readonly baselinePending?: boolean;
           },
         ): Promise<{ readonly validated: Out; readonly effectiveRunId: string | undefined }> => {
-          let waited: Record<string, unknown>;
+          let waited: T3ThreadWaitReply;
           try {
             waited = await waitWithStallDetection(client, {
               threadId: threadId!,
@@ -2807,7 +2728,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
             return undefined;
           };
 
-          const sendOnce = async (): Promise<Record<string, unknown>> => {
+          const sendOnce = async (): Promise<T3ThreadSendReply> => {
             wallGuard.check();
             if (params.signal?.aborted) {
               throw new WaitAbortedError(threadId ?? clientRequestId, `checker:${role}`);
@@ -2816,10 +2737,9 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
               persistRepairDispatched();
             }
             return raceWithAbortAndWall(
-              client.callTool(
-                "t3_thread_send",
+              createT3Port(client).sendThread(
                 {
-                  threadId,
+                  threadId: threadId!,
                   mode: "queue",
                   clientRequestId: repairCid,
                   outputSchema: effectiveOutputSchema,
