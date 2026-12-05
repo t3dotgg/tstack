@@ -675,7 +675,6 @@ describe("full-send driver, crash recovery, and CLI", () => {
       issueFiler: new GhIssueFiler({ ghBin: fakeGh }),
       prClient: {
         findExistingPr: async () => (prCreated > 0 ? { ...pr } : null),
-        findOpenPrForBranch: async () => (prCreated > 0 && pr.state === "OPEN" ? { ...pr } : null),
         createPr: async (input: { body: string }) => {
           prCreated += 1;
           pr.body = input.body;
@@ -706,7 +705,7 @@ describe("full-send driver, crash recovery, and CLI", () => {
           };
         },
       },
-      fetchBase: () => undefined,
+      fetchBase: () => ({ attempted: false, ok: true, detail: "stub" }),
       gateRecorder: { recordAll: () => ["proof", "answer-key", "sweep", "integrity", "review"] },
       pushBranch: () => undefined,
       buildRunner: () => ({ headSha, branch: "feat/dl1-recovery", baseBranch: "main" }),
@@ -875,7 +874,7 @@ describe("full-send driver, crash recovery, and CLI", () => {
               expect(fakeT3.calls.filter((c) => c.toolName === "orchestrator_capabilities").length).toBe(
                 spec.cp === "after_snapshot:preflight" ? 1 : 0,
               );
-              expect(readJournalTriples(init.runPaths.journalPath)).toEqual(spec.expectedPreKillTriples(init.runId, pid));
+              expect(readJournalTriples(init.runPaths.journalPath)).toEqual([...spec.expectedPreKillTriples(init.runId, pid)]);
             },
           });
           const committedPrefixBytes = readFileSync(init.runPaths.journalPath);
@@ -1028,7 +1027,6 @@ describe("full-send driver, crash recovery, and CLI", () => {
           issueFiler: stubs.issueFiler,
           prClient: {
             findExistingPr: async () => (cliPrCreated > 0 ? { ...cliPr } : null),
-            findOpenPrForBranch: async () => (cliPrCreated > 0 && cliPr.state === "OPEN" ? { ...cliPr } : null),
             createPr: async (input: { body: string }) => {
               cliPrCreated += 1;
               cliPr.body = input.body;

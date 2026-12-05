@@ -469,13 +469,13 @@ function sanitizeClaimText(text: string): string {
 
 function normalizeClaims(claims: string | ReadonlyArray<string> | undefined): string {
   if (claims === undefined) return "";
-  if (Array.isArray(claims)) {
-    return claims
-      .map((line) => sanitizeClaimText(line.trim()))
-      .filter((line) => line.length > 0)
-      .join("\n");
+  if (typeof claims === "string") {
+    return sanitizeClaimText(claims.trim());
   }
-  return sanitizeClaimText(claims.trim());
+  return claims
+    .map((line) => sanitizeClaimText(line.trim()))
+    .filter((line) => line.length > 0)
+    .join("\n");
 }
 
 function buildBriefSuffix(params: AssembleBriefParams): string {

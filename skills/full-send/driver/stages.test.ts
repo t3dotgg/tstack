@@ -986,6 +986,7 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
           client,
         });
         expect(again.status).toBe("approved");
+        if (again.status !== "approved") throw new Error("expected approved");
         expect(again.replayed).toBe(true);
         expect(fake.launchedThreads).toHaveLength(2);
       } finally {
@@ -2501,8 +2502,8 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
         ) => [...list].sort((a, b) => String(a.clientRequestId).localeCompare(String(b.clientRequestId)));
         const projected = fake.launchedThreads.map((t) => ({
           clientRequestId: t.clientRequestId,
-          provider: t.modelSelection?.provider,
-          model: t.modelSelection?.model,
+          provider: typeof t.modelSelection?.provider === "string" ? t.modelSelection.provider : undefined,
+          model: typeof t.modelSelection?.model === "string" ? t.modelSelection.model : undefined,
         }));
         expect(byCid(projected.slice(0, 2))).toEqual(
           byCid([

@@ -1,0 +1,12 @@
+{
+  "name": "tstack",
+  "private": true,
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test:driver": "bun test skills/full-send/driver/"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.5",
+    "typescript": "5.9.3"
+  }
+}

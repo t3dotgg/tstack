@@ -491,6 +491,7 @@ function assertOutputMatchesBoundShas(
 
 interface ActivityItem {
   readonly itemId?: string;
+  readonly position?: number;
   readonly runId?: string | null;
   readonly type?: string;
   readonly status?: string;
@@ -1262,7 +1263,7 @@ async function cleanupCheckerResources(
   runId: string,
   clientRequestId: string,
   ctx: {
-    readonly role: CheckerRole;
+    readonly role: string;
     readonly briefId: string;
     readonly briefSha256: string;
     readonly requestSha256: string;
@@ -1343,7 +1344,7 @@ export function recordDeferredCheckerCleanup(
   clientRequestId: string,
   error: unknown,
   fallback?: {
-    readonly role: CheckerRole;
+    readonly role: string;
     readonly briefId: string;
     readonly briefSha256: string;
     readonly requestSha256: string;
