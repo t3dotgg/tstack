@@ -2087,7 +2087,7 @@ def _list_python_tests(worktree: Path, rel_paths: list[str], repo_root: Path) ->
     pytest_cmd = _find_pytest_cmd(worktree, repo_root)
     if pytest_cmd is not None:
         proc = subprocess.run(
-            [*pytest_cmd, '--collect-only', '-q', '--no-header', *existing],
+            [*pytest_cmd, '-o', 'addopts=', '--collect-only', '-q', '--no-header', *existing],
             cwd=worktree, capture_output=True, text=True,
         )
         if proc.returncode not in (0, 5):
@@ -2316,7 +2316,7 @@ ZERO_TESTS_RAN_RE = re.compile(
     r'(?i)\b(?:ran\s+0\s+tests?|running\s+0\s+tests?|collected\s+0\s+items?|'
     r'0\s+passed,\s*0\s+failed|no\s+tests?\s+(?:ran|found|to\s+run))\b'
 )
-FILE_HEADER_LINE_RE = re.compile(r'^([A-Za-z0-9_./-]+\.[A-Za-z0-9]+):$')
+FILE_HEADER_LINE_RE = re.compile(r'^([^\x00:\r\n]+\.[cm]?[jt]sx?):$')
 UNITTEST_RUN_RE = re.compile(r'^([A-Za-z_]\w*)\s+\(([A-Za-z0-9_.]+)\)\s+\.\.\.\s+(ok|FAIL|ERROR)\s*$')
 PYTEST_LINE_RE = re.compile(r'^([^\s:]+\.py)::([^\s]+)\s+(PASSED|FAILED|ERROR)\b')
 PYTEST_SUMMARY_RE = re.compile(r'^(PASSED|FAILED|ERROR)\s+([^\s:]+\.py)::([^\s]+)\b')
@@ -2349,7 +2349,7 @@ def _verify_runner_test_outcome(
         if not line:
             continue
 
-        m_fh = FILE_HEADER_LINE_RE.match(line)
+        m_fh = FILE_HEADER_LINE_RE.match(raw_line.rstrip()) if not raw_line[:1].isspace() else None
         if m_fh:
             active_file = _norm_repo_rel(m_fh.group(1))
             continue
@@ -2381,8 +2381,7 @@ def _verify_runner_test_outcome(
             m_bun = BUN_LINE_RE.match(line)
             if m_bun:
                 sym, name = m_bun.group(1), m_bun.group(2).strip()
-                file_ok = active_file is None or active_file == norm_target
-                if file_ok and name == raw_name:
+                if active_file == norm_target and name == raw_name:
                     outcomes.append('pass' if sym in ('✓', '✔', '(pass)') else 'fail')
                 continue
 
