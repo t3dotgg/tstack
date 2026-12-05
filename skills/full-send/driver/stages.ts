@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { runAgentTurn } from "./agent_turn.ts";
 import {
@@ -30,7 +30,7 @@ import {
   reconcileCappedChecker,
   runChecker,
 } from "./checker.ts";
-import { isRecord, omitUndefined, readString, readTrimmed } from "./codec.ts";
+import { isRecord, readString, readTrimmed } from "./codec.ts";
 import {
   crossCheckOracleOutputsWithPython,
   mergeRawCasesWithPython,
@@ -63,8 +63,6 @@ import {
   type BuilderReplyOutput,
   BuilderReplyValidationError,
   buildGeneralRuleBuilderInstruction,
-  canonicalJsonAscii,
-  computeOracleDisagreementId,
   type EntryPointSpec,
   entryPointsEqual,
   FULL_SHA_RE,
@@ -72,7 +70,6 @@ import {
   getKeyArbitrationOutputSchema,
   getKeyOracleArbitrationOutputSchema,
   getKeyOracleAuthorOutputSchema,
-  jsonValuesEqual,
   type KeyGradeMode,
   type KeyOracleAuthorOutput,
   normalizeRuleIds,
