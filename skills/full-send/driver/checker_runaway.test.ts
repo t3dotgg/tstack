@@ -165,6 +165,40 @@ describe("Fix D (R-P5): runaway checker caps and retry limits", () => {
     });
   });
 
+  test("async interrupt_requested polls until terminal, cleans up project, and retries attempt 2", async () => {
+    await withCheckerScenario(FIX_D_OPTS, async (s) => {
+      const clock = createVirtualClock(77_400);
+      const brief = s.brief("fixd-async-interrupt-poll");
+      const cid = s.cid("fixd-async-interrupt-poll");
+      s.injectWaitTimeout("fixd-async-interrupt-poll");
+
+      let intRequested = false;
+      let confirmReadCount = 0;
+      const asyncIntClient = wrapClient(s.client, (name, args, next) => {
+        const thread = s.threadById(args.threadId);
+        const isAttempt1 = Boolean(thread?.title.includes("fixd-async-interrupt-poll") && !thread.title.endsWith("-a2"));
+        if (name === "t3_thread_wait") clock.advance(Number(args.timeoutMs ?? 25));
+        if (name === "t3_thread_interrupt" && isAttempt1) {
+          intRequested = true;
+          s.fakeT3.setThreadState(thread!.threadId, { status: "running" });
+          return Promise.resolve({ threadId: thread!.threadId, runId: thread!.runId, status: "interrupt_requested" });
+        }
+        if (name === "t3_thread_read" && args.view === "messages" && intRequested && isAttempt1) {
+          if (++confirmReadCount === 1) return Promise.resolve(threadReply(thread!.runId));
+          s.fakeT3.setThreadState(thread!.threadId, { status: "interrupted" });
+        }
+        return next();
+      });
+
+      const res = await s.runChecker(brief, capRunOpts(clock, { client: asyncIntClient, clientRequestId: cid }));
+      expect(confirmReadCount).toBe(2);
+      expect(res.clientRequestId).toBe(`${cid}:cap-retry-2`);
+      expect(s.checkerRecord(cid)?.interrupted).toBe(true);
+      expect(s.checkerRecord(cid)?.cleanedUp).toBe(true);
+      expect([...s.fakeT3.projects.keys()]).toEqual([s.bystanderProj!.id]);
+    });
+  });
+
   test("repair turn crossing wall deadline triggers wall_timeout and retries attempt 2", async () => {
     await withCheckerScenario(FIX_D_OPTS, async (s) => {
       const clock = createVirtualClock(78_000);

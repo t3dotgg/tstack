@@ -10,10 +10,10 @@ import { DEFAULT_FAKE_CAPABILITIES, startFakeT3Server, type FakeT3Server } from 
 import {
   appendNextJournalEntry,
   applyCategoryGeneralRulePolicy,
-  
+  parseJournalFile,
   replayJournal,
   type ArbiterRulingRecord,
-  
+  type JournalEventType,
 } from "./journal.ts";
 import { defaultLockPath, loadLockFile } from "./lock.ts";
 import { buildReviewFixFeedback, prepareDetachedResume } from "./pipeline.ts";
@@ -131,6 +131,8 @@ async function withMcpClient<T>(fake: FakeT3Server, fn: (client: McpClient) => P
     await client.close();
   }
 }
+
+const truncated2KB = (msg: string): string => `${msg.slice(0, 2048 - Buffer.byteLength("\n...[truncated]", "utf8"))}\n...[truncated]`;
 
 type SchemaObj = Record<string, Record<string, unknown>>;
 const schemaProp = (schema: Record<string, unknown>, key: string) => (schema.properties as SchemaObj)[key]!;
@@ -642,6 +644,8 @@ describe("category general-rule policy and auto-downgrade", () => {
 });
 
 describe("checker_no_output repair, fresh-thread retry, and wall/idle boundaries", () => {
+  const longLaunchAssistantMsg = `Launch-turn prose without submit: ${"L".repeat(3500)} LAUNCH_END`;
+  const longAssistantMsg = `Repair-turn prose without submit: ${"M".repeat(3500)} REPAIR_END`;
   const schemaErrFromT3 = "Output did not match schema: /findings/0/category must be string   \n";
 
   test("sends 1 repair turn with verbatim T3 schema rejection error (preserving trailing whitespace)", async () => {
@@ -932,6 +936,92 @@ describe("checker_no_output repair, fresh-thread retry, and wall/idle boundaries
       const mixedRec1 = h.checkerRec(h.cid("fixh-mixed-noout-then-cap"))!;
       expect(h.fake.projects.has(mixedRec1.projectId!)).toBe(true);
     });
+  });
+
+  test("stops pipeline with checker_no_output after two failed attempts, preserves both projects, and resumes cleanly to merge", async () => {
+    let keyWriterBLaunches = 0;
+    await withDocsScenario(
+      "fix-h-pipeline-no-output",
+      {
+        branch: "feat/fix-h",
+        projectId: "proj-fix-h",
+        mergeSha: "d".repeat(40),
+        request: "Update README wording.\n",
+        repoSlug: "BrettHamlin/test-repo",
+        initialCommit: { file: "app.ts", content: "export const ok = true;\n", message: "initial change" },
+        keyReason: "Docs-only change.",
+        fallback: { status: "ready" },
+      },
+      async ({ s, init, mergeRunner, mergeCalls }) => {
+        s.fake.injectFault("t3_thread_launch", {
+          kind: "activity_submissions", remaining: 2, submissions: [], clearOutput: true, assistantMessage: longLaunchAssistantMsg,
+          match: (args) => { const isB = String(args.title ?? "").includes("key_writer_b"); if (isB) keyWriterBLaunches += 1; return isB; },
+        });
+        s.fake.injectFault("t3_thread_send", {
+          kind: "activity_submissions", remaining: 2, submissions: [], clearOutput: true, assistantMessage: longAssistantMsg,
+          match: (_args, thread) => Boolean(thread?.title.includes("key_writer_b")),
+        });
+        const commonOpts = { mergeRunner, buildRunner: () => ({ headSha: s.headSha, branch: "feat/fix-h", claims: ["Updated README wording"] }) };
+
+        const stopped = await s.run(commonOpts);
+        expect(stopped.status).toBe("stopped");
+        expect(stopped.runStopped?.stopReason).toBe("checker_no_output");
+        expect(mergeCalls()).toBe(0);
+        expect(keyWriterBLaunches).toBe(2);
+
+        const expectedTruncPipe = truncated2KB(longAssistantMsg);
+        const bThreads = s.fake.launchedThreads.filter((t) => t.title.includes("key_writer_b"));
+        expect(bThreads).toHaveLength(2);
+        const repairSendsB = s.fake.calls.filter(
+          (c) => c.toolName === "t3_thread_send" && String(c.args.clientRequestId ?? "").includes(":no-output-repair"),
+        );
+        expect(repairSendsB).toHaveLength(2);
+        expect(repairSendsB.map((c) => c.args.threadId)).toEqual([bThreads[0]!.threadId, bThreads[1]!.threadId]);
+        expect(repairSendsB[0]!.args.message).toBe(CHECKER_NO_OUTPUT_REPAIR_PROMPT);
+        expect(repairSendsB[1]!.args.message).toBe(CHECKER_NO_OUTPUT_REPAIR_PROMPT);
+        const bCid1 = `fullsend:${init.runId}:key:key_writer_b:${s.baseSha}`;
+        expect(stopped.runStopped?.checkerClientRequestId).toBe(bCid1);
+        const bCid2 = `${bCid1}:cap-retry-2`;
+        expect(repairSendsB.map((c) => c.args.clientRequestId)).toEqual([`${bCid1}:no-output-repair`, `${bCid2}:no-output-repair`]);
+
+        const recB1 = stopped.checkers[bCid1]!;
+        const recB2 = stopped.checkers[bCid2]!;
+        expect(recB1.status).toBe("no_output");
+        expect(recB2.status).toBe("no_output");
+        expect(recB1.threadId).toBe(bThreads[0]!.threadId);
+        expect(recB2.threadId).toBe(bThreads[1]!.threadId);
+        expect(recB1.projectPreserved).toBe(true);
+        expect(recB2.projectPreserved).toBe(true);
+        expect(s.fake.projects.has(recB1.projectId!)).toBe(true);
+        expect(s.fake.projects.has(recB2.projectId!)).toBe(true);
+        expect(recB1.lastAssistantMessage).toBe(expectedTruncPipe);
+        expect(recB2.lastAssistantMessage).toBe(expectedTruncPipe);
+
+        const entries = parseJournalFile(init.runPaths.journalPath).entries;
+        const expectedAttemptEvents: JournalEventType[] = [
+          "checker_prepared", "checker_prepared", "checker_progress", "checker_started",
+          "checker_no_output_repair_requested", "checker_no_output_repair_requested", "checker_no_output_repair_requested",
+          "checker_transcript_scanned", "checker_no_output",
+        ];
+        expect(entries.filter((e) => e.transitionId === bCid1).map((e) => e.type)).toEqual(expectedAttemptEvents);
+        expect(entries.filter((e) => e.transitionId === bCid2).map((e) => e.type)).toEqual(expectedAttemptEvents);
+        const seqOf = (tid: string, type: JournalEventType) => entries.find((e) => e.transitionId === tid && e.type === type)!.seq;
+        expect(seqOf(bCid1, "checker_started")).toBeLessThan(seqOf(bCid1, "checker_no_output_repair_requested"));
+        expect(seqOf(bCid1, "checker_no_output_repair_requested")).toBeLessThan(seqOf(bCid1, "checker_no_output"));
+        expect(seqOf(bCid1, "checker_no_output")).toBeLessThan(seqOf(bCid2, "checker_started"));
+        expect(seqOf(bCid2, "checker_started")).toBeLessThan(seqOf(bCid2, "checker_no_output_repair_requested"));
+        expect(seqOf(bCid2, "checker_no_output_repair_requested")).toBeLessThan(seqOf(bCid2, "checker_no_output"));
+
+        const resumed = await s.run(commonOpts);
+        expect(resumed.status).toBe("completed");
+        expect(resumed.stopResumptions.map((r) => r.stopReason)).toEqual(["checker_no_output"]);
+        expect(resumed.checkers[`${bCid1}:resumed-1`]?.status).toBe("completed");
+        expect(resumed.checkers[`${bCid1}:resumed-1`]?.cleanedUp).toBe(true);
+        expect(mergeCalls()).toBe(1);
+        expect(s.fake.projects.has(recB1.projectId!)).toBe(true);
+        expect(s.fake.projects.has(recB2.projectId!)).toBe(true);
+      },
+    );
   });
 });
 
