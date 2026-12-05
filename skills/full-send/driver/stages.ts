@@ -3062,12 +3062,17 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
           r.stage === "review" &&
           (lastRound.startedSeq === undefined || r.recordedSeq > lastRound.startedSeq),
       );
+      const isEarlierRoundHead = existingLoop.rounds.some(
+        (r) => r.round < lastRound.round && r.headSha === params.headSha,
+      );
       const advancedPastLastRound =
         (lastRound.status === "completed" &&
           (params.headSha !== lastRound.headSha ||
             (Boolean(lastRound.baseSha) && lastRound.baseSha !== params.baseSha)) &&
           (!lastRound.fix || params.headSha !== lastRound.fix.newHeadSha || resumedReviewAfterLastRound)) ||
-        (lastRound.status === "started" && Boolean(lastRound.baseSha) && lastRound.baseSha !== params.baseSha);
+        (lastRound.status === "started" &&
+          ((params.headSha !== lastRound.headSha && !isEarlierRoundHead) ||
+            (Boolean(lastRound.baseSha) && lastRound.baseSha !== params.baseSha)));
       if (advancedPastLastRound) {
         if (lastRound.round >= maxRounds) {
           return recordStageStop(

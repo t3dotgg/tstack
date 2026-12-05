@@ -10970,6 +10970,20 @@ sys.exit(2)
       },
     });
     try {
+      const sweepLogPath = join(caseDir, "sweep-heads.log");
+      const fakeSweepGatePath = join(caseDir, "fake-sweep-gate.py");
+      writeFileSync(
+        fakeSweepGatePath,
+        [
+          "#!/usr/bin/env python3",
+          "import subprocess, sys",
+          "args = sys.argv[1:]",
+          "assert args[:2] == ['record', 'sweep'], f'unexpected args: {args}'",
+          "cmd = args[args.index('--new-cmd') + 1]",
+          "subprocess.run(cmd, shell=True, check=True)",
+        ].join("\n") + "\n",
+        { mode: 0o700 },
+      );
       const init = initializeRun({
         requestBytes: Buffer.from("Update answer to 42.\n", "utf8"),
         repoRoot: repoDir,
@@ -10977,7 +10991,10 @@ sys.exit(2)
         baseSha: baseSha1,
         baseBranch: "main",
         proofCommands: ["true"],
-        sweepConfig: { dir: join(caseDir, "sweep"), newCmd: "true" },
+        sweepConfig: {
+          dir: join(caseDir, "sweep"),
+          newCmd: `git rev-parse HEAD >> ${JSON.stringify(sweepLogPath)}`,
+        },
         projectId: "proj-fb2-routing",
         stateDir,
         mcpUrl: fakeT3.mcpUrl,
@@ -11065,7 +11082,7 @@ sys.exit(2)
           updatedHead = currentHead;
           return { headSha: currentHead };
         },
-        sweepRunner: () => ({ status: "passed" as const, reason: "fb2 sweep passed", groups: ["fb2-sweep"] }),
+        gatePath: fakeSweepGatePath,
         integrityScanner: () => ({ flags: [] }),
         ciPollIntervalMs: 1,
       };
@@ -11097,6 +11114,8 @@ sys.exit(2)
       expect(idxIntegrity).toBeGreaterThan(idxSweep);
       expect(idxReview).toBeGreaterThan(idxIntegrity);
       expect(idxGateRetry).toBeGreaterThan(idxReview);
+      // Verify the default sweep runner actually executed the configured command on both headSha1 and updatedHead.
+      expect(readFileSync(sweepLogPath, "utf8").trim().split("\n")).toEqual([headSha1, updatedHead]);
 
       // Owner resolves the thread and resumes -> merges cleanly on the updated head!
       threadsResolved = true;
@@ -11181,6 +11200,12 @@ sys.exit(2)
               return realShellRecorder.recordAll(ctx);
             }
             recordedByBase.push(`${approvedBase}:${ctx.headSha}`);
+            if (approvedBase === ffBase1) {
+              // Advance origin/main AFTER the recorder certified ffBase1 (before pipeline journals gate_receipts_recorded):
+              // cache MUST still journal certified ffBase1, never the newly moved ffMid!
+              runGit(["push", "origin", `${ffMid}:refs/heads/main`], ffRepo);
+              runGit(["fetch", "origin", "+refs/heads/main:refs/remotes/origin/main"], ffRepo);
+            }
             return ["proof", "answer-key", "sweep", "integrity", "review"];
           },
         };
@@ -11195,10 +11220,7 @@ sys.exit(2)
             mergePr: async () => {
               ffMergeAttempt += 1;
               if (ffMergeAttempt === 1) {
-                // Base advances AFTER receipts were already recorded for (ffHead, ffBase1)!
-                runGit(["push", "origin", `${ffMid}:refs/heads/main`], ffRepo);
-                runGit(["fetch", "origin", "+refs/heads/main:refs/remotes/origin/main"], ffRepo);
-                throw new MergePrecheckRefusedError(101, "base moved after receipts were recorded");
+                throw new MergePrecheckRefusedError(101, "base moved after receipts were certified");
               }
               return {
                 merged: true,
@@ -11253,6 +11275,96 @@ sys.exit(2)
         expect(recordedByBase).toEqual([`${ffBase1}:${ffHead}`, `${ffMid}:${ffHead}`]);
         expect(ffCompleted.gateReceipts?.key).toBe(`${ffHead}:${ffMid}`);
         expect(ffCompleted.gateReceipts?.baseSha).toBe(ffMid);
+
+        // Also verify: if an in-flight `started` round is resumed with a NEWER replacement head (not an earlier round's head),
+        // `runReviewLoop` advances to a fresh round on the replacement head instead of approving the superseded head!
+        const supDir = join(caseDir, "superseded-started-head");
+        const supRepo = join(supDir, "repo");
+        const supState = join(supDir, "state");
+        mkdirSync(supDir, { recursive: true });
+        const supBase = initGitRepo(supRepo);
+        runGit(["checkout", "-b", "feat/superseded-head"], supRepo);
+        const supHead1 = commitFile(supRepo, "s.ts", "export const s = 1;\n", "sup head 1");
+        const supHead2 = commitFile(supRepo, "s.ts", "export const s = 2;\n", "sup head 2");
+        const supInit = initializeRun({
+          requestBytes: Buffer.from("Update s.\n", "utf8"),
+          repoRoot: supRepo,
+          repoSlug: "BrettHamlin/tstack",
+          baseSha: supBase,
+          baseBranch: "main",
+          proofCommands: ["true"],
+          projectId: "proj-sup-head",
+          stateDir: supState,
+          mcpUrl: ffFakeT3.mcpUrl,
+          mode: "full",
+        });
+        const { McpClient } = await import("./t3.ts");
+        const { runPreflight } = await import("./preflight.ts");
+        const { runReviewLoop } = await import("./stages.ts");
+        const supReviewedHeads: string[] = [];
+        const supFakeT3 = startFakeT3Server({
+          outputHandler: (args) => {
+            const msg = String(args.message ?? "");
+            const headMatch = msg.match(/Head commit: `([0-9a-f]{40})`/u);
+            const h = headMatch?.[1] ?? supHead1;
+            supReviewedHeads.push(h);
+            return { verdict: "APPROVE", reviewed_base: supBase, reviewed_head: h, findings: [] };
+          },
+        });
+        try {
+          const supClient2 = new McpClient({ mcpUrl: supFakeT3.mcpUrl, token: supFakeT3.token });
+          const supPreflight = await runPreflight({
+            client: supClient2,
+            repoRoot: supRepo,
+            lockPath: join(process.cwd(), "skills/full-send/driver/lock.json"),
+          });
+          supFakeT3.injectFault("t3_thread_wait", {
+            kind: "stalled_on_approval",
+            pendingRequestCount: 1,
+            remaining: 1,
+          });
+          let stalledOnHead1 = false;
+          try {
+            await runReviewLoop({
+              runId: supInit.runId,
+              runDir: supInit.runPaths.runDir,
+              requestPath: supInit.runPaths.requestPath,
+              journalPath: supInit.runPaths.journalPath,
+              repoRoot: supRepo,
+              baseSha: supBase,
+              headSha: supHead1,
+              expectedRequestSha256: supInit.requestSha256,
+              lock: supPreflight.lock!,
+              capabilities: supPreflight.capabilities!,
+              client: supClient2,
+              waitPollTimeoutMs: 15,
+            });
+          } catch (e) {
+            stalledOnHead1 = e instanceof Error && e.name === "ThreadStalledError";
+          }
+          expect(stalledOnHead1).toBe(true);
+          // Now resume with replacement head `supHead2` -> MUST advance to round 2 on `supHead2`, never approve `supHead1`!
+          const supRes = await runReviewLoop({
+            runId: supInit.runId,
+            runDir: supInit.runPaths.runDir,
+            requestPath: supInit.runPaths.requestPath,
+            journalPath: supInit.runPaths.journalPath,
+            repoRoot: supRepo,
+            baseSha: supBase,
+            headSha: supHead2,
+            expectedRequestSha256: supInit.requestSha256,
+            lock: supPreflight.lock!,
+            capabilities: supPreflight.capabilities!,
+            client: supClient2,
+            waitPollTimeoutMs: 15,
+          });
+          expect(supRes.status).toBe("approved");
+          expect(supRes.headSha).toBe(supHead2);
+          expect(supRes.roundsUsed).toBe(2);
+          expect(supReviewedHeads.at(-1)).toBe(supHead2);
+        } finally {
+          supFakeT3.stop();
+        }
       } finally {
         ffFakeT3.stop();
       }

@@ -1073,6 +1073,14 @@ export function makeDefaultIntegrityScanner(
  * Default `GateRecorder` invoking `skills/full-send/scripts/gate record ...` for all 5 receipts
  * (proof, answer-key, sweep, integrity, review) on the exact verified `headSha` so `gate merge` succeeds.
  */
+function certifiedReviewBaseSha(state: ReplayedRunState, fallbackBaseSha: string): string {
+  const approved = state.reviewLoop?.approved;
+  const approvedRound = approved
+    ? state.reviewLoop?.rounds.find((r) => r.round === approved.round)
+    : undefined;
+  return approvedRound?.baseSha || state.reviewLoop?.baseSha || fallbackBaseSha;
+}
+
 export class ShellGateRecorder implements GateRecorder {
   private readonly gatePath: string;
   private readonly pythonBin: string;
@@ -1111,10 +1119,7 @@ export class ShellGateRecorder implements GateRecorder {
     const recorded: string[] = [];
     const prArgs = ctx.prNumber !== undefined ? ["--pr", String(ctx.prNumber)] : [];
     const approved = ctx.state.reviewLoop?.approved;
-    const approvedRound = approved
-      ? ctx.state.reviewLoop?.rounds.find((r) => r.round === approved.round)
-      : undefined;
-    const approvedBaseSha = approvedRound?.baseSha || ctx.state.reviewLoop?.baseSha || ctx.baseSha;
+    const approvedBaseSha = certifiedReviewBaseSha(ctx.state, ctx.baseSha);
     const liveMergeBase = resolveEffectiveDiffBase(ctx.repoRoot, ctx.baseBranch, ctx.headSha, ctx.baseSha, this.env);
     if (!approved || approved.headSha !== ctx.headSha) {
       throw new Error(`Cannot record gate review receipt: no APPROVED review on head '${ctx.headSha}'.`);
@@ -4902,18 +4907,12 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                     throw recErr;
                   }
                 }
-                const recordedBaseSha = resolveEffectiveDiffBase(
-                  repoRoot,
-                  baseBranch,
-                  currentHeadSha,
-                  latestState.baseSha!,
-                  env,
-                );
-                const recordedKey = receiptScopeKey(currentHeadSha, recordedBaseSha);
+                const certifiedBaseSha = certifiedReviewBaseSha(latestState, latestState.baseSha!);
+                const recordedKey = receiptScopeKey(currentHeadSha, certifiedBaseSha);
                 append("gate_receipts_recorded", "merge", `${runId}:gate-receipts:${recordedKey}`, {
                   key: recordedKey,
                   headSha: currentHeadSha,
-                  baseSha: recordedBaseSha,
+                  baseSha: certifiedBaseSha,
                   receipts,
                 });
               };
