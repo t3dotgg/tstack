@@ -80,9 +80,18 @@
         }
       },
       "response": {
-        "threadId": "mcp:launch:fixture-thread-1",
-        "runId": null,
-        "status": "no_active_run"
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"threadId\":\"mcp:launch:fixture-thread-1\",\"runId\":null,\"status\":\"no_active_run\"}"
+          }
+        ],
+        "structuredContent": {
+          "threadId": "mcp:launch:fixture-thread-1",
+          "runId": null,
+          "status": "no_active_run"
+        },
+        "isError": false
       }
     },
     {
@@ -101,9 +110,18 @@
         }
       },
       "response": {
-        "threadId": "mcp:launch:fixture-thread-3",
-        "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-3:ordinal:1",
-        "status": "interrupt_requested"
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"threadId\":\"mcp:launch:fixture-thread-3\",\"runId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-3:ordinal:1\",\"status\":\"interrupt_requested\"}"
+          }
+        ],
+        "structuredContent": {
+          "threadId": "mcp:launch:fixture-thread-3",
+          "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-3:ordinal:1",
+          "status": "interrupt_requested"
+        },
+        "isError": false
       }
     }
   ]

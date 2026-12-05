@@ -5,14 +5,29 @@ import { startFakeT3Server } from "./fake_t3.ts";
 import {
   FixtureSanitizer,
   findFixtureSanitizationViolations,
+  REQUIRED_RECORDED_EXCHANGES,
   type FixtureManifest,
   type RecordedExchange,
   type ToolFixtureFile,
 } from "./record_t3_fixtures.ts";
-import { McpClient } from "./t3.ts";
 
 const DRIVER_DIR = resolve(dirname(import.meta.path));
 const FIXTURE_DIR = join(DRIVER_DIR, "fixtures", "t3");
+
+const EXPECTED_FIXTURE_TOOLS: ReadonlyArray<string> = Object.keys(REQUIRED_RECORDED_EXCHANGES).sort();
+const EXPECTED_DRIVER_TOOLS: ReadonlyArray<string> = [
+  "orchestrator_capabilities",
+  "t3_pending_request",
+  "t3_project_create",
+  "t3_project_delete",
+  "t3_project_list",
+  "t3_thread_interrupt",
+  "t3_thread_launch",
+  "t3_thread_list",
+  "t3_thread_read",
+  "t3_thread_send",
+  "t3_thread_wait",
+];
 
 const ID_FIELDS = new Set([
   "id",
@@ -35,12 +50,28 @@ function jsonKind(v: unknown): string {
 }
 
 export interface ShapeCompareOptions {
-  /** Keys whose array elements should all match the union of element shapes seen in the fixture array (e.g. providers, items). */
+  /** Normalized array paths (e.g. `foo.providers`) matched bidirectionally across element variants. */
   readonly relaxedArrayLengthPaths?: ReadonlySet<string>;
+  /** For relaxed arrays, optional discriminator key (e.g. `type`) whose exact value must match between paired elements. */
+  readonly arrayDiscriminatorAtPath?: ReadonlyMap<string, ReadonlyArray<string>>;
   /** Paths where optional keys (present on only some real entries, like model.label / model.options) may vary per element. */
   readonly optionalKeysAtPath?: ReadonlyMap<string, ReadonlySet<string>>;
-  /** Paths whose field key MUST exist, and whose value may be either null or the schema-allowed primitive type across heterogeneous items. */
+  /** Paths whose key MUST exist on both sides and whose value may be null or the given primitive type. */
   readonly nullableTypeAtPath?: ReadonlyMap<string, string>;
+}
+
+function discriminatorsMatch(
+  realElem: unknown,
+  fakeElem: unknown,
+  discriminators: ReadonlyArray<string> | undefined,
+): boolean {
+  if (!discriminators || discriminators.length === 0) return true;
+  if (typeof realElem !== "object" || realElem === null || typeof fakeElem !== "object" || fakeElem === null) {
+    return false;
+  }
+  const rObj = realElem as Record<string, unknown>;
+  const fObj = fakeElem as Record<string, unknown>;
+  return discriminators.every((k) => rObj[k] === fObj[k]);
 }
 
 function collectShapeMismatches(
@@ -55,7 +86,10 @@ function collectShapeMismatches(
   const normalizedPath = path.replace(/\[\d+\]/gu, "[]");
   const allowedNullableKind = opts.nullableTypeAtPath?.get(normalizedPath);
   if (rk !== fk) {
-    if (allowedNullableKind && ((rk === "null" && fk === allowedNullableKind) || (fk === "null" && rk === allowedNullableKind))) {
+    if (
+      allowedNullableKind &&
+      ((rk === "null" && fk === allowedNullableKind) || (fk === "null" && rk === allowedNullableKind))
+    ) {
       return;
     }
     out.push(`${path}: type mismatch (real=${rk}, fake=${fk})`);
@@ -71,8 +105,8 @@ function collectShapeMismatches(
   if (rk === "array") {
     const rArr = real as ReadonlyArray<unknown>;
     const fArr = fake as ReadonlyArray<unknown>;
-    const normalizedPath = path.replace(/\[\d+\]/gu, "[]");
     const relaxed = opts.relaxedArrayLengthPaths?.has(normalizedPath) ?? false;
+    const discriminators = opts.arrayDiscriminatorAtPath?.get(normalizedPath);
     if (rArr.length === 0) {
       if (fArr.length !== 0 && !relaxed) {
         out.push(`${path}: expected empty array matching fixture, got length ${fArr.length}`);
@@ -83,32 +117,58 @@ function collectShapeMismatches(
       out.push(`${path}: real fixture has ${rArr.length} element(s), but fake returned empty array`);
       return;
     }
-    if (!relaxed && rArr.length !== fArr.length) {
-      out.push(`${path}: array length mismatch (real=${rArr.length}, fake=${fArr.length})`);
+    if (!relaxed) {
+      if (rArr.length !== fArr.length) {
+        out.push(`${path}: array length mismatch (real=${rArr.length}, fake=${fArr.length})`);
+        return;
+      }
+      for (let i = 0; i < rArr.length; i += 1) {
+        if (!discriminatorsMatch(rArr[i], fArr[i], discriminators)) {
+          out.push(`${path}[${i}]: discriminator mismatch (${(discriminators ?? []).join(",")})`);
+          continue;
+        }
+        collectShapeMismatches(rArr[i], fArr[i], `${path}[${i}]`, opts, out);
+      }
       return;
     }
-    const compareCount = relaxed ? fArr.length : rArr.length;
-    for (let i = 0; i < compareCount; i += 1) {
+    // Bidirectional matching for relaxed arrays:
+    // 1) Every element in fake must match at least one real element (including discriminators).
+    for (let i = 0; i < fArr.length; i += 1) {
       const fElem = fArr[i];
-      if (!relaxed) {
-        collectShapeMismatches(rArr[i], fElem, `${path}[${i}]`, opts, out);
-      } else {
-        // Every element produced by fake must match at least one recorded element shape from real.
-        let matched = false;
-        let bestErrs: string[] | undefined;
-        for (const rElem of rArr) {
+      let matched = false;
+      let bestErrs: string[] | undefined;
+      for (const rElem of rArr) {
+        if (!discriminatorsMatch(rElem, fElem, discriminators)) continue;
+        const errs: string[] = [];
+        collectShapeMismatches(rElem, fElem, `${path}[${i}]`, opts, errs);
+        if (errs.length === 0) {
+          matched = true;
+          break;
+        }
+        if (!bestErrs || errs.length < bestErrs.length) bestErrs = errs;
+      }
+      if (!matched) {
+        out.push(
+          ...(bestErrs ?? [
+            `${path}[${i}]: fake element has no matching recorded variant (discriminators=${(discriminators ?? []).join(",")})`,
+          ]),
+        );
+      }
+    }
+    // 2) Every distinct recorded variant in real must be matched by at least one fake element.
+    if (discriminators && discriminators.length > 0) {
+      for (let i = 0; i < rArr.length; i += 1) {
+        const rElem = rArr[i];
+        const hasMatch = fArr.some((fElem) => {
+          if (!discriminatorsMatch(rElem, fElem, discriminators)) return false;
           const errs: string[] = [];
           collectShapeMismatches(rElem, fElem, `${path}[${i}]`, opts, errs);
-          if (errs.length === 0) {
-            matched = true;
-            break;
-          }
-          if (!bestErrs || errs.length < bestErrs.length) {
-            bestErrs = errs;
-          }
-        }
-        if (!matched && bestErrs) {
-          out.push(...bestErrs);
+          return errs.length === 0;
+        });
+        if (!hasMatch) {
+          const rRec = (typeof rElem === "object" && rElem !== null ? rElem : {}) as Record<string, unknown>;
+          const label = discriminators.map((d) => `${d}=${JSON.stringify(rRec[d])}`).join(", ");
+          out.push(`${path}: recorded variant (${label}) missing from fake response`);
         }
       }
     }
@@ -117,7 +177,6 @@ function collectShapeMismatches(
   if (rk === "object") {
     const rObj = real as Record<string, unknown>;
     const fObj = fake as Record<string, unknown>;
-    const normalizedPath = path.replace(/\[\d+\]/gu, "[]");
     const optionalKeys = opts.optionalKeysAtPath?.get(normalizedPath) ?? new Set<string>();
     const rKeys = Object.keys(rObj).sort();
     const fKeys = Object.keys(fObj).sort();
@@ -175,15 +234,35 @@ function validateAgainstJsonSchema(value: unknown, schema: Record<string, unknow
   } else if (type === "integer") {
     if (typeof value !== "number" || !Number.isInteger(value)) {
       errors.push(`${path}: expected integer, got ${jsonKind(value)}`);
+    } else {
+      if (typeof schema.minimum === "number" && value < schema.minimum) {
+        errors.push(`${path}: integer ${value} < minimum ${schema.minimum}`);
+      }
+      if (typeof schema.maximum === "number" && value > schema.maximum) {
+        errors.push(`${path}: integer ${value} > maximum ${schema.maximum}`);
+      }
     }
   } else if (type === "number") {
     if (typeof value !== "number" || !Number.isFinite(value)) {
       errors.push(`${path}: expected number, got ${jsonKind(value)}`);
+    } else {
+      if (typeof schema.minimum === "number" && value < schema.minimum) {
+        errors.push(`${path}: number ${value} < minimum ${schema.minimum}`);
+      }
+      if (typeof schema.maximum === "number" && value > schema.maximum) {
+        errors.push(`${path}: number ${value} > maximum ${schema.maximum}`);
+      }
     }
   } else if (type === "array") {
     if (!Array.isArray(value)) {
       errors.push(`${path}: expected array, got ${jsonKind(value)}`);
       return errors;
+    }
+    if (typeof schema.minItems === "number" && value.length < schema.minItems) {
+      errors.push(`${path}: array length ${value.length} < minItems ${schema.minItems}`);
+    }
+    if (typeof schema.maxItems === "number" && value.length > schema.maxItems) {
+      errors.push(`${path}: array length ${value.length} > maxItems ${schema.maxItems}`);
     }
     if (typeof schema.items === "object" && schema.items !== null) {
       for (let i = 0; i < value.length; i += 1) {
@@ -203,11 +282,27 @@ function validateAgainstJsonSchema(value: unknown, schema: Record<string, unknow
         }
       }
     }
-    if (typeof schema.properties === "object" && schema.properties !== null) {
-      const props = schema.properties as Record<string, Record<string, unknown>>;
-      for (const [k, propSchema] of Object.entries(props)) {
-        if (k in obj) {
-          errors.push(...validateAgainstJsonSchema(obj[k], propSchema, `${path}.${k}`));
+    const props =
+      typeof schema.properties === "object" && schema.properties !== null
+        ? (schema.properties as Record<string, Record<string, unknown>>)
+        : {};
+    for (const [k, propSchema] of Object.entries(props)) {
+      if (k in obj) {
+        errors.push(...validateAgainstJsonSchema(obj[k], propSchema, `${path}.${k}`));
+      }
+    }
+    if (schema.additionalProperties === false) {
+      for (const k of Object.keys(obj)) {
+        if (!(k in props)) {
+          errors.push(`${path}.${k}: additionalProperties=false forbids key '${k}'`);
+        }
+      }
+    } else if (typeof schema.additionalProperties === "object" && schema.additionalProperties !== null) {
+      for (const k of Object.keys(obj)) {
+        if (!(k in props)) {
+          errors.push(
+            ...validateAgainstJsonSchema(obj[k], schema.additionalProperties as Record<string, unknown>, `${path}.${k}`),
+          );
         }
       }
     }
@@ -216,6 +311,74 @@ function validateAgainstJsonSchema(value: unknown, schema: Record<string, unknow
     errors.push(`${path}: value ${JSON.stringify(value)} not in enum ${JSON.stringify(schema.enum)}`);
   }
   return errors;
+}
+
+class RawFakeMcpCaller {
+  private readonly mcpUrl: string;
+  private readonly token: string;
+  private sessionId: string | undefined;
+  private nextId = 1;
+
+  constructor(mcpUrl: string, token: string) {
+    this.mcpUrl = mcpUrl;
+    this.token = token;
+  }
+
+  async rpc(
+    method: string,
+    params?: Record<string, unknown>,
+    opts?: { readonly isNotification?: boolean; readonly extraHeaders?: Record<string, string> },
+  ): Promise<Record<string, unknown>> {
+    const id = opts?.isNotification ? undefined : this.nextId++;
+    const headers: Record<string, string> = {
+      authorization: `Bearer ${this.token}`,
+      accept: "application/json, text/event-stream",
+      "content-type": "application/json",
+      ...(opts?.extraHeaders ?? {}),
+    };
+    if (this.sessionId) {
+      headers["mcp-session-id"] = this.sessionId;
+      headers["mcp-protocol-version"] = "2025-06-18";
+    }
+    const body: Record<string, unknown> = { jsonrpc: "2.0", method };
+    if (id !== undefined) body.id = id;
+    if (params !== undefined) body.params = params;
+    const res = await fetch(this.mcpUrl, { method: "POST", headers, body: JSON.stringify(body) });
+    const newSid = res.headers.get("mcp-session-id");
+    if (newSid) this.sessionId = newSid;
+    expect(res.ok).toBe(true);
+    if (opts?.isNotification || res.status === 202) return {};
+    const parsed = (await res.json()) as Record<string, unknown>;
+    expect(parsed.jsonrpc).toBe("2.0");
+    expect(parsed.id).toBe(id);
+    expect(parsed.error).toBeUndefined();
+    return parsed.result as Record<string, unknown>;
+  }
+
+  async callToolEnvelope(
+    name: string,
+    args: Record<string, unknown>,
+    extraHeaders?: Record<string, string>,
+  ): Promise<{ readonly envelope: Record<string, unknown>; readonly structured: Record<string, unknown> }> {
+    const envelope = await this.rpc("tools/call", { name, arguments: args }, { extraHeaders });
+    const content = envelope.content as Array<{ type: string; text: string }>;
+    expect(Array.isArray(content)).toBe(true);
+    expect(content.length).toBe(1);
+    expect(content[0]!.type).toBe("text");
+    expect(envelope.isError).toBe(false);
+    const structured = envelope.structuredContent as Record<string, unknown>;
+    expect(JSON.parse(content[0]!.text)).toEqual(structured);
+    return { envelope, structured };
+  }
+
+  async close(): Promise<void> {
+    if (!this.sessionId) return;
+    await fetch(this.mcpUrl, {
+      method: "DELETE",
+      headers: { authorization: `Bearer ${this.token}`, "mcp-session-id": this.sessionId },
+    });
+    this.sessionId = undefined;
+  }
 }
 
 function loadManifest(): FixtureManifest {
@@ -234,7 +397,7 @@ function getExchange(fixture: ToolFixtureFile, name: string): RecordedExchange {
   return found;
 }
 
-function discoverDriverCalledTools(): Set<string> {
+function discoverDriverCalledTools(): ReadonlyArray<string> {
   const tools = new Set<string>();
   const callToolRe = /\.callTool\(\s*["']([a-z0-9_]+)["']/gu;
   for (const entry of readdirSync(DRIVER_DIR)) {
@@ -244,90 +407,171 @@ function discoverDriverCalledTools(): Set<string> {
       if (match[1]) tools.add(match[1]);
     }
   }
-  return tools;
+  return [...tools].sort();
 }
 
 describe("T3 MCP real-traffic contract tests", () => {
-  test("every recorded fixture file is free of secrets, tokens, emails, and local PII, and FixtureSanitizer scrubs them", () => {
+  test("exact manifest/tool/exchange inventories, zero secrets/PII, and sanitizer never echoes matched values", () => {
     const manifest = loadManifest();
+    const initFix = loadToolFixture("initialize");
+    const initHandshake = getExchange(initFix, "handshake");
+    const handshakeInfo = initHandshake.response.serverInfo as { version: string };
+
     expect(manifest.schemaVersion).toBe(1);
-    expect(manifest.t3ServerVersion.length).toBeGreaterThan(0);
-    expect(manifest.tools.length).toBeGreaterThanOrEqual(12);
+    expect(manifest.t3ServerVersion).toBe(handshakeInfo.version);
+    expect(manifest.mcpProtocolVersion).toBe(initHandshake.response.protocolVersion);
+    expect(manifest.tools).toEqual(EXPECTED_FIXTURE_TOOLS);
+
+    const diskFiles = readdirSync(FIXTURE_DIR).sort();
+    expect(diskFiles).toEqual(["manifest.json", ...EXPECTED_FIXTURE_TOOLS.map((t) => `${t}.json`)].sort());
 
     const extraForbidden = ["bhamlin", "bretthamlin", "t3dotgg"];
-    for (const file of readdirSync(FIXTURE_DIR).sort()) {
-      const content = readFileSync(join(FIXTURE_DIR, file), "utf8");
-      const violations = findFixtureSanitizationViolations(content, extraForbidden);
-      expect(violations).toEqual([]);
+    for (const tool of EXPECTED_FIXTURE_TOOLS) {
+      const doc = loadToolFixture(tool);
+      expect(doc.schemaVersion).toBe(1);
+      expect(doc.tool).toBe(tool);
+      expect(doc.exchanges.map((e) => e.name)).toEqual([...REQUIRED_RECORDED_EXCHANGES[tool]!]);
+      expect(findFixtureSanitizationViolations(doc, extraForbidden)).toEqual([]);
     }
 
-    const sanitizer = new FixtureSanitizer(["/Users/alice/secret-workspace"]);
-    const scrubbed = sanitizer.sanitizeValue({
+    // Verify every driver-called tool matches the exact audited inventory.
+    expect(discoverDriverCalledTools()).toEqual(EXPECTED_DRIVER_TOOLS);
+
+    // Negative check: scanner catches refresh tokens, /opt paths, operator names, emails, bearer tokens WITHOUT echoing values.
+    const sensitiveSample = {
+      refresh_token: "rt_superSecretRefreshToken999999",
       auth: "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.abcdef1234567890",
-      email: "alice@example.org",
-      path: "/Users/alice/secret-workspace/repo",
-      vol: "/Volumes/External/dev/repo",
+      email: "alice.operator@example.org",
+      homePath: "/Users/alice/secret-workspace/repo",
+      optPath: "/opt/internal-tool/bin/run",
+      volPath: "/Volumes/External/dev/repo",
+      operatorNote: "Run started by AliceOperator",
+    };
+    const rawViolations = findFixtureSanitizationViolations(sensitiveSample, ["AliceOperator"]);
+    expect(rawViolations.map((v) => v.category).sort()).toEqual([
+      "bearer_token",
+      "email_address",
+      "local_opt_path",
+      "local_user_home_path",
+      "local_volume_path",
+      "oauth_refresh_or_access_token",
+      "operator_or_local_identifier",
+      "sensitive_token_field",
+      "signed_bearer_payload",
+    ]);
+    const violationText = JSON.stringify(rawViolations);
+    expect(violationText).not.toContain("rt_superSecretRefreshToken999999");
+    expect(violationText).not.toContain("alice.operator@example.org");
+    expect(violationText).not.toContain("AliceOperator");
+    expect(violationText).not.toContain("/opt/internal-tool");
+
+    const sanitizer = new FixtureSanitizer(["/Users/alice/secret-workspace"], ["AliceOperator"]);
+    const scrubbed = sanitizer.sanitizeValue({
+      ...sensitiveSample,
       msgId: "message:provider:codex:native-item:msg_deadbeef12345678",
       link: "https://app.t3.codes/threads/11111111-2222-4333-8444-555555555555/mcp%3Alaunch%3Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     }) as Record<string, string>;
+    expect(scrubbed.refresh_token).toBe("[REDACTED]");
     expect(scrubbed.auth).toBe("Bearer [REDACTED]");
     expect(scrubbed.email).toBe("[REDACTED_EMAIL]");
-    expect(scrubbed.path).toBe("/tmp/t3-fixture-workspace/repo");
-    expect(scrubbed.vol).toBe("/tmp/t3-fixture-workspace");
+    expect(scrubbed.homePath).toBe("/tmp/t3-fixture-workspace/repo");
+    expect(scrubbed.optPath).toBe("/tmp/t3-fixture-workspace");
+    expect(scrubbed.volPath).toBe("/tmp/t3-fixture-workspace");
+    expect(scrubbed.operatorNote).toBe("Run started by [REDACTED_OPERATOR]");
     expect(scrubbed.msgId).toBe("message:provider:fixture-msg-1");
     expect(scrubbed.link).toBe("https://app.t3.codes/threads/fixture-env-1/mcp%3Alaunch%3Afixture-thread-1");
-    expect(findFixtureSanitizationViolations(JSON.stringify(scrubbed), ["alice"])).toEqual([]);
+    expect(findFixtureSanitizationViolations(scrubbed, ["alice", "AliceOperator"])).toEqual([]);
   });
 
-  test("every T3 MCP tool called anywhere in the driver has a recorded fixture", () => {
-    const manifest = loadManifest();
-    const manifestTools = new Set(manifest.tools);
-    const driverTools = discoverDriverCalledTools();
-    expect(driverTools.size).toBeGreaterThanOrEqual(11);
-    for (const tool of driverTools) {
-      expect(manifestTools.has(tool)).toBe(true);
-      const doc = loadToolFixture(tool);
-      expect(doc.tool).toBe(tool);
-      expect(doc.exchanges.length).toBeGreaterThan(0);
-    }
-  });
-
-  test("shape comparator catches drift: renamed/missing/extra fields, wrong nesting, array vs object, and ID type mismatch", () => {
+  test("shape comparator & schema validator catch drift: missing/extra fields, wrong nesting, dropped variant, array vs object, bounds, and additionalProperties", () => {
     const real = {
       thread: { threadId: "t-1", pendingRequestCount: 0 },
-      items: [{ itemId: "i-1", text: "hi" }],
-      nextPosition: 0,
+      items: [
+        { itemId: "i-1", type: "user_message", text: "hi" },
+        { itemId: "i-2", type: "command_execution", text: "ok" },
+      ],
+      nextPosition: 1,
     };
-    expect(() => assertExactShapeMatch(real, structuredClone(real), "identical")).not.toThrow();
+    const discOpts: ShapeCompareOptions = {
+      relaxedArrayLengthPaths: new Set(["case.items"]),
+      arrayDiscriminatorAtPath: new Map([["case.items", ["type"]]]),
+    };
+    expect(() => assertExactShapeMatch(real, structuredClone(real), "case", discOpts)).not.toThrow();
+    // Dropping a recorded variant (`command_execution`) MUST fail!
     expect(() =>
-      assertExactShapeMatch(real, { ...real, extraFakeField: true }, "extra-field"),
-    ).toThrow(/unexpected extra field/u);
+      assertExactShapeMatch(
+        real,
+        { ...real, items: [{ itemId: "i-1", type: "user_message", text: "hi" }] },
+        "case",
+        discOpts,
+      ),
+    ).toThrow(/recorded variant \(type="command_execution"\) missing/u);
+    expect(() => assertExactShapeMatch(real, { ...real, extraFakeField: true }, "case")).toThrow(
+      /unexpected extra field/u,
+    );
     expect(() =>
-      assertExactShapeMatch(real, { thread: { threadId: "t-1" }, items: real.items, nextPosition: 0 }, "missing-field"),
+      assertExactShapeMatch(real, { thread: { threadId: "t-1" }, items: real.items, nextPosition: 1 }, "case"),
     ).toThrow(/missing in fake response/u);
     expect(() =>
-      assertExactShapeMatch(real, { threadId: "t-1", pendingRequestCount: 0, items: real.items, nextPosition: 0 }, "wrong-nesting"),
+      assertExactShapeMatch(real, { threadId: "t-1", pendingRequestCount: 0, items: real.items, nextPosition: 1 }, "case"),
     ).toThrow(/missing in fake response/u);
     expect(() =>
-      assertExactShapeMatch(real, { ...real, items: { itemId: "i-1", text: "hi" } }, "array-vs-object"),
+      assertExactShapeMatch(real, { ...real, items: { itemId: "i-1", type: "user_message", text: "hi" } }, "case"),
     ).toThrow(/type mismatch \(real=array, fake=object\)/u);
     expect(() =>
-      assertExactShapeMatch(real, { ...real, thread: { threadId: "", pendingRequestCount: 0 } }, "empty-id"),
+      assertExactShapeMatch(real, { ...real, thread: { threadId: "", pendingRequestCount: 0 } }, "case"),
     ).toThrow(/ID field must be a non-empty string/u);
-    expect(() =>
-      assertExactShapeMatch(real, { ...real, thread: { threadId: null, pendingRequestCount: 0 } }, "null-id"),
-    ).toThrow(/type mismatch \(real=string, fake=null\)/u);
+
+    // Schema validator checks minimum, maximum, maxItems, additionalProperties=false.
+    const strictSchema = {
+      type: "object",
+      properties: {
+        count: { type: "integer", minimum: 1, maximum: 5 },
+        tags: { type: "array", maxItems: 2, items: { type: "string" } },
+      },
+      required: ["count", "tags"],
+      additionalProperties: false,
+    };
+    expect(validateAgainstJsonSchema({ count: 1, tags: ["a"] }, strictSchema)).toEqual([]);
+    expect(validateAgainstJsonSchema({ count: 0, tags: ["a"] }, strictSchema)).toEqual(["$.count: integer 0 < minimum 1"]);
+    expect(validateAgainstJsonSchema({ count: 6, tags: ["a"] }, strictSchema)).toEqual(["$.count: integer 6 > maximum 5"]);
+    expect(validateAgainstJsonSchema({ count: 1, tags: ["a", "b", "c"] }, strictSchema)).toEqual([
+      "$.tags: array length 3 > maxItems 2",
+    ]);
+    expect(validateAgainstJsonSchema({ count: 1, tags: ["a"], extra: true }, strictSchema)).toEqual([
+      "$.extra: additionalProperties=false forbids key 'extra'",
+    ]);
   });
 
-  test("fake_t3.ts accepts and produces the exact shape of every recorded real T3 fixture exchange", async () => {
+  test("fake_t3.ts accepts and produces the exact MCP envelope and payload shape of every recorded real T3 fixture exchange", async () => {
     const manifest = loadManifest();
     const covered = new Set<string>();
-    const mark = (tool: string, name: string, fakeResp: Record<string, unknown>, fixture: ToolFixtureFile) => {
-      covered.add(`${tool}:${name}`);
-      if (fixture.outputSchema) {
-        const schemaErrors = validateAgainstJsonSchema(fakeResp, fixture.outputSchema, `${tool}.${name}`);
-        expect(schemaErrors).toEqual([]);
+    const verifyExchange = (
+      fixture: ToolFixtureFile,
+      ex: RecordedExchange,
+      replayedArgs: Record<string, unknown>,
+      fakeEnvelope: Record<string, unknown>,
+      fakeStructured: Record<string, unknown>,
+      opts?: ShapeCompareOptions,
+    ) => {
+      covered.add(`${fixture.tool}:${ex.name}`);
+      // Validate BOTH recorded request arguments AND replayed arguments against captured inputSchema.
+      if (fixture.inputSchema) {
+        expect(
+          validateAgainstJsonSchema(ex.request.params.arguments, fixture.inputSchema, `${fixture.tool}.${ex.name}.recordedReq`),
+        ).toEqual([]);
+        expect(validateAgainstJsonSchema(replayedArgs, fixture.inputSchema, `${fixture.tool}.${ex.name}.replayedReq`)).toEqual(
+          [],
+        );
       }
+      // Validate fake response structuredContent against captured outputSchema.
+      if (fixture.outputSchema) {
+        expect(
+          validateAgainstJsonSchema(fakeStructured, fixture.outputSchema, `${fixture.tool}.${ex.name}.outputSchema`),
+        ).toEqual([]);
+      }
+      // Validate exact MCP result envelope keys (`content`, `structuredContent`, `isError`) AND exact structured shape.
+      assertExactShapeMatch(ex.response, fakeEnvelope, `${fixture.tool}.${ex.name}`, opts);
     };
 
     const fakeT3 = startFakeT3Server({
@@ -373,315 +617,360 @@ describe("T3 MCP real-traffic contract tests", () => {
         },
       ],
     });
-    const client = new McpClient({ mcpUrl: fakeT3.mcpUrl, token: fakeT3.token });
+    const caller = new RawFakeMcpCaller(fakeT3.mcpUrl, fakeT3.token);
 
     try {
-      // 1. initialize
+      // 1. initialize (raw MCP handshake)
       const initFix = loadToolFixture("initialize");
       const initEx = getExchange(initFix, "handshake");
-      const fakeInit = await client.initialize(
-        initEx.request.params.clientInfo as { name: string; version: string },
-      );
+      const fakeInit = await caller.rpc("initialize", initEx.request.params);
+      await caller.rpc("notifications/initialized", undefined, { isNotification: true });
       assertExactShapeMatch(initEx.response, fakeInit, "initialize.handshake");
-      mark("initialize", "handshake", fakeInit, initFix);
+      covered.add("initialize:handshake");
 
       // 2. orchestrator_capabilities
       const capsFix = loadToolFixture("orchestrator_capabilities");
       const capsEx = getExchange(capsFix, "default");
-      const fakeCaps = await client.callTool(
-        "orchestrator_capabilities",
-        capsEx.request.params.arguments as Record<string, unknown>,
-      );
-      assertExactShapeMatch(capsEx.response, fakeCaps, "orchestrator_capabilities.default", {
+      const capsArgs = structuredClone(capsEx.request.params.arguments as Record<string, unknown>);
+      const fakeCaps = await caller.callToolEnvelope("orchestrator_capabilities", capsArgs);
+      verifyExchange(capsFix, capsEx, capsArgs, fakeCaps.envelope, fakeCaps.structured, {
         relaxedArrayLengthPaths: new Set([
-          "orchestrator_capabilities.default.providers",
-          "orchestrator_capabilities.default.providers[].models",
-          "orchestrator_capabilities.default.providers[].models[].options",
-          "orchestrator_capabilities.default.providers[].models[].options[].values",
-          "orchestrator_capabilities.default.providers[].constraints",
+          "orchestrator_capabilities.default.structuredContent.providers",
+          "orchestrator_capabilities.default.structuredContent.providers[].models",
+          "orchestrator_capabilities.default.structuredContent.providers[].models[].options",
+          "orchestrator_capabilities.default.structuredContent.providers[].models[].options[].values",
+          "orchestrator_capabilities.default.structuredContent.providers[].constraints",
         ]),
         optionalKeysAtPath: new Map([
-          ["orchestrator_capabilities.default.providers[]", new Set(["omittedModels", "runtimeModes"])],
-          ["orchestrator_capabilities.default.providers[].models[]", new Set(["label", "options"])],
-          ["orchestrator_capabilities.default.providers[].models[].options[]", new Set(["default"])],
+          ["orchestrator_capabilities.default.structuredContent.providers[]", new Set(["omittedModels", "runtimeModes"])],
+          ["orchestrator_capabilities.default.structuredContent.providers[].models[]", new Set(["label", "options"])],
+          ["orchestrator_capabilities.default.structuredContent.providers[].models[].options[]", new Set(["default"])],
         ]),
       });
-      mark("orchestrator_capabilities", "default", fakeCaps, capsFix);
 
       // 3. t3_project_create
       const projCreateFix = loadToolFixture("t3_project_create");
       const projCreateEx = getExchange(projCreateFix, "create_temp_project");
-      const fakeProj = await client.callTool(
-        "t3_project_create",
-        projCreateEx.request.params.arguments as Record<string, unknown>,
-      );
-      assertExactShapeMatch(projCreateEx.response, fakeProj, "t3_project_create.create_temp_project");
-      mark("t3_project_create", "create_temp_project", fakeProj, projCreateFix);
-      const projectId = String(fakeProj.id);
+      const projCreateArgs = structuredClone(projCreateEx.request.params.arguments as Record<string, unknown>);
+      const fakeProj = await caller.callToolEnvelope("t3_project_create", projCreateArgs);
+      verifyExchange(projCreateFix, projCreateEx, projCreateArgs, fakeProj.envelope, fakeProj.structured);
+      const projectId = String(fakeProj.structured.id);
 
       // 4. t3_project_list
       const projListFix = loadToolFixture("t3_project_list");
       const projListEx = getExchange(projListFix, "paginated_page");
-      const fakeProjList = await client.callTool(
-        "t3_project_list",
-        projListEx.request.params.arguments as Record<string, unknown>,
-      );
-      assertExactShapeMatch(projListEx.response, fakeProjList, "t3_project_list.paginated_page");
-      mark("t3_project_list", "paginated_page", fakeProjList, projListFix);
+      const projListArgs = structuredClone(projListEx.request.params.arguments as Record<string, unknown>);
+      const fakeProjList = await caller.callToolEnvelope("t3_project_list", projListArgs);
+      verifyExchange(projListFix, projListEx, projListArgs, fakeProjList.envelope, fakeProjList.structured);
+      expect(fakeProjList.structured.nextCursor).toBe(2);
 
-      // 5. t3_thread_launch (idle, deduplicated_replay, active)
+      // 5. t3_thread_launch (idle, deduplicated_replay, active — each replaying its OWN recorded request!)
       const launchFix = loadToolFixture("t3_thread_launch");
       const idleLaunchEx = getExchange(launchFix, "idle");
       const idleLaunchArgs = {
-        ...(idleLaunchEx.request.params.arguments as Record<string, unknown>),
+        ...(structuredClone(idleLaunchEx.request.params.arguments) as Record<string, unknown>),
         projectId,
       };
-      const fakeIdleLaunch = await client.callTool("t3_thread_launch", idleLaunchArgs);
-      assertExactShapeMatch(idleLaunchEx.response, fakeIdleLaunch, "t3_thread_launch.idle");
-      expect(fakeIdleLaunch.projectId).toBe(projectId);
-      expect("deduplicated" in fakeIdleLaunch).toBe(false);
-      mark("t3_thread_launch", "idle", fakeIdleLaunch, launchFix);
-      const idleThreadId = String(fakeIdleLaunch.threadId);
+      const fakeIdleLaunch = await caller.callToolEnvelope("t3_thread_launch", idleLaunchArgs);
+      verifyExchange(launchFix, idleLaunchEx, idleLaunchArgs, fakeIdleLaunch.envelope, fakeIdleLaunch.structured);
+      expect(fakeIdleLaunch.structured.projectId).toBe(projectId);
+      expect("deduplicated" in fakeIdleLaunch.structured).toBe(false);
+      const idleThreadId = String(fakeIdleLaunch.structured.threadId);
 
       const dedupLaunchEx = getExchange(launchFix, "deduplicated_replay");
-      const fakeDedupLaunch = await client.callTool("t3_thread_launch", idleLaunchArgs);
-      assertExactShapeMatch(dedupLaunchEx.response, fakeDedupLaunch, "t3_thread_launch.deduplicated_replay");
-      expect(fakeDedupLaunch.threadId).toBe(idleThreadId);
-      expect("deduplicated" in fakeDedupLaunch).toBe(false);
-      mark("t3_thread_launch", "deduplicated_replay", fakeDedupLaunch, launchFix);
+      const dedupLaunchArgs = {
+        ...(structuredClone(dedupLaunchEx.request.params.arguments) as Record<string, unknown>),
+        projectId,
+      };
+      const fakeDedupLaunch = await caller.callToolEnvelope("t3_thread_launch", dedupLaunchArgs);
+      verifyExchange(launchFix, dedupLaunchEx, dedupLaunchArgs, fakeDedupLaunch.envelope, fakeDedupLaunch.structured);
+      expect(fakeDedupLaunch.structured.threadId).toBe(idleThreadId);
+      expect("deduplicated" in fakeDedupLaunch.structured).toBe(false);
 
       const activeLaunchEx = getExchange(launchFix, "active");
       const activeLaunchArgs = {
-        ...(activeLaunchEx.request.params.arguments as Record<string, unknown>),
+        ...(structuredClone(activeLaunchEx.request.params.arguments) as Record<string, unknown>),
         projectId,
       };
-      const fakeActiveLaunch = await client.callTool("t3_thread_launch", activeLaunchArgs);
-      assertExactShapeMatch(activeLaunchEx.response, fakeActiveLaunch, "t3_thread_launch.active");
-      expect(fakeActiveLaunch.projectId).toBe(projectId);
-      mark("t3_thread_launch", "active", fakeActiveLaunch, launchFix);
-      const activeThreadId = String(fakeActiveLaunch.threadId);
-      const activeRunId = String(fakeActiveLaunch.runId);
+      const fakeActiveLaunch = await caller.callToolEnvelope("t3_thread_launch", activeLaunchArgs);
+      verifyExchange(launchFix, activeLaunchEx, activeLaunchArgs, fakeActiveLaunch.envelope, fakeActiveLaunch.structured);
+      expect(fakeActiveLaunch.structured.projectId).toBe(projectId);
+      const activeThreadId = String(fakeActiveLaunch.structured.threadId);
+      const activeRunId = String(fakeActiveLaunch.structured.runId);
 
-      // 6. t3_thread_wait (idle, timed_out, completed_with_output)
-      const waitFix = loadToolFixture("t3_thread_wait");
-      const idleWaitEx = getExchange(waitFix, "idle");
-      const fakeIdleWait = await client.callTool("t3_thread_wait", {
-        ...(idleWaitEx.request.params.arguments as Record<string, unknown>),
-        threadId: idleThreadId,
-      });
-      assertExactShapeMatch(idleWaitEx.response, fakeIdleWait, "t3_thread_wait.idle");
-      expect(fakeIdleWait.threadId).toBe(idleThreadId);
-      mark("t3_thread_wait", "idle", fakeIdleWait, waitFix);
-
-      const timeoutWaitEx = getExchange(waitFix, "timed_out");
-      fakeT3.injectFault("t3_thread_wait", { kind: "wait_timeout", threadStatus: "starting" });
-      const fakeTimeoutWait = await client.callTool("t3_thread_wait", {
-        ...(timeoutWaitEx.request.params.arguments as Record<string, unknown>),
-        threadId: activeThreadId,
-        runId: activeRunId,
-      });
-      assertExactShapeMatch(timeoutWaitEx.response, fakeTimeoutWait, "t3_thread_wait.timed_out");
-      expect(fakeTimeoutWait.threadId).toBe(activeThreadId);
-      expect(fakeTimeoutWait.runId).toBe(activeRunId);
-      mark("t3_thread_wait", "timed_out", fakeTimeoutWait, waitFix);
-
-      const completedWaitEx = getExchange(waitFix, "completed_with_output");
-      const fakeCompletedWait = await client.callTool("t3_thread_wait", {
-        ...(completedWaitEx.request.params.arguments as Record<string, unknown>),
-        threadId: activeThreadId,
-        runId: activeRunId,
-      });
-      assertExactShapeMatch(completedWaitEx.response, fakeCompletedWait, "t3_thread_wait.completed_with_output");
-      expect(fakeCompletedWait.output).toEqual({ ok: true });
-      mark("t3_thread_wait", "completed_with_output", fakeCompletedWait, waitFix);
-
-      // 7. t3_thread_read (messages_default, activity_after_position, activity_default, activity_before_position, activity_item_continuation)
-      const readFix = loadToolFixture("t3_thread_read");
-      const nullableItemFields = (prefix: string): Array<[string, string]> => [
-        [`${prefix}.items[].title`, "string"],
-        [`${prefix}.items[].messageId`, "string"],
-        [`${prefix}.items[].createdBy`, "string"],
-        [`${prefix}.items[].creationSource`, "string"],
-        [`${prefix}.items[].nextTextOffset`, "number"],
-        [`${prefix}.recentRuns[].completedAt`, "string"],
-        [`${prefix}.thread.activeRunId`, "string"],
-      ];
-      const readShapeOpts: ShapeCompareOptions = {
-        relaxedArrayLengthPaths: new Set([
-          "t3_thread_read.messages_default.items",
-          "t3_thread_read.activity_after_position.items",
-          "t3_thread_read.activity_default.items",
-          "t3_thread_read.activity_before_position.items",
-          "t3_thread_read.activity_waiting_request.items",
-        ]),
-        nullableTypeAtPath: new Map([
-          ...nullableItemFields("t3_thread_read.messages_default"),
-          ...nullableItemFields("t3_thread_read.activity_after_position"),
-          ...nullableItemFields("t3_thread_read.activity_default"),
-          ...nullableItemFields("t3_thread_read.activity_before_position"),
-          ...nullableItemFields("t3_thread_read.activity_waiting_request"),
-        ]),
-      };
-
-      const msgReadEx = getExchange(readFix, "messages_default");
-      const fakeMsgRead = await client.callTool("t3_thread_read", {
-        ...(msgReadEx.request.params.arguments as Record<string, unknown>),
-        threadId: activeThreadId,
-      });
-      assertExactShapeMatch(msgReadEx.response, fakeMsgRead, "t3_thread_read.messages_default", readShapeOpts);
-      expect((fakeMsgRead.thread as Record<string, unknown>).threadId).toBe(activeThreadId);
-      expect("status" in fakeMsgRead).toBe(false);
-      mark("t3_thread_read", "messages_default", fakeMsgRead, readFix);
-
-      // Add one extra send turn on a second active thread with >= 5 items so after/default/before/item pagination all exercise real boundaries
-      const pagedLaunch = await client.callTool("t3_thread_launch", {
-        projectId,
-        title: "fixture-paged-thread",
-        modelSelection: { provider: "codex", model: "gpt-6.2-sol" },
-        runtimeMode: "full-access",
-        interactionMode: "default",
-        message: "First turn message long enough to truncate cleanly past twenty chars.",
-      });
-      const pagedThreadId = String(pagedLaunch.threadId);
-      await client.callTool("t3_thread_send", {
-        threadId: pagedThreadId,
-        mode: "queue",
-        message: "Second turn message long enough to truncate cleanly past twenty chars.",
-      });
-      await client.callTool("t3_thread_send", {
-        threadId: pagedThreadId,
-        mode: "queue",
-        message: "Third turn message long enough to truncate cleanly past twenty chars.",
+      // Seed activeThread with exact recorded pre-submit items (user_message, command_execution),
+      // then invoke in-thread t3_submit_output directly against fake_t3.ts (appending dynamic_tool),
+      // and append the trailing assistant_message so every view matches real T3 1-to-1.
+      const submitFix = loadToolFixture("t3_submit_output");
+      const submitEx = getExchange(submitFix, "accepted_activity_item");
+      fakeT3.setThreadState(activeThreadId, {
+        activityItems: [
+          {
+            type: "user_message",
+            status: "completed",
+            title: null,
+            text: String(activeLaunchArgs.message),
+            messageId: activeThreadId,
+            createdBy: "agent",
+            creationSource: "mcp",
+          },
+          {
+            type: "command_execution",
+            status: "completed",
+            title: "Workspace ready",
+            text: "$ Preparing workspace\nWorkspace preparation completed.",
+          },
+        ],
       });
 
-      const actAfterEx = getExchange(readFix, "activity_after_position");
-      const fakeActAfter = await client.callTool("t3_thread_read", {
-        ...(actAfterEx.request.params.arguments as Record<string, unknown>),
-        threadId: pagedThreadId,
+      // 6. t3_submit_output: replay the recorded in-thread request directly against fake_t3.ts in caller thread context!
+      const submitArgs = structuredClone(submitEx.request.params.arguments as Record<string, unknown>);
+      const fakeSubmitCall = await caller.callToolEnvelope("t3_submit_output", submitArgs, {
+        "x-t3-thread-id": activeThreadId,
       });
-      assertExactShapeMatch(actAfterEx.response, fakeActAfter, "t3_thread_read.activity_after_position", {
-        ...readShapeOpts,
-        relaxedArrayLengthPaths: new Set([
-          ...(readShapeOpts.relaxedArrayLengthPaths ?? []),
-          "t3_thread_read.activity_after_position.recentRuns",
-        ]),
-      });
-      mark("t3_thread_read", "activity_after_position", fakeActAfter, readFix);
+      verifyExchange(submitFix, submitEx, submitArgs, fakeSubmitCall.envelope, fakeSubmitCall.structured);
+      expect(fakeSubmitCall.structured.runId).toBe(activeRunId);
 
-      const actDefaultEx = getExchange(readFix, "activity_default");
-      const fakeActDefault = await client.callTool("t3_thread_read", {
-        ...(actDefaultEx.request.params.arguments as Record<string, unknown>),
-        threadId: pagedThreadId,
-      });
-      assertExactShapeMatch(actDefaultEx.response, fakeActDefault, "t3_thread_read.activity_default", {
-        ...readShapeOpts,
-        relaxedArrayLengthPaths: new Set([
-          ...(readShapeOpts.relaxedArrayLengthPaths ?? []),
-          "t3_thread_read.activity_default.recentRuns",
-        ]),
-      });
-      mark("t3_thread_read", "activity_default", fakeActDefault, readFix);
-
-      const actBeforeEx = getExchange(readFix, "activity_before_position");
-      const fakeActBefore = await client.callTool("t3_thread_read", {
-        ...(actBeforeEx.request.params.arguments as Record<string, unknown>),
-        threadId: pagedThreadId,
-        beforePosition: fakeActDefault.earlierPosition as number,
-      });
-      assertExactShapeMatch(actBeforeEx.response, fakeActBefore, "t3_thread_read.activity_before_position", {
-        ...readShapeOpts,
-        relaxedArrayLengthPaths: new Set([
-          ...(readShapeOpts.relaxedArrayLengthPaths ?? []),
-          "t3_thread_read.activity_before_position.recentRuns",
-        ]),
-      });
-      mark("t3_thread_read", "activity_before_position", fakeActBefore, readFix);
-
-      const fullAct = await client.callTool("t3_thread_read", {
+      // Append trailing assistant message matching real T3's completed thread tail (pos 4)
+      const activeBeforeTail = await caller.callToolEnvelope("t3_thread_read", {
         threadId: activeThreadId,
         view: "activity",
         afterPosition: -1,
         limit: 100,
         maxCharsPerItem: 20_000,
       });
-      const fakeSubmitItem = (fullAct.items as Array<Record<string, unknown>>).find(
+      const existingItems = (activeBeforeTail.structured.items as Array<Record<string, unknown>>).map((i) => ({
+        type: String(i.type),
+        status: String(i.status),
+        title: (i.title as string | null) ?? null,
+        text: String(i.text ?? ""),
+        messageId: (i.messageId as string | null) ?? null,
+        createdBy: (i.createdBy as "user" | "agent" | "system" | null) ?? null,
+        creationSource: (i.creationSource as "web" | "mobile" | "mcp" | "provider" | "server" | null) ?? null,
+      }));
+      fakeT3.setThreadState(activeThreadId, {
+        activityItems: [
+          ...existingItems,
+          {
+            type: "assistant_message",
+            status: "completed",
+            title: null,
+            text: "",
+            messageId: "message:provider:fake-msg-seeded-2",
+            createdBy: "agent",
+            creationSource: "provider",
+          },
+        ],
+      });
+
+      const activeAfterSubmit = await caller.callToolEnvelope("t3_thread_read", {
+        threadId: activeThreadId,
+        view: "activity",
+        afterPosition: -1,
+        limit: 100,
+        maxCharsPerItem: 20_000,
+      });
+      const fakeSubmitItem = (activeAfterSubmit.structured.items as Array<Record<string, unknown>>).find(
         (i) => i.type === "dynamic_tool" && typeof i.text === "string" && i.text.includes("t3_submit_output"),
       );
       expect(fakeSubmitItem).toBeDefined();
-
-      const contEx = getExchange(readFix, "activity_item_continuation");
-      const fakeCont = await client.callTool("t3_thread_read", {
-        ...(contEx.request.params.arguments as Record<string, unknown>),
-        threadId: activeThreadId,
-        itemId: String(fakeSubmitItem!.itemId),
-      });
-      assertExactShapeMatch(contEx.response, fakeCont, "t3_thread_read.activity_item_continuation");
-      expect("item" in fakeCont).toBe(false);
-      expect("text" in fakeCont).toBe(false);
-      mark("t3_thread_read", "activity_item_continuation", fakeCont, readFix);
-
-      // 8. t3_submit_output (dynamic_tool activity item + parsed JSON + wait output)
-      const submitFix = loadToolFixture("t3_submit_output");
-      const submitEx = getExchange(submitFix, "accepted_activity_item");
-      const fakeSubmitPayload = JSON.parse(String(fakeSubmitItem!.text)) as Record<string, unknown>;
+      const observedExpected = submitEx.observed as Record<string, unknown>;
       assertExactShapeMatch(
-        submitEx.response,
-        {
-          activityItem: fakeSubmitItem!,
-          parsedText: fakeSubmitPayload,
-          waitOutput: fakeCompletedWait.output,
-        },
-        "t3_submit_output.accepted_activity_item",
+        observedExpected.activityItem,
+        fakeSubmitItem!,
+        "t3_submit_output.observed.activityItem",
       );
-      expect(fakeSubmitPayload.toolName).toBe("t3-code.t3_submit_output");
-      expect((fakeSubmitPayload.output as Record<string, unknown>).runId).toBe(activeRunId);
-      covered.add("t3_submit_output:accepted_activity_item");
+      const fakeSubmitParsed = JSON.parse(String(fakeSubmitItem!.text)) as Record<string, unknown>;
+      assertExactShapeMatch(
+        observedExpected.parsedText,
+        fakeSubmitParsed,
+        "t3_submit_output.observed.parsedText",
+      );
+      expect(fakeSubmitParsed.toolName).toBe("t3-code.t3_submit_output");
+      expect((fakeSubmitParsed.output as Record<string, unknown>).runId).toBe(activeRunId);
 
-      // 9. t3_thread_send (queue + deduplicated_replay)
-      const sendFix = loadToolFixture("t3_thread_send");
-      const sendQueueEx = getExchange(sendFix, "queue");
-      const sendArgs = {
-        ...(sendQueueEx.request.params.arguments as Record<string, unknown>),
+      // 7. t3_thread_wait (idle, timed_out, completed_with_output)
+      const waitFix = loadToolFixture("t3_thread_wait");
+      const idleWaitEx = getExchange(waitFix, "idle");
+      const idleWaitArgs = {
+        ...(structuredClone(idleWaitEx.request.params.arguments) as Record<string, unknown>),
+        threadId: idleThreadId,
+      };
+      const fakeIdleWait = await caller.callToolEnvelope("t3_thread_wait", idleWaitArgs);
+      verifyExchange(waitFix, idleWaitEx, idleWaitArgs, fakeIdleWait.envelope, fakeIdleWait.structured);
+      expect(fakeIdleWait.structured.threadId).toBe(idleThreadId);
+      expect(fakeIdleWait.structured.runId).toBeNull();
+
+      const timeoutWaitEx = getExchange(waitFix, "timed_out");
+      const timeoutWaitArgs = {
+        ...(structuredClone(timeoutWaitEx.request.params.arguments) as Record<string, unknown>),
+        threadId: activeThreadId,
+        runId: activeRunId,
+      };
+      fakeT3.injectFault("t3_thread_wait", { kind: "wait_timeout", threadStatus: "starting" });
+      const fakeTimeoutWait = await caller.callToolEnvelope("t3_thread_wait", timeoutWaitArgs);
+      verifyExchange(waitFix, timeoutWaitEx, timeoutWaitArgs, fakeTimeoutWait.envelope, fakeTimeoutWait.structured);
+      expect(fakeTimeoutWait.structured.threadId).toBe(activeThreadId);
+      expect(fakeTimeoutWait.structured.runId).toBe(activeRunId);
+
+      const completedWaitEx = getExchange(waitFix, "completed_with_output");
+      const completedWaitArgs = {
+        ...(structuredClone(completedWaitEx.request.params.arguments) as Record<string, unknown>),
+        threadId: activeThreadId,
+        runId: activeRunId,
+      };
+      const fakeCompletedWait = await caller.callToolEnvelope("t3_thread_wait", completedWaitArgs);
+      verifyExchange(waitFix, completedWaitEx, completedWaitArgs, fakeCompletedWait.envelope, fakeCompletedWait.structured);
+      expect(fakeCompletedWait.structured.output).toEqual(observedExpected.waitOutput);
+
+      // 8. t3_thread_read (all 6 views/paginations with exact positional + discriminator matching!)
+      const readFix = loadToolFixture("t3_thread_read");
+
+      const msgReadEx = getExchange(readFix, "messages_default");
+      const msgReadArgs = {
+        ...(structuredClone(msgReadEx.request.params.arguments) as Record<string, unknown>),
         threadId: activeThreadId,
       };
-      const fakeSend = await client.callTool("t3_thread_send", sendArgs);
-      assertExactShapeMatch(sendQueueEx.response, fakeSend, "t3_thread_send.queue");
-      expect(fakeSend.threadId).toBe(activeThreadId);
-      expect("deduplicated" in fakeSend).toBe(false);
-      mark("t3_thread_send", "queue", fakeSend, sendFix);
+      const fakeMsgRead = await caller.callToolEnvelope("t3_thread_read", msgReadArgs);
+      verifyExchange(readFix, msgReadEx, msgReadArgs, fakeMsgRead.envelope, fakeMsgRead.structured, {
+        arrayDiscriminatorAtPath: new Map([
+          ["t3_thread_read.messages_default.structuredContent.items", ["type", "status"]],
+        ]),
+      });
+      expect((fakeMsgRead.structured.thread as Record<string, unknown>).threadId).toBe(activeThreadId);
+      expect("status" in fakeMsgRead.structured).toBe(false);
+
+      const actAfterEx = getExchange(readFix, "activity_after_position");
+      const actAfterArgs = {
+        ...(structuredClone(actAfterEx.request.params.arguments) as Record<string, unknown>),
+        threadId: activeThreadId,
+      };
+      const fakeActAfter = await caller.callToolEnvelope("t3_thread_read", actAfterArgs);
+      verifyExchange(
+        readFix,
+        actAfterEx,
+        actAfterArgs,
+        fakeActAfter.envelope,
+        fakeActAfter.structured,
+        {
+          arrayDiscriminatorAtPath: new Map([
+            ["t3_thread_read.activity_after_position.structuredContent.items", ["type", "status"]],
+          ]),
+        },
+      );
+      expect(fakeActAfter.structured.hasMore).toBe(true);
+      expect(fakeActAfter.structured.earlierPosition).toBeNull();
+      const afterPositions = (fakeActAfter.structured.items as Array<{ position: number }>).map((i) => i.position);
+      expect(afterPositions).toEqual([0, 1]);
+      expect(fakeActAfter.structured.nextPosition).toBe(1);
+
+      const actDefaultEx = getExchange(readFix, "activity_default");
+      const actDefaultArgs = {
+        ...(structuredClone(actDefaultEx.request.params.arguments) as Record<string, unknown>),
+        threadId: activeThreadId,
+      };
+      const fakeActDefault = await caller.callToolEnvelope("t3_thread_read", actDefaultArgs);
+      verifyExchange(
+        readFix,
+        actDefaultEx,
+        actDefaultArgs,
+        fakeActDefault.envelope,
+        fakeActDefault.structured,
+        {
+          arrayDiscriminatorAtPath: new Map([
+            ["t3_thread_read.activity_default.structuredContent.items", ["type", "status"]],
+          ]),
+        },
+      );
+      expect(fakeActDefault.structured.hasMore).toBe(false);
+      expect(typeof fakeActDefault.structured.earlierPosition).toBe("number");
+      const defaultPositions = (fakeActDefault.structured.items as Array<{ position: number }>).map((i) => i.position);
+      expect(defaultPositions).toEqual([2, 3]);
+      expect(fakeActDefault.structured.earlierPosition).toBe(2);
+      expect(fakeActDefault.structured.nextPosition).toBe(3);
+
+      const actBeforeEx = getExchange(readFix, "activity_before_position");
+      const actBeforeArgs = {
+        ...(structuredClone(actBeforeEx.request.params.arguments) as Record<string, unknown>),
+        threadId: activeThreadId,
+        beforePosition: fakeActDefault.structured.earlierPosition as number,
+      };
+      const fakeActBefore = await caller.callToolEnvelope("t3_thread_read", actBeforeArgs);
+      verifyExchange(
+        readFix,
+        actBeforeEx,
+        actBeforeArgs,
+        fakeActBefore.envelope,
+        fakeActBefore.structured,
+        {
+          arrayDiscriminatorAtPath: new Map([
+            ["t3_thread_read.activity_before_position.structuredContent.items", ["type", "status"]],
+          ]),
+        },
+      );
+      const beforePositions = (fakeActBefore.structured.items as Array<{ position: number }>).map((i) => i.position);
+      expect(beforePositions).toEqual([0, 1]);
+      expect(fakeActBefore.structured.hasMore).toBe(true);
+      expect(fakeActBefore.structured.earlierPosition).toBeNull();
+
+      const contEx = getExchange(readFix, "activity_item_continuation");
+      const contArgs = {
+        ...(structuredClone(contEx.request.params.arguments) as Record<string, unknown>),
+        threadId: activeThreadId,
+        itemId: String(fakeSubmitItem!.itemId),
+      };
+      const fakeCont = await caller.callToolEnvelope("t3_thread_read", contArgs);
+      verifyExchange(readFix, contEx, contArgs, fakeCont.envelope, fakeCont.structured);
+      expect("item" in fakeCont.structured).toBe(false);
+      expect("text" in fakeCont.structured).toBe(false);
+      expect((fakeCont.structured.items as Array<Record<string, unknown>>)[0]!.itemId).toBe(fakeSubmitItem!.itemId);
+
+      // 9. t3_thread_send (queue + deduplicated_replay — each replaying its OWN recorded request!)
+      const sendFix = loadToolFixture("t3_thread_send");
+      const sendQueueEx = getExchange(sendFix, "queue");
+      const sendQueueArgs = {
+        ...(structuredClone(sendQueueEx.request.params.arguments) as Record<string, unknown>),
+        threadId: activeThreadId,
+      };
+      const fakeSend = await caller.callToolEnvelope("t3_thread_send", sendQueueArgs);
+      verifyExchange(sendFix, sendQueueEx, sendQueueArgs, fakeSend.envelope, fakeSend.structured);
+      expect(fakeSend.structured.threadId).toBe(activeThreadId);
+      expect("deduplicated" in fakeSend.structured).toBe(false);
 
       const sendDedupEx = getExchange(sendFix, "deduplicated_replay");
-      const fakeSendDedup = await client.callTool("t3_thread_send", sendArgs);
-      assertExactShapeMatch(sendDedupEx.response, fakeSendDedup, "t3_thread_send.deduplicated_replay");
-      expect(fakeSendDedup.runId).toBe(fakeSend.runId);
-      expect(fakeSendDedup.messageId).toBe(fakeSend.messageId);
-      expect("deduplicated" in fakeSendDedup).toBe(false);
-      mark("t3_thread_send", "deduplicated_replay", fakeSendDedup, sendFix);
+      const sendDedupArgs = {
+        ...(structuredClone(sendDedupEx.request.params.arguments) as Record<string, unknown>),
+        threadId: activeThreadId,
+      };
+      const fakeSendDedup = await caller.callToolEnvelope("t3_thread_send", sendDedupArgs);
+      verifyExchange(sendFix, sendDedupEx, sendDedupArgs, fakeSendDedup.envelope, fakeSendDedup.structured);
+      expect(fakeSendDedup.structured.runId).toBe(fakeSend.structured.runId);
+      expect(fakeSendDedup.structured.messageId).toBe(fakeSend.structured.messageId);
+      expect("deduplicated" in fakeSendDedup.structured).toBe(false);
 
       // 10. t3_thread_list (by_project)
       const listThreadsFix = loadToolFixture("t3_thread_list");
       const listThreadsEx = getExchange(listThreadsFix, "by_project");
-      const fakeListThreads = await client.callTool("t3_thread_list", {
-        ...(listThreadsEx.request.params.arguments as Record<string, unknown>),
+      const listThreadsArgs = {
+        ...(structuredClone(listThreadsEx.request.params.arguments) as Record<string, unknown>),
         projectId,
-      });
-      assertExactShapeMatch(listThreadsEx.response, fakeListThreads, "t3_thread_list.by_project", {
-        relaxedArrayLengthPaths: new Set(["t3_thread_list.by_project.threads"]),
-      });
-      expect(fakeListThreads.projectId).toBe(projectId);
-      mark("t3_thread_list", "by_project", fakeListThreads, listThreadsFix);
+      };
+      const fakeListThreads = await caller.callToolEnvelope("t3_thread_list", listThreadsArgs);
+      verifyExchange(listThreadsFix, listThreadsEx, listThreadsArgs, fakeListThreads.envelope, fakeListThreads.structured);
+      expect(fakeListThreads.structured.projectId).toBe(projectId);
+      expect(fakeListThreads.structured.total).toBe(2);
 
       // 11. t3_pending_request (list_empty, list_non_empty, read) + t3_thread_read.activity_waiting_request
       const pendFix = loadToolFixture("t3_pending_request");
       const listEmptyEx = getExchange(pendFix, "list_empty");
-      const fakePendEmpty = await client.callTool("t3_pending_request", {
-        ...(listEmptyEx.request.params.arguments as Record<string, unknown>),
+      const listEmptyArgs = {
+        ...(structuredClone(listEmptyEx.request.params.arguments) as Record<string, unknown>),
         threadId: idleThreadId,
-      });
-      assertExactShapeMatch(listEmptyEx.response, fakePendEmpty, "t3_pending_request.list_empty");
-      mark("t3_pending_request", "list_empty", fakePendEmpty, pendFix);
+      };
+      const fakePendEmpty = await caller.callToolEnvelope("t3_pending_request", listEmptyArgs);
+      verifyExchange(pendFix, listEmptyEx, listEmptyArgs, fakePendEmpty.envelope, fakePendEmpty.structured);
 
-      const qLaunch = await client.callTool("t3_thread_launch", {
+      const qLaunch = await caller.callToolEnvelope("t3_thread_launch", {
         projectId,
         title: "fixture-pending-question",
         modelSelection: { provider: "antigravity", model: "gemini-4-neon" },
@@ -689,8 +978,8 @@ describe("T3 MCP real-traffic contract tests", () => {
         interactionMode: "default",
         message: "Ask proceed question.",
       });
-      const qThreadId = String(qLaunch.threadId);
-      const recordedReadResp = getExchange(pendFix, "read").response as {
+      const qThreadId = String(qLaunch.structured.threadId);
+      const recordedReadResp = (getExchange(pendFix, "read").response.structuredContent as {
         requestId: string;
         questions: Array<{
           id: string;
@@ -699,10 +988,40 @@ describe("T3 MCP real-traffic contract tests", () => {
           options: Array<{ label: string; description: string; value: string }>;
           required: boolean;
         }>;
-      };
+      });
+      // Seed exact recorded waiting-request activity item sequence (user_message, command_execution, dynamic_tool pending, user_input_request waiting)
       fakeT3.setThreadState(qThreadId, {
         status: "running",
         pendingRequestCount: 1,
+        activityItems: [
+          {
+            type: "user_message",
+            status: "completed",
+            title: null,
+            text: "Ask proceed question.",
+            messageId: qThreadId,
+            createdBy: "agent",
+            creationSource: "mcp",
+          },
+          {
+            type: "command_execution",
+            status: "completed",
+            title: "Workspace ready",
+            text: "$ Preparing workspace\nWorkspace preparation completed.",
+          },
+          {
+            type: "dynamic_tool",
+            status: "pending",
+            title: "Run ask_question",
+            text: JSON.stringify({ toolName: "Run ask_question", input: { questions: recordedReadResp.questions } }, null, 2),
+          },
+          {
+            type: "user_input_request",
+            status: "waiting",
+            title: null,
+            text: JSON.stringify(recordedReadResp.questions, null, 2),
+          },
+        ],
         pendingRequests: [
           {
             requestId: "fake-runtime-request-1",
@@ -712,71 +1031,71 @@ describe("T3 MCP real-traffic contract tests", () => {
       });
 
       const listNonEmptyEx = getExchange(pendFix, "list_non_empty");
-      const fakePendList = await client.callTool("t3_pending_request", {
-        ...(listNonEmptyEx.request.params.arguments as Record<string, unknown>),
+      const listNonEmptyArgs = {
+        ...(structuredClone(listNonEmptyEx.request.params.arguments) as Record<string, unknown>),
         threadId: qThreadId,
-      });
-      assertExactShapeMatch(listNonEmptyEx.response, fakePendList, "t3_pending_request.list_non_empty");
-      mark("t3_pending_request", "list_non_empty", fakePendList, pendFix);
-      const pendingReqId = (fakePendList.requestIds as string[])[0]!;
+      };
+      const fakePendList = await caller.callToolEnvelope("t3_pending_request", listNonEmptyArgs);
+      verifyExchange(pendFix, listNonEmptyEx, listNonEmptyArgs, fakePendList.envelope, fakePendList.structured);
+      const pendingReqId = (fakePendList.structured.requestIds as string[])[0]!;
 
       const pendReadEx = getExchange(pendFix, "read");
-      const fakePendRead = await client.callTool("t3_pending_request", {
-        ...(pendReadEx.request.params.arguments as Record<string, unknown>),
+      const pendReadArgs = {
+        ...(structuredClone(pendReadEx.request.params.arguments) as Record<string, unknown>),
         threadId: qThreadId,
         requestId: pendingReqId,
-      });
-      assertExactShapeMatch(pendReadEx.response, fakePendRead, "t3_pending_request.read");
-      expect(fakePendRead.requestId).toBe(pendingReqId);
-      mark("t3_pending_request", "read", fakePendRead, pendFix);
+      };
+      const fakePendRead = await caller.callToolEnvelope("t3_pending_request", pendReadArgs);
+      verifyExchange(pendFix, pendReadEx, pendReadArgs, fakePendRead.envelope, fakePendRead.structured);
+      expect(fakePendRead.structured.requestId).toBe(pendingReqId);
 
       const actWaitingEx = getExchange(readFix, "activity_waiting_request");
-      const fakeActWaiting = await client.callTool("t3_thread_read", {
-        ...(actWaitingEx.request.params.arguments as Record<string, unknown>),
+      const actWaitingArgs = {
+        ...(structuredClone(actWaitingEx.request.params.arguments) as Record<string, unknown>),
         threadId: qThreadId,
+      };
+      const fakeActWaiting = await caller.callToolEnvelope("t3_thread_read", actWaitingArgs);
+      // Exact positional + discriminator match on ALL 4 recorded waiting activity variants (no relaxed length!)
+      verifyExchange(readFix, actWaitingEx, actWaitingArgs, fakeActWaiting.envelope, fakeActWaiting.structured, {
+        arrayDiscriminatorAtPath: new Map([
+          ["t3_thread_read.activity_waiting_request.structuredContent.items", ["type", "status"]],
+        ]),
       });
-      assertExactShapeMatch(actWaitingEx.response, fakeActWaiting, "t3_thread_read.activity_waiting_request", readShapeOpts);
-      expect((fakeActWaiting.thread as Record<string, unknown>).pendingRequestCount).toBe(1);
-      expect(
-        (fakeActWaiting.items as Array<Record<string, unknown>>).some(
-          (i) => i.type === "user_input_request" && i.status === "waiting",
-        ),
-      ).toBe(true);
-      mark("t3_thread_read", "activity_waiting_request", fakeActWaiting, readFix);
+      expect((fakeActWaiting.structured.thread as Record<string, unknown>).pendingRequestCount).toBe(1);
 
       // 12. t3_thread_interrupt (no_active_run, active_run)
       const intFix = loadToolFixture("t3_thread_interrupt");
       const intIdleEx = getExchange(intFix, "no_active_run");
-      const fakeIntIdle = await client.callTool("t3_thread_interrupt", {
-        ...(intIdleEx.request.params.arguments as Record<string, unknown>),
+      const intIdleArgs = {
+        ...(structuredClone(intIdleEx.request.params.arguments) as Record<string, unknown>),
         threadId: idleThreadId,
-      });
-      assertExactShapeMatch(intIdleEx.response, fakeIntIdle, "t3_thread_interrupt.no_active_run");
-      expect(fakeIntIdle.status).toBe("no_active_run");
-      mark("t3_thread_interrupt", "no_active_run", fakeIntIdle, intFix);
+      };
+      const fakeIntIdle = await caller.callToolEnvelope("t3_thread_interrupt", intIdleArgs);
+      verifyExchange(intFix, intIdleEx, intIdleArgs, fakeIntIdle.envelope, fakeIntIdle.structured);
+      expect(fakeIntIdle.structured.status).toBe("no_active_run");
 
       const intActiveEx = getExchange(intFix, "active_run");
-      const fakeIntActive = await client.callTool("t3_thread_interrupt", {
-        ...(intActiveEx.request.params.arguments as Record<string, unknown>),
+      const intActiveArgs = {
+        ...(structuredClone(intActiveEx.request.params.arguments) as Record<string, unknown>),
         threadId: qThreadId,
-      });
-      assertExactShapeMatch(intActiveEx.response, fakeIntActive, "t3_thread_interrupt.active_run");
-      expect(fakeIntActive.status).toBe("interrupt_requested");
-      expect(fakeIntActive.runId).toBe(qLaunch.runId);
-      mark("t3_thread_interrupt", "active_run", fakeIntActive, intFix);
+      };
+      const fakeIntActive = await caller.callToolEnvelope("t3_thread_interrupt", intActiveArgs);
+      verifyExchange(intFix, intActiveEx, intActiveArgs, fakeIntActive.envelope, fakeIntActive.structured);
+      expect(fakeIntActive.structured.status).toBe("interrupt_requested");
+      expect(fakeIntActive.structured.runId).toBe(qLaunch.structured.runId);
 
       // 13. t3_project_delete (force_delete)
       const projDelFix = loadToolFixture("t3_project_delete");
       const projDelEx = getExchange(projDelFix, "force_delete");
-      const fakeProjDel = await client.callTool("t3_project_delete", {
-        ...(projDelEx.request.params.arguments as Record<string, unknown>),
+      const projDelArgs = {
+        ...(structuredClone(projDelEx.request.params.arguments) as Record<string, unknown>),
         projectId,
-      });
-      assertExactShapeMatch(projDelEx.response, fakeProjDel, "t3_project_delete.force_delete");
-      expect(fakeProjDel.id).toBe(projectId);
-      expect(typeof fakeProjDel.deletedAt).toBe("string");
-      expect("deleted" in fakeProjDel).toBe(false);
-      mark("t3_project_delete", "force_delete", fakeProjDel, projDelFix);
+      };
+      const fakeProjDel = await caller.callToolEnvelope("t3_project_delete", projDelArgs);
+      verifyExchange(projDelFix, projDelEx, projDelArgs, fakeProjDel.envelope, fakeProjDel.structured);
+      expect(fakeProjDel.structured.id).toBe(projectId);
+      expect(typeof fakeProjDel.structured.deletedAt).toBe("string");
+      expect("deleted" in fakeProjDel.structured).toBe(false);
 
       // Assert EVERY exchange across EVERY fixture file in manifest.tools was verified
       const expectedExchanges = new Set<string>();
@@ -788,7 +1107,7 @@ describe("T3 MCP real-traffic contract tests", () => {
       }
       expect([...covered].sort()).toEqual([...expectedExchanges].sort());
     } finally {
-      await client.close();
+      await caller.close();
       fakeT3.stop();
     }
   });

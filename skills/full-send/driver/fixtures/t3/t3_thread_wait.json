@@ -141,10 +141,19 @@
         }
       },
       "response": {
-        "threadId": "mcp:launch:fixture-thread-1",
-        "runId": null,
-        "status": "idle",
-        "timedOut": false
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"threadId\":\"mcp:launch:fixture-thread-1\",\"runId\":null,\"status\":\"idle\",\"timedOut\":false}"
+          }
+        ],
+        "structuredContent": {
+          "threadId": "mcp:launch:fixture-thread-1",
+          "runId": null,
+          "status": "idle",
+          "timedOut": false
+        },
+        "isError": false
       }
     },
     {
@@ -158,15 +167,24 @@
             "threadId": "mcp:launch:fixture-thread-2",
             "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
             "untilOutput": true,
-            "timeoutMs": 50
+            "timeoutMs": 25
           }
         }
       },
       "response": {
-        "threadId": "mcp:launch:fixture-thread-2",
-        "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
-        "status": "starting",
-        "timedOut": true
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"threadId\":\"mcp:launch:fixture-thread-2\",\"runId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1\",\"status\":\"starting\",\"timedOut\":true}"
+          }
+        ],
+        "structuredContent": {
+          "threadId": "mcp:launch:fixture-thread-2",
+          "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
+          "status": "starting",
+          "timedOut": true
+        },
+        "isError": false
       }
     },
     {
@@ -185,13 +203,22 @@
         }
       },
       "response": {
-        "threadId": "mcp:launch:fixture-thread-2",
-        "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
-        "status": "completed",
-        "timedOut": false,
-        "output": {
-          "ok": true
-        }
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"threadId\":\"mcp:launch:fixture-thread-2\",\"runId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1\",\"status\":\"completed\",\"timedOut\":false,\"output\":{\"ok\":true}}"
+          }
+        ],
+        "structuredContent": {
+          "threadId": "mcp:launch:fixture-thread-2",
+          "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
+          "status": "completed",
+          "timedOut": false,
+          "output": {
+            "ok": true
+          }
+        },
+        "isError": false
       }
     }
   ]

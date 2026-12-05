@@ -134,12 +134,21 @@
         }
       },
       "response": {
-        "threadId": "mcp:launch:fixture-thread-2",
-        "link": "https://app.t3.codes/threads/fixture-env-1/mcp%3Alaunch%3Afixture-thread-2",
-        "messageId": "message:mcp:fixture-client:msg-1",
-        "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:2",
-        "status": "starting",
-        "delivery": "started"
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"threadId\":\"mcp:launch:fixture-thread-2\",\"link\":\"https://app.t3.codes/threads/fixture-env-1/mcp%3Alaunch%3Afixture-thread-2\",\"messageId\":\"message:mcp:fixture-client:msg-1\",\"runId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:2\",\"status\":\"starting\",\"delivery\":\"started\"}"
+          }
+        ],
+        "structuredContent": {
+          "threadId": "mcp:launch:fixture-thread-2",
+          "link": "https://app.t3.codes/threads/fixture-env-1/mcp%3Alaunch%3Afixture-thread-2",
+          "messageId": "message:mcp:fixture-client:msg-1",
+          "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:2",
+          "status": "starting",
+          "delivery": "started"
+        },
+        "isError": false
       }
     },
     {
@@ -170,12 +179,21 @@
         }
       },
       "response": {
-        "threadId": "mcp:launch:fixture-thread-2",
-        "link": "https://app.t3.codes/threads/fixture-env-1/mcp%3Alaunch%3Afixture-thread-2",
-        "messageId": "message:mcp:fixture-client:msg-1",
-        "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:2",
-        "status": "starting",
-        "delivery": "started"
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"threadId\":\"mcp:launch:fixture-thread-2\",\"link\":\"https://app.t3.codes/threads/fixture-env-1/mcp%3Alaunch%3Afixture-thread-2\",\"messageId\":\"message:mcp:fixture-client:msg-1\",\"runId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:2\",\"status\":\"starting\",\"delivery\":\"started\"}"
+          }
+        ],
+        "structuredContent": {
+          "threadId": "mcp:launch:fixture-thread-2",
+          "link": "https://app.t3.codes/threads/fixture-env-1/mcp%3Alaunch%3Afixture-thread-2",
+          "messageId": "message:mcp:fixture-client:msg-1",
+          "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:2",
+          "status": "starting",
+          "delivery": "started"
+        },
+        "isError": false
       }
     }
   ]

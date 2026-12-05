@@ -329,15 +329,24 @@
         }
       },
       "response": {
-        "threadId": "mcp:launch:fixture-thread-1",
-        "link": "https://app.t3.codes/threads/fixture-env-1/mcp%3Alaunch%3Afixture-thread-1",
-        "projectId": "mcp:fixture-project-1",
-        "modelSelection": {
-          "instanceId": "codex",
-          "model": "gpt-6.2-sol"
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"threadId\":\"mcp:launch:fixture-thread-1\",\"link\":\"https://app.t3.codes/threads/fixture-env-1/mcp%3Alaunch%3Afixture-thread-1\",\"projectId\":\"mcp:fixture-project-1\",\"modelSelection\":{\"instanceId\":\"codex\",\"model\":\"gpt-6.2-sol\"},\"runId\":null,\"status\":null}"
+          }
+        ],
+        "structuredContent": {
+          "threadId": "mcp:launch:fixture-thread-1",
+          "link": "https://app.t3.codes/threads/fixture-env-1/mcp%3Alaunch%3Afixture-thread-1",
+          "projectId": "mcp:fixture-project-1",
+          "modelSelection": {
+            "instanceId": "codex",
+            "model": "gpt-6.2-sol"
+          },
+          "runId": null,
+          "status": null
         },
-        "runId": null,
-        "status": null
+        "isError": false
       }
     },
     {
@@ -361,15 +370,24 @@
         }
       },
       "response": {
-        "threadId": "mcp:launch:fixture-thread-1",
-        "link": "https://app.t3.codes/threads/fixture-env-1/mcp%3Alaunch%3Afixture-thread-1",
-        "projectId": "mcp:fixture-project-1",
-        "modelSelection": {
-          "instanceId": "codex",
-          "model": "gpt-6.2-sol"
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"threadId\":\"mcp:launch:fixture-thread-1\",\"link\":\"https://app.t3.codes/threads/fixture-env-1/mcp%3Alaunch%3Afixture-thread-1\",\"projectId\":\"mcp:fixture-project-1\",\"modelSelection\":{\"instanceId\":\"codex\",\"model\":\"gpt-6.2-sol\"},\"runId\":null,\"status\":null}"
+          }
+        ],
+        "structuredContent": {
+          "threadId": "mcp:launch:fixture-thread-1",
+          "link": "https://app.t3.codes/threads/fixture-env-1/mcp%3Alaunch%3Afixture-thread-1",
+          "projectId": "mcp:fixture-project-1",
+          "modelSelection": {
+            "instanceId": "codex",
+            "model": "gpt-6.2-sol"
+          },
+          "runId": null,
+          "status": null
         },
-        "runId": null,
-        "status": null
+        "isError": false
       }
     },
     {
@@ -412,21 +430,30 @@
         }
       },
       "response": {
-        "threadId": "mcp:launch:fixture-thread-2",
-        "link": "https://app.t3.codes/threads/fixture-env-1/mcp%3Alaunch%3Afixture-thread-2",
-        "projectId": "mcp:fixture-project-1",
-        "modelSelection": {
-          "instanceId": "codex",
-          "model": "gpt-6.2-sol",
-          "options": [
-            {
-              "id": "reasoningEffort",
-              "value": "low"
-            }
-          ]
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"threadId\":\"mcp:launch:fixture-thread-2\",\"link\":\"https://app.t3.codes/threads/fixture-env-1/mcp%3Alaunch%3Afixture-thread-2\",\"projectId\":\"mcp:fixture-project-1\",\"modelSelection\":{\"instanceId\":\"codex\",\"model\":\"gpt-6.2-sol\",\"options\":[{\"id\":\"reasoningEffort\",\"value\":\"low\"}]},\"runId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1\",\"status\":\"preparing\"}"
+          }
+        ],
+        "structuredContent": {
+          "threadId": "mcp:launch:fixture-thread-2",
+          "link": "https://app.t3.codes/threads/fixture-env-1/mcp%3Alaunch%3Afixture-thread-2",
+          "projectId": "mcp:fixture-project-1",
+          "modelSelection": {
+            "instanceId": "codex",
+            "model": "gpt-6.2-sol",
+            "options": [
+              {
+                "id": "reasoningEffort",
+                "value": "low"
+              }
+            ]
+          },
+          "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
+          "status": "preparing"
         },
-        "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
-        "status": "preparing"
+        "isError": false
       }
     }
   ]

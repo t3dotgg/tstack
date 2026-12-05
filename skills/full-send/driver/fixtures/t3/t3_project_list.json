@@ -559,69 +559,78 @@
         }
       },
       "response": {
-        "projects": [
+        "content": [
           {
-            "id": "mcp:fixture-project-1",
-            "title": "fixture-project-1",
-            "workspaceRoot": "/tmp/t3-fixture-workspace-1",
-            "repositoryIdentity": {
-              "canonicalKey": "github:example/fixture-repo-1",
-              "locator": {
-                "source": "git-remote",
-                "remoteName": "origin",
-                "remoteUrl": "https://github.com/example/fixture-repo-1.git"
-              },
-              "rootPath": "/tmp/t3-fixture-workspace-1",
-              "displayName": "example/fixture-repo-1",
-              "provider": "github",
-              "owner": "example",
-              "name": "fixture-repo-1"
-            },
-            "faviconPath": null,
-            "projectIcon": null,
-            "defaultModelSelection": null,
-            "defaultThreadEnvMode": null,
-            "autoPull": false,
-            "scripts": [],
-            "trackedFolders": [],
-            "pinnedAt": null,
-            "archivedAt": null,
-            "createdAt": "2026-01-01T00:00:00.000Z",
-            "updatedAt": "2026-01-01T00:00:00.000Z",
-            "deletedAt": null
-          },
-          {
-            "id": "mcp:fixture-project-2",
-            "title": "fixture-project-2",
-            "workspaceRoot": "/tmp/t3-fixture-workspace-2",
-            "repositoryIdentity": {
-              "canonicalKey": "github:example/fixture-repo-2",
-              "locator": {
-                "source": "git-remote",
-                "remoteName": "origin",
-                "remoteUrl": "https://github.com/example/fixture-repo-2.git"
-              },
-              "rootPath": "/tmp/t3-fixture-workspace-2",
-              "displayName": "example/fixture-repo-2",
-              "provider": "github",
-              "owner": "example",
-              "name": "fixture-repo-2"
-            },
-            "faviconPath": null,
-            "projectIcon": null,
-            "defaultModelSelection": null,
-            "defaultThreadEnvMode": null,
-            "autoPull": false,
-            "scripts": [],
-            "trackedFolders": [],
-            "pinnedAt": null,
-            "archivedAt": null,
-            "createdAt": "2026-01-01T00:00:00.000Z",
-            "updatedAt": "2026-01-01T00:00:00.000Z",
-            "deletedAt": null
+            "type": "text",
+            "text": "{\"projects\":[{\"id\":\"mcp:fixture-project-1\",\"title\":\"fixture-project-1\",\"workspaceRoot\":\"/tmp/t3-fixture-workspace-1\",\"repositoryIdentity\":{\"canonicalKey\":\"github:example/fixture-repo-1\",\"locator\":{\"source\":\"git-remote\",\"remoteName\":\"origin\",\"remoteUrl\":\"https://github.com/example/fixture-repo-1.git\"},\"rootPath\":\"/tmp/t3-fixture-workspace-1\",\"displayName\":\"example/fixture-repo-1\",\"provider\":\"github\",\"owner\":\"example\",\"name\":\"fixture-repo-1\"},\"faviconPath\":null,\"projectIcon\":null,\"defaultModelSelection\":null,\"defaultThreadEnvMode\":null,\"autoPull\":false,\"scripts\":[],\"trackedFolders\":[],\"pinnedAt\":null,\"archivedAt\":null,\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"deletedAt\":null},{\"id\":\"mcp:fixture-project-2\",\"title\":\"fixture-project-2\",\"workspaceRoot\":\"/tmp/t3-fixture-workspace-2\",\"repositoryIdentity\":{\"canonicalKey\":\"github:example/fixture-repo-2\",\"locator\":{\"source\":\"git-remote\",\"remoteName\":\"origin\",\"remoteUrl\":\"https://github.com/example/fixture-repo-2.git\"},\"rootPath\":\"/tmp/t3-fixture-workspace-2\",\"displayName\":\"example/fixture-repo-2\",\"provider\":\"github\",\"owner\":\"example\",\"name\":\"fixture-repo-2\"},\"faviconPath\":null,\"projectIcon\":null,\"defaultModelSelection\":null,\"defaultThreadEnvMode\":null,\"autoPull\":false,\"scripts\":[],\"trackedFolders\":[],\"pinnedAt\":null,\"archivedAt\":null,\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"deletedAt\":null}],\"nextCursor\":2}"
           }
         ],
-        "nextCursor": 2
+        "structuredContent": {
+          "projects": [
+            {
+              "id": "mcp:fixture-project-1",
+              "title": "fixture-project-1",
+              "workspaceRoot": "/tmp/t3-fixture-workspace-1",
+              "repositoryIdentity": {
+                "canonicalKey": "github:example/fixture-repo-1",
+                "locator": {
+                  "source": "git-remote",
+                  "remoteName": "origin",
+                  "remoteUrl": "https://github.com/example/fixture-repo-1.git"
+                },
+                "rootPath": "/tmp/t3-fixture-workspace-1",
+                "displayName": "example/fixture-repo-1",
+                "provider": "github",
+                "owner": "example",
+                "name": "fixture-repo-1"
+              },
+              "faviconPath": null,
+              "projectIcon": null,
+              "defaultModelSelection": null,
+              "defaultThreadEnvMode": null,
+              "autoPull": false,
+              "scripts": [],
+              "trackedFolders": [],
+              "pinnedAt": null,
+              "archivedAt": null,
+              "createdAt": "2026-01-01T00:00:00.000Z",
+              "updatedAt": "2026-01-01T00:00:00.000Z",
+              "deletedAt": null
+            },
+            {
+              "id": "mcp:fixture-project-2",
+              "title": "fixture-project-2",
+              "workspaceRoot": "/tmp/t3-fixture-workspace-2",
+              "repositoryIdentity": {
+                "canonicalKey": "github:example/fixture-repo-2",
+                "locator": {
+                  "source": "git-remote",
+                  "remoteName": "origin",
+                  "remoteUrl": "https://github.com/example/fixture-repo-2.git"
+                },
+                "rootPath": "/tmp/t3-fixture-workspace-2",
+                "displayName": "example/fixture-repo-2",
+                "provider": "github",
+                "owner": "example",
+                "name": "fixture-repo-2"
+              },
+              "faviconPath": null,
+              "projectIcon": null,
+              "defaultModelSelection": null,
+              "defaultThreadEnvMode": null,
+              "autoPull": false,
+              "scripts": [],
+              "trackedFolders": [],
+              "pinnedAt": null,
+              "archivedAt": null,
+              "createdAt": "2026-01-01T00:00:00.000Z",
+              "updatedAt": "2026-01-01T00:00:00.000Z",
+              "deletedAt": null
+            }
+          ],
+          "nextCursor": 2
+        },
+        "isError": false
       }
     }
   ]

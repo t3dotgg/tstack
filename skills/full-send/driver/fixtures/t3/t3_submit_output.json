@@ -1,10 +1,34 @@
 {
   "schemaVersion": 1,
   "tool": "t3_submit_output",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "json": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "json"
+    ],
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "type": "object",
+    "properties": {
+      "runId": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "runId"
+    ],
+    "additionalProperties": true
+  },
   "exchanges": [
     {
       "name": "accepted_activity_item",
-      "description": "In-thread t3_submit_output recorded as a dynamic_tool activity item and surfaced as t3_thread_wait.output",
+      "description": "In-thread t3_submit_output call returns { runId } envelope, records dynamic_tool activity item, and sets t3_thread_wait.output",
       "request": {
         "method": "tools/call",
         "params": {
@@ -15,11 +39,23 @@
         }
       },
       "response": {
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"runId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1\"}"
+          }
+        ],
+        "structuredContent": {
+          "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1"
+        },
+        "isError": false
+      },
+      "observed": {
         "activityItem": {
           "position": 4,
           "visibility": "local",
           "sourceThreadId": "mcp:launch:fixture-thread-2",
-          "itemId": "turn-item:fixture-item-6",
+          "itemId": "turn-item:fixture-item-4",
           "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
           "messageId": null,
           "createdBy": null,

@@ -44,7 +44,16 @@
         }
       },
       "response": {
-        "requestIds": []
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"requestIds\":[]}"
+          }
+        ],
+        "structuredContent": {
+          "requestIds": []
+        },
+        "isError": false
       }
     },
     {
@@ -61,9 +70,18 @@
         }
       },
       "response": {
-        "requestIds": [
-          "runtime-request:fixture-request-1"
-        ]
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"requestIds\":[\"runtime-request:fixture-request-1\"]}"
+          }
+        ],
+        "structuredContent": {
+          "requestIds": [
+            "runtime-request:fixture-request-1"
+          ]
+        },
+        "isError": false
       }
     },
     {
@@ -81,27 +99,36 @@
         }
       },
       "response": {
-        "requestId": "runtime-request:fixture-request-1",
-        "questions": [
+        "content": [
           {
-            "id": "q1",
-            "header": "Question 1",
-            "question": "Proceed?",
-            "options": [
-              {
-                "label": "Yes",
-                "description": "Yes",
-                "value": "1"
-              },
-              {
-                "label": "No",
-                "description": "No",
-                "value": "2"
-              }
-            ],
-            "required": false
+            "type": "text",
+            "text": "{\"requestId\":\"runtime-request:fixture-request-1\",\"questions\":[{\"id\":\"q1\",\"header\":\"Question 1\",\"question\":\"Proceed?\",\"options\":[{\"label\":\"Yes\",\"description\":\"Yes\",\"value\":\"1\"},{\"label\":\"No\",\"description\":\"No\",\"value\":\"2\"}],\"required\":false}]}"
           }
-        ]
+        ],
+        "structuredContent": {
+          "requestId": "runtime-request:fixture-request-1",
+          "questions": [
+            {
+              "id": "q1",
+              "header": "Question 1",
+              "question": "Proceed?",
+              "options": [
+                {
+                  "label": "Yes",
+                  "description": "Yes",
+                  "value": "1"
+                },
+                {
+                  "label": "No",
+                  "description": "No",
+                  "value": "2"
+                }
+              ],
+              "required": false
+            }
+          ]
+        },
+        "isError": false
       }
     }
   ]

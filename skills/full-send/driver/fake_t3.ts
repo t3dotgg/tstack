@@ -338,6 +338,15 @@ export interface FakeT3Server {
     patch: {
       readonly pendingRequestCount?: number;
       readonly pendingRequests?: ReadonlyArray<FakePendingRequestRecord>;
+      readonly activityItems?: ReadonlyArray<{
+        readonly type: string;
+        readonly status: string;
+        readonly title?: string | null;
+        readonly text: string;
+        readonly messageId?: string | null;
+        readonly createdBy?: "user" | "agent" | "system" | null;
+        readonly creationSource?: "web" | "mobile" | "mcp" | "provider" | "server" | null;
+      }>;
       readonly status?: string;
       readonly itemCount?: number;
       readonly archived?: boolean;
@@ -540,7 +549,15 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
       }
 
       const ok = (structuredContent: Record<string, unknown>) =>
-        Response.json({ jsonrpc: "2.0", id: rpc.id, result: { structuredContent } });
+        Response.json({
+          jsonrpc: "2.0",
+          id: rpc.id,
+          result: {
+            content: [{ type: "text", text: JSON.stringify(structuredContent) }],
+            structuredContent,
+            isError: false,
+          },
+        });
 
       const toolErr = (message: string) =>
         Response.json({
@@ -1376,6 +1393,56 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
           return ok(formatProjectResponse(existing, new Date().toISOString()));
         }
 
+        case "t3_submit_output": {
+          const callerThreadId = req.headers.get("x-t3-thread-id")?.trim() ?? "";
+          if (!callerThreadId) {
+            return Response.json({
+              jsonrpc: "2.0",
+              id: rpc.id,
+              error: { code: -32601, message: "Tool 't3_submit_output' not found" },
+            });
+          }
+          const thread = threads.get(callerThreadId);
+          if (!thread || !thread.runId) {
+            return toolErr(`Unknown or idle thread '${callerThreadId}' for t3_submit_output.`);
+          }
+          if (typeof args.json !== "string") {
+            return toolErr("t3_submit_output requires string 'json' argument.");
+          }
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(args.json);
+          } catch {
+            return toolErr("t3_submit_output 'json' argument is not valid JSON.");
+          }
+          const nowIso = new Date().toISOString();
+          const submitRunId = thread.runId;
+          thread.output = structuredClone(parsed);
+          thread.updatedAt = nowIso;
+          const pos = thread.activityItems.length;
+          thread.activityItems.push(
+            makeActivityItem(thread, {
+              position: pos,
+              itemId: `${thread.threadId}:submit:${pos}`,
+              runId: submitRunId,
+              type: "dynamic_tool",
+              status: "completed",
+              title: null,
+              text: JSON.stringify(
+                {
+                  toolName: "t3-code.t3_submit_output",
+                  input: { json: args.json },
+                  output: { runId: submitRunId },
+                },
+                null,
+                2,
+              ),
+              updatedAt: nowIso,
+            }),
+          );
+          return ok({ runId: submitRunId });
+        }
+
         default:
           return Response.json({
             jsonrpc: "2.0",
@@ -1419,24 +1486,51 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
     setThreadState(threadId, patch) {
       const rec = threads.get(threadId);
       if (!rec) throw new Error(`Unknown fake thread '${threadId}'.`);
+      if (patch.activityItems !== undefined) {
+        const nowIso = new Date().toISOString();
+        rec.activityItems.length = 0;
+        for (let idx = 0; idx < patch.activityItems.length; idx += 1) {
+          const item = patch.activityItems[idx]!;
+          rec.activityItems.push(
+            makeActivityItem(rec, {
+              position: idx,
+              itemId: `${threadId}:seeded:${idx}`,
+              runId: rec.runId,
+              messageId: item.messageId ?? null,
+              createdBy: item.createdBy ?? null,
+              creationSource: item.creationSource ?? null,
+              type: item.type,
+              status: item.status,
+              title: item.title ?? null,
+              text: item.text,
+              updatedAt: nowIso,
+            }),
+          );
+        }
+      }
       if (patch.pendingRequests !== undefined) {
         rec.pendingRequests.length = 0;
         rec.pendingRequests.push(...structuredClone(patch.pendingRequests));
         rec.pendingRequestCount = patch.pendingRequestCount ?? patch.pendingRequests.length;
-        const nowIso = new Date().toISOString();
-        for (const req of patch.pendingRequests) {
-          rec.activityItems.push(
-            makeActivityItem(rec, {
-              position: rec.activityItems.length,
-              itemId: `${threadId}:user_input:${rec.activityItems.length}`,
-              runId: rec.runId,
-              type: "user_input_request",
-              status: "waiting",
-              title: null,
-              text: JSON.stringify(req.questions, null, 2),
-              updatedAt: nowIso,
-            }),
-          );
+        const hasWaitingUserInput = rec.activityItems.some(
+          (item) => item.type === "user_input_request" && item.status === "waiting",
+        );
+        if (!hasWaitingUserInput) {
+          const nowIso = new Date().toISOString();
+          for (const req of patch.pendingRequests) {
+            rec.activityItems.push(
+              makeActivityItem(rec, {
+                position: rec.activityItems.length,
+                itemId: `${threadId}:user_input:${rec.activityItems.length}`,
+                runId: rec.runId,
+                type: "user_input_request",
+                status: "waiting",
+                title: null,
+                text: JSON.stringify(req.questions, null, 2),
+                updatedAt: nowIso,
+              }),
+            );
+          }
         }
       } else if (patch.pendingRequestCount !== undefined) {
         rec.pendingRequestCount = patch.pendingRequestCount;
