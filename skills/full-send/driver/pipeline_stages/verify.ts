@@ -224,7 +224,7 @@ export async function runVerificationCycle(
           : undefined,
       resumedLimitFix: (s, sha) => {
         const latest = s.grades.filter((g) => g.headSha === sha).at(-1);
-        if (!latest || latest.status !== "failed" || !hasResumedAfterSeq(s, "grade", latest.recordedSeq)) {
+        if (!latest || latest.status !== "failed" || !hasResumedAfterSeq(s, "grade", latest.recordedSeq, (r) => !r.legacyGradeConfig)) {
           return undefined;
         }
         return {

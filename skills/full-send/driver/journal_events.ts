@@ -942,6 +942,8 @@ export interface StopResumedPayload {
 
 export interface StopResumedRecord extends StopResumedPayload, RecordedStamp {
   readonly stage: JournalStage;
+  /** Set when an older journal's resume carried `--grade-*` overrides: that resume asked for a regrade, not a fix. */
+  readonly legacyGradeConfig?: true;
 }
 
 export interface RunCompletedPayload {

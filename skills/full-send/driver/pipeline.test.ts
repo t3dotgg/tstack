@@ -843,13 +843,13 @@ def flag(name):
 if flag("--commit-sha") != ${JSON.stringify(headSha)}:
     sys.stderr.write("commit_sha mismatch\\n")
     sys.exit(2)
-if "scripts/grade_runner.py" not in flag("--runner") or "--inputs" in args or "input-gen-wrapper.py" not in flag("--input-gen"):
+if flag("--runner") != "python3 scripts/grade_runner.py" or "--inputs" in args or not flag("--input-gen").endswith("/oracles/input-gen-wrapper.py"):
     sys.stderr.write("runner/input-gen mismatch\\n")
     sys.exit(2)
 if flag("--require-rules") != "R-1,R-2":
     sys.stderr.write(f"require-rules mismatch: {flag('--require-rules')}\\n")
     sys.exit(2)
-if not flag("--oracle-a").endswith("oracle_a.py") or not flag("--oracle-b").endswith("oracle_b.py"):
+if not flag("--oracle-a").endswith("/oracles/oracle_a.py") or not flag("--oracle-b").endswith("/oracles/oracle_b.py"):
     sys.stderr.write(f"oracle files not passed: {flag('--oracle-a')!r} / {flag('--oracle-b')!r}\\n")
     sys.exit(2)
 if "--receipt-out" in args:
@@ -1101,6 +1101,22 @@ sys.exit(2)
         .split(/\r?\n/u)
         .map((line) => JSON.parse(line) as string[]);
       expect(ktCalls.length).toBe(2);
+      // Both calls (driver grade + gate answer-key) pass the builder's runner shim, the locked input-gen wrapper and
+      // both run-local oracle files as exact commands, and never a fixed inputs file.
+      const oraclesDir = join(stateDir, "runs", init.runId, "oracles");
+      const expectedPythonCmd = (p: string): string =>
+        /^[A-Za-z0-9_./:@%+=,-]+$/u.test(p) ? `python3 ${p}` : `python3 '${p.replaceAll("'", "'\"'\"'")}'`;
+      for (const argv of ktCalls) {
+        const flagValue = (name: string): string | undefined => {
+          const idx = argv.indexOf(name);
+          return idx === -1 ? undefined : argv[idx + 1];
+        };
+        expect(flagValue("--runner")).toBe("python3 scripts/grade_runner.py");
+        expect(flagValue("--input-gen")).toBe(expectedPythonCmd(join(oraclesDir, "input-gen-wrapper.py")));
+        expect(flagValue("--oracle-a")).toBe(expectedPythonCmd(join(oraclesDir, "oracle_a.py")));
+        expect(flagValue("--oracle-b")).toBe(expectedPythonCmd(join(oraclesDir, "oracle_b.py")));
+        expect(argv).not.toContain("--inputs");
+      }
       const gradeCall = ktCalls.find((argv) => argv.includes("--receipt-out"));
       expect(gradeCall).toBeDefined();
       const filesIdx = gradeCall!.indexOf("--files");
@@ -4997,6 +5013,17 @@ sys.exit(2)
         const realGradeRec = stopD.grades.find((g) => g.headSha === r4Sha2 && g.status === "passed");
         expect(realGradeRec?.backend).toBe("local");
         expect(typeof realGradeRec?.receiptPath).toBe("string");
+        // The locked generator draws the same two cases on every seed, so the inputs digest is fixed.
+        const { createHash } = await import("node:crypto");
+        const expectedInputsSha = createHash("sha256")
+          .update(
+            JSON.stringify([
+              ["core", "R1", '{"n":3}'],
+              ["core", "R1", '{"n":7}'],
+            ]),
+            "utf8",
+          )
+          .digest("hex");
         const realReceipt = JSON.parse(readFileSync(realGradeRec!.receiptPath!, "utf8")) as {
           accepted: boolean;
           commit_sha: string;
@@ -5004,7 +5031,7 @@ sys.exit(2)
         };
         expect(realReceipt.accepted).toBe(true);
         expect(realReceipt.commit_sha).toBe(r4Sha2);
-        expect(realReceipt.inputs_sha256).toMatch(/^[0-9a-f]{64}$/u);
+        expect(realReceipt.inputs_sha256).toBe(expectedInputsSha);
 
         // Step E: CLI `resume --sweep-dir ... --sweep-new-cmd ...` persists sweepConfig -> sweep passes -> review approves -> hits ci_wait_timeout!
         expect(

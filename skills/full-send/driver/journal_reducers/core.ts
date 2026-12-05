@@ -440,6 +440,7 @@ export const CORE_REDUCERS: EventReducerTable<CoreEventType> = {
         extraRounds,
         proofCommands: updatedProofCommands,
         sweepConfig: updatedSweepConfig,
+        legacyGradeConfig: isRecord(p.gradeConfig) ? (true as const) : undefined,
         recordedSeq: entry.seq,
         recordedAt: entry.ts,
       }),

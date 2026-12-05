@@ -59,7 +59,7 @@ skills/full-send/scripts/fullsend start ["<request>" | --request-file <path>] \
 skills/full-send/scripts/fullsend status <run-id> [--state-dir <dir>] [--json]
 
 # 4. Crash-safe idempotent resume (defaults to --foreground; automatically uses the run's persisted mode,
-#    proof commands, and grade config without duplicating issues, threads, pending fixes, PRs, or merges).
+#    proof commands, and sweep config without duplicating issues, threads, pending fixes, PRs, or merges).
 #    Every Stop is resumable: pass --answer/--answer-file for owner/ambiguity stops, --extend-limit <N>
 #    for limit stops, or --proof-cmd / --sweep-* for missing-config stops.
 skills/full-send/scripts/fullsend resume <run-id> \
