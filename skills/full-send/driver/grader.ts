@@ -633,7 +633,14 @@ export async function runSubprocessWithTimeout(params: {
     try {
       child = spawnNodeChild(params.argv[0]!, params.argv.slice(1), {
         ...(params.cwd ? { cwd: params.cwd } : {}),
-        env: { ...process.env, ...(params.env ?? {}), PYTHONDONTWRITEBYTECODE: "1" },
+        env: {
+          ...process.env,
+          ...(params.env ?? {}),
+          PYTHONHASHSEED: "0",
+          TZ: "UTC",
+          PYTHONUTF8: "1",
+          PYTHONDONTWRITEBYTECODE: "1",
+        },
         detached: useProcessGroup,
         stdio: [params.stdin !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
       });
@@ -1033,6 +1040,8 @@ export async function crossCheckOracleOutputsWithPython(params: {
     "import hashlib, json, sys",
     "def canon(obj): return json.dumps(obj, sort_keys=True, separators=(',', ':'))",
     "def json_equal(a, b):",
+    "    if isinstance(a, bool) or isinstance(b, bool): return type(a) is type(b) and a == b",
+    "    if isinstance(a, (int, float)) and isinstance(b, (int, float)): return a == b",
     "    if type(a) is not type(b): return False",
     "    if isinstance(a, list): return len(a) == len(b) and all(json_equal(x, y) for x, y in zip(a, b))",
     "    if isinstance(a, dict): return a.keys() == b.keys() and all(json_equal(a[k], b[k]) for k in a)",
