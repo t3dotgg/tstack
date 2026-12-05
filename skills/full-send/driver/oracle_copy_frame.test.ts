@@ -62,7 +62,7 @@ function writeProgram(name: string, text: string): string {
 }
 
 describe("R-P22 canonical runner-protocol frame", () => {
-  test("a runner shim and an oracle both built on the frame are not flagged when the frame is a --shared-file", () => {
+  test("a runner shim and an oracle both built on the frame are not flagged when the frame is a --shared-file, while copied logic still is", () => {
     const runDir = mkdtempSync(join(tmpDir, "run-"));
     const framePath = writeRunnerProtocolFrame(runDir);
     const shim = writeProgram("grade_runner.py", onFrame(SHIM_LOGIC));
@@ -70,13 +70,11 @@ describe("R-P22 canonical runner-protocol frame", () => {
     // Control: the frame alone is a long exact run, so without the shared file keytool flags the pair.
     expect(copyCheck(shim, oracle, []).flagged).toBe(true);
     expect(copyCheck(shim, oracle, [framePath]).flagged).toBe(false);
-  });
-
-  test("a copied logic block is still flagged with the frame shared", () => {
-    const runDir = mkdtempSync(join(tmpDir, "run-"));
-    const framePath = writeRunnerProtocolFrame(runDir);
-    const copiedShim = writeProgram("copied_runner.py", onFrame(ORACLE_LOGIC.replace("LIMIT = 100", "MAX = 100").replaceAll("LIMIT", "MAX")));
-    const oracle = writeProgram("oracle_b.py", onFrame(ORACLE_LOGIC));
+    // Anti-cheat control: sharing the frame must not hide a copied logic block.
+    const copiedShim = writeProgram(
+      "copied_runner.py",
+      onFrame(ORACLE_LOGIC.replace("LIMIT = 100", "MAX = 100").replaceAll("LIMIT", "MAX")),
+    );
     expect(copyCheck(copiedShim, oracle, [framePath]).flagged).toBe(true);
   });
 

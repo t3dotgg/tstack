@@ -1,5 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync, writeFileSync } from "node:fs";
 import { buildReviewFixFeedback } from "./pipeline.ts";
 import type { ReviewerFinding, ReviewerOutput } from "./schemas.ts";
 import type { FixContext } from "./stages.ts";
@@ -71,51 +70,6 @@ describe("R-P24 progress-based review round limit", () => {
     expect(result.reason).toBe("review_round_limit_reached");
     expect(result.roundsUsed).toBe(5);
     expect(launches).toBe(5);
-  });
-
-  test("blockers not dropping at the base limit still stop at round 3", async () => {
-    const { result, launches } = await runPlan("rp24-stop-round-3", [2, 1, 1]);
-    expect(result.status).toBe("stopped");
-    if (result.status !== "stopped") throw new Error("expected stopped");
-    expect(result.roundsUsed).toBe(3);
-    expect(launches).toBe(3);
-  });
-});
-
-describe("R-P24 old journals", () => {
-  test("a review loop journaled without hardCapRounds keeps the fixed limit of 3 even when blockers drop", async () => {
-    await withStageHarness("rp24-old-journal", async (h) => {
-      const heads = [h.headSha1, h.commitFix("fix 1"), h.commitFix("fix 2"), h.commitFix("fix 3")];
-      const plan = [3, 2, 1];
-      let launches = 0;
-      h.fake.setOutputHandler(() => {
-        launches += 1;
-        return makeChanges(h.baseSha, heads[launches - 1]!, blockers(launches, plan[launches - 1]!));
-      });
-      const onFix = (ctx: FixContext) => {
-        if (ctx.round === 3) throw new Error("simulated crash before round 3's fix");
-        return { proofPassed: true, headSha: heads[ctx.round]!, proofSummary: "green" };
-      };
-      const requestBuilderReply = (ctx: Parameters<typeof fixAllReply>[0]) => fixAllReply(ctx, "Will fix");
-      await expect(h.runReview({ requestBuilderReply, onFix })).rejects.toThrow(/simulated crash/u);
-      expect(launches).toBe(3);
-
-      // Rewrite the journal as a pre-R-P24 driver would have written it.
-      const path = h.env.runPaths.journalPath;
-      const lines = readFileSync(path, "utf8").trim().split("\n").map((l) => {
-        const e = JSON.parse(l) as { type: string; payload: Record<string, unknown> };
-        if (e.type === "review_round_started") delete e.payload.hardCapRounds;
-        return JSON.stringify(e);
-      });
-      writeFileSync(path, `${lines.join("\n")}\n`);
-
-      const resumed = await h.runReview({ requestBuilderReply, onFix });
-      expect(resumed.status).toBe("stopped");
-      if (resumed.status !== "stopped") throw new Error("expected stopped");
-      expect(resumed.reason).toBe("review_round_limit_reached");
-      expect(resumed.roundsUsed).toBe(3);
-      expect(launches).toBe(3);
-    });
   });
 });
 

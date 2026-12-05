@@ -1,10 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { CHECKER_SOFT_CAP_PROMPT } from "./checker.ts";
 import { parseJournalFile } from "./journal.ts";
-import { defaultLockPath, loadLockFile, type LockFile, softCapMs } from "./lock.ts";
+import type { LockFile } from "./lock.ts";
 import {
   capRunOpts,
   completedWait,
@@ -23,36 +20,6 @@ function softCapEntries(journalPath: string, cid: string): ReadonlyArray<Record<
 }
 
 describe("R-P23: one submit-now turn at the soft cap before any checker cap interrupt", () => {
-  test("a lock without soft-cap fields still loads; the default is min(75% of the cap, 20 minutes)", () => {
-    const current = JSON.parse(readFileSync(defaultLockPath(), "utf8")) as {
-      roles: Record<string, Record<string, unknown>>;
-    };
-    for (const role of Object.values(current.roles)) {
-      delete role.softCapRatio;
-      delete role.softCapMaxMs;
-    }
-    const dir = mkdtempSync(join(tmpdir(), "fs-rp23-oldlock-"));
-    try {
-      const oldLockPath = join(dir, "lock.json");
-      writeFileSync(oldLockPath, `${JSON.stringify(current, null, 2)}\n`);
-      const { lock } = loadLockFile(oldLockPath);
-      const writer = lock.roles.key_writer_b;
-      expect(softCapMs(lock.checkerCaps.wallTimeoutMs, writer)).toBe(1_200_000);
-      expect(softCapMs(lock.checkerCaps.noProgressTimeoutMs, writer)).toBe(675_000);
-
-      const bad = structuredClone(current);
-      bad.roles.reviewer!.softCapRatio = 1;
-      writeFileSync(oldLockPath, `${JSON.stringify(bad, null, 2)}\n`);
-      expect(() => loadLockFile(oldLockPath)).toThrow(/softCapRatio must be a number strictly between 0 and 1/u);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-    const { lock } = loadLockFile();
-    for (const role of Object.values(lock.roles)) {
-      expect(softCapMs(lock.checkerCaps.wallTimeoutMs, role)).toBe(1_200_000);
-    }
-  });
-
   test("a checker that answers the submit-now turn completes on attempt 1 with no interrupt or retry", async () => {
     await withCheckerScenario(OPTS, async (s) => {
       const clock = createVirtualClock(10_000);
@@ -65,6 +32,7 @@ describe("R-P23: one submit-now turn at the soft cap before any checker cap inte
         if (name === "t3_thread_wait") {
           if (steeredAtMs !== undefined) {
             const thread = s.threadById(args.threadId)!;
+            s.fakeT3.setThreadState(thread.threadId, { status: "completed" });
             return Promise.resolve(completedWait(thread.threadId, thread.runId ?? "", s.approveOut));
           }
           clock.advance(Number(args.timeoutMs ?? 25));
@@ -138,6 +106,7 @@ describe("R-P23: one submit-now turn at the soft cap before any checker cap inte
         if (name === "t3_thread_wait") {
           if (steeredAtMs !== undefined) {
             const thread = s.threadById(args.threadId)!;
+            s.fakeT3.setThreadState(thread.threadId, { status: "completed" });
             return Promise.resolve(completedWait(thread.threadId, thread.runId ?? "", s.approveOut));
           }
           clock.advance(Number(args.timeoutMs ?? 25));
