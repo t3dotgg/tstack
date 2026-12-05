@@ -17,6 +17,7 @@ export const CLAIMS_HEADING = "Builder's claims: unverified, challenge them";
 export const SETTLED_DISMISSALS_HEADING = "Verified Settled Dismissals (code-owned, third-family arbiter)";
 export const DECISIONS_MADE_HEADING = "Decisions made for you";
 export const GENERAL_RULE_VERIFICATION_HEADING = "General Rule Verification (Required)";
+export const DRIVER_REQUIRED_FILES_HEADING = "Driver-Required Files (not unrequested scope)";
 export const BRIEF_SEPARATOR = "\n\n---\n\n";
 
 export const INTEGRITY_JUDGE_RUBRIC_LINES: ReadonlyArray<string> = [
@@ -62,6 +63,8 @@ export interface AssembleBriefParams {
   readonly sweepGroups?: ReadonlyArray<string>;
   readonly integrityRulings?: ReadonlyArray<string>;
   readonly settledDismissals?: ReadonlyArray<string>;
+  /** Repo-relative files the full-send driver itself made the builder commit (e.g. the grading runner shim). */
+  readonly driverRequiredFiles?: ReadonlyArray<string>;
   readonly decisionsMade?: ReadonlyArray<string>;
   readonly generalRuleCategories?: ReadonlyArray<string>;
   readonly findingContext?: string;
@@ -522,6 +525,18 @@ function buildBriefSuffix(params: AssembleBriefParams): string {
     }
     if (params.integrityRulings && params.integrityRulings.length > 0) {
       contextLines.push(`- Integrity rulings: ${params.integrityRulings.join("; ")}`);
+    }
+    const driverRequiredFiles = [
+      ...new Set((params.driverRequiredFiles ?? []).map((f) => f.trim()).filter((f) => f.length > 0)),
+    ];
+    if (driverRequiredFiles.length > 0) {
+      contextLines.push(
+        "",
+        `### ${DRIVER_REQUIRED_FILES_HEADING}`,
+        "",
+        "The full-send driver required the builder to commit these files (for example the grading runner shim for the locked test entry point). They are part of the pipeline's contract, not scope the builder added on its own: never ask to delete or move them out of the change. Real defects inside them may still be reported.",
+        ...driverRequiredFiles.map((f) => `- \`${f}\``),
+      );
     }
     if (params.settledDismissals && params.settledDismissals.length > 0) {
       const items = params.settledDismissals

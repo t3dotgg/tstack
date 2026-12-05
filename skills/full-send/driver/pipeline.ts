@@ -3755,6 +3755,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           proofSummary: latestProof?.summary,
           sweepGroups: latestSweep?.groups,
           integrityRulings: latestIntegrity?.rulings.map((r) => `${r.flagId} ${r.ruling}: ${r.reason}`),
+          ...(state.build?.gradeRunner ? { driverRequiredFiles: [state.build.gradeRunner.entry] } : {}),
           builderClaims: currentClaims,
           ...(ownerClarifications ? { extraInstructions: ownerClarifications } : {}),
           ...(state.extraLimits.review ? { extraMaxRounds: state.extraLimits.review } : {}),

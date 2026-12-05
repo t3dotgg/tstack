@@ -21,7 +21,9 @@ import {
   CheckerNoOutputError,
   CheckerRunawayError,
   createIsolatedCheckout,
+  OVERSIZED_BRIEF_FILENAME,
   runChecker,
+  T3_MESSAGE_MAX_CHARS,
 } from "./checker.ts";
 import { DEFAULT_FAKE_CAPABILITIES, startFakeT3Server } from "./fake_t3.ts";
 import { captureRequestVerbatim, type CheckerRunRecord, replayJournal, resolveRunPaths, sha256Bytes } from "./journal.ts";
@@ -3320,6 +3322,75 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
       expect(runGit(["status", "--porcelain"], out2.checkoutDir)).toBe("");
       expect(readFileSync(join(out2.checkoutDir, "file.txt"), "utf8")).toBe("orphan-v2\n");
     } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("R-P20: a brief over T3's message limit is sent whole through the checkout, never inline or truncated", () => {
+  test("a 122-flag brief over 120,000 characters launches, and the checker's checkout holds the complete brief", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "tstack-rp20-oversized-brief-"));
+    const fakeT3 = startFakeT3Server({ requireRegisteredProject: true });
+    const client = new McpClient({ mcpUrl: fakeT3.mcpUrl, token: fakeT3.token });
+    try {
+      const repoDir = join(tmp, "builder-repo");
+      const { baseSha, headSha } = createFixtureRepo(repoDir);
+      const run = setupRunFixture(tmp);
+      const { lock } = loadLockFile();
+      const flags = Array.from(
+        { length: 122 },
+        (_, i) => `- T-${String(i).padStart(4, "0")} tests/import.test.ts: ${"assertion context ".repeat(70).trim()}`,
+      );
+      const brief = assembleBrief({
+        runDir: run.runDir,
+        expectedRequestSha256: run.requestSha256,
+        role: "reviewer",
+        briefId: "rev-rp20-oversized",
+        baseSha,
+        headSha,
+        findingContext: `Test-integrity scan flags:\n${flags.join("\n")}`,
+      });
+      const briefText = readFileSync(brief.briefPath, "utf8");
+      expect(briefText.length).toBeGreaterThan(120_000);
+
+      const reviewerOut: ReviewerOutput = { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: headSha, findings: [] };
+      fakeT3.setDefaultOutput(reviewerOut);
+      let fileInCheckout: string | undefined;
+      let statusInCheckout: string | undefined;
+      fakeT3.injectFault("t3_thread_launch", {
+        kind: "on_call",
+        handler(args) {
+          const checkout = fakeT3.projects.get(String(args.projectId))!.workspaceRoot!;
+          fileInCheckout = readFileSync(join(checkout, OVERSIZED_BRIEF_FILENAME), "utf8");
+          statusInCheckout = runGit(["-C", checkout, "status", "--porcelain"]);
+        },
+      });
+
+      const res = await runChecker({
+        runId: "fs-checker-rp20",
+        runDir: run.runDir,
+        repoRoot: repoDir,
+        role: "reviewer",
+        commitSha: headSha,
+        baseSha,
+        brief,
+        lock,
+        capabilities: DEFAULT_FAKE_CAPABILITIES,
+        client,
+      });
+
+      expect(res.output).toEqual(reviewerOut);
+      const message = String(fakeT3.calls.find((c) => c.toolName === "t3_thread_launch")!.args.message ?? "");
+      expect(message.length).toBeLessThanOrEqual(T3_MESSAGE_MAX_CHARS);
+      expect(message).toContain(OVERSIZED_BRIEF_FILENAME);
+      expect(message).toContain(brief.briefSha256);
+      // Every flag reaches the checker, byte for byte, and the checkout still looks clean to git.
+      expect(fileInCheckout).toBe(briefText);
+      expect(fileInCheckout).toContain(flags.at(-1)!);
+      expect(statusInCheckout).toBe("");
+    } finally {
+      await client.close();
+      fakeT3.stop();
       rmSync(tmp, { recursive: true, force: true });
     }
   });

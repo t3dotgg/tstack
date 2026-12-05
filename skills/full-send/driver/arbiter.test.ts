@@ -14,6 +14,7 @@ import {
   ThirdFamilyViolationError,
   UpheldBlockerRedisputeError,
 } from "./arbiter.ts";
+import { DRIVER_REQUIRED_FILES_HEADING } from "./brief.ts";
 import { DEFAULT_FAKE_CAPABILITIES, startFakeT3Server } from "./fake_t3.ts";
 import {
   appendNextJournalEntry,
@@ -3135,6 +3136,86 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
       expect(isVerifiedSettledDismissal(first.rulings[0]!, lock, state.checkers)).toBe(true);
     } finally {
       await rawClient.close();
+      fake.stop();
+      env.cleanup();
+    }
+  });
+});
+
+describe("R-P19: every disputed finding reaches the arbiter, whatever its severity", () => {
+  test("a disputed `should` under CHANGES goes to the arbiter instead of stopping with no_fixes_for_changes_verdict", async () => {
+    const { lock } = loadLockFile();
+    const env = makeTempEnv("r-p19-should-dispute");
+    const shouldFinding: ReviewerFinding = {
+      id: "S1",
+      severity: "should",
+      category: "out-of-scope-artifact",
+      file: "src/memmgr.ts",
+      line: 1,
+      summary: "Unrequested grading harness in this change; remove it",
+      claim_challenged: null,
+    };
+    let reviewerCount = 0;
+    let arbiterCount = 0;
+    const arbiterBriefs: string[] = [];
+    const fake = startFakeT3Server({
+      requireRegisteredProject: true,
+      outputHandler: (args) => {
+        if (String(args.title ?? "").includes("fullsend-arbiter-")) {
+          arbiterCount += 1;
+          arbiterBriefs.push(String(args.message ?? ""));
+          return {
+            ruling: "dismiss",
+            agrees_with: "builder",
+            category: "out-of-scope-artifact",
+            precedent_establishes_reading: false,
+            precedent_cited: null,
+            reversible: true,
+            decision: "Keep grade_runner.py; the driver requires it.",
+            reason: "The grading shim is a pipeline requirement, not unrequested scope.",
+          } satisfies ArbiterOutput;
+        }
+        reviewerCount += 1;
+        return {
+          verdict: "CHANGES",
+          reviewed_base: env.repo.baseSha,
+          reviewed_head: env.repo.headSha1,
+          findings: [{ ...shouldFinding, id: reviewerCount === 1 ? "S1" : "R2-S7" }],
+        } satisfies ReviewerOutput;
+      },
+    });
+    const client = new McpClient({ mcpUrl: fake.mcpUrl, token: fake.token });
+    try {
+      await client.initialize();
+      const result = await runReviewLoop({
+        runId: env.runPaths.runId,
+        runDir: env.runPaths.runDir,
+        repoRoot: env.repoDir,
+        baseSha: env.repo.baseSha,
+        headSha: env.repo.headSha1,
+        expectedRequestSha256: env.requestSha256,
+        lock,
+        capabilities: DEFAULT_FAKE_CAPABILITIES,
+        client,
+        enableArbiter: true,
+        driverRequiredFiles: ["src/memmgr.ts"],
+        requestBuilderReply: () => ({
+          responses: [{ finding_id: "S1", action: "dispute", reason: "The driver requires the tracked grading shim." }],
+        }),
+        onFix: () => {
+          throw new Error("onFix must not run when the only finding was dismissed by the arbiter");
+        },
+      });
+      expect(result.status).toBe("approved");
+      if (result.status !== "approved") throw new Error(`expected approved, got ${JSON.stringify(result)}`);
+      expect(arbiterCount).toBe(1);
+      // R-P18: the arbiter is also told which files the driver required.
+      expect(arbiterBriefs[0]).toContain(`### ${DRIVER_REQUIRED_FILES_HEADING}`);
+      expect(arbiterBriefs[0]).toContain("- `src/memmgr.ts`");
+      expect(reviewerCount).toBe(2);
+      expect(result.settledFindings?.map((f) => f.id)).toEqual(["R2-S7"]);
+    } finally {
+      await client.close();
       fake.stop();
       env.cleanup();
     }

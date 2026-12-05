@@ -401,7 +401,6 @@ export function matchesSettledDismissal(
   checkers?: Readonly<Record<string, CheckerRunRecord>>,
   anchorCtx?: FindingAnchorContext,
 ): boolean {
-  if (finding.severity !== "blocker") return false;
   if (!isVerifiedSettledDismissal(settled, lock, checkers)) return false;
   if (normalizeFindingFile(finding.file) !== normalizeFindingFile(settled.finding.file)) return false;
   if (normalizeFindingSummary(finding.summary) !== normalizeFindingSummary(settled.finding.summary)) return false;
@@ -474,7 +473,7 @@ export function formatDecisionMadeForYou(decision: RecordedDecisionRecord): stri
 function formatDisputedFindingContext(finding: ReviewerFinding, findingKey: string, round: number): string {
   const loc = finding.line !== null ? `${finding.file}:${finding.line}` : finding.file;
   const lines = [
-    `Disputed reviewer blocker from review round ${round}:`,
+    `Disputed reviewer finding from review round ${round}:`,
     `- Finding ID: \`${finding.id}\``,
     `- Canonical finding key: \`${findingKey}\``,
     `- Severity: \`${finding.severity}\``,
@@ -492,8 +491,8 @@ function buildArbiterExtraInstructions(): string {
   return [
     "Arbiter decision rules:",
     "- You are the independent third-family arbiter. Judge strictly against the verbatim user request at the top of this brief and the checked-out repository.",
-    "- `ruling: \"uphold\"` (requires `agrees_with: \"reviewer\"`): the blocker is valid and the builder must fix it.",
-    "- `ruling: \"dismiss\"` (requires `agrees_with: \"builder\"`): the blocker does not violate the request and is settled as dismissed.",
+    "- `ruling: \"uphold\"` (requires `agrees_with: \"reviewer\"`): the finding is valid and the builder must fix it.",
+    "- `ruling: \"dismiss\"` (requires `agrees_with: \"builder\"`): the finding does not violate the request and is settled as dismissed.",
     "- `ruling: \"ambiguous\"`: the request genuinely leaves this behavior open. Set `agrees_with` to `\"builder\"`, `\"reviewer\"`, or `\"neither\"`, set `precedent_establishes_reading: true` ONLY when `precedent_cited` (`{ kind: \"codebase\" | \"standard\", reference, behavior }`) actually establishes the chosen reading (otherwise `precedent_establishes_reading: false`, and `precedent_cited: null` when none exists), and set `reversible` (`true` only if easily reversible, `false` for irreversible choices).",
   ].join("\n");
 }
@@ -515,6 +514,7 @@ export interface RunArbiterParams {
   readonly proofSummary?: string;
   readonly sweepGroups?: ReadonlyArray<string>;
   readonly integrityRulings?: ReadonlyArray<string>;
+  readonly driverRequiredFiles?: ReadonlyArray<string>;
   readonly lock: LockFile;
   readonly capabilities: OrchestratorCapabilities;
   readonly client: McpToolCaller;
@@ -544,9 +544,6 @@ export async function runArbiter(params: RunArbiterParams): Promise<RunArbiterRe
   }
   if (!Number.isInteger(params.round) || params.round < 1) {
     throw new Error(`Invalid round '${String(params.round)}' (expected integer >= 1).`);
-  }
-  if (params.finding.severity !== "blocker") {
-    throw new Error(`Arbiter only adjudicates 'blocker' findings; got '${params.finding.severity}' for '${params.finding.id}'.`);
   }
   const builderReason = params.builderReason.trim();
   if (builderReason.length === 0) {
@@ -628,6 +625,7 @@ export async function runArbiter(params: RunArbiterParams): Promise<RunArbiterRe
       proofSummary: params.proofSummary,
       sweepGroups: params.sweepGroups,
       integrityRulings: params.integrityRulings,
+      ...(params.driverRequiredFiles?.length ? { driverRequiredFiles: params.driverRequiredFiles } : {}),
       findingContext: formatDisputedFindingContext(params.finding, findingKey, params.round),
       // Builder's dispute reason goes STRICTLY under "## Builder's claims: unverified, challenge them".
       builderClaims: `Builder dispute for finding [${params.finding.id}] (${findingKey}): ${builderReason}`,
@@ -810,6 +808,7 @@ export interface ResolveDisputesParams {
   readonly proofSummary?: string;
   readonly sweepGroups?: ReadonlyArray<string>;
   readonly integrityRulings?: ReadonlyArray<string>;
+  readonly driverRequiredFiles?: ReadonlyArray<string>;
   readonly lock: LockFile;
   readonly capabilities: OrchestratorCapabilities;
   readonly client: McpToolCaller;
@@ -934,6 +933,7 @@ export async function resolveDisputesWithArbiter(params: ResolveDisputesParams):
         proofSummary: params.proofSummary,
         sweepGroups: params.sweepGroups,
         integrityRulings: params.integrityRulings,
+        ...(params.driverRequiredFiles?.length ? { driverRequiredFiles: params.driverRequiredFiles } : {}),
         lock: params.lock,
         capabilities: params.capabilities,
         client: params.client,

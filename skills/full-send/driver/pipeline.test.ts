@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { assembleBrief } from "./brief.ts";
+import { assembleBrief, DRIVER_REQUIRED_FILES_HEADING } from "./brief.ts";
 import {
   CHECKER_NO_OUTPUT_REPAIR_PROMPT,
   CheckerNoOutputError,
@@ -3802,6 +3802,7 @@ sys.exit(2)
     );
     chmodSync(fakeGhPath, 0o700);
 
+    const reviewerBriefs: string[] = [];
     const fakeT3 = startFakeT3Server({
       outputHandler: (args) => {
         const title = String(args.title ?? "");
@@ -3835,6 +3836,7 @@ sys.exit(2)
             ],
           };
         }
+        reviewerBriefs.push(msg);
         return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: fixedHeadSha, findings: [] };
       },
     });
@@ -3918,6 +3920,11 @@ sys.exit(2)
       expect(finalState.gradePlans?.[fixedHeadSha]?.mode).toBe("oracle-grade");
       expect(finalState.gradePlans?.[fixedHeadSha]?.oracleFiles).toHaveLength(2);
       expect(finalState.gateReceipts?.receipts).toEqual(["proof", "answer-key", "sweep", "integrity", "review"]);
+
+      // R-P18: the reviewer is told the driver required the runner shim, so it never asks to delete it.
+      expect(reviewerBriefs).toHaveLength(1);
+      expect(reviewerBriefs[0]).toContain(`### ${DRIVER_REQUIRED_FILES_HEADING}`);
+      expect(reviewerBriefs[0]).toContain("- `scripts/grade_runner.py`");
 
       // Both driver grade stage AND ShellGateRecorder (`gate record answer-key`) ran keytool.py with --oracle-files and --files, and ZERO failed early invocations occurred!
       const ktRecords = readFileSync(keytoolLogPath, "utf8")

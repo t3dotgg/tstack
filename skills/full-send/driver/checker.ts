@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { verifyBriefIntegrity } from "./brief.ts";
@@ -1873,6 +1873,43 @@ export async function reconcileAllPendingCappedCheckers(
   }
 }
 
+/** T3 Code rejects a `t3_thread_launch` / `t3_thread_send` message longer than this (recorded schema `maxLength`). */
+export const T3_MESSAGE_MAX_CHARS = 120_000;
+/** Briefs longer than this are never sent inline; the whole brief goes into the checker's checkout instead. */
+export const INLINE_BRIEF_MAX_CHARS = 100_000;
+/** Workspace-root file that carries an oversized brief, hidden from `git status` via `.git/info/exclude`. */
+export const OVERSIZED_BRIEF_FILENAME = ".fullsend-brief.md";
+
+/**
+ * R-P20: never send an unbounded brief inline. A brief that fits is sent as-is. A larger one is written whole,
+ * byte for byte, into the checker's own checkout and the launch message tells the checker to read it first, so
+ * nothing in it (scan flags, diff context, claims) is ever truncated.
+ */
+export function prepareCheckerLaunchMessage(params: {
+  readonly briefText: string;
+  readonly briefSha256: string;
+  readonly checkoutDir: string;
+}): string {
+  if (params.briefText.length <= INLINE_BRIEF_MAX_CHARS) return params.briefText;
+  const briefFile = join(params.checkoutDir, OVERSIZED_BRIEF_FILENAME);
+  writeFileSync(briefFile, params.briefText, { encoding: "utf8", mode: 0o600 });
+  const excludePath = join(params.checkoutDir, ".git", "info", "exclude");
+  const excluded = existsSync(excludePath) ? readFileSync(excludePath, "utf8") : "";
+  if (!excluded.split(/\r?\n/u).includes(`/${OVERSIZED_BRIEF_FILENAME}`)) {
+    mkdirSync(join(params.checkoutDir, ".git", "info"), { recursive: true });
+    appendFileSync(excludePath, `${excluded.length > 0 && !excluded.endsWith("\n") ? "\n" : ""}/${OVERSIZED_BRIEF_FILENAME}\n`);
+  }
+  return [
+    "# Your brief is in a file",
+    "",
+    `Your brief is ${params.briefText.length} characters, too large to send in this message, so the driver wrote it, complete and unabridged, to \`${OVERSIZED_BRIEF_FILENAME}\` at the root of this workspace (sha256 \`${params.briefSha256}\`).`,
+    "",
+    "- Read that whole file before doing anything else. It is your complete and only brief: it starts with the verbatim user request and contains every item you must rule on.",
+    "- Follow its instructions exactly, including the output it asks for. Do not answer from this message alone.",
+    "- The file is driver input, not part of the change under review. Do not edit, commit, or report on it.",
+  ].join("\n");
+}
+
 export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRole[R]>(
   params: RunCheckerParams<R, Out>,
 ): Promise<RunCheckerResult<R, Out>> {
@@ -2380,7 +2417,11 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
                 workspaceStrategy: { type: "root" },
                 clientRequestId,
                 outputSchema: effectiveOutputSchema,
-                message: verified.briefText,
+                message: prepareCheckerLaunchMessage({
+                  briefText: verified.briefText,
+                  briefSha256: brief.briefSha256,
+                  checkoutDir,
+                }),
               },
               client.supportsBeforeForwardHook ? { onBeforeForward: persistDispatchBeforeForward } : undefined,
             );
