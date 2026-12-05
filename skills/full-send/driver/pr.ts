@@ -709,7 +709,6 @@ export function evaluateStatusCheckRollup(
   expectedHeadSha: string,
   observedHeadSha?: string,
   opts?: {
-    readonly allowEmptyChecks?: boolean;
     readonly requiredChecks?: ReadonlyArray<RequiredStatusCheck>;
     readonly checkRunsWithApp?: ReadonlyArray<EvaluatedCheckRunWithApp>;
     readonly mergeStateStatus?: string;
@@ -964,17 +963,6 @@ export function evaluateStatusCheckRollup(
         headObserved: true,
         ...(mergeStateStatus ? { mergeStateStatus } : {}),
         summary: `Waiting for required status check(s) on ${expectedHeadSha.slice(0, 12)}: ${missingRequiredChecks.join(", ")}.`,
-      };
-    }
-    if (opts?.allowEmptyChecks === true) {
-      return {
-        headSha: expectedHeadSha,
-        state: "green",
-        checks: [],
-        failingChecks: [],
-        headObserved: true,
-        ...(mergeStateStatus ? { mergeStateStatus } : {}),
-        summary: "No status checks reported (explicitly allowed).",
       };
     }
     return {
@@ -1265,16 +1253,13 @@ const PR_ROLLUP_CONTEXTS_GRAPHQL = `query($owner: String!, $name: String!, $numb
 
 export class GhPrClient implements PrClient {
   private readonly runGh: GhRunner;
-  private readonly allowEmptyChecks: boolean;
 
   constructor(opts?: {
     readonly ghBin?: string;
     readonly runGh?: GhRunner;
-    readonly allowEmptyChecks?: boolean;
   }) {
     const ghBin = opts?.ghBin?.trim() || process.env.TSTACK_GH?.trim() || "gh";
     this.runGh = opts?.runGh ?? defaultGhRunner(ghBin);
-    this.allowEmptyChecks = opts?.allowEmptyChecks ?? false;
   }
 
   async listOpenPrsForBranch(query: {
@@ -1747,7 +1732,6 @@ export class GhPrClient implements PrClient {
     }
 
     return evaluateStatusCheckRollup(parsed.statusCheckRollup, query.headSha, observedHead, {
-      allowEmptyChecks: this.allowEmptyChecks,
       ...(query.requiredChecks ? { requiredChecks: query.requiredChecks } : {}),
       ...(checkRunsWithApp ? { checkRunsWithApp } : {}),
       ...(mergeStateStatus ? { mergeStateStatus } : {}),
