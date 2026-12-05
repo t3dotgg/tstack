@@ -256,6 +256,56 @@ export interface IntegrityScanFlag {
   readonly id: string;
   readonly summary: string;
   readonly contentHash?: string;
+  readonly cacheable?: boolean;
+}
+
+function extractDispatchedIntegrityFlagIds(
+  briefBytes: Buffer,
+  requestBytes: Buffer,
+): ReadonlyArray<string> | null {
+  if (
+    briefBytes.byteLength < requestBytes.byteLength ||
+    !briefBytes.subarray(0, requestBytes.byteLength).equals(requestBytes)
+  ) {
+    return null;
+  }
+  const suffixText = briefBytes.subarray(requestBytes.byteLength).toString("utf8");
+  const claimsMarker = "\n## Builder's claims:";
+  const claimsIdx = suffixText.indexOf(claimsMarker);
+  const beforeClaims = claimsIdx === -1 ? suffixText : suffixText.slice(0, claimsIdx);
+  const scanHeaderIdx = beforeClaims.indexOf("### Finding / Scan Context");
+  if (scanHeaderIdx === -1) return null;
+  const afterScanHeader = beforeClaims.slice(scanHeaderIdx);
+  const instructionsIdx = afterScanHeader.indexOf("\nInstructions:");
+  const scanSection = instructionsIdx === -1 ? afterScanHeader : afterScanHeader.slice(0, instructionsIdx);
+  const ids: string[] = [];
+  for (const line of scanSection.split("\n")) {
+    const m = line.match(/^- \[([^\]]+)\]\s/u);
+    if (m?.[1]) ids.push(m[1]);
+  }
+  return ids.length > 0 ? ids : null;
+}
+
+function readGitRawDiffEntries(
+  checkoutDir: string,
+  baseSha: string,
+  headSha: string,
+): Map<string, string> {
+  const out = new Map<string, string>();
+  const proc = Bun.spawnSync(
+    ["git", "diff", "--raw", "--no-renames", "-z", baseSha, headSha],
+    { cwd: checkoutDir, stdout: "pipe", stderr: "pipe" },
+  );
+  if (proc.exitCode !== 0) return out;
+  const parts = proc.stdout.toString("utf8").split("\0");
+  for (let i = 0; i + 1 < parts.length; i += 2) {
+    const meta = parts[i] ?? "";
+    const path = parts[i + 1] ?? "";
+    if (meta.startsWith(":") && path.length > 0) {
+      out.set(path, meta);
+    }
+  }
+  return out;
 }
 
 const SCAN_PY_HASH_FLAG_ID_RE = /^T-[0-9a-f]{8}(?:-\d+)?$/u;
@@ -965,6 +1015,7 @@ export function makeDefaultIntegrityScanner(
         : Array.isArray((parsed as { flags?: unknown }).flags)
           ? ((parsed as { flags: unknown[] }).flags)
           : [];
+      let gitRawEntries: Map<string, string> | undefined;
       const flags: IntegrityScanFlag[] = [];
       for (const item of rawFlags) {
         if (typeof item !== "object" || item === null) continue;
@@ -985,6 +1036,19 @@ export function makeDefaultIntegrityScanner(
         const added = Array.isArray(o.added) ? o.added.filter((l): l is string => typeof l === "string") : [];
         const addedTotal = typeof o.added_total === "number" ? o.added_total : added.length;
         const removedTotal = typeof o.removed_total === "number" ? o.removed_total : removed.length;
+        const isNoTextDiff =
+          (removed.length === 0 && added.length === 0) ||
+          reasons.some((r) => r.includes("binary or mode change"));
+        let gitRawEntry: string | undefined;
+        if (isNoTextDiff && file) {
+          gitRawEntries ??= readGitRawDiffEntries(checkout.checkoutDir, ctx.baseSha, ctx.headSha);
+          gitRawEntry = gitRawEntries.get(file);
+        }
+        if (isNoTextDiff && !gitRawEntry) {
+          // If Git blob/mode metadata cannot be resolved for a no-text-diff flag, never cache it.
+          flags.push({ id, summary: file ? `${file}: ${kind}` : kind, cacheable: false });
+          continue;
+        }
         const contentHash = sha256Bytes(
           Buffer.from(
             JSON.stringify({
@@ -996,6 +1060,7 @@ export function makeDefaultIntegrityScanner(
               added,
               added_total: addedTotal,
               removed_total: removedTotal,
+              ...(gitRawEntry ? { gitRawEntry } : {}),
             }),
             "utf8",
           ),
@@ -2929,10 +2994,10 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
             const keepCache = buildIntegrityKeepCache(postSweepState.integrityRuns, baseSha, expectedJudgeModel);
             const enrichedFlags = scan.flags.map((f) => ({
               flag: f,
-              contentHash: computeIntegrityFlagContentHash(baseSha, f),
+              contentHash: f.cacheable === false ? undefined : computeIntegrityFlagContentHash(baseSha, f),
             }));
             const cachedByFlagId = new Map<string, CachedIntegrityKeepRuling>();
-            let flagsToJudge: Array<{ readonly flag: IntegrityScanFlag; readonly contentHash: string }> = [];
+            let flagsToJudge: Array<{ readonly flag: IntegrityScanFlag; readonly contentHash?: string }> = [];
             const integrityCid = `fullsend:${runId}:integrity:${attempt}:${headSha}`;
             const existingIntegrityChecker = postSweepState.checkers[integrityCid];
             let reusedExistingBrief:
@@ -2943,7 +3008,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                   readonly requestSha256: string;
                 }
               | undefined;
-            let reusedLegacyUncachedBrief = false;
+            let existingDispatchedFlagIds: Set<string> | null = null;
             if (existingIntegrityChecker?.briefId && existingIntegrityChecker.briefSha256) {
               const candidateBriefPath = join(runPaths.runDir, "briefs", `${existingIntegrityChecker.briefId}.md`);
               if (existsSync(candidateBriefPath)) {
@@ -2955,19 +3020,32 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                     briefSha256: existingIntegrityChecker.briefSha256,
                     requestSha256: existingIntegrityChecker.requestSha256 ?? requestSha256,
                   };
-                  // If an in-flight/completed pre-Batch-PR-3 checker was dispatched before Item 13 caching,
-                  // its brief asked for all scanned flags — keep all flags in expectedFlagIds on reattach.
-                  reusedLegacyUncachedBrief = !candidateBytes
-                    .toString("utf8")
-                    .includes("reused from cache; judge ONLY");
+                  // Recover exact dispatched flag IDs strictly from the verified code-assembled scan section
+                  // (never matching against the verbatim user request or builder claims!).
+                  const extracted = extractDispatchedIntegrityFlagIds(
+                    candidateBytes,
+                    readFileSync(runPaths.requestPath),
+                  );
+                  existingDispatchedFlagIds = extracted ? new Set(extracted) : null;
                 }
               }
             }
 
-            if (reusedLegacyUncachedBrief) {
+            if (reusedExistingBrief && existingDispatchedFlagIds === null) {
+              // Unrecognized existing brief format: fail safe by requiring all scanned flags from the existing checker.
               flagsToJudge = [...enrichedFlags];
             } else {
               for (const entry of enrichedFlags) {
+                if (existingDispatchedFlagIds?.has(entry.flag.id)) {
+                  // This flag was explicitly dispatched to the existing checker (e.g. legacy completed REVERT):
+                  // NEVER skip it via an older cache entry!
+                  flagsToJudge.push(entry);
+                  continue;
+                }
+                if (entry.flag.cacheable === false || !entry.contentHash) {
+                  flagsToJudge.push(entry);
+                  continue;
+                }
                 const exactHit = keepCache.byExactHash.get(`${entry.flag.id}:${entry.contentHash}`);
                 const legacyHit =
                   !exactHit &&
@@ -2991,7 +3069,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                   flagId: flag.id,
                   ruling: "KEEP" as const,
                   ...(cached.category ? { category: cached.category } : {}),
-                  contentHash,
+                  ...(contentHash ? { contentHash } : {}),
                   reason: cached.reason,
                 };
               });
@@ -3091,7 +3169,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                     flagId: flag.id,
                     ruling: "KEEP" as const,
                     ...(cached.category ? { category: cached.category } : {}),
-                    contentHash,
+                    ...(contentHash ? { contentHash } : {}),
                     reason: cached.reason,
                   };
                 }
@@ -3103,7 +3181,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                     category: r.category,
                     originalRuling: r.ruling,
                     downgradedToNit: true,
-                    contentHash,
+                    ...(contentHash ? { contentHash } : {}),
                     reason: `[downgraded to nit: category '${r.category}' reached ${CATEGORY_GENERAL_RULE_THRESHOLD}+] ${r.reason}`,
                   };
                 }
@@ -3111,7 +3189,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                   flagId: r.flag_id,
                   ruling: r.ruling,
                   category: r.category,
-                  contentHash,
+                  ...(contentHash ? { contentHash } : {}),
                   reason: r.reason,
                 };
               });
@@ -4607,7 +4685,11 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                 });
               }
 
+              const verifyBeforeMerge = (): void => {
+                verifyPinnedLockOnDisk(replayJournal(runPaths.journalPath).state);
+              };
               const recordDispatch = async () => {
+                verifyBeforeMerge();
                 append("merge_progress", "merge", `${runId}:merge:dispatch`, {
                   phase: "merge_dispatched",
                   prNumber: prRec.number,
@@ -4615,12 +4697,14 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                   method: mergeMethod,
                 });
                 await checkpoint("after_dispatch:merge");
+                verifyBeforeMerge();
               };
-              verifyPinnedLockOnDisk(replayJournal(runPaths.journalPath).state);
+              verifyBeforeMerge();
               const usesGateMergeRunner = mergeRunner instanceof GateMergeRunner;
               if (!usesGateMergeRunner) {
                 await recordDispatch();
               }
+              verifyBeforeMerge();
               let merged: Awaited<ReturnType<MergeRunner["mergePr"]>>;
               try {
                 merged = await mergeRunner.mergePr({

@@ -9730,8 +9730,9 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       ).rejects.toThrow(/Lock file digest changed since preflight/u);
       expect(fakeT3.launchedThreads.length).toBe(0);
 
-      // 2) Deleting <runDir>/lock.json MUST also fail closed (never silently fall back to mutated target repo lock!).
+      // 2) Deleting <runDir>/lock.json MUST also fail closed with zero thread launches and zero merges!
       rmSync(init.runPaths.lockSnapshotPath, { force: true });
+      let missingSnapshotMergeCalls = 0;
       await expect(
         runPipeline(init.runId, {
           stateDir,
@@ -9739,9 +9740,22 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
           token: fakeT3.token,
           issueFiler: new InMemoryIssueFiler(),
           prClient: new FakePrClient(),
+          mergeRunner: {
+            mergePr: async () => {
+              missingSnapshotMergeCalls += 1;
+              return { merged: true, mergeCommitSha: "e".repeat(40), method: "merge" as const, alreadyMerged: false };
+            },
+          },
+          pushBranch: () => undefined,
+          buildRunner: () => ({ headSha, branch: "feat/batch3-rp13", baseBranch: "main" }),
+          proofRunner: () => ({ passed: true, commands: ["true"], summary: "ok" }),
+          gateRecorder: { recordAll: () => ["proof", "answer-key", "sweep", "integrity", "review"] },
+          integrityScanner: () => ({ flags: [] }),
+          ciPollIntervalMs: 0,
         }),
       ).rejects.toThrow(/Failed to read lock file/u);
       expect(fakeT3.launchedThreads.length).toBe(0);
+      expect(missingSnapshotMergeCalls).toBe(0);
 
       // 3) Restoring <runDir>/lock.json while leaving target-repo lock.json mutated lets resume succeed end-to-end!
       writeFileSync(init.runPaths.lockSnapshotPath, originalLockBytes, { mode: 0o600 });
@@ -9811,48 +9825,110 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         fakeT3Crash.stop();
       }
 
-      // 5) R1 S2b: Deleting <runDir>/lock.json mid-run (at after_stage:preflight) inside a live single-process
-      //    pipeline MUST fail closed and NEVER reach mergeRunner!
-      const liveDelStateDir = join(caseDir, "state-live-delete-snapshot");
-      const liveDelInit = initializeRun({
-        requestBytes: Buffer.from("Live snapshot deletion must block merge.\n", "utf8"),
+      // 5) R1 S2b + R2 S2 + T-364d0daa: Deleting <runDir>/lock.json mid-run at after_stage:preflight,
+      //    at before_stage:merge, at after_dispatch:merge, OR inside GateMergeRunner's prClient.getPr window
+      //    MUST fail closed and NEVER invoke mergeRunner or `gate merge`!
+      for (const deletePoint of ["after_stage:preflight", "before_stage:merge", "after_dispatch:merge"] as const) {
+        const liveDelStateDir = join(caseDir, `state-live-delete-${deletePoint.replace(":", "-")}`);
+        const liveDelInit = initializeRun({
+          requestBytes: Buffer.from(`Live snapshot deletion at ${deletePoint} must block merge.\n`, "utf8"),
+          repoRoot: repoDir,
+          repoSlug: "BrettHamlin/tstack",
+          baseSha: baseWithLockSha,
+          projectId: `proj-rp13-livedel-${deletePoint}`,
+          lockPath: defaultLockPath(),
+          stateDir: liveDelStateDir,
+          mcpUrl: fakeT3.mcpUrl,
+          mode: "full",
+        });
+        let mergeCallsOnDeletedSnapshot = 0;
+        await expect(
+          runPipeline(liveDelInit.runId, {
+            stateDir: liveDelStateDir,
+            mcpUrl: fakeT3.mcpUrl,
+            token: fakeT3.token,
+            issueFiler: new InMemoryIssueFiler(),
+            prClient: new FakePrClient(),
+            mergeRunner: {
+              mergePr: async () => {
+                mergeCallsOnDeletedSnapshot += 1;
+                return { merged: true, mergeCommitSha: "e".repeat(40), method: "merge" as const, alreadyMerged: false };
+              },
+            },
+            pushBranch: () => undefined,
+            buildRunner: () => ({ headSha, branch: "feat/batch3-rp13", baseBranch: "main" }),
+            proofRunner: () => ({ passed: true, commands: ["true"], summary: "ok" }),
+            gateRecorder: { recordAll: () => ["proof", "answer-key", "sweep", "integrity", "review"] },
+            integrityScanner: () => ({ flags: [] }),
+            onCheckpoint: (pt) => {
+              if (pt === deletePoint) {
+                rmSync(liveDelInit.runPaths.lockSnapshotPath, { force: true });
+              }
+            },
+            ciPollIntervalMs: 0,
+          }),
+        ).rejects.toThrow(/Failed to read lock file/u);
+        expect(mergeCallsOnDeletedSnapshot).toBe(0);
+      }
+
+      // 6) R2 S2 (GateMergeRunner PR-lookup window): deleting <runDir>/lock.json during prClient.getPr
+      //    inside GateMergeRunner.mergePr MUST still fail closed inside onBeforeGateInvoke before execCmd runs!
+      const gateWinStateDir = join(caseDir, "state-gate-merge-window");
+      const gateWinInit = initializeRun({
+        requestBytes: Buffer.from("GateMergeRunner lookup window deletion must block gate merge.\n", "utf8"),
         repoRoot: repoDir,
         repoSlug: "BrettHamlin/tstack",
         baseSha: baseWithLockSha,
-        projectId: "proj-rp13-livedel",
+        projectId: "proj-rp13-gatewin",
         lockPath: defaultLockPath(),
-        stateDir: liveDelStateDir,
+        stateDir: gateWinStateDir,
         mcpUrl: fakeT3.mcpUrl,
         mode: "full",
       });
-      let mergeCallsOnDeletedSnapshot = 0;
+      const deletingPrClient = new FakePrClient();
+      let getPrInMergeStage = false;
+      let deletedInMergeGetPr = false;
+      const origGetPr = deletingPrClient.getPr.bind(deletingPrClient);
+      deletingPrClient.getPr = async (input) => {
+        const res = await origGetPr(input);
+        if (getPrInMergeStage) {
+          deletedInMergeGetPr = true;
+          rmSync(gateWinInit.runPaths.lockSnapshotPath, { force: true });
+        }
+        return res;
+      };
+      let gateMergeExecCalls = 0;
+      const gateMergeRunner = new GateMergeRunner({
+        prClient: deletingPrClient,
+        gatePath: REAL_GATE_PATH,
+        execCmd: () => {
+          gateMergeExecCalls += 1;
+          return { exitCode: 0, stdout: "", stderr: "" };
+        },
+      });
       await expect(
-        runPipeline(liveDelInit.runId, {
-          stateDir: liveDelStateDir,
+        runPipeline(gateWinInit.runId, {
+          stateDir: gateWinStateDir,
           mcpUrl: fakeT3.mcpUrl,
           token: fakeT3.token,
           issueFiler: new InMemoryIssueFiler(),
-          prClient: new FakePrClient(),
-          mergeRunner: {
-            mergePr: async () => {
-              mergeCallsOnDeletedSnapshot += 1;
-              return { merged: true, mergeCommitSha: "e".repeat(40), method: "merge" as const, alreadyMerged: false };
-            },
-          },
+          prClient: deletingPrClient,
+          mergeRunner: gateMergeRunner,
           pushBranch: () => undefined,
           buildRunner: () => ({ headSha, branch: "feat/batch3-rp13", baseBranch: "main" }),
           proofRunner: () => ({ passed: true, commands: ["true"], summary: "ok" }),
           gateRecorder: { recordAll: () => ["proof", "answer-key", "sweep", "integrity", "review"] },
           integrityScanner: () => ({ flags: [] }),
           onCheckpoint: (pt) => {
-            if (pt === "after_stage:preflight") {
-              rmSync(liveDelInit.runPaths.lockSnapshotPath, { force: true });
+            if (pt === "before_stage:merge") {
+              getPrInMergeStage = true;
             }
           },
           ciPollIntervalMs: 0,
         }),
       ).rejects.toThrow(/Failed to read lock file/u);
-      expect(mergeCallsOnDeletedSnapshot).toBe(0);
+      expect(deletedInMergeGetPr).toBe(true);
+      expect(gateMergeExecCalls).toBe(0);
     } finally {
       fakeT3.stop();
     }
@@ -10251,6 +10327,193 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       } finally {
         fakeT3Leg.stop();
       }
+
+      // 4) R2 S1b: When the user request itself quotes `"reused from cache; judge ONLY"`, resuming a completed
+      //    legacy REVERT checker MUST NOT ignore the REVERT or fall back to an older KEEP!
+      const stateDirRevertQuote = join(caseDir, "state-legacy-revert-quote");
+      const revertQuoteReq = Buffer.from(
+        'Ensure briefs containing "reused from cache; judge ONLY" in the user request never bypass completed REVERT.\n',
+        "utf8",
+      );
+      const initRevQ = initializeRun({
+        requestBytes: revertQuoteReq,
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/tstack",
+        baseSha,
+        projectId: "proj-item13-revquote",
+        stateDir: stateDirRevertQuote,
+        mcpUrl: fakeT3.mcpUrl,
+        mode: "full",
+      });
+      // Seed an earlier KEEP on sha1, then a completed legacy REVERT checker on sha2 (attempt 2) BEFORE integrity_recorded!
+      appendNextJournalEntry(initRevQ.runPaths.journalPath, {
+        runId: initRevQ.runId,
+        type: "integrity_recorded",
+        stage: "integrity",
+        transitionId: `${initRevQ.runId}:integrity:1`,
+        payload: {
+          attempt: 1,
+          headSha: sha1,
+          baseSha,
+          status: "passed",
+          flags: ["T-aaaaaaaa"],
+          rulings: [
+            {
+              flagId: "T-aaaaaaaa",
+              ruling: "KEEP",
+              category: "test-coverage",
+              contentHash: "hash-a-v1",
+              reason: "Earlier KEEP.",
+            },
+          ],
+          judgeModel: "gpt-6.2-sol",
+        },
+      });
+      const revBriefId = `integrity-2-${sha2.slice(0, 12)}`;
+      const revBriefPath = join(initRevQ.runPaths.runDir, "briefs", `${revBriefId}.md`);
+      mkdirSync(join(initRevQ.runPaths.runDir, "briefs"), { recursive: true });
+      const revBriefText = [
+        revertQuoteReq.toString("utf8"),
+        "\n---\n\n## Code-Assembled Context (integrity_judge)\n",
+        `- Base commit: \`${baseSha}\``,
+        `- Head commit: \`${sha2}\``,
+        `- Diff command: \`git diff ${baseSha}..${sha2}\``,
+        "",
+        "### Finding / Scan Context",
+        "",
+        "Test-integrity scan flags:",
+        "- [T-aaaaaaaa] a.test.ts: weakened",
+        "",
+        "Instructions:",
+        "- Submit exactly one schema-valid JSON answer via `t3_submit_output`.",
+        "",
+      ].join("\n");
+      writeFileSync(revBriefPath, revBriefText, { mode: 0o600 });
+      const revBriefSha = sha256Bytes(Buffer.from(revBriefText, "utf8"));
+      const revCid = `fullsend:${initRevQ.runId}:integrity:2:${sha2}`;
+      appendNextJournalEntry(initRevQ.runPaths.journalPath, {
+        runId: initRevQ.runId,
+        type: "checker_completed",
+        stage: "checker",
+        transitionId: `${revCid}:completed`,
+        payload: {
+          role: "integrity_judge",
+          briefId: revBriefId,
+          briefSha256: revBriefSha,
+          requestSha256: initRevQ.requestSha256,
+          baseSha,
+          commitSha: sha2,
+          clientRequestId: revCid,
+          threadId: "t-legacy-revert-2",
+          modelSelection: { provider: "codex", model: "gpt-6.2-sol", options: [{ id: "reasoningEffort", value: "high" }] },
+          provider: "codex",
+          model: "gpt-6.2-sol",
+          output: {
+            verdict: "CHANGES",
+            rulings: [{ flag_id: "T-aaaaaaaa", ruling: "REVERT", category: "weakened-test", reason: "Must revert." }],
+          },
+        },
+      });
+      appendNextJournalEntry(initRevQ.runPaths.journalPath, {
+        runId: initRevQ.runId,
+        type: "checker_cleaned_up",
+        stage: "checker",
+        transitionId: `${revCid}:cleaned_up`,
+        payload: {
+          role: "integrity_judge",
+          briefId: revBriefId,
+          briefSha256: revBriefSha,
+          requestSha256: initRevQ.requestSha256,
+          baseSha,
+          commitSha: sha2,
+          clientRequestId: revCid,
+        },
+      });
+      let revQuoteMergeCalls = 0;
+      const fakeT3RevQ = startFakeT3Server({
+        requireRegisteredProject: true,
+        outputHandler: (args) => {
+          const title = String(args.title ?? "");
+          if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+            return { status: "no_contract", oracle_command: null, rules: [], reason: "Docs." };
+          }
+          return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: sha2, findings: [] };
+        },
+      });
+      try {
+        const stoppedRevQ = await runPipeline(initRevQ.runId, {
+          stateDir: stateDirRevertQuote,
+          mcpUrl: fakeT3RevQ.mcpUrl,
+          token: fakeT3RevQ.token,
+          issueFiler: new InMemoryIssueFiler(),
+          prClient: new FakePrClient(),
+          mergeRunner: {
+            mergePr: async () => {
+              revQuoteMergeCalls += 1;
+              return { merged: true, mergeCommitSha: "e".repeat(40), method: "merge" as const, alreadyMerged: false };
+            },
+          },
+          pushBranch: () => undefined,
+          buildRunner: () => ({ headSha: sha2, branch: "feat/batch3-item13", baseBranch: "main" }),
+          proofRunner: () => ({ passed: true, commands: ["true"], summary: "ok" }),
+          gateRecorder: { recordAll: () => ["proof", "answer-key", "sweep", "integrity", "review"] },
+          integrityScanner: () => ({
+            flags: [{ id: "T-aaaaaaaa", summary: "a.test.ts: weakened", contentHash: "hash-a-v1" }],
+          }),
+          maxIntegrityFixRounds: 0,
+          ciPollIntervalMs: 0,
+        });
+        expect(stoppedRevQ.status).toBe("stopped");
+        expect(stoppedRevQ.runStopped?.stopReason).toBe("integrity_fix_limit_reached");
+        expect(stoppedRevQ.integrityRuns.at(-1)?.rulings[0]?.ruling).toBe("REVERT");
+        expect(revQuoteMergeCalls).toBe(0);
+      } finally {
+        fakeT3RevQ.stop();
+      }
+
+      // 5) R2 S1a: Real `makeDefaultIntegrityScanner` binds no-text-diff binary snapshots (raw.snap) to Git
+      //    blob/mode metadata so two different binary versions produce distinct contentHashes and NEVER reuse stale KEEP!
+      const { makeDefaultIntegrityScanner } = await import("./pipeline.ts");
+      const binRepoDir = join(caseDir, "bin-snap-repo");
+      initGitRepo(binRepoDir);
+      writeFileSync(join(binRepoDir, "raw.snap"), Buffer.from([0x00, 0x01, 0x00, 0xaa]));
+      runGit(["add", "raw.snap"], binRepoDir);
+      runGit(["commit", "-m", "base bin snap"], binRepoDir);
+      const binBaseSha = runGit(["rev-parse", "HEAD"], binRepoDir);
+      runGit(["checkout", "-b", "feat/bin-snap"], binRepoDir);
+      writeFileSync(join(binRepoDir, "raw.snap"), Buffer.from([0x00, 0x01, 0x02, 0xff]));
+      runGit(["add", "raw.snap"], binRepoDir);
+      runGit(["commit", "-m", "bin snap v1"], binRepoDir);
+      const binSha1 = runGit(["rev-parse", "HEAD"], binRepoDir);
+      writeFileSync(join(binRepoDir, "raw.snap"), Buffer.from([0x00, 0x01, 0x99, 0xee]));
+      runGit(["add", "raw.snap"], binRepoDir);
+      runGit(["commit", "-m", "bin snap v2"], binRepoDir);
+      const binSha2 = runGit(["rev-parse", "HEAD"], binRepoDir);
+      const realScanner = makeDefaultIntegrityScanner();
+      const scanWorkDir = join(caseDir, "bin-scan-work");
+      mkdirSync(scanWorkDir, { recursive: true });
+      const scanBin1 = await realScanner({
+        runId: "bin-test",
+        runDir: scanWorkDir,
+        repoRoot: binRepoDir,
+        baseSha: binBaseSha,
+        headSha: binSha1,
+        attempt: 1,
+      });
+      const scanBin2 = await realScanner({
+        runId: "bin-test",
+        runDir: scanWorkDir,
+        repoRoot: binRepoDir,
+        baseSha: binBaseSha,
+        headSha: binSha2,
+        attempt: 2,
+      });
+      expect(scanBin1.flags.length).toBe(1);
+      expect(scanBin2.flags.length).toBe(1);
+      expect(scanBin1.flags[0]!.id).toBe(scanBin2.flags[0]!.id);
+      expect(scanBin1.flags[0]!.contentHash).toBeDefined();
+      expect(scanBin2.flags[0]!.contentHash).toBeDefined();
+      expect(scanBin1.flags[0]!.contentHash).not.toBe(scanBin2.flags[0]!.contentHash);
     } finally {
       fakeT3.stop();
     }
