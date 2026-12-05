@@ -112,20 +112,51 @@ function isBaseOnlyRole(role: CheckerRole, keyArbitration?: boolean): boolean {
   return isKeyWriter(role) || (role === "arbiter" && keyArbitration === true);
 }
 
+/**
+ * R-P22: the ONE canonical runner-protocol frame (stdin JSON in, stdout JSON out). The builder and both oracle
+ * authors are told to build on it, and every oracle grade passes it to `keytool.py --shared-file`, so text both
+ * sides took from the frame is never counted as copying.
+ */
+export const RUNNER_PROTOCOL_FRAME_PY = [
+  "import json",
+  "import sys",
+  "",
+  "",
+  "def main():",
+  '    payload = json.load(sys.stdin)',
+  "    results = []",
+  '    for case in payload["cases"]:',
+  '        value = evaluate_case(case["layer"], case["input"])',
+  '        results.append({"ok": True, "value": value})',
+  '    json.dump({"status": "ok", "results": results}, sys.stdout)',
+  '    sys.stdout.write("\\n")',
+  "",
+  "",
+  'if __name__ == "__main__":',
+  "    main()",
+  "",
+].join("\n");
+
+export const RUNNER_PROTOCOL_FRAME_FILENAME = "runner-frame.py";
+
+/** Writes the canonical frame into the run folder (idempotent) and returns its path for `--shared-file`. */
+export function writeRunnerProtocolFrame(runDir: string): string {
+  const framePath = join(runDir, RUNNER_PROTOCOL_FRAME_FILENAME);
+  writeFileAtomic(framePath, RUNNER_PROTOCOL_FRAME_PY, 0o600);
+  return framePath;
+}
+
 export const SHARED_RUNNER_PROTOCOL_SNIPPET = [
-  "Reference runner JSON I/O envelope (stdin -> stdout):",
+  "Reference runner JSON I/O envelope (stdin -> stdout): the driver's canonical runner-protocol frame, given to the builder and to both oracle authors.",
+  "Build your Python runner or oracle on this frame and keep its lines as written: define `evaluate_case(layer, case_input)` above `main()` with your own logic.",
+  "The frame is shared, so its text never counts as copying; everything beyond it must be your own code.",
   "```python",
-  'payload = json.load(sys.stdin)',
-  'out_results = []',
-  'for case in payload["cases"]:',
-  '    value = evaluate_case(case["input"])',
-  '    out_results.append({"ok": True, "value": value})',
-  'json.dump({"status": "ok", "results": out_results}, sys.stdout)',
-  'sys.stdout.write("\\n")',
+  RUNNER_PROTOCOL_FRAME_PY.trimEnd(),
   "```",
+  "A runner in another runtime speaks the same protocol:",
   "```ts",
   'const payload = JSON.parse(readFileSync(0, "utf8"));',
-  'const out_results = payload.cases.map((c: { input: unknown }) => ({ ok: true, value: evaluateCase(c.input) }));',
+  'const out_results = payload.cases.map((c: { layer: string; input: unknown }) => ({ ok: true, value: evaluateCase(c.layer, c.input) }));',
   'console.log(JSON.stringify({ status: "ok", results: out_results }));',
   "```",
 ].join("\n");

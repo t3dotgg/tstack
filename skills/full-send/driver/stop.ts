@@ -54,6 +54,7 @@ export const STOP_TABLE = {
   key_oracle_ambiguous: ANSWER,
   ambiguous_requires_owner: ANSWER,
   no_fixes_for_changes_verdict: ANSWER,
+  checker_forbidden_tool: ANSWER,
   fix_proof_failed: { resume: "any" },
 } as const satisfies Record<string, StopPolicy>;
 

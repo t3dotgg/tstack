@@ -148,6 +148,7 @@ export interface T3ThreadReadReply {
   readonly latestRunId?: string;
   readonly activeRunId?: string;
   readonly itemCount?: number;
+  readonly unsettled?: boolean;
 }
 
 export interface T3PendingRequestListReply {
@@ -358,6 +359,161 @@ function parseThreadRunSummary(raw: Record<string, unknown>): T3ThreadRunSummary
   });
 }
 
+const TERMINAL_TASK_STATUSES = new Set([
+  "completed",
+  "failed",
+  "cancelled",
+  "canceled",
+  "interrupted",
+  "idle",
+  "done",
+  "settled",
+  "result_available",
+]);
+
+const UNSETTLED_WORK_STATES = new Set([
+  "working",
+  "waiting_for_children",
+  "running",
+  "pending",
+  "active",
+  "unsettled",
+  "queued",
+  "starting",
+  "preparing",
+  "waiting",
+]);
+
+// Top-level `settled` is T3's UI thread-organization flag (default false on unorganized threads),
+// so only explicit runtime settlement fields indicate live delegated/background work.
+const FALSE_MEANS_UNSETTLED_KEYS = ["delegatedWorkSettled", "backgroundWorkSettled"] as const;
+const NESTED_FALSE_MEANS_UNSETTLED_KEYS = ["settled", "isSettled"] as const;
+const TRUE_MEANS_UNSETTLED_KEYS = [
+  "hasActiveDelegatedWork",
+  "hasPendingDelegatedWork",
+  "hasDelegatedWork",
+  "hasPendingBackgroundWork",
+  "hasActiveBackgroundWork",
+  "hasBackgroundWork",
+  "backgroundWorkPending",
+  "delegatedWorkPending",
+  "hasPendingWork",
+  "hasLiveChildWork",
+  "hasActiveChildren",
+  "hasRunningChildren",
+] as const;
+const NESTED_TRUE_MEANS_UNSETTLED_KEYS = ["pending", "active", "unsettled"] as const;
+const POSITIVE_COUNT_MEANS_UNSETTLED_KEYS = [
+  "pendingBackgroundTasks",
+  "pendingBackgroundTaskCount",
+  "pendingBackgroundWorkCount",
+  "pendingBackgroundWork",
+  "activeBackgroundTasks",
+  "activeBackgroundTaskCount",
+  "activeBackgroundWorkCount",
+  "runningBackgroundTasks",
+  "runningBackgroundTaskCount",
+  "backgroundTaskCount",
+  "backgroundWorkCount",
+  "pendingDelegatedTasks",
+  "pendingDelegatedTaskCount",
+  "pendingDelegatedWorkCount",
+  "activeDelegatedTasks",
+  "activeDelegatedTaskCount",
+  "activeDelegatedWorkCount",
+  "delegatedTaskCount",
+  "delegatedWorkCount",
+  "activeChildCount",
+  "activeChildTaskCount",
+  "runningChildCount",
+  "pendingChildCount",
+  "liveChildCount",
+  "activeSubagentCount",
+  "runningSubagentCount",
+  "pendingSubagentCount",
+  "queuedRunCount",
+  "queuedMessageCount",
+  "pendingCompletionCount",
+  "pendingCount",
+  "activeCount",
+] as const;
+const ALWAYS_UNSETTLED_ARRAY_KEYS = [
+  "pendingBackgroundTasks",
+  "activeBackgroundTasks",
+  "pendingBackgroundWork",
+  "pendingDelegatedTasks",
+  "activeDelegatedTasks",
+  "activeChildren",
+  "liveChildren",
+  "runningChildren",
+  "pendingTasks",
+  "activeSubagents",
+  "queuedRuns",
+] as const;
+const STATUS_FILTERED_ARRAY_KEYS = ["backgroundTasks", "backgroundWork", "delegatedTasks", "delegatedWork"] as const;
+const NESTED_SETTLEMENT_OBJECT_KEYS = ["delegatedWork", "backgroundWork", "settlement"] as const;
+
+function hasUnsettledInRecord(rec: Readonly<Record<string, unknown>>, depth = 0): boolean {
+  if (depth > 2) return false;
+  for (const key of FALSE_MEANS_UNSETTLED_KEYS) {
+    if (rec[key] === false) return true;
+  }
+  for (const key of TRUE_MEANS_UNSETTLED_KEYS) {
+    if (rec[key] === true) return true;
+  }
+  if (depth > 0) {
+    for (const key of NESTED_FALSE_MEANS_UNSETTLED_KEYS) {
+      if (rec[key] === false) return true;
+    }
+    for (const key of NESTED_TRUE_MEANS_UNSETTLED_KEYS) {
+      if (rec[key] === true) return true;
+    }
+  }
+  if (typeof rec.workState === "string" && UNSETTLED_WORK_STATES.has(rec.workState.trim().toLowerCase())) {
+    return true;
+  }
+  for (const key of POSITIVE_COUNT_MEANS_UNSETTLED_KEYS) {
+    const v = rec[key];
+    if (typeof v === "number" && Number.isFinite(v) && v > 0) return true;
+  }
+  for (const key of ALWAYS_UNSETTLED_ARRAY_KEYS) {
+    const v = rec[key];
+    if (Array.isArray(v) && v.length > 0) return true;
+  }
+  for (const key of STATUS_FILTERED_ARRAY_KEYS) {
+    const v = rec[key];
+    if (Array.isArray(v) && v.length > 0) {
+      for (const entry of v) {
+        if (!isRecord(entry)) return true;
+        const status = entry.status;
+        if (typeof status !== "string" || !TERMINAL_TASK_STATUSES.has(status.trim().toLowerCase())) {
+          return true;
+        }
+      }
+    }
+  }
+  for (const key of NESTED_SETTLEMENT_OBJECT_KEYS) {
+    const nested = rec[key];
+    if (isRecord(nested) && hasUnsettledInRecord(nested, depth + 1)) return true;
+  }
+  return false;
+}
+
+export function detectUnsettledWholeThreadWork(
+  res: Readonly<Record<string, unknown>>,
+  nestedThread?: Readonly<Record<string, unknown>>,
+): boolean {
+  if (hasUnsettledInRecord(res)) return true;
+  if (nestedThread && hasUnsettledInRecord(nestedThread)) return true;
+  for (const list of [res.recentRuns, res.runs]) {
+    if (!Array.isArray(list)) continue;
+    for (const entry of list) {
+      if (isRecord(entry) && hasUnsettledInRecord(entry)) return true;
+    }
+  }
+  return false;
+}
+
 export function parseThreadReadReply(raw: unknown): T3ThreadReadReply {
   const obj = isRecord(raw) ? raw : {};
   const nested = isRecord(obj.thread) ? obj.thread : undefined;
@@ -422,6 +578,7 @@ export function parseThreadReadReply(raw: unknown): T3ThreadReadReply {
     latestRunId: thread?.latestRunId ?? readTrimmed(obj.latestRunId),
     activeRunId: thread?.activeRunId ?? readTrimmed(obj.activeRunId),
     itemCount,
+    unsettled: detectUnsettledWholeThreadWork(obj, nested) ? true : undefined,
   });
 }
 

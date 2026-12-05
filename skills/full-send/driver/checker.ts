@@ -2,11 +2,20 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } 
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { verifyBriefIntegrity } from "./brief.ts";
+import {
+  CheckerForbiddenToolError,
+  type CheckerForbiddenToolErrorInit,
+  FORBIDDEN_CHECKER_TOOLS,
+  scanCheckerActivityForForbiddenTools,
+  scanCheckerTranscriptAndPersist,
+  type ScanAndPersistTranscriptResult,
+} from "./checker_transcript.ts";
 import { isRecord, omitUndefined, readNonEmpty, readString, readTrimmed } from "./codec.ts";
 import {
   appendJournalEvent,
   assertStateDirOutsideRepo,
   canonicalizePath,
+  type CheckerForbiddenToolViolation,
   type CheckerJournalEventType,
   type CheckerRunRecord,
   type JournalEventPayloadMap,
@@ -14,7 +23,7 @@ import {
   replayJournalIfPresent,
 } from "./journal.ts";
 import { type StopOutcome, TO_STOP_OUTCOME } from "./stop.ts";
-import type { LockFile } from "./lock.ts";
+import { type LockFile, softCapMs } from "./lock.ts";
 import {
   type CheckerOutputByRole,
   type CheckerRole,
@@ -53,6 +62,13 @@ import {
   type T3ThreadSendReply,
   type T3ThreadWaitReply,
 } from "./t3_port.ts";
+
+export {
+  CheckerForbiddenToolError,
+  type CheckerForbiddenToolErrorInit,
+  FORBIDDEN_CHECKER_TOOLS,
+  scanCheckerActivityForForbiddenTools,
+};
 
 export interface CheckerRunawayErrorInit {
   readonly role: CheckerRole;
@@ -195,6 +211,11 @@ export class CheckerCapCleanupError extends Error {
 export const CHECKER_NO_OUTPUT_REPAIR_PROMPT =
   "Your turn ended without an accepted t3_submit_output. Submit your result now in the required schema.";
 
+/** R-P23: the one steer sent at the soft cap, before any cap interrupt. */
+export const CHECKER_SOFT_CAP_PROMPT =
+  "Time is almost up. Stop exploring and submit your best answer now via t3_submit_output in the required schema. " +
+  "If anything is unfinished, say so inside the answer instead of continuing to work.";
+
 export const MAX_LAST_ASSISTANT_MESSAGE_BYTES = 2048;
 
 export interface CheckerNoOutputErrorInit {
@@ -307,6 +328,8 @@ export interface RunCheckerParams<R extends CheckerRole = CheckerRole, Out = Che
   readonly waitPollTimeoutMs?: number;
   readonly noProgressTimeoutMs?: number;
   readonly wallTimeoutMs?: number;
+  /** R-P23: false skips the soft-cap submit-now turn (the lock's role settings apply otherwise). */
+  readonly softCap?: boolean;
   readonly now?: () => number;
   readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly scheduleTimer?: (callback: () => void, delayMs: number) => () => void;
@@ -1291,6 +1314,115 @@ export function recordDeferredCheckerCleanup(
   }
 }
 
+function asCheckerRole(role: string): CheckerRole {
+  return isCheckerRole(role) ? role : "reviewer";
+}
+
+interface ScanAndPersistForCheckerParams {
+  readonly client: McpToolCaller;
+  readonly journalPath: string;
+  readonly runId: string;
+  readonly clientRequestId: string;
+  readonly role: CheckerRole;
+  readonly briefId: string;
+  readonly briefSha256: string;
+  readonly requestSha256: string;
+  readonly baseSha: string;
+  readonly commitSha: string;
+  readonly projectId?: string;
+  readonly checkoutDir?: string;
+  readonly threadId: string;
+  readonly threadRunId?: string;
+  readonly modelSelection: ModelSelection;
+  readonly shouldJournal?: boolean;
+  readonly requireQuiescence: boolean;
+  readonly timeoutMs?: number;
+  readonly pollCapMs?: number;
+  readonly rpcTimeoutMs?: number;
+  readonly now?: () => number;
+  readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  readonly scheduleTimer?: (callback: () => void, delayMs: number) => () => void;
+  readonly signal?: AbortSignal;
+  readonly stage?: string;
+  readonly wallGuard?: WallBudgetGuard;
+}
+
+async function scanAndPersistForChecker(
+  params: ScanAndPersistForCheckerParams,
+): Promise<ScanAndPersistTranscriptResult> {
+  const stageCtx =
+    params.signal || params.wallGuard
+      ? { signal: params.signal, threadId: params.threadId, stage: params.stage, wallGuard: params.wallGuard }
+      : undefined;
+  const boundRpc = <T>(promise: Promise<T>, label: string): Promise<T> => {
+    if (params.rpcTimeoutMs !== undefined) {
+      return raceWithShortTimeout(promise, params.rpcTimeoutMs, label, params.scheduleTimer, stageCtx);
+    }
+    if (stageCtx) {
+      return raceWithShortTimeout(
+        promise,
+        Math.max(params.timeoutMs ?? 30_000, CAP_RECOVERY_RPC_TIMEOUT_MS),
+        label,
+        params.scheduleTimer,
+        stageCtx,
+      );
+    }
+    return promise;
+  };
+  return scanCheckerTranscriptAndPersist({
+    client: params.client,
+    threadId: params.threadId,
+    requireQuiescence: params.requireQuiescence,
+    role: params.role,
+    runId: params.runId,
+    timeoutMs: params.timeoutMs,
+    pollCapMs: params.pollCapMs,
+    rpcTimeoutMs: params.rpcTimeoutMs,
+    now: params.now,
+    sleep: params.sleep,
+    scheduleTimer: params.scheduleTimer,
+    signal: params.signal,
+    stage: params.stage,
+    wallGuard: params.wallGuard,
+    boundRpc,
+    persistReceipt: (scan) => {
+      if (params.shouldJournal !== false) {
+        appendNextCheckerJournal(params.journalPath, params.runId, "checker_transcript_scanned", params.clientRequestId, {
+          role: params.role,
+          briefId: params.briefId,
+          briefSha256: params.briefSha256,
+          requestSha256: params.requestSha256,
+          baseSha: params.baseSha,
+          commitSha: params.commitSha,
+          clientRequestId: params.clientRequestId,
+          ...(params.projectId ? { projectId: params.projectId } : {}),
+          ...(params.checkoutDir ? { checkoutDir: params.checkoutDir } : {}),
+          threadId: params.threadId,
+          ...(params.threadRunId ? { threadRunId: params.threadRunId } : {}),
+          modelSelection: params.modelSelection,
+          provider: params.modelSelection.provider,
+          model: params.modelSelection.model,
+          ok: scan.ok,
+          scannedItems: scan.scannedItems,
+          violations: scan.violations,
+        });
+      }
+    },
+  });
+}
+
+function makeForbiddenErrorFromRecord(rec: CheckerRunRecord, violationsOverride?: ReadonlyArray<CheckerForbiddenToolViolation>): CheckerForbiddenToolError {
+  const violations = violationsOverride ?? rec.forbiddenToolViolations ?? [];
+  return new CheckerForbiddenToolError({
+    role: asCheckerRole(rec.role),
+    threadId: rec.threadId ?? "",
+    clientRequestId: rec.clientRequestId,
+    projectId: rec.projectId,
+    scannedItems: violations.length,
+    violations,
+  });
+}
+
 export async function cleanupRetainedChecker(
   client: McpToolCaller,
   journalPath: string,
@@ -1302,15 +1434,28 @@ export async function cleanupRetainedChecker(
   },
 ): Promise<void> {
   const rec = lookupExistingChecker(journalPath, clientRequestId);
-  if (!rec || rec.cleanedUp) return;
+  if (!rec) return;
+  if (rec.cleanedUp) {
+    if (rec.transcriptScanOk === false) {
+      throw makeForbiddenErrorFromRecord(rec);
+    }
+    return;
+  }
   // General rule: capped checkers ALWAYS go through bounded, verified cap reconciliation
   // so no caller can bypass positive thread verification or bounded recovery RPCs.
   if (rec.status === "capped") {
     await reconcileCappedChecker(client, journalPath, runId, clientRequestId, options?.scheduleTimer);
     return;
   }
-  if (!rec.projectId && !rec.checkoutDir) return;
+  if (!rec.projectId && !rec.checkoutDir) {
+    if (rec.transcriptScanOk === false) {
+      throw makeForbiddenErrorFromRecord(rec);
+    }
+    return;
+  }
   if (!rec.modelSelection) return;
+  let forbiddenErr: CheckerForbiddenToolError | undefined =
+    rec.transcriptScanOk === false ? makeForbiddenErrorFromRecord(rec) : undefined;
   try {
     const projectId =
       rec.projectId ??
@@ -1324,6 +1469,63 @@ export async function cleanupRetainedChecker(
               )
             : findProjectByWorkspaceRoot(client, rec.checkoutDir))) ?? undefined
         : undefined);
+    // Fix E (R-P4): Scan and persist checker transcript BEFORE deleting the retained checker project.
+    if (rec.threadId) {
+      try {
+        const stopOutcome = await requestAndConfirmInterrupt(client, {
+          threadId: rec.threadId,
+          runId: rec.threadRunId,
+          reason: "Interrupting retained checker thread before transcript scan and cleanup.",
+          clientRequestId: `${clientRequestId}:retained-interrupt`,
+          rpcTimeoutMs: options?.rpcTimeoutMs ?? CAP_RECOVERY_RPC_TIMEOUT_MS,
+          scheduleTimer: options?.scheduleTimer,
+        });
+        if (!stopOutcome.interrupted) {
+          throw new Error(
+            stopOutcome.interruptError ??
+              `Retained checker thread '${rec.threadId}' could not be stopped before transcript scan.`,
+          );
+        }
+        const scan = await scanAndPersistForChecker({
+          client,
+          journalPath,
+          runId,
+          clientRequestId,
+          role: asCheckerRole(rec.role),
+          briefId: rec.briefId,
+          briefSha256: rec.briefSha256,
+          requestSha256: rec.requestSha256 ?? "",
+          baseSha: rec.baseSha ?? rec.commitSha,
+          commitSha: rec.commitSha,
+          projectId,
+          checkoutDir: rec.checkoutDir,
+          threadId: rec.threadId,
+          threadRunId: rec.threadRunId,
+          modelSelection: rec.modelSelection,
+          shouldJournal: true,
+          requireQuiescence: false,
+          rpcTimeoutMs: options?.rpcTimeoutMs,
+          scheduleTimer: options?.scheduleTimer,
+          stage: `checker:${rec.role}`,
+        });
+        if (!scan.ok && !forbiddenErr) {
+          forbiddenErr = new CheckerForbiddenToolError({
+            role: asCheckerRole(rec.role),
+            threadId: rec.threadId,
+            clientRequestId,
+            projectId,
+            scannedItems: scan.scannedItems,
+            violations: scan.violations,
+          });
+        }
+      } catch (scanErr) {
+        if (scanErr instanceof McpToolError && rec.transcriptScanned === true && rec.transcriptScanOk === true) {
+          // Thread/project already gone on T3 after a prior clean scan was persisted; allow finalizing cleanup.
+        } else {
+          throw scanErr;
+        }
+      }
+    }
     await cleanupCheckerResources(client, journalPath, runId, clientRequestId, {
       role: rec.role,
       briefId: rec.briefId,
@@ -1339,8 +1541,13 @@ export async function cleanupRetainedChecker(
       ...(options?.scheduleTimer ? { scheduleTimer: options.scheduleTimer } : {}),
     });
   } catch (err) {
+    if (err instanceof CheckerForbiddenToolError) throw err;
     recordDeferredCheckerCleanup(journalPath, runId, clientRequestId, err);
+    if (forbiddenErr) throw forbiddenErr;
     throw err;
+  }
+  if (forbiddenErr) {
+    throw forbiddenErr;
   }
 }
 
@@ -1814,6 +2021,64 @@ export async function reconcileCappedChecker(
       });
       return;
     }
+    let forbiddenErr: CheckerForbiddenToolError | undefined =
+      refreshed.transcriptScanOk === false ? makeForbiddenErrorFromRecord(refreshed) : undefined;
+    if (effectiveThreadId && confirmedInterrupted) {
+      try {
+        const scan = await scanAndPersistForChecker({
+          client,
+          journalPath,
+          runId,
+          clientRequestId,
+          role: asCheckerRole(refreshed.role),
+          briefId: refreshed.briefId,
+          briefSha256: refreshed.briefSha256,
+          requestSha256: refreshed.requestSha256 ?? "",
+          baseSha: refreshed.baseSha ?? refreshed.commitSha,
+          commitSha: refreshed.commitSha,
+          projectId: resolvedProjectId,
+          checkoutDir: refreshed.checkoutDir,
+          threadId: effectiveThreadId,
+          threadRunId: refreshed.threadRunId,
+          modelSelection: refreshed.modelSelection,
+          shouldJournal: true,
+          requireQuiescence: false,
+          rpcTimeoutMs: CAP_RECOVERY_RPC_TIMEOUT_MS,
+          scheduleTimer,
+          stage: `checker:${refreshed.role}`,
+        });
+        if (!scan.ok && !forbiddenErr) {
+          forbiddenErr = new CheckerForbiddenToolError({
+            role: asCheckerRole(refreshed.role),
+            threadId: effectiveThreadId,
+            clientRequestId,
+            projectId: resolvedProjectId,
+            scannedItems: scan.scannedItems,
+            violations: scan.violations,
+          });
+        }
+      } catch (scanErr) {
+        if (scanErr instanceof TokenExpiredError) {
+          throw scanErr;
+        }
+        if (!(scanErr instanceof McpToolError && refreshed.transcriptScanned === true && refreshed.transcriptScanOk === true)) {
+          recordDeferredCheckerCleanup(journalPath, runId, clientRequestId, scanErr, {
+            role: refreshed.role,
+            briefId: refreshed.briefId,
+            briefSha256: refreshed.briefSha256,
+            requestSha256: refreshed.requestSha256 ?? "",
+            baseSha: refreshed.baseSha ?? refreshed.commitSha,
+            commitSha: refreshed.commitSha,
+            projectId: resolvedProjectId,
+            checkoutDir: refreshed.checkoutDir,
+            modelSelection: refreshed.modelSelection,
+            projectPreserved: true,
+          });
+          if (forbiddenErr) throw forbiddenErr;
+          return;
+        }
+      }
+    }
     try {
       const allowForceDelete = Boolean(effectiveThreadId) && confirmedInterrupted && !preserveProjectFlag;
       await cleanupCheckerResources(client, journalPath, runId, clientRequestId, {
@@ -1849,6 +2114,9 @@ export async function reconcileCappedChecker(
         modelSelection: refreshed.modelSelection,
         projectPreserved: true,
       });
+    }
+    if (forbiddenErr) {
+      throw forbiddenErr;
     }
   }
 }
@@ -1992,12 +2260,62 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
       commitSha,
       pinnedModelSelection,
     );
+    if (existing.transcriptScanOk === false) {
+      throw makeForbiddenErrorFromRecord(existing);
+    }
     const validated = validateOutput(existing.output);
     if (role === "reviewer" || !params.validateOutputOverride) {
       assertOutputMatchesBoundShas(role, validated as unknown as CheckerOutputByRole[CheckerRole], effectiveBaseSha, commitSha);
     }
     await reconcileAllCappedForBaseCid();
     if (!existing.cleanedUp && (existing.projectId || existing.checkoutDir)) {
+      let forbiddenErr: CheckerForbiddenToolError | undefined;
+      if (existing.threadId) {
+        try {
+          const freshScan = await scanAndPersistForChecker({
+            client,
+            journalPath,
+            runId: params.runId,
+            clientRequestId: cachedCid,
+            role,
+            briefId: brief.briefId,
+            briefSha256: brief.briefSha256,
+            requestSha256: brief.requestSha256,
+            baseSha: effectiveBaseSha,
+            commitSha,
+            projectId: existing.projectId,
+            checkoutDir: existing.checkoutDir,
+            threadId: existing.threadId,
+            threadRunId: existing.threadRunId,
+            modelSelection: pinnedModelSelection,
+            shouldJournal: true,
+            requireQuiescence: true,
+            timeoutMs: params.timeoutMs ?? roleConfig.timeoutMs,
+            pollCapMs: params.waitPollTimeoutMs,
+            now: params.now,
+            sleep: params.sleep,
+            scheduleTimer: params.scheduleTimer,
+            signal: params.signal,
+            stage: `checker:${role}`,
+          });
+          if (!freshScan.ok) {
+            forbiddenErr = new CheckerForbiddenToolError({
+              role,
+              threadId: existing.threadId,
+              clientRequestId: cachedCid,
+              projectId: existing.projectId,
+              scannedItems: freshScan.scannedItems,
+              violations: freshScan.violations,
+            });
+          }
+        } catch (scanErr) {
+          if (scanErr instanceof McpToolError && existing.transcriptScanned === true && existing.transcriptScanOk === true) {
+            // Thread already deleted on T3 after prior clean scan; proceed to finalize cleanup.
+          } else {
+            throw scanErr;
+          }
+        }
+      }
       await cleanupCheckerResources(client, journalPath, params.runId, cachedCid, {
         role,
         briefId: brief.briefId,
@@ -2010,6 +2328,9 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
         modelSelection: pinnedModelSelection,
         shouldJournal: true,
       });
+      if (forbiddenErr) {
+        throw forbiddenErr;
+      }
     }
     return {
       role,
@@ -2054,6 +2375,9 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
       const prefix = cyclePrefixFor(c);
       for (const candidateCid of [prefix, `${prefix}:cap-retry-2`]) {
         const rec = replayedState.checkers[candidateCid];
+        if (rec?.transcriptScanOk === false) {
+          throw makeForbiddenErrorFromRecord(rec);
+        }
         if (rec?.status === "completed") {
           return returnCachedCompleted(candidateCid, rec);
         }
@@ -2075,6 +2399,9 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
         commitSha,
         pinnedModelSelection,
       );
+      if (existing.transcriptScanOk === false) {
+        throw makeForbiddenErrorFromRecord(existing);
+      }
       if (existing.status === "failed") {
         // Fix H: failed checker projects marked projectPreserved=true are kept for inspection;
         // only drain legacy unpreserved deferred cleanups.
@@ -2236,6 +2563,49 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
           interruptError: interruptError ?? postJournal.error,
           cleanupError: deferDestructiveCleanupReason,
         });
+      }
+      // Fix E (R-P4): Scan and persist checker transcript BEFORE finally deletes the capped project.
+      if (interrupted && threadId && !deferDestructiveCleanupReason) {
+        let capScan: ScanAndPersistTranscriptResult | undefined;
+        try {
+          capScan = await scanAndPersistForChecker({
+            client,
+            journalPath,
+            runId: params.runId,
+            clientRequestId,
+            role,
+            briefId: brief.briefId,
+            briefSha256: brief.briefSha256,
+            requestSha256: brief.requestSha256,
+            baseSha: effectiveBaseSha,
+            commitSha,
+            projectId,
+            checkoutDir,
+            threadId,
+            threadRunId,
+            modelSelection: pinnedModelSelection,
+            shouldJournal: true,
+            requireQuiescence: false,
+            rpcTimeoutMs: CAP_RECOVERY_RPC_TIMEOUT_MS,
+            now: params.now,
+            sleep: params.sleep,
+            scheduleTimer: params.scheduleTimer,
+            stage: `checker:${role}`,
+          });
+        } catch (scanErr) {
+          preserveProjectOnDefer = true;
+          deferDestructiveCleanupReason = `Transcript scan before cap cleanup failed: ${scanErr instanceof Error ? scanErr.message : String(scanErr)}`;
+        }
+        if (capScan && !capScan.ok) {
+          throw new CheckerForbiddenToolError({
+            role,
+            threadId,
+            clientRequestId,
+            projectId,
+            scannedItems: capScan.scannedItems,
+            violations: capScan.violations,
+          });
+        }
       }
     };
 
@@ -2460,6 +2830,12 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
         const effectiveWaitStartMs = persistedForTiming?.waitStartedAtMs ?? nowFn();
         const persistedLastProgressMs = persistedForTiming?.lastProgressAtMs;
         const persistedLastItemCount = persistedForTiming?.lastItemCount;
+        // R-P23: at most one soft-cap submit-now turn per attempt, also across crash-resume.
+        let softCapRequested = persistedForTiming?.softCapRequested === true;
+        const softCapEnabled = params.softCap !== false;
+        const softNoProgressMs =
+          noProgressTimeoutMs !== undefined ? softCapMs(noProgressTimeoutMs, roleConfig) : undefined;
+        const softWallMs = wallTimeoutMs !== undefined ? softCapMs(wallTimeoutMs, roleConfig) : undefined;
 
         const wallGuard = createWallBudgetGuard({
           threadId,
@@ -2512,6 +2888,203 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
           });
         };
 
+        const sendSoftCapTurn = async (
+          softErr: CheckerCapExceededError,
+          targetRunId: string | undefined,
+          noProgressBaselineMs: number,
+        ): Promise<{ readonly itemCount?: number }> => {
+          const wallHardDeadlineMs =
+            wallTimeoutMs !== undefined ? effectiveWaitStartMs + wallTimeoutMs : undefined;
+          const noProgressHardDeadlineMs =
+            noProgressTimeoutMs !== undefined ? noProgressBaselineMs + noProgressTimeoutMs : undefined;
+          const makeWallHardError = (currentNow: number): CheckerCapExceededError =>
+            new CheckerCapExceededError({
+              capKind: "wall_timeout",
+              threadId: threadId!,
+              runId: targetRunId,
+              elapsedMs: currentNow - effectiveWaitStartMs,
+              capMs: wallTimeoutMs!,
+              stage: `checker:${role}`,
+            });
+          const makeNoProgressHardError = (currentNow: number): CheckerCapExceededError =>
+            new CheckerCapExceededError({
+              capKind: "no_progress",
+              threadId: threadId!,
+              runId: targetRunId,
+              elapsedMs: currentNow - noProgressBaselineMs,
+              capMs: noProgressTimeoutMs!,
+              stage: `checker:${role}`,
+            });
+          const checkHardCaps = (currentNow: number = nowFn()): void => {
+            // Evaluate both hard deadlines against a single timestamp so wall_timeout always takes priority on a tie.
+            if (wallHardDeadlineMs !== undefined && wallTimeoutMs !== undefined && currentNow >= wallHardDeadlineMs) {
+              throw makeWallHardError(currentNow);
+            }
+            if (
+              noProgressHardDeadlineMs !== undefined &&
+              noProgressTimeoutMs !== undefined &&
+              currentNow >= noProgressHardDeadlineMs
+            ) {
+              throw makeNoProgressHardError(currentNow);
+            }
+          };
+          checkHardCaps();
+          if (params.signal?.aborted) {
+            retainForResume = true;
+            throw new WaitAbortedError(threadId ?? clientRequestId, `checker:${role}`);
+          }
+          const raceWithNoProgressHardCap = <T>(call: Promise<T>): Promise<T> => {
+            const startNow = nowFn();
+            checkHardCaps(startNow);
+            if (noProgressHardDeadlineMs === undefined || noProgressTimeoutMs === undefined) {
+              return call;
+            }
+            const useTimers = params.scheduleTimer !== undefined || params.now === undefined;
+            if (!useTimers) {
+              return call.then((val) => {
+                checkHardCaps();
+                return val;
+              });
+            }
+            const remainingMs = noProgressHardDeadlineMs - startNow;
+            const scheduleFn =
+              params.scheduleTimer ??
+              ((cb: () => void, delayMs: number): (() => void) => {
+                const t = setTimeout(cb, delayMs);
+                return () => clearTimeout(t);
+              });
+            return new Promise<T>((resolve, reject) => {
+              let settled = false;
+              let cancel: () => void = () => {};
+              const arm = (delayMs: number): void => {
+                cancel = scheduleFn(() => {
+                  if (settled) return;
+                  const fireNow = nowFn();
+                  if (wallHardDeadlineMs !== undefined && wallTimeoutMs !== undefined && fireNow >= wallHardDeadlineMs) {
+                    settled = true;
+                    call.catch(() => {});
+                    reject(makeWallHardError(fireNow));
+                    return;
+                  }
+                  if (fireNow >= noProgressHardDeadlineMs) {
+                    settled = true;
+                    call.catch(() => {});
+                    reject(makeNoProgressHardError(fireNow));
+                    return;
+                  }
+                  arm(Math.max(1, noProgressHardDeadlineMs - fireNow));
+                }, delayMs);
+              };
+              arm(remainingMs);
+              call.then(
+                (val) => {
+                  if (settled) return;
+                  settled = true;
+                  cancel();
+                  try {
+                    checkHardCaps();
+                    resolve(val);
+                  } catch (capErr) {
+                    reject(capErr);
+                  }
+                },
+                (err) => {
+                  if (settled) return;
+                  settled = true;
+                  cancel();
+                  reject(err);
+                },
+              );
+            });
+          };
+          const softCid = `${clientRequestId}:soft-cap`;
+          const journalSoftCap = (extra: Record<string, unknown>): void => {
+            appendNextCheckerJournal(journalPath, params.runId, "checker_progress", clientRequestId, {
+              role,
+              briefId: brief.briefId,
+              briefSha256: brief.briefSha256,
+              requestSha256: brief.requestSha256,
+              baseSha: effectiveBaseSha,
+              commitSha,
+              clientRequestId,
+              ...(projectId ? { projectId } : {}),
+              ...(checkoutDir ? { checkoutDir } : {}),
+              threadId,
+              ...(targetRunId ? { threadRunId: targetRunId } : {}),
+              modelSelection: pinnedModelSelection,
+              provider: pinnedModelSelection.provider,
+              model: pinnedModelSelection.model,
+              attempt: attemptNumber,
+              softCapRequested: true,
+              softCapKind: softErr.capKind,
+              softCapMs: softErr.capMs,
+              hardCapMs: softErr.capKind === "wall_timeout" ? wallTimeoutMs : noProgressTimeoutMs,
+              softCapElapsedMs: softErr.elapsedMs,
+              softCapClientRequestId: softCid,
+              softCapMessage: CHECKER_SOFT_CAP_PROMPT,
+              ...extra,
+            });
+          };
+          // Journal intent BEFORE sending so a crash-resume never sends a second submit-now turn.
+          journalSoftCap({});
+          softCapRequested = true;
+          try {
+            const sent = await raceWithNoProgressHardCap(
+              raceWithAbortAndWall(
+                createT3Port(client).sendThread({
+                  threadId: threadId!,
+                  mode: "steer",
+                  clientRequestId: softCid,
+                  message: CHECKER_SOFT_CAP_PROMPT,
+                }),
+              ),
+            );
+            journalSoftCap({ ...(sent.runId ? { softCapRunId: sent.runId } : {}) });
+          } catch (sendErr) {
+            if (
+              sendErr instanceof CheckerCapExceededError ||
+              sendErr instanceof TokenExpiredError ||
+              sendErr instanceof WaitAbortedError
+            ) {
+              throw sendErr;
+            }
+            // A failed steer changes nothing else: the hard caps still decide the interrupt.
+            journalSoftCap({ softCapSendError: sendErr instanceof Error ? sendErr.message : String(sendErr) });
+            checkHardCaps();
+          }
+          // Baseline the thread's item count after the steer so the steer message itself is not progress.
+          const baselineNow = nowFn();
+          checkHardCaps(baselineNow);
+          const remainingNoProgressMs =
+            noProgressHardDeadlineMs !== undefined ? Math.max(1, noProgressHardDeadlineMs - baselineNow) : undefined;
+          const baselineTimeoutMs =
+            remainingNoProgressMs !== undefined
+              ? Math.min(CAP_RECOVERY_RPC_TIMEOUT_MS, remainingNoProgressMs)
+              : CAP_RECOVERY_RPC_TIMEOUT_MS;
+          try {
+            const snap = await raceWithNoProgressHardCap(
+              raceWithShortTimeout(
+                inspectThreadStallState(client, threadId!, targetRunId),
+                baselineTimeoutMs,
+                "t3_thread_read(soft-cap-baseline)",
+                params.scheduleTimer,
+                { signal: params.signal, threadId: threadId!, stage: `checker:${role}`, wallGuard },
+              ),
+            );
+            return snap.itemCount !== undefined ? { itemCount: snap.itemCount } : {};
+          } catch (snapErr) {
+            if (
+              snapErr instanceof CheckerCapExceededError ||
+              snapErr instanceof TokenExpiredError ||
+              snapErr instanceof WaitAbortedError
+            ) {
+              throw snapErr;
+            }
+            checkHardCaps();
+            return {};
+          }
+        };
+
         const waitAndValidateTurn = async (
           targetRunId: string | undefined,
           waitOpts: {
@@ -2521,25 +3094,30 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
           },
         ): Promise<{ readonly validated: Out; readonly effectiveRunId: string | undefined }> => {
           let waited: T3ThreadWaitReply;
-          try {
-            waited = await waitWithStallDetection(client, {
+          let lastProgressSeenMs = waitOpts.initialLastProgressAtMs;
+          const waitWithCaps = (
+            caps: { readonly noProgressMs: number | undefined; readonly wallMs: number | undefined },
+            opts: typeof waitOpts,
+          ): Promise<T3ThreadWaitReply> =>
+            waitWithStallDetection(client, {
               threadId: threadId!,
               runId: targetRunId,
               untilOutput: true,
               failFastOnIdleMissingOutput: true,
               timeoutMs: totalTimeoutMs,
               pollCapMs,
-              noProgressTimeoutMs,
-              wallTimeoutMs,
+              noProgressTimeoutMs: caps.noProgressMs,
+              wallTimeoutMs: caps.wallMs,
               initialWaitStartMs: effectiveWaitStartMs,
-              ...(waitOpts.initialLastProgressAtMs !== undefined
-                ? { initialLastProgressAtMs: waitOpts.initialLastProgressAtMs }
+              ...(opts.initialLastProgressAtMs !== undefined
+                ? { initialLastProgressAtMs: opts.initialLastProgressAtMs }
                 : {}),
-              ...(waitOpts.initialLastItemCount !== undefined
-                ? { initialLastItemCount: waitOpts.initialLastItemCount }
+              ...(opts.initialLastItemCount !== undefined
+                ? { initialLastItemCount: opts.initialLastItemCount }
                 : {}),
-              ...(waitOpts.baselinePending === true ? { baselinePending: true } : {}),
+              ...(opts.baselinePending === true ? { baselinePending: true } : {}),
               onProgress: ({ itemCount, observedAtMs }) => {
+                lastProgressSeenMs = observedAtMs;
                 try {
                   appendNextCheckerJournal(journalPath, params.runId, "checker_progress", clientRequestId, {
                     role,
@@ -2571,6 +3149,30 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
               stage: `checker:${role}`,
               timeoutMessage: `Checker '${role}' timed out waiting for output (threadId=${threadId}, clientRequestId=${clientRequestId}); temporary project retained for resume.`,
             });
+          const hardCaps = { noProgressMs: noProgressTimeoutMs, wallMs: wallTimeoutMs };
+          try {
+            if (!softCapEnabled || softCapRequested) {
+              waited = await waitWithCaps(hardCaps, waitOpts);
+            } else {
+              try {
+                waited = await waitWithCaps({ noProgressMs: softNoProgressMs, wallMs: softWallMs }, waitOpts);
+              } catch (softErr) {
+                if (!(softErr instanceof CheckerCapExceededError)) throw softErr;
+                // R-P23: the soft cap fired (same no-progress sampling as the hard cap, so unknown is
+                // never idle). Steer ONE submit-now turn, then wait on the unchanged hard caps.
+                const baseline = await sendSoftCapTurn(
+                  softErr,
+                  targetRunId,
+                  lastProgressSeenMs ?? effectiveWaitStartMs,
+                );
+                waited = await waitWithCaps(hardCaps, {
+                  ...(lastProgressSeenMs !== undefined ? { initialLastProgressAtMs: lastProgressSeenMs } : {}),
+                  ...(baseline.itemCount !== undefined
+                    ? { initialLastItemCount: baseline.itemCount }
+                    : { baselinePending: true }),
+                });
+              }
+            }
           } catch (waitErr) {
             if (waitErr instanceof ThreadStalledError && waitErr.idleMissingOutput) {
               const effectiveNoOutRunId = waitErr.runId ?? targetRunId;
@@ -3031,6 +3633,44 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
               retainForResume = true;
               throw new WaitAbortedError(threadId ?? clientRequestId, `checker:${role}`);
             }
+            // Fix E (R-P4): Scan full transcript even on no-output before preserving/retrying.
+            const noOutScan = await scanAndPersistForChecker({
+              client,
+              journalPath,
+              runId: params.runId,
+              clientRequestId,
+              role,
+              briefId: brief.briefId,
+              briefSha256: brief.briefSha256,
+              requestSha256: brief.requestSha256,
+              baseSha: effectiveBaseSha,
+              commitSha,
+              projectId,
+              checkoutDir,
+              threadId,
+              threadRunId: repairRunId ?? threadRunId,
+              modelSelection: pinnedModelSelection,
+              shouldJournal: true,
+              requireQuiescence: true,
+              timeoutMs: totalTimeoutMs,
+              pollCapMs,
+              now: params.now,
+              sleep: params.sleep,
+              scheduleTimer: params.scheduleTimer,
+              signal: params.signal,
+              stage: `checker:${role}`,
+              wallGuard: activeWallGuard,
+            });
+            if (!noOutScan.ok) {
+              throw new CheckerForbiddenToolError({
+                role,
+                threadId,
+                clientRequestId,
+                projectId,
+                scannedItems: noOutScan.scannedItems,
+                violations: noOutScan.violations,
+              });
+            }
             preserveProjectOnFailure = true;
             appendNextCheckerJournal(journalPath, params.runId, "checker_no_output", clientRequestId, {
               role,
@@ -3081,6 +3721,56 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
         baseOnly: isBaseOnly,
       });
 
+      // Fix E (R-P4): Confirm whole-thread quiescence, scan full paginated activity transcript for
+      // forbidden tools, and persist `checker_transcript_scanned` BEFORE accepting output or deleting project.
+      let transcriptScan: ScanAndPersistTranscriptResult;
+      try {
+        transcriptScan = await scanAndPersistForChecker({
+          client,
+          journalPath,
+          runId: params.runId,
+          clientRequestId,
+          role,
+          briefId: brief.briefId,
+          briefSha256: brief.briefSha256,
+          requestSha256: brief.requestSha256,
+          baseSha: effectiveBaseSha,
+          commitSha,
+          projectId,
+          checkoutDir,
+          threadId,
+          threadRunId: effectiveRunId,
+          modelSelection: pinnedModelSelection,
+          shouldJournal: true,
+          requireQuiescence: true,
+          timeoutMs: totalTimeoutMs,
+          pollCapMs,
+          now: params.now,
+          sleep: params.sleep,
+          scheduleTimer: params.scheduleTimer,
+          signal: params.signal,
+          stage: `checker:${role}`,
+          wallGuard: activeWallGuard,
+        });
+      } catch (scanErr) {
+        if (scanErr instanceof ThreadStalledError || scanErr instanceof WaitAbortedError || scanErr instanceof TokenExpiredError) {
+          retainForResume = true;
+        } else if (scanErr instanceof CheckerCapExceededError) {
+          await runCapRecovery(scanErr);
+        }
+        throw scanErr;
+      }
+      if (!transcriptScan.ok) {
+        throw new CheckerForbiddenToolError({
+          role,
+          threadId,
+          clientRequestId,
+          projectId,
+          scannedItems: transcriptScan.scannedItems,
+          violations: transcriptScan.violations,
+        });
+      }
+
       appendNextCheckerJournal(journalPath, params.runId, "checker_completed", clientRequestId, {
         role,
         briefId: brief.briefId,
@@ -3129,7 +3819,8 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
         !(err instanceof WaitAbortedError) &&
         !(err instanceof CheckerCapExceededError) &&
         !(err instanceof CheckerCapCleanupError) &&
-        !(err instanceof CheckerAttemptNoOutputError)
+        !(err instanceof CheckerAttemptNoOutputError) &&
+        !(err instanceof CheckerForbiddenToolError)
       ) {
         // Fix H: Keep the checker's project when it fails, instead of deleting it,
         // and journal its last assistant message (~2 KB) for diagnosis.

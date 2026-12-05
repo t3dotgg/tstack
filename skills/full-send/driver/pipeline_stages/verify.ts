@@ -1,9 +1,9 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { assembleBrief, buildOwnerClarificationsSection, writeSharedContractBrief } from "../brief.ts";
+import { assembleBrief, buildOwnerClarificationsSection, writeRunnerProtocolFrame, writeSharedContractBrief } from "../brief.ts";
 import { runChecker } from "../checker.ts";
 import { type CheckLoopHost, type CheckRunOutcome, defineVerificationCheck, runVerificationCheck } from "../check_loop.ts";
-import { assertCommitLockedGradeResult, describePublicFixtureMismatches, formatEffectiveRunnerCommand, GradeOracleDisagreementError, type Grader, type GradeRequest, type GradeResult, KeytoolGrader, mergeRawCasesWithPython, type OracleDisagreementReport, type OracleSpec, verifyRunnerShimOnCommit } from "../grader.ts";
+import { assertCommitLockedGradeResult, describeOracleCopyDetected, describePublicFixtureMismatches, formatEffectiveRunnerCommand, GradeOracleDisagreementError, type Grader, type GradeRequest, type GradeResult, KeytoolGrader, mergeRawCasesWithPython, type OracleDisagreementReport, type OracleSpec, verifyRunnerShimOnCommit } from "../grader.ts";
 import { applyCategoryGeneralRulePolicy, computeCategoryStateBeforeSeq, type IntegrityRunRecord, parseJournalFile, replayJournal, sha256Bytes } from "../journal.ts";
 import type { LockFile } from "../lock.ts";
 import { computeIntegrityFlagContentHash, formatIntegrityScanFlagForBrief, type IntegrityScanFlag, listExistingChangedFiles } from "../pipeline.ts";
@@ -367,16 +367,20 @@ export async function runVerificationCycle(
           const files = reqOpts?.oracleFiles ?? effectiveOracleFiles;
           const resPath = reqOpts?.resolutionsPath ?? existingResolutionsPath;
           const existingSharedBrief = join(runPaths.runDir, "shared-brief.md");
-          const sharedFiles = keyStage.lockedSpec
-            ? [
-                existsSync(existingSharedBrief)
-                  ? existingSharedBrief
-                  : writeSharedContractBrief(runPaths.runDir, {
-                      ...keyStage.lockedSpec,
-                      includeProtocolSnippet: false,
-                    }),
-              ]
-            : undefined;
+          const sharedFiles = [
+            // R-P22: the canonical runner-protocol frame is shared on every oracle grade.
+            writeRunnerProtocolFrame(runPaths.runDir),
+            ...(keyStage.lockedSpec
+              ? [
+                  existsSync(existingSharedBrief)
+                    ? existingSharedBrief
+                    : writeSharedContractBrief(runPaths.runDir, {
+                        ...keyStage.lockedSpec,
+                        includeProtocolSnippet: false,
+                      }),
+                ]
+              : []),
+          ];
           return {
             runId,
             repoRoot,
@@ -389,7 +393,7 @@ export async function runVerificationCycle(
             ...(reqOpts?.seed ? { seed: reqOpts.seed } : {}),
             ...(resPath ? { resolutionsPath: resPath } : {}),
             requestPath: runPaths.requestPath,
-            ...(sharedFiles ? { sharedFiles } : {}),
+            sharedFiles,
             trackedFiles: listExistingChangedFiles(repoRoot, baseSha, headSha),
             attempt,
           };
@@ -695,7 +699,7 @@ export async function runVerificationCycle(
         // resume or a limit extension replays the same feedback.
         const ruleList = gradeRes.failedRuleIds.join(", ");
         const fixtureFeedback =
-          !gradeRes.accepted && effectiveMode === "oracle-grade" && candidateRunner
+          !gradeRes.accepted && !gradeRes.copyMatches && effectiveMode === "oracle-grade" && candidateRunner
             ? await describePublicFixtureMismatches({
                 repoRoot,
                 commitSha: headSha,
@@ -707,7 +711,10 @@ export async function runVerificationCycle(
                 failedRuleIds: gradeRes.failedRuleIds,
               })
             : undefined;
-        const failureFeedback = `Answer-key grade failed on commit ${headSha}. Failed rule IDs: ${ruleList || "(none)"}.${fixtureFeedback ? `\n\n${fixtureFeedback}` : ""}`;
+        // R-P22: a copy flag reaches the builder as itself (file + oracle), never as every rule failing.
+        const failureFeedback = gradeRes.copyMatches
+          ? describeOracleCopyDetected(headSha, gradeRes.copyMatches)
+          : `Answer-key grade failed on commit ${headSha}. Failed rule IDs: ${ruleList || "(none)"}.${fixtureFeedback ? `\n\n${fixtureFeedback}` : ""}`;
         append("grade_recorded", "grade", `${runId}:grade:${attempt}`, {
           attempt,
           headSha: gradeRes.headCommitSha,
@@ -721,6 +728,7 @@ export async function runVerificationCycle(
           canaryLeaked: gradeRes.canaryLeaked,
           ...(gradeRes.receiptPath ? { receiptPath: gradeRes.receiptPath } : {}),
           ...(gradeRes.accepted ? {} : { reason: failureFeedback }),
+          ...(gradeRes.copyMatches ? { copyMatches: gradeRes.copyMatches } : {}),
         });
 
         if (!gradeRes.accepted) {

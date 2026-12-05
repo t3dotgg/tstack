@@ -24,6 +24,9 @@ export const MODEL_FAMILIES = ["anthropic", "openai", "google", "xai"] as const;
 export type ModelFamily = (typeof MODEL_FAMILIES)[number];
 
 export const DEFAULT_REVIEWER_MAX_ROUNDS = 3;
+/** R-P23 defaults when a role omits them (older pinned lock files must still load). */
+export const DEFAULT_SOFT_CAP_RATIO = 0.75;
+export const DEFAULT_SOFT_CAP_MAX_MS = 1_200_000;
 
 export interface CheckerCapsConfig {
   readonly noProgressTimeoutMs: number;
@@ -34,6 +37,13 @@ export interface RoleLockConfig extends ModelSelection {
   readonly family: ModelFamily;
   readonly timeoutMs: number;
   readonly maxRounds: number;
+  /**
+   * R-P23: before any checker cap interrupt (wall or no-progress), the driver steers the checker ONCE
+   * to submit its best answer now, at min(cap * softCapRatio, softCapMaxMs). Optional in the file;
+   * the loader fills DEFAULT_SOFT_CAP_RATIO and DEFAULT_SOFT_CAP_MAX_MS.
+   */
+  readonly softCapRatio?: number;
+  readonly softCapMaxMs?: number;
 }
 
 export interface LockFile {
@@ -79,6 +89,8 @@ function validateRoleConfig(
   const familyRaw = typeof obj.family === "string" ? obj.family.trim() : "";
   const timeoutMs = obj.timeoutMs;
   const maxRounds = obj.maxRounds;
+  const softCapRatio = obj.softCapRatio ?? DEFAULT_SOFT_CAP_RATIO;
+  const softCapMaxMs = obj.softCapMaxMs ?? DEFAULT_SOFT_CAP_MAX_MS;
 
   const options: Array<{ readonly id: string; readonly value: string | boolean }> = [];
   if (obj.options !== undefined) {
@@ -128,6 +140,13 @@ function validateRoleConfig(
     errors.push(`Role '${roleName}' must specify a positive integer maxRounds.`);
   }
 
+  if (typeof softCapRatio !== "number" || !Number.isFinite(softCapRatio) || softCapRatio <= 0 || softCapRatio >= 1) {
+    errors.push(`Role '${roleName}' softCapRatio must be a number strictly between 0 and 1 when present.`);
+  }
+  if (typeof softCapMaxMs !== "number" || !Number.isInteger(softCapMaxMs) || softCapMaxMs <= 0) {
+    errors.push(`Role '${roleName}' softCapMaxMs must be a positive integer when present.`);
+  }
+
   if (errors.length > 0) return { ok: false, errors };
   return {
     ok: true,
@@ -138,8 +157,17 @@ function validateRoleConfig(
       ...(options.length > 0 ? { options } : {}),
       timeoutMs: timeoutMs as number,
       maxRounds: effectiveMaxRounds as number,
+      softCapRatio: softCapRatio as number,
+      softCapMaxMs: softCapMaxMs as number,
     },
   };
+}
+
+/** R-P23: when the one submit-now turn is sent for a cap of `capMs`. */
+export function softCapMs(capMs: number, role: Pick<RoleLockConfig, "softCapRatio" | "softCapMaxMs">): number {
+  const ratio = role.softCapRatio ?? DEFAULT_SOFT_CAP_RATIO;
+  const maxMs = role.softCapMaxMs ?? DEFAULT_SOFT_CAP_MAX_MS;
+  return Math.max(1, Math.min(Math.floor(capMs * ratio), maxMs));
 }
 
 function validateCheckerCaps(

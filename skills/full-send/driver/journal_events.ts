@@ -62,6 +62,7 @@ export const JOURNAL_EVENT_TYPES = [
   "checker_capped",
   "checker_no_output_repair_requested",
   "checker_no_output",
+  "checker_transcript_scanned",
   "checker_cleaned_up",
   "checker_cleanup_deferred",
   "key_stage_decided",
@@ -111,6 +112,7 @@ export type CheckerJournalEventType =
   | "checker_capped"
   | "checker_no_output_repair_requested"
   | "checker_no_output"
+  | "checker_transcript_scanned"
   | "checker_cleaned_up"
   | "checker_cleanup_deferred";
 
@@ -343,7 +345,22 @@ export interface CheckerStartedPayload extends CheckerBasePayload {
   readonly launchDispatched?: boolean;
 }
 
-export type CheckerProgressPayload = CheckerStartedPayload;
+/**
+ * R-P23: a `checker_progress` entry with `softCapRequested: true` journals the one
+ * "submit your best answer now" steer sent at the soft cap, before any cap interrupt.
+ */
+export interface CheckerProgressPayload extends CheckerStartedPayload {
+  readonly softCapRequested?: boolean;
+  readonly softCapKind?: "no_progress" | "wall_timeout";
+  readonly softCapMs?: number;
+  readonly hardCapMs?: number;
+  readonly softCapElapsedMs?: number;
+  readonly softCapClientRequestId?: string;
+  readonly softCapMessage?: string;
+  readonly softCapRunId?: string;
+  readonly softCapSendError?: string;
+  readonly attempt?: number;
+}
 
 export interface CheckerCompletedPayload extends CheckerBasePayload {
   readonly output: unknown;
@@ -390,6 +407,17 @@ export interface CheckerNoOutputPayload extends CheckerBasePayload {
   readonly error: string;
 }
 
+export interface CheckerForbiddenToolViolation {
+  readonly toolName: string;
+  readonly itemId: string | null;
+}
+
+export interface CheckerTranscriptScannedPayload extends CheckerBasePayload {
+  readonly ok: boolean;
+  readonly scannedItems: number;
+  readonly violations: ReadonlyArray<CheckerForbiddenToolViolation>;
+}
+
 export type CheckerCleanedUpPayload = CheckerBasePayload;
 
 export interface CheckerCleanupDeferredPayload extends CheckerBasePayload {
@@ -429,6 +457,10 @@ export interface CheckerRunRecord extends CheckerBasePayload {
   readonly repairBaselinePending?: boolean;
   readonly initialThreadRunId?: string;
   readonly lastAssistantMessage?: string;
+  readonly softCapRequested?: boolean;
+  readonly transcriptScanned?: boolean;
+  readonly transcriptScanOk?: boolean;
+  readonly forbiddenToolViolations?: ReadonlyArray<CheckerForbiddenToolViolation>;
 }
 
 export interface KeyStageBase {
@@ -534,6 +566,8 @@ export interface GradeRecordedPayload {
   readonly canaryLeaked?: boolean;
   readonly receiptPath?: string;
   readonly reason?: string;
+  /** R-P22: set when keytool's copy check refused to score the commit; names each flagged file and oracle. */
+  readonly copyMatches?: ReadonlyArray<{ readonly candidate: string; readonly oracle: string; readonly exactRun: number; readonly normRun: number }>;
 }
 
 export interface GradeRunRecord extends Omit<GradeRecordedPayload, "failedRuleIds">, RecordedStamp {
@@ -614,6 +648,8 @@ export interface PendingFixRecord extends PendingFixStartedPayload {
 export interface ReviewRoundStartedPayload {
   readonly round: number;
   readonly maxRounds?: number;
+  /** R-P24: hard cap for progress-based extra rounds; absent in journals written before it (old behavior). */
+  readonly hardCapRounds?: number;
   readonly baseSha: string;
   readonly headSha: string;
   readonly briefId?: string;
@@ -775,6 +811,7 @@ export interface StageStopRecord extends StageStoppedPayload {
 
 export interface ReviewLoopRecord {
   readonly maxRounds?: number;
+  readonly hardCapRounds?: number;
   readonly baseSha?: string;
   readonly currentHeadSha?: string;
   readonly rounds: ReadonlyArray<ReviewRoundRecord>;
@@ -920,6 +957,8 @@ export interface RunStoppedPayload extends RunStoppedBase {
   readonly lastAssistantMessage?: string;
   readonly projectId?: string;
   readonly checkoutDir?: string;
+  readonly scannedItems?: number;
+  readonly violations?: ReadonlyArray<CheckerForbiddenToolViolation>;
 }
 
 export interface RunStoppedRecord extends RunStoppedBase {
@@ -1043,6 +1082,7 @@ export interface JournalEventPayloadMap {
   readonly checker_capped: CheckerCappedPayload;
   readonly checker_no_output_repair_requested: CheckerNoOutputRepairRequestedPayload;
   readonly checker_no_output: CheckerNoOutputPayload;
+  readonly checker_transcript_scanned: CheckerTranscriptScannedPayload;
   readonly checker_cleaned_up: CheckerCleanedUpPayload;
   readonly checker_cleanup_deferred: CheckerCleanupDeferredPayload;
   readonly key_stage_decided: KeyStageDecidedPayload;

@@ -221,6 +221,8 @@ export const REVIEW_AND_ARBITER_REDUCERS: EventReducerTable<ReviewAndArbiterEven
     if (round === undefined) return;
     const maxRounds = readInt(p.maxRounds, 1);
     if (maxRounds !== undefined) ctx.reviewMaxRounds = maxRounds;
+    const hardCapRounds = readInt(p.hardCapRounds, 1);
+    if (hardCapRounds !== undefined) ctx.reviewHardCapRounds = hardCapRounds;
     const rBase = readString(p.baseSha) ?? ctx.reviewBaseSha ?? ctx.baseSha ?? "";
     const rHead = readString(p.headSha) ?? ctx.reviewCurrentHeadSha ?? "";
     if (rBase) ctx.reviewBaseSha = rBase;

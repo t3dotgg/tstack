@@ -54,6 +54,19 @@ const KEY_DECISIONS = [
 const GRADE_MODES = ["oracle-grade", "old-code-grade"] as const;
 const VALID_INTEGRITY_RULES = new Set<string>(INTEGRITY_RULES);
 
+function readCopyMatches(
+  raw: unknown,
+): ReadonlyArray<{ candidate: string; oracle: string; exactRun: number; normRun: number }> | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  return raw.flatMap((m) => {
+    if (!isRecord(m)) return [];
+    const candidate = readString(m.candidate);
+    const oracle = readString(m.oracle);
+    if (candidate === undefined || oracle === undefined) return [];
+    return [{ candidate, oracle, exactRun: readNumber(m.exactRun) ?? 0, normRun: readNumber(m.normRun) ?? 0 }];
+  });
+}
+
 export const KEY_AND_CHECK_REDUCERS: EventReducerTable<KeyAndCheckEventType> = {
   key_stage_decided(ctx, entry, p) {
     const decision = readEnum(p.decision, KEY_DECISIONS);
@@ -222,6 +235,7 @@ export const KEY_AND_CHECK_REDUCERS: EventReducerTable<KeyAndCheckEventType> = {
         canaryLeaked: readBool(p.canaryLeaked),
         receiptPath: readString(p.receiptPath),
         reason: readString(p.reason),
+        copyMatches: readCopyMatches(p.copyMatches),
         recordedSeq: entry.seq,
         recordedAt: entry.ts,
       }),
