@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { runAgentTurn } from "./agent_turn.ts";
 import {
   assertThirdFamilyArbiter,
   computeFindingKey,
@@ -95,7 +96,6 @@ import {
   ThreadStalledError,
   TokenExpiredError,
   WaitAbortedError,
-  waitWithStallDetection,
 } from "./t3.ts";
 import { createT3Port } from "./t3_port.ts";
 
@@ -2582,46 +2582,49 @@ function formatBuilderReplyPrompt(
 }
 
 export async function requestBuilderReplyViaT3(params: RequestBuilderReplyViaT3Params): Promise<unknown> {
-  const outputSchema = getBuilderReplyOutputSchema(params.reviewOutput.findings);
   const attempt = params.attempt ?? 1;
   const clientRequestId =
     params.clientRequestId?.trim() ||
     `fullsend:${params.runId}:builder-reply:round-${params.round}:${params.headSha}:attempt-${attempt}`;
-  const sent = await createT3Port(params.client).sendThread({
-    threadId: params.threadId,
-    mode: "queue",
-    clientRequestId,
-    outputSchema,
-    message: formatBuilderReplyPrompt(
-      params.round,
-      params.headSha,
-      params.reviewOutput,
-      params.generalRuleInstruction,
-    ),
-  });
-  const sentRunId = sent.runId;
-
   const totalTimeoutMs = params.timeoutMs ?? 600_000;
-  const pollCapMs = params.waitPollTimeoutMs ?? Math.min(30_000, totalTimeoutMs);
-  const waited = await waitWithStallDetection(params.client, {
-    threadId: params.threadId,
-    runId: sentRunId,
-    untilOutput: true,
-    timeoutMs: totalTimeoutMs,
-    pollCapMs,
-    stage: `review:round-${params.round}:builder-reply`,
-    timeoutMessage: `Builder reply timed out on round ${params.round} (threadId=${params.threadId}, runId=${sentRunId ?? "latest"}).`,
+  const stage = `review:round-${params.round}:builder-reply`;
+  const turn = await runAgentTurn({
+    client: params.client,
+    stage,
+    dispatch: async () => {
+      const sent = await createT3Port(params.client).sendThread({
+        threadId: params.threadId,
+        mode: "queue",
+        clientRequestId,
+        outputSchema: getBuilderReplyOutputSchema(params.reviewOutput.findings),
+        message: formatBuilderReplyPrompt(
+          params.round,
+          params.headSha,
+          params.reviewOutput,
+          params.generalRuleInstruction,
+        ),
+      });
+      return { threadId: params.threadId, threadRunId: sent.runId };
+    },
+    wait: ({ threadRunId }) => ({
+      timeoutMs: totalTimeoutMs,
+      pollCapMs: params.waitPollTimeoutMs ?? Math.min(30_000, totalTimeoutMs),
+      stage,
+      timeoutMessage: `Builder reply timed out on round ${params.round} (threadId=${params.threadId}, runId=${threadRunId ?? "latest"}).`,
+    }),
+    validate: (waited) => {
+      if (waited.status && waited.status !== "completed") {
+        if (TERMINAL_FAILED_RUN_STATUSES.has(waited.status)) {
+          throw new BuilderReplyTerminalError(params.threadId, waited.status);
+        }
+        throw new Error(
+          `Builder reply thread '${params.threadId}' ended with non-completed status '${waited.status}'.`,
+        );
+      }
+      return { ok: true, value: waited.output };
+    },
   });
-
-  if (waited.status && waited.status !== "completed") {
-    if (TERMINAL_FAILED_RUN_STATUSES.has(waited.status)) {
-      throw new BuilderReplyTerminalError(params.threadId, waited.status);
-    }
-    throw new Error(
-      `Builder reply thread '${params.threadId}' ended with non-completed status '${waited.status}'.`,
-    );
-  }
-  return waited.output;
+  return turn.value;
 }
 
 function reconstructValidatedReviewerOutput(roundRec: ReviewRoundRecord, expectedBaseSha: string): ReviewerOutput {

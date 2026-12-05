@@ -2,6 +2,7 @@ import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve as resolvePath } from "node:path";
 import { fileURLToPath } from "node:url";
+import { type AgentTurnPhase, type AgentTurnProgress, type AgentTurnRef, runAgentTurn } from "./agent_turn.ts";
 import {
   assembleBrief,
   buildBuilderIntegrityRubricSection,
@@ -119,7 +120,7 @@ import {
   runIdPrMarker,
 } from "./pr.ts";
 import { checkTokenExpiry, DEFAULT_TOKEN_WARN_WINDOW_MS, type PreflightResult, runPreflight } from "./preflight.ts";
-import { createT3Port, type T3ThreadWaitReply } from "./t3_port.ts";
+import { createT3Port } from "./t3_port.ts";
 import { buildRunReportFromState, hashRunReport } from "./report.ts";
 import {
   BUILDER_GRADE_RUNNER_SCHEMA,
@@ -157,7 +158,6 @@ import {
   ThreadStalledError,
   type TokenClaims,
   TokenExpiredError,
-  waitWithStallDetection,
 } from "./t3.ts";
 
 export type PipelineCheckpoint =
@@ -175,15 +175,8 @@ export type PipelineCheckpoint =
   | "after_side_effect:merge"
   | "before_finalize";
 
-export type BuilderRecoveryPhase = "initial" | "repair" | "retry";
-
-export interface BuilderProgressUpdate {
-  readonly threadId: string;
-  readonly threadRunId?: string;
-  readonly recoveryPhase?: BuilderRecoveryPhase;
-  readonly firstThreadId?: string;
-  readonly firstError?: string;
-}
+export type BuilderRecoveryPhase = AgentTurnPhase;
+export type BuilderProgressUpdate = AgentTurnProgress;
 
 export class BuilderInvalidOutputError extends Error {
   readonly stage: JournalStage;
@@ -607,7 +600,7 @@ export interface PipelineOptions extends DriverOptions {
   readonly oracleCrossCheckSeeds?: number;
 }
 
-const BUILD_OUTPUT_SCHEMA: Record<string, unknown> = {
+export const BUILD_OUTPUT_SCHEMA: Record<string, unknown> = {
   type: "object",
   additionalProperties: false,
   required: ["claims", "grade_runner"],
@@ -617,7 +610,7 @@ const BUILD_OUTPUT_SCHEMA: Record<string, unknown> = {
   },
 };
 
-const FIX_OUTPUT_SCHEMA: Record<string, unknown> = {
+export const FIX_OUTPUT_SCHEMA: Record<string, unknown> = {
   type: "object",
   additionalProperties: false,
   required: ["claims", "grade_runner"],
@@ -745,7 +738,7 @@ export function defaultPushBranch(ctx: {
   }
 }
 
-function isTypeScriptStarterRepo(repoRoot: string, baseSha: string): boolean {
+export function isTypeScriptStarterRepo(repoRoot: string, baseSha: string): boolean {
   const hasTsConfig = runGitSync(["cat-file", "-e", `${baseSha}:tsconfig.base.json`], repoRoot).exitCode === 0;
   const hasArchScript = runGitSync(["cat-file", "-e", `${baseSha}:scripts/arch.py`], repoRoot).exitCode === 0;
   return hasTsConfig && hasArchScript;
@@ -825,7 +818,7 @@ function deriveBuilderGitFacts(params: {
   return { ok: true, headSha, branch };
 }
 
-function validateBuilderTurnSubmission(params: {
+export function validateBuilderTurnSubmission(params: {
   readonly waited: { readonly status?: unknown; readonly output?: unknown };
   readonly label: string;
   readonly repoRoot: string;
@@ -907,32 +900,29 @@ function buildBuilderRepairPrompt(params: {
   ].join("\n");
 }
 
-async function executeBuilderTurnWithRecovery(params: {
-  readonly runId: string;
+// A builder turn starts as a queued turn on an existing thread or as a freshly launched thread.
+type BuilderTurnTarget =
+  | { readonly threadId: string }
+  | {
+      readonly launchTitle: string;
+      readonly projectId: string;
+      readonly capabilities: OrchestratorCapabilities;
+      readonly noThreadError: string;
+    };
+
+async function executeBuilderTurnWithRecovery(ctx: BuildContext | PipelineFixContext, params: {
   readonly stage: JournalStage;
   readonly waitStage: string;
   readonly label: string;
-  readonly client: McpToolCaller;
-  readonly lock: LockFile;
-  readonly capabilities?: OrchestratorCapabilities;
-  readonly projectId?: string;
-  readonly runtimeMode?: "auto" | "full-access";
-  readonly waitPollTimeoutMs?: number;
-  readonly repoRoot: string;
-  readonly baseSha: string;
   readonly baseBranch: string;
   readonly priorHeadSha?: string;
   readonly expectedBranch?: string;
   readonly baseClientRequestId: string;
   readonly outputSchema: Record<string, unknown>;
-  readonly initialDispatch: () => Promise<{ readonly threadId: string; readonly threadRunId?: string }>;
-  readonly buildFreshRetryPrompt: (defect: string) => string;
+  readonly initial: BuilderTurnTarget;
+  readonly buildMessage: (retryDefect?: string) => string;
   readonly retryTitle: string;
-  readonly existingThreadId?: string;
-  readonly existingThreadRunId?: string;
-  readonly existingRecoveryPhase?: BuilderRecoveryPhase;
-  readonly existingFirstThreadId?: string;
-  readonly existingFirstError?: string;
+  readonly resume: Partial<BuilderProgressUpdate>;
   readonly onProgress?: (update: BuilderProgressUpdate) => void;
 }): Promise<{
   readonly headSha: string;
@@ -942,152 +932,93 @@ async function executeBuilderTurnWithRecovery(params: {
   readonly threadId: string;
   readonly threadRunId?: string;
 }> {
-  let phase: BuilderRecoveryPhase = params.existingRecoveryPhase ?? "initial";
-  let threadId = params.existingThreadId;
-  let threadRunId = params.existingThreadRunId;
-  let firstThreadId = params.existingFirstThreadId ?? params.existingThreadId;
-  let firstError = params.existingFirstError;
-
-  const waitAndValidate = async (tid: string, rid: string | undefined) => {
-    let waited: T3ThreadWaitReply;
-    try {
-      waited = await waitWithStallDetection(params.client, {
-        threadId: tid,
-        runId: rid,
-        untilOutput: true,
-        failFastOnIdleMissingOutput: true,
-        timeoutMs: params.lock.roles.builder.timeoutMs,
-        ...(params.waitPollTimeoutMs !== undefined ? { pollCapMs: params.waitPollTimeoutMs } : {}),
-        stage: params.waitStage,
-      });
-    } catch (waitErr) {
-      if (waitErr instanceof ThreadStalledError && waitErr.idleMissingOutput === true) {
-        return {
-          ok: false as const,
-          error: "Builder turn completed without submitting required structured output via t3_submit_output.",
-        };
-      }
-      throw waitErr;
-    }
-    return validateBuilderTurnSubmission({
-      waited,
-      label: params.label,
-      repoRoot: params.repoRoot,
-      baseSha: params.baseSha,
-      baseBranch: params.baseBranch,
-      priorHeadSha: params.priorHeadSha,
-      expectedBranch: params.expectedBranch,
-    });
-  };
-
-  if (phase === "initial") {
-    if (!threadId || !threadRunId) {
-      const dispatched = await params.initialDispatch();
-      threadId = dispatched.threadId;
-      threadRunId = dispatched.threadRunId;
-      firstThreadId = firstThreadId ?? threadId;
-      params.onProgress?.({
-        threadId,
-        ...(threadRunId ? { threadRunId } : {}),
-        recoveryPhase: "initial",
-        firstThreadId,
-      });
-    }
-    const res1 = await waitAndValidate(threadId, threadRunId);
-    if (res1.ok) {
-      return { ...res1, threadId, threadRunId };
-    }
-    firstError = res1.error;
-    // Step 1: One same-thread repair turn naming the exact defect.
-    const repairSent = await createT3Port(params.client).sendThread({
-      threadId,
-      mode: "queue",
-      clientRequestId: `${params.baseClientRequestId}:repair`,
-      outputSchema: params.outputSchema,
-      message: buildBuilderRepairPrompt({ stageLabel: params.waitStage, defect: res1.error }),
-    });
-    threadRunId = repairSent.runId;
-    phase = "repair";
-    params.onProgress?.({
-      threadId,
-      ...(threadRunId ? { threadRunId } : {}),
-      recoveryPhase: "repair",
-      firstThreadId: firstThreadId ?? threadId,
-      firstError,
-    });
-  }
-
-  let repairDefect = firstError ?? "Previous builder turn produced invalid output.";
-  if (phase === "repair") {
-    if (!threadId) {
-      throw new Error(`Cannot wait on builder repair turn for '${params.waitStage}' without threadId.`);
-    }
-    const res2 = await waitAndValidate(threadId, threadRunId);
-    if (res2.ok) {
-      return { ...res2, threadId, threadRunId };
-    }
-    repairDefect = res2.error;
-    // Step 2: One fresh retry (fresh thread when projectId+capabilities are available, else fresh queued turn).
-    const retryCid = `${params.baseClientRequestId}:retry`;
-    const retryMessage = params.buildFreshRetryPrompt(repairDefect);
-    if (params.projectId && params.capabilities) {
-      const launched = await launchGuardedThread(params.client, params.capabilities, {
-        title: params.retryTitle,
-        projectId: params.projectId,
-        modelSelection: params.lock.roles.builder,
-        clientRequestId: retryCid,
-        runtimeMode: params.runtimeMode ?? "full-access",
-        workspaceStrategy: { type: "root" },
-        outputSchema: params.outputSchema,
-        message: retryMessage,
-      });
-      const retryThreadId = launched.threadId ?? "";
-      if (!retryThreadId) {
-        throw new Error(`t3_thread_launch for builder retry (${params.waitStage}) returned no threadId.`);
-      }
-      threadId = retryThreadId;
-      threadRunId = launched.runId;
-    } else {
-      const retrySent = await createT3Port(params.client).sendThread({
-        threadId,
+  const startTurn = async (target: BuilderTurnTarget, clientRequestId: string, message: string): Promise<AgentTurnRef> => {
+    if ("threadId" in target) {
+      const sent = await createT3Port(ctx.client).sendThread({
+        threadId: target.threadId,
         mode: "queue",
-        clientRequestId: retryCid,
+        clientRequestId,
         outputSchema: params.outputSchema,
-        message: retryMessage,
+        message,
       });
-      threadRunId = retrySent.runId;
+      return { threadId: target.threadId, threadRunId: sent.runId };
     }
-    phase = "retry";
-    params.onProgress?.({
-      threadId,
-      ...(threadRunId ? { threadRunId } : {}),
-      recoveryPhase: "retry",
-      firstThreadId: firstThreadId ?? threadId,
-      firstError,
+    const launched = await launchGuardedThread(ctx.client, target.capabilities, {
+      title: target.launchTitle,
+      projectId: target.projectId,
+      modelSelection: ctx.lock.roles.builder,
+      clientRequestId,
+      runtimeMode: ctx.runtimeMode ?? "full-access",
+      workspaceStrategy: { type: "root" },
+      outputSchema: params.outputSchema,
+      message,
     });
-  }
-
-  if (!threadId) {
-    throw new Error(`Cannot wait on builder fresh retry for '${params.waitStage}' without threadId.`);
-  }
-  const res3 = await waitAndValidate(threadId, threadRunId);
-  if (res3.ok) {
-    return { ...res3, threadId, threadRunId };
-  }
-
-  // Step 3: Resumable stop (NEVER a raw throw / unclassified_stage_error / run_failed).
-  const question = `Builder failed to produce valid committed output in stage '${params.waitStage}' after a same-thread repair turn and one fresh retry (${res3.error}). Inspect thread ${threadId} (initial thread ${firstThreadId ?? threadId}) and resume with \`fullsend resume ${params.runId}\`.`;
-  throw new BuilderInvalidOutputError({
-    stage: params.stage,
-    threadId,
-    firstThreadId: firstThreadId ?? threadId,
-    lastError: res3.error,
-    ...(firstError ? { firstError } : {}),
-    question,
+    if (!launched.threadId) throw new Error(target.noThreadError);
+    return { threadId: launched.threadId, threadRunId: launched.runId };
+  };
+  const result = await runAgentTurn({
+    client: ctx.client,
+    stage: params.waitStage,
+    wait: () => ({
+      failFastOnIdleMissingOutput: true,
+      timeoutMs: ctx.lock.roles.builder.timeoutMs,
+      ...(ctx.waitPollTimeoutMs !== undefined ? { pollCapMs: ctx.waitPollTimeoutMs } : {}),
+      stage: params.waitStage,
+    }),
+    idleNoOutputDefect: "Builder turn completed without submitting required structured output via t3_submit_output.",
+    dispatch: () => startTurn(params.initial, params.baseClientRequestId, params.buildMessage()),
+    validate: (waited) => {
+      const checked = validateBuilderTurnSubmission({
+        waited,
+        label: params.label,
+        repoRoot: ctx.repoRoot,
+        baseSha: ctx.baseSha,
+        baseBranch: params.baseBranch,
+        priorHeadSha: params.priorHeadSha,
+        expectedBranch: params.expectedBranch,
+      });
+      return checked.ok ? { ok: true, value: checked } : checked;
+    },
+    recovery: {
+      // One same-thread repair turn naming the exact defect.
+      repair: ({ threadId }, defect) =>
+        startTurn(
+          { threadId },
+          `${params.baseClientRequestId}:repair`,
+          buildBuilderRepairPrompt({ stageLabel: params.waitStage, defect }),
+        ),
+      // One fresh retry: a fresh thread when projectId+capabilities are available, else a fresh queued turn.
+      retry: ({ threadId }, defect) =>
+        startTurn(
+          ctx.projectId && ctx.capabilities
+            ? {
+                launchTitle: params.retryTitle,
+                projectId: ctx.projectId,
+                capabilities: ctx.capabilities,
+                noThreadError: `t3_thread_launch for builder retry (${params.waitStage}) returned no threadId.`,
+              }
+            : { threadId },
+          `${params.baseClientRequestId}:retry`,
+          params.buildMessage(defect),
+        ),
+      // Resumable stop (NEVER a raw throw / unclassified_stage_error / run_failed).
+      exhausted: ({ threadId, firstThreadId, lastError, firstError }) =>
+        new BuilderInvalidOutputError({
+          stage: params.stage,
+          threadId,
+          firstThreadId,
+          lastError,
+          ...(firstError ? { firstError } : {}),
+          question: `Builder failed to produce valid committed output in stage '${params.waitStage}' after a same-thread repair turn and one fresh retry (${lastError}). Inspect thread ${threadId} (initial thread ${firstThreadId}) and resume with \`fullsend resume ${ctx.runId}\`.`,
+        }),
+    },
+    resume: params.resume,
+    onProgress: params.onProgress,
   });
+  return { ...result.value, threadId: result.threadId, threadRunId: result.threadRunId };
 }
 
-async function runDefaultT3Build(ctx: BuildContext): Promise<BuildOutput> {
+export async function runDefaultT3Build(ctx: BuildContext): Promise<BuildOutput> {
   const requestText = readFileSync(ctx.requestPath, "utf8");
   const baseClientRequestId =
     ctx.resumedCycle && ctx.resumedCycle > 0
@@ -1139,44 +1070,28 @@ async function runDefaultT3Build(ctx: BuildContext): Promise<BuildOutput> {
     return promptLines.join("\n");
   };
 
-  const result = await executeBuilderTurnWithRecovery({
-    runId: ctx.runId,
+  const result = await executeBuilderTurnWithRecovery(ctx, {
     stage: "build",
     waitStage: "build",
     label: "builder",
-    client: ctx.client,
-    lock: ctx.lock,
-    capabilities: ctx.capabilities,
-    projectId: ctx.projectId,
-    runtimeMode: ctx.runtimeMode ?? "full-access",
-    waitPollTimeoutMs: ctx.waitPollTimeoutMs,
-    repoRoot: ctx.repoRoot,
-    baseSha: ctx.baseSha,
     baseBranch: ctx.baseBranch,
     baseClientRequestId,
     outputSchema: BUILD_OUTPUT_SCHEMA,
-    initialDispatch: async () => {
-      const launched = await launchGuardedThread(ctx.client, ctx.capabilities, {
-        title: `fullsend-build-${ctx.runId}`,
-        projectId: ctx.projectId,
-        modelSelection: ctx.lock.roles.builder,
-        clientRequestId: baseClientRequestId,
-        runtimeMode: ctx.runtimeMode ?? "full-access",
-        workspaceStrategy: { type: "root" },
-        outputSchema: BUILD_OUTPUT_SCHEMA,
-        message: buildPrompt(),
-      });
-      const tid = launched.threadId ?? "";
-      if (!tid) throw new Error("t3_thread_launch for builder returned no threadId.");
-      return { threadId: tid, threadRunId: launched.runId };
+    initial: {
+      launchTitle: `fullsend-build-${ctx.runId}`,
+      projectId: ctx.projectId,
+      capabilities: ctx.capabilities,
+      noThreadError: "t3_thread_launch for builder returned no threadId.",
     },
-    buildFreshRetryPrompt: (defect) => buildPrompt(defect),
+    buildMessage: buildPrompt,
     retryTitle: `fullsend-build-${ctx.runId}-retry`,
-    existingThreadId: ctx.existingThreadId,
-    existingThreadRunId: ctx.existingThreadRunId,
-    existingRecoveryPhase: ctx.existingRecoveryPhase,
-    existingFirstThreadId: ctx.existingFirstThreadId,
-    existingFirstError: ctx.existingFirstError,
+    resume: {
+      threadId: ctx.existingThreadId,
+      threadRunId: ctx.existingThreadRunId,
+      recoveryPhase: ctx.existingRecoveryPhase,
+      firstThreadId: ctx.existingFirstThreadId,
+      firstError: ctx.existingFirstError,
+    },
     onProgress: ctx.onThreadStarted,
   });
 
@@ -1191,7 +1106,7 @@ async function runDefaultT3Build(ctx: BuildContext): Promise<BuildOutput> {
   };
 }
 
-async function runDefaultT3Fix(ctx: PipelineFixContext): Promise<PipelineFixOutput> {
+export async function runDefaultT3Fix(ctx: PipelineFixContext): Promise<PipelineFixOutput> {
   const initialThreadId = ctx.existingThreadId ?? ctx.builderThreadId;
   if (!initialThreadId) {
     throw new Error(`Cannot run default T3 fix for stage '${ctx.stage}' without builderThreadId.`);
@@ -1239,41 +1154,25 @@ async function runDefaultT3Fix(ctx: PipelineFixContext): Promise<PipelineFixOutp
     return lines.join("\n");
   };
 
-  const result = await executeBuilderTurnWithRecovery({
-    runId: ctx.runId,
+  const result = await executeBuilderTurnWithRecovery(ctx, {
     stage: ctx.stage,
     waitStage: `fix:${ctx.stage}`,
     label: "fix",
-    client: ctx.client,
-    lock: ctx.lock,
-    capabilities: ctx.capabilities,
-    projectId: ctx.projectId,
-    runtimeMode: ctx.runtimeMode ?? "full-access",
-    waitPollTimeoutMs: ctx.waitPollTimeoutMs,
-    repoRoot: ctx.repoRoot,
-    baseSha: ctx.baseSha,
     baseBranch: ctx.baseBranch ?? "main",
     priorHeadSha: ctx.headSha,
     expectedBranch: ctx.branch,
     baseClientRequestId,
     outputSchema: FIX_OUTPUT_SCHEMA,
-    initialDispatch: async () => {
-      const sent = await createT3Port(ctx.client).sendThread({
-        threadId: initialThreadId,
-        mode: "queue",
-        clientRequestId: baseClientRequestId,
-        outputSchema: FIX_OUTPUT_SCHEMA,
-        message: buildFixPrompt(),
-      });
-      return { threadId: initialThreadId, threadRunId: sent.runId };
-    },
-    buildFreshRetryPrompt: (defect) => buildFixPrompt(defect),
+    initial: { threadId: initialThreadId },
+    buildMessage: buildFixPrompt,
     retryTitle: `fullsend-fix-${ctx.runId}-${ctx.stage}-${ctx.attempt}-retry`,
-    existingThreadId: ctx.existingThreadRunId ? initialThreadId : undefined,
-    existingThreadRunId: ctx.existingThreadRunId,
-    existingRecoveryPhase: ctx.existingRecoveryPhase,
-    existingFirstThreadId: ctx.existingFirstThreadId ?? initialThreadId,
-    existingFirstError: ctx.existingFirstError,
+    resume: {
+      threadId: ctx.existingThreadRunId ? initialThreadId : undefined,
+      threadRunId: ctx.existingThreadRunId,
+      recoveryPhase: ctx.existingRecoveryPhase,
+      firstThreadId: ctx.existingFirstThreadId ?? initialThreadId,
+      firstError: ctx.existingFirstError,
+    },
     onProgress: ctx.onDispatched,
   });
 
