@@ -2621,17 +2621,30 @@ class GateTests(unittest.TestCase):
             ),
             ['Totals.testTotal', 'TestTotals.testDiscount'],
         )
-        # Function-local TestCase alias must NOT leak into module scope.
+        # Function-local TestCase alias must NOT leak into module scope; rebinding to a plain class must
+        # clear TestCase status; platform-guarded `if` blocks MUST still be collected.
         self.assertEqual(
             gate_mod._extract_python_tests(
                 'import unittest\n'
                 'class LibraryBase: pass\n'
+                'Case = unittest.TestCase\n'
                 'Case = LibraryBase\n'
                 'class Connection(Case):\n    def testA(self): pass\n    def testB(self): pass\n'
                 'def helper():\n    Case = unittest.TestCase\n    return Case\n'
+                'if True:\n'
+                '    class Guarded(unittest.TestCase):\n        def testCond(self): pass\n'
                 'class Real(unittest.TestCase):\n    def testReal(self): pass\n'
             ),
-            ['Real.testReal'],
+            ['Guarded.testCond', 'Real.testReal'],
+        )
+        # Go TestMain setup helper must NOT consume a test budget slot.
+        self.assertEqual(
+            gate_mod._extract_go_tests(
+                'package p\nimport "testing"\n'
+                'func TestMain(m *testing.M) {}\n'
+                'func TestOne(t *testing.T) {}\n'
+            ),
+            ['TestOne'],
         )
         src_disc_wt = f.root / 'src_disc_wt'
         (src_disc_wt / 'src' / 'tests' / 'unit').mkdir(parents=True)
@@ -2793,19 +2806,29 @@ class GateTests(unittest.TestCase):
         self.assertTrue(gate_mod._is_cargo_manifest_test_file(nested_wt, 'sub/integration/regression.rs'))
         self.assertFalse(gate_mod._is_cargo_manifest_test_file(nested_wt, 'sub/shared.rs'))
         self.assertTrue(gate_mod._is_cargo_non_test_target_file(nested_wt, 'sub/shared.rs'))
-        # Cross-package dual-use: beta declaring `[lib] path = "../alpha/tests/shared.rs"` blocks whole-file overlay.
+        # Cross-package dual-use: beta declaring `[lib] path = "../alpha/tests/shared.rs"` blocks whole-file overlay
+        # AND accepts `cargo test -p beta --lib` with relative header `Running unittests ../alpha/tests/shared.rs`.
         xpkg_wt = f.root / 'xpkg_wt'
         (xpkg_wt / 'alpha' / 'src').mkdir(parents=True)
         (xpkg_wt / 'alpha' / 'tests').mkdir(parents=True)
         (xpkg_wt / 'beta').mkdir(parents=True)
         (xpkg_wt / 'Cargo.toml').write_text('[workspace]\nmembers = ["alpha", "beta"]\n')
         (xpkg_wt / 'alpha' / 'Cargo.toml').write_text('[package]\nname = "alpha"\nversion = "0.1.0"\n')
-        (xpkg_wt / 'alpha' / 'src' / 'lib.rs').write_text('pub fn a() {}\n')
-        (xpkg_wt / 'alpha' / 'tests' / 'shared.rs').write_text('pub fn value() -> i32 { 0 }\n#[test] fn reg() {}\n')
+        (xpkg_wt / 'alpha' / 'src' / 'lib.rs').write_text('#[path = "../tests/included.rs"] mod inc;\n')
+        (xpkg_wt / 'alpha' / 'tests' / 'included.rs').write_text('pub fn v() -> i32 { 0 }\n#[cfg(test)] mod t { #[test] fn ok() {} }\n')
+        (xpkg_wt / 'alpha' / 'tests' / 'shared.rs').write_text('pub fn value() -> i32 { 0 }\n#[cfg(test)] mod tests { #[test] fn verifies() {} }\n')
         (xpkg_wt / 'beta' / 'Cargo.toml').write_text(
             '[package]\nname = "beta"\nversion = "0.1.0"\n[lib]\nname = "beta"\npath = "../alpha/tests/shared.rs"\n'
         )
         self.assertTrue(gate_mod._is_cargo_non_test_target_file(xpkg_wt, 'alpha/tests/shared.rs'))
+        self.assertTrue(gate_mod._is_cargo_non_test_target_file(xpkg_wt, 'alpha/tests/included.rs'))
+        cargo_xpkg_ok = b'     Running unittests ../alpha/tests/shared.rs (target/debug/deps/beta-12345678)\n\nrunning 1 test\ntest tests::verifies ... ok\n'
+        self.assertIsNone(
+            gate_mod._verify_runner_test_outcome(
+                cargo_xpkg_ok, 'alpha/tests/shared.rs', 'tests::verifies', 'pass',
+                worktree=xpkg_wt, command=['cargo', 'test', '-p', 'beta', '--lib', 'tests::verifies', '--', '--exact'],
+            )
+        )
         # Implicit path-dependency workspace member (`[workspace]` + `alpha = { path = "alpha" }`) is accepted.
         imp_ws = f.root / 'imp_ws'
         (imp_ws / 'src').mkdir(parents=True)
