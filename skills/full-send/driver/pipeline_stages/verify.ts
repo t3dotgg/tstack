@@ -6,11 +6,11 @@ import { type CheckLoopHost, type CheckRunOutcome, hasResumedAfterSeq, runVerifi
 import { assertCommitLockedGradeResult, formatEffectiveRunnerCommand, GradeOracleDisagreementError, type Grader, type GradeRequest, type GradeResult, KeytoolGrader, mergeRawCasesWithPython, type OracleDisagreementReport, type OracleSpec, verifyRunnerShimOnCommit } from "../grader.ts";
 import { applyCategoryGeneralRulePolicy, computeCategoryStateBeforeSeq, type IntegrityRunRecord, parseJournalFile, replayJournal, sha256Bytes } from "../journal.ts";
 import type { LockFile } from "../lock.ts";
-import { computeIntegrityFlagContentHash, formatIntegrityScanFlagForBrief, type IntegrityScanFlag } from "../pipeline.ts";
+import { computeIntegrityFlagContentHash, formatIntegrityScanFlagForBrief, type IntegrityScanFlag, listExistingChangedFiles } from "../pipeline.ts";
 import { resolveEffectiveDiffBase } from "../pr.ts";
 import { buildGeneralRuleBuilderInstruction, CATEGORY_GENERAL_RULE_THRESHOLD, getIntegrityJudgeOutputSchema, type IntegrityRule, normalizeRuleIds, type PublicFixtureCase, validateIntegrityJudgeOutput } from "../schemas.ts";
 import { drawSeededInputCasesFromCommand, inferOracleLanguageFromPath, type KeyOracleSpec, repairOracleAuthorsForDisagreements, resolveOracleDisagreementsWithArbiter } from "../stages.ts";
-import { type CycleOutcome, isReviewRoundPendingFix, listExistingChangedFiles, type PipelineContext, type PipelineStage } from "./context.ts";
+import { type CycleOutcome, isReviewRoundPendingFix, type PipelineContext, type PipelineStage } from "./context.ts";
 
 function baseIntegrityFlagId(flagId: string): string {
   return flagId.replace(/-\d+$/u, "");

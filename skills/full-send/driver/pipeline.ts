@@ -19,7 +19,7 @@ import { DEFAULT_REVIEWER_MAX_ROUNDS, defaultLockPath, type LockFile, matchesPin
 import { ciMergeStage, reportStage } from "./pipeline_stages/ci_merge.ts";
 import {
   certifiedReviewBaseSha, CheckpointCrashError, type DurableFixParams, hasPendingCappedCleanup,
-  listExistingChangedFiles, type PipelineContext, type PipelineStage, ReviewFixVerificationStoppedError,
+  type PipelineContext, type PipelineStage, ReviewFixVerificationStoppedError,
 } from "./pipeline_stages/context.ts";
 import { earlyStages } from "./pipeline_stages/early.ts";
 import { prStage, reviewStage, runPrStage, runReviewForHead } from "./pipeline_stages/review_pr.ts";
@@ -496,6 +496,17 @@ function runGitZ(args: ReadonlyArray<string>, cwd: string): ReadonlyArray<string
  */
 function listChangedFiles(repoRoot: string, baseSha: string, headSha: string): ReadonlyArray<string> {
   return runGitZ(["diff", "--name-only", "-z", "--no-renames", "--no-relative", baseSha, headSha], repoRoot);
+}
+
+/**
+ * Changed files that still exist at `headSha` (excludes deleted files `D` so `keytool.py --files`
+ * never aborts on a path deleted by the candidate commit).
+ */
+export function listExistingChangedFiles(repoRoot: string, baseSha: string, headSha: string): ReadonlyArray<string> {
+  return runGitZ(
+    ["diff", "--name-only", "-z", "--no-renames", "--no-relative", "--diff-filter=ACMR", baseSha, headSha],
+    repoRoot,
+  );
 }
 
 /**

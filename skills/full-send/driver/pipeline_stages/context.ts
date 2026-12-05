@@ -5,8 +5,6 @@
  * focused module under `pipeline_stages/` and `runPipeline` stays ~150 lines.
  */
 
-import { existsSync } from "node:fs";
-import { join } from "node:path";
 import type { IssueFiler } from "../issue.ts";
 import type {
   GradeConfigRecord,
@@ -33,7 +31,6 @@ import type {
 import type { DriverOptions } from "../driver.ts";
 import type { fetchOriginBaseBranch, MergeMethod, MergeRunner, PrClient, PullRequestInfo } from "../pr.ts";
 import type { PreflightResult } from "../preflight.ts";
-import { runGitSync } from "../pipeline.ts";
 import type { ReviewerFinding } from "../schemas.ts";
 import type { McpToolCaller } from "../t3.ts";
 
@@ -59,12 +56,6 @@ export function hasPendingCappedCleanup(state: ReplayedRunState): boolean {
 
 export function isReviewRoundPendingFix(pf: PendingFixRecord): boolean {
   return pf.stage === "review" && pf.clientRequestId.includes(":fix:review:round-");
-}
-
-export function listExistingChangedFiles(repoRoot: string, baseSha: string, headSha: string): ReadonlyArray<string> {
-  const res = runGitSync(["diff", "--name-only", `${baseSha}..${headSha}`], repoRoot);
-  if (res.exitCode !== 0) return [];
-  return res.stdout.split(/\r?\n/u).map((s: string) => s.trim()).filter((rel: string) => rel.length > 0 && existsSync(join(repoRoot, rel)));
 }
 
 export function certifiedReviewBaseSha(state: ReplayedRunState, fallbackBaseSha: string): string {
