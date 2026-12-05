@@ -454,7 +454,6 @@ export function parsePendingRequestReadReply(raw: unknown): T3PendingRequestRead
 // --- Typed T3Port interface and factory ---
 
 export interface T3Port {
-  readonly rawClient: McpToolCaller;
   capabilities(args?: { readonly search?: string }): Promise<OrchestratorCapabilities>;
   createProject(args: { readonly title: string; readonly workspaceRoot: string }): Promise<CreatedT3Project>;
   deleteProject(args: { readonly projectId: string; readonly force?: boolean }): Promise<T3ProjectDeleteReply>;
@@ -510,7 +509,6 @@ export interface T3Port {
 
 export function createT3Port(client: McpToolCaller): T3Port {
   return {
-    rawClient: client,
     async capabilities(args) {
       return parseCapabilitiesReply(await client.callTool("orchestrator_capabilities", args ?? {}));
     },

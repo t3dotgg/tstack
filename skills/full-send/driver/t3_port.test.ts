@@ -61,9 +61,16 @@ describe("Step 3: typed T3 port boundary parsers against recorded fixtures", () 
     const listProj = loadFixture("t3_project_list");
     for (const ex of listProj.exchanges) {
       const sc = ex.response.structuredContent as Record<string, unknown>;
+      const rawProjects = sc.projects as ReadonlyArray<Record<string, unknown>>;
       const parsed = parseProjectListPageReply(sc, { strict: true });
       expect(parsed.hasExplicitNextCursor).toBe(true);
-      expect(parsed.projects.length).toBe((sc.projects as unknown[]).length);
+      expect(parsed.projects).toEqual(
+        rawProjects.map((p) => ({
+          id: String(p.id),
+          title: String(p.title),
+          workspaceRoot: String(p.workspaceRoot),
+        })),
+      );
       expect(parsed.nextCursor).toBe(sc.nextCursor as number | null);
     }
 
@@ -71,9 +78,18 @@ describe("Step 3: typed T3 port boundary parsers against recorded fixtures", () 
     const listThreads = loadFixture("t3_thread_list");
     for (const ex of listThreads.exchanges) {
       const sc = ex.response.structuredContent as Record<string, unknown>;
+      const rawThreads = sc.threads as ReadonlyArray<Record<string, unknown>>;
       const parsed = parseThreadListPageReply(sc);
       expect(parsed.hasThreadsArray).toBe(true);
-      expect(parsed.threads.length).toBe((sc.threads as unknown[]).length);
+      expect(parsed.threads).toEqual(
+        rawThreads.map((t) => ({
+          threadId: String(t.threadId),
+          projectId: String(t.projectId),
+          status: String(t.status),
+          title: String(t.title),
+          link: String(t.link),
+        })),
+      );
       expect(parsed.nextCursor).toBe(sc.nextCursor as number | null);
     }
 
@@ -117,11 +133,40 @@ describe("Step 3: typed T3 port boundary parsers against recorded fixtures", () 
       const sc = ex.response.structuredContent as Record<string, unknown>;
       const parsed = parseThreadReadReply(sc);
       const threadObj = sc.thread as Record<string, unknown>;
+      const rawItems = sc.items as ReadonlyArray<Record<string, unknown>>;
+      const rawRuns = sc.recentRuns as ReadonlyArray<Record<string, unknown>>;
       expect(parsed.thread?.threadId).toBe(String(threadObj.threadId));
       expect(parsed.threadStatus).toBe(String(threadObj.status));
       expect(parsed.pendingRequestCount).toBe(threadObj.pendingRequestCount as number);
-      expect(parsed.items.length).toBe((sc.items as unknown[]).length);
-      expect(parsed.recentRuns.length).toBe((sc.recentRuns as unknown[]).length);
+      expect(
+        parsed.items.map((it) => ({
+          itemId: it.itemId,
+          position: it.position,
+          kind: it.kind,
+          role: it.role,
+          text: it.text,
+          status: it.status,
+          requestId: it.requestId,
+        })),
+      ).toEqual(
+        rawItems.map((it) => ({
+          itemId: typeof it.itemId === "string" ? it.itemId : undefined,
+          position: typeof it.position === "number" ? it.position : undefined,
+          kind: typeof it.kind === "string" ? it.kind : undefined,
+          role: typeof it.role === "string" ? it.role : undefined,
+          text: typeof it.text === "string" ? it.text : undefined,
+          status: typeof it.status === "string" ? it.status : undefined,
+          requestId: typeof it.requestId === "string" ? it.requestId : undefined,
+        })),
+      );
+      expect(parsed.recentRuns).toEqual(
+        rawRuns.map((r) => ({
+          runId: String(r.runId),
+          status: String(r.status),
+          ordinal: r.ordinal as number,
+          ...(typeof r.clientRequestId === "string" ? { clientRequestId: r.clientRequestId } : {}),
+        })),
+      );
       expect(parsed.hasMore).toBe(sc.hasMore === true);
     }
 
