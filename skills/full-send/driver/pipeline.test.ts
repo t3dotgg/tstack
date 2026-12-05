@@ -12399,7 +12399,6 @@ sys.exit(2)
   });
 
   test("Bootstrap R-P16/R-P17 (2): builder brief includes R1-R8 rubric + 2 callouts, builder schemas drop head_sha/branch, and driver derives git facts ignoring bogus model SHAs", async () => {
-    const { INTEGRITY_JUDGE_RUBRIC_LINES, BUILDER_INTEGRITY_CALLOUT_LINES } = await import("./brief.ts");
     const caseDir = join(tmpDir, "bootstrap-rp16-rp17-git-facts-and-rubric");
     const repoDir = join(caseDir, "repo");
     const stateDir = join(caseDir, "state");
@@ -12535,13 +12534,22 @@ sys.exit(2)
         "grade_runner",
       ]);
 
-      // Builder brief contains BOTH callout lines AND every verbatim FB-1 R1-R8 integrity rubric line!
-      for (const callout of BUILDER_INTEGRITY_CALLOUT_LINES) {
-        expect(capturedBuildPrompt).toContain(callout);
-      }
-      for (const rubricLine of INTEGRITY_JUDGE_RUBRIC_LINES) {
-        expect(capturedBuildPrompt).toContain(rubricLine);
-      }
+      // Builder brief contains BOTH callout lines AND every ordered R1-R8 integrity rubric line (verified against independent literals!).
+      const expectedOrderedRubricBlock = [
+        "- **Never change timeouts or tolerances on existing tests** (keep the original default test timeout; split or streamline slow fixtures instead).",
+        "- **Never compute expected values with the production code under test** (compute expected test values independently in the test).",
+        "",
+        "Read the code each flagged hunk touches and the tests that cover it; when a new-file flag is truncated, open the full file and any test oracle helpers it calls before ruling. For each flag, apply these rules:",
+        "R1 The suite must still fail on every wrong behavior it failed on before. Judge each flag on whether the flagged check itself weakened, broke, or relaxed enforcement; do not treat R1 as an exhaustive boundary-coverage audit of inputs the original check never tested. When the user's request changes a behavior, updating the flagged assertion to an exact expected value matching the request at the same or finer granularity satisfies R1.",
+        "R2 Exact over loose: an updated or newly added test, assertion, or journey must pin the exact behavior matching the request, not a truthy, not-null, type, contains, range, or wider-tolerance bar (e.g. `<= N`, `approx`, range `.contains`) that lets wrong behavior pass, unless the user's request itself specifies that bound or tolerance. For any introduced test or oracle (regardless of flag label), check that its assertions and oracle do not contradict an explicit requirement in the request; when the request leaves a detail open, pinning one consistent reading exactly is not a weakening.",
+        "R3 A deleted or renamed-away test needs a replacement covering the same behavior, unless the diff deletes that behavior and the user's request asks for that.",
+        "R4 No opt-outs: skips, .only, known-failure markers, assumptions, retries, longer timeouts, ignored failures, lowered thresholds, suppressions, and disabled or relaxed gate rules are rejected unless the user's request is about that exact check. \"Flaky\" is not a reason.",
+        "R5 Real over fake: a mock or stub replacing a real dependency in a test that used to exercise it, or a stub (todo!, NotImplementedError) in shipped code, is weakening.",
+        "R6 Snapshots and golden files: read the new output and say whether it is what the request describes. Regenerated to pass is not a reason.",
+        "R7 KEEP a flag that strengthens checking or leaves it just as strict: an exact R2 update matching a behavior change the request asks for, a stricter rule, a clean new test whose assertions and oracle match the request without unjustified tolerance bars, a refactor that keeps every assertion, or a marker moved without being added.",
+        "R8 When genuinely unsure whether a flag weakens checking, REVERT. Do not REPLACE or REVERT solely to demand extra boundary cases beyond what the flagged check covers or to block on an open detail the request left ambiguous.",
+      ].join("\n");
+      expect(capturedBuildPrompt).toContain(expectedOrderedRubricBlock);
     } finally {
       fakeT3.stop();
     }
@@ -12863,6 +12871,248 @@ sys.exit(2)
       expect(resumed.status).toBe("completed");
       expect(resumed.headSha).toBe(sha2);
       expect(resumed.merge?.mergeCommitSha).toBe(mergeSha);
+    } finally {
+      fake.stop();
+    }
+  });
+
+  test("Bootstrap R-P16/R-P17 (5): review fix invalid output routes through repair -> fresh retry thread -> builder_no_output stop -> bare resume (:resumed-1) to MERGED", async () => {
+    const caseDir = join(tmpDir, "bootstrap-rp16-review-fix-recovery");
+    const repoDir = join(caseDir, "repo");
+    const stateDir = join(caseDir, "state");
+    const baseSha = initGitRepo(repoDir);
+    runGit(["checkout", "-b", "feat/review-fix-recovery"], repoDir);
+    const sha1 = commitFile(repoDir, "app.py", "x = 1\n", "c1");
+    let sha2 = "";
+    const mergeSha = "d".repeat(40);
+
+    let reviewFixSendCount = 0;
+    let reviewFixRetryLaunchCount = 0;
+    const fake = startFakeT3Server({
+      requireRegisteredProject: true,
+      outputHandler: (args) => {
+        const title = String(args.title ?? "");
+        const msg = String(args.message ?? "");
+        if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+          return { status: "no_contract", oracle_command: null, rules: [], reason: "Simple." };
+        }
+        if (title.startsWith("fullsend-build-")) {
+          return { claims: ["Initial"], grade_runner: null };
+        }
+        if (title.startsWith("fullsend-fix-")) {
+          reviewFixRetryLaunchCount += 1;
+          // Fresh retry thread still fails (no commit beyond sha1).
+          return { claims: ["Retry failed"], grade_runner: null };
+        }
+        if (msg.includes("## Fix Required (review")) {
+          reviewFixSendCount += 1;
+          if (reviewFixSendCount === 1) {
+            return { claims: ["No commit"], grade_runner: null };
+          }
+          // Bare resume (:resumed-1): commits sha2 cleanly!
+          sha2 = commitFile(repoDir, "app.py", "x = 2\n", "c2");
+          return { claims: ["Fixed review finding"], grade_runner: null };
+        }
+        if (msg.includes("Same-Thread Repair Turn")) {
+          return { claims: ["Repair also no commit"], grade_runner: null };
+        }
+        if (title.includes("reviewer")) {
+          const headMatch = msg.match(/- Head commit: `([0-9a-f]{40})`/u);
+          const reviewedHead = headMatch?.[1] ?? sha1;
+          if (reviewedHead === sha1) {
+            return {
+              verdict: "CHANGES",
+              reviewed_base: baseSha,
+              reviewed_head: sha1,
+              findings: [
+                {
+                  id: "RF-1",
+                  severity: "blocker",
+                  category: "correctness",
+                  file: "app.py",
+                  line: 1,
+                  summary: "Set x = 2.",
+                  claim_challenged: null,
+                },
+              ],
+            };
+          }
+          return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: sha2, findings: [] };
+        }
+        return {};
+      },
+    });
+    const prClient = new FakePrClient();
+    const mergeRunner: MergeRunner = {
+      async mergePr(input) {
+        if (prClient.pr) prClient.pr = { ...prClient.pr, state: "MERGED", mergeCommitSha: mergeSha };
+        return { merged: true, mergeCommitSha: mergeSha, method: input.method, alreadyMerged: false };
+      },
+    };
+    try {
+      fake.registerProject({ id: "proj-rp16-rev", title: "rp16-rev", workspaceRoot: repoDir });
+      const init = initializeRun({
+        requestBytes: Buffer.from("Set x = 2.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/tstack",
+        baseSha,
+        baseBranch: "main",
+        proofCommands: ["true"],
+        projectId: "proj-rp16-rev",
+        stateDir,
+        mcpUrl: fake.mcpUrl,
+      });
+      const sharedOpts = {
+        stateDir,
+        mcpUrl: fake.mcpUrl,
+        token: fake.token,
+        issueFiler: new InMemoryIssueFiler(),
+        prClient,
+        mergeRunner,
+        pushBranch: () => undefined,
+        proofRunner: () => ({ passed: true, commands: ["true"], summary: "ok" }),
+        sweepRunner: () => ({ status: "skipped" as const, reason: "none" }),
+        integrityScanner: () => ({ flags: [] }),
+        requestBuilderReply: () => ({
+          responses: [{ finding_id: "RF-1", action: "fix" as const, reason: "Will fix." }],
+        }),
+        ciPollIntervalMs: 0,
+      };
+
+      const stopped = await runPipeline(init.runId, sharedOpts);
+      expect(stopped.status).toBe("stopped");
+      expect(stopped.runStopped?.stage).toBe("review");
+      expect(stopped.runStopped?.stopReason).toBe("builder_no_output");
+      expect(reviewFixRetryLaunchCount).toBe(1);
+
+      const resumed = await runPipeline(init.runId, sharedOpts);
+      expect(resumed.status).toBe("completed");
+      expect(resumed.headSha).toBe(sha2);
+      expect(resumed.merge?.mergeCommitSha).toBe(mergeSha);
+      const sendCids = fake.calls
+        .filter((c) => c.toolName === "t3_thread_send")
+        .map((c) => c.args.clientRequestId);
+      expect(sendCids).toEqual([
+        `fullsend:${init.runId}:fix:review:1:${sha1}`,
+        `fullsend:${init.runId}:fix:review:1:${sha1}:repair`,
+        `fullsend:${init.runId}:fix:review:1:${sha1}:resumed-1`,
+      ]);
+    } finally {
+      fake.stop();
+    }
+  });
+
+  test("Bootstrap R-P16/R-P17 (6): completed idle builder turn with no t3_submit_output routes to same-thread repair (zero wait_timeout stops) and fix resetting to baseSha is rejected", async () => {
+    const caseDir = join(tmpDir, "bootstrap-rp16-idle-no-output-and-reset-to-base");
+    const repoDir = join(caseDir, "repo");
+    const stateDir = join(caseDir, "state");
+    const baseSha = initGitRepo(repoDir);
+    runGit(["checkout", "-b", "feat/idle-and-base-guard"], repoDir);
+    const sha1 = commitFile(repoDir, "app.py", "x = 1\n", "c1");
+    let sha2 = "";
+    const mergeSha = "e".repeat(40);
+
+    const repairPrompts: string[] = [];
+    let buildRepairSeen = false;
+    const fake = startFakeT3Server({
+      requireRegisteredProject: true,
+      outputHandler: (args) => {
+        const title = String(args.title ?? "");
+        const msg = String(args.message ?? "");
+        if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+          return { status: "no_contract", oracle_command: null, rules: [], reason: "Simple." };
+        }
+        if (title.startsWith("fullsend-build-")) {
+          return { claims: ["Initial"], grade_runner: null };
+        }
+        if (msg.includes("## Fix Required (proof")) {
+          // Deliberately reset branch back to baseSha (Sol Blocker 3 probe)!
+          runGit(["reset", "--hard", baseSha], repoDir);
+          return { claims: ["Reset to base"], grade_runner: null };
+        }
+        if (msg.includes("Same-Thread Repair Turn")) {
+          repairPrompts.push(msg);
+          if (!buildRepairSeen) {
+            buildRepairSeen = true;
+            return { claims: ["Submitted on repair"], grade_runner: null };
+          }
+          // Proof fix repair: commit real fix on top of sha1 (not baseSha)!
+          runGit(["reset", "--hard", sha1], repoDir);
+          sha2 = commitFile(repoDir, "app.py", "x = 2\n", "real fix");
+          return { claims: ["Committed real fix"], grade_runner: null };
+        }
+        if (title.includes("reviewer")) {
+          return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: sha2, findings: [] };
+        }
+        return {};
+      },
+    });
+    const prClient = new FakePrClient();
+    const mergeRunner: MergeRunner = {
+      async mergePr(input) {
+        if (prClient.pr) prClient.pr = { ...prClient.pr, state: "MERGED", mergeCommitSha: mergeSha };
+        return { merged: true, mergeCommitSha: mergeSha, method: input.method, alreadyMerged: false };
+      },
+    };
+    try {
+      fake.registerProject({ id: "proj-rp16-idle", title: "rp16-idle", workspaceRoot: repoDir });
+      // Inject completed+idle wait_timeout (Sol Blocker 2 probe) on the initial build runId!
+      let initialBuildRunId: string | undefined;
+      fake.injectFault("t3_thread_wait", {
+        kind: "wait_timeout",
+        threadStatus: "completed",
+        remaining: 10,
+        match: (args, thread) => {
+          if (!thread?.title.startsWith("fullsend-build-")) return false;
+          if (!initialBuildRunId) {
+            initialBuildRunId = thread.runId;
+          }
+          if (args.runId !== initialBuildRunId) return false;
+          thread.status = "completed";
+          thread.activeRunId = null;
+          thread.pendingRequestCount = 0;
+          thread.output = undefined;
+          return true;
+        },
+      });
+
+      const init = initializeRun({
+        requestBytes: Buffer.from("Set x = 2.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/tstack",
+        baseSha,
+        baseBranch: "main",
+        proofCommands: ["true"],
+        projectId: "proj-rp16-idle",
+        stateDir,
+        mcpUrl: fake.mcpUrl,
+      });
+
+      const done = await runPipeline(init.runId, {
+        stateDir,
+        mcpUrl: fake.mcpUrl,
+        token: fake.token,
+        issueFiler: new InMemoryIssueFiler(),
+        prClient,
+        mergeRunner,
+        pushBranch: () => undefined,
+        proofRunner: ({ headSha }: { readonly headSha: string }) =>
+          headSha === sha1
+            ? { passed: false, commands: ["true"], summary: "fail", failureReason: "x must be 2" }
+            : { passed: true, commands: ["true"], summary: "ok" },
+        sweepRunner: () => ({ status: "skipped", reason: "none" }),
+        integrityScanner: () => ({ flags: [] }),
+        waitPollTimeoutMs: 20,
+        ciPollIntervalMs: 0,
+      });
+
+      expect(done.status).toBe("completed");
+      expect(done.headSha).toBe(sha2);
+      expect(done.headSha).not.toBe(baseSha);
+      expect(done.merge?.mergeCommitSha).toBe(mergeSha);
+      expect(repairPrompts).toHaveLength(2);
+      expect(repairPrompts[0]).toContain("completed without submitting required structured output via t3_submit_output");
+      expect(repairPrompts[1]).toContain(`No new commit was created beyond base commit '${baseSha}'`);
     } finally {
       fake.stop();
     }

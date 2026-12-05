@@ -734,7 +734,6 @@ function deriveBuilderGitFacts(params: {
   readonly baseBranch: string;
   readonly priorHeadSha?: string;
   readonly expectedBranch?: string;
-  readonly requireAdvanceFromBase?: boolean;
 }): { readonly ok: true; readonly headSha: string; readonly branch: string } | { readonly ok: false; readonly errors: string[] } {
   const errors: string[] = [];
   const headRes = runGitSync(["rev-parse", "--verify", "HEAD^{commit}"], params.repoRoot);
@@ -777,7 +776,7 @@ function deriveBuilderGitFacts(params: {
     if (ancestorRes.exitCode !== 0) {
       errors.push(`Current git HEAD '${headSha}' does not descend from base commit '${params.baseSha}'.`);
     }
-    if (params.requireAdvanceFromBase && headSha === params.baseSha) {
+    if (headSha === params.baseSha) {
       errors.push(
         `No new commit was created beyond base commit '${params.baseSha}'; commit your changes on your feature branch before submitting.`,
       );
@@ -802,7 +801,6 @@ function validateBuilderTurnSubmission(params: {
   readonly baseBranch: string;
   readonly priorHeadSha?: string;
   readonly expectedBranch?: string;
-  readonly requireAdvanceFromBase?: boolean;
 }):
   | {
       readonly ok: true;
@@ -845,7 +843,6 @@ function validateBuilderTurnSubmission(params: {
     baseBranch: params.baseBranch,
     priorHeadSha: params.priorHeadSha,
     expectedBranch: params.expectedBranch,
-    requireAdvanceFromBase: params.requireAdvanceFromBase,
   });
   if (!gitFacts.ok) {
     errors.push(...gitFacts.errors);
@@ -895,7 +892,6 @@ async function executeBuilderTurnWithRecovery(params: {
   readonly baseBranch: string;
   readonly priorHeadSha?: string;
   readonly expectedBranch?: string;
-  readonly requireAdvanceFromBase?: boolean;
   readonly baseClientRequestId: string;
   readonly outputSchema: Record<string, unknown>;
   readonly initialDispatch: () => Promise<{ readonly threadId: string; readonly threadRunId?: string }>;
@@ -922,14 +918,26 @@ async function executeBuilderTurnWithRecovery(params: {
   let firstError = params.existingFirstError;
 
   const waitAndValidate = async (tid: string, rid: string | undefined) => {
-    const waited = await waitWithStallDetection(params.client, {
-      threadId: tid,
-      runId: rid,
-      untilOutput: true,
-      timeoutMs: params.lock.roles.builder.timeoutMs,
-      ...(params.waitPollTimeoutMs !== undefined ? { pollCapMs: params.waitPollTimeoutMs } : {}),
-      stage: params.waitStage,
-    });
+    let waited: Record<string, unknown>;
+    try {
+      waited = await waitWithStallDetection(params.client, {
+        threadId: tid,
+        runId: rid,
+        untilOutput: true,
+        failFastOnIdleMissingOutput: true,
+        timeoutMs: params.lock.roles.builder.timeoutMs,
+        ...(params.waitPollTimeoutMs !== undefined ? { pollCapMs: params.waitPollTimeoutMs } : {}),
+        stage: params.waitStage,
+      });
+    } catch (waitErr) {
+      if (waitErr instanceof ThreadStalledError && waitErr.idleMissingOutput === true) {
+        return {
+          ok: false as const,
+          error: "Builder turn completed without submitting required structured output via t3_submit_output.",
+        };
+      }
+      throw waitErr;
+    }
     return validateBuilderTurnSubmission({
       waited,
       label: params.label,
@@ -938,7 +946,6 @@ async function executeBuilderTurnWithRecovery(params: {
       baseBranch: params.baseBranch,
       priorHeadSha: params.priorHeadSha,
       expectedBranch: params.expectedBranch,
-      requireAdvanceFromBase: params.requireAdvanceFromBase,
     });
   };
 
@@ -1117,7 +1124,6 @@ async function runDefaultT3Build(ctx: BuildContext): Promise<BuildOutput> {
     repoRoot: ctx.repoRoot,
     baseSha: ctx.baseSha,
     baseBranch: ctx.baseBranch,
-    requireAdvanceFromBase: true,
     baseClientRequestId,
     outputSchema: BUILD_OUTPUT_SCHEMA,
     initialDispatch: async () => {
@@ -2550,14 +2556,21 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       readonly headSha: string;
       readonly branch: string;
       readonly baseBranch: string;
+      readonly baseShaOverride?: string;
       readonly feedback: string;
       readonly failedRuleIds?: ReadonlyArray<string>;
+      readonly findings?: ReadonlyArray<ReviewerFinding>;
       readonly failingChecks?: ReadonlyArray<string>;
       readonly existingPending?: PendingFixRecord;
-    }): Promise<{ readonly newHeadSha: string; readonly claims?: ReadonlyArray<string> }> => {
+      readonly allowUnchangedHeadReturn?: boolean;
+    }): Promise<{
+      readonly newHeadSha: string;
+      readonly claims?: ReadonlyArray<string>;
+      readonly unchanged?: boolean;
+    }> => {
       const state = replayJournal(runPaths.journalPath).state;
       const repoRoot = state.repoRoot!;
-      const baseSha = state.baseSha!;
+      const baseSha = params.baseShaOverride ?? state.baseSha!;
       const builderThreadId = state.build?.threadId;
       const { client, preflight } = await ensureMcp(params.stage);
       const lock = preflight.lock!;
@@ -2579,14 +2592,17 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         });
       }
 
-      const fixBuilderNoOutputResumptions = state.stopResumptions.filter(
-        (r) => r.stopReason === "builder_no_output" && r.stage === params.stage && r.recordedSeq >= (params.existingPending?.startedSeq ?? 0),
-      ).length;
+      const fixNoOutputResumptions = state.stopResumptions.filter(
+        (r) =>
+          r.stopReason === "builder_no_output" &&
+          r.stage === params.stage &&
+          r.recordedSeq >= (params.existingPending?.startedSeq ?? 0),
+      );
+      const fixBuilderNoOutputResumptions = fixNoOutputResumptions.length;
+      const latestFixNoOutputResume = fixNoOutputResumptions.at(-1);
       const fixResumedFromBuilderNoOutput =
-        fixBuilderNoOutputResumptions > 0 &&
-        priorStoppedBeforeResume?.stopReason === "builder_no_output" &&
-        priorStoppedBeforeResume.stage === params.stage &&
-        params.existingPending?.threadId === priorStoppedBeforeResume.threadId;
+        latestFixNoOutputResume !== undefined &&
+        (params.existingPending?.lastProgressSeq ?? 0) < latestFixNoOutputResume.recordedSeq;
 
       const fixed = await fixRunner({
         runId,
@@ -2622,12 +2638,16 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         },
         feedback: params.feedback,
         ...(params.failedRuleIds ? { failedRuleIds: params.failedRuleIds } : {}),
+        ...(params.findings ? { findings: params.findings } : {}),
         ...(params.failingChecks ? { failingChecks: params.failingChecks } : {}),
         client,
         lock,
       });
 
       if (!FULL_SHA_RE.test(fixed.headSha) || fixed.headSha === params.headSha) {
+        if (params.allowUnchangedHeadReturn) {
+          return { newHeadSha: params.headSha, unchanged: true };
+        }
         throw new Error(`Fix runner for ${params.stage} must advance headSha from '${params.headSha}'.`);
       }
 
@@ -2678,7 +2698,12 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         const state = replayJournal(runPaths.journalPath).state;
 
         // If a fix for proof/grade/sweep/integrity was interrupted by a stall or crash, resume THAT fix first!
-        if (state.pendingFix && state.pendingFix.stage !== "ci_wait" && state.pendingFix.stage !== "merge") {
+        if (
+          state.pendingFix &&
+          state.pendingFix.stage !== "ci_wait" &&
+          state.pendingFix.stage !== "merge" &&
+          state.pendingFix.stage !== "review"
+        ) {
           const pf = state.pendingFix;
           currentStage = pf.stage;
           const resumed = await executeDurableFix({
@@ -3992,33 +4017,34 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           sleep: opts.sleepMsFn,
           runtimeMode: opts.checkerRuntimeMode,
           onFix: async (fixCtx) => {
-            const fixed = await fixRunner({
-              runId,
+            const latestBeforeReviewFix = replayJournal(runPaths.journalPath).state;
+            const existingReviewPending =
+              latestBeforeReviewFix.pendingFix?.stage === "review" &&
+              latestBeforeReviewFix.pendingFix.attempt === fixCtx.round &&
+              latestBeforeReviewFix.pendingFix.headSha === fixCtx.headSha
+                ? latestBeforeReviewFix.pendingFix
+                : undefined;
+            const fixed = await executeDurableFix({
               stage: "review",
               attempt: fixCtx.round,
-              repoRoot: state.repoRoot!,
-              baseSha: fixCtx.baseSha,
               headSha: fixCtx.headSha,
               branch,
-              builderThreadId: state.build?.threadId,
-              ...(state.keyStage?.lockedSpec ? { lockedKeySpec: state.keyStage.lockedSpec } : {}),
-              findings: fixCtx.reviewOutput.findings,
+              baseBranch,
+              baseShaOverride: fixCtx.baseSha,
               feedback: buildReviewFixFeedback(fixCtx),
-              client,
-              lock,
+              findings: fixCtx.reviewOutput.findings,
+              existingPending: existingReviewPending,
+              allowUnchangedHeadReturn: true,
             });
-            if (!FULL_SHA_RE.test(fixed.headSha) || fixed.headSha === fixCtx.headSha) {
+            if (fixed.unchanged || !FULL_SHA_RE.test(fixed.newHeadSha) || fixed.newHeadSha === fixCtx.headSha) {
               return { proofPassed: false, headSha: fixCtx.headSha, failureReason: "Fix did not advance headSha." };
             }
-            append("build_completed", "build", `${runId}:build:fix-review-${fixCtx.round}`, {
-              headSha: fixed.headSha,
+            const recheck = await runVerificationCycle(
+              fixed.newHeadSha,
               branch,
               baseBranch,
-              ...(state.build?.threadId ? { threadId: state.build.threadId } : {}),
-              ...(fixed.claims ? { claims: fixed.claims } : {}),
-              ...(fixed.gradeRunner ? { gradeRunner: fixed.gradeRunner } : {}),
-            });
-            const recheck = await runVerificationCycle(fixed.headSha, branch, baseBranch, fixed.claims ?? updatedClaims);
+              fixed.claims ?? updatedClaims,
+            );
             currentStage = "review";
             if (!recheck.ok) {
               // S3: Preserve the underlying verification Stop (proof/grade/sweep/integrity) instead of
@@ -4565,10 +4591,10 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         const buildNoOutputResumptions = replay.state.stopResumptions.filter(
           (r) => r.stage === "build" && r.stopReason === "builder_no_output",
         ).length;
+        const progressResumedCycle =
+          typeof inFlightBuildProgress?.resumedCycle === "number" ? inFlightBuildProgress.resumedCycle : 0;
         const buildResumedFromNoOutput =
-          buildNoOutputResumptions > 0 &&
-          priorStoppedBeforeResume?.stage === "build" &&
-          priorStoppedBeforeResume.stopReason === "builder_no_output";
+          buildNoOutputResumptions > 0 && progressResumedCycle < buildNoOutputResumptions;
         const rawExistingThreadId =
           typeof inFlightBuildProgress?.threadId === "string"
             ? inFlightBuildProgress.threadId
@@ -4664,6 +4690,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
               ...(recoveryPhase ? { recoveryPhase } : {}),
               ...(firstThreadId ? { firstThreadId } : {}),
               ...(firstError ? { firstError } : {}),
+              ...(buildNoOutputResumptions > 0 ? { resumedCycle: buildNoOutputResumptions } : {}),
             });
           },
         });

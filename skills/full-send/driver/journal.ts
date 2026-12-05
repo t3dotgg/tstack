@@ -649,6 +649,7 @@ export interface PendingFixRecord {
   readonly recoveryPhase?: "initial" | "repair" | "retry";
   readonly firstThreadId?: string;
   readonly firstError?: string;
+  readonly lastProgressSeq?: number;
   readonly startedSeq: number;
 }
 
@@ -2105,6 +2106,7 @@ export function replayJournal(journalPath: string): ReplayResult {
             ...(phase ? { recoveryPhase: phase } : {}),
             ...(typeof p.firstThreadId === "string" && p.firstThreadId ? { firstThreadId: p.firstThreadId } : {}),
             ...(typeof p.firstError === "string" && p.firstError ? { firstError: p.firstError } : {}),
+            lastProgressSeq: entry.seq,
           };
         }
         break;
