@@ -5057,7 +5057,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
               policyNote: string,
               checks: ReadonlyArray<{ readonly name: string; readonly status: string; readonly conclusion?: string | null; readonly url?: string }>,
               failingChecks: ReadonlyArray<string>,
-            ): { readonly ok: false; readonly stoppedState: RunState } => {
+            ): { readonly ok: false; readonly stoppedState: ReplayedRunState } => {
               const attempt = replayJournal(runPaths.journalPath).state.ciChecks.length + 1;
               append("ci_check_recorded", "ci_wait", `${runId}:ci:${attempt}`, {
                 attempt,

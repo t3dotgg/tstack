@@ -57,6 +57,43 @@ jobs:
       - name: T3 MCP contract tests
         run: bun test skills/full-send/driver/t3_contract.test.ts
 
+  driver-typecheck:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.5"
+      - name: Install pinned typecheck devDependencies
+        run: bun install --frozen-lockfile
+      - name: Strict TypeScript check
+        run: bun run typecheck
+
+  driver-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.13"
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.5"
+      - name: Fetch pinned scan.py and keytool.py
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/scan.py" \
+            "https://raw.githubusercontent.com/BrettHamlin/b-stack/$SCAN_COMMIT/skills/test-integrity/scan.py"
+          echo "$SCAN_SHA256  $RUNNER_TEMP/scan.py" | sha256sum -c -
+          echo "TSTACK_TEST_INTEGRITY_SCAN=$RUNNER_TEMP/scan.py" >> "$GITHUB_ENV"
+          curl -fsSL -o "$RUNNER_TEMP/keytool.py" \
+            "https://raw.githubusercontent.com/BrettHamlin/b-stack/$KEYTOOL_COMMIT/skills/answer-key/keytool.py"
+          echo "$KEYTOOL_SHA256  $RUNNER_TEMP/keytool.py" | sha256sum -c -
+          echo "TSTACK_ANSWER_KEY_TOOL=$RUNNER_TEMP/keytool.py" >> "$GITHUB_ENV"
+      - name: Full driver test suite (all 10 test files)
+        run: bun test skills/full-send/driver/
+
   driver-canary:
     runs-on: ubuntu-24.04
     timeout-minutes: 10

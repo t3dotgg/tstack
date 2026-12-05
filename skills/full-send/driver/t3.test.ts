@@ -440,7 +440,7 @@ describe("full-send driver T3 client (offline)", () => {
         markNotifArrived = resolve;
       });
 
-      const customFetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const customFetch = (async (_input: string | URL | Request, init?: RequestInit) => {
         const rpc = JSON.parse(String(init?.body ?? "{}")) as { id?: number; method: string };
         if (rpc.method === "initialize") {
           initCount += 1;
@@ -488,7 +488,7 @@ describe("full-send driver T3 client (offline)", () => {
       let initCount = 0;
       let notifAttempts = 0;
       const seenSessionIds: Array<string | null> = [];
-      const customFetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const customFetch = (async (_input: string | URL | Request, init?: RequestInit) => {
         const rpc = JSON.parse(String(init?.body ?? "{}")) as { id?: number; method: string };
         const hdrs = (init?.headers ?? {}) as Record<string, string>;
         if (rpc.method === "initialize") {

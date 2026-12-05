@@ -3089,7 +3089,7 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
                 pollCapMs: 50,
                 noProgressTimeoutMs: 60,
                 wallTimeoutMs: 200,
-                initialWaitStartedAtMs: 89_000,
+                initialWaitStartMs: 89_000,
                 initialLastProgressAtMs: 89_000,
                 now: () => 89_070,
               },

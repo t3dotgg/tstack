@@ -1455,14 +1455,14 @@ function parseStoredRunnerDescriptor(raw: unknown): RunnerDescriptor | undefined
   if (raw === undefined || raw === null) return undefined;
   const errors: string[] = [];
   const parsed = validateRunnerDescriptor(raw, "runner", errors);
-  return errors.length === 0 ? parsed : undefined;
+  return errors.length === 0 && parsed !== null ? parsed : undefined;
 }
 
 function parseStoredEntryPoint(raw: unknown): EntryPointSpec | undefined {
   if (raw === undefined || raw === null) return undefined;
   const errors: string[] = [];
   const parsed = validateEntryPointSpec(raw, "entryPoint", errors);
-  return errors.length === 0 ? parsed : undefined;
+  return errors.length === 0 && parsed !== null ? parsed : undefined;
 }
 
 function parseStoredPublicFixtures(raw: unknown): PublicFixtureCase[] | undefined {

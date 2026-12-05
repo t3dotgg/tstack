@@ -424,7 +424,7 @@ describe("T3 MCP real-traffic contract tests", () => {
 
     expect(manifest.schemaVersion).toBe(1);
     expect(manifest.t3ServerVersion).toBe(handshakeInfo.version);
-    expect(manifest.mcpProtocolVersion).toBe(initHandshake.response.protocolVersion);
+    expect(manifest.mcpProtocolVersion).toBe(initHandshake.response.protocolVersion as string);
     expect(manifest.tools).toEqual(EXPECTED_FIXTURE_TOOLS);
 
     const diskFiles = readdirSync(FIXTURE_DIR).sort();

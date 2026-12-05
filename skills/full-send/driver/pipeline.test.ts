@@ -14,7 +14,7 @@ import { getRunStatus, initializeRun } from "./driver.ts";
 import { DEFAULT_FAKE_CAPABILITIES, makeFakeBearerToken, startFakeT3Server } from "./fake_t3.ts";
 import { KeytoolGrader } from "./grader.ts";
 import type { FiledIssue, IssueFiler } from "./issue.ts";
-import { parseJournalFile, replayJournal } from "./journal.ts";
+import { parseJournalFile, replayJournal, type ArbiterRulingRecord, type JournalEventType } from "./journal.ts";
 import { loadLockFile } from "./lock.ts";
 import { assertValidFeatureBranch, defaultPushBranch, PipelineInvariantError, prepareDetachedResume, runPipeline, ShellGateRecorder } from "./pipeline.ts";
 import {
@@ -42,7 +42,14 @@ import {
   type RepoChecksPolicy,
 } from "./pr.ts";
 import { buildRunReport, formatRunReportMarkdown, hashRunReport } from "./report.ts";
-import { CHECKER_ROLES, computeOracleDisagreementId, getCheckerOutputSchema } from "./schemas.ts";
+import {
+  CHECKER_ROLES,
+  computeOracleDisagreementId,
+  getCheckerOutputSchema,
+  type KeyWriterOutput,
+  type ReviewerOutput,
+  type RunnerDescriptor,
+} from "./schemas.ts";
 import {
   CheckerCapExceededError,
   classifyThreadInspectionIdleState,
@@ -114,6 +121,7 @@ class FakePrClient implements PrClient {
   lastUpdatedBody = "";
   currentHeadSha = "0".repeat(40);
   pr: PullRequestInfo | null = null;
+  getChecksPolicy?: PrClient["getChecksPolicy"];
   checkResponder: (query: { repo: string; number: number; headSha: string }) => PrChecksSnapshot = ({ headSha }) => ({
     headSha,
     state: "green",
@@ -1184,7 +1192,7 @@ sys.exit(2)
       );
       expect(expiredStopped.runStopped?.logPath).toBeTruthy();
       expect(existsSync(expiredStopped.runStopped!.logPath!)).toBe(true);
-      expect(parseJournalFile(init.runPaths.journalPath).entries.some((e) => e.type === "run_failed")).toBe(false);
+      expect(parseJournalFile(init.runPaths.journalPath).entries.some((e) => (e.type as string) === "run_failed")).toBe(false);
       expect(fakeT3Expired.calls.length).toBe(0);
       expect(fakeT3Expired.launchedThreads.length).toBe(0);
     } finally {
@@ -1761,7 +1769,7 @@ sys.exit(2)
     const stateDir = join(caseDir, "state");
     const baseSha = initGitRepo(repoDir);
     const { lock } = loadLockFile();
-    const validKeyOut = { status: "no_contract", oracle_command: null, rules: [], reason: "prose only" };
+    const validKeyOut: KeyWriterOutput = { status: "no_contract", oracle_command: null, rules: [], reason: "prose only" };
     const differentValidKeyOut = { status: "no_contract", oracle_command: null, rules: [], reason: "different reason" };
     const invalidKeyOut = { status: "contract", oracle_command: null, rules: [], reason: "missing oracle" };
 
@@ -1907,6 +1915,15 @@ sys.exit(2)
     let issueCreateCount = 0;
     let failFirstVerify = true;
     const flakyIssueFiler: IssueFiler = {
+      async fileRequestIssue(input) {
+        const created = await this.createRequestIssue!(input);
+        return this.verifyRequestIssue!({
+          repo: input.repo,
+          number: created.number,
+          requestBytes: input.requestBytes,
+          requestSha256: input.requestSha256,
+        });
+      },
       async createRequestIssue(input) {
         issueCreateCount += 1;
         return {
@@ -2029,7 +2046,7 @@ sys.exit(2)
       expect(issueErrStopped.runStopped?.stopReason).toBe("unclassified_stage_error");
       expect(issueErrStopped.runStopped?.stage).toBe("issue");
       expect(issueErrStopped.runStopped?.error).toBe("Transient GitHub 502 verifying issue");
-      expect(parseJournalFile(init.runPaths.journalPath).entries.some((e) => e.type === "run_failed")).toBe(false);
+      expect(parseJournalFile(init.runPaths.journalPath).entries.some((e) => (e.type as string) === "run_failed")).toBe(false);
       expect(issueCreateCount).toBe(1);
 
       // Step 2: Resume -> runs through A, fails CI on A, fixes to B, and stalls during round 2 review on B!
@@ -2148,7 +2165,7 @@ sys.exit(2)
         expect(fixErrStopped.status).toBe("stopped");
         expect(fixErrStopped.runStopped?.stopReason).toBe("unclassified_stage_error");
         expect(fixErrStopped.runStopped?.error).toBe("Simulated crash right after ci_check_recorded");
-        expect(parseJournalFile(ciCrashInit.runPaths.journalPath).entries.some((e) => e.type === "run_failed")).toBe(
+        expect(parseJournalFile(ciCrashInit.runPaths.journalPath).entries.some((e) => (e.type as string) === "run_failed")).toBe(
           false,
         );
         // Explicitly simulate crashing BEFORE pending_fix_started was written by truncating back to ci_check_recorded!
@@ -2217,7 +2234,7 @@ sys.exit(2)
       expect(unrelatedStopped.runStopped?.error).toBe(
         `Refusing to push branch 'feat/r2-reg': open PR #999 (https://github.com/BrettHamlin/tstack/pull/999) on BrettHamlin/tstack:feat/r2-reg does not match expected base 'main' and run marker '${runIdPrMarker(unrelatedInit.runId)}'.`,
       );
-      expect(parseJournalFile(unrelatedInit.runPaths.journalPath).entries.some((e) => e.type === "run_failed")).toBe(
+      expect(parseJournalFile(unrelatedInit.runPaths.journalPath).entries.some((e) => (e.type as string) === "run_failed")).toBe(
         false,
       );
       expect(unrelatedPushed).toBe(false);
@@ -2250,7 +2267,7 @@ sys.exit(2)
       expect(retargetedStopped.runStopped?.error).toBe(
         `Refusing to push branch 'feat/r2-reg': open PR #998 (https://github.com/BrettHamlin/tstack/pull/998) on BrettHamlin/tstack:feat/r2-reg does not match expected base 'main' and run marker '${runIdPrMarker(unrelatedInit.runId)}'.`,
       );
-      expect(parseJournalFile(unrelatedInit.runPaths.journalPath).entries.some((e) => e.type === "run_failed")).toBe(
+      expect(parseJournalFile(unrelatedInit.runPaths.journalPath).entries.some((e) => (e.type as string) === "run_failed")).toBe(
         false,
       );
       expect(unrelatedPushed).toBe(false);
@@ -2278,7 +2295,7 @@ sys.exit(2)
       expect(incompleteStopped.runStopped?.error).toBe(
         `Refusing to push branch 'feat/r2-reg': open PR #997 (https://github.com/BrettHamlin/tstack/pull/997) returned incomplete identity metadata.`,
       );
-      expect(parseJournalFile(unrelatedInit.runPaths.journalPath).entries.some((e) => e.type === "run_failed")).toBe(
+      expect(parseJournalFile(unrelatedInit.runPaths.journalPath).entries.some((e) => (e.type as string) === "run_failed")).toBe(
         false,
       );
       expect(unrelatedPushed).toBe(false);
@@ -2987,7 +3004,7 @@ sys.exit(2)
       expect(lateStopped.runStopped?.error).toBe(
         "gate merge refused PR #7 because CI checks are not ready: FAIL checks: failing: external-bot (FAILURE)",
       );
-      expect(parseJournalFile(initLate.runPaths.journalPath).entries.some((e) => e.type === "run_failed")).toBe(false);
+      expect(parseJournalFile(initLate.runPaths.journalPath).entries.some((e) => (e.type as string) === "run_failed")).toBe(false);
     } finally {
       fakeT3.stop();
     }
@@ -4263,7 +4280,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         if (client.pr) {
           client.pr = { ...client.pr, state: "MERGED", mergeCommitSha: mergeSha };
         }
-        return { merged: true, mergeCommitSha: mergeSha, method: input.method, alreadyMerged: false };
+        return { merged: true, mergeCommitSha: mergeSha, method: input.method ?? "merge", alreadyMerged: false };
       },
     });
 
@@ -4738,7 +4755,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         if (client.pr) {
           client.pr = { ...client.pr, state: "MERGED", mergeCommitSha: mergeSha };
         }
-        return { merged: true, mergeCommitSha: mergeSha, method: input.method, alreadyMerged: false };
+        return { merged: true, mergeCommitSha: mergeSha, method: input.method ?? "merge", alreadyMerged: false };
       },
     });
 
@@ -5392,7 +5409,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         if (client.pr) {
           client.pr = { ...client.pr, state: "MERGED", mergeCommitSha: mergeSha };
         }
-        return { merged: true, mergeCommitSha: mergeSha, method: input.method, alreadyMerged: false };
+        return { merged: true, mergeCommitSha: mergeSha, method: input.method ?? "merge", alreadyMerged: false };
       },
     });
 
@@ -5631,7 +5648,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         if (prClient.pr) {
           prClient.pr = { ...prClient.pr, state: "MERGED", mergeCommitSha: mergeSha };
         }
-        return { merged: true, mergeCommitSha: mergeSha, method: input.method, alreadyMerged: false };
+        return { merged: true, mergeCommitSha: mergeSha, method: input.method ?? "merge", alreadyMerged: false };
       },
     };
 
@@ -5739,7 +5756,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
             if (s5PrClient.pr) {
               s5PrClient.pr = { ...s5PrClient.pr, state: "MERGED", mergeCommitSha: mergeSha };
             }
-            return { merged: true, mergeCommitSha: mergeSha, method: input.method, alreadyMerged: false };
+            return { merged: true, mergeCommitSha: mergeSha, method: input.method ?? "merge", alreadyMerged: false };
           },
         };
         let s5Now = 1_800_000_000_000;
@@ -6279,7 +6296,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         if (prClient.pr) {
           prClient.pr = { ...prClient.pr, state: "MERGED", mergeCommitSha: mergeSha };
         }
-        return { merged: true, mergeCommitSha: mergeSha, method: input.method, alreadyMerged: false };
+        return { merged: true, mergeCommitSha: mergeSha, method: input.method ?? "merge", alreadyMerged: false };
       },
     };
 
@@ -6749,7 +6766,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
     const longAssistantMsg = `Repair-turn prose without submit: ${"M".repeat(3500)} REPAIR_END`;
     // Include trailing spaces + newline to verify verbatim preservation inside closing delimiter (Fix H R3).
     const schemaErrFromT3 = "Output did not match schema: /findings/0/category must be string   \n";
-    const validReviewerOut = {
+    const validReviewerOut: ReviewerOutput = {
       verdict: "APPROVE",
       reviewed_base: baseSha,
       reviewed_head: sha1,
@@ -6770,7 +6787,6 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       await unitClient.initialize();
       const unitInit = initializeRun({
         requestBytes: Buffer.from("Update README prose.\n", "utf8"),
-        repo: "BrettHamlin/test-repo",
         repoRoot: repoDir,
         stateDir,
         mcpUrl: unitFake.mcpUrl,
@@ -7217,7 +7233,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       const beforeFwdFailedRec = replayJournal(unitInit.runPaths.journalPath).state.checkers[beforeFwdCid]!;
       expect(beforeFwdFailedRec.status).toBe("no_output");
       expect(unitFake.projects.has(beforeFwdFailedRec.projectId!)).toBe(true);
-      unitFake.projects.delete(beforeFwdFailedRec.projectId!);
+      (unitFake.projects as Map<string, unknown>).delete(beforeFwdFailedRec.projectId!);
 
       // 1a-R3c: Deadline untilOutput=false timeout whose fresh post-timeout inspection shows a RUNNING
       // continuation MUST raise CheckerCapExceededError("no_progress") (NEVER idleMissingOutput)!
@@ -7401,7 +7417,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         // Clean up retained resumable project in unitFake so downstream assertions start at 0 projects.
         const slCid = `fullsend:${unitInit.runId}:checker:reviewer:fixh-statusless-wait-reply`;
         const slRec = replayJournal(unitInit.runPaths.journalPath).state.checkers[slCid]!;
-        if (slRec.projectId) unitFake.projects.delete(slRec.projectId);
+        if (slRec.projectId) (unitFake.projects as Map<string, unknown>).delete(slRec.projectId);
       }
 
       // 1a-R3d: Repair baselinePending: when repair baseline read fails, pre-repair items observed on the
@@ -7958,7 +7974,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         mergeRunner: {
           async mergePr() {
             mergeCount += 1;
-            return { merged: true, mergeCommitSha: mergeSha, method: "merge", alreadyMerged: false };
+            return { merged: true, mergeCommitSha: mergeSha, method: "merge" as const, alreadyMerged: false };
           },
         },
         pushBranch: () => undefined,
@@ -8015,7 +8031,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       const entries = parseJournalFile(pipeInit.runPaths.journalPath).entries;
       const b1Events = entries.filter((e) => e.transitionId === bCid1).map((e) => e.type);
       const b2Events = entries.filter((e) => e.transitionId === bCid2).map((e) => e.type);
-      const expectedAttemptEvents = [
+      const expectedAttemptEvents: JournalEventType[] = [
         "checker_prepared",
         "checker_prepared",
         "checker_progress",
@@ -8307,7 +8323,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       expect(stopped.runStopped?.stage).toBe("grade");
       expect(stopped.runStopped?.drawSeed).toBe("seed-grade-42");
       expect(stopped.runStopped?.disagreementIds).toEqual([repairedDid]);
-      expect(parseJournalFile(init.runPaths.journalPath).entries.some((e) => e.type === "run_failed")).toBe(false);
+      expect(parseJournalFile(init.runPaths.journalPath).entries.some((e) => (e.type as string) === "run_failed")).toBe(false);
       // Verify strict author isolation on grade-time repair AND exact-seed replay after repair BEFORE arbitration!
       expect(repairPromptsA.length).toBe(1);
       expect(repairPromptsB.length).toBe(1);
@@ -8372,7 +8388,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       expect(done.merge?.mergeCommitSha).toBe(mergeSha);
       expect(fixRunnerCalls).toBe(0);
       expect(done.oracleDisagreementResolutions).toEqual({ [repairedDid]: "A" });
-      expect(parseJournalFile(init.runPaths.journalPath).entries.some((e) => e.type === "run_failed")).toBe(false);
+      expect(parseJournalFile(init.runPaths.journalPath).entries.some((e) => (e.type as string) === "run_failed")).toBe(false);
 
       const invocations = readFileSync(keytoolLogPath, "utf8")
         .trim()
@@ -8497,14 +8513,14 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       const logContent = readFileSync(stopped.runStopped!.logPath!, "utf8");
       expect(logContent).toContain(`--- message ---\n${hugeErrorMsg}\n`);
       expect(logContent).toContain("stage: proof");
-      expect(parseJournalFile(init.runPaths.journalPath).entries.some((e) => e.type === "run_failed")).toBe(false);
+      expect(parseJournalFile(init.runPaths.journalPath).entries.some((e) => (e.type as string) === "run_failed")).toBe(false);
 
       // Bare resume succeeds cleanly and completes to MERGED!
       const resumed = await runPipeline(init.runId, commonOpts);
       expect(resumed.status).toBe("completed");
       expect(resumed.merge?.mergeCommitSha).toBe(mergeSha);
       expect(resumed.stopResumptions.map((r) => r.stopReason)).toEqual(["unclassified_stage_error"]);
-      expect(parseJournalFile(init.runPaths.journalPath).entries.some((e) => e.type === "run_failed")).toBe(false);
+      expect(parseJournalFile(init.runPaths.journalPath).entries.some((e) => (e.type as string) === "run_failed")).toBe(false);
     } finally {
       fakeT3.stop();
     }
@@ -9350,12 +9366,18 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       const buildThread = fakeT3.launchedThreads.find((t) => t.title.includes("fullsend-build-"))!;
       buildThread.activityItems.push({
         position: buildThread.activityItems.length,
+        visibility: "local",
+        sourceThreadId: buildThread.threadId,
         itemId: "appr-live-1",
         runId: buildThread.runId,
+        messageId: null,
+        createdBy: "system",
+        creationSource: "server",
         type: "approval_request",
         status: "pending",
         title: "Shell approval",
         text: "bun -e check",
+        updatedAt: new Date().toISOString(),
       });
       fakeT3.injectFault("t3_thread_wait", {
         kind: "stalled_on_approval",
@@ -11312,7 +11334,6 @@ sys.exit(2)
           const supClient2 = new McpClient({ mcpUrl: supFakeT3.mcpUrl, token: supFakeT3.token });
           const supPreflight = await runPreflight({
             client: supClient2,
-            repoRoot: supRepo,
             lockPath: join(process.cwd(), "skills/full-send/driver/lock.json"),
           });
           supFakeT3.injectFault("t3_thread_wait", {
@@ -11356,6 +11377,7 @@ sys.exit(2)
             waitPollTimeoutMs: 15,
           });
           expect(supRes.status).toBe("approved");
+          if (supRes.status !== "approved") throw new Error("expected approved");
           expect(supRes.headSha).toBe(supHead2);
           expect(supRes.roundsUsed).toBe(2);
           expect(supReviewedHeads.at(-1)).toBe(supHead2);
@@ -11390,7 +11412,7 @@ sys.exit(2)
       let orgMergedHead = "";
       const orgPrClient = new FakePrClient();
       orgPrClient.getChecksPolicy = async () => ({
-        requiredChecks: ["ci"],
+        requiredChecks: [{ context: "ci" }],
         requiredPolicyResolved: true,
         requiredWorkflowCount: 1,
       });
@@ -11985,6 +12007,8 @@ sys.exit(2)
     // 1b. FB-3 downgraded-finding check: an upheld ruling excluded from fixFindingIds by category policy
     //     must NEVER be labeled MUST FIX; only fixFindingIds determines mandatory fixes.
     const downgradedFeedback = buildReviewFixFeedback({
+      runId: "run-downgrade-test",
+      baseSha: "0".repeat(40),
       round: 2,
       headSha: "a".repeat(40),
       reviewOutput: {
@@ -12026,7 +12050,7 @@ sys.exit(2)
             outcome: "upheld",
             decision: "Optional rename.",
             reason: "Downgraded by category policy after repeated naming disputes.",
-          },
+          } as ArbiterRulingRecord,
         ],
       },
     });
@@ -12235,12 +12259,10 @@ sys.exit(2)
 
       // 3. PY-2 live wiring for `resolveOracleDisagreementsWithArbiter`: verify outputSchema constrains `id` enum & length.
       const { McpClient } = await import("./t3.ts");
-      const { readLockFileRaw } = await import("./lock.ts");
       const { runPreflight } = await import("./preflight.ts");
       const client = new McpClient({ mcpUrl: fakeT3.mcpUrl, token: fakeT3.token });
       const preflight = await runPreflight({
         client,
-        repoRoot: repoDir,
         lockPath: join(process.cwd(), "skills/full-send/driver/lock.json"),
       });
       const arbRes = await resolveOracleDisagreementsWithArbiter({
@@ -12275,7 +12297,10 @@ sys.exit(2)
         ],
         briefId: "key-oracle-arb-py2",
         clientRequestId: `fullsend:${init.runId}:key:oracle-arb:py2`,
-        lock: preflight.lock ?? readLockFileRaw(join(process.cwd(), "skills/full-send/driver/lock.json")),
+        journalStage: "key",
+        phase: "key",
+        transitionId: `${init.runId}:key:oracle-arb:py2`,
+        lock: preflight.lock ?? loadLockFile(join(process.cwd(), "skills/full-send/driver/lock.json")).lock,
         capabilities: preflight.capabilities!,
         client,
       });
@@ -12477,7 +12502,7 @@ sys.exit(2)
         if (prClient.pr) {
           prClient.pr = { ...prClient.pr, state: "MERGED", mergeCommitSha: mergeSha };
         }
-        return { merged: true, mergeCommitSha: mergeSha, method: input.method, alreadyMerged: false };
+        return { merged: true, mergeCommitSha: mergeSha, method: input.method ?? "merge", alreadyMerged: false };
       },
     };
 
@@ -12599,7 +12624,7 @@ sys.exit(2)
       const mergeRunner: MergeRunner = {
         async mergePr(input) {
           if (prClient.pr) prClient.pr = { ...prClient.pr, state: "MERGED", mergeCommitSha: mergeSha };
-          return { merged: true, mergeCommitSha: mergeSha, method: input.method, alreadyMerged: false };
+          return { merged: true, mergeCommitSha: mergeSha, method: input.method ?? "merge", alreadyMerged: false };
         },
       };
       try {
@@ -12700,7 +12725,7 @@ sys.exit(2)
       const mergeRunner: MergeRunner = {
         async mergePr(input) {
           if (prClient.pr) prClient.pr = { ...prClient.pr, state: "MERGED", mergeCommitSha: mergeSha };
-          return { merged: true, mergeCommitSha: mergeSha, method: input.method, alreadyMerged: false };
+          return { merged: true, mergeCommitSha: mergeSha, method: input.method ?? "merge", alreadyMerged: false };
         },
       };
       try {
@@ -12823,7 +12848,7 @@ sys.exit(2)
     const mergeRunner: MergeRunner = {
       async mergePr(input) {
         if (prClient.pr) prClient.pr = { ...prClient.pr, state: "MERGED", mergeCommitSha: mergeSha };
-        return { merged: true, mergeCommitSha: mergeSha, method: input.method, alreadyMerged: false };
+        return { merged: true, mergeCommitSha: mergeSha, method: input.method ?? "merge", alreadyMerged: false };
       },
     };
     try {
@@ -12946,7 +12971,7 @@ sys.exit(2)
     const mergeRunner: MergeRunner = {
       async mergePr(input) {
         if (prClient.pr) prClient.pr = { ...prClient.pr, state: "MERGED", mergeCommitSha: mergeSha };
-        return { merged: true, mergeCommitSha: mergeSha, method: input.method, alreadyMerged: false };
+        return { merged: true, mergeCommitSha: mergeSha, method: input.method ?? "merge", alreadyMerged: false };
       },
     };
     try {
@@ -13066,7 +13091,7 @@ sys.exit(2)
     const mergeRunner: MergeRunner = {
       async mergePr(input) {
         if (prClient.pr) prClient.pr = { ...prClient.pr, state: "MERGED", mergeCommitSha: mergeSha };
-        return { merged: true, mergeCommitSha: mergeSha, method: input.method, alreadyMerged: false };
+        return { merged: true, mergeCommitSha: mergeSha, method: input.method ?? "merge", alreadyMerged: false };
       },
     };
     try {
@@ -13080,11 +13105,10 @@ sys.exit(2)
         match: (args, thread) => {
           if (!thread?.title.startsWith("fullsend-build-")) return false;
           if (!initialBuildRunId) {
-            initialBuildRunId = thread.runId;
+            initialBuildRunId = thread.runId ?? undefined;
           }
           if (args.runId !== initialBuildRunId) return false;
           thread.status = "completed";
-          thread.activeRunId = null;
           thread.pendingRequestCount = 0;
           thread.output = undefined;
           return true;
@@ -13216,7 +13240,7 @@ sys.exit(2)
     const mergeRunner: MergeRunner = {
       async mergePr(input) {
         if (prClient.pr) prClient.pr = { ...prClient.pr, state: "MERGED", mergeCommitSha: mergeSha };
-        return { merged: true, mergeCommitSha: mergeSha, method: input.method, alreadyMerged: false };
+        return { merged: true, mergeCommitSha: mergeSha, method: input.method ?? "merge", alreadyMerged: false };
       },
     };
     try {

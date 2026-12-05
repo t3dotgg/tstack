@@ -236,9 +236,17 @@ sys.exit(2)
           env: fakeEnv,
           gatePath: REAL_GATE_PATH,
           issueFiler: {
+            fileRequestIssue: async (input) => ({
+              repo: input.repo,
+              number: 1,
+              url: "https://github.com/BrettHamlin/tstack/issues/1",
+              bodySha256: input.requestSha256,
+              createdAt: "2026-01-01T00:00:00Z",
+            }),
             findExistingIssue: async () => null,
             createRequestIssue: async () => ({ number: 1, url: "https://github.com/BrettHamlin/tstack/issues/1" }),
             verifyRequestIssue: async (q) => ({
+              repo: q.repo,
               number: q.number,
               url: `https://github.com/BrettHamlin/tstack/issues/${q.number}`,
               bodySha256: q.requestSha256,

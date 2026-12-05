@@ -2346,7 +2346,7 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
       ]);
       if (!runA.ok) errsA.push(`oracle_a failed seeded cross-check protocol: ${runA.reason}`);
       if (!runB.ok) errsB.push(`oracle_b failed seeded cross-check protocol: ${runB.reason}`);
-      if (errsA.length > 0 || errsB.length > 0) {
+      if (!runA.ok || !runB.ok || errsA.length > 0 || errsB.length > 0) {
         return {
           ok: false as const,
           oracleA: nextOracleA,
