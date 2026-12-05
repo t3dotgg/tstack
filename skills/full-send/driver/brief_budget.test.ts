@@ -2,12 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  assembleBrief,
-  buildSharedContractBriefText,
-  buildTestBudgetBuilderSection,
-  computeTestBudget,
-} from "./brief.ts";
+import { assembleBrief, buildSharedContractBriefText } from "./brief.ts";
 import { DEFAULT_FAKE_CAPABILITIES } from "./fake_t3.ts";
 import { sha256Bytes } from "./journal.ts";
 import { defaultLockPath, loadLockFile } from "./lock.ts";
@@ -16,6 +11,12 @@ import type { McpToolCaller } from "./t3.ts";
 import { commitFile, initGitRepo, runGit } from "./test_helpers/pipeline_scenario.ts";
 
 test("computeTestBudget and builder brief state exact S/M/L budgets and instruct picking the most important tests", async () => {
+  const briefMod = (await import("./brief.ts")) as Record<string, unknown>;
+  expect(typeof briefMod.computeTestBudget).toBe("function");
+  expect(typeof briefMod.buildTestBudgetBuilderSection).toBe("function");
+  const computeTestBudget = briefMod.computeTestBudget as (n: number) => unknown;
+  const buildTestBudgetBuilderSection = briefMod.buildTestBudgetBuilderSection as (rules: ReadonlyArray<string>) => string | undefined;
+
   expect(computeTestBudget(1)).toEqual({ tier: "S", ruleCount: 1, maxJourneys: 1, maxTests: 1 });
   expect(computeTestBudget(3)).toEqual({ tier: "S", ruleCount: 3, maxJourneys: 1, maxTests: 1 });
   expect(computeTestBudget(4)).toEqual({ tier: "M", ruleCount: 4, maxJourneys: 1, maxTests: 2 });
@@ -31,6 +32,7 @@ test("computeTestBudget and builder brief state exact S/M/L budgets and instruct
   expect(medium).toContain("2 added tests");
   expect(medium).toContain("Pick the most important tests");
   expect(medium).toContain("gate record bugfix-test");
+  expect(medium).toContain("the one receipt a builder may record directly");
 
   // Verify runDefaultT3Build injects the budget into the builder prompt and NOT into shared-brief.md.
   const tmp = mkdtempSync(join(tmpdir(), "tstack-budget-brief-"));

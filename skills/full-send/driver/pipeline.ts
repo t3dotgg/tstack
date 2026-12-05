@@ -810,7 +810,7 @@ export async function runDefaultT3Build(ctx: BuildContext): Promise<BuildOutput>
       "",
       `- Base commit: \`${ctx.baseSha}\` (base branch: \`${ctx.baseBranch}\`)`,
       "- Create a dedicated feature branch (never commit directly to the base/default branch) and commit your changes cleanly.",
-      "- Do NOT skip required stages, close review blockers, or record gate receipts directly.",
+      "- Do NOT skip required stages, close review blockers, or record gate receipts directly (except `gate record bugfix-test` on your final commit when verifying a bug-fix test outside the feature budget).",
       "- Code derives `head_sha` and `branch` directly from `git rev-parse` in the repo; submit ONLY labelled `claims` and `grade_runner` (or `null` when no contract entry point was locked) via `t3_submit_output`.",
       "",
       buildBuilderIntegrityRubricSection(),

@@ -444,7 +444,7 @@ export function buildTestBudgetBuilderSection(rules: ReadonlyArray<string>): str
     `- **Allowance:** at most **${budget.maxJourneys} added journey** + **${budget.maxTests} added ${testWord}** across the PR diff.`,
     "- **Pick the most important tests:** prioritize the highest-value end-to-end journey and the most important unit/property checks within this cap. The locked answer key already grades all contract rules exhaustively — do NOT add extra tests beyond this budget.",
     "- **Mechanical gate enforcement:** `gate check` parses the test files' diff to count added journeys and tests and **FAILS** when over budget.",
-    "- **Bug-fix tests outside the budget:** a regression test for a pre-existing bug is outside this feature budget only when mechanically verified via `gate record bugfix-test` to **fail on base and pass on head**.",
+    "- **Bug-fix tests outside the budget:** a regression test for a pre-existing bug is outside this feature budget only when mechanically verified to **fail on base and pass on head**. If you add one beyond the budget, you may record it on your final commit via `gate record bugfix-test --test <path::name> --base <base-branch> -- <verbose-test-command>` (the one receipt a builder may record directly).",
   ].join("\n");
 }
 

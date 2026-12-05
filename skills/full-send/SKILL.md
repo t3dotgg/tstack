@@ -111,7 +111,7 @@ If you are acting as the **builder** inside a driver-managed run:
   - Cover **every** finding ID exactly once.
   - For `blocker` findings: `action` **must** be `"fix"` or `"dispute"` (with a non-empty `reason`). Declining a blocker is rejected by schema validation.
   - For `should` and `nit` findings: `action` may be `"fix"`, `"dispute"`, or `"decline"` (`dispute`/`decline` require a non-empty `reason`).
-  - Never close a blocker yourself, never re-dispute a blocker already upheld by the arbiter on the same head commit, never ask to skip a required stage, and never record gate receipts directly during a driven run.
+  - Never close a blocker yourself, never re-dispute a blocker already upheld by the arbiter on the same head commit, never ask to skip a required stage, and never record gate receipts directly during a driven run (except `gate record bugfix-test` on your final commit when mechanically verifying a bug-fix test outside the feature budget).
 
 ## Stop Semantics & Recovery
 
