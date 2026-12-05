@@ -311,7 +311,6 @@ export interface TransitionFailedPayload {
   readonly [key: string]: unknown;
 }
 
-export type TransitionPayload = Readonly<Record<string, unknown>>;
 
 export interface TokenWarningRecordedPayload {
   readonly tokenSid?: string;

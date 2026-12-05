@@ -67,7 +67,6 @@ export function getStopPolicy(reason: string): StopPolicy {
 }
 
 export const isTransientStopReason = (reason: string): boolean => getStopPolicy(reason).transient === true;
-export const isAutoResumableStopReason = (reason: string): boolean => getStopPolicy(reason).resume === "auto";
 
 export interface StopResumeInputFlags {
   readonly answer?: string;

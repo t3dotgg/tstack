@@ -178,13 +178,6 @@ export function createPairingCodeViaCli(t3Bin: string, label = "fullsend-driver"
   return code;
 }
 
-export function revokeSessionViaCli(t3Bin: string, sid: string): void {
-  const proc = Bun.spawnSync([t3Bin, "auth", "session", "revoke", sid], { stdout: "pipe", stderr: "pipe" });
-  if (proc.exitCode !== 0) {
-    throw new Error(`t3 auth session revoke failed (exit ${proc.exitCode}): ${proc.stderr.toString().trim()}`);
-  }
-}
-
 export async function authenticateHeadless(opts: {
   readonly origin: string;
   readonly cachePath: string;
@@ -1980,51 +1973,4 @@ export async function waitWithStallDetection(
       throwWaitTimeout();
     }
   }
-}
-
-export interface SimpleJsonSchema {
-  readonly type: "object";
-  readonly required: ReadonlyArray<string>;
-  readonly additionalProperties?: boolean;
-  readonly properties: Readonly<
-    Record<
-      string,
-      {
-        readonly type: "string" | "integer" | "number" | "boolean";
-        readonly enum?: ReadonlyArray<string | number | boolean>;
-      }
-    >
-  >;
-}
-
-export function validateJsonSchema(
-  value: unknown,
-  schema: SimpleJsonSchema,
-): { readonly ok: true } | { readonly ok: false; readonly errors: ReadonlyArray<string> } {
-  const errors: string[] = [];
-  if (!isRecord(value)) {
-    return { ok: false, errors: ["Expected a JSON object."] };
-  }
-  const obj = value;
-  for (const key of schema.required) {
-    if (!(key in obj)) errors.push(`Missing required key '${key}'.`);
-  }
-  if (schema.additionalProperties === false) {
-    for (const key of Object.keys(obj)) {
-      if (!(key in schema.properties)) errors.push(`Unexpected property '${key}'.`);
-    }
-  }
-  for (const [key, prop] of Object.entries(schema.properties)) {
-    if (!(key in obj)) continue;
-    const v = obj[key];
-    if (prop.type === "integer") {
-      if (typeof v !== "number" || !Number.isInteger(v)) errors.push(`Key '${key}' must be integer.`);
-    } else if (typeof v !== prop.type) {
-      errors.push(`Key '${key}' must be ${prop.type}.`);
-    }
-    if (prop.enum && !prop.enum.includes(v as never)) {
-      errors.push(`Key '${key}' value '${String(v)}' not in enum.`);
-    }
-  }
-  return errors.length === 0 ? { ok: true } : { ok: false, errors };
 }

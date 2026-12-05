@@ -11,7 +11,6 @@ import {
   type DowngradedFindingRecord,
   parseJournalFile,
   type RecordedDecisionRecord,
-  type ReplayedRunState,
   replayJournalIfPresent,
   sha256Bytes,
 } from "./journal.ts";
