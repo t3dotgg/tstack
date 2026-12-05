@@ -22,6 +22,7 @@ import {
   isTransientStopReason,
   StageScopedError,
   type StopOutcome,
+  TO_STOP_OUTCOME,
 } from "./stop.ts";
 import {
   createAndVerifyIssue,
@@ -202,7 +203,7 @@ export class BuilderInvalidOutputError extends Error {
     this.question = params.question;
   }
 
-  toStopOutcome(): StopOutcome {
+  [TO_STOP_OUTCOME](): StopOutcome {
     return {
       stage: this.stage, stopReason: "builder_no_output", question: this.question,
       extra: omitUndefined({ threadId: this.threadId, firstThreadId: this.firstThreadId, lastError: this.lastError, firstError: this.firstError || undefined }),
@@ -2517,9 +2518,8 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       readonly newHeadSha: string;
       readonly claims?: ReadonlyArray<string>;
       readonly unchanged?: boolean;
-    }> =>
-      inStage(params.stage, async () => {
-        const state = replayJournal(runPaths.journalPath).state;
+    }> => {
+      const state = replayJournal(runPaths.journalPath).state;
       const repoRoot = state.repoRoot!;
       const baseSha = params.baseShaOverride ?? state.baseSha!;
       const builderThreadId = state.build?.threadId;
@@ -2613,7 +2613,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         threadId: effectiveBuilderThreadId || undefined, claims: fixed.claims, gradeRunner: fixed.gradeRunner,
       });
       return { newHeadSha: fixed.headSha, claims: fixed.claims };
-      });
+    };
 
     type CycleStep =
       | { readonly ok: true; readonly restart?: boolean }
@@ -2643,17 +2643,19 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           !isReviewRoundPendingFix(state.pendingFix)
         ) {
           const pf = state.pendingFix;
-          const resumed = await executeDurableFix({
-            stage: pf.stage,
-            attempt: pf.attempt,
-            headSha: pf.headSha,
-            branch: pf.branch,
-            baseBranch,
-            feedback: pf.feedback,
-            failedRuleIds: pf.failedRuleIds,
-            failingChecks: pf.failingChecks,
-            existingPending: pf,
-          });
+          const resumed = await inStage(pf.stage, () =>
+            executeDurableFix({
+              stage: pf.stage,
+              attempt: pf.attempt,
+              headSha: pf.headSha,
+              branch: pf.branch,
+              baseBranch,
+              feedback: pf.feedback,
+              failedRuleIds: pf.failedRuleIds,
+              failingChecks: pf.failingChecks,
+              existingPending: pf,
+            }),
+          );
           headSha = resumed.newHeadSha;
           if (resumed.claims) claims = resumed.claims;
           continue;
@@ -4366,7 +4368,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       {
         const preDrainState = replayJournal(runPaths.journalPath).state;
         if (hasPendingCappedCleanup(preDrainState)) {
-          await inStage(preDrainState.currentStage, () => ensureMcp(preDrainState.currentStage));
+          await ensureMcp(preDrainState.currentStage);
         }
       }
 
@@ -4594,16 +4596,18 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       // If resuming an interrupted CI or merge base-update fix, resolve that pending fix FIRST before re-verifying/reviewing/polling CI!
       if (replay.state.pendingFix?.stage === "ci_wait" || replay.state.pendingFix?.stage === "merge") {
         const pf = replay.state.pendingFix;
-        const fixed = await executeDurableFix({
-          stage: pf.stage,
-          attempt: pf.attempt,
-          headSha: pf.headSha,
-          branch: pf.branch,
-          baseBranch,
-          feedback: pf.feedback,
-          failingChecks: pf.failingChecks,
-          existingPending: pf,
-        });
+        const fixed = await inStage(pf.stage, () =>
+          executeDurableFix({
+            stage: pf.stage,
+            attempt: pf.attempt,
+            headSha: pf.headSha,
+            branch: pf.branch,
+            baseBranch,
+            feedback: pf.feedback,
+            failingChecks: pf.failingChecks,
+            existingPending: pf,
+          }),
+        );
         headSha = fixed.newHeadSha;
         if (fixed.claims) claims = fixed.claims;
       }
@@ -4639,21 +4643,23 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           pendingGeneralRuleCats.length > 0
             ? ["", buildGeneralRuleBuilderInstruction(pendingGeneralRuleCats)]
             : [];
-        const fixed = await executeDurableFix({
-          stage: fixStage,
-          attempt: pendingOwnerAnswerFix.stopSeq,
-          headSha,
-          branch,
-          baseBranch,
-          feedback: [
-            `Owner authoritative ruling to unblock ${fixStage} stop (${pendingOwnerAnswerFix.stopReason}):`,
-            "",
-            pendingOwnerAnswerFix.answer,
-            "",
-            `Apply this ruling on commit ${headSha} and commit the updated changes.`,
-            ...pendingGeneralRuleSection,
-          ].join("\n"),
-        });
+        const fixed = await inStage(fixStage, () =>
+          executeDurableFix({
+            stage: fixStage,
+            attempt: pendingOwnerAnswerFix.stopSeq,
+            headSha,
+            branch,
+            baseBranch,
+            feedback: [
+              `Owner authoritative ruling to unblock ${fixStage} stop (${pendingOwnerAnswerFix.stopReason}):`,
+              "",
+              pendingOwnerAnswerFix.answer!,
+              "",
+              `Apply this ruling on commit ${headSha} and commit the updated changes.`,
+              ...pendingGeneralRuleSection,
+            ].join("\n"),
+          }),
+        );
         headSha = fixed.newHeadSha;
         if (fixed.claims) claims = fixed.claims;
       }

@@ -6,7 +6,7 @@ import { omitUndefined } from "./codec.ts";
 import { type GhRunner } from "./issue.ts";
 import type { CiCheckItemRecord, ReplayedRunState } from "./journal.ts";
 import { FULL_SHA_RE } from "./schemas.ts";
-import type { StopOutcome } from "./stop.ts";
+import { type StopOutcome, TO_STOP_OUTCOME } from "./stop.ts";
 
 export const OWNER_DECISION_SCOPE_NOTE = "owner decision 2026-12-03: isolation and anti-tamper deferred" as const;
 export const DEFAULT_EMPTY_CHECKS_GRACE_MS = 60_000;
@@ -198,7 +198,7 @@ export class MergeOwnerActionError extends Error {
     this.failedChecks = params.failedChecks;
   }
 
-  toStopOutcome(): StopOutcome {
+  [TO_STOP_OUTCOME](): StopOutcome {
     return {
       stage: "merge", stopReason: this.stopReason, question: this.question,
       extra: omitUndefined({ prNumber: this.prNumber, prUrl: this.prUrl || undefined, failedChecks: this.failedChecks?.length ? this.failedChecks : undefined }),
@@ -280,7 +280,7 @@ export class MergeChecksNotReadyError extends Error {
     this.prUrl = prUrl;
   }
 
-  toStopOutcome(_stage: unknown, runId: string): StopOutcome {
+  [TO_STOP_OUTCOME](_stage: unknown, runId: string): StopOutcome {
     return {
       stage: "merge", stopReason: "merge_checks_not_ready",
       question: `PR #${this.prNumber}${this.prUrl ? ` (${this.prUrl})` : ""} cannot merge because CI checks are not ready: ${this.checksLine}. Resume with \`fullsend resume ${runId}\` once CI is ready or to fix the failing checks.`,
@@ -312,7 +312,7 @@ export class MergePrecheckRefusedError extends Error {
     this.prUrl = prUrl;
   }
 
-  toStopOutcome(_stage: unknown, runId: string): StopOutcome {
+  [TO_STOP_OUTCOME](_stage: unknown, runId: string): StopOutcome {
     return {
       stage: "merge", stopReason: "merge_precheck_refused",
       question: `PR #${this.prNumber}${this.prUrl ? ` (${this.prUrl})` : ""} was refused by \`gate merge\` (${this.detail}). Resolve the failing gate check(s), then run \`fullsend resume ${runId}\`.`,

@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { isRecord, omitUndefined, readNonEmpty, readNumber, readString, readTrimmed } from "./codec.ts";
 import type { JournalStage } from "./journal_events.ts";
-import type { StopOutcome } from "./stop.ts";
+import { type StopOutcome, TO_STOP_OUTCOME } from "./stop.ts";
 import {
   createT3Port,
   type T3ThreadInterruptReply,
@@ -633,7 +633,7 @@ export class ThreadStalledError extends Error {
     this.question = init.question;
   }
 
-  toStopOutcome(stage: JournalStage): StopOutcome {
+  [TO_STOP_OUTCOME](stage: JournalStage): StopOutcome {
     return {
       stage,
       stopReason: this.stopReason,
@@ -659,7 +659,7 @@ export class TokenExpiredError extends Error {
     this.tokenExpiresAt = opts?.tokenExpiresAt;
   }
 
-  toStopOutcome(stage: JournalStage): StopOutcome {
+  [TO_STOP_OUTCOME](stage: JournalStage): StopOutcome {
     return {
       stage,
       stopReason: "token_expired",

@@ -14,7 +14,7 @@ import {
   replayJournal,
   replayJournalIfPresent,
 } from "./journal.ts";
-import type { StopOutcome } from "./stop.ts";
+import { type StopOutcome, TO_STOP_OUTCOME } from "./stop.ts";
 import type { LockFile } from "./lock.ts";
 import {
   type CheckerOutputByRole,
@@ -134,7 +134,7 @@ export class CheckerRunawayError extends Error {
     this.question = question;
   }
 
-  toStopOutcome(stage: JournalStage): StopOutcome {
+  [TO_STOP_OUTCOME](stage: JournalStage): StopOutcome {
     return {
       stage, stopReason: "checker_runaway", question: this.question,
       extra: omitUndefined({
@@ -182,7 +182,7 @@ export class CheckerCapCleanupError extends Error {
     this.question = question;
   }
 
-  toStopOutcome(stage: JournalStage): StopOutcome {
+  [TO_STOP_OUTCOME](stage: JournalStage): StopOutcome {
     return {
       stage, stopReason: "checker_cleanup_uncertain", question: this.question,
       extra: omitUndefined({
@@ -241,7 +241,7 @@ export class CheckerNoOutputError extends Error {
     this.question = question;
   }
 
-  toStopOutcome(stage: JournalStage): StopOutcome {
+  [TO_STOP_OUTCOME](stage: JournalStage): StopOutcome {
     return {
       stage, stopReason: "checker_no_output", question: this.question,
       extra: omitUndefined({

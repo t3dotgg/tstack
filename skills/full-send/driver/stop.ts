@@ -117,8 +117,10 @@ export interface StopOutcome {
   readonly extra?: Partial<Omit<RunStoppedPayload, "stopReason" | "question">>;
 }
 
+export const TO_STOP_OUTCOME = Symbol("fullsend.toStopOutcome");
+
 export interface StopConvertible {
-  toStopOutcome(stage: JournalStage, runId: string): StopOutcome;
+  [TO_STOP_OUTCOME](stage: JournalStage, runId: string): StopOutcome;
 }
 
 export class StageScopedError extends Error {
@@ -134,18 +136,19 @@ export function errorToStop(
   err: unknown,
   ctx: { readonly runDir: string; readonly nextSeq: () => number; readonly writeAtomic: (p: string, body: string, mode: number) => void },
 ): StopOutcome {
-  if (typeof err === "object" && err !== null && typeof (err as Partial<StopConvertible>).toStopOutcome === "function") {
-    return (err as StopConvertible).toStopOutcome(stage, runId);
+  if (typeof err === "object" && err !== null && typeof (err as Partial<StopConvertible>)[TO_STOP_OUTCOME] === "function") {
+    return (err as StopConvertible)[TO_STOP_OUTCOME](stage, runId);
   }
   const errorName = err instanceof Error && err.name ? err.name : typeof err;
   const errorMessage = err instanceof Error ? err.message : String(err);
-  const errorStack = err instanceof Error && typeof err.stack === "string" ? err.stack : undefined;
-  const causeText =
+  const errorStack = err instanceof Error && typeof err.stack === "string" && err.stack ? err.stack : undefined;
+  const rawCause =
     err instanceof Error && "cause" in err && err.cause !== undefined
       ? err.cause instanceof Error
         ? `${err.cause.name}: ${err.cause.message}${err.cause.stack ? `\n${err.cause.stack}` : ""}`
         : String(err.cause)
       : undefined;
+  const causeText = rawCause || undefined;
   const logsDir = join(ctx.runDir, "logs");
   mkdirSync(logsDir, { recursive: true, mode: 0o700 });
   chmodSync(logsDir, 0o700);
