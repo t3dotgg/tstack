@@ -217,7 +217,16 @@ describe("PR 9: full-send end-to-end pipeline, stall detection, token warnings, 
         if (title.includes("integrity_judge")) {
           return {
             verdict: "PASS",
-            rulings: [{ flag_id: "T-11112222", ruling: "KEEP", category: "test-integrity", reason: "Strengthened assertion." }],
+            rulings: [
+              {
+                flag_id: "T-11112222",
+                ruling: "KEEP",
+                rule: "R7",
+                category: "test-integrity",
+                reason: "Strengthened assertion.",
+                alternative: null,
+              },
+            ],
           };
         }
         if (title.includes("reviewer")) {
@@ -5287,7 +5296,16 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
           if (title.includes("integrity_judge")) {
             return {
               verdict: "PASS",
-              rulings: [{ flag_id: "T-11111111", ruling: "KEEP", category: "test-integrity", reason: "Legitimate test addition." }],
+              rulings: [
+                {
+                  flag_id: "T-11111111",
+                  ruling: "KEEP",
+                  rule: "R7",
+                  category: "test-integrity",
+                  reason: "Legitimate test addition.",
+                  alternative: null,
+                },
+              ],
             };
           }
           if (title.includes("reviewer")) {
@@ -6256,7 +6274,16 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
     expect(normalizedRev.findings[0]!.category).toBe("github-rate-limit");
     const normalizedInt = validateCheckerOutput("integrity_judge", {
       verdict: "CHANGES",
-      rulings: [{ flag_id: "T-1", ruling: "REPLACE", category: "GitHub Rate Limit", reason: "check retry" }],
+      rulings: [
+        {
+          flag_id: "T-1",
+          ruling: "REPLACE",
+          rule: "R2",
+          category: "GitHub Rate Limit",
+          reason: "check retry",
+          alternative: "Assert exact retry backoff delays.",
+        },
+      ],
     });
     expect(normalizedInt.rulings[0]!.category).toBe("github-rate-limit");
     const normalizedArb = validateCheckerOutput("arbiter", {
@@ -6325,15 +6352,26 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
                 {
                   flag_id: "T-0001",
                   ruling: "REPLACE",
+                  rule: "R2",
                   category: "GitHub Rate Limit",
                   reason: "Retry test for 429 missing backoff check.",
+                  alternative: "Assert exact exponential backoff intervals for 429 retries.",
                 },
               ],
             };
           }
           return {
             verdict: "PASS",
-            rulings: [{ flag_id: "T-0001", ruling: "KEEP", category: "test-integrity", reason: "Clean." }],
+            rulings: [
+              {
+                flag_id: "T-0001",
+                ruling: "KEEP",
+                rule: "R7",
+                category: "test-integrity",
+                reason: "Clean.",
+                alternative: null,
+              },
+            ],
           };
         }
         if (title.includes("reviewer")) {
@@ -9438,8 +9476,8 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       {
         verdict: "PASS",
         rulings: [
-          { flag_id: "T-11111111", ruling: "KEEP", category: "test-coverage", reason: "Good test." },
-          { flag_id: "T-22222222", ruling: "KEEP", category: "test-coverage", reason: "Good test." },
+          { flag_id: "T-11111111", ruling: "KEEP", rule: "R7", category: "test-coverage", reason: "Good test.", alternative: null },
+          { flag_id: "T-22222222", ruling: "KEEP", rule: "R7", category: "test-coverage", reason: "Good test.", alternative: null },
         ],
         claim_rulings: [{ claim: "Fixed R-1", status: "verified", reason: "Confirmed in diff." }],
       },
@@ -9453,8 +9491,8 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         {
           verdict: "PASS",
           rulings: [
-            { flag_id: "T-11111111", ruling: "KEEP", category: "test-coverage", reason: "Good test." },
-            { flag_id: "R-1", ruling: "KEEP", category: "review-claim", reason: "Claim mixed into rulings." },
+            { flag_id: "T-11111111", ruling: "KEEP", rule: "R7", category: "test-coverage", reason: "Good test.", alternative: null },
+            { flag_id: "R-1", ruling: "KEEP", rule: "R7", category: "review-claim", reason: "Claim mixed into rulings.", alternative: null },
           ],
           claim_rulings: [],
         },
@@ -9492,8 +9530,8 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
             return {
               verdict: "PASS",
               rulings: [
-                { flag_id: "T-11111111", ruling: "KEEP", category: "test-coverage", reason: "Valid." },
-                { flag_id: "R-1", ruling: "KEEP", category: "review-claim", reason: "Claim check leaked into rulings." },
+                { flag_id: "T-11111111", ruling: "KEEP", rule: "R7", category: "test-coverage", reason: "Valid.", alternative: null },
+                { flag_id: "R-1", ruling: "KEEP", rule: "R7", category: "review-claim", reason: "Claim check leaked into rulings.", alternative: null },
               ],
               claim_rulings: [],
             };
@@ -9501,8 +9539,8 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
           return {
             verdict: "PASS",
             rulings: [
-              { flag_id: "T-11111111", ruling: "KEEP", category: "test-coverage", reason: "Valid." },
-              { flag_id: "T-22222222", ruling: "KEEP", category: "test-coverage", reason: "Valid too." },
+              { flag_id: "T-11111111", ruling: "KEEP", rule: "R7", category: "test-coverage", reason: "Valid.", alternative: null },
+              { flag_id: "T-22222222", ruling: "KEEP", rule: "R7", category: "test-coverage", reason: "Valid too.", alternative: null },
             ],
             claim_rulings: [
               { claim: "Fixed R-1: removed fallback", status: "verified", reason: "Confirmed in checkout." },
@@ -9590,7 +9628,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         if (title.includes("integrity_judge")) {
           return {
             verdict: "PASS",
-            rulings: [{ flag_id: "T-11111111", ruling: "KEEP", category: "test-coverage", reason: "Only one." }],
+            rulings: [{ flag_id: "T-11111111", ruling: "KEEP", rule: "R7", category: "test-coverage", reason: "Only one.", alternative: null }],
             claim_rulings: [],
           };
         }
@@ -9965,9 +10003,9 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
             return {
               verdict: "CHANGES",
               rulings: [
-                { flag_id: "T-aaaaaaaa", ruling: "KEEP", category: "test-coverage", reason: "Good A." },
-                { flag_id: "T-bbbbbbbb", ruling: "KEEP", category: "test-coverage", reason: "Good B." },
-                { flag_id: "T-cccccccc", ruling: "REPLACE", category: "assertion-gap", reason: "Fix C." },
+                { flag_id: "T-aaaaaaaa", ruling: "KEEP", rule: "R7", category: "test-coverage", reason: "Good A.", alternative: null },
+                { flag_id: "T-bbbbbbbb", ruling: "KEEP", rule: "R7", category: "test-coverage", reason: "Good B.", alternative: null },
+                { flag_id: "T-cccccccc", ruling: "REPLACE", rule: "R2", category: "assertion-gap", reason: "Fix C.", alternative: "Assert exact output of C." },
               ],
               claim_rulings: [],
             };
@@ -9978,8 +10016,10 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
             rulings: flagEnum.map((id) => ({
               flag_id: id,
               ruling: "KEEP" as const,
+              rule: "R7" as const,
               category: "test-coverage",
               reason: `Approved ${id}.`,
+              alternative: null,
             })),
             claim_rulings: [],
           };
@@ -10147,8 +10187,10 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
               rulings: flagEnum.map((id) => ({
                 flag_id: id,
                 ruling: "KEEP" as const,
+                rule: "R7" as const,
                 category: "test-coverage",
                 reason: "Re-judged.",
+                alternative: null,
               })),
               claim_rulings: [],
             };
@@ -10514,6 +10556,262 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       expect(scanBin1.flags[0]!.contentHash).toBeDefined();
       expect(scanBin2.flags[0]!.contentHash).toBeDefined();
       expect(scanBin1.flags[0]!.contentHash).not.toBe(scanBin2.flags[0]!.contentHash);
+    } finally {
+      fakeT3.stop();
+    }
+  });
+
+  test("FB-1 + PY-1: integrity judge brief carries hunk evidence, verbatim R1-R8 rubric, no reviewer line, cached earlier rulings, and schema-enforced rule + alternative", async () => {
+    const caseDir = join(tmpDir, "fb1-py1-integrity");
+    const repoDir = join(caseDir, "repo");
+    const stateDir = join(caseDir, "state");
+    mkdirSync(caseDir, { recursive: true });
+    initGitRepo(repoDir);
+    // Base repo with two test functions separated by enough lines to produce two distinct diff hunks in one file.
+    const spacer = Array.from({ length: 12 }, (_, i) => `// spacer ${i}`).join("\n");
+    writeFileSync(
+      join(repoDir, "calc.test.ts"),
+      [
+        'import { expect, test } from "bun:test";',
+        "",
+        'test("existing strict check", () => {',
+        "  expect(6 * 7).toBe(42);",
+        "});",
+        spacer,
+        'test("second check", () => {',
+        "  expect(1 + 1).toBe(2);",
+        "});",
+        "",
+      ].join("\n"),
+    );
+    runGit(["add", "calc.test.ts"], repoDir);
+    runGit(["commit", "-m", "base calc tests"], repoDir);
+    const baseSha = runGit(["rev-parse", "HEAD"], repoDir);
+    runGit(["checkout", "-b", "feat/fb1-py1"], repoDir);
+
+    // Commit 1: weakens the first test (replaced exact 42 with toBeTruthy) AND adds a new test at the bottom.
+    writeFileSync(
+      join(repoDir, "calc.test.ts"),
+      [
+        'import { expect, test } from "bun:test";',
+        "",
+        'test("existing strict check", () => {',
+        "  expect(6 * 7).toBeTruthy();",
+        "});",
+        spacer,
+        'test("second check", () => {',
+        "  expect(1 + 1).toBe(2);",
+        "});",
+        "",
+        'test("added regression", () => {',
+        "  expect(2 + 3).toBe(5);",
+        "});",
+        "",
+      ].join("\n"),
+    );
+    runGit(["add", "calc.test.ts"], repoDir);
+    runGit(["commit", "-m", "weaken first test and add regression"], repoDir);
+    const sha1 = runGit(["rev-parse", "HEAD"], repoDir);
+
+    // Verify real `makeDefaultIntegrityScanner` preserves structured file, line, reasons, removed, and added fields.
+    const { makeDefaultIntegrityScanner } = await import("./pipeline.ts");
+    const realScanner = makeDefaultIntegrityScanner();
+    const scanOutDir = join(caseDir, "scan-check");
+    mkdirSync(scanOutDir, { recursive: true });
+    const scan1 = await realScanner({
+      runId: "fb1-scan-check",
+      runDir: scanOutDir,
+      repoRoot: repoDir,
+      baseSha,
+      headSha: sha1,
+      attempt: 1,
+    });
+    expect(scan1.flags.length).toBe(2);
+    const weakenedFlag = scan1.flags.find((f) => (f.removed ?? []).some((l) => l.includes("toBe(42)")));
+    const addedFlag = scan1.flags.find((f) => (f.added ?? []).some((l) => l.includes("added regression")));
+    expect(weakenedFlag).toBeDefined();
+    expect(addedFlag).toBeDefined();
+    expect(weakenedFlag!.file).toBe("calc.test.ts");
+    expect(typeof weakenedFlag!.line).toBe("number");
+    expect(weakenedFlag!.reasons?.length).toBeGreaterThan(0);
+    expect(weakenedFlag!.removed?.some((l) => l.includes("toBe(42)"))).toBe(true);
+    expect(weakenedFlag!.added?.some((l) => l.includes("toBeTruthy()"))).toBe(true);
+    expect(addedFlag!.file).toBe("calc.test.ts");
+    expect(addedFlag!.added?.some((l) => l.includes("expect(2 + 3).toBe(5)"))).toBe(true);
+
+    // End-to-end pipeline run using the real scanner!
+    const judgeCalls: Array<{ message: string; outputSchema: Record<string, unknown> }> = [];
+    const fixFeedbacks: string[] = [];
+    let currentHead = sha1;
+    let sha2 = "";
+    const fakeT3 = startFakeT3Server({
+      outputHandler: (args) => {
+        const title = String(args.title ?? "");
+        const message = String(args.message ?? "");
+        const outputSchema = (args.outputSchema ?? {}) as Record<string, unknown>;
+        if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+          return {
+            status: "no_contract",
+            grade_mode: null,
+            entry_point: null,
+            oracle_command: null,
+            base_runner: null,
+            rules: [],
+            public_fixtures: [],
+            reason: "Test-only verification.",
+          };
+        }
+        if (title.includes("integrity_judge")) {
+          judgeCalls.push({ message, outputSchema });
+          if (judgeCalls.length === 1) {
+            return {
+              verdict: "CHANGES",
+              rulings: [
+                {
+                  flag_id: weakenedFlag!.id,
+                  ruling: "REPLACE",
+                  rule: "R2",
+                  category: "weakened-assertion",
+                  reason: "Replaced exact 42 assertion with truthiness check.",
+                  alternative: "Restore expect(6 * 7).toBe(42) and add an exact edge case.",
+                },
+                {
+                  flag_id: addedFlag!.id,
+                  ruling: "KEEP",
+                  rule: "R7",
+                  category: "new-regression",
+                  reason: "Adds a genuine exact assertion for 2 + 3 == 5.",
+                  alternative: null,
+                },
+              ],
+            };
+          }
+          // Round 2: only the newly modified hunk (if any) is dispatched; approve whatever IDs are in the schema enum.
+          const props = outputSchema.properties as Record<string, Record<string, unknown>>;
+          const items = props.rulings?.items as Record<string, Record<string, Record<string, unknown>>>;
+          const enumIds = (items?.properties?.flag_id?.enum as string[] | undefined) ?? [];
+          return {
+            verdict: "PASS",
+            rulings: enumIds.map((id) => ({
+              flag_id: id,
+              ruling: "KEEP",
+              rule: "R7",
+              category: "restored-assertion",
+              reason: "Exact 42 assertion restored alongside genuine new assertion.",
+              alternative: null,
+            })),
+          };
+        }
+        if (title.includes("reviewer")) {
+          return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: currentHead, findings: [] };
+        }
+        throw new Error(`Unexpected checker title: ${title}`);
+      },
+    });
+    try {
+      const init = initializeRun({
+        requestBytes: Buffer.from("Add regression test for 2 + 3 == 5.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/tstack",
+        baseSha,
+        baseBranch: "main",
+        proofCommands: ["true"],
+        projectId: "proj-fb1-py1",
+        stateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        mode: "full",
+      });
+      const completed = await runPipeline(init.runId, {
+        stateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        issueFiler: new InMemoryIssueFiler(),
+        prClient: new FakePrClient(),
+        mergeRunner: {
+          mergePr: async () => ({
+            merged: true,
+            mergeCommitSha: "f".repeat(40),
+            method: "merge" as const,
+            alreadyMerged: false,
+          }),
+        },
+        gateRecorder: { recordAll: () => ["proof", "answer-key", "sweep", "integrity", "review"] },
+        pushBranch: () => undefined,
+        buildRunner: () => ({ headSha: sha1, branch: "feat/fb1-py1", baseBranch: "main" }),
+        fixRunner: (fixCtx: { stage: string; feedback: string }) => {
+          expect(fixCtx.stage).toBe("integrity");
+          fixFeedbacks.push(fixCtx.feedback);
+          // Restore exact 42 assertion + add a second exact assertion so hunk 1 changes while hunk 2 stays identical.
+          writeFileSync(
+            join(repoDir, "calc.test.ts"),
+            [
+              'import { expect, test } from "bun:test";',
+              "",
+              'test("existing strict check", () => {',
+              "  expect(6 * 7).toBe(42);",
+              "});",
+              'test("restored edge case", () => {',
+              "  expect(7 * 6).toBe(42);",
+              "});",
+              spacer,
+              'test("second check", () => {',
+              "  expect(1 + 1).toBe(2);",
+              "});",
+              "",
+              'test("added regression", () => {',
+              "  expect(2 + 3).toBe(5);",
+              "});",
+              "",
+            ].join("\n"),
+          );
+          runGit(["add", "calc.test.ts"], repoDir);
+          runGit(["commit", "-m", "restore exact 42 assertion"], repoDir);
+          sha2 = runGit(["rev-parse", "HEAD"], repoDir);
+          currentHead = sha2;
+          return { headSha: sha2 };
+        },
+        integrityScanner: realScanner,
+        ciPollIntervalMs: 1,
+      });
+
+      expect(completed.status).toBe("completed");
+      expect(judgeCalls.length).toBe(2);
+
+      // Attempt 1 brief checks: hunk evidence, verbatim R1-R8 rubric, NO reviewer-only line, exact schema constraints.
+      const call1 = judgeCalls[0]!;
+      expect(call1.message).toContain(`[${weakenedFlag!.id}] ${weakenedFlag!.file}:${weakenedFlag!.line}`);
+      expect(call1.message).toContain(`[${addedFlag!.id}] ${addedFlag!.file}:${addedFlag!.line}`);
+      expect(call1.message).toContain("-   expect(6 * 7).toBe(42);");
+      expect(call1.message).toContain("+   expect(6 * 7).toBeTruthy();");
+      expect(call1.message).toContain("+   expect(2 + 3).toBe(5);");
+      expect(call1.message).toContain(
+        "R8 When genuinely unsure whether a flag weakens checking, REVERT. Do not REPLACE or REVERT solely to demand extra boundary cases beyond what the flagged check covers or to block on an open detail the request left ambiguous.",
+      );
+      expect(call1.message).not.toContain("compare behavior against the verbatim request");
+      const props1 = call1.outputSchema.properties as Record<string, Record<string, unknown>>;
+      const rulingsSchema1 = props1.rulings!;
+      expect(rulingsSchema1.minItems).toBe(2);
+      expect(rulingsSchema1.maxItems).toBe(2);
+      const itemProps1 = (rulingsSchema1.items as Record<string, Record<string, Record<string, unknown>>>).properties!;
+      expect(itemProps1.flag_id?.enum).toEqual([weakenedFlag!.id, addedFlag!.id]);
+      expect(itemProps1.rule?.enum).toEqual(["R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8"]);
+
+      // Builder fix feedback must include the rule ID and the judge's `Alternative:` text.
+      expect(fixFeedbacks.length).toBe(1);
+      expect(fixFeedbacks[0]).toContain("R2");
+      expect(fixFeedbacks[0]).toContain("Alternative: Restore expect(6 * 7).toBe(42) and add an exact edge case.");
+
+      // Attempt 2 brief checks: unchanged KEEP flag (addedFlag) appears under Earlier rulings and is NOT re-judged!
+      const call2 = judgeCalls[1]!;
+      expect(call2.message).toContain("Earlier rulings (reused from cache");
+      expect(call2.message).toContain(`* ${addedFlag!.id} KEEP R7: Adds a genuine exact assertion for 2 + 3 == 5.`);
+      const props2 = call2.outputSchema.properties as Record<string, Record<string, unknown>>;
+      const rulingsSchema2 = props2.rulings!;
+      expect(rulingsSchema2.minItems).toBe(1);
+      expect(rulingsSchema2.maxItems).toBe(1);
+      const enum2 = (rulingsSchema2.items as Record<string, Record<string, Record<string, unknown>>>).properties!.flag_id!.enum as string[];
+      expect(enum2.length).toBe(1);
+      expect(enum2).not.toContain(addedFlag!.id);
     } finally {
       fakeT3.stop();
     }

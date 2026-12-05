@@ -103,6 +103,7 @@ import {
   formatRunnerCommandForKeytool,
   FULL_SHA_RE,
   getIntegrityJudgeOutputSchema,
+  type IntegrityRule,
   normalizeRuleIds,
   type PublicFixtureCase,
   type ReviewerFinding,
@@ -255,8 +256,47 @@ export type SweepRunner = (ctx: SweepContext) => Promise<SweepOutput> | SweepOut
 export interface IntegrityScanFlag {
   readonly id: string;
   readonly summary: string;
+  readonly file?: string;
+  readonly line?: number;
+  readonly reasons?: ReadonlyArray<string>;
+  readonly removed?: ReadonlyArray<string>;
+  readonly added?: ReadonlyArray<string>;
+  readonly removedTotal?: number;
+  readonly addedTotal?: number;
   readonly contentHash?: string;
   readonly cacheable?: boolean;
+}
+
+export function formatIntegrityScanFlagForBrief(flag: IntegrityScanFlag): string {
+  const location =
+    flag.file && flag.line !== undefined
+      ? `${flag.file}:${flag.line}`
+      : flag.file || "";
+  const reasonsText =
+    flag.reasons && flag.reasons.length > 0 ? flag.reasons.join("; ") : undefined;
+  const header = location
+    ? `- [${flag.id}] ${location}${reasonsText ? `  [${reasonsText}]` : flag.summary ? `  [${flag.summary}]` : ""}`
+    : `- [${flag.id}] ${flag.summary}`;
+  const lines = [header];
+  if (flag.removed && flag.removed.length > 0) {
+    for (const line of flag.removed) {
+      lines.push(`  - ${line}`);
+    }
+  }
+  if (flag.added && flag.added.length > 0) {
+    for (const line of flag.added) {
+      lines.push(`  + ${line}`);
+    }
+  }
+  const addedRest = (flag.addedTotal ?? flag.added?.length ?? 0) - (flag.added?.length ?? 0);
+  if (addedRest > 0) {
+    lines.push(`  (new file: ${addedRest} other added line(s) not shown)`);
+  }
+  const removedRest = (flag.removedTotal ?? flag.removed?.length ?? 0) - (flag.removed?.length ?? 0);
+  if (removedRest > 0) {
+    lines.push(`  (deleted file: ${removedRest} more line(s); read it at the base)`);
+  }
+  return lines.join("\n");
 }
 
 function extractDispatchedIntegrityFlagIds(
@@ -276,8 +316,13 @@ function extractDispatchedIntegrityFlagIds(
   const scanHeaderIdx = beforeClaims.indexOf("### Finding / Scan Context");
   if (scanHeaderIdx === -1) return null;
   const afterScanHeader = beforeClaims.slice(scanHeaderIdx);
+  const earlierIdx = afterScanHeader.indexOf("\nEarlier rulings");
   const instructionsIdx = afterScanHeader.indexOf("\nInstructions:");
-  const scanSection = instructionsIdx === -1 ? afterScanHeader : afterScanHeader.slice(0, instructionsIdx);
+  const cutoff =
+    earlierIdx !== -1 && (instructionsIdx === -1 || earlierIdx < instructionsIdx)
+      ? earlierIdx
+      : instructionsIdx;
+  const scanSection = cutoff === -1 ? afterScanHeader : afterScanHeader.slice(0, cutoff);
   const ids: string[] = [];
   for (const line of scanSection.split("\n")) {
     const m = line.match(/^- \[([^\]]+)\]\s/u);
@@ -322,6 +367,13 @@ export function computeIntegrityFlagContentHash(baseSha: string, flag: Integrity
         baseSha,
         id: flag.id,
         summary: flag.summary,
+        ...(flag.file !== undefined ? { file: flag.file } : {}),
+        ...(flag.line !== undefined ? { line: flag.line } : {}),
+        ...(flag.reasons !== undefined ? { reasons: flag.reasons } : {}),
+        ...(flag.removed !== undefined ? { removed: flag.removed } : {}),
+        ...(flag.added !== undefined ? { added: flag.added } : {}),
+        ...(flag.addedTotal !== undefined ? { addedTotal: flag.addedTotal } : {}),
+        ...(flag.removedTotal !== undefined ? { removedTotal: flag.removedTotal } : {}),
       }),
       "utf8",
     ),
@@ -331,6 +383,7 @@ export function computeIntegrityFlagContentHash(baseSha: string, flag: Integrity
 interface CachedIntegrityKeepRuling {
   readonly flagId: string;
   readonly ruling: "KEEP";
+  readonly rule?: IntegrityRule;
   readonly category?: string;
   readonly reason: string;
   readonly contentHash: string;
@@ -367,6 +420,7 @@ function buildIntegrityKeepCache(
       byExactHash.set(`${r.flagId}:${r.contentHash}`, {
         flagId: r.flagId,
         ruling: "KEEP",
+        ...(r.rule ? { rule: r.rule } : {}),
         ...(r.category ? { category: r.category } : {}),
         reason: r.reason,
         contentHash: r.contentHash,
@@ -1003,6 +1057,7 @@ export function makeDefaultIntegrityScanner(
         const id = typeof o.id === "string" ? o.id : typeof o.flag_id === "string" ? o.flag_id : "";
         if (!id) continue;
         const file = typeof o.file === "string" ? o.file : "";
+        const line = typeof o.line === "number" && Number.isInteger(o.line) ? o.line : undefined;
         const reasons = Array.isArray(o.reasons) ? o.reasons.filter((r): r is string => typeof r === "string") : [];
         const kind =
           reasons.length > 0
@@ -1016,6 +1071,17 @@ export function makeDefaultIntegrityScanner(
         const added = Array.isArray(o.added) ? o.added.filter((l): l is string => typeof l === "string") : [];
         const addedTotal = typeof o.added_total === "number" ? o.added_total : added.length;
         const removedTotal = typeof o.removed_total === "number" ? o.removed_total : removed.length;
+        const baseFlagFields = {
+          id,
+          summary: file ? `${file}: ${kind}` : kind,
+          ...(file ? { file } : {}),
+          ...(line !== undefined ? { line } : {}),
+          ...(reasons.length > 0 ? { reasons } : {}),
+          removed,
+          added,
+          removedTotal,
+          addedTotal,
+        };
         const isNoTextDiff =
           (removed.length === 0 && added.length === 0) ||
           reasons.some((r) => r.includes("binary or mode change"));
@@ -1026,7 +1092,7 @@ export function makeDefaultIntegrityScanner(
         }
         if (isNoTextDiff && !gitRawEntry) {
           // If Git blob/mode metadata cannot be resolved for a no-text-diff flag, never cache it.
-          flags.push({ id, summary: file ? `${file}: ${kind}` : kind, cacheable: false });
+          flags.push({ ...baseFlagFields, cacheable: false });
           continue;
         }
         const contentHash = sha256Bytes(
@@ -1045,7 +1111,7 @@ export function makeDefaultIntegrityScanner(
             "utf8",
           ),
         );
-        flags.push({ id, summary: file ? `${file}: ${kind}` : kind, contentHash });
+        flags.push({ ...baseFlagFields, contentHash });
       }
       if (proc.exitCode === 1 && flags.length === 0) {
         throw new Error("test-integrity scan.py exited 1 but reported zero parseable flags.");
@@ -2949,7 +3015,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
               headSha,
               branch,
               baseBranch,
-              feedback: `Test-integrity rulings require changes on commit ${headSha}:\n${blocking.map((b) => `- ${b.flagId} ${b.ruling}${b.category ? ` (category=${b.category})` : ""}: ${b.reason}`).join("\n")}${resumedGeneralRule}`,
+              feedback: `Test-integrity rulings require changes on commit ${headSha}:\n${blocking.map((b) => `- ${b.flagId} ${b.ruling}${b.rule ? ` ${b.rule}` : ""}${b.category ? ` (category=${b.category})` : ""}: ${b.reason}${b.alternative ? ` Alternative: ${b.alternative}` : ""}`).join("\n")}${resumedGeneralRule}`,
             });
             headSha = fixed.newHeadSha;
             if (fixed.claims) claims = fixed.claims;
@@ -3041,9 +3107,11 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                 return {
                   flagId: flag.id,
                   ruling: "KEEP" as const,
+                  ...(cached.rule ? { rule: cached.rule } : {}),
                   ...(cached.category ? { category: cached.category } : {}),
                   ...(contentHash ? { contentHash } : {}),
                   reason: cached.reason,
+                  alternative: null,
                 };
               });
               append("integrity_recorded", "integrity", `${runId}:integrity:${attempt}`, {
@@ -3059,11 +3127,11 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
               });
             } else {
               const expectedFlagIds = flagsToJudge.map((e) => e.flag.id);
-              const flagLines = flagsToJudge.map((e) => `- [${e.flag.id}] ${e.flag.summary}`).join("\n");
-              const cacheNote =
+              const flagLines = flagsToJudge.map((e) => formatIntegrityScanFlagForBrief(e.flag)).join("\n\n");
+              const earlierRulingsSection =
                 cachedByFlagId.size > 0
-                  ? `\n\n(${cachedByFlagId.size} unchanged previously-KEEP flag(s) are reused from cache; judge ONLY the ${flagsToJudge.length} flag(s) listed above.)`
-                  : "";
+                  ? `\n\nEarlier rulings (reused from cache for ${cachedByFlagId.size} unchanged KEEP flag(s); judge ONLY the ${flagsToJudge.length} flag(s) listed above and do NOT include cached IDs in \`rulings\`):\n${[...cachedByFlagId.values()].map((c) => `* ${c.flagId} KEEP${c.rule ? ` ${c.rule}` : ""}: ${c.reason}`).join("\n")}`
+                  : "\n\nEarlier rulings: none";
               const briefId = `integrity-${attempt}-${headSha.slice(0, 12)}`;
               const briefRef =
                 reusedExistingBrief ??
@@ -3076,7 +3144,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                     briefId,
                     baseSha,
                     headSha,
-                    findingContext: `Test-integrity scan flags:\n${flagLines}${cacheNote}`,
+                    findingContext: `Test-integrity scan flags:\n${flagLines}${earlierRulingsSection}`,
                     builderClaims: claims,
                   });
                   return {
@@ -3086,9 +3154,10 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                     requestSha256: assembled.requestSha256,
                   };
                 })();
-              // R-P14 ("code owns the judge's answer shape"): constrain flag_id to an enum of scanned IDs,
-              // keep builder claims in separate claim_rulings, and validate 1-to-1 coverage inside runChecker
-              // BEFORE cleanup so misses route through repair turn -> fresh retry -> resumable stop (never a throw).
+              // R-P14 + PY-1 ("code owns the judge's answer shape"): constrain flag_id to an enum of scanned IDs,
+              // require rule (R1..R8) and non-empty alternative on REPLACE/REVERT, keep builder claims in separate
+              // claim_rulings, and validate inside runChecker BEFORE cleanup so misses route through repair -> retry -> stop.
+              const isReplayingCompletedLegacy = existingIntegrityChecker?.status === "completed";
               const checked = await runChecker({
                 runId,
                 runDir: runPaths.runDir,
@@ -3110,6 +3179,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                 validateOutputOverride: (raw) =>
                   validateIntegrityJudgeOutput(raw, {
                     expectedFlagIds,
+                    ...(isReplayingCompletedLegacy ? { allowLegacyMissingRuleAndAlternative: true } : {}),
                   }),
                 waitPollTimeoutMs: opts.waitPollTimeoutMs,
                 noProgressTimeoutMs: opts.checkerNoProgressTimeoutMs,
@@ -3141,9 +3211,11 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                   return {
                     flagId: flag.id,
                     ruling: "KEEP" as const,
+                    ...(cached.rule ? { rule: cached.rule } : {}),
                     ...(cached.category ? { category: cached.category } : {}),
                     ...(contentHash ? { contentHash } : {}),
                     reason: cached.reason,
+                    alternative: null,
                   };
                 }
                 const r = judgedByFlagId.get(flag.id)!;
@@ -3151,19 +3223,23 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                   return {
                     flagId: r.flag_id,
                     ruling: "KEEP" as const,
+                    ...(r.rule ? { rule: r.rule } : {}),
                     category: r.category,
                     originalRuling: r.ruling,
                     downgradedToNit: true,
                     ...(contentHash ? { contentHash } : {}),
                     reason: `[downgraded to nit: category '${r.category}' reached ${CATEGORY_GENERAL_RULE_THRESHOLD}+] ${r.reason}`,
+                    ...(r.alternative !== undefined ? { alternative: r.alternative } : {}),
                   };
                 }
                 return {
                   flagId: r.flag_id,
                   ruling: r.ruling,
+                  ...(r.rule ? { rule: r.rule } : {}),
                   category: r.category,
                   ...(contentHash ? { contentHash } : {}),
                   reason: r.reason,
+                  ...(r.alternative !== undefined ? { alternative: r.alternative } : {}),
                 };
               });
               const blocking = rulings.filter((r) => r.ruling === "REPLACE" || r.ruling === "REVERT");
@@ -3240,7 +3316,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                   headSha,
                   branch,
                   baseBranch,
-                  feedback: `Test-integrity rulings require changes on commit ${headSha}:\n${blocking.map((b) => `- ${b.flagId} ${b.ruling} (category=${b.category}): ${b.reason}`).join("\n")}${integrityGeneralRule}`,
+                  feedback: `Test-integrity rulings require changes on commit ${headSha}:\n${blocking.map((b) => `- ${b.flagId} ${b.ruling}${b.rule ? ` ${b.rule}` : ""} (category=${b.category}): ${b.reason}${b.alternative ? ` Alternative: ${b.alternative}` : ""}`).join("\n")}${integrityGeneralRule}`,
                 });
                 headSha = fixed.newHeadSha;
                 if (fixed.claims) claims = fixed.claims;
