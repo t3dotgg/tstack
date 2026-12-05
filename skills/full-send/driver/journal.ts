@@ -576,7 +576,8 @@ export function computeCategoryStateBeforeSeq(
     const p = entry.payload as unknown as Record<string, unknown>;
     if (entry.type === "review_round_completed" && Array.isArray(p.findings)) {
       for (const item of p.findings) {
-        if (isRecord(item)) bump(item.category);
+        // Out-of-scope review findings never block, so they never count toward a category's general rule.
+        if (isRecord(item) && item.in_scope !== false) bump(item.category);
       }
     } else if (entry.type === "integrity_recorded" && Array.isArray(p.rulings)) {
       for (const item of p.rulings) {

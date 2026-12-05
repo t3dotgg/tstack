@@ -599,6 +599,12 @@ function buildBriefSuffix(params: AssembleBriefParams): string {
         "- Submit exactly one schema-valid JSON answer via `t3_submit_output`.",
       );
     }
+    if (params.role === "reviewer") {
+      contextLines.push(
+        "- Rubric: a blocker is a wrong outcome in real use within the request's scope. Edge cases beyond what the request asks, extra hardening and \"while you're here\" items are out of scope, and out of scope never blocks.",
+        "- Set `in_scope` on every finding: `true` only when it shows the change fails the request as written or breaks something that worked before; otherwise `false`. Out-of-scope findings are recorded as follow-ups in the PR, not fixed in this change.",
+      );
+    }
     if (params.role === "arbiter") {
       contextLines.push(
         "- Set `precedent_establishes_reading: true` ONLY when `precedent_cited` (`{ kind: \"codebase\" | \"standard\", reference, behavior }`) cites a concrete source that actually establishes the chosen reading; otherwise set `precedent_establishes_reading: false` (and `precedent_cited: null` if none exists).",

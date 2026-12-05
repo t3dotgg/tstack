@@ -131,7 +131,21 @@ export interface ReviewerFinding {
   readonly line: number | null;
   readonly summary: string;
   readonly claim_challenged: string | null;
+  /** Whether the finding shows the change fails the request as written or breaks what worked before. Absent (journals from before the field existed) counts as in scope. */
+  readonly in_scope?: boolean;
 }
+
+type ScopedFinding = { readonly severity?: ReviewerFinding["severity"]; readonly in_scope?: boolean };
+
+/** A blocker the builder must fix or dispute: any blocker not marked out of scope. */
+export const isBlockingFinding = (f: ScopedFinding): boolean => f.severity === "blocker" && f.in_scope !== false;
+
+/**
+ * Whether a finding keeps a review round open. Code, not the reviewer, decides: only an in-scope blocker.
+ * A finding from a journal written before `in_scope` existed keeps the old rule (anything but a nit).
+ */
+export const blocksApproval = (f: ScopedFinding): boolean =>
+  f.in_scope === undefined ? f.severity !== "nit" : f.in_scope && f.severity === "blocker";
 
 export interface ReviewerOutput {
   readonly verdict: "APPROVE" | "CHANGES";
@@ -1056,6 +1070,7 @@ const REVIEWER_FINDING_DEF = s.object({
   line: s.nullable(s.int({ min: 1 })),
   summary: s.string({ nonEmpty: true }),
   claim_challenged: s.nullable(s.string({ nonEmpty: true })),
+  in_scope: s.optionalInValidator(s.boolean()),
 });
 
 const REVIEWER_WIRE_DEF = s.object({
@@ -1075,7 +1090,7 @@ const REVIEWER_DEF: OutputSchema<ReviewerOutput> = {
         if (seenIds.has(f.id)) itemErrors.push(`duplicate finding id '${f.id}'`);
         seenIds.add(f.id);
       }
-      if (f.severity === "blocker") hasBlocker = true;
+      if (isBlockingFinding(f)) hasBlocker = true;
     });
     const parsed = s.object({
       verdict: s.enum(["APPROVE", "CHANGES"] as const),
@@ -1090,7 +1105,11 @@ const REVIEWER_DEF: OutputSchema<ReviewerOutput> = {
     if (parsed.verdict === "CHANGES" && Array.isArray(raw.findings) && raw.findings.length === 0) {
       errors.push("verdict 'CHANGES' requires at least one finding");
     }
-    return parsed;
+    // The effective verdict is the code's: CHANGES only for an in-scope blocker; should, nit and out-of-scope findings
+    // never block. Output with no `in_scope` on any finding (written before the field existed) keeps the reviewer's verdict.
+    const findings = parsed.findings ?? [];
+    if (findings.length > 0 && findings.every((f) => f.in_scope === undefined)) return parsed;
+    return { ...parsed, verdict: findings.some(blocksApproval) ? "CHANGES" : "APPROVE" };
   },
 };
 
@@ -1219,7 +1238,7 @@ const BUILDER_REPLY_BASE_DEF: OutputSchema<BuilderReplyOutput> = s.object(
 );
 
 function makeBuilderReplyDef(
-  findings?: ReadonlyArray<Pick<ReviewerFinding, "id" | "severity">>,
+  findings?: ReadonlyArray<Pick<ReviewerFinding, "id" | "severity" | "in_scope">>,
 ): OutputSchema<BuilderReplyOutput> {
   const blockerIds: string[] = [];
   const nonBlockerIds: string[] = [];
@@ -1230,7 +1249,7 @@ function makeBuilderReplyDef(
     if (typeof f.id !== "string" || f.id.trim().length === 0 || seen.has(f.id)) continue;
     seen.add(f.id);
     expectedIds.push(f.id);
-    if (f.severity === "blocker") {
+    if (isBlockingFinding(f)) {
       blockerIds.push(f.id);
       allowedActionsById.set(f.id, BLOCKER_REPLY_ACTION_SET);
     } else {
@@ -1330,7 +1349,7 @@ export function getIntegrityJudgeOutputSchema(opts?: {
 }
 
 export function getBuilderReplyOutputSchema(
-  findings?: ReadonlyArray<Pick<ReviewerFinding, "id" | "severity">>,
+  findings?: ReadonlyArray<Pick<ReviewerFinding, "id" | "severity" | "in_scope">>,
 ): Record<string, unknown> {
   return makeBuilderReplyDef(findings).toJsonSchema();
 }

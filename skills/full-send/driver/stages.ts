@@ -60,6 +60,7 @@ import {
 import { DEFAULT_REVIEWER_MAX_ROUNDS, inferModelFamily, type LockFile } from "./lock.ts";
 import {
   type BuilderFindingResponse,
+  blocksApproval,
   type BuilderReplyOutput,
   BuilderReplyValidationError,
   buildGeneralRuleBuilderInstruction,
@@ -2528,6 +2529,14 @@ function formatBuilderReplyPrompt(
     "- Include every finding ID exactly once.",
     "",
   ];
+  const outOfScopeIds = reviewOutput.findings.filter((f) => f.in_scope === false).map((f) => `\`${f.id}\``);
+  if (outOfScopeIds.length > 0) {
+    lines.splice(
+      lines.length - 1,
+      0,
+      `- Out of scope (${outOfScopeIds.join(", ")}): these never block, whatever their severity, and may be declined with a reason (they become follow-ups in the PR) unless the fix is trivial.`,
+    );
+  }
   if (generalRuleInstruction?.trim()) {
     lines.push(`**Required general rule:** ${generalRuleInstruction.trim()}`, "");
   }
@@ -2835,7 +2844,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
         const policy = applyCategoryGeneralRulePolicy({
           priorCounts: priorCat.counts,
           alreadyTriggered: priorCat.triggeredCategories,
-          items: activeFindings.map((f) => ({
+          items: activeFindings.filter((f) => f.in_scope !== false).map((f) => ({
             id: f.id,
             category: f.category,
             blocking: f.severity !== "nit",
@@ -2849,7 +2858,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
         if (
           policy.downgraded.length === 0 ||
           policy.newlyTriggered.length > 0 ||
-          effectiveFindings.some((f) => f.severity !== "nit")
+          effectiveFindings.some(blocksApproval)
         ) {
           throw new Error("Journaled category-downgrade approval still has blocking findings.");
         }
@@ -2881,14 +2890,14 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
           : undefined;
       const eligibleApproveItems = storedRawFindings
         ? storedRawFindings.flatMap((raw, idx) => {
-            if (!isRecord(raw)) return [];
+            if (!isRecord(raw) || raw.in_scope === false) return [];
             const category = readString(raw.category);
             if (category === undefined) return [];
             const sev = readString(raw.severity) ?? "nit";
             const id = readString(raw.id) ?? `f-${idx}`;
             return [{ id, category, blocking: sev !== "nit", originalSeverity: sev }];
           })
-        : reviewOutput.findings.map((f) => ({
+        : reviewOutput.findings.filter((f) => f.in_scope !== false).map((f) => ({
             id: f.id,
             category: f.category,
             blocking: f.severity !== "nit",
@@ -2954,7 +2963,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
       const policy = applyCategoryGeneralRulePolicy({
         priorCounts: priorCat.counts,
         alreadyTriggered: priorCat.triggeredCategories,
-        items: activeFindings.map((f) => ({
+        items: activeFindings.filter((f) => f.in_scope !== false).map((f) => ({
           id: f.id,
           category: f.category,
           blocking: f.severity !== "nit",
@@ -2966,7 +2975,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
       return !(
         policy.downgraded.length > 0 &&
         policy.newlyTriggered.length === 0 &&
-        effective.every((f) => f.severity === "nit")
+        !effective.some(blocksApproval)
       );
     });
     if (maxedOutRound) {
@@ -3233,7 +3242,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
       const approveCatPolicy = applyCategoryGeneralRulePolicy({
         priorCounts: approvePriorCat.counts,
         alreadyTriggered: approvePriorCat.triggeredCategories,
-        items: reviewOutput.findings.map((f) => ({
+        items: reviewOutput.findings.filter((f) => f.in_scope !== false).map((f) => ({
           id: f.id,
           category: f.category,
           blocking: f.severity !== "nit",
@@ -3296,7 +3305,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
     const categoryPolicy = applyCategoryGeneralRulePolicy({
       priorCounts: priorCategoryState.counts,
       alreadyTriggered: priorCategoryState.triggeredCategories,
-      items: unsettledFindings.map((f) => ({
+      items: unsettledFindings.filter((f) => f.in_scope !== false).map((f) => ({
         id: f.id,
         category: f.category,
         blocking: f.severity !== "nit",
@@ -3357,7 +3366,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
     if (
       categoryPolicy.downgraded.length > 0 &&
       categoryPolicy.newlyTriggered.length === 0 &&
-      activeFindings.every((f) => f.severity === "nit")
+      !activeFindings.some(blocksApproval)
     ) {
       appendJournalEvent(journalPath, {
         runId: params.runId,
@@ -3576,8 +3585,8 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
     for (const resp of responses) {
       const finding = findingById.get(resp.finding_id)!;
       if (resp.action === "fix") hasAnyFix = true;
-      // R-P19: every dispute goes to the arbiter, whatever the finding's severity.
-      if (resp.action === "dispute") {
+      // R-P19: every dispute goes to the arbiter, whatever the finding's severity; out-of-scope findings never do (follow-ups).
+      if (resp.action === "dispute" && finding.in_scope !== false) {
         disputedBlockers.push({ finding, response: resp });
       }
     }
