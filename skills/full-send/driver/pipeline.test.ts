@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { assembleBrief, DRIVER_REQUIRED_FILES_HEADING } from "./brief.ts";
+import { assembleBrief } from "./brief.ts";
 import {
   CHECKER_NO_OUTPUT_REPAIR_PROMPT,
   CheckerNoOutputError,
@@ -3923,19 +3923,24 @@ sys.exit(2)
 
       // R-P18: the reviewer is told the driver required the runner shim, so it never asks to delete it.
       expect(reviewerBriefs).toHaveLength(1);
+      // Whole section, bounded by a blank line before its heading and the next heading or `Instructions:` after it.
+      const sectionHeading = "### Driver-Required Files (not unrequested scope)";
       const expectedDriverRequiredSection = [
-        `### ${DRIVER_REQUIRED_FILES_HEADING}`,
+        sectionHeading,
         "",
         "The full-send driver required the builder to commit these files (for example the grading runner shim for the locked test entry point). They are part of the pipeline's contract, not scope the builder added on its own: never ask to delete or move them out of the change. Real defects inside them may still be reported.",
         "- `scripts/grade_runner.py`",
       ].join("\n");
       const reviewerBrief = reviewerBriefs[0]!;
-      const sectionHeading = `### ${DRIVER_REQUIRED_FILES_HEADING}`;
       expect(reviewerBrief.split(sectionHeading)).toHaveLength(2);
-      const sectionStart = reviewerBrief.indexOf(sectionHeading);
-      const sectionEnd = reviewerBrief.indexOf("\n\n", sectionStart + sectionHeading.length + 2);
-      expect(sectionEnd).toBeGreaterThan(sectionStart);
-      expect(reviewerBrief.slice(sectionStart, sectionEnd)).toBe(expectedDriverRequiredSection);
+      const sectionOpening = `\n\n${sectionHeading}\n`;
+      expect(reviewerBrief.includes(sectionOpening)).toBe(true);
+      const sectionStart = reviewerBrief.indexOf(sectionOpening) + 2;
+      const sectionBoundaries = ["\n\n### ", "\n\nInstructions:"]
+        .map((boundary) => reviewerBrief.indexOf(boundary, sectionStart + sectionHeading.length))
+        .filter((index) => index !== -1);
+      expect(sectionBoundaries).not.toHaveLength(0);
+      expect(reviewerBrief.slice(sectionStart, Math.min(...sectionBoundaries))).toBe(expectedDriverRequiredSection);
 
       // Both driver grade stage AND ShellGateRecorder (`gate record answer-key`) ran keytool.py with --oracle-files and --files, and ZERO failed early invocations occurred!
       const ktRecords = readFileSync(keytoolLogPath, "utf8")

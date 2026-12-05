@@ -15,7 +15,6 @@ import {
   ThirdFamilyViolationError,
   UpheldBlockerRedisputeError,
 } from "./arbiter.ts";
-import { DRIVER_REQUIRED_FILES_HEADING } from "./brief.ts";
 import { DEFAULT_FAKE_CAPABILITIES, startFakeT3Server } from "./fake_t3.ts";
 import {
   appendNextJournalEntry,
@@ -3144,22 +3143,28 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
 });
 
 /** Test-owned copy of the brief section that tells checkers which files the driver required (R-P18). */
+const DRIVER_REQUIRED_SECTION_HEADING = "### Driver-Required Files (not unrequested scope)";
+
 function expectedDriverRequiredSection(paths: ReadonlyArray<string>): string {
   return [
-    "### Driver-Required Files (not unrequested scope)",
+    DRIVER_REQUIRED_SECTION_HEADING,
     "",
     "The full-send driver required the builder to commit these files (for example the grading runner shim for the locked test entry point). They are part of the pipeline's contract, not scope the builder added on its own: never ask to delete or move them out of the change. Real defects inside them may still be reported.",
     ...paths.map((path) => `- \`${path}\``),
   ].join("\n");
 }
 
-/** The whole section, from its heading up to the blank line that ends it. */
+/** The whole section: after a blank line, from its heading through the next heading or `Instructions:` boundary. */
 function extractDriverRequiredSection(brief: string): string {
-  const heading = `### ${DRIVER_REQUIRED_FILES_HEADING}`;
-  expect(brief.split(heading)).toHaveLength(2);
-  const start = brief.indexOf(heading);
-  const end = brief.indexOf("\n\n", start + heading.length + 2);
-  return brief.slice(start, end === -1 ? undefined : end);
+  expect(brief.split(DRIVER_REQUIRED_SECTION_HEADING)).toHaveLength(2);
+  const opening = `\n\n${DRIVER_REQUIRED_SECTION_HEADING}\n`;
+  expect(brief.includes(opening)).toBe(true);
+  const start = brief.indexOf(opening) + 2;
+  const boundaries = ["\n\n### ", "\n\nInstructions:"]
+    .map((boundary) => brief.indexOf(boundary, start + DRIVER_REQUIRED_SECTION_HEADING.length))
+    .filter((index) => index !== -1);
+  expect(boundaries).not.toHaveLength(0);
+  return brief.slice(start, Math.min(...boundaries));
 }
 
 function expectExactDriverRequiredSection(brief: string, paths: ReadonlyArray<string>): void {
