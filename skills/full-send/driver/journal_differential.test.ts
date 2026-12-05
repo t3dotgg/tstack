@@ -46,6 +46,7 @@ describe("Step 2: codec, typed journal events, and split reducer", () => {
     expect(isRecord({})).toBe(true);
     expect(isRecord(null)).toBe(false);
     expect(isRecord([])).toBe(false);
+    expect(isRecord({ name: "  demo  ", count: 0, flag: false, mode: "a", note: null, tags: ["x"] })).toBe(true);
     expect(isRecord({ a: 1, b: 2 })).toBe(true);
     expect(isRecord({ index: 1, status: "ok" })).toBe(true);
     expect(isRecord({ ok: 1 })).toBe(true);
