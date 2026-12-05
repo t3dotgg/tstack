@@ -2134,45 +2134,60 @@ def _extract_python_tests(source: str) -> list[str]:
             return expr.attr
         return ''
 
-    # Collect imported aliases, assigned aliases, and local subclasses of `TestCase`
-    # (e.g. `from unittest import TestCase as Case`, `class Common(TestCase)`, `Alias = Common`, `class T(Alias)`)
-    # together to fixpoint so arbitrary interleaving of inheritance and assignment resolves.
-    def _is_testcase_class(cls: ast.ClassDef) -> bool:
-        for b in cls.bases:
-            bname = _attr_leaf(b)
-            if bname.endswith('TestCase') or bname in testcase_names:
-                return True
-        return False
+    def _iter_scope_stmts(stmts: list[ast.stmt]) -> list[ast.stmt]:
+        """Collect statements in the same lexical scope (descending into if/try/with, never into functions)."""
+        out: list[ast.stmt] = []
+        for st in stmts:
+            out.append(st)
+            if isinstance(st, ast.If):
+                out.extend(_iter_scope_stmts(st.body))
+                out.extend(_iter_scope_stmts(st.orelse))
+            elif isinstance(st, (ast.With, ast.AsyncWith, ast.For, ast.AsyncFor, ast.While)):
+                out.extend(_iter_scope_stmts(st.body))
+                out.extend(_iter_scope_stmts(getattr(st, 'orelse', [])))
+            elif isinstance(st, ast.Try):
+                out.extend(_iter_scope_stmts(st.body))
+                for h in st.handlers:
+                    out.extend(_iter_scope_stmts(h.body))
+                out.extend(_iter_scope_stmts(st.orelse))
+                out.extend(_iter_scope_stmts(st.finalbody))
+        return out
 
-    for node in tree.body:
-        if isinstance(node, ast.ImportFrom):
-            for alias in node.names:
-                if alias.name.endswith('TestCase'):
-                    testcase_names.add(alias.asname or alias.name)
-    while True:
-        before = len(testcase_names)
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ClassDef) and _is_testcase_class(node):
-                testcase_names.add(node.name)
-            elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-                rhs_leaf = _attr_leaf(node.value)
-                if rhs_leaf.endswith('TestCase') or rhs_leaf in testcase_names:
-                    testcase_names.add(node.targets[0].id)
-            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
-                rhs_leaf = _attr_leaf(node.value)
-                if rhs_leaf.endswith('TestCase') or rhs_leaf in testcase_names:
-                    testcase_names.add(node.target.id)
-        if len(testcase_names) == before:
-            break
+    def _resolve_scope_testcases(stmts: list[ast.stmt], inherited: set[str]) -> set[str]:
+        names = set(inherited)
+        scope_stmts = _iter_scope_stmts(stmts)
+        for node in scope_stmts:
+            if isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    if alias.name.endswith('TestCase'):
+                        names.add(alias.asname or alias.name)
+        while True:
+            before = len(names)
+            for node in scope_stmts:
+                if isinstance(node, ast.ClassDef):
+                    if any((_attr_leaf(b).endswith('TestCase') or _attr_leaf(b) in names) for b in node.bases):
+                        names.add(node.name)
+                elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                    rhs_leaf = _attr_leaf(node.value)
+                    if rhs_leaf.endswith('TestCase') or rhs_leaf in names:
+                        names.add(node.targets[0].id)
+                elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+                    rhs_leaf = _attr_leaf(node.value)
+                    if rhs_leaf.endswith('TestCase') or rhs_leaf in names:
+                        names.add(node.target.id)
+            if len(names) == before:
+                break
+        return names
 
-    def visit(nodes: list[ast.stmt], class_stack: list[str], *, collect_class: bool = False) -> None:
+    module_testcases = _resolve_scope_testcases(tree.body, testcase_names)
+
+    def visit(nodes: list[ast.stmt], class_stack: list[str], scope_tc: set[str], *, collect_class: bool = False) -> None:
         for node in nodes:
             if isinstance(node, ast.ClassDef):
-                cls_is_tc = _is_testcase_class(node)
-                if cls_is_tc:
-                    testcase_names.add(node.name)
+                cls_is_tc = any((_attr_leaf(b).endswith('TestCase') or _attr_leaf(b) in scope_tc) for b in node.bases)
                 cls_collect = cls_is_tc or node.name.startswith('Test')
-                visit(node.body, [*class_stack, node.name], collect_class=cls_collect)
+                inner_tc = _resolve_scope_testcases(node.body, scope_tc | ({node.name} if cls_is_tc else set()))
+                visit(node.body, [*class_stack, node.name], inner_tc, collect_class=cls_collect)
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 # Both unittest (TestCase subclasses) and pytest (top-level functions and Test* classes)
                 # collect functions/methods whose names start with `test`, while ignoring helper classes.
@@ -2180,7 +2195,7 @@ def _extract_python_tests(source: str) -> list[str]:
                     prefix = f'{".".join(class_stack)}.' if class_stack else ''
                     found.append(f'{prefix}{node.name}')
 
-    visit(tree.body, [])
+    visit(tree.body, [], module_testcases)
     return found
 
 
@@ -3265,6 +3280,13 @@ def _expected_swift_identity(
     return expected_mod, swift_testing_ambiguous, colliding_suites, None
 
 
+TOML_STR_VAL_RE = r'(?:"([^"]+)"|\'([^\']+)\')'
+
+
+def _toml_match_val(m: re.Match[str]) -> str:
+    return (m.group(1) if m.group(1) is not None else m.group(2)) or ''
+
+
 def _parse_cargo_toml_manifest(
     cargo_toml: Path,
 ) -> tuple[str | None, str | None, str | None, list[tuple[str, str | None]], list[tuple[str, str | None]], set[str]]:
@@ -3335,25 +3357,26 @@ def _parse_cargo_toml_manifest(
                 _flush()
                 section = re.sub(r'\s+', '', s)
                 continue
-            m = re.match(r'^name\s*=\s*"([^"]+)"', s)
+            m = re.match(rf'^name\s*=\s*{TOML_STR_VAL_RE}', s)
             if m:
+                val = _toml_match_val(m)
                 if section == '[package]' and pkg_name is None:
-                    pkg_name = m.group(1)
+                    pkg_name = val
                 elif section == '[lib]' and lib_name is None:
-                    lib_name = m.group(1)
+                    lib_name = val
                 elif section in ('[[bin]]', '[[test]]'):
-                    cur_name = m.group(1)
-            mp = re.match(r'^path\s*=\s*"([^"]+)"', s)
+                    cur_name = val
+            mp = re.match(rf'^path\s*=\s*{TOML_STR_VAL_RE}', s)
             if mp:
-                p = _norm_repo_rel(mp.group(1))
+                p = _norm_repo_rel(_toml_match_val(mp))
                 if section == '[lib]':
                     lib_path = p
                     non_test_paths.add(p)
                 elif section in ('[[bin]]', '[[test]]', '[[example]]', '[[bench]]'):
                     cur_path = p
-            mb = re.match(r'^build\s*=\s*"([^"]+)"', s)
+            mb = re.match(rf'^build\s*=\s*{TOML_STR_VAL_RE}', s)
             if mb and section == '[package]':
-                non_test_paths.add(_norm_repo_rel(mb.group(1)))
+                non_test_paths.add(_norm_repo_rel(_toml_match_val(mb)))
         _flush()
         return pkg_name, lib_name, lib_path, bins, tests, non_test_paths
 
@@ -3423,7 +3446,7 @@ def _cargo_toml_workspace_lists(cargo_toml: Path) -> tuple[bool, bool, list[str]
                 if buf_key is not None:
                     buf_str += ' ' + s
                     if ']' in s:
-                        vals = re.findall(r'"([^"]+)"', buf_str)
+                        vals = [a or b for a, b in re.findall(TOML_STR_VAL_RE, buf_str)]
                         (members if buf_key == 'members' else exclude).extend(vals)
                         buf_key = None
                         buf_str = ''
@@ -3432,16 +3455,16 @@ def _cargo_toml_workspace_lists(cargo_toml: Path) -> tuple[bool, bool, list[str]
                     m = re.match(rf'^{k}\s*=\s*(\[.*)$', s)
                     if m:
                         if ']' in m.group(1):
-                            vals = re.findall(r'"([^"]+)"', m.group(1))
+                            vals = [a or b for a, b in re.findall(TOML_STR_VAL_RE, m.group(1))]
                             (members if k == 'members' else exclude).extend(vals)
                         else:
                             buf_key = k
                             buf_str = m.group(1)
                         break
             elif section in ('[dependencies]', '[dev-dependencies]', '[build-dependencies]'):
-                mp = re.search(r'\bpath\s*=\s*"([^"]+)"', s)
+                mp = re.search(rf'\bpath\s*=\s*{TOML_STR_VAL_RE}', s)
                 if mp:
-                    path_deps.append(mp.group(1).strip())
+                    path_deps.append(_toml_match_val(mp).strip())
         return has_ws, has_pkg, members, exclude, path_deps
 
 
@@ -3495,43 +3518,64 @@ def _cargo_root_workspace_members(worktree: Path) -> set[str] | None:
 
 
 def _cargo_file_target_kinds(worktree: Path, rel_path: str) -> tuple[bool, bool]:
-    """Return `(is_manifest_test_only, is_non_test_target)` for a `.rs` file using Cargo metadata with TOML fallback.
-    Dual-use files (declared as both a `lib`/`bin`/`example`/`bench`/`custom-build` target AND `[[test]]`,
-    or living under `src/` / `build.rs`) are ALWAYS treated as non-test targets so base production code is preserved."""
+    """Return `(is_manifest_test_only, is_non_test_target)` for a `.rs` file by aggregating target kinds across ALL
+    packages in the worktree (via `cargo metadata`, with Cargo.toml fallback). Dual-use files — including files shared
+    across packages (e.g. `beta` declaring `[lib] path = "../alpha/tests/shared.rs"`) — are ALWAYS non-test targets.
+    When classification is uncertain (no `cargo metadata` and no `tomllib`), fail closed on whole-file overlay."""
     if not rel_path.endswith('.rs'):
         return False, False
     norm_target = _norm_repo_rel(rel_path)
     root_res = worktree.resolve()
     target_abs = (root_res / norm_target).resolve()
+
+    # Check if the file lives under any crate's `src/` or is `build.rs`.
     cur = target_abs.parent
     crate_dir: Path | None = None
     while True:
         ct = cur / 'Cargo.toml'
         if ct.is_file():
-            pkg_name, _, _, _, _, _ = _parse_cargo_toml_manifest(ct)
-            if pkg_name is not None:
-                crate_dir = cur
-                break
+            crate_dir = cur
+            break
         if cur == root_res or cur.parent == cur:
             break
         cur = cur.parent
-    if crate_dir is None:
-        return False, False
-    try:
-        rel_in_crate = target_abs.relative_to(crate_dir).as_posix()
-    except ValueError:
-        return False, False
+    in_src_or_build = False
+    if crate_dir is not None:
+        try:
+            rel_in_crate = target_abs.relative_to(crate_dir).as_posix()
+            in_src_or_build = rel_in_crate.startswith('src/') or rel_in_crate == 'build.rs'
+        except ValueError:
+            pass
 
-    in_src_or_build = rel_in_crate.startswith('src/') or rel_in_crate == 'build.rs'
-    meta = _cargo_metadata(worktree, str(crate_dir / 'Cargo.toml'))
-    if meta is not None:
-        own_ct = (crate_dir / 'Cargo.toml').resolve()
+    # Query `cargo metadata` across all Cargo.toml roots in the worktree so cross-package shared paths are detected.
+    matched_kinds: set[str] = set()
+    any_meta_ok = False
+    checked_metas: set[Path] = set()
+    candidate_cts: list[Path] = []
+    if (root_res / 'Cargo.toml').is_file():
+        candidate_cts.append(root_res / 'Cargo.toml')
+    if crate_dir is not None and (crate_dir / 'Cargo.toml').is_file():
+        candidate_cts.append(crate_dir / 'Cargo.toml')
+    for ct in sorted(worktree.rglob('Cargo.toml')):
+        if '.git' in ct.parts or 'target' in ct.parts:
+            continue
+        candidate_cts.append(ct)
+
+    seen_pkg_manifests: set[Path] = set()
+    for ct in candidate_cts:
+        ct_res = ct.resolve()
+        if ct_res in checked_metas or ct_res in seen_pkg_manifests:
+            continue
+        checked_metas.add(ct_res)
+        meta = _cargo_metadata(worktree, str(ct_res))
+        if meta is None:
+            continue
+        any_meta_ok = True
         for pkg in meta.get('packages') or []:
             if not isinstance(pkg, dict):
                 continue
-            if Path(str(pkg.get('manifest_path', ''))).resolve() != own_ct:
-                continue
-            matched_kinds: set[str] = set()
+            pmp = Path(str(pkg.get('manifest_path', ''))).resolve()
+            seen_pkg_manifests.add(pmp)
             for tgt in pkg.get('targets') or []:
                 if not isinstance(tgt, dict):
                     continue
@@ -3539,13 +3583,36 @@ def _cargo_file_target_kinds(worktree: Path, rel_path: str) -> tuple[bool, bool]
                     for k in tgt.get('kind') or []:
                         if isinstance(k, str):
                             matched_kinds.add(k)
-            has_non_test = in_src_or_build or any(k != 'test' for k in matched_kinds)
-            is_test_only = (not has_non_test) and ('test' in matched_kinds)
-            return is_test_only, has_non_test
 
-    _, _, lib_path, _, test_entries, non_test_paths = _parse_cargo_toml_manifest(crate_dir / 'Cargo.toml')
-    has_non_test = in_src_or_build or (rel_in_crate in non_test_paths) or (lib_path == rel_in_crate)
-    is_test_only = (not has_non_test) and any(tpath == rel_in_crate for _, tpath in test_entries)
+    # Also inspect any Cargo.toml not covered by `cargo metadata` (e.g. synthetic fixtures or when cargo is absent).
+    has_tomllib = False
+    try:
+        import tomllib  # noqa: F401
+        has_tomllib = True
+    except Exception:
+        pass
+
+    for ct in candidate_cts:
+        ct_res = ct.resolve()
+        if ct_res in seen_pkg_manifests:
+            continue
+        seen_pkg_manifests.add(ct_res)
+        _, _, lib_path, _, test_entries, non_test_paths = _parse_cargo_toml_manifest(ct_res)
+        for p in non_test_paths:
+            if (ct_res.parent / p).resolve() == target_abs:
+                matched_kinds.add('lib')
+        if lib_path is not None and (ct_res.parent / lib_path).resolve() == target_abs:
+            matched_kinds.add('lib')
+        for _, tp in test_entries:
+            if tp is not None and (ct_res.parent / tp).resolve() == target_abs:
+                matched_kinds.add('test')
+
+    has_non_test = in_src_or_build or any(k != 'test' for k in matched_kinds)
+    # Fail closed on whole-file overlay for custom manifest `[[test]]` when neither `cargo metadata` nor `tomllib`
+    # could authoritatively parse the manifest(s).
+    if not any_meta_ok and not has_tomllib:
+        return False, has_non_test
+    is_test_only = (not has_non_test) and ('test' in matched_kinds)
     return is_test_only, has_non_test
 
 
@@ -3559,13 +3626,18 @@ def _is_cargo_non_test_target_file(worktree: Path, rel_path: str) -> bool:
     return is_non_test
 
 
-def _cargo_command_selection(command: list[str] | None) -> tuple[list[str], bool, list[str]]:
-    """Return `(selected_pkgs, has_workspace_or_all, manifest_paths)` parsed from a Cargo command before `--`."""
+def _cargo_command_selection(
+    command: list[str] | None,
+) -> tuple[list[str], bool, list[str], bool, list[str], list[str]]:
+    """Return `(selected_pkgs, has_workspace_or_all, manifest_paths, has_lib, selected_bins, selected_tests)`."""
     if not command:
-        return [], False, []
+        return [], False, [], False, [], []
     selected_pkgs: list[str] = []
     manifest_paths: list[str] = []
+    selected_bins: list[str] = []
+    selected_tests: list[str] = []
     has_workspace = False
+    has_lib = False
     i = 0
     while i < len(command):
         arg = command[i]
@@ -3573,6 +3645,10 @@ def _cargo_command_selection(command: list[str] | None) -> tuple[list[str], bool
             break
         if arg in ('--workspace', '--all'):
             has_workspace = True
+            i += 1
+            continue
+        if arg == '--lib':
+            has_lib = True
             i += 1
             continue
         if arg in ('-p', '--package') and i + 1 < len(command):
@@ -3595,8 +3671,24 @@ def _cargo_command_selection(command: list[str] | None) -> tuple[list[str], bool
             manifest_paths.append(_norm_repo_rel(arg.split('=', 1)[1]))
             i += 1
             continue
+        if arg == '--bin' and i + 1 < len(command):
+            selected_bins.append(command[i + 1])
+            i += 2
+            continue
+        if arg.startswith('--bin='):
+            selected_bins.append(arg.split('=', 1)[1])
+            i += 1
+            continue
+        if arg == '--test' and i + 1 < len(command):
+            selected_tests.append(command[i + 1])
+            i += 2
+            continue
+        if arg.startswith('--test='):
+            selected_tests.append(arg.split('=', 1)[1])
+            i += 1
+            continue
         i += 1
-    return selected_pkgs, has_workspace, manifest_paths
+    return selected_pkgs, has_workspace, manifest_paths, has_lib, selected_bins, selected_tests
 
 
 def _expected_cargo_identity(
@@ -3606,6 +3698,171 @@ def _expected_cargo_identity(
     command: list[str] | None,
 ) -> tuple[set[str], str, set[str] | None, str | None]:
     norm_target = _norm_repo_rel(target_file)
+    selected_pkgs, has_workspace, manifest_paths, has_lib, selected_bins, selected_tests = _cargo_command_selection(command)
+    if len(manifest_paths) > 1:
+        return set(), '', None, f'Cargo command specifies multiple --manifest-path flags for {target_file}'
+
+    # 1. Primary path: resolve authoritative workspace, package, target source, kind, and executable via `cargo metadata`
+    #    BEFORE any regex TOML fallback so single-quoted or complex manifests work identically on Python 3.9+.
+    if worktree is not None:
+        root_res = worktree.resolve()
+        target_abs = (root_res / norm_target).resolve()
+        # Find nearest enclosing Cargo.toml (without relying on regex name parsing).
+        enclosing_ct: Path | None = None
+        cur = target_abs.parent
+        while True:
+            ct = cur / 'Cargo.toml'
+            if ct.is_file():
+                enclosing_ct = ct.resolve()
+                break
+            if cur == root_res or cur.parent == cur:
+                break
+            cur = cur.parent
+
+        cmd_manifest = manifest_paths[0] if manifest_paths else None
+        meta = _cargo_metadata(worktree, cmd_manifest)
+        if meta is not None:
+            ws_ids = set(meta.get('workspace_members') or [])
+            ws_pkgs = [
+                p for p in (meta.get('packages') or [])
+                if isinstance(p, dict) and p.get('id') in ws_ids
+            ]
+            # Locate the workspace package owning `target_abs` (preferring exact enclosing manifest, else nearest parent).
+            own_pkg_meta: dict[str, Any] | None = None
+            if enclosing_ct is not None:
+                own_pkg_meta = next(
+                    (p for p in ws_pkgs if Path(str(p.get('manifest_path', ''))).resolve() == enclosing_ct),
+                    None,
+                )
+            if own_pkg_meta is None:
+                candidates: list[tuple[int, dict[str, Any]]] = []
+                for p in ws_pkgs:
+                    pdir = Path(str(p.get('manifest_path', ''))).resolve().parent
+                    try:
+                        rel_p = target_abs.relative_to(pdir)
+                        candidates.append((len(rel_p.parts), p))
+                    except ValueError:
+                        continue
+                if candidates:
+                    candidates.sort(key=lambda item: item[0])
+                    own_pkg_meta = candidates[0][1]
+            if own_pkg_meta is None:
+                return (
+                    set(), '', None,
+                    f'Rust file {target_file} does not belong to any package in the Cargo workspace selected by the command',
+                )
+            meta_pkg_name = str(own_pkg_meta.get('name') or '')
+            if selected_pkgs and (has_workspace or set(selected_pkgs) != {meta_pkg_name}):
+                return (
+                    set(), '', None,
+                    f'Cargo command selects package(s) {", ".join(sorted(set(selected_pkgs)))}, not exclusively {meta_pkg_name} for {target_file}',
+                )
+            if len(ws_ids) > 1 and (has_workspace or not selected_pkgs or set(selected_pkgs) != {meta_pkg_name}):
+                return (
+                    set(), '', None,
+                    f'multi-package Rust workspace requires exclusive `-p {meta_pkg_name}` to verify {target_file}',
+                )
+            if has_workspace:
+                return set(), '', None, f'Cargo command must not use --workspace/--all for {target_file}'
+
+            pkg_dir = Path(str(own_pkg_meta['manifest_path'])).resolve().parent
+            pkg_rel = pkg_dir.relative_to(root_res).as_posix()
+            pkg_targets = [t for t in (own_pkg_meta.get('targets') or []) if isinstance(t, dict)]
+
+            def _target_matches_selector(tgt: dict[str, Any]) -> bool:
+                kinds = set(tgt.get('kind') or [])
+                tname = str(tgt.get('name') or '')
+                if not (has_lib or selected_bins or selected_tests):
+                    return True
+                if has_lib and bool(kinds & {'lib', 'rlib', 'dylib', 'cdylib', 'staticlib', 'proc-macro'}):
+                    return True
+                if selected_bins and 'bin' in kinds and tname in selected_bins:
+                    return True
+                if selected_tests and 'test' in kinds and tname in selected_tests:
+                    return True
+                return False
+
+            # Case A: `target_abs` is directly the `src_path` of one or more targets in `own_pkg_meta`
+            # (handles custom `[lib] path = 'shared.rs'`, dual-use `[lib]` + `[[test]]`, `tests/regression/main.rs`, etc.).
+            direct_targets = [
+                t for t in pkg_targets
+                if Path(str(t.get('src_path', ''))).resolve() == target_abs and _target_matches_selector(t)
+            ]
+            if direct_targets:
+                expected_paths: set[str] = {norm_target}
+                stems: set[str] = set()
+                for t in direct_targets:
+                    t_abs = Path(str(t['src_path'])).resolve()
+                    try:
+                        expected_paths.add(t_abs.relative_to(pkg_dir).as_posix())
+                    except ValueError:
+                        pass
+                    try:
+                        expected_paths.add(t_abs.relative_to(root_res).as_posix())
+                    except ValueError:
+                        pass
+                    tname = str(t.get('name') or '')
+                    if tname:
+                        stems.add(tname)
+                        stems.add(tname.replace('-', '_'))
+                return expected_paths, full_name, stems, None
+
+            # Case B: `target_abs` is a submodule inside `src/...` or `tests/<name>/...` compiled by a parent target.
+            try:
+                rel_in_pkg = target_abs.relative_to(pkg_dir).as_posix()
+            except ValueError:
+                return set(), '', None, f'cannot resolve crate-relative path for Rust test {target_file}'
+            if rel_in_pkg.startswith('src/'):
+                sub = PurePosixPath(rel_in_pkg).relative_to('src')
+                mod_parts = list(sub.parent.parts) if sub.name == 'mod.rs' else list(sub.with_suffix('').parts)
+                mod_prefix = '::'.join(mod_parts)
+                expected_id = f'{mod_prefix}::{full_name}' if mod_prefix else full_name
+                parent_targets = [
+                    t for t in pkg_targets
+                    if (set(t.get('kind') or []) & {'lib', 'rlib', 'dylib', 'cdylib', 'staticlib', 'proc-macro', 'bin'})
+                    and _target_matches_selector(t)
+                ]
+                if parent_targets:
+                    expected_paths = set()
+                    stems = set()
+                    for t in parent_targets:
+                        t_abs = Path(str(t['src_path'])).resolve()
+                        for base_d in (pkg_dir, root_res):
+                            try:
+                                expected_paths.add(t_abs.relative_to(base_d).as_posix())
+                            except ValueError:
+                                pass
+                        tname = str(t.get('name') or '')
+                        if tname:
+                            stems.add(tname)
+                            stems.add(tname.replace('-', '_'))
+                    return expected_paths, expected_id, stems, None
+            if rel_in_pkg.startswith('tests/'):
+                sub = PurePosixPath(rel_in_pkg).relative_to('tests')
+                if len(sub.parts) >= 2:
+                    entry_abs = (pkg_dir / 'tests' / sub.parts[0] / 'main.rs').resolve()
+                    parent_targets = [
+                        t for t in pkg_targets
+                        if 'test' in (t.get('kind') or [])
+                        and Path(str(t.get('src_path', ''))).resolve() == entry_abs
+                        and _target_matches_selector(t)
+                    ]
+                    if parent_targets:
+                        sub_parts = list(sub.parent.parts[1:]) if sub.name == 'mod.rs' else [*sub.parent.parts[1:], sub.stem]
+                        mod_prefix = '::'.join(sub_parts)
+                        expected_id = f'{mod_prefix}::{full_name}' if mod_prefix else full_name
+                        entry_rel = f'tests/{sub.parts[0]}/main.rs'
+                        expected_paths = {entry_rel, f'{pkg_rel}/{entry_rel}' if pkg_rel != '.' else entry_rel}
+                        stems = set()
+                        for t in parent_targets:
+                            tname = str(t.get('name') or '')
+                            if tname:
+                                stems.add(tname)
+                                stems.add(tname.replace('-', '_'))
+                        return expected_paths, expected_id, stems, None
+            return set(), '', None, f'Rust file {target_file} does not match any selected Cargo target in package {meta_pkg_name}'
+
+    # 2. Fallback path (only when `cargo metadata` is unavailable or worktree is None).
     crate_rel = '.'
     pkg_name: str | None = None
     lib_name: str | None = None
@@ -3638,10 +3895,6 @@ def _expected_cargo_identity(
     own_manifest_rel = 'Cargo.toml' if crate_rel == '.' else f'{crate_rel}/Cargo.toml'
 
     if pkg_name is not None:
-        selected_pkgs, has_workspace, manifest_paths = _cargo_command_selection(command)
-        if len(manifest_paths) > 1:
-            return set(), '', None, f'Cargo command specifies multiple --manifest-path flags for {target_file}'
-        # If `-p`/`--package` is passed, it must exclusively select this package.
         if selected_pkgs and (has_workspace or set(selected_pkgs) != {pkg_name}):
             return (
                 set(), '', None,
@@ -3649,71 +3902,44 @@ def _expected_cargo_identity(
             )
         if worktree is not None:
             own_ct = (worktree / own_manifest_rel).resolve()
-            cmd_manifest = manifest_paths[0] if manifest_paths else None
-            meta = _cargo_metadata(worktree, cmd_manifest)
-            if meta is not None:
-                ws_ids = set(meta.get('workspace_members') or [])
-                own_pkg_meta = next(
-                    (
-                        p for p in (meta.get('packages') or [])
-                        if isinstance(p, dict)
-                        and p.get('id') in ws_ids
-                        and Path(str(p.get('manifest_path', ''))).resolve() == own_ct
-                    ),
-                    None,
-                )
-                if own_pkg_meta is None:
+            ws_members = _cargo_root_workspace_members(worktree)
+            in_root_ws = ws_members is not None and crate_rel in ws_members
+            if crate_rel != '.' and not in_root_ws:
+                if has_workspace or len(manifest_paths) != 1 or manifest_paths[0] != own_manifest_rel:
                     return (
                         set(), '', None,
-                        f'Rust package {own_manifest_rel} is not in the Cargo workspace selected by the command '
-                        f'(pass `--manifest-path {own_manifest_rel}` to verify {target_file})',
+                        f'nested Rust package {own_manifest_rel} is not a root workspace member; '
+                        f'pass `--manifest-path {own_manifest_rel}` to verify {target_file}',
                     )
-                if len(ws_ids) > 1 and (has_workspace or not selected_pkgs or set(selected_pkgs) != {pkg_name}):
+                if _cargo_root_workspace_members(worktree / crate_rel) is not None and (
+                    not selected_pkgs or set(selected_pkgs) != {pkg_name}
+                ):
+                    return (
+                        set(), '', None,
+                        f'nested Rust workspace {own_manifest_rel} requires exclusive `-p {pkg_name}` to verify {target_file}',
+                    )
+            else:
+                for mp in manifest_paths:
+                    if mp not in (own_manifest_rel, 'Cargo.toml'):
+                        return (
+                            set(), '', None,
+                            f'Cargo command uses --manifest-path {mp}, not {own_manifest_rel} for {target_file}',
+                        )
+                has_other_pkg = False
+                for ct in worktree.rglob('Cargo.toml'):
+                    if '.git' in ct.parts or 'target' in ct.parts:
+                        continue
+                    if ct.resolve() == own_ct:
+                        continue
+                    op, _, _, _, _, _ = _parse_cargo_toml_manifest(ct)
+                    if op is not None:
+                        has_other_pkg = True
+                        break
+                if has_other_pkg and (has_workspace or not selected_pkgs or set(selected_pkgs) != {pkg_name}):
                     return (
                         set(), '', None,
                         f'multi-package Rust workspace requires exclusive `-p {pkg_name}` to verify {target_file}',
                     )
-                if has_workspace:
-                    return set(), '', None, f'Cargo command must not use --workspace/--all for {target_file}'
-            else:
-                ws_members = _cargo_root_workspace_members(worktree)
-                in_root_ws = ws_members is not None and crate_rel in ws_members
-                if crate_rel != '.' and not in_root_ws:
-                    if has_workspace or len(manifest_paths) != 1 or manifest_paths[0] != own_manifest_rel:
-                        return (
-                            set(), '', None,
-                            f'nested Rust package {own_manifest_rel} is not a root workspace member; '
-                            f'pass `--manifest-path {own_manifest_rel}` to verify {target_file}',
-                        )
-                    if _cargo_root_workspace_members(worktree / crate_rel) is not None and (
-                        not selected_pkgs or set(selected_pkgs) != {pkg_name}
-                    ):
-                        return (
-                            set(), '', None,
-                            f'nested Rust workspace {own_manifest_rel} requires exclusive `-p {pkg_name}` to verify {target_file}',
-                        )
-                else:
-                    for mp in manifest_paths:
-                        if mp not in (own_manifest_rel, 'Cargo.toml'):
-                            return (
-                                set(), '', None,
-                                f'Cargo command uses --manifest-path {mp}, not {own_manifest_rel} for {target_file}',
-                            )
-                    has_other_pkg = False
-                    for ct in worktree.rglob('Cargo.toml'):
-                        if '.git' in ct.parts or 'target' in ct.parts:
-                            continue
-                        if ct.resolve() == own_ct:
-                            continue
-                        op, _, _, _, _, _ = _parse_cargo_toml_manifest(ct)
-                        if op is not None:
-                            has_other_pkg = True
-                            break
-                    if has_other_pkg and (has_workspace or not selected_pkgs or set(selected_pkgs) != {pkg_name}):
-                        return (
-                            set(), '', None,
-                            f'multi-package Rust workspace requires exclusive `-p {pkg_name}` to verify {target_file}',
-                        )
 
     try:
         rel_in_crate = (
@@ -3723,14 +3949,15 @@ def _expected_cargo_identity(
     except ValueError:
         return set(), '', None, f'cannot resolve crate-relative path for Rust test {target_file}'
 
-    # Check explicit [[test]] entries with custom paths first (only when not dual-use with lib/bin).
+    # Accept matching explicit [[test]] and/or [lib] stems for custom or dual-use paths.
+    matching_stems: set[str] = set()
     for tname, tpath in test_entries:
-        if tpath == rel_in_crate and lib_path != rel_in_crate:
-            return {rel_in_crate, norm_target}, full_name, {tname, tname.replace('-', '_')}, None
-
-    if lib_path == rel_in_crate:
-        stems: set[str] | None = {(lib_name or pkg_name).replace('-', '_')} if pkg_name else None
-        return {rel_in_crate, norm_target}, full_name, stems, None
+        if tpath == rel_in_crate and (not selected_tests or tname in selected_tests) and not (has_lib or selected_bins):
+            matching_stems.update({tname, tname.replace('-', '_')})
+    if lib_path == rel_in_crate and pkg_name and not (selected_tests or selected_bins):
+        matching_stems.add((lib_name or pkg_name).replace('-', '_'))
+    if matching_stems:
+        return {rel_in_crate, norm_target}, full_name, matching_stems, None
 
     if rel_in_crate.startswith('tests/'):
         sub = PurePosixPath(rel_in_crate).relative_to('tests')

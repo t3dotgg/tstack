@@ -2621,6 +2621,18 @@ class GateTests(unittest.TestCase):
             ),
             ['Totals.testTotal', 'TestTotals.testDiscount'],
         )
+        # Function-local TestCase alias must NOT leak into module scope.
+        self.assertEqual(
+            gate_mod._extract_python_tests(
+                'import unittest\n'
+                'class LibraryBase: pass\n'
+                'Case = LibraryBase\n'
+                'class Connection(Case):\n    def testA(self): pass\n    def testB(self): pass\n'
+                'def helper():\n    Case = unittest.TestCase\n    return Case\n'
+                'class Real(unittest.TestCase):\n    def testReal(self): pass\n'
+            ),
+            ['Real.testReal'],
+        )
         src_disc_wt = f.root / 'src_disc_wt'
         (src_disc_wt / 'src' / 'tests' / 'unit').mkdir(parents=True)
         (src_disc_wt / 'src' / 'checks').mkdir(parents=True)
@@ -2761,25 +2773,39 @@ class GateTests(unittest.TestCase):
                 worktree=ws_wt, command=['cargo', 'test', '-p', 'alpha', '--test', 'regression', 'verifies'],
             )
         )
-        # Independent nested Cargo package with the same name as root `alpha` MUST require `--manifest-path sub/Cargo.toml`,
-        # and manifest-declared `[[test]]` files outside `tests/` are recognized for standalone overlay.
+        # Independent nested Cargo package with the same name as root `alpha` (using single-quoted TOML strings)
+        # MUST require `--manifest-path sub/Cargo.toml`, manifest-declared standalone `[[test]]` files outside `tests/`
+        # are recognized for overlay, and dual-use `[lib]`+`[[test]]` files are blocked from whole-file overlay while
+        # still accepting both `--lib` and `--test dual` runner headers.
         nested_wt = f.root / 'nested_wt'
         (nested_wt / 'src').mkdir(parents=True)
-        (nested_wt / 'sub' / 'src').mkdir(parents=True)
+        (nested_wt / 'src' / 'lib.rs').write_text('pub fn root_val() {}\n')
         (nested_wt / 'sub' / 'integration').mkdir(parents=True)
         (nested_wt / 'Cargo.toml').write_text('[package]\nname = "alpha"\nversion = "0.1.0"\n')
         (nested_wt / 'sub' / 'Cargo.toml').write_text(
-            '[package]\nname = "alpha"\nversion = "0.1.0"\n'
-            '[lib]\nname = "alpha"\npath = "shared.rs"\n'
-            '[[test]]\nname = "regression"\npath = "integration/regression.rs"\n'
-            '[[test]]\nname = "dual"\npath = "shared.rs"\n'
+            "[package]\nname = 'alpha'\nversion = '0.1.0'\n"
+            "[lib]\nname = 'alpha'\npath = 'shared.rs'\n"
+            "[[test]]\nname = 'regression'\npath = 'integration/regression.rs'\n"
+            "[[test]]\nname = 'dual'\npath = 'shared.rs'\n"
         )
-        (nested_wt / 'sub' / 'shared.rs').write_text('pub fn val() -> bool { true }\n')
+        (nested_wt / 'sub' / 'shared.rs').write_text('pub fn val() -> bool { true }\n#[cfg(test)] mod tests { #[test] fn same() {} }\n')
         (nested_wt / 'sub' / 'integration' / 'regression.rs').write_text('#[test] fn reg() {}\n')
         self.assertTrue(gate_mod._is_cargo_manifest_test_file(nested_wt, 'sub/integration/regression.rs'))
-        # Dual-use [lib] + [[test]] file MUST NOT qualify for whole-file overlay.
         self.assertFalse(gate_mod._is_cargo_manifest_test_file(nested_wt, 'sub/shared.rs'))
         self.assertTrue(gate_mod._is_cargo_non_test_target_file(nested_wt, 'sub/shared.rs'))
+        # Cross-package dual-use: beta declaring `[lib] path = "../alpha/tests/shared.rs"` blocks whole-file overlay.
+        xpkg_wt = f.root / 'xpkg_wt'
+        (xpkg_wt / 'alpha' / 'src').mkdir(parents=True)
+        (xpkg_wt / 'alpha' / 'tests').mkdir(parents=True)
+        (xpkg_wt / 'beta').mkdir(parents=True)
+        (xpkg_wt / 'Cargo.toml').write_text('[workspace]\nmembers = ["alpha", "beta"]\n')
+        (xpkg_wt / 'alpha' / 'Cargo.toml').write_text('[package]\nname = "alpha"\nversion = "0.1.0"\n')
+        (xpkg_wt / 'alpha' / 'src' / 'lib.rs').write_text('pub fn a() {}\n')
+        (xpkg_wt / 'alpha' / 'tests' / 'shared.rs').write_text('pub fn value() -> i32 { 0 }\n#[test] fn reg() {}\n')
+        (xpkg_wt / 'beta' / 'Cargo.toml').write_text(
+            '[package]\nname = "beta"\nversion = "0.1.0"\n[lib]\nname = "beta"\npath = "../alpha/tests/shared.rs"\n'
+        )
+        self.assertTrue(gate_mod._is_cargo_non_test_target_file(xpkg_wt, 'alpha/tests/shared.rs'))
         # Implicit path-dependency workspace member (`[workspace]` + `alpha = { path = "alpha" }`) is accepted.
         imp_ws = f.root / 'imp_ws'
         (imp_ws / 'src').mkdir(parents=True)
@@ -2799,17 +2825,24 @@ class GateTests(unittest.TestCase):
                 worktree=imp_ws, command=['cargo', 'test', '--offline', '-p', 'alpha', 'tests::reg'],
             )
         )
-        cargo_root_alpha = b'     Running unittests src/lib.rs (target/debug/deps/alpha-dddddddd)\n\nrunning 1 test\ntest tests::same ... FAILED\n'
+        cargo_shared_lib = b'     Running unittests shared.rs (target/debug/deps/alpha-dddddddd)\n\nrunning 1 test\ntest tests::same ... FAILED\n'
+        cargo_shared_dual = b'     Running shared.rs (target/debug/deps/dual-ffffffff)\n\nrunning 1 test\ntest tests::same ... ok\n'
         self.assertIsNotNone(
             gate_mod._verify_runner_test_outcome(
-                cargo_root_alpha, 'sub/src/lib.rs', 'tests::same', 'fail',
+                cargo_shared_lib, 'sub/shared.rs', 'tests::same', 'fail',
                 worktree=nested_wt, command=['cargo', 'test', '-p', 'alpha', '--manifest-path', 'Cargo.toml'],
             )
         )
         self.assertIsNone(
             gate_mod._verify_runner_test_outcome(
-                cargo_root_alpha, 'sub/src/lib.rs', 'tests::same', 'fail',
+                cargo_shared_lib, 'sub/shared.rs', 'tests::same', 'fail',
                 worktree=nested_wt, command=['cargo', 'test', '--manifest-path', 'sub/Cargo.toml'],
+            )
+        )
+        self.assertIsNone(
+            gate_mod._verify_runner_test_outcome(
+                cargo_shared_dual, 'sub/shared.rs', 'tests::same', 'pass',
+                worktree=nested_wt, command=['cargo', 'test', '--manifest-path', 'sub/Cargo.toml', '--test', 'dual'],
             )
         )
         # Swift XCTest module binding (including hyphenated SwiftPM target names), Swift Testing unanchored/--skip,
