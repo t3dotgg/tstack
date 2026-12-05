@@ -666,14 +666,16 @@ describe("PR 9: full-send end-to-end pipeline, stall detection, token warnings, 
         });
         events.length = 0;
         await runPipeline(init.runId, opts);
-        return events[0];
+        return { firstAction: events[0], buildSha };
       } finally {
         fakeT3.stop();
       }
     };
 
-    expect(await runCase("legacy-override", true)).toMatch(/^grade:/u);
-    expect(await runCase("plain-extension", false)).toBe("fix:grade");
+    const legacy = await runCase("legacy-override", true);
+    expect(legacy.firstAction).toBe(`grade:${legacy.buildSha}`);
+    const plain = await runCase("plain-extension", false);
+    expect(plain.firstAction).toBe("fix:grade");
   });
 
   test("real skills/full-send/scripts/gate end-to-end: ShellGateRecorder writes all 5 receipts and real gate merge executes and merges with fake gh", async () => {
