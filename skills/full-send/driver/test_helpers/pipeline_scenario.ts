@@ -433,8 +433,6 @@ export function createPipelineScenario(
         prClient,
         mergeRunner,
         pushBranch: () => undefined,
-        proofRunner: passingProofRunner(),
-        sweepRunner: skippedSweepRunner(),
         integrityScanner: cleanIntegrityScanner(),
         ciPollIntervalMs: 0,
         ...overrides,
