@@ -2202,19 +2202,25 @@ def _extract_python_tests(source: str) -> list[str]:
             elif isinstance(node, (ast.With, ast.AsyncWith)):
                 visit_stmts(node.body, class_stack, bindings, collect_class=collect_class)
             elif isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
-                # Loops may execute 0 times, so a rebinding inside the loop cannot erase an outer True binding.
+                # Loops may execute 0 times (preserving outer True bindings) or >=1 times (propagating loop bindings into else).
                 b_body = dict(bindings)
-                b_else = dict(bindings)
                 visit_stmts(node.body, class_stack, b_body, collect_class=collect_class)
+                b_else = dict(bindings)
+                _merge_branch_bindings(b_else, [dict(bindings), b_body], exhaustive=False)
                 visit_stmts(getattr(node, 'orelse', []), class_stack, b_else, collect_class=collect_class)
                 _merge_branch_bindings(bindings, [dict(bindings), b_body, b_else], exhaustive=False)
             elif isinstance(node, ast.Try):
                 b_try = dict(bindings)
                 visit_stmts(node.body, class_stack, b_try, collect_class=collect_class)
+                # Exceptions may happen after assignments in the try body, so reachable True bindings flow into handlers.
+                b_handler_base = dict(bindings)
+                for k, v in b_try.items():
+                    if v:
+                        b_handler_base[k] = True
                 visit_stmts(node.orelse, class_stack, b_try, collect_class=collect_class)
                 branches = [b_try]
                 for h in node.handlers:
-                    b_h = dict(bindings)
+                    b_h = dict(b_handler_base)
                     visit_stmts(h.body, class_stack, b_h, collect_class=collect_class)
                     branches.append(b_h)
                 _merge_branch_bindings(bindings, branches, exhaustive=True)
@@ -2651,7 +2657,7 @@ def _extract_kotlin_java_tests(source: str, *, journey_file: bool) -> list[str]:
     return found
 
 
-GO_TEST_MAIN_M_RE = re.compile(r'^\s*(?:[A-Za-z_]\w*\s+)?\*\s*(?:[A-Za-z_]\w*\.)?M\s*\)')
+GO_TEST_MAIN_M_RE = re.compile(r'^\s*(?:[A-Za-z_]\w*\s+)?\*\s*(?:[A-Za-z_]\w*\.)?M\s*,?\s*\)')
 
 
 def _extract_go_tests(source: str) -> list[str]:
@@ -3559,7 +3565,8 @@ RUST_INCLUDE_MACRO_RE = re.compile(r'\binclude!\s*\(\s*(?:r(#*)"(.*?)"\1|"([^"]+
 
 def _rust_file_included_by_non_test(worktree: Path, target_abs: Path) -> bool:
     """Return True if any `.rs` file pulls `target_abs` in via `#[path = "..."]` (normal or raw string,
-    including inside inline `mod foo { ... }` blocks) or `include!("...")`."""
+    including inside inline `mod foo { ... }` blocks with or without their own `#[path]`) or `include!("...")`.
+    Uses comment-and-string-stripped mirror text for brace/mod tracking so braces inside strings never desync scope."""
     mod_decl_re = re.compile(r'\bmod\s+([A-Za-z_]\w*)\b')
     for rs_file in worktree.rglob('*.rs'):
         if '.git' in rs_file.parts or 'target' in rs_file.parts:
@@ -3573,61 +3580,83 @@ def _rust_file_included_by_non_test(worktree: Path, target_abs: Path) -> bool:
             continue
         if 'path' not in raw and 'include!' not in raw:
             continue
-        no_comments = re.sub(r'//[^\n]*', '', raw)
-        no_comments = re.sub(r'/\*.*?\*/', '', no_comments, flags=re.S)
-        # First check `include!(...)` (always relative to the containing file's directory).
-        for m in RUST_INCLUDE_MACRO_RE.finditer(no_comments):
-            inc = m.group(2) if m.group(2) is not None else m.group(3)
-            if inc and (rs_res.parent / inc).resolve() == target_abs:
-                return True
-        if 'path' not in no_comments:
+        clean = _strip_c_like_comments_and_strings(raw, rust=True)
+        # Check `include!(...)` at positions where `include!` appears in non-comment/non-string Rust code.
+        for m in re.finditer(r'\binclude!\s*\(', clean):
+            im = RUST_INCLUDE_MACRO_RE.match(raw, m.start())
+            if im:
+                inc = im.group(2) if im.group(2) is not None else im.group(3)
+                if inc and (rs_res.parent / inc).resolve() == target_abs:
+                    return True
+        if 'path' not in clean:
             continue
-        # Scan `#[path = ...]` while tracking inline `mod <name> { ... }` stack so inline-module paths resolve accurately.
+        # Track inline `mod <name> { ... }` stack (including an inline module's own `#[path = "..."]`) on `clean`
+        # while reading exact literal string values from `raw` at identical character offsets.
         brace_depth = 0
-        mod_stack: list[tuple[int, str]] = []
+        mod_stack: list[tuple[int, str]] = []  # (brace_depth, path_segment_or_override)
         pending_mod: str | None = None
+        pending_mod_path: str | None = None
         i = 0
-        n = len(no_comments)
+        n = len(clean)
+
+        def _current_base_dirs() -> list[Path]:
+            rel_parts = [seg for _, seg in mod_stack]
+            base_dirs = [rs_res.parent]
+            if rel_parts:
+                cur_d = rs_res.parent
+                for seg in rel_parts:
+                    cur_d = cur_d / seg
+                base_dirs.append(cur_d)
+            if rs_res.stem not in ('lib', 'main', 'mod'):
+                cur_s = rs_res.parent / rs_res.stem
+                for seg in rel_parts:
+                    cur_s = cur_s / seg
+                base_dirs.append(cur_s)
+            return base_dirs
+
         while i < n:
-            ch = no_comments[i]
+            ch = clean[i]
             if ch == '{':
                 brace_depth += 1
                 if pending_mod is not None:
-                    mod_stack.append((brace_depth, pending_mod))
+                    mod_stack.append((brace_depth, pending_mod_path if pending_mod_path is not None else pending_mod))
                     pending_mod = None
+                    pending_mod_path = None
                 i += 1
                 continue
             if ch == '}':
                 while mod_stack and mod_stack[-1][0] == brace_depth:
                     mod_stack.pop()
                 brace_depth = max(0, brace_depth - 1)
+                pending_mod_path = None
                 i += 1
                 continue
-            if ch == '#' and i + 1 < n and no_comments[i + 1] == '[':
-                pm = RUST_PATH_ATTR_RE.match(no_comments, i)
+            if ch == ';':
+                pending_mod = None
+                pending_mod_path = None
+                i += 1
+                continue
+            if ch == '#' and i + 1 < n and clean[i + 1] == '[':
+                pm = RUST_PATH_ATTR_RE.match(raw, i)
                 if pm:
                     inc = pm.group(2) if pm.group(2) is not None else pm.group(3)
                     if inc:
-                        rel_parts = [name for _, name in mod_stack]
-                        base_dirs = [rs_res.parent]
-                        if rel_parts:
-                            base_dirs.append(rs_res.parent.joinpath(*rel_parts))
-                        if rs_res.stem not in ('lib', 'main', 'mod'):
-                            base_dirs.append(rs_res.parent.joinpath(rs_res.stem, *rel_parts))
-                        if any((bd / inc).resolve() == target_abs for bd in base_dirs):
+                        if any((bd / inc).resolve() == target_abs for bd in _current_base_dirs()):
                             return True
+                        pending_mod_path = inc
                     i = pm.end()
                     continue
-            if ch == 'm' and (i == 0 or not (no_comments[i - 1].isalnum() or no_comments[i - 1] == '_')):
-                mm = mod_decl_re.match(no_comments, i)
+            if ch == 'm' and (i == 0 or not (clean[i - 1].isalnum() or clean[i - 1] == '_')):
+                mm = mod_decl_re.match(clean, i)
                 if mm:
                     j = mm.end()
-                    while j < n and no_comments[j].isspace():
+                    while j < n and clean[j].isspace():
                         j += 1
-                    if j < n and no_comments[j] == '{':
+                    if j < n and clean[j] == '{':
                         pending_mod = mm.group(1)
                         i = j
                         continue
+                    pending_mod_path = None
                     i = mm.end()
                     continue
             i += 1
@@ -3690,6 +3719,7 @@ def _cargo_file_target_kinds(worktree: Path, rel_path: str) -> tuple[bool, bool]
         meta = _cargo_metadata(worktree, str(ct_res))
         if meta is None:
             continue
+        seen_pkg_manifests.add(ct_res)
         for pkg in meta.get('packages') or []:
             if not isinstance(pkg, dict):
                 continue
@@ -3719,17 +3749,15 @@ def _cargo_file_target_kinds(worktree: Path, rel_path: str) -> tuple[bool, bool]
             continue
         seen_pkg_manifests.add(ct_res)
         if tomllib_mod is None:
-            has_ws, has_pkg, _, _, _ = _cargo_toml_workspace_lists(ct_res)
-            if not (has_ws and not has_pkg):
-                uncertain = True
-        else:
-            try:
-                parsed_data = tomllib_mod.loads(ct_res.read_text(encoding='utf-8', errors='replace'))
-            except Exception:
-                uncertain = True
-                continue
-            if isinstance(parsed_data.get('workspace'), dict) and 'package' not in parsed_data:
-                continue
+            uncertain = True
+            continue
+        try:
+            parsed_data = tomllib_mod.loads(ct_res.read_text(encoding='utf-8', errors='replace'))
+        except Exception:
+            uncertain = True
+            continue
+        if isinstance(parsed_data.get('workspace'), dict) and 'package' not in parsed_data:
+            continue
         _, _, lib_path, _, test_entries, non_test_paths = _parse_cargo_toml_manifest(ct_res)
         for p in non_test_paths:
             if (ct_res.parent / p).resolve() == target_abs:

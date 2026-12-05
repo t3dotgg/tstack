@@ -2622,8 +2622,8 @@ class GateTests(unittest.TestCase):
             ['Totals.testTotal', 'TestTotals.testDiscount'],
         )
         # Function-local TestCase alias must NOT leak into module scope; rebinding to a plain class clears
-        # TestCase status; bare annotations, zero-iteration loops, try/except fallbacks, qualified unittest.TestCase
-        # after local leaf shadowing, and platform-guarded `if` blocks are all handled accurately.
+        # TestCase status; bare annotations, zero-iteration loops, loop-else bindings, try->except and
+        # except->outer bindings, qualified unittest.TestCase after leaf shadowing, and guarded `if` blocks work.
         self.assertEqual(
             gate_mod._extract_python_tests(
                 'import unittest\n'
@@ -2633,22 +2633,26 @@ class GateTests(unittest.TestCase):
                 'class Connection(Case):\n    def testA(self): pass\n    def testB(self): pass\n'
                 'def helper():\n    Case = unittest.TestCase\n    return Case\n'
                 'try:\n    from missing_mod import AcceleratedCase as FallbackCase\n'
-                'except ImportError:\n    FallbackCase = unittest.TestCase\n'
+                '    TryCase = unittest.TestCase\n    raise ValueError\n'
+                'except (ImportError, ValueError):\n    FallbackCase = unittest.TestCase\n'
+                '    class InExcept(TryCase):\n        def testInExcept(self): pass\n'
                 'FallbackCase: type\n'
                 'for _ in ():\n    FallbackCase = LibraryBase\n'
+                'for _ in (1,):\n    LoopCase = unittest.TestCase\n'
+                'else:\n    class LoopElse(LoopCase):\n        def testLoopElse(self): pass\n'
                 'class Checks(FallbackCase):\n    def testFallback(self): pass\n'
                 'TestCase = LibraryBase\n'
                 'if True:\n'
                 '    class Guarded(unittest.TestCase):\n        def testCond(self): pass\n'
                 'class Real(unittest.TestCase):\n    def testReal(self): pass\n'
             ),
-            ['Checks.testFallback', 'Guarded.testCond', 'Real.testReal'],
+            ['InExcept.testInExcept', 'LoopElse.testLoopElse', 'Checks.testFallback', 'Guarded.testCond', 'Real.testReal'],
         )
-        # Go TestMain(*testing.M) setup hook is excluded, while runnable TestMain(*testing.T) IS counted.
+        # Go TestMain(*testing.M) setup hook (including multiline trailing comma) is excluded, while TestMain(*testing.T) IS counted.
         self.assertEqual(
             gate_mod._extract_go_tests(
                 'package p\nimport "testing"\n'
-                'func TestMain(m *testing.M) {}\n'
+                'func TestMain(\n\tm *testing.M,\n) {}\n'
                 'func TestOne(t *testing.T) {}\n'
             ),
             ['TestOne'],
@@ -2830,10 +2834,12 @@ class GateTests(unittest.TestCase):
         (xpkg_wt / 'alpha' / 'Cargo.toml').write_text('[package]\nname = "alpha"\nversion = "0.1.0"\n')
         (xpkg_wt / 'alpha' / 'src' / 'lib.rs').write_text(
             '#[path = r"../tests/included.rs"] mod inc;\n'
-            'mod inner { #[path = "../../tests/in_mod.rs"] mod m; }\n'
+            'mod inner { const _: &str = "}"; #[path = "../../tests/in_mod.rs"] mod m; }\n'
+            '#[path = "../tests"] mod via_path { #[path = "via_mod.rs"] mod v; }\n'
         )
         (xpkg_wt / 'alpha' / 'tests' / 'included.rs').write_text('pub fn v() -> i32 { 0 }\n#[cfg(test)] mod t { #[test] fn ok() {} }\n')
         (xpkg_wt / 'alpha' / 'tests' / 'in_mod.rs').write_text('pub fn m() -> i32 { 0 }\n#[cfg(test)] mod t { #[test] fn ok() {} }\n')
+        (xpkg_wt / 'alpha' / 'tests' / 'via_mod.rs').write_text('pub fn vm() -> i32 { 0 }\n#[cfg(test)] mod t { #[test] fn ok() {} }\n')
         (xpkg_wt / 'alpha' / 'tests' / 'shared.rs').write_text('pub fn value() -> i32 { 0 }\n#[cfg(test)] mod tests { #[test] fn verifies() {} }\n')
         (xpkg_wt / 'beta' / 'Cargo.toml').write_text(
             '[package]\nname = "beta"\nversion = "0.1.0"\n[lib]\nname = "beta"\npath = "../alpha/tests/shared.rs"\n'
@@ -2841,6 +2847,7 @@ class GateTests(unittest.TestCase):
         self.assertTrue(gate_mod._is_cargo_non_test_target_file(xpkg_wt, 'alpha/tests/shared.rs'))
         self.assertTrue(gate_mod._is_cargo_non_test_target_file(xpkg_wt, 'alpha/tests/included.rs'))
         self.assertTrue(gate_mod._is_cargo_non_test_target_file(xpkg_wt, 'alpha/tests/in_mod.rs'))
+        self.assertTrue(gate_mod._is_cargo_non_test_target_file(xpkg_wt, 'alpha/tests/via_mod.rs'))
         # Invalid nested Cargo.toml causes classification to fail closed (refuse whole-file overlay).
         bad_toml_wt = f.root / 'bad_toml_wt'
         (bad_toml_wt / 'tests').mkdir(parents=True)
