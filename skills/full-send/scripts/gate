@@ -889,6 +889,7 @@ def cmd_record(args: argparse.Namespace) -> int:
                     input_gen=args.input_gen,
                     draw_seed=rec_data.get('draw_seed') or getattr(args, 'seed', None),
                     attempt=rec_data.get('attempt', args.attempt),
+                    expected_inputs_sha=inputs_sha,
                 )
                 _check_rule_set_immutability(existing, inputs_sha, recorded_rules)
                 append_receipt_unlocked('answer_key', {
@@ -1797,14 +1798,35 @@ def _parse_require_rules_arg(raw: str | None) -> list[str]:
     return out
 
 
-def _extract_rules_from_json_data(data: Any) -> list[str]:
-    cases = data.get('cases') if isinstance(data, dict) else None
-    if not isinstance(cases, list):
+def _canon_keytool_json(obj: Any) -> str:
+    return json.dumps(obj, sort_keys=True, separators=(',', ':'))
+
+
+def _extract_cases_from_json_data(data: Any) -> list[dict[str, Any]]:
+    raw_cases = data if isinstance(data, list) else (data.get('cases') if isinstance(data, dict) else None)
+    if not isinstance(raw_cases, list):
         return []
+    return [item for item in raw_cases if isinstance(item, dict)]
+
+
+def _keytool_inputs_digest(cases: list[dict[str, Any]]) -> str | None:
+    """Match keytool.py's `_inputs_digest(cases)` byte-for-byte."""
+    rows: list[tuple[str, str, str]] = []
+    for c in cases:
+        layer = c.get('layer')
+        rule = c.get('rule')
+        if not (isinstance(layer, str) and isinstance(rule, str) and 'input' in c):
+            return None
+        rows.append((layer, rule, _canon_keytool_json(c['input'])))
+    normalized = sorted(rows)
+    return hashlib.sha256(_canon_keytool_json(normalized).encode()).hexdigest()
+
+
+def _extract_rules_from_json_data(data: Any) -> list[str]:
     seen: set[str] = set()
     out: list[str] = []
-    for item in cases:
-        if isinstance(item, dict) and isinstance(item.get('rule'), str):
+    for item in _extract_cases_from_json_data(data):
+        if isinstance(item.get('rule'), str):
             rule = item['rule'].strip()
             if rule and rule not in seen:
                 seen.add(rule)
@@ -1829,23 +1851,36 @@ def _resolve_answer_key_rules(
     input_gen: str | None = None,
     draw_seed: Any = None,
     attempt: int = 1,
+    expected_inputs_sha: str | None = None,
 ) -> list[str]:
-    """Bind the answer-key receipt's rule set to the exact rules in the graded inputs/generator."""
+    """Bind the answer-key receipt's rule set to the exact rules in the graded inputs/generator snapshot."""
     req_rules = _parse_require_rules_arg(req_rules_arg)
     actual_rules: list[str] = []
     source_label = ''
     if inputs_path:
         actual_rules = _extract_rules_from_json_file(inputs_path)
         source_label = '--inputs'
-    elif input_gen and isinstance(draw_seed, str) and draw_seed.strip():
+    elif input_gen:
+        if not (isinstance(draw_seed, str) and draw_seed.strip()):
+            die('answer-key receipt with --input-gen requires a draw_seed to verify the graded rule set', 1)
         cmd = [*shlex.split(input_gen), '--seed', draw_seed.strip(), '--attempt', str(attempt)]
         proc = run(cmd)
-        if proc.returncode == 0 and proc.stdout.strip():
-            try:
-                actual_rules = _extract_rules_from_json_data(json.loads(proc.stdout))
-                source_label = '--input-gen'
-            except ValueError:
-                actual_rules = []
+        if proc.returncode != 0 or not proc.stdout.strip():
+            die(f'cannot verify graded rule set from --input-gen (exit {proc.returncode}): {proc.stderr.strip()}', 1)
+        try:
+            drawn_data = json.loads(proc.stdout)
+        except ValueError as e:
+            die(f'--input-gen returned invalid JSON during rule-set verification: {e}', 1)
+        drawn_cases = _extract_cases_from_json_data(drawn_data)
+        drawn_digest = _keytool_inputs_digest(drawn_cases)
+        if expected_inputs_sha and drawn_digest != expected_inputs_sha:
+            die(
+                f'--input-gen is non-deterministic: redrawn inputs digest ({str(drawn_digest)[:12]}) '
+                f'does not match graded inputs_sha256 ({expected_inputs_sha[:12]})',
+                1,
+            )
+        actual_rules = _extract_rules_from_json_data(drawn_data)
+        source_label = '--input-gen'
     if actual_rules:
         if req_rules and set(req_rules) != set(actual_rules):
             die(
@@ -2154,41 +2189,63 @@ def _extract_js_ts_tests(source: str) -> list[str]:
         tokens.append(('sym', ch))
         i += 1
 
-    # Recognize aliased imports (`import { test as t, it as spec } from "bun:test"`) and simple const/let/var aliases.
+    # Recognize aliased imports (`import { test as t, it as spec } from "bun:test"`) and
+    # const/let/var aliases of test/it or their supported modifiers (e.g. `const parallel = test.concurrent`).
     test_aliases: set[str] = {'test', 'it'}
     tlen = len(tokens)
-    scan_i = 0
-    while scan_i < tlen:
-        if tokens[scan_i] == ('id', 'import'):
-            j = scan_i + 1
-            if j < tlen and tokens[j] == ('id', 'type'):
-                scan_i = j + 1
-                continue
-            while j < tlen and tokens[j] not in (('sym', ';'), ('sym', '{')):
-                j += 1
-            if j < tlen and tokens[j] == ('sym', '{'):
-                k = j + 1
-                while k < tlen and tokens[k] != ('sym', '}'):
-                    if (k + 2 < tlen
-                            and tokens[k][0] == 'id' and tokens[k][1] in ('test', 'it')
-                            and tokens[k + 1] == ('id', 'as')
-                            and tokens[k + 2][0] == 'id'):
-                        test_aliases.add(tokens[k + 2][1])
-                        k += 3
-                        continue
-                    k += 1
-                scan_i = k + 1
-                continue
-        if (tokens[scan_i][0] == 'id' and tokens[scan_i][1] in ('const', 'let', 'var')
-                and scan_i + 3 < tlen
-                and tokens[scan_i + 1][0] == 'id'
-                and tokens[scan_i + 2] == ('sym', '=')
-                and tokens[scan_i + 3][0] == 'id'
-                and tokens[scan_i + 3][1] in test_aliases):
-            nxt_tok = tokens[scan_i + 4] if scan_i + 4 < tlen else ('sym', ';')
-            if nxt_tok not in (('sym', '.'), ('sym', '(')):
-                test_aliases.add(tokens[scan_i + 1][1])
-        scan_i += 1
+    for _ in range(4):
+        before_count = len(test_aliases)
+        scan_i = 0
+        while scan_i < tlen:
+            if tokens[scan_i] == ('id', 'import'):
+                j = scan_i + 1
+                if j < tlen and tokens[j] == ('id', 'type'):
+                    scan_i = j + 1
+                    continue
+                while j < tlen and tokens[j] not in (('sym', ';'), ('sym', '{')):
+                    j += 1
+                if j < tlen and tokens[j] == ('sym', '{'):
+                    k = j + 1
+                    while k < tlen and tokens[k] != ('sym', '}'):
+                        if (k + 2 < tlen
+                                and tokens[k][0] == 'id' and tokens[k][1] in ('test', 'it')
+                                and tokens[k + 1] == ('id', 'as')
+                                and tokens[k + 2][0] == 'id'):
+                            test_aliases.add(tokens[k + 2][1])
+                            k += 3
+                            continue
+                        k += 1
+                    scan_i = k + 1
+                    continue
+            if (tokens[scan_i][0] == 'id' and tokens[scan_i][1] in ('const', 'let', 'var')
+                    and scan_i + 3 < tlen
+                    and tokens[scan_i + 1][0] == 'id'
+                    and tokens[scan_i + 2] == ('sym', '=')
+                    and tokens[scan_i + 3][0] == 'id'
+                    and tokens[scan_i + 3][1] in test_aliases):
+                alias_name = tokens[scan_i + 1][1]
+                k = scan_i + 4
+                valid_rhs = True
+                while k + 1 < tlen and tokens[k] == ('sym', '.') and tokens[k + 1][0] == 'id':
+                    mod = tokens[k + 1][1]
+                    if mod not in JS_TEST_MODIFIERS:
+                        valid_rhs = False
+                        break
+                    k += 2
+                    if mod == 'each' and k < tlen and tokens[k] == ('sym', '('):
+                        depth = 1
+                        k += 1
+                        while k < tlen and depth > 0:
+                            if tokens[k] == ('sym', '('):
+                                depth += 1
+                            elif tokens[k] == ('sym', ')'):
+                                depth -= 1
+                            k += 1
+                if valid_rhs and (k >= tlen or tokens[k] not in (('sym', '.'), ('sym', '('))):
+                    test_aliases.add(alias_name)
+            scan_i += 1
+        if len(test_aliases) == before_count:
+            break
 
     found: list[str] = []
     disallowed_prev = {'.', 'function', 'const', 'let', 'var', 'class', 'import', 'export', 'type', 'interface'}
@@ -2383,63 +2440,116 @@ def diff_added_tests(base: str, head: str) -> tuple[list[str], list[str]]:
     return added_journeys, added_tests
 
 
-def _find_rust_cfg_test_spans(src: str) -> list[tuple[int, int]] | None:
-    """Return balanced (start, end) character spans of every top-level `#[cfg(test)] ... { ... }` block,
-    or None if any `#[cfg(test)]` item is non-braced (e.g. `mod tests;`) or unbalanced."""
+def _analyze_rust_cfg_test_layout(
+    src: str,
+) -> tuple[list[tuple[int, int, tuple[str, ...]]], dict[tuple[str, ...], list[int]]] | None:
+    """Locate balanced `#[cfg(test)] ... { ... }` blocks with their enclosing `mod` paths and every non-test
+    module's closing brace offset. Returns None if any `#[cfg(test)]` item is non-braced, unbalanced, or nested
+    inside a non-module block."""
     clean = _strip_c_like_comments_and_strings(src, rust=True)
-    spans: list[tuple[int, int]] = []
     n = len(clean)
-    for m in re.finditer(r'#\[\s*cfg\s*\(\s*test\s*\)\s*\]', clean):
-        start = m.start()
-        if spans and start < spans[-1][1]:
-            continue  # nested #[cfg(test)] inside an already-captured test block
-        cursor = m.end()
-        open_brace = -1
-        while cursor < n:
-            ch = clean[cursor]
-            if ch == '{':
-                open_brace = cursor
-                break
-            if ch == ';':
-                return None  # non-braced item (e.g. #[cfg(test)] mod tests; or use ...)
-            cursor += 1
-        if open_brace == -1:
-            return None
-        depth = 0
-        pos = open_brace
-        while pos < n:
-            if clean[pos] == '{':
-                depth += 1
-            elif clean[pos] == '}':
-                depth -= 1
-                if depth == 0:
-                    spans.append((start, pos + 1))
+    cfg_matches = {m.start(): m.end() for m in re.finditer(r'#\[\s*cfg\s*\(\s*test\s*\)\s*\]', clean)}
+    spans: list[tuple[int, int, tuple[str, ...]]] = []
+    mod_closings: dict[tuple[str, ...], list[int]] = {}
+    stack: list[tuple[str, str]] = []  # (kind: 'mod'|'other', name)
+    stmt_start = 0
+    i = 0
+    while i < n:
+        if i in cfg_matches:
+            if any(kind != 'mod' for kind, _ in stack):
+                return None
+            mod_path = tuple(name for _, name in stack)
+            cursor = cfg_matches[i]
+            open_brace = -1
+            while cursor < n:
+                if clean[cursor] == '{':
+                    open_brace = cursor
                     break
-            pos += 1
-        else:
-            return None
-    return spans
+                if clean[cursor] == ';':
+                    return None
+                cursor += 1
+            if open_brace == -1:
+                return None
+            depth = 0
+            pos = open_brace
+            while pos < n:
+                if clean[pos] == '{':
+                    depth += 1
+                elif clean[pos] == '}':
+                    depth -= 1
+                    if depth == 0:
+                        spans.append((i, pos + 1, mod_path))
+                        i = pos + 1
+                        stmt_start = i
+                        break
+                pos += 1
+            else:
+                return None
+            continue
+        ch = clean[i]
+        if ch == '{':
+            header = clean[stmt_start:i]
+            m_mod = re.search(r'\bmod\s+([A-Za-z_]\w*)\s*$', header)
+            if m_mod:
+                stack.append(('mod', m_mod.group(1)))
+            else:
+                stack.append(('other', ''))
+            stmt_start = i + 1
+        elif ch == '}':
+            if not stack:
+                return None
+            kind, name = stack.pop()
+            if kind == 'mod' and all(k == 'mod' for k, _ in stack):
+                mod_path = (*[nm for _, nm in stack], name)
+                mod_closings.setdefault(mod_path, []).append(i)
+            stmt_start = i + 1
+        elif ch == ';':
+            stmt_start = i + 1
+        i += 1
+    if stack:
+        return None
+    return spans, mod_closings
 
 
 def _splice_rust_cfg_test(base_src: str, head_src: str) -> str | None:
-    """Preserve ALL base production items (before AND after #[cfg(test)]) while replacing only #[cfg(test)] blocks
-    with head's #[cfg(test)] blocks."""
-    head_spans = _find_rust_cfg_test_spans(head_src)
-    base_spans = _find_rust_cfg_test_spans(base_src)
-    if not head_spans or base_spans is None:
+    """Preserve ALL base production items (before AND after #[cfg(test)]) and keep each #[cfg(test)] block inside
+    its exact enclosing `mod` scope."""
+    head_layout = _analyze_rust_cfg_test_layout(head_src)
+    base_layout = _analyze_rust_cfg_test_layout(base_src)
+    if head_layout is None or base_layout is None:
         return None
-    # Remove only #[cfg(test)] blocks from base, keeping every production item intact.
-    base_parts: list[str] = []
-    prev = 0
-    for s, e in base_spans:
-        base_parts.append(base_src[prev:s])
-        prev = e
-    base_parts.append(base_src[prev:])
-    prod_base = ''.join(base_parts)
-    if prod_base and not prod_base.endswith('\n'):
-        prod_base += '\n'
-    head_blocks = '\n\n'.join(head_src[s:e] for s, e in head_spans)
-    return prod_base + '\n' + head_blocks + '\n'
+    head_spans, _ = head_layout
+    base_spans, base_mod_closings = base_layout
+    if not head_spans:
+        return None
+
+    head_by_mod: dict[tuple[str, ...], list[str]] = {}
+    for s, e, mod_path in head_spans:
+        head_by_mod.setdefault(mod_path, []).append(head_src[s:e])
+
+    for mod_path in head_by_mod:
+        if mod_path and len(base_mod_closings.get(mod_path, [])) != 1:
+            return None  # enclosing module missing or ambiguous on base
+
+    # Build non-overlapping edits on base_src: delete base #[cfg(test)] blocks and insert head blocks into their scopes.
+    edits: list[tuple[int, int, str]] = [(s, e, '') for s, e, _ in base_spans]
+    eof_append = ''
+    for mod_path, blocks in head_by_mod.items():
+        snippet = '\n' + '\n\n'.join(blocks) + '\n'
+        if not mod_path:
+            eof_append += snippet
+        else:
+            close_pos = base_mod_closings[mod_path][0]
+            edits.append((close_pos, close_pos, snippet))
+
+    result = base_src
+    for s, e, rep in sorted(edits, key=lambda item: (item[0], item[1]), reverse=True):
+        result = result[:s] + rep + result[e:]
+    if eof_append:
+        if result and not result.endswith('\n'):
+            result += '\n'
+        result += eof_append
+    return result
 
 
 def _assert_no_symlink_components(root: Path, rel_path: str) -> Path:
@@ -2484,26 +2594,58 @@ ZERO_TESTS_RAN_RE = re.compile(
 )
 
 
-def _line_matches_test_name(line: str, candidates: list[str]) -> bool:
-    for cand in candidates:
-        if not cand:
-            continue
-        if re.fullmatch(r'[A-Za-z0-9_]+', cand):
-            if re.search(rf'(?<![A-Za-z0-9_]){re.escape(cand)}(?![A-Za-z0-9_])', line):
-                return True
-        elif cand in line:
-            return True
-    return False
+FILE_HEADER_LINE_RE = re.compile(r'^([A-Za-z0-9_./-]+\.[A-Za-z0-9]+):$')
 
 
-def _verify_runner_test_outcome(raw_output: bytes, test_name: str, expected: str) -> str | None:
-    """Verify runner stdout+stderr proves the exact named test executed and failed (on base) or passed (on head)."""
+def _token_present(line: str, token: str) -> bool:
+    if not token:
+        return False
+    if re.fullmatch(r'[A-Za-z0-9_]+', token):
+        return bool(re.search(rf'(?<![A-Za-z0-9_]){re.escape(token)}(?![A-Za-z0-9_])', line))
+    return token in line
+
+
+def _line_matches_qualified_test(
+    line: str,
+    *,
+    target_file: str,
+    full_no_dup: str,
+    current_file_header: str | None,
+) -> bool:
+    """Match a runner outcome line against the canonical file + fully qualified test identity (never bare method name
+    when a class/module qualifier exists)."""
+    if current_file_header is not None:
+        norm_hdr = current_file_header.lstrip('./')
+        norm_tgt = target_file.lstrip('./')
+        if norm_hdr != norm_tgt and not norm_tgt.endswith('/' + norm_hdr) and not norm_hdr.endswith('/' + norm_tgt):
+            return False
+    # If the canonical test name has a class/scope qualifier (e.g. `Target.test_lookup`), require the qualified form
+    # (dot or :: separated) so `Other.test_lookup` can never match `Target.test_lookup`.
+    if '.' in full_no_dup and re.fullmatch(r'[A-Za-z0-9_.]+', full_no_dup):
+        qual_parts = full_no_dup.split('.')
+        dot_pat = r'\.'.join(re.escape(p) for p in qual_parts)
+        colon_pat = r'::'.join(re.escape(p) for p in qual_parts)
+        if not re.search(rf'(?<![A-Za-z0-9_])(?:{dot_pat}|{colon_pat})(?![A-Za-z0-9_])', line):
+            return False
+        # When the runner also prints a module/file path (e.g. `tests.test_gate.GateTests.test_x` or `foo.py::T::m`),
+        # ensure a different file's same-named class does not match.
+        stem = PurePosixPath(target_file).stem
+        if '.py::' in line and target_file not in line and PurePosixPath(target_file).name not in line:
+            return False
+        m_mod = re.search(r'\(([A-Za-z0-9_.]+)\)', line)
+        if m_mod and stem and stem not in m_mod.group(1).split('.'):
+            return False
+        return True
+    return _token_present(line, full_no_dup)
+
+
+def _verify_runner_test_outcome(raw_output: bytes, target_file: str, test_name: str, expected: str) -> str | None:
+    """Verify runner stdout+stderr proves the exact canonical test executed and failed (on base) or passed (on head),
+    rejecting ambiguous or conflicting outcomes."""
     text = ANSI_ESCAPE_RE.sub('', raw_output.decode('utf-8', errors='replace'))
     if ZERO_TESTS_RAN_RE.search(text):
-        return f'runner reported 0 tests executed (expected {test_name!r} to {expected})'
+        return f'runner reported 0 tests executed (expected {target_file}::{test_name} to {expected})'
     full_no_dup = test_name.split('#', 1)[0]
-    leaf = full_no_dup.rsplit('.', 1)[-1]
-    candidates = [full_no_dup] if full_no_dup == leaf else [full_no_dup, leaf]
 
     fail_pat = re.compile(
         r'(?:^\s*(?:FAIL|ERROR)\s*:|^\s*FAILED\b|^\s*---\s+FAIL:|'
@@ -2518,9 +2660,21 @@ def _verify_runner_test_outcome(raw_output: bytes, test_name: str, expected: str
 
     saw_fail = False
     saw_pass = False
+    current_file_header: str | None = None
     for raw_line in text.splitlines():
         line = raw_line.strip()
-        if not line or not _line_matches_test_name(line, candidates):
+        if not line:
+            continue
+        hdr_m = FILE_HEADER_LINE_RE.match(line)
+        if hdr_m:
+            current_file_header = hdr_m.group(1)
+            continue
+        if not _line_matches_qualified_test(
+            line,
+            target_file=target_file,
+            full_no_dup=full_no_dup,
+            current_file_header=current_file_header,
+        ):
             continue
         if fail_pat.search(line):
             saw_fail = True
@@ -2528,19 +2682,19 @@ def _verify_runner_test_outcome(raw_output: bytes, test_name: str, expected: str
             saw_pass = True
 
     if expected == 'fail':
-        if saw_pass and not saw_fail:
-            return f'runner output shows {full_no_dup!r} PASSED on base instead of failing'
+        if saw_pass:
+            return f'runner output shows {target_file}::{full_no_dup} PASSED (or had conflicting outcomes) on base'
         if not saw_fail:
             return (
-                f'runner output on base did not prove test {full_no_dup!r} executed and failed '
+                f'runner output on base did not prove test {target_file}::{full_no_dup} executed and failed '
                 '(use verbose test-runner output such as `unittest -v`, `pytest -v`, `bun test`, `cargo test`, or `go test -v`)'
             )
         return None
     if saw_fail:
-        return f'runner output shows {full_no_dup!r} FAILED on head'
+        return f'runner output shows {target_file}::{full_no_dup} FAILED (or had conflicting outcomes) on head'
     if not saw_pass:
         return (
-            f'runner output on head did not prove test {full_no_dup!r} executed and passed '
+            f'runner output on head did not prove test {target_file}::{full_no_dup} executed and passed '
             '(use verbose test-runner output such as `unittest -v`, `pytest -v`, `bun test`, `cargo test`, or `go test -v`)'
         )
     return None
@@ -2564,22 +2718,11 @@ def _resolve_bugfix_test_id(requested: str, all_added: list[str]) -> str:
     die(f'--test {req!r} is not an added test between base and HEAD (added tests: {listed})')
 
 
-def _link_untracked_node_modules(repo_root: Path, worktree_dir: Path) -> None:
-    src = repo_root / 'node_modules'
-    dst = worktree_dir / 'node_modules'
-    if src.is_dir() and not dst.exists():
-        # Only symlink when node_modules is untracked/ignored in repo_root.
-        tracked = run(['git', 'ls-files', '--error-unmatch', 'node_modules']).returncode == 0
-        if not tracked:
-            os.symlink(src, dst)
-
-
 def record_bugfix_test(args: argparse.Namespace) -> int:
     require_clean('bugfix-test')
     if not args.command:
         die('usage: gate record bugfix-test --test <path::name|name> [--base BRANCH] [--pr N] -- <command...>')
     head = git('rev-parse', 'HEAD')
-    repo_root = Path(git('rev-parse', '--show-toplevel')).resolve()
     path = receipts_path()
     _, base_sha, pr_num = record_base(args.base, 'bugfix-test', 'the bug-fix test check', 'verify bugfix-test', args.pr)
     added_journeys, added_tests = diff_added_tests(base_sha, head)
@@ -2629,7 +2772,6 @@ def record_bugfix_test(args: argparse.Namespace) -> int:
                 if add_proc.returncode != 0:
                     die(f'cannot create temporary worktree at {rev[:12]}: {add_proc.stderr.strip()}')
                 created_wts.append(wt)
-                _link_untracked_node_modules(repo_root, wt)
 
             # Overlay ONLY the declared test file (and zero-added-test standalone helpers) onto base_wt,
             # strictly rejecting symlink destinations and preserving all base production items.
@@ -2662,7 +2804,7 @@ def record_bugfix_test(args: argparse.Namespace) -> int:
             if base_proc.returncode == 0:
                 die(f'bug-fix test {canonical} PASSED on base {base_sha[:12]} (exit 0); '
                     'a bug-fix test must FAIL on base and PASS on head', 1)
-            base_outcome_err = _verify_runner_test_outcome(base_output, target_name, 'fail')
+            base_outcome_err = _verify_runner_test_outcome(base_output, target_file, target_name, 'fail')
             if base_outcome_err:
                 die(f'bug-fix test {canonical} base verification rejected: {base_outcome_err}', 1)
 
@@ -2671,7 +2813,7 @@ def record_bugfix_test(args: argparse.Namespace) -> int:
             if head_proc.returncode != 0:
                 detail = head_output.decode('utf-8', errors='replace').strip()[:400]
                 die(f'bug-fix test {canonical} FAILED on head {head[:12]} (exit {head_proc.returncode}): {detail}', 1)
-            head_outcome_err = _verify_runner_test_outcome(head_output, target_name, 'pass')
+            head_outcome_err = _verify_runner_test_outcome(head_output, target_file, target_name, 'pass')
             if head_outcome_err:
                 die(f'bug-fix test {canonical} head verification rejected: {head_outcome_err}', 1)
         finally:

@@ -2328,10 +2328,33 @@ class GateTests(unittest.TestCase):
             ('PASS', 'tier M (4 rule(s), cap 1 journey + 2 test(s)): added 1 journey(s) + 2 test(s)'),
         )
 
-        # Add 3 more TS tests including an aliased `bun:test` import (total 1 journey + 5 tests) -> exceeds Tier L (1 + 4)!
+        # Top-level JSON array inputs (valid keytool format) with 8 rules MUST reject a 1-rule --require-rules subset!
+        arr_inputs = f.root / 'array_inputs.json'
+        arr_inputs.write_text(json.dumps([{'layer': 'core', 'rule': f'R{i}', 'input': {'i': i}} for i in range(1, 9)]) + '\n')
+        fake_kt_arr = f.root / 'fake_kt_arr.py'
+        fake_kt_arr.write_text(
+            'import json\n'
+            f'print(json.dumps({{"accepted": True, "commit_sha": {f.head()!r}, '
+            '"inputs_sha256": "e" * 64, "failing_rules": [], "attempt": 1, "canary_leaked": False}))\n'
+        )
+        arr_env = {**f.env(), 'TSTACK_ANSWER_KEY_TOOL': str(fake_kt_arr)}
+        bad_arr = f.gate(
+            'record', 'answer-key', '--grade-mode', 'oracle-grade',
+            '--oracle-a', 'echo oa', '--model-a', 'gpt-6.2-sol',
+            '--oracle-b', 'echo ob', '--model-b', 'gemini-4-neon',
+            '--runner', 'echo cand', '--inputs', str(arr_inputs),
+            '--require-rules', 'R1',
+            env=arr_env,
+        )
+        self.assertEqual(bad_arr.returncode, 1, bad_arr.stdout + bad_arr.stderr)
+        self.assertIn('does not match the exact rule set', bad_arr.stderr)
+
+        # Add 3 more TS tests including an aliased `bun:test` import and a modifier alias (`const parallel = test.concurrent`)
+        # (total 1 journey + 5 tests) -> exceeds Tier L (1 + 4)!
         (f.work / 'extra.test.ts').write_text(
             'import { test as aliasedTest, it as spec } from "bun:test";\n'
-            'aliasedTest("ts aliased one", () => {});\n'
+            'const parallel = aliasedTest.concurrent;\n'
+            'parallel("ts aliased one", () => {});\n'
             'spec("ts aliased two", () => {});\n'
             'test("ts direct three", () => {});\n'
         )
@@ -2396,6 +2419,15 @@ class GateTests(unittest.TestCase):
         # - 1 feature test (passes on base AND head — NOT a bug fix)
         # - 1 real bug-fix test (fails on base, passes on head)
         f = self.world()
+        # First commit on feature creates an ancestor commit (`stack`) so we can later retarget the PR base
+        # while keeping HEAD 100% FIXED to test stale bugfix-test receipt detection.
+        (f.work / 'notes.txt').write_text('ancestor commit\n')
+        git(f.work, 'add', 'notes.txt')
+        git(f.work, 'commit', '-qm', 'intermediate stack commit')
+        stack_sha = f.head()
+        git(f.work, 'branch', 'stack', stack_sha)
+        git(f.work, 'push', '-q', 'origin', 'stack')
+
         (f.work / 'app.py').write_text(
             'def add(a, b):\n'
             '    if a is None or b is None:\n'
@@ -2408,15 +2440,18 @@ class GateTests(unittest.TestCase):
             '    def test_feature_commutes(self):\n        self.assertEqual(add(4, 5), 9)\n'
             '    def test_bugfix_rejects_none(self):\n'
             '        with self.assertRaises(ValueError):\n            add(None, 1)\n\n\n'
+            'class Other(unittest.TestCase):\n'
+            '    def test_feature_commutes(self):\n'
+            '        with self.assertRaises(ValueError):\n            add(None, 2)\n\n\n'
             "if __name__ == '__main__':\n    unittest.main()\n"
         )
-        git(f.work, 'commit', '-qam', 'fix none bug and add 2 tests')
+        git(f.work, 'commit', '-qam', 'fix none bug and add tests')
         git(f.work, 'push', '-qf', 'origin', 'feature')
         f.set_github()
         f.record_all()
         env, _ = self._record_graded_ak(f, ['R1', 'R2'])
 
-        # Before verifying bugfix-test, 2 added tests exceed Tier S cap (1 + 1).
+        # Before verifying bugfix-test, 3 added tests exceed Tier S cap (1 + 1).
         chk_before = f.gate('check', '--repo', 'owner/app', '--pr', '7', '--json', env=env)
         checks_before = {c['name']: (c['status'], c['detail']) for c in json.loads(chk_before.stdout)['checks']}
         self.assertEqual(chk_before.returncode, 1, checks_before)
@@ -2431,15 +2466,16 @@ class GateTests(unittest.TestCase):
         self.assertEqual(bad_pass_base.returncode, 1, bad_pass_base.stdout + bad_pass_base.stderr)
         self.assertIn('PASSED on base', bad_pass_base.stderr)
 
-        # 2. An unrelated test failure on base MUST NOT exempt a passing feature test!
-        bad_unrelated = f.gate(
+        # 2. Same-method-name failure in a DIFFERENT class (`Other.test_feature_commutes` fails while
+        #    `T.test_feature_commutes` passes) MUST NOT exempt `T.test_feature_commutes`!
+        bad_same_leaf = f.gate(
             'record', 'bugfix-test', '--test', 'test_app.py::T.test_feature_commutes', '--',
             sys.executable, '-m', 'unittest', '-v',
-            'test_app.T.test_feature_commutes', 'test_app.T.test_bugfix_rejects_none',
+            'test_app.T.test_feature_commutes', 'test_app.Other.test_feature_commutes',
             env=env,
         )
-        self.assertEqual(bad_unrelated.returncode, 1, bad_unrelated.stdout + bad_unrelated.stderr)
-        self.assertIn('PASSED on base instead of failing', bad_unrelated.stderr)
+        self.assertEqual(bad_same_leaf.returncode, 1, bad_same_leaf.stdout + bad_same_leaf.stderr)
+        self.assertIn('PASSED', bad_same_leaf.stderr)
 
         # 3. Non-verbose / no runner proof (even if exit 1 on base and exit 0 on head) MUST be refused!
         bad_no_proof = f.gate(
@@ -2459,60 +2495,95 @@ class GateTests(unittest.TestCase):
         self.assertEqual(bad_untargeted.returncode, 2, bad_untargeted.stdout + bad_untargeted.stderr)
         self.assertIn('must target', bad_untargeted.stderr)
 
-        # 5. Rust #[cfg(test)] splice preserves base production items BOTH before and after #[cfg(test)]!
+        # 5. Rust #[cfg(test)] splice preserves base production items BOTH before and after #[cfg(test)],
+        #    AND keeps nested `mod feature { #[cfg(test)] mod tests { use super::value; } }` inside `mod feature`!
         loader = importlib.machinery.SourceFileLoader('gate_mod_splice', str(GATE))
         spec = importlib.util.spec_from_loader(loader.name, loader)
         assert spec is not None
         gate_mod = importlib.util.module_from_spec(spec)
         loader.exec_module(gate_mod)
-        base_rs = 'pub fn before() -> i32 { 1 }\n#[cfg(test)]\nmod tests { #[test] fn old() {} }\npub fn after() -> i32 { 2 }\n'
-        head_rs = 'pub fn before() -> i32 { 99 }\n#[cfg(test)]\nmod tests { #[test] fn old() {} #[test] fn bug() {} }\npub fn after() -> i32 { 999 }\n'
+        base_rs = (
+            'mod feature {\n'
+            '    fn value() -> i32 { 1 }\n'
+            '    #[cfg(test)]\n'
+            '    mod tests { use super::value; #[test] fn old() { assert_eq!(value(), 1); } }\n'
+            '    pub fn after() -> i32 { 2 }\n'
+            '}\n'
+        )
+        head_rs = (
+            'mod feature {\n'
+            '    fn value() -> i32 { 99 }\n'
+            '    #[cfg(test)]\n'
+            '    mod tests { use super::value; #[test] fn old() {} #[test] fn bug() { assert_eq!(value(), 99); } }\n'
+            '    pub fn after() -> i32 { 999 }\n'
+            '}\n'
+        )
         spliced = gate_mod._splice_rust_cfg_test(base_rs, head_rs)
         self.assertIsNotNone(spliced)
-        self.assertIn('pub fn before() -> i32 { 1 }', spliced)
+        self.assertIn('fn value() -> i32 { 1 }', spliced)
         self.assertIn('pub fn after() -> i32 { 2 }', spliced)
         self.assertNotIn('999', spliced)
         self.assertIn('fn bug()', spliced)
+        # Nested #[cfg(test)] must remain BEFORE `mod feature`'s closing brace, not appended at crate root!
+        self.assertLess(spliced.index('fn bug()'), spliced.rindex('}'))
 
-        # 6. Mechanically verify the real bug-fix test with verbose runner output!
-        good_bf = f.gate(
-            'record', 'bugfix-test', '--test', 'test_app.py::T.test_bugfix_rejects_none', '--',
-            sys.executable, '-m', 'unittest', '-v', 'test_app.T.test_bugfix_rejects_none',
-            env=env,
-        )
-        self.assertEqual(good_bf.returncode, 0, good_bf.stdout + good_bf.stderr)
-        rec = self.last_receipt(f)
-        self.assertEqual(rec['kind'], 'bugfix_test')
-        self.assertEqual(rec['tests'], ['test_app.py::T.test_bugfix_rejects_none'])
-        self.assertNotEqual(rec['base_exit'], 0)
-        self.assertEqual(rec['head_exit'], 0)
+        # 6. Mechanically verify both real bug-fix tests (`T.test_bugfix_rejects_none` and `Other.test_feature_commutes`)
+        #    with verbose runner output!
+        for test_id, unittest_arg in (
+            ('test_app.py::T.test_bugfix_rejects_none', 'test_app.T.test_bugfix_rejects_none'),
+            ('test_app.py::Other.test_feature_commutes', 'test_app.Other.test_feature_commutes'),
+        ):
+            good_bf = f.gate(
+                'record', 'bugfix-test', '--test', test_id, '--',
+                sys.executable, '-m', 'unittest', '-v', unittest_arg,
+                env=env,
+            )
+            self.assertEqual(good_bf.returncode, 0, good_bf.stdout + good_bf.stderr)
+            rec = self.last_receipt(f)
+            self.assertEqual(rec['kind'], 'bugfix_test')
+            self.assertEqual(rec['tests'], [test_id])
+            self.assertNotEqual(rec['base_exit'], 0)
+            self.assertEqual(rec['head_exit'], 0)
 
-        # Now `gate check` PASSES: 1 counted feature test <= 1, plus 1 verified bug-fix test outside budget!
+        # Now `gate check` PASSES: 1 counted feature test (`T.test_feature_commutes`) <= 1, plus 2 verified bug-fix tests!
         chk_after = f.gate('check', '--repo', 'owner/app', '--pr', '7', '--json', env=env)
         checks_after = {c['name']: (c['status'], c['detail']) for c in json.loads(chk_after.stdout)['checks']}
         self.assertEqual(chk_after.returncode, 0, checks_after)
         self.assertEqual(
             checks_after['test_budget'],
-            ('PASS', 'tier S (2 rule(s), cap 1 journey + 1 test(s)): added 0 journey(s) + 1 test(s), 1 bug-fix test(s) verified'),
+            ('PASS', 'tier S (2 rule(s), cap 1 journey + 1 test(s)): added 0 journey(s) + 1 test(s), 2 bug-fix test(s) verified'),
         )
 
-        # 7. If the PR's base moves, the bugfix-test receipt becomes stale and fails!
+        # 7. Keep HEAD 100% FIXED, retarget PR base from main -> stack: prior bugfix-test receipts on HEAD
+        #    must be rejected with the exact stale-base diagnostic!
         old_base = f.base()
-        git(f.work, 'checkout', '-q', 'main')
-        (f.work / 'README.md').write_text('base moved\n')
-        git(f.work, 'add', 'README.md')
-        git(f.work, 'commit', '-qm', 'advance main')
-        git(f.work, 'push', '-q', 'origin', 'main')
-        git(f.work, 'checkout', '-q', 'feature')
-        git(f.work, 'merge', '-q', 'main', '-m', 'merge main')
-        git(f.work, 'push', '-qf', 'origin', 'feature')
-        f.set_github()
-        env_moved = self._record_graded_all(f, ['R1', 'R2'])
-        chk_stale = f.gate('check', '--repo', 'owner/app', '--pr', '7', '--json', env=env_moved)
+        fixed_head = f.head()
+        f.set_github(pr={'baseRefName': 'stack', 'baseRefOid': stack_sha})
+        self.assertEqual(f.head(), fixed_head)
+        scan_path = os.environ.get('TSTACK_TEST_INTEGRITY_SCAN', str(Path.home() / '.claude/skills/test-integrity/scan.py'))
+        stack_scan = subprocess.run([sys.executable, scan_path, '--base', stack_sha, '--json'], cwd=f.work, capture_output=True, text=True)
+        stack_rulings = f.root / 'stack_rulings.txt'
+        stack_rulings.write_text(
+            ''.join(f'{fl["id"]} KEEP R7 test change matches the request\n' for fl in json.loads(stack_scan.stdout)['flags'])
+            + 'VERDICT: PASS\n'
+        )
+        for step in (
+            ('record', 'integrity', '--base', 'stack', '--judge-model', 'gpt-6.2-sol',
+             '--author-model', 'claude-opus-5-5', '--rulings', str(stack_rulings)),
+            ('record', 'review', '--model', 'gpt-6.2-sol', '--author-model', 'claude-opus-5-5',
+             '--verdict', 'APPROVE', '--rounds', '1',
+             '--reviewed-base', stack_sha, '--reviewed-head', fixed_head),
+        ):
+            proc = f.gate(*step)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        chk_stale = f.gate('check', '--repo', 'owner/app', '--pr', '7', '--json', env=env)
         checks_stale = {c['name']: (c['status'], c['detail']) for c in json.loads(chk_stale.stdout)['checks']}
         self.assertEqual(chk_stale.returncode, 1, checks_stale)
         self.assertEqual(checks_stale['test_budget'][0], 'FAIL', checks_stale)
-        self.assertNotEqual(f.base(), old_base)
+        self.assertIn(
+            f'stale bugfix-test receipt(s) recorded on base {old_base[:12]}, but PR base is {stack_sha[:12]}',
+            checks_stale['test_budget'][1],
+        )
 
 
 if __name__ == '__main__':
