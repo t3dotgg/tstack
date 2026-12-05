@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
   c,
   decode,
@@ -18,10 +18,25 @@ import {
   appendJournalEvent,
   JOURNAL_EVENT_TYPES,
   JOURNAL_SCHEMA_VERSION,
+  type JournalEventType,
+  type NewJournalEntryInput,
   parseJournalFile,
   replayJournal,
 } from "./journal.ts";
 import { JOURNAL_REDUCERS } from "./journal_reducers/index.ts";
+
+const UNDEFINED_SENTINEL = "__UNDEFINED__";
+
+function serializeWithOwnUndefined(value: unknown): unknown {
+  if (value === undefined) return UNDEFINED_SENTINEL;
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map(serializeWithOwnUndefined);
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+    out[key] = serializeWithOwnUndefined((value as Record<string, unknown>)[key]);
+  }
+  return out;
+}
 
 describe("Step 2: codec, typed journal events, and split reducer", () => {
   test("codec combinators and omitUndefined preserve falsy values and reject invalid shapes", () => {
@@ -82,6 +97,27 @@ describe("Step 2: codec, typed journal events, and split reducer", () => {
     const protoCleaned = omitUndefined(protoInput);
     expect(Object.prototype.hasOwnProperty.call(protoCleaned, "__proto__")).toBe(true);
     expect(protoCleaned["__proto__"]).toBe(7);
+
+    // c.object() preserves declared own `__proto__` and ignores inherited prototype when optional `__proto__` is absent.
+    const objWithProto = c.object(
+      Object.defineProperty({ ok: c.int({ min: 1 }) }, "__proto__", {
+        value: c.optional(c.int({ min: 1 })),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      }) as Record<string, ReturnType<typeof c.int> | ReturnType<typeof c.optional<number>>>,
+    );
+    const parsedProtoObj = objWithProto.parse(protoInput);
+    expect(parsedProtoObj.ok).toBe(true);
+    if (parsedProtoObj.ok) {
+      expect(Object.prototype.hasOwnProperty.call(parsedProtoObj.value, "__proto__")).toBe(true);
+      expect(parsedProtoObj.value["__proto__"]).toBe(7);
+    }
+    const parsedAbsentProto = objWithProto.parse({ ok: 1 });
+    expect(parsedAbsentProto.ok).toBe(true);
+    if (parsedAbsentProto.ok) {
+      expect(Object.prototype.hasOwnProperty.call(parsedAbsentProto.value, "__proto__")).toBe(false);
+    }
   });
 
   test("checker reducer edge-case sequences match exact v2 semantics", () => {
@@ -294,7 +330,17 @@ describe("Step 2: codec, typed journal events, and split reducer", () => {
         publicFixtures: [{ layer: "core", rule: "R1", input: { x: 1 } }],
       };
 
-      const append = appendJournalEvent;
+      let stepSec = 0;
+      const append = <T extends JournalEventType>(
+        journalPath: string,
+        entry: Omit<NewJournalEntryInput<T>, "ts">,
+      ) => {
+        stepSec += 1;
+        return appendJournalEvent(journalPath, {
+          ...entry,
+          ts: `2026-12-05T00:00:${String(stepSec).padStart(2, "0")}.000Z`,
+        });
+      };
       // 1-8: core + transitions + tokens
       append(jp, {
         runId,
@@ -892,14 +938,25 @@ describe("Step 2: codec, typed journal events, and split reducer", () => {
       const parsed = parseJournalFile(jp);
       expect(new Set(parsed.entries.map((e) => e.type)).size).toBe(JOURNAL_EVENT_TYPES.length);
 
-      // Replay every prefix 1..N cleanly.
+      // Replay every prefix 1..N and compare the FULL replayed state against the
+      // base-reducer golden fixture captured from `origin/main`.
+      const fixturePath = join(dirname(import.meta.path), "fixtures", "journal_prefix_states.json");
       const lines = readFileSync(jp, "utf8").trim().split("\n");
+      const expectedFixture = JSON.parse(readFileSync(fixturePath, "utf8")) as {
+        readonly baseCommit: string;
+        readonly eventCount: number;
+        readonly prefixStates: ReadonlyArray<unknown>;
+      };
+      expect(expectedFixture.eventCount).toBe(lines.length);
+      expect(expectedFixture.prefixStates).toHaveLength(lines.length);
       for (let k = 1; k <= lines.length; k += 1) {
         const prefixPath = join(dir, `prefix-${k}.jsonl`);
         writeFileSync(prefixPath, `${lines.slice(0, k).join("\n")}\n`, "utf8");
         const r = replayJournal(prefixPath);
         expect(r.state.lastSeq).toBe(k);
         expect(r.entries).toHaveLength(k);
+        expect(Object.getPrototypeOf(r.state.categoryFindingCounts)).toBeNull();
+        expect(serializeWithOwnUndefined(r.state)).toEqual(expectedFixture.prefixStates[k - 1]);
       }
 
       const final = replayJournal(jp).state;

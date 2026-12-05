@@ -177,10 +177,11 @@ export const c = {
         if (!isRecord(raw)) return fail("expected object");
         const out: Record<string, unknown> = {};
         for (const [k, codec] of entries) {
-          const res = codec.parse(raw[k]);
+          const val = Object.prototype.hasOwnProperty.call(raw, k) ? raw[k] : undefined;
+          const res = codec.parse(val);
           if (!res.ok) return fail(`.${k}: ${res.error}`);
           if (res.value !== undefined) {
-            out[k] = res.value;
+            setOwnDataProperty(out, k, res.value);
           }
         }
         return ok(out as { [K in keyof S]: Infer<S[K]> });
