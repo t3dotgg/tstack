@@ -380,6 +380,124 @@ print(json.dumps(receipt))
       );
     });
 
+    test("R-P21: a failed oracle grade gives the builder each failed rule's public fixtures with expected and actual output", async () => {
+      const mergeSha = "e".repeat(40);
+      const fixHeads: string[] = [];
+      const correctShimPy = pyCasesScript("int(c['input']['n']) * 2");
+      // Wrong for n >= 3: right on public fixture {"n": 1}, wrong on {"n": 4} and on the hidden draw's n = 5.
+      const buggyShimPy = pyCasesScript("int(c['input']['n']) * (2 if int(c['input']['n']) < 3 else 3)");
+      const makeGenPy = (n: number) =>
+        pyInputGenScript([{ layer: "core", rule: "R-DOUBLE", input: { n } }, { layer: "core", rule: "R-ZERO", input: { n: 0 } }]);
+
+      await withOracleScenario(
+        tmpDir,
+        "rp21-fixture-feedback",
+        {
+          bareRemote: true,
+          branch: "feat/rp21-fixture-feedback",
+          initialCommit: { file: "app.py", content: "def double_value(n):\n    return n * 2\n", message: "initial impl without shim" },
+          spec: makeContractSpec(
+            "double_value", "double_value(n: int) -> int", "integer n", "integer 2*n", ["R-DOUBLE", "R-ZERO"],
+            [
+              { layer: "core", rule: "R-DOUBLE", input_json: '{"n": 4}' },
+              { layer: "core", rule: "R-DOUBLE", input_json: '{"n": 1}' },
+              { layer: "core", rule: "R-ZERO", input_json: '{"n": 0}' },
+            ],
+            "Deterministic double_value contract.",
+          ),
+          oracleA: pyCasesScript("int(c['input']['n']) * 2"),
+          genA: makeGenPy(2),
+          genB: makeGenPy(5),
+        },
+        async (s) => {
+          // Grades with the real oracles and runner; a rule fails when the runner's value differs on any drawn case.
+          const keytoolPath = writeExecScript(
+            join(s.caseDir, "grading-keytool.py"),
+            `#!/usr/bin/env python3
+import hashlib, json, os, shlex, subprocess, sys
+args = sys.argv[1:]
+get_one = lambda f: args[args.index(f) + 1]
+oracle_a, oracle_b, runner, input_gen = get_one("--oracle-a"), get_one("--oracle-b"), get_one("--runner"), get_one("--input-gen")
+repo, commit_sha, attempt = get_one("--repo"), get_one("--commit-sha"), int(get_one("--attempt"))
+gen_proc = subprocess.run([*shlex.split(input_gen), "--seed", f"seed-{commit_sha[:8]}", "--attempt", str(attempt)], capture_output=True, text=True)
+cases = json.loads(gen_proc.stdout)["cases"]
+payload = json.dumps({"cases": [{"layer": c["layer"], "input": c["input"]} for c in cases]})
+def run_cmd(cmd_str):
+    p = subprocess.run(shlex.split(cmd_str), input=payload, capture_output=True, text=True, cwd=repo)
+    assert p.returncode == 0, p.stderr
+    return json.loads(p.stdout)["results"]
+want, got = run_cmd(oracle_a), run_cmd(runner)
+assert want == run_cmd(oracle_b)
+failing = sorted({c["rule"] for c, g, w in zip(cases, got, want) if g != w})
+receipt = {"accepted": not failing, "commit_sha": commit_sha, "attempt": attempt, "inputs_sha256": hashlib.sha256(payload.encode()).hexdigest(), "key_sha256": hashlib.sha256(f"{oracle_a}:{oracle_b}".encode()).hexdigest(), "failing_rules": failing, "canary_leaked": False}
+if "--receipt-out" in args:
+    out_p = get_one("--receipt-out"); os.makedirs(os.path.dirname(out_p), exist_ok=True); open(out_p, "w").write(json.dumps(receipt))
+print(json.dumps(receipt))
+`,
+          );
+          const { gh, env: fakeEnv, gateRecorder } = makeGateHarness(s, {
+            prNumber: 92, branch: "feat/rp21-fixture-feedback", mergeSha, keytoolPath, strictMergeArgs: false, requiredStatusCheck: "ci",
+          });
+          const init = s.initRun({
+            requestBytes: Buffer.from("Implement double_value(n) returning 2*n (R-DOUBLE) and 0 for 0 (R-ZERO).\n", "utf8"),
+            proofCommands: ["python3 -B -c 'import app; assert app.double_value(3) == 6'"],
+            mode: "full",
+          });
+
+          const seenFixFeedback: string[] = [];
+          const prClient = new GhPrClient({ ghBin: gh.fakeGhPath });
+          const finalState = await s.run({
+            env: fakeEnv, prClient, gatePath: REAL_GATE_PATH, gateRecorder,
+            pushBranch: undefined, proofRunner: undefined, sweepRunner: undefined,
+            mergeRunner: new GateMergeRunner({
+              prClient, gatePath: REAL_GATE_PATH,
+              execCmd: (cmd, cwd) => {
+                const p = Bun.spawnSync([...cmd], { cwd, env: fakeEnv, stdout: "pipe", stderr: "pipe" });
+                return { exitCode: p.exitCode, stdout: p.stdout.toString("utf8"), stderr: p.stderr.toString("utf8") };
+              },
+            }),
+            buildRunner: () => ({ headSha: s.headSha, branch: "feat/rp21-fixture-feedback", baseBranch: "main" }),
+            fixRunner: (ctx) => {
+              seenFixFeedback.push(ctx.feedback);
+              expect(ctx.stage).toBe("grade");
+              // First fix adds a shim that is wrong for larger n; the second, after grade feedback, corrects it.
+              mkdirSync(join(s.repoDir, "scripts"), { recursive: true });
+              const head =
+                fixHeads.length === 0
+                  ? s.commit("scripts/grade_runner.py", buggyShimPy, "add tracked runner shim")
+                  : s.commit("scripts/grade_runner.py", correctShimPy, "fix double for larger n");
+              fixHeads.push(head);
+              gh.updateDb({ headSha: head });
+              return { headSha: head, gradeRunner: { runtime: "python3", entry: "scripts/grade_runner.py", argv: ["scripts/grade_runner.py"] } };
+            },
+            ciPollIntervalMs: 1,
+          });
+
+          expect(finalState.status).toBe("completed");
+          expect(finalState.merge?.mergeCommitSha).toBe(mergeSha);
+          expect(fixHeads).toHaveLength(2);
+          // The grade failure on the first shim reaches the builder with the failed rule's public fixtures only:
+          // the agreed expected output and the runner's, for a differing and a matching fixture. The R-ZERO
+          // fixture and the hidden draw (n = 2, 0, 5) are not shown.
+          expect(seenFixFeedback).toEqual([
+            "Builder did not report a structured grade_runner descriptor for locked entry point 'double_value' (function). Commit a tracked runner shim and submit grade_runner via t3_submit_output.",
+            [
+              `Answer-key grade failed on commit ${fixHeads[0]}. Failed rule IDs: R-DOUBLE.`,
+              "",
+              "Public fixtures for the failed rule(s): the output every oracle agrees on, and what your runner returned. Make your code and runner return exactly the expected output for these, and for every hidden input of the same rules:",
+              '- [R-DOUBLE] input {"n": 4}: expected 8; your runner returned 12 (differs)',
+              '- [R-DOUBLE] input {"n": 1}: expected 2; your runner returned 2 (matches)',
+            ].join("\n"),
+          ]);
+          // The same feedback is journaled with the failed grade, so a resume or limit extension replays it.
+          const failedGrade = replayJournal(join(s.stateDir, "runs", init.runId, "journal.jsonl")).state.grades.find(
+            (g) => g.status === "failed" && g.headSha === fixHeads[0],
+          );
+          expect(failedGrade?.reason).toBe(seenFixFeedback[1]);
+        },
+      );
+    });
+
     test("ambiguous arbiter ruling on entry-point disagreement stops cleanly with key_spec_ambiguous", async () => {
       await withPipelineScenario(
         tmpDir,

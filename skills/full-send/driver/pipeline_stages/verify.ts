@@ -690,6 +690,24 @@ export async function runVerificationCycle(
           });
         }
 
+        // R-P21: rule IDs alone can't tell the builder what output the oracles expect, so a failed oracle grade also
+        // shows the failed rules' public fixtures. Built before the grade is journaled and stored as its `reason`, so a
+        // resume or a limit extension replays the same feedback.
+        const ruleList = gradeRes.failedRuleIds.join(", ");
+        const fixtureFeedback =
+          !gradeRes.accepted && effectiveMode === "oracle-grade" && candidateRunner
+            ? await describePublicFixtureMismatches({
+                repoRoot,
+                commitSha: headSha,
+                workRoot: join(runPaths.runDir, "fixture-feedback"),
+                runDir: runPaths.runDir,
+                runner: candidateRunner,
+                oracles: activeGradeReq.oracles,
+                fixtures: lockedSpec.publicFixtures,
+                failedRuleIds: gradeRes.failedRuleIds,
+              })
+            : undefined;
+        const failureFeedback = `Answer-key grade failed on commit ${headSha}. Failed rule IDs: ${ruleList || "(none)"}.${fixtureFeedback ? `\n\n${fixtureFeedback}` : ""}`;
         append("grade_recorded", "grade", `${runId}:grade:${attempt}`, {
           attempt,
           headSha: gradeRes.headCommitSha,
@@ -702,36 +720,18 @@ export async function runVerificationCycle(
           failedRuleIds: gradeRes.failedRuleIds,
           canaryLeaked: gradeRes.canaryLeaked,
           ...(gradeRes.receiptPath ? { receiptPath: gradeRes.receiptPath } : {}),
+          ...(gradeRes.accepted ? {} : { reason: failureFeedback }),
         });
 
         if (!gradeRes.accepted) {
           const failedCount = replayJournal(runPaths.journalPath).state.grades.filter((g) => g.status === "failed").length;
-          const ruleList = gradeRes.failedRuleIds.join(", ");
-          // R-P21: rule IDs alone can't tell the builder what output the oracles expect; show it on the public fixtures.
-          const fixtureFeedback =
-            effectiveMode === "oracle-grade" && candidateRunner
-              ? await describePublicFixtureMismatches({
-                  repoRoot,
-                  commitSha: headSha,
-                  workRoot: join(runPaths.runDir, "fixture-feedback"),
-                  runDir: runPaths.runDir,
-                  runner: candidateRunner,
-                  oracleArgvs: activeGradeReq.oracles.map((o) => o.runnerCommand),
-                  fixtures: lockedSpec.publicFixtures,
-                  failedRuleIds: gradeRes.failedRuleIds,
-                }).catch(() => undefined)
-              : undefined;
           return {
             kind: "failed",
             failure: {
               failedCount,
               limitQuestion: `Grading failed on head ${headSha.slice(0, 12)} after ${failedCount} attempt(s) (failed rules: ${ruleList || "canary/unknown"}). ${resumeHint}`,
               limitExtra: { headSha, failedRuleIds: gradeRes.failedRuleIds },
-              fix: {
-                attempt: failedCount,
-                failedRuleIds: gradeRes.failedRuleIds,
-                feedback: `Answer-key grade failed on commit ${headSha}. Failed rule IDs: ${ruleList || "(none)"}.${fixtureFeedback ? `\n\n${fixtureFeedback}` : ""}`,
-              },
+              fix: { attempt: failedCount, failedRuleIds: gradeRes.failedRuleIds, feedback: failureFeedback },
             },
           };
         }
