@@ -12992,8 +12992,10 @@ sys.exit(2)
       const reviewFixRpcs = fake.calls
         .filter(
           (c) =>
-            (c.toolName === "t3_thread_send" || c.toolName === "t3_thread_launch") &&
-            String(c.args.clientRequestId ?? "").includes(`:fix:review:round-1:${sha1}`),
+            c.toolName === "t3_thread_send" ||
+            (c.toolName === "t3_thread_launch" &&
+              (String(c.args.title ?? "").startsWith("fullsend-fix-") ||
+                String(c.args.clientRequestId ?? "").includes(`:fix:review:round-1:${sha1}`))),
         )
         .map((c) => `${c.toolName}:${String(c.args.clientRequestId ?? "")}`);
       expect(reviewFixRpcs).toEqual([
@@ -13274,8 +13276,10 @@ sys.exit(2)
       const ownerFixRpcs = fake.calls
         .filter(
           (c) =>
-            (c.toolName === "t3_thread_send" || c.toolName === "t3_thread_launch") &&
-            String(c.args.clientRequestId ?? "").includes(`:fix:review:${ownerStopSeq}:${sha1}`),
+            c.toolName === "t3_thread_send" ||
+            (c.toolName === "t3_thread_launch" &&
+              (String(c.args.title ?? "").startsWith("fullsend-fix-") ||
+                String(c.args.clientRequestId ?? "").includes(`:fix:review:${ownerStopSeq}:${sha1}`))),
         )
         .map((c) => `${c.toolName}:${String(c.args.clientRequestId ?? "")}`);
       expect(ownerFixRpcs).toEqual([
