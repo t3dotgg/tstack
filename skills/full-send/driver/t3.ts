@@ -2,6 +2,12 @@ import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import {
+  createT3Port,
+  type T3ThreadInterruptReply,
+  type T3ThreadLaunchReply,
+  type T3ThreadWaitReply,
+} from "./t3_port.ts";
 
 export type McpAccessLevel = "read-only" | "approval-required" | "auto-accept-edits" | "auto" | "full-access";
 
@@ -563,14 +569,7 @@ export async function createProject(
   client: McpToolCaller,
   params: { readonly title: string; readonly workspaceRoot: string },
 ): Promise<CreatedT3Project> {
-  const res = await client.callTool("t3_project_create", params);
-  const id = typeof res.id === "string" && res.id.trim() ? res.id.trim() : "";
-  if (!id) throw new Error("t3_project_create returned no project id.");
-  return {
-    id,
-    title: typeof res.title === "string" ? res.title : params.title,
-    workspaceRoot: typeof res.workspaceRoot === "string" ? res.workspaceRoot : params.workspaceRoot,
-  };
+  return createT3Port(client).createProject(params);
 }
 
 export async function deleteProject(
@@ -578,7 +577,7 @@ export async function deleteProject(
   projectId: string,
   force = true,
 ): Promise<void> {
-  await client.callTool("t3_project_delete", { projectId, force });
+  await createT3Port(client).deleteProject({ projectId, force });
 }
 
 export async function launchGuardedThread(
@@ -586,12 +585,12 @@ export async function launchGuardedThread(
   capabilities: OrchestratorCapabilities,
   params: Record<string, unknown> & { readonly modelSelection: ModelSelection },
   hooks?: McpToolCallHooks,
-): Promise<Record<string, unknown>> {
+): Promise<T3ThreadLaunchReply> {
   const verdict = validateModelSelection(params.modelSelection, capabilities);
   if (!verdict.ok) {
     throw new Error(`Model lock rejected launch: ${verdict.reason}`);
   }
-  return client.callTool("t3_thread_launch", params, hooks);
+  return createT3Port(client).launchThread(params, hooks);
 }
 
 export type StallReason = "stalled_on_approval" | "wait_timeout";
@@ -716,12 +715,12 @@ export async function interruptThread(
     readonly stop?: boolean;
     readonly clientRequestId?: string;
   },
-): Promise<Record<string, unknown>> {
+): Promise<T3ThreadInterruptReply> {
   const tid = params.threadId.trim();
   if (!tid) {
     throw new Error("interruptThread requires a non-empty threadId.");
   }
-  return client.callTool("t3_thread_interrupt", {
+  return createT3Port(client).interruptThread({
     threadId: tid,
     stop: params.stop ?? true,
     ...(params.reason ? { reason: params.reason } : {}),
@@ -748,74 +747,27 @@ export async function inspectThreadStallState(
   threadId: string,
   runId?: string,
 ): Promise<ThreadReadInspection> {
-  const read = await client.callTool("t3_thread_read", {
+  const read = await createT3Port(client).readThread({
     threadId,
     view: "messages",
     limit: 1,
   });
-  const nestedThread =
-    typeof read.thread === "object" && read.thread !== null && !Array.isArray(read.thread)
-      ? (read.thread as Record<string, unknown>)
-      : undefined;
-  const rawCount =
-    typeof nestedThread?.pendingRequestCount === "number"
-      ? nestedThread.pendingRequestCount
-      : typeof read.pendingRequestCount === "number"
-        ? read.pendingRequestCount
-        : 0;
-  const pendingRequestCount = Number.isInteger(rawCount) && rawCount > 0 ? rawCount : 0;
-  const threadStatus =
-    readOptionalTrimmedString(nestedThread?.status) ?? readOptionalTrimmedString(read.status);
-  const latestRunId =
-    readOptionalTrimmedString(nestedThread?.latestRunId) ?? readOptionalTrimmedString(read.latestRunId);
-  const activeRunId =
-    readOptionalTrimmedString(nestedThread?.activeRunId) ?? readOptionalTrimmedString(read.activeRunId);
-  const rawItemCount =
-    typeof nestedThread?.itemCount === "number"
-      ? nestedThread.itemCount
-      : typeof read.itemCount === "number"
-        ? read.itemCount
-        : undefined;
-  let itemCount: number | undefined =
-    typeof rawItemCount === "number" && Number.isInteger(rawItemCount) && rawItemCount >= 0
-      ? rawItemCount
-      : undefined;
-  if (itemCount === undefined && Array.isArray(read.items) && read.items.length > 0) {
-    let maxPos = -1;
-    for (const item of read.items) {
-      if (typeof item === "object" && item !== null && !Array.isArray(item)) {
-        const pos = (item as Record<string, unknown>).position;
-        if (typeof pos === "number" && Number.isInteger(pos) && pos > maxPos) {
-          maxPos = pos;
-        }
-      }
-    }
-    if (maxPos >= 0) itemCount = maxPos + 1;
-  }
   let runStatus: string | undefined;
   if (runId) {
-    const runLists: ReadonlyArray<unknown> = [
-      ...(Array.isArray(read.recentRuns) ? read.recentRuns : []),
-      ...(Array.isArray(read.runs) ? read.runs : []),
-    ];
-    for (const run of runLists) {
-      if (typeof run === "object" && run !== null && !Array.isArray(run)) {
-        const rec = run as Record<string, unknown>;
-        const recRunId = readOptionalTrimmedString(rec.runId) ?? readOptionalTrimmedString(rec.id);
-        if (recRunId === runId) {
-          runStatus = readOptionalTrimmedString(rec.status);
-          if (runStatus) break;
-        }
+    for (const run of read.recentRuns) {
+      if (run.runId === runId && run.status) {
+        runStatus = run.status;
+        break;
       }
     }
   }
   return {
-    pendingRequestCount,
-    ...(threadStatus ? { threadStatus } : {}),
+    pendingRequestCount: read.pendingRequestCount,
+    ...(read.threadStatus ? { threadStatus: read.threadStatus } : {}),
     ...(runStatus ? { runStatus } : {}),
-    ...(latestRunId ? { latestRunId } : {}),
-    ...(activeRunId ? { activeRunId } : {}),
-    ...(itemCount !== undefined ? { itemCount } : {}),
+    ...(read.latestRunId ? { latestRunId: read.latestRunId } : {}),
+    ...(read.activeRunId ? { activeRunId: read.activeRunId } : {}),
+    ...(read.itemCount !== undefined ? { itemCount: read.itemCount } : {}),
     inspected: true,
   };
 }
@@ -955,15 +907,11 @@ export async function inspectPendingRequestDetails(
     details.push(item);
   };
 
-  try {
-    const listed = await client.callTool("t3_pending_request", { action: "list", threadId });
-    const rawList: unknown[] = [];
-    if (Array.isArray(listed.requestIds)) rawList.push(...listed.requestIds);
-    if (Array.isArray(listed.requests)) rawList.push(...listed.requests);
-    if (Array.isArray(listed.pendingRequests)) rawList.push(...listed.pendingRequests);
-    if (Array.isArray(listed.items)) rawList.push(...listed.items);
+  const port = createT3Port(client);
 
-    for (const entry of rawList) {
+  try {
+    const listed = await port.listPendingRequests(threadId);
+    for (const entry of listed.entries) {
       if (details.length >= 5) break;
       if (typeof entry === "string" && entry.trim()) {
         const reqId = entry.trim();
@@ -971,17 +919,9 @@ export async function inspectPendingRequestDetails(
         let readItem: PendingRequestDetail | undefined;
         let readQuestions: ReadonlyArray<unknown> | undefined;
         try {
-          const readRes = await client.callTool("t3_pending_request", {
-            action: "read",
-            threadId,
-            requestId: reqId,
-          });
-          const nested =
-            typeof readRes.request === "object" && readRes.request !== null && !Array.isArray(readRes.request)
-              ? (readRes.request as Record<string, unknown>)
-              : readRes;
-          if (Array.isArray(nested.questions)) readQuestions = nested.questions;
-          readItem = extractPendingQuestionDetail(nested, reqId);
+          const readRes = await port.readPendingRequest(threadId, reqId);
+          readQuestions = readRes.questions;
+          readItem = extractPendingQuestionDetail(readRes.request as Record<string, unknown>, reqId);
         } catch (readErr) {
           if (
             readErr instanceof TokenExpiredError ||
@@ -1013,39 +953,21 @@ export async function inspectPendingRequestDetails(
   }
 
   try {
-    const activity = await client.callTool("t3_thread_read", {
+    const activity = await port.readThread({
       threadId,
       view: "activity",
       limit: 25,
     });
-    const nestedThread =
-      typeof activity.thread === "object" && activity.thread !== null && !Array.isArray(activity.thread)
-        ? (activity.thread as Record<string, unknown>)
-        : undefined;
-    const rawPendingCount =
-      typeof nestedThread?.pendingRequestCount === "number"
-        ? nestedThread.pendingRequestCount
-        : typeof activity.pendingRequestCount === "number"
-          ? activity.pendingRequestCount
-          : 0;
-    if (Number.isInteger(rawPendingCount) && rawPendingCount > observedPendingCount) {
-      observedPendingCount = rawPendingCount;
+    if (activity.pendingRequestCount > observedPendingCount) {
+      observedPendingCount = activity.pendingRequestCount;
     }
-    const items = Array.isArray(activity.items) ? activity.items : [];
-    for (const entry of items) {
+    for (const parsedItem of activity.items) {
       if (details.length >= 5) break;
-      if (typeof entry !== "object" || entry === null || Array.isArray(entry)) continue;
-      const rec = entry as Record<string, unknown>;
-      const itemRunId = readOptionalTrimmedString(rec.runId);
-      if (runId && itemRunId && itemRunId !== runId) continue;
-      const rawStatus = (readOptionalTrimmedString(rec.status) ?? "").toLowerCase();
+      const rec = parsedItem.raw;
+      if (runId && parsedItem.runId && parsedItem.runId !== runId) continue;
+      const rawStatus = (parsedItem.status ?? "").toLowerCase();
       if (rawStatus && !ACTIONABLE_PENDING_ITEM_STATUSES.has(rawStatus)) continue;
-      const rawType = (
-        readOptionalTrimmedString(rec.kind) ??
-        readOptionalTrimmedString(rec.type) ??
-        readOptionalTrimmedString(rec.itemType) ??
-        ""
-      ).toLowerCase();
+      const rawType = (parsedItem.kind ?? parsedItem.type ?? parsedItem.itemType ?? "").toLowerCase();
       const isRequestType =
         rawType.includes("approval") ||
         rawType.includes("permission") ||
@@ -1059,9 +981,9 @@ export async function inspectPendingRequestDetails(
         return typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined;
       };
       let parsedTextRequestId: string | undefined;
-      let parsedQuestions: ReadonlyArray<unknown> | undefined = Array.isArray(rec.questions) ? rec.questions : undefined;
+      let parsedQuestions: ReadonlyArray<unknown> | undefined = parsedItem.questions;
       let parsedQuestionDetail: PendingRequestDetail | undefined;
-      const rawText = readOptionalTrimmedString(rec.text);
+      const rawText = readOptionalTrimmedString(parsedItem.text);
       if (rawText?.startsWith("[")) {
         try {
           const parsed = JSON.parse(rawText) as unknown;
@@ -1088,24 +1010,24 @@ export async function inspectPendingRequestDetails(
         parsedQuestionDetail = extractPendingQuestionDetail({ questions: parsedQuestions });
       }
       const reqId =
-        readOptionalTrimmedString(rec.requestId) ??
+        parsedItem.requestId ??
         readOptionalTrimmedString(nestedObj("data")?.requestId) ??
         readOptionalTrimmedString(nestedObj("input")?.requestId) ??
         readOptionalTrimmedString(nestedObj("payload")?.requestId) ??
         parsedTextRequestId;
-      const itemId = readOptionalTrimmedString(rec.itemId) ?? readOptionalTrimmedString(rec.id);
+      const itemId = parsedItem.itemId ?? parsedItem.id;
       const id = reqId ?? itemId;
       const title =
-        readOptionalTrimmedString(rec.title) ??
-        readOptionalTrimmedString(rec.toolName) ??
-        readOptionalTrimmedString(rec.summary) ??
+        readOptionalTrimmedString(parsedItem.title) ??
+        readOptionalTrimmedString(parsedItem.toolName) ??
+        parsedItem.summary ??
         parsedQuestionDetail?.title;
       const detail =
-        readOptionalTrimmedString(rec.command) ??
+        parsedItem.command ??
         parsedQuestionDetail?.detail ??
         (parsedQuestionDetail ? undefined : rawText) ??
-        readOptionalTrimmedString(rec.detail) ??
-        readOptionalTrimmedString(rec.message);
+        parsedItem.detail ??
+        parsedItem.message;
       const kind: PendingRequestDetail["kind"] =
         rawType.includes("approval") || rawType.includes("permission")
           ? "approval"
@@ -1378,7 +1300,9 @@ function sleepWithAbort(
 export async function waitWithStallDetection(
   client: McpToolCaller,
   params: WaitWithStallDetectionParams,
-): Promise<Record<string, unknown>> {
+): Promise<T3ThreadWaitReply> {
+  const port = createT3Port(client);
+  type WaitSliceResult = T3ThreadWaitReply & { readonly __noProgressSample?: true };
   const rewaitOnTimeout = params.rewaitOnTimeout ?? true;
   const totalTimeoutMs = params.timeoutMs ?? 300_000;
   // T3's t3_thread_wait defaults to / caps slices at 15s; matching that prevents false fast-exit timeouts.
@@ -1494,9 +1418,9 @@ export async function waitWithStallDetection(
   };
 
   const raceWaitWithCaps = (
-    promise: Promise<Record<string, unknown>>,
+    promise: Promise<T3ThreadWaitReply>,
     skipNoProgressTimer: boolean,
-  ): Promise<Record<string, unknown>> => {
+  ): Promise<WaitSliceResult> => {
     const guarded = raceWithAbort(promise, params.signal, params.threadId, params.stage);
     if (!useLocalTimers) return guarded;
     const noProgressDeadline =
@@ -1513,14 +1437,18 @@ export async function waitWithStallDetection(
       noProgressDeadline !== undefined && (!hasWall || noProgressDeadline < wallDeadline);
     const targetDeadline = useNoProgressFirst ? noProgressDeadline! : wallDeadline!;
     const remaining = targetDeadline - currentNow;
+    const sampleSentinel: WaitSliceResult = {
+      timedOut: true,
+      __noProgressSample: true,
+    };
     if (remaining <= 0) {
       guarded.catch(() => {});
       if (useNoProgressFirst) {
-        return Promise.resolve({ timedOut: true, __noProgressSample: true });
+        return Promise.resolve(sampleSentinel);
       }
       return Promise.reject(makeWallCapError(currentNow));
     }
-    return new Promise<Record<string, unknown>>((resolve, reject) => {
+    return new Promise<WaitSliceResult>((resolve, reject) => {
       let settled = false;
       const cancel = scheduleFn(() => {
         if (settled) return;
@@ -1531,7 +1459,7 @@ export async function waitWithStallDetection(
           reject(makeWallCapError(firedNow));
         } else if (useNoProgressFirst) {
           // Sample progress via t3_thread_read within the remaining wall budget before declaring no_progress.
-          resolve({ timedOut: true, __noProgressSample: true });
+          resolve(sampleSentinel);
         } else {
           reject(makeWallCapError(firedNow));
         }
@@ -1760,7 +1688,7 @@ export async function waitWithStallDetection(
     }
     const waitStarted = now();
     const waited = await raceWaitWithCaps(
-      client.callTool("t3_thread_wait", {
+      port.waitThread({
         threadId: params.threadId,
         ...(activeRunId ? { runId: activeRunId } : {}),
         untilOutput: effectiveUntilOutput,
@@ -1770,23 +1698,17 @@ export async function waitWithStallDetection(
     );
     // S1: Never accept an output or issue a follow-up inspection at or after the wall deadline.
     checkWallCap();
-    const waitPendingCount =
-      typeof waited.pendingRequestCount === "number" &&
-      Number.isInteger(waited.pendingRequestCount) &&
-      waited.pendingRequestCount > 0
-        ? waited.pendingRequestCount
-        : 0;
-    const waitImmediateStatus = readOptionalTrimmedString(waited.status);
+    const waitPendingCount = waited.pendingRequestCount ?? 0;
+    const waitImmediateStatus = waited.status;
     // Classify positive approval/waiting evidence directly from t3_thread_wait BEFORE any follow-up
     // summary read or post-no-progress fallback so a hanging summary read never blocks a confirmed stall.
     if (waitPendingCount > 0 || waitImmediateStatus === "waiting") {
-      const immediateRunId = readOptionalTrimmedString(waited.runId);
-      if (immediateRunId) {
-        activeRunId = immediateRunId;
+      if (waited.runId) {
+        activeRunId = waited.runId;
       }
       await throwStalledOnApproval(waitPendingCount, waitImmediateStatus);
     }
-    if (waited.timedOut !== true) {
+    if (!waited.timedOut) {
       return waited;
     }
     // If this was the single permitted post-deadline output fetch for a completed run and it still

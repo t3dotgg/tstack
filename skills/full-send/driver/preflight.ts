@@ -20,6 +20,7 @@ import {
   resolveBun,
   type TokenClaims,
 } from "./t3.ts";
+import { createT3Port } from "./t3_port.ts";
 
 export const DEFAULT_TOKEN_WARN_WINDOW_MS = 5 * 24 * 60 * 60 * 1000;
 
@@ -220,16 +221,19 @@ export async function runPreflight(opts: PreflightOptions = {}): Promise<Preflig
     }
 
     if (client && !(claims && claims.expMs <= nowMs)) {
-      const capsRaw = await client.callTool("orchestrator_capabilities", {});
-      if (!Array.isArray((capsRaw as Partial<OrchestratorCapabilities>).providers)) {
-        errors.push("orchestrator_capabilities returned no providers array.");
-      } else {
-        capabilities = capsRaw as unknown as OrchestratorCapabilities;
-        if (lock) {
-          const capCheck = validateLockCapabilities(lock, capabilities);
-          if (!capCheck.ok) {
-            errors.push(...capCheck.errors);
-          }
+      try {
+        capabilities = await createT3Port(client).capabilities();
+      } catch (capErr) {
+        if (capErr instanceof Error && capErr.message === "orchestrator_capabilities returned no providers array.") {
+          errors.push(capErr.message);
+        } else {
+          throw capErr;
+        }
+      }
+      if (capabilities && lock) {
+        const capCheck = validateLockCapabilities(lock, capabilities);
+        if (!capCheck.ok) {
+          errors.push(...capCheck.errors);
         }
       }
     }

@@ -105,6 +105,7 @@ import {
   runIdPrMarker,
 } from "./pr.ts";
 import { checkTokenExpiry, DEFAULT_TOKEN_WARN_WINDOW_MS, type PreflightResult, runPreflight } from "./preflight.ts";
+import { createT3Port, type T3ThreadWaitReply } from "./t3_port.ts";
 import { buildRunReportFromState, hashRunReport } from "./report.ts";
 import {
   BUILDER_GRADE_RUNNER_SCHEMA,
@@ -929,7 +930,7 @@ async function executeBuilderTurnWithRecovery(params: {
   let firstError = params.existingFirstError;
 
   const waitAndValidate = async (tid: string, rid: string | undefined) => {
-    let waited: Record<string, unknown>;
+    let waited: T3ThreadWaitReply;
     try {
       waited = await waitWithStallDetection(params.client, {
         threadId: tid,
@@ -979,14 +980,14 @@ async function executeBuilderTurnWithRecovery(params: {
     }
     firstError = res1.error;
     // Step 1: One same-thread repair turn naming the exact defect.
-    const repairSent = await params.client.callTool("t3_thread_send", {
+    const repairSent = await createT3Port(params.client).sendThread({
       threadId,
       mode: "queue",
       clientRequestId: `${params.baseClientRequestId}:repair`,
       outputSchema: params.outputSchema,
       message: buildBuilderRepairPrompt({ stageLabel: params.waitStage, defect: res1.error }),
     });
-    threadRunId = typeof repairSent.runId === "string" && repairSent.runId.trim() ? repairSent.runId.trim() : undefined;
+    threadRunId = repairSent.runId;
     phase = "repair";
     params.onProgress?.({
       threadId,
@@ -1021,23 +1022,21 @@ async function executeBuilderTurnWithRecovery(params: {
         outputSchema: params.outputSchema,
         message: retryMessage,
       });
-      const retryThreadId =
-        typeof launched.threadId === "string" && launched.threadId.trim() ? launched.threadId.trim() : "";
+      const retryThreadId = launched.threadId ?? "";
       if (!retryThreadId) {
         throw new Error(`t3_thread_launch for builder retry (${params.waitStage}) returned no threadId.`);
       }
       threadId = retryThreadId;
-      threadRunId = typeof launched.runId === "string" && launched.runId.trim() ? launched.runId.trim() : undefined;
+      threadRunId = launched.runId;
     } else {
-      const retrySent = await params.client.callTool("t3_thread_send", {
+      const retrySent = await createT3Port(params.client).sendThread({
         threadId,
         mode: "queue",
         clientRequestId: retryCid,
         outputSchema: params.outputSchema,
         message: retryMessage,
       });
-      threadRunId =
-        typeof retrySent.runId === "string" && retrySent.runId.trim() ? retrySent.runId.trim() : undefined;
+      threadRunId = retrySent.runId;
     }
     phase = "retry";
     params.onProgress?.({
@@ -1241,15 +1240,14 @@ async function runDefaultT3Fix(ctx: PipelineFixContext): Promise<PipelineFixOutp
     baseClientRequestId,
     outputSchema: FIX_OUTPUT_SCHEMA,
     initialDispatch: async () => {
-      const sent = await ctx.client.callTool("t3_thread_send", {
+      const sent = await createT3Port(ctx.client).sendThread({
         threadId: initialThreadId,
         mode: "queue",
         clientRequestId: baseClientRequestId,
         outputSchema: FIX_OUTPUT_SCHEMA,
         message: buildFixPrompt(),
       });
-      const rid = typeof sent.runId === "string" && sent.runId.trim() ? sent.runId.trim() : undefined;
-      return { threadId: initialThreadId, threadRunId: rid };
+      return { threadId: initialThreadId, threadRunId: sent.runId };
     },
     buildFreshRetryPrompt: (defect) => buildFixPrompt(defect),
     retryTitle: `fullsend-fix-${ctx.runId}-${ctx.stage}-${ctx.attempt}-retry`,

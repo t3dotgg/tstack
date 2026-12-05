@@ -97,6 +97,7 @@ import {
   WaitAbortedError,
   waitWithStallDetection,
 } from "./t3.ts";
+import { createT3Port } from "./t3_port.ts";
 
 export const DEFAULT_REVIEW_MAX_ROUNDS = DEFAULT_REVIEWER_MAX_ROUNDS;
 export const DEFAULT_ORACLE_CROSS_CHECK_SEEDS = 3;
@@ -2612,7 +2613,7 @@ export async function requestBuilderReplyViaT3(params: RequestBuilderReplyViaT3P
   const clientRequestId =
     params.clientRequestId?.trim() ||
     `fullsend:${params.runId}:builder-reply:round-${params.round}:${params.headSha}:attempt-${attempt}`;
-  const sent = await params.client.callTool("t3_thread_send", {
+  const sent = await createT3Port(params.client).sendThread({
     threadId: params.threadId,
     mode: "queue",
     clientRequestId,
@@ -2624,7 +2625,7 @@ export async function requestBuilderReplyViaT3(params: RequestBuilderReplyViaT3P
       params.generalRuleInstruction,
     ),
   });
-  const sentRunId = typeof sent.runId === "string" && sent.runId.trim() ? sent.runId.trim() : undefined;
+  const sentRunId = sent.runId;
 
   const totalTimeoutMs = params.timeoutMs ?? 600_000;
   const pollCapMs = params.waitPollTimeoutMs ?? Math.min(30_000, totalTimeoutMs);

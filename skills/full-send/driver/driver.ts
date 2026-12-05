@@ -29,6 +29,7 @@ import {
 } from "./journal.ts";
 import { defaultLockPath } from "./lock.ts";
 import { checkTokenExpiry } from "./preflight.ts";
+import { createT3Port } from "./t3_port.ts";
 import {
   authenticateHeadless,
   decodeTokenClaims,
@@ -302,30 +303,22 @@ export async function resolveProjectIdForRepo(
 ): Promise<string> {
   const canonicalRepo = canonicalizePath(repoRoot);
   const conn = await openMcpClient(opts, stateDir, env);
+  const port = createT3Port(conn.client);
   try {
     let cursor: number | undefined;
     const seenCursors = new Set<number>();
     while (true) {
-      const res = await conn.client.callTool(
-        "t3_project_list",
-        cursor !== undefined ? { cursor } : {},
-      );
-      const projects = Array.isArray((res as { projects?: unknown }).projects)
-        ? ((res as { projects: ReadonlyArray<Record<string, unknown>> }).projects)
-        : [];
-      for (const proj of projects) {
-        if (typeof proj.id === "string" && typeof proj.workspaceRoot === "string" && proj.workspaceRoot.trim()) {
-          if (canonicalizePath(proj.workspaceRoot) === canonicalRepo) {
-            return proj.id;
-          }
+      const page = await port.listProjects(cursor !== undefined ? { cursor } : undefined);
+      for (const proj of page.projects) {
+        if (proj.workspaceRoot?.trim() && canonicalizePath(proj.workspaceRoot) === canonicalRepo) {
+          return proj.id;
         }
       }
-      const nextCursor = (res as { nextCursor?: unknown }).nextCursor;
-      if (typeof nextCursor !== "number" || !Number.isInteger(nextCursor) || seenCursors.has(nextCursor)) {
+      if (page.nextCursor === null || seenCursors.has(page.nextCursor)) {
         break;
       }
-      seenCursors.add(nextCursor);
-      cursor = nextCursor;
+      seenCursors.add(page.nextCursor);
+      cursor = page.nextCursor;
     }
     throw new Error(
       `No T3 project registered for '${canonicalRepo}'; pass --project-id <id> or register the repo in T3 first.`,
