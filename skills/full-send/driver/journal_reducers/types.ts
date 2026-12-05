@@ -147,6 +147,7 @@ export interface ReducerContext {
   readonly extraLimits: Record<string, number>;
 
   reviewMaxRounds?: number;
+  reviewHardCapRounds?: number;
   reviewBaseSha?: string;
   reviewCurrentHeadSha?: string;
   reviewApproved?: ReviewLoopRecord["approved"];
@@ -231,6 +232,7 @@ export function finalizeReducerContext(
     orderedReviewRounds.length > 0 || ctx.reviewStopped !== undefined || ctx.reviewApproved !== undefined
       ? omitUndefined({
           maxRounds: ctx.reviewMaxRounds,
+          hardCapRounds: ctx.reviewHardCapRounds,
           baseSha: ctx.reviewBaseSha || undefined,
           currentHeadSha: ctx.reviewCurrentHeadSha || undefined,
           rounds: orderedReviewRounds,

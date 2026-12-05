@@ -614,6 +614,8 @@ export interface PendingFixRecord extends PendingFixStartedPayload {
 export interface ReviewRoundStartedPayload {
   readonly round: number;
   readonly maxRounds?: number;
+  /** R-P24: hard cap for progress-based extra rounds; absent in journals written before it (old behavior). */
+  readonly hardCapRounds?: number;
   readonly baseSha: string;
   readonly headSha: string;
   readonly briefId?: string;
@@ -775,6 +777,7 @@ export interface StageStopRecord extends StageStoppedPayload {
 
 export interface ReviewLoopRecord {
   readonly maxRounds?: number;
+  readonly hardCapRounds?: number;
   readonly baseSha?: string;
   readonly currentHeadSha?: string;
   readonly rounds: ReadonlyArray<ReviewRoundRecord>;
