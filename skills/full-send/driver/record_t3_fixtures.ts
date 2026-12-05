@@ -71,6 +71,9 @@ const NORMALIZED_SENSITIVE_FIELD_NAMES = new Set([
   "token",
 ]);
 
+const INLINE_SENSITIVE_JSON_PAIR_RE =
+  /((?:\\?"|')(?:access[_-]?token|refresh[_-]?token|session[_-]?token|id[_-]?token|bearer[_-]?token|auth[_-]?token|api[_-]?key|client[_-]?secret|authorization|secret|password|passwd|token)(?:\\?"|')\s*:\s*(?:\\?"|'))(?!\[REDACTED\](?:\\?"|'))([^"'\\]+)((?:\\?"|'))/giu;
+
 function isSensitiveFieldName(key: string): boolean {
   const normalized = key.toLowerCase().replace(/[^a-z0-9]/gu, "");
   return NORMALIZED_SENSITIVE_FIELD_NAMES.has(normalized);
@@ -91,68 +94,112 @@ function tryParseEmbeddedJson(value: string): unknown | undefined {
   return undefined;
 }
 
+function scanTextForSecretPatterns(
+  text: string,
+  path: string,
+  extraForbiddenTerms: ReadonlyArray<string>,
+  out: SanitizationViolation[],
+): void {
+  for (const pat of FORBIDDEN_SECRET_PATTERNS) {
+    if (pat.re.test(text)) {
+      out.push({ path, category: pat.category });
+    }
+  }
+  INLINE_SENSITIVE_JSON_PAIR_RE.lastIndex = 0;
+  if (INLINE_SENSITIVE_JSON_PAIR_RE.test(text)) {
+    out.push({ path, category: "sensitive_token_field" });
+  }
+  const lower = text.toLowerCase();
+  for (const term of extraForbiddenTerms) {
+    const trimmed = term.trim().toLowerCase();
+    if (trimmed.length >= 3 && lower.includes(trimmed)) {
+      out.push({ path, category: "operator_or_local_identifier" });
+    }
+  }
+}
+
 function scanValueForSanitizationViolations(
   value: unknown,
   path: string,
   extraForbiddenTerms: ReadonlyArray<string>,
   out: SanitizationViolation[],
+  insideSensitiveSubtree = false,
 ): void {
   if (typeof value === "string") {
+    if (insideSensitiveSubtree && value.trim().length > 0 && value !== "[REDACTED]") {
+      out.push({ path, category: "sensitive_token_field" });
+    }
     const embedded = tryParseEmbeddedJson(value);
     if (embedded !== undefined) {
-      scanValueForSanitizationViolations(embedded, `${path}<json>`, extraForbiddenTerms, out);
+      scanValueForSanitizationViolations(
+        embedded,
+        `${path}<json>`,
+        extraForbiddenTerms,
+        out,
+        insideSensitiveSubtree,
+      );
       return;
     }
-    for (const pat of FORBIDDEN_SECRET_PATTERNS) {
-      if (pat.re.test(value)) {
-        out.push({ path, category: pat.category });
-      }
-    }
-    const lower = value.toLowerCase();
-    for (const term of extraForbiddenTerms) {
-      const trimmed = term.trim().toLowerCase();
-      if (trimmed.length >= 3 && lower.includes(trimmed)) {
-        out.push({ path, category: "operator_or_local_identifier" });
-      }
-    }
+    scanTextForSecretPatterns(value, path, extraForbiddenTerms, out);
     return;
   }
   if (Array.isArray(value)) {
     for (let i = 0; i < value.length; i += 1) {
-      scanValueForSanitizationViolations(value[i], `${path}[${i}]`, extraForbiddenTerms, out);
+      scanValueForSanitizationViolations(
+        value[i],
+        `${path}[${i}]`,
+        extraForbiddenTerms,
+        out,
+        insideSensitiveSubtree,
+      );
     }
     return;
   }
   if (typeof value === "object" && value !== null) {
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
       const childPath = `${path}.${k}`;
-      if (isSensitiveFieldName(k) && typeof v === "string" && v.trim().length > 0 && v !== "[REDACTED]") {
-        out.push({ path: childPath, category: "sensitive_token_field" });
-      }
-      scanValueForSanitizationViolations(v, childPath, extraForbiddenTerms, out);
+      // Scan object keys too (catches emails, local paths, tokens, or operator terms in keys)
+      scanTextForSecretPatterns(k, `${path}<key>`, extraForbiddenTerms, out);
+      const sensitiveChild = insideSensitiveSubtree || isSensitiveFieldName(k);
+      scanValueForSanitizationViolations(v, childPath, extraForbiddenTerms, out, sensitiveChild);
     }
   }
 }
 
 /**
- * Audits a parsed fixture object or JSON string (including nested JSON strings) for secrets, tokens,
- * emails, local paths, and operator names. Reports ONLY `{ path, category }` — NEVER echoes values.
+ * Audits a parsed fixture object or serialized JSON string (keys, values, nested sensitive subtrees,
+ * embedded/prefixed JSON, AND the full serialized fixture text) for secrets, tokens, emails, local
+ * paths, and operator names. Reports ONLY `{ path, category }` — NEVER echoes matched values.
  */
 export function findFixtureSanitizationViolations(
   input: unknown,
   extraForbiddenTerms: ReadonlyArray<string> = [],
 ): ReadonlyArray<SanitizationViolation> {
   const violations: SanitizationViolation[] = [];
-  let parsed = input;
+  let parsed: unknown = input;
+  let serialized: string;
   if (typeof input === "string") {
+    serialized = input;
     try {
       parsed = JSON.parse(input);
     } catch {
-      scanValueForSanitizationViolations(input, "$", extraForbiddenTerms, violations);
+      scanTextForSecretPatterns(input, "$", extraForbiddenTerms, violations);
       return violations;
     }
+  } else {
+    serialized = JSON.stringify(input);
   }
-  scanValueForSanitizationViolations(parsed, "$", extraForbiddenTerms, violations);
+  scanValueForSanitizationViolations(parsed, "$", extraForbiddenTerms, violations, false);
+  // General whole-text pass on the exact serialized JSON catches any pattern across keys, values, or prefixed JSON.
+  const seen = new Set(violations.map((v) => v.category));
+  const wholeTextHits: SanitizationViolation[] = [];
+  scanTextForSecretPatterns(serialized, "$<serialized>", extraForbiddenTerms, wholeTextHits);
+  for (const hit of wholeTextHits) {
+    if (!seen.has(hit.category)) {
+      violations.push(hit);
+      seen.add(hit.category);
+    }
+  }
   return violations;
 }
 
@@ -281,7 +328,8 @@ export class FixtureSanitizer {
     out = out.replace(/\/(?:Users|home|Volumes|opt)\/[^\s"'`,)]+/gu, FIXED_WORKSPACE);
     out = out.replace(/\/(?:private\/)?var\/folders\/[^\s"'`,)]+/gu, FIXED_WORKSPACE);
 
-    // Secrets, tokens, emails
+    // Secrets, tokens, emails, and inline/prefixed JSON sensitive key-value pairs
+    out = out.replace(INLINE_SENSITIVE_JSON_PAIR_RE, "$1[REDACTED]$3");
     out = out.replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/gu, "[REDACTED_EMAIL]");
     out = out.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{12,}/gu, "Bearer [REDACTED]");
     out = out.replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]{10,})?\b/gu, "[REDACTED_TOKEN]");
@@ -308,20 +356,22 @@ export class FixtureSanitizer {
     return this.sanitizePlainString(input);
   }
 
-  sanitizeValue(value: unknown, keyName?: string): unknown {
-    if (keyName && isSensitiveFieldName(keyName) && typeof value === "string" && value.length > 0) {
-      return "[REDACTED]";
-    }
+  sanitizeValue(value: unknown, insideSensitiveSubtree = false): unknown {
     if (typeof value === "string") {
+      if (insideSensitiveSubtree && value.length > 0) {
+        return "[REDACTED]";
+      }
       return this.sanitizeString(value);
     }
     if (Array.isArray(value)) {
-      return value.map((item) => this.sanitizeValue(item));
+      return value.map((item) => this.sanitizeValue(item, insideSensitiveSubtree));
     }
     if (typeof value === "object" && value !== null) {
       const out: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-        out[k] = this.sanitizeValue(v, k);
+        const safeKey = this.sanitizePlainString(k);
+        const childSensitive = insideSensitiveSubtree || isSensitiveFieldName(k);
+        out[safeKey] = this.sanitizeValue(v, childSensitive);
       }
       return out;
     }
@@ -745,10 +795,11 @@ export async function recordLiveT3Fixtures(opts: RecordFixturesOptions = {}): Pr
       })),
     });
 
-    // Clean up the 2 extra pagination helper projects immediately
+    // Clean up the 2 extra pagination helper projects immediately; remove each ID only after deletion succeeds so finally retries on failure
     while (createdProjectIds.length > 1) {
-      const extraId = createdProjectIds.pop()!;
+      const extraId = createdProjectIds[createdProjectIds.length - 1]!;
       await client.callToolRaw("t3_project_delete", { projectId: extraId, force: true });
+      createdProjectIds.pop();
     }
 
     // 5. t3_thread_launch (idle + deduplicated replay)
@@ -1258,25 +1309,28 @@ export async function recordLiveT3Fixtures(opts: RecordFixturesOptions = {}): Pr
     const sortedTools = [...Object.keys(REQUIRED_RECORDED_EXCHANGES)].sort();
     for (const tool of sortedTools) {
       const recorded = toolExchanges.get(tool) ?? [];
-      const recordedNames = new Set(recorded.map((e) => e.name));
-      const missing = (REQUIRED_RECORDED_EXCHANGES[tool] ?? []).filter((n) => !recordedNames.has(n));
+      const expectedOrder = REQUIRED_RECORDED_EXCHANGES[tool] ?? [];
+      const byName = new Map(recorded.map((e) => [e.name, e]));
+      const missing = expectedOrder.filter((n) => !byName.has(n));
       if (missing.length > 0) {
         throw new Error(`Incomplete fixture capture for '${tool}': missing required exchange(s): ${missing.join(", ")}`);
       }
+      const orderedExchanges = expectedOrder.map((n) => byName.get(n)!);
       const schema = toolSchemas.get(tool);
       const doc: ToolFixtureFile = {
         schemaVersion: 1,
         tool,
         ...(schema?.inputSchema ? { inputSchema: schema.inputSchema } : {}),
         ...(schema?.outputSchema ? { outputSchema: schema.outputSchema } : {}),
-        exchanges: recorded,
+        exchanges: orderedExchanges,
       };
-      const violations = findFixtureSanitizationViolations(doc, operatorTerms);
+      const serializedDoc = `${JSON.stringify(doc, null, 2)}\n`;
+      const violations = findFixtureSanitizationViolations(serializedDoc, operatorTerms);
       if (violations.length > 0) {
         const summary = violations.map((v) => `${v.path} (${v.category})`).join("; ");
         throw new Error(`Sanitization failed for fixture '${tool}.json' (values redacted): ${summary}`);
       }
-      stagedFiles.set(`${tool}.json`, `${JSON.stringify(doc, null, 2)}\n`);
+      stagedFiles.set(`${tool}.json`, serializedDoc);
     }
 
     const manifest: FixtureManifest = {
