@@ -425,5 +425,52 @@ describe("Step 8: unified output schemas byte-for-byte snapshot & validator pari
         ],
       ),
     ).toThrow(/responses\[0\]\.reason must be a string.*blocker finding 'B1' cannot be declined/u);
+
+    // Malformed element at index 0 must NOT shift diagnostic indices for subsequent elements.
+    expect(() =>
+      validateBuilderReply(
+        {
+          responses: [null, { finding_id: "B1", action: "dispute", reason: "   " }],
+        },
+        [
+          {
+            id: "B1",
+            severity: "blocker",
+            category: "general",
+            file: "src/app.ts",
+            line: 12,
+            summary: "Bug",
+            claim_challenged: null,
+          },
+        ],
+      ),
+    ).toThrow(/responses\[0\] must be a JSON object.*responses\[1\]\.reason must be a non-empty string/u);
+
+    expect(() =>
+      validateIntegrityJudgeOutput({
+        verdict: "CHANGES",
+        rulings: [
+          null,
+          {
+            flag_id: "T-2",
+            ruling: "REPLACE",
+            rule: "R2",
+            category: "test-coverage",
+            reason: "Too loose",
+            alternative: null,
+          },
+        ],
+      }),
+    ).toThrow(/rulings\[0\] must be a JSON object.*rulings\[1\]\.alternative must be a non-empty string/u);
+
+    expect(() =>
+      validateKeyOracleArbitrationOutput(
+        {
+          rulings: [null, { id: "D-WRONG", choice: "pick_a", reason: "ok" }],
+          summary: "done",
+        },
+        ["D-1"],
+      ),
+    ).toThrow(/rulings\[0\] must be a JSON object.*rulings\[1\]\.id 'D-WRONG' is not in the expected disagreement ID set/u);
   });
 });

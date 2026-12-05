@@ -435,7 +435,7 @@ const s = {
         const out: T[] = [];
         for (let i = 0; i < raw.length; i += 1) {
           const parsed = item.parse(raw[i], `${path}[${i}]`, errors);
-          if (parsed !== undefined) out.push(parsed);
+          out.push(parsed as T);
         }
         return out;
       },
@@ -753,7 +753,7 @@ const RUNNER_DESCRIPTOR_DEF: OutputSchema<RunnerDescriptor> = s.refine(
     if (!parsed.runtime || !parsed.entry) return;
     const rt = parsed.runtime;
     const entry = parsed.entry;
-    const argv = parsed.argv ?? [];
+    const argv = (parsed.argv ?? []).filter((a): a is string => typeof a === "string");
     // General rule: bind executed argv strictly to the verified tracked `entry` using ONLY explicit operand-free leading flags.
     if (rt === "python3" || rt === "node") {
       const allowedLeading = rt === "python3" ? ALLOWED_PYTHON_LEADING_FLAGS : ALLOWED_NODE_LEADING_FLAGS;
@@ -912,7 +912,7 @@ const KEY_WRITER_DEF: OutputSchema<KeyWriterOutput> = s.refine(
         if (!parsed.grade_mode) {
           errors.push("grade_mode must be 'oracle-grade' or 'old-code-grade' when entry_point is provided");
         }
-        if (!parsed.public_fixtures || parsed.public_fixtures.length === 0) {
+        if (!parsed.public_fixtures || parsed.public_fixtures.filter(Boolean).length === 0) {
           errors.push("public_fixtures must be non-empty when entry_point is provided");
         }
       }
@@ -960,6 +960,8 @@ function makeKeyArbitrationDef(opts?: { readonly allowNoContract?: boolean }): O
       if (parsed.ruling === "no_contract" && !allowNoContract) {
         errors.push("ruling 'no_contract' is only allowed when key writers split on contract vs no_contract");
       }
+      const validRules = (parsed.rules ?? []).filter((r): r is string => typeof r === "string");
+      const validFixtures = (parsed.public_fixtures ?? []).filter(Boolean);
       const requiresSpec = parsed.ruling === "select_a" || parsed.ruling === "select_b" || parsed.ruling === "synthesize";
       if (requiresSpec) {
         if (raw.grade_mode === null) {
@@ -968,10 +970,10 @@ function makeKeyArbitrationDef(opts?: { readonly allowNoContract?: boolean }): O
         if (raw.entry_point === null) {
           errors.push(`entry_point must be non-null when ruling is '${parsed.ruling}'`);
         }
-        if (Array.isArray(raw.rules) && (parsed.rules?.length ?? 0) === 0) {
+        if (Array.isArray(raw.rules) && validRules.length === 0) {
           errors.push(`rules must be non-empty when ruling is '${parsed.ruling}'`);
         }
-        if ((parsed.public_fixtures?.length ?? 0) === 0) {
+        if (validFixtures.length === 0) {
           errors.push(`public_fixtures must be non-empty when ruling is '${parsed.ruling}'`);
         }
       } else if (parsed.ruling === "no_contract") {
@@ -984,7 +986,7 @@ function makeKeyArbitrationDef(opts?: { readonly allowNoContract?: boolean }): O
         if (Array.isArray(raw.rules) && raw.rules.length > 0) {
           errors.push("rules must be empty when ruling is 'no_contract'");
         }
-        if ((parsed.public_fixtures?.length ?? 0) > 0) {
+        if (validFixtures.length > 0) {
           errors.push("public_fixtures must be empty when ruling is 'no_contract'");
         }
         if (parsed.base_runner !== undefined && parsed.base_runner !== null) {
@@ -992,7 +994,7 @@ function makeKeyArbitrationDef(opts?: { readonly allowNoContract?: boolean }): O
         }
       }
       if (parsed.rules) {
-        return { ...(parsed as KeyArbitrationOutput), rules: normalizeRuleIds(parsed.rules) };
+        return { ...(parsed as KeyArbitrationOutput), rules: normalizeRuleIds(validRules) };
       }
     },
   );
@@ -1061,6 +1063,7 @@ const REVIEWER_DEF: OutputSchema<ReviewerOutput> = s.refine(
     const seenIds = new Set<string>();
     let hasBlocker = false;
     for (const f of parsed.findings ?? []) {
+      if (!f) continue;
       if (f.id) {
         if (seenIds.has(f.id)) errors.push(`duplicate finding id '${f.id}'`);
         seenIds.add(f.id);
@@ -1115,7 +1118,8 @@ function makeIntegrityJudgeDef(opts?: {
     let hasBlockingRuling = false;
     const normalizedRulings: IntegrityRuling[] = [];
     for (let i = 0; i < (parsed.rulings?.length ?? 0); i += 1) {
-      const r = parsed.rulings![i]!;
+      const r = parsed.rulings![i];
+      if (!r) continue;
       if (r.flag_id) {
         if (seenFlags.has(r.flag_id)) errors.push(`duplicate ruling flag_id '${r.flag_id}'`);
         seenFlags.add(r.flag_id);
@@ -1258,7 +1262,8 @@ function makeBuilderReplyDef(
       if (!parsed) return undefined;
       const seenIds = new Set<string>();
       for (let i = 0; i < (parsed.responses?.length ?? 0); i += 1) {
-        const item = parsed.responses[i]!;
+        const item = parsed.responses[i];
+        if (!item) continue;
         const allowedActions = item.finding_id ? allowedActionsById.get(item.finding_id) : undefined;
         if (item.finding_id && hasFindingConstraint) {
           if (!allowedActions) {
