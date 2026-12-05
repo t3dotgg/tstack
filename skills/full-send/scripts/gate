@@ -1771,7 +1771,10 @@ KOTLIN_FUN_RE = re.compile(r'\bfun\s+(?:`([^`]+)`|([A-Za-z_]\w*))\s*[<(]')
 JAVA_METHOD_RE = re.compile(r'\b(?:void|[A-Za-z_][\w<>,\s\[\]]*)\s+([A-Za-z_]\w*)\s*\(')
 KOTLIN_JOURNEY_FUN_RE = re.compile(r'\bfun\s+Journey\.([A-Za-z_]\w*)\s*\(')
 GO_TEST_FN_RE = re.compile(r'(?m)^\s*func\s+(Test[A-Za-z0-9_]*)\s*\(')
-JS_TEST_MODIFIERS = {'only', 'skip', 'todo', 'concurrent', 'failing', 'fails', 'serial', 'each', 'runIf', 'skipIf'}
+JS_TEST_MODIFIERS = {
+    'only', 'skip', 'todo', 'concurrent', 'failing', 'fails', 'serial', 'each', 'runIf', 'skipIf',
+    'effect', 'live', 'scoped', 'scopedLive', 'flakyTest', 'prop', 'layer',
+}
 
 
 def test_budget_for_rules(rule_count: int) -> tuple[str, int, int]:
@@ -2190,10 +2193,11 @@ def _extract_js_ts_tests(source: str) -> list[str]:
         i += 1
 
     # Recognize aliased imports (`import { test as t, it as spec } from "bun:test"`) and
-    # const/let/var aliases of test/it or their supported modifiers (e.g. `const parallel = test.concurrent`).
+    # const/let/var aliases of test/it or their supported modifiers (e.g. `const parallel = test.concurrent`)
+    # to true fixpoint so arbitrarily deep alias chains resolve.
     test_aliases: set[str] = {'test', 'it'}
     tlen = len(tokens)
-    for _ in range(4):
+    while True:
         before_count = len(test_aliases)
         scan_i = 0
         while scan_i < tlen:
@@ -2440,12 +2444,42 @@ def diff_added_tests(base: str, head: str) -> tuple[list[str], list[str]]:
     return added_journeys, added_tests
 
 
+def _expand_rust_preceding_outer_attrs(clean: str, stmt_start: int, attr_start: int) -> int:
+    """Walk backward from `#[cfg(test)]` over contiguous preceding outer attributes (`#[...]`) attached to the same
+    item so splicing never leaves an attribute (e.g. `#[cfg(feature = "extra")]`) dangling onto the next item."""
+    pos = attr_start
+    while pos > stmt_start:
+        j = pos - 1
+        while j >= stmt_start and clean[j].isspace():
+            j -= 1
+        if j < stmt_start or clean[j] != ']':
+            break
+        # Find matching `[` for this `]`
+        depth = 0
+        k = j
+        while k >= stmt_start:
+            if clean[k] == ']':
+                depth += 1
+            elif clean[k] == '[':
+                depth -= 1
+                if depth == 0:
+                    break
+            k -= 1
+        if depth != 0 or k <= stmt_start or clean[k - 1] != '#':
+            break
+        # Exclude inner attributes `#![...]` (those apply to the enclosing module, not the following item).
+        if k >= stmt_start + 2 and clean[k - 1] == '!' and clean[k - 2] == '#':
+            break
+        pos = k - 1
+    return pos
+
+
 def _analyze_rust_cfg_test_layout(
     src: str,
 ) -> tuple[list[tuple[int, int, tuple[str, ...]]], dict[tuple[str, ...], list[int]]] | None:
-    """Locate balanced `#[cfg(test)] ... { ... }` blocks with their enclosing `mod` paths and every non-test
-    module's closing brace offset. Returns None if any `#[cfg(test)]` item is non-braced, unbalanced, or nested
-    inside a non-module block."""
+    """Locate balanced `#[cfg(test)] ... { ... }` blocks (including any preceding outer attributes on the same item)
+    with their enclosing `mod` paths and every non-test module's closing brace offset. Returns None if any
+    `#[cfg(test)]` item is non-braced, unbalanced, or nested inside a non-module block."""
     clean = _strip_c_like_comments_and_strings(src, rust=True)
     n = len(clean)
     cfg_matches = {m.start(): m.end() for m in re.finditer(r'#\[\s*cfg\s*\(\s*test\s*\)\s*\]', clean)}
@@ -2458,6 +2492,7 @@ def _analyze_rust_cfg_test_layout(
         if i in cfg_matches:
             if any(kind != 'mod' for kind, _ in stack):
                 return None
+            item_start = _expand_rust_preceding_outer_attrs(clean, stmt_start, i)
             mod_path = tuple(name for _, name in stack)
             cursor = cfg_matches[i]
             open_brace = -1
@@ -2478,7 +2513,7 @@ def _analyze_rust_cfg_test_layout(
                 elif clean[pos] == '}':
                     depth -= 1
                     if depth == 0:
-                        spans.append((i, pos + 1, mod_path))
+                        spans.append((item_start, pos + 1, mod_path))
                         i = pos + 1
                         stmt_start = i
                         break
@@ -2595,68 +2630,117 @@ ZERO_TESTS_RAN_RE = re.compile(
 
 
 FILE_HEADER_LINE_RE = re.compile(r'^([A-Za-z0-9_./-]+\.[A-Za-z0-9]+):$')
+UNITTEST_RUN_RE = re.compile(r'^([A-Za-z_]\w*)\s+\(([A-Za-z0-9_.]+)\)\s+\.\.\.\s+(ok|FAIL|ERROR)\s*$')
+UNITTEST_HDR_RE = re.compile(r'^(FAIL|ERROR):\s+([A-Za-z_]\w*)\s+\(([A-Za-z0-9_.]+)\)\s*$')
+PYTEST_LINE_RE = re.compile(r'^([^\s:]+\.py)::([^\s]+)\s+(PASSED|FAILED|ERROR)\b')
+PYTEST_SUMMARY_RE = re.compile(r'^(PASSED|FAILED|ERROR)\s+([^\s:]+\.py)::([^\s]+)\b')
+BUN_VITEST_LINE_RE = re.compile(r'^(✓|✔|\(pass\)|✗|×|✘|\(fail\))\s+(.+?)(?:\s+\[[^\]]+\])?\s*$')
+CARGO_TEST_LINE_RE = re.compile(r'^test\s+([A-Za-z0-9_:]+)\s+\.\.\.\s+(ok|FAILED)\s*$')
+GO_TEST_LINE_RE = re.compile(r'^---\s+(PASS|FAIL):\s+([A-Za-z0-9_/]+)\b')
+XCTEST_LINE_RE = re.compile(r"^Test Case '-\[[^\]]+\s+([A-Za-z0-9_]+)\]'\s+(passed|failed)\b")
+SWIFT_TESTING_LINE_RE = re.compile(r'^(✔|✘)\s+Test\s+"([^"]+)"\s+(passed|failed)\b')
 
 
-def _token_present(line: str, token: str) -> bool:
-    if not token:
-        return False
-    if re.fullmatch(r'[A-Za-z0-9_]+', token):
-        return bool(re.search(rf'(?<![A-Za-z0-9_]){re.escape(token)}(?![A-Za-z0-9_])', line))
-    return token in line
+def _norm_repo_rel(path: str) -> str:
+    return PurePosixPath(path).as_posix().lstrip('./')
 
 
-def _line_matches_qualified_test(
+def _expected_python_fq_names(target_file: str, full_no_dup: str) -> set[str]:
+    norm_file = _norm_repo_rel(target_file)
+    mod = '.'.join(PurePosixPath(norm_file).with_suffix('').parts)
+    return {f'{mod}.{full_no_dup}'} if mod else {full_no_dup}
+
+
+def _parse_runner_record(
     line: str,
     *,
     target_file: str,
     full_no_dup: str,
     current_file_header: str | None,
-) -> bool:
-    """Match a runner outcome line against the canonical file + fully qualified test identity (never bare method name
-    when a class/module qualifier exists)."""
-    if current_file_header is not None:
-        norm_hdr = current_file_header.lstrip('./')
-        norm_tgt = target_file.lstrip('./')
-        if norm_hdr != norm_tgt and not norm_tgt.endswith('/' + norm_hdr) and not norm_hdr.endswith('/' + norm_tgt):
-            return False
-    # If the canonical test name has a class/scope qualifier (e.g. `Target.test_lookup`), require the qualified form
-    # (dot or :: separated) so `Other.test_lookup` can never match `Target.test_lookup`.
-    if '.' in full_no_dup and re.fullmatch(r'[A-Za-z0-9_.]+', full_no_dup):
-        qual_parts = full_no_dup.split('.')
-        dot_pat = r'\.'.join(re.escape(p) for p in qual_parts)
-        colon_pat = r'::'.join(re.escape(p) for p in qual_parts)
-        if not re.search(rf'(?<![A-Za-z0-9_])(?:{dot_pat}|{colon_pat})(?![A-Za-z0-9_])', line):
-            return False
-        # When the runner also prints a module/file path (e.g. `tests.test_gate.GateTests.test_x` or `foo.py::T::m`),
-        # ensure a different file's same-named class does not match.
-        stem = PurePosixPath(target_file).stem
-        if '.py::' in line and target_file not in line and PurePosixPath(target_file).name not in line:
-            return False
-        m_mod = re.search(r'\(([A-Za-z0-9_.]+)\)', line)
-        if m_mod and stem and stem not in m_mod.group(1).split('.'):
-            return False
-        return True
-    return _token_present(line, full_no_dup)
+) -> str | None:
+    """Parse a structured test-runner outcome line and return `'pass'` or `'fail'` ONLY when it matches the exact
+    normalized repo-relative path (or exact Python dotted module path) and full canonical test identifier."""
+    norm_target = _norm_repo_rel(target_file)
+    expected_py_fq = _expected_python_fq_names(target_file, full_no_dup) if target_file.endswith('.py') else set()
+
+    # 1. Python unittest -v (both Python 3.9 `meth (mod.Cls) ... ok` and 3.10+ `meth (mod.Cls.meth) ... ok`).
+    m = UNITTEST_RUN_RE.match(line)
+    if m:
+        meth, paren, status = m.group(1), m.group(2), m.group(3)
+        fq = paren if paren.endswith(f'.{meth}') else f'{paren}.{meth}'
+        if fq in expected_py_fq:
+            return 'pass' if status == 'ok' else 'fail'
+        return None
+    m = UNITTEST_HDR_RE.match(line)
+    if m:
+        _, meth, paren = m.group(1), m.group(2), m.group(3)
+        fq = paren if paren.endswith(f'.{meth}') else f'{paren}.{meth}'
+        if fq in expected_py_fq:
+            return 'fail'
+        return None
+
+    # 2. pytest -v (`path/to/test.py::Cls::meth PASSED|FAILED` or summary `FAILED path/to/test.py::Cls::meth`).
+    m = PYTEST_LINE_RE.match(line)
+    if m:
+        raw_path, raw_id, status = m.group(1), m.group(2), m.group(3)
+        if _norm_repo_rel(raw_path) == norm_target and raw_id.replace('::', '.') == full_no_dup:
+            return 'pass' if status == 'PASSED' else 'fail'
+        return None
+    m = PYTEST_SUMMARY_RE.match(line)
+    if m:
+        status, raw_path, raw_id = m.group(1), m.group(2), m.group(3)
+        if _norm_repo_rel(raw_path) == norm_target and raw_id.replace('::', '.') == full_no_dup:
+            return 'pass' if status == 'PASSED' else 'fail'
+        return None
+
+    # 3. Bun test / Vitest / Jest (requires exact matching repo-relative file header line above the outcome).
+    m = BUN_VITEST_LINE_RE.match(line)
+    if m:
+        marker, label = m.group(1), m.group(2).strip()
+        if current_file_header is None or _norm_repo_rel(current_file_header) != norm_target:
+            return None
+        if label == full_no_dup or label.endswith(f' > {full_no_dup}'):
+            return 'pass' if marker in ('✓', '✔', '(pass)') else 'fail'
+        return None
+
+    # 4. cargo test (`test mod::fn ... ok|FAILED`).
+    m = CARGO_TEST_LINE_RE.match(line)
+    if m and target_file.endswith('.rs'):
+        cargo_id, status = m.group(1), m.group(2)
+        if cargo_id == full_no_dup or cargo_id.rsplit('::', 1)[-1] == full_no_dup:
+            return 'pass' if status == 'ok' else 'fail'
+        return None
+
+    # 5. go test -v (`--- PASS: TestFoo` / `--- FAIL: TestFoo`).
+    m = GO_TEST_LINE_RE.match(line)
+    if m and target_file.endswith('_test.go'):
+        status, go_id = m.group(1), m.group(2)
+        if go_id == full_no_dup:
+            return 'pass' if status == 'PASS' else 'fail'
+        return None
+
+    # 6. Swift / XCTest.
+    m = XCTEST_LINE_RE.match(line)
+    if m and target_file.endswith('.swift'):
+        if m.group(1) == full_no_dup:
+            return 'pass' if m.group(2) == 'passed' else 'fail'
+        return None
+    m = SWIFT_TESTING_LINE_RE.match(line)
+    if m and target_file.endswith('.swift'):
+        if m.group(2) == full_no_dup:
+            return 'pass' if m.group(3) == 'passed' else 'fail'
+        return None
+
+    return None
 
 
 def _verify_runner_test_outcome(raw_output: bytes, target_file: str, test_name: str, expected: str) -> str | None:
     """Verify runner stdout+stderr proves the exact canonical test executed and failed (on base) or passed (on head),
-    rejecting ambiguous or conflicting outcomes."""
+    rejecting unresolved identities and conflicting outcomes."""
     text = ANSI_ESCAPE_RE.sub('', raw_output.decode('utf-8', errors='replace'))
     if ZERO_TESTS_RAN_RE.search(text):
         return f'runner reported 0 tests executed (expected {target_file}::{test_name} to {expected})'
     full_no_dup = test_name.split('#', 1)[0]
-
-    fail_pat = re.compile(
-        r'(?:^\s*(?:FAIL|ERROR)\s*:|^\s*FAILED\b|^\s*---\s+FAIL:|'
-        r'(?:^|\s)(?:✗|×|✘|\(fail\))\s|\.\.\.\s+(?:FAIL|ERROR|FAILED)\s*$|'
-        r'\b(?:FAILED|FAIL|failed)\s*(?:\[[^\]]*\])?\s*$)'
-    )
-    pass_pat = re.compile(
-        r'(?:^\s*PASSED\b|^\s*---\s+PASS:|'
-        r'(?:^|\s)(?:✓|✔|\(pass\))\s|\.\.\.\s+(?:ok|PASS|PASSED)\s*$|'
-        r'\b(?:PASSED|passed)\s*(?:\[[^\]]*\])?\s*$)'
-    )
 
     saw_fail = False
     saw_pass = False
@@ -2669,16 +2753,15 @@ def _verify_runner_test_outcome(raw_output: bytes, target_file: str, test_name: 
         if hdr_m:
             current_file_header = hdr_m.group(1)
             continue
-        if not _line_matches_qualified_test(
+        outcome = _parse_runner_record(
             line,
             target_file=target_file,
             full_no_dup=full_no_dup,
             current_file_header=current_file_header,
-        ):
-            continue
-        if fail_pat.search(line):
+        )
+        if outcome == 'fail':
             saw_fail = True
-        if pass_pat.search(line):
+        elif outcome == 'pass':
             saw_pass = True
 
     if expected == 'fail':

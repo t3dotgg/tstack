@@ -27,9 +27,8 @@ test("computeTestBudget and builder brief state exact S/M/L budgets and instruct
 
   const medium = buildTestBudgetBuilderSection(["R1", "R2", "R3", "R4", "R2"]);
   expect(medium).toBeDefined();
-  expect(medium).toContain("Tier:** `M` (4 locked answer-key rule(s))");
-  expect(medium).toContain("1 added journey");
-  expect(medium).toContain("2 added tests");
+  expect(medium).toContain("- **Tier:** `M` (4 locked answer-key rule(s))");
+  expect(medium).toContain("- **Allowance:** at most **1 added journey** + **2 added tests** across the PR diff.");
   expect(medium).toContain("Pick the most important tests");
   expect(medium).toContain("gate record bugfix-test");
   expect(medium).toContain("the one receipt a builder may record directly");
@@ -102,9 +101,8 @@ test("computeTestBudget and builder brief state exact S/M/L budgets and instruct
     });
     expect(out.headSha).toBe(headSha);
     expect(capturedBuilderMessage).toContain("### Test Budget (Enforced by Merge Gate)");
-    expect(capturedBuilderMessage).toContain("Tier:** `L` (9 locked answer-key rule(s))");
-    expect(capturedBuilderMessage).toContain("1 added journey");
-    expect(capturedBuilderMessage).toContain("4 added tests");
+    expect(capturedBuilderMessage).toContain("- **Tier:** `L` (9 locked answer-key rule(s))");
+    expect(capturedBuilderMessage).toContain("- **Allowance:** at most **1 added journey** + **4 added tests** across the PR diff.");
     expect(capturedBuilderMessage).toContain("Pick the most important tests");
   } finally {
     rmSync(tmp, { recursive: true, force: true });

@@ -2349,14 +2349,18 @@ class GateTests(unittest.TestCase):
         self.assertEqual(bad_arr.returncode, 1, bad_arr.stdout + bad_arr.stderr)
         self.assertIn('does not match the exact rule set', bad_arr.stderr)
 
-        # Add 3 more TS tests including an aliased `bun:test` import and a modifier alias (`const parallel = test.concurrent`)
+        # Add 3 more TS tests covering @effect/vitest `it.effect(...)`, aliased imports, and a >4-hop modifier alias chain
         # (total 1 journey + 5 tests) -> exceeds Tier L (1 + 4)!
         (f.work / 'extra.test.ts').write_text(
-            'import { test as aliasedTest, it as spec } from "bun:test";\n'
-            'const parallel = aliasedTest.concurrent;\n'
-            'parallel("ts aliased one", () => {});\n'
-            'spec("ts aliased two", () => {});\n'
-            'test("ts direct three", () => {});\n'
+            'import { it as effIt, test as aliasedTest } from "@effect/vitest";\n'
+            'const a1 = aliasedTest.concurrent;\n'
+            'const a2 = a1;\n'
+            'const a3 = a2;\n'
+            'const a4 = a3;\n'
+            'const a5 = a4;\n'
+            'a5("ts aliased one", () => {});\n'
+            'effIt.effect("ts effect two", () => {});\n'
+            'it.effect("ts effect three", () => {});\n'
         )
         git(f.work, 'add', 'extra.test.ts')
         git(f.work, 'commit', '-qm', 'add 3 more ts tests including aliases')
@@ -2496,7 +2500,8 @@ class GateTests(unittest.TestCase):
         self.assertIn('must target', bad_untargeted.stderr)
 
         # 5. Rust #[cfg(test)] splice preserves base production items BOTH before and after #[cfg(test)],
-        #    AND keeps nested `mod feature { #[cfg(test)] mod tests { use super::value; } }` inside `mod feature`!
+        #    moves preceding outer attributes (`#[cfg(feature = "extra")]`) with the test block instead of
+        #    gating `pub fn after()`, and keeps nested `mod feature { ... }` intact!
         loader = importlib.machinery.SourceFileLoader('gate_mod_splice', str(GATE))
         spec = importlib.util.spec_from_loader(loader.name, loader)
         assert spec is not None
@@ -2505,6 +2510,7 @@ class GateTests(unittest.TestCase):
         base_rs = (
             'mod feature {\n'
             '    fn value() -> i32 { 1 }\n'
+            '    #[cfg(feature = "extra")]\n'
             '    #[cfg(test)]\n'
             '    mod tests { use super::value; #[test] fn old() { assert_eq!(value(), 1); } }\n'
             '    pub fn after() -> i32 { 2 }\n'
@@ -2513,6 +2519,7 @@ class GateTests(unittest.TestCase):
         head_rs = (
             'mod feature {\n'
             '    fn value() -> i32 { 99 }\n'
+            '    #[cfg(feature = "extra")]\n'
             '    #[cfg(test)]\n'
             '    mod tests { use super::value; #[test] fn old() {} #[test] fn bug() { assert_eq!(value(), 99); } }\n'
             '    pub fn after() -> i32 { 999 }\n'
@@ -2520,12 +2527,33 @@ class GateTests(unittest.TestCase):
         )
         spliced = gate_mod._splice_rust_cfg_test(base_rs, head_rs)
         self.assertIsNotNone(spliced)
-        self.assertIn('fn value() -> i32 { 1 }', spliced)
-        self.assertIn('pub fn after() -> i32 { 2 }', spliced)
-        self.assertNotIn('999', spliced)
-        self.assertIn('fn bug()', spliced)
-        # Nested #[cfg(test)] must remain BEFORE `mod feature`'s closing brace, not appended at crate root!
-        self.assertLess(spliced.index('fn bug()'), spliced.rindex('}'))
+        expected_spliced = (
+            'mod feature { fn value() -> i32 { 1 } pub fn after() -> i32 { 2 } '
+            '#[cfg(feature = "extra")] #[cfg(test)] '
+            'mod tests { use super::value; #[test] fn old() {} #[test] fn bug() { assert_eq!(value(), 99); } } }'
+        )
+        self.assertEqual(' '.join(spliced.split()), expected_spliced)
+
+        # Runner identity parser: rejects a pytest failure from another directory with the same filename/class/method,
+        # and accepts Python 3.9's `meth (mod.Cls) ... ok` format alongside Python 3.10+.
+        self.assertIsNotNone(
+            gate_mod._verify_runner_test_outcome(
+                b'other/test_math.py::TestMath::test_add FAILED [100%]\n',
+                'tests/test_math.py', 'TestMath.test_add', 'fail',
+            )
+        )
+        self.assertIsNone(
+            gate_mod._verify_runner_test_outcome(
+                b'tests/test_math.py::TestMath::test_add FAILED [100%]\n',
+                'tests/test_math.py', 'TestMath.test_add', 'fail',
+            )
+        )
+        self.assertIsNone(
+            gate_mod._verify_runner_test_outcome(
+                b'test_feature_commutes (test_app.T) ... ok\n',
+                'test_app.py', 'T.test_feature_commutes', 'pass',
+            )
+        )
 
         # 6. Mechanically verify both real bug-fix tests (`T.test_bugfix_rejects_none` and `Other.test_feature_commutes`)
         #    with verbose runner output!
