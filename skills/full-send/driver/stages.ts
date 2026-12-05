@@ -2767,13 +2767,8 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
       );
     }
     const matchingHeadRound = existingLoop.rounds.find((r) => r.headSha === params.headSha);
-    if (matchingHeadRound && matchingHeadRound.baseSha && matchingHeadRound.baseSha !== params.baseSha) {
-      throw new Error(
-        `Journaled review loop baseSha '${matchingHeadRound.baseSha}' for head '${params.headSha}' disagrees with requested '${params.baseSha}'.`,
-      );
-    }
     if (existingLoop.baseSha && existingLoop.baseSha !== params.baseSha) {
-      if (!params.allowBaseShaAdvance || matchingHeadRound) {
+      if (!params.allowBaseShaAdvance) {
         throw new Error(
           `Journaled review loop baseSha '${existingLoop.baseSha}' disagrees with requested '${params.baseSha}'.`,
         );
@@ -2787,6 +2782,10 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
           `Requested review baseSha '${params.baseSha}' is not a descendant of journaled review baseSha '${existingLoop.baseSha}'.`,
         );
       }
+    } else if (matchingHeadRound && matchingHeadRound.baseSha && matchingHeadRound.baseSha !== params.baseSha) {
+      throw new Error(
+        `Journaled review loop baseSha '${matchingHeadRound.baseSha}' for head '${params.headSha}' disagrees with requested '${params.baseSha}'.`,
+      );
     }
     if (existingLoop.stopped) {
       const stop = existingLoop.stopped;
@@ -2803,8 +2802,14 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
         replayed: true,
       };
     }
+    const approvedRoundForCheck = existingLoop.approved
+      ? existingLoop.rounds.find((r) => r.round === existingLoop.approved!.round)
+      : undefined;
+    const approvedBaseSha = approvedRoundForCheck?.baseSha ?? existingLoop.baseSha;
+    const approvedBaseMatches = !approvedBaseSha || approvedBaseSha === params.baseSha;
     const isApprovedForRequestedHead =
       Boolean(existingLoop.approved) &&
+      approvedBaseMatches &&
       (existingLoop.approved!.headSha === params.headSha ||
         existingLoop.rounds.some(
           (r) =>
@@ -2966,23 +2971,33 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
     }
 
     if (!isApprovedForRequestedHead && existingLoop.approved) {
-      // A newer commit (e.g., a post-CI fix) supersedes an earlier head's approval:
-      // start a fresh review round on params.headSha within the cumulative maxRounds budget.
-      const lastRoundNum = existingLoop.rounds.at(-1)?.round ?? existingLoop.approved.round;
-      if (lastRoundNum >= maxRounds) {
-        return recordStageStop(
-          journalPath,
-          params.runId,
-          "review_round_limit_reached",
-          lastRoundNum,
-          params.headSha,
-          [],
-          { reason: "New commit requires review after reaching maxRounds." },
-          replayed?.decisionsMade,
-        );
+      // A newer commit (e.g., a post-CI fix) or advanced merge-base supersedes an earlier approval:
+      // resume an in-flight round for this (head, base), or start a fresh review round within maxRounds.
+      const lastRound = existingLoop.rounds.at(-1);
+      const resumingLastRunning =
+        lastRound?.status === "running" &&
+        lastRound.headSha === params.headSha &&
+        (!lastRound.baseSha || lastRound.baseSha === params.baseSha);
+      if (resumingLastRunning && lastRound) {
+        startRound = lastRound.round;
+        currentHeadSha = params.headSha;
+      } else {
+        const lastRoundNum = lastRound?.round ?? existingLoop.approved.round;
+        if (lastRoundNum >= maxRounds) {
+          return recordStageStop(
+            journalPath,
+            params.runId,
+            "review_round_limit_reached",
+            lastRoundNum,
+            params.headSha,
+            [],
+            { reason: "New commit or updated merge-base requires review after reaching maxRounds." },
+            replayed?.decisionsMade,
+          );
+        }
+        startRound = lastRoundNum + 1;
+        currentHeadSha = params.headSha;
       }
-      startRound = lastRoundNum + 1;
-      currentHeadSha = params.headSha;
     } else {
 
     const maxedOutRound = existingLoop.rounds.find((r) => {

@@ -1114,6 +1114,15 @@ export class ShellGateRecorder implements GateRecorder {
       : undefined;
     const approvedBaseSha = approvedRound?.baseSha || ctx.state.reviewLoop?.baseSha || ctx.baseSha;
     const liveMergeBase = resolveEffectiveDiffBase(ctx.repoRoot, ctx.baseBranch, ctx.headSha, ctx.baseSha, this.env);
+    if (!approved || approved.headSha !== ctx.headSha) {
+      throw new Error(`Cannot record gate review receipt: no APPROVED review on head '${ctx.headSha}'.`);
+    }
+    if (liveMergeBase !== approvedBaseSha) {
+      throw new MergePrecheckRefusedError(
+        ctx.prNumber ?? 0,
+        `PR merge-base is '${liveMergeBase}', but the approved review on head '${ctx.headSha}' covered base '${approvedBaseSha}'; a fresh review is required before certifying this diff.`,
+      );
+    }
     const diffBaseSha = approvedBaseSha;
 
     // 1. proof
@@ -1302,15 +1311,6 @@ export class ShellGateRecorder implements GateRecorder {
     recorded.push("integrity");
 
     // 5. review
-    if (!approved || approved.headSha !== ctx.headSha) {
-      throw new Error(`Cannot record gate review receipt: no APPROVED review on head '${ctx.headSha}'.`);
-    }
-    if (liveMergeBase !== approvedBaseSha) {
-      throw new MergePrecheckRefusedError(
-        ctx.prNumber ?? 0,
-        `PR merge-base is '${liveMergeBase}', but the approved review on head '${ctx.headSha}' covered base '${approvedBaseSha}'; a fresh review is required before certifying this diff.`,
-      );
-    }
     this.runGate(
       [
         "record",
@@ -1715,12 +1715,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
   const integrityScanner = opts.integrityScanner ?? makeDefaultIntegrityScanner(opts.scanPath, env);
   const effectiveGateRecorder: GateRecorder | undefined =
     opts.gateRecorder ?? (opts.mergeRunner ? undefined : new ShellGateRecorder({ gatePath: opts.gatePath, env }));
-  const fetchBase =
-    opts.fetchBase ??
-    (effectiveGateRecorder instanceof ShellGateRecorder ||
-    (mergeRunner instanceof GateMergeRunner && mergeRunner.usesLiveFetch)
-      ? fetchOriginBaseBranch
-      : undefined);
+  const fetchBase = opts.fetchBase ?? fetchOriginBaseBranch;
   const cliLockPath = opts.lockPath?.trim() || env.FULLSEND_LOCK_PATH?.trim() || defaultLockPath();
   const baseMaxProofFixRounds = opts.maxProofFixRounds ?? 3;
   const baseMaxGradeFixRounds = opts.maxGradeFixRounds ?? 3;
@@ -3321,15 +3316,21 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
     > =>
       runInStage("review", async () => {
         const state = replayJournal(runPaths.journalPath).state;
-      if (state.reviewLoop?.approved && state.reviewLoop.approved.headSha === targetHeadSha) {
-        if (!state.completedStages.includes("review")) {
-          append("transition_completed", "review", `${runId}:review:completed`, {
-            headSha: targetHeadSha,
-            roundsUsed: state.reviewLoop.approved.round,
-          });
+        const reviewDiffBase = resolveEffectiveDiffBase(state.repoRoot!, baseBranch, targetHeadSha, state.baseSha!, env);
+        const approved = state.reviewLoop?.approved;
+        const approvedRound = approved
+          ? state.reviewLoop?.rounds.find((r) => r.round === approved.round)
+          : undefined;
+        const approvedBaseSha = approvedRound?.baseSha ?? state.reviewLoop?.baseSha ?? state.baseSha;
+        if (approved && approved.headSha === targetHeadSha && approvedBaseSha === reviewDiffBase) {
+          if (!state.completedStages.includes("review")) {
+            append("transition_completed", "review", `${runId}:review:completed`, {
+              headSha: targetHeadSha,
+              roundsUsed: approved.round,
+            });
+          }
+          return { ok: true, headSha: targetHeadSha, claims: currentClaims };
         }
-        return { ok: true, headSha: targetHeadSha, claims: currentClaims };
-      }
 
       await checkpoint("before_stage:review");
       const { client, preflight } = await ensureMcp("review");
@@ -3347,10 +3348,6 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           .filter((a): a is string => typeof a === "string" && a.trim().length > 0),
       );
       let reviewResult: Awaited<ReturnType<typeof runReviewLoop>>;
-      const reviewDiffBase =
-        (state.mergeBaseUpdateCount ?? 0) > 0
-          ? resolveEffectiveDiffBase(state.repoRoot!, baseBranch, targetHeadSha, state.baseSha!, env)
-          : state.baseSha!;
       try {
         reviewResult = await runReviewLoop({
           runId,
@@ -4194,6 +4191,78 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         };
       };
 
+      const recoverFromBaseDrift = async (params: {
+        readonly mergeState: "BEHIND" | "DIRTY";
+        readonly detail: string;
+        readonly prNumber: number;
+        readonly prUrl: string;
+        readonly currentHeadSha: string;
+        readonly failedChecks?: ReadonlyArray<string>;
+      }): Promise<
+        | {
+            readonly ok: true;
+            readonly headSha: string;
+            readonly claims?: ReadonlyArray<string>;
+            readonly prInfo: PullRequestInfo;
+          }
+        | { readonly ok: false; readonly stoppedState: ReplayedRunState }
+      > => {
+        const latestForBaseUpdate = replayJournal(runPaths.journalPath).state;
+        fetchBase?.(latestForBaseUpdate.repoRoot!, baseBranch, env);
+        const priorBaseUpdates = latestForBaseUpdate.mergeBaseUpdateCount ?? 0;
+        const maxBaseUpdates = 2 + (latestForBaseUpdate.extraLimits.merge ?? 0);
+        const canRunBuilderFix = Boolean(opts.fixRunner || latestForBaseUpdate.build?.threadId);
+        if (!canRunBuilderFix || priorBaseUpdates >= maxBaseUpdates) {
+          return {
+            ok: false,
+            stoppedState: stopRun(
+              "merge",
+              "merge_base_update_required",
+              `PR #${params.prNumber} (${params.prUrl}) has mergeStateStatus ${params.mergeState} against '${baseBranch}'${priorBaseUpdates >= maxBaseUpdates ? ` after ${priorBaseUpdates} base-merge attempt(s)` : ""} (${params.detail}). Update the branch from '${baseBranch}' (or resume with \`fullsend resume ${runId} --extend-limit 1\`).`,
+              {
+                prNumber: params.prNumber,
+                prUrl: params.prUrl,
+                headSha: params.currentHeadSha,
+                mergeState: params.mergeState,
+                ...(params.failedChecks ? { failedChecks: params.failedChecks } : {}),
+              },
+            ),
+          };
+        }
+        const fixed = await executeDurableFix({
+          stage: "merge",
+          attempt: priorBaseUpdates + 1,
+          headSha: params.currentHeadSha,
+          branch,
+          baseBranch,
+          feedback: [
+            `PR #${params.prNumber} (${params.prUrl}) cannot merge because GitHub reports mergeStateStatus ${params.mergeState} against base branch '${baseBranch}'.`,
+            `Detail: ${params.detail}`,
+            `Merge \`origin/${baseBranch}\` into branch \`${branch}\`, resolve any conflicts cleanly without weakening tests or requested behavior, commit the result, and submit the new 40-character \`head_sha\`.`,
+          ].join("\n"),
+        });
+        const recheck = await runVerificationCycle(
+          fixed.newHeadSha,
+          branch,
+          baseBranch,
+          fixed.claims ?? claims,
+        );
+        if (!recheck.ok) {
+          return { ok: false, stoppedState: recheck.stoppedState };
+        }
+        const reReviewed = await runReviewForHead(recheck.headSha, branch, baseBranch, recheck.claims);
+        if (!reReviewed.ok) {
+          return { ok: false, stoppedState: reReviewed.stoppedState };
+        }
+        const updatedPr = await runPrStage(reReviewed.headSha, branch, baseBranch);
+        return {
+          ok: true,
+          headSha: reReviewed.headSha,
+          claims: reReviewed.claims,
+          prInfo: updatedPr,
+        };
+      };
+
       const waitForCiReady = async (
         forceRecheck: boolean,
         sharedDeadlineMs?: number,
@@ -4202,6 +4271,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         | { readonly ok: false; readonly stoppedState: ReplayedRunState }
       > =>
         runInStage("ci_wait", async () => {
+          let activeDeadlineMs = sharedDeadlineMs;
           replay = replayJournal(runPaths.journalPath);
         const latestCiCheckOnHead = replay.state.ciChecks
           .filter((c) => c.headSha === headSha && c.prNumber === prInfo.number)
@@ -4223,7 +4293,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         let ciFixAttempts = replay.state.ciChecks.filter((c) => c.status === "failed").length;
 
         while (true) {
-          if (sharedDeadlineMs !== undefined && clockNow() >= sharedDeadlineMs) {
+          if (activeDeadlineMs !== undefined && clockNow() >= activeDeadlineMs) {
             const attempt = replayJournal(runPaths.journalPath).state.ciChecks.length + 1;
             append("ci_check_recorded", "ci_wait", `${runId}:ci:${attempt}`, {
               attempt,
@@ -4250,7 +4320,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
             "PR state lookup",
             () => prClient.getPr({ repo, number: prInfo.number }),
             { prNumber: prInfo.number, prUrl: prInfo.url, headSha },
-            sharedDeadlineMs,
+            activeDeadlineMs,
           );
           if (!prBeforeCiRes.ok) return { ok: false, stoppedState: prBeforeCiRes.stoppedState };
           const prBeforeCi = prBeforeCiRes.value;
@@ -4275,8 +4345,9 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
             failingChecksForFix = latestCiOnHead.failingChecks;
             summaryForFix = latestCiOnHead.summary;
           } else {
-            const deadline = sharedDeadlineMs ?? clockNow() + ciTimeoutMs;
+            const deadline = activeDeadlineMs ?? clockNow() + ciTimeoutMs;
             let finalSnap: Awaited<ReturnType<PrClient["getCheckRuns"]>> | undefined;
+            let baseDriftToRepair: { readonly mergeState: "BEHIND" | "DIRTY"; readonly detail: string } | undefined;
             let checksPolicy: RepoChecksPolicy | undefined;
             let headObservedAtMs: number | undefined;
             let lastSnapSummary = "Waiting for status checks.";
@@ -4311,7 +4382,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
             };
             let polledOnce = false;
             while (true) {
-              if ((polledOnce || sharedDeadlineMs !== undefined) && clockNow() >= deadline) {
+              if ((polledOnce || activeDeadlineMs !== undefined) && clockNow() >= deadline) {
                 return stopCiTimeout(lastSnapSummary, lastPolicyNote, lastSnapChecks, lastSnapFailing);
               }
               polledOnce = true;
@@ -4355,7 +4426,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
               if (snap.headObserved === true && headObservedAtMs === undefined) {
                 headObservedAtMs = clockNow();
               }
-              if (sharedDeadlineMs !== undefined && clockNow() >= deadline) {
+              if (activeDeadlineMs !== undefined && clockNow() >= deadline) {
                 return stopCiTimeout(snap.summary, lastPolicyNote, snap.checks, snap.failingChecks);
               }
               const requiredWorkflowCount = checksPolicy?.requiredWorkflowCount ?? 0;
@@ -4385,6 +4456,14 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                   finalSnap = snap;
                   break;
                 }
+                if (snap.mergeStateStatus === "BEHIND" || snap.mergeStateStatus === "DIRTY") {
+                  baseDriftToRepair = { mergeState: snap.mergeStateStatus, detail: snap.summary };
+                  break;
+                }
+              }
+              if (snap.mergeStateStatus === "DIRTY" && snap.checks.length === 0 && snap.state === "pending") {
+                baseDriftToRepair = { mergeState: "DIRTY", detail: snap.summary };
+                break;
               }
               if (
                 snap.state === "pending" &&
@@ -4422,6 +4501,28 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
               }
             }
 
+            if (baseDriftToRepair) {
+              const repaired = await recoverFromBaseDrift({
+                mergeState: baseDriftToRepair.mergeState,
+                detail: baseDriftToRepair.detail,
+                prNumber: prInfo.number,
+                prUrl: prInfo.url,
+                currentHeadSha: headSha,
+              });
+              if (!repaired.ok) {
+                return { ok: false, stoppedState: repaired.stoppedState };
+              }
+              headSha = repaired.headSha;
+              claims = repaired.claims;
+              prInfo = repaired.prInfo;
+              activeDeadlineMs = undefined;
+              currentStage = "ci_wait";
+              continue;
+            }
+
+            if (!finalSnap) {
+              throw new Error("CI polling exited without a final status snapshot.");
+            }
             const attempt = replayJournal(runPaths.journalPath).state.ciChecks.length + 1;
             append("ci_check_recorded", "ci_wait", `${runId}:ci:${attempt}`, {
               attempt,
@@ -4497,6 +4598,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           headSha = reReviewed.headSha;
           claims = reReviewed.claims;
           prInfo = await runPrStage(headSha, branch, baseBranch);
+          activeDeadlineMs = undefined;
         }
       });
 
@@ -4652,6 +4754,32 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                       `FAIL checks: failing: ${preMergeSnap.failingChecks.join(", ") || preMergeSnap.summary}`,
                     );
                   }
+                  if (
+                    (preMergeSnap.state === "green" &&
+                      (preMergeSnap.mergeStateStatus === "BEHIND" || preMergeSnap.mergeStateStatus === "DIRTY")) ||
+                    (preMergeSnap.mergeStateStatus === "DIRTY" &&
+                      preMergeSnap.checks.length === 0 &&
+                      preMergeSnap.state === "pending")
+                  ) {
+                    const repaired = await recoverFromBaseDrift({
+                      mergeState: preMergeSnap.mergeStateStatus,
+                      detail: preMergeSnap.summary,
+                      prNumber: prRec.number,
+                      prUrl: prRec.url,
+                      currentHeadSha,
+                    });
+                    if (!repaired.ok) {
+                      return repaired.stoppedState;
+                    }
+                    headSha = repaired.headSha;
+                    claims = repaired.claims;
+                    prInfo = repaired.prInfo;
+                    revalidationDeadlineMs = undefined;
+                    const rewaited = await waitForCiReady(true);
+                    if (!rewaited.ok) return rewaited.stoppedState;
+                    currentStage = "merge";
+                    continue;
+                  }
                   // Pending check or unresolved policy during pre-merge revalidation: enforce shared
                   // deadline BEFORE starting another revalidation cycle, then return to bounded CI wait.
                   revalidationDeadlineMs ??= clockNow() + ciTimeoutMs;
@@ -4677,6 +4805,9 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                   }
                   const rewaited = await waitForCiReady(true, revalidationDeadlineMs);
                   if (!rewaited.ok) return rewaited.stoppedState;
+                  if (replayJournal(runPaths.journalPath).state.headSha !== currentHeadSha) {
+                    revalidationDeadlineMs = undefined;
+                  }
                   currentStage = "merge";
                   continue;
                 }
@@ -4852,53 +4983,21 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                   );
                 }
                 if (mergeErr instanceof MergeBaseUpdateRequiredError) {
-                  fetchBase?.(repoRoot, baseBranch, env);
-                  const latestForBaseUpdate = replayJournal(runPaths.journalPath).state;
-                  const priorBaseUpdates = latestForBaseUpdate.mergeBaseUpdateCount ?? 0;
-                  const maxBaseUpdates = 2 + (latestForBaseUpdate.extraLimits.merge ?? 0);
-                  const canRunBuilderFix = Boolean(opts.fixRunner || latestForBaseUpdate.build?.threadId);
-                  if (!canRunBuilderFix || priorBaseUpdates >= maxBaseUpdates) {
-                    return stopRun(
-                      "merge",
-                      "merge_base_update_required",
-                      `PR #${prRec.number} (${prRec.url}) has mergeStateStatus ${mergeErr.mergeState} against '${baseBranch}'${priorBaseUpdates >= maxBaseUpdates ? ` after ${priorBaseUpdates} base-merge attempt(s)` : ""} (${mergeErr.detail}). Update the branch from '${baseBranch}' (or resume with \`fullsend resume ${runId} --extend-limit 1\`).`,
-                      {
-                        prNumber: prRec.number,
-                        prUrl: prRec.url,
-                        headSha: currentHeadSha,
-                        mergeState: mergeErr.mergeState,
-                        failedChecks: mergeErr.failedChecks,
-                      },
-                    );
-                  }
-                  const fixed = await executeDurableFix({
-                    stage: "merge",
-                    attempt: priorBaseUpdates + 1,
-                    headSha: currentHeadSha,
-                    branch,
-                    baseBranch,
-                    feedback: [
-                      `PR #${prRec.number} (${prRec.url}) cannot merge because GitHub reports mergeStateStatus ${mergeErr.mergeState} against base branch '${baseBranch}'.`,
-                      `Detail: ${mergeErr.detail}`,
-                      `Merge \`origin/${baseBranch}\` into branch \`${branch}\`, resolve any conflicts cleanly without weakening tests or requested behavior, commit the result, and submit the new 40-character \`head_sha\`.`,
-                    ].join("\n"),
+                  const repaired = await recoverFromBaseDrift({
+                    mergeState: mergeErr.mergeState,
+                    detail: mergeErr.detail,
+                    prNumber: prRec.number,
+                    prUrl: prRec.url,
+                    currentHeadSha,
+                    failedChecks: mergeErr.failedChecks,
                   });
-                  const recheck = await runVerificationCycle(
-                    fixed.newHeadSha,
-                    branch,
-                    baseBranch,
-                    fixed.claims ?? claims,
-                  );
-                  if (!recheck.ok) {
-                    return recheck.stoppedState;
+                  if (!repaired.ok) {
+                    return repaired.stoppedState;
                   }
-                  const reReviewed = await runReviewForHead(recheck.headSha, branch, baseBranch, recheck.claims);
-                  if (!reReviewed.ok) {
-                    return reReviewed.stoppedState;
-                  }
-                  headSha = reReviewed.headSha;
-                  claims = reReviewed.claims;
-                  prInfo = await runPrStage(headSha, branch, baseBranch);
+                  headSha = repaired.headSha;
+                  claims = repaired.claims;
+                  prInfo = repaired.prInfo;
+                  revalidationDeadlineMs = undefined;
                   const rewaited = await waitForCiReady(true);
                   if (!rewaited.ok) {
                     return rewaited.stoppedState;
@@ -4924,6 +5023,9 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                     }
                     const rewaited = await waitForCiReady(true, revalidationDeadlineMs);
                     if (!rewaited.ok) return rewaited.stoppedState;
+                    if (replayJournal(runPaths.journalPath).state.headSha !== currentHeadSha) {
+                      revalidationDeadlineMs = undefined;
+                    }
                     currentStage = "merge";
                     continue;
                   }

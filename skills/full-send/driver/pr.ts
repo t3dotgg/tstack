@@ -1,3 +1,4 @@
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { formatDecisionMadeForYou } from "./arbiter.ts";
@@ -68,6 +69,31 @@ function normalizeBaseBranchRef(baseBranch: string): string {
   return stripped;
 }
 
+function hasRemoteTrackingRef(
+  repoRoot: string,
+  cleanBase: string,
+  spawnEnv: Record<string, string | undefined>,
+): boolean {
+  const refName = `refs/remotes/origin/${cleanBase}`;
+  const dotGit = join(repoRoot, ".git");
+  try {
+    if (statSync(dotGit).isDirectory()) {
+      if (existsSync(join(dotGit, refName))) return true;
+      const packedPath = join(dotGit, "packed-refs");
+      if (!existsSync(packedPath)) return false;
+      if (!readFileSync(packedPath, "utf8").includes(refName)) return false;
+    }
+  } catch {
+    // Fall through to `git rev-parse` for worktrees, submodules, or custom git dirs.
+  }
+  const trackingCheck = Bun.spawnSync(["git", "-C", repoRoot, "rev-parse", "--verify", "--quiet", refName], {
+    stdout: "pipe",
+    stderr: "pipe",
+    env: spawnEnv,
+  });
+  return trackingCheck.exitCode === 0;
+}
+
 /**
  * Fetches `origin/<baseBranch>` into the local checkout's object store and remote-tracking ref
  * so `scripts/gate` can resolve GitHub's live `baseRefOid` even after other PRs merge into base.
@@ -82,6 +108,9 @@ export function fetchOriginBaseBranch(
 ): FetchBaseResult {
   const cleanBase = normalizeBaseBranchRef(baseBranch);
   const spawnEnv = env ? { ...process.env, ...env } : process.env;
+  if (!opts?.force && !hasRemoteTrackingRef(repoRoot, cleanBase, spawnEnv)) {
+    return { attempted: false, ok: true, detail: `no origin/${cleanBase} tracking ref configured` };
+  }
   const remoteCheck = Bun.spawnSync(["git", "-C", repoRoot, "remote", "get-url", "origin"], {
     stdout: "pipe",
     stderr: "pipe",
@@ -89,15 +118,6 @@ export function fetchOriginBaseBranch(
   });
   if (remoteCheck.exitCode !== 0) {
     return { attempted: false, ok: true, detail: "no origin remote configured" };
-  }
-  if (!opts?.force) {
-    const trackingCheck = Bun.spawnSync(
-      ["git", "-C", repoRoot, "rev-parse", "--verify", "--quiet", `refs/remotes/origin/${cleanBase}`],
-      { stdout: "pipe", stderr: "pipe", env: spawnEnv },
-    );
-    if (trackingCheck.exitCode !== 0) {
-      return { attempted: false, ok: true, detail: `no origin/${cleanBase} tracking ref configured` };
-    }
   }
 
   let lastDetail = "";
@@ -132,12 +152,16 @@ export function resolveEffectiveDiffBase(
   if (!cleanBase || cleanBase.startsWith("-") || !FULL_SHA_RE.test(headSha)) {
     return fallbackBaseSha;
   }
+  const spawnEnv = env ? { ...process.env, ...env } : process.env;
+  if (!hasRemoteTrackingRef(repoRoot, cleanBase, spawnEnv)) {
+    return fallbackBaseSha;
+  }
   const proc = Bun.spawnSync(
     ["git", "-C", repoRoot, "merge-base", headSha, `refs/remotes/origin/${cleanBase}`],
     {
       stdout: "pipe",
       stderr: "pipe",
-      env: env ? { ...process.env, ...env } : process.env,
+      env: spawnEnv,
     },
   );
   if (proc.exitCode === 0) {
