@@ -75,8 +75,19 @@ describe("R-P24 progress-based review round limit", () => {
   });
 
   test("downgraded and arbiter-dismissed findings are excluded from active round-limit blocker counts and MUST STAY FIXED", async () => {
+    const header = "Findings from earlier review rounds (MUST STAY FIXED; do not regress any of them while fixing this round):";
+
+    // Case 1: Round 1 arbiter-dismissed R1D1 + round 3 category-downgraded C4 -> active blockers drop 2 -> 1,
+    // round 4 runs with one `should` finding (requiring a fix whose MUST STAY FIXED lists exactly C1,C2,C3,R2B1,R2B2,R3B1),
+    // and round 5 approves.
     await withStageHarness("rp24-downgraded-and-dismissed", async (h) => {
-      const heads = [h.headSha1, h.commitFix("fix 1"), h.commitFix("fix 2"), h.commitFix("fix 3")];
+      const heads = [
+        h.headSha1,
+        h.commitFix("fix 1"),
+        h.commitFix("fix 2"),
+        h.commitFix("fix 3"),
+        h.commitFix("fix 4"),
+      ];
       let reviewRound = 0;
       const dismissedFinding: ReviewerFinding = {
         ...makeBlocker("R1D1", "Arbiter-dismissed round 1 finding"),
@@ -119,6 +130,16 @@ describe("R-P24 progress-based review round limit", () => {
             { ...makeBlocker("C4", "4th shared-cat finding downgraded to nit"), category: "shared-cat" },
           ]);
         }
+        if (reviewRound === 4) {
+          // 1 `should` finding (0 blockers -> drops 1 -> 0, runs fix with earlierFindings, then round 5 approves).
+          return makeChanges(h.baseSha, head, [
+            {
+              ...makeBlocker("R4S1", "Round 4 should finding"),
+              severity: "should",
+              category: "r4-should",
+            },
+          ]);
+        }
         return approve(h.baseSha, head);
       });
 
@@ -155,15 +176,100 @@ describe("R-P24 progress-based review round limit", () => {
         },
       });
 
-      // Because C4 was downgraded to nit, round 3 has 1 active blocker (down from 2 in round 2) -> round 4 runs & approves!
       expect(result.status).toBe("approved");
       if (result.status !== "approved") throw new Error("expected approved");
-      expect(result.roundsUsed).toBe(4);
+      expect(result.roundsUsed).toBe(5);
 
-      // Round 2 & round 3 MUST STAY FIXED must NOT revive the arbiter-dismissed R1D1 finding.
-      const round2Brief = buildReviewFixFeedback(fixes.find((f) => f.round === 2)!);
-      expect(round2Brief).not.toContain("R1D1");
-      expect(round2Brief).toContain("- round 1 [C1] (blocker) src/csv.ts:1: Cat finding 1");
+      const round4Brief = buildReviewFixFeedback(fixes.find((f) => f.round === 4)!);
+      const sectionStart = round4Brief.indexOf(header);
+      expect(sectionStart).toBeGreaterThan(-1);
+      expect(round4Brief.slice(sectionStart)).toBe(
+        [
+          header,
+          "- round 1 [C1] (blocker) src/csv.ts:1: Cat finding 1",
+          "- round 1 [C2] (blocker) src/csv.ts:1: Cat finding 2",
+          "- round 1 [C3] (blocker) src/csv.ts:1: Cat finding 3",
+          "- round 2 [R2B1] (blocker) src/csv.ts:1: Round 2 blocker 1",
+          "- round 2 [R2B2] (blocker) src/csv.ts:1: Round 2 blocker 2",
+          "- round 3 [R3B1] (blocker) src/csv.ts:1: Active round 3 blocker",
+        ].join("\n"),
+      );
+    });
+
+    // Case 2: Round 2 has 2 raw blockers with 1 arbiter-dismissed (1 active blocker); round 3 has 1 active blocker ->
+    // active counts tie 1 to 1, so the loop stops at round 3 with NO round-4 launch.
+    await withStageHarness("rp24-round2-dismissal-tie", async (h) => {
+      const heads = [h.headSha1, h.commitFix("fix 1"), h.commitFix("fix 2"), h.commitFix("fix 3")];
+      let reviewLaunches = 0;
+      h.fake.setOutputHandler((args) => {
+        const title = String(args.title ?? "");
+        if (title.includes("arbiter")) {
+          return {
+            ruling: "dismiss",
+            agrees_with: "builder",
+            category: "r2-dismissed-cat",
+            reason: "Not required by the spec.",
+            precedent_establishes_reading: false,
+            precedent_cited: null,
+            reversible: true,
+            decision: "Dismiss out-of-spec finding.",
+          };
+        }
+        reviewLaunches += 1;
+        const head = heads[reviewLaunches - 1]!;
+        if (reviewLaunches === 1) return makeChanges(h.baseSha, head, blockers(1, 2));
+        if (reviewLaunches === 2) {
+          return makeChanges(h.baseSha, head, [
+            { ...makeBlocker("R2B1", "Active round 2 blocker"), category: "r2-active" },
+            { ...makeBlocker("R2D1", "Dismissed round 2 blocker"), file: "src/dismissed2.ts", category: "r2-dismissed-cat" },
+          ]);
+        }
+        if (reviewLaunches === 3) {
+          return makeChanges(h.baseSha, head, [
+            { ...makeBlocker("R3B1", "Active round 3 blocker"), category: "r3-active" },
+          ]);
+        }
+        throw new Error(`Unexpected review round ${reviewLaunches}`);
+      });
+
+      const result = await h.runReview({
+        requestBuilderReply: (ctx) => ({
+          responses: ctx.reviewOutput.findings.map((f) => ({
+            finding_id: f.id,
+            action: f.id === "R2D1" ? ("dispute" as const) : ("fix" as const),
+            reason: f.id === "R2D1" ? "Out of spec." : "Will fix",
+          })),
+        }),
+        onDispute: async (ctx) => {
+          const res = await resolveDisputesWithArbiter({
+            runId: ctx.runId,
+            runDir: h.env.runPaths.runDir,
+            repoRoot: h.env.repoDir,
+            round: ctx.round,
+            baseSha: ctx.baseSha,
+            headSha: ctx.headSha,
+            expectedRequestSha256: h.env.requestSha256,
+            disputedBlockers: ctx.disputedBlockers,
+            lock: h.lock,
+            capabilities: DEFAULT_FAKE_CAPABILITIES,
+            client: h.client,
+          });
+          return res.action === "dismissed_all"
+            ? { action: "fix", fixFindingIds: [], rulings: res.rulings, decisions: res.decisions }
+            : res;
+        },
+        onFix: (ctx: FixContext) => ({
+          proofPassed: true,
+          headSha: heads[ctx.round]!,
+          proofSummary: `green after round ${ctx.round}`,
+        }),
+      });
+
+      expect(result.status).toBe("stopped");
+      if (result.status !== "stopped") throw new Error("expected stopped");
+      expect(result.reason).toBe("review_round_limit_reached");
+      expect(result.roundsUsed).toBe(3);
+      expect(reviewLaunches).toBe(3);
     });
   });
 });

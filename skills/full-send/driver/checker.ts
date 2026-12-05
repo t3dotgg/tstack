@@ -2906,6 +2906,8 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
               stage: `checker:${role}`,
             });
           const checkNoProgressHardCap = (): void => {
+            // Preserve wall_timeout priority whenever wall and no-progress deadlines expire together.
+            wallGuard.check();
             if (noProgressHardDeadlineMs !== undefined && noProgressTimeoutMs !== undefined) {
               const currentNow = nowFn();
               if (currentNow >= noProgressHardDeadlineMs) {
@@ -2947,6 +2949,12 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
                 if (settled) return;
                 settled = true;
                 call.catch(() => {});
+                try {
+                  wallGuard.check();
+                } catch (wallErr) {
+                  reject(wallErr);
+                  return;
+                }
                 reject(makeNoProgressHardError(nowFn()));
               }, remainingMs);
               call.then(

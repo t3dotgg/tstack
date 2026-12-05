@@ -2758,30 +2758,30 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
   ): ReadonlyArray<ReviewerFinding> => {
     const raw = r.findings ?? [];
     if (!state || raw.length === 0) return raw;
+    // Apply the exact same anchor-aware settled-dismissal filter used during the review round itself,
+    // so a re-raised finding on a modified file is NOT falsely excluded.
+    const priorSettled = priorSettledDismissalsForRound(state, r.round, r.startedSeq, params.lock);
+    const { activeFindings: unsettled } = filterSettledDismissals(raw, priorSettled, params.lock, state.checkers, {
+      repoRoot: params.repoRoot,
+      headSha: r.headSha,
+    });
     const downgradedIds = new Set<string>();
     for (const dg of state.downgradedFindings) {
       if (dg.round === r.round) downgradedIds.add(dg.findingId);
     }
-    const dismissedIds = new Set<string>();
-    const dismissedKeys = new Set<string>();
+    const dismissedIdsThisRound = new Set<string>();
     for (const ar of state.arbiterRulings) {
-      if (ar.ruling === "dismiss" || ar.agreesWith === "builder") {
-        if (ar.round === r.round) dismissedIds.add(ar.findingId);
-        if (ar.round <= r.round) dismissedKeys.add(ar.findingKey);
+      if (ar.round === r.round && (ar.ruling === "dismiss" || ar.agreesWith === "builder")) {
+        dismissedIdsThisRound.add(ar.findingId);
       }
-    }
-    for (const sd of state.settledDismissals) {
-      if (sd.round === r.round) dismissedIds.add(sd.findingId);
-      if (sd.round <= r.round) dismissedKeys.add(sd.findingKey);
     }
     for (const dm of state.decisionsMade) {
-      if (dm.agreesWith === "builder") {
-        if (dm.round === r.round) dismissedIds.add(dm.findingId);
-        if (dm.round <= r.round) dismissedKeys.add(dm.findingKey);
+      if (dm.round === r.round && dm.agreesWith === "builder") {
+        dismissedIdsThisRound.add(dm.findingId);
       }
     }
-    return raw
-      .filter((f) => !dismissedIds.has(f.id) && !dismissedKeys.has(computeFindingKey(f)))
+    return unsettled
+      .filter((f) => !dismissedIdsThisRound.has(f.id))
       .map((f) => (downgradedIds.has(f.id) ? { ...f, severity: "nit" as const } : f));
   };
 

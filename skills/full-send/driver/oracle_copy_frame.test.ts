@@ -115,8 +115,10 @@ describe("R-P22 canonical runner-protocol frame", () => {
     const preFixRes = await preFixGrader.grade(baseReq);
     expect(preFixRes.accepted).toBe(false);
     expect(preFixRes.failedRuleIds).toEqual(["oracle_copy_detected"]);
-    expect(preFixRes.copyMatches?.length).toBeGreaterThanOrEqual(1);
-    expect(preFixRes.copyMatches?.[0]?.candidate).toBe("grade_runner.py");
+    expect(preFixRes.copyMatches?.map((m) => ({ candidate: m.candidate, oracle: m.oracle }))).toEqual([
+      { candidate: "grade_runner.py", oracle: "oracle_a.py" },
+      { candidate: "grade_runner.py", oracle: "oracle_b.py" },
+    ]);
 
     // Post-fix: passing the driver's canonical frame in sharedFiles clears the false positive and grades green.
     const postFixGrader = new KeytoolGrader({
@@ -138,7 +140,10 @@ describe("R-P22 canonical runner-protocol frame", () => {
     const copiedRes = await postFixGrader.grade({ ...baseReq, headCommitSha: copiedHead, attempt: 3 });
     expect(copiedRes.accepted).toBe(false);
     expect(copiedRes.failedRuleIds).toEqual(["oracle_copy_detected"]);
-    expect(copiedRes.copyMatches?.some((m) => m.candidate === "grade_runner.py")).toBe(true);
+    expect(copiedRes.copyMatches?.map((m) => ({ candidate: m.candidate, oracle: m.oracle }))).toEqual([
+      { candidate: "grade_runner.py", oracle: "oracle_a.py" },
+      { candidate: "grade_runner.py", oracle: "oracle_b.py" },
+    ]);
   });
 
   test("KeytoolGrader reads an oracle_copy_detected receipt as that outcome, and the builder feedback names the copy", async () => {
