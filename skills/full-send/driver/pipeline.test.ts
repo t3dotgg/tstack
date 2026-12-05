@@ -18,12 +18,19 @@ import { parseJournalFile, replayJournal } from "./journal.ts";
 import { loadLockFile } from "./lock.ts";
 import { assertValidFeatureBranch, defaultPushBranch, PipelineInvariantError, prepareDetachedResume, runPipeline, ShellGateRecorder } from "./pipeline.ts";
 import {
+  classifyGateRefusal,
   evaluateStatusCheckRollup,
+  fetchOriginBaseBranch,
   GateMergeRunner,
   GhPrClient,
   GitHubApiError,
+  MergeBaseFetchRequiredError,
+  MergeBaseUpdateRequiredError,
   MergeChecksNotReadyError,
+  MergeOwnerActionError,
   OWNER_DECISION_SCOPE_NOTE,
+  parseGateCheckJson,
+  resolveEffectiveDiffBase,
   runIdPrMarker,
   type MergePrInput,
   type MergePrResult,
@@ -3000,7 +3007,7 @@ sys.exit(2)
       });
       expect(mergeCalled).toBe(false);
       expect(lateStopped.status).toBe("stopped");
-      expect(lateStopped.runStopped?.stopReason).toBe("unclassified_stage_error");
+      expect(lateStopped.runStopped?.stopReason).toBe("merge_checks_not_ready");
       expect(lateStopped.runStopped?.stage).toBe("merge");
       expect(lateStopped.runStopped?.errorName).toBe("MergeChecksNotReadyError");
       expect(lateStopped.runStopped?.error).toBe(
@@ -10514,6 +10521,430 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       expect(scanBin1.flags[0]!.contentHash).toBeDefined();
       expect(scanBin2.flags[0]!.contentHash).toBeDefined();
       expect(scanBin1.flags[0]!.contentHash).not.toBe(scanBin2.flags[0]!.contentHash);
+    } finally {
+      fakeT3.stop();
+    }
+  });
+
+  test("FB-2 (real bare remote + real gate): remote base advances after build -> driver fetches base, records all 5 receipts, and merges cleanly", async () => {
+    const caseDir = join(tmpDir, "fb2-moved-base-real-gate");
+    const bareRemote = join(caseDir, "origin.git");
+    const repoDir = join(caseDir, "repo");
+    const peerDir = join(caseDir, "peer");
+    const stateDir = join(caseDir, "state");
+    mkdirSync(bareRemote, { recursive: true });
+    runGit(["init", "--bare", "-b", "main"], bareRemote);
+
+    const baseSha1 = initGitRepo(repoDir);
+    runGit(["remote", "set-url", "origin", bareRemote], repoDir);
+    runGit(["push", "-u", "origin", "main"], repoDir);
+    runGit(["checkout", "-b", "feat/fb2-moved-base"], repoDir);
+    const headSha = commitFile(repoDir, "app.ts", "export const answer = 42;\n", "update answer");
+
+    // Push an unrelated commit to remote `main` from a separate clone so `repoDir` lacks `baseSha2` locally.
+    runGit(["clone", bareRemote, peerDir], caseDir);
+    runGit(["config", "user.name", "peer"], peerDir);
+    runGit(["config", "user.email", "peer@example.invalid"], peerDir);
+    const baseSha2 = commitFile(peerDir, "other.ts", "export const other = 1;\n", "parallel PR merged to main");
+    runGit(["push", "origin", "main"], peerDir);
+
+    // Verify `repoDir` truly does NOT have `baseSha2` before the merge stage runs!
+    const hasBase2Before = Bun.spawnSync(["git", "-C", repoDir, "cat-file", "-e", `${baseSha2}^{commit}`]);
+    expect(hasBase2Before.exitCode).not.toBe(0);
+
+    const mergeSha = "abababababababababababababababababababab";
+    const ghDbPath = join(caseDir, "fake-gh-db.json");
+    const fakeGhPath = join(caseDir, "fake-gh");
+    writeFileSync(
+      ghDbPath,
+      JSON.stringify({
+        created: false,
+        body: "",
+        merged: false,
+        mergeCalls: 0,
+        baseSha: baseSha2,
+        headSha,
+        mergeSha,
+      }),
+    );
+    const fakeGhSrc = `#!/usr/bin/env python3
+import json, sys
+db_path = ${JSON.stringify(ghDbPath)}
+def load():
+    with open(db_path) as f: return json.load(f)
+def save(d):
+    with open(db_path, "w") as f: json.dump(d, f)
+args = sys.argv[1:]
+db = load()
+if args[:2] == ["pr", "list"]:
+    if db["created"] and not db["merged"]:
+        print(json.dumps([{
+            "number": 88,
+            "url": "https://github.com/BrettHamlin/tstack/pull/88",
+            "state": "OPEN",
+            "headRefOid": db["headSha"],
+            "headRefName": "feat/fb2-moved-base",
+            "baseRefName": "main",
+            "headRepository": {"name": "tstack"},
+            "headRepositoryOwner": {"login": "BrettHamlin"},
+            "body": db["body"],
+            "mergeCommit": None,
+        }]))
+    else:
+        print(json.dumps([]))
+    sys.exit(0)
+if args[:2] == ["pr", "create"]:
+    db["body"] = sys.stdin.read()
+    db["created"] = True
+    save(db)
+    print("https://github.com/BrettHamlin/tstack/pull/88")
+    sys.exit(0)
+if args[:2] == ["pr", "view"]:
+    state = "MERGED" if db["merged"] else "OPEN"
+    mc = {"oid": db["mergeSha"]} if db["merged"] else None
+    print(json.dumps({
+        "number": 88,
+        "url": "https://github.com/BrettHamlin/tstack/pull/88",
+        "state": state,
+        "isDraft": False,
+        "baseRefName": "main",
+        "baseRefOid": db["baseSha"],
+        "headRefName": "feat/fb2-moved-base",
+        "headRefOid": db["headSha"],
+        "headRepository": {"name": "tstack"},
+        "headRepositoryOwner": {"login": "BrettHamlin"},
+        "body": db["body"],
+        "mergeStateStatus": "CLEAN",
+        "mergeable": "MERGEABLE",
+        "reviewDecision": "",
+        "reviews": [],
+        "statusCheckRollup": [{"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+        "mergeCommit": mc,
+    }))
+    sys.exit(0)
+if args[:2] == ["pr", "checks"]:
+    print(json.dumps([{"name": "ci", "bucket": "pass", "link": "https://example.invalid/ci"}]))
+    sys.exit(0)
+if args[:2] == ["pr", "merge"]:
+    db["merged"] = True
+    db["mergeCalls"] += 1
+    save(db)
+    print("Merged pull request #88")
+    sys.exit(0)
+if args[:1] == ["api"]:
+    if "graphql" in args:
+        print(json.dumps({"data": {"repository": {"pullRequest": {
+            "baseRefName": "main",
+            "baseRefOid": db["baseSha"],
+            "headRefName": "feat/fb2-moved-base",
+            "headRefOid": db["headSha"],
+            "isDraft": False,
+            "state": "MERGED" if db["merged"] else "OPEN",
+            "mergeStateStatus": "CLEAN",
+            "mergeable": "MERGEABLE",
+            "reviewDecision": None,
+            "reviews": {"nodes": []},
+            "reviewThreads": {"nodes": [], "pageInfo": {"hasNextPage": False, "endCursor": None}},
+            "statusCheckRollup": {"contexts": {"nodes": [{"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS", "isRequired": False}], "pageInfo": {"hasNextPage": False, "endCursor": None}}},
+            "commits": {"nodes": [{"commit": {"oid": db["headSha"], "statusCheckRollup": {"contexts": {"nodes": [{"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS", "isRequired": False}], "pageInfo": {"hasNextPage": False, "endCursor": None}}}}}]},
+        }}}}))
+        sys.exit(0)
+    if "rules/branches" in " ".join(args):
+        print("[]")
+        sys.exit(0)
+    if "protection/required_status_checks" in " ".join(args):
+        print(json.dumps({"contexts": ["ci"]}))
+        sys.exit(0)
+    print("{}")
+    sys.exit(0)
+sys.stderr.write(f"unexpected fake-gh args: {args}\\n")
+sys.exit(2)
+`;
+    writeFileSync(fakeGhPath, fakeGhSrc, { mode: 0o755 });
+    const fakeBinDir = join(caseDir, "bin");
+    mkdirSync(fakeBinDir, { recursive: true });
+    writeFileSync(join(fakeBinDir, "gh"), fakeGhSrc, { mode: 0o755 });
+    const gateEnv = { ...process.env, PATH: `${fakeBinDir}:${process.env.PATH ?? ""}` };
+
+    const fakeT3 = startFakeT3Server({
+      outputHandler: (args) => {
+        const title = String(args.title ?? "");
+        if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+          return {
+            status: "no_contract",
+            grade_mode: null,
+            entry_point: null,
+            oracle_command: null,
+            base_runner: null,
+            rules: [],
+            public_fixtures: [],
+            reason: "Simple constant update.",
+          };
+        }
+        if (title.includes("reviewer")) {
+          return { verdict: "APPROVE", reviewed_base: baseSha1, reviewed_head: headSha, findings: [] };
+        }
+        throw new Error(`Unexpected checker title: ${title}`);
+      },
+    });
+    try {
+      const init = initializeRun({
+        requestBytes: Buffer.from("Update answer constant to 42.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/tstack",
+        baseSha: baseSha1,
+        baseBranch: "main",
+        proofCommands: ["true"],
+        projectId: "proj-fb2-moved-base",
+        stateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        mode: "full",
+      });
+      const prClient = new GhPrClient({ ghBin: join(fakeBinDir, "gh") });
+      const finalState = await runPipeline(init.runId, {
+        stateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        env: gateEnv,
+        gatePath: REAL_GATE_PATH,
+        issueFiler: new InMemoryIssueFiler(),
+        prClient,
+        mergeRunner: new GateMergeRunner({
+          prClient,
+          gatePath: REAL_GATE_PATH,
+          execCmd: (cmd, cwd) => {
+            const proc = Bun.spawnSync([...cmd], { cwd, env: gateEnv, stdout: "pipe", stderr: "pipe" });
+            return {
+              exitCode: proc.exitCode,
+              stdout: proc.stdout.toString("utf8"),
+              stderr: proc.stderr.toString("utf8"),
+            };
+          },
+          fetchBase: (r, b) => fetchOriginBaseBranch(r, b, gateEnv),
+        }),
+        gateRecorder: new ShellGateRecorder({ gatePath: REAL_GATE_PATH, env: gateEnv }),
+        buildRunner: () => ({ headSha, branch: "feat/fb2-moved-base", baseBranch: "main" }),
+        integrityScanner: () => ({ flags: [] }),
+        ciPollIntervalMs: 1,
+      });
+
+      expect(finalState.status).toBe("completed");
+      expect(finalState.gateReceipts?.receipts).toEqual(["proof", "answer-key", "sweep", "integrity", "review"]);
+      expect(finalState.merge?.mergeCommitSha).toBe(mergeSha);
+      const hasBase2After = Bun.spawnSync(["git", "-C", repoDir, "cat-file", "-e", `${baseSha2}^{commit}`]);
+      expect(hasBase2After.exitCode).toBe(0);
+    } finally {
+      fakeT3.stop();
+    }
+  });
+
+  test("FB-2 (structured gate check --json refusal routing): owner stops, fetch-retry, and BEHIND/DIRTY base-merge recovery", async () => {
+    // 1. Unit classification: every gate check failure class routes by check name, never raw unclassified Error.
+    const parsedJson = parseGateCheckJson(
+      JSON.stringify({
+        ok: false,
+        checks: [
+          { name: "clean", status: "PASS", detail: "working tree clean" },
+          { name: "threads", status: "FAIL", detail: "unresolved: app.ts:10" },
+        ],
+      }),
+    );
+    expect(parsedJson?.length).toBe(2);
+
+    const fetchErr = classifyGateRefusal({
+      checks: [{ name: "integrity", status: "FAIL", detail: "fetch the PR base (abc): run `git fetch origin main`" }],
+      rawDetail: "GATE FAIL",
+      prNumber: 9,
+      prUrl: "https://github.com/BrettHamlin/tstack/pull/9",
+      method: "merge",
+    });
+    expect(fetchErr).toBeInstanceOf(MergeBaseFetchRequiredError);
+
+    const threadsErr = classifyGateRefusal({
+      checks: [{ name: "threads", status: "FAIL", detail: "unresolved: app.ts:10" }],
+      rawDetail: "GATE FAIL",
+      prNumber: 9,
+      prUrl: "https://github.com/BrettHamlin/tstack/pull/9",
+      method: "merge",
+    });
+    expect(threadsErr).toBeInstanceOf(MergeOwnerActionError);
+    expect((threadsErr as MergeOwnerActionError).stopReason).toBe("merge_unresolved_threads");
+
+    const reviewsErr = classifyGateRefusal({
+      checks: [{ name: "reviews", status: "FAIL", detail: "changes requested by alice" }],
+      rawDetail: "GATE FAIL",
+      prNumber: 9,
+      method: "merge",
+    });
+    expect((reviewsErr as MergeOwnerActionError).stopReason).toBe("merge_blocked_reviews");
+
+    const methodErr = classifyGateRefusal({
+      checks: [{ name: "merge_state", status: "PASS", detail: "mergeStateStatus CLEAN" }],
+      rawDetail: "gate: gh pr merge failed: GraphQL: Merge commits are not allowed on this repository.",
+      prNumber: 9,
+      method: "merge",
+    });
+    expect((methodErr as MergeOwnerActionError).stopReason).toBe("merge_method_not_allowed");
+
+    const dirtyErr = classifyGateRefusal({
+      checks: [{ name: "merge_state", status: "FAIL", detail: "mergeStateStatus DIRTY: resolve the conflicts" }],
+      rawDetail: "GATE FAIL",
+      prNumber: 9,
+      method: "merge",
+    });
+    expect(dirtyErr).toBeInstanceOf(MergeBaseUpdateRequiredError);
+    expect((dirtyErr as MergeBaseUpdateRequiredError).mergeState).toBe("DIRTY");
+
+    // 2. End-to-end pipeline: GateMergeRunner parses `gate check --json` BEHIND -> builder merges origin/main ->
+    //    re-verifies & re-reviews against new merge-base -> merges cleanly; unresolved threads stop cleanly & resume.
+    const caseDir = join(tmpDir, "fb2-gate-routing");
+    const bareRemote = join(caseDir, "origin.git");
+    const repoDir = join(caseDir, "repo");
+    const peerDir = join(caseDir, "peer");
+    const stateDir = join(caseDir, "state");
+    mkdirSync(bareRemote, { recursive: true });
+    runGit(["init", "--bare", "-b", "main"], bareRemote);
+
+    const baseSha1 = initGitRepo(repoDir);
+    runGit(["remote", "set-url", "origin", bareRemote], repoDir);
+    runGit(["push", "-u", "origin", "main"], repoDir);
+    runGit(["checkout", "-b", "feat/fb2-behind"], repoDir);
+    const headSha1 = commitFile(repoDir, "app.ts", "export const answer = 42;\n", "initial feature");
+
+    runGit(["clone", bareRemote, peerDir], caseDir);
+    runGit(["config", "user.name", "peer"], peerDir);
+    runGit(["config", "user.email", "peer@example.invalid"], peerDir);
+    const baseSha2 = commitFile(peerDir, "peer.ts", "export const peer = 2;\n", "base moved");
+    runGit(["push", "origin", "main"], peerDir);
+
+    let currentHead = headSha1;
+    let reviewedBases: string[] = [];
+    let gateMergeAttempt = 0;
+    let threadsResolved = false;
+    const mergeSha = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+
+    const fakePrClient = new FakePrClient();
+    const fakeT3 = startFakeT3Server({
+      outputHandler: (args) => {
+        const title = String(args.title ?? "");
+        if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+          return {
+            status: "no_contract",
+            grade_mode: null,
+            entry_point: null,
+            oracle_command: null,
+            base_runner: null,
+            rules: [],
+            public_fixtures: [],
+            reason: "Simple update.",
+          };
+        }
+        if (title.includes("reviewer")) {
+          const effectiveBase = resolveEffectiveDiffBase(repoDir, "main", currentHead, baseSha1);
+          reviewedBases.push(effectiveBase);
+          return { verdict: "APPROVE", reviewed_base: effectiveBase, reviewed_head: currentHead, findings: [] };
+        }
+        throw new Error(`Unexpected checker title: ${title}`);
+      },
+    });
+    try {
+      const init = initializeRun({
+        requestBytes: Buffer.from("Update answer to 42.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/tstack",
+        baseSha: baseSha1,
+        baseBranch: "main",
+        proofCommands: ["true"],
+        projectId: "proj-fb2-routing",
+        stateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        mode: "full",
+      });
+      const gateMergeRunner = new GateMergeRunner({
+        prClient: fakePrClient,
+        fetchBase: (r, b) => fetchOriginBaseBranch(r, b),
+        execCmd: (cmd) => {
+          if (cmd.includes("merge")) {
+            gateMergeAttempt += 1;
+            if (gateMergeAttempt === 1) {
+              return { exitCode: 1, stdout: "GATE FAIL\n", stderr: "gate: not merging\n" };
+            }
+            if (!threadsResolved) {
+              return { exitCode: 1, stdout: "GATE FAIL\n", stderr: "gate: not merging\n" };
+            }
+            fakePrClient.pr = {
+              ...fakePrClient.pr!,
+              state: "MERGED",
+              headSha: currentHead,
+              mergeCommitSha: mergeSha,
+            };
+            return { exitCode: 0, stdout: "gate: merge requested\n", stderr: "" };
+          }
+          if (cmd.includes("check") && cmd.includes("--json")) {
+            if (gateMergeAttempt === 1) {
+              return {
+                exitCode: 1,
+                stdout: JSON.stringify({
+                  ok: false,
+                  checks: [
+                    { name: "clean", status: "PASS", detail: "working tree clean" },
+                    {
+                      name: "merge_state",
+                      status: "FAIL",
+                      detail: "mergeStateStatus BEHIND: rebase onto the base branch, then prove and record again",
+                    },
+                  ],
+                }),
+                stderr: "",
+              };
+            }
+            return {
+              exitCode: 1,
+              stdout: JSON.stringify({
+                ok: false,
+                checks: [{ name: "threads", status: "FAIL", detail: "unresolved: app.ts:1" }],
+              }),
+              stderr: "",
+            };
+          }
+          throw new Error(`Unexpected cmd: ${cmd.join(" ")}`);
+        },
+      });
+
+      const runOpts = {
+        stateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        issueFiler: new InMemoryIssueFiler(),
+        prClient: fakePrClient,
+        mergeRunner: gateMergeRunner,
+        pushBranch: () => undefined,
+        buildRunner: () => ({ headSha: headSha1, branch: "feat/fb2-behind", baseBranch: "main" }),
+        fixRunner: (fixCtx: { stage: string; feedback: string }) => {
+          expect(fixCtx.stage).toBe("merge");
+          expect(fixCtx.feedback).toContain("BEHIND");
+          runGit(["merge", "--no-edit", "origin/main"], repoDir);
+          currentHead = runGit(["rev-parse", "HEAD"], repoDir);
+          return { headSha: currentHead };
+        },
+        integrityScanner: () => ({ flags: [] }),
+        ciPollIntervalMs: 1,
+      };
+
+      // First run: hits BEHIND -> builder merges origin/main -> re-verifies & re-reviews on baseSha2 ->
+      // hits unresolved threads -> stops cleanly with named `merge_unresolved_threads` (never unclassified_stage_error).
+      const stoppedOnThreads = await runPipeline(init.runId, runOpts);
+      expect(stoppedOnThreads.runStopped?.error).toBeUndefined();
+      expect(stoppedOnThreads.status).toBe("stopped");
+      expect(stoppedOnThreads.runStopped?.stopReason).toBe("merge_unresolved_threads");
+      expect(stoppedOnThreads.mergeBaseUpdateCount).toBe(1);
+      expect(reviewedBases).toEqual([baseSha1, baseSha2]);
+
+      // Owner resolves the thread and resumes -> merges cleanly on the updated head!
+      threadsResolved = true;
+      const completed = await runPipeline(init.runId, runOpts);
+      expect(completed.status).toBe("completed");
+      expect(completed.merge?.mergeCommitSha).toBe(mergeSha);
     } finally {
       fakeT3.stop();
     }

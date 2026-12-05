@@ -291,6 +291,7 @@ export interface RunReviewLoopParams extends ReviewRoundContext {
   readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly runtimeMode?: "approval-required" | "auto";
   readonly extraMaxRounds?: number;
+  readonly allowBaseShaAdvance?: boolean;
 }
 
 export type RunReviewLoopResult =
@@ -2765,10 +2766,27 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
         `Journaled review loop maxRounds (${existingLoop.maxRounds}) disagrees with lock maxRounds (${maxRounds}).`,
       );
     }
-    if (existingLoop.baseSha && existingLoop.baseSha !== params.baseSha) {
+    const matchingHeadRound = existingLoop.rounds.find((r) => r.headSha === params.headSha);
+    if (matchingHeadRound && matchingHeadRound.baseSha && matchingHeadRound.baseSha !== params.baseSha) {
       throw new Error(
-        `Journaled review loop baseSha '${existingLoop.baseSha}' disagrees with requested '${params.baseSha}'.`,
+        `Journaled review loop baseSha '${matchingHeadRound.baseSha}' for head '${params.headSha}' disagrees with requested '${params.baseSha}'.`,
       );
+    }
+    if (existingLoop.baseSha && existingLoop.baseSha !== params.baseSha) {
+      if (!params.allowBaseShaAdvance || matchingHeadRound) {
+        throw new Error(
+          `Journaled review loop baseSha '${existingLoop.baseSha}' disagrees with requested '${params.baseSha}'.`,
+        );
+      }
+      const anc = Bun.spawnSync(
+        ["git", "-C", params.repoRoot, "merge-base", "--is-ancestor", existingLoop.baseSha, params.baseSha],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+      if (anc.exitCode !== 0) {
+        throw new Error(
+          `Requested review baseSha '${params.baseSha}' is not a descendant of journaled review baseSha '${existingLoop.baseSha}'.`,
+        );
+      }
     }
     if (existingLoop.stopped) {
       const stop = existingLoop.stopped;

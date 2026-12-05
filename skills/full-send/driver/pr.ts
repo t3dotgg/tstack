@@ -47,17 +47,121 @@ export interface PullRequestInfo {
   readonly body?: string;
 }
 
+export interface GateCheckItem {
+  readonly name: string;
+  readonly status: "PASS" | "FAIL";
+  readonly detail: string;
+}
+
+export interface FetchBaseResult {
+  readonly attempted: boolean;
+  readonly ok: boolean;
+  readonly detail: string;
+}
+
+function normalizeBaseBranchRef(baseBranch: string): string {
+  const trimmed = baseBranch.trim();
+  const stripped = trimmed.replace(/^refs\/heads\//u, "").replace(/^origin\//u, "");
+  if (!stripped || stripped.startsWith("-") || /\s/u.test(stripped)) {
+    throw new Error(`Invalid base branch '${baseBranch}' for git fetch.`);
+  }
+  return stripped;
+}
+
+/**
+ * Fetches `origin/<baseBranch>` into the local checkout's object store and remote-tracking ref
+ * so `scripts/gate` can resolve GitHub's live `baseRefOid` even after other PRs merge into base.
+ * Skips cleanly when the repo has no `origin` remote or (unless `force` is set) when no
+ * `refs/remotes/origin/<baseBranch>` tracking ref exists yet (e.g. local-only synthetic repos).
+ */
+export function fetchOriginBaseBranch(
+  repoRoot: string,
+  baseBranch: string,
+  env?: Record<string, string | undefined>,
+  opts?: { readonly force?: boolean },
+): FetchBaseResult {
+  const cleanBase = normalizeBaseBranchRef(baseBranch);
+  const spawnEnv = env ? { ...process.env, ...env } : process.env;
+  const remoteCheck = Bun.spawnSync(["git", "-C", repoRoot, "remote", "get-url", "origin"], {
+    stdout: "pipe",
+    stderr: "pipe",
+    env: spawnEnv,
+  });
+  if (remoteCheck.exitCode !== 0) {
+    return { attempted: false, ok: true, detail: "no origin remote configured" };
+  }
+  if (!opts?.force) {
+    const trackingCheck = Bun.spawnSync(
+      ["git", "-C", repoRoot, "rev-parse", "--verify", "--quiet", `refs/remotes/origin/${cleanBase}`],
+      { stdout: "pipe", stderr: "pipe", env: spawnEnv },
+    );
+    if (trackingCheck.exitCode !== 0) {
+      return { attempted: false, ok: true, detail: `no origin/${cleanBase} tracking ref configured` };
+    }
+  }
+
+  let lastDetail = "";
+  const refspec = `+refs/heads/${cleanBase}:refs/remotes/origin/${cleanBase}`;
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    const proc = Bun.spawnSync(["git", "-C", repoRoot, "fetch", "--no-tags", "origin", refspec], {
+      stdout: "pipe",
+      stderr: "pipe",
+      env: spawnEnv,
+    });
+    if (proc.exitCode === 0) {
+      return { attempted: true, ok: true, detail: `fetched origin/${cleanBase}` };
+    }
+    lastDetail = (proc.stderr.toString("utf8") || proc.stdout.toString("utf8")).trim() || `exit ${proc.exitCode}`;
+  }
+  return { attempted: true, ok: false, detail: `git fetch origin ${cleanBase} failed: ${lastDetail}` };
+}
+
+/**
+ * Resolves `git merge-base <headSha> origin/<baseBranch>` when available locally, falling back to
+ * `fallbackBaseSha`. After a builder merges updated `origin/<baseBranch>` into the feature branch,
+ * this matches the exact PR merge-base `scripts/gate`'s `pr_scope_base` computes.
+ */
+export function resolveEffectiveDiffBase(
+  repoRoot: string,
+  baseBranch: string,
+  headSha: string,
+  fallbackBaseSha: string,
+  env?: Record<string, string | undefined>,
+): string {
+  const cleanBase = baseBranch.trim().replace(/^refs\/heads\//u, "").replace(/^origin\//u, "");
+  if (!cleanBase || cleanBase.startsWith("-") || !FULL_SHA_RE.test(headSha)) {
+    return fallbackBaseSha;
+  }
+  const proc = Bun.spawnSync(
+    ["git", "-C", repoRoot, "merge-base", headSha, `refs/remotes/origin/${cleanBase}`],
+    {
+      stdout: "pipe",
+      stderr: "pipe",
+      env: env ? { ...process.env, ...env } : process.env,
+    },
+  );
+  if (proc.exitCode === 0) {
+    const mb = proc.stdout.toString("utf8").trim();
+    if (FULL_SHA_RE.test(mb)) {
+      return mb;
+    }
+  }
+  return fallbackBaseSha;
+}
+
 export class MergeOwnerActionError extends Error {
   readonly stopReason: string;
   readonly question: string;
   readonly prNumber: number;
   readonly prUrl?: string;
+  readonly failedChecks?: ReadonlyArray<GateCheckItem>;
 
   constructor(params: {
     readonly stopReason: string;
     readonly question: string;
     readonly prNumber: number;
     readonly prUrl?: string;
+    readonly failedChecks?: ReadonlyArray<GateCheckItem>;
   }) {
     super(params.question);
     this.name = "MergeOwnerActionError";
@@ -65,6 +169,52 @@ export class MergeOwnerActionError extends Error {
     this.question = params.question;
     this.prNumber = params.prNumber;
     this.prUrl = params.prUrl;
+    this.failedChecks = params.failedChecks;
+  }
+}
+
+export class MergeBaseFetchRequiredError extends Error {
+  readonly prNumber: number;
+  readonly detail: string;
+  readonly failedChecks: ReadonlyArray<GateCheckItem>;
+  readonly prUrl?: string;
+
+  constructor(
+    prNumber: number,
+    detail: string,
+    failedChecks: ReadonlyArray<GateCheckItem> = [],
+    prUrl?: string,
+  ) {
+    super(`gate check refused PR #${prNumber} because PR base commit must be fetched: ${detail}`);
+    this.name = "MergeBaseFetchRequiredError";
+    this.prNumber = prNumber;
+    this.detail = detail;
+    this.failedChecks = failedChecks;
+    this.prUrl = prUrl;
+  }
+}
+
+export class MergeBaseUpdateRequiredError extends Error {
+  readonly prNumber: number;
+  readonly mergeState: "BEHIND" | "DIRTY";
+  readonly detail: string;
+  readonly failedChecks: ReadonlyArray<GateCheckItem>;
+  readonly prUrl?: string;
+
+  constructor(
+    prNumber: number,
+    mergeState: "BEHIND" | "DIRTY",
+    detail: string,
+    failedChecks: ReadonlyArray<GateCheckItem> = [],
+    prUrl?: string,
+  ) {
+    super(`gate check refused PR #${prNumber} because mergeStateStatus is ${mergeState}: ${detail}`);
+    this.name = "MergeBaseUpdateRequiredError";
+    this.prNumber = prNumber;
+    this.mergeState = mergeState;
+    this.detail = detail;
+    this.failedChecks = failedChecks;
+    this.prUrl = prUrl;
   }
 }
 
@@ -73,8 +223,15 @@ export class MergeChecksNotReadyError extends Error {
   readonly detail: string;
   readonly checksLine: string;
   readonly isDefinitiveFailure: boolean;
+  readonly failedChecks?: ReadonlyArray<GateCheckItem>;
+  readonly prUrl?: string;
 
-  constructor(prNumber: number, detail: string) {
+  constructor(
+    prNumber: number,
+    detail: string,
+    failedChecks?: ReadonlyArray<GateCheckItem>,
+    prUrl?: string,
+  ) {
     const checksLine =
       detail
         .split(/\r?\n/u)
@@ -86,19 +243,193 @@ export class MergeChecksNotReadyError extends Error {
     this.detail = detail;
     this.checksLine = checksLine;
     this.isDefinitiveFailure = /\bfailing:|required but skipped:/u.test(checksLine);
+    this.failedChecks = failedChecks;
+    this.prUrl = prUrl;
   }
 }
 
 export class MergePrecheckRefusedError extends Error {
   readonly prNumber: number;
   readonly detail: string;
+  readonly failedChecks?: ReadonlyArray<GateCheckItem>;
+  readonly prUrl?: string;
 
-  constructor(prNumber: number, detail: string) {
+  constructor(
+    prNumber: number,
+    detail: string,
+    failedChecks?: ReadonlyArray<GateCheckItem>,
+    prUrl?: string,
+  ) {
     super(`gate merge refused PR #${prNumber} before invoking GitHub merge: ${detail}`);
     this.name = "MergePrecheckRefusedError";
     this.prNumber = prNumber;
     this.detail = detail;
+    this.failedChecks = failedChecks;
+    this.prUrl = prUrl;
   }
+}
+
+export function parseGateCheckJson(stdout: string): ReadonlyArray<GateCheckItem> | undefined {
+  const trimmed = stdout.trim();
+  if (!trimmed) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return undefined;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
+  const checks = (parsed as { checks?: unknown }).checks;
+  if (!Array.isArray(checks)) return undefined;
+  const out: GateCheckItem[] = [];
+  for (const item of checks) {
+    if (typeof item !== "object" || item === null || Array.isArray(item)) continue;
+    const obj = item as Record<string, unknown>;
+    if (
+      typeof obj.name === "string" &&
+      (obj.status === "PASS" || obj.status === "FAIL") &&
+      typeof obj.detail === "string"
+    ) {
+      out.push({ name: obj.name, status: obj.status, detail: obj.detail });
+    }
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+export function parseGateCheckText(output: string): ReadonlyArray<GateCheckItem> {
+  const out: GateCheckItem[] = [];
+  for (const rawLine of output.split(/\r?\n/u)) {
+    const match = /^(PASS|FAIL)\s+([a-z0-9_]+):\s*(.*)$/u.exec(rawLine.trim());
+    if (match) {
+      out.push({
+        status: match[1] as "PASS" | "FAIL",
+        name: match[2]!,
+        detail: match[3]!.trim(),
+      });
+    }
+  }
+  return out;
+}
+
+function formatFailedGateChecks(failed: ReadonlyArray<GateCheckItem>, fallback: string): string {
+  if (failed.length === 0) return fallback.trim() || "gate refused merge";
+  return failed.map((c) => `${c.name}: ${c.detail}`).join("; ");
+}
+
+/**
+ * Single classification rule for every `gate merge` / `gate check --json` refusal.
+ * Routes strictly by structured check `name` so no gate refusal ever escapes to
+ * `unclassified_stage_error`.
+ */
+export function classifyGateRefusal(params: {
+  readonly checks: ReadonlyArray<GateCheckItem>;
+  readonly rawDetail: string;
+  readonly prNumber: number;
+  readonly prUrl?: string;
+  readonly method: MergeMethod;
+}): Error {
+  const { checks, rawDetail, prNumber, prUrl, method } = params;
+  const failed = checks.filter((c) => c.status === "FAIL");
+  const summary = formatFailedGateChecks(failed, rawDetail);
+  const prLabel = prUrl ? `PR #${prNumber} (${prUrl})` : `PR #${prNumber}`;
+  const byName = new Map(failed.map((c) => [c.name, c]));
+
+  // 1. Missing PR base commit locally on sweep / integrity / review -> fetch base and retry once.
+  const fetchCheck = (["sweep", "integrity", "review"] as const)
+    .map((name) => byName.get(name))
+    .find((c) => c !== undefined && c.detail.includes("fetch the PR base"));
+  if (fetchCheck) {
+    return new MergeBaseFetchRequiredError(prNumber, summary, failed, prUrl);
+  }
+
+  // 2. Owner-blocking PR state: missing approval, requested changes, unresolved review threads.
+  const mergeState = byName.get("merge_state");
+  if (mergeState && mergeState.detail.includes("a required approval is missing")) {
+    return new MergeOwnerActionError({
+      stopReason: "approval_required",
+      prNumber,
+      prUrl,
+      failedChecks: failed,
+      question:
+        `${prLabel} is blocked on a required GitHub approval before \`gate merge\` can proceed (${mergeState.detail}). ` +
+        `Approve the PR on GitHub, then run \`fullsend resume <run-id>\`.`,
+    });
+  }
+
+  const reviewsFail = byName.get("reviews");
+  if (reviewsFail) {
+    return new MergeOwnerActionError({
+      stopReason: "merge_blocked_reviews",
+      prNumber,
+      prUrl,
+      failedChecks: failed,
+      question:
+        `${prLabel} cannot merge because GitHub reviews request changes (${reviewsFail.detail}). ` +
+        `Resolve or dismiss the requested changes on GitHub, then run \`fullsend resume <run-id>\`.`,
+    });
+  }
+
+  const threadsFail = byName.get("threads");
+  if (threadsFail) {
+    return new MergeOwnerActionError({
+      stopReason: "merge_unresolved_threads",
+      prNumber,
+      prUrl,
+      failedChecks: failed,
+      question:
+        `${prLabel} cannot merge because review threads are unresolved (${threadsFail.detail}). ` +
+        `Resolve the open review thread(s) on GitHub, then run \`fullsend resume <run-id>\`.`,
+    });
+  }
+
+  // 3. Base drift / merge conflict -> hand off to builder to merge base and re-verify/re-review.
+  if (mergeState) {
+    const stateMatch = /^mergeStateStatus\s+(BEHIND|DIRTY)\b/u.exec(mergeState.detail);
+    if (stateMatch) {
+      return new MergeBaseUpdateRequiredError(
+        prNumber,
+        stateMatch[1] as "BEHIND" | "DIRTY",
+        summary,
+        failed,
+        prUrl,
+      );
+    }
+  }
+
+  // 4. CI checks not ready or failing -> route back through CI wait / failure stop.
+  const checksFail = byName.get("checks");
+  if (checksFail) {
+    return new MergeChecksNotReadyError(prNumber, `FAIL checks: ${checksFail.detail}`, failed, prUrl);
+  }
+
+  // 5. Disallowed merge method when `gate check` passed and `gh pr merge` rejected `--method`.
+  if (
+    failed.length === 0 &&
+    /merge commits? (?:are|is) not allowed|squash merges? (?:are|is) not allowed|rebase merges? (?:are|is) not allowed|method is not allowed|not allowed on this repository/iu.test(
+      rawDetail,
+    )
+  ) {
+    return new MergeOwnerActionError({
+      stopReason: "merge_method_not_allowed",
+      prNumber,
+      prUrl,
+      failedChecks: failed,
+      question:
+        `${prLabel} cannot merge with \`--method ${method}\` because the repository disallows that merge method (${rawDetail.trim()}). ` +
+        `Enable the merge method in repository settings or merge manually, then run \`fullsend resume <run-id>\`.`,
+    });
+  }
+
+  // 6. General fallback: every remaining gate/merge refusal becomes a named owner-action stop.
+  return new MergeOwnerActionError({
+    stopReason: "merge_precheck_refused",
+    prNumber,
+    prUrl,
+    failedChecks: failed,
+    question:
+      `${prLabel} was refused by \`gate merge\` (${summary}). ` +
+      `Resolve the failing gate check(s), then run \`fullsend resume <run-id>\`.`,
+  });
 }
 
 export const PR_READY_MERGE_STATES = new Set(["CLEAN", "UNSTABLE", "HAS_HOOKS"]);
@@ -156,6 +487,7 @@ export interface MergePrInput {
   readonly repo: string;
   readonly prNumber: number;
   readonly headSha: string;
+  readonly baseBranch?: string;
   readonly method?: MergeMethod;
   readonly repoRoot: string;
   readonly priorMergeDispatched?: boolean;
@@ -1382,17 +1714,22 @@ export class GateMergeRunner implements MergeRunner {
   private readonly gatePath: string;
   private readonly pythonBin: string;
   private readonly execCmd: CommandExec;
+  private readonly fetchBase?: (repoRoot: string, baseBranch: string) => FetchBaseResult;
+  readonly usesLiveFetch: boolean;
 
   constructor(opts: {
     readonly prClient: PrClient;
     readonly gatePath?: string;
     readonly pythonBin?: string;
     readonly execCmd?: CommandExec;
+    readonly fetchBase?: (repoRoot: string, baseBranch: string) => FetchBaseResult;
   }) {
     this.prClient = opts.prClient;
     this.gatePath = opts.gatePath?.trim() || defaultGatePath();
     this.pythonBin = opts.pythonBin?.trim() || "python3";
     this.execCmd = opts.execCmd ?? defaultCommandExec;
+    this.fetchBase = opts.fetchBase ?? (opts.execCmd ? undefined : fetchOriginBaseBranch);
+    this.usesLiveFetch = Boolean(this.fetchBase);
   }
 
   async mergePr(input: MergePrInput): Promise<MergePrResult> {
@@ -1442,6 +1779,13 @@ export class GateMergeRunner implements MergeRunner {
       }
     }
 
+    // Fetch origin/<baseBranch> before `gate merge` so GitHub's latest baseRefOid is present locally
+    // when another PR merged into base after this branch was created.
+    const effectiveBaseBranch = input.baseBranch?.trim() || before.baseRefName?.trim();
+    if (effectiveBaseBranch && this.fetchBase) {
+      this.fetchBase(input.repoRoot, effectiveBaseBranch);
+    }
+
     const cmd = [
       this.pythonBin,
       this.gatePath,
@@ -1457,25 +1801,30 @@ export class GateMergeRunner implements MergeRunner {
     const res = await this.execCmd(cmd, input.repoRoot);
     if (res.exitCode !== 0) {
       const detail = [res.stderr.trim(), res.stdout.trim()].filter(Boolean).join("\n");
-      if (detail.includes("a required approval is missing")) {
-        throw new MergeOwnerActionError({
-          stopReason: "approval_required",
-          prNumber: input.prNumber,
-          prUrl: before.url,
-          question:
-            `PR #${input.prNumber} (${before.url}) is blocked on a required GitHub approval before \`gate merge\` can proceed. ` +
-            `Approve the PR on GitHub, then run \`fullsend resume <run-id>\`.`,
-        });
+      const checkCmd = [
+        this.pythonBin,
+        this.gatePath,
+        "check",
+        "--repo",
+        input.repo,
+        "--pr",
+        String(input.prNumber),
+        "--json",
+      ];
+      let checks: ReadonlyArray<GateCheckItem> = [];
+      try {
+        const checkRes = await this.execCmd(checkCmd, input.repoRoot);
+        checks = parseGateCheckJson(checkRes.stdout) ?? parseGateCheckText(detail);
+      } catch {
+        checks = parseGateCheckText(detail);
       }
-      if (/^FAIL checks:/mu.test(detail)) {
-        throw new MergeChecksNotReadyError(input.prNumber, detail);
-      }
-      if (detail.includes("gate: not merging") || /^GATE FAIL$/mu.test(detail)) {
-        throw new MergePrecheckRefusedError(input.prNumber, detail);
-      }
-      throw new Error(
-        `gate merge failed for PR #${input.prNumber} (exit ${res.exitCode}): ${detail}`,
-      );
+      throw classifyGateRefusal({
+        checks,
+        rawDetail: detail,
+        prNumber: input.prNumber,
+        prUrl: before.url,
+        method,
+      });
     }
 
     const after = await this.prClient.getPr({ repo: input.repo, number: input.prNumber });
