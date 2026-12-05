@@ -24,6 +24,7 @@ import {
   type StageStopRecord,
 } from "../journal_events.ts";
 import { FULL_SHA_RE, type ReviewerFinding } from "../schemas.ts";
+import { isTransientStopReason } from "../stop.ts";
 import {
   type EventReducerTable,
   parseGradeConfig,
@@ -51,26 +52,6 @@ export type CoreEventType =
   | "run_completed";
 
 const FIXABLE_STAGES = ["proof", "grade", "sweep", "integrity", "review", "ci_wait", "merge"] as const;
-
-const TRANSIENT_STOP_REASONS = new Set<string>([
-  "stalled_on_approval",
-  "wait_timeout",
-  "checker_runaway",
-  "checker_no_output",
-  "builder_no_output",
-  "checker_cleanup_uncertain",
-  "approval_required",
-  "merge_checks_not_ready",
-  "merge_precheck_refused",
-  "merge_blocked_reviews",
-  "merge_unresolved_threads",
-  "merge_method_not_allowed",
-  "merge_base_update_required",
-  "token_expired",
-  "ci_wait_timeout",
-  "github_api_error",
-  "unclassified_stage_error",
-]);
 
 function recordTokenWarnings(ctx: Parameters<EventReducerTable<CoreEventType>["token_warning_recorded"]>[0], p: Readonly<Record<string, unknown>>): void {
   let addedAny = false;
@@ -474,7 +455,7 @@ export const CORE_REDUCERS: EventReducerTable<CoreEventType> = {
     ctx.runStopped = undefined;
     ctx.stopped = undefined;
 
-    if (entry.stage === "key" && !TRANSIENT_STOP_REASONS.has(stopReason)) {
+    if (entry.stage === "key" && !isTransientStopReason(stopReason)) {
       ctx.keyStage = undefined;
       ctx.completedStages.delete("key");
     }

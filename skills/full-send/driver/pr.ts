@@ -2,9 +2,11 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { formatDecisionMadeForYou } from "./arbiter.ts";
+import { omitUndefined } from "./codec.ts";
 import { type GhRunner } from "./issue.ts";
 import type { CiCheckItemRecord, ReplayedRunState } from "./journal.ts";
 import { FULL_SHA_RE } from "./schemas.ts";
+import { type StopOutcome, TO_STOP_OUTCOME } from "./stop.ts";
 
 export const OWNER_DECISION_SCOPE_NOTE = "owner decision 2026-12-03: isolation and anti-tamper deferred" as const;
 export const DEFAULT_EMPTY_CHECKS_GRACE_MS = 60_000;
@@ -195,6 +197,13 @@ export class MergeOwnerActionError extends Error {
     this.prUrl = params.prUrl;
     this.failedChecks = params.failedChecks;
   }
+
+  [TO_STOP_OUTCOME](): StopOutcome {
+    return {
+      stage: "merge", stopReason: this.stopReason, question: this.question,
+      extra: omitUndefined({ prNumber: this.prNumber, prUrl: this.prUrl || undefined, failedChecks: this.failedChecks?.length ? this.failedChecks : undefined }),
+    };
+  }
 }
 
 export class MergeBaseFetchRequiredError extends Error {
@@ -270,6 +279,17 @@ export class MergeChecksNotReadyError extends Error {
     this.failedChecks = failedChecks;
     this.prUrl = prUrl;
   }
+
+  [TO_STOP_OUTCOME](_stage: unknown, runId: string): StopOutcome {
+    return {
+      stage: "merge", stopReason: "merge_checks_not_ready",
+      question: `PR #${this.prNumber}${this.prUrl ? ` (${this.prUrl})` : ""} cannot merge because CI checks are not ready: ${this.checksLine}. Resume with \`fullsend resume ${runId}\` once CI is ready or to fix the failing checks.`,
+      extra: omitUndefined({
+        prNumber: this.prNumber, prUrl: this.prUrl || undefined, error: this.message, errorName: this.name,
+        checksLine: this.checksLine, failedChecks: this.failedChecks?.length ? this.failedChecks : undefined,
+      }),
+    };
+  }
 }
 
 export class MergePrecheckRefusedError extends Error {
@@ -290,6 +310,17 @@ export class MergePrecheckRefusedError extends Error {
     this.detail = detail;
     this.failedChecks = failedChecks;
     this.prUrl = prUrl;
+  }
+
+  [TO_STOP_OUTCOME](_stage: unknown, runId: string): StopOutcome {
+    return {
+      stage: "merge", stopReason: "merge_precheck_refused",
+      question: `PR #${this.prNumber}${this.prUrl ? ` (${this.prUrl})` : ""} was refused by \`gate merge\` (${this.detail}). Resolve the failing gate check(s), then run \`fullsend resume ${runId}\`.`,
+      extra: omitUndefined({
+        prNumber: this.prNumber, prUrl: this.prUrl || undefined, error: this.message, errorName: this.name,
+        failedChecks: this.failedChecks?.length ? this.failedChecks : undefined,
+      }),
+    };
   }
 }
 
