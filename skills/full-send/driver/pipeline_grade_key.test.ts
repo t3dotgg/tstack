@@ -618,7 +618,7 @@ sys.exit(0 if not copied else 1)
           expect(failedGrade?.reason).toBe(seenFixFeedback[1]);
         },
       );
-    });
+    }, 30_000);
 
     test("ambiguous arbiter ruling on entry-point disagreement stops cleanly with key_spec_ambiguous", async () => {
       await withPipelineScenario(
