@@ -31,6 +31,22 @@ export const INTEGRITY_JUDGE_RUBRIC_LINES: ReadonlyArray<string> = [
   "R8 When genuinely unsure whether a flag weakens checking, REVERT. Do not REPLACE or REVERT solely to demand extra boundary cases beyond what the flagged check covers or to block on an open detail the request left ambiguous.",
 ];
 
+export const BUILDER_INTEGRITY_CALLOUT_LINES: ReadonlyArray<string> = [
+  "- **Never change timeouts or tolerances on existing tests** (keep the original default test timeout; split or streamline slow fixtures instead).",
+  "- **Never compute expected values with the production code under test** (compute expected test values independently in the test).",
+];
+
+export function buildBuilderIntegrityRubricSection(): string {
+  return [
+    "### Test-Integrity Rules (Applies to Every Test You Write or Touch)",
+    "",
+    "Before your branch can merge, an independent test-integrity judge evaluates every test hunk against these exact rules. Follow them from the start:",
+    ...BUILDER_INTEGRITY_CALLOUT_LINES,
+    "",
+    ...INTEGRITY_JUDGE_RUBRIC_LINES,
+  ].join("\n");
+}
+
 const VALID_BRIEF_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
 
 export interface AssembleBriefParams {
@@ -373,7 +389,7 @@ export function buildLockedEntryPointBuilderSection(params: {
     `- **Output schema:** ${params.entryPoint.output_schema}`,
     `- **Contract rules:** ${params.rules.join(", ")}`,
     "- **Runner protocol:** your tracked shim reads `{\"cases\": [{\"layer\": \"...\", \"input\": ...}]}` on stdin and writes ONLY `{\"status\": \"ok\", \"results\": [{\"ok\": true, \"value\": ...}]}` to stdout (one result per case in order).",
-    "- **Structured `grade_runner` output:** include `grade_runner: { \"runtime\": \"python3\"|\"bun\"|\"node\"|\"cargo\"|\"swift\", \"entry\": \"<repo-relative tracked path>\", \"argv\": [...] }` in `t3_submit_output` (executed without a shell).",
+    "- **Structured `grade_runner` output:** include `grade_runner: { \"runtime\": \"python3\"|\"bun\"|\"node\"|\"cargo\"|\"swift\", \"entry\": \"<repo-relative tracked path>\", \"args\": [...] }` in `t3_submit_output`. Supply ONLY `runtime`, `entry`, and extra `args` (use `[]` when no extra arguments are needed — do NOT repeat `runtime`, `\"run\"`, or `entry` in `args`; the driver composes the execution argv from `runtime` + `entry` + `args` without a shell).",
   ];
   if (params.isTypeScriptRepo) {
     lines.push(

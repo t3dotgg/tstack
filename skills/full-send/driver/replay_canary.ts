@@ -549,13 +549,11 @@ export async function runCanaryVariant(
         writeFileSync(ghDbPath, JSON.stringify(db, null, 2), "utf8");
 
         return {
-          head_sha: builtHeadSha,
-          branch: featureBranch,
           claims: ["Added mul operation in calc.py and unit tests in test_calc.py"],
           grade_runner: {
             runtime: "python3",
             entry: "scripts/grade_runner.py",
-            argv: ["scripts/grade_runner.py"],
+            args: [],
           },
         };
       }

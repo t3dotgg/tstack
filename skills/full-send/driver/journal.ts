@@ -646,6 +646,10 @@ export interface PendingFixRecord {
   readonly failingChecks?: ReadonlyArray<string>;
   readonly threadId?: string;
   readonly threadRunId?: string;
+  readonly recoveryPhase?: "initial" | "repair" | "retry";
+  readonly firstThreadId?: string;
+  readonly firstError?: string;
+  readonly lastProgressSeq?: number;
   readonly startedSeq: number;
 }
 
@@ -2091,10 +2095,18 @@ export function replayJournal(journalPath: string): ReplayResult {
       }
       case "pending_fix_progress": {
         if (pendingFix && typeof p.clientRequestId === "string" && pendingFix.clientRequestId === p.clientRequestId) {
+          const phase =
+            p.recoveryPhase === "initial" || p.recoveryPhase === "repair" || p.recoveryPhase === "retry"
+              ? p.recoveryPhase
+              : undefined;
           pendingFix = {
             ...pendingFix,
             ...(typeof p.threadId === "string" && p.threadId ? { threadId: p.threadId } : {}),
             ...(typeof p.threadRunId === "string" && p.threadRunId ? { threadRunId: p.threadRunId } : {}),
+            ...(phase ? { recoveryPhase: phase } : {}),
+            ...(typeof p.firstThreadId === "string" && p.firstThreadId ? { firstThreadId: p.firstThreadId } : {}),
+            ...(typeof p.firstError === "string" && p.firstError ? { firstError: p.firstError } : {}),
+            lastProgressSeq: entry.seq,
           };
         }
         break;
@@ -3072,6 +3084,7 @@ export function replayJournal(journalPath: string): ReplayResult {
             stopReason === "wait_timeout" ||
             stopReason === "checker_runaway" ||
             stopReason === "checker_no_output" ||
+            stopReason === "builder_no_output" ||
             stopReason === "checker_cleanup_uncertain" ||
             stopReason === "approval_required" ||
             stopReason === "merge_checks_not_ready" ||
