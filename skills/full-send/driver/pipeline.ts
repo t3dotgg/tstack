@@ -3157,7 +3157,6 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
               // R-P14 + PY-1 ("code owns the judge's answer shape"): constrain flag_id to an enum of scanned IDs,
               // require rule (R1..R8) and non-empty alternative on REPLACE/REVERT, keep builder claims in separate
               // claim_rulings, and validate inside runChecker BEFORE cleanup so misses route through repair -> retry -> stop.
-              const isReplayingCompletedLegacy = existingIntegrityChecker?.status === "completed";
               const checked = await runChecker({
                 runId,
                 runDir: runPaths.runDir,
@@ -3176,10 +3175,10 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                   expectedFlagIds,
                   includeClaimRulings: true,
                 }),
-                validateOutputOverride: (raw) =>
+                validateOutputOverride: (raw, ctx) =>
                   validateIntegrityJudgeOutput(raw, {
                     expectedFlagIds,
-                    ...(isReplayingCompletedLegacy ? { allowLegacyMissingRuleAndAlternative: true } : {}),
+                    ...(ctx?.replayingCompleted ? { allowLegacyMissingRuleAndAlternative: true } : {}),
                   }),
                 waitPollTimeoutMs: opts.waitPollTimeoutMs,
                 noProgressTimeoutMs: opts.checkerNoProgressTimeoutMs,
