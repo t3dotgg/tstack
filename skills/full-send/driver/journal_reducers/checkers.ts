@@ -85,6 +85,7 @@ function carriedRepairMetadata(prev: CheckerRunRecord | undefined) {
     repairRunId: nonEmpty(prev?.repairRunId),
     repairMessage: nonEmpty(prev?.repairMessage),
     lastAssistantMessage: nonEmpty(prev?.lastAssistantMessage),
+    softCapRequested: prev?.softCapRequested,
   };
 }
 
@@ -145,6 +146,7 @@ function reduceLifecycle<T extends CheckerLifecycleEventType>(
     repairRunId: nonEmpty(str("repairRunId", prev?.repairRunId)),
     repairMessage: nonEmpty(str("repairMessage", prev?.repairMessage)),
     lastAssistantMessage: nonEmpty(str("lastAssistantMessage", prev?.lastAssistantMessage)),
+    softCapRequested: prev?.softCapRequested,
   });
 
   // Preserve own `output` property on `checker_completed` even when `p.output === undefined`.
@@ -181,6 +183,7 @@ export const CHECKER_REDUCERS: EventReducerTable<CheckerJournalEventType> = {
       projectPreserved: prev?.projectPreserved === true ? true : undefined,
       ...carriedRepairMetadata(prev),
       repairBaselinePending: measuredItemCount !== undefined ? false : prev?.repairBaselinePending,
+      softCapRequested: readBool(p.softCapRequested) === true ? true : prev?.softCapRequested,
     });
   },
 
@@ -225,6 +228,7 @@ export const CHECKER_REDUCERS: EventReducerTable<CheckerJournalEventType> = {
       repairRunId: nonEmpty(rawRepairRunId),
       repairMessage: nonEmpty(str("repairMessage", prev?.repairMessage)),
       lastAssistantMessage: nonEmpty(str("lastAssistantMessage", prev?.lastAssistantMessage)),
+      softCapRequested: prev?.softCapRequested,
     });
   },
 
