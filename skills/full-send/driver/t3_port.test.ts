@@ -138,26 +138,25 @@ describe("Step 3: typed T3 port boundary parsers against recorded fixtures", () 
       expect(parsed.thread?.threadId).toBe(String(threadObj.threadId));
       expect(parsed.threadStatus).toBe(String(threadObj.status));
       expect(parsed.pendingRequestCount).toBe(threadObj.pendingRequestCount as number);
-      expect(
-        parsed.items.map((it) => ({
-          itemId: it.itemId,
-          position: it.position,
-          kind: it.kind,
-          role: it.role,
-          text: it.text,
-          status: it.status,
-          requestId: it.requestId,
-        })),
-      ).toEqual(
-        rawItems.map((it) => ({
-          itemId: typeof it.itemId === "string" ? it.itemId : undefined,
-          position: typeof it.position === "number" ? it.position : undefined,
-          kind: typeof it.kind === "string" ? it.kind : undefined,
-          role: typeof it.role === "string" ? it.role : undefined,
-          text: typeof it.text === "string" ? it.text : undefined,
-          status: typeof it.status === "string" ? it.status : undefined,
-          requestId: typeof it.requestId === "string" ? it.requestId : undefined,
-        })),
+      expect(parsed.latestRunId).toBe(typeof threadObj.latestRunId === "string" ? threadObj.latestRunId : undefined);
+      expect(parsed.activeRunId).toBe(typeof threadObj.activeRunId === "string" ? threadObj.activeRunId : undefined);
+      expect(parsed.itemCount).toBe(typeof threadObj.itemCount === "number" ? threadObj.itemCount : undefined);
+      expect(parsed.nextPosition).toBe(typeof sc.nextPosition === "number" ? sc.nextPosition : undefined);
+      expect(parsed.earlierPosition).toBe(typeof sc.earlierPosition === "number" ? sc.earlierPosition : undefined);
+      expect(parsed.items.map(({ raw: _raw, ...rest }) => rest)).toEqual(
+        rawItems.map((it) => {
+          const expected: Record<string, unknown> = {};
+          if (typeof it.itemId === "string") expected.itemId = it.itemId;
+          if (typeof it.runId === "string") expected.runId = it.runId;
+          if (typeof it.position === "number") expected.position = it.position;
+          if (typeof it.type === "string") expected.type = it.type;
+          if (typeof it.status === "string") expected.status = it.status;
+          if (typeof it.title === "string") expected.title = it.title;
+          if (typeof it.text === "string") expected.text = it.text;
+          if (typeof it.textTruncated === "boolean") expected.textTruncated = it.textTruncated;
+          if (typeof it.nextTextOffset === "number") expected.nextTextOffset = it.nextTextOffset;
+          return expected;
+        }),
       );
       expect(parsed.recentRuns).toEqual(
         rawRuns.map((r) => ({
