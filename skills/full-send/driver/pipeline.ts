@@ -145,6 +145,9 @@ import {
 export type PipelineCheckpoint =
   | `before_stage:${JournalStage}`
   | `after_stage:${JournalStage}`
+  | "after_intent:intake"
+  | "after_intent:issue"
+  | "after_intent:preflight"
   | "after_dispatch:issue"
   | "after_created:issue"
   | "after_snapshot:preflight"
@@ -3838,6 +3841,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         await checkpoint("before_stage:intake");
         const tid = `${runId}:intake:1`;
         append("transition_started", "intake", tid, { clientRequestId: `fullsend:${runId}:intake`, attempt: 1 });
+        await checkpoint("after_intent:intake");
         const requestBytes = readFileSync(runPaths.requestPath);
         const actualSha = sha256Bytes(requestBytes);
         if (replay.state.requestSha256 && actualSha !== replay.state.requestSha256) {
@@ -3881,6 +3885,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
             : replay.state.lastIssueProgress;
         if (replay.state.inFlightTransition?.stage !== "issue") {
           append("transition_started", "issue", tid, { clientRequestId: `fullsend:${runId}:issue`, attempt: 1 });
+          await checkpoint("after_intent:issue");
         }
         const requestBytes = readFileSync(runPaths.requestPath);
         const requestSha256 = replay.state.requestSha256 ?? sha256Bytes(requestBytes);
@@ -3949,6 +3954,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         await checkpoint("before_stage:preflight");
         const tid = `${runId}:preflight:1`;
         append("transition_started", "preflight", tid, { clientRequestId: `fullsend:${runId}:preflight`, attempt: 1 });
+        await checkpoint("after_intent:preflight");
         const snapshotAlreadyExists = existsSync(runPaths.lockSnapshotPath);
         const effectiveLockPath = snapshotAlreadyExists
           ? runPaths.lockSnapshotPath

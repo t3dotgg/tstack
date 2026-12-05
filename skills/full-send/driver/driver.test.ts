@@ -6,9 +6,9 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { getRunStatus, initializeRun } from "./driver.ts";
 import { type PipelineCheckpoint, prepareDetachedResume, runPipeline } from "./pipeline.ts";
-import { startFakeT3Server } from "./fake_t3.ts";
+import { DEFAULT_FAKE_CAPABILITIES, startFakeT3Server } from "./fake_t3.ts";
 import { assertCommitLockedGradeResult, type GradeRequest, type GradeResult } from "./grader.ts";
-import { formatRequestIssueTitle, GhIssueFiler, parseGitHubRepoSlug } from "./issue.ts";
+import { GhIssueFiler, parseGitHubRepoSlug } from "./issue.ts";
 import {
   appendJournalEntry,
   canonicalizePath,
@@ -29,6 +29,7 @@ import { getFileModeOctal } from "./t3.ts";
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const FULLSEND_BIN = join(SCRIPT_DIR, "..", "scripts", "fullsend");
 const PIPELINE_MODULE = join(SCRIPT_DIR, "pipeline.ts");
+const T3_MODULE = join(SCRIPT_DIR, "t3.ts");
 const TEST_PROJECT_ID = "proj-test-1";
 
 function expectedSha256(bytes: Uint8Array): string {
@@ -156,23 +157,40 @@ sys.exit(2)
 function createPipelineCheckpointWorkerScript(dir: string): string {
   const scriptPath = join(dir, "pipeline-checkpoint-worker.ts");
   const source = `import { runPipeline } from ${JSON.stringify(PIPELINE_MODULE)};
+import { McpClient } from ${JSON.stringify(T3_MODULE)};
 
 const [runId, stateDir, mcpUrl, token, stopAt] = process.argv.slice(2);
 if (!runId || !stateDir || !mcpUrl || !token || !stopAt) {
   throw new Error("Missing pipeline worker arguments.");
 }
 
-await runPipeline(runId, {
-  stateDir,
-  mcpUrl,
-  token,
-  onCheckpoint: async (point) => {
-    if (point === stopAt) {
-      console.log("READY:" + stopAt);
-      await new Promise(() => {});
-    }
-  },
-});
+if (stopAt === "lost_launch_reply") {
+  const realClient = new McpClient({ mcpUrl, token });
+  await realClient.initialize();
+  const stallingClient = {
+    async callTool(name: string, args: Record<string, unknown>) {
+      const res = await realClient.callTool(name, args);
+      if (name === "t3_thread_launch" && String(args.title ?? "").includes("fullsend-build-")) {
+        console.log("READY:lost_launch_reply");
+        await new Promise(() => {});
+      }
+      return res;
+    },
+  };
+  await runPipeline(runId, { stateDir, client: stallingClient, token });
+} else {
+  await runPipeline(runId, {
+    stateDir,
+    mcpUrl,
+    token,
+    onCheckpoint: async (point) => {
+      if (point === stopAt) {
+        console.log("READY:" + stopAt);
+        await new Promise(() => {});
+      }
+    },
+  });
+}
 `;
   writeFileSync(scriptPath, source, { mode: 0o700 });
   return scriptPath;
@@ -241,6 +259,10 @@ describe("full-send driver, crash recovery, and CLI", () => {
     return (JSON.parse(readFileSync(ghDbPath, "utf8")) as { create_calls: number }).create_calls;
   }
 
+  function readJournalTriples(journalPath: string): Array<string> {
+    return parseJournalFile(journalPath).entries.map((e) => `${e.type}:${e.stage}:${e.transitionId}`);
+  }
+
   async function spawnAndSigkillPipelineAtCheckpoint(opts: {
     readonly runId: string;
     readonly stateDir: string;
@@ -249,7 +271,8 @@ describe("full-send driver, crash recovery, and CLI", () => {
     readonly mcpUrl: string;
     readonly token: string;
     readonly fakeGh: string;
-    readonly stopAt: PipelineCheckpoint;
+    readonly stopAt: PipelineCheckpoint | "lost_launch_reply";
+    readonly beforeKillAssert?: (workerPid: number) => void;
   }): Promise<number> {
     const bunBin = Bun.which("bun")!;
     const child = Bun.spawn(
@@ -268,6 +291,7 @@ describe("full-send driver, crash recovery, and CLI", () => {
       const lockOwner = JSON.parse(readFileSync(opts.lockPath, "utf8")) as { pid: number };
       expect(lockOwner.pid).toBe(workerPid);
       const lockInodeBefore = statSync(opts.lockPath).ino;
+      opts.beforeKillAssert?.(workerPid);
 
       process.kill(workerPid, "SIGKILL");
       await child.exited;
@@ -692,18 +716,121 @@ describe("full-send driver, crash recovery, and CLI", () => {
     };
   }
 
-  test("runPipeline early-stage SIGKILL recovery (intake, issue dispatch/created, preflight/snapshot) with clean and torn tails plus idempotent no-op completed resume", async () => {
-    const checkpoints: ReadonlyArray<PipelineCheckpoint> = [
-      "before_stage:intake",
-      "before_stage:issue",
-      "after_dispatch:issue",
-      "after_created:issue",
-      "before_stage:preflight",
-      "after_snapshot:preflight",
+  test("runPipeline early-stage SIGKILL recovery (intake, issue, preflight + lost builder launch reply) with exact event/prefix/digest checks", async () => {
+    const specs: ReadonlyArray<{
+      readonly cp: PipelineCheckpoint;
+      readonly expectedCreateCallsBeforeKill: number;
+      readonly expectedPreKillTriples: (runId: string, pid: number) => ReadonlyArray<string>;
+    }> = [
+      {
+        cp: "before_stage:intake",
+        expectedCreateCallsBeforeKill: 0,
+        expectedPreKillTriples: (id, pid) => [`run_created:intake:${id}:init`, `worker_started:intake:${id}:worker:${pid}`],
+      },
+      {
+        cp: "after_intent:intake",
+        expectedCreateCallsBeforeKill: 0,
+        expectedPreKillTriples: (id, pid) => [
+          `run_created:intake:${id}:init`,
+          `worker_started:intake:${id}:worker:${pid}`,
+          `transition_started:intake:${id}:intake:1`,
+        ],
+      },
+      {
+        cp: "before_stage:issue",
+        expectedCreateCallsBeforeKill: 0,
+        expectedPreKillTriples: (id, pid) => [
+          `run_created:intake:${id}:init`,
+          `worker_started:intake:${id}:worker:${pid}`,
+          `transition_started:intake:${id}:intake:1`,
+          `transition_completed:intake:${id}:intake:1`,
+        ],
+      },
+      {
+        cp: "after_intent:issue",
+        expectedCreateCallsBeforeKill: 0,
+        expectedPreKillTriples: (id, pid) => [
+          `run_created:intake:${id}:init`,
+          `worker_started:intake:${id}:worker:${pid}`,
+          `transition_started:intake:${id}:intake:1`,
+          `transition_completed:intake:${id}:intake:1`,
+          `transition_started:issue:${id}:issue:1`,
+        ],
+      },
+      {
+        cp: "after_dispatch:issue",
+        expectedCreateCallsBeforeKill: 0,
+        expectedPreKillTriples: (id, pid) => [
+          `run_created:intake:${id}:init`,
+          `worker_started:intake:${id}:worker:${pid}`,
+          `transition_started:intake:${id}:intake:1`,
+          `transition_completed:intake:${id}:intake:1`,
+          `transition_started:issue:${id}:issue:1`,
+          `transition_progress:issue:${id}:issue:1`,
+        ],
+      },
+      {
+        cp: "after_created:issue",
+        expectedCreateCallsBeforeKill: 1,
+        expectedPreKillTriples: (id, pid) => [
+          `run_created:intake:${id}:init`,
+          `worker_started:intake:${id}:worker:${pid}`,
+          `transition_started:intake:${id}:intake:1`,
+          `transition_completed:intake:${id}:intake:1`,
+          `transition_started:issue:${id}:issue:1`,
+          `transition_progress:issue:${id}:issue:1`,
+          `transition_progress:issue:${id}:issue:1`,
+        ],
+      },
+      {
+        cp: "before_stage:preflight",
+        expectedCreateCallsBeforeKill: 1,
+        expectedPreKillTriples: (id, pid) => [
+          `run_created:intake:${id}:init`,
+          `worker_started:intake:${id}:worker:${pid}`,
+          `transition_started:intake:${id}:intake:1`,
+          `transition_completed:intake:${id}:intake:1`,
+          `transition_started:issue:${id}:issue:1`,
+          `transition_progress:issue:${id}:issue:1`,
+          `transition_progress:issue:${id}:issue:1`,
+          `transition_completed:issue:${id}:issue:1`,
+        ],
+      },
+      {
+        cp: "after_intent:preflight",
+        expectedCreateCallsBeforeKill: 1,
+        expectedPreKillTriples: (id, pid) => [
+          `run_created:intake:${id}:init`,
+          `worker_started:intake:${id}:worker:${pid}`,
+          `transition_started:intake:${id}:intake:1`,
+          `transition_completed:intake:${id}:intake:1`,
+          `transition_started:issue:${id}:issue:1`,
+          `transition_progress:issue:${id}:issue:1`,
+          `transition_progress:issue:${id}:issue:1`,
+          `transition_completed:issue:${id}:issue:1`,
+          `transition_started:preflight:${id}:preflight:1`,
+        ],
+      },
+      {
+        cp: "after_snapshot:preflight",
+        expectedCreateCallsBeforeKill: 1,
+        expectedPreKillTriples: (id, pid) => [
+          `run_created:intake:${id}:init`,
+          `worker_started:intake:${id}:worker:${pid}`,
+          `transition_started:intake:${id}:intake:1`,
+          `transition_completed:intake:${id}:intake:1`,
+          `transition_started:issue:${id}:issue:1`,
+          `transition_progress:issue:${id}:issue:1`,
+          `transition_progress:issue:${id}:issue:1`,
+          `transition_completed:issue:${id}:issue:1`,
+          `transition_started:preflight:${id}:preflight:1`,
+        ],
+      },
     ];
+
     for (const torn of [false, true]) {
-      for (const cp of checkpoints) {
-        const caseDir = join(tmpDir, `pipe-sigkill-${cp.replace(":", "-")}-${torn ? "torn" : "clean"}`);
+      for (const spec of specs) {
+        const caseDir = join(tmpDir, `pipe-sigkill-${spec.cp.replace(":", "-")}-${torn ? "torn" : "clean"}`);
         const caseRepo = join(caseDir, "repo");
         const stateDir = join(caseDir, "state");
         const ghDbPath = join(caseDir, "gh-db.json");
@@ -715,15 +842,17 @@ describe("full-send driver, crash recovery, and CLI", () => {
           return r.stdout.toString().trim();
         };
         runGit(["checkout", "-b", "feat/dl1-recovery"]);
-        writeFileSync(join(caseRepo, "README.md"), `# recovered ${cp}\n`);
+        writeFileSync(join(caseRepo, "README.md"), `# recovered ${spec.cp}\n`);
         runGit(["add", "README.md"]);
         runGit(["commit", "-m", "feature commit"]);
         const headSha = runGit(["rev-parse", "HEAD"]);
         const fakeGh = createFakeGhScript(caseDir, ghDbPath);
         const fakeT3 = startFullPipelineT3({ unanimousNoContract: true, reviewBaseSha: caseBase, reviewHeadSha: headSha });
         try {
+          const reqBytes = Buffer.from(`Recover pipeline after SIGKILL at ${spec.cp} (torn=${torn}).\n`, "utf8");
+          const expectedDigest = expectedSha256(reqBytes);
           const init = initializeRun({
-            requestBytes: Buffer.from(`Recover pipeline after SIGKILL at ${cp} (torn=${torn}).\n`, "utf8"),
+            requestBytes: reqBytes,
             repoRoot: caseRepo,
             baseSha: caseBase,
             proofCommands: ["true"],
@@ -731,7 +860,7 @@ describe("full-send driver, crash recovery, and CLI", () => {
             stateDir,
             mcpUrl: fakeT3.mcpUrl,
           });
-          await spawnAndSigkillPipelineAtCheckpoint({
+          const killedPid = await spawnAndSigkillPipelineAtCheckpoint({
             runId: init.runId,
             stateDir,
             journalPath: init.runPaths.journalPath,
@@ -739,8 +868,13 @@ describe("full-send driver, crash recovery, and CLI", () => {
             mcpUrl: fakeT3.mcpUrl,
             token: fakeT3.token,
             fakeGh,
-            stopAt: cp,
+            stopAt: spec.cp,
+            beforeKillAssert: (pid) => {
+              expect(readGhCreateCalls(ghDbPath)).toBe(spec.expectedCreateCallsBeforeKill);
+              expect(readJournalTriples(init.runPaths.journalPath)).toEqual(spec.expectedPreKillTriples(init.runId, pid));
+            },
           });
+          const committedPrefixBytes = readFileSync(init.runPaths.journalPath);
           if (torn) {
             appendFileSync(init.runPaths.journalPath, '{"seq":999,"type":"transition_comp');
           }
@@ -748,14 +882,32 @@ describe("full-send driver, crash recovery, and CLI", () => {
             stateDir,
             mcpUrl: fakeT3.mcpUrl,
             token: fakeT3.token,
-            ...(cp === "after_dispatch:issue" ? { allowIssueRetry: true } : {}),
+            ...(spec.cp === "after_dispatch:issue" ? { allowIssueRetry: true } : {}),
             ...makeCompletePipelineStubOpts(headSha, fakeGh),
           });
           expect(completed.runStopped).toBeUndefined();
           expect(completed.status).toBe("completed");
           expect(completed.pipelineMode).toBe("full");
+          expect(completed.requestSha256).toBe(expectedDigest);
           expect(completed.issue?.number).toBe(41);
+          expect(completed.issue?.bodySha256).toBe(expectedDigest);
+          expect(completed.baseSha).toBe(caseBase);
+          expect(completed.projectId).toBe(TEST_PROJECT_ID);
           expect(readGhCreateCalls(ghDbPath)).toBe(1);
+          expect(readFileSync(init.runPaths.journalPath).subarray(0, committedPrefixBytes.length).equals(committedPrefixBytes)).toBe(true);
+
+          // Pin ordered early-stage completion records (strictly 1 completion & exact transitionId per stage).
+          const entries = parseJournalFile(init.runPaths.journalPath).entries;
+          expect(entries.map((e) => e.seq)).toEqual(entries.map((_, i) => i + 1));
+          const earlyCompletions = entries
+            .filter((e) => e.type === "transition_completed" && (e.stage === "intake" || e.stage === "issue" || e.stage === "preflight"))
+            .map((e) => `${e.stage}:${e.transitionId}`);
+          expect(earlyCompletions).toEqual([
+            `intake:${init.runId}:intake:1`,
+            `issue:${init.runId}:issue:1`,
+            `preflight:${init.runId}:preflight:1`,
+          ]);
+          expect(entries.filter((e) => e.type === "worker_started").map((e) => e.payload.pid)).toEqual([killedPid, process.pid]);
 
           // Second resume of a completed run must be a strict no-op preserving exact journal bytes & side effects.
           const journalBeforeSecond = readFileSync(init.runPaths.journalPath);
@@ -775,45 +927,213 @@ describe("full-send driver, crash recovery, and CLI", () => {
         }
       }
     }
-  }, 30_000);
 
-  test("runPipeline resolves projectId across paginated t3_project_list, refuses missing project before filing, and reconciles ambiguous issue create", async () => {
-    // 1. Page-3 project lookup + missing-project refusal before issue filing.
+    // Lost initial builder t3_thread_launch reply deduplicates via clientRequestId (2 RPCs -> 1 server thread, exact wait target).
     {
-      const caseDir = join(tmpDir, "pipe-paginated-project");
+      const caseDir = join(tmpDir, "pipe-sigkill-lost-builder-launch-reply");
+      const caseRepo = join(caseDir, "repo");
       const stateDir = join(caseDir, "state");
       const ghDbPath = join(caseDir, "gh-db.json");
       mkdirSync(caseDir, { recursive: true });
+      const caseBase = initTempGitRepo(caseRepo);
+      const runGit = (args: string[]) => {
+        const r = Bun.spawnSync(["git", ...args], { cwd: caseRepo, stdout: "pipe", stderr: "pipe" });
+        if (r.exitCode !== 0) throw new Error(r.stderr.toString());
+        return r.stdout.toString().trim();
+      };
+      runGit(["checkout", "-b", "feat/cli-build"]);
+      writeFileSync(join(caseRepo, "README.md"), "# lost launch reply\n");
+      runGit(["add", "README.md"]);
+      runGit(["commit", "-m", "builder commit"]);
+      const headSha = runGit(["rev-parse", "HEAD"]);
       const fakeGh = createFakeGhScript(caseDir, ghDbPath);
-      const fakeT3 = startFullPipelineT3({ projectListPageSize: 1 });
+      const fakeT3 = startFullPipelineT3({ unanimousNoContract: true, reviewBaseSha: caseBase, reviewHeadSha: headSha });
+      try {
+        const reqBytes = Buffer.from("Test builder clientRequestId deduplication on lost launch reply.\n", "utf8");
+        const expectedDigest = expectedSha256(reqBytes);
+        const init = initializeRun({
+          requestBytes: reqBytes,
+          repoRoot: caseRepo,
+          baseSha: caseBase,
+          proofCommands: ["true"],
+          projectId: TEST_PROJECT_ID,
+          stateDir,
+          mcpUrl: fakeT3.mcpUrl,
+        });
+        await spawnAndSigkillPipelineAtCheckpoint({
+          runId: init.runId,
+          stateDir,
+          journalPath: init.runPaths.journalPath,
+          lockPath: init.runPaths.lockPath,
+          mcpUrl: fakeT3.mcpUrl,
+          token: fakeT3.token,
+          fakeGh,
+          stopAt: "lost_launch_reply",
+          beforeKillAssert: () => {
+            const builderThreads = fakeT3.launchedThreads.filter((t) => t.title.includes("fullsend-build-"));
+            expect(builderThreads.length).toBe(1);
+            const state = replayJournal(init.runPaths.journalPath).state;
+            expect(state.inFlightTransition?.stage).toBe("build");
+            expect(state.inFlightTransition?.progress?.threadId).toBeUndefined();
+            expect(state.inFlightTransition?.progress?.threadRunId).toBeUndefined();
+          },
+        });
+        const acceptedBuilderThread = fakeT3.launchedThreads.filter((t) => t.title.includes("fullsend-build-"))[0]!;
+        const stubs = makeCompletePipelineStubOpts(headSha, fakeGh);
+        // Align prClient headRefName with builder's branch (`feat/cli-build`).
+        const cliPr = {
+          number: 78,
+          url: "https://github.com/BrettHamlin/tstack/pull/78",
+          state: "OPEN" as "OPEN" | "MERGED",
+          headSha,
+          headRefName: "feat/cli-build",
+          baseRefName: "main",
+          headRepoOwner: "BrettHamlin",
+          headRepoName: "tstack",
+          body: "",
+          mergeCommitSha: undefined as string | undefined,
+        };
+        let cliPrCreated = 0;
+        const resumed = await runPipeline(init.runId, {
+          stateDir,
+          mcpUrl: fakeT3.mcpUrl,
+          token: fakeT3.token,
+          issueFiler: stubs.issueFiler,
+          prClient: {
+            findExistingPr: async () => (cliPrCreated > 0 ? { ...cliPr } : null),
+            findOpenPrForBranch: async () => (cliPrCreated > 0 && cliPr.state === "OPEN" ? { ...cliPr } : null),
+            createPr: async (input: { body: string }) => {
+              cliPrCreated += 1;
+              cliPr.body = input.body;
+              return { ...cliPr };
+            },
+            updatePr: async (input: { body: string }) => {
+              cliPr.body = input.body;
+              return { ...cliPr };
+            },
+            getPr: async () => ({ ...cliPr }),
+            getCheckRuns: async () => ({
+              headSha,
+              state: "green" as const,
+              checks: [{ name: "gate", status: "COMPLETED", conclusion: "SUCCESS" }],
+              failingChecks: [],
+              summary: "All 1 check(s) green.",
+            }),
+          },
+          mergeRunner: {
+            mergePr: async () => {
+              cliPr.state = "MERGED";
+              cliPr.mergeCommitSha = "b".repeat(40);
+              return { merged: true, mergeCommitSha: "b".repeat(40), method: "merge" as const, alreadyMerged: false };
+            },
+          },
+          fetchBase: stubs.fetchBase,
+          gateRecorder: stubs.gateRecorder,
+          pushBranch: stubs.pushBranch,
+          proofRunner: stubs.proofRunner,
+          integrityScanner: stubs.integrityScanner,
+          ciPollIntervalMs: 0,
+        });
+        expect(resumed.runStopped).toBeUndefined();
+        expect(resumed.status).toBe("completed");
+        expect(resumed.requestSha256).toBe(expectedDigest);
+        expect(resumed.issue?.bodySha256).toBe(expectedDigest);
+        expect(resumed.baseSha).toBe(caseBase);
+        expect(resumed.projectId).toBe(TEST_PROJECT_ID);
+        expect(readGhCreateCalls(ghDbPath)).toBe(1);
+
+        const builderLaunchRpcs = fakeT3.calls.filter(
+          (c) => c.toolName === "t3_thread_launch" && String(c.args.title ?? "").includes("fullsend-build-"),
+        );
+        expect(builderLaunchRpcs.length).toBe(2);
+        expect(builderLaunchRpcs.map((c) => c.args.clientRequestId)).toEqual([
+          `fullsend:${init.runId}:build`,
+          `fullsend:${init.runId}:build`,
+        ]);
+        expect(fakeT3.launchedThreads.filter((t) => t.title.includes("fullsend-build-")).length).toBe(1);
+        const builderWaits = fakeT3.calls.filter(
+          (c) => c.toolName === "t3_thread_wait" && c.args.threadId === acceptedBuilderThread.threadId,
+        );
+        expect(builderWaits.map((c) => ({ threadId: c.args.threadId, runId: c.args.runId, untilOutput: c.args.untilOutput }))).toEqual([
+          { threadId: acceptedBuilderThread.threadId, runId: acceptedBuilderThread.runId, untilOutput: true },
+        ]);
+      } finally {
+        fakeT3.stop();
+      }
+    }
+  }, 45_000);
+
+  test("runPipeline resolves projectId across paginated t3_project_list, refuses missing project/route, and reconciles ambiguous issue create", async () => {
+    // 1. Page-3 project lookup -> SIGKILL after intake -> bare resume routes builder to page-3 projectId + missing-project refusal.
+    {
+      const caseDir = join(tmpDir, "pipe-paginated-project");
+      const caseRepo = join(caseDir, "repo");
+      const stateDir = join(caseDir, "state");
+      const ghDbPath = join(caseDir, "gh-db.json");
+      mkdirSync(caseDir, { recursive: true });
+      const caseBase = initTempGitRepo(caseRepo);
+      const fakeGh = createFakeGhScript(caseDir, ghDbPath);
+      const fakeT3 = startFullPipelineT3({ projectListPageSize: 1, unanimousNoContract: true });
       fakeT3.registerProject({ id: "proj-p1", title: "other-1", workspaceRoot: "/tmp/other-1" });
       fakeT3.registerProject({ id: "proj-p2", title: "other-2", workspaceRoot: "/tmp/other-2" });
-      fakeT3.registerProject({ id: "proj-p3-match", title: "target", workspaceRoot: repoDir });
+      fakeT3.registerProject({ id: "proj-p3-match", title: "target", workspaceRoot: caseRepo });
       try {
         const init = initializeRun({
           requestBytes: Buffer.from("Resolve project on page 3.\n", "utf8"),
-          repoRoot: repoDir,
+          repoRoot: caseRepo,
+          baseSha: caseBase,
           stateDir,
           mcpUrl: fakeT3.mcpUrl,
         });
         expect(init.projectId).toBeUndefined();
-        const stopped = await runPipeline(init.runId, {
+        await spawnAndSigkillPipelineAtCheckpoint({
+          runId: init.runId,
+          stateDir,
+          journalPath: init.runPaths.journalPath,
+          lockPath: init.runPaths.lockPath,
+          mcpUrl: fakeT3.mcpUrl,
+          token: fakeT3.token,
+          fakeGh,
+          stopAt: "after_stage:intake",
+        });
+        const listCalls = fakeT3.calls.filter((c) => c.toolName === "t3_project_list").map((c) => c.args);
+        expect(listCalls).toEqual([{}, { cursor: 1 }, { cursor: 2 }]);
+        expect(replayJournal(init.runPaths.journalPath).state.projectId).toBe("proj-p3-match");
+
+        // Bare resume without projectId launches builder targeting the project discovered on page 3.
+        fakeT3.injectFault("t3_thread_wait", {
+          kind: "on_call",
+          remaining: 10,
+          handler: async (args) => {
+            const bt = fakeT3.launchedThreads.find((t) => t.title.includes("fullsend-build-"));
+            if (bt && args.threadId === bt.threadId) {
+              fakeT3.setThreadState(bt.threadId, { status: "waiting", pendingRequestCount: 1 });
+            }
+          },
+        });
+        const resumed = await runPipeline(init.runId, {
           stateDir,
           mcpUrl: fakeT3.mcpUrl,
           token: fakeT3.token,
           issueFiler: new GhIssueFiler({ ghBin: fakeGh }),
         });
-        expect(stopped.status).toBe("stopped");
-        expect(stopped.projectId).toBe("proj-p3-match");
+        expect(resumed.status).toBe("stopped");
+        expect(resumed.runStopped?.stage).toBe("build");
+        expect(resumed.projectId).toBe("proj-p3-match");
         expect(readGhCreateCalls(ghDbPath)).toBe(1);
+        const builderLaunch = fakeT3.calls.find(
+          (c) => c.toolName === "t3_thread_launch" && String(c.args.title ?? "").includes("fullsend-build-"),
+        );
+        expect(builderLaunch?.args.projectId).toBe("proj-p3-match");
 
-        // Missing project refuses before filing any issue.
+        // Missing project refuses with complete diagnostic for canonical repo and 0 new creates.
         const fakeMissingT3 = startFullPipelineT3({ projectListPageSize: 1 });
         fakeMissingT3.registerProject({ id: "proj-other", title: "other", workspaceRoot: "/tmp/not-this-repo" });
         try {
           const missingInit = initializeRun({
             requestBytes: Buffer.from("Missing project must not file issue.\n", "utf8"),
-            repoRoot: repoDir,
+            repoRoot: caseRepo,
+            baseSha: caseBase,
             stateDir,
             mcpUrl: fakeMissingT3.mcpUrl,
           });
@@ -825,7 +1145,9 @@ describe("full-send driver, crash recovery, and CLI", () => {
           });
           expect(missingRes.status).toBe("stopped");
           expect(missingRes.runStopped?.stage).toBe("intake");
-          expect(missingRes.runStopped?.error).toContain("No T3 project registered for");
+          expect(missingRes.runStopped?.error).toBe(
+            `No T3 project registered for '${canonicalizePath(caseRepo)}'; pass --project-id <id> or register the repo in T3 first.`,
+          );
           expect(readGhCreateCalls(ghDbPath)).toBe(1);
         } finally {
           fakeMissingT3.stop();
@@ -835,7 +1157,7 @@ describe("full-send driver, crash recovery, and CLI", () => {
       }
     }
 
-    // 2. Ambiguous pending issue create refuses duplicate, adopts visible issue, or creates strictly once on explicit retry.
+    // 2. Ambiguous pending issue create refuses duplicate & false-valued CLI retry flags, adopts visible issue, or creates strictly once on explicit retry.
     {
       const caseDir = join(tmpDir, "pipe-ambiguous-issue");
       const stateDir = join(caseDir, "state");
@@ -876,7 +1198,6 @@ describe("full-send driver, crash recovery, and CLI", () => {
         expect(refused.runStopped?.error).toContain("Pending issue creation");
         expect(readGhCreateCalls(ghDbPath)).toBe(0);
 
-        // Explicit CLI --allow-issue-retry creates strictly 1 issue and proceeds to key stage.
         const cliEnv = {
           ...process.env,
           TSTACK_GH: fakeGh,
@@ -884,6 +1205,25 @@ describe("full-send driver, crash recovery, and CLI", () => {
           FULLSEND_MCP_URL: fakeT3.mcpUrl,
           FULLSEND_MCP_TOKEN: fakeT3.token,
         };
+
+        // Negated and explicit-value forms of --allow-issue-retry must NEVER authorize a write.
+        const negRetry = await runCliAsync(["resume", init.runId, "--no-allow-issue-retry", "--json"], cliEnv);
+        expect(negRetry.exitCode).toBe(2);
+        const negStatus = JSON.parse(negRetry.stdout) as ReturnType<typeof getRunStatus>;
+        expect(negStatus.status).toBe("stopped");
+        expect(negStatus.stage).toBe("issue");
+        expect(readGhCreateCalls(ghDbPath)).toBe(0);
+
+        for (const badVal of ["true", "false"] as const) {
+          const badRetry = await runCliAsync(["resume", "--allow-issue-retry", badVal, init.runId], cliEnv);
+          expect(badRetry.exitCode).toBe(1);
+          expect(badRetry.stderr.trim()).toBe(
+            `fullsend: Boolean option '--allow-issue-retry' does not take a value ('${badVal}'); omit the value or use '--no-allow-issue-retry'.`,
+          );
+          expect(readGhCreateCalls(ghDbPath)).toBe(0);
+        }
+
+        // Explicit CLI --allow-issue-retry creates strictly 1 issue and proceeds to key stage.
         const retried = await runCliAsync(["resume", init.runId, "--allow-issue-retry", "--json"], cliEnv);
         expect(retried.exitCode).toBe(2);
         const retriedStatus = JSON.parse(retried.stdout) as ReturnType<typeof getRunStatus>;
@@ -892,7 +1232,7 @@ describe("full-send driver, crash recovery, and CLI", () => {
         expect(retriedStatus.stopReason).toBe("key_spec_ambiguous");
         expect(readGhCreateCalls(ghDbPath)).toBe(1);
 
-        // Adoption path: if the issue already exists on GitHub after after_dispatch:issue, bare resume adopts it with 0 new creates.
+        // Adoption path: seed independently specified title -> bare resume adopts issue 99 with 0 new creates.
         const adoptReqBytes = Buffer.from("Adopt visible issue after dispatch crash.\n", "utf8");
         const adoptInit = initializeRun({
           requestBytes: adoptReqBytes,
@@ -915,7 +1255,7 @@ describe("full-send driver, crash recovery, and CLI", () => {
         db.issues.push({
           number: 99,
           url: "https://github.com/BrettHamlin/tstack/issues/99",
-          title: formatRequestIssueTitle(adoptInit.runId, adoptReqBytes),
+          title: `[fullsend:${adoptInit.runId}] Adopt visible issue after dispatch crash.`,
           body: "Adopt visible issue after dispatch crash.\n",
           createdAt: "2026-12-03T12:00:00Z",
           repo: "BrettHamlin/tstack",
@@ -935,15 +1275,65 @@ describe("full-send driver, crash recovery, and CLI", () => {
         fakeT3.stop();
       }
     }
+
+    // 3. Resume revalidates required provider routes after preflight: removing only arbiter provider refuses with 0 launches.
+    {
+      const caseDir = join(tmpDir, "pipe-missing-route-resume");
+      const stateDir = join(caseDir, "state");
+      const ghDbPath = join(caseDir, "gh-db.json");
+      mkdirSync(caseDir, { recursive: true });
+      const fakeGh = createFakeGhScript(caseDir, ghDbPath);
+      const fakeT3 = startFullPipelineT3();
+      try {
+        const init = initializeRun({
+          requestBytes: Buffer.from("Missing arbiter provider route on resume.\n", "utf8"),
+          repoRoot: repoDir,
+          projectId: TEST_PROJECT_ID,
+          stateDir,
+          mcpUrl: fakeT3.mcpUrl,
+        });
+        await spawnAndSigkillPipelineAtCheckpoint({
+          runId: init.runId,
+          stateDir,
+          journalPath: init.runPaths.journalPath,
+          lockPath: init.runPaths.lockPath,
+          mcpUrl: fakeT3.mcpUrl,
+          token: fakeT3.token,
+          fakeGh,
+          stopAt: "after_stage:preflight",
+        });
+        expect(fakeT3.launchedThreads.length).toBe(0);
+
+        // Remove ONLY the arbiter provider (claudeAgent) from live T3 capabilities before resume.
+        const reducedCaps = {
+          ...DEFAULT_FAKE_CAPABILITIES,
+          providers: DEFAULT_FAKE_CAPABILITIES.providers.filter(
+            (p) => p.driverKind !== "claudeAgent" && p.providerInstanceId !== "claudeAgent",
+          ),
+        };
+        fakeT3.setCapabilities(reducedCaps);
+        const stopped = await runPipeline(init.runId, {
+          stateDir,
+          mcpUrl: fakeT3.mcpUrl,
+          token: fakeT3.token,
+          issueFiler: new GhIssueFiler({ ghBin: fakeGh }),
+        });
+        expect(stopped.status).toBe("stopped");
+        expect(stopped.runStopped?.error).toMatch(/arbiter.*claudeAgent|provider.*claudeAgent/iu);
+        expect(fakeT3.launchedThreads.length).toBe(0);
+      } finally {
+        fakeT3.stop();
+      }
+    }
   });
 
-  test("legacy skeleton journals are rejected without modifying or truncating a single byte", async () => {
+  test("legacy skeleton journals (including torn final records) are rejected without modifying or truncating a single byte", async () => {
     const caseDir = join(tmpDir, "legacy-skeleton-preserved");
     const stateDir = join(caseDir, "state");
     mkdirSync(caseDir, { recursive: true });
     const cliEnv = { ...process.env, FULLSEND_STATE_DIR: stateDir };
 
-    for (const variant of ["in_flight_ready", "completed_ready"] as const) {
+    for (const variant of ["in_flight_ready_torn", "completed_ready"] as const) {
       const legacyId = `fs-legacy-skel-${variant}`;
       const runPaths = resolveRunPaths(stateDir, legacyId);
       mkdirSync(runPaths.runDir, { recursive: true, mode: 0o700 });
@@ -977,7 +1367,10 @@ describe("full-send driver, crash recovery, and CLI", () => {
           payload: variant === "completed_ready" ? {} : { clientRequestId: `fullsend:${legacyId}:ready`, attempt: 1 },
         }),
       ];
-      const rawContent = lines.join("\n") + "\n";
+      const rawContent =
+        lines.join("\n") +
+        "\n" +
+        (variant === "in_flight_ready_torn" ? '{"seq":3,"type":"transition_comp' : "");
       writeFileSync(runPaths.journalPath, rawContent, { mode: 0o600 });
       const beforeBytes = readFileSync(runPaths.journalPath);
 
@@ -997,7 +1390,7 @@ describe("full-send driver, crash recovery, and CLI", () => {
       expect(detachProc.exitCode).toBe(1);
       expect(detachProc.stderr).toMatch(/legacy skeleton.*removed in DL-1/u);
 
-      // Exact bytes on disk must remain 100% untouched.
+      // Exact bytes on disk (including any torn final line) must remain 100% untouched.
       expect(readFileSync(runPaths.journalPath).equals(beforeBytes)).toBe(true);
     }
   });
@@ -1233,6 +1626,7 @@ describe("full-send driver, crash recovery, and CLI", () => {
       const statusBefore = JSON.parse(statusBeforeProc.stdout) as ReturnType<typeof getRunStatus>;
       expect(statusBefore.status).toBe("running");
       expect(statusBefore.pipelineMode).toBe("full");
+      expect(statusBefore.stage).toBe("build");
       expect(statusBefore.completedStages).toEqual(["intake", "issue", "preflight", "key"]);
       expect(statusBefore.activeThreadId).toBe(builderThread.threadId);
       expect(statusBefore.projectId).toBe(TEST_PROJECT_ID);
@@ -1281,19 +1675,23 @@ describe("full-send driver, crash recovery, and CLI", () => {
       expect(statusAfter.workerPid).toBe(resumeProc.pid);
       expect(statusAfter.truncatedTail).toBe(false);
 
-      // Exactly one builder thread launched, and both waits (pre-kill + post-kill) targeted the exact same threadId + runId.
+      // Exactly one builder thread launched (both server-side and launch RPC count), and both waits targeted exact (threadId, runId, untilOutput: true).
       const builderThreadsAfter = fakeT3.launchedThreads.filter((t) => t.title.includes("fullsend-build-"));
       expect(builderThreadsAfter.length).toBe(1);
+      const builderLaunchRpcs = fakeT3.calls.filter(
+        (c) => c.toolName === "t3_thread_launch" && String(c.args.title ?? "").includes("fullsend-build-"),
+      );
+      expect(builderLaunchRpcs.length).toBe(1);
       const builderWaits = fakeT3.calls.filter(
         (c) => c.toolName === "t3_thread_wait" && c.args.threadId === builderThread.threadId,
       );
-      expect(builderWaits.length).toBe(2);
-      for (const w of builderWaits) {
-        expect(w.args.threadId).toBe(builderThread.threadId);
-        expect(w.args.runId).toBe(builderThread.runId);
-      }
+      expect(builderWaits.map((w) => ({ threadId: w.args.threadId, runId: w.args.runId, untilOutput: w.args.untilOutput }))).toEqual([
+        { threadId: builderThread.threadId, runId: builderThread.runId, untilOutput: true },
+        { threadId: builderThread.threadId, runId: builderThread.runId, untilOutput: true },
+      ]);
 
-      // Check journal integrity: committed prefix preserved, contiguous seq 1..N, exact worker PIDs, and strictly 1 completion per stage.
+      // Check journal integrity: committed prefix preserved, contiguous seq 1..N, exact worker PIDs, and exact ordered resumed event/stage/transitionId sequence.
+      const preKillCount = committedPrefixBytes.toString("utf8").trim().split("\n").length;
       const resumedJournalBytes = readFileSync(journalPath);
       expect(resumedJournalBytes.subarray(0, committedPrefixBytes.length).equals(committedPrefixBytes)).toBe(true);
       const parsedEntries = parseJournalFile(journalPath).entries;
@@ -1303,6 +1701,13 @@ describe("full-send driver, crash recovery, and CLI", () => {
       for (const st of ["intake", "issue", "preflight", "key"] as const) {
         expect(parsedEntries.filter((e) => e.type === "transition_completed" && e.stage === st).length).toBe(1);
       }
+      const resumedSuffix = parsedEntries.slice(preKillCount).map((e) => `${e.type}:${e.stage}:${e.transitionId}`);
+      expect(resumedSuffix).toEqual([
+        `worker_started:build:${started.runId}:worker:${resumeProc.pid}`,
+        `transition_started:build:${started.runId}:build:1`,
+        `run_stopped:build:${started.runId}:build:stopped:stalled_on_approval`,
+        `report_emitted:report:${started.runId}:report:stopped`,
+      ]);
 
       const reportProc = await runCliAsync(["report", started.runId, "--json"], cliEnv);
       expect(reportProc.exitCode).toBe(0);
