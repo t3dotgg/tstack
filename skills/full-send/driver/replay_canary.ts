@@ -1,9 +1,11 @@
 #!/usr/bin/env bun
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { startFakeT3Server } from "./fake_t3.ts";
+import { resolveKeytoolPath } from "./grader.ts";
 import { replayJournal, resolveRunPaths } from "./journal.ts";
+import { resolveScanScriptPath } from "./pipeline.ts";
 import type { OrchestratorCapabilities } from "./t3.ts";
 
 export type CanaryVariant = "standard" | "moving_base";
@@ -61,13 +63,17 @@ function loadRecordedCapabilities(): OrchestratorCapabilities {
   return structuredClone(ex.response.structuredContent);
 }
 
-function resolveRealToolPath(envKey: string, defaultRelToHome: string, label: string): string {
-  const fromEnv = process.env[envKey]?.trim();
-  const candidate = fromEnv ? resolve(fromEnv) : join(homedir(), defaultRelToHome);
-  if (!existsSync(candidate)) {
-    throw new Error(`Missing real ${label} at '${candidate}' (set ${envKey} to override).`);
+export function resolveCanaryToolPaths(
+  env: Record<string, string | undefined> = process.env,
+): { readonly keytoolPath: string; readonly scanPath: string } {
+  const keytoolPath = resolveKeytoolPath(undefined, env);
+  const scanPath = resolveScanScriptPath(undefined, env);
+  if (!scanPath || !existsSync(scanPath)) {
+    throw new Error(
+      "Could not locate real test-integrity/scan.py beside full-send or under ~/.claude/skills, ~/.codex/skills, ~/.agents/skills (set TSTACK_TEST_INTEGRITY_SCAN to override).",
+    );
   }
-  return candidate;
+  return { keytoolPath, scanPath };
 }
 
 const INITIAL_CALC_PY = `"""Tiny integer arithmetic module for the full-send replay canary."""
@@ -699,9 +705,9 @@ export async function runCanaryVariant(
 
 export async function runAllCanaryVariants(
   variants: ReadonlyArray<CanaryVariant> = ["standard", "moving_base"],
+  env: Record<string, string | undefined> = process.env,
 ): Promise<CanaryRunReport> {
-  const keytoolPath = resolveRealToolPath("TSTACK_ANSWER_KEY_TOOL", ".claude/skills/answer-key/keytool.py", "keytool.py");
-  const scanPath = resolveRealToolPath("TSTACK_TEST_INTEGRITY_SCAN", ".claude/skills/test-integrity/scan.py", "scan.py");
+  const { keytoolPath, scanPath } = resolveCanaryToolPaths(env);
   const results: CanaryVariantResult[] = [];
   for (const variant of variants) {
     results.push(

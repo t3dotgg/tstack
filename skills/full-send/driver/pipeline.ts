@@ -1010,7 +1010,7 @@ function defaultSweepRunner(ctx: SweepContext): SweepOutput {
   };
 }
 
-function resolveScanScriptPath(
+export function resolveScanScriptPath(
   explicitPath?: string,
   env: Record<string, string | undefined> = process.env,
 ): string | null {
@@ -1405,6 +1405,31 @@ export class ShellGateRecorder implements GateRecorder {
       ctx.repoRoot,
     );
     recorded.push("review");
+
+    // 6. canary (Tier 1 replay canary): automatically record when PR touches driver, gate/scripts, keytool, or scan
+    const canaryDiff = Bun.spawnSync(
+      ["git", "-C", ctx.repoRoot, "diff", "--no-relative", "--no-renames", "--name-only", "-z", approvedBaseSha, ctx.headSha],
+      { stdout: "pipe", stderr: "pipe", env: this.env },
+    );
+    if (canaryDiff.exitCode !== 0) {
+      throw new Error(
+        `Cannot determine canary scope on ${ctx.headSha}: git diff failed: ${canaryDiff.stderr.toString("utf8").trim()}`,
+      );
+    }
+    const canaryScopePrefixes = [
+      "skills/full-send/driver/",
+      "skills/full-send/scripts/",
+      "skills/answer-key/",
+      "skills/test-integrity/",
+    ];
+    const touchedCanaryPaths = canaryDiff.stdout
+      .toString("utf8")
+      .split("\0")
+      .filter((p) => p.length > 0 && canaryScopePrefixes.some((prefix) => p.startsWith(prefix)));
+    if (touchedCanaryPaths.length > 0) {
+      this.runGate(["record", "canary"], ctx.repoRoot);
+      recorded.push("canary");
+    }
 
     return recorded;
   }

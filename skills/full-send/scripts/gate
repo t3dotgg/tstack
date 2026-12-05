@@ -1104,7 +1104,7 @@ def may_have_canary_scope(root: Path) -> bool:
 
 
 def canary_scope_touched(base: str, head: str) -> list[str]:
-    proc = run(['git', 'diff', '--name-only', '-z', base, head])
+    proc = run(['git', 'diff', '--no-relative', '--no-renames', '--name-only', '-z', base, head])
     if proc.returncode != 0:
         raise RuntimeError(f'git diff --name-only failed: {proc.stderr.strip()}')
     paths = [p for p in proc.stdout.split('\x00') if p]
