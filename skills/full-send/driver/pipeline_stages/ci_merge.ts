@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { writeSharedContractBrief } from "../brief.ts";
+import { writeRunnerProtocolFrame, writeSharedContractBrief } from "../brief.ts";
 import { reconcileAllPendingCappedCheckers } from "../checker.ts";
 import { applyCheckFailure } from "../check_loop.ts";
 import { receiptScopeKey, type ReplayedRunState, replayJournal } from "../journal.ts";
@@ -690,16 +690,20 @@ export const ciMergeStage: PipelineStage = {
               const { preflight } = await ensureMcp("merge");
               const latestState = replayJournal(runPaths.journalPath).state;
               const existingSharedBrief = join(runPaths.runDir, "shared-brief.md");
-              const sharedFiles = latestState.keyStage?.lockedSpec
-                ? [
-                    existsSync(existingSharedBrief)
-                      ? existingSharedBrief
-                      : writeSharedContractBrief(runPaths.runDir, {
-                          ...latestState.keyStage.lockedSpec,
-                          includeProtocolSnippet: false,
-                        }),
-                  ]
-                : undefined;
+              const sharedFiles = [
+                // R-P22: the canonical runner-protocol frame is shared on every oracle grade.
+                writeRunnerProtocolFrame(runPaths.runDir),
+                ...(latestState.keyStage?.lockedSpec
+                  ? [
+                      existsSync(existingSharedBrief)
+                        ? existingSharedBrief
+                        : writeSharedContractBrief(runPaths.runDir, {
+                            ...latestState.keyStage.lockedSpec,
+                            includeProtocolSnippet: false,
+                          }),
+                    ]
+                  : []),
+              ];
               const recordCtx: GateRecordContext = {
                 runId,
                 repoRoot,
@@ -709,7 +713,7 @@ export const ciMergeStage: PipelineStage = {
                 headSha: currentHeadSha,
                 prNumber: prRec.number,
                 requestPath: runPaths.requestPath,
-                ...(sharedFiles ? { sharedFiles } : {}),
+                sharedFiles,
                 lock: preflight.lock!,
                 state: latestState,
               };

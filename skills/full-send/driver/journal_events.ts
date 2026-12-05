@@ -534,6 +534,8 @@ export interface GradeRecordedPayload {
   readonly canaryLeaked?: boolean;
   readonly receiptPath?: string;
   readonly reason?: string;
+  /** R-P22: set when keytool's copy check refused to score the commit; names each flagged file and oracle. */
+  readonly copyMatches?: ReadonlyArray<{ readonly candidate: string; readonly oracle: string; readonly exactRun: number; readonly normRun: number }>;
 }
 
 export interface GradeRunRecord extends Omit<GradeRecordedPayload, "failedRuleIds">, RecordedStamp {

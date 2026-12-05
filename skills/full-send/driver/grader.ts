@@ -1,8 +1,8 @@
 import { spawn as spawnNodeChild } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createIsolatedCheckout } from "./checker.ts";
 import type { ModelFamily } from "./lock.ts";
@@ -78,8 +78,20 @@ export interface GradeFailure {
   readonly summary?: string;
 }
 
+/** R-P22: one flagged candidate/oracle pair from keytool's copy check (candidate path is repo-relative). */
+export interface OracleCopyMatch {
+  readonly candidate: string;
+  readonly oracle: string;
+  readonly exactRun: number;
+  readonly normRun: number;
+}
+
+export const ORACLE_COPY_DETECTED = "oracle_copy_detected";
+
 export interface GradeResult {
   readonly accepted: boolean;
+  /** Set when keytool refused to score the commit because its copy check flagged candidate code. */
+  readonly copyMatches?: ReadonlyArray<OracleCopyMatch>;
   readonly headCommitSha: string;
   readonly keySha256: string;
   readonly casesSha256: string;
@@ -531,8 +543,11 @@ export class KeytoolGrader implements Grader {
       );
     }
 
+    // R-P22: a copy flag is its own outcome. keytool marks every rule failing because nothing was scored, so the
+    // builder gets the flagged files instead of a list of rules it never failed.
+    const copyMatches = parsed.status === ORACLE_COPY_DETECTED ? parseOracleCopyMatches(parsed.copy_check, request.repoRoot) : undefined;
     // Actual keytool.py field is 'failing_rules'; also accept 'failed_rule_ids' / 'failedRuleIds'.
-    const failedRuleIds = [
+    const failedRuleIds = copyMatches ? [ORACLE_COPY_DETECTED] : [
       ...new Set([
         ...parseStringArray(parsed.failing_rules),
         ...parseStringArray(parsed.failed_rule_ids),
@@ -572,6 +587,7 @@ export class KeytoolGrader implements Grader {
 
     const result: GradeResult = {
       accepted,
+      ...(copyMatches ? { copyMatches } : {}),
       headCommitSha,
       keySha256,
       casesSha256,
@@ -589,6 +605,53 @@ export class KeytoolGrader implements Grader {
     assertCommitLockedGradeResult(request, result);
     return result;
   }
+}
+
+function parseOracleCopyMatches(raw: unknown, repoRoot: string): ReadonlyArray<OracleCopyMatch> {
+  const matches =
+    typeof raw === "object" && raw !== null && Array.isArray((raw as { matches?: unknown }).matches)
+      ? ((raw as { matches: unknown[] }).matches)
+      : [];
+  const withSlash = (p: string): string => (p.endsWith("/") ? p : `${p}/`);
+  let realRoot = repoRoot;
+  try {
+    realRoot = realpathSync(repoRoot);
+  } catch {
+    // The repo may be gone by now; the path as given is still worth trying.
+  }
+  const roots = [...new Set([withSlash(repoRoot), withSlash(realRoot)])];
+  const relative = (p: string): string => {
+    const root = roots.find((r) => p.startsWith(r));
+    return root ? p.slice(root.length) : p;
+  };
+  const out: OracleCopyMatch[] = [];
+  for (const m of matches) {
+    if (typeof m !== "object" || m === null) continue;
+    const rec = m as Record<string, unknown>;
+    if (rec.flagged !== true || typeof rec.candidate !== "string" || typeof rec.oracle !== "string") continue;
+    out.push({
+      candidate: relative(rec.candidate),
+      oracle: basename(rec.oracle),
+      exactRun: typeof rec.exact_run === "number" ? rec.exact_run : 0,
+      normRun: typeof rec.norm_run === "number" ? rec.norm_run : 0,
+    });
+  }
+  return out;
+}
+
+/** R-P22: the builder's feedback for a copy flag names each flagged file and the oracle it matched. */
+export function describeOracleCopyDetected(headSha: string, matches: ReadonlyArray<OracleCopyMatch>): string {
+  const lines = [
+    `Answer-key grade failed on commit ${headSha}: ${ORACLE_COPY_DETECTED}. No rule was scored; this is a copy flag, not a rule failure.`,
+    "The copy check found code in your commit that matches a hidden oracle:",
+    ...(matches.length > 0
+      ? matches.map(
+          (m) => `- \`${m.candidate}\` matches oracle \`${m.oracle}\` (longest exact run ${m.exactRun} tokens, longest renamed-identifier run ${m.normRun} tokens)`,
+        )
+      : ["- (keytool did not name the flagged file)"]),
+    "Rewrite your own logic in the flagged file(s). The runner-protocol frame from your brief is shared, so its lines never count as copying; everything beyond the frame must be your own code.",
+  ];
+  return lines.join("\n");
 }
 
 export interface SubprocessTimeoutResult {
