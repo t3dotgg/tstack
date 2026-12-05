@@ -66,14 +66,14 @@ function loadRecordedCapabilities(): OrchestratorCapabilities {
 export function resolveCanaryToolPaths(
   env: Record<string, string | undefined> = process.env,
 ): { readonly keytoolPath: string; readonly scanPath: string } {
-  const keytoolPath = resolveKeytoolPath(undefined, env);
+  const keytoolPath = resolve(resolveKeytoolPath(undefined, env));
   const scanPath = resolveScanScriptPath(undefined, env);
   if (!scanPath || !existsSync(scanPath)) {
     throw new Error(
       "Could not locate real test-integrity/scan.py beside full-send or under ~/.claude/skills, ~/.codex/skills, ~/.agents/skills (set TSTACK_TEST_INTEGRITY_SCAN to override).",
     );
   }
-  return { keytoolPath, scanPath };
+  return { keytoolPath, scanPath: resolve(scanPath) };
 }
 
 const INITIAL_CALC_PY = `"""Tiny integer arithmetic module for the full-send replay canary."""

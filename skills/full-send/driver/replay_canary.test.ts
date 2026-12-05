@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { startFakeT3Server } from "./fake_t3.ts";
 import { initializeRun } from "./driver.ts";
 import { runPipeline, ShellGateRecorder } from "./pipeline.ts";
@@ -46,6 +46,19 @@ describe("Tier 1 deterministic replay canary", () => {
       const resolved = resolveCanaryToolPaths({ HOME: fakeHome });
       expect(resolved.keytoolPath).toBe(kt);
       expect(resolved.scanPath).toBe(sc);
+
+      // Relative env overrides must be resolved to absolute paths so fullsend running in temp checkouts finds them.
+      const relKt = relative(process.cwd(), kt);
+      const relSc = relative(process.cwd(), sc);
+      const resolvedRel = resolveCanaryToolPaths({
+        HOME: fakeHome,
+        TSTACK_ANSWER_KEY_TOOL: relKt,
+        TSTACK_TEST_INTEGRITY_SCAN: relSc,
+      });
+      expect(isAbsolute(resolvedRel.keytoolPath)).toBe(true);
+      expect(isAbsolute(resolvedRel.scanPath)).toBe(true);
+      expect(resolvedRel.keytoolPath).toBe(kt);
+      expect(resolvedRel.scanPath).toBe(sc);
     } finally {
       rmSync(fakeHome, { recursive: true, force: true });
     }

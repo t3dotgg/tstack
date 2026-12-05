@@ -2513,25 +2513,37 @@ class GateTests(unittest.TestCase):
         self.assertEqual(Path(recorded_env['keytool']).resolve(), kt_file.resolve())
         self.assertEqual(Path(recorded_env['scan']).resolve(), sc_file.resolve())
 
-        # 6. `diff.relative=true` from a subdirectory AND renaming a scoped file out of scope still require canary
-        #    and block BOTH `gate check` and `gate merge` without a valid receipt.
-        subprocess.run(['git', '-C', str(f.work), 'config', 'diff.relative', 'true'], check=True)
-        subprocess.run(['git', '-C', str(f.work), 'mv', 'skills/full-send/driver/driver.ts', 'moved_out.ts'], check=True)
-        subprocess.run(['git', '-C', str(f.work), 'commit', '-qm', 'rename driver out of scope'], check=True)
-        subprocess.run(['git', '-C', str(f.work), 'push', '-q'], check=True)
-        (f.gh_dir / 'merged.txt').unlink(missing_ok=True)
-        f.set_github()
-        f.record_all()
+        # 6. Fresh PR whose SOLE scoped change is renaming an unchanged driver file out of scope,
+        #    with diff.renames=true and diff.relative=true, checked/merged from a subdirectory.
+        f2 = self.world('-rename')
+        subprocess.run(['git', '-C', str(f2.work), 'checkout', '-q', 'main'], check=True)
+        (f2.work / 'skills' / 'full-send' / 'driver').mkdir(parents=True, exist_ok=True)
+        (f2.work / 'skills' / 'full-send' / 'driver' / 'driver.ts').write_text('export const v = 0;\n')
+        (f2.work / 'sub').mkdir(exist_ok=True)
+        (f2.work / 'sub' / 'keep.txt').write_text('keep\n')
+        subprocess.run(['git', '-C', str(f2.work), 'add', 'skills', 'sub'], check=True)
+        subprocess.run(['git', '-C', str(f2.work), 'commit', '-qm', 'add driver and sub on main'], check=True)
+        subprocess.run(['git', '-C', str(f2.work), 'push', '-q', 'origin', 'main'], check=True)
+        subprocess.run(['git', '-C', str(f2.work), 'checkout', '-q', 'feature'], check=True)
+        subprocess.run(['git', '-C', str(f2.work), 'rebase', '-q', 'main'], check=True)
+        subprocess.run(['git', '-C', str(f2.work), 'config', 'diff.renames', 'true'], check=True)
+        subprocess.run(['git', '-C', str(f2.work), 'config', 'diff.relative', 'true'], check=True)
+        subprocess.run(['git', '-C', str(f2.work), 'mv', 'skills/full-send/driver/driver.ts', 'moved_out.ts'], check=True)
+        subprocess.run(['git', '-C', str(f2.work), 'commit', '-qm', 'rename driver out of scope'], check=True)
+        subprocess.run(['git', '-C', str(f2.work), 'push', '-qf', 'origin', 'feature'], check=True)
+        f2.set_github()
+        f2.record_all()
 
-        sub_cwd = f.work / 'skills' / 'answer-key'
-        chk_rename = f.gate('check', '--repo', 'owner/app', '--pr', '7', '--json', cwd=sub_cwd)
+        sub_cwd = f2.work / 'sub'
+        chk_rename = f2.gate('check', '--repo', 'owner/app', '--pr', '7', '--json', cwd=sub_cwd)
         self.assertEqual(chk_rename.returncode, 1, chk_rename.stdout + chk_rename.stderr)
         checks_rename = {c['name']: (c['status'], c['detail']) for c in json.loads(chk_rename.stdout)['checks']}
         self.assertEqual(checks_rename['canary'][0], 'FAIL', checks_rename)
-        merge_rename = f.gate('merge', '--repo', 'owner/app', '--pr', '7', '--method', 'merge', cwd=sub_cwd)
+        self.assertIn('no replay canary receipt', checks_rename['canary'][1])
+        merge_rename = f2.gate('merge', '--repo', 'owner/app', '--pr', '7', '--method', 'merge', cwd=sub_cwd)
         self.assertEqual(merge_rename.returncode, 1, merge_rename.stdout + merge_rename.stderr)
         self.assertIn('FAIL canary:', merge_rename.stdout)
-        self.assertFalse((f.gh_dir / 'merged.txt').exists())
+        self.assertFalse((f2.gh_dir / 'merged.txt').exists())
 
 
 if __name__ == '__main__':
