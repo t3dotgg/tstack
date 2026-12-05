@@ -2349,10 +2349,12 @@ class GateTests(unittest.TestCase):
         self.assertEqual(bad_arr.returncode, 1, bad_arr.stdout + bad_arr.stderr)
         self.assertIn('does not match the exact rule set', bad_arr.stderr)
 
-        # Add 3 more TS tests covering @effect/vitest `it.effect(...)`, aliased imports, and a >4-hop modifier alias chain
-        # (total 1 journey + 5 tests) -> exceeds Tier L (1 + 4)!
+        # Add 3 more TS tests covering @effect/vitest `it.effect(...)`, aliased imports, a >4-hop modifier alias chain,
+        # and namespace imports `import * as spec from "bun:test"; spec.test(...)` (total 1 journey + 5 tests) ->
+        # exceeds Tier L (1 + 4)!
         (f.work / 'extra.test.ts').write_text(
             'import { it as effIt, test as aliasedTest } from "@effect/vitest";\n'
+            'import * as spec from "bun:test";\n'
             'const a1 = aliasedTest.concurrent;\n'
             'const a2 = a1;\n'
             'const a3 = a2;\n'
@@ -2360,10 +2362,10 @@ class GateTests(unittest.TestCase):
             'const a5 = a4;\n'
             'a5("ts aliased one", () => {});\n'
             'effIt.effect("ts effect two", () => {});\n'
-            'it.effect("ts effect three", () => {});\n'
+            'spec.test("ts ns three", () => {});\n'
         )
         git(f.work, 'add', 'extra.test.ts')
-        git(f.work, 'commit', '-qm', 'add 3 more ts tests including aliases')
+        git(f.work, 'commit', '-qm', 'add 3 more ts tests including aliases and namespace import')
         git(f.work, 'push', '-qf', 'origin', 'feature')
         f.set_github()
         env_l = self._record_graded_all(f, [f'R{i}' for i in range(1, 10)])
@@ -2374,6 +2376,36 @@ class GateTests(unittest.TestCase):
         self.assertIn('over test budget for tier L (9 rule(s), cap 1 journey + 4 test(s))', checks_l_over['test_budget'][1])
         self.assertIn('tests 5 > 4', checks_l_over['test_budget'][1])
         self.assertIn('extra.test.ts::ts aliased one', checks_l_over['test_budget'][1])
+        self.assertIn('extra.test.ts::ts ns three', checks_l_over['test_budget'][1])
+
+        # Generator redraw uses keytool's pinned UTC environment even when the caller has TZ=America/New_York.
+        tz_gen = f.root / 'tz_gen.py'
+        tz_gen.write_text(
+            'import json, os, sys\n'
+            'print(json.dumps({"cases": [{"layer": "core", "rule": "R1", "input": {"tz": os.environ.get("TZ", "")}}]}))\n'
+        )
+        tz_kt = f.root / 'tz_kt.py'
+        tz_kt.write_text(
+            f'#!{sys.executable}\nimport hashlib, json, os, shlex, subprocess, sys\n'
+            'args = sys.argv[1:]\n'
+            'gen = args[args.index("--input-gen") + 1]\n'
+            'env = dict(os.environ); env["TZ"] = "UTC"\n'
+            'drawn = json.loads(subprocess.check_output([*shlex.split(gen), "--seed", "s1", "--attempt", "1"], text=True, env=env))\n'
+            'canon = lambda o: json.dumps(o, sort_keys=True, separators=(",", ":"))\n'
+            'digest = hashlib.sha256(canon(sorted([(c["layer"], c["rule"], canon(c["input"])) for c in drawn["cases"]])).encode()).hexdigest()\n'
+            f'print(json.dumps({{"accepted": True, "commit_sha": {f.head()!r}, "draw_seed": "s1", "attempt": 1, "inputs_sha256": digest, "failing_rules": []}}))\n'
+        )
+        tz_kt.chmod(0o755)
+        tz_env = {**f.env(), 'TZ': 'America/New_York', 'TSTACK_ANSWER_KEY_TOOL': str(tz_kt)}
+        tz_rec = f.gate(
+            'record', 'answer-key', '--grade-mode', 'oracle-grade',
+            '--oracle-a', 'echo oa', '--model-a', 'gpt-6.2-sol',
+            '--oracle-b', 'echo ob', '--model-b', 'gemini-4-neon',
+            '--runner', 'echo cand', '--input-gen', f'{sys.executable} {tz_gen}',
+            '--require-rules', 'R1',
+            env=tz_env,
+        )
+        self.assertEqual(tz_rec.returncode, 0, tz_rec.stdout + tz_rec.stderr)
 
         # Pure rename of existing test_app.py (keeping its existing test_add intact while putting the 2 new Python tests
         # in test_new.py, plus 2 in extra.test.ts -> 4 total) must NOT double-charge test_add;
@@ -2534,11 +2566,17 @@ class GateTests(unittest.TestCase):
         )
         self.assertEqual(' '.join(spliced.split()), expected_spliced)
 
-        # Runner identity parser: rejects a pytest failure from another directory with the same filename/class/method,
-        # and accepts Python 3.9's `meth (mod.Cls) ... ok` format alongside Python 3.10+.
+        # Runner identity parser: strict path/package/suite/module identity across pytest, unittest discover,
+        # Go packages, Bun suites/duplicates, and Cargo module/target headers.
         self.assertIsNotNone(
             gate_mod._verify_runner_test_outcome(
                 b'other/test_math.py::TestMath::test_add FAILED [100%]\n',
+                'tests/test_math.py', 'TestMath.test_add', 'fail',
+            )
+        )
+        self.assertIsNotNone(
+            gate_mod._verify_runner_test_outcome(
+                b'.tests/test_math.py::TestMath::test_add FAILED [100%]\n',
                 'tests/test_math.py', 'TestMath.test_add', 'fail',
             )
         )
@@ -2553,6 +2591,67 @@ class GateTests(unittest.TestCase):
                 b'test_feature_commutes (test_app.T) ... ok\n',
                 'test_app.py', 'T.test_feature_commutes', 'pass',
             )
+        )
+        disc_cmd = [sys.executable, '-m', 'unittest', 'discover', '-s', 'tests', '-v']
+        self.assertIsNone(
+            gate_mod._verify_runner_test_outcome(
+                b'test_add (test_math.TestMath) ... ok\n',
+                'tests/test_math.py', 'TestMath.test_add', 'pass',
+                command=disc_cmd,
+            )
+        )
+        self.assertIsNotNone(
+            gate_mod._verify_runner_test_outcome(
+                b'test_add (test_math.TestMath) ... ok\n',
+                'other/test_math.py', 'TestMath.test_add', 'pass',
+                command=disc_cmd,
+            )
+        )
+        # Go package binding: alpha failure must NOT exempt beta/total_test.go::TestTotal.
+        go_wt = f.root / 'go_wt'
+        (go_wt / 'alpha').mkdir(parents=True)
+        (go_wt / 'beta').mkdir(parents=True)
+        (go_wt / 'go.mod').write_text('module example.com/mod\n\ngo 1.22\n')
+        alpha_fail = b'=== RUN   TestTotal\n--- FAIL: TestTotal (0.00s)\nFAIL\nFAIL\texample.com/mod/alpha\t0.002s\n'
+        beta_fail = b'=== RUN   TestTotal\n--- FAIL: TestTotal (0.00s)\nFAIL\nFAIL\texample.com/mod/beta\t0.002s\n'
+        self.assertIsNotNone(
+            gate_mod._verify_runner_test_outcome(alpha_fail, 'beta/total_test.go', 'TestTotal', 'fail', worktree=go_wt)
+        )
+        self.assertIsNone(
+            gate_mod._verify_runner_test_outcome(beta_fail, 'beta/total_test.go', 'TestTotal', 'fail', worktree=go_wt)
+        )
+        # Bun suite qualification + duplicate refusal.
+        bun_src = (
+            'import { describe, test } from "bun:test";\n'
+            'describe("alpha", () => { test("computes total", () => {}); });\n'
+            'describe("beta", () => { test("computes total", () => {}); });\n'
+        )
+        self.assertEqual(
+            gate_mod._extract_js_ts_tests(bun_src),
+            ['alpha > computes total', 'beta > computes total'],
+        )
+        bun_alpha_pass = b'math.test.ts:\n\xe2\x9c\x93 alpha > computes total [0.10ms]\n'
+        self.assertIsNotNone(
+            gate_mod._verify_runner_test_outcome(bun_alpha_pass, 'math.test.ts', 'beta > computes total', 'pass')
+        )
+        self.assertIsNone(
+            gate_mod._verify_runner_test_outcome(bun_alpha_pass, 'math.test.ts', 'alpha > computes total', 'pass')
+        )
+        self.assertIsNotNone(
+            gate_mod._verify_runner_test_outcome(bun_alpha_pass, 'math.test.ts', 'alpha > computes total#2', 'pass')
+        )
+        # Cargo module & target binding: other module's same leaf name must NOT match `tests::bug`.
+        rs_wt = f.root / 'rs_wt'
+        (rs_wt / 'src').mkdir(parents=True)
+        (rs_wt / 'Cargo.toml').write_text('[package]\nname = "demo"\nversion = "0.1.0"\n')
+        self.assertEqual(gate_mod._extract_rust_tests(head_rs), ['feature::tests::old', 'feature::tests::bug'])
+        cargo_other = b'     Running unittests src/lib.rs (target/debug/deps/demo-1234abcd)\n\nrunning 1 test\ntest other::bug ... FAILED\n'
+        cargo_exact = b'     Running unittests src/lib.rs (target/debug/deps/demo-1234abcd)\n\nrunning 1 test\ntest feature::tests::bug ... FAILED\n'
+        self.assertIsNotNone(
+            gate_mod._verify_runner_test_outcome(cargo_other, 'src/lib.rs', 'feature::tests::bug', 'fail', worktree=rs_wt)
+        )
+        self.assertIsNone(
+            gate_mod._verify_runner_test_outcome(cargo_exact, 'src/lib.rs', 'feature::tests::bug', 'fail', worktree=rs_wt)
         )
 
         # 6. Mechanically verify both real bug-fix tests (`T.test_bugfix_rejects_none` and `Other.test_feature_commutes`)

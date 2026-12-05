@@ -1775,6 +1775,13 @@ JS_TEST_MODIFIERS = {
     'only', 'skip', 'todo', 'concurrent', 'failing', 'fails', 'serial', 'each', 'runIf', 'skipIf',
     'effect', 'live', 'scoped', 'scopedLive', 'flakyTest', 'prop', 'layer',
 }
+JS_DESCRIBE_MODIFIERS = {
+    'only', 'skip', 'todo', 'concurrent', 'sequential', 'each', 'for', 'if', 'skipIf', 'runIf', 'shuffle',
+}
+JS_TEST_LIBRARIES = {
+    'bun:test', 'vitest', '@effect/vitest', 'node:test', '@jest/globals', 'jest',
+    'mocha', 'ava', 'tape', '@playwright/test', 'playwright/test', 'uvu',
+}
 
 
 def test_budget_for_rules(rule_count: int) -> tuple[str, int, int]:
@@ -1847,6 +1854,16 @@ def _extract_rules_from_json_file(path_str: str | None) -> list[str]:
     return _extract_rules_from_json_data(data)
 
 
+def _deterministic_child_env() -> dict[str, str]:
+    """Match keytool.py's pinned child environment so generator redraws match graded inputs."""
+    env = dict(os.environ)
+    env['PYTHONHASHSEED'] = '0'
+    env['TZ'] = 'UTC'
+    env['PYTHONUTF8'] = '1'
+    env['PYTHONDONTWRITEBYTECODE'] = '1'
+    return env
+
+
 def _resolve_answer_key_rules(
     req_rules_arg: str | None,
     *,
@@ -1867,7 +1884,7 @@ def _resolve_answer_key_rules(
         if not (isinstance(draw_seed, str) and draw_seed.strip()):
             die('answer-key receipt with --input-gen requires a draw_seed to verify the graded rule set', 1)
         cmd = [*shlex.split(input_gen), '--seed', draw_seed.strip(), '--attempt', str(attempt)]
-        proc = run(cmd)
+        proc = subprocess.run(cmd, capture_output=True, text=True, env=_deterministic_child_env())
         if proc.returncode != 0 or not proc.stdout.strip():
             die(f'cannot verify graded rule set from --input-gen (exit {proc.returncode}): {proc.stderr.strip()}', 1)
         try:
@@ -2118,35 +2135,73 @@ def _extract_python_tests(source: str) -> list[str]:
 def _extract_rust_tests(source: str) -> list[str]:
     clean = _strip_c_like_comments_and_strings(source, rust=True)
     found: list[str] = []
-    pos = 0
-    for attr_m in RUST_TEST_ATTR_RE.finditer(clean):
-        if attr_m.start() < pos:
+    mod_decl_re = re.compile(r'\bmod\s+([A-Za-z_]\w*)\b')
+    brace_depth = 0
+    mod_stack: list[tuple[int, str]] = []
+    pending_mod: str | None = None
+    i = 0
+    n = len(clean)
+    while i < n:
+        ch = clean[i]
+        if ch == '{':
+            brace_depth += 1
+            if pending_mod is not None:
+                mod_stack.append((brace_depth, pending_mod))
+                pending_mod = None
+            i += 1
             continue
-        cursor = attr_m.end()
-        while cursor < len(clean):
-            # Skip whitespace and additional attributes (e.g. #[ignore], #[should_panic])
-            ws = re.match(r'\s+', clean[cursor:])
-            if ws:
-                cursor += ws.end()
+        if ch == '}':
+            while mod_stack and mod_stack[-1][0] == brace_depth:
+                mod_stack.pop()
+            brace_depth = max(0, brace_depth - 1)
+            i += 1
+            continue
+        if ch == '#' and i + 1 < n and clean[i + 1] == '[':
+            attr_m = RUST_TEST_ATTR_RE.match(clean, i)
+            if attr_m:
+                cursor = attr_m.end()
+                while cursor < n:
+                    ws = re.match(r'\s+', clean[cursor:])
+                    if ws:
+                        cursor += ws.end()
+                        continue
+                    extra = RUST_ATTR_RE.match(clean, cursor)
+                    if extra:
+                        cursor = extra.end()
+                        continue
+                    mod_kw = re.match(r'(?:pub(?:\s*\([^)]*\))?|async|unsafe|const|extern(?:\s+"[^"]*")?)\b', clean[cursor:])
+                    if mod_kw:
+                        cursor += mod_kw.end()
+                        continue
+                    fn_m = RUST_FN_RE.match(clean, cursor)
+                    if fn_m:
+                        prefix = '::'.join(name for _, name in mod_stack)
+                        found.append(f'{prefix}::{fn_m.group(1)}' if prefix else fn_m.group(1))
+                        i = fn_m.end()
+                        break
+                    i = attr_m.end()
+                    break
+                else:
+                    i = attr_m.end()
                 continue
-            extra = RUST_ATTR_RE.match(clean, cursor)
-            if extra:
-                cursor = extra.end()
+        if ch == 'm' and (i == 0 or not (clean[i - 1].isalnum() or clean[i - 1] == '_')):
+            mm = mod_decl_re.match(clean, i)
+            if mm:
+                j = mm.end()
+                while j < n and clean[j].isspace():
+                    j += 1
+                if j < n and clean[j] == '{':
+                    pending_mod = mm.group(1)
+                    i = j
+                    continue
+                i = mm.end()
                 continue
-            mod = re.match(r'(?:pub(?:\s*\([^)]*\))?|async|unsafe|const|extern(?:\s+"[^"]*")?)\b', clean[cursor:])
-            if mod:
-                cursor += mod.end()
-                continue
-            fn_m = RUST_FN_RE.match(clean, cursor)
-            if fn_m:
-                found.append(fn_m.group(1))
-                pos = fn_m.end()
-            break
+        i += 1
     return found
 
 
 def _extract_js_ts_tests(source: str) -> list[str]:
-    """Tokenize JS/TS ignoring comments, strings and template literals; extract test()/it() declarations."""
+    """Tokenize JS/TS ignoring comments, strings and template literals; extract suite-qualified test()/it() declarations."""
     tokens: list[tuple[str, str]] = []  # (kind, text)
     n = len(source)
     i = 0
@@ -2192,13 +2247,35 @@ def _extract_js_ts_tests(source: str) -> list[str]:
         tokens.append(('sym', ch))
         i += 1
 
-    # Recognize aliased imports (`import { test as t, it as spec } from "bun:test"`) and
-    # const/let/var aliases of test/it or their supported modifiers (e.g. `const parallel = test.concurrent`)
-    # to true fixpoint so arbitrarily deep alias chains resolve.
+    # Recognize named/namespace imports from supported test libraries and const/let/var aliases
+    # (including modifier chains and destructuring) to true fixpoint.
     test_aliases: set[str] = {'test', 'it'}
+    describe_aliases: set[str] = {'describe', 'suite'}
+    ns_aliases: set[str] = set()
     tlen = len(tokens)
+
+    def _consume_modifier_chain(start: int, allowed_mods: set[str]) -> tuple[int, bool, bool]:
+        j = start
+        is_each = False
+        while j + 1 < tlen and tokens[j] == ('sym', '.') and tokens[j + 1][0] == 'id':
+            mod = tokens[j + 1][1]
+            if mod not in allowed_mods:
+                return j, False, is_each
+            j += 2
+            if mod == 'each' and j < tlen and tokens[j] == ('sym', '('):
+                is_each = True
+                depth = 1
+                j += 1
+                while j < tlen and depth > 0:
+                    if tokens[j] == ('sym', '('):
+                        depth += 1
+                    elif tokens[j] == ('sym', ')'):
+                        depth -= 1
+                    j += 1
+        return j, True, is_each
+
     while True:
-        before_count = len(test_aliases)
+        before_count = len(test_aliases) + len(describe_aliases) + len(ns_aliases)
         scan_i = 0
         while scan_i < tlen:
             if tokens[scan_i] == ('id', 'import'):
@@ -2206,80 +2283,174 @@ def _extract_js_ts_tests(source: str) -> list[str]:
                 if j < tlen and tokens[j] == ('id', 'type'):
                     scan_i = j + 1
                     continue
+                # `import * as spec from "bun:test"`
+                if (j + 4 < tlen
+                        and tokens[j] == ('sym', '*')
+                        and tokens[j + 1] == ('id', 'as')
+                        and tokens[j + 2][0] == 'id'
+                        and tokens[j + 3] == ('id', 'from')
+                        and tokens[j + 4][0] == 'str'):
+                    if tokens[j + 4][1] in JS_TEST_LIBRARIES:
+                        ns_aliases.add(tokens[j + 2][1])
+                    scan_i = j + 5
+                    continue
                 while j < tlen and tokens[j] not in (('sym', ';'), ('sym', '{')):
                     j += 1
                 if j < tlen and tokens[j] == ('sym', '{'):
                     k = j + 1
                     while k < tlen and tokens[k] != ('sym', '}'):
                         if (k + 2 < tlen
-                                and tokens[k][0] == 'id' and tokens[k][1] in ('test', 'it')
+                                and tokens[k][0] == 'id'
                                 and tokens[k + 1] == ('id', 'as')
                                 and tokens[k + 2][0] == 'id'):
-                            test_aliases.add(tokens[k + 2][1])
+                            if tokens[k][1] in ('test', 'it'):
+                                test_aliases.add(tokens[k + 2][1])
+                            elif tokens[k][1] in ('describe', 'suite'):
+                                describe_aliases.add(tokens[k + 2][1])
                             k += 3
                             continue
                         k += 1
                     scan_i = k + 1
                     continue
-            if (tokens[scan_i][0] == 'id' and tokens[scan_i][1] in ('const', 'let', 'var')
-                    and scan_i + 3 < tlen
-                    and tokens[scan_i + 1][0] == 'id'
-                    and tokens[scan_i + 2] == ('sym', '=')
-                    and tokens[scan_i + 3][0] == 'id'
-                    and tokens[scan_i + 3][1] in test_aliases):
-                alias_name = tokens[scan_i + 1][1]
-                k = scan_i + 4
-                valid_rhs = True
-                while k + 1 < tlen and tokens[k] == ('sym', '.') and tokens[k + 1][0] == 'id':
-                    mod = tokens[k + 1][1]
-                    if mod not in JS_TEST_MODIFIERS:
-                        valid_rhs = False
-                        break
-                    k += 2
-                    if mod == 'each' and k < tlen and tokens[k] == ('sym', '('):
-                        depth = 1
+            if tokens[scan_i][0] == 'id' and tokens[scan_i][1] in ('const', 'let', 'var'):
+                # Destructuring: `const { test: t, it: s, describe: d } = spec` or `= require("bun:test")`
+                if scan_i + 1 < tlen and tokens[scan_i + 1] == ('sym', '{'):
+                    k = scan_i + 2
+                    destructured: list[tuple[str, str]] = []
+                    while k < tlen and tokens[k] != ('sym', '}'):
+                        if tokens[k][0] == 'id':
+                            orig = tokens[k][1]
+                            if k + 2 < tlen and tokens[k + 1] == ('sym', ':') and tokens[k + 2][0] == 'id':
+                                destructured.append((orig, tokens[k + 2][1]))
+                                k += 3
+                                continue
+                            destructured.append((orig, orig))
                         k += 1
-                        while k < tlen and depth > 0:
-                            if tokens[k] == ('sym', '('):
-                                depth += 1
-                            elif tokens[k] == ('sym', ')'):
-                                depth -= 1
-                            k += 1
-                if valid_rhs and (k >= tlen or tokens[k] not in (('sym', '.'), ('sym', '('))):
-                    test_aliases.add(alias_name)
+                    if k + 2 < tlen and tokens[k] == ('sym', '}') and tokens[k + 1] == ('sym', '='):
+                        rhs = k + 2
+                        is_ns_rhs = (tokens[rhs][0] == 'id' and tokens[rhs][1] in ns_aliases) or (
+                            rhs + 3 < tlen
+                            and tokens[rhs] == ('id', 'require')
+                            and tokens[rhs + 1] == ('sym', '(')
+                            and tokens[rhs + 2][0] == 'str'
+                            and tokens[rhs + 2][1] in JS_TEST_LIBRARIES
+                            and tokens[rhs + 3] == ('sym', ')')
+                        )
+                        if is_ns_rhs:
+                            for orig, local in destructured:
+                                if orig in ('test', 'it'):
+                                    test_aliases.add(local)
+                                elif orig in ('describe', 'suite'):
+                                    describe_aliases.add(local)
+                    scan_i = k + 1
+                    continue
+                if (scan_i + 3 < tlen
+                        and tokens[scan_i + 1][0] == 'id'
+                        and tokens[scan_i + 2] == ('sym', '=')):
+                    alias_name = tokens[scan_i + 1][1]
+                    rhs = scan_i + 3
+                    # `const spec = require("bun:test")`
+                    if (rhs + 3 < tlen
+                            and tokens[rhs] == ('id', 'require')
+                            and tokens[rhs + 1] == ('sym', '(')
+                            and tokens[rhs + 2][0] == 'str'
+                            and tokens[rhs + 2][1] in JS_TEST_LIBRARIES
+                            and tokens[rhs + 3] == ('sym', ')')):
+                        ns_aliases.add(alias_name)
+                        scan_i = rhs + 4
+                        continue
+                    if tokens[rhs][0] == 'id':
+                        rhs_id = tokens[rhs][1]
+                        # `const ns2 = ns1` or `const t = ns1.test.concurrent`
+                        if rhs_id in ns_aliases:
+                            if rhs + 2 < tlen and tokens[rhs + 1] == ('sym', '.') and tokens[rhs + 2][0] == 'id':
+                                member = tokens[rhs + 2][1]
+                                if member in ('test', 'it'):
+                                    end_k, ok_chain, _ = _consume_modifier_chain(rhs + 3, JS_TEST_MODIFIERS)
+                                    if ok_chain and (end_k >= tlen or tokens[end_k] not in (('sym', '.'), ('sym', '('))):
+                                        test_aliases.add(alias_name)
+                                elif member in ('describe', 'suite'):
+                                    end_k, ok_chain, _ = _consume_modifier_chain(rhs + 3, JS_DESCRIBE_MODIFIERS)
+                                    if ok_chain and (end_k >= tlen or tokens[end_k] not in (('sym', '.'), ('sym', '('))):
+                                        describe_aliases.add(alias_name)
+                            elif rhs + 1 >= tlen or tokens[rhs + 1] not in (('sym', '.'), ('sym', '(')):
+                                ns_aliases.add(alias_name)
+                        elif rhs_id in test_aliases:
+                            end_k, ok_chain, _ = _consume_modifier_chain(rhs + 1, JS_TEST_MODIFIERS)
+                            if ok_chain and (end_k >= tlen or tokens[end_k] not in (('sym', '.'), ('sym', '('))):
+                                test_aliases.add(alias_name)
+                        elif rhs_id in describe_aliases:
+                            end_k, ok_chain, _ = _consume_modifier_chain(rhs + 1, JS_DESCRIBE_MODIFIERS)
+                            if ok_chain and (end_k >= tlen or tokens[end_k] not in (('sym', '.'), ('sym', '('))):
+                                describe_aliases.add(alias_name)
             scan_i += 1
-        if len(test_aliases) == before_count:
+        if len(test_aliases) + len(describe_aliases) + len(ns_aliases) == before_count:
             break
 
     found: list[str] = []
     disallowed_prev = {'.', 'function', 'const', 'let', 'var', 'class', 'import', 'export', 'type', 'interface'}
     idx = 0
     unnamed = 0
+    paren_depth = 0
+    brace_depth = 0
+    suite_stack: list[tuple[int, str]] = []
+    pending_suites: list[tuple[int, str]] = []
     while idx < tlen:
         kind, text = tokens[idx]
-        if kind == 'id' and text in test_aliases:
-            prev = tokens[idx - 1][1] if idx > 0 else ''
-            if prev not in disallowed_prev:
-                j = idx + 1
-                # Optional modifiers like test.only(...) / test.skip(...) / test.each([...])(...)
-                is_each = False
-                valid_chain = True
-                while j + 1 < tlen and tokens[j] == ('sym', '.') and tokens[j + 1][0] == 'id':
-                    mod = tokens[j + 1][1]
-                    if mod not in JS_TEST_MODIFIERS:
-                        valid_chain = False
-                        break
-                    j += 2
-                    if mod == 'each' and j < tlen and tokens[j] == ('sym', '('):
-                        is_each = True
-                        depth = 1
-                        j += 1
-                        while j < tlen and depth > 0:
-                            if tokens[j] == ('sym', '('):
-                                depth += 1
-                            elif tokens[j] == ('sym', ')'):
-                                depth -= 1
-                            j += 1
+        if kind == 'sym':
+            if text == '(':
+                paren_depth += 1
+            elif text == ')':
+                paren_depth = max(0, paren_depth - 1)
+                while pending_suites and paren_depth < pending_suites[-1][0]:
+                    pending_suites.pop()
+            elif text == '{':
+                brace_depth += 1
+                is_callback_body = (
+                    (idx > 0 and tokens[idx - 1] == ('sym', ')'))
+                    or (idx > 1 and tokens[idx - 2] == ('sym', '=') and tokens[idx - 1] == ('sym', '>'))
+                )
+                if pending_suites and paren_depth >= pending_suites[-1][0] and is_callback_body:
+                    _, suite_title = pending_suites.pop()
+                    suite_stack.append((brace_depth, suite_title))
+            elif text == '}':
+                while suite_stack and suite_stack[-1][0] == brace_depth:
+                    suite_stack.pop()
+                brace_depth = max(0, brace_depth - 1)
+            idx += 1
+            continue
+
+        prev = tokens[idx - 1][1] if idx > 0 else ''
+        if kind == 'id' and prev not in disallowed_prev:
+            call_kind: str | None = None
+            base_label = text
+            chain_start = idx + 1
+            if text in ns_aliases and idx + 2 < tlen and tokens[idx + 1] == ('sym', '.') and tokens[idx + 2][0] == 'id':
+                member = tokens[idx + 2][1]
+                if member in ('test', 'it'):
+                    call_kind = 'test'
+                    base_label = member
+                    chain_start = idx + 3
+                elif member in ('describe', 'suite'):
+                    call_kind = 'describe'
+                    base_label = member
+                    chain_start = idx + 3
+            elif text in test_aliases:
+                call_kind = 'test'
+            elif text in describe_aliases:
+                call_kind = 'describe'
+
+            if call_kind == 'describe':
+                j, valid_chain, _ = _consume_modifier_chain(chain_start, JS_DESCRIBE_MODIFIERS)
+                if valid_chain and j < tlen and tokens[j] == ('sym', '('):
+                    if j + 1 < tlen and tokens[j + 1][0] == 'str':
+                        suite_title = ' '.join(tokens[j + 1][1].split())[:256]
+                        if suite_title:
+                            pending_suites.append((paren_depth + 1, suite_title))
+                    idx = j
+                    continue
+            elif call_kind == 'test':
+                j, valid_chain, is_each = _consume_modifier_chain(chain_start, JS_TEST_MODIFIERS)
                 if valid_chain and j < tlen and tokens[j] == ('sym', '('):
                     name = ''
                     if j + 1 < tlen and tokens[j + 1][0] == 'str':
@@ -2287,9 +2458,11 @@ def _extract_js_ts_tests(source: str) -> list[str]:
                         name = raw_name[:256]
                     if not name:
                         unnamed += 1
-                        name = f'{text}{".each" if is_each else ""}#{unnamed}'
+                        name = f'{base_label}{".each" if is_each else ""}#{unnamed}'
+                    if suite_stack:
+                        name = ' > '.join([*(title for _, title in suite_stack), name])
                     found.append(name)
-                    idx = j + 1
+                    idx = j
                     continue
         idx += 1
     return found
@@ -2298,19 +2471,57 @@ def _extract_js_ts_tests(source: str) -> list[str]:
 def _extract_swift_tests(source: str) -> list[str]:
     clean = _strip_c_like_comments_and_strings(source, rust=True, triple_quotes=True)
     found: list[str] = []
+    type_decl_re = re.compile(r'\b(?:class|struct|actor)\s+([A-Za-z_]\w*)\b')
+    brace_depth = 0
+    type_stack: list[tuple[int, str]] = []
+    pending_type: str | None = None
     seen_spans: set[int] = set()
-    for attr_m in SWIFT_TEST_ATTR_RE.finditer(clean):
-        fn_m = SWIFT_FUNC_RE.search(clean, attr_m.end())
-        if fn_m:
-            between = clean[attr_m.end():fn_m.start()]
-            if '{' not in between and '}' not in between:
-                found.append(fn_m.group(1))
-                seen_spans.add(fn_m.start())
-    for fn_m in SWIFT_FUNC_RE.finditer(clean):
-        if fn_m.start() in seen_spans:
+    i = 0
+    n = len(clean)
+    while i < n:
+        ch = clean[i]
+        if ch == '{':
+            brace_depth += 1
+            if pending_type is not None:
+                type_stack.append((brace_depth, pending_type))
+                pending_type = None
+            i += 1
             continue
-        if fn_m.group(1).startswith('test'):
-            found.append(fn_m.group(1))
+        if ch == '}':
+            while type_stack and type_stack[-1][0] == brace_depth:
+                type_stack.pop()
+            brace_depth = max(0, brace_depth - 1)
+            i += 1
+            continue
+        if ch == '@':
+            attr_m = SWIFT_TEST_ATTR_RE.match(clean, i)
+            if attr_m:
+                fn_m = SWIFT_FUNC_RE.search(clean, attr_m.end())
+                if fn_m:
+                    between = clean[attr_m.end():fn_m.start()]
+                    if '{' not in between and '}' not in between:
+                        prefix = '.'.join(t for _, t in type_stack)
+                        found.append(f'{prefix}.{fn_m.group(1)}' if prefix else fn_m.group(1))
+                        seen_spans.add(fn_m.start())
+                        i = fn_m.end()
+                        continue
+                i = attr_m.end()
+                continue
+        if ch in ('c', 's', 'a') and (i == 0 or not (clean[i - 1].isalnum() or clean[i - 1] == '_')):
+            tm = type_decl_re.match(clean, i)
+            if tm:
+                pending_type = tm.group(1)
+                i = tm.end()
+                continue
+        if ch == 'f' and (i == 0 or not (clean[i - 1].isalnum() or clean[i - 1] == '_')):
+            fn_m = SWIFT_FUNC_RE.match(clean, i)
+            if fn_m:
+                if fn_m.start() not in seen_spans and fn_m.group(1).startswith('test'):
+                    prefix = '.'.join(t for _, t in type_stack)
+                    found.append(f'{prefix}.{fn_m.group(1)}' if prefix else fn_m.group(1))
+                i = fn_m.end()
+                continue
+        i += 1
     return found
 
 
@@ -2630,154 +2841,479 @@ ZERO_TESTS_RAN_RE = re.compile(
 
 
 FILE_HEADER_LINE_RE = re.compile(r'^([A-Za-z0-9_./-]+\.[A-Za-z0-9]+):$')
+JS_FILE_HEADER_RE = re.compile(r'^(?:✓|✔|✗|×|✘|❯|PASS|FAIL)\s+([^\s:]+\.(?:test|spec)\.[cm]?[jt]sx?)(?:\s+\([^)]*\)|\s+\d+\s*m?s)?\s*$')
 UNITTEST_RUN_RE = re.compile(r'^([A-Za-z_]\w*)\s+\(([A-Za-z0-9_.]+)\)\s+\.\.\.\s+(ok|FAIL|ERROR)\s*$')
 UNITTEST_HDR_RE = re.compile(r'^(FAIL|ERROR):\s+([A-Za-z_]\w*)\s+\(([A-Za-z0-9_.]+)\)\s*$')
 PYTEST_LINE_RE = re.compile(r'^([^\s:]+\.py)::([^\s]+)\s+(PASSED|FAILED|ERROR)\b')
 PYTEST_SUMMARY_RE = re.compile(r'^(PASSED|FAILED|ERROR)\s+([^\s:]+\.py)::([^\s]+)\b')
 BUN_VITEST_LINE_RE = re.compile(r'^(✓|✔|\(pass\)|✗|×|✘|\(fail\))\s+(.+?)(?:\s+\[[^\]]+\])?\s*$')
+CARGO_RUNNING_RE = re.compile(r'^Running\s+(?:unittests\s+)?([^\s(]+)\s+\(([^)]+)\)\s*$')
 CARGO_TEST_LINE_RE = re.compile(r'^test\s+([A-Za-z0-9_:]+)\s+\.\.\.\s+(ok|FAILED)\s*$')
 GO_TEST_LINE_RE = re.compile(r'^---\s+(PASS|FAIL):\s+([A-Za-z0-9_/]+)\b')
-XCTEST_LINE_RE = re.compile(r"^Test Case '-\[[^\]]+\s+([A-Za-z0-9_]+)\]'\s+(passed|failed)\b")
+GO_PKG_FOOTER_RE = re.compile(r'^(ok|FAIL|\?)\s+(\S+)(?:\s|$)')
+XCTEST_LINE_RE = re.compile(r"^Test Case '-\[(?:[A-Za-z0-9_]+\.)?([A-Za-z0-9_]+)\s+([A-Za-z0-9_]+)\]'\s+(passed|failed)\b")
+SWIFT_SUITE_RE = re.compile(r'^(?:◇|✔|✘)\s+Suite\s+"?([^"]+)"?\s+(?:started|passed|failed)\b')
 SWIFT_TESTING_LINE_RE = re.compile(r'^(✔|✘)\s+Test\s+"([^"]+)"\s+(passed|failed)\b')
 
 
 def _norm_repo_rel(path: str) -> str:
-    return PurePosixPath(path).as_posix().lstrip('./')
+    """Normalize a repo-relative POSIX path while preserving leading-dot directory names like `.tests/`."""
+    s = path.replace('\\', '/')
+    while s.startswith('./'):
+        s = s[2:]
+    return PurePosixPath(s).as_posix()
 
 
-def _expected_python_fq_names(target_file: str, full_no_dup: str) -> set[str]:
+def _unittest_discovery_top_dir(command: list[str] | None) -> str | None:
+    """Extract `unittest discover` top-level directory (`-t` if given, else `-s`, else `.`), or None if not discover."""
+    if not command:
+        return None
+    try:
+        disc_idx = command.index('discover')
+    except ValueError:
+        return None
+    if not any('unittest' in tok for tok in command[:disc_idx]):
+        return None
+    start_dir: str | None = None
+    top_dir: str | None = None
+    i = disc_idx + 1
+    while i < len(command):
+        arg = command[i]
+        if arg in ('-s', '--start-directory') and i + 1 < len(command):
+            start_dir = command[i + 1]
+            i += 2
+            continue
+        if arg.startswith('--start-directory='):
+            start_dir = arg.split('=', 1)[1]
+            i += 1
+            continue
+        if arg.startswith('-s') and not arg.startswith('--') and len(arg) > 2:
+            start_dir = arg[2:]
+            i += 1
+            continue
+        if arg in ('-t', '--top-level-directory') and i + 1 < len(command):
+            top_dir = command[i + 1]
+            i += 2
+            continue
+        if arg.startswith('--top-level-directory='):
+            top_dir = arg.split('=', 1)[1]
+            i += 1
+            continue
+        if arg.startswith('-t') and not arg.startswith('--') and len(arg) > 2:
+            top_dir = arg[2:]
+            i += 1
+            continue
+        i += 1
+    root = top_dir if top_dir is not None else (start_dir if start_dir is not None else '.')
+    return _norm_repo_rel(root)
+
+
+def _expected_python_fq_names(target_file: str, full_name: str, *, command: list[str] | None = None) -> set[str]:
     norm_file = _norm_repo_rel(target_file)
+    top_dir = _unittest_discovery_top_dir(command)
+    if top_dir is not None and top_dir != '.':
+        try:
+            rel = PurePosixPath(norm_file).relative_to(PurePosixPath(top_dir))
+        except ValueError:
+            return set()
+        mod = '.'.join(rel.with_suffix('').parts)
+        return {f'{mod}.{full_name}'} if mod else {full_name}
     mod = '.'.join(PurePosixPath(norm_file).with_suffix('').parts)
-    return {f'{mod}.{full_no_dup}'} if mod else {full_no_dup}
+    return {f'{mod}.{full_name}'} if mod else {full_name}
 
 
-def _parse_runner_record(
-    line: str,
-    *,
-    target_file: str,
-    full_no_dup: str,
-    current_file_header: str | None,
-) -> str | None:
-    """Parse a structured test-runner outcome line and return `'pass'` or `'fail'` ONLY when it matches the exact
-    normalized repo-relative path (or exact Python dotted module path) and full canonical test identifier."""
+def _expected_go_package(worktree: Path | None, target_file: str) -> str | None:
+    if worktree is None:
+        return None
     norm_target = _norm_repo_rel(target_file)
-    expected_py_fq = _expected_python_fq_names(target_file, full_no_dup) if target_file.endswith('.py') else set()
-
-    # 1. Python unittest -v (both Python 3.9 `meth (mod.Cls) ... ok` and 3.10+ `meth (mod.Cls.meth) ... ok`).
-    m = UNITTEST_RUN_RE.match(line)
-    if m:
-        meth, paren, status = m.group(1), m.group(2), m.group(3)
-        fq = paren if paren.endswith(f'.{meth}') else f'{paren}.{meth}'
-        if fq in expected_py_fq:
-            return 'pass' if status == 'ok' else 'fail'
-        return None
-    m = UNITTEST_HDR_RE.match(line)
-    if m:
-        _, meth, paren = m.group(1), m.group(2), m.group(3)
-        fq = paren if paren.endswith(f'.{meth}') else f'{paren}.{meth}'
-        if fq in expected_py_fq:
-            return 'fail'
-        return None
-
-    # 2. pytest -v (`path/to/test.py::Cls::meth PASSED|FAILED` or summary `FAILED path/to/test.py::Cls::meth`).
-    m = PYTEST_LINE_RE.match(line)
-    if m:
-        raw_path, raw_id, status = m.group(1), m.group(2), m.group(3)
-        if _norm_repo_rel(raw_path) == norm_target and raw_id.replace('::', '.') == full_no_dup:
-            return 'pass' if status == 'PASSED' else 'fail'
-        return None
-    m = PYTEST_SUMMARY_RE.match(line)
-    if m:
-        status, raw_path, raw_id = m.group(1), m.group(2), m.group(3)
-        if _norm_repo_rel(raw_path) == norm_target and raw_id.replace('::', '.') == full_no_dup:
-            return 'pass' if status == 'PASSED' else 'fail'
-        return None
-
-    # 3. Bun test / Vitest / Jest (requires exact matching repo-relative file header line above the outcome).
-    m = BUN_VITEST_LINE_RE.match(line)
-    if m:
-        marker, label = m.group(1), m.group(2).strip()
-        if current_file_header is None or _norm_repo_rel(current_file_header) != norm_target:
-            return None
-        if label == full_no_dup or label.endswith(f' > {full_no_dup}'):
-            return 'pass' if marker in ('✓', '✔', '(pass)') else 'fail'
-        return None
-
-    # 4. cargo test (`test mod::fn ... ok|FAILED`).
-    m = CARGO_TEST_LINE_RE.match(line)
-    if m and target_file.endswith('.rs'):
-        cargo_id, status = m.group(1), m.group(2)
-        if cargo_id == full_no_dup or cargo_id.rsplit('::', 1)[-1] == full_no_dup:
-            return 'pass' if status == 'ok' else 'fail'
-        return None
-
-    # 5. go test -v (`--- PASS: TestFoo` / `--- FAIL: TestFoo`).
-    m = GO_TEST_LINE_RE.match(line)
-    if m and target_file.endswith('_test.go'):
-        status, go_id = m.group(1), m.group(2)
-        if go_id == full_no_dup:
-            return 'pass' if status == 'PASS' else 'fail'
-        return None
-
-    # 6. Swift / XCTest.
-    m = XCTEST_LINE_RE.match(line)
-    if m and target_file.endswith('.swift'):
-        if m.group(1) == full_no_dup:
-            return 'pass' if m.group(2) == 'passed' else 'fail'
-        return None
-    m = SWIFT_TESTING_LINE_RE.match(line)
-    if m and target_file.endswith('.swift'):
-        if m.group(2) == full_no_dup:
-            return 'pass' if m.group(3) == 'passed' else 'fail'
-        return None
-
+    root_res = worktree.resolve()
+    cur = (root_res / norm_target).parent
+    while True:
+        gomod = cur / 'go.mod'
+        if gomod.is_file():
+            try:
+                content = gomod.read_text(encoding='utf-8', errors='replace')
+            except OSError:
+                return None
+            m = re.search(r'(?m)^\s*module\s+("([^"]+)"|(\S+))', content)
+            if not m:
+                return None
+            mod_path = (m.group(2) or m.group(3) or '').strip()
+            if not mod_path:
+                return None
+            rel_dir = (root_res / norm_target).parent.relative_to(cur).as_posix()
+            return mod_path if rel_dir == '.' else f'{mod_path}/{rel_dir}'
+        if cur == root_res or cur.parent == cur:
+            break
+        cur = cur.parent
     return None
 
 
-def _verify_runner_test_outcome(raw_output: bytes, target_file: str, test_name: str, expected: str) -> str | None:
+def _parse_cargo_toml_names(cargo_toml: Path) -> tuple[str | None, str | None, set[str]]:
+    pkg_name: str | None = None
+    lib_name: str | None = None
+    bin_names: set[str] = set()
+    try:
+        raw = cargo_toml.read_bytes()
+    except OSError:
+        return None, None, bin_names
+    try:
+        import tomllib
+        data = tomllib.loads(raw.decode('utf-8', errors='replace'))
+        pkg = data.get('package')
+        if isinstance(pkg, dict) and isinstance(pkg.get('name'), str):
+            pkg_name = pkg['name']
+        lib = data.get('lib')
+        if isinstance(lib, dict) and isinstance(lib.get('name'), str):
+            lib_name = lib['name']
+        bins = data.get('bin')
+        if isinstance(bins, list):
+            for b in bins:
+                if isinstance(b, dict) and isinstance(b.get('name'), str):
+                    bin_names.add(b['name'])
+        return pkg_name, lib_name, bin_names
+    except Exception:
+        text = raw.decode('utf-8', errors='replace')
+        section = ''
+        for ln in text.splitlines():
+            s = ln.strip()
+            if s.startswith('['):
+                section = s
+                continue
+            m = re.match(r'^name\s*=\s*"([^"]+)"', s)
+            if m:
+                if section == '[package]' and pkg_name is None:
+                    pkg_name = m.group(1)
+                elif section == '[lib]' and lib_name is None:
+                    lib_name = m.group(1)
+                elif section == '[[bin]]':
+                    bin_names.add(m.group(1))
+        return pkg_name, lib_name, bin_names
+
+
+def _cargo_command_targets_package(command: list[str] | None, pkg_name: str, crate_rel: str) -> bool:
+    if not command:
+        return False
+    manifest_rel = 'Cargo.toml' if crate_rel == '.' else f'{crate_rel}/Cargo.toml'
+    for idx, arg in enumerate(command):
+        if arg in ('-p', '--package') and idx + 1 < len(command) and command[idx + 1] == pkg_name:
+            return True
+        if arg == f'--package={pkg_name}' or arg == f'-p{pkg_name}':
+            return True
+        if arg == '--manifest-path' and idx + 1 < len(command) and _norm_repo_rel(command[idx + 1]) == manifest_rel:
+            return True
+        if arg.startswith('--manifest-path=') and _norm_repo_rel(arg.split('=', 1)[1]) == manifest_rel:
+            return True
+    return False
+
+
+def _expected_cargo_identity(
+    worktree: Path | None,
+    target_file: str,
+    full_name: str,
+    command: list[str] | None,
+) -> tuple[set[str], str, set[str] | None, str | None]:
+    norm_target = _norm_repo_rel(target_file)
+    crate_rel = '.'
+    pkg_name: str | None = None
+    lib_name: str | None = None
+    bin_names: set[str] = set()
+    if worktree is not None:
+        root_res = worktree.resolve()
+        cur = (root_res / norm_target).parent
+        while True:
+            ct = cur / 'Cargo.toml'
+            if ct.is_file():
+                p, l, b = _parse_cargo_toml_names(ct)
+                if p is not None:
+                    pkg_name, lib_name, bin_names = p, l, b
+                    crate_rel = cur.relative_to(root_res).as_posix()
+                    break
+            if cur == root_res or cur.parent == cur:
+                break
+            cur = cur.parent
+    else:
+        parts = PurePosixPath(norm_target).parts
+        for marker in ('src', 'tests'):
+            if marker in parts:
+                idx = parts.index(marker)
+                crate_rel = '/'.join(parts[:idx]) if idx > 0 else '.'
+                break
+
+    try:
+        rel_in_crate = (
+            PurePosixPath(norm_target).relative_to(PurePosixPath(crate_rel)).as_posix()
+            if crate_rel != '.' else norm_target
+        )
+    except ValueError:
+        return set(), '', None, f'cannot resolve crate-relative path for Rust test {target_file}'
+
+    if rel_in_crate.startswith('tests/'):
+        if worktree is not None and pkg_name:
+            # If multiple workspace crates define the same `tests/<file>.rs` path, require explicit `-p <pkg>`.
+            dup_crates = 0
+            for ct in worktree.rglob('Cargo.toml'):
+                if '.git' in ct.parts or 'target' in ct.parts:
+                    continue
+                if (ct.parent / rel_in_crate).is_file():
+                    dup_crates += 1
+            if dup_crates > 1 and not _cargo_command_targets_package(command, pkg_name, crate_rel):
+                return (
+                    set(), '', None,
+                    f'ambiguous Cargo test target {rel_in_crate} across multiple crates; pass `-p {pkg_name}` to target {target_file}',
+                )
+        stem = PurePosixPath(rel_in_crate).stem
+        return {rel_in_crate, norm_target}, full_name, {stem, stem.replace('-', '_')}, None
+
+    if rel_in_crate == 'src/lib.rs':
+        stems: set[str] | None = None
+        if pkg_name:
+            stems = {(lib_name or pkg_name).replace('-', '_')}
+        return {'src/lib.rs', norm_target}, full_name, stems, None
+
+    if rel_in_crate == 'src/main.rs':
+        stems = None
+        if pkg_name:
+            stems = {pkg_name, pkg_name.replace('-', '_')} | bin_names | {b.replace('-', '_') for b in bin_names}
+        return {'src/main.rs', norm_target}, full_name, stems, None
+
+    if rel_in_crate.startswith('src/'):
+        sub = PurePosixPath(rel_in_crate).relative_to('src')
+        mod_parts = list(sub.parent.parts) if sub.name == 'mod.rs' else list(sub.with_suffix('').parts)
+        mod_prefix = '::'.join(mod_parts)
+        expected_id = f'{mod_prefix}::{full_name}' if mod_prefix else full_name
+        targets = {'src/lib.rs', 'src/main.rs'}
+        if crate_rel != '.':
+            targets.update({f'{crate_rel}/src/lib.rs', f'{crate_rel}/src/main.rs'})
+        stems = None
+        if pkg_name:
+            stems = {
+                pkg_name,
+                pkg_name.replace('-', '_'),
+                (lib_name or pkg_name).replace('-', '_'),
+            } | bin_names | {b.replace('-', '_') for b in bin_names}
+        return targets, expected_id, stems, None
+
+    return set(), '', None, f'cannot determine Cargo test target for {target_file}'
+
+
+def _cargo_bin_stem(bin_path: str) -> str:
+    name = PurePosixPath(bin_path.replace('\\', '/')).name
+    if name.endswith('.exe'):
+        name = name[:-4]
+    return re.sub(r'-[0-9a-f]{8,}$', '', name)
+
+
+def _verify_runner_test_outcome(
+    raw_output: bytes,
+    target_file: str,
+    test_name: str,
+    expected: str,
+    *,
+    worktree: Path | None = None,
+    command: list[str] | None = None,
+    ambiguous_names: set[str] | None = None,
+) -> str | None:
     """Verify runner stdout+stderr proves the exact canonical test executed and failed (on base) or passed (on head),
-    rejecting unresolved identities and conflicting outcomes."""
+    rejecting unresolved identities, duplicate-name ambiguity, and conflicting outcomes."""
     text = ANSI_ESCAPE_RE.sub('', raw_output.decode('utf-8', errors='replace'))
     if ZERO_TESTS_RAN_RE.search(text):
         return f'runner reported 0 tests executed (expected {target_file}::{test_name} to {expected})'
-    full_no_dup = test_name.split('#', 1)[0]
+    if '#' in test_name or (ambiguous_names and test_name in ambiguous_names):
+        return (
+            f'test {target_file}::{test_name} has a duplicate name in the same file/scope and cannot be uniquely '
+            'verified from runner output; give the bug-fix test a distinct name or suite'
+        )
+
+    norm_target = _norm_repo_rel(target_file)
+    expected_py_fq = _expected_python_fq_names(target_file, test_name, command=command) if target_file.endswith('.py') else set()
+
+    expected_go_pkg: str | None = None
+    if target_file.endswith('_test.go'):
+        expected_go_pkg = _expected_go_package(worktree, target_file)
+        if expected_go_pkg is None:
+            return f'cannot determine Go package import path (missing go.mod) for {target_file}'
+
+    cargo_targets: set[str] = set()
+    cargo_expected_id = ''
+    cargo_bin_stems: set[str] | None = None
+    if target_file.endswith('.rs'):
+        cargo_targets, cargo_expected_id, cargo_bin_stems, cargo_err = _expected_cargo_identity(
+            worktree, target_file, test_name, command,
+        )
+        if cargo_err:
+            return cargo_err
 
     saw_fail = False
     saw_pass = False
     current_file_header: str | None = None
+    cargo_target_matches = False
+    pending_go_outcomes: list[tuple[str, str]] = []
+    current_swift_suite: str | None = None
+
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line:
             continue
-        hdr_m = FILE_HEADER_LINE_RE.match(line)
+
+        # Go test -json lines (authoritative package + test binding).
+        if target_file.endswith('_test.go') and line.startswith('{'):
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                ev = None
+            if isinstance(ev, dict):
+                act = ev.get('Action')
+                if act in ('pass', 'fail') and ev.get('Package') == expected_go_pkg and ev.get('Test') == test_name:
+                    if act == 'fail':
+                        saw_fail = True
+                    else:
+                        saw_pass = True
+                continue
+
+        # Go test -v package footer commits buffered test outcomes for that package only.
+        if target_file.endswith('_test.go'):
+            m_go = GO_TEST_LINE_RE.match(line)
+            if m_go:
+                status, go_id = m_go.group(1), m_go.group(2)
+                pending_go_outcomes.append((go_id, 'pass' if status == 'PASS' else 'fail'))
+                continue
+            m_pkg = GO_PKG_FOOTER_RE.match(line)
+            if m_pkg:
+                pkg = m_pkg.group(2)
+                if pkg == expected_go_pkg:
+                    for gname, gout in pending_go_outcomes:
+                        if gname == test_name:
+                            if gout == 'fail':
+                                saw_fail = True
+                            else:
+                                saw_pass = True
+                pending_go_outcomes.clear()
+                continue
+
+        # Cargo target header `Running [unittests] <path> (<binary>)`
+        if target_file.endswith('.rs'):
+            m_run = CARGO_RUNNING_RE.match(line)
+            if m_run:
+                run_target = _norm_repo_rel(m_run.group(1))
+                run_stem = _cargo_bin_stem(m_run.group(2))
+                cargo_target_matches = (
+                    run_target in cargo_targets
+                    and (cargo_bin_stems is None or run_stem in cargo_bin_stems)
+                )
+                continue
+            m_ct = CARGO_TEST_LINE_RE.match(line)
+            if m_ct:
+                if cargo_target_matches and m_ct.group(1) == cargo_expected_id:
+                    if m_ct.group(2) == 'ok':
+                        saw_pass = True
+                    else:
+                        saw_fail = True
+                continue
+
+        # JS/TS file headers (Bun `path.test.ts:`, Vitest/Jest `❯ path.test.ts`).
+        hdr_m = FILE_HEADER_LINE_RE.match(line) or JS_FILE_HEADER_RE.match(line)
         if hdr_m:
             current_file_header = hdr_m.group(1)
             continue
-        outcome = _parse_runner_record(
-            line,
-            target_file=target_file,
-            full_no_dup=full_no_dup,
-            current_file_header=current_file_header,
-        )
-        if outcome == 'fail':
-            saw_fail = True
-        elif outcome == 'pass':
-            saw_pass = True
+
+        # Python unittest -v (3.9 `meth (mod.Cls) ... ok` and 3.10+ `meth (mod.Cls.meth) ... ok`).
+        if target_file.endswith('.py'):
+            m = UNITTEST_RUN_RE.match(line)
+            if m:
+                meth, paren, status = m.group(1), m.group(2), m.group(3)
+                fq = paren if paren.endswith(f'.{meth}') else f'{paren}.{meth}'
+                if fq in expected_py_fq:
+                    if status == 'ok':
+                        saw_pass = True
+                    else:
+                        saw_fail = True
+                continue
+            m = UNITTEST_HDR_RE.match(line)
+            if m:
+                _, meth, paren = m.group(1), m.group(2), m.group(3)
+                fq = paren if paren.endswith(f'.{meth}') else f'{paren}.{meth}'
+                if fq in expected_py_fq:
+                    saw_fail = True
+                continue
+            # pytest -v
+            m = PYTEST_LINE_RE.match(line)
+            if m:
+                raw_path, raw_id, status = m.group(1), m.group(2), m.group(3)
+                if _norm_repo_rel(raw_path) == norm_target and raw_id.replace('::', '.') == test_name:
+                    if status == 'PASSED':
+                        saw_pass = True
+                    else:
+                        saw_fail = True
+                continue
+            m = PYTEST_SUMMARY_RE.match(line)
+            if m:
+                status, raw_path, raw_id = m.group(1), m.group(2), m.group(3)
+                if _norm_repo_rel(raw_path) == norm_target and raw_id.replace('::', '.') == test_name:
+                    if status == 'PASSED':
+                        saw_pass = True
+                    else:
+                        saw_fail = True
+                continue
+
+        # Bun / Vitest / Jest: exact repo-relative file header + exact suite-qualified test label.
+        if target_file.lower().endswith(('.ts', '.tsx', '.js', '.jsx', '.mts', '.cts', '.mjs', '.cjs')):
+            m = BUN_VITEST_LINE_RE.match(line)
+            if m:
+                marker, label = m.group(1), ' '.join(m.group(2).split())
+                exact_match = (
+                    current_file_header is not None
+                    and _norm_repo_rel(current_file_header) == norm_target
+                    and label == test_name
+                )
+                inline_match = label == f'{norm_target} > {test_name}'
+                if exact_match or inline_match:
+                    if marker in ('✓', '✔', '(pass)'):
+                        saw_pass = True
+                    else:
+                        saw_fail = True
+                continue
+
+        # Swift XCTest & Swift Testing
+        if target_file.endswith('.swift'):
+            m_s = SWIFT_SUITE_RE.match(line)
+            if m_s:
+                current_swift_suite = m_s.group(1).strip()
+                continue
+            m = XCTEST_LINE_RE.match(line)
+            if m:
+                xc_fq = f'{m.group(1)}.{m.group(2)}'
+                if xc_fq == test_name:
+                    if m.group(3) == 'passed':
+                        saw_pass = True
+                    else:
+                        saw_fail = True
+                continue
+            m = SWIFT_TESTING_LINE_RE.match(line)
+            if m:
+                st_name = m.group(2).rstrip('()')
+                st_fq = f'{current_swift_suite}.{st_name}' if current_swift_suite else st_name
+                if st_fq == test_name:
+                    if m.group(3) == 'passed':
+                        saw_pass = True
+                    else:
+                        saw_fail = True
+                continue
 
     if expected == 'fail':
         if saw_pass:
-            return f'runner output shows {target_file}::{full_no_dup} PASSED (or had conflicting outcomes) on base'
+            return f'runner output shows {target_file}::{test_name} PASSED (or had conflicting outcomes) on base'
         if not saw_fail:
             return (
-                f'runner output on base did not prove test {target_file}::{full_no_dup} executed and failed '
+                f'runner output on base did not prove test {target_file}::{test_name} executed and failed '
                 '(use verbose test-runner output such as `unittest -v`, `pytest -v`, `bun test`, `cargo test`, or `go test -v`)'
             )
         return None
     if saw_fail:
-        return f'runner output shows {target_file}::{full_no_dup} FAILED (or had conflicting outcomes) on head'
+        return f'runner output shows {target_file}::{test_name} FAILED (or had conflicting outcomes) on head'
     if not saw_pass:
         return (
-            f'runner output on head did not prove test {target_file}::{full_no_dup} executed and passed '
+            f'runner output on head did not prove test {target_file}::{test_name} executed and passed '
             '(use verbose test-runner output such as `unittest -v`, `pytest -v`, `bun test`, `cargo test`, or `go test -v`)'
         )
     return None
@@ -2791,7 +3327,8 @@ def _resolve_bugfix_test_id(requested: str, all_added: list[str]) -> str:
         return req
     matches = [
         item for item in all_added
-        if item.split('::', 1)[1] == req or item.split('::', 1)[1].rsplit('.', 1)[-1] == req
+        if item.split('::', 1)[1] == req
+        or re.split(r'(?:\.|::|\s*>\s*)', item.split('::', 1)[1])[-1] == req
     ]
     if len(matches) == 1:
         return matches[0]
@@ -2816,8 +3353,8 @@ def record_bugfix_test(args: argparse.Namespace) -> int:
     # Anti-bundling check: command must target this test (or its file when it is the sole added test in that file).
     same_file_added = [t for t in all_added if t.startswith(f'{target_file}::')]
     cmd_str = shlex.join(args.command)
-    leaf = target_name.rsplit('.', 1)[-1].split('#', 1)[0]
     base_name_no_dup = target_name.split('#', 1)[0]
+    leaf = re.split(r'(?:\.|::|\s*>\s*)', base_name_no_dup)[-1]
     targets_name = (base_name_no_dup in cmd_str) or (leaf in cmd_str)
     targets_file = (target_file in cmd_str) or (PurePosixPath(target_file).stem in cmd_str)
     if len(same_file_added) > 1 and not targets_name:
@@ -2844,6 +3381,8 @@ def record_bugfix_test(args: argparse.Namespace) -> int:
     if head_target_bytes is None:
         die(f'cannot read {target_file} at {head[:12]}')
     test_file_hashes[target_file] = hashlib.sha256(head_target_bytes).hexdigest()
+    head_target_tests = extract_tests_from_source(target_file, head_target_bytes.decode('utf-8', errors='replace'))
+    ambiguous_names = {name for name, cnt in Counter(head_target_tests).items() if cnt > 1}
 
     with tempfile.TemporaryDirectory(prefix='tstack-bugfix-verify-') as td:
         base_wt = Path(td) / 'base'
@@ -2887,7 +3426,10 @@ def record_bugfix_test(args: argparse.Namespace) -> int:
             if base_proc.returncode == 0:
                 die(f'bug-fix test {canonical} PASSED on base {base_sha[:12]} (exit 0); '
                     'a bug-fix test must FAIL on base and PASS on head', 1)
-            base_outcome_err = _verify_runner_test_outcome(base_output, target_file, target_name, 'fail')
+            base_outcome_err = _verify_runner_test_outcome(
+                base_output, target_file, target_name, 'fail',
+                worktree=base_wt, command=args.command, ambiguous_names=ambiguous_names,
+            )
             if base_outcome_err:
                 die(f'bug-fix test {canonical} base verification rejected: {base_outcome_err}', 1)
 
@@ -2896,7 +3438,10 @@ def record_bugfix_test(args: argparse.Namespace) -> int:
             if head_proc.returncode != 0:
                 detail = head_output.decode('utf-8', errors='replace').strip()[:400]
                 die(f'bug-fix test {canonical} FAILED on head {head[:12]} (exit {head_proc.returncode}): {detail}', 1)
-            head_outcome_err = _verify_runner_test_outcome(head_output, target_file, target_name, 'pass')
+            head_outcome_err = _verify_runner_test_outcome(
+                head_output, target_file, target_name, 'pass',
+                worktree=head_wt, command=args.command, ambiguous_names=ambiguous_names,
+            )
             if head_outcome_err:
                 die(f'bug-fix test {canonical} head verification rejected: {head_outcome_err}', 1)
         finally:

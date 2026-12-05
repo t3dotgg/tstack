@@ -332,7 +332,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "d
       const akReceipt = diskReceipts.filter((r) => r.kind === "answer_key" && r.head === headSha).at(-1);
       expect(akReceipt).toBeDefined();
       expect(akReceipt?.grade_mode).toBe("oracle-grade");
-      expect(akReceipt?.inputs_sha256).toMatch(/^[0-9a-f]{64}$/u);
+      expect(akReceipt?.inputs_sha256).toBe("ece651022e982ce2deba26e23ce5d4ba06e8fb07f54c67efeffb9c051fec4440");
       expect(akReceipt?.rule_count).toBe(2);
       expect(akReceipt?.accepted).toBe(true);
       const sweepReceipt = diskReceipts.filter((r) => r.kind === "sweep" && r.head === headSha).at(-1);
