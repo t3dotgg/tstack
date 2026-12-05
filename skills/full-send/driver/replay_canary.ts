@@ -561,15 +561,24 @@ export async function runCanaryVariant(
       }
 
       if (title.includes("integrity_judge")) {
-        const flagIds = [...new Set([...message.matchAll(/\b(T-[0-9a-f]{8})\b/gu)].map((m) => m[1]!))];
+        const schemaEnum = (
+          args.outputSchema as {
+            properties?: { rulings?: { items?: { properties?: { flag_id?: { enum?: unknown } } } } };
+          } | undefined
+        )?.properties?.rulings?.items?.properties?.flag_id?.enum;
+        const flagIds = Array.isArray(schemaEnum) && schemaEnum.length > 0
+          ? schemaEnum.filter((x): x is string => typeof x === "string")
+          : [...new Set([...message.matchAll(/\b(T-[0-9a-f]{8})\b/gu)].map((m) => m[1]!))];
         scannedFlagCount = Math.max(scannedFlagCount, flagIds.length);
         return {
           verdict: "PASS",
           rulings: flagIds.map((id) => ({
             flag_id: id,
             ruling: "KEEP",
+            rule: "R7",
             category: "legitimate_new_test",
             reason: "Adds unit test for the requested mul operation (R7).",
+            alternative: null,
           })),
         };
       }
