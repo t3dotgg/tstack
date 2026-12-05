@@ -600,7 +600,7 @@ export interface PipelineOptions extends DriverOptions {
   readonly oracleCrossCheckSeeds?: number;
 }
 
-const BUILD_OUTPUT_SCHEMA: Record<string, unknown> = {
+export const BUILD_OUTPUT_SCHEMA: Record<string, unknown> = {
   type: "object",
   additionalProperties: false,
   required: ["claims", "grade_runner"],
@@ -610,7 +610,7 @@ const BUILD_OUTPUT_SCHEMA: Record<string, unknown> = {
   },
 };
 
-const FIX_OUTPUT_SCHEMA: Record<string, unknown> = {
+export const FIX_OUTPUT_SCHEMA: Record<string, unknown> = {
   type: "object",
   additionalProperties: false,
   required: ["claims", "grade_runner"],
@@ -738,7 +738,7 @@ export function defaultPushBranch(ctx: {
   }
 }
 
-function isTypeScriptStarterRepo(repoRoot: string, baseSha: string): boolean {
+export function isTypeScriptStarterRepo(repoRoot: string, baseSha: string): boolean {
   const hasTsConfig = runGitSync(["cat-file", "-e", `${baseSha}:tsconfig.base.json`], repoRoot).exitCode === 0;
   const hasArchScript = runGitSync(["cat-file", "-e", `${baseSha}:scripts/arch.py`], repoRoot).exitCode === 0;
   return hasTsConfig && hasArchScript;
@@ -818,7 +818,7 @@ function deriveBuilderGitFacts(params: {
   return { ok: true, headSha, branch };
 }
 
-function validateBuilderTurnSubmission(params: {
+export function validateBuilderTurnSubmission(params: {
   readonly waited: { readonly status?: unknown; readonly output?: unknown };
   readonly label: string;
   readonly repoRoot: string;
@@ -1018,7 +1018,7 @@ async function executeBuilderTurnWithRecovery(ctx: BuildContext | PipelineFixCon
   return { ...result.value, threadId: result.threadId, threadRunId: result.threadRunId };
 }
 
-async function runDefaultT3Build(ctx: BuildContext): Promise<BuildOutput> {
+export async function runDefaultT3Build(ctx: BuildContext): Promise<BuildOutput> {
   const requestText = readFileSync(ctx.requestPath, "utf8");
   const baseClientRequestId =
     ctx.resumedCycle && ctx.resumedCycle > 0
@@ -1106,7 +1106,7 @@ async function runDefaultT3Build(ctx: BuildContext): Promise<BuildOutput> {
   };
 }
 
-async function runDefaultT3Fix(ctx: PipelineFixContext): Promise<PipelineFixOutput> {
+export async function runDefaultT3Fix(ctx: PipelineFixContext): Promise<PipelineFixOutput> {
   const initialThreadId = ctx.existingThreadId ?? ctx.builderThreadId;
   if (!initialThreadId) {
     throw new Error(`Cannot run default T3 fix for stage '${ctx.stage}' without builderThreadId.`);
