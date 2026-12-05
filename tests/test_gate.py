@@ -2645,13 +2645,18 @@ class GateTests(unittest.TestCase):
                 'ContCase = LibraryBase\n'
                 'for _ in (1,):\n    ContCase = unittest.TestCase\n    continue\n'
                 'else:\n    class LoopElse(ContCase):\n        def testLoopElse(self): pass\n'
+                '    ContCase = LibraryBase\n'
+                'class AfterLoopElse(ContCase):\n    def testAfterHelper(self): pass\n'
+                'FinCase = LibraryBase\n'
+                'for _ in (1,):\n    try:\n        continue\n    finally:\n        FinCase = unittest.TestCase\n'
+                'else:\n    class FinElse(FinCase):\n        def testFin(self): pass\n'
                 'class Checks(FallbackCase):\n    def testFallback(self): pass\n'
                 'TestCase = LibraryBase\n'
                 'if True:\n'
                 '    class Guarded(unittest.TestCase):\n        def testCond(self): pass\n'
                 'class Real(unittest.TestCase):\n    def testReal(self): pass\n'
             ),
-            ['InExcept.testInExcept', 'LoopElse.testLoopElse', 'Checks.testFallback', 'Guarded.testCond', 'Real.testReal'],
+            ['InExcept.testInExcept', 'LoopElse.testLoopElse', 'FinElse.testFin', 'Checks.testFallback', 'Guarded.testCond', 'Real.testReal'],
         )
         # Go TestMain(*testing.M) setup hook (including Unicode param name and trailing comma) is excluded, while
         # runnable TestMain(*testing.T) and Unicode test identifiers (`TestÉcart`, `TestÜbertrag`, `Testª`, `Testᵃ`) ARE counted.
@@ -2718,16 +2723,18 @@ class GateTests(unittest.TestCase):
         self.assertIsNotNone(
             gate_mod._verify_runner_test_outcome(beta_fail, 'beta/external_test.go', 'TestTotal', 'fail', worktree=go_wt)
         )
-        # Bun suite qualification (including expression-bodied arrow describe) + duplicate refusal.
+        # Bun/Node suite qualification (including expression-bodied arrow describe and default `node:test` import) + duplicate refusal.
         bun_src = (
             'import { describe, test } from "bun:test";\n'
+            'import check from "node:test";\n'
             'describe("alpha", () => { test("computes total", () => {}); });\n'
             'describe("beta", () => { test("computes total", () => {}); });\n'
             'describe("literal", () => test("arrow body", () => {}));\n'
+            'check("node default", () => {});\n'
         )
         self.assertEqual(
             gate_mod._extract_js_ts_tests(bun_src),
-            ['alpha > computes total', 'beta > computes total', 'literal > arrow body'],
+            ['alpha > computes total', 'beta > computes total', 'literal > arrow body', 'node default'],
         )
         bun_alpha_pass = b'math.test.ts:\n\xe2\x9c\x93 alpha > computes total [0.10ms]\n'
         self.assertIsNotNone(
@@ -2844,9 +2851,9 @@ class GateTests(unittest.TestCase):
         (xpkg_wt / 'alpha' / 'Cargo.toml').write_text('[package]\nname = "alpha"\nversion = "0.1.0"\n')
         (xpkg_wt / 'alpha' / 'src' / 'lib.rs').write_text(
             'const _: char = \'"\';\n'
-            '# /* c */ [path /* c */ = /* c */ r"../tests/included.rs"] mod inc;\n'
+            '# /* c */ [path /* c */ = /* c */ "..\\x2ftests\\u{2f}included.rs"] mod inc;\n'
             'include /* c */ ! (/* c */ "../tests//inc_macro.rs");\n'
-            'mod inner { const _: &str = "}"; #[path = "../../tests/in_mod.rs"] mod m; }\n'
+            'mod inner { include!{"empty.inc"} const _: &str = "}"; #[path = "../../tests/in_mod.rs"] mod m; }\n'
             '#[path = "../tests"] mod via_path { #[path = "via_mod.rs"] mod v; }\n'
         )
         (xpkg_wt / 'alpha' / 'tests' / 'included.rs').write_text('pub fn v() -> i32 { 0 }\n#[cfg(test)] mod t { #[test] fn ok() {} }\n')

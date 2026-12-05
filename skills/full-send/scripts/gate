@@ -1783,6 +1783,7 @@ JS_TEST_LIBRARIES = {
     'bun:test', 'vitest', '@effect/vitest', 'node:test', '@jest/globals', 'jest',
     'mocha', 'ava', 'tape', '@playwright/test', 'playwright/test', 'uvu',
 }
+JS_DEFAULT_TEST_LIBRARIES = {'node:test', 'ava', 'tape', 'uvu'}
 
 
 def test_budget_for_rules(rule_count: int) -> tuple[str, int, int]:
@@ -2166,6 +2167,7 @@ def _extract_python_tests(source: str) -> list[str]:
         break_snapshots: list[dict[str, bool]] | None = None,
         continue_snapshots: list[dict[str, bool]] | None = None,
         exc_snapshots: list[dict[str, bool]] | None = None,
+        emit: bool = True,
     ) -> bool:
         """Visit statements sequentially; return True if control unconditionally exits (break/continue/return/raise)."""
         def _snap_exc() -> None:
@@ -2205,14 +2207,14 @@ def _extract_python_tests(source: str) -> list[str]:
                 cls_is_tc = any(_expr_is_testcase(b, bindings) for b in node.bases)
                 bindings[node.name] = cls_is_tc
                 cls_collect = cls_is_tc or node.name.startswith('Test')
-                visit_stmts(node.body, [*class_stack, node.name], dict(bindings), collect_class=cls_collect)
+                visit_stmts(node.body, [*class_stack, node.name], dict(bindings), collect_class=cls_collect, emit=emit)
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 # Both unittest (TestCase subclasses) and pytest (top-level functions and Test* classes)
                 # collect functions/methods whose names start with `test`, while ignoring helper classes
                 # and never leaking function-local bindings into the enclosing scope.
                 if not class_stack:
                     bindings[node.name] = False
-                if (not class_stack or collect_class) and node.name.startswith('test'):
+                if emit and (not class_stack or collect_class) and node.name.startswith('test'):
                     prefix = f'{".".join(class_stack)}.' if class_stack else ''
                     found.append(f'{prefix}{node.name}')
             elif isinstance(node, ast.If):
@@ -2220,11 +2222,13 @@ def _extract_python_tests(source: str) -> list[str]:
                 b_else = dict(bindings)
                 then_ex = visit_stmts(
                     node.body, class_stack, b_then, collect_class=collect_class,
-                    break_snapshots=break_snapshots, continue_snapshots=continue_snapshots, exc_snapshots=exc_snapshots,
+                    break_snapshots=break_snapshots, continue_snapshots=continue_snapshots,
+                    exc_snapshots=exc_snapshots, emit=emit,
                 )
                 else_ex = visit_stmts(
                     node.orelse, class_stack, b_else, collect_class=collect_class,
-                    break_snapshots=break_snapshots, continue_snapshots=continue_snapshots, exc_snapshots=exc_snapshots,
+                    break_snapshots=break_snapshots, continue_snapshots=continue_snapshots,
+                    exc_snapshots=exc_snapshots, emit=emit,
                 )
                 live: list[dict[str, bool]] = []
                 if not then_ex:
@@ -2237,70 +2241,121 @@ def _extract_python_tests(source: str) -> list[str]:
             elif isinstance(node, (ast.With, ast.AsyncWith)):
                 if visit_stmts(
                     node.body, class_stack, bindings, collect_class=collect_class,
-                    break_snapshots=break_snapshots, continue_snapshots=continue_snapshots, exc_snapshots=exc_snapshots,
+                    break_snapshots=break_snapshots, continue_snapshots=continue_snapshots,
+                    exc_snapshots=exc_snapshots, emit=emit,
                 ):
                     return True
             elif isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
                 # Loop `else` runs when the loop exhausts (0 iterations, fallthrough, OR `continue`), never after `break`.
+                # Post-loop control can ONLY come from `else` (when it falls through) or `break` snapshots.
                 b_body = dict(bindings)
                 loop_breaks: list[dict[str, bool]] = []
                 loop_continues: list[dict[str, bool]] = []
                 body_ex = visit_stmts(
                     node.body, class_stack, b_body, collect_class=collect_class,
-                    break_snapshots=loop_breaks, continue_snapshots=loop_continues, exc_snapshots=exc_snapshots,
+                    break_snapshots=loop_breaks, continue_snapshots=loop_continues,
+                    exc_snapshots=exc_snapshots, emit=emit,
                 )
                 b_else = dict(bindings)
                 else_inputs = [dict(bindings), *loop_continues]
                 if not body_ex:
                     else_inputs.append(b_body)
                 _merge_branch_bindings(b_else, else_inputs, exhaustive=False)
-                visit_stmts(
+                else_ex = visit_stmts(
                     getattr(node, 'orelse', []), class_stack, b_else, collect_class=collect_class,
-                    break_snapshots=break_snapshots, continue_snapshots=continue_snapshots, exc_snapshots=exc_snapshots,
+                    break_snapshots=break_snapshots, continue_snapshots=continue_snapshots,
+                    exc_snapshots=exc_snapshots, emit=emit,
                 )
-                post_branches = [dict(bindings), b_else, *loop_breaks, *loop_continues]
-                if not body_ex:
-                    post_branches.append(b_body)
-                _merge_branch_bindings(bindings, post_branches, exhaustive=False)
+                post_branches = [*loop_breaks]
+                if not else_ex:
+                    post_branches.append(b_else)
+                if not post_branches:
+                    return True
+                _merge_branch_bindings(bindings, post_branches, exhaustive=True)
             elif isinstance(node, ast.Try):
                 # Exceptions may occur at any statement (including nested compound statements) in `try`.
+                # When `finally` is present, apply it to every outgoing control-flow state (normal, break, continue, exc).
+                has_finally = bool(node.finalbody)
+                inner_breaks: list[dict[str, bool]] | None = [] if has_finally else break_snapshots
+                inner_continues: list[dict[str, bool]] | None = [] if has_finally else continue_snapshots
                 b_try = dict(bindings)
                 try_exc: list[dict[str, bool]] = [dict(bindings)]
                 try_ex = visit_stmts(
                     node.body, class_stack, b_try, collect_class=collect_class,
-                    break_snapshots=break_snapshots, continue_snapshots=continue_snapshots, exc_snapshots=try_exc,
+                    break_snapshots=inner_breaks, continue_snapshots=inner_continues,
+                    exc_snapshots=try_exc, emit=emit,
                 )
                 try_exc.append(dict(b_try))
-                if exc_snapshots is not None:
-                    exc_snapshots.extend(try_exc)
                 b_handler_base = dict(bindings)
                 for snap in try_exc:
                     for k, v in snap.items():
                         if v:
                             b_handler_base[k] = True
                 live_try: list[dict[str, bool]] = []
+                outer_exc_from_try: list[dict[str, bool]] = list(try_exc) if not node.handlers else []
                 if not try_ex:
+                    orelse_exc: list[dict[str, bool]] = []
                     if not visit_stmts(
                         node.orelse, class_stack, b_try, collect_class=collect_class,
-                        break_snapshots=break_snapshots, continue_snapshots=continue_snapshots, exc_snapshots=exc_snapshots,
+                        break_snapshots=inner_breaks, continue_snapshots=inner_continues,
+                        exc_snapshots=orelse_exc, emit=emit,
                     ):
                         live_try.append(b_try)
+                    outer_exc_from_try.extend(orelse_exc)
                 for h in node.handlers:
                     b_h = dict(b_handler_base)
+                    h_exc: list[dict[str, bool]] = []
                     if not visit_stmts(
                         h.body, class_stack, b_h, collect_class=collect_class,
-                        break_snapshots=break_snapshots, continue_snapshots=continue_snapshots, exc_snapshots=exc_snapshots,
+                        break_snapshots=inner_breaks, continue_snapshots=inner_continues,
+                        exc_snapshots=h_exc, emit=emit,
                     ):
                         live_try.append(b_h)
-                if live_try:
+                    outer_exc_from_try.extend(h_exc)
+                if has_finally:
+                    for br_snap in (inner_breaks or []):
+                        b_fin = dict(br_snap)
+                        fin_ex = visit_stmts(
+                            node.finalbody, class_stack, b_fin, collect_class=collect_class,
+                            break_snapshots=break_snapshots, continue_snapshots=continue_snapshots,
+                            exc_snapshots=exc_snapshots, emit=False,
+                        )
+                        if not fin_ex and break_snapshots is not None:
+                            break_snapshots.append(b_fin)
+                    for ct_snap in (inner_continues or []):
+                        b_fin = dict(ct_snap)
+                        fin_ex = visit_stmts(
+                            node.finalbody, class_stack, b_fin, collect_class=collect_class,
+                            break_snapshots=break_snapshots, continue_snapshots=continue_snapshots,
+                            exc_snapshots=exc_snapshots, emit=False,
+                        )
+                        if not fin_ex and continue_snapshots is not None:
+                            continue_snapshots.append(b_fin)
+                    if exc_snapshots is not None:
+                        for ex_snap in outer_exc_from_try:
+                            b_fin = dict(ex_snap)
+                            fin_ex = visit_stmts(
+                                node.finalbody, class_stack, b_fin, collect_class=collect_class,
+                                break_snapshots=break_snapshots, continue_snapshots=continue_snapshots,
+                                exc_snapshots=exc_snapshots, emit=False,
+                            )
+                            if not fin_ex:
+                                exc_snapshots.append(b_fin)
+                    if live_try:
+                        _merge_branch_bindings(bindings, live_try, exhaustive=True)
+                    fin_norm_ex = visit_stmts(
+                        node.finalbody, class_stack, bindings, collect_class=collect_class,
+                        break_snapshots=break_snapshots, continue_snapshots=continue_snapshots,
+                        exc_snapshots=exc_snapshots, emit=emit,
+                    )
+                    if fin_norm_ex or not live_try:
+                        return True
+                else:
+                    if exc_snapshots is not None:
+                        exc_snapshots.extend(outer_exc_from_try)
+                    if not live_try:
+                        return True
                     _merge_branch_bindings(bindings, live_try, exhaustive=True)
-                if visit_stmts(
-                    node.finalbody, class_stack, bindings, collect_class=collect_class,
-                    break_snapshots=break_snapshots, continue_snapshots=continue_snapshots, exc_snapshots=exc_snapshots,
-                ):
-                    return True
-                if not live_try:
-                    return True
             _snap_exc()
         return False
 
@@ -2470,6 +2525,30 @@ def _extract_js_ts_tests(source: str) -> list[str]:
                         ns_aliases.add(tokens[j + 2][1])
                     scan_i = j + 5
                     continue
+                # Default import: `import check from "node:test"` or `import check, { ... } from "node:test"`
+                if j < tlen and tokens[j][0] == 'id' and tokens[j][1] != 'from':
+                    default_id = tokens[j][1]
+                    if j + 2 < tlen and tokens[j + 1] == ('id', 'from') and tokens[j + 2][0] == 'str':
+                        lib_name = tokens[j + 2][1]
+                        if lib_name in JS_DEFAULT_TEST_LIBRARIES:
+                            test_aliases.add(default_id)
+                            if lib_name == 'node:test':
+                                ns_aliases.add(default_id)
+                        scan_i = j + 3
+                        continue
+                    if j + 1 < tlen and tokens[j + 1] == ('sym', ','):
+                        # Look ahead for `from "<lib>"` after the named/namespace part.
+                        fk = j + 2
+                        while fk < tlen and tokens[fk] != ('sym', ';'):
+                            if tokens[fk] == ('id', 'from') and fk + 1 < tlen and tokens[fk + 1][0] == 'str':
+                                lib_name = tokens[fk + 1][1]
+                                if lib_name in JS_DEFAULT_TEST_LIBRARIES:
+                                    test_aliases.add(default_id)
+                                    if lib_name == 'node:test':
+                                        ns_aliases.add(default_id)
+                                break
+                            fk += 1
+                        j += 2
                 while j < tlen and tokens[j] not in (('sym', ';'), ('sym', '{')):
                     j += 1
                 if j < tlen and tokens[j] == ('sym', '{'):
@@ -3695,7 +3774,7 @@ def _tokenize_rust_for_includes(source: str) -> list[tuple[str, str]]:
         if ch in ('b', 'c') and nxt in ('"', "'") and (i == 0 or not (source[i - 1].isalnum() or source[i - 1] == '_')):
             i += 1
             ch = source[i]
-        # Normal double-quoted string literal
+        # Normal double-quoted string literal (decoding Rust escapes: \n, \r, \t, \0, \xHH, \u{...}, \-newline)
         if ch == '"':
             i += 1
             buf: list[str] = []
@@ -3703,14 +3782,45 @@ def _tokenize_rust_for_includes(source: str) -> list[tuple[str, str]]:
                 c = source[i]
                 if c == '\\' and i + 1 < n:
                     esc = source[i + 1]
+                    if esc == '\n' or (esc == '\r' and i + 2 < n and source[i + 2] == '\n'):
+                        i += 3 if esc == '\r' else 2
+                        while i < n and source[i] in (' ', '\t', '\r', '\n'):
+                            i += 1
+                        continue
                     if esc == 'n':
                         buf.append('\n')
-                    elif esc == 'r':
+                        i += 2
+                        continue
+                    if esc == 'r':
                         buf.append('\r')
-                    elif esc == 't':
+                        i += 2
+                        continue
+                    if esc == 't':
                         buf.append('\t')
-                    else:
-                        buf.append(esc)
+                        i += 2
+                        continue
+                    if esc == '0':
+                        buf.append('\0')
+                        i += 2
+                        continue
+                    if esc == 'x' and i + 3 < n:
+                        try:
+                            buf.append(chr(int(source[i + 2:i + 4], 16)))
+                            i += 4
+                            continue
+                        except ValueError:
+                            pass
+                    if esc == 'u' and i + 2 < n and source[i + 2] == '{':
+                        close_b = source.find('}', i + 3)
+                        if close_b != -1:
+                            hex_digits = source[i + 3:close_b].replace('_', '')
+                            try:
+                                buf.append(chr(int(hex_digits, 16)))
+                                i = close_b + 1
+                                continue
+                            except ValueError:
+                                pass
+                    buf.append(esc)
                     i += 2
                     continue
                 if c == '"':
@@ -3823,16 +3933,23 @@ def _rust_file_included_by_non_test(worktree: Path, target_abs: Path) -> bool:
                 pending_mod_path = None
                 i += 1
                 continue
-            # `include ! ( <str> [,] )` / `[ <str> ]` / `{ <str> }` (comments already stripped by tokenizer)
+            # `include ! ( <str> [,] )` / `[ <str> [,] ]` / `{ <str> [,] }`
+            # Consume the matching closing delimiter so braced `include!{"..."}` never unbalances `brace_depth`.
             if (tk == ('id', 'include')
                     and i + 3 < tlen
                     and tokens[i + 1] == ('sym', '!')
                     and tokens[i + 2] in (('sym', '('), ('sym', '['), ('sym', '{'))
                     and tokens[i + 3][0] == 'str'):
+                close_sym = {'(': ')', '[': ']', '{': '}'}[tokens[i + 2][1]]
                 inc = tokens[i + 3][1]
                 if inc and (rs_res.parent / inc).resolve() == target_abs:
                     return True
-                i += 4
+                end_i = i + 4
+                if end_i < tlen and tokens[end_i] == ('sym', ','):
+                    end_i += 1
+                if end_i < tlen and tokens[end_i] == ('sym', close_sym):
+                    end_i += 1
+                i = end_i
                 continue
             # `# [ path = <str> ]`
             if (tk == ('sym', '#')
