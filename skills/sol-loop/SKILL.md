@@ -19,8 +19,8 @@ of scope creep and don't be scared to push back.
 - Extend to 5 only for security, permissions, auth, data loss, or
   state/concurrency, while a blocker or should stays open with evidence. Or when
   the user asks.
-- Stop early if a round returns only nits. Declined nits and comment,
-  doc, or format-only fixes need no new round.
+- Stop early if a round returns only nits. Declined nits, comment/doc/format-only
+  fixes, and deleting or trimming low-value tests need no new round.
 - One reviewer only. Sol must not start subagents or reviewers.
 - Keep a ledger: id, severity, outcome, usage if returned. Never guess it.
 
@@ -69,7 +69,10 @@ Repo: <abs path> Base: <sha> Intent: <intent> Out of scope: <scope> Checks: <res
 See: git diff <base> [-- <paths>]; git status --short (read untracked).
 Read surrounding code. Find bugs, broken callers, mismatch with intent.
 Skip style unless it hides a bug. Hold to the smallest change. Flag code,
-tests, or guards the intent does not need. Other paths, rare cases, small
+guards, or low-value/redundant tests the intent does not need (name the fix:
+delete, trim, or fold). Do not ask for permanent tests on rare cases, UI
+polish, or nits; ask for a test only when you name the realistic future
+regression and why existing checks miss it. Other paths, rare cases, small
 perf, extra compat: nits.
 blocker = intended case wrong. should = real bug callers will hit, in intent. nit = rest.
 Reply:
@@ -79,12 +82,15 @@ S1 [blocker|should|nit] <file>:<line> <claim>. Fix: <suggestion> (stable ids)
 
 ## 3. Answer findings
 
-Check each finding and severity yourself. Another path, rare case, or
-small cost is a nit, whatever label it came with.
+Check each finding and severity yourself. Another path, rare case, small
+cost, or a bare "add a test" ask that does not clear the repo's testing bar
+is a nit, whatever label it came with.
 
 - Agree: smallest fix. Prefer delete or narrow over new lock, cache,
-  helper, or option. Fix the case that happened. Add one focused test
-  that fails without the fix, if intent needs it.
+  helper, or option. Fix the case that happened and prove the fix (repro,
+  throwaway test, or runtime check). Commit a permanent test only if it
+  clears the repo's testing bar; delete throwaway repro tests after
+  verifying. Never add tests to satisfy a nit or optional suggestion.
 - Disagree: say why, with evidence (file:line, test, output).
 - Out of scope or nit: decline in one line. List as follow-up.
 
