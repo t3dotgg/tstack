@@ -1297,7 +1297,8 @@ export async function verifyRunnerShimOnCommit(params: {
 
 /**
  * Compares and renders in Python so integers keep their exact value, as keytool sees them (JavaScript's
- * JSON.parse would round large integers). Values are compared by canonical JSON text.
+ * JSON.parse would round large integers). Equality is keytool's `_json_equal`: bool never equals a number,
+ * other numbers compare by value (1 == 1.0), lists and objects recursively.
  */
 const FIXTURE_FEEDBACK_PY = String.raw`
 import json, sys
@@ -1305,26 +1306,35 @@ MAX = 1500
 def clip(v):
     t = json.dumps(v, sort_keys=True)
     return t if len(t) <= MAX else t[:MAX] + "... (%d chars in all)" % len(t)
-def canon(v):
-    return json.dumps(v, sort_keys=True)
+def same(a, b):
+    if type(a) is bool or type(b) is bool:
+        return type(a) is type(b) and a == b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return a == b
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, list):
+        return len(a) == len(b) and all(same(x, y) for x, y in zip(a, b))
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(same(a[k], b[k]) for k in a)
+    return a == b
 req = json.load(sys.stdin)
 oracles = [[r["value"] for r in json.loads(raw)["results"]] for raw in req["oracles"]]
 runner = [r["value"] for r in json.loads(req["runner"])["results"]] if req["runner"] is not None else None
 lines = []
 for i, f in enumerate(req["fixtures"]):
     expected = oracles[0][i]
-    if any(canon(o[i]) != canon(expected) for o in oracles[1:]):
+    if not all(same(o[i], expected) for o in oracles[1:]):
         continue
     line = "- [%s] input %s: expected %s" % (f["rule"], clip(f["input"]), clip(expected))
     if runner is not None:
-        same = canon(runner[i]) == canon(expected)
-        line += "; your runner returned %s (%s)" % (clip(runner[i]), "matches" if same else "differs")
+        line += "; your runner returned %s (%s)" % (clip(runner[i]), "matches" if same(runner[i], expected) else "differs")
     lines.append(line)
 if lines:
     out = ["Public fixtures for the failed rule(s): the output every oracle agrees on, and what your runner returned. Make your code and runner return exactly the expected output for these, and for every hidden input of the same rules:"]
     out += lines
     if runner is None:
-        err = req["runnerError"] or "unknown error"
+        err = " ".join((req["runnerError"] or "unknown error").split())
         out.append("- Your runner failed on these fixtures: " + (err if len(err) <= 500 else err[:500] + "..."))
     sys.stdout.write("\n".join(out))
 `;
