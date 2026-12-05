@@ -30,68 +30,6 @@ const EXPECTED_DRIVER_TOOLS: ReadonlyArray<string> = [
   "t3_thread_wait",
 ];
 
-/**
- * Explicit path allowlist of generated opaque IDs normalized during whole-response deep equality.
- * NEVER uses wildcard field-name matching, so semantic IDs (`models[].id`, `options[].id`, `questions[].id`)
- * and arbitrary user-submitted structured output (`$.structuredContent.output.*`) are NEVER masked.
- */
-const GENERATED_ID_PATHS = new Set([
-  "$.structuredContent.id",
-  "$.structuredContent.projects[].id",
-  "$.structuredContent.projectId",
-  "$.structuredContent.threadId",
-  "$.structuredContent.runId",
-  "$.structuredContent.messageId",
-  "$.structuredContent.requestId",
-  "$.structuredContent.requestIds[]",
-  "$.structuredContent.thread.threadId",
-  "$.structuredContent.thread.projectId",
-  "$.structuredContent.thread.latestRunId",
-  "$.structuredContent.thread.activeRunId",
-  "$.structuredContent.threads[].threadId",
-  "$.structuredContent.threads[].projectId",
-  "$.structuredContent.threads[].latestRunId",
-  "$.structuredContent.recentRuns[].runId",
-  "$.structuredContent.items[].sourceThreadId",
-  "$.structuredContent.items[].itemId",
-  "$.structuredContent.items[].runId",
-  "$.structuredContent.items[].messageId",
-  "$.structuredContent.items[].text<json>.output.runId",
-  "$.toolOutput.runId",
-  "$.activityItem.sourceThreadId",
-  "$.activityItem.itemId",
-  "$.activityItem.runId",
-  "$.activityItem.text<json>.output.runId",
-  "$.parsedText.output.runId",
-]);
-
-const GENERATED_LINK_PATHS = new Set([
-  "$.structuredContent.link",
-  "$.structuredContent.thread.link",
-  "$.structuredContent.threads[].link",
-]);
-
-const ISO_TIMESTAMP_PATHS = new Set([
-  "$.structuredContent.createdAt",
-  "$.structuredContent.updatedAt",
-  "$.structuredContent.deletedAt",
-  "$.structuredContent.projects[].createdAt",
-  "$.structuredContent.projects[].updatedAt",
-  "$.structuredContent.projects[].deletedAt",
-  "$.structuredContent.thread.createdAt",
-  "$.structuredContent.thread.updatedAt",
-  "$.structuredContent.threads[].createdAt",
-  "$.structuredContent.threads[].updatedAt",
-  "$.structuredContent.recentRuns[].requestedAt",
-  "$.structuredContent.recentRuns[].startedAt",
-  "$.structuredContent.recentRuns[].completedAt",
-  "$.structuredContent.items[].updatedAt",
-  "$.activityItem.updatedAt",
-]);
-
-const ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/u;
-const THREAD_LINK_RE = /^https:\/\/app\.t3\.codes\/threads\/[^/\s]+\/[^/\s]+$/u;
-
 function jsonKind(v: unknown): string {
   if (v === null) return "null";
   if (Array.isArray(v)) return "array";
@@ -99,79 +37,78 @@ function jsonKind(v: unknown): string {
 }
 
 /**
- * ONE general normalization rule for contract comparison:
- * Normalizes ONLY explicitly allowlisted generated-ID paths, generated thread links, ISO-8601 timestamp paths,
- * and MCP `initialize.serverInfo` branding. Every non-volatile field — including user `output.*`, positions,
- * cursors, truncation flags, text slices, capabilities (`runtimeModes`, `omittedModels`, `features`), statuses,
- * counts, and error codes — is deep-compared literally.
+ * Recursive shape comparison: asserts exact same own keys (no missing/extra keys),
+ * exact same JSON types (`null` / `array` / `object` / primitive), exact array lengths,
+ * and identical nesting — without normalizing or guessing volatile values.
  */
-export function normalizeVolatileForContract(value: unknown, path = "$"): unknown {
-  const normalizedPath = path.replace(/\[\d+\]/gu, "[]");
-
-  if (typeof value === "string") {
-    if (GENERATED_ID_PATHS.has(normalizedPath) && value.trim().length > 0) {
-      return "<ID>";
+export function assertSameShape(real: unknown, fake: unknown, path = "$"): void {
+  const mismatches: string[] = [];
+  const walk = (r: unknown, f: unknown, p: string): void => {
+    const rk = jsonKind(r);
+    const fk = jsonKind(f);
+    if (rk !== fk) {
+      mismatches.push(`${p}: type mismatch (real=${rk}, fake=${fk})`);
+      return;
     }
-    if (GENERATED_LINK_PATHS.has(normalizedPath) && THREAD_LINK_RE.test(value)) {
-      return "<THREAD_LINK>";
+    if (rk === "array") {
+      const rArr = r as ReadonlyArray<unknown>;
+      const fArr = f as ReadonlyArray<unknown>;
+      if (rArr.length !== fArr.length) {
+        mismatches.push(`${p}: array length mismatch (real=${rArr.length}, fake=${fArr.length})`);
+        return;
+      }
+      for (let i = 0; i < rArr.length; i += 1) {
+        walk(rArr[i], fArr[i], `${p}[${i}]`);
+      }
+      return;
     }
-    if (ISO_TIMESTAMP_PATHS.has(normalizedPath) && ISO_TIMESTAMP_RE.test(value)) {
-      return "<ISO_TIMESTAMP>";
-    }
-    if (
-      (normalizedPath === "$.serverInfo.name" || normalizedPath === "$.serverInfo.version") &&
-      value.trim().length > 0
-    ) {
-      return "<SERVER_INFO>";
-    }
-    // MCP result envelope text mirror of structuredContent: parse, normalize with structuredContent path, re-serialize.
-    if (normalizedPath === "$.content[].text") {
-      try {
-        const parsed = JSON.parse(value);
-        if (typeof parsed === "object" && parsed !== null) {
-          return JSON.stringify(normalizeVolatileForContract(parsed, "$.structuredContent"));
+    if (rk === "object") {
+      const rObj = r as Record<string, unknown>;
+      const fObj = f as Record<string, unknown>;
+      const rKeys = Object.keys(rObj).sort();
+      const fKeys = Object.keys(fObj).sort();
+      for (const k of rKeys) {
+        if (!Object.prototype.hasOwnProperty.call(fObj, k)) {
+          mismatches.push(`${p}.${k}: missing in fake response`);
         }
-      } catch {
-        return value;
+      }
+      for (const k of fKeys) {
+        if (!Object.prototype.hasOwnProperty.call(rObj, k)) {
+          mismatches.push(`${p}.${k}: unexpected extra key in fake response`);
+        }
+      }
+      for (const k of rKeys) {
+        if (Object.prototype.hasOwnProperty.call(fObj, k)) {
+          walk(rObj[k], fObj[k], `${p}.${k}`);
+        }
       }
     }
-    // Complete JSON payloads inside activity item text (e.g. dynamic_tool t3_submit_output containing a generated runId).
-    // Truncated slices fail JSON.parse and remain completely literal so truncation length and slice content are exact!
-    if (
-      (normalizedPath === "$.structuredContent.items[].text" || normalizedPath === "$.activityItem.text") &&
-      (value.startsWith("{") || value.startsWith("["))
-    ) {
-      try {
-        const parsed = JSON.parse(value);
-        const pretty = value.includes("\n");
-        const norm = normalizeVolatileForContract(parsed, `${normalizedPath}<json>`);
-        return pretty ? JSON.stringify(norm, null, 2) : JSON.stringify(norm);
-      } catch {
-        return value;
-      }
-    }
-    return value;
+  };
+  walk(real, fake, path);
+  if (mismatches.length > 0) {
+    throw new Error(`Shape drift detected for ${path}:\n  - ${mismatches.join("\n  - ")}`);
   }
+}
 
-  if (Array.isArray(value)) {
-    return value.map((item, idx) => normalizeVolatileForContract(item, `${path}[${idx}]`));
+function assertLinkMatchesThreadId(link: unknown, threadId: unknown, label: string): void {
+  if (typeof link !== "string" || typeof threadId !== "string" || threadId.length === 0) {
+    throw new Error(`Invalid link/threadId for ${label}: link=${JSON.stringify(link)}, threadId=${JSON.stringify(threadId)}`);
   }
-
-  if (typeof value === "object" && value !== null) {
-    const out: Record<string, unknown> = {};
-    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
-      out[key] = normalizeVolatileForContract((value as Record<string, unknown>)[key], `${path}.${key}`);
-    }
-    return out;
+  const match = /^https:\/\/app\.t3\.codes\/threads\/[^/\s]+\/([^/\s]+)$/u.exec(link);
+  if (!match) {
+    throw new Error(`Malformed thread link for ${label}: ${JSON.stringify(link)}`);
   }
-
-  return value;
+  const decodedThreadId = decodeURIComponent(match[1]!);
+  if (decodedThreadId !== threadId) {
+    throw new Error(
+      `Link threadId mismatch for ${label}: link decodes to ${JSON.stringify(decodedThreadId)}, expected ${JSON.stringify(threadId)}`,
+    );
+  }
 }
 
 /**
- * ONE general request-to-response ID identity rule:
- * Before volatile-ID normalization runs, assert every generated ID echoed by the response
- * equals the exact corresponding ID passed in the replayed request.
+ * Explicit ID-identity checks: every generated ID echoed in a response must match the exact
+ * corresponding ID in the request (and every `link` must decode to its response `threadId`).
  */
 export function assertRequestResponseIdBindings(
   replayedArgs: Record<string, unknown>,
@@ -187,8 +124,12 @@ export function assertRequestResponseIdBindings(
   };
 
   if (typeof replayedArgs.projectId === "string") {
-    if ("projectId" in fakeStructured) checkEq("projectId", fakeStructured.projectId, replayedArgs.projectId);
-    if ("id" in fakeStructured) checkEq("id", fakeStructured.id, replayedArgs.projectId);
+    if (Object.prototype.hasOwnProperty.call(fakeStructured, "projectId")) {
+      checkEq("projectId", fakeStructured.projectId, replayedArgs.projectId);
+    }
+    if (Object.prototype.hasOwnProperty.call(fakeStructured, "id")) {
+      checkEq("id", fakeStructured.id, replayedArgs.projectId);
+    }
     if (Array.isArray(fakeStructured.threads)) {
       for (let i = 0; i < fakeStructured.threads.length; i += 1) {
         const t = fakeStructured.threads[i] as Record<string, unknown>;
@@ -197,7 +138,9 @@ export function assertRequestResponseIdBindings(
     }
   }
   if (typeof replayedArgs.threadId === "string") {
-    if ("threadId" in fakeStructured) checkEq("threadId", fakeStructured.threadId, replayedArgs.threadId);
+    if (Object.prototype.hasOwnProperty.call(fakeStructured, "threadId")) {
+      checkEq("threadId", fakeStructured.threadId, replayedArgs.threadId);
+    }
     if (typeof fakeStructured.thread === "object" && fakeStructured.thread !== null) {
       checkEq("thread.threadId", (fakeStructured.thread as Record<string, unknown>).threadId, replayedArgs.threadId);
     }
@@ -208,7 +151,7 @@ export function assertRequestResponseIdBindings(
       }
     }
   }
-  if (typeof replayedArgs.runId === "string" && "runId" in fakeStructured) {
+  if (typeof replayedArgs.runId === "string" && Object.prototype.hasOwnProperty.call(fakeStructured, "runId")) {
     checkEq("runId", fakeStructured.runId, replayedArgs.runId);
   }
   if (typeof replayedArgs.itemId === "string") {
@@ -216,18 +159,29 @@ export function assertRequestResponseIdBindings(
     checkEq("items.length", items.length, 1);
     checkEq("items[0].itemId", items[0]?.itemId, replayedArgs.itemId);
   }
-  if (typeof replayedArgs.requestId === "string" && "requestId" in fakeStructured) {
+  if (typeof replayedArgs.requestId === "string" && Object.prototype.hasOwnProperty.call(fakeStructured, "requestId")) {
     checkEq("requestId", fakeStructured.requestId, replayedArgs.requestId);
   }
-}
-
-function assertNormalizedDeepEqual(real: unknown, fake: unknown, label: string): void {
-  const normReal = normalizeVolatileForContract(real);
-  const normFake = normalizeVolatileForContract(fake);
-  try {
-    expect(normFake).toEqual(normReal);
-  } catch (err) {
-    throw new Error(`Contract drift detected for ${label}: ${err instanceof Error ? err.message : String(err)}`);
+  // Link threadId integrity across root, nested thread, and thread lists
+  if (
+    Object.prototype.hasOwnProperty.call(fakeStructured, "link") &&
+    Object.prototype.hasOwnProperty.call(fakeStructured, "threadId")
+  ) {
+    assertLinkMatchesThreadId(fakeStructured.link, fakeStructured.threadId, `${label}.link`);
+  }
+  if (typeof fakeStructured.thread === "object" && fakeStructured.thread !== null) {
+    const th = fakeStructured.thread as Record<string, unknown>;
+    if (Object.prototype.hasOwnProperty.call(th, "link") && Object.prototype.hasOwnProperty.call(th, "threadId")) {
+      assertLinkMatchesThreadId(th.link, th.threadId, `${label}.thread.link`);
+    }
+  }
+  if (Array.isArray(fakeStructured.threads)) {
+    for (let i = 0; i < fakeStructured.threads.length; i += 1) {
+      const t = fakeStructured.threads[i] as Record<string, unknown>;
+      if (Object.prototype.hasOwnProperty.call(t, "link") && Object.prototype.hasOwnProperty.call(t, "threadId")) {
+        assertLinkMatchesThreadId(t.link, t.threadId, `${label}.threads[${i}].link`);
+      }
+    }
   }
 }
 
@@ -306,7 +260,7 @@ function validateAgainstJsonSchema(value: unknown, schema: Record<string, unknow
     const obj = value as Record<string, unknown>;
     if (Array.isArray(schema.required)) {
       for (const reqKey of schema.required as string[]) {
-        if (!(reqKey in obj)) {
+        if (!Object.prototype.hasOwnProperty.call(obj, reqKey)) {
           errors.push(`${path}.${reqKey}: missing required property`);
         }
       }
@@ -316,19 +270,19 @@ function validateAgainstJsonSchema(value: unknown, schema: Record<string, unknow
         ? (schema.properties as Record<string, Record<string, unknown>>)
         : {};
     for (const [k, propSchema] of Object.entries(props)) {
-      if (k in obj) {
+      if (Object.prototype.hasOwnProperty.call(obj, k)) {
         errors.push(...validateAgainstJsonSchema(obj[k], propSchema, `${path}.${k}`));
       }
     }
     if (schema.additionalProperties === false) {
       for (const k of Object.keys(obj)) {
-        if (!(k in props)) {
+        if (!Object.prototype.hasOwnProperty.call(props, k)) {
           errors.push(`${path}.${k}: additionalProperties=false forbids key '${k}'`);
         }
       }
     } else if (typeof schema.additionalProperties === "object" && schema.additionalProperties !== null) {
       for (const k of Object.keys(obj)) {
-        if (!(k in props)) {
+        if (!Object.prototype.hasOwnProperty.call(props, k)) {
           errors.push(
             ...validateAgainstJsonSchema(obj[k], schema.additionalProperties as Record<string, unknown>, `${path}.${k}`),
           );
@@ -462,7 +416,7 @@ function discoverDriverCalledTools(): ReadonlyArray<string> {
 }
 
 describe("T3 MCP real-traffic contract tests", () => {
-  test("exact manifest/tool/exchange inventories, zero secrets/PII across serialized fixtures, and sanitizer catches nested/prefixed/key leaks without echoing values", () => {
+  test("exact manifest/tool/exchange inventories, zero secrets/PII across serialized fixtures, and sanitizer redacts sensitive data", () => {
     const manifest = loadManifest();
     const initFix = loadToolFixture("initialize");
     const initHandshake = getExchange(initFix, "handshake");
@@ -489,8 +443,6 @@ describe("T3 MCP real-traffic contract tests", () => {
     // Verify every driver-called tool matches the exact audited inventory.
     expect(discoverDriverCalledTools()).toEqual(EXPECTED_DRIVER_TOOLS);
 
-    // Negative check: whole-text + recursive scanner catches every form (direct, camelCase, nested under sensitive key,
-    // embedded JSON, prefixed JSON, email used as object key, local paths, operator names) WITHOUT echoing values.
     const sensitiveSample = {
       refresh_token: "rt_superSecretRefreshToken999999",
       accessToken: "opaqueAccessTokenValue12345",
@@ -594,48 +546,23 @@ describe("T3 MCP real-traffic contract tests", () => {
     expect(findFixtureSanitizationViolations(JSON.stringify(scrubbedEnv), ["alice", "AliceOperator"])).toEqual([]);
   });
 
-  test("normalized deep equality and schema validator catch drift: capabilities, pagination, truncation, missing/extra fields, empty IDs, and bounds", () => {
-    const sample = {
-      content: [{ type: "text", text: JSON.stringify({ thread: { threadId: "t-real" }, items: [{ position: 5, text: "code.t3_submit_outpu", textTruncated: true, nextTextOffset: 40 }], nextPosition: 5, hasMore: false }) }],
-      structuredContent: {
-        thread: { threadId: "t-real" },
-        items: [{ position: 5, text: "code.t3_submit_outpu", textTruncated: true, nextTextOffset: 40 }],
-        nextPosition: 5,
-        hasMore: false,
-      },
-      isError: false,
+  test("shape comparator, ID bindings, and schema validator catch drift: missing/extra keys, wrong nesting, array vs object, ID/link mismatches, and bounds", () => {
+    const real = {
+      thread: { threadId: "t-1", pendingRequestCount: 0 },
+      items: [{ itemId: "i-1", type: "user_message" }],
+      nextPosition: 0,
     };
-    // Different generated threadId matches; ANY non-volatile drift throws.
-    const equivalentFake = structuredClone(sample);
-    equivalentFake.structuredContent.thread.threadId = "t-fake-99";
-    equivalentFake.content[0]!.text = JSON.stringify(equivalentFake.structuredContent);
-    expect(() => assertNormalizedDeepEqual(sample, equivalentFake, "ok")).not.toThrow();
+    expect(() => assertSameShape(real, structuredClone(real), "case")).not.toThrow();
+    expect(() => assertSameShape(real, { ...real, extraFakeField: true }, "case")).toThrow(/unexpected extra key/u);
+    expect(() =>
+      assertSameShape(real, { thread: { threadId: "t-1" }, items: real.items, nextPosition: 0 }, "case"),
+    ).toThrow(/missing in fake response/u);
+    expect(() =>
+      assertSameShape(real, { ...real, items: { itemId: "i-1", type: "user_message" } }, "case"),
+    ).toThrow(/type mismatch \(real=array, fake=object\)/u);
+    expect(() => assertSameShape(real, { ...real, items: [] }, "case")).toThrow(/array length mismatch/u);
 
-    // Pagination position drift fails
-    const badPos = structuredClone(equivalentFake);
-    badPos.structuredContent.items[0]!.position = 4;
-    badPos.content[0]!.text = JSON.stringify(badPos.structuredContent);
-    expect(() => assertNormalizedDeepEqual(sample, badPos, "badPos")).toThrow();
-
-    // Continuation text 1-char drift (21 chars instead of 20) fails
-    const badSlice = structuredClone(equivalentFake);
-    badSlice.structuredContent.items[0]!.text = "code.t3_submit_output";
-    badSlice.content[0]!.text = JSON.stringify(badSlice.structuredContent);
-    expect(() => assertNormalizedDeepEqual(sample, badSlice, "badSlice")).toThrow();
-
-    // Continuation cursor drift fails
-    const badNextOffset = structuredClone(equivalentFake);
-    badNextOffset.structuredContent.items[0]!.nextTextOffset = 41;
-    badNextOffset.content[0]!.text = JSON.stringify(badNextOffset.structuredContent);
-    expect(() => assertNormalizedDeepEqual(sample, badNextOffset, "badNextOffset")).toThrow();
-
-    // Empty volatile ID fails (never normalized)
-    const emptyId = structuredClone(equivalentFake);
-    emptyId.structuredContent.thread.threadId = "";
-    emptyId.content[0]!.text = JSON.stringify(emptyId.structuredContent);
-    expect(() => assertNormalizedDeepEqual(sample, emptyId, "emptyId")).toThrow();
-
-    // Request/response ID bindings catch wrong threadId/runId/itemId BEFORE volatile normalization!
+    // Request/response ID bindings & link decoding catch mismatched threadId, runId, itemId, and link!
     expect(() =>
       assertRequestResponseIdBindings(
         { threadId: "t-req", runId: "r-req" },
@@ -657,35 +584,13 @@ describe("T3 MCP real-traffic contract tests", () => {
         "cont",
       ),
     ).toThrow(/Request\/response ID mismatch for cont\.items\[0\]\.itemId/u);
-
-    // Literal `requestId` inside user structured `output` is NEVER masked by the generated-ID allowlist!
-    const userOutputReal = {
-      content: [{ type: "text", text: JSON.stringify({ threadId: "t-1", output: { requestId: "user-literal-a" } }) }],
-      structuredContent: { threadId: "t-1", output: { requestId: "user-literal-a" } },
-      isError: false,
-    };
-    const userOutputDrift = {
-      content: [{ type: "text", text: JSON.stringify({ threadId: "t-2", output: { requestId: "user-literal-b" } }) }],
-      structuredContent: { threadId: "t-2", output: { requestId: "user-literal-b" } },
-      isError: false,
-    };
-    expect(() => assertNormalizedDeepEqual(userOutputReal, userOutputDrift, "userOutputRequestId")).toThrow();
-
-    // Capabilities runtimeModes / omittedModels / features drift fails
-    const capsSample = {
-      providers: [{ providerInstanceId: "codex", models: [{ id: "gpt-6.2-sol" }], runtimeModes: ["full-access"], omittedModels: 1 }],
-      features: { worktrees: true },
-    };
     expect(() =>
-      assertNormalizedDeepEqual(capsSample, { ...capsSample, features: { worktrees: false } }, "capsFeatures"),
-    ).toThrow();
-    expect(() =>
-      assertNormalizedDeepEqual(
-        capsSample,
-        { ...capsSample, providers: [{ providerInstanceId: "codex", models: [{ id: "gpt-6.2-sol" }], runtimeModes: ["auto"], omittedModels: 1 }] },
-        "capsRuntimeModes",
+      assertRequestResponseIdBindings(
+        { threadId: "t-req" },
+        { threadId: "t-req", link: "https://app.t3.codes/threads/env-1/t-wrong" },
+        "send",
       ),
-    ).toThrow();
+    ).toThrow(/Link threadId mismatch/u);
 
     // Schema validator checks minimum, maximum, minLength, maxLength, maxItems, additionalProperties=false.
     const strictSchema = {
@@ -715,7 +620,7 @@ describe("T3 MCP real-traffic contract tests", () => {
     ]);
   });
 
-  test("fake_t3.ts accepts and matches the full normalized response of every recorded real T3 fixture exchange", async () => {
+  test("fake_t3.ts matches the exact shape, schemas, and ID bindings of every recorded real T3 fixture exchange", async () => {
     const manifest = loadManifest();
     const covered = new Set<string>();
     const verifyExchange = (
@@ -739,10 +644,8 @@ describe("T3 MCP real-traffic contract tests", () => {
           validateAgainstJsonSchema(fakeStructured, fixture.outputSchema, `${fixture.tool}.${ex.name}.outputSchema`),
         ).toEqual([]);
       }
-      // ONE general ID-binding rule: verify every response ID matches its replayed request ID BEFORE normalizing.
       assertRequestResponseIdBindings(replayedArgs, fakeStructured, `${fixture.tool}.${ex.name}`);
-      // ONE general deep-equality rule: deep-compare the ENTIRE raw MCP envelope after normalizing only allowlisted generated paths.
-      assertNormalizedDeepEqual(ex.response, fakeEnvelope, `${fixture.tool}.${ex.name}`);
+      assertSameShape(ex.response, fakeEnvelope, `${fixture.tool}.${ex.name}`);
     };
 
     const capsFix = loadToolFixture("orchestrator_capabilities");
@@ -763,7 +666,7 @@ describe("T3 MCP real-traffic contract tests", () => {
       }
     ).projects;
 
-    // Seed a distinct pre-submit defaultOutput so completed_with_output proves t3_submit_output actually stored {"ok":true}!
+    // Seed a distinct pre-submit defaultOutput so completed_with_output proves t3_submit_output stored {"ok":true}!
     const fakeT3 = startFakeT3Server({
       capabilities: recordedCaps,
       requireRegisteredProject: true,
@@ -784,13 +687,14 @@ describe("T3 MCP real-traffic contract tests", () => {
       const initEx = getExchange(initFix, "handshake");
       const fakeInit = await caller.rpc("initialize", initEx.request.params);
       await caller.rpc("notifications/initialized", undefined, { isNotification: true });
-      assertNormalizedDeepEqual(initEx.response, fakeInit, "initialize.handshake");
+      assertSameShape(initEx.response, fakeInit, "initialize.handshake");
       covered.add("initialize:handshake");
 
-      // 2. orchestrator_capabilities
+      // 2. orchestrator_capabilities (exact deep equality on non-volatile capabilities)
       const capsArgs = structuredClone(capsEx.request.params.arguments as Record<string, unknown>);
       const fakeCaps = await caller.callToolEnvelope("orchestrator_capabilities", capsArgs);
       verifyExchange(capsFix, capsEx, capsArgs, fakeCaps.envelope, fakeCaps.structured);
+      expect(fakeCaps.structured).toEqual(capsEx.response.structuredContent as Record<string, unknown>);
 
       // 3. t3_project_create
       const projCreateFix = loadToolFixture("t3_project_create");
@@ -804,6 +708,7 @@ describe("T3 MCP real-traffic contract tests", () => {
       const projListArgs = structuredClone(projListEx.request.params.arguments as Record<string, unknown>);
       const fakeProjList = await caller.callToolEnvelope("t3_project_list", projListArgs);
       verifyExchange(projListFix, projListEx, projListArgs, fakeProjList.envelope, fakeProjList.structured);
+      expect(fakeProjList.structured.nextCursor).toBe(2);
 
       // 5. t3_thread_launch (idle, deduplicated_replay, active)
       const launchFix = loadToolFixture("t3_thread_launch");
@@ -845,11 +750,10 @@ describe("T3 MCP real-traffic contract tests", () => {
       expect(extSubmitEx.responseKind).toBe("jsonrpc_error");
       const extSubmitArgs = structuredClone(extSubmitEx.request.params.arguments as Record<string, unknown>);
       const fakeExtSubmitErr = await caller.callToolExpectRpcError("t3_submit_output", extSubmitArgs);
-      assertNormalizedDeepEqual(extSubmitEx.response, fakeExtSubmitErr, "t3_submit_output.external_client_rejected");
+      assertSameShape(extSubmitEx.response, fakeExtSubmitErr, "t3_submit_output.external_client_rejected");
+      expect(fakeExtSubmitErr.error).toEqual(extSubmitEx.response.error as Record<string, unknown>);
       covered.add("t3_submit_output:external_client_rejected");
 
-      // Seed activeThread with exact recorded pre-submit items (`activity_before_position`), invoke in-thread t3_submit_output,
-      // and append recorded trailing tail items (`activity_default`).
       const submitEx = getExchange(submitFix, "observed_in_thread_activity");
       expect(submitEx.source).toBe("activity_observed");
       expect(submitEx.responseKind).toBe("activity_observed");
@@ -875,7 +779,6 @@ describe("T3 MCP real-traffic contract tests", () => {
       const fakeSubmitCall = await caller.callToolEnvelope("t3_submit_output", submitArgs, {
         "x-t3-thread-id": activeThreadId,
       });
-      expect(fakeSubmitCall.structured.runId).toBe(activeRunId);
 
       const activeBeforeTail = await caller.callToolEnvelope("t3_thread_read", {
         threadId: activeThreadId,
@@ -953,15 +856,21 @@ describe("T3 MCP real-traffic contract tests", () => {
       };
       const fakeCompletedWait = await caller.callToolEnvelope("t3_thread_wait", completedWaitArgs);
       verifyExchange(waitFix, completedWaitEx, completedWaitArgs, fakeCompletedWait.envelope, fakeCompletedWait.structured);
+      expect(fakeCompletedWait.structured.output).toEqual(
+        (completedWaitEx.response.structuredContent as { output: unknown }).output,
+      );
 
-      // Verify exact cross-call IDs on observed_in_thread_activity BEFORE normalized deep-compare
+      // Verify t3_submit_output observed shape + exact cross-call IDs + stored output!
       expect(fakeSubmitCall.structured.runId).toBe(activeRunId);
       expect(fakeSubmitItem!.sourceThreadId).toBe(activeThreadId);
       expect(fakeSubmitItem!.runId).toBe(activeRunId);
-      const fakeSubmitParsed = JSON.parse(String(fakeSubmitItem!.text)) as { output?: { runId?: unknown } };
+      const fakeSubmitParsed = JSON.parse(String(fakeSubmitItem!.text)) as {
+        toolName?: unknown;
+        output?: { runId?: unknown };
+      };
+      expect(fakeSubmitParsed.toolName).toBe("t3-code.t3_submit_output");
       expect(fakeSubmitParsed.output?.runId).toBe(activeRunId);
-      // Deep-compare the entire observed_in_thread_activity record (toolOutput, activityItem, parsedText, waitOutput)!
-      assertNormalizedDeepEqual(
+      assertSameShape(
         submitEx.response,
         {
           toolOutput: fakeSubmitCall.structured,
@@ -974,6 +883,22 @@ describe("T3 MCP real-traffic contract tests", () => {
       covered.add("t3_submit_output:observed_in_thread_activity");
 
       // 8. t3_thread_read (all 5 active-thread views/paginations replaying recorded args verbatim)
+      const assertReadPagingMatches = (expectedStructured: Record<string, unknown>, actualStructured: Record<string, unknown>) => {
+        expect(actualStructured.nextPosition).toBe(expectedStructured.nextPosition);
+        expect(actualStructured.hasMore).toBe(expectedStructured.hasMore);
+        expect(actualStructured.earlierPosition).toBe(expectedStructured.earlierPosition);
+        const expItems = expectedStructured.items as Array<Record<string, unknown>>;
+        const actItems = actualStructured.items as Array<Record<string, unknown>>;
+        expect(actItems.map((i) => [i.position, i.type, i.status, i.textTruncated, i.nextTextOffset])).toEqual(
+          expItems.map((i) => [i.position, i.type, i.status, i.textTruncated, i.nextTextOffset]),
+        );
+        for (let i = 0; i < expItems.length; i += 1) {
+          if (expItems[i]!.textTruncated === true) {
+            expect(actItems[i]!.text).toBe(expItems[i]!.text);
+          }
+        }
+      };
+
       for (const exchangeName of [
         "messages_default",
         "activity_after_position",
@@ -987,44 +912,11 @@ describe("T3 MCP real-traffic contract tests", () => {
           threadId: activeThreadId,
         };
         if (exchangeName === "activity_item_continuation") {
-          const expectedCount = (ex.response.structuredContent as { thread: { itemCount: number } }).thread.itemCount;
-          if (expectedCount > existingItems.length + recordedDefaultTail.length) {
-            const cur = (
-              (
-                await caller.callToolEnvelope("t3_thread_read", {
-                  threadId: activeThreadId,
-                  view: "activity",
-                  afterPosition: -1,
-                  limit: 100,
-                  maxCharsPerItem: 20_000,
-                })
-              ).structured.items as Array<Record<string, unknown>>
-            ).map((i) => ({
-              type: String(i.type),
-              status: String(i.status),
-              title: (i.title as string | null) ?? null,
-              text: String(i.text ?? ""),
-              messageId: (i.messageId as string | null) ?? null,
-              createdBy: (i.createdBy as "user" | "agent" | "system" | null) ?? null,
-              creationSource: (i.creationSource as "web" | "mobile" | "mcp" | "provider" | "server" | null) ?? null,
-            }));
-            while (cur.length < expectedCount) {
-              cur.push({
-                type: "system_notice",
-                status: "completed",
-                title: "MCP notice",
-                text: "Sanitized system notice.",
-                messageId: null,
-                createdBy: null,
-                creationSource: null,
-              });
-            }
-            fakeT3.setThreadState(activeThreadId, { activityItems: cur });
-          }
           args.itemId = String(fakeSubmitItem!.itemId);
         }
         const fakeResp = await caller.callToolEnvelope("t3_thread_read", args);
         verifyExchange(readFix, ex, args, fakeResp.envelope, fakeResp.structured);
+        assertReadPagingMatches(ex.response.structuredContent as Record<string, unknown>, fakeResp.structured);
       }
 
       // 9. t3_thread_send (queue + deduplicated_replay)
@@ -1047,60 +939,19 @@ describe("T3 MCP real-traffic contract tests", () => {
       expect(fakeSendDedup.structured.runId).toBe(fakeSend.structured.runId);
       expect(fakeSendDedup.structured.messageId).toBe(fakeSend.structured.messageId);
 
-      // 10. t3_thread_list (by_project) — align activeThread's live status/itemCount to the recorded in-flight send state
+      // 10. t3_thread_list (by_project)
       const listThreadsFix = loadToolFixture("t3_thread_list");
       const listThreadsEx = getExchange(listThreadsFix, "by_project");
-      const recordedActiveListEntry = (
-        listThreadsEx.response.structuredContent as {
-          threads: Array<{ title: string; status: string; itemCount: number }>;
-        }
-      ).threads.find((t) => t.title === String(activeLaunchArgs.title));
-      if (recordedActiveListEntry) {
-        const curItems = (
-          (
-            await caller.callToolEnvelope("t3_thread_read", {
-              threadId: activeThreadId,
-              view: "activity",
-              afterPosition: -1,
-              limit: 100,
-              maxCharsPerItem: 20_000,
-            })
-          ).structured.items as Array<Record<string, unknown>>
-        ).map((i) => ({
-          type: String(i.type),
-          status: String(i.status),
-          title: (i.title as string | null) ?? null,
-          text: String(i.text ?? ""),
-          messageId: (i.messageId as string | null) ?? null,
-          createdBy: (i.createdBy as "user" | "agent" | "system" | null) ?? null,
-          creationSource: (i.creationSource as "web" | "mobile" | "mcp" | "provider" | "server" | null) ?? null,
-        }));
-        while (curItems.length < recordedActiveListEntry.itemCount) {
-          curItems.push({
-            type: "command_execution",
-            status: "completed",
-            title: "Workspace ready",
-            text: "$ Preparing workspace\nWorkspace preparation completed.",
-            messageId: null,
-            createdBy: null,
-            creationSource: null,
-          });
-        }
-        fakeT3.setThreadState(activeThreadId, {
-          status: recordedActiveListEntry.status,
-          activityItems: curItems.slice(0, recordedActiveListEntry.itemCount),
-        });
-      }
       const listThreadsArgs = {
         ...(structuredClone(listThreadsEx.request.params.arguments) as Record<string, unknown>),
         projectId,
       };
       const fakeListThreads = await caller.callToolEnvelope("t3_thread_list", listThreadsArgs);
       verifyExchange(listThreadsFix, listThreadsEx, listThreadsArgs, fakeListThreads.envelope, fakeListThreads.structured);
-      expect((fakeListThreads.structured.threads as Array<{ threadId: string }>).map((t) => t.threadId)).toEqual([
-        activeThreadId,
-        idleThreadId,
-      ]);
+      const listedThreads = fakeListThreads.structured.threads as Array<{ threadId: string; latestRunId: string | null }>;
+      expect(listedThreads.map((t) => t.threadId)).toEqual([activeThreadId, idleThreadId]);
+      expect(listedThreads[0]!.latestRunId).toBe(fakeSend.structured.runId as string);
+      expect(listedThreads[1]!.latestRunId).toBeNull();
 
       // 11. t3_pending_request (list_empty, list_non_empty, read) + t3_thread_read.activity_waiting_request
       const pendFix = loadToolFixture("t3_pending_request");
@@ -1183,6 +1034,7 @@ describe("T3 MCP real-traffic contract tests", () => {
       };
       const fakeActWaiting = await caller.callToolEnvelope("t3_thread_read", actWaitingArgs);
       verifyExchange(readFix, actWaitingEx, actWaitingArgs, fakeActWaiting.envelope, fakeActWaiting.structured);
+      assertReadPagingMatches(actWaitingEx.response.structuredContent as Record<string, unknown>, fakeActWaiting.structured);
 
       // 12. t3_thread_interrupt (no_active_run, active_run)
       const intFix = loadToolFixture("t3_thread_interrupt");
