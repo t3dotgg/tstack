@@ -6,6 +6,7 @@
   gate record sweep (--dir WORK_FOLDER --new-cmd CMD | --skip-reason TEXT) [--base BRANCH] [--pr N]
   gate record integrity [--base BRANCH] [--pr N] --author-model M [--judge-model M --rulings FILE|-]
   gate record review --model M --author-model M --verdict APPROVE|CHANGES --rounds N --reviewed-base SHA --reviewed-head SHA [--pr N]
+  gate record canary
   gate drop proof --reason TEXT -- <command...>
   gate check [--pr N] [--repo owner/name] [--json] [--auto]
   gate merge [--pr N] [--repo owner/name] [--method squash|merge|rebase] [--auto]
@@ -89,6 +90,15 @@ FAMILIES = (
     ('google', ('gemini', 'neon')),
     ('xai', ('grok',)),
 )
+CANARY_SCOPE_PREFIXES = (
+    'skills/full-send/driver/',
+    'skills/full-send/scripts/',
+    'skills/answer-key/',
+    'skills/test-integrity/',
+)
+CANARY_REQUIRED_VARIANTS = ('standard', 'moving_base')
+CANARY_REQUIRED_RECEIPTS = ('proof', 'answer-key', 'sweep', 'integrity', 'review')
+FULL_SHA_RE = re.compile(r'^[0-9a-f]{40}$')
 RULING = re.compile(r'^[\s>*\-+`]*(?:\d+[.)]\s*)?[*`]*(T-[0-9a-f]{8}(?:-\d+)?)[*`]*\s*(?:[:\-\u2013\u2014]\s*)?[*`]*(KEEP|REPLACE|REVERT)\b', re.MULTILINE)
 GH_QUERY = """
 query($owner: String!, $name: String!, $number: Int!) {
@@ -1083,7 +1093,185 @@ def cmd_record(args: argparse.Namespace) -> int:
                 'reviewed_base': reviewed_base, 'diff_sha256': fp, 'pr': pr_number,
             }, head=reviewed_head, path=path)
         return 0
+    if args.step == 'canary':
+        return record_canary()
     die(f'unknown step {args.step}')
+
+
+# -- replay canary (Tier 1) ------------------------------------------------------------------
+def may_have_canary_scope(root: Path) -> bool:
+    return any((root / p.rstrip('/')).exists() for p in CANARY_SCOPE_PREFIXES)
+
+
+def canary_scope_touched(base: str, head: str) -> list[str]:
+    proc = run(['git', 'diff', '--name-only', '-z', base, head])
+    if proc.returncode != 0:
+        raise RuntimeError(f'git diff --name-only failed: {proc.stderr.strip()}')
+    paths = [p for p in proc.stdout.split('\x00') if p]
+    return sorted(p for p in paths if any(p.startswith(prefix) for prefix in CANARY_SCOPE_PREFIXES))
+
+
+def validate_canary_report(report: Any) -> tuple[list[Json], str | None]:
+    if not isinstance(report, dict) or report.get('ok') is not True:
+        return [], 'replay canary report did not report ok=true'
+    variants = report.get('variants')
+    if not isinstance(variants, list) or not variants:
+        return [], 'replay canary report has no variant results'
+    seen: set[str] = set()
+    normalized: list[Json] = []
+    for entry in variants:
+        if not isinstance(entry, dict):
+            return [], 'replay canary variant entry is not a JSON object'
+        name = entry.get('variant')
+        if not isinstance(name, str) or not name:
+            return [], 'replay canary variant entry missing variant name'
+        if name in seen:
+            return [], f'duplicate replay canary variant {name!r}'
+        seen.add(name)
+        run_id = entry.get('runId')
+        if not isinstance(run_id, str) or not run_id.strip():
+            return [], f'replay canary variant {name!r} missing runId'
+        base_sha = entry.get('baseSha')
+        head_sha = entry.get('headSha')
+        merge_sha = entry.get('mergeCommitSha')
+        if not (isinstance(base_sha, str) and FULL_SHA_RE.match(base_sha)):
+            return [], f'replay canary variant {name!r} has invalid baseSha'
+        if not (isinstance(head_sha, str) and FULL_SHA_RE.match(head_sha)):
+            return [], f'replay canary variant {name!r} has invalid headSha'
+        if not (isinstance(merge_sha, str) and FULL_SHA_RE.match(merge_sha)) or merge_sha == base_sha:
+            return [], f'replay canary variant {name!r} has invalid mergeCommitSha'
+        moved_base = entry.get('movedBaseSha')
+        if name == 'moving_base':
+            if not (isinstance(moved_base, str) and FULL_SHA_RE.match(moved_base)) or moved_base == base_sha:
+                return [], 'replay canary moving_base variant must record a distinct 40-hex movedBaseSha'
+        elif moved_base is not None:
+            if not (isinstance(moved_base, str) and FULL_SHA_RE.match(moved_base)):
+                return [], f'replay canary variant {name!r} has invalid movedBaseSha'
+        flags = entry.get('scannedFlagCount')
+        if not isinstance(flags, int) or isinstance(flags, bool) or flags < 1:
+            return [], f'replay canary variant {name!r} must exercise real scan.py (>=1 scanned flag)'
+        receipts = entry.get('receipts')
+        if not isinstance(receipts, list) or not all(r in receipts for r in CANARY_REQUIRED_RECEIPTS):
+            return [], f'replay canary variant {name!r} missing required gate receipts ({", ".join(CANARY_REQUIRED_RECEIPTS)})'
+        normalized.append({
+            'variant': name,
+            'run_id': run_id.strip(),
+            'base_sha': base_sha,
+            'moved_base_sha': moved_base,
+            'head_sha': head_sha,
+            'merge_sha': merge_sha,
+            'scanned_flag_count': flags,
+            'receipts': list(receipts),
+        })
+    missing = [v for v in CANARY_REQUIRED_VARIANTS if v not in seen]
+    if missing:
+        return [], f'replay canary missing required variant(s): {", ".join(missing)}'
+    return normalized, None
+
+
+def validate_canary_receipt(rec: Json, head: str) -> str | None:
+    if rec.get('ok') is not True:
+        return f'replay canary failed on {head[:12]}; fix and re-run `gate record canary`'
+    if rec.get('head') != head:
+        return f'replay canary receipt is not bound to {head[:12]}'
+    runs = rec.get('runs')
+    if not isinstance(runs, list) or not runs:
+        return 'replay canary receipt has no recorded runs'
+    seen: set[str] = set()
+    for item in runs:
+        if not isinstance(item, dict):
+            return 'replay canary receipt contains malformed run entry'
+        name = item.get('variant')
+        if not isinstance(name, str) or name in seen:
+            return 'replay canary receipt contains invalid or duplicate variant'
+        seen.add(name)
+        run_id = item.get('run_id')
+        base_sha = item.get('base_sha')
+        head_sha = item.get('head_sha')
+        merge_sha = item.get('merge_sha')
+        flags = item.get('scanned_flag_count')
+        receipts = item.get('receipts')
+        if not (isinstance(run_id, str) and run_id.strip()):
+            return f'replay canary receipt variant {name!r} missing run_id'
+        if not (isinstance(base_sha, str) and FULL_SHA_RE.match(base_sha)):
+            return f'replay canary receipt variant {name!r} has invalid base_sha'
+        if not (isinstance(head_sha, str) and FULL_SHA_RE.match(head_sha)):
+            return f'replay canary receipt variant {name!r} has invalid head_sha'
+        if not (isinstance(merge_sha, str) and FULL_SHA_RE.match(merge_sha)) or merge_sha == base_sha:
+            return f'replay canary receipt variant {name!r} has invalid merge_sha'
+        if name == 'moving_base':
+            moved = item.get('moved_base_sha')
+            if not (isinstance(moved, str) and FULL_SHA_RE.match(moved)) or moved == base_sha:
+                return 'replay canary receipt moving_base missing distinct moved_base_sha'
+        if not isinstance(flags, int) or isinstance(flags, bool) or flags < 1:
+            return f'replay canary receipt variant {name!r} has invalid scanned_flag_count'
+        if not isinstance(receipts, list) or not all(r in receipts for r in CANARY_REQUIRED_RECEIPTS):
+            return f'replay canary receipt variant {name!r} missing required gate receipts'
+    missing = [v for v in CANARY_REQUIRED_VARIANTS if v not in seen]
+    if missing:
+        return f'replay canary receipt missing required variant(s): {", ".join(missing)}'
+    return None
+
+
+def file_sha256_or_none(path_str: Any) -> str | None:
+    if not isinstance(path_str, str) or not path_str.strip():
+        return None
+    p = Path(path_str)
+    if not p.is_file():
+        return None
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+
+
+def resolve_canary_command(repo_root: Path) -> list[str]:
+    env_cmd = os.environ.get('TSTACK_CANARY_CMD', '').strip()
+    if env_cmd:
+        return shlex.split(env_cmd)
+    repo_script = repo_root / 'skills' / 'full-send' / 'scripts' / 'replay-canary'
+    if repo_script.is_file():
+        return [str(repo_script)]
+    bundled = Path(__file__).resolve().parent / 'replay-canary'
+    if bundled.is_file():
+        return [str(bundled)]
+    die(f'cannot find replay-canary script at {repo_script} or {bundled}')
+
+
+def record_canary() -> int:
+    require_clean('canary')
+    head = git('rev-parse', 'HEAD')
+    repo_root = Path(git('rev-parse', '--show-toplevel')).resolve()
+    path = receipts_path()
+    cmd = resolve_canary_command(repo_root)
+    env = dict(os.environ)
+    repo_keytool = repo_root / 'skills' / 'answer-key' / 'keytool.py'
+    if repo_keytool.is_file():
+        env['TSTACK_ANSWER_KEY_TOOL'] = str(repo_keytool)
+    repo_scan = repo_root / 'skills' / 'test-integrity' / 'scan.py'
+    if repo_scan.is_file():
+        env['TSTACK_TEST_INTEGRITY_SCAN'] = str(repo_scan)
+    proc = subprocess.run([*cmd, '--json'], cwd=repo_root, env=env, capture_output=True, text=True)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        die(f'replay canary failed (exit {proc.returncode}): {detail}', 1)
+    try:
+        report = json.loads(proc.stdout)
+    except ValueError as e:
+        die(f'replay canary returned non-JSON output: {e}: {proc.stdout[:200]}', 1)
+    runs, err = validate_canary_report(report)
+    if err:
+        die(f'replay canary report rejected: {err}', 1)
+    with receipt_lock(path):
+        require_clean('canary')
+        if git('rev-parse', 'HEAD') != head or receipts_path() != path:
+            die('HEAD or branch changed while recording canary receipt; run `gate record canary` again')
+        append_receipt_unlocked('canary', {
+            'ok': True,
+            'variants': [r['variant'] for r in runs],
+            'runs': runs,
+            'keytool_sha256': file_sha256_or_none(report.get('keytoolPath')),
+            'scan_sha256': file_sha256_or_none(report.get('scanPath')),
+            'gate_sha256': file_sha256_or_none(report.get('gatePath')),
+        }, head=head, path=path)
+    return 0
 
 
 # -- GitHub ----------------------------------------------------------------------------------
@@ -1372,6 +1560,36 @@ def evaluate(repo: str, number: int, *, auto: bool = False) -> list[Json]:
         else:
             add('review', False, f'no review receipt for the change at {head[:12]}; review it (sol-loop), then `gate record review`')
 
+    # Replay canary (Tier 1): required on PRs touching driver, gate/scripts, keytool, or scan.
+    repo_root_for_canary = Path(git('rev-parse', '--show-toplevel')).resolve()
+    canary_base, canary_base_err = pr_scope_base(pr, 'the canary scope check', 'check')
+    canary_touched: list[str] = []
+    canary_diff_err: str | None = None
+    if canary_base:
+        try:
+            canary_touched = canary_scope_touched(canary_base, head)
+        except RuntimeError as e:
+            canary_diff_err = str(e)
+    if may_have_canary_scope(repo_root_for_canary) or canary_touched:
+        if canary_base_err:
+            add('canary', False, canary_base_err)
+        elif canary_diff_err:
+            add('canary', False, canary_diff_err)
+        elif not canary_touched:
+            add('canary', True, 'not required (PR does not touch driver, gate, keytool, or scan)')
+        else:
+            canary_recs = [r for r in on_head if r['kind'] == 'canary']
+            if not canary_recs:
+                add('canary', False,
+                    f'no replay canary receipt on {head[:12]} (PR touches {len(canary_touched)} driver/gate/keytool/scan file(s)); '
+                    f'run `gate record canary` after the last commit')
+            else:
+                c_err = validate_canary_receipt(canary_recs[-1], head)
+                if c_err:
+                    add('canary', False, c_err)
+                else:
+                    add('canary', True, f'passed ({", ".join(CANARY_REQUIRED_VARIANTS)}) on {head[:12]}')
+
     if not pr:
         return checks
     add('pushed', pr.get('headRefOid') == head,
@@ -1565,6 +1783,7 @@ def main(argv: list[str] | None = None) -> int:
                     help='full commit SHA of the head the reviewer actually inspected (must equal HEAD)')
     rr.add_argument('--pr', type=int, help='the PR this review covers, when the branch has more than one '
                                            '(default: the branch\'s PR, from gh)')
+    rsub.add_parser('canary', help='run the Tier 1 deterministic replay canary (standard + moving_base) and record its receipt')
     dr = sub.add_parser('drop', help='drop a proof command recorded by mistake; the gate shows each drop and its reason')
     dsub = dr.add_subparsers(dest='step', required=True)
     dp = dsub.add_parser('proof', help='drop a recorded proof command')
