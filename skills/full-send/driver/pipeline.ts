@@ -308,8 +308,6 @@ function readGitRawDiffEntries(
   return out;
 }
 
-const SCAN_PY_HASH_FLAG_ID_RE = /^T-[0-9a-f]{8}(?:-\d+)?$/u;
-
 function baseIntegrityFlagId(flagId: string): string {
   return flagId.replace(/-\d+$/u, "");
 }
@@ -335,7 +333,7 @@ interface CachedIntegrityKeepRuling {
   readonly ruling: "KEEP";
   readonly category?: string;
   readonly reason: string;
-  readonly contentHash?: string;
+  readonly contentHash: string;
   readonly judgeModel?: string;
 }
 
@@ -343,20 +341,11 @@ function buildIntegrityKeepCache(
   integrityRuns: ReadonlyArray<IntegrityRunRecord>,
   baseSha: string,
   expectedJudgeModel: string,
-): {
-  readonly byExactHash: Map<string, CachedIntegrityKeepRuling>;
-  readonly byLegacyFlagId: Map<string, CachedIntegrityKeepRuling>;
-  readonly hashedFlagIds: Set<string>;
-} {
+): Map<string, CachedIntegrityKeepRuling> {
   const byExactHash = new Map<string, CachedIntegrityKeepRuling>();
-  const byLegacyFlagId = new Map<string, CachedIntegrityKeepRuling>();
-  const hashedFlagIds = new Set<string>();
   const evictBaseId = (baseId: string): void => {
     for (const [k, v] of byExactHash.entries()) {
       if (baseIntegrityFlagId(v.flagId) === baseId) byExactHash.delete(k);
-    }
-    for (const [k, v] of byLegacyFlagId.entries()) {
-      if (baseIntegrityFlagId(v.flagId) === baseId) byLegacyFlagId.delete(k);
     }
   };
   for (const run of integrityRuns) {
@@ -364,10 +353,6 @@ function buildIntegrityKeepCache(
     if (run.baseSha && run.baseSha !== baseSha) continue;
     const blockedBaseIds = new Set<string>();
     for (const r of run.rulings) {
-      if (r.contentHash) {
-        hashedFlagIds.add(r.flagId);
-        byLegacyFlagId.delete(r.flagId);
-      }
       if (r.ruling !== "KEEP" || r.downgradedToNit === true) {
         blockedBaseIds.add(baseIntegrityFlagId(r.flagId));
       }
@@ -377,24 +362,19 @@ function buildIntegrityKeepCache(
     }
     for (const r of run.rulings) {
       if (r.ruling !== "KEEP" || r.downgradedToNit === true) continue;
+      if (!r.contentHash) continue;
       if (blockedBaseIds.has(baseIntegrityFlagId(r.flagId))) continue;
-      const entry: CachedIntegrityKeepRuling = {
+      byExactHash.set(`${r.flagId}:${r.contentHash}`, {
         flagId: r.flagId,
         ruling: "KEEP",
         ...(r.category ? { category: r.category } : {}),
         reason: r.reason,
-        ...(r.contentHash ? { contentHash: r.contentHash } : {}),
+        contentHash: r.contentHash,
         ...(run.judgeModel ? { judgeModel: run.judgeModel } : {}),
-      };
-      if (r.contentHash) {
-        byExactHash.set(`${r.flagId}:${r.contentHash}`, entry);
-        byLegacyFlagId.delete(r.flagId);
-      } else if (!hashedFlagIds.has(r.flagId) && SCAN_PY_HASH_FLAG_ID_RE.test(r.flagId)) {
-        byLegacyFlagId.set(r.flagId, entry);
-      }
+      });
     }
   }
-  return { byExactHash, byLegacyFlagId, hashedFlagIds };
+  return byExactHash;
 }
 
 export interface IntegrityScanContext {
@@ -3046,14 +3026,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                   flagsToJudge.push(entry);
                   continue;
                 }
-                const exactHit = keepCache.byExactHash.get(`${entry.flag.id}:${entry.contentHash}`);
-                const legacyHit =
-                  !exactHit &&
-                  !keepCache.hashedFlagIds.has(entry.flag.id) &&
-                  SCAN_PY_HASH_FLAG_ID_RE.test(entry.flag.id)
-                    ? keepCache.byLegacyFlagId.get(entry.flag.id)
-                    : undefined;
-                const hit = exactHit ?? legacyHit;
+                const hit = keepCache.get(`${entry.flag.id}:${entry.contentHash}`);
                 if (hit) {
                   cachedByFlagId.set(entry.flag.id, hit);
                 } else {

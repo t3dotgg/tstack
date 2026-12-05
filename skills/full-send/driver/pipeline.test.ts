@@ -9885,21 +9885,26 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         mcpUrl: fakeT3.mcpUrl,
         mode: "full",
       });
-      const deletingPrClient = new FakePrClient();
-      let getPrInMergeStage = false;
-      let deletedInMergeGetPr = false;
-      const origGetPr = deletingPrClient.getPr.bind(deletingPrClient);
-      deletingPrClient.getPr = async (input) => {
-        const res = await origGetPr(input);
-        if (getPrInMergeStage) {
-          deletedInMergeGetPr = true;
-          rmSync(gateWinInit.runPaths.lockSnapshotPath, { force: true });
-        }
-        return res;
-      };
+      // 6) R2 S2 + T-a7c741a0 (GateMergeRunner PR-lookup window): inject the deleting prClient wrapper
+      //    strictly into GateMergeRunner (NOT runPipeline) so deletion fires strictly inside GateMergeRunner.mergePr
+      //    right before onBeforeGateInvoke, and verify it fails closed with 0 `gate merge` executions!
+      const pipelinePrClient = new FakePrClient();
+      let deletedInGateMergeGetPr = false;
+      const gateOnlyDeletingPrClient: typeof pipelinePrClient = Object.assign(
+        Object.create(Object.getPrototypeOf(pipelinePrClient)),
+        pipelinePrClient,
+        {
+          getPr: async (input: { readonly repo: string; readonly number: number }) => {
+            const res = await pipelinePrClient.getPr(input);
+            deletedInGateMergeGetPr = true;
+            rmSync(gateWinInit.runPaths.lockSnapshotPath, { force: true });
+            return res;
+          },
+        },
+      );
       let gateMergeExecCalls = 0;
       const gateMergeRunner = new GateMergeRunner({
-        prClient: deletingPrClient,
+        prClient: gateOnlyDeletingPrClient,
         gatePath: REAL_GATE_PATH,
         execCmd: () => {
           gateMergeExecCalls += 1;
@@ -9912,22 +9917,17 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
           mcpUrl: fakeT3.mcpUrl,
           token: fakeT3.token,
           issueFiler: new InMemoryIssueFiler(),
-          prClient: deletingPrClient,
+          prClient: pipelinePrClient,
           mergeRunner: gateMergeRunner,
           pushBranch: () => undefined,
           buildRunner: () => ({ headSha, branch: "feat/batch3-rp13", baseBranch: "main" }),
           proofRunner: () => ({ passed: true, commands: ["true"], summary: "ok" }),
           gateRecorder: { recordAll: () => ["proof", "answer-key", "sweep", "integrity", "review"] },
           integrityScanner: () => ({ flags: [] }),
-          onCheckpoint: (pt) => {
-            if (pt === "before_stage:merge") {
-              getPrInMergeStage = true;
-            }
-          },
           ciPollIntervalMs: 0,
         }),
       ).rejects.toThrow(/Failed to read lock file/u);
-      expect(deletedInMergeGetPr).toBe(true);
+      expect(deletedInGateMergeGetPr).toBe(true);
       expect(gateMergeExecCalls).toBe(0);
     } finally {
       fakeT3.stop();
@@ -10206,11 +10206,11 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
           ciPollIntervalMs: 0,
         });
         expect(doneDg.status).toBe("completed");
-        // Attempt 2 (sha2): legacy genuine KEEP (T-1234abcd) reused once (recording hash-legacy-v1),
-        // downgraded-to-nit KEEP (T-9999eeee) re-judged.
-        // Attempt 3 (sha3): T-1234abcd has CHANGED contentHash (hash-legacy-v2-changed) -> MUST NOT fall back
-        // to the old hashless legacy entry; judge MUST re-judge T-1234abcd while T-9999eeee (now genuine KEEP) hits cache!
-        expect(dgEnumsSeen).toEqual([["T-9999eeee"], ["T-1234abcd"]]);
+        // Attempt 2 (sha2): BOTH hashless legacy KEEP (T-1234abcd — no ID-only fallback!) AND
+        // downgraded-to-nit KEEP (T-9999eeee) MUST be re-judged once (recording their contentHashes).
+        // Attempt 3 (sha3): T-1234abcd has CHANGED contentHash (hash-legacy-v2-changed) -> re-judged,
+        // while T-9999eeee (now genuine KEEP with matching contentHash hash-dg-v1) hits exact cache!
+        expect(dgEnumsSeen).toEqual([["T-1234abcd", "T-9999eeee"], ["T-1234abcd"]]);
       } finally {
         fakeT3Dg.stop();
       }
