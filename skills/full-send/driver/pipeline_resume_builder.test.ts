@@ -1,8 +1,10 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import {  mkdtempSync,  rmSync, } from "node:fs";
+import {  mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { FakeT3Server } from "./fake_t3.ts";
+import { runCli } from "./fullsend.ts";
+import { replayJournal } from "./journal.ts";
 import type { PipelineOptions } from "./pipeline.ts";
 import {
   
@@ -13,12 +15,12 @@ import {
 } from "./schemas.ts";
 import {
   approveReviewOut,
-  
+  cleanIntegrityScanner,
   commitFile,
   noContractKeyOut,
-  
+  passingProofRunner,
   runGit,
-  
+  skippedSweepRunner,
   withPipelineScenario,
   type PipelineScenario,
   type PipelineScenarioOptions,
@@ -44,8 +46,30 @@ type FindingSpec = {
   readonly summary: string;
   readonly category?: ReviewerOutput["findings"][number]["category"];
 };
+
+const CLARIFICATION_HEADING = "### Owner Clarification (Authoritative)";
 const MERGE_SHA = "9".repeat(40);
 const isKeyWriter = (title: string): boolean => title.includes("key_writer_a") || title.includes("key_writer_b");
+
+const expectedClarificationBlock = (answer: string): string =>
+  [
+    CLARIFICATION_HEADING,
+    "",
+    "The owner provided the following authoritative clarification(s) to resolve earlier stops/ambiguity. Treat these as binding requirements alongside the verbatim user request above:",
+    `1. ${answer}`,
+  ].join("\n");
+
+function extractClarificationSection(text: string): { sepIdx: number; headingIdx: number; section: string } {
+  const sepIdx = text.indexOf("\n---\n");
+  if (sepIdx === -1) return { sepIdx, headingIdx: -1, section: "" };
+  const afterSep = text.slice(sepIdx + 5);
+  const headingIdx = afterSep.indexOf(CLARIFICATION_HEADING);
+  if (headingIdx === -1) return { sepIdx, headingIdx, section: "" };
+  const rest = afterSep.slice(headingIdx);
+  const nextMatch = rest.slice(1).match(/\n##+ /u);
+  const section = (nextMatch?.index !== undefined ? rest.slice(0, nextMatch.index + 1) : rest).trim();
+  return { sepIdx, headingIdx, section };
+}
 
 const builderOut = (claim: string, grade_runner: unknown = null) => ({ claims: [claim], grade_runner });
 const replyOne = (finding_id: string, action: "fix" | "dispute", reason: string) => () => ({
@@ -70,11 +94,43 @@ const ambiguousArbiterOut = (decision: string, reason: string, category = "gener
   agrees_with: "neither",
 });
 
+const keyArbiterOut = (ruling: "ambiguous" | "no_contract", reason: string) => ({
+  ruling,
+  grade_mode: null,
+  entry_point: null,
+  rules: [],
+  public_fixtures: [],
+  base_runner: null,
+  reason,
+});
+
 const extractReviewedHead = (msg: string, fallback: string): string =>
   msg.match(/- Head commit: `([0-9a-f]{40})`/u)?.[1] ?? fallback;
 
+const pipelineOpts = (s: PipelineScenario, overrides: Partial<PipelineOptions> = {}): PipelineOptions => ({
+  stateDir: s.stateDir,
+  mcpUrl: s.fake.mcpUrl,
+  token: s.fake.token,
+  issueFiler: s.issueFiler,
+  prClient: s.prClient,
+  mergeRunner: s.mergeRunner,
+  pushBranch: () => undefined,
+  proofRunner: passingProofRunner(),
+  sweepRunner: skippedSweepRunner("no contract"),
+  integrityScanner: cleanIntegrityScanner(),
+  ciPollIntervalMs: 0,
+  ...overrides,
+});
+
 const initReq = (s: PipelineScenario, text: string, extra?: Partial<Parameters<PipelineScenario["initRun"]>[0]>) =>
   s.initRun({ requestBytes: Buffer.from(text, "utf8"), ...extra });
+
+const replayed = (init: ReturnType<PipelineScenario["initRun"]>) => replayJournal(init.runPaths.journalPath).state;
+
+const cliResume = (s: PipelineScenario, extraArgs: ReadonlyArray<string>, opts?: Partial<PipelineOptions>) =>
+  runCli(["resume", s.runId, ...extraArgs, "--state-dir", s.stateDir, "--mcp-url", s.fake.mcpUrl], {
+    pipeline: pipelineOpts(s, opts),
+  });
 
 const collectFixRpcs = (fake: FakeT3Server, fixKeyFragment: string) =>
   fake.calls
@@ -139,6 +195,215 @@ async function withScenario(
 }
 
 describe("CLI resume (--answer, --extend-limit, config overrides, and S1-S4 regressions)", () => {
+  test("key_spec_ambiguous: bare/detach resume stays stopped, CLI validates flags, and --answer-file forwards clarification to key writers and default builder (S4)", async () => {
+    const seenResumedKeyMessages: Record<string, string> = {};
+    let seenBuilderPrompt = "";
+
+    await withScenario(
+      "cli-resume-key-ambig",
+      {
+        branch: "feat/fixb",
+        commit: ["feature.txt", "v1\n", "commit 1"],
+        handlers: {
+          keyWriter: ({ title, msg }) => {
+            if (msg.includes("Owner Clarification (Authoritative)")) {
+              seenResumedKeyMessages[title.includes("key_writer_a") ? "key_writer_a" : "key_writer_b"] = msg;
+              return noContractKeyOut("Owner confirmed docs-only edit with no behavioral contract.");
+            }
+            if (title.includes("key_writer_a")) return noContractKeyOut("Looks like docs.");
+            return {
+              status: "contract",
+              oracle_command: null,
+              rules: ["R1"],
+              reason: "Looks like behavior.",
+              grade_mode: "oracle-grade",
+              entry_point: { kind: "command", name: "help", signature: "cli --help", input_schema: "{ args: string[] }", output_schema: "string" },
+              base_runner: null,
+              public_fixtures: [{ layer: "core", rule: "R1", input_json: '{"args": ["--help"]}' }],
+            };
+          },
+          arbiter: () => keyArbiterOut("ambiguous", "Request does not clarify whether docs-only or behavioral change."),
+          build: ({ msg }) => {
+            seenBuilderPrompt = msg;
+            return builderOut("Updated README example only");
+          },
+          reviewer: ({ s }) => approveReviewOut(s.baseSha, s.headSha),
+        },
+      },
+      async (s) => {
+        const init = initReq(s, "Update CLI help text.\n", { mode: "full" });
+        // Default T3 buildRunner is intentionally used so S4 is verified on the real builder prompt.
+        const stopped = await s.run({ sweepRunner: skippedSweepRunner("no contract") });
+        expect(stopped.status).toBe("stopped");
+        expect(stopped.runStopped?.stopReason).toBe("key_spec_ambiguous");
+        expect(stopped.runStopped?.question).toBe(
+          `Independent cross-family key writers disagreed on the entry point or contract rules, and the third-family arbiter ruled the specification ambiguous: Request does not clarify whether docs-only or behavioral change.. Resume with \`fullsend resume ${init.runId} --answer "<clarification>"\`.`,
+        );
+
+        // Bare CLI resume without --answer stays stopped (exit 2) with zero extra checker launches and identical stop record.
+        const launchesAtStop = s.fake.launchedThreads.length;
+        expect(await cliResume(s, [])).toBe(2);
+        expect(s.fake.launchedThreads).toHaveLength(launchesAtStop);
+        expect(replayed(init).runStopped).toEqual(stopped.runStopped);
+
+        // CLI --detach without required --answer exits 2 without spawning a worker.
+        expect(await runCli(["resume", init.runId, "--detach", "--state-dir", s.stateDir])).toBe(2);
+        expect(s.fake.launchedThreads).toHaveLength(launchesAtStop);
+
+        // CLI validation checks: mutually exclusive --answer/--answer-file and invalid --extend-limit 0.
+        const answerFilePath = join(s.caseDir, "owner-answer.txt");
+        writeFileSync(answerFilePath, "This is strictly a docs-only edit; no behavioral contract.\n", "utf8");
+        await expect(
+          runCli(["resume", init.runId, "--answer", "hi", "--answer-file", answerFilePath, "--state-dir", s.stateDir]),
+        ).rejects.toThrow(/either --answer or --answer-file/u);
+        await expect(runCli(["resume", init.runId, "--extend-limit", "0", "--state-dir", s.stateDir])).rejects.toThrow(
+          /Invalid --extend-limit/u,
+        );
+
+        // Real CLI `resume --answer-file` persists stop_resumed, re-runs key, forwards clarification to default builder (S4), and completes.
+        expect(await cliResume(s, ["--answer-file", answerFilePath])).toBe(0);
+        const completed = replayed(init);
+        expect(completed.status).toBe("completed");
+        expect(completed.merge?.mergeCommitSha).toBe(MERGE_SHA);
+        expect(completed.stopResumptions).toHaveLength(1);
+        expect(completed.stopResumptions[0]?.stopReason).toBe("key_spec_ambiguous");
+        expect(completed.stopResumptions[0]?.answer).toBe("This is strictly a docs-only edit; no behavioral contract.");
+        expect(completed.keyStage?.decision).toBe("skipped_no_contract");
+        expect(completed.grades[0]?.reason).toBe(
+          "Both independent cross-family key writers returned no_contract: Owner confirmed docs-only edit with no behavioral contract.",
+        );
+
+        const expectedAnswerSection = expectedClarificationBlock("This is strictly a docs-only edit; no behavioral contract.");
+        for (const text of [seenResumedKeyMessages.key_writer_a, seenResumedKeyMessages.key_writer_b, seenBuilderPrompt]) {
+          expect(typeof text).toBe("string");
+          const parsed = extractClarificationSection(text!);
+          expect(parsed.sepIdx).toBeGreaterThan(-1);
+          expect(parsed.headingIdx).toBeGreaterThan(-1);
+          expect(parsed.section).toBe(expectedAnswerSection);
+        }
+        expect(readFileSync(init.runPaths.requestPath, "utf8")).toBe("Update CLI help text.\n");
+
+        // Completed run rejects extra CLI resume flags.
+        await expect(cliResume(s, ["--answer", "too late"])).rejects.toThrow(/already 'completed'/u);
+      },
+    );
+  });
+
+  test("S1: tampered completed keyStage (stripped arbitrated or keyWriterB) is refused before build", async () => {
+    await withScenario(
+      "cli-resume-s1-tamper",
+      {
+        branch: "feat/fixb",
+        commit: ["feature.txt", "v1\n", "commit 1"],
+        handlers: {
+          keyWriter: ({ title }) =>
+            title.includes("key_writer_a")
+              ? noContractKeyOut("Docs only.")
+              : {
+                  status: "contract",
+                  oracle_command: null,
+                  rules: ["R1"],
+                  reason: "Contract.",
+                  grade_mode: "oracle-grade",
+                  entry_point: { kind: "function", name: "f", signature: "f(n)", input_schema: "{ n: int }", output_schema: "int" },
+                  base_runner: null,
+                  public_fixtures: [{ layer: "core", rule: "R1", input_json: '{"n": 1}' }],
+                },
+          arbiter: () => keyArbiterOut("no_contract", "Docs-only change."),
+        },
+      },
+      async (s) => {
+        const init = initReq(s, "Update README only.\n", { mode: "full" });
+        await expect(
+          s.run({ onCheckpoint: (pt) => { if (pt === "after_stage:key") throw new Error("Simulated crash after completed key stage"); } }),
+        ).rejects.toThrow(/Simulated crash after completed key stage/u);
+
+        // Tamper with journal.jsonl: strip arbitrated:true from the completed key_stage_decided entry.
+        const rawJournal = readFileSync(init.runPaths.journalPath, "utf8");
+        const tampered = rawJournal.replace('"arbitrated":true,', "").replace(',"arbitrated":true', "");
+        expect(tampered).not.toBe(rawJournal);
+        writeFileSync(init.runPaths.journalPath, tampered, "utf8");
+
+        let buildCalled = false;
+        const guardBuild = () => {
+          buildCalled = true;
+          return { headSha: s.headSha, branch: "feat/s1", baseBranch: "main" };
+        };
+        await expect(s.run({ buildRunner: guardBuild })).rejects.toThrow(/disagrees with writer statuses/u);
+        expect(buildCalled).toBe(false);
+
+        // S1b: stripping keyWriterB completely MUST also refuse before build.
+        const strippedB =
+          rawJournal
+            .trim()
+            .split("\n")
+            .map((line) => {
+              const obj = JSON.parse(line) as { type?: string; payload?: Record<string, unknown> };
+              if (obj.type === "key_stage_decided" && obj.payload) delete obj.payload.keyWriterB;
+              return JSON.stringify(obj);
+            })
+            .join("\n") + "\n";
+        writeFileSync(init.runPaths.journalPath, strippedB, "utf8");
+
+        await expect(s.run({ buildRunner: guardBuild })).rejects.toThrow(/missing a valid journaled key_stage_decided record/u);
+        expect(buildCalled).toBe(false);
+      },
+    );
+  });
+
+  test("S3b: transient stall inside integrity judge during review onFix records stage='integrity' and resumes cleanly", async () => {
+    let sha1 = "";
+    let sha2 = "";
+    let injectIntegrityStall = true;
+
+    await withScenario(
+      "cli-resume-s3b-integrity-stall",
+      {
+        branch: "feat/fixb",
+        commit: ["feature.txt", "v1\n", "commit 1"],
+        handlers: {
+          integrity: () => ({
+            verdict: "PASS",
+            rulings: [{ flag_id: "T-11111111", ruling: "KEEP", rule: "R7", category: "test-integrity", reason: "Legitimate test addition.", alternative: null }],
+          }),
+          reviewer: ({ msg, s }) =>
+            msg.includes(sha2)
+              ? approveReviewOut(s.baseSha, sha2)
+              : changesReviewOut(s.baseSha, sha1, { id: "F1", file: "feature.txt", line: 1, summary: "Fix edge case." }),
+        },
+      },
+      async (s) => {
+        sha1 = s.headSha;
+        sha2 = s.commit("feature.txt", "v2\n", "commit 2");
+        const init = initReq(s, "Review fix stalls inside integrity judge.\n", { mode: "full" });
+        const overrides: Partial<PipelineOptions> = {
+          buildRunner: () => ({ headSha: sha1, branch: "feat/s3b-int-stall", baseBranch: "main" }),
+          fixRunner: () => ({ headSha: sha2 }),
+          requestBuilderReply: replyOne("F1", "fix", "Fixing."),
+          integrityScanner: (ctx) => {
+            if (ctx.headSha !== sha2) return { flags: [] };
+            if (injectIntegrityStall) {
+              injectIntegrityStall = false;
+              s.fake.injectFault("t3_thread_wait", { kind: "stalled_on_approval", pendingRequestCount: 1 });
+            }
+            return { flags: [{ id: "T-11111111", summary: "new test" }] };
+          },
+        };
+
+        const s3bStopped = await s.run(overrides);
+        expect(s3bStopped.status).toBe("stopped");
+        expect(s3bStopped.runStopped?.stage).toBe("integrity");
+        expect(s3bStopped.runStopped?.stopReason).toBe("stalled_on_approval");
+        s.fake.setThreadState(s3bStopped.runStopped!.threadId!, { status: "completed", pendingRequestCount: 0 });
+
+        expect(await cliResume(s, [], overrides)).toBe(0);
+        const s3bDone = replayed(init);
+        expect(s3bDone.status).toBe("completed");
+        expect(s3bDone.headSha).toBe(sha2);
+        expect(s3bDone.stopResumptions[0]?.stage).toBe("integrity");
+      },
+    );
+  });
 });
 
 describe("builder grade_runner schema, rubric, and git-derived facts (R-P16/R-P17)", () => {

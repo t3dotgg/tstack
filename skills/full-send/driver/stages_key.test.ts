@@ -1,19 +1,19 @@
 import { describe, expect, test } from "bun:test";
-import {  mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mergeRawCasesWithPython, runSubprocessWithTimeout } from "./grader.ts";
 import { appendNextJournalEntry, replayJournal } from "./journal.ts";
 import { validateSingleInputGenerator } from "./stages.ts";
-import { ThreadStalledError, } from "./t3.ts";
+import { ThreadStalledError, TokenExpiredError } from "./t3.ts";
 import {
   SAMPLE_REQUEST,
-  
+  canonicalizeJson,
   catchError,
-  
+  createBarrier,
   createDeferred,
-  
-  
+  extractProposalBlock,
+  lockWithRole,
   
   makeContractSpec,
   makeFnEntry,
@@ -27,7 +27,7 @@ import {
   routeKeyOutputs,
   sha256Hex,
   
-  
+  withDocsHarness,
   withStageHarness,
 } from "./test_helpers/stages_scenario.ts";
 
@@ -35,6 +35,146 @@ describe("runKeyStage: skip guards, cross-family rules, and crash-resume", () =>
 });
 
 describe("runKeyStage: two-phase spec locking, arbitration, and grade modes", () => {
+  const doubleOraclePy = pyOracle("int(c['input']['n']) * 2");
+  const makeOffsetGenPy = (offset: number) =>
+    pyGen(`[{'layer': 'core', 'rule': 'R1', 'input': {'n': ${offset}}}, {'layer': 'core', 'rule': 'R2', 'input': {'n': ${offset + 10}}}]`);
+  const entryPointA = makeFnEntry("doubleValue", "doubleValue(n: number): number", "{ n: integer }", "integer 2*n");
+  const publicFixtures = [
+    { layer: "core", rule: "R1", input_json: '{"n": 3}' },
+    { layer: "core", rule: "R2", input_json: '{"n": 7}' },
+  ];
+
+  test("Fix A disagreement: rejects same-family arbiter and locks canonical spec via third-family arbiter", async () => {
+    const entryPointB = { ...entryPointA, name: "multiplyByTwo" };
+    await withStageHarness(
+      "fix-a-arbiter",
+      {
+        outputHandler: routeKeyOutputs({
+          arbiter: ({ msg }) => {
+            expect(msg).not.toContain("Unverified Builder Claims");
+            const digestAMatch = msg.match(/- Proposal A digest: `([0-9a-f]{64})`/u);
+            const digestBMatch = msg.match(/- Proposal B digest: `([0-9a-f]{64})`/u);
+            expect(digestAMatch).not.toBeNull();
+            expect(digestBMatch).not.toBeNull();
+            const propAMatch = extractProposalBlock(msg, "A");
+            const propBMatch = extractProposalBlock(msg, "B");
+            expect(propAMatch).not.toBeNull();
+            expect(propBMatch).not.toBeNull();
+            const expectedProposalA = {
+              role: "key_writer_a",
+              grade_mode: "oracle-grade",
+              entry_point: entryPointA,
+              rules: ["R1", "R2"],
+              base_runner: null,
+              public_fixtures: [
+                { layer: "core", rule: "R1", input: { n: 3 } },
+                { layer: "core", rule: "R2", input: { n: 7 } },
+              ],
+              reason: "Deterministic transform.",
+            };
+            const expectedProposalB = { ...expectedProposalA, role: "key_writer_b", entry_point: entryPointB };
+            expect(JSON.parse(propAMatch![1]!)).toEqual(expectedProposalA);
+            expect(JSON.parse(propBMatch![1]!)).toEqual(expectedProposalB);
+            expect(digestAMatch![1]).toBe(sha256Hex(canonicalizeJson(expectedProposalA)));
+            expect(digestBMatch![1]).toBe(sha256Hex(canonicalizeJson(expectedProposalB)));
+            return {
+              ruling: "select_a",
+              grade_mode: "oracle-grade",
+              entry_point: entryPointA,
+              rules: ["R1", "R2"],
+              public_fixtures: publicFixtures,
+              base_runner: null,
+              reason: "doubleValue matches request terminology.",
+            };
+          },
+          phase4b: ({ isA }) =>
+            makeOracleArtifact(doubleOraclePy, makeOffsetGenPy(isA ? 1 : 4), "oracle built against arbitrated entry point"),
+          spec: ({ isA }) =>
+            makeContractSpec(isA ? entryPointA : entryPointB, publicFixtures, {
+              rules: ["R1", "R2"],
+              reason: "Deterministic transform.",
+            }),
+        }),
+      },
+      async (h) => {
+        const badArbiterLock = lockWithRole(h.lock, "arbiter", { ...h.lock.roles.key_writer_b });
+        await expect(h.runKey({ runId: `${h.runId}-bad`, lock: badArbiterLock })).rejects.toThrow(
+          /Third-family arbiter violation/u,
+        );
+
+        const env2 = makeTempEnv("fix-a-arbiter-ok");
+        try {
+          const res = await h.runKeyForEnv(env2);
+          expect(res.status).toBe("contract_required");
+          if (res.status !== "contract_required") throw new Error("expected contract_required");
+          expect(res.lockedSpec?.arbitrated).toBe(true);
+          expect(res.lockedSpec?.entryPoint.name).toBe("doubleValue");
+        } finally {
+          env2.cleanup();
+        }
+      },
+    );
+  });
+
+  test("Fix A old-code-grade: probes baseSha (even when HEAD breaks it), honors oracle-grade override, and falls back when missing", async () => {
+    const repoEnv = makeTempEnv("fix-a-old-code");
+    mkdirSync(join(repoEnv.repoDir, "scripts"), { recursive: true });
+    const baseWithRunner = repoEnv.repo.commitChange("scripts/base_runner.py", `${doubleOraclePy}\n`, "add base runner");
+    repoEnv.repo.commitChange("scripts/base_runner.py", "import sys; sys.exit(99)\n", "break runner on HEAD");
+    const workingBaseRunner = { runtime: "python3" as const, entry: "scripts/base_runner.py", argv: ["scripts/base_runner.py"] };
+    const missingBaseRunner = { runtime: "python3" as const, entry: "scripts/nonexistent.py", argv: ["scripts/nonexistent.py"] };
+
+    const runModeCase = (
+      label: string,
+      baseRunner: typeof workingBaseRunner,
+    ) =>
+      withStageHarness(
+        label,
+        {
+          outputHandler: routeKeyOutputs({
+            phase4b: ({ isA, msg }) => {
+              expect(msg).not.toContain('status: "contract"');
+              return makeOracleArtifact(
+                msg.includes("Locked grade mode: `old-code-grade`") ? "" : doubleOraclePy,
+                makeOffsetGenPy(isA ? 3 : 6),
+              );
+            },
+            spec: () =>
+              makeContractSpec(entryPointA, publicFixtures, {
+                rules: ["R1", "R2"],
+                reason: "Regression port against base.",
+                grade_mode: "old-code-grade",
+                base_runner: baseRunner,
+              }),
+          }),
+        },
+        async (h) => ({
+          res: await h.runKey({ repoRoot: repoEnv.repoDir, baseSha: baseWithRunner }),
+          launches: h.fake.launchedThreads.length,
+          runDir: h.runDir,
+        }),
+      );
+
+    try {
+      const kept = await runModeCase("fix-a-old-code-keep", workingBaseRunner);
+      expect(kept.res.status).toBe("contract_required");
+      if (kept.res.status !== "contract_required") throw new Error("expected contract_required");
+      expect(kept.res.lockedSpec?.gradeMode).toBe("old-code-grade");
+      expect(kept.res.lockedSpec?.baseRunner?.entry).toBe("scripts/base_runner.py");
+      expect(kept.res.lockedSpec?.inputGenCommand).toBe(pythonShellCmd(join(kept.runDir, "oracles", "input-gen-wrapper.py")));
+      expect(kept.launches).toBe(3);
+
+      const fallback = await runModeCase("fix-a-old-code-fallback", missingBaseRunner);
+      expect(fallback.res.status).toBe("contract_required");
+      if (fallback.res.status !== "contract_required") throw new Error("expected contract_required");
+      expect(fallback.res.lockedSpec?.gradeMode).toBe("oracle-grade");
+      expect(fallback.res.lockedSpec?.baseRunner).toBeUndefined();
+      expect(fallback.res.lockedSpec?.oracleFiles).toHaveLength(2);
+      expect(fallback.launches).toBe(4);
+    } finally {
+      repoEnv.cleanup();
+    }
+  });
 
   test("Fix A regressions: S6 shared-edge-case generator collision dedup and S3 upgrade-safe legacy brief reuse", async () => {
     const lenOraclePy = pyOracle("len(str(c['input']['text']))");
@@ -119,6 +259,241 @@ describe("runKeyStage: contract vs no-contract split arbitration (Fix B)", () =>
 });
 
 describe("runKeyStage: parallel execution, stall settling, and cleanup reconciliation (Fix C)", () => {
+  test("executes Phase 4a and Phase 4b key writers in parallel (barrier-proven) with single MCP handshake", async () => {
+    const entryPoint = makeFnEntry("doubleValue", "doubleValue(n: number): number", "{ n: number }", "number");
+    const oraclePy = pyOracle("c['input']['n'] * 2");
+    await withStageHarness(
+      "fix-c-parallel-barrier",
+      {
+        requestText: "Add doubleValue(n: number): number returning n * 2.\n",
+        autoInit: false,
+        fake: { requireInitializedNotification: true, onInitializedNotification: () => Bun.sleep(25) },
+        outputHandler: routeKeyOutputs({
+          phase4b: ({ isA }) =>
+            makeOracleArtifact(oraclePy, pyGen(`[{'layer': 'core', 'rule': 'R1', 'input': {'n': ${isA ? 11 : 13}}}]`), "parallel phase 4b oracle"),
+          spec: () =>
+            makeContractSpec(entryPoint, [{ layer: "core", rule: "R1", input_json: '{"n": 5}' }], {
+              reason: "Deterministic doubling contract.",
+            }),
+        }),
+      },
+      async (h) => {
+        const phase4aBarrier = createBarrier(2);
+        const phase4bBarrier = createBarrier(2);
+        const threadPhase = new Map<string, "4a" | "4b">();
+        const barrierClient = h.wrapClient(async (name, args, _thread, next) => {
+          if (name === "t3_thread_launch") {
+            const phase: "4a" | "4b" = String(args.clientRequestId ?? "").includes(":key:oracle:") ? "4b" : "4a";
+            const res = await next();
+            if (typeof res.threadId === "string") threadPhase.set(res.threadId, phase);
+            (phase === "4a" ? phase4aBarrier : phase4bBarrier).arrive();
+            return res;
+          }
+          if (name === "t3_thread_wait") {
+            const phase = threadPhase.get(String(args.threadId ?? ""));
+            if (phase === "4a") await phase4aBarrier.waitOrFail("Phase 4a key writers");
+            if (phase === "4b") await phase4bBarrier.waitOrFail("Phase 4b oracle authors");
+          }
+          return next();
+        });
+
+        const res = await h.runKey({ client: barrierClient });
+        expect(res.status).toBe("contract_required");
+        if (res.status !== "contract_required") throw new Error("expected contract_required");
+        expect(res.lockedSpec?.entryPoint).toEqual(entryPoint);
+        expect(res.lockedSpec?.oracleFiles).toHaveLength(2);
+        expect(h.fake.launchedThreads).toHaveLength(4);
+        expect(h.fake.projects.size).toBe(0);
+        expect(h.fake.handshakeCounts).toEqual({ initialize: 1, initializedNotification: 1, uninitializedToolCalls: 0 });
+
+        const parsed = h.journal();
+        expect(parsed.truncatedTail).toBe(false);
+        const expectedWriterCids = [
+          h.cid(`key:key_writer_a:${h.baseSha}`),
+          h.cid(`key:key_writer_b:${h.baseSha}`),
+          h.cid(`key:oracle:key_writer_a:${h.baseSha}`),
+          h.cid(`key:oracle:key_writer_b:${h.baseSha}`),
+        ].sort();
+        const cidsByType = (type: string) =>
+          parsed.entries
+            .filter((e) => e.type === type)
+            .map((e) => String((e.payload as { clientRequestId?: string }).clientRequestId ?? ""))
+            .sort();
+        expect(cidsByType("checker_started")).toEqual(expectedWriterCids);
+        expect(cidsByType("checker_completed")).toEqual(expectedWriterCids);
+        expect(parsed.entries.filter((e) => e.type === "key_stage_decided")).toHaveLength(1);
+      },
+    );
+  });
+
+  test("cleans up non-failed polling sibling on permanent failure while preserving failed writer project", async () => {
+    await withDocsHarness("fix-c-permanent-failure-cleanup", async (h) => {
+      const bStarted = createDeferred();
+      h.injectWaitFault("key_writer_a", { kind: "tool_error", message: "Permanent provider error on key_writer_a" });
+      h.injectWaitHold("key_writer_b", () => bStarted.resolve());
+      const gatedClient = h.wrapClient(async (name, _args, thread, next) => {
+        if (name === "t3_thread_wait" && thread?.title.includes("key_writer_a")) await bStarted.promise;
+        return next();
+      });
+
+      await expect(h.runKey({ client: gatedClient, waitPollTimeoutMs: 25 })).rejects.toThrow(
+        /Permanent provider error on key_writer_a/u,
+      );
+
+      const callsAfterFail = h.fake.calls.length;
+      await Bun.sleep(60);
+      expect(h.fake.calls.length).toBe(callsAfterFail);
+      expect(h.fake.createdProjects).toHaveLength(2);
+      const projA = h.project("key-writer-a");
+      const projB = h.project("key-writer-b");
+      expect(typeof projA.workspaceRoot).toBe("string");
+      expect(projA.workspaceRoot!.length).toBeGreaterThan(0);
+      expect(typeof projB.workspaceRoot).toBe("string");
+      expect(projB.workspaceRoot!.length).toBeGreaterThan(0);
+      expect(h.fake.projects.size).toBe(1);
+      expect(h.fake.deletedProjectIds).toEqual([projB.id]);
+      expect(h.fake.projects.has(projA.id)).toBe(true);
+      expect(h.fake.projects.has(projB.id)).toBe(false);
+      expect(existsSync(projA.workspaceRoot!)).toBe(true);
+      expect(existsSync(projB.workspaceRoot!)).toBe(false);
+
+      expect(Object.values(h.replay().checkers)).toHaveLength(2);
+      const recA = h.checker("key_writer_a");
+      const recB = h.checker("key_writer_b");
+      expect(recA.status).toBe("failed");
+      expect(recA.projectPreserved).toBe(true);
+      expect(recA.cleanedUp).toBe(false);
+      expect(recB.cleanedUp).toBe(true);
+    }, () => makeNoContract("B sees docs only."));
+  });
+
+  test("reconciles cleanup when approval stall settles before sibling's permanent failure", async () => {
+    await withDocsHarness("fix-c-stall-then-permanent-fail", async (h) => {
+      const bWaitThrew = createDeferred();
+      const aStallSettled = createDeferred();
+      const eventOrder: string[] = [];
+
+      h.injectWaitFault("key_writer_a", { kind: "stalled_on_approval", pendingRequestCount: 1, threadStatus: "running" });
+      h.injectWaitFault("key_writer_b", { kind: "tool_error", message: "Permanent provider error on key_writer_b" });
+      const orderedClient = h.wrapClient(async (name, args, thread, next) => {
+        if (name === "t3_thread_wait" && thread?.title.includes("key_writer_a")) await bWaitThrew.promise;
+        if (name === "t3_thread_read" && thread?.title.includes("key_writer_b")) {
+          await aStallSettled.promise;
+          eventOrder.push("b_post_error_diag");
+        }
+        try {
+          const res = await next();
+          if (name === "t3_thread_read" && args.view === "messages" && thread?.title.includes("key_writer_a")) {
+            setTimeout(() => {
+              eventOrder.push("a_stall_settled");
+              aStallSettled.resolve();
+            }, 10);
+          }
+          return res;
+        } catch (err) {
+          if (name === "t3_thread_wait" && thread?.title.includes("key_writer_b")) bWaitThrew.resolve();
+          throw err;
+        }
+      });
+
+      await expect(h.runKey({ client: orderedClient, waitPollTimeoutMs: 25 })).rejects.toThrow(
+        /Permanent provider error on key_writer_b/u,
+      );
+
+      expect(eventOrder[0]).toBe("a_stall_settled");
+      expect(eventOrder[1]).toBe("b_post_error_diag");
+      expect(h.fake.createdProjects).toHaveLength(2);
+      const projA = h.project("key-writer-a");
+      const projB = h.project("key-writer-b");
+      expect(h.fake.projects.size).toBe(1);
+      expect(h.fake.deletedProjectIds).toEqual([projA.id]);
+      expect(h.fake.projects.has(projA.id)).toBe(false);
+      expect(h.fake.projects.has(projB.id)).toBe(true);
+      expect(typeof projA.workspaceRoot).toBe("string");
+      expect(projA.workspaceRoot!.length).toBeGreaterThan(0);
+      expect(existsSync(projA.workspaceRoot!)).toBe(false);
+      expect(typeof projB.workspaceRoot).toBe("string");
+      expect(projB.workspaceRoot!.length).toBeGreaterThan(0);
+      expect(existsSync(projB.workspaceRoot!)).toBe(true);
+
+      expect(Object.values(h.replay().checkers)).toHaveLength(2);
+      const recA = h.checker("key_writer_a");
+      const recB = h.checker("key_writer_b");
+      expect(recA.cleanedUp).toBe(true);
+      expect(recB.status).toBe("failed");
+      expect(recB.projectPreserved).toBe(true);
+      expect(recB.cleanedUp).toBe(false);
+    }, () => makeNoContract("A sees docs only."));
+  });
+
+  test("keeps permanent failure primary over expired token/cleanup outage and drains deferred cleanup on reauth", async () => {
+    await withDocsHarness("fix-c-token-vs-perm-fail", async (h) => {
+      let tokenExpired = false;
+      const bStarted = createDeferred();
+      const aTokenFailed = createDeferred();
+      const bFailed = createDeferred();
+      h.injectWaitFault("key_writer_b", { kind: "tool_error", message: "Permanent provider error on key_writer_b" });
+      const tokenClient = h.wrapClient(async (name, _args, thread, next) => {
+        if (name === "t3_thread_wait" && thread?.title.includes("key_writer_a")) {
+          await bStarted.promise;
+          tokenExpired = true;
+          aTokenFailed.resolve();
+          await bFailed.promise;
+          throw new TokenExpiredError("token expired during A wait", { rpcName: "t3_thread_wait" });
+        }
+        if (name === "t3_thread_wait" && thread?.title.includes("key_writer_b")) {
+          bStarted.resolve();
+          await aTokenFailed.promise;
+          try {
+            return await next();
+          } finally {
+            bFailed.resolve();
+          }
+        }
+        if (tokenExpired && (name === "t3_project_delete" || name === "t3_project_list")) {
+          throw new TokenExpiredError("token expired during cleanup", { rpcName: name });
+        }
+        return next();
+      });
+
+      const caught = await catchError(() => h.runKey({ client: tokenClient, waitPollTimeoutMs: 25 }));
+      expect(caught).not.toBeInstanceOf(TokenExpiredError);
+      const originalWriterBError = (caught as Error).message;
+      expect(originalWriterBError).toMatch(/Permanent provider error on key_writer_b/u);
+      const expectedRetryError = `Checker '${h.cid(`key:key_writer_b:${h.baseSha}`)}' already failed (${originalWriterBError}); start a new attempt with a fresh clientRequestId.`;
+
+      expect(h.fake.projects.size).toBe(2);
+      const midState = h.replay();
+      const deferredCheckers = Object.values(midState.checkers).filter((c) => Boolean(c.cleanupDeferredError));
+      expect(deferredCheckers).toHaveLength(1);
+      expect(deferredCheckers[0]!.role).toBe("key_writer_a");
+      expect(midState.warnings.filter((w) => w.includes("Deferred checker cleanup"))).toHaveLength(1);
+
+      const failingDeleteClient = h.wrapClient(async (name, _args, _thread, next) => {
+        if (name === "t3_project_delete") throw new Error("Cleanup service temporarily unavailable");
+        return next();
+      });
+      const outageRetryErr = await catchError(() => h.runKey({ client: failingDeleteClient, waitPollTimeoutMs: 25 }));
+      expect((outageRetryErr as Error).message).toBe(expectedRetryError);
+      expect(h.replay().warnings.filter((w) => w.includes("Deferred checker cleanup"))).toHaveLength(1);
+
+      const recoveredRetryErr = await catchError(() => h.runKey({ waitPollTimeoutMs: 25 }));
+      expect((recoveredRetryErr as Error).message).toBe(expectedRetryError);
+      expect(h.fake.projects.size).toBe(1);
+      expect(h.fake.deletedProjectIds).toHaveLength(1);
+      const afterReauth = h.replay();
+      expect(afterReauth.warnings.filter((w) => w.includes("Deferred checker cleanup"))).toHaveLength(0);
+      const finalA = h.checker("key_writer_a");
+      const finalB = h.checker("key_writer_b");
+      expect(finalA.cleanedUp).toBe(true);
+      expect(finalA.cleanupDeferredError).toBeUndefined();
+      expect(finalB.status).toBe("failed");
+      expect(finalB.projectPreserved).toBe(true);
+      expect(finalB.cleanedUp).toBe(false);
+      expect(finalB.cleanupDeferredError).toBeUndefined();
+      expect(h.fake.projects.has(finalB.projectId!)).toBe(true);
+    }, () => makeNoContract("A sees docs only."));
+  });
 });
 
 describe("runKeyStage: reattached wall budget and missing progress baseline (Fix D S4)", () => {

@@ -1,5 +1,5 @@
-
-import { chmodSync, existsSync, mkdirSync, mkdtempSync,  readFileSync, rmSync,  writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type AssembledBrief, assembleBrief, type AssembleBriefParams } from "../brief.ts";
@@ -45,6 +45,22 @@ export function runGit(args: ReadonlyArray<string>, cwd?: string): string {
   const proc = Bun.spawnSync(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
   if (proc.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${proc.stderr.toString("utf8").trim()}`);
   return proc.stdout.toString("utf8").trim();
+}
+
+export function sha256File(path: string): string {
+  return createHash("sha256").update(readFileSync(path)).digest("hex");
+}
+
+export function snapshotGitGuards(repoDir: string): Record<string, string> {
+  const hashes: Record<string, string> = { ".git/config": sha256File(join(repoDir, ".git", "config")) };
+  const hooksDir = join(repoDir, ".git", "hooks");
+  if (existsSync(hooksDir)) {
+    for (const name of readdirSync(hooksDir).sort()) {
+      const full = join(hooksDir, name);
+      if (statSync(full).isFile()) hashes[`.git/hooks/${name}`] = sha256File(full);
+    }
+  }
+  return hashes;
 }
 
 export function createFixtureRepo(dir: string): { readonly baseSha: string; readonly headSha: string } {

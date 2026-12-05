@@ -3,6 +3,16 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import {  join } from "node:path";
 import {
+  isRecord,
+  omitUndefined,
+  readBool,
+  readEnum,
+  readInt,
+  readNonEmpty,
+  readStringArray,
+  readTrimmed,
+} from "./codec.ts";
+import {
   appendJournalEvent,
   
   JOURNAL_SCHEMA_VERSION,
@@ -13,6 +23,39 @@ import {
 } from "./journal.ts";
 
 describe("Step 2: codec, typed journal events, and split reducer", () => {
+  test("codec readers and omitUndefined preserve falsy values", () => {
+    expect(isRecord({})).toBe(true);
+    expect(isRecord(null)).toBe(false);
+    expect(isRecord([])).toBe(false);
+    expect(isRecord({ name: "  demo  ", count: 0, flag: false, mode: "a", note: null, tags: ["x"] })).toBe(true);
+    expect(isRecord({ a: 1, b: 2 })).toBe(true);
+    expect(isRecord({ index: 1, status: "ok" })).toBe(true);
+    expect(isRecord({ ok: 1 })).toBe(true);
+    expect(readNonEmpty("")).toBeUndefined();
+    expect(readTrimmed("  hi  ")).toBe("hi");
+    expect(readInt(2.5)).toBeUndefined();
+    expect(readBool(false)).toBe(false);
+    expect(readEnum("x", ["x", "y"] as const)).toBe("x");
+    expect(readStringArray(["a", "b"])).toEqual(["a", "b"]);
+    expect(readStringArray(["a", 1])).toBeUndefined();
+
+    const cleaned = omitUndefined({
+      zero: 0,
+      no: false,
+      empty: "",
+      nil: null,
+      drop: undefined,
+    });
+    expect(cleaned).toEqual({ zero: 0, no: false, empty: "", nil: null });
+    expect("drop" in cleaned).toBe(false);
+
+    // Own JSON `__proto__` keys must be preserved as own data properties (not dropped via prototype setter).
+    const protoInput = JSON.parse('{"__proto__": 7, "ok": 1}') as Record<string, unknown>;
+    expect(isRecord(protoInput)).toBe(true);
+    const protoCleaned = omitUndefined(protoInput);
+    expect(Object.prototype.hasOwnProperty.call(protoCleaned, "__proto__")).toBe(true);
+    expect(protoCleaned["__proto__"]).toBe(7);
+  });
 
   test("checker reducer edge-case sequences match exact v2 semantics", () => {
     const dir = mkdtempSync(join(tmpdir(), "fs-step2-checker-edges-"));

@@ -1,12 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync, writeFileSync } from "node:fs";
+import { readLockFileRaw, validateLockFile } from "./lock.ts";
+import { BuilderReplyValidationError,  } from "./schemas.ts";
 import { BuilderReplyTerminalError, type FixContext } from "./stages.ts";
 import { ThreadStalledError } from "./t3.ts";
 import {
-  
+  SAMPLE_REQUEST,
   catchError,
   fixAllReply,
-  
+  lockWithRole,
   makeBlocker,
   makeChanges,
   
@@ -19,6 +21,69 @@ describe("validateBuilderReply schema and coverage rules", () => {
 });
 
 describe("runReviewLoop: builder reply enforcement and T3 transport", () => {
+  test("rejects planted free-text 'approved' and blocker decline over T3 builder thread", async () => {
+    await withStageHarness("review-planted-freetext", async (h) => {
+      h.fake.setOutputHandler((args) =>
+        typeof args.threadId === "string" ? "approved" : makeChanges(h.baseSha, h.headSha1, [makeBlocker("B1")]),
+      );
+      const { threadId: builderThreadId } = await h.launchBuilder("proj-builder", "builder-session");
+      let fixCalls = 0;
+      const onFix = () => {
+        fixCalls += 1;
+        return { proofPassed: true, headSha: h.headSha1 };
+      };
+
+      await expect(h.runReview({ builderThreadId, onFix })).rejects.toThrow(BuilderReplyValidationError);
+      expect(fixCalls).toBe(0);
+
+      const sendCall = h.fake.calls.find((c) => c.toolName === "t3_thread_send");
+      expect(sendCall?.args.outputSchema).toEqual({
+        type: "object",
+        additionalProperties: false,
+        required: ["responses"],
+        properties: {
+          responses: {
+            type: "array",
+            minItems: 1,
+            maxItems: 1,
+            items: {
+              type: "object",
+              additionalProperties: false,
+              required: ["finding_id", "action", "reason"],
+              properties: {
+                finding_id: { type: "string", enum: ["B1"] },
+                action: { type: "string", enum: ["fix", "dispute"] },
+                reason: { type: "string" },
+              },
+            },
+          },
+        },
+      });
+      const builderWait = h.fake.calls.find(
+        (c) => c.toolName === "t3_thread_wait" && c.args.threadId === builderThreadId,
+      );
+      expect(builderWait?.args.untilOutput).toBe(true);
+
+      const replayed = h.replay();
+      expect(replayed.reviewLoop?.approved).toBeUndefined();
+      expect(replayed.reviewLoop?.rounds).toHaveLength(1);
+      expect(replayed.reviewLoop?.rounds[0]!.builderReply).toBeUndefined();
+
+      h.fake.setOutputHandler((args) => {
+        if (typeof args.threadId === "string") {
+          return { responses: [{ finding_id: "B1", action: "decline", reason: "wontfix" }] };
+        }
+        throw new Error("reviewer round 1 must not be re-launched after already completing");
+      });
+
+      await expect(h.runReview({ builderThreadId, onFix })).rejects.toThrow(/cannot be declined/u);
+      expect(fixCalls).toBe(0);
+      const sendCalls = h.fake.calls.filter((c) => c.toolName === "t3_thread_send");
+      expect(sendCalls).toHaveLength(2);
+      expect(sendCalls[0]!.args.clientRequestId).toBe(h.cid(`builder-reply:round-1:${h.headSha1}:attempt-1`));
+      expect(sendCalls[1]!.args.clientRequestId).toBe(h.cid(`builder-reply:round-1:${h.headSha1}:attempt-2`));
+    });
+  });
 
   test("S3: dropped t3_thread_send reply reuses persisted clientRequestId on resume with strictly one accepted builder send", async () => {
     await withStageHarness("review-s3-send-idempotency", async (h) => {
@@ -152,6 +217,123 @@ describe("runReviewLoop: round limits, fix-to-proof cycle, and dispute seam", ()
         "- `src/csv.ts:1` (blocker, round 3): Extremely long multiline field could exhaust memory",
         "- `src/csv.ts:2` (should, round 3): Consider streaming large files",
       ]);
+    });
+  });
+
+  test("fix returns to proof: round 2 gets fresh headSha and brief without prior persuasion; failing proof stops before round 2", async () => {
+    await withStageHarness("review-fix-proof-pass", async (h) => {
+      const headSha2 = h.commitFix("fix csv");
+      setupTwoRoundReviewer(h, headSha2, { round1Findings: [makeBlocker("B1"), makeShould("S1")] });
+
+      const result = await h.runReview({
+        proofSummary: "initial proof green",
+        requestBuilderReply: () => ({
+          responses: [
+            { finding_id: "B1", action: "fix", reason: "UNIQUE_PERSUASION_TOKEN_DO_NOT_LEAK" },
+            { finding_id: "S1", action: "decline", reason: "Streaming not needed for small files" },
+          ],
+        }),
+        onFix: () => ({ proofPassed: true, headSha: headSha2, proofSummary: "round-2 proof green at fixed commit" }),
+      });
+
+      expect(result.status).toBe("approved");
+      if (result.status !== "approved") throw new Error("expected approved");
+      expect(result.roundsUsed).toBe(2);
+      expect(result.headSha).toBe(headSha2);
+      expect(result.replayed).toBe(false);
+
+      expect(h.fake.launchedThreads).toHaveLength(2);
+      const round2Prompt = h.fake.launchedThreads[1]!.messages[0]!;
+      expect(round2Prompt.startsWith(SAMPLE_REQUEST)).toBe(true);
+      expect(round2Prompt).toContain(headSha2);
+      expect(round2Prompt).toContain("round-2 proof green at fixed commit");
+      expect(round2Prompt).not.toContain("UNIQUE_PERSUASION_TOKEN_DO_NOT_LEAK");
+
+      const replayed = h.replay();
+      expect(replayed.reviewLoop?.rounds[0]?.fix).toEqual({
+        previousHeadSha: h.headSha1,
+        newHeadSha: headSha2,
+        proofPassed: true,
+        reviewContext: { proofSummary: "round-2 proof green at fixed commit" },
+      });
+      expect(replayed.reviewLoop?.approved?.round).toBe(2);
+
+      const again = await h.runReview();
+      expect(again.status).toBe("approved");
+      if (again.status !== "approved") throw new Error("expected approved");
+      expect(again.replayed).toBe(true);
+      expect(h.fake.launchedThreads).toHaveLength(2);
+    });
+
+    await withStageHarness("review-fix-proof-fail", async (h) => {
+      const headSha2 = h.commitFix("broken fix", "export const parse = () => { throw new Error(); };\n");
+      h.fake.setOutputHandler(() => makeChanges(h.baseSha, h.headSha1, [makeBlocker("B1")]));
+
+      const result = await h.runReview({
+        requestBuilderReply: () => ({ responses: [{ finding_id: "B1", action: "fix", reason: "" }] }),
+        onFix: () => ({ proofPassed: false, headSha: headSha2, failureReason: "bun test failed: 2 assertions" }),
+      });
+
+      expect(result.status).toBe("stopped");
+      if (result.status !== "stopped") throw new Error("expected stopped");
+      expect(result.reason).toBe("fix_proof_failed");
+      expect(result.roundsUsed).toBe(1);
+      expect(result.headSha).toBe(headSha2);
+      expect(h.fake.launchedThreads).toHaveLength(1);
+    });
+  });
+
+  test("S1/S4: rejects unchanged/invalid fix SHA, unsupported dispute action, and invalid maxRounds; lock defaults reviewer.maxRounds to 3", async () => {
+    const rawLock = structuredClone(readLockFileRaw().parsed) as { roles: Record<string, Record<string, unknown>> };
+    delete rawLock.roles.reviewer!.maxRounds;
+    const defaulted = validateLockFile(rawLock);
+    expect(defaulted.ok).toBe(true);
+    if (!defaulted.ok) throw new Error("expected default reviewer.maxRounds to succeed");
+    expect(defaulted.lock.roles.reviewer.maxRounds).toBe(3);
+
+    for (const badMax of [0, -1, 1.5, "3", null]) {
+      const badLock = structuredClone(readLockFileRaw().parsed) as { roles: Record<string, Record<string, unknown>> };
+      badLock.roles.reviewer!.maxRounds = badMax;
+      expect(validateLockFile(badLock).ok).toBe(false);
+    }
+
+    await withStageHarness("review-edge-guards", async (h) => {
+      h.fake.setOutputHandler(() =>
+        makeChanges(h.baseSha, h.headSha1, [makeBlocker("B1"), makeBlocker("B2", "Second blocker")]),
+      );
+
+      const zeroMaxLock = lockWithRole(h.lock, "reviewer", { ...h.lock.roles.reviewer, maxRounds: 0 });
+      await expect(h.runReview({ lock: zeroMaxLock })).rejects.toThrow(/Invalid reviewer maxRounds/u);
+      expect(h.fake.launchedThreads).toHaveLength(0);
+
+      await expect(
+        h.runReview({
+          requestBuilderReply: () => ({
+            responses: [
+              { finding_id: "B1", action: "dispute", reason: "Spec says X" },
+              { finding_id: "B2", action: "fix", reason: "" },
+            ],
+          }),
+          onDispute: () => ({ action: "re_review" }) as never,
+        }),
+      ).rejects.toThrow(/Unsupported dispute resolution action/u);
+      expect(h.fake.launchedThreads).toHaveLength(1);
+
+      await expect(
+        h.runReview({
+          onDispute: () => ({ action: "fix", fixFindingIds: ["B1"] }),
+          onFix: () => ({ proofPassed: true, headSha: h.headSha1 }),
+        }),
+      ).rejects.toThrow(/without advancing headSha/u);
+      expect(h.fake.launchedThreads).toHaveLength(1);
+
+      const stopped = await h.runReview({
+        onDispute: () => ({ action: "stop", reason: "ambiguous_irreversible", details: { findingId: "B1" } }),
+      });
+      expect(stopped.status).toBe("stopped");
+      if (stopped.status !== "stopped") throw new Error("expected stopped");
+      expect(stopped.reason).toBe("ambiguous_irreversible");
+      expect(h.replay().stopped?.reason).toBe("ambiguous_irreversible");
     });
   });
 });

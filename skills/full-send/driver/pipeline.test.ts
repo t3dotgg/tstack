@@ -2,18 +2,24 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {   startFakeT3Server } from "./fake_t3.ts";
+import { assembleBrief } from "./brief.ts";
+import { CheckerNoOutputError, runChecker } from "./checker.ts";
+import {  initializeRun } from "./driver.ts";
+import { DEFAULT_FAKE_CAPABILITIES,  startFakeT3Server } from "./fake_t3.ts";
+import { KeytoolGrader } from "./grader.ts";
 import type { IssueFiler } from "./issue.ts";
 import { parseJournalFile, replayJournal, sha256Bytes } from "./journal.ts";
-import { defaultLockPath, } from "./lock.ts";
-import {   PipelineInvariantError, ShellGateRecorder, type PipelineOptions } from "./pipeline.ts";
+import { defaultLockPath, loadLockFile } from "./lock.ts";
+import { assertValidFeatureBranch, defaultPushBranch, PipelineInvariantError, ShellGateRecorder, type PipelineOptions } from "./pipeline.ts";
 import {
-   GateMergeRunner, GhPrClient,  runIdPrMarker,
+  evaluateStatusCheckRollup, GateMergeRunner, GhPrClient,  runIdPrMarker,
     type PrChecksSnapshot,  type PullRequestInfo,
 } from "./pr.ts";
-import { getFileModeOctal, McpClient,  waitWithStallDetection } from "./t3.ts";
+import { buildRunReport, formatRunReportMarkdown, } from "./report.ts";
+import { CHECKER_ROLES, getCheckerOutputSchema, type KeyWriterOutput } from "./schemas.ts";
+import { getFileModeOctal, McpClient, ThreadStalledError, waitWithStallDetection } from "./t3.ts";
 import {
-  approveReviewOut,  cleanIntegrityScanner,  FakePrClient, initGitRepo, InMemoryIssueFiler,
+  approveReviewOut, argValue, cleanIntegrityScanner, commitFile, FakePrClient, initGitRepo, InMemoryIssueFiler,
   makeFakeMergeRunner, noContractKeyOut, passingProofRunner, REAL_GATE_PATH, runGit, withPipelineScenario, writeFakeGh,
   type PipelineScenario,
 } from "./test_helpers/pipeline_scenario.ts";
@@ -354,6 +360,118 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "i
       expect(gradeCall!.slice(filesIdx + 1, filesEnd)).toEqual(["app.ts", "scripts/grade_runner.py"]);
     });
   });
+
+  test("DL-2 legacy resume: a grade_fix_limit_reached resume that carried --grade-* overrides regrades the current head first; a plain limit extension dispatches the fix first", async () => {
+    const { appendJournalEvent } = await import("./journal.ts");
+    const oraclePy =
+      "import json, sys\ndata = json.load(sys.stdin)\nprint(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': 42} for c in data['cases']]}))\n";
+    const makeGenPy = (start: number) =>
+      `import argparse, json\nap = argparse.ArgumentParser()\nap.add_argument('--seed', required=True)\nap.add_argument('--attempt', required=True)\nap.parse_args()\nprint(json.dumps({'cases': [{'layer': 'core', 'rule': 'R-01', 'input': {'k': ${start}}}]}))\n`;
+
+    const runCase = async (label: string, legacyGradeOverride: boolean) =>
+      withPipelineScenario(
+        tmpDir,
+        `dl2-legacy-resume-${label}`,
+        {
+          branch: `feat/dl2-${label}`,
+          initialCommit: { file: "app.ts", content: "export const answer = 41; // draft\n", message: "build draft" },
+          fakeT3: {
+            outputHandler: (args) => {
+              const title = String(args.title ?? "");
+              const msg = String(args.message ?? "");
+              if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+                if (msg.includes("Phase 4b: Executable Oracle")) {
+                  return {
+                    language: "python3",
+                    oracle_source: oraclePy,
+                    input_gen_source: makeGenPy(title.includes("key_writer_a") ? 1 : 2),
+                    reason: "phase 4b",
+                  };
+                }
+                return {
+                  status: "contract",
+                  oracle_command: null,
+                  rules: ["R-01"],
+                  reason: "Deterministic output contract.",
+                  grade_mode: "oracle-grade",
+                  entry_point: {
+                    kind: "function",
+                    name: "answer",
+                    signature: "answer(k: int) -> int",
+                    input_schema: "JSON object with integer k",
+                    output_schema: "integer 42",
+                  },
+                  base_runner: null,
+                  public_fixtures: [{ layer: "core", rule: "R-01", input_json: '{"k": 3}' }],
+                };
+              }
+              return { status: "ready" };
+            },
+          },
+        },
+        async (s) => {
+          const events: string[] = [];
+          const grader = new KeytoolGrader({
+            keytoolPath: "/fake/keytool.py",
+            runCommand: (cmd) => {
+              events.push(`grade:${argValue(cmd, "--commit-sha")}`);
+              return {
+                exitCode: 1,
+                stdout: JSON.stringify({
+                  accepted: false,
+                  commit_sha: argValue(cmd, "--commit-sha"),
+                  inputs_sha256: "2".repeat(64),
+                  failing_rules: ["R-01"],
+                  canary_leaked: false,
+                }),
+                stderr: "",
+              };
+            },
+          });
+          const runOverrides = {
+            grader,
+            maxGradeFixRounds: 0,
+            buildRunner: () => ({ headSha: s.headSha, branch: `feat/dl2-${label}`, baseBranch: "main" }),
+            proofRunner: ({ headSha }: { readonly headSha: string }) => ({
+              passed: true,
+              commands: ["bun test"],
+              summary: `Passed on ${headSha.slice(0, 12)}`,
+            }),
+            fixRunner: (ctx: { readonly stage: string }) => {
+              events.push(`fix:${ctx.stage}`);
+              throw new Error("stop after the first post-resume action");
+            },
+          };
+          const init = s.initRun({ requestBytes: Buffer.from("Return 42 from app.ts answer export.\n", "utf8"), mode: "full" });
+          const stopped = await s.run(runOverrides);
+          expect(stopped.runStopped?.stopReason).toBe("grade_fix_limit_reached");
+          expect(events).toEqual([`grade:${s.headSha}`]);
+
+          appendJournalEvent(init.runPaths.journalPath, {
+            runId: init.runId,
+            type: "stop_resumed",
+            stage: "grade",
+            transitionId: `${init.runId}:resume:legacy-test`,
+            payload: {
+              stopSeq: stopped.runStopped!.stoppedSeq,
+              stopReason: "grade_fix_limit_reached",
+              extraRounds: 1,
+              ...(legacyGradeOverride
+                ? ({ gradeConfig: { runnerCommand: "python3 runner.py" } } as Record<string, unknown>)
+                : {}),
+            },
+          });
+          events.length = 0;
+          await s.run(runOverrides);
+          return { firstAction: events[0], buildSha: s.headSha };
+        },
+      );
+
+    const legacy = await runCase("legacy-override", true);
+    expect(legacy.firstAction).toBe(`grade:${legacy.buildSha}`);
+    const plain = await runCase("plain-extension", false);
+    expect(plain.firstAction).toBe("fix:grade");
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -463,6 +581,132 @@ describe("stall detection, approval backstop & wait_timeout auto re-wait", () =>
     );
     expect(res).toEqual({ timedOut: false, runId: "run-term", status: "failed", output: null });
     expect(calls).toEqual(["t3_thread_wait", "t3_thread_read", "t3_thread_wait"]);
+  });
+
+  test("Batch PR 2 (Group 2 / R-P10): full-mode builder launches with runtimeMode full-access, and stalled_on_approval backstop journals pending request details on run_stopped", async () => {
+    await withPipelineScenario(
+      tmpDir,
+      "batch2-rp10-full-access",
+      { branch: "feat/rp10-full-access", initialCommit: { file: "app.ts", content: "export const v = 42;\n", message: "build" }, mergeSha: "f".repeat(40) },
+      async (s) => {
+        s.fake.setOutputHandler(
+          noContractOutputHandler({
+            baseSha: s.baseSha,
+            headSha: s.headSha,
+            buildOutput: () => ({ head_sha: s.headSha, branch: "feat/rp10-full-access", claims: ["Updated v"], grade_runner: null }),
+          }),
+        );
+        const init = s.initRun({ requestBytes: Buffer.from("Set v to 42.\n", "utf8") });
+        s.fake.injectFault("t3_thread_wait", { kind: "on_call", remaining: 2, handler: () => undefined });
+        s.fake.injectFault("t3_thread_wait", { kind: "stalled_on_approval", pendingRequestCount: 1, threadStatus: "waiting", remaining: 1 });
+
+        const stopped = await s.run({ sweepRunner: undefined });
+        const buildLaunchCall = s.fake.calls.find((c) => c.toolName === "t3_thread_launch" && String(c.args.title ?? "").includes("fullsend-build-"));
+        expect(buildLaunchCall).toBeDefined();
+        expect(buildLaunchCall!.args.runtimeMode).toBe("full-access");
+        expect(stopped.status).toBe("stopped");
+        expect(stopped.runStopped?.stopReason).toBe("stalled_on_approval");
+        expect(stopped.runStopped?.pendingRequestCount).toBe(1);
+
+        // 3a. Immediate waiting response + t3_pending_request list/read + activity filtering & deduplication.
+        const caughtImmediate = await catchRejection(() =>
+          waitWithStallDetection(
+            {
+              async callTool(name, args) {
+                if (name === "t3_thread_wait") return { threadId: "t-imm", runId: "r-imm", status: "waiting", pendingRequestCount: 2, timedOut: false };
+                if (name === "t3_pending_request" && args?.action === "list") return { requestIds: ["req-q1", "req-q2"] };
+                if (name === "t3_pending_request" && args?.action === "read" && (args?.requestId === "req-q1" || args?.requestId === "req-q2")) {
+                  return { requestId: args.requestId, questions: [{ header: "Confirm flag", question: "Proceed with flag?" }] };
+                }
+                if (name === "t3_thread_read" && args?.view === "activity") {
+                  return {
+                    items: [
+                      ...Array.from({ length: 5 }, (_, idx) => ({ itemId: `done-appr-${idx}`, runId: "r-imm", type: "approval_request", status: "completed", title: `Old approval ${idx}`, command: "echo old" })),
+                      { itemId: "interrupted-appr", runId: "r-imm", type: "approval_request", status: "interrupted", title: "Interrupted approval", command: "echo stale" },
+                      { itemId: "other-run-appr", runId: "r-other", type: "approval_request", status: "pending", title: "Other run approval", command: "echo other" },
+                      { itemId: "timeline-q1", runId: "r-imm", type: "user_input_request", status: "pending", text: JSON.stringify([{ header: "Confirm flag", question: "Proceed with flag?" }], null, 2) },
+                      { itemId: "appr-1", runId: "r-imm", type: "approval_request", status: "pending", title: "Command approval", command: "bun test --timeout 30000" },
+                    ],
+                  };
+                }
+                return {};
+              },
+            },
+            { threadId: "t-imm", runId: "r-imm", stage: "build" },
+          ),
+        );
+        expect(caughtImmediate).toBeInstanceOf(ThreadStalledError);
+        const stallErr = caughtImmediate as ThreadStalledError;
+        expect(stallErr.stopReason).toBe("stalled_on_approval");
+        expect(stallErr.pendingRequestCount).toBe(2);
+        expect(stallErr.pendingRequests).toEqual([
+          { id: "req-q1", kind: "question", title: "Confirm flag", detail: "Proceed with flag?" },
+          { id: "req-q2", kind: "question", title: "Confirm flag", detail: "Proceed with flag?" },
+          { id: "appr-1", kind: "approval", title: "Command approval", detail: "bun test --timeout 30000" },
+        ]);
+        expect(stallErr.question).toContain("Command approval");
+        expect(stallErr.question).toContain("bun test --timeout 30000");
+
+        // 3b. Hanging detail RPC MUST NOT hang a confirmed immediate stalled_on_approval stop.
+        const hangStart = Date.now();
+        const caughtBounded = await catchRejection(() =>
+          waitWithStallDetection(
+            {
+              async callTool(name) {
+                if (name === "t3_thread_wait") return { threadId: "t-hang", runId: "r-hang", status: "waiting", pendingRequestCount: 1, timedOut: false };
+                return new Promise<Record<string, unknown>>(() => {});
+              },
+            },
+            { threadId: "t-hang", runId: "r-hang", timeoutMs: 80, stage: "build" },
+          ),
+        );
+        expect(Date.now() - hangStart).toBeLessThan(1_000);
+        expect(caughtBounded).toBeInstanceOf(ThreadStalledError);
+        expect((caughtBounded as ThreadStalledError).stopReason).toBe("stalled_on_approval");
+        expect((caughtBounded as ThreadStalledError).pendingRequestCount).toBe(1);
+
+        // 3c. Timed-out wait with pendingRequestCount > 0 stops immediately even when follow-up reads hang.
+        const tpStart = Date.now();
+        const caughtTimedPending = await catchRejection(() =>
+          waitWithStallDetection(
+            {
+              async callTool(name) {
+                if (name === "t3_thread_wait") return { threadId: "t-tp", runId: "r-tp", status: "running", pendingRequestCount: 2, timedOut: true };
+                return new Promise<Record<string, unknown>>(() => {});
+              },
+            },
+            { threadId: "t-tp", runId: "r-tp", timeoutMs: 80, pollCapMs: 20, wallTimeoutMs: 60, stage: "build" },
+          ),
+        );
+        expect(Date.now() - tpStart).toBeLessThan(1_000);
+        expect(caughtTimedPending).toBeInstanceOf(ThreadStalledError);
+        expect((caughtTimedPending as ThreadStalledError).stopReason).toBe("stalled_on_approval");
+        expect((caughtTimedPending as ThreadStalledError).pendingRequestCount).toBe(2);
+
+        // 4. Journal replay + markdown report preserve pendingRequests on run_stopped, then resume completes.
+        const buildThread = s.fake.launchedThreads.find((t) => t.title.includes("fullsend-build-"))!;
+        buildThread.activityItems.push({
+          position: buildThread.activityItems.length, visibility: "local", sourceThreadId: buildThread.threadId,
+          itemId: "appr-live-1", runId: buildThread.runId, messageId: null, createdBy: "system", creationSource: "server",
+          type: "approval_request", status: "pending", title: "Shell approval", text: "bun -e check", updatedAt: new Date().toISOString(),
+        });
+        s.fake.injectFault("t3_thread_wait", { kind: "stalled_on_approval", pendingRequestCount: 1, threadStatus: "waiting", remaining: 1 });
+        const stoppedWithDetails = await s.run({ sweepRunner: undefined });
+        expect(stoppedWithDetails.status).toBe("stopped");
+        expect(stoppedWithDetails.runStopped?.stopReason).toBe("stalled_on_approval");
+        expect(stoppedWithDetails.runStopped?.pendingRequests).toEqual([
+          { id: "appr-live-1", kind: "approval", title: "Shell approval", detail: "bun -e check" },
+        ]);
+        const reportMd = formatRunReportMarkdown(buildRunReport(init.runId, s.stateDir));
+        expect(reportMd).toContain("Pending Request Detail");
+        expect(reportMd).toContain("Shell approval");
+        expect(reportMd).toContain("bun -e check");
+
+        s.fake.setThreadState(buildThread.threadId, { pendingRequestCount: 0, status: "completed" });
+        const resumed = await s.run({ sweepRunner: undefined });
+        expect(resumed.status).toBe("completed");
+      },
+    );
   });
 });
 
@@ -939,4 +1183,192 @@ describe("lock.json snapshot integrity", () => {
 // ---------------------------------------------------------------------------
 
 describe("PR client, status rollup, grader, branch guards & T3 wire compatibility", () => {
+  test("GhPrClient, evaluateStatusCheckRollup, KeytoolGrader, branch push guards, and GateMergeRunner enforce exact rules", async () => {
+    const head = "1".repeat(40);
+    expect(evaluateStatusCheckRollup([], head, undefined).state).toBe("pending");
+    expect(evaluateStatusCheckRollup([], head, "2".repeat(40)).state).toBe("pending");
+    expect(evaluateStatusCheckRollup([], head, head).state).toBe("pending");
+    expect(() => evaluateStatusCheckRollup(null, head, head)).toThrow(/malformed non-array statusCheckRollup/iu);
+    expect(evaluateStatusCheckRollup([{ name: "ci", status: "IN_PROGRESS", conclusion: null }], head, head).state).toBe("pending");
+    expect(evaluateStatusCheckRollup([{ name: "ci", status: "COMPLETED", conclusion: "FAILURE" }], head, head).state).toBe("failed");
+    expect(evaluateStatusCheckRollup([{ name: "ci", status: "COMPLETED", conclusion: "SUCCESS" }], head, head).state).toBe("green");
+
+    // Protected branch, remote default branch ('trunk'), & mismatched SHA push guards.
+    expect(() => assertValidFeatureBranch("main", "main")).toThrow(/protected\/base\/default branch/iu);
+    expect(() => assertValidFeatureBranch("release", "release")).toThrow(/protected\/base\/default branch/iu);
+    expect(() => assertValidFeatureBranch("trunk", "release", "trunk")).toThrow(/protected\/base\/default branch/iu);
+    const guardBare = join(tmpDir, "push-guard-trunk-origin.git");
+    mkdirSync(guardBare, { recursive: true });
+    runGit(["init", "--bare", "-b", "trunk"], guardBare);
+    const guardRepo = join(tmpDir, "push-guard-repo");
+    mkdirSync(guardRepo, { recursive: true });
+    runGit(["init", "-b", "trunk"], guardRepo);
+    runGit(["config", "user.name", "tstack-test"], guardRepo);
+    runGit(["config", "user.email", "test@example.invalid"], guardRepo);
+    runGit(["remote", "add", "origin", guardBare], guardRepo);
+    const guardBase = commitFile(guardRepo, "README.md", "# trunk\n", "init");
+    runGit(["push", "-u", "origin", "trunk"], guardRepo);
+    expect(() => defaultPushBranch({ repoRoot: guardRepo, branch: "trunk", baseBranch: "release", headSha: guardBase })).toThrow(
+      /protected\/base\/default branch/iu,
+    );
+    runGit(["checkout", "-b", "feat/guard"], guardRepo);
+    expect(() => defaultPushBranch({ repoRoot: guardRepo, branch: "feat/guard", baseBranch: "release", headSha: "9".repeat(40) })).toThrow(
+      /does not match journaled headSha/iu,
+    );
+    expect(guardBase.length).toBe(40);
+
+    // GhPrClient passes bare branch name to `gh pr list --head`, requires complete identity metadata, and ignores foreign forks.
+    const ghCalls: Array<ReadonlyArray<string>> = [];
+    const ghPrClient = new GhPrClient({
+      runGh: (args, stdin) => {
+        ghCalls.push(args);
+        if (args[0] === "pr" && args[1] === "list") {
+          const headIdx = args.indexOf("--head");
+          expect(headIdx).toBeGreaterThan(-1);
+          expect(args[headIdx + 1]).toBe("feat/x");
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify([
+              { number: 43, url: "https://github.com/BrettHamlin/tstack/pull/43", state: "OPEN", headRefOid: head, body: runIdPrMarker("run-1") },
+              { number: 44, url: "https://github.com/BrettHamlin/tstack/pull/44", state: "OPEN", headRefOid: head, headRefName: "feat/x", baseRefName: "main", headRepository: { name: "tstack" }, headRepositoryOwner: { login: "other-fork" }, body: runIdPrMarker("run-1") },
+              { number: 55, url: "https://github.com/BrettHamlin/tstack/pull/55", state: "OPEN", headRefOid: head, headRefName: "feat/x", baseRefName: "main", headRepository: { name: "tstack" }, headRepositoryOwner: { login: "BrettHamlin" }, body: runIdPrMarker("run-1") },
+            ]),
+            stderr: "",
+          };
+        }
+        if (args[0] === "pr" && args[1] === "create") {
+          expect(args).toContain("BrettHamlin:feat/x");
+          expect(Buffer.from(stdin ?? []).toString("utf8")).toContain("body text");
+          return { exitCode: 0, stdout: "https://github.com/BrettHamlin/tstack/pull/55\n", stderr: "" };
+        }
+        if (args[0] === "pr" && args[1] === "view") {
+          return { exitCode: 0, stdout: JSON.stringify({ number: 55, url: "https://github.com/BrettHamlin/tstack/pull/55", state: "OPEN", headRefOid: head, mergeCommit: null }), stderr: "" };
+        }
+        return { exitCode: 1, stdout: "", stderr: "unexpected" };
+      },
+    });
+    const found = await ghPrClient.findExistingPr({ repo: "BrettHamlin/tstack", branch: "feat/x", baseBranch: "main", runId: "run-1" });
+    expect(found?.number).toBe(55);
+    const created = await ghPrClient.createPr({ repo: "BrettHamlin/tstack", branch: "feat/x", baseBranch: "main", title: "Test PR", body: "body text" });
+    expect(created.number).toBe(55);
+    expect(ghCalls.every((args) => args.includes("--repo") && args.includes("BrettHamlin/tstack"))).toBe(true);
+
+    // KeytoolGrader rejects empty {} receipt on exit 0, validates isConfigured(), and rejects same-family oracles.
+    const baseGradeReq = {
+      runId: "r1",
+      repoRoot: tmpDir,
+      baseCommitSha: "a".repeat(40),
+      headCommitSha: "b".repeat(40),
+      requestSha256: "c".repeat(64),
+      trackedFiles: [],
+      attempt: 1,
+    };
+    const emptyReceiptGrader = new KeytoolGrader({ runCommand: () => ({ exitCode: 0, stdout: "{}", stderr: "" }) });
+    await expect(
+      emptyReceiptGrader.grade({
+        ...baseGradeReq,
+        oracles: [
+          { id: "a", family: "openai", provider: "codex", model: "gpt-6.2-sol", oracleSha256: "1", runnerCommand: ["echo"] },
+          { id: "b", family: "google", provider: "antigravity", model: "gemini-4-neon", oracleSha256: "2", runnerCommand: ["echo"] },
+        ],
+      }),
+    ).rejects.toThrow(/missing required boolean 'accepted'/iu);
+
+    expect(new KeytoolGrader({ mode: "oracle-grade", runnerCommand: "echo c", inputsPath: "/tmp/in.json", inputGen: "echo gen" }).isConfigured()).toBe(false);
+    expect(new KeytoolGrader({ mode: "old-code-grade", runnerCommand: "echo c", inputsPath: "/tmp/in.json" }).isConfigured()).toBe(false);
+    expect(new KeytoolGrader({ mode: "old-code-grade", baseRunnerCommand: "echo base", runnerCommand: "echo c", inputsPath: "/tmp/in.json" }).isConfigured()).toBe(true);
+
+    const badGrader = new KeytoolGrader({ runCommand: () => ({ exitCode: 0, stdout: "{}", stderr: "" }) });
+    await expect(
+      badGrader.grade({
+        ...baseGradeReq,
+        oracles: [
+          { id: "a", family: "openai", provider: "codex", model: "gpt-6.2-sol", oracleSha256: "1", runnerCommand: ["echo"] },
+          { id: "b", family: "openai", provider: "codex", model: "gpt-6.2-sol", oracleSha256: "2", runnerCommand: ["echo"] },
+        ],
+      }),
+    ).rejects.toThrow(/cross-family violation/iu);
+  });
+
+  test("live T3 wire compatibility: checker schemas omit forbidden JSON Schema 'pattern' and accept outputless Antigravity dynamic_tool items strictly once matching waited.output", async () => {
+    const containsPatternKey = (node: unknown): boolean => {
+      if (typeof node !== "object" || node === null) return false;
+      if (Array.isArray(node)) return node.some(containsPatternKey);
+      const rec = node as Record<string, unknown>;
+      return "pattern" in rec || Object.values(rec).some(containsPatternKey);
+    };
+    for (const role of CHECKER_ROLES) {
+      expect(containsPatternKey(getCheckerOutputSchema(role))).toBe(false);
+    }
+
+    const caseDir = join(tmpDir, "agy-outputless-submit");
+    const repoDir = join(caseDir, "repo");
+    const stateDir = join(caseDir, "state");
+    const baseSha = initGitRepo(repoDir);
+    const { lock } = loadLockFile();
+    const validKeyOut: KeyWriterOutput = { status: "no_contract", oracle_command: null, rules: [], reason: "prose only" };
+    const invalidKeyOut = { status: "contract", oracle_command: null, rules: [], reason: "missing oracle" };
+
+    const init = initializeRun({
+      requestBytes: Buffer.from("Prose typo fix.\n", "utf8"),
+      repoRoot: repoDir,
+      repoSlug: "BrettHamlin/tstack",
+      baseSha,
+      projectId: "proj-agy",
+      stateDir,
+    });
+
+    const fakeT3 = startFakeT3Server({ defaultOutput: validKeyOut });
+    const client = new McpClient({ mcpUrl: fakeT3.mcpUrl, token: fakeT3.token });
+    await client.initialize();
+    const runKeyB = (briefId: string) =>
+      runChecker({
+        runId: init.runId,
+        runDir: init.runPaths.runDir,
+        repoRoot: repoDir,
+        role: "key_writer_b",
+        commitSha: baseSha,
+        brief: assembleBrief({ runDir: init.runPaths.runDir, expectedRequestSha256: init.requestSha256, role: "key_writer_b", briefId, baseSha }),
+        lock,
+        capabilities: DEFAULT_FAKE_CAPABILITIES,
+        client,
+      });
+
+    try {
+      fakeT3.injectFault("t3_thread_launch", {
+        kind: "activity_submissions",
+        submissions: [
+          { status: "completed", output: invalidKeyOut, omitToolOutput: true },
+          { status: "completed", output: validKeyOut, omitToolOutput: true },
+        ],
+      });
+      const res = await runKeyB("agy-one-valid");
+      expect(res.output).toEqual(validKeyOut);
+
+      // Fix H: Trust T3's own output receipt even for large truncated input-first Antigravity payloads.
+      const largeKeyOut = { ...validKeyOut, reason: `{"name":"inner_key","toolName":"inner_tool"} ${"a".repeat(25_000)}` };
+      const largeLaunchesBefore = fakeT3.launchedThreads.length;
+      const largeSendsBefore = fakeT3.calls.filter((c) => c.toolName === "t3_thread_send").length;
+      fakeT3.injectFault("t3_thread_launch", {
+        kind: "activity_submissions",
+        submissions: [{ status: "completed", output: largeKeyOut, omitToolOutput: true, inputFirst: true }],
+      });
+      const largeRes = await runKeyB("agy-large-truncated-receipt");
+      expect(largeRes.output).toEqual(largeKeyOut);
+      expect(fakeT3.launchedThreads.length - largeLaunchesBefore).toBe(1);
+      expect(fakeT3.calls.filter((c) => c.toolName === "t3_thread_send").length - largeSendsBefore).toBe(0);
+      expect(fakeT3.projects.size).toBe(0);
+
+      // Null output across repair + retry stops with CheckerNoOutputError and preserves failed checker's projects.
+      fakeT3.setDefaultOutput(null);
+      fakeT3.injectFault("t3_thread_launch", { kind: "activity_submissions", remaining: 2, submissions: [], clearOutput: true, assistantMessage: "Finished in prose without submitting." });
+      fakeT3.injectFault("t3_thread_send", { kind: "activity_submissions", remaining: 2, submissions: [], clearOutput: true, assistantMessage: "Still forgot to call t3_submit_output." });
+      const nullOutErr = await catchRejection(() => runKeyB("agy-null-output"));
+      expect(nullOutErr).toBeInstanceOf(CheckerNoOutputError);
+      expect(fakeT3.projects.size).toBe(2);
+    } finally {
+      await client.close();
+      fakeT3.stop();
+    }
+  });
 });

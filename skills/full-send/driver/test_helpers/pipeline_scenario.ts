@@ -15,7 +15,7 @@ import {
   type IntegrityScanner,
   type PipelineOptions,
   type ProofRunner,
-  
+  type SweepRunner,
 } from "../pipeline.ts";
 import {
   runIdPrMarker,
@@ -70,6 +70,12 @@ export function commitFile(dir: string, filename: string, content: string, messa
   return runGit(["rev-parse", "HEAD"], dir);
 }
 
+export function argValue(cmd: ReadonlyArray<string>, flag: string): string | undefined {
+  const idx = cmd.indexOf(flag);
+  if (idx === -1 || idx + 1 >= cmd.length) return undefined;
+  return cmd[idx + 1];
+}
+
 export const noContractKeyOut = (reason = "Simple change.") => ({
   status: "no_contract" as const,
   oracle_command: null,
@@ -87,6 +93,10 @@ export const approveReviewOut = (reviewed_base: string, reviewed_head: string): 
 export const passingProofRunner =
   (commands: ReadonlyArray<string> = ["true"], summary = "ok"): ProofRunner =>
   () => ({ passed: true, commands: [...commands], summary });
+
+export const skippedSweepRunner =
+  (reason = "none"): SweepRunner =>
+  () => ({ status: "skipped", reason });
 
 export const cleanIntegrityScanner = (): IntegrityScanner => () => ({ flags: [] });
 

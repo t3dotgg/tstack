@@ -175,6 +175,42 @@ describe("settled dismissal carry-forward: in-file insertions and EOF continuati
       arbiterReason: "Caller validates user before calling render.",
       disputeReason: "Callers validate user",
     },
+    {
+      name: "invalidates carry-forward on comment lines inserted strictly above the finding",
+      runId: "s1-edit-above-in-file",
+      file: "src/above.ts",
+      revisions: [
+        "export function readName(user: { name: string } | null): string { return user.name; }\n",
+        "// header comment line 1\n// header comment line 2\nexport function readName(user: { name: string } | null): string { return user.name; }\n",
+        "// header comment line 1\n// header comment line 2\nexport function readName(user: { name: string } | null): string { return user?.name ?? ''; }\n",
+      ],
+      commitMessages: ["initial readName on line 1", "insert comment lines strictly above readName", "fix readName after fresh evaluation"],
+      round1BlockerLine: 1,
+      round1Should: { line: 1, summary: "Add header comment" },
+      round2BlockerLine: 3,
+      arbiterPrecedent: { kind: "codebase", reference: "src/above.ts:1", behavior: "readName callers validate user" },
+      arbiterDecision: "Allow unguarded user.name in readName",
+      arbiterReason: "Caller validates user.",
+      disputeReason: "Callers validate user",
+    },
+    {
+      name: "invalidates carry-forward on EOF property-access continuation appended after declaration",
+      runId: "s1-eof-continuation",
+      file: "src/eof.ts",
+      revisions: [
+        "export const render = (user: { name: string } | null) => user\n",
+        "export const render = (user: { name: string } | null) => user\n  .name\n",
+        "export const render = (user: { name: string } | null) => user\n  ?.name ?? ''\n",
+      ],
+      commitMessages: ["single-line render returning user", "append EOF property access continuing declaration", "guard EOF property access"],
+      round1BlockerLine: 1,
+      round1Should: { line: 1, summary: "Return user name" },
+      round2BlockerLine: 1,
+      arbiterPrecedent: { kind: "codebase", reference: "src/eof.ts:1", behavior: "render returns null safely without dereferencing user" },
+      arbiterDecision: "Allow returning nullable user on line 1",
+      arbiterReason: "Line 1 does not dereference user.",
+      disputeReason: "Line 1 returns user without dereference",
+    },
   ];
 
   for (const spec of insertionCases) {

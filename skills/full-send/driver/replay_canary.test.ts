@@ -1,12 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname,  join,  resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { startFakeT3Server } from "./fake_t3.ts";
 import { initializeRun } from "./driver.ts";
 import { runPipeline, ShellGateRecorder } from "./pipeline.ts";
 import { GateMergeRunner, GhPrClient } from "./pr.ts";
-import {  runAllCanaryVariants } from "./replay_canary.ts";
+import { resolveCanaryToolPaths, runAllCanaryVariants } from "./replay_canary.ts";
 
 const DRIVER_DIR = resolve(dirname(import.meta.path));
 const REAL_GATE_PATH = resolve(DRIVER_DIR, "..", "scripts", "gate");
@@ -31,6 +31,44 @@ function runGit(args: ReadonlyArray<string>, cwd: string): string {
 }
 
 describe("Tier 1 deterministic replay canary", () => {
+  test("resolveCanaryToolPaths locates keytool.py and scan.py in a Codex-only ~/.codex/skills layout without env overrides", () => {
+    const fakeHome = mkdtempSync(join(tmpdir(), "canary-codex-home-"));
+    try {
+      const ktDir = join(fakeHome, ".codex", "skills", "answer-key");
+      const scDir = join(fakeHome, ".codex", "skills", "test-integrity");
+      mkdirSync(ktDir, { recursive: true });
+      mkdirSync(scDir, { recursive: true });
+      const kt = join(ktDir, "keytool.py");
+      const sc = join(scDir, "scan.py");
+      writeFileSync(kt, "# codex keytool\n", "utf8");
+      writeFileSync(sc, "# codex scan\n", "utf8");
+
+      const resolved = resolveCanaryToolPaths({ HOME: fakeHome });
+      expect(resolved.keytoolPath).toBe(kt);
+      expect(resolved.scanPath).toBe(sc);
+
+      // Distinct override files passed as relative env overrides must resolve to their exact absolute paths.
+      const overrideDir = join(fakeHome, "custom-overrides");
+      mkdirSync(overrideDir, { recursive: true });
+      const overrideKt = join(overrideDir, "keytool.py");
+      const overrideSc = join(overrideDir, "scan.py");
+      writeFileSync(overrideKt, "# override keytool\n", "utf8");
+      writeFileSync(overrideSc, "# override scan\n", "utf8");
+      const relKt = relative(process.cwd(), overrideKt);
+      const relSc = relative(process.cwd(), overrideSc);
+      const resolvedRel = resolveCanaryToolPaths({
+        HOME: fakeHome,
+        TSTACK_ANSWER_KEY_TOOL: relKt,
+        TSTACK_TEST_INTEGRITY_SCAN: relSc,
+      });
+      expect(isAbsolute(resolvedRel.keytoolPath)).toBe(true);
+      expect(isAbsolute(resolvedRel.scanPath)).toBe(true);
+      expect(resolvedRel.keytoolPath).toBe(overrideKt);
+      expect(resolvedRel.scanPath).toBe(overrideSc);
+    } finally {
+      rmSync(fakeHome, { recursive: true, force: true });
+    }
+  });
 
   test(
     "runs real fullsend + keytool.py + scan.py + scripts/gate across standard and moving_base variants to merge_recorded",

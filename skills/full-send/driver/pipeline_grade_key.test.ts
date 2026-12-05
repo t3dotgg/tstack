@@ -2,14 +2,18 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {   replayJournal, } from "./journal.ts";
-import {  ShellGateRecorder } from "./pipeline.ts";
+import { RUNNER_PROTOCOL_FRAME_PY } from "./brief.ts";
+import { KeytoolGrader } from "./grader.ts";
+import {  parseJournalFile, replayJournal, } from "./journal.ts";
+import { loadLockFile } from "./lock.ts";
+import { prepareDetachedResume, ShellGateRecorder } from "./pipeline.ts";
 import { GateMergeRunner, GhPrClient } from "./pr.ts";
+import { computeOracleDisagreementId, runnerDescriptorToExecArgv, validateRunnerDescriptor } from "./schemas.ts";
 import { getFileModeOctal } from "./t3.ts";
 import {
   approveReviewOut,
-  
-  
+  commitFile,
+  initGitRepo,
   passingProofRunner,
   REAL_GATE_PATH,
   withPipelineScenario,
@@ -105,6 +109,14 @@ const runGateCmd = (cwd: string, env: Record<string, string | undefined>, args: 
 
 const readJsonl = <T>(path: string): T[] =>
   readFileSync(path, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as T);
+
+function extractFlagList(argv: ReadonlyArray<string>, flag: string): string[] {
+  const start = argv.indexOf(flag);
+  if (start === -1) return [];
+  const vals: string[] = [];
+  for (let i = start + 1; i < argv.length && !argv[i]!.startsWith("--"); i += 1) vals.push(argv[i]!);
+  return vals;
+}
 
 const REFERENCE_ENVELOPE_SNIPPET = `\nReference runner JSON I/O envelope (stdin -> stdout): the driver's canonical runner-protocol frame, given to the builder and to both oracle authors.
 Build your Python runner or oracle on this frame and keep its lines as written: define \`evaluate_case(layer, case_input)\` above \`main()\` with your own logic.
@@ -440,9 +452,255 @@ sys.exit(0 if not copied else 1)
         },
       );
     }, 30_000);
+
+    test("runner descriptor validation enforces entry binding, flag allowlist, Swift Package.swift, and python3 -u", () => {
+      const s1Errors: string[] = [];
+      validateRunnerDescriptor({ runtime: "python3", entry: "README.md", argv: ["scripts/actual_runner.py"] }, "runner", s1Errors);
+      expect(s1Errors.join("; ")).toContain("must equal runner.entry");
+
+      const unsupportedFlagErrors: string[] = [];
+      validateRunnerDescriptor({ runtime: "python3", entry: "scripts/grade_runner.py", argv: ["-W", "ignore", "scripts/grade_runner.py"] }, "runner", unsupportedFlagErrors);
+      expect(unsupportedFlagErrors.join("; ")).toContain("unsupported leading flag '-W'");
+
+      const swiftErrors: string[] = [];
+      const swiftPkg = validateRunnerDescriptor({ runtime: "swift", entry: "Package.swift", argv: ["run", "GradeRunner"] }, "swiftPkg", swiftErrors);
+      expect(swiftErrors).toEqual([]);
+      expect(runnerDescriptorToExecArgv(swiftPkg!)).toEqual(["swift", "run", "--package-path", ".", "GradeRunner"]);
+
+      const badSwiftErrors: string[] = [];
+      validateRunnerDescriptor({ runtime: "swift", entry: "Package.swift", argv: ["run", "--package-path=other", "GradeRunner"] }, "swiftPkg", badSwiftErrors);
+      expect(badSwiftErrors.join("; ")).toContain("--package-path must equal '.'");
+
+      const pyFlagErrors: string[] = [];
+      const pyUnbuffered = validateRunnerDescriptor({ runtime: "python3", entry: "scripts/grade_runner.py", argv: ["-u", "scripts/grade_runner.py"] }, "pyUnbuffered", pyFlagErrors);
+      expect(pyFlagErrors).toEqual([]);
+      expect(runnerDescriptorToExecArgv(pyUnbuffered!)).toEqual(["python3", "-u", "scripts/grade_runner.py"]);
+    });
+
+    test("KeytoolGrader keeps binary assets in --files while filtering --candidate-files to UTF-8 and forwarding --oracle-files", async () => {
+      const caseDir = join(tmpDir, "s8-binary-files");
+      const repoDir = join(caseDir, "repo");
+      const baseSha = initGitRepo(repoDir);
+      const headSha = commitFile(repoDir, "app.py", "def f(n): return n * 2\n", "impl");
+      const overrideInputs = join(caseDir, "inputs.json");
+      writeFileSync(overrideInputs, JSON.stringify({ cases: [{ layer: "core", rule: "R1", input: { n: 5 } }] }));
+      writeFileSync(join(repoDir, "icon.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff]));
+
+      let capturedBinaryArgs: ReadonlyArray<string> = [];
+      const binGrader = new KeytoolGrader({
+        mode: "oracle-grade", runnerCommand: "python3 scripts/grade_runner.py", inputsPath: overrideInputs,
+        runCommand: (cmd) => {
+          capturedBinaryArgs = cmd;
+          return { exitCode: 0, stdout: JSON.stringify({ accepted: true, commit_sha: headSha, inputs_sha256: "e".repeat(64), failing_rules: [], canary_leaked: false }), stderr: "" };
+        },
+      });
+      await binGrader.grade({
+        runId: "s8-bin", repoRoot: repoDir, baseCommitSha: baseSha, headCommitSha: headSha, requestSha256: "1".repeat(64),
+        oracles: [
+          { id: "a", family: "openai", provider: "codex", model: "gpt-6.2-sol", oracleSha256: "a".repeat(64), runnerCommand: ["python3", "oa.py"] },
+          { id: "b", family: "google", provider: "antigravity", model: "gemini-4-neon", oracleSha256: "b".repeat(64), runnerCommand: ["python3", "ob.py"] },
+        ],
+        oracleFiles: ["/tmp/oa.py", "/tmp/ob.py"], trackedFiles: ["app.py", "icon.png"], attempt: 1,
+      });
+      expect(extractFlagList(capturedBinaryArgs, "--files")).toEqual(["app.py", "icon.png"]);
+      expect(extractFlagList(capturedBinaryArgs, "--candidate-files")).toEqual(["app.py"]);
+      expect(extractFlagList(capturedBinaryArgs, "--oracle-files")).toEqual(["/tmp/oa.py", "/tmp/ob.py"]);
+    });
   });
 
   describe("grade-time oracle disagreement repair and arbitration", () => {
+    test(
+      "keytool.py exit 3 (DISAGREEMENTS) routes through 1 isolated author repair -> exact --seed replay -> third-family arbiter -> --resolutions replay, ambiguous stops resumably with --answer, and legacy gate guards reject --resolutions/--seed",
+      async () => {
+        const lock = loadLockFile().lock;
+        const mergeSha = "e".repeat(40);
+        const runnerScript = pyCasesScript("'small' if c['input']['x'] < 5 else 'A_REPAIRED_VAL'");
+        const genSrc = pyInputGenScript([{ layer: "unit", rule: "R1", input: { x: 2 } }]);
+        const oracleA = pyCasesScript("'small' if c['input']['x'] < 5 else 'A_GRADE_VAL'");
+        const oracleB = pyCasesScript("'small' if c['input']['x'] < 5 else 'B_GRADE_VAL'");
+        const repairedOracleA = pyCasesScript("'small' if c['input']['x'] < 5 else 'A_REPAIRED_VAL'", "# grade-repaired-a");
+        const repairedOracleB = `# grade-repaired-b\n${oracleB}`;
+        const makeDid = (expectedA: string) =>
+          computeOracleDisagreementId({
+            modelA: lock.roles.key_writer_a.model, modelB: lock.roles.key_writer_b.model,
+            layer: "unit", input: { x: 99 }, ruleA: "R1", expectedA, ruleB: "R1", expectedB: "B_GRADE_VAL",
+          });
+        const initialDid = makeDid("A_GRADE_VAL");
+        const repairedDid = makeDid("A_REPAIRED_VAL");
+        expect(repairedDid).not.toBe(initialDid);
+
+        const repairPromptsA: string[] = [];
+        const repairPromptsB: string[] = [];
+        const callTimeline: string[] = [];
+        let arbiterCallCount = 0;
+        let fixRunnerCalls = 0;
+        let keytoolLogPath = "";
+
+        await withOracleScenario(
+          tmpDir,
+          "fix-i-grade-exit3",
+          {
+            branch: "feat/fix-i-grade",
+            initialCommit: { file: "runner.py", content: runnerScript, message: "add runner shim" },
+            mergeSha,
+            spec: makeContractSpec("classify", "classify(x: int) -> str", '{"x": int}', "str", ["R1"], [{ layer: "unit", rule: "R1", input_json: JSON.stringify({ x: 1 }) }]),
+            oracleA, oracleB, genA: genSrc,
+            onOther: (title, msg) => {
+              if (title.includes("arbiter")) {
+                arbiterCallCount += 1;
+                const invCountNow = existsSync(keytoolLogPath) ? readJsonl(keytoolLogPath).length : 0;
+                callTimeline.push(`arbiter_${arbiterCallCount}:after_keytool_${invCountNow}`);
+                expect(msg).toContain(repairedDid);
+                expect(msg).toContain("A_REPAIRED_VAL");
+                expect(msg).not.toContain(initialDid);
+                if (arbiterCallCount === 1) {
+                  return { rulings: [{ id: repairedDid, choice: "ambiguous", reason: "Need owner ruling for x=99." }], summary: "Ambiguous at x=99." };
+                }
+                expect(msg).toContain("Owner Clarification (Authoritative)");
+                expect(msg).toContain("Use A_REPAIRED_VAL for x >= 5");
+                return { rulings: [{ id: repairedDid, choice: "pick_a", reason: "Owner clarified A_REPAIRED_VAL." }], summary: "Resolved to A per owner." };
+              }
+              if (msg.includes("Independent Oracle Cross-Check Repair")) {
+                const isA = title.includes("key_writer_a");
+                (isA ? repairPromptsA : repairPromptsB).push(msg);
+                return { language: "python3", oracle_source: isA ? repairedOracleA : repairedOracleB, input_gen_source: genSrc, reason: isA ? "A stands" : "B stands" };
+              }
+              return undefined;
+            },
+          },
+          async (s) => {
+            keytoolLogPath = join(s.caseDir, "keytool_invocations.jsonl");
+            const fakeKeytoolPath = writeExecScript(
+              join(s.caseDir, "fake_keytool.py"),
+              `import hashlib, json, shlex, subprocess, sys
+args = sys.argv[1:]
+get_one = lambda f: args[args.index(f) + 1] if f in args else ''
+canon = lambda obj: json.dumps(obj, sort_keys=True, separators=(',', ':'))
+oa, ob, ma, mb, sha = get_one('--oracle-a'), get_one('--oracle-b'), get_one('--model-a'), get_one('--model-b'), get_one('--commit-sha')
+seed, res_path, attempt = get_one('--seed') or 'seed-grade-42', get_one('--resolutions'), int(get_one('--attempt') or '1')
+resolutions = json.loads(open(res_path).read()) if res_path else {}
+cases = [{'layer': 'unit', 'rule': 'R1', 'input': {'x': 99}}]
+def run_o(cmd):
+    p = subprocess.run(shlex.split(cmd), input=json.dumps({'cases': cases}), text=True, capture_output=True)
+    assert p.returncode == 0, p.stderr
+    return [r['value'] for r in json.loads(p.stdout)['results']][0]
+va, vb = run_o(oa), run_o(ob)
+d_id = 'D-' + hashlib.sha256(canon([ma, mb, 'unit', canon(cases[0]['input']), 'R1', canon(va), 'R1', canon(vb)]).encode()).hexdigest()[:10]
+def log_call(code):
+    open(${JSON.stringify(keytoolLogPath)}, 'a').write(json.dumps({'exit_code': code, 'disagreement_id': d_id, 'seed': get_one('--seed'), 'effective_seed': seed, 'resolutions_path': res_path, 'resolutions': resolutions, 'oracle_a': oa, 'oracle_b': ob, 'va': va, 'vb': vb}) + '\\n')
+if va != vb and d_id not in resolutions:
+    print(json.dumps({'status': 'DISAGREEMENTS', 'mode': 'two_family_oracle', 'attempt': attempt, 'commit_sha': sha, 'draw_seed': seed, 'inputs_sha256': 'a' * 64, 'model_a': ma, 'family_a': 'openai', 'model_b': mb, 'family_b': 'anthropic', 'agreed_count': 0, 'total_count': 1, 'disagreements': [{'id': d_id, 'layer': 'unit', 'rule_a': 'R1', 'rule_b': 'R1', 'input': {'x': 99}, 'expected_a': va, 'expected_b': vb}]}))
+    log_call(3); sys.exit(3)
+print(json.dumps({'accepted': True, 'commit_sha': sha, 'inputs_sha256': 'a' * 64, 'key_sha256': 'b' * 64, 'failing_rules': [], 'canary_leaked': False}))
+log_call(0); sys.exit(0)
+`,
+            );
+            const { env: fakeGateEnv, gateRecorder } = makeGateHarness(s, { prNumber: 1, branch: "feat/fix-i-grade", mergeSha, keytoolPath: fakeKeytoolPath });
+            const init = s.initRun({ requestBytes: Buffer.from("Classify x.\n", "utf8"), mode: "full" });
+            const commonOpts = {
+              env: fakeGateEnv, gateRecorder, oracleCrossCheckSeeds: 1,
+              buildRunner: () => pyRunnerBuild(s.headSha, "feat/fix-i-grade"),
+              fixRunner: () => { fixRunnerCalls += 1; throw new Error("must not dispatch builder fix when resuming key_oracle_ambiguous"); },
+              proofRunner: passingProofRunner(["true"], "proof ok"),
+            };
+
+            const stopped = await s.run(commonOpts);
+            expect(stopped.status).toBe("stopped");
+            expect(stopped.runStopped?.stopReason).toBe("key_oracle_ambiguous");
+            expect(stopped.runStopped?.stage).toBe("grade");
+            expect(stopped.runStopped?.drawSeed).toBe("seed-grade-42");
+            expect(stopped.runStopped?.disagreementIds).toEqual([repairedDid]);
+            expect(parseJournalFile(init.runPaths.journalPath).entries.some((e) => (e.type as string) === "run_failed")).toBe(false);
+            expect(repairPromptsA.length).toBe(1);
+            expect(repairPromptsB.length).toBe(1);
+            expect(repairPromptsA[0]).toContain("A_GRADE_VAL");
+            expect(repairPromptsA[0]).not.toContain("B_GRADE_VAL");
+            expect(repairPromptsB[0]).toContain("B_GRADE_VAL");
+            expect(repairPromptsB[0]).not.toContain("A_GRADE_VAL");
+            expect(stopped.pinnedGradeDraws?.[`${s.headSha}:1`]).toBe("seed-grade-42");
+
+            type LoggedCall = { exit_code: number; disagreement_id: string; seed: string; resolutions_path: string; resolutions: Record<string, string>; oracle_a: string; oracle_b: string };
+            const oraclesDir = join(init.runPaths.runDir, "oracles");
+            const lockedOracleAPath = join(oraclesDir, "oracle_a.py");
+            const lockedOracleBPath = join(oraclesDir, "oracle_b.py");
+            const sha12 = s.headSha.slice(0, 12);
+            const repairAPath0 = join(oraclesDir, `oracle_a.grade-repair-${sha12}-a1.py`);
+            const repairBPath0 = join(oraclesDir, `oracle_b.grade-repair-${sha12}-a1.py`);
+            const repairAPathR1 = join(oraclesDir, `oracle_a.grade-repair-${sha12}-a1-r1.py`);
+            const repairBPathR1 = join(oraclesDir, `oracle_b.grade-repair-${sha12}-a1-r1.py`);
+
+            const preResumeInvocations = readJsonl<LoggedCall>(keytoolLogPath);
+            expect(preResumeInvocations.length).toBe(2);
+            expect(preResumeInvocations[0]!.exit_code).toBe(3);
+            expect(preResumeInvocations[0]!.disagreement_id).toBe(initialDid);
+            expect(preResumeInvocations[0]!.seed).toBe("");
+            expect(preResumeInvocations[0]!.oracle_a).toBe(`python3 ${lockedOracleAPath}`);
+            expect(preResumeInvocations[0]!.oracle_b).toBe(`python3 ${lockedOracleBPath}`);
+            expect(preResumeInvocations[1]!.exit_code).toBe(3);
+            expect(preResumeInvocations[1]!.disagreement_id).toBe(repairedDid);
+            expect(preResumeInvocations[1]!.seed).toBe("seed-grade-42");
+            expect(preResumeInvocations[1]!.resolutions).toEqual({});
+            expect(preResumeInvocations[1]!.oracle_a).toBe(`python3 ${repairAPath0}`);
+            expect(preResumeInvocations[1]!.oracle_b).toBe(`python3 ${repairBPath0}`);
+            expect(callTimeline).toEqual(["arbiter_1:after_keytool_2"]);
+            expect(readFileSync(lockedOracleAPath, "utf8")).toBe(oracleA);
+            expect(readFileSync(lockedOracleBPath, "utf8")).toBe(oracleB);
+            expect(readFileSync(repairAPath0, "utf8")).toBe(repairedOracleA);
+            expect(readFileSync(repairBPath0, "utf8")).toBe(repairedOracleB);
+
+            const detached = prepareDetachedResume(init.runId, s.stateDir, { answer: "Use A_REPAIRED_VAL for x >= 5." });
+            expect(detached.ready).toBe(true);
+            expect(detached.state.status).toBe("running");
+            expect(detached.state.pinnedGradeDraws?.[`${s.headSha}:1`]).toBe("seed-grade-42");
+
+            const done = await s.run(commonOpts);
+            expect(done.status).toBe("completed");
+            expect(done.merge?.mergeCommitSha).toBe(mergeSha);
+            expect(fixRunnerCalls).toBe(0);
+            expect(done.oracleDisagreementResolutions).toEqual({ [repairedDid]: "A" });
+            expect(parseJournalFile(init.runPaths.journalPath).entries.some((e) => (e.type as string) === "run_failed")).toBe(false);
+
+            const invocations = readJsonl<LoggedCall>(keytoolLogPath);
+            expect(invocations.length).toBe(6);
+            expect(callTimeline).toEqual(["arbiter_1:after_keytool_2", "arbiter_2:after_keytool_4"]);
+            expect(invocations[2]!.exit_code).toBe(3);
+            expect(invocations[2]!.disagreement_id).toBe(initialDid);
+            expect(invocations[2]!.seed).toBe("seed-grade-42");
+            expect(invocations[2]!.oracle_a).toBe(`python3 ${lockedOracleAPath}`);
+            expect(invocations[2]!.oracle_b).toBe(`python3 ${lockedOracleBPath}`);
+            expect(invocations[3]!.exit_code).toBe(3);
+            expect(invocations[3]!.disagreement_id).toBe(repairedDid);
+            expect(invocations[3]!.seed).toBe("seed-grade-42");
+            expect(invocations[3]!.oracle_a).toBe(`python3 ${repairAPathR1}`);
+            expect(invocations[3]!.oracle_b).toBe(`python3 ${repairBPathR1}`);
+            expect(invocations[4]!.exit_code).toBe(0);
+            expect(invocations[4]!.seed).toBe("seed-grade-42");
+            expect(invocations[4]!.oracle_a).toBe(`python3 ${repairAPathR1}`);
+            expect(invocations[4]!.oracle_b).toBe(`python3 ${repairBPathR1}`);
+            expect(invocations[4]!.resolutions).toEqual({ [repairedDid]: "A" });
+            const gateCall = invocations[5]!;
+            expect(gateCall.exit_code).toBe(0);
+            expect(gateCall.seed).toBe("seed-grade-42");
+            expect(gateCall.oracle_a).toBe(`python3 ${repairAPathR1}`);
+            expect(gateCall.oracle_b).toBe(`python3 ${repairBPathR1}`);
+            expect(gateCall.resolutions).toEqual({ [repairedDid]: "A" });
+            expect(done.gateReceipts?.receipts).toEqual(["proof", "answer-key", "sweep", "integrity", "review"]);
+
+            for (const badResVal of ["missing-res.json", ""]) {
+              const badResGate = runGateCmd(s.repoDir, fakeGateEnv, ["record", "answer-key", "--key", "missing.json", "--runner", "true", "--resolutions", badResVal]);
+              expect(badResGate.exitCode).not.toBe(0);
+              expect(badResGate.stderr.toString("utf8")).toContain("--resolutions is only valid with --grade-mode oracle-grade");
+            }
+            for (const badSeedVal of ["s1", ""]) {
+              const badSeedGate = runGateCmd(s.repoDir, fakeGateEnv, ["record", "answer-key", "--key", "missing.json", "--runner", "true", "--seed", badSeedVal]);
+              expect(badSeedGate.exitCode).not.toBe(0);
+              expect(badSeedGate.stderr.toString("utf8")).toContain("--seed is only valid with --grade-mode oracle-grade or old-code-grade");
+            }
+          },
+        );
+      },
+      15_000,
+    );
   });
 
   describe("--request-file and shared-brief.md (--shared-file) wiring", () => {
@@ -490,6 +748,71 @@ sys.exit(0 if not copied else 1)
           expect(emptyOracleModeRes.stderr.toString("utf8").trim()).toBe("gate: --request-file must be non-empty");
           for (const skipVal of ["no contract", ""]) {
             const skipConflictRes = runGateCmd(s.repoDir, fakeGateEnv, ["record", "answer-key", "--skip-reason", skipVal, "--request-file", ""]);
+            expect(skipConflictRes.exitCode).toBe(2);
+            expect(skipConflictRes.stderr.toString("utf8").trim()).toBe("gate: pass either --skip-reason or grading flags, not both");
+          }
+        },
+      );
+    });
+
+    test("driver writes shared-brief.md (0600) and forwards --shared-file alongside --request-file through grader and gate with mode/empty/skip guards", async () => {
+      await withOracleScenario(
+        tmpDir,
+        "batch2-shared-file-wiring",
+        {
+          branch: "feat/batch2-shared-file",
+          initialCommit: { file: "runner.py", content: INC_X_RUNNER, message: "add runner" },
+          mergeSha: "e".repeat(40),
+          spec: INC_X_SPEC, oracleA: INC_X_RUNNER, genA: INC_X_GEN,
+        },
+        async (s) => {
+          const keytoolLogPath = join(s.caseDir, "keytool_shared_calls.jsonl");
+          const fakeKeytoolPath = writeLoggingKeytool(join(s.caseDir, "fake_keytool_shared.py"), keytoolLogPath, { drawSeed: "seed-shared", logSharedFiles: true });
+          const { env: fakeGateEnv, gateRecorder } = makeGateHarness(s, { prNumber: 2, branch: "feat/batch2-shared-file", mergeSha: "e".repeat(40), keytoolPath: fakeKeytoolPath });
+          const init = s.initRun({ requestBytes: Buffer.from("Increment integer x by one.\n", "utf8"), mode: "full" });
+          const done = await s.run({
+            env: fakeGateEnv, gateRecorder, oracleCrossCheckSeeds: 1,
+            buildRunner: () => pyRunnerBuild(s.headSha, "feat/batch2-shared-file"),
+            proofRunner: passingProofRunner(["true"], "proof ok"),
+          });
+          expect(done.status).toBe("completed");
+
+          const expectedSharedBriefPath = join(init.runPaths.runDir, "shared-brief.md");
+          expect(existsSync(expectedSharedBriefPath)).toBe(true);
+          expect(getFileModeOctal(expectedSharedBriefPath)).toBe(0o600);
+          const sharedBriefText = readFileSync(expectedSharedBriefPath, "utf8");
+          expect(sharedBriefText).toBe(buildExpectedIncXSharedBrief(true));
+
+          const pyMatch = sharedBriefText.match(/```python\n([\s\S]*?)\n```/u);
+          expect(pyMatch?.[1]).toBeDefined();
+          const pyExec = Bun.spawnSync(
+            ["python3", "-c", `def evaluate_case(layer, inp): return inp["x"] + 1\n${pyMatch![1]}`],
+            { stdin: Buffer.from(JSON.stringify({ cases: [{ layer: "unit", input: { x: 4 } }] }), "utf8"), stdout: "pipe", stderr: "pipe" },
+          );
+          expect(pyExec.exitCode).toBe(0);
+          expect(JSON.parse(pyExec.stdout.toString("utf8"))).toEqual({ status: "ok", results: [{ ok: true, value: 5 }] });
+
+          const calls = readJsonl<{ subcommand: string; request_file: string; shared_files: string[] }>(keytoolLogPath);
+          // R-P22: the canonical runner-protocol frame goes to keytool as a shared file on every oracle grade.
+          const expectedFramePath = join(init.runPaths.runDir, "runner-frame.py");
+          expect(readFileSync(expectedFramePath, "utf8")).toBe(RUNNER_PROTOCOL_FRAME_PY);
+          expect(calls).toEqual([
+            { subcommand: "oracle-grade", request_file: init.runPaths.requestPath, shared_files: [expectedFramePath, expectedSharedBriefPath] },
+            { subcommand: "oracle-grade", request_file: init.runPaths.requestPath, shared_files: [expectedFramePath, expectedSharedBriefPath] },
+          ]);
+
+          for (const badVal of [expectedSharedBriefPath, ""]) {
+            const legacyRes = runGateCmd(s.repoDir, fakeGateEnv, ["record", "answer-key", "--key", "missing.json", "--runner", "true", "--shared-file", badVal]);
+            expect(legacyRes.exitCode).toBe(2);
+            expect(legacyRes.stderr.toString("utf8").trim()).toBe("gate: --shared-file is only valid with --grade-mode oracle-grade");
+          }
+          for (const badEmpty of ["", "   "]) {
+            const emptyRes = runGateCmd(s.repoDir, fakeGateEnv, ["record", "answer-key", "--grade-mode", "oracle-grade", "--shared-file", expectedSharedBriefPath, "--shared-file", badEmpty]);
+            expect(emptyRes.exitCode).toBe(2);
+            expect(emptyRes.stderr.toString("utf8").trim()).toBe("gate: --shared-file must be non-empty");
+          }
+          for (const skipVal of ["no contract", ""]) {
+            const skipConflictRes = runGateCmd(s.repoDir, fakeGateEnv, ["record", "answer-key", "--skip-reason", skipVal, "--shared-file", expectedSharedBriefPath]);
             expect(skipConflictRes.exitCode).toBe(2);
             expect(skipConflictRes.stderr.toString("utf8").trim()).toBe("gate: pass either --skip-reason or grading flags, not both");
           }
