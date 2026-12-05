@@ -14,7 +14,7 @@ import {
   replayJournalIfPresent,
 } from "./journal.ts";
 import { type StopOutcome, TO_STOP_OUTCOME } from "./stop.ts";
-import type { LockFile } from "./lock.ts";
+import { type LockFile, softCapMs } from "./lock.ts";
 import {
   type CheckerOutputByRole,
   type CheckerRole,
@@ -195,6 +195,11 @@ export class CheckerCapCleanupError extends Error {
 export const CHECKER_NO_OUTPUT_REPAIR_PROMPT =
   "Your turn ended without an accepted t3_submit_output. Submit your result now in the required schema.";
 
+/** R-P23: the one steer sent at the soft cap, before any cap interrupt. */
+export const CHECKER_SOFT_CAP_PROMPT =
+  "Time is almost up. Stop exploring and submit your best answer now via t3_submit_output in the required schema. " +
+  "If anything is unfinished, say so inside the answer instead of continuing to work.";
+
 export const MAX_LAST_ASSISTANT_MESSAGE_BYTES = 2048;
 
 export interface CheckerNoOutputErrorInit {
@@ -307,6 +312,8 @@ export interface RunCheckerParams<R extends CheckerRole = CheckerRole, Out = Che
   readonly waitPollTimeoutMs?: number;
   readonly noProgressTimeoutMs?: number;
   readonly wallTimeoutMs?: number;
+  /** R-P23: false skips the soft-cap submit-now turn (the lock's role settings apply otherwise). */
+  readonly softCap?: boolean;
   readonly now?: () => number;
   readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly scheduleTimer?: (callback: () => void, delayMs: number) => () => void;
@@ -2460,6 +2467,12 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
         const effectiveWaitStartMs = persistedForTiming?.waitStartedAtMs ?? nowFn();
         const persistedLastProgressMs = persistedForTiming?.lastProgressAtMs;
         const persistedLastItemCount = persistedForTiming?.lastItemCount;
+        // R-P23: at most one soft-cap submit-now turn per attempt, also across crash-resume.
+        let softCapRequested = persistedForTiming?.softCapRequested === true;
+        const softCapEnabled = params.softCap !== false;
+        const softNoProgressMs =
+          noProgressTimeoutMs !== undefined ? softCapMs(noProgressTimeoutMs, roleConfig) : undefined;
+        const softWallMs = wallTimeoutMs !== undefined ? softCapMs(wallTimeoutMs, roleConfig) : undefined;
 
         const wallGuard = createWallBudgetGuard({
           threadId,
@@ -2512,6 +2525,89 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
           });
         };
 
+        const sendSoftCapTurn = async (
+          softErr: CheckerCapExceededError,
+          targetRunId: string | undefined,
+        ): Promise<{ readonly itemCount?: number }> => {
+          wallGuard.check();
+          if (params.signal?.aborted) {
+            retainForResume = true;
+            throw new WaitAbortedError(threadId ?? clientRequestId, `checker:${role}`);
+          }
+          const softCid = `${clientRequestId}:soft-cap`;
+          const journalSoftCap = (extra: Record<string, unknown>): void => {
+            appendNextCheckerJournal(journalPath, params.runId, "checker_progress", clientRequestId, {
+              role,
+              briefId: brief.briefId,
+              briefSha256: brief.briefSha256,
+              requestSha256: brief.requestSha256,
+              baseSha: effectiveBaseSha,
+              commitSha,
+              clientRequestId,
+              ...(projectId ? { projectId } : {}),
+              ...(checkoutDir ? { checkoutDir } : {}),
+              threadId,
+              ...(targetRunId ? { threadRunId: targetRunId } : {}),
+              modelSelection: pinnedModelSelection,
+              provider: pinnedModelSelection.provider,
+              model: pinnedModelSelection.model,
+              attempt: attemptNumber,
+              softCapRequested: true,
+              softCapKind: softErr.capKind,
+              softCapMs: softErr.capMs,
+              hardCapMs: softErr.capKind === "wall_timeout" ? wallTimeoutMs : noProgressTimeoutMs,
+              softCapElapsedMs: softErr.elapsedMs,
+              softCapClientRequestId: softCid,
+              softCapMessage: CHECKER_SOFT_CAP_PROMPT,
+              ...extra,
+            });
+          };
+          // Journal intent BEFORE sending so a crash-resume never sends a second submit-now turn.
+          journalSoftCap({});
+          softCapRequested = true;
+          try {
+            const sent = await raceWithAbortAndWall(
+              createT3Port(client).sendThread({
+                threadId: threadId!,
+                mode: "steer",
+                clientRequestId: softCid,
+                message: CHECKER_SOFT_CAP_PROMPT,
+              }),
+            );
+            journalSoftCap({ ...(sent.runId ? { softCapRunId: sent.runId } : {}) });
+          } catch (sendErr) {
+            if (
+              sendErr instanceof CheckerCapExceededError ||
+              sendErr instanceof TokenExpiredError ||
+              sendErr instanceof WaitAbortedError
+            ) {
+              throw sendErr;
+            }
+            // A failed steer changes nothing else: the hard caps still decide the interrupt.
+            journalSoftCap({ softCapSendError: sendErr instanceof Error ? sendErr.message : String(sendErr) });
+          }
+          // Baseline the thread's item count after the steer so the steer message itself is not progress.
+          try {
+            const snap = await raceWithShortTimeout(
+              inspectThreadStallState(client, threadId!, targetRunId),
+              CAP_RECOVERY_RPC_TIMEOUT_MS,
+              "t3_thread_read(soft-cap-baseline)",
+              params.scheduleTimer,
+              { signal: params.signal, threadId: threadId!, stage: `checker:${role}`, wallGuard },
+            );
+            return snap.itemCount !== undefined ? { itemCount: snap.itemCount } : {};
+          } catch (snapErr) {
+            if (
+              snapErr instanceof CheckerCapExceededError ||
+              snapErr instanceof TokenExpiredError ||
+              snapErr instanceof WaitAbortedError
+            ) {
+              throw snapErr;
+            }
+            return {};
+          }
+        };
+
         const waitAndValidateTurn = async (
           targetRunId: string | undefined,
           waitOpts: {
@@ -2521,25 +2617,30 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
           },
         ): Promise<{ readonly validated: Out; readonly effectiveRunId: string | undefined }> => {
           let waited: T3ThreadWaitReply;
-          try {
-            waited = await waitWithStallDetection(client, {
+          let lastProgressSeenMs = waitOpts.initialLastProgressAtMs;
+          const waitWithCaps = (
+            caps: { readonly noProgressMs: number | undefined; readonly wallMs: number | undefined },
+            opts: typeof waitOpts,
+          ): Promise<T3ThreadWaitReply> =>
+            waitWithStallDetection(client, {
               threadId: threadId!,
               runId: targetRunId,
               untilOutput: true,
               failFastOnIdleMissingOutput: true,
               timeoutMs: totalTimeoutMs,
               pollCapMs,
-              noProgressTimeoutMs,
-              wallTimeoutMs,
+              noProgressTimeoutMs: caps.noProgressMs,
+              wallTimeoutMs: caps.wallMs,
               initialWaitStartMs: effectiveWaitStartMs,
-              ...(waitOpts.initialLastProgressAtMs !== undefined
-                ? { initialLastProgressAtMs: waitOpts.initialLastProgressAtMs }
+              ...(opts.initialLastProgressAtMs !== undefined
+                ? { initialLastProgressAtMs: opts.initialLastProgressAtMs }
                 : {}),
-              ...(waitOpts.initialLastItemCount !== undefined
-                ? { initialLastItemCount: waitOpts.initialLastItemCount }
+              ...(opts.initialLastItemCount !== undefined
+                ? { initialLastItemCount: opts.initialLastItemCount }
                 : {}),
-              ...(waitOpts.baselinePending === true ? { baselinePending: true } : {}),
+              ...(opts.baselinePending === true ? { baselinePending: true } : {}),
               onProgress: ({ itemCount, observedAtMs }) => {
+                lastProgressSeenMs = observedAtMs;
                 try {
                   appendNextCheckerJournal(journalPath, params.runId, "checker_progress", clientRequestId, {
                     role,
@@ -2571,6 +2672,26 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
               stage: `checker:${role}`,
               timeoutMessage: `Checker '${role}' timed out waiting for output (threadId=${threadId}, clientRequestId=${clientRequestId}); temporary project retained for resume.`,
             });
+          const hardCaps = { noProgressMs: noProgressTimeoutMs, wallMs: wallTimeoutMs };
+          try {
+            if (!softCapEnabled || softCapRequested) {
+              waited = await waitWithCaps(hardCaps, waitOpts);
+            } else {
+              try {
+                waited = await waitWithCaps({ noProgressMs: softNoProgressMs, wallMs: softWallMs }, waitOpts);
+              } catch (softErr) {
+                if (!(softErr instanceof CheckerCapExceededError)) throw softErr;
+                // R-P23: the soft cap fired (same no-progress sampling as the hard cap, so unknown is
+                // never idle). Steer ONE submit-now turn, then wait on the unchanged hard caps.
+                const baseline = await sendSoftCapTurn(softErr, targetRunId);
+                waited = await waitWithCaps(hardCaps, {
+                  ...(lastProgressSeenMs !== undefined ? { initialLastProgressAtMs: lastProgressSeenMs } : {}),
+                  ...(baseline.itemCount !== undefined
+                    ? { initialLastItemCount: baseline.itemCount }
+                    : { baselinePending: true }),
+                });
+              }
+            }
           } catch (waitErr) {
             if (waitErr instanceof ThreadStalledError && waitErr.idleMissingOutput) {
               const effectiveNoOutRunId = waitErr.runId ?? targetRunId;

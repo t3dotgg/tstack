@@ -13,7 +13,9 @@
         { "id": "thought_level", "value": "high" }
       ],
       "timeoutMs": 600000,
-      "maxRounds": 3
+      "maxRounds": 3,
+      "softCapRatio": 0.75,
+      "softCapMaxMs": 1200000
     },
     "key_writer_a": {
       "provider": "codex",
@@ -23,7 +25,9 @@
         { "id": "reasoningEffort", "value": "high" }
       ],
       "timeoutMs": 300000,
-      "maxRounds": 1
+      "maxRounds": 1,
+      "softCapRatio": 0.75,
+      "softCapMaxMs": 1200000
     },
     "key_writer_b": {
       "provider": "antigravity",
@@ -33,7 +37,9 @@
         { "id": "thought_level", "value": "high" }
       ],
       "timeoutMs": 300000,
-      "maxRounds": 1
+      "maxRounds": 1,
+      "softCapRatio": 0.75,
+      "softCapMaxMs": 1200000
     },
     "integrity_judge": {
       "provider": "codex",
@@ -43,7 +49,9 @@
         { "id": "reasoningEffort", "value": "high" }
       ],
       "timeoutMs": 300000,
-      "maxRounds": 2
+      "maxRounds": 2,
+      "softCapRatio": 0.75,
+      "softCapMaxMs": 1200000
     },
     "reviewer": {
       "provider": "codex",
@@ -53,7 +61,9 @@
         { "id": "reasoningEffort", "value": "high" }
       ],
       "timeoutMs": 600000,
-      "maxRounds": 3
+      "maxRounds": 3,
+      "softCapRatio": 0.75,
+      "softCapMaxMs": 1200000
     },
     "arbiter": {
       "provider": "claudeAgent",
@@ -63,7 +73,9 @@
         { "id": "effort", "value": "high" }
       ],
       "timeoutMs": 300000,
-      "maxRounds": 2
+      "maxRounds": 2,
+      "softCapRatio": 0.75,
+      "softCapMaxMs": 1200000
     }
   }
 }

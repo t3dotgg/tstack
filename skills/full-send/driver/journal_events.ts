@@ -343,7 +343,22 @@ export interface CheckerStartedPayload extends CheckerBasePayload {
   readonly launchDispatched?: boolean;
 }
 
-export type CheckerProgressPayload = CheckerStartedPayload;
+/**
+ * R-P23: a `checker_progress` entry with `softCapRequested: true` journals the one
+ * "submit your best answer now" steer sent at the soft cap, before any cap interrupt.
+ */
+export interface CheckerProgressPayload extends CheckerStartedPayload {
+  readonly softCapRequested?: boolean;
+  readonly softCapKind?: "no_progress" | "wall_timeout";
+  readonly softCapMs?: number;
+  readonly hardCapMs?: number;
+  readonly softCapElapsedMs?: number;
+  readonly softCapClientRequestId?: string;
+  readonly softCapMessage?: string;
+  readonly softCapRunId?: string;
+  readonly softCapSendError?: string;
+  readonly attempt?: number;
+}
 
 export interface CheckerCompletedPayload extends CheckerBasePayload {
   readonly output: unknown;
@@ -429,6 +444,7 @@ export interface CheckerRunRecord extends CheckerBasePayload {
   readonly repairBaselinePending?: boolean;
   readonly initialThreadRunId?: string;
   readonly lastAssistantMessage?: string;
+  readonly softCapRequested?: boolean;
 }
 
 export interface KeyStageBase {

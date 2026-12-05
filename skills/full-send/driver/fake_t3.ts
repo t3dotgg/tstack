@@ -324,6 +324,11 @@ export interface FakeT3Server {
     readonly reason?: string;
     readonly clientRequestId?: string;
   }>;
+  readonly steeredMessages: ReadonlyArray<{
+    readonly threadId: string;
+    readonly message: string;
+    readonly clientRequestId?: string;
+  }>;
   readonly handshakeCounts: {
     readonly initialize: number;
     readonly initializedNotification: number;
@@ -394,6 +399,7 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
     readonly reason?: string;
     readonly clientRequestId?: string;
   }> = [];
+  const steeredMessages: Array<{ readonly threadId: string; readonly message: string; readonly clientRequestId?: string }> = [];
   for (const proj of opts.initialProjects ?? []) {
     const nowIso = new Date().toISOString();
     projects.set(proj.id, { ...proj, createdAt: proj.createdAt ?? nowIso, updatedAt: proj.updatedAt ?? nowIso });
@@ -867,6 +873,14 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
           const nowIso = new Date().toISOString();
           const msgText = typeof args.message === "string" ? args.message : "";
           if (typeof args.message === "string") thread.messages.push(args.message);
+          if (args.mode === "steer") {
+            // A steer joins the running turn: no new run, and the turn's state and output are
+            // untouched (the fake models a model that ignores it; tests wrap the client to answer).
+            steeredMessages.push({ threadId, message: msgText, clientRequestId });
+            const steerReply = { threadId, runId: thread.runId, status: "steered" };
+            if (clientRequestId) sendsByClientRequestId.set(clientRequestId, steerReply);
+            return ok(structuredClone(steerReply));
+          }
           const runId = `fake-run-${++runSeq}`;
           const messageId = `message:mcp:fake-client:thread-send:${clientRequestId ?? ++msgSeq}`;
           thread.runId = runId;
@@ -1471,6 +1485,7 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
     createdProjects,
     deletedProjectIds,
     interruptedThreads,
+    steeredMessages,
     handshakeCounts,
     setCapabilities(caps) {
       capabilities = structuredClone(caps);
