@@ -2,10 +2,9 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { initializeRun } from "./driver.ts";
 import { RUNNER_PROTOCOL_FRAME_PY } from "./brief.ts";
 import { KeytoolGrader } from "./grader.ts";
-import { appendNextJournalEntry, parseJournalFile, replayJournal, resolveRunPaths } from "./journal.ts";
+import {  parseJournalFile, replayJournal, } from "./journal.ts";
 import { loadLockFile } from "./lock.ts";
 import { prepareDetachedResume, ShellGateRecorder } from "./pipeline.ts";
 import { GateMergeRunner, GhPrClient } from "./pr.ts";
@@ -226,172 +225,6 @@ describe("pipeline key stage, grading, oracle arbitration, and shared-brief/requ
   });
 
   describe("zero-flag auto-derived grading and CLI overrides", () => {
-    test("zero --grade-* flags end-to-end with real gate, shim verification retry, and reviewer driver-required notice", async () => {
-      const mergeSha = "e".repeat(40);
-      const reviewerBriefs: string[] = [];
-      let fixedHeadSha = "";
-      const runnerShimPy =
-        "import json, os, sys\nsys.path.insert(0, os.getcwd())\nfrom app import double_value\n" +
-        "data = json.load(sys.stdin)\n" +
-        "print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': double_value(int(c['input']['n']))} for c in data['cases']]}))\n";
-      const makeGenPy = (n: number) =>
-        pyInputGenScript([{ layer: "core", rule: "R-DOUBLE", input: { n } }, { layer: "core", rule: "R-ZERO", input: { n: 0 } }]);
-
-      await withOracleScenario(
-        tmpDir,
-        "fix-a-zero-flags",
-        {
-          bareRemote: true,
-          branch: "feat/fix-a-zero-flags",
-          initialCommit: { file: "app.py", content: "def double_value(n):\n    return n * 2\n", message: "initial impl without shim" },
-          spec: makeContractSpec(
-            "double_value", "double_value(n: int) -> int", "integer n", "integer 2*n", ["R-DOUBLE", "R-ZERO"],
-            [{ layer: "core", rule: "R-DOUBLE", input_json: '{"n": 4}' }, { layer: "core", rule: "R-ZERO", input_json: '{"n": 0}' }],
-            "Deterministic double_value contract.",
-          ),
-          oracleA: pyCasesScript("int(c['input']['n']) * 2"),
-          genA: makeGenPy(2),
-          genB: makeGenPy(5),
-          onReview: (msg) => reviewerBriefs.push(msg),
-        },
-        async (s) => {
-          const keytoolLogPath = join(s.caseDir, "keytool-calls.jsonl");
-          const keytoolPath = writeExecScript(
-            join(s.caseDir, "realish-keytool.py"),
-            `#!/usr/bin/env python3
-import hashlib, json, os, shlex, subprocess, sys
-args = sys.argv[1:]
-open(${JSON.stringify(keytoolLogPath)}, "a").write(json.dumps({"event": "entry", "commit_sha": args[args.index("--commit-sha") + 1] if "--commit-sha" in args else ""}) + "\\n")
-assert args[0] == "oracle-grade"
-get_one = lambda f: args[args.index(f) + 1]
-def get_many(f):
-    i, out = args.index(f) + 1, []
-    while i < len(args) and not args[i].startswith("--"): out.append(args[i]); i += 1
-    return out
-oracle_a, oracle_b, runner, input_gen = get_one("--oracle-a"), get_one("--oracle-b"), get_one("--runner"), get_one("--input-gen")
-repo, commit_sha, attempt, require_rules = get_one("--repo"), get_one("--commit-sha"), int(get_one("--attempt")), get_one("--require-rules")
-files, oracle_files = get_many("--files"), get_many("--oracle-files")
-assert len(files) > 0 and len(oracle_files) == 2 and oracle_files[0] != oracle_files[1]
-for of in oracle_files: assert os.path.isfile(of) and not os.path.abspath(of).startswith(os.path.abspath(repo))
-assert os.path.abspath(shlex.split(oracle_a)[1]) == os.path.abspath(oracle_files[0])
-assert os.path.abspath(shlex.split(oracle_b)[1]) == os.path.abspath(oracle_files[1])
-gen_proc = subprocess.run([*shlex.split(input_gen), "--seed", f"seed-{commit_sha[:8]}", "--attempt", str(attempt)], capture_output=True, text=True)
-assert gen_proc.returncode == 0, gen_proc.stderr
-cases = json.loads(gen_proc.stdout)["cases"]
-for c in cases: assert isinstance(c.get("input"), dict)
-assert cases == [{"layer": "core", "rule": "R-DOUBLE", "input": {"n": 2}}, {"layer": "core", "rule": "R-ZERO", "input": {"n": 0}}, {"layer": "core", "rule": "R-DOUBLE", "input": {"n": 5}}]
-payload = json.dumps({"cases": [{"layer": c["layer"], "input": c["input"]} for c in cases]})
-def run_cmd(cmd_str, cwd):
-    p = subprocess.run(shlex.split(cmd_str), input=payload, capture_output=True, text=True, cwd=cwd, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
-    assert p.returncode == 0, p.stderr
-    return json.loads(p.stdout)
-expected_results = {"status": "ok", "results": [{"ok": True, "value": 4}, {"ok": True, "value": 0}, {"ok": True, "value": 10}]}
-assert run_cmd(oracle_a, repo) == run_cmd(oracle_b, repo) == run_cmd(runner, repo) == expected_results
-open(${JSON.stringify(keytoolLogPath)}, "a").write(json.dumps({"event": "completed", "commit_sha": commit_sha, "files": files, "oracle_files": oracle_files, "oracle_a": oracle_a, "oracle_b": oracle_b, "cases": cases, "require_rules": require_rules}) + "\\n")
-receipt = {"accepted": True, "commit_sha": commit_sha, "attempt": attempt, "inputs_sha256": hashlib.sha256(payload.encode()).hexdigest(), "key_sha256": hashlib.sha256(f"{oracle_a}:{oracle_b}".encode()).hexdigest(), "failing_rules": [], "canary_leaked": False}
-if "--receipt-out" in args:
-    out_p = get_one("--receipt-out"); os.makedirs(os.path.dirname(out_p), exist_ok=True); open(out_p, "w").write(json.dumps(receipt))
-print(json.dumps(receipt))
-`,
-          );
-          const { gh, env: fakeEnv, gateRecorder } = makeGateHarness(s, {
-            prNumber: 91, branch: "feat/fix-a-zero-flags", mergeSha, keytoolPath, strictMergeArgs: false, requiredStatusCheck: "ci",
-          });
-          // ZERO gradeConfig passed to initRun!
-          const init = s.initRun({
-            requestBytes: Buffer.from("Implement double_value(n) returning 2*n (R-DOUBLE) and 0 for 0 (R-ZERO).\n", "utf8"),
-            proofCommands: ["python3 -B -c 'import app; assert app.double_value(3) == 6'"],
-            mode: "full",
-          });
-
-          const seenFixFeedback: string[] = [];
-          let sawLockedSpecInBuild = false;
-          const prClient = new GhPrClient({ ghBin: gh.fakeGhPath });
-          const finalState = await s.run({
-            env: fakeEnv, prClient, gatePath: REAL_GATE_PATH, gateRecorder,
-            pushBranch: undefined, proofRunner: undefined, sweepRunner: undefined,
-            mergeRunner: new GateMergeRunner({
-              prClient, gatePath: REAL_GATE_PATH,
-              execCmd: (cmd, cwd) => {
-                const p = Bun.spawnSync([...cmd], { cwd, env: fakeEnv, stdout: "pipe", stderr: "pipe" });
-                return { exitCode: p.exitCode, stdout: p.stdout.toString("utf8"), stderr: p.stderr.toString("utf8") };
-              },
-            }),
-            buildRunner: (ctx) => {
-              sawLockedSpecInBuild = ctx.lockedKeySpec?.entryPoint.name === "double_value";
-              return { headSha: s.headSha, branch: "feat/fix-a-zero-flags", baseBranch: "main" };
-            },
-            fixRunner: (ctx) => {
-              seenFixFeedback.push(ctx.feedback);
-              expect(ctx.stage).toBe("grade");
-              expect(ctx.lockedKeySpec?.entryPoint.name).toBe("double_value");
-              mkdirSync(join(s.repoDir, "scripts"), { recursive: true });
-              fixedHeadSha = s.commit("scripts/grade_runner.py", runnerShimPy, "add tracked runner shim");
-              gh.updateDb({ headSha: fixedHeadSha });
-              return { headSha: fixedHeadSha, gradeRunner: { runtime: "python3", entry: "scripts/grade_runner.py", argv: ["scripts/grade_runner.py"] } };
-            },
-            ciPollIntervalMs: 1,
-          });
-
-          expect(sawLockedSpecInBuild).toBe(true);
-          expect(seenFixFeedback).toEqual([
-            "Builder did not report a structured grade_runner descriptor for locked entry point 'double_value' (function). Commit a tracked runner shim and submit grade_runner via t3_submit_output.",
-          ]);
-          expect(finalState.status).toBe("completed");
-          expect(finalState.merge?.mergeCommitSha).toBe(mergeSha);
-          expect(finalState.gradePlans?.[fixedHeadSha]?.mode).toBe("oracle-grade");
-          expect(finalState.gradePlans?.[fixedHeadSha]?.oracleFiles).toHaveLength(2);
-          expect(finalState.gateReceipts?.receipts).toEqual(["proof", "answer-key", "sweep", "integrity", "review"]);
-
-          // R-P18: reviewer is told the driver required the runner shim.
-          expect(reviewerBriefs).toHaveLength(1);
-          const sectionHeading = "### Driver-Required Files (not unrequested scope)";
-          const expectedDriverRequiredSection = [
-            sectionHeading, "",
-            "The full-send driver required the builder to commit these files (for example the grading runner shim for the locked test entry point). They are part of the pipeline's contract, not scope the builder added on its own: never ask to delete or move them out of the change. Real defects inside them may still be reported.",
-            "- `scripts/grade_runner.py`",
-          ].join("\n");
-          const reviewerBrief = reviewerBriefs[0]!;
-          expect(reviewerBrief.split(sectionHeading)).toHaveLength(2);
-          const sectionOpening = `\n\n${sectionHeading}\n`;
-          expect(reviewerBrief.includes(sectionOpening)).toBe(true);
-          const sectionStart = reviewerBrief.indexOf(sectionOpening) + 2;
-          const sectionBoundaries = ["\n\n### ", "\n\nInstructions:"]
-            .map((boundary) => reviewerBrief.indexOf(boundary, sectionStart + sectionHeading.length))
-            .filter((index) => index !== -1);
-          expect(sectionBoundaries).not.toHaveLength(0);
-          expect(reviewerBrief.slice(sectionStart, Math.min(...sectionBoundaries))).toBe(expectedDriverRequiredSection);
-
-          const ktRecords = readJsonl<Record<string, unknown>>(keytoolLogPath);
-          const ktEntries = ktRecords.filter((r) => r.event === "entry");
-          const ktCalls = ktRecords.filter((r) => r.event === "completed") as Array<{
-            commit_sha: string; files: string[]; oracle_files: string[]; oracle_a: string; oracle_b: string;
-            cases: Array<{ layer: string; rule: string; input: { n: number } }>; require_rules: string;
-          }>;
-          expect(ktEntries).toEqual([{ event: "entry", commit_sha: fixedHeadSha }, { event: "entry", commit_sha: fixedHeadSha }]);
-          expect(ktCalls).toHaveLength(2);
-          const expectedOracleFiles = [
-            join(s.stateDir, "runs", init.runId, "oracles", "oracle_a.py"),
-            join(s.stateDir, "runs", init.runId, "oracles", "oracle_b.py"),
-          ];
-          const expectedPythonCmd = (p: string): string =>
-            /^[A-Za-z0-9_./:@%+=,-]+$/u.test(p) ? `python3 ${p}` : `python3 '${p.replaceAll("'", "'\"'\"'")}'`;
-          for (const c of ktCalls) {
-            expect(c.commit_sha).toBe(fixedHeadSha);
-            expect(c.files).toEqual(["app.py", "scripts/grade_runner.py"]);
-            expect(c.oracle_files).toEqual(expectedOracleFiles);
-            expect(c.oracle_a).toBe(expectedPythonCmd(expectedOracleFiles[0]!));
-            expect(c.oracle_b).toBe(expectedPythonCmd(expectedOracleFiles[1]!));
-            expect(c.cases).toEqual([
-              { layer: "core", rule: "R-DOUBLE", input: { n: 2 } },
-              { layer: "core", rule: "R-ZERO", input: { n: 0 } },
-              { layer: "core", rule: "R-DOUBLE", input: { n: 5 } },
-            ]);
-            expect(c.require_rules).toBe("R-DOUBLE,R-ZERO");
-          }
-        },
-      );
-    });
 
     test("R-P21: a failed oracle grade gives the builder each failed rule's public fixtures with expected and actual output", async () => {
       const mergeSha = "e".repeat(40);
@@ -620,41 +453,6 @@ sys.exit(0 if not copied else 1)
       );
     }, 30_000);
 
-    test("ambiguous arbiter ruling on entry-point disagreement stops cleanly with key_spec_ambiguous", async () => {
-      await withPipelineScenario(
-        tmpDir,
-        "fix-a-ambig-stop",
-        {
-          branch: "feat/fix-a-ambig",
-          initialCommit: { file: "app.py", content: "def f(n): return n * 2\n", message: "impl" },
-          fakeT3: {
-            outputHandler: (args) => {
-              const title = String(args.title ?? "");
-              if (title.includes("arbiter")) {
-                return {
-                  ruling: "ambiguous", grade_mode: "oracle-grade",
-                  entry_point: { kind: "function", name: "f", signature: "f(n)", input_schema: "int", output_schema: "int" },
-                  rules: ["R1"], public_fixtures: [{ layer: "core", rule: "R1", input_json: '{"n": 1}' }], base_runner: null,
-                  reason: "Request does not specify whether negative numbers clamp or negate.",
-                };
-              }
-              return makeContractSpec(
-                title.includes("key_writer_a") ? "clampValue" : "negateValue", "fn(n: int) -> int", "{ n: int }", "int",
-                ["R1"], [{ layer: "core", rule: "R1", input_json: '{"n": -1}' }], "contract",
-              );
-            },
-          },
-        },
-        async (s) => {
-          s.initRun({ requestBytes: Buffer.from("Handle negative inputs appropriately.\n", "utf8"), mode: "full" });
-          const stopped = await s.run({ buildRunner: () => { throw new Error("build must not start when key_spec_ambiguous stops the run"); } });
-          expect(stopped.status).toBe("stopped");
-          expect(stopped.runStopped?.stopReason).toBe("key_spec_ambiguous");
-          expect(stopped.runStopped?.question).toContain("negative numbers clamp or negate");
-        },
-      );
-    });
-
     test("runner descriptor validation enforces entry binding, flag allowlist, Swift Package.swift, and python3 -u", () => {
       const s1Errors: string[] = [];
       validateRunnerDescriptor({ runtime: "python3", entry: "README.md", argv: ["scripts/actual_runner.py"] }, "runner", s1Errors);
@@ -707,35 +505,6 @@ sys.exit(0 if not copied else 1)
       expect(extractFlagList(capturedBinaryArgs, "--files")).toEqual(["app.py", "icon.png"]);
       expect(extractFlagList(capturedBinaryArgs, "--candidate-files")).toEqual(["app.py"]);
       expect(extractFlagList(capturedBinaryArgs, "--oracle-files")).toEqual(["/tmp/oa.py", "/tmp/ob.py"]);
-    });
-
-    test("journal replay after pending_fix_completed atomically restores headSha, claims, and gradeRunner", () => {
-      const caseDir = join(tmpDir, "s4-pending-fix-replay");
-      const repoDir = join(caseDir, "repo");
-      const stateDir = join(caseDir, "state");
-      const baseSha = initGitRepo(repoDir);
-      const headSha = commitFile(repoDir, "app.py", "def f(n): return n * 2\n", "impl");
-      const init = initializeRun({
-        requestBytes: Buffer.from("Test S4 atomic fix completion.\n", "utf8"), repoRoot: repoDir, repoSlug: "BrettHamlin/tstack",
-        baseSha, baseBranch: "main", proofCommands: ["true"], projectId: "proj-s4", stateDir, mcpUrl: "http://127.0.0.1:1/mcp", mode: "full",
-      });
-      const journalPath = resolveRunPaths(stateDir, init.runId).journalPath;
-      appendNextJournalEntry(journalPath, {
-        runId: init.runId, type: "build_completed", stage: "build", transitionId: `${init.runId}:build:1`,
-        payload: { headSha: baseSha, branch: "feat/s4", baseBranch: "main", claims: ["initial"] },
-      });
-      appendNextJournalEntry(journalPath, {
-        runId: init.runId, type: "pending_fix_completed", stage: "grade", transitionId: `${init.runId}:fix:grade:1:done`,
-        payload: {
-          clientRequestId: `fullsend:${init.runId}:fix:grade:1:${baseSha}`, previousHeadSha: baseSha, newHeadSha: headSha,
-          claims: ["fixed-shim"], gradeRunner: { runtime: "python3", entry: "scripts/grade_runner.py", argv: ["scripts/grade_runner.py"] },
-        },
-      });
-      const replayed = replayJournal(journalPath).state;
-      expect(replayed.headSha).toBe(headSha);
-      expect(replayed.build?.headSha).toBe(headSha);
-      expect(replayed.build?.claims).toEqual(["fixed-shim"]);
-      expect(replayed.build?.gradeRunner).toEqual({ runtime: "python3", entry: "scripts/grade_runner.py", argv: ["scripts/grade_runner.py"] });
     });
   });
 

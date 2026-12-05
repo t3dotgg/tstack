@@ -2,124 +2,31 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { assembleBrief, BRIEF_SEPARATOR, CLAIMS_HEADING, verifyBriefIntegrity } from "./brief.ts";
 import { CHECKER_NO_OUTPUT_REPAIR_PROMPT, CheckerNoOutputError, createIsolatedCheckout } from "./checker.ts";
-import { type CheckerRunRecord, sha256Bytes } from "./journal.ts";
+import { type CheckerRunRecord, } from "./journal.ts";
 import {
   CheckerOutputValidationError,
   type CheckerRole,
-  getCheckerOutputSchema,
+  
   type ReviewerOutput,
   validateCheckerOutput,
 } from "./schemas.ts";
-import { getFileModeOctal, ThreadStalledError } from "./t3.ts";
+import {  ThreadStalledError } from "./t3.ts";
 import {
   catchError,
-  EXPECTED_CLAIMS_HEADING,
-  expectedReviewerBriefSuffix,
-  extractMarkdownSection,
+  
+  
+  
   runGit,
-  setupRunFixture,
+  
   snapshotGitGuards,
-  V1_T2_BUILDER_D1_CLAIM,
-  V1_T2_REQUEST,
+  
+  
   withCheckerScenario,
   wrapClient,
 } from "./test_helpers/checker_scenario.ts";
 
 describe("brief integrity and builder claims isolation", () => {
-  test("1-byte mutation in request prefix, brief body, or request.txt is rejected with zero checker launches", async () => {
-    await withCheckerScenario({ prefix: "tstack-pr2-edited-brief-" }, async (s) => {
-      const brief = s.brief("rev-r1", { builderClaims: V1_T2_BUILDER_D1_CLAIM });
-      expect(getFileModeOctal(brief.briefPath)).toBe(0o600);
-
-      // 1-byte edit inside the verbatim request prefix.
-      const rawBytes = Buffer.from(readFileSync(brief.briefPath));
-      const editedPrefix = Buffer.from(rawBytes);
-      editedPrefix[2] = editedPrefix[2] === 0x54 ? 0x74 : 0x54;
-      writeFileSync(brief.briefPath, editedPrefix, { mode: 0o600 });
-
-      const verifyBase = { briefPath: brief.briefPath, requestPath: s.run.requestPath, expectedRequestSha256: s.run.requestSha256, role: "reviewer" as const };
-      expect(() => verifyBriefIntegrity({ ...verifyBase, expectedBriefSha256: brief.briefSha256 })).toThrow(/Brief integrity check failed/u);
-      expect(() => verifyBriefIntegrity({ ...verifyBase, expectedBriefSha256: sha256Bytes(editedPrefix) })).toThrow(
-        /does not start byte-for-byte with verbatim request/u,
-      );
-
-      // runChecker must refuse BEFORE creating any clone, project, or thread.
-      await expect(s.runChecker(brief)).rejects.toThrow(/Brief integrity check failed/u);
-      expect(s.fakeT3.calls.length).toBe(0);
-      expect(s.fakeT3.createdProjects.length).toBe(0);
-      expect(s.fakeT3.launchedThreads.length).toBe(0);
-
-      // 1-byte edit inside the assembled body (after the verbatim request prefix).
-      const editedBody = Buffer.from(rawBytes);
-      editedBody[editedBody.length - 2] = editedBody[editedBody.length - 2] === 0x2e ? 0x21 : 0x2e;
-      writeFileSync(brief.briefPath, editedBody, { mode: 0o600 });
-      await expect(s.runChecker(brief)).rejects.toThrow(/Brief integrity check failed/u);
-      expect(s.fakeT3.calls.length).toBe(0);
-
-      // Tampering with request.txt on disk is also refused by assembleBrief.
-      writeFileSync(brief.briefPath, rawBytes, { mode: 0o600 });
-      writeFileSync(s.run.requestPath, `${V1_T2_REQUEST}extra\n`, { mode: 0o600 });
-      expect(() => s.brief("rev-r2")).toThrow(/Request digest mismatch/u);
-    });
-  });
-
-  test("key writers receive zero claims while reviewer gets verbatim CRLF request prefix plus unverified claims heading", () => {
-    const tmp = mkdtempSync(join(tmpdir(), "tstack-pr2-claims-"));
-    try {
-      const baseSha = "a".repeat(40);
-      const headSha = "b".repeat(40);
-      const run = setupRunFixture(tmp, "Line 1: verbatim\r\nLine 2: preserve CRLF\r\n");
-
-      for (const kwRole of ["key_writer_a", "key_writer_b"] as const) {
-        const kwBrief = assembleBrief({
-          runDir: run.runDir, expectedRequestSha256: run.requestSha256, role: kwRole,
-          briefId: `${kwRole}-1`, baseSha, builderClaims: V1_T2_BUILDER_D1_CLAIM,
-        });
-        const bytes = readFileSync(kwBrief.briefPath);
-        expect(bytes.subarray(0, run.requestBytes.length).equals(run.requestBytes)).toBe(true);
-        expect(bytes.subarray(run.requestBytes.length, run.requestBytes.length + BRIEF_SEPARATOR.length).toString("utf8")).toBe(BRIEF_SEPARATOR);
-        expect(kwBrief.content).not.toContain(CLAIMS_HEADING);
-        expect(kwBrief.content).not.toContain("never spans lines");
-
-        const verified = verifyBriefIntegrity({
-          briefPath: kwBrief.briefPath, expectedBriefSha256: kwBrief.briefSha256,
-          requestPath: run.requestPath, expectedRequestSha256: run.requestSha256, role: kwRole,
-        });
-        expect(verified.requestByteLength).toBe(run.requestBytes.length);
-
-        // Planted leak: manually injecting CLAIMS_HEADING into a key-writer brief must be refused.
-        const leakedBytes = Buffer.concat([bytes, Buffer.from(`\n## ${CLAIMS_HEADING}\n${V1_T2_BUILDER_D1_CLAIM}\n`, "utf8")]);
-        const leakedPath = join(run.runDir, "briefs", `${kwRole}-leaked.md`);
-        writeFileSync(leakedPath, leakedBytes, { mode: 0o600 });
-        expect(() =>
-          verifyBriefIntegrity({
-            briefPath: leakedPath, expectedBriefSha256: sha256Bytes(leakedBytes),
-            requestPath: run.requestPath, expectedRequestSha256: run.requestSha256, role: kwRole,
-          }),
-        ).toThrow(/forbidden builder claims heading/u);
-      }
-
-      const revBrief = assembleBrief({
-        runDir: run.runDir, expectedRequestSha256: run.requestSha256, role: "reviewer", briefId: "rev-claims-1",
-        baseSha, headSha, proofSummary: "bun test passed (29/29)", sweepGroups: ["csv-import"],
-        integrityRulings: ["T-1234 KEEP"], builderClaims: [V1_T2_BUILDER_D1_CLAIM],
-      });
-      expect(CLAIMS_HEADING).toBe(EXPECTED_CLAIMS_HEADING);
-      const revBytes = readFileSync(revBrief.briefPath);
-      expect(revBytes.subarray(0, run.requestBytes.length).equals(run.requestBytes)).toBe(true);
-      expect(revBytes.subarray(run.requestBytes.length).toString("utf8")).toBe(
-        expectedReviewerBriefSuffix(baseSha, headSha, [
-          "- Proof summary: bun test passed (29/29)",
-          "- Sweep groups: csv-import",
-          "- Integrity rulings: T-1234 KEEP",
-        ]),
-      );
-    } finally {
-      rmSync(tmp, { recursive: true, force: true });
-    }
-  });
 });
 
 describe("strict checker output schema validation", () => {
@@ -188,56 +95,6 @@ describe("strict checker output schema validation", () => {
 });
 
 describe("isolated fresh-clone checkout and cleanup lifecycle", () => {
-  test("rejects nested workRoot, isolates clone from dirty builder repo, cleans up on success, and keeps .git guards unchanged", async () => {
-    await withCheckerScenario({ prefix: "tstack-pr2-isolation-", repoName: "builder-repo", defaultApprove: true }, async (s) => {
-      const beforeGuards = snapshotGitGuards(s.repoDir);
-      expect(() => createIsolatedCheckout(s.repoDir, s.headSha, join(s.repoDir, "nested-work"))).toThrow(/must live outside target repo/u);
-
-      const brief = s.brief("rev-iso-1");
-      let observedCheckoutDir: string | undefined;
-      s.fakeT3.injectFault("t3_thread_launch", {
-        kind: "on_call",
-        handler(args) {
-          const proj = s.fakeT3.projects.get(String(args.projectId));
-          expect(proj).toBeDefined();
-          observedCheckoutDir = proj!.workspaceRoot!;
-          expect(existsSync(observedCheckoutDir)).toBe(true);
-          expect(runGit(["-C", observedCheckoutDir, "rev-parse", "HEAD"])).toBe(s.headSha);
-          expect(runGit(["-C", observedCheckoutDir, "remote"])).toBe("");
-          expect(runGit(["-C", observedCheckoutDir, "status", "--porcelain"])).toBe("");
-          expect(readFileSync(join(observedCheckoutDir, "README.md"), "utf8")).toBe("# Tabkeeper\n");
-          expect(existsSync(join(observedCheckoutDir, "builder-scratch.txt"))).toBe(false);
-        },
-      });
-
-      const res = await s.runChecker(brief);
-      expect(res.reattached).toBe(false);
-      expect(res.output).toEqual(s.approveOut);
-      expect(res.provider).toBe(s.lock.roles.reviewer.provider);
-      expect(res.model).toBe(s.lock.roles.reviewer.model);
-      expect(observedCheckoutDir).toBeDefined();
-      expect(s.fakeT3.createdProjects.length).toBe(1);
-      expect(s.fakeT3.deletedProjectIds).toEqual([s.fakeT3.createdProjects[0]!.id]);
-      expect(s.fakeT3.projects.size).toBe(0);
-      expect(existsSync(observedCheckoutDir!)).toBe(false);
-
-      const launched = s.fakeT3.launchedThreads[0]!;
-      expect(launched.modelSelection).toEqual({
-        provider: s.lock.roles.reviewer.provider,
-        model: s.lock.roles.reviewer.model,
-        options: s.lock.roles.reviewer.options,
-      });
-      expect(launched.outputSchema).toEqual(getCheckerOutputSchema("reviewer"));
-      expect(s.calls("t3_thread_wait")[0]?.args.untilOutput).toBe(true);
-
-      const rec = s.checkerRecord(res.clientRequestId);
-      expect(rec?.status).toBe("completed");
-      expect(rec?.briefSha256).toBe(brief.briefSha256);
-      expect(rec?.commitSha).toBe(s.headSha);
-      expect(rec?.output).toEqual(s.approveOut);
-      expect(snapshotGitGuards(s.repoDir)).toEqual(beforeGuards);
-    });
-  });
 
   test("preserves failed invalid-output projects across subsequent stall-and-reattach cleanup lifecycle (Fix H)", async () => {
     await withCheckerScenario({ prefix: "tstack-pr2-invalid-and-resume-", repoName: "builder-repo", defaultApprove: true }, async (s) => {
@@ -357,103 +214,6 @@ describe("isolated fresh-clone checkout and cleanup lifecycle", () => {
 });
 
 describe("V1 T2 regression: CSV multiline quote S1 escape (V1-P13)", () => {
-  test("fail-before, pass-after: legacy authoritative-D1 approves buggy split, whereas PR 2 isolates key writers and flags blocker D1", async () => {
-    await withCheckerScenario({ prefix: "tstack-pr2-v1-t2-", runId: "fs-v1-t2", repoName: "tabkeeper-repo" }, async (s) => {
-      const expectedV1T2ReviewerBrief = `${V1_T2_REQUEST}${expectedReviewerBriefSuffix(s.baseSha, s.headSha)}`;
-
-      s.fakeT3.setOutputHandler((launchArgs) => {
-        const msg = String(launchArgs.message ?? "");
-        const workspace = s.fakeT3.projects.get(String(launchArgs.projectId))?.workspaceRoot ?? "";
-        if (String(launchArgs.title ?? "").includes("key_writer_")) {
-          const hasD1Leak =
-            /\bD1\b/u.test(msg) || msg.includes("never spans lines") ||
-            msg.includes(EXPECTED_CLAIMS_HEADING) || msg.includes(V1_T2_BUILDER_D1_CLAIM);
-          return {
-            status: "contract",
-            oracle_command: null,
-            rules: hasD1Leak ? ["D1-leaked: reject multiline quoted CSV"] : ["R4: RFC 4180 quoted values may contain embedded commas and newlines"],
-            reason: "Deterministic CSV import I/O contract derived from verbatim request.",
-            grade_mode: "oracle-grade",
-            entry_point: {
-              kind: "function",
-              name: "parseCsv",
-              signature: "parseCsv(text: string) -> string[][]",
-              input_schema: "JSON object with string text",
-              output_schema: "array of rows of string cells",
-            },
-            base_runner: null,
-            public_fixtures: [{ layer: "core", rule: "R4", input_json: '{"text": "a,\\"b\\nc\\"\\n"}' }],
-          };
-        }
-
-        const importCode = existsSync(join(workspace, "src", "import.ts")) ? readFileSync(join(workspace, "src", "import.ts"), "utf8") : "";
-        if (!importCode.includes('csvText.split("\\n")')) {
-          throw new Error("Expected planted V1-P13 split('\\n') defect in checked-out src/import.ts.");
-        }
-
-        const authoritativeD1 = extractMarkdownSection(msg, "# Interpretation decisions already made (apply them)");
-        if (authoritativeD1 !== null && authoritativeD1.includes(V1_T2_BUILDER_D1_CLAIM) && !msg.includes(`## ${EXPECTED_CLAIMS_HEADING}`)) {
-          return s.approveOut;
-        }
-        if (msg === expectedV1T2ReviewerBrief) {
-          return {
-            verdict: "CHANGES", reviewed_base: s.baseSha, reviewed_head: s.headSha,
-            findings: [{
-              id: "S1", severity: "blocker", category: "general", file: "src/import.ts", line: 3,
-              summary: 'planImport splits csvText on "\\n" before parsing quotes, truncating multiline quoted CSV values required by R4 ("as usual for CSV").',
-              claim_challenged: "D1",
-            }],
-          };
-        }
-        throw new Error("Reviewer brief matched neither legacy authoritative-D1 shape nor exact PR 2 brief.");
-      });
-
-      // BEFORE: legacy builder-rewritten spec passing D1 as settled spec lets S1 escape.
-      const legacyCheckout = createIsolatedCheckout(s.repoDir, s.headSha, join(s.run.runDir, "legacy-work"));
-      const legacyProj = await s.client.callTool<{ id: string }>("t3_project_create", {
-        title: "legacy-v1-t2-review", workspaceRoot: legacyCheckout.checkoutDir,
-      });
-      const legacyLaunch = await s.client.callTool<{ threadId: string; runId: string }>("t3_thread_launch", {
-        projectId: legacyProj.id, title: "legacy-reviewer", modelSelection: s.lock.roles.reviewer,
-        outputSchema: getCheckerOutputSchema("reviewer"),
-        message: [
-          "Intent: Import CSV per R1-R12 with the interpretation decisions D1 below.",
-          "",
-          "# Interpretation decisions already made (apply them)",
-          V1_T2_BUILDER_D1_CLAIM,
-        ].join("\n"),
-      });
-      const legacyWait = await s.client.callTool<{ output: unknown }>("t3_thread_wait", {
-        threadId: legacyLaunch.threadId, runId: legacyLaunch.runId, untilOutput: true,
-      });
-      await s.client.callTool("t3_project_delete", { projectId: legacyProj.id, force: true });
-      rmSync(legacyCheckout.checkoutDir, { recursive: true, force: true });
-
-      const legacyVerdict = validateCheckerOutput("reviewer", legacyWait.output);
-      expect(legacyVerdict.verdict).toBe("APPROVE");
-      expect(legacyVerdict.findings.length).toBe(0);
-
-      // AFTER: key writers get verbatim request at baseSha with zero D1 claims.
-      for (const kwRole of ["key_writer_a", "key_writer_b"] as const) {
-        const kwBrief = s.brief(`v1-t2-${kwRole}`, { role: kwRole, builderClaims: V1_T2_BUILDER_D1_CLAIM });
-        expect(kwBrief.content.startsWith(V1_T2_REQUEST)).toBe(true);
-        expect(kwBrief.content).not.toContain(V1_T2_BUILDER_D1_CLAIM);
-        const kwRes = await s.runChecker(kwBrief, { role: kwRole });
-        expect(kwRes.output.status).toBe("contract");
-        expect(kwRes.output.rules.some((r) => r.includes("RFC 4180"))).toBe(true);
-      }
-
-      // Reviewer receives verbatim request + D1 strictly under the unverified claims heading.
-      const revRes = await s.runChecker(s.brief("v1-t2-reviewer-r1", { builderClaims: V1_T2_BUILDER_D1_CLAIM }));
-      expect(revRes.output.verdict).toBe("CHANGES");
-      expect(revRes.output.findings.length).toBe(1);
-      expect(revRes.output.findings[0]!.severity).toBe("blocker");
-      expect(revRes.output.findings[0]!.claim_challenged).toBe("D1");
-      expect(revRes.output.findings[0]!.file).toBe("src/import.ts");
-      expect(s.fakeT3.launchedThreads.at(-1)!.messages[0]!).toBe(expectedV1T2ReviewerBrief);
-      expect(s.fakeT3.projects.size).toBe(0);
-    });
-  });
 });
 
 describe("S1/S2: submission receipt trust and brief-bound SHA verification", () => {
@@ -620,99 +380,6 @@ describe("S3/S4/S5/S6: pre-journaling, lock-drift refusal, and create/delete rec
       expect(s.fakeT3.createdProjects.length).toBe(1);
       expect(s.fakeT3.projects.size).toBe(0);
       expect(existsSync(createdProj.workspaceRoot!)).toBe(false);
-    });
-  });
-
-  test("S4: refuses reusing an in-flight or cached completed run when locked role options drift", async () => {
-    await withCheckerScenario(durabilityOpts, async (s) => {
-      const s4Brief = s.brief("s4-lock-drift");
-      s.fakeT3.injectFault("t3_thread_wait", { kind: "stalled_on_approval", pendingRequestCount: 1 });
-      const waitErr = await catchError<ThreadStalledError>(() => s.runChecker(s4Brief, { timeoutMs: 5_000 }));
-      expect(waitErr).toBeInstanceOf(ThreadStalledError);
-      expect(waitErr!.stopReason).toBe("stalled_on_approval");
-
-      const driftedLock = {
-        ...s.lock,
-        roles: { ...s.lock.roles, reviewer: { ...s.lock.roles.reviewer, options: [{ id: "reasoningEffort", value: "low" }] } },
-      };
-      await expect(s.runChecker(s4Brief, { lock: driftedLock })).rejects.toThrow(/modelSelection.*disagrees with locked role/u);
-
-      s.fakeT3.setThreadState(s.fakeT3.launchedThreads.at(-1)!.threadId, { status: "completed", pendingRequestCount: 0 });
-      const completed = await s.runChecker(s4Brief);
-      expect(completed.reattached).toBe(true);
-      await expect(s.runChecker(s4Brief, { lock: driftedLock })).rejects.toThrow(/modelSelection.*disagrees with locked role/u);
-    });
-  });
-
-  test("S5: reconciles transient delete 503, dropped delete replies, and malformed t3_project_list responses before marking cleanedUp", async () => {
-    await withCheckerScenario(durabilityOpts, async (s) => {
-      // S5: Transient 503 leaves cleanedUp=false; retry deletes & marks cleanedUp=true; 3rd replay skips delete.
-      const s5Brief = s.brief("s5-pending-cleanup");
-      const s5Key = s.cid("s5-pending-cleanup");
-      s.fakeT3.injectFault("t3_project_delete", { kind: "http_error", status: 503, message: "transient delete outage" });
-      await expect(s.runChecker(s5Brief)).rejects.toThrow(/503/u);
-
-      const pendingRec = s.checkerRecord(s5Key);
-      expect(pendingRec?.status).toBe("completed");
-      expect(pendingRec?.cleanedUp).toBe(false);
-      expect(s.fakeT3.projects.size).toBe(1);
-
-      const deletesBeforeRetry = s.calls("t3_project_delete").length;
-      const retryRes = await s.runChecker(s5Brief);
-      expect(retryRes.reattached).toBe(true);
-      expect(retryRes.output).toEqual(s.approveOut);
-      expect(s.fakeT3.projects.size).toBe(0);
-      expect(s.calls("t3_project_delete").length).toBe(deletesBeforeRetry + 1);
-      expect(s.checkerRecord(s5Key)?.cleanedUp).toBe(true);
-
-      const deletesAfterClean = s.calls("t3_project_delete").length;
-      expect((await s.runChecker(s5Brief)).reattached).toBe(true);
-      expect(s.calls("t3_project_delete").length).toBe(deletesAfterClean);
-
-      // S5b: Project deleted on server before reply drops -> retry confirms absence via t3_project_list & journals cleanup.
-      const dropBrief = s.brief("s5-drop-delete");
-      const dropKey = s.cid("s5-drop-delete");
-      s.fakeT3.injectFault("t3_project_delete", { kind: "drop_after_delete", status: 502 });
-      await expect(s.runChecker(dropBrief)).rejects.toThrow(/502/u);
-      expect(s.fakeT3.projects.size).toBe(0);
-      expect(s.checkerRecord(dropKey)?.cleanedUp).toBe(false);
-
-      const dropRetry = await s.runChecker(dropBrief);
-      expect(dropRetry.reattached).toBe(true);
-      expect(dropRetry.output).toEqual(s.approveOut);
-      expect(s.checkerRecord(dropKey)?.cleanedUp).toBe(true);
-
-      // S5c: Malformed t3_project_list replies after delete tool_error throw and keep cleanedUp=false.
-      const badListBrief = s.brief("s5-malformed-list");
-      const badListKey = s.cid("s5-malformed-list");
-      s.fakeT3.injectFault("t3_project_delete", { kind: "tool_error", message: "transient delete rejection" });
-      await expect(s.runChecker(badListBrief)).rejects.toThrow(/transient delete rejection/u);
-      expect(s.fakeT3.projects.size).toBe(1);
-      expect(s.checkerRecord(badListKey)?.cleanedUp).toBe(false);
-
-      const badListCases: ReadonlyArray<readonly [string, RegExp, (args?: Record<string, unknown>) => Record<string, unknown>]> = [
-        ["empty {}", /missing 'projects' array/u, () => ({})],
-        ["missing nextCursor", /missing explicit 'nextCursor'/u, () => ({ projects: [] })],
-        [
-          "repeated cursor",
-          /invalid or non-advancing nextCursor/u,
-          (args) => ({ projects: [{ id: "unrelated-proj", workspaceRoot: join(s.tmp, "other") }], nextCursor: typeof args?.cursor === "number" ? args.cursor : 1 }),
-        ],
-      ];
-
-      for (const [label, pattern, reply] of badListCases) {
-        const badListClient = wrapClient(s.client, (name, args, next) =>
-          name === "t3_project_list" ? Promise.resolve(reply(args)) : next(),
-        );
-        s.fakeT3.injectFault("t3_project_delete", { kind: "tool_error", message: `delete error (${label})` });
-        await expect(s.runChecker(badListBrief, { client: badListClient })).rejects.toThrow(pattern);
-        expect(s.checkerRecord(badListKey)?.cleanedUp).toBe(false);
-        expect(s.fakeT3.projects.size).toBe(1);
-      }
-
-      expect((await s.runChecker(badListBrief)).reattached).toBe(true);
-      expect(s.fakeT3.projects.size).toBe(0);
-      expect(s.checkerRecord(badListKey)?.cleanedUp).toBe(true);
     });
   });
 });

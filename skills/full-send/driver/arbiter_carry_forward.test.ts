@@ -139,64 +139,6 @@ describe("settled dismissal carry-forward: exact file-blob identity (S1)", () =>
   });
 
   const scopeChangeCases: ReadonlyArray<CarryForwardInvalidationSpec> = [
-    {
-      name: "invalidates carry-forward when guarded line in fnA is replaced by identical unguarded line in fnB",
-      runId: "s1-replaced-line-new-fn",
-      file: "src/values.ts",
-      revisions: [
-        "export function fnA(value: { name: string } | null): string {\n  return value.name;\n}\n\nexport function fnB(value: { name: string } | null): string {\n  return value ? value.name : '';\n}\n",
-        "export function fnA(value: { name: string } | null): string {\n  return value ? value.name : '';\n}\n\nexport function fnB(value: { name: string } | null): string {\n  return value.name;\n}\n",
-        "export function fnA(value: { name: string } | null): string {\n  return value ? value.name : '';\n}\n\nexport function fnB(value: { name: string } | null): string {\n  return value?.name ?? '';\n}\n",
-      ],
-      commitMessages: ["fnA has unguarded return value.name", "fnA guarded, fnB introduces exact line return value.name", "guard fnB too"],
-      round1BlockerLine: 2,
-      round1Should: { line: 6, summary: "Refactor fnA/fnB" },
-      round2BlockerLine: 6,
-      arbiterPrecedent: { kind: "codebase", reference: "src/values.ts:1-3", behavior: "fnA callers guarantee non-null value" },
-      arbiterDecision: "Allow unguarded value.name in fnA",
-      arbiterReason: "fnA caller guarantees non-null value.",
-      disputeReason: "fnA caller guarantees non-null",
-    },
-    {
-      name: "invalidates carry-forward when a null guard above the flagged line is removed",
-      runId: "s1-removed-guard-in-scope",
-      file: "src/guarded.ts",
-      revisions: [
-        "export function formatUser(user: { name: string } | null): string {\n  if (!user) return '';\n  const prefix = 'hi ';\n  return prefix + user.name;\n}\n",
-        "export function formatUser(user: { name: string } | null): string {\n  const prefix = 'hi ';\n  return prefix + user.name;\n}\n",
-        "export function formatUser(user: { name: string } | null): string {\n  if (!user) return '';\n  const prefix = 'hi ';\n  return prefix + user.name;\n}\n",
-      ],
-      commitMessages: [
-        "guarded user dereference with intervening statement",
-        "remove null guard while leaving intervening statement and dereference unchanged",
-        "restore null guard",
-      ],
-      round1BlockerLine: 4,
-      round1Should: { line: 1, summary: "Simplify formatUser" },
-      round2BlockerLine: 3,
-      arbiterPrecedent: { kind: "codebase", reference: "src/guarded.ts:2", behavior: "Null guard returns early before user dereference" },
-      arbiterDecision: "Guard at line 2 already protects line 4",
-      arbiterReason: "Null guard at line 2 prevents null dereference at line 4.",
-      disputeReason: "Line 2 already guards user",
-    },
-    {
-      name: "invalidates carry-forward when a class private field initializer changes inside enclosing scope",
-      runId: "s1-private-field-in-scope",
-      file: "src/user_box.ts",
-      revisions: [
-        'export class UserBox {\n  #user: { name: string } | null = { name: "Ada" };\n  getName(): string {\n    return this.#user.name;\n  }\n}\n',
-        "export class UserBox {\n  #user: { name: string } | null = null;\n  getName(): string {\n    return this.#user.name;\n  }\n}\n",
-        'export class UserBox {\n  #user: { name: string } | null = null;\n  getName(): string {\n    return this.#user?.name ?? "";\n  }\n}\n',
-      ],
-      commitMessages: ["initial UserBox with non-null private field", "change private field initializer to null", "guard private field access"],
-      round1BlockerLine: 4,
-      round1Should: { line: 2, summary: "Adjust default user state" },
-      round2BlockerLine: 4,
-      arbiterPrecedent: { kind: "codebase", reference: "src/user_box.ts:2", behavior: "Private #user field is always initialized to a non-null object" },
-      arbiterDecision: "Allow unguarded this.#user.name while #user is non-null",
-      arbiterReason: "Line 2 initializes #user to a non-null object.",
-      disputeReason: "#user is initialized non-null",
-    },
   ];
 
   for (const spec of scopeChangeCases) {

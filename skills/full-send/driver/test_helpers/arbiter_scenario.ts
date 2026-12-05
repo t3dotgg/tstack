@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync,  rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runArbiter } from "../arbiter.ts";
@@ -30,47 +30,6 @@ export const LEGACY_MEMMGR_PRECEDENT: ArbiterPrecedentCitation = {
 };
 export const LEGACY_MEMMGR_PRECEDENT_TEXT =
   "codebase (src/legacy_memmgr.ts:16-24): LegacyMemMgr.resize copies live contents up to min(old_size, new_size) and deletes the old source block";
-
-export const POSIX_REALLOC_PRECEDENT: ArbiterPrecedentCitation = {
-  kind: "standard",
-  reference: "POSIX realloc",
-  behavior: "Returns null and leaves the original source block intact when a nonzero resize fails to allocate",
-};
-export const POSIX_FAILED_RESIZE_DECISION =
-  "Preserve the original source block unchanged when a nonzero resize fails to allocate";
-
-function buildFailingResizeMemmgr(fixed: boolean): string {
-  const resizeBody = fixed
-    ? "    if (!source || newSize <= 0 || newSize > this.maxCapacity) return null;\n    const resized = Array.from({ length: newSize }, (_, idx) => (idx < source.length ? source[idx]! : 0));\n    this.blocks.delete(handle);"
-    : "    if (!source) return null;\n    this.blocks.delete(handle);\n    if (newSize > this.maxCapacity) return null;\n    const resized = Array.from({ length: newSize }, (_, idx) => (idx < source.length ? source[idx]! : 0));";
-  return `export class MemMgr {
-  private nextHandle = 1;
-  private readonly blocks = new Map<number, number[]>();
-  constructor(private readonly maxCapacity: number) {}
-
-  alloc(initial: ReadonlyArray<number>): number {
-    const handle = this.nextHandle++;
-    this.blocks.set(handle, [...initial]);
-    return handle;
-  }
-
-  read(handle: number): ReadonlyArray<number> | undefined {
-    return this.blocks.get(handle);
-  }
-
-  resize(handle: number, newSize: number): number | null {
-    const source = this.blocks.get(handle);
-${resizeBody}
-    const next = this.nextHandle++;
-    this.blocks.set(next, resized);
-    return next;
-  }
-}
-`;
-}
-
-export const BUGGY_FAILING_RESIZE_MEMMGR = buildFailingResizeMemmgr(false);
-export const FIXED_FAILING_RESIZE_MEMMGR = buildFailingResizeMemmgr(true);
 
 const LEGACY_MEMMGR_SOURCE = `// Legacy reference memmgr implementation
 export class LegacyMemMgr {
@@ -182,9 +141,6 @@ export function makeFinding(overrides: Partial<ReviewerFinding> = {}): ReviewerF
   };
 }
 
-export const makeFailedNonzeroResizeBlocker = (id = "B1", line = 19): ReviewerFinding =>
-  makeFinding({ id, line, summary: "Failed nonzero resize frees source block instead of preserving it" });
-
 export function makeArbiterOutput(overrides: Partial<ArbiterOutput> = {}): ArbiterOutput {
   return {
     ruling: "dismiss",
@@ -212,14 +168,6 @@ export const disputeReply = (findingId: string, reason: string, extraFixIds: Rea
     ...extraFixIds.map((id) => ({ finding_id: id, action: "fix", reason: "" })),
   ],
 });
-
-export function readRawJournalLines(journalPath: string) {
-  const lines = readFileSync(journalPath, "utf8").trimEnd().split("\n");
-  return {
-    lines,
-    entries: lines.map((line, index) => ({ index, entry: JSON.parse(line) as { type: string; seq: number; payload: Record<string, unknown> } })),
-  };
-}
 
 export function appendArbiterRulingEntry(
   journalPath: string,

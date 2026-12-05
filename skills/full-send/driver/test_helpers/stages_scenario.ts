@@ -74,7 +74,6 @@ const makeFinding = (
 
 export const makeBlocker = (id: string, summary = "Multiline quoted field is split prematurely") => makeFinding("blocker", id, summary, 1);
 export const makeShould = (id: string, summary = "Consider streaming large files") => makeFinding("should", id, summary, 2);
-export const makeNit = (id: string, summary = "Rename temp var") => makeFinding("nit", id, summary, null);
 
 export const makeChanges = (base: string, head: string, findings: ReadonlyArray<ReviewerFinding>): ReviewerOutput => ({
   verdict: "CHANGES", reviewed_base: base, reviewed_head: head, findings: [...findings],
@@ -105,10 +104,6 @@ export const makeContractSpec = (
   status: "contract" as const, oracle_command: null, rules: ["R1"], reason: "Deterministic contract.",
   grade_mode: "oracle-grade" as const, entry_point, base_runner: null, public_fixtures: [...public_fixtures],
   ...overrides,
-});
-
-export const makeArbiterNullRuling = (ruling: "ambiguous" | "no_contract", reason: string) => ({
-  ruling, grade_mode: null, entry_point: null, rules: [] as string[], public_fixtures: [] as unknown[], base_runner: null, reason,
 });
 
 export const makeOracleArtifact = (oracle_source: string, input_gen_source: string, reason = "phase 4b artifact") => ({
@@ -218,16 +213,6 @@ export const sha256Hex = (text: string) => createHash("sha256").update(text, "ut
 
 export const extractProposalBlock = (msg: string, label: "A" | "B") =>
   msg.match(new RegExp(`#### Proposal ${label}\\n\`\`\`json\\n([\\s\\S]*?)\\n\`\`\``, "u"));
-
-export const projectLaunches = (threads: ReadonlyArray<FakeThreadRecord>) =>
-  threads.map((t) => ({
-    clientRequestId: t.clientRequestId,
-    provider: typeof t.modelSelection?.provider === "string" ? t.modelSelection.provider : undefined,
-    model: typeof t.modelSelection?.model === "string" ? t.modelSelection.model : undefined,
-  }));
-
-export const sortByCid = <T extends { readonly clientRequestId?: string }>(list: ReadonlyArray<T>): T[] =>
-  [...list].sort((a, b) => String(a.clientRequestId).localeCompare(String(b.clientRequestId)));
 
 export interface StageHarnessOptions {
   readonly requestText?: string;

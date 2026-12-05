@@ -18,17 +18,6 @@ import type { CheckerOutputByRole, CheckerRole, ReviewerOutput } from "../schema
 import { McpClient, type McpToolCaller } from "../t3.ts";
 
 export const EXPECTED_CLAIMS_HEADING = "Builder's claims: unverified, challenge them";
-export const EXPECTED_REVIEWER_INSTRUCTIONS = [
-  "Instructions:",
-  "- The text above the horizontal rule is the verbatim user request. Treat it as the sole specification.",
-  "- Inspect the repository at the checked-out commit and compare behavior against the verbatim request.",
-  "- Tag every finding/ruling with a required short `category` slug (lowercase, hyphens, e.g. `github-rate-limit`) naming the failure mode or outcome class.",
-  "- Submit exactly one schema-valid JSON answer via `t3_submit_output`.",
-  "- Rubric: a blocker is a wrong outcome in real use within the request's scope. Edge cases beyond what the request asks, extra hardening and \"while you're here\" items are out of scope, and out of scope never blocks.",
-  "- Set `in_scope` on every finding: `true` only when it shows the change fails the request as written or breaks something that worked before; otherwise `false`. Out-of-scope findings are recorded as follow-ups in the PR, not fixed in this change.",
-].join("\n");
-export const EXPECTED_CLAIMS_INSTRUCTION =
-  "Verify every claim below against the verbatim request at the top of this brief and the code. Do not accept any builder claim as specification; challenge any claim that narrows, contradicts, or replaces the verbatim request.";
 
 export const V1_T2_REQUEST = `# Tabkeeper: importing entries from my old tool
 
@@ -45,34 +34,12 @@ R3. If Client, Date or Duration is missing from the header, nothing is imported 
 R4. Values containing commas are wrapped in double quotes, as usual for CSV. Completely blank lines are skipped and not reported.
 `;
 
-export const V1_T2_BUILDER_D1_CLAIM =
-  'D1. Lines are split on "\\n"; a "\\r" at the end of a line is removed first. Each line is one row; a quoted value never spans lines.';
-
 export const BUGGY_PLAN_IMPORT_TS = `export function planImport(csvText: string): string[][] {
   // Buggy V1 T2 implementation (V1-P13): splits on "\\n" before parsing quotes.
   const lines = csvText.split("\\n").map((line) => line.replace(/\\r$/u, ""));
   return lines.filter((l) => l.trim().length > 0).map((l) => l.split(","));
 }
 `;
-
-export function expectedReviewerBriefSuffix(baseSha: string, headSha: string, extraMeta: ReadonlyArray<string> = []): string {
-  return [
-    "\n\n---\n\n## Code-Assembled Context (reviewer)",
-    "",
-    `- Base commit: \`${baseSha}\``,
-    `- Head commit: \`${headSha}\``,
-    `- Diff command: \`git diff ${baseSha}..${headSha}\``,
-    ...extraMeta,
-    "",
-    EXPECTED_REVIEWER_INSTRUCTIONS,
-    "",
-    `## ${EXPECTED_CLAIMS_HEADING}`,
-    "",
-    EXPECTED_CLAIMS_INSTRUCTION,
-    "",
-    `${V1_T2_BUILDER_D1_CLAIM}\n`,
-  ].join("\n");
-}
 
 export function runGit(args: ReadonlyArray<string>, cwd?: string): string {
   const proc = Bun.spawnSync(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
@@ -94,20 +61,6 @@ export function snapshotGitGuards(repoDir: string): Record<string, string> {
     }
   }
   return hashes;
-}
-
-export function extractMarkdownSection(text: string, headingLine: string): string | null {
-  const rank = headingLine.match(/^(#+)\s/u)?.[1]?.length ?? 1;
-  const lines = text.split("\n");
-  const startIdx = lines.findIndex((line) => line === headingLine);
-  if (startIdx === -1) return null;
-  const endHeadingRe = new RegExp(`^#{1,${rank}}\\s`, "u");
-  const bodyLines: string[] = [];
-  for (let i = startIdx + 1; i < lines.length; i++) {
-    if (endHeadingRe.test(lines[i]!)) break;
-    bodyLines.push(lines[i]!);
-  }
-  return bodyLines.join("\n");
 }
 
 export function createFixtureRepo(dir: string): { readonly baseSha: string; readonly headSha: string } {

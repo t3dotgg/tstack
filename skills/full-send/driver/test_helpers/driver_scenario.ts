@@ -11,7 +11,7 @@ import {
   isPidAlive,
   isRunLockHeld,
   JOURNAL_SCHEMA_VERSION,
-  parseJournalFile,
+  
   readWorkerMeta,
   replayJournal,
   resolveRunPaths,
@@ -110,12 +110,6 @@ sys.stderr.write(f"unsupported fake-gh args: {args}\\n"); sys.exit(2)
 
 export function readGhCreateCalls(ghDbPath: string): number {
   return existsSync(ghDbPath) ? (JSON.parse(readFileSync(ghDbPath, "utf8")) as { create_calls: number }).create_calls : 0;
-}
-
-export function appendFakeGhIssue(ghDbPath: string, issue: Record<string, unknown>): void {
-  const db = JSON.parse(readFileSync(ghDbPath, "utf8")) as { next_number: number; create_calls: number; issues: Array<Record<string, unknown>> };
-  db.issues.push(issue);
-  writeFileSync(ghDbPath, JSON.stringify(db));
 }
 
 export function createPipelineCheckpointWorkerScript(dir: string): string {
@@ -231,24 +225,6 @@ export async function runCliAsync(args: ReadonlyArray<string>, env: Record<strin
   return { pid: proc.pid, exitCode, stdout, stderr };
 }
 
-export function readJournalTriples(journalPath: string): Array<string> {
-  return parseJournalFile(journalPath).entries.map((e) => `${e.type}:${e.stage}:${e.transitionId}`);
-}
-
-export function earlyStageTriples(runId: string, pid: number): Array<string> {
-  return [
-    `run_created:intake:${runId}:init`,
-    `worker_started:intake:${runId}:worker:${pid}`,
-    `transition_started:intake:${runId}:intake:1`,
-    `transition_completed:intake:${runId}:intake:1`,
-    `transition_started:issue:${runId}:issue:1`,
-    `transition_progress:issue:${runId}:issue:1`,
-    `transition_progress:issue:${runId}:issue:1`,
-    `transition_completed:issue:${runId}:issue:1`,
-    `transition_started:preflight:${runId}:preflight:1`,
-  ];
-}
-
 export function noContractOutput(reason: string) {
   return { status: "no_contract", grade_mode: null, entry_point: null, oracle_command: null, base_runner: null, rules: [], public_fixtures: [], reason };
 }
@@ -304,51 +280,6 @@ export function injectBuilderWaitingFault(fakeT3: FakeT3Server): void {
       if (bt && args.threadId === bt.threadId) fakeT3.setThreadState(bt.threadId, { status: "waiting", pendingRequestCount: 1 });
     },
   });
-}
-
-export function makeCompletePipelineStubOpts(
-  headSha: string,
-  fakeGh: string,
-  opts: { branch?: string; prNumber?: number; mergeCommitSha?: string; includeBuildRunner?: boolean; onMerge?: () => void } = {},
-) {
-  const branch = opts.branch ?? "feat/dl1-recovery";
-  const prNumber = opts.prNumber ?? 77;
-  const mergeSha = opts.mergeCommitSha ?? "a".repeat(40);
-  let prCreated = 0;
-  const pr = {
-    number: prNumber, url: `https://github.com/${TEST_REPO_SLUG}/pull/${prNumber}`,
-    state: "OPEN" as "OPEN" | "MERGED", headSha, headRefName: branch, baseRefName: "main",
-    headRepoOwner: "BrettHamlin", headRepoName: "tstack", body: "", mergeCommitSha: undefined as string | undefined,
-  };
-  return {
-    issueFiler: new GhIssueFiler({ ghBin: fakeGh }),
-    prClient: {
-      findExistingPr: async () => (prCreated > 0 ? { ...pr } : null),
-      createPr: async (input: { body: string }) => { prCreated += 1; pr.body = input.body; return { ...pr }; },
-      updatePr: async (input: { body: string }) => { pr.body = input.body; return { ...pr }; },
-      getPr: async () => ({ ...pr }),
-      getCheckRuns: async () => ({
-        headSha, state: "green" as const,
-        checks: [{ name: "gate", status: "COMPLETED", conclusion: "SUCCESS" }],
-        failingChecks: [], summary: "All 1 check(s) green.",
-      }),
-    },
-    mergeRunner: {
-      mergePr: async () => {
-        opts.onMerge?.();
-        pr.state = "MERGED";
-        pr.mergeCommitSha = mergeSha;
-        return { merged: true, mergeCommitSha: mergeSha, method: "merge" as const, alreadyMerged: false };
-      },
-    },
-    fetchBase: () => ({ attempted: false, ok: true, detail: "stub" }),
-    gateRecorder: { recordAll: () => ["proof", "answer-key", "sweep", "integrity", "review"] },
-    pushBranch: () => undefined,
-    ...(opts.includeBuildRunner !== false ? { buildRunner: () => ({ headSha, branch, baseBranch: "main" }) } : {}),
-    proofRunner: () => ({ passed: true, commands: ["true"], summary: "ok" }),
-    integrityScanner: () => ({ flags: [] }),
-    ciPollIntervalMs: 0,
-  };
 }
 
 export function seedRawRunJournal(opts: {

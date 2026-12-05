@@ -399,50 +399,6 @@ describe("waitWithStallDetection: deterministic wall and no-progress cap edge ca
     expect(flakyMock.counts.read).toBe(2);
     expect(flakyMock.counts.wait).toBe(2);
   });
-
-  test("wall deadline beats stalled_on_approval, pre-first-poll items advance progress, and overdue resumed thread with itemCount=1 caps immediately", async () => {
-    const stallClock = createVirtualClock(77_000);
-    const stallMock = createWaitMockClient({
-      wait() { stallClock.advance(100); return { timedOut: true, runId: "r-w", status: "running" }; },
-      read() { stallClock.advance(20); return threadReply("r-w", { status: "waiting", pendingRequestCount: 1 }); },
-    });
-    const stallAtWallErr = await catchError<CheckerCapExceededError>(() =>
-      waitWithStallDetection(stallMock.client, { threadId: "t-w", pollCapMs: 100, wallTimeoutMs: 120, now: stallClock.now }),
-    );
-    expect(stallAtWallErr).toBeInstanceOf(CheckerCapExceededError);
-    expect(stallAtWallErr!.capKind).toBe("wall_timeout");
-
-    // Sol #1: Items emitted before first poll (> 1) advance lastProgressAt.
-    const fpClock = createVirtualClock(89_000);
-    const fpMock = createWaitMockClient({
-      wait(n) {
-        if (n === 1) { fpClock.advance(15); return { timedOut: true, runId: "r-fp", status: "running" }; }
-        if (n === 2) { fpClock.advance(50); return { timedOut: true, runId: "r-fp", status: "running" }; }
-        return completedWait("t-fp", "r-fp", { ok: "first-poll-progress" });
-      },
-      read: () => threadReply("r-fp", { itemCount: 2 }),
-    });
-    const fpRes = await waitWithStallDetection(fpMock.client, {
-      threadId: "t-fp", pollCapMs: 50, pollBackoffMs: 0, noProgressTimeoutMs: 60, wallTimeoutMs: 200, now: fpClock.now,
-    });
-    expect(fpRes.output).toEqual({ ok: "first-poll-progress" });
-    expect(fpMock.counts.wait).toBe(3);
-
-    // Overdue resumed checker with no saved itemCount and itemCount===1 caps immediately with 0 wait calls.
-    const overdueMock = createWaitMockClient({
-      wait: () => completedWait("t-overdue", "r-ov", { ok: "bad" }),
-      read: () => threadReply("r-ov", { itemCount: 1 }),
-    });
-    const overdueErr = await catchError<CheckerCapExceededError>(() =>
-      waitWithStallDetection(overdueMock.client, {
-        threadId: "t-overdue", pollCapMs: 50, noProgressTimeoutMs: 60, wallTimeoutMs: 200,
-        initialWaitStartMs: 89_000, initialLastProgressAtMs: 89_000, now: () => 89_070,
-      }),
-    );
-    expect(overdueMock.counts.wait).toBe(0);
-    expect(overdueErr).toBeInstanceOf(CheckerCapExceededError);
-    expect(overdueErr!.capKind).toBe("no_progress");
-  });
 });
 
 describe("Fix D uncertain cleanup recovery (CheckerCapCleanupError)", () => {

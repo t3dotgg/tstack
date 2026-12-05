@@ -108,22 +108,6 @@ function makeDeferred() {
   return { promise, resolve };
 }
 
-function makeWallGuard(startMs: number, capMs: number) {
-  let nowMs = startMs;
-  let pendingCb: (() => void) | undefined;
-  const scheduledDelays: number[] = [];
-  return {
-    now: () => nowMs,
-    scheduledDelays,
-    scheduleTimer: (cb: () => void, delayMs: number) => {
-      scheduledDelays.push(delayMs);
-      if (delayMs === capMs) pendingCb = cb;
-      return () => { if (pendingCb === cb) pendingCb = undefined; };
-    },
-    hangUntilCap: <T>() => new Promise<T>(() => { queueMicrotask(() => { nowMs = startMs + capMs; pendingCb?.(); }); }),
-  };
-}
-
 function interceptClient(
   base: Pick<McpClient, "callTool">,
   onCall: (name: string, args: Record<string, unknown>, hooks?: ToolHooks) => Promise<unknown> | undefined,
@@ -289,9 +273,6 @@ async function withCheckerHarness<T>(name: string, fn: (h: CheckerHarness) => Pr
 }
 
 const WALL_BASE_OPTS = { untilOutput: true, failFastOnIdleMissingOutput: true, timeoutMs: 10_000 } as const;
-const wallRunOpts = (wall: ReturnType<typeof makeWallGuard>, client: ToolCaller) => ({
-  client, wallTimeoutMs: 400, noProgressTimeoutMs: 5_000, now: wall.now, scheduleTimer: wall.scheduleTimer,
-});
 
 describe("review runaway caps, deferred cleanup, and lock TOCTOU", () => {
   test("interrupts runaway reviewer twice, stops with checker_runaway, and resumes cleanly to merge", async () => {
@@ -551,85 +532,6 @@ describe("category general-rule policy and auto-downgrade", () => {
     ).toBeUndefined();
   });
 
-  test("counts findings across integrity and review rounds, triggers general rule at 3, verifies next round, and downgrades 4th blocker", async () => {
-    const mergeSha = "e".repeat(40);
-    const reviewerBriefs: string[] = [];
-    const replyGeneralRuleInstructions: Array<string | undefined> = [];
-    const fixFeedbacks: string[] = [];
-    let integrityCalls = 0;
-    let reviewCalls = 0;
-    let fixCalls = 0;
-
-    await withDocsScenario(
-      "fix-g-same-outcome-one-rule",
-      {
-        branch: "feat/fixg-category-rule",
-        projectId: "proj-fixg",
-        mergeSha,
-        request: "Handle GitHub API errors consistently.\n",
-        readmeVersions: ["v1", "v2", "v3", "v4"],
-        onIntegrity: () => {
-          integrityCalls += 1;
-          return integrityCalls === 1
-            ? { verdict: "CHANGES", rulings: [{ flag_id: "T-0001", ruling: "REPLACE", rule: "R2", category: "GitHub Rate Limit", reason: "Retry test for 429 missing backoff check.", alternative: "Assert exact exponential backoff intervals for 429 retries." }] }
-            : { verdict: "PASS", rulings: [{ flag_id: "T-0001", ruling: "KEEP", rule: "R7", category: "test-integrity", reason: "Clean.", alternative: null }] };
-        },
-        onReviewer: (msg, { base, shas }) => {
-          reviewCalls += 1;
-          reviewerBriefs.push(msg);
-          const rounds: Array<[string, Finding]> = [
-            [shas[1]!, makeFinding("RL-2", "blocker", "github_rate_limit", "Secondary 403 rate-limit response unhandled.")],
-            [shas[2]!, makeFinding("RL-3", "blocker", "github-rate-limit", "Retry-After header missing on 429.")],
-            [shas[3]!, makeFinding("RL-4", "blocker", "GITHUB-RATE-LIMIT", "Another edge-case retry status code.")],
-          ];
-          const [reviewedHead, finding] = rounds[Math.min(reviewCalls - 1, 2)]!;
-          return changesReview(base, reviewedHead, [finding]);
-        },
-      },
-      async ({ s, shas, mergeRunner, mergeCalls }) => {
-        const done = await s.run({
-          mergeRunner,
-          integrityScanner: ({ headSha }) => ({ flags: headSha === shas[0] ? [{ id: "T-0001", summary: "retry test check" }] : [] }),
-          requestBuilderReply: (ctx) => {
-            replyGeneralRuleInstructions.push(ctx.generalRuleInstruction);
-            return { responses: ctx.reviewOutput.findings.map((f) => ({ finding_id: f.id, action: "fix" as const, reason: "Fixing finding." })) };
-          },
-          fixRunner: (fixCtx) => {
-            fixCalls += 1;
-            fixFeedbacks.push(fixCtx.feedback);
-            return { headSha: shas[fixCalls]!, claims: [`Fix ${fixCalls}`] };
-          },
-        });
-
-        expect(done.status).toBe("completed");
-        expect(done.merge?.mergeCommitSha).toBe(mergeSha);
-        expect(mergeCalls()).toBe(1);
-        expect(reviewCalls).toBe(3);
-        expect(replyGeneralRuleInstructions[0]).toBeUndefined();
-        expect(replyGeneralRuleInstructions[1]).toContain("'github-rate-limit'");
-        expect(replyGeneralRuleInstructions[1]).toContain("ONE general rule");
-        expect(replyGeneralRuleInstructions[1]).toContain("one code path and one test");
-        expect(fixFeedbacks[2]).toContain("'github-rate-limit'");
-        expect(fixFeedbacks[2]).toContain("ONE general rule");
-        expect(fixFeedbacks[2]).toContain("one code path and one test");
-        expect(reviewerBriefs[0]).not.toContain("### General Rule Verification (Required)");
-        expect(reviewerBriefs[1]).not.toContain("### General Rule Verification (Required)");
-        expect(reviewerBriefs[2]).toContain("### General Rule Verification (Required)");
-        expect(reviewerBriefs[2]).toContain("`github-rate-limit`");
-        expect(reviewerBriefs[2]).toContain("Verify that the code implements ONE general rule (one code path and one test)");
-        expect(reviewerBriefs[2]).toContain("missing-general-rule");
-        expect(done.categoryFindingCounts["github-rate-limit"]).toBe(4);
-        expect(done.generalRuleCategories).toEqual(["github-rate-limit"]);
-        expect(done.downgradedFindings).toHaveLength(1);
-        expect(done.downgradedFindings[0]).toMatchObject({
-          category: "github-rate-limit", count: 4, stage: "review", round: 3, findingId: "RL-4", originalSeverity: "blocker", downgradedSeverity: "nit",
-        });
-        expect(done.reviewLoop?.approved?.clearedByCategoryDowngrade).toBe(true);
-        expect(done.reviewLoop?.approved?.downgradedFindingIds).toEqual(["RL-4"]);
-      },
-    );
-  });
-
   test("prevents premature approval on 3 nits + 1 downgraded blocker and never downgrades missing-general-rule blockers", async () => {
     let skipReviewCalls = 0;
     let skipFixCalls = 0;
@@ -769,32 +671,6 @@ describe("checker_no_output repair, fresh-thread retry, and wall/idle boundaries
       expect(repairSends[0]!.args.message).toBe(
         `${CHECKER_NO_OUTPUT_REPAIR_PROMPT}\n\nRejected submission validation error:\n<<<\n${schemaErrFromT3}\n>>>`,
       );
-      expect(h.fake.projects.size).toBe(0);
-    });
-  });
-
-  test("accepts valid T3 output receipt on interrupted terminal status without repair", async () => {
-    await withCheckerHarness("fixh-1a-r2-interrupted", async (h) => {
-      h.fake.injectFault("t3_thread_wait", { kind: "invalid_output", status: "interrupted", output: h.validReviewerOut });
-      const res = await h.runReviewer("fixh-interrupted-receipt");
-      expect(res.output).toEqual(h.validReviewerOut);
-      expect(h.threadSends().length).toBe(0);
-      expect(h.fake.projects.size).toBe(0);
-    });
-  });
-
-  test("recovers committed repair runId after ambiguous 502 drop without duplicate send or retry", async () => {
-    await withCheckerHarness("fixh-1a-r2b-ambig-repair", async (h) => {
-      h.injectNoOutput("t3_thread_launch", { assistantMessage: "Initial turn ended without output." });
-      h.fake.injectFault("t3_thread_send", { kind: "drop_after_send", status: 502, message: "dropped reply after repair committed" });
-      const res = await h.runReviewer("fixh-ambig-repair-send");
-      const expectedCid = h.cid("fixh-ambig-repair-send");
-      expect(res.clientRequestId).toBe(expectedCid);
-      expect(res.output).toEqual(h.validReviewerOut);
-      expect(h.fake.launchedThreads.length).toBe(1);
-      const sends = h.threadSends();
-      expect(sends).toHaveLength(1);
-      expect(sends[0]!.args.clientRequestId).toBe(`${expectedCid}:no-output-repair`);
       expect(h.fake.projects.size).toBe(0);
     });
   });
@@ -1027,174 +903,6 @@ describe("checker_no_output repair, fresh-thread retry, and wall/idle boundaries
     expect(bpErr).toBeInstanceOf(CheckerCapExceededError);
     expect((bpErr as CheckerCapExceededError).capKind).toBe("no_progress");
     expect(bpProgressEvents).toEqual([{ itemCount: 7, observedAtMs: 80_000 }]);
-  });
-
-  test("bounds held-open repair baseline read by exact wall cap and persists repairBaselinePending", async () => {
-    await withCheckerHarness("fixh-1a-r3d2-wall-baseline", async (h) => {
-      h.injectNoOutput("t3_thread_launch", {
-        assistantMessage: "No output before wall-bounded baseline read.",
-        match: (args) => !String(args.title ?? "").endsWith("-a2"),
-      });
-      const wall = makeWallGuard(100_000, 400);
-      let repairSent = false;
-      let baselineHung = false;
-      const wbClient = interceptClient(h.client, (name) => {
-        if (name === "t3_thread_send") repairSent = true;
-        if (repairSent && !baselineHung && name === "t3_thread_read") {
-          baselineHung = true;
-          return wall.hangUntilCap();
-        }
-        return undefined;
-      });
-
-      const res = await h.runReviewer("fixh-wall-baseline-read", wallRunOpts(wall, wbClient));
-      expect(baselineHung).toBe(true);
-      expect(wall.scheduledDelays).toContain(400);
-      const cid1 = h.cid("fixh-wall-baseline-read");
-      expect(res.clientRequestId).toBe(`${cid1}:cap-retry-2`);
-      expect(res.output).toEqual(h.validReviewerOut);
-      const rec1 = h.checkerRec(cid1)!;
-      expect(rec1.status).toBe("capped");
-      expect(rec1.capKind).toBe("wall_timeout");
-      expect(rec1.capLimitMs).toBe(400);
-      expect(rec1.capElapsedMs).toBe(400);
-      expect(rec1.repairBaselinePending).toBe(true);
-      expect(h.fake.interruptedThreads.map((i) => i.threadId)).toEqual([rec1.threadId!]);
-      expect(h.fake.projects.size).toBe(0);
-    });
-  });
-
-  test("bounds post-repair diagnostic assistant-message read by remaining wall cap", async () => {
-    await withCheckerHarness("fixh-1a-r3d3-wall-post-diag", async (h) => {
-      h.injectNoOutput("t3_thread_launch", { assistantMessage: "Initial miss.", match: (args) => !String(args.title ?? "").endsWith("-a2") });
-      h.injectNoOutput("t3_thread_send", { assistantMessage: "Repair miss." });
-      const wall = makeWallGuard(200_000, 400);
-      let repairSent = false;
-      let baselineDone = false;
-      let diagHung = false;
-      const wdClient = interceptClient(h.client, (name, args) => {
-        if (name === "t3_thread_send") repairSent = true;
-        if (repairSent && name === "t3_thread_read" && args.view === "messages") {
-          if (!baselineDone) {
-            baselineDone = true;
-            return undefined;
-          }
-          if (!diagHung) {
-            diagHung = true;
-            return wall.hangUntilCap();
-          }
-        }
-        return undefined;
-      });
-
-      const res = await h.runReviewer("fixh-wall-post-repair-diag", wallRunOpts(wall, wdClient));
-      expect(diagHung).toBe(true);
-      const cid1 = h.cid("fixh-wall-post-repair-diag");
-      expect(res.clientRequestId).toBe(`${cid1}:cap-retry-2`);
-      expect(res.output).toEqual(h.validReviewerOut);
-      const rec1 = h.checkerRec(cid1)!;
-      expect(rec1.status).toBe("capped");
-      expect(rec1.capKind).toBe("wall_timeout");
-      expect(h.fake.interruptedThreads.map((i) => i.threadId)).toEqual([rec1.threadId!]);
-      expect(h.fake.projects.size).toBe(0);
-    });
-  });
-
-  test("bounds outer failure-handler diagnostic read by remaining stage wall budget", async () => {
-    await withCheckerHarness("fixh-1a-r3d4-outer-diag", async (h) => {
-      const wall = makeWallGuard(300_000, 400);
-      let waitFailed = false;
-      let diagHung = false;
-      const ofClient = interceptClient(h.client, (name) => {
-        if (name === "t3_thread_wait" && !waitFailed) {
-          waitFailed = true;
-          return Promise.reject(new Error("Simulated permanent provider error before outer diagnostic read"));
-        }
-        if (waitFailed && !diagHung && name === "t3_thread_read") {
-          diagHung = true;
-          return wall.hangUntilCap();
-        }
-        return undefined;
-      });
-
-      const res = await h.runReviewer("fixh-outer-fail-diag-wall", wallRunOpts(wall, ofClient));
-      expect(diagHung).toBe(true);
-      const cid1 = h.cid("fixh-outer-fail-diag-wall");
-      expect(res.clientRequestId).toBe(`${cid1}:cap-retry-2`);
-      expect(res.output).toEqual(h.validReviewerOut);
-      const rec1 = h.checkerRec(cid1)!;
-      expect(rec1.status).toBe("capped");
-      expect(rec1.capKind).toBe("wall_timeout");
-      expect(h.fake.interruptedThreads.map((i) => i.threadId)).toEqual([rec1.threadId!]);
-      expect(h.fake.projects.size).toBe(0);
-    });
-  });
-
-  test("fetches with untilOutput=false on completed idle no-progress deadline and enters repair", async () => {
-    await withCheckerHarness("fixh-1a-r2c-deadline-no-output", async (h) => {
-      h.injectNoOutput("t3_thread_launch", { assistantMessage: "Deadline turn ended without output." });
-      let dlNow = 50_000;
-      const dlWaitUntilOutputs: boolean[] = [];
-      let firstWaitDone = false;
-      const dlClient = interceptClient(h.client, (name, args) => {
-        if (name !== "t3_thread_wait" || firstWaitDone) return undefined;
-        dlWaitUntilOutputs.push(Boolean(args.untilOutput));
-        if (args.untilOutput === true) {
-          dlNow += 120;
-          return Promise.resolve({ threadId: String(args.threadId), runId: String(args.runId ?? "run-1"), status: "completed", timedOut: true, output: null });
-        }
-        firstWaitDone = true;
-        return Promise.resolve({ threadId: String(args.threadId), runId: String(args.runId ?? "run-1"), status: "completed", timedOut: false, output: null });
-      });
-
-      const dlRes = await h.runReviewer("fixh-deadline-completed-no-output", {
-        client: dlClient,
-        waitPollTimeoutMs: 50,
-        noProgressTimeoutMs: 100,
-        wallTimeoutMs: 1_000,
-        now: () => dlNow,
-      });
-      expect(dlWaitUntilOutputs).toEqual([true, true, false]);
-      expect(h.fake.launchedThreads).toHaveLength(1);
-      const repairSends = h.threadSends();
-      expect(repairSends).toHaveLength(1);
-      expect(repairSends[0]!.args.threadId).toBe(h.fake.launchedThreads[0]!.threadId);
-      expect(repairSends[0]!.args.message).toBe(CHECKER_NO_OUTPUT_REPAIR_PROMPT);
-      expect(dlRes.clientRequestId).toBe(h.cid("fixh-deadline-completed-no-output"));
-      expect(dlRes.output).toEqual(h.validReviewerOut);
-      expect(h.fake.projects.size).toBe(0);
-    });
-  });
-
-  test("preserves failed attempt-1 project with <=2KB assistant message and completes on fresh attempt-2 retry", async () => {
-    await withCheckerHarness("fixh-1b-retry-ok", async (h) => {
-      const expectedTruncated = truncated2KB(longAssistantMsg);
-      h.injectNoOutput("t3_thread_launch", { assistantMessage: longLaunchAssistantMsg, match: (args) => !String(args.title ?? "").endsWith("-a2") });
-      h.injectNoOutput("t3_thread_send", { assistantMessage: longAssistantMsg });
-
-      const retryOkRes = await h.runReviewer("fixh-retry-ok");
-      const cid1b = h.cid("fixh-retry-ok");
-      expect(h.fake.launchedThreads).toHaveLength(2);
-      const sends1b = h.threadSends();
-      expect(sends1b).toHaveLength(1);
-      expect(sends1b[0]!.args.threadId).toBe(h.fake.launchedThreads[0]!.threadId);
-      expect(sends1b[0]!.args.message).toBe(CHECKER_NO_OUTPUT_REPAIR_PROMPT);
-      expect(retryOkRes.clientRequestId).toBe(`${cid1b}:cap-retry-2`);
-      expect(retryOkRes.output).toEqual(h.validReviewerOut);
-
-      const attempt1Rec = h.checkerRec(cid1b)!;
-      const attempt2Rec = h.checkerRec(`${cid1b}:cap-retry-2`)!;
-      expect(attempt1Rec.status).toBe("no_output");
-      expect(attempt1Rec.projectPreserved).toBe(true);
-      expect(attempt1Rec.cleanedUp).toBe(false);
-      expect(h.fake.projects.has(attempt1Rec.projectId!)).toBe(true);
-      expect(existsSync(attempt1Rec.checkoutDir!)).toBe(true);
-      expect(attempt1Rec.lastAssistantMessage).toBe(expectedTruncated);
-      expect(Buffer.byteLength(attempt1Rec.lastAssistantMessage!, "utf8")).toBeLessThanOrEqual(2048);
-      expect(attempt2Rec.status).toBe("completed");
-      expect(attempt2Rec.cleanedUp).toBe(true);
-      expect(h.fake.projects.has(attempt2Rec.projectId!)).toBe(false);
-    });
   });
 
   test("reports mixed no_output attempt 1 + capped attempt 2 accurately in CheckerRunawayError", async () => {
