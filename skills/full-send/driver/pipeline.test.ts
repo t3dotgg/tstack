@@ -6001,7 +6001,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
           expect(prep.state.checkers[cleanedRec.clientRequestId]?.interrupted).toBe(false);
           expect(prep.state.checkers[cleanedRec.clientRequestId]?.cleanedUp).toBe(true);
 
-          // R3 #2 (TOCTOU lock-digest check): swapping lock.json back to matching legacy bytes DURING
+          // R3 #2 (TOCTOU lock-digest check): swapping lock.json back to matching pinned lock bytes DURING
           // preflight's orchestrator_capabilities RPC MUST NOT approve a modified lock that preflight parsed!
           const { defaultLockPath } = await import("./lock.ts");
           const toctouDir = join(caseDir, "state-toctou-lock");
@@ -6070,7 +6070,6 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       validateCheckerOutput,
     } = await import("./schemas.ts");
     const { applyCategoryGeneralRulePolicy } = await import("./journal.ts");
-    const { isVerifiedSettledDismissal } = await import("./arbiter.ts");
     const { loadLockFile } = await import("./lock.ts");
 
     // 1. Schema validation requires a short category slug on reviewer, integrity_judge, and arbiter,
@@ -11766,6 +11765,149 @@ sys.exit(2)
       const enum2 = (rulingsSchema2.items as Record<string, Record<string, Record<string, unknown>>>).properties!.flag_id!.enum as string[];
       expect(enum2).toEqual([expectedEdgeFlagId]);
       expect(enum2).not.toContain(addedFlag!.id);
+
+      // P1 regression: a completed integrity_judge receipt stored under `:cap-retry-2` (after attempt 1
+      // ended with `checker_no_output`) must replay cleanly without launching another judge.
+      const stateDirCapRetry = join(caseDir, "state-cap-retry");
+      const initCapRetry = initializeRun({
+        requestBytes: Buffer.from("Add regression test for 2 + 3 == 5.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/tstack",
+        baseSha,
+        baseBranch: "main",
+        proofCommands: ["true"],
+        projectId: "proj-cap-retry",
+        stateDir: stateDirCapRetry,
+        mcpUrl: fakeT3.mcpUrl,
+        mode: "full",
+      });
+      const retryCidBase = `fullsend:${initCapRetry.runId}:integrity:1:${sha2}`;
+      const retryCid = `${retryCidBase}:cap-retry-2`;
+      const retryBrief = assembleBrief({
+        runDir: initCapRetry.runPaths.runDir,
+        requestPath: initCapRetry.runPaths.requestPath,
+        expectedRequestSha256: initCapRetry.requestSha256,
+        role: "integrity_judge",
+        briefId: `integrity-1-${sha2.slice(0, 12)}`,
+        baseSha,
+        headSha: sha2,
+        findingContext: `Test-integrity scan flags:\n- [${expectedEdgeFlagId}] edge.test.ts:1  [new test file added]`,
+      });
+      appendNextJournalEntry(initCapRetry.runPaths.journalPath, {
+        runId: initCapRetry.runId,
+        type: "build_completed",
+        stage: "build",
+        transitionId: `${initCapRetry.runId}:build:completed`,
+        payload: { headSha: sha2, branch: "feat/fb1-py1", baseBranch: "main" },
+      });
+      appendNextJournalEntry(initCapRetry.runPaths.journalPath, {
+        runId: initCapRetry.runId,
+        type: "proof_recorded",
+        stage: "proof",
+        transitionId: `${initCapRetry.runId}:proof:1`,
+        payload: { attempt: 1, headSha: sha2, passed: true, commands: ["true"], summary: "ok" },
+      });
+      appendNextJournalEntry(initCapRetry.runPaths.journalPath, {
+        runId: initCapRetry.runId,
+        type: "transition_completed",
+        stage: "proof",
+        transitionId: `${initCapRetry.runId}:proof:completed`,
+        payload: { headSha: sha2 },
+      });
+      appendNextJournalEntry(initCapRetry.runPaths.journalPath, {
+        runId: initCapRetry.runId,
+        type: "checker_no_output",
+        stage: "checker",
+        transitionId: `${retryCidBase}:no_output`,
+        payload: {
+          role: "integrity_judge",
+          briefId: retryBrief.briefId,
+          briefSha256: retryBrief.briefSha256,
+          requestSha256: initCapRetry.requestSha256,
+          baseSha,
+          commitSha: sha2,
+          clientRequestId: retryCidBase,
+          modelSelection: { provider: "codex", model: "gpt-6.2-sol", options: [{ id: "reasoningEffort", value: "high" }] },
+          provider: "codex",
+          model: "gpt-6.2-sol",
+          error: "attempt 1 produced no output",
+        },
+      });
+      appendNextJournalEntry(initCapRetry.runPaths.journalPath, {
+        runId: initCapRetry.runId,
+        type: "checker_completed",
+        stage: "checker",
+        transitionId: `${retryCid}:completed`,
+        payload: {
+          role: "integrity_judge",
+          briefId: retryBrief.briefId,
+          briefSha256: retryBrief.briefSha256,
+          requestSha256: initCapRetry.requestSha256,
+          baseSha,
+          commitSha: sha2,
+          clientRequestId: retryCid,
+          modelSelection: { provider: "codex", model: "gpt-6.2-sol", options: [{ id: "reasoningEffort", value: "high" }] },
+          provider: "codex",
+          model: "gpt-6.2-sol",
+          output: {
+            verdict: "PASS",
+            rulings: [
+              {
+                flag_id: expectedEdgeFlagId,
+                ruling: "KEEP",
+                rule: "R7",
+                category: "new-test",
+                reason: "Retry KEEP.",
+                alternative: null,
+              },
+            ],
+          },
+        },
+      });
+      appendNextJournalEntry(initCapRetry.runPaths.journalPath, {
+        runId: initCapRetry.runId,
+        type: "checker_cleaned_up",
+        stage: "checker",
+        transitionId: `${retryCid}:cleaned_up`,
+        payload: {
+          role: "integrity_judge",
+          briefId: retryBrief.briefId,
+          briefSha256: retryBrief.briefSha256,
+          requestSha256: initCapRetry.requestSha256,
+          baseSha,
+          commitSha: sha2,
+          clientRequestId: retryCid,
+        },
+      });
+      const retryDone = await runPipeline(initCapRetry.runId, {
+        stateDir: stateDirCapRetry,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        issueFiler: new InMemoryIssueFiler(),
+        prClient: new FakePrClient(),
+        mergeRunner: {
+          mergePr: async () => ({
+            merged: true,
+            mergeCommitSha: "e".repeat(40),
+            method: "merge" as const,
+            alreadyMerged: false,
+          }),
+        },
+        gateRecorder: { recordAll: () => ["proof", "answer-key", "sweep", "integrity", "review"] },
+        pushBranch: () => undefined,
+        buildRunner: () => ({ headSha: sha2, branch: "feat/fb1-py1", baseBranch: "main" }),
+        proofRunner: () => ({ passed: true, commands: ["true"], summary: "ok" }),
+        integrityScanner: () => ({
+          flags: [{ id: expectedEdgeFlagId, summary: "edge.test.ts:1 [new test file added]" }],
+        }),
+        ciPollIntervalMs: 1,
+      });
+      expect(retryDone.runStopped).toBeUndefined();
+      expect(retryDone.status).toBe("completed");
+      expect(retryDone.integrityRuns.at(-1)?.rulings[0]?.ruling).toBe("KEEP");
+      expect(retryDone.integrityRuns.at(-1)?.rulings[0]?.reason).toBe("Retry KEEP.");
+      // Replay must reuse the completed `:cap-retry-2` journal receipt without launching a 3rd integrity judge.
+      expect(judgeCalls.length).toBe(2);
     } finally {
       fakeT3.stop();
     }
