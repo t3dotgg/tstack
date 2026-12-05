@@ -1005,79 +1005,96 @@ const KEY_ARBITRATION_DEF = makeKeyArbitrationDef();
 function makeKeyOracleArbitrationDef(expectedIds?: ReadonlyArray<string>): OutputSchema<KeyOracleArbitrationOutput> {
   const schemaIds = dedupeNonEmptyIds(expectedIds);
   const expectedSet = expectedIds ? new Set(expectedIds.map((id) => id.trim()).filter(Boolean)) : null;
-  return s.refine<KeyOracleArbitrationOutput>(
-    s.object({
-      rulings: s.array(
-        s.object({
-          id: s.string({ nonEmpty: true, trim: true, ...(schemaIds.length > 0 ? { schemaEnum: schemaIds } : {}) }),
-          choice: s.enum(["pick_a", "pick_b", "ambiguous"] as const),
-          reason: s.string({ nonEmpty: true, trim: true }),
-        }),
-        schemaIds.length > 0 ? { minItems: schemaIds.length, maxItems: schemaIds.length, boundsAfterItems: true } : undefined,
-      ),
-      summary: s.string({ nonEmpty: true, trim: true }),
-    }),
-    (parsed, _raw, _path, errors) => {
-      if (!expectedSet) return;
+  const itemDef = s.object({
+    id: s.string({ nonEmpty: true, trim: true, ...(schemaIds.length > 0 ? { schemaEnum: schemaIds } : {}) }),
+    choice: s.enum(["pick_a", "pick_b", "ambiguous"] as const),
+    reason: s.string({ nonEmpty: true, trim: true }),
+  });
+  const arrayOpts =
+    schemaIds.length > 0 ? { minItems: schemaIds.length, maxItems: schemaIds.length, boundsAfterItems: true } : undefined;
+  const wireDef = s.object({
+    rulings: s.array(itemDef, arrayOpts),
+    summary: s.string({ nonEmpty: true, trim: true }),
+  });
+
+  return {
+    toJsonSchema: () => wireDef.toJsonSchema(),
+    parse: (raw, path, errors) => {
       const seenIds = new Set<string>();
-      for (let i = 0; i < (parsed.rulings?.length ?? 0); i += 1) {
-        const id = parsed.rulings![i]?.id;
-        if (!id) continue;
-        if (!expectedSet.has(id)) {
-          errors.push(`rulings[${i}].id '${id}' is not in the expected disagreement ID set`);
-        } else if (seenIds.has(id)) {
-          errors.push(`duplicate ruling for disagreement id '${id}'`);
+      const checkedItem = s.refine(itemDef, (item, _itemRaw, itemPath, itemErrors) => {
+        if (!expectedSet || !item.id) return;
+        if (!expectedSet.has(item.id)) {
+          itemErrors.push(`${itemPath}.id '${item.id}' is not in the expected disagreement ID set`);
+        } else if (seenIds.has(item.id)) {
+          itemErrors.push(`duplicate ruling for disagreement id '${item.id}'`);
         } else {
-          seenIds.add(id);
+          seenIds.add(item.id);
+        }
+      });
+      const parsed = s.object({
+        rulings: s.array(checkedItem, arrayOpts),
+        summary: s.string({ nonEmpty: true, trim: true }),
+      }).parse(raw, path, errors);
+      if (!parsed) return undefined;
+      if (expectedSet) {
+        for (const id of expectedSet) {
+          if (!seenIds.has(id)) {
+            errors.push(`missing ruling for disagreement id '${id}'`);
+          }
         }
       }
-      for (const id of expectedSet) {
-        if (!seenIds.has(id)) {
-          errors.push(`missing ruling for disagreement id '${id}'`);
-        }
-      }
+      return parsed;
     },
-  );
+  };
 }
 
 const KEY_ORACLE_ARBITRATION_DEF = makeKeyOracleArbitrationDef();
 
-const REVIEWER_DEF: OutputSchema<ReviewerOutput> = s.refine(
-  s.object({
-    verdict: s.enum(["APPROVE", "CHANGES"] as const),
-    reviewed_base: s.string({ sha40: true }),
-    reviewed_head: s.string({ sha40: true }),
-    findings: s.array(
-      s.object({
-        id: s.string({ nonEmpty: true }),
-        severity: s.enum(["blocker", "should", "nit"] as const),
-        category: s.string({ category: true }),
-        file: s.string({ nonEmpty: true }),
-        line: s.nullable(s.int({ min: 1 })),
-        summary: s.string({ nonEmpty: true }),
-        claim_challenged: s.nullable(s.string({ nonEmpty: true })),
-      }),
-    ),
-  }),
-  (parsed, raw, _path, errors) => {
+const REVIEWER_FINDING_DEF = s.object({
+  id: s.string({ nonEmpty: true }),
+  severity: s.enum(["blocker", "should", "nit"] as const),
+  category: s.string({ category: true }),
+  file: s.string({ nonEmpty: true }),
+  line: s.nullable(s.int({ min: 1 })),
+  summary: s.string({ nonEmpty: true }),
+  claim_challenged: s.nullable(s.string({ nonEmpty: true })),
+});
+
+const REVIEWER_WIRE_DEF = s.object({
+  verdict: s.enum(["APPROVE", "CHANGES"] as const),
+  reviewed_base: s.string({ sha40: true }),
+  reviewed_head: s.string({ sha40: true }),
+  findings: s.array(REVIEWER_FINDING_DEF),
+});
+
+const REVIEWER_DEF: OutputSchema<ReviewerOutput> = {
+  toJsonSchema: () => REVIEWER_WIRE_DEF.toJsonSchema(),
+  parse: (raw, path, errors) => {
     const seenIds = new Set<string>();
     let hasBlocker = false;
-    for (const f of parsed.findings ?? []) {
-      if (!f) continue;
+    const checkedFinding = s.refine(REVIEWER_FINDING_DEF, (f, _itemRaw, _itemPath, itemErrors) => {
       if (f.id) {
-        if (seenIds.has(f.id)) errors.push(`duplicate finding id '${f.id}'`);
+        if (seenIds.has(f.id)) itemErrors.push(`duplicate finding id '${f.id}'`);
         seenIds.add(f.id);
       }
       if (f.severity === "blocker") hasBlocker = true;
-    }
+    });
+    const parsed = s.object({
+      verdict: s.enum(["APPROVE", "CHANGES"] as const),
+      reviewed_base: s.string({ sha40: true }),
+      reviewed_head: s.string({ sha40: true }),
+      findings: s.array(checkedFinding),
+    }).parse(raw, path, errors);
+    if (!parsed || !isPlainRecord(raw)) return undefined;
     if (hasBlocker && parsed.verdict !== "CHANGES") {
       errors.push("verdict must be 'CHANGES' when any finding has severity 'blocker'");
     }
     if (parsed.verdict === "CHANGES" && Array.isArray(raw.findings) && raw.findings.length === 0) {
       errors.push("verdict 'CHANGES' requires at least one finding");
     }
+    return parsed;
   },
-);
+};
 
 const INTEGRITY_CLAIM_RULING_DEF = s.object({
   claim: s.string({ nonEmpty: true }),
@@ -1092,75 +1109,73 @@ function makeIntegrityJudgeDef(opts?: {
 }): OutputSchema<IntegrityJudgeOutput> {
   const uniqueFlagIds = opts?.expectedFlagIds ? [...new Set(opts.expectedFlagIds)] : [];
   const includeClaimRulings = opts?.includeClaimRulings ?? true;
-  const rulingsField = s.array(
-    s.object({
-      flag_id: s.string({ nonEmpty: true, ...(uniqueFlagIds.length > 0 ? { schemaEnum: uniqueFlagIds } : {}) }),
-      ruling: s.enum(["KEEP", "REPLACE", "REVERT"] as const),
-      rule: s.enum(INTEGRITY_RULES),
-      category: s.string({ category: true }),
-      reason: s.string({ nonEmpty: true }),
-      alternative: s.nullable(s.string()),
-    }),
-    uniqueFlagIds.length > 0 ? { minItems: uniqueFlagIds.length, maxItems: uniqueFlagIds.length } : undefined,
-  );
-  const baseDef: OutputSchema<IntegrityJudgeOutput> = !includeClaimRulings
-    ? s.object({ verdict: s.enum(["PASS", "CHANGES"] as const), rulings: rulingsField })
-    : s.object({
-        verdict: s.enum(["PASS", "CHANGES"] as const),
-        rulings: rulingsField,
-        claim_rulings: opts?.requireClaimRulings
-          ? s.array(INTEGRITY_CLAIM_RULING_DEF)
-          : s.optionalInValidator(s.array(INTEGRITY_CLAIM_RULING_DEF)),
-      });
-
-  return s.refine(baseDef, (parsed, raw, _path, errors) => {
-    const seenFlags = new Set<string>();
-    let hasBlockingRuling = false;
-    const normalizedRulings: IntegrityRuling[] = [];
-    for (let i = 0; i < (parsed.rulings?.length ?? 0); i += 1) {
-      const r = parsed.rulings![i];
-      if (!r) continue;
-      if (r.flag_id) {
-        if (seenFlags.has(r.flag_id)) errors.push(`duplicate ruling flag_id '${r.flag_id}'`);
-        seenFlags.add(r.flag_id);
-      }
-      if (r.ruling === "REPLACE" || r.ruling === "REVERT") hasBlockingRuling = true;
-      if (r.alternative !== undefined) {
-        const trimmedAlt = typeof r.alternative === "string" ? r.alternative.trim() : "";
-        if (r.ruling === "KEEP" && r.alternative !== null) {
-          errors.push(`rulings[${i}].alternative must be null when ruling is 'KEEP'`);
-        } else if ((r.ruling === "REPLACE" || r.ruling === "REVERT") && trimmedAlt.length === 0) {
-          errors.push(`rulings[${i}].alternative must be a non-empty string when ruling is '${r.ruling}'`);
-        }
-        normalizedRulings.push({ ...r, alternative: trimmedAlt.length > 0 ? trimmedAlt : null });
-      } else {
-        normalizedRulings.push(r);
-      }
-    }
-    if (uniqueFlagIds.length > 0 && Array.isArray(raw.rulings)) {
-      const expectedSet = new Set(uniqueFlagIds);
-      const missingIds = uniqueFlagIds.filter((id) => !seenFlags.has(id));
-      const unexpectedIds = [...seenFlags].filter((id) => !expectedSet.has(id));
-      if (missingIds.length > 0) {
-        errors.push(`missing rulings for scanned flag_id(s): [${missingIds.join(", ")}]`);
-      }
-      if (unexpectedIds.length > 0) {
-        errors.push(
-          `unexpected flag_id(s) not in scanned flags: [${unexpectedIds.join(", ")}] (put builder claim checks in 'claim_rulings', never in 'rulings')`,
-        );
-      }
-    }
-    if (hasBlockingRuling && parsed.verdict !== "CHANGES") {
-      errors.push("verdict must be 'CHANGES' when any ruling is 'REPLACE' or 'REVERT'");
-    }
-    if (parsed.verdict === "CHANGES" && !hasBlockingRuling) {
-      errors.push("verdict 'CHANGES' requires at least one 'REPLACE' or 'REVERT' ruling");
-    }
-    return {
-      ...(parsed as IntegrityJudgeOutput),
-      rulings: normalizedRulings,
-    };
+  const rulingItemDef = s.object({
+    flag_id: s.string({ nonEmpty: true, ...(uniqueFlagIds.length > 0 ? { schemaEnum: uniqueFlagIds } : {}) }),
+    ruling: s.enum(["KEEP", "REPLACE", "REVERT"] as const),
+    rule: s.enum(INTEGRITY_RULES),
+    category: s.string({ category: true }),
+    reason: s.string({ nonEmpty: true }),
+    alternative: s.nullable(s.string()),
   });
+  const arrayOpts =
+    uniqueFlagIds.length > 0 ? { minItems: uniqueFlagIds.length, maxItems: uniqueFlagIds.length } : undefined;
+  const makeRoot = (itemDef: OutputSchema<IntegrityRuling>): OutputSchema<IntegrityJudgeOutput> =>
+    !includeClaimRulings
+      ? s.object({ verdict: s.enum(["PASS", "CHANGES"] as const), rulings: s.array(itemDef, arrayOpts) })
+      : s.object({
+          verdict: s.enum(["PASS", "CHANGES"] as const),
+          rulings: s.array(itemDef, arrayOpts),
+          claim_rulings: opts?.requireClaimRulings
+            ? s.array(INTEGRITY_CLAIM_RULING_DEF)
+            : s.optionalInValidator(s.array(INTEGRITY_CLAIM_RULING_DEF)),
+        });
+  const wireDef = makeRoot(rulingItemDef);
+
+  return {
+    toJsonSchema: () => wireDef.toJsonSchema(),
+    parse: (raw, path, errors) => {
+      const seenFlags = new Set<string>();
+      let hasBlockingRuling = false;
+      const checkedItem = s.refine<IntegrityRuling>(rulingItemDef, (r, _itemRaw, itemPath, itemErrors) => {
+        if (r.flag_id) {
+          if (seenFlags.has(r.flag_id)) itemErrors.push(`duplicate ruling flag_id '${r.flag_id}'`);
+          seenFlags.add(r.flag_id);
+        }
+        if (r.ruling === "REPLACE" || r.ruling === "REVERT") hasBlockingRuling = true;
+        if (r.alternative !== undefined) {
+          const trimmedAlt = typeof r.alternative === "string" ? r.alternative.trim() : "";
+          if (r.ruling === "KEEP" && r.alternative !== null) {
+            itemErrors.push(`${itemPath}.alternative must be null when ruling is 'KEEP'`);
+          } else if ((r.ruling === "REPLACE" || r.ruling === "REVERT") && trimmedAlt.length === 0) {
+            itemErrors.push(`${itemPath}.alternative must be a non-empty string when ruling is '${r.ruling}'`);
+          }
+          return { ...(r as IntegrityRuling), alternative: trimmedAlt.length > 0 ? trimmedAlt : null };
+        }
+      });
+      const parsed = makeRoot(checkedItem).parse(raw, path, errors);
+      if (!parsed || !isPlainRecord(raw)) return undefined;
+      if (uniqueFlagIds.length > 0 && Array.isArray(raw.rulings)) {
+        const expectedSet = new Set(uniqueFlagIds);
+        const missingIds = uniqueFlagIds.filter((id) => !seenFlags.has(id));
+        const unexpectedIds = [...seenFlags].filter((id) => !expectedSet.has(id));
+        if (missingIds.length > 0) {
+          errors.push(`missing rulings for scanned flag_id(s): [${missingIds.join(", ")}]`);
+        }
+        if (unexpectedIds.length > 0) {
+          errors.push(
+            `unexpected flag_id(s) not in scanned flags: [${unexpectedIds.join(", ")}] (put builder claim checks in 'claim_rulings', never in 'rulings')`,
+          );
+        }
+      }
+      if (hasBlockingRuling && parsed.verdict !== "CHANGES") {
+        errors.push("verdict must be 'CHANGES' when any ruling is 'REPLACE' or 'REVERT'");
+      }
+      if (parsed.verdict === "CHANGES" && !hasBlockingRuling) {
+        errors.push("verdict 'CHANGES' requires at least one 'REPLACE' or 'REVERT' ruling");
+      }
+      return parsed;
+    },
+  };
 }
 
 const INTEGRITY_JUDGE_DEF = makeIntegrityJudgeDef({ includeClaimRulings: true });
@@ -1194,16 +1209,14 @@ const ARBITER_DEF: OutputSchema<ArbiterOutput> = s.refine(
   },
 );
 
+const BUILDER_REPLY_ITEM_DEF = s.object({
+  finding_id: s.string({ nonEmpty: true }),
+  action: s.enum(BUILDER_REPLY_ACTIONS),
+  reason: s.string(),
+});
+
 const BUILDER_REPLY_BASE_DEF: OutputSchema<BuilderReplyOutput> = s.object(
-  {
-    responses: s.array(
-      s.object({
-        finding_id: s.string({ nonEmpty: true }),
-        action: s.enum(BUILDER_REPLY_ACTIONS),
-        reason: s.string(),
-      }),
-    ),
-  },
+  { responses: s.array(BUILDER_REPLY_ITEM_DEF) },
   { rootLabel: "reply" },
 );
 
@@ -1258,32 +1271,30 @@ function makeBuilderReplyDef(
   return {
     toJsonSchema: () => wireDef.toJsonSchema(),
     parse: (raw, path, errors) => {
-      const parsed = BUILDER_REPLY_BASE_DEF.parse(raw, path, errors);
-      if (!parsed) return undefined;
       const seenIds = new Set<string>();
-      for (let i = 0; i < (parsed.responses?.length ?? 0); i += 1) {
-        const item = parsed.responses[i];
-        if (!item) continue;
+      const checkedItem = s.refine(BUILDER_REPLY_ITEM_DEF, (item, _itemRaw, itemPath, itemErrors) => {
         const allowedActions = item.finding_id ? allowedActionsById.get(item.finding_id) : undefined;
         if (item.finding_id && hasFindingConstraint) {
           if (!allowedActions) {
-            errors.push(`responses[${i}].finding_id '${item.finding_id}' is not in review findings`);
+            itemErrors.push(`${itemPath}.finding_id '${item.finding_id}' is not in review findings`);
           } else if (seenIds.has(item.finding_id)) {
-            errors.push(`duplicate response for finding_id '${item.finding_id}'`);
+            itemErrors.push(`duplicate response for finding_id '${item.finding_id}'`);
           } else {
             seenIds.add(item.finding_id);
           }
         }
         if (allowedActions && item.action && !allowedActions.has(item.action)) {
-          errors.push(`blocker finding '${item.finding_id}' cannot be declined; action must be 'fix' or 'dispute'`);
+          itemErrors.push(`blocker finding '${item.finding_id}' cannot be declined; action must be 'fix' or 'dispute'`);
         }
         if (
           (item.action === "dispute" || item.action === "decline") &&
           (item.reason === undefined || item.reason.trim().length === 0)
         ) {
-          errors.push(`responses[${i}].reason must be a non-empty string when action is '${item.action}'`);
+          itemErrors.push(`${itemPath}.reason must be a non-empty string when action is '${item.action}'`);
         }
-      }
+      });
+      const parsed = s.object({ responses: s.array(checkedItem) }, { rootLabel: "reply" }).parse(raw, path, errors);
+      if (!parsed) return undefined;
       for (const id of expectedIds) {
         if (!seenIds.has(id)) {
           errors.push(`missing response for finding_id '${id}'`);
