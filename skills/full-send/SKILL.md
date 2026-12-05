@@ -42,8 +42,7 @@ Invoke `skills/full-send/scripts/fullsend` by path from the repo (requires `bun`
 skills/full-send/scripts/fullsend preflight [--lock <path>] [--state-dir <dir>] [--mcp-url <url>] [--json]
 
 # 2. Start a run
-#    Defaults: --mode skeleton (intake -> issue -> preflight -> ready handoff) and --detach.
-#    Pass --mode full for the complete end-to-end pipeline; pass --foreground to run inline.
+#    Runs the full end-to-end pipeline; defaults to --detach (pass --foreground to run inline).
 #    --base-branch sets the PR target branch (default: main).
 #    --base-sha overrides the verification base commit (default: local git HEAD; when starting
 #    from a feature checkout away from the PR's merge base, pass --base-sha <merge-base-sha>).
@@ -53,7 +52,7 @@ skills/full-send/scripts/fullsend preflight [--lock <path>] [--state-dir <dir>] 
 #      old-code-grade also needs --grade-mode old-code-grade --grade-base-runner <cmd>.
 #    --sweep-dir and --sweep-new-cmd configure automatic `gate record sweep` when checkpoints.json applies.
 skills/full-send/scripts/fullsend start ["<request>" | --request-file <path>] \
-  [--mode full|skeleton] [--base-branch <branch>] [--base-sha <sha>] \
+  [--base-branch <branch>] [--base-sha <sha>] \
   [--proof-cmd <cmd>...] \
   [--grade-mode oracle-grade|old-code-grade] [--grade-runner <cmd>] [--grade-base-runner <cmd>] \
   [--grade-inputs <path> | --grade-input-gen <cmd>] \
@@ -82,17 +81,17 @@ skills/full-send/scripts/fullsend report <run-id> [--state-dir <dir>] [--json]
 ```
 
 **Defaults & exit codes:**
-- `start` defaults to `--mode skeleton` and `--detach` (note: skeleton mode still files the verbatim request issue and launches an `approval-required` ready-handoff T3 thread). Pass `--mode full` for the complete pipeline.
+- `start` runs the full end-to-end pipeline and defaults to `--detach` (pass `--foreground` to run inline).
 - `resume` defaults to `--foreground`.
 - Foreground `start` / `resume` prints a one-line status summary (or status JSON with `--json`); run `fullsend report <run-id>` to render the full Markdown or JSON report.
 - Exit codes for foreground `start` / `resume`:
   - `0`: run completed (or detached worker spawned).
   - `2`: run stopped cleanly for owner action (`status: "stopped"` — inspect `fullsend report <run-id>`).
-  - `1`: error, failed preflight/token expiry, failed stage, or skeleton `wait_timeout` (`status: "failed"`).
+  - `1`: error or refused preflight/CLI invocation.
 
-## Pipeline Stages (`--mode full`)
+## Pipeline Stages
 
-In `--mode full`, the driver executes crash-resumable, idempotent stages in order:
+The driver executes crash-resumable, idempotent stages in order:
 
 1. **`intake`** — Verifies verbatim `request.txt` digest and `0600` permissions; resolves repo root, repo slug, base SHA, and T3 `projectId`.
 2. **`issue`** — Files the verbatim request as a GitHub issue via `gh` and verifies its body SHA-256 byte-for-byte.
@@ -129,7 +128,7 @@ The driver stops cleanly (`status: "stopped"`, exit code `2`), leaves any opened
 
 - **Transient / external stops (resume bare with `fullsend resume <run-id>`):**
   - `stalled_on_approval`: approve or answer the pending prompt in T3 Code, then run `fullsend resume <run-id>`.
-  - `wait_timeout`: in `--mode full`, per-wait timeouts act as polling intervals and **automatically re-wait** while the thread is still working (with `pendingRequestCount === 0`), while preserving a resumable `wait_timeout` stop if a run completes without submitting required structured output and the thread is idle. In `--mode skeleton`, a non-approval wait timeout exits `1` as `failed` and remains resumable via `fullsend resume`.
+  - `wait_timeout`: per-wait timeouts act as polling intervals and **automatically re-wait** while the thread is still working (with `pendingRequestCount === 0`), while preserving a resumable `wait_timeout` stop if a run completes without submitting required structured output and the thread is idle.
   - `checker_runaway`: checkers enforce two runaway caps from `lock.json` (`checkerCaps.noProgressTimeoutMs`: 15 minutes with no new timeline items; `checkerCaps.wallTimeoutMs`: 60 minutes wall time). On the first cap hit, the driver interrupts that checker's thread by its own `threadId` only (`t3_thread_interrupt`), cleans up its temp project/checkout, records `checker_capped`, and retries once on a fresh thread. A second cap hit interrupts and cleans up the retry thread and stops cleanly with `checker_runaway`; inspect and run `fullsend resume <run-id>`.
   - `checker_no_output`: trusts T3's own `t3_thread_wait` / `outputSchema` output receipt as the source of truth for submission. When any checker ends its turn without valid accepted output, the driver journals the last assistant message (~2 KB), sends one fixed repair turn in the same thread (including any verbatim schema validation error), and if still missing/invalid keeps the failed checker's project for inspection and runs a single fresh-thread retry. If the retry also ends without valid output, the driver keeps the project, journals the failure and last assistant message, and stops cleanly with `checker_no_output`; inspect and run `fullsend resume <run-id>`.
   - `approval_required`: approve the PR on GitHub, then run `fullsend resume <run-id>`.
