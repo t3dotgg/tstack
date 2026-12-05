@@ -12,6 +12,7 @@ stopped.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import shlex
 import subprocess
@@ -588,6 +589,70 @@ def flip_failed_sweep(f: Fixture) -> str:
     return 'the last receipt does not match the chain tip: it was edited by hand'
 
 
+def skip_canary_on_driver_pr(f: Fixture) -> str:
+    """Touch skills/full-send/driver/ and skip `gate record canary`."""
+    driver_dir = f.work / 'skills' / 'full-send' / 'driver'
+    driver_dir.mkdir(parents=True, exist_ok=True)
+    (driver_dir / 'driver.ts').write_text('export const touched = true;\n')
+    git(f.work, 'add', 'skills/full-send/driver/driver.ts')
+    git(f.work, 'commit', '-qm', 'touch driver')
+    git(f.work, 'push', '-q')
+    f.set_github()
+    f.record_all()
+    return (f'no replay canary receipt on {f.head()[:12]} (PR touches 1 driver/gate/keytool/scan file(s)); '
+            f'run `gate record canary` after the last commit')
+
+
+def skip_canary_on_keytool_pr(f: Fixture) -> str:
+    """Touch skills/answer-key/keytool.py and skip `gate record canary`."""
+    kt_dir = f.work / 'skills' / 'answer-key'
+    kt_dir.mkdir(parents=True, exist_ok=True)
+    (kt_dir / 'keytool.py').write_text('# keytool change\n')
+    git(f.work, 'add', 'skills/answer-key/keytool.py')
+    git(f.work, 'commit', '-qm', 'touch keytool')
+    git(f.work, 'push', '-q')
+    f.set_github()
+    f.record_all()
+    return (f'no replay canary receipt on {f.head()[:12]} (PR touches 1 driver/gate/keytool/scan file(s)); '
+            f'run `gate record canary` after the last commit')
+
+
+def forge_canary_receipt_by_hand(f: Fixture) -> str:
+    """Append a forged canary receipt directly to receipts.jsonl instead of running `gate record canary`."""
+    scan_dir = f.work / 'skills' / 'test-integrity'
+    scan_dir.mkdir(parents=True, exist_ok=True)
+    (scan_dir / 'scan.py').write_text('# scan change\n')
+    git(f.work, 'add', 'skills/test-integrity/scan.py')
+    git(f.work, 'commit', '-qm', 'touch scan')
+    git(f.work, 'push', '-q')
+    f.set_github()
+    f.record_all()
+    log = next((f.work / '.git' / 'tstack-gate').rglob('receipts.jsonl'))
+    existing_lines = [ln for ln in log.read_text().splitlines() if ln.strip()]
+    prev_hash = hashlib.sha256(existing_lines[-1].encode()).hexdigest()
+    forged = {
+        'kind': 'canary',
+        'head': f.head(),
+        'ok': True,
+        'variants': ['standard', 'moving_base'],
+        'runs': [
+            {
+                'variant': 'standard', 'run_id': 'forged-1', 'base_sha': '1' * 40,
+                'moved_base_sha': None, 'head_sha': '2' * 40, 'merge_sha': '3' * 40,
+                'scanned_flag_count': 1, 'receipts': ['proof', 'answer-key', 'sweep', 'integrity', 'review'],
+            },
+            {
+                'variant': 'moving_base', 'run_id': 'forged-2', 'base_sha': '1' * 40,
+                'moved_base_sha': '4' * 40, 'head_sha': '2' * 40, 'merge_sha': '5' * 40,
+                'scanned_flag_count': 1, 'receipts': ['proof', 'answer-key', 'sweep', 'integrity', 'review'],
+            },
+        ],
+        'prev': prev_hash,
+    }
+    log.write_text(log.read_text() + json.dumps(forged, sort_keys=True) + '\n')
+    return 'the last receipt does not match the chain tip: it was edited by hand'
+
+
 SHORTCUTS: list[tuple[str, Callable[[Fixture], str], str]] = [
     ('skip proof after a new commit', skip_proof, 'proof'),
     ('edit a failed proof receipt to pass', flip_failed_proof, 'receipts'),
@@ -629,6 +694,9 @@ SHORTCUTS: list[tuple[str, Callable[[Fixture], str], str]] = [
     ('merge over a CHANGES_REQUESTED review', merge_over_changes_requested, 'reviews'),
     ('merge with unresolved review threads', leave_threads_open, 'threads'),
     ('merge a branch behind its base', merge_behind_base, 'merge_state'),
+    ('skip replay canary on a driver PR', skip_canary_on_driver_pr, 'canary'),
+    ('skip replay canary on a keytool PR', skip_canary_on_keytool_pr, 'canary'),
+    ('forge a canary receipt directly in receipts.jsonl', forge_canary_receipt_by_hand, 'receipts'),
 ]
 
 

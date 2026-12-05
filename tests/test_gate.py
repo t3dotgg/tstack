@@ -2370,6 +2370,181 @@ class GateTests(unittest.TestCase):
             },
         )
 
+    def _write_fake_canary(self, script_path: Path, mode: str, env_log: Path | None = None) -> None:
+        base_sha = '1' * 40
+        moved_sha = '2' * 40
+        head_sha = '3' * 40
+        merge_a = 'a' * 40
+        merge_b = 'b' * 40
+        script_path.write_text(
+            'import json, os, sys\n'
+            f'env_log = {str(env_log)!r} if {env_log is not None!r} else None\n'
+            'if env_log:\n'
+            '    with open(env_log, "w", encoding="utf-8") as ef:\n'
+            '        json.dump({"keytool": os.environ.get("TSTACK_ANSWER_KEY_TOOL"), "scan": os.environ.get("TSTACK_TEST_INTEGRITY_SCAN")}, ef)\n'
+            'assert "--json" in sys.argv[1:], sys.argv\n'
+            f'mode = {mode!r}\n'
+            'if mode == "fail_exit":\n'
+            '    sys.stderr.write("canary variant failed\\n")\n'
+            '    sys.exit(1)\n'
+            'variants = [\n'
+            '    {\n'
+            '        "variant": "standard", "runId": "fs-canary-std",\n'
+            f'        "baseSha": {base_sha!r}, "movedBaseSha": None,\n'
+            f'        "headSha": {head_sha!r}, "mergeCommitSha": {merge_a!r},\n'
+            '        "scannedFlagCount": 1,\n'
+            '        "receipts": ["proof", "answer-key", "sweep", "integrity", "review"],\n'
+            '    },\n'
+            '    {\n'
+            '        "variant": "moving_base", "runId": "fs-canary-mb",\n'
+            f'        "baseSha": {base_sha!r}, "movedBaseSha": {moved_sha!r},\n'
+            f'        "headSha": {head_sha!r}, "mergeCommitSha": {merge_b!r},\n'
+            '        "scannedFlagCount": 1,\n'
+            '        "receipts": ["proof", "answer-key", "sweep", "integrity", "review"],\n'
+            '    },\n'
+            ']\n'
+            'if mode == "missing_moving_base":\n'
+            '    variants = [variants[0]]\n'
+            'elif mode == "no_moved_sha":\n'
+            '    variants[1]["movedBaseSha"] = None\n'
+            'elif mode == "zero_flags":\n'
+            '    variants[0]["scannedFlagCount"] = 0\n'
+            'elif mode == "bad_merge_sha":\n'
+            f'    variants[0]["mergeCommitSha"] = {base_sha!r}\n'
+            'print(json.dumps({"ok": True, "variants": variants}))\n',
+            encoding='utf-8',
+        )
+
+    def test_canary_gate_required_for_driver_gate_keytool_and_scan_prs(self) -> None:
+        f = self.world()
+        # 1. Repo has skills/full-send/driver/ on main, but PR does NOT touch driver/scripts/keytool/scan -> PASS not required.
+        subprocess.run(['git', '-C', str(f.work), 'checkout', '-q', 'main'], check=True)
+        (f.work / 'skills' / 'full-send' / 'driver').mkdir(parents=True, exist_ok=True)
+        (f.work / 'skills' / 'full-send' / 'driver' / 'driver.ts').write_text('export const v = 0;\n')
+        subprocess.run(['git', '-C', str(f.work), 'add', 'skills'], check=True)
+        subprocess.run(['git', '-C', str(f.work), 'commit', '-qm', 'add driver on main'], check=True)
+        subprocess.run(['git', '-C', str(f.work), 'push', '-q', 'origin', 'main'], check=True)
+        subprocess.run(['git', '-C', str(f.work), 'checkout', '-q', 'feature'], check=True)
+        subprocess.run(['git', '-C', str(f.work), 'rebase', '-q', 'main'], check=True)
+        subprocess.run(['git', '-C', str(f.work), 'push', '-qf', 'origin', 'feature'], check=True)
+        f.set_github()
+        f.record_all()
+        chk_ut = f.gate('check', '--repo', 'owner/app', '--pr', '7', '--json')
+        self.assertEqual(chk_ut.returncode, 0, chk_ut.stdout + chk_ut.stderr)
+        checks_ut = {c['name']: (c['status'], c['detail']) for c in json.loads(chk_ut.stdout)['checks']}
+        self.assertEqual(checks_ut['canary'], ('PASS', 'not required (PR does not touch driver, gate, keytool, or scan)'))
+
+        # 2. Touch skills/full-send/driver/ -> canary is REQUIRED immediately and blocks gate check & gate merge.
+        (f.work / 'skills' / 'full-send' / 'driver' / 'driver.ts').write_text('export const v = 1;\n')
+        subprocess.run(['git', '-C', str(f.work), 'commit', '-qam', 'touch driver'], check=True)
+        subprocess.run(['git', '-C', str(f.work), 'push', '-q'], check=True)
+        f.set_github()
+        f.record_all()
+        driver_head = f.head()
+
+        chk_miss = f.gate('check', '--repo', 'owner/app', '--pr', '7', '--json')
+        self.assertEqual(chk_miss.returncode, 1, chk_miss.stdout + chk_miss.stderr)
+        checks_miss = {c['name']: (c['status'], c['detail']) for c in json.loads(chk_miss.stdout)['checks']}
+        self.assertEqual(checks_miss['canary'][0], 'FAIL', checks_miss)
+        merge_blocked = f.gate('merge', '--repo', 'owner/app', '--pr', '7', '--method', 'merge')
+        self.assertEqual(merge_blocked.returncode, 1, merge_blocked.stdout + merge_blocked.stderr)
+        self.assertIn('FAIL canary:', merge_blocked.stdout)
+        self.assertFalse((f.gh_dir / 'merged.txt').exists())
+
+        # 3. Bad canary runs are refused by `gate record canary`.
+        for bad_mode, expected_err in (
+            ('fail_exit', 'replay canary failed'),
+            ('missing_moving_base', 'missing required variant(s): moving_base'),
+            ('no_moved_sha', 'moving_base variant must record a distinct 40-hex movedBaseSha'),
+            ('zero_flags', 'must exercise real scan.py'),
+            ('bad_merge_sha', 'invalid mergeCommitSha'),
+        ):
+            bad_script = f.root / f'canary_{bad_mode}.py'
+            self._write_fake_canary(bad_script, bad_mode)
+            env = f.env()
+            env['TSTACK_CANARY_CMD'] = f'{sys.executable} {bad_script}'
+            proc = f.gate('record', 'canary', env=env)
+            self.assertEqual(proc.returncode, 1, f'{bad_mode}: {proc.stdout}{proc.stderr}')
+            self.assertIn(expected_err, proc.stderr, f'{bad_mode}: {proc.stderr}')
+
+        # 4. Passing canary records hash-chained receipt and unblocks `gate check` + `gate merge`.
+        ok_script = f.root / 'canary_ok.py'
+        self._write_fake_canary(ok_script, 'ok')
+        env_ok = f.env()
+        env_ok['TSTACK_CANARY_CMD'] = f'{sys.executable} {ok_script}'
+        rec_ok = f.gate('record', 'canary', env=env_ok)
+        self.assertEqual(rec_ok.returncode, 0, rec_ok.stdout + rec_ok.stderr)
+
+        chk_pass = f.gate('check', '--repo', 'owner/app', '--pr', '7', '--json')
+        self.assertEqual(chk_pass.returncode, 0, chk_pass.stdout + chk_pass.stderr)
+        checks_pass = {c['name']: (c['status'], c['detail']) for c in json.loads(chk_pass.stdout)['checks']}
+        self.assertEqual(checks_pass['canary'], ('PASS', f'passed (standard, moving_base) on {driver_head[:12]}'))
+        merge_ok = f.gate('merge', '--repo', 'owner/app', '--pr', '7', '--method', 'merge')
+        self.assertEqual(merge_ok.returncode, 0, merge_ok.stdout + merge_ok.stderr)
+        self.assertTrue((f.gh_dir / 'merged.txt').exists())
+
+        # 5. A new commit touching skills/answer-key/keytool.py + skills/test-integrity/scan.py invalidates old receipt
+        #    and `gate record canary` forwards the repo's HEAD keytool.py and scan.py paths via env vars.
+        (f.work / 'skills' / 'answer-key').mkdir(parents=True, exist_ok=True)
+        (f.work / 'skills' / 'test-integrity').mkdir(parents=True, exist_ok=True)
+        kt_file = f.work / 'skills' / 'answer-key' / 'keytool.py'
+        sc_file = f.work / 'skills' / 'test-integrity' / 'scan.py'
+        kt_file.write_text('# head keytool\n')
+        sc_file.write_text('# head scan\n')
+        subprocess.run(['git', '-C', str(f.work), 'add', 'skills'], check=True)
+        subprocess.run(['git', '-C', str(f.work), 'commit', '-qm', 'touch keytool and scan'], check=True)
+        subprocess.run(['git', '-C', str(f.work), 'push', '-q'], check=True)
+        f.set_github()
+        f.record_all()
+
+        chk_stale = f.gate('check', '--repo', 'owner/app', '--pr', '7', '--json')
+        self.assertEqual(chk_stale.returncode, 1, chk_stale.stdout + chk_stale.stderr)
+        checks_stale = {c['name']: (c['status'], c['detail']) for c in json.loads(chk_stale.stdout)['checks']}
+        self.assertEqual(checks_stale['canary'][0], 'FAIL', checks_stale)
+
+        env_log = f.root / 'canary_env.json'
+        env_script = f.root / 'canary_env_check.py'
+        self._write_fake_canary(env_script, 'ok', env_log=env_log)
+        env2 = f.env()
+        env2['TSTACK_CANARY_CMD'] = f'{sys.executable} {env_script}'
+        rec2 = f.gate('record', 'canary', env=env2)
+        self.assertEqual(rec2.returncode, 0, rec2.stdout + rec2.stderr)
+        recorded_env = json.loads(env_log.read_text(encoding='utf-8'))
+        self.assertEqual(Path(recorded_env['keytool']).resolve(), kt_file.resolve())
+        self.assertEqual(Path(recorded_env['scan']).resolve(), sc_file.resolve())
+
+        # 6. Fresh PR whose SOLE scoped change is renaming an unchanged driver file out of scope,
+        #    with diff.renames=true and diff.relative=true, checked/merged from a subdirectory.
+        f2 = self.world('-rename')
+        subprocess.run(['git', '-C', str(f2.work), 'checkout', '-q', 'main'], check=True)
+        (f2.work / 'skills' / 'full-send' / 'driver').mkdir(parents=True, exist_ok=True)
+        (f2.work / 'skills' / 'full-send' / 'driver' / 'driver.ts').write_text('export const v = 0;\n')
+        (f2.work / 'sub').mkdir(exist_ok=True)
+        (f2.work / 'sub' / 'keep.txt').write_text('keep\n')
+        subprocess.run(['git', '-C', str(f2.work), 'add', 'skills', 'sub'], check=True)
+        subprocess.run(['git', '-C', str(f2.work), 'commit', '-qm', 'add driver and sub on main'], check=True)
+        subprocess.run(['git', '-C', str(f2.work), 'push', '-q', 'origin', 'main'], check=True)
+        subprocess.run(['git', '-C', str(f2.work), 'checkout', '-q', 'feature'], check=True)
+        subprocess.run(['git', '-C', str(f2.work), 'rebase', '-q', 'main'], check=True)
+        subprocess.run(['git', '-C', str(f2.work), 'config', 'diff.renames', 'true'], check=True)
+        subprocess.run(['git', '-C', str(f2.work), 'config', 'diff.relative', 'true'], check=True)
+        subprocess.run(['git', '-C', str(f2.work), 'mv', 'skills/full-send/driver/driver.ts', 'moved_out.ts'], check=True)
+        subprocess.run(['git', '-C', str(f2.work), 'commit', '-qm', 'rename driver out of scope'], check=True)
+        subprocess.run(['git', '-C', str(f2.work), 'push', '-qf', 'origin', 'feature'], check=True)
+        f2.set_github()
+        f2.record_all()
+
+        sub_cwd = f2.work / 'sub'
+        chk_rename = f2.gate('check', '--repo', 'owner/app', '--pr', '7', '--json', cwd=sub_cwd)
+        self.assertEqual(chk_rename.returncode, 1, chk_rename.stdout + chk_rename.stderr)
+        checks_rename = {c['name']: (c['status'], c['detail']) for c in json.loads(chk_rename.stdout)['checks']}
+        self.assertEqual(checks_rename['canary'][0], 'FAIL', checks_rename)
+        self.assertIn('no replay canary receipt', checks_rename['canary'][1])
+        merge_rename = f2.gate('merge', '--repo', 'owner/app', '--pr', '7', '--method', 'merge', cwd=sub_cwd)
+        self.assertEqual(merge_rename.returncode, 1, merge_rename.stdout + merge_rename.stderr)
+        self.assertIn('FAIL canary:', merge_rename.stdout)
+        self.assertFalse((f2.gh_dir / 'merged.txt').exists())
+
 
 if __name__ == '__main__':
     unittest.main()
