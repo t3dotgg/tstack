@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DEFAULT_FAKE_CAPABILITIES, type FakeT3Server, makeFakeBearerToken, startFakeT3Server } from "./fake_t3.ts";
-import { defaultLockPath, loadLockFile, matchesPreFixDLockDigest, validateLockFile } from "./lock.ts";
+import { defaultLockPath, loadLockFile, validateLockFile } from "./lock.ts";
 import { checkTokenExpiry, DEFAULT_TOKEN_WARN_WINDOW_MS, runPreflight } from "./preflight.ts";
 import type { OrchestratorCapabilities } from "./t3.ts";
 
@@ -347,40 +347,19 @@ describe("full-send lock file and preflight", () => {
     expect(failJson.errors).toEqual(["Role 'reviewer': Unpinned model alias 'latest' is rejected by lock."]);
   });
 
-  test("Fix D (R-P5): lock.json pins 15m no-progress and 60m wall checker caps, preserves legacy v1 locks with defaults, and rejects invalid caps", () => {
+  test("Fix D (R-P5): lock.json pins 15m no-progress and 60m wall checker caps and rejects missing or invalid caps", () => {
     const loaded = loadLockFile();
     expect(loaded.lock.checkerCaps).toEqual({
       noProgressTimeoutMs: 900_000,
       wallTimeoutMs: 3_600_000,
     });
 
-    // Legacy version-1 lockfile without checkerCaps validates cleanly with the Fix D defaults.
-    const legacyLock = cloneDefaultLock();
-    delete legacyLock.checkerCaps;
-    const legacyCheck = validateLockFile(legacyLock);
-    expect(legacyCheck.ok).toBe(true);
-    if (!legacyCheck.ok) throw new Error("expected legacy lock to validate");
-    expect(legacyCheck.lock.checkerCaps).toEqual({
-      noProgressTimeoutMs: 900_000,
-      wallTimeoutMs: 3_600_000,
+    const missingCaps = cloneDefaultLock();
+    delete missingCaps.checkerCaps;
+    expect(validateLockFile(missingCaps)).toEqual({
+      ok: false,
+      errors: ["Lock file 'checkerCaps' must be an object (noProgressTimeoutMs, wallTimeoutMs)."],
     });
-
-    // Upgrade-path digest check matches the EXACT SHA-256 of the pre-Fix-D lock.json bytes on main
-    // and rejects any role/model edit or non-default caps!
-    const PRE_FIX_D_LOCK_SHA256 = "b089e490cc6cbefd055f8c32f648e10f7deb0840ca559479e0faf207e647f401";
-    expect(matchesPreFixDLockDigest(loaded.lockPath, PRE_FIX_D_LOCK_SHA256)).toBe(true);
-    const tamperedLegacy = cloneDefaultLock();
-    delete tamperedLegacy.checkerCaps;
-    ((tamperedLegacy.roles as Record<string, Record<string, unknown>>).reviewer!).model = "gpt-9.9-other";
-    const tamperedDigest = createHash("sha256")
-      .update(Buffer.from(`${JSON.stringify(tamperedLegacy, null, 2)}\n`, "utf8"))
-      .digest("hex");
-    expect(matchesPreFixDLockDigest(loaded.lockPath, tamperedDigest)).toBe(false);
-    // R4 #2: Legacy migration ONLY accepts the exact Fix D default caps (15m/60m), NOT arbitrary caps like 10h!
-    const inflatedCapsLock = cloneDefaultLock();
-    inflatedCapsLock.checkerCaps = { noProgressTimeoutMs: 900_000, wallTimeoutMs: 36_000_000 };
-    const inflatedPath = writeTempLock("inflated-caps-lock", inflatedCapsLock);
-    expect(matchesPreFixDLockDigest(inflatedPath, PRE_FIX_D_LOCK_SHA256)).toBe(false);
 
     const nullCaps = cloneDefaultLock();
     nullCaps.checkerCaps = null;

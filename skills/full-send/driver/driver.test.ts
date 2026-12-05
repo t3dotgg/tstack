@@ -16,6 +16,7 @@ import {
   isPidAlive,
   isRunLockHeld,
   isValidRunId,
+  JOURNAL_SCHEMA_VERSION,
   readWorkerMeta,
   parseJournalFile,
   repairJournalTail,
@@ -1577,6 +1578,49 @@ describe("full-send driver, crash recovery, and CLI", () => {
       // Exact bytes on disk (including any torn final line) must remain 100% untouched.
       expect(readFileSync(runPaths.journalPath).equals(beforeBytes)).toBe(true);
     }
+
+    // Step 1: Pre-v2 full-mode journals (missing schemaVersion or older version, including torn tails)
+    // are also rejected without modifying or truncating a single byte on disk.
+    for (const [label, schemaVersion] of [
+      ["unversioned_torn", undefined],
+      ["v1_clean", 1],
+    ] as const) {
+      const oldId = `fs-old-schema-${label}`;
+      const runPaths = resolveRunPaths(stateDir, oldId);
+      mkdirSync(runPaths.runDir, { recursive: true, mode: 0o700 });
+      const req = captureRequestVerbatim(runPaths, Buffer.from(`Old schema run ${label}\n`, "utf8"));
+      const firstLine = JSON.stringify({
+        seq: 1,
+        ts: "2026-12-04T12:00:00.000Z",
+        runId: oldId,
+        type: "run_created",
+        stage: "intake",
+        transitionId: `${oldId}:init`,
+        payload: {
+          ...(schemaVersion !== undefined ? { schemaVersion } : {}),
+          pipelineMode: "full",
+          repoRoot: repoDir,
+          repoSlug: "BrettHamlin/tstack",
+          baseSha,
+          projectId: TEST_PROJECT_ID,
+          lockPath: defaultLockPath(),
+          requestPath: req.requestPath,
+          requestSha256: req.requestSha256,
+          requestBytesLength: req.bytesLength,
+        },
+      });
+      const rawContent = `${firstLine}\n${label === "unversioned_torn" ? '{"seq":2,"type":"transition_comp' : ""}`;
+      writeFileSync(runPaths.journalPath, rawContent, { mode: 0o600 });
+      const beforeBytes = readFileSync(runPaths.journalPath);
+
+      expect(() => parseJournalFile(runPaths.journalPath)).toThrow(/unsupported journal schemaVersion/u);
+      expect(() => repairJournalTail(runPaths.journalPath)).toThrow(/unsupported journal schemaVersion/u);
+      expect(() => replayJournal(runPaths.journalPath)).toThrow(/unsupported journal schemaVersion/u);
+      expect(() => getRunStatus(oldId, stateDir)).toThrow(/unsupported journal schemaVersion/u);
+      expect(() => prepareDetachedResume(oldId, stateDir)).toThrow(/unsupported journal schemaVersion/u);
+      await expect(runPipeline(oldId, { stateDir })).rejects.toThrow(/unsupported journal schemaVersion/u);
+      expect(readFileSync(runPaths.journalPath).equals(beforeBytes)).toBe(true);
+    }
   });
 
   test("three concurrent resume processes contend atomically on OS flock and strictly one executes", async () => {
@@ -1972,6 +2016,7 @@ describe("full-send driver, crash recovery, and CLI", () => {
           stage: "intake",
           transitionId: `${legacyId}:init`,
           payload: {
+            schemaVersion: JOURNAL_SCHEMA_VERSION,
             pipelineMode: "full",
             repoRoot: repoDir,
             repoSlug: "BrettHamlin/tstack",
@@ -2021,6 +2066,7 @@ describe("full-send driver, crash recovery, and CLI", () => {
         stage: "intake",
         transitionId: `${detachedDashId}:init`,
         payload: {
+          schemaVersion: JOURNAL_SCHEMA_VERSION,
           pipelineMode: "full",
           repoRoot: repoDir,
           repoSlug: "BrettHamlin/tstack",

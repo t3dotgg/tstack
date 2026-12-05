@@ -5845,16 +5845,6 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
           expect(strandedRec.projectPreserved).toBe(true);
           expect(existsSync(strandedRec.checkoutDir!)).toBe(true);
 
-          // Replace the journaled lockSha256 with the EXACT SHA-256 of the actual pre-Fix-D lock.json bytes
-          // on main to prove saved pre-Fix-D runs upgrade cleanly on resume!
-          const PRE_FIX_D_LOCK_SHA256 = "b089e490cc6cbefd055f8c32f648e10f7deb0840ca559479e0faf207e647f401";
-          const rawJournal = readFileSync(s5Init.runPaths.journalPath, "utf8");
-          writeFileSync(
-            s5Init.runPaths.journalPath,
-            rawJournal.replaceAll(midS5.lockSha256!, PRE_FIX_D_LOCK_SHA256),
-            "utf8",
-          );
-
           // Resuming while the preserved project STILL exists MUST stop again with checker_cleanup_uncertain,
           // keep checkout, launch ZERO retry threads, never call t3_project_delete, and perform zero merges!
           const callsBeforeStop2 = fake.calls.length;
@@ -6011,7 +6001,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
           expect(prep.state.checkers[cleanedRec.clientRequestId]?.interrupted).toBe(false);
           expect(prep.state.checkers[cleanedRec.clientRequestId]?.cleanedUp).toBe(true);
 
-          // R3 #2 (TOCTOU lock-digest check): swapping lock.json back to matching legacy bytes DURING
+          // R3 #2 (TOCTOU lock-digest check): swapping lock.json back to matching pinned lock bytes DURING
           // preflight's orchestrator_capabilities RPC MUST NOT approve a modified lock that preflight parsed!
           const { defaultLockPath } = await import("./lock.ts");
           const toctouDir = join(caseDir, "state-toctou-lock");
@@ -6038,7 +6028,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
             type: "transition_completed",
             stage: "preflight",
             transitionId: `${toctouInit.runId}:preflight:1`,
-            payload: { lockPath: tempLockPath, lockSha256: PRE_FIX_D_LOCK_SHA256 },
+            payload: { lockPath: tempLockPath, lockSha256: midS5.lockSha256! },
           });
           const toctouClient = {
             async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
@@ -6080,7 +6070,6 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       validateCheckerOutput,
     } = await import("./schemas.ts");
     const { applyCategoryGeneralRulePolicy } = await import("./journal.ts");
-    const { isVerifiedSettledDismissal } = await import("./arbiter.ts");
     const { loadLockFile } = await import("./lock.ts");
 
     // 1. Schema validation requires a short category slug on reviewer, integrity_judge, and arbiter,
@@ -6107,72 +6096,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
     expect(protoPolicy.downgraded.map((d) => d.findingId)).toEqual(["C4"]);
     expect(protoPolicy.triggeredCategories).toEqual(["constructor"]);
 
-    // S6: Legacy pre-Fix-G arbiter receipts without 'category' still verify on replay!
     const { lock: defaultLock } = loadLockFile();
-    const legacyArbOutput = {
-      ruling: "dismiss",
-      agrees_with: "builder",
-      precedent_establishes_reading: false,
-      precedent_cited: null,
-      reversible: true,
-      decision: "keep",
-      reason: "legacy receipt before category field",
-    };
-    const legacyCid = "fullsend:legacy:arbiter:r1:f1";
-    expect(
-      isVerifiedSettledDismissal(
-        {
-          round: 1,
-          headSha: "b".repeat(40),
-          findingId: "F1",
-          findingKey: "k1",
-          finding: {
-            id: "F1",
-            severity: "blocker",
-            category: "uncategorized",
-            file: "a.ts",
-            line: 1,
-            summary: "s",
-            claim_challenged: null,
-          },
-          builderReason: "ok",
-          arbiterProvider: defaultLock.roles.arbiter.provider,
-          arbiterModel: defaultLock.roles.arbiter.model,
-          arbiterFamily: defaultLock.roles.arbiter.family,
-          builderFamily: defaultLock.roles.builder.family,
-          reviewerFamily: defaultLock.roles.reviewer.family,
-          briefId: "b1",
-          briefSha256: "c".repeat(64),
-          clientRequestId: legacyCid,
-          ruling: "dismiss",
-          agreesWith: "builder",
-          precedentEstablishesReading: false,
-          precedentCited: null,
-          reversible: true,
-          decision: "keep",
-          reason: "legacy receipt before category field",
-          outcome: "dismissed",
-          recordedSeq: 1,
-          recordedAt: "2026-12-01T00:00:00.000Z",
-        },
-        defaultLock,
-        {
-          [legacyCid]: {
-            role: "arbiter",
-            briefId: "b1",
-            briefSha256: "c".repeat(64),
-            commitSha: "b".repeat(40),
-            clientRequestId: legacyCid,
-            provider: defaultLock.roles.arbiter.provider,
-            model: defaultLock.roles.arbiter.model,
-            status: "completed",
-            cleanedUp: true,
-            startedSeq: 1,
-            output: legacyArbOutput,
-          },
-        },
-      ),
-    ).toBe(true);
     const baseHex = "a".repeat(40);
     const headHex = "b".repeat(40);
     expect(() =>
@@ -10303,7 +10227,9 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
           model: "gpt-6.2-sol",
           output: {
             verdict: "PASS",
-            rulings: [{ flag_id: "T-aaaaaaaa", ruling: "KEEP", category: "test-coverage", reason: "Legacy judge OK." }],
+            rulings: [
+              { flag_id: "T-aaaaaaaa", ruling: "KEEP", rule: "R7", category: "test-coverage", reason: "Legacy judge OK.", alternative: null },
+            ],
           },
         },
       });
@@ -10443,7 +10369,16 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
           model: "gpt-6.2-sol",
           output: {
             verdict: "CHANGES",
-            rulings: [{ flag_id: "T-aaaaaaaa", ruling: "REVERT", category: "weakened-test", reason: "Must revert." }],
+            rulings: [
+              {
+                flag_id: "T-aaaaaaaa",
+                ruling: "REVERT",
+                rule: "R1",
+                category: "weakened-test",
+                reason: "Must revert.",
+                alternative: "Restore the strengthened assertion.",
+              },
+            ],
           },
         },
       });
@@ -11831,8 +11766,8 @@ sys.exit(2)
       expect(enum2).toEqual([expectedEdgeFlagId]);
       expect(enum2).not.toContain(addedFlag!.id);
 
-      // P1 regression: a pre-PY-1 completed integrity_judge receipt stored under `:cap-retry-2` (after attempt 1
-      // ended with `checker_no_output`) must replay cleanly via `replayingCompleted: true` without requiring `rule`/`alternative`.
+      // P1 regression: a completed integrity_judge receipt stored under `:cap-retry-2` (after attempt 1
+      // ended with `checker_no_output`) must replay cleanly without launching another judge.
       const stateDirLegacyRetry = join(caseDir, "state-legacy-cap-retry");
       const initLeg = initializeRun({
         requestBytes: Buffer.from("Add regression test for 2 + 3 == 5.\n", "utf8"),
@@ -11916,7 +11851,9 @@ sys.exit(2)
           model: "gpt-6.2-sol",
           output: {
             verdict: "PASS",
-            rulings: [{ flag_id: expectedEdgeFlagId, ruling: "KEEP", category: "new-test", reason: "Legacy retry KEEP." }],
+            rulings: [
+              { flag_id: expectedEdgeFlagId, ruling: "KEEP", rule: "R7", category: "new-test", reason: "Legacy retry KEEP.", alternative: null },
+            ],
           },
         },
       });

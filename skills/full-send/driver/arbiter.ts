@@ -342,17 +342,7 @@ function rulingMatchesCompletedChecker(
     return false;
   }
   try {
-    // S6: Accept legacy pre-Fix-G stored arbiter receipts that predate the required 'category' field
-    // while strictly validating 'category' whenever present on stored or newly submitted outputs.
-    const rawOutput =
-      typeof checker.output === "object" &&
-      checker.output !== null &&
-      !Array.isArray(checker.output) &&
-      !("category" in checker.output) &&
-      (ruling.category === undefined || ruling.category === "uncategorized")
-        ? { ...(checker.output as Record<string, unknown>), category: "uncategorized" }
-        : checker.output;
-    const validated = validateCheckerOutput("arbiter", rawOutput);
+    const validated = validateCheckerOutput("arbiter", checker.output);
     if (ruling.category !== undefined && validated.category !== ruling.category) {
       return false;
     }

@@ -1510,8 +1510,6 @@ export function validateIntegrityJudgeOutput(
   opts?: {
     readonly expectedFlagIds?: ReadonlyArray<string>;
     readonly requireClaimRulings?: boolean;
-    /** Allows replaying already-completed pre-PY-1 journaled rulings that lacked `rule` and `alternative`. */
-    readonly allowLegacyMissingRuleAndAlternative?: boolean;
   },
 ): IntegrityJudgeOutput {
   const errors: string[] = [];
@@ -1540,20 +1538,13 @@ export function validateIntegrityJudgeOutput(
     errors.push("rulings must be an array");
   } else {
     const validRules = new Set<string>(INTEGRITY_RULES);
-    const allowLegacy = opts?.allowLegacyMissingRuleAndAlternative === true;
     for (let i = 0; i < obj.rulings.length; i++) {
-      const rawItem = obj.rulings[i];
-      const hasLegacyShape =
-        allowLegacy &&
-        typeof rawItem === "object" &&
-        rawItem !== null &&
-        !Array.isArray(rawItem) &&
-        !Object.prototype.hasOwnProperty.call(rawItem, "rule") &&
-        !Object.prototype.hasOwnProperty.call(rawItem, "alternative");
-      const requiredKeys = hasLegacyShape
-        ? ["flag_id", "ruling", "category", "reason"]
-        : ["flag_id", "ruling", "rule", "category", "reason", "alternative"];
-      const r = asPlainObject(rawItem, `rulings[${i}]`, requiredKeys, errors);
+      const r = asPlainObject(
+        obj.rulings[i],
+        `rulings[${i}]`,
+        ["flag_id", "ruling", "rule", "category", "reason", "alternative"],
+        errors,
+      );
       if (!r) continue;
 
       const flagId = requireNonEmptyString(r.flag_id, `rulings[${i}].flag_id`, errors);
@@ -1570,30 +1561,26 @@ export function validateIntegrityJudgeOutput(
       }
 
       let rule: IntegrityRule | undefined;
-      if (!hasLegacyShape) {
-        if (typeof r.rule !== "string" || !validRules.has(r.rule)) {
-          errors.push(`rulings[${i}].rule must be one of ${INTEGRITY_RULES.join(", ")}`);
-        } else {
-          rule = r.rule as IntegrityRule;
-        }
+      if (typeof r.rule !== "string" || !validRules.has(r.rule)) {
+        errors.push(`rulings[${i}].rule must be one of ${INTEGRITY_RULES.join(", ")}`);
+      } else {
+        rule = r.rule as IntegrityRule;
       }
 
       const category = requireCategorySlug(r.category, `rulings[${i}].category`, errors);
       const reason = requireNonEmptyString(r.reason, `rulings[${i}].reason`, errors);
 
       let alternative: string | null | undefined;
-      if (!hasLegacyShape) {
-        if (r.alternative !== null && typeof r.alternative !== "string") {
-          errors.push(`rulings[${i}].alternative must be a string or null`);
-        } else {
-          const trimmedAlt = typeof r.alternative === "string" ? r.alternative.trim() : "";
-          if (ruling === "KEEP" && r.alternative !== null) {
-            errors.push(`rulings[${i}].alternative must be null when ruling is 'KEEP'`);
-          } else if ((ruling === "REPLACE" || ruling === "REVERT") && trimmedAlt.length === 0) {
-            errors.push(`rulings[${i}].alternative must be a non-empty string when ruling is '${ruling}'`);
-          }
-          alternative = trimmedAlt.length > 0 ? trimmedAlt : null;
+      if (r.alternative !== null && typeof r.alternative !== "string") {
+        errors.push(`rulings[${i}].alternative must be a string or null`);
+      } else {
+        const trimmedAlt = typeof r.alternative === "string" ? r.alternative.trim() : "";
+        if (ruling === "KEEP" && r.alternative !== null) {
+          errors.push(`rulings[${i}].alternative must be null when ruling is 'KEEP'`);
+        } else if ((ruling === "REPLACE" || ruling === "REVERT") && trimmedAlt.length === 0) {
+          errors.push(`rulings[${i}].alternative must be a non-empty string when ruling is '${ruling}'`);
         }
+        alternative = trimmedAlt.length > 0 ? trimmedAlt : null;
       }
 
       rulings.push({
