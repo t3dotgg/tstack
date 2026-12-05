@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { type AgentTurnPhase, type AgentTurnProgress, type AgentTurnRef, runAgentTurn } from "./agent_turn.ts";
-import { buildBuilderIntegrityRubricSection, buildLockedEntryPointBuilderSection, buildOwnerClarificationsSection } from "./brief.ts";
+import { buildBuilderIntegrityRubricSection, buildLockedEntryPointBuilderSection, buildOwnerClarificationsSection, buildTestBudgetBuilderSection } from "./brief.ts";
 import { createIsolatedCheckout, reconcileAllPendingCappedCheckers } from "./checker.ts";
 import { isRecord, omitUndefined, readInt, readNumber, readString, readStringArray, readTrimmed } from "./codec.ts";
 import { type DriverOptions, openMcpClient } from "./driver.ts";
@@ -816,6 +816,10 @@ export async function runDefaultT3Build(ctx: BuildContext): Promise<BuildOutput>
       buildBuilderIntegrityRubricSection(),
     ];
     if (ctx.lockedKeySpec) {
+      const budgetSection = buildTestBudgetBuilderSection(ctx.lockedKeySpec.rules);
+      if (budgetSection) {
+        promptLines.push("", budgetSection);
+      }
       promptLines.push(
         "",
         buildLockedEntryPointBuilderSection({
@@ -899,6 +903,12 @@ export async function runDefaultT3Fix(ctx: PipelineFixContext): Promise<Pipeline
       "",
       ctx.feedback,
     ];
+    if (ctx.lockedKeySpec) {
+      const budgetSection = buildTestBudgetBuilderSection(ctx.lockedKeySpec.rules);
+      if (budgetSection) {
+        lines.push("", budgetSection);
+      }
+    }
     if (ctx.stage === "grade" && ctx.lockedKeySpec) {
       lines.push(
         "",

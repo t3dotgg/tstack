@@ -2210,6 +2210,232 @@ class GateTests(unittest.TestCase):
             f'changed before HEAD {stale_head[:12]} (skills/full-send/driver/driver.ts)',
         )
 
+    # -- test budget & bug-fix tests (Option 4) ------------------------------------------------
+    def _record_graded_all(self, f: Fixture, rules: list[str]) -> dict[str, str]:
+        pr = json.loads((f.gh_dir / 'pr.json').read_text())
+        base = pr['baseRefName']
+        base_oid = pr.get('baseRefOid')
+        reviewed_base = git(f.work, 'merge-base', 'HEAD', base_oid) if base_oid else f.base()
+        for step in (
+            ('record', 'proof', '--', sys.executable, '-m', 'unittest', '-q', 'test_app'),
+            ('record', 'sweep', '--skip-reason', 'test budget fixture'),
+            ('record', 'integrity', '--base', base, '--judge-model', 'gpt-6.2-sol',
+             '--author-model', 'claude-opus-5-5', '--rulings', str(f.rulings())),
+            ('record', 'review', '--model', 'gpt-6.2-sol', '--author-model', 'claude-opus-5-5',
+             '--verdict', 'APPROVE', '--rounds', '1',
+             '--reviewed-base', reviewed_base, '--reviewed-head', f.head()),
+        ):
+            proc = f.gate(*step)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        return self._record_graded_ak(f, rules)
+
+    def _record_graded_ak(self, f: Fixture, rules: list[str]) -> dict[str, str]:
+        head = f.head()
+        fake_kt = f.root / f'fake_kt_budget_{len(rules)}_{head[:8]}.py'
+        fake_kt.write_text(
+            'import json, sys\n'
+            f'print(json.dumps({{"accepted": True, "commit_sha": {head!r}, '
+            '"inputs_sha256": "d" * 64, "failing_rules": [], "attempt": 1, "canary_leaked": False}))\n'
+        )
+        inputs_file = f.root / 'budget_inputs.json'
+        inputs_file.write_text('{"cases": []}\n')
+        env = f.env()
+        env['TSTACK_ANSWER_KEY_TOOL'] = str(fake_kt)
+        proc = f.gate(
+            'record', 'answer-key', '--grade-mode', 'oracle-grade',
+            '--oracle-a', 'echo oa', '--model-a', 'gpt-6.2-sol',
+            '--oracle-b', 'echo ob', '--model-b', 'gemini-4-neon',
+            '--runner', 'echo cand', '--inputs', str(inputs_file),
+            '--require-rules', ','.join(rules),
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        return env
+
+    def test_test_budget_enforces_sml_tiers_and_journey_cap(self) -> None:
+        # S (1-3 rules) = 1 journey + 1 test; M (4-7) = 1 + 2; L (8+) = 1 + 4 (the cap).
+        f = self.world()
+        # Add 1 Rust journey + 2 Python tests + 1 TS test file with a template-literal decoy (counts as 0).
+        (f.work / 'crates' / 'app' / 'tests').mkdir(parents=True, exist_ok=True)
+        (f.work / 'crates' / 'app' / 'tests' / 'journeys.rs').write_text(
+            '#[test]\nfn user_journey_one() {}\n'
+        )
+        (f.work / 'test_app.py').write_text(
+            'import unittest\nfrom app import add\n\n\nclass T(unittest.TestCase):\n'
+            '    def test_add(self) -> None:\n        self.assertEqual(add(1, 2), 3)\n'
+            '    def test_feat_one(self):\n        self.assertEqual(add(2, 3), 5)\n'
+            '    def test_feat_two(self):\n        self.assertEqual(add(3, 4), 7)\n\n\n'
+            "if __name__ == '__main__':\n    unittest.main()\n"
+        )
+        (f.work / 'decoy.test.ts').write_text(
+            'const fixture = `test("not a real test", () => {})`;\n'
+            'const re = /abc/;\n'
+            'export const ok = re.test("abc") && fixture.length > 0;\n'
+        )
+        git(f.work, 'add', '.')
+        git(f.work, 'commit', '-qm', 'add 1 journey and 2 tests')
+        git(f.work, 'push', '-qf', 'origin', 'feature')
+        f.set_github()
+        f.record_all()
+
+        # Tier S (3 rules -> cap 1 journey + 1 test): 1 journey + 2 tests MUST FAIL `test_budget` and block `gate merge`!
+        env = self._record_graded_ak(f, ['R1', 'R2', 'R3'])
+        chk_s = f.gate('check', '--repo', 'owner/app', '--pr', '7', '--json', env=env)
+        checks_s = {c['name']: (c['status'], c['detail']) for c in json.loads(chk_s.stdout)['checks']}
+        self.assertEqual(chk_s.returncode, 1, checks_s)
+        self.assertEqual(checks_s['test_budget'][0], 'FAIL', checks_s)
+        self.assertIn('over test budget for tier S (3 rule(s), cap 1 journey + 1 test(s))', checks_s['test_budget'][1])
+        self.assertIn('tests 2 > 1', checks_s['test_budget'][1])
+        self.assertIn('test_app.py::T.test_feat_one', checks_s['test_budget'][1])
+        self.assertIn('test_app.py::T.test_feat_two', checks_s['test_budget'][1])
+        self.assertNotIn('decoy.test.ts', checks_s['test_budget'][1])
+        self.assertNotIn('test_add', checks_s['test_budget'][1])
+        merge_blocked = f.gate('merge', '--repo', 'owner/app', '--pr', '7', '--method', 'merge', env=env)
+        self.assertEqual(merge_blocked.returncode, 1, merge_blocked.stdout + merge_blocked.stderr)
+
+        # Tier M (4 rules -> cap 1 journey + 2 tests): same 1 journey + 2 tests MUST PASS!
+        env_m = self._record_graded_ak(f, ['R1', 'R2', 'R3', 'R4'])
+        chk_m = f.gate('check', '--repo', 'owner/app', '--pr', '7', '--json', env=env_m)
+        checks_m = {c['name']: (c['status'], c['detail']) for c in json.loads(chk_m.stdout)['checks']}
+        self.assertEqual(chk_m.returncode, 0, checks_m)
+        self.assertEqual(
+            checks_m['test_budget'],
+            ('PASS', 'tier M (4 rule(s), cap 1 journey + 2 test(s)): added 1 journey(s) + 2 test(s)'),
+        )
+
+        # Add 3 more tests (total 1 journey + 5 tests) -> exceeds even Tier L cap (1 + 4)!
+        (f.work / 'extra.test.ts').write_text(
+            'test("ts one", () => {});\n'
+            'test("ts two", () => {});\n'
+            'it("ts three", () => {});\n'
+        )
+        git(f.work, 'add', 'extra.test.ts')
+        git(f.work, 'commit', '-qm', 'add 3 more ts tests')
+        git(f.work, 'push', '-qf', 'origin', 'feature')
+        f.set_github()
+        env_l = self._record_graded_all(f, [f'R{i}' for i in range(1, 10)])
+        chk_l_over = f.gate('check', '--repo', 'owner/app', '--pr', '7', '--json', env=env_l)
+        checks_l_over = {c['name']: (c['status'], c['detail']) for c in json.loads(chk_l_over.stdout)['checks']}
+        self.assertEqual(chk_l_over.returncode, 1, checks_l_over)
+        self.assertEqual(checks_l_over['test_budget'][0], 'FAIL', checks_l_over)
+        self.assertIn('over test budget for tier L (9 rule(s), cap 1 journey + 4 test(s))', checks_l_over['test_budget'][1])
+        self.assertIn('tests 5 > 4', checks_l_over['test_budget'][1])
+
+        # Drop to 4 tests total, but add a 2nd journey -> MUST FAIL journey cap (2 > 1) even on Tier L!
+        (f.work / 'extra.test.ts').write_text('test("ts one", () => {});\ntest("ts two", () => {});\n')
+        (f.work / 'crates' / 'app' / 'tests' / 'journeys.rs').write_text(
+            '#[test]\nfn user_journey_one() {}\n#[test]\nfn user_journey_two() {}\n'
+        )
+        git(f.work, 'add', '.')
+        git(f.work, 'commit', '-qm', '2 journeys and 4 tests')
+        git(f.work, 'push', '-qf', 'origin', 'feature')
+        f.set_github()
+        env_l2 = self._record_graded_all(f, [f'R{i}' for i in range(1, 10)])
+        chk_j = f.gate('check', '--repo', 'owner/app', '--pr', '7', '--json', env=env_l2)
+        checks_j = {c['name']: (c['status'], c['detail']) for c in json.loads(chk_j.stdout)['checks']}
+        self.assertEqual(chk_j.returncode, 1, checks_j)
+        self.assertEqual(checks_j['test_budget'][0], 'FAIL', checks_j)
+        self.assertIn('journeys 2 > 1', checks_j['test_budget'][1])
+
+    def test_bugfix_test_outside_budget_verified_mechanically_fail_on_base_pass_on_head(self) -> None:
+        # Feature PR on Tier S (2 rules -> cap 1 journey + 1 test) adds:
+        # - 1 feature test (passes on base AND head — NOT a bug fix)
+        # - 1 real bug-fix test (fails on base where add() ignores bug, passes on head)
+        f = self.world()
+        # Base has `add(a, b) -> a + b`. On head, fix a bug: reject None with ValueError, plus keep add() working.
+        (f.work / 'app.py').write_text(
+            'def add(a, b):\n'
+            '    if a is None or b is None:\n'
+            '        raise ValueError("none not allowed")\n'
+            '    return b + a\n'
+        )
+        (f.work / 'test_app.py').write_text(
+            'import unittest\nfrom app import add\n\n\nclass T(unittest.TestCase):\n'
+            '    def test_add(self):\n        self.assertEqual(add(1, 2), 3)\n'
+            '    def test_feature_commutes(self):\n        self.assertEqual(add(4, 5), 9)\n'
+            '    def test_bugfix_rejects_none(self):\n'
+            '        with self.assertRaises(ValueError):\n            add(None, 1)\n\n\n'
+            "if __name__ == '__main__':\n    unittest.main()\n"
+        )
+        git(f.work, 'commit', '-qam', 'fix none bug and add 2 tests')
+        git(f.work, 'push', '-qf', 'origin', 'feature')
+        f.set_github()
+        f.record_all()
+        env = self._record_graded_ak(f, ['R1', 'R2'])
+
+        # Before verifying bugfix-test, 2 added tests exceed Tier S cap (1 + 1).
+        chk_before = f.gate('check', '--repo', 'owner/app', '--pr', '7', '--json', env=env)
+        checks_before = {c['name']: (c['status'], c['detail']) for c in json.loads(chk_before.stdout)['checks']}
+        self.assertEqual(chk_before.returncode, 1, checks_before)
+        self.assertEqual(checks_before['test_budget'][0], 'FAIL', checks_before)
+
+        # 1. A test that PASSES on base MUST be refused by `gate record bugfix-test`!
+        bad_pass_base = f.gate(
+            'record', 'bugfix-test', '--test', 'test_app.py::T.test_feature_commutes', '--',
+            sys.executable, '-m', 'unittest', 'test_app.T.test_feature_commutes',
+            env=env,
+        )
+        self.assertEqual(bad_pass_base.returncode, 1, bad_pass_base.stdout + bad_pass_base.stderr)
+        self.assertIn('PASSED on base', bad_pass_base.stderr)
+
+        # 2. A command that fails on head MUST be refused!
+        bad_fail_head = f.gate(
+            'record', 'bugfix-test', '--test', 'test_app.py::T.test_bugfix_rejects_none', '--',
+            sys.executable, '-c', 'import sys; "test_bugfix_rejects_none"; sys.exit(1)',
+            env=env,
+        )
+        self.assertEqual(bad_fail_head.returncode, 1, bad_fail_head.stdout + bad_fail_head.stderr)
+        self.assertIn('FAILED on head', bad_fail_head.stderr)
+
+        # 3. Untargeted command when multiple tests were added in the same file MUST be refused!
+        bad_untargeted = f.gate(
+            'record', 'bugfix-test', '--test', 'test_app.py::T.test_feature_commutes', '--',
+            sys.executable, '-m', 'unittest', 'test_app',
+            env=env,
+        )
+        self.assertEqual(bad_untargeted.returncode, 2, bad_untargeted.stdout + bad_untargeted.stderr)
+        self.assertIn('must target', bad_untargeted.stderr)
+
+        # 4. Mechanically verify the real bug-fix test: fails on base (TypeError, not ValueError), passes on head!
+        good_bf = f.gate(
+            'record', 'bugfix-test', '--test', 'test_app.py::T.test_bugfix_rejects_none', '--',
+            sys.executable, '-m', 'unittest', 'test_app.T.test_bugfix_rejects_none',
+            env=env,
+        )
+        self.assertEqual(good_bf.returncode, 0, good_bf.stdout + good_bf.stderr)
+        rec = self.last_receipt(f)
+        self.assertEqual(rec['kind'], 'bugfix_test')
+        self.assertEqual(rec['tests'], ['test_app.py::T.test_bugfix_rejects_none'])
+        self.assertNotEqual(rec['base_exit'], 0)
+        self.assertEqual(rec['head_exit'], 0)
+
+        # Now `gate check` PASSES: 1 counted feature test <= 1, plus 1 verified bug-fix test outside budget!
+        chk_after = f.gate('check', '--repo', 'owner/app', '--pr', '7', '--json', env=env)
+        checks_after = {c['name']: (c['status'], c['detail']) for c in json.loads(chk_after.stdout)['checks']}
+        self.assertEqual(chk_after.returncode, 0, checks_after)
+        self.assertEqual(
+            checks_after['test_budget'],
+            ('PASS', 'tier S (2 rule(s), cap 1 journey + 1 test(s)): added 0 journey(s) + 1 test(s), 1 bug-fix test(s) verified'),
+        )
+
+        # 5. If the PR's base moves (e.g. another commit lands on main), the bugfix-test receipt becomes stale and fails!
+        old_base = f.base()
+        git(f.work, 'checkout', '-q', 'main')
+        (f.work / 'README.md').write_text('base moved\n')
+        git(f.work, 'add', 'README.md')
+        git(f.work, 'commit', '-qm', 'advance main')
+        git(f.work, 'push', '-q', 'origin', 'main')
+        git(f.work, 'checkout', '-q', 'feature')
+        git(f.work, 'merge', '-q', 'main', '-m', 'merge main')
+        git(f.work, 'push', '-qf', 'origin', 'feature')
+        f.set_github()
+        env_moved = self._record_graded_all(f, ['R1', 'R2'])
+        chk_stale = f.gate('check', '--repo', 'owner/app', '--pr', '7', '--json', env=env_moved)
+        checks_stale = {c['name']: (c['status'], c['detail']) for c in json.loads(chk_stale.stdout)['checks']}
+        self.assertEqual(chk_stale.returncode, 1, checks_stale)
+        self.assertEqual(checks_stale['test_budget'][0], 'FAIL', checks_stale)
+        self.assertNotEqual(f.base(), old_base)
+
 
 if __name__ == '__main__':
     unittest.main()

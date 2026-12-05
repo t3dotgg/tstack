@@ -404,6 +404,50 @@ export function buildKeyArbitrationInstructions(params: {
   return lines.join("\n");
 }
 
+export type TestBudgetTier = "S" | "M" | "L";
+
+export interface TestBudget {
+  readonly tier: TestBudgetTier;
+  readonly ruleCount: number;
+  readonly maxJourneys: number;
+  readonly maxTests: number;
+}
+
+/**
+ * Computes a new feature's test budget from the locked answer key's unique rule count:
+ * - S (1–3 rules): 1 journey + 1 test
+ * - M (4–7 rules): 1 journey + 2 tests
+ * - L (8+ rules):  1 journey + 4 tests (the cap)
+ */
+export function computeTestBudget(ruleCount: number): TestBudget {
+  if (!Number.isInteger(ruleCount) || ruleCount < 1) {
+    throw new Error(`Invalid locked ruleCount '${String(ruleCount)}' for test budget (expected integer >= 1).`);
+  }
+  if (ruleCount <= 3) {
+    return { tier: "S", ruleCount, maxJourneys: 1, maxTests: 1 };
+  }
+  if (ruleCount <= 7) {
+    return { tier: "M", ruleCount, maxJourneys: 1, maxTests: 2 };
+  }
+  return { tier: "L", ruleCount, maxJourneys: 1, maxTests: 4 };
+}
+
+export function buildTestBudgetBuilderSection(rules: ReadonlyArray<string>): string | undefined {
+  const uniqueRules = [...new Set(rules.map((r) => r.trim()).filter(Boolean))];
+  if (uniqueRules.length === 0) return undefined;
+  const budget = computeTestBudget(uniqueRules.length);
+  const testWord = budget.maxTests === 1 ? "test" : "tests";
+  return [
+    "### Test Budget (Enforced by Merge Gate)",
+    "",
+    `- **Tier:** \`${budget.tier}\` (${budget.ruleCount} locked answer-key rule(s))`,
+    `- **Allowance:** at most **${budget.maxJourneys} added journey** + **${budget.maxTests} added ${testWord}** across the PR diff.`,
+    "- **Pick the most important tests:** prioritize the highest-value end-to-end journey and the most important unit/property checks within this cap. The locked answer key already grades all contract rules exhaustively — do NOT add extra tests beyond this budget.",
+    "- **Mechanical gate enforcement:** `gate check` parses the test files' diff to count added journeys and tests and **FAILS** when over budget.",
+    "- **Bug-fix tests outside the budget:** a regression test for a pre-existing bug is outside this feature budget only when mechanically verified via `gate record bugfix-test` to **fail on base and pass on head**.",
+  ].join("\n");
+}
+
 export function buildLockedEntryPointBuilderSection(params: {
   readonly gradeMode: KeyGradeMode;
   readonly entryPoint: EntryPointSpec;
@@ -617,6 +661,7 @@ function buildBriefSuffix(params: AssembleBriefParams): string {
         ...INTEGRITY_JUDGE_RUBRIC_LINES,
         "",
         "- For every scanned flag listed above, output one entry in `rulings` with `flag_id` (exact scanned ID), `ruling` (`KEEP` | `REPLACE` | `REVERT`), `rule` (`R1`–`R8`), `category` (short lowercase hyphen slug naming the failure mode or outcome class), `reason`, and `alternative` (required non-empty strongest check that passes with correct code when `ruling` is `REPLACE` or `REVERT`; `null` for `KEEP`).",
+        "- Test budget: do NOT request adding more tests. Judge ONLY whether each flagged hunk weakens, breaks, or relaxes checking under R1–R8; never ask the builder to add extra tests.",
         "- Put rulings for the scanned test-integrity flags ONLY in `rulings` (one entry per scanned flag, no missing or extra IDs). Put any verification of builder claims strictly in `claim_rulings` (or `[]` when no claims are listed), never in `rulings`.",
         "- Submit exactly one schema-valid JSON answer via `t3_submit_output`.",
       );
@@ -634,6 +679,7 @@ function buildBriefSuffix(params: AssembleBriefParams): string {
       contextLines.push(
         "- Rubric: a blocker is a wrong outcome in real use within the request's scope. Edge cases beyond what the request asks, extra hardening and \"while you're here\" items are out of scope, and out of scope never blocks.",
         "- Set `in_scope` on every finding: `true` only when it shows the change fails the request as written or breaks something that worked before; otherwise `false`. Out-of-scope findings are recorded as follow-ups in the PR, not fixed in this change.",
+        "- Test budget: do NOT request adding more tests. The merge gate enforces a strict test-addition budget based on the locked answer key's rule count; review behavior and existing checks without asking for additional tests.",
       );
     }
     if (params.role === "arbiter") {

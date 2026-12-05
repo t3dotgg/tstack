@@ -3,6 +3,7 @@
 
   gate record proof -- <command...>
   gate record answer-key (--key FILE --runner CMD --files PATH... [--manifest FILE] [--redraw-cmd CMD] [--attempt N] | --skip-reason TEXT)
+  gate record bugfix-test --test TEST_ID [--base BRANCH] [--pr N] -- <command...>
   gate record sweep (--dir WORK_FOLDER --new-cmd CMD | --skip-reason TEXT) [--base BRANCH] [--pr N]
   gate record integrity [--base BRANCH] [--pr N] --author-model M [--judge-model M --rulings FILE|-]
   gate record review --model M --author-model M --verdict APPROVE|CHANGES --rounds N --reviewed-base SHA --reviewed-head SHA [--pr N]
@@ -69,6 +70,7 @@ TSTACK_CHECKPOINTS_AUDIT (default: checkpoints/audit.py in the same places).
 from __future__ import annotations
 
 import argparse
+import ast
 import contextlib
 import fcntl
 import hashlib
@@ -79,8 +81,9 @@ import shlex
 import subprocess
 import sys
 import tempfile
+from collections import Counter
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, NoReturn
 
 Json = dict[str, Any]
@@ -880,6 +883,9 @@ def cmd_record(args: argparse.Namespace) -> int:
                 prev_layers = _prior_manifest_layers(existing)
                 if prev_layers:
                     die('cannot drop previously locked layers; use --key/--manifest to preserve accepted layers', 1)
+                recorded_rules = _parse_require_rules_arg(getattr(args, 'require_rules', None))
+                if not recorded_rules and args.inputs:
+                    recorded_rules = _extract_rules_from_json_file(args.inputs)
                 append_receipt_unlocked('answer_key', {
                     'grade_mode': grade_mode,
                     'key_sha256': inputs_sha,
@@ -887,6 +893,8 @@ def cmd_record(args: argparse.Namespace) -> int:
                     'attempt': rec_data.get('attempt', args.attempt),
                     'accepted': True,
                     'canary_leaked': False,
+                    'rules': recorded_rules,
+                    'rule_count': len(recorded_rules),
                     'files': tracked_files,
                     'manifest': '',
                     'manifest_layers': {},
@@ -954,12 +962,15 @@ def cmd_record(args: argparse.Namespace) -> int:
                     or run(['git', 'symbolic-ref', '--quiet', 'HEAD']).stdout.strip() != start_ref
                     or receipts_path() != start_receipts_path):
                 die('HEAD or branch changed while recording answer-key receipt', 1)
+            recorded_rules = _extract_rules_from_json_file(str(key_p))
             append_receipt_unlocked('answer_key', {
                 'key_sha256': rec_data['key_sha256'],
                 'cases_sha256': rec_data.get('cases_sha256', ''),
                 'attempt': rec_data.get('attempt', args.attempt),
                 'accepted': True,
                 'canary_leaked': False,
+                'rules': recorded_rules,
+                'rule_count': len(recorded_rules),
                 'files': tracked_files,
                 'manifest': manifest_str,
                 'manifest_layers': new_layers,
@@ -1104,6 +1115,8 @@ def cmd_record(args: argparse.Namespace) -> int:
                 'reviewed_base': reviewed_base, 'diff_sha256': fp, 'pr': pr_number,
             }, head=reviewed_head, path=path)
         return 0
+    if args.step == 'bugfix-test':
+        return record_bugfix_test(args)
     if args.step == 'canary':
         return record_canary()
     if args.step == 'e2e':
@@ -1720,6 +1733,679 @@ def record_e2e(run_dir_arg: str) -> int:
     return 0
 
 
+# -- test budget & bug-fix tests -------------------------------------------------------------
+BUDGET_NON_CODE_EXTS = (
+    '.md', '.txt', '.rst', '.adoc', '.toml', '.json', '.yml', '.yaml', '.lock', '.csv',
+    '.xml', '.plist', '.properties', '.snap', '.golden', '.png', '.jpg', '.jpeg', '.svg',
+    '.gif', '.pdf', '.webp', '.ico', '.html', '.css',
+)
+BUDGET_TEST_DIRS = {'test', 'tests', '__tests__', 'spec', 'specs', 'commontest', 'androidtest', 'unittest'}
+BUDGET_JOURNEY_DIRS = {'journeys', 'e2e'}
+BUDGET_TEST_NAME_RE = re.compile(
+    r'(?:^test_.*\.py|_test\.(?:py|go|rs|exs?)|\.(?:test|spec)\.[cm]?[jt]sx?|'
+    r'Tests?\.swift|Tests?\.kt|Tests?\.java|_tests?\.rs|_spec\.rb|^tests?\.rs)$'
+)
+BUDGET_JOURNEY_NAME_RE = re.compile(
+    r'(?:^journeys?\.rs$|\.journey\.[cm]?[jt]sx?$|Journeys?\.swift$|Journeys?\.kt$|'
+    r'^test_.*journey.*\.py$|_journey\.py$)'
+)
+BUDGET_JOURNEY_EXCLUDED_FILES = {
+    'GeneratedJourneys.swift',
+    'JourneyKit.swift',
+    'Journey.kt',
+}
+RUST_TEST_ATTR_RE = re.compile(r'#\[\s*(?:[A-Za-z_]\w*::)*(?:test|rstest|wasm_bindgen_test)\b[^\]]*\]')
+RUST_ATTR_RE = re.compile(r'#!?\[[^\]]*\]')
+RUST_FN_RE = re.compile(r'\bfn\s+([A-Za-z_]\w*)\b')
+SWIFT_TEST_ATTR_RE = re.compile(r'@Test\b(?:\s*\([^)]*\))?')
+SWIFT_FUNC_RE = re.compile(r'\bfunc\s+([A-Za-z_]\w*)\s*[<(]')
+KOTLIN_TEST_ATTR_RE = re.compile(r'@(?:Test|ParameterizedTest)\b(?:\s*\([^)]*\))?')
+KOTLIN_FUN_RE = re.compile(r'\bfun\s+(?:`([^`]+)`|([A-Za-z_]\w*))\s*[<(]')
+JAVA_METHOD_RE = re.compile(r'\b(?:void|[A-Za-z_][\w<>,\s\[\]]*)\s+([A-Za-z_]\w*)\s*\(')
+KOTLIN_JOURNEY_FUN_RE = re.compile(r'\bfun\s+Journey\.([A-Za-z_]\w*)\s*\(')
+GO_TEST_FN_RE = re.compile(r'(?m)^\s*func\s+(Test[A-Za-z0-9_]*)\s*\(')
+JS_TEST_MODIFIERS = {'only', 'skip', 'todo', 'concurrent', 'failing', 'fails', 'serial', 'each', 'runIf', 'skipIf'}
+
+
+def test_budget_for_rules(rule_count: int) -> tuple[str, int, int]:
+    """Return (tier, max_journeys, max_tests) from the locked answer key's rule count."""
+    if rule_count < 1:
+        raise ValueError(f'rule_count must be >= 1, got {rule_count}')
+    if rule_count <= 3:
+        return ('S', 1, 1)
+    if rule_count <= 7:
+        return ('M', 1, 2)
+    return ('L', 1, 4)
+
+
+def _parse_require_rules_arg(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    seen: set[str] = set()
+    out: list[str] = []
+    for part in raw.split(','):
+        rule = part.strip()
+        if rule and rule not in seen:
+            seen.add(rule)
+            out.append(rule)
+    return out
+
+
+def _extract_rules_from_json_file(path_str: str | None) -> list[str]:
+    if not path_str:
+        return []
+    try:
+        data = json.loads(Path(path_str).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return []
+    cases = data.get('cases') if isinstance(data, dict) else None
+    if not isinstance(cases, list):
+        return []
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in cases:
+        if isinstance(item, dict) and isinstance(item.get('rule'), str):
+            rule = item['rule'].strip()
+            if rule and rule not in seen:
+                seen.add(rule)
+                out.append(rule)
+    return out
+
+
+def is_journey_file(path: str) -> bool:
+    low = path.lower()
+    if low.endswith(BUDGET_NON_CODE_EXTS):
+        return False
+    p = PurePosixPath(path)
+    name = p.name
+    if name in BUDGET_JOURNEY_EXCLUDED_FILES:
+        return False
+    parts = p.parts
+    if name == 'Journeys.kt' and any(seg.lower() == 'runner' for seg in parts[:-1]):
+        return False
+    if BUDGET_JOURNEY_NAME_RE.search(name):
+        return True
+    return any(seg.lower() in BUDGET_JOURNEY_DIRS or seg.lower().endswith('journeys') for seg in parts[:-1])
+
+
+def is_standalone_test_file(path: str) -> bool:
+    low = path.lower()
+    if low.endswith(BUDGET_NON_CODE_EXTS):
+        return False
+    if is_journey_file(path):
+        return True
+    parts = PurePosixPath(path).parts
+    if BUDGET_TEST_NAME_RE.search(parts[-1]):
+        return True
+    return any(
+        seg.lower() in BUDGET_TEST_DIRS or seg.endswith(('Tests', 'Test'))
+        for seg in parts[:-1]
+    )
+
+
+def is_test_budget_file(path: str) -> bool:
+    if is_standalone_test_file(path):
+        return True
+    # Inline Rust `#[cfg(test)]` modules live inside `.rs` source files.
+    return path.endswith('.rs')
+
+
+def _strip_c_like_comments_and_strings(source: str, *, rust: bool = False, backticks: bool = False,
+                                       triple_quotes: bool = False) -> str:
+    """Replace comments and string literals with spaces while preserving newlines."""
+    out: list[str] = []
+    n = len(source)
+    i = 0
+    while i < n:
+        ch = source[i]
+        nxt = source[i + 1] if i + 1 < n else ''
+        # Line comment
+        if ch == '/' and nxt == '/':
+            while i < n and source[i] != '\n':
+                out.append(' ')
+                i += 1
+            continue
+        # Block comment (nested for Rust/Swift)
+        if ch == '/' and nxt == '*':
+            out.extend((' ', ' '))
+            i += 2
+            depth = 1
+            while i < n and depth > 0:
+                if rust and source[i] == '/' and i + 1 < n and source[i + 1] == '*':
+                    depth += 1
+                    out.extend((' ', ' '))
+                    i += 2
+                elif source[i] == '*' and i + 1 < n and source[i + 1] == '/':
+                    depth -= 1
+                    out.extend((' ', ' '))
+                    i += 2
+                else:
+                    out.append('\n' if source[i] == '\n' else ' ')
+                    i += 1
+            continue
+        # Rust raw string r#"..."# / br#"..."#
+        if rust and ((ch == 'r' and (i == 0 or not (source[i - 1].isalnum() or source[i - 1] == '_')))
+                     or (ch == 'b' and nxt == 'r' and (i == 0 or not (source[i - 1].isalnum() or source[i - 1] == '_')))):
+            j = i + (2 if ch == 'b' else 1)
+            hashes = 0
+            while j < n and source[j] == '#':
+                hashes += 1
+                j += 1
+            if j < n and source[j] == '"':
+                out.extend(' ' * (j - i + 1))
+                i = j + 1
+                closing = '"' + ('#' * hashes)
+                while i < n:
+                    if source.startswith(closing, i):
+                        out.extend(' ' * len(closing))
+                        i += len(closing)
+                        break
+                    out.append('\n' if source[i] == '\n' else ' ')
+                    i += 1
+                continue
+        # Triple-quoted string (Swift / Kotlin)
+        if triple_quotes and source.startswith('"""', i):
+            out.extend('   ')
+            i += 3
+            while i < n:
+                if source.startswith('"""', i):
+                    out.extend('   ')
+                    i += 3
+                    break
+                if source[i] == '\\' and i + 1 < n:
+                    out.append(' ')
+                    out.append('\n' if source[i + 1] == '\n' else ' ')
+                    i += 2
+                else:
+                    out.append('\n' if source[i] == '\n' else ' ')
+                    i += 1
+            continue
+        # Double-quoted string
+        if ch == '"':
+            out.append(' ')
+            i += 1
+            while i < n:
+                if source[i] == '\\' and i + 1 < n:
+                    out.append(' ')
+                    out.append('\n' if source[i + 1] == '\n' else ' ')
+                    i += 2
+                    continue
+                c = source[i]
+                out.append('\n' if c == '\n' else ' ')
+                i += 1
+                if c == '"':
+                    break
+            continue
+        # Single-quoted char/string (avoid Rust lifetimes like `'a` or `'static`)
+        if ch == "'":
+            if rust:
+                if i + 2 < n and source[i + 1] != '\\' and source[i + 2] == "'":
+                    out.extend('   ')
+                    i += 3
+                    continue
+                if i + 3 < n and source[i + 1] == '\\' and source[i + 3] == "'":
+                    out.extend('    ')
+                    i += 4
+                    continue
+                out.append(ch)
+                i += 1
+                continue
+            out.append(' ')
+            i += 1
+            while i < n:
+                if source[i] == '\\' and i + 1 < n:
+                    out.append(' ')
+                    out.append('\n' if source[i + 1] == '\n' else ' ')
+                    i += 2
+                    continue
+                c = source[i]
+                out.append('\n' if c == '\n' else ' ')
+                i += 1
+                if c == "'":
+                    break
+            continue
+        # Backtick raw/template string (Go / JS)
+        if backticks and ch == '`':
+            out.append(' ')
+            i += 1
+            while i < n:
+                if not rust and source[i] == '\\' and i + 1 < n:
+                    out.append(' ')
+                    out.append('\n' if source[i + 1] == '\n' else ' ')
+                    i += 2
+                    continue
+                c = source[i]
+                out.append('\n' if c == '\n' else ' ')
+                i += 1
+                if c == '`':
+                    break
+            continue
+        out.append(ch)
+        i += 1
+    return ''.join(out)
+
+
+def _extract_python_tests(source: str) -> list[str]:
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return [m.group(1) for m in re.finditer(r'(?m)^\s*(?:async\s+)?def\s+(test\w*)\s*\(', source)]
+    found: list[str] = []
+
+    def visit(nodes: list[ast.stmt], class_stack: list[str]) -> None:
+        for node in nodes:
+            if isinstance(node, ast.ClassDef):
+                visit(node.body, [*class_stack, node.name])
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if node.name.startswith('test_') or node.name == 'test':
+                    prefix = f'{".".join(class_stack)}.' if class_stack else ''
+                    found.append(f'{prefix}{node.name}')
+
+    visit(tree.body, [])
+    return found
+
+
+def _extract_rust_tests(source: str) -> list[str]:
+    clean = _strip_c_like_comments_and_strings(source, rust=True)
+    found: list[str] = []
+    pos = 0
+    for attr_m in RUST_TEST_ATTR_RE.finditer(clean):
+        if attr_m.start() < pos:
+            continue
+        cursor = attr_m.end()
+        while cursor < len(clean):
+            # Skip whitespace and additional attributes (e.g. #[ignore], #[should_panic])
+            ws = re.match(r'\s+', clean[cursor:])
+            if ws:
+                cursor += ws.end()
+                continue
+            extra = RUST_ATTR_RE.match(clean, cursor)
+            if extra:
+                cursor = extra.end()
+                continue
+            mod = re.match(r'(?:pub(?:\s*\([^)]*\))?|async|unsafe|const|extern(?:\s+"[^"]*")?)\b', clean[cursor:])
+            if mod:
+                cursor += mod.end()
+                continue
+            fn_m = RUST_FN_RE.match(clean, cursor)
+            if fn_m:
+                found.append(fn_m.group(1))
+                pos = fn_m.end()
+            break
+    return found
+
+
+def _extract_js_ts_tests(source: str) -> list[str]:
+    """Tokenize JS/TS ignoring comments, strings and template literals; extract test()/it() declarations."""
+    tokens: list[tuple[str, str]] = []  # (kind, text)
+    n = len(source)
+    i = 0
+    while i < n:
+        ch = source[i]
+        nxt = source[i + 1] if i + 1 < n else ''
+        if ch.isspace():
+            i += 1
+            continue
+        if ch == '/' and nxt == '/':
+            while i < n and source[i] != '\n':
+                i += 1
+            continue
+        if ch == '/' and nxt == '*':
+            i += 2
+            while i + 1 < n and not (source[i] == '*' and source[i + 1] == '/'):
+                i += 1
+            i += 2
+            continue
+        if ch in ('"', "'", '`'):
+            quote = ch
+            i += 1
+            buf: list[str] = []
+            while i < n:
+                if source[i] == '\\' and i + 1 < n:
+                    buf.append(source[i + 1])
+                    i += 2
+                    continue
+                if source[i] == quote:
+                    i += 1
+                    break
+                buf.append(source[i])
+                i += 1
+            tokens.append(('str', ''.join(buf)))
+            continue
+        if ch.isalpha() or ch in ('_', '$'):
+            j = i + 1
+            while j < n and (source[j].isalnum() or source[j] in ('_', '$')):
+                j += 1
+            tokens.append(('id', source[i:j]))
+            i = j
+            continue
+        tokens.append(('sym', ch))
+        i += 1
+
+    found: list[str] = []
+    disallowed_prev = {'.', 'function', 'const', 'let', 'var', 'class', 'import', 'export', 'type', 'interface'}
+    tlen = len(tokens)
+    idx = 0
+    unnamed = 0
+    while idx < tlen:
+        kind, text = tokens[idx]
+        if kind == 'id' and text in ('test', 'it'):
+            prev = tokens[idx - 1][1] if idx > 0 else ''
+            if prev not in disallowed_prev:
+                j = idx + 1
+                # Optional modifiers like test.only(...) / test.skip(...) / test.each([...])(...)
+                is_each = False
+                valid_chain = True
+                while j + 1 < tlen and tokens[j] == ('sym', '.') and tokens[j + 1][0] == 'id':
+                    mod = tokens[j + 1][1]
+                    if mod not in JS_TEST_MODIFIERS:
+                        valid_chain = False
+                        break
+                    j += 2
+                    if mod == 'each' and j < tlen and tokens[j] == ('sym', '('):
+                        is_each = True
+                        depth = 1
+                        j += 1
+                        while j < tlen and depth > 0:
+                            if tokens[j] == ('sym', '('):
+                                depth += 1
+                            elif tokens[j] == ('sym', ')'):
+                                depth -= 1
+                            j += 1
+                if valid_chain and j < tlen and tokens[j] == ('sym', '('):
+                    name = ''
+                    if j + 1 < tlen and tokens[j + 1][0] == 'str':
+                        raw_name = ' '.join(tokens[j + 1][1].split())
+                        name = raw_name[:80]
+                    if not name:
+                        unnamed += 1
+                        name = f'{text}{".each" if is_each else ""}#{unnamed}'
+                    found.append(name)
+                    idx = j + 1
+                    continue
+        idx += 1
+    return found
+
+
+def _extract_swift_tests(source: str) -> list[str]:
+    clean = _strip_c_like_comments_and_strings(source, rust=True, triple_quotes=True)
+    found: list[str] = []
+    seen_spans: set[int] = set()
+    for attr_m in SWIFT_TEST_ATTR_RE.finditer(clean):
+        fn_m = SWIFT_FUNC_RE.search(clean, attr_m.end())
+        if fn_m:
+            between = clean[attr_m.end():fn_m.start()]
+            if '{' not in between and '}' not in between:
+                found.append(fn_m.group(1))
+                seen_spans.add(fn_m.start())
+    for fn_m in SWIFT_FUNC_RE.finditer(clean):
+        if fn_m.start() in seen_spans:
+            continue
+        if fn_m.group(1).startswith('test'):
+            found.append(fn_m.group(1))
+    return found
+
+
+def _extract_kotlin_java_tests(source: str, *, journey_file: bool) -> list[str]:
+    clean = _strip_c_like_comments_and_strings(source, triple_quotes=True)
+    found: list[str] = []
+    seen_pos: set[int] = set()
+    for attr_m in KOTLIN_TEST_ATTR_RE.finditer(clean):
+        window = clean[attr_m.end():attr_m.end() + 400]
+        km = KOTLIN_FUN_RE.search(window)
+        if km and '{' not in window[:km.start()] and '}' not in window[:km.start()]:
+            name = (km.group(1) or km.group(2) or '').strip()
+            if name:
+                found.append(name)
+                seen_pos.add(attr_m.end() + km.start())
+                continue
+        jm = JAVA_METHOD_RE.search(window)
+        if jm and '{' not in window[:jm.start()] and '}' not in window[:jm.start()]:
+            found.append(jm.group(1))
+            seen_pos.add(attr_m.end() + jm.start())
+    if journey_file:
+        for jm in KOTLIN_JOURNEY_FUN_RE.finditer(clean):
+            if jm.start() not in seen_pos:
+                found.append(jm.group(1))
+    return found
+
+
+def _extract_go_tests(source: str) -> list[str]:
+    clean = _strip_c_like_comments_and_strings(source, backticks=True)
+    return [m.group(1) for m in GO_TEST_FN_RE.finditer(clean)]
+
+
+def extract_tests_from_source(path: str, source: str) -> list[str]:
+    low = path.lower()
+    if low.endswith('.py'):
+        return _extract_python_tests(source)
+    if low.endswith('.rs'):
+        return _extract_rust_tests(source)
+    if low.endswith(('.ts', '.tsx', '.js', '.jsx', '.mts', '.cts', '.mjs', '.cjs')):
+        return _extract_js_ts_tests(source)
+    if low.endswith('.swift'):
+        return _extract_swift_tests(source)
+    if low.endswith(('.kt', '.kts', '.java')):
+        return _extract_kotlin_java_tests(source, journey_file=is_journey_file(path))
+    if low.endswith('_test.go'):
+        return _extract_go_tests(source)
+    return []
+
+
+def _git_blob_text(rev: str, rel_path: str) -> str:
+    proc = subprocess.run(['git', 'show', f'{rev}:{rel_path}'], capture_output=True)
+    if proc.returncode != 0:
+        return ''
+    return proc.stdout.decode('utf-8', errors='replace')
+
+
+def _git_blob_bytes(rev: str, rel_path: str) -> bytes | None:
+    proc = subprocess.run(['git', 'show', f'{rev}:{rel_path}'], capture_output=True)
+    if proc.returncode != 0:
+        return None
+    return proc.stdout
+
+
+def _git_file_mode(rev: str, rel_path: str) -> str:
+    proc = run(['git', 'ls-tree', '--full-tree', rev, '--', rel_path])
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return '100644'
+    return proc.stdout.strip().split(' ', 1)[0]
+
+
+def diff_added_tests(base: str, head: str) -> tuple[list[str], list[str]]:
+    """Parse changed test files between base and head and return (added_journeys, added_tests)."""
+    proc = run(['git', 'diff', '--name-status', '-z', '--no-renames', '--no-relative', base, head])
+    if proc.returncode != 0:
+        raise RuntimeError(f'git diff --name-status failed: {proc.stderr.strip()}')
+    fields = proc.stdout.split('\x00')
+    added_journeys: list[str] = []
+    added_tests: list[str] = []
+    entries: list[tuple[str, str]] = []
+    for status, rel_path in zip(fields[0::2], fields[1::2]):
+        if status and rel_path:
+            entries.append((status[0], rel_path))
+    for status, rel_path in sorted(entries, key=lambda item: item[1]):
+        if status == 'D' or not is_test_budget_file(rel_path):
+            continue
+        head_src = _git_blob_text(head, rel_path)
+        head_names = extract_tests_from_source(rel_path, head_src)
+        if not head_names:
+            continue
+        base_names = [] if status == 'A' else extract_tests_from_source(rel_path, _git_blob_text(base, rel_path))
+        base_counts = Counter(base_names)
+        head_counts = Counter(head_names)
+        seen: Counter[str] = Counter()
+        target = added_journeys if is_journey_file(rel_path) else added_tests
+        for name in head_names:
+            seen[name] += 1
+            if seen[name] > base_counts[name]:
+                suffix = f'#{seen[name]}' if head_counts[name] > 1 else ''
+                target.append(f'{rel_path}::{name}{suffix}')
+    return added_journeys, added_tests
+
+
+def _splice_rust_cfg_test(base_src: str, head_src: str) -> str | None:
+    """Keep base production code before `#[cfg(test)]` and take head's `#[cfg(test)]` module onward."""
+    m_head = re.search(r'(?m)^\s*#\[cfg\(test\)\]', head_src)
+    if not m_head:
+        return None
+    m_base = re.search(r'(?m)^\s*#\[cfg\(test\)\]', base_src)
+    prod_base = base_src[:m_base.start()] if m_base else base_src
+    if prod_base and not prod_base.endswith('\n'):
+        prod_base += '\n'
+    return prod_base + head_src[m_head.start():]
+
+
+def _resolve_bugfix_test_id(requested: str, all_added: list[str]) -> str:
+    req = requested.strip()
+    if not req:
+        die('--test must be non-empty')
+    if req in all_added:
+        return req
+    matches = [
+        item for item in all_added
+        if item.split('::', 1)[1] == req or item.split('::', 1)[1].rsplit('.', 1)[-1] == req
+    ]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        die(f'--test {req!r} matches multiple added tests ({", ".join(matches)}); pass the full path::name')
+    listed = ', '.join(all_added[:10]) if all_added else '(none)'
+    die(f'--test {req!r} is not an added test between base and HEAD (added tests: {listed})')
+
+
+def _link_untracked_node_modules(repo_root: Path, worktree_dir: Path) -> None:
+    src = repo_root / 'node_modules'
+    dst = worktree_dir / 'node_modules'
+    if src.is_dir() and not dst.exists():
+        # Only symlink when node_modules is untracked/ignored in repo_root.
+        tracked = run(['git', 'ls-files', '--error-unmatch', 'node_modules']).returncode == 0
+        if not tracked:
+            os.symlink(src, dst)
+
+
+def record_bugfix_test(args: argparse.Namespace) -> int:
+    require_clean('bugfix-test')
+    if not args.command:
+        die('usage: gate record bugfix-test --test <path::name|name> [--base BRANCH] [--pr N] -- <command...>')
+    head = git('rev-parse', 'HEAD')
+    repo_root = Path(git('rev-parse', '--show-toplevel')).resolve()
+    path = receipts_path()
+    _, base_sha, pr_num = record_base(args.base, 'bugfix-test', 'the bug-fix test check', 'verify bugfix-test', args.pr)
+    added_journeys, added_tests = diff_added_tests(base_sha, head)
+    all_added = [*added_journeys, *added_tests]
+    canonical = _resolve_bugfix_test_id(args.test, all_added)
+    target_file, target_name = canonical.split('::', 1)
+
+    # Anti-bundling check: command must target this test (or its file when it is the sole added test in that file).
+    same_file_added = [t for t in all_added if t.startswith(f'{target_file}::')]
+    cmd_str = shlex.join(args.command)
+    leaf = target_name.rsplit('.', 1)[-1].split('#', 1)[0]
+    base_name_no_dup = target_name.split('#', 1)[0]
+    targets_name = (base_name_no_dup in cmd_str) or (leaf in cmd_str)
+    targets_file = (target_file in cmd_str) or (PurePosixPath(target_file).stem in cmd_str)
+    if len(same_file_added) > 1 and not targets_name:
+        die(f'file {target_file} adds {len(same_file_added)} tests, so the bugfix-test command must target '
+            f'{base_name_no_dup!r} directly (command: `{cmd_str}`)')
+    if len(same_file_added) == 1 and not (targets_name or targets_file):
+        die(f'bugfix-test command must name test {base_name_no_dup!r} or file {target_file!r} (command: `{cmd_str}`)')
+
+    # Collect changed standalone test-helper files (0 added tests) so imports resolve on base without touching prod code.
+    diff_proc = run(['git', 'diff', '--name-status', '-z', '--no-renames', '--no-relative', base_sha, head])
+    if diff_proc.returncode != 0:
+        die(f'git diff failed: {diff_proc.stderr.strip()}')
+    fields = diff_proc.stdout.split('\x00')
+    added_files_set = {item.split('::', 1)[0] for item in all_added}
+    overlay_helpers: list[tuple[str, str]] = []
+    for st, rel in zip(fields[0::2], fields[1::2]):
+        if not st or not rel or rel == target_file:
+            continue
+        if is_standalone_test_file(rel) and rel not in added_files_set:
+            overlay_helpers.append((st[0], rel))
+
+    test_file_hashes: dict[str, str] = {}
+    head_target_bytes = _git_blob_bytes(head, target_file)
+    if head_target_bytes is None:
+        die(f'cannot read {target_file} at {head[:12]}')
+    test_file_hashes[target_file] = hashlib.sha256(head_target_bytes).hexdigest()
+
+    with tempfile.TemporaryDirectory(prefix='tstack-bugfix-verify-') as td:
+        base_wt = Path(td) / 'base'
+        head_wt = Path(td) / 'head'
+        created_wts: list[Path] = []
+        try:
+            for wt, rev in ((base_wt, base_sha), (head_wt, head)):
+                add_proc = run(['git', 'worktree', 'add', '--detach', '--quiet', str(wt), rev])
+                if add_proc.returncode != 0:
+                    die(f'cannot create temporary worktree at {rev[:12]}: {add_proc.stderr.strip()}')
+                created_wts.append(wt)
+                _link_untracked_node_modules(repo_root, wt)
+
+            # Overlay ONLY the declared test file (and zero-added-test standalone helpers) onto base_wt.
+            target_dst = base_wt / target_file
+            target_dst.parent.mkdir(parents=True, exist_ok=True)
+            if is_standalone_test_file(target_file):
+                target_dst.write_bytes(head_target_bytes)
+                if _git_file_mode(head, target_file) == '100755':
+                    os.chmod(target_dst, 0o755)
+            elif target_file.endswith('.rs'):
+                base_src = _git_blob_text(base_sha, target_file)
+                head_src = head_target_bytes.decode('utf-8', errors='replace')
+                spliced = _splice_rust_cfg_test(base_src, head_src)
+                if spliced is None:
+                    die(f'{target_file} is a production Rust file without a separable #[cfg(test)] block; '
+                        'move the bug-fix test into a dedicated test file under tests/')
+                target_dst.write_text(spliced, encoding='utf-8')
+            else:
+                die(f'bug-fix test {canonical} must live in a standalone test file, not production file {target_file}')
+
+            for st, rel in overlay_helpers:
+                dst = base_wt / rel
+                if st == 'D':
+                    if dst.exists():
+                        dst.unlink()
+                else:
+                    blob = _git_blob_bytes(head, rel)
+                    if blob is not None:
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        dst.write_bytes(blob)
+                        if _git_file_mode(head, rel) == '100755':
+                            os.chmod(dst, 0o755)
+                        test_file_hashes[rel] = hashlib.sha256(blob).hexdigest()
+
+            base_proc = subprocess.run(args.command, cwd=base_wt, capture_output=True)
+            if base_proc.returncode == 0:
+                die(f'bug-fix test {canonical} PASSED on base {base_sha[:12]} (exit 0); '
+                    'a bug-fix test must FAIL on base and PASS on head', 1)
+
+            head_proc = subprocess.run(args.command, cwd=head_wt, capture_output=True)
+            if head_proc.returncode != 0:
+                detail = (head_proc.stderr or head_proc.stdout).decode('utf-8', errors='replace').strip()[:400]
+                die(f'bug-fix test {canonical} FAILED on head {head[:12]} (exit {head_proc.returncode}): {detail}', 1)
+        finally:
+            for wt in created_wts:
+                run(['git', 'worktree', 'remove', '--force', str(wt)])
+
+    with receipt_lock(path):
+        require_clean('bugfix-test')
+        if git('rev-parse', 'HEAD') != head or receipts_path() != path:
+            die('HEAD or branch changed while verifying bugfix-test; run `gate record bugfix-test` again')
+        append_receipt_unlocked('bugfix_test', {
+            'ok': True,
+            'base': base_sha,
+            'pr': pr_num,
+            'tests': [canonical],
+            'command': args.command,
+            'base_exit': base_proc.returncode,
+            'head_exit': head_proc.returncode,
+            'base_output_sha': hashlib.sha256(base_proc.stdout + base_proc.stderr).hexdigest(),
+            'head_output_sha': hashlib.sha256(head_proc.stdout + head_proc.stderr).hexdigest(),
+            'test_file_hashes': test_file_hashes,
+        }, head=head, path=path)
+    return 0
+
+
 # -- GitHub ----------------------------------------------------------------------------------
 def gh(*args: str, ok: tuple[int, ...] = (0,)) -> subprocess.CompletedProcess[str]:
     proc = run([*shlex.split(os.environ.get('TSTACK_GH', 'gh')), *args])
@@ -2006,6 +2692,108 @@ def evaluate(repo: str, number: int, *, auto: bool = False) -> list[Json]:
         else:
             add('review', False, f'no review receipt for the change at {head[:12]}; review it (sol-loop), then `gate record review`')
 
+    # Test budget (Option 4): count journeys and tests added in the diff against the locked answer key's
+    # rule count: S (1-3) = 1 journey + 1 test, M (4-7) = 1 + 2, L (8+) = 1 + 4 (the cap).
+    # Bug-fix tests are outside the budget only when mechanically verified (fail on base, pass on head).
+    budget_base, budget_base_err = pr_scope_base(pr, 'the test budget check', 'check')
+    if budget_base_err:
+        add('test_budget', False, budget_base_err)
+    else:
+        assert budget_base is not None
+        try:
+            added_journeys, added_tests = diff_added_tests(budget_base, head)
+        except RuntimeError as e:
+            add('test_budget', False, str(e))
+        else:
+            bugfix_recs = [r for r in on_head if r['kind'] == 'bugfix_test' and for_pr(r, number)]
+            verified_bugfix: set[str] = set()
+            stale_bugfix_bases: list[str] = []
+            for br in bugfix_recs:
+                if br.get('base') != budget_base:
+                    stale_bugfix_bases.append(str(br.get('base') or '')[:12])
+                    continue
+                if (br.get('ok') is not True
+                        or not isinstance(br.get('base_exit'), int) or isinstance(br.get('base_exit'), bool)
+                        or br['base_exit'] == 0
+                        or br.get('head_exit') != 0):
+                    continue
+                hashes = br.get('test_file_hashes')
+                if not isinstance(hashes, dict) or not hashes:
+                    continue
+                hashes_ok = True
+                for rel, expected_sha in hashes.items():
+                    blob = _git_blob_bytes(head, rel)
+                    if blob is None or hashlib.sha256(blob).hexdigest() != expected_sha:
+                        hashes_ok = False
+                        break
+                if not hashes_ok:
+                    continue
+                for tid in br.get('tests') or []:
+                    if isinstance(tid, str) and tid:
+                        verified_bugfix.add(tid)
+
+            counted_journeys = [t for t in added_journeys if t not in verified_bugfix]
+            counted_tests = [t for t in added_tests if t not in verified_bugfix]
+            exempt_count = (len(added_journeys) - len(counted_journeys)) + (len(added_tests) - len(counted_tests))
+            ak_latest = ak_recs[-1] if ak_recs else None
+            stale_note = (
+                f' (stale bugfix-test receipt(s) recorded on base {", ".join(sorted(set(stale_bugfix_bases)))}, '
+                f'but PR base is {budget_base[:12]})'
+                if stale_bugfix_bases else ''
+            )
+
+            if ak_latest is None:
+                if counted_journeys or counted_tests:
+                    add('test_budget', False,
+                        f'cannot evaluate test budget without an answer-key receipt on {head[:12]} '
+                        f'(PR adds {len(counted_journeys)} journey(s) + {len(counted_tests)} test(s)){stale_note}')
+                else:
+                    exempt_str = f' ({exempt_count} bug-fix test(s) verified fail-on-base/pass-on-head)' if exempt_count else ''
+                    add('test_budget', True, f'0 non-bugfix test(s) added{exempt_str}')
+            elif ak_latest['kind'] == 'answer_key_skip':
+                if counted_journeys or counted_tests:
+                    listed = ', '.join((counted_journeys + counted_tests)[:8])
+                    add('test_budget', False,
+                        f'answer-key skipped (no feature test budget), but PR adds {len(counted_journeys)} journey(s) + '
+                        f'{len(counted_tests)} test(s) [{listed}]{stale_note}; remove excess tests or verify bug-fix tests '
+                        'with `gate record bugfix-test`')
+                else:
+                    exempt_str = f'; {exempt_count} bug-fix test(s) verified fail-on-base/pass-on-head' if exempt_count else ''
+                    add('test_budget', True, f'0 non-bugfix test(s) added (answer-key skipped{exempt_str})')
+            else:
+                raw_rc = ak_latest.get('rule_count')
+                rule_count = raw_rc if isinstance(raw_rc, int) and not isinstance(raw_rc, bool) else len(ak_latest.get('rules') or [])
+                if rule_count < 1:
+                    if counted_journeys or counted_tests:
+                        add('test_budget', False,
+                            f'answer-key receipt on {head[:12]} has no locked rule count '
+                            f'(PR adds {len(counted_journeys)} journey(s) + {len(counted_tests)} test(s)){stale_note}; '
+                            'record answer-key with --require-rules or --key rules')
+                    else:
+                        exempt_str = f' ({exempt_count} bug-fix test(s) verified fail-on-base/pass-on-head)' if exempt_count else ''
+                        add('test_budget', True, f'0 non-bugfix test(s) added{exempt_str}')
+                else:
+                    tier, max_journeys, max_tests = test_budget_for_rules(rule_count)
+                    over_parts: list[str] = []
+                    if len(counted_journeys) > max_journeys:
+                        over_parts.append(
+                            f'journeys {len(counted_journeys)} > {max_journeys} [{", ".join(counted_journeys[:8])}]'
+                        )
+                    if len(counted_tests) > max_tests:
+                        over_parts.append(
+                            f'tests {len(counted_tests)} > {max_tests} [{", ".join(counted_tests[:8])}]'
+                        )
+                    if over_parts:
+                        add('test_budget', False,
+                            f'over test budget for tier {tier} ({rule_count} rule(s), cap {max_journeys} journey + {max_tests} test(s)): '
+                            f'{"; ".join(over_parts)}{stale_note}; remove excess tests or verify bug-fix tests with '
+                            '`gate record bugfix-test`')
+                    else:
+                        exempt_str = f', {exempt_count} bug-fix test(s) verified' if exempt_count else ''
+                        add('test_budget', True,
+                            f'tier {tier} ({rule_count} rule(s), cap {max_journeys} journey + {max_tests} test(s)): '
+                            f'added {len(counted_journeys)} journey(s) + {len(counted_tests)} test(s){exempt_str}')
+
     # Replay canary (Tier 1): required on PRs touching driver, gate/scripts, keytool, or scan.
     repo_root_for_canary = Path(git('rev-parse', '--show-toplevel')).resolve()
     canary_base, canary_base_err = pr_scope_base(pr, 'the canary scope check', 'check')
@@ -2289,6 +3077,12 @@ def main(argv: list[str] | None = None) -> int:
                     help='full commit SHA of the head the reviewer actually inspected (must equal HEAD)')
     rr.add_argument('--pr', type=int, help='the PR this review covers, when the branch has more than one '
                                            '(default: the branch\'s PR, from gh)')
+    rb = rsub.add_parser('bugfix-test', help='mechanically verify an added bug-fix test fails on base and passes on head, exempting it from the feature test budget')
+    rb.add_argument('--test', required=True, help='added test ID (path::name or unambiguous test name)')
+    rb.add_argument('--base', help='the PR\'s base branch, e.g. main (default: the PR\'s base, from gh; needed before the PR exists)')
+    rb.add_argument('--pr', type=int, help='the PR to read the base from, when the branch has more than one')
+    rb.add_argument('command', nargs=argparse.REMAINDER,
+                    help='the test command to run on base (must fail) and head (must pass), after --')
     rsub.add_parser('canary', help='run the Tier 1 deterministic replay canary (standard + moving_base) and record its receipt')
     re2e = rsub.add_parser('e2e', help='verify a real fullsend run dir reached merge_recorded and record a Tier 2 e2e receipt')
     re2e.add_argument('--run-dir', required=True, help='path to the completed fullsend run directory containing journal.jsonl')
@@ -2311,7 +3105,7 @@ def main(argv: list[str] | None = None) -> int:
                            help='for repos that use auto-merge or a merge queue: allow required checks still running, and let '
                                 'GitHub merge when they pass (still pinned to this head; merges directly if it can now)')
     args = p.parse_args(argv)
-    if args.cmd == 'record' and args.step == 'proof' and args.command[:1] == ['--']:
+    if args.cmd == 'record' and args.step in ('proof', 'bugfix-test') and args.command[:1] == ['--']:
         args.command = args.command[1:]
     return {'record': cmd_record, 'drop': cmd_drop, 'check': cmd_check, 'merge': cmd_merge}[args.cmd](args)
 
