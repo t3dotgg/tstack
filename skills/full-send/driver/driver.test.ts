@@ -576,7 +576,7 @@ describe("full-send driver, crash recovery, and CLI", () => {
   describe("CLI execution, flock contention, run IDs, and flag parsing", () => {
     test("three concurrent resume processes contend atomically on OS flock and strictly one executes", async () => {
       await withCase("concurrent-flock", { t3: { waitDelayMs: 300 } }, async (ctx) => {
-        const init = ctx.initRun("Concurrent resume exclusivity check.\n");
+        const init = ctx.initRun("Concurrent resume exclusivity check.\n", { omitMcpUrl: true });
         expect(init.mode).toBe("full");
         // Park and SIGKILL a full-pipeline worker after acquiring the flock so all 3 resumes race on a killed lock file.
         await sigkillAt(ctx, init, "before_stage:intake");

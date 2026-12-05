@@ -412,11 +412,19 @@ export function createDriverCase(opts: {
   };
   return {
     caseDir, repoDir, baseSha, headSha, stateDir, ghDbPath, fakeGh, fakeT3, cliEnv,
-    initRun(requestText: string, overrides: Partial<Parameters<typeof initializeRun>[0]> & { omitProjectId?: boolean } = {}) {
-      const { omitProjectId, ...rest } = overrides;
+    initRun(
+      requestText: string,
+      overrides: Partial<Parameters<typeof initializeRun>[0]> & { omitProjectId?: boolean; omitMcpUrl?: boolean } = {},
+    ) {
+      const { omitProjectId, omitMcpUrl, ...rest } = overrides;
       return initializeRun({
-        requestBytes: Buffer.from(requestText, "utf8"), repoRoot: repoDir, baseSha,
-        ...(omitProjectId ? {} : { projectId: TEST_PROJECT_ID }), stateDir, mcpUrl: fakeT3.mcpUrl, ...rest,
+        requestBytes: Buffer.from(requestText, "utf8"),
+        repoRoot: repoDir,
+        baseSha,
+        ...(omitProjectId ? {} : { projectId: TEST_PROJECT_ID }),
+        stateDir,
+        ...(omitMcpUrl ? {} : { mcpUrl: fakeT3.mcpUrl }),
+        ...rest,
       });
     },
     runPipe: (runId: string, overrides: Partial<PipelineOptions> = {}) =>
