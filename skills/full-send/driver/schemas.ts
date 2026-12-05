@@ -198,6 +198,9 @@ export interface ArbiterOutput {
 
 export const BUILDER_REPLY_ACTIONS = ["fix", "dispute", "decline"] as const;
 export type BuilderReplyAction = (typeof BUILDER_REPLY_ACTIONS)[number];
+const BLOCKER_REPLY_ACTIONS = ["fix", "dispute"] as const;
+const BLOCKER_REPLY_ACTION_SET = new Set<BuilderReplyAction>(BLOCKER_REPLY_ACTIONS);
+const ALL_REPLY_ACTION_SET = new Set<BuilderReplyAction>(BUILDER_REPLY_ACTIONS);
 
 export interface BuilderFindingResponse {
   readonly finding_id: string;
@@ -249,6 +252,12 @@ export function isCheckerRole(role: string): role is CheckerRole {
 
 interface OutputSchema<T> {
   toJsonSchema(): Record<string, unknown>;
+  /**
+   * Parse `raw` at `path`, appending all diagnostics to `errors`.
+   * Object schemas return partial records when individual fields fail so
+   * callers can still evaluate cross-field invariants and report every
+   * defect in a single repair prompt; callers MUST check `errors.length`.
+   */
   parse(raw: unknown, path: string, errors: string[]): T | undefined;
 }
 
@@ -495,7 +504,6 @@ const s = {
           return undefined;
         }
         const out: Record<string, unknown> = {};
-        let allValid = true;
         for (const [k, entry] of entries) {
           const optional = isObjectField(entry) && entry.optionalInValidator;
           const fieldSchema = isObjectField(entry) ? entry.schema : entry;
@@ -503,13 +511,26 @@ const s = {
           if (optional && !hasProp) continue;
           const childPath = path ? `${path}.${k}` : k;
           const parsed = fieldSchema.parse(raw[k], childPath, errors);
-          if (parsed === undefined) {
-            allValid = false;
-          } else {
+          if (parsed !== undefined) {
             out[k] = parsed;
           }
         }
-        return allValid ? (out as ObjectResult<F>) : undefined;
+        return out as ObjectResult<F>;
+      },
+    };
+  },
+
+  refine<T>(
+    inner: OutputSchema<T>,
+    check: (parsed: Partial<T>, raw: Record<string, unknown>, path: string, errors: string[]) => T | void,
+  ): OutputSchema<T> {
+    return {
+      toJsonSchema: () => inner.toJsonSchema(),
+      parse: (raw, path, errors) => {
+        const parsed = inner.parse(raw, path, errors);
+        if (parsed === undefined || !isPlainRecord(raw)) return undefined;
+        const transformed = check(parsed as Partial<T>, raw, path, errors);
+        return transformed !== undefined ? transformed : parsed;
       },
     };
   },
@@ -721,24 +742,18 @@ const ENTRY_POINT_DEF: OutputSchema<EntryPointSpec> = s.object({
   output_schema: s.string({ nonEmpty: true, trim: true }),
 });
 
-const RUNNER_DESCRIPTOR_RAW_DEF = s.object({
-  runtime: s.enum(RUNNER_RUNTIMES),
-  entry: s.string({ nonEmpty: true, trim: true }),
-  argv: s.array(s.string({ noNul: true }), { typeError: "must be an array of strings" }),
-});
-
-const RUNNER_DESCRIPTOR_DEF: OutputSchema<RunnerDescriptor> = {
-  toJsonSchema: () => RUNNER_DESCRIPTOR_RAW_DEF.toJsonSchema(),
-  parse: (raw, path, errors) => {
-    const parsed = RUNNER_DESCRIPTOR_RAW_DEF.parse(raw, path, errors);
-    if (!parsed) {
-      if (isPlainRecord(raw) && typeof raw.entry === "string" && raw.entry.trim()) {
-        validateRunnerEntryPath(raw.entry.trim(), path, errors);
-      }
-      return undefined;
-    }
-    const { runtime: rt, entry, argv } = parsed;
-    validateRunnerEntryPath(entry, path, errors);
+const RUNNER_DESCRIPTOR_DEF: OutputSchema<RunnerDescriptor> = s.refine(
+  s.object({
+    runtime: s.enum(RUNNER_RUNTIMES),
+    entry: s.string({ nonEmpty: true, trim: true }),
+    argv: s.array(s.string({ noNul: true }), { typeError: "must be an array of strings" }),
+  }),
+  (parsed, _raw, path, errors) => {
+    if (parsed.entry) validateRunnerEntryPath(parsed.entry, path, errors);
+    if (!parsed.runtime || !parsed.entry) return;
+    const rt = parsed.runtime;
+    const entry = parsed.entry;
+    const argv = parsed.argv ?? [];
     // General rule: bind executed argv strictly to the verified tracked `entry` using ONLY explicit operand-free leading flags.
     if (rt === "python3" || rt === "node") {
       const allowedLeading = rt === "python3" ? ALLOWED_PYTHON_LEADING_FLAGS : ALLOWED_NODE_LEADING_FLAGS;
@@ -810,9 +825,8 @@ const RUNNER_DESCRIPTOR_DEF: OutputSchema<RunnerDescriptor> = {
         errors.push(`${path}.entry must be a .swift file or Package.swift for runtime 'swift'`);
       }
     }
-    return { runtime: rt, entry, argv };
   },
-};
+);
 
 const BUILDER_GRADE_RUNNER_DEF = s.object({
   runtime: s.enum(RUNNER_RUNTIMES),
@@ -871,18 +885,52 @@ const PUBLIC_FIXTURE_DEF: OutputSchema<PublicFixtureCase> = {
   },
 };
 
-const KEY_WRITER_DEF = s.object(
-  {
-    status: s.enum(["contract", "no_contract"] as const),
-    oracle_command: s.nullable(s.string(), { typeArray: true }),
-    rules: s.array(s.string({ nonEmpty: true }), { typeError: "must be an array of strings" }),
-    reason: s.string({ nonEmpty: true }),
-    grade_mode: s.optionalInValidator(s.nullable(s.enum(KEY_GRADE_MODES))),
-    entry_point: s.optionalInValidator(s.nullable(ENTRY_POINT_DEF)),
-    base_runner: s.optionalInValidator(s.nullable(RUNNER_DESCRIPTOR_DEF)),
-    public_fixtures: s.optionalInValidator(s.array(PUBLIC_FIXTURE_DEF)),
+const KEY_WRITER_DEF: OutputSchema<KeyWriterOutput> = s.refine(
+  s.object(
+    {
+      status: s.enum(["contract", "no_contract"] as const),
+      oracle_command: s.nullable(s.string(), { typeArray: true }),
+      rules: s.array(s.string({ nonEmpty: true }), { typeError: "must be an array of strings" }),
+      reason: s.string({ nonEmpty: true }),
+      grade_mode: s.optionalInValidator(s.nullable(s.enum(KEY_GRADE_MODES))),
+      entry_point: s.optionalInValidator(s.nullable(ENTRY_POINT_DEF)),
+      base_runner: s.optionalInValidator(s.nullable(RUNNER_DESCRIPTOR_DEF)),
+      public_fixtures: s.optionalInValidator(s.array(PUBLIC_FIXTURE_DEF)),
+    },
+    { stopOnShapeError: true },
+  ),
+  (parsed, raw, _path, errors) => {
+    const hasTwoPhaseSpec = raw.entry_point !== undefined && raw.entry_point !== null;
+    if (parsed.status === "contract") {
+      if (!hasTwoPhaseSpec && (typeof raw.oracle_command !== "string" || raw.oracle_command.trim().length === 0)) {
+        errors.push("oracle_command must be a non-empty string when status is 'contract'");
+      }
+      if (Array.isArray(raw.rules) && raw.rules.length === 0) {
+        errors.push("rules must be non-empty when status is 'contract'");
+      }
+      if (hasTwoPhaseSpec) {
+        if (!parsed.grade_mode) {
+          errors.push("grade_mode must be 'oracle-grade' or 'old-code-grade' when entry_point is provided");
+        }
+        if (!parsed.public_fixtures || parsed.public_fixtures.length === 0) {
+          errors.push("public_fixtures must be non-empty when entry_point is provided");
+        }
+      }
+    } else if (parsed.status === "no_contract") {
+      if (raw.oracle_command !== null) {
+        errors.push("oracle_command must be null when status is 'no_contract'");
+      }
+      if (Array.isArray(raw.rules) && raw.rules.length > 0) {
+        errors.push("rules must be empty when status is 'no_contract'");
+      }
+      if (parsed.entry_point !== undefined && parsed.entry_point !== null) {
+        errors.push("entry_point must be null when status is 'no_contract'");
+      }
+      if (parsed.grade_mode !== undefined && parsed.grade_mode !== null) {
+        errors.push("grade_mode must be null when status is 'no_contract'");
+      }
+    }
   },
-  { stopOnShapeError: true },
 );
 
 function makeKeyOracleAuthorDef(allowEmptyOracle: boolean): OutputSchema<KeyOracleAuthorOutput> {
@@ -896,49 +944,137 @@ function makeKeyOracleAuthorDef(allowEmptyOracle: boolean): OutputSchema<KeyOrac
 
 const KEY_ORACLE_AUTHOR_DEF = makeKeyOracleAuthorDef(false);
 
-const KEY_ARBITRATION_DEF = s.object({
-  ruling: s.enum(["select_a", "select_b", "synthesize", "no_contract", "ambiguous"] as const),
-  grade_mode: s.nullable(s.enum(KEY_GRADE_MODES)),
-  entry_point: s.nullable(ENTRY_POINT_DEF),
-  rules: s.array(s.string({ nonEmpty: true, trim: true }), { typeError: "must be an array of strings" }),
-  public_fixtures: s.array(PUBLIC_FIXTURE_DEF),
-  base_runner: s.nullable(RUNNER_DESCRIPTOR_DEF),
-  reason: s.string({ nonEmpty: true }),
-});
+function makeKeyArbitrationDef(opts?: { readonly allowNoContract?: boolean }): OutputSchema<KeyArbitrationOutput> {
+  const allowNoContract = opts?.allowNoContract ?? true;
+  return s.refine<KeyArbitrationOutput>(
+    s.object({
+      ruling: s.enum(["select_a", "select_b", "synthesize", "no_contract", "ambiguous"] as const),
+      grade_mode: s.nullable(s.enum(KEY_GRADE_MODES)),
+      entry_point: s.nullable(ENTRY_POINT_DEF),
+      rules: s.array(s.string({ nonEmpty: true, trim: true }), { typeError: "must be an array of strings" }),
+      public_fixtures: s.array(PUBLIC_FIXTURE_DEF),
+      base_runner: s.nullable(RUNNER_DESCRIPTOR_DEF),
+      reason: s.string({ nonEmpty: true }),
+    }),
+    (parsed, raw, _path, errors) => {
+      if (parsed.ruling === "no_contract" && !allowNoContract) {
+        errors.push("ruling 'no_contract' is only allowed when key writers split on contract vs no_contract");
+      }
+      const requiresSpec = parsed.ruling === "select_a" || parsed.ruling === "select_b" || parsed.ruling === "synthesize";
+      if (requiresSpec) {
+        if (raw.grade_mode === null) {
+          errors.push(`grade_mode must be one of ${KEY_GRADE_MODES.join(", ")} when ruling is '${parsed.ruling}'`);
+        }
+        if (raw.entry_point === null) {
+          errors.push(`entry_point must be non-null when ruling is '${parsed.ruling}'`);
+        }
+        if (Array.isArray(raw.rules) && (parsed.rules?.length ?? 0) === 0) {
+          errors.push(`rules must be non-empty when ruling is '${parsed.ruling}'`);
+        }
+        if ((parsed.public_fixtures?.length ?? 0) === 0) {
+          errors.push(`public_fixtures must be non-empty when ruling is '${parsed.ruling}'`);
+        }
+      } else if (parsed.ruling === "no_contract") {
+        if (parsed.grade_mode !== undefined && parsed.grade_mode !== null) {
+          errors.push("grade_mode must be null when ruling is 'no_contract'");
+        }
+        if (raw.entry_point !== null) {
+          errors.push("entry_point must be null when ruling is 'no_contract'");
+        }
+        if (Array.isArray(raw.rules) && raw.rules.length > 0) {
+          errors.push("rules must be empty when ruling is 'no_contract'");
+        }
+        if ((parsed.public_fixtures?.length ?? 0) > 0) {
+          errors.push("public_fixtures must be empty when ruling is 'no_contract'");
+        }
+        if (parsed.base_runner !== undefined && parsed.base_runner !== null) {
+          errors.push("base_runner must be null when ruling is 'no_contract'");
+        }
+      }
+      if (parsed.rules) {
+        return { ...(parsed as KeyArbitrationOutput), rules: normalizeRuleIds(parsed.rules) };
+      }
+    },
+  );
+}
+
+const KEY_ARBITRATION_DEF = makeKeyArbitrationDef();
 
 function makeKeyOracleArbitrationDef(expectedIds?: ReadonlyArray<string>): OutputSchema<KeyOracleArbitrationOutput> {
-  const ids = dedupeNonEmptyIds(expectedIds);
-  return s.object({
-    rulings: s.array(
-      s.object({
-        id: s.string({ nonEmpty: true, trim: true, ...(ids.length > 0 ? { schemaEnum: ids } : {}) }),
-        choice: s.enum(["pick_a", "pick_b", "ambiguous"] as const),
-        reason: s.string({ nonEmpty: true, trim: true }),
-      }),
-      ids.length > 0 ? { minItems: ids.length, maxItems: ids.length, boundsAfterItems: true } : undefined,
-    ),
-    summary: s.string({ nonEmpty: true, trim: true }),
-  });
+  const schemaIds = dedupeNonEmptyIds(expectedIds);
+  const expectedSet = expectedIds ? new Set(expectedIds.map((id) => id.trim()).filter(Boolean)) : null;
+  return s.refine<KeyOracleArbitrationOutput>(
+    s.object({
+      rulings: s.array(
+        s.object({
+          id: s.string({ nonEmpty: true, trim: true, ...(schemaIds.length > 0 ? { schemaEnum: schemaIds } : {}) }),
+          choice: s.enum(["pick_a", "pick_b", "ambiguous"] as const),
+          reason: s.string({ nonEmpty: true, trim: true }),
+        }),
+        schemaIds.length > 0 ? { minItems: schemaIds.length, maxItems: schemaIds.length, boundsAfterItems: true } : undefined,
+      ),
+      summary: s.string({ nonEmpty: true, trim: true }),
+    }),
+    (parsed, _raw, _path, errors) => {
+      if (!expectedSet) return;
+      const seenIds = new Set<string>();
+      for (let i = 0; i < (parsed.rulings?.length ?? 0); i += 1) {
+        const id = parsed.rulings![i]?.id;
+        if (!id) continue;
+        if (!expectedSet.has(id)) {
+          errors.push(`rulings[${i}].id '${id}' is not in the expected disagreement ID set`);
+        } else if (seenIds.has(id)) {
+          errors.push(`duplicate ruling for disagreement id '${id}'`);
+        } else {
+          seenIds.add(id);
+        }
+      }
+      for (const id of expectedSet) {
+        if (!seenIds.has(id)) {
+          errors.push(`missing ruling for disagreement id '${id}'`);
+        }
+      }
+    },
+  );
 }
 
 const KEY_ORACLE_ARBITRATION_DEF = makeKeyOracleArbitrationDef();
 
-const REVIEWER_DEF = s.object({
-  verdict: s.enum(["APPROVE", "CHANGES"] as const),
-  reviewed_base: s.string({ sha40: true }),
-  reviewed_head: s.string({ sha40: true }),
-  findings: s.array(
-    s.object({
-      id: s.string({ nonEmpty: true }),
-      severity: s.enum(["blocker", "should", "nit"] as const),
-      category: s.string({ category: true }),
-      file: s.string({ nonEmpty: true }),
-      line: s.nullable(s.int({ min: 1 })),
-      summary: s.string({ nonEmpty: true }),
-      claim_challenged: s.nullable(s.string({ nonEmpty: true })),
-    }),
-  ),
-});
+const REVIEWER_DEF: OutputSchema<ReviewerOutput> = s.refine(
+  s.object({
+    verdict: s.enum(["APPROVE", "CHANGES"] as const),
+    reviewed_base: s.string({ sha40: true }),
+    reviewed_head: s.string({ sha40: true }),
+    findings: s.array(
+      s.object({
+        id: s.string({ nonEmpty: true }),
+        severity: s.enum(["blocker", "should", "nit"] as const),
+        category: s.string({ category: true }),
+        file: s.string({ nonEmpty: true }),
+        line: s.nullable(s.int({ min: 1 })),
+        summary: s.string({ nonEmpty: true }),
+        claim_challenged: s.nullable(s.string({ nonEmpty: true })),
+      }),
+    ),
+  }),
+  (parsed, raw, _path, errors) => {
+    const seenIds = new Set<string>();
+    let hasBlocker = false;
+    for (const f of parsed.findings ?? []) {
+      if (f.id) {
+        if (seenIds.has(f.id)) errors.push(`duplicate finding id '${f.id}'`);
+        seenIds.add(f.id);
+      }
+      if (f.severity === "blocker") hasBlocker = true;
+    }
+    if (hasBlocker && parsed.verdict !== "CHANGES") {
+      errors.push("verdict must be 'CHANGES' when any finding has severity 'blocker'");
+    }
+    if (parsed.verdict === "CHANGES" && Array.isArray(raw.findings) && raw.findings.length === 0) {
+      errors.push("verdict 'CHANGES' requires at least one finding");
+    }
+  },
+);
 
 const INTEGRITY_CLAIM_RULING_DEF = s.object({
   claim: s.string({ nonEmpty: true }),
@@ -964,17 +1100,62 @@ function makeIntegrityJudgeDef(opts?: {
     }),
     uniqueFlagIds.length > 0 ? { minItems: uniqueFlagIds.length, maxItems: uniqueFlagIds.length } : undefined,
   );
-  if (!includeClaimRulings) {
-    return s.object({
-      verdict: s.enum(["PASS", "CHANGES"] as const),
-      rulings: rulingsField,
-    });
-  }
-  const claimRulingsArray = s.array(INTEGRITY_CLAIM_RULING_DEF);
-  return s.object({
-    verdict: s.enum(["PASS", "CHANGES"] as const),
-    rulings: rulingsField,
-    claim_rulings: opts?.requireClaimRulings ? claimRulingsArray : s.optionalInValidator(claimRulingsArray),
+  const baseDef: OutputSchema<IntegrityJudgeOutput> = !includeClaimRulings
+    ? s.object({ verdict: s.enum(["PASS", "CHANGES"] as const), rulings: rulingsField })
+    : s.object({
+        verdict: s.enum(["PASS", "CHANGES"] as const),
+        rulings: rulingsField,
+        claim_rulings: opts?.requireClaimRulings
+          ? s.array(INTEGRITY_CLAIM_RULING_DEF)
+          : s.optionalInValidator(s.array(INTEGRITY_CLAIM_RULING_DEF)),
+      });
+
+  return s.refine(baseDef, (parsed, raw, _path, errors) => {
+    const seenFlags = new Set<string>();
+    let hasBlockingRuling = false;
+    const normalizedRulings: IntegrityRuling[] = [];
+    for (let i = 0; i < (parsed.rulings?.length ?? 0); i += 1) {
+      const r = parsed.rulings![i]!;
+      if (r.flag_id) {
+        if (seenFlags.has(r.flag_id)) errors.push(`duplicate ruling flag_id '${r.flag_id}'`);
+        seenFlags.add(r.flag_id);
+      }
+      if (r.ruling === "REPLACE" || r.ruling === "REVERT") hasBlockingRuling = true;
+      if (r.alternative !== undefined) {
+        const trimmedAlt = typeof r.alternative === "string" ? r.alternative.trim() : "";
+        if (r.ruling === "KEEP" && r.alternative !== null) {
+          errors.push(`rulings[${i}].alternative must be null when ruling is 'KEEP'`);
+        } else if ((r.ruling === "REPLACE" || r.ruling === "REVERT") && trimmedAlt.length === 0) {
+          errors.push(`rulings[${i}].alternative must be a non-empty string when ruling is '${r.ruling}'`);
+        }
+        normalizedRulings.push({ ...r, alternative: trimmedAlt.length > 0 ? trimmedAlt : null });
+      } else {
+        normalizedRulings.push(r);
+      }
+    }
+    if (uniqueFlagIds.length > 0 && Array.isArray(raw.rulings)) {
+      const expectedSet = new Set(uniqueFlagIds);
+      const missingIds = uniqueFlagIds.filter((id) => !seenFlags.has(id));
+      const unexpectedIds = [...seenFlags].filter((id) => !expectedSet.has(id));
+      if (missingIds.length > 0) {
+        errors.push(`missing rulings for scanned flag_id(s): [${missingIds.join(", ")}]`);
+      }
+      if (unexpectedIds.length > 0) {
+        errors.push(
+          `unexpected flag_id(s) not in scanned flags: [${unexpectedIds.join(", ")}] (put builder claim checks in 'claim_rulings', never in 'rulings')`,
+        );
+      }
+    }
+    if (hasBlockingRuling && parsed.verdict !== "CHANGES") {
+      errors.push("verdict must be 'CHANGES' when any ruling is 'REPLACE' or 'REVERT'");
+    }
+    if (parsed.verdict === "CHANGES" && !hasBlockingRuling) {
+      errors.push("verdict 'CHANGES' requires at least one 'REPLACE' or 'REVERT' ruling");
+    }
+    return {
+      ...(parsed as IntegrityJudgeOutput),
+      rulings: normalizedRulings,
+    };
   });
 }
 
@@ -986,59 +1167,126 @@ const ARBITER_PRECEDENT_DEF: OutputSchema<ArbiterPrecedentCitation> = s.object({
   behavior: s.string({ nonEmpty: true, trim: true }),
 });
 
-const ARBITER_DEF = s.object({
-  ruling: s.enum(["uphold", "dismiss", "ambiguous"] as const),
-  agrees_with: s.enum(ARBITER_AGREES_WITH),
-  category: s.string({ category: true }),
-  precedent_establishes_reading: s.boolean(),
-  precedent_cited: s.nullable(ARBITER_PRECEDENT_DEF),
-  reversible: s.boolean(),
-  decision: s.string({ nonEmpty: true }),
-  reason: s.string({ nonEmpty: true }),
-});
+const ARBITER_DEF: OutputSchema<ArbiterOutput> = s.refine(
+  s.object({
+    ruling: s.enum(["uphold", "dismiss", "ambiguous"] as const),
+    agrees_with: s.enum(ARBITER_AGREES_WITH),
+    category: s.string({ category: true }),
+    precedent_establishes_reading: s.boolean(),
+    precedent_cited: s.nullable(ARBITER_PRECEDENT_DEF),
+    reversible: s.boolean(),
+    decision: s.string({ nonEmpty: true }),
+    reason: s.string({ nonEmpty: true }),
+  }),
+  (parsed, raw, _path, errors) => {
+    if (parsed.ruling === "uphold" && parsed.agrees_with !== undefined && parsed.agrees_with !== "reviewer") {
+      errors.push("agrees_with must be 'reviewer' when ruling is 'uphold'");
+    } else if (parsed.ruling === "dismiss" && parsed.agrees_with !== undefined && parsed.agrees_with !== "builder") {
+      errors.push("agrees_with must be 'builder' when ruling is 'dismiss'");
+    }
+    if (raw.precedent_establishes_reading === true && raw.precedent_cited === null) {
+      errors.push("precedent_establishes_reading cannot be true when precedent_cited is null");
+    }
+  },
+);
 
-const BUILDER_REPLY_ITEM_DEF = s.object({
-  finding_id: s.string({ nonEmpty: true }),
-  action: s.enum(BUILDER_REPLY_ACTIONS),
-  reason: s.string(),
-});
-
-const BUILDER_REPLY_DEF = s.object(
-  { responses: s.array(BUILDER_REPLY_ITEM_DEF) },
+const BUILDER_REPLY_BASE_DEF: OutputSchema<BuilderReplyOutput> = s.object(
+  {
+    responses: s.array(
+      s.object({
+        finding_id: s.string({ nonEmpty: true }),
+        action: s.enum(BUILDER_REPLY_ACTIONS),
+        reason: s.string(),
+      }),
+    ),
+  },
   { rootLabel: "reply" },
 );
 
 function makeBuilderReplyDef(
   findings?: ReadonlyArray<Pick<ReviewerFinding, "id" | "severity">>,
-): OutputSchema<unknown> {
-  if (!findings || findings.length === 0) return BUILDER_REPLY_DEF;
+): OutputSchema<BuilderReplyOutput> {
   const blockerIds: string[] = [];
   const nonBlockerIds: string[] = [];
+  const expectedIds: string[] = [];
+  const allowedActionsById = new Map<string, ReadonlySet<BuilderReplyAction>>();
   const seen = new Set<string>();
-  for (const f of findings) {
+  for (const f of findings ?? []) {
     if (typeof f.id !== "string" || f.id.trim().length === 0 || seen.has(f.id)) continue;
     seen.add(f.id);
-    if (f.severity === "blocker") blockerIds.push(f.id);
-    else nonBlockerIds.push(f.id);
+    expectedIds.push(f.id);
+    if (f.severity === "blocker") {
+      blockerIds.push(f.id);
+      allowedActionsById.set(f.id, BLOCKER_REPLY_ACTION_SET);
+    } else {
+      nonBlockerIds.push(f.id);
+      allowedActionsById.set(f.id, ALL_REPLY_ACTION_SET);
+    }
   }
-  const total = blockerIds.length + nonBlockerIds.length;
-  if (total === 0) return BUILDER_REPLY_DEF;
-  const makeBranch = (ids: ReadonlyArray<string>, actions: readonly string[]) =>
+  const total = expectedIds.length;
+  const makeBranch = (ids: ReadonlyArray<string>, actions: readonly BuilderReplyAction[]) =>
     s.object({
       finding_id: s.enum(ids),
       action: s.enum(actions),
       reason: s.string(),
     });
-  const items: OutputSchema<unknown> =
-    blockerIds.length > 0 && nonBlockerIds.length > 0
-      ? s.anyOf([makeBranch(blockerIds, ["fix", "dispute"]), makeBranch(nonBlockerIds, BUILDER_REPLY_ACTIONS)])
-      : blockerIds.length > 0
-        ? makeBranch(blockerIds, ["fix", "dispute"])
-        : makeBranch(nonBlockerIds, BUILDER_REPLY_ACTIONS);
-  return s.object(
-    { responses: s.array(items, { minItems: total, maxItems: total }) },
-    { rootLabel: "reply" },
-  );
+  const wireDef: OutputSchema<unknown> =
+    total === 0
+      ? BUILDER_REPLY_BASE_DEF
+      : s.object(
+          {
+            responses: s.array(
+              blockerIds.length > 0 && nonBlockerIds.length > 0
+                ? s.anyOf([
+                    makeBranch(blockerIds, BLOCKER_REPLY_ACTIONS),
+                    makeBranch(nonBlockerIds, BUILDER_REPLY_ACTIONS),
+                  ])
+                : blockerIds.length > 0
+                  ? makeBranch(blockerIds, BLOCKER_REPLY_ACTIONS)
+                  : makeBranch(nonBlockerIds, BUILDER_REPLY_ACTIONS),
+              { minItems: total, maxItems: total },
+            ),
+          },
+          { rootLabel: "reply" },
+        );
+
+  const hasFindingConstraint = findings !== undefined;
+  return {
+    toJsonSchema: () => wireDef.toJsonSchema(),
+    parse: (raw, path, errors) => {
+      const parsed = BUILDER_REPLY_BASE_DEF.parse(raw, path, errors);
+      if (!parsed) return undefined;
+      const seenIds = new Set<string>();
+      for (let i = 0; i < (parsed.responses?.length ?? 0); i += 1) {
+        const item = parsed.responses[i]!;
+        const allowedActions = item.finding_id ? allowedActionsById.get(item.finding_id) : undefined;
+        if (item.finding_id && hasFindingConstraint) {
+          if (!allowedActions) {
+            errors.push(`responses[${i}].finding_id '${item.finding_id}' is not in review findings`);
+          } else if (seenIds.has(item.finding_id)) {
+            errors.push(`duplicate response for finding_id '${item.finding_id}'`);
+          } else {
+            seenIds.add(item.finding_id);
+          }
+        }
+        if (allowedActions && item.action && !allowedActions.has(item.action)) {
+          errors.push(`blocker finding '${item.finding_id}' cannot be declined; action must be 'fix' or 'dispute'`);
+        }
+        if (
+          (item.action === "dispute" || item.action === "decline") &&
+          (item.reason === undefined || item.reason.trim().length === 0)
+        ) {
+          errors.push(`responses[${i}].reason must be a non-empty string when action is '${item.action}'`);
+        }
+      }
+      for (const id of expectedIds) {
+        if (!seenIds.has(id)) {
+          errors.push(`missing response for finding_id '${id}'`);
+        }
+      }
+      return parsed;
+    },
+  };
 }
 
 // --- Exported JSON Schema constants & getters (derived from the single definitions above) ---
@@ -1048,7 +1296,7 @@ export const RUNNER_DESCRIPTOR_SCHEMA: Readonly<Record<string, unknown>> = RUNNE
 export const BUILDER_GRADE_RUNNER_SCHEMA: Readonly<Record<string, unknown>> = BUILDER_GRADE_RUNNER_DEF.toJsonSchema();
 export const KEY_ORACLE_AUTHOR_SCHEMA: Readonly<Record<string, unknown>> = KEY_ORACLE_AUTHOR_DEF.toJsonSchema();
 export const KEY_ARBITRATION_SCHEMA: Readonly<Record<string, unknown>> = KEY_ARBITRATION_DEF.toJsonSchema();
-export const BUILDER_REPLY_OUTPUT_SCHEMA: Readonly<Record<string, unknown>> = BUILDER_REPLY_DEF.toJsonSchema();
+export const BUILDER_REPLY_OUTPUT_SCHEMA: Readonly<Record<string, unknown>> = BUILDER_REPLY_BASE_DEF.toJsonSchema();
 export const KEY_ORACLE_ARBITRATION_OUTPUT_SCHEMA: Readonly<Record<string, unknown>> =
   KEY_ORACLE_ARBITRATION_DEF.toJsonSchema();
 
@@ -1092,7 +1340,14 @@ export function getCheckerOutputSchema(role: CheckerRole): Record<string, unknow
   return DEF_BY_ROLE[role].toJsonSchema();
 }
 
-// --- Exported validators (backed by the same single definitions + cross-field invariants) ---
+// --- Exported validators (thin wrappers over the single definitions above) ---
+
+function parseCheckerDef<T>(role: CheckerRole, def: OutputSchema<T>, output: unknown): T {
+  const errors: string[] = [];
+  const parsed = def.parse(output, "", errors);
+  if (errors.length > 0 || !parsed) throw new CheckerOutputValidationError(role, errors);
+  return parsed;
+}
 
 export function parseArbiterPrecedentCitation(raw: unknown): ArbiterPrecedentCitation | null | undefined {
   if (raw === null) return null;
@@ -1120,14 +1375,12 @@ export function validateRunnerDescriptor(raw: unknown, path: string, errors: str
 export function composeBuilderGradeRunner(raw: unknown, path: string, errors: string[]): RunnerDescriptor | null {
   const before = errors.length;
   const parsed = BUILDER_GRADE_RUNNER_DEF.parse(raw, path, errors);
-  if (!parsed || errors.length > before) {
-    if (isPlainRecord(raw) && typeof raw.entry === "string" && raw.entry.trim()) {
-      validateRunnerEntryPath(raw.entry.trim(), path, errors);
-    }
+  if (!parsed) return null;
+  if (parsed.entry) validateRunnerEntryPath(parsed.entry, path, errors);
+  if (errors.length > before || !parsed.runtime || !parsed.entry || !parsed.args) {
     return null;
   }
   const { runtime: rt, entry, args } = parsed;
-  validateRunnerEntryPath(entry, path, errors);
   if (args.length > 0 && args[0] === rt) {
     errors.push(
       `${path}.args must contain only extra arguments after runtime and entry (do not repeat '${rt}' in args; the driver composes the command from runtime + entry + args)`,
@@ -1166,91 +1419,19 @@ export function composeBuilderGradeRunner(raw: unknown, path: string, errors: st
   return validated;
 }
 
-function validateKeyWriterOutput(role: "key_writer_a" | "key_writer_b", output: unknown): KeyWriterOutput {
-  const errors: string[] = [];
-  const parsed = KEY_WRITER_DEF.parse(output, "", errors);
-  if (!parsed) throw new CheckerOutputValidationError(role, errors);
-
-  const hasTwoPhaseSpec = parsed.entry_point !== undefined && parsed.entry_point !== null;
-  if (parsed.status === "contract") {
-    if (!hasTwoPhaseSpec && (typeof parsed.oracle_command !== "string" || parsed.oracle_command.trim().length === 0)) {
-      errors.push("oracle_command must be a non-empty string when status is 'contract'");
-    }
-    if (parsed.rules.length === 0) {
-      errors.push("rules must be non-empty when status is 'contract'");
-    }
-    if (hasTwoPhaseSpec) {
-      if (!parsed.grade_mode) {
-        errors.push("grade_mode must be 'oracle-grade' or 'old-code-grade' when entry_point is provided");
-      }
-      if (!parsed.public_fixtures || parsed.public_fixtures.length === 0) {
-        errors.push("public_fixtures must be non-empty when entry_point is provided");
-      }
-    }
-  } else {
-    if (parsed.oracle_command !== null) {
-      errors.push("oracle_command must be null when status is 'no_contract'");
-    }
-    if (parsed.rules.length > 0) {
-      errors.push("rules must be empty when status is 'no_contract'");
-    }
-    if (parsed.entry_point !== undefined && parsed.entry_point !== null) {
-      errors.push("entry_point must be null when status is 'no_contract'");
-    }
-    if (parsed.grade_mode !== undefined && parsed.grade_mode !== null) {
-      errors.push("grade_mode must be null when status is 'no_contract'");
-    }
-  }
-  if (errors.length > 0) throw new CheckerOutputValidationError(role, errors);
-  return parsed;
-}
-
 export function validateKeyOracleAuthorOutput(
   role: "key_writer_a" | "key_writer_b",
   output: unknown,
   allowEmptyOracle = false,
 ): KeyOracleAuthorOutput {
-  const errors: string[] = [];
-  const parsed = makeKeyOracleAuthorDef(allowEmptyOracle).parse(output, "", errors);
-  if (errors.length > 0 || !parsed) throw new CheckerOutputValidationError(role, errors);
-  return parsed;
+  return parseCheckerDef(role, makeKeyOracleAuthorDef(allowEmptyOracle), output);
 }
 
 export function validateKeyArbitrationOutput(
   output: unknown,
   opts?: { readonly allowNoContract?: boolean },
 ): KeyArbitrationOutput {
-  const errors: string[] = [];
-  const parsed = KEY_ARBITRATION_DEF.parse(output, "", errors);
-  if (!parsed) throw new CheckerOutputValidationError("arbiter", errors);
-
-  const allowNoContract = opts?.allowNoContract ?? true;
-  if (parsed.ruling === "no_contract" && !allowNoContract) {
-    errors.push("ruling 'no_contract' is only allowed when key writers split on contract vs no_contract");
-  }
-  const requiresSpec = parsed.ruling === "select_a" || parsed.ruling === "select_b" || parsed.ruling === "synthesize";
-  if (requiresSpec) {
-    if (parsed.grade_mode === null) {
-      errors.push(`grade_mode must be one of ${KEY_GRADE_MODES.join(", ")} when ruling is '${parsed.ruling}'`);
-    }
-    if (parsed.entry_point === null) {
-      errors.push(`entry_point must be non-null when ruling is '${parsed.ruling}'`);
-    }
-    if (parsed.rules.length === 0) {
-      errors.push(`rules must be non-empty when ruling is '${parsed.ruling}'`);
-    }
-    if (parsed.public_fixtures.length === 0) {
-      errors.push(`public_fixtures must be non-empty when ruling is '${parsed.ruling}'`);
-    }
-  } else if (parsed.ruling === "no_contract") {
-    if (parsed.grade_mode !== null) errors.push("grade_mode must be null when ruling is 'no_contract'");
-    if (parsed.entry_point !== null) errors.push("entry_point must be null when ruling is 'no_contract'");
-    if (parsed.rules.length > 0) errors.push("rules must be empty when ruling is 'no_contract'");
-    if (parsed.public_fixtures.length > 0) errors.push("public_fixtures must be empty when ruling is 'no_contract'");
-    if (parsed.base_runner !== null) errors.push("base_runner must be null when ruling is 'no_contract'");
-  }
-  if (errors.length > 0) throw new CheckerOutputValidationError("arbiter", errors);
-  return { ...parsed, rules: normalizeRuleIds(parsed.rules) };
+  return parseCheckerDef("arbiter", makeKeyArbitrationDef(opts), output);
 }
 
 export function validateKeyOracleArbitrationOutput(
@@ -1261,50 +1442,7 @@ export function validateKeyOracleArbitrationOutput(
   if (expectedSet.size === 0) {
     throw new CheckerOutputValidationError("arbiter", ["expectedIds must contain at least one disagreement ID"]);
   }
-  const errors: string[] = [];
-  const parsed = KEY_ORACLE_ARBITRATION_DEF.parse(output, "", errors);
-  if (!parsed) throw new CheckerOutputValidationError("arbiter", errors);
-
-  const seenIds = new Set<string>();
-  for (let i = 0; i < parsed.rulings.length; i += 1) {
-    const id = parsed.rulings[i]!.id;
-    if (!expectedSet.has(id)) {
-      errors.push(`rulings[${i}].id '${id}' is not in the expected disagreement ID set`);
-    } else if (seenIds.has(id)) {
-      errors.push(`duplicate ruling for disagreement id '${id}'`);
-    } else {
-      seenIds.add(id);
-    }
-  }
-  for (const id of expectedSet) {
-    if (!seenIds.has(id)) {
-      errors.push(`missing ruling for disagreement id '${id}'`);
-    }
-  }
-  if (errors.length > 0) throw new CheckerOutputValidationError("arbiter", errors);
-  return parsed;
-}
-
-function validateReviewerOutput(output: unknown): ReviewerOutput {
-  const errors: string[] = [];
-  const parsed = REVIEWER_DEF.parse(output, "", errors);
-  if (!parsed) throw new CheckerOutputValidationError("reviewer", errors);
-
-  const seenIds = new Set<string>();
-  let hasBlocker = false;
-  for (const f of parsed.findings) {
-    if (seenIds.has(f.id)) errors.push(`duplicate finding id '${f.id}'`);
-    seenIds.add(f.id);
-    if (f.severity === "blocker") hasBlocker = true;
-  }
-  if (hasBlocker && parsed.verdict !== "CHANGES") {
-    errors.push("verdict must be 'CHANGES' when any finding has severity 'blocker'");
-  }
-  if (parsed.verdict === "CHANGES" && parsed.findings.length === 0) {
-    errors.push("verdict 'CHANGES' requires at least one finding");
-  }
-  if (errors.length > 0) throw new CheckerOutputValidationError("reviewer", errors);
-  return parsed;
+  return parseCheckerDef("arbiter", makeKeyOracleArbitrationDef(expectedIds), output);
 }
 
 export function validateIntegrityJudgeOutput(
@@ -1314,93 +1452,22 @@ export function validateIntegrityJudgeOutput(
     readonly requireClaimRulings?: boolean;
   },
 ): IntegrityJudgeOutput {
-  const errors: string[] = [];
-  const def = makeIntegrityJudgeDef({
-    includeClaimRulings: true,
-    requireClaimRulings: opts?.requireClaimRulings,
-  });
-  const parsed = def.parse(output, "", errors);
-  if (!parsed) throw new CheckerOutputValidationError("integrity_judge", errors);
-
-  const seenFlags = new Set<string>();
-  let hasBlockingRuling = false;
-  const rulings: IntegrityRuling[] = [];
-
-  for (let i = 0; i < parsed.rulings.length; i += 1) {
-    const r = parsed.rulings[i]!;
-    if (seenFlags.has(r.flag_id)) errors.push(`duplicate ruling flag_id '${r.flag_id}'`);
-    seenFlags.add(r.flag_id);
-    if (r.ruling === "REPLACE" || r.ruling === "REVERT") hasBlockingRuling = true;
-
-    const trimmedAlt = typeof r.alternative === "string" ? r.alternative.trim() : "";
-    if (r.ruling === "KEEP" && r.alternative !== null) {
-      errors.push(`rulings[${i}].alternative must be null when ruling is 'KEEP'`);
-    } else if ((r.ruling === "REPLACE" || r.ruling === "REVERT") && trimmedAlt.length === 0) {
-      errors.push(`rulings[${i}].alternative must be a non-empty string when ruling is '${r.ruling}'`);
-    }
-    rulings.push({ ...r, alternative: trimmedAlt.length > 0 ? trimmedAlt : null });
-  }
-
-  if (opts?.expectedFlagIds && opts.expectedFlagIds.length > 0) {
-    const expectedList = [...new Set(opts.expectedFlagIds)];
-    const expectedSet = new Set(expectedList);
-    const missingIds = expectedList.filter((id) => !seenFlags.has(id));
-    const unexpectedIds = [...seenFlags].filter((id) => !expectedSet.has(id));
-    if (missingIds.length > 0) {
-      errors.push(`missing rulings for scanned flag_id(s): [${missingIds.join(", ")}]`);
-    }
-    if (unexpectedIds.length > 0) {
-      errors.push(
-        `unexpected flag_id(s) not in scanned flags: [${unexpectedIds.join(", ")}] (put builder claim checks in 'claim_rulings', never in 'rulings')`,
-      );
-    }
-  }
-  if (hasBlockingRuling && parsed.verdict !== "CHANGES") {
-    errors.push("verdict must be 'CHANGES' when any ruling is 'REPLACE' or 'REVERT'");
-  }
-  if (parsed.verdict === "CHANGES" && !hasBlockingRuling) {
-    errors.push("verdict 'CHANGES' requires at least one 'REPLACE' or 'REVERT' ruling");
-  }
-  if (errors.length > 0) throw new CheckerOutputValidationError("integrity_judge", errors);
-  return {
-    verdict: parsed.verdict,
-    rulings,
-    ...(parsed.claim_rulings !== undefined ? { claim_rulings: parsed.claim_rulings } : {}),
-  };
-}
-
-function validateArbiterOutput(output: unknown): ArbiterOutput {
-  const errors: string[] = [];
-  const parsed = ARBITER_DEF.parse(output, "", errors);
-  if (!parsed) throw new CheckerOutputValidationError("arbiter", errors);
-
-  if (parsed.ruling === "uphold" && parsed.agrees_with !== "reviewer") {
-    errors.push("agrees_with must be 'reviewer' when ruling is 'uphold'");
-  } else if (parsed.ruling === "dismiss" && parsed.agrees_with !== "builder") {
-    errors.push("agrees_with must be 'builder' when ruling is 'dismiss'");
-  }
-  if (parsed.precedent_establishes_reading && parsed.precedent_cited === null) {
-    errors.push("precedent_establishes_reading cannot be true when precedent_cited is null");
-  }
-  if (errors.length > 0) throw new CheckerOutputValidationError("arbiter", errors);
-  return parsed;
+  return parseCheckerDef(
+    "integrity_judge",
+    makeIntegrityJudgeDef({
+      expectedFlagIds: opts?.expectedFlagIds,
+      includeClaimRulings: true,
+      requireClaimRulings: opts?.requireClaimRulings,
+    }),
+    output,
+  );
 }
 
 export function validateCheckerOutput<R extends CheckerRole>(role: R, output: unknown): CheckerOutputByRole[R] {
   if (!isCheckerRole(role)) {
     throw new Error(`Unknown checker role '${String(role)}'.`);
   }
-  switch (role) {
-    case "key_writer_a":
-    case "key_writer_b":
-      return validateKeyWriterOutput(role, output) as CheckerOutputByRole[R];
-    case "reviewer":
-      return validateReviewerOutput(output) as CheckerOutputByRole[R];
-    case "integrity_judge":
-      return validateIntegrityJudgeOutput(output) as CheckerOutputByRole[R];
-    case "arbiter":
-      return validateArbiterOutput(output) as CheckerOutputByRole[R];
-  }
+  return parseCheckerDef(role, DEF_BY_ROLE[role], output) as CheckerOutputByRole[R];
 }
 
 export function validateBuilderReply(
@@ -1410,7 +1477,7 @@ export function validateBuilderReply(
   if (!Array.isArray(reviewFindings)) {
     throw new BuilderReplyValidationError(["reviewFindings must be an array"]);
   }
-  const findingById = new Map<string, ReviewerFinding>();
+  const seen = new Set<string>();
   for (let i = 0; i < reviewFindings.length; i += 1) {
     const f = reviewFindings[i];
     if (!f || typeof f.id !== "string" || f.id.trim().length === 0) {
@@ -1419,39 +1486,13 @@ export function validateBuilderReply(
     if (f.severity !== "blocker" && f.severity !== "should" && f.severity !== "nit") {
       throw new BuilderReplyValidationError([`reviewFindings[${i}] ('${f.id}') has invalid severity '${String(f.severity)}'`]);
     }
-    if (findingById.has(f.id)) {
+    if (seen.has(f.id)) {
       throw new BuilderReplyValidationError([`reviewFindings contains duplicate finding id '${f.id}'`]);
     }
-    findingById.set(f.id, f);
+    seen.add(f.id);
   }
-
   const errors: string[] = [];
-  const parsed = BUILDER_REPLY_DEF.parse(reply, "", errors);
-  if (!parsed) throw new BuilderReplyValidationError(errors);
-
-  const seenIds = new Set<string>();
-  for (let i = 0; i < parsed.responses.length; i += 1) {
-    const item = parsed.responses[i]!;
-    const finding = findingById.get(item.finding_id);
-    if (!finding) {
-      errors.push(`responses[${i}].finding_id '${item.finding_id}' is not in review findings`);
-    } else if (seenIds.has(item.finding_id)) {
-      errors.push(`duplicate response for finding_id '${item.finding_id}'`);
-    } else {
-      seenIds.add(item.finding_id);
-    }
-    if (finding?.severity === "blocker" && item.action === "decline") {
-      errors.push(`blocker finding '${item.finding_id}' cannot be declined; action must be 'fix' or 'dispute'`);
-    }
-    if ((item.action === "dispute" || item.action === "decline") && item.reason.trim().length === 0) {
-      errors.push(`responses[${i}].reason must be a non-empty string when action is '${item.action}'`);
-    }
-  }
-  for (const finding of reviewFindings) {
-    if (!seenIds.has(finding.id)) {
-      errors.push(`missing response for finding_id '${finding.id}'`);
-    }
-  }
-  if (errors.length > 0) throw new BuilderReplyValidationError(errors);
+  const parsed = makeBuilderReplyDef(reviewFindings).parse(reply, "", errors);
+  if (errors.length > 0 || !parsed) throw new BuilderReplyValidationError(errors);
   return parsed;
 }
