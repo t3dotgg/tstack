@@ -2515,7 +2515,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
           } finally {
             cancelLaunchWallTimer?.();
           }
-          if (launched.deduplicated === true) reattached = true;
+          if (launched.deduplicated === true || preLaunchRec?.launchDispatched === true) reattached = true;
           threadId = typeof launched.threadId === "string" && launched.threadId.trim() ? launched.threadId.trim() : "";
           if (!threadId) {
             throw new Error(`t3_thread_launch for checker '${role}' returned no threadId.`);

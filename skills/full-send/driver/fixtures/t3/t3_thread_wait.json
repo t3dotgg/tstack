@@ -1,0 +1,231 @@
+{
+  "schemaVersion": 1,
+  "tool": "t3_thread_wait",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "environmentId": {
+        "type": "string"
+      },
+      "threadId": {
+        "type": "string"
+      },
+      "runId": {
+        "type": "string"
+      },
+      "timeoutMs": {
+        "type": "number"
+      },
+      "untilDelegatedWorkSettled": {
+        "type": "boolean",
+        "description": "Also wait for its delegated and background tasks and their completions to settle. `resultRun` then names the run with its final answer."
+      },
+      "untilOutput": {
+        "type": "boolean",
+        "description": "Also wait for the `output` the run was asked for, which a later turn may submit."
+      }
+    },
+    "required": [
+      "threadId"
+    ]
+  },
+  "outputSchema": {
+    "type": "object",
+    "properties": {
+      "threadId": {
+        "type": "string"
+      },
+      "runId": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "status": {
+        "type": "string",
+        "enum": [
+          "idle",
+          "preparing",
+          "queued",
+          "starting",
+          "running",
+          "waiting",
+          "completed",
+          "interrupted",
+          "failed",
+          "cancelled",
+          "rolled_back"
+        ]
+      },
+      "timedOut": {
+        "type": "boolean"
+      },
+      "next": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "resultRun": {
+        "anyOf": [
+          {
+            "type": "object",
+            "properties": {
+              "runId": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "preparing",
+                  "queued",
+                  "starting",
+                  "running",
+                  "waiting",
+                  "completed",
+                  "interrupted",
+                  "failed",
+                  "cancelled",
+                  "rolled_back"
+                ]
+              }
+            },
+            "required": [
+              "runId",
+              "status"
+            ],
+            "additionalProperties": true
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "output": {
+        "anyOf": [
+          {},
+          {
+            "type": "null"
+          }
+        ]
+      }
+    },
+    "required": [
+      "threadId",
+      "runId",
+      "status",
+      "timedOut"
+    ],
+    "additionalProperties": true
+  },
+  "exchanges": [
+    {
+      "name": "idle",
+      "description": "Waiting on an idle thread returns immediately with status=idle and runId=null",
+      "source": "wire",
+      "responseKind": "result",
+      "request": {
+        "method": "tools/call",
+        "params": {
+          "name": "t3_thread_wait",
+          "arguments": {
+            "threadId": "mcp:launch:fixture-thread-1",
+            "timeoutMs": 500
+          }
+        }
+      },
+      "response": {
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"threadId\":\"mcp:launch:fixture-thread-1\",\"runId\":null,\"status\":\"idle\",\"timedOut\":false}"
+          }
+        ],
+        "structuredContent": {
+          "threadId": "mcp:launch:fixture-thread-1",
+          "runId": null,
+          "status": "idle",
+          "timedOut": false
+        },
+        "isError": false
+      }
+    },
+    {
+      "name": "timed_out",
+      "description": "Short t3_thread_wait while run is active returns timedOut=true without output field",
+      "source": "wire",
+      "responseKind": "result",
+      "request": {
+        "method": "tools/call",
+        "params": {
+          "name": "t3_thread_wait",
+          "arguments": {
+            "threadId": "mcp:launch:fixture-thread-2",
+            "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
+            "untilOutput": true,
+            "timeoutMs": 25
+          }
+        }
+      },
+      "response": {
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"threadId\":\"mcp:launch:fixture-thread-2\",\"runId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1\",\"status\":\"starting\",\"timedOut\":true}"
+          }
+        ],
+        "structuredContent": {
+          "threadId": "mcp:launch:fixture-thread-2",
+          "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
+          "status": "starting",
+          "timedOut": true
+        },
+        "isError": false
+      }
+    },
+    {
+      "name": "completed_with_output",
+      "description": "Completed t3_thread_wait with structured output submitted via t3_submit_output",
+      "source": "wire",
+      "responseKind": "result",
+      "request": {
+        "method": "tools/call",
+        "params": {
+          "name": "t3_thread_wait",
+          "arguments": {
+            "threadId": "mcp:launch:fixture-thread-2",
+            "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
+            "untilOutput": true,
+            "timeoutMs": 15000
+          }
+        }
+      },
+      "response": {
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"threadId\":\"mcp:launch:fixture-thread-2\",\"runId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1\",\"status\":\"completed\",\"timedOut\":false,\"output\":{\"ok\":true}}"
+          }
+        ],
+        "structuredContent": {
+          "threadId": "mcp:launch:fixture-thread-2",
+          "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
+          "status": "completed",
+          "timedOut": false,
+          "output": {
+            "ok": true
+          }
+        },
+        "isError": false
+      }
+    }
+  ]
+}

@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "t3ServerVersion": "0.1.13",
+  "mcpProtocolVersion": "2025-06-18",
+  "recordedDate": "2026-12-05",
+  "tools": [
+    "initialize",
+    "orchestrator_capabilities",
+    "t3_pending_request",
+    "t3_project_create",
+    "t3_project_delete",
+    "t3_project_list",
+    "t3_submit_output",
+    "t3_thread_interrupt",
+    "t3_thread_launch",
+    "t3_thread_list",
+    "t3_thread_read",
+    "t3_thread_send",
+    "t3_thread_wait"
+  ]
+}

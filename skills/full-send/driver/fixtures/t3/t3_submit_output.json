@@ -1,0 +1,76 @@
+{
+  "schemaVersion": 1,
+  "tool": "t3_submit_output",
+  "exchanges": [
+    {
+      "name": "external_client_rejected",
+      "description": "External MCP client calling in-thread-only t3_submit_output receives JSON-RPC -32602 error",
+      "source": "wire",
+      "responseKind": "jsonrpc_error",
+      "request": {
+        "method": "tools/call",
+        "params": {
+          "name": "t3_submit_output",
+          "arguments": {
+            "json": "{\"ok\":true}"
+          }
+        }
+      },
+      "response": {
+        "error": {
+          "code": -32602,
+          "message": "Tool 't3_submit_output' not found"
+        }
+      }
+    },
+    {
+      "name": "observed_in_thread_activity",
+      "description": "Observed in-thread t3_submit_output dynamic_tool activity item and resulting t3_thread_wait.output (activity-derived, not synthesized wire envelope)",
+      "source": "activity_observed",
+      "responseKind": "activity_observed",
+      "request": {
+        "method": "tools/call",
+        "params": {
+          "name": "t3_submit_output",
+          "arguments": {
+            "json": "{\"ok\":true}"
+          }
+        }
+      },
+      "response": {
+        "toolOutput": {
+          "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1"
+        },
+        "activityItem": {
+          "position": 5,
+          "visibility": "local",
+          "sourceThreadId": "mcp:launch:fixture-thread-2",
+          "itemId": "turn-item:fixture-item-5",
+          "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1",
+          "messageId": null,
+          "createdBy": null,
+          "creationSource": null,
+          "type": "dynamic_tool",
+          "status": "completed",
+          "title": null,
+          "text": "{\n  \"toolName\": \"t3-code.t3_submit_output\",\n  \"input\": {\n    \"json\": \"{\\\"ok\\\":true}\"\n  },\n  \"output\": {\n    \"runId\": \"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1\"\n  }\n}",
+          "textTruncated": false,
+          "nextTextOffset": null,
+          "updatedAt": "2026-01-01T00:00:00.000Z"
+        },
+        "parsedText": {
+          "toolName": "t3-code.t3_submit_output",
+          "input": {
+            "json": "{\"ok\":true}"
+          },
+          "output": {
+            "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:1"
+          }
+        },
+        "waitOutput": {
+          "ok": true
+        }
+      }
+    }
+  ]
+}

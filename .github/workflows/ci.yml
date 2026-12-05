@@ -45,3 +45,14 @@ jobs:
         run: python3 -m unittest discover -s tests -v
       - name: Planted shortcuts
         run: python3 skills/full-send/selftest.py
+
+  driver-contract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.5"
+      - name: T3 MCP contract tests
+        run: bun test skills/full-send/driver/t3_contract.test.ts
