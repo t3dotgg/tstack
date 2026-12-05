@@ -238,6 +238,28 @@ export async function runPrStage(
 
   await pushBranch({ repoRoot, branch, baseBranch, headSha });
 
+  const recordPrProgress = (phase: "created" | "updated", info: PullRequestInfo, transitionId: string): void => {
+    append("pr_progress", "pr", transitionId, {
+      phase,
+      number: info.number,
+      url: info.url,
+      headSha,
+      branch,
+      baseBranch,
+    });
+  };
+  const recordPr = (info: PullRequestInfo, transitionId: string): void => {
+    append("pr_recorded", "pr", transitionId, {
+      number: info.number,
+      url: info.url,
+      headSha,
+      branch,
+      baseBranch,
+      title,
+      decisionsCount: current.decisionsMade.length,
+    });
+  };
+
   let prInfo: PullRequestInfo;
   if (current.pr) {
     if (current.pr.headSha === headSha) {
@@ -251,104 +273,34 @@ export async function runPrStage(
       const existingPr = await prClient.getPr({ repo, number: current.pr.number });
       verifyPrIdentityIfMetadataPresent(existingPr, { repo, branch, baseBranch, runId }, "PR update");
       prInfo = await prClient.updatePr({ repo, number: current.pr.number, body });
-      append("pr_progress", "pr", `${runId}:pr:updated:${headSha.slice(0, 12)}`, {
-        phase: "updated",
-        number: prInfo.number,
-        url: prInfo.url,
-        headSha,
-        branch,
-        baseBranch,
-      });
-      append("pr_recorded", "pr", `${runId}:pr:recorded:${headSha.slice(0, 12)}`, {
-        number: prInfo.number,
-        url: prInfo.url,
-        headSha,
-        branch,
-        baseBranch,
-        title,
-        decisionsCount: current.decisionsMade.length,
-      });
+      recordPrProgress("updated", prInfo, `${runId}:pr:updated:${headSha.slice(0, 12)}`);
+      recordPr(prInfo, `${runId}:pr:recorded:${headSha.slice(0, 12)}`);
     }
   } else if (current.prProgress?.phase === "created" && current.prProgress.number !== undefined) {
     const existingPr = await prClient.getPr({ repo, number: current.prProgress.number });
     verifyPrIdentityIfMetadataPresent(existingPr, { repo, branch, baseBranch, runId }, "PR resume update");
     prInfo = await prClient.updatePr({ repo, number: current.prProgress.number, body });
-    append("pr_recorded", "pr", `${runId}:pr:recorded`, {
-      number: prInfo.number,
-      url: prInfo.url,
-      headSha,
-      branch,
-      baseBranch,
-      title,
-      decisionsCount: current.decisionsMade.length,
-    });
-  } else if (current.prProgress?.phase === "create_dispatched") {
-    const existing = await prClient.findExistingPr({ repo, branch, baseBranch, runId });
-    if (existing) {
-      prInfo = await prClient.updatePr({ repo, number: existing.number, body });
-      append("pr_progress", "pr", `${runId}:pr:created`, {
-        phase: "created",
-        number: prInfo.number,
-        url: prInfo.url,
-        headSha,
-        branch,
-        baseBranch,
-      });
-    } else {
-      prInfo = await prClient.createPr({ repo, branch, baseBranch, title, body });
-      append("pr_progress", "pr", `${runId}:pr:created`, {
-        phase: "created",
-        number: prInfo.number,
-        url: prInfo.url,
-        headSha,
-        branch,
-        baseBranch,
-      });
-      await checkpoint("after_created:pr");
-    }
-    append("pr_recorded", "pr", `${runId}:pr:recorded`, {
-      number: prInfo.number,
-      url: prInfo.url,
-      headSha,
-      branch,
-      baseBranch,
-      title,
-      decisionsCount: current.decisionsMade.length,
-    });
+    recordPr(prInfo, `${runId}:pr:recorded`);
   } else {
-    append("pr_progress", "pr", `${runId}:pr:dispatch`, {
-      phase: "create_dispatched",
-      headSha,
-      branch,
-      baseBranch,
-    });
-    await checkpoint("after_dispatch:pr");
-    const existing = await prClient.findExistingPr({ repo, branch, baseBranch, runId });
-    if (existing) {
-      prInfo = await prClient.updatePr({ repo, number: existing.number, body });
-    } else {
-      prInfo = await prClient.createPr({ repo, branch, baseBranch, title, body });
+    // A crash after dispatch resumes here without re-dispatching; it only checkpoints after a create it made itself.
+    const resumedDispatch = current.prProgress?.phase === "create_dispatched";
+    if (!resumedDispatch) {
+      append("pr_progress", "pr", `${runId}:pr:dispatch`, {
+        phase: "create_dispatched",
+        headSha,
+        branch,
+        baseBranch,
+      });
+      await checkpoint("after_dispatch:pr");
     }
-    append("pr_progress", "pr", `${runId}:pr:created`, {
-      phase: "created",
-      number: prInfo.number,
-      url: prInfo.url,
-      headSha,
-      branch,
-      baseBranch,
-    });
-    await checkpoint("after_created:pr");
-    append("pr_recorded", "pr", `${runId}:pr:recorded`, {
-      number: prInfo.number,
-      url: prInfo.url,
-      headSha,
-      branch,
-      baseBranch,
-      title,
-      decisionsCount: current.decisionsMade.length,
-    });
+    const existing = await prClient.findExistingPr({ repo, branch, baseBranch, runId });
+    prInfo = existing
+      ? await prClient.updatePr({ repo, number: existing.number, body })
+      : await prClient.createPr({ repo, branch, baseBranch, title, body });
+    recordPrProgress("created", prInfo, `${runId}:pr:created`);
+    if (!resumedDispatch || !existing) await checkpoint("after_created:pr");
+    recordPr(prInfo, `${runId}:pr:recorded`);
   }
-
   if (!replayJournal(runPaths.journalPath).state.completedStages.includes("pr")) {
     append("transition_completed", "pr", `${runId}:pr:completed`, {
       number: prInfo.number,
