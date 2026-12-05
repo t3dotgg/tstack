@@ -2545,6 +2545,298 @@ class GateTests(unittest.TestCase):
         self.assertIn('FAIL canary:', merge_rename.stdout)
         self.assertFalse((f2.gh_dir / 'merged.txt').exists())
 
+    def _write_proof6_run(
+        self,
+        run_dir: Path,
+        *,
+        lock_path: Path | None = None,
+        lock_bytes: bytes | None = None,
+        driver_tree_sha: str | None = None,
+        driver_commit_sha: str | None = None,
+        driver_dirty: bool = False,
+        include_merge: bool = True,
+        external_merge: bool = False,
+        merge_commit_sha: str = 'cca96df45fd868bd3e06feff7491b35f755c04cb',
+        failed_after_merge: bool = False,
+        bad_seq: bool = False,
+    ) -> Path:
+        """Create a run directory modeled directly on Proof-6 (fs-20261205-102247-46eb0f62)."""
+        run_dir.mkdir(parents=True, exist_ok=True)
+        run_id = 'fs-20261205-102247-46eb0f62'
+        base_sha = '9f483e01977e512b4659db2afdae831c8110465e'
+        created_payload: dict[str, object] = {
+            'schemaVersion': 2,
+            'pipelineMode': 'full',
+            'repoRoot': '/tmp/proof-repo',
+            'repoSlug': 'BrettHamlin/trial-proof-tally-20261204',
+            'baseSha': base_sha,
+            'requestPath': str(run_dir / 'request.txt'),
+            'requestSha256': '66967203500cf230d1a7cfa20da020f7fd94c83d435ca3f1dae38fd24115c995',
+            'requestBytesLength': 1750,
+        }
+        if lock_path is not None:
+            created_payload['lockPath'] = str(lock_path)
+        if driver_tree_sha is not None:
+            created_payload['driverTreeSha'] = driver_tree_sha
+        if driver_commit_sha is not None:
+            created_payload['driverCommitSha'] = driver_commit_sha
+        if driver_dirty:
+            created_payload['driverDirty'] = True
+        entries: list[dict[str, object]] = [
+            {
+                'seq': 1,
+                'ts': '2026-12-05T10:22:47.468Z',
+                'runId': run_id,
+                'type': 'run_created',
+                'stage': 'intake',
+                'transitionId': f'{run_id}:init',
+                'payload': created_payload,
+            },
+            {
+                'seq': 2,
+                'ts': '2026-12-05T10:22:47.499Z',
+                'runId': run_id,
+                'type': 'worker_started',
+                'stage': 'intake',
+                'transitionId': f'{run_id}:worker:12828',
+                'payload': {'pid': 12828},
+            },
+        ]
+        if include_merge:
+            merge_payload: dict[str, object] = {
+                'prNumber': 7,
+                'prUrl': 'https://github.com/BrettHamlin/trial-proof-tally-20261204/pull/7',
+                'headSha': 'ac3143257f5fd59975167ff6e90583c3c254b9a7',
+                'mergeCommitSha': merge_commit_sha,
+                'method': 'merge',
+                'alreadyMerged': False,
+            }
+            if external_merge:
+                merge_payload['externalMerge'] = True
+            entries.append({
+                'seq': 4 if bad_seq else 3,
+                'ts': '2026-12-05T10:55:37.586Z',
+                'runId': run_id,
+                'type': 'merge_recorded',
+                'stage': 'merge',
+                'transitionId': f'{run_id}:merge:recorded',
+                'payload': merge_payload,
+            })
+            if failed_after_merge:
+                entries.append({
+                    'seq': 4,
+                    'ts': '2026-12-05T10:55:38.000Z',
+                    'runId': run_id,
+                    'type': 'run_failed',
+                    'stage': 'report',
+                    'transitionId': f'{run_id}:report:failed',
+                    'payload': {'error': 'late failure'},
+                })
+            else:
+                entries.append({
+                    'seq': 5 if bad_seq else 4,
+                    'ts': '2026-12-05T10:55:37.594Z',
+                    'runId': run_id,
+                    'type': 'run_completed',
+                    'stage': 'report',
+                    'transitionId': f'{run_id}:complete',
+                    'payload': {
+                        'completedStages': [
+                            'intake', 'issue', 'preflight', 'key', 'build', 'proof', 'grade',
+                            'sweep', 'integrity', 'review', 'pr', 'ci_wait', 'merge', 'report',
+                        ],
+                    },
+                })
+        (run_dir / 'journal.jsonl').write_text(
+            '\n'.join(json.dumps(e) for e in entries) + '\n',
+            encoding='utf-8',
+        )
+        if lock_bytes is not None:
+            (run_dir / 'lock.json').write_bytes(lock_bytes)
+        return run_dir
+
+    def test_e2e_gate_enforces_real_run_receipt_when_enabled(self) -> None:
+        f = self.world('-e2e')
+        ok_canary = f.root / 'canary_ok.py'
+        self._write_fake_canary(ok_canary, 'ok')
+        canary_env = f.env()
+        canary_env['TSTACK_CANARY_CMD'] = f'{sys.executable} {ok_canary}'
+
+        # 1. On main: create skills/full-send/driver/ + lock.json + gate.json with require_e2e_receipt=false.
+        subprocess.run(['git', '-C', str(f.work), 'checkout', '-q', 'main'], check=True)
+        driver_dir = f.work / 'skills' / 'full-send' / 'driver'
+        driver_dir.mkdir(parents=True, exist_ok=True)
+        (driver_dir / 'driver.ts').write_text('export const v = 0;\n')
+        lock_bytes = b'{"version": 1, "roles": {}}\n'
+        (driver_dir / 'lock.json').write_bytes(lock_bytes)
+        gate_cfg = f.work / 'skills' / 'full-send' / 'gate.json'
+        gate_cfg.write_text('{"require_e2e_receipt": false}\n')
+        subprocess.run(['git', '-C', str(f.work), 'add', 'skills'], check=True)
+        subprocess.run(['git', '-C', str(f.work), 'commit', '-qm', 'add driver and gate.json false'], check=True)
+        subprocess.run(['git', '-C', str(f.work), 'push', '-q', 'origin', 'main'], check=True)
+        subprocess.run(['git', '-C', str(f.work), 'checkout', '-q', 'feature'], check=True)
+        subprocess.run(['git', '-C', str(f.work), 'rebase', '-q', 'main'], check=True)
+
+        # Touch driver while require_e2e_receipt=false -> e2e check passes as not required.
+        (driver_dir / 'driver.ts').write_text('export const v = 1;\n')
+        subprocess.run(['git', '-C', str(f.work), 'commit', '-qam', 'touch driver while disabled'], check=True)
+        subprocess.run(['git', '-C', str(f.work), 'push', '-qf', 'origin', 'feature'], check=True)
+        f.set_github()
+        f.record_all()
+        self.assertEqual(f.gate('record', 'canary', env=canary_env).returncode, 0)
+        chk_off = f.gate('check', '--repo', 'owner/app', '--pr', '7', '--json')
+        self.assertEqual(chk_off.returncode, 0, chk_off.stdout + chk_off.stderr)
+        checks_off = {c['name']: (c['status'], c['detail']) for c in json.loads(chk_off.stdout)['checks']}
+        self.assertEqual(checks_off['e2e'], ('PASS', 'not required (require_e2e_receipt is false)'))
+
+        # 2. Flip require_e2e_receipt=true on main. A non-driver PR passes e2e as not required.
+        subprocess.run(['git', '-C', str(f.work), 'checkout', '-q', 'main'], check=True)
+        gate_cfg.write_text('{"require_e2e_receipt": true}\n')
+        subprocess.run(['git', '-C', str(f.work), 'commit', '-qam', 'enable require_e2e_receipt'], check=True)
+        subprocess.run(['git', '-C', str(f.work), 'push', '-q', 'origin', 'main'], check=True)
+        subprocess.run(['git', '-C', str(f.work), 'checkout', '-q', 'feature'], check=True)
+        subprocess.run(['git', '-C', str(f.work), 'reset', '--hard', '-q', 'origin/main'], check=True)
+        (f.work / 'README.md').write_text('docs only\n')
+        subprocess.run(['git', '-C', str(f.work), 'add', 'README.md'], check=True)
+        subprocess.run(['git', '-C', str(f.work), 'commit', '-qm', 'docs only'], check=True)
+        subprocess.run(['git', '-C', str(f.work), 'push', '-qf', 'origin', 'feature'], check=True)
+        f.set_github()
+        f.record_all()
+        chk_docs = f.gate('check', '--repo', 'owner/app', '--pr', '7', '--json')
+        self.assertEqual(chk_docs.returncode, 0, chk_docs.stdout + chk_docs.stderr)
+        checks_docs = {c['name']: (c['status'], c['detail']) for c in json.loads(chk_docs.stdout)['checks']}
+        self.assertEqual(checks_docs['e2e'], ('PASS', 'not required (PR does not touch skills/full-send/driver/)'))
+
+        # 3. Fail-before: touch skills/full-send/driver/ with require_e2e_receipt=true -> blocks gate check & merge.
+        (driver_dir / 'driver.ts').write_text('export const v = 2;\n')
+        subprocess.run(['git', '-C', str(f.work), 'commit', '-qam', 'change driver'], check=True)
+        subprocess.run(['git', '-C', str(f.work), 'push', '-qf', 'origin', 'feature'], check=True)
+        driver_commit = f.head()
+        f.set_github()
+        f.record_all()
+        self.assertEqual(f.gate('record', 'canary', env=canary_env).returncode, 0)
+
+        chk_miss = f.gate('check', '--repo', 'owner/app', '--pr', '7', '--json')
+        self.assertEqual(chk_miss.returncode, 1, chk_miss.stdout + chk_miss.stderr)
+        checks_miss = {c['name']: (c['status'], c['detail']) for c in json.loads(chk_miss.stdout)['checks']}
+        self.assertEqual(checks_miss['e2e'][0], 'FAIL', checks_miss)
+        self.assertIn('no real-run e2e receipt', checks_miss['e2e'][1])
+        merge_miss = f.gate('merge', '--repo', 'owner/app', '--pr', '7', '--method', 'merge')
+        self.assertEqual(merge_miss.returncode, 1, merge_miss.stdout + merge_miss.stderr)
+        self.assertIn('FAIL e2e:', merge_miss.stdout)
+        self.assertFalse((f.gh_dir / 'merged.txt').exists())
+
+        # 4. Anti-bypass: flipping gate.json to false OR deleting it inside the driver PR still requires e2e
+        #    because main has require_e2e_receipt=true; malformed gate.json fails closed too.
+        gate_cfg.write_text('{"require_e2e_receipt": false}\n')
+        subprocess.run(['git', '-C', str(f.work), 'commit', '-qam', 'try to disable e2e in driver PR'], check=True)
+        subprocess.run(['git', '-C', str(f.work), 'push', '-qf', 'origin', 'feature'], check=True)
+        f.set_github()
+        f.record_all()
+        self.assertEqual(f.gate('record', 'canary', env=canary_env).returncode, 0)
+        chk_bypass = f.gate('check', '--repo', 'owner/app', '--pr', '7', '--json')
+        self.assertEqual(chk_bypass.returncode, 1, chk_bypass.stdout + chk_bypass.stderr)
+        checks_bypass = {c['name']: (c['status'], c['detail']) for c in json.loads(chk_bypass.stdout)['checks']}
+        self.assertEqual(checks_bypass['e2e'][0], 'FAIL', checks_bypass)
+
+        gate_cfg.write_text('{"require_e2e_receipt": "yes"}\n')
+        subprocess.run(['git', '-C', str(f.work), 'commit', '-qam', 'malformed gate.json'], check=True)
+        subprocess.run(['git', '-C', str(f.work), 'push', '-qf', 'origin', 'feature'], check=True)
+        f.set_github()
+        chk_badcfg = f.gate('check', '--repo', 'owner/app', '--pr', '7', '--json')
+        self.assertEqual(chk_badcfg.returncode, 1, chk_badcfg.stdout + chk_badcfg.stderr)
+        checks_badcfg = {c['name']: (c['status'], c['detail']) for c in json.loads(chk_badcfg.stdout)['checks']}
+        self.assertEqual(checks_badcfg['e2e'][0], 'FAIL', checks_badcfg)
+        self.assertIn('must be a boolean', checks_badcfg['e2e'][1])
+
+        subprocess.run(['git', '-C', str(f.work), 'rm', '-q', 'skills/full-send/gate.json'], check=True)
+        subprocess.run(['git', '-C', str(f.work), 'commit', '-qm', 'delete gate.json in driver PR'], check=True)
+        subprocess.run(['git', '-C', str(f.work), 'push', '-qf', 'origin', 'feature'], check=True)
+        f.set_github()
+        chk_delcfg = f.gate('check', '--repo', 'owner/app', '--pr', '7', '--json')
+        self.assertEqual(chk_delcfg.returncode, 1, chk_delcfg.stdout + chk_delcfg.stderr)
+        checks_delcfg = {c['name']: (c['status'], c['detail']) for c in json.loads(chk_delcfg.stdout)['checks']}
+        self.assertEqual(checks_delcfg['e2e'][0], 'FAIL', checks_delcfg)
+        self.assertIn('no real-run e2e receipt', checks_delcfg['e2e'][1])
+
+        # Reset back to driver_commit so we test Proof-6 verification modes cleanly.
+        subprocess.run(['git', '-C', str(f.work), 'reset', '--hard', '-q', driver_commit], check=True)
+        subprocess.run(['git', '-C', str(f.work), 'push', '-qf', 'origin', 'feature'], check=True)
+        f.set_github()
+        f.record_all()
+        self.assertEqual(f.gate('record', 'canary', env=canary_env).returncode, 0)
+
+        # Create a frozen driver clone at driver_commit (just like sprint-frozen-tstack-p6).
+        frozen = f.root / 'frozen-driver-p6'
+        subprocess.run(['git', 'clone', '-q', str(f.work), str(frozen)], check=True)
+        subprocess.run(['git', '-C', str(frozen), 'checkout', '-q', driver_commit], check=True)
+        frozen_lock = frozen / 'skills' / 'full-send' / 'driver' / 'lock.json'
+
+        # 5. Bad runs are refused by `gate record e2e`.
+        bad_cases = [
+            ('no_merge', dict(lock_path=frozen_lock, lock_bytes=lock_bytes, include_merge=False), 'did not reach merge_recorded'),
+            ('external', dict(lock_path=frozen_lock, lock_bytes=lock_bytes, external_merge=True), 'external merge'),
+            ('failed_after', dict(lock_path=frozen_lock, lock_bytes=lock_bytes, failed_after_merge=True), 'run_failed after merge_recorded'),
+            ('same_merge_sha', dict(lock_path=frozen_lock, lock_bytes=lock_bytes, merge_commit_sha='9f483e01977e512b4659db2afdae831c8110465e'), 'invalid mergeCommitSha'),
+            ('bad_seq', dict(lock_path=frozen_lock, lock_bytes=lock_bytes, bad_seq=True), 'seq discontinuity'),
+            ('lock_mismatch', dict(lock_path=frozen_lock, lock_bytes=b'{"version": 999}\n'), 'lock.json snapshot disagrees'),
+            ('dirty_journal', dict(driver_commit_sha=driver_commit, driver_dirty=True), 'dirty driver checkout'),
+        ]
+        for label, kwargs, expected_err in bad_cases:
+            bad_dir = self._write_proof6_run(f.root / f'bad_{label}', **kwargs)
+            proc = f.gate('record', 'e2e', '--run-dir', str(bad_dir))
+            self.assertNotEqual(proc.returncode, 0, f'{label}: expected failure, got 0')
+            self.assertIn(expected_err, proc.stderr, f'{label}: {proc.stderr}')
+
+        # Dirty frozen checkout is refused.
+        (frozen / 'skills' / 'full-send' / 'driver' / 'driver.ts').write_text('export const v = 999;\n')
+        dirty_dir = self._write_proof6_run(f.root / 'bad_dirty_frozen', lock_path=frozen_lock, lock_bytes=lock_bytes)
+        proc_dirty = f.gate('record', 'e2e', '--run-dir', str(dirty_dir))
+        self.assertEqual(proc_dirty.returncode, 1, proc_dirty.stderr)
+        self.assertIn('uncommitted changes under skills/full-send/', proc_dirty.stderr)
+        subprocess.run(['git', '-C', str(frozen), 'checkout', '--', 'skills/full-send/driver/driver.ts'], check=True)
+
+        # 6. Exact tree match via Proof-6 lockPath checkout passes and unblocks gate check + merge.
+        good_p6 = self._write_proof6_run(f.root / 'proof6_ok', lock_path=frozen_lock, lock_bytes=lock_bytes)
+        rec_exact = f.gate('record', 'e2e', '--run-dir', str(good_p6))
+        self.assertEqual(rec_exact.returncode, 0, rec_exact.stdout + rec_exact.stderr)
+        chk_exact = f.gate('check', '--repo', 'owner/app', '--pr', '7', '--json')
+        self.assertEqual(chk_exact.returncode, 0, chk_exact.stdout + chk_exact.stderr)
+        checks_exact = {c['name']: (c['status'], c['detail']) for c in json.loads(chk_exact.stdout)['checks']}
+        self.assertEqual(checks_exact['e2e'][0], 'PASS', checks_exact)
+        self.assertIn('exact_tree', checks_exact['e2e'][1])
+        self.assertIn('fs-20261205-102247-46eb0f62', checks_exact['e2e'][1])
+        self.assertIn('cca96df45fd8', checks_exact['e2e'][1])
+
+        # 7. Non-driver edit under skills/full-send/ changes skills/full-send/ tree, but frozen commit
+        #    is an ancestor with ZERO skills/full-send/driver/ changes -> frozen_commit_ancestor passes!
+        (f.work / 'skills' / 'full-send' / 'SKILL.md').write_text('# updated docs\n')
+        subprocess.run(['git', '-C', str(f.work), 'add', 'skills/full-send/SKILL.md'], check=True)
+        subprocess.run(['git', '-C', str(f.work), 'commit', '-qm', 'update SKILL.md only'], check=True)
+        subprocess.run(['git', '-C', str(f.work), 'push', '-qf', 'origin', 'feature'], check=True)
+        f.set_github()
+        f.record_all()
+        self.assertEqual(f.gate('record', 'canary', env=canary_env).returncode, 0)
+        rec_anc = f.gate('record', 'e2e', '--run-dir', str(good_p6))
+        self.assertEqual(rec_anc.returncode, 0, rec_anc.stdout + rec_anc.stderr)
+        chk_anc = f.gate('check', '--repo', 'owner/app', '--pr', '7', '--json')
+        self.assertEqual(chk_anc.returncode, 0, chk_anc.stdout + chk_anc.stderr)
+        checks_anc = {c['name']: (c['status'], c['detail']) for c in json.loads(chk_anc.stdout)['checks']}
+        self.assertEqual(checks_anc['e2e'][0], 'PASS', checks_anc)
+        self.assertIn('frozen_commit_ancestor', checks_anc['e2e'][1])
+        merge_ok = f.gate('merge', '--repo', 'owner/app', '--pr', '7', '--method', 'merge')
+        self.assertEqual(merge_ok.returncode, 0, merge_ok.stdout + merge_ok.stderr)
+        self.assertTrue((f.gh_dir / 'merged.txt').exists())
+
+        # 8. Any driver file change after frozen commit -> Proof-6 run is STALE and refused!
+        (driver_dir / 'driver.ts').write_text('export const v = 3;\n')
+        subprocess.run(['git', '-C', str(f.work), 'commit', '-qam', 'modify driver after proof6'], check=True)
+        subprocess.run(['git', '-C', str(f.work), 'push', '-qf', 'origin', 'feature'], check=True)
+        rec_stale = f.gate('record', 'e2e', '--run-dir', str(good_p6))
+        self.assertEqual(rec_stale.returncode, 1, rec_stale.stdout + rec_stale.stderr)
+        self.assertIn('is stale', rec_stale.stderr)
+        self.assertIn('skills/full-send/driver/driver.ts', rec_stale.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()
