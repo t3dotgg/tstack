@@ -30,9 +30,13 @@ describe("Step 3: typed T3 port boundary parsers against recorded fixtures", () 
     // 1. orchestrator_capabilities
     const capsFixture = loadFixture("orchestrator_capabilities");
     for (const ex of capsFixture.exchanges) {
-      const parsed = parseCapabilitiesReply(ex.response.structuredContent);
-      expect(parsed.providers.length).toBeGreaterThan(0);
-      expect(parsed.providers[0]!.providerInstanceId.length).toBeGreaterThan(0);
+      const sc = ex.response.structuredContent as Record<string, unknown>;
+      const rawProviders = sc.providers as ReadonlyArray<Record<string, unknown>>;
+      const parsed = parseCapabilitiesReply(sc);
+      expect(parsed.providers.length).toBe(rawProviders.length);
+      expect(parsed.providers.map((p) => p.providerInstanceId)).toEqual(
+        rawProviders.map((p) => String(p.providerInstanceId)),
+      );
     }
 
     // 2. t3_project_create
