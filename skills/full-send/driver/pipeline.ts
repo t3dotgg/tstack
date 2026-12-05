@@ -15,6 +15,7 @@ import {
   replayJournal, type ReplayedRunState, resolveRunPaths, resolveStateDir, type RunStoppedPayload, sha256Bytes,
   type SweepConfigRecord, writeFileAtomic, writeWorkerMeta,
 } from "./journal.ts";
+import type { BuildCompletedPayload, ProofRecordedPayload, SweepRecordedPayload } from "./journal_events.ts";
 import { DEFAULT_REVIEWER_MAX_ROUNDS, defaultLockPath, type LockFile, matchesPinnedLockDigest, readLockFileRaw } from "./lock.ts";
 import { ciMergeStage, reportStage } from "./pipeline_stages/ci_merge.ts";
 import {
@@ -119,15 +120,8 @@ export interface BuildContext {
   readonly onThreadStarted?: (info: BuilderProgressUpdate) => void;
 }
 
-export interface BuildOutput {
-  readonly headSha: string;
-  readonly branch: string;
-  readonly baseBranch?: string;
-  readonly threadId?: string;
-  readonly threadRunId?: string;
-  readonly claims?: ReadonlyArray<string>;
-  readonly gradeRunner?: RunnerDescriptor;
-}
+/** A build runner returns exactly what the build_completed journal entry records. */
+export type BuildOutput = BuildCompletedPayload;
 
 export type BuildRunner = (ctx: BuildContext) => Promise<BuildOutput> | BuildOutput;
 
@@ -182,13 +176,7 @@ export interface ProofContext {
   readonly commands: ReadonlyArray<string>;
 }
 
-export interface ProofOutput {
-  readonly passed: boolean;
-  readonly commands: ReadonlyArray<string>;
-  readonly summary: string;
-  readonly failureReason?: string;
-  readonly needsConfig?: boolean;
-}
+export type ProofOutput = Omit<ProofRecordedPayload, "attempt" | "headSha"> & { readonly needsConfig?: boolean };
 
 export type ProofRunner = (ctx: ProofContext) => Promise<ProofOutput> | ProofOutput;
 
@@ -204,14 +192,7 @@ export interface SweepContext {
   readonly attempt: number;
 }
 
-export interface SweepOutput {
-  readonly status: "passed" | "failed" | "skipped";
-  readonly reason: string;
-  readonly contractPath?: string;
-  readonly groups?: ReadonlyArray<string>;
-  readonly unexplainedGroups?: ReadonlyArray<string>;
-  readonly needsAdapter?: boolean;
-}
+export type SweepOutput = Omit<SweepRecordedPayload, "attempt" | "headSha"> & { readonly needsAdapter?: boolean };
 
 export type SweepRunner = (ctx: SweepContext) => Promise<SweepOutput> | SweepOutput;
 
@@ -406,15 +387,8 @@ export const BUILD_OUTPUT_SCHEMA: Record<string, unknown> = {
   },
 };
 
-export const FIX_OUTPUT_SCHEMA: Record<string, unknown> = {
-  type: "object",
-  additionalProperties: false,
-  required: ["claims", "grade_runner"],
-  properties: {
-    claims: { type: "array", items: { type: "string" } },
-    grade_runner: { anyOf: [BUILDER_GRADE_RUNNER_SCHEMA, { type: "null" }] },
-  },
-};
+/** A fix turn submits the same fields as the build turn. */
+export const FIX_OUTPUT_SCHEMA: Record<string, unknown> = BUILD_OUTPUT_SCHEMA;
 
 const RESERVED_BRANCHES = new Set(["main", "master", "HEAD"]);
 
