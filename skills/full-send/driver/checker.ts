@@ -270,7 +270,7 @@ export interface RunCheckerParams<R extends CheckerRole = CheckerRole, Out = Che
   readonly runtimeMode?: "approval-required" | "auto";
   readonly baseOnly?: boolean;
   readonly outputSchemaOverride?: Record<string, unknown>;
-  readonly validateOutputOverride?: (raw: unknown, ctx?: { readonly replayingCompleted?: boolean }) => Out;
+  readonly validateOutputOverride?: (raw: unknown) => Out;
 }
 
 export interface RunCheckerResult<R extends CheckerRole = CheckerRole, Out = CheckerOutputByRole[R]> {
@@ -1997,9 +1997,9 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
   if (role === "reviewer" && (params.validateOutputOverride || params.outputSchemaOverride)) {
     throw new Error("Custom output schema/validator overrides are forbidden for reviewer role.");
   }
-  const validateOutput = (raw: unknown, ctx?: { readonly replayingCompleted?: boolean }): Out =>
+  const validateOutput = (raw: unknown): Out =>
     params.validateOutputOverride
-      ? params.validateOutputOverride(raw, ctx)
+      ? params.validateOutputOverride(raw)
       : (validateCheckerOutput(role, raw) as unknown as Out);
   const effectiveOutputSchema = params.outputSchemaOverride ?? getCheckerOutputSchema(role);
   const isBaseOnly = isKeyWriterRole(role) || params.baseOnly === true;
@@ -2074,18 +2074,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
       commitSha,
       pinnedModelSelection,
     );
-    // S6: Accept legacy pre-Fix-G cached arbiter receipts missing 'category' while requiring
-    // 'category' on all new submissions.
-    const cachedOutput =
-      role === "arbiter" &&
-      !params.validateOutputOverride &&
-      typeof existing.output === "object" &&
-      existing.output !== null &&
-      !Array.isArray(existing.output) &&
-      !("category" in existing.output)
-        ? { ...(existing.output as Record<string, unknown>), category: "uncategorized" }
-        : existing.output;
-    const validated = validateOutput(cachedOutput, { replayingCompleted: true });
+    const validated = validateOutput(existing.output);
     if (role === "reviewer" || !params.validateOutputOverride) {
       assertOutputMatchesBoundShas(role, validated as unknown as CheckerOutputByRole[CheckerRole], effectiveBaseSha, commitSha);
     }
@@ -2459,14 +2448,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
           const expectedLaunchTitle = formatExpectedCheckerTitle(role, brief.briefId, attemptNumber);
           const persistDispatchBeforeForward = (): void => {
             if (!dispatchPersisted) {
-              // Recover start time from a legacy pre-Fix-D project-bearing checker_prepared entry
-              // (launchDispatched === undefined), or record current clock right after all local
-              // guards pass and immediately before forwarding the launch RPC.
-              const legacyPreparedMs =
-                preLaunchRec?.launchDispatched === undefined && preLaunchRec?.projectId && preLaunchRec.preparedAt
-                  ? Date.parse(preLaunchRec.preparedAt)
-                  : Number.NaN;
-              dispatchStartMs = Number.isFinite(legacyPreparedMs) ? legacyPreparedMs : nowFn();
+              dispatchStartMs = nowFn();
               dispatchProgressMs = dispatchProgressMs ?? dispatchStartMs;
               appendNextCheckerJournal(journalPath, params.runId, "checker_progress", clientRequestId, {
                 role,
@@ -2553,12 +2535,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
         }
 
         const persistedForTiming = lookupExistingChecker(journalPath, clientRequestId);
-        // Derive fallback start time from legacy pre-Fix-D checker_started / checker_prepared
-        // timestamps so resuming an older started checker never grants a fresh wall budget.
-        const legacyStartIso = persistedForTiming?.startedAt ?? persistedForTiming?.preparedAt;
-        const legacyStartMs = legacyStartIso ? Date.parse(legacyStartIso) : Number.NaN;
-        const effectiveWaitStartMs =
-          persistedForTiming?.waitStartedAtMs ?? (Number.isFinite(legacyStartMs) ? legacyStartMs : nowFn());
+        const effectiveWaitStartMs = persistedForTiming?.waitStartedAtMs ?? nowFn();
         const persistedLastProgressMs = persistedForTiming?.lastProgressAtMs;
         const persistedLastItemCount = persistedForTiming?.lastItemCount;
 

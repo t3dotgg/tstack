@@ -13,6 +13,7 @@ import {
   generateRunId,
   type GradeConfigRecord,
   isPidAlive,
+  JOURNAL_SCHEMA_VERSION,
   type JournalEntry,
   type JournalStage,
   type PipelineMode,
@@ -149,6 +150,7 @@ export function initializeRun(opts: InitializeRunOptions): InitializedRun {
     stage: "intake",
     transitionId: `${runId}:init`,
     payload: {
+      schemaVersion: JOURNAL_SCHEMA_VERSION,
       pipelineMode: mode,
       repoRoot,
       repoSlug,

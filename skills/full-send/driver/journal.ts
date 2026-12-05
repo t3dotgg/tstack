@@ -72,6 +72,7 @@ export const JOURNAL_STAGES = [
 export type JournalStage = (typeof JOURNAL_STAGES)[number];
 export type PipelineMode = "full";
 export type RunStatus = "running" | "completed" | "stopped";
+export const JOURNAL_SCHEMA_VERSION = 2;
 
 export type JournalEventType =
   | "run_created"
@@ -1051,12 +1052,21 @@ export function parseJournalFile(journalPath: string): ParsedJournalFile {
 
     if (parseOk) {
       const entry = parsed as JournalEntry;
-      if (entry.seq === 1 && entry.type === "run_created" && entry.payload.pipelineMode !== "full") {
-        const modeLabel =
-          typeof entry.payload.pipelineMode === "string" ? entry.payload.pipelineMode : "skeleton (legacy default)";
-        throw new Error(
-          `Run '${entry.runId}' uses legacy ${modeLabel} mode (removed in DL-1); start a new run instead (existing journal preserved untouched at '${journalPath}').`,
-        );
+      if (entry.seq === 1 && entry.type === "run_created") {
+        if (entry.payload.pipelineMode !== "full") {
+          const modeLabel =
+            typeof entry.payload.pipelineMode === "string" ? entry.payload.pipelineMode : "skeleton (legacy default)";
+          throw new Error(
+            `Run '${entry.runId}' uses legacy ${modeLabel} mode (removed in DL-1); start a new run instead (existing journal preserved untouched at '${journalPath}').`,
+          );
+        }
+        if (entry.payload.schemaVersion !== JOURNAL_SCHEMA_VERSION) {
+          const verLabel =
+            entry.payload.schemaVersion === undefined ? "unversioned (v1)" : String(entry.payload.schemaVersion);
+          throw new Error(
+            `Run '${entry.runId}' uses unsupported journal schemaVersion ${verLabel} (expected ${JOURNAL_SCHEMA_VERSION}); start a new run instead (existing journal preserved untouched at '${journalPath}').`,
+          );
+        }
       }
       entries.push(entry);
       validByteOffset = nextOffset;

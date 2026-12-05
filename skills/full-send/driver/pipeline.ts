@@ -2476,7 +2476,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           `Failed to read lock file (${effectiveLockPath}): ${err instanceof Error ? err.message : String(err)}`,
         );
       }
-      if (!matchesPinnedLockDigest(currentState.lockSha256, raw.lockSha256, raw.legacyLockSha256Candidates)) {
+      if (!matchesPinnedLockDigest(currentState.lockSha256, raw.lockSha256)) {
         throw new PipelineInvariantError(
           `Lock file digest changed since preflight: expected ${currentState.lockSha256}, observed ${raw.lockSha256}.`,
         );
@@ -2527,7 +2527,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           }
           throw new Error(`Resume preflight refused execution: ${pf.errors.join("; ")}`);
         }
-        if (!matchesPinnedLockDigest(currentState.lockSha256, pf.lockSha256, pf.legacyLockSha256Candidates)) {
+        if (!matchesPinnedLockDigest(currentState.lockSha256, pf.lockSha256)) {
           throw new PipelineInvariantError(
             `Lock file digest changed since preflight: expected ${currentState.lockSha256}, observed ${pf.lockSha256 ?? "none"}.`,
           );
@@ -3801,10 +3801,9 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                   expectedFlagIds,
                   includeClaimRulings: true,
                 }),
-                validateOutputOverride: (raw, ctx) =>
+                validateOutputOverride: (raw) =>
                   validateIntegrityJudgeOutput(raw, {
                     expectedFlagIds,
-                    ...(ctx?.replayingCompleted ? { allowLegacyMissingRuleAndAlternative: true } : {}),
                   }),
                 waitPollTimeoutMs: opts.waitPollTimeoutMs,
                 noProgressTimeoutMs: opts.checkerNoProgressTimeoutMs,
