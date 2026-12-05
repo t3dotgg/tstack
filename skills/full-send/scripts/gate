@@ -103,6 +103,10 @@ GATE_CONFIG_PATH = 'skills/full-send/gate.json'
 E2E_SCOPE_PREFIX = 'skills/full-send/driver/'
 E2E_TREE_PATH = 'skills/full-send'
 E2E_ALLOWED_MERGE_METHODS = ('merge', 'squash', 'rebase')
+E2E_REQUIRED_PRIOR_STAGES = (
+    'intake', 'preflight', 'key', 'build', 'proof', 'grade',
+    'sweep', 'integrity', 'review', 'pr', 'ci_wait',
+)
 FULL_SHA_RE = re.compile(r'^[0-9a-f]{40}$')
 SHA256_RE = re.compile(r'^[0-9a-f]{64}$')
 REFLOG_TS_RE = re.compile(r'^HEAD@\{(\d+)\}$')
@@ -1353,7 +1357,12 @@ def changed_paths_under(old_rev: str, new_rev: str, prefix: str) -> list[str]:
     return sorted(p for p in proc.stdout.split('\x00') if p and p.startswith(prefix))
 
 
-def _check_e2e_run_dir(run_dir: Path, head: str) -> tuple[Json | None, str | None, int]:
+def _check_e2e_run_dir(
+    run_dir: Path,
+    head: str,
+    *,
+    expected_journal_sha256: str | None = None,
+) -> tuple[Json | None, str | None, int]:
     resolved_dir = run_dir.resolve()
     if not resolved_dir.is_dir():
         return None, f'e2e run dir does not exist: {resolved_dir}', 2
@@ -1364,6 +1373,8 @@ def _check_e2e_run_dir(run_dir: Path, head: str) -> tuple[Json | None, str | Non
     if not raw.strip():
         return None, f'e2e journal is empty: {journal_path}', 2
     journal_sha256 = hashlib.sha256(raw).hexdigest()
+    if expected_journal_sha256 is not None and journal_sha256 != expected_journal_sha256:
+        return None, f'e2e receipt journal.jsonl changed since receipt was recorded: {journal_path}', 1
     try:
         text = raw.decode('utf-8')
     except UnicodeDecodeError as e:
@@ -1451,10 +1462,14 @@ def _check_e2e_run_dir(run_dir: Path, head: str) -> tuple[Json | None, str | Non
     if mp.get('externalMerge') is True:
         return None, 'e2e journal merge_recorded was an external merge, not merged by the fullsend driver', 1
 
-    # Corroborate a driver-performed merge: pr_recorded -> gate_receipts_recorded ->
+    # Corroborate full pipeline execution and driver-performed merge:
+    # required prior stage transition_completed entries, plus
+    # pr_recorded -> ci_check_recorded(green) -> gate_receipts_recorded ->
     # merge_progress(merge_dispatched) -> merge_recorded -> transition_completed(merge).
     prior_entries = entries[:merge_idx - 1]
+    completed_prior_stages: set[str] = set()
     pr_rec_seq: int | None = None
+    ci_green_seq: int | None = None
     gate_rec_seq: int | None = None
     dispatch_seq: int | None = None
     for entry in prior_entries:
@@ -1462,6 +1477,8 @@ def _check_e2e_run_dir(run_dir: Path, head: str) -> tuple[Json | None, str | Non
         etype = entry.get('type')
         stage = entry.get('stage')
         payload = entry.get('payload')
+        if etype == 'transition_completed' and isinstance(stage, str):
+            completed_prior_stages.add(stage)
         if not isinstance(payload, dict):
             continue
         if etype == 'pr_recorded' and stage == 'pr':
@@ -1469,6 +1486,11 @@ def _check_e2e_run_dir(run_dir: Path, head: str) -> tuple[Json | None, str | Non
                     and payload.get('url') == pr_url
                     and payload.get('headSha') == run_head_sha):
                 pr_rec_seq = seq
+        elif etype == 'ci_check_recorded' and stage == 'ci_wait':
+            if (payload.get('prNumber') == pr_number
+                    and payload.get('headSha') == run_head_sha
+                    and payload.get('status') == 'green'):
+                ci_green_seq = seq
         elif etype == 'gate_receipts_recorded' and stage == 'merge':
             recs = payload.get('receipts')
             if (payload.get('headSha') == run_head_sha
@@ -1482,9 +1504,15 @@ def _check_e2e_run_dir(run_dir: Path, head: str) -> tuple[Json | None, str | Non
                     and payload.get('headSha') == run_head_sha
                     and payload.get('method') == method):
                 dispatch_seq = seq
+    missing_stages = [s for s in E2E_REQUIRED_PRIOR_STAGES if s not in completed_prior_stages]
+    if missing_stages:
+        return None, (f'e2e run {run_id} missing completed prior pipeline stage(s) before merge_recorded: '
+                      f'{", ".join(missing_stages)}'), 1
     if pr_rec_seq is None:
         return None, f'e2e run {run_id} missing matching pr_recorded before merge_recorded', 1
-    if gate_rec_seq is None or gate_rec_seq < pr_rec_seq:
+    if ci_green_seq is None or ci_green_seq < pr_rec_seq:
+        return None, f'e2e run {run_id} missing matching green ci_check_recorded for {run_head_sha[:12]} before merge_recorded', 1
+    if gate_rec_seq is None or gate_rec_seq < ci_green_seq:
         return None, f'e2e run {run_id} missing matching gate_receipts_recorded for {run_head_sha[:12]} before merge_recorded', 1
     if dispatch_seq is None or dispatch_seq < gate_rec_seq:
         return None, f'e2e run {run_id} missing matching merge_progress(merge_dispatched) before merge_recorded', 1
@@ -1660,15 +1688,11 @@ def validate_e2e_receipt(rec: Json, head: str) -> str | None:
     if not isinstance(journal_sha, str) or not SHA256_RE.match(journal_sha):
         return 'e2e receipt has invalid journal_sha256'
     run_dir = Path(run_dir_raw)
-    journal_path = run_dir / 'journal.jsonl'
-    if not journal_path.is_file():
-        return f'e2e receipt journal.jsonl is missing: {journal_path}'
-    live_sha = hashlib.sha256(journal_path.read_bytes()).hexdigest()
-    if live_sha != journal_sha:
-        return f'e2e receipt journal.jsonl changed since receipt was recorded: {journal_path}'
-    live_data, err, _ = _check_e2e_run_dir(run_dir, head)
+    live_data, err, _ = _check_e2e_run_dir(run_dir, head, expected_journal_sha256=journal_sha)
     if err is not None or live_data is None:
         return err or 'e2e receipt failed live re-verification'
+    if rec.get('journal_sha256') != live_data.get('journal_sha256'):
+        return f'e2e receipt journal_sha256 disagrees with parsed journal bytes'
     for key in (
         'run_id', 'repo_slug', 'base_sha', 'pr_number', 'pr_url', 'run_head_sha',
         'merge_commit_sha', 'merge_method', 'driver_commit_sha', 'driver_tree_sha',
