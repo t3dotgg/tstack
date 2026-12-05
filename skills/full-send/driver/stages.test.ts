@@ -935,16 +935,22 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
       expect(result.reviewOutput.verdict).toBe("APPROVE");
       const replayed = replayJournal(env.runPaths.journalPath).state;
       const round3 = replayed.reviewLoop?.rounds.find((r) => r.round === 3);
+      expect(round3?.verdict).toBe("APPROVE");
       expect(round3?.findings?.map((f) => [f.id, f.in_scope])).toEqual([
         ["E1", false],
         ["E2", false],
       ]);
-      // Out-of-scope findings are listed as follow-ups in the PR body.
+      // The journal itself records the approval the PR stage requires before publishing.
+      expect(replayed.reviewLoop?.approved?.round).toBe(3);
+      expect(replayed.reviewLoop?.approved?.headSha).toBe(headSha3);
+      // Out-of-scope findings are listed as follow-ups in the PR body, exactly these two.
       const { buildPullRequestBody } = await import("./pr.ts");
       const prBody = buildPullRequestBody(replayed, { headSha: headSha3, baseBranch: "main" });
-      expect(prBody).toContain("## Follow-ups (not blocking)");
-      expect(prBody).toContain("Extremely long multiline field could exhaust memory");
-      expect(prBody).toContain("Consider streaming large files");
+      const followUpSection = prBody.split("## Follow-ups (not blocking)\n\n")[1]?.split("\n\n")[0];
+      expect(followUpSection?.trimEnd().split("\n")).toEqual([
+        "- `src/csv.ts:1` (blocker, round 3): Extremely long multiline field could exhaust memory",
+        "- `src/csv.ts:2` (should, round 3): Consider streaming large files",
+      ]);
     } finally {
       await client.close();
       fake.stop();

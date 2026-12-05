@@ -135,9 +135,17 @@ export interface ReviewerFinding {
   readonly in_scope?: boolean;
 }
 
-/** Code, not the reviewer, decides blocking: only an in-scope blocker counts toward CHANGES. */
-export const isBlockingFinding = (f: { readonly severity?: ReviewerFinding["severity"]; readonly in_scope?: boolean }): boolean =>
-  f.severity === "blocker" && f.in_scope !== false;
+type ScopedFinding = { readonly severity?: ReviewerFinding["severity"]; readonly in_scope?: boolean };
+
+/** A blocker the builder must fix or dispute: any blocker not marked out of scope. */
+export const isBlockingFinding = (f: ScopedFinding): boolean => f.severity === "blocker" && f.in_scope !== false;
+
+/**
+ * Whether a finding keeps a review round open. Code, not the reviewer, decides: only an in-scope blocker.
+ * A finding from a journal written before `in_scope` existed keeps the old rule (anything but a nit).
+ */
+export const blocksApproval = (f: ScopedFinding): boolean =>
+  f.in_scope === undefined ? f.severity !== "nit" : f.in_scope && f.severity === "blocker";
 
 export interface ReviewerOutput {
   readonly verdict: "APPROVE" | "CHANGES";
@@ -1097,8 +1105,11 @@ const REVIEWER_DEF: OutputSchema<ReviewerOutput> = {
     if (parsed.verdict === "CHANGES" && Array.isArray(raw.findings) && raw.findings.length === 0) {
       errors.push("verdict 'CHANGES' requires at least one finding");
     }
-    // The effective verdict is the code's: CHANGES only for an in-scope blocker; should, nit and out-of-scope findings never block.
-    return { ...parsed, verdict: hasBlocker ? "CHANGES" : "APPROVE" };
+    // The effective verdict is the code's: CHANGES only for an in-scope blocker; should, nit and out-of-scope findings
+    // never block. Output with no `in_scope` on any finding (written before the field existed) keeps the reviewer's verdict.
+    const findings = parsed.findings ?? [];
+    if (findings.length > 0 && findings.every((f) => f.in_scope === undefined)) return parsed;
+    return { ...parsed, verdict: findings.some(blocksApproval) ? "CHANGES" : "APPROVE" };
   },
 };
 

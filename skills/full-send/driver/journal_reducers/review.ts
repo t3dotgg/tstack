@@ -268,7 +268,8 @@ export const REVIEW_AND_ARBITER_REDUCERS: EventReducerTable<ReviewAndArbiterEven
     const preRoundTriggered = new Set(ctx.generalRuleCategories);
     if (Array.isArray(p.findings)) {
       for (const item of p.findings) {
-        if (isRecord(item)) ctx.bumpCategoryCount(item.category);
+        // Out-of-scope review findings never block, so they never count toward a category's general rule.
+        if (isRecord(item) && item.in_scope !== false) ctx.bumpCategoryCount(item.category);
       }
     }
     const roundNewlyTriggered = [...ctx.generalRuleCategories].some((cat) => !preRoundTriggered.has(cat));
