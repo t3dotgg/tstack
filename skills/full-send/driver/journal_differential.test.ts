@@ -311,7 +311,8 @@ describe("Step 2: codec, typed journal events, and split reducer", () => {
           baseSha,
           baseBranch: "main",
           proofCommands: ["bun test"],
-          gradeConfig: { mode: "oracle-grade", runnerCommand: "bun run grade" },
+          // Journals written before the CLI grade overrides were removed carry gradeConfig; replay ignores it.
+          ...({ gradeConfig: { mode: "oracle-grade", runnerCommand: "bun run grade" } } as Record<string, unknown>),
           sweepConfig: { dir: "sweeps", newCmd: "bun run sweep" },
           projectId: "proj-1",
           lockPath: "/tmp/lock.json",

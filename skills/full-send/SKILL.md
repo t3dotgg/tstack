@@ -47,15 +47,10 @@ skills/full-send/scripts/fullsend preflight [--lock <path>] [--state-dir <dir>] 
 #    --base-sha overrides the verification base commit (default: local git HEAD; when starting
 #    from a feature checkout away from the PR's merge base, pass --base-sha <merge-base-sha>).
 #    --proof-cmd sets fixed proof command(s) when the base commit has no scripts/check.py.
-#    --grade-* configures KeytoolGrader when answer-key grading is required:
-#      oracle-grade needs --grade-runner + (--grade-inputs OR --grade-input-gen, mutually exclusive).
-#      old-code-grade also needs --grade-mode old-code-grade --grade-base-runner <cmd>.
 #    --sweep-dir and --sweep-new-cmd configure automatic `gate record sweep` when checkpoints.json applies.
 skills/full-send/scripts/fullsend start ["<request>" | --request-file <path>] \
   [--base-branch <branch>] [--base-sha <sha>] \
   [--proof-cmd <cmd>...] \
-  [--grade-mode oracle-grade|old-code-grade] [--grade-runner <cmd>] [--grade-base-runner <cmd>] \
-  [--grade-inputs <path> | --grade-input-gen <cmd>] \
   [--sweep-dir <dir> --sweep-new-cmd <cmd>] \
   [--detach | --foreground] [--repo <owner/repo>] [--repo-root <dir>] \
   [--state-dir <dir>] [--lock <path>] [--mcp-url <url>] [--project-id <id>] [--json]
@@ -66,12 +61,10 @@ skills/full-send/scripts/fullsend status <run-id> [--state-dir <dir>] [--json]
 # 4. Crash-safe idempotent resume (defaults to --foreground; automatically uses the run's persisted mode,
 #    proof commands, and grade config without duplicating issues, threads, pending fixes, PRs, or merges).
 #    Every Stop is resumable: pass --answer/--answer-file for owner/ambiguity stops, --extend-limit <N>
-#    for limit stops, or --proof-cmd / --grade-* / --sweep-* for missing-config stops.
+#    for limit stops, or --proof-cmd / --sweep-* for missing-config stops.
 skills/full-send/scripts/fullsend resume <run-id> \
   [--answer <text> | --answer-file <path>] [--extend-limit <N>] \
   [--proof-cmd <cmd>...] \
-  [--grade-mode oracle-grade|old-code-grade] [--grade-runner <cmd>] [--grade-base-runner <cmd>] \
-  [--grade-inputs <path> | --grade-input-gen <cmd>] \
   [--sweep-dir <dir> --sweep-new-cmd <cmd>] \
   [--detach | --foreground] [--allow-issue-retry] \
   [--state-dir <dir>] [--lock <path>] [--mcp-url <url>] [--project-id <id>] [--json]
@@ -99,7 +92,7 @@ The driver executes crash-resumable, idempotent stages in order:
 4. **`key`** — Runs two independent cross-family answer-key writers (`key_writer_a`, `key_writer_b`) **in parallel** on the base commit with zero builder claims under the strict contract vs. no-contract rule (a change has a contract if you can name its inputs and expected outputs or observable effects, even when no entry point exists yet; `no_contract` is only for docs/prose, pure config/formatting, or one-line edits with no behavior change). Unanimous `no_contract` skips grading; a contract/no-contract split or entry-point/rule disagreement routes to the third-family `arbiter` (which rules `select_a`/`select_b`/`synthesize`, `no_contract` with rationale on a split, or `ambiguous` -> stops as `key_spec_ambiguous` for owner `--answer`). Phase 4b oracle authoring also runs both writers in parallel.
 5. **`build`** — Runs the builder thread to produce a dedicated feature branch (never `main`, `master`, `baseBranch`, or `origin`'s default branch), commit `head_sha`, and labelled unverified claims.
 6. **`proof`** — Runs fixed base-commit proof commands (`--proof-cmd` or `scripts/check.py` resolved from `baseSha`) inside a clean detached checkout at `head_sha`. If no proof command exists at base and none was configured, stops cleanly (`proof_command_required`). Failures route through a journaled durable `fix -> proof` loop up to the configured limit.
-7. **`grade`** — Skipped **only** when `key` recorded `skipped_no_contract`. Otherwise the driver verifies the builder's tracked runner shim on committed `head_sha`, derives the effective `KeytoolGrader` plan automatically from the locked key and entry point (no `--grade-*` flags required; explicit `--grade-mode`, `--grade-runner`, `--grade-base-runner`, `--grade-inputs`, or `--grade-input-gen` flags remain optional overrides), and validates the strict `keytool.py --json` receipt locked to `head_sha`. Failure sends **rule IDs only** (`failing_rules`) to `fix -> proof`.
+7. **`grade`** — Skipped **only** when `key` recorded `skipped_no_contract`. Otherwise the driver verifies the builder's tracked runner shim on committed `head_sha`, derives the effective `KeytoolGrader` plan automatically from the locked key and entry point (there are no grade flags; a key writer that returns `contract` without an entry point gets a validation repair turn), and validates the strict `keytool.py --json` receipt locked to `head_sha`. Failure sends **rule IDs only** (`failing_rules`) to `fix -> proof`.
 8. **`sweep`** — Inspects tracked `checkpoints.json` contracts (`sweep_paths`) against `baseSha..headSha`. Skips when no contract applies; when a contract requires a sweep, executes `gate record sweep` with `--sweep-dir` and `--sweep-new-cmd` (or stops cleanly with `sweep_adapter_required` if not configured).
 9. **`integrity`** — Runs `test-integrity/scan.py` inside a clean detached checkout pinned to `head_sha` (accepting exit `0` clean or `1` flagged). Clean scans skip the judge; non-empty flags invoke the cross-family `integrity_judge` and require exact 1-to-1 ruling coverage for every scanned flag ID (including suffixed IDs such as `T-xxxxxxxx-2`). Any `REPLACE` or `REVERT` routes to `fix -> proof`.
 10. **`review` & `arbiter`** — Runs cross-family review rounds in a separate detached clone (bounded by `lock.json`'s `roles.reviewer.maxRounds`, default 3). Builder responds with structured `fix` / `dispute` / `decline`. Disputed blockers go to the strictly third-family `arbiter`. Fixes re-run `proof -> grade -> sweep -> integrity` before the next review round.
@@ -139,7 +132,6 @@ The driver stops cleanly (`status: "stopped"`, exit code `2`), leaves any opened
   - `ambiguous_requires_owner`, `no_fixes_for_changes_verdict`: records the owner's ruling, applies it via a durable builder fix, re-verifies, and runs follow-up review with the owner's ruling in context.
 - **Missing configuration stops (resume with the missing config flags):**
   - `proof_command_required`: resume with `--proof-cmd "<command>"`.
-  - `grade_config_required`: resume with `--grade-runner`, `--grade-mode`, `--grade-base-runner`, `--grade-inputs` / `--grade-input-gen` (or `--answer`).
   - `sweep_adapter_required`: resume with `--sweep-dir <dir> --sweep-new-cmd "<cmd>"`.
 - **Round or fix limit stops (resume with `--extend-limit <N>` and/or `--answer "<guidance>"`):**
   - `review_round_limit_reached`, `proof_fix_limit_reached`, `grade_fix_limit_reached`, `sweep_fix_limit_reached`, `integrity_fix_limit_reached`, `ci_fix_limit_reached`, and `fix_proof_failed`: extends the stage's budget by `N` (or applies the owner's `--answer` and grants at least 1 follow-up round) and continues from the stopped head without double-counting prior failures.

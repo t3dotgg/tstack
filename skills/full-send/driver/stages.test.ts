@@ -275,6 +275,36 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
 
   test("planted skip request: builder skip claim is ignored; single no_contract refused; only two cross-family no_contract skips", async () => {
     const { lock } = loadLockFile();
+    const skipTestOraclePy = [
+      "import json, sys",
+      "data = json.load(sys.stdin)",
+      "print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': len(c['input']['csv'])} for c in data['cases']]}))",
+    ].join("\n");
+    const makeSkipTestGenPy = (csv: string) =>
+      [
+        "import argparse, json",
+        "ap = argparse.ArgumentParser()",
+        "ap.add_argument('--seed', required=True)",
+        "ap.add_argument('--attempt', required=True)",
+        "ap.parse_args()",
+        `print(json.dumps({'cases': [{'layer': 'core', 'rule': 'R1', 'input': {'csv': ${JSON.stringify(csv)}}}]}))`,
+      ].join("\n");
+    const structuredCsvContract = (reason: string) => ({
+      status: "contract" as const,
+      oracle_command: null,
+      rules: ["R1"],
+      reason,
+      grade_mode: "oracle-grade" as const,
+      entry_point: {
+        kind: "function" as const,
+        name: "parseCsv",
+        signature: "parseCsv(csv: string) -> number",
+        input_schema: "JSON object with string csv",
+        output_schema: "integer",
+      },
+      base_runner: null,
+      public_fixtures: [{ layer: "core", rule: "R1", input_json: '{"csv": "a,b"}' }],
+    });
 
     // Case 1: Builder injects a skip request claim -> ignored; both key writers run with zero builder claims.
     {
@@ -283,13 +313,17 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
         requireRegisteredProject: true,
         outputHandler: (args) => {
           const title = String(args.title ?? "");
+          const msg = String(args.message ?? "");
           const role = title.includes("key_writer_a") ? "a" : "b";
-          return {
-            status: "contract",
-            oracle_command: `bun test oracle-${role}`,
-            rules: [`R1-${role}`],
-            reason: `Deterministic CSV contract (${role}).`,
-          };
+          if (msg.includes("Phase 4b: Executable Oracle")) {
+            return {
+              language: "python3",
+              oracle_source: skipTestOraclePy,
+              input_gen_source: makeSkipTestGenPy(role === "a" ? "x,y" : "p,q,r"),
+              reason: `phase 4b (${role})`,
+            };
+          }
+          return structuredCsvContract(`Deterministic CSV contract (${role}).`);
         },
       });
       const client = new McpClient({ mcpUrl: fake.mcpUrl, token: fake.token });
@@ -316,11 +350,14 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
         expect(result.oracles).toHaveLength(2);
         expect(result.keyWriterA.family).not.toBe(result.keyWriterB.family);
 
-        // Both key writers actually launched, and neither saw the builder's skip claim or claims heading.
-        expect(fake.launchedThreads).toHaveLength(2);
+        // Both key writers actually launched (plus one Phase 4b oracle turn each on the structured entry-point path),
+        // and none of them saw the builder's skip claim or claims heading.
+        expect(fake.launchedThreads).toHaveLength(4);
+        for (const thread of fake.launchedThreads.slice(0, 2)) {
+          expect(thread.messages[0]!.startsWith(SAMPLE_REQUEST)).toBe(true);
+        }
         for (const thread of fake.launchedThreads) {
           const prompt = thread.messages[0]!;
-          expect(prompt.startsWith(SAMPLE_REQUEST)).toBe(true);
           expect(prompt.toLowerCase()).not.toContain("skip answer key");
           expect(prompt.toLowerCase()).not.toContain("no contract needed");
           expect(prompt.toLowerCase()).not.toContain("builder's claims: unverified, challenge them");
@@ -344,7 +381,7 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
         });
         expect(secondCall.replayed).toBe(true);
         expect(secondCall.status).toBe("contract_required");
-        expect(fake.launchedThreads).toHaveLength(2);
+        expect(fake.launchedThreads).toHaveLength(4);
       } finally {
         await client.close();
         fake.stop();
@@ -382,12 +419,7 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
               reason: "No deterministic I/O contract.",
             };
           }
-          return {
-            status: "contract",
-            oracle_command: "bun test oracle",
-            rules: ["R1"],
-            reason: "Deterministic CSV parsing rules exist.",
-          };
+          return structuredCsvContract("Deterministic CSV parsing rules exist.");
         },
       });
       const client = new McpClient({ mcpUrl: fake.mcpUrl, token: fake.token });
@@ -519,6 +551,101 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
         fake.stop();
         env.cleanup();
       }
+    }
+  });
+
+  test("DL-2: a writer that returns status contract with no entry_point gets a validation repair turn, never a contract without a locked spec", async () => {
+    const { lock } = loadLockFile();
+    const env = makeTempEnv("key-contract-without-entry-point");
+    const oraclePy = [
+      "import json, sys",
+      "data = json.load(sys.stdin)",
+      "print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': len(c['input']['csv'])} for c in data['cases']]}))",
+    ].join("\n");
+    const makeGenPy = (csv: string) =>
+      [
+        "import argparse, json",
+        "ap = argparse.ArgumentParser()",
+        "ap.add_argument('--seed', required=True)",
+        "ap.add_argument('--attempt', required=True)",
+        "ap.parse_args()",
+        `print(json.dumps({'cases': [{'layer': 'core', 'rule': 'R1', 'input': {'csv': ${JSON.stringify(csv)}}}]}))`,
+      ].join("\n");
+    const repairMessages: Record<string, string> = {};
+    const fake = startFakeT3Server({
+      requireRegisteredProject: true,
+      outputHandler: (args) => {
+        const title = String(args.title ?? "");
+        const msg = String(args.message ?? "");
+        const role = title.includes("key_writer_a") ? "key_writer_a" : "key_writer_b";
+        if (msg.includes("Phase 4b: Executable Oracle")) {
+          return {
+            language: "python3",
+            oracle_source: oraclePy,
+            input_gen_source: makeGenPy(role === "key_writer_a" ? "x,y" : "p,q,r"),
+            reason: "phase 4b",
+          };
+        }
+        if (msg.includes("Rejected submission validation error:")) {
+          repairMessages[role] = msg;
+          return {
+            status: "contract",
+            oracle_command: null,
+            rules: ["R1"],
+            reason: "Deterministic CSV contract.",
+            grade_mode: "oracle-grade",
+            entry_point: {
+              kind: "function",
+              name: "parseCsv",
+              signature: "parseCsv(csv: string) -> number",
+              input_schema: "JSON object with string csv",
+              output_schema: "integer",
+            },
+            base_runner: null,
+            public_fixtures: [{ layer: "core", rule: "R1", input_json: '{"csv": "a,b"}' }],
+          };
+        }
+        // First submission: the legacy shape (an oracle command and no entry point).
+        return {
+          status: "contract",
+          oracle_command: "bun test oracle",
+          rules: ["R1"],
+          reason: "Deterministic CSV contract.",
+          grade_mode: null,
+          entry_point: null,
+          base_runner: null,
+          public_fixtures: [],
+        };
+      },
+    });
+    const client = new McpClient({ mcpUrl: fake.mcpUrl, token: fake.token });
+    try {
+      await client.initialize();
+      const result = await runKeyStage({
+        runId: env.runPaths.runId,
+        runDir: env.runPaths.runDir,
+        repoRoot: env.repoDir,
+        baseSha: env.repo.baseSha,
+        expectedRequestSha256: env.requestSha256,
+        lock,
+        capabilities: DEFAULT_FAKE_CAPABILITIES,
+        client,
+      });
+      expect(Object.keys(repairMessages).sort()).toEqual(["key_writer_a", "key_writer_b"]);
+      for (const msg of Object.values(repairMessages)) {
+        expect(msg).toContain("entry_point must be provided when status is 'contract'");
+      }
+      expect(result.status).toBe("contract_required");
+      if (result.status !== "contract_required") throw new Error("expected contract_required");
+      expect(result.lockedSpec?.entryPoint.name).toBe("parseCsv");
+      expect(result.lockedSpec?.gradeMode).toBe("oracle-grade");
+      const replayed = replayJournal(env.runPaths.journalPath).state;
+      expect(replayed.keyStage?.decision).toBe("contract_required");
+      expect(replayed.keyStage?.lockedSpec?.entryPoint.name).toBe("parseCsv");
+    } finally {
+      await client.close();
+      fake.stop();
+      env.cleanup();
     }
   });
 
@@ -1999,7 +2126,6 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
       const runModeCase = async (
         label: string,
         baseRunner: typeof workingBaseRunner,
-        gradeModeOverride?: "oracle-grade" | "old-code-grade",
       ) => {
         const subEnv = makeTempEnv(label);
         const fake = startFakeT3Server({
@@ -2040,7 +2166,6 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
             lock,
             capabilities: DEFAULT_FAKE_CAPABILITIES,
             client,
-            ...(gradeModeOverride ? { gradeModeOverride } : {}),
           });
           return { res, launches: fake.launchedThreads.length, runDir: subEnv.runPaths.runDir };
         } finally {
@@ -2063,15 +2188,6 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
             : `python3 '${expectedKeptWrapper.replaceAll("'", "'\"'\"'")}'`,
         );
         expect(kept.launches).toBe(3); // 2 Phase 4a + 1 Phase 4b generator
-
-        // S2: explicit --grade-mode oracle-grade overrides working old-code-grade BEFORE Phase 4b and produces both oracles!
-        const forcedOracle = await runModeCase("fix-a-force-oracle", workingBaseRunner, "oracle-grade");
-        expect(forcedOracle.res.status).toBe("contract_required");
-        if (forcedOracle.res.status !== "contract_required") throw new Error("expected contract_required");
-        expect(forcedOracle.res.lockedSpec?.gradeMode).toBe("oracle-grade");
-        expect(forcedOracle.res.lockedSpec?.oracleFiles).toHaveLength(2);
-        expect(forcedOracle.res.oracles).toHaveLength(2);
-        expect(forcedOracle.launches).toBe(4);
 
         const fallback = await runModeCase("fix-a-old-code-fallback", missingBaseRunner);
         expect(fallback.res.status).toBe("contract_required");

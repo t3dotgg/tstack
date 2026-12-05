@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
-import { join, resolve as resolvePath } from "node:path";
+import { join } from "node:path";
 import { assembleBrief, buildOwnerClarificationsSection, writeSharedContractBrief } from "../brief.ts";
 import { runChecker } from "../checker.ts";
 import { type CheckLoopHost, type CheckRunOutcome, hasResumedAfterSeq, runVerificationCheck, type VerificationCheck } from "../check_loop.ts";
@@ -124,7 +124,7 @@ export async function runVerificationCycle(
   baseBranch: string,
   initialClaims: ReadonlyArray<string> | undefined,
 ): Promise<CycleOutcome> {
-  const { runId, opts, env, runPaths, proofRunner, sweepRunner, integrityScanner, maxProofFixRounds, maxGradeFixRounds, maxSweepFixRounds, maxIntegrityFixRounds, effectiveProofCommands, persistedGradeCfg, priorStoppedBeforeResume, append, checkpoint, stopCycle, ensureMcp, inStage, executeDurableFix } = ctx;
+  const { runId, opts, env, runPaths, proofRunner, sweepRunner, integrityScanner, maxProofFixRounds, maxGradeFixRounds, maxSweepFixRounds, maxIntegrityFixRounds, effectiveProofCommands, priorStoppedBeforeResume, append, checkpoint, stopCycle, ensureMcp, inStage, executeDurableFix } = ctx;
   let headSha = initialHeadSha;
   let claims = initialClaims;
 
@@ -224,7 +224,7 @@ export async function runVerificationCycle(
           : undefined,
       resumedLimitFix: (s, sha) => {
         const latest = s.grades.filter((g) => g.headSha === sha).at(-1);
-        if (!latest || latest.status !== "failed" || !hasResumedAfterSeq(s, "grade", latest.recordedSeq, (r) => !r.gradeConfig)) {
+        if (!latest || latest.status !== "failed" || !hasResumedAfterSeq(s, "grade", latest.recordedSeq)) {
           return undefined;
         }
         return {
@@ -247,16 +247,15 @@ export async function runVerificationCycle(
         });
       } else {
         const keyStage = postProofState.keyStage;
-        if (!keyStage || keyStage.decision !== "contract_required") {
-          throw new Error("Grade stage requires a completed key stage decision.");
+        if (!keyStage || keyStage.decision !== "contract_required" || !keyStage.lockedSpec) {
+          throw new Error("Grade stage requires a completed key stage decision with a locked spec.");
         }
         const lockedSpec = keyStage.lockedSpec;
-        // S2: Mode was resolved once in runKeyStage (including any CLI override and base-probe fallback); honor lockedSpec.gradeMode.
-        const effectiveMode = lockedSpec ? lockedSpec.gradeMode : (persistedGradeCfg?.mode ?? "oracle-grade");
-        const cliRunner = persistedGradeCfg?.runnerCommand?.trim() || undefined;
+        // S2: Mode was resolved once in runKeyStage (including the base-probe fallback); honor lockedSpec.gradeMode.
+        const effectiveMode = lockedSpec.gradeMode;
         const candidateRunner = postProofState.build?.gradeRunner;
 
-        if (!opts.grader && lockedSpec && !cliRunner) {
+        if (!opts.grader) {
           let shimError: string | undefined;
           if (!candidateRunner) {
             shimError =
@@ -298,27 +297,18 @@ export async function runVerificationCycle(
           }
         }
 
-        const effectiveRunnerCommand =
-          cliRunner ??
-          (candidateRunner
-            ? formatEffectiveRunnerCommand(candidateRunner, { repoRoot, commitSha: headSha, runDir: runPaths.runDir })
-            : undefined);
-        const effectiveBaseRunnerCommand =
-          persistedGradeCfg?.baseRunnerCommand?.trim() ||
-          (lockedSpec?.baseRunner
-            ? formatEffectiveRunnerCommand(lockedSpec.baseRunner, { repoRoot, commitSha: baseSha, runDir: runPaths.runDir })
-            : undefined);
-        const effectiveInputsPath = persistedGradeCfg?.inputsPath?.trim() || undefined;
-        const effectiveInputGen = effectiveInputsPath
-          ? undefined
-          : persistedGradeCfg?.inputGen?.trim() || lockedSpec?.inputGenCommand || undefined;
-        const effectiveOracleFiles = effectiveMode === "oracle-grade" ? lockedSpec?.oracleFiles : undefined;
-        const requiredRules = lockedSpec
-          ? normalizeRuleIds(lockedSpec.rules)
-          : normalizeRuleIds([...keyStage.keyWriterA.rules, ...keyStage.keyWriterB.rules]);
+        const effectiveRunnerCommand = candidateRunner
+          ? formatEffectiveRunnerCommand(candidateRunner, { repoRoot, commitSha: headSha, runDir: runPaths.runDir })
+          : undefined;
+        const effectiveBaseRunnerCommand = lockedSpec.baseRunner
+          ? formatEffectiveRunnerCommand(lockedSpec.baseRunner, { repoRoot, commitSha: baseSha, runDir: runPaths.runDir })
+          : undefined;
+        const effectiveInputGen = lockedSpec.inputGenCommand || undefined;
+        const effectiveOracleFiles = effectiveMode === "oracle-grade" ? lockedSpec.oracleFiles : undefined;
+        const requiredRules = normalizeRuleIds(lockedSpec.rules);
 
         const existingResolutionsPath =
-          postProofState.oracleResolutionsPath ?? lockedSpec?.resolutionsPath ?? undefined;
+          postProofState.oracleResolutionsPath ?? lockedSpec.resolutionsPath ?? undefined;
         const gradeOracleAmbiguityResumptions = postProofState.stopResumptions.filter(
           (r) => r.stage === "grade" && r.stopReason === "key_oracle_ambiguous",
         );
@@ -336,7 +326,6 @@ export async function runVerificationCycle(
             mode: effectiveMode,
             runnerCommand: effectiveRunnerCommand,
             baseRunnerCommand: effectiveBaseRunnerCommand,
-            inputsPath: effectiveInputsPath,
             inputGen: effectiveInputGen,
             ...(existingResolutionsPath ? { resolutionsPath: existingResolutionsPath } : {}),
             receiptOutDir: join(runPaths.runDir, "grade-receipts"),
@@ -344,16 +333,9 @@ export async function runVerificationCycle(
           });
 
         if (activeGrader instanceof KeytoolGrader && !activeGrader.isConfigured()) {
-          const modeHint =
-            effectiveMode === "old-code-grade"
-              ? `For old-code-grade, provide --grade-base-runner "<cmd>", --grade-runner "<cmd>", and either --grade-inputs <path> or --grade-input-gen "<cmd>" (not both).`
-              : `Provide --grade-runner "<cmd>" and either --grade-inputs <path> or --grade-input-gen "<cmd>" (not both; for old-code-grade also pass --grade-mode old-code-grade --grade-base-runner "<cmd>").`;
-          return stopCycle(
-              "grade",
-              "grade_config_required",
-              `Key writers determined a deterministic contract is required, but candidate grader configuration is missing or invalid. Resume with \`fullsend resume ${runId}\` and: ${modeHint}`,
-              { headSha },
-            );
+          throw new Error(
+            `Grade stage cannot configure the keytool grader for locked mode '${effectiveMode}' on ${headSha.slice(0, 12)} (missing runner, input generator or base runner).`,
+          );
         }
 
         if (effectiveRunnerCommand) {
@@ -362,7 +344,6 @@ export async function runVerificationCycle(
             mode: effectiveMode,
             runnerCommand: effectiveRunnerCommand,
             ...(effectiveBaseRunnerCommand ? { baseRunnerCommand: effectiveBaseRunnerCommand } : {}),
-            ...(effectiveInputsPath ? { inputsPath: effectiveInputsPath } : {}),
             ...(effectiveInputGen ? { inputGen: effectiveInputGen } : {}),
             ...(effectiveOracleFiles && effectiveOracleFiles.length > 0
               ? { oracleFiles: effectiveOracleFiles }
@@ -500,18 +481,7 @@ export async function runVerificationCycle(
               rawDisagreementCasesJson,
             ];
             let fullDrawReplayErr: string | undefined;
-            if (effectiveInputsPath) {
-              const resolvedInputsPath = resolvePath(repoRoot, effectiveInputsPath);
-              if (!existsSync(resolvedInputsPath)) {
-                fullDrawReplayErr = `Locked grade inputs file is missing for grade-repair validation: ${resolvedInputsPath}`;
-              } else {
-                try {
-                  rawValidationSources.push(readFileSync(resolvedInputsPath, "utf8"));
-                } catch (readErr) {
-                  fullDrawReplayErr = `Failed to read locked grade inputs file for grade-repair validation (${resolvedInputsPath}): ${readErr instanceof Error ? readErr.message : String(readErr)}`;
-                }
-              }
-            } else if (effectiveInputGen) {
+            if (effectiveInputGen) {
               const fullDraw = await drawSeededInputCasesFromCommand(
                 effectiveInputGen,
                 activeReport.drawSeed,
@@ -641,13 +611,7 @@ export async function runVerificationCycle(
 
           // Step 2: Per-case third-family arbiter ruling for any remaining disagreements.
           if (!gradeRes) {
-            const entryPoint = lockedSpec?.entryPoint ?? {
-              kind: "function" as const,
-              name: "contract",
-              signature: "contract(input) -> output",
-              input_schema: "JSON object input",
-              output_schema: "JSON output",
-            };
+            const entryPoint = lockedSpec.entryPoint;
             const arbRes = await resolveOracleDisagreementsWithArbiter({
               runId,
               runDir: runPaths.runDir,
@@ -741,7 +705,6 @@ export async function runVerificationCycle(
             mode: effectiveMode,
             runnerCommand: effectiveRunnerCommand,
             ...(effectiveBaseRunnerCommand ? { baseRunnerCommand: effectiveBaseRunnerCommand } : {}),
-            ...(effectiveInputsPath ? { inputsPath: effectiveInputsPath } : {}),
             ...(effectiveInputGen ? { inputGen: effectiveInputGen } : {}),
             ...(finalOracleFilesForPlan && finalOracleFilesForPlan.length > 0
               ? { oracleFiles: finalOracleFilesForPlan }

@@ -27,7 +27,6 @@ import { FULL_SHA_RE, type ReviewerFinding } from "../schemas.ts";
 import { isTransientStopReason } from "../stop.ts";
 import {
   type EventReducerTable,
-  parseGradeConfig,
   parseStoredRunnerDescriptor,
   parseSweepConfig,
 } from "./types.ts";
@@ -83,8 +82,6 @@ export const CORE_REDUCERS: EventReducerTable<CoreEventType> = {
     if (branch) ctx.branch = branch;
     const proofCommands = readStringArray(p.proofCommands);
     if (proofCommands) ctx.proofCommands = proofCommands;
-    const gradeConfig = parseGradeConfig(p.gradeConfig, false);
-    if (gradeConfig) ctx.gradeConfig = gradeConfig;
     const sweepConfig = parseSweepConfig(p.sweepConfig, false);
     if (sweepConfig) ctx.sweepConfig = sweepConfig;
     const projectId = readNonEmpty(p.projectId);
@@ -429,7 +426,6 @@ export const CORE_REDUCERS: EventReducerTable<CoreEventType> = {
     const extraRounds = readInt(p.extraRounds, 1);
     const rawProofCommands = readNonEmptyTrimmedStringArray(p.proofCommands);
     const updatedProofCommands = rawProofCommands && rawProofCommands.length > 0 ? rawProofCommands : undefined;
-    const updatedGradeConfig = parseGradeConfig(p.gradeConfig, true);
     const updatedSweepConfig = parseSweepConfig(p.sweepConfig, true);
 
     ctx.stopResumptions.push(
@@ -443,7 +439,6 @@ export const CORE_REDUCERS: EventReducerTable<CoreEventType> = {
         answerSha256: readTrimmed(p.answerSha256),
         extraRounds,
         proofCommands: updatedProofCommands,
-        gradeConfig: updatedGradeConfig,
         sweepConfig: updatedSweepConfig,
         recordedSeq: entry.seq,
         recordedAt: entry.ts,
@@ -466,14 +461,6 @@ export const CORE_REDUCERS: EventReducerTable<CoreEventType> = {
       }
     }
     if (updatedProofCommands) ctx.proofCommands = updatedProofCommands;
-    if (updatedGradeConfig) {
-      ctx.gradeConfig = {
-        ...(ctx.gradeConfig ?? {}),
-        ...updatedGradeConfig,
-        ...(updatedGradeConfig.inputsPath ? { inputGen: undefined } : {}),
-        ...(updatedGradeConfig.inputGen ? { inputsPath: undefined } : {}),
-      };
-    }
     if (updatedSweepConfig) ctx.sweepConfig = updatedSweepConfig;
     if (extraRounds) {
       ctx.extraLimits[entry.stage] = (ctx.extraLimits[entry.stage] ?? 0) + extraRounds;

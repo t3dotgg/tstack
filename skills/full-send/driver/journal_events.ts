@@ -186,14 +186,6 @@ export interface FiledIssueSummary {
   readonly bodySha256: string;
 }
 
-export interface GradeConfigRecord {
-  readonly mode?: "oracle-grade" | "old-code-grade";
-  readonly runnerCommand?: string;
-  readonly baseRunnerCommand?: string;
-  readonly inputsPath?: string;
-  readonly inputGen?: string;
-}
-
 export interface SweepConfigRecord {
   readonly dir: string;
   readonly newCmd: string;
@@ -282,7 +274,6 @@ export interface RunCreatedPayload {
   readonly baseBranch?: string;
   readonly branch?: string;
   readonly proofCommands?: ReadonlyArray<string>;
-  readonly gradeConfig?: GradeConfigRecord;
   readonly sweepConfig?: SweepConfigRecord;
   readonly projectId?: string;
   readonly lockPath?: string;
@@ -946,7 +937,6 @@ export interface StopResumedPayload {
   readonly answerSha256?: string;
   readonly extraRounds?: number;
   readonly proofCommands?: ReadonlyArray<string>;
-  readonly gradeConfig?: GradeConfigRecord;
   readonly sweepConfig?: SweepConfigRecord;
 }
 
@@ -975,7 +965,6 @@ export interface ReplayedRunState {
   readonly branch?: string;
   readonly baseBranch?: string;
   readonly proofCommands?: ReadonlyArray<string>;
-  readonly gradeConfig?: GradeConfigRecord;
   readonly sweepConfig?: SweepConfigRecord;
   readonly projectId?: string;
   readonly lockPath?: string;

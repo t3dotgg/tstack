@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { omitUndefined } from "./codec.ts";
 import type { JournalStage, ReviewLoopRecord, RunStoppedPayload, RunStoppedRecord } from "./journal_events.ts";
 
-export type StopResumeKind = "auto" | "proof_cfg" | "grade_cfg" | "sweep_cfg" | "limit" | "answer" | "any";
+export type StopResumeKind = "auto" | "proof_cfg" | "sweep_cfg" | "limit" | "answer" | "any";
 export interface StopPolicy {
   readonly resume: StopResumeKind;
   readonly transient?: boolean;
@@ -42,7 +42,6 @@ export const STOP_TABLE = {
   unclassified_stage_error: AUTO_TRANSIENT,
   key_oracle_protocol_failed: { resume: "auto", transient: false },
   proof_command_required: { resume: "proof_cfg", grantMinExtraRound: true },
-  grade_config_required: { resume: "grade_cfg" },
   sweep_adapter_required: { resume: "sweep_cfg", grantMinExtraRound: true },
   proof_fix_limit_reached: LIMIT,
   grade_fix_limit_reached: LIMIT,
@@ -72,7 +71,6 @@ export interface StopResumeInputFlags {
   readonly answer?: string;
   readonly extraRounds?: number;
   readonly proofCommands?: ReadonlyArray<string>;
-  readonly gradeConfig?: unknown;
   readonly sweepConfig?: unknown;
 }
 
@@ -89,15 +87,13 @@ export function evaluateStopResume(
       ? true
       : policy.resume === "proof_cfg"
         ? Boolean(input?.proofCommands?.length)
-        : policy.resume === "grade_cfg"
-          ? Boolean(input?.gradeConfig) || hasAnswer
-          : policy.resume === "sweep_cfg"
-            ? Boolean(input?.sweepConfig)
-            : policy.resume === "limit"
-              ? Boolean(input?.extraRounds && input.extraRounds >= 1) || hasAnswer
-              : policy.resume === "answer"
-                ? hasAnswer
-                : Boolean(input);
+        : policy.resume === "sweep_cfg"
+          ? Boolean(input?.sweepConfig)
+          : policy.resume === "limit"
+            ? Boolean(input?.extraRounds && input.extraRounds >= 1) || hasAnswer
+            : policy.resume === "answer"
+              ? hasAnswer
+              : Boolean(input);
   if (!canResume) return { canResume: false };
   let grantedExtraRounds = input?.extraRounds;
   if (policy.grantMinExtraRound && !grantedExtraRounds) grantedExtraRounds = 1;

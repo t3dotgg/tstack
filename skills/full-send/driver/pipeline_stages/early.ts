@@ -18,7 +18,7 @@ export const earlyStages: PipelineStage = {
   async run(ctx): Promise<ReplayedRunState | undefined> {
     const {
       runId, opts, env, stateDir, runPaths, issueFiler, buildRunner, cliLockPath, driverOpts, warnWindowMs,
-      persistedGradeCfg, priorStoppedBeforeResume, append, checkpoint, stopRun, ensureMcp, inStage, executeDurableFix,
+      priorStoppedBeforeResume, append, checkpoint, stopRun, ensureMcp, inStage, executeDurableFix,
     } = ctx;
     let replay = replayJournal(runPaths.journalPath);
     // === Stage 1: intake ===
@@ -230,8 +230,6 @@ export const earlyStages: PipelineStage = {
         attempt: keyReDecisionResumptions.length + 1,
         ...(opts.oracleCrossCheckSeeds !== undefined ? { oracleCrossCheckSeeds: opts.oracleCrossCheckSeeds } : {}),
         ...(keyOwnerClarifications.length > 0 ? { ownerClarifications: keyOwnerClarifications } : {}),
-        ...(persistedGradeCfg?.mode ? { gradeModeOverride: persistedGradeCfg.mode } : {}),
-        ...(persistedGradeCfg?.baseRunnerCommand?.trim() ? { hasCliBaseRunnerOverride: true } : {}),
       });
       if (keyResult.status === "key_writer_disagreement") {
         return stopRun(

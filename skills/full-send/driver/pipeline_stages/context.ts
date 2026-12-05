@@ -7,7 +7,6 @@
 
 import type { IssueFiler } from "../issue.ts";
 import type {
-  GradeConfigRecord,
   JournalEventPayloadMap,
   JournalEventType,
   JournalStage,
@@ -116,7 +115,6 @@ export interface PipelineContext {
   readonly maxIntegrityFixRounds: number;
   readonly maxCiFixRounds: number;
   readonly effectiveProofCommands: ReadonlyArray<string>;
-  readonly persistedGradeCfg?: GradeConfigRecord;
   readonly priorStoppedBeforeResume?: RunStoppedRecord;
 
   // Mutable cross-stage run progress

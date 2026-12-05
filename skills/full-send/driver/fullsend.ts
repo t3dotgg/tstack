@@ -5,7 +5,6 @@ import { fileURLToPath } from "node:url";
 import { parseArgs, type ParseArgsConfig } from "node:util";
 import { getRunStatus, initializeRun } from "./driver.ts";
 import {
-  type GradeConfigRecord,
   resolveRunPaths,
   resolveStateDir,
   type SweepConfigRecord,
@@ -37,11 +36,6 @@ const START_OPTIONS: OptionsConfig = {
   foreground: { type: "boolean" },
   "base-branch": { type: "string" },
   "proof-cmd": { type: "string", multiple: true },
-  "grade-mode": { type: "string" },
-  "grade-runner": { type: "string" },
-  "grade-base-runner": { type: "string" },
-  "grade-inputs": { type: "string" },
-  "grade-input-gen": { type: "string" },
   "sweep-dir": { type: "string" },
   "sweep-new-cmd": { type: "string" },
   repo: { type: "string" },
@@ -70,11 +64,6 @@ const RESUME_OPTIONS: OptionsConfig = {
   "answer-file": { type: "string" },
   "extend-limit": { type: "string" },
   "proof-cmd": { type: "string", multiple: true },
-  "grade-mode": { type: "string" },
-  "grade-runner": { type: "string" },
-  "grade-base-runner": { type: "string" },
-  "grade-inputs": { type: "string" },
-  "grade-input-gen": { type: "string" },
   "sweep-dir": { type: "string" },
   "sweep-new-cmd": { type: "string" },
   lock: { type: "string" },
@@ -167,34 +156,12 @@ function strArrayOpt(
   return undefined;
 }
 
-function parseGradeAndSweepOptions(
+function parseProofAndSweepOptions(
   values: Record<string, string | boolean | ReadonlyArray<string> | undefined>,
 ): {
   readonly proofCommands?: ReadonlyArray<string>;
-  readonly gradeConfig?: GradeConfigRecord;
   readonly sweepConfig?: SweepConfigRecord;
 } {
-  const rawGradeMode = strOpt(values, "grade-mode");
-  if (rawGradeMode !== undefined && rawGradeMode !== "oracle-grade" && rawGradeMode !== "old-code-grade") {
-    throw new Error(`Invalid --grade-mode '${rawGradeMode}'; expected 'oracle-grade' or 'old-code-grade'.`);
-  }
-  const gradeRunner = strOpt(values, "grade-runner");
-  const gradeBaseRunner = strOpt(values, "grade-base-runner");
-  const gradeInputs = strOpt(values, "grade-inputs");
-  const gradeInputGen = strOpt(values, "grade-input-gen");
-  if (gradeInputs && gradeInputGen) {
-    throw new Error("Pass either --grade-inputs or --grade-input-gen, not both.");
-  }
-  const gradeConfig: GradeConfigRecord | undefined =
-    rawGradeMode || gradeRunner || gradeBaseRunner || gradeInputs || gradeInputGen
-      ? {
-          ...(rawGradeMode ? { mode: rawGradeMode } : {}),
-          ...(gradeRunner ? { runnerCommand: gradeRunner } : {}),
-          ...(gradeBaseRunner ? { baseRunnerCommand: gradeBaseRunner } : {}),
-          ...(gradeInputs ? { inputsPath: gradeInputs } : {}),
-          ...(gradeInputGen ? { inputGen: gradeInputGen } : {}),
-        }
-      : undefined;
   const sweepDir = strOpt(values, "sweep-dir");
   const sweepNewCmd = strOpt(values, "sweep-new-cmd");
   if (Boolean(sweepDir) !== Boolean(sweepNewCmd)) {
@@ -205,7 +172,6 @@ function parseGradeAndSweepOptions(
   const proofCommands = strArrayOpt(values, "proof-cmd");
   return {
     ...(proofCommands && proofCommands.length > 0 ? { proofCommands } : {}),
-    ...(gradeConfig ? { gradeConfig } : {}),
     ...(sweepConfig ? { sweepConfig } : {}),
   };
 }
@@ -213,16 +179,15 @@ function parseGradeAndSweepOptions(
 function usage(): string {
   return [
     "Usage:",
-    "  fullsend start [\"<request>\" | --request-file <path>] [--base-branch <branch>] [--base-sha <sha>] [--proof-cmd <cmd>...] [--grade-mode oracle-grade|old-code-grade] [--grade-runner <cmd>] [--grade-base-runner <cmd>] [--grade-inputs <path> | --grade-input-gen <cmd>] [--sweep-dir <dir> --sweep-new-cmd <cmd>] [--detach | --foreground] [--state-dir <dir>] [--repo <owner/repo>] [--repo-root <dir>] [--lock <path>] [--mcp-url <url>] [--project-id <id>] [--json]",
+    "  fullsend start [\"<request>\" | --request-file <path>] [--base-branch <branch>] [--base-sha <sha>] [--proof-cmd <cmd>...] [--sweep-dir <dir> --sweep-new-cmd <cmd>] [--detach | --foreground] [--state-dir <dir>] [--repo <owner/repo>] [--repo-root <dir>] [--lock <path>] [--mcp-url <url>] [--project-id <id>] [--json]",
     "  fullsend status <run-id> [--state-dir <dir>] [--json]",
-    "  fullsend resume <run-id> [--answer <text> | --answer-file <path>] [--extend-limit <N>] [--proof-cmd <cmd>...] [--grade-mode oracle-grade|old-code-grade] [--grade-runner <cmd>] [--grade-base-runner <cmd>] [--grade-inputs <path> | --grade-input-gen <cmd>] [--sweep-dir <dir> --sweep-new-cmd <cmd>] [--detach | --foreground] [--allow-issue-retry] [--state-dir <dir>] [--lock <path>] [--mcp-url <url>] [--project-id <id>] [--json]",
+    "  fullsend resume <run-id> [--answer <text> | --answer-file <path>] [--extend-limit <N>] [--proof-cmd <cmd>...] [--sweep-dir <dir> --sweep-new-cmd <cmd>] [--detach | --foreground] [--allow-issue-retry] [--state-dir <dir>] [--lock <path>] [--mcp-url <url>] [--project-id <id>] [--json]",
     "  fullsend report <run-id> [--state-dir <dir>] [--json]",
     "  fullsend preflight [--lock <path>] [--state-dir <dir>] [--mcp-url <url>] [--json]",
     "",
     "Notes:",
     "  - --base-sha defaults to local git HEAD; when starting from a feature checkout away from the PR merge base, pass --base-sha <merge-base-sha>.",
-    "  - --grade-mode old-code-grade requires --grade-base-runner, --grade-runner, and either --grade-inputs or --grade-input-gen (mutually exclusive).",
-    "  - Stops exit 2; every Stop is resumable via `fullsend resume <run-id>` (transient stops bare; ambiguity/owner stops with --answer/--answer-file; limit stops with --extend-limit <N> or --answer; missing-config stops with --proof-cmd / --grade-* / --sweep-*).",
+    "  - Stops exit 2; every Stop is resumable via `fullsend resume <run-id>` (transient stops bare; ambiguity/owner stops with --answer/--answer-file; limit stops with --extend-limit <N> or --answer; missing-config stops with --proof-cmd / --sweep-*).",
   ].join("\n");
 }
 
@@ -370,7 +335,7 @@ export async function runCli(
     }
     const detach = values.foreground === true ? false : values.detach === false ? false : true;
 
-    const { proofCommands, gradeConfig, sweepConfig } = parseGradeAndSweepOptions(values);
+    const { proofCommands, sweepConfig } = parseProofAndSweepOptions(values);
     const init = initializeRun({
       requestBytes,
       repoRoot: strOpt(values, "repo-root"),
@@ -378,7 +343,6 @@ export async function runCli(
       baseSha: strOpt(values, "base-sha"),
       baseBranch: strOpt(values, "base-branch"),
       ...(proofCommands && proofCommands.length > 0 ? { proofCommands } : {}),
-      ...(gradeConfig ? { gradeConfig } : {}),
       ...(sweepConfig ? { sweepConfig } : {}),
       projectId,
       lockPath,
@@ -545,14 +509,13 @@ export async function runCli(
       }
       extraRounds = Number(rawExtendLimit.trim());
     }
-    const { proofCommands, gradeConfig, sweepConfig } = parseGradeAndSweepOptions(values);
+    const { proofCommands, sweepConfig } = parseProofAndSweepOptions(values);
     const resumeInput: ResumeInput | undefined =
-      answer !== undefined || extraRounds !== undefined || proofCommands || gradeConfig || sweepConfig
+      answer !== undefined || extraRounds !== undefined || proofCommands || sweepConfig
         ? {
             ...(answer !== undefined ? { answer } : {}),
             ...(extraRounds !== undefined ? { extraRounds } : {}),
             ...(proofCommands ? { proofCommands } : {}),
-            ...(gradeConfig ? { gradeConfig } : {}),
             ...(sweepConfig ? { sweepConfig } : {}),
           }
         : undefined;
