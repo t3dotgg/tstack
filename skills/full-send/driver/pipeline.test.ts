@@ -4277,10 +4277,11 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
     const { runCli } = await import("./fullsend.ts");
     const makeFakeMerge = (client: FakePrClient): MergeRunner => ({
       async mergePr(input) {
+        if (!input.method) throw new Error("expected merge method");
         if (client.pr) {
           client.pr = { ...client.pr, state: "MERGED", mergeCommitSha: mergeSha };
         }
-        return { merged: true, mergeCommitSha: mergeSha, method: input.method ?? "merge", alreadyMerged: false };
+        return { merged: true, mergeCommitSha: mergeSha, method: input.method, alreadyMerged: false };
       },
     });
 
@@ -4752,10 +4753,11 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
     const { runCli } = await import("./fullsend.ts");
     const makeFakeMerge = (client: FakePrClient): MergeRunner => ({
       async mergePr(input) {
+        if (!input.method) throw new Error("expected merge method");
         if (client.pr) {
           client.pr = { ...client.pr, state: "MERGED", mergeCommitSha: mergeSha };
         }
-        return { merged: true, mergeCommitSha: mergeSha, method: input.method ?? "merge", alreadyMerged: false };
+        return { merged: true, mergeCommitSha: mergeSha, method: input.method, alreadyMerged: false };
       },
     });
 
@@ -5406,10 +5408,11 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
     const mergeSha = "c".repeat(40);
     const makeFakeMerge = (client: FakePrClient): MergeRunner => ({
       async mergePr(input) {
+        if (!input.method) throw new Error("expected merge method");
         if (client.pr) {
           client.pr = { ...client.pr, state: "MERGED", mergeCommitSha: mergeSha };
         }
-        return { merged: true, mergeCommitSha: mergeSha, method: input.method ?? "merge", alreadyMerged: false };
+        return { merged: true, mergeCommitSha: mergeSha, method: input.method, alreadyMerged: false };
       },
     });
 
@@ -5644,11 +5647,12 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
     let mergeCallCount = 0;
     const mergeRunner: MergeRunner = {
       async mergePr(input) {
+        if (!input.method) throw new Error("expected merge method");
         mergeCallCount += 1;
         if (prClient.pr) {
           prClient.pr = { ...prClient.pr, state: "MERGED", mergeCommitSha: mergeSha };
         }
-        return { merged: true, mergeCommitSha: mergeSha, method: input.method ?? "merge", alreadyMerged: false };
+        return { merged: true, mergeCommitSha: mergeSha, method: input.method, alreadyMerged: false };
       },
     };
 
@@ -5752,11 +5756,12 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         let s5MergeCalls = 0;
         const s5Merge: MergeRunner = {
           async mergePr(input) {
+            if (!input.method) throw new Error("expected merge method");
             s5MergeCalls += 1;
             if (s5PrClient.pr) {
               s5PrClient.pr = { ...s5PrClient.pr, state: "MERGED", mergeCommitSha: mergeSha };
             }
-            return { merged: true, mergeCommitSha: mergeSha, method: input.method ?? "merge", alreadyMerged: false };
+            return { merged: true, mergeCommitSha: mergeSha, method: input.method, alreadyMerged: false };
           },
         };
         let s5Now = 1_800_000_000_000;
@@ -6292,11 +6297,12 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
     const prClient = new FakePrClient();
     const mergeRunner: MergeRunner = {
       async mergePr(input) {
+        if (!input.method) throw new Error("expected merge method");
         mergeCalls += 1;
         if (prClient.pr) {
           prClient.pr = { ...prClient.pr, state: "MERGED", mergeCommitSha: mergeSha };
         }
-        return { merged: true, mergeCommitSha: mergeSha, method: input.method ?? "merge", alreadyMerged: false };
+        return { merged: true, mergeCommitSha: mergeSha, method: input.method, alreadyMerged: false };
       },
     };
 
@@ -12499,10 +12505,11 @@ sys.exit(2)
     const prClient = new FakePrClient();
     const mergeRunner: MergeRunner = {
       async mergePr(input) {
+        if (!input.method) throw new Error("expected merge method");
         if (prClient.pr) {
           prClient.pr = { ...prClient.pr, state: "MERGED", mergeCommitSha: mergeSha };
         }
-        return { merged: true, mergeCommitSha: mergeSha, method: input.method ?? "merge", alreadyMerged: false };
+        return { merged: true, mergeCommitSha: mergeSha, method: input.method, alreadyMerged: false };
       },
     };
 
@@ -12623,8 +12630,9 @@ sys.exit(2)
       const prClient = new FakePrClient();
       const mergeRunner: MergeRunner = {
         async mergePr(input) {
+          if (!input.method) throw new Error("expected merge method");
           if (prClient.pr) prClient.pr = { ...prClient.pr, state: "MERGED", mergeCommitSha: mergeSha };
-          return { merged: true, mergeCommitSha: mergeSha, method: input.method ?? "merge", alreadyMerged: false };
+          return { merged: true, mergeCommitSha: mergeSha, method: input.method, alreadyMerged: false };
         },
       };
       try {
@@ -12724,8 +12732,9 @@ sys.exit(2)
       const prClient = new FakePrClient();
       const mergeRunner: MergeRunner = {
         async mergePr(input) {
+          if (!input.method) throw new Error("expected merge method");
           if (prClient.pr) prClient.pr = { ...prClient.pr, state: "MERGED", mergeCommitSha: mergeSha };
-          return { merged: true, mergeCommitSha: mergeSha, method: input.method ?? "merge", alreadyMerged: false };
+          return { merged: true, mergeCommitSha: mergeSha, method: input.method, alreadyMerged: false };
         },
       };
       try {
@@ -12847,8 +12856,9 @@ sys.exit(2)
     const prClient = new FakePrClient();
     const mergeRunner: MergeRunner = {
       async mergePr(input) {
+        if (!input.method) throw new Error("expected merge method");
         if (prClient.pr) prClient.pr = { ...prClient.pr, state: "MERGED", mergeCommitSha: mergeSha };
-        return { merged: true, mergeCommitSha: mergeSha, method: input.method ?? "merge", alreadyMerged: false };
+        return { merged: true, mergeCommitSha: mergeSha, method: input.method, alreadyMerged: false };
       },
     };
     try {
@@ -12970,8 +12980,9 @@ sys.exit(2)
     const prClient = new FakePrClient();
     const mergeRunner: MergeRunner = {
       async mergePr(input) {
+        if (!input.method) throw new Error("expected merge method");
         if (prClient.pr) prClient.pr = { ...prClient.pr, state: "MERGED", mergeCommitSha: mergeSha };
-        return { merged: true, mergeCommitSha: mergeSha, method: input.method ?? "merge", alreadyMerged: false };
+        return { merged: true, mergeCommitSha: mergeSha, method: input.method, alreadyMerged: false };
       },
     };
     try {
@@ -13090,8 +13101,9 @@ sys.exit(2)
     const prClient = new FakePrClient();
     const mergeRunner: MergeRunner = {
       async mergePr(input) {
+        if (!input.method) throw new Error("expected merge method");
         if (prClient.pr) prClient.pr = { ...prClient.pr, state: "MERGED", mergeCommitSha: mergeSha };
-        return { merged: true, mergeCommitSha: mergeSha, method: input.method ?? "merge", alreadyMerged: false };
+        return { merged: true, mergeCommitSha: mergeSha, method: input.method, alreadyMerged: false };
       },
     };
     try {
@@ -13239,8 +13251,9 @@ sys.exit(2)
     const prClient = new FakePrClient();
     const mergeRunner: MergeRunner = {
       async mergePr(input) {
+        if (!input.method) throw new Error("expected merge method");
         if (prClient.pr) prClient.pr = { ...prClient.pr, state: "MERGED", mergeCommitSha: mergeSha };
-        return { merged: true, mergeCommitSha: mergeSha, method: input.method ?? "merge", alreadyMerged: false };
+        return { merged: true, mergeCommitSha: mergeSha, method: input.method, alreadyMerged: false };
       },
     };
     try {
