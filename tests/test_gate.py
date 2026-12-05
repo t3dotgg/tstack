@@ -2633,7 +2633,8 @@ class GateTests(unittest.TestCase):
                 'class Connection(Case):\n    def testA(self): pass\n    def testB(self): pass\n'
                 'def helper():\n    Case = unittest.TestCase\n    return Case\n'
                 'try:\n    from missing_mod import AcceleratedCase as FallbackCase\n'
-                '    TryCase = unittest.TestCase\n    may_fail()\n    TryCase = LibraryBase\n'
+                '    if True:\n        TryCase = unittest.TestCase\n        raise ValueError\n'
+                '    TryCase = LibraryBase\n'
                 'except (ImportError, ValueError):\n    FallbackCase = unittest.TestCase\n'
                 '    class InExcept(TryCase):\n        def testInExcept(self): pass\n'
                 'FallbackCase: type\n'
@@ -2641,8 +2642,9 @@ class GateTests(unittest.TestCase):
                 'BreakCase = LibraryBase\n'
                 'for _ in (1,):\n    BreakCase = unittest.TestCase\n    break\n'
                 'else:\n    class NeverTc(BreakCase):\n        def testNever(self): pass\n'
-                'for _ in (1,):\n    LoopCase = unittest.TestCase\n'
-                'else:\n    class LoopElse(LoopCase):\n        def testLoopElse(self): pass\n'
+                'ContCase = LibraryBase\n'
+                'for _ in (1,):\n    ContCase = unittest.TestCase\n    continue\n'
+                'else:\n    class LoopElse(ContCase):\n        def testLoopElse(self): pass\n'
                 'class Checks(FallbackCase):\n    def testFallback(self): pass\n'
                 'TestCase = LibraryBase\n'
                 'if True:\n'
@@ -2651,17 +2653,19 @@ class GateTests(unittest.TestCase):
             ),
             ['InExcept.testInExcept', 'LoopElse.testLoopElse', 'Checks.testFallback', 'Guarded.testCond', 'Real.testReal'],
         )
-        # Go TestMain(*testing.M) setup hook (including multiline trailing comma) is excluded, while
-        # runnable TestMain(*testing.T) and Unicode test identifiers (`TestÉcart`, `TestÜbertrag`) ARE counted.
+        # Go TestMain(*testing.M) setup hook (including Unicode param name and trailing comma) is excluded, while
+        # runnable TestMain(*testing.T) and Unicode test identifiers (`TestÉcart`, `TestÜbertrag`, `Testª`, `Testᵃ`) ARE counted.
         self.assertEqual(
             gate_mod._extract_go_tests(
                 'package p\nimport "testing"\n'
-                'func TestMain(\n\tm *testing.M,\n) {}\n'
+                'func TestMain(\n\t\u03bc *testing.M,\n) {}\n'
                 'func TestOne(t *testing.T) {}\n'
                 'func Test\u00c9cart(t *testing.T) {}\n'
                 'func Test\u00dcbertrag(t *testing.T) {}\n'
+                'func Test\u00aa(t *testing.T) {}\n'
+                'func Test\u1d43(t *testing.T) {}\n'
             ),
-            ['TestOne', 'Test\u00c9cart', 'Test\u00dcbertrag'],
+            ['TestOne', 'Test\u00c9cart', 'Test\u00dcbertrag', 'Test\u00aa', 'Test\u1d43'],
         )
         self.assertEqual(
             gate_mod._extract_go_tests(
@@ -2839,8 +2843,9 @@ class GateTests(unittest.TestCase):
         (xpkg_wt / 'Cargo.toml').write_text('[workspace]\nmembers = ["alpha", "beta"]\n')
         (xpkg_wt / 'alpha' / 'Cargo.toml').write_text('[package]\nname = "alpha"\nversion = "0.1.0"\n')
         (xpkg_wt / 'alpha' / 'src' / 'lib.rs').write_text(
-            '#[path /* c */ = /* c */ r"../tests/included.rs"] mod inc;\n'
-            'include!(/* c */ "../tests/inc_macro.rs");\n'
+            'const _: char = \'"\';\n'
+            '# /* c */ [path /* c */ = /* c */ r"../tests/included.rs"] mod inc;\n'
+            'include /* c */ ! (/* c */ "../tests//inc_macro.rs");\n'
             'mod inner { const _: &str = "}"; #[path = "../../tests/in_mod.rs"] mod m; }\n'
             '#[path = "../tests"] mod via_path { #[path = "via_mod.rs"] mod v; }\n'
         )
