@@ -1294,3 +1294,124 @@ export async function verifyRunnerShimOnCommit(params: {
     rmSync(checkout.checkoutDir, { recursive: true, force: true });
   }
 }
+
+/**
+ * Compares and renders in Python so integers keep their exact value, as keytool sees them (JavaScript's
+ * JSON.parse would round large integers). Equality is keytool's `_json_equal`: bool never equals a number,
+ * other numbers compare by value (1 == 1.0), lists and objects recursively.
+ */
+const FIXTURE_FEEDBACK_PY = String.raw`
+import json, sys
+MAX = 1500
+def clip(v):
+    t = json.dumps(v, sort_keys=True)
+    return t if len(t) <= MAX else t[:MAX] + "... (%d chars in all)" % len(t)
+def same(a, b):
+    if type(a) is bool or type(b) is bool:
+        return type(a) is type(b) and a == b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return a == b
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, list):
+        return len(a) == len(b) and all(same(x, y) for x, y in zip(a, b))
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(same(a[k], b[k]) for k in a)
+    return a == b
+req = json.load(sys.stdin)
+oracles = [[r["value"] for r in json.loads(raw)["results"]] for raw in req["oracles"]]
+runner = [r["value"] for r in json.loads(req["runner"])["results"]] if req["runner"] is not None else None
+lines = []
+for i, f in enumerate(req["fixtures"]):
+    expected = oracles[0][i]
+    if not all(same(o[i], expected) for o in oracles[1:]):
+        continue
+    line = "- [%s] input %s: expected %s" % (f["rule"], clip(f["input"]), clip(expected))
+    if runner is not None:
+        line += "; your runner returned %s (%s)" % (clip(runner[i]), "matches" if same(runner[i], expected) else "differs")
+    lines.append(line)
+if lines:
+    out = ["Public fixtures for the failed rule(s): the output every oracle agrees on, and what your runner returned. Make your code and runner return exactly the expected output for these, and for every hidden input of the same rules:"]
+    out += lines
+    if runner is None:
+        err = " ".join((req["runnerError"] or "unknown error").split())
+        out.append("- Your runner failed on these fixtures: " + (err if len(err) <= 500 else err[:500] + "..."))
+    sys.stdout.write("\n".join(out))
+`;
+
+const FIXTURE_FEEDBACK_DEADLINE_MS = 120_000;
+
+function splitShellWords(command: string): ReadonlyArray<string> | undefined {
+  const proc = Bun.spawnSync(
+    ["python3", "-c", "import json, shlex, sys; print(json.dumps(shlex.split(sys.argv[1])))", command],
+    { stdout: "pipe", stderr: "pipe" },
+  );
+  if (proc.exitCode !== 0) return undefined;
+  const argv = JSON.parse(proc.stdout.toString("utf8")) as unknown;
+  return Array.isArray(argv) && argv.length > 0 && argv.every((a) => typeof a === "string") ? argv : undefined;
+}
+
+/**
+ * R-P21: when hidden grading fails, show the builder each failed rule's public fixtures with the output every
+ * oracle agrees on next to what its runner returned. Rule IDs alone can't tell a builder what output shape the
+ * oracles expect. Public fixtures are spec examples; the hidden draw stays hidden. Returns undefined (rule IDs
+ * only) when there is nothing to show, an oracle can't run, or the whole probe exceeds its deadline.
+ */
+export async function describePublicFixtureMismatches(params: {
+  readonly repoRoot: string;
+  readonly commitSha: string;
+  readonly workRoot: string;
+  readonly runDir: string;
+  readonly runner: RunnerDescriptor;
+  readonly oracles: ReadonlyArray<Pick<OracleSpec, "runnerCommand" | "rawCommand">>;
+  readonly fixtures: ReadonlyArray<PublicFixtureCase>;
+  readonly failedRuleIds: ReadonlyArray<string>;
+  readonly timeoutMs?: number;
+  readonly deadlineMs?: number;
+}): Promise<string | undefined> {
+  const failed = new Set(params.failedRuleIds);
+  const fixtures = params.fixtures.filter((f) => failed.has(f.rule));
+  if (fixtures.length === 0 || params.oracles.length === 0) return undefined;
+  const probe = async (): Promise<string | undefined> => {
+    const oracleArgvs = params.oracles.map((o) => (o.rawCommand ? splitShellWords(o.rawCommand) : o.runnerCommand));
+    const oracleRaw: string[] = [];
+    for (const argv of oracleArgvs) {
+      if (!argv || argv.length === 0) return undefined;
+      const run = await runJsonProtocolCommand({ argv, cwd: params.runDir, fixtures, timeoutMs: params.timeoutMs, label: "oracle" });
+      if (!run.ok) return undefined;
+      oracleRaw.push(run.rawStdout);
+    }
+    const runnerRun = await verifyRunnerShimOnCommit({
+      repoRoot: params.repoRoot,
+      commitSha: params.commitSha,
+      workRoot: params.workRoot,
+      runDir: params.runDir,
+      runner: params.runner,
+      fixtures,
+      timeoutMs: params.timeoutMs,
+      label: "your runner",
+    });
+    const rendered = await runSubprocessWithTimeout({
+      argv: ["python3", "-c", FIXTURE_FEEDBACK_PY],
+      cwd: params.runDir,
+      stdin: JSON.stringify({
+        fixtures: fixtures.map((f) => ({ rule: f.rule, input: f.input })),
+        oracles: oracleRaw,
+        runner: runnerRun.ok ? runnerRun.rawStdout : null,
+        runnerError: runnerRun.ok ? null : runnerRun.reason,
+      }),
+      timeoutMs: params.timeoutMs ?? 30_000,
+    });
+    if (!rendered.spawned || rendered.timedOut || rendered.exitCode !== 0) return undefined;
+    return rendered.stdout.trim() || undefined;
+  };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<undefined>((resolveDeadline) => {
+    timer = setTimeout(() => resolveDeadline(undefined), params.deadlineMs ?? FIXTURE_FEEDBACK_DEADLINE_MS);
+  });
+  try {
+    return await Promise.race([probe().catch(() => undefined), deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
