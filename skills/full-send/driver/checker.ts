@@ -2955,17 +2955,27 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
               });
             return new Promise<T>((resolve, reject) => {
               let settled = false;
-              const cancel = scheduleFn(() => {
-                if (settled) return;
-                settled = true;
-                call.catch(() => {});
-                const fireNow = nowFn();
-                if (wallHardDeadlineMs !== undefined && wallTimeoutMs !== undefined && fireNow >= wallHardDeadlineMs) {
-                  reject(makeWallHardError(fireNow));
-                  return;
-                }
-                reject(makeNoProgressHardError(fireNow));
-              }, remainingMs);
+              let cancel: () => void = () => {};
+              const arm = (delayMs: number): void => {
+                cancel = scheduleFn(() => {
+                  if (settled) return;
+                  const fireNow = nowFn();
+                  if (wallHardDeadlineMs !== undefined && wallTimeoutMs !== undefined && fireNow >= wallHardDeadlineMs) {
+                    settled = true;
+                    call.catch(() => {});
+                    reject(makeWallHardError(fireNow));
+                    return;
+                  }
+                  if (fireNow >= noProgressHardDeadlineMs) {
+                    settled = true;
+                    call.catch(() => {});
+                    reject(makeNoProgressHardError(fireNow));
+                    return;
+                  }
+                  arm(Math.max(1, noProgressHardDeadlineMs - fireNow));
+                }, delayMs);
+              };
+              arm(remainingMs);
               call.then(
                 (val) => {
                   if (settled) return;
