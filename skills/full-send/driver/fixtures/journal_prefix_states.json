@@ -2556,9 +2556,6 @@
             "signature": "demo-cli <stdin>"
           },
           "gradeMode": "oracle-grade",
-          "oracleResolutions": {
-            "C1": "A"
-          },
           "publicFixtures": [
             {
               "input": {
@@ -2568,7 +2565,6 @@
               "rule": "R1"
             }
           ],
-          "resolutionsPath": "/tmp/resolutions.json",
           "rules": [
             "R1"
           ]
@@ -2583,12 +2579,8 @@
       "lockPath": "/tmp/lock.json",
       "lockSha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
       "mcpUrl": "http://127.0.0.1:4321/mcp",
-      "oracleDisagreementResolutions": {
-        "C1": "A"
-      },
-      "oracleResolutionsPath": "/tmp/resolutions.json",
       "pinnedGradeDraws": {
-        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:1": "seed-1"
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:1": "seed-pin-1"
       },
       "pipelineMode": "full",
       "preflight": {
@@ -2665,17 +2657,6 @@
       "arbiterRulings": [],
       "baseBranch": "main",
       "baseSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "branch": "feat/demo",
-      "build": {
-        "baseBranch": "main",
-        "branch": "feat/demo",
-        "claims": [
-          "handled edge case"
-        ],
-        "completedAt": "2026-12-05T00:00:21.000Z",
-        "completedSeq": 21,
-        "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-      },
       "bunPath": "/usr/local/bin/bun",
       "categoryFindingCounts": {},
       "checkers": {
@@ -2781,7 +2762,6 @@
         "runnerCommand": "bun run grade"
       },
       "grades": [],
-      "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
       "inFlightTransition": "__UNDEFINED__",
       "integrityRuns": [],
       "issue": "__UNDEFINED__",
@@ -2859,7 +2839,7 @@
       },
       "oracleResolutionsPath": "/tmp/resolutions.json",
       "pinnedGradeDraws": {
-        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:1": "seed-1"
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:1": "seed-res-1"
       },
       "pipelineMode": "full",
       "preflight": {
@@ -2943,8 +2923,8 @@
         "claims": [
           "handled edge case"
         ],
-        "completedAt": "2026-12-05T00:00:21.000Z",
-        "completedSeq": 21,
+        "completedAt": "2026-12-05T00:00:22.000Z",
+        "completedSeq": 22,
         "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
       },
       "bunPath": "/usr/local/bin/bun",
@@ -3130,7 +3110,7 @@
       },
       "oracleResolutionsPath": "/tmp/resolutions.json",
       "pinnedGradeDraws": {
-        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:1": "seed-1"
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:1": "seed-res-1"
       },
       "pipelineMode": "full",
       "preflight": {
@@ -3147,19 +3127,7 @@
       "proofCommands": [
         "bun test"
       ],
-      "proofs": [
-        {
-          "attempt": 1,
-          "commands": [
-            "bun test"
-          ],
-          "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-          "passed": true,
-          "recordedAt": "2026-12-05T00:00:22.000Z",
-          "recordedSeq": 22,
-          "summary": "ok"
-        }
-      ],
+      "proofs": [],
       "recordedTokenWarningKeys": [],
       "repoRoot": "/tmp/repo",
       "repoSlug": "BrettHamlin/tstack",
@@ -3226,8 +3194,8 @@
         "claims": [
           "handled edge case"
         ],
-        "completedAt": "2026-12-05T00:00:21.000Z",
-        "completedSeq": 21,
+        "completedAt": "2026-12-05T00:00:22.000Z",
+        "completedSeq": 22,
         "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
       },
       "bunPath": "/usr/local/bin/bun",
@@ -3333,18 +3301,6 @@
       "gradeConfig": {
         "mode": "oracle-grade",
         "runnerCommand": "bun run grade"
-      },
-      "gradePlans": {
-        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
-          "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-          "mode": "oracle-grade",
-          "recordedAt": "2026-12-05T00:00:23.000Z",
-          "recordedSeq": 23,
-          "requiredRules": [
-            "R1"
-          ],
-          "runnerCommand": "bun run grade"
-        }
       },
       "grades": [],
       "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
@@ -3425,7 +3381,7 @@
       },
       "oracleResolutionsPath": "/tmp/resolutions.json",
       "pinnedGradeDraws": {
-        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:1": "seed-1"
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:1": "seed-res-1"
       },
       "pipelineMode": "full",
       "preflight": {
@@ -3450,8 +3406,8 @@
           ],
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "passed": true,
-          "recordedAt": "2026-12-05T00:00:22.000Z",
-          "recordedSeq": 22,
+          "recordedAt": "2026-12-05T00:00:23.000Z",
+          "recordedSeq": 23,
           "summary": "ok"
         }
       ],
@@ -3521,8 +3477,8 @@
         "claims": [
           "handled edge case"
         ],
-        "completedAt": "2026-12-05T00:00:21.000Z",
-        "completedSeq": 21,
+        "completedAt": "2026-12-05T00:00:22.000Z",
+        "completedSeq": 22,
         "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
       },
       "bunPath": "/usr/local/bin/bun",
@@ -3633,8 +3589,8 @@
         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "mode": "oracle-grade",
-          "recordedAt": "2026-12-05T00:00:23.000Z",
-          "recordedSeq": 23,
+          "recordedAt": "2026-12-05T00:00:24.000Z",
+          "recordedSeq": 24,
           "requiredRules": [
             "R1"
           ],
@@ -3720,7 +3676,7 @@
       },
       "oracleResolutionsPath": "/tmp/resolutions.json",
       "pinnedGradeDraws": {
-        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:1": "seed-1"
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:1": "seed-res-1"
       },
       "pipelineMode": "full",
       "preflight": {
@@ -3745,8 +3701,8 @@
           ],
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "passed": true,
-          "recordedAt": "2026-12-05T00:00:22.000Z",
-          "recordedSeq": 22,
+          "recordedAt": "2026-12-05T00:00:23.000Z",
+          "recordedSeq": 23,
           "summary": "ok"
         }
       ],
@@ -3816,8 +3772,8 @@
         "claims": [
           "handled edge case"
         ],
-        "completedAt": "2026-12-05T00:00:21.000Z",
-        "completedSeq": 21,
+        "completedAt": "2026-12-05T00:00:22.000Z",
+        "completedSeq": 22,
         "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
       },
       "bunPath": "/usr/local/bin/bun",
@@ -3928,8 +3884,8 @@
         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "mode": "oracle-grade",
-          "recordedAt": "2026-12-05T00:00:23.000Z",
-          "recordedSeq": 23,
+          "recordedAt": "2026-12-05T00:00:24.000Z",
+          "recordedSeq": 24,
           "requiredRules": [
             "R1"
           ],
@@ -4047,8 +4003,8 @@
           ],
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "passed": true,
-          "recordedAt": "2026-12-05T00:00:22.000Z",
-          "recordedSeq": 22,
+          "recordedAt": "2026-12-05T00:00:23.000Z",
+          "recordedSeq": 23,
           "summary": "ok"
         }
       ],
@@ -4118,8 +4074,8 @@
         "claims": [
           "handled edge case"
         ],
-        "completedAt": "2026-12-05T00:00:21.000Z",
-        "completedSeq": 21,
+        "completedAt": "2026-12-05T00:00:22.000Z",
+        "completedSeq": 22,
         "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
       },
       "bunPath": "/usr/local/bin/bun",
@@ -4230,8 +4186,8 @@
         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "mode": "oracle-grade",
-          "recordedAt": "2026-12-05T00:00:23.000Z",
-          "recordedSeq": 23,
+          "recordedAt": "2026-12-05T00:00:24.000Z",
+          "recordedSeq": 24,
           "requiredRules": [
             "R1"
           ],
@@ -4349,8 +4305,8 @@
           ],
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "passed": true,
-          "recordedAt": "2026-12-05T00:00:22.000Z",
-          "recordedSeq": 22,
+          "recordedAt": "2026-12-05T00:00:23.000Z",
+          "recordedSeq": 23,
           "summary": "ok"
         }
       ],
@@ -4433,8 +4389,8 @@
         "claims": [
           "handled edge case"
         ],
-        "completedAt": "2026-12-05T00:00:21.000Z",
-        "completedSeq": 21,
+        "completedAt": "2026-12-05T00:00:22.000Z",
+        "completedSeq": 22,
         "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
       },
       "bunPath": "/usr/local/bin/bun",
@@ -4545,8 +4501,8 @@
         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "mode": "oracle-grade",
-          "recordedAt": "2026-12-05T00:00:23.000Z",
-          "recordedSeq": 23,
+          "recordedAt": "2026-12-05T00:00:24.000Z",
+          "recordedSeq": 24,
           "requiredRules": [
             "R1"
           ],
@@ -4685,8 +4641,8 @@
           ],
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "passed": true,
-          "recordedAt": "2026-12-05T00:00:22.000Z",
-          "recordedSeq": 22,
+          "recordedAt": "2026-12-05T00:00:23.000Z",
+          "recordedSeq": 23,
           "summary": "ok"
         }
       ],
@@ -4769,8 +4725,8 @@
         "claims": [
           "handled edge case"
         ],
-        "completedAt": "2026-12-05T00:00:21.000Z",
-        "completedSeq": 21,
+        "completedAt": "2026-12-05T00:00:22.000Z",
+        "completedSeq": 22,
         "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
       },
       "bunPath": "/usr/local/bin/bun",
@@ -4881,8 +4837,8 @@
         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "mode": "oracle-grade",
-          "recordedAt": "2026-12-05T00:00:23.000Z",
-          "recordedSeq": 23,
+          "recordedAt": "2026-12-05T00:00:24.000Z",
+          "recordedSeq": 24,
           "requiredRules": [
             "R1"
           ],
@@ -5030,8 +4986,8 @@
           ],
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "passed": true,
-          "recordedAt": "2026-12-05T00:00:22.000Z",
-          "recordedSeq": 22,
+          "recordedAt": "2026-12-05T00:00:23.000Z",
+          "recordedSeq": 23,
           "summary": "ok"
         }
       ],
@@ -5114,8 +5070,8 @@
         "claims": [
           "handled edge case"
         ],
-        "completedAt": "2026-12-05T00:00:21.000Z",
-        "completedSeq": 21,
+        "completedAt": "2026-12-05T00:00:22.000Z",
+        "completedSeq": 22,
         "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
       },
       "bunPath": "/usr/local/bin/bun",
@@ -5226,8 +5182,8 @@
         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "mode": "oracle-grade",
-          "recordedAt": "2026-12-05T00:00:23.000Z",
-          "recordedSeq": 23,
+          "recordedAt": "2026-12-05T00:00:24.000Z",
+          "recordedSeq": 24,
           "requiredRules": [
             "R1"
           ],
@@ -5379,8 +5335,8 @@
           ],
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "passed": true,
-          "recordedAt": "2026-12-05T00:00:22.000Z",
-          "recordedSeq": 22,
+          "recordedAt": "2026-12-05T00:00:23.000Z",
+          "recordedSeq": 23,
           "summary": "ok"
         }
       ],
@@ -5575,8 +5531,8 @@
         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "mode": "oracle-grade",
-          "recordedAt": "2026-12-05T00:00:23.000Z",
-          "recordedSeq": 23,
+          "recordedAt": "2026-12-05T00:00:24.000Z",
+          "recordedSeq": 24,
           "requiredRules": [
             "R1"
           ],
@@ -5716,8 +5672,8 @@
           ],
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "passed": true,
-          "recordedAt": "2026-12-05T00:00:22.000Z",
-          "recordedSeq": 22,
+          "recordedAt": "2026-12-05T00:00:23.000Z",
+          "recordedSeq": 23,
           "summary": "ok"
         }
       ],
@@ -5912,8 +5868,8 @@
         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "mode": "oracle-grade",
-          "recordedAt": "2026-12-05T00:00:23.000Z",
-          "recordedSeq": 23,
+          "recordedAt": "2026-12-05T00:00:24.000Z",
+          "recordedSeq": 24,
           "requiredRules": [
             "R1"
           ],
@@ -6053,8 +6009,8 @@
           ],
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "passed": true,
-          "recordedAt": "2026-12-05T00:00:22.000Z",
-          "recordedSeq": 22,
+          "recordedAt": "2026-12-05T00:00:23.000Z",
+          "recordedSeq": 23,
           "summary": "ok"
         }
       ],
@@ -6267,8 +6223,8 @@
         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "mode": "oracle-grade",
-          "recordedAt": "2026-12-05T00:00:23.000Z",
-          "recordedSeq": 23,
+          "recordedAt": "2026-12-05T00:00:24.000Z",
+          "recordedSeq": 24,
           "requiredRules": [
             "R1"
           ],
@@ -6408,8 +6364,8 @@
           ],
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "passed": true,
-          "recordedAt": "2026-12-05T00:00:22.000Z",
-          "recordedSeq": 22,
+          "recordedAt": "2026-12-05T00:00:23.000Z",
+          "recordedSeq": 23,
           "summary": "ok"
         }
       ],
@@ -6635,8 +6591,8 @@
         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "mode": "oracle-grade",
-          "recordedAt": "2026-12-05T00:00:23.000Z",
-          "recordedSeq": 23,
+          "recordedAt": "2026-12-05T00:00:24.000Z",
+          "recordedSeq": 24,
           "requiredRules": [
             "R1"
           ],
@@ -6776,8 +6732,8 @@
           ],
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "passed": true,
-          "recordedAt": "2026-12-05T00:00:22.000Z",
-          "recordedSeq": 22,
+          "recordedAt": "2026-12-05T00:00:23.000Z",
+          "recordedSeq": 23,
           "summary": "ok"
         }
       ],
@@ -7009,8 +6965,8 @@
         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "mode": "oracle-grade",
-          "recordedAt": "2026-12-05T00:00:23.000Z",
-          "recordedSeq": 23,
+          "recordedAt": "2026-12-05T00:00:24.000Z",
+          "recordedSeq": 24,
           "requiredRules": [
             "R1"
           ],
@@ -7150,8 +7106,8 @@
           ],
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "passed": true,
-          "recordedAt": "2026-12-05T00:00:22.000Z",
-          "recordedSeq": 22,
+          "recordedAt": "2026-12-05T00:00:23.000Z",
+          "recordedSeq": 23,
           "summary": "ok"
         }
       ],
@@ -7378,8 +7334,8 @@
         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "mode": "oracle-grade",
-          "recordedAt": "2026-12-05T00:00:23.000Z",
-          "recordedSeq": 23,
+          "recordedAt": "2026-12-05T00:00:24.000Z",
+          "recordedSeq": 24,
           "requiredRules": [
             "R1"
           ],
@@ -7519,8 +7475,8 @@
           ],
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "passed": true,
-          "recordedAt": "2026-12-05T00:00:22.000Z",
-          "recordedSeq": 22,
+          "recordedAt": "2026-12-05T00:00:23.000Z",
+          "recordedSeq": 23,
           "summary": "ok"
         }
       ],
@@ -7794,8 +7750,8 @@
         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "mode": "oracle-grade",
-          "recordedAt": "2026-12-05T00:00:23.000Z",
-          "recordedSeq": 23,
+          "recordedAt": "2026-12-05T00:00:24.000Z",
+          "recordedSeq": 24,
           "requiredRules": [
             "R1"
           ],
@@ -7935,8 +7891,8 @@
           ],
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "passed": true,
-          "recordedAt": "2026-12-05T00:00:22.000Z",
-          "recordedSeq": 22,
+          "recordedAt": "2026-12-05T00:00:23.000Z",
+          "recordedSeq": 23,
           "summary": "ok"
         }
       ],
@@ -8252,8 +8208,8 @@
         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "mode": "oracle-grade",
-          "recordedAt": "2026-12-05T00:00:23.000Z",
-          "recordedSeq": 23,
+          "recordedAt": "2026-12-05T00:00:24.000Z",
+          "recordedSeq": 24,
           "requiredRules": [
             "R1"
           ],
@@ -8393,8 +8349,8 @@
           ],
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "passed": true,
-          "recordedAt": "2026-12-05T00:00:22.000Z",
-          "recordedSeq": 22,
+          "recordedAt": "2026-12-05T00:00:23.000Z",
+          "recordedSeq": 23,
           "summary": "ok"
         }
       ],
@@ -8722,8 +8678,8 @@
         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "mode": "oracle-grade",
-          "recordedAt": "2026-12-05T00:00:23.000Z",
-          "recordedSeq": 23,
+          "recordedAt": "2026-12-05T00:00:24.000Z",
+          "recordedSeq": 24,
           "requiredRules": [
             "R1"
           ],
@@ -8863,8 +8819,8 @@
           ],
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "passed": true,
-          "recordedAt": "2026-12-05T00:00:22.000Z",
-          "recordedSeq": 22,
+          "recordedAt": "2026-12-05T00:00:23.000Z",
+          "recordedSeq": 23,
           "summary": "ok"
         }
       ],
@@ -9215,8 +9171,8 @@
         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "mode": "oracle-grade",
-          "recordedAt": "2026-12-05T00:00:23.000Z",
-          "recordedSeq": 23,
+          "recordedAt": "2026-12-05T00:00:24.000Z",
+          "recordedSeq": 24,
           "requiredRules": [
             "R1"
           ],
@@ -9356,8 +9312,8 @@
           ],
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "passed": true,
-          "recordedAt": "2026-12-05T00:00:22.000Z",
-          "recordedSeq": 22,
+          "recordedAt": "2026-12-05T00:00:23.000Z",
+          "recordedSeq": 23,
           "summary": "ok"
         }
       ],
@@ -9708,8 +9664,8 @@
         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "mode": "oracle-grade",
-          "recordedAt": "2026-12-05T00:00:23.000Z",
-          "recordedSeq": 23,
+          "recordedAt": "2026-12-05T00:00:24.000Z",
+          "recordedSeq": 24,
           "requiredRules": [
             "R1"
           ],
@@ -9849,8 +9805,8 @@
           ],
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "passed": true,
-          "recordedAt": "2026-12-05T00:00:22.000Z",
-          "recordedSeq": 22,
+          "recordedAt": "2026-12-05T00:00:23.000Z",
+          "recordedSeq": 23,
           "summary": "ok"
         }
       ],
@@ -10206,8 +10162,8 @@
         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "mode": "oracle-grade",
-          "recordedAt": "2026-12-05T00:00:23.000Z",
-          "recordedSeq": 23,
+          "recordedAt": "2026-12-05T00:00:24.000Z",
+          "recordedSeq": 24,
           "requiredRules": [
             "R1"
           ],
@@ -10347,8 +10303,8 @@
           ],
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "passed": true,
-          "recordedAt": "2026-12-05T00:00:22.000Z",
-          "recordedSeq": 22,
+          "recordedAt": "2026-12-05T00:00:23.000Z",
+          "recordedSeq": 23,
           "summary": "ok"
         }
       ],
@@ -10721,8 +10677,8 @@
         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "mode": "oracle-grade",
-          "recordedAt": "2026-12-05T00:00:23.000Z",
-          "recordedSeq": 23,
+          "recordedAt": "2026-12-05T00:00:24.000Z",
+          "recordedSeq": 24,
           "requiredRules": [
             "R1"
           ],
@@ -10862,8 +10818,8 @@
           ],
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "passed": true,
-          "recordedAt": "2026-12-05T00:00:22.000Z",
-          "recordedSeq": 22,
+          "recordedAt": "2026-12-05T00:00:23.000Z",
+          "recordedSeq": 23,
           "summary": "ok"
         }
       ],
@@ -11236,8 +11192,8 @@
         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "mode": "oracle-grade",
-          "recordedAt": "2026-12-05T00:00:23.000Z",
-          "recordedSeq": 23,
+          "recordedAt": "2026-12-05T00:00:24.000Z",
+          "recordedSeq": 24,
           "requiredRules": [
             "R1"
           ],
@@ -11384,8 +11340,8 @@
           ],
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "passed": true,
-          "recordedAt": "2026-12-05T00:00:22.000Z",
-          "recordedSeq": 22,
+          "recordedAt": "2026-12-05T00:00:23.000Z",
+          "recordedSeq": 23,
           "summary": "ok"
         }
       ],
@@ -11758,8 +11714,8 @@
         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "mode": "oracle-grade",
-          "recordedAt": "2026-12-05T00:00:23.000Z",
-          "recordedSeq": 23,
+          "recordedAt": "2026-12-05T00:00:24.000Z",
+          "recordedSeq": 24,
           "requiredRules": [
             "R1"
           ],
@@ -11917,8 +11873,8 @@
           ],
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "passed": true,
-          "recordedAt": "2026-12-05T00:00:22.000Z",
-          "recordedSeq": 22,
+          "recordedAt": "2026-12-05T00:00:23.000Z",
+          "recordedSeq": 23,
           "summary": "ok"
         }
       ],
@@ -12309,8 +12265,8 @@
         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "mode": "oracle-grade",
-          "recordedAt": "2026-12-05T00:00:23.000Z",
-          "recordedSeq": 23,
+          "recordedAt": "2026-12-05T00:00:24.000Z",
+          "recordedSeq": 24,
           "requiredRules": [
             "R1"
           ],
@@ -12468,8 +12424,8 @@
           ],
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "passed": true,
-          "recordedAt": "2026-12-05T00:00:22.000Z",
-          "recordedSeq": 22,
+          "recordedAt": "2026-12-05T00:00:23.000Z",
+          "recordedSeq": 23,
           "summary": "ok"
         }
       ],
@@ -12860,8 +12816,8 @@
         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "mode": "oracle-grade",
-          "recordedAt": "2026-12-05T00:00:23.000Z",
-          "recordedSeq": 23,
+          "recordedAt": "2026-12-05T00:00:24.000Z",
+          "recordedSeq": 24,
           "requiredRules": [
             "R1"
           ],
@@ -13026,8 +12982,8 @@
           ],
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "passed": true,
-          "recordedAt": "2026-12-05T00:00:22.000Z",
-          "recordedSeq": 22,
+          "recordedAt": "2026-12-05T00:00:23.000Z",
+          "recordedSeq": 23,
           "summary": "ok"
         }
       ],
@@ -13418,8 +13374,8 @@
         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "mode": "oracle-grade",
-          "recordedAt": "2026-12-05T00:00:23.000Z",
-          "recordedSeq": 23,
+          "recordedAt": "2026-12-05T00:00:24.000Z",
+          "recordedSeq": 24,
           "requiredRules": [
             "R1"
           ],
@@ -13594,8 +13550,8 @@
           ],
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "passed": true,
-          "recordedAt": "2026-12-05T00:00:22.000Z",
-          "recordedSeq": 22,
+          "recordedAt": "2026-12-05T00:00:23.000Z",
+          "recordedSeq": 23,
           "summary": "ok"
         }
       ],
@@ -13986,8 +13942,8 @@
         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "mode": "oracle-grade",
-          "recordedAt": "2026-12-05T00:00:23.000Z",
-          "recordedSeq": 23,
+          "recordedAt": "2026-12-05T00:00:24.000Z",
+          "recordedSeq": 24,
           "requiredRules": [
             "R1"
           ],
@@ -14162,8 +14118,8 @@
           ],
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "passed": true,
-          "recordedAt": "2026-12-05T00:00:22.000Z",
-          "recordedSeq": 22,
+          "recordedAt": "2026-12-05T00:00:23.000Z",
+          "recordedSeq": 23,
           "summary": "ok"
         }
       ],
@@ -14570,8 +14526,8 @@
         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "mode": "oracle-grade",
-          "recordedAt": "2026-12-05T00:00:23.000Z",
-          "recordedSeq": 23,
+          "recordedAt": "2026-12-05T00:00:24.000Z",
+          "recordedSeq": 24,
           "requiredRules": [
             "R1"
           ],
@@ -14746,8 +14702,8 @@
           ],
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "passed": true,
-          "recordedAt": "2026-12-05T00:00:22.000Z",
-          "recordedSeq": 22,
+          "recordedAt": "2026-12-05T00:00:23.000Z",
+          "recordedSeq": 23,
           "summary": "ok"
         }
       ],
@@ -15163,8 +15119,8 @@
         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "mode": "oracle-grade",
-          "recordedAt": "2026-12-05T00:00:23.000Z",
-          "recordedSeq": 23,
+          "recordedAt": "2026-12-05T00:00:24.000Z",
+          "recordedSeq": 24,
           "requiredRules": [
             "R1"
           ],
@@ -15339,8 +15295,8 @@
           ],
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "passed": true,
-          "recordedAt": "2026-12-05T00:00:22.000Z",
-          "recordedSeq": 22,
+          "recordedAt": "2026-12-05T00:00:23.000Z",
+          "recordedSeq": 23,
           "summary": "ok"
         }
       ],
@@ -15742,8 +15698,8 @@
         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "mode": "oracle-grade",
-          "recordedAt": "2026-12-05T00:00:23.000Z",
-          "recordedSeq": 23,
+          "recordedAt": "2026-12-05T00:00:24.000Z",
+          "recordedSeq": 24,
           "requiredRules": [
             "R1"
           ],
@@ -15918,8 +15874,8 @@
           ],
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "passed": true,
-          "recordedAt": "2026-12-05T00:00:22.000Z",
-          "recordedSeq": 22,
+          "recordedAt": "2026-12-05T00:00:23.000Z",
+          "recordedSeq": 23,
           "summary": "ok"
         }
       ],
@@ -16327,8 +16283,8 @@
         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "mode": "oracle-grade",
-          "recordedAt": "2026-12-05T00:00:23.000Z",
-          "recordedSeq": 23,
+          "recordedAt": "2026-12-05T00:00:24.000Z",
+          "recordedSeq": 24,
           "requiredRules": [
             "R1"
           ],
@@ -16503,8 +16459,8 @@
           ],
           "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           "passed": true,
-          "recordedAt": "2026-12-05T00:00:22.000Z",
-          "recordedSeq": 22,
+          "recordedAt": "2026-12-05T00:00:23.000Z",
+          "recordedSeq": 23,
           "summary": "ok"
         }
       ],

@@ -33,7 +33,12 @@ function serializeWithOwnUndefined(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(serializeWithOwnUndefined);
   const out: Record<string, unknown> = {};
   for (const key of Object.keys(value as Record<string, unknown>).sort()) {
-    out[key] = serializeWithOwnUndefined((value as Record<string, unknown>)[key]);
+    Object.defineProperty(out, key, {
+      value: serializeWithOwnUndefined((value as Record<string, unknown>)[key]),
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
   }
   return out;
 }
@@ -117,7 +122,11 @@ describe("Step 2: codec, typed journal events, and split reducer", () => {
     expect(parsedAbsentProto.ok).toBe(true);
     if (parsedAbsentProto.ok) {
       expect(Object.prototype.hasOwnProperty.call(parsedAbsentProto.value, "__proto__")).toBe(false);
+      expect(parsedAbsentProto.value["__proto__"]).toBeUndefined();
     }
+    const absentProtoRecord = decode(c.record(c.int({ min: 1 })), { ok: 1 });
+    expect(absentProtoRecord).toBeDefined();
+    expect(absentProtoRecord!["__proto__"]).toBeUndefined();
   });
 
   test("checker reducer edge-case sequences match exact v2 semantics", () => {
@@ -583,6 +592,13 @@ describe("Step 2: codec, typed journal events, and split reducer", () => {
       });
       append(jp, {
         runId,
+        type: "grade_draw_pinned",
+        stage: "grade",
+        transitionId: `${runId}:grade:draw:1`,
+        payload: { headSha: head1, attempt: 1, drawSeed: "seed-pin-1" },
+      });
+      append(jp, {
+        runId,
         type: "oracle_disagreements_resolved",
         stage: "grade",
         transitionId: `${runId}:grade:oracle-res`,
@@ -590,7 +606,7 @@ describe("Step 2: codec, typed journal events, and split reducer", () => {
           phase: "grade",
           headSha: head1,
           attempt: 1,
-          drawSeed: "seed-1",
+          drawSeed: "seed-res-1",
           resolutionsPath: "/tmp/resolutions.json",
           resolutions: { C1: "A" },
         },
@@ -620,13 +636,6 @@ describe("Step 2: codec, typed journal events, and split reducer", () => {
           runnerCommand: "bun run grade",
           requiredRules: ["R1"],
         },
-      });
-      append(jp, {
-        runId,
-        type: "grade_draw_pinned",
-        stage: "grade",
-        transitionId: `${runId}:grade:draw:1`,
-        payload: { headSha: head1, attempt: 1, drawSeed: "seed-1" },
       });
       append(jp, {
         runId,

@@ -157,11 +157,11 @@ export const c = {
     return {
       parse: (raw) => {
         if (!isRecord(raw)) return fail("expected object");
-        const out: Record<string, T> = {};
+        const out = Object.create(null) as Record<string, T>;
         for (const [k, v] of Object.entries(raw)) {
           const res = value.parse(v);
           if (!res.ok) return fail(`.${k}: ${res.error}`);
-          setOwnDataProperty(out, k, res.value);
+          out[k] = res.value;
         }
         return ok(out);
       },
@@ -175,13 +175,13 @@ export const c = {
     return {
       parse: (raw) => {
         if (!isRecord(raw)) return fail("expected object");
-        const out: Record<string, unknown> = {};
+        const out = Object.create(null) as Record<string, unknown>;
         for (const [k, codec] of entries) {
           const val = Object.prototype.hasOwnProperty.call(raw, k) ? raw[k] : undefined;
           const res = codec.parse(val);
           if (!res.ok) return fail(`.${k}: ${res.error}`);
           if (res.value !== undefined) {
-            setOwnDataProperty(out, k, res.value);
+            out[k] = res.value;
           }
         }
         return ok(out as { [K in keyof S]: Infer<S[K]> });
