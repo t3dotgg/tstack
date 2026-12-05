@@ -830,6 +830,10 @@ describe("T3 MCP real-traffic contract tests", () => {
 
       // 7. t3_thread_wait (idle, timed_out, completed_with_output)
       const waitFix = loadToolFixture("t3_thread_wait");
+      const assertWaitFlagsMatch = (expectedStructured: Record<string, unknown>, actualStructured: Record<string, unknown>) => {
+        expect(actualStructured.status).toBe(expectedStructured.status);
+        expect(actualStructured.timedOut).toBe(expectedStructured.timedOut);
+      };
       const idleWaitEx = getExchange(waitFix, "idle");
       const idleWaitArgs = {
         ...(structuredClone(idleWaitEx.request.params.arguments) as Record<string, unknown>),
@@ -837,6 +841,7 @@ describe("T3 MCP real-traffic contract tests", () => {
       };
       const fakeIdleWait = await caller.callToolEnvelope("t3_thread_wait", idleWaitArgs);
       verifyExchange(waitFix, idleWaitEx, idleWaitArgs, fakeIdleWait.envelope, fakeIdleWait.structured);
+      assertWaitFlagsMatch(idleWaitEx.response.structuredContent as Record<string, unknown>, fakeIdleWait.structured);
 
       const timeoutWaitEx = getExchange(waitFix, "timed_out");
       const timeoutWaitArgs = {
@@ -847,6 +852,7 @@ describe("T3 MCP real-traffic contract tests", () => {
       fakeT3.injectFault("t3_thread_wait", { kind: "wait_timeout", threadStatus: "starting" });
       const fakeTimeoutWait = await caller.callToolEnvelope("t3_thread_wait", timeoutWaitArgs);
       verifyExchange(waitFix, timeoutWaitEx, timeoutWaitArgs, fakeTimeoutWait.envelope, fakeTimeoutWait.structured);
+      assertWaitFlagsMatch(timeoutWaitEx.response.structuredContent as Record<string, unknown>, fakeTimeoutWait.structured);
 
       const completedWaitEx = getExchange(waitFix, "completed_with_output");
       const completedWaitArgs = {
@@ -856,6 +862,10 @@ describe("T3 MCP real-traffic contract tests", () => {
       };
       const fakeCompletedWait = await caller.callToolEnvelope("t3_thread_wait", completedWaitArgs);
       verifyExchange(waitFix, completedWaitEx, completedWaitArgs, fakeCompletedWait.envelope, fakeCompletedWait.structured);
+      assertWaitFlagsMatch(
+        completedWaitEx.response.structuredContent as Record<string, unknown>,
+        fakeCompletedWait.structured,
+      );
       expect(fakeCompletedWait.structured.output).toEqual(
         (completedWaitEx.response.structuredContent as { output: unknown }).output,
       );
