@@ -11,6 +11,14 @@ import {
   writeSharedContractBrief,
 } from "./brief.ts";
 import {
+  applyCheckFailure,
+  type CheckLoopHost,
+  type CheckRunOutcome,
+  hasResumedAfterSeq,
+  runVerificationCheck,
+  type VerificationCheck,
+} from "./check_loop.ts";
+import {
   createIsolatedCheckout,
   reconcileAllPendingCappedCheckers,
   runChecker,
@@ -2615,10 +2623,6 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       return { newHeadSha: fixed.headSha, claims: fixed.claims };
     };
 
-    type CycleStep =
-      | { readonly ok: true; readonly restart?: boolean }
-      | { readonly ok: false; readonly stoppedState: ReplayedRunState };
-
     const runVerificationCycle = async (
       initialHeadSha: string,
       branch: string,
@@ -2630,6 +2634,16 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
     > => {
       let headSha = initialHeadSha;
       let claims = initialClaims;
+
+      const checkHost: CheckLoopHost = {
+        replayState: () => replayJournal(runPaths.journalPath).state,
+        inStage,
+        checkpoint,
+        appendCompleted: (stage, payload) => append("transition_completed", stage, `${runId}:${stage}:completed`, payload),
+        stopCycle,
+        dispatchFix: (stage, fix) =>
+          executeDurableFix({ stage, attempt: fix.attempt, headSha, branch, baseBranch, feedback: fix.feedback, failedRuleIds: fix.failedRuleIds, failingChecks: fix.failingChecks }),
+      };
 
       while (true) {
         const state = replayJournal(runPaths.journalPath).state;
@@ -2645,15 +2659,8 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           const pf = state.pendingFix;
           const resumed = await inStage(pf.stage, () =>
             executeDurableFix({
-              stage: pf.stage,
-              attempt: pf.attempt,
-              headSha: pf.headSha,
-              branch: pf.branch,
-              baseBranch,
-              feedback: pf.feedback,
-              failedRuleIds: pf.failedRuleIds,
-              failingChecks: pf.failingChecks,
-              existingPending: pf,
+              stage: pf.stage, attempt: pf.attempt, headSha: pf.headSha, branch: pf.branch, baseBranch,
+              feedback: pf.feedback, failedRuleIds: pf.failedRuleIds, failingChecks: pf.failingChecks, existingPending: pf,
             }),
           );
           headSha = resumed.newHeadSha;
@@ -2667,136 +2674,73 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         const { client, preflight } = await inStage("proof", () => ensureMcp("proof"));
         const lock = preflight.lock!;
         const caps = preflight.capabilities!;
+        const resumeHint = `Resume with \`fullsend resume ${runId} --extend-limit <N>\` or \`--answer "<guidance>"\`.`;
 
-        // --- Stage: proof ---
-        const proofStep = await inStage("proof", async (): Promise<CycleStep> => {
-        const passedProofOnHead = state.proofs.find((p) => p.headSha === headSha && p.passed);
-        if (passedProofOnHead) {
-          if (!state.completedStages.includes("proof")) {
-            append("transition_completed", "proof", `${runId}:proof:completed`, {
-              headSha,
-              summary: passedProofOnHead.summary,
+        const proofCheck: VerificationCheck = {
+          id: "proof",
+          maxFixRounds: maxProofFixRounds,
+          passedOnHead: (s, sha) => {
+            const p = s.proofs.find((x) => x.headSha === sha && x.passed);
+            return p ? { headSha: sha, summary: p.summary } : undefined;
+          },
+          resumedLimitFix: (s, sha) => {
+            const latest = s.proofs.filter((x) => x.headSha === sha).at(-1);
+            if (!latest || latest.passed || latest.commands.length === 0 || !hasResumedAfterSeq(s, "proof", latest.recordedSeq, (r) => !r.proofCommands)) {
+              return undefined;
+            }
+            return { attempt: s.proofs.filter((x) => !x.passed).length, feedback: `Proof failed on commit ${sha}: ${latest.failureReason ?? latest.summary}` };
+          },
+          run: async (s, sha): Promise<CheckRunOutcome> => {
+            const attempt = s.proofs.length + 1;
+            const proofOut = await proofRunner({
+              runId, runDir: runPaths.runDir, repoRoot, baseSha, headSha: sha, attempt, commands: effectiveProofCommands,
             });
-          }
-        } else {
-          await checkpoint("before_stage:proof");
-          const latestProofOnHead = state.proofs.filter((p) => p.headSha === headSha).at(-1);
-          const resumedProofLimitAfterFailure =
-            latestProofOnHead !== undefined &&
-            !latestProofOnHead.passed &&
-            latestProofOnHead.commands.length > 0 &&
-            state.stopResumptions.some(
-              (r) => r.stage === "proof" && r.recordedSeq > latestProofOnHead.recordedSeq && !r.proofCommands,
-            );
-          const existingProofFailedCount = state.proofs.filter((p) => !p.passed).length;
-          if (resumedProofLimitAfterFailure && existingProofFailedCount <= maxProofFixRounds) {
-            const fixed = await executeDurableFix({
-              stage: "proof",
-              attempt: existingProofFailedCount,
-              headSha,
-              branch,
-              baseBranch,
-              feedback: `Proof failed on commit ${headSha}: ${latestProofOnHead.failureReason ?? latestProofOnHead.summary}`,
+            append("proof_recorded", "proof", `${runId}:proof:${attempt}`, {
+              attempt, headSha: sha, passed: proofOut.passed, commands: proofOut.commands, summary: proofOut.summary,
+              failureReason: proofOut.failureReason || undefined,
             });
-            headSha = fixed.newHeadSha;
-            if (fixed.claims) claims = fixed.claims;
-            return { ok: true, restart: true };
-          }
-          const attempt = state.proofs.length + 1;
-          const proofOut = await proofRunner({
-            runId,
-            runDir: runPaths.runDir,
-            repoRoot,
-            baseSha,
-            headSha,
-            attempt,
-            commands: effectiveProofCommands,
-          });
-          append("proof_recorded", "proof", `${runId}:proof:${attempt}`, {
-            attempt,
-            headSha,
-            passed: proofOut.passed,
-            commands: proofOut.commands,
-            summary: proofOut.summary,
-            ...(proofOut.failureReason ? { failureReason: proofOut.failureReason } : {}),
-          });
-          if (!proofOut.passed) {
-            if (proofOut.needsConfig) {
-              return stopCycle(
-                  "proof",
-                  "proof_command_required",
+            if (!proofOut.passed) {
+              if (proofOut.needsConfig) {
+                return stopCycle(
+                  "proof", "proof_command_required",
                   `No base-commit proof command was found at '${baseSha.slice(0, 12)}' (no scripts/check.py and no --proof-cmd provided). Resume with \`fullsend resume ${runId} --proof-cmd "<command>"\`.`,
-                  { headSha },
+                  { headSha: sha },
                 );
+              }
+              const failedCount = replayJournal(runPaths.journalPath).state.proofs.filter((p) => !p.passed).length;
+              return {
+                kind: "failed",
+                failure: {
+                  failedCount,
+                  limitQuestion: `Proof failed on head ${sha.slice(0, 12)} after ${failedCount} attempt(s) (limit ${maxProofFixRounds}): ${proofOut.failureReason ?? proofOut.summary}. ${resumeHint}`,
+                  limitExtra: { headSha: sha },
+                  fix: { attempt: failedCount, feedback: `Proof failed on commit ${sha}: ${proofOut.failureReason ?? proofOut.summary}` },
+                },
+              };
             }
-            const failedCount = replayJournal(runPaths.journalPath).state.proofs.filter((p) => !p.passed).length;
-            if (failedCount > maxProofFixRounds) {
-              return stopCycle(
-                  "proof",
-                  "proof_fix_limit_reached",
-                  `Proof failed on head ${headSha.slice(0, 12)} after ${failedCount} attempt(s) (limit ${maxProofFixRounds}): ${proofOut.failureReason ?? proofOut.summary}. Resume with \`fullsend resume ${runId} --extend-limit <N>\` or \`--answer "<guidance>"\`.`,
-                  { headSha },
-                );
-            }
-            const fixed = await executeDurableFix({
-              stage: "proof",
-              attempt: failedCount,
-              headSha,
-              branch,
-              baseBranch,
-              feedback: `Proof failed on commit ${headSha}: ${proofOut.failureReason ?? proofOut.summary}`,
-            });
-            headSha = fixed.newHeadSha;
-            if (fixed.claims) claims = fixed.claims;
-            return { ok: true, restart: true };
-          }
-          if (!state.completedStages.includes("proof")) {
-            append("transition_completed", "proof", `${runId}:proof:completed`, { headSha, summary: proofOut.summary });
-          }
-          await checkpoint("after_stage:proof");
-        }
-        return { ok: true };
-        });
-        if (!proofStep.ok) return proofStep;
-        if (proofStep.restart) continue;
+            return { kind: "passed", completedPayload: { headSha: sha, summary: proofOut.summary } };
+          },
+        };
 
-        // --- Stage: grade ---
-        const gradeStep = await inStage("grade", async (): Promise<CycleStep> => {
-        const postProofState = replayJournal(runPaths.journalPath).state;
-        const passedGradeOnHead = postProofState.grades.find(
-          (g) => g.headSha === headSha && (g.status === "passed" || g.status === "skipped_no_contract"),
-        );
-        if (passedGradeOnHead) {
-          if (!postProofState.completedStages.includes("grade")) {
-            append("transition_completed", "grade", `${runId}:grade:completed`, { headSha });
-          }
-        } else {
-          await checkpoint("before_stage:grade");
-          const latestGradeOnHead = postProofState.grades.filter((g) => g.headSha === headSha).at(-1);
-          const resumedGradeLimitAfterFailure =
-            latestGradeOnHead !== undefined &&
-            latestGradeOnHead.status === "failed" &&
-            postProofState.stopResumptions.some(
-              (r) => r.stage === "grade" && r.recordedSeq > latestGradeOnHead.recordedSeq && !r.gradeConfig,
-            );
-          const existingGradeFailedCount = postProofState.grades.filter((g) => g.status === "failed").length;
-          if (resumedGradeLimitAfterFailure && existingGradeFailedCount <= maxGradeFixRounds) {
-            const ruleList = latestGradeOnHead.failedRuleIds.join(", ");
-            const fixed = await executeDurableFix({
-              stage: "grade",
-              attempt: existingGradeFailedCount,
-              headSha,
-              branch,
-              baseBranch,
-              failedRuleIds: latestGradeOnHead.failedRuleIds,
-              feedback:
-                latestGradeOnHead.reason ??
-                `Answer-key grade failed on commit ${headSha}. Failed rule IDs: ${ruleList || "(none)"}.`,
-            });
-            headSha = fixed.newHeadSha;
-            if (fixed.claims) claims = fixed.claims;
-            return { ok: true, restart: true };
-          }
+        const gradeCheck: VerificationCheck = {
+          id: "grade",
+          maxFixRounds: maxGradeFixRounds,
+          passedOnHead: (s, sha) =>
+            s.grades.some((g) => g.headSha === sha && (g.status === "passed" || g.status === "skipped_no_contract"))
+              ? { headSha: sha }
+              : undefined,
+          resumedLimitFix: (s, sha) => {
+            const latest = s.grades.filter((g) => g.headSha === sha).at(-1);
+            if (!latest || latest.status !== "failed" || !hasResumedAfterSeq(s, "grade", latest.recordedSeq, (r) => !r.gradeConfig)) {
+              return undefined;
+            }
+            return {
+              attempt: s.grades.filter((g) => g.status === "failed").length,
+              failedRuleIds: latest.failedRuleIds,
+              feedback: latest.reason ?? `Answer-key grade failed on commit ${sha}. Failed rule IDs: ${latest.failedRuleIds.join(", ") || "(none)"}.`,
+            };
+          },
+          run: async (postProofState): Promise<CheckRunOutcome> => {
           const attempt = postProofState.grades.length + 1;
           if (postProofState.keyStage?.decision === "skipped_no_contract") {
             append("grade_recorded", "grade", `${runId}:grade:${attempt}`, {
@@ -2848,29 +2792,16 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                   canaryLeaked: false,
                   reason: shimError,
                 });
-                const failedCount = replayJournal(runPaths.journalPath).state.grades.filter(
-                  (g) => g.status === "failed",
-                ).length;
-                if (failedCount > maxGradeFixRounds) {
-                  return stopCycle(
-                      "grade",
-                      "grade_fix_limit_reached",
-                      `Candidate runner shim verification failed on head ${headSha.slice(0, 12)} after ${failedCount} attempt(s): ${shimError}. Resume with \`fullsend resume ${runId} --extend-limit <N>\` or \`--answer "<guidance>"\`.`,
-                      { headSha, failedRuleIds: ["runner_shim_invalid"] },
-                    );
-                }
-                const fixed = await executeDurableFix({
-                  stage: "grade",
-                  attempt: failedCount,
-                  headSha,
-                  branch,
-                  baseBranch,
-                  failedRuleIds: ["runner_shim_invalid"],
-                  feedback: shimError,
-                });
-                headSha = fixed.newHeadSha;
-                if (fixed.claims) claims = fixed.claims;
-                return { ok: true, restart: true };
+                const failedCount = replayJournal(runPaths.journalPath).state.grades.filter((g) => g.status === "failed").length;
+                return {
+                  kind: "failed",
+                  failure: {
+                    failedCount,
+                    limitQuestion: `Candidate runner shim verification failed on head ${headSha.slice(0, 12)} after ${failedCount} attempt(s): ${shimError}. ${resumeHint}`,
+                    limitExtra: { headSha, failedRuleIds: ["runner_shim_invalid"] },
+                    fix: { attempt: failedCount, failedRuleIds: ["runner_shim_invalid"], feedback: shimError },
+                  },
+                };
               }
             }
 
@@ -3343,197 +3274,103 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
             });
 
             if (!gradeRes.accepted) {
-              const failedCount = replayJournal(runPaths.journalPath).state.grades.filter(
-                (g) => g.status === "failed",
-              ).length;
-              if (failedCount > maxGradeFixRounds) {
-                return stopCycle(
-                    "grade",
-                    "grade_fix_limit_reached",
-                    `Grading failed on head ${headSha.slice(0, 12)} after ${failedCount} attempt(s) (failed rules: ${gradeRes.failedRuleIds.join(", ") || "canary/unknown"}). Resume with \`fullsend resume ${runId} --extend-limit <N>\` or \`--answer "<guidance>"\`.`,
-                    { headSha, failedRuleIds: gradeRes.failedRuleIds },
-                  );
-              }
+              const failedCount = replayJournal(runPaths.journalPath).state.grades.filter((g) => g.status === "failed").length;
               const ruleList = gradeRes.failedRuleIds.join(", ");
-              const fixed = await executeDurableFix({
-                stage: "grade",
-                attempt: failedCount,
-                headSha,
-                branch,
-                baseBranch,
-                failedRuleIds: gradeRes.failedRuleIds,
-                feedback: `Answer-key grade failed on commit ${headSha}. Failed rule IDs: ${ruleList || "(none)"}.`,
-              });
-              headSha = fixed.newHeadSha;
-              if (fixed.claims) claims = fixed.claims;
-              return { ok: true, restart: true };
+              return {
+                kind: "failed",
+                failure: {
+                  failedCount,
+                  limitQuestion: `Grading failed on head ${headSha.slice(0, 12)} after ${failedCount} attempt(s) (failed rules: ${ruleList || "canary/unknown"}). ${resumeHint}`,
+                  limitExtra: { headSha, failedRuleIds: gradeRes.failedRuleIds },
+                  fix: { attempt: failedCount, failedRuleIds: gradeRes.failedRuleIds, feedback: `Answer-key grade failed on commit ${headSha}. Failed rule IDs: ${ruleList || "(none)"}.` },
+                },
+              };
             }
           }
-          if (!postProofState.completedStages.includes("grade")) {
-            append("transition_completed", "grade", `${runId}:grade:completed`, { headSha });
-          }
-          await checkpoint("after_stage:grade");
-        }
-        return { ok: true };
-        });
-        if (!gradeStep.ok) return gradeStep;
-        if (gradeStep.restart) continue;
+          return { kind: "passed", completedPayload: { headSha } };
+          },
+        };
 
-        // --- Stage: sweep ---
-        const sweepStep = await inStage("sweep", async (): Promise<CycleStep> => {
-        const postGradeState = replayJournal(runPaths.journalPath).state;
-        const passedSweepOnHead = postGradeState.sweeps.find(
-          (s) => s.headSha === headSha && (s.status === "passed" || s.status === "skipped"),
-        );
-        if (passedSweepOnHead) {
-          if (!postGradeState.completedStages.includes("sweep")) {
-            append("transition_completed", "sweep", `${runId}:sweep:completed`, {
-              headSha,
-              status: passedSweepOnHead.status,
+        const sweepCheck: VerificationCheck = {
+          id: "sweep",
+          maxFixRounds: maxSweepFixRounds,
+          passedOnHead: (s, sha) => {
+            const sw = s.sweeps.find((x) => x.headSha === sha && (x.status === "passed" || x.status === "skipped"));
+            return sw ? { headSha: sha, status: sw.status } : undefined;
+          },
+          resumedLimitFix: (s, sha) => {
+            const latest = s.sweeps.filter((x) => x.headSha === sha).at(-1);
+            if (!latest || latest.status !== "failed" || !hasResumedAfterSeq(s, "sweep", latest.recordedSeq, (r) => !r.sweepConfig)) {
+              return undefined;
+            }
+            return {
+              attempt: s.sweeps.filter((x) => x.status === "failed").length,
+              feedback: `Regression sweep failed on commit ${sha}: ${latest.reason}${latest.unexplainedGroups.length > 0 ? ` (unexplained: ${latest.unexplainedGroups.join(", ")})` : ""}`,
+            };
+          },
+          run: async (postGradeState, sha): Promise<CheckRunOutcome> => {
+            const attempt = postGradeState.sweeps.length + 1;
+            const sweepDiffBase =
+              (postGradeState.mergeBaseUpdateCount ?? 0) > 0
+                ? resolveEffectiveDiffBase(repoRoot, baseBranch, sha, baseSha, env)
+                : baseSha;
+            const sweepOut = await sweepRunner({
+              runId, repoRoot, baseSha: sweepDiffBase, headSha: sha, baseBranch,
+              sweepConfig: postGradeState.sweepConfig, gatePath: opts.gatePath, env, attempt,
             });
-          }
-        } else {
-          await checkpoint("before_stage:sweep");
-          const latestSweepOnHead = postGradeState.sweeps.filter((s) => s.headSha === headSha).at(-1);
-          const resumedSweepLimitAfterFailure =
-            latestSweepOnHead !== undefined &&
-            latestSweepOnHead.status === "failed" &&
-            postGradeState.stopResumptions.some(
-              (r) => r.stage === "sweep" && r.recordedSeq > latestSweepOnHead.recordedSeq && !r.sweepConfig,
-            );
-          const existingSweepFailedCount = postGradeState.sweeps.filter((s) => s.status === "failed").length;
-          if (resumedSweepLimitAfterFailure && existingSweepFailedCount <= maxSweepFixRounds) {
-            const fixed = await executeDurableFix({
-              stage: "sweep",
-              attempt: existingSweepFailedCount,
-              headSha,
-              branch,
-              baseBranch,
-              feedback: `Regression sweep failed on commit ${headSha}: ${latestSweepOnHead.reason}${latestSweepOnHead.unexplainedGroups.length > 0 ? ` (unexplained: ${latestSweepOnHead.unexplainedGroups.join(", ")})` : ""}`,
+            const unexplained = sweepOut.unexplainedGroups ?? [];
+            const sweepPassed = sweepOut.status === "skipped" || (sweepOut.status === "passed" && unexplained.length === 0);
+            append("sweep_recorded", "sweep", `${runId}:sweep:${attempt}`, {
+              attempt, headSha: sha, status: sweepPassed ? sweepOut.status : "failed", reason: sweepOut.reason,
+              contractPath: sweepOut.contractPath || undefined, groups: sweepOut.groups ?? [], unexplainedGroups: unexplained,
             });
-            headSha = fixed.newHeadSha;
-            if (fixed.claims) claims = fixed.claims;
-            return { ok: true, restart: true };
-          }
-          const attempt = postGradeState.sweeps.length + 1;
-          const sweepDiffBase =
-            (postGradeState.mergeBaseUpdateCount ?? 0) > 0
-              ? resolveEffectiveDiffBase(repoRoot, baseBranch, headSha, baseSha, env)
-              : baseSha;
-          const sweepOut = await sweepRunner({
-            runId,
-            repoRoot,
-            baseSha: sweepDiffBase,
-            headSha,
-            baseBranch,
-            sweepConfig: postGradeState.sweepConfig,
-            gatePath: opts.gatePath,
-            env,
-            attempt,
-          });
-          const unexplained = sweepOut.unexplainedGroups ?? [];
-          const sweepPassed =
-            sweepOut.status === "skipped" || (sweepOut.status === "passed" && unexplained.length === 0);
-          append("sweep_recorded", "sweep", `${runId}:sweep:${attempt}`, {
-            attempt,
-            headSha,
-            status: sweepPassed ? sweepOut.status : "failed",
-            reason: sweepOut.reason,
-            ...(sweepOut.contractPath ? { contractPath: sweepOut.contractPath } : {}),
-            groups: sweepOut.groups ?? [],
-            unexplainedGroups: unexplained,
-          });
-          if (!sweepPassed) {
-            if (sweepOut.needsAdapter) {
-              return stopCycle(
-                  "sweep",
-                  "sweep_adapter_required",
+            if (!sweepPassed) {
+              if (sweepOut.needsAdapter) {
+                return stopCycle(
+                  "sweep", "sweep_adapter_required",
                   `A regression sweep is required for this change (${sweepOut.reason}), but no sweep configuration was supplied. Resume with \`fullsend resume ${runId} --sweep-dir <work folder> --sweep-new-cmd "<cmd>"\`.`,
-                  { headSha, contractPath: sweepOut.contractPath, unexplainedGroups: unexplained },
+                  { headSha: sha, contractPath: sweepOut.contractPath, unexplainedGroups: unexplained },
                 );
+              }
+              const failedCount = replayJournal(runPaths.journalPath).state.sweeps.filter((s) => s.status === "failed").length;
+              return {
+                kind: "failed",
+                failure: {
+                  failedCount,
+                  limitQuestion: `Regression sweep found unexplained groups on head ${sha.slice(0, 12)} (${unexplained.join(", ") || sweepOut.reason}) after ${failedCount} attempt(s). ${resumeHint}`,
+                  limitExtra: { headSha: sha, unexplainedGroups: unexplained },
+                  fix: { attempt: failedCount, feedback: `Regression sweep failed on commit ${sha}: ${sweepOut.reason}${unexplained.length > 0 ? ` (unexplained: ${unexplained.join(", ")})` : ""}` },
+                },
+              };
             }
-            const failedCount = replayJournal(runPaths.journalPath).state.sweeps.filter(
-              (s) => s.status === "failed",
-            ).length;
-            if (failedCount > maxSweepFixRounds) {
-              return stopCycle(
-                  "sweep",
-                  "sweep_fix_limit_reached",
-                  `Regression sweep found unexplained groups on head ${headSha.slice(0, 12)} (${unexplained.join(", ") || sweepOut.reason}) after ${failedCount} attempt(s). Resume with \`fullsend resume ${runId} --extend-limit <N>\` or \`--answer "<guidance>"\`.`,
-                  { headSha, unexplainedGroups: unexplained },
-                );
-            }
-            const fixed = await executeDurableFix({
-              stage: "sweep",
-              attempt: failedCount,
-              headSha,
-              branch,
-              baseBranch,
-              feedback: `Regression sweep failed on commit ${headSha}: ${sweepOut.reason}${unexplained.length > 0 ? ` (unexplained: ${unexplained.join(", ")})` : ""}`,
-            });
-            headSha = fixed.newHeadSha;
-            if (fixed.claims) claims = fixed.claims;
-            return { ok: true, restart: true };
-          }
-          if (!postGradeState.completedStages.includes("sweep")) {
-            append("transition_completed", "sweep", `${runId}:sweep:completed`, { headSha, status: sweepOut.status });
-          }
-          await checkpoint("after_stage:sweep");
-        }
-        return { ok: true };
-        });
-        if (!sweepStep.ok) return sweepStep;
-        if (sweepStep.restart) continue;
+            return { kind: "passed", completedPayload: { headSha: sha, status: sweepOut.status } };
+          },
+        };
 
-        // --- Stage: integrity ---
-        const integrityStep = await inStage("integrity", async (): Promise<CycleStep> => {
-        const postSweepState = replayJournal(runPaths.journalPath).state;
-        const passedIntegrityOnHead = postSweepState.integrityRuns.find(
-          (i) => i.headSha === headSha && (i.status === "clean" || i.status === "passed"),
-        );
-        if (passedIntegrityOnHead) {
-          if (!postSweepState.completedStages.includes("integrity")) {
-            append("transition_completed", "integrity", `${runId}:integrity:completed`, { headSha });
-          }
-        } else {
-          await checkpoint("before_stage:integrity");
-          const latestIntegrityOnHead = postSweepState.integrityRuns.filter((i) => i.headSha === headSha).at(-1);
-          const resumedIntegrityLimitAfterFailure =
-            latestIntegrityOnHead !== undefined &&
-            latestIntegrityOnHead.status === "changes_required" &&
-            postSweepState.stopResumptions.some(
-              (r) => r.stage === "integrity" && r.recordedSeq > latestIntegrityOnHead.recordedSeq,
-            );
-          const existingIntegrityFailedCount = postSweepState.integrityRuns.filter(
-            (i) => i.status === "changes_required",
-          ).length;
-          if (resumedIntegrityLimitAfterFailure && existingIntegrityFailedCount <= maxIntegrityFixRounds) {
-            const blocking = latestIntegrityOnHead.rulings.filter(
-              (r) => r.ruling === "REPLACE" || r.ruling === "REVERT",
-            );
+        const integrityCheck: VerificationCheck = {
+          id: "integrity",
+          maxFixRounds: maxIntegrityFixRounds,
+          passedOnHead: (s, sha) =>
+            s.integrityRuns.some((i) => i.headSha === sha && (i.status === "clean" || i.status === "passed"))
+              ? { headSha: sha }
+              : undefined,
+          resumedLimitFix: (s, sha) => {
+            const latest = s.integrityRuns.filter((i) => i.headSha === sha).at(-1);
+            if (!latest || latest.status !== "changes_required" || !hasResumedAfterSeq(s, "integrity", latest.recordedSeq)) {
+              return undefined;
+            }
+            const blocking = latest.rulings.filter((r) => r.ruling === "REPLACE" || r.ruling === "REVERT");
             const resumedTriggeredCats = [
-              ...new Set(
-                blocking
-                  .map((b) => b.category)
-                  .filter((c): c is string => Boolean(c && postSweepState.generalRuleCategories.includes(c))),
-              ),
+              ...new Set(blocking.map((b) => b.category).filter((c): c is string => Boolean(c && s.generalRuleCategories.includes(c)))),
             ];
             const resumedGeneralRule =
-              resumedTriggeredCats.length > 0
-                ? `\n\n${buildGeneralRuleBuilderInstruction(resumedTriggeredCats)}`
-                : "";
-            const fixed = await executeDurableFix({
-              stage: "integrity",
-              attempt: existingIntegrityFailedCount,
-              headSha,
-              branch,
-              baseBranch,
-              feedback: `Test-integrity rulings require changes on commit ${headSha}:\n${blocking.map((b) => `- ${b.flagId} ${b.ruling}${b.rule ? ` ${b.rule}` : ""}${b.category ? ` (category=${b.category})` : ""}: ${b.reason}${b.alternative ? ` Alternative: ${b.alternative}` : ""}`).join("\n")}${resumedGeneralRule}`,
-            });
-            headSha = fixed.newHeadSha;
-            if (fixed.claims) claims = fixed.claims;
-            return { ok: true, restart: true };
-          }
+              resumedTriggeredCats.length > 0 ? `\n\n${buildGeneralRuleBuilderInstruction(resumedTriggeredCats)}` : "";
+            return {
+              attempt: s.integrityRuns.filter((i) => i.status === "changes_required").length,
+              feedback: `Test-integrity rulings require changes on commit ${sha}:\n${blocking.map((b) => `- ${b.flagId} ${b.ruling}${b.rule ? ` ${b.rule}` : ""}${b.category ? ` (category=${b.category})` : ""}: ${b.reason}${b.alternative ? ` Alternative: ${b.alternative}` : ""}`).join("\n")}${resumedGeneralRule}`,
+            };
+          },
+          run: async (postSweepState): Promise<CheckRunOutcome> => {
           const attempt = postSweepState.integrityRuns.length + 1;
           const integrityDiffBase =
             (postSweepState.mergeBaseUpdateCount ?? 0) > 0
@@ -3817,41 +3654,41 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                 const failedCount = replayJournal(runPaths.journalPath).state.integrityRuns.filter(
                   (i) => i.status === "changes_required",
                 ).length;
-                if (failedCount > maxIntegrityFixRounds) {
-                  return stopCycle(
-                      "integrity",
-                      "integrity_fix_limit_reached",
-                      `Test-integrity judge ruled REPLACE/REVERT on head ${headSha.slice(0, 12)} after ${failedCount} attempt(s): ${blocking.map((b) => `${b.flagId}=${b.ruling}`).join(", ")}. Resume with \`fullsend resume ${runId} --extend-limit <N>\` or \`--answer "<guidance>"\`.`,
-                      { headSha, blockingRulings: blocking },
-                    );
-                }
                 const integrityGeneralRule =
                   integrityCategoryPolicy.newlyTriggered.length > 0
                     ? `\n\n${buildGeneralRuleBuilderInstruction(integrityCategoryPolicy.newlyTriggered.map((t) => t.category))}`
                     : "";
-                const fixed = await executeDurableFix({
-                  stage: "integrity",
-                  attempt: failedCount,
-                  headSha,
-                  branch,
-                  baseBranch,
-                  feedback: `Test-integrity rulings require changes on commit ${headSha}:\n${blocking.map((b) => `- ${b.flagId} ${b.ruling}${b.rule ? ` ${b.rule}` : ""} (category=${b.category}): ${b.reason}${b.alternative ? ` Alternative: ${b.alternative}` : ""}`).join("\n")}${integrityGeneralRule}`,
-                });
-                headSha = fixed.newHeadSha;
-                if (fixed.claims) claims = fixed.claims;
-                return { ok: true, restart: true };
+                return {
+                  kind: "failed",
+                  failure: {
+                    failedCount,
+                    limitQuestion: `Test-integrity judge ruled REPLACE/REVERT on head ${headSha.slice(0, 12)} after ${failedCount} attempt(s): ${blocking.map((b) => `${b.flagId}=${b.ruling}`).join(", ")}. ${resumeHint}`,
+                    limitExtra: { headSha, blockingRulings: blocking },
+                    fix: {
+                      attempt: failedCount,
+                      feedback: `Test-integrity rulings require changes on commit ${headSha}:\n${blocking.map((b) => `- ${b.flagId} ${b.ruling}${b.rule ? ` ${b.rule}` : ""} (category=${b.category}): ${b.reason}${b.alternative ? ` Alternative: ${b.alternative}` : ""}`).join("\n")}${integrityGeneralRule}`,
+                    },
+                  },
+                };
               }
             }
           }
-          if (!postSweepState.completedStages.includes("integrity")) {
-            append("transition_completed", "integrity", `${runId}:integrity:completed`, { headSha });
+          return { kind: "passed", completedPayload: { headSha } };
+          },
+        };
+
+        let restarted = false;
+        for (const check of [proofCheck, gradeCheck, sweepCheck, integrityCheck]) {
+          const step = await runVerificationCheck(check, headSha, checkHost);
+          if (!step.ok) return step;
+          if (step.restart) {
+            headSha = step.newHeadSha!;
+            if (step.claims) claims = step.claims;
+            restarted = true;
+            break;
           }
-          await checkpoint("after_stage:integrity");
         }
-        return { ok: true };
-        });
-        if (!integrityStep.ok) return integrityStep;
-        if (integrityStep.restart) continue;
+        if (restarted) continue;
 
         return { ok: true, headSha, claims };
       }
@@ -5095,30 +4932,28 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
             return { ok: true };
           }
 
-          if (ciFixAttempts > maxCiFixRounds) {
-            return stopCycle(
-                "ci_wait",
-                "ci_fix_limit_reached",
-                `CI checks failed on PR #${prInfo.number} (${prInfo.url}) on head ${headSha.slice(0, 12)} after ${maxCiFixRounds} fix round(s): ${(failingChecksForFix ?? []).join(", ") || summaryForFix || "unknown failure"}. Leaving PR open (not merged).`,
-                {
-                  prNumber: prInfo.number,
-                  prUrl: prInfo.url,
-                  headSha,
-                  failingChecks: failingChecksForFix ?? [],
-                },
-              );
-          }
-
-          const fixed = await executeDurableFix({
-            stage: "ci_wait",
-            attempt: ciFixAttempts,
-            headSha,
-            branch,
-            baseBranch,
-            failingChecks: failingChecksForFix ?? [],
-            feedback: `CI failed on PR #${prInfo.number} (head ${headSha}): ${summaryForFix ?? "CI failure"}`,
-          });
-          const recheck = await runVerificationCycle(fixed.newHeadSha, branch, baseBranch, fixed.claims ?? claims);
+          const ciHandled = await applyCheckFailure(
+            "ci_wait",
+            maxCiFixRounds,
+            {
+              failedCount: ciFixAttempts,
+              stopReason: "ci_fix_limit_reached",
+              limitQuestion: `CI checks failed on PR #${prInfo.number} (${prInfo.url}) on head ${headSha.slice(0, 12)} after ${maxCiFixRounds} fix round(s): ${(failingChecksForFix ?? []).join(", ") || summaryForFix || "unknown failure"}. Leaving PR open (not merged).`,
+              limitExtra: { prNumber: prInfo.number, prUrl: prInfo.url, headSha, failingChecks: failingChecksForFix ?? [] },
+              fix: {
+                attempt: ciFixAttempts,
+                failingChecks: failingChecksForFix ?? [],
+                feedback: `CI failed on PR #${prInfo.number} (head ${headSha}): ${summaryForFix ?? "CI failure"}`,
+              },
+            },
+            {
+              stopCycle,
+              dispatchFix: (stage, fix) =>
+                executeDurableFix({ stage, attempt: fix.attempt, headSha, branch, baseBranch, failingChecks: fix.failingChecks, feedback: fix.feedback }),
+            },
+          );
+          if (!ciHandled.ok) return ciHandled;
+          const recheck = await runVerificationCycle(ciHandled.newHeadSha, branch, baseBranch, ciHandled.claims ?? claims);
           if (!recheck.ok) {
             return { ok: false, stoppedState: recheck.stoppedState };
           }
