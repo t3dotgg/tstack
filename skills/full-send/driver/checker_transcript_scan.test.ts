@@ -61,9 +61,12 @@ describe("Fix E (R-P4): checker transcript forbidden-tool scan", () => {
         text: '{"toolName":"t3_thread_launch","args":{"title":"sneaky"}}',
         position: 6,
       },
+      { id: "f-7", type: "subagent", name: "codebase-researcher", position: 7 },
+      { id: "f-8", type: "mcp_tool_call", toolName: "update_scheduled_task", position: 8 },
+      { id: "f-9", type: "mcp_tool_call", toolName: "watch_pull_request", position: 9 },
     ]);
     expect(hits.ok).toBe(false);
-    expect(hits.scannedItems).toBe(6);
+    expect(hits.scannedItems).toBe(9);
     expect(hits.violations.map((h) => ({ itemId: h.itemId, toolName: h.toolName }))).toEqual([
       { itemId: "f-1", toolName: "pull_request_merge" },
       { itemId: "f-2", toolName: "t3_thread_send" },
@@ -71,6 +74,9 @@ describe("Fix E (R-P4): checker transcript forbidden-tool scan", () => {
       { itemId: "f-4", toolName: "pull_request_create" },
       { itemId: "f-5", toolName: "send_to_user" },
       { itemId: "f-6", toolName: "t3_thread_launch" },
+      { itemId: "f-7", toolName: "subagent" },
+      { itemId: "f-8", toolName: "update_scheduled_task" },
+      { itemId: "f-9", toolName: "watch_pull_request" },
     ]);
   });
 
@@ -263,7 +269,13 @@ describe("Fix E (R-P4): checker transcript forbidden-tool scan", () => {
         );
         expect(pagedErr).toBeInstanceOf(CheckerForbiddenToolError);
         expect(pagedErr!.violations.map((v) => v.toolName)).toEqual(["t3_thread_send"]);
-        expect(s.calls("t3_thread_read").filter((c) => c.args.view === "activity").length).toBeGreaterThanOrEqual(3);
+        const pagedThread = s.fakeT3.launchedThreads.find((t) => t.title.includes("fixe-paged"))!;
+        expect(
+          s
+            .calls("t3_thread_read")
+            .filter((c) => c.args.threadId === pagedThread.threadId && c.args.view === "activity")
+            .map((c) => c.args.afterPosition),
+        ).toEqual([-1, 1, 3, 5]);
 
         // Case 2: truncated JSON dynamic_tool text where toolName appears past the 64-char truncation cut.
         const truncBrief = s.brief("fixe-truncated-json");
@@ -317,8 +329,11 @@ describe("Fix E (R-P4): checker transcript forbidden-tool scan", () => {
         const failClosedErr = await catchError<Error>(() =>
           s.runChecker(failClosedBrief, { client: failClosedClient, clientRequestId: failClosedCid }),
         );
+        const failClosedThread = s.fakeT3.launchedThreads.find((t) => t.title.includes("fixe-fail-closed"))!;
         expect(failClosedErr).toBeInstanceOf(Error);
-        expect(failClosedErr!.message).toContain("truncated");
+        expect(failClosedErr!.message).toBe(
+          `Unable to recover toolName from truncated mcp_tool_call activity item 'opaque-tool-1' on checker 'reviewer' thread '${failClosedThread.threadId}'; failing closed.`,
+        );
         expect(s.checkerRecord(failClosedCid)?.status).not.toBe("completed");
       },
     );
@@ -359,6 +374,34 @@ describe("Fix E (R-P4): checker transcript forbidden-tool scan", () => {
       expect(err!.violations.map((v) => v.toolName)).toEqual(["pull_request_create"]);
       expect(s.checkerRecord(cid)?.transcriptScanned).toBe(true);
       expect(s.checkerRecord(cid)?.transcriptScanOk).toBe(false);
+
+      // An already-fetched forbidden tool while the thread still has a pending approval MUST produce
+      // CheckerForbiddenToolError + checker_transcript_scanned(ok: false), never discard it as stalled_on_approval.
+      const activeBrief = s.brief("fixe-hit-while-pending");
+      const activeCid = s.cid("fixe-hit-while-pending");
+      s.fakeT3.injectFault("t3_thread_launch", {
+        kind: "activity_submissions",
+        remaining: 5,
+        match: (args) => String(args.title ?? "").includes("fixe-hit-while-pending"),
+        submissions: [{ status: "completed", output: s.approveOut }],
+        extraActivityItems: [{ id: "pending-bad-1", type: "mcp_tool_call", toolName: "delegate_task", position: 1 }],
+      });
+      const pendingClient = wrapClient(s.client, async (name, args, next) => {
+        const thread = s.threadById(args.threadId);
+        if (name === "t3_thread_wait" && thread?.title.includes("fixe-hit-while-pending")) {
+          const res = await next();
+          s.fakeT3.setThreadState(thread.threadId, { status: "waiting", pendingRequestCount: 1 });
+          return res;
+        }
+        return next();
+      });
+      const activeErr = await catchError<CheckerForbiddenToolError>(() =>
+        s.runChecker(activeBrief, { client: pendingClient, clientRequestId: activeCid }),
+      );
+      expect(activeErr).toBeInstanceOf(CheckerForbiddenToolError);
+      expect(activeErr!.violations.map((v) => v.toolName)).toEqual(["delegate_task"]);
+      expect(s.checkerRecord(activeCid)?.transcriptScanned).toBe(true);
+      expect(s.checkerRecord(activeCid)?.transcriptScanOk).toBe(false);
     });
   });
 

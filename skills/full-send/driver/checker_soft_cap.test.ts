@@ -45,9 +45,8 @@ describe("R-P23: one submit-now turn at the soft cap before any checker cap inte
       expect(res.clientRequestId).toBe(cid);
       expect(s.fakeT3.interruptedThreads).toHaveLength(0);
       expect(s.fakeT3.launchedThreads.filter((t) => t.title.includes("rp23-answers"))).toHaveLength(1);
-      // No-progress cap 60ms: the steer goes at the 45ms soft cap, before the hard cap.
-      expect(steeredAtMs).toBeGreaterThanOrEqual(10_045);
-      expect(steeredAtMs).toBeLessThan(10_060);
+      // No-progress cap 60ms: the steer goes at the exact 45ms soft cap, before the hard cap.
+      expect(steeredAtMs).toBe(10_045);
       const rec = s.checkerRecord(cid)!;
       expect(rec.status).toBe("completed");
       expect(rec.softCapRequested).toBe(true);
@@ -55,8 +54,9 @@ describe("R-P23: one submit-now turn at the soft cap before any checker cap inte
         { threadId: rec.threadId!, message: CHECKER_SOFT_CAP_PROMPT, clientRequestId: `${cid}:soft-cap` },
       ]);
       const journaled = softCapEntries(s.run.journalPath, cid);
-      expect(journaled.length).toBeGreaterThanOrEqual(1);
+      expect(journaled).toHaveLength(2);
       expect(journaled[0]).toMatchObject({ softCapKind: "no_progress", softCapMs: 45, hardCapMs: 60, attempt: 1 });
+      expect(journaled[1]).toMatchObject({ softCapKind: "no_progress", softCapMs: 45, hardCapMs: 60, attempt: 1 });
     });
   });
 
@@ -64,10 +64,12 @@ describe("R-P23: one submit-now turn at the soft cap before any checker cap inte
     await withCheckerScenario(OPTS, async (s) => {
       const clock = createVirtualClock(10_000);
       const interruptTimes: number[] = [];
+      let steeredAtMs: number | undefined;
       const brief = s.brief("rp23-ignores");
       const cid = s.cid("rp23-ignores");
       s.injectWaitTimeout("rp23-ignores");
       const client = wrapClient(s.client, (name, args, next) => {
+        if (name === "t3_thread_send" && args.mode === "steer") steeredAtMs = clock.now();
         if (name === "t3_thread_wait") clock.advance(Number(args.timeoutMs ?? 25));
         if (name === "t3_thread_interrupt") interruptTimes.push(clock.now());
         return next();
@@ -76,6 +78,7 @@ describe("R-P23: one submit-now turn at the soft cap before any checker cap inte
       const res = await s.runChecker(brief, capRunOpts(clock, { client, clientRequestId: cid }));
       expect(res.output).toEqual(s.approveOut);
       expect(res.clientRequestId).toBe(`${cid}:cap-retry-2`);
+      expect(steeredAtMs).toBe(10_045);
       expect(interruptTimes).toEqual([10_060]);
       const rec1 = s.checkerRecord(cid)!;
       expect(rec1.status).toBe("capped");
@@ -86,6 +89,33 @@ describe("R-P23: one submit-now turn at the soft cap before any checker cap inte
       // Exactly one submit-now turn on attempt 1, sent before the interrupt.
       expect(s.fakeT3.steeredMessages.filter((m) => m.threadId === rec1.threadId)).toHaveLength(1);
       expect(softCapEntries(s.run.journalPath, cid)[0]).toMatchObject({ softCapKind: "no_progress", softCapMs: 45 });
+
+      // A slow steer that crosses the 60ms hard no-progress deadline must interrupt immediately without extra wait polls.
+      const slowClock = createVirtualClock(30_000);
+      const slowInterruptTimes: number[] = [];
+      let postSteerWaits = 0;
+      let slowSteered = false;
+      const slowBrief = s.brief("rp23-slow-steer");
+      const slowCid = s.cid("rp23-slow-steer");
+      s.injectWaitTimeout("rp23-slow-steer");
+      const slowClient = wrapClient(s.client, async (name, args, next) => {
+        const thread = s.threadById(args.threadId);
+        const isAttempt1 = Boolean(thread?.title.includes("rp23-slow-steer") && !thread.title.endsWith("-a2"));
+        if (name === "t3_thread_send" && args.mode === "steer" && isAttempt1) {
+          slowSteered = true;
+          slowClock.advance(25); // 30_045 -> 30_070 (crosses 30_060 hard no-progress cap)
+        }
+        if (name === "t3_thread_wait" && isAttempt1) {
+          if (slowSteered) postSteerWaits += 1;
+          slowClock.advance(Number(args.timeoutMs ?? 25));
+        }
+        if (name === "t3_thread_interrupt" && isAttempt1) slowInterruptTimes.push(slowClock.now());
+        return next();
+      });
+      const slowRes = await s.runChecker(slowBrief, capRunOpts(slowClock, { client: slowClient, clientRequestId: slowCid }));
+      expect(slowRes.clientRequestId).toBe(`${slowCid}:cap-retry-2`);
+      expect(postSteerWaits).toBe(0);
+      expect(slowInterruptTimes).toEqual([30_070]);
     });
   });
 
@@ -122,8 +152,7 @@ describe("R-P23: one submit-now turn at the soft cap before any checker cap inte
       );
       expect(res.clientRequestId).toBe(cid);
       expect(s.fakeT3.interruptedThreads).toHaveLength(0);
-      expect(steeredAtMs).toBeGreaterThanOrEqual(20_100);
-      expect(steeredAtMs).toBeLessThan(20_300);
+      expect(steeredAtMs).toBe(20_100);
       expect(softCapEntries(s.run.journalPath, cid)[0]).toMatchObject({
         softCapKind: "wall_timeout",
         softCapMs: 100,

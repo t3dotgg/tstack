@@ -93,15 +93,28 @@ export const FORBIDDEN_CHECKER_TOOLS: ReadonlySet<string> = new Set([
   "t3_thread_transfer",
   "t3_thread_organize",
   "t3_thread_configure",
+  "t3_thread_archive",
+  "t3_thread_delete",
+  "t3_queue",
+  "t3_pending_request",
   "t3_workflow_stop",
   "t3_project_create",
   "t3_project_update",
   "t3_project_delete",
   "t3_project_clone",
   "t3_worktree_handoff",
+  "t3_environment_link",
+  "t3_environment_unlink",
+  "t3_environment_preferences_update",
+  "t3_theme_set",
+  "t3_attachment_prepare_upload",
+  "t3_attachment_discard",
+  "schedule",
   "schedule_task",
+  "update_scheduled_task",
   "delete_scheduled_task",
   "run_scheduled_task_now",
+  "subagent",
   "invoke_subagent",
   "define_subagent",
   "manage_subagents",
@@ -112,12 +125,17 @@ export const FORBIDDEN_CHECKER_TOOLS: ReadonlySet<string> = new Set([
   "t3_thread_send_attachments",
   "send_message",
   "send_to_user",
+  "request_secret",
+  "request_picks",
   // PR, merge, CI-trigger, and issue write tools
   "pull_request_create",
   "pull_request_update",
   "pull_request_respond",
   "pull_request_review",
   "pull_request_merge",
+  "watch_pull_request",
+  "unwatch_pull_request",
+  "write_pull_request_guides",
   "link_pull_request",
   "link_pull_requests",
   "unlink_pull_request",
@@ -134,6 +152,7 @@ const MCP_SINGLE_UNDERSCORE_PREFIX_RE = /^mcp_[a-z0-9-]+_/i;
 const MCP_DOUBLE_UNDERSCORE_WIRE_RE = /^mcp__([a-z0-9_-]+)__(.+)$/i;
 const DOT_QUALIFIED_WIRE_TOOL_RE = /^([a-z0-9_-]+)\.([a-z0-9_]+)$/i;
 const INGESTION_TOOL_CALL_TYPES = new Set(["dynamic_tool", "mcp_tool_call", "tool_call", "tool_use"]);
+const FORBIDDEN_ACTIVITY_ITEM_TYPES = new Set(["subagent", "subagent_invocation", "subagent_call", "agent_delegation"]);
 
 const ACTIVE_RUN_STATUSES = new Set(["preparing", "queued", "starting", "running", "waiting"]);
 const TERMINAL_THREAD_STATUSES = new Set(["idle", "completed", "failed", "interrupted", "cancelled", "canceled"]);
@@ -364,22 +383,25 @@ export function scanCheckerActivityForForbiddenTools(
     const rec = asPlainRecord(item);
     if (!rec) continue;
     let rawName = extractRawToolNameFromItem(rec);
-    if (rawName === null) {
-      const itemType = typeof rec.type === "string" ? rec.type.trim().toLowerCase() : "";
-      if (INGESTION_TOOL_CALL_TYPES.has(itemType) && typeof rec.text === "string") {
-        rawName = extractToolNameFromJsonPrefix(rec.text);
-      }
+    const itemType = typeof rec.type === "string" ? rec.type.trim().toLowerCase() : "";
+    if (rawName === null && INGESTION_TOOL_CALL_TYPES.has(itemType) && typeof rec.text === "string") {
+      rawName = extractToolNameFromJsonPrefix(rec.text);
     }
-    if (rawName === null) continue;
-    const normalized = canonicalToolName(rawName);
-    if (FORBIDDEN_CHECKER_TOOLS.has(normalized)) {
+    const normalized = rawName !== null ? canonicalToolName(rawName) : null;
+    const matchedTool =
+      normalized !== null && FORBIDDEN_CHECKER_TOOLS.has(normalized)
+        ? normalized
+        : FORBIDDEN_ACTIVITY_ITEM_TYPES.has(itemType)
+          ? "subagent"
+          : null;
+    if (matchedTool !== null) {
       const itemId =
         typeof rec.itemId === "string" && rec.itemId.length > 0
           ? rec.itemId
           : typeof rec.id === "string" && rec.id.length > 0
             ? rec.id
             : null;
-      violations.push({ toolName: normalized, itemId });
+      violations.push({ toolName: matchedTool, itemId });
     }
   }
   return {
@@ -653,6 +675,11 @@ export async function readCheckerActivityTranscript(
 
   while (true) {
     const { items, firstPageInspection, lastPageInspection } = await readAllPages();
+    // Fix E: Never discard an already-fetched forbidden-tool violation behind a quiescence wait
+    // or pending approval stall; return immediately so checker_transcript_scanned(ok: false) is persisted.
+    if (!scanCheckerActivityForForbiddenTools(items).ok) {
+      return items;
+    }
     const firstState = classifyInspectionIdleState(firstPageInspection);
     const lastState = classifyInspectionIdleState(lastPageInspection);
 

@@ -2752,11 +2752,47 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
     existingLoop && existingLoop.rounds.length > 0
       ? Math.max(existingLoop.hardCapRounds ?? maxRounds, maxRounds)
       : Math.max(REVIEW_PROGRESS_HARD_CAP_ROUNDS, maxRounds);
+  const effectiveFindingsForRound = (
+    state: ReplayedRunState | undefined,
+    r: ReviewRoundRecord,
+  ): ReadonlyArray<ReviewerFinding> => {
+    const raw = r.findings ?? [];
+    if (!state || raw.length === 0) return raw;
+    const downgradedIds = new Set<string>();
+    for (const dg of state.downgradedFindings) {
+      if (dg.round === r.round) downgradedIds.add(dg.findingId);
+    }
+    const dismissedIds = new Set<string>();
+    const dismissedKeys = new Set<string>();
+    for (const ar of state.arbiterRulings) {
+      if (ar.ruling === "dismiss" || ar.agreesWith === "builder") {
+        if (ar.round === r.round) dismissedIds.add(ar.findingId);
+        if (ar.round <= r.round) dismissedKeys.add(ar.findingKey);
+      }
+    }
+    for (const sd of state.settledDismissals) {
+      if (sd.round === r.round) dismissedIds.add(sd.findingId);
+      if (sd.round <= r.round) dismissedKeys.add(sd.findingKey);
+    }
+    for (const dm of state.decisionsMade) {
+      if (dm.agreesWith === "builder") {
+        if (dm.round === r.round) dismissedIds.add(dm.findingId);
+        if (dm.round <= r.round) dismissedKeys.add(dm.findingKey);
+      }
+    }
+    return raw
+      .filter((f) => !dismissedIds.has(f.id) && !dismissedKeys.has(computeFindingKey(f)))
+      .map((f) => (downgradedIds.has(f.id) ? { ...f, severity: "nit" as const } : f));
+  };
+
   const limitReached = (round: number): boolean => {
-    const rounds = replayJournalIfPresent(journalPath)?.reviewLoop?.rounds ?? [];
+    const state = replayJournalIfPresent(journalPath);
+    const rounds = state?.reviewLoop?.rounds ?? [];
     const findingsByRound = new Map<number, ReadonlyArray<ReviewerFinding>>();
     for (const r of rounds) {
-      if (r.status === "completed" && r.findings) findingsByRound.set(r.round, r.findings);
+      if (r.status === "completed" && r.findings) {
+        findingsByRound.set(r.round, effectiveFindingsForRound(state, r));
+      }
     }
     return reviewRoundLimitReached({ round, baseMaxRounds: maxRounds, hardCapRounds, findingsByRound });
   };
@@ -3769,10 +3805,11 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
     if (!params.onFix) {
       throw new Error(`Review round ${round} requires fixes, but no onFix handler was provided.`);
     }
-    const earlierFindings = (replayJournalIfPresent(journalPath)?.reviewLoop?.rounds ?? [])
+    const preFixState = replayJournalIfPresent(journalPath);
+    const earlierFindings = (preFixState?.reviewLoop?.rounds ?? [])
       .filter((r) => r.round < round && r.status === "completed")
       .flatMap((r) =>
-        (r.findings ?? [])
+        effectiveFindingsForRound(preFixState, r)
           .filter((f) => f.in_scope !== false && f.severity !== "nit")
           .map((finding) => ({ round: r.round, finding })),
       );
