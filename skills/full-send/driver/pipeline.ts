@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve as resolvePath } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,14 +11,18 @@ import {
   writeSharedContractBrief,
 } from "./brief.ts";
 import {
-  CheckerCapCleanupError,
-  CheckerNoOutputError,
-  CheckerRunawayError,
   createIsolatedCheckout,
   reconcileAllPendingCappedCheckers,
   runChecker,
 } from "./checker.ts";
 import { isRecord, omitUndefined, readInt, readNumber, readString, readStringArray, readTrimmed } from "./codec.ts";
+import {
+  errorToStop,
+  evaluateStopResume,
+  isTransientStopReason,
+  StageScopedError,
+  type StopOutcome,
+} from "./stop.ts";
 import {
   createAndVerifyIssue,
   type DriverOptions,
@@ -196,6 +200,13 @@ export class BuilderInvalidOutputError extends Error {
     this.lastError = params.lastError;
     this.firstError = params.firstError;
     this.question = params.question;
+  }
+
+  toStopOutcome(): StopOutcome {
+    return {
+      stage: this.stage, stopReason: "builder_no_output", question: this.question,
+      extra: omitUndefined({ threadId: this.threadId, firstThreadId: this.firstThreadId, lastError: this.lastError, firstError: this.firstError || undefined }),
+    };
   }
 }
 
@@ -1963,44 +1974,6 @@ class CheckpointCrashError extends Error {
 
 export { PipelineInvariantError };
 
-const AUTO_RESUMABLE_STOP_REASONS = new Set([
-  "stalled_on_approval",
-  "wait_timeout",
-  "checker_runaway",
-  "checker_no_output",
-  "builder_no_output",
-  "checker_cleanup_uncertain",
-  "approval_required",
-  "merge_checks_not_ready",
-  "merge_precheck_refused",
-  "merge_blocked_reviews",
-  "merge_unresolved_threads",
-  "merge_method_not_allowed",
-  "merge_base_update_required",
-  "token_expired",
-  "ci_wait_timeout",
-  "github_api_error",
-  "key_oracle_protocol_failed",
-  "unclassified_stage_error",
-]);
-
-const LIMIT_STOP_REASONS = new Set([
-  "proof_fix_limit_reached",
-  "grade_fix_limit_reached",
-  "sweep_fix_limit_reached",
-  "integrity_fix_limit_reached",
-  "review_round_limit_reached",
-  "ci_fix_limit_reached",
-]);
-
-const AMBIGUITY_STOP_REASONS = new Set([
-  "key_spec_ambiguous",
-  "key_writer_disagreement",
-  "key_oracle_ambiguous",
-  "ambiguous_requires_owner",
-  "no_fixes_for_changes_verdict",
-]);
-
 function hasGradeConfigValue(gc?: GradeConfigRecord): boolean {
   if (!gc) return false;
   return Boolean(
@@ -2050,30 +2023,24 @@ function validateResumeInput(input?: ResumeInput): ResumeInput | undefined {
     if (gc.inputsPath?.trim() && gc.inputGen?.trim()) {
       throw new Error("Pass either --grade-inputs or --grade-input-gen, not both.");
     }
-    gradeConfig = {
-      ...(gc.mode ? { mode: gc.mode } : {}),
-      ...(gc.runnerCommand?.trim() ? { runnerCommand: gc.runnerCommand.trim() } : {}),
-      ...(gc.baseRunnerCommand?.trim() ? { baseRunnerCommand: gc.baseRunnerCommand.trim() } : {}),
-      ...(gc.inputsPath?.trim() ? { inputsPath: gc.inputsPath.trim() } : {}),
-      ...(gc.inputGen?.trim() ? { inputGen: gc.inputGen.trim() } : {}),
-    };
+    gradeConfig = omitUndefined({
+      mode: gc.mode,
+      runnerCommand: readTrimmed(gc.runnerCommand),
+      baseRunnerCommand: readTrimmed(gc.baseRunnerCommand),
+      inputsPath: readTrimmed(gc.inputsPath),
+      inputGen: readTrimmed(gc.inputGen),
+    });
   }
   let sweepConfig: SweepConfigRecord | undefined;
   if (input.sweepConfig) {
-    const dir = input.sweepConfig.dir?.trim();
-    const newCmd = input.sweepConfig.newCmd?.trim();
+    const dir = readTrimmed(input.sweepConfig.dir);
+    const newCmd = readTrimmed(input.sweepConfig.newCmd);
     if (!dir || !newCmd) {
       throw new Error("Options --sweep-dir and --sweep-new-cmd must both be non-empty.");
     }
     sweepConfig = { dir, newCmd };
   }
-  return {
-    ...(answer ? { answer } : {}),
-    ...(extraRounds !== undefined ? { extraRounds } : {}),
-    ...(proofCommands ? { proofCommands } : {}),
-    ...(gradeConfig ? { gradeConfig } : {}),
-    ...(sweepConfig ? { sweepConfig } : {}),
-  };
+  return omitUndefined({ answer: answer || undefined, extraRounds, proofCommands, gradeConfig, sweepConfig });
 }
 
 function applyStopResumptionInLock(
@@ -2092,78 +2059,26 @@ function applyStopResumptionInLock(
     return { canResume: state.status !== "completed", state };
   }
   const stop = state.runStopped;
-  if (!stop) {
-    return { canResume: false, state };
-  }
-  const reason = stop.stopReason;
-  const stage = stop.stage;
-  const hasAnswer = Boolean(input?.answer);
-  const hasExtraRounds = Boolean(input?.extraRounds && input.extraRounds >= 1);
-  const hasProofCfg = Boolean(input?.proofCommands && input.proofCommands.length > 0);
-  const hasGradeCfg = Boolean(input?.gradeConfig);
-  const hasSweepCfg = Boolean(input?.sweepConfig);
-  const hasAnyInput = Boolean(input);
-
-  let canResume = false;
-  let grantedExtraRounds = input?.extraRounds;
-
-  if (AUTO_RESUMABLE_STOP_REASONS.has(reason)) {
-    canResume = true;
-  } else if (reason === "proof_command_required") {
-    canResume = hasProofCfg;
-    if (canResume) {
-      grantedExtraRounds = Math.max(grantedExtraRounds ?? 0, 1);
-    }
-  } else if (reason === "grade_config_required") {
-    canResume = hasGradeCfg || hasAnswer;
-  } else if (reason === "sweep_adapter_required") {
-    canResume = hasSweepCfg;
-    if (canResume) {
-      grantedExtraRounds = Math.max(grantedExtraRounds ?? 0, 1);
-    }
-  } else if (LIMIT_STOP_REASONS.has(reason)) {
-    canResume = hasExtraRounds || hasAnswer;
-    if (canResume && !grantedExtraRounds) {
-      grantedExtraRounds = 1;
-    }
-  } else if (reason === "fix_proof_failed") {
-    canResume = hasAnyInput;
-  } else if (AMBIGUITY_STOP_REASONS.has(reason)) {
-    canResume = hasAnswer;
-  } else {
-    // General fallback: any stop reason not listed above can be resumed by providing an answer, limit extension, or config update.
-    canResume = hasAnyInput;
-  }
-
-  if (!canResume) {
-    return { canResume: false, state };
-  }
-
-  // Ensure a resumed review stop at or beyond maxRounds has room for at least one follow-up review round.
-  if (stage === "review" && !AUTO_RESUMABLE_STOP_REASONS.has(reason)) {
-    const usedRounds = state.reviewLoop?.rounds.length ?? 0;
-    const currentMax = state.reviewLoop?.maxRounds ?? DEFAULT_REVIEWER_MAX_ROUNDS;
-    if (usedRounds >= currentMax && !grantedExtraRounds) {
-      grantedExtraRounds = 1;
-    }
-  }
-
+  if (!stop) return { canResume: false, state };
+  const decision = evaluateStopResume(stop, input, state.reviewLoop, DEFAULT_REVIEWER_MAX_ROUNDS);
+  if (!decision.canResume) return { canResume: false, state };
   const answerSha256 = input?.answer ? sha256Bytes(Buffer.from(input.answer, "utf8")) : undefined;
   appendJournalEvent(journalPath, {
     runId,
     type: "stop_resumed",
-    stage,
+    stage: stop.stage,
     transitionId: `${runId}:stop-resumed:${stop.stoppedSeq}`,
     payload: {
       stopSeq: stop.stoppedSeq,
-      stopReason: reason,
-      ...(stop.checkerClientRequestId ? { checkerClientRequestId: stop.checkerClientRequestId } : {}),
-      ...(stop.exhaustedCycle !== undefined ? { exhaustedCycle: stop.exhaustedCycle } : {}),
-      ...(input?.answer ? { answer: input.answer, answerSha256 } : {}),
-      ...(grantedExtraRounds !== undefined ? { extraRounds: grantedExtraRounds } : {}),
-      ...(input?.proofCommands ? { proofCommands: input.proofCommands } : {}),
-      ...(input?.gradeConfig ? { gradeConfig: input.gradeConfig } : {}),
-      ...(input?.sweepConfig ? { sweepConfig: input.sweepConfig } : {}),
+      stopReason: stop.stopReason,
+      checkerClientRequestId: stop.checkerClientRequestId || undefined,
+      exhaustedCycle: stop.exhaustedCycle,
+      answer: input?.answer || undefined,
+      answerSha256: input?.answer ? answerSha256 : undefined,
+      extraRounds: decision.grantedExtraRounds,
+      proofCommands: input?.proofCommands,
+      gradeConfig: input?.gradeConfig,
+      sweepConfig: input?.sweepConfig,
     },
   });
   return { canResume: true, state: replayJournal(journalPath).state };
@@ -2441,13 +2356,24 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       append("run_stopped", stage, `${runId}:${stage}:stopped:${stopReason}`, {
         stopReason,
         question,
-        ...(current.pr ? { prNumber: current.pr.number, prUrl: current.pr.url } : {}),
-        ...(current.headSha ? { headSha: current.headSha } : {}),
+        prNumber: current.pr?.number,
+        prUrl: current.pr?.url,
+        headSha: current.headSha || undefined,
         ...extra,
       });
       emitReportMarker("stopped");
       return replayJournal(runPaths.journalPath).state;
     };
+
+    const stopCycle = (
+      stage: JournalStage,
+      stopReason: string,
+      question: string,
+      extra?: Partial<Omit<RunStoppedPayload, "stopReason" | "question">>,
+    ): { readonly ok: false; readonly stoppedState: ReplayedRunState } => ({
+      ok: false,
+      stoppedState: stopRun(stage, stopReason, question, extra),
+    });
 
     writeWorkerMeta(runPaths.workerMetaPath, { pid: process.pid, startedAt: new Date().toISOString() });
     append("worker_started", replay.state.currentStage, `${runId}:worker:${process.pid}`, {
@@ -2557,6 +2483,22 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
     const isReviewRoundPendingFix = (pf: PendingFixRecord): boolean =>
       pf.stage === "review" && pf.clientRequestId.includes(":fix:review:round-");
 
+    const inStage = async <T>(stage: JournalStage, fn: () => Promise<T>): Promise<T> => {
+      try {
+        return await fn();
+      } catch (err) {
+        if (
+          err instanceof CheckpointCrashError ||
+          err instanceof PipelineInvariantError ||
+          err instanceof ReviewFixVerificationStoppedError ||
+          err instanceof StageScopedError
+        ) {
+          throw err;
+        }
+        throw new StageScopedError(stage, err);
+      }
+    };
+
     const executeDurableFix = async (params: {
       readonly stage: PendingFixRecord["stage"];
       readonly attempt: number;
@@ -2575,8 +2517,9 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       readonly newHeadSha: string;
       readonly claims?: ReadonlyArray<string>;
       readonly unchanged?: boolean;
-    }> => {
-      const state = replayJournal(runPaths.journalPath).state;
+    }> =>
+      inStage(params.stage, async () => {
+        const state = replayJournal(runPaths.journalPath).state;
       const repoRoot = state.repoRoot!;
       const baseSha = params.baseShaOverride ?? state.baseSha!;
       const builderThreadId = state.build?.threadId;
@@ -2595,9 +2538,9 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           branch: params.branch,
           clientRequestId,
           feedback: params.feedback,
-          ...(params.failedRuleIds ? { failedRuleIds: params.failedRuleIds } : {}),
-          ...(params.failingChecks ? { failingChecks: params.failingChecks } : {}),
-          ...(builderThreadId ? { threadId: builderThreadId } : {}),
+          failedRuleIds: params.failedRuleIds,
+          failingChecks: params.failingChecks,
+          threadId: builderThreadId || undefined,
         });
       }
 
@@ -2639,10 +2582,10 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           append("pending_fix_progress", params.stage, `${runId}:fix:${params.stage}:${params.attempt}:progress`, {
             clientRequestId,
             threadId,
-            ...(threadRunId ? { threadRunId } : {}),
-            ...(recoveryPhase ? { recoveryPhase } : {}),
-            ...(firstThreadId ? { firstThreadId } : {}),
-            ...(firstError ? { firstError } : {}),
+            threadRunId: threadRunId || undefined,
+            recoveryPhase,
+            firstThreadId: firstThreadId || undefined,
+            firstError: firstError || undefined,
           });
         },
         feedback: params.feedback,
@@ -2662,33 +2605,19 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
 
       const effectiveBuilderThreadId = fixed.threadId ?? builderThreadId;
       append("pending_fix_completed", params.stage, `${runId}:fix:${params.stage}:${params.attempt}:done`, {
-        clientRequestId,
-        previousHeadSha: params.headSha,
-        newHeadSha: fixed.headSha,
-        ...(fixed.claims ? { claims: fixed.claims } : {}),
-        ...(fixed.gradeRunner ? { gradeRunner: fixed.gradeRunner } : {}),
+        clientRequestId, previousHeadSha: params.headSha, newHeadSha: fixed.headSha,
+        claims: fixed.claims, gradeRunner: fixed.gradeRunner,
       });
       append("build_completed", "build", `${runId}:build:fix-${params.stage}-${params.attempt}`, {
-        headSha: fixed.headSha,
-        branch: params.branch,
-        baseBranch: params.baseBranch,
-        ...(effectiveBuilderThreadId ? { threadId: effectiveBuilderThreadId } : {}),
-        ...(fixed.claims ? { claims: fixed.claims } : {}),
-        ...(fixed.gradeRunner ? { gradeRunner: fixed.gradeRunner } : {}),
+        headSha: fixed.headSha, branch: params.branch, baseBranch: params.baseBranch,
+        threadId: effectiveBuilderThreadId || undefined, claims: fixed.claims, gradeRunner: fixed.gradeRunner,
       });
       return { newHeadSha: fixed.headSha, claims: fixed.claims };
-    };
+      });
 
-    let currentStage: JournalStage = "intake";
-    // General rule: every stage helper enters via runInStage so normal returns always restore the caller's stage
-    // while thrown errors (ThreadStalledError, TokenExpiredError, etc.) keep currentStage pinned to the failing stage.
-    const runInStage = async <T>(stage: JournalStage, fn: () => Promise<T>): Promise<T> => {
-      const prev = currentStage;
-      currentStage = stage;
-      const result = await fn();
-      currentStage = prev;
-      return result;
-    };
+    type CycleStep =
+      | { readonly ok: true; readonly restart?: boolean }
+      | { readonly ok: false; readonly stoppedState: ReplayedRunState };
 
     const runVerificationCycle = async (
       initialHeadSha: string,
@@ -2698,10 +2627,9 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
     ): Promise<
       | { readonly ok: true; readonly headSha: string; readonly claims?: ReadonlyArray<string> }
       | { readonly ok: false; readonly stoppedState: ReplayedRunState }
-    > =>
-      runInStage(currentStage, async () => {
-        let headSha = initialHeadSha;
-        let claims = initialClaims;
+    > => {
+      let headSha = initialHeadSha;
+      let claims = initialClaims;
 
       while (true) {
         const state = replayJournal(runPaths.journalPath).state;
@@ -2715,7 +2643,6 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           !isReviewRoundPendingFix(state.pendingFix)
         ) {
           const pf = state.pendingFix;
-          currentStage = pf.stage;
           const resumed = await executeDurableFix({
             stage: pf.stage,
             attempt: pf.attempt,
@@ -2735,12 +2662,12 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         const repoRoot = state.repoRoot!;
         const baseSha = state.baseSha!;
         const requestSha256 = state.requestSha256!;
-        const { client, preflight } = await ensureMcp("proof");
+        const { client, preflight } = await inStage("proof", () => ensureMcp("proof"));
         const lock = preflight.lock!;
         const caps = preflight.capabilities!;
 
         // --- Stage: proof ---
-        currentStage = "proof";
+        const proofStep = await inStage("proof", async (): Promise<CycleStep> => {
         const passedProofOnHead = state.proofs.find((p) => p.headSha === headSha && p.passed);
         if (passedProofOnHead) {
           if (!state.completedStages.includes("proof")) {
@@ -2771,7 +2698,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
             });
             headSha = fixed.newHeadSha;
             if (fixed.claims) claims = fixed.claims;
-            continue;
+            return { ok: true, restart: true };
           }
           const attempt = state.proofs.length + 1;
           const proofOut = await proofRunner({
@@ -2793,27 +2720,21 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           });
           if (!proofOut.passed) {
             if (proofOut.needsConfig) {
-              return {
-                ok: false,
-                stoppedState: stopRun(
+              return stopCycle(
                   "proof",
                   "proof_command_required",
                   `No base-commit proof command was found at '${baseSha.slice(0, 12)}' (no scripts/check.py and no --proof-cmd provided). Resume with \`fullsend resume ${runId} --proof-cmd "<command>"\`.`,
                   { headSha },
-                ),
-              };
+                );
             }
             const failedCount = replayJournal(runPaths.journalPath).state.proofs.filter((p) => !p.passed).length;
             if (failedCount > maxProofFixRounds) {
-              return {
-                ok: false,
-                stoppedState: stopRun(
+              return stopCycle(
                   "proof",
                   "proof_fix_limit_reached",
                   `Proof failed on head ${headSha.slice(0, 12)} after ${failedCount} attempt(s) (limit ${maxProofFixRounds}): ${proofOut.failureReason ?? proofOut.summary}. Resume with \`fullsend resume ${runId} --extend-limit <N>\` or \`--answer "<guidance>"\`.`,
                   { headSha },
-                ),
-              };
+                );
             }
             const fixed = await executeDurableFix({
               stage: "proof",
@@ -2825,16 +2746,20 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
             });
             headSha = fixed.newHeadSha;
             if (fixed.claims) claims = fixed.claims;
-            continue;
+            return { ok: true, restart: true };
           }
           if (!state.completedStages.includes("proof")) {
             append("transition_completed", "proof", `${runId}:proof:completed`, { headSha, summary: proofOut.summary });
           }
           await checkpoint("after_stage:proof");
         }
+        return { ok: true };
+        });
+        if (!proofStep.ok) return proofStep;
+        if (proofStep.restart) continue;
 
         // --- Stage: grade ---
-        currentStage = "grade";
+        const gradeStep = await inStage("grade", async (): Promise<CycleStep> => {
         const postProofState = replayJournal(runPaths.journalPath).state;
         const passedGradeOnHead = postProofState.grades.find(
           (g) => g.headSha === headSha && (g.status === "passed" || g.status === "skipped_no_contract"),
@@ -2868,7 +2793,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
             });
             headSha = fixed.newHeadSha;
             if (fixed.claims) claims = fixed.claims;
-            continue;
+            return { ok: true, restart: true };
           }
           const attempt = postProofState.grades.length + 1;
           if (postProofState.keyStage?.decision === "skipped_no_contract") {
@@ -2925,15 +2850,12 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                   (g) => g.status === "failed",
                 ).length;
                 if (failedCount > maxGradeFixRounds) {
-                  return {
-                    ok: false,
-                    stoppedState: stopRun(
+                  return stopCycle(
                       "grade",
                       "grade_fix_limit_reached",
                       `Candidate runner shim verification failed on head ${headSha.slice(0, 12)} after ${failedCount} attempt(s): ${shimError}. Resume with \`fullsend resume ${runId} --extend-limit <N>\` or \`--answer "<guidance>"\`.`,
                       { headSha, failedRuleIds: ["runner_shim_invalid"] },
-                    ),
-                  };
+                    );
                 }
                 const fixed = await executeDurableFix({
                   stage: "grade",
@@ -2946,7 +2868,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                 });
                 headSha = fixed.newHeadSha;
                 if (fixed.claims) claims = fixed.claims;
-                continue;
+                return { ok: true, restart: true };
               }
             }
 
@@ -3000,15 +2922,12 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                 effectiveMode === "old-code-grade"
                   ? `For old-code-grade, provide --grade-base-runner "<cmd>", --grade-runner "<cmd>", and either --grade-inputs <path> or --grade-input-gen "<cmd>" (not both).`
                   : `Provide --grade-runner "<cmd>" and either --grade-inputs <path> or --grade-input-gen "<cmd>" (not both; for old-code-grade also pass --grade-mode old-code-grade --grade-base-runner "<cmd>").`;
-              return {
-                ok: false,
-                stoppedState: stopRun(
+              return stopCycle(
                   "grade",
                   "grade_config_required",
                   `Key writers determined a deterministic contract is required, but candidate grader configuration is missing or invalid. Resume with \`fullsend resume ${runId}\` and: ${modeHint}`,
                   { headSha },
-                ),
-              };
+                );
             }
 
             if (effectiveRunnerCommand) {
@@ -3181,28 +3100,22 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                   }
                 }
                 if (fullDrawReplayErr) {
-                  return {
-                    ok: false,
-                    stoppedState: stopRun("grade", "key_oracle_protocol_failed", fullDrawReplayErr, {
+                  return stopCycle("grade", "key_oracle_protocol_failed", fullDrawReplayErr, {
                       headSha,
                       drawSeed: activeReport.drawSeed,
                       disagreementIds: activeReport.disagreements.map((d) => d.id),
                       error: fullDrawReplayErr,
-                    }),
-                  };
+                    });
                 }
                 const mergedValidation = await mergeRawCasesWithPython({ rawSources: rawValidationSources });
                 if (!mergedValidation.ok) {
                   const mergeErr = `Failed to assemble full grade-repair validation batch (seed=${activeReport.drawSeed}, attempt=${attempt}): ${mergedValidation.reason}`;
-                  return {
-                    ok: false,
-                    stoppedState: stopRun("grade", "key_oracle_protocol_failed", mergeErr, {
+                  return stopCycle("grade", "key_oracle_protocol_failed", mergeErr, {
                       headSha,
                       drawSeed: activeReport.drawSeed,
                       disagreementIds: activeReport.disagreements.map((d) => d.id),
                       error: mergeErr,
-                    }),
-                  };
+                    });
                 }
                 const validationCases: PublicFixtureCase[] = [
                   ...lockedSpec.publicFixtures,
@@ -3347,9 +3260,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                 });
                 if (arbRes.status === "ambiguous") {
                   const ambIds = arbRes.ambiguousRulings.map((r) => r.id);
-                  return {
-                    ok: false,
-                    stoppedState: stopRun(
+                  return stopCycle(
                       "grade",
                       "key_oracle_ambiguous",
                       `Independent oracles disagreed on grade draw seed '${activeReport.drawSeed}' and the third-family arbiter ruled ${ambIds.length} case(s) ambiguous (${ambIds.join(", ")}): ${arbRes.reason}. Resume with \`fullsend resume ${runId} --answer "<clarification>"\`.`,
@@ -3359,8 +3270,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                         disagreementIds: ambIds,
                         reason: arbRes.reason,
                       },
-                    ),
-                  };
+                    );
                 }
                 activeResolutionsPath = arbRes.resolutionsPath;
                 finalOracleFilesForPlan = activeOracleFiles;
@@ -3376,9 +3286,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                 } catch (postArbErr) {
                   if (postArbErr instanceof GradeOracleDisagreementError) {
                     const remainingIds = postArbErr.report.disagreements.map((d) => d.id);
-                    return {
-                      ok: false,
-                      stoppedState: stopRun(
+                    return stopCycle(
                         "grade",
                         "key_oracle_protocol_failed",
                         `Oracles still reported unresolved disagreement(s) (${remainingIds.join(", ")}) after author repair and third-family arbiter resolutions on draw seed '${postArbErr.report.drawSeed}' (possible non-deterministic oracle). Resume with \`fullsend resume ${runId}\`.`,
@@ -3388,8 +3296,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                           disagreementIds: remainingIds,
                           error: postArbErr.message,
                         },
-                      ),
-                    };
+                      );
                   }
                   throw postArbErr;
                 }
@@ -3438,15 +3345,12 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                 (g) => g.status === "failed",
               ).length;
               if (failedCount > maxGradeFixRounds) {
-                return {
-                  ok: false,
-                  stoppedState: stopRun(
+                return stopCycle(
                     "grade",
                     "grade_fix_limit_reached",
                     `Grading failed on head ${headSha.slice(0, 12)} after ${failedCount} attempt(s) (failed rules: ${gradeRes.failedRuleIds.join(", ") || "canary/unknown"}). Resume with \`fullsend resume ${runId} --extend-limit <N>\` or \`--answer "<guidance>"\`.`,
                     { headSha, failedRuleIds: gradeRes.failedRuleIds },
-                  ),
-                };
+                  );
               }
               const ruleList = gradeRes.failedRuleIds.join(", ");
               const fixed = await executeDurableFix({
@@ -3460,7 +3364,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
               });
               headSha = fixed.newHeadSha;
               if (fixed.claims) claims = fixed.claims;
-              continue;
+              return { ok: true, restart: true };
             }
           }
           if (!postProofState.completedStages.includes("grade")) {
@@ -3468,9 +3372,13 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           }
           await checkpoint("after_stage:grade");
         }
+        return { ok: true };
+        });
+        if (!gradeStep.ok) return gradeStep;
+        if (gradeStep.restart) continue;
 
         // --- Stage: sweep ---
-        currentStage = "sweep";
+        const sweepStep = await inStage("sweep", async (): Promise<CycleStep> => {
         const postGradeState = replayJournal(runPaths.journalPath).state;
         const passedSweepOnHead = postGradeState.sweeps.find(
           (s) => s.headSha === headSha && (s.status === "passed" || s.status === "skipped"),
@@ -3503,7 +3411,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
             });
             headSha = fixed.newHeadSha;
             if (fixed.claims) claims = fixed.claims;
-            continue;
+            return { ok: true, restart: true };
           }
           const attempt = postGradeState.sweeps.length + 1;
           const sweepDiffBase =
@@ -3535,29 +3443,23 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           });
           if (!sweepPassed) {
             if (sweepOut.needsAdapter) {
-              return {
-                ok: false,
-                stoppedState: stopRun(
+              return stopCycle(
                   "sweep",
                   "sweep_adapter_required",
                   `A regression sweep is required for this change (${sweepOut.reason}), but no sweep configuration was supplied. Resume with \`fullsend resume ${runId} --sweep-dir <work folder> --sweep-new-cmd "<cmd>"\`.`,
                   { headSha, contractPath: sweepOut.contractPath, unexplainedGroups: unexplained },
-                ),
-              };
+                );
             }
             const failedCount = replayJournal(runPaths.journalPath).state.sweeps.filter(
               (s) => s.status === "failed",
             ).length;
             if (failedCount > maxSweepFixRounds) {
-              return {
-                ok: false,
-                stoppedState: stopRun(
+              return stopCycle(
                   "sweep",
                   "sweep_fix_limit_reached",
                   `Regression sweep found unexplained groups on head ${headSha.slice(0, 12)} (${unexplained.join(", ") || sweepOut.reason}) after ${failedCount} attempt(s). Resume with \`fullsend resume ${runId} --extend-limit <N>\` or \`--answer "<guidance>"\`.`,
                   { headSha, unexplainedGroups: unexplained },
-                ),
-              };
+                );
             }
             const fixed = await executeDurableFix({
               stage: "sweep",
@@ -3569,16 +3471,20 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
             });
             headSha = fixed.newHeadSha;
             if (fixed.claims) claims = fixed.claims;
-            continue;
+            return { ok: true, restart: true };
           }
           if (!postGradeState.completedStages.includes("sweep")) {
             append("transition_completed", "sweep", `${runId}:sweep:completed`, { headSha, status: sweepOut.status });
           }
           await checkpoint("after_stage:sweep");
         }
+        return { ok: true };
+        });
+        if (!sweepStep.ok) return sweepStep;
+        if (sweepStep.restart) continue;
 
         // --- Stage: integrity ---
-        currentStage = "integrity";
+        const integrityStep = await inStage("integrity", async (): Promise<CycleStep> => {
         const postSweepState = replayJournal(runPaths.journalPath).state;
         const passedIntegrityOnHead = postSweepState.integrityRuns.find(
           (i) => i.headSha === headSha && (i.status === "clean" || i.status === "passed"),
@@ -3624,7 +3530,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
             });
             headSha = fixed.newHeadSha;
             if (fixed.claims) claims = fixed.claims;
-            continue;
+            return { ok: true, restart: true };
           }
           const attempt = postSweepState.integrityRuns.length + 1;
           const integrityDiffBase =
@@ -3910,15 +3816,12 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                   (i) => i.status === "changes_required",
                 ).length;
                 if (failedCount > maxIntegrityFixRounds) {
-                  return {
-                    ok: false,
-                    stoppedState: stopRun(
+                  return stopCycle(
                       "integrity",
                       "integrity_fix_limit_reached",
                       `Test-integrity judge ruled REPLACE/REVERT on head ${headSha.slice(0, 12)} after ${failedCount} attempt(s): ${blocking.map((b) => `${b.flagId}=${b.ruling}`).join(", ")}. Resume with \`fullsend resume ${runId} --extend-limit <N>\` or \`--answer "<guidance>"\`.`,
                       { headSha, blockingRulings: blocking },
-                    ),
-                  };
+                    );
                 }
                 const integrityGeneralRule =
                   integrityCategoryPolicy.newlyTriggered.length > 0
@@ -3934,7 +3837,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                 });
                 headSha = fixed.newHeadSha;
                 if (fixed.claims) claims = fixed.claims;
-                continue;
+                return { ok: true, restart: true };
               }
             }
           }
@@ -3943,10 +3846,14 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           }
           await checkpoint("after_stage:integrity");
         }
+        return { ok: true };
+        });
+        if (!integrityStep.ok) return integrityStep;
+        if (integrityStep.restart) continue;
 
         return { ok: true, headSha, claims };
       }
-    });
+    };
 
     const runReviewForHead = async (
       targetHeadSha: string,
@@ -3957,7 +3864,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       | { readonly ok: true; readonly headSha: string; readonly claims?: ReadonlyArray<string> }
       | { readonly ok: false; readonly stoppedState: ReplayedRunState }
     > =>
-      runInStage("review", async () => {
+      inStage("review", async () => {
         const state = replayJournal(runPaths.journalPath).state;
         const reviewDiffBase = resolveEffectiveDiffBase(state.repoRoot!, baseBranch, targetHeadSha, state.baseSha!, env);
         const approved = state.reviewLoop?.approved;
@@ -4049,7 +3956,6 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
               baseBranch,
               fixed.claims ?? updatedClaims,
             );
-            currentStage = "review";
             if (!recheck.ok) {
               // S3: Preserve the underlying verification Stop (proof/grade/sweep/integrity) instead of
               // overwriting it with review/fix_proof_failed so --extend-limit / config flags target the real stage.
@@ -4080,14 +3986,11 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         const ownerQ =
           readTrimmed(reviewResult.details?.ownerQuestion) ??
           `Review stopped after ${reviewResult.roundsUsed} round(s) (${reviewResult.reason}) with ${reviewResult.openFindings.length} open finding(s) on head ${reviewResult.headSha.slice(0, 12)}. Resume with \`fullsend resume ${runId} --answer "<decision>"\` or \`--extend-limit <N>\`.`;
-        return {
-          ok: false,
-          stoppedState: stopRun("review", reviewResult.reason, ownerQ, {
+        return stopCycle("review", reviewResult.reason, ownerQ, {
             headSha: reviewResult.headSha,
             roundsUsed: reviewResult.roundsUsed,
             ...(reviewResult.details ? { details: reviewResult.details } : {}),
-          }),
-        };
+          });
       }
       if (reviewResult.status !== "approved") {
         throw new Error(`Unexpected review loop status '${reviewResult.status}'.`);
@@ -4121,7 +4024,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       branch: string,
       baseBranch: string,
     ): Promise<PullRequestInfo> =>
-      runInStage("pr", async () => {
+      inStage("pr", async () => {
         await checkpoint("before_stage:pr");
       const current = replayJournal(runPaths.journalPath).state;
       // Publication boundary invariant: NEVER push or publish a commit without an APPROVED review on that exact SHA.
@@ -4293,7 +4196,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       // === Stage 1: intake ===
       replay = replayJournal(runPaths.journalPath);
       if (!replay.state.completedStages.includes("intake")) {
-        currentStage = "intake";
+        await inStage("intake", async () => {
         await checkpoint("before_stage:intake");
         const tid = `${runId}:intake:1`;
         append("transition_started", "intake", tid, { clientRequestId: `fullsend:${runId}:intake`, attempt: 1 });
@@ -4327,12 +4230,13 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           projectId,
         });
         await checkpoint("after_stage:intake");
+        });
       }
 
       // === Stage 2: issue ===
       replay = replayJournal(runPaths.journalPath);
       if (!replay.state.completedStages.includes("issue")) {
-        currentStage = "issue";
+        await inStage("issue", async () => {
         await checkpoint("before_stage:issue");
         const tid = `${runId}:issue:1`;
         const progress =
@@ -4401,12 +4305,13 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         }
         append("transition_completed", "issue", tid, { issue: filed });
         await checkpoint("after_stage:issue");
+        });
       }
 
       // === Stage 3: preflight ===
       replay = replayJournal(runPaths.journalPath);
       if (!replay.state.completedStages.includes("preflight")) {
-        currentStage = "preflight";
+        await inStage("preflight", async () => {
         await checkpoint("before_stage:preflight");
         const tid = `${runId}:preflight:1`;
         append("transition_started", "preflight", tid, { clientRequestId: `fullsend:${runId}:preflight`, attempt: 1 });
@@ -4453,6 +4358,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           roles: preflight.roles,
         });
         await checkpoint("after_stage:preflight");
+        });
       }
 
       // S5: If any capped checker still has pending interruption or deferred project/checkout cleanup,
@@ -4460,22 +4366,20 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       {
         const preDrainState = replayJournal(runPaths.journalPath).state;
         if (hasPendingCappedCleanup(preDrainState)) {
-          await ensureMcp(preDrainState.currentStage);
+          await inStage(preDrainState.currentStage, () => ensureMcp(preDrainState.currentStage));
         }
       }
 
       // === Stage 4: key ===
       replay = replayJournal(runPaths.journalPath);
       if (!replay.state.completedStages.includes("key")) {
-        currentStage = "key";
+        const keyStopped = await inStage("key", async (): Promise<ReplayedRunState | undefined> => {
         await checkpoint("before_stage:key");
         const { client, preflight } = await ensureMcp("key");
         // S2: Advance attempt for key re-decision resumptions (owner clarifications AND oracle protocol failures);
         // transient stops (stalled_on_approval, wait_timeout, token_expired) reattach to attempt N without duplicating checkers.
         const keyReDecisionResumptions = replay.state.stopResumptions.filter(
-          (r) =>
-            r.stage === "key" &&
-            (!AUTO_RESUMABLE_STOP_REASONS.has(r.stopReason) || r.stopReason === "key_oracle_protocol_failed"),
+          (r) => r.stage === "key" && !isTransientStopReason(r.stopReason),
         );
         const keyOwnerClarifications = keyReDecisionResumptions.flatMap((r) => (r.answer ? [r.answer] : []));
         const keyResult = await runKeyStage({
@@ -4506,10 +4410,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
             "key",
             "key_writer_disagreement",
             `Independent cross-family key writers disagreed on whether this request has a deterministic contract (${keyResult.keyWriterA.model}=${keyResult.keyWriterA.status}, ${keyResult.keyWriterB.model}=${keyResult.keyWriterB.status}). Resume with \`fullsend resume ${runId} --answer "<clarification>"\`.`,
-            {
-              keyWriterA: keyResult.keyWriterA,
-              keyWriterB: keyResult.keyWriterB,
-            },
+            { keyWriterA: keyResult.keyWriterA, keyWriterB: keyResult.keyWriterB },
           );
         }
         if (keyResult.status === "key_spec_ambiguous") {
@@ -4517,11 +4418,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
             "key",
             "key_spec_ambiguous",
             `Independent cross-family key writers disagreed on the entry point or contract rules, and the third-family arbiter ruled the specification ambiguous: ${keyResult.reason}. Resume with \`fullsend resume ${runId} --answer "<clarification>"\`.`,
-            {
-              keyWriterA: keyResult.keyWriterA,
-              keyWriterB: keyResult.keyWriterB,
-              reason: keyResult.reason,
-            },
+            { keyWriterA: keyResult.keyWriterA, keyWriterB: keyResult.keyWriterB, reason: keyResult.reason },
           );
         }
         if (keyResult.status === "key_oracle_protocol_failed") {
@@ -4529,12 +4426,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
             "key",
             "key_oracle_protocol_failed",
             `Answer-key oracle/generator protocol validation failed after independent author repair: ${keyResult.reason}. Resume with \`fullsend resume ${runId}\` (or pass \`--answer "<guidance>"\`).`,
-            {
-              keyWriterA: keyResult.keyWriterA,
-              keyWriterB: keyResult.keyWriterB,
-              error: keyResult.reason,
-              reason: keyResult.reason,
-            },
+            { keyWriterA: keyResult.keyWriterA, keyWriterB: keyResult.keyWriterB, error: keyResult.reason, reason: keyResult.reason },
           );
         }
         if (keyResult.status === "key_oracle_ambiguous") {
@@ -4545,9 +4437,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
             {
               keyWriterA: keyResult.keyWriterA,
               keyWriterB: keyResult.keyWriterB,
-              ...(keyResult.disagreementIds && keyResult.disagreementIds.length > 0
-                ? { disagreementIds: keyResult.disagreementIds }
-                : {}),
+              disagreementIds: keyResult.disagreementIds?.length ? keyResult.disagreementIds : undefined,
               reason: keyResult.reason,
             },
           );
@@ -4556,6 +4446,9 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           decision: keyResult.status,
         });
         await checkpoint("after_stage:key");
+        return undefined;
+        });
+        if (keyStopped) return keyStopped;
       }
 
       // S1: Unconditionally require and validate a persisted keyStage decision before downstream stages consume it,
@@ -4567,7 +4460,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         );
       }
       {
-        const { preflight } = await ensureMcp("key");
+        const { preflight } = await inStage("key", () => ensureMcp("key"));
         try {
           assertReplayedKeyStageValid(replay.state.keyStage, {
             baseSha: replay.state.baseSha!,
@@ -4583,7 +4476,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       replay = replayJournal(runPaths.journalPath);
       const baseBranch = opts.baseBranch?.trim() || replay.state.baseBranch || "main";
       if (!replay.state.build) {
-        currentStage = "build";
+        await inStage("build", async () => {
         await checkpoint("before_stage:build");
         const tid = `${runId}:build:1`;
         const inFlightBuildProgress =
@@ -4665,12 +4558,9 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           ...(opts.waitPollTimeoutMs !== undefined ? { waitPollTimeoutMs: opts.waitPollTimeoutMs } : {}),
           onThreadStarted: ({ threadId, threadRunId, recoveryPhase, firstThreadId, firstError }) => {
             append("transition_progress", "build", tid, {
-              threadId,
-              ...(threadRunId ? { threadRunId } : {}),
-              ...(recoveryPhase ? { recoveryPhase } : {}),
-              ...(firstThreadId ? { firstThreadId } : {}),
-              ...(firstError ? { firstError } : {}),
-              ...(buildNoOutputResumptions > 0 ? { resumedCycle: buildNoOutputResumptions } : {}),
+              threadId, threadRunId: threadRunId || undefined, recoveryPhase,
+              firstThreadId: firstThreadId || undefined, firstError: firstError || undefined,
+              resumedCycle: buildNoOutputResumptions > 0 ? buildNoOutputResumptions : undefined,
             });
           },
         });
@@ -4679,19 +4569,16 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         }
         const validatedBranch = assertValidFeatureBranch(built.branch, built.baseBranch ?? baseBranch);
         append("build_completed", "build", `${runId}:build:record`, {
-          headSha: built.headSha,
-          branch: validatedBranch,
-          baseBranch: built.baseBranch ?? baseBranch,
-          ...(built.threadId ? { threadId: built.threadId } : {}),
-          ...(built.threadRunId ? { threadRunId: built.threadRunId } : {}),
-          ...(built.claims ? { claims: built.claims } : {}),
-          ...(built.gradeRunner ? { gradeRunner: built.gradeRunner } : {}),
+          headSha: built.headSha, branch: validatedBranch, baseBranch: built.baseBranch ?? baseBranch,
+          threadId: built.threadId || undefined, threadRunId: built.threadRunId || undefined,
+          claims: built.claims, gradeRunner: built.gradeRunner,
         });
         append("transition_completed", "build", tid, {
           headSha: built.headSha,
           branch: validatedBranch,
         });
         await checkpoint("after_stage:build");
+        });
       } else if (!replay.state.completedStages.includes("build")) {
         append("transition_completed", "build", `${runId}:build:1`, {
           headSha: replay.state.build.headSha,
@@ -4707,7 +4594,6 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       // If resuming an interrupted CI or merge base-update fix, resolve that pending fix FIRST before re-verifying/reviewing/polling CI!
       if (replay.state.pendingFix?.stage === "ci_wait" || replay.state.pendingFix?.stage === "merge") {
         const pf = replay.state.pendingFix;
-        currentStage = pf.stage;
         const fixed = await executeDurableFix({
           stage: pf.stage,
           attempt: pf.attempt,
@@ -4743,7 +4629,6 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         : undefined;
       if (pendingOwnerAnswerFix && pendingOwnerAnswerFix.answer) {
         const fixStage = pendingOwnerAnswerFix.stage as PendingFixRecord["stage"];
-        currentStage = fixStage;
         // S4: Carry any pending category general-rule requirement into the owner-answer fix prompt
         // so resuming integrity/review stops with --answer never omits a triggered general-rule instruction.
         const pendingGeneralRuleCats =
@@ -4774,7 +4659,6 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       }
 
       // === Stages 6-9: proof -> grade -> sweep -> integrity ===
-      currentStage = "proof";
       const verified = await runVerificationCycle(headSha, branch, baseBranch, claims);
       if (!verified.ok) {
         return verified.stoppedState;
@@ -4783,7 +4667,6 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       claims = verified.claims;
 
       // === Stage 10: review (+ arbiter) ===
-      currentStage = "review";
       const reviewed = await runReviewForHead(headSha, branch, baseBranch, claims);
       if (!reviewed.ok) {
         return reviewed.stoppedState;
@@ -4794,7 +4677,6 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       // === Stage 11: pr ===
       replay = replayJournal(runPaths.journalPath);
       headSha = replay.state.headSha ?? headSha;
-      currentStage = "pr";
       let prInfo: PullRequestInfo;
       if (replay.state.completedStages.includes("pr") && replay.state.pr && replay.state.pr.headSha === headSha) {
         prInfo = {
@@ -4841,15 +4723,12 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
             if (deadlineMs !== undefined && clockNow() >= deadlineMs) break;
           }
         }
-        return {
-          ok: false,
-          stoppedState: stopRun(
+        return stopCycle(
             "ci_wait",
             "github_api_error",
             `GitHub API error during ${label} on PR #${meta.prNumber} (${meta.prUrl}) after ${GITHUB_API_MAX_RETRIES} attempts: ${lastMessage}`,
             { prNumber: meta.prNumber, prUrl: meta.prUrl, headSha: meta.headSha },
-          ),
-        };
+          );
       };
 
       const recoverFromBaseDrift = async (params: {
@@ -4874,9 +4753,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         const maxBaseUpdates = 2 + (latestForBaseUpdate.extraLimits.merge ?? 0);
         const canRunBuilderFix = Boolean(opts.fixRunner || latestForBaseUpdate.build?.threadId);
         if (!canRunBuilderFix || priorBaseUpdates >= maxBaseUpdates) {
-          return {
-            ok: false,
-            stoppedState: stopRun(
+          return stopCycle(
               "merge",
               "merge_base_update_required",
               `PR #${params.prNumber} (${params.prUrl}) has mergeStateStatus ${params.mergeState} against '${baseBranch}'${priorBaseUpdates >= maxBaseUpdates ? ` after ${priorBaseUpdates} base-merge attempt(s)` : ""} (${params.detail}). Update the branch from '${baseBranch}' (or resume with \`fullsend resume ${runId} --extend-limit 1\`).`,
@@ -4887,8 +4764,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                 mergeState: params.mergeState,
                 ...(params.failedChecks ? { failedChecks: params.failedChecks } : {}),
               },
-            ),
-          };
+            );
         }
         const fixed = await executeDurableFix({
           stage: "merge",
@@ -4931,7 +4807,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         | { readonly ok: true }
         | { readonly ok: false; readonly stoppedState: ReplayedRunState }
       > =>
-        runInStage("ci_wait", async () => {
+        inStage("ci_wait", async () => {
           let activeDeadlineMs = sharedDeadlineMs;
           replay = replayJournal(runPaths.journalPath);
         const latestCiCheckOnHead = replay.state.ciChecks
@@ -4948,7 +4824,6 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           return { ok: true };
         }
 
-        currentStage = "ci_wait";
         await checkpoint("before_stage:ci_wait");
         const repo = replay.state.repoSlug!;
         let ciFixAttempts = replay.state.ciChecks.filter((c) => c.status === "failed").length;
@@ -4965,15 +4840,12 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
               failingChecks: [],
               summary: `CI wait timed out after ${ciTimeoutMs}ms: shared deadline elapsed before polling.`,
             });
-            return {
-              ok: false,
-              stoppedState: stopRun(
+            return stopCycle(
                 "ci_wait",
                 "ci_wait_timeout",
                 `CI checks on PR #${prInfo.number} (${prInfo.url}) timed out after ${ciTimeoutMs}ms on head ${headSha.slice(0, 12)}. Leaving PR open for owner inspection.`,
                 { prNumber: prInfo.number, prUrl: prInfo.url, headSha },
-              ),
-            };
+              );
           }
           // If the PR was already merged on GitHub for this head (e.g. externally after a gate refusal),
           // skip polling/retrying CI so `merge` can adopt and report the external merge accurately.
@@ -5031,15 +4903,12 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                 failingChecks,
                 summary: `CI wait timed out after ${ciTimeoutMs}ms: ${summary}${policyNote}`,
               });
-              return {
-                ok: false,
-                stoppedState: stopRun(
+              return stopCycle(
                   "ci_wait",
                   "ci_wait_timeout",
                   `CI checks on PR #${prInfo.number} (${prInfo.url}) timed out after ${ciTimeoutMs}ms on head ${headSha.slice(0, 12)}${policyNote}. Leaving PR open for owner inspection.`,
                   { prNumber: prInfo.number, prUrl: prInfo.url, headSha },
-                ),
-              };
+                );
             };
             let polledOnce = false;
             while (true) {
@@ -5177,7 +5046,6 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
               claims = repaired.claims;
               prInfo = repaired.prInfo;
               activeDeadlineMs = undefined;
-              currentStage = "ci_wait";
               continue;
             }
 
@@ -5222,9 +5090,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           }
 
           if (ciFixAttempts > maxCiFixRounds) {
-            return {
-              ok: false,
-              stoppedState: stopRun(
+            return stopCycle(
                 "ci_wait",
                 "ci_fix_limit_reached",
                 `CI checks failed on PR #${prInfo.number} (${prInfo.url}) on head ${headSha.slice(0, 12)} after ${maxCiFixRounds} fix round(s): ${(failingChecksForFix ?? []).join(", ") || summaryForFix || "unknown failure"}. Leaving PR open (not merged).`,
@@ -5234,8 +5100,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                   headSha,
                   failingChecks: failingChecksForFix ?? [],
                 },
-              ),
-            };
+              );
           }
 
           const fixed = await executeDurableFix({
@@ -5271,7 +5136,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       // === Stage 13: merge (record gate receipts first if needed, then gate merge --method merge) ===
       replay = replayJournal(runPaths.journalPath);
       if (!replay.state.completedStages.includes("merge")) {
-        currentStage = "merge";
+        const mergeStopped = await inStage("merge", async (): Promise<ReplayedRunState | undefined> => {
         await checkpoint("before_stage:merge");
         let revalidationDeadlineMs: number | undefined;
         const baseFetchRetryByHead = new Map<string, number>();
@@ -5438,7 +5303,6 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                     revalidationDeadlineMs = undefined;
                     const rewaited = await waitForCiReady(true);
                     if (!rewaited.ok) return rewaited.stoppedState;
-                    currentStage = "merge";
                     continue;
                   }
                   // Pending check or unresolved policy during pre-merge revalidation: enforce shared
@@ -5469,7 +5333,6 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                   if (replayJournal(runPaths.journalPath).state.headSha !== currentHeadSha) {
                     revalidationDeadlineMs = undefined;
                   }
-                  currentStage = "merge";
                   continue;
                 }
               }
@@ -5675,7 +5538,6 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                   if (!rewaited.ok) {
                     return rewaited.stoppedState;
                   }
-                  currentStage = "merge";
                   continue;
                 }
                 if (mergeErr instanceof MergeChecksNotReadyError) {
@@ -5699,7 +5561,6 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                     if (replayJournal(runPaths.journalPath).state.headSha !== currentHeadSha) {
                       revalidationDeadlineMs = undefined;
                     }
-                    currentStage = "merge";
                     continue;
                   }
                   return stopRun(
@@ -5743,21 +5604,25 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           await checkpoint("after_stage:merge");
           break;
         }
+        return undefined;
+        });
+        if (mergeStopped) return mergeStopped;
       }
 
       // === Stage 14: report & finalize (hash the finalized completed state!) ===
-      currentStage = "report";
-      if (hasPendingCappedCleanup(replayJournal(runPaths.journalPath).state)) {
-        const { client } = await ensureMcp("report");
-        await reconcileAllPendingCappedCheckers(client, runPaths.journalPath, runId);
-      }
-      await checkpoint("before_finalize");
-      append("transition_completed", "report", `${runId}:report:completed`, { status: "completed" });
-      append("run_completed", "report", `${runId}:complete`, {
-        completedStages: replayJournal(runPaths.journalPath).state.completedStages,
+      return await inStage("report", async () => {
+        if (hasPendingCappedCleanup(replayJournal(runPaths.journalPath).state)) {
+          const { client } = await ensureMcp("report");
+          await reconcileAllPendingCappedCheckers(client, runPaths.journalPath, runId);
+        }
+        await checkpoint("before_finalize");
+        append("transition_completed", "report", `${runId}:report:completed`, { status: "completed" });
+        append("run_completed", "report", `${runId}:complete`, {
+          completedStages: replayJournal(runPaths.journalPath).state.completedStages,
+        });
+        emitReportMarker("completed");
+        return replayJournal(runPaths.journalPath).state;
       });
-      emitReportMarker("completed");
-      return replayJournal(runPaths.journalPath).state;
     } catch (err) {
       if (err instanceof CheckpointCrashError) {
         throw err.causeError;
@@ -5765,153 +5630,20 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       if (err instanceof PipelineInvariantError) {
         throw err;
       }
-      if (err instanceof ThreadStalledError) {
-        return stopRun(currentStage, err.stopReason, err.question, {
-          threadId: err.threadId,
-          ...(err.runId ? { threadRunId: err.runId } : {}),
-          pendingRequestCount: err.pendingRequestCount,
-          ...(err.pendingRequests && err.pendingRequests.length > 0 ? { pendingRequests: err.pendingRequests } : {}),
-          ...(err.threadStatus ? { threadStatus: err.threadStatus } : {}),
-        });
-      }
-      if (err instanceof CheckerCapCleanupError) {
-        return stopRun(currentStage, "checker_cleanup_uncertain", err.question, {
-          role: err.role,
-          threadId: err.threadId,
-          ...(err.projectId ? { projectId: err.projectId } : {}),
-          ...(err.interruptError ? { interruptError: err.interruptError } : {}),
-          ...(err.cleanupError ? { cleanupError: err.cleanupError } : {}),
-        });
-      }
-      if (err instanceof CheckerRunawayError) {
-        return stopRun(currentStage, "checker_runaway", err.question, {
-          role: err.role,
-          capKind: err.capKind,
-          threadId: err.threadId,
-          firstThreadId: err.firstThreadId,
-          firstAttemptOutcome: err.firstAttemptOutcome,
-          ...(err.firstCapKind ? { firstCapKind: err.firstCapKind } : {}),
-          capMs: err.capMs,
-          elapsedMs: err.elapsedMs,
-          ...(err.baseClientRequestId ? { checkerClientRequestId: err.baseClientRequestId } : {}),
-          ...(err.exhaustedCycle !== undefined ? { exhaustedCycle: err.exhaustedCycle } : {}),
-        });
-      }
-      if (err instanceof BuilderInvalidOutputError) {
-        return stopRun(err.stage, "builder_no_output", err.question, {
-          threadId: err.threadId,
-          firstThreadId: err.firstThreadId,
-          lastError: err.lastError,
-          ...(err.firstError ? { firstError: err.firstError } : {}),
-        });
-      }
-      if (err instanceof CheckerNoOutputError) {
-        return stopRun(currentStage, "checker_no_output", err.question, {
-          role: err.role,
-          threadId: err.threadId,
-          firstThreadId: err.firstThreadId,
-          lastError: err.lastError,
-          ...(err.firstError ? { firstError: err.firstError } : {}),
-          ...(err.lastAssistantMessage ? { lastAssistantMessage: err.lastAssistantMessage } : {}),
-          ...(err.baseClientRequestId ? { checkerClientRequestId: err.baseClientRequestId } : {}),
-          ...(err.exhaustedCycle !== undefined ? { exhaustedCycle: err.exhaustedCycle } : {}),
-        });
-      }
-      if (err instanceof MergeOwnerActionError) {
-        return stopRun("merge", err.stopReason, err.question, {
-          prNumber: err.prNumber,
-          ...(err.prUrl ? { prUrl: err.prUrl } : {}),
-          ...(err.failedChecks && err.failedChecks.length > 0 ? { failedChecks: err.failedChecks } : {}),
-        });
-      }
-      if (err instanceof MergeChecksNotReadyError) {
-        return stopRun(
-          "merge",
-          "merge_checks_not_ready",
-          `PR #${err.prNumber}${err.prUrl ? ` (${err.prUrl})` : ""} cannot merge because CI checks are not ready: ${err.checksLine}. Resume with \`fullsend resume ${runId}\` once CI is ready or to fix the failing checks.`,
-          {
-            prNumber: err.prNumber,
-            ...(err.prUrl ? { prUrl: err.prUrl } : {}),
-            error: err.message,
-            errorName: err.name,
-            checksLine: err.checksLine,
-            ...(err.failedChecks && err.failedChecks.length > 0 ? { failedChecks: err.failedChecks } : {}),
-          },
-        );
-      }
-      if (err instanceof MergePrecheckRefusedError) {
-        return stopRun(
-          "merge",
-          "merge_precheck_refused",
-          `PR #${err.prNumber}${err.prUrl ? ` (${err.prUrl})` : ""} was refused by \`gate merge\` (${err.detail}). Resolve the failing gate check(s), then run \`fullsend resume ${runId}\`.`,
-          {
-            prNumber: err.prNumber,
-            ...(err.prUrl ? { prUrl: err.prUrl } : {}),
-            error: err.message,
-            errorName: err.name,
-            ...(err.failedChecks && err.failedChecks.length > 0 ? { failedChecks: err.failedChecks } : {}),
-          },
-        );
-      }
-      if (err instanceof TokenExpiredError) {
-        return stopRun(
-          currentStage,
-          "token_expired",
-          `T3 bearer token expired during stage '${currentStage}' (${err.message}). Re-authenticate headless T3 credentials and run \`fullsend resume <run-id>\` to reattach without losing progress.`,
-          {
-            ...(err.tokenSid ? { tokenSid: err.tokenSid } : {}),
-            ...(err.tokenExpiresAt ? { tokenExpiresAt: err.tokenExpiresAt } : {}),
-          },
-        );
-      }
-      // General backstop (Item 1): any unclassified stage error becomes a resumable stop with
-      // full untruncated logs saved on disk and journaled — NEVER a terminal `run_failed`.
-      const errorName = err instanceof Error && err.name ? err.name : typeof err;
-      const errorMessage = err instanceof Error ? err.message : String(err);
-      const errorStack = err instanceof Error && typeof err.stack === "string" ? err.stack : undefined;
-      const causeText =
-        err instanceof Error && "cause" in err && err.cause !== undefined
-          ? err.cause instanceof Error
-            ? `${err.cause.name}: ${err.cause.message}${err.cause.stack ? `\n${err.cause.stack}` : ""}`
-            : String(err.cause)
-          : undefined;
-      let nextSeq = Date.now();
-      try {
-        nextSeq = replayJournal(runPaths.journalPath).state.lastSeq + 1;
-      } catch {
-        // Fallback to timestamp if journal cannot be replayed.
-      }
-      const logsDir = join(runPaths.runDir, "logs");
-      mkdirSync(logsDir, { recursive: true, mode: 0o700 });
-      chmodSync(logsDir, 0o700);
-      const logPath = join(logsDir, `stage-error-${currentStage}-${nextSeq}.log`);
-      const logBody = [
-        `timestamp: ${new Date().toISOString()}`,
-        `runId: ${runId}`,
-        `stage: ${currentStage}`,
-        `errorName: ${errorName}`,
-        "",
-        "--- message ---",
-        errorMessage,
-        ...(errorStack ? ["", "--- stack ---", errorStack] : []),
-        ...(causeText ? ["", "--- cause ---", causeText] : []),
-        "",
-      ].join("\n");
-      writeFileAtomic(logPath, logBody, 0o600);
-      const question = `Stage '${currentStage}' stopped on an unclassified error (${errorName}): ${errorMessage}\nFull error log: ${logPath}\nResume with \`fullsend resume ${runId}\`.`;
-      return stopRun(currentStage, "unclassified_stage_error", question, {
-        error: errorMessage,
-        errorName,
-        ...(errorStack ? { errorStack } : {}),
-        logPath,
-        details: {
-          error: errorMessage,
-          errorName,
-          ...(errorStack ? { errorStack } : {}),
-          ...(causeText ? { cause: causeText } : {}),
-          logPath,
+      const stage = err instanceof StageScopedError ? err.stage : "intake";
+      const cause = err instanceof StageScopedError ? err.causeError : err;
+      const outcome = errorToStop(stage, runId, cause, {
+        runDir: runPaths.runDir,
+        nextSeq: () => {
+          try {
+            return replayJournal(runPaths.journalPath).state.lastSeq + 1;
+          } catch {
+            return Date.now();
+          }
         },
+        writeAtomic: writeFileAtomic,
       });
+      return stopRun(outcome.stage, outcome.stopReason, outcome.question, outcome.extra);
     }
   } finally {
     if (ownedClient) {

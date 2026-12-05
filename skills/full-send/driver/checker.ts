@@ -10,9 +10,11 @@ import {
   type CheckerJournalEventType,
   type CheckerRunRecord,
   type JournalEventPayloadMap,
+  type JournalStage,
   replayJournal,
   replayJournalIfPresent,
 } from "./journal.ts";
+import type { StopOutcome } from "./stop.ts";
 import type { LockFile } from "./lock.ts";
 import {
   type CheckerOutputByRole,
@@ -131,6 +133,18 @@ export class CheckerRunawayError extends Error {
     this.bothInterrupted = bothInterrupted;
     this.question = question;
   }
+
+  toStopOutcome(stage: JournalStage): StopOutcome {
+    return {
+      stage, stopReason: "checker_runaway", question: this.question,
+      extra: omitUndefined({
+        role: this.role, capKind: this.capKind, threadId: this.threadId, firstThreadId: this.firstThreadId,
+        firstAttemptOutcome: this.firstAttemptOutcome, firstCapKind: this.firstCapKind || undefined,
+        capMs: this.capMs, elapsedMs: this.elapsedMs,
+        checkerClientRequestId: this.baseClientRequestId || undefined, exhaustedCycle: this.exhaustedCycle,
+      }),
+    };
+  }
 }
 
 export class CheckerCapCleanupError extends Error {
@@ -166,6 +180,16 @@ export class CheckerCapCleanupError extends Error {
     this.interruptError = init.interruptError;
     this.cleanupError = init.cleanupError;
     this.question = question;
+  }
+
+  toStopOutcome(stage: JournalStage): StopOutcome {
+    return {
+      stage, stopReason: "checker_cleanup_uncertain", question: this.question,
+      extra: omitUndefined({
+        role: this.role, threadId: this.threadId, projectId: this.projectId || undefined,
+        interruptError: this.interruptError || undefined, cleanupError: this.cleanupError || undefined,
+      }),
+    };
   }
 }
 
@@ -215,6 +239,17 @@ export class CheckerNoOutputError extends Error {
     this.baseClientRequestId = init.baseClientRequestId;
     this.exhaustedCycle = init.exhaustedCycle;
     this.question = question;
+  }
+
+  toStopOutcome(stage: JournalStage): StopOutcome {
+    return {
+      stage, stopReason: "checker_no_output", question: this.question,
+      extra: omitUndefined({
+        role: this.role, threadId: this.threadId, firstThreadId: this.firstThreadId, lastError: this.lastError,
+        firstError: this.firstError || undefined, lastAssistantMessage: this.lastAssistantMessage || undefined,
+        checkerClientRequestId: this.baseClientRequestId || undefined, exhaustedCycle: this.exhaustedCycle,
+      }),
+    };
   }
 }
 

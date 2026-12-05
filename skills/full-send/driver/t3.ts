@@ -3,6 +3,8 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { isRecord, omitUndefined, readNonEmpty, readNumber, readString, readTrimmed } from "./codec.ts";
+import type { JournalStage } from "./journal_events.ts";
+import type { StopOutcome } from "./stop.ts";
 import {
   createT3Port,
   type T3ThreadInterruptReply,
@@ -630,6 +632,18 @@ export class ThreadStalledError extends Error {
     this.idleMissingOutput = init.idleMissingOutput === true;
     this.question = init.question;
   }
+
+  toStopOutcome(stage: JournalStage): StopOutcome {
+    return {
+      stage,
+      stopReason: this.stopReason,
+      question: this.question,
+      extra: omitUndefined({
+        threadId: this.threadId, threadRunId: this.runId || undefined, pendingRequestCount: this.pendingRequestCount,
+        pendingRequests: this.pendingRequests?.length ? this.pendingRequests : undefined, threadStatus: this.threadStatus || undefined,
+      }),
+    };
+  }
 }
 
 export class TokenExpiredError extends Error {
@@ -643,6 +657,15 @@ export class TokenExpiredError extends Error {
     this.rpcName = opts?.rpcName;
     this.tokenSid = opts?.tokenSid;
     this.tokenExpiresAt = opts?.tokenExpiresAt;
+  }
+
+  toStopOutcome(stage: JournalStage): StopOutcome {
+    return {
+      stage,
+      stopReason: "token_expired",
+      question: `T3 bearer token expired during stage '${stage}' (${this.message}). Re-authenticate headless T3 credentials and run \`fullsend resume <run-id>\` to reattach without losing progress.`,
+      extra: omitUndefined({ tokenSid: this.tokenSid || undefined, tokenExpiresAt: this.tokenExpiresAt || undefined }),
+    };
   }
 }
 
