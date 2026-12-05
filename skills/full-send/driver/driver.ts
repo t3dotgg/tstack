@@ -36,7 +36,7 @@ import {
   writeFileAtomic,
   writeWorkerMeta,
 } from "./journal.ts";
-import { defaultLockPath, matchesPinnedLockDigest } from "./lock.ts";
+import { defaultLockPath, matchesPinnedLockDigest, readLockFileRaw } from "./lock.ts";
 import { checkTokenExpiry, type PreflightResult, runPreflight } from "./preflight.ts";
 import {
   authenticateHeadless,
@@ -608,7 +608,10 @@ export async function runDriver(runId: string, opts: DriverOptions = {}): Promis
 
       if (stage === "preflight") {
         let preflight: PreflightResult;
-        const effectiveLockPath = state.lockPath ?? cliLockPath;
+        const snapshotAlreadyExists = existsSync(runPaths.lockSnapshotPath);
+        const effectiveLockPath = snapshotAlreadyExists
+          ? runPaths.lockSnapshotPath
+          : (state.lockPath ?? cliLockPath);
         try {
           preflight = await runPreflight({
             lockPath: effectiveLockPath,
@@ -629,8 +632,11 @@ export async function runDriver(runId: string, opts: DriverOptions = {}): Promis
           if (!preflight.lockBytes) {
             throw new Error(`Preflight succeeded without lock file bytes for '${preflight.lockPath}'.`);
           }
-          // R-P13: Snapshot validated lock.json into <runDir>/lock.json so target-repo edits never mutate a run's lock.
-          writeFileAtomic(runPaths.lockSnapshotPath, preflight.lockBytes, 0o600);
+          // R-P13: Snapshot validated lock.json once into <runDir>/lock.json so neither target-repo edits
+          // nor a crash between snapshot write and transition_completed can replace the run's pinned lock.
+          if (!snapshotAlreadyExists) {
+            writeFileAtomic(runPaths.lockSnapshotPath, preflight.lockBytes, 0o600);
+          }
           cachedPreflight = { ...preflight, lockPath: runPaths.lockSnapshotPath };
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
@@ -642,7 +648,7 @@ export async function runDriver(runId: string, opts: DriverOptions = {}): Promis
         append("transition_completed", stage, transitionId, {
           bunPath: preflight.bunPath,
           lockPath: runPaths.lockSnapshotPath,
-          sourceLockPath: preflight.lockPath,
+          sourceLockPath: snapshotAlreadyExists ? (state.lockPath ?? preflight.lockPath) : preflight.lockPath,
           lockSha256: preflight.lockSha256,
           origin: preflight.origin,
           tokenSid: preflight.tokenSid,
@@ -669,11 +675,11 @@ export async function runDriver(runId: string, opts: DriverOptions = {}): Promis
             if (!effectiveProjectId) {
               throw new Error("Missing projectId in journal before ready stage.");
             }
+            const effectiveLockPath = existsSync(runPaths.lockSnapshotPath)
+              ? runPaths.lockSnapshotPath
+              : (state.lockPath ?? cliLockPath);
             let activePreflight = cachedPreflight;
             if (!activePreflight) {
-              const effectiveLockPath = existsSync(runPaths.lockSnapshotPath)
-                ? runPaths.lockSnapshotPath
-                : (state.lockPath ?? cliLockPath);
               activePreflight = await runPreflight({
                 lockPath: effectiveLockPath,
                 stateDir,
@@ -708,6 +714,20 @@ export async function runDriver(runId: string, opts: DriverOptions = {}): Promis
                   ...(activePreflight.tokenExpiresAt ? { tokenExpiresAt: activePreflight.tokenExpiresAt } : {}),
                   warnings: newWarnings,
                 });
+              }
+            } else {
+              let raw: ReturnType<typeof readLockFileRaw>;
+              try {
+                raw = readLockFileRaw(effectiveLockPath);
+              } catch (readErr) {
+                throw new Error(
+                  `Failed to read lock file (${effectiveLockPath}): ${readErr instanceof Error ? readErr.message : String(readErr)}`,
+                );
+              }
+              if (!matchesPinnedLockDigest(state.lockSha256, raw.lockSha256, raw.legacyLockSha256Candidates)) {
+                throw new Error(
+                  `Lock file digest changed since preflight: expected ${state.lockSha256}, observed ${raw.lockSha256}.`,
+                );
               }
             }
             const loadedLock = activePreflight.lock!;

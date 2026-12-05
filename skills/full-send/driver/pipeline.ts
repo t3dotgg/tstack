@@ -72,6 +72,7 @@ import {
   defaultLockPath,
   type LockFile,
   matchesPinnedLockDigest,
+  readLockFileRaw,
 } from "./lock.ts";
 import {
   assertPullRequestIdentity,
@@ -295,9 +296,11 @@ function buildIntegrityKeepCache(
 ): {
   readonly byExactHash: Map<string, CachedIntegrityKeepRuling>;
   readonly byLegacyFlagId: Map<string, CachedIntegrityKeepRuling>;
+  readonly hashedFlagIds: Set<string>;
 } {
   const byExactHash = new Map<string, CachedIntegrityKeepRuling>();
   const byLegacyFlagId = new Map<string, CachedIntegrityKeepRuling>();
+  const hashedFlagIds = new Set<string>();
   const evictBaseId = (baseId: string): void => {
     for (const [k, v] of byExactHash.entries()) {
       if (baseIntegrityFlagId(v.flagId) === baseId) byExactHash.delete(k);
@@ -311,6 +314,10 @@ function buildIntegrityKeepCache(
     if (run.baseSha && run.baseSha !== baseSha) continue;
     const blockedBaseIds = new Set<string>();
     for (const r of run.rulings) {
+      if (r.contentHash) {
+        hashedFlagIds.add(r.flagId);
+        byLegacyFlagId.delete(r.flagId);
+      }
       if (r.ruling !== "KEEP" || r.downgradedToNit === true) {
         blockedBaseIds.add(baseIntegrityFlagId(r.flagId));
       }
@@ -331,12 +338,13 @@ function buildIntegrityKeepCache(
       };
       if (r.contentHash) {
         byExactHash.set(`${r.flagId}:${r.contentHash}`, entry);
-      } else if (SCAN_PY_HASH_FLAG_ID_RE.test(r.flagId)) {
+        byLegacyFlagId.delete(r.flagId);
+      } else if (!hashedFlagIds.has(r.flagId) && SCAN_PY_HASH_FLAG_ID_RE.test(r.flagId)) {
         byLegacyFlagId.set(r.flagId, entry);
       }
     }
   }
-  return { byExactHash, byLegacyFlagId };
+  return { byExactHash, byLegacyFlagId, hashedFlagIds };
 }
 
 export interface IntegrityScanContext {
@@ -1779,6 +1787,26 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
     let activeTokenClaims: TokenClaims | undefined;
     let cachedPreflight: PreflightResult | undefined;
 
+    const verifyPinnedLockOnDisk = (currentState: ReplayedRunState): void => {
+      if (!currentState.completedStages.includes("preflight")) return;
+      const effectiveLockPath = existsSync(runPaths.lockSnapshotPath)
+        ? runPaths.lockSnapshotPath
+        : (currentState.lockPath ?? cliLockPath);
+      let raw: ReturnType<typeof readLockFileRaw>;
+      try {
+        raw = readLockFileRaw(effectiveLockPath);
+      } catch (err) {
+        throw new PipelineInvariantError(
+          `Failed to read lock file (${effectiveLockPath}): ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      if (!matchesPinnedLockDigest(currentState.lockSha256, raw.lockSha256, raw.legacyLockSha256Candidates)) {
+        throw new PipelineInvariantError(
+          `Lock file digest changed since preflight: expected ${currentState.lockSha256}, observed ${raw.lockSha256}.`,
+        );
+      }
+    };
+
     const ensureMcp = async (stage: JournalStage): Promise<{ client: McpToolCaller; preflight: PreflightResult }> => {
       if (!activeClient) {
         const conn = await openMcpClient(driverOpts, stateDir, env);
@@ -1818,6 +1846,9 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           fetchImpl: opts.fetchImpl,
         });
         if (!pf.ok) {
+          if (pf.errors.some((e) => e.startsWith("Failed to read lock file"))) {
+            throw new PipelineInvariantError(`Resume preflight refused execution: ${pf.errors.join("; ")}`);
+          }
           throw new Error(`Resume preflight refused execution: ${pf.errors.join("; ")}`);
         }
         if (!matchesPinnedLockDigest(currentState.lockSha256, pf.lockSha256, pf.legacyLockSha256Candidates)) {
@@ -1842,6 +1873,8 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         }
         cachedPreflight = pf;
         await reconcileAllPendingCappedCheckers(activeClient, runPaths.journalPath, runId);
+      } else {
+        verifyPinnedLockOnDisk(currentState);
       }
       return { client: activeClient, preflight: cachedPreflight };
     };
@@ -2899,18 +2932,55 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
               contentHash: computeIntegrityFlagContentHash(baseSha, f),
             }));
             const cachedByFlagId = new Map<string, CachedIntegrityKeepRuling>();
-            const flagsToJudge: Array<{ readonly flag: IntegrityScanFlag; readonly contentHash: string }> = [];
-            for (const entry of enrichedFlags) {
-              const exactHit = keepCache.byExactHash.get(`${entry.flag.id}:${entry.contentHash}`);
-              const legacyHit =
-                !exactHit && SCAN_PY_HASH_FLAG_ID_RE.test(entry.flag.id)
-                  ? keepCache.byLegacyFlagId.get(entry.flag.id)
-                  : undefined;
-              const hit = exactHit ?? legacyHit;
-              if (hit) {
-                cachedByFlagId.set(entry.flag.id, hit);
-              } else {
-                flagsToJudge.push(entry);
+            let flagsToJudge: Array<{ readonly flag: IntegrityScanFlag; readonly contentHash: string }> = [];
+            const integrityCid = `fullsend:${runId}:integrity:${attempt}:${headSha}`;
+            const existingIntegrityChecker = postSweepState.checkers[integrityCid];
+            let reusedExistingBrief:
+              | {
+                  readonly briefId: string;
+                  readonly briefPath: string;
+                  readonly briefSha256: string;
+                  readonly requestSha256: string;
+                }
+              | undefined;
+            let reusedLegacyUncachedBrief = false;
+            if (existingIntegrityChecker?.briefId && existingIntegrityChecker.briefSha256) {
+              const candidateBriefPath = join(runPaths.runDir, "briefs", `${existingIntegrityChecker.briefId}.md`);
+              if (existsSync(candidateBriefPath)) {
+                const candidateBytes = readFileSync(candidateBriefPath);
+                if (sha256Bytes(candidateBytes) === existingIntegrityChecker.briefSha256) {
+                  reusedExistingBrief = {
+                    briefId: existingIntegrityChecker.briefId,
+                    briefPath: candidateBriefPath,
+                    briefSha256: existingIntegrityChecker.briefSha256,
+                    requestSha256: existingIntegrityChecker.requestSha256 ?? requestSha256,
+                  };
+                  // If an in-flight/completed pre-Batch-PR-3 checker was dispatched before Item 13 caching,
+                  // its brief asked for all scanned flags — keep all flags in expectedFlagIds on reattach.
+                  reusedLegacyUncachedBrief = !candidateBytes
+                    .toString("utf8")
+                    .includes("reused from cache; judge ONLY");
+                }
+              }
+            }
+
+            if (reusedLegacyUncachedBrief) {
+              flagsToJudge = [...enrichedFlags];
+            } else {
+              for (const entry of enrichedFlags) {
+                const exactHit = keepCache.byExactHash.get(`${entry.flag.id}:${entry.contentHash}`);
+                const legacyHit =
+                  !exactHit &&
+                  !keepCache.hashedFlagIds.has(entry.flag.id) &&
+                  SCAN_PY_HASH_FLAG_ID_RE.test(entry.flag.id)
+                    ? keepCache.byLegacyFlagId.get(entry.flag.id)
+                    : undefined;
+                const hit = exactHit ?? legacyHit;
+                if (hit) {
+                  cachedByFlagId.set(entry.flag.id, hit);
+                } else {
+                  flagsToJudge.push(entry);
+                }
               }
             }
 
@@ -2944,17 +3014,27 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                   ? `\n\n(${cachedByFlagId.size} unchanged previously-KEEP flag(s) are reused from cache; judge ONLY the ${flagsToJudge.length} flag(s) listed above.)`
                   : "";
               const briefId = `integrity-${attempt}-${headSha.slice(0, 12)}`;
-              const brief = assembleBrief({
-                runDir: runPaths.runDir,
-                requestPath: runPaths.requestPath,
-                expectedRequestSha256: requestSha256,
-                role: "integrity_judge",
-                briefId,
-                baseSha,
-                headSha,
-                findingContext: `Test-integrity scan flags:\n${flagLines}${cacheNote}`,
-                builderClaims: claims,
-              });
+              const briefRef =
+                reusedExistingBrief ??
+                (() => {
+                  const assembled = assembleBrief({
+                    runDir: runPaths.runDir,
+                    requestPath: runPaths.requestPath,
+                    expectedRequestSha256: requestSha256,
+                    role: "integrity_judge",
+                    briefId,
+                    baseSha,
+                    headSha,
+                    findingContext: `Test-integrity scan flags:\n${flagLines}${cacheNote}`,
+                    builderClaims: claims,
+                  });
+                  return {
+                    briefId: assembled.briefId,
+                    briefPath: assembled.briefPath,
+                    briefSha256: assembled.briefSha256,
+                    requestSha256: assembled.requestSha256,
+                  };
+                })();
               // R-P14 ("code owns the judge's answer shape"): constrain flag_id to an enum of scanned IDs,
               // keep builder claims in separate claim_rulings, and validate 1-to-1 coverage inside runChecker
               // BEFORE cleanup so misses route through repair turn -> fresh retry -> resumable stop (never a throw).
@@ -2967,16 +3047,11 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                 role: "integrity_judge",
                 commitSha: headSha,
                 baseSha,
-                brief: {
-                  briefId: brief.briefId,
-                  briefPath: brief.briefPath,
-                  briefSha256: brief.briefSha256,
-                  requestSha256: brief.requestSha256,
-                },
+                brief: briefRef,
                 lock,
                 capabilities: caps,
                 client,
-                clientRequestId: `fullsend:${runId}:integrity:${attempt}:${headSha}`,
+                clientRequestId: integrityCid,
                 outputSchemaOverride: getIntegrityJudgeOutputSchema({
                   expectedFlagIds,
                   includeClaimRulings: true,
@@ -3584,7 +3659,10 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         await checkpoint("before_stage:preflight");
         const tid = `${runId}:preflight:1`;
         append("transition_started", "preflight", tid, { clientRequestId: `fullsend:${runId}:preflight`, attempt: 1 });
-        const effectiveLockPath = replay.state.lockPath ?? cliLockPath;
+        const snapshotAlreadyExists = existsSync(runPaths.lockSnapshotPath);
+        const effectiveLockPath = snapshotAlreadyExists
+          ? runPaths.lockSnapshotPath
+          : (replay.state.lockPath ?? cliLockPath);
         const preflight = await runPreflight({
           lockPath: effectiveLockPath,
           stateDir,
@@ -3604,13 +3682,16 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         if (!preflight.lockBytes) {
           throw new Error(`Preflight succeeded without lock file bytes for '${preflight.lockPath}'.`);
         }
-        // R-P13: Snapshot validated lock.json into <runDir>/lock.json so target-repo edits never mutate a run's lock.
-        writeFileAtomic(runPaths.lockSnapshotPath, preflight.lockBytes, 0o600);
+        // R-P13: Snapshot validated lock.json once into <runDir>/lock.json so neither target-repo edits
+        // nor a crash between snapshot write and transition_completed can replace the run's pinned lock.
+        if (!snapshotAlreadyExists) {
+          writeFileAtomic(runPaths.lockSnapshotPath, preflight.lockBytes, 0o600);
+        }
         cachedPreflight = { ...preflight, lockPath: runPaths.lockSnapshotPath };
         append("transition_completed", "preflight", tid, {
           bunPath: preflight.bunPath,
           lockPath: runPaths.lockSnapshotPath,
-          sourceLockPath: preflight.lockPath,
+          sourceLockPath: snapshotAlreadyExists ? (replay.state.lockPath ?? preflight.lockPath) : preflight.lockPath,
           lockSha256: preflight.lockSha256,
           origin: preflight.origin,
           tokenSid: preflight.tokenSid,
@@ -4535,6 +4616,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                 });
                 await checkpoint("after_dispatch:merge");
               };
+              verifyPinnedLockOnDisk(replayJournal(runPaths.journalPath).state);
               const usesGateMergeRunner = mergeRunner instanceof GateMergeRunner;
               if (!usesGateMergeRunner) {
                 await recordDispatch();
