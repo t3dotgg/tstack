@@ -2612,8 +2612,11 @@ class GateTests(unittest.TestCase):
         )
         self.assertEqual(
             gate_mod._extract_python_tests(
-                'from unittest import TestCase as Case\nclass Helper:\n    def testConnection(self): pass\n'
-                'class Totals(Case):\n    def testTotal(self): pass\n'
+                'from unittest import TestCase as Case\n'
+                'class CommonCase(Case): pass\n'
+                'Alias = CommonCase\n'
+                'class Helper:\n    def testConnection(self): pass\n'
+                'class Totals(Alias):\n    def testTotal(self): pass\n'
                 'class TestTotals:\n    def testDiscount(self): pass\n'
             ),
             ['Totals.testTotal', 'TestTotals.testDiscount'],
@@ -2767,10 +2770,35 @@ class GateTests(unittest.TestCase):
         (nested_wt / 'Cargo.toml').write_text('[package]\nname = "alpha"\nversion = "0.1.0"\n')
         (nested_wt / 'sub' / 'Cargo.toml').write_text(
             '[package]\nname = "alpha"\nversion = "0.1.0"\n'
+            '[lib]\nname = "alpha"\npath = "shared.rs"\n'
             '[[test]]\nname = "regression"\npath = "integration/regression.rs"\n'
+            '[[test]]\nname = "dual"\npath = "shared.rs"\n'
         )
+        (nested_wt / 'sub' / 'shared.rs').write_text('pub fn val() -> bool { true }\n')
         (nested_wt / 'sub' / 'integration' / 'regression.rs').write_text('#[test] fn reg() {}\n')
         self.assertTrue(gate_mod._is_cargo_manifest_test_file(nested_wt, 'sub/integration/regression.rs'))
+        # Dual-use [lib] + [[test]] file MUST NOT qualify for whole-file overlay.
+        self.assertFalse(gate_mod._is_cargo_manifest_test_file(nested_wt, 'sub/shared.rs'))
+        self.assertTrue(gate_mod._is_cargo_non_test_target_file(nested_wt, 'sub/shared.rs'))
+        # Implicit path-dependency workspace member (`[workspace]` + `alpha = { path = "alpha" }`) is accepted.
+        imp_ws = f.root / 'imp_ws'
+        (imp_ws / 'src').mkdir(parents=True)
+        (imp_ws / 'alpha' / 'src').mkdir(parents=True)
+        (imp_ws / 'Cargo.toml').write_text(
+            '[package]\nname = "rootpkg"\nversion = "0.1.0"\n'
+            '[dependencies]\nalpha = { path = "alpha" }\n'
+            '[workspace]\n'
+        )
+        (imp_ws / 'src' / 'lib.rs').write_text('pub fn r() {}\n')
+        (imp_ws / 'alpha' / 'Cargo.toml').write_text('[package]\nname = "alpha"\nversion = "0.1.0"\n')
+        (imp_ws / 'alpha' / 'src' / 'lib.rs').write_text('#[cfg(test)] mod tests { #[test] fn reg() {} }\n')
+        cargo_imp_ok = b'     Running unittests src/lib.rs (target/debug/deps/alpha-eeeeeeee)\n\nrunning 1 test\ntest tests::reg ... ok\n'
+        self.assertIsNone(
+            gate_mod._verify_runner_test_outcome(
+                cargo_imp_ok, 'alpha/src/lib.rs', 'tests::reg', 'pass',
+                worktree=imp_ws, command=['cargo', 'test', '--offline', '-p', 'alpha', 'tests::reg'],
+            )
+        )
         cargo_root_alpha = b'     Running unittests src/lib.rs (target/debug/deps/alpha-dddddddd)\n\nrunning 1 test\ntest tests::same ... FAILED\n'
         self.assertIsNotNone(
             gate_mod._verify_runner_test_outcome(
