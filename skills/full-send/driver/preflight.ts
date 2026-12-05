@@ -41,6 +41,7 @@ export interface PreflightResult {
   readonly ok: boolean;
   readonly bunPath?: string;
   readonly lockPath: string;
+  readonly lockBytes?: Buffer;
   readonly lockSha256?: string;
   readonly legacyLockSha256Candidates?: ReadonlyArray<string>;
   readonly origin?: string;
@@ -120,10 +121,12 @@ export async function runPreflight(opts: PreflightOptions = {}): Promise<Preflig
   }
 
   let lock: LockFile | undefined;
+  let lockBytes: Buffer | undefined;
   let lockSha256: string | undefined;
   let legacyLockSha256Candidates: ReadonlyArray<string> | undefined;
   try {
     const raw = readLockFileRaw(lockPath);
+    lockBytes = raw.lockBytes;
     lockSha256 = raw.lockSha256;
     legacyLockSha256Candidates = raw.legacyLockSha256Candidates;
     const staticCheck = validateLockFile(raw.parsed);
@@ -243,6 +246,7 @@ export async function runPreflight(opts: PreflightOptions = {}): Promise<Preflig
     ok: errors.length === 0,
     bunPath,
     lockPath,
+    ...(lockBytes ? { lockBytes } : {}),
     lockSha256,
     ...(legacyLockSha256Candidates ? { legacyLockSha256Candidates } : {}),
     origin,

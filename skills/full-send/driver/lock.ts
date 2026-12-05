@@ -302,6 +302,7 @@ export function computePreFixDLockDigestsFromText(rawText: string, parsed: unkno
 
 export function readLockFileRaw(lockPath = defaultLockPath()): {
   readonly lockPath: string;
+  readonly lockBytes: Buffer;
   readonly lockSha256: string;
   readonly legacyLockSha256Candidates: ReadonlyArray<string>;
   readonly parsed: unknown;
@@ -311,7 +312,7 @@ export function readLockFileRaw(lockPath = defaultLockPath()): {
   const lockSha256 = createHash("sha256").update(bytes).digest("hex");
   const parsed = JSON.parse(rawText) as unknown;
   const legacyLockSha256Candidates = computePreFixDLockDigestsFromText(rawText, parsed);
-  return { lockPath, lockSha256, legacyLockSha256Candidates, parsed };
+  return { lockPath, lockBytes: bytes, lockSha256, legacyLockSha256Candidates, parsed };
 }
 
 export function loadLockFile(lockPath = defaultLockPath()): {

@@ -33,6 +33,7 @@ import {
   type RunStatus,
   sha256Bytes,
   type SweepConfigRecord,
+  writeFileAtomic,
   writeWorkerMeta,
 } from "./journal.ts";
 import { defaultLockPath, matchesPinnedLockDigest } from "./lock.ts";
@@ -625,7 +626,12 @@ export async function runDriver(runId: string, opts: DriverOptions = {}): Promis
           if (!preflight.ok) {
             throw new Error(`Preflight refused run: ${preflight.errors.join("; ")}`);
           }
-          cachedPreflight = preflight;
+          if (!preflight.lockBytes) {
+            throw new Error(`Preflight succeeded without lock file bytes for '${preflight.lockPath}'.`);
+          }
+          // R-P13: Snapshot validated lock.json into <runDir>/lock.json so target-repo edits never mutate a run's lock.
+          writeFileAtomic(runPaths.lockSnapshotPath, preflight.lockBytes, 0o600);
+          cachedPreflight = { ...preflight, lockPath: runPaths.lockSnapshotPath };
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
           append("transition_failed", stage, transitionId, { error: message });
@@ -635,7 +641,8 @@ export async function runDriver(runId: string, opts: DriverOptions = {}): Promis
         await opts.onCheckpoint?.("after_side_effect:preflight");
         append("transition_completed", stage, transitionId, {
           bunPath: preflight.bunPath,
-          lockPath: preflight.lockPath,
+          lockPath: runPaths.lockSnapshotPath,
+          sourceLockPath: preflight.lockPath,
           lockSha256: preflight.lockSha256,
           origin: preflight.origin,
           tokenSid: preflight.tokenSid,
@@ -664,7 +671,9 @@ export async function runDriver(runId: string, opts: DriverOptions = {}): Promis
             }
             let activePreflight = cachedPreflight;
             if (!activePreflight) {
-              const effectiveLockPath = state.lockPath ?? cliLockPath;
+              const effectiveLockPath = existsSync(runPaths.lockSnapshotPath)
+                ? runPaths.lockSnapshotPath
+                : (state.lockPath ?? cliLockPath);
               activePreflight = await runPreflight({
                 lockPath: effectiveLockPath,
                 stateDir,

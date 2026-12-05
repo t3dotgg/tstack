@@ -23,6 +23,8 @@ import {
   type BuilderFindingResponse,
   CATEGORY_GENERAL_RULE_THRESHOLD,
   type EntryPointSpec,
+  type IntegrityClaimRuling,
+  type IntegrityClaimStatus,
   type KeyGradeMode,
   MISSING_GENERAL_RULE_CATEGORY,
   normalizeCategorySlug,
@@ -150,6 +152,7 @@ export interface RunPaths {
   readonly runId: string;
   readonly runDir: string;
   readonly requestPath: string;
+  readonly lockSnapshotPath: string;
   readonly journalPath: string;
   readonly workerMetaPath: string;
   readonly workerLogPath: string;
@@ -480,6 +483,7 @@ export interface SweepRunRecord {
 export interface IntegrityRunRecord {
   readonly attempt: number;
   readonly headSha: string;
+  readonly baseSha?: string;
   readonly status: "clean" | "passed" | "changes_required";
   readonly flags: ReadonlyArray<string>;
   readonly rulings: ReadonlyArray<{
@@ -488,8 +492,12 @@ export interface IntegrityRunRecord {
     readonly category?: string;
     readonly originalRuling?: "REPLACE" | "REVERT";
     readonly downgradedToNit?: boolean;
+    readonly contentHash?: string;
     readonly reason: string;
   }>;
+  readonly claimRulings?: ReadonlyArray<IntegrityClaimRuling>;
+  readonly cachedFlagIds?: ReadonlyArray<string>;
+  readonly judgedFlagIds?: ReadonlyArray<string>;
   readonly judgeModel?: string;
   readonly recordedSeq: number;
   readonly recordedAt: string;
@@ -911,6 +919,7 @@ export function resolveRunPaths(
     runId,
     runDir,
     requestPath: join(runDir, "request.txt"),
+    lockSnapshotPath: join(runDir, "lock.json"),
     journalPath: join(runDir, "journal.jsonl"),
     workerMetaPath: join(runDir, "worker.json"),
     workerLogPath: join(runDir, "worker.log"),
@@ -2444,6 +2453,7 @@ export function replayJournal(journalPath: string): ReplayResult {
             readonly category?: string;
             readonly originalRuling?: "REPLACE" | "REVERT";
             readonly downgradedToNit?: boolean;
+            readonly contentHash?: string;
             readonly reason: string;
           }> = [];
           if (Array.isArray(p.rulings)) {
@@ -2462,12 +2472,17 @@ export function replayJournal(journalPath: string): ReplayResult {
                 const origRuling =
                   o.originalRuling === "REPLACE" || o.originalRuling === "REVERT" ? o.originalRuling : undefined;
                 const downgraded = o.downgradedToNit === true;
+                const contentHash =
+                  typeof o.contentHash === "string" && o.contentHash.trim().length > 0
+                    ? o.contentHash.trim()
+                    : undefined;
                 rulings.push({
                   flagId: o.flagId,
                   ruling: o.ruling,
                   ...(cat ? { category: cat } : {}),
                   ...(origRuling ? { originalRuling: origRuling } : {}),
                   ...(downgraded ? { downgradedToNit: true } : {}),
+                  ...(contentHash ? { contentHash } : {}),
                   reason: o.reason,
                 });
                 if (cat && (o.ruling === "REPLACE" || o.ruling === "REVERT" || origRuling !== undefined)) {
@@ -2476,15 +2491,41 @@ export function replayJournal(journalPath: string): ReplayResult {
               }
             }
           }
+          const claimRulings: IntegrityClaimRuling[] = [];
+          if (Array.isArray(p.claimRulings)) {
+            for (const item of p.claimRulings) {
+              if (typeof item !== "object" || item === null) continue;
+              const o = item as Record<string, unknown>;
+              if (
+                typeof o.claim === "string" &&
+                (o.status === "verified" || o.status === "unverified" || o.status === "contradicted") &&
+                typeof o.reason === "string"
+              ) {
+                claimRulings.push({
+                  claim: o.claim,
+                  status: o.status as IntegrityClaimStatus,
+                  reason: o.reason,
+                });
+              }
+            }
+          }
           integrityRuns.push({
             attempt: p.attempt,
             headSha: p.headSha,
+            ...(typeof p.baseSha === "string" && p.baseSha.trim().length > 0 ? { baseSha: p.baseSha.trim() } : {}),
             status: p.status,
             flags:
               Array.isArray(p.flags) && p.flags.every((f) => typeof f === "string")
                 ? [...(p.flags as string[])]
                 : [],
             rulings,
+            ...(claimRulings.length > 0 ? { claimRulings } : {}),
+            ...(Array.isArray(p.cachedFlagIds) && p.cachedFlagIds.every((f) => typeof f === "string")
+              ? { cachedFlagIds: [...(p.cachedFlagIds as string[])] }
+              : {}),
+            ...(Array.isArray(p.judgedFlagIds) && p.judgedFlagIds.every((f) => typeof f === "string")
+              ? { judgedFlagIds: [...(p.judgedFlagIds as string[])] }
+              : {}),
             ...(typeof p.judgeModel === "string" ? { judgeModel: p.judgeModel } : {}),
             recordedSeq: entry.seq,
             recordedAt: entry.ts,
