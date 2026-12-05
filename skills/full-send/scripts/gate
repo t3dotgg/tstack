@@ -2116,7 +2116,7 @@ def _extract_js_ts_tests(source: str) -> list[str]:
                     name = ''
                     if j + 1 < tlen and tokens[j + 1][0] == 'str':
                         raw_name = ' '.join(tokens[j + 1][1].split())
-                        name = raw_name[:80]
+                        name = raw_name[:256]
                     if not name:
                         unnamed += 1
                         name = f'{text}{".each" if is_each else ""}#{unnamed}'
