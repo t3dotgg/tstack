@@ -2131,7 +2131,8 @@ def _extract_python_tests(source: str) -> list[str]:
             if isinstance(node, ast.ClassDef):
                 visit(node.body, [*class_stack, node.name])
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                if node.name.startswith('test_') or node.name == 'test':
+                is_test_fn = node.name.startswith('test') if class_stack else (node.name.startswith('test_') or node.name == 'test')
+                if is_test_fn:
                     prefix = f'{".".join(class_stack)}.' if class_stack else ''
                     found.append(f'{prefix}{node.name}')
 
@@ -2924,6 +2925,7 @@ def _unittest_discovery_roots(command: list[str] | None, worktree: Path | None =
         i += 1
 
     raw_start = start_dir if start_dir is not None else '.'
+    base_root = (worktree / _norm_repo_rel(top_dir)) if (worktree is not None and top_dir is not None) else worktree
     is_dotted_pkg = (
         '/' not in raw_start
         and '\\' not in raw_start
@@ -2931,13 +2933,14 @@ def _unittest_discovery_roots(command: list[str] | None, worktree: Path | None =
         and not raw_start.startswith('.')
         and all(part.isidentifier() for part in raw_start.split('.'))
         and (
-            worktree is None
-            or (not (worktree / raw_start).is_dir() and (worktree / raw_start.replace('.', '/')).is_dir())
+            base_root is None
+            or (not (base_root / raw_start).is_dir() and (base_root / raw_start.replace('.', '/')).is_dir())
         )
     )
     if is_dotted_pkg:
-        start_rel = _norm_repo_rel(raw_start.replace('.', '/'))
         top_rel = _norm_repo_rel(top_dir) if top_dir is not None else '.'
+        dotted_path = raw_start.replace('.', '/')
+        start_rel = _norm_repo_rel(f'{top_rel}/{dotted_path}') if top_rel != '.' else _norm_repo_rel(dotted_path)
         return start_rel, top_rel
     start_rel = _norm_repo_rel(raw_start)
     top_rel = _norm_repo_rel(top_dir) if top_dir is not None else start_rel
@@ -3055,9 +3058,31 @@ def _parse_swift_test_targets(pkg_swift: Path) -> list[tuple[str, str]]:
     return targets
 
 
-def _swift_command_exclusively_targets_module(command: list[str] | None, target_name: str) -> bool:
-    if not command:
+def _swift_c99_module_name(target_name: str) -> str:
+    return re.sub(r'[^A-Za-z0-9_]', '_', target_name)
+
+
+def _swift_filter_strictly_matches_prefix(filt: str, prefixes: tuple[str, ...]) -> bool:
+    """Return True only when a single Swift `--filter` contains no regex alternation/grouping/wildcards
+    and strictly anchors to one of `prefixes` followed by `.` or `/`."""
+    if any(ch in filt for ch in ('|', '(', ')', '[', ']', '*', '+', '?', '{', '}')):
         return False
+    body = filt[1:] if filt.startswith('^') else filt
+    body = body[:-1] if body.endswith('$') else body
+    if '^' in body or '$' in body:
+        return False
+    unescaped = body.replace('\\.', '.').replace('\\/', '/')
+    if '\\' in unescaped:
+        return False
+    return any(
+        unescaped == p or unescaped.startswith(f'{p}.') or unescaped.startswith(f'{p}/')
+        for p in prefixes
+    )
+
+
+def _swift_command_filters(command: list[str] | None) -> list[str]:
+    if not command:
+        return []
     filters: list[str] = []
     i = 0
     while i < len(command):
@@ -3071,9 +3096,26 @@ def _swift_command_exclusively_targets_module(command: list[str] | None, target_
             i += 1
             continue
         i += 1
-    if not filters:
+    return filters
+
+
+def _swift_command_exclusively_targets_module(command: list[str] | None, target_name: str) -> bool:
+    filters = _swift_command_filters(command)
+    if len(filters) != 1:
         return False
-    return all(f.startswith(f'{target_name}.') or f.startswith(f'^{target_name}\\.') for f in filters)
+    c99 = _swift_c99_module_name(target_name)
+    return _swift_filter_strictly_matches_prefix(filters[0], (target_name, c99))
+
+
+def _swift_command_exclusively_targets_suite(command: list[str] | None, target_name: str, suite_name: str) -> bool:
+    filters = _swift_command_filters(command)
+    if len(filters) != 1:
+        return False
+    c99 = _swift_c99_module_name(target_name)
+    return _swift_filter_strictly_matches_prefix(
+        filters[0],
+        (f'{target_name}.{suite_name}', f'{c99}.{suite_name}', suite_name),
+    )
 
 
 def _expected_swift_identity(
@@ -3081,12 +3123,14 @@ def _expected_swift_identity(
     target_file: str,
     test_name: str,
     command: list[str] | None,
-) -> tuple[str | None, bool, str | None]:
-    """Return `(expected_module, swift_testing_ambiguous, err)` for a Swift test file."""
+) -> tuple[str | None, bool, set[str], str | None]:
+    """Return `(expected_module, swift_testing_ambiguous, same_target_colliding_suites, err)` for a Swift test file."""
     norm_target = _norm_repo_rel(target_file)
     parts = PurePosixPath(norm_target).parts
     expected_mod: str | None = None
     swift_testing_ambiguous = False
+    colliding_suites: set[str] = set()
+    target_suite, target_leaf = (test_name.split('.', 1) if '.' in test_name else ('', test_name))
 
     if worktree is not None:
         root_res = worktree.resolve()
@@ -3102,15 +3146,17 @@ def _expected_swift_identity(
         if pkg_root is not None:
             rel_from_pkg = (root_res / norm_target).relative_to(pkg_root).as_posix()
             targets = _parse_swift_test_targets(pkg_root / 'Package.swift')
+            expected_path: str | None = None
             for tname, tpath in targets:
                 try:
                     PurePosixPath(rel_from_pkg).relative_to(PurePosixPath(tpath))
                     expected_mod = tname
+                    expected_path = tpath
                     break
                 except ValueError:
                     continue
             if expected_mod is not None:
-                # Check if another Swift test target also defines `test_name` (relevant for Swift Testing output).
+                # Check if another Swift test target also defines `test_name` (relevant for module-less Swift Testing).
                 for other_name, other_path in targets:
                     if other_name == expected_mod:
                         continue
@@ -3127,11 +3173,23 @@ def _expected_swift_identity(
                             continue
                     if swift_testing_ambiguous:
                         break
+                # Record any OTHER suites in the same target that define `target_leaf` (for parallel suite disambiguation).
+                if expected_path is not None:
+                    own_dir = pkg_root / expected_path
+                    if own_dir.is_dir():
+                        for sf in own_dir.rglob('*.swift'):
+                            try:
+                                for item in _extract_swift_tests(sf.read_text(encoding='utf-8', errors='replace')):
+                                    s_name, l_name = (item.split('.', 1) if '.' in item else ('', item))
+                                    if l_name == target_leaf and s_name != target_suite:
+                                        colliding_suites.add(s_name)
+                            except OSError:
+                                continue
     if expected_mod is None and len(parts) >= 2 and parts[0] == 'Tests':
         expected_mod = parts[1]
     if expected_mod is None:
-        return None, False, f'cannot determine Swift test target module for {target_file}'
-    return expected_mod, swift_testing_ambiguous, None
+        return None, False, set(), f'cannot determine Swift test target module for {target_file}'
+    return expected_mod, swift_testing_ambiguous, colliding_suites, None
 
 
 def _parse_cargo_toml_names(cargo_toml: Path) -> tuple[str | None, str | None, set[str]]:
@@ -3176,24 +3234,21 @@ def _parse_cargo_toml_names(cargo_toml: Path) -> tuple[str | None, str | None, s
         return pkg_name, lib_name, bin_names
 
 
-def _cargo_command_exclusively_targets_package(
-    command: list[str] | None,
-    pkg_name: str,
-    crate_rel: str,
-    worktree: Path | None = None,
-) -> bool:
+def _cargo_command_selected_packages(command: list[str] | None) -> tuple[list[str], bool]:
+    """Return `(selected_pkgs, has_workspace_or_all)` parsed from a Cargo command before `--`."""
     if not command:
-        return False
-    manifest_rel = 'Cargo.toml' if crate_rel == '.' else f'{crate_rel}/Cargo.toml'
+        return [], False
     selected_pkgs: list[str] = []
-    manifest_paths: list[str] = []
+    has_workspace = False
     i = 0
     while i < len(command):
         arg = command[i]
         if arg == '--':
             break
         if arg in ('--workspace', '--all'):
-            return False
+            has_workspace = True
+            i += 1
+            continue
         if arg in ('-p', '--package') and i + 1 < len(command):
             selected_pkgs.append(command[i + 1])
             i += 2
@@ -3206,29 +3261,15 @@ def _cargo_command_exclusively_targets_package(
             selected_pkgs.append(arg[2:])
             i += 1
             continue
-        if arg == '--manifest-path' and i + 1 < len(command):
-            manifest_paths.append(_norm_repo_rel(command[i + 1]))
-            i += 2
-            continue
-        if arg.startswith('--manifest-path='):
-            manifest_paths.append(_norm_repo_rel(arg.split('=', 1)[1]))
-            i += 1
-            continue
         i += 1
-    if selected_pkgs:
-        if len(set(selected_pkgs)) != 1 or selected_pkgs[0] != pkg_name:
-            return False
-        return True
-    if len(manifest_paths) == 1 and manifest_paths[0] == manifest_rel:
-        if worktree is not None:
-            try:
-                ct_text = (worktree / manifest_rel).read_text(encoding='utf-8', errors='replace')
-                if re.search(r'(?m)^\s*\[workspace\]', ct_text):
-                    return False
-            except OSError:
-                return False
-        return True
-    return False
+    return selected_pkgs, has_workspace
+
+
+def _cargo_command_exclusively_targets_package(command: list[str] | None, pkg_name: str) -> bool:
+    selected_pkgs, has_workspace = _cargo_command_selected_packages(command)
+    if has_workspace:
+        return False
+    return bool(selected_pkgs) and set(selected_pkgs) == {pkg_name}
 
 
 def _expected_cargo_identity(
@@ -3264,6 +3305,15 @@ def _expected_cargo_identity(
                 crate_rel = '/'.join(parts[:idx]) if idx > 0 else '.'
                 break
 
+    # If the Cargo command explicitly selects `-p`/`--package`, it MUST exclusively select this package.
+    if pkg_name is not None:
+        selected_pkgs, _ = _cargo_command_selected_packages(command)
+        if selected_pkgs and set(selected_pkgs) != {pkg_name}:
+            return (
+                set(), '', None,
+                f'Cargo command selects package(s) {", ".join(sorted(set(selected_pkgs)))}, not {pkg_name} for {target_file}',
+            )
+
     try:
         rel_in_crate = (
             PurePosixPath(norm_target).relative_to(PurePosixPath(crate_rel)).as_posix()
@@ -3272,33 +3322,56 @@ def _expected_cargo_identity(
     except ValueError:
         return set(), '', None, f'cannot resolve crate-relative path for Rust test {target_file}'
 
-    if rel_in_crate.startswith('tests/'):
-        if worktree is not None and pkg_name:
-            # If multiple workspace crates define the same `tests/<file>.rs` path, require selecting ONLY this package.
-            dup_crates = 0
-            for ct in worktree.rglob('Cargo.toml'):
-                if '.git' in ct.parts or 'target' in ct.parts:
-                    continue
-                if (ct.parent / rel_in_crate).is_file():
-                    dup_crates += 1
-            if dup_crates > 1 and not _cargo_command_exclusively_targets_package(command, pkg_name, crate_rel, worktree):
+    def _check_workspace_target_collision(kind: str, stems: set[str] | None) -> str | None:
+        if worktree is None or pkg_name is None:
+            return None
+        own_ct = (worktree / crate_rel / 'Cargo.toml').resolve()
+        for ct in worktree.rglob('Cargo.toml'):
+            if '.git' in ct.parts or 'target' in ct.parts:
+                continue
+            if ct.resolve() == own_ct:
+                continue
+            op, ol, ob = _parse_cargo_toml_names(ct)
+            if op is None:
+                continue
+            collides = False
+            if kind == 'integration':
+                collides = (ct.parent / rel_in_crate).is_file()
+            elif kind == 'lib' and stems is not None:
+                other_lib_stem = (ol or op).replace('-', '_')
+                collides = (ct.parent / 'src' / 'lib.rs').is_file() and other_lib_stem in stems
+            elif kind == 'bin' and stems is not None:
+                other_stems = {op, op.replace('-', '_')} | ob | {b.replace('-', '_') for b in ob}
+                collides = (ct.parent / 'src' / 'main.rs').is_file() and bool(other_stems & stems)
+            elif kind == 'src' and stems is not None:
+                other_stems = {op, op.replace('-', '_'), (ol or op).replace('-', '_')} | ob | {b.replace('-', '_') for b in ob}
+                collides = bool(other_stems & stems)
+            if collides and not _cargo_command_exclusively_targets_package(command, pkg_name):
                 return (
-                    set(), '', None,
-                    f'ambiguous Cargo test target {rel_in_crate} across multiple crates; pass exclusively `-p {pkg_name}` to target {target_file}',
+                    f'ambiguous Cargo test target for {target_file} (collides with package {op}); '
+                    f'pass exclusively `-p {pkg_name}`'
                 )
+        return None
+
+    if rel_in_crate.startswith('tests/'):
+        err = _check_workspace_target_collision('integration', None)
+        if err:
+            return set(), '', None, err
         stem = PurePosixPath(rel_in_crate).stem
         return {rel_in_crate, norm_target}, full_name, {stem, stem.replace('-', '_')}, None
 
     if rel_in_crate == 'src/lib.rs':
-        stems: set[str] | None = None
-        if pkg_name:
-            stems = {(lib_name or pkg_name).replace('-', '_')}
+        stems: set[str] | None = {(lib_name or pkg_name).replace('-', '_')} if pkg_name else None
+        err = _check_workspace_target_collision('lib', stems)
+        if err:
+            return set(), '', None, err
         return {'src/lib.rs', norm_target}, full_name, stems, None
 
     if rel_in_crate == 'src/main.rs':
-        stems = None
-        if pkg_name:
-            stems = {pkg_name, pkg_name.replace('-', '_')} | bin_names | {b.replace('-', '_') for b in bin_names}
+        stems = ({pkg_name, pkg_name.replace('-', '_')} | bin_names | {b.replace('-', '_') for b in bin_names}) if pkg_name else None
+        err = _check_workspace_target_collision('bin', stems)
+        if err:
+            return set(), '', None, err
         return {'src/main.rs', norm_target}, full_name, stems, None
 
     if rel_in_crate.startswith('src/'):
@@ -3309,13 +3382,14 @@ def _expected_cargo_identity(
         targets = {'src/lib.rs', 'src/main.rs'}
         if crate_rel != '.':
             targets.update({f'{crate_rel}/src/lib.rs', f'{crate_rel}/src/main.rs'})
-        stems = None
-        if pkg_name:
-            stems = {
-                pkg_name,
-                pkg_name.replace('-', '_'),
-                (lib_name or pkg_name).replace('-', '_'),
-            } | bin_names | {b.replace('-', '_') for b in bin_names}
+        stems = (
+            {pkg_name, pkg_name.replace('-', '_'), (lib_name or pkg_name).replace('-', '_')}
+            | bin_names
+            | {b.replace('-', '_') for b in bin_names}
+        ) if pkg_name else None
+        err = _check_workspace_target_collision('src', stems)
+        if err:
+            return set(), '', None, err
         return targets, expected_id, stems, None
 
     return set(), '', None, f'cannot determine Cargo test target for {target_file}'
@@ -3370,20 +3444,23 @@ def _verify_runner_test_outcome(
             return cargo_err
 
     expected_swift_mod: str | None = None
+    expected_swift_c99_mod: str | None = None
     swift_testing_ambiguous = False
+    swift_colliding_suites: set[str] = set()
     if target_file.endswith('.swift'):
-        expected_swift_mod, swift_testing_ambiguous, swift_err = _expected_swift_identity(
+        expected_swift_mod, swift_testing_ambiguous, swift_colliding_suites, swift_err = _expected_swift_identity(
             worktree, target_file, test_name, command,
         )
         if swift_err:
             return swift_err
+        expected_swift_c99_mod = _swift_c99_module_name(expected_swift_mod) if expected_swift_mod else None
 
     saw_fail = False
     saw_pass = False
     current_file_header: str | None = None
     cargo_target_matches = False
     pending_go_outcomes: list[tuple[str, str]] = []
-    current_swift_suite: str | None = None
+    active_swift_suites: set[str] = set()
 
     for raw_line in text.splitlines():
         line = raw_line.strip()
@@ -3508,16 +3585,21 @@ def _verify_runner_test_outcome(
                         saw_fail = True
                 continue
 
-        # Swift XCTest (requires exact target module + class + method) & Swift Testing (quoted or unquoted).
+        # Swift XCTest (requires exact compiled module + class + method) & Swift Testing (parallel suite set).
         if target_file.endswith('.swift'):
             m_s = SWIFT_SUITE_RE.match(line)
             if m_s:
-                current_swift_suite = (m_s.group(1) or m_s.group(2) or '').strip() if m_s.group(3) == 'started' else None
+                sname = (m_s.group(1) or m_s.group(2) or '').strip()
+                if m_s.group(3) == 'started':
+                    if sname:
+                        active_swift_suites.add(sname)
+                else:
+                    active_swift_suites.discard(sname)
                 continue
             m_xc = XCTEST_MAC_LINE_RE.match(line) or XCTEST_LINUX_LINE_RE.match(line)
             if m_xc:
                 mod_name, cls_name, meth_name, xc_status = m_xc.group(1), m_xc.group(2), m_xc.group(3), m_xc.group(4)
-                if mod_name == expected_swift_mod and f'{cls_name}.{meth_name}' == test_name:
+                if mod_name == expected_swift_c99_mod and f'{cls_name}.{meth_name}' == test_name:
                     if xc_status == 'passed':
                         saw_pass = True
                     else:
@@ -3527,8 +3609,22 @@ def _verify_runner_test_outcome(
             if m_st and not swift_testing_ambiguous:
                 raw_st = (m_st.group(2) or m_st.group(3) or '').strip()
                 st_name = raw_st[:-2] if raw_st.endswith('()') else raw_st
-                st_fq = f'{current_swift_suite}.{st_name}' if current_swift_suite else st_name
-                if st_fq == test_name:
+                matched_st = False
+                if '.' in test_name:
+                    target_suite, target_leaf = test_name.split('.', 1)
+                    if st_name == target_leaf and target_suite in active_swift_suites:
+                        other_active = active_swift_suites - {target_suite}
+                        if not other_active:
+                            matched_st = True
+                        elif (expected_swift_mod
+                              and _swift_command_exclusively_targets_suite(command, expected_swift_mod, target_suite)):
+                            matched_st = True
+                        elif worktree is not None and not (other_active & swift_colliding_suites):
+                            matched_st = True
+                else:
+                    if st_name == test_name and (not active_swift_suites or (worktree is not None and not (active_swift_suites & swift_colliding_suites))):
+                        matched_st = True
+                if matched_st:
                     if m_st.group(4) == 'passed':
                         saw_pass = True
                     else:

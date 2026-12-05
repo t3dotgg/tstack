@@ -2610,19 +2610,28 @@ class GateTests(unittest.TestCase):
                 command=disc_cmd,
             )
         )
-        dotted_disc_cmd = [sys.executable, '-m', 'unittest', 'discover', '-s', 'tests.unit', '-v']
+        self.assertEqual(
+            gate_mod._extract_python_tests(
+                'import unittest\nclass Totals(unittest.TestCase):\n'
+                '    def testTotal(self): pass\n    def testDiscount(self): pass\n'
+            ),
+            ['Totals.testTotal', 'Totals.testDiscount'],
+        )
+        src_disc_wt = f.root / 'src_disc_wt'
+        (src_disc_wt / 'src' / 'tests' / 'unit').mkdir(parents=True)
+        src_dotted_cmd = [sys.executable, '-m', 'unittest', 'discover', '-s', 'tests.unit', '-t', 'src', '-v']
         self.assertIsNone(
             gate_mod._verify_runner_test_outcome(
-                b'test_total (tests.unit.test_total.TestTotal) ... ok\n',
-                'tests/unit/test_total.py', 'TestTotal.test_total', 'pass',
-                command=dotted_disc_cmd,
+                b'testTotal (tests.unit.test_total.Totals) ... ok\n',
+                'src/tests/unit/test_total.py', 'Totals.testTotal', 'pass',
+                worktree=src_disc_wt, command=src_dotted_cmd,
             )
         )
         self.assertIsNotNone(
             gate_mod._verify_runner_test_outcome(
-                b'test_total (other.unit.test_total.TestTotal) ... ok\n',
-                'other/unit/test_total.py', 'TestTotal.test_total', 'pass',
-                command=dotted_disc_cmd,
+                b'testTotal (tests.unit.test_total.Totals) ... ok\n',
+                'other/tests/unit/test_total.py', 'Totals.testTotal', 'pass',
+                worktree=src_disc_wt, command=src_dotted_cmd,
             )
         )
         # Go package binding: alpha failure must NOT exempt beta/total_test.go::TestTotal, and duplicate
@@ -2683,8 +2692,12 @@ class GateTests(unittest.TestCase):
         )
         ws_wt = f.root / 'ws_wt'
         for pkg in ('alpha', 'beta'):
+            (ws_wt / pkg / 'src').mkdir(parents=True)
             (ws_wt / pkg / 'tests').mkdir(parents=True)
-            (ws_wt / pkg / 'Cargo.toml').write_text(f'[package]\nname = "{pkg}"\nversion = "0.1.0"\n')
+            (ws_wt / pkg / 'Cargo.toml').write_text(
+                f'[package]\nname = "{pkg}"\nversion = "0.1.0"\n[lib]\nname = "shared_lib"\n'
+            )
+            (ws_wt / pkg / 'src' / 'lib.rs').write_text('#[cfg(test)] mod tests { #[test] fn same() {} }\n')
             (ws_wt / pkg / 'tests' / 'common.rs').write_text('#[test] fn shared() {}\n')
         cargo_shared_fail = b'     Running tests/common.rs (target/debug/deps/common-aaaaaaaa)\n\nrunning 1 test\ntest shared ... FAILED\n'
         self.assertIsNotNone(
@@ -2693,19 +2706,43 @@ class GateTests(unittest.TestCase):
                 worktree=ws_wt, command=['cargo', 'test', '-p', 'alpha', '-p', 'beta', '--test', 'common'],
             )
         )
+        self.assertIsNotNone(
+            gate_mod._verify_runner_test_outcome(
+                cargo_shared_fail, 'beta/tests/common.rs', 'shared', 'fail',
+                worktree=ws_wt, command=['cargo', 'test', '--manifest-path', 'beta/Cargo.toml', '--test', 'common'],
+            )
+        )
         self.assertIsNone(
             gate_mod._verify_runner_test_outcome(
                 cargo_shared_fail, 'beta/tests/common.rs', 'shared', 'fail',
                 worktree=ws_wt, command=['cargo', 'test', '-p', 'beta', '--test', 'common'],
             )
         )
-        # Swift XCTest module binding and unquoted Swift Testing output.
+        cargo_same_lib = b'     Running unittests src/lib.rs (target/debug/deps/shared_lib-bbbbbbbb)\n\nrunning 1 test\ntest tests::same ... FAILED\n'
+        self.assertIsNotNone(
+            gate_mod._verify_runner_test_outcome(
+                cargo_same_lib, 'beta/src/lib.rs', 'tests::same', 'fail',
+                worktree=ws_wt, command=['cargo', 'test', '-p', 'alpha', '--lib'],
+            )
+        )
+        self.assertIsNone(
+            gate_mod._verify_runner_test_outcome(
+                cargo_same_lib, 'beta/src/lib.rs', 'tests::same', 'fail',
+                worktree=ws_wt, command=['cargo', 'test', '-p', 'beta', '--lib'],
+            )
+        )
+        # Swift XCTest module binding (including hyphenated SwiftPM target names), Swift Testing regex alternation
+        # refusal, and parallel Swift Testing suites.
         sw_wt = f.root / 'sw_wt'
         (sw_wt / 'Tests' / 'AlphaTests').mkdir(parents=True)
         (sw_wt / 'Tests' / 'BetaTests').mkdir(parents=True)
+        (sw_wt / 'Tests' / 'Review-Tests').mkdir(parents=True)
         (sw_wt / 'Package.swift').write_text(
-            'let package = Package(name: "P", targets: [.testTarget(name: "AlphaTests"), .testTarget(name: "BetaTests")])\n'
+            'let package = Package(name: "P", targets: ['
+            '.testTarget(name: "AlphaTests"), .testTarget(name: "BetaTests"), .testTarget(name: "Review-Tests")])\n'
         )
+        (sw_wt / 'Tests' / 'AlphaTests' / 'DupTests.swift').write_text('struct DupTests { @Test func same() {} }\n')
+        (sw_wt / 'Tests' / 'BetaTests' / 'DupTests.swift').write_text('struct DupTests { @Test func same() {} }\n')
         xc_alpha = b"Test Case '-[AlphaTests.TotalTests testTotal]' passed (0.001 seconds).\n"
         self.assertIsNotNone(
             gate_mod._verify_runner_test_outcome(xc_alpha, 'Tests/BetaTests/TotalTests.swift', 'TotalTests.testTotal', 'pass', worktree=sw_wt)
@@ -2713,9 +2750,25 @@ class GateTests(unittest.TestCase):
         self.assertIsNone(
             gate_mod._verify_runner_test_outcome(xc_alpha, 'Tests/AlphaTests/TotalTests.swift', 'TotalTests.testTotal', 'pass', worktree=sw_wt)
         )
-        st_unquoted = '\u25c7 Suite CalcTests started.\n\u2714 Test calculatesTotal() passed after 0.001 seconds.\n'.encode('utf-8')
+        xc_hyphen = b"Test Case '-[Review_Tests.TotalTests testTotal]' passed (0.001 seconds).\n"
         self.assertIsNone(
-            gate_mod._verify_runner_test_outcome(st_unquoted, 'Tests/AlphaTests/CalcTests.swift', 'CalcTests.calculatesTotal', 'pass', worktree=sw_wt)
+            gate_mod._verify_runner_test_outcome(xc_hyphen, 'Tests/Review-Tests/TotalTests.swift', 'TotalTests.testTotal', 'pass', worktree=sw_wt)
+        )
+        st_dup_fail = '\u25c7 Suite DupTests started.\n\u2718 Test same() failed after 0.001 seconds.\n'.encode('utf-8')
+        self.assertIsNotNone(
+            gate_mod._verify_runner_test_outcome(
+                st_dup_fail, 'Tests/AlphaTests/DupTests.swift', 'DupTests.same', 'fail',
+                worktree=sw_wt, command=['swift', 'test', '--filter', r'^AlphaTests\.Never|BetaTests'],
+            )
+        )
+        st_parallel = (
+            '\u25c7 Suite SlowTests started.\n'
+            '\u25c7 Suite FastTests started.\n'
+            '\u2714 Suite FastTests passed after 0.001 seconds.\n'
+            '\u2714 Test slowTotal() passed after 0.002 seconds.\n'
+        ).encode('utf-8')
+        self.assertIsNone(
+            gate_mod._verify_runner_test_outcome(st_parallel, 'Tests/AlphaTests/SlowTests.swift', 'SlowTests.slowTotal', 'pass', worktree=sw_wt)
         )
 
         # 6. Mechanically verify both real bug-fix tests (`T.test_bugfix_rejects_none` and `Other.test_feature_commutes`)
