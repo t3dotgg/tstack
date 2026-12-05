@@ -1994,5 +1994,20 @@ export function buildPullRequestBody(
     }
   }
 
+  // Findings that never block are listed as follow-ups: out-of-scope findings from any round, and the approving
+  // round's `should` findings (a CHANGES round sends in-scope `should` findings to the builder instead).
+  const followUps = new Map<string, string>();
+  const approvedRound = state.reviewLoop?.approved?.round;
+  for (const round of state.reviewLoop?.rounds ?? []) {
+    for (const f of round.findings ?? []) {
+      if (f.in_scope !== false && !(round.round === approvedRound && f.severity === "should")) continue;
+      const where = f.line === null ? f.file : `${f.file}:${f.line}`;
+      followUps.set(`${where}\u0000${f.summary}`, `- \`${where}\` (${f.severity}, round ${round.round}): ${f.summary.replace(/\r?\n/gu, " ")}`);
+    }
+  }
+  if (followUps.size > 0) {
+    lines.push("", "## Follow-ups (not blocking)", "", ...followUps.values());
+  }
+
   return `${lines.join("\n")}\n`;
 }

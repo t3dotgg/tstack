@@ -864,6 +864,94 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
     }
   });
 
+  test("review scope: a round-3 review whose findings are all out of scope approves instead of hitting the round limit", async () => {
+    const { lock } = loadLockFile();
+    const env = makeTempEnv("review-round3-out-of-scope");
+    const headSha2 = env.repo.commitChange("src/csv.ts", "export const parse = (s: string) => [s]; // fix 1\n", "fix 1");
+    const headSha3 = env.repo.commitChange("src/csv.ts", "export const parse = (s: string) => [s]; // fix 2\n", "fix 2");
+    const shaByRound = new Map<number, string>([
+      [1, env.repo.headSha1],
+      [2, headSha2],
+      [3, headSha3],
+    ]);
+    let reviewerLaunches = 0;
+    const fake = startFakeT3Server({
+      requireRegisteredProject: true,
+      outputHandler: () => {
+        reviewerLaunches += 1;
+        const expectedHead = shaByRound.get(reviewerLaunches);
+        if (!expectedHead) throw new Error(`Unexpected review round ${reviewerLaunches}`);
+        // Rounds 1-2: real in-scope blockers. Round 3: deeper edge cases the request never asked for.
+        const findings =
+          reviewerLaunches < 3
+            ? [{ ...makeBlocker(`B${reviewerLaunches}`, `Request rule broken on round ${reviewerLaunches}`), in_scope: true }]
+            : [
+                { ...makeBlocker("E1", "Extremely long multiline field could exhaust memory"), in_scope: false },
+                { ...makeShould("E2", "Consider streaming large files"), in_scope: false },
+              ];
+        return {
+          verdict: "CHANGES",
+          reviewed_base: env.repo.baseSha,
+          reviewed_head: expectedHead,
+          findings,
+        } satisfies ReviewerOutput;
+      },
+    });
+    const client = new McpClient({ mcpUrl: fake.mcpUrl, token: fake.token });
+    const builderRounds: number[] = [];
+    try {
+      await client.initialize();
+      const result = await runReviewLoop({
+        runId: env.runPaths.runId,
+        runDir: env.runPaths.runDir,
+        repoRoot: env.repoDir,
+        baseSha: env.repo.baseSha,
+        headSha: env.repo.headSha1,
+        expectedRequestSha256: env.requestSha256,
+        lock,
+        capabilities: DEFAULT_FAKE_CAPABILITIES,
+        client,
+        requestBuilderReply: (ctx) => {
+          builderRounds.push(ctx.round);
+          return {
+            responses: ctx.reviewOutput.findings.map((f) => ({ finding_id: f.id, action: "fix", reason: `Will fix ${f.id}` })),
+          };
+        },
+        onFix: (ctx: FixContext) => ({
+          proofPassed: true,
+          headSha: ctx.round === 1 ? headSha2 : headSha3,
+          proofSummary: `Proof green after round ${ctx.round}`,
+        }),
+      });
+
+      expect(result.status).toBe("approved");
+      if (result.status !== "approved") throw new Error(`expected approved, got ${result.status}`);
+      expect(result.roundsUsed).toBe(3);
+      expect(result.headSha).toBe(headSha3);
+      expect(reviewerLaunches).toBe(3);
+      // Only the two in-scope rounds went back to the builder.
+      expect(builderRounds).toEqual([1, 2]);
+      // Code, not the reviewer's verdict, decided: the out-of-scope round approves, and its findings stay journaled.
+      expect(result.reviewOutput.verdict).toBe("APPROVE");
+      const replayed = replayJournal(env.runPaths.journalPath).state;
+      const round3 = replayed.reviewLoop?.rounds.find((r) => r.round === 3);
+      expect(round3?.findings?.map((f) => [f.id, f.in_scope])).toEqual([
+        ["E1", false],
+        ["E2", false],
+      ]);
+      // Out-of-scope findings are listed as follow-ups in the PR body.
+      const { buildPullRequestBody } = await import("./pr.ts");
+      const prBody = buildPullRequestBody(replayed, { headSha: headSha3, baseBranch: "main" });
+      expect(prBody).toContain("## Follow-ups (not blocking)");
+      expect(prBody).toContain("Extremely long multiline field could exhaust memory");
+      expect(prBody).toContain("Consider streaming large files");
+    } finally {
+      await client.close();
+      fake.stop();
+      env.cleanup();
+    }
+  });
+
   test("planted fourth round: 3 rounds of blockers stop cleanly, launch strictly 3 reviewers, and refuse 4th round on replay or crash", async () => {
     const { lock } = loadLockFile();
     const env = makeTempEnv("review-planted-fourth-round");

@@ -507,6 +507,7 @@ export function parseReviewerFinding(raw: unknown): ReviewerFinding | undefined 
     line,
     summary,
     claim_challenged: claimChallenged,
+    ...(typeof raw.in_scope === "boolean" ? { in_scope: raw.in_scope } : {}),
   };
 }
 

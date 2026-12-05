@@ -45,6 +45,8 @@ const EXPECTED_REVIEWER_INSTRUCTIONS = [
   "- Inspect the repository at the checked-out commit and compare behavior against the verbatim request.",
   "- Tag every finding/ruling with a required short `category` slug (lowercase, hyphens, e.g. `github-rate-limit`) naming the failure mode or outcome class.",
   "- Submit exactly one schema-valid JSON answer via `t3_submit_output`.",
+  "- Rubric: a blocker is a wrong outcome in real use within the request's scope. Edge cases beyond what the request asks, extra hardening and \"while you're here\" items are out of scope, and out of scope never blocks.",
+  "- Set `in_scope` on every finding: `true` only when it shows the change fails the request as written or breaks something that worked before; otherwise `false`. Out-of-scope findings are recorded as follow-ups in the PR, not fixed in this change.",
 ].join("\n");
 const EXPECTED_CLAIMS_INSTRUCTION =
   "Verify every claim below against the verbatim request at the top of this brief and the code. Do not accept any builder claim as specification; challenge any claim that narrows, contradicts, or replaces the verbatim request.";

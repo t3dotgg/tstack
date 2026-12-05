@@ -131,7 +131,13 @@ export interface ReviewerFinding {
   readonly line: number | null;
   readonly summary: string;
   readonly claim_challenged: string | null;
+  /** Whether the finding shows the change fails the request as written or breaks what worked before. Absent (journals from before the field existed) counts as in scope. */
+  readonly in_scope?: boolean;
 }
+
+/** Code, not the reviewer, decides blocking: only an in-scope blocker counts toward CHANGES. */
+export const isBlockingFinding = (f: { readonly severity?: ReviewerFinding["severity"]; readonly in_scope?: boolean }): boolean =>
+  f.severity === "blocker" && f.in_scope !== false;
 
 export interface ReviewerOutput {
   readonly verdict: "APPROVE" | "CHANGES";
@@ -1056,6 +1062,7 @@ const REVIEWER_FINDING_DEF = s.object({
   line: s.nullable(s.int({ min: 1 })),
   summary: s.string({ nonEmpty: true }),
   claim_challenged: s.nullable(s.string({ nonEmpty: true })),
+  in_scope: s.optionalInValidator(s.boolean()),
 });
 
 const REVIEWER_WIRE_DEF = s.object({
@@ -1075,7 +1082,7 @@ const REVIEWER_DEF: OutputSchema<ReviewerOutput> = {
         if (seenIds.has(f.id)) itemErrors.push(`duplicate finding id '${f.id}'`);
         seenIds.add(f.id);
       }
-      if (f.severity === "blocker") hasBlocker = true;
+      if (isBlockingFinding(f)) hasBlocker = true;
     });
     const parsed = s.object({
       verdict: s.enum(["APPROVE", "CHANGES"] as const),
@@ -1090,7 +1097,8 @@ const REVIEWER_DEF: OutputSchema<ReviewerOutput> = {
     if (parsed.verdict === "CHANGES" && Array.isArray(raw.findings) && raw.findings.length === 0) {
       errors.push("verdict 'CHANGES' requires at least one finding");
     }
-    return parsed;
+    // The effective verdict is the code's: CHANGES only for an in-scope blocker; should, nit and out-of-scope findings never block.
+    return { ...parsed, verdict: hasBlocker ? "CHANGES" : "APPROVE" };
   },
 };
 
@@ -1219,7 +1227,7 @@ const BUILDER_REPLY_BASE_DEF: OutputSchema<BuilderReplyOutput> = s.object(
 );
 
 function makeBuilderReplyDef(
-  findings?: ReadonlyArray<Pick<ReviewerFinding, "id" | "severity">>,
+  findings?: ReadonlyArray<Pick<ReviewerFinding, "id" | "severity" | "in_scope">>,
 ): OutputSchema<BuilderReplyOutput> {
   const blockerIds: string[] = [];
   const nonBlockerIds: string[] = [];
@@ -1230,7 +1238,7 @@ function makeBuilderReplyDef(
     if (typeof f.id !== "string" || f.id.trim().length === 0 || seen.has(f.id)) continue;
     seen.add(f.id);
     expectedIds.push(f.id);
-    if (f.severity === "blocker") {
+    if (isBlockingFinding(f)) {
       blockerIds.push(f.id);
       allowedActionsById.set(f.id, BLOCKER_REPLY_ACTION_SET);
     } else {
@@ -1330,7 +1338,7 @@ export function getIntegrityJudgeOutputSchema(opts?: {
 }
 
 export function getBuilderReplyOutputSchema(
-  findings?: ReadonlyArray<Pick<ReviewerFinding, "id" | "severity">>,
+  findings?: ReadonlyArray<Pick<ReviewerFinding, "id" | "severity" | "in_scope">>,
 ): Record<string, unknown> {
   return makeBuilderReplyDef(findings).toJsonSchema();
 }

@@ -2528,6 +2528,13 @@ function formatBuilderReplyPrompt(
     "- Include every finding ID exactly once.",
     "",
   ];
+  if (reviewOutput.findings.some((f) => f.in_scope === false)) {
+    lines.splice(
+      lines.length - 1,
+      0,
+      "- Findings with `in_scope: false` never block, whatever their severity: `decline` them with a reason (they become follow-ups in the PR) unless the fix is trivial.",
+    );
+  }
   if (generalRuleInstruction?.trim()) {
     lines.push(`**Required general rule:** ${generalRuleInstruction.trim()}`, "");
   }
@@ -2835,7 +2842,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
         const policy = applyCategoryGeneralRulePolicy({
           priorCounts: priorCat.counts,
           alreadyTriggered: priorCat.triggeredCategories,
-          items: activeFindings.map((f) => ({
+          items: activeFindings.filter((f) => f.in_scope !== false).map((f) => ({
             id: f.id,
             category: f.category,
             blocking: f.severity !== "nit",
@@ -2881,14 +2888,14 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
           : undefined;
       const eligibleApproveItems = storedRawFindings
         ? storedRawFindings.flatMap((raw, idx) => {
-            if (!isRecord(raw)) return [];
+            if (!isRecord(raw) || raw.in_scope === false) return [];
             const category = readString(raw.category);
             if (category === undefined) return [];
             const sev = readString(raw.severity) ?? "nit";
             const id = readString(raw.id) ?? `f-${idx}`;
             return [{ id, category, blocking: sev !== "nit", originalSeverity: sev }];
           })
-        : reviewOutput.findings.map((f) => ({
+        : reviewOutput.findings.filter((f) => f.in_scope !== false).map((f) => ({
             id: f.id,
             category: f.category,
             blocking: f.severity !== "nit",
@@ -2954,7 +2961,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
       const policy = applyCategoryGeneralRulePolicy({
         priorCounts: priorCat.counts,
         alreadyTriggered: priorCat.triggeredCategories,
-        items: activeFindings.map((f) => ({
+        items: activeFindings.filter((f) => f.in_scope !== false).map((f) => ({
           id: f.id,
           category: f.category,
           blocking: f.severity !== "nit",
@@ -3233,7 +3240,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
       const approveCatPolicy = applyCategoryGeneralRulePolicy({
         priorCounts: approvePriorCat.counts,
         alreadyTriggered: approvePriorCat.triggeredCategories,
-        items: reviewOutput.findings.map((f) => ({
+        items: reviewOutput.findings.filter((f) => f.in_scope !== false).map((f) => ({
           id: f.id,
           category: f.category,
           blocking: f.severity !== "nit",
@@ -3296,7 +3303,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
     const categoryPolicy = applyCategoryGeneralRulePolicy({
       priorCounts: priorCategoryState.counts,
       alreadyTriggered: priorCategoryState.triggeredCategories,
-      items: unsettledFindings.map((f) => ({
+      items: unsettledFindings.filter((f) => f.in_scope !== false).map((f) => ({
         id: f.id,
         category: f.category,
         blocking: f.severity !== "nit",
