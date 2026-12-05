@@ -503,11 +503,9 @@ function dedupeNonEmptyIds(ids?: ReadonlyArray<string>): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
   for (const raw of ids) {
-    const id = raw.trim();
-    if (id && !seen.has(id)) {
-      seen.add(id);
-      out.push(id);
-    }
+    if (typeof raw !== "string" || raw.trim().length === 0 || seen.has(raw)) continue;
+    seen.add(raw);
+    out.push(raw);
   }
   return out;
 }
@@ -522,13 +520,12 @@ export function getBuilderReplyOutputSchema(
   const nonBlockerIds: string[] = [];
   const seen = new Set<string>();
   for (const f of findings) {
-    const id = f.id.trim();
-    if (!id || seen.has(id)) continue;
-    seen.add(id);
+    if (typeof f.id !== "string" || f.id.trim().length === 0 || seen.has(f.id)) continue;
+    seen.add(f.id);
     if (f.severity === "blocker") {
-      blockerIds.push(id);
+      blockerIds.push(f.id);
     } else {
-      nonBlockerIds.push(id);
+      nonBlockerIds.push(f.id);
     }
   }
   const total = blockerIds.length + nonBlockerIds.length;

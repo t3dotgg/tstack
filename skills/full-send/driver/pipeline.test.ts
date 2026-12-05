@@ -10524,9 +10524,10 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       getBuilderReplyOutputSchema,
       getKeyOracleArbitrationOutputSchema,
     } = await import("./schemas.ts");
+    const { buildReviewFixFeedback } = await import("./pipeline.ts");
     const { resolveOracleDisagreementsWithArbiter } = await import("./stages.ts");
 
-    // 1. PY-2 unit assertions on dynamic ID-constrained schemas (no forbidden `pattern` keyword).
+    // 1. PY-2 unit assertions on dynamic ID-constrained schemas (no forbidden `pattern` keyword; verbatim IDs preserved).
     const mixedSchema = getBuilderReplyOutputSchema([
       { id: "B1", severity: "blocker" },
       { id: "B2", severity: "blocker" },
@@ -10543,21 +10544,81 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
     expect(anyOfBranches[1]!.properties!.finding_id!.enum).toEqual(["N1"]);
     expect(anyOfBranches[1]!.properties!.action!.enum).toEqual(["fix", "dispute", "decline"]);
 
-    const blockerOnlySchema = getBuilderReplyOutputSchema([{ id: "B1", severity: "blocker" }]);
+    const blockerOnlySchema = getBuilderReplyOutputSchema([{ id: "B1 ", severity: "blocker" }]);
     const blockerOnlyResp = (blockerOnlySchema.properties as Record<string, Record<string, unknown>>).responses!;
     expect(blockerOnlyResp.minItems).toBe(1);
     expect(blockerOnlyResp.maxItems).toBe(1);
     const blockerOnlyProps = (blockerOnlyResp.items as Record<string, Record<string, Record<string, unknown>>>).properties!;
-    expect(blockerOnlyProps.finding_id!.enum).toEqual(["B1"]);
+    expect(blockerOnlyProps.finding_id!.enum).toEqual(["B1 "]);
     expect(blockerOnlyProps.action!.enum).toEqual(["fix", "dispute"]);
 
-    const oracleArbSchema = getKeyOracleArbitrationOutputSchema(["D-1111111111", "D-2222222222"]);
+    const oracleArbSchema = getKeyOracleArbitrationOutputSchema(["D-1111111111", "D-2222222222 "]);
     expect(JSON.stringify(oracleArbSchema)).not.toContain('"pattern"');
     const oracleRulings = (oracleArbSchema.properties as Record<string, Record<string, unknown>>).rulings!;
     expect(oracleRulings.minItems).toBe(2);
     expect(oracleRulings.maxItems).toBe(2);
     const oracleIdEnum = (oracleRulings.items as Record<string, Record<string, Record<string, unknown>>>).properties!.id!.enum;
-    expect(oracleIdEnum).toEqual(["D-1111111111", "D-2222222222"]);
+    expect(oracleIdEnum).toEqual(["D-1111111111", "D-2222222222 "]);
+
+    // 1b. FB-3 downgraded-finding check: an upheld ruling excluded from fixFindingIds by category policy
+    //     must NEVER be labeled MUST FIX; only fixFindingIds determines mandatory fixes.
+    const downgradedFeedback = buildReviewFixFeedback({
+      round: 2,
+      headSha: "a".repeat(40),
+      reviewOutput: {
+        verdict: "CHANGES",
+        reviewed_base: "b".repeat(40),
+        reviewed_head: "a".repeat(40),
+        findings: [
+          {
+            id: "B3",
+            severity: "blocker",
+            category: "naming-style",
+            file: "app.ts",
+            line: 2,
+            summary: "Prefer explicit name",
+            claim_challenged: null,
+          },
+          {
+            id: "N1",
+            severity: "nit",
+            category: "comment-clarity",
+            file: "app.ts",
+            line: 1,
+            summary: "Clarify JSDoc comment",
+            claim_challenged: null,
+          },
+        ],
+      },
+      responses: [
+        { finding_id: "B3", action: "dispute", reason: "Style preference." },
+        { finding_id: "N1", action: "fix", reason: "Will update doc." },
+      ],
+      disputeResolution: {
+        action: "fix",
+        fixFindingIds: [],
+        rulings: [
+          {
+            findingId: "B3",
+            findingKey: "naming-style:app.ts:2",
+            outcome: "upheld",
+            decision: "Optional rename.",
+            reason: "Downgraded by category policy after repeated naming disputes.",
+          },
+        ],
+      },
+    });
+    expect(downgradedFeedback).toBe(
+      [
+        `Address review round 2 findings on ${"a".repeat(40)}.`,
+        "",
+        "Agreed findings to fix:",
+        "- [N1] (nit) app.ts:1: Clarify JSDoc comment (planned fix: Will update doc.)",
+        "",
+        "Arbiter-downgraded findings (non-mandatory — fix optional):",
+        "- [B3] Arbiter upheld but downgraded to non-mandatory (fix optional): Downgraded by category policy after repeated naming disputes. | Decision: Optional rename.",
+      ].join("\n"),
+    );
 
     // 2. End-to-end pipeline: builder disputes B1 & B2 and agrees to fix N1; arbiter upholds B1 & dismisses B2 ->
     //    builder_reply receives PY-2 constrained schema, and fixRunner feedback receives B1 upheld reason/decision,
@@ -10735,15 +10796,19 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
 
       expect(seenFixFeedbacks.length).toBe(1);
       const fb = seenFixFeedbacks[0]!;
-      expect(fb).toContain("Arbiter-upheld blockers (MUST FIX):");
-      expect(fb).toContain(
-        "[B1] (blocker) app.ts:1: Missing empty-input guard — Arbiter upheld — MUST FIX: Spec explicitly requires returning null on empty input. | Decision: Return null when input string is empty.",
-      );
-      expect(fb).toContain("Agreed findings to fix:");
-      expect(fb).toContain("[N1] (nit) app.ts:1: Clarify JSDoc comment (planned fix: Will add JSDoc return note.)");
-      expect(fb).toContain("Arbiter-dismissed disputes (settled");
-      expect(fb).toContain(
-        "[B2] Arbiter dismissed (settled): Helper name is internal and outside the request scope. | Decision: Keep internal helper name as-is.",
+      expect(fb).toBe(
+        [
+          `Address review round 1 findings on ${sha1}.`,
+          "",
+          "Arbiter-upheld blockers (MUST FIX):",
+          "- [B1] (blocker) app.ts:1: Missing empty-input guard — Arbiter upheld — MUST FIX: Spec explicitly requires returning null on empty input. | Decision: Return null when input string is empty.",
+          "",
+          "Agreed findings to fix:",
+          "- [N1] (nit) app.ts:1: Clarify JSDoc comment (planned fix: Will add JSDoc return note.)",
+          "",
+          "Arbiter-dismissed disputes (settled — no fix required unless needed for another fix):",
+          "- [B2] Arbiter dismissed (settled): Helper name is internal and outside the request scope. | Decision: Keep internal helper name as-is.",
+        ].join("\n"),
       );
 
       // 3. PY-2 live wiring for `resolveOracleDisagreementsWithArbiter`: verify outputSchema constrains `id` enum & length.

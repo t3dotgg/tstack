@@ -1682,29 +1682,49 @@ export function buildReviewFixFeedback(fixCtx: FixContext): string {
 
   const dispute = fixCtx.disputeResolution?.action === "fix" ? fixCtx.disputeResolution : undefined;
   const rulings = dispute?.rulings ?? [];
-  const upheldRulings = rulings.filter((r) => r.outcome === "upheld" || r.outcome === "decided_for_reviewer");
-  const dismissedRulings = rulings.filter((r) => r.outcome === "dismissed" || r.outcome === "decided_for_builder");
-  const upheldIds = new Set<string>(upheldRulings.map((r) => r.findingId));
-  const fallbackUpheldIds = (dispute?.fixFindingIds ?? []).filter((id) => !upheldIds.has(id));
-  for (const id of fallbackUpheldIds) upheldIds.add(id);
-
-  if (upheldRulings.length > 0 || fallbackUpheldIds.length > 0) {
-    lines.push("", "Arbiter-upheld blockers (MUST FIX):");
-    for (const r of upheldRulings) {
-      const decisionSuffix = r.decision.trim() ? ` | Decision: ${r.decision.trim()}` : "";
-      lines.push(`- ${formatLoc(r.findingId)} — Arbiter upheld — MUST FIX: ${r.reason.trim()}${decisionSuffix}`);
+  const rulingById = new Map(rulings.map((r) => [r.findingId, r] as const));
+  const mandatoryIds: string[] = [];
+  const mandatoryIdSet = new Set<string>();
+  for (const id of dispute?.fixFindingIds ?? []) {
+    if (!mandatoryIdSet.has(id)) {
+      mandatoryIdSet.add(id);
+      mandatoryIds.push(id);
     }
-    for (const id of fallbackUpheldIds) {
-      lines.push(`- ${formatLoc(id)} — Arbiter upheld — MUST FIX.`);
+  }
+  const dismissedRulings = rulings.filter(
+    (r) => !mandatoryIdSet.has(r.findingId) && (r.outcome === "dismissed" || r.outcome === "decided_for_builder"),
+  );
+  const downgradedRulings = rulings.filter(
+    (r) => !mandatoryIdSet.has(r.findingId) && (r.outcome === "upheld" || r.outcome === "decided_for_reviewer"),
+  );
+
+  if (mandatoryIds.length > 0) {
+    lines.push("", "Arbiter-upheld blockers (MUST FIX):");
+    for (const id of mandatoryIds) {
+      const r = rulingById.get(id);
+      if (r) {
+        const decisionSuffix = r.decision.trim() ? ` | Decision: ${r.decision.trim()}` : "";
+        lines.push(`- ${formatLoc(id)} — Arbiter upheld — MUST FIX: ${r.reason.trim()}${decisionSuffix}`);
+      } else {
+        lines.push(`- ${formatLoc(id)} — Arbiter upheld — MUST FIX.`);
+      }
     }
   }
 
-  const agreedFixes = fixCtx.responses.filter((resp) => resp.action === "fix" && !upheldIds.has(resp.finding_id));
+  const agreedFixes = fixCtx.responses.filter((resp) => resp.action === "fix" && !mandatoryIdSet.has(resp.finding_id));
   if (agreedFixes.length > 0) {
     lines.push("", "Agreed findings to fix:");
     for (const resp of agreedFixes) {
       const note = resp.reason.trim() ? ` (planned fix: ${resp.reason.trim()})` : "";
       lines.push(`- ${formatLoc(resp.finding_id)}${note}`);
+    }
+  }
+
+  if (downgradedRulings.length > 0) {
+    lines.push("", "Arbiter-downgraded findings (non-mandatory — fix optional):");
+    for (const r of downgradedRulings) {
+      const decisionSuffix = r.decision.trim() ? ` | Decision: ${r.decision.trim()}` : "";
+      lines.push(`- [${r.findingId}] Arbiter upheld but downgraded to non-mandatory (fix optional): ${r.reason.trim()}${decisionSuffix}`);
     }
   }
 
