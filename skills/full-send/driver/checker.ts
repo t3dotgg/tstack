@@ -2893,9 +2893,19 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
           targetRunId: string | undefined,
           noProgressBaselineMs: number,
         ): Promise<{ readonly itemCount?: number }> => {
-          wallGuard.check();
+          const wallHardDeadlineMs =
+            wallTimeoutMs !== undefined ? effectiveWaitStartMs + wallTimeoutMs : undefined;
           const noProgressHardDeadlineMs =
             noProgressTimeoutMs !== undefined ? noProgressBaselineMs + noProgressTimeoutMs : undefined;
+          const makeWallHardError = (currentNow: number): CheckerCapExceededError =>
+            new CheckerCapExceededError({
+              capKind: "wall_timeout",
+              threadId: threadId!,
+              runId: targetRunId,
+              elapsedMs: currentNow - effectiveWaitStartMs,
+              capMs: wallTimeoutMs!,
+              stage: `checker:${role}`,
+            });
           const makeNoProgressHardError = (currentNow: number): CheckerCapExceededError =>
             new CheckerCapExceededError({
               capKind: "no_progress",
@@ -2905,38 +2915,38 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
               capMs: noProgressTimeoutMs!,
               stage: `checker:${role}`,
             });
-          const checkNoProgressHardCap = (): void => {
-            // Preserve wall_timeout priority whenever wall and no-progress deadlines expire together.
-            wallGuard.check();
-            if (noProgressHardDeadlineMs !== undefined && noProgressTimeoutMs !== undefined) {
-              const currentNow = nowFn();
-              if (currentNow >= noProgressHardDeadlineMs) {
-                throw makeNoProgressHardError(currentNow);
-              }
+          const checkHardCaps = (currentNow: number = nowFn()): void => {
+            // Evaluate both hard deadlines against a single timestamp so wall_timeout always takes priority on a tie.
+            if (wallHardDeadlineMs !== undefined && wallTimeoutMs !== undefined && currentNow >= wallHardDeadlineMs) {
+              throw makeWallHardError(currentNow);
+            }
+            if (
+              noProgressHardDeadlineMs !== undefined &&
+              noProgressTimeoutMs !== undefined &&
+              currentNow >= noProgressHardDeadlineMs
+            ) {
+              throw makeNoProgressHardError(currentNow);
             }
           };
-          checkNoProgressHardCap();
+          checkHardCaps();
           if (params.signal?.aborted) {
             retainForResume = true;
             throw new WaitAbortedError(threadId ?? clientRequestId, `checker:${role}`);
           }
           const raceWithNoProgressHardCap = <T>(call: Promise<T>): Promise<T> => {
-            checkNoProgressHardCap();
+            const startNow = nowFn();
+            checkHardCaps(startNow);
             if (noProgressHardDeadlineMs === undefined || noProgressTimeoutMs === undefined) {
               return call;
             }
             const useTimers = params.scheduleTimer !== undefined || params.now === undefined;
             if (!useTimers) {
               return call.then((val) => {
-                checkNoProgressHardCap();
+                checkHardCaps();
                 return val;
               });
             }
-            const remainingMs = noProgressHardDeadlineMs - nowFn();
-            if (remainingMs <= 0) {
-              call.catch(() => {});
-              return Promise.reject(makeNoProgressHardError(nowFn()));
-            }
+            const remainingMs = noProgressHardDeadlineMs - startNow;
             const scheduleFn =
               params.scheduleTimer ??
               ((cb: () => void, delayMs: number): (() => void) => {
@@ -2949,13 +2959,12 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
                 if (settled) return;
                 settled = true;
                 call.catch(() => {});
-                try {
-                  wallGuard.check();
-                } catch (wallErr) {
-                  reject(wallErr);
+                const fireNow = nowFn();
+                if (wallHardDeadlineMs !== undefined && wallTimeoutMs !== undefined && fireNow >= wallHardDeadlineMs) {
+                  reject(makeWallHardError(fireNow));
                   return;
                 }
-                reject(makeNoProgressHardError(nowFn()));
+                reject(makeNoProgressHardError(fireNow));
               }, remainingMs);
               call.then(
                 (val) => {
@@ -2963,7 +2972,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
                   settled = true;
                   cancel();
                   try {
-                    checkNoProgressHardCap();
+                    checkHardCaps();
                     resolve(val);
                   } catch (capErr) {
                     reject(capErr);
@@ -3031,14 +3040,13 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
             }
             // A failed steer changes nothing else: the hard caps still decide the interrupt.
             journalSoftCap({ softCapSendError: sendErr instanceof Error ? sendErr.message : String(sendErr) });
-            wallGuard.check();
-            checkNoProgressHardCap();
+            checkHardCaps();
           }
           // Baseline the thread's item count after the steer so the steer message itself is not progress.
-          wallGuard.check();
-          checkNoProgressHardCap();
+          const baselineNow = nowFn();
+          checkHardCaps(baselineNow);
           const remainingNoProgressMs =
-            noProgressHardDeadlineMs !== undefined ? Math.max(1, noProgressHardDeadlineMs - nowFn()) : undefined;
+            noProgressHardDeadlineMs !== undefined ? Math.max(1, noProgressHardDeadlineMs - baselineNow) : undefined;
           const baselineTimeoutMs =
             remainingNoProgressMs !== undefined
               ? Math.min(CAP_RECOVERY_RPC_TIMEOUT_MS, remainingNoProgressMs)
@@ -3062,8 +3070,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
             ) {
               throw snapErr;
             }
-            wallGuard.check();
-            checkNoProgressHardCap();
+            checkHardCaps();
             return {};
           }
         };
