@@ -350,7 +350,7 @@ export const CORE_REDUCERS: EventReducerTable<CoreEventType> = {
     ctx.gateReceipts = omitUndefined({
       key,
       headSha,
-      baseSha: recordedBaseSha,
+      baseSha: recordedBaseSha || undefined,
       receipts,
       recordedSeq: entry.seq,
       recordedAt: entry.ts,

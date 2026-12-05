@@ -37,11 +37,24 @@ export type OmitUndefinedResult<T extends Record<string, unknown>> = {
   [K in keyof T as undefined extends T[K] ? K : never]?: Exclude<T[K], undefined>;
 };
 
+function setOwnDataProperty(target: Record<string, unknown>, key: string, value: unknown): void {
+  if (key === "__proto__") {
+    Object.defineProperty(target, key, {
+      value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  } else {
+    target[key] = value;
+  }
+}
+
 export function omitUndefined<T extends Record<string, unknown>>(obj: T): OmitUndefinedResult<T> {
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(obj)) {
     if (v !== undefined) {
-      out[k] = v;
+      setOwnDataProperty(out, k, v);
     }
   }
   return out as OmitUndefinedResult<T>;
@@ -148,7 +161,7 @@ export const c = {
         for (const [k, v] of Object.entries(raw)) {
           const res = value.parse(v);
           if (!res.ok) return fail(`.${k}: ${res.error}`);
-          out[k] = res.value;
+          setOwnDataProperty(out, k, res.value);
         }
         return ok(out);
       },

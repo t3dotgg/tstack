@@ -296,6 +296,21 @@ export interface WorkerStartedPayload {
   readonly pid?: number;
 }
 
+export interface TransitionStartedPayload {
+  readonly attempt?: number;
+  readonly clientRequestId?: string;
+  readonly [key: string]: unknown;
+}
+
+export type TransitionProgressPayload = Readonly<Record<string, unknown>>;
+
+export type TransitionCompletedPayload = Readonly<Record<string, unknown>>;
+
+export interface TransitionFailedPayload {
+  readonly error?: string;
+  readonly [key: string]: unknown;
+}
+
 export type TransitionPayload = Readonly<Record<string, unknown>>;
 
 export interface TokenWarningRecordedPayload {
@@ -1024,10 +1039,10 @@ export interface ReplayedRunState {
 export interface JournalEventPayloadMap {
   readonly run_created: RunCreatedPayload;
   readonly worker_started: WorkerStartedPayload;
-  readonly transition_started: TransitionPayload;
-  readonly transition_progress: TransitionPayload;
-  readonly transition_completed: TransitionPayload;
-  readonly transition_failed: TransitionPayload;
+  readonly transition_started: TransitionStartedPayload;
+  readonly transition_progress: TransitionProgressPayload;
+  readonly transition_completed: TransitionCompletedPayload;
+  readonly transition_failed: TransitionFailedPayload;
   readonly token_warning_recorded: TokenWarningRecordedPayload;
   readonly token_metadata_updated: TokenMetadataUpdatedPayload;
   readonly checker_prepared: CheckerPreparedPayload;
