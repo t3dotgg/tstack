@@ -2612,11 +2612,11 @@ class GateTests(unittest.TestCase):
         )
         self.assertEqual(
             gate_mod._extract_python_tests(
-                'import unittest\nclass Helper:\n    def testConnection(self): pass\n'
-                'class Totals(unittest.TestCase):\n'
-                '    def testTotal(self): pass\n    def testDiscount(self): pass\n'
+                'from unittest import TestCase as Case\nclass Helper:\n    def testConnection(self): pass\n'
+                'class Totals(Case):\n    def testTotal(self): pass\n'
+                'class TestTotals:\n    def testDiscount(self): pass\n'
             ),
-            ['Totals.testTotal', 'Totals.testDiscount'],
+            ['Totals.testTotal', 'TestTotals.testDiscount'],
         )
         src_disc_wt = f.root / 'src_disc_wt'
         (src_disc_wt / 'src' / 'tests' / 'unit').mkdir(parents=True)
@@ -2700,6 +2700,8 @@ class GateTests(unittest.TestCase):
             gate_mod._verify_runner_test_outcome(cargo_exact_multi, 'src/lib.rs', 'feature::tests::bug', 'pass', worktree=rs_wt)
         )
         ws_wt = f.root / 'ws_wt'
+        ws_wt.mkdir(parents=True)
+        (ws_wt / 'Cargo.toml').write_text('[workspace]\nmembers = ["alpha", "beta"]\n')
         for pkg in ('alpha', 'beta'):
             (ws_wt / pkg / 'src').mkdir(parents=True)
             (ws_wt / pkg / 'tests').mkdir(parents=True)
@@ -2756,8 +2758,34 @@ class GateTests(unittest.TestCase):
                 worktree=ws_wt, command=['cargo', 'test', '-p', 'alpha', '--test', 'regression', 'verifies'],
             )
         )
-        # Swift XCTest module binding (including hyphenated SwiftPM target names), Swift Testing unanchored/--skip
-        # and regex alternation refusal, and parallel Swift Testing suites.
+        # Independent nested Cargo package with the same name as root `alpha` MUST require `--manifest-path sub/Cargo.toml`,
+        # and manifest-declared `[[test]]` files outside `tests/` are recognized for standalone overlay.
+        nested_wt = f.root / 'nested_wt'
+        (nested_wt / 'src').mkdir(parents=True)
+        (nested_wt / 'sub' / 'src').mkdir(parents=True)
+        (nested_wt / 'sub' / 'integration').mkdir(parents=True)
+        (nested_wt / 'Cargo.toml').write_text('[package]\nname = "alpha"\nversion = "0.1.0"\n')
+        (nested_wt / 'sub' / 'Cargo.toml').write_text(
+            '[package]\nname = "alpha"\nversion = "0.1.0"\n'
+            '[[test]]\nname = "regression"\npath = "integration/regression.rs"\n'
+        )
+        (nested_wt / 'sub' / 'integration' / 'regression.rs').write_text('#[test] fn reg() {}\n')
+        self.assertTrue(gate_mod._is_cargo_manifest_test_file(nested_wt, 'sub/integration/regression.rs'))
+        cargo_root_alpha = b'     Running unittests src/lib.rs (target/debug/deps/alpha-dddddddd)\n\nrunning 1 test\ntest tests::same ... FAILED\n'
+        self.assertIsNotNone(
+            gate_mod._verify_runner_test_outcome(
+                cargo_root_alpha, 'sub/src/lib.rs', 'tests::same', 'fail',
+                worktree=nested_wt, command=['cargo', 'test', '-p', 'alpha', '--manifest-path', 'Cargo.toml'],
+            )
+        )
+        self.assertIsNone(
+            gate_mod._verify_runner_test_outcome(
+                cargo_root_alpha, 'sub/src/lib.rs', 'tests::same', 'fail',
+                worktree=nested_wt, command=['cargo', 'test', '--manifest-path', 'sub/Cargo.toml'],
+            )
+        )
+        # Swift XCTest module binding (including hyphenated SwiftPM target names), Swift Testing unanchored/--skip,
+        # prefix-without-delimiter, and regex alternation refusal, plus parallel Swift Testing suites.
         sw_wt = f.root / 'sw_wt'
         (sw_wt / 'Tests' / 'AlphaTests').mkdir(parents=True)
         (sw_wt / 'Tests' / 'BetaTests').mkdir(parents=True)
@@ -2790,6 +2818,12 @@ class GateTests(unittest.TestCase):
             gate_mod._verify_runner_test_outcome(
                 st_dup_fail, 'Tests/AlphaTests/DupTests.swift', 'DupTests.same', 'fail',
                 worktree=sw_wt, command=['swift', 'test', '--filter', r'AlphaTests\.DupTests/same', '--skip', r'^AlphaTests\.'],
+            )
+        )
+        self.assertIsNotNone(
+            gate_mod._verify_runner_test_outcome(
+                st_dup_fail, 'Tests/AlphaTests/DupTests.swift', 'DupTests.same', 'fail',
+                worktree=sw_wt, command=['swift', 'test', '--filter', r'^AlphaTests'],
             )
         )
         self.assertIsNone(

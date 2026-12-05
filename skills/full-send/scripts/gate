@@ -2125,40 +2125,55 @@ def _extract_python_tests(source: str) -> list[str]:
     except SyntaxError:
         return [m.group(1) for m in re.finditer(r'(?m)^\s*(?:async\s+)?def\s+(test\w*)\s*\(', source)]
     found: list[str] = []
-    testcase_classes: set[str] = set()
+    testcase_names: set[str] = {'TestCase'}
 
-    def _base_name(expr: ast.expr) -> str:
+    def _attr_leaf(expr: ast.expr) -> str:
         if isinstance(expr, ast.Name):
             return expr.id
         if isinstance(expr, ast.Attribute):
             return expr.attr
         return ''
 
+    # Collect imported and assigned aliases of `TestCase` (e.g. `from unittest import TestCase as Case`,
+    # `Case = unittest.TestCase`, `Sub = Case`) to fixpoint.
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name.endswith('TestCase'):
+                    testcase_names.add(alias.asname or alias.name)
+    while True:
+        before = len(testcase_names)
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                rhs_leaf = _attr_leaf(node.value)
+                if rhs_leaf.endswith('TestCase') or rhs_leaf in testcase_names:
+                    testcase_names.add(node.targets[0].id)
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+                rhs_leaf = _attr_leaf(node.value)
+                if rhs_leaf.endswith('TestCase') or rhs_leaf in testcase_names:
+                    testcase_names.add(node.target.id)
+        if len(testcase_names) == before:
+            break
+
     def _is_testcase_class(cls: ast.ClassDef) -> bool:
         for b in cls.bases:
-            bname = _base_name(b)
-            if bname.endswith('TestCase') or bname in testcase_classes:
+            bname = _attr_leaf(b)
+            if bname.endswith('TestCase') or bname in testcase_names:
                 return True
         return False
 
-    def visit(nodes: list[ast.stmt], class_stack: list[str], *, in_testcase: bool = False, in_pytest_cls: bool = False) -> None:
+    def visit(nodes: list[ast.stmt], class_stack: list[str], *, collect_class: bool = False) -> None:
         for node in nodes:
             if isinstance(node, ast.ClassDef):
                 cls_is_tc = _is_testcase_class(node)
                 if cls_is_tc:
-                    testcase_classes.add(node.name)
-                cls_is_pt = (not cls_is_tc) and node.name.startswith('Test')
-                visit(node.body, [*class_stack, node.name], in_testcase=cls_is_tc, in_pytest_cls=cls_is_pt)
+                    testcase_names.add(node.name)
+                cls_collect = cls_is_tc or node.name.startswith('Test')
+                visit(node.body, [*class_stack, node.name], collect_class=cls_collect)
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                if not class_stack:
-                    is_test_fn = node.name.startswith('test_') or node.name == 'test'
-                elif in_testcase:
-                    is_test_fn = node.name.startswith('test')
-                elif in_pytest_cls:
-                    is_test_fn = node.name.startswith('test_') or node.name == 'test'
-                else:
-                    is_test_fn = False
-                if is_test_fn:
+                # Both unittest (TestCase subclasses) and pytest (top-level functions and Test* classes)
+                # collect functions/methods whose names start with `test`, while ignoring helper classes.
+                if (not class_stack or collect_class) and node.name.startswith('test'):
                     prefix = f'{".".join(class_stack)}.' if class_stack else ''
                     found.append(f'{prefix}{node.name}')
 
@@ -3126,7 +3141,7 @@ def _swift_filter_strictly_matches_prefix(filt: str, prefixes: tuple[str, ...]) 
         i += 1
     unescaped = ''.join(unescaped_chars)
     return any(
-        unescaped == p or unescaped.startswith(f'{p}.') or unescaped.startswith(f'{p}/')
+        unescaped.startswith(f'{p}.') or unescaped.startswith(f'{p}/')
         for p in prefixes
     )
 
@@ -3353,6 +3368,74 @@ def _cargo_command_selection(command: list[str] | None) -> tuple[list[str], bool
     return selected_pkgs, has_workspace, manifest_paths
 
 
+def _cargo_root_workspace_members(worktree: Path) -> set[str] | None:
+    """Return set of repo-relative crate directories that are members of root `Cargo.toml`'s `[workspace]`,
+    or `None` if root `Cargo.toml` does not define a `[workspace]`."""
+    root_ct = worktree / 'Cargo.toml'
+    if not root_ct.is_file():
+        return None
+    try:
+        import tomllib
+        data = tomllib.loads(root_ct.read_text(encoding='utf-8', errors='replace'))
+    except Exception:
+        return None
+    ws = data.get('workspace')
+    if not isinstance(ws, dict):
+        return None
+    members_raw = ws.get('members')
+    exclude_raw = ws.get('exclude')
+    excluded: set[Path] = set()
+    if isinstance(exclude_raw, list):
+        for pat in exclude_raw:
+            if isinstance(pat, str) and pat.strip():
+                for hit in worktree.glob(pat.strip()):
+                    excluded.add(hit.resolve())
+    root_res = worktree.resolve()
+    members: set[str] = set()
+    if isinstance(data.get('package'), dict):
+        members.add('.')
+    if isinstance(members_raw, list):
+        for pat in members_raw:
+            if isinstance(pat, str) and pat.strip():
+                for hit in worktree.glob(pat.strip()):
+                    hres = hit.resolve()
+                    if hres in excluded or not (hres / 'Cargo.toml').is_file():
+                        continue
+                    try:
+                        rel = hres.relative_to(root_res).as_posix()
+                    except ValueError:
+                        continue
+                    members.add(rel)
+    return members
+
+
+def _is_cargo_manifest_test_file(worktree: Path, rel_path: str) -> bool:
+    """Return True if `rel_path` is an explicit `[[test]]` path declared in its enclosing Cargo.toml."""
+    if not rel_path.endswith('.rs'):
+        return False
+    norm_target = _norm_repo_rel(rel_path)
+    root_res = worktree.resolve()
+    cur = (root_res / norm_target).parent
+    while True:
+        ct = cur / 'Cargo.toml'
+        if ct.is_file():
+            pkg_name, _, _, test_entries = _parse_cargo_toml_manifest(ct)
+            if pkg_name is not None:
+                crate_rel = cur.relative_to(root_res).as_posix()
+                try:
+                    rel_in_crate = (
+                        PurePosixPath(norm_target).relative_to(PurePosixPath(crate_rel)).as_posix()
+                        if crate_rel != '.' else norm_target
+                    )
+                except ValueError:
+                    return False
+                return any(tpath == rel_in_crate for _, tpath in test_entries)
+        if cur == root_res or cur.parent == cur:
+            break
+        cur = cur.parent
+    return False
+
+
 def _expected_cargo_identity(
     worktree: Path | None,
     target_file: str,
@@ -3392,38 +3475,56 @@ def _expected_cargo_identity(
 
     if pkg_name is not None:
         selected_pkgs, has_workspace, manifest_paths = _cargo_command_selection(command)
-        # Never accept `--manifest-path` pointing at another package's Cargo.toml.
-        for mp in manifest_paths:
-            if mp not in (own_manifest_rel, 'Cargo.toml'):
-                return (
-                    set(), '', None,
-                    f'Cargo command uses --manifest-path {mp}, not {own_manifest_rel} for {target_file}',
-                )
         # If `-p`/`--package` is passed, it must exclusively select this package.
         if selected_pkgs and (has_workspace or set(selected_pkgs) != {pkg_name}):
             return (
                 set(), '', None,
                 f'Cargo command selects package(s) {", ".join(sorted(set(selected_pkgs)))}, not exclusively {pkg_name} for {target_file}',
             )
-        # In any multi-package workspace, require exclusive `-p <pkg_name>` (never rely on default-members
-        # or cross-package target stems/paths, which can collide across lib/bin/integration targets).
         if worktree is not None:
-            own_ct = (worktree / own_manifest_rel).resolve()
-            has_other_pkg = False
-            for ct in worktree.rglob('Cargo.toml'):
-                if '.git' in ct.parts or 'target' in ct.parts:
-                    continue
-                if ct.resolve() == own_ct:
-                    continue
-                op, _, _, _ = _parse_cargo_toml_manifest(ct)
-                if op is not None:
-                    has_other_pkg = True
-                    break
-            if has_other_pkg and (has_workspace or not selected_pkgs or set(selected_pkgs) != {pkg_name}):
-                return (
-                    set(), '', None,
-                    f'multi-package Rust workspace requires exclusive `-p {pkg_name}` to verify {target_file}',
-                )
+            ws_members = _cargo_root_workspace_members(worktree)
+            in_root_ws = ws_members is not None and crate_rel in ws_members
+            if crate_rel != '.' and not in_root_ws:
+                # Independent nested Cargo package (not a member of root workspace): MUST pass
+                # `--manifest-path <own_manifest_rel>` and never run against root `Cargo.toml`.
+                if has_workspace or len(manifest_paths) != 1 or manifest_paths[0] != own_manifest_rel:
+                    return (
+                        set(), '', None,
+                        f'nested Rust package {own_manifest_rel} is not a root workspace member; '
+                        f'pass `--manifest-path {own_manifest_rel}` to verify {target_file}',
+                    )
+                if _cargo_root_workspace_members(worktree / crate_rel) is not None and (
+                    not selected_pkgs or set(selected_pkgs) != {pkg_name}
+                ):
+                    return (
+                        set(), '', None,
+                        f'nested Rust workspace {own_manifest_rel} requires exclusive `-p {pkg_name}` to verify {target_file}',
+                    )
+            else:
+                for mp in manifest_paths:
+                    if mp not in (own_manifest_rel, 'Cargo.toml'):
+                        return (
+                            set(), '', None,
+                            f'Cargo command uses --manifest-path {mp}, not {own_manifest_rel} for {target_file}',
+                        )
+                # In any multi-package workspace (or when multiple manifests exist alongside a root workspace),
+                # require exclusive `-p <pkg_name>` so default-members or colliding target stems cannot spoof.
+                own_ct = (worktree / own_manifest_rel).resolve()
+                has_other_pkg = False
+                for ct in worktree.rglob('Cargo.toml'):
+                    if '.git' in ct.parts or 'target' in ct.parts:
+                        continue
+                    if ct.resolve() == own_ct:
+                        continue
+                    op, _, _, _ = _parse_cargo_toml_manifest(ct)
+                    if op is not None:
+                        has_other_pkg = True
+                        break
+                if has_other_pkg and (has_workspace or not selected_pkgs or set(selected_pkgs) != {pkg_name}):
+                    return (
+                        set(), '', None,
+                        f'multi-package Rust workspace requires exclusive `-p {pkg_name}` to verify {target_file}',
+                    )
 
     try:
         rel_in_crate = (
@@ -3817,7 +3918,10 @@ def record_bugfix_test(args: argparse.Namespace) -> int:
 
             # Overlay ONLY the declared test file (and zero-added-test standalone helpers) onto base_wt,
             # strictly rejecting symlink destinations and preserving all base production items.
-            if is_standalone_test_file(target_file):
+            if is_standalone_test_file(target_file) or (
+                _is_cargo_manifest_test_file(base_wt, target_file)
+                and _is_cargo_manifest_test_file(head_wt, target_file)
+            ):
                 _safe_write_overlay_bytes(base_wt, target_file, head_target_bytes, head=head, base=base_sha)
             elif target_file.endswith('.rs'):
                 base_src = _git_blob_text(base_sha, target_file)
