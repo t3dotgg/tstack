@@ -11,7 +11,6 @@ import {
   canonicalizePath,
   captureRequestVerbatim,
   generateRunId,
-  type GradeConfigRecord,
   isPidAlive,
   JOURNAL_SCHEMA_VERSION,
   type JournalEntry,
@@ -52,7 +51,6 @@ export interface InitializeRunOptions {
   readonly runId?: string;
   readonly mode?: PipelineMode;
   readonly proofCommands?: ReadonlyArray<string>;
-  readonly gradeConfig?: GradeConfigRecord;
   readonly sweepConfig?: SweepConfigRecord;
   readonly env?: Record<string, string | undefined>;
 }
@@ -158,7 +156,6 @@ export function initializeRun(opts: InitializeRunOptions): InitializedRun {
       baseSha,
       ...(baseBranch ? { baseBranch } : {}),
       ...(opts.proofCommands && opts.proofCommands.length > 0 ? { proofCommands: [...opts.proofCommands] } : {}),
-      ...(opts.gradeConfig ? { gradeConfig: opts.gradeConfig } : {}),
       ...(opts.sweepConfig ? { sweepConfig: opts.sweepConfig } : {}),
       ...(projectId ? { projectId } : {}),
       lockPath,

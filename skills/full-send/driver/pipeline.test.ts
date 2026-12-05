@@ -217,17 +217,53 @@ describe("PR 9: full-send end-to-end pipeline, stall detection, token warnings, 
     let gradeFixFeedbackSeen = "";
     let ciPollCount = 0;
     const pushedBranches: string[] = [];
+    const answerOraclePy = [
+      "import json, sys",
+      "data = json.load(sys.stdin)",
+      "print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': 42} for c in data['cases']]}))",
+    ].join("\n") + "\n";
+    const makeAnswerGenPy = (start: number) =>
+      [
+        "import argparse, json",
+        "ap = argparse.ArgumentParser()",
+        "ap.add_argument('--seed', required=True)",
+        "ap.add_argument('--attempt', required=True)",
+        "args = ap.parse_args()",
+        `print(json.dumps({'cases': [{'layer': 'core', 'rule': 'R-01', 'input': {'k': ${start}}}, {'layer': 'core', 'rule': 'R-02', 'input': {'k': 0}}]}))`,
+      ].join("\n") + "\n";
 
     const fakeT3 = startFakeT3Server({
       token: nearExpiryToken,
       outputHandler: (args) => {
         const title = String(args.title ?? "");
+        const msg = String(args.message ?? "");
         if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+          if (msg.includes("Phase 4b: Executable Oracle")) {
+            return {
+              language: "python3",
+              oracle_source: answerOraclePy,
+              input_gen_source: makeAnswerGenPy(title.includes("key_writer_a") ? 1 : 2),
+              reason: "phase 4b oracle & generator",
+            };
+          }
           return {
             status: "contract",
-            oracle_command: "python3 oracle.py",
+            oracle_command: null,
             rules: ["R-01", "R-02"],
             reason: "Deterministic output contract.",
+            grade_mode: "oracle-grade",
+            entry_point: {
+              kind: "function",
+              name: "answer",
+              signature: "answer(k: int) -> int",
+              input_schema: "JSON object with integer k",
+              output_schema: "integer 42",
+            },
+            base_runner: null,
+            public_fixtures: [
+              { layer: "core", rule: "R-01", input_json: '{"k": 3}' },
+              { layer: "core", rule: "R-02", input_json: '{"k": 0}' },
+            ],
           };
         }
         if (title.includes("integrity_judge")) {
@@ -502,6 +538,146 @@ describe("PR 9: full-send end-to-end pipeline, stall detection, token warnings, 
     }
   });
 
+  test("DL-2 legacy resume: a grade_fix_limit_reached resume that carried --grade-* overrides regrades the current head first; a plain limit extension dispatches the fix first", async () => {
+    const { appendJournalEvent } = await import("./journal.ts");
+    const oraclePy = [
+      "import json, sys",
+      "data = json.load(sys.stdin)",
+      "print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': 42} for c in data['cases']]}))",
+    ].join("\n") + "\n";
+    const makeGenPy = (start: number) =>
+      [
+        "import argparse, json",
+        "ap = argparse.ArgumentParser()",
+        "ap.add_argument('--seed', required=True)",
+        "ap.add_argument('--attempt', required=True)",
+        "ap.parse_args()",
+        `print(json.dumps({'cases': [{'layer': 'core', 'rule': 'R-01', 'input': {'k': ${start}}}]}))`,
+      ].join("\n") + "\n";
+
+    const runCase = async (label: string, legacyGradeOverride: boolean) => {
+      const caseDir = join(tmpDir, `dl2-legacy-resume-${label}`);
+      const repoDir = join(caseDir, "repo");
+      const stateDir = join(caseDir, "state");
+      const baseSha = initGitRepo(repoDir);
+      runGit(["checkout", "-b", `feat/dl2-${label}`], repoDir);
+      const buildSha = commitFile(repoDir, "app.ts", "export const answer = 41; // draft\n", "build draft");
+      const fakeT3 = startFakeT3Server({
+        outputHandler: (args) => {
+          const title = String(args.title ?? "");
+          const msg = String(args.message ?? "");
+          if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+            if (msg.includes("Phase 4b: Executable Oracle")) {
+              return {
+                language: "python3",
+                oracle_source: oraclePy,
+                input_gen_source: makeGenPy(title.includes("key_writer_a") ? 1 : 2),
+                reason: "phase 4b",
+              };
+            }
+            return {
+              status: "contract",
+              oracle_command: null,
+              rules: ["R-01"],
+              reason: "Deterministic output contract.",
+              grade_mode: "oracle-grade",
+              entry_point: {
+                kind: "function",
+                name: "answer",
+                signature: "answer(k: int) -> int",
+                input_schema: "JSON object with integer k",
+                output_schema: "integer 42",
+              },
+              base_runner: null,
+              public_fixtures: [{ layer: "core", rule: "R-01", input_json: '{"k": 3}' }],
+            };
+          }
+          return { status: "ready" };
+        },
+      });
+      const events: string[] = [];
+      const grader = new KeytoolGrader({
+        keytoolPath: "/fake/keytool.py",
+        runCommand: (cmd) => {
+          events.push(`grade:${argValue(cmd, "--commit-sha")}`);
+          return {
+            exitCode: 1,
+            stdout: JSON.stringify({
+              accepted: false,
+              commit_sha: argValue(cmd, "--commit-sha"),
+              inputs_sha256: "2".repeat(64),
+              failing_rules: ["R-01"],
+              canary_leaked: false,
+            }),
+            stderr: "",
+          };
+        },
+      });
+      const opts = {
+        stateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        issueFiler: new InMemoryIssueFiler(),
+        prClient: new FakePrClient(),
+        grader,
+        maxGradeFixRounds: 0,
+        pushBranch: () => undefined,
+        buildRunner: () => ({ headSha: buildSha, branch: `feat/dl2-${label}`, baseBranch: "main" }),
+        proofRunner: ({ headSha }: { readonly headSha: string }) => ({
+          passed: true,
+          commands: ["bun test"],
+          summary: `Passed on ${headSha.slice(0, 12)}`,
+        }),
+        fixRunner: (ctx: { readonly stage: string }) => {
+          events.push(`fix:${ctx.stage}`);
+          throw new Error("stop after the first post-resume action");
+        },
+      };
+      try {
+        const init = initializeRun({
+          requestBytes: Buffer.from("Return 42 from app.ts answer export.\n", "utf8"),
+          repoRoot: repoDir,
+          repoSlug: "BrettHamlin/tstack",
+          baseSha,
+          baseBranch: "main",
+          projectId: `proj-dl2-${label}`,
+          stateDir,
+          mcpUrl: fakeT3.mcpUrl,
+          mode: "full",
+        });
+        const stopped = await runPipeline(init.runId, opts);
+        expect(stopped.runStopped?.stopReason).toBe("grade_fix_limit_reached");
+        expect(events).toEqual([`grade:${buildSha}`]);
+
+        // The resume an older driver journaled: one extra round, plus (legacy) a --grade-* override.
+        appendJournalEvent(init.runPaths.journalPath, {
+          runId: init.runId,
+          type: "stop_resumed",
+          stage: "grade",
+          transitionId: `${init.runId}:resume:legacy-test`,
+          payload: {
+            stopSeq: stopped.runStopped!.stoppedSeq,
+            stopReason: "grade_fix_limit_reached",
+            extraRounds: 1,
+            ...(legacyGradeOverride
+              ? ({ gradeConfig: { runnerCommand: "python3 runner.py" } } as Record<string, unknown>)
+              : {}),
+          },
+        });
+        events.length = 0;
+        await runPipeline(init.runId, opts);
+        return { firstAction: events[0], buildSha };
+      } finally {
+        fakeT3.stop();
+      }
+    };
+
+    const legacy = await runCase("legacy-override", true);
+    expect(legacy.firstAction).toBe(`grade:${legacy.buildSha}`);
+    const plain = await runCase("plain-extension", false);
+    expect(plain.firstAction).toBe("fix:grade");
+  });
+
   test("real skills/full-send/scripts/gate end-to-end: ShellGateRecorder writes all 5 receipts and real gate merge executes and merges with fake gh", async () => {
     const caseDir = join(tmpDir, "real-gate-e2e");
     const bareRemote = join(caseDir, "origin.git");
@@ -723,8 +899,17 @@ sys.exit(2)
     // Delete obsolete.ts alongside updating app.ts to verify deleted files are excluded from keytool --files!
     runGit(["rm", "-q", "obsolete.ts"], repoDir);
     writeFileSync(join(repoDir, "app.ts"), "export const answer = 42;\n");
-    runGit(["add", "app.ts"], repoDir);
-    runGit(["commit", "-m", "implement contract and remove obsolete"], repoDir);
+    mkdirSync(join(repoDir, "scripts"), { recursive: true });
+    writeFileSync(
+      join(repoDir, "scripts", "grade_runner.py"),
+      [
+        "import json, sys",
+        "data = json.load(sys.stdin)",
+        "print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': 42} for c in data['cases']]}))",
+      ].join("\n") + "\n",
+    );
+    runGit(["add", "app.ts", "scripts/grade_runner.py"], repoDir);
+    runGit(["commit", "-m", "implement contract with runner shim and remove obsolete"], repoDir);
     const headSha = runGit(["rev-parse", "HEAD"], repoDir);
     const mergeSha = "dddddddddddddddddddddddddddddddddddddddd";
 
@@ -775,18 +960,9 @@ print(json.dumps({
     );
     chmodSync(fakeAuditPath, 0o700);
 
-    // Fake keytool.py strictly validating oracle-grade flags, exact preserved trailing-space oracle command,
-    // --require-rules R-1,R-2, --commit-sha, --inputs, and exact --files == ["app.ts"] on the grading call!
-    const inputsPath = join(caseDir, "inputs.json");
-    writeFileSync(
-      inputsPath,
-      JSON.stringify({
-        cases: [
-          { id: "c1", rule: "R-1", input: 1 },
-          { id: "c2", rule: "R-2", input: 2 },
-        ],
-      }),
-    );
+    // Fake keytool.py strictly validating oracle-grade flags on the structured entry-point path: the builder's runner
+    // shim, the locked input generator, both oracle files, --require-rules R-1,R-2, --commit-sha, and exact
+    // --files == ["app.ts", "scripts/grade_runner.py"] on the grading call (deleted obsolete.ts excluded)!
     const keytoolCallsPath = join(caseDir, "keytool-calls.jsonl");
     const fakeKeytoolPath = join(caseDir, "fake-keytool.py");
     writeFileSync(
@@ -807,14 +983,14 @@ def flag(name):
 if flag("--commit-sha") != ${JSON.stringify(headSha)}:
     sys.stderr.write("commit_sha mismatch\\n")
     sys.exit(2)
-if flag("--runner") != "echo candidate" or flag("--inputs") != ${JSON.stringify(inputsPath)}:
-    sys.stderr.write("runner/inputs mismatch\\n")
+if flag("--runner") != "python3 scripts/grade_runner.py" or "--inputs" in args or not flag("--input-gen").endswith("/oracles/input-gen-wrapper.py"):
+    sys.stderr.write("runner/input-gen mismatch\\n")
     sys.exit(2)
 if flag("--require-rules") != "R-1,R-2":
     sys.stderr.write(f"require-rules mismatch: {flag('--require-rules')}\\n")
     sys.exit(2)
-if flag("--oracle-a") != "echo 'a  b'\\\\ " or flag("--oracle-b") != "echo 'a  b'\\\\ ":
-    sys.stderr.write(f"oracle bytes not preserved: {flag('--oracle-a')!r} / {flag('--oracle-b')!r}\\n")
+if not flag("--oracle-a").endswith("/oracles/oracle_a.py") or not flag("--oracle-b").endswith("/oracles/oracle_b.py"):
+    sys.stderr.write(f"oracle files not passed: {flag('--oracle-a')!r} / {flag('--oracle-b')!r}\\n")
     sys.exit(2)
 if "--receipt-out" in args:
     if "--files" not in args:
@@ -825,8 +1001,8 @@ if "--receipt-out" in args:
     while fi < len(args) and not args[fi].startswith("--"):
         files.append(args[fi])
         fi += 1
-    if files != ["app.ts"]:
-        sys.stderr.write(f"expected --files == ['app.ts'], got {files}\\n")
+    if files != ["app.ts", "scripts/grade_runner.py"]:
+        sys.stderr.write(f"expected --files == ['app.ts', 'scripts/grade_runner.py'], got {files}\\n")
         sys.exit(2)
 print(json.dumps({
     "accepted": True,
@@ -932,14 +1108,52 @@ sys.exit(2)
     );
     chmodSync(fakeGhPath, 0o700);
 
+    const answerOraclePy = [
+      "import json, sys",
+      "data = json.load(sys.stdin)",
+      "print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': 42} for c in data['cases']]}))",
+    ].join("\n") + "\n";
+    const makeAnswerGenPy = (start: number) =>
+      [
+        "import argparse, json",
+        "ap = argparse.ArgumentParser()",
+        "ap.add_argument('--seed', required=True)",
+        "ap.add_argument('--attempt', required=True)",
+        "args = ap.parse_args()",
+        `print(json.dumps({'cases': [{'layer': 'core', 'rule': 'R-1', 'input': {'k': ${start}}}, {'layer': 'core', 'rule': 'R-2', 'input': {'k': 0}}]}))`,
+      ].join("\n") + "\n";
     const fakeT3 = startFakeT3Server({
       outputHandler: (args) => {
         const title = String(args.title ?? "");
-        if (title.includes("key_writer_a")) {
-          return { status: "contract", oracle_command: "echo 'a  b'\\ ", rules: ["R-1"], reason: "contract" };
-        }
-        if (title.includes("key_writer_b")) {
-          return { status: "contract", oracle_command: "echo 'a  b'\\ ", rules: ["R-2"], reason: "contract" };
+        const msg = String(args.message ?? "");
+        if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+          if (msg.includes("Phase 4b: Executable Oracle")) {
+            return {
+              language: "python3",
+              oracle_source: answerOraclePy,
+              input_gen_source: makeAnswerGenPy(title.includes("key_writer_a") ? 1 : 2),
+              reason: "phase 4b oracle & generator",
+            };
+          }
+          return {
+            status: "contract",
+            oracle_command: null,
+            rules: ["R-1", "R-2"],
+            reason: "contract",
+            grade_mode: "oracle-grade",
+            entry_point: {
+              kind: "function",
+              name: "answer",
+              signature: "answer(k: int) -> int",
+              input_schema: "JSON object with integer k",
+              output_schema: "integer 42",
+            },
+            base_runner: null,
+            public_fixtures: [
+              { layer: "core", rule: "R-1", input_json: '{"k": 3}' },
+              { layer: "core", rule: "R-2", input_json: '{"k": 0}' },
+            ],
+          };
         }
         return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: headSha, findings: [] };
       },
@@ -960,11 +1174,6 @@ sys.exit(2)
         baseSha,
         baseBranch: "main",
         proofCommands: ["true"],
-        gradeConfig: {
-          mode: "oracle-grade",
-          runnerCommand: "echo candidate",
-          inputsPath,
-        },
         sweepConfig: {
           dir: sweepDir,
           newCmd: `sh -c 'printf "{\\"id\\":1,\\"out\\":42}\\n" > {out}'`,
@@ -992,7 +1201,12 @@ sys.exit(2)
             return { exitCode: proc.exitCode, stdout: proc.stdout.toString("utf8"), stderr: proc.stderr.toString("utf8") };
           },
         }),
-        buildRunner: () => ({ headSha, branch: "feat/contract-sweep-e2e", baseBranch: "main" }),
+        buildRunner: () => ({
+          headSha,
+          branch: "feat/contract-sweep-e2e",
+          baseBranch: "main",
+          gradeRunner: { runtime: "python3", entry: "scripts/grade_runner.py", argv: ["scripts/grade_runner.py"] },
+        }),
         ciPollIntervalMs: 0,
       });
 
@@ -1027,11 +1241,29 @@ sys.exit(2)
         .split(/\r?\n/u)
         .map((line) => JSON.parse(line) as string[]);
       expect(ktCalls.length).toBe(2);
+      // Both calls (driver grade + gate answer-key) pass the builder's runner shim, the locked input-gen wrapper and
+      // both run-local oracle files as exact commands, and never a fixed inputs file.
+      const oraclesDir = join(stateDir, "runs", init.runId, "oracles");
+      const expectedPythonCmd = (p: string): string =>
+        /^[A-Za-z0-9_./:@%+=,-]+$/u.test(p) ? `python3 ${p}` : `python3 '${p.replaceAll("'", "'\"'\"'")}'`;
+      for (const argv of ktCalls) {
+        const flagValue = (name: string): string | undefined => {
+          const idx = argv.indexOf(name);
+          return idx === -1 ? undefined : argv[idx + 1];
+        };
+        expect(flagValue("--runner")).toBe("python3 scripts/grade_runner.py");
+        expect(flagValue("--input-gen")).toBe(expectedPythonCmd(join(oraclesDir, "input-gen-wrapper.py")));
+        expect(flagValue("--oracle-a")).toBe(expectedPythonCmd(join(oraclesDir, "oracle_a.py")));
+        expect(flagValue("--oracle-b")).toBe(expectedPythonCmd(join(oraclesDir, "oracle_b.py")));
+        expect(argv).not.toContain("--inputs");
+      }
       const gradeCall = ktCalls.find((argv) => argv.includes("--receipt-out"));
       expect(gradeCall).toBeDefined();
       const filesIdx = gradeCall!.indexOf("--files");
       expect(filesIdx).toBeGreaterThan(-1);
-      expect(gradeCall!.slice(filesIdx + 1, filesIdx + 3)).toEqual(["app.ts", "--receipt-out"]);
+      const filesEnd = gradeCall!.findIndex((arg, i) => i > filesIdx && arg.startsWith("--"));
+      expect(filesEnd).toBeGreaterThan(filesIdx);
+      expect(gradeCall!.slice(filesIdx + 1, filesEnd)).toEqual(["app.ts", "scripts/grade_runner.py"]);
     } finally {
       fakeT3.stop();
     }
@@ -3986,7 +4218,7 @@ sys.exit(2)
     }
   });
 
-  test("Fix A (pipeline — CLI --grade-* override precedence and key_spec_ambiguous stop)", async () => {
+  test("Fix A (pipeline — key_spec_ambiguous stop, runner descriptors, grader file lists, fix-completion replay)", async () => {
     const caseDir = join(tmpDir, "fix-a-override-and-ambiguous");
     const repoDir = join(caseDir, "repo");
     const baseSha = initGitRepo(repoDir);
@@ -4062,25 +4294,11 @@ sys.exit(2)
       fakeAmbig.stop();
     }
 
-    // 2. Explicit CLI --grade-runner and --grade-inputs override auto-derived lockedSpec values.
+    // 2. Runner descriptor validation, KeytoolGrader file lists, and fix-completion replay (fake T3 server for initializeRun).
     const oraclePy = "import json, sys\nd = json.load(sys.stdin)\nprint(json.dumps({'status':'ok','results':[{'ok':True,'value':int(c['input']['n'])*2} for c in d['cases']]}))\n";
     const genPy = "import argparse, json\nap=argparse.ArgumentParser(); ap.add_argument('--seed'); ap.add_argument('--attempt'); ap.parse_args()\nprint(json.dumps({'cases':[{'layer':'core','rule':'R1','input':{'n':2}}]}))\n";
     const overrideInputs = join(caseDir, "override-inputs.json");
     writeFileSync(overrideInputs, JSON.stringify({ cases: [{ layer: "core", rule: "R1", input: { n: 5 } }] }));
-    const overrideKt = join(caseDir, "override-kt.py");
-    writeFileSync(
-      overrideKt,
-      `#!/usr/bin/env python3
-import json, sys
-args = sys.argv[1:]
-assert args[args.index("--runner") + 1] == "python3 custom_cli_runner.py", args
-assert args[args.index("--inputs") + 1] == ${JSON.stringify(overrideInputs)}, args
-assert "--input-gen" not in args, args
-print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "attempt": 1, "inputs_sha256": "f" * 64, "failing_rules": [], "canary_leaked": False}))
-`,
-      { mode: 0o700 },
-    );
-    chmodSync(overrideKt, 0o700);
     const fakeOverride = startFakeT3Server({
       outputHandler: (args) => {
         const title = String(args.title ?? "");
@@ -4104,44 +4322,6 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       },
     });
     try {
-      const stateOverride = join(caseDir, "state-override");
-      const initOverride = initializeRun({
-        requestBytes: Buffer.from("Implement f(n)=2*n (R1).\n", "utf8"),
-        repoRoot: repoDir,
-        repoSlug: "BrettHamlin/tstack",
-        baseSha,
-        baseBranch: "main",
-        proofCommands: ["true"],
-        gradeConfig: {
-          mode: "oracle-grade",
-          runnerCommand: "python3 custom_cli_runner.py",
-          inputsPath: overrideInputs,
-        },
-        projectId: "proj-override",
-        stateDir: stateOverride,
-        mcpUrl: fakeOverride.mcpUrl,
-        mode: "full",
-      });
-      const prClient = new FakePrClient();
-      const mergeCommitSha = "1234567890abcdef1234567890abcdef12345678";
-      const done = await runPipeline(initOverride.runId, {
-        stateDir: stateOverride,
-        mcpUrl: fakeOverride.mcpUrl,
-        token: fakeOverride.token,
-        env: { ...process.env, TSTACK_ANSWER_KEY_TOOL: overrideKt },
-        issueFiler: new InMemoryIssueFiler(),
-        prClient,
-        mergeRunner: { async mergePr() { return { merged: true, mergeCommitSha, method: "merge", alreadyMerged: false }; } },
-        pushBranch: () => undefined,
-        buildRunner: () => ({ headSha, branch: "feat/fix-a-override", baseBranch: "main" }),
-        integrityScanner: () => ({ flags: [] }),
-        ciPollIntervalMs: 1,
-      });
-      expect(done.status).toBe("completed");
-      expect(done.gradePlans?.[headSha]?.runnerCommand).toBe("python3 custom_cli_runner.py");
-      expect(done.gradePlans?.[headSha]?.inputsPath).toBe(overrideInputs);
-      expect(done.gradePlans?.[headSha]?.inputGen).toBeUndefined();
-
       // S1 & S3: Runner descriptor binds argv to entry via explicit allowlist, handles Swift Package.swift before .swift, rejects conflicting selectors/unsupported leading flags, and accepts `python3 -u`.
       const { validateRunnerDescriptor, runnerDescriptorToExecArgv } = await import("./schemas.ts");
       const s1Errors: string[] = [];
@@ -4786,7 +4966,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
 
     // 4. All config & limit & transient stops via CLI (exercising the REAL KeytoolGrader with deterministic fixtures!):
     //    proof_command_required -> CLI --proof-cmd, proof_fix_limit_reached -> CLI --extend-limit 1 (no double-count!),
-    //    grade_config_required -> CLI --grade-mode/--grade-runner/--grade-inputs (real keytool.py!),
+    //    the fix reports the builder's runner shim so the REAL keytool.py grades on the locked entry-point spec,
     //    sweep_adapter_required -> CLI --sweep-dir/--sweep-new-cmd, and ci_wait_timeout -> bare CLI resume!
     {
       const stateDir = join(caseDir, "state-cfg-lim-ci");
@@ -4801,8 +4981,6 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         "print(json.dumps({'status': 'ok', 'results': out}))",
       ].join("\n");
       const r4Sha2 = commitFile(repo4Dir, "runner.py", `${deterministicPy}\n`, "add deterministic runner");
-      const oracleScriptPath = join(caseDir, "real-oracle.py");
-      writeFileSync(oracleScriptPath, `${deterministicPy}\n`, "utf8");
       const prClient = new FakePrClient();
       const mergeRunner = makeFakeMerge(prClient);
       const proofHeadsSeen: string[] = [];
@@ -4823,29 +5001,55 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         }
         return origGetCheckRuns(params);
       };
-      const gradeInputsPath = join(caseDir, "grade-inputs.json");
-      writeFileSync(
-        gradeInputsPath,
-        JSON.stringify({
-          cases: [
-            { layer: "core", rule: "R1", input: { n: 3 } },
-            { layer: "core", rule: "R1", input: { n: 7 } },
-          ],
-        }),
-        "utf8",
-      );
+      // Written independently of runner.py so keytool's oracle copy check does not flag the candidate.
+      const doublingOraclePy = [
+        "import sys, json as j",
+        "payload = j.loads(sys.stdin.read())",
+        "values = []",
+        "for case in payload['cases']:",
+        "    k = case['input']['n']",
+        "    values.append({'ok': True, 'value': k + k})",
+        "sys.stdout.write(j.dumps({'status': 'ok', 'results': values}))",
+      ].join("\n");
+      const doublingGenPy = [
+        "import argparse, json",
+        "ap = argparse.ArgumentParser()",
+        "ap.add_argument('--seed', required=True)",
+        "ap.add_argument('--attempt', required=True)",
+        "ap.parse_args()",
+        "print(json.dumps({'cases': [{'layer': 'core', 'rule': 'R1', 'input': {'n': 3}}, {'layer': 'core', 'rule': 'R1', 'input': {'n': 7}}]}))",
+      ].join("\n");
       const sweepDirPath = join(caseDir, "sweep-work");
       mkdirSync(sweepDirPath, { recursive: true });
       const fake = startFakeT3Server({
         requireRegisteredProject: true,
         outputHandler: (args) => {
           const title = String(args.title ?? "");
+          const msg = String(args.message ?? "");
           if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+            if (msg.includes("Phase 4b: Executable Oracle")) {
+              return {
+                language: "python3",
+                oracle_source: `${doublingOraclePy}\n`,
+                input_gen_source: `${doublingGenPy}\n`,
+                reason: "phase 4b oracle & generator",
+              };
+            }
             return {
               status: "contract",
-              oracle_command: `python3 ${oracleScriptPath}`,
+              oracle_command: null,
               rules: ["R1"],
               reason: "Deterministic doubling contract.",
+              grade_mode: "oracle-grade",
+              entry_point: {
+                kind: "function",
+                name: "double",
+                signature: "double(n: int) -> int",
+                input_schema: "JSON object with integer n",
+                output_schema: "integer 2*n",
+              },
+              base_runner: null,
+              public_fixtures: [{ layer: "core", rule: "R1", input_json: '{"n": 5}' }],
             };
           }
           if (title.includes("reviewer")) {
@@ -4875,7 +5079,10 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
           mergeRunner,
           pushBranch: () => undefined,
           buildRunner: () => ({ headSha: r4Sha1, branch: "feat/fixb-multi-stop", baseBranch: "main" }),
-          fixRunner: () => ({ headSha: r4Sha2 }),
+          fixRunner: () => ({
+            headSha: r4Sha2,
+            gradeRunner: { runtime: "python3" as const, entry: "runner.py", argv: ["runner.py"] },
+          }),
           proofRunner: (ctx: { readonly headSha: string; readonly commands: ReadonlyArray<string> }) => {
             if (ctx.commands.length === 0) {
               return {
@@ -4893,7 +5100,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
             }
             return { passed: true, commands: ctx.commands, summary: "pass on sha2" };
           },
-          // No fake grader override: real KeytoolGrader executes keytool.py with the CLI-resumed runner & inputs!
+          // No fake grader override: real KeytoolGrader executes keytool.py with the builder's runner and the locked input generator!
           sweepRunner: (ctx: { readonly sweepConfig?: { readonly dir: string; readonly newCmd: string } }) => {
             seenSweepConfigs.push(ctx.sweepConfig);
             if (!ctx.sweepConfig) {
@@ -4931,48 +5138,22 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         expect(proofHeadsSeen).toEqual([r4Sha1]);
         expect(proofCommandsSeen).toEqual([["bun test"]]);
 
-        // Step C: CLI `resume --extend-limit 1` -> fixes r4Sha1->r4Sha2 WITHOUT re-running r4Sha1 -> proof passes -> hits grade_config_required!
+        // Step C: CLI `resume --extend-limit 1` -> fixes r4Sha1->r4Sha2 WITHOUT re-running r4Sha1 -> proof passes ->
+        // REAL KeytoolGrader grades r4Sha2 on the locked spec -> passes -> hits sweep_adapter_required!
         expect(
           await runCli(
             ["resume", init.runId, "--extend-limit", "1", "--state-dir", stateDir, "--mcp-url", fake.mcpUrl],
             { pipeline: makeSharedOpts(0) },
           ),
         ).toBe(2);
-        const stopC = replayJournal(init.runPaths.journalPath).state;
-        expect(stopC.runStopped?.stopReason).toBe("grade_config_required");
-        expect(proofHeadsSeen).toEqual([r4Sha1, r4Sha2]);
-        expect(proofCommandsSeen).toEqual([["bun test"], ["bun test"]]);
-
-        // Step D: CLI `resume --grade-mode ... --grade-runner ... --grade-inputs ...` runs REAL KeytoolGrader -> passes -> hits sweep_adapter_required!
-        expect(
-          await runCli(
-            [
-              "resume",
-              init.runId,
-              "--grade-mode",
-              "oracle-grade",
-              "--grade-runner",
-              "python3 runner.py",
-              "--grade-inputs",
-              gradeInputsPath,
-              "--state-dir",
-              stateDir,
-              "--mcp-url",
-              fake.mcpUrl,
-            ],
-            { pipeline: makeSharedOpts(0) },
-          ),
-        ).toBe(2);
         const stopD = replayJournal(init.runPaths.journalPath).state;
         expect(stopD.runStopped?.stopReason).toBe("sweep_adapter_required");
-        expect(stopD.gradeConfig).toEqual({
-          mode: "oracle-grade",
-          runnerCommand: "python3 runner.py",
-          inputsPath: gradeInputsPath,
-        });
+        expect(proofHeadsSeen).toEqual([r4Sha1, r4Sha2]);
+        expect(proofCommandsSeen).toEqual([["bun test"], ["bun test"]]);
         const realGradeRec = stopD.grades.find((g) => g.headSha === r4Sha2 && g.status === "passed");
         expect(realGradeRec?.backend).toBe("local");
         expect(typeof realGradeRec?.receiptPath).toBe("string");
+        // The locked generator draws the same two cases on every seed, so the inputs digest is fixed.
         const { createHash } = await import("node:crypto");
         const expectedInputsSha = createHash("sha256")
           .update(
@@ -5028,7 +5209,6 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
         expect(done.stopResumptions.map((r) => r.stopReason)).toEqual([
           "proof_command_required",
           "proof_fix_limit_reached",
-          "grade_config_required",
           "sweep_adapter_required",
           "ci_wait_timeout",
         ]);
@@ -5055,9 +5235,13 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
           if (title.includes("key_writer_b")) {
             return {
               status: "contract",
-              oracle_command: "python3 -c 'print(1)'",
+              oracle_command: null,
               rules: ["R1"],
               reason: "Contract.",
+              grade_mode: "oracle-grade",
+              entry_point: { kind: "function", name: "f", signature: "f(n)", input_schema: "{ n: int }", output_schema: "int" },
+              base_runner: null,
+              public_fixtures: [{ layer: "core", rule: "R1", input_json: '{"n": 1}' }],
             };
           }
           return {

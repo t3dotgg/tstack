@@ -10,7 +10,7 @@ import { type DriverOptions, openMcpClient } from "./driver.ts";
 import type { Grader } from "./grader.ts";
 import { GhIssueFiler } from "./issue.ts";
 import {
-  acquireRunLock, appendJournalEvent, type GradeConfigRecord, type JournalEventPayloadMap, type JournalEventType,
+  acquireRunLock, appendJournalEvent, type JournalEventPayloadMap, type JournalEventType,
   type JournalStage, type LockedKeySpecRecord, PipelineInvariantError, repairJournalTail,
   replayJournal, type ReplayedRunState, resolveRunPaths, resolveStateDir, type RunStoppedPayload, sha256Bytes,
   type SweepConfigRecord, writeFileAtomic, writeWorkerMeta,
@@ -38,7 +38,7 @@ import type { BuilderReplyProvider, FixContext } from "./stages.ts";
 import { errorToStop, evaluateStopResume, StageScopedError, type StopOutcome, TO_STOP_OUTCOME } from "./stop.ts";
 import {
   launchGuardedThread, type McpClient, type McpToolCaller, type OrchestratorCapabilities,
-  ThreadStalledError, type TokenClaims, TokenExpiredError,
+  type TokenClaims, TokenExpiredError,
 } from "./t3.ts";
 import { createT3Port } from "./t3_port.ts";
 
@@ -351,7 +351,6 @@ export interface ResumeInput {
   readonly answer?: string;
   readonly extraRounds?: number;
   readonly proofCommands?: ReadonlyArray<string>;
-  readonly gradeConfig?: GradeConfigRecord;
   readonly sweepConfig?: SweepConfigRecord;
 }
 
@@ -1347,15 +1346,14 @@ export class ShellGateRecorder implements GateRecorder {
       const latestGrade = ctx.state.grades.filter((g) => g.headSha === ctx.headSha && g.status === "passed").at(-1);
       if (!latestGrade) throw new Error(`Cannot record gate answer-key receipt: no passing grade recorded on ${ctx.headSha}.`);
       const plan = ctx.state.gradePlans?.[ctx.headSha];
-      const gc = ctx.state.gradeConfig;
       const lockedSpec = ctx.state.keyStage.lockedSpec;
-      const gradeMode = plan?.mode ?? lockedSpec?.gradeMode ?? gc?.mode ?? "oracle-grade";
-      const runnerCommand = plan?.runnerCommand ?? gc?.runnerCommand?.trim() ?? (ctx.state.build?.gradeRunner ? formatRunnerCommandForKeytool(ctx.state.build.gradeRunner) : undefined);
-      const baseRunnerCommand = plan?.baseRunnerCommand ?? gc?.baseRunnerCommand?.trim() ?? (lockedSpec?.baseRunner ? formatRunnerCommandForKeytool(lockedSpec.baseRunner) : undefined);
-      const inputsPath = plan ? plan.inputsPath : gc?.inputsPath?.trim() || undefined;
-      const inputGen = plan ? plan.inputGen : inputsPath ? undefined : gc?.inputGen?.trim() || lockedSpec?.inputGenCommand || undefined;
+      const gradeMode = plan?.mode ?? lockedSpec?.gradeMode ?? "oracle-grade";
+      const runnerCommand = plan?.runnerCommand ?? (ctx.state.build?.gradeRunner ? formatRunnerCommandForKeytool(ctx.state.build.gradeRunner) : undefined);
+      const baseRunnerCommand = plan?.baseRunnerCommand ?? (lockedSpec?.baseRunner ? formatRunnerCommandForKeytool(lockedSpec.baseRunner) : undefined);
+      const inputsPath = plan ? plan.inputsPath : undefined;
+      const inputGen = plan ? plan.inputGen : lockedSpec?.inputGenCommand || undefined;
       if (!runnerCommand?.trim() || Boolean(inputsPath?.trim()) === Boolean(inputGen?.trim())) {
-        throw new Error(`Cannot record gate answer-key receipt (${gradeMode}): missing persisted --grade-runner or exclusive --grade-inputs/--grade-input-gen.`);
+        throw new Error(`Cannot record gate answer-key receipt (${gradeMode}): missing grade runner or exclusive inputs/input generator.`);
       }
       const akArgs: string[] = ["record", "answer-key", "--grade-mode", gradeMode, "--runner", runnerCommand.trim(), "--attempt", String(latestGrade.attempt)];
       if (gradeMode === "oracle-grade") {
@@ -1532,24 +1530,12 @@ function wrapClientWithPerRpcTokenExpiryGuard(
 
 export { PipelineInvariantError };
 
-function hasGradeConfigValue(gc?: GradeConfigRecord): boolean {
-  if (!gc) return false;
-  return Boolean(
-    gc.mode ||
-      gc.runnerCommand?.trim() ||
-      gc.baseRunnerCommand?.trim() ||
-      gc.inputsPath?.trim() ||
-      gc.inputGen?.trim(),
-  );
-}
-
 export function hasResumeInput(input?: ResumeInput): boolean {
   if (!input) return false;
   return Boolean(
     input.answer?.trim() ||
       input.extraRounds !== undefined ||
       (input.proofCommands && input.proofCommands.length > 0) ||
-      hasGradeConfigValue(input.gradeConfig) ||
       (input.sweepConfig?.dir?.trim() && input.sweepConfig?.newCmd?.trim()),
   );
 }
@@ -1575,20 +1561,6 @@ function validateResumeInput(input?: ResumeInput): ResumeInput | undefined {
     }
     proofCommands = cleaned;
   }
-  let gradeConfig: GradeConfigRecord | undefined;
-  if (hasGradeConfigValue(input.gradeConfig)) {
-    const gc = input.gradeConfig!;
-    if (gc.inputsPath?.trim() && gc.inputGen?.trim()) {
-      throw new Error("Pass either --grade-inputs or --grade-input-gen, not both.");
-    }
-    gradeConfig = omitUndefined({
-      mode: gc.mode,
-      runnerCommand: readTrimmed(gc.runnerCommand),
-      baseRunnerCommand: readTrimmed(gc.baseRunnerCommand),
-      inputsPath: readTrimmed(gc.inputsPath),
-      inputGen: readTrimmed(gc.inputGen),
-    });
-  }
   let sweepConfig: SweepConfigRecord | undefined;
   if (input.sweepConfig) {
     const dir = readTrimmed(input.sweepConfig.dir);
@@ -1598,7 +1570,7 @@ function validateResumeInput(input?: ResumeInput): ResumeInput | undefined {
     }
     sweepConfig = { dir, newCmd };
   }
-  return omitUndefined({ answer: answer || undefined, extraRounds, proofCommands, gradeConfig, sweepConfig });
+  return omitUndefined({ answer: answer || undefined, extraRounds, proofCommands, sweepConfig });
 }
 
 function applyStopResumptionInLock(
@@ -1635,7 +1607,6 @@ function applyStopResumptionInLock(
       answerSha256: input?.answer ? answerSha256 : undefined,
       extraRounds: decision.grantedExtraRounds,
       proofCommands: input?.proofCommands,
-      gradeConfig: input?.gradeConfig,
       sweepConfig: input?.sweepConfig,
     },
   });
@@ -1966,7 +1937,6 @@ function buildPipelineContext(params: {
     maxIntegrityFixRounds: (opts.maxIntegrityFixRounds ?? 2) + (replayState.extraLimits.integrity ?? 0),
     maxCiFixRounds: (opts.maxCiFixRounds ?? 2) + (replayState.extraLimits.ci_wait ?? 0),
     effectiveProofCommands: opts.proofCommands ?? replayState.proofCommands ?? [],
-    persistedGradeCfg: replayState.gradeConfig,
     priorStoppedBeforeResume,
     baseBranch: opts.baseBranch?.trim() || replayState.baseBranch || "main",
     headSha: replayState.headSha ?? "",

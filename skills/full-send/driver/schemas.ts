@@ -900,8 +900,8 @@ const KEY_WRITER_DEF: OutputSchema<KeyWriterOutput> = s.refine(
   (parsed, raw, _path, errors) => {
     const hasTwoPhaseSpec = raw.entry_point !== undefined && raw.entry_point !== null;
     if (parsed.status === "contract") {
-      if (!hasTwoPhaseSpec && (typeof raw.oracle_command !== "string" || raw.oracle_command.trim().length === 0)) {
-        errors.push("oracle_command must be a non-empty string when status is 'contract'");
+      if (!hasTwoPhaseSpec) {
+        errors.push("entry_point must be provided when status is 'contract'");
       }
       if (Array.isArray(raw.rules) && raw.rules.length === 0) {
         errors.push("rules must be non-empty when status is 'contract'");

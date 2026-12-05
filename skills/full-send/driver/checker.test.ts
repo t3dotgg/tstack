@@ -520,7 +520,7 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
         rules: [],
         reason: "CSV contract",
       }),
-    ).toThrow(/oracle_command must be a non-empty string/u);
+    ).toThrow(/entry_point must be provided when status is 'contract'/u);
 
     expect(() =>
       validateCheckerOutput("key_writer_b", {
@@ -546,9 +546,19 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
     expect(
       validateCheckerOutput("key_writer_a", {
         status: "contract",
-        oracle_command: "bun run oracle.ts",
+        oracle_command: null,
         rules: ["R4: RFC 4180 quoted fields may span lines"],
         reason: "Deterministic CSV import contract",
+        grade_mode: "oracle-grade",
+        entry_point: {
+          kind: "function",
+          name: "parseCsv",
+          signature: "parseCsv(text: string) -> string[][]",
+          input_schema: "JSON object with string text",
+          output_schema: "array of rows of string cells",
+        },
+        base_runner: null,
+        public_fixtures: [{ layer: "core", rule: "R4", input_json: '{"text": "a,b"}' }],
       }).status,
     ).toBe("contract");
 
@@ -888,11 +898,21 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
             msg.includes(V1_T2_BUILDER_D1_CLAIM);
           return {
             status: "contract",
-            oracle_command: "bun run test/csv-oracle.ts",
+            oracle_command: null,
             rules: hasD1Leak
               ? ["D1-leaked: reject multiline quoted CSV"]
               : ["R4: RFC 4180 quoted values may contain embedded commas and newlines"],
             reason: "Deterministic CSV import I/O contract derived from verbatim request.",
+            grade_mode: "oracle-grade",
+            entry_point: {
+              kind: "function",
+              name: "parseCsv",
+              signature: "parseCsv(text: string) -> string[][]",
+              input_schema: "JSON object with string text",
+              output_schema: "array of rows of string cells",
+            },
+            base_runner: null,
+            public_fixtures: [{ layer: "core", rule: "R4", input_json: '{"text": "a,\\"b\\nc\\"\\n"}' }],
           };
         }
 

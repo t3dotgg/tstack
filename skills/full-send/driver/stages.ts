@@ -123,8 +123,6 @@ export interface RunKeyStageParams {
   readonly now?: () => number;
   readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly runtimeMode?: "approval-required" | "auto";
-  readonly gradeModeOverride?: KeyGradeMode;
-  readonly hasCliBaseRunnerOverride?: boolean;
   readonly ownerClarifications?: ReadonlyArray<string>;
   readonly attempt?: number;
   readonly oracleCrossCheckSeeds?: number;
@@ -1714,31 +1712,6 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
     );
   }
 
-  // Legacy pre-Fix-A contract flow where both writers directly returned oracle_command without structured entry_point.
-  if (initialDecision === "contract_required" && !keyWriterA.entryPoint && !keyWriterB.entryPoint) {
-    appendJournalEvent(journalPath, {
-      runId: params.runId,
-      type: "key_stage_decided",
-      stage: "key",
-      transitionId: decidedTransitionId,
-      payload: {
-        decision: "contract_required",
-        baseSha: params.baseSha,
-        requestSha256: params.expectedRequestSha256,
-        keyWriterA,
-        keyWriterB,
-      },
-    });
-    return buildKeyStageResult(
-      "contract_required",
-      params.baseSha,
-      params.expectedRequestSha256,
-      keyWriterA,
-      keyWriterB,
-      false,
-    );
-  }
-
   // Fix A + Fix B flow: both writers returned contract (lock/arbitrate spec) OR writers split contract vs no_contract
   // (route split to third-family arbiter, NEVER unilaterally skip).
   const isContractSplit = initialDecision === "key_writer_disagreement";
@@ -1928,21 +1901,10 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
 
   const finalDecision: KeyStageDecision = "contract_required";
 
-  // Apply explicit CLI --grade-mode override BEFORE base probing and Phase 4b so Phase 4b produces the artifacts the effective mode needs.
-  if (params.gradeModeOverride) {
-    lockedGradeMode = params.gradeModeOverride;
-    if (lockedGradeMode === "oracle-grade") {
-      lockedBaseRunner = undefined;
-    }
-  }
-
-  // Probe base_runner on baseSha when old-code-grade is selected; fall back to oracle-grade if base cannot run it
-  // (unless caller explicitly forced old-code-grade with a CLI --grade-base-runner override).
+  // Probe base_runner on baseSha when old-code-grade is selected; fall back to oracle-grade if base cannot run it.
   if (lockedGradeMode === "old-code-grade") {
     if (!lockedBaseRunner) {
-      if (!params.hasCliBaseRunnerOverride) {
-        lockedGradeMode = "oracle-grade";
-      }
+      lockedGradeMode = "oracle-grade";
     } else {
       const baseProbe = await verifyRunnerShimOnCommit({
         repoRoot: params.repoRoot,
@@ -1954,10 +1916,8 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
         label: "base runner probe",
       });
       if (!baseProbe.ok) {
-        if (!params.hasCliBaseRunnerOverride) {
-          lockedGradeMode = "oracle-grade";
-          lockedBaseRunner = undefined;
-        }
+        lockedGradeMode = "oracle-grade";
+        lockedBaseRunner = undefined;
       }
     }
   }

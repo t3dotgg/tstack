@@ -228,15 +228,24 @@ describe("Step 8: unified output schemas byte-for-byte snapshot & validator pari
     });
     expect(brErrs).toEqual([]);
 
-    // Key writer: both legacy 4-key payload and full two-phase payload with input_json and raw input
-    const kwLegacy = validateCheckerOutput("key_writer_a", {
-      status: "contract",
-      oracle_command: "bun run oracle.ts",
-      rules: ["R1"],
-      reason: "Legacy 4-key contract",
+    // Key writer: a 4-key payload keeps omitted optional keys absent, a contract needs an entry point,
+    // and the full two-phase payload accepts input_json and raw input
+    const kwFourKey = validateCheckerOutput("key_writer_a", {
+      status: "no_contract",
+      oracle_command: null,
+      rules: [],
+      reason: "4-key no_contract",
     });
-    expect("grade_mode" in kwLegacy).toBe(false);
-    expect("entry_point" in kwLegacy).toBe(false);
+    expect("grade_mode" in kwFourKey).toBe(false);
+    expect("entry_point" in kwFourKey).toBe(false);
+    expect(() =>
+      validateCheckerOutput("key_writer_a", {
+        status: "contract",
+        oracle_command: "bun run oracle.ts",
+        rules: ["R1"],
+        reason: "Legacy 4-key contract",
+      }),
+    ).toThrow(/entry_point must be provided when status is 'contract'/u);
 
     const kwTwoPhase = validateCheckerOutput("key_writer_a", {
       status: "contract",

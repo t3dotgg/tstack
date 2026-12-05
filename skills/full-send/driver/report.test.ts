@@ -323,21 +323,14 @@ describe("PR 9: journal-built report and strict CLI fullsend report", () => {
     expect(removedMode.exitCode).toBe(1);
     expect(removedMode.stderr).toMatch(/Unknown option '--mode'/u);
 
-    const bothGradeInputs = await runCli(
-      [
-        "start",
-        "hello",
-        "--grade-inputs",
-        "/tmp/in.json",
-        "--grade-input-gen",
-        "python3 gen.py",
-        "--repo-root",
-        repoDir,
-      ],
-      cliEnv,
-    );
-    expect(bothGradeInputs.exitCode).toBe(1);
-    expect(bothGradeInputs.stderr).toContain("Pass either --grade-inputs or --grade-input-gen, not both.");
+    // The CLI grade overrides were removed with the legacy no-entry-point contract path: start and resume reject all five.
+    for (const command of [["start", "hello"], ["resume", "fs-x"]]) {
+      for (const flag of ["--grade-mode", "--grade-runner", "--grade-base-runner", "--grade-inputs", "--grade-input-gen"]) {
+        const removedGradeFlag = await runCli([...command, flag, "x", "--repo-root", repoDir], cliEnv);
+        expect(removedGradeFlag.exitCode).toBe(1);
+        expect(removedGradeFlag.stderr).toContain(`Unknown option '${flag}'`);
+      }
+    }
 
     const partialSweep = await runCli(
       ["start", "hello", "--sweep-dir", "/tmp/sweep", "--repo-root", repoDir],

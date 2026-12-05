@@ -24,7 +24,6 @@ import {
   type EffectiveGradePlanRecord,
   type FiledIssueSummary,
   type GateReceiptsRecord,
-  type GradeConfigRecord,
   type GradeRunRecord,
   type InFlightTransition,
   type IntegrityRunRecord,
@@ -98,7 +97,6 @@ export interface ReducerContext {
   branch?: string;
   baseBranch?: string;
   proofCommands?: ReadonlyArray<string>;
-  gradeConfig?: GradeConfigRecord;
   sweepConfig?: SweepConfigRecord;
   projectId?: string;
   lockPath?: string;
@@ -272,7 +270,6 @@ export function finalizeReducerContext(
     ...(ctx.branch ? { branch: ctx.branch } : {}),
     ...(ctx.baseBranch ? { baseBranch: ctx.baseBranch } : {}),
     ...(ctx.proofCommands ? { proofCommands: ctx.proofCommands } : {}),
-    ...(ctx.gradeConfig ? { gradeConfig: ctx.gradeConfig } : {}),
     ...(ctx.sweepConfig ? { sweepConfig: ctx.sweepConfig } : {}),
     projectId: ctx.projectId,
     lockPath: ctx.lockPath,
@@ -511,18 +508,6 @@ export function parseReviewerFinding(raw: unknown): ReviewerFinding | undefined 
     summary,
     claim_challenged: claimChallenged,
   };
-}
-
-export function parseGradeConfig(raw: unknown, trimStrings: boolean): GradeConfigRecord | undefined {
-  if (!isRecord(raw)) return undefined;
-  const str = trimStrings ? readTrimmed : readString;
-  return omitUndefined({
-    mode: readEnum(raw.mode, GRADE_MODES),
-    runnerCommand: str(raw.runnerCommand),
-    baseRunnerCommand: str(raw.baseRunnerCommand),
-    inputsPath: str(raw.inputsPath),
-    inputGen: str(raw.inputGen),
-  });
 }
 
 export function parseSweepConfig(raw: unknown, trimStrings: boolean): SweepConfigRecord | undefined {
