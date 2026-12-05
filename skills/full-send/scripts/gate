@@ -2125,13 +2125,39 @@ def _extract_python_tests(source: str) -> list[str]:
     except SyntaxError:
         return [m.group(1) for m in re.finditer(r'(?m)^\s*(?:async\s+)?def\s+(test\w*)\s*\(', source)]
     found: list[str] = []
+    testcase_classes: set[str] = set()
 
-    def visit(nodes: list[ast.stmt], class_stack: list[str]) -> None:
+    def _base_name(expr: ast.expr) -> str:
+        if isinstance(expr, ast.Name):
+            return expr.id
+        if isinstance(expr, ast.Attribute):
+            return expr.attr
+        return ''
+
+    def _is_testcase_class(cls: ast.ClassDef) -> bool:
+        for b in cls.bases:
+            bname = _base_name(b)
+            if bname.endswith('TestCase') or bname in testcase_classes:
+                return True
+        return False
+
+    def visit(nodes: list[ast.stmt], class_stack: list[str], *, in_testcase: bool = False, in_pytest_cls: bool = False) -> None:
         for node in nodes:
             if isinstance(node, ast.ClassDef):
-                visit(node.body, [*class_stack, node.name])
+                cls_is_tc = _is_testcase_class(node)
+                if cls_is_tc:
+                    testcase_classes.add(node.name)
+                cls_is_pt = (not cls_is_tc) and node.name.startswith('Test')
+                visit(node.body, [*class_stack, node.name], in_testcase=cls_is_tc, in_pytest_cls=cls_is_pt)
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                is_test_fn = node.name.startswith('test') if class_stack else (node.name.startswith('test_') or node.name == 'test')
+                if not class_stack:
+                    is_test_fn = node.name.startswith('test_') or node.name == 'test'
+                elif in_testcase:
+                    is_test_fn = node.name.startswith('test')
+                elif in_pytest_cls:
+                    is_test_fn = node.name.startswith('test_') or node.name == 'test'
+                else:
+                    is_test_fn = False
                 if is_test_fn:
                     prefix = f'{".".join(class_stack)}.' if class_stack else ''
                     found.append(f'{prefix}{node.name}')
@@ -2925,25 +2951,29 @@ def _unittest_discovery_roots(command: list[str] | None, worktree: Path | None =
         i += 1
 
     raw_start = start_dir if start_dir is not None else '.'
-    base_root = (worktree / _norm_repo_rel(top_dir)) if (worktree is not None and top_dir is not None) else worktree
-    is_dotted_pkg = (
+    top_rel_explicit = _norm_repo_rel(top_dir) if top_dir is not None else None
+    base_root = (worktree / top_rel_explicit) if (worktree is not None and top_rel_explicit is not None) else worktree
+    is_pkg_name = (
         '/' not in raw_start
         and '\\' not in raw_start
-        and '.' in raw_start
         and not raw_start.startswith('.')
         and all(part.isidentifier() for part in raw_start.split('.'))
+        and ('.' in raw_start or top_rel_explicit is not None)
         and (
             base_root is None
-            or (not (base_root / raw_start).is_dir() and (base_root / raw_start.replace('.', '/')).is_dir())
+            or (
+                (not (worktree / raw_start).is_dir() if worktree is not None else True)
+                and (base_root / raw_start.replace('.', '/')).is_dir()
+            )
         )
     )
-    if is_dotted_pkg:
-        top_rel = _norm_repo_rel(top_dir) if top_dir is not None else '.'
+    if is_pkg_name:
+        top_rel = top_rel_explicit if top_rel_explicit is not None else '.'
         dotted_path = raw_start.replace('.', '/')
         start_rel = _norm_repo_rel(f'{top_rel}/{dotted_path}') if top_rel != '.' else _norm_repo_rel(dotted_path)
         return start_rel, top_rel
     start_rel = _norm_repo_rel(raw_start)
-    top_rel = _norm_repo_rel(top_dir) if top_dir is not None else start_rel
+    top_rel = top_rel_explicit if top_rel_explicit is not None else start_rel
     return start_rel, top_rel
 
 
@@ -3062,18 +3092,39 @@ def _swift_c99_module_name(target_name: str) -> str:
     return re.sub(r'[^A-Za-z0-9_]', '_', target_name)
 
 
+def _swift_command_has_skip(command: list[str] | None) -> bool:
+    if not command:
+        return False
+    return any(arg == '--skip' or arg.startswith('--skip=') for arg in command)
+
+
 def _swift_filter_strictly_matches_prefix(filt: str, prefixes: tuple[str, ...]) -> bool:
-    """Return True only when a single Swift `--filter` contains no regex alternation/grouping/wildcards
-    and strictly anchors to one of `prefixes` followed by `.` or `/`."""
+    """Return True only when a single Swift `--filter` is start-anchored (`^`), contains no regex metacharacters
+    or unescaped `.` wildcards, and strictly anchors to one of `prefixes` followed by `.` or `/`."""
+    if not filt.startswith('^'):
+        return False
     if any(ch in filt for ch in ('|', '(', ')', '[', ']', '*', '+', '?', '{', '}')):
         return False
-    body = filt[1:] if filt.startswith('^') else filt
-    body = body[:-1] if body.endswith('$') else body
+    body = filt[1:]
+    if body.endswith('$'):
+        body = body[:-1]
     if '^' in body or '$' in body:
         return False
-    unescaped = body.replace('\\.', '.').replace('\\/', '/')
-    if '\\' in unescaped:
-        return False
+    # Reject unescaped `.` (regex wildcard) while allowing escaped `\.` and `\/`.
+    unescaped_chars: list[str] = []
+    i = 0
+    while i < len(body):
+        if body[i] == '\\':
+            if i + 1 >= len(body) or body[i + 1] not in ('.', '/', '-'):
+                return False
+            unescaped_chars.append(body[i + 1])
+            i += 2
+            continue
+        if body[i] == '.':
+            return False
+        unescaped_chars.append(body[i])
+        i += 1
+    unescaped = ''.join(unescaped_chars)
     return any(
         unescaped == p or unescaped.startswith(f'{p}.') or unescaped.startswith(f'{p}/')
         for p in prefixes
@@ -3100,6 +3151,8 @@ def _swift_command_filters(command: list[str] | None) -> list[str]:
 
 
 def _swift_command_exclusively_targets_module(command: list[str] | None, target_name: str) -> bool:
+    if _swift_command_has_skip(command):
+        return False
     filters = _swift_command_filters(command)
     if len(filters) != 1:
         return False
@@ -3108,6 +3161,8 @@ def _swift_command_exclusively_targets_module(command: list[str] | None, target_
 
 
 def _swift_command_exclusively_targets_suite(command: list[str] | None, target_name: str, suite_name: str) -> bool:
+    if _swift_command_has_skip(command):
+        return False
     filters = _swift_command_filters(command)
     if len(filters) != 1:
         return False
@@ -3192,14 +3247,18 @@ def _expected_swift_identity(
     return expected_mod, swift_testing_ambiguous, colliding_suites, None
 
 
-def _parse_cargo_toml_names(cargo_toml: Path) -> tuple[str | None, str | None, set[str]]:
+def _parse_cargo_toml_manifest(
+    cargo_toml: Path,
+) -> tuple[str | None, str | None, list[tuple[str, str | None]], list[tuple[str, str | None]]]:
+    """Return `(pkg_name, lib_name, bins[(name, path)], tests[(name, path)])` from a Cargo.toml."""
     pkg_name: str | None = None
     lib_name: str | None = None
-    bin_names: set[str] = set()
+    bins: list[tuple[str, str | None]] = []
+    tests: list[tuple[str, str | None]] = []
     try:
         raw = cargo_toml.read_bytes()
     except OSError:
-        return None, None, bin_names
+        return None, None, bins, tests
     try:
         import tomllib
         data = tomllib.loads(raw.decode('utf-8', errors='replace'))
@@ -3209,19 +3268,35 @@ def _parse_cargo_toml_names(cargo_toml: Path) -> tuple[str | None, str | None, s
         lib = data.get('lib')
         if isinstance(lib, dict) and isinstance(lib.get('name'), str):
             lib_name = lib['name']
-        bins = data.get('bin')
-        if isinstance(bins, list):
-            for b in bins:
-                if isinstance(b, dict) and isinstance(b.get('name'), str):
-                    bin_names.add(b['name'])
-        return pkg_name, lib_name, bin_names
+        for key, dest in (('bin', bins), ('test', tests)):
+            entries = data.get(key)
+            if isinstance(entries, list):
+                for entry in entries:
+                    if isinstance(entry, dict) and isinstance(entry.get('name'), str):
+                        p = _norm_repo_rel(entry['path']) if isinstance(entry.get('path'), str) else None
+                        dest.append((entry['name'], p))
+        return pkg_name, lib_name, bins, tests
     except Exception:
         text = raw.decode('utf-8', errors='replace')
         section = ''
+        cur_name: str | None = None
+        cur_path: str | None = None
+
+        def _flush() -> None:
+            nonlocal cur_name, cur_path
+            if cur_name is not None:
+                if section == '[[bin]]':
+                    bins.append((cur_name, cur_path))
+                elif section == '[[test]]':
+                    tests.append((cur_name, cur_path))
+            cur_name = None
+            cur_path = None
+
         for ln in text.splitlines():
             s = ln.strip()
             if s.startswith('['):
-                section = s
+                _flush()
+                section = re.sub(r'\s+', '', s)
                 continue
             m = re.match(r'^name\s*=\s*"([^"]+)"', s)
             if m:
@@ -3229,16 +3304,21 @@ def _parse_cargo_toml_names(cargo_toml: Path) -> tuple[str | None, str | None, s
                     pkg_name = m.group(1)
                 elif section == '[lib]' and lib_name is None:
                     lib_name = m.group(1)
-                elif section == '[[bin]]':
-                    bin_names.add(m.group(1))
-        return pkg_name, lib_name, bin_names
+                elif section in ('[[bin]]', '[[test]]'):
+                    cur_name = m.group(1)
+            mp = re.match(r'^path\s*=\s*"([^"]+)"', s)
+            if mp and section in ('[[bin]]', '[[test]]'):
+                cur_path = _norm_repo_rel(mp.group(1))
+        _flush()
+        return pkg_name, lib_name, bins, tests
 
 
-def _cargo_command_selected_packages(command: list[str] | None) -> tuple[list[str], bool]:
-    """Return `(selected_pkgs, has_workspace_or_all)` parsed from a Cargo command before `--`."""
+def _cargo_command_selection(command: list[str] | None) -> tuple[list[str], bool, list[str]]:
+    """Return `(selected_pkgs, has_workspace_or_all, manifest_paths)` parsed from a Cargo command before `--`."""
     if not command:
-        return [], False
+        return [], False, []
     selected_pkgs: list[str] = []
+    manifest_paths: list[str] = []
     has_workspace = False
     i = 0
     while i < len(command):
@@ -3261,15 +3341,16 @@ def _cargo_command_selected_packages(command: list[str] | None) -> tuple[list[st
             selected_pkgs.append(arg[2:])
             i += 1
             continue
+        if arg == '--manifest-path' and i + 1 < len(command):
+            manifest_paths.append(_norm_repo_rel(command[i + 1]))
+            i += 2
+            continue
+        if arg.startswith('--manifest-path='):
+            manifest_paths.append(_norm_repo_rel(arg.split('=', 1)[1]))
+            i += 1
+            continue
         i += 1
-    return selected_pkgs, has_workspace
-
-
-def _cargo_command_exclusively_targets_package(command: list[str] | None, pkg_name: str) -> bool:
-    selected_pkgs, has_workspace = _cargo_command_selected_packages(command)
-    if has_workspace:
-        return False
-    return bool(selected_pkgs) and set(selected_pkgs) == {pkg_name}
+    return selected_pkgs, has_workspace, manifest_paths
 
 
 def _expected_cargo_identity(
@@ -3282,16 +3363,17 @@ def _expected_cargo_identity(
     crate_rel = '.'
     pkg_name: str | None = None
     lib_name: str | None = None
-    bin_names: set[str] = set()
+    bin_entries: list[tuple[str, str | None]] = []
+    test_entries: list[tuple[str, str | None]] = []
     if worktree is not None:
         root_res = worktree.resolve()
         cur = (root_res / norm_target).parent
         while True:
             ct = cur / 'Cargo.toml'
             if ct.is_file():
-                p, l, b = _parse_cargo_toml_names(ct)
+                p, l, b, t = _parse_cargo_toml_manifest(ct)
                 if p is not None:
-                    pkg_name, lib_name, bin_names = p, l, b
+                    pkg_name, lib_name, bin_entries, test_entries = p, l, b, t
                     crate_rel = cur.relative_to(root_res).as_posix()
                     break
             if cur == root_res or cur.parent == cur:
@@ -3305,14 +3387,43 @@ def _expected_cargo_identity(
                 crate_rel = '/'.join(parts[:idx]) if idx > 0 else '.'
                 break
 
-    # If the Cargo command explicitly selects `-p`/`--package`, it MUST exclusively select this package.
+    bin_names = {name for name, _ in bin_entries}
+    own_manifest_rel = 'Cargo.toml' if crate_rel == '.' else f'{crate_rel}/Cargo.toml'
+
     if pkg_name is not None:
-        selected_pkgs, _ = _cargo_command_selected_packages(command)
-        if selected_pkgs and set(selected_pkgs) != {pkg_name}:
+        selected_pkgs, has_workspace, manifest_paths = _cargo_command_selection(command)
+        # Never accept `--manifest-path` pointing at another package's Cargo.toml.
+        for mp in manifest_paths:
+            if mp not in (own_manifest_rel, 'Cargo.toml'):
+                return (
+                    set(), '', None,
+                    f'Cargo command uses --manifest-path {mp}, not {own_manifest_rel} for {target_file}',
+                )
+        # If `-p`/`--package` is passed, it must exclusively select this package.
+        if selected_pkgs and (has_workspace or set(selected_pkgs) != {pkg_name}):
             return (
                 set(), '', None,
-                f'Cargo command selects package(s) {", ".join(sorted(set(selected_pkgs)))}, not {pkg_name} for {target_file}',
+                f'Cargo command selects package(s) {", ".join(sorted(set(selected_pkgs)))}, not exclusively {pkg_name} for {target_file}',
             )
+        # In any multi-package workspace, require exclusive `-p <pkg_name>` (never rely on default-members
+        # or cross-package target stems/paths, which can collide across lib/bin/integration targets).
+        if worktree is not None:
+            own_ct = (worktree / own_manifest_rel).resolve()
+            has_other_pkg = False
+            for ct in worktree.rglob('Cargo.toml'):
+                if '.git' in ct.parts or 'target' in ct.parts:
+                    continue
+                if ct.resolve() == own_ct:
+                    continue
+                op, _, _, _ = _parse_cargo_toml_manifest(ct)
+                if op is not None:
+                    has_other_pkg = True
+                    break
+            if has_other_pkg and (has_workspace or not selected_pkgs or set(selected_pkgs) != {pkg_name}):
+                return (
+                    set(), '', None,
+                    f'multi-package Rust workspace requires exclusive `-p {pkg_name}` to verify {target_file}',
+                )
 
     try:
         rel_in_crate = (
@@ -3322,56 +3433,34 @@ def _expected_cargo_identity(
     except ValueError:
         return set(), '', None, f'cannot resolve crate-relative path for Rust test {target_file}'
 
-    def _check_workspace_target_collision(kind: str, stems: set[str] | None) -> str | None:
-        if worktree is None or pkg_name is None:
-            return None
-        own_ct = (worktree / crate_rel / 'Cargo.toml').resolve()
-        for ct in worktree.rglob('Cargo.toml'):
-            if '.git' in ct.parts or 'target' in ct.parts:
-                continue
-            if ct.resolve() == own_ct:
-                continue
-            op, ol, ob = _parse_cargo_toml_names(ct)
-            if op is None:
-                continue
-            collides = False
-            if kind == 'integration':
-                collides = (ct.parent / rel_in_crate).is_file()
-            elif kind == 'lib' and stems is not None:
-                other_lib_stem = (ol or op).replace('-', '_')
-                collides = (ct.parent / 'src' / 'lib.rs').is_file() and other_lib_stem in stems
-            elif kind == 'bin' and stems is not None:
-                other_stems = {op, op.replace('-', '_')} | ob | {b.replace('-', '_') for b in ob}
-                collides = (ct.parent / 'src' / 'main.rs').is_file() and bool(other_stems & stems)
-            elif kind == 'src' and stems is not None:
-                other_stems = {op, op.replace('-', '_'), (ol or op).replace('-', '_')} | ob | {b.replace('-', '_') for b in ob}
-                collides = bool(other_stems & stems)
-            if collides and not _cargo_command_exclusively_targets_package(command, pkg_name):
-                return (
-                    f'ambiguous Cargo test target for {target_file} (collides with package {op}); '
-                    f'pass exclusively `-p {pkg_name}`'
-                )
-        return None
+    # Check explicit [[test]] entries with custom paths first.
+    for tname, tpath in test_entries:
+        if tpath == rel_in_crate:
+            return {rel_in_crate, norm_target}, full_name, {tname, tname.replace('-', '_')}, None
 
     if rel_in_crate.startswith('tests/'):
-        err = _check_workspace_target_collision('integration', None)
-        if err:
-            return set(), '', None, err
-        stem = PurePosixPath(rel_in_crate).stem
-        return {rel_in_crate, norm_target}, full_name, {stem, stem.replace('-', '_')}, None
+        sub = PurePosixPath(rel_in_crate).relative_to('tests')
+        if len(sub.parts) == 1:
+            stem = sub.stem
+            return {rel_in_crate, norm_target}, full_name, {stem, stem.replace('-', '_')}, None
+        if len(sub.parts) == 2 and sub.name == 'main.rs':
+            stem = sub.parts[0]
+            return {rel_in_crate, norm_target}, full_name, {stem, stem.replace('-', '_')}, None
+        # Helper submodule under `tests/<target>/<mod>.rs` compiled into `tests/<target>/main.rs`.
+        stem = sub.parts[0]
+        entry_rel = f'tests/{stem}/main.rs'
+        sub_parts = list(sub.parent.parts[1:]) if sub.name == 'mod.rs' else [*sub.parent.parts[1:], sub.stem]
+        mod_prefix = '::'.join(sub_parts)
+        expected_id = f'{mod_prefix}::{full_name}' if mod_prefix else full_name
+        targets = {entry_rel, f'{crate_rel}/{entry_rel}' if crate_rel != '.' else entry_rel}
+        return targets, expected_id, {stem, stem.replace('-', '_')}, None
 
     if rel_in_crate == 'src/lib.rs':
         stems: set[str] | None = {(lib_name or pkg_name).replace('-', '_')} if pkg_name else None
-        err = _check_workspace_target_collision('lib', stems)
-        if err:
-            return set(), '', None, err
         return {'src/lib.rs', norm_target}, full_name, stems, None
 
     if rel_in_crate == 'src/main.rs':
         stems = ({pkg_name, pkg_name.replace('-', '_')} | bin_names | {b.replace('-', '_') for b in bin_names}) if pkg_name else None
-        err = _check_workspace_target_collision('bin', stems)
-        if err:
-            return set(), '', None, err
         return {'src/main.rs', norm_target}, full_name, stems, None
 
     if rel_in_crate.startswith('src/'):
@@ -3387,9 +3476,6 @@ def _expected_cargo_identity(
             | bin_names
             | {b.replace('-', '_') for b in bin_names}
         ) if pkg_name else None
-        err = _check_workspace_target_collision('src', stems)
-        if err:
-            return set(), '', None, err
         return targets, expected_id, stems, None
 
     return set(), '', None, f'cannot determine Cargo test target for {target_file}'
