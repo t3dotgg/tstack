@@ -115,6 +115,7 @@ import {
   assertReplayedKeyStageValid,
   type BuilderReplyProvider,
   drawSeededInputCasesFromCommand,
+  type FixContext,
   inferOracleLanguageFromPath,
   type KeyOracleSpec,
   repairOracleAuthorsForDisagreements,
@@ -1669,6 +1670,59 @@ export function prepareDetachedResume(
  *   intake -> issue -> preflight -> key -> build -> proof -> grade -> sweep ->
  *   integrity -> review (+ arbiter) -> pr -> ci_wait -> merge -> report
  */
+export function buildReviewFixFeedback(fixCtx: FixContext): string {
+  const lines: string[] = [`Address review round ${fixCtx.round} findings on ${fixCtx.headSha}.`];
+  const findingById = new Map(fixCtx.reviewOutput.findings.map((f) => [f.id, f] as const));
+  const formatLoc = (id: string): string => {
+    const f = findingById.get(id);
+    if (!f) return `[${id}]`;
+    const loc = f.line !== null ? `${f.file}:${f.line}` : f.file;
+    return `[${f.id}] (${f.severity}) ${loc}: ${f.summary}`;
+  };
+
+  const dispute = fixCtx.disputeResolution?.action === "fix" ? fixCtx.disputeResolution : undefined;
+  const rulings = dispute?.rulings ?? [];
+  const upheldRulings = rulings.filter((r) => r.outcome === "upheld" || r.outcome === "decided_for_reviewer");
+  const dismissedRulings = rulings.filter((r) => r.outcome === "dismissed" || r.outcome === "decided_for_builder");
+  const upheldIds = new Set<string>(upheldRulings.map((r) => r.findingId));
+  const fallbackUpheldIds = (dispute?.fixFindingIds ?? []).filter((id) => !upheldIds.has(id));
+  for (const id of fallbackUpheldIds) upheldIds.add(id);
+
+  if (upheldRulings.length > 0 || fallbackUpheldIds.length > 0) {
+    lines.push("", "Arbiter-upheld blockers (MUST FIX):");
+    for (const r of upheldRulings) {
+      const decisionSuffix = r.decision.trim() ? ` | Decision: ${r.decision.trim()}` : "";
+      lines.push(`- ${formatLoc(r.findingId)} — Arbiter upheld — MUST FIX: ${r.reason.trim()}${decisionSuffix}`);
+    }
+    for (const id of fallbackUpheldIds) {
+      lines.push(`- ${formatLoc(id)} — Arbiter upheld — MUST FIX.`);
+    }
+  }
+
+  const agreedFixes = fixCtx.responses.filter((resp) => resp.action === "fix" && !upheldIds.has(resp.finding_id));
+  if (agreedFixes.length > 0) {
+    lines.push("", "Agreed findings to fix:");
+    for (const resp of agreedFixes) {
+      const note = resp.reason.trim() ? ` (planned fix: ${resp.reason.trim()})` : "";
+      lines.push(`- ${formatLoc(resp.finding_id)}${note}`);
+    }
+  }
+
+  if (dismissedRulings.length > 0) {
+    lines.push("", "Arbiter-dismissed disputes (settled — no fix required unless needed for another fix):");
+    for (const r of dismissedRulings) {
+      const decisionSuffix = r.decision.trim() ? ` | Decision: ${r.decision.trim()}` : "";
+      lines.push(`- [${r.findingId}] Arbiter dismissed (settled): ${r.reason.trim()}${decisionSuffix}`);
+    }
+  }
+
+  if (fixCtx.generalRuleInstruction?.trim()) {
+    lines.push("", fixCtx.generalRuleInstruction.trim());
+  }
+
+  return lines.join("\n");
+}
+
 export async function runPipeline(runId: string, opts: PipelineOptions = {}): Promise<ReplayedRunState> {
   const env = opts.env ?? process.env;
   const stateDir = resolveStateDir(opts.stateDir, env);
@@ -3335,9 +3389,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
               builderThreadId: state.build?.threadId,
               ...(state.keyStage?.lockedSpec ? { lockedKeySpec: state.keyStage.lockedSpec } : {}),
               findings: fixCtx.reviewOutput.findings,
-              feedback: fixCtx.generalRuleInstruction
-                ? `Address review round ${fixCtx.round} findings on ${fixCtx.headSha}.\n\n${fixCtx.generalRuleInstruction}`
-                : `Address review round ${fixCtx.round} findings on ${fixCtx.headSha}.`,
+              feedback: buildReviewFixFeedback(fixCtx),
               client,
               lock,
             });

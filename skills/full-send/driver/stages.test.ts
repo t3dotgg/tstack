@@ -669,13 +669,15 @@ describe("PR 4a: strict builder_reply schema and stage machine", () => {
         properties: {
           responses: {
             type: "array",
+            minItems: 1,
+            maxItems: 1,
             items: {
               type: "object",
               additionalProperties: false,
               required: ["finding_id", "action", "reason"],
               properties: {
-                finding_id: { type: "string" },
-                action: { type: "string", enum: ["fix", "dispute", "decline"] },
+                finding_id: { type: "string", enum: ["B1"] },
+                action: { type: "string", enum: ["fix", "dispute"] },
                 reason: { type: "string" },
               },
             },

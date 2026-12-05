@@ -237,7 +237,12 @@ export interface DisputeContext {
 }
 
 export type DisputeHandlerResult =
-  | { readonly action: "fix"; readonly fixFindingIds?: ReadonlyArray<string> }
+  | {
+      readonly action: "fix";
+      readonly fixFindingIds?: ReadonlyArray<string>;
+      readonly rulings?: ReadonlyArray<ArbiterRulingRecord>;
+      readonly decisions?: ReadonlyArray<RecordedDecisionRecord>;
+    }
   | { readonly action: "stop"; readonly reason: string; readonly details?: Readonly<Record<string, unknown>> };
 
 export type DisputeHandler = (ctx: DisputeContext) => Promise<DisputeHandlerResult> | DisputeHandlerResult;
@@ -1468,7 +1473,7 @@ export async function resolveOracleDisagreementsWithArbiter(
     sleep: params.sleep,
     runtimeMode: params.runtimeMode,
     baseOnly: true,
-    outputSchemaOverride: getKeyOracleArbitrationOutputSchema(),
+    outputSchemaOverride: getKeyOracleArbitrationOutputSchema(params.disagreements.map((d) => d.id)),
     validateOutputOverride: validateArb,
   });
 
@@ -2601,7 +2606,7 @@ function formatBuilderReplyPrompt(
 }
 
 export async function requestBuilderReplyViaT3(params: RequestBuilderReplyViaT3Params): Promise<unknown> {
-  const outputSchema = getBuilderReplyOutputSchema();
+  const outputSchema = getBuilderReplyOutputSchema(params.reviewOutput.findings);
   const attempt = params.attempt ?? 1;
   const clientRequestId =
     params.clientRequestId?.trim() ||
@@ -3442,7 +3447,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
           headSha: currentHeadSha,
           reviewOutput: activeReviewOutput,
           briefSha256,
-          outputSchema: getBuilderReplyOutputSchema(),
+          outputSchema: getBuilderReplyOutputSchema(activeReviewOutput.findings),
           ...(generalRuleInstruction ? { generalRuleInstruction } : {}),
         });
       } else if (params.builderThreadId) {
@@ -3678,8 +3683,19 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
             // Design §2: Dispute -> Review with verified settled dismissals carried forward in the next round's brief.
             continue;
           }
+          disputeResolution = {
+            action: "fix",
+            fixFindingIds: [],
+            rulings: arbiterRes.rulings,
+            decisions: arbiterRes.decisions,
+          };
         } else {
-          disputeResolution = { action: "fix", fixFindingIds: arbiterRes.fixFindingIds };
+          disputeResolution = {
+            action: "fix",
+            fixFindingIds: arbiterRes.fixFindingIds,
+            rulings: arbiterRes.rulings,
+            decisions: arbiterRes.decisions,
+          };
         }
       } else {
         return {

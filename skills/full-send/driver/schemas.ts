@@ -498,8 +498,77 @@ export const BUILDER_REPLY_OUTPUT_SCHEMA: Readonly<Record<string, unknown>> = {
   },
 };
 
-export function getBuilderReplyOutputSchema(): Record<string, unknown> {
-  return structuredClone(BUILDER_REPLY_OUTPUT_SCHEMA) as Record<string, unknown>;
+function dedupeNonEmptyIds(ids?: ReadonlyArray<string>): string[] {
+  if (!ids || ids.length === 0) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of ids) {
+    const id = raw.trim();
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  return out;
+}
+
+export function getBuilderReplyOutputSchema(
+  findings?: ReadonlyArray<Pick<ReviewerFinding, "id" | "severity">>,
+): Record<string, unknown> {
+  if (!findings || findings.length === 0) {
+    return structuredClone(BUILDER_REPLY_OUTPUT_SCHEMA) as Record<string, unknown>;
+  }
+  const blockerIds: string[] = [];
+  const nonBlockerIds: string[] = [];
+  const seen = new Set<string>();
+  for (const f of findings) {
+    const id = f.id.trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    if (f.severity === "blocker") {
+      blockerIds.push(id);
+    } else {
+      nonBlockerIds.push(id);
+    }
+  }
+  const total = blockerIds.length + nonBlockerIds.length;
+  if (total === 0) {
+    return structuredClone(BUILDER_REPLY_OUTPUT_SCHEMA) as Record<string, unknown>;
+  }
+  const makeBranch = (ids: ReadonlyArray<string>, actions: ReadonlyArray<string>): Record<string, unknown> => ({
+    type: "object",
+    additionalProperties: false,
+    required: ["finding_id", "action", "reason"],
+    properties: {
+      finding_id: { type: "string", enum: [...ids] },
+      action: { type: "string", enum: [...actions] },
+      reason: { type: "string" },
+    },
+  });
+  const items: Record<string, unknown> =
+    blockerIds.length > 0 && nonBlockerIds.length > 0
+      ? {
+          anyOf: [
+            makeBranch(blockerIds, ["fix", "dispute"]),
+            makeBranch(nonBlockerIds, ["fix", "dispute", "decline"]),
+          ],
+        }
+      : blockerIds.length > 0
+        ? makeBranch(blockerIds, ["fix", "dispute"])
+        : makeBranch(nonBlockerIds, ["fix", "dispute", "decline"]);
+  return {
+    type: "object",
+    additionalProperties: false,
+    required: ["responses"],
+    properties: {
+      responses: {
+        type: "array",
+        minItems: total,
+        maxItems: total,
+        items,
+      },
+    },
+  };
 }
 
 export const KEY_ORACLE_ARBITRATION_OUTPUT_SCHEMA: Readonly<Record<string, unknown>> = {
@@ -524,8 +593,17 @@ export const KEY_ORACLE_ARBITRATION_OUTPUT_SCHEMA: Readonly<Record<string, unkno
   },
 };
 
-export function getKeyOracleArbitrationOutputSchema(): Record<string, unknown> {
-  return structuredClone(KEY_ORACLE_ARBITRATION_OUTPUT_SCHEMA) as Record<string, unknown>;
+export function getKeyOracleArbitrationOutputSchema(expectedIds?: ReadonlyArray<string>): Record<string, unknown> {
+  const ids = dedupeNonEmptyIds(expectedIds);
+  const schema = structuredClone(KEY_ORACLE_ARBITRATION_OUTPUT_SCHEMA) as Record<string, unknown>;
+  if (ids.length === 0) return schema;
+  const props = schema.properties as Record<string, Record<string, unknown>>;
+  const rulings = props.rulings!;
+  rulings.minItems = ids.length;
+  rulings.maxItems = ids.length;
+  const itemProps = (rulings.items as Record<string, Record<string, Record<string, unknown>>>).properties!;
+  itemProps.id = { type: "string", enum: ids };
+  return schema;
 }
 
 const SCHEMAS_BY_ROLE: Readonly<Record<CheckerRole, Readonly<Record<string, unknown>>>> = {
