@@ -145,6 +145,8 @@ import {
 export type PipelineCheckpoint =
   | `before_stage:${JournalStage}`
   | `after_stage:${JournalStage}`
+  | "after_dispatch:issue"
+  | "after_created:issue"
   | "after_snapshot:preflight"
   | "after_dispatch:pr"
   | "after_created:pr"
@@ -3910,6 +3912,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
             );
           }
           append("transition_progress", "issue", tid, { phase: "create_dispatched" });
+          await checkpoint("after_dispatch:issue");
           filed = await createAndVerifyIssue(
             issueFiler,
             {
@@ -3927,7 +3930,9 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                 url: created.url,
               });
             },
-            () => undefined,
+            async () => {
+              await checkpoint("after_created:issue");
+            },
           );
         }
         if (filed.bodySha256 !== requestSha256) {

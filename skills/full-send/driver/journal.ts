@@ -1046,7 +1046,15 @@ export function parseJournalFile(journalPath: string): ParsedJournalFile {
     }
 
     if (parseOk) {
-      entries.push(parsed as JournalEntry);
+      const entry = parsed as JournalEntry;
+      if (entry.seq === 1 && entry.type === "run_created" && entry.payload.pipelineMode !== "full") {
+        const modeLabel =
+          typeof entry.payload.pipelineMode === "string" ? entry.payload.pipelineMode : "skeleton (legacy default)";
+        throw new Error(
+          `Run '${entry.runId}' uses legacy ${modeLabel} mode (removed in DL-1); start a new run instead (existing journal preserved untouched at '${journalPath}').`,
+        );
+      }
+      entries.push(entry);
       validByteOffset = nextOffset;
       if (!hasNewline) needsNewlineBeforeAppend = true;
       offset = nextOffset;
