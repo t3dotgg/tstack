@@ -2,6 +2,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { verifyBriefIntegrity } from "./brief.ts";
+import { isRecord, omitUndefined, readNonEmpty, readString, readTrimmed } from "./codec.ts";
 import {
   appendJournalEvent,
   assertStateDirOutsideRepo,
@@ -9,9 +10,8 @@ import {
   type CheckerJournalEventType,
   type CheckerRunRecord,
   type JournalEventPayloadMap,
-  parseJournalFile,
-  repairJournalTail,
   replayJournal,
+  replayJournalIfPresent,
 } from "./journal.ts";
 import type { LockFile } from "./lock.ts";
 import {
@@ -46,6 +46,7 @@ import {
 } from "./t3.ts";
 import {
   createT3Port,
+  type T3ListedProject,
   type T3ThreadItem,
   type T3ThreadLaunchReply,
   type T3ThreadSendReply,
@@ -403,16 +404,8 @@ function appendNextCheckerJournal<T extends CheckerJournalEvent>(
   });
 }
 
-function readCheckerJournalState(journalPath: string) {
-  if (!existsSync(journalPath)) return undefined;
-  repairJournalTail(journalPath);
-  const parsed = parseJournalFile(journalPath);
-  if (parsed.entries.length === 0) return undefined;
-  return replayJournal(journalPath).state;
-}
-
 function lookupExistingChecker(journalPath: string, clientRequestId: string): CheckerRunRecord | undefined {
-  return readCheckerJournalState(journalPath)?.checkers[clientRequestId];
+  return replayJournalIfPresent(journalPath)?.checkers[clientRequestId];
 }
 
 function normalizeModelOptions(
@@ -480,28 +473,9 @@ function assertOutputMatchesBoundShas(
   }
 }
 
-interface ActivityItem {
-  readonly itemId?: string;
-  readonly position?: number;
-  readonly runId?: string | null;
-  readonly type?: string;
-  readonly status?: string;
-  readonly title?: string | null;
-  readonly text?: string | null;
-  readonly textTruncated?: boolean;
-  readonly nextTextOffset?: number | null;
-  readonly toolName?: string;
-  readonly isError?: boolean;
-}
-
-interface ListedT3Project {
-  readonly id: string;
-  readonly workspaceRoot?: string;
-}
-
-async function listRegisteredProjects(client: McpToolCaller): Promise<ReadonlyArray<ListedT3Project>> {
+async function listRegisteredProjects(client: McpToolCaller): Promise<ReadonlyArray<T3ListedProject>> {
   const port = createT3Port(client);
-  const out: ListedT3Project[] = [];
+  const out: T3ListedProject[] = [];
   let cursor: number | undefined;
   let lastCursor = -1;
   while (true) {
@@ -541,50 +515,48 @@ const REJECTED_SUBMIT_TOOL_RE = /t3_submit_output/u;
 
 function extractErrorFromToolValue(value: unknown, depth = 0): string | undefined {
   if (depth > 6 || value === null || value === undefined) return undefined;
-  if (typeof value === "string") {
-    if (value.trim().length === 0) return undefined;
-    const trimmed = value.trim();
+  const str = readString(value);
+  if (str !== undefined) {
+    const trimmed = str.trim();
+    if (!trimmed) return undefined;
     if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
       try {
-        const inner = JSON.parse(trimmed);
-        const extracted = extractErrorFromToolValue(inner, depth + 1);
+        const extracted = extractErrorFromToolValue(JSON.parse(trimmed), depth + 1);
         if (extracted !== undefined) return extracted;
       } catch {
         // Plain text starting with brace/bracket.
       }
     }
-    return value;
+    return str;
   }
   if (Array.isArray(value)) {
     const parts: string[] = [];
     for (const block of value) {
-      if (typeof block !== "object" || block === null || Array.isArray(block)) continue;
-      const b = block as Record<string, unknown>;
-      if (typeof b.error === "string" && b.error.trim().length > 0) {
-        parts.push(b.error);
+      if (!isRecord(block)) continue;
+      if (readTrimmed(block.error)) {
+        parts.push(block.error as string);
         continue;
       }
-      if (typeof b.text === "string" && b.text.trim().length > 0) {
-        const raw = b.text;
+      if (readTrimmed(block.text)) {
+        const raw = block.text as string;
         const t = raw.trim();
         if (t.startsWith("{") || t.startsWith("[")) {
           try {
             const inner = JSON.parse(t);
-            if (typeof inner === "object" && inner !== null && !Array.isArray(inner)) {
-              const obj = inner as Record<string, unknown>;
-              if (typeof obj.error === "string" && obj.error.trim().length > 0) {
-                parts.push(obj.error);
+            if (isRecord(inner)) {
+              if (readTrimmed(inner.error)) {
+                parts.push(inner.error as string);
                 continue;
               }
-              if (typeof obj.message === "string" && obj.message.trim().length > 0) {
-                parts.push(obj.message);
+              if (readTrimmed(inner.message)) {
+                parts.push(inner.message as string);
                 continue;
               }
-              if (obj.isError === true || obj.accepted === false || obj.ok === false) {
+              if (inner.isError === true || inner.accepted === false || inner.ok === false) {
                 parts.push(raw);
                 continue;
               }
-              if (Object.keys(obj).every((k) => k === "runId")) continue;
+              if (Object.keys(inner).every((k) => k === "runId")) continue;
             }
           } catch {
             // Fall through to raw text.
@@ -595,20 +567,19 @@ function extractErrorFromToolValue(value: unknown, depth = 0): string | undefine
     }
     return parts.length > 0 ? parts.join("\n") : undefined;
   }
-  if (typeof value === "object") {
-    const obj = value as Record<string, unknown>;
-    if (typeof obj.error === "string" && obj.error.trim().length > 0) return obj.error;
-    if (typeof obj.error === "object" && obj.error !== null) {
-      const nested = extractErrorFromToolValue(obj.error, depth + 1);
+  if (isRecord(value)) {
+    if (readTrimmed(value.error)) return value.error as string;
+    if (typeof value.error === "object" && value.error !== null) {
+      const nested = extractErrorFromToolValue(value.error, depth + 1);
       if (nested !== undefined) return nested;
     }
-    if (typeof obj.message === "string" && obj.message.trim().length > 0) return obj.message;
-    if (Array.isArray(obj.content)) {
-      const nested = extractErrorFromToolValue(obj.content, depth + 1);
+    if (readTrimmed(value.message)) return value.message as string;
+    if (Array.isArray(value.content)) {
+      const nested = extractErrorFromToolValue(value.content, depth + 1);
       if (nested !== undefined) return nested;
     }
-    if (typeof obj.structuredContent === "object" && obj.structuredContent !== null) {
-      const nested = extractErrorFromToolValue(obj.structuredContent, depth + 1);
+    if (typeof value.structuredContent === "object" && value.structuredContent !== null) {
+      const nested = extractErrorFromToolValue(value.structuredContent, depth + 1);
       if (nested !== undefined) return nested;
     }
   }
@@ -619,11 +590,11 @@ const STRUCTURED_REJECTION_CODE_RE = /(?:invalid|error|reject|fail|schema|denied
 
 function hasStructuredRejectionSignal(value: unknown, depth = 0): boolean {
   if (depth > 6 || value === null || value === undefined) return false;
-  if (typeof value === "string") {
-    const trimmed = value.trim();
-    if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+  const str = readTrimmed(value);
+  if (str !== undefined) {
+    if (str.startsWith("{") || str.startsWith("[")) {
       try {
-        return hasStructuredRejectionSignal(JSON.parse(trimmed), depth + 1);
+        return hasStructuredRejectionSignal(JSON.parse(str), depth + 1);
       } catch {
         return false;
       }
@@ -633,20 +604,20 @@ function hasStructuredRejectionSignal(value: unknown, depth = 0): boolean {
   if (Array.isArray(value)) {
     return value.some((entry) => hasStructuredRejectionSignal(entry, depth + 1));
   }
-  if (typeof value === "object") {
-    const obj = value as Record<string, unknown>;
-    if (obj.isError === true || obj.accepted === false || obj.ok === false) return true;
-    if (typeof obj.error === "string" && obj.error.trim().length > 0) return true;
-    if (typeof obj.error === "object" && obj.error !== null && hasStructuredRejectionSignal(obj.error, depth + 1)) {
+  if (isRecord(value)) {
+    if (value.isError === true || value.accepted === false || value.ok === false) return true;
+    if (readTrimmed(value.error)) return true;
+    if (typeof value.error === "object" && value.error !== null && hasStructuredRejectionSignal(value.error, depth + 1)) {
       return true;
     }
-    if (typeof obj.code === "string" && STRUCTURED_REJECTION_CODE_RE.test(obj.code.trim())) return true;
-    if (typeof obj.text === "string" && hasStructuredRejectionSignal(obj.text, depth + 1)) return true;
-    if (Array.isArray(obj.content) && hasStructuredRejectionSignal(obj.content, depth + 1)) return true;
+    const code = readTrimmed(value.code);
+    if (code && STRUCTURED_REJECTION_CODE_RE.test(code)) return true;
+    if (readNonEmpty(value.text) && hasStructuredRejectionSignal(value.text, depth + 1)) return true;
+    if (Array.isArray(value.content) && hasStructuredRejectionSignal(value.content, depth + 1)) return true;
     if (
-      typeof obj.structuredContent === "object" &&
-      obj.structuredContent !== null &&
-      hasStructuredRejectionSignal(obj.structuredContent, depth + 1)
+      typeof value.structuredContent === "object" &&
+      value.structuredContent !== null &&
+      hasStructuredRejectionSignal(value.structuredContent, depth + 1)
     ) {
       return true;
     }
@@ -657,7 +628,7 @@ function hasStructuredRejectionSignal(value: unknown, depth = 0): boolean {
 async function readDiagnosticFullItemText(
   client: McpToolCaller,
   threadId: string,
-  item: ActivityItem,
+  item: T3ThreadItem,
   opts?: {
     readonly scheduleTimer?: (callback: () => void, delayMs: number) => () => void;
     readonly signal?: AbortSignal;
@@ -668,9 +639,9 @@ async function readDiagnosticFullItemText(
 ): Promise<string> {
   const view = opts?.view ?? "activity";
   const port = createT3Port(client);
-  let fullText = typeof item.text === "string" ? item.text : "";
+  let fullText = item.text ?? "";
   let truncated = item.textTruncated === true;
-  let nextOffset = typeof item.nextTextOffset === "number" ? item.nextTextOffset : undefined;
+  let nextOffset = item.nextTextOffset;
   const seenOffsets = new Set<number>();
   for (let chunkIdx = 0; truncated && chunkIdx < 20; chunkIdx += 1) {
     if (!item.itemId || nextOffset === undefined || seenOffsets.has(nextOffset)) break;
@@ -703,32 +674,22 @@ async function readDiagnosticFullItemText(
   return fullText;
 }
 
-function tryExtractRejectedSubmitError(item: ActivityItem, fullText: string): string | undefined {
+function tryExtractRejectedSubmitError(item: T3ThreadItem, fullText: string): string | undefined {
   const toolHint = `${item.toolName ?? ""} ${item.title ?? ""} ${fullText}`;
   if (!REJECTED_SUBMIT_TOOL_RE.test(toolHint)) return undefined;
   const trimmed = fullText.trim();
   if (!trimmed.startsWith("{")) return undefined;
   try {
-    const parsedRaw = JSON.parse(trimmed) as unknown;
-    if (typeof parsedRaw !== "object" || parsedRaw === null || Array.isArray(parsedRaw)) return undefined;
-    const parsed = parsedRaw as Record<string, unknown>;
+    const parsed = JSON.parse(trimmed) as unknown;
+    if (!isRecord(parsed)) return undefined;
     const toolNameField =
-      typeof item.toolName === "string" && item.toolName.trim()
-        ? item.toolName
-        : typeof parsed.toolName === "string"
-          ? parsed.toolName
-          : typeof parsed.name === "string"
-            ? parsed.name
-            : typeof item.title === "string"
-              ? item.title
-              : "";
+      (item.toolName?.trim() ? item.toolName : undefined) ??
+      readString(parsed.toolName) ??
+      readString(parsed.name) ??
+      item.title ??
+      "";
     if (toolNameField && !REJECTED_SUBMIT_TOOL_RE.test(toolNameField)) return undefined;
-    const toolResult =
-      parsed.output !== undefined
-        ? parsed.output
-        : parsed.result !== undefined
-          ? parsed.result
-          : parsed.response;
+    const toolResult = parsed.output ?? parsed.result ?? parsed.response;
     const hasRejectionSignal =
       item.status !== "completed" ||
       item.isError === true ||
@@ -739,8 +700,8 @@ function tryExtractRejectedSubmitError(item: ActivityItem, fullText: string): st
     return (
       (toolResult !== undefined ? extractErrorFromToolValue(toolResult) : undefined) ??
       (Array.isArray(parsed.content) ? extractErrorFromToolValue(parsed.content) : undefined) ??
-      (typeof parsed.error === "string" && parsed.error.trim().length > 0 ? parsed.error : undefined) ??
-      (typeof parsed.message === "string" && parsed.message.trim().length > 0 ? parsed.message : undefined)
+      (readTrimmed(parsed.error) ? (parsed.error as string) : undefined) ??
+      (readTrimmed(parsed.message) ? (parsed.message as string) : undefined)
     );
   } catch {
     return undefined;
@@ -802,7 +763,7 @@ async function readBestEffortSubmissionRejectionError(
         stageCtx,
       );
       opts?.wallGuard?.check();
-      const items: ReadonlyArray<ActivityItem> = res.items;
+      const items: ReadonlyArray<T3ThreadItem> = res.items;
       if (!targetRunId && res.latestRunId) {
         targetRunId = res.latestRunId;
       }
@@ -821,12 +782,9 @@ async function readBestEffortSubmissionRejectionError(
       for (const { item, pos } of ordered) {
         if (targetRunId && item.runId && item.runId !== targetRunId) continue;
         if (pos !== undefined && bestWithPos && pos < bestWithPos.position) continue;
-        const explicitOtherTool =
-          typeof item.toolName === "string" &&
-          item.toolName.trim().length > 0 &&
-          !REJECTED_SUBMIT_TOOL_RE.test(item.toolName);
+        const explicitOtherTool = Boolean(item.toolName?.trim()) && !REJECTED_SUBMIT_TOOL_RE.test(item.toolName!);
         if (explicitOtherTool) continue;
-        const quickHint = `${item.toolName ?? ""} ${item.title ?? ""} ${typeof item.text === "string" ? item.text : ""}`;
+        const quickHint = `${item.toolName ?? ""} ${item.title ?? ""} ${item.text ?? ""}`;
         const maybeSubmit =
           REJECTED_SUBMIT_TOOL_RE.test(quickHint) ||
           (item.textTruncated === true &&
@@ -835,9 +793,7 @@ async function readBestEffortSubmissionRejectionError(
         const fullText =
           item.textTruncated === true
             ? await readDiagnosticFullItemText(client, threadId, item, opts)
-            : typeof item.text === "string"
-              ? item.text
-              : "";
+            : (item.text ?? "");
         const extracted = tryExtractRejectedSubmitError(item, fullText);
         if (extracted !== undefined) {
           if (pos !== undefined) {
@@ -915,16 +871,12 @@ function buildNoOutputRepairMessage(rejectionError?: string): string {
   return `${CHECKER_NO_OUTPUT_REPAIR_PROMPT}\n\nRejected submission validation error:\n<<<\n${rejectionError}\n>>>`;
 }
 
-function isUserThreadItem(item: Record<string, unknown>): boolean {
+function isUserThreadItem(item: T3ThreadItem): boolean {
   if (isAssistantThreadItem(item)) return false;
-  const role = typeof item.role === "string" ? item.role.trim().toLowerCase() : "";
-  const author = typeof item.author === "string" ? item.author.trim().toLowerCase() : "";
-  const type = typeof item.type === "string" ? item.type.trim().toLowerCase() : "";
+  const role = (item.role ?? "").toLowerCase();
+  const author = (item.author ?? "").toLowerCase();
+  const type = (item.type ?? "").toLowerCase();
   return role === "user" || author === "user" || type === "user_message" || type === "message";
-}
-
-function readOptionalTrimmedStr(v: unknown): string | undefined {
-  return typeof v === "string" && v.trim().length > 0 ? v.trim() : undefined;
 }
 
 /**
@@ -1002,7 +954,7 @@ async function reconcileCommittedRepairRun(
     if (item.clientRequestId === opts.expectedRepairClientRequestId) {
       return { committed: true, runId: pickDistinctRunId(item.runId) };
     }
-    if (!isUserThreadItem(item.raw as Record<string, unknown>)) continue;
+    if (!isUserThreadItem(item)) continue;
     let text = item.text ?? "";
     if (item.textTruncated === true && item.itemId) {
       try {
@@ -1031,10 +983,10 @@ async function reconcileCommittedRepairRun(
   return { committed: false };
 }
 
-function isAssistantThreadItem(item: Record<string, unknown>): boolean {
-  const role = typeof item.role === "string" ? item.role.trim().toLowerCase() : "";
-  const author = typeof item.author === "string" ? item.author.trim().toLowerCase() : "";
-  const type = typeof item.type === "string" ? item.type.trim().toLowerCase() : "";
+function isAssistantThreadItem(item: T3ThreadItem): boolean {
+  const role = (item.role ?? "").toLowerCase();
+  const author = (item.author ?? "").toLowerCase();
+  const type = (item.type ?? "").toLowerCase();
   return (
     role === "assistant" ||
     author === "assistant" ||
@@ -1047,7 +999,7 @@ function pickLastAssistantMessageFromItems(items: ReadonlyArray<T3ThreadItem>): 
   let bestWithPosition: { readonly position: number; readonly text: string } | undefined;
   const withoutPosition: string[] = [];
   for (const item of items) {
-    if (!isAssistantThreadItem(item.raw as Record<string, unknown>)) continue;
+    if (!isAssistantThreadItem(item)) continue;
     const text = item.text?.trim() ?? "";
     if (!text) continue;
     if (item.position !== undefined) {
@@ -1131,7 +1083,7 @@ async function readLastAssistantMessage(
       );
       opts?.wallGuard?.check();
       for (const item of actRes.items) {
-        if (!isAssistantThreadItem(item.raw as Record<string, unknown>)) continue;
+        if (!isAssistantThreadItem(item)) continue;
         const text = item.text?.trim() ?? "";
         if (!text) continue;
         if (item.position !== undefined) {
@@ -1575,7 +1527,7 @@ async function requestAndConfirmInterrupt(
     "t3_thread_interrupt",
     params.scheduleTimer,
   );
-  const rawStatus = typeof res.status === "string" ? res.status.trim() : "";
+  const rawStatus = res.status ?? "";
   if (rawStatus && TERMINAL_INTERRUPT_STATUSES.has(rawStatus)) {
     return { interrupted: true };
   }
@@ -1872,7 +1824,7 @@ export async function reconcileAllPendingCappedCheckers(
   runId: string,
   scheduleTimer?: (callback: () => void, delayMs: number) => () => void,
 ): Promise<void> {
-  const cur = readCheckerJournalState(journalPath);
+  const cur = replayJournalIfPresent(journalPath);
   if (!cur) return;
   for (const [cid, rec] of Object.entries(cur.checkers)) {
     if (rec.status === "capped" && !rec.cleanedUp && (!rec.interrupted || Boolean(rec.projectId || rec.checkoutDir))) {
@@ -1950,7 +1902,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
     );
   }
 
-  const replayedState = readCheckerJournalState(journalPath);
+  const replayedState = replayJournalIfPresent(journalPath);
   // Match ONLY checker_runaway / checker_no_output resumptions belonging to THIS specific checker (baseClientRequestId).
   const matchingCycleResumptions =
     replayedState?.stopResumptions.filter(
@@ -2010,7 +1962,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
   const cyclePrefixFor = (c: number): string => (c === 0 ? baseClientRequestId : `${baseClientRequestId}:resumed-${c}`);
 
   const reconcileAllCappedForBaseCid = async (): Promise<void> => {
-    const cur = readCheckerJournalState(journalPath);
+    const cur = replayJournalIfPresent(journalPath);
     if (!cur) return;
     for (let c = 0; c <= matchingCycleResumptions.length; c += 1) {
       const pfx = cyclePrefixFor(c);
@@ -2564,14 +2516,13 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
             throw waitErr;
           }
 
-          const resolvedRunId =
-            typeof waited.runId === "string" && waited.runId.trim() ? waited.runId.trim() : targetRunId;
+          const resolvedRunId = waited.runId ?? targetRunId;
 
           // Fix H: Trust T3's own output receipt (non-null output from t3_thread_wait / outputSchema)
           // as the sole source of truth for whether the checker submitted output. Validate every
           // non-null terminal receipt BEFORE consulting status to explain a missing receipt.
           if (waited.output === undefined || waited.output === null) {
-            const waitedStatus = typeof waited.status === "string" ? waited.status.trim() : "";
+            const waitedStatus = waited.status ?? "";
             const waitStatusState = classifyThreadInspectionIdleState({
               inspected: waitedStatus.length > 0,
               pendingRequestCount: 0,
@@ -2787,7 +2738,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
               }
               try {
                 const res = await sendOnce();
-                const candidateRunId = typeof res.runId === "string" && res.runId.trim() ? res.runId.trim() : "";
+                const candidateRunId = res.runId ?? "";
                 if (candidateRunId) {
                   sentRunId = candidateRunId;
                   break;

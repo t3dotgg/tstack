@@ -6,7 +6,7 @@
  * `fixtures/t3/`.
  */
 
-import { isRecord, omitUndefined, readBool, readInt, readNumber, readString, readTrimmed } from "./codec.ts";
+import { isRecord, omitUndefined, readBool, readInt, readNumber, readRecord, readString, readTrimmed } from "./codec.ts";
 import type {
   CreatedT3Project,
   McpToolCaller,
@@ -322,7 +322,7 @@ function parseThreadItem(raw: Record<string, unknown>): T3ThreadItem {
     id: readTrimmed(raw.id),
     runId: readTrimmed(raw.runId),
     clientRequestId: readTrimmed(raw.clientRequestId),
-    position: typeof raw.position === "number" && Number.isFinite(raw.position) ? raw.position : undefined,
+    position: readNumber(raw.position),
     kind: readTrimmed(raw.kind),
     type: readTrimmed(raw.type),
     itemType: readTrimmed(raw.itemType),
@@ -339,7 +339,11 @@ function parseThreadItem(raw: Record<string, unknown>): T3ThreadItem {
     textTruncated: readBool(raw.textTruncated),
     nextTextOffset: readNumber(raw.nextTextOffset),
     isError: readBool(raw.isError),
-    requestId: readTrimmed(raw.requestId),
+    requestId:
+      readTrimmed(raw.requestId) ??
+      readTrimmed(readRecord(raw.data)?.requestId) ??
+      readTrimmed(readRecord(raw.input)?.requestId) ??
+      readTrimmed(readRecord(raw.payload)?.requestId),
     questions: Array.isArray(raw.questions) ? raw.questions : undefined,
     raw,
   });
@@ -350,7 +354,7 @@ function parseThreadRunSummary(raw: Record<string, unknown>): T3ThreadRunSummary
     runId: readTrimmed(raw.runId) ?? readTrimmed(raw.id),
     status: readTrimmed(raw.status),
     clientRequestId: readTrimmed(raw.clientRequestId),
-    ordinal: typeof raw.ordinal === "number" && Number.isFinite(raw.ordinal) ? raw.ordinal : undefined,
+    ordinal: readNumber(raw.ordinal),
   });
 }
 
@@ -387,13 +391,8 @@ export function parseThreadReadReply(raw: unknown): T3ThreadReadReply {
     if (isRecord(r)) recentRuns.push(parseThreadRunSummary(r));
   }
 
-  const rawPending =
-    typeof nested?.pendingRequestCount === "number"
-      ? nested.pendingRequestCount
-      : typeof obj.pendingRequestCount === "number"
-        ? obj.pendingRequestCount
-        : 0;
-  const pendingRequestCount = Number.isInteger(rawPending) && rawPending > 0 ? rawPending : 0;
+  const rawPending = readNumber(nested?.pendingRequestCount) ?? readNumber(obj.pendingRequestCount);
+  const pendingRequestCount = readInt(rawPending, 1) ?? 0;
 
   let itemCount =
     readInt(nested?.itemCount, 0) ?? readInt(obj.itemCount, 0);

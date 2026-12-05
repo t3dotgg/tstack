@@ -11,9 +11,8 @@ import {
   type DowngradedFindingRecord,
   parseJournalFile,
   type RecordedDecisionRecord,
-  repairJournalTail,
-  replayJournal,
   type ReplayedRunState,
+  replayJournalIfPresent,
   sha256Bytes,
 } from "./journal.ts";
 import { inferModelFamily, type LockFile, type ModelFamily } from "./lock.ts";
@@ -472,14 +471,6 @@ export function formatDecisionMadeForYou(decision: RecordedDecisionRecord): stri
   return `[${decision.findingKey}] ${decision.decision} (precedent: ${formatPrecedentCitation(decision.precedentCited)}; reversible: yes; agreed by ${decision.agreeingFamilies[0]} + ${decision.agreeingFamilies[1]})`;
 }
 
-function readJournalIfPresent(journalPath: string): ReplayedRunState | undefined {
-  if (!existsSync(journalPath)) return undefined;
-  repairJournalTail(journalPath);
-  const parsed = parseJournalFile(journalPath);
-  if (parsed.entries.length === 0) return undefined;
-  return replayJournal(journalPath).state;
-}
-
 function formatDisputedFindingContext(finding: ReviewerFinding, findingKey: string, round: number): string {
   const loc = finding.line !== null ? `${finding.file}:${finding.line}` : finding.file;
   const lines = [
@@ -570,7 +561,7 @@ export async function runArbiter(params: RunArbiterParams): Promise<RunArbiterRe
   const findingKey = computeFindingKey(params.finding);
   const idSlug = findingIdSlug(params.finding.id);
 
-  const existingState = readJournalIfPresent(journalPath);
+  const existingState = replayJournalIfPresent(journalPath);
   if (existingState) {
     const priorUpheld = findUpheldRulingOnHead(
       params.finding,
@@ -857,7 +848,7 @@ export type ResolveDisputesResult =
 export async function resolveDisputesWithArbiter(params: ResolveDisputesParams): Promise<ResolveDisputesResult> {
   const families = assertThirdFamilyArbiter(params.lock);
   const journalPath = params.journalPath ?? join(params.runDir, "journal.jsonl");
-  const initialState = readJournalIfPresent(journalPath);
+  const initialState = replayJournalIfPresent(journalPath);
   const existingRulings = initialState?.arbiterRulings ?? [];
   const existingDecisions = initialState?.decisionsMade ?? [];
   const existingDowngrades = initialState?.downgradedFindings ?? [];

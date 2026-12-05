@@ -17,7 +17,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { isRecord } from "./codec.ts";
+import { isRecord, omitUndefined } from "./codec.ts";
 import {
   JOURNAL_EVENT_TYPES,
   JOURNAL_SCHEMA_VERSION,
@@ -28,6 +28,7 @@ import {
   type JournalEventType,
   type NewJournalEntryInput,
   type ParsedJournalFile,
+  type ReplayedRunState,
   type ReplayResult,
   type RunLockHandle,
   type RunPaths,
@@ -233,7 +234,7 @@ export function appendJournalEvent<T extends JournalEventType>(
     type: entry.type,
     stage: entry.stage,
     transitionId: entry.transitionId,
-    payload: entry.payload as JournalEventPayloadMap[T],
+    payload: omitUndefined(entry.payload as Record<string, unknown>) as JournalEventPayloadMap[T],
   };
   appendJournalEntry(journalPath, full);
   return full;
@@ -395,6 +396,12 @@ export function replayJournal(journalPath: string): ReplayResult {
     validByteOffset: parsed.validByteOffset,
     entries: parsed.entries,
   };
+}
+
+export function replayJournalIfPresent(journalPath: string): ReplayedRunState | undefined {
+  if (!existsSync(journalPath)) return undefined;
+  const parsed = repairJournalTail(journalPath);
+  return parsed.entries.length > 0 ? reduceJournalEntries(parsed.entries) : undefined;
 }
 
 export function isPidAlive(pid: number): boolean {
