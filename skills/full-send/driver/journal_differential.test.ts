@@ -46,6 +46,9 @@ describe("Step 2: codec, typed journal events, and split reducer", () => {
     expect(isRecord({})).toBe(true);
     expect(isRecord(null)).toBe(false);
     expect(isRecord([])).toBe(false);
+    expect(isRecord({ a: 1, b: 2 })).toBe(true);
+    expect(isRecord({ index: 1, status: "ok" })).toBe(true);
+    expect(isRecord({ ok: 1 })).toBe(true);
     expect(readNonEmpty("")).toBeUndefined();
     expect(readTrimmed("  hi  ")).toBe("hi");
     expect(readInt(2.5)).toBeUndefined();
@@ -66,6 +69,7 @@ describe("Step 2: codec, typed journal events, and split reducer", () => {
 
     // Own JSON `__proto__` keys must be preserved as own data properties (not dropped via prototype setter).
     const protoInput = JSON.parse('{"__proto__": 7, "ok": 1}') as Record<string, unknown>;
+    expect(isRecord(protoInput)).toBe(true);
     const protoCleaned = omitUndefined(protoInput);
     expect(Object.prototype.hasOwnProperty.call(protoCleaned, "__proto__")).toBe(true);
     expect(protoCleaned["__proto__"]).toBe(7);
