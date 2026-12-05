@@ -169,6 +169,7 @@ When operating standalone (without `scripts/fullsend`)—or when completing a ru
 3. `gate record sweep (--dir <work-dir> --new-cmd "<cmd>" | --skip-reason "<why>") --base <branch>`
 4. `gate record integrity --base <branch> --author-model <you> [--judge-model <judge> --rulings <file|->]`
 5. `gate record review --model <reviewer> --author-model <you> --verdict APPROVE --rounds <n> --reviewed-base <base-sha> --reviewed-head <head-sha>`
+6. `gate record canary` — required on PRs touching `skills/full-send/driver/`, `skills/full-send/scripts/`, `skills/answer-key/`, or `skills/test-integrity/`. Runs the deterministic Tier 1 replay canary (`skills/full-send/scripts/replay-canary`: fixture repo + local bare remote + real `keytool.py`, `scan.py`, and `scripts/gate` + replayed model turns on recorded T3 capabilities, in both `standard` and `moving_base` variants) and requires both variants to reach `merge_recorded`.
 
 ## Current Scope vs. Deferred Items
 

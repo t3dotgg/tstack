@@ -122,6 +122,7 @@ import {
   assertReplayedKeyStageValid,
   type BuilderReplyProvider,
   drawSeededInputCasesFromCommand,
+  type FixContext,
   inferOracleLanguageFromPath,
   type KeyOracleSpec,
   repairOracleAuthorsForDisagreements,
@@ -1011,7 +1012,7 @@ function defaultSweepRunner(ctx: SweepContext): SweepOutput {
   };
 }
 
-function resolveScanScriptPath(
+export function resolveScanScriptPath(
   explicitPath?: string,
   env: Record<string, string | undefined> = process.env,
 ): string | null {
@@ -1407,6 +1408,31 @@ export class ShellGateRecorder implements GateRecorder {
     );
     recorded.push("review");
 
+    // 6. canary (Tier 1 replay canary): automatically record when PR touches driver, gate/scripts, keytool, or scan
+    const canaryDiff = Bun.spawnSync(
+      ["git", "-C", ctx.repoRoot, "diff", "--no-relative", "--no-renames", "--name-only", "-z", approvedBaseSha, ctx.headSha],
+      { stdout: "pipe", stderr: "pipe", env: this.env },
+    );
+    if (canaryDiff.exitCode !== 0) {
+      throw new Error(
+        `Cannot determine canary scope on ${ctx.headSha}: git diff failed: ${canaryDiff.stderr.toString("utf8").trim()}`,
+      );
+    }
+    const canaryScopePrefixes = [
+      "skills/full-send/driver/",
+      "skills/full-send/scripts/",
+      "skills/answer-key/",
+      "skills/test-integrity/",
+    ];
+    const touchedCanaryPaths = canaryDiff.stdout
+      .toString("utf8")
+      .split("\0")
+      .filter((p) => p.length > 0 && canaryScopePrefixes.some((prefix) => p.startsWith(prefix)));
+    if (touchedCanaryPaths.length > 0) {
+      this.runGate(["record", "canary"], ctx.repoRoot);
+      recorded.push("canary");
+    }
+
     return recorded;
   }
 }
@@ -1774,6 +1800,79 @@ export function prepareDetachedResume(
  *   intake -> issue -> preflight -> key -> build -> proof -> grade -> sweep ->
  *   integrity -> review (+ arbiter) -> pr -> ci_wait -> merge -> report
  */
+export function buildReviewFixFeedback(fixCtx: FixContext): string {
+  const lines: string[] = [`Address review round ${fixCtx.round} findings on ${fixCtx.headSha}.`];
+  const findingById = new Map(fixCtx.reviewOutput.findings.map((f) => [f.id, f] as const));
+  const formatLoc = (id: string): string => {
+    const f = findingById.get(id);
+    if (!f) return `[${id}]`;
+    const loc = f.line !== null ? `${f.file}:${f.line}` : f.file;
+    return `[${f.id}] (${f.severity}) ${loc}: ${f.summary}`;
+  };
+
+  const dispute = fixCtx.disputeResolution?.action === "fix" ? fixCtx.disputeResolution : undefined;
+  const rulings = dispute?.rulings ?? [];
+  const rulingById = new Map(rulings.map((r) => [r.findingId, r] as const));
+  const mandatoryIds: string[] = [];
+  const mandatoryIdSet = new Set<string>();
+  for (const id of dispute?.fixFindingIds ?? []) {
+    if (!mandatoryIdSet.has(id)) {
+      mandatoryIdSet.add(id);
+      mandatoryIds.push(id);
+    }
+  }
+  const dismissedRulings = rulings.filter(
+    (r) => !mandatoryIdSet.has(r.findingId) && (r.outcome === "dismissed" || r.outcome === "decided_for_builder"),
+  );
+  const downgradedRulings = rulings.filter(
+    (r) => !mandatoryIdSet.has(r.findingId) && (r.outcome === "upheld" || r.outcome === "decided_for_reviewer"),
+  );
+
+  if (mandatoryIds.length > 0) {
+    lines.push("", "Arbiter-upheld blockers (MUST FIX):");
+    for (const id of mandatoryIds) {
+      const r = rulingById.get(id);
+      if (r) {
+        const decisionSuffix = r.decision.trim() ? ` | Decision: ${r.decision.trim()}` : "";
+        lines.push(`- ${formatLoc(id)} — Arbiter upheld — MUST FIX: ${r.reason.trim()}${decisionSuffix}`);
+      } else {
+        lines.push(`- ${formatLoc(id)} — Arbiter upheld — MUST FIX.`);
+      }
+    }
+  }
+
+  const agreedFixes = fixCtx.responses.filter((resp) => resp.action === "fix" && !mandatoryIdSet.has(resp.finding_id));
+  if (agreedFixes.length > 0) {
+    lines.push("", "Agreed findings to fix:");
+    for (const resp of agreedFixes) {
+      const note = resp.reason.trim() ? ` (planned fix: ${resp.reason.trim()})` : "";
+      lines.push(`- ${formatLoc(resp.finding_id)}${note}`);
+    }
+  }
+
+  if (downgradedRulings.length > 0) {
+    lines.push("", "Arbiter-downgraded findings (non-mandatory — fix optional):");
+    for (const r of downgradedRulings) {
+      const decisionSuffix = r.decision.trim() ? ` | Decision: ${r.decision.trim()}` : "";
+      lines.push(`- [${r.findingId}] Arbiter upheld but downgraded to non-mandatory (fix optional): ${r.reason.trim()}${decisionSuffix}`);
+    }
+  }
+
+  if (dismissedRulings.length > 0) {
+    lines.push("", "Arbiter-dismissed disputes (settled — no fix required unless needed for another fix):");
+    for (const r of dismissedRulings) {
+      const decisionSuffix = r.decision.trim() ? ` | Decision: ${r.decision.trim()}` : "";
+      lines.push(`- [${r.findingId}] Arbiter dismissed (settled): ${r.reason.trim()}${decisionSuffix}`);
+    }
+  }
+
+  if (fixCtx.generalRuleInstruction?.trim()) {
+    lines.push("", fixCtx.generalRuleInstruction.trim());
+  }
+
+  return lines.join("\n");
+}
+
 export async function runPipeline(runId: string, opts: PipelineOptions = {}): Promise<ReplayedRunState> {
   const env = opts.env ?? process.env;
   const stateDir = resolveStateDir(opts.stateDir, env);
@@ -3472,9 +3571,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
               builderThreadId: state.build?.threadId,
               ...(state.keyStage?.lockedSpec ? { lockedKeySpec: state.keyStage.lockedSpec } : {}),
               findings: fixCtx.reviewOutput.findings,
-              feedback: fixCtx.generalRuleInstruction
-                ? `Address review round ${fixCtx.round} findings on ${fixCtx.headSha}.\n\n${fixCtx.generalRuleInstruction}`
-                : `Address review round ${fixCtx.round} findings on ${fixCtx.headSha}.`,
+              feedback: buildReviewFixFeedback(fixCtx),
               client,
               lock,
             });
