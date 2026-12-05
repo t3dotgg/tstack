@@ -646,7 +646,12 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
         }),
         onFix: (ctx) => {
           onFixCalled = true;
-          expect(ctx.disputeResolution).toEqual({ action: "fix", fixFindingIds: ["B1"] });
+          expect(ctx.disputeResolution?.action).toBe("fix");
+          expect(ctx.disputeResolution?.fixFindingIds).toEqual(["B1"]);
+          expect(ctx.disputeResolution?.rulings).toHaveLength(1);
+          expect(ctx.disputeResolution?.rulings?.[0]?.outcome).toBe("decided_for_reviewer");
+          expect(ctx.disputeResolution?.decisions).toHaveLength(1);
+          expect(ctx.disputeResolution?.decisions?.[0]?.decision).toBe(POSIX_FAILED_RESIZE_DECISION);
           fixedHeadSha = env.repo.commitChange(
             "src/memmgr.ts",
             FIXED_FAILING_RESIZE_MEMMGR,
@@ -1268,7 +1273,11 @@ describe("PR 4b: third-family arbiter, settled dismissals carried forward, and a
         client,
         enableArbiter: true,
         onFix: (ctx) => {
-          expect(ctx.disputeResolution).toEqual({ action: "fix", fixFindingIds: ["B1"] });
+          expect(ctx.disputeResolution?.action).toBe("fix");
+          expect(ctx.disputeResolution?.fixFindingIds).toEqual(["B1"]);
+          expect(ctx.disputeResolution?.rulings).toHaveLength(1);
+          expect(ctx.disputeResolution?.rulings?.[0]?.outcome).toBe("upheld");
+          expect(ctx.disputeResolution?.decisions).toEqual([]);
           return { proofPassed: true, headSha: headSha2 };
         },
       });

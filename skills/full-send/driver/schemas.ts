@@ -288,6 +288,17 @@ export const RUNNER_DESCRIPTOR_SCHEMA: Readonly<Record<string, unknown>> = {
   },
 };
 
+export const BUILDER_GRADE_RUNNER_SCHEMA: Readonly<Record<string, unknown>> = {
+  type: "object",
+  additionalProperties: false,
+  required: ["runtime", "entry", "args"],
+  properties: {
+    runtime: { type: "string", enum: [...RUNNER_RUNTIMES] },
+    entry: { type: "string" },
+    args: { type: "array", items: { type: "string" } },
+  },
+};
+
 const PUBLIC_FIXTURE_SCHEMA: Readonly<Record<string, unknown>> = {
   type: "object",
   additionalProperties: false,
@@ -803,14 +814,7 @@ export function validateEntryPointSpec(raw: unknown, path: string, errors: strin
 const ALLOWED_PYTHON_LEADING_FLAGS = new Set(["-u", "-B", "-E", "-s", "-S"]);
 const ALLOWED_NODE_LEADING_FLAGS = new Set(["--no-warnings", "--experimental-strip-types"]);
 
-export function validateRunnerDescriptor(raw: unknown, path: string, errors: string[]): RunnerDescriptor | null {
-  const obj = asPlainObject(raw, path, ["runtime", "entry", "argv"], errors);
-  if (!obj) return null;
-  const runtime = obj.runtime;
-  if (typeof runtime !== "string" || !RUNNER_RUNTIME_SET.has(runtime)) {
-    errors.push(`${path}.runtime must be one of ${RUNNER_RUNTIMES.join(", ")}`);
-  }
-  const entry = requireNonEmptyString(obj.entry, `${path}.entry`, errors).trim();
+function validateRunnerEntryPath(entry: string, path: string, errors: string[]): void {
   const entrySegments = entry ? entry.split(/[\\/]+/u) : [];
   if (
     entry &&
@@ -822,6 +826,17 @@ export function validateRunnerDescriptor(raw: unknown, path: string, errors: str
   ) {
     errors.push(`${path}.entry must be a clean normalized repo-relative file path without '.', '..', or backslashes`);
   }
+}
+
+export function validateRunnerDescriptor(raw: unknown, path: string, errors: string[]): RunnerDescriptor | null {
+  const obj = asPlainObject(raw, path, ["runtime", "entry", "argv"], errors);
+  if (!obj) return null;
+  const runtime = obj.runtime;
+  if (typeof runtime !== "string" || !RUNNER_RUNTIME_SET.has(runtime)) {
+    errors.push(`${path}.runtime must be one of ${RUNNER_RUNTIMES.join(", ")}`);
+  }
+  const entry = requireNonEmptyString(obj.entry, `${path}.entry`, errors).trim();
+  validateRunnerEntryPath(entry, path, errors);
   const argv: string[] = [];
   if (!Array.isArray(obj.argv)) {
     errors.push(`${path}.argv must be an array of strings`);
@@ -909,6 +924,74 @@ export function validateRunnerDescriptor(raw: unknown, path: string, errors: str
     }
   }
   return { runtime: rt, entry, argv };
+}
+
+/**
+ * Validates builder-supplied `{ runtime, entry, args }` and deterministically composes
+ * the canonical `RunnerDescriptor` (`{ runtime, entry, argv }`) from `runtime` + `entry` + `args`.
+ */
+export function composeBuilderGradeRunner(raw: unknown, path: string, errors: string[]): RunnerDescriptor | null {
+  const obj = asPlainObject(raw, path, ["runtime", "entry", "args"], errors);
+  if (!obj) return null;
+  const runtime = obj.runtime;
+  if (typeof runtime !== "string" || !RUNNER_RUNTIME_SET.has(runtime)) {
+    errors.push(`${path}.runtime must be one of ${RUNNER_RUNTIMES.join(", ")}`);
+  }
+  const entry = requireNonEmptyString(obj.entry, `${path}.entry`, errors).trim();
+  validateRunnerEntryPath(entry, path, errors);
+  const args: string[] = [];
+  if (!Array.isArray(obj.args)) {
+    errors.push(`${path}.args must be an array of strings`);
+  } else {
+    for (let i = 0; i < obj.args.length; i += 1) {
+      const a = obj.args[i];
+      if (typeof a !== "string" || a.includes("\0")) {
+        errors.push(`${path}.args[${i}] must be a valid string without NUL bytes`);
+      } else {
+        args.push(a);
+      }
+    }
+  }
+  if (!runtime || !RUNNER_RUNTIME_SET.has(String(runtime)) || !entry || !Array.isArray(obj.args)) {
+    return null;
+  }
+  const rt = runtime as RunnerRuntime;
+  if (args.length > 0 && args[0] === rt) {
+    errors.push(
+      `${path}.args must contain only extra arguments after runtime and entry (do not repeat '${rt}' in args; the driver composes the command from runtime + entry + args)`,
+    );
+    return null;
+  }
+  const isSwiftPackage = rt === "swift" && (entry === "Package.swift" || entry.endsWith("/Package.swift"));
+  if ((rt === "cargo" || isSwiftPackage) && args.length > 0 && args[0] === "run") {
+    errors.push(
+      `${path}.args must contain only arguments after 'run' (do not repeat 'run' in args; the driver composes '${rt} run' from runtime + entry + args)`,
+    );
+    return null;
+  }
+  if ((rt === "python3" || rt === "node" || rt === "bun" || (rt === "swift" && !isSwiftPackage)) && args.length > 0 && args[0] === entry) {
+    errors.push(
+      `${path}.args must contain only extra arguments after '${entry}' (do not repeat entry '${entry}' in args; pass [] when no extra arguments are needed)`,
+    );
+    return null;
+  }
+  let argv: string[];
+  if (rt === "python3" || rt === "node") {
+    argv = [entry, ...args];
+  } else if (rt === "bun") {
+    argv = ["run", entry, ...args];
+  } else if (rt === "cargo") {
+    argv = ["run", "--manifest-path", entry, ...args];
+  } else if (isSwiftPackage) {
+    const pkgDir = entry === "Package.swift" ? "." : entry.slice(0, -"/Package.swift".length);
+    argv = ["run", "--package-path", pkgDir, ...args];
+  } else {
+    argv = [entry, ...args];
+  }
+  const beforeCount = errors.length;
+  const validated = validateRunnerDescriptor({ runtime: rt, entry, argv }, path, errors);
+  if (errors.length > beforeCount || !validated) return null;
+  return validated;
 }
 
 export function runnerDescriptorToExecArgv(desc: RunnerDescriptor): string[] {
