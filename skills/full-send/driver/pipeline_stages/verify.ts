@@ -429,6 +429,19 @@ export async function runVerificationCycle(
           // pin draw seed durably -> 1 independent isolated author repair on separate paths validated against full draw ->
           // replay exact --seed -> per-case third-family arbiter -> replay --seed --resolutions.
           const oraclesDir = join(runPaths.runDir, "oracles");
+          const oracleRunArgs = {
+            runId,
+            runDir: runPaths.runDir,
+            requestPath: runPaths.requestPath,
+            journalPath: runPaths.journalPath,
+            repoRoot,
+            baseSha,
+            expectedRequestSha256: requestSha256,
+            lock,
+            capabilities: caps,
+            client,
+            oraclesDir,
+          };
           let activeReport: OracleDisagreementReport = gradeErr.report;
           if (postProofState.pinnedGradeDraws?.[`${headSha}:${attempt}`] !== activeReport.drawSeed) {
             append(
@@ -521,17 +534,7 @@ export async function runVerificationCycle(
             const pathB = lockedOracleFiles[1]!;
             const repairPathPrefix = `grade-repair-${headSha.slice(0, 12)}-a${attempt}${resumeBriefSuffix}`;
             const repaired = await repairOracleAuthorsForDisagreements({
-              runId,
-              runDir: runPaths.runDir,
-              requestPath: runPaths.requestPath,
-              journalPath: runPaths.journalPath,
-              repoRoot,
-              baseSha,
-              expectedRequestSha256: requestSha256,
-              lock,
-              capabilities: caps,
-              client,
-              oraclesDir,
+              ...oracleRunArgs,
               lockedSpec,
               disagreements: activeReport.disagreements,
               validationCases,
@@ -613,17 +616,7 @@ export async function runVerificationCycle(
           if (!gradeRes) {
             const entryPoint = lockedSpec.entryPoint;
             const arbRes = await resolveOracleDisagreementsWithArbiter({
-              runId,
-              runDir: runPaths.runDir,
-              requestPath: runPaths.requestPath,
-              journalPath: runPaths.journalPath,
-              repoRoot,
-              baseSha,
-              expectedRequestSha256: requestSha256,
-              lock,
-              capabilities: caps,
-              client,
-              oraclesDir,
+              ...oracleRunArgs,
               journalStage: "grade",
               phase: "grade",
               entryPoint,
@@ -918,19 +911,24 @@ export async function runVerificationCycle(
           }
         }
 
+        const cachedKeepRuling = (
+          flagId: string,
+          cached: NonNullable<ReturnType<typeof cachedByFlagId.get>>,
+          contentHash: string | undefined,
+        ) => ({
+          flagId,
+          ruling: "KEEP" as const,
+          ...(cached.rule ? { rule: cached.rule } : {}),
+          ...(cached.category ? { category: cached.category } : {}),
+          ...(contentHash ? { contentHash } : {}),
+          reason: cached.reason,
+          alternative: null,
+        });
+
         if (flagsToJudge.length === 0) {
-          const mergedCachedRulings = enrichedFlags.map(({ flag, contentHash }) => {
-            const cached = cachedByFlagId.get(flag.id)!;
-            return {
-              flagId: flag.id,
-              ruling: "KEEP" as const,
-              ...(cached.rule ? { rule: cached.rule } : {}),
-              ...(cached.category ? { category: cached.category } : {}),
-              ...(contentHash ? { contentHash } : {}),
-              reason: cached.reason,
-              alternative: null,
-            };
-          });
+          const mergedCachedRulings = enrichedFlags.map(({ flag, contentHash }) =>
+            cachedKeepRuling(flag.id, cachedByFlagId.get(flag.id)!, contentHash),
+          );
           append("integrity_recorded", "integrity", `${runId}:integrity:${attempt}`, {
             attempt,
             headSha,
@@ -1022,17 +1020,7 @@ export async function runVerificationCycle(
           const judgedByFlagId = new Map(checked.output.rulings.map((r) => [r.flag_id, r]));
           const rulings = enrichedFlags.map(({ flag, contentHash }) => {
             const cached = cachedByFlagId.get(flag.id);
-            if (cached) {
-              return {
-                flagId: flag.id,
-                ruling: "KEEP" as const,
-                ...(cached.rule ? { rule: cached.rule } : {}),
-                ...(cached.category ? { category: cached.category } : {}),
-                ...(contentHash ? { contentHash } : {}),
-                reason: cached.reason,
-                alternative: null,
-              };
-            }
+            if (cached) return cachedKeepRuling(flag.id, cached, contentHash);
             const r = judgedByFlagId.get(flag.id)!;
             if (downgradedIntegrityIds.has(r.flag_id) && (r.ruling === "REPLACE" || r.ruling === "REVERT")) {
               return {

@@ -477,6 +477,19 @@ export const ciMergeStage: PipelineStage = {
       const mergeStopped = await inStage("merge", async (): Promise<ReplayedRunState | undefined> => {
       await checkpoint("before_stage:merge");
       let revalidationDeadlineMs: number | undefined;
+      // Adopt the head a base-drift repair produced, then wait for CI on it again (undefined: keep merging).
+      const repairDriftThenRewait = async (
+        drift: Parameters<typeof recoverFromBaseDrift>[0],
+      ): Promise<ReplayedRunState | undefined> => {
+        const repaired = await recoverFromBaseDrift(drift);
+        if (!repaired.ok) return repaired.stoppedState;
+        headSha = repaired.headSha;
+        claims = repaired.claims;
+        prInfo = repaired.prInfo;
+        revalidationDeadlineMs = undefined;
+        const rewaited = await waitForCiReady(true);
+        return rewaited.ok ? undefined : rewaited.stoppedState;
+      };
       const baseFetchRetryByHead = new Map<string, number>();
       while (true) {
         replay = replayJournal(runPaths.journalPath);
@@ -625,22 +638,14 @@ export const ciMergeStage: PipelineStage = {
                     preMergeSnap.checks.length === 0 &&
                     preMergeSnap.state === "pending")
                 ) {
-                  const repaired = await recoverFromBaseDrift({
+                  const driftStopped = await repairDriftThenRewait({
                     mergeState: preMergeSnap.mergeStateStatus,
                     detail: preMergeSnap.summary,
                     prNumber: prRec.number,
                     prUrl: prRec.url,
                     currentHeadSha,
                   });
-                  if (!repaired.ok) {
-                    return repaired.stoppedState;
-                  }
-                  headSha = repaired.headSha;
-                  claims = repaired.claims;
-                  prInfo = repaired.prInfo;
-                  revalidationDeadlineMs = undefined;
-                  const rewaited = await waitForCiReady(true);
-                  if (!rewaited.ok) return rewaited.stoppedState;
+                  if (driftStopped) return driftStopped;
                   continue;
                 }
                 // Pending check or unresolved policy during pre-merge revalidation: enforce shared
@@ -857,7 +862,7 @@ export const ciMergeStage: PipelineStage = {
                 );
               }
               if (mergeErr instanceof MergeBaseUpdateRequiredError) {
-                const repaired = await recoverFromBaseDrift({
+                const driftStopped = await repairDriftThenRewait({
                   mergeState: mergeErr.mergeState,
                   detail: mergeErr.detail,
                   prNumber: prRec.number,
@@ -865,17 +870,7 @@ export const ciMergeStage: PipelineStage = {
                   currentHeadSha,
                   failedChecks: mergeErr.failedChecks,
                 });
-                if (!repaired.ok) {
-                  return repaired.stoppedState;
-                }
-                headSha = repaired.headSha;
-                claims = repaired.claims;
-                prInfo = repaired.prInfo;
-                revalidationDeadlineMs = undefined;
-                const rewaited = await waitForCiReady(true);
-                if (!rewaited.ok) {
-                  return rewaited.stoppedState;
-                }
+                if (driftStopped) return driftStopped;
                 continue;
               }
               if (mergeErr instanceof MergeChecksNotReadyError) {
