@@ -689,7 +689,12 @@ function tryExtractRejectedSubmitError(item: T3ThreadItem, fullText: string): st
       item.title ??
       "";
     if (toolNameField && !REJECTED_SUBMIT_TOOL_RE.test(toolNameField)) return undefined;
-    const toolResult = parsed.output ?? parsed.result ?? parsed.response;
+    const toolResult =
+      parsed.output !== undefined
+        ? parsed.output
+        : parsed.result !== undefined
+          ? parsed.result
+          : parsed.response;
     const hasRejectionSignal =
       item.status !== "completed" ||
       item.isError === true ||

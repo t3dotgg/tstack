@@ -56,8 +56,12 @@ def main() -> int:
     parser.add_argument("--pr-body-file", help="Path to file containing PR body (else reads PR_BODY env)")
     args = parser.parse_args()
 
-    base_sha, base_lines, base_files = count_prod_lines(args.base)
-    head_sha, head_lines, head_files = count_prod_lines(args.head)
+    base_tip = git("rev-parse", "--verify", f"{args.base}^{{commit}}").decode("utf-8").strip()
+    head_tip = git("rev-parse", "--verify", f"{args.head}^{{commit}}").decode("utf-8").strip()
+    merge_base = git("merge-base", base_tip, head_tip).decode("utf-8").strip()
+
+    base_sha, base_lines, base_files = count_prod_lines(merge_base)
+    head_sha, head_lines, head_files = count_prod_lines(head_tip)
     delta = head_lines - base_lines
     sign = "+" if delta > 0 else ""
 

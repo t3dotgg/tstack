@@ -231,7 +231,7 @@ export function readTrimmed(raw: unknown): string | undefined {
 }
 
 export function readNumber(raw: unknown): number | undefined {
-  return typeof raw === "number" ? raw : undefined;
+  return typeof raw === "number" && Number.isFinite(raw) ? raw : undefined;
 }
 
 export function readInt(raw: unknown, min?: number): number | undefined {
