@@ -145,6 +145,12 @@ import {
 export type PipelineCheckpoint =
   | `before_stage:${JournalStage}`
   | `after_stage:${JournalStage}`
+  | "after_intent:intake"
+  | "after_intent:issue"
+  | "after_intent:preflight"
+  | "after_dispatch:issue"
+  | "after_created:issue"
+  | "after_snapshot:preflight"
   | "after_dispatch:pr"
   | "after_created:pr"
   | "after_dispatch:merge"
@@ -486,7 +492,7 @@ export interface ResumeInput {
   readonly sweepConfig?: SweepConfigRecord;
 }
 
-export interface PipelineOptions extends Omit<DriverOptions, "onCheckpoint"> {
+export interface PipelineOptions extends DriverOptions {
   readonly baseBranch?: string;
   readonly proofCommands?: ReadonlyArray<string>;
   readonly resumeInput?: ResumeInput;
@@ -3835,6 +3841,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         await checkpoint("before_stage:intake");
         const tid = `${runId}:intake:1`;
         append("transition_started", "intake", tid, { clientRequestId: `fullsend:${runId}:intake`, attempt: 1 });
+        await checkpoint("after_intent:intake");
         const requestBytes = readFileSync(runPaths.requestPath);
         const actualSha = sha256Bytes(requestBytes);
         if (replay.state.requestSha256 && actualSha !== replay.state.requestSha256) {
@@ -3878,6 +3885,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
             : replay.state.lastIssueProgress;
         if (replay.state.inFlightTransition?.stage !== "issue") {
           append("transition_started", "issue", tid, { clientRequestId: `fullsend:${runId}:issue`, attempt: 1 });
+          await checkpoint("after_intent:issue");
         }
         const requestBytes = readFileSync(runPaths.requestPath);
         const requestSha256 = replay.state.requestSha256 ?? sha256Bytes(requestBytes);
@@ -3909,6 +3917,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
             );
           }
           append("transition_progress", "issue", tid, { phase: "create_dispatched" });
+          await checkpoint("after_dispatch:issue");
           filed = await createAndVerifyIssue(
             issueFiler,
             {
@@ -3926,7 +3935,9 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                 url: created.url,
               });
             },
-            () => undefined,
+            async () => {
+              await checkpoint("after_created:issue");
+            },
           );
         }
         if (filed.bodySha256 !== requestSha256) {
@@ -3943,6 +3954,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         await checkpoint("before_stage:preflight");
         const tid = `${runId}:preflight:1`;
         append("transition_started", "preflight", tid, { clientRequestId: `fullsend:${runId}:preflight`, attempt: 1 });
+        await checkpoint("after_intent:preflight");
         const snapshotAlreadyExists = existsSync(runPaths.lockSnapshotPath);
         const effectiveLockPath = snapshotAlreadyExists
           ? runPaths.lockSnapshotPath
@@ -3971,6 +3983,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         if (!snapshotAlreadyExists) {
           writeFileAtomic(runPaths.lockSnapshotPath, preflight.lockBytes, 0o600);
         }
+        await checkpoint("after_snapshot:preflight");
         cachedPreflight = { ...preflight, lockPath: runPaths.lockSnapshotPath };
         append("transition_completed", "preflight", tid, {
           bunPath: preflight.bunPath,
@@ -4181,7 +4194,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           client,
           existingThreadId,
           existingThreadRunId,
-          runtimeMode: replay.state.pipelineMode === "full" ? "full-access" : "auto",
+          runtimeMode: "full-access",
           ...(replay.state.keyStage?.lockedSpec ? { lockedKeySpec: replay.state.keyStage.lockedSpec } : {}),
           ...(buildOwnerClarifications.length > 0 ? { ownerClarifications: buildOwnerClarifications } : {}),
           ...(opts.waitPollTimeoutMs !== undefined ? { waitPollTimeoutMs: opts.waitPollTimeoutMs } : {}),

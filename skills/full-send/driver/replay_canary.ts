@@ -602,8 +602,6 @@ export async function runCanaryVariant(
       [
         fullsendCmd,
         "start",
-        "--mode",
-        "full",
         "--foreground",
         "--request-file",
         requestPath,

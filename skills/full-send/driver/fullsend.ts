@@ -3,17 +3,15 @@ import { spawn } from "node:child_process";
 import { closeSync, constants, existsSync, openSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { parseArgs, type ParseArgsConfig } from "node:util";
-import { type DriverOptions, getRunStatus, initializeRun, runDriver } from "./driver.ts";
+import { getRunStatus, initializeRun } from "./driver.ts";
 import {
   type GradeConfigRecord,
-  type PipelineMode,
-  replayJournal,
   resolveRunPaths,
   resolveStateDir,
   type SweepConfigRecord,
   writeWorkerMeta,
 } from "./journal.ts";
-import { hasResumeInput, type PipelineOptions, prepareDetachedResume, type ResumeInput, runPipeline } from "./pipeline.ts";
+import { type PipelineOptions, prepareDetachedResume, type ResumeInput, runPipeline } from "./pipeline.ts";
 import { runPreflight } from "./preflight.ts";
 import { buildRunReport, formatRunReportMarkdown } from "./report.ts";
 import { resolveBun } from "./t3.ts";
@@ -37,7 +35,6 @@ const START_OPTIONS: OptionsConfig = {
   "request-file": { type: "string" },
   detach: { type: "boolean" },
   foreground: { type: "boolean" },
-  mode: { type: "string" },
   "base-branch": { type: "string" },
   "proof-cmd": { type: "string", multiple: true },
   "grade-mode": { type: "string" },
@@ -116,17 +113,10 @@ function parseSubcommandArgs(
   const values = parsed.values as Record<string, string | boolean | ReadonlyArray<string> | undefined>;
   if (values.help !== true) {
     const tokens = parsed.tokens ?? [];
-    const seenSingleOptions = new Set<string>();
     for (let i = 0; i < tokens.length; i += 1) {
       const tok = tokens[i]!;
       if (tok.kind === "option-terminator") break;
       if (tok.kind === "option") {
-        if (tok.name === "mode") {
-          if (seenSingleOptions.has("mode")) {
-            throw new Error("Option '--mode' may only be specified once.");
-          }
-          seenSingleOptions.add("mode");
-        }
         if (options[tok.name]?.type === "boolean") {
           const next = tokens[i + 1];
           if (next?.kind === "positional") {
@@ -223,7 +213,7 @@ function parseGradeAndSweepOptions(
 function usage(): string {
   return [
     "Usage:",
-    "  fullsend start [\"<request>\" | --request-file <path>] [--mode full|skeleton] [--base-branch <branch>] [--base-sha <sha>] [--proof-cmd <cmd>...] [--grade-mode oracle-grade|old-code-grade] [--grade-runner <cmd>] [--grade-base-runner <cmd>] [--grade-inputs <path> | --grade-input-gen <cmd>] [--sweep-dir <dir> --sweep-new-cmd <cmd>] [--detach | --foreground] [--state-dir <dir>] [--repo <owner/repo>] [--repo-root <dir>] [--lock <path>] [--mcp-url <url>] [--project-id <id>] [--json]",
+    "  fullsend start [\"<request>\" | --request-file <path>] [--base-branch <branch>] [--base-sha <sha>] [--proof-cmd <cmd>...] [--grade-mode oracle-grade|old-code-grade] [--grade-runner <cmd>] [--grade-base-runner <cmd>] [--grade-inputs <path> | --grade-input-gen <cmd>] [--sweep-dir <dir> --sweep-new-cmd <cmd>] [--detach | --foreground] [--state-dir <dir>] [--repo <owner/repo>] [--repo-root <dir>] [--lock <path>] [--mcp-url <url>] [--project-id <id>] [--json]",
     "  fullsend status <run-id> [--state-dir <dir>] [--json]",
     "  fullsend resume <run-id> [--answer <text> | --answer-file <path>] [--extend-limit <N>] [--proof-cmd <cmd>...] [--grade-mode oracle-grade|old-code-grade] [--grade-runner <cmd>] [--grade-base-runner <cmd>] [--grade-inputs <path> | --grade-input-gen <cmd>] [--sweep-dir <dir> --sweep-new-cmd <cmd>] [--detach | --foreground] [--allow-issue-retry] [--state-dir <dir>] [--lock <path>] [--mcp-url <url>] [--project-id <id>] [--json]",
     "  fullsend report <run-id> [--state-dir <dir>] [--json]",
@@ -236,18 +226,11 @@ function usage(): string {
   ].join("\n");
 }
 
-function parsePipelineMode(raw: string | undefined): PipelineMode {
-  if (raw === undefined) return "skeleton";
-  if (raw === "full" || raw === "skeleton") return raw;
-  throw new Error(`Invalid --mode '${raw}'; expected 'full' or 'skeleton'.`);
-}
-
 export interface CliExecutionOverrides {
   readonly pipeline?: Partial<PipelineOptions>;
-  readonly driver?: Partial<DriverOptions>;
 }
 
-function executeRunForMode(
+function executeRun(
   runId: string,
   stateDir: string,
   opts: {
@@ -259,15 +242,7 @@ function executeRunForMode(
   },
   overrides?: CliExecutionOverrides,
 ) {
-  const runPaths = resolveRunPaths(stateDir, runId);
-  const mode = replayJournal(runPaths.journalPath).state.pipelineMode;
-  if (mode === "full") {
-    return runPipeline(runId, { ...(overrides?.pipeline ?? {}), stateDir, ...opts });
-  }
-  if (hasResumeInput(opts.resumeInput)) {
-    throw new Error("Resume inputs (--answer, --extend-limit, config overrides) are supported only in --mode full runs.");
-  }
-  return runDriver(runId, { ...(overrides?.driver ?? {}), stateDir, ...opts });
+  return runPipeline(runId, { ...(overrides?.pipeline ?? {}), stateDir, ...opts });
 }
 
 function spawnDetachedWorker(
@@ -395,7 +370,6 @@ export async function runCli(
     }
     const detach = values.foreground === true ? false : values.detach === false ? false : true;
 
-    const mode = parsePipelineMode(strOpt(values, "mode"));
     const { proofCommands, gradeConfig, sweepConfig } = parseGradeAndSweepOptions(values);
     const init = initializeRun({
       requestBytes,
@@ -411,7 +385,6 @@ export async function runCli(
       mcpUrl,
       stateDir,
       runId: strOpt(values, "run-id"),
-      mode,
     });
 
     if (detach) {
@@ -423,7 +396,7 @@ export async function runCli(
               runId: init.runId,
               pid,
               detached: true,
-              mode,
+              mode: init.mode,
               requestSha256: init.requestSha256,
               runDir: init.runPaths.runDir,
             },
@@ -437,7 +410,7 @@ export async function runCli(
       return 0;
     }
 
-    const finalState = await executeRunForMode(
+    const finalState = await executeRun(
       init.runId,
       stateDir,
       { lockPath, mcpUrl, projectId },
@@ -585,19 +558,14 @@ export async function runCli(
         : undefined;
 
     if (values.detach === true) {
-      const mode = replayJournal(runPaths.journalPath).state.pipelineMode;
-      if (mode === "full") {
-        const prep = prepareDetachedResume(runId, stateDir, resumeInput);
-        if (!prep.ready) {
-          if (asJson) {
-            console.log(JSON.stringify(getRunStatus(runId, stateDir), null, 2));
-          } else {
-            console.log(`${prep.state.runId}: ${prep.state.status} (stage=${prep.state.currentStage})`);
-          }
-          return prep.state.status === "completed" ? 0 : prep.state.status === "stopped" ? 2 : 1;
+      const prep = prepareDetachedResume(runId, stateDir, resumeInput);
+      if (!prep.ready) {
+        if (asJson) {
+          console.log(JSON.stringify(getRunStatus(runId, stateDir), null, 2));
+        } else {
+          console.log(`${prep.state.runId}: ${prep.state.status} (stage=${prep.state.currentStage})`);
         }
-      } else if (hasResumeInput(resumeInput)) {
-        throw new Error("Resume inputs (--answer, --extend-limit, config overrides) are supported only in --mode full runs.");
+        return prep.state.status === "completed" ? 0 : prep.state.status === "stopped" ? 2 : 1;
       }
       const { pid } = spawnDetachedWorker(runId, stateDir, { lockPath, mcpUrl, projectId, allowIssueRetry });
       if (asJson) {
@@ -607,7 +575,7 @@ export async function runCli(
       }
       return 0;
     }
-    const finalState = await executeRunForMode(
+    const finalState = await executeRun(
       runId,
       stateDir,
       {
@@ -646,7 +614,7 @@ export async function runCli(
     const projectId = strOpt(values, "project-id");
     const runId = positionals[0]!;
     const allowIssueRetry = values["allow-issue-retry"] === true;
-    const finalState = await executeRunForMode(runId, stateDir, { lockPath, mcpUrl, projectId, allowIssueRetry });
+    const finalState = await executeRun(runId, stateDir, { lockPath, mcpUrl, projectId, allowIssueRetry });
     return finalState.status === "completed" ? 0 : finalState.status === "stopped" ? 2 : 1;
   }
 

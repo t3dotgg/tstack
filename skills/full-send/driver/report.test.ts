@@ -319,23 +319,14 @@ describe("PR 9: journal-built report and strict CLI fullsend report", () => {
     expect(missingRun.stderr).toContain("Run 'fs-does-not-exist' does not exist");
     expect(existsSync(join(stateDir, "runs", "fs-does-not-exist"))).toBe(false);
 
-    const badMode = await runCli(["start", "hello", "--mode", "bogus", "--repo-root", repoDir], cliEnv);
-    expect(badMode.exitCode).toBe(1);
-    expect(badMode.stderr).toContain("Invalid --mode 'bogus'");
-
-    const dupMode = await runCli(
-      ["start", "hello", "--mode", "skeleton", "--mode", "full", "--repo-root", repoDir],
-      cliEnv,
-    );
-    expect(dupMode.exitCode).toBe(1);
-    expect(dupMode.stderr).toContain("Option '--mode' may only be specified once.");
+    const removedMode = await runCli(["start", "hello", "--mode", "skeleton", "--repo-root", repoDir], cliEnv);
+    expect(removedMode.exitCode).toBe(1);
+    expect(removedMode.stderr).toMatch(/Unknown option '--mode'/u);
 
     const bothGradeInputs = await runCli(
       [
         "start",
         "hello",
-        "--mode",
-        "full",
         "--grade-inputs",
         "/tmp/in.json",
         "--grade-input-gen",
@@ -349,7 +340,7 @@ describe("PR 9: journal-built report and strict CLI fullsend report", () => {
     expect(bothGradeInputs.stderr).toContain("Pass either --grade-inputs or --grade-input-gen, not both.");
 
     const partialSweep = await runCli(
-      ["start", "hello", "--mode", "full", "--sweep-dir", "/tmp/sweep", "--repo-root", repoDir],
+      ["start", "hello", "--sweep-dir", "/tmp/sweep", "--repo-root", repoDir],
       cliEnv,
     );
     expect(partialSweep.exitCode).toBe(1);
