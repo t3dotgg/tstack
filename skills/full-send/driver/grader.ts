@@ -1294,3 +1294,79 @@ export async function verifyRunnerShimOnCommit(params: {
     rmSync(checkout.checkoutDir, { recursive: true, force: true });
   }
 }
+
+const FIXTURE_FEEDBACK_VALUE_MAX_CHARS = 1500;
+
+function clipJson(value: unknown): string {
+  const text = JSON.stringify(value) ?? "undefined";
+  return text.length <= FIXTURE_FEEDBACK_VALUE_MAX_CHARS
+    ? text
+    : `${text.slice(0, FIXTURE_FEEDBACK_VALUE_MAX_CHARS)}… (${text.length} chars in all)`;
+}
+
+function sameJsonValue(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.length === b.length && a.every((item, i) => sameJsonValue(item, b[i]));
+  }
+  const ao = a as Record<string, unknown>;
+  const bo = b as Record<string, unknown>;
+  const keys = Object.keys(ao);
+  return keys.length === Object.keys(bo).length && keys.every((k) => Object.hasOwn(bo, k) && sameJsonValue(ao[k], bo[k]));
+}
+
+/**
+ * R-P21: when hidden grading fails, show the builder each failed rule's public fixtures with the output every
+ * oracle agrees on next to what its runner returned. Rule IDs alone can't tell a builder what output shape the
+ * oracles expect. Public fixtures are spec examples; the hidden draw stays hidden.
+ */
+export async function describePublicFixtureMismatches(params: {
+  readonly repoRoot: string;
+  readonly commitSha: string;
+  readonly workRoot: string;
+  readonly runDir: string;
+  readonly runner: RunnerDescriptor;
+  readonly oracleArgvs: ReadonlyArray<ReadonlyArray<string>>;
+  readonly fixtures: ReadonlyArray<PublicFixtureCase>;
+  readonly failedRuleIds: ReadonlyArray<string>;
+  readonly timeoutMs?: number;
+}): Promise<string | undefined> {
+  const failed = new Set(params.failedRuleIds);
+  const fixtures = params.fixtures.filter((f) => failed.has(f.rule));
+  if (fixtures.length === 0 || params.oracleArgvs.length === 0) return undefined;
+  const oracleRuns = await Promise.all(
+    params.oracleArgvs.map((argv) =>
+      runJsonProtocolCommand({ argv, cwd: params.runDir, fixtures, timeoutMs: params.timeoutMs, label: "oracle" }),
+    ),
+  );
+  const oracleValues: Array<ReadonlyArray<unknown>> = [];
+  for (const run of oracleRuns) {
+    if (!run.ok) return undefined;
+    oracleValues.push(run.values);
+  }
+  const runnerRun = await verifyRunnerShimOnCommit({
+    repoRoot: params.repoRoot,
+    commitSha: params.commitSha,
+    workRoot: params.workRoot,
+    runDir: params.runDir,
+    runner: params.runner,
+    fixtures,
+    timeoutMs: params.timeoutMs,
+    label: "your runner",
+  });
+  const lines: string[] = [];
+  fixtures.forEach((fixture, i) => {
+    const expected = oracleValues[0]![i];
+    if (!oracleValues.every((values) => sameJsonValue(values[i], expected))) return;
+    if (runnerRun.ok && sameJsonValue(runnerRun.values[i], expected)) return;
+    const actual = runnerRun.ok ? clipJson(runnerRun.values[i]) : `an error (${runnerRun.reason})`;
+    lines.push(`- [${fixture.rule}] input ${clipJson(fixture.input)}: expected ${clipJson(expected)}; your runner returned ${actual}`);
+  });
+  if (lines.length === 0) return undefined;
+  return [
+    "Public fixtures for the failed rule(s), with the output every oracle agrees on and what your runner returned. Make your code and runner return exactly the expected output for these, and for every hidden input of the same rules:",
+    ...lines,
+  ].join("\n");
+}

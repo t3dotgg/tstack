@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { assembleBrief, buildOwnerClarificationsSection, writeSharedContractBrief } from "../brief.ts";
 import { runChecker } from "../checker.ts";
 import { type CheckLoopHost, type CheckRunOutcome, defineVerificationCheck, runVerificationCheck } from "../check_loop.ts";
-import { assertCommitLockedGradeResult, formatEffectiveRunnerCommand, GradeOracleDisagreementError, type Grader, type GradeRequest, type GradeResult, KeytoolGrader, mergeRawCasesWithPython, type OracleDisagreementReport, type OracleSpec, verifyRunnerShimOnCommit } from "../grader.ts";
+import { assertCommitLockedGradeResult, describePublicFixtureMismatches, formatEffectiveRunnerCommand, GradeOracleDisagreementError, type Grader, type GradeRequest, type GradeResult, KeytoolGrader, mergeRawCasesWithPython, type OracleDisagreementReport, type OracleSpec, verifyRunnerShimOnCommit } from "../grader.ts";
 import { applyCategoryGeneralRulePolicy, computeCategoryStateBeforeSeq, type IntegrityRunRecord, parseJournalFile, replayJournal, sha256Bytes } from "../journal.ts";
 import type { LockFile } from "../lock.ts";
 import { computeIntegrityFlagContentHash, formatIntegrityScanFlagForBrief, type IntegrityScanFlag, listExistingChangedFiles } from "../pipeline.ts";
@@ -707,13 +707,31 @@ export async function runVerificationCycle(
         if (!gradeRes.accepted) {
           const failedCount = replayJournal(runPaths.journalPath).state.grades.filter((g) => g.status === "failed").length;
           const ruleList = gradeRes.failedRuleIds.join(", ");
+          // R-P21: rule IDs alone can't tell the builder what output the oracles expect; show it on the public fixtures.
+          const fixtureFeedback =
+            effectiveMode === "oracle-grade" && candidateRunner
+              ? await describePublicFixtureMismatches({
+                  repoRoot,
+                  commitSha: headSha,
+                  workRoot: join(runPaths.runDir, "fixture-feedback"),
+                  runDir: runPaths.runDir,
+                  runner: candidateRunner,
+                  oracleArgvs: activeGradeReq.oracles.map((o) => o.runnerCommand),
+                  fixtures: lockedSpec.publicFixtures,
+                  failedRuleIds: gradeRes.failedRuleIds,
+                }).catch(() => undefined)
+              : undefined;
           return {
             kind: "failed",
             failure: {
               failedCount,
               limitQuestion: `Grading failed on head ${headSha.slice(0, 12)} after ${failedCount} attempt(s) (failed rules: ${ruleList || "canary/unknown"}). ${resumeHint}`,
               limitExtra: { headSha, failedRuleIds: gradeRes.failedRuleIds },
-              fix: { attempt: failedCount, failedRuleIds: gradeRes.failedRuleIds, feedback: `Answer-key grade failed on commit ${headSha}. Failed rule IDs: ${ruleList || "(none)"}.` },
+              fix: {
+                attempt: failedCount,
+                failedRuleIds: gradeRes.failedRuleIds,
+                feedback: `Answer-key grade failed on commit ${headSha}. Failed rule IDs: ${ruleList || "(none)"}.${fixtureFeedback ? `\n\n${fixtureFeedback}` : ""}`,
+              },
             },
           };
         }
