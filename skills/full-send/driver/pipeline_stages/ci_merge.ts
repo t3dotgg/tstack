@@ -4,6 +4,7 @@ import { writeSharedContractBrief } from "../brief.ts";
 import { reconcileAllPendingCappedCheckers } from "../checker.ts";
 import { applyCheckFailure } from "../check_loop.ts";
 import { receiptScopeKey, type ReplayedRunState, replayJournal } from "../journal.ts";
+import type { CiCheckRecordedPayload } from "../journal_events.ts";
 import type { GateRecordContext } from "../pipeline.ts";
 import {
   type GateCheckItem, GateMergeRunner, GitHubApiError, MergeBaseFetchRequiredError, MergeBaseUpdateRequiredError,
@@ -71,6 +72,20 @@ export const ciMergeStage: PipelineStage = {
         );
     };
 
+    const recordCiCheck = (
+      transitionPrefix: string,
+      prNumber: number,
+      checkHeadSha: string,
+      result: Omit<CiCheckRecordedPayload, "attempt" | "prNumber" | "headSha">,
+    ): void => {
+      const attempt = replayJournal(runPaths.journalPath).state.ciChecks.length + 1;
+      append("ci_check_recorded", "ci_wait", `${runId}:${transitionPrefix}${attempt}`, {
+        attempt,
+        prNumber,
+        headSha: checkHeadSha,
+        ...result,
+      });
+    };
     const recoverFromBaseDrift = async (params: {
       readonly mergeState: "BEHIND" | "DIRTY";
       readonly detail: string;
@@ -170,11 +185,7 @@ export const ciMergeStage: PipelineStage = {
 
       while (true) {
         if (activeDeadlineMs !== undefined && clockNow() >= activeDeadlineMs) {
-          const attempt = replayJournal(runPaths.journalPath).state.ciChecks.length + 1;
-          append("ci_check_recorded", "ci_wait", `${runId}:ci:${attempt}`, {
-            attempt,
-            prNumber: prInfo.number,
-            headSha,
+          recordCiCheck("ci:", prInfo.number, headSha, {
             status: "timed_out",
             checks: [],
             failingChecks: [],
@@ -233,11 +244,7 @@ export const ciMergeStage: PipelineStage = {
             checks: ReadonlyArray<{ readonly name: string; readonly status: string; readonly conclusion?: string | null; readonly url?: string }>,
             failingChecks: ReadonlyArray<string>,
           ): { readonly ok: false; readonly stoppedState: ReplayedRunState } => {
-            const attempt = replayJournal(runPaths.journalPath).state.ciChecks.length + 1;
-            append("ci_check_recorded", "ci_wait", `${runId}:ci:${attempt}`, {
-              attempt,
-              prNumber: prInfo.number,
-              headSha,
+            recordCiCheck("ci:", prInfo.number, headSha, {
               status: "timed_out",
               checks,
               failingChecks,
@@ -392,11 +399,7 @@ export const ciMergeStage: PipelineStage = {
           if (!finalSnap) {
             throw new Error("CI polling exited without a final status snapshot.");
           }
-          const attempt = replayJournal(runPaths.journalPath).state.ciChecks.length + 1;
-          append("ci_check_recorded", "ci_wait", `${runId}:ci:${attempt}`, {
-            attempt,
-            prNumber: prInfo.number,
-            headSha,
+          recordCiCheck("ci:", prInfo.number, headSha, {
             status: finalSnap.state === "green" ? "green" : "failed",
             checks: finalSnap.checks,
             failingChecks: finalSnap.failingChecks,
@@ -500,11 +503,7 @@ export const ciMergeStage: PipelineStage = {
 
         if (!replay.state.merge) {
           const stopRevalidationTimeout = (summary: string): ReplayedRunState => {
-            const ciAttempt = replayJournal(runPaths.journalPath).state.ciChecks.length + 1;
-            append("ci_check_recorded", "ci_wait", `${runId}:ci:pre-merge:${ciAttempt}`, {
-              attempt: ciAttempt,
-              prNumber: prRec.number,
-              headSha: currentHeadSha,
+            recordCiCheck("ci:pre-merge:", prRec.number, currentHeadSha, {
               status: "timed_out",
               checks: [],
               failingChecks: [],
@@ -616,11 +615,7 @@ export const ciMergeStage: PipelineStage = {
                 preMergeRequiredWorkflows === 0;
               if (!readyNonEmptyGreen && !readyEmpty) {
                 if (preMergeSnap.state === "failed") {
-                  const ciAttempt = replayJournal(runPaths.journalPath).state.ciChecks.length + 1;
-                  append("ci_check_recorded", "ci_wait", `${runId}:ci:pre-merge:${ciAttempt}`, {
-                    attempt: ciAttempt,
-                    prNumber: prRec.number,
-                    headSha: currentHeadSha,
+                  recordCiCheck("ci:pre-merge:", prRec.number, currentHeadSha, {
                     status: "failed",
                     checks: preMergeSnap.checks,
                     failingChecks: preMergeSnap.failingChecks,
@@ -654,11 +649,7 @@ export const ciMergeStage: PipelineStage = {
                 if (clockNow() >= revalidationDeadlineMs) {
                   return stopRevalidationTimeout(preMergeSnap.summary);
                 }
-                const ciAttempt = replayJournal(runPaths.journalPath).state.ciChecks.length + 1;
-                append("ci_check_recorded", "ci_wait", `${runId}:ci:pre-merge:${ciAttempt}`, {
-                  attempt: ciAttempt,
-                  prNumber: prRec.number,
-                  headSha: currentHeadSha,
+                recordCiCheck("ci:pre-merge:", prRec.number, currentHeadSha, {
                   status: "pending",
                   checks: preMergeSnap.checks,
                   failingChecks: preMergeSnap.failingChecks,
@@ -874,11 +865,7 @@ export const ciMergeStage: PipelineStage = {
                 continue;
               }
               if (mergeErr instanceof MergeChecksNotReadyError) {
-                const ciAttempt = replayJournal(runPaths.journalPath).state.ciChecks.length + 1;
-                append("ci_check_recorded", "ci_wait", `${runId}:ci:recheck:${ciAttempt}`, {
-                  attempt: ciAttempt,
-                  prNumber: prRec.number,
-                  headSha: currentHeadSha,
+                recordCiCheck("ci:recheck:", prRec.number, currentHeadSha, {
                   status: mergeErr.isDefinitiveFailure ? "failed" : "pending",
                   checks: [],
                   failingChecks: mergeErr.isDefinitiveFailure ? [mergeErr.checksLine.slice(0, 200)] : [],
