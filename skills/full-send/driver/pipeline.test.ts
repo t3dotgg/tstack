@@ -538,6 +538,144 @@ describe("PR 9: full-send end-to-end pipeline, stall detection, token warnings, 
     }
   });
 
+  test("DL-2 legacy resume: a grade_fix_limit_reached resume that carried --grade-* overrides regrades the current head first; a plain limit extension dispatches the fix first", async () => {
+    const { appendJournalEvent } = await import("./journal.ts");
+    const oraclePy = [
+      "import json, sys",
+      "data = json.load(sys.stdin)",
+      "print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': 42} for c in data['cases']]}))",
+    ].join("\n") + "\n";
+    const makeGenPy = (start: number) =>
+      [
+        "import argparse, json",
+        "ap = argparse.ArgumentParser()",
+        "ap.add_argument('--seed', required=True)",
+        "ap.add_argument('--attempt', required=True)",
+        "ap.parse_args()",
+        `print(json.dumps({'cases': [{'layer': 'core', 'rule': 'R-01', 'input': {'k': ${start}}}]}))`,
+      ].join("\n") + "\n";
+
+    const runCase = async (label: string, legacyGradeOverride: boolean) => {
+      const caseDir = join(tmpDir, `dl2-legacy-resume-${label}`);
+      const repoDir = join(caseDir, "repo");
+      const stateDir = join(caseDir, "state");
+      const baseSha = initGitRepo(repoDir);
+      runGit(["checkout", "-b", `feat/dl2-${label}`], repoDir);
+      const buildSha = commitFile(repoDir, "app.ts", "export const answer = 41; // draft\n", "build draft");
+      const fakeT3 = startFakeT3Server({
+        outputHandler: (args) => {
+          const title = String(args.title ?? "");
+          const msg = String(args.message ?? "");
+          if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+            if (msg.includes("Phase 4b: Executable Oracle")) {
+              return {
+                language: "python3",
+                oracle_source: oraclePy,
+                input_gen_source: makeGenPy(title.includes("key_writer_a") ? 1 : 2),
+                reason: "phase 4b",
+              };
+            }
+            return {
+              status: "contract",
+              oracle_command: null,
+              rules: ["R-01"],
+              reason: "Deterministic output contract.",
+              grade_mode: "oracle-grade",
+              entry_point: {
+                kind: "function",
+                name: "answer",
+                signature: "answer(k: int) -> int",
+                input_schema: "JSON object with integer k",
+                output_schema: "integer 42",
+              },
+              base_runner: null,
+              public_fixtures: [{ layer: "core", rule: "R-01", input_json: '{"k": 3}' }],
+            };
+          }
+          return { status: "ready" };
+        },
+      });
+      const events: string[] = [];
+      const grader = new KeytoolGrader({
+        keytoolPath: "/fake/keytool.py",
+        runCommand: (cmd) => {
+          events.push(`grade:${argValue(cmd, "--commit-sha")}`);
+          return {
+            exitCode: 1,
+            stdout: JSON.stringify({
+              accepted: false,
+              commit_sha: argValue(cmd, "--commit-sha"),
+              inputs_sha256: "2".repeat(64),
+              failing_rules: ["R-01"],
+              canary_leaked: false,
+            }),
+            stderr: "",
+          };
+        },
+      });
+      const opts = {
+        stateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        issueFiler: new InMemoryIssueFiler(),
+        prClient: new FakePrClient(),
+        grader,
+        maxGradeFixRounds: 0,
+        pushBranch: () => undefined,
+        buildRunner: () => ({ headSha: buildSha, branch: `feat/dl2-${label}`, baseBranch: "main" }),
+        proofRunner: ({ headSha }: { readonly headSha: string }) => ({
+          passed: true,
+          commands: ["bun test"],
+          summary: `Passed on ${headSha.slice(0, 12)}`,
+        }),
+        fixRunner: (ctx: { readonly stage: string }) => {
+          events.push(`fix:${ctx.stage}`);
+          throw new Error("stop after the first post-resume action");
+        },
+      };
+      try {
+        const init = initializeRun({
+          requestBytes: Buffer.from("Return 42 from app.ts answer export.\n", "utf8"),
+          repoRoot: repoDir,
+          repoSlug: "BrettHamlin/tstack",
+          baseSha,
+          baseBranch: "main",
+          projectId: `proj-dl2-${label}`,
+          stateDir,
+          mcpUrl: fakeT3.mcpUrl,
+          mode: "full",
+        });
+        const stopped = await runPipeline(init.runId, opts);
+        expect(stopped.runStopped?.stopReason).toBe("grade_fix_limit_reached");
+        expect(events).toEqual([`grade:${buildSha}`]);
+
+        // The resume an older driver journaled: one extra round, plus (legacy) a --grade-* override.
+        appendJournalEvent(init.runPaths.journalPath, {
+          runId: init.runId,
+          type: "stop_resumed",
+          stage: "grade",
+          transitionId: `${init.runId}:resume:legacy-test`,
+          payload: {
+            stopSeq: stopped.runStopped!.stoppedSeq,
+            stopReason: "grade_fix_limit_reached",
+            extraRounds: 1,
+            ...(legacyGradeOverride
+              ? ({ gradeConfig: { runnerCommand: "python3 runner.py" } } as Record<string, unknown>)
+              : {}),
+          },
+        });
+        events.length = 0;
+        await runPipeline(init.runId, opts);
+        return events[0];
+      } finally {
+        fakeT3.stop();
+      }
+    };
+
+    expect(await runCase("legacy-override", true)).toMatch(/^grade:/u);
+    expect(await runCase("plain-extension", false)).toBe("fix:grade");
+  });
+
   test("real skills/full-send/scripts/gate end-to-end: ShellGateRecorder writes all 5 receipts and real gate merge executes and merges with fake gh", async () => {
     const caseDir = join(tmpDir, "real-gate-e2e");
     const bareRemote = join(caseDir, "origin.git");

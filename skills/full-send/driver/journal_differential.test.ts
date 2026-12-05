@@ -220,59 +220,6 @@ describe("Step 2: codec, typed journal events, and split reducer", () => {
     }
   });
 
-  test("an older journal's resume that carried --grade-* overrides still counts as a regrade request, not a limit-fix resume", () => {
-    const dir = mkdtempSync(join(tmpdir(), "fs-dl2-legacy-grade-resume-"));
-    try {
-      const jp = join(dir, "journal.jsonl");
-      const runId = "fs-dl2-legacy-grade-resume";
-      appendJournalEvent(jp, {
-        runId,
-        type: "run_created",
-        stage: "intake",
-        transitionId: `${runId}:init`,
-        payload: {
-          schemaVersion: JOURNAL_SCHEMA_VERSION,
-          pipelineMode: "full",
-          repoRoot: "/tmp/repo",
-          repoSlug: "BrettHamlin/tstack",
-          baseSha: "a".repeat(40),
-          requestPath: "/tmp/request.txt",
-          requestSha256: "e".repeat(64),
-          requestBytesLength: 1,
-        },
-      });
-      for (const [n, withGradeConfig] of [[1, true], [2, false]] as const) {
-        const stop = appendJournalEvent(jp, {
-          runId,
-          type: "run_stopped",
-          stage: "grade",
-          transitionId: `${runId}:stop:${n}`,
-          payload: { stopReason: "grade_fix_limit_reached", question: "Extend grade limit?" },
-        });
-        appendJournalEvent(jp, {
-          runId,
-          type: "stop_resumed",
-          stage: "grade",
-          transitionId: `${runId}:resume:${n}`,
-          payload: {
-            stopSeq: stop.seq,
-            stopReason: "grade_fix_limit_reached",
-            extraRounds: 1,
-            ...(withGradeConfig
-              ? ({ gradeConfig: { inputGen: "python3 /tmp/oracles/input-gen-wrapper.py" } } as Record<string, unknown>)
-              : {}),
-          },
-        });
-      }
-      const resumptions = replayJournal(jp).state.stopResumptions;
-      expect(resumptions.map((r) => r.legacyGradeConfig)).toEqual([true, undefined]);
-      // The grade check's limit-fix predicate (pipeline_stages/verify.ts) skips the legacy regrade resume only.
-      expect(resumptions.filter((r) => !r.legacyGradeConfig).map((r) => r.stopReason)).toEqual(["grade_fix_limit_reached"]);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
   test("JOURNAL_REDUCERS covers every JournalEventType exhaustively and replays all 52 event types cleanly at every prefix 1..N", () => {
     expect(Object.keys(JOURNAL_REDUCERS).sort()).toEqual([...JOURNAL_EVENT_TYPES].sort());
 
