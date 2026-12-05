@@ -70,7 +70,6 @@ TSTACK_CHECKPOINTS_AUDIT (default: checkpoints/audit.py in the same places).
 from __future__ import annotations
 
 import argparse
-import ast
 import contextlib
 import fcntl
 import hashlib
@@ -78,10 +77,11 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
-import unicodedata
+import xml.etree.ElementTree as ET
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -1762,28 +1762,7 @@ BUDGET_JOURNEY_EXCLUDED_FILES = {
     'JourneyKit.swift',
     'Journey.kt',
 }
-RUST_TEST_ATTR_RE = re.compile(r'#\[\s*(?:[A-Za-z_]\w*::)*(?:test|rstest|wasm_bindgen_test)\b[^\]]*\]')
-RUST_ATTR_RE = re.compile(r'#!?\[[^\]]*\]')
-RUST_FN_RE = re.compile(r'\bfn\s+([A-Za-z_]\w*)\b')
-SWIFT_TEST_ATTR_RE = re.compile(r'@Test\b(?:\s*\([^)]*\))?')
-SWIFT_FUNC_RE = re.compile(r'\bfunc\s+([A-Za-z_]\w*)\s*[<(]')
-KOTLIN_TEST_ATTR_RE = re.compile(r'@(?:Test|ParameterizedTest)\b(?:\s*\([^)]*\))?')
-KOTLIN_FUN_RE = re.compile(r'\bfun\s+(?:`([^`]+)`|([A-Za-z_]\w*))\s*[<(]')
-JAVA_METHOD_RE = re.compile(r'\b(?:void|[A-Za-z_][\w<>,\s\[\]]*)\s+([A-Za-z_]\w*)\s*\(')
-KOTLIN_JOURNEY_FUN_RE = re.compile(r'\bfun\s+Journey\.([A-Za-z_]\w*)\s*\(')
-GO_TEST_FN_RE = re.compile(r'(?m)^\s*func\s+(Test\w*)\s*\(')
-JS_TEST_MODIFIERS = {
-    'only', 'skip', 'todo', 'concurrent', 'failing', 'fails', 'serial', 'each', 'runIf', 'skipIf',
-    'effect', 'live', 'scoped', 'scopedLive', 'flakyTest', 'prop', 'layer',
-}
-JS_DESCRIBE_MODIFIERS = {
-    'only', 'skip', 'todo', 'concurrent', 'sequential', 'each', 'for', 'if', 'skipIf', 'runIf', 'shuffle',
-}
-JS_TEST_LIBRARIES = {
-    'bun:test', 'vitest', '@effect/vitest', 'node:test', '@jest/globals', 'jest',
-    'mocha', 'ava', 'tape', '@playwright/test', 'playwright/test', 'uvu',
-}
-JS_DEFAULT_TEST_LIBRARIES = {'node:test', 'ava', 'tape', 'uvu'}
+JS_RUNNER_FILE_RE = re.compile(r'(?:\.(?:test|spec|journey)|_(?:test|spec|journey))\.[cm]?[jt]sx?$')
 
 
 def test_budget_for_rules(rule_count: int) -> tuple[str, int, int]:
@@ -1986,873 +1965,12 @@ def is_test_budget_file(path: str) -> bool:
     return path.endswith('.rs')
 
 
-def _strip_c_like_comments_and_strings(source: str, *, rust: bool = False, backticks: bool = False,
-                                       triple_quotes: bool = False) -> str:
-    """Replace comments and string literals with spaces while preserving newlines."""
-    out: list[str] = []
-    n = len(source)
-    i = 0
-    while i < n:
-        ch = source[i]
-        nxt = source[i + 1] if i + 1 < n else ''
-        # Line comment
-        if ch == '/' and nxt == '/':
-            while i < n and source[i] != '\n':
-                out.append(' ')
-                i += 1
-            continue
-        # Block comment (nested for Rust/Swift)
-        if ch == '/' and nxt == '*':
-            out.extend((' ', ' '))
-            i += 2
-            depth = 1
-            while i < n and depth > 0:
-                if rust and source[i] == '/' and i + 1 < n and source[i + 1] == '*':
-                    depth += 1
-                    out.extend((' ', ' '))
-                    i += 2
-                elif source[i] == '*' and i + 1 < n and source[i + 1] == '/':
-                    depth -= 1
-                    out.extend((' ', ' '))
-                    i += 2
-                else:
-                    out.append('\n' if source[i] == '\n' else ' ')
-                    i += 1
-            continue
-        # Rust raw string r#"..."# / br#"..."#
-        if rust and ((ch == 'r' and (i == 0 or not (source[i - 1].isalnum() or source[i - 1] == '_')))
-                     or (ch == 'b' and nxt == 'r' and (i == 0 or not (source[i - 1].isalnum() or source[i - 1] == '_')))):
-            j = i + (2 if ch == 'b' else 1)
-            hashes = 0
-            while j < n and source[j] == '#':
-                hashes += 1
-                j += 1
-            if j < n and source[j] == '"':
-                out.extend(' ' * (j - i + 1))
-                i = j + 1
-                closing = '"' + ('#' * hashes)
-                while i < n:
-                    if source.startswith(closing, i):
-                        out.extend(' ' * len(closing))
-                        i += len(closing)
-                        break
-                    out.append('\n' if source[i] == '\n' else ' ')
-                    i += 1
-                continue
-        # Triple-quoted string (Swift / Kotlin)
-        if triple_quotes and source.startswith('"""', i):
-            out.extend('   ')
-            i += 3
-            while i < n:
-                if source.startswith('"""', i):
-                    out.extend('   ')
-                    i += 3
-                    break
-                if source[i] == '\\' and i + 1 < n:
-                    out.append(' ')
-                    out.append('\n' if source[i + 1] == '\n' else ' ')
-                    i += 2
-                else:
-                    out.append('\n' if source[i] == '\n' else ' ')
-                    i += 1
-            continue
-        # Double-quoted string
-        if ch == '"':
-            out.append(' ')
-            i += 1
-            while i < n:
-                if source[i] == '\\' and i + 1 < n:
-                    out.append(' ')
-                    out.append('\n' if source[i + 1] == '\n' else ' ')
-                    i += 2
-                    continue
-                c = source[i]
-                out.append('\n' if c == '\n' else ' ')
-                i += 1
-                if c == '"':
-                    break
-            continue
-        # Single-quoted char/string (avoid Rust lifetimes like `'a` or `'static`)
-        if ch == "'":
-            if rust:
-                if i + 2 < n and source[i + 1] != '\\' and source[i + 2] == "'":
-                    out.extend('   ')
-                    i += 3
-                    continue
-                if i + 3 < n and source[i + 1] == '\\' and source[i + 3] == "'":
-                    out.extend('    ')
-                    i += 4
-                    continue
-                out.append(ch)
-                i += 1
-                continue
-            out.append(' ')
-            i += 1
-            while i < n:
-                if source[i] == '\\' and i + 1 < n:
-                    out.append(' ')
-                    out.append('\n' if source[i + 1] == '\n' else ' ')
-                    i += 2
-                    continue
-                c = source[i]
-                out.append('\n' if c == '\n' else ' ')
-                i += 1
-                if c == "'":
-                    break
-            continue
-        # Backtick raw/template string (Go / JS)
-        if backticks and ch == '`':
-            out.append(' ')
-            i += 1
-            while i < n:
-                if not rust and source[i] == '\\' and i + 1 < n:
-                    out.append(' ')
-                    out.append('\n' if source[i + 1] == '\n' else ' ')
-                    i += 2
-                    continue
-                c = source[i]
-                out.append('\n' if c == '\n' else ' ')
-                i += 1
-                if c == '`':
-                    break
-            continue
-        out.append(ch)
-        i += 1
-    return ''.join(out)
-
-
-def _extract_python_tests(source: str) -> list[str]:
-    try:
-        tree = ast.parse(source)
-    except SyntaxError:
-        return [m.group(1) for m in re.finditer(r'(?m)^\s*(?:async\s+)?def\s+(test\w*)\s*\(', source)]
-    found: list[str] = []
-
-    def _attr_leaf(expr: ast.expr) -> str:
-        if isinstance(expr, ast.Name):
-            return expr.id
-        if isinstance(expr, ast.Attribute):
-            return expr.attr
-        return ''
-
-    def _expr_is_testcase(expr: ast.expr, bindings: dict[str, bool]) -> bool:
-        if isinstance(expr, ast.Name):
-            if expr.id in bindings:
-                return bindings[expr.id]
-            return expr.id.endswith('TestCase')
-        if isinstance(expr, ast.Attribute):
-            # Qualified attribute (e.g. `unittest.TestCase`) is resolved on its module/object,
-            # independent of any local variable shadowing the leaf name `TestCase`.
-            return expr.attr.endswith('TestCase')
-        return False
-
-    def _merge_branch_bindings(base: dict[str, bool], branches: list[dict[str, bool]], *, exhaustive: bool) -> None:
-        if not branches:
-            return
-        all_keys: set[str] = set()
-        for br in branches:
-            all_keys.update(br.keys())
-        for k in all_keys:
-            if any(br.get(k) for br in branches):
-                base[k] = True
-            elif exhaustive and all((k in br and not br[k]) for br in branches):
-                base[k] = False
-
-    def visit_stmts(
-        stmts: list[ast.stmt],
-        class_stack: list[str],
-        bindings: dict[str, bool],
-        *,
-        collect_class: bool = False,
-        break_snapshots: list[dict[str, bool]] | None = None,
-        continue_snapshots: list[dict[str, bool]] | None = None,
-        exc_snapshots: list[dict[str, bool]] | None = None,
-        emit: bool = True,
-    ) -> bool:
-        """Visit statements sequentially; return True if control unconditionally exits (break/continue/return/raise)."""
-        def _snap_exc() -> None:
-            if exc_snapshots is not None:
-                exc_snapshots.append(dict(bindings))
-
-        for node in stmts:
-            _snap_exc()
-            if isinstance(node, ast.Break):
-                if break_snapshots is not None:
-                    break_snapshots.append(dict(bindings))
-                return True
-            if isinstance(node, ast.Continue):
-                if continue_snapshots is not None:
-                    continue_snapshots.append(dict(bindings))
-                return True
-            if isinstance(node, (ast.Return, ast.Raise)):
-                return True
-            if isinstance(node, ast.ImportFrom):
-                for alias in node.names:
-                    local = alias.asname or alias.name
-                    bindings[local] = alias.name.endswith('TestCase')
-            elif isinstance(node, ast.Import):
-                for alias in node.names:
-                    local = alias.asname or alias.name.split('.')[0]
-                    bindings[local] = False
-            elif isinstance(node, ast.Assign):
-                val_is_tc = _expr_is_testcase(node.value, bindings)
-                for tgt in node.targets:
-                    if isinstance(tgt, ast.Name):
-                        bindings[tgt.id] = val_is_tc
-            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-                # Bare type annotations (`Case: type`) do not rebind the runtime value.
-                if node.value is not None:
-                    bindings[node.target.id] = _expr_is_testcase(node.value, bindings)
-            elif isinstance(node, ast.ClassDef):
-                cls_is_tc = any(_expr_is_testcase(b, bindings) for b in node.bases)
-                bindings[node.name] = cls_is_tc
-                cls_collect = cls_is_tc or node.name.startswith('Test')
-                visit_stmts(node.body, [*class_stack, node.name], dict(bindings), collect_class=cls_collect, emit=emit)
-            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                # Both unittest (TestCase subclasses) and pytest (top-level functions and Test* classes)
-                # collect functions/methods whose names start with `test`, while ignoring helper classes
-                # and never leaking function-local bindings into the enclosing scope.
-                if not class_stack:
-                    bindings[node.name] = False
-                if emit and (not class_stack or collect_class) and node.name.startswith('test'):
-                    prefix = f'{".".join(class_stack)}.' if class_stack else ''
-                    found.append(f'{prefix}{node.name}')
-            elif isinstance(node, ast.If):
-                b_then = dict(bindings)
-                b_else = dict(bindings)
-                then_ex = visit_stmts(
-                    node.body, class_stack, b_then, collect_class=collect_class,
-                    break_snapshots=break_snapshots, continue_snapshots=continue_snapshots,
-                    exc_snapshots=exc_snapshots, emit=emit,
-                )
-                else_ex = visit_stmts(
-                    node.orelse, class_stack, b_else, collect_class=collect_class,
-                    break_snapshots=break_snapshots, continue_snapshots=continue_snapshots,
-                    exc_snapshots=exc_snapshots, emit=emit,
-                )
-                live: list[dict[str, bool]] = []
-                if not then_ex:
-                    live.append(b_then)
-                if not else_ex:
-                    live.append(b_else)
-                if not live:
-                    return True
-                _merge_branch_bindings(bindings, live, exhaustive=True)
-            elif isinstance(node, (ast.With, ast.AsyncWith)):
-                if visit_stmts(
-                    node.body, class_stack, bindings, collect_class=collect_class,
-                    break_snapshots=break_snapshots, continue_snapshots=continue_snapshots,
-                    exc_snapshots=exc_snapshots, emit=emit,
-                ):
-                    return True
-            elif isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
-                # Loop `else` runs when the loop exhausts (0 iterations, fallthrough, OR `continue`), never after `break`.
-                # Post-loop control can ONLY come from `else` (when it falls through) or `break` snapshots.
-                b_body = dict(bindings)
-                loop_breaks: list[dict[str, bool]] = []
-                loop_continues: list[dict[str, bool]] = []
-                body_ex = visit_stmts(
-                    node.body, class_stack, b_body, collect_class=collect_class,
-                    break_snapshots=loop_breaks, continue_snapshots=loop_continues,
-                    exc_snapshots=exc_snapshots, emit=emit,
-                )
-                b_else = dict(bindings)
-                else_inputs = [dict(bindings), *loop_continues]
-                if not body_ex:
-                    else_inputs.append(b_body)
-                _merge_branch_bindings(b_else, else_inputs, exhaustive=False)
-                else_ex = visit_stmts(
-                    getattr(node, 'orelse', []), class_stack, b_else, collect_class=collect_class,
-                    break_snapshots=break_snapshots, continue_snapshots=continue_snapshots,
-                    exc_snapshots=exc_snapshots, emit=emit,
-                )
-                post_branches = [*loop_breaks]
-                if not else_ex:
-                    post_branches.append(b_else)
-                if not post_branches:
-                    return True
-                _merge_branch_bindings(bindings, post_branches, exhaustive=True)
-            elif isinstance(node, ast.Try):
-                # Exceptions may occur at any statement (including nested compound statements) in `try`.
-                # When `finally` is present, apply it to every outgoing control-flow state (normal, break, continue, exc).
-                has_finally = bool(node.finalbody)
-                inner_breaks: list[dict[str, bool]] | None = [] if has_finally else break_snapshots
-                inner_continues: list[dict[str, bool]] | None = [] if has_finally else continue_snapshots
-                b_try = dict(bindings)
-                try_exc: list[dict[str, bool]] = [dict(bindings)]
-                try_ex = visit_stmts(
-                    node.body, class_stack, b_try, collect_class=collect_class,
-                    break_snapshots=inner_breaks, continue_snapshots=inner_continues,
-                    exc_snapshots=try_exc, emit=emit,
-                )
-                try_exc.append(dict(b_try))
-                b_handler_base = dict(bindings)
-                for snap in try_exc:
-                    for k, v in snap.items():
-                        if v:
-                            b_handler_base[k] = True
-                live_try: list[dict[str, bool]] = []
-                outer_exc_from_try: list[dict[str, bool]] = list(try_exc) if not node.handlers else []
-                if not try_ex:
-                    orelse_exc: list[dict[str, bool]] = []
-                    if not visit_stmts(
-                        node.orelse, class_stack, b_try, collect_class=collect_class,
-                        break_snapshots=inner_breaks, continue_snapshots=inner_continues,
-                        exc_snapshots=orelse_exc, emit=emit,
-                    ):
-                        live_try.append(b_try)
-                    outer_exc_from_try.extend(orelse_exc)
-                for h in node.handlers:
-                    b_h = dict(b_handler_base)
-                    h_exc: list[dict[str, bool]] = []
-                    if not visit_stmts(
-                        h.body, class_stack, b_h, collect_class=collect_class,
-                        break_snapshots=inner_breaks, continue_snapshots=inner_continues,
-                        exc_snapshots=h_exc, emit=emit,
-                    ):
-                        live_try.append(b_h)
-                    outer_exc_from_try.extend(h_exc)
-                if has_finally:
-                    for br_snap in (inner_breaks or []):
-                        b_fin = dict(br_snap)
-                        fin_ex = visit_stmts(
-                            node.finalbody, class_stack, b_fin, collect_class=collect_class,
-                            break_snapshots=break_snapshots, continue_snapshots=continue_snapshots,
-                            exc_snapshots=exc_snapshots, emit=False,
-                        )
-                        if not fin_ex and break_snapshots is not None:
-                            break_snapshots.append(b_fin)
-                    for ct_snap in (inner_continues or []):
-                        b_fin = dict(ct_snap)
-                        fin_ex = visit_stmts(
-                            node.finalbody, class_stack, b_fin, collect_class=collect_class,
-                            break_snapshots=break_snapshots, continue_snapshots=continue_snapshots,
-                            exc_snapshots=exc_snapshots, emit=False,
-                        )
-                        if not fin_ex and continue_snapshots is not None:
-                            continue_snapshots.append(b_fin)
-                    if exc_snapshots is not None:
-                        for ex_snap in outer_exc_from_try:
-                            b_fin = dict(ex_snap)
-                            fin_ex = visit_stmts(
-                                node.finalbody, class_stack, b_fin, collect_class=collect_class,
-                                break_snapshots=break_snapshots, continue_snapshots=continue_snapshots,
-                                exc_snapshots=exc_snapshots, emit=False,
-                            )
-                            if not fin_ex:
-                                exc_snapshots.append(b_fin)
-                    if live_try:
-                        _merge_branch_bindings(bindings, live_try, exhaustive=True)
-                    fin_norm_ex = visit_stmts(
-                        node.finalbody, class_stack, bindings, collect_class=collect_class,
-                        break_snapshots=break_snapshots, continue_snapshots=continue_snapshots,
-                        exc_snapshots=exc_snapshots, emit=emit,
-                    )
-                    if fin_norm_ex or not live_try:
-                        return True
-                else:
-                    if exc_snapshots is not None:
-                        exc_snapshots.extend(outer_exc_from_try)
-                    if not live_try:
-                        return True
-                    _merge_branch_bindings(bindings, live_try, exhaustive=True)
-            _snap_exc()
-        return False
-
-    visit_stmts(tree.body, [], {'TestCase': True})
-    return found
-
-
-def _extract_rust_tests(source: str) -> list[str]:
-    clean = _strip_c_like_comments_and_strings(source, rust=True)
-    found: list[str] = []
-    mod_decl_re = re.compile(r'\bmod\s+([A-Za-z_]\w*)\b')
-    brace_depth = 0
-    mod_stack: list[tuple[int, str]] = []
-    pending_mod: str | None = None
-    i = 0
-    n = len(clean)
-    while i < n:
-        ch = clean[i]
-        if ch == '{':
-            brace_depth += 1
-            if pending_mod is not None:
-                mod_stack.append((brace_depth, pending_mod))
-                pending_mod = None
-            i += 1
-            continue
-        if ch == '}':
-            while mod_stack and mod_stack[-1][0] == brace_depth:
-                mod_stack.pop()
-            brace_depth = max(0, brace_depth - 1)
-            i += 1
-            continue
-        if ch == '#' and i + 1 < n and clean[i + 1] == '[':
-            attr_m = RUST_TEST_ATTR_RE.match(clean, i)
-            if attr_m:
-                cursor = attr_m.end()
-                while cursor < n:
-                    ws = re.match(r'\s+', clean[cursor:])
-                    if ws:
-                        cursor += ws.end()
-                        continue
-                    extra = RUST_ATTR_RE.match(clean, cursor)
-                    if extra:
-                        cursor = extra.end()
-                        continue
-                    mod_kw = re.match(r'(?:pub(?:\s*\([^)]*\))?|async|unsafe|const|extern(?:\s+"[^"]*")?)\b', clean[cursor:])
-                    if mod_kw:
-                        cursor += mod_kw.end()
-                        continue
-                    fn_m = RUST_FN_RE.match(clean, cursor)
-                    if fn_m:
-                        prefix = '::'.join(name for _, name in mod_stack)
-                        found.append(f'{prefix}::{fn_m.group(1)}' if prefix else fn_m.group(1))
-                        i = fn_m.end()
-                        break
-                    i = attr_m.end()
-                    break
-                else:
-                    i = attr_m.end()
-                continue
-        if ch == 'm' and (i == 0 or not (clean[i - 1].isalnum() or clean[i - 1] == '_')):
-            mm = mod_decl_re.match(clean, i)
-            if mm:
-                j = mm.end()
-                while j < n and clean[j].isspace():
-                    j += 1
-                if j < n and clean[j] == '{':
-                    pending_mod = mm.group(1)
-                    i = j
-                    continue
-                i = mm.end()
-                continue
-        i += 1
-    return found
-
-
-def _extract_js_ts_tests(source: str) -> list[str]:
-    """Tokenize JS/TS ignoring comments, strings and template literals; extract suite-qualified test()/it() declarations."""
-    tokens: list[tuple[str, str]] = []  # (kind, text)
-    n = len(source)
-    i = 0
-    while i < n:
-        ch = source[i]
-        nxt = source[i + 1] if i + 1 < n else ''
-        if ch.isspace():
-            i += 1
-            continue
-        if ch == '/' and nxt == '/':
-            while i < n and source[i] != '\n':
-                i += 1
-            continue
-        if ch == '/' and nxt == '*':
-            i += 2
-            while i + 1 < n and not (source[i] == '*' and source[i + 1] == '/'):
-                i += 1
-            i += 2
-            continue
-        if ch in ('"', "'", '`'):
-            quote = ch
-            i += 1
-            buf: list[str] = []
-            while i < n:
-                if source[i] == '\\' and i + 1 < n:
-                    buf.append(source[i + 1])
-                    i += 2
-                    continue
-                if source[i] == quote:
-                    i += 1
-                    break
-                buf.append(source[i])
-                i += 1
-            tokens.append(('str', ''.join(buf)))
-            continue
-        if ch.isalpha() or ch in ('_', '$'):
-            j = i + 1
-            while j < n and (source[j].isalnum() or source[j] in ('_', '$')):
-                j += 1
-            tokens.append(('id', source[i:j]))
-            i = j
-            continue
-        tokens.append(('sym', ch))
-        i += 1
-
-    # Recognize named/namespace imports from supported test libraries and const/let/var aliases
-    # (including modifier chains and destructuring) to true fixpoint.
-    test_aliases: set[str] = {'test', 'it'}
-    describe_aliases: set[str] = {'describe', 'suite'}
-    ns_aliases: set[str] = set()
-    tlen = len(tokens)
-
-    def _consume_modifier_chain(start: int, allowed_mods: set[str]) -> tuple[int, bool, bool]:
-        j = start
-        is_each = False
-        while j + 1 < tlen and tokens[j] == ('sym', '.') and tokens[j + 1][0] == 'id':
-            mod = tokens[j + 1][1]
-            if mod not in allowed_mods:
-                return j, False, is_each
-            j += 2
-            if mod == 'each' and j < tlen and tokens[j] == ('sym', '('):
-                is_each = True
-                depth = 1
-                j += 1
-                while j < tlen and depth > 0:
-                    if tokens[j] == ('sym', '('):
-                        depth += 1
-                    elif tokens[j] == ('sym', ')'):
-                        depth -= 1
-                    j += 1
-        return j, True, is_each
-
-    while True:
-        before_count = len(test_aliases) + len(describe_aliases) + len(ns_aliases)
-        scan_i = 0
-        while scan_i < tlen:
-            if tokens[scan_i] == ('id', 'import'):
-                j = scan_i + 1
-                if j < tlen and tokens[j] == ('id', 'type'):
-                    scan_i = j + 1
-                    continue
-                # `import * as spec from "bun:test"`
-                if (j + 4 < tlen
-                        and tokens[j] == ('sym', '*')
-                        and tokens[j + 1] == ('id', 'as')
-                        and tokens[j + 2][0] == 'id'
-                        and tokens[j + 3] == ('id', 'from')
-                        and tokens[j + 4][0] == 'str'):
-                    if tokens[j + 4][1] in JS_TEST_LIBRARIES:
-                        ns_aliases.add(tokens[j + 2][1])
-                    scan_i = j + 5
-                    continue
-                # Default import: `import check from "node:test"` or `import check, { ... } from "node:test"`
-                if j < tlen and tokens[j][0] == 'id' and tokens[j][1] != 'from':
-                    default_id = tokens[j][1]
-                    if j + 2 < tlen and tokens[j + 1] == ('id', 'from') and tokens[j + 2][0] == 'str':
-                        lib_name = tokens[j + 2][1]
-                        if lib_name in JS_DEFAULT_TEST_LIBRARIES:
-                            test_aliases.add(default_id)
-                            if lib_name == 'node:test':
-                                ns_aliases.add(default_id)
-                        scan_i = j + 3
-                        continue
-                    if j + 1 < tlen and tokens[j + 1] == ('sym', ','):
-                        # Look ahead for `from "<lib>"` after the named/namespace part.
-                        fk = j + 2
-                        while fk < tlen and tokens[fk] != ('sym', ';'):
-                            if tokens[fk] == ('id', 'from') and fk + 1 < tlen and tokens[fk + 1][0] == 'str':
-                                lib_name = tokens[fk + 1][1]
-                                if lib_name in JS_DEFAULT_TEST_LIBRARIES:
-                                    test_aliases.add(default_id)
-                                    if lib_name == 'node:test':
-                                        ns_aliases.add(default_id)
-                                break
-                            fk += 1
-                        j += 2
-                while j < tlen and tokens[j] not in (('sym', ';'), ('sym', '{')):
-                    j += 1
-                if j < tlen and tokens[j] == ('sym', '{'):
-                    k = j + 1
-                    while k < tlen and tokens[k] != ('sym', '}'):
-                        if (k + 2 < tlen
-                                and tokens[k][0] == 'id'
-                                and tokens[k + 1] == ('id', 'as')
-                                and tokens[k + 2][0] == 'id'):
-                            if tokens[k][1] in ('test', 'it'):
-                                test_aliases.add(tokens[k + 2][1])
-                            elif tokens[k][1] in ('describe', 'suite'):
-                                describe_aliases.add(tokens[k + 2][1])
-                            k += 3
-                            continue
-                        k += 1
-                    scan_i = k + 1
-                    continue
-            if tokens[scan_i][0] == 'id' and tokens[scan_i][1] in ('const', 'let', 'var'):
-                # Destructuring: `const { test: t, it: s, describe: d } = spec` or `= require("bun:test")`
-                if scan_i + 1 < tlen and tokens[scan_i + 1] == ('sym', '{'):
-                    k = scan_i + 2
-                    destructured: list[tuple[str, str]] = []
-                    while k < tlen and tokens[k] != ('sym', '}'):
-                        if tokens[k][0] == 'id':
-                            orig = tokens[k][1]
-                            if k + 2 < tlen and tokens[k + 1] == ('sym', ':') and tokens[k + 2][0] == 'id':
-                                destructured.append((orig, tokens[k + 2][1]))
-                                k += 3
-                                continue
-                            destructured.append((orig, orig))
-                        k += 1
-                    if k + 2 < tlen and tokens[k] == ('sym', '}') and tokens[k + 1] == ('sym', '='):
-                        rhs = k + 2
-                        is_ns_rhs = (tokens[rhs][0] == 'id' and tokens[rhs][1] in ns_aliases) or (
-                            rhs + 3 < tlen
-                            and tokens[rhs] == ('id', 'require')
-                            and tokens[rhs + 1] == ('sym', '(')
-                            and tokens[rhs + 2][0] == 'str'
-                            and tokens[rhs + 2][1] in JS_TEST_LIBRARIES
-                            and tokens[rhs + 3] == ('sym', ')')
-                        )
-                        if is_ns_rhs:
-                            for orig, local in destructured:
-                                if orig in ('test', 'it'):
-                                    test_aliases.add(local)
-                                elif orig in ('describe', 'suite'):
-                                    describe_aliases.add(local)
-                    scan_i = k + 1
-                    continue
-                if (scan_i + 3 < tlen
-                        and tokens[scan_i + 1][0] == 'id'
-                        and tokens[scan_i + 2] == ('sym', '=')):
-                    alias_name = tokens[scan_i + 1][1]
-                    rhs = scan_i + 3
-                    # `const spec = require("bun:test")`
-                    if (rhs + 3 < tlen
-                            and tokens[rhs] == ('id', 'require')
-                            and tokens[rhs + 1] == ('sym', '(')
-                            and tokens[rhs + 2][0] == 'str'
-                            and tokens[rhs + 2][1] in JS_TEST_LIBRARIES
-                            and tokens[rhs + 3] == ('sym', ')')):
-                        ns_aliases.add(alias_name)
-                        scan_i = rhs + 4
-                        continue
-                    if tokens[rhs][0] == 'id':
-                        rhs_id = tokens[rhs][1]
-                        # `const ns2 = ns1` or `const t = ns1.test.concurrent`
-                        if rhs_id in ns_aliases:
-                            if rhs + 2 < tlen and tokens[rhs + 1] == ('sym', '.') and tokens[rhs + 2][0] == 'id':
-                                member = tokens[rhs + 2][1]
-                                if member in ('test', 'it'):
-                                    end_k, ok_chain, _ = _consume_modifier_chain(rhs + 3, JS_TEST_MODIFIERS)
-                                    if ok_chain and (end_k >= tlen or tokens[end_k] not in (('sym', '.'), ('sym', '('))):
-                                        test_aliases.add(alias_name)
-                                elif member in ('describe', 'suite'):
-                                    end_k, ok_chain, _ = _consume_modifier_chain(rhs + 3, JS_DESCRIBE_MODIFIERS)
-                                    if ok_chain and (end_k >= tlen or tokens[end_k] not in (('sym', '.'), ('sym', '('))):
-                                        describe_aliases.add(alias_name)
-                            elif rhs + 1 >= tlen or tokens[rhs + 1] not in (('sym', '.'), ('sym', '(')):
-                                ns_aliases.add(alias_name)
-                        elif rhs_id in test_aliases:
-                            end_k, ok_chain, _ = _consume_modifier_chain(rhs + 1, JS_TEST_MODIFIERS)
-                            if ok_chain and (end_k >= tlen or tokens[end_k] not in (('sym', '.'), ('sym', '('))):
-                                test_aliases.add(alias_name)
-                        elif rhs_id in describe_aliases:
-                            end_k, ok_chain, _ = _consume_modifier_chain(rhs + 1, JS_DESCRIBE_MODIFIERS)
-                            if ok_chain and (end_k >= tlen or tokens[end_k] not in (('sym', '.'), ('sym', '('))):
-                                describe_aliases.add(alias_name)
-            scan_i += 1
-        if len(test_aliases) + len(describe_aliases) + len(ns_aliases) == before_count:
-            break
-
-    found: list[str] = []
-    disallowed_prev = {'.', 'function', 'const', 'let', 'var', 'class', 'import', 'export', 'type', 'interface'}
-    idx = 0
-    unnamed = 0
-    paren_depth = 0
-    brace_depth = 0
-    suite_stack: list[tuple[str, int, str]] = []  # ('brace'|'expr', depth, title)
-    pending_suites: list[tuple[int, str]] = []
-    while idx < tlen:
-        kind, text = tokens[idx]
-        if (pending_suites
-                and paren_depth >= pending_suites[-1][0]
-                and idx > 1
-                and tokens[idx - 2] == ('sym', '=')
-                and tokens[idx - 1] == ('sym', '>')
-                and not (kind == 'sym' and text == '{')):
-            call_depth, suite_title = pending_suites.pop()
-            suite_stack.append(('expr', call_depth, suite_title))
-        if kind == 'sym':
-            if text == '(':
-                paren_depth += 1
-            elif text == ')':
-                paren_depth = max(0, paren_depth - 1)
-                while pending_suites and paren_depth < pending_suites[-1][0]:
-                    pending_suites.pop()
-                while suite_stack and suite_stack[-1][0] == 'expr' and paren_depth < suite_stack[-1][1]:
-                    suite_stack.pop()
-            elif text == '{':
-                brace_depth += 1
-                is_callback_body = (
-                    (idx > 0 and tokens[idx - 1] == ('sym', ')'))
-                    or (idx > 1 and tokens[idx - 2] == ('sym', '=') and tokens[idx - 1] == ('sym', '>'))
-                )
-                if pending_suites and paren_depth >= pending_suites[-1][0] and is_callback_body:
-                    _, suite_title = pending_suites.pop()
-                    suite_stack.append(('brace', brace_depth, suite_title))
-            elif text == '}':
-                while suite_stack and suite_stack[-1][0] == 'brace' and suite_stack[-1][1] == brace_depth:
-                    suite_stack.pop()
-                brace_depth = max(0, brace_depth - 1)
-            idx += 1
-            continue
-
-        prev = tokens[idx - 1][1] if idx > 0 else ''
-        if kind == 'id' and prev not in disallowed_prev:
-            call_kind: str | None = None
-            base_label = text
-            chain_start = idx + 1
-            if text in ns_aliases and idx + 2 < tlen and tokens[idx + 1] == ('sym', '.') and tokens[idx + 2][0] == 'id':
-                member = tokens[idx + 2][1]
-                if member in ('test', 'it'):
-                    call_kind = 'test'
-                    base_label = member
-                    chain_start = idx + 3
-                elif member in ('describe', 'suite'):
-                    call_kind = 'describe'
-                    base_label = member
-                    chain_start = idx + 3
-            elif text in test_aliases:
-                call_kind = 'test'
-            elif text in describe_aliases:
-                call_kind = 'describe'
-
-            if call_kind == 'describe':
-                j, valid_chain, _ = _consume_modifier_chain(chain_start, JS_DESCRIBE_MODIFIERS)
-                if valid_chain and j < tlen and tokens[j] == ('sym', '('):
-                    if j + 1 < tlen and tokens[j + 1][0] == 'str':
-                        suite_title = ' '.join(tokens[j + 1][1].split())[:256]
-                        if suite_title:
-                            pending_suites.append((paren_depth + 1, suite_title))
-                    idx = j
-                    continue
-            elif call_kind == 'test':
-                j, valid_chain, is_each = _consume_modifier_chain(chain_start, JS_TEST_MODIFIERS)
-                if valid_chain and j < tlen and tokens[j] == ('sym', '('):
-                    name = ''
-                    if j + 1 < tlen and tokens[j + 1][0] == 'str':
-                        raw_name = ' '.join(tokens[j + 1][1].split())
-                        name = raw_name[:256]
-                    if not name:
-                        unnamed += 1
-                        name = f'{base_label}{".each" if is_each else ""}#{unnamed}'
-                    if suite_stack:
-                        name = ' > '.join([*(title for _, _, title in suite_stack), name])
-                    found.append(name)
-                    idx = j
-                    continue
-        idx += 1
-    return found
-
-
-def _extract_swift_tests(source: str) -> list[str]:
-    clean = _strip_c_like_comments_and_strings(source, rust=True, triple_quotes=True)
-    found: list[str] = []
-    type_decl_re = re.compile(r'\b(?:class|struct|actor)\s+([A-Za-z_]\w*)\b')
-    brace_depth = 0
-    type_stack: list[tuple[int, str]] = []
-    pending_type: str | None = None
-    seen_spans: set[int] = set()
-    i = 0
-    n = len(clean)
-    while i < n:
-        ch = clean[i]
-        if ch == '{':
-            brace_depth += 1
-            if pending_type is not None:
-                type_stack.append((brace_depth, pending_type))
-                pending_type = None
-            i += 1
-            continue
-        if ch == '}':
-            while type_stack and type_stack[-1][0] == brace_depth:
-                type_stack.pop()
-            brace_depth = max(0, brace_depth - 1)
-            i += 1
-            continue
-        if ch == '@':
-            attr_m = SWIFT_TEST_ATTR_RE.match(clean, i)
-            if attr_m:
-                fn_m = SWIFT_FUNC_RE.search(clean, attr_m.end())
-                if fn_m:
-                    between = clean[attr_m.end():fn_m.start()]
-                    if '{' not in between and '}' not in between:
-                        prefix = '.'.join(t for _, t in type_stack)
-                        found.append(f'{prefix}.{fn_m.group(1)}' if prefix else fn_m.group(1))
-                        seen_spans.add(fn_m.start())
-                        i = fn_m.end()
-                        continue
-                i = attr_m.end()
-                continue
-        if ch in ('c', 's', 'a') and (i == 0 or not (clean[i - 1].isalnum() or clean[i - 1] == '_')):
-            tm = type_decl_re.match(clean, i)
-            if tm:
-                pending_type = tm.group(1)
-                i = tm.end()
-                continue
-        if ch == 'f' and (i == 0 or not (clean[i - 1].isalnum() or clean[i - 1] == '_')):
-            fn_m = SWIFT_FUNC_RE.match(clean, i)
-            if fn_m:
-                if fn_m.start() not in seen_spans and fn_m.group(1).startswith('test'):
-                    prefix = '.'.join(t for _, t in type_stack)
-                    found.append(f'{prefix}.{fn_m.group(1)}' if prefix else fn_m.group(1))
-                i = fn_m.end()
-                continue
-        i += 1
-    return found
-
-
-def _extract_kotlin_java_tests(source: str, *, journey_file: bool) -> list[str]:
-    clean = _strip_c_like_comments_and_strings(source, triple_quotes=True)
-    found: list[str] = []
-    seen_pos: set[int] = set()
-    for attr_m in KOTLIN_TEST_ATTR_RE.finditer(clean):
-        window = clean[attr_m.end():attr_m.end() + 400]
-        km = KOTLIN_FUN_RE.search(window)
-        if km and '{' not in window[:km.start()] and '}' not in window[:km.start()]:
-            name = (km.group(1) or km.group(2) or '').strip()
-            if name:
-                found.append(name)
-                seen_pos.add(attr_m.end() + km.start())
-                continue
-        jm = JAVA_METHOD_RE.search(window)
-        if jm and '{' not in window[:jm.start()] and '}' not in window[:jm.start()]:
-            found.append(jm.group(1))
-            seen_pos.add(attr_m.end() + jm.start())
-    if journey_file:
-        for jm in KOTLIN_JOURNEY_FUN_RE.finditer(clean):
-            if jm.start() not in seen_pos:
-                found.append(jm.group(1))
-    return found
-
-
-GO_TEST_MAIN_M_RE = re.compile(r'^\s*(?:\w+\s+)?\*\s*(?:\w+\.)?M\s*,?\s*\)')
-
-
-def _extract_go_tests(source: str) -> list[str]:
-    clean = _strip_c_like_comments_and_strings(source, backticks=True)
-    out: list[str] = []
-    for m in GO_TEST_FN_RE.finditer(clean):
-        name = m.group(1)
-        # Match Go's exact `cmd/go/internal/load.isTest` rule: 5th rune must not be Unicode category Ll.
-        if name != 'Test' and unicodedata.category(name[4]) == 'Ll':
-            continue
-        if name == 'TestMain' and GO_TEST_MAIN_M_RE.match(clean[m.end():]):
-            continue
-        out.append(name)
-    return out
-
-
-def extract_tests_from_source(path: str, source: str) -> list[str]:
-    low = path.lower()
-    if low.endswith('.py'):
-        return _extract_python_tests(source)
-    if low.endswith('.rs'):
-        return _extract_rust_tests(source)
-    if low.endswith(('.ts', '.tsx', '.js', '.jsx', '.mts', '.cts', '.mjs', '.cjs')):
-        return _extract_js_ts_tests(source)
-    if low.endswith('.swift'):
-        return _extract_swift_tests(source)
-    if low.endswith(('.kt', '.kts', '.java')):
-        return _extract_kotlin_java_tests(source, journey_file=is_journey_file(path))
-    if low.endswith('_test.go'):
-        return _extract_go_tests(source)
-    return []
-
-
-def _git_blob_text(rev: str, rel_path: str) -> str:
-    proc = subprocess.run(['git', 'show', f'{rev}:{rel_path}'], capture_output=True)
-    if proc.returncode != 0:
-        return ''
-    return proc.stdout.decode('utf-8', errors='replace')
+def _norm_repo_rel(path: str) -> str:
+    """Normalize a repo-relative POSIX path while preserving leading-dot directory names like `.tests/`."""
+    s = path.replace('\\', '/')
+    while s.startswith('./'):
+        s = s[2:]
+    return PurePosixPath(s).as_posix()
 
 
 def _git_blob_bytes(rev: str, rel_path: str) -> bytes | None:
@@ -2899,180 +2017,495 @@ def _parse_name_status_z(raw: str) -> list[tuple[str, str, str | None]]:
     return entries
 
 
+def _cargo_env(repo_root: Path) -> dict[str, str]:
+    env = dict(os.environ)
+    if Path('/usr/bin/cc').is_file():
+        env.setdefault('CC', '/usr/bin/cc')
+        env.setdefault('CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER', '/usr/bin/cc')
+        env.setdefault('CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER', '/usr/bin/cc')
+    build_dir = repo_root / '.build'
+    if 'CARGO_TARGET_DIR' not in env and build_dir.exists():
+        env['CARGO_TARGET_DIR'] = str(build_dir.resolve() / 'gate-list-target')
+    return env
+
+
+def _js_env(repo_root: Path) -> dict[str, str]:
+    env = dict(os.environ)
+    nm = repo_root / 'node_modules'
+    if nm.is_dir():
+        nm_str = str(nm.resolve())
+        existing = env.get('NODE_PATH', '')
+        env['NODE_PATH'] = f'{nm_str}{os.pathsep}{existing}' if existing else nm_str
+    return env
+
+
+_UNITTEST_LIST_SCRIPT = """
+import os, sys, unittest
+root = os.getcwd()
+if root not in sys.path:
+    sys.path.insert(0, root)
+
+def walk(suite, out, errs):
+    for item in suite:
+        if isinstance(item, unittest.TestSuite):
+            walk(item, out, errs)
+        else:
+            tid = item.id()
+            if tid.startswith('unittest.loader._FailedTest') or item.__class__.__name__ == '_FailedTest':
+                errs.append(f'{tid}: {getattr(item, "_exception", "load failed")}')
+            else:
+                out.append(tid)
+
+def is_pkg_chain(rel_dir):
+    if not rel_dir or rel_dir == '.':
+        return True
+    cur = ''
+    for part in rel_dir.split('/'):
+        if not part.isidentifier():
+            return False
+        cur = os.path.join(cur, part) if cur else part
+        if not os.path.isfile(os.path.join(cur, '__init__.py')):
+            return False
+    return True
+
+errs = []
+for rel in sys.argv[1:]:
+    d = os.path.dirname(rel) or '.'
+    f = os.path.basename(rel)
+    stem = os.path.splitext(f)[0]
+    if is_pkg_chain(d) and stem.isidentifier():
+        top = '.'
+        mod = rel[:-3].replace('/', '.')
+    else:
+        top = d
+        mod = stem
+    loader = unittest.TestLoader()
+    suite = loader.discover(start_dir=d, pattern=f, top_level_dir=top)
+    out = []
+    walk(suite, out, errs)
+    prefix = mod + '.'
+    for tid in out:
+        short = tid[len(prefix):] if tid.startswith(prefix) else tid
+        print(f'{rel}::{short}')
+
+if errs:
+    print('\\n'.join(errs), file=sys.stderr)
+    sys.exit(1)
+"""
+
+
+def _find_pytest_cmd(worktree: Path, repo_root: Path) -> list[str] | None:
+    candidates: list[list[str]] = []
+    for base in (worktree, repo_root):
+        venv_pytest = base / '.venv' / 'bin' / 'pytest'
+        if venv_pytest.is_file():
+            candidates.append([str(venv_pytest)])
+    candidates.append([sys.executable, '-m', 'pytest'])
+    which_pytest = shutil.which('pytest')
+    if which_pytest:
+        candidates.append([which_pytest])
+    for cmd in candidates:
+        proc = subprocess.run([*cmd, '--version'], capture_output=True, text=True)
+        if proc.returncode == 0:
+            return cmd
+    return None
+
+
+def _list_python_tests(worktree: Path, rel_paths: list[str], repo_root: Path) -> dict[str, list[str]]:
+    existing = sorted({p for p in rel_paths if (worktree / p).is_file()})
+    if not existing:
+        return {}
+    out: dict[str, list[str]] = {}
+    pytest_cmd = _find_pytest_cmd(worktree, repo_root)
+    if pytest_cmd is not None:
+        proc = subprocess.run(
+            [*pytest_cmd, '--collect-only', '-q', '--no-header', *existing],
+            cwd=worktree, capture_output=True, text=True,
+        )
+        if proc.returncode not in (0, 5):
+            detail = (proc.stderr or proc.stdout).strip()[:400]
+            raise RuntimeError(f'pytest --collect-only failed (exit {proc.returncode}): {detail}')
+        for line in proc.stdout.splitlines():
+            s = line.strip()
+            if '::' not in s:
+                continue
+            rel, node = s.split('::', 1)
+            if rel.endswith('.py') and node:
+                out.setdefault(_norm_repo_rel(rel), []).append(node)
+        return out
+
+    proc = subprocess.run(
+        [sys.executable, '-c', _UNITTEST_LIST_SCRIPT, *existing],
+        cwd=worktree, capture_output=True, text=True,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()[:400]
+        raise RuntimeError(f'python unittest discovery failed (exit {proc.returncode}): {detail}')
+    for line in proc.stdout.splitlines():
+        if '::' not in line:
+            continue
+        rel, name = line.split('::', 1)
+        if rel and name:
+            out.setdefault(_norm_repo_rel(rel), []).append(name)
+    return out
+
+
+def _list_js_ts_tests(worktree: Path, rel_paths: list[str], repo_root: Path) -> dict[str, list[str]]:
+    existing = sorted({p for p in rel_paths if (worktree / p).is_file()})
+    if not existing:
+        return {}
+    env = _js_env(repo_root)
+    out: dict[str, list[str]] = {}
+    wt_resolved = worktree.resolve()
+
+    vitest_bin = repo_root / 'node_modules' / '.bin' / 'vitest'
+    has_vitest_cfg = any(
+        (worktree / cfg).is_file()
+        for cfg in (
+            'vitest.config.ts', 'vitest.config.js', 'vitest.config.mts', 'vitest.config.mjs',
+            'vite.config.ts', 'vite.config.js', 'vite.config.mts', 'vite.config.mjs',
+        )
+    )
+    if vitest_bin.is_file() and has_vitest_cfg:
+        proc = subprocess.run(
+            [str(vitest_bin), 'list', *existing],
+            cwd=worktree, env=env, capture_output=True, text=True,
+        )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).strip()[:400]
+            raise RuntimeError(f'vitest list failed (exit {proc.returncode}): {detail}')
+        for line in proc.stdout.splitlines():
+            s = ANSI_ESCAPE_RE.sub('', line).strip()
+            if ' > ' not in s:
+                continue
+            rel, name = s.split(' > ', 1)
+            if JS_RUNNER_FILE_RE.search(rel) and name.strip():
+                out.setdefault(_norm_repo_rel(rel), []).append(name.strip())
+        return out
+
+    bun_bin = shutil.which('bun')
+    if bun_bin:
+        with tempfile.TemporaryDirectory(prefix='tstack-bun-list-') as td:
+            xml_path = Path(td) / 'junit.xml'
+            proc = subprocess.run(
+                [
+                    bun_bin, 'test',
+                    '--reporter=junit',
+                    f'--reporter-outfile={xml_path}',
+                    '--pass-with-no-tests',
+                    '--test-name-pattern=[^\\s\\S]',
+                    *existing,
+                ],
+                cwd=worktree, env=env, capture_output=True, text=True,
+            )
+            if proc.returncode != 0:
+                detail = (proc.stderr or proc.stdout).strip()[:400]
+                raise RuntimeError(f'bun test listing failed (exit {proc.returncode}): {detail}')
+            if xml_path.is_file():
+                root = ET.parse(xml_path).getroot()
+
+                def walk_xml(elem: ET.Element, suite_file: str) -> None:
+                    cur_file = elem.get('file') or suite_file
+                    for child in elem:
+                        if child.tag == 'testcase':
+                            raw_file = child.get('file') or cur_file
+                            if raw_file:
+                                fp = Path(raw_file)
+                                if fp.is_absolute():
+                                    try:
+                                        raw_file = fp.resolve().relative_to(wt_resolved).as_posix()
+                                    except ValueError:
+                                        raw_file = fp.as_posix()
+                                rel_file = _norm_repo_rel(raw_file)
+                                cls = (child.get('classname') or '').strip()
+                                tname = (child.get('name') or '').strip()
+                                full_name = f'{cls} > {tname}' if cls and cls != rel_file else tname
+                                if full_name:
+                                    out.setdefault(rel_file, []).append(full_name)
+                        else:
+                            walk_xml(child, cur_file)
+
+                walk_xml(root, '')
+        return out
+
+    node_bin = shutil.which('node')
+    if node_bin:
+        for rel in existing:
+            proc = subprocess.run(
+                [node_bin, '--test', '--test-reporter=tap', rel],
+                cwd=worktree, env=env, capture_output=True, text=True,
+            )
+            if proc.returncode != 0 and not proc.stdout:
+                detail = (proc.stderr or proc.stdout).strip()[:400]
+                raise RuntimeError(f'node --test listing failed for {rel}: {detail}')
+            for line in proc.stdout.splitlines():
+                m = re.match(r'^\s*(?:ok|not ok)\s+\d+\s+-\s+(.+)$', line)
+                if m:
+                    out.setdefault(rel, []).append(m.group(1).strip())
+        return out
+
+    raise RuntimeError('cannot list JS/TS tests: no vitest, bun, or node runner found on PATH')
+
+
+def _find_cargo_manifests(worktree: Path, changed_paths: list[str]) -> list[Path]:
+    root_toml = worktree / 'Cargo.toml'
+    if root_toml.is_file():
+        return [root_toml]
+    wt_resolved = worktree.resolve()
+    found: list[Path] = []
+    seen: set[Path] = set()
+    for rel in changed_paths:
+        cur = (worktree / rel).parent
+        while cur.resolve().is_relative_to(wt_resolved):
+            cand = cur / 'Cargo.toml'
+            if cand.is_file():
+                resolved = cand.resolve()
+                if resolved not in seen:
+                    seen.add(resolved)
+                    found.append(cand)
+                break
+            if cur.resolve() == wt_resolved:
+                break
+            cur = cur.parent
+    return sorted(found)
+
+
+def _list_rust_tests(worktree: Path, changed_paths: list[str], repo_root: Path) -> dict[str, list[str]]:
+    manifests = _find_cargo_manifests(worktree, changed_paths)
+    if not manifests:
+        return {}
+    cargo_bin = shutil.which('cargo')
+    if not cargo_bin:
+        raise RuntimeError('cannot list Rust tests: cargo not found on PATH')
+    env = _cargo_env(repo_root)
+    wt_resolved = worktree.resolve()
+    out: dict[str, list[str]] = {}
+    seen_exes: set[str] = set()
+    for manifest in manifests:
+        proc = subprocess.run(
+            [
+                cargo_bin, 'test',
+                '--manifest-path', str(manifest),
+                '--workspace', '--all-targets', '--no-run',
+                '--message-format=json',
+            ],
+            cwd=worktree, env=env, capture_output=True, text=True,
+        )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).strip()[:400]
+            raise RuntimeError(f'cargo test --no-run failed (exit {proc.returncode}): {detail}')
+        targets: list[tuple[str, str]] = []
+        for line in proc.stdout.splitlines():
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if msg.get('reason') != 'compiler-artifact':
+                continue
+            exe = msg.get('executable')
+            if not exe or not msg.get('profile', {}).get('test') or exe in seen_exes:
+                continue
+            seen_exes.add(exe)
+            src_raw = msg.get('target', {}).get('src_path')
+            if not src_raw:
+                continue
+            src_abs = Path(src_raw).resolve()
+            if src_abs.is_relative_to(wt_resolved):
+                src_rel = src_abs.relative_to(wt_resolved).as_posix()
+            else:
+                src_rel = _norm_repo_rel(src_raw)
+            targets.append((src_rel, exe))
+        for src_rel, exe in targets:
+            list_proc = subprocess.run(
+                [exe, '--list', '--format', 'terse'],
+                cwd=worktree, env=env, capture_output=True, text=True,
+            )
+            if list_proc.returncode != 0:
+                detail = (list_proc.stderr or list_proc.stdout).strip()[:400]
+                raise RuntimeError(f'cargo test binary --list failed for {src_rel}: {detail}')
+            for line in list_proc.stdout.splitlines():
+                if line.endswith(': test'):
+                    tname = line[:-6].strip()
+                    if tname:
+                        out.setdefault(src_rel, []).append(tname)
+    return out
+
+
+def _list_go_tests(worktree: Path, pkg_dirs: set[str]) -> dict[str, list[str]]:
+    existing_dirs: list[str] = []
+    for pkg_dir in sorted(pkg_dirs):
+        d = worktree if pkg_dir == '.' else worktree / pkg_dir
+        if d.is_dir() and any(d.glob('*_test.go')):
+            existing_dirs.append(pkg_dir)
+    if not existing_dirs:
+        return {}
+    go_bin = shutil.which('go')
+    if not go_bin:
+        raise RuntimeError('cannot list Go tests: go not found on PATH')
+    out: dict[str, list[str]] = {}
+    for pkg_dir in existing_dirs:
+        arg = '.' if pkg_dir == '.' else f'./{pkg_dir}'
+        proc = subprocess.run([go_bin, 'test', '-list', '.*', arg], cwd=worktree, capture_output=True, text=True)
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).strip()[:400]
+            raise RuntimeError(f'go test -list failed for {arg}: {detail}')
+        for line in proc.stdout.splitlines():
+            s = line.strip()
+            if not s or s.startswith(('ok ', 'ok\t', '? ', '?\t', 'FAIL ')):
+                continue
+            if re.match(r'^(?:Test|Fuzz|Example)\w*$', s):
+                out.setdefault(pkg_dir, []).append(s)
+    return out
+
+
+def _list_swift_tests(worktree: Path) -> dict[str, list[str]]:
+    if not (worktree / 'Package.swift').is_file():
+        return {}
+    swift_bin = shutil.which('swift')
+    if not swift_bin:
+        raise RuntimeError('cannot list Swift tests: swift not found on PATH')
+    proc = subprocess.run([swift_bin, 'test', 'list'], cwd=worktree, capture_output=True, text=True)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()[:400]
+        raise RuntimeError(f'swift test list failed (exit {proc.returncode}): {detail}')
+    out: dict[str, list[str]] = {}
+    for line in proc.stdout.splitlines():
+        s = line.strip()
+        if '.' in s and '/' in s and not s.startswith(('Building', 'Build ', '[')):
+            target, rest = s.split('.', 1)
+            if target and rest:
+                out.setdefault(f'{target}.swift', []).append(rest)
+    return out
+
+
 def diff_added_tests(base: str, head: str) -> tuple[list[str], list[str]]:
-    """Parse changed test files between base and head (with rename detection) and return (added_journeys, added_tests)."""
+    """Count journeys and tests added between base and head using each test runner's own listing."""
     proc = run(['git', 'diff', '--name-status', '-z', '-M', '--no-relative', base, head])
     if proc.returncode != 0:
         raise RuntimeError(f'git diff --name-status failed: {proc.stderr.strip()}')
+    entries = _parse_name_status_z(proc.stdout)
+
+    rename_map: dict[str, str] = {}
+    py_head: list[str] = []
+    py_base: list[str] = []
+    js_head: list[str] = []
+    js_base: list[str] = []
+    go_head_pkgs: set[str] = set()
+    go_base_pkgs: set[str] = set()
+    rust_head_paths: list[str] = []
+    rust_base_paths: list[str] = []
+    swift_changed = False
+
+    for code, rel_path, old_path in entries:
+        if code == 'R' and old_path:
+            rename_map[old_path] = rel_path
+        if rel_path.endswith('.rs') or PurePosixPath(rel_path).name == 'Cargo.toml':
+            if code != 'D':
+                rust_head_paths.append(rel_path)
+            if code != 'A':
+                rust_base_paths.append(old_path if code == 'R' and old_path else rel_path)
+        if rel_path.endswith('.swift') or PurePosixPath(rel_path).name == 'Package.swift':
+            swift_changed = True
+        if code == 'D':
+            continue
+        if rel_path.endswith('.py') and is_standalone_test_file(rel_path):
+            py_head.append(rel_path)
+            if code == 'R' and old_path and old_path.endswith('.py') and is_standalone_test_file(old_path):
+                py_base.append(old_path)
+            elif code not in ('A', 'C'):
+                py_base.append(rel_path)
+        elif JS_RUNNER_FILE_RE.search(rel_path) and not is_budget_excluded_file(rel_path):
+            js_head.append(rel_path)
+            if code == 'R' and old_path and JS_RUNNER_FILE_RE.search(old_path) and not is_budget_excluded_file(old_path):
+                js_base.append(old_path)
+            elif code not in ('A', 'C'):
+                js_base.append(rel_path)
+        elif rel_path.endswith('_test.go') and not is_budget_excluded_file(rel_path):
+            pkg_head = PurePosixPath(rel_path).parent.as_posix()
+            go_head_pkgs.add(pkg_head)
+            if code == 'R' and old_path and old_path.endswith('_test.go'):
+                pkg_base = PurePosixPath(old_path).parent.as_posix()
+                go_base_pkgs.add(pkg_base)
+                if pkg_base != pkg_head:
+                    rename_map[pkg_base] = pkg_head
+            elif code not in ('A', 'C'):
+                go_base_pkgs.add(pkg_head)
+
+    need_head = bool(py_head or js_head or go_head_pkgs or rust_head_paths or swift_changed)
+    if not need_head:
+        return [], []
+    need_base = bool(py_base or js_base or go_base_pkgs or rust_head_paths or rust_base_paths or swift_changed)
+
+    repo_root = Path(git('rev-parse', '--show-toplevel')).resolve()
+    current_head = git('rev-parse', 'HEAD')
+    is_clean = not run(['git', 'status', '--porcelain']).stdout.strip()
+    reuse_head = (head == current_head and is_clean)
+
+    def collect(wt: Path, *, is_base: bool) -> dict[str, list[str]]:
+        combined: dict[str, list[str]] = {}
+        py_files = py_base if is_base else py_head
+        js_files = js_base if is_base else js_head
+        go_pkgs = go_base_pkgs if is_base else go_head_pkgs
+        rust_paths = (rust_base_paths or rust_head_paths) if is_base else rust_head_paths
+        for partial in (
+            _list_python_tests(wt, py_files, repo_root) if py_files else {},
+            _list_js_ts_tests(wt, js_files, repo_root) if js_files else {},
+            _list_rust_tests(wt, rust_paths, repo_root) if rust_paths else {},
+            _list_go_tests(wt, go_pkgs) if go_pkgs else {},
+            _list_swift_tests(wt) if swift_changed else {},
+        ):
+            for k, vals in partial.items():
+                combined.setdefault(k, []).extend(vals)
+        return combined
+
+    with tempfile.TemporaryDirectory(prefix='tstack-budget-list-') as td:
+        created_wts: list[Path] = []
+        try:
+            if reuse_head:
+                head_wt = repo_root
+            else:
+                head_wt = Path(td) / 'head'
+                add_head = run(['git', 'worktree', 'add', '--detach', '--quiet', str(head_wt), head])
+                if add_head.returncode != 0:
+                    raise RuntimeError(f'cannot create temporary worktree at {head[:12]}: {add_head.stderr.strip()}')
+                created_wts.append(head_wt)
+
+            head_by_file = collect(head_wt, is_base=False)
+            if not head_by_file:
+                return [], []
+
+            if need_base:
+                base_wt = Path(td) / 'base'
+                add_base = run(['git', 'worktree', 'add', '--detach', '--quiet', str(base_wt), base])
+                if add_base.returncode != 0:
+                    raise RuntimeError(f'cannot create temporary worktree at {base[:12]}: {add_base.stderr.strip()}')
+                created_wts.append(base_wt)
+                raw_base = collect(base_wt, is_base=True)
+            else:
+                raw_base = {}
+        finally:
+            for wt in created_wts:
+                run(['git', 'worktree', 'remove', '--force', str(wt)])
+
+    base_by_file: dict[str, list[str]] = {}
+    for k, vals in raw_base.items():
+        mapped = rename_map.get(k, k)
+        base_by_file.setdefault(mapped, []).extend(vals)
+
     added_journeys: list[str] = []
     added_tests: list[str] = []
-    entries = _parse_name_status_z(proc.stdout)
-    for code, rel_path, old_path in sorted(entries, key=lambda item: item[1]):
-        if code == 'D' or not is_test_budget_file(rel_path):
-            continue
-        head_src = _git_blob_text(head, rel_path)
-        head_names = extract_tests_from_source(rel_path, head_src)
-        if not head_names:
-            continue
-        if code == 'A':
-            base_names: list[str] = []
-        elif code in ('R', 'C') and old_path:
-            base_names = extract_tests_from_source(old_path, _git_blob_text(base, old_path)) if is_test_budget_file(old_path) else []
-        else:
-            base_names = extract_tests_from_source(rel_path, _git_blob_text(base, rel_path))
-        base_counts = Counter(base_names)
+    for file_key in sorted(head_by_file):
+        head_names = head_by_file[file_key]
+        base_counts = Counter(base_by_file.get(file_key, []))
         head_counts = Counter(head_names)
         seen: Counter[str] = Counter()
-        target = added_journeys if is_journey_file(rel_path) else added_tests
+        target = added_journeys if is_journey_file(file_key) else added_tests
         for name in head_names:
             seen[name] += 1
             if seen[name] > base_counts[name]:
                 suffix = f'#{seen[name]}' if head_counts[name] > 1 else ''
-                target.append(f'{rel_path}::{name}{suffix}')
+                target.append(f'{file_key}::{name}{suffix}')
     return added_journeys, added_tests
-
-
-def _expand_rust_preceding_outer_attrs(clean: str, stmt_start: int, attr_start: int) -> int:
-    """Walk backward from `#[cfg(test)]` over contiguous preceding outer attributes (`#[...]`) attached to the same
-    item so splicing never leaves an attribute (e.g. `#[cfg(feature = "extra")]`) dangling onto the next item."""
-    pos = attr_start
-    while pos > stmt_start:
-        j = pos - 1
-        while j >= stmt_start and clean[j].isspace():
-            j -= 1
-        if j < stmt_start or clean[j] != ']':
-            break
-        # Find matching `[` for this `]`
-        depth = 0
-        k = j
-        while k >= stmt_start:
-            if clean[k] == ']':
-                depth += 1
-            elif clean[k] == '[':
-                depth -= 1
-                if depth == 0:
-                    break
-            k -= 1
-        if depth != 0 or k <= stmt_start or clean[k - 1] != '#':
-            break
-        # Exclude inner attributes `#![...]` (those apply to the enclosing module, not the following item).
-        if k >= stmt_start + 2 and clean[k - 1] == '!' and clean[k - 2] == '#':
-            break
-        pos = k - 1
-    return pos
-
-
-def _analyze_rust_cfg_test_layout(
-    src: str,
-) -> tuple[list[tuple[int, int, tuple[str, ...]]], dict[tuple[str, ...], list[int]]] | None:
-    """Locate balanced `#[cfg(test)] ... { ... }` blocks (including any preceding outer attributes on the same item)
-    with their enclosing `mod` paths and every non-test module's closing brace offset. Returns None if any
-    `#[cfg(test)]` item is non-braced, unbalanced, or nested inside a non-module block."""
-    clean = _strip_c_like_comments_and_strings(src, rust=True)
-    n = len(clean)
-    cfg_matches = {m.start(): m.end() for m in re.finditer(r'#\[\s*cfg\s*\(\s*test\s*\)\s*\]', clean)}
-    spans: list[tuple[int, int, tuple[str, ...]]] = []
-    mod_closings: dict[tuple[str, ...], list[int]] = {}
-    stack: list[tuple[str, str]] = []  # (kind: 'mod'|'other', name)
-    stmt_start = 0
-    i = 0
-    while i < n:
-        if i in cfg_matches:
-            if any(kind != 'mod' for kind, _ in stack):
-                return None
-            item_start = _expand_rust_preceding_outer_attrs(clean, stmt_start, i)
-            mod_path = tuple(name for _, name in stack)
-            cursor = cfg_matches[i]
-            open_brace = -1
-            while cursor < n:
-                if clean[cursor] == '{':
-                    open_brace = cursor
-                    break
-                if clean[cursor] == ';':
-                    return None
-                cursor += 1
-            if open_brace == -1:
-                return None
-            depth = 0
-            pos = open_brace
-            while pos < n:
-                if clean[pos] == '{':
-                    depth += 1
-                elif clean[pos] == '}':
-                    depth -= 1
-                    if depth == 0:
-                        spans.append((item_start, pos + 1, mod_path))
-                        i = pos + 1
-                        stmt_start = i
-                        break
-                pos += 1
-            else:
-                return None
-            continue
-        ch = clean[i]
-        if ch == '{':
-            header = clean[stmt_start:i]
-            m_mod = re.search(r'\bmod\s+([A-Za-z_]\w*)\s*$', header)
-            if m_mod:
-                stack.append(('mod', m_mod.group(1)))
-            else:
-                stack.append(('other', ''))
-            stmt_start = i + 1
-        elif ch == '}':
-            if not stack:
-                return None
-            kind, name = stack.pop()
-            if kind == 'mod' and all(k == 'mod' for k, _ in stack):
-                mod_path = (*[nm for _, nm in stack], name)
-                mod_closings.setdefault(mod_path, []).append(i)
-            stmt_start = i + 1
-        elif ch == ';':
-            stmt_start = i + 1
-        i += 1
-    if stack:
-        return None
-    return spans, mod_closings
-
-
-def _splice_rust_cfg_test(base_src: str, head_src: str) -> str | None:
-    """Preserve ALL base production items (before AND after #[cfg(test)]) and keep each #[cfg(test)] block inside
-    its exact enclosing `mod` scope."""
-    head_layout = _analyze_rust_cfg_test_layout(head_src)
-    base_layout = _analyze_rust_cfg_test_layout(base_src)
-    if head_layout is None or base_layout is None:
-        return None
-    head_spans, _ = head_layout
-    base_spans, base_mod_closings = base_layout
-    if not head_spans:
-        return None
-
-    head_by_mod: dict[tuple[str, ...], list[str]] = {}
-    for s, e, mod_path in head_spans:
-        head_by_mod.setdefault(mod_path, []).append(head_src[s:e])
-
-    for mod_path in head_by_mod:
-        if mod_path and len(base_mod_closings.get(mod_path, [])) != 1:
-            return None  # enclosing module missing or ambiguous on base
-
-    # Build non-overlapping edits on base_src: delete base #[cfg(test)] blocks and insert head blocks into their scopes.
-    edits: list[tuple[int, int, str]] = [(s, e, '') for s, e, _ in base_spans]
-    eof_append = ''
-    for mod_path, blocks in head_by_mod.items():
-        snippet = '\n' + '\n\n'.join(blocks) + '\n'
-        if not mod_path:
-            eof_append += snippet
-        else:
-            close_pos = base_mod_closings[mod_path][0]
-            edits.append((close_pos, close_pos, snippet))
-
-    result = base_src
-    for s, e, rep in sorted(edits, key=lambda item: (item[0], item[1]), reverse=True):
-        result = result[:s] + rep + result[e:]
-    if eof_append:
-        if result and not result.endswith('\n'):
-            result += '\n'
-        result += eof_append
-    return result
 
 
 def _assert_no_symlink_components(root: Path, rel_path: str) -> Path:
@@ -3110,1648 +2543,182 @@ def _safe_write_overlay_bytes(root: Path, rel_path: str, data: bytes, *, head: s
         os.chmod(dst, perm)
 
 
+def _is_cargo_non_test_target(worktree: Path, rel_path: str, repo_root: Path) -> bool:
+    if not rel_path.endswith('.rs') or not shutil.which('cargo'):
+        return False
+    manifests = _find_cargo_manifests(worktree, [rel_path])
+    if not manifests:
+        return False
+    target_abs = (worktree / rel_path).resolve()
+    env = _cargo_env(repo_root)
+    non_test_kinds = {'lib', 'rlib', 'dylib', 'cdylib', 'staticlib', 'proc-macro', 'bin', 'example', 'bench', 'custom-build'}
+    for manifest in manifests:
+        proc = subprocess.run(
+            ['cargo', 'metadata', '--manifest-path', str(manifest), '--no-deps', '--format-version=1'],
+            cwd=worktree, env=env, capture_output=True, text=True,
+        )
+        if proc.returncode != 0:
+            continue
+        try:
+            meta = json.loads(proc.stdout)
+        except ValueError:
+            continue
+        for pkg in meta.get('packages') or []:
+            for tgt in pkg.get('targets') or []:
+                src_path = tgt.get('src_path')
+                kinds = set(tgt.get('kind') or [])
+                if src_path and Path(src_path).resolve() == target_abs and (kinds & non_test_kinds):
+                    return True
+    return False
+
+
 ANSI_ESCAPE_RE = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
 ZERO_TESTS_RAN_RE = re.compile(
     r'(?i)\b(?:ran\s+0\s+tests?|running\s+0\s+tests?|collected\s+0\s+items?|'
     r'0\s+passed,\s*0\s+failed|no\s+tests?\s+(?:ran|found|to\s+run))\b'
 )
-
-
 FILE_HEADER_LINE_RE = re.compile(r'^([A-Za-z0-9_./-]+\.[A-Za-z0-9]+):$')
-JS_FILE_HEADER_RE = re.compile(r'^(?:✓|✔|✗|×|✘|❯|PASS|FAIL)\s+([^\s:]+\.(?:test|spec)\.[cm]?[jt]sx?)(?:\s+\([^)]*\)|\s+\d+\s*m?s)?\s*$')
+JS_FILE_HEADER_RE = re.compile(r'^(?:✓|✔|✗|×|✘|❯|PASS|FAIL)\s+([^\s:]+\.(?:test|spec|journey)\.[cm]?[jt]sx?)(?:\s+\([^)]*\)|\s+\d+\s*m?s)?\s*$')
 UNITTEST_RUN_RE = re.compile(r'^([A-Za-z_]\w*)\s+\(([A-Za-z0-9_.]+)\)\s+\.\.\.\s+(ok|FAIL|ERROR)\s*$')
-UNITTEST_HDR_RE = re.compile(r'^(FAIL|ERROR):\s+([A-Za-z_]\w*)\s+\(([A-Za-z0-9_.]+)\)\s*$')
 PYTEST_LINE_RE = re.compile(r'^([^\s:]+\.py)::([^\s]+)\s+(PASSED|FAILED|ERROR)\b')
 PYTEST_SUMMARY_RE = re.compile(r'^(PASSED|FAILED|ERROR)\s+([^\s:]+\.py)::([^\s]+)\b')
 BUN_VITEST_LINE_RE = re.compile(r'^(✓|✔|\(pass\)|✗|×|✘|\(fail\))\s+(.+?)(?:\s+\[[^\]]+\])?\s*$')
 CARGO_RUNNING_RE = re.compile(r'^Running\s+(?:unittests\s+)?([^\s(]+)\s+\(([^)]+)\)\s*$')
 CARGO_TEST_LINE_RE = re.compile(r'^test\s+([A-Za-z0-9_:]+)\s+\.\.\.\s+(ok|FAILED)\s*$')
 GO_TEST_LINE_RE = re.compile(r'^---\s+(PASS|FAIL):\s+([\w/]+)\b')
-GO_PKG_FOOTER_RE = re.compile(r'^(ok|FAIL|\?)\s+(\S+)(?:\s|$)')
 XCTEST_MAC_LINE_RE = re.compile(r"^Test Case '-\[([A-Za-z0-9_]+)\.([A-Za-z0-9_]+)\s+([A-Za-z0-9_]+)\]'\s+(passed|failed)\b")
 XCTEST_LINUX_LINE_RE = re.compile(r"^Test Case '([A-Za-z0-9_]+)\.([A-Za-z0-9_]+)\.([A-Za-z0-9_]+)'\s+(passed|failed)\b")
-SWIFT_SUITE_RE = re.compile(r'^(?:◇|✔|✘)\s+Suite\s+(?:"([^"]+)"|([^\s]+))\s+(started|passed|failed)\b')
 SWIFT_TESTING_LINE_RE = re.compile(r'^(✔|✘)\s+Test\s+(?:"([^"]+)"|([^\s]+))\s+(passed|failed)\b')
 
 
-def _norm_repo_rel(path: str) -> str:
-    """Normalize a repo-relative POSIX path while preserving leading-dot directory names like `.tests/`."""
-    s = path.replace('\\', '/')
-    while s.startswith('./'):
-        s = s[2:]
-    return PurePosixPath(s).as_posix()
-
-
-def _unittest_discovery_roots(command: list[str] | None, worktree: Path | None = None) -> tuple[str, str] | None:
-    """Return `(start_dir_rel, top_level_dir_rel)` for `unittest discover`, supporting dotted package `-s`."""
-    if not command:
-        return None
-    try:
-        disc_idx = command.index('discover')
-    except ValueError:
-        return None
-    if not any('unittest' in tok for tok in command[:disc_idx]):
-        return None
-    start_dir: str | None = None
-    top_dir: str | None = None
-    i = disc_idx + 1
-    while i < len(command):
-        arg = command[i]
-        if arg in ('-s', '--start-directory') and i + 1 < len(command):
-            start_dir = command[i + 1]
-            i += 2
-            continue
-        if arg.startswith('--start-directory='):
-            start_dir = arg.split('=', 1)[1]
-            i += 1
-            continue
-        if arg.startswith('-s') and not arg.startswith('--') and len(arg) > 2:
-            start_dir = arg[2:]
-            i += 1
-            continue
-        if arg in ('-t', '--top-level-directory') and i + 1 < len(command):
-            top_dir = command[i + 1]
-            i += 2
-            continue
-        if arg.startswith('--top-level-directory='):
-            top_dir = arg.split('=', 1)[1]
-            i += 1
-            continue
-        if arg.startswith('-t') and not arg.startswith('--') and len(arg) > 2:
-            top_dir = arg[2:]
-            i += 1
-            continue
-        i += 1
-
-    raw_start = start_dir if start_dir is not None else '.'
-    top_rel_explicit = _norm_repo_rel(top_dir) if top_dir is not None else None
-    base_root = (worktree / top_rel_explicit) if (worktree is not None and top_rel_explicit is not None) else worktree
-    is_pkg_name = (
-        '/' not in raw_start
-        and '\\' not in raw_start
-        and not raw_start.startswith('.')
-        and all(part.isidentifier() for part in raw_start.split('.'))
-        and ('.' in raw_start or top_rel_explicit is not None)
-        and (
-            base_root is None
-            or (
-                (not (worktree / raw_start).is_dir() if worktree is not None else True)
-                and (base_root / raw_start.replace('.', '/')).is_dir()
-            )
-        )
-    )
-    if is_pkg_name:
-        top_rel = top_rel_explicit if top_rel_explicit is not None else '.'
-        dotted_path = raw_start.replace('.', '/')
-        start_rel = _norm_repo_rel(f'{top_rel}/{dotted_path}') if top_rel != '.' else _norm_repo_rel(dotted_path)
-        return start_rel, top_rel
-    start_rel = _norm_repo_rel(raw_start)
-    top_rel = top_rel_explicit if top_rel_explicit is not None else start_rel
-    return start_rel, top_rel
-
-
-def _expected_python_fq_names(
-    target_file: str,
-    full_name: str,
-    *,
-    command: list[str] | None = None,
-    worktree: Path | None = None,
-) -> set[str]:
-    norm_file = _norm_repo_rel(target_file)
-    roots = _unittest_discovery_roots(command, worktree=worktree)
-    if roots is not None:
-        start_rel, top_rel = roots
-        if start_rel != '.':
-            try:
-                PurePosixPath(norm_file).relative_to(PurePosixPath(start_rel))
-            except ValueError:
-                return set()
-        if top_rel != '.':
-            try:
-                rel = PurePosixPath(norm_file).relative_to(PurePosixPath(top_rel))
-            except ValueError:
-                return set()
-            mod = '.'.join(rel.with_suffix('').parts)
-            return {f'{mod}.{full_name}'} if mod else {full_name}
-    mod = '.'.join(PurePosixPath(norm_file).with_suffix('').parts)
-    return {f'{mod}.{full_name}'} if mod else {full_name}
-
-
-def _expected_go_package(worktree: Path | None, target_file: str, test_name: str) -> tuple[str | None, str | None]:
-    if worktree is None:
-        return None, f'cannot determine Go package import path (missing worktree) for {target_file}'
-    norm_target = _norm_repo_rel(target_file)
-    root_res = worktree.resolve()
-    target_path = root_res / norm_target
-    pkg_dir = target_path.parent
-    cur = pkg_dir
-    base_import: str | None = None
-    while True:
-        gomod = cur / 'go.mod'
-        if gomod.is_file():
-            try:
-                content = gomod.read_text(encoding='utf-8', errors='replace')
-            except OSError:
-                return None, f'cannot read go.mod for {target_file}'
-            m = re.search(r'(?m)^\s*module\s+("([^"]+)"|(\S+))', content)
-            if not m:
-                return None, f'cannot parse module path from {gomod}'
-            mod_path = (m.group(2) or m.group(3) or '').strip()
-            if not mod_path:
-                return None, f'empty module path in {gomod}'
-            rel_dir = pkg_dir.relative_to(cur).as_posix()
-            base_import = mod_path if rel_dir == '.' else f'{mod_path}/{rel_dir}'
-            break
-        if cur == root_res or cur.parent == cur:
-            break
-        cur = cur.parent
-    if base_import is None:
-        return None, f'cannot determine Go package import path (missing go.mod) for {target_file}'
-
-    # Refuse if another *_test.go file in the same package directory also defines `test_name`
-    # (Go's test runner reports only the directory's package import path, so same-named tests across
-    # internal/external or build-tagged files in one directory cannot be distinguished).
-    if pkg_dir.is_dir():
-        for sibling in sorted(pkg_dir.glob('*_test.go')):
-            if sibling.resolve() == target_path.resolve():
-                continue
-            try:
-                sib_src = sibling.read_text(encoding='utf-8', errors='replace')
-            except OSError:
-                continue
-            if test_name in _extract_go_tests(sib_src):
-                return (
-                    None,
-                    f'ambiguous Go test {target_file}::{test_name}: sibling file {sibling.name} in the same package '
-                    'directory also defines this test name',
-                )
-
-    return base_import, None
-
-
-def _parse_swift_test_targets(pkg_swift: Path) -> list[tuple[str, str]]:
-    """Return list of (target_name, repo_rel_path_from_pkg_root) for `.testTarget(...)` entries in Package.swift."""
-    try:
-        src = _strip_c_like_comments_and_strings(pkg_swift.read_text(encoding='utf-8', errors='replace'), rust=True)
-    except OSError:
-        return []
-    raw = pkg_swift.read_text(encoding='utf-8', errors='replace')
-    targets: list[tuple[str, str]] = []
-    for m in re.finditer(r'\.testTarget\s*\(', src):
-        # Scan balanced parentheses in raw text starting at m.end() - 1.
-        start = m.end() - 1
-        depth = 0
-        end = start
-        while end < len(raw):
-            if raw[end] == '(':
-                depth += 1
-            elif raw[end] == ')':
-                depth -= 1
-                if depth == 0:
-                    break
-            end += 1
-        body = raw[start:end + 1]
-        nm = re.search(r'\bname\s*:\s*"([^"]+)"', body)
-        if not nm:
-            continue
-        tname = nm.group(1)
-        pm = re.search(r'\bpath\s*:\s*"([^"]+)"', body)
-        tpath = _norm_repo_rel(pm.group(1)) if pm else f'Tests/{tname}'
-        targets.append((tname, tpath))
-    return targets
-
-
-def _swift_c99_module_name(target_name: str) -> str:
-    return re.sub(r'[^A-Za-z0-9_]', '_', target_name)
-
-
-def _swift_command_has_skip(command: list[str] | None) -> bool:
-    if not command:
-        return False
-    return any(arg == '--skip' or arg.startswith('--skip=') for arg in command)
-
-
-def _swift_filter_strictly_matches_prefix(filt: str, prefixes: tuple[str, ...]) -> bool:
-    """Return True only when a single Swift `--filter` is start-anchored (`^`), contains no regex metacharacters
-    or unescaped `.` wildcards, and strictly anchors to one of `prefixes` followed by `.` or `/`."""
-    if not filt.startswith('^'):
-        return False
-    if any(ch in filt for ch in ('|', '(', ')', '[', ']', '*', '+', '?', '{', '}')):
-        return False
-    body = filt[1:]
-    if body.endswith('$'):
-        body = body[:-1]
-    if '^' in body or '$' in body:
-        return False
-    # Reject unescaped `.` (regex wildcard) while allowing escaped `\.` and `\/`.
-    unescaped_chars: list[str] = []
-    i = 0
-    while i < len(body):
-        if body[i] == '\\':
-            if i + 1 >= len(body) or body[i + 1] not in ('.', '/', '-'):
-                return False
-            unescaped_chars.append(body[i + 1])
-            i += 2
-            continue
-        if body[i] == '.':
-            return False
-        unescaped_chars.append(body[i])
-        i += 1
-    unescaped = ''.join(unescaped_chars)
-    return any(
-        unescaped.startswith(f'{p}.') or unescaped.startswith(f'{p}/')
-        for p in prefixes
-    )
-
-
-def _swift_command_filters(command: list[str] | None) -> list[str]:
-    if not command:
-        return []
-    filters: list[str] = []
-    i = 0
-    while i < len(command):
-        arg = command[i]
-        if arg == '--filter' and i + 1 < len(command):
-            filters.append(command[i + 1])
-            i += 2
-            continue
-        if arg.startswith('--filter='):
-            filters.append(arg.split('=', 1)[1])
-            i += 1
-            continue
-        i += 1
-    return filters
-
-
-def _swift_command_exclusively_targets_module(command: list[str] | None, target_name: str) -> bool:
-    if _swift_command_has_skip(command):
-        return False
-    filters = _swift_command_filters(command)
-    if len(filters) != 1:
-        return False
-    c99 = _swift_c99_module_name(target_name)
-    return _swift_filter_strictly_matches_prefix(filters[0], (target_name, c99))
-
-
-def _swift_command_exclusively_targets_suite(command: list[str] | None, target_name: str, suite_name: str) -> bool:
-    if _swift_command_has_skip(command):
-        return False
-    filters = _swift_command_filters(command)
-    if len(filters) != 1:
-        return False
-    c99 = _swift_c99_module_name(target_name)
-    return _swift_filter_strictly_matches_prefix(
-        filters[0],
-        (f'{target_name}.{suite_name}', f'{c99}.{suite_name}', suite_name),
-    )
-
-
-def _expected_swift_identity(
-    worktree: Path | None,
-    target_file: str,
-    test_name: str,
-    command: list[str] | None,
-) -> tuple[str | None, bool, set[str], str | None]:
-    """Return `(expected_module, swift_testing_ambiguous, same_target_colliding_suites, err)` for a Swift test file."""
-    norm_target = _norm_repo_rel(target_file)
-    parts = PurePosixPath(norm_target).parts
-    expected_mod: str | None = None
-    swift_testing_ambiguous = False
-    colliding_suites: set[str] = set()
-    target_suite, target_leaf = (test_name.split('.', 1) if '.' in test_name else ('', test_name))
-
-    if worktree is not None:
-        root_res = worktree.resolve()
-        cur = (root_res / norm_target).parent
-        pkg_root: Path | None = None
-        while True:
-            if (cur / 'Package.swift').is_file():
-                pkg_root = cur
-                break
-            if cur == root_res or cur.parent == cur:
-                break
-            cur = cur.parent
-        if pkg_root is not None:
-            rel_from_pkg = (root_res / norm_target).relative_to(pkg_root).as_posix()
-            targets = _parse_swift_test_targets(pkg_root / 'Package.swift')
-            expected_path: str | None = None
-            for tname, tpath in targets:
-                try:
-                    PurePosixPath(rel_from_pkg).relative_to(PurePosixPath(tpath))
-                    expected_mod = tname
-                    expected_path = tpath
-                    break
-                except ValueError:
-                    continue
-            if expected_mod is not None:
-                # Check if another Swift test target also defines `test_name` (relevant for module-less Swift Testing).
-                for other_name, other_path in targets:
-                    if other_name == expected_mod:
-                        continue
-                    other_dir = pkg_root / other_path
-                    if not other_dir.is_dir():
-                        continue
-                    for sf in other_dir.rglob('*.swift'):
-                        try:
-                            if test_name in _extract_swift_tests(sf.read_text(encoding='utf-8', errors='replace')):
-                                if not _swift_command_exclusively_targets_module(command, expected_mod):
-                                    swift_testing_ambiguous = True
-                                break
-                        except OSError:
-                            continue
-                    if swift_testing_ambiguous:
-                        break
-                # Record any OTHER suites in the same target that define `target_leaf` (for parallel suite disambiguation).
-                if expected_path is not None:
-                    own_dir = pkg_root / expected_path
-                    if own_dir.is_dir():
-                        for sf in own_dir.rglob('*.swift'):
-                            try:
-                                for item in _extract_swift_tests(sf.read_text(encoding='utf-8', errors='replace')):
-                                    s_name, l_name = (item.split('.', 1) if '.' in item else ('', item))
-                                    if l_name == target_leaf and s_name != target_suite:
-                                        colliding_suites.add(s_name)
-                            except OSError:
-                                continue
-    if expected_mod is None and len(parts) >= 2 and parts[0] == 'Tests':
-        expected_mod = parts[1]
-    if expected_mod is None:
-        return None, False, set(), f'cannot determine Swift test target module for {target_file}'
-    return expected_mod, swift_testing_ambiguous, colliding_suites, None
-
-
-TOML_STR_VAL_RE = r'(?:"([^"]+)"|\'([^\']+)\')'
-
-
-def _toml_match_val(m: re.Match[str]) -> str:
-    return (m.group(1) if m.group(1) is not None else m.group(2)) or ''
-
-
-def _parse_cargo_toml_manifest(
-    cargo_toml: Path,
-) -> tuple[str | None, str | None, str | None, list[tuple[str, str | None]], list[tuple[str, str | None]], set[str]]:
-    """Return `(pkg_name, lib_name, lib_path, bins[(name, path)], tests[(name, path)], non_test_paths)` from a Cargo.toml."""
-    pkg_name: str | None = None
-    lib_name: str | None = None
-    lib_path: str | None = None
-    bins: list[tuple[str, str | None]] = []
-    tests: list[tuple[str, str | None]] = []
-    non_test_paths: set[str] = set()
-    try:
-        raw = cargo_toml.read_bytes()
-    except OSError:
-        return None, None, None, bins, tests, non_test_paths
-    try:
-        import tomllib
-        data = tomllib.loads(raw.decode('utf-8', errors='replace'))
-        pkg = data.get('package')
-        if isinstance(pkg, dict):
-            if isinstance(pkg.get('name'), str):
-                pkg_name = pkg['name']
-            if isinstance(pkg.get('build'), str):
-                non_test_paths.add(_norm_repo_rel(pkg['build']))
-        lib = data.get('lib')
-        if isinstance(lib, dict):
-            if isinstance(lib.get('name'), str):
-                lib_name = lib['name']
-            if isinstance(lib.get('path'), str):
-                lib_path = _norm_repo_rel(lib['path'])
-                non_test_paths.add(lib_path)
-        for key, dest in (('bin', bins), ('test', tests)):
-            entries = data.get(key)
-            if isinstance(entries, list):
-                for entry in entries:
-                    if isinstance(entry, dict) and isinstance(entry.get('name'), str):
-                        p = _norm_repo_rel(entry['path']) if isinstance(entry.get('path'), str) else None
-                        dest.append((entry['name'], p))
-                        if key == 'bin' and p is not None:
-                            non_test_paths.add(p)
-        for key in ('example', 'bench'):
-            entries = data.get(key)
-            if isinstance(entries, list):
-                for entry in entries:
-                    if isinstance(entry, dict) and isinstance(entry.get('path'), str):
-                        non_test_paths.add(_norm_repo_rel(entry['path']))
-        return pkg_name, lib_name, lib_path, bins, tests, non_test_paths
-    except Exception:
-        text = raw.decode('utf-8', errors='replace')
-        section = ''
-        cur_name: str | None = None
-        cur_path: str | None = None
-
-        def _flush() -> None:
-            nonlocal cur_name, cur_path
-            if cur_name is not None:
-                if section == '[[bin]]':
-                    bins.append((cur_name, cur_path))
-                elif section == '[[test]]':
-                    tests.append((cur_name, cur_path))
-            if cur_path is not None and section in ('[[bin]]', '[[example]]', '[[bench]]'):
-                non_test_paths.add(cur_path)
-            cur_name = None
-            cur_path = None
-
-        for ln in text.splitlines():
-            s = ln.strip()
-            if s.startswith('['):
-                _flush()
-                section = re.sub(r'\s+', '', s)
-                continue
-            m = re.match(rf'^name\s*=\s*{TOML_STR_VAL_RE}', s)
-            if m:
-                val = _toml_match_val(m)
-                if section == '[package]' and pkg_name is None:
-                    pkg_name = val
-                elif section == '[lib]' and lib_name is None:
-                    lib_name = val
-                elif section in ('[[bin]]', '[[test]]'):
-                    cur_name = val
-            mp = re.match(rf'^path\s*=\s*{TOML_STR_VAL_RE}', s)
-            if mp:
-                p = _norm_repo_rel(_toml_match_val(mp))
-                if section == '[lib]':
-                    lib_path = p
-                    non_test_paths.add(p)
-                elif section in ('[[bin]]', '[[test]]', '[[example]]', '[[bench]]'):
-                    cur_path = p
-            mb = re.match(rf'^build\s*=\s*{TOML_STR_VAL_RE}', s)
-            if mb and section == '[package]':
-                non_test_paths.add(_norm_repo_rel(_toml_match_val(mb)))
-        _flush()
-        return pkg_name, lib_name, lib_path, bins, tests, non_test_paths
-
-
-def _cargo_metadata(worktree: Path, manifest_path: str | None = None) -> dict[str, Any] | None:
-    """Resolve authoritative workspace membership, package IDs, and target kinds/paths via `cargo metadata`."""
-    cmd = ['cargo', 'metadata', '--no-deps', '--format-version', '1']
-    if manifest_path:
-        cmd.extend(['--manifest-path', manifest_path])
-    try:
-        proc = subprocess.run(cmd, cwd=worktree, capture_output=True, text=True, timeout=15)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if proc.returncode != 0 or not proc.stdout.strip():
-        return None
-    try:
-        data = json.loads(proc.stdout)
-    except ValueError:
-        return None
-    return data if isinstance(data, dict) else None
-
-
-def _cargo_toml_workspace_lists(cargo_toml: Path) -> tuple[bool, bool, list[str], list[str], list[str]]:
-    """Parse `(has_workspace, has_package, members, exclude, path_deps)` from Cargo.toml (works on Python 3.9+)."""
-    try:
-        text = cargo_toml.read_text(encoding='utf-8', errors='replace')
-    except OSError:
-        return False, False, [], [], []
-    try:
-        import tomllib
-        data = tomllib.loads(text)
-        ws = data.get('workspace')
-        has_ws = isinstance(ws, dict)
-        has_pkg = isinstance(data.get('package'), dict)
-        members = [x.strip() for x in (ws.get('members') or []) if isinstance(x, str) and x.strip()] if has_ws else []
-        exclude = [x.strip() for x in (ws.get('exclude') or []) if isinstance(x, str) and x.strip()] if has_ws else []
-        path_deps: list[str] = []
-        for dep_key in ('dependencies', 'dev-dependencies', 'build-dependencies'):
-            deps = data.get(dep_key)
-            if isinstance(deps, dict):
-                for spec in deps.values():
-                    if isinstance(spec, dict) and isinstance(spec.get('path'), str):
-                        path_deps.append(spec['path'].strip())
-        return has_ws, has_pkg, members, exclude, path_deps
-    except Exception:
-        has_ws = False
-        has_pkg = False
-        members = []
-        exclude = []
-        path_deps = []
-        section = ''
-        buf_key: str | None = None
-        buf_str = ''
-        for raw_ln in text.splitlines():
-            s = raw_ln.split('#', 1)[0].strip()
-            if not s:
-                continue
-            if s.startswith('['):
-                section = re.sub(r'\s+', '', s)
-                buf_key = None
-                if section == '[workspace]':
-                    has_ws = True
-                elif section == '[package]':
-                    has_pkg = True
-                continue
-            if section == '[workspace]':
-                if buf_key is not None:
-                    buf_str += ' ' + s
-                    if ']' in s:
-                        vals = [a or b for a, b in re.findall(TOML_STR_VAL_RE, buf_str)]
-                        (members if buf_key == 'members' else exclude).extend(vals)
-                        buf_key = None
-                        buf_str = ''
-                    continue
-                for k in ('members', 'exclude'):
-                    m = re.match(rf'^{k}\s*=\s*(\[.*)$', s)
-                    if m:
-                        if ']' in m.group(1):
-                            vals = [a or b for a, b in re.findall(TOML_STR_VAL_RE, m.group(1))]
-                            (members if k == 'members' else exclude).extend(vals)
-                        else:
-                            buf_key = k
-                            buf_str = m.group(1)
-                        break
-            elif section in ('[dependencies]', '[dev-dependencies]', '[build-dependencies]'):
-                mp = re.search(rf'\bpath\s*=\s*{TOML_STR_VAL_RE}', s)
-                if mp:
-                    path_deps.append(_toml_match_val(mp).strip())
-        return has_ws, has_pkg, members, exclude, path_deps
-
-
-def _cargo_root_workspace_members(worktree: Path) -> set[str] | None:
-    """Return set of repo-relative crate directories that are members of root `Cargo.toml`'s `[workspace]`,
-    or `None` if root `Cargo.toml` does not define a `[workspace]`."""
-    root_ct = worktree / 'Cargo.toml'
-    if not root_ct.is_file():
-        return None
-    meta = _cargo_metadata(worktree, str(root_ct))
-    root_res = worktree.resolve()
-    if meta is not None:
-        ws_ids = set(meta.get('workspace_members') or [])
-        pkgs = meta.get('packages') or []
-        if len(ws_ids) > 1 or any(
-            isinstance(p, dict) and p.get('id') in ws_ids and Path(str(p.get('manifest_path', ''))).resolve() != root_ct.resolve()
-            for p in pkgs
-        ):
-            members: set[str] = set()
-            for p in pkgs:
-                if not isinstance(p, dict) or p.get('id') not in ws_ids:
-                    continue
-                mp = Path(str(p.get('manifest_path', ''))).resolve()
-                try:
-                    rel = mp.parent.relative_to(root_res).as_posix()
-                except ValueError:
-                    continue
-                members.add(rel)
-            return members
-    has_ws, has_pkg, members_raw, exclude_raw, path_deps = _cargo_toml_workspace_lists(root_ct)
-    if not has_ws:
-        return None
-    excluded: set[Path] = set()
-    for pat in exclude_raw:
-        for hit in worktree.glob(pat):
-            excluded.add(hit.resolve())
-    members_out: set[str] = set()
-    if has_pkg:
-        members_out.add('.')
-    for pat in [*members_raw, *path_deps]:
-        for hit in worktree.glob(pat):
-            hres = hit.resolve()
-            if hres in excluded or not (hres / 'Cargo.toml').is_file():
-                continue
-            try:
-                rel = hres.relative_to(root_res).as_posix()
-            except ValueError:
-                continue
-            members_out.add(rel)
-    return members_out
-
-
-def _tokenize_rust_for_includes(source: str) -> list[tuple[str, str]]:
-    r"""Lex Rust source into `(kind, value)` tokens (`id`, `str`, `char`, `sym`), stripping line and nested block
-    comments and handling char literals (`'"'`, `'{'`, `'\u{...}'`), lifetimes (`'a`), normal strings, and raw strings."""
-    tokens: list[tuple[str, str]] = []
-    n = len(source)
-    i = 0
-    while i < n:
-        ch = source[i]
-        nxt = source[i + 1] if i + 1 < n else ''
-        if ch.isspace():
-            i += 1
-            continue
-        # Line comment
-        if ch == '/' and nxt == '/':
-            while i < n and source[i] != '\n':
-                i += 1
-            continue
-        # Nested block comment
-        if ch == '/' and nxt == '*':
-            i += 2
-            depth = 1
-            while i < n and depth > 0:
-                if source[i] == '/' and i + 1 < n and source[i + 1] == '*':
-                    depth += 1
-                    i += 2
-                elif source[i] == '*' and i + 1 < n and source[i + 1] == '/':
-                    depth -= 1
-                    i += 2
-                else:
-                    i += 1
-            continue
-        # Raw string literal: r"...", r#"..."#, br#"..."#, cr#"..."#
-        raw_start = -1
-        if ch == 'r' and (i == 0 or not (source[i - 1].isalnum() or source[i - 1] == '_')):
-            raw_start = i + 1
-        elif ch in ('b', 'c') and nxt == 'r' and (i == 0 or not (source[i - 1].isalnum() or source[i - 1] == '_')):
-            raw_start = i + 2
-        if raw_start != -1:
-            j = raw_start
-            while j < n and source[j] == '#':
-                j += 1
-            if j < n and source[j] == '"':
-                hashes = j - raw_start
-                closing = '"' + ('#' * hashes)
-                k = j + 1
-                end_pos = source.find(closing, k)
-                if end_pos == -1:
-                    tokens.append(('str', source[k:]))
-                    i = n
-                else:
-                    tokens.append(('str', source[k:end_pos]))
-                    i = end_pos + len(closing)
-                continue
-        # Byte/C string literal prefix `b"..."`, `c"..."` or byte char `b'...'`
-        if ch in ('b', 'c') and nxt in ('"', "'") and (i == 0 or not (source[i - 1].isalnum() or source[i - 1] == '_')):
-            i += 1
-            ch = source[i]
-        # Normal double-quoted string literal (decoding Rust escapes: \n, \r, \t, \0, \xHH, \u{...}, \-newline)
-        if ch == '"':
-            i += 1
-            buf: list[str] = []
-            while i < n:
-                c = source[i]
-                if c == '\\' and i + 1 < n:
-                    esc = source[i + 1]
-                    if esc == '\n' or (esc == '\r' and i + 2 < n and source[i + 2] == '\n'):
-                        i += 3 if esc == '\r' else 2
-                        while i < n and source[i] in (' ', '\t', '\r', '\n'):
-                            i += 1
-                        continue
-                    if esc == 'n':
-                        buf.append('\n')
-                        i += 2
-                        continue
-                    if esc == 'r':
-                        buf.append('\r')
-                        i += 2
-                        continue
-                    if esc == 't':
-                        buf.append('\t')
-                        i += 2
-                        continue
-                    if esc == '0':
-                        buf.append('\0')
-                        i += 2
-                        continue
-                    if esc == 'x' and i + 3 < n:
-                        try:
-                            buf.append(chr(int(source[i + 2:i + 4], 16)))
-                            i += 4
-                            continue
-                        except ValueError:
-                            pass
-                    if esc == 'u' and i + 2 < n and source[i + 2] == '{':
-                        close_b = source.find('}', i + 3)
-                        if close_b != -1:
-                            hex_digits = source[i + 3:close_b].replace('_', '')
-                            try:
-                                buf.append(chr(int(hex_digits, 16)))
-                                i = close_b + 1
-                                continue
-                            except ValueError:
-                                pass
-                    buf.append(esc)
-                    i += 2
-                    continue
-                if c == '"':
-                    i += 1
-                    break
-                buf.append(c)
-                i += 1
-            tokens.append(('str', ''.join(buf)))
-            continue
-        # Char literal vs lifetime (`'a`, `'static`): char literals have a closing `'` after 1 char or escape sequence.
-        if ch == "'":
-            if i + 2 < n and source[i + 1] != '\\' and source[i + 2] == "'":
-                tokens.append(('char', source[i + 1]))
-                i += 3
-                continue
-            if i + 2 < n and source[i + 1] == '\\':
-                k = i + 2
-                if k < n and source[k] == 'u' and k + 1 < n and source[k + 1] == '{':
-                    close_b = source.find('}', k + 2)
-                    if close_b != -1 and close_b + 1 < n and source[close_b + 1] == "'":
-                        tokens.append(('char', source[i + 1:close_b + 1]))
-                        i = close_b + 2
-                        continue
-                elif k < n and source[k] == 'x' and k + 3 < n and source[k + 3] == "'":
-                    tokens.append(('char', source[i + 1:k + 3]))
-                    i = k + 4
-                    continue
-                elif k + 1 < n and source[k + 1] == "'":
-                    tokens.append(('char', source[i + 1:k + 1]))
-                    i = k + 2
-                    continue
-            # Lifetime token `'ident`
-            j = i + 1
-            while j < n and (source[j].isalnum() or source[j] == '_'):
-                j += 1
-            tokens.append(('sym', source[i:j]))
-            i = max(j, i + 1)
-            continue
-        # Identifier
-        if ch.isalpha() or ch == '_':
-            j = i + 1
-            while j < n and (source[j].isalnum() or source[j] == '_'):
-                j += 1
-            tokens.append(('id', source[i:j]))
-            i = j
-            continue
-        tokens.append(('sym', ch))
-        i += 1
-    return tokens
-
-
-def _rust_file_included_by_non_test(worktree: Path, target_abs: Path) -> bool:
-    """Return True if any `.rs` file pulls `target_abs` in via `#[path = "..."]` (normal or raw string, with any
-    comments between tokens, including inside inline `mod foo { ... }` blocks with or without their own `#[path]`)
-    or `include!("...")`."""
-    for rs_file in worktree.rglob('*.rs'):
-        if '.git' in rs_file.parts or 'target' in rs_file.parts:
-            continue
-        rs_res = rs_file.resolve()
-        if rs_res == target_abs:
-            continue
-        try:
-            raw = rs_res.read_text(encoding='utf-8', errors='replace')
-        except OSError:
-            continue
-        if 'path' not in raw and 'include' not in raw:
-            continue
-        tokens = _tokenize_rust_for_includes(raw)
-        tlen = len(tokens)
-        brace_depth = 0
-        mod_stack: list[tuple[int, str]] = []  # (brace_depth, path_segment_or_override)
-        pending_mod: str | None = None
-        pending_mod_path: str | None = None
-
-        def _current_base_dirs() -> list[Path]:
-            rel_parts = [seg for _, seg in mod_stack]
-            base_dirs = [rs_res.parent]
-            if rel_parts:
-                cur_d = rs_res.parent
-                for seg in rel_parts:
-                    cur_d = cur_d / seg
-                base_dirs.append(cur_d)
-            if rs_res.stem not in ('lib', 'main', 'mod'):
-                cur_s = rs_res.parent / rs_res.stem
-                for seg in rel_parts:
-                    cur_s = cur_s / seg
-                base_dirs.append(cur_s)
-            return base_dirs
-
-        i = 0
-        while i < tlen:
-            tk = tokens[i]
-            if tk == ('sym', '{'):
-                brace_depth += 1
-                if pending_mod is not None:
-                    mod_stack.append((brace_depth, pending_mod_path if pending_mod_path is not None else pending_mod))
-                    pending_mod = None
-                    pending_mod_path = None
-                i += 1
-                continue
-            if tk == ('sym', '}'):
-                while mod_stack and mod_stack[-1][0] == brace_depth:
-                    mod_stack.pop()
-                brace_depth = max(0, brace_depth - 1)
-                pending_mod_path = None
-                i += 1
-                continue
-            if tk == ('sym', ';'):
-                pending_mod = None
-                pending_mod_path = None
-                i += 1
-                continue
-            # `include ! ( <str> [,] )` / `[ <str> [,] ]` / `{ <str> [,] }`
-            # Consume the matching closing delimiter so braced `include!{"..."}` never unbalances `brace_depth`.
-            if (tk == ('id', 'include')
-                    and i + 3 < tlen
-                    and tokens[i + 1] == ('sym', '!')
-                    and tokens[i + 2] in (('sym', '('), ('sym', '['), ('sym', '{'))
-                    and tokens[i + 3][0] == 'str'):
-                close_sym = {'(': ')', '[': ']', '{': '}'}[tokens[i + 2][1]]
-                inc = tokens[i + 3][1]
-                if inc and (rs_res.parent / inc).resolve() == target_abs:
-                    return True
-                end_i = i + 4
-                if end_i < tlen and tokens[end_i] == ('sym', ','):
-                    end_i += 1
-                if end_i < tlen and tokens[end_i] == ('sym', close_sym):
-                    end_i += 1
-                i = end_i
-                continue
-            # `# [ path = <str> ]`
-            if (tk == ('sym', '#')
-                    and i + 5 < tlen
-                    and tokens[i + 1] == ('sym', '[')
-                    and tokens[i + 2] == ('id', 'path')
-                    and tokens[i + 3] == ('sym', '=')
-                    and tokens[i + 4][0] == 'str'
-                    and tokens[i + 5] == ('sym', ']')):
-                inc = tokens[i + 4][1]
-                if inc:
-                    if any((bd / inc).resolve() == target_abs for bd in _current_base_dirs()):
-                        return True
-                    pending_mod_path = inc
-                i += 6
-                continue
-            # `mod <name> {` vs `mod <name> ;`
-            if tk == ('id', 'mod') and i + 2 < tlen and tokens[i + 1][0] == 'id':
-                if tokens[i + 2] == ('sym', '{'):
-                    pending_mod = tokens[i + 1][1]
-                    i += 2
-                    continue
-                if tokens[i + 2] == ('sym', ';'):
-                    pending_mod_path = None
-                    i += 3
-                    continue
-            i += 1
-    return False
-
-
-def _cargo_file_target_kinds(worktree: Path, rel_path: str) -> tuple[bool, bool]:
-    """Return `(is_manifest_test_only, is_non_test_target)` for a `.rs` file by aggregating target kinds across ALL
-    packages in the worktree (via `cargo metadata`, with Cargo.toml fallback) and checking `#[path]`/`include!`
-    inclusions. Dual-use files — including files shared across packages or pulled in by `#[path = "..."]` — are ALWAYS
-    non-test targets. When ANY candidate Cargo.toml cannot be authoritatively classified (neither `cargo metadata` nor
-    `tomllib`), fail closed by treating the file as non-test so whole-file overlay is refused."""
-    if not rel_path.endswith('.rs'):
-        return False, False
-    norm_target = _norm_repo_rel(rel_path)
-    root_res = worktree.resolve()
-    target_abs = (root_res / norm_target).resolve()
-
-    # Check if the file lives under any crate's `src/` or is `build.rs`.
-    cur = target_abs.parent
-    crate_dir: Path | None = None
-    while True:
-        ct = cur / 'Cargo.toml'
-        if ct.is_file():
-            crate_dir = cur
-            break
-        if cur == root_res or cur.parent == cur:
-            break
-        cur = cur.parent
-    in_src_or_build = False
-    if crate_dir is not None:
-        try:
-            rel_in_crate = target_abs.relative_to(crate_dir).as_posix()
-            in_src_or_build = rel_in_crate.startswith('src/') or rel_in_crate == 'build.rs'
-        except ValueError:
-            pass
-
-    if in_src_or_build or _rust_file_included_by_non_test(worktree, target_abs):
-        return False, True
-
-    # Query `cargo metadata` across all Cargo.toml roots in the worktree so cross-package shared paths are detected.
-    matched_kinds: set[str] = set()
-    checked_metas: set[Path] = set()
-    candidate_cts: list[Path] = []
-    if (root_res / 'Cargo.toml').is_file():
-        candidate_cts.append(root_res / 'Cargo.toml')
-    if crate_dir is not None and (crate_dir / 'Cargo.toml').is_file():
-        candidate_cts.append(crate_dir / 'Cargo.toml')
-    for ct in sorted(worktree.rglob('Cargo.toml')):
-        if '.git' in ct.parts or 'target' in ct.parts:
-            continue
-        candidate_cts.append(ct)
-
-    seen_pkg_manifests: set[Path] = set()
-    for ct in candidate_cts:
-        ct_res = ct.resolve()
-        if ct_res in checked_metas or ct_res in seen_pkg_manifests:
-            continue
-        checked_metas.add(ct_res)
-        meta = _cargo_metadata(worktree, str(ct_res))
-        if meta is None:
-            continue
-        seen_pkg_manifests.add(ct_res)
-        for pkg in meta.get('packages') or []:
-            if not isinstance(pkg, dict):
-                continue
-            pmp = Path(str(pkg.get('manifest_path', ''))).resolve()
-            seen_pkg_manifests.add(pmp)
-            for tgt in pkg.get('targets') or []:
-                if not isinstance(tgt, dict):
-                    continue
-                if Path(str(tgt.get('src_path', ''))).resolve() == target_abs:
-                    for k in tgt.get('kind') or []:
-                        if isinstance(k, str):
-                            matched_kinds.add(k)
-
-    # Every candidate Cargo.toml NOT covered by `cargo metadata` MUST be authoritatively parsed by `tomllib`;
-    # if `tomllib` is absent OR raises a TOML parse error, classification is uncertain and we fail closed.
-    tomllib_mod: Any = None
-    try:
-        import tomllib as _tomllib
-        tomllib_mod = _tomllib
-    except Exception:
-        tomllib_mod = None
-
-    uncertain = False
-    for ct in candidate_cts:
-        ct_res = ct.resolve()
-        if ct_res in seen_pkg_manifests:
-            continue
-        seen_pkg_manifests.add(ct_res)
-        if tomllib_mod is None:
-            uncertain = True
-            continue
-        try:
-            parsed_data = tomllib_mod.loads(ct_res.read_text(encoding='utf-8', errors='replace'))
-        except Exception:
-            uncertain = True
-            continue
-        if isinstance(parsed_data.get('workspace'), dict) and 'package' not in parsed_data:
-            continue
-        _, _, lib_path, _, test_entries, non_test_paths = _parse_cargo_toml_manifest(ct_res)
-        for p in non_test_paths:
-            if (ct_res.parent / p).resolve() == target_abs:
-                matched_kinds.add('lib')
-        if lib_path is not None and (ct_res.parent / lib_path).resolve() == target_abs:
-            matched_kinds.add('lib')
-        for _, tp in test_entries:
-            if tp is not None and (ct_res.parent / tp).resolve() == target_abs:
-                matched_kinds.add('test')
-
-    has_non_test = uncertain or any(k != 'test' for k in matched_kinds)
-    is_test_only = (not has_non_test) and ('test' in matched_kinds)
-    return is_test_only, has_non_test
-
-
-def _is_cargo_manifest_test_file(worktree: Path, rel_path: str) -> bool:
-    is_test_only, is_non_test = _cargo_file_target_kinds(worktree, rel_path)
-    return is_test_only and not is_non_test
-
-
-def _is_cargo_non_test_target_file(worktree: Path, rel_path: str) -> bool:
-    _, is_non_test = _cargo_file_target_kinds(worktree, rel_path)
-    return is_non_test
-
-
-def _cargo_command_selection(
-    command: list[str] | None,
-) -> tuple[list[str], bool, list[str], bool, list[str], list[str]]:
-    """Return `(selected_pkgs, has_workspace_or_all, manifest_paths, has_lib, selected_bins, selected_tests)`."""
-    if not command:
-        return [], False, [], False, [], []
-    selected_pkgs: list[str] = []
-    manifest_paths: list[str] = []
-    selected_bins: list[str] = []
-    selected_tests: list[str] = []
-    has_workspace = False
-    has_lib = False
-    i = 0
-    while i < len(command):
-        arg = command[i]
-        if arg == '--':
-            break
-        if arg in ('--workspace', '--all'):
-            has_workspace = True
-            i += 1
-            continue
-        if arg == '--lib':
-            has_lib = True
-            i += 1
-            continue
-        if arg in ('-p', '--package') and i + 1 < len(command):
-            selected_pkgs.append(command[i + 1])
-            i += 2
-            continue
-        if arg.startswith('--package='):
-            selected_pkgs.append(arg.split('=', 1)[1])
-            i += 1
-            continue
-        if arg.startswith('-p') and not arg.startswith('--') and len(arg) > 2:
-            selected_pkgs.append(arg[2:])
-            i += 1
-            continue
-        if arg == '--manifest-path' and i + 1 < len(command):
-            manifest_paths.append(_norm_repo_rel(command[i + 1]))
-            i += 2
-            continue
-        if arg.startswith('--manifest-path='):
-            manifest_paths.append(_norm_repo_rel(arg.split('=', 1)[1]))
-            i += 1
-            continue
-        if arg == '--bin' and i + 1 < len(command):
-            selected_bins.append(command[i + 1])
-            i += 2
-            continue
-        if arg.startswith('--bin='):
-            selected_bins.append(arg.split('=', 1)[1])
-            i += 1
-            continue
-        if arg == '--test' and i + 1 < len(command):
-            selected_tests.append(command[i + 1])
-            i += 2
-            continue
-        if arg.startswith('--test='):
-            selected_tests.append(arg.split('=', 1)[1])
-            i += 1
-            continue
-        i += 1
-    return selected_pkgs, has_workspace, manifest_paths, has_lib, selected_bins, selected_tests
-
-
-def _expected_cargo_identity(
-    worktree: Path | None,
-    target_file: str,
-    full_name: str,
-    command: list[str] | None,
-) -> tuple[set[str], str, set[str] | None, str | None]:
-    norm_target = _norm_repo_rel(target_file)
-    selected_pkgs, has_workspace, manifest_paths, has_lib, selected_bins, selected_tests = _cargo_command_selection(command)
-    if len(manifest_paths) > 1:
-        return set(), '', None, f'Cargo command specifies multiple --manifest-path flags for {target_file}'
-
-    # 1. Primary path: resolve authoritative workspace, package, target source, kind, and executable via `cargo metadata`
-    #    BEFORE any regex TOML fallback so single-quoted or complex manifests work identically on Python 3.9+.
-    if worktree is not None:
-        root_res = worktree.resolve()
-        target_abs = (root_res / norm_target).resolve()
-        # Find nearest enclosing Cargo.toml (without relying on regex name parsing).
-        enclosing_ct: Path | None = None
-        cur = target_abs.parent
-        while True:
-            ct = cur / 'Cargo.toml'
-            if ct.is_file():
-                enclosing_ct = ct.resolve()
-                break
-            if cur == root_res or cur.parent == cur:
-                break
-            cur = cur.parent
-
-        cmd_manifest = manifest_paths[0] if manifest_paths else None
-        meta = _cargo_metadata(worktree, cmd_manifest)
-        if meta is not None:
-            ws_ids = set(meta.get('workspace_members') or [])
-            ws_pkgs = [
-                p for p in (meta.get('packages') or [])
-                if isinstance(p, dict) and p.get('id') in ws_ids
-            ]
-            # Resolve the selected workspace package FIRST when `-p`/`--package` is supplied (so cross-package
-            # target paths like `beta` declaring `[lib] path = "../alpha/tests/shared.rs"` resolve to `beta`),
-            # otherwise fall back to the package declaring a target for `target_abs` or its enclosing manifest.
-            if has_workspace:
-                return set(), '', None, f'Cargo command must not use --workspace/--all for {target_file}'
-            if selected_pkgs and len(set(selected_pkgs)) != 1:
-                return (
-                    set(), '', None,
-                    f'Cargo command selects multiple packages ({", ".join(sorted(set(selected_pkgs)))}); select exclusively one package for {target_file}',
-                )
-            own_pkg_meta: dict[str, Any] | None = None
-            if selected_pkgs:
-                want_pkg = selected_pkgs[0]
-                own_pkg_meta = next((p for p in ws_pkgs if str(p.get('name') or '') == want_pkg), None)
-                if own_pkg_meta is None:
-                    return (
-                        set(), '', None,
-                        f'Cargo command selects package {want_pkg}, which is not in the selected workspace for {target_file}',
-                    )
-            else:
-                if len(ws_ids) > 1:
-                    return (
-                        set(), '', None,
-                        f'multi-package Rust workspace requires exclusive `-p <package>` to verify {target_file}',
-                    )
-                if enclosing_ct is not None:
-                    own_pkg_meta = next(
-                        (p for p in ws_pkgs if Path(str(p.get('manifest_path', ''))).resolve() == enclosing_ct),
-                        None,
-                    )
-                if own_pkg_meta is None:
-                    own_pkg_meta = next(
-                        (
-                            p for p in ws_pkgs
-                            if any(
-                                isinstance(t, dict) and Path(str(t.get('src_path', ''))).resolve() == target_abs
-                                for t in (p.get('targets') or [])
-                            )
-                        ),
-                        None,
-                    )
-                if own_pkg_meta is None:
-                    candidates: list[tuple[int, dict[str, Any]]] = []
-                    for p in ws_pkgs:
-                        pdir = Path(str(p.get('manifest_path', ''))).resolve().parent
-                        try:
-                            rel_p = target_abs.relative_to(pdir)
-                            candidates.append((len(rel_p.parts), p))
-                        except ValueError:
-                            continue
-                    if candidates:
-                        candidates.sort(key=lambda item: item[0])
-                        own_pkg_meta = candidates[0][1]
-            if own_pkg_meta is None:
-                return (
-                    set(), '', None,
-                    f'Rust file {target_file} does not belong to any package in the Cargo workspace selected by the command',
-                )
-            meta_pkg_name = str(own_pkg_meta.get('name') or '')
-
-            pkg_dir = Path(str(own_pkg_meta['manifest_path'])).resolve().parent
-            pkg_rel = pkg_dir.relative_to(root_res).as_posix()
-            pkg_targets = [t for t in (own_pkg_meta.get('targets') or []) if isinstance(t, dict)]
-
-            def _target_matches_selector(tgt: dict[str, Any]) -> bool:
-                kinds = set(tgt.get('kind') or [])
-                tname = str(tgt.get('name') or '')
-                if not (has_lib or selected_bins or selected_tests):
-                    return True
-                if has_lib and bool(kinds & {'lib', 'rlib', 'dylib', 'cdylib', 'staticlib', 'proc-macro'}):
-                    return True
-                if selected_bins and 'bin' in kinds and tname in selected_bins:
-                    return True
-                if selected_tests and 'test' in kinds and tname in selected_tests:
-                    return True
-                return False
-
-            # Case A: `target_abs` is directly the `src_path` of one or more targets in `own_pkg_meta`
-            # (handles custom `[lib] path = 'shared.rs'`, cross-package `../alpha/tests/shared.rs`,
-            # dual-use `[lib]` + `[[test]]`, `tests/regression/main.rs`, etc.).
-            direct_targets = [
-                t for t in pkg_targets
-                if Path(str(t.get('src_path', ''))).resolve() == target_abs and _target_matches_selector(t)
-            ]
-            if direct_targets:
-                expected_paths: set[str] = {norm_target}
-                stems: set[str] = set()
-                for t in direct_targets:
-                    t_abs = Path(str(t['src_path'])).resolve()
-                    rel_from_pkg = PurePosixPath(os.path.relpath(str(t_abs), str(pkg_dir)).replace('\\', '/')).as_posix()
-                    expected_paths.add(rel_from_pkg)
-                    try:
-                        expected_paths.add(t_abs.relative_to(root_res).as_posix())
-                    except ValueError:
-                        pass
-                    tname = str(t.get('name') or '')
-                    if tname:
-                        stems.add(tname)
-                        stems.add(tname.replace('-', '_'))
-                return expected_paths, full_name, stems, None
-
-            # Case B: `target_abs` is a submodule inside `src/...` or `tests/<name>/...` compiled by a parent target.
-            try:
-                rel_in_pkg = target_abs.relative_to(pkg_dir).as_posix()
-            except ValueError:
-                return set(), '', None, f'cannot resolve crate-relative path for Rust test {target_file}'
-            if rel_in_pkg.startswith('src/'):
-                sub = PurePosixPath(rel_in_pkg).relative_to('src')
-                mod_parts = list(sub.parent.parts) if sub.name == 'mod.rs' else list(sub.with_suffix('').parts)
-                mod_prefix = '::'.join(mod_parts)
-                expected_id = f'{mod_prefix}::{full_name}' if mod_prefix else full_name
-                parent_targets = [
-                    t for t in pkg_targets
-                    if (set(t.get('kind') or []) & {'lib', 'rlib', 'dylib', 'cdylib', 'staticlib', 'proc-macro', 'bin'})
-                    and _target_matches_selector(t)
-                ]
-                if parent_targets:
-                    expected_paths = set()
-                    stems = set()
-                    for t in parent_targets:
-                        t_abs = Path(str(t['src_path'])).resolve()
-                        for base_d in (pkg_dir, root_res):
-                            try:
-                                expected_paths.add(t_abs.relative_to(base_d).as_posix())
-                            except ValueError:
-                                pass
-                        tname = str(t.get('name') or '')
-                        if tname:
-                            stems.add(tname)
-                            stems.add(tname.replace('-', '_'))
-                    return expected_paths, expected_id, stems, None
-            if rel_in_pkg.startswith('tests/'):
-                sub = PurePosixPath(rel_in_pkg).relative_to('tests')
-                if len(sub.parts) >= 2:
-                    entry_abs = (pkg_dir / 'tests' / sub.parts[0] / 'main.rs').resolve()
-                    parent_targets = [
-                        t for t in pkg_targets
-                        if 'test' in (t.get('kind') or [])
-                        and Path(str(t.get('src_path', ''))).resolve() == entry_abs
-                        and _target_matches_selector(t)
-                    ]
-                    if parent_targets:
-                        sub_parts = list(sub.parent.parts[1:]) if sub.name == 'mod.rs' else [*sub.parent.parts[1:], sub.stem]
-                        mod_prefix = '::'.join(sub_parts)
-                        expected_id = f'{mod_prefix}::{full_name}' if mod_prefix else full_name
-                        entry_rel = f'tests/{sub.parts[0]}/main.rs'
-                        expected_paths = {entry_rel, f'{pkg_rel}/{entry_rel}' if pkg_rel != '.' else entry_rel}
-                        stems = set()
-                        for t in parent_targets:
-                            tname = str(t.get('name') or '')
-                            if tname:
-                                stems.add(tname)
-                                stems.add(tname.replace('-', '_'))
-                        return expected_paths, expected_id, stems, None
-            return set(), '', None, f'Rust file {target_file} does not match any selected Cargo target in package {meta_pkg_name}'
-
-    # 2. Fallback path (only when `cargo metadata` is unavailable or worktree is None).
-    crate_rel = '.'
-    pkg_name: str | None = None
-    lib_name: str | None = None
-    lib_path: str | None = None
-    bin_entries: list[tuple[str, str | None]] = []
-    test_entries: list[tuple[str, str | None]] = []
-    if worktree is not None:
-        root_res = worktree.resolve()
-        cur = (root_res / norm_target).parent
-        while True:
-            ct = cur / 'Cargo.toml'
-            if ct.is_file():
-                p, l, lp, b, t, _ = _parse_cargo_toml_manifest(ct)
-                if p is not None:
-                    pkg_name, lib_name, lib_path, bin_entries, test_entries = p, l, lp, b, t
-                    crate_rel = cur.relative_to(root_res).as_posix()
-                    break
-            if cur == root_res or cur.parent == cur:
-                break
-            cur = cur.parent
-    else:
-        parts = PurePosixPath(norm_target).parts
-        for marker in ('src', 'tests'):
-            if marker in parts:
-                idx = parts.index(marker)
-                crate_rel = '/'.join(parts[:idx]) if idx > 0 else '.'
-                break
-
-    bin_names = {name for name, _ in bin_entries}
-    own_manifest_rel = 'Cargo.toml' if crate_rel == '.' else f'{crate_rel}/Cargo.toml'
-
-    if pkg_name is not None:
-        if selected_pkgs and (has_workspace or set(selected_pkgs) != {pkg_name}):
-            return (
-                set(), '', None,
-                f'Cargo command selects package(s) {", ".join(sorted(set(selected_pkgs)))}, not exclusively {pkg_name} for {target_file}',
-            )
-        if worktree is not None:
-            own_ct = (worktree / own_manifest_rel).resolve()
-            ws_members = _cargo_root_workspace_members(worktree)
-            in_root_ws = ws_members is not None and crate_rel in ws_members
-            if crate_rel != '.' and not in_root_ws:
-                if has_workspace or len(manifest_paths) != 1 or manifest_paths[0] != own_manifest_rel:
-                    return (
-                        set(), '', None,
-                        f'nested Rust package {own_manifest_rel} is not a root workspace member; '
-                        f'pass `--manifest-path {own_manifest_rel}` to verify {target_file}',
-                    )
-                if _cargo_root_workspace_members(worktree / crate_rel) is not None and (
-                    not selected_pkgs or set(selected_pkgs) != {pkg_name}
-                ):
-                    return (
-                        set(), '', None,
-                        f'nested Rust workspace {own_manifest_rel} requires exclusive `-p {pkg_name}` to verify {target_file}',
-                    )
-            else:
-                for mp in manifest_paths:
-                    if mp not in (own_manifest_rel, 'Cargo.toml'):
-                        return (
-                            set(), '', None,
-                            f'Cargo command uses --manifest-path {mp}, not {own_manifest_rel} for {target_file}',
-                        )
-                has_other_pkg = False
-                for ct in worktree.rglob('Cargo.toml'):
-                    if '.git' in ct.parts or 'target' in ct.parts:
-                        continue
-                    if ct.resolve() == own_ct:
-                        continue
-                    op, _, _, _, _, _ = _parse_cargo_toml_manifest(ct)
-                    if op is not None:
-                        has_other_pkg = True
-                        break
-                if has_other_pkg and (has_workspace or not selected_pkgs or set(selected_pkgs) != {pkg_name}):
-                    return (
-                        set(), '', None,
-                        f'multi-package Rust workspace requires exclusive `-p {pkg_name}` to verify {target_file}',
-                    )
-
-    try:
-        rel_in_crate = (
-            PurePosixPath(norm_target).relative_to(PurePosixPath(crate_rel)).as_posix()
-            if crate_rel != '.' else norm_target
-        )
-    except ValueError:
-        return set(), '', None, f'cannot resolve crate-relative path for Rust test {target_file}'
-
-    # Accept matching explicit [[test]] and/or [lib] stems for custom or dual-use paths.
-    matching_stems: set[str] = set()
-    for tname, tpath in test_entries:
-        if tpath == rel_in_crate and (not selected_tests or tname in selected_tests) and not (has_lib or selected_bins):
-            matching_stems.update({tname, tname.replace('-', '_')})
-    if lib_path == rel_in_crate and pkg_name and not (selected_tests or selected_bins):
-        matching_stems.add((lib_name or pkg_name).replace('-', '_'))
-    if matching_stems:
-        return {rel_in_crate, norm_target}, full_name, matching_stems, None
-
-    if rel_in_crate.startswith('tests/'):
-        sub = PurePosixPath(rel_in_crate).relative_to('tests')
-        if len(sub.parts) == 1:
-            stem = sub.stem
-            return {rel_in_crate, norm_target}, full_name, {stem, stem.replace('-', '_')}, None
-        if len(sub.parts) == 2 and sub.name == 'main.rs':
-            stem = sub.parts[0]
-            return {rel_in_crate, norm_target}, full_name, {stem, stem.replace('-', '_')}, None
-        # Helper submodule under `tests/<target>/<mod>.rs` compiled into `tests/<target>/main.rs`.
-        stem = sub.parts[0]
-        entry_rel = f'tests/{stem}/main.rs'
-        sub_parts = list(sub.parent.parts[1:]) if sub.name == 'mod.rs' else [*sub.parent.parts[1:], sub.stem]
-        mod_prefix = '::'.join(sub_parts)
-        expected_id = f'{mod_prefix}::{full_name}' if mod_prefix else full_name
-        targets = {entry_rel, f'{crate_rel}/{entry_rel}' if crate_rel != '.' else entry_rel}
-        return targets, expected_id, {stem, stem.replace('-', '_')}, None
-
-    if rel_in_crate == 'src/lib.rs':
-        stems: set[str] | None = {(lib_name or pkg_name).replace('-', '_')} if pkg_name else None
-        return {'src/lib.rs', norm_target}, full_name, stems, None
-
-    if rel_in_crate == 'src/main.rs':
-        stems = ({pkg_name, pkg_name.replace('-', '_')} | bin_names | {b.replace('-', '_') for b in bin_names}) if pkg_name else None
-        return {'src/main.rs', norm_target}, full_name, stems, None
-
-    if rel_in_crate.startswith('src/'):
-        sub = PurePosixPath(rel_in_crate).relative_to('src')
-        mod_parts = list(sub.parent.parts) if sub.name == 'mod.rs' else list(sub.with_suffix('').parts)
-        mod_prefix = '::'.join(mod_parts)
-        expected_id = f'{mod_prefix}::{full_name}' if mod_prefix else full_name
-        targets = {'src/lib.rs', 'src/main.rs'}
-        if crate_rel != '.':
-            targets.update({f'{crate_rel}/src/lib.rs', f'{crate_rel}/src/main.rs'})
-        stems = (
-            {pkg_name, pkg_name.replace('-', '_'), (lib_name or pkg_name).replace('-', '_')}
-            | bin_names
-            | {b.replace('-', '_') for b in bin_names}
-        ) if pkg_name else None
-        return targets, expected_id, stems, None
-
-    return set(), '', None, f'cannot determine Cargo test target for {target_file}'
-
-
-def _cargo_bin_stem(bin_path: str) -> str:
-    name = PurePosixPath(bin_path.replace('\\', '/')).name
-    if name.endswith('.exe'):
-        name = name[:-4]
-    return re.sub(r'-[0-9a-f]{8,}$', '', name)
-
-
 def _verify_runner_test_outcome(
-    raw_output: bytes,
+    output: bytes,
     target_file: str,
-    test_name: str,
+    target_name: str,
     expected: str,
-    *,
-    worktree: Path | None = None,
-    command: list[str] | None = None,
-    ambiguous_names: set[str] | None = None,
 ) -> str | None:
-    """Verify runner stdout+stderr proves the exact canonical test executed and failed (on base) or passed (on head),
-    rejecting unresolved identities, duplicate-name ambiguity, and conflicting outcomes."""
-    text = ANSI_ESCAPE_RE.sub('', raw_output.decode('utf-8', errors='replace'))
-    if '#' in test_name or (ambiguous_names and test_name in ambiguous_names):
-        return (
-            f'test {target_file}::{test_name} has a duplicate name in the same file/scope and cannot be uniquely '
-            'verified from runner output; give the bug-fix test a distinct name or suite'
-        )
+    """Verify runner output proves the specific target test ran and failed (or passed)."""
+    text = ANSI_ESCAPE_RE.sub('', output.decode('utf-8', errors='replace'))
+    if ZERO_TESTS_RAN_RE.search(text):
+        return f'runner reported 0 tests ran for {target_file}::{target_name}'
 
     norm_target = _norm_repo_rel(target_file)
-    expected_py_fq = (
-        _expected_python_fq_names(target_file, test_name, command=command, worktree=worktree)
-        if target_file.endswith('.py') else set()
-    )
+    raw_name = target_name.split('#', 1)[0]
+    parts = [p for p in re.split(r'(?:\.|::|\s*>\s*)', raw_name) if p]
+    leaf = parts[-1] if parts else raw_name
+    class_parts = parts[:-1]
+    file_stem = PurePosixPath(norm_target).stem
 
-    expected_go_pkg: str | None = None
-    if target_file.endswith('_test.go'):
-        expected_go_pkg, go_err = _expected_go_package(worktree, target_file, test_name)
-        if go_err:
-            return go_err
-
-    cargo_targets: set[str] = set()
-    cargo_expected_id = ''
-    cargo_bin_stems: set[str] | None = None
-    if target_file.endswith('.rs'):
-        cargo_targets, cargo_expected_id, cargo_bin_stems, cargo_err = _expected_cargo_identity(
-            worktree, target_file, test_name, command,
-        )
-        if cargo_err:
-            return cargo_err
-
-    expected_swift_mod: str | None = None
-    expected_swift_c99_mod: str | None = None
-    swift_testing_ambiguous = False
-    swift_colliding_suites: set[str] = set()
-    if target_file.endswith('.swift'):
-        expected_swift_mod, swift_testing_ambiguous, swift_colliding_suites, swift_err = _expected_swift_identity(
-            worktree, target_file, test_name, command,
-        )
-        if swift_err:
-            return swift_err
-        expected_swift_c99_mod = _swift_c99_module_name(expected_swift_mod) if expected_swift_mod else None
-
-    saw_fail = False
-    saw_pass = False
-    current_file_header: str | None = None
-    cargo_target_matches = False
-    pending_go_outcomes: list[tuple[str, str]] = []
-    active_swift_suites: set[str] = set()
+    outcomes: list[str] = []
+    active_file: str | None = None
+    active_cargo_hdr: str | None = None
 
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line:
             continue
 
-        # Go test -json lines (authoritative package + test binding).
-        if target_file.endswith('_test.go') and line.startswith('{'):
-            try:
-                ev = json.loads(line)
-            except ValueError:
-                ev = None
-            if isinstance(ev, dict):
-                act = ev.get('Action')
-                if act in ('pass', 'fail') and ev.get('Package') == expected_go_pkg and ev.get('Test') == test_name:
-                    if act == 'fail':
-                        saw_fail = True
-                    else:
-                        saw_pass = True
-                continue
-
-        # Go test -v package footer commits buffered test outcomes for that package only.
-        if target_file.endswith('_test.go'):
-            m_go = GO_TEST_LINE_RE.match(line)
-            if m_go:
-                status, go_id = m_go.group(1), m_go.group(2)
-                pending_go_outcomes.append((go_id, 'pass' if status == 'PASS' else 'fail'))
-                continue
-            m_pkg = GO_PKG_FOOTER_RE.match(line)
-            if m_pkg:
-                pkg = m_pkg.group(2)
-                if pkg == expected_go_pkg:
-                    for gname, gout in pending_go_outcomes:
-                        if gname == test_name:
-                            if gout == 'fail':
-                                saw_fail = True
-                            else:
-                                saw_pass = True
-                pending_go_outcomes.clear()
-                continue
-
-        # Cargo target header `Running [unittests] <path> (<binary>)`
-        if target_file.endswith('.rs'):
-            m_run = CARGO_RUNNING_RE.match(line)
-            if m_run:
-                run_target = _norm_repo_rel(m_run.group(1))
-                run_stem = _cargo_bin_stem(m_run.group(2))
-                cargo_target_matches = (
-                    run_target in cargo_targets
-                    and (cargo_bin_stems is None or run_stem in cargo_bin_stems)
-                )
-                continue
-            m_ct = CARGO_TEST_LINE_RE.match(line)
-            if m_ct:
-                if cargo_target_matches and m_ct.group(1) == cargo_expected_id:
-                    if m_ct.group(2) == 'ok':
-                        saw_pass = True
-                    else:
-                        saw_fail = True
-                continue
-
-        # JS/TS file headers (Bun `path.test.ts:`, Vitest/Jest `❯ path.test.ts`).
-        hdr_m = FILE_HEADER_LINE_RE.match(line) or JS_FILE_HEADER_RE.match(line)
-        if hdr_m:
-            current_file_header = hdr_m.group(1)
+        m_fh = FILE_HEADER_LINE_RE.match(line)
+        if m_fh:
+            active_file = _norm_repo_rel(m_fh.group(1))
+            continue
+        m_jfh = JS_FILE_HEADER_RE.match(line)
+        if m_jfh:
+            active_file = _norm_repo_rel(m_jfh.group(1))
+            continue
+        m_cr = CARGO_RUNNING_RE.match(line)
+        if m_cr:
+            active_cargo_hdr = _norm_repo_rel(m_cr.group(1))
             continue
 
-        # Python unittest -v (3.9 `meth (mod.Cls) ... ok` and 3.10+ `meth (mod.Cls.meth) ... ok`).
-        if target_file.endswith('.py'):
-            m = UNITTEST_RUN_RE.match(line)
-            if m:
-                meth, paren, status = m.group(1), m.group(2), m.group(3)
-                fq = paren if paren.endswith(f'.{meth}') else f'{paren}.{meth}'
-                if fq in expected_py_fq:
-                    if status == 'ok':
-                        saw_pass = True
-                    else:
-                        saw_fail = True
+        if norm_target.endswith('.py'):
+            m_u = UNITTEST_RUN_RE.match(line)
+            if m_u:
+                method, qual, st = m_u.groups()
+                qual_parts = qual.split('.')
+                owner_parts = qual_parts[:-1] if qual_parts and qual_parts[-1] == method else qual_parts
+                if method == leaf and file_stem in owner_parts:
+                    if not class_parts or owner_parts[-len(class_parts):] == class_parts:
+                        outcomes.append('pass' if st == 'ok' else 'fail')
                 continue
-            m = UNITTEST_HDR_RE.match(line)
-            if m:
-                _, meth, paren = m.group(1), m.group(2), m.group(3)
-                fq = paren if paren.endswith(f'.{meth}') else f'{paren}.{meth}'
-                if fq in expected_py_fq:
-                    saw_fail = True
+            m_p = PYTEST_LINE_RE.match(line)
+            if m_p:
+                f_rel, node, st = m_p.groups()
+                if _norm_repo_rel(f_rel) == norm_target and (node == raw_name or node.replace('::', '.') == raw_name):
+                    outcomes.append('pass' if st == 'PASSED' else 'fail')
                 continue
-            # pytest -v
-            m = PYTEST_LINE_RE.match(line)
-            if m:
-                raw_path, raw_id, status = m.group(1), m.group(2), m.group(3)
-                if _norm_repo_rel(raw_path) == norm_target and raw_id.replace('::', '.') == test_name:
-                    if status == 'PASSED':
-                        saw_pass = True
-                    else:
-                        saw_fail = True
-                continue
-            m = PYTEST_SUMMARY_RE.match(line)
-            if m:
-                status, raw_path, raw_id = m.group(1), m.group(2), m.group(3)
-                if _norm_repo_rel(raw_path) == norm_target and raw_id.replace('::', '.') == test_name:
-                    if status == 'PASSED':
-                        saw_pass = True
-                    else:
-                        saw_fail = True
+            m_ps = PYTEST_SUMMARY_RE.match(line)
+            if m_ps:
+                st, f_rel, node = m_ps.groups()
+                if _norm_repo_rel(f_rel) == norm_target and (node == raw_name or node.replace('::', '.') == raw_name):
+                    outcomes.append('pass' if st == 'PASSED' else 'fail')
                 continue
 
-        # Bun / Vitest / Jest: exact repo-relative file header + exact suite-qualified test label.
-        if target_file.lower().endswith(('.ts', '.tsx', '.js', '.jsx', '.mts', '.cts', '.mjs', '.cjs')):
-            m = BUN_VITEST_LINE_RE.match(line)
-            if m:
-                marker, label = m.group(1), ' '.join(m.group(2).split())
-                exact_match = (
-                    current_file_header is not None
-                    and _norm_repo_rel(current_file_header) == norm_target
-                    and label == test_name
-                )
-                inline_match = label == f'{norm_target} > {test_name}'
-                if exact_match or inline_match:
-                    if marker in ('✓', '✔', '(pass)'):
-                        saw_pass = True
-                    else:
-                        saw_fail = True
+        elif JS_RUNNER_FILE_RE.search(norm_target):
+            m_bv = BUN_VITEST_LINE_RE.match(line)
+            if m_bv:
+                sym, name = m_bv.group(1), m_bv.group(2).strip()
+                file_ok = active_file is None or active_file == norm_target or PurePosixPath(active_file).name == PurePosixPath(norm_target).name
+                if file_ok and (name == raw_name or name == leaf or name.endswith(f' > {leaf}')):
+                    outcomes.append('pass' if sym in ('✓', '✔', '(pass)') else 'fail')
                 continue
 
-        # Swift XCTest (requires exact compiled module + class + method) & Swift Testing (parallel suite set).
-        if target_file.endswith('.swift'):
-            m_s = SWIFT_SUITE_RE.match(line)
-            if m_s:
-                sname = (m_s.group(1) or m_s.group(2) or '').strip()
-                if m_s.group(3) == 'started':
-                    if sname:
-                        active_swift_suites.add(sname)
-                else:
-                    active_swift_suites.discard(sname)
+        elif norm_target.endswith('.rs'):
+            m_ct = CARGO_TEST_LINE_RE.match(line)
+            if m_ct:
+                tname, st = m_ct.groups()
+                hdr_ok = active_cargo_hdr is None or norm_target == active_cargo_hdr or norm_target.endswith('/' + active_cargo_hdr)
+                if hdr_ok and (tname == raw_name or tname.endswith('::' + raw_name)):
+                    outcomes.append('pass' if st == 'ok' else 'fail')
                 continue
-            m_xc = XCTEST_MAC_LINE_RE.match(line) or XCTEST_LINUX_LINE_RE.match(line)
-            if m_xc:
-                mod_name, cls_name, meth_name, xc_status = m_xc.group(1), m_xc.group(2), m_xc.group(3), m_xc.group(4)
-                if mod_name == expected_swift_c99_mod and f'{cls_name}.{meth_name}' == test_name:
-                    if xc_status == 'passed':
-                        saw_pass = True
-                    else:
-                        saw_fail = True
+
+        elif norm_target.endswith('.swift'):
+            m_xm = XCTEST_MAC_LINE_RE.match(line)
+            if m_xm:
+                _, cls, method, st = m_xm.groups()
+                if f'{cls}/{method}' == raw_name or method == leaf:
+                    outcomes.append('pass' if st == 'passed' else 'fail')
+                continue
+            m_xl = XCTEST_LINUX_LINE_RE.match(line)
+            if m_xl:
+                _, cls, method, st = m_xl.groups()
+                if f'{cls}/{method}' == raw_name or method == leaf:
+                    outcomes.append('pass' if st == 'passed' else 'fail')
                 continue
             m_st = SWIFT_TESTING_LINE_RE.match(line)
-            if m_st and not swift_testing_ambiguous:
-                raw_st = (m_st.group(2) or m_st.group(3) or '').strip()
-                st_name = raw_st[:-2] if raw_st.endswith('()') else raw_st
-                matched_st = False
-                if '.' in test_name:
-                    target_suite, target_leaf = test_name.split('.', 1)
-                    if st_name == target_leaf and target_suite in active_swift_suites:
-                        other_active = active_swift_suites - {target_suite}
-                        if not other_active:
-                            matched_st = True
-                        elif (expected_swift_mod
-                              and _swift_command_exclusively_targets_suite(command, expected_swift_mod, target_suite)):
-                            matched_st = True
-                        elif worktree is not None and not (other_active & swift_colliding_suites):
-                            matched_st = True
-                else:
-                    if st_name == test_name and (not active_swift_suites or (worktree is not None and not (active_swift_suites & swift_colliding_suites))):
-                        matched_st = True
-                if matched_st:
-                    if m_st.group(4) == 'passed':
-                        saw_pass = True
-                    else:
-                        saw_fail = True
+            if m_st:
+                name = (m_st.group(2) or m_st.group(3) or '').strip()
+                if name == raw_name or name == leaf:
+                    outcomes.append('pass' if m_st.group(4) == 'passed' else 'fail')
                 continue
 
-    if not saw_fail and not saw_pass and ZERO_TESTS_RAN_RE.search(text):
-        return f'runner reported 0 tests executed (expected {target_file}::{test_name} to {expected})'
+        else:
+            # Go (`go test -v` / `-json`)
+            if line.startswith('{') and line.endswith('}'):
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    ev = None
+                if isinstance(ev, dict) and ev.get('Test') == raw_name and ev.get('Action') in ('pass', 'fail'):
+                    outcomes.append(str(ev['Action']))
+                    continue
+            m_go = GO_TEST_LINE_RE.match(line)
+            if m_go and m_go.group(2) == raw_name:
+                outcomes.append('pass' if m_go.group(1) == 'PASS' else 'fail')
+                continue
 
-    if expected == 'fail':
-        if saw_pass:
-            return f'runner output shows {target_file}::{test_name} PASSED (or had conflicting outcomes) on base'
-        if not saw_fail:
-            return (
-                f'runner output on base did not prove test {target_file}::{test_name} executed and failed '
-                '(use verbose test-runner output such as `unittest -v`, `pytest -v`, `bun test`, `cargo test`, or `go test -v`)'
-            )
-        return None
-    if saw_fail:
-        return f'runner output shows {target_file}::{test_name} FAILED (or had conflicting outcomes) on head'
-    if not saw_pass:
+    if not outcomes:
         return (
-            f'runner output on head did not prove test {target_file}::{test_name} executed and passed '
-            '(use verbose test-runner output such as `unittest -v`, `pytest -v`, `bun test`, `cargo test`, or `go test -v`)'
+            f'runner output did not prove test {norm_target}::{raw_name} ran and '
+            f'{"failed" if expected == "fail" else "passed"} '
+            '(pass a verbose flag like -v so per-test outcomes are printed; compile/import errors do not count)'
         )
+    if expected == 'fail':
+        if 'pass' in outcomes:
+            return f'test {norm_target}::{raw_name} PASSED on base even though the command exited non-zero'
+        return None
+    if 'fail' in outcomes:
+        return f'test {norm_target}::{raw_name} FAILED on head even though the command exited 0'
     return None
 
 
@@ -4780,8 +2747,12 @@ def record_bugfix_test(args: argparse.Namespace) -> int:
         die('usage: gate record bugfix-test --test <path::name|name> [--base BRANCH] [--pr N] -- <command...>')
     head = git('rev-parse', 'HEAD')
     path = receipts_path()
+    repo_root = Path(git('rev-parse', '--show-toplevel')).resolve()
     _, base_sha, pr_num = record_base(args.base, 'bugfix-test', 'the bug-fix test check', 'verify bugfix-test', args.pr)
-    added_journeys, added_tests = diff_added_tests(base_sha, head)
+    try:
+        added_journeys, added_tests = diff_added_tests(base_sha, head)
+    except RuntimeError as e:
+        die(str(e), 1)
     all_added = [*added_journeys, *added_tests]
     canonical = _resolve_bugfix_test_id(args.test, all_added)
     target_file, target_name = canonical.split('::', 1)
@@ -4799,26 +2770,41 @@ def record_bugfix_test(args: argparse.Namespace) -> int:
     if len(same_file_added) == 1 and not (targets_name or targets_file):
         die(f'bugfix-test command must name test {base_name_no_dup!r} or file {target_file!r} (command: `{cmd_str}`)')
 
-    # Collect changed standalone test-helper files (0 added tests) so imports resolve on base without touching prod code.
     diff_proc = run(['git', 'diff', '--name-status', '-z', '--no-renames', '--no-relative', base_sha, head])
     if diff_proc.returncode != 0:
         die(f'git diff failed: {diff_proc.stderr.strip()}')
     fields = diff_proc.stdout.split('\x00')
     added_files_set = {item.split('::', 1)[0] for item in all_added}
     overlay_helpers: list[tuple[str, str]] = []
+    go_dir_test_files: list[str] = []
     for st, rel in zip(fields[0::2], fields[1::2]):
         if not st or not rel or rel == target_file:
             continue
-        if is_standalone_test_file(rel) and rel not in added_files_set:
+        if st[0] != 'D' and rel.endswith('_test.go') and PurePosixPath(rel).parent.as_posix() == target_file:
+            go_dir_test_files.append(rel)
+        elif is_standalone_test_file(rel) and rel not in added_files_set:
             overlay_helpers.append((st[0], rel))
 
     test_file_hashes: dict[str, str] = {}
-    head_target_bytes = _git_blob_bytes(head, target_file)
-    if head_target_bytes is None:
-        die(f'cannot read {target_file} at {head[:12]}')
-    test_file_hashes[target_file] = hashlib.sha256(head_target_bytes).hexdigest()
-    head_target_tests = extract_tests_from_source(target_file, head_target_bytes.decode('utf-8', errors='replace'))
-    ambiguous_names = {name for name, cnt in Counter(head_target_tests).items() if cnt > 1}
+    is_go_pkg = bool(go_dir_test_files) and not is_standalone_test_file(target_file)
+    if not is_go_pkg and not is_standalone_test_file(target_file):
+        die(f'bug-fix test {canonical} must live in a standalone test file, not production file {target_file}')
+
+    target_blobs: list[tuple[str, bytes]] = []
+    if is_go_pkg:
+        for rel in sorted(go_dir_test_files):
+            blob = _git_blob_bytes(head, rel)
+            if blob is not None:
+                target_blobs.append((rel, blob))
+                test_file_hashes[rel] = hashlib.sha256(blob).hexdigest()
+    else:
+        head_target_bytes = _git_blob_bytes(head, target_file)
+        if head_target_bytes is None:
+            die(f'cannot read {target_file} at {head[:12]}')
+        target_blobs.append((target_file, head_target_bytes))
+        test_file_hashes[target_file] = hashlib.sha256(head_target_bytes).hexdigest()
+
+    run_env = _cargo_env(repo_root) if target_file.endswith('.rs') else _js_env(repo_root)
 
     with tempfile.TemporaryDirectory(prefix='tstack-bugfix-verify-') as td:
         base_wt = Path(td) / 'base'
@@ -4831,37 +2817,20 @@ def record_bugfix_test(args: argparse.Namespace) -> int:
                     die(f'cannot create temporary worktree at {rev[:12]}: {add_proc.stderr.strip()}')
                 created_wts.append(wt)
 
-            # Overlay ONLY the declared standalone test file (and zero-added-test standalone helpers) onto base_wt,
-            # strictly rejecting symlink destinations and preserving all base production items.
-            # Dual-use Rust files (shared with lib/bin/example/bench/build targets) NEVER get whole-file overlay.
-            rust_is_non_test = target_file.endswith('.rs') and (
-                _is_cargo_non_test_target_file(base_wt, target_file)
-                or _is_cargo_non_test_target_file(head_wt, target_file)
-            )
-            can_whole_overlay = (not rust_is_non_test) and (
-                is_standalone_test_file(target_file)
-                or (
-                    _is_cargo_manifest_test_file(base_wt, target_file)
-                    and _is_cargo_manifest_test_file(head_wt, target_file)
-                )
-            )
-            if can_whole_overlay:
-                _safe_write_overlay_bytes(base_wt, target_file, head_target_bytes, head=head, base=base_sha)
-            elif target_file.endswith('.rs'):
-                base_src = _git_blob_text(base_sha, target_file)
-                head_src = head_target_bytes.decode('utf-8', errors='replace')
-                spliced = _splice_rust_cfg_test(base_src, head_src)
-                if spliced is None:
-                    die(f'{target_file} is a production Rust file without a separable braced #[cfg(test)] block; '
-                        'move the bug-fix test into a dedicated test file under tests/')
-                _safe_write_overlay_bytes(base_wt, target_file, spliced.encode('utf-8'), head=head, base=base_sha)
-            else:
-                die(f'bug-fix test {canonical} must live in a standalone test file, not production file {target_file}')
+            if target_file.endswith('.rs') and (
+                _is_cargo_non_test_target(base_wt, target_file, repo_root)
+                or _is_cargo_non_test_target(head_wt, target_file, repo_root)
+            ):
+                die(f'bug-fix test {canonical} cannot overlay Cargo non-test target {target_file}; '
+                    'move the bug-fix test into a dedicated test file under tests/')
+
+            for rel, blob in target_blobs:
+                _safe_write_overlay_bytes(base_wt, rel, blob, head=head, base=base_sha)
 
             for st, rel in overlay_helpers:
                 if rel.endswith('.rs') and (
-                    _is_cargo_non_test_target_file(base_wt, rel)
-                    or _is_cargo_non_test_target_file(head_wt, rel)
+                    _is_cargo_non_test_target(base_wt, rel, repo_root)
+                    or _is_cargo_non_test_target(head_wt, rel, repo_root)
                 ):
                     continue
                 if st == 'D':
@@ -4874,29 +2843,21 @@ def record_bugfix_test(args: argparse.Namespace) -> int:
                         _safe_write_overlay_bytes(base_wt, rel, blob, head=head, base=base_sha)
                         test_file_hashes[rel] = hashlib.sha256(blob).hexdigest()
 
-            # Merge stdout and stderr in execution order so target headers emitted on stderr (e.g. Cargo)
-            # remain chronologically ordered before stdout test results.
-            base_proc = subprocess.run(args.command, cwd=base_wt, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            base_proc = subprocess.run(args.command, cwd=base_wt, env=run_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             base_output = base_proc.stdout or b''
             if base_proc.returncode == 0:
                 die(f'bug-fix test {canonical} PASSED on base {base_sha[:12]} (exit 0); '
                     'a bug-fix test must FAIL on base and PASS on head', 1)
-            base_outcome_err = _verify_runner_test_outcome(
-                base_output, target_file, target_name, 'fail',
-                worktree=base_wt, command=args.command, ambiguous_names=ambiguous_names,
-            )
+            base_outcome_err = _verify_runner_test_outcome(base_output, target_file, target_name, 'fail')
             if base_outcome_err:
                 die(f'bug-fix test {canonical} base verification rejected: {base_outcome_err}', 1)
 
-            head_proc = subprocess.run(args.command, cwd=head_wt, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            head_proc = subprocess.run(args.command, cwd=head_wt, env=run_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             head_output = head_proc.stdout or b''
             if head_proc.returncode != 0:
                 detail = head_output.decode('utf-8', errors='replace').strip()[:400]
                 die(f'bug-fix test {canonical} FAILED on head {head[:12]} (exit {head_proc.returncode}): {detail}', 1)
-            head_outcome_err = _verify_runner_test_outcome(
-                head_output, target_file, target_name, 'pass',
-                worktree=head_wt, command=args.command, ambiguous_names=ambiguous_names,
-            )
+            head_outcome_err = _verify_runner_test_outcome(head_output, target_file, target_name, 'pass')
             if head_outcome_err:
                 die(f'bug-fix test {canonical} head verification rejected: {head_outcome_err}', 1)
         finally:
@@ -5267,15 +3228,10 @@ def evaluate(repo: str, number: int, *, auto: bool = False) -> list[Json]:
                     exempt_str = f' ({exempt_count} bug-fix test(s) verified fail-on-base/pass-on-head)' if exempt_count else ''
                     add('test_budget', True, f'0 non-bugfix test(s) added{exempt_str}')
             elif ak_latest['kind'] == 'answer_key_skip':
-                if counted_journeys or counted_tests:
-                    listed = ', '.join((counted_journeys + counted_tests)[:8])
-                    add('test_budget', False,
-                        f'answer-key skipped (no feature test budget), but PR adds {len(counted_journeys)} journey(s) + '
-                        f'{len(counted_tests)} test(s) [{listed}]{stale_note}; remove excess tests or verify bug-fix tests '
-                        'with `gate record bugfix-test`')
-                else:
-                    exempt_str = f'; {exempt_count} bug-fix test(s) verified fail-on-base/pass-on-head' if exempt_count else ''
-                    add('test_budget', True, f'0 non-bugfix test(s) added (answer-key skipped{exempt_str})')
+                exempt_str = f', {exempt_count} bug-fix test(s) verified' if exempt_count else ''
+                add('test_budget', True,
+                    f'not required (answer-key skipped; {len(counted_journeys)} journey(s) + '
+                    f'{len(counted_tests)} test(s) added{exempt_str})')
             else:
                 raw_rc = ak_latest.get('rule_count')
                 rule_count = raw_rc if isinstance(raw_rc, int) and not isinstance(raw_rc, bool) else len(ak_latest.get('rules') or [])

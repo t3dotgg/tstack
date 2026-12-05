@@ -2260,11 +2260,13 @@ class GateTests(unittest.TestCase):
     def test_test_budget_enforces_sml_tiers_and_journey_cap(self) -> None:
         # S (1-3 rules) = 1 journey + 1 test; M (4-7) = 1 + 2; L (8+) = 1 + 4 (the cap).
         f = self.world()
-        # Add 1 Rust journey + 2 Python tests + 1 TS decoy (counts 0) + GeneratedJourneys.swift adapter (counts 0).
-        (f.work / 'crates' / 'app' / 'tests').mkdir(parents=True, exist_ok=True)
-        (f.work / 'crates' / 'app' / 'tests' / 'journeys.rs').write_text(
-            '#[test]\nfn user_journey_one() {}\n'
+        # Add 1 Python journey + 2 Python tests + 1 helper file with 0 tests + GeneratedJourneys.swift (excluded).
+        (f.work / 'test_user_journey.py').write_text(
+            'import unittest\nfrom app import add\n\n\nclass J(unittest.TestCase):\n'
+            '    def test_journey_one(self):\n        self.assertEqual(add(1, 2), 3)\n'
         )
+        (f.work / 'tests').mkdir(parents=True, exist_ok=True)
+        (f.work / 'tests' / 'helpers.py').write_text('def make_pair():\n    return (2, 3)\n')
         (f.work / 'Targets' / 'AppVerifyUITests').mkdir(parents=True, exist_ok=True)
         (f.work / 'Targets' / 'AppVerifyUITests' / 'GeneratedJourneys.swift').write_text(
             'final class GeneratedJourneys { func testWrappedJourney() {} }\n'
@@ -2275,11 +2277,6 @@ class GateTests(unittest.TestCase):
             '    def test_feat_one(self):\n        self.assertEqual(add(2, 3), 5)\n'
             '    def test_feat_two(self):\n        self.assertEqual(add(3, 4), 7)\n\n\n'
             "if __name__ == '__main__':\n    unittest.main()\n"
-        )
-        (f.work / 'decoy.test.ts').write_text(
-            'const fixture = `test("not a real test", () => {})`;\n'
-            'const re = /abc/;\n'
-            'export const ok = re.test("abc") && fixture.length > 0;\n'
         )
         git(f.work, 'add', '.')
         git(f.work, 'commit', '-qm', 'add 1 journey and 2 tests')
@@ -2312,7 +2309,7 @@ class GateTests(unittest.TestCase):
         self.assertIn('tests 2 > 1', checks_s['test_budget'][1])
         self.assertIn('test_app.py::T.test_feat_one', checks_s['test_budget'][1])
         self.assertIn('test_app.py::T.test_feat_two', checks_s['test_budget'][1])
-        self.assertNotIn('decoy.test.ts', checks_s['test_budget'][1])
+        self.assertNotIn('helpers.py', checks_s['test_budget'][1])
         self.assertNotIn('GeneratedJourneys.swift', checks_s['test_budget'][1])
         self.assertNotIn('test_add', checks_s['test_budget'][1])
         merge_blocked = f.gate('merge', '--repo', 'owner/app', '--pr', '7', '--method', 'merge', env=env)
@@ -2349,23 +2346,15 @@ class GateTests(unittest.TestCase):
         self.assertEqual(bad_arr.returncode, 1, bad_arr.stdout + bad_arr.stderr)
         self.assertIn('does not match the exact rule set', bad_arr.stderr)
 
-        # Add 3 more TS tests covering @effect/vitest `it.effect(...)`, aliased imports, a >4-hop modifier alias chain,
-        # and namespace imports `import * as spec from "bun:test"; spec.test(...)` (total 1 journey + 5 tests) ->
-        # exceeds Tier L (1 + 4)!
-        (f.work / 'extra.test.ts').write_text(
-            'import { it as effIt, test as aliasedTest } from "@effect/vitest";\n'
-            'import * as spec from "bun:test";\n'
-            'const a1 = aliasedTest.concurrent;\n'
-            'const a2 = a1;\n'
-            'const a3 = a2;\n'
-            'const a4 = a3;\n'
-            'const a5 = a4;\n'
-            'a5("ts aliased one", () => {});\n'
-            'effIt.effect("ts effect two", () => {});\n'
-            'spec.test("ts ns three", () => {});\n'
+        # Add 3 more tests (total 1 journey + 5 tests) -> exceeds Tier L cap (1 journey + 4 tests)!
+        (f.work / 'test_extra.py').write_text(
+            'import unittest\nfrom app import add\n\n\nclass E(unittest.TestCase):\n'
+            '    def test_extra_one(self):\n        self.assertEqual(add(1, 1), 2)\n'
+            '    def test_extra_two(self):\n        self.assertEqual(add(2, 2), 4)\n'
+            '    def test_extra_three(self):\n        self.assertEqual(add(3, 3), 6)\n'
         )
-        git(f.work, 'add', 'extra.test.ts')
-        git(f.work, 'commit', '-qm', 'add 3 more ts tests including aliases and namespace import')
+        git(f.work, 'add', 'test_extra.py')
+        git(f.work, 'commit', '-qm', 'add 3 more tests exceeding tier L')
         git(f.work, 'push', '-qf', 'origin', 'feature')
         f.set_github()
         env_l = self._record_graded_all(f, [f'R{i}' for i in range(1, 10)])
@@ -2375,8 +2364,8 @@ class GateTests(unittest.TestCase):
         self.assertEqual(checks_l_over['test_budget'][0], 'FAIL', checks_l_over)
         self.assertIn('over test budget for tier L (9 rule(s), cap 1 journey + 4 test(s))', checks_l_over['test_budget'][1])
         self.assertIn('tests 5 > 4', checks_l_over['test_budget'][1])
-        self.assertIn('extra.test.ts::ts aliased one', checks_l_over['test_budget'][1])
-        self.assertIn('extra.test.ts::ts ns three', checks_l_over['test_budget'][1])
+        self.assertIn('test_extra.py::E.test_extra_one', checks_l_over['test_budget'][1])
+        self.assertIn('test_extra.py::E.test_extra_three', checks_l_over['test_budget'][1])
 
         # Generator redraw uses keytool's pinned UTC environment and UTF-8 pipe decoding even when the caller
         # has TZ=America/New_York, LC_ALL=C, and PYTHONUTF8=0 with unescaped non-ASCII UTF-8 JSON output.
@@ -2410,8 +2399,8 @@ class GateTests(unittest.TestCase):
         )
         self.assertEqual(tz_rec.returncode, 0, tz_rec.stdout + tz_rec.stderr)
 
-        # Pure rename of existing test_app.py (keeping its existing test_add intact while putting the 2 new Python tests
-        # in test_new.py, plus 2 in extra.test.ts -> 4 total) must NOT double-charge test_add;
+        # Pure rename of existing test_app.py (keeping test_add intact while putting 2 tests in test_new.py
+        # and 2 in test_extra.py -> 4 total) must NOT double-charge test_add;
         # adding a 2nd journey still FAILS the journey cap (2 > 1) even on Tier L!
         (f.work / 'test_app.py').write_text(
             'import unittest\nfrom app import add\n\n\nclass T(unittest.TestCase):\n'
@@ -2423,16 +2412,21 @@ class GateTests(unittest.TestCase):
             '    def test_feat_one(self):\n        self.assertEqual(add(2, 3), 5)\n'
             '    def test_feat_two(self):\n        self.assertEqual(add(3, 4), 7)\n'
         )
-        (f.work / 'extra.test.ts').write_text('test("ts one", () => {});\ntest("ts two", () => {});\n')
-        (f.work / 'crates' / 'app' / 'tests' / 'journeys.rs').write_text(
-            '#[test]\nfn user_journey_one() {}\n#[test]\nfn user_journey_two() {}\n'
+        (f.work / 'test_extra.py').write_text(
+            'import unittest\nfrom app import add\n\n\nclass E(unittest.TestCase):\n'
+            '    def test_extra_one(self):\n        self.assertEqual(add(1, 1), 2)\n'
+            '    def test_extra_two(self):\n        self.assertEqual(add(2, 2), 4)\n'
+        )
+        (f.work / 'test_user_journey.py').write_text(
+            'import unittest\nfrom app import add\n\n\nclass J(unittest.TestCase):\n'
+            '    def test_journey_one(self):\n        self.assertEqual(add(1, 2), 3)\n'
+            '    def test_journey_two(self):\n        self.assertEqual(add(2, 3), 5)\n'
         )
         git(f.work, 'mv', 'test_app.py', 'test_app_renamed.py')
         git(f.work, 'add', '.')
         git(f.work, 'commit', '-qm', 'rename test file, 2 journeys and 4 tests')
         git(f.work, 'push', '-qf', 'origin', 'feature')
         f.set_github()
-        # Update proof command for renamed file
         pr = json.loads((f.gh_dir / 'pr.json').read_text())
         reviewed_base = git(f.work, 'merge-base', 'HEAD', pr['baseRefOid'])
         for step in (
@@ -2456,7 +2450,7 @@ class GateTests(unittest.TestCase):
     def test_bugfix_test_outside_budget_verified_mechanically_fail_on_base_pass_on_head(self) -> None:
         # Feature PR on Tier S (2 rules -> cap 1 journey + 1 test) adds:
         # - 1 feature test (passes on base AND head — NOT a bug fix)
-        # - 1 real bug-fix test (fails on base, passes on head)
+        # - 2 real bug-fix tests (fail on base, pass on head)
         f = self.world()
         # First commit on feature creates an ancestor commit (`stack`) so we can later retarget the PR base
         # while keeping HEAD 100% FIXED to test stale bugfix-test receipt detection.
@@ -2534,454 +2528,7 @@ class GateTests(unittest.TestCase):
         self.assertEqual(bad_untargeted.returncode, 2, bad_untargeted.stdout + bad_untargeted.stderr)
         self.assertIn('must target', bad_untargeted.stderr)
 
-        # 5. Rust #[cfg(test)] splice preserves base production items BOTH before and after #[cfg(test)],
-        #    moves preceding outer attributes (`#[cfg(feature = "extra")]`) with the test block instead of
-        #    gating `pub fn after()`, and keeps nested `mod feature { ... }` intact!
-        loader = importlib.machinery.SourceFileLoader('gate_mod_splice', str(GATE))
-        spec = importlib.util.spec_from_loader(loader.name, loader)
-        assert spec is not None
-        gate_mod = importlib.util.module_from_spec(spec)
-        loader.exec_module(gate_mod)
-        base_rs = (
-            'mod feature {\n'
-            '    fn value() -> i32 { 1 }\n'
-            '    #[cfg(feature = "extra")]\n'
-            '    #[cfg(test)]\n'
-            '    mod tests { use super::value; #[test] fn old() { assert_eq!(value(), 1); } }\n'
-            '    pub fn after() -> i32 { 2 }\n'
-            '}\n'
-        )
-        head_rs = (
-            'mod feature {\n'
-            '    fn value() -> i32 { 99 }\n'
-            '    #[cfg(feature = "extra")]\n'
-            '    #[cfg(test)]\n'
-            '    mod tests { use super::value; #[test] fn old() {} #[test] fn bug() { assert_eq!(value(), 99); } }\n'
-            '    pub fn after() -> i32 { 999 }\n'
-            '}\n'
-        )
-        spliced = gate_mod._splice_rust_cfg_test(base_rs, head_rs)
-        self.assertIsNotNone(spliced)
-        expected_spliced = (
-            'mod feature { fn value() -> i32 { 1 } pub fn after() -> i32 { 2 } '
-            '#[cfg(feature = "extra")] #[cfg(test)] '
-            'mod tests { use super::value; #[test] fn old() {} #[test] fn bug() { assert_eq!(value(), 99); } } }'
-        )
-        self.assertEqual(' '.join(spliced.split()), expected_spliced)
-
-        # Runner identity parser: strict path/package/suite/module identity across pytest, unittest discover,
-        # Go packages, Bun suites/duplicates, and Cargo module/target headers.
-        self.assertIsNotNone(
-            gate_mod._verify_runner_test_outcome(
-                b'other/test_math.py::TestMath::test_add FAILED [100%]\n',
-                'tests/test_math.py', 'TestMath.test_add', 'fail',
-            )
-        )
-        self.assertIsNotNone(
-            gate_mod._verify_runner_test_outcome(
-                b'.tests/test_math.py::TestMath::test_add FAILED [100%]\n',
-                'tests/test_math.py', 'TestMath.test_add', 'fail',
-            )
-        )
-        self.assertIsNone(
-            gate_mod._verify_runner_test_outcome(
-                b'tests/test_math.py::TestMath::test_add FAILED [100%]\n',
-                'tests/test_math.py', 'TestMath.test_add', 'fail',
-            )
-        )
-        self.assertIsNone(
-            gate_mod._verify_runner_test_outcome(
-                b'test_feature_commutes (test_app.T) ... ok\n',
-                'test_app.py', 'T.test_feature_commutes', 'pass',
-            )
-        )
-        disc_cmd = [sys.executable, '-m', 'unittest', 'discover', '-s', 'tests', '-v']
-        self.assertIsNone(
-            gate_mod._verify_runner_test_outcome(
-                b'test_add (test_math.TestMath) ... ok\n',
-                'tests/test_math.py', 'TestMath.test_add', 'pass',
-                command=disc_cmd,
-            )
-        )
-        self.assertIsNotNone(
-            gate_mod._verify_runner_test_outcome(
-                b'test_add (test_math.TestMath) ... ok\n',
-                'other/test_math.py', 'TestMath.test_add', 'pass',
-                command=disc_cmd,
-            )
-        )
-        self.assertEqual(
-            gate_mod._extract_python_tests(
-                'from unittest import TestCase as Case\n'
-                'class CommonCase(Case): pass\n'
-                'Alias = CommonCase\n'
-                'class Helper:\n    def testConnection(self): pass\n'
-                'class Totals(Alias):\n    def testTotal(self): pass\n'
-                'class TestTotals:\n    def testDiscount(self): pass\n'
-            ),
-            ['Totals.testTotal', 'TestTotals.testDiscount'],
-        )
-        # Function-local TestCase alias must NOT leak into module scope; rebinding to a plain class clears
-        # TestCase status; bare annotations, zero-iteration loops, loop-break vs loop-else bindings, try->except
-        # before later rebinding, qualified unittest.TestCase after leaf shadowing, and guarded `if` blocks work.
-        self.assertEqual(
-            gate_mod._extract_python_tests(
-                'import unittest\n'
-                'class LibraryBase: pass\n'
-                'Case = unittest.TestCase\n'
-                'Case = LibraryBase\n'
-                'class Connection(Case):\n    def testA(self): pass\n    def testB(self): pass\n'
-                'def helper():\n    Case = unittest.TestCase\n    return Case\n'
-                'try:\n    from missing_mod import AcceleratedCase as FallbackCase\n'
-                '    if True:\n        TryCase = unittest.TestCase\n        raise ValueError\n'
-                '    TryCase = LibraryBase\n'
-                'except (ImportError, ValueError):\n    FallbackCase = unittest.TestCase\n'
-                '    class InExcept(TryCase):\n        def testInExcept(self): pass\n'
-                'FallbackCase: type\n'
-                'for _ in ():\n    FallbackCase = LibraryBase\n'
-                'BreakCase = LibraryBase\n'
-                'for _ in (1,):\n    BreakCase = unittest.TestCase\n    break\n'
-                'else:\n    class NeverTc(BreakCase):\n        def testNever(self): pass\n'
-                'ContCase = LibraryBase\n'
-                'for _ in (1,):\n    ContCase = unittest.TestCase\n    continue\n'
-                'else:\n    class LoopElse(ContCase):\n        def testLoopElse(self): pass\n'
-                '    ContCase = LibraryBase\n'
-                'class AfterLoopElse(ContCase):\n    def testAfterHelper(self): pass\n'
-                'FinCase = LibraryBase\n'
-                'for _ in (1,):\n    try:\n        continue\n    finally:\n        FinCase = unittest.TestCase\n'
-                'else:\n    class FinElse(FinCase):\n        def testFin(self): pass\n'
-                'class Checks(FallbackCase):\n    def testFallback(self): pass\n'
-                'TestCase = LibraryBase\n'
-                'if True:\n'
-                '    class Guarded(unittest.TestCase):\n        def testCond(self): pass\n'
-                'class Real(unittest.TestCase):\n    def testReal(self): pass\n'
-            ),
-            ['InExcept.testInExcept', 'LoopElse.testLoopElse', 'FinElse.testFin', 'Checks.testFallback', 'Guarded.testCond', 'Real.testReal'],
-        )
-        # Go TestMain(*testing.M) setup hook (including Unicode param name and trailing comma) is excluded, while
-        # runnable TestMain(*testing.T) and Unicode test identifiers (`TestÉcart`, `TestÜbertrag`, `Testª`, `Testᵃ`) ARE counted.
-        self.assertEqual(
-            gate_mod._extract_go_tests(
-                'package p\nimport "testing"\n'
-                'func TestMain(\n\t\u03bc *testing.M,\n) {}\n'
-                'func TestOne(t *testing.T) {}\n'
-                'func Test\u00c9cart(t *testing.T) {}\n'
-                'func Test\u00dcbertrag(t *testing.T) {}\n'
-                'func Test\u00aa(t *testing.T) {}\n'
-                'func Test\u1d43(t *testing.T) {}\n'
-            ),
-            ['TestOne', 'Test\u00c9cart', 'Test\u00dcbertrag', 'Test\u00aa', 'Test\u1d43'],
-        )
-        self.assertEqual(
-            gate_mod._extract_go_tests(
-                'package p\nimport "testing"\n'
-                'func TestMain(t *testing.T) {}\n'
-            ),
-            ['TestMain'],
-        )
-        src_disc_wt = f.root / 'src_disc_wt'
-        (src_disc_wt / 'src' / 'tests' / 'unit').mkdir(parents=True)
-        (src_disc_wt / 'src' / 'checks').mkdir(parents=True)
-        src_dotted_cmd = [sys.executable, '-m', 'unittest', 'discover', '-s', 'tests.unit', '-t', 'src', '-v']
-        self.assertIsNone(
-            gate_mod._verify_runner_test_outcome(
-                b'testTotal (tests.unit.test_total.Totals) ... ok\n',
-                'src/tests/unit/test_total.py', 'Totals.testTotal', 'pass',
-                worktree=src_disc_wt, command=src_dotted_cmd,
-            )
-        )
-        self.assertIsNone(
-            gate_mod._verify_runner_test_outcome(
-                b'testTotal (checks.test_total.Totals) ... ok\n',
-                'src/checks/test_total.py', 'Totals.testTotal', 'pass',
-                worktree=src_disc_wt, command=[sys.executable, '-m', 'unittest', 'discover', '-s', 'checks', '-t', 'src', '-v'],
-            )
-        )
-        self.assertIsNotNone(
-            gate_mod._verify_runner_test_outcome(
-                b'testTotal (tests.unit.test_total.Totals) ... ok\n',
-                'other/tests/unit/test_total.py', 'Totals.testTotal', 'pass',
-                worktree=src_disc_wt, command=src_dotted_cmd,
-            )
-        )
-        # Go package binding: alpha failure must NOT exempt beta/total_test.go::TestTotal, and duplicate
-        # TestTotal across sibling files in the same package directory must be refused as ambiguous.
-        go_wt = f.root / 'go_wt'
-        (go_wt / 'alpha').mkdir(parents=True)
-        (go_wt / 'beta').mkdir(parents=True)
-        (go_wt / 'go.mod').write_text('module example.com/mod\n\ngo 1.22\n')
-        (go_wt / 'beta' / 'total_test.go').write_text('package beta\nimport "testing"\nfunc TestTotal(t *testing.T) {}\n')
-        alpha_fail = b'=== RUN   TestTotal\n--- FAIL: TestTotal (0.00s)\nFAIL\nFAIL\texample.com/mod/alpha\t0.002s\n'
-        beta_fail = b'=== RUN   TestTotal\n--- FAIL: TestTotal (0.00s)\nFAIL\nFAIL\texample.com/mod/beta\t0.002s\n'
-        self.assertIsNotNone(
-            gate_mod._verify_runner_test_outcome(alpha_fail, 'beta/total_test.go', 'TestTotal', 'fail', worktree=go_wt)
-        )
-        self.assertIsNone(
-            gate_mod._verify_runner_test_outcome(beta_fail, 'beta/total_test.go', 'TestTotal', 'fail', worktree=go_wt)
-        )
-        (go_wt / 'beta' / 'external_test.go').write_text('//go:build extra\npackage beta_test\nimport "testing"\nfunc TestTotal(t *testing.T) {}\n')
-        self.assertIsNotNone(
-            gate_mod._verify_runner_test_outcome(beta_fail, 'beta/external_test.go', 'TestTotal', 'fail', worktree=go_wt)
-        )
-        # Bun/Node suite qualification (including expression-bodied arrow describe and default `node:test` import) + duplicate refusal.
-        bun_src = (
-            'import { describe, test } from "bun:test";\n'
-            'import check from "node:test";\n'
-            'describe("alpha", () => { test("computes total", () => {}); });\n'
-            'describe("beta", () => { test("computes total", () => {}); });\n'
-            'describe("literal", () => test("arrow body", () => {}));\n'
-            'check("node default", () => {});\n'
-        )
-        self.assertEqual(
-            gate_mod._extract_js_ts_tests(bun_src),
-            ['alpha > computes total', 'beta > computes total', 'literal > arrow body', 'node default'],
-        )
-        bun_alpha_pass = b'math.test.ts:\n\xe2\x9c\x93 alpha > computes total [0.10ms]\n'
-        self.assertIsNotNone(
-            gate_mod._verify_runner_test_outcome(bun_alpha_pass, 'math.test.ts', 'beta > computes total', 'pass')
-        )
-        self.assertIsNone(
-            gate_mod._verify_runner_test_outcome(bun_alpha_pass, 'math.test.ts', 'alpha > computes total', 'pass')
-        )
-        self.assertIsNotNone(
-            gate_mod._verify_runner_test_outcome(bun_alpha_pass, 'math.test.ts', 'alpha > computes total#2', 'pass')
-        )
-        # Cargo module/target binding, multi-target `running 0 tests`, and exclusive `-p` for shared integration targets.
-        rs_wt = f.root / 'rs_wt'
-        (rs_wt / 'src').mkdir(parents=True)
-        (rs_wt / 'Cargo.toml').write_text('[package]\nname = "demo"\nversion = "0.1.0"\n')
-        self.assertEqual(gate_mod._extract_rust_tests(head_rs), ['feature::tests::old', 'feature::tests::bug'])
-        cargo_other = b'     Running unittests src/lib.rs (target/debug/deps/demo-1234abcd)\n\nrunning 1 test\ntest other::bug ... FAILED\n'
-        cargo_exact_multi = (
-            b'     Running unittests src/lib.rs (target/debug/deps/demo-1234abcd)\n\nrunning 1 test\n'
-            b'test feature::tests::bug ... ok\n     Running tests/other.rs (target/debug/deps/other-5678ef01)\n\nrunning 0 tests\n'
-        )
-        self.assertIsNotNone(
-            gate_mod._verify_runner_test_outcome(cargo_other, 'src/lib.rs', 'feature::tests::bug', 'fail', worktree=rs_wt)
-        )
-        self.assertIsNone(
-            gate_mod._verify_runner_test_outcome(cargo_exact_multi, 'src/lib.rs', 'feature::tests::bug', 'pass', worktree=rs_wt)
-        )
-        ws_wt = f.root / 'ws_wt'
-        ws_wt.mkdir(parents=True)
-        (ws_wt / 'Cargo.toml').write_text('[workspace]\nmembers = ["alpha", "beta"]\n')
-        for pkg in ('alpha', 'beta'):
-            (ws_wt / pkg / 'src').mkdir(parents=True)
-            (ws_wt / pkg / 'tests').mkdir(parents=True)
-            (ws_wt / pkg / 'Cargo.toml').write_text(
-                f'[package]\nname = "{pkg}"\nversion = "0.1.0"\n[lib]\nname = "shared_lib"\n'
-            )
-            (ws_wt / pkg / 'src' / 'lib.rs').write_text('#[cfg(test)] mod tests { #[test] fn same() {} }\n')
-            (ws_wt / pkg / 'tests' / 'common.rs').write_text('#[test] fn shared() {}\n')
-        cargo_shared_fail = b'     Running tests/common.rs (target/debug/deps/common-aaaaaaaa)\n\nrunning 1 test\ntest shared ... FAILED\n'
-        self.assertIsNotNone(
-            gate_mod._verify_runner_test_outcome(
-                cargo_shared_fail, 'beta/tests/common.rs', 'shared', 'fail',
-                worktree=ws_wt, command=['cargo', 'test', '-p', 'alpha', '-p', 'beta', '--test', 'common'],
-            )
-        )
-        self.assertIsNotNone(
-            gate_mod._verify_runner_test_outcome(
-                cargo_shared_fail, 'beta/tests/common.rs', 'shared', 'fail',
-                worktree=ws_wt, command=['cargo', 'test', '--manifest-path', 'beta/Cargo.toml', '--test', 'common'],
-            )
-        )
-        self.assertIsNone(
-            gate_mod._verify_runner_test_outcome(
-                cargo_shared_fail, 'beta/tests/common.rs', 'shared', 'fail',
-                worktree=ws_wt, command=['cargo', 'test', '-p', 'beta', '--test', 'common'],
-            )
-        )
-        cargo_same_lib = b'     Running unittests src/lib.rs (target/debug/deps/shared_lib-bbbbbbbb)\n\nrunning 1 test\ntest tests::same ... FAILED\n'
-        self.assertIsNotNone(
-            gate_mod._verify_runner_test_outcome(
-                cargo_same_lib, 'beta/src/lib.rs', 'tests::same', 'fail',
-                worktree=ws_wt, command=['cargo', 'test', '-p', 'alpha', '--lib'],
-            )
-        )
-        self.assertIsNotNone(
-            gate_mod._verify_runner_test_outcome(
-                cargo_same_lib, 'alpha/src/lib.rs', 'tests::same', 'fail',
-                worktree=ws_wt, command=['cargo', 'test', '--manifest-path', 'beta/Cargo.toml', 'same'],
-            )
-        )
-        self.assertIsNone(
-            gate_mod._verify_runner_test_outcome(
-                cargo_same_lib, 'beta/src/lib.rs', 'tests::same', 'fail',
-                worktree=ws_wt, command=['cargo', 'test', '-p', 'beta', '--lib'],
-            )
-        )
-        # Directory-based Cargo integration target `alpha/tests/regression/main.rs` emits binary stem `regression`.
-        (ws_wt / 'alpha' / 'tests' / 'regression').mkdir(parents=True)
-        (ws_wt / 'alpha' / 'tests' / 'regression' / 'main.rs').write_text('#[test] fn verifies() {}\n')
-        cargo_dir_int = b'     Running tests/regression/main.rs (target/debug/deps/regression-cccccccc)\n\nrunning 1 test\ntest verifies ... ok\n'
-        self.assertIsNone(
-            gate_mod._verify_runner_test_outcome(
-                cargo_dir_int, 'alpha/tests/regression/main.rs', 'verifies', 'pass',
-                worktree=ws_wt, command=['cargo', 'test', '-p', 'alpha', '--test', 'regression', 'verifies'],
-            )
-        )
-        # Independent nested Cargo package with the same name as root `alpha` (using single-quoted TOML strings)
-        # MUST require `--manifest-path sub/Cargo.toml`, manifest-declared standalone `[[test]]` files outside `tests/`
-        # are recognized for overlay, and dual-use `[lib]`+`[[test]]` files are blocked from whole-file overlay while
-        # still accepting both `--lib` and `--test dual` runner headers.
-        nested_wt = f.root / 'nested_wt'
-        (nested_wt / 'src').mkdir(parents=True)
-        (nested_wt / 'src' / 'lib.rs').write_text('pub fn root_val() {}\n')
-        (nested_wt / 'sub' / 'integration').mkdir(parents=True)
-        (nested_wt / 'Cargo.toml').write_text('[package]\nname = "alpha"\nversion = "0.1.0"\n')
-        (nested_wt / 'sub' / 'Cargo.toml').write_text(
-            "[package]\nname = 'alpha'\nversion = '0.1.0'\n"
-            "[lib]\nname = 'alpha'\npath = 'shared.rs'\n"
-            "[[test]]\nname = 'regression'\npath = 'integration/regression.rs'\n"
-            "[[test]]\nname = 'dual'\npath = 'shared.rs'\n"
-        )
-        (nested_wt / 'sub' / 'shared.rs').write_text('pub fn val() -> bool { true }\n#[cfg(test)] mod tests { #[test] fn same() {} }\n')
-        (nested_wt / 'sub' / 'integration' / 'regression.rs').write_text('#[test] fn reg() {}\n')
-        self.assertTrue(gate_mod._is_cargo_manifest_test_file(nested_wt, 'sub/integration/regression.rs'))
-        self.assertFalse(gate_mod._is_cargo_manifest_test_file(nested_wt, 'sub/shared.rs'))
-        self.assertTrue(gate_mod._is_cargo_non_test_target_file(nested_wt, 'sub/shared.rs'))
-        # Cross-package dual-use: beta declaring `[lib] path = "../alpha/tests/shared.rs"` blocks whole-file overlay
-        # AND accepts `cargo test -p beta --lib` with relative header `Running unittests ../alpha/tests/shared.rs`.
-        xpkg_wt = f.root / 'xpkg_wt'
-        (xpkg_wt / 'alpha' / 'src').mkdir(parents=True)
-        (xpkg_wt / 'alpha' / 'tests').mkdir(parents=True)
-        (xpkg_wt / 'beta').mkdir(parents=True)
-        (xpkg_wt / 'Cargo.toml').write_text('[workspace]\nmembers = ["alpha", "beta"]\n')
-        (xpkg_wt / 'alpha' / 'Cargo.toml').write_text('[package]\nname = "alpha"\nversion = "0.1.0"\n')
-        (xpkg_wt / 'alpha' / 'src' / 'lib.rs').write_text(
-            'const _: char = \'"\';\n'
-            '# /* c */ [path /* c */ = /* c */ "..\\x2ftests\\u{2f}included.rs"] mod inc;\n'
-            'include /* c */ ! (/* c */ "../tests//inc_macro.rs");\n'
-            'mod inner { include!{"empty.inc"} const _: &str = "}"; #[path = "../../tests/in_mod.rs"] mod m; }\n'
-            '#[path = "../tests"] mod via_path { #[path = "via_mod.rs"] mod v; }\n'
-        )
-        (xpkg_wt / 'alpha' / 'tests' / 'included.rs').write_text('pub fn v() -> i32 { 0 }\n#[cfg(test)] mod t { #[test] fn ok() {} }\n')
-        (xpkg_wt / 'alpha' / 'tests' / 'inc_macro.rs').write_text('pub fn im() -> i32 { 0 }\n#[cfg(test)] mod t { #[test] fn ok() {} }\n')
-        (xpkg_wt / 'alpha' / 'tests' / 'in_mod.rs').write_text('pub fn m() -> i32 { 0 }\n#[cfg(test)] mod t { #[test] fn ok() {} }\n')
-        (xpkg_wt / 'alpha' / 'tests' / 'via_mod.rs').write_text('pub fn vm() -> i32 { 0 }\n#[cfg(test)] mod t { #[test] fn ok() {} }\n')
-        (xpkg_wt / 'alpha' / 'tests' / 'shared.rs').write_text('pub fn value() -> i32 { 0 }\n#[cfg(test)] mod tests { #[test] fn verifies() {} }\n')
-        (xpkg_wt / 'beta' / 'Cargo.toml').write_text(
-            '[package]\nname = "beta"\nversion = "0.1.0"\n[lib]\nname = "beta"\npath = "../alpha/tests/shared.rs"\n'
-        )
-        self.assertTrue(gate_mod._is_cargo_non_test_target_file(xpkg_wt, 'alpha/tests/shared.rs'))
-        self.assertTrue(gate_mod._is_cargo_non_test_target_file(xpkg_wt, 'alpha/tests/included.rs'))
-        self.assertTrue(gate_mod._is_cargo_non_test_target_file(xpkg_wt, 'alpha/tests/inc_macro.rs'))
-        self.assertTrue(gate_mod._is_cargo_non_test_target_file(xpkg_wt, 'alpha/tests/in_mod.rs'))
-        self.assertTrue(gate_mod._is_cargo_non_test_target_file(xpkg_wt, 'alpha/tests/via_mod.rs'))
-        # Invalid nested Cargo.toml causes classification to fail closed (refuse whole-file overlay).
-        bad_toml_wt = f.root / 'bad_toml_wt'
-        (bad_toml_wt / 'tests').mkdir(parents=True)
-        (bad_toml_wt / 'nested').mkdir(parents=True)
-        (bad_toml_wt / 'Cargo.toml').write_text('[package]\nname = "okpkg"\nversion = "0.1.0"\n')
-        (bad_toml_wt / 'tests' / 'example.rs').write_text('#[test] fn ex() {}\n')
-        (bad_toml_wt / 'nested' / 'Cargo.toml').write_text('[package]\nname = "nested"\nversion = ???\n')
-        self.assertEqual(gate_mod._cargo_file_target_kinds(bad_toml_wt, 'tests/example.rs'), (False, True))
-        cargo_xpkg_ok = b'     Running unittests ../alpha/tests/shared.rs (target/debug/deps/beta-12345678)\n\nrunning 1 test\ntest tests::verifies ... ok\n'
-        self.assertIsNone(
-            gate_mod._verify_runner_test_outcome(
-                cargo_xpkg_ok, 'alpha/tests/shared.rs', 'tests::verifies', 'pass',
-                worktree=xpkg_wt, command=['cargo', 'test', '-p', 'beta', '--lib', 'tests::verifies', '--', '--exact'],
-            )
-        )
-        # Implicit path-dependency workspace member (`[workspace]` + `alpha = { path = "alpha" }`) is accepted.
-        imp_ws = f.root / 'imp_ws'
-        (imp_ws / 'src').mkdir(parents=True)
-        (imp_ws / 'alpha' / 'src').mkdir(parents=True)
-        (imp_ws / 'Cargo.toml').write_text(
-            '[package]\nname = "rootpkg"\nversion = "0.1.0"\n'
-            '[dependencies]\nalpha = { path = "alpha" }\n'
-            '[workspace]\n'
-        )
-        (imp_ws / 'src' / 'lib.rs').write_text('pub fn r() {}\n')
-        (imp_ws / 'alpha' / 'Cargo.toml').write_text('[package]\nname = "alpha"\nversion = "0.1.0"\n')
-        (imp_ws / 'alpha' / 'src' / 'lib.rs').write_text('#[cfg(test)] mod tests { #[test] fn reg() {} }\n')
-        cargo_imp_ok = b'     Running unittests src/lib.rs (target/debug/deps/alpha-eeeeeeee)\n\nrunning 1 test\ntest tests::reg ... ok\n'
-        self.assertIsNone(
-            gate_mod._verify_runner_test_outcome(
-                cargo_imp_ok, 'alpha/src/lib.rs', 'tests::reg', 'pass',
-                worktree=imp_ws, command=['cargo', 'test', '--offline', '-p', 'alpha', 'tests::reg'],
-            )
-        )
-        cargo_shared_lib = b'     Running unittests shared.rs (target/debug/deps/alpha-dddddddd)\n\nrunning 1 test\ntest tests::same ... FAILED\n'
-        cargo_shared_dual = b'     Running shared.rs (target/debug/deps/dual-ffffffff)\n\nrunning 1 test\ntest tests::same ... ok\n'
-        self.assertIsNotNone(
-            gate_mod._verify_runner_test_outcome(
-                cargo_shared_lib, 'sub/shared.rs', 'tests::same', 'fail',
-                worktree=nested_wt, command=['cargo', 'test', '-p', 'alpha', '--manifest-path', 'Cargo.toml'],
-            )
-        )
-        self.assertIsNone(
-            gate_mod._verify_runner_test_outcome(
-                cargo_shared_lib, 'sub/shared.rs', 'tests::same', 'fail',
-                worktree=nested_wt, command=['cargo', 'test', '--manifest-path', 'sub/Cargo.toml'],
-            )
-        )
-        self.assertIsNone(
-            gate_mod._verify_runner_test_outcome(
-                cargo_shared_dual, 'sub/shared.rs', 'tests::same', 'pass',
-                worktree=nested_wt, command=['cargo', 'test', '--manifest-path', 'sub/Cargo.toml', '--test', 'dual'],
-            )
-        )
-        # Swift XCTest module binding (including hyphenated SwiftPM target names), Swift Testing unanchored/--skip,
-        # prefix-without-delimiter, and regex alternation refusal, plus parallel Swift Testing suites.
-        sw_wt = f.root / 'sw_wt'
-        (sw_wt / 'Tests' / 'AlphaTests').mkdir(parents=True)
-        (sw_wt / 'Tests' / 'BetaTests').mkdir(parents=True)
-        (sw_wt / 'Tests' / 'Review-Tests').mkdir(parents=True)
-        (sw_wt / 'Package.swift').write_text(
-            'let package = Package(name: "P", targets: ['
-            '.testTarget(name: "AlphaTests"), .testTarget(name: "BetaTests"), .testTarget(name: "Review-Tests")])\n'
-        )
-        (sw_wt / 'Tests' / 'AlphaTests' / 'DupTests.swift').write_text('struct DupTests { @Test func same() {} }\n')
-        (sw_wt / 'Tests' / 'BetaTests' / 'DupTests.swift').write_text('struct DupTests { @Test func same() {} }\n')
-        xc_alpha = b"Test Case '-[AlphaTests.TotalTests testTotal]' passed (0.001 seconds).\n"
-        self.assertIsNotNone(
-            gate_mod._verify_runner_test_outcome(xc_alpha, 'Tests/BetaTests/TotalTests.swift', 'TotalTests.testTotal', 'pass', worktree=sw_wt)
-        )
-        self.assertIsNone(
-            gate_mod._verify_runner_test_outcome(xc_alpha, 'Tests/AlphaTests/TotalTests.swift', 'TotalTests.testTotal', 'pass', worktree=sw_wt)
-        )
-        xc_hyphen = b"Test Case '-[Review_Tests.TotalTests testTotal]' passed (0.001 seconds).\n"
-        self.assertIsNone(
-            gate_mod._verify_runner_test_outcome(xc_hyphen, 'Tests/Review-Tests/TotalTests.swift', 'TotalTests.testTotal', 'pass', worktree=sw_wt)
-        )
-        st_dup_fail = '\u25c7 Suite DupTests started.\n\u2718 Test same() failed after 0.001 seconds.\n'.encode('utf-8')
-        self.assertIsNotNone(
-            gate_mod._verify_runner_test_outcome(
-                st_dup_fail, 'Tests/AlphaTests/DupTests.swift', 'DupTests.same', 'fail',
-                worktree=sw_wt, command=['swift', 'test', '--filter', r'^AlphaTests\.Never|BetaTests'],
-            )
-        )
-        self.assertIsNotNone(
-            gate_mod._verify_runner_test_outcome(
-                st_dup_fail, 'Tests/AlphaTests/DupTests.swift', 'DupTests.same', 'fail',
-                worktree=sw_wt, command=['swift', 'test', '--filter', r'AlphaTests\.DupTests/same', '--skip', r'^AlphaTests\.'],
-            )
-        )
-        self.assertIsNotNone(
-            gate_mod._verify_runner_test_outcome(
-                st_dup_fail, 'Tests/AlphaTests/DupTests.swift', 'DupTests.same', 'fail',
-                worktree=sw_wt, command=['swift', 'test', '--filter', r'^AlphaTests'],
-            )
-        )
-        self.assertIsNone(
-            gate_mod._verify_runner_test_outcome(
-                st_dup_fail, 'Tests/AlphaTests/DupTests.swift', 'DupTests.same', 'fail',
-                worktree=sw_wt, command=['swift', 'test', '--filter', r'^AlphaTests\.DupTests/same$'],
-            )
-        )
-        st_parallel = (
-            '\u25c7 Suite SlowTests started.\n'
-            '\u25c7 Suite FastTests started.\n'
-            '\u2714 Suite FastTests passed after 0.001 seconds.\n'
-            '\u2714 Test slowTotal() passed after 0.002 seconds.\n'
-        ).encode('utf-8')
-        self.assertIsNone(
-            gate_mod._verify_runner_test_outcome(st_parallel, 'Tests/AlphaTests/SlowTests.swift', 'SlowTests.slowTotal', 'pass', worktree=sw_wt)
-        )
-
-        # 6. Mechanically verify both real bug-fix tests (`T.test_bugfix_rejects_none` and `Other.test_feature_commutes`)
+        # 5. Mechanically verify both real bug-fix tests (`T.test_bugfix_rejects_none` and `Other.test_feature_commutes`)
         #    with verbose runner output!
         for test_id, unittest_arg in (
             ('test_app.py::T.test_bugfix_rejects_none', 'test_app.T.test_bugfix_rejects_none'),
@@ -3008,7 +2555,7 @@ class GateTests(unittest.TestCase):
             ('PASS', 'tier S (2 rule(s), cap 1 journey + 1 test(s)): added 0 journey(s) + 1 test(s), 2 bug-fix test(s) verified'),
         )
 
-        # 7. Keep HEAD 100% FIXED, retarget PR base from main -> stack: prior bugfix-test receipts on HEAD
+        # 6. Keep HEAD 100% FIXED, retarget PR base from main -> stack: prior bugfix-test receipts on HEAD
         #    must be rejected with the exact stale-base diagnostic!
         old_base = f.base()
         fixed_head = f.head()
