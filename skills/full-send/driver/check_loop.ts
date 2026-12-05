@@ -66,15 +66,79 @@ export type CheckStepResult =
   | { readonly ok: true; readonly restart?: boolean; readonly newHeadSha?: string; readonly claims?: ReadonlyArray<string> }
   | { readonly ok: false; readonly stoppedState: ReplayedRunState };
 
-export function hasResumedAfterSeq(
-  state: ReplayedRunState,
-  stage: VerifyCheckStage,
-  recordedSeq: number,
-  extraPred?: (r: StopResumedRecord) => boolean,
-): boolean {
-  return state.stopResumptions.some(
-    (r) => r.stage === stage && r.recordedSeq > recordedSeq && (!extraPred || extraPred(r)),
-  );
+interface CheckRecords {
+  readonly proof: ReplayedRunState["proofs"][number];
+  readonly grade: ReplayedRunState["grades"][number];
+  readonly sweep: ReplayedRunState["sweeps"][number];
+  readonly integrity: ReplayedRunState["integrityRuns"][number];
+}
+
+type CheckRow<S extends VerifyCheckStage> = {
+  readonly records: (state: ReplayedRunState) => ReadonlyArray<CheckRecords[S]>;
+  /** Pass, failure, and fixable failure; a resume that supplied new config asks for a rerun, any other asks for a fix. */
+  readonly passed: (r: CheckRecords[S]) => boolean;
+  readonly failed: (r: CheckRecords[S]) => boolean;
+  readonly fixable: (r: CheckRecords[S]) => boolean;
+  readonly resumeRequestsFix: (r: StopResumedRecord) => boolean;
+};
+
+const CHECK_ROWS: { readonly [S in VerifyCheckStage]: CheckRow<S> } = {
+  proof: { records: (s) => s.proofs, passed: (r) => r.passed, failed: (r) => !r.passed, fixable: (r) => !r.passed && r.commands.length > 0, resumeRequestsFix: (r) => !r.proofCommands },
+  grade: { records: (s) => s.grades, passed: (r) => r.status === "passed" || r.status === "skipped_no_contract", failed: (r) => r.status === "failed", fixable: (r) => r.status === "failed", resumeRequestsFix: (r) => !r.legacyGradeConfig },
+  sweep: { records: (s) => s.sweeps, passed: (r) => r.status === "passed" || r.status === "skipped", failed: (r) => r.status === "failed", fixable: (r) => r.status === "failed", resumeRequestsFix: (r) => !r.sweepConfig },
+  integrity: { records: (s) => s.integrityRuns, passed: (r) => r.status === "clean" || r.status === "passed", failed: (r) => r.status === "changes_required", fixable: (r) => r.status === "changes_required", resumeRequestsFix: () => true },
+};
+
+/** Where a verification check stands on one head, derived from the reduced journal state. */
+export interface CheckPosition<S extends VerifyCheckStage> {
+  /** The first record that passed the check on this head. */
+  readonly passed?: CheckRecords[S];
+  /** The latest record on this head, when it failed and a fix-requesting resume of the stage came after it. */
+  readonly awaitingFix?: CheckRecords[S];
+  /** Failed records for the check across all heads. */
+  readonly failedCount: number;
+}
+
+export function checkPosition<S extends VerifyCheckStage>(state: ReplayedRunState, stage: S, headSha: string): CheckPosition<S> {
+  const row = CHECK_ROWS[stage] as unknown as CheckRow<S>;
+  const records = row.records(state);
+  const onHead = records.filter((r) => r.headSha === headSha);
+  const latest = onHead.at(-1);
+  const awaitingFix =
+    latest !== undefined &&
+    row.fixable(latest) &&
+    state.stopResumptions.some((r) => r.stage === stage && r.recordedSeq > latest.recordedSeq && row.resumeRequestsFix(r));
+  const passed = onHead.find((r) => row.passed(r));
+  return {
+    ...(passed ? { passed } : {}),
+    ...(awaitingFix ? { awaitingFix: latest } : {}),
+    failedCount: records.filter((r) => row.failed(r)).length,
+  };
+}
+
+/** What a check supplies; the pass shortcut and the resumed limit fix are read from its position. */
+export interface VerificationCheckSpec<S extends VerifyCheckStage> {
+  readonly id: S;
+  readonly maxFixRounds: number;
+  readonly passedPayload: (passed: CheckRecords[S], headSha: string) => Readonly<Record<string, unknown>>;
+  readonly limitFix: (state: ReplayedRunState, failure: CheckRecords[S], failedCount: number, headSha: string) => CheckFixSpec;
+  readonly run: VerificationCheck["run"];
+}
+
+export function defineVerificationCheck<S extends VerifyCheckStage>(spec: VerificationCheckSpec<S>): VerificationCheck {
+  return {
+    id: spec.id,
+    maxFixRounds: spec.maxFixRounds,
+    run: spec.run,
+    passedOnHead: (state, headSha) => {
+      const { passed } = checkPosition(state, spec.id, headSha);
+      return passed ? spec.passedPayload(passed, headSha) : undefined;
+    },
+    resumedLimitFix: (state, headSha) => {
+      const { awaitingFix, failedCount } = checkPosition(state, spec.id, headSha);
+      return awaitingFix ? spec.limitFix(state, awaitingFix, failedCount, headSha) : undefined;
+    },
+  };
 }
 
 export async function applyCheckFailure(

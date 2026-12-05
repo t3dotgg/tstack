@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { assembleBrief, buildOwnerClarificationsSection, writeSharedContractBrief } from "../brief.ts";
 import { runChecker } from "../checker.ts";
-import { type CheckLoopHost, type CheckRunOutcome, hasResumedAfterSeq, runVerificationCheck, type VerificationCheck } from "../check_loop.ts";
+import { type CheckLoopHost, type CheckRunOutcome, defineVerificationCheck, runVerificationCheck } from "../check_loop.ts";
 import { assertCommitLockedGradeResult, formatEffectiveRunnerCommand, GradeOracleDisagreementError, type Grader, type GradeRequest, type GradeResult, KeytoolGrader, mergeRawCasesWithPython, type OracleDisagreementReport, type OracleSpec, verifyRunnerShimOnCommit } from "../grader.ts";
 import { applyCategoryGeneralRulePolicy, computeCategoryStateBeforeSeq, type IntegrityRunRecord, parseJournalFile, replayJournal, sha256Bytes } from "../journal.ts";
 import type { LockFile } from "../lock.ts";
@@ -169,20 +169,11 @@ export async function runVerificationCycle(
     const caps = preflight.capabilities!;
     const resumeHint = `Resume with \`fullsend resume ${runId} --extend-limit <N>\` or \`--answer "<guidance>"\`.`;
 
-    const proofCheck: VerificationCheck = {
+    const proofCheck = defineVerificationCheck({
       id: "proof",
       maxFixRounds: maxProofFixRounds,
-      passedOnHead: (s, sha) => {
-        const p = s.proofs.find((x) => x.headSha === sha && x.passed);
-        return p ? { headSha: sha, summary: p.summary } : undefined;
-      },
-      resumedLimitFix: (s, sha) => {
-        const latest = s.proofs.filter((x) => x.headSha === sha).at(-1);
-        if (!latest || latest.passed || latest.commands.length === 0 || !hasResumedAfterSeq(s, "proof", latest.recordedSeq, (r) => !r.proofCommands)) {
-          return undefined;
-        }
-        return { attempt: s.proofs.filter((x) => !x.passed).length, feedback: `Proof failed on commit ${sha}: ${latest.failureReason ?? latest.summary}` };
-      },
+      passedPayload: (p, sha) => ({ headSha: sha, summary: p.summary }),
+      limitFix: (_s, latest, failedCount, sha) => ({ attempt: failedCount, feedback: `Proof failed on commit ${sha}: ${latest.failureReason ?? latest.summary}` }),
       run: async (s, sha): Promise<CheckRunOutcome> => {
         const attempt = s.proofs.length + 1;
         const proofOut = await proofRunner({
@@ -213,26 +204,17 @@ export async function runVerificationCycle(
         }
         return { kind: "passed", completedPayload: { headSha: sha, summary: proofOut.summary } };
       },
-    };
+    });
 
-    const gradeCheck: VerificationCheck = {
+    const gradeCheck = defineVerificationCheck({
       id: "grade",
       maxFixRounds: maxGradeFixRounds,
-      passedOnHead: (s, sha) =>
-        s.grades.some((g) => g.headSha === sha && (g.status === "passed" || g.status === "skipped_no_contract"))
-          ? { headSha: sha }
-          : undefined,
-      resumedLimitFix: (s, sha) => {
-        const latest = s.grades.filter((g) => g.headSha === sha).at(-1);
-        if (!latest || latest.status !== "failed" || !hasResumedAfterSeq(s, "grade", latest.recordedSeq, (r) => !r.legacyGradeConfig)) {
-          return undefined;
-        }
-        return {
-          attempt: s.grades.filter((g) => g.status === "failed").length,
-          failedRuleIds: latest.failedRuleIds,
-          feedback: latest.reason ?? `Answer-key grade failed on commit ${sha}. Failed rule IDs: ${latest.failedRuleIds.join(", ") || "(none)"}.`,
-        };
-      },
+      passedPayload: (_p, sha) => ({ headSha: sha }),
+      limitFix: (_s, latest, failedCount, sha) => ({
+        attempt: failedCount,
+        failedRuleIds: latest.failedRuleIds,
+        feedback: latest.reason ?? `Answer-key grade failed on commit ${sha}. Failed rule IDs: ${latest.failedRuleIds.join(", ") || "(none)"}.`,
+      }),
       run: async (postProofState): Promise<CheckRunOutcome> => {
       const attempt = postProofState.grades.length + 1;
       if (postProofState.keyStage?.decision === "skipped_no_contract") {
@@ -738,25 +720,16 @@ export async function runVerificationCycle(
       }
       return { kind: "passed", completedPayload: { headSha } };
       },
-    };
+    });
 
-    const sweepCheck: VerificationCheck = {
+    const sweepCheck = defineVerificationCheck({
       id: "sweep",
       maxFixRounds: maxSweepFixRounds,
-      passedOnHead: (s, sha) => {
-        const sw = s.sweeps.find((x) => x.headSha === sha && (x.status === "passed" || x.status === "skipped"));
-        return sw ? { headSha: sha, status: sw.status } : undefined;
-      },
-      resumedLimitFix: (s, sha) => {
-        const latest = s.sweeps.filter((x) => x.headSha === sha).at(-1);
-        if (!latest || latest.status !== "failed" || !hasResumedAfterSeq(s, "sweep", latest.recordedSeq, (r) => !r.sweepConfig)) {
-          return undefined;
-        }
-        return {
-          attempt: s.sweeps.filter((x) => x.status === "failed").length,
-          feedback: `Regression sweep failed on commit ${sha}: ${latest.reason}${latest.unexplainedGroups.length > 0 ? ` (unexplained: ${latest.unexplainedGroups.join(", ")})` : ""}`,
-        };
-      },
+      passedPayload: (sw, sha) => ({ headSha: sha, status: sw.status }),
+      limitFix: (_s, latest, failedCount, sha) => ({
+        attempt: failedCount,
+        feedback: `Regression sweep failed on commit ${sha}: ${latest.reason}${latest.unexplainedGroups.length > 0 ? ` (unexplained: ${latest.unexplainedGroups.join(", ")})` : ""}`,
+      }),
       run: async (postGradeState, sha): Promise<CheckRunOutcome> => {
         const attempt = postGradeState.sweeps.length + 1;
         const sweepDiffBase =
@@ -794,20 +767,13 @@ export async function runVerificationCycle(
         }
         return { kind: "passed", completedPayload: { headSha: sha, status: sweepOut.status } };
       },
-    };
+    });
 
-    const integrityCheck: VerificationCheck = {
+    const integrityCheck = defineVerificationCheck({
       id: "integrity",
       maxFixRounds: maxIntegrityFixRounds,
-      passedOnHead: (s, sha) =>
-        s.integrityRuns.some((i) => i.headSha === sha && (i.status === "clean" || i.status === "passed"))
-          ? { headSha: sha }
-          : undefined,
-      resumedLimitFix: (s, sha) => {
-        const latest = s.integrityRuns.filter((i) => i.headSha === sha).at(-1);
-        if (!latest || latest.status !== "changes_required" || !hasResumedAfterSeq(s, "integrity", latest.recordedSeq)) {
-          return undefined;
-        }
+      passedPayload: (_i, sha) => ({ headSha: sha }),
+      limitFix: (s, latest, failedCount, sha) => {
         const blocking = latest.rulings.filter((r) => r.ruling === "REPLACE" || r.ruling === "REVERT");
         const resumedTriggeredCats = [
           ...new Set(blocking.map((b) => b.category).filter((c): c is string => Boolean(c && s.generalRuleCategories.includes(c)))),
@@ -815,7 +781,7 @@ export async function runVerificationCycle(
         const resumedGeneralRule =
           resumedTriggeredCats.length > 0 ? `\n\n${buildGeneralRuleBuilderInstruction(resumedTriggeredCats)}` : "";
         return {
-          attempt: s.integrityRuns.filter((i) => i.status === "changes_required").length,
+          attempt: failedCount,
           feedback: `Test-integrity rulings require changes on commit ${sha}:\n${blocking.map((b) => `- ${b.flagId} ${b.ruling}${b.rule ? ` ${b.rule}` : ""}${b.category ? ` (category=${b.category})` : ""}: ${b.reason}${b.alternative ? ` Alternative: ${b.alternative}` : ""}`).join("\n")}${resumedGeneralRule}`,
         };
       },
@@ -1119,7 +1085,7 @@ export async function runVerificationCycle(
       }
       return { kind: "passed", completedPayload: { headSha } };
       },
-    };
+    });
 
     let restarted = false;
     for (const check of [proofCheck, gradeCheck, sweepCheck, integrityCheck]) {
