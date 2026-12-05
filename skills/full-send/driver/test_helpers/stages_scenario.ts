@@ -28,8 +28,6 @@ R1. Support standard RFC 4180 CSV with quoted fields containing commas or newlin
 R2. Ignore blank lines and return a summary of imported rows.
 `;
 
-const DOCS_REQUEST = "Update README prose only.\n";
-
 function runGit(args: ReadonlyArray<string>, cwd?: string): string {
   const proc = Bun.spawnSync(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
   if (proc.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${proc.stderr.toString("utf8").trim()}`);
@@ -74,7 +72,6 @@ const makeFinding = (
 
 export const makeBlocker = (id: string, summary = "Multiline quoted field is split prematurely") => makeFinding("blocker", id, summary, 1);
 export const makeShould = (id: string, summary = "Consider streaming large files") => makeFinding("should", id, summary, 2);
-export const makeNit = (id: string, summary = "Rename temp var") => makeFinding("nit", id, summary, null);
 
 export const makeChanges = (base: string, head: string, findings: ReadonlyArray<ReviewerFinding>): ReviewerOutput => ({
   verdict: "CHANGES", reviewed_base: base, reviewed_head: head, findings: [...findings],
@@ -90,9 +87,6 @@ export const makeNoContract = (reason = "No deterministic I/O contract.") => ({
   status: "no_contract" as const, oracle_command: null, rules: [] as string[], reason,
 });
 
-const docsNoContractHandler: FakeOutputHandler = (args) =>
-  makeNoContract(String(args.title ?? "").includes("key_writer_a") ? "A sees docs only." : "B sees docs only.");
-
 export const makeFnEntry = (name: string, signature: string, input_schema: string, output_schema: string) => ({
   kind: "function" as const, name, signature, input_schema, output_schema,
 });
@@ -105,10 +99,6 @@ export const makeContractSpec = (
   status: "contract" as const, oracle_command: null, rules: ["R1"], reason: "Deterministic contract.",
   grade_mode: "oracle-grade" as const, entry_point, base_runner: null, public_fixtures: [...public_fixtures],
   ...overrides,
-});
-
-export const makeArbiterNullRuling = (ruling: "ambiguous" | "no_contract", reason: string) => ({
-  ruling, grade_mode: null, entry_point: null, rules: [] as string[], public_fixtures: [] as unknown[], base_runner: null, reason,
 });
 
 export const makeOracleArtifact = (oracle_source: string, input_gen_source: string, reason = "phase 4b artifact") => ({
@@ -162,40 +152,11 @@ export const pythonShellCmd = (scriptPath: string) =>
     ? `python3 ${scriptPath}`
     : `python3 '${scriptPath.replaceAll("'", "'\"'\"'")}'`;
 
-export const lockWithRole = <K extends keyof LockFile["roles"]>(
-  lock: LockFile,
-  role: K,
-  value: LockFile["roles"][K],
-): LockFile => ({ ...lock, roles: { ...lock.roles, [role]: value } });
-
 export function createDeferred<T = void>() {
   let resolve!: (value: T) => void;
   let reject!: (err: unknown) => void;
   const promise = new Promise<T>((res, rej) => ((resolve = res), (reject = rej)));
   return { promise, resolve, reject };
-}
-
-export function createBarrier(target = 2) {
-  let count = 0;
-  const gate = createDeferred<void>();
-  return {
-    arrive: () => {
-      if ((count += 1) >= target) gate.resolve();
-    },
-    async waitOrFail(label: string, timeoutMs = 2_000) {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        await Promise.race([
-          gate.promise,
-          new Promise<never>((_, rej) => {
-            timer = setTimeout(() => rej(new Error(`Sequential execution detected: ${label} did not overlap`)), timeoutMs);
-          }),
-        ]);
-      } finally {
-        if (timer) clearTimeout(timer);
-      }
-    },
-  };
 }
 
 export async function catchError(fn: () => Promise<unknown>): Promise<unknown> {
@@ -207,27 +168,7 @@ export async function catchError(fn: () => Promise<unknown>): Promise<unknown> {
   }
 }
 
-export function canonicalizeJson(v: unknown): string {
-  if (v === null || typeof v !== "object") return JSON.stringify(v);
-  if (Array.isArray(v)) return `[${v.map(canonicalizeJson).join(",")}]`;
-  const o = v as Record<string, unknown>;
-  return `{${Object.keys(o).sort().map((k) => `${JSON.stringify(k)}:${canonicalizeJson(o[k])}`).join(",")}}`;
-}
-
 export const sha256Hex = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
-
-export const extractProposalBlock = (msg: string, label: "A" | "B") =>
-  msg.match(new RegExp(`#### Proposal ${label}\\n\`\`\`json\\n([\\s\\S]*?)\\n\`\`\``, "u"));
-
-export const projectLaunches = (threads: ReadonlyArray<FakeThreadRecord>) =>
-  threads.map((t) => ({
-    clientRequestId: t.clientRequestId,
-    provider: typeof t.modelSelection?.provider === "string" ? t.modelSelection.provider : undefined,
-    model: typeof t.modelSelection?.model === "string" ? t.modelSelection.model : undefined,
-  }));
-
-export const sortByCid = <T extends { readonly clientRequestId?: string }>(list: ReadonlyArray<T>): T[] =>
-  [...list].sort((a, b) => String(a.clientRequestId).localeCompare(String(b.clientRequestId)));
 
 export interface StageHarnessOptions {
   readonly requestText?: string;
@@ -382,12 +323,6 @@ export function setupTwoRoundReviewer(
   });
   return { calls: () => calls };
 }
-
-export const withDocsHarness = <T>(
-  runId: string,
-  fn: (h: StageHarness) => Promise<T>,
-  outputHandler: FakeOutputHandler = docsNoContractHandler,
-): Promise<T> => withStageHarness(runId, { requestText: DOCS_REQUEST, outputHandler }, fn);
 
 export async function withStageHarness<T>(
   runId: string,

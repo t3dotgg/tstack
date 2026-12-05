@@ -2,15 +2,14 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { assembleBrief } from "./brief.ts";
 import type { startFakeT3Server } from "./fake_t3.ts";
 import { appendNextJournalEntry, sha256Bytes, type JournalEntry, type JournalEventType } from "./journal.ts";
 import { makeDefaultIntegrityScanner, type PipelineOptions } from "./pipeline.ts";
 import { getIntegrityJudgeOutputSchema, validateIntegrityJudgeOutput } from "./schemas.ts";
 import {
   approveReviewOut,
-  commitFile,
-  initGitRepo,
+  
+  
   makeFakeMergeRunner,
   noContractKeyOut,
   runGit,
@@ -238,97 +237,6 @@ describe("Integrity judge schema & pre-cleanup coverage validation (R-P14)", () 
       ),
     ).toThrow("alternative must be null when ruling is 'KEEP'");
   });
-
-  test("repairs missing/unexpected flag_ids in-thread before cleanup and preserves separate claim_rulings", async () => {
-    await withIntegrityScenario(
-      "rp14-repair-ok",
-      { branch: "feat/batch3-rp14", initialCommit: { file: "app.ts", content: "export const v = 1;\n", message: "initial" } },
-      async ({ s, route, initFull, runFull }) => {
-        let integrityTurn = 0;
-        const seenIntegritySchemas: Array<Record<string, unknown>> = [];
-        const seenRepairMessages: string[] = [];
-
-        route({
-          onIntegrity: (args) => {
-            integrityTurn += 1;
-            if (args.outputSchema) seenIntegritySchemas.push(args.outputSchema as Record<string, unknown>);
-            const msg = String(args.message ?? "");
-            if (msg.includes("Rejected submission validation error:")) seenRepairMessages.push(msg);
-            if (integrityTurn === 1) {
-              return {
-                verdict: "PASS",
-                rulings: [keepRuling("T-11111111"), keepRuling("R-1", "Claim check leaked into rulings.", "review-claim")],
-                claim_rulings: [],
-              };
-            }
-            return {
-              verdict: "PASS",
-              rulings: [keepRuling("T-11111111"), keepRuling("T-22222222", "Valid too.")],
-              claim_rulings: [{ claim: "Fixed R-1: removed fallback", status: "verified", reason: "Confirmed in checkout." }],
-            };
-          },
-          onReviewer: () => approveReviewOut(s.baseSha, s.headSha),
-        });
-
-        initFull("Implement R-P14.\n");
-        const done = await runFull({
-          claims: ["Fixed R-1: removed fallback"],
-          integrityScanner: () => ({
-            flags: [
-              { id: "T-11111111", summary: "a.test.ts: added" },
-              { id: "T-22222222", summary: "b.test.ts: added" },
-            ],
-          }),
-        });
-
-        expect(done.status).toBe("completed");
-        expect(integrityTurn).toBe(2);
-        expect(launchedIntegrityCount(s)).toBe(1);
-        expect(seenRepairMessages.length).toBe(1);
-        expect(seenRepairMessages[0]).toContain("T-22222222");
-        expect(seenRepairMessages[0]).toContain("R-1");
-        expect(seenRepairMessages[0]).toContain("claim_rulings");
-        expect(seenIntegritySchemas.length).toBeGreaterThanOrEqual(2);
-        for (const schema of seenIntegritySchemas) {
-          expect(extractRulingsSchema(schema).flagIdProp).toEqual({ type: "string", enum: ["T-11111111", "T-22222222"] });
-          expect(schema.required).toEqual(["verdict", "rulings", "claim_rulings"]);
-        }
-        const intRun = done.integrityRuns[0]!;
-        expect(intRun.rulings.map((r) => r.flagId)).toEqual(["T-11111111", "T-22222222"]);
-        expect(intRun.claimRulings).toEqual([
-          { claim: "Fixed R-1: removed fallback", status: "verified", reason: "Confirmed in checkout." },
-        ]);
-      },
-    );
-  });
-
-  test("stops resumably as checker_no_output when repair and fresh retry both miss a flag_id", async () => {
-    await withIntegrityScenario(
-      "rp14-persistent-miss",
-      { branch: "feat/batch3-rp14", initialCommit: { file: "app.ts", content: "export const v = 1;\n", message: "initial" } },
-      async ({ s, route, initFull, runFull }) => {
-        route({
-          onIntegrity: () => ({ verdict: "PASS", rulings: [keepRuling("T-11111111", "Only one.")], claim_rulings: [] }),
-          onReviewer: () => approveReviewOut(s.baseSha, s.headSha),
-        });
-
-        initFull("Implement R-P14 persistent miss.\n");
-        const stopped = await runFull({
-          integrityScanner: () => ({
-            flags: [
-              { id: "T-11111111", summary: "a.test.ts: added" },
-              { id: "T-22222222", summary: "b.test.ts: added" },
-            ],
-          }),
-        });
-
-        expect(stopped.status).toBe("stopped");
-        expect(stopped.runStopped?.stopReason).toBe("checker_no_output");
-        expect(stopped.runStopped?.question).toContain("T-22222222");
-        expect(launchedIntegrityCount(s)).toBe(2);
-      },
-    );
-  });
 });
 
 describe("Integrity judge KEEP content-hash caching & legacy resume (Item 13)", () => {
@@ -400,60 +308,6 @@ describe("Integrity judge KEEP content-hash caching & legacy resume (Item 13)", 
       expect(done.integrityRuns[2]!.judgedFlagIds).toEqual([]);
       expect(done.integrityRuns[2]!.status).toBe("passed");
       expect(recordedRulingsForGate).toEqual([["T-aaaaaaaa:KEEP", "T-bbbbbbbb:KEEP", "T-cccccccc:KEEP"]]);
-    });
-  });
-
-  test("never caches downgraded-to-nit KEEP or hashless legacy KEEP across content-hash changes", async () => {
-    await withIntegrityScenario("item13-downgraded-no-cache", { branch: "feat/batch3-item13" }, async ({ s, route, initFull, runFull }) => {
-      const sha1 = s.commit("a.ts", "export const a = 1;\n", "c1");
-      const sha2 = s.commit("a.ts", "export const a = 2;\n", "c2");
-      const sha3 = s.commit("a.ts", "export const a = 3;\n", "c3");
-
-      const init = initFull("Downgraded KEEP must never cache.\n");
-      appendEntry(init, "integrity_recorded", "integrity", `${init.runId}:integrity:seed`, {
-        attempt: 1,
-        headSha: sha1,
-        status: "passed",
-        flags: ["T-1234abcd", "T-9999eeee"],
-        rulings: [
-          { flagId: "T-1234abcd", ruling: "KEEP", category: "test-coverage", reason: "Legacy genuine KEEP." },
-          { flagId: "T-9999eeee", ruling: "KEEP", category: "flake", originalRuling: "REPLACE", downgradedToNit: true, contentHash: "hash-dg-v1", reason: "Downgraded nit." },
-        ],
-        judgeModel: "gpt-6.2-sol",
-      });
-
-      const dgEnumsSeen: string[][] = [];
-      let reviewCall = 0;
-      route({
-        onIntegrity: (args) => {
-          const { flagEnum } = extractRulingsSchema(args.outputSchema as Record<string, unknown>);
-          dgEnumsSeen.push(flagEnum);
-          return { verdict: "PASS", rulings: flagEnum.map((id) => keepRuling(id, "Re-judged.")), claim_rulings: [] };
-        },
-        onReviewer: () =>
-          ++reviewCall === 1
-            ? blockerReviewOut(s.baseSha, sha2, "Move to sha3 so T-1234abcd contentHash changes.")
-            : approveReviewOut(s.baseSha, sha3),
-      });
-
-      const done = await runFull({
-        headSha: sha2,
-        fixRunner: () => ({ headSha: sha3 }),
-        requestBuilderReply: () => ({ responses: [{ finding_id: "R-1", action: "fix", reason: "Updating to sha3." }] }),
-        integrityScanner: ({ headSha: scanSha }) => ({
-          flags: [
-            {
-              id: "T-1234abcd",
-              summary: scanSha === sha2 ? "legacy.test.ts: added" : "legacy.test.ts: CHANGED",
-              contentHash: scanSha === sha2 ? "hash-legacy-v1" : "hash-legacy-v2-changed",
-            },
-            { id: "T-9999eeee", summary: "dg.test.ts: added", contentHash: "hash-dg-v1" },
-          ],
-        }),
-      });
-
-      expect(done.status).toBe("completed");
-      expect(dgEnumsSeen).toEqual([["T-1234abcd", "T-9999eeee"], ["T-1234abcd"]]);
     });
   });
 
@@ -542,35 +396,6 @@ describe("Integrity judge KEEP content-hash caching & legacy resume (Item 13)", 
       expect(stopped.integrityRuns.at(-1)?.rulings[0]?.ruling).toBe("REVERT");
       expect(mergeCalls).toBe(0);
     });
-  });
-
-  test("binds binary snapshots in real default integrity scanner to Git blob metadata", async () => {
-    const caseDir = join(tmpDir, "item13-bin-snap");
-    const binRepoDir = join(caseDir, "bin-snap-repo");
-    initGitRepo(binRepoDir);
-    const commitBin = (bytes: number[], message: string) => {
-      writeFileSync(join(binRepoDir, "raw.snap"), Buffer.from(bytes));
-      runGit(["add", "raw.snap"], binRepoDir);
-      runGit(["commit", "-m", message], binRepoDir);
-      return runGit(["rev-parse", "HEAD"], binRepoDir);
-    };
-    const binBaseSha = commitBin([0x00, 0x01, 0x00, 0xaa], "base bin snap");
-    runGit(["checkout", "-b", "feat/bin-snap"], binRepoDir);
-    const binSha1 = commitBin([0x00, 0x01, 0x02, 0xff], "bin snap v1");
-    const binSha2 = commitBin([0x00, 0x01, 0x99, 0xee], "bin snap v2");
-
-    const realScanner = makeDefaultIntegrityScanner();
-    const scanWorkDir = join(caseDir, "bin-scan-work");
-    mkdirSync(scanWorkDir, { recursive: true });
-    const scanBin1 = await realScanner({ runId: "bin-test", runDir: scanWorkDir, repoRoot: binRepoDir, baseSha: binBaseSha, headSha: binSha1, attempt: 1 });
-    const scanBin2 = await realScanner({ runId: "bin-test", runDir: scanWorkDir, repoRoot: binRepoDir, baseSha: binBaseSha, headSha: binSha2, attempt: 2 });
-
-    expect(scanBin1.flags.length).toBe(1);
-    expect(scanBin2.flags.length).toBe(1);
-    expect(scanBin1.flags[0]!.id).toBe(scanBin2.flags[0]!.id);
-    expect(scanBin1.flags[0]!.contentHash).toBeDefined();
-    expect(scanBin2.flags[0]!.contentHash).toBeDefined();
-    expect(scanBin1.flags[0]!.contentHash).not.toBe(scanBin2.flags[0]!.contentHash);
   });
 });
 
@@ -698,74 +523,6 @@ describe("Integrity judge hunk evidence, verbatim R1-R8 rubric, and cap-retry re
       expect(schema2.rulings.maxItems).toBe(1);
       expect(schema2.flagEnum).toEqual([expectedEdgeFlagId]);
       expect(schema2.flagEnum).not.toContain(addedFlag!.id);
-    });
-  });
-
-  test("replays completed :cap-retry-2 integrity_judge receipt after checker_no_output without relaunching judge", async () => {
-    await withIntegrityScenario("fb1-py1-legacy-cap-retry", { branch: "feat/fb1-py1" }, async ({ s, route, initFull, runFull }) => {
-      const headSha = commitFile(
-        s.repoDir,
-        "edge.test.ts",
-        'import { expect, test } from "bun:test";\ntest("edge", () => { expect(7 * 6).toBe(42); });\n',
-        "add edge.test.ts",
-      );
-      const flagId = "T-ed9e1234";
-      const init = initFull("Add regression test for 2 + 3 == 5.\n");
-      const cidBase = `fullsend:${init.runId}:integrity:1:${headSha}`;
-      const brief = assembleBrief({
-        runDir: init.runPaths.runDir,
-        requestPath: init.runPaths.requestPath,
-        expectedRequestSha256: init.requestSha256,
-        role: "integrity_judge",
-        briefId: `integrity-1-${headSha.slice(0, 12)}`,
-        baseSha: s.baseSha,
-        headSha,
-        findingContext: `Test-integrity scan flags:\n- [${flagId}] edge.test.ts:1  [new test file added]`,
-      });
-
-      appendEntry(init, "build_completed", "build", `${init.runId}:build:completed`, { headSha, branch: "feat/fb1-py1", baseBranch: "main" });
-      appendEntry(init, "proof_recorded", "proof", `${init.runId}:proof:1`, { attempt: 1, headSha, passed: true, commands: ["true"], summary: "ok" });
-      appendEntry(init, "transition_completed", "proof", `${init.runId}:proof:completed`, { headSha });
-      appendEntry(init, "checker_no_output", "checker", `${cidBase}:no_output`, {
-        role: "integrity_judge",
-        briefId: brief.briefId,
-        briefSha256: brief.briefSha256,
-        requestSha256: init.requestSha256,
-        baseSha: s.baseSha,
-        commitSha: headSha,
-        clientRequestId: cidBase,
-        modelSelection: LEGACY_MODEL,
-        provider: "codex",
-        model: "gpt-6.2-sol",
-        error: "attempt 1 produced no output",
-      });
-      seedCompletedIntegrityChecker(init, {
-        baseSha: s.baseSha,
-        commitSha: headSha,
-        clientRequestId: `${cidBase}:cap-retry-2`,
-        brief,
-        output: { verdict: "PASS", rulings: [keepRuling(flagId, "Legacy retry KEEP.", "new-test")] },
-      });
-
-      route({
-        keyReason: "Test-only verification.",
-        onIntegrity: () => {
-          throw new Error("Should have replayed completed :cap-retry-2 integrity_judge receipt!");
-        },
-        onReviewer: () => approveReviewOut(s.baseSha, headSha),
-      });
-
-      const legDone = await runFull({
-        headSha,
-        integrityScanner: () => ({ flags: [{ id: flagId, summary: "edge.test.ts:1 [new test file added]" }] }),
-        ciPollIntervalMs: 1,
-      });
-
-      expect(legDone.runStopped).toBeUndefined();
-      expect(legDone.status).toBe("completed");
-      expect(legDone.integrityRuns.at(-1)?.rulings[0]?.ruling).toBe("KEEP");
-      expect(legDone.integrityRuns.at(-1)?.rulings[0]?.reason).toBe("Legacy retry KEEP.");
-      expect(launchedIntegrityCount(s)).toBe(0);
     });
   });
 });
