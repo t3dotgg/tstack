@@ -1884,11 +1884,18 @@ def _resolve_answer_key_rules(
         if not (isinstance(draw_seed, str) and draw_seed.strip()):
             die('answer-key receipt with --input-gen requires a draw_seed to verify the graded rule set', 1)
         cmd = [*shlex.split(input_gen), '--seed', draw_seed.strip(), '--attempt', str(attempt)]
-        proc = subprocess.run(cmd, capture_output=True, text=True, env=_deterministic_child_env())
-        if proc.returncode != 0 or not proc.stdout.strip():
-            die(f'cannot verify graded rule set from --input-gen (exit {proc.returncode}): {proc.stderr.strip()}', 1)
+        proc = subprocess.run(cmd, capture_output=True, env=_deterministic_child_env())
+        stderr_text = proc.stderr.decode('utf-8', errors='replace')
+        if proc.returncode != 0:
+            die(f'cannot verify graded rule set from --input-gen (exit {proc.returncode}): {stderr_text.strip()}', 1)
         try:
-            drawn_data = json.loads(proc.stdout)
+            stdout_text = proc.stdout.decode('utf-8')
+        except UnicodeDecodeError as e:
+            die(f'--input-gen stdout is not valid UTF-8 during rule-set verification: {e}', 1)
+        if not stdout_text.strip():
+            die(f'cannot verify graded rule set from --input-gen (empty stdout): {stderr_text.strip()}', 1)
+        try:
+            drawn_data = json.loads(stdout_text)
         except ValueError as e:
             die(f'--input-gen returned invalid JSON during rule-set verification: {e}', 1)
         drawn_cases = _extract_cases_from_json_data(drawn_data)
@@ -2393,10 +2400,18 @@ def _extract_js_ts_tests(source: str) -> list[str]:
     unnamed = 0
     paren_depth = 0
     brace_depth = 0
-    suite_stack: list[tuple[int, str]] = []
+    suite_stack: list[tuple[str, int, str]] = []  # ('brace'|'expr', depth, title)
     pending_suites: list[tuple[int, str]] = []
     while idx < tlen:
         kind, text = tokens[idx]
+        if (pending_suites
+                and paren_depth >= pending_suites[-1][0]
+                and idx > 1
+                and tokens[idx - 2] == ('sym', '=')
+                and tokens[idx - 1] == ('sym', '>')
+                and not (kind == 'sym' and text == '{')):
+            call_depth, suite_title = pending_suites.pop()
+            suite_stack.append(('expr', call_depth, suite_title))
         if kind == 'sym':
             if text == '(':
                 paren_depth += 1
@@ -2404,6 +2419,8 @@ def _extract_js_ts_tests(source: str) -> list[str]:
                 paren_depth = max(0, paren_depth - 1)
                 while pending_suites and paren_depth < pending_suites[-1][0]:
                     pending_suites.pop()
+                while suite_stack and suite_stack[-1][0] == 'expr' and paren_depth < suite_stack[-1][1]:
+                    suite_stack.pop()
             elif text == '{':
                 brace_depth += 1
                 is_callback_body = (
@@ -2412,9 +2429,9 @@ def _extract_js_ts_tests(source: str) -> list[str]:
                 )
                 if pending_suites and paren_depth >= pending_suites[-1][0] and is_callback_body:
                     _, suite_title = pending_suites.pop()
-                    suite_stack.append((brace_depth, suite_title))
+                    suite_stack.append(('brace', brace_depth, suite_title))
             elif text == '}':
-                while suite_stack and suite_stack[-1][0] == brace_depth:
+                while suite_stack and suite_stack[-1][0] == 'brace' and suite_stack[-1][1] == brace_depth:
                     suite_stack.pop()
                 brace_depth = max(0, brace_depth - 1)
             idx += 1
@@ -2460,7 +2477,7 @@ def _extract_js_ts_tests(source: str) -> list[str]:
                         unnamed += 1
                         name = f'{base_label}{".each" if is_each else ""}#{unnamed}'
                     if suite_stack:
-                        name = ' > '.join([*(title for _, title in suite_stack), name])
+                        name = ' > '.join([*(title for _, _, title in suite_stack), name])
                     found.append(name)
                     idx = j
                     continue
@@ -2851,9 +2868,10 @@ CARGO_RUNNING_RE = re.compile(r'^Running\s+(?:unittests\s+)?([^\s(]+)\s+\(([^)]+
 CARGO_TEST_LINE_RE = re.compile(r'^test\s+([A-Za-z0-9_:]+)\s+\.\.\.\s+(ok|FAILED)\s*$')
 GO_TEST_LINE_RE = re.compile(r'^---\s+(PASS|FAIL):\s+([A-Za-z0-9_/]+)\b')
 GO_PKG_FOOTER_RE = re.compile(r'^(ok|FAIL|\?)\s+(\S+)(?:\s|$)')
-XCTEST_LINE_RE = re.compile(r"^Test Case '-\[(?:[A-Za-z0-9_]+\.)?([A-Za-z0-9_]+)\s+([A-Za-z0-9_]+)\]'\s+(passed|failed)\b")
-SWIFT_SUITE_RE = re.compile(r'^(?:◇|✔|✘)\s+Suite\s+"?([^"]+)"?\s+(?:started|passed|failed)\b')
-SWIFT_TESTING_LINE_RE = re.compile(r'^(✔|✘)\s+Test\s+"([^"]+)"\s+(passed|failed)\b')
+XCTEST_MAC_LINE_RE = re.compile(r"^Test Case '-\[([A-Za-z0-9_]+)\.([A-Za-z0-9_]+)\s+([A-Za-z0-9_]+)\]'\s+(passed|failed)\b")
+XCTEST_LINUX_LINE_RE = re.compile(r"^Test Case '([A-Za-z0-9_]+)\.([A-Za-z0-9_]+)\.([A-Za-z0-9_]+)'\s+(passed|failed)\b")
+SWIFT_SUITE_RE = re.compile(r'^(?:◇|✔|✘)\s+Suite\s+(?:"([^"]+)"|([^\s]+))\s+(started|passed|failed)\b')
+SWIFT_TESTING_LINE_RE = re.compile(r'^(✔|✘)\s+Test\s+(?:"([^"]+)"|([^\s]+))\s+(passed|failed)\b')
 
 
 def _norm_repo_rel(path: str) -> str:
@@ -2864,8 +2882,8 @@ def _norm_repo_rel(path: str) -> str:
     return PurePosixPath(s).as_posix()
 
 
-def _unittest_discovery_top_dir(command: list[str] | None) -> str | None:
-    """Extract `unittest discover` top-level directory (`-t` if given, else `-s`, else `.`), or None if not discover."""
+def _unittest_discovery_roots(command: list[str] | None, worktree: Path | None = None) -> tuple[str, str] | None:
+    """Return `(start_dir_rel, top_level_dir_rel)` for `unittest discover`, supporting dotted package `-s`."""
     if not command:
         return None
     try:
@@ -2904,49 +2922,216 @@ def _unittest_discovery_top_dir(command: list[str] | None) -> str | None:
             i += 1
             continue
         i += 1
-    root = top_dir if top_dir is not None else (start_dir if start_dir is not None else '.')
-    return _norm_repo_rel(root)
+
+    raw_start = start_dir if start_dir is not None else '.'
+    is_dotted_pkg = (
+        '/' not in raw_start
+        and '\\' not in raw_start
+        and '.' in raw_start
+        and not raw_start.startswith('.')
+        and all(part.isidentifier() for part in raw_start.split('.'))
+        and (
+            worktree is None
+            or (not (worktree / raw_start).is_dir() and (worktree / raw_start.replace('.', '/')).is_dir())
+        )
+    )
+    if is_dotted_pkg:
+        start_rel = _norm_repo_rel(raw_start.replace('.', '/'))
+        top_rel = _norm_repo_rel(top_dir) if top_dir is not None else '.'
+        return start_rel, top_rel
+    start_rel = _norm_repo_rel(raw_start)
+    top_rel = _norm_repo_rel(top_dir) if top_dir is not None else start_rel
+    return start_rel, top_rel
 
 
-def _expected_python_fq_names(target_file: str, full_name: str, *, command: list[str] | None = None) -> set[str]:
+def _expected_python_fq_names(
+    target_file: str,
+    full_name: str,
+    *,
+    command: list[str] | None = None,
+    worktree: Path | None = None,
+) -> set[str]:
     norm_file = _norm_repo_rel(target_file)
-    top_dir = _unittest_discovery_top_dir(command)
-    if top_dir is not None and top_dir != '.':
-        try:
-            rel = PurePosixPath(norm_file).relative_to(PurePosixPath(top_dir))
-        except ValueError:
-            return set()
-        mod = '.'.join(rel.with_suffix('').parts)
-        return {f'{mod}.{full_name}'} if mod else {full_name}
+    roots = _unittest_discovery_roots(command, worktree=worktree)
+    if roots is not None:
+        start_rel, top_rel = roots
+        if start_rel != '.':
+            try:
+                PurePosixPath(norm_file).relative_to(PurePosixPath(start_rel))
+            except ValueError:
+                return set()
+        if top_rel != '.':
+            try:
+                rel = PurePosixPath(norm_file).relative_to(PurePosixPath(top_rel))
+            except ValueError:
+                return set()
+            mod = '.'.join(rel.with_suffix('').parts)
+            return {f'{mod}.{full_name}'} if mod else {full_name}
     mod = '.'.join(PurePosixPath(norm_file).with_suffix('').parts)
     return {f'{mod}.{full_name}'} if mod else {full_name}
 
 
-def _expected_go_package(worktree: Path | None, target_file: str) -> str | None:
+def _expected_go_package(worktree: Path | None, target_file: str, test_name: str) -> tuple[str | None, str | None]:
     if worktree is None:
-        return None
+        return None, f'cannot determine Go package import path (missing worktree) for {target_file}'
     norm_target = _norm_repo_rel(target_file)
     root_res = worktree.resolve()
-    cur = (root_res / norm_target).parent
+    target_path = root_res / norm_target
+    pkg_dir = target_path.parent
+    cur = pkg_dir
+    base_import: str | None = None
     while True:
         gomod = cur / 'go.mod'
         if gomod.is_file():
             try:
                 content = gomod.read_text(encoding='utf-8', errors='replace')
             except OSError:
-                return None
+                return None, f'cannot read go.mod for {target_file}'
             m = re.search(r'(?m)^\s*module\s+("([^"]+)"|(\S+))', content)
             if not m:
-                return None
+                return None, f'cannot parse module path from {gomod}'
             mod_path = (m.group(2) or m.group(3) or '').strip()
             if not mod_path:
-                return None
-            rel_dir = (root_res / norm_target).parent.relative_to(cur).as_posix()
-            return mod_path if rel_dir == '.' else f'{mod_path}/{rel_dir}'
+                return None, f'empty module path in {gomod}'
+            rel_dir = pkg_dir.relative_to(cur).as_posix()
+            base_import = mod_path if rel_dir == '.' else f'{mod_path}/{rel_dir}'
+            break
         if cur == root_res or cur.parent == cur:
             break
         cur = cur.parent
-    return None
+    if base_import is None:
+        return None, f'cannot determine Go package import path (missing go.mod) for {target_file}'
+
+    # Refuse if another *_test.go file in the same package directory also defines `test_name`
+    # (Go's test runner reports only the directory's package import path, so same-named tests across
+    # internal/external or build-tagged files in one directory cannot be distinguished).
+    if pkg_dir.is_dir():
+        for sibling in sorted(pkg_dir.glob('*_test.go')):
+            if sibling.resolve() == target_path.resolve():
+                continue
+            try:
+                sib_src = sibling.read_text(encoding='utf-8', errors='replace')
+            except OSError:
+                continue
+            if test_name in _extract_go_tests(sib_src):
+                return (
+                    None,
+                    f'ambiguous Go test {target_file}::{test_name}: sibling file {sibling.name} in the same package '
+                    'directory also defines this test name',
+                )
+
+    return base_import, None
+
+
+def _parse_swift_test_targets(pkg_swift: Path) -> list[tuple[str, str]]:
+    """Return list of (target_name, repo_rel_path_from_pkg_root) for `.testTarget(...)` entries in Package.swift."""
+    try:
+        src = _strip_c_like_comments_and_strings(pkg_swift.read_text(encoding='utf-8', errors='replace'), rust=True)
+    except OSError:
+        return []
+    raw = pkg_swift.read_text(encoding='utf-8', errors='replace')
+    targets: list[tuple[str, str]] = []
+    for m in re.finditer(r'\.testTarget\s*\(', src):
+        # Scan balanced parentheses in raw text starting at m.end() - 1.
+        start = m.end() - 1
+        depth = 0
+        end = start
+        while end < len(raw):
+            if raw[end] == '(':
+                depth += 1
+            elif raw[end] == ')':
+                depth -= 1
+                if depth == 0:
+                    break
+            end += 1
+        body = raw[start:end + 1]
+        nm = re.search(r'\bname\s*:\s*"([^"]+)"', body)
+        if not nm:
+            continue
+        tname = nm.group(1)
+        pm = re.search(r'\bpath\s*:\s*"([^"]+)"', body)
+        tpath = _norm_repo_rel(pm.group(1)) if pm else f'Tests/{tname}'
+        targets.append((tname, tpath))
+    return targets
+
+
+def _swift_command_exclusively_targets_module(command: list[str] | None, target_name: str) -> bool:
+    if not command:
+        return False
+    filters: list[str] = []
+    i = 0
+    while i < len(command):
+        arg = command[i]
+        if arg == '--filter' and i + 1 < len(command):
+            filters.append(command[i + 1])
+            i += 2
+            continue
+        if arg.startswith('--filter='):
+            filters.append(arg.split('=', 1)[1])
+            i += 1
+            continue
+        i += 1
+    if not filters:
+        return False
+    return all(f.startswith(f'{target_name}.') or f.startswith(f'^{target_name}\\.') for f in filters)
+
+
+def _expected_swift_identity(
+    worktree: Path | None,
+    target_file: str,
+    test_name: str,
+    command: list[str] | None,
+) -> tuple[str | None, bool, str | None]:
+    """Return `(expected_module, swift_testing_ambiguous, err)` for a Swift test file."""
+    norm_target = _norm_repo_rel(target_file)
+    parts = PurePosixPath(norm_target).parts
+    expected_mod: str | None = None
+    swift_testing_ambiguous = False
+
+    if worktree is not None:
+        root_res = worktree.resolve()
+        cur = (root_res / norm_target).parent
+        pkg_root: Path | None = None
+        while True:
+            if (cur / 'Package.swift').is_file():
+                pkg_root = cur
+                break
+            if cur == root_res or cur.parent == cur:
+                break
+            cur = cur.parent
+        if pkg_root is not None:
+            rel_from_pkg = (root_res / norm_target).relative_to(pkg_root).as_posix()
+            targets = _parse_swift_test_targets(pkg_root / 'Package.swift')
+            for tname, tpath in targets:
+                try:
+                    PurePosixPath(rel_from_pkg).relative_to(PurePosixPath(tpath))
+                    expected_mod = tname
+                    break
+                except ValueError:
+                    continue
+            if expected_mod is not None:
+                # Check if another Swift test target also defines `test_name` (relevant for Swift Testing output).
+                for other_name, other_path in targets:
+                    if other_name == expected_mod:
+                        continue
+                    other_dir = pkg_root / other_path
+                    if not other_dir.is_dir():
+                        continue
+                    for sf in other_dir.rglob('*.swift'):
+                        try:
+                            if test_name in _extract_swift_tests(sf.read_text(encoding='utf-8', errors='replace')):
+                                if not _swift_command_exclusively_targets_module(command, expected_mod):
+                                    swift_testing_ambiguous = True
+                                break
+                        except OSError:
+                            continue
+                    if swift_testing_ambiguous:
+                        break
+    if expected_mod is None and len(parts) >= 2 and parts[0] == 'Tests':
+        expected_mod = parts[1]
+    if expected_mod is None:
+        return None, False, f'cannot determine Swift test target module for {target_file}'
+    return expected_mod, swift_testing_ambiguous, None
 
 
 def _parse_cargo_toml_names(cargo_toml: Path) -> tuple[str | None, str | None, set[str]]:
@@ -2991,19 +3176,58 @@ def _parse_cargo_toml_names(cargo_toml: Path) -> tuple[str | None, str | None, s
         return pkg_name, lib_name, bin_names
 
 
-def _cargo_command_targets_package(command: list[str] | None, pkg_name: str, crate_rel: str) -> bool:
+def _cargo_command_exclusively_targets_package(
+    command: list[str] | None,
+    pkg_name: str,
+    crate_rel: str,
+    worktree: Path | None = None,
+) -> bool:
     if not command:
         return False
     manifest_rel = 'Cargo.toml' if crate_rel == '.' else f'{crate_rel}/Cargo.toml'
-    for idx, arg in enumerate(command):
-        if arg in ('-p', '--package') and idx + 1 < len(command) and command[idx + 1] == pkg_name:
-            return True
-        if arg == f'--package={pkg_name}' or arg == f'-p{pkg_name}':
-            return True
-        if arg == '--manifest-path' and idx + 1 < len(command) and _norm_repo_rel(command[idx + 1]) == manifest_rel:
-            return True
-        if arg.startswith('--manifest-path=') and _norm_repo_rel(arg.split('=', 1)[1]) == manifest_rel:
-            return True
+    selected_pkgs: list[str] = []
+    manifest_paths: list[str] = []
+    i = 0
+    while i < len(command):
+        arg = command[i]
+        if arg == '--':
+            break
+        if arg in ('--workspace', '--all'):
+            return False
+        if arg in ('-p', '--package') and i + 1 < len(command):
+            selected_pkgs.append(command[i + 1])
+            i += 2
+            continue
+        if arg.startswith('--package='):
+            selected_pkgs.append(arg.split('=', 1)[1])
+            i += 1
+            continue
+        if arg.startswith('-p') and not arg.startswith('--') and len(arg) > 2:
+            selected_pkgs.append(arg[2:])
+            i += 1
+            continue
+        if arg == '--manifest-path' and i + 1 < len(command):
+            manifest_paths.append(_norm_repo_rel(command[i + 1]))
+            i += 2
+            continue
+        if arg.startswith('--manifest-path='):
+            manifest_paths.append(_norm_repo_rel(arg.split('=', 1)[1]))
+            i += 1
+            continue
+        i += 1
+    if selected_pkgs:
+        if len(set(selected_pkgs)) != 1 or selected_pkgs[0] != pkg_name:
+            return False
+        return True
+    if len(manifest_paths) == 1 and manifest_paths[0] == manifest_rel:
+        if worktree is not None:
+            try:
+                ct_text = (worktree / manifest_rel).read_text(encoding='utf-8', errors='replace')
+                if re.search(r'(?m)^\s*\[workspace\]', ct_text):
+                    return False
+            except OSError:
+                return False
+        return True
     return False
 
 
@@ -3050,17 +3274,17 @@ def _expected_cargo_identity(
 
     if rel_in_crate.startswith('tests/'):
         if worktree is not None and pkg_name:
-            # If multiple workspace crates define the same `tests/<file>.rs` path, require explicit `-p <pkg>`.
+            # If multiple workspace crates define the same `tests/<file>.rs` path, require selecting ONLY this package.
             dup_crates = 0
             for ct in worktree.rglob('Cargo.toml'):
                 if '.git' in ct.parts or 'target' in ct.parts:
                     continue
                 if (ct.parent / rel_in_crate).is_file():
                     dup_crates += 1
-            if dup_crates > 1 and not _cargo_command_targets_package(command, pkg_name, crate_rel):
+            if dup_crates > 1 and not _cargo_command_exclusively_targets_package(command, pkg_name, crate_rel, worktree):
                 return (
                     set(), '', None,
-                    f'ambiguous Cargo test target {rel_in_crate} across multiple crates; pass `-p {pkg_name}` to target {target_file}',
+                    f'ambiguous Cargo test target {rel_in_crate} across multiple crates; pass exclusively `-p {pkg_name}` to target {target_file}',
                 )
         stem = PurePosixPath(rel_in_crate).stem
         return {rel_in_crate, norm_target}, full_name, {stem, stem.replace('-', '_')}, None
@@ -3117,8 +3341,6 @@ def _verify_runner_test_outcome(
     """Verify runner stdout+stderr proves the exact canonical test executed and failed (on base) or passed (on head),
     rejecting unresolved identities, duplicate-name ambiguity, and conflicting outcomes."""
     text = ANSI_ESCAPE_RE.sub('', raw_output.decode('utf-8', errors='replace'))
-    if ZERO_TESTS_RAN_RE.search(text):
-        return f'runner reported 0 tests executed (expected {target_file}::{test_name} to {expected})'
     if '#' in test_name or (ambiguous_names and test_name in ambiguous_names):
         return (
             f'test {target_file}::{test_name} has a duplicate name in the same file/scope and cannot be uniquely '
@@ -3126,13 +3348,16 @@ def _verify_runner_test_outcome(
         )
 
     norm_target = _norm_repo_rel(target_file)
-    expected_py_fq = _expected_python_fq_names(target_file, test_name, command=command) if target_file.endswith('.py') else set()
+    expected_py_fq = (
+        _expected_python_fq_names(target_file, test_name, command=command, worktree=worktree)
+        if target_file.endswith('.py') else set()
+    )
 
     expected_go_pkg: str | None = None
     if target_file.endswith('_test.go'):
-        expected_go_pkg = _expected_go_package(worktree, target_file)
-        if expected_go_pkg is None:
-            return f'cannot determine Go package import path (missing go.mod) for {target_file}'
+        expected_go_pkg, go_err = _expected_go_package(worktree, target_file, test_name)
+        if go_err:
+            return go_err
 
     cargo_targets: set[str] = set()
     cargo_expected_id = ''
@@ -3143,6 +3368,15 @@ def _verify_runner_test_outcome(
         )
         if cargo_err:
             return cargo_err
+
+    expected_swift_mod: str | None = None
+    swift_testing_ambiguous = False
+    if target_file.endswith('.swift'):
+        expected_swift_mod, swift_testing_ambiguous, swift_err = _expected_swift_identity(
+            worktree, target_file, test_name, command,
+        )
+        if swift_err:
+            return swift_err
 
     saw_fail = False
     saw_pass = False
@@ -3274,31 +3508,35 @@ def _verify_runner_test_outcome(
                         saw_fail = True
                 continue
 
-        # Swift XCTest & Swift Testing
+        # Swift XCTest (requires exact target module + class + method) & Swift Testing (quoted or unquoted).
         if target_file.endswith('.swift'):
             m_s = SWIFT_SUITE_RE.match(line)
             if m_s:
-                current_swift_suite = m_s.group(1).strip()
+                current_swift_suite = (m_s.group(1) or m_s.group(2) or '').strip() if m_s.group(3) == 'started' else None
                 continue
-            m = XCTEST_LINE_RE.match(line)
-            if m:
-                xc_fq = f'{m.group(1)}.{m.group(2)}'
-                if xc_fq == test_name:
-                    if m.group(3) == 'passed':
+            m_xc = XCTEST_MAC_LINE_RE.match(line) or XCTEST_LINUX_LINE_RE.match(line)
+            if m_xc:
+                mod_name, cls_name, meth_name, xc_status = m_xc.group(1), m_xc.group(2), m_xc.group(3), m_xc.group(4)
+                if mod_name == expected_swift_mod and f'{cls_name}.{meth_name}' == test_name:
+                    if xc_status == 'passed':
                         saw_pass = True
                     else:
                         saw_fail = True
                 continue
-            m = SWIFT_TESTING_LINE_RE.match(line)
-            if m:
-                st_name = m.group(2).rstrip('()')
+            m_st = SWIFT_TESTING_LINE_RE.match(line)
+            if m_st and not swift_testing_ambiguous:
+                raw_st = (m_st.group(2) or m_st.group(3) or '').strip()
+                st_name = raw_st[:-2] if raw_st.endswith('()') else raw_st
                 st_fq = f'{current_swift_suite}.{st_name}' if current_swift_suite else st_name
                 if st_fq == test_name:
-                    if m.group(3) == 'passed':
+                    if m_st.group(4) == 'passed':
                         saw_pass = True
                     else:
                         saw_fail = True
                 continue
+
+    if not saw_fail and not saw_pass and ZERO_TESTS_RAN_RE.search(text):
+        return f'runner reported 0 tests executed (expected {target_file}::{test_name} to {expected})'
 
     if expected == 'fail':
         if saw_pass:
@@ -3421,8 +3659,10 @@ def record_bugfix_test(args: argparse.Namespace) -> int:
                         _safe_write_overlay_bytes(base_wt, rel, blob, head=head, base=base_sha)
                         test_file_hashes[rel] = hashlib.sha256(blob).hexdigest()
 
-            base_proc = subprocess.run(args.command, cwd=base_wt, capture_output=True)
-            base_output = base_proc.stdout + base_proc.stderr
+            # Merge stdout and stderr in execution order so target headers emitted on stderr (e.g. Cargo)
+            # remain chronologically ordered before stdout test results.
+            base_proc = subprocess.run(args.command, cwd=base_wt, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            base_output = base_proc.stdout or b''
             if base_proc.returncode == 0:
                 die(f'bug-fix test {canonical} PASSED on base {base_sha[:12]} (exit 0); '
                     'a bug-fix test must FAIL on base and PASS on head', 1)
@@ -3433,8 +3673,8 @@ def record_bugfix_test(args: argparse.Namespace) -> int:
             if base_outcome_err:
                 die(f'bug-fix test {canonical} base verification rejected: {base_outcome_err}', 1)
 
-            head_proc = subprocess.run(args.command, cwd=head_wt, capture_output=True)
-            head_output = head_proc.stdout + head_proc.stderr
+            head_proc = subprocess.run(args.command, cwd=head_wt, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            head_output = head_proc.stdout or b''
             if head_proc.returncode != 0:
                 detail = head_output.decode('utf-8', errors='replace').strip()[:400]
                 die(f'bug-fix test {canonical} FAILED on head {head[:12]} (exit {head_proc.returncode}): {detail}', 1)
@@ -3460,8 +3700,8 @@ def record_bugfix_test(args: argparse.Namespace) -> int:
             'command': args.command,
             'base_exit': base_proc.returncode,
             'head_exit': head_proc.returncode,
-            'base_output_sha': hashlib.sha256(base_proc.stdout + base_proc.stderr).hexdigest(),
-            'head_output_sha': hashlib.sha256(head_proc.stdout + head_proc.stderr).hexdigest(),
+            'base_output_sha': hashlib.sha256(base_output).hexdigest(),
+            'head_output_sha': hashlib.sha256(head_output).hexdigest(),
             'test_file_hashes': test_file_hashes,
         }, head=head, path=path)
     return 0

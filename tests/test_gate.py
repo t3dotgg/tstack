@@ -2378,25 +2378,28 @@ class GateTests(unittest.TestCase):
         self.assertIn('extra.test.ts::ts aliased one', checks_l_over['test_budget'][1])
         self.assertIn('extra.test.ts::ts ns three', checks_l_over['test_budget'][1])
 
-        # Generator redraw uses keytool's pinned UTC environment even when the caller has TZ=America/New_York.
+        # Generator redraw uses keytool's pinned UTC environment and UTF-8 pipe decoding even when the caller
+        # has TZ=America/New_York, LC_ALL=C, and PYTHONUTF8=0 with unescaped non-ASCII UTF-8 JSON output.
         tz_gen = f.root / 'tz_gen.py'
         tz_gen.write_text(
             'import json, os, sys\n'
-            'print(json.dumps({"cases": [{"layer": "core", "rule": "R1", "input": {"tz": os.environ.get("TZ", "")}}]}))\n'
+            'sys.stdout.buffer.write((json.dumps({"cases": [{"layer": "core", "rule": "R1", '
+            '"input": {"tz": os.environ.get("TZ", ""), "sym": "\\u96ea"}}]}, ensure_ascii=False) + "\\n").encode("utf-8"))\n'
         )
         tz_kt = f.root / 'tz_kt.py'
         tz_kt.write_text(
             f'#!{sys.executable}\nimport hashlib, json, os, shlex, subprocess, sys\n'
             'args = sys.argv[1:]\n'
             'gen = args[args.index("--input-gen") + 1]\n'
-            'env = dict(os.environ); env["TZ"] = "UTC"\n'
-            'drawn = json.loads(subprocess.check_output([*shlex.split(gen), "--seed", "s1", "--attempt", "1"], text=True, env=env))\n'
+            'env = dict(os.environ); env["TZ"] = "UTC"; env["PYTHONUTF8"] = "1"\n'
+            'raw = subprocess.check_output([*shlex.split(gen), "--seed", "s1", "--attempt", "1"], env=env)\n'
+            'drawn = json.loads(raw.decode("utf-8"))\n'
             'canon = lambda o: json.dumps(o, sort_keys=True, separators=(",", ":"))\n'
             'digest = hashlib.sha256(canon(sorted([(c["layer"], c["rule"], canon(c["input"])) for c in drawn["cases"]])).encode()).hexdigest()\n'
             f'print(json.dumps({{"accepted": True, "commit_sha": {f.head()!r}, "draw_seed": "s1", "attempt": 1, "inputs_sha256": digest, "failing_rules": []}}))\n'
         )
         tz_kt.chmod(0o755)
-        tz_env = {**f.env(), 'TZ': 'America/New_York', 'TSTACK_ANSWER_KEY_TOOL': str(tz_kt)}
+        tz_env = {**f.env(), 'TZ': 'America/New_York', 'LC_ALL': 'C', 'PYTHONUTF8': '0', 'TSTACK_ANSWER_KEY_TOOL': str(tz_kt)}
         tz_rec = f.gate(
             'record', 'answer-key', '--grade-mode', 'oracle-grade',
             '--oracle-a', 'echo oa', '--model-a', 'gpt-6.2-sol',
@@ -2607,11 +2610,28 @@ class GateTests(unittest.TestCase):
                 command=disc_cmd,
             )
         )
-        # Go package binding: alpha failure must NOT exempt beta/total_test.go::TestTotal.
+        dotted_disc_cmd = [sys.executable, '-m', 'unittest', 'discover', '-s', 'tests.unit', '-v']
+        self.assertIsNone(
+            gate_mod._verify_runner_test_outcome(
+                b'test_total (tests.unit.test_total.TestTotal) ... ok\n',
+                'tests/unit/test_total.py', 'TestTotal.test_total', 'pass',
+                command=dotted_disc_cmd,
+            )
+        )
+        self.assertIsNotNone(
+            gate_mod._verify_runner_test_outcome(
+                b'test_total (other.unit.test_total.TestTotal) ... ok\n',
+                'other/unit/test_total.py', 'TestTotal.test_total', 'pass',
+                command=dotted_disc_cmd,
+            )
+        )
+        # Go package binding: alpha failure must NOT exempt beta/total_test.go::TestTotal, and duplicate
+        # TestTotal across sibling files in the same package directory must be refused as ambiguous.
         go_wt = f.root / 'go_wt'
         (go_wt / 'alpha').mkdir(parents=True)
         (go_wt / 'beta').mkdir(parents=True)
         (go_wt / 'go.mod').write_text('module example.com/mod\n\ngo 1.22\n')
+        (go_wt / 'beta' / 'total_test.go').write_text('package beta\nimport "testing"\nfunc TestTotal(t *testing.T) {}\n')
         alpha_fail = b'=== RUN   TestTotal\n--- FAIL: TestTotal (0.00s)\nFAIL\nFAIL\texample.com/mod/alpha\t0.002s\n'
         beta_fail = b'=== RUN   TestTotal\n--- FAIL: TestTotal (0.00s)\nFAIL\nFAIL\texample.com/mod/beta\t0.002s\n'
         self.assertIsNotNone(
@@ -2620,15 +2640,20 @@ class GateTests(unittest.TestCase):
         self.assertIsNone(
             gate_mod._verify_runner_test_outcome(beta_fail, 'beta/total_test.go', 'TestTotal', 'fail', worktree=go_wt)
         )
-        # Bun suite qualification + duplicate refusal.
+        (go_wt / 'beta' / 'external_test.go').write_text('//go:build extra\npackage beta_test\nimport "testing"\nfunc TestTotal(t *testing.T) {}\n')
+        self.assertIsNotNone(
+            gate_mod._verify_runner_test_outcome(beta_fail, 'beta/external_test.go', 'TestTotal', 'fail', worktree=go_wt)
+        )
+        # Bun suite qualification (including expression-bodied arrow describe) + duplicate refusal.
         bun_src = (
             'import { describe, test } from "bun:test";\n'
             'describe("alpha", () => { test("computes total", () => {}); });\n'
             'describe("beta", () => { test("computes total", () => {}); });\n'
+            'describe("literal", () => test("arrow body", () => {}));\n'
         )
         self.assertEqual(
             gate_mod._extract_js_ts_tests(bun_src),
-            ['alpha > computes total', 'beta > computes total'],
+            ['alpha > computes total', 'beta > computes total', 'literal > arrow body'],
         )
         bun_alpha_pass = b'math.test.ts:\n\xe2\x9c\x93 alpha > computes total [0.10ms]\n'
         self.assertIsNotNone(
@@ -2640,18 +2665,57 @@ class GateTests(unittest.TestCase):
         self.assertIsNotNone(
             gate_mod._verify_runner_test_outcome(bun_alpha_pass, 'math.test.ts', 'alpha > computes total#2', 'pass')
         )
-        # Cargo module & target binding: other module's same leaf name must NOT match `tests::bug`.
+        # Cargo module/target binding, multi-target `running 0 tests`, and exclusive `-p` for shared integration targets.
         rs_wt = f.root / 'rs_wt'
         (rs_wt / 'src').mkdir(parents=True)
         (rs_wt / 'Cargo.toml').write_text('[package]\nname = "demo"\nversion = "0.1.0"\n')
         self.assertEqual(gate_mod._extract_rust_tests(head_rs), ['feature::tests::old', 'feature::tests::bug'])
         cargo_other = b'     Running unittests src/lib.rs (target/debug/deps/demo-1234abcd)\n\nrunning 1 test\ntest other::bug ... FAILED\n'
-        cargo_exact = b'     Running unittests src/lib.rs (target/debug/deps/demo-1234abcd)\n\nrunning 1 test\ntest feature::tests::bug ... FAILED\n'
+        cargo_exact_multi = (
+            b'     Running unittests src/lib.rs (target/debug/deps/demo-1234abcd)\n\nrunning 1 test\n'
+            b'test feature::tests::bug ... ok\n     Running tests/other.rs (target/debug/deps/other-5678ef01)\n\nrunning 0 tests\n'
+        )
         self.assertIsNotNone(
             gate_mod._verify_runner_test_outcome(cargo_other, 'src/lib.rs', 'feature::tests::bug', 'fail', worktree=rs_wt)
         )
         self.assertIsNone(
-            gate_mod._verify_runner_test_outcome(cargo_exact, 'src/lib.rs', 'feature::tests::bug', 'fail', worktree=rs_wt)
+            gate_mod._verify_runner_test_outcome(cargo_exact_multi, 'src/lib.rs', 'feature::tests::bug', 'pass', worktree=rs_wt)
+        )
+        ws_wt = f.root / 'ws_wt'
+        for pkg in ('alpha', 'beta'):
+            (ws_wt / pkg / 'tests').mkdir(parents=True)
+            (ws_wt / pkg / 'Cargo.toml').write_text(f'[package]\nname = "{pkg}"\nversion = "0.1.0"\n')
+            (ws_wt / pkg / 'tests' / 'common.rs').write_text('#[test] fn shared() {}\n')
+        cargo_shared_fail = b'     Running tests/common.rs (target/debug/deps/common-aaaaaaaa)\n\nrunning 1 test\ntest shared ... FAILED\n'
+        self.assertIsNotNone(
+            gate_mod._verify_runner_test_outcome(
+                cargo_shared_fail, 'beta/tests/common.rs', 'shared', 'fail',
+                worktree=ws_wt, command=['cargo', 'test', '-p', 'alpha', '-p', 'beta', '--test', 'common'],
+            )
+        )
+        self.assertIsNone(
+            gate_mod._verify_runner_test_outcome(
+                cargo_shared_fail, 'beta/tests/common.rs', 'shared', 'fail',
+                worktree=ws_wt, command=['cargo', 'test', '-p', 'beta', '--test', 'common'],
+            )
+        )
+        # Swift XCTest module binding and unquoted Swift Testing output.
+        sw_wt = f.root / 'sw_wt'
+        (sw_wt / 'Tests' / 'AlphaTests').mkdir(parents=True)
+        (sw_wt / 'Tests' / 'BetaTests').mkdir(parents=True)
+        (sw_wt / 'Package.swift').write_text(
+            'let package = Package(name: "P", targets: [.testTarget(name: "AlphaTests"), .testTarget(name: "BetaTests")])\n'
+        )
+        xc_alpha = b"Test Case '-[AlphaTests.TotalTests testTotal]' passed (0.001 seconds).\n"
+        self.assertIsNotNone(
+            gate_mod._verify_runner_test_outcome(xc_alpha, 'Tests/BetaTests/TotalTests.swift', 'TotalTests.testTotal', 'pass', worktree=sw_wt)
+        )
+        self.assertIsNone(
+            gate_mod._verify_runner_test_outcome(xc_alpha, 'Tests/AlphaTests/TotalTests.swift', 'TotalTests.testTotal', 'pass', worktree=sw_wt)
+        )
+        st_unquoted = '\u25c7 Suite CalcTests started.\n\u2714 Test calculatesTotal() passed after 0.001 seconds.\n'.encode('utf-8')
+        self.assertIsNone(
+            gate_mod._verify_runner_test_outcome(st_unquoted, 'Tests/AlphaTests/CalcTests.swift', 'CalcTests.calculatesTotal', 'pass', worktree=sw_wt)
         )
 
         # 6. Mechanically verify both real bug-fix tests (`T.test_bugfix_rejects_none` and `Other.test_feature_commutes`)
