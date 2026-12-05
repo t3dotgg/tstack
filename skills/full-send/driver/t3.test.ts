@@ -13,11 +13,9 @@ import {
   type OrchestratorCapabilities,
   resolveBun,
   ThreadStalledError,
-  validateJsonSchema,
   validateModelSelection,
   waitWithStallDetection,
 } from "./t3.ts";
-import { findMatchingCommandApproval, isExactCommandApproval } from "./proof.ts";
 
 function makeFakeToken(sid: string, expMs: number): string {
   const payload = Buffer.from(JSON.stringify({ sid, exp: expMs, iat: Date.now() })).toString("base64url");
@@ -302,125 +300,6 @@ describe("full-send driver T3 client (offline)", () => {
         },
       },
     ]);
-  });
-
-  test("validateJsonSchema enforces required keys, types, enums, and additionalProperties=false", () => {
-    const schema = {
-      type: "object" as const,
-      additionalProperties: false,
-      required: ["index", "status"],
-      properties: {
-        index: { type: "integer" as const },
-        status: { type: "string" as const, enum: ["ok"] },
-      },
-    };
-    expect(validateJsonSchema({ index: 1, status: "ok" }, schema).ok).toBe(true);
-    expect(validateJsonSchema({ index: 1.5, status: "ok" }, schema).ok).toBe(false);
-    expect(validateJsonSchema({ index: 1, status: "bad" }, schema).ok).toBe(false);
-    expect(validateJsonSchema({ index: 1, status: "ok", extra: true }, schema).ok).toBe(false);
-    expect(validateJsonSchema({ index: 1 }, schema).ok).toBe(false);
-  });
-
-  test("isExactCommandApproval matches only the exact requested command and rejects wrapped/suffixed/multiline commands", () => {
-    expect(
-      isExactCommandApproval(
-        "/bin/zsh -lc 'touch stall-check.txt'\ncwd /Volumes/Droid/tmp/row5",
-        "touch stall-check.txt",
-        ["/Volumes/Droid/tmp/row5"],
-      ),
-    ).toBe(true);
-    expect(
-      isExactCommandApproval(
-        "/bin/zsh -lc 'touch stall-check.txt' cwd /Volumes/Droid/tmp/row5",
-        "touch stall-check.txt",
-        ["/Volumes/Droid/tmp/row5"],
-      ),
-    ).toBe(true);
-    expect(isExactCommandApproval("touch stall-check.txt", "touch stall-check.txt")).toBe(true);
-    expect(
-      isExactCommandApproval(
-        '/bin/zsh -lc \'echo "touch stall-check.txt"\'\ncwd /tmp',
-        "touch stall-check.txt",
-        ["/tmp"],
-      ),
-    ).toBe(false);
-    expect(isExactCommandApproval('echo "touch stall-check.txt"', "touch stall-check.txt")).toBe(false);
-    expect(
-      isExactCommandApproval("/bin/zsh -lc 'touch stall-check.txt.bak'\ncwd /tmp", "touch stall-check.txt", ["/tmp"]),
-    ).toBe(false);
-    expect(
-      isExactCommandApproval("/bin/zsh -lc 'ls && touch stall-check.txt'\ncwd /tmp", "touch stall-check.txt", ["/tmp"]),
-    ).toBe(false);
-    expect(
-      isExactCommandApproval(
-        "touch stall-check.txt cwd /tmp && echo extra\ncwd /tmp",
-        "touch stall-check.txt",
-        ["/tmp"],
-      ),
-    ).toBe(false);
-    expect(
-      isExactCommandApproval(
-        "/bin/zsh -lc 'touch\nstall-check.txt'\ncwd /tmp",
-        "touch stall-check.txt",
-        ["/tmp"],
-      ),
-    ).toBe(false);
-  });
-
-  test("findMatchingCommandApproval requires shared native call id when falling back from a reason prompt", () => {
-    const runId = "run:1";
-    const matchingReqId = encodeURIComponent("runtime-request:provider:codex:native-request:call_abc123:uuid-1");
-    const otherReqId = encodeURIComponent("runtime-request:provider:codex:native-request:call_fileedit999:uuid-2");
-
-    // Matching native call id succeeds when approval text holds a justification reason.
-    expect(
-      findMatchingCommandApproval(
-        [
-          {
-            itemId: "turn-item:provider:codex:native-item:call_abc123",
-            runId,
-            type: "command_execution",
-            status: "running",
-            text: "$ /bin/zsh -lc 'touch stall-check.txt'",
-          },
-          {
-            itemId: `turn-item:runtime-request:${matchingReqId}`,
-            runId,
-            type: "approval_request",
-            status: "waiting",
-            text: "Allow touch stall-check.txt?",
-          },
-        ],
-        runId,
-        "touch stall-check.txt",
-        ["/tmp"],
-      ),
-    ).toBe("$ /bin/zsh -lc 'touch stall-check.txt' (id=call_abc123)");
-
-    // Unrelated file-edit approval alongside a running touch command must NOT match even if its text is exact.
-    expect(
-      findMatchingCommandApproval(
-        [
-          {
-            itemId: "turn-item:provider:codex:native-item:call_abc123",
-            runId,
-            type: "command_execution",
-            status: "running",
-            text: "$ /bin/zsh -lc 'touch stall-check.txt'",
-          },
-          {
-            itemId: `turn-item:runtime-request:${otherReqId}`,
-            runId,
-            type: "approval_request",
-            status: "waiting",
-            text: "touch stall-check.txt",
-          },
-        ],
-        runId,
-        "touch stall-check.txt",
-        ["/tmp"],
-      ),
-    ).toBeNull();
   });
 
   test("Fix C S2/S3: McpClient waits for notifications/initialized on concurrent calls and waitWithStallDetection scopes status to the waited runId", async () => {

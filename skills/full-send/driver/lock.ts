@@ -24,8 +24,6 @@ export const MODEL_FAMILIES = ["anthropic", "openai", "google", "xai"] as const;
 export type ModelFamily = (typeof MODEL_FAMILIES)[number];
 
 export const DEFAULT_REVIEWER_MAX_ROUNDS = 3;
-export const DEFAULT_CHECKER_NO_PROGRESS_TIMEOUT_MS = 900_000; // 15 minutes
-export const DEFAULT_CHECKER_WALL_TIMEOUT_MS = 3_600_000; // 60 minutes
 
 export interface CheckerCapsConfig {
   readonly noProgressTimeoutMs: number;

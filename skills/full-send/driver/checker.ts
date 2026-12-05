@@ -11,7 +11,6 @@ import {
   type CheckerRunRecord,
   type JournalEventPayloadMap,
   type JournalStage,
-  replayJournal,
   replayJournalIfPresent,
 } from "./journal.ts";
 import { type StopOutcome, TO_STOP_OUTCOME } from "./stop.ts";

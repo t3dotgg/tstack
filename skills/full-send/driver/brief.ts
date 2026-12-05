@@ -10,7 +10,6 @@ import {
   type OracleDisagreementCase,
   type OracleLanguage,
   type PublicFixtureCase,
-  type RunnerDescriptor,
 } from "./schemas.ts";
 
 export const CLAIMS_HEADING = "Builder's claims: unverified, challenge them";
