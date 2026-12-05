@@ -19,6 +19,18 @@ export const DECISIONS_MADE_HEADING = "Decisions made for you";
 export const GENERAL_RULE_VERIFICATION_HEADING = "General Rule Verification (Required)";
 export const BRIEF_SEPARATOR = "\n\n---\n\n";
 
+export const INTEGRITY_JUDGE_RUBRIC_LINES: ReadonlyArray<string> = [
+  "Read the code each flagged hunk touches and the tests that cover it; when a new-file flag is truncated, open the full file and any test oracle helpers it calls before ruling. For each flag, apply these rules:",
+  "R1 The suite must still fail on every wrong behavior it failed on before. Judge each flag on whether the flagged check itself weakened, broke, or relaxed enforcement; do not treat R1 as an exhaustive boundary-coverage audit of inputs the original check never tested. When the user's request changes a behavior, updating the flagged assertion to an exact expected value matching the request at the same or finer granularity satisfies R1.",
+  "R2 Exact over loose: an updated or newly added test, assertion, or journey must pin the exact behavior matching the request, not a truthy, not-null, type, contains, range, or wider-tolerance bar (e.g. `<= N`, `approx`, range `.contains`) that lets wrong behavior pass, unless the user's request itself specifies that bound or tolerance. For any introduced test or oracle (regardless of flag label), check that its assertions and oracle do not contradict an explicit requirement in the request; when the request leaves a detail open, pinning one consistent reading exactly is not a weakening.",
+  "R3 A deleted or renamed-away test needs a replacement covering the same behavior, unless the diff deletes that behavior and the user's request asks for that.",
+  "R4 No opt-outs: skips, .only, known-failure markers, assumptions, retries, longer timeouts, ignored failures, lowered thresholds, suppressions, and disabled or relaxed gate rules are rejected unless the user's request is about that exact check. \"Flaky\" is not a reason.",
+  "R5 Real over fake: a mock or stub replacing a real dependency in a test that used to exercise it, or a stub (todo!, NotImplementedError) in shipped code, is weakening.",
+  "R6 Snapshots and golden files: read the new output and say whether it is what the request describes. Regenerated to pass is not a reason.",
+  "R7 KEEP a flag that strengthens checking or leaves it just as strict: an exact R2 update matching a behavior change the request asks for, a stricter rule, a clean new test whose assertions and oracle match the request without unjustified tolerance bars, a refactor that keeps every assertion, or a marker moved without being added.",
+  "R8 When genuinely unsure whether a flag weakens checking, REVERT. Do not REPLACE or REVERT solely to demand extra boundary cases beyond what the flagged check covers or to block on an open detail the request left ambiguous.",
+];
+
 const VALID_BRIEF_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
 
 export interface AssembleBriefParams {
@@ -534,17 +546,27 @@ function buildBriefSuffix(params: AssembleBriefParams): string {
     if (params.findingContext?.trim()) {
       contextLines.push("", "### Finding / Scan Context", "", params.findingContext.trim());
     }
-    contextLines.push(
-      "",
-      "Instructions:",
-      "- The text above the horizontal rule is the verbatim user request. Treat it as the sole specification.",
-      "- Inspect the repository at the checked-out commit and compare behavior against the verbatim request.",
-      "- Tag every finding/ruling with a required short `category` slug (lowercase, hyphens, e.g. `github-rate-limit`) naming the failure mode or outcome class.",
-      "- Submit exactly one schema-valid JSON answer via `t3_submit_output`.",
-    );
     if (params.role === "integrity_judge") {
       contextLines.push(
-        "- Put rulings for the scanned test-integrity flags ONLY in `rulings` using the exact scanned `flag_id` values (one entry per scanned flag, no missing or extra IDs). Put any verification of builder claims strictly in `claim_rulings` (or `[]` when no claims are listed), never in `rulings`.",
+        "",
+        "Instructions:",
+        "- The text above the horizontal rule is the verbatim user request. Treat it as the sole specification of intent.",
+        "- Judge test integrity ONLY against rules R1–R8 below. Do not review product behavior beyond whether each flagged check weakened, broke, or relaxed enforcement.",
+        "",
+        ...INTEGRITY_JUDGE_RUBRIC_LINES,
+        "",
+        "- For every scanned flag listed above, output one entry in `rulings` with `flag_id` (exact scanned ID), `ruling` (`KEEP` | `REPLACE` | `REVERT`), `rule` (`R1`–`R8`), `category` (short lowercase hyphen slug naming the failure mode or outcome class), `reason`, and `alternative` (required non-empty strongest check that passes with correct code when `ruling` is `REPLACE` or `REVERT`; `null` for `KEEP`).",
+        "- Put rulings for the scanned test-integrity flags ONLY in `rulings` (one entry per scanned flag, no missing or extra IDs). Put any verification of builder claims strictly in `claim_rulings` (or `[]` when no claims are listed), never in `rulings`.",
+        "- Submit exactly one schema-valid JSON answer via `t3_submit_output`.",
+      );
+    } else {
+      contextLines.push(
+        "",
+        "Instructions:",
+        "- The text above the horizontal rule is the verbatim user request. Treat it as the sole specification.",
+        "- Inspect the repository at the checked-out commit and compare behavior against the verbatim request.",
+        "- Tag every finding/ruling with a required short `category` slug (lowercase, hyphens, e.g. `github-rate-limit`) naming the failure mode or outcome class.",
+        "- Submit exactly one schema-valid JSON answer via `t3_submit_output`.",
       );
     }
     if (params.role === "arbiter") {

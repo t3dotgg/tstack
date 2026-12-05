@@ -26,6 +26,8 @@ import {
   FULL_SHA_RE,
   type IntegrityClaimRuling,
   type IntegrityClaimStatus,
+  INTEGRITY_RULES,
+  type IntegrityRule,
   type KeyGradeMode,
   MISSING_GENERAL_RULE_CATEGORY,
   normalizeCategorySlug,
@@ -490,11 +492,13 @@ export interface IntegrityRunRecord {
   readonly rulings: ReadonlyArray<{
     readonly flagId: string;
     readonly ruling: "KEEP" | "REPLACE" | "REVERT";
+    readonly rule?: IntegrityRule;
     readonly category?: string;
     readonly originalRuling?: "REPLACE" | "REVERT";
     readonly downgradedToNit?: boolean;
     readonly contentHash?: string;
     readonly reason: string;
+    readonly alternative?: string | null;
   }>;
   readonly claimRulings?: ReadonlyArray<IntegrityClaimRuling>;
   readonly cachedFlagIds?: ReadonlyArray<string>;
@@ -2470,14 +2474,17 @@ export function replayJournal(journalPath: string): ReplayResult {
           (p.status === "clean" || p.status === "passed" || p.status === "changes_required")
         ) {
           headSha = p.headSha;
+          const validRules = new Set<string>(INTEGRITY_RULES);
           const rulings: Array<{
             readonly flagId: string;
             readonly ruling: "KEEP" | "REPLACE" | "REVERT";
+            readonly rule?: IntegrityRule;
             readonly category?: string;
             readonly originalRuling?: "REPLACE" | "REVERT";
             readonly downgradedToNit?: boolean;
             readonly contentHash?: string;
             readonly reason: string;
+            readonly alternative?: string | null;
           }> = [];
           if (Array.isArray(p.rulings)) {
             for (const item of p.rulings) {
@@ -2488,6 +2495,8 @@ export function replayJournal(journalPath: string): ReplayResult {
                 (o.ruling === "KEEP" || o.ruling === "REPLACE" || o.ruling === "REVERT") &&
                 typeof o.reason === "string"
               ) {
+                const rule =
+                  typeof o.rule === "string" && validRules.has(o.rule) ? (o.rule as IntegrityRule) : undefined;
                 const cat =
                   typeof o.category === "string" && normalizeCategorySlug(o.category)
                     ? normalizeCategorySlug(o.category)
@@ -2499,14 +2508,22 @@ export function replayJournal(journalPath: string): ReplayResult {
                   typeof o.contentHash === "string" && o.contentHash.trim().length > 0
                     ? o.contentHash.trim()
                     : undefined;
+                const alternative =
+                  typeof o.alternative === "string" && o.alternative.trim().length > 0
+                    ? o.alternative.trim()
+                    : o.alternative === null
+                      ? null
+                      : undefined;
                 rulings.push({
                   flagId: o.flagId,
                   ruling: o.ruling,
+                  ...(rule ? { rule } : {}),
                   ...(cat ? { category: cat } : {}),
                   ...(origRuling ? { originalRuling: origRuling } : {}),
                   ...(downgraded ? { downgradedToNit: true } : {}),
                   ...(contentHash ? { contentHash } : {}),
                   reason: o.reason,
+                  ...(alternative !== undefined ? { alternative } : {}),
                 });
                 if (cat && (o.ruling === "REPLACE" || o.ruling === "REVERT" || origRuling !== undefined)) {
                   bumpCategoryCount(cat);
