@@ -1,164 +1,46 @@
-import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve as resolvePath } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { type AgentTurnPhase, type AgentTurnProgress, type AgentTurnRef, runAgentTurn } from "./agent_turn.ts";
-import {
-  assembleBrief,
-  buildBuilderIntegrityRubricSection,
-  buildLockedEntryPointBuilderSection,
-  buildOwnerClarificationsSection,
-  SHARED_RUNNER_PROTOCOL_SNIPPET,
-  writeSharedContractBrief,
-} from "./brief.ts";
-import {
-  applyCheckFailure,
-  type CheckLoopHost,
-  type CheckRunOutcome,
-  hasResumedAfterSeq,
-  runVerificationCheck,
-  type VerificationCheck,
-} from "./check_loop.ts";
-import {
-  createIsolatedCheckout,
-  reconcileAllPendingCappedCheckers,
-  runChecker,
-} from "./checker.ts";
+import { buildBuilderIntegrityRubricSection, buildLockedEntryPointBuilderSection, buildOwnerClarificationsSection } from "./brief.ts";
+import { createIsolatedCheckout, reconcileAllPendingCappedCheckers } from "./checker.ts";
 import { isRecord, omitUndefined, readInt, readNumber, readString, readStringArray, readTrimmed } from "./codec.ts";
+import { type DriverOptions, openMcpClient } from "./driver.ts";
+import type { Grader } from "./grader.ts";
+import { GhIssueFiler } from "./issue.ts";
 import {
-  errorToStop,
-  evaluateStopResume,
-  isTransientStopReason,
-  StageScopedError,
-  type StopOutcome,
-  TO_STOP_OUTCOME,
-} from "./stop.ts";
-import {
-  createAndVerifyIssue,
-  type DriverOptions,
-  openMcpClient,
-  resolveProjectIdForRepo,
-} from "./driver.ts";
-import {
-  assertCommitLockedGradeResult,
-  formatEffectiveRunnerCommand,
-  GradeOracleDisagreementError,
-  type Grader,
-  type GradeRequest,
-  type GradeResult,
-  KeytoolGrader,
-  mergeRawCasesWithPython,
-  type OracleDisagreementReport,
-  type OracleSpec,
-  verifyRunnerShimOnCommit,
-} from "./grader.ts";
-import {
-  type FiledIssue,
-  formatRequestIssueTitle,
-  GhIssueFiler,
-  resolveBaseShaFromGit,
-  resolveRepoSlugFromGit,
-} from "./issue.ts";
-import {
-  acquireRunLock,
-  appendJournalEvent,
-  applyCategoryGeneralRulePolicy,
-  computeCategoryStateBeforeSeq,
-  type GradeConfigRecord,
-  type IntegrityRunRecord,
-  type JournalEventPayloadMap,
-  type JournalEventType,
-  type JournalStage,
-  type LockedKeySpecRecord,
-  parseJournalFile,
-  type PendingFixRecord,
-  PipelineInvariantError,
-  receiptScopeKey,
-  repairJournalTail,
-  replayJournal,
-  type ReplayedRunState,
-  resolveGitTopLevel,
-  resolveRunPaths,
-  resolveStateDir,
-  type RunStoppedPayload,
-  sha256Bytes,
-  type SweepConfigRecord,
-  writeFileAtomic,
-  writeWorkerMeta,
+  acquireRunLock, appendJournalEvent, type GradeConfigRecord, type JournalEventPayloadMap, type JournalEventType,
+  type JournalStage, type LockedKeySpecRecord, PipelineInvariantError, repairJournalTail,
+  replayJournal, type ReplayedRunState, resolveRunPaths, resolveStateDir, type RunStoppedPayload, sha256Bytes,
+  type SweepConfigRecord, writeFileAtomic, writeWorkerMeta,
 } from "./journal.ts";
+import { DEFAULT_REVIEWER_MAX_ROUNDS, defaultLockPath, type LockFile, matchesPinnedLockDigest, readLockFileRaw } from "./lock.ts";
+import { ciMergeStage, reportStage } from "./pipeline_stages/ci_merge.ts";
 import {
-  DEFAULT_REVIEWER_MAX_ROUNDS,
-  defaultLockPath,
-  type LockFile,
-  matchesPinnedLockDigest,
-  readLockFileRaw,
-} from "./lock.ts";
+  certifiedReviewBaseSha, CheckpointCrashError, type DurableFixParams, hasPendingCappedCleanup,
+  listExistingChangedFiles, type PipelineContext, type PipelineStage, ReviewFixVerificationStoppedError,
+} from "./pipeline_stages/context.ts";
+import { earlyStages } from "./pipeline_stages/early.ts";
+import { prStage, reviewStage, runPrStage, runReviewForHead } from "./pipeline_stages/review_pr.ts";
+import { runVerificationCycle, verifyStage } from "./pipeline_stages/verify.ts";
 import {
-  assertPullRequestIdentity,
-  buildPullRequestBody,
-  DEFAULT_EMPTY_CHECKS_GRACE_MS,
-  defaultGatePath,
-  fetchOriginBaseBranch,
-  formatPullRequestTitle,
-  type GateCheckItem,
-  GateMergeRunner,
-  GhPrClient,
-  GitHubApiError,
-  MergeBaseFetchRequiredError,
-  MergeBaseUpdateRequiredError,
-  MergeChecksNotReadyError,
-  type MergeMethod,
-  MergeOwnerActionError,
-  MergePrecheckRefusedError,
-  type MergeRunner,
-  PR_READY_MERGE_STATES,
-  type PrClient,
-  prMatchesIdentity,
-  type PullRequestInfo,
-  type RepoChecksPolicy,
-  resolveEffectiveDiffBase,
-  runIdPrMarker,
+  DEFAULT_EMPTY_CHECKS_GRACE_MS, defaultGatePath, fetchOriginBaseBranch, GateMergeRunner, GhPrClient,
+  type MergeMethod, MergePrecheckRefusedError, type MergeRunner, type PrClient, resolveEffectiveDiffBase,
 } from "./pr.ts";
 import { checkTokenExpiry, DEFAULT_TOKEN_WARN_WINDOW_MS, type PreflightResult, runPreflight } from "./preflight.ts";
-import { createT3Port } from "./t3_port.ts";
 import { buildRunReportFromState, hashRunReport } from "./report.ts";
 import {
-  BUILDER_GRADE_RUNNER_SCHEMA,
-  buildGeneralRuleBuilderInstruction,
-  CATEGORY_GENERAL_RULE_THRESHOLD,
-  composeBuilderGradeRunner,
-  formatRunnerCommandForKeytool,
-  FULL_SHA_RE,
-  getIntegrityJudgeOutputSchema,
-  type IntegrityRule,
-  normalizeRuleIds,
-  type PublicFixtureCase,
-  type ReviewerFinding,
-  type RunnerDescriptor,
-  validateIntegrityJudgeOutput,
+  BUILDER_GRADE_RUNNER_SCHEMA, composeBuilderGradeRunner, formatRunnerCommandForKeytool, FULL_SHA_RE,
+  normalizeRuleIds, type ReviewerFinding, type RunnerDescriptor,
 } from "./schemas.ts";
+import type { BuilderReplyProvider, FixContext } from "./stages.ts";
+import { errorToStop, evaluateStopResume, StageScopedError, type StopOutcome, TO_STOP_OUTCOME } from "./stop.ts";
 import {
-  assertReplayedKeyStageValid,
-  type BuilderReplyProvider,
-  drawSeededInputCasesFromCommand,
-  type FixContext,
-  inferOracleLanguageFromPath,
-  type KeyOracleSpec,
-  repairOracleAuthorsForDisagreements,
-  resolveOracleDisagreementsWithArbiter,
-  runKeyStage,
-  runReviewLoop,
-} from "./stages.ts";
-import {
-  getFileModeOctal,
-  launchGuardedThread,
-  type McpClient,
-  type McpToolCaller,
-  type OrchestratorCapabilities,
-  ThreadStalledError,
-  type TokenClaims,
-  TokenExpiredError,
+  launchGuardedThread, type McpClient, type McpToolCaller, type OrchestratorCapabilities,
+  ThreadStalledError, type TokenClaims, TokenExpiredError,
 } from "./t3.ts";
+import { createT3Port } from "./t3_port.ts";
 
 export type PipelineCheckpoint =
   | `before_stage:${JournalStage}`
@@ -379,37 +261,6 @@ export function formatIntegrityScanFlagForBrief(flag: IntegrityScanFlag): string
   return lines.join("\n");
 }
 
-function extractDispatchedIntegrityFlagIds(
-  briefBytes: Buffer,
-  requestBytes: Buffer,
-): ReadonlyArray<string> | null {
-  if (
-    briefBytes.byteLength < requestBytes.byteLength ||
-    !briefBytes.subarray(0, requestBytes.byteLength).equals(requestBytes)
-  ) {
-    return null;
-  }
-  const suffixText = briefBytes.subarray(requestBytes.byteLength).toString("utf8");
-  const claimsMarker = "\n## Builder's claims:";
-  const claimsIdx = suffixText.indexOf(claimsMarker);
-  const beforeClaims = claimsIdx === -1 ? suffixText : suffixText.slice(0, claimsIdx);
-  const scanHeaderIdx = beforeClaims.indexOf("### Finding / Scan Context");
-  if (scanHeaderIdx === -1) return null;
-  const afterScanHeader = beforeClaims.slice(scanHeaderIdx);
-  const earlierIdx = afterScanHeader.indexOf("\nEarlier rulings");
-  const instructionsIdx = afterScanHeader.indexOf("\nInstructions:");
-  const cutoff =
-    earlierIdx !== -1 && (instructionsIdx === -1 || earlierIdx < instructionsIdx)
-      ? earlierIdx
-      : instructionsIdx;
-  const scanSection = cutoff === -1 ? afterScanHeader : afterScanHeader.slice(0, cutoff);
-  const ids: string[] = [];
-  for (const line of scanSection.split("\n")) {
-    const m = line.match(/^- \[([^\]]+)\]\s/u);
-    if (m?.[1]) ids.push(m[1]);
-  }
-  return ids.length > 0 ? ids : null;
-}
 
 function readGitRawDiffEntries(
   checkoutDir: string,
@@ -431,10 +282,6 @@ function readGitRawDiffEntries(
     }
   }
   return out;
-}
-
-function baseIntegrityFlagId(flagId: string): string {
-  return flagId.replace(/-\d+$/u, "");
 }
 
 export function computeIntegrityFlagContentHash(baseSha: string, flag: IntegrityScanFlag): string {
@@ -459,56 +306,6 @@ export function computeIntegrityFlagContentHash(baseSha: string, flag: Integrity
   );
 }
 
-interface CachedIntegrityKeepRuling {
-  readonly flagId: string;
-  readonly ruling: "KEEP";
-  readonly rule?: IntegrityRule;
-  readonly category?: string;
-  readonly reason: string;
-  readonly contentHash: string;
-  readonly judgeModel?: string;
-}
-
-function buildIntegrityKeepCache(
-  integrityRuns: ReadonlyArray<IntegrityRunRecord>,
-  baseSha: string,
-  expectedJudgeModel: string,
-): Map<string, CachedIntegrityKeepRuling> {
-  const byExactHash = new Map<string, CachedIntegrityKeepRuling>();
-  const evictBaseId = (baseId: string): void => {
-    for (const [k, v] of byExactHash.entries()) {
-      if (baseIntegrityFlagId(v.flagId) === baseId) byExactHash.delete(k);
-    }
-  };
-  for (const run of integrityRuns) {
-    if (run.judgeModel && run.judgeModel !== expectedJudgeModel) continue;
-    if (run.baseSha && run.baseSha !== baseSha) continue;
-    const blockedBaseIds = new Set<string>();
-    for (const r of run.rulings) {
-      if (r.ruling !== "KEEP" || r.downgradedToNit === true) {
-        blockedBaseIds.add(baseIntegrityFlagId(r.flagId));
-      }
-    }
-    for (const b of blockedBaseIds) {
-      evictBaseId(b);
-    }
-    for (const r of run.rulings) {
-      if (r.ruling !== "KEEP" || r.downgradedToNit === true) continue;
-      if (!r.contentHash) continue;
-      if (blockedBaseIds.has(baseIntegrityFlagId(r.flagId))) continue;
-      byExactHash.set(`${r.flagId}:${r.contentHash}`, {
-        flagId: r.flagId,
-        ruling: "KEEP",
-        ...(r.rule ? { rule: r.rule } : {}),
-        ...(r.category ? { category: r.category } : {}),
-        reason: r.reason,
-        contentHash: r.contentHash,
-        ...(run.judgeModel ? { judgeModel: run.judgeModel } : {}),
-      });
-    }
-  }
-  return byExactHash;
-}
 
 export interface IntegrityScanContext {
   readonly runId: string;
@@ -622,7 +419,7 @@ export const FIX_OUTPUT_SCHEMA: Record<string, unknown> = {
 
 const RESERVED_BRANCHES = new Set(["main", "master", "HEAD"]);
 
-function runGitSync(args: ReadonlyArray<string>, cwd: string): { exitCode: number; stdout: string; stderr: string } {
+export function runGitSync(args: ReadonlyArray<string>, cwd: string): { exitCode: number; stdout: string; stderr: string } {
   const proc = Bun.spawnSync(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
   return {
     exitCode: proc.exitCode,
@@ -705,12 +502,6 @@ function listChangedFiles(repoRoot: string, baseSha: string, headSha: string): R
  * Changed files that still exist at `headSha` (excludes deleted files `D` so `keytool.py --files`
  * never aborts on a path deleted by the candidate commit).
  */
-function listExistingChangedFiles(repoRoot: string, baseSha: string, headSha: string): ReadonlyArray<string> {
-  return runGitZ(
-    ["diff", "--name-only", "-z", "--no-renames", "--no-relative", "--diff-filter=ACMR", baseSha, headSha],
-    repoRoot,
-  );
-}
 
 export function defaultPushBranch(ctx: {
   readonly repoRoot: string;
@@ -1475,13 +1266,6 @@ export function makeDefaultIntegrityScanner(
  * Default `GateRecorder` invoking `skills/full-send/scripts/gate record ...` for all 5 receipts
  * (proof, answer-key, sweep, integrity, review) on the exact verified `headSha` so `gate merge` succeeds.
  */
-function certifiedReviewBaseSha(state: ReplayedRunState, fallbackBaseSha: string): string {
-  const approved = state.reviewLoop?.approved;
-  const approvedRound = approved
-    ? state.reviewLoop?.rounds.find((r) => r.round === approved.round)
-    : undefined;
-  return approvedRound?.baseSha || state.reviewLoop?.baseSha || fallbackBaseSha;
-}
 
 export class ShellGateRecorder implements GateRecorder {
   private readonly gatePath: string;
@@ -1546,93 +1330,39 @@ export class ShellGateRecorder implements GateRecorder {
 
     // 2. answer-key
     if (ctx.state.keyStage?.decision === "skipped_no_contract") {
-      this.runGate(
-        [
-          "record",
-          "answer-key",
-          "--skip-reason",
-          ctx.state.keyStage.skipReason ?? "Two independent cross-family key writers returned no_contract.",
-        ],
-        ctx.repoRoot,
-      );
+      this.runGate(["record", "answer-key", "--skip-reason", ctx.state.keyStage.skipReason ?? "Two independent cross-family key writers returned no_contract."], ctx.repoRoot);
       recorded.push("answer-key");
     } else if (ctx.state.keyStage?.decision === "contract_required") {
       const latestGrade = ctx.state.grades.filter((g) => g.headSha === ctx.headSha && g.status === "passed").at(-1);
-      if (!latestGrade) {
-        throw new Error(`Cannot record gate answer-key receipt: no passing grade recorded on ${ctx.headSha}.`);
-      }
+      if (!latestGrade) throw new Error(`Cannot record gate answer-key receipt: no passing grade recorded on ${ctx.headSha}.`);
       const plan = ctx.state.gradePlans?.[ctx.headSha];
       const gc = ctx.state.gradeConfig;
       const lockedSpec = ctx.state.keyStage.lockedSpec;
       const gradeMode = plan?.mode ?? lockedSpec?.gradeMode ?? gc?.mode ?? "oracle-grade";
-      const runnerCommand =
-        plan?.runnerCommand ??
-        gc?.runnerCommand?.trim() ??
-        (ctx.state.build?.gradeRunner ? formatRunnerCommandForKeytool(ctx.state.build.gradeRunner) : undefined);
-      const baseRunnerCommand =
-        plan?.baseRunnerCommand ??
-        gc?.baseRunnerCommand?.trim() ??
-        (lockedSpec?.baseRunner ? formatRunnerCommandForKeytool(lockedSpec.baseRunner) : undefined);
+      const runnerCommand = plan?.runnerCommand ?? gc?.runnerCommand?.trim() ?? (ctx.state.build?.gradeRunner ? formatRunnerCommandForKeytool(ctx.state.build.gradeRunner) : undefined);
+      const baseRunnerCommand = plan?.baseRunnerCommand ?? gc?.baseRunnerCommand?.trim() ?? (lockedSpec?.baseRunner ? formatRunnerCommandForKeytool(lockedSpec.baseRunner) : undefined);
       const inputsPath = plan ? plan.inputsPath : gc?.inputsPath?.trim() || undefined;
-      const inputGen = plan
-        ? plan.inputGen
-        : inputsPath
-          ? undefined
-          : gc?.inputGen?.trim() || lockedSpec?.inputGenCommand || undefined;
+      const inputGen = plan ? plan.inputGen : inputsPath ? undefined : gc?.inputGen?.trim() || lockedSpec?.inputGenCommand || undefined;
       if (!runnerCommand?.trim() || Boolean(inputsPath?.trim()) === Boolean(inputGen?.trim())) {
-        throw new Error(
-          `Cannot record gate answer-key receipt (${gradeMode}): missing persisted --grade-runner or exclusive --grade-inputs/--grade-input-gen.`,
-        );
+        throw new Error(`Cannot record gate answer-key receipt (${gradeMode}): missing persisted --grade-runner or exclusive --grade-inputs/--grade-input-gen.`);
       }
-      const akArgs: string[] = [
-        "record",
-        "answer-key",
-        "--grade-mode",
-        gradeMode,
-        "--runner",
-        runnerCommand.trim(),
-        "--attempt",
-        String(latestGrade.attempt),
-      ];
+      const akArgs: string[] = ["record", "answer-key", "--grade-mode", gradeMode, "--runner", runnerCommand.trim(), "--attempt", String(latestGrade.attempt)];
       if (gradeMode === "oracle-grade") {
         const oracleA = ctx.state.keyStage.keyWriterA.oracleCommand;
         const oracleB = ctx.state.keyStage.keyWriterB.oracleCommand;
-        if (!oracleA?.trim() || !oracleB?.trim()) {
-          throw new Error("Cannot record gate answer-key (oracle-grade): missing key-writer oracle commands.");
-        }
-        akArgs.push(
-          "--oracle-a",
-          oracleA,
-          "--model-a",
-          ctx.state.keyStage.keyWriterA.model,
-          "--oracle-b",
-          oracleB,
-          "--model-b",
-          ctx.state.keyStage.keyWriterB.model,
-        );
+        if (!oracleA?.trim() || !oracleB?.trim()) throw new Error("Cannot record gate answer-key (oracle-grade): missing key-writer oracle commands.");
+        akArgs.push("--oracle-a", oracleA, "--model-a", ctx.state.keyStage.keyWriterA.model, "--oracle-b", oracleB, "--model-b", ctx.state.keyStage.keyWriterB.model);
       } else {
-        if (!baseRunnerCommand?.trim()) {
-          throw new Error("Cannot record gate answer-key (old-code-grade): missing --grade-base-runner.");
-        }
+        if (!baseRunnerCommand?.trim()) throw new Error("Cannot record gate answer-key (old-code-grade): missing --grade-base-runner.");
         akArgs.push("--base-runner", baseRunnerCommand.trim(), "--base-ref", ctx.baseSha);
       }
       if (inputsPath?.trim()) akArgs.push("--inputs", inputsPath.trim());
       if (inputGen?.trim()) akArgs.push("--input-gen", inputGen.trim());
       const effectiveSeed = latestGrade.drawSeed?.trim() || plan?.drawSeed?.trim();
-      if (effectiveSeed) {
-        akArgs.push("--seed", effectiveSeed);
-      }
-      const effectiveResolutions =
-        latestGrade.resolutionsPath?.trim() ||
-        ctx.state.oracleResolutionsPath?.trim() ||
-        lockedSpec?.resolutionsPath?.trim() ||
-        plan?.resolutionsPath?.trim();
-      if (gradeMode === "oracle-grade" && effectiveResolutions) {
-        akArgs.push("--resolutions", effectiveResolutions);
-      }
-      if (gradeMode === "oracle-grade" && ctx.requestPath?.trim()) {
-        akArgs.push("--request-file", ctx.requestPath.trim());
-      }
+      if (effectiveSeed) akArgs.push("--seed", effectiveSeed);
+      const effectiveResolutions = latestGrade.resolutionsPath?.trim() || ctx.state.oracleResolutionsPath?.trim() || lockedSpec?.resolutionsPath?.trim() || plan?.resolutionsPath?.trim();
+      if (gradeMode === "oracle-grade" && effectiveResolutions) akArgs.push("--resolutions", effectiveResolutions);
+      if (gradeMode === "oracle-grade" && ctx.requestPath?.trim()) akArgs.push("--request-file", ctx.requestPath.trim());
       if (gradeMode === "oracle-grade" && ctx.sharedFiles && ctx.sharedFiles.length > 0) {
         const seenShared = new Set<string>(ctx.requestPath?.trim() ? [ctx.requestPath.trim()] : []);
         for (const rawShared of ctx.sharedFiles) {
@@ -1642,23 +1372,17 @@ export class ShellGateRecorder implements GateRecorder {
           akArgs.push("--shared-file", trimmed);
         }
       }
-      const requiredRules =
-        plan && plan.requiredRules.length > 0
-          ? normalizeRuleIds(plan.requiredRules)
-          : lockedSpec && lockedSpec.rules.length > 0
-            ? normalizeRuleIds(lockedSpec.rules)
-            : normalizeRuleIds([...ctx.state.keyStage.keyWriterA.rules, ...ctx.state.keyStage.keyWriterB.rules]);
-      if (requiredRules.length > 0) {
-        akArgs.push("--require-rules", requiredRules.join(","));
-      }
+      const requiredRules = plan && plan.requiredRules.length > 0
+        ? normalizeRuleIds(plan.requiredRules)
+        : lockedSpec && lockedSpec.rules.length > 0
+          ? normalizeRuleIds(lockedSpec.rules)
+          : normalizeRuleIds([...ctx.state.keyStage.keyWriterA.rules, ...ctx.state.keyStage.keyWriterB.rules]);
+      if (requiredRules.length > 0) akArgs.push("--require-rules", requiredRules.join(","));
       const trackedFiles = listExistingChangedFiles(ctx.repoRoot, diffBaseSha, ctx.headSha);
       if (trackedFiles.length > 0) {
         akArgs.push("--files", ...trackedFiles);
-        const oracleFiles =
-          gradeMode === "oracle-grade" ? (lockedSpec?.oracleFiles ?? plan?.oracleFiles) : undefined;
-        if (gradeMode === "oracle-grade" && oracleFiles && oracleFiles.length > 0) {
-          akArgs.push("--oracle-files", ...oracleFiles);
-        }
+        const oracleFiles = gradeMode === "oracle-grade" ? (lockedSpec?.oracleFiles ?? plan?.oracleFiles) : undefined;
+        if (gradeMode === "oracle-grade" && oracleFiles && oracleFiles.length > 0) akArgs.push("--oracle-files", ...oracleFiles);
       }
       this.runGate(akArgs, ctx.repoRoot);
       recorded.push("answer-key");
@@ -1669,31 +1393,13 @@ export class ShellGateRecorder implements GateRecorder {
     // 3. sweep
     const latestSweep = ctx.state.sweeps.filter((s) => s.headSha === ctx.headSha).at(-1);
     if (latestSweep?.status === "skipped") {
-      this.runGate(
-        ["record", "sweep", "--skip-reason", latestSweep.reason, "--base", ctx.baseBranch, ...prArgs],
-        ctx.repoRoot,
-      );
+      this.runGate(["record", "sweep", "--skip-reason", latestSweep.reason, "--base", ctx.baseBranch, ...prArgs], ctx.repoRoot);
       recorded.push("sweep");
     } else if (latestSweep?.status === "passed" && ctx.state.sweepConfig) {
-      this.runGate(
-        [
-          "record",
-          "sweep",
-          "--dir",
-          ctx.state.sweepConfig.dir,
-          "--new-cmd",
-          ctx.state.sweepConfig.newCmd,
-          "--base",
-          ctx.baseBranch,
-          ...prArgs,
-        ],
-        ctx.repoRoot,
-      );
+      this.runGate(["record", "sweep", "--dir", ctx.state.sweepConfig.dir, "--new-cmd", ctx.state.sweepConfig.newCmd, "--base", ctx.baseBranch, ...prArgs], ctx.repoRoot);
       recorded.push("sweep");
     } else {
-      throw new Error(
-        `Cannot record automatic gate sweep receipt on ${ctx.headSha}: status is '${latestSweep?.status ?? "missing"}' (pass --sweep-dir and --sweep-new-cmd for required sweeps).`,
-      );
+      throw new Error(`Cannot record automatic gate sweep receipt on ${ctx.headSha}: status is '${latestSweep?.status ?? "missing"}' (pass --sweep-dir and --sweep-new-cmd for required sweeps).`);
     }
 
     // 4. integrity
@@ -1701,15 +1407,7 @@ export class ShellGateRecorder implements GateRecorder {
     if (!latestIntegrity || (latestIntegrity.status !== "clean" && latestIntegrity.status !== "passed")) {
       throw new Error(`Cannot record gate integrity receipt: no clean/passed integrity run on ${ctx.headSha}.`);
     }
-    const integrityArgs = [
-      "record",
-      "integrity",
-      "--base",
-      ctx.baseBranch,
-      "--author-model",
-      ctx.lock.roles.builder.model,
-      ...prArgs,
-    ];
+    const integrityArgs = ["record", "integrity", "--base", ctx.baseBranch, "--author-model", ctx.lock.roles.builder.model, ...prArgs];
     if (latestIntegrity.flags.length > 0) {
       const rulingsText = latestIntegrity.rulings.map((r) => `${r.flagId} ${r.ruling} ${r.reason}`).join("\n") + "\n";
       integrityArgs.push("--judge-model", latestIntegrity.judgeModel ?? ctx.lock.roles.integrity_judge.model, "--rulings", "-");
@@ -1721,23 +1419,7 @@ export class ShellGateRecorder implements GateRecorder {
 
     // 5. review
     this.runGate(
-      [
-        "record",
-        "review",
-        "--model",
-        ctx.lock.roles.reviewer.model,
-        "--author-model",
-        ctx.lock.roles.builder.model,
-        "--verdict",
-        "APPROVE",
-        "--rounds",
-        String(approved.round),
-        "--reviewed-base",
-        approvedBaseSha,
-        "--reviewed-head",
-        ctx.headSha,
-        ...prArgs,
-      ],
+      ["record", "review", "--model", ctx.lock.roles.reviewer.model, "--author-model", ctx.lock.roles.builder.model, "--verdict", "APPROVE", "--rounds", String(approved.round), "--reviewed-base", approvedBaseSha, "--reviewed-head", ctx.headSha, ...prArgs],
       ctx.repoRoot,
     );
     recorded.push("review");
@@ -1748,20 +1430,10 @@ export class ShellGateRecorder implements GateRecorder {
       { stdout: "pipe", stderr: "pipe", env: this.env },
     );
     if (canaryDiff.exitCode !== 0) {
-      throw new Error(
-        `Cannot determine canary scope on ${ctx.headSha}: git diff failed: ${canaryDiff.stderr.toString("utf8").trim()}`,
-      );
+      throw new Error(`Cannot determine canary scope on ${ctx.headSha}: git diff failed: ${canaryDiff.stderr.toString("utf8").trim()}`);
     }
-    const canaryScopePrefixes = [
-      "skills/full-send/driver/",
-      "skills/full-send/scripts/",
-      "skills/answer-key/",
-      "skills/test-integrity/",
-    ];
-    const touchedCanaryPaths = canaryDiff.stdout
-      .toString("utf8")
-      .split("\0")
-      .filter((p) => p.length > 0 && canaryScopePrefixes.some((prefix) => p.startsWith(prefix)));
+    const canaryScopePrefixes = ["skills/full-send/driver/", "skills/full-send/scripts/", "skills/answer-key/", "skills/test-integrity/"];
+    const touchedCanaryPaths = canaryDiff.stdout.toString("utf8").split("\0").filter((p) => p.length > 0 && canaryScopePrefixes.some((prefix) => p.startsWith(prefix)));
     if (touchedCanaryPaths.length > 0) {
       this.runGate(["record", "canary"], ctx.repoRoot);
       recorded.push("canary");
@@ -1771,23 +1443,6 @@ export class ShellGateRecorder implements GateRecorder {
   }
 }
 
-function buildOracleSpecsFromKeyStage(
-  oracles: ReadonlyArray<KeyOracleSpec>,
-  lock: LockFile,
-): ReadonlyArray<OracleSpec> {
-  return oracles.map((o) => {
-    const roleCfg = lock.roles[o.role];
-    return {
-      id: o.role,
-      family: roleCfg.family,
-      provider: roleCfg.provider,
-      model: roleCfg.model,
-      oracleSha256: sha256Bytes(Buffer.from(`${o.role}:${o.oracleCommand}:${o.rules.join(",")}`, "utf8")),
-      runnerCommand: o.oracleCommand.trim().split(/\s+/u).filter(Boolean),
-      rawCommand: o.oracleCommand,
-    };
-  });
-}
 
 function syncResumeTokenMetadata(
   claims: TokenClaims | undefined,
@@ -1863,22 +1518,6 @@ function wrapClientWithPerRpcTokenExpiryGuard(
   };
 }
 
-class ReviewFixVerificationStoppedError extends Error {
-  constructor(readonly stoppedState: ReplayedRunState) {
-    super(stoppedState.runStopped?.question ?? "Verification stopped during review fix.");
-    this.name = "ReviewFixVerificationStoppedError";
-  }
-}
-
-class CheckpointCrashError extends Error {
-  constructor(
-    readonly point: PipelineCheckpoint,
-    readonly causeError: unknown,
-  ) {
-    super(`Test checkpoint '${point}' threw: ${causeError instanceof Error ? causeError.message : String(causeError)}`);
-    this.name = "CheckpointCrashError";
-  }
-}
 
 export { PipelineInvariantError };
 
@@ -1990,12 +1629,6 @@ function applyStopResumptionInLock(
     },
   });
   return { canResume: true, state: replayJournal(journalPath).state };
-}
-
-function hasPendingCappedCleanup(state: ReplayedRunState): boolean {
-  return Object.values(state.checkers).some(
-    (c) => c.status === "capped" && !c.cleanedUp && (!c.interrupted || Boolean(c.projectId || c.checkoutDir)),
-  );
 }
 
 /**
@@ -2117,10 +1750,20 @@ export function buildReviewFixFeedback(fixCtx: FixContext): string {
   return lines.join("\n");
 }
 
-export async function runPipeline(runId: string, opts: PipelineOptions = {}): Promise<ReplayedRunState> {
-  const env = opts.env ?? process.env;
-  const stateDir = resolveStateDir(opts.stateDir, env);
-  const runPaths = resolveRunPaths(stateDir, runId);
+function buildPipelineContext(params: {
+  readonly runId: string;
+  readonly opts: PipelineOptions;
+  readonly env: Record<string, string | undefined>;
+  readonly stateDir: string;
+  readonly runPaths: ReturnType<typeof resolveRunPaths>;
+  readonly replayState: ReplayedRunState;
+  readonly priorStoppedBeforeResume?: ReplayedRunState["runStopped"];
+  readonly driverOpts: DriverOptions;
+  readonly cliLockPath: string;
+  readonly warnWindowMs: number;
+  readonly setOwnedClient: (client: McpClient | undefined) => void;
+}): PipelineContext {
+  const { runId, opts, env, stateDir, runPaths, replayState, priorStoppedBeforeResume, driverOpts, cliLockPath, warnWindowMs, setOwnedClient } = params;
   const issueFiler = opts.issueFiler ?? new GhIssueFiler();
   const prClient = opts.prClient ?? new GhPrClient();
   const mergeRunner = opts.mergeRunner ?? new GateMergeRunner({ prClient, gatePath: opts.gatePath });
@@ -2133,18 +1776,209 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
   const effectiveGateRecorder: GateRecorder | undefined =
     opts.gateRecorder ?? (opts.mergeRunner ? undefined : new ShellGateRecorder({ gatePath: opts.gatePath, env }));
   const fetchBase = opts.fetchBase ?? fetchOriginBaseBranch;
+  const state = (): ReplayedRunState => replayJournal(runPaths.journalPath).state;
+
+  const checkpoint = async (point: PipelineCheckpoint): Promise<void> => {
+    if (!opts.onCheckpoint) return;
+    try { await opts.onCheckpoint(point); } catch (err) { throw new CheckpointCrashError(point, err); }
+  };
+
+  const append = <T extends JournalEventType>(type: T, stage: JournalStage, transitionId: string, payload: JournalEventPayloadMap[T]): void => {
+    appendJournalEvent(runPaths.journalPath, { runId, type, stage, transitionId, payload });
+  };
+
+  const emitReportMarker = (status: ReplayedRunState["status"]): void => {
+    const report = buildRunReportFromState(state(), runPaths.runDir);
+    append("report_emitted", "report", `${runId}:report:${status}`, { status, reportSha256: hashRunReport(report) });
+  };
+
+  const stopRun = (
+    stage: JournalStage, stopReason: string, question: string, extra: Partial<Omit<RunStoppedPayload, "stopReason" | "question">> = {},
+  ): ReplayedRunState => {
+    const current = state();
+    append("run_stopped", stage, `${runId}:${stage}:stopped:${stopReason}`, {
+      stopReason, question, prNumber: current.pr?.number, prUrl: current.pr?.url, headSha: current.headSha || undefined, ...extra,
+    });
+    emitReportMarker("stopped");
+    return state();
+  };
+
+  const stopCycle = (
+    stage: JournalStage, stopReason: string, question: string, extra?: Partial<Omit<RunStoppedPayload, "stopReason" | "question">>,
+  ): { readonly ok: false; readonly stoppedState: ReplayedRunState } => ({ ok: false, stoppedState: stopRun(stage, stopReason, question, extra) });
+
+  let activeClient: McpToolCaller | undefined;
+  let activeTokenClaims: TokenClaims | undefined;
+  let cachedPreflight: PreflightResult | undefined;
+
+  const verifyPinnedLockOnDisk = (currentState: ReplayedRunState): void => {
+    if (!currentState.completedStages.includes("preflight")) return;
+    const effectiveLockPath = existsSync(runPaths.lockSnapshotPath) ? runPaths.lockSnapshotPath : (currentState.lockPath ?? cliLockPath);
+    let raw: ReturnType<typeof readLockFileRaw>;
+    try { raw = readLockFileRaw(effectiveLockPath); } catch (err) {
+      throw new PipelineInvariantError(`Failed to read lock file (${effectiveLockPath}): ${err instanceof Error ? err.message : String(err)}`);
+    }
+    if (!matchesPinnedLockDigest(currentState.lockSha256, raw.lockSha256)) {
+      throw new PipelineInvariantError(`Lock file digest changed since preflight: expected ${currentState.lockSha256}, observed ${raw.lockSha256}.`);
+    }
+  };
+
+  const ensureMcp = async (stage: JournalStage): Promise<{ client: McpToolCaller; preflight: PreflightResult }> => {
+    if (!activeClient) {
+      const conn = await openMcpClient(driverOpts, stateDir, env);
+      setOwnedClient(conn.owned);
+      activeTokenClaims = conn.tokenClaims;
+      activeClient = wrapClientWithPerRpcTokenExpiryGuard(conn.client, activeTokenClaims, () => opts.nowMs ?? Date.now(), warnWindowMs);
+    }
+    const currentState = state();
+    syncResumeTokenMetadata(activeTokenClaims, currentState, opts.nowMs ?? Date.now(), warnWindowMs, append, stage);
+    if (!cachedPreflight) {
+      const effectiveLockPath = existsSync(runPaths.lockSnapshotPath) ? runPaths.lockSnapshotPath : (currentState.lockPath ?? cliLockPath);
+      const pf = await runPreflight({
+        lockPath: effectiveLockPath, stateDir, t3Home: driverOpts.t3Home, mcpUrl: driverOpts.mcpUrl, token: driverOpts.token,
+        tokenClaims: activeTokenClaims ?? driverOpts.tokenClaims, client: activeClient, env, nowMs: opts.nowMs,
+        tokenWarnWindowMs: warnWindowMs, fetchImpl: opts.fetchImpl,
+      });
+      if (!pf.ok) {
+        if (pf.errors.some((e) => e.startsWith("Failed to read lock file"))) {
+          throw new PipelineInvariantError(`Resume preflight refused execution: ${pf.errors.join("; ")}`);
+        }
+        throw new Error(`Resume preflight refused execution: ${pf.errors.join("; ")}`);
+      }
+      if (!matchesPinnedLockDigest(currentState.lockSha256, pf.lockSha256)) {
+        throw new PipelineInvariantError(`Lock file digest changed since preflight: expected ${currentState.lockSha256}, observed ${pf.lockSha256 ?? "none"}.`);
+      }
+      const refreshedState = state();
+      const tokenWarnKey = pf.tokenSid && pf.tokenExpiresAt ? `${pf.tokenSid}:${pf.tokenExpiresAt}` : undefined;
+      const alreadyWarnedForToken = tokenWarnKey ? (refreshedState.recordedTokenWarningKeys ?? []).includes(tokenWarnKey) : false;
+      const newWarnings = alreadyWarnedForToken ? [] : pf.warnings.filter((w) => !refreshedState.warnings.includes(w));
+      if (newWarnings.length > 0) {
+        append("token_warning_recorded", stage, `${runId}:preflight-resume-warning`, {
+          tokenSid: pf.tokenSid || undefined, tokenExpiresAt: pf.tokenExpiresAt || undefined, warnings: newWarnings,
+        });
+      }
+      cachedPreflight = pf;
+      await reconcileAllPendingCappedCheckers(activeClient, runPaths.journalPath, runId);
+    } else {
+      verifyPinnedLockOnDisk(currentState);
+    }
+    return { client: activeClient, preflight: cachedPreflight };
+  };
+
+  const inStage = async <T>(stage: JournalStage, fn: () => Promise<T>): Promise<T> => {
+    try { return await fn(); } catch (err) {
+      if (err instanceof CheckpointCrashError || err instanceof PipelineInvariantError || err instanceof ReviewFixVerificationStoppedError || err instanceof StageScopedError) {
+        throw err;
+      }
+      throw new StageScopedError(stage, err);
+    }
+  };
+
+  const executeDurableFix = async (p: DurableFixParams): Promise<{ readonly newHeadSha: string; readonly claims?: ReadonlyArray<string>; readonly unchanged?: boolean }> => {
+    const current = state();
+    const repoRoot = current.repoRoot!;
+    const baseSha = p.baseShaOverride ?? current.baseSha!;
+    const builderThreadId = current.build?.threadId;
+    const { client, preflight } = await ensureMcp(p.stage);
+    const lock = preflight.lock!;
+    const clientRequestId = p.existingPending?.clientRequestId ?? p.clientRequestIdOverride ?? `fullsend:${runId}:fix:${p.stage}:${p.attempt}:${p.headSha}`;
+
+    if (!p.existingPending) {
+      append("pending_fix_started", p.stage, `${runId}:fix:${p.stage}:${p.attempt}:start`, {
+        stage: p.stage, attempt: p.attempt, headSha: p.headSha, branch: p.branch, clientRequestId,
+        feedback: p.feedback, failedRuleIds: p.failedRuleIds, failingChecks: p.failingChecks, threadId: builderThreadId || undefined,
+      });
+    }
+
+    const fixNoOutputResumptions = current.stopResumptions.filter(
+      (r) => r.stopReason === "builder_no_output" && r.stage === p.stage && r.recordedSeq >= (p.existingPending?.startedSeq ?? 0),
+    );
+    const fixBuilderNoOutputResumptions = fixNoOutputResumptions.length;
+    const latestFixNoOutputResume = fixNoOutputResumptions.at(-1);
+    const fixResumedFromBuilderNoOutput =
+      latestFixNoOutputResume !== undefined && (p.existingPending?.lastProgressSeq ?? 0) < latestFixNoOutputResume.recordedSeq;
+
+    const fixed = await fixRunner({
+      runId, stage: p.stage, attempt: p.attempt, repoRoot, baseSha, baseBranch: p.baseBranch, headSha: p.headSha,
+      branch: p.branch, projectId: current.projectId, capabilities: preflight.capabilities, runtimeMode: "full-access",
+      builderThreadId, clientRequestId,
+      existingThreadId: fixResumedFromBuilderNoOutput ? builderThreadId : p.existingPending?.threadId,
+      existingThreadRunId: fixResumedFromBuilderNoOutput ? undefined : p.existingPending?.threadRunId,
+      existingRecoveryPhase: fixResumedFromBuilderNoOutput ? undefined : p.existingPending?.recoveryPhase,
+      existingFirstThreadId: fixResumedFromBuilderNoOutput ? undefined : p.existingPending?.firstThreadId,
+      existingFirstError: fixResumedFromBuilderNoOutput ? undefined : p.existingPending?.firstError,
+      ...(fixBuilderNoOutputResumptions > 0 ? { resumedCycle: fixBuilderNoOutputResumptions } : {}),
+      ...(current.keyStage?.lockedSpec ? { lockedKeySpec: current.keyStage.lockedSpec } : {}),
+      ...(opts.waitPollTimeoutMs !== undefined ? { waitPollTimeoutMs: opts.waitPollTimeoutMs } : {}),
+      onDispatched: ({ threadId, threadRunId, recoveryPhase, firstThreadId, firstError }) => {
+        append("pending_fix_progress", p.stage, `${runId}:fix:${p.stage}:${p.attempt}:progress`, {
+          clientRequestId, threadId, threadRunId: threadRunId || undefined, recoveryPhase,
+          firstThreadId: firstThreadId || undefined, firstError: firstError || undefined,
+        });
+      },
+      feedback: p.feedback,
+      ...(p.failedRuleIds ? { failedRuleIds: p.failedRuleIds } : {}),
+      ...(p.findings ? { findings: p.findings } : {}),
+      ...(p.failingChecks ? { failingChecks: p.failingChecks } : {}),
+      client, lock,
+    });
+
+    if (!FULL_SHA_RE.test(fixed.headSha) || fixed.headSha === p.headSha) {
+      if (p.allowUnchangedHeadReturn) return { newHeadSha: p.headSha, unchanged: true };
+      throw new Error(`Fix runner for ${p.stage} must advance headSha from '${p.headSha}'.`);
+    }
+
+    const effectiveBuilderThreadId = fixed.threadId ?? builderThreadId;
+    append("pending_fix_completed", p.stage, `${runId}:fix:${p.stage}:${p.attempt}:done`, {
+      clientRequestId, previousHeadSha: p.headSha, newHeadSha: fixed.headSha, claims: fixed.claims, gradeRunner: fixed.gradeRunner,
+    });
+    append("build_completed", "build", `${runId}:build:fix-${p.stage}-${p.attempt}`, {
+      headSha: fixed.headSha, branch: p.branch, baseBranch: p.baseBranch,
+      threadId: effectiveBuilderThreadId || undefined, claims: fixed.claims, gradeRunner: fixed.gradeRunner,
+    });
+    return { newHeadSha: fixed.headSha, claims: fixed.claims };
+  };
+
+  const ctx: PipelineContext = {
+    runId, opts, env, stateDir, runPaths, issueFiler, prClient, mergeRunner, pushBranch,
+    buildRunner, fixRunner, proofRunner, sweepRunner, integrityScanner, effectiveGateRecorder,
+    fetchBase, cliLockPath, driverOpts, warnWindowMs,
+    ciPollIntervalMs: opts.ciPollIntervalMs ?? 10_000,
+    ciTimeoutMs: opts.ciTimeoutMs ?? 1_800_000,
+    emptyChecksGraceMs: opts.emptyChecksGraceMs ?? DEFAULT_EMPTY_CHECKS_GRACE_MS,
+    clockNow: opts.nowMsFn ?? (() => Date.now()),
+    sleepMs: opts.sleepMsFn ?? ((ms: number) => Bun.sleep(ms)),
+    mergeMethod: opts.mergeMethod ?? "merge",
+    maxProofFixRounds: (opts.maxProofFixRounds ?? 3) + (replayState.extraLimits.proof ?? 0),
+    maxGradeFixRounds: (opts.maxGradeFixRounds ?? 3) + (replayState.extraLimits.grade ?? 0),
+    maxSweepFixRounds: (opts.maxSweepFixRounds ?? 2) + (replayState.extraLimits.sweep ?? 0),
+    maxIntegrityFixRounds: (opts.maxIntegrityFixRounds ?? 2) + (replayState.extraLimits.integrity ?? 0),
+    maxCiFixRounds: (opts.maxCiFixRounds ?? 2) + (replayState.extraLimits.ci_wait ?? 0),
+    effectiveProofCommands: opts.proofCommands ?? replayState.proofCommands ?? [],
+    persistedGradeCfg: replayState.gradeConfig,
+    priorStoppedBeforeResume,
+    baseBranch: opts.baseBranch?.trim() || replayState.baseBranch || "main",
+    headSha: replayState.headSha ?? "",
+    branch: replayState.branch ?? "",
+    claims: replayState.build?.claims,
+    setCachedPreflight: (pf) => { cachedPreflight = pf; },
+    state, append, checkpoint, emitReportMarker, stopRun, stopCycle, ensureMcp, verifyPinnedLockOnDisk, inStage, executeDurableFix,
+    runVerificationCycle: (h, b, bb, c) => runVerificationCycle(ctx, h, b, bb, c),
+    runReviewForHead: (h, b, bb, c) => runReviewForHead(ctx, h, b, bb, c),
+    runPrStage: (h, b, bb) => runPrStage(ctx, h, b, bb),
+  };
+  return ctx;
+}
+
+const PIPELINE_STAGES: ReadonlyArray<PipelineStage> = [
+  earlyStages, verifyStage, reviewStage, prStage, ciMergeStage, reportStage,
+];
+
+export async function runPipeline(runId: string, opts: PipelineOptions = {}): Promise<ReplayedRunState> {
+  const env = opts.env ?? process.env;
+  const stateDir = resolveStateDir(opts.stateDir, env);
+  const runPaths = resolveRunPaths(stateDir, runId);
   const cliLockPath = opts.lockPath?.trim() || env.FULLSEND_LOCK_PATH?.trim() || defaultLockPath();
-  const baseMaxProofFixRounds = opts.maxProofFixRounds ?? 3;
-  const baseMaxGradeFixRounds = opts.maxGradeFixRounds ?? 3;
-  const baseMaxSweepFixRounds = opts.maxSweepFixRounds ?? 2;
-  const baseMaxIntegrityFixRounds = opts.maxIntegrityFixRounds ?? 2;
-  const baseMaxCiFixRounds = opts.maxCiFixRounds ?? 2;
-  const ciPollIntervalMs = opts.ciPollIntervalMs ?? 10_000;
-  const ciTimeoutMs = opts.ciTimeoutMs ?? 1_800_000;
-  const emptyChecksGraceMs = opts.emptyChecksGraceMs ?? DEFAULT_EMPTY_CHECKS_GRACE_MS;
-  const clockNow = opts.nowMsFn ?? (() => Date.now());
-  const sleepMs = opts.sleepMsFn ?? ((ms: number) => Bun.sleep(ms));
-  const mergeMethod: MergeMethod = opts.mergeMethod ?? "merge";
   const warnWindowMs = opts.tokenWarnWindowMs ?? DEFAULT_TOKEN_WARN_WINDOW_MS;
 
   if (!existsSync(runPaths.runDir)) {
@@ -2162,3237 +1996,62 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       }
       if (hasPendingCappedCleanup(replay.state)) {
         const effectiveMcpUrl = opts.mcpUrl?.trim() || replay.state.mcpUrl || env.FULLSEND_MCP_URL?.trim();
-        const completedDriverOpts: DriverOptions = {
-          ...opts,
-          ...(effectiveMcpUrl ? { mcpUrl: effectiveMcpUrl } : {}),
-        };
-        const conn = await openMcpClient(completedDriverOpts, stateDir, env);
+        const conn = await openMcpClient({ ...opts, ...(effectiveMcpUrl ? { mcpUrl: effectiveMcpUrl } : {}) }, stateDir, env);
         ownedClient = conn.owned;
-        const guardedClient = wrapClientWithPerRpcTokenExpiryGuard(
-          conn.client,
-          conn.tokenClaims,
-          () => opts.nowMs ?? Date.now(),
-          warnWindowMs,
-        );
+        const guardedClient = wrapClientWithPerRpcTokenExpiryGuard(conn.client, conn.tokenClaims, () => opts.nowMs ?? Date.now(), warnWindowMs);
         await reconcileAllPendingCappedCheckers(guardedClient, runPaths.journalPath, runId);
         replay = replayJournal(runPaths.journalPath);
       }
       if (replay.state.reportEmitted?.status !== "completed") {
         const finalReport = buildRunReportFromState(replay.state, runPaths.runDir);
         appendJournalEvent(runPaths.journalPath, {
-          runId,
-          type: "report_emitted",
-          stage: "report",
-          transitionId: `${runId}:report:completed`,
-          payload: {
-            status: "completed",
-            reportSha256: hashRunReport(finalReport),
-          },
+          runId, type: "report_emitted", stage: "report", transitionId: `${runId}:report:completed`,
+          payload: { status: "completed", reportSha256: hashRunReport(finalReport) },
         });
         replay = replayJournal(runPaths.journalPath);
       }
       return replay.state;
     }
+
     const priorStoppedBeforeResume = replay.state.runStopped;
     if (replay.state.status === "stopped") {
       const resumed = applyStopResumptionInLock(runId, runPaths.journalPath, replay.state, opts.resumeInput);
-      if (!resumed.canResume) {
-        return resumed.state;
-      }
+      if (!resumed.canResume) return resumed.state;
       replay = replayJournal(runPaths.journalPath);
     } else if (hasResumeInput(opts.resumeInput)) {
-      throw new Error(
-        `Run '${runId}' is '${replay.state.status}', not 'stopped'; resume inputs (--answer, --extend-limit, config overrides) apply only to stopped runs.`,
-      );
+      throw new Error(`Run '${runId}' is '${replay.state.status}', not 'stopped'; resume inputs (--answer, --extend-limit, config overrides) apply only to stopped runs.`);
     }
 
-    const maxProofFixRounds = baseMaxProofFixRounds + (replay.state.extraLimits.proof ?? 0);
-    const maxGradeFixRounds = baseMaxGradeFixRounds + (replay.state.extraLimits.grade ?? 0);
-    const maxSweepFixRounds = baseMaxSweepFixRounds + (replay.state.extraLimits.sweep ?? 0);
-    const maxIntegrityFixRounds = baseMaxIntegrityFixRounds + (replay.state.extraLimits.integrity ?? 0);
-    const maxCiFixRounds = baseMaxCiFixRounds + (replay.state.extraLimits.ci_wait ?? 0);
-
-    const effectiveProofCommands = opts.proofCommands ?? replay.state.proofCommands ?? [];
-    const persistedGradeCfg = replay.state.gradeConfig;
-
     const effectiveMcpUrl = opts.mcpUrl?.trim() || replay.state.mcpUrl || env.FULLSEND_MCP_URL?.trim();
-    const driverOpts: DriverOptions = {
-      ...opts,
-      ...(effectiveMcpUrl ? { mcpUrl: effectiveMcpUrl } : {}),
-    };
-
-    const checkpoint = async (point: PipelineCheckpoint): Promise<void> => {
-      if (!opts.onCheckpoint) return;
-      try {
-        await opts.onCheckpoint(point);
-      } catch (err) {
-        throw new CheckpointCrashError(point, err);
-      }
-    };
-
-    const append = <T extends JournalEventType>(
-      type: T,
-      stage: JournalStage,
-      transitionId: string,
-      payload: JournalEventPayloadMap[T],
-    ): void => {
-      appendJournalEvent(runPaths.journalPath, {
-        runId,
-        type,
-        stage,
-        transitionId,
-        payload,
-      });
-    };
-
-    const emitReportMarker = (status: ReplayedRunState["status"]): void => {
-      const current = replayJournal(runPaths.journalPath).state;
-      const report = buildRunReportFromState(current, runPaths.runDir);
-      append("report_emitted", "report", `${runId}:report:${status}`, {
-        status,
-        reportSha256: hashRunReport(report),
-      });
-    };
-
-    const stopRun = (
-      stage: JournalStage,
-      stopReason: string,
-      question: string,
-      extra: Partial<Omit<RunStoppedPayload, "stopReason" | "question">> = {},
-    ): ReplayedRunState => {
-      const current = replayJournal(runPaths.journalPath).state;
-      append("run_stopped", stage, `${runId}:${stage}:stopped:${stopReason}`, {
-        stopReason,
-        question,
-        prNumber: current.pr?.number,
-        prUrl: current.pr?.url,
-        headSha: current.headSha || undefined,
-        ...extra,
-      });
-      emitReportMarker("stopped");
-      return replayJournal(runPaths.journalPath).state;
-    };
-
-    const stopCycle = (
-      stage: JournalStage,
-      stopReason: string,
-      question: string,
-      extra?: Partial<Omit<RunStoppedPayload, "stopReason" | "question">>,
-    ): { readonly ok: false; readonly stoppedState: ReplayedRunState } => ({
-      ok: false,
-      stoppedState: stopRun(stage, stopReason, question, extra),
+    const driverOpts: DriverOptions = { ...opts, ...(effectiveMcpUrl ? { mcpUrl: effectiveMcpUrl } : {}) };
+    const ctx = buildPipelineContext({
+      runId, opts, env, stateDir, runPaths, replayState: replay.state, priorStoppedBeforeResume,
+      driverOpts, cliLockPath, warnWindowMs, setOwnedClient: (c) => { ownedClient = c; },
     });
 
     writeWorkerMeta(runPaths.workerMetaPath, { pid: process.pid, startedAt: new Date().toISOString() });
-    append("worker_started", replay.state.currentStage, `${runId}:worker:${process.pid}`, {
-      pid: process.pid,
-    });
-
-    let activeClient: McpToolCaller | undefined;
-    let activeTokenClaims: TokenClaims | undefined;
-    let cachedPreflight: PreflightResult | undefined;
-
-    const verifyPinnedLockOnDisk = (currentState: ReplayedRunState): void => {
-      if (!currentState.completedStages.includes("preflight")) return;
-      const effectiveLockPath = existsSync(runPaths.lockSnapshotPath)
-        ? runPaths.lockSnapshotPath
-        : (currentState.lockPath ?? cliLockPath);
-      let raw: ReturnType<typeof readLockFileRaw>;
-      try {
-        raw = readLockFileRaw(effectiveLockPath);
-      } catch (err) {
-        throw new PipelineInvariantError(
-          `Failed to read lock file (${effectiveLockPath}): ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
-      if (!matchesPinnedLockDigest(currentState.lockSha256, raw.lockSha256)) {
-        throw new PipelineInvariantError(
-          `Lock file digest changed since preflight: expected ${currentState.lockSha256}, observed ${raw.lockSha256}.`,
-        );
-      }
-    };
-
-    const ensureMcp = async (stage: JournalStage): Promise<{ client: McpToolCaller; preflight: PreflightResult }> => {
-      if (!activeClient) {
-        const conn = await openMcpClient(driverOpts, stateDir, env);
-        ownedClient = conn.owned;
-        activeTokenClaims = conn.tokenClaims;
-        activeClient = wrapClientWithPerRpcTokenExpiryGuard(
-          conn.client,
-          activeTokenClaims,
-          () => opts.nowMs ?? Date.now(),
-          warnWindowMs,
-        );
-      }
-      const currentState = replayJournal(runPaths.journalPath).state;
-      syncResumeTokenMetadata(
-        activeTokenClaims,
-        currentState,
-        opts.nowMs ?? Date.now(),
-        warnWindowMs,
-        append,
-        stage,
-      );
-      if (!cachedPreflight) {
-        const effectiveLockPath = existsSync(runPaths.lockSnapshotPath)
-          ? runPaths.lockSnapshotPath
-          : (currentState.lockPath ?? cliLockPath);
-        const pf = await runPreflight({
-          lockPath: effectiveLockPath,
-          stateDir,
-          t3Home: driverOpts.t3Home,
-          mcpUrl: driverOpts.mcpUrl,
-          token: driverOpts.token,
-          tokenClaims: activeTokenClaims ?? driverOpts.tokenClaims,
-          client: activeClient,
-          env,
-          nowMs: opts.nowMs,
-          tokenWarnWindowMs: warnWindowMs,
-          fetchImpl: opts.fetchImpl,
-        });
-        if (!pf.ok) {
-          if (pf.errors.some((e) => e.startsWith("Failed to read lock file"))) {
-            throw new PipelineInvariantError(`Resume preflight refused execution: ${pf.errors.join("; ")}`);
-          }
-          throw new Error(`Resume preflight refused execution: ${pf.errors.join("; ")}`);
-        }
-        if (!matchesPinnedLockDigest(currentState.lockSha256, pf.lockSha256)) {
-          throw new PipelineInvariantError(
-            `Lock file digest changed since preflight: expected ${currentState.lockSha256}, observed ${pf.lockSha256 ?? "none"}.`,
-          );
-        }
-        const refreshedState = replayJournal(runPaths.journalPath).state;
-        const tokenWarnKey = pf.tokenSid && pf.tokenExpiresAt ? `${pf.tokenSid}:${pf.tokenExpiresAt}` : undefined;
-        const alreadyWarnedForToken = tokenWarnKey
-          ? (refreshedState.recordedTokenWarningKeys ?? []).includes(tokenWarnKey)
-          : false;
-        const newWarnings = alreadyWarnedForToken
-          ? []
-          : pf.warnings.filter((w) => !refreshedState.warnings.includes(w));
-        if (newWarnings.length > 0) {
-          append("token_warning_recorded", stage, `${runId}:preflight-resume-warning`, {
-            ...(pf.tokenSid ? { tokenSid: pf.tokenSid } : {}),
-            ...(pf.tokenExpiresAt ? { tokenExpiresAt: pf.tokenExpiresAt } : {}),
-            warnings: newWarnings,
-          });
-        }
-        cachedPreflight = pf;
-        await reconcileAllPendingCappedCheckers(activeClient, runPaths.journalPath, runId);
-      } else {
-        verifyPinnedLockOnDisk(currentState);
-      }
-      return { client: activeClient, preflight: cachedPreflight };
-    };
-
-    /**
-     * Journals and runs (or resumes) a durable pending fix so approval stalls / crashes
-     * never re-count the same failure or dispatch a duplicate fix.
-     */
-    const isReviewRoundPendingFix = (pf: PendingFixRecord): boolean =>
-      pf.stage === "review" && pf.clientRequestId.includes(":fix:review:round-");
-
-    const inStage = async <T>(stage: JournalStage, fn: () => Promise<T>): Promise<T> => {
-      try {
-        return await fn();
-      } catch (err) {
-        if (
-          err instanceof CheckpointCrashError ||
-          err instanceof PipelineInvariantError ||
-          err instanceof ReviewFixVerificationStoppedError ||
-          err instanceof StageScopedError
-        ) {
-          throw err;
-        }
-        throw new StageScopedError(stage, err);
-      }
-    };
-
-    const executeDurableFix = async (params: {
-      readonly stage: PendingFixRecord["stage"];
-      readonly attempt: number;
-      readonly headSha: string;
-      readonly branch: string;
-      readonly baseBranch: string;
-      readonly baseShaOverride?: string;
-      readonly clientRequestIdOverride?: string;
-      readonly feedback: string;
-      readonly failedRuleIds?: ReadonlyArray<string>;
-      readonly findings?: ReadonlyArray<ReviewerFinding>;
-      readonly failingChecks?: ReadonlyArray<string>;
-      readonly existingPending?: PendingFixRecord;
-      readonly allowUnchangedHeadReturn?: boolean;
-    }): Promise<{
-      readonly newHeadSha: string;
-      readonly claims?: ReadonlyArray<string>;
-      readonly unchanged?: boolean;
-    }> => {
-      const state = replayJournal(runPaths.journalPath).state;
-      const repoRoot = state.repoRoot!;
-      const baseSha = params.baseShaOverride ?? state.baseSha!;
-      const builderThreadId = state.build?.threadId;
-      const { client, preflight } = await ensureMcp(params.stage);
-      const lock = preflight.lock!;
-      const clientRequestId =
-        params.existingPending?.clientRequestId ??
-        params.clientRequestIdOverride ??
-        `fullsend:${runId}:fix:${params.stage}:${params.attempt}:${params.headSha}`;
-
-      if (!params.existingPending) {
-        append("pending_fix_started", params.stage, `${runId}:fix:${params.stage}:${params.attempt}:start`, {
-          stage: params.stage,
-          attempt: params.attempt,
-          headSha: params.headSha,
-          branch: params.branch,
-          clientRequestId,
-          feedback: params.feedback,
-          failedRuleIds: params.failedRuleIds,
-          failingChecks: params.failingChecks,
-          threadId: builderThreadId || undefined,
-        });
-      }
-
-      const fixNoOutputResumptions = state.stopResumptions.filter(
-        (r) =>
-          r.stopReason === "builder_no_output" &&
-          r.stage === params.stage &&
-          r.recordedSeq >= (params.existingPending?.startedSeq ?? 0),
-      );
-      const fixBuilderNoOutputResumptions = fixNoOutputResumptions.length;
-      const latestFixNoOutputResume = fixNoOutputResumptions.at(-1);
-      const fixResumedFromBuilderNoOutput =
-        latestFixNoOutputResume !== undefined &&
-        (params.existingPending?.lastProgressSeq ?? 0) < latestFixNoOutputResume.recordedSeq;
-
-      const fixed = await fixRunner({
-        runId,
-        stage: params.stage,
-        attempt: params.attempt,
-        repoRoot,
-        baseSha,
-        baseBranch: params.baseBranch,
-        headSha: params.headSha,
-        branch: params.branch,
-        projectId: state.projectId,
-        capabilities: preflight.capabilities,
-        runtimeMode: "full-access",
-        builderThreadId,
-        clientRequestId,
-        existingThreadId: fixResumedFromBuilderNoOutput ? builderThreadId : params.existingPending?.threadId,
-        existingThreadRunId: fixResumedFromBuilderNoOutput ? undefined : params.existingPending?.threadRunId,
-        existingRecoveryPhase: fixResumedFromBuilderNoOutput ? undefined : params.existingPending?.recoveryPhase,
-        existingFirstThreadId: fixResumedFromBuilderNoOutput ? undefined : params.existingPending?.firstThreadId,
-        existingFirstError: fixResumedFromBuilderNoOutput ? undefined : params.existingPending?.firstError,
-        ...(fixBuilderNoOutputResumptions > 0 ? { resumedCycle: fixBuilderNoOutputResumptions } : {}),
-        ...(state.keyStage?.lockedSpec ? { lockedKeySpec: state.keyStage.lockedSpec } : {}),
-        ...(opts.waitPollTimeoutMs !== undefined ? { waitPollTimeoutMs: opts.waitPollTimeoutMs } : {}),
-        onDispatched: ({ threadId, threadRunId, recoveryPhase, firstThreadId, firstError }) => {
-          append("pending_fix_progress", params.stage, `${runId}:fix:${params.stage}:${params.attempt}:progress`, {
-            clientRequestId,
-            threadId,
-            threadRunId: threadRunId || undefined,
-            recoveryPhase,
-            firstThreadId: firstThreadId || undefined,
-            firstError: firstError || undefined,
-          });
-        },
-        feedback: params.feedback,
-        ...(params.failedRuleIds ? { failedRuleIds: params.failedRuleIds } : {}),
-        ...(params.findings ? { findings: params.findings } : {}),
-        ...(params.failingChecks ? { failingChecks: params.failingChecks } : {}),
-        client,
-        lock,
-      });
-
-      if (!FULL_SHA_RE.test(fixed.headSha) || fixed.headSha === params.headSha) {
-        if (params.allowUnchangedHeadReturn) {
-          return { newHeadSha: params.headSha, unchanged: true };
-        }
-        throw new Error(`Fix runner for ${params.stage} must advance headSha from '${params.headSha}'.`);
-      }
-
-      const effectiveBuilderThreadId = fixed.threadId ?? builderThreadId;
-      append("pending_fix_completed", params.stage, `${runId}:fix:${params.stage}:${params.attempt}:done`, {
-        clientRequestId, previousHeadSha: params.headSha, newHeadSha: fixed.headSha,
-        claims: fixed.claims, gradeRunner: fixed.gradeRunner,
-      });
-      append("build_completed", "build", `${runId}:build:fix-${params.stage}-${params.attempt}`, {
-        headSha: fixed.headSha, branch: params.branch, baseBranch: params.baseBranch,
-        threadId: effectiveBuilderThreadId || undefined, claims: fixed.claims, gradeRunner: fixed.gradeRunner,
-      });
-      return { newHeadSha: fixed.headSha, claims: fixed.claims };
-    };
-
-    const runVerificationCycle = async (
-      initialHeadSha: string,
-      branch: string,
-      baseBranch: string,
-      initialClaims: ReadonlyArray<string> | undefined,
-    ): Promise<
-      | { readonly ok: true; readonly headSha: string; readonly claims?: ReadonlyArray<string> }
-      | { readonly ok: false; readonly stoppedState: ReplayedRunState }
-    > => {
-      let headSha = initialHeadSha;
-      let claims = initialClaims;
-
-      const checkHost: CheckLoopHost = {
-        replayState: () => replayJournal(runPaths.journalPath).state,
-        inStage,
-        checkpoint,
-        appendCompleted: (stage, payload) => append("transition_completed", stage, `${runId}:${stage}:completed`, payload),
-        stopCycle,
-        dispatchFix: (stage, fix) =>
-          executeDurableFix({ stage, attempt: fix.attempt, headSha, branch, baseBranch, feedback: fix.feedback, failedRuleIds: fix.failedRuleIds, failingChecks: fix.failingChecks }),
-      };
-
-      while (true) {
-        const state = replayJournal(runPaths.journalPath).state;
-
-        // If a fix for proof/grade/sweep/integrity (or an owner-directed review fix) was interrupted by a stall,
-        // crash, or builder_no_output, resume THAT fix first! Round-level review fixes are resumed inside runReviewLoop's onFix.
-        if (
-          state.pendingFix &&
-          state.pendingFix.stage !== "ci_wait" &&
-          state.pendingFix.stage !== "merge" &&
-          !isReviewRoundPendingFix(state.pendingFix)
-        ) {
-          const pf = state.pendingFix;
-          const resumed = await inStage(pf.stage, () =>
-            executeDurableFix({
-              stage: pf.stage, attempt: pf.attempt, headSha: pf.headSha, branch: pf.branch, baseBranch,
-              feedback: pf.feedback, failedRuleIds: pf.failedRuleIds, failingChecks: pf.failingChecks, existingPending: pf,
-            }),
-          );
-          headSha = resumed.newHeadSha;
-          if (resumed.claims) claims = resumed.claims;
-          continue;
-        }
-
-        const repoRoot = state.repoRoot!;
-        const baseSha = state.baseSha!;
-        const requestSha256 = state.requestSha256!;
-        const { client, preflight } = await inStage("proof", () => ensureMcp("proof"));
-        const lock = preflight.lock!;
-        const caps = preflight.capabilities!;
-        const resumeHint = `Resume with \`fullsend resume ${runId} --extend-limit <N>\` or \`--answer "<guidance>"\`.`;
-
-        const proofCheck: VerificationCheck = {
-          id: "proof",
-          maxFixRounds: maxProofFixRounds,
-          passedOnHead: (s, sha) => {
-            const p = s.proofs.find((x) => x.headSha === sha && x.passed);
-            return p ? { headSha: sha, summary: p.summary } : undefined;
-          },
-          resumedLimitFix: (s, sha) => {
-            const latest = s.proofs.filter((x) => x.headSha === sha).at(-1);
-            if (!latest || latest.passed || latest.commands.length === 0 || !hasResumedAfterSeq(s, "proof", latest.recordedSeq, (r) => !r.proofCommands)) {
-              return undefined;
-            }
-            return { attempt: s.proofs.filter((x) => !x.passed).length, feedback: `Proof failed on commit ${sha}: ${latest.failureReason ?? latest.summary}` };
-          },
-          run: async (s, sha): Promise<CheckRunOutcome> => {
-            const attempt = s.proofs.length + 1;
-            const proofOut = await proofRunner({
-              runId, runDir: runPaths.runDir, repoRoot, baseSha, headSha: sha, attempt, commands: effectiveProofCommands,
-            });
-            append("proof_recorded", "proof", `${runId}:proof:${attempt}`, {
-              attempt, headSha: sha, passed: proofOut.passed, commands: proofOut.commands, summary: proofOut.summary,
-              failureReason: proofOut.failureReason || undefined,
-            });
-            if (!proofOut.passed) {
-              if (proofOut.needsConfig) {
-                return stopCycle(
-                  "proof", "proof_command_required",
-                  `No base-commit proof command was found at '${baseSha.slice(0, 12)}' (no scripts/check.py and no --proof-cmd provided). Resume with \`fullsend resume ${runId} --proof-cmd "<command>"\`.`,
-                  { headSha: sha },
-                );
-              }
-              const failedCount = replayJournal(runPaths.journalPath).state.proofs.filter((p) => !p.passed).length;
-              return {
-                kind: "failed",
-                failure: {
-                  failedCount,
-                  limitQuestion: `Proof failed on head ${sha.slice(0, 12)} after ${failedCount} attempt(s) (limit ${maxProofFixRounds}): ${proofOut.failureReason ?? proofOut.summary}. ${resumeHint}`,
-                  limitExtra: { headSha: sha },
-                  fix: { attempt: failedCount, feedback: `Proof failed on commit ${sha}: ${proofOut.failureReason ?? proofOut.summary}` },
-                },
-              };
-            }
-            return { kind: "passed", completedPayload: { headSha: sha, summary: proofOut.summary } };
-          },
-        };
-
-        const gradeCheck: VerificationCheck = {
-          id: "grade",
-          maxFixRounds: maxGradeFixRounds,
-          passedOnHead: (s, sha) =>
-            s.grades.some((g) => g.headSha === sha && (g.status === "passed" || g.status === "skipped_no_contract"))
-              ? { headSha: sha }
-              : undefined,
-          resumedLimitFix: (s, sha) => {
-            const latest = s.grades.filter((g) => g.headSha === sha).at(-1);
-            if (!latest || latest.status !== "failed" || !hasResumedAfterSeq(s, "grade", latest.recordedSeq, (r) => !r.gradeConfig)) {
-              return undefined;
-            }
-            return {
-              attempt: s.grades.filter((g) => g.status === "failed").length,
-              failedRuleIds: latest.failedRuleIds,
-              feedback: latest.reason ?? `Answer-key grade failed on commit ${sha}. Failed rule IDs: ${latest.failedRuleIds.join(", ") || "(none)"}.`,
-            };
-          },
-          run: async (postProofState): Promise<CheckRunOutcome> => {
-          const attempt = postProofState.grades.length + 1;
-          if (postProofState.keyStage?.decision === "skipped_no_contract") {
-            append("grade_recorded", "grade", `${runId}:grade:${attempt}`, {
-              attempt,
-              headSha,
-              status: "skipped_no_contract",
-              failedRuleIds: [],
-              reason:
-                postProofState.keyStage.skipReason ??
-                "Both independent cross-family key writers returned no_contract.",
-            });
-          } else {
-            const keyStage = postProofState.keyStage;
-            if (!keyStage || keyStage.decision !== "contract_required") {
-              throw new Error("Grade stage requires a completed key stage decision.");
-            }
-            const lockedSpec = keyStage.lockedSpec;
-            // S2: Mode was resolved once in runKeyStage (including any CLI override and base-probe fallback); honor lockedSpec.gradeMode.
-            const effectiveMode = lockedSpec ? lockedSpec.gradeMode : (persistedGradeCfg?.mode ?? "oracle-grade");
-            const cliRunner = persistedGradeCfg?.runnerCommand?.trim() || undefined;
-            const candidateRunner = postProofState.build?.gradeRunner;
-
-            if (!opts.grader && lockedSpec && !cliRunner) {
-              let shimError: string | undefined;
-              if (!candidateRunner) {
-                shimError =
-                  `Builder did not report a structured grade_runner descriptor for locked entry point '${lockedSpec.entryPoint.name}' (${lockedSpec.entryPoint.kind}). Commit a tracked runner shim and submit grade_runner via t3_submit_output.`;
-              } else {
-                const shimCheck = await verifyRunnerShimOnCommit({
-                  repoRoot,
-                  commitSha: headSha,
-                  workRoot: join(runPaths.runDir, "shim-verify"),
-                  runDir: runPaths.runDir,
-                  runner: candidateRunner,
-                  fixtures: lockedSpec.publicFixtures,
-                  label: "candidate runner shim",
-                });
-                if (!shimCheck.ok) {
-                  shimError = `Candidate runner shim verification failed on commit ${headSha.slice(0, 12)}: ${shimCheck.reason}`;
-                }
-              }
-              if (shimError) {
-                append("grade_recorded", "grade", `${runId}:grade:${attempt}`, {
-                  attempt,
-                  headSha,
-                  status: "failed",
-                  backend: "local",
-                  failedRuleIds: ["runner_shim_invalid"],
-                  canaryLeaked: false,
-                  reason: shimError,
-                });
-                const failedCount = replayJournal(runPaths.journalPath).state.grades.filter((g) => g.status === "failed").length;
-                return {
-                  kind: "failed",
-                  failure: {
-                    failedCount,
-                    limitQuestion: `Candidate runner shim verification failed on head ${headSha.slice(0, 12)} after ${failedCount} attempt(s): ${shimError}. ${resumeHint}`,
-                    limitExtra: { headSha, failedRuleIds: ["runner_shim_invalid"] },
-                    fix: { attempt: failedCount, failedRuleIds: ["runner_shim_invalid"], feedback: shimError },
-                  },
-                };
-              }
-            }
-
-            const effectiveRunnerCommand =
-              cliRunner ??
-              (candidateRunner
-                ? formatEffectiveRunnerCommand(candidateRunner, { repoRoot, commitSha: headSha, runDir: runPaths.runDir })
-                : undefined);
-            const effectiveBaseRunnerCommand =
-              persistedGradeCfg?.baseRunnerCommand?.trim() ||
-              (lockedSpec?.baseRunner
-                ? formatEffectiveRunnerCommand(lockedSpec.baseRunner, { repoRoot, commitSha: baseSha, runDir: runPaths.runDir })
-                : undefined);
-            const effectiveInputsPath = persistedGradeCfg?.inputsPath?.trim() || undefined;
-            const effectiveInputGen = effectiveInputsPath
-              ? undefined
-              : persistedGradeCfg?.inputGen?.trim() || lockedSpec?.inputGenCommand || undefined;
-            const effectiveOracleFiles = effectiveMode === "oracle-grade" ? lockedSpec?.oracleFiles : undefined;
-            const requiredRules = lockedSpec
-              ? normalizeRuleIds(lockedSpec.rules)
-              : normalizeRuleIds([...keyStage.keyWriterA.rules, ...keyStage.keyWriterB.rules]);
-
-            const existingResolutionsPath =
-              postProofState.oracleResolutionsPath ?? lockedSpec?.resolutionsPath ?? undefined;
-            const gradeOracleAmbiguityResumptions = postProofState.stopResumptions.filter(
-              (r) => r.stage === "grade" && r.stopReason === "key_oracle_ambiguous",
-            );
-            const pinnedGradeSeed =
-              postProofState.pinnedGradeDraws?.[`${headSha}:${attempt}`] ??
-              (priorStoppedBeforeResume?.stage === "grade" &&
-              priorStoppedBeforeResume.stopReason === "key_oracle_ambiguous" &&
-              priorStoppedBeforeResume.drawSeed
-                ? priorStoppedBeforeResume.drawSeed
-                : undefined);
-
-            const activeGrader: Grader =
-              opts.grader ??
-              new KeytoolGrader({
-                mode: effectiveMode,
-                runnerCommand: effectiveRunnerCommand,
-                baseRunnerCommand: effectiveBaseRunnerCommand,
-                inputsPath: effectiveInputsPath,
-                inputGen: effectiveInputGen,
-                ...(existingResolutionsPath ? { resolutionsPath: existingResolutionsPath } : {}),
-                receiptOutDir: join(runPaths.runDir, "grade-receipts"),
-                env,
-              });
-
-            if (activeGrader instanceof KeytoolGrader && !activeGrader.isConfigured()) {
-              const modeHint =
-                effectiveMode === "old-code-grade"
-                  ? `For old-code-grade, provide --grade-base-runner "<cmd>", --grade-runner "<cmd>", and either --grade-inputs <path> or --grade-input-gen "<cmd>" (not both).`
-                  : `Provide --grade-runner "<cmd>" and either --grade-inputs <path> or --grade-input-gen "<cmd>" (not both; for old-code-grade also pass --grade-mode old-code-grade --grade-base-runner "<cmd>").`;
-              return stopCycle(
-                  "grade",
-                  "grade_config_required",
-                  `Key writers determined a deterministic contract is required, but candidate grader configuration is missing or invalid. Resume with \`fullsend resume ${runId}\` and: ${modeHint}`,
-                  { headSha },
-                );
-            }
-
-            if (effectiveRunnerCommand) {
-              append("grade_plan_recorded", "grade", `${runId}:grade:plan:${attempt}:${headSha.slice(0, 12)}`, {
-                headSha,
-                mode: effectiveMode,
-                runnerCommand: effectiveRunnerCommand,
-                ...(effectiveBaseRunnerCommand ? { baseRunnerCommand: effectiveBaseRunnerCommand } : {}),
-                ...(effectiveInputsPath ? { inputsPath: effectiveInputsPath } : {}),
-                ...(effectiveInputGen ? { inputGen: effectiveInputGen } : {}),
-                ...(effectiveOracleFiles && effectiveOracleFiles.length > 0
-                  ? { oracleFiles: effectiveOracleFiles }
-                  : {}),
-                ...(pinnedGradeSeed ? { drawSeed: pinnedGradeSeed } : {}),
-                ...(existingResolutionsPath ? { resolutionsPath: existingResolutionsPath } : {}),
-                requiredRules,
-              });
-            }
-
-            const buildGradeRequest = (reqOpts?: {
-              readonly oracleACmd?: string | null;
-              readonly oracleBCmd?: string | null;
-              readonly oracleFiles?: ReadonlyArray<string>;
-              readonly seed?: string;
-              readonly resolutionsPath?: string;
-            }): GradeRequest => {
-              const keyOracles: KeyOracleSpec[] = [];
-              const cmdA = reqOpts?.oracleACmd !== undefined ? reqOpts.oracleACmd : keyStage.keyWriterA.oracleCommand;
-              const cmdB = reqOpts?.oracleBCmd !== undefined ? reqOpts.oracleBCmd : keyStage.keyWriterB.oracleCommand;
-              if (cmdA) {
-                keyOracles.push({
-                  role: "key_writer_a",
-                  family: keyStage.keyWriterA.family,
-                  oracleCommand: cmdA,
-                  rules: requiredRules,
-                  reason: keyStage.keyWriterA.reason,
-                });
-              }
-              if (cmdB) {
-                keyOracles.push({
-                  role: "key_writer_b",
-                  family: keyStage.keyWriterB.family,
-                  oracleCommand: cmdB,
-                  rules: requiredRules,
-                  reason: keyStage.keyWriterB.reason,
-                });
-              }
-              const files = reqOpts?.oracleFiles ?? effectiveOracleFiles;
-              const resPath = reqOpts?.resolutionsPath ?? existingResolutionsPath;
-              const existingSharedBrief = join(runPaths.runDir, "shared-brief.md");
-              const sharedFiles = keyStage.lockedSpec
-                ? [
-                    existsSync(existingSharedBrief)
-                      ? existingSharedBrief
-                      : writeSharedContractBrief(runPaths.runDir, {
-                          ...keyStage.lockedSpec,
-                          includeProtocolSnippet: false,
-                        }),
-                  ]
-                : undefined;
-              return {
-                runId,
-                repoRoot,
-                baseCommitSha: baseSha,
-                headCommitSha: headSha,
-                requestSha256,
-                oracles: buildOracleSpecsFromKeyStage(keyOracles, lock),
-                ...(files && files.length > 0 ? { oracleFiles: files } : {}),
-                ...(requiredRules.length > 0 ? { requiredRules } : {}),
-                ...(reqOpts?.seed ? { seed: reqOpts.seed } : {}),
-                ...(resPath ? { resolutionsPath: resPath } : {}),
-                requestPath: runPaths.requestPath,
-                ...(sharedFiles ? { sharedFiles } : {}),
-                trackedFiles: listExistingChangedFiles(repoRoot, baseSha, headSha),
-                attempt,
-              };
-            };
-
-            let activeGradeReq = buildGradeRequest({
-              ...(pinnedGradeSeed ? { seed: pinnedGradeSeed } : {}),
-              ...(existingResolutionsPath ? { resolutionsPath: existingResolutionsPath } : {}),
-            });
-            let finalOracleFilesForPlan = effectiveOracleFiles;
-            let gradeRes: GradeResult | undefined;
-            try {
-              gradeRes = await activeGrader.grade(activeGradeReq);
-            } catch (gradeErr) {
-              if (!(gradeErr instanceof GradeOracleDisagreementError)) {
-                throw gradeErr;
-              }
-              // Item 5: keytool exit 3 at grade follows the EXACT same path as pre-build cross-check:
-              // pin draw seed durably -> 1 independent isolated author repair on separate paths validated against full draw ->
-              // replay exact --seed -> per-case third-family arbiter -> replay --seed --resolutions.
-              const oraclesDir = join(runPaths.runDir, "oracles");
-              let activeReport: OracleDisagreementReport = gradeErr.report;
-              if (postProofState.pinnedGradeDraws?.[`${headSha}:${attempt}`] !== activeReport.drawSeed) {
-                append(
-                  "grade_draw_pinned",
-                  "grade",
-                  `${runId}:grade:draw-pinned:${headSha.slice(0, 12)}:a${attempt}`,
-                  {
-                    headSha,
-                    attempt,
-                    drawSeed: activeReport.drawSeed,
-                  },
-                );
-              }
-              const gradeOwnerClarifications = gradeOracleAmbiguityResumptions.flatMap((r) => (r.answer ? [r.answer] : []));
-              const gradeOwnerSection =
-                gradeOwnerClarifications.length > 0
-                  ? buildOwnerClarificationsSection(gradeOwnerClarifications)
-                  : undefined;
-              const resumeGen = gradeOracleAmbiguityResumptions.length;
-              const resumeBriefSuffix = resumeGen > 0 ? `-r${resumeGen}` : "";
-              const resumeCidSuffix = resumeGen > 0 ? `:r${resumeGen}` : "";
-
-              const lockedOracleACmd = keyStage.keyWriterA.oracleCommand;
-              const lockedOracleBCmd = keyStage.keyWriterB.oracleCommand;
-              const lockedOracleFiles = effectiveOracleFiles;
-              let activeOracleACmd = lockedOracleACmd;
-              let activeOracleBCmd = lockedOracleBCmd;
-              let activeOracleFiles = lockedOracleFiles;
-              let activeResolutionsPath = existingResolutionsPath;
-
-              // Step 1: 1 independent isolated author repair when Phase 4b oracle files exist on disk.
-              // Writes repaired candidates to separate immutable paths and validates on the FULL pinned draw
-              // (public fixtures + full drawn cases + disagreement cases) so a broken repair NEVER corrupts locked oracles.
-              if (
-                effectiveMode === "oracle-grade" &&
-                lockedSpec &&
-                lockedOracleFiles &&
-                lockedOracleFiles.length >= 2 &&
-                lockedOracleACmd &&
-                lockedOracleBCmd
-              ) {
-                const rawDisagreementCasesJson = `[${activeReport.disagreements
-                  .map((d) => {
-                    const rawInput = d.input_json ?? JSON.stringify(d.input);
-                    return `{"layer":${JSON.stringify(d.layer)},"rule":${JSON.stringify(d.rule_a)},"input":${rawInput}}`;
-                  })
-                  .join(",")}]`;
-                const rawValidationSources: string[] = [
-                  JSON.stringify(lockedSpec.publicFixtures),
-                  rawDisagreementCasesJson,
-                ];
-                let fullDrawReplayErr: string | undefined;
-                if (effectiveInputsPath) {
-                  const resolvedInputsPath = resolvePath(repoRoot, effectiveInputsPath);
-                  if (!existsSync(resolvedInputsPath)) {
-                    fullDrawReplayErr = `Locked grade inputs file is missing for grade-repair validation: ${resolvedInputsPath}`;
-                  } else {
-                    try {
-                      rawValidationSources.push(readFileSync(resolvedInputsPath, "utf8"));
-                    } catch (readErr) {
-                      fullDrawReplayErr = `Failed to read locked grade inputs file for grade-repair validation (${resolvedInputsPath}): ${readErr instanceof Error ? readErr.message : String(readErr)}`;
-                    }
-                  }
-                } else if (effectiveInputGen) {
-                  const fullDraw = await drawSeededInputCasesFromCommand(
-                    effectiveInputGen,
-                    activeReport.drawSeed,
-                    attempt,
-                    requiredRules,
-                    repoRoot,
-                  );
-                  if (!fullDraw.ok) {
-                    fullDrawReplayErr = `Failed to replay pinned grade draw (seed=${activeReport.drawSeed}, attempt=${attempt}) via ${effectiveInputGen}: ${fullDraw.reason}`;
-                  } else {
-                    rawValidationSources.push(fullDraw.rawStdout);
-                  }
-                }
-                if (fullDrawReplayErr) {
-                  return stopCycle("grade", "key_oracle_protocol_failed", fullDrawReplayErr, {
-                      headSha,
-                      drawSeed: activeReport.drawSeed,
-                      disagreementIds: activeReport.disagreements.map((d) => d.id),
-                      error: fullDrawReplayErr,
-                    });
-                }
-                const mergedValidation = await mergeRawCasesWithPython({ rawSources: rawValidationSources });
-                if (!mergedValidation.ok) {
-                  const mergeErr = `Failed to assemble full grade-repair validation batch (seed=${activeReport.drawSeed}, attempt=${attempt}): ${mergedValidation.reason}`;
-                  return stopCycle("grade", "key_oracle_protocol_failed", mergeErr, {
-                      headSha,
-                      drawSeed: activeReport.drawSeed,
-                      disagreementIds: activeReport.disagreements.map((d) => d.id),
-                      error: mergeErr,
-                    });
-                }
-                const validationCases: PublicFixtureCase[] = [
-                  ...lockedSpec.publicFixtures,
-                  ...activeReport.disagreements.map((d) => ({ layer: d.layer, rule: d.rule_a, input: d.input })),
-                ];
-                const pathA = lockedOracleFiles[0]!;
-                const pathB = lockedOracleFiles[1]!;
-                const repairPathPrefix = `grade-repair-${headSha.slice(0, 12)}-a${attempt}${resumeBriefSuffix}`;
-                const repaired = await repairOracleAuthorsForDisagreements({
-                  runId,
-                  runDir: runPaths.runDir,
-                  requestPath: runPaths.requestPath,
-                  journalPath: runPaths.journalPath,
-                  repoRoot,
-                  baseSha,
-                  expectedRequestSha256: requestSha256,
-                  lock,
-                  capabilities: caps,
-                  client,
-                  oraclesDir,
-                  lockedSpec,
-                  disagreements: activeReport.disagreements,
-                  validationCases,
-                  validationPayloadJson: mergedValidation.runnerPayloadJson,
-                  validationExpectedCount: mergedValidation.caseCount,
-                  outputPathPrefix: repairPathPrefix,
-                  existingOracleA: {
-                    language: inferOracleLanguageFromPath(pathA),
-                    path: pathA,
-                    command: lockedOracleACmd,
-                  },
-                  existingOracleB: {
-                    language: inferOracleLanguageFromPath(pathB),
-                    path: pathB,
-                    command: lockedOracleBCmd,
-                  },
-                  briefIdPrefix: `grade-oracle-repair-${headSha.slice(0, 12)}-a${attempt}${resumeBriefSuffix}`,
-                  cidPrefix: `fullsend:${runId}:grade:oracle-disagreement-repair:${headSha}:${activeReport.drawSeed}:a${attempt}${resumeCidSuffix}`,
-                  waitPollTimeoutMs: opts.waitPollTimeoutMs,
-                  noProgressTimeoutMs: opts.checkerNoProgressTimeoutMs,
-                  wallTimeoutMs: opts.checkerWallTimeoutMs,
-                  now: opts.nowMsFn,
-                  sleep: opts.sleepMsFn,
-                  runtimeMode: opts.checkerRuntimeMode,
-                  ...(gradeOwnerSection ? { ownerClarificationSection: gradeOwnerSection } : {}),
-                });
-                const candidateOracleACmd = repaired.oracleA.command;
-                const candidateOracleBCmd = repaired.oracleB.command;
-                const candidateOracleFiles = [repaired.oracleA.path, repaired.oracleB.path];
-
-                const candidateGradeReq = buildGradeRequest({
-                  oracleACmd: candidateOracleACmd,
-                  oracleBCmd: candidateOracleBCmd,
-                  oracleFiles: candidateOracleFiles,
-                  seed: activeReport.drawSeed,
-                  resolutionsPath: activeResolutionsPath,
-                });
-                try {
-                  gradeRes = await activeGrader.grade(candidateGradeReq);
-                  activeGradeReq = candidateGradeReq;
-                  activeOracleACmd = candidateOracleACmd;
-                  activeOracleBCmd = candidateOracleBCmd;
-                  activeOracleFiles = candidateOracleFiles;
-                  finalOracleFilesForPlan = activeOracleFiles;
-                  append(
-                    "oracle_disagreements_resolved",
-                    "grade",
-                    `${runId}:grade:oracle-repaired:${headSha.slice(0, 12)}:a${attempt}${resumeCidSuffix}`,
-                    {
-                      phase: "grade",
-                      headSha,
-                      attempt,
-                      drawSeed: activeReport.drawSeed,
-                      resolvedByAuthorRepair: true,
-                      oracleACommand: activeOracleACmd,
-                      oracleBCommand: activeOracleBCmd,
-                      oracleFiles: activeOracleFiles,
-                    },
-                  );
-                } catch (afterRepairErr) {
-                  if (afterRepairErr instanceof GradeOracleDisagreementError) {
-                    // Candidate repaired oracles passed full-draw protocol and narrowed disagreements -> adopt them for arbitration.
-                    activeOracleACmd = candidateOracleACmd;
-                    activeOracleBCmd = candidateOracleBCmd;
-                    activeOracleFiles = candidateOracleFiles;
-                    finalOracleFilesForPlan = activeOracleFiles;
-                    activeReport = afterRepairErr.report;
-                  } else {
-                    // Candidate repair failed protocol on the full pinned draw -> keep untouched locked oracles for arbitration!
-                    activeOracleACmd = lockedOracleACmd;
-                    activeOracleBCmd = lockedOracleBCmd;
-                    activeOracleFiles = lockedOracleFiles;
-                    finalOracleFilesForPlan = lockedOracleFiles;
-                  }
-                }
-              }
-
-              // Step 2: Per-case third-family arbiter ruling for any remaining disagreements.
-              if (!gradeRes) {
-                const entryPoint = lockedSpec?.entryPoint ?? {
-                  kind: "function" as const,
-                  name: "contract",
-                  signature: "contract(input) -> output",
-                  input_schema: "JSON object input",
-                  output_schema: "JSON output",
-                };
-                const arbRes = await resolveOracleDisagreementsWithArbiter({
-                  runId,
-                  runDir: runPaths.runDir,
-                  requestPath: runPaths.requestPath,
-                  journalPath: runPaths.journalPath,
-                  repoRoot,
-                  baseSha,
-                  expectedRequestSha256: requestSha256,
-                  lock,
-                  capabilities: caps,
-                  client,
-                  oraclesDir,
-                  journalStage: "grade",
-                  phase: "grade",
-                  entryPoint,
-                  rules: requiredRules,
-                  modelA: activeReport.modelA,
-                  modelB: activeReport.modelB,
-                  disagreements: activeReport.disagreements,
-                  briefId: `grade-oracle-arbiter-${headSha.slice(0, 12)}-a${attempt}${resumeBriefSuffix}`,
-                  clientRequestId: `fullsend:${runId}:grade:oracle-arbiter:${headSha}:${activeReport.drawSeed}:a${attempt}${resumeCidSuffix}`,
-                  transitionId: `${runId}:grade:oracle-disagreements-resolved:${headSha.slice(0, 12)}:a${attempt}${resumeCidSuffix}`,
-                  headSha,
-                  attempt,
-                  drawSeed: activeReport.drawSeed,
-                  ...(activeOracleACmd ? { oracleACommand: activeOracleACmd } : {}),
-                  ...(activeOracleBCmd ? { oracleBCommand: activeOracleBCmd } : {}),
-                  ...(activeOracleFiles && activeOracleFiles.length > 0 ? { oracleFiles: activeOracleFiles } : {}),
-                  waitPollTimeoutMs: opts.waitPollTimeoutMs,
-                  noProgressTimeoutMs: opts.checkerNoProgressTimeoutMs,
-                  wallTimeoutMs: opts.checkerWallTimeoutMs,
-                  now: opts.nowMsFn,
-                  sleep: opts.sleepMsFn,
-                  runtimeMode: opts.checkerRuntimeMode,
-                  ...(gradeOwnerSection ? { ownerClarificationSection: gradeOwnerSection } : {}),
-                });
-                if (arbRes.status === "ambiguous") {
-                  const ambIds = arbRes.ambiguousRulings.map((r) => r.id);
-                  return stopCycle(
-                      "grade",
-                      "key_oracle_ambiguous",
-                      `Independent oracles disagreed on grade draw seed '${activeReport.drawSeed}' and the third-family arbiter ruled ${ambIds.length} case(s) ambiguous (${ambIds.join(", ")}): ${arbRes.reason}. Resume with \`fullsend resume ${runId} --answer "<clarification>"\`.`,
-                      {
-                        headSha,
-                        drawSeed: activeReport.drawSeed,
-                        disagreementIds: ambIds,
-                        reason: arbRes.reason,
-                      },
-                    );
-                }
-                activeResolutionsPath = arbRes.resolutionsPath;
-                finalOracleFilesForPlan = activeOracleFiles;
-                activeGradeReq = buildGradeRequest({
-                  oracleACmd: activeOracleACmd,
-                  oracleBCmd: activeOracleBCmd,
-                  oracleFiles: activeOracleFiles,
-                  seed: activeReport.drawSeed,
-                  resolutionsPath: activeResolutionsPath,
-                });
-                try {
-                  gradeRes = await activeGrader.grade(activeGradeReq);
-                } catch (postArbErr) {
-                  if (postArbErr instanceof GradeOracleDisagreementError) {
-                    const remainingIds = postArbErr.report.disagreements.map((d) => d.id);
-                    return stopCycle(
-                        "grade",
-                        "key_oracle_protocol_failed",
-                        `Oracles still reported unresolved disagreement(s) (${remainingIds.join(", ")}) after author repair and third-family arbiter resolutions on draw seed '${postArbErr.report.drawSeed}' (possible non-deterministic oracle). Resume with \`fullsend resume ${runId}\`.`,
-                        {
-                          headSha,
-                          drawSeed: postArbErr.report.drawSeed,
-                          disagreementIds: remainingIds,
-                          error: postArbErr.message,
-                        },
-                      );
-                  }
-                  throw postArbErr;
-                }
-              }
-            }
-            assertCommitLockedGradeResult(activeGradeReq, gradeRes);
-
-            const recordedDrawSeed = gradeRes.drawSeed ?? activeGradeReq.seed;
-            const recordedResolutionsPath = activeGradeReq.resolutionsPath;
-            if (
-              effectiveRunnerCommand &&
-              (recordedDrawSeed || recordedResolutionsPath || finalOracleFilesForPlan !== effectiveOracleFiles)
-            ) {
-              append("grade_plan_recorded", "grade", `${runId}:grade:plan:final:${attempt}:${headSha.slice(0, 12)}`, {
-                headSha,
-                mode: effectiveMode,
-                runnerCommand: effectiveRunnerCommand,
-                ...(effectiveBaseRunnerCommand ? { baseRunnerCommand: effectiveBaseRunnerCommand } : {}),
-                ...(effectiveInputsPath ? { inputsPath: effectiveInputsPath } : {}),
-                ...(effectiveInputGen ? { inputGen: effectiveInputGen } : {}),
-                ...(finalOracleFilesForPlan && finalOracleFilesForPlan.length > 0
-                  ? { oracleFiles: finalOracleFilesForPlan }
-                  : {}),
-                ...(recordedDrawSeed ? { drawSeed: recordedDrawSeed } : {}),
-                ...(recordedResolutionsPath ? { resolutionsPath: recordedResolutionsPath } : {}),
-                requiredRules,
-              });
-            }
-
-            append("grade_recorded", "grade", `${runId}:grade:${attempt}`, {
-              attempt,
-              headSha: gradeRes.headCommitSha,
-              status: gradeRes.accepted ? "passed" : "failed",
-              backend: gradeRes.backend,
-              keySha256: gradeRes.keySha256,
-              casesSha256: gradeRes.casesSha256,
-              ...(recordedDrawSeed ? { drawSeed: recordedDrawSeed } : {}),
-              ...(recordedResolutionsPath ? { resolutionsPath: recordedResolutionsPath } : {}),
-              failedRuleIds: gradeRes.failedRuleIds,
-              canaryLeaked: gradeRes.canaryLeaked,
-              ...(gradeRes.receiptPath ? { receiptPath: gradeRes.receiptPath } : {}),
-            });
-
-            if (!gradeRes.accepted) {
-              const failedCount = replayJournal(runPaths.journalPath).state.grades.filter((g) => g.status === "failed").length;
-              const ruleList = gradeRes.failedRuleIds.join(", ");
-              return {
-                kind: "failed",
-                failure: {
-                  failedCount,
-                  limitQuestion: `Grading failed on head ${headSha.slice(0, 12)} after ${failedCount} attempt(s) (failed rules: ${ruleList || "canary/unknown"}). ${resumeHint}`,
-                  limitExtra: { headSha, failedRuleIds: gradeRes.failedRuleIds },
-                  fix: { attempt: failedCount, failedRuleIds: gradeRes.failedRuleIds, feedback: `Answer-key grade failed on commit ${headSha}. Failed rule IDs: ${ruleList || "(none)"}.` },
-                },
-              };
-            }
-          }
-          return { kind: "passed", completedPayload: { headSha } };
-          },
-        };
-
-        const sweepCheck: VerificationCheck = {
-          id: "sweep",
-          maxFixRounds: maxSweepFixRounds,
-          passedOnHead: (s, sha) => {
-            const sw = s.sweeps.find((x) => x.headSha === sha && (x.status === "passed" || x.status === "skipped"));
-            return sw ? { headSha: sha, status: sw.status } : undefined;
-          },
-          resumedLimitFix: (s, sha) => {
-            const latest = s.sweeps.filter((x) => x.headSha === sha).at(-1);
-            if (!latest || latest.status !== "failed" || !hasResumedAfterSeq(s, "sweep", latest.recordedSeq, (r) => !r.sweepConfig)) {
-              return undefined;
-            }
-            return {
-              attempt: s.sweeps.filter((x) => x.status === "failed").length,
-              feedback: `Regression sweep failed on commit ${sha}: ${latest.reason}${latest.unexplainedGroups.length > 0 ? ` (unexplained: ${latest.unexplainedGroups.join(", ")})` : ""}`,
-            };
-          },
-          run: async (postGradeState, sha): Promise<CheckRunOutcome> => {
-            const attempt = postGradeState.sweeps.length + 1;
-            const sweepDiffBase =
-              (postGradeState.mergeBaseUpdateCount ?? 0) > 0
-                ? resolveEffectiveDiffBase(repoRoot, baseBranch, sha, baseSha, env)
-                : baseSha;
-            const sweepOut = await sweepRunner({
-              runId, repoRoot, baseSha: sweepDiffBase, headSha: sha, baseBranch,
-              sweepConfig: postGradeState.sweepConfig, gatePath: opts.gatePath, env, attempt,
-            });
-            const unexplained = sweepOut.unexplainedGroups ?? [];
-            const sweepPassed = sweepOut.status === "skipped" || (sweepOut.status === "passed" && unexplained.length === 0);
-            append("sweep_recorded", "sweep", `${runId}:sweep:${attempt}`, {
-              attempt, headSha: sha, status: sweepPassed ? sweepOut.status : "failed", reason: sweepOut.reason,
-              contractPath: sweepOut.contractPath || undefined, groups: sweepOut.groups ?? [], unexplainedGroups: unexplained,
-            });
-            if (!sweepPassed) {
-              if (sweepOut.needsAdapter) {
-                return stopCycle(
-                  "sweep", "sweep_adapter_required",
-                  `A regression sweep is required for this change (${sweepOut.reason}), but no sweep configuration was supplied. Resume with \`fullsend resume ${runId} --sweep-dir <work folder> --sweep-new-cmd "<cmd>"\`.`,
-                  { headSha: sha, contractPath: sweepOut.contractPath, unexplainedGroups: unexplained },
-                );
-              }
-              const failedCount = replayJournal(runPaths.journalPath).state.sweeps.filter((s) => s.status === "failed").length;
-              return {
-                kind: "failed",
-                failure: {
-                  failedCount,
-                  limitQuestion: `Regression sweep found unexplained groups on head ${sha.slice(0, 12)} (${unexplained.join(", ") || sweepOut.reason}) after ${failedCount} attempt(s). ${resumeHint}`,
-                  limitExtra: { headSha: sha, unexplainedGroups: unexplained },
-                  fix: { attempt: failedCount, feedback: `Regression sweep failed on commit ${sha}: ${sweepOut.reason}${unexplained.length > 0 ? ` (unexplained: ${unexplained.join(", ")})` : ""}` },
-                },
-              };
-            }
-            return { kind: "passed", completedPayload: { headSha: sha, status: sweepOut.status } };
-          },
-        };
-
-        const integrityCheck: VerificationCheck = {
-          id: "integrity",
-          maxFixRounds: maxIntegrityFixRounds,
-          passedOnHead: (s, sha) =>
-            s.integrityRuns.some((i) => i.headSha === sha && (i.status === "clean" || i.status === "passed"))
-              ? { headSha: sha }
-              : undefined,
-          resumedLimitFix: (s, sha) => {
-            const latest = s.integrityRuns.filter((i) => i.headSha === sha).at(-1);
-            if (!latest || latest.status !== "changes_required" || !hasResumedAfterSeq(s, "integrity", latest.recordedSeq)) {
-              return undefined;
-            }
-            const blocking = latest.rulings.filter((r) => r.ruling === "REPLACE" || r.ruling === "REVERT");
-            const resumedTriggeredCats = [
-              ...new Set(blocking.map((b) => b.category).filter((c): c is string => Boolean(c && s.generalRuleCategories.includes(c)))),
-            ];
-            const resumedGeneralRule =
-              resumedTriggeredCats.length > 0 ? `\n\n${buildGeneralRuleBuilderInstruction(resumedTriggeredCats)}` : "";
-            return {
-              attempt: s.integrityRuns.filter((i) => i.status === "changes_required").length,
-              feedback: `Test-integrity rulings require changes on commit ${sha}:\n${blocking.map((b) => `- ${b.flagId} ${b.ruling}${b.rule ? ` ${b.rule}` : ""}${b.category ? ` (category=${b.category})` : ""}: ${b.reason}${b.alternative ? ` Alternative: ${b.alternative}` : ""}`).join("\n")}${resumedGeneralRule}`,
-            };
-          },
-          run: async (postSweepState): Promise<CheckRunOutcome> => {
-          const attempt = postSweepState.integrityRuns.length + 1;
-          const integrityDiffBase =
-            (postSweepState.mergeBaseUpdateCount ?? 0) > 0
-              ? resolveEffectiveDiffBase(repoRoot, baseBranch, headSha, baseSha, env)
-              : baseSha;
-          const scan = await integrityScanner({
-            runId,
-            runDir: runPaths.runDir,
-            repoRoot,
-            baseSha: integrityDiffBase,
-            headSha,
-            attempt,
-          });
-          if (scan.flags.length === 0) {
-            append("integrity_recorded", "integrity", `${runId}:integrity:${attempt}`, {
-              attempt,
-              headSha,
-              baseSha: integrityDiffBase,
-              status: "clean",
-              flags: [],
-              rulings: [],
-              cachedFlagIds: [],
-              judgedFlagIds: [],
-            });
-          } else {
-            // Item 13: Reuse genuine KEEP rulings cached by flag content hash from earlier attempts in this run.
-            const expectedJudgeModel = lock.roles.integrity_judge.model;
-            const keepCache = buildIntegrityKeepCache(postSweepState.integrityRuns, integrityDiffBase, expectedJudgeModel);
-            const enrichedFlags = scan.flags.map((f) => ({
-              flag: f,
-              contentHash: f.cacheable === false ? undefined : computeIntegrityFlagContentHash(integrityDiffBase, f),
-            }));
-            const cachedByFlagId = new Map<string, CachedIntegrityKeepRuling>();
-            let flagsToJudge: Array<{ readonly flag: IntegrityScanFlag; readonly contentHash?: string }> = [];
-            const integrityCid = `fullsend:${runId}:integrity:${attempt}:${headSha}`;
-            const existingIntegrityChecker = postSweepState.checkers[integrityCid];
-            let reusedExistingBrief:
-              | {
-                  readonly briefId: string;
-                  readonly briefPath: string;
-                  readonly briefSha256: string;
-                  readonly requestSha256: string;
-                }
-              | undefined;
-            let existingDispatchedFlagIds: Set<string> | null = null;
-            if (existingIntegrityChecker?.briefId && existingIntegrityChecker.briefSha256) {
-              const candidateBriefPath = join(runPaths.runDir, "briefs", `${existingIntegrityChecker.briefId}.md`);
-              if (existsSync(candidateBriefPath)) {
-                const candidateBytes = readFileSync(candidateBriefPath);
-                if (sha256Bytes(candidateBytes) === existingIntegrityChecker.briefSha256) {
-                  reusedExistingBrief = {
-                    briefId: existingIntegrityChecker.briefId,
-                    briefPath: candidateBriefPath,
-                    briefSha256: existingIntegrityChecker.briefSha256,
-                    requestSha256: existingIntegrityChecker.requestSha256 ?? requestSha256,
-                  };
-                  // Recover exact dispatched flag IDs strictly from the verified code-assembled scan section
-                  // (never matching against the verbatim user request or builder claims!).
-                  const extracted = extractDispatchedIntegrityFlagIds(
-                    candidateBytes,
-                    readFileSync(runPaths.requestPath),
-                  );
-                  existingDispatchedFlagIds = extracted ? new Set(extracted) : null;
-                }
-              }
-            }
-
-            if (reusedExistingBrief && existingDispatchedFlagIds === null) {
-              // Unrecognized existing brief format: fail safe by requiring all scanned flags from the existing checker.
-              flagsToJudge = [...enrichedFlags];
-            } else {
-              for (const entry of enrichedFlags) {
-                if (existingDispatchedFlagIds?.has(entry.flag.id)) {
-                  // This flag was explicitly dispatched to the existing checker (e.g. legacy completed REVERT):
-                  // NEVER skip it via an older cache entry!
-                  flagsToJudge.push(entry);
-                  continue;
-                }
-                if (entry.flag.cacheable === false || !entry.contentHash) {
-                  flagsToJudge.push(entry);
-                  continue;
-                }
-                const hit = keepCache.get(`${entry.flag.id}:${entry.contentHash}`);
-                if (hit) {
-                  cachedByFlagId.set(entry.flag.id, hit);
-                } else {
-                  flagsToJudge.push(entry);
-                }
-              }
-            }
-
-            if (flagsToJudge.length === 0) {
-              const mergedCachedRulings = enrichedFlags.map(({ flag, contentHash }) => {
-                const cached = cachedByFlagId.get(flag.id)!;
-                return {
-                  flagId: flag.id,
-                  ruling: "KEEP" as const,
-                  ...(cached.rule ? { rule: cached.rule } : {}),
-                  ...(cached.category ? { category: cached.category } : {}),
-                  ...(contentHash ? { contentHash } : {}),
-                  reason: cached.reason,
-                  alternative: null,
-                };
-              });
-              append("integrity_recorded", "integrity", `${runId}:integrity:${attempt}`, {
-                attempt,
-                headSha,
-                baseSha: integrityDiffBase,
-                status: "passed",
-                flags: scan.flags.map((f) => f.id),
-                rulings: mergedCachedRulings,
-                cachedFlagIds: scan.flags.map((f) => f.id),
-                judgedFlagIds: [],
-                judgeModel: expectedJudgeModel,
-              });
-            } else {
-              const expectedFlagIds = flagsToJudge.map((e) => e.flag.id);
-              const flagLines = flagsToJudge.map((e) => formatIntegrityScanFlagForBrief(e.flag)).join("\n\n");
-              const earlierRulingsSection =
-                cachedByFlagId.size > 0
-                  ? `\n\nEarlier rulings (reused from cache for ${cachedByFlagId.size} unchanged KEEP flag(s); judge ONLY the ${flagsToJudge.length} flag(s) listed above and do NOT include cached IDs in \`rulings\`):\n${[...cachedByFlagId.values()].map((c) => `* ${c.flagId} KEEP${c.rule ? ` ${c.rule}` : ""}: ${c.reason}`).join("\n")}`
-                  : "\n\nEarlier rulings: none";
-              const briefId = `integrity-${attempt}-${headSha.slice(0, 12)}`;
-              const briefRef =
-                reusedExistingBrief ??
-                (() => {
-                  const assembled = assembleBrief({
-                    runDir: runPaths.runDir,
-                    requestPath: runPaths.requestPath,
-                    expectedRequestSha256: requestSha256,
-                    role: "integrity_judge",
-                    briefId,
-                    baseSha: integrityDiffBase,
-                    headSha,
-                    findingContext: `Test-integrity scan flags:\n${flagLines}${earlierRulingsSection}`,
-                    builderClaims: claims,
-                  });
-                  return {
-                    briefId: assembled.briefId,
-                    briefPath: assembled.briefPath,
-                    briefSha256: assembled.briefSha256,
-                    requestSha256: assembled.requestSha256,
-                  };
-                })();
-              // R-P14 + PY-1 ("code owns the judge's answer shape"): constrain flag_id to an enum of scanned IDs,
-              // require rule (R1..R8) and non-empty alternative on REPLACE/REVERT, keep builder claims in separate
-              // claim_rulings, and validate inside runChecker BEFORE cleanup so misses route through repair -> retry -> stop.
-              const checked = await runChecker({
-                runId,
-                runDir: runPaths.runDir,
-                requestPath: runPaths.requestPath,
-                journalPath: runPaths.journalPath,
-                repoRoot,
-                role: "integrity_judge",
-                commitSha: headSha,
-                baseSha: integrityDiffBase,
-                brief: briefRef,
-                lock,
-                capabilities: caps,
-                client,
-                clientRequestId: integrityCid,
-                outputSchemaOverride: getIntegrityJudgeOutputSchema({
-                  expectedFlagIds,
-                  includeClaimRulings: true,
-                }),
-                validateOutputOverride: (raw) =>
-                  validateIntegrityJudgeOutput(raw, {
-                    expectedFlagIds,
-                  }),
-                waitPollTimeoutMs: opts.waitPollTimeoutMs,
-                noProgressTimeoutMs: opts.checkerNoProgressTimeoutMs,
-                wallTimeoutMs: opts.checkerWallTimeoutMs,
-                now: opts.nowMsFn,
-                sleep: opts.sleepMsFn,
-                runtimeMode: opts.checkerRuntimeMode,
-              });
-
-              const priorCategoryState = computeCategoryStateBeforeSeq(runPaths.journalPath);
-              const blockingRaw = checked.output.rulings.filter(
-                (r) => r.ruling === "REPLACE" || r.ruling === "REVERT",
-              );
-              const integrityCategoryPolicy = applyCategoryGeneralRulePolicy({
-                priorCounts: priorCategoryState.counts,
-                alreadyTriggered: priorCategoryState.triggeredCategories,
-                items: blockingRaw.map((r) => ({
-                  id: r.flag_id,
-                  category: r.category,
-                  blocking: true,
-                  originalSeverity: r.ruling,
-                })),
-              });
-              const downgradedIntegrityIds = new Set(integrityCategoryPolicy.downgraded.map((d) => d.findingId));
-              const judgedByFlagId = new Map(checked.output.rulings.map((r) => [r.flag_id, r]));
-              const rulings = enrichedFlags.map(({ flag, contentHash }) => {
-                const cached = cachedByFlagId.get(flag.id);
-                if (cached) {
-                  return {
-                    flagId: flag.id,
-                    ruling: "KEEP" as const,
-                    ...(cached.rule ? { rule: cached.rule } : {}),
-                    ...(cached.category ? { category: cached.category } : {}),
-                    ...(contentHash ? { contentHash } : {}),
-                    reason: cached.reason,
-                    alternative: null,
-                  };
-                }
-                const r = judgedByFlagId.get(flag.id)!;
-                if (downgradedIntegrityIds.has(r.flag_id) && (r.ruling === "REPLACE" || r.ruling === "REVERT")) {
-                  return {
-                    flagId: r.flag_id,
-                    ruling: "KEEP" as const,
-                    ...(r.rule ? { rule: r.rule } : {}),
-                    category: r.category,
-                    originalRuling: r.ruling,
-                    downgradedToNit: true,
-                    ...(contentHash ? { contentHash } : {}),
-                    reason: `[downgraded to nit: category '${r.category}' reached ${CATEGORY_GENERAL_RULE_THRESHOLD}+] ${r.reason}`,
-                    ...(r.alternative !== undefined ? { alternative: r.alternative } : {}),
-                  };
-                }
-                return {
-                  flagId: r.flag_id,
-                  ruling: r.ruling,
-                  ...(r.rule ? { rule: r.rule } : {}),
-                  category: r.category,
-                  ...(contentHash ? { contentHash } : {}),
-                  reason: r.reason,
-                  ...(r.alternative !== undefined ? { alternative: r.alternative } : {}),
-                };
-              });
-              const blocking = rulings.filter((r) => r.ruling === "REPLACE" || r.ruling === "REVERT");
-              const status =
-                (checked.output.verdict === "PASS" || downgradedIntegrityIds.size > 0) && blocking.length === 0
-                  ? "passed"
-                  : "changes_required";
-              append("integrity_recorded", "integrity", `${runId}:integrity:${attempt}`, {
-                attempt,
-                headSha,
-                baseSha: integrityDiffBase,
-                status,
-                flags: scan.flags.map((f) => f.id),
-                rulings,
-                ...(checked.output.claim_rulings && checked.output.claim_rulings.length > 0
-                  ? { claimRulings: checked.output.claim_rulings }
-                  : {}),
-                cachedFlagIds: [...cachedByFlagId.keys()],
-                judgedFlagIds: expectedFlagIds,
-                judgeModel: checked.model,
-              });
-              const existingIntegrityTids = new Set(
-                parseJournalFile(runPaths.journalPath).entries.map((e) => e.transitionId),
-              );
-              for (const trig of integrityCategoryPolicy.newlyTriggered) {
-                const tid = `${runId}:category-rule:${trig.category}`;
-                if (!existingIntegrityTids.has(tid)) {
-                  append("category_general_rule_triggered", "integrity", tid, {
-                    category: trig.category,
-                    count: trig.count,
-                    attempt,
-                    headSha,
-                  });
-                  existingIntegrityTids.add(tid);
-                }
-              }
-              for (const dg of integrityCategoryPolicy.downgraded) {
-                const tid = `${runId}:integrity:attempt-${attempt}:downgrade:${dg.findingId}`;
-                if (!existingIntegrityTids.has(tid)) {
-                  append("finding_category_downgraded", "integrity", tid, {
-                    category: dg.category,
-                    count: dg.count,
-                    attempt,
-                    headSha,
-                    findingId: dg.findingId,
-                    originalSeverity: dg.originalSeverity,
-                    downgradedSeverity: "nit",
-                  });
-                  existingIntegrityTids.add(tid);
-                }
-              }
-              if (status === "changes_required") {
-                const failedCount = replayJournal(runPaths.journalPath).state.integrityRuns.filter(
-                  (i) => i.status === "changes_required",
-                ).length;
-                const integrityGeneralRule =
-                  integrityCategoryPolicy.newlyTriggered.length > 0
-                    ? `\n\n${buildGeneralRuleBuilderInstruction(integrityCategoryPolicy.newlyTriggered.map((t) => t.category))}`
-                    : "";
-                return {
-                  kind: "failed",
-                  failure: {
-                    failedCount,
-                    limitQuestion: `Test-integrity judge ruled REPLACE/REVERT on head ${headSha.slice(0, 12)} after ${failedCount} attempt(s): ${blocking.map((b) => `${b.flagId}=${b.ruling}`).join(", ")}. ${resumeHint}`,
-                    limitExtra: { headSha, blockingRulings: blocking },
-                    fix: {
-                      attempt: failedCount,
-                      feedback: `Test-integrity rulings require changes on commit ${headSha}:\n${blocking.map((b) => `- ${b.flagId} ${b.ruling}${b.rule ? ` ${b.rule}` : ""} (category=${b.category}): ${b.reason}${b.alternative ? ` Alternative: ${b.alternative}` : ""}`).join("\n")}${integrityGeneralRule}`,
-                    },
-                  },
-                };
-              }
-            }
-          }
-          return { kind: "passed", completedPayload: { headSha } };
-          },
-        };
-
-        let restarted = false;
-        for (const check of [proofCheck, gradeCheck, sweepCheck, integrityCheck]) {
-          const step = await runVerificationCheck(check, headSha, checkHost);
-          if (!step.ok) return step;
-          if (step.restart) {
-            headSha = step.newHeadSha!;
-            if (step.claims) claims = step.claims;
-            restarted = true;
-            break;
-          }
-        }
-        if (restarted) continue;
-
-        return { ok: true, headSha, claims };
-      }
-    };
-
-    const runReviewForHead = async (
-      targetHeadSha: string,
-      branch: string,
-      baseBranch: string,
-      currentClaims: ReadonlyArray<string> | undefined,
-    ): Promise<
-      | { readonly ok: true; readonly headSha: string; readonly claims?: ReadonlyArray<string> }
-      | { readonly ok: false; readonly stoppedState: ReplayedRunState }
-    > =>
-      inStage("review", async () => {
-        const state = replayJournal(runPaths.journalPath).state;
-        const reviewDiffBase = resolveEffectiveDiffBase(state.repoRoot!, baseBranch, targetHeadSha, state.baseSha!, env);
-        const approved = state.reviewLoop?.approved;
-        const approvedRound = approved
-          ? state.reviewLoop?.rounds.find((r) => r.round === approved.round)
-          : undefined;
-        const approvedBaseSha = approvedRound?.baseSha ?? state.reviewLoop?.baseSha ?? state.baseSha;
-        if (approved && approved.headSha === targetHeadSha && approvedBaseSha === reviewDiffBase) {
-          if (!state.completedStages.includes("review")) {
-            append("transition_completed", "review", `${runId}:review:completed`, {
-              headSha: targetHeadSha,
-              roundsUsed: approved.round,
-            });
-          }
-          return { ok: true, headSha: targetHeadSha, claims: currentClaims };
-        }
-
-      await checkpoint("before_stage:review");
-      const { client, preflight } = await ensureMcp("review");
-      const lock = preflight.lock!;
-      const caps = preflight.capabilities!;
-      const latestProof = state.proofs.filter((p) => p.headSha === targetHeadSha).at(-1) ?? state.proofs.at(-1);
-      const latestSweep = state.sweeps.filter((s) => s.headSha === targetHeadSha).at(-1) ?? state.sweeps.at(-1);
-      const latestIntegrity =
-        state.integrityRuns.filter((i) => i.headSha === targetHeadSha).at(-1) ?? state.integrityRuns.at(-1);
-      let updatedClaims = currentClaims;
-
-      const ownerClarifications = buildOwnerClarificationsSection(
-        state.stopResumptions.flatMap((r) => (r.answer ? [r.answer] : [])),
-      );
-      let reviewResult: Awaited<ReturnType<typeof runReviewLoop>>;
-      try {
-        reviewResult = await runReviewLoop({
-          runId,
-          runDir: runPaths.runDir,
-          requestPath: runPaths.requestPath,
-          journalPath: runPaths.journalPath,
-          repoRoot: state.repoRoot!,
-          baseSha: reviewDiffBase,
-          headSha: targetHeadSha,
-          ...(reviewDiffBase !== state.baseSha ? { allowBaseShaAdvance: true } : {}),
-          expectedRequestSha256: state.requestSha256!,
-          lock,
-          capabilities: caps,
-          client,
-          builderThreadId: state.build?.threadId,
-          requestBuilderReply: opts.requestBuilderReply,
-          enableArbiter: true,
-          proofSummary: latestProof?.summary,
-          sweepGroups: latestSweep?.groups,
-          integrityRulings: latestIntegrity?.rulings.map((r) => `${r.flagId} ${r.ruling}: ${r.reason}`),
-          getDriverRequiredFiles: () => {
-            const runner = replayJournal(runPaths.journalPath).state.build?.gradeRunner;
-            return runner ? [runner.entry] : [];
-          },
-          builderClaims: currentClaims,
-          ...(ownerClarifications ? { extraInstructions: ownerClarifications } : {}),
-          ...(state.extraLimits.review ? { extraMaxRounds: state.extraLimits.review } : {}),
-          waitPollTimeoutMs: opts.waitPollTimeoutMs,
-          noProgressTimeoutMs: opts.checkerNoProgressTimeoutMs,
-          wallTimeoutMs: opts.checkerWallTimeoutMs,
-          now: opts.nowMsFn,
-          sleep: opts.sleepMsFn,
-          runtimeMode: opts.checkerRuntimeMode,
-          onFix: async (fixCtx) => {
-            const latestBeforeReviewFix = replayJournal(runPaths.journalPath).state;
-            const roundFixCid = `fullsend:${runId}:fix:review:round-${fixCtx.round}:${fixCtx.headSha}`;
-            const existingReviewPending =
-              latestBeforeReviewFix.pendingFix &&
-              isReviewRoundPendingFix(latestBeforeReviewFix.pendingFix) &&
-              latestBeforeReviewFix.pendingFix.clientRequestId === roundFixCid
-                ? latestBeforeReviewFix.pendingFix
-                : undefined;
-            const fixed = await executeDurableFix({
-              stage: "review",
-              attempt: fixCtx.round,
-              headSha: fixCtx.headSha,
-              branch,
-              baseBranch,
-              baseShaOverride: fixCtx.baseSha,
-              clientRequestIdOverride: roundFixCid,
-              feedback: buildReviewFixFeedback(fixCtx),
-              findings: fixCtx.reviewOutput.findings,
-              existingPending: existingReviewPending,
-              allowUnchangedHeadReturn: true,
-            });
-            if (fixed.unchanged || !FULL_SHA_RE.test(fixed.newHeadSha) || fixed.newHeadSha === fixCtx.headSha) {
-              return { proofPassed: false, headSha: fixCtx.headSha, failureReason: "Fix did not advance headSha." };
-            }
-            const recheck = await runVerificationCycle(
-              fixed.newHeadSha,
-              branch,
-              baseBranch,
-              fixed.claims ?? updatedClaims,
-            );
-            if (!recheck.ok) {
-              // S3: Preserve the underlying verification Stop (proof/grade/sweep/integrity) instead of
-              // overwriting it with review/fix_proof_failed so --extend-limit / config flags target the real stage.
-              throw new ReviewFixVerificationStoppedError(recheck.stoppedState);
-            }
-            const refreshed = replayJournal(runPaths.journalPath).state;
-            updatedClaims = recheck.claims;
-            return {
-              proofPassed: true,
-              headSha: recheck.headSha,
-              proofSummary: refreshed.proofs.at(-1)?.summary,
-              sweepGroups: refreshed.sweeps.at(-1)?.groups,
-              integrityRulings: refreshed.integrityRuns
-                .at(-1)
-                ?.rulings.map((r) => `${r.flagId} ${r.ruling}: ${r.reason}`),
-              builderClaims: recheck.claims,
-            };
-          },
-        });
-      } catch (err) {
-        if (err instanceof ReviewFixVerificationStoppedError) {
-          return { ok: false, stoppedState: err.stoppedState };
-        }
-        throw err;
-      }
-
-      if (reviewResult.status === "stopped") {
-        const ownerQ =
-          readTrimmed(reviewResult.details?.ownerQuestion) ??
-          `Review stopped after ${reviewResult.roundsUsed} round(s) (${reviewResult.reason}) with ${reviewResult.openFindings.length} open finding(s) on head ${reviewResult.headSha.slice(0, 12)}. Resume with \`fullsend resume ${runId} --answer "<decision>"\` or \`--extend-limit <N>\`.`;
-        return stopCycle("review", reviewResult.reason, ownerQ, {
-            headSha: reviewResult.headSha,
-            roundsUsed: reviewResult.roundsUsed,
-            ...(reviewResult.details ? { details: reviewResult.details } : {}),
-          });
-      }
-      if (reviewResult.status !== "approved") {
-        throw new Error(`Unexpected review loop status '${reviewResult.status}'.`);
-      }
-      append("transition_completed", "review", `${runId}:review:completed`, {
-        headSha: reviewResult.headSha,
-        roundsUsed: reviewResult.roundsUsed,
-      });
-      await checkpoint("after_stage:review");
-      return { ok: true, headSha: reviewResult.headSha, claims: updatedClaims };
-    });
-
-    const verifyPrIdentityIfMetadataPresent = (
-      pr: PullRequestInfo,
-      expected: { readonly repo: string; readonly branch: string; readonly baseBranch: string },
-      context: string,
-    ): void => {
-      const hasAnyIdentityField =
-        pr.headRefName !== undefined ||
-        pr.baseRefName !== undefined ||
-        pr.headRepoOwner !== undefined ||
-        pr.headRepoName !== undefined ||
-        pr.body !== undefined;
-      if (hasAnyIdentityField) {
-        assertPullRequestIdentity(pr, { ...expected, runId }, context);
-      }
-    };
-
-    const runPrStage = async (
-      headSha: string,
-      branch: string,
-      baseBranch: string,
-    ): Promise<PullRequestInfo> =>
-      inStage("pr", async () => {
-        await checkpoint("before_stage:pr");
-      const current = replayJournal(runPaths.journalPath).state;
-      // Publication boundary invariant: NEVER push or publish a commit without an APPROVED review on that exact SHA.
-      if (current.reviewLoop?.approved?.headSha !== headSha) {
-        throw new Error(
-          `Refusing to publish commit '${headSha}': latest approved review is on '${current.reviewLoop?.approved?.headSha ?? "none"}'.`,
-        );
-      }
-      const repo = current.repoSlug!;
-      const repoRoot = current.repoRoot!;
-      const requestBytes = readFileSync(runPaths.requestPath);
-      const title = formatPullRequestTitle(runId, requestBytes);
-      const body = buildPullRequestBody(current, { headSha, baseBranch });
-
-      // Check remote branch PR ownership & target base BEFORE pushing so we never clobber an unrelated or retargeted PR.
-      if (prClient.listOpenPrsForBranch) {
-        const [ownerRaw, nameRaw] = repo.split("/");
-        const owner = ownerRaw?.toLowerCase();
-        const name = nameRaw?.toLowerCase();
-        const openOnBranch = await prClient.listOpenPrsForBranch({ repo, branch });
-        for (const openPr of openOnBranch) {
-          if (
-            !openPr.headRefName ||
-            !openPr.baseRefName ||
-            !openPr.headRepoOwner ||
-            !openPr.headRepoName
-          ) {
-            throw new Error(
-              `Refusing to push branch '${branch}': open PR #${openPr.number} (${openPr.url}) returned incomplete identity metadata.`,
-            );
-          }
-          const sameOriginRepo =
-            openPr.headRefName === branch &&
-            openPr.headRepoOwner.toLowerCase() === owner &&
-            openPr.headRepoName.toLowerCase() === name;
-          if (sameOriginRepo && !prMatchesIdentity(openPr, { repo, branch, baseBranch, runId })) {
-            throw new Error(
-              `Refusing to push branch '${branch}': open PR #${openPr.number} (${openPr.url}) on ${repo}:${branch} does not match expected base '${baseBranch}' and run marker '${runIdPrMarker(runId)}'.`,
-            );
-          }
-        }
-      }
-
-      await pushBranch({ repoRoot, branch, baseBranch, headSha });
-
-      let prInfo: PullRequestInfo;
-      if (current.pr) {
-        if (current.pr.headSha === headSha) {
-          prInfo = {
-            number: current.pr.number,
-            url: current.pr.url,
-            state: "OPEN",
-            headSha: current.pr.headSha,
-          };
-        } else {
-          const existingPr = await prClient.getPr({ repo, number: current.pr.number });
-          verifyPrIdentityIfMetadataPresent(existingPr, { repo, branch, baseBranch }, "PR update");
-          prInfo = await prClient.updatePr({ repo, number: current.pr.number, body });
-          append("pr_progress", "pr", `${runId}:pr:updated:${headSha.slice(0, 12)}`, {
-            phase: "updated",
-            number: prInfo.number,
-            url: prInfo.url,
-            headSha,
-            branch,
-            baseBranch,
-          });
-          append("pr_recorded", "pr", `${runId}:pr:recorded:${headSha.slice(0, 12)}`, {
-            number: prInfo.number,
-            url: prInfo.url,
-            headSha,
-            branch,
-            baseBranch,
-            title,
-            decisionsCount: current.decisionsMade.length,
-          });
-        }
-      } else if (current.prProgress?.phase === "created" && current.prProgress.number !== undefined) {
-        const existingPr = await prClient.getPr({ repo, number: current.prProgress.number });
-        verifyPrIdentityIfMetadataPresent(existingPr, { repo, branch, baseBranch }, "PR resume update");
-        prInfo = await prClient.updatePr({ repo, number: current.prProgress.number, body });
-        append("pr_recorded", "pr", `${runId}:pr:recorded`, {
-          number: prInfo.number,
-          url: prInfo.url,
-          headSha,
-          branch,
-          baseBranch,
-          title,
-          decisionsCount: current.decisionsMade.length,
-        });
-      } else if (current.prProgress?.phase === "create_dispatched") {
-        const existing = await prClient.findExistingPr({ repo, branch, baseBranch, runId });
-        if (existing) {
-          prInfo = await prClient.updatePr({ repo, number: existing.number, body });
-          append("pr_progress", "pr", `${runId}:pr:created`, {
-            phase: "created",
-            number: prInfo.number,
-            url: prInfo.url,
-            headSha,
-            branch,
-            baseBranch,
-          });
-        } else {
-          prInfo = await prClient.createPr({ repo, branch, baseBranch, title, body });
-          append("pr_progress", "pr", `${runId}:pr:created`, {
-            phase: "created",
-            number: prInfo.number,
-            url: prInfo.url,
-            headSha,
-            branch,
-            baseBranch,
-          });
-          await checkpoint("after_created:pr");
-        }
-        append("pr_recorded", "pr", `${runId}:pr:recorded`, {
-          number: prInfo.number,
-          url: prInfo.url,
-          headSha,
-          branch,
-          baseBranch,
-          title,
-          decisionsCount: current.decisionsMade.length,
-        });
-      } else {
-        append("pr_progress", "pr", `${runId}:pr:dispatch`, {
-          phase: "create_dispatched",
-          headSha,
-          branch,
-          baseBranch,
-        });
-        await checkpoint("after_dispatch:pr");
-        const existing = await prClient.findExistingPr({ repo, branch, baseBranch, runId });
-        if (existing) {
-          prInfo = await prClient.updatePr({ repo, number: existing.number, body });
-        } else {
-          prInfo = await prClient.createPr({ repo, branch, baseBranch, title, body });
-        }
-        append("pr_progress", "pr", `${runId}:pr:created`, {
-          phase: "created",
-          number: prInfo.number,
-          url: prInfo.url,
-          headSha,
-          branch,
-          baseBranch,
-        });
-        await checkpoint("after_created:pr");
-        append("pr_recorded", "pr", `${runId}:pr:recorded`, {
-          number: prInfo.number,
-          url: prInfo.url,
-          headSha,
-          branch,
-          baseBranch,
-          title,
-          decisionsCount: current.decisionsMade.length,
-        });
-      }
-
-      if (!replayJournal(runPaths.journalPath).state.completedStages.includes("pr")) {
-        append("transition_completed", "pr", `${runId}:pr:completed`, {
-          number: prInfo.number,
-          url: prInfo.url,
-          headSha,
-        });
-      }
-      await checkpoint("after_stage:pr");
-      return prInfo;
-    });
+    ctx.append("worker_started", replay.state.currentStage, `${runId}:worker:${process.pid}`, { pid: process.pid });
 
     try {
-      // === Stage 1: intake ===
-      replay = replayJournal(runPaths.journalPath);
-      if (!replay.state.completedStages.includes("intake")) {
-        await inStage("intake", async () => {
-        await checkpoint("before_stage:intake");
-        const tid = `${runId}:intake:1`;
-        append("transition_started", "intake", tid, { clientRequestId: `fullsend:${runId}:intake`, attempt: 1 });
-        await checkpoint("after_intent:intake");
-        const requestBytes = readFileSync(runPaths.requestPath);
-        const actualSha = sha256Bytes(requestBytes);
-        if (replay.state.requestSha256 && actualSha !== replay.state.requestSha256) {
-          throw new PipelineInvariantError(
-            `Request hash mismatch on disk: expected ${replay.state.requestSha256}, observed ${actualSha}.`,
-          );
-        }
-        const mode = getFileModeOctal(runPaths.requestPath);
-        if (mode !== 0o600) {
-          throw new Error(`Expected request.txt mode 0600, got 0${mode.toString(8)}.`);
-        }
-        const repoRoot = replay.state.repoRoot ?? resolveGitTopLevel(process.cwd());
-        const baseSha = replay.state.baseSha ?? resolveBaseShaFromGit(repoRoot);
-        const repoSlug = replay.state.repoSlug ?? resolveRepoSlugFromGit(repoRoot);
-        const projectId =
-          driverOpts.projectId?.trim() ||
-          replay.state.projectId ||
-          env.FULLSEND_PROJECT_ID?.trim() ||
-          (await resolveProjectIdForRepo(repoRoot, driverOpts, stateDir, env));
-        append("transition_completed", "intake", tid, {
-          requestPath: runPaths.requestPath,
-          requestSha256: actualSha,
-          requestBytesLength: requestBytes.byteLength,
-          repoRoot,
-          repoSlug,
-          baseSha,
-          projectId,
-        });
-        await checkpoint("after_stage:intake");
-        });
+      for (const stage of PIPELINE_STAGES) {
+        const terminal = await stage.run(ctx);
+        if (terminal) return terminal;
       }
-
-      // === Stage 2: issue ===
-      replay = replayJournal(runPaths.journalPath);
-      if (!replay.state.completedStages.includes("issue")) {
-        await inStage("issue", async () => {
-        await checkpoint("before_stage:issue");
-        const tid = `${runId}:issue:1`;
-        const progress =
-          replay.state.inFlightTransition?.stage === "issue"
-            ? replay.state.inFlightTransition.progress
-            : replay.state.lastIssueProgress;
-        if (replay.state.inFlightTransition?.stage !== "issue") {
-          append("transition_started", "issue", tid, { clientRequestId: `fullsend:${runId}:issue`, attempt: 1 });
-          await checkpoint("after_intent:issue");
-        }
-        const requestBytes = readFileSync(runPaths.requestPath);
-        const requestSha256 = replay.state.requestSha256 ?? sha256Bytes(requestBytes);
-        const repoSlug = replay.state.repoSlug!;
-        const phase = readString(progress?.phase);
-        const persistedNumber = readNumber(progress?.number);
-        let filed: FiledIssue | null = null;
-
-        if (phase === "created" && persistedNumber !== undefined && issueFiler.verifyRequestIssue) {
-          filed = await issueFiler.verifyRequestIssue({
-            repo: repoSlug,
-            number: persistedNumber,
-            requestBytes,
-            requestSha256,
-          });
-        } else if (phase === "create_dispatched" && issueFiler.findExistingIssue) {
-          filed = await issueFiler.findExistingIssue({
-            runId,
-            transitionId: tid,
-            repo: repoSlug,
-            requestBytes,
-            requestSha256,
-          });
-        }
-        if (!filed) {
-          if (phase === "create_dispatched" && !opts.allowIssueRetry) {
-            throw new Error(
-              `Pending issue creation for run '${runId}' is ambiguous; re-run resume or pass --allow-issue-retry.`,
-            );
-          }
-          append("transition_progress", "issue", tid, { phase: "create_dispatched" });
-          await checkpoint("after_dispatch:issue");
-          filed = await createAndVerifyIssue(
-            issueFiler,
-            {
-              runId,
-              transitionId: tid,
-              repo: repoSlug,
-              title: formatRequestIssueTitle(runId, requestBytes),
-              requestBytes,
-              requestSha256,
-            },
-            (created) => {
-              append("transition_progress", "issue", tid, {
-                phase: "created",
-                number: created.number,
-                url: created.url,
-              });
-            },
-            async () => {
-              await checkpoint("after_created:issue");
-            },
-          );
-        }
-        if (filed.bodySha256 !== requestSha256) {
-          throw new Error(`Filed issue body digest ${filed.bodySha256} does not match ${requestSha256}.`);
-        }
-        append("transition_completed", "issue", tid, { issue: filed });
-        await checkpoint("after_stage:issue");
-        });
-      }
-
-      // === Stage 3: preflight ===
-      replay = replayJournal(runPaths.journalPath);
-      if (!replay.state.completedStages.includes("preflight")) {
-        await inStage("preflight", async () => {
-        await checkpoint("before_stage:preflight");
-        const tid = `${runId}:preflight:1`;
-        append("transition_started", "preflight", tid, { clientRequestId: `fullsend:${runId}:preflight`, attempt: 1 });
-        await checkpoint("after_intent:preflight");
-        const snapshotAlreadyExists = existsSync(runPaths.lockSnapshotPath);
-        const effectiveLockPath = snapshotAlreadyExists
-          ? runPaths.lockSnapshotPath
-          : (replay.state.lockPath ?? cliLockPath);
-        const preflight = await runPreflight({
-          lockPath: effectiveLockPath,
-          stateDir,
-          t3Home: driverOpts.t3Home,
-          mcpUrl: driverOpts.mcpUrl,
-          token: driverOpts.token,
-          tokenClaims: driverOpts.tokenClaims,
-          client: driverOpts.client,
-          env,
-          nowMs: opts.nowMs,
-          tokenWarnWindowMs: warnWindowMs,
-          fetchImpl: opts.fetchImpl,
-        });
-        if (!preflight.ok) {
-          throw new Error(`Preflight refused run: ${preflight.errors.join("; ")}`);
-        }
-        if (!preflight.lockBytes) {
-          throw new Error(`Preflight succeeded without lock file bytes for '${preflight.lockPath}'.`);
-        }
-        // R-P13: Snapshot validated lock.json once into <runDir>/lock.json so neither target-repo edits
-        // nor a crash between snapshot write and transition_completed can replace the run's pinned lock.
-        if (!snapshotAlreadyExists) {
-          writeFileAtomic(runPaths.lockSnapshotPath, preflight.lockBytes, 0o600);
-        }
-        await checkpoint("after_snapshot:preflight");
-        cachedPreflight = { ...preflight, lockPath: runPaths.lockSnapshotPath };
-        append("transition_completed", "preflight", tid, {
-          bunPath: preflight.bunPath,
-          lockPath: runPaths.lockSnapshotPath,
-          sourceLockPath: snapshotAlreadyExists ? (replay.state.lockPath ?? preflight.lockPath) : preflight.lockPath,
-          lockSha256: preflight.lockSha256,
-          origin: preflight.origin,
-          tokenSid: preflight.tokenSid,
-          tokenExpiresAt: preflight.tokenExpiresAt,
-          warnings: preflight.warnings,
-          roles: preflight.roles,
-        });
-        await checkpoint("after_stage:preflight");
-        });
-      }
-
-      // S5: If any capped checker still has pending interruption or deferred project/checkout cleanup,
-      // authenticate and drain it before any stage cache can bypass `runChecker`.
-      {
-        const preDrainState = replayJournal(runPaths.journalPath).state;
-        if (hasPendingCappedCleanup(preDrainState)) {
-          await ensureMcp(preDrainState.currentStage);
-        }
-      }
-
-      // === Stage 4: key ===
-      replay = replayJournal(runPaths.journalPath);
-      if (!replay.state.completedStages.includes("key")) {
-        const keyStopped = await inStage("key", async (): Promise<ReplayedRunState | undefined> => {
-        await checkpoint("before_stage:key");
-        const { client, preflight } = await ensureMcp("key");
-        // S2: Advance attempt for key re-decision resumptions (owner clarifications AND oracle protocol failures);
-        // transient stops (stalled_on_approval, wait_timeout, token_expired) reattach to attempt N without duplicating checkers.
-        const keyReDecisionResumptions = replay.state.stopResumptions.filter(
-          (r) => r.stage === "key" && !isTransientStopReason(r.stopReason),
-        );
-        const keyOwnerClarifications = keyReDecisionResumptions.flatMap((r) => (r.answer ? [r.answer] : []));
-        const keyResult = await runKeyStage({
-          runId,
-          runDir: runPaths.runDir,
-          requestPath: runPaths.requestPath,
-          journalPath: runPaths.journalPath,
-          repoRoot: replay.state.repoRoot!,
-          baseSha: replay.state.baseSha!,
-          expectedRequestSha256: replay.state.requestSha256!,
-          lock: preflight.lock!,
-          capabilities: preflight.capabilities!,
-          client,
-          waitPollTimeoutMs: opts.waitPollTimeoutMs,
-          noProgressTimeoutMs: opts.checkerNoProgressTimeoutMs,
-          wallTimeoutMs: opts.checkerWallTimeoutMs,
-          now: opts.nowMsFn,
-          sleep: opts.sleepMsFn,
-          runtimeMode: opts.checkerRuntimeMode,
-          attempt: keyReDecisionResumptions.length + 1,
-          ...(opts.oracleCrossCheckSeeds !== undefined ? { oracleCrossCheckSeeds: opts.oracleCrossCheckSeeds } : {}),
-          ...(keyOwnerClarifications.length > 0 ? { ownerClarifications: keyOwnerClarifications } : {}),
-          ...(persistedGradeCfg?.mode ? { gradeModeOverride: persistedGradeCfg.mode } : {}),
-          ...(persistedGradeCfg?.baseRunnerCommand?.trim() ? { hasCliBaseRunnerOverride: true } : {}),
-        });
-        if (keyResult.status === "key_writer_disagreement") {
-          return stopRun(
-            "key",
-            "key_writer_disagreement",
-            `Independent cross-family key writers disagreed on whether this request has a deterministic contract (${keyResult.keyWriterA.model}=${keyResult.keyWriterA.status}, ${keyResult.keyWriterB.model}=${keyResult.keyWriterB.status}). Resume with \`fullsend resume ${runId} --answer "<clarification>"\`.`,
-            { keyWriterA: keyResult.keyWriterA, keyWriterB: keyResult.keyWriterB },
-          );
-        }
-        if (keyResult.status === "key_spec_ambiguous") {
-          return stopRun(
-            "key",
-            "key_spec_ambiguous",
-            `Independent cross-family key writers disagreed on the entry point or contract rules, and the third-family arbiter ruled the specification ambiguous: ${keyResult.reason}. Resume with \`fullsend resume ${runId} --answer "<clarification>"\`.`,
-            { keyWriterA: keyResult.keyWriterA, keyWriterB: keyResult.keyWriterB, reason: keyResult.reason },
-          );
-        }
-        if (keyResult.status === "key_oracle_protocol_failed") {
-          return stopRun(
-            "key",
-            "key_oracle_protocol_failed",
-            `Answer-key oracle/generator protocol validation failed after independent author repair: ${keyResult.reason}. Resume with \`fullsend resume ${runId}\` (or pass \`--answer "<guidance>"\`).`,
-            { keyWriterA: keyResult.keyWriterA, keyWriterB: keyResult.keyWriterB, error: keyResult.reason, reason: keyResult.reason },
-          );
-        }
-        if (keyResult.status === "key_oracle_ambiguous") {
-          return stopRun(
-            "key",
-            "key_oracle_ambiguous",
-            `Independent cross-family oracles disagreed on pre-build cross-check inputs after author repair, and the third-family arbiter ruled one or more cases ambiguous: ${keyResult.reason}. Resume with \`fullsend resume ${runId} --answer "<clarification>"\`.`,
-            {
-              keyWriterA: keyResult.keyWriterA,
-              keyWriterB: keyResult.keyWriterB,
-              disagreementIds: keyResult.disagreementIds?.length ? keyResult.disagreementIds : undefined,
-              reason: keyResult.reason,
-            },
-          );
-        }
-        append("transition_completed", "key", `${runId}:key:completed`, {
-          decision: keyResult.status,
-        });
-        await checkpoint("after_stage:key");
-        return undefined;
-        });
-        if (keyStopped) return keyStopped;
-      }
-
-      // S1: Unconditionally require and validate a persisted keyStage decision before downstream stages consume it,
-      // even when `key` is already in `completedStages` (e.g. on crash-resume or tampered journal).
-      replay = replayJournal(runPaths.journalPath);
-      if (!replay.state.keyStage) {
-        throw new PipelineInvariantError(
-          "Completed key stage is missing a valid journaled key_stage_decided record; refusing to proceed.",
-        );
-      }
-      {
-        const { preflight } = await inStage("key", () => ensureMcp("key"));
-        try {
-          assertReplayedKeyStageValid(replay.state.keyStage, {
-            baseSha: replay.state.baseSha!,
-            expectedRequestSha256: replay.state.requestSha256!,
-            lock: preflight.lock!,
-          });
-        } catch (invErr) {
-          throw new PipelineInvariantError(invErr instanceof Error ? invErr.message : String(invErr));
-        }
-      }
-
-      // === Stage 5: build ===
-      replay = replayJournal(runPaths.journalPath);
-      const baseBranch = opts.baseBranch?.trim() || replay.state.baseBranch || "main";
-      if (!replay.state.build) {
-        await inStage("build", async () => {
-        await checkpoint("before_stage:build");
-        const tid = `${runId}:build:1`;
-        const inFlightBuildProgress =
-          replay.state.transitions[tid]?.progress ??
-          (replay.state.inFlightTransition?.stage === "build" ? replay.state.inFlightTransition.progress : undefined);
-        const buildNoOutputResumptions = replay.state.stopResumptions.filter(
-          (r) => r.stage === "build" && r.stopReason === "builder_no_output",
-        ).length;
-        const progressResumedCycle = readNumber(inFlightBuildProgress?.resumedCycle) ?? 0;
-        const buildResumedFromNoOutput =
-          buildNoOutputResumptions > 0 && progressResumedCycle < buildNoOutputResumptions;
-        const buildStopped =
-          replay.state.runStopped?.stage === "build"
-            ? replay.state.runStopped
-            : priorStoppedBeforeResume?.stage === "build"
-              ? priorStoppedBeforeResume
-              : undefined;
-        const rawExistingThreadId = readString(inFlightBuildProgress?.threadId) ?? buildStopped?.threadId;
-        const rawExistingThreadRunId = readString(inFlightBuildProgress?.threadRunId) ?? buildStopped?.threadRunId;
-        const rawExistingRecoveryPhase =
-          inFlightBuildProgress?.recoveryPhase === "initial" ||
-          inFlightBuildProgress?.recoveryPhase === "repair" ||
-          inFlightBuildProgress?.recoveryPhase === "retry"
-            ? inFlightBuildProgress.recoveryPhase
-            : undefined;
-        const existingThreadId = buildResumedFromNoOutput ? undefined : rawExistingThreadId;
-        const existingThreadRunId = buildResumedFromNoOutput ? undefined : rawExistingThreadRunId;
-        const existingRecoveryPhase = buildResumedFromNoOutput ? undefined : rawExistingRecoveryPhase;
-        const existingFirstThreadId = buildResumedFromNoOutput ? undefined : readString(inFlightBuildProgress?.firstThreadId);
-        const existingFirstError = buildResumedFromNoOutput ? undefined : readString(inFlightBuildProgress?.firstError);
-        append("transition_started", "build", tid, { clientRequestId: `fullsend:${runId}:build`, attempt: 1 });
-        const { client, preflight } = await ensureMcp("build");
-        // S4: Pass durable owner clarifications (e.g. after key_spec_ambiguous --answer) to builder after `---`.
-        const buildOwnerClarifications = replay.state.stopResumptions.flatMap((r) => (r.answer ? [r.answer] : []));
-        // Persist the shared contract & runner-protocol brief at build dispatch for new runs.
-        // Include SHARED_RUNNER_PROTOCOL_SNIPPET ONLY when recorded oracle briefs establish that both
-        // oracle authors actually received it (so upgrading between Phase 4b and build never masks unshared code).
-        if (replay.state.keyStage?.lockedSpec && !existingThreadId) {
-          const sharedBriefPath = join(runPaths.runDir, "shared-brief.md");
-          if (!existsSync(sharedBriefPath)) {
-            const briefsDir = join(runPaths.runDir, "briefs");
-            let bothOraclesSawSnippet = false;
-            if (existsSync(briefsDir)) {
-              const briefNames = readdirSync(briefsDir);
-              const oracleABriefs = briefNames.filter((n) => n.startsWith("key-writer-a-oracle-") && n.endsWith(".md"));
-              const oracleBBriefs = briefNames.filter((n) => n.startsWith("key-writer-b-oracle-") && n.endsWith(".md"));
-              const hasSnippet = (names: string[]): boolean =>
-                names.length > 0 &&
-                names.some((n) => readFileSync(join(briefsDir, n), "utf8").includes(SHARED_RUNNER_PROTOCOL_SNIPPET));
-              bothOraclesSawSnippet = hasSnippet(oracleABriefs) && hasSnippet(oracleBBriefs);
-            }
-            writeSharedContractBrief(runPaths.runDir, {
-              ...replay.state.keyStage.lockedSpec,
-              includeProtocolSnippet: bothOraclesSawSnippet,
-            });
-          }
-        }
-        const built = await buildRunner({
-          runId,
-          runDir: runPaths.runDir,
-          repoRoot: replay.state.repoRoot!,
-          baseSha: replay.state.baseSha!,
-          baseBranch,
-          requestPath: runPaths.requestPath,
-          requestSha256: replay.state.requestSha256!,
-          projectId: replay.state.projectId!,
-          lock: preflight.lock!,
-          capabilities: preflight.capabilities!,
-          client,
-          existingThreadId,
-          existingThreadRunId,
-          existingRecoveryPhase,
-          existingFirstThreadId,
-          existingFirstError,
-          ...(buildNoOutputResumptions > 0 ? { resumedCycle: buildNoOutputResumptions } : {}),
-          runtimeMode: "full-access",
-          ...(replay.state.keyStage?.lockedSpec ? { lockedKeySpec: replay.state.keyStage.lockedSpec } : {}),
-          ...(buildOwnerClarifications.length > 0 ? { ownerClarifications: buildOwnerClarifications } : {}),
-          ...(opts.waitPollTimeoutMs !== undefined ? { waitPollTimeoutMs: opts.waitPollTimeoutMs } : {}),
-          onThreadStarted: ({ threadId, threadRunId, recoveryPhase, firstThreadId, firstError }) => {
-            append("transition_progress", "build", tid, {
-              threadId, threadRunId: threadRunId || undefined, recoveryPhase,
-              firstThreadId: firstThreadId || undefined, firstError: firstError || undefined,
-              resumedCycle: buildNoOutputResumptions > 0 ? buildNoOutputResumptions : undefined,
-            });
-          },
-        });
-        if (!FULL_SHA_RE.test(built.headSha)) {
-          throw new Error(`Build runner returned invalid headSha '${built.headSha}'.`);
-        }
-        const validatedBranch = assertValidFeatureBranch(built.branch, built.baseBranch ?? baseBranch);
-        append("build_completed", "build", `${runId}:build:record`, {
-          headSha: built.headSha, branch: validatedBranch, baseBranch: built.baseBranch ?? baseBranch,
-          threadId: built.threadId || undefined, threadRunId: built.threadRunId || undefined,
-          claims: built.claims, gradeRunner: built.gradeRunner,
-        });
-        append("transition_completed", "build", tid, {
-          headSha: built.headSha,
-          branch: validatedBranch,
-        });
-        await checkpoint("after_stage:build");
-        });
-      } else if (!replay.state.completedStages.includes("build")) {
-        append("transition_completed", "build", `${runId}:build:1`, {
-          headSha: replay.state.build.headSha,
-          branch: replay.state.build.branch,
-        });
-      }
-
-      replay = replayJournal(runPaths.journalPath);
-      let headSha = replay.state.headSha ?? replay.state.build!.headSha;
-      const branch = assertValidFeatureBranch(replay.state.branch ?? replay.state.build!.branch, baseBranch);
-      let claims = replay.state.build?.claims;
-
-      // If resuming an interrupted CI or merge base-update fix, resolve that pending fix FIRST before re-verifying/reviewing/polling CI!
-      if (replay.state.pendingFix?.stage === "ci_wait" || replay.state.pendingFix?.stage === "merge") {
-        const pf = replay.state.pendingFix;
-        const fixed = await inStage(pf.stage, () =>
-          executeDurableFix({
-            stage: pf.stage,
-            attempt: pf.attempt,
-            headSha: pf.headSha,
-            branch: pf.branch,
-            baseBranch,
-            feedback: pf.feedback,
-            failingChecks: pf.failingChecks,
-            existingPending: pf,
-          }),
-        );
-        headSha = fixed.newHeadSha;
-        if (fixed.claims) claims = fixed.claims;
-      }
-
-      // If an owner resumed a post-build stop with --answer, apply their authoritative ruling as a durable fix
-      // before running verification & review (skipped if already completed after the stop_resumed event).
-      replay = replayJournal(runPaths.journalPath);
-      const pendingOwnerAnswerFix = !replay.state.pendingFix
-        ? replay.state.stopResumptions
-            .filter(
-              (r) =>
-                r.answer &&
-                r.stopReason !== "key_oracle_ambiguous" &&
-                (r.stage === "proof" ||
-                  r.stage === "grade" ||
-                  r.stage === "sweep" ||
-                  r.stage === "integrity" ||
-                  r.stage === "review" ||
-                  r.stage === "ci_wait") &&
-                (replay.state.build?.completedSeq ?? 0) < r.recordedSeq,
-            )
-            .at(-1)
-        : undefined;
-      if (pendingOwnerAnswerFix && pendingOwnerAnswerFix.answer) {
-        const fixStage = pendingOwnerAnswerFix.stage as PendingFixRecord["stage"];
-        // S4: Carry any pending category general-rule requirement into the owner-answer fix prompt
-        // so resuming integrity/review stops with --answer never omits a triggered general-rule instruction.
-        const pendingGeneralRuleCats =
-          (fixStage === "integrity" || fixStage === "review") && replay.state.generalRuleCategories.length > 0
-            ? replay.state.generalRuleCategories
-            : [];
-        const pendingGeneralRuleSection =
-          pendingGeneralRuleCats.length > 0
-            ? ["", buildGeneralRuleBuilderInstruction(pendingGeneralRuleCats)]
-            : [];
-        const fixed = await inStage(fixStage, () =>
-          executeDurableFix({
-            stage: fixStage,
-            attempt: pendingOwnerAnswerFix.stopSeq,
-            headSha,
-            branch,
-            baseBranch,
-            feedback: [
-              `Owner authoritative ruling to unblock ${fixStage} stop (${pendingOwnerAnswerFix.stopReason}):`,
-              "",
-              pendingOwnerAnswerFix.answer!,
-              "",
-              `Apply this ruling on commit ${headSha} and commit the updated changes.`,
-              ...pendingGeneralRuleSection,
-            ].join("\n"),
-          }),
-        );
-        headSha = fixed.newHeadSha;
-        if (fixed.claims) claims = fixed.claims;
-      }
-
-      // === Stages 6-9: proof -> grade -> sweep -> integrity ===
-      const verified = await runVerificationCycle(headSha, branch, baseBranch, claims);
-      if (!verified.ok) {
-        return verified.stoppedState;
-      }
-      headSha = verified.headSha;
-      claims = verified.claims;
-
-      // === Stage 10: review (+ arbiter) ===
-      const reviewed = await runReviewForHead(headSha, branch, baseBranch, claims);
-      if (!reviewed.ok) {
-        return reviewed.stoppedState;
-      }
-      headSha = reviewed.headSha;
-      claims = reviewed.claims;
-
-      // === Stage 11: pr ===
-      replay = replayJournal(runPaths.journalPath);
-      headSha = replay.state.headSha ?? headSha;
-      let prInfo: PullRequestInfo;
-      if (replay.state.completedStages.includes("pr") && replay.state.pr && replay.state.pr.headSha === headSha) {
-        prInfo = {
-          number: replay.state.pr.number,
-          url: replay.state.pr.url,
-          state: "OPEN",
-          headSha: replay.state.pr.headSha,
-        };
-      } else {
-        prInfo = await runPrStage(headSha, branch, baseBranch);
-      }
-
-      // === Stages 12-13: ci_wait & merge (revalidates before merge; pending revalidation returns to bounded CI wait) ===
-      // General rule for any GitHub API error or rate limit: bounded retry (5 tries) with exponential backoff
-      // capped at 2 minutes, then stop the run cleanly with a clear diagnostic reason.
-      const GITHUB_API_MAX_RETRIES = 5;
-      const GITHUB_API_BACKOFF_BASE_MS = 2_000;
-      const GITHUB_API_BACKOFF_CAP_MS = 120_000;
-      const callGitHubWithRetry = async <T>(
-        label: string,
-        fn: () => Promise<T>,
-        meta: { readonly prNumber: number; readonly prUrl: string; readonly headSha: string },
-        deadlineMs?: number,
-      ): Promise<
-        | { readonly ok: true; readonly value: T }
-        | { readonly ok: false; readonly stoppedState: ReplayedRunState }
-      > => {
-        let lastMessage = "unknown GitHub API error";
-        for (let attempt = 1; attempt <= GITHUB_API_MAX_RETRIES; attempt += 1) {
-          try {
-            return { ok: true, value: await fn() };
-          } catch (err) {
-            if (!(err instanceof GitHubApiError)) throw err;
-            lastMessage = err.message;
-            if (attempt >= GITHUB_API_MAX_RETRIES) break;
-            if (deadlineMs !== undefined && clockNow() >= deadlineMs) break;
-            const expBackoffMs = Math.min(
-              GITHUB_API_BACKOFF_CAP_MS,
-              GITHUB_API_BACKOFF_BASE_MS * (2 ** (attempt - 1)),
-            );
-            const sleepForMs =
-              deadlineMs !== undefined ? Math.min(expBackoffMs, Math.max(0, deadlineMs - clockNow())) : expBackoffMs;
-            if (sleepForMs > 0) await sleepMs(sleepForMs);
-            if (deadlineMs !== undefined && clockNow() >= deadlineMs) break;
-          }
-        }
-        return stopCycle(
-            "ci_wait",
-            "github_api_error",
-            `GitHub API error during ${label} on PR #${meta.prNumber} (${meta.prUrl}) after ${GITHUB_API_MAX_RETRIES} attempts: ${lastMessage}`,
-            { prNumber: meta.prNumber, prUrl: meta.prUrl, headSha: meta.headSha },
-          );
-      };
-
-      const recoverFromBaseDrift = async (params: {
-        readonly mergeState: "BEHIND" | "DIRTY";
-        readonly detail: string;
-        readonly prNumber: number;
-        readonly prUrl: string;
-        readonly currentHeadSha: string;
-        readonly failedChecks?: ReadonlyArray<GateCheckItem>;
-      }): Promise<
-        | {
-            readonly ok: true;
-            readonly headSha: string;
-            readonly claims?: ReadonlyArray<string>;
-            readonly prInfo: PullRequestInfo;
-          }
-        | { readonly ok: false; readonly stoppedState: ReplayedRunState }
-      > => {
-        const latestForBaseUpdate = replayJournal(runPaths.journalPath).state;
-        fetchBase?.(latestForBaseUpdate.repoRoot!, baseBranch, env);
-        const priorBaseUpdates = latestForBaseUpdate.mergeBaseUpdateCount ?? 0;
-        const maxBaseUpdates = 2 + (latestForBaseUpdate.extraLimits.merge ?? 0);
-        const canRunBuilderFix = Boolean(opts.fixRunner || latestForBaseUpdate.build?.threadId);
-        if (!canRunBuilderFix || priorBaseUpdates >= maxBaseUpdates) {
-          return stopCycle(
-              "merge",
-              "merge_base_update_required",
-              `PR #${params.prNumber} (${params.prUrl}) has mergeStateStatus ${params.mergeState} against '${baseBranch}'${priorBaseUpdates >= maxBaseUpdates ? ` after ${priorBaseUpdates} base-merge attempt(s)` : ""} (${params.detail}). Update the branch from '${baseBranch}' (or resume with \`fullsend resume ${runId} --extend-limit 1\`).`,
-              {
-                prNumber: params.prNumber,
-                prUrl: params.prUrl,
-                headSha: params.currentHeadSha,
-                mergeState: params.mergeState,
-                ...(params.failedChecks ? { failedChecks: params.failedChecks } : {}),
-              },
-            );
-        }
-        const fixed = await executeDurableFix({
-          stage: "merge",
-          attempt: priorBaseUpdates + 1,
-          headSha: params.currentHeadSha,
-          branch,
-          baseBranch,
-          feedback: [
-            `PR #${params.prNumber} (${params.prUrl}) cannot merge because GitHub reports mergeStateStatus ${params.mergeState} against base branch '${baseBranch}'.`,
-            `Detail: ${params.detail}`,
-            `Merge \`origin/${baseBranch}\` into branch \`${branch}\`, resolve any conflicts cleanly without weakening tests or requested behavior, commit the result, and submit the new 40-character \`head_sha\`.`,
-          ].join("\n"),
-        });
-        const recheck = await runVerificationCycle(
-          fixed.newHeadSha,
-          branch,
-          baseBranch,
-          fixed.claims ?? claims,
-        );
-        if (!recheck.ok) {
-          return { ok: false, stoppedState: recheck.stoppedState };
-        }
-        const reReviewed = await runReviewForHead(recheck.headSha, branch, baseBranch, recheck.claims);
-        if (!reReviewed.ok) {
-          return { ok: false, stoppedState: reReviewed.stoppedState };
-        }
-        const updatedPr = await runPrStage(reReviewed.headSha, branch, baseBranch);
-        return {
-          ok: true,
-          headSha: reReviewed.headSha,
-          claims: reReviewed.claims,
-          prInfo: updatedPr,
-        };
-      };
-
-      const waitForCiReady = async (
-        forceRecheck: boolean,
-        sharedDeadlineMs?: number,
-      ): Promise<
-        | { readonly ok: true }
-        | { readonly ok: false; readonly stoppedState: ReplayedRunState }
-      > =>
-        inStage("ci_wait", async () => {
-          let activeDeadlineMs = sharedDeadlineMs;
-          replay = replayJournal(runPaths.journalPath);
-        const latestCiCheckOnHead = replay.state.ciChecks
-          .filter((c) => c.headSha === headSha && c.prNumber === prInfo.number)
-          .at(-1);
-        const ciGreenOnHead = !forceRecheck && latestCiCheckOnHead?.status === "green";
-        if (ciGreenOnHead) {
-          if (!replay.state.completedStages.includes("ci_wait")) {
-            append("transition_completed", "ci_wait", `${runId}:ci_wait:completed`, {
-              prNumber: prInfo.number,
-              headSha,
-            });
-          }
-          return { ok: true };
-        }
-
-        await checkpoint("before_stage:ci_wait");
-        const repo = replay.state.repoSlug!;
-        let ciFixAttempts = replay.state.ciChecks.filter((c) => c.status === "failed").length;
-
-        while (true) {
-          if (activeDeadlineMs !== undefined && clockNow() >= activeDeadlineMs) {
-            const attempt = replayJournal(runPaths.journalPath).state.ciChecks.length + 1;
-            append("ci_check_recorded", "ci_wait", `${runId}:ci:${attempt}`, {
-              attempt,
-              prNumber: prInfo.number,
-              headSha,
-              status: "timed_out",
-              checks: [],
-              failingChecks: [],
-              summary: `CI wait timed out after ${ciTimeoutMs}ms: shared deadline elapsed before polling.`,
-            });
-            return stopCycle(
-                "ci_wait",
-                "ci_wait_timeout",
-                `CI checks on PR #${prInfo.number} (${prInfo.url}) timed out after ${ciTimeoutMs}ms on head ${headSha.slice(0, 12)}. Leaving PR open for owner inspection.`,
-                { prNumber: prInfo.number, prUrl: prInfo.url, headSha },
-              );
-          }
-          // If the PR was already merged on GitHub for this head (e.g. externally after a gate refusal),
-          // skip polling/retrying CI so `merge` can adopt and report the external merge accurately.
-          const prBeforeCiRes = await callGitHubWithRetry(
-            "PR state lookup",
-            () => prClient.getPr({ repo, number: prInfo.number }),
-            { prNumber: prInfo.number, prUrl: prInfo.url, headSha },
-            activeDeadlineMs,
-          );
-          if (!prBeforeCiRes.ok) return { ok: false, stoppedState: prBeforeCiRes.stoppedState };
-          const prBeforeCi = prBeforeCiRes.value;
-          if (prBeforeCi.state === "MERGED") {
-            if (prBeforeCi.headSha !== headSha) {
-              throw new Error(
-                `PR #${prInfo.number} is already MERGED at head '${prBeforeCi.headSha}', not expected '${headSha}'; refusing to adopt unrelated merge.`,
-              );
-            }
-            return { ok: true };
-          }
-
-          // Recover an already-recorded CI failure on this head without re-polling or double-counting it.
-          const latestStateForCi = replayJournal(runPaths.journalPath).state;
-          const latestCiOnHead = latestStateForCi.ciChecks
-            .filter((c) => c.headSha === headSha && c.prNumber === prInfo.number)
-            .at(-1);
-          let failingChecksForFix: ReadonlyArray<string> | undefined;
-          let summaryForFix: string | undefined;
-
-          if (latestCiOnHead && latestCiOnHead.status === "failed") {
-            failingChecksForFix = latestCiOnHead.failingChecks;
-            summaryForFix = latestCiOnHead.summary;
-          } else {
-            const deadline = activeDeadlineMs ?? clockNow() + ciTimeoutMs;
-            let finalSnap: Awaited<ReturnType<PrClient["getCheckRuns"]>> | undefined;
-            let baseDriftToRepair: { readonly mergeState: "BEHIND" | "DIRTY"; readonly detail: string } | undefined;
-            let checksPolicy: RepoChecksPolicy | undefined;
-            let headObservedAtMs: number | undefined;
-            let lastSnapSummary = "Waiting for status checks.";
-            let lastPolicyNote = "";
-            let lastSnapChecks: ReadonlyArray<{ readonly name: string; readonly status: string; readonly conclusion?: string | null; readonly url?: string }> = [];
-            let lastSnapFailing: ReadonlyArray<string> = [];
-            const stopCiTimeout = (
-              summary: string,
-              policyNote: string,
-              checks: ReadonlyArray<{ readonly name: string; readonly status: string; readonly conclusion?: string | null; readonly url?: string }>,
-              failingChecks: ReadonlyArray<string>,
-            ): { readonly ok: false; readonly stoppedState: ReplayedRunState } => {
-              const attempt = replayJournal(runPaths.journalPath).state.ciChecks.length + 1;
-              append("ci_check_recorded", "ci_wait", `${runId}:ci:${attempt}`, {
-                attempt,
-                prNumber: prInfo.number,
-                headSha,
-                status: "timed_out",
-                checks,
-                failingChecks,
-                summary: `CI wait timed out after ${ciTimeoutMs}ms: ${summary}${policyNote}`,
-              });
-              return stopCycle(
-                  "ci_wait",
-                  "ci_wait_timeout",
-                  `CI checks on PR #${prInfo.number} (${prInfo.url}) timed out after ${ciTimeoutMs}ms on head ${headSha.slice(0, 12)}${policyNote}. Leaving PR open for owner inspection.`,
-                  { prNumber: prInfo.number, prUrl: prInfo.url, headSha },
-                );
-            };
-            let polledOnce = false;
-            while (true) {
-              if ((polledOnce || activeDeadlineMs !== undefined) && clockNow() >= deadline) {
-                return stopCiTimeout(lastSnapSummary, lastPolicyNote, lastSnapChecks, lastSnapFailing);
-              }
-              polledOnce = true;
-              if (prClient.getChecksPolicy && (!checksPolicy || !checksPolicy.requiredPolicyResolved)) {
-                const policyRes = await callGitHubWithRetry(
-                  "required-check policy lookup",
-                  () => prClient.getChecksPolicy!({ repo, baseBranch, headSha }),
-                  { prNumber: prInfo.number, prUrl: prInfo.url, headSha },
-                  deadline,
-                );
-                if (!policyRes.ok) return { ok: false, stoppedState: policyRes.stoppedState };
-                checksPolicy = policyRes.value;
-                const policyReqWorkflows = checksPolicy.requiredWorkflowCount ?? 0;
-                lastPolicyNote =
-                  policyReqWorkflows > 0
-                    ? ` (${policyReqWorkflows} required org workflow(s) configured)`
-                    : !checksPolicy.requiredPolicyResolved
-                      ? ` (required-check policy unresolved: ${checksPolicy.diagnostic ?? "unknown"})`
-                      : "";
-                if (clockNow() >= deadline) {
-                  return stopCiTimeout(lastSnapSummary, lastPolicyNote, lastSnapChecks, lastSnapFailing);
-                }
-              }
-              const snapRes = await callGitHubWithRetry(
-                "status checks lookup",
-                () =>
-                  prClient.getCheckRuns({
-                    repo,
-                    number: prInfo.number,
-                    headSha,
-                    ...(checksPolicy ? { requiredChecks: checksPolicy.requiredChecks } : {}),
-                  }),
-                { prNumber: prInfo.number, prUrl: prInfo.url, headSha },
-                deadline,
-              );
-              if (!snapRes.ok) return { ok: false, stoppedState: snapRes.stoppedState };
-              const snap = snapRes.value;
-              lastSnapSummary = snap.summary;
-              lastSnapChecks = snap.checks;
-              lastSnapFailing = snap.failingChecks;
-              if (snap.headObserved === true && headObservedAtMs === undefined) {
-                headObservedAtMs = clockNow();
-              }
-              if (activeDeadlineMs !== undefined && clockNow() >= deadline) {
-                return stopCiTimeout(snap.summary, lastPolicyNote, snap.checks, snap.failingChecks);
-              }
-              const requiredWorkflowCount = checksPolicy?.requiredWorkflowCount ?? 0;
-              const prReadinessConfirmed =
-                snap.mergeStateStatus !== undefined && PR_READY_MERGE_STATES.has(snap.mergeStateStatus);
-              const policyBlocksNonEmptyGreen =
-                Boolean(prClient.getChecksPolicy) &&
-                ((checksPolicy?.requiredPolicyResolved !== true || requiredWorkflowCount > 0) &&
-                  !prReadinessConfirmed);
-              const policyBlocksEmptyPass =
-                Boolean(prClient.getChecksPolicy) &&
-                (checksPolicy?.requiredPolicyResolved !== true || requiredWorkflowCount > 0);
-              const policyBlocked = snap.checks.length > 0 ? policyBlocksNonEmptyGreen : policyBlocksEmptyPass;
-              lastPolicyNote =
-                requiredWorkflowCount > 0
-                  ? ` (${requiredWorkflowCount} required org workflow(s) configured)`
-                  : policyBlocked
-                    ? ` (required-check policy unresolved: ${checksPolicy?.diagnostic ?? "unknown"})`
-                    : "";
-              if (snap.state === "failed") {
-                finalSnap = snap;
-                break;
-              }
-              if (snap.state === "green") {
-                const blocked = snap.checks.length > 0 ? policyBlocksNonEmptyGreen : policyBlocksEmptyPass;
-                if (!blocked) {
-                  finalSnap = snap;
-                  break;
-                }
-                if (snap.mergeStateStatus === "BEHIND" || snap.mergeStateStatus === "DIRTY") {
-                  baseDriftToRepair = { mergeState: snap.mergeStateStatus, detail: snap.summary };
-                  break;
-                }
-              }
-              if (snap.mergeStateStatus === "DIRTY" && snap.checks.length === 0 && snap.state === "pending") {
-                baseDriftToRepair = { mergeState: "DIRTY", detail: snap.summary };
-                break;
-              }
-              if (
-                snap.state === "pending" &&
-                snap.checks.length === 0 &&
-                snap.headObserved === true &&
-                headObservedAtMs !== undefined &&
-                prClient.getChecksPolicy &&
-                checksPolicy?.requiredPolicyResolved === true &&
-                checksPolicy.requiredChecks.length === 0 &&
-                requiredWorkflowCount === 0 &&
-                clockNow() - headObservedAtMs >= emptyChecksGraceMs
-              ) {
-                const actionsDetail =
-                  checksPolicy.actionsEnabled === false
-                    ? "Actions disabled"
-                    : checksPolicy.activeWorkflowCount === 0
-                      ? "0 active workflows"
-                      : `${checksPolicy.activeWorkflowCount ?? "unknown"} active workflow(s)`;
-                finalSnap = {
-                  headSha,
-                  state: "green",
-                  checks: [],
-                  failingChecks: [],
-                  headObserved: true,
-                  summary: `No status checks configured or reported on ${headSha.slice(0, 12)} after ${emptyChecksGraceMs}ms grace window (0 required checks; ${actionsDetail}).`,
-                };
-                break;
-              }
-              if (clockNow() >= deadline) {
-                return stopCiTimeout(snap.summary, lastPolicyNote, snap.checks, snap.failingChecks);
-              }
-              const nextSleepMs = Math.min(ciPollIntervalMs, Math.max(0, deadline - clockNow()));
-              if (nextSleepMs > 0) {
-                await sleepMs(nextSleepMs);
-              }
-            }
-
-            if (baseDriftToRepair) {
-              const repaired = await recoverFromBaseDrift({
-                mergeState: baseDriftToRepair.mergeState,
-                detail: baseDriftToRepair.detail,
-                prNumber: prInfo.number,
-                prUrl: prInfo.url,
-                currentHeadSha: headSha,
-              });
-              if (!repaired.ok) {
-                return { ok: false, stoppedState: repaired.stoppedState };
-              }
-              headSha = repaired.headSha;
-              claims = repaired.claims;
-              prInfo = repaired.prInfo;
-              activeDeadlineMs = undefined;
-              continue;
-            }
-
-            if (!finalSnap) {
-              throw new Error("CI polling exited without a final status snapshot.");
-            }
-            const attempt = replayJournal(runPaths.journalPath).state.ciChecks.length + 1;
-            append("ci_check_recorded", "ci_wait", `${runId}:ci:${attempt}`, {
-              attempt,
-              prNumber: prInfo.number,
-              headSha,
-              status: finalSnap.state === "green" ? "green" : "failed",
-              checks: finalSnap.checks,
-              failingChecks: finalSnap.failingChecks,
-              summary: finalSnap.summary,
-            });
-
-            if (finalSnap.state === "green") {
-              append("transition_completed", "ci_wait", `${runId}:ci_wait:completed`, {
-                prNumber: prInfo.number,
-                headSha,
-                summary: finalSnap.summary,
-              });
-              await checkpoint("after_stage:ci_wait");
-              return { ok: true };
-            }
-
-            ciFixAttempts += 1;
-            failingChecksForFix = finalSnap.failingChecks;
-            summaryForFix = finalSnap.summary;
-          }
-
-          // Re-check live PR state before acting on a CI failure (in case the PR merged during polling).
-          const prAfterCiFailure = await prClient.getPr({ repo, number: prInfo.number });
-          if (prAfterCiFailure.state === "MERGED") {
-            if (prAfterCiFailure.headSha !== headSha) {
-              throw new Error(
-                `PR #${prInfo.number} is already MERGED at head '${prAfterCiFailure.headSha}', not expected '${headSha}'; refusing to adopt unrelated merge.`,
-              );
-            }
-            return { ok: true };
-          }
-
-          const ciHandled = await applyCheckFailure(
-            "ci_wait",
-            maxCiFixRounds,
-            {
-              failedCount: ciFixAttempts,
-              stopReason: "ci_fix_limit_reached",
-              limitQuestion: `CI checks failed on PR #${prInfo.number} (${prInfo.url}) on head ${headSha.slice(0, 12)} after ${maxCiFixRounds} fix round(s): ${(failingChecksForFix ?? []).join(", ") || summaryForFix || "unknown failure"}. Leaving PR open (not merged).`,
-              limitExtra: { prNumber: prInfo.number, prUrl: prInfo.url, headSha, failingChecks: failingChecksForFix ?? [] },
-              fix: {
-                attempt: ciFixAttempts,
-                failingChecks: failingChecksForFix ?? [],
-                feedback: `CI failed on PR #${prInfo.number} (head ${headSha}): ${summaryForFix ?? "CI failure"}`,
-              },
-            },
-            {
-              stopCycle,
-              dispatchFix: (stage, fix) =>
-                executeDurableFix({ stage, attempt: fix.attempt, headSha, branch, baseBranch, failingChecks: fix.failingChecks, feedback: fix.feedback }),
-            },
-          );
-          if (!ciHandled.ok) return ciHandled;
-          const recheck = await runVerificationCycle(ciHandled.newHeadSha, branch, baseBranch, ciHandled.claims ?? claims);
-          if (!recheck.ok) {
-            return { ok: false, stoppedState: recheck.stoppedState };
-          }
-          // Every CI fix commit MUST also pass independent review before republishing and merging!
-          const reReviewed = await runReviewForHead(recheck.headSha, branch, baseBranch, recheck.claims);
-          if (!reReviewed.ok) {
-            return { ok: false, stoppedState: reReviewed.stoppedState };
-          }
-          headSha = reReviewed.headSha;
-          claims = reReviewed.claims;
-          prInfo = await runPrStage(headSha, branch, baseBranch);
-          activeDeadlineMs = undefined;
-        }
-      });
-
-      const initialCi = await waitForCiReady(false);
-      if (!initialCi.ok) {
-        return initialCi.stoppedState;
-      }
-
-      // === Stage 13: merge (record gate receipts first if needed, then gate merge --method merge) ===
-      replay = replayJournal(runPaths.journalPath);
-      if (!replay.state.completedStages.includes("merge")) {
-        const mergeStopped = await inStage("merge", async (): Promise<ReplayedRunState | undefined> => {
-        await checkpoint("before_stage:merge");
-        let revalidationDeadlineMs: number | undefined;
-        const baseFetchRetryByHead = new Map<string, number>();
-        while (true) {
-          replay = replayJournal(runPaths.journalPath);
-          const repo = replay.state.repoSlug!;
-          const repoRoot = replay.state.repoRoot!;
-          const prRec = replay.state.pr!;
-          const currentHeadSha = replay.state.headSha ?? prRec.headSha;
-
-          if (!replay.state.merge) {
-            const stopRevalidationTimeout = (summary: string): ReplayedRunState => {
-              const ciAttempt = replayJournal(runPaths.journalPath).state.ciChecks.length + 1;
-              append("ci_check_recorded", "ci_wait", `${runId}:ci:pre-merge:${ciAttempt}`, {
-                attempt: ciAttempt,
-                prNumber: prRec.number,
-                headSha: currentHeadSha,
-                status: "timed_out",
-                checks: [],
-                failingChecks: [],
-                summary: `Pre-merge check revalidation timed out after ${ciTimeoutMs}ms: ${summary}`,
-              });
-              return stopRun(
-                "ci_wait",
-                "ci_wait_timeout",
-                `CI checks on PR #${prRec.number} (${prRec.url}) timed out during pre-merge revalidation after ${ciTimeoutMs}ms on head ${currentHeadSha.slice(0, 12)} (${summary}). Leaving PR open for owner inspection.`,
-                { prNumber: prRec.number, prUrl: prRec.url, headSha: currentHeadSha },
-              );
-            };
-            if (revalidationDeadlineMs !== undefined && clockNow() >= revalidationDeadlineMs) {
-              return stopRevalidationTimeout("revalidation budget exhausted before recheck");
-            }
-            const livePrRes = await callGitHubWithRetry(
-              "pre-merge PR lookup",
-              () => prClient.getPr({ repo, number: prRec.number }),
-              { prNumber: prRec.number, prUrl: prRec.url, headSha: currentHeadSha },
-              revalidationDeadlineMs,
-            );
-            if (!livePrRes.ok) return livePrRes.stoppedState;
-            const livePr = livePrRes.value;
-            verifyPrIdentityIfMetadataPresent(livePr, { repo, branch, baseBranch }, "PR merge");
-            const priorMergeDispatched =
-              replay.state.mergeProgress?.phase === "merge_dispatched" &&
-              replay.state.mergeProgress.prNumber === prRec.number &&
-              replay.state.mergeProgress.headSha === currentHeadSha;
-            if (livePr.state === "MERGED") {
-              if (livePr.headSha !== currentHeadSha) {
-                throw new Error(
-                  `PR #${prRec.number} is already MERGED at head '${livePr.headSha}', not expected '${currentHeadSha}'; refusing to adopt unrelated merge.`,
-                );
-              }
-              if (!livePr.mergeCommitSha || !FULL_SHA_RE.test(livePr.mergeCommitSha)) {
-                throw new Error(
-                  `PR #${prRec.number} is already MERGED, but GitHub returned no valid 40-hex mergeCommitSha.`,
-                );
-              }
-              const externalMerge = !priorMergeDispatched;
-              append("merge_recorded", "merge", `${runId}:merge:recorded`, {
-                prNumber: prRec.number,
-                prUrl: prRec.url,
-                headSha: currentHeadSha,
-                mergeCommitSha: livePr.mergeCommitSha,
-                method: externalMerge ? "external" : (replay.state.mergeProgress?.method ?? mergeMethod),
-                alreadyMerged: true,
-                ...(externalMerge ? { externalMerge: true } : {}),
-              });
-            } else {
-              // Recheck status checks and required-check policy immediately before merge so late-arriving
-              // external checks or newly added required contexts are never bypassed.
-              if (prClient.getChecksPolicy) {
-                if (revalidationDeadlineMs !== undefined && clockNow() >= revalidationDeadlineMs) {
-                  return stopRevalidationTimeout("revalidation budget exhausted before recheck");
-                }
-                const preMergePolicyRes = await callGitHubWithRetry(
-                  "pre-merge required-check policy lookup",
-                  () =>
-                    prClient.getChecksPolicy!({
-                      repo,
-                      baseBranch,
-                      headSha: currentHeadSha,
-                    }),
-                  { prNumber: prRec.number, prUrl: prRec.url, headSha: currentHeadSha },
-                  revalidationDeadlineMs,
-                );
-                if (!preMergePolicyRes.ok) return preMergePolicyRes.stoppedState;
-                const preMergePolicy = preMergePolicyRes.value;
-                if (revalidationDeadlineMs !== undefined && clockNow() >= revalidationDeadlineMs) {
-                  return stopRevalidationTimeout(
-                    `revalidation deadline elapsed during pre-merge policy lookup (${preMergePolicy.diagnostic ?? "policy"})`,
-                  );
-                }
-                const preMergeSnapRes = await callGitHubWithRetry(
-                  "pre-merge status checks lookup",
-                  () =>
-                    prClient.getCheckRuns({
-                      repo,
-                      number: prRec.number,
-                      headSha: currentHeadSha,
-                      requiredChecks: preMergePolicy.requiredChecks,
-                    }),
-                  { prNumber: prRec.number, prUrl: prRec.url, headSha: currentHeadSha },
-                  revalidationDeadlineMs,
-                );
-                if (!preMergeSnapRes.ok) return preMergeSnapRes.stoppedState;
-                const preMergeSnap = preMergeSnapRes.value;
-                if (revalidationDeadlineMs !== undefined && clockNow() >= revalidationDeadlineMs) {
-                  return stopRevalidationTimeout(
-                    `revalidation deadline elapsed during pre-merge check (${preMergeSnap.summary})`,
-                  );
-                }
-                const preMergeRequiredWorkflows = preMergePolicy.requiredWorkflowCount ?? 0;
-                const preMergePrReady =
-                  preMergeSnap.mergeStateStatus !== undefined &&
-                  PR_READY_MERGE_STATES.has(preMergeSnap.mergeStateStatus);
-                const readyNonEmptyGreen =
-                  preMergeSnap.state === "green" &&
-                  preMergeSnap.checks.length > 0 &&
-                  ((preMergePolicy.requiredPolicyResolved && preMergeRequiredWorkflows === 0) ||
-                    preMergePrReady);
-                const readyEmpty =
-                  (preMergeSnap.state === "green" ||
-                    (preMergeSnap.state === "pending" && preMergeSnap.headObserved === true)) &&
-                  preMergeSnap.checks.length === 0 &&
-                  preMergePolicy.requiredPolicyResolved &&
-                  preMergePolicy.requiredChecks.length === 0 &&
-                  preMergeRequiredWorkflows === 0;
-                if (!readyNonEmptyGreen && !readyEmpty) {
-                  if (preMergeSnap.state === "failed") {
-                    const ciAttempt = replayJournal(runPaths.journalPath).state.ciChecks.length + 1;
-                    append("ci_check_recorded", "ci_wait", `${runId}:ci:pre-merge:${ciAttempt}`, {
-                      attempt: ciAttempt,
-                      prNumber: prRec.number,
-                      headSha: currentHeadSha,
-                      status: "failed",
-                      checks: preMergeSnap.checks,
-                      failingChecks: preMergeSnap.failingChecks,
-                      summary: `Pre-merge check revalidation found failed: ${preMergeSnap.summary}`,
-                    });
-                    throw new MergeChecksNotReadyError(
-                      prRec.number,
-                      `FAIL checks: failing: ${preMergeSnap.failingChecks.join(", ") || preMergeSnap.summary}`,
-                    );
-                  }
-                  if (
-                    (preMergeSnap.state === "green" &&
-                      (preMergeSnap.mergeStateStatus === "BEHIND" || preMergeSnap.mergeStateStatus === "DIRTY")) ||
-                    (preMergeSnap.mergeStateStatus === "DIRTY" &&
-                      preMergeSnap.checks.length === 0 &&
-                      preMergeSnap.state === "pending")
-                  ) {
-                    const repaired = await recoverFromBaseDrift({
-                      mergeState: preMergeSnap.mergeStateStatus,
-                      detail: preMergeSnap.summary,
-                      prNumber: prRec.number,
-                      prUrl: prRec.url,
-                      currentHeadSha,
-                    });
-                    if (!repaired.ok) {
-                      return repaired.stoppedState;
-                    }
-                    headSha = repaired.headSha;
-                    claims = repaired.claims;
-                    prInfo = repaired.prInfo;
-                    revalidationDeadlineMs = undefined;
-                    const rewaited = await waitForCiReady(true);
-                    if (!rewaited.ok) return rewaited.stoppedState;
-                    continue;
-                  }
-                  // Pending check or unresolved policy during pre-merge revalidation: enforce shared
-                  // deadline BEFORE starting another revalidation cycle, then return to bounded CI wait.
-                  revalidationDeadlineMs ??= clockNow() + ciTimeoutMs;
-                  if (clockNow() >= revalidationDeadlineMs) {
-                    return stopRevalidationTimeout(preMergeSnap.summary);
-                  }
-                  const ciAttempt = replayJournal(runPaths.journalPath).state.ciChecks.length + 1;
-                  append("ci_check_recorded", "ci_wait", `${runId}:ci:pre-merge:${ciAttempt}`, {
-                    attempt: ciAttempt,
-                    prNumber: prRec.number,
-                    headSha: currentHeadSha,
-                    status: "pending",
-                    checks: preMergeSnap.checks,
-                    failingChecks: preMergeSnap.failingChecks,
-                    summary: `Pre-merge check revalidation returned to CI wait: ${preMergeSnap.summary}`,
-                  });
-                  if (ciPollIntervalMs > 0) {
-                    const backoffMs = Math.min(ciPollIntervalMs, Math.max(0, revalidationDeadlineMs - clockNow()));
-                    if (backoffMs > 0) await sleepMs(backoffMs);
-                  }
-                  if (clockNow() >= revalidationDeadlineMs) {
-                    return stopRevalidationTimeout(preMergeSnap.summary);
-                  }
-                  const rewaited = await waitForCiReady(true, revalidationDeadlineMs);
-                  if (!rewaited.ok) return rewaited.stoppedState;
-                  if (replayJournal(runPaths.journalPath).state.headSha !== currentHeadSha) {
-                    revalidationDeadlineMs = undefined;
-                  }
-                  continue;
-                }
-              }
-
-              // Record hash-chained gate receipts on (currentHeadSha, liveMergeBase) so `gate merge` has complete evidence!
-              const recordGateReceiptsForHead = async (forceRerecord: boolean): Promise<void> => {
-                if (!effectiveGateRecorder) return;
-                fetchBase?.(repoRoot, baseBranch, env);
-                const latestBeforeRecord = replayJournal(runPaths.journalPath).state;
-                const currentReceiptBaseSha = resolveEffectiveDiffBase(
-                  repoRoot,
-                  baseBranch,
-                  currentHeadSha,
-                  latestBeforeRecord.baseSha!,
-                  env,
-                );
-                const expectedReceiptKey = receiptScopeKey(currentHeadSha, currentReceiptBaseSha);
-                if (!forceRerecord && latestBeforeRecord.gateReceipts?.key === expectedReceiptKey) {
-                  return;
-                }
-                const { preflight } = await ensureMcp("merge");
-                const latestState = replayJournal(runPaths.journalPath).state;
-                const existingSharedBrief = join(runPaths.runDir, "shared-brief.md");
-                const sharedFiles = latestState.keyStage?.lockedSpec
-                  ? [
-                      existsSync(existingSharedBrief)
-                        ? existingSharedBrief
-                        : writeSharedContractBrief(runPaths.runDir, {
-                            ...latestState.keyStage.lockedSpec,
-                            includeProtocolSnippet: false,
-                          }),
-                    ]
-                  : undefined;
-                const recordCtx: GateRecordContext = {
-                  runId,
-                  repoRoot,
-                  repoSlug: repo,
-                  baseBranch,
-                  baseSha: latestState.baseSha!,
-                  headSha: currentHeadSha,
-                  prNumber: prRec.number,
-                  requestPath: runPaths.requestPath,
-                  ...(sharedFiles ? { sharedFiles } : {}),
-                  lock: preflight.lock!,
-                  state: latestState,
-                };
-                let receipts: ReadonlyArray<string>;
-                try {
-                  receipts = await effectiveGateRecorder.recordAll(recordCtx);
-                } catch (recErr) {
-                  if (recErr instanceof MergePrecheckRefusedError) {
-                    throw new MergePrecheckRefusedError(
-                      prRec.number,
-                      recErr.detail,
-                      recErr.failedChecks,
-                      prRec.url,
-                    );
-                  }
-                  const msg = recErr instanceof Error ? recErr.message : String(recErr);
-                  if (msg.includes("fetch the PR base")) {
-                    const fetched = fetchBase
-                      ? fetchBase(repoRoot, baseBranch, env, { force: true })
-                      : { attempted: false, ok: false, detail: "no fetchBase configured" };
-                    if (!fetched.ok) {
-                      throw new MergePrecheckRefusedError(
-                        prRec.number,
-                        `PR base '${baseBranch}' could not be fetched for gate receipt recording (${fetched.detail}; original error: ${msg})`,
-                        undefined,
-                        prRec.url,
-                      );
-                    }
-                    try {
-                      receipts = await effectiveGateRecorder.recordAll(recordCtx);
-                    } catch (retryErr) {
-                      const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr);
-                      if (retryErr instanceof MergePrecheckRefusedError || retryMsg.includes("fetch the PR base")) {
-                        throw new MergePrecheckRefusedError(
-                          prRec.number,
-                          retryErr instanceof MergePrecheckRefusedError
-                            ? retryErr.detail
-                            : `Gate receipt recording still requires PR base '${baseBranch}' after forced fetch: ${retryMsg}`,
-                          undefined,
-                          prRec.url,
-                        );
-                      }
-                      throw retryErr;
-                    }
-                  } else {
-                    throw recErr;
-                  }
-                }
-                const certifiedBaseSha = certifiedReviewBaseSha(latestState, latestState.baseSha!);
-                const recordedKey = receiptScopeKey(currentHeadSha, certifiedBaseSha);
-                append("gate_receipts_recorded", "merge", `${runId}:gate-receipts:${recordedKey}`, {
-                  key: recordedKey,
-                  headSha: currentHeadSha,
-                  baseSha: certifiedBaseSha,
-                  receipts,
-                });
-              };
-              await recordGateReceiptsForHead(false);
-
-              const verifyBeforeMerge = (): void => {
-                verifyPinnedLockOnDisk(replayJournal(runPaths.journalPath).state);
-              };
-              const recordDispatch = async () => {
-                verifyBeforeMerge();
-                append("merge_progress", "merge", `${runId}:merge:dispatch`, {
-                  phase: "merge_dispatched",
-                  prNumber: prRec.number,
-                  headSha: currentHeadSha,
-                  method: mergeMethod,
-                });
-                await checkpoint("after_dispatch:merge");
-                verifyBeforeMerge();
-              };
-              verifyBeforeMerge();
-              const usesGateMergeRunner = mergeRunner instanceof GateMergeRunner;
-              if (!usesGateMergeRunner) {
-                await recordDispatch();
-              }
-              verifyBeforeMerge();
-              fetchBase?.(repoRoot, baseBranch, env);
-              let merged: Awaited<ReturnType<MergeRunner["mergePr"]>>;
-              try {
-                merged = await mergeRunner.mergePr({
-                  repo,
-                  prNumber: prRec.number,
-                  headSha: currentHeadSha,
-                  baseBranch,
-                  method: mergeMethod,
-                  repoRoot,
-                  priorMergeDispatched,
-                  ...(usesGateMergeRunner ? { onBeforeGateInvoke: recordDispatch } : {}),
-                });
-              } catch (mergeErr) {
-                if (
-                  mergeErr instanceof MergeOwnerActionError ||
-                  mergeErr instanceof MergeBaseFetchRequiredError ||
-                  mergeErr instanceof MergeBaseUpdateRequiredError ||
-                  mergeErr instanceof MergeChecksNotReadyError ||
-                  mergeErr instanceof MergePrecheckRefusedError
-                ) {
-                  append("merge_progress", "merge", `${runId}:merge:refused`, {
-                    phase: "merge_refused",
-                    prNumber: prRec.number,
-                    headSha: currentHeadSha,
-                    method: mergeMethod,
-                  });
-                }
-                if (mergeErr instanceof MergeBaseFetchRequiredError) {
-                  const usedRetries = baseFetchRetryByHead.get(currentHeadSha) ?? 0;
-                  if (usedRetries < 1) {
-                    baseFetchRetryByHead.set(currentHeadSha, usedRetries + 1);
-                    const fetched = fetchBase
-                      ? fetchBase(repoRoot, baseBranch, env, { force: true })
-                      : { attempted: false, ok: true, detail: "no fetchBase configured" };
-                    if (!fetched.ok) {
-                      return stopRun(
-                        "merge",
-                        "merge_precheck_refused",
-                        `PR #${prRec.number} (${prRec.url}) needs base branch '${baseBranch}' fetched before \`gate merge\`, but \`git fetch\` failed (${fetched.detail}). Fetch '${baseBranch}' and run \`fullsend resume ${runId}\`.`,
-                        {
-                          prNumber: prRec.number,
-                          prUrl: prRec.url,
-                          headSha: currentHeadSha,
-                          failedChecks: mergeErr.failedChecks,
-                        },
-                      );
-                    }
-                    await recordGateReceiptsForHead(true);
-                    continue;
-                  }
-                  return stopRun(
-                    "merge",
-                    "merge_precheck_refused",
-                    `PR #${prRec.number} (${prRec.url}) still reports a missing PR base commit after fetching '${baseBranch}' (${mergeErr.detail}). Fetch the PR base and run \`fullsend resume ${runId}\`.`,
-                    {
-                      prNumber: prRec.number,
-                      prUrl: prRec.url,
-                      headSha: currentHeadSha,
-                      failedChecks: mergeErr.failedChecks,
-                    },
-                  );
-                }
-                if (mergeErr instanceof MergeBaseUpdateRequiredError) {
-                  const repaired = await recoverFromBaseDrift({
-                    mergeState: mergeErr.mergeState,
-                    detail: mergeErr.detail,
-                    prNumber: prRec.number,
-                    prUrl: prRec.url,
-                    currentHeadSha,
-                    failedChecks: mergeErr.failedChecks,
-                  });
-                  if (!repaired.ok) {
-                    return repaired.stoppedState;
-                  }
-                  headSha = repaired.headSha;
-                  claims = repaired.claims;
-                  prInfo = repaired.prInfo;
-                  revalidationDeadlineMs = undefined;
-                  const rewaited = await waitForCiReady(true);
-                  if (!rewaited.ok) {
-                    return rewaited.stoppedState;
-                  }
-                  continue;
-                }
-                if (mergeErr instanceof MergeChecksNotReadyError) {
-                  const ciAttempt = replayJournal(runPaths.journalPath).state.ciChecks.length + 1;
-                  append("ci_check_recorded", "ci_wait", `${runId}:ci:recheck:${ciAttempt}`, {
-                    attempt: ciAttempt,
-                    prNumber: prRec.number,
-                    headSha: currentHeadSha,
-                    status: mergeErr.isDefinitiveFailure ? "failed" : "pending",
-                    checks: [],
-                    failingChecks: mergeErr.isDefinitiveFailure ? [mergeErr.checksLine.slice(0, 200)] : [],
-                    summary: `Gate check detected incomplete/failing CI before merge: ${mergeErr.checksLine}`,
-                  });
-                  if (!mergeErr.isDefinitiveFailure) {
-                    revalidationDeadlineMs ??= clockNow() + ciTimeoutMs;
-                    if (clockNow() >= revalidationDeadlineMs) {
-                      return stopRevalidationTimeout(mergeErr.checksLine);
-                    }
-                    const rewaited = await waitForCiReady(true, revalidationDeadlineMs);
-                    if (!rewaited.ok) return rewaited.stoppedState;
-                    if (replayJournal(runPaths.journalPath).state.headSha !== currentHeadSha) {
-                      revalidationDeadlineMs = undefined;
-                    }
-                    continue;
-                  }
-                  return stopRun(
-                    "merge",
-                    "merge_checks_not_ready",
-                    `PR #${prRec.number} (${prRec.url}) cannot merge because CI checks failed on head ${currentHeadSha.slice(0, 12)}: ${mergeErr.checksLine}. Resume with \`fullsend resume ${runId}\` to fix CI or inspect the failing checks.`,
-                    {
-                      prNumber: prRec.number,
-                      prUrl: prRec.url,
-                      headSha: currentHeadSha,
-                      error: mergeErr.message,
-                      errorName: mergeErr.name,
-                      checksLine: mergeErr.checksLine,
-                      ...(mergeErr.failedChecks ? { failedChecks: mergeErr.failedChecks } : {}),
-                    },
-                  );
-                }
-                throw mergeErr;
-              }
-              if (!merged.merged || !FULL_SHA_RE.test(merged.mergeCommitSha)) {
-                throw new Error(
-                  `Merge runner failed to produce a valid 40-hex mergeCommitSha for PR #${prRec.number}.`,
-                );
-              }
-              await checkpoint("after_side_effect:merge");
-              append("merge_recorded", "merge", `${runId}:merge:recorded`, {
-                prNumber: prRec.number,
-                prUrl: prRec.url,
-                headSha: currentHeadSha,
-                mergeCommitSha: merged.mergeCommitSha,
-                method: merged.method,
-                alreadyMerged: merged.alreadyMerged,
-                ...(merged.externalMerge ? { externalMerge: true } : {}),
-              });
-            }
-          }
-          append("transition_completed", "merge", `${runId}:merge:completed`, {
-            prNumber: prRec.number,
-            mergeCommitSha: replayJournal(runPaths.journalPath).state.merge!.mergeCommitSha,
-          });
-          await checkpoint("after_stage:merge");
-          break;
-        }
-        return undefined;
-        });
-        if (mergeStopped) return mergeStopped;
-      }
-
-      // === Stage 14: report & finalize (hash the finalized completed state!) ===
-      return await inStage("report", async () => {
-        if (hasPendingCappedCleanup(replayJournal(runPaths.journalPath).state)) {
-          const { client } = await ensureMcp("report");
-          await reconcileAllPendingCappedCheckers(client, runPaths.journalPath, runId);
-        }
-        await checkpoint("before_finalize");
-        append("transition_completed", "report", `${runId}:report:completed`, { status: "completed" });
-        append("run_completed", "report", `${runId}:complete`, {
-          completedStages: replayJournal(runPaths.journalPath).state.completedStages,
-        });
-        emitReportMarker("completed");
-        return replayJournal(runPaths.journalPath).state;
-      });
+      return ctx.state();
     } catch (err) {
-      if (err instanceof CheckpointCrashError) {
-        throw err.causeError;
-      }
-      if (err instanceof PipelineInvariantError) {
-        throw err;
-      }
+      if (err instanceof CheckpointCrashError) throw err.causeError;
+      if (err instanceof PipelineInvariantError) throw err;
       const stage = err instanceof StageScopedError ? err.stage : "intake";
       const cause = err instanceof StageScopedError ? err.causeError : err;
       const outcome = errorToStop(stage, runId, cause, {
         runDir: runPaths.runDir,
-        nextSeq: () => {
-          try {
-            return replayJournal(runPaths.journalPath).state.lastSeq + 1;
-          } catch {
-            return Date.now();
-          }
-        },
+        nextSeq: () => { try { return ctx.state().lastSeq + 1; } catch { return Date.now(); } },
         writeAtomic: writeFileAtomic,
       });
-      return stopRun(outcome.stage, outcome.stopReason, outcome.question, outcome.extra);
+      return ctx.stopRun(outcome.stage, outcome.stopReason, outcome.question, outcome.extra);
     }
   } finally {
-    if (ownedClient) {
-      await ownedClient.close();
-    }
+    if (ownedClient) await ownedClient.close();
     lockHandle.release();
   }
 }
