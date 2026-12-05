@@ -1703,6 +1703,14 @@ export function buildReviewFixFeedback(fixCtx: FixContext): string {
     lines.push("", fixCtx.generalRuleInstruction.trim());
   }
 
+  if (fixCtx.earlierFindings && fixCtx.earlierFindings.length > 0) {
+    lines.push("", "Findings from earlier review rounds (MUST STAY FIXED; do not regress any of them while fixing this round):");
+    for (const { round, finding: f } of fixCtx.earlierFindings) {
+      const loc = f.line !== null ? `${f.file}:${f.line}` : f.file;
+      lines.push(`- round ${round} [${f.id}] (${f.severity}) ${loc}: ${f.summary}`);
+    }
+  }
+
   return lines.join("\n");
 }
 

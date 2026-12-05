@@ -61,6 +61,7 @@ import { DEFAULT_REVIEWER_MAX_ROUNDS, inferModelFamily, type LockFile } from "./
 import {
   type BuilderFindingResponse,
   blocksApproval,
+  isBlockingFinding,
   type BuilderReplyOutput,
   BuilderReplyValidationError,
   buildGeneralRuleBuilderInstruction,
@@ -253,6 +254,8 @@ export interface FixContext {
   readonly responses: ReadonlyArray<BuilderFindingResponse>;
   readonly disputeResolution?: DisputeHandlerResult;
   readonly generalRuleInstruction?: string;
+  /** R-P24: in-scope findings from every earlier review round; the fix must keep them fixed. */
+  readonly earlierFindings?: ReadonlyArray<{ readonly round: number; readonly finding: ReviewerFinding }>;
 }
 
 export interface FixResult extends ReviewRoundContext {
@@ -2678,6 +2681,28 @@ function toPersistedReviewContext(ctx: ReviewRoundContext): PersistedReviewConte
   return out as PersistedReviewContext;
 }
 
+/** R-P24: hard cap on review rounds when the in-scope blocker count keeps dropping. */
+export const REVIEW_PROGRESS_HARD_CAP_ROUNDS = 5;
+
+/**
+ * R-P24: the review round limit, decided from journaled findings. Below the base limit another round
+ * is always allowed; from the base limit up to the hard cap, only while the in-scope blocker count is
+ * strictly lower than the round before.
+ */
+export function reviewRoundLimitReached(params: {
+  readonly round: number;
+  readonly baseMaxRounds: number;
+  readonly hardCapRounds: number;
+  readonly findingsByRound: ReadonlyMap<number, ReadonlyArray<ReviewerFinding>>;
+}): boolean {
+  if (params.round >= params.hardCapRounds) return true;
+  if (params.round < params.baseMaxRounds) return false;
+  const current = params.findingsByRound.get(params.round);
+  const previous = params.findingsByRound.get(params.round - 1);
+  if (!current || !previous) return true;
+  return current.filter(isBlockingFinding).length >= previous.filter(isBlockingFinding).length;
+}
+
 export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunReviewLoopResult> {
   if (!FULL_SHA_RE.test(params.baseSha)) {
     throw new Error(`Invalid baseSha '${params.baseSha}' (expected 40-hex commit SHA).`);
@@ -2703,6 +2728,19 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
 
   const replayed = replayJournalIfPresent(journalPath);
   const existingLoop = replayed?.reviewLoop;
+  // A loop journaled before R-P24 has no hard cap recorded and keeps the fixed limit.
+  const hardCapRounds =
+    existingLoop && existingLoop.rounds.length > 0
+      ? Math.max(existingLoop.hardCapRounds ?? maxRounds, maxRounds)
+      : Math.max(REVIEW_PROGRESS_HARD_CAP_ROUNDS, maxRounds);
+  const limitReached = (round: number): boolean => {
+    const rounds = replayJournalIfPresent(journalPath)?.reviewLoop?.rounds ?? [];
+    const findingsByRound = new Map<number, ReadonlyArray<ReviewerFinding>>();
+    for (const r of rounds) {
+      if (r.status === "completed" && r.findings) findingsByRound.set(r.round, r.findings);
+    }
+    return reviewRoundLimitReached({ round, baseMaxRounds: maxRounds, hardCapRounds, findingsByRound });
+  };
 
   let startRound = 1;
   let currentHeadSha = params.headSha;
@@ -2932,7 +2970,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
       // A newer commit (e.g., a post-CI fix) or advanced merge-base supersedes an earlier approval:
       // start a fresh review round within maxRounds.
       const lastRoundNum = lastRoundAfterApproved?.round ?? existingLoop.approved.round;
-      if (lastRoundNum >= maxRounds) {
+      if (limitReached(lastRoundNum)) {
         return recordStageStop(
           journalPath,
           params.runId,
@@ -2949,7 +2987,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
     } else {
 
     const maxedOutRound = existingLoop.rounds.find((r) => {
-      if (r.round < maxRounds || r.status !== "completed" || r.verdict !== "CHANGES") return false;
+      if (r.status !== "completed" || r.verdict !== "CHANGES" || !limitReached(r.round)) return false;
       const prior = priorSettledDismissalsForRound(replayed, r.round, r.startedSeq, params.lock);
       const { activeFindings } = filterSettledDismissals(
         r.findings ?? [],
@@ -3018,7 +3056,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
           ((params.headSha !== lastRound.headSha && !isEarlierRoundHead) ||
             (Boolean(lastRound.baseSha) && lastRound.baseSha !== params.baseSha)));
       if (advancedPastLastRound) {
-        if (lastRound.round >= maxRounds) {
+        if (limitReached(lastRound.round)) {
           return recordStageStop(
             journalPath,
             params.runId,
@@ -3045,7 +3083,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
           replayed?.decisionsMade,
         );
       } else if (lastRound.fix?.proofPassed || (lastRound.fix && !lastRound.fix.proofPassed && resumedReviewAfterLastRound)) {
-        if (lastRound.round >= maxRounds) {
+        if (limitReached(lastRound.round)) {
           return recordStageStop(
             journalPath,
             params.runId,
@@ -3071,7 +3109,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
     }
   }
 
-  for (let round = startRound; round <= maxRounds; round += 1) {
+  for (let round = startRound; round <= hardCapRounds; round += 1) {
     const activeResume = resumingRound && resumingRound.round === round ? resumingRound : undefined;
     resumingRound = undefined;
     let roundStartedSeq: number | undefined = activeResume?.startedSeq;
@@ -3170,6 +3208,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
             payload: {
               round,
               maxRounds,
+              hardCapRounds,
               baseSha: params.baseSha,
               headSha: currentHeadSha,
               briefId: brief.briefId,
@@ -3399,8 +3438,8 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
         ? buildGeneralRuleBuilderInstruction(categoryPolicy.newlyTriggered.map((t) => t.category))
         : undefined;
 
-    // Hard round limit enforced by code: never launch round maxRounds + 1.
-    if (round >= maxRounds) {
+    // Round limit enforced by code from the journal (R-P24 progress rule, hard cap).
+    if (limitReached(round)) {
       return recordStageStop(
         journalPath,
         params.runId,
@@ -3711,6 +3750,13 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
     if (!params.onFix) {
       throw new Error(`Review round ${round} requires fixes, but no onFix handler was provided.`);
     }
+    const earlierFindings = (replayJournalIfPresent(journalPath)?.reviewLoop?.rounds ?? [])
+      .filter((r) => r.round < round && r.status === "completed")
+      .flatMap((r) =>
+        (r.findings ?? [])
+          .filter((f) => f.in_scope !== false && f.severity !== "nit")
+          .map((finding) => ({ round: r.round, finding })),
+      );
     const fixResult = await params.onFix({
       runId: params.runId,
       round,
@@ -3718,6 +3764,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
       headSha: currentHeadSha,
       reviewOutput: activeReviewOutput,
       responses,
+      ...(earlierFindings.length > 0 ? { earlierFindings } : {}),
       ...(disputeResolution ? { disputeResolution } : {}),
       ...(effectiveGeneralRuleInstruction ? { generalRuleInstruction: effectiveGeneralRuleInstruction } : {}),
     });
@@ -3789,12 +3836,12 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
     latestFixContext = persistedReviewContext;
   }
 
-  // Defensive fallback — unreachable because round >= maxRounds stops inside the loop.
+  // Defensive fallback — unreachable because the round limit stops inside the loop.
   return recordStageStop(
     journalPath,
     params.runId,
     "review_round_limit_reached",
-    maxRounds,
+    hardCapRounds,
     currentHeadSha,
     [],
     undefined,
