@@ -3,10 +3,12 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { verifyBriefIntegrity } from "./brief.ts";
 import {
-  appendJournalEntry,
+  appendJournalEvent,
   assertStateDirOutsideRepo,
   canonicalizePath,
+  type CheckerJournalEventType,
   type CheckerRunRecord,
+  type JournalEventPayloadMap,
   parseJournalFile,
   repairJournalTail,
   replayJournal,
@@ -376,34 +378,16 @@ export function createIsolatedCheckout(
   }
 }
 
-type CheckerJournalEvent =
-  | "checker_prepared"
-  | "checker_started"
-  | "checker_progress"
-  | "checker_completed"
-  | "checker_failed"
-  | "checker_capped"
-  | "checker_no_output_repair_requested"
-  | "checker_no_output"
-  | "checker_cleaned_up"
-  | "checker_cleanup_deferred";
+type CheckerJournalEvent = CheckerJournalEventType;
 
-function appendNextCheckerJournal(
+function appendNextCheckerJournal<T extends CheckerJournalEvent>(
   journalPath: string,
   runId: string,
-  type: CheckerJournalEvent,
+  type: T,
   transitionId: string,
-  payload: Readonly<Record<string, unknown>>,
+  payload: JournalEventPayloadMap[T],
 ): void {
-  let nextSeq = 1;
-  if (existsSync(journalPath)) {
-    repairJournalTail(journalPath);
-    const parsed = parseJournalFile(journalPath);
-    nextSeq = (parsed.entries.at(-1)?.seq ?? 0) + 1;
-  }
-  appendJournalEntry(journalPath, {
-    seq: nextSeq,
-    ts: new Date().toISOString(),
+  appendJournalEvent(journalPath, {
     runId,
     type,
     stage: "checker",
@@ -1733,20 +1717,12 @@ async function requestAndConfirmInterrupt(
   };
 }
 
-function safeAppendCheckerJournal(
+function safeAppendCheckerJournal<T extends CheckerJournalEvent>(
   journalPath: string,
   runId: string,
-  type:
-    | "checker_prepared"
-    | "checker_started"
-    | "checker_progress"
-    | "checker_completed"
-    | "checker_failed"
-    | "checker_capped"
-    | "checker_cleaned_up"
-    | "checker_cleanup_deferred",
+  type: T,
   clientRequestId: string,
-  payload: Record<string, unknown>,
+  payload: JournalEventPayloadMap[T],
 ): { readonly ok: boolean; readonly error?: string } {
   try {
     appendNextCheckerJournal(journalPath, runId, type, clientRequestId, payload);

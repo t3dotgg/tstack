@@ -37,7 +37,7 @@ import {
   verifyRunnerShimOnCommit,
 } from "./grader.ts";
 import {
-  appendNextJournalEntry,
+  appendJournalEvent,
   applyCategoryGeneralRulePolicy,
   type ArbiterRulingRecord,
   computeCategoryStateBeforeSeq,
@@ -1499,7 +1499,7 @@ export async function resolveOracleDisagreementsWithArbiter(
   }
   const written = writeOracleResolutionsFile(params.oraclesDir, resolutions);
 
-  appendNextJournalEntry(params.journalPath, {
+  appendJournalEvent(params.journalPath, {
     runId: params.runId,
     type: "oracle_disagreements_resolved",
     stage: params.journalStage,
@@ -1715,7 +1715,7 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
   // Unanimous no_contract -> skip answer key with recorded rationale from both writers.
   if (initialDecision === "skipped_no_contract") {
     const skipReason = formatUnanimousNoContractReason(keyWriterA, keyWriterB);
-    appendNextJournalEntry(journalPath, {
+    appendJournalEvent(journalPath, {
       runId: params.runId,
       type: "key_stage_decided",
       stage: "key",
@@ -1744,7 +1744,7 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
 
   // Legacy pre-Fix-A contract flow where both writers directly returned oracle_command without structured entry_point.
   if (initialDecision === "contract_required" && !keyWriterA.entryPoint && !keyWriterB.entryPoint) {
-    appendNextJournalEntry(journalPath, {
+    appendJournalEvent(journalPath, {
       runId: params.runId,
       type: "key_stage_decided",
       stage: "key",
@@ -1892,7 +1892,7 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
     const arbOut = validateArb(arbChecked.output);
     if (arbOut.ruling === "no_contract") {
       const skipReason = `Third-family arbiter (${arbChecked.model}) resolved contract/no-contract split as no_contract: ${arbOut.reason}`;
-      appendNextJournalEntry(journalPath, {
+      appendJournalEvent(journalPath, {
         runId: params.runId,
         type: "key_stage_decided",
         stage: "key",
@@ -1920,7 +1920,7 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
       );
     }
     if (arbOut.ruling === "ambiguous") {
-      appendNextJournalEntry(journalPath, {
+      appendJournalEvent(journalPath, {
         runId: params.runId,
         type: "key_stage_decided",
         stage: "key",
@@ -2015,7 +2015,7 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
   const briefSuffix = attempt > 1 ? `-r${attempt}` : "";
 
   const stopKeyProtocolFailed = (reason: string): RunKeyStageResult => {
-    appendNextJournalEntry(journalPath, {
+    appendJournalEvent(journalPath, {
       runId: params.runId,
       type: "key_stage_decided",
       stage: "key",
@@ -2042,7 +2042,7 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
   };
 
   const stopKeyOracleAmbiguous = (reason: string, disagreementIds: ReadonlyArray<string>): RunKeyStageResult => {
-    appendNextJournalEntry(journalPath, {
+    appendJournalEvent(journalPath, {
       runId: params.runId,
       type: "key_stage_decided",
       stage: "key",
@@ -2555,7 +2555,7 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
     ...(arbitrationReason ? { arbitrationReason } : {}),
   };
 
-  appendNextJournalEntry(journalPath, {
+  appendJournalEvent(journalPath, {
     runId: params.runId,
     type: "key_stage_decided",
     stage: "key",
@@ -2674,7 +2674,7 @@ function recordStageStop(
   details?: Readonly<Record<string, unknown>>,
   decisionsMade?: ReadonlyArray<RecordedDecisionRecord>,
 ): RunReviewLoopResult {
-  appendNextJournalEntry(journalPath, {
+  appendJournalEvent(journalPath, {
     runId,
     type: "stage_stopped",
     stage: "review",
@@ -2941,7 +2941,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
           ? parseJournalFile(journalPath).entries.find((e) => e.seq === approvedRound.completedSeq)
           : undefined;
       const storedRawFindings =
-        storedCompletedEntry && Array.isArray(storedCompletedEntry.payload.findings)
+        storedCompletedEntry?.type === "review_round_completed" && Array.isArray(storedCompletedEntry.payload.findings)
           ? (storedCompletedEntry.payload.findings as ReadonlyArray<unknown>)
           : undefined;
       const eligibleApproveItems = storedRawFindings
@@ -3221,7 +3221,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
         });
 
         if (!activeResume) {
-          const startedEntry = appendNextJournalEntry(journalPath, {
+          const startedEntry = appendJournalEvent(journalPath, {
             runId: params.runId,
             type: "review_round_started",
             stage: "review",
@@ -3274,7 +3274,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
       reviewOutput = checked.output;
       briefSha256 = briefRef.briefSha256;
 
-      const completedEntry = appendNextJournalEntry(journalPath, {
+      const completedEntry = appendJournalEvent(journalPath, {
         runId: params.runId,
         type: "review_round_completed",
         stage: "review",
@@ -3332,7 +3332,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
       currentAnchorCtx,
     );
     if (unsettledFindings.length === 0) {
-      appendNextJournalEntry(journalPath, {
+      appendJournalEvent(journalPath, {
         runId: params.runId,
         type: "review_loop_approved",
         stage: "review",
@@ -3377,7 +3377,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
     for (const trig of categoryPolicy.newlyTriggered) {
       const tid = `${params.runId}:category-rule:${trig.category}`;
       if (!existingTransitions.has(tid)) {
-        appendNextJournalEntry(journalPath, {
+        appendJournalEvent(journalPath, {
           runId: params.runId,
           type: "category_general_rule_triggered",
           stage: "review",
@@ -3395,7 +3395,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
     for (const dg of categoryPolicy.downgraded) {
       const tid = `${params.runId}:review:round-${round}:downgrade:${dg.findingId}`;
       if (!existingTransitions.has(tid)) {
-        appendNextJournalEntry(journalPath, {
+        appendJournalEvent(journalPath, {
           runId: params.runId,
           type: "finding_category_downgraded",
           stage: "review",
@@ -3427,7 +3427,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
       categoryPolicy.newlyTriggered.length === 0 &&
       activeFindings.every((f) => f.severity === "nit")
     ) {
-      appendNextJournalEntry(journalPath, {
+      appendJournalEvent(journalPath, {
         runId: params.runId,
         type: "review_loop_approved",
         stage: "review",
@@ -3509,7 +3509,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
         } else {
           const attempt = (activeResume?.builderReplyAttemptCount ?? 0) + 1;
           const clientRequestId = `fullsend:${params.runId}:builder-reply:round-${round}:${currentHeadSha}:attempt-${attempt}`;
-          appendNextJournalEntry(journalPath, {
+          appendJournalEvent(journalPath, {
             runId: params.runId,
             type: "builder_reply_requested",
             stage: "review",
@@ -3540,7 +3540,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
           });
         } catch (err) {
           if (err instanceof BuilderReplyTerminalError) {
-            appendNextJournalEntry(journalPath, {
+            appendJournalEvent(journalPath, {
               runId: params.runId,
               type: "builder_reply_rejected",
               stage: "review",
@@ -3568,7 +3568,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
         validatedReply = validateBuilderReply(rawReply, activeFindings);
       } catch (err) {
         if (err instanceof BuilderReplyValidationError && pendingAttempt) {
-          appendNextJournalEntry(journalPath, {
+          appendJournalEvent(journalPath, {
             runId: params.runId,
             type: "builder_reply_rejected",
             stage: "review",
@@ -3604,7 +3604,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
             currentHeadSha,
           );
           if (pendingAttempt) {
-            appendNextJournalEntry(journalPath, {
+            appendJournalEvent(journalPath, {
               runId: params.runId,
               type: "builder_reply_rejected",
               stage: "review",
@@ -3624,7 +3624,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
 
       responses = validatedReply.responses;
 
-      appendNextJournalEntry(journalPath, {
+      appendJournalEvent(journalPath, {
         runId: params.runId,
         type: "builder_reply_recorded",
         stage: "review",
@@ -3787,7 +3787,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
         typeof fixResult?.failureReason === "string" && fixResult.failureReason.trim().length > 0
           ? fixResult.failureReason.trim()
           : "fix proof failed";
-      appendNextJournalEntry(journalPath, {
+      appendJournalEvent(journalPath, {
         runId: params.runId,
         type: "fix_completed",
         stage: "review",
@@ -3834,7 +3834,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
     };
     const persistedReviewContext = toPersistedReviewContext(nextFixContext);
 
-    appendNextJournalEntry(journalPath, {
+    appendJournalEvent(journalPath, {
       runId: params.runId,
       type: "fix_completed",
       stage: "review",

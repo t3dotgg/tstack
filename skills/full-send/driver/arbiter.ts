@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { assembleBrief, verifyBriefIntegrity } from "./brief.ts";
 import { runChecker } from "./checker.ts";
 import {
-  appendNextJournalEntry,
+  appendJournalEvent,
   applyCategoryGeneralRulePolicy,
   type ArbiterRulingRecord,
   type CheckerRunRecord,
@@ -675,7 +675,7 @@ export async function runArbiter(params: RunArbiterParams): Promise<RunArbiterRe
   });
 
   const evaluated = evaluateArbiterRuling(checked.output, families);
-  const rulingEntry = appendNextJournalEntry(journalPath, {
+  const rulingEntry = appendJournalEvent(journalPath, {
     runId: params.runId,
     type: "arbiter_ruling_recorded",
     stage: "arbiter",
@@ -756,7 +756,7 @@ function recordAmbiguityDecision(
   evaluated: Extract<EvaluatedArbiterOutcome, { readonly recordDecision: true }>,
 ): RecordedDecisionRecord {
   const agreesWith: "builder" | "reviewer" = evaluated.outcome === "decided_for_builder" ? "builder" : "reviewer";
-  const entry = appendNextJournalEntry(journalPath, {
+  const entry = appendJournalEvent(journalPath, {
     runId,
     type: "decision_recorded",
     stage: "arbiter",
@@ -993,7 +993,7 @@ export async function resolveDisputesWithArbiter(params: ResolveDisputesParams):
         newlyTriggeredCategories.add(trig.category);
         const tid = `${params.runId}:category-rule:${trig.category}`;
         if (!existingTids.has(tid)) {
-          appendNextJournalEntry(journalPath, {
+          appendJournalEvent(journalPath, {
             runId: params.runId,
             type: "category_general_rule_triggered",
             stage: "arbiter",
@@ -1012,7 +1012,7 @@ export async function resolveDisputesWithArbiter(params: ResolveDisputesParams):
         downgradedByCategory = true;
         const tid = `${params.runId}:arbiter:round-${params.round}:downgrade:${dg.findingId}`;
         if (!existingTids.has(tid)) {
-          appendNextJournalEntry(journalPath, {
+          appendJournalEvent(journalPath, {
             runId: params.runId,
             type: "finding_category_downgraded",
             stage: "arbiter",

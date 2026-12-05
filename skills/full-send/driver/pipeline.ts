@@ -46,11 +46,12 @@ import {
 } from "./issue.ts";
 import {
   acquireRunLock,
-  appendNextJournalEntry,
+  appendJournalEvent,
   applyCategoryGeneralRulePolicy,
   computeCategoryStateBeforeSeq,
   type GradeConfigRecord,
   type IntegrityRunRecord,
+  type JournalEventPayloadMap,
   type JournalEventType,
   type JournalStage,
   type LockedKeySpecRecord,
@@ -64,6 +65,7 @@ import {
   resolveGitTopLevel,
   resolveRunPaths,
   resolveStateDir,
+  type RunStoppedPayload,
   sha256Bytes,
   type SweepConfigRecord,
   writeFileAtomic,
@@ -1885,7 +1887,12 @@ function syncResumeTokenMetadata(
   state: ReplayedRunState,
   nowMs: number,
   warnWindowMs: number,
-  append: (type: JournalEventType, stage: JournalStage, transitionId: string, payload: Record<string, unknown>) => void,
+  append: <T extends JournalEventType>(
+    type: T,
+    stage: JournalStage,
+    transitionId: string,
+    payload: JournalEventPayloadMap[T],
+  ) => void,
   stage: JournalStage,
 ): void {
   if (!claims) return;
@@ -2154,7 +2161,7 @@ function applyStopResumptionInLock(
   }
 
   const answerSha256 = input?.answer ? sha256Bytes(Buffer.from(input.answer, "utf8")) : undefined;
-  appendNextJournalEntry(journalPath, {
+  appendJournalEvent(journalPath, {
     runId,
     type: "stop_resumed",
     stage,
@@ -2361,7 +2368,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       }
       if (replay.state.reportEmitted?.status !== "completed") {
         const finalReport = buildRunReportFromState(replay.state, runPaths.runDir);
-        appendNextJournalEntry(runPaths.journalPath, {
+        appendJournalEvent(runPaths.journalPath, {
           runId,
           type: "report_emitted",
           stage: "report",
@@ -2412,13 +2419,13 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       }
     };
 
-    const append = (
-      type: JournalEventType,
+    const append = <T extends JournalEventType>(
+      type: T,
       stage: JournalStage,
       transitionId: string,
-      payload: Record<string, unknown>,
+      payload: JournalEventPayloadMap[T],
     ): void => {
-      appendNextJournalEntry(runPaths.journalPath, {
+      appendJournalEvent(runPaths.journalPath, {
         runId,
         type,
         stage,
@@ -2440,7 +2447,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       stage: JournalStage,
       stopReason: string,
       question: string,
-      extra: Record<string, unknown> = {},
+      extra: Partial<Omit<RunStoppedPayload, "stopReason" | "question">> = {},
     ): ReplayedRunState => {
       const current = replayJournal(runPaths.journalPath).state;
       append("run_stopped", stage, `${runId}:${stage}:stopped:${stopReason}`, {
