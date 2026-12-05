@@ -1,0 +1,921 @@
+{
+  "schemaVersion": 1,
+  "tool": "orchestrator_capabilities",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "environmentId": {
+        "type": "string"
+      },
+      "search": {
+        "type": "string"
+      }
+    }
+  },
+  "outputSchema": {
+    "type": "object",
+    "properties": {
+      "parentThreadId": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "inheritedProviderInstanceId": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "inheritedModel": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "inheritedOptions": {
+        "anyOf": [
+          {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "value": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "boolean"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "id",
+                "value"
+              ],
+              "additionalProperties": true
+            }
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "runtimeMode": {
+        "type": "string",
+        "enum": [
+          "approval-required",
+          "auto-accept-edits",
+          "auto",
+          "full-access"
+        ]
+      },
+      "interactionMode": {
+        "type": "string",
+        "enum": [
+          "default",
+          "plan"
+        ]
+      },
+      "providers": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "providerInstanceId": {
+              "type": "string"
+            },
+            "driverKind": {
+              "type": "string"
+            },
+            "displayName": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "models": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "label": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "options": {
+                    "anyOf": [
+                      {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "id": {
+                              "type": "string"
+                            },
+                            "values": {
+                              "type": "array",
+                              "items": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "boolean"
+                                  }
+                                ]
+                              }
+                            },
+                            "default": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "boolean"
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ]
+                            }
+                          },
+                          "required": [
+                            "id",
+                            "values"
+                          ],
+                          "additionalProperties": true
+                        }
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "id"
+                ],
+                "additionalProperties": true
+              }
+            },
+            "omittedModels": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "runtimeModes": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "enum": [
+                      "approval-required",
+                      "auto-accept-edits",
+                      "auto",
+                      "full-access"
+                    ]
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "canRunChildTask": {
+              "type": "boolean"
+            },
+            "canRunCrossProviderChildTask": {
+              "type": "boolean"
+            },
+            "constraints": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "required": [
+            "providerInstanceId",
+            "driverKind",
+            "displayName",
+            "models",
+            "canRunChildTask",
+            "canRunCrossProviderChildTask",
+            "constraints"
+          ],
+          "additionalProperties": true
+        }
+      },
+      "features": {
+        "type": "object",
+        "properties": {
+          "appOwnedSubagents": {
+            "type": "boolean"
+          },
+          "asyncPolling": {
+            "type": "boolean"
+          },
+          "cancellation": {
+            "type": "boolean"
+          },
+          "batchThreadCreation": {
+            "type": "boolean"
+          },
+          "threadManagement": {
+            "type": "boolean"
+          },
+          "incrementalThreadRead": {
+            "type": "boolean"
+          },
+          "scheduledTasks": {
+            "type": "boolean"
+          },
+          "maxBatchThreads": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "string",
+                "enum": [
+                  "Infinity",
+                  "-Infinity",
+                  "NaN"
+                ]
+              }
+            ]
+          }
+        },
+        "required": [
+          "appOwnedSubagents",
+          "asyncPolling",
+          "cancellation",
+          "batchThreadCreation",
+          "threadManagement",
+          "incrementalThreadRead",
+          "scheduledTasks",
+          "maxBatchThreads"
+        ],
+        "additionalProperties": true
+      }
+    },
+    "required": [
+      "parentThreadId",
+      "inheritedProviderInstanceId",
+      "inheritedModel",
+      "runtimeMode",
+      "interactionMode",
+      "providers",
+      "features"
+    ],
+    "additionalProperties": true
+  },
+  "exchanges": [
+    {
+      "name": "default",
+      "description": "Live orchestrator_capabilities discovery response",
+      "source": "wire",
+      "responseKind": "result",
+      "request": {
+        "method": "tools/call",
+        "params": {
+          "name": "orchestrator_capabilities",
+          "arguments": {}
+        }
+      },
+      "response": {
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"parentThreadId\":null,\"inheritedProviderInstanceId\":null,\"inheritedModel\":null,\"inheritedOptions\":[],\"runtimeMode\":\"full-access\",\"interactionMode\":\"default\",\"providers\":[{\"providerInstanceId\":\"codex\",\"driverKind\":\"codex\",\"displayName\":\"Codex\",\"models\":[{\"id\":\"gpt-6.2-sol\",\"options\":[{\"id\":\"reasoningEffort\",\"values\":[\"low\",\"medium\",\"high\",\"xhigh\",\"max\",\"ultra\"],\"default\":\"low\"},{\"id\":\"serviceTier\",\"values\":[\"default\",\"priority\"],\"default\":\"default\"},{\"id\":\"cyberAccessProgram\",\"values\":[\"standard\"],\"default\":\"standard\"}]},{\"id\":\"gpt-6.2-astra\",\"options\":[{\"id\":\"reasoningEffort\",\"values\":[\"low\",\"medium\",\"high\",\"xhigh\",\"max\",\"ultra\"],\"default\":\"low\"},{\"id\":\"serviceTier\",\"values\":[\"default\",\"priority\"],\"default\":\"default\"},{\"id\":\"cyberAccessProgram\",\"values\":[\"standard\"],\"default\":\"standard\"}]},{\"id\":\"gpt-6.1-terra\",\"label\":\"GPT-6.1 Terra\",\"options\":[{\"id\":\"reasoningEffort\",\"values\":[\"low\",\"medium\",\"high\",\"xhigh\",\"max\",\"ultra\"],\"default\":\"low\"},{\"id\":\"serviceTier\",\"values\":[\"default\",\"priority\"],\"default\":\"default\"},{\"id\":\"cyberAccessProgram\",\"values\":[\"standard\"],\"default\":\"standard\"}]},{\"id\":\"gpt-6.1-sol\",\"options\":[{\"id\":\"reasoningEffort\",\"values\":[\"low\",\"medium\",\"high\",\"xhigh\",\"max\",\"ultra\"],\"default\":\"low\"},{\"id\":\"serviceTier\",\"values\":[\"default\",\"priority\"],\"default\":\"default\"},{\"id\":\"cyberAccessProgram\",\"values\":[\"standard\"],\"default\":\"standard\"}]},{\"id\":\"gpt-6-astra\",\"options\":[{\"id\":\"reasoningEffort\",\"values\":[\"low\",\"medium\",\"high\",\"xhigh\",\"max\",\"ultra\"],\"default\":\"medium\"},{\"id\":\"serviceTier\",\"values\":[\"default\",\"priority\"],\"default\":\"default\"},{\"id\":\"cyberAccessProgram\",\"values\":[\"standard\"],\"default\":\"standard\"}]},{\"id\":\"gpt-6-luna\",\"options\":[{\"id\":\"reasoningEffort\",\"values\":[\"low\",\"medium\",\"high\",\"xhigh\",\"max\"],\"default\":\"medium\"},{\"id\":\"serviceTier\",\"values\":[\"default\",\"priority\"],\"default\":\"default\"},{\"id\":\"cyberAccessProgram\",\"values\":[\"standard\"],\"default\":\"standard\"}]}],\"omittedModels\":2,\"canRunChildTask\":true,\"canRunCrossProviderChildTask\":true,\"constraints\":[]},{\"providerInstanceId\":\"claudeAgent\",\"driverKind\":\"claudeAgent\",\"displayName\":\"Claude\",\"models\":[{\"id\":\"claude-opus-5-5\",\"label\":\"Claude Opus 5.5\",\"options\":[{\"id\":\"effort\",\"values\":[\"low\",\"medium\",\"high\",\"xhigh\",\"max\",\"ultrathink\"],\"default\":\"medium\"},{\"id\":\"ultracode\",\"values\":[false,true]},{\"id\":\"fastMode\",\"values\":[false,true]}]},{\"id\":\"claude-sonnet-5-5\",\"label\":\"Claude Sonnet 5.5\",\"options\":[{\"id\":\"effort\",\"values\":[\"low\",\"medium\",\"high\",\"xhigh\",\"max\",\"ultrathink\"],\"default\":\"high\"},{\"id\":\"ultracode\",\"values\":[false,true]}]},{\"id\":\"claude-fable-5-2\",\"label\":\"Claude Fable 5.2\",\"options\":[{\"id\":\"effort\",\"values\":[\"low\",\"medium\",\"high\",\"xhigh\",\"max\",\"ultrathink\"],\"default\":\"medium\"},{\"id\":\"ultracode\",\"values\":[false,true]},{\"id\":\"fastMode\",\"values\":[false,true]}]},{\"id\":\"claude-haiku-5-5\",\"label\":\"Claude Haiku 5.5\",\"options\":[{\"id\":\"effort\",\"values\":[\"low\",\"medium\",\"high\",\"xhigh\",\"max\",\"ultrathink\"],\"default\":\"medium\"},{\"id\":\"ultracode\",\"values\":[false,true]}]}],\"omittedModels\":10,\"canRunChildTask\":true,\"canRunCrossProviderChildTask\":true,\"constraints\":[]},{\"providerInstanceId\":\"cursor\",\"driverKind\":\"cursor\",\"displayName\":\"Cursor\",\"models\":[],\"canRunChildTask\":false,\"canRunCrossProviderChildTask\":false,\"constraints\":[\"Provider instance is disabled.\"]},{\"providerInstanceId\":\"grok\",\"driverKind\":\"grok\",\"displayName\":\"Grok\",\"models\":[{\"id\":\"grok-build\",\"label\":\"Grok Build\"}],\"runtimeModes\":[\"approval-required\",\"auto\",\"full-access\"],\"canRunChildTask\":false,\"canRunCrossProviderChildTask\":false,\"constraints\":[\"Provider instance is disabled.\"]},{\"providerInstanceId\":\"opencode\",\"driverKind\":\"opencode\",\"displayName\":\"OpenCode\",\"models\":[],\"canRunChildTask\":false,\"canRunCrossProviderChildTask\":false,\"constraints\":[\"Provider instance is disabled.\"]},{\"providerInstanceId\":\"antigravity\",\"driverKind\":\"antigravity\",\"displayName\":\"Antigravity\",\"models\":[{\"id\":\"gemini-4-neon\",\"label\":\"Gemini 4 Neon\",\"options\":[{\"id\":\"thought_level\",\"values\":[\"low\",\"medium\",\"high\",\"xhigh\"],\"default\":\"high\"}]},{\"id\":\"gemini-4-carbon\",\"label\":\"Gemini 4 Carbon\",\"options\":[{\"id\":\"thought_level\",\"values\":[\"low\",\"medium\",\"high\"],\"default\":\"high\"}]},{\"id\":\"gemini-4-hydrogen\",\"label\":\"Gemini 4 Hydrogen\",\"options\":[{\"id\":\"thought_level\",\"values\":[\"low\",\"medium\",\"high\",\"xhigh\"],\"default\":\"high\"}]},{\"id\":\"gemini-pro-orchestrator-neon\",\"label\":\"Orchestrator (Neon)\"},{\"id\":\"gemini-pro-orchestrator\",\"label\":\"Orchestrator (Carbon)\"},{\"id\":\"gemini-pro-orchestrator-argon\",\"label\":\"Orchestrator (Argon)\"},{\"id\":\"claude-opus-5-5\",\"label\":\"Claude Opus 5.5\",\"options\":[{\"id\":\"thought_level\",\"values\":[\"low\",\"medium\",\"high\"],\"default\":\"medium\"}]},{\"id\":\"claude-sonnet-5-5\",\"label\":\"Claude Sonnet 5.5\",\"options\":[{\"id\":\"thought_level\",\"values\":[\"low\",\"medium\",\"high\"],\"default\":\"medium\"}]}],\"runtimeModes\":[\"approval-required\",\"auto-accept-edits\",\"auto\",\"full-access\"],\"canRunChildTask\":true,\"canRunCrossProviderChildTask\":true,\"constraints\":[]},{\"providerInstanceId\":\"fx\",\"driverKind\":\"fx\",\"displayName\":\"fx\",\"models\":[{\"id\":\"default\",\"options\":[{\"id\":\"effort\",\"values\":[\"auto\",\"low\",\"medium\",\"high\",\"xhigh\",\"max\"],\"default\":\"medium\"}]}],\"runtimeModes\":[\"approval-required\",\"auto\"],\"canRunChildTask\":false,\"canRunCrossProviderChildTask\":false,\"constraints\":[\"Provider instance is disabled.\"]},{\"providerInstanceId\":\"kiro\",\"driverKind\":\"kiro\",\"displayName\":\"Kiro\",\"models\":[{\"id\":\"default\",\"label\":\"Kiro default\"}],\"runtimeModes\":[\"approval-required\",\"full-access\"],\"canRunChildTask\":false,\"canRunCrossProviderChildTask\":false,\"constraints\":[\"Provider instance is disabled.\"]},{\"providerInstanceId\":\"muse\",\"driverKind\":\"muse\",\"displayName\":\"Muse Code\",\"models\":[],\"runtimeModes\":[\"approval-required\",\"full-access\"],\"canRunChildTask\":false,\"canRunCrossProviderChildTask\":false,\"constraints\":[\"Provider instance is disabled.\"]},{\"providerInstanceId\":\"pi\",\"driverKind\":\"pi\",\"displayName\":\"Pi\",\"models\":[{\"id\":\"default\",\"label\":\"Pi default\"}],\"runtimeModes\":[\"approval-required\",\"auto-accept-edits\",\"full-access\"],\"canRunChildTask\":false,\"canRunCrossProviderChildTask\":false,\"constraints\":[\"Provider instance is disabled.\"]}],\"features\":{\"appOwnedSubagents\":true,\"asyncPolling\":true,\"cancellation\":true,\"batchThreadCreation\":true,\"threadManagement\":true,\"incrementalThreadRead\":true,\"scheduledTasks\":true,\"maxBatchThreads\":20}}"
+          }
+        ],
+        "structuredContent": {
+          "parentThreadId": null,
+          "inheritedProviderInstanceId": null,
+          "inheritedModel": null,
+          "inheritedOptions": [],
+          "runtimeMode": "full-access",
+          "interactionMode": "default",
+          "providers": [
+            {
+              "providerInstanceId": "codex",
+              "driverKind": "codex",
+              "displayName": "Codex",
+              "models": [
+                {
+                  "id": "gpt-6.2-sol",
+                  "options": [
+                    {
+                      "id": "reasoningEffort",
+                      "values": [
+                        "low",
+                        "medium",
+                        "high",
+                        "xhigh",
+                        "max",
+                        "ultra"
+                      ],
+                      "default": "low"
+                    },
+                    {
+                      "id": "serviceTier",
+                      "values": [
+                        "default",
+                        "priority"
+                      ],
+                      "default": "default"
+                    },
+                    {
+                      "id": "cyberAccessProgram",
+                      "values": [
+                        "standard"
+                      ],
+                      "default": "standard"
+                    }
+                  ]
+                },
+                {
+                  "id": "gpt-6.2-astra",
+                  "options": [
+                    {
+                      "id": "reasoningEffort",
+                      "values": [
+                        "low",
+                        "medium",
+                        "high",
+                        "xhigh",
+                        "max",
+                        "ultra"
+                      ],
+                      "default": "low"
+                    },
+                    {
+                      "id": "serviceTier",
+                      "values": [
+                        "default",
+                        "priority"
+                      ],
+                      "default": "default"
+                    },
+                    {
+                      "id": "cyberAccessProgram",
+                      "values": [
+                        "standard"
+                      ],
+                      "default": "standard"
+                    }
+                  ]
+                },
+                {
+                  "id": "gpt-6.1-terra",
+                  "label": "GPT-6.1 Terra",
+                  "options": [
+                    {
+                      "id": "reasoningEffort",
+                      "values": [
+                        "low",
+                        "medium",
+                        "high",
+                        "xhigh",
+                        "max",
+                        "ultra"
+                      ],
+                      "default": "low"
+                    },
+                    {
+                      "id": "serviceTier",
+                      "values": [
+                        "default",
+                        "priority"
+                      ],
+                      "default": "default"
+                    },
+                    {
+                      "id": "cyberAccessProgram",
+                      "values": [
+                        "standard"
+                      ],
+                      "default": "standard"
+                    }
+                  ]
+                },
+                {
+                  "id": "gpt-6.1-sol",
+                  "options": [
+                    {
+                      "id": "reasoningEffort",
+                      "values": [
+                        "low",
+                        "medium",
+                        "high",
+                        "xhigh",
+                        "max",
+                        "ultra"
+                      ],
+                      "default": "low"
+                    },
+                    {
+                      "id": "serviceTier",
+                      "values": [
+                        "default",
+                        "priority"
+                      ],
+                      "default": "default"
+                    },
+                    {
+                      "id": "cyberAccessProgram",
+                      "values": [
+                        "standard"
+                      ],
+                      "default": "standard"
+                    }
+                  ]
+                },
+                {
+                  "id": "gpt-6-astra",
+                  "options": [
+                    {
+                      "id": "reasoningEffort",
+                      "values": [
+                        "low",
+                        "medium",
+                        "high",
+                        "xhigh",
+                        "max",
+                        "ultra"
+                      ],
+                      "default": "medium"
+                    },
+                    {
+                      "id": "serviceTier",
+                      "values": [
+                        "default",
+                        "priority"
+                      ],
+                      "default": "default"
+                    },
+                    {
+                      "id": "cyberAccessProgram",
+                      "values": [
+                        "standard"
+                      ],
+                      "default": "standard"
+                    }
+                  ]
+                },
+                {
+                  "id": "gpt-6-luna",
+                  "options": [
+                    {
+                      "id": "reasoningEffort",
+                      "values": [
+                        "low",
+                        "medium",
+                        "high",
+                        "xhigh",
+                        "max"
+                      ],
+                      "default": "medium"
+                    },
+                    {
+                      "id": "serviceTier",
+                      "values": [
+                        "default",
+                        "priority"
+                      ],
+                      "default": "default"
+                    },
+                    {
+                      "id": "cyberAccessProgram",
+                      "values": [
+                        "standard"
+                      ],
+                      "default": "standard"
+                    }
+                  ]
+                }
+              ],
+              "omittedModels": 2,
+              "canRunChildTask": true,
+              "canRunCrossProviderChildTask": true,
+              "constraints": []
+            },
+            {
+              "providerInstanceId": "claudeAgent",
+              "driverKind": "claudeAgent",
+              "displayName": "Claude",
+              "models": [
+                {
+                  "id": "claude-opus-5-5",
+                  "label": "Claude Opus 5.5",
+                  "options": [
+                    {
+                      "id": "effort",
+                      "values": [
+                        "low",
+                        "medium",
+                        "high",
+                        "xhigh",
+                        "max",
+                        "ultrathink"
+                      ],
+                      "default": "medium"
+                    },
+                    {
+                      "id": "ultracode",
+                      "values": [
+                        false,
+                        true
+                      ]
+                    },
+                    {
+                      "id": "fastMode",
+                      "values": [
+                        false,
+                        true
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "id": "claude-sonnet-5-5",
+                  "label": "Claude Sonnet 5.5",
+                  "options": [
+                    {
+                      "id": "effort",
+                      "values": [
+                        "low",
+                        "medium",
+                        "high",
+                        "xhigh",
+                        "max",
+                        "ultrathink"
+                      ],
+                      "default": "high"
+                    },
+                    {
+                      "id": "ultracode",
+                      "values": [
+                        false,
+                        true
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "id": "claude-fable-5-2",
+                  "label": "Claude Fable 5.2",
+                  "options": [
+                    {
+                      "id": "effort",
+                      "values": [
+                        "low",
+                        "medium",
+                        "high",
+                        "xhigh",
+                        "max",
+                        "ultrathink"
+                      ],
+                      "default": "medium"
+                    },
+                    {
+                      "id": "ultracode",
+                      "values": [
+                        false,
+                        true
+                      ]
+                    },
+                    {
+                      "id": "fastMode",
+                      "values": [
+                        false,
+                        true
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "id": "claude-haiku-5-5",
+                  "label": "Claude Haiku 5.5",
+                  "options": [
+                    {
+                      "id": "effort",
+                      "values": [
+                        "low",
+                        "medium",
+                        "high",
+                        "xhigh",
+                        "max",
+                        "ultrathink"
+                      ],
+                      "default": "medium"
+                    },
+                    {
+                      "id": "ultracode",
+                      "values": [
+                        false,
+                        true
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "omittedModels": 10,
+              "canRunChildTask": true,
+              "canRunCrossProviderChildTask": true,
+              "constraints": []
+            },
+            {
+              "providerInstanceId": "cursor",
+              "driverKind": "cursor",
+              "displayName": "Cursor",
+              "models": [],
+              "canRunChildTask": false,
+              "canRunCrossProviderChildTask": false,
+              "constraints": [
+                "Provider instance is disabled."
+              ]
+            },
+            {
+              "providerInstanceId": "grok",
+              "driverKind": "grok",
+              "displayName": "Grok",
+              "models": [
+                {
+                  "id": "grok-build",
+                  "label": "Grok Build"
+                }
+              ],
+              "runtimeModes": [
+                "approval-required",
+                "auto",
+                "full-access"
+              ],
+              "canRunChildTask": false,
+              "canRunCrossProviderChildTask": false,
+              "constraints": [
+                "Provider instance is disabled."
+              ]
+            },
+            {
+              "providerInstanceId": "opencode",
+              "driverKind": "opencode",
+              "displayName": "OpenCode",
+              "models": [],
+              "canRunChildTask": false,
+              "canRunCrossProviderChildTask": false,
+              "constraints": [
+                "Provider instance is disabled."
+              ]
+            },
+            {
+              "providerInstanceId": "antigravity",
+              "driverKind": "antigravity",
+              "displayName": "Antigravity",
+              "models": [
+                {
+                  "id": "gemini-4-neon",
+                  "label": "Gemini 4 Neon",
+                  "options": [
+                    {
+                      "id": "thought_level",
+                      "values": [
+                        "low",
+                        "medium",
+                        "high",
+                        "xhigh"
+                      ],
+                      "default": "high"
+                    }
+                  ]
+                },
+                {
+                  "id": "gemini-4-carbon",
+                  "label": "Gemini 4 Carbon",
+                  "options": [
+                    {
+                      "id": "thought_level",
+                      "values": [
+                        "low",
+                        "medium",
+                        "high"
+                      ],
+                      "default": "high"
+                    }
+                  ]
+                },
+                {
+                  "id": "gemini-4-hydrogen",
+                  "label": "Gemini 4 Hydrogen",
+                  "options": [
+                    {
+                      "id": "thought_level",
+                      "values": [
+                        "low",
+                        "medium",
+                        "high",
+                        "xhigh"
+                      ],
+                      "default": "high"
+                    }
+                  ]
+                },
+                {
+                  "id": "gemini-pro-orchestrator-neon",
+                  "label": "Orchestrator (Neon)"
+                },
+                {
+                  "id": "gemini-pro-orchestrator",
+                  "label": "Orchestrator (Carbon)"
+                },
+                {
+                  "id": "gemini-pro-orchestrator-argon",
+                  "label": "Orchestrator (Argon)"
+                },
+                {
+                  "id": "claude-opus-5-5",
+                  "label": "Claude Opus 5.5",
+                  "options": [
+                    {
+                      "id": "thought_level",
+                      "values": [
+                        "low",
+                        "medium",
+                        "high"
+                      ],
+                      "default": "medium"
+                    }
+                  ]
+                },
+                {
+                  "id": "claude-sonnet-5-5",
+                  "label": "Claude Sonnet 5.5",
+                  "options": [
+                    {
+                      "id": "thought_level",
+                      "values": [
+                        "low",
+                        "medium",
+                        "high"
+                      ],
+                      "default": "medium"
+                    }
+                  ]
+                }
+              ],
+              "runtimeModes": [
+                "approval-required",
+                "auto-accept-edits",
+                "auto",
+                "full-access"
+              ],
+              "canRunChildTask": true,
+              "canRunCrossProviderChildTask": true,
+              "constraints": []
+            },
+            {
+              "providerInstanceId": "fx",
+              "driverKind": "fx",
+              "displayName": "fx",
+              "models": [
+                {
+                  "id": "default",
+                  "options": [
+                    {
+                      "id": "effort",
+                      "values": [
+                        "auto",
+                        "low",
+                        "medium",
+                        "high",
+                        "xhigh",
+                        "max"
+                      ],
+                      "default": "medium"
+                    }
+                  ]
+                }
+              ],
+              "runtimeModes": [
+                "approval-required",
+                "auto"
+              ],
+              "canRunChildTask": false,
+              "canRunCrossProviderChildTask": false,
+              "constraints": [
+                "Provider instance is disabled."
+              ]
+            },
+            {
+              "providerInstanceId": "kiro",
+              "driverKind": "kiro",
+              "displayName": "Kiro",
+              "models": [
+                {
+                  "id": "default",
+                  "label": "Kiro default"
+                }
+              ],
+              "runtimeModes": [
+                "approval-required",
+                "full-access"
+              ],
+              "canRunChildTask": false,
+              "canRunCrossProviderChildTask": false,
+              "constraints": [
+                "Provider instance is disabled."
+              ]
+            },
+            {
+              "providerInstanceId": "muse",
+              "driverKind": "muse",
+              "displayName": "Muse Code",
+              "models": [],
+              "runtimeModes": [
+                "approval-required",
+                "full-access"
+              ],
+              "canRunChildTask": false,
+              "canRunCrossProviderChildTask": false,
+              "constraints": [
+                "Provider instance is disabled."
+              ]
+            },
+            {
+              "providerInstanceId": "pi",
+              "driverKind": "pi",
+              "displayName": "Pi",
+              "models": [
+                {
+                  "id": "default",
+                  "label": "Pi default"
+                }
+              ],
+              "runtimeModes": [
+                "approval-required",
+                "auto-accept-edits",
+                "full-access"
+              ],
+              "canRunChildTask": false,
+              "canRunCrossProviderChildTask": false,
+              "constraints": [
+                "Provider instance is disabled."
+              ]
+            }
+          ],
+          "features": {
+            "appOwnedSubagents": true,
+            "asyncPolling": true,
+            "cancellation": true,
+            "batchThreadCreation": true,
+            "threadManagement": true,
+            "incrementalThreadRead": true,
+            "scheduledTasks": true,
+            "maxBatchThreads": 20
+          }
+        },
+        "isError": false
+      }
+    }
+  ]
+}

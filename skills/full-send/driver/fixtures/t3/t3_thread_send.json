@@ -1,0 +1,204 @@
+{
+  "schemaVersion": 1,
+  "tool": "t3_thread_send",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "environmentId": {
+        "type": "string"
+      },
+      "threadId": {
+        "type": "string"
+      },
+      "message": {
+        "type": "string"
+      },
+      "mode": {
+        "type": "string",
+        "enum": [
+          "auto",
+          "queue",
+          "steer",
+          "restart"
+        ]
+      },
+      "freshContext": {
+        "type": "boolean",
+        "description": "Start a new provider session without the thread's earlier context, like /clear. Never steers."
+      },
+      "outputSchema": {
+        "type": "object",
+        "description": "JSON Schema for a result the turn must return as data, read back as `output` from `t3_thread_wait`. Never steers."
+      },
+      "clientRequestId": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "threadId",
+      "message"
+    ]
+  },
+  "outputSchema": {
+    "type": "object",
+    "properties": {
+      "threadId": {
+        "type": "string"
+      },
+      "link": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "messageId": {
+        "type": "string"
+      },
+      "runId": {
+        "type": "string"
+      },
+      "taskId": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "status": {
+        "type": "string",
+        "enum": [
+          "preparing",
+          "queued",
+          "starting",
+          "running",
+          "waiting",
+          "completed",
+          "interrupted",
+          "failed",
+          "cancelled",
+          "rolled_back"
+        ]
+      },
+      "delivery": {
+        "type": "string",
+        "enum": [
+          "started",
+          "queued",
+          "steered",
+          "restarted"
+        ]
+      }
+    },
+    "required": [
+      "threadId",
+      "messageId",
+      "runId",
+      "status",
+      "delivery"
+    ],
+    "additionalProperties": true
+  },
+  "exchanges": [
+    {
+      "name": "queue",
+      "description": "Queueing a follow-up turn returns threadId, link, messageId, runId, status, delivery",
+      "source": "wire",
+      "responseKind": "result",
+      "request": {
+        "method": "tools/call",
+        "params": {
+          "name": "t3_thread_send",
+          "arguments": {
+            "threadId": "mcp:launch:fixture-thread-2",
+            "mode": "queue",
+            "message": "Call t3_submit_output with {\"ok\":true}.",
+            "outputSchema": {
+              "type": "object",
+              "properties": {
+                "ok": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "ok"
+              ],
+              "additionalProperties": false
+            },
+            "clientRequestId": "fixture-send-1"
+          }
+        }
+      },
+      "response": {
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"threadId\":\"mcp:launch:fixture-thread-2\",\"link\":\"https://app.t3.codes/threads/fixture-env-1/mcp%3Alaunch%3Afixture-thread-2\",\"messageId\":\"message:mcp:fixture-client:msg-1\",\"runId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:2\",\"status\":\"starting\",\"delivery\":\"started\"}"
+          }
+        ],
+        "structuredContent": {
+          "threadId": "mcp:launch:fixture-thread-2",
+          "link": "https://app.t3.codes/threads/fixture-env-1/mcp%3Alaunch%3Afixture-thread-2",
+          "messageId": "message:mcp:fixture-client:msg-1",
+          "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:2",
+          "status": "starting",
+          "delivery": "started"
+        },
+        "isError": false
+      }
+    },
+    {
+      "name": "deduplicated_replay",
+      "description": "Replaying t3_thread_send with the same clientRequestId returns the same shape (no deduplicated field)",
+      "source": "wire",
+      "responseKind": "result",
+      "request": {
+        "method": "tools/call",
+        "params": {
+          "name": "t3_thread_send",
+          "arguments": {
+            "threadId": "mcp:launch:fixture-thread-2",
+            "mode": "queue",
+            "message": "Call t3_submit_output with {\"ok\":true}.",
+            "outputSchema": {
+              "type": "object",
+              "properties": {
+                "ok": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "ok"
+              ],
+              "additionalProperties": false
+            },
+            "clientRequestId": "fixture-send-1"
+          }
+        }
+      },
+      "response": {
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"threadId\":\"mcp:launch:fixture-thread-2\",\"link\":\"https://app.t3.codes/threads/fixture-env-1/mcp%3Alaunch%3Afixture-thread-2\",\"messageId\":\"message:mcp:fixture-client:msg-1\",\"runId\":\"run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:2\",\"status\":\"starting\",\"delivery\":\"started\"}"
+          }
+        ],
+        "structuredContent": {
+          "threadId": "mcp:launch:fixture-thread-2",
+          "link": "https://app.t3.codes/threads/fixture-env-1/mcp%3Alaunch%3Afixture-thread-2",
+          "messageId": "message:mcp:fixture-client:msg-1",
+          "runId": "run:thread:mcp%3Alaunch%3Afixture-thread-2:ordinal:2",
+          "status": "starting",
+          "delivery": "started"
+        },
+        "isError": false
+      }
+    }
+  ]
+}

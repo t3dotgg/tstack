@@ -1,0 +1,141 @@
+{
+  "schemaVersion": 1,
+  "tool": "t3_pending_request",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "action": {
+        "type": "string",
+        "enum": [
+          "list",
+          "read",
+          "respond"
+        ]
+      },
+      "environmentId": {
+        "type": "string"
+      },
+      "threadId": {
+        "type": "string"
+      },
+      "requestId": {
+        "type": "string"
+      },
+      "answers": {
+        "type": "object"
+      }
+    },
+    "required": [
+      "action"
+    ]
+  },
+  "exchanges": [
+    {
+      "name": "list_empty",
+      "description": "Listing pending requests on a thread with none returns empty requestIds array",
+      "source": "wire",
+      "responseKind": "result",
+      "request": {
+        "method": "tools/call",
+        "params": {
+          "name": "t3_pending_request",
+          "arguments": {
+            "action": "list",
+            "threadId": "mcp:launch:fixture-thread-1"
+          }
+        }
+      },
+      "response": {
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"requestIds\":[]}"
+          }
+        ],
+        "structuredContent": {
+          "requestIds": []
+        },
+        "isError": false
+      }
+    },
+    {
+      "name": "list_non_empty",
+      "description": "Listing pending requests while a user question is active",
+      "source": "wire",
+      "responseKind": "result",
+      "request": {
+        "method": "tools/call",
+        "params": {
+          "name": "t3_pending_request",
+          "arguments": {
+            "action": "list",
+            "threadId": "mcp:launch:fixture-thread-3"
+          }
+        }
+      },
+      "response": {
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"requestIds\":[\"runtime-request:fixture-request-1\"]}"
+          }
+        ],
+        "structuredContent": {
+          "requestIds": [
+            "runtime-request:fixture-request-1"
+          ]
+        },
+        "isError": false
+      }
+    },
+    {
+      "name": "read",
+      "description": "Reading a pending user question returns requestId and questions array",
+      "source": "wire",
+      "responseKind": "result",
+      "request": {
+        "method": "tools/call",
+        "params": {
+          "name": "t3_pending_request",
+          "arguments": {
+            "action": "read",
+            "threadId": "mcp:launch:fixture-thread-3",
+            "requestId": "runtime-request:fixture-request-1"
+          }
+        }
+      },
+      "response": {
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"requestId\":\"runtime-request:fixture-request-1\",\"questions\":[{\"id\":\"q1\",\"header\":\"Question 1\",\"question\":\"Proceed?\",\"options\":[{\"label\":\"Yes\",\"description\":\"Yes\",\"value\":\"1\"},{\"label\":\"No\",\"description\":\"No\",\"value\":\"2\"}],\"required\":false}]}"
+          }
+        ],
+        "structuredContent": {
+          "requestId": "runtime-request:fixture-request-1",
+          "questions": [
+            {
+              "id": "q1",
+              "header": "Question 1",
+              "question": "Proceed?",
+              "options": [
+                {
+                  "label": "Yes",
+                  "description": "Yes",
+                  "value": "1"
+                },
+                {
+                  "label": "No",
+                  "description": "No",
+                  "value": "2"
+                }
+              ],
+              "required": false
+            }
+          ]
+        },
+        "isError": false
+      }
+    }
+  ]
+}

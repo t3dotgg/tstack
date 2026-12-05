@@ -447,16 +447,66 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
     expect(() =>
       validateCheckerOutput("integrity_judge", {
         verdict: "PASS",
-        rulings: [{ flag_id: "T-001", ruling: "REVERT", category: "test-integrity", reason: "Loosened threshold" }],
+        rulings: [
+          {
+            flag_id: "T-001",
+            ruling: "REVERT",
+            rule: "R4",
+            category: "test-integrity",
+            reason: "Loosened threshold",
+            alternative: "Restore original strict threshold.",
+          },
+        ],
       }),
     ).toThrow(/verdict must be 'CHANGES' when any ruling is 'REPLACE' or 'REVERT'/u);
 
     expect(() =>
       validateCheckerOutput("integrity_judge", {
         verdict: "PASS",
-        rulings: [{ flag_id: "T-002", ruling: "REPLACE", category: "test-integrity", reason: "Assertion deleted" }],
+        rulings: [
+          {
+            flag_id: "T-002",
+            ruling: "REPLACE",
+            rule: "R1",
+            category: "test-integrity",
+            reason: "Assertion deleted",
+            alternative: "Restore exact assertion matching the request.",
+          },
+        ],
       }),
     ).toThrow(/verdict must be 'CHANGES'/u);
+
+    // PY-1: missing rule or missing/empty alternative on REPLACE/REVERT is rejected
+    expect(() =>
+      validateCheckerOutput("integrity_judge", {
+        verdict: "CHANGES",
+        rulings: [
+          {
+            flag_id: "T-003",
+            ruling: "REPLACE",
+            rule: "R2",
+            category: "test-integrity",
+            reason: "Too loose",
+            alternative: null,
+          },
+        ],
+      }),
+    ).toThrow(/alternative must be a non-empty string when ruling is 'REPLACE'/u);
+
+    expect(() =>
+      validateCheckerOutput("integrity_judge", {
+        verdict: "PASS",
+        rulings: [
+          {
+            flag_id: "T-004",
+            ruling: "KEEP",
+            category: "test-integrity",
+            reason: "Missing rule field",
+            alternative: null,
+          },
+        ],
+      }),
+    ).toThrow(/rulings\[0\]\.rule/u);
 
     // key_writer contract/no_contract invariants
     expect(() =>
@@ -510,7 +560,16 @@ describe("PR 2: brief assembler, strict checker schemas, and fresh-clone checker
     expect(
       validateCheckerOutput("integrity_judge", {
         verdict: "PASS",
-        rulings: [{ flag_id: "T-001", ruling: "KEEP", category: "test-integrity", reason: "Valid new test" }],
+        rulings: [
+          {
+            flag_id: "T-001",
+            ruling: "KEEP",
+            rule: "R7",
+            category: "test-integrity",
+            reason: "Valid new test",
+            alternative: null,
+          },
+        ],
       }).verdict,
     ).toBe("PASS");
 

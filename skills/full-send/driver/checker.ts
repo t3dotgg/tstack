@@ -270,7 +270,7 @@ export interface RunCheckerParams<R extends CheckerRole = CheckerRole, Out = Che
   readonly runtimeMode?: "approval-required" | "auto";
   readonly baseOnly?: boolean;
   readonly outputSchemaOverride?: Record<string, unknown>;
-  readonly validateOutputOverride?: (raw: unknown) => Out;
+  readonly validateOutputOverride?: (raw: unknown, ctx?: { readonly replayingCompleted?: boolean }) => Out;
 }
 
 export interface RunCheckerResult<R extends CheckerRole = CheckerRole, Out = CheckerOutputByRole[R]> {
@@ -1996,8 +1996,10 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
   if (role === "reviewer" && (params.validateOutputOverride || params.outputSchemaOverride)) {
     throw new Error("Custom output schema/validator overrides are forbidden for reviewer role.");
   }
-  const validateOutput = (raw: unknown): Out =>
-    params.validateOutputOverride ? params.validateOutputOverride(raw) : (validateCheckerOutput(role, raw) as unknown as Out);
+  const validateOutput = (raw: unknown, ctx?: { readonly replayingCompleted?: boolean }): Out =>
+    params.validateOutputOverride
+      ? params.validateOutputOverride(raw, ctx)
+      : (validateCheckerOutput(role, raw) as unknown as Out);
   const effectiveOutputSchema = params.outputSchemaOverride ?? getCheckerOutputSchema(role);
   const isBaseOnly = isKeyWriterRole(role) || params.baseOnly === true;
   if (!FULL_SHA_RE.test(commitSha)) {
@@ -2082,7 +2084,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
       !("category" in existing.output)
         ? { ...(existing.output as Record<string, unknown>), category: "uncategorized" }
         : existing.output;
-    const validated = validateOutput(cachedOutput);
+    const validated = validateOutput(cachedOutput, { replayingCompleted: true });
     if (role === "reviewer" || !params.validateOutputOverride) {
       assertOutputMatchesBoundShas(role, validated as unknown as CheckerOutputByRole[CheckerRole], effectiveBaseSha, commitSha);
     }
@@ -2515,7 +2517,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
           } finally {
             cancelLaunchWallTimer?.();
           }
-          if (launched.deduplicated === true) reattached = true;
+          if (launched.deduplicated === true || preLaunchRec?.launchDispatched === true) reattached = true;
           threadId = typeof launched.threadId === "string" && launched.threadId.trim() ? launched.threadId.trim() : "";
           if (!threadId) {
             throw new Error(`t3_thread_launch for checker '${role}' returned no threadId.`);

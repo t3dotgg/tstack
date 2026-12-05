@@ -23,8 +23,11 @@ import {
   type BuilderFindingResponse,
   CATEGORY_GENERAL_RULE_THRESHOLD,
   type EntryPointSpec,
+  FULL_SHA_RE,
   type IntegrityClaimRuling,
   type IntegrityClaimStatus,
+  INTEGRITY_RULES,
+  type IntegrityRule,
   type KeyGradeMode,
   MISSING_GENERAL_RULE_CATEGORY,
   normalizeCategorySlug,
@@ -489,11 +492,13 @@ export interface IntegrityRunRecord {
   readonly rulings: ReadonlyArray<{
     readonly flagId: string;
     readonly ruling: "KEEP" | "REPLACE" | "REVERT";
+    readonly rule?: IntegrityRule;
     readonly category?: string;
     readonly originalRuling?: "REPLACE" | "REVERT";
     readonly downgradedToNit?: boolean;
     readonly contentHash?: string;
     readonly reason: string;
+    readonly alternative?: string | null;
   }>;
   readonly claimRulings?: ReadonlyArray<IntegrityClaimRuling>;
   readonly cachedFlagIds?: ReadonlyArray<string>;
@@ -644,7 +649,7 @@ export interface StopResumedRecord {
 }
 
 export interface PendingFixRecord {
-  readonly stage: "proof" | "grade" | "sweep" | "integrity" | "review" | "ci_wait";
+  readonly stage: "proof" | "grade" | "sweep" | "integrity" | "review" | "ci_wait" | "merge";
   readonly attempt: number;
   readonly headSha: string;
   readonly branch: string;
@@ -657,8 +662,14 @@ export interface PendingFixRecord {
   readonly startedSeq: number;
 }
 
+export function receiptScopeKey(headSha: string, baseSha: string): string {
+  return `${headSha}:${baseSha}`;
+}
+
 export interface GateReceiptsRecord {
+  readonly key: string;
   readonly headSha: string;
+  readonly baseSha?: string;
   readonly recordedAt: string;
   readonly recordedSeq: number;
   readonly receipts: ReadonlyArray<string>;
@@ -729,6 +740,7 @@ export interface ReplayedRunState {
   readonly ciChecks: ReadonlyArray<CiCheckRunRecord>;
   readonly merge?: MergeRecord;
   readonly mergeProgress?: MergeProgressRecord;
+  readonly mergeBaseUpdateCount?: number;
   readonly reportEmitted?: ReportEmittedRecord;
   readonly stopped?: StageStopRecord;
   readonly runStopped?: RunStoppedRecord;
@@ -1856,6 +1868,7 @@ export function replayJournal(journalPath: string): ReplayResult {
   const ciChecks: CiCheckRunRecord[] = [];
   let merge: MergeRecord | undefined;
   let mergeProgress: MergeProgressRecord | undefined;
+  let mergeBaseUpdateCount = 0;
   let reportEmitted: ReportEmittedRecord | undefined;
   let stopped: StageStopRecord | undefined;
   let runStopped: RunStoppedRecord | undefined;
@@ -2079,7 +2092,8 @@ export function replayJournal(journalPath: string): ReplayResult {
             st === "sweep" ||
             st === "integrity" ||
             st === "review" ||
-            st === "ci_wait") &&
+            st === "ci_wait" ||
+            st === "merge") &&
           typeof p.attempt === "number" &&
           typeof p.headSha === "string" &&
           typeof p.branch === "string" &&
@@ -2117,6 +2131,9 @@ export function replayJournal(journalPath: string): ReplayResult {
         break;
       }
       case "pending_fix_completed": {
+        if (entry.stage === "merge") {
+          mergeBaseUpdateCount += 1;
+        }
         if (typeof p.newHeadSha === "string" && p.newHeadSha) {
           headSha = p.newHeadSha;
           const fixClaims =
@@ -2144,8 +2161,18 @@ export function replayJournal(journalPath: string): ReplayResult {
           Array.isArray(p.receipts) &&
           p.receipts.every((r) => typeof r === "string")
         ) {
+          const recordedBaseSha =
+            typeof p.baseSha === "string" && FULL_SHA_RE.test(p.baseSha) ? p.baseSha : baseSha;
+          const key =
+            typeof p.key === "string" && p.key.length > 0
+              ? p.key
+              : recordedBaseSha
+                ? receiptScopeKey(p.headSha, recordedBaseSha)
+                : p.headSha;
           gateReceipts = {
+            key,
             headSha: p.headSha,
+            ...(recordedBaseSha ? { baseSha: recordedBaseSha } : {}),
             receipts: [...(p.receipts as string[])],
             recordedSeq: entry.seq,
             recordedAt: entry.ts,
@@ -2447,14 +2474,17 @@ export function replayJournal(journalPath: string): ReplayResult {
           (p.status === "clean" || p.status === "passed" || p.status === "changes_required")
         ) {
           headSha = p.headSha;
+          const validRules = new Set<string>(INTEGRITY_RULES);
           const rulings: Array<{
             readonly flagId: string;
             readonly ruling: "KEEP" | "REPLACE" | "REVERT";
+            readonly rule?: IntegrityRule;
             readonly category?: string;
             readonly originalRuling?: "REPLACE" | "REVERT";
             readonly downgradedToNit?: boolean;
             readonly contentHash?: string;
             readonly reason: string;
+            readonly alternative?: string | null;
           }> = [];
           if (Array.isArray(p.rulings)) {
             for (const item of p.rulings) {
@@ -2465,6 +2495,8 @@ export function replayJournal(journalPath: string): ReplayResult {
                 (o.ruling === "KEEP" || o.ruling === "REPLACE" || o.ruling === "REVERT") &&
                 typeof o.reason === "string"
               ) {
+                const rule =
+                  typeof o.rule === "string" && validRules.has(o.rule) ? (o.rule as IntegrityRule) : undefined;
                 const cat =
                   typeof o.category === "string" && normalizeCategorySlug(o.category)
                     ? normalizeCategorySlug(o.category)
@@ -2476,14 +2508,22 @@ export function replayJournal(journalPath: string): ReplayResult {
                   typeof o.contentHash === "string" && o.contentHash.trim().length > 0
                     ? o.contentHash.trim()
                     : undefined;
+                const alternative =
+                  typeof o.alternative === "string" && o.alternative.trim().length > 0
+                    ? o.alternative.trim()
+                    : o.alternative === null
+                      ? null
+                      : undefined;
                 rulings.push({
                   flagId: o.flagId,
                   ruling: o.ruling,
+                  ...(rule ? { rule } : {}),
                   ...(cat ? { category: cat } : {}),
                   ...(origRuling ? { originalRuling: origRuling } : {}),
                   ...(downgraded ? { downgradedToNit: true } : {}),
                   ...(contentHash ? { contentHash } : {}),
                   reason: o.reason,
+                  ...(alternative !== undefined ? { alternative } : {}),
                 });
                 if (cat && (o.ruling === "REPLACE" || o.ruling === "REVERT" || origRuling !== undefined)) {
                   bumpCategoryCount(cat);
@@ -3066,6 +3106,12 @@ export function replayJournal(journalPath: string): ReplayResult {
             stopReason === "checker_no_output" ||
             stopReason === "checker_cleanup_uncertain" ||
             stopReason === "approval_required" ||
+            stopReason === "merge_checks_not_ready" ||
+            stopReason === "merge_precheck_refused" ||
+            stopReason === "merge_blocked_reviews" ||
+            stopReason === "merge_unresolved_threads" ||
+            stopReason === "merge_method_not_allowed" ||
+            stopReason === "merge_base_update_required" ||
             stopReason === "token_expired" ||
             stopReason === "ci_wait_timeout" ||
             stopReason === "github_api_error" ||
@@ -3123,6 +3169,12 @@ export function replayJournal(journalPath: string): ReplayResult {
       runStopped?.stopReason === "checker_no_output" ||
       runStopped?.stopReason === "checker_cleanup_uncertain" ||
       runStopped?.stopReason === "approval_required" ||
+      runStopped?.stopReason === "merge_checks_not_ready" ||
+      runStopped?.stopReason === "merge_precheck_refused" ||
+      runStopped?.stopReason === "merge_blocked_reviews" ||
+      runStopped?.stopReason === "merge_unresolved_threads" ||
+      runStopped?.stopReason === "merge_method_not_allowed" ||
+      runStopped?.stopReason === "merge_base_update_required" ||
       runStopped?.stopReason === "token_expired" ||
       runStopped?.stopReason === "ci_wait_timeout" ||
       runStopped?.stopReason === "github_api_error" ||
@@ -3262,6 +3314,7 @@ export function replayJournal(journalPath: string): ReplayResult {
       ciChecks,
       ...(merge ? { merge } : {}),
       ...(mergeProgress ? { mergeProgress } : {}),
+      ...(mergeBaseUpdateCount > 0 ? { mergeBaseUpdateCount } : {}),
       ...(reportEmitted ? { reportEmitted } : {}),
       ...(stopped ? { stopped } : {}),
       ...(runStopped ? { runStopped } : {}),

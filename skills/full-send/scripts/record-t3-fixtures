@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+RECORDER_ENTRY="${SCRIPT_DIR}/../driver/record_t3_fixtures.ts"
+
+if [ -n "${BUN:-}" ]; then
+  BUN_BIN="$BUN"
+elif BUN_BIN="$(command -v bun 2>/dev/null)"; then
+  :
+else
+  echo "record-t3-fixtures: could not resolve bun from \$BUN or PATH" >&2
+  exit 127
+fi
+
+exec "$BUN_BIN" "$RECORDER_ENTRY" "$@"
