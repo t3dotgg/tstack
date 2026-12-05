@@ -1429,7 +1429,9 @@ export function validateIntegrityJudgeOutput(
           errors.push(`rulings[${i}].alternative must be a string or null`);
         } else {
           const trimmedAlt = typeof r.alternative === "string" ? r.alternative.trim() : "";
-          if ((ruling === "REPLACE" || ruling === "REVERT") && trimmedAlt.length === 0) {
+          if (ruling === "KEEP" && r.alternative !== null) {
+            errors.push(`rulings[${i}].alternative must be null when ruling is 'KEEP'`);
+          } else if ((ruling === "REPLACE" || ruling === "REVERT") && trimmedAlt.length === 0) {
             errors.push(`rulings[${i}].alternative must be a non-empty string when ruling is '${ruling}'`);
           }
           alternative = trimmedAlt.length > 0 ? trimmedAlt : null;

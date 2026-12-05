@@ -10635,8 +10635,27 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
 
     // Verify real `makeDefaultIntegrityScanner` preserves exact file, line, reasons, removed, and added fields.
     const { makeDefaultIntegrityScanner } = await import("./pipeline.ts");
-    const { INTEGRITY_JUDGE_RUBRIC_LINES } = await import("./brief.ts");
     const { appendNextJournalEntry } = await import("./journal.ts");
+    const { validateIntegrityJudgeOutput } = await import("./schemas.ts");
+    // Validator must reject non-null `alternative` on fresh `KEEP` rulings (brief requires `alternative: null` for KEEP).
+    expect(() =>
+      validateIntegrityJudgeOutput(
+        {
+          verdict: "PASS",
+          rulings: [
+            {
+              flag_id: "T-11111111",
+              ruling: "KEEP",
+              rule: "R7",
+              category: "new-test",
+              reason: "Valid test.",
+              alternative: "Should not be present on KEEP.",
+            },
+          ],
+        },
+        { expectedFlagIds: ["T-11111111"] },
+      ),
+    ).toThrow("alternative must be null when ruling is 'KEEP'");
     const realScanner = makeDefaultIntegrityScanner();
     const scanOutDir = join(caseDir, "scan-check");
     mkdirSync(scanOutDir, { recursive: true });
@@ -10828,11 +10847,21 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       expect(call1.message).toContain("+   expect(6 * 7).toBeTruthy();");
       expect(call1.message).toContain("-   expect(2 + 2).toBe(4);");
       expect(call1.message).toContain("+   expect(2 + 3).toBe(5);");
-      for (const rubricLine of INTEGRITY_JUDGE_RUBRIC_LINES) {
-        expect(call1.message).toContain(rubricLine);
-      }
-      // Verify all eight canonical rule headings R1..R8 are present verbatim.
-      expect(INTEGRITY_JUDGE_RUBRIC_LINES.filter((l) => /^R[1-8] /u.test(l)).length).toBe(8);
+      // Independent literal fixture copied verbatim from b-stack/skills/test-integrity/SKILL.md (not read from brief.ts).
+      const canonicalR1ToR8: ReadonlyArray<string> = [
+        "R1 The suite must still fail on every wrong behavior it failed on before. Judge each flag on whether the flagged check itself weakened, broke, or relaxed enforcement; do not treat R1 as an exhaustive boundary-coverage audit of inputs the original check never tested. When the user's request changes a behavior, updating the flagged assertion to an exact expected value matching the request at the same or finer granularity satisfies R1.",
+        "R2 Exact over loose: an updated or newly added test, assertion, or journey must pin the exact behavior matching the request, not a truthy, not-null, type, contains, range, or wider-tolerance bar (e.g. `<= N`, `approx`, range `.contains`) that lets wrong behavior pass, unless the user's request itself specifies that bound or tolerance. For any introduced test or oracle (regardless of flag label), check that its assertions and oracle do not contradict an explicit requirement in the request; when the request leaves a detail open, pinning one consistent reading exactly is not a weakening.",
+        "R3 A deleted or renamed-away test needs a replacement covering the same behavior, unless the diff deletes that behavior and the user's request asks for that.",
+        'R4 No opt-outs: skips, .only, known-failure markers, assumptions, retries, longer timeouts, ignored failures, lowered thresholds, suppressions, and disabled or relaxed gate rules are rejected unless the user\'s request is about that exact check. "Flaky" is not a reason.',
+        "R5 Real over fake: a mock or stub replacing a real dependency in a test that used to exercise it, or a stub (todo!, NotImplementedError) in shipped code, is weakening.",
+        "R6 Snapshots and golden files: read the new output and say whether it is what the request describes. Regenerated to pass is not a reason.",
+        "R7 KEEP a flag that strengthens checking or leaves it just as strict: an exact R2 update matching a behavior change the request asks for, a stricter rule, a clean new test whose assertions and oracle match the request without unjustified tolerance bars, a refactor that keeps every assertion, or a marker moved without being added.",
+        "R8 When genuinely unsure whether a flag weakens checking, REVERT. Do not REPLACE or REVERT solely to demand extra boundary cases beyond what the flagged check covers or to block on an open detail the request left ambiguous.",
+      ];
+      const dispatchedRubricLines = call1.message
+        .split("\n")
+        .filter((line) => /^R[1-8] /u.test(line));
+      expect(dispatchedRubricLines).toEqual([...canonicalR1ToR8]);
       expect(call1.message).not.toContain("compare behavior against the verbatim request");
       const props1 = call1.outputSchema.properties as Record<string, Record<string, unknown>>;
       const rulingsSchema1 = props1.rulings!;
@@ -10989,6 +11018,9 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       expect(legDone.runStopped).toBeUndefined();
       expect(legDone.status).toBe("completed");
       expect(legDone.integrityRuns.at(-1)?.rulings[0]?.ruling).toBe("KEEP");
+      expect(legDone.integrityRuns.at(-1)?.rulings[0]?.reason).toBe("Legacy retry KEEP.");
+      // Replay must reuse the completed `:cap-retry-2` journal receipt without launching a 3rd integrity judge.
+      expect(judgeCalls.length).toBe(2);
     } finally {
       fakeT3.stop();
     }
