@@ -7,6 +7,7 @@
   gate record integrity [--base BRANCH] [--pr N] --author-model M [--judge-model M --rulings FILE|-]
   gate record review --model M --author-model M --verdict APPROVE|CHANGES --rounds N --reviewed-base SHA --reviewed-head SHA [--pr N]
   gate record canary
+  gate record e2e --run-dir DIR
   gate drop proof --reason TEXT -- <command...>
   gate check [--pr N] [--repo owner/name] [--json] [--auto]
   gate merge [--pr N] [--repo owner/name] [--method squash|merge|rebase] [--auto]
@@ -98,7 +99,17 @@ CANARY_SCOPE_PREFIXES = (
 )
 CANARY_REQUIRED_VARIANTS = ('standard', 'moving_base')
 CANARY_REQUIRED_RECEIPTS = ('proof', 'answer-key', 'sweep', 'integrity', 'review')
+GATE_CONFIG_PATH = 'skills/full-send/gate.json'
+E2E_SCOPE_PREFIX = 'skills/full-send/driver/'
+E2E_TREE_PATH = 'skills/full-send'
+E2E_ALLOWED_MERGE_METHODS = ('merge', 'squash', 'rebase')
+E2E_REQUIRED_PRIOR_STAGES = (
+    'intake', 'preflight', 'key', 'build', 'proof', 'grade',
+    'sweep', 'integrity', 'review', 'pr', 'ci_wait',
+)
 FULL_SHA_RE = re.compile(r'^[0-9a-f]{40}$')
+SHA256_RE = re.compile(r'^[0-9a-f]{64}$')
+REFLOG_TS_RE = re.compile(r'^HEAD@\{(\d+)\}$')
 RULING = re.compile(r'^[\s>*\-+`]*(?:\d+[.)]\s*)?[*`]*(T-[0-9a-f]{8}(?:-\d+)?)[*`]*\s*(?:[:\-\u2013\u2014]\s*)?[*`]*(KEEP|REPLACE|REVERT)\b', re.MULTILINE)
 GH_QUERY = """
 query($owner: String!, $name: String!, $number: Int!) {
@@ -1095,6 +1106,8 @@ def cmd_record(args: argparse.Namespace) -> int:
         return 0
     if args.step == 'canary':
         return record_canary()
+    if args.step == 'e2e':
+        return record_e2e(args.run_dir)
     die(f'unknown step {args.step}')
 
 
@@ -1271,6 +1284,439 @@ def record_canary() -> int:
             'scan_sha256': file_sha256_or_none(report.get('scanPath')),
             'gate_sha256': file_sha256_or_none(report.get('gatePath')),
         }, head=head, path=path)
+    return 0
+
+
+# -- real-run e2e gate (Tier 2) --------------------------------------------------------------
+def _git_in(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return run(['git', '-C', str(repo), *args])
+
+
+def _parse_iso_epoch(ts: Any) -> float | None:
+    if not isinstance(ts, str) or not ts.strip():
+        return None
+    raw = ts.strip()
+    if raw.endswith('Z'):
+        raw = raw[:-1] + '+00:00'
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return None
+    return dt.timestamp()
+
+
+def read_gate_config(rev: str) -> tuple[bool, Json, str | None]:
+    """Read skills/full-send/gate.json at commit rev from repo root. Returns (exists, data, error)."""
+    ls_proc = run(['git', 'ls-tree', '--full-tree', rev, '--', GATE_CONFIG_PATH])
+    if ls_proc.returncode != 0:
+        return False, {}, f'cannot inspect {GATE_CONFIG_PATH} at {rev[:12]}: {ls_proc.stderr.strip()}'
+    entry = ls_proc.stdout.strip()
+    if not entry:
+        return False, {}, None
+    mode = entry.split(' ', 1)[0]
+    if mode not in ('100644', '100755'):
+        return True, {}, f'{GATE_CONFIG_PATH} at {rev[:12]} must be a regular file (got git mode {mode})'
+    show_proc = run(['git', 'show', f'{rev}:{GATE_CONFIG_PATH}'])
+    if show_proc.returncode != 0:
+        return True, {}, f'cannot read {GATE_CONFIG_PATH} at {rev[:12]}: {show_proc.stderr.strip()}'
+    try:
+        data = json.loads(show_proc.stdout)
+    except ValueError as e:
+        return True, {}, f'invalid JSON in {GATE_CONFIG_PATH} at {rev[:12]}: {e}'
+    if not isinstance(data, dict):
+        return True, {}, f'{GATE_CONFIG_PATH} at {rev[:12]} must be a JSON object'
+    if 'require_e2e_receipt' in data and not isinstance(data['require_e2e_receipt'], bool):
+        return True, {}, f'{GATE_CONFIG_PATH} at {rev[:12]}: require_e2e_receipt must be a boolean'
+    return True, data, None
+
+
+def full_send_tree_sha(rev: str) -> str | None:
+    proc = run(['git', 'rev-parse', '--verify', '--quiet', f'{rev}:{E2E_TREE_PATH}'])
+    sha = proc.stdout.strip()
+    if proc.returncode != 0 or not FULL_SHA_RE.match(sha):
+        return None
+    tproc = run(['git', 'cat-file', '-t', sha])
+    return sha if tproc.returncode == 0 and tproc.stdout.strip() == 'tree' else None
+
+
+def is_ancestor(ancestor: str, descendant: str) -> bool:
+    if not (FULL_SHA_RE.match(ancestor) and FULL_SHA_RE.match(descendant)):
+        return False
+    tproc = run(['git', 'cat-file', '-t', ancestor])
+    if tproc.returncode != 0 or tproc.stdout.strip() != 'commit':
+        return False
+    return run(['git', 'merge-base', '--is-ancestor', ancestor, descendant]).returncode == 0
+
+
+def changed_paths_under(old_rev: str, new_rev: str, prefix: str) -> list[str]:
+    proc = run(['git', 'diff', '--no-relative', '--no-renames', '--name-only', '-z', old_rev, new_rev])
+    if proc.returncode != 0:
+        raise RuntimeError(f'git diff --name-only failed: {proc.stderr.strip()}')
+    return sorted(p for p in proc.stdout.split('\x00') if p and p.startswith(prefix))
+
+
+def _check_e2e_run_dir(
+    run_dir: Path,
+    head: str,
+    *,
+    expected_journal_sha256: str | None = None,
+) -> tuple[Json | None, str | None, int]:
+    resolved_dir = run_dir.resolve()
+    if not resolved_dir.is_dir():
+        return None, f'e2e run dir does not exist: {resolved_dir}', 2
+    journal_path = resolved_dir / 'journal.jsonl'
+    if not journal_path.is_file():
+        return None, f'e2e run dir is missing journal.jsonl: {journal_path}', 2
+    raw = journal_path.read_bytes()
+    if not raw.strip():
+        return None, f'e2e journal is empty: {journal_path}', 2
+    journal_sha256 = hashlib.sha256(raw).hexdigest()
+    if expected_journal_sha256 is not None and journal_sha256 != expected_journal_sha256:
+        return None, f'e2e receipt journal.jsonl changed since receipt was recorded: {journal_path}', 1
+    try:
+        text = raw.decode('utf-8')
+    except UnicodeDecodeError as e:
+        return None, f'e2e journal is not valid UTF-8: {e}', 2
+    lines = text.splitlines()
+    entries: list[Json] = []
+    for idx, line in enumerate(lines, start=1):
+        if not line.strip():
+            return None, f'e2e journal has blank line at line {idx}', 2
+        try:
+            obj = json.loads(line)
+        except ValueError as e:
+            return None, f'e2e journal line {idx} is not valid JSON: {e}', 2
+        if not isinstance(obj, dict):
+            return None, f'e2e journal line {idx} is not a JSON object', 2
+        entries.append(obj)
+
+    first = entries[0]
+    if first.get('seq') != 1 or first.get('type') != 'run_created':
+        return None, 'e2e journal must begin with seq=1 run_created', 2
+    run_created_epoch = _parse_iso_epoch(first.get('ts'))
+    if run_created_epoch is None:
+        return None, 'e2e journal run_created missing valid ISO-8601 UTC timestamp', 2
+    run_id = first.get('runId')
+    if not isinstance(run_id, str) or not run_id.strip():
+        return None, 'e2e journal run_created missing runId', 2
+    run_id = run_id.strip()
+    created_payload = first.get('payload')
+    if not isinstance(created_payload, dict):
+        return None, 'e2e journal run_created missing payload object', 2
+    if created_payload.get('pipelineMode') != 'full':
+        return None, f'e2e journal pipelineMode must be "full" (got {created_payload.get("pipelineMode")!r})', 2
+    if created_payload.get('schemaVersion') != 2:
+        return None, f'e2e journal schemaVersion must be 2 (got {created_payload.get("schemaVersion")!r})', 2
+    repo_slug = created_payload.get('repoSlug')
+    if not isinstance(repo_slug, str) or '/' not in repo_slug or not all(p.strip() for p in repo_slug.split('/', 1)):
+        return None, f'e2e journal run_created has invalid repoSlug {repo_slug!r}', 2
+    base_sha = created_payload.get('baseSha')
+    if not isinstance(base_sha, str) or not FULL_SHA_RE.match(base_sha):
+        return None, 'e2e journal run_created has invalid baseSha', 2
+
+    merge_entries: list[tuple[int, Json]] = []
+    for expected_seq, entry in enumerate(entries, start=1):
+        if entry.get('seq') != expected_seq:
+            return None, f'e2e journal seq discontinuity at line {expected_seq}: got {entry.get("seq")!r}', 2
+        if entry.get('runId') != run_id:
+            return None, f'e2e journal runId mismatch at seq {expected_seq}: expected {run_id!r}, got {entry.get("runId")!r}', 2
+        etype = entry.get('type')
+        if not isinstance(etype, str) or not etype:
+            return None, f'e2e journal entry seq {expected_seq} missing type', 2
+        if etype == 'merge_recorded':
+            if entry.get('stage') != 'merge':
+                return None, f'e2e journal merge_recorded at seq {expected_seq} has invalid stage {entry.get("stage")!r}', 1
+            merge_entries.append((expected_seq, entry))
+
+    if not merge_entries:
+        return None, f'e2e run {run_id} did not reach merge_recorded', 1
+    if len(merge_entries) > 1:
+        return None, f'e2e run {run_id} has {len(merge_entries)} merge_recorded entries (expected exactly 1)', 1
+    merge_idx, merge_entry = merge_entries[0]
+
+    for later in entries[merge_idx:]:
+        if later.get('type') in ('run_failed', 'run_stopped'):
+            return None, f'e2e run {run_id} recorded {later.get("type")} after merge_recorded', 1
+
+    mp = merge_entry.get('payload')
+    if not isinstance(mp, dict):
+        return None, 'e2e journal merge_recorded missing payload object', 1
+    pr_number = mp.get('prNumber')
+    if not isinstance(pr_number, int) or isinstance(pr_number, bool) or pr_number < 1:
+        return None, f'e2e journal merge_recorded has invalid prNumber {pr_number!r}', 1
+    pr_url = mp.get('prUrl')
+    if not isinstance(pr_url, str) or not pr_url.startswith('https://'):
+        return None, f'e2e journal merge_recorded has invalid prUrl {pr_url!r}', 1
+    run_head_sha = mp.get('headSha')
+    if not isinstance(run_head_sha, str) or not FULL_SHA_RE.match(run_head_sha):
+        return None, 'e2e journal merge_recorded has invalid headSha', 1
+    merge_commit_sha = mp.get('mergeCommitSha')
+    if not isinstance(merge_commit_sha, str) or not FULL_SHA_RE.match(merge_commit_sha) or merge_commit_sha == base_sha:
+        return None, 'e2e journal merge_recorded has invalid mergeCommitSha', 1
+    method = mp.get('method')
+    if not isinstance(method, str) or method not in E2E_ALLOWED_MERGE_METHODS:
+        return None, (f'e2e journal merge_recorded has invalid merge method {method!r} '
+                      f'(must be one of {", ".join(E2E_ALLOWED_MERGE_METHODS)}; external merges are rejected)'), 1
+    if mp.get('externalMerge') is True:
+        return None, 'e2e journal merge_recorded was an external merge, not merged by the fullsend driver', 1
+
+    # Corroborate full pipeline execution and driver-performed merge:
+    # required prior stage transition_completed entries, plus
+    # pr_recorded -> ci_check_recorded(green) -> gate_receipts_recorded ->
+    # merge_progress(merge_dispatched) -> merge_recorded -> transition_completed(merge).
+    prior_entries = entries[:merge_idx - 1]
+    completed_prior_stages: set[str] = set()
+    pr_rec_seq: int | None = None
+    ci_green_seq: int | None = None
+    gate_rec_seq: int | None = None
+    dispatch_seq: int | None = None
+    for entry in prior_entries:
+        seq = entry['seq']
+        etype = entry.get('type')
+        stage = entry.get('stage')
+        payload = entry.get('payload')
+        if etype == 'transition_completed' and isinstance(stage, str):
+            completed_prior_stages.add(stage)
+        if not isinstance(payload, dict):
+            continue
+        if etype == 'pr_recorded' and stage == 'pr':
+            if (payload.get('number') == pr_number
+                    and payload.get('url') == pr_url
+                    and payload.get('headSha') == run_head_sha):
+                pr_rec_seq = seq
+        elif etype == 'ci_check_recorded' and stage == 'ci_wait':
+            if (payload.get('prNumber') == pr_number
+                    and payload.get('headSha') == run_head_sha
+                    and payload.get('status') == 'green'):
+                ci_green_seq = seq
+        elif etype == 'gate_receipts_recorded' and stage == 'merge':
+            recs = payload.get('receipts')
+            if (payload.get('headSha') == run_head_sha
+                    and payload.get('baseSha') == base_sha
+                    and isinstance(recs, list)
+                    and all(r in recs for r in CANARY_REQUIRED_RECEIPTS)):
+                gate_rec_seq = seq
+        elif etype == 'merge_progress' and stage == 'merge':
+            if (payload.get('phase') == 'merge_dispatched'
+                    and payload.get('prNumber') == pr_number
+                    and payload.get('headSha') == run_head_sha
+                    and payload.get('method') == method):
+                dispatch_seq = seq
+    missing_stages = [s for s in E2E_REQUIRED_PRIOR_STAGES if s not in completed_prior_stages]
+    if missing_stages:
+        return None, (f'e2e run {run_id} missing completed prior pipeline stage(s) before merge_recorded: '
+                      f'{", ".join(missing_stages)}'), 1
+    if pr_rec_seq is None:
+        return None, f'e2e run {run_id} missing matching pr_recorded before merge_recorded', 1
+    if ci_green_seq is None or ci_green_seq < pr_rec_seq:
+        return None, f'e2e run {run_id} missing matching green ci_check_recorded for {run_head_sha[:12]} before merge_recorded', 1
+    if gate_rec_seq is None or gate_rec_seq < ci_green_seq:
+        return None, f'e2e run {run_id} missing matching gate_receipts_recorded for {run_head_sha[:12]} before merge_recorded', 1
+    if dispatch_seq is None or dispatch_seq < gate_rec_seq:
+        return None, f'e2e run {run_id} missing matching merge_progress(merge_dispatched) before merge_recorded', 1
+    has_merge_completed = any(
+        e.get('type') == 'transition_completed'
+        and e.get('stage') == 'merge'
+        and isinstance(e.get('payload'), dict)
+        and e['payload'].get('prNumber') == pr_number
+        and e['payload'].get('mergeCommitSha') == merge_commit_sha
+        for e in entries[merge_idx:]
+    )
+    if not has_merge_completed:
+        return None, f'e2e run {run_id} missing matching transition_completed(merge) after merge_recorded', 1
+
+    # Resolve driver commit/tree SHA from run_created metadata or its recorded frozen lockPath checkout.
+    if created_payload.get('driverDirty') is True:
+        return None, 'e2e run started from a dirty driver checkout', 1
+    driver_tree_sha: str | None = None
+    driver_commit_sha: str | None = None
+    driver_source: str
+    raw_tree = created_payload.get('driverTreeSha')
+    raw_commit = created_payload.get('driverCommitSha')
+    if raw_tree is not None or raw_commit is not None:
+        if raw_tree is not None:
+            if not isinstance(raw_tree, str) or not FULL_SHA_RE.match(raw_tree):
+                return None, f'e2e journal run_created has invalid driverTreeSha {raw_tree!r}', 1
+            driver_tree_sha = raw_tree
+        if raw_commit is not None:
+            if not isinstance(raw_commit, str) or not FULL_SHA_RE.match(raw_commit):
+                return None, f'e2e journal run_created has invalid driverCommitSha {raw_commit!r}', 1
+            driver_commit_sha = raw_commit
+            commit_tree = full_send_tree_sha(driver_commit_sha)
+            if driver_tree_sha is not None and commit_tree is not None and commit_tree != driver_tree_sha:
+                return None, (f'e2e journal driverTreeSha {driver_tree_sha[:12]} disagrees with driverCommitSha '
+                              f'{driver_commit_sha[:12]} tree {commit_tree[:12]}'), 1
+            if driver_tree_sha is None:
+                driver_tree_sha = commit_tree
+        driver_source = 'journal'
+    else:
+        lock_path_raw = created_payload.get('lockPath')
+        if not isinstance(lock_path_raw, str) or not lock_path_raw.strip():
+            return None, 'e2e journal run_created has no driverTreeSha/driverCommitSha and no lockPath to resolve the frozen driver checkout', 1
+        lock_path = Path(lock_path_raw).resolve()
+        if not lock_path.is_file():
+            return None, f'e2e journal lockPath does not exist: {lock_path}', 1
+        if len(lock_path.parts) < 5 or lock_path.parts[-4:] != ('skills', 'full-send', 'driver', 'lock.json'):
+            return None, f'e2e journal lockPath does not end with skills/full-send/driver/lock.json: {lock_path}', 1
+        driver_repo = lock_path.parents[3]
+        top_proc = _git_in(driver_repo, 'rev-parse', '--show-toplevel')
+        if top_proc.returncode != 0 or Path(top_proc.stdout.strip()).resolve() != driver_repo:
+            return None, f'e2e journal lockPath is not inside a git repo rooted at {driver_repo}', 1
+        # Must be a detached frozen checkout, not a mutable branch checkout.
+        if _git_in(driver_repo, 'symbolic-ref', '-q', 'HEAD').returncode == 0:
+            return None, f'driver checkout at {driver_repo} is on a mutable branch; lockPath fallback requires a detached frozen checkout', 1
+        status_proc = _git_in(driver_repo, 'status', '--porcelain', '--', E2E_TREE_PATH)
+        if status_proc.returncode != 0 or status_proc.stdout.strip():
+            return None, f'frozen driver checkout at {driver_repo} has uncommitted changes under {E2E_TREE_PATH}/', 1
+        head_proc = _git_in(driver_repo, 'rev-parse', 'HEAD')
+        tree_proc = _git_in(driver_repo, 'rev-parse', '--verify', '--quiet', f'HEAD:{E2E_TREE_PATH}')
+        if head_proc.returncode != 0 or not FULL_SHA_RE.match(head_proc.stdout.strip()):
+            return None, f'cannot read HEAD commit of frozen driver checkout {driver_repo}', 1
+        tree_sha = tree_proc.stdout.strip()
+        type_proc = _git_in(driver_repo, 'cat-file', '-t', tree_sha) if FULL_SHA_RE.match(tree_sha) else None
+        if tree_proc.returncode != 0 or type_proc is None or type_proc.returncode != 0 or type_proc.stdout.strip() != 'tree':
+            return None, f'cannot read {E2E_TREE_PATH}/ tree of frozen driver checkout {driver_repo}', 1
+        driver_commit_sha = head_proc.stdout.strip()
+        driver_tree_sha = tree_sha
+        # Bind the frozen checkout to launch time: HEAD reflog, commit time, and HEAD file mtime
+        # must all predate run_created.ts so retargeting the checkout after launch cannot spoof HEAD.
+        reflog_proc = _git_in(driver_repo, 'log', '-g', '-n', '1', '--date=unix', '--format=%H\t%gd\t%ct')
+        if reflog_proc.returncode != 0 or not reflog_proc.stdout.strip():
+            return None, f'frozen driver checkout at {driver_repo} has no HEAD reflog to prove launch-time revision', 1
+        parts = reflog_proc.stdout.strip().split('\t')
+        if len(parts) != 3 or parts[0] != driver_commit_sha:
+            return None, f'frozen driver checkout at {driver_repo} HEAD reflog does not match {driver_commit_sha[:12]}', 1
+        m_ts = REFLOG_TS_RE.match(parts[1])
+        if not m_ts or not parts[2].isdigit():
+            return None, f'cannot parse HEAD reflog timestamps in frozen driver checkout {driver_repo}', 1
+        reflog_epoch = int(m_ts.group(1))
+        commit_epoch = int(parts[2])
+        if reflog_epoch > run_created_epoch or commit_epoch > run_created_epoch:
+            return None, (f'frozen driver checkout at {driver_repo} moved to {driver_commit_sha[:12]} after run_created '
+                          f'(reflog/commit timestamp exceeds run launch time)'), 1
+        git_dir_proc = _git_in(driver_repo, 'rev-parse', '--git-dir')
+        if git_dir_proc.returncode != 0 or not git_dir_proc.stdout.strip():
+            return None, f'cannot locate git dir for frozen driver checkout {driver_repo}', 1
+        git_dir_raw = Path(git_dir_proc.stdout.strip())
+        git_dir = git_dir_raw if git_dir_raw.is_absolute() else (driver_repo / git_dir_raw).resolve()
+        head_file = git_dir / 'HEAD'
+        if not head_file.is_file() or head_file.stat().st_mtime > run_created_epoch:
+            return None, f'frozen driver checkout HEAD file at {driver_repo} was modified after run_created', 1
+        snapshot_lock = resolved_dir / 'lock.json'
+        if not snapshot_lock.is_file():
+            return None, f'e2e run dir is missing required lock.json snapshot in lockPath mode: {snapshot_lock}', 1
+        committed_lock = _git_in(driver_repo, 'show', f'{driver_commit_sha}:skills/full-send/driver/lock.json')
+        if committed_lock.returncode != 0 or committed_lock.stdout.encode('utf-8') != snapshot_lock.read_bytes():
+            return None, f'e2e run lock.json snapshot disagrees with frozen driver commit {driver_commit_sha[:12]}', 1
+        driver_source = 'lock_path_checkout'
+
+    head_tree_sha = full_send_tree_sha(head)
+    if not head_tree_sha:
+        return None, f'cannot resolve {E2E_TREE_PATH}/ tree at HEAD {head[:12]}', 1
+
+    if driver_tree_sha is not None and driver_tree_sha == head_tree_sha:
+        match_mode = 'exact_tree'
+        tree_mismatch_reason: str | None = None
+    else:
+        if not driver_commit_sha:
+            return None, (f'e2e run {E2E_TREE_PATH}/ tree {str(driver_tree_sha)[:12]} != PR HEAD tree {head_tree_sha[:12]}, '
+                          'and no frozen driverCommitSha is available for ancestor fallback'), 1
+        if not is_ancestor(driver_commit_sha, head):
+            return None, (f'e2e run frozen driver commit {driver_commit_sha[:12]} is not an ancestor of PR HEAD {head[:12]} '
+                          f'(and {E2E_TREE_PATH}/ tree {str(driver_tree_sha)[:12]} != {head_tree_sha[:12]})'), 1
+        try:
+            driver_changes = changed_paths_under(driver_commit_sha, head, E2E_SCOPE_PREFIX)
+            full_send_changes = changed_paths_under(driver_commit_sha, head, f'{E2E_TREE_PATH}/')
+        except RuntimeError as e:
+            return None, str(e), 1
+        if driver_changes:
+            return None, (f'e2e run frozen at {driver_commit_sha[:12]} is stale: {len(driver_changes)} file(s) under '
+                          f'{E2E_SCOPE_PREFIX} changed before HEAD {head[:12]} ({", ".join(driver_changes[:5])})'), 1
+        match_mode = 'frozen_commit_ancestor'
+        if driver_tree_sha is None:
+            tree_mismatch_reason = (
+                f'run journal recorded driverCommitSha {driver_commit_sha[:12]} without driverTreeSha; '
+                f'verified ancestor of {head[:12]} with no {E2E_SCOPE_PREFIX} changes since'
+            )
+        else:
+            changed_note = ', '.join(full_send_changes[:5]) or 'non-driver paths'
+            tree_mismatch_reason = (
+                f'{E2E_TREE_PATH}/ tree differed ({driver_tree_sha[:12]} vs {head_tree_sha[:12]}) due to non-driver '
+                f'changes ({changed_note}); verified frozen driver commit {driver_commit_sha[:12]} is an ancestor '
+                f'of {head[:12]} with no {E2E_SCOPE_PREFIX} changes since'
+            )
+
+    return {
+        'ok': True,
+        'run_id': run_id,
+        'run_dir': str(resolved_dir),
+        'journal_sha256': journal_sha256,
+        'repo_slug': repo_slug,
+        'base_sha': base_sha,
+        'pr_number': pr_number,
+        'pr_url': pr_url,
+        'run_head_sha': run_head_sha,
+        'merge_commit_sha': merge_commit_sha,
+        'merge_method': method,
+        'driver_source': driver_source,
+        'driver_commit_sha': driver_commit_sha,
+        'driver_tree_sha': driver_tree_sha,
+        'head_tree_sha': head_tree_sha,
+        'match_mode': match_mode,
+        'tree_mismatch_reason': tree_mismatch_reason,
+    }, None, 0
+
+
+def verify_e2e_run_dir(run_dir: Path, head: str) -> Json:
+    data, err, code = _check_e2e_run_dir(run_dir, head)
+    if err is not None or data is None:
+        die(err or 'e2e run verification failed', code)
+    return data
+
+
+def validate_e2e_receipt(rec: Json, head: str) -> str | None:
+    if rec.get('ok') is not True:
+        return f'e2e receipt did not record ok=true on {head[:12]}'
+    if rec.get('head') != head:
+        return f'e2e receipt is not bound to {head[:12]}'
+    run_dir_raw = rec.get('run_dir')
+    if not isinstance(run_dir_raw, str) or not run_dir_raw.strip():
+        return 'e2e receipt missing run_dir'
+    journal_sha = rec.get('journal_sha256')
+    if not isinstance(journal_sha, str) or not SHA256_RE.match(journal_sha):
+        return 'e2e receipt has invalid journal_sha256'
+    run_dir = Path(run_dir_raw)
+    live_data, err, _ = _check_e2e_run_dir(run_dir, head, expected_journal_sha256=journal_sha)
+    if err is not None or live_data is None:
+        return err or 'e2e receipt failed live re-verification'
+    if rec.get('journal_sha256') != live_data.get('journal_sha256'):
+        return f'e2e receipt journal_sha256 disagrees with parsed journal bytes'
+    for key in (
+        'run_id', 'repo_slug', 'base_sha', 'pr_number', 'pr_url', 'run_head_sha',
+        'merge_commit_sha', 'merge_method', 'driver_commit_sha', 'driver_tree_sha',
+        'head_tree_sha', 'match_mode',
+    ):
+        if rec.get(key) != live_data.get(key):
+            return f'e2e receipt field {key!r} disagrees with live verified run evidence'
+    if rec.get('match_mode') == 'frozen_commit_ancestor':
+        reason = rec.get('tree_mismatch_reason')
+        if not isinstance(reason, str) or not reason.strip():
+            return 'e2e receipt frozen_commit_ancestor missing tree_mismatch_reason'
+    return None
+
+
+def record_e2e(run_dir_arg: str) -> int:
+    require_clean('e2e')
+    head = git('rev-parse', 'HEAD')
+    path = receipts_path()
+    data = verify_e2e_run_dir(Path(run_dir_arg), head)
+    with receipt_lock(path):
+        require_clean('e2e')
+        if git('rev-parse', 'HEAD') != head or receipts_path() != path:
+            die('HEAD or branch changed while recording e2e receipt; run `gate record e2e --run-dir <dir>` again')
+        append_receipt_unlocked('e2e', data, head=head, path=path)
     return 0
 
 
@@ -1590,6 +2036,66 @@ def evaluate(repo: str, number: int, *, auto: bool = False) -> list[Json]:
                 else:
                     add('canary', True, f'passed ({", ".join(CANARY_REQUIRED_VARIANTS)}) on {head[:12]}')
 
+    # Real-run e2e gate (Tier 2): required on PRs touching skills/full-send/driver/ when
+    # skills/full-send/gate.json sets require_e2e_receipt=true on GitHub's live PR base tip,
+    # the merge-base, or PR HEAD. Merge-base scopes the changed driver files.
+    head_cfg_exists, head_cfg, head_cfg_err = read_gate_config(head)
+    e2e_base, e2e_base_err = pr_scope_base(pr, 'the e2e scope check', 'check')
+    pr_base_tip = pr_base_commit(pr)
+    tip_cfg_exists = False
+    tip_cfg: Json = {}
+    tip_cfg_err: str | None = None
+    base_cfg_exists = False
+    base_cfg: Json = {}
+    base_cfg_err: str | None = None
+    if e2e_base:
+        base_cfg_exists, base_cfg, base_cfg_err = read_gate_config(e2e_base)
+    if pr_base_tip and not e2e_base_err:
+        tip_cfg_exists, tip_cfg, tip_cfg_err = read_gate_config(pr_base_tip)
+    has_policy_err = bool(head_cfg_err or base_cfg_err or tip_cfg_err)
+    if (tip_cfg_exists or base_cfg_exists or head_cfg_exists or has_policy_err
+            or (e2e_base_err and (repo_root_for_canary / 'skills' / 'full-send' / 'driver').exists())):
+        if head_cfg_err:
+            add('e2e', False, head_cfg_err)
+        elif tip_cfg_err:
+            add('e2e', False, tip_cfg_err)
+        elif base_cfg_err:
+            add('e2e', False, base_cfg_err)
+        elif e2e_base_err:
+            add('e2e', False, e2e_base_err)
+        else:
+            require_e2e = (
+                bool(tip_cfg.get('require_e2e_receipt'))
+                or bool(base_cfg.get('require_e2e_receipt'))
+                or bool(head_cfg.get('require_e2e_receipt'))
+            )
+            if not require_e2e:
+                add('e2e', True, 'not required (require_e2e_receipt is false)')
+            else:
+                assert e2e_base is not None
+                try:
+                    e2e_touched = changed_paths_under(e2e_base, head, E2E_SCOPE_PREFIX)
+                except RuntimeError as e:
+                    add('e2e', False, str(e))
+                else:
+                    if not e2e_touched:
+                        add('e2e', True, f'not required (PR does not touch {E2E_SCOPE_PREFIX})')
+                    else:
+                        e2e_recs = [r for r in on_head if r['kind'] == 'e2e']
+                        if not e2e_recs:
+                            add('e2e', False,
+                                f'no real-run e2e receipt on {head[:12]} (PR touches {len(e2e_touched)} '
+                                f'{E2E_SCOPE_PREFIX} file(s)); run `gate record e2e --run-dir <dir>` after the last commit')
+                        else:
+                            rec_e2e = e2e_recs[-1]
+                            e_err = validate_e2e_receipt(rec_e2e, head)
+                            if e_err:
+                                add('e2e', False, e_err)
+                            else:
+                                add('e2e', True,
+                                    f'verified {rec_e2e["run_id"]} ({rec_e2e["repo_slug"]}#{rec_e2e["pr_number"]} '
+                                    f'merged {rec_e2e["merge_commit_sha"][:12]}, {rec_e2e["match_mode"]}) on {head[:12]}')
+
     if not pr:
         return checks
     add('pushed', pr.get('headRefOid') == head,
@@ -1784,6 +2290,8 @@ def main(argv: list[str] | None = None) -> int:
     rr.add_argument('--pr', type=int, help='the PR this review covers, when the branch has more than one '
                                            '(default: the branch\'s PR, from gh)')
     rsub.add_parser('canary', help='run the Tier 1 deterministic replay canary (standard + moving_base) and record its receipt')
+    re2e = rsub.add_parser('e2e', help='verify a real fullsend run dir reached merge_recorded and record a Tier 2 e2e receipt')
+    re2e.add_argument('--run-dir', required=True, help='path to the completed fullsend run directory containing journal.jsonl')
     dr = sub.add_parser('drop', help='drop a proof command recorded by mistake; the gate shows each drop and its reason')
     dsub = dr.add_subparsers(dest='step', required=True)
     dp = dsub.add_parser('proof', help='drop a recorded proof command')
