@@ -2134,12 +2134,25 @@ def _extract_python_tests(source: str) -> list[str]:
         return ''
 
     def _expr_is_testcase(expr: ast.expr, bindings: dict[str, bool]) -> bool:
-        leaf = _attr_leaf(expr)
-        if not leaf:
-            return False
-        if leaf in bindings:
-            return bindings[leaf]
-        return leaf.endswith('TestCase')
+        if isinstance(expr, ast.Name):
+            if expr.id in bindings:
+                return bindings[expr.id]
+            return expr.id.endswith('TestCase')
+        if isinstance(expr, ast.Attribute):
+            # Qualified attribute (e.g. `unittest.TestCase`) is resolved on its module/object,
+            # independent of any local variable shadowing the leaf name `TestCase`.
+            return expr.attr.endswith('TestCase')
+        return False
+
+    def _merge_branch_bindings(base: dict[str, bool], branches: list[dict[str, bool]], *, exhaustive: bool) -> None:
+        all_keys: set[str] = set()
+        for br in branches:
+            all_keys.update(br.keys())
+        for k in all_keys:
+            if any(br.get(k) for br in branches):
+                base[k] = True
+            elif exhaustive and all((k in br and not br[k]) for br in branches):
+                base[k] = False
 
     def visit_stmts(
         stmts: list[ast.stmt],
@@ -2163,7 +2176,9 @@ def _extract_python_tests(source: str) -> list[str]:
                     if isinstance(tgt, ast.Name):
                         bindings[tgt.id] = val_is_tc
             elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-                bindings[node.target.id] = _expr_is_testcase(node.value, bindings) if node.value is not None else False
+                # Bare type annotations (`Case: type`) do not rebind the runtime value.
+                if node.value is not None:
+                    bindings[node.target.id] = _expr_is_testcase(node.value, bindings)
             elif isinstance(node, ast.ClassDef):
                 cls_is_tc = any(_expr_is_testcase(b, bindings) for b in node.bases)
                 bindings[node.name] = cls_is_tc
@@ -2183,19 +2198,26 @@ def _extract_python_tests(source: str) -> list[str]:
                 b_else = dict(bindings)
                 visit_stmts(node.body, class_stack, b_then, collect_class=collect_class)
                 visit_stmts(node.orelse, class_stack, b_else, collect_class=collect_class)
-                for k in set(b_then) | set(b_else):
-                    if b_then.get(k) or b_else.get(k):
-                        bindings[k] = True
-                    elif k in b_then and k in b_else:
-                        bindings[k] = False
-            elif isinstance(node, (ast.With, ast.AsyncWith, ast.For, ast.AsyncFor, ast.While)):
+                _merge_branch_bindings(bindings, [b_then, b_else], exhaustive=True)
+            elif isinstance(node, (ast.With, ast.AsyncWith)):
                 visit_stmts(node.body, class_stack, bindings, collect_class=collect_class)
-                visit_stmts(getattr(node, 'orelse', []), class_stack, bindings, collect_class=collect_class)
+            elif isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
+                # Loops may execute 0 times, so a rebinding inside the loop cannot erase an outer True binding.
+                b_body = dict(bindings)
+                b_else = dict(bindings)
+                visit_stmts(node.body, class_stack, b_body, collect_class=collect_class)
+                visit_stmts(getattr(node, 'orelse', []), class_stack, b_else, collect_class=collect_class)
+                _merge_branch_bindings(bindings, [dict(bindings), b_body, b_else], exhaustive=False)
             elif isinstance(node, ast.Try):
-                visit_stmts(node.body, class_stack, bindings, collect_class=collect_class)
+                b_try = dict(bindings)
+                visit_stmts(node.body, class_stack, b_try, collect_class=collect_class)
+                visit_stmts(node.orelse, class_stack, b_try, collect_class=collect_class)
+                branches = [b_try]
                 for h in node.handlers:
-                    visit_stmts(h.body, class_stack, dict(bindings), collect_class=collect_class)
-                visit_stmts(node.orelse, class_stack, bindings, collect_class=collect_class)
+                    b_h = dict(bindings)
+                    visit_stmts(h.body, class_stack, b_h, collect_class=collect_class)
+                    branches.append(b_h)
+                _merge_branch_bindings(bindings, branches, exhaustive=True)
                 visit_stmts(node.finalbody, class_stack, bindings, collect_class=collect_class)
 
     visit_stmts(tree.body, [], {'TestCase': True})
@@ -2629,12 +2651,20 @@ def _extract_kotlin_java_tests(source: str, *, journey_file: bool) -> list[str]:
     return found
 
 
+GO_TEST_MAIN_M_RE = re.compile(r'^\s*(?:[A-Za-z_]\w*\s+)?\*\s*(?:[A-Za-z_]\w*\.)?M\s*\)')
+
+
 def _extract_go_tests(source: str) -> list[str]:
     clean = _strip_c_like_comments_and_strings(source, backticks=True)
-    return [
-        m.group(1) for m in GO_TEST_FN_RE.finditer(clean)
-        if m.group(1) != 'TestMain' and (m.group(1) == 'Test' or not m.group(1)[4].islower())
-    ]
+    out: list[str] = []
+    for m in GO_TEST_FN_RE.finditer(clean):
+        name = m.group(1)
+        if name != 'Test' and name[4].islower():
+            continue
+        if name == 'TestMain' and GO_TEST_MAIN_M_RE.match(clean[m.end():]):
+            continue
+        out.append(name)
+    return out
 
 
 def extract_tests_from_source(path: str, source: str) -> list[str]:
@@ -3523,14 +3553,14 @@ def _cargo_root_workspace_members(worktree: Path) -> set[str] | None:
     return members_out
 
 
-RUST_PATH_INCLUDE_RE = re.compile(
-    r'#\[\s*path\s*=\s*"([^"]+)"\s*\]|\binclude!\s*\(\s*"([^"]+)"\s*\)'
-)
+RUST_PATH_ATTR_RE = re.compile(r'#\[\s*path\s*=\s*(?:r(#*)"(.*?)"\1|"([^"]+)")\s*\]', re.S)
+RUST_INCLUDE_MACRO_RE = re.compile(r'\binclude!\s*\(\s*(?:r(#*)"(.*?)"\1|"([^"]+)")\s*\)', re.S)
 
 
 def _rust_file_included_by_non_test(worktree: Path, target_abs: Path) -> bool:
-    """Return True if any non-standalone `.rs` file (e.g. under `src/` or `build.rs`) pulls `target_abs` in via
-    `#[path = "..."]` or `include!("...")`."""
+    """Return True if any `.rs` file pulls `target_abs` in via `#[path = "..."]` (normal or raw string,
+    including inside inline `mod foo { ... }` blocks) or `include!("...")`."""
+    mod_decl_re = re.compile(r'\bmod\s+([A-Za-z_]\w*)\b')
     for rs_file in worktree.rglob('*.rs'):
         if '.git' in rs_file.parts or 'target' in rs_file.parts:
             continue
@@ -3543,15 +3573,64 @@ def _rust_file_included_by_non_test(worktree: Path, target_abs: Path) -> bool:
             continue
         if 'path' not in raw and 'include!' not in raw:
             continue
-        # Strip comments only (keep string literals so path/include strings remain parseable).
         no_comments = re.sub(r'//[^\n]*', '', raw)
         no_comments = re.sub(r'/\*.*?\*/', '', no_comments, flags=re.S)
-        for m in RUST_PATH_INCLUDE_RE.finditer(no_comments):
-            inc = m.group(1) or m.group(2)
-            if not inc:
-                continue
-            if (rs_res.parent / inc).resolve() == target_abs:
+        # First check `include!(...)` (always relative to the containing file's directory).
+        for m in RUST_INCLUDE_MACRO_RE.finditer(no_comments):
+            inc = m.group(2) if m.group(2) is not None else m.group(3)
+            if inc and (rs_res.parent / inc).resolve() == target_abs:
                 return True
+        if 'path' not in no_comments:
+            continue
+        # Scan `#[path = ...]` while tracking inline `mod <name> { ... }` stack so inline-module paths resolve accurately.
+        brace_depth = 0
+        mod_stack: list[tuple[int, str]] = []
+        pending_mod: str | None = None
+        i = 0
+        n = len(no_comments)
+        while i < n:
+            ch = no_comments[i]
+            if ch == '{':
+                brace_depth += 1
+                if pending_mod is not None:
+                    mod_stack.append((brace_depth, pending_mod))
+                    pending_mod = None
+                i += 1
+                continue
+            if ch == '}':
+                while mod_stack and mod_stack[-1][0] == brace_depth:
+                    mod_stack.pop()
+                brace_depth = max(0, brace_depth - 1)
+                i += 1
+                continue
+            if ch == '#' and i + 1 < n and no_comments[i + 1] == '[':
+                pm = RUST_PATH_ATTR_RE.match(no_comments, i)
+                if pm:
+                    inc = pm.group(2) if pm.group(2) is not None else pm.group(3)
+                    if inc:
+                        rel_parts = [name for _, name in mod_stack]
+                        base_dirs = [rs_res.parent]
+                        if rel_parts:
+                            base_dirs.append(rs_res.parent.joinpath(*rel_parts))
+                        if rs_res.stem not in ('lib', 'main', 'mod'):
+                            base_dirs.append(rs_res.parent.joinpath(rs_res.stem, *rel_parts))
+                        if any((bd / inc).resolve() == target_abs for bd in base_dirs):
+                            return True
+                    i = pm.end()
+                    continue
+            if ch == 'm' and (i == 0 or not (no_comments[i - 1].isalnum() or no_comments[i - 1] == '_')):
+                mm = mod_decl_re.match(no_comments, i)
+                if mm:
+                    j = mm.end()
+                    while j < n and no_comments[j].isspace():
+                        j += 1
+                    if j < n and no_comments[j] == '{':
+                        pending_mod = mm.group(1)
+                        i = j
+                        continue
+                    i = mm.end()
+                    continue
+            i += 1
     return False
 
 
@@ -3625,13 +3704,13 @@ def _cargo_file_target_kinds(worktree: Path, rel_path: str) -> tuple[bool, bool]
                             matched_kinds.add(k)
 
     # Every candidate Cargo.toml NOT covered by `cargo metadata` MUST be authoritatively parsed by `tomllib`;
-    # otherwise classification is uncertain and we fail closed (refuse whole-file overlay).
-    has_tomllib = False
+    # if `tomllib` is absent OR raises a TOML parse error, classification is uncertain and we fail closed.
+    tomllib_mod: Any = None
     try:
-        import tomllib  # noqa: F401
-        has_tomllib = True
+        import tomllib as _tomllib
+        tomllib_mod = _tomllib
     except Exception:
-        pass
+        tomllib_mod = None
 
     uncertain = False
     for ct in candidate_cts:
@@ -3639,12 +3718,18 @@ def _cargo_file_target_kinds(worktree: Path, rel_path: str) -> tuple[bool, bool]
         if ct_res in seen_pkg_manifests:
             continue
         seen_pkg_manifests.add(ct_res)
-        # Skip pure virtual workspace manifests (no `[package]`) from uncertainty, while still checking any targets.
-        has_ws, has_pkg, _, _, _ = _cargo_toml_workspace_lists(ct_res)
-        if has_ws and not has_pkg:
-            continue
-        if not has_tomllib:
-            uncertain = True
+        if tomllib_mod is None:
+            has_ws, has_pkg, _, _, _ = _cargo_toml_workspace_lists(ct_res)
+            if not (has_ws and not has_pkg):
+                uncertain = True
+        else:
+            try:
+                parsed_data = tomllib_mod.loads(ct_res.read_text(encoding='utf-8', errors='replace'))
+            except Exception:
+                uncertain = True
+                continue
+            if isinstance(parsed_data.get('workspace'), dict) and 'package' not in parsed_data:
+                continue
         _, _, lib_path, _, test_entries, non_test_paths = _parse_cargo_toml_manifest(ct_res)
         for p in non_test_paths:
             if (ct_res.parent / p).resolve() == target_abs:
