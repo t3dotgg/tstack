@@ -1770,7 +1770,7 @@ KOTLIN_TEST_ATTR_RE = re.compile(r'@(?:Test|ParameterizedTest)\b(?:\s*\([^)]*\))
 KOTLIN_FUN_RE = re.compile(r'\bfun\s+(?:`([^`]+)`|([A-Za-z_]\w*))\s*[<(]')
 JAVA_METHOD_RE = re.compile(r'\b(?:void|[A-Za-z_][\w<>,\s\[\]]*)\s+([A-Za-z_]\w*)\s*\(')
 KOTLIN_JOURNEY_FUN_RE = re.compile(r'\bfun\s+Journey\.([A-Za-z_]\w*)\s*\(')
-GO_TEST_FN_RE = re.compile(r'(?m)^\s*func\s+(Test[A-Za-z0-9_]*)\s*\(')
+GO_TEST_FN_RE = re.compile(r'(?m)^\s*func\s+(Test\w*)\s*\(')
 JS_TEST_MODIFIERS = {
     'only', 'skip', 'todo', 'concurrent', 'failing', 'fails', 'serial', 'each', 'runIf', 'skipIf',
     'effect', 'live', 'scoped', 'scopedLive', 'flakyTest', 'prop', 'layer',
@@ -2145,6 +2145,8 @@ def _extract_python_tests(source: str) -> list[str]:
         return False
 
     def _merge_branch_bindings(base: dict[str, bool], branches: list[dict[str, bool]], *, exhaustive: bool) -> None:
+        if not branches:
+            return
         all_keys: set[str] = set()
         for br in branches:
             all_keys.update(br.keys())
@@ -2160,8 +2162,16 @@ def _extract_python_tests(source: str) -> list[str]:
         bindings: dict[str, bool],
         *,
         collect_class: bool = False,
-    ) -> None:
+        break_snapshots: list[dict[str, bool]] | None = None,
+    ) -> bool:
+        """Visit statements sequentially; return True if control unconditionally exits (break/continue/return/raise)."""
         for node in stmts:
+            if isinstance(node, ast.Break):
+                if break_snapshots is not None:
+                    break_snapshots.append(dict(bindings))
+                return True
+            if isinstance(node, (ast.Continue, ast.Return, ast.Raise)):
+                return True
             if isinstance(node, ast.ImportFrom):
                 for alias in node.names:
                     local = alias.asname or alias.name
@@ -2196,35 +2206,63 @@ def _extract_python_tests(source: str) -> list[str]:
             elif isinstance(node, ast.If):
                 b_then = dict(bindings)
                 b_else = dict(bindings)
-                visit_stmts(node.body, class_stack, b_then, collect_class=collect_class)
-                visit_stmts(node.orelse, class_stack, b_else, collect_class=collect_class)
-                _merge_branch_bindings(bindings, [b_then, b_else], exhaustive=True)
+                then_ex = visit_stmts(node.body, class_stack, b_then, collect_class=collect_class, break_snapshots=break_snapshots)
+                else_ex = visit_stmts(node.orelse, class_stack, b_else, collect_class=collect_class, break_snapshots=break_snapshots)
+                live: list[dict[str, bool]] = []
+                if not then_ex:
+                    live.append(b_then)
+                if not else_ex:
+                    live.append(b_else)
+                if not live:
+                    return True
+                _merge_branch_bindings(bindings, live, exhaustive=True)
             elif isinstance(node, (ast.With, ast.AsyncWith)):
-                visit_stmts(node.body, class_stack, bindings, collect_class=collect_class)
+                if visit_stmts(node.body, class_stack, bindings, collect_class=collect_class, break_snapshots=break_snapshots):
+                    return True
             elif isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
-                # Loops may execute 0 times (preserving outer True bindings) or >=1 times (propagating loop bindings into else).
+                # Loop `else` runs ONLY when the loop finishes without `break` (0 iterations or fallthrough iterations).
                 b_body = dict(bindings)
-                visit_stmts(node.body, class_stack, b_body, collect_class=collect_class)
+                loop_breaks: list[dict[str, bool]] = []
+                body_ex = visit_stmts(node.body, class_stack, b_body, collect_class=collect_class, break_snapshots=loop_breaks)
                 b_else = dict(bindings)
-                _merge_branch_bindings(b_else, [dict(bindings), b_body], exhaustive=False)
-                visit_stmts(getattr(node, 'orelse', []), class_stack, b_else, collect_class=collect_class)
-                _merge_branch_bindings(bindings, [dict(bindings), b_body, b_else], exhaustive=False)
+                if not body_ex:
+                    _merge_branch_bindings(b_else, [dict(bindings), b_body], exhaustive=False)
+                visit_stmts(getattr(node, 'orelse', []), class_stack, b_else, collect_class=collect_class, break_snapshots=break_snapshots)
+                post_branches = [dict(bindings), b_else, *loop_breaks]
+                if not body_ex:
+                    post_branches.append(b_body)
+                _merge_branch_bindings(bindings, post_branches, exhaustive=False)
             elif isinstance(node, ast.Try):
+                # Exceptions may happen at any statement in `try`, so capture reachable True bindings before AND after each stmt.
                 b_try = dict(bindings)
-                visit_stmts(node.body, class_stack, b_try, collect_class=collect_class)
-                # Exceptions may happen after assignments in the try body, so reachable True bindings flow into handlers.
                 b_handler_base = dict(bindings)
-                for k, v in b_try.items():
-                    if v:
-                        b_handler_base[k] = True
-                visit_stmts(node.orelse, class_stack, b_try, collect_class=collect_class)
-                branches = [b_try]
+                try_ex = False
+                for st in node.body:
+                    for k, v in b_try.items():
+                        if v:
+                            b_handler_base[k] = True
+                    st_ex = visit_stmts([st], class_stack, b_try, collect_class=collect_class, break_snapshots=break_snapshots)
+                    for k, v in b_try.items():
+                        if v:
+                            b_handler_base[k] = True
+                    if st_ex:
+                        try_ex = True
+                        break
+                live_try: list[dict[str, bool]] = []
+                if not try_ex:
+                    if not visit_stmts(node.orelse, class_stack, b_try, collect_class=collect_class, break_snapshots=break_snapshots):
+                        live_try.append(b_try)
                 for h in node.handlers:
                     b_h = dict(b_handler_base)
-                    visit_stmts(h.body, class_stack, b_h, collect_class=collect_class)
-                    branches.append(b_h)
-                _merge_branch_bindings(bindings, branches, exhaustive=True)
-                visit_stmts(node.finalbody, class_stack, bindings, collect_class=collect_class)
+                    if not visit_stmts(h.body, class_stack, b_h, collect_class=collect_class, break_snapshots=break_snapshots):
+                        live_try.append(b_h)
+                if live_try:
+                    _merge_branch_bindings(bindings, live_try, exhaustive=True)
+                if visit_stmts(node.finalbody, class_stack, bindings, collect_class=collect_class, break_snapshots=break_snapshots):
+                    return True
+                if not live_try:
+                    return True
+        return False
 
     visit_stmts(tree.body, [], {'TestCase': True})
     return found
@@ -2968,7 +3006,7 @@ PYTEST_SUMMARY_RE = re.compile(r'^(PASSED|FAILED|ERROR)\s+([^\s:]+\.py)::([^\s]+
 BUN_VITEST_LINE_RE = re.compile(r'^(✓|✔|\(pass\)|✗|×|✘|\(fail\))\s+(.+?)(?:\s+\[[^\]]+\])?\s*$')
 CARGO_RUNNING_RE = re.compile(r'^Running\s+(?:unittests\s+)?([^\s(]+)\s+\(([^)]+)\)\s*$')
 CARGO_TEST_LINE_RE = re.compile(r'^test\s+([A-Za-z0-9_:]+)\s+\.\.\.\s+(ok|FAILED)\s*$')
-GO_TEST_LINE_RE = re.compile(r'^---\s+(PASS|FAIL):\s+([A-Za-z0-9_/]+)\b')
+GO_TEST_LINE_RE = re.compile(r'^---\s+(PASS|FAIL):\s+([\w/]+)\b')
 GO_PKG_FOOTER_RE = re.compile(r'^(ok|FAIL|\?)\s+(\S+)(?:\s|$)')
 XCTEST_MAC_LINE_RE = re.compile(r"^Test Case '-\[([A-Za-z0-9_]+)\.([A-Za-z0-9_]+)\s+([A-Za-z0-9_]+)\]'\s+(passed|failed)\b")
 XCTEST_LINUX_LINE_RE = re.compile(r"^Test Case '([A-Za-z0-9_]+)\.([A-Za-z0-9_]+)\.([A-Za-z0-9_]+)'\s+(passed|failed)\b")
@@ -3563,10 +3601,77 @@ RUST_PATH_ATTR_RE = re.compile(r'#\[\s*path\s*=\s*(?:r(#*)"(.*?)"\1|"([^"]+)")\s
 RUST_INCLUDE_MACRO_RE = re.compile(r'\binclude!\s*\(\s*(?:r(#*)"(.*?)"\1|"([^"]+)")\s*\)', re.S)
 
 
+def _strip_rust_comments_keep_strings(source: str) -> str:
+    """Replace Rust line (`//`) and nested block (`/* ... */`) comments with spaces while preserving
+    string/raw-string literals and exact character offsets."""
+    out: list[str] = []
+    n = len(source)
+    i = 0
+    while i < n:
+        ch = source[i]
+        nxt = source[i + 1] if i + 1 < n else ''
+        if ch == '/' and nxt == '/':
+            while i < n and source[i] != '\n':
+                out.append(' ')
+                i += 1
+            continue
+        if ch == '/' and nxt == '*':
+            out.extend((' ', ' '))
+            i += 2
+            depth = 1
+            while i < n and depth > 0:
+                if source[i] == '/' and i + 1 < n and source[i + 1] == '*':
+                    depth += 1
+                    out.extend((' ', ' '))
+                    i += 2
+                elif source[i] == '*' and i + 1 < n and source[i + 1] == '/':
+                    depth -= 1
+                    out.extend((' ', ' '))
+                    i += 2
+                else:
+                    out.append('\n' if source[i] == '\n' else ' ')
+                    i += 1
+            continue
+        if ch == 'r' and (i == 0 or not (source[i - 1].isalnum() or source[i - 1] == '_')):
+            j = i + 1
+            while j < n and source[j] == '#':
+                j += 1
+            if j < n and source[j] == '"':
+                hashes = j - (i + 1)
+                closing = '"' + ('#' * hashes)
+                out.append(source[i:j + 1])
+                i = j + 1
+                while i < n:
+                    if source.startswith(closing, i):
+                        out.append(closing)
+                        i += len(closing)
+                        break
+                    out.append(source[i])
+                    i += 1
+                continue
+        if ch == '"':
+            out.append('"')
+            i += 1
+            while i < n:
+                if source[i] == '\\' and i + 1 < n:
+                    out.append(source[i:i + 2])
+                    i += 2
+                    continue
+                c = source[i]
+                out.append(c)
+                i += 1
+                if c == '"':
+                    break
+            continue
+        out.append(ch)
+        i += 1
+    return ''.join(out)
+
+
 def _rust_file_included_by_non_test(worktree: Path, target_abs: Path) -> bool:
     """Return True if any `.rs` file pulls `target_abs` in via `#[path = "..."]` (normal or raw string,
-    including inside inline `mod foo { ... }` blocks with or without their own `#[path]`) or `include!("...")`.
-    Uses comment-and-string-stripped mirror text for brace/mod tracking so braces inside strings never desync scope."""
+    with optional comments inside the attribute, including inside inline `mod foo { ... }` blocks with or
+    without their own `#[path]`) or `include!("...")`."""
     mod_decl_re = re.compile(r'\bmod\s+([A-Za-z_]\w*)\b')
     for rs_file in worktree.rglob('*.rs'):
         if '.git' in rs_file.parts or 'target' in rs_file.parts:
@@ -3581,17 +3686,18 @@ def _rust_file_included_by_non_test(worktree: Path, target_abs: Path) -> bool:
         if 'path' not in raw and 'include!' not in raw:
             continue
         clean = _strip_c_like_comments_and_strings(raw, rust=True)
-        # Check `include!(...)` at positions where `include!` appears in non-comment/non-string Rust code.
+        no_comments = _strip_rust_comments_keep_strings(raw)
+        # Check `include!(...)` at positions where `include!` appears in non-comment/non-string Rust code,
+        # matching against `no_comments` so comments inside `include!(/* ... */ "...")` are ignored.
         for m in re.finditer(r'\binclude!\s*\(', clean):
-            im = RUST_INCLUDE_MACRO_RE.match(raw, m.start())
+            im = RUST_INCLUDE_MACRO_RE.match(no_comments, m.start())
             if im:
                 inc = im.group(2) if im.group(2) is not None else im.group(3)
                 if inc and (rs_res.parent / inc).resolve() == target_abs:
                     return True
         if 'path' not in clean:
             continue
-        # Track inline `mod <name> { ... }` stack (including an inline module's own `#[path = "..."]`) on `clean`
-        # while reading exact literal string values from `raw` at identical character offsets.
+        # Track inline `mod <name> { ... }` stack on `clean` while matching `#[path ... = ...]` on `no_comments`.
         brace_depth = 0
         mod_stack: list[tuple[int, str]] = []  # (brace_depth, path_segment_or_override)
         pending_mod: str | None = None
@@ -3637,7 +3743,7 @@ def _rust_file_included_by_non_test(worktree: Path, target_abs: Path) -> bool:
                 i += 1
                 continue
             if ch == '#' and i + 1 < n and clean[i + 1] == '[':
-                pm = RUST_PATH_ATTR_RE.match(raw, i)
+                pm = RUST_PATH_ATTR_RE.match(no_comments, i)
                 if pm:
                     inc = pm.group(2) if pm.group(2) is not None else pm.group(3)
                     if inc:
