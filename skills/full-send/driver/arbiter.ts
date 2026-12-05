@@ -394,6 +394,14 @@ export function isVerifiedSettledDismissal(
   return true;
 }
 
+/**
+ * A ruling covers a finding only at the severity it was made for. Before R-P19 only blockers were arbitrated,
+ * so journals written then replay exactly as before: a finding re-raised at another severity stays open.
+ */
+function rulingMatchesSeverity(ruling: ArbiterRulingRecord, finding: Pick<ReviewerFinding, "severity">): boolean {
+  return ruling.finding.severity === finding.severity;
+}
+
 export function matchesSettledDismissal(
   finding: ReviewerFinding,
   settled: ArbiterRulingRecord,
@@ -401,6 +409,7 @@ export function matchesSettledDismissal(
   checkers?: Readonly<Record<string, CheckerRunRecord>>,
   anchorCtx?: FindingAnchorContext,
 ): boolean {
+  if (!rulingMatchesSeverity(settled, finding)) return false;
   if (!isVerifiedSettledDismissal(settled, lock, checkers)) return false;
   if (normalizeFindingFile(finding.file) !== normalizeFindingFile(settled.finding.file)) return false;
   if (normalizeFindingSummary(finding.summary) !== normalizeFindingSummary(settled.finding.summary)) return false;
@@ -445,7 +454,7 @@ export function isArbiterRulingDowngraded(
 }
 
 export function findUpheldRulingOnHead(
-  finding: Pick<ReviewerFinding, "id" | "file" | "line" | "summary">,
+  finding: Pick<ReviewerFinding, "id" | "file" | "line" | "summary" | "severity">,
   headSha: string,
   arbiterRulings: ReadonlyArray<ArbiterRulingRecord>,
   downgradedFindings?: ReadonlyArray<DowngradedFindingRecord>,
@@ -456,6 +465,7 @@ export function findUpheldRulingOnHead(
       r.headSha === headSha &&
       (r.outcome === "upheld" || r.outcome === "decided_for_reviewer") &&
       r.findingKey === key &&
+      rulingMatchesSeverity(r, finding) &&
       !isArbiterRulingDowngraded(r, downgradedFindings),
   );
 }
@@ -861,6 +871,7 @@ export async function resolveDisputesWithArbiter(params: ResolveDisputesParams):
         r.headSha === params.headSha &&
         (r.outcome === "upheld" || r.outcome === "decided_for_reviewer") &&
         r.findingKey === key &&
+        rulingMatchesSeverity(r, item.finding) &&
         !isArbiterRulingDowngraded(r, existingDowngrades),
     );
     if (earlierUpheld) {

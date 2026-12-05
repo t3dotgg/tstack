@@ -298,7 +298,8 @@ export interface RunReviewLoopParams extends ReviewRoundContext {
   readonly runtimeMode?: "approval-required" | "auto";
   readonly extraMaxRounds?: number;
   readonly allowBaseShaAdvance?: boolean;
-  readonly driverRequiredFiles?: ReadonlyArray<string>;
+  /** Files the driver itself made the builder commit, resolved for each reviewed head (R-P18). */
+  readonly getDriverRequiredFiles?: (info: { readonly round: number; readonly headSha: string }) => ReadonlyArray<string>;
 }
 
 export type RunReviewLoopResult =
@@ -3117,6 +3118,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
     let reviewOutput: ReviewerOutput;
     let briefSha256: string;
     let roundCompletedSeq: number | undefined;
+    const driverRequiredFiles = params.getDriverRequiredFiles?.({ round, headSha: currentHeadSha }) ?? [];
 
     if (activeResume?.status === "completed") {
       if (!activeResume.briefSha256) {
@@ -3176,7 +3178,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
           proofSummary: effectiveCtx.proofSummary,
           sweepGroups: effectiveCtx.sweepGroups,
           integrityRulings: effectiveCtx.integrityRulings,
-          ...(params.driverRequiredFiles?.length ? { driverRequiredFiles: params.driverRequiredFiles } : {}),
+          ...(driverRequiredFiles.length > 0 ? { driverRequiredFiles } : {}),
           ...(verifiedSettledForBrief.length > 0
             ? { settledDismissals: verifiedSettledForBrief.map(formatSettledDismissalForBrief) }
             : {}),
@@ -3668,7 +3670,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
           proofSummary: roundContext.proofSummary,
           sweepGroups: roundContext.sweepGroups,
           integrityRulings: roundContext.integrityRulings,
-          ...(params.driverRequiredFiles?.length ? { driverRequiredFiles: params.driverRequiredFiles } : {}),
+          ...(driverRequiredFiles.length > 0 ? { driverRequiredFiles } : {}),
           lock: params.lock,
           capabilities: params.capabilities,
           client: params.client,

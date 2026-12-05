@@ -1,4 +1,4 @@
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { verifyBriefIntegrity } from "./brief.ts";
@@ -1877,8 +1877,8 @@ export async function reconcileAllPendingCappedCheckers(
 export const T3_MESSAGE_MAX_CHARS = 120_000;
 /** Briefs longer than this are never sent inline; the whole brief goes into the checker's checkout instead. */
 export const INLINE_BRIEF_MAX_CHARS = 100_000;
-/** Workspace-root file that carries an oversized brief, hidden from `git status` via `.git/info/exclude`. */
-export const OVERSIZED_BRIEF_FILENAME = ".fullsend-brief.md";
+/** Where an oversized brief goes, relative to the checker's workspace root. Inside `.git/`, so no tracked path can collide. */
+export const OVERSIZED_BRIEF_PATH = ".git/fullsend-brief.md";
 
 /**
  * R-P20: never send an unbounded brief inline. A brief that fits is sent as-is. A larger one is written whole,
@@ -1891,18 +1891,11 @@ export function prepareCheckerLaunchMessage(params: {
   readonly checkoutDir: string;
 }): string {
   if (params.briefText.length <= INLINE_BRIEF_MAX_CHARS) return params.briefText;
-  const briefFile = join(params.checkoutDir, OVERSIZED_BRIEF_FILENAME);
-  writeFileSync(briefFile, params.briefText, { encoding: "utf8", mode: 0o600 });
-  const excludePath = join(params.checkoutDir, ".git", "info", "exclude");
-  const excluded = existsSync(excludePath) ? readFileSync(excludePath, "utf8") : "";
-  if (!excluded.split(/\r?\n/u).includes(`/${OVERSIZED_BRIEF_FILENAME}`)) {
-    mkdirSync(join(params.checkoutDir, ".git", "info"), { recursive: true });
-    appendFileSync(excludePath, `${excluded.length > 0 && !excluded.endsWith("\n") ? "\n" : ""}/${OVERSIZED_BRIEF_FILENAME}\n`);
-  }
+  writeFileSync(join(params.checkoutDir, OVERSIZED_BRIEF_PATH), params.briefText, { encoding: "utf8", mode: 0o600 });
   return [
     "# Your brief is in a file",
     "",
-    `Your brief is ${params.briefText.length} characters, too large to send in this message, so the driver wrote it, complete and unabridged, to \`${OVERSIZED_BRIEF_FILENAME}\` at the root of this workspace (sha256 \`${params.briefSha256}\`).`,
+    `Your brief is ${params.briefText.length} characters, too large to send in this message, so the driver wrote it, complete and unabridged, to \`${OVERSIZED_BRIEF_PATH}\` under the root of this workspace (sha256 \`${params.briefSha256}\`).`,
     "",
     "- Read that whole file before doing anything else. It is your complete and only brief: it starts with the verbatim user request and contains every item you must rule on.",
     "- Follow its instructions exactly, including the output it asks for. Do not answer from this message alone.",
