@@ -31,6 +31,9 @@ jobs:
       - uses: actions/setup-python@v7.1.0
         with:
           python-version: "3.13"
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.5"
       - name: Fetch the test-integrity scan and answer-key tool
         run: |
           curl -fsSL -o "$RUNNER_TEMP/scan.py" \

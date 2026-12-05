@@ -104,21 +104,8 @@ test("computeTestBudget and builder brief state exact S/M/L budgets and instruct
     expect(capturedBuilderMessage).toContain("- **Tier:** `L` (9 locked answer-key rule(s))");
     expect(capturedBuilderMessage).toContain("- **Allowance:** at most **1 added journey** + **4 added tests** across the PR diff.");
     expect(capturedBuilderMessage).toContain("Pick the most important tests");
-  } finally {
-    rmSync(tmp, { recursive: true, force: true });
-  }
-});
 
-test("reviewer and integrity_judge briefs forbid requesting more tests", () => {
-  const tmp = mkdtempSync(join(tmpdir(), "tstack-checker-budget-"));
-  try {
-    const requestPath = join(tmp, "request.txt");
-    const requestBytes = Buffer.from("Add get command.\n", "utf8");
-    writeFileSync(requestPath, requestBytes);
-    const requestSha = sha256Bytes(requestBytes);
-    const baseSha = "a".repeat(40);
-    const headSha = "b".repeat(40);
-
+    const requestSha = sha256Bytes(Buffer.from(requestText, "utf8"));
     const reviewerBrief = assembleBrief({
       runDir: tmp,
       requestPath,

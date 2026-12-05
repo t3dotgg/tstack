@@ -1747,22 +1747,16 @@ BUDGET_NON_CODE_EXTS = (
     '.xml', '.plist', '.properties', '.snap', '.golden', '.png', '.jpg', '.jpeg', '.svg',
     '.gif', '.pdf', '.webp', '.ico', '.html', '.css',
 )
-BUDGET_TEST_DIRS = {'test', 'tests', '__tests__', 'spec', 'specs', 'commontest', 'androidtest', 'unittest'}
+BUDGET_TEST_DIRS = {'test', 'tests', '__tests__', 'spec', 'specs'}
 BUDGET_JOURNEY_DIRS = {'journeys', 'e2e'}
 BUDGET_TEST_NAME_RE = re.compile(
-    r'(?:^test_.*\.py|_test\.(?:py|go|rs|exs?)|\.(?:test|spec)\.[cm]?[jt]sx?|'
-    r'Tests?\.swift|Tests?\.kt|Tests?\.java|_tests?\.rs|_spec\.rb|^tests?\.rs)$'
+    r'(?:^test_.*\.py|_test\.py|(?:\.|_)(?:test|spec)\.[cm]?[jt]sx?)$'
 )
 BUDGET_JOURNEY_NAME_RE = re.compile(
-    r'(?:^journeys?\.rs$|\.journey\.[cm]?[jt]sx?$|Journeys?\.swift$|Journeys?\.kt$|'
-    r'^test_.*journey.*\.py$|_journey\.py$)'
+    r'(?:(?:\.|_)journey(?:\.(?:test|spec))?\.[cm]?[jt]sx?$|^test_.*journey.*\.py$|_journey\.py$)'
 )
-BUDGET_JOURNEY_EXCLUDED_FILES = {
-    'GeneratedJourneys.swift',
-    'JourneyKit.swift',
-    'Journey.kt',
-}
-JS_RUNNER_FILE_RE = re.compile(r'(?:\.(?:test|spec|journey)|_(?:test|spec|journey))\.[cm]?[jt]sx?$')
+BUDGET_JOURNEY_EXCLUDED_FILES: set[str] = set()
+BUN_TEST_FILE_RE = re.compile(r'(?:\.(?:test|spec|journey)|_(?:test|spec|journey))\.[cm]?[jt]sx?$')
 
 
 def test_budget_for_rules(rule_count: int) -> tuple[str, int, int]:
@@ -1922,13 +1916,7 @@ def _check_rule_set_immutability(existing: list[Json], key_sha: str, recorded_ru
 
 
 def is_budget_excluded_file(path: str) -> bool:
-    p = PurePosixPath(path)
-    name = p.name
-    if name in BUDGET_JOURNEY_EXCLUDED_FILES:
-        return True
-    if name == 'Journeys.kt' and any(seg.lower() == 'runner' for seg in p.parts[:-1]):
-        return True
-    return False
+    return PurePosixPath(path).name in BUDGET_JOURNEY_EXCLUDED_FILES
 
 
 def is_journey_file(path: str) -> bool:
@@ -1950,19 +1938,11 @@ def is_standalone_test_file(path: str) -> bool:
     parts = PurePosixPath(path).parts
     if BUDGET_TEST_NAME_RE.search(parts[-1]):
         return True
-    return any(
-        seg.lower() in BUDGET_TEST_DIRS or seg.endswith(('Tests', 'Test'))
-        for seg in parts[:-1]
-    )
+    return any(seg.lower() in BUDGET_TEST_DIRS for seg in parts[:-1])
 
 
 def is_test_budget_file(path: str) -> bool:
-    if is_budget_excluded_file(path):
-        return False
-    if is_standalone_test_file(path):
-        return True
-    # Inline Rust `#[cfg(test)]` modules live inside `.rs` source files.
-    return path.endswith('.rs')
+    return is_standalone_test_file(path)
 
 
 def _norm_repo_rel(path: str) -> str:
@@ -2017,19 +1997,7 @@ def _parse_name_status_z(raw: str) -> list[tuple[str, str, str | None]]:
     return entries
 
 
-def _cargo_env(repo_root: Path) -> dict[str, str]:
-    env = dict(os.environ)
-    if Path('/usr/bin/cc').is_file():
-        env.setdefault('CC', '/usr/bin/cc')
-        env.setdefault('CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER', '/usr/bin/cc')
-        env.setdefault('CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER', '/usr/bin/cc')
-    build_dir = repo_root / '.build'
-    if 'CARGO_TARGET_DIR' not in env and build_dir.exists():
-        env['CARGO_TARGET_DIR'] = str(build_dir.resolve() / 'gate-list-target')
-    return env
-
-
-def _js_env(repo_root: Path) -> dict[str, str]:
+def _bun_env(repo_root: Path) -> dict[str, str]:
     env = dict(os.environ)
     nm = repo_root / 'node_modules'
     if nm.is_dir():
@@ -2150,236 +2118,64 @@ def _list_python_tests(worktree: Path, rel_paths: list[str], repo_root: Path) ->
     return out
 
 
-def _list_js_ts_tests(worktree: Path, rel_paths: list[str], repo_root: Path) -> dict[str, list[str]]:
+def _list_bun_tests(worktree: Path, rel_paths: list[str], repo_root: Path) -> dict[str, list[str]]:
     existing = sorted({p for p in rel_paths if (worktree / p).is_file()})
     if not existing:
         return {}
-    env = _js_env(repo_root)
-    out: dict[str, list[str]] = {}
-    wt_resolved = worktree.resolve()
-
-    vitest_bin = repo_root / 'node_modules' / '.bin' / 'vitest'
-    has_vitest_cfg = any(
-        (worktree / cfg).is_file()
-        for cfg in (
-            'vitest.config.ts', 'vitest.config.js', 'vitest.config.mts', 'vitest.config.mjs',
-            'vite.config.ts', 'vite.config.js', 'vite.config.mts', 'vite.config.mjs',
-        )
-    )
-    if vitest_bin.is_file() and has_vitest_cfg:
-        proc = subprocess.run(
-            [str(vitest_bin), 'list', *existing],
-            cwd=worktree, env=env, capture_output=True, text=True,
-        )
-        if proc.returncode != 0:
-            detail = (proc.stderr or proc.stdout).strip()[:400]
-            raise RuntimeError(f'vitest list failed (exit {proc.returncode}): {detail}')
-        for line in proc.stdout.splitlines():
-            s = ANSI_ESCAPE_RE.sub('', line).strip()
-            if ' > ' not in s:
-                continue
-            rel, name = s.split(' > ', 1)
-            if JS_RUNNER_FILE_RE.search(rel) and name.strip():
-                out.setdefault(_norm_repo_rel(rel), []).append(name.strip())
-        return out
-
     bun_bin = shutil.which('bun')
-    if bun_bin:
-        with tempfile.TemporaryDirectory(prefix='tstack-bun-list-') as td:
-            xml_path = Path(td) / 'junit.xml'
-            proc = subprocess.run(
-                [
-                    bun_bin, 'test',
-                    '--reporter=junit',
-                    f'--reporter-outfile={xml_path}',
-                    '--pass-with-no-tests',
-                    '--test-name-pattern=[^\\s\\S]',
-                    *existing,
-                ],
-                cwd=worktree, env=env, capture_output=True, text=True,
-            )
-            if proc.returncode != 0:
-                detail = (proc.stderr or proc.stdout).strip()[:400]
-                raise RuntimeError(f'bun test listing failed (exit {proc.returncode}): {detail}')
-            if xml_path.is_file():
-                root = ET.parse(xml_path).getroot()
-
-                def walk_xml(elem: ET.Element, suite_file: str) -> None:
-                    cur_file = elem.get('file') or suite_file
-                    for child in elem:
-                        if child.tag == 'testcase':
-                            raw_file = child.get('file') or cur_file
-                            if raw_file:
-                                fp = Path(raw_file)
-                                if fp.is_absolute():
-                                    try:
-                                        raw_file = fp.resolve().relative_to(wt_resolved).as_posix()
-                                    except ValueError:
-                                        raw_file = fp.as_posix()
-                                rel_file = _norm_repo_rel(raw_file)
-                                cls = (child.get('classname') or '').strip()
-                                tname = (child.get('name') or '').strip()
-                                full_name = f'{cls} > {tname}' if cls and cls != rel_file else tname
-                                if full_name:
-                                    out.setdefault(rel_file, []).append(full_name)
-                        else:
-                            walk_xml(child, cur_file)
-
-                walk_xml(root, '')
-        return out
-
-    node_bin = shutil.which('node')
-    if node_bin:
-        for rel in existing:
-            proc = subprocess.run(
-                [node_bin, '--test', '--test-reporter=tap', rel],
-                cwd=worktree, env=env, capture_output=True, text=True,
-            )
-            if proc.returncode != 0 and not proc.stdout:
-                detail = (proc.stderr or proc.stdout).strip()[:400]
-                raise RuntimeError(f'node --test listing failed for {rel}: {detail}')
-            for line in proc.stdout.splitlines():
-                m = re.match(r'^\s*(?:ok|not ok)\s+\d+\s+-\s+(.+)$', line)
-                if m:
-                    out.setdefault(rel, []).append(m.group(1).strip())
-        return out
-
-    raise RuntimeError('cannot list JS/TS tests: no vitest, bun, or node runner found on PATH')
-
-
-def _find_cargo_manifests(worktree: Path, changed_paths: list[str]) -> list[Path]:
-    root_toml = worktree / 'Cargo.toml'
-    if root_toml.is_file():
-        return [root_toml]
-    wt_resolved = worktree.resolve()
-    found: list[Path] = []
-    seen: set[Path] = set()
-    for rel in changed_paths:
-        cur = (worktree / rel).parent
-        while cur.resolve().is_relative_to(wt_resolved):
-            cand = cur / 'Cargo.toml'
-            if cand.is_file():
-                resolved = cand.resolve()
-                if resolved not in seen:
-                    seen.add(resolved)
-                    found.append(cand)
-                break
-            if cur.resolve() == wt_resolved:
-                break
-            cur = cur.parent
-    return sorted(found)
-
-
-def _list_rust_tests(worktree: Path, changed_paths: list[str], repo_root: Path) -> dict[str, list[str]]:
-    manifests = _find_cargo_manifests(worktree, changed_paths)
-    if not manifests:
-        return {}
-    cargo_bin = shutil.which('cargo')
-    if not cargo_bin:
-        raise RuntimeError('cannot list Rust tests: cargo not found on PATH')
-    env = _cargo_env(repo_root)
-    wt_resolved = worktree.resolve()
+    if not bun_bin:
+        raise RuntimeError('cannot list JS/TS tests: bun not found on PATH')
+    env = _bun_env(repo_root)
     out: dict[str, list[str]] = {}
-    seen_exes: set[str] = set()
-    for manifest in manifests:
+    wt_resolved = worktree.resolve()
+    with tempfile.TemporaryDirectory(prefix='tstack-bun-list-') as td:
+        xml_path = Path(td) / 'junit.xml'
         proc = subprocess.run(
             [
-                cargo_bin, 'test',
-                '--manifest-path', str(manifest),
-                '--workspace', '--all-targets', '--no-run',
-                '--message-format=json',
+                bun_bin, 'test',
+                '--reporter=junit',
+                f'--reporter-outfile={xml_path}',
+                '--pass-with-no-tests',
+                '--test-name-pattern=[^\\s\\S]',
+                *(f'./{p}' for p in existing),
             ],
             cwd=worktree, env=env, capture_output=True, text=True,
         )
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout).strip()[:400]
-            raise RuntimeError(f'cargo test --no-run failed (exit {proc.returncode}): {detail}')
-        targets: list[tuple[str, str]] = []
-        for line in proc.stdout.splitlines():
-            try:
-                msg = json.loads(line)
-            except ValueError:
-                continue
-            if msg.get('reason') != 'compiler-artifact':
-                continue
-            exe = msg.get('executable')
-            if not exe or not msg.get('profile', {}).get('test') or exe in seen_exes:
-                continue
-            seen_exes.add(exe)
-            src_raw = msg.get('target', {}).get('src_path')
-            if not src_raw:
-                continue
-            src_abs = Path(src_raw).resolve()
-            if src_abs.is_relative_to(wt_resolved):
-                src_rel = src_abs.relative_to(wt_resolved).as_posix()
-            else:
-                src_rel = _norm_repo_rel(src_raw)
-            targets.append((src_rel, exe))
-        for src_rel, exe in targets:
-            list_proc = subprocess.run(
-                [exe, '--list', '--format', 'terse'],
-                cwd=worktree, env=env, capture_output=True, text=True,
-            )
-            if list_proc.returncode != 0:
-                detail = (list_proc.stderr or list_proc.stdout).strip()[:400]
-                raise RuntimeError(f'cargo test binary --list failed for {src_rel}: {detail}')
-            for line in list_proc.stdout.splitlines():
-                if line.endswith(': test'):
-                    tname = line[:-6].strip()
-                    if tname:
-                        out.setdefault(src_rel, []).append(tname)
-    return out
+            raise RuntimeError(f'bun test listing failed (exit {proc.returncode}): {detail}')
+        if xml_path.is_file():
+            root = ET.parse(xml_path).getroot()
 
+            def walk_xml(elem: ET.Element, suite_file: str, suites: list[str]) -> None:
+                cur_file = elem.get('file') or suite_file
+                for child in elem:
+                    if child.tag == 'testsuite':
+                        sname = (child.get('name') or '').strip()
+                        cfile = child.get('file') or cur_file
+                        next_suites = [*suites, sname] if sname and sname != cfile else suites
+                        walk_xml(child, cfile, next_suites)
+                    elif child.tag == 'testcase':
+                        raw_file = child.get('file') or cur_file
+                        if raw_file:
+                            fp = Path(raw_file)
+                            if fp.is_absolute():
+                                try:
+                                    raw_file = fp.resolve().relative_to(wt_resolved).as_posix()
+                                except ValueError:
+                                    raw_file = fp.as_posix()
+                            rel_file = _norm_repo_rel(raw_file)
+                            tname = (child.get('name') or '').strip()
+                            full_name = ' > '.join([*suites, tname]) if tname else ''
+                            if full_name:
+                                out.setdefault(rel_file, []).append(full_name)
 
-def _list_go_tests(worktree: Path, pkg_dirs: set[str]) -> dict[str, list[str]]:
-    existing_dirs: list[str] = []
-    for pkg_dir in sorted(pkg_dirs):
-        d = worktree if pkg_dir == '.' else worktree / pkg_dir
-        if d.is_dir() and any(d.glob('*_test.go')):
-            existing_dirs.append(pkg_dir)
-    if not existing_dirs:
-        return {}
-    go_bin = shutil.which('go')
-    if not go_bin:
-        raise RuntimeError('cannot list Go tests: go not found on PATH')
-    out: dict[str, list[str]] = {}
-    for pkg_dir in existing_dirs:
-        arg = '.' if pkg_dir == '.' else f'./{pkg_dir}'
-        proc = subprocess.run([go_bin, 'test', '-list', '.*', arg], cwd=worktree, capture_output=True, text=True)
-        if proc.returncode != 0:
-            detail = (proc.stderr or proc.stdout).strip()[:400]
-            raise RuntimeError(f'go test -list failed for {arg}: {detail}')
-        for line in proc.stdout.splitlines():
-            s = line.strip()
-            if not s or s.startswith(('ok ', 'ok\t', '? ', '?\t', 'FAIL ')):
-                continue
-            if re.match(r'^(?:Test|Fuzz|Example)\w*$', s):
-                out.setdefault(pkg_dir, []).append(s)
-    return out
-
-
-def _list_swift_tests(worktree: Path) -> dict[str, list[str]]:
-    if not (worktree / 'Package.swift').is_file():
-        return {}
-    swift_bin = shutil.which('swift')
-    if not swift_bin:
-        raise RuntimeError('cannot list Swift tests: swift not found on PATH')
-    proc = subprocess.run([swift_bin, 'test', 'list'], cwd=worktree, capture_output=True, text=True)
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout).strip()[:400]
-        raise RuntimeError(f'swift test list failed (exit {proc.returncode}): {detail}')
-    out: dict[str, list[str]] = {}
-    for line in proc.stdout.splitlines():
-        s = line.strip()
-        if '.' in s and '/' in s and not s.startswith(('Building', 'Build ', '[')):
-            target, rest = s.split('.', 1)
-            if target and rest:
-                out.setdefault(f'{target}.swift', []).append(rest)
+            walk_xml(root, '', [])
     return out
 
 
 def diff_added_tests(base: str, head: str) -> tuple[list[str], list[str]]:
-    """Count journeys and tests added between base and head using each test runner's own listing."""
+    """Count journeys and tests added between base and head using Python unittest/pytest and Bun."""
     proc = run(['git', 'diff', '--name-status', '-z', '-M', '--no-relative', base, head])
     if proc.returncode != 0:
         raise RuntimeError(f'git diff --name-status failed: {proc.stderr.strip()}')
@@ -2388,24 +2184,12 @@ def diff_added_tests(base: str, head: str) -> tuple[list[str], list[str]]:
     rename_map: dict[str, str] = {}
     py_head: list[str] = []
     py_base: list[str] = []
-    js_head: list[str] = []
-    js_base: list[str] = []
-    go_head_pkgs: set[str] = set()
-    go_base_pkgs: set[str] = set()
-    rust_head_paths: list[str] = []
-    rust_base_paths: list[str] = []
-    swift_changed = False
+    bun_head: list[str] = []
+    bun_base: list[str] = []
 
     for code, rel_path, old_path in entries:
         if code == 'R' and old_path:
             rename_map[old_path] = rel_path
-        if rel_path.endswith('.rs') or PurePosixPath(rel_path).name == 'Cargo.toml':
-            if code != 'D':
-                rust_head_paths.append(rel_path)
-            if code != 'A':
-                rust_base_paths.append(old_path if code == 'R' and old_path else rel_path)
-        if rel_path.endswith('.swift') or PurePosixPath(rel_path).name == 'Package.swift':
-            swift_changed = True
         if code == 'D':
             continue
         if rel_path.endswith('.py') and is_standalone_test_file(rel_path):
@@ -2414,27 +2198,16 @@ def diff_added_tests(base: str, head: str) -> tuple[list[str], list[str]]:
                 py_base.append(old_path)
             elif code not in ('A', 'C'):
                 py_base.append(rel_path)
-        elif JS_RUNNER_FILE_RE.search(rel_path) and not is_budget_excluded_file(rel_path):
-            js_head.append(rel_path)
-            if code == 'R' and old_path and JS_RUNNER_FILE_RE.search(old_path) and not is_budget_excluded_file(old_path):
-                js_base.append(old_path)
+        elif BUN_TEST_FILE_RE.search(rel_path) and not is_budget_excluded_file(rel_path):
+            bun_head.append(rel_path)
+            if code == 'R' and old_path and BUN_TEST_FILE_RE.search(old_path) and not is_budget_excluded_file(old_path):
+                bun_base.append(old_path)
             elif code not in ('A', 'C'):
-                js_base.append(rel_path)
-        elif rel_path.endswith('_test.go') and not is_budget_excluded_file(rel_path):
-            pkg_head = PurePosixPath(rel_path).parent.as_posix()
-            go_head_pkgs.add(pkg_head)
-            if code == 'R' and old_path and old_path.endswith('_test.go'):
-                pkg_base = PurePosixPath(old_path).parent.as_posix()
-                go_base_pkgs.add(pkg_base)
-                if pkg_base != pkg_head:
-                    rename_map[pkg_base] = pkg_head
-            elif code not in ('A', 'C'):
-                go_base_pkgs.add(pkg_head)
+                bun_base.append(rel_path)
 
-    need_head = bool(py_head or js_head or go_head_pkgs or rust_head_paths or swift_changed)
-    if not need_head:
+    if not (py_head or bun_head):
         return [], []
-    need_base = bool(py_base or js_base or go_base_pkgs or rust_head_paths or rust_base_paths or swift_changed)
+    need_base = bool(py_base or bun_base)
 
     repo_root = Path(git('rev-parse', '--show-toplevel')).resolve()
     current_head = git('rev-parse', 'HEAD')
@@ -2444,15 +2217,10 @@ def diff_added_tests(base: str, head: str) -> tuple[list[str], list[str]]:
     def collect(wt: Path, *, is_base: bool) -> dict[str, list[str]]:
         combined: dict[str, list[str]] = {}
         py_files = py_base if is_base else py_head
-        js_files = js_base if is_base else js_head
-        go_pkgs = go_base_pkgs if is_base else go_head_pkgs
-        rust_paths = (rust_base_paths or rust_head_paths) if is_base else rust_head_paths
+        bun_files = bun_base if is_base else bun_head
         for partial in (
             _list_python_tests(wt, py_files, repo_root) if py_files else {},
-            _list_js_ts_tests(wt, js_files, repo_root) if js_files else {},
-            _list_rust_tests(wt, rust_paths, repo_root) if rust_paths else {},
-            _list_go_tests(wt, go_pkgs) if go_pkgs else {},
-            _list_swift_tests(wt) if swift_changed else {},
+            _list_bun_tests(wt, bun_files, repo_root) if bun_files else {},
         ):
             for k, vals in partial.items():
                 combined.setdefault(k, []).extend(vals)
@@ -2543,52 +2311,16 @@ def _safe_write_overlay_bytes(root: Path, rel_path: str, data: bytes, *, head: s
         os.chmod(dst, perm)
 
 
-def _is_cargo_non_test_target(worktree: Path, rel_path: str, repo_root: Path) -> bool:
-    if not rel_path.endswith('.rs') or not shutil.which('cargo'):
-        return False
-    manifests = _find_cargo_manifests(worktree, [rel_path])
-    if not manifests:
-        return False
-    target_abs = (worktree / rel_path).resolve()
-    env = _cargo_env(repo_root)
-    non_test_kinds = {'lib', 'rlib', 'dylib', 'cdylib', 'staticlib', 'proc-macro', 'bin', 'example', 'bench', 'custom-build'}
-    for manifest in manifests:
-        proc = subprocess.run(
-            ['cargo', 'metadata', '--manifest-path', str(manifest), '--no-deps', '--format-version=1'],
-            cwd=worktree, env=env, capture_output=True, text=True,
-        )
-        if proc.returncode != 0:
-            continue
-        try:
-            meta = json.loads(proc.stdout)
-        except ValueError:
-            continue
-        for pkg in meta.get('packages') or []:
-            for tgt in pkg.get('targets') or []:
-                src_path = tgt.get('src_path')
-                kinds = set(tgt.get('kind') or [])
-                if src_path and Path(src_path).resolve() == target_abs and (kinds & non_test_kinds):
-                    return True
-    return False
-
-
 ANSI_ESCAPE_RE = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
 ZERO_TESTS_RAN_RE = re.compile(
     r'(?i)\b(?:ran\s+0\s+tests?|running\s+0\s+tests?|collected\s+0\s+items?|'
     r'0\s+passed,\s*0\s+failed|no\s+tests?\s+(?:ran|found|to\s+run))\b'
 )
 FILE_HEADER_LINE_RE = re.compile(r'^([A-Za-z0-9_./-]+\.[A-Za-z0-9]+):$')
-JS_FILE_HEADER_RE = re.compile(r'^(?:✓|✔|✗|×|✘|❯|PASS|FAIL)\s+([^\s:]+\.(?:test|spec|journey)\.[cm]?[jt]sx?)(?:\s+\([^)]*\)|\s+\d+\s*m?s)?\s*$')
 UNITTEST_RUN_RE = re.compile(r'^([A-Za-z_]\w*)\s+\(([A-Za-z0-9_.]+)\)\s+\.\.\.\s+(ok|FAIL|ERROR)\s*$')
 PYTEST_LINE_RE = re.compile(r'^([^\s:]+\.py)::([^\s]+)\s+(PASSED|FAILED|ERROR)\b')
 PYTEST_SUMMARY_RE = re.compile(r'^(PASSED|FAILED|ERROR)\s+([^\s:]+\.py)::([^\s]+)\b')
-BUN_VITEST_LINE_RE = re.compile(r'^(✓|✔|\(pass\)|✗|×|✘|\(fail\))\s+(.+?)(?:\s+\[[^\]]+\])?\s*$')
-CARGO_RUNNING_RE = re.compile(r'^Running\s+(?:unittests\s+)?([^\s(]+)\s+\(([^)]+)\)\s*$')
-CARGO_TEST_LINE_RE = re.compile(r'^test\s+([A-Za-z0-9_:]+)\s+\.\.\.\s+(ok|FAILED)\s*$')
-GO_TEST_LINE_RE = re.compile(r'^---\s+(PASS|FAIL):\s+([\w/]+)\b')
-XCTEST_MAC_LINE_RE = re.compile(r"^Test Case '-\[([A-Za-z0-9_]+)\.([A-Za-z0-9_]+)\s+([A-Za-z0-9_]+)\]'\s+(passed|failed)\b")
-XCTEST_LINUX_LINE_RE = re.compile(r"^Test Case '([A-Za-z0-9_]+)\.([A-Za-z0-9_]+)\.([A-Za-z0-9_]+)'\s+(passed|failed)\b")
-SWIFT_TESTING_LINE_RE = re.compile(r'^(✔|✘)\s+Test\s+(?:"([^"]+)"|([^\s]+))\s+(passed|failed)\b')
+BUN_LINE_RE = re.compile(r'^(✓|✔|\(pass\)|✗|×|✘|\(fail\))\s+(.+?)(?:\s+\[[^\]]+\])?\s*$')
 
 
 def _verify_runner_test_outcome(
@@ -2597,21 +2329,20 @@ def _verify_runner_test_outcome(
     target_name: str,
     expected: str,
 ) -> str | None:
-    """Verify runner output proves the specific target test ran and failed (or passed)."""
+    """Verify Python unittest/pytest or Bun runner output proves the specific target test ran and failed (or passed)."""
     text = ANSI_ESCAPE_RE.sub('', output.decode('utf-8', errors='replace'))
     if ZERO_TESTS_RAN_RE.search(text):
         return f'runner reported 0 tests ran for {target_file}::{target_name}'
 
     norm_target = _norm_repo_rel(target_file)
     raw_name = target_name.split('#', 1)[0]
-    parts = [p for p in re.split(r'(?:\.|::|\s*>\s*)', raw_name) if p]
+    parts = [p for p in re.split(r'(?:\.|::)', raw_name) if p]
     leaf = parts[-1] if parts else raw_name
     class_parts = parts[:-1]
     file_stem = PurePosixPath(norm_target).stem
 
     outcomes: list[str] = []
     active_file: str | None = None
-    active_cargo_hdr: str | None = None
 
     for raw_line in text.splitlines():
         line = raw_line.strip()
@@ -2621,14 +2352,6 @@ def _verify_runner_test_outcome(
         m_fh = FILE_HEADER_LINE_RE.match(line)
         if m_fh:
             active_file = _norm_repo_rel(m_fh.group(1))
-            continue
-        m_jfh = JS_FILE_HEADER_RE.match(line)
-        if m_jfh:
-            active_file = _norm_repo_rel(m_jfh.group(1))
-            continue
-        m_cr = CARGO_RUNNING_RE.match(line)
-        if m_cr:
-            active_cargo_hdr = _norm_repo_rel(m_cr.group(1))
             continue
 
         if norm_target.endswith('.py'):
@@ -2654,57 +2377,13 @@ def _verify_runner_test_outcome(
                     outcomes.append('pass' if st == 'PASSED' else 'fail')
                 continue
 
-        elif JS_RUNNER_FILE_RE.search(norm_target):
-            m_bv = BUN_VITEST_LINE_RE.match(line)
-            if m_bv:
-                sym, name = m_bv.group(1), m_bv.group(2).strip()
-                file_ok = active_file is None or active_file == norm_target or PurePosixPath(active_file).name == PurePosixPath(norm_target).name
-                if file_ok and (name == raw_name or name == leaf or name.endswith(f' > {leaf}')):
+        elif BUN_TEST_FILE_RE.search(norm_target):
+            m_bun = BUN_LINE_RE.match(line)
+            if m_bun:
+                sym, name = m_bun.group(1), m_bun.group(2).strip()
+                file_ok = active_file is None or active_file == norm_target
+                if file_ok and name == raw_name:
                     outcomes.append('pass' if sym in ('✓', '✔', '(pass)') else 'fail')
-                continue
-
-        elif norm_target.endswith('.rs'):
-            m_ct = CARGO_TEST_LINE_RE.match(line)
-            if m_ct:
-                tname, st = m_ct.groups()
-                hdr_ok = active_cargo_hdr is None or norm_target == active_cargo_hdr or norm_target.endswith('/' + active_cargo_hdr)
-                if hdr_ok and (tname == raw_name or tname.endswith('::' + raw_name)):
-                    outcomes.append('pass' if st == 'ok' else 'fail')
-                continue
-
-        elif norm_target.endswith('.swift'):
-            m_xm = XCTEST_MAC_LINE_RE.match(line)
-            if m_xm:
-                _, cls, method, st = m_xm.groups()
-                if f'{cls}/{method}' == raw_name or method == leaf:
-                    outcomes.append('pass' if st == 'passed' else 'fail')
-                continue
-            m_xl = XCTEST_LINUX_LINE_RE.match(line)
-            if m_xl:
-                _, cls, method, st = m_xl.groups()
-                if f'{cls}/{method}' == raw_name or method == leaf:
-                    outcomes.append('pass' if st == 'passed' else 'fail')
-                continue
-            m_st = SWIFT_TESTING_LINE_RE.match(line)
-            if m_st:
-                name = (m_st.group(2) or m_st.group(3) or '').strip()
-                if name == raw_name or name == leaf:
-                    outcomes.append('pass' if m_st.group(4) == 'passed' else 'fail')
-                continue
-
-        else:
-            # Go (`go test -v` / `-json`)
-            if line.startswith('{') and line.endswith('}'):
-                try:
-                    ev = json.loads(line)
-                except ValueError:
-                    ev = None
-                if isinstance(ev, dict) and ev.get('Test') == raw_name and ev.get('Action') in ('pass', 'fail'):
-                    outcomes.append(str(ev['Action']))
-                    continue
-            m_go = GO_TEST_LINE_RE.match(line)
-            if m_go and m_go.group(2) == raw_name:
-                outcomes.append('pass' if m_go.group(1) == 'PASS' else 'fail')
                 continue
 
     if not outcomes:
@@ -2757,6 +2436,9 @@ def record_bugfix_test(args: argparse.Namespace) -> int:
     canonical = _resolve_bugfix_test_id(args.test, all_added)
     target_file, target_name = canonical.split('::', 1)
 
+    if not is_standalone_test_file(target_file):
+        die(f'bug-fix test {canonical} must live in a standalone test file, not production file {target_file}')
+
     # Anti-bundling check: command must target this test (or its file when it is the sole added test in that file).
     same_file_added = [t for t in all_added if t.startswith(f'{target_file}::')]
     cmd_str = shlex.join(args.command)
@@ -2776,35 +2458,17 @@ def record_bugfix_test(args: argparse.Namespace) -> int:
     fields = diff_proc.stdout.split('\x00')
     added_files_set = {item.split('::', 1)[0] for item in all_added}
     overlay_helpers: list[tuple[str, str]] = []
-    go_dir_test_files: list[str] = []
     for st, rel in zip(fields[0::2], fields[1::2]):
         if not st or not rel or rel == target_file:
             continue
-        if st[0] != 'D' and rel.endswith('_test.go') and PurePosixPath(rel).parent.as_posix() == target_file:
-            go_dir_test_files.append(rel)
-        elif is_standalone_test_file(rel) and rel not in added_files_set:
+        if is_standalone_test_file(rel) and rel not in added_files_set:
             overlay_helpers.append((st[0], rel))
 
-    test_file_hashes: dict[str, str] = {}
-    is_go_pkg = bool(go_dir_test_files) and not is_standalone_test_file(target_file)
-    if not is_go_pkg and not is_standalone_test_file(target_file):
-        die(f'bug-fix test {canonical} must live in a standalone test file, not production file {target_file}')
-
-    target_blobs: list[tuple[str, bytes]] = []
-    if is_go_pkg:
-        for rel in sorted(go_dir_test_files):
-            blob = _git_blob_bytes(head, rel)
-            if blob is not None:
-                target_blobs.append((rel, blob))
-                test_file_hashes[rel] = hashlib.sha256(blob).hexdigest()
-    else:
-        head_target_bytes = _git_blob_bytes(head, target_file)
-        if head_target_bytes is None:
-            die(f'cannot read {target_file} at {head[:12]}')
-        target_blobs.append((target_file, head_target_bytes))
-        test_file_hashes[target_file] = hashlib.sha256(head_target_bytes).hexdigest()
-
-    run_env = _cargo_env(repo_root) if target_file.endswith('.rs') else _js_env(repo_root)
+    head_target_bytes = _git_blob_bytes(head, target_file)
+    if head_target_bytes is None:
+        die(f'cannot read {target_file} at {head[:12]}')
+    test_file_hashes: dict[str, str] = {target_file: hashlib.sha256(head_target_bytes).hexdigest()}
+    run_env = _bun_env(repo_root)
 
     with tempfile.TemporaryDirectory(prefix='tstack-bugfix-verify-') as td:
         base_wt = Path(td) / 'base'
@@ -2817,22 +2481,9 @@ def record_bugfix_test(args: argparse.Namespace) -> int:
                     die(f'cannot create temporary worktree at {rev[:12]}: {add_proc.stderr.strip()}')
                 created_wts.append(wt)
 
-            if target_file.endswith('.rs') and (
-                _is_cargo_non_test_target(base_wt, target_file, repo_root)
-                or _is_cargo_non_test_target(head_wt, target_file, repo_root)
-            ):
-                die(f'bug-fix test {canonical} cannot overlay Cargo non-test target {target_file}; '
-                    'move the bug-fix test into a dedicated test file under tests/')
-
-            for rel, blob in target_blobs:
-                _safe_write_overlay_bytes(base_wt, rel, blob, head=head, base=base_sha)
+            _safe_write_overlay_bytes(base_wt, target_file, head_target_bytes, head=head, base=base_sha)
 
             for st, rel in overlay_helpers:
-                if rel.endswith('.rs') and (
-                    _is_cargo_non_test_target(base_wt, rel, repo_root)
-                    or _is_cargo_non_test_target(head_wt, rel, repo_root)
-                ):
-                    continue
                 if st == 'D':
                     dst = _assert_no_symlink_components(base_wt, rel)
                     if dst.exists():
@@ -3175,6 +2826,8 @@ def evaluate(repo: str, number: int, *, auto: bool = False) -> list[Json]:
     budget_base, budget_base_err = pr_scope_base(pr, 'the test budget check', 'check')
     if budget_base_err:
         add('test_budget', False, budget_base_err)
+    elif _git_blob_bytes(budget_base, 'scripts/budget.py') is not None and _git_blob_bytes(head, 'scripts/budget.py') is not None:
+        add('test_budget', True, 'deferred to scripts/budget.py (enforced in proof)')
     else:
         assert budget_base is not None
         try:
@@ -3228,10 +2881,23 @@ def evaluate(repo: str, number: int, *, auto: bool = False) -> list[Json]:
                     exempt_str = f' ({exempt_count} bug-fix test(s) verified fail-on-base/pass-on-head)' if exempt_count else ''
                     add('test_budget', True, f'0 non-bugfix test(s) added{exempt_str}')
             elif ak_latest['kind'] == 'answer_key_skip':
-                exempt_str = f', {exempt_count} bug-fix test(s) verified' if exempt_count else ''
-                add('test_budget', True,
-                    f'not required (answer-key skipped; {len(counted_journeys)} journey(s) + '
-                    f'{len(counted_tests)} test(s) added{exempt_str})')
+                # No locked answer key: fall back to smallest size S = 0 journeys + 1 test;
+                # mechanically verified bug-fix tests remain outside the budget.
+                over_parts = []
+                if len(counted_journeys) > 0:
+                    over_parts.append(f'journeys {len(counted_journeys)} > 0 [{", ".join(counted_journeys[:8])}]')
+                if len(counted_tests) > 1:
+                    over_parts.append(f'tests {len(counted_tests)} > 1 [{", ".join(counted_tests[:8])}]')
+                if over_parts:
+                    add('test_budget', False,
+                        f'over test budget for tier S (answer-key skipped, cap 0 journey + 1 test(s)): '
+                        f'{"; ".join(over_parts)}{stale_note}; remove excess tests or verify bug-fix tests with '
+                        '`gate record bugfix-test`')
+                else:
+                    exempt_str = f', {exempt_count} bug-fix test(s) verified' if exempt_count else ''
+                    add('test_budget', True,
+                        f'tier S (answer-key skipped, cap 0 journey + 1 test(s)): '
+                        f'added {len(counted_journeys)} journey(s) + {len(counted_tests)} test(s){exempt_str}')
             else:
                 raw_rc = ak_latest.get('rule_count')
                 rule_count = raw_rc if isinstance(raw_rc, int) and not isinstance(raw_rc, bool) else len(ak_latest.get('rules') or [])
