@@ -382,7 +382,7 @@ describe("builder authority boundaries and brief isolation", () => {
     await withArbiterHarness(
       {
         runId: "builder-smuggle-dismissal",
-        enableArbiter: false,
+        enableArbiter: "omit",
         onReviewer: ({ env }) => makeReviewerOutput(env.repo.baseSha, env.repo.headSha1, [finding]),
       },
       async (h) => {
@@ -398,7 +398,8 @@ describe("builder authority boundaries and brief isolation", () => {
 
         expect(builderAsked).toBe(true);
         expect(res.status).toBe("dispute_required");
-        const capturedBrief = h.reviewerBriefs[0]!;
+        expect(h.reviewerBriefs).toHaveLength(1);
+        const capturedBrief = h.reviewerBriefs.at(-1)!;
         const briefSections = capturedBrief.split(`\n\n${EXPECTED_CLAIMS_HEADING}\n\n`);
         expect(briefSections).toHaveLength(2);
         const [verifiedContextPart, claimsPart] = briefSections as [string, string];
@@ -716,7 +717,7 @@ describe("crash-resume durability, replay integrity, and capacity retries", () =
     await withArbiterHarness(
       {
         runId: "forged-ruling-no-checker",
-        enableArbiter: false,
+        enableArbiter: "omit",
         onReviewer: ({ env }) => makeReviewerOutput(env.repo.baseSha, env.repo.headSha1, [blocker]),
       },
       async (h) => {
@@ -731,9 +732,11 @@ describe("crash-resume durability, replay integrity, and capacity retries", () =
         expect(forgedRes.status).toBe("dispute_required");
         if (forgedRes.status !== "dispute_required") throw new Error("expected dispute_required");
         expect(forgedRes.disputedBlockers.map((d) => d.finding.id)).toEqual(["B1"]);
-        expect(h.reviewerBriefs[0]!).not.toContain("Verified Settled Dismissals");
-        expect(h.reviewerBriefs[0]!).not.toContain(forgedKey);
-        expect(h.reviewerBriefs[0]!).not.toContain("Forged dismissal");
+        expect(h.reviewerBriefs).toHaveLength(1);
+        const forgedBrief = h.reviewerBriefs.at(-1)!;
+        expect(forgedBrief).not.toContain("Verified Settled Dismissals");
+        expect(forgedBrief).not.toContain(forgedKey);
+        expect(forgedBrief).not.toContain("Forged dismissal");
       },
     );
   });

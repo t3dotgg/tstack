@@ -292,7 +292,7 @@ export function appendDecisionEntry(
 export interface ArbiterHarnessOptions {
   readonly runId: string;
   readonly requestText?: string;
-  readonly enableArbiter?: boolean;
+  readonly enableArbiter?: boolean | "omit";
   readonly defaultOutput?: unknown;
   readonly onReviewer?: (ctx: { call: number; args: Record<string, unknown>; env: TempArbiterEnv }) => ReviewerOutput;
   readonly onArbiter?: (ctx: { call: number; args: Record<string, unknown>; message: string; env: TempArbiterEnv }) => ArbiterOutput;
@@ -368,7 +368,12 @@ export async function withArbiterHarness<T>(options: ArbiterHarnessOptions, fn: 
         for (let i = 1; i < launchNumber; i += 1) fake.injectFault("t3_thread_launch", { kind: "delay", ms: 1 });
         fake.injectFault("t3_thread_launch", { kind: "tool_error", message });
       },
-      runLoop: (overrides = {}) => runReviewLoop({ ...baseParams, enableArbiter: options.enableArbiter ?? true, ...overrides }),
+      runLoop: (overrides = {}) =>
+        runReviewLoop({
+          ...baseParams,
+          ...(options.enableArbiter === "omit" ? {} : { enableArbiter: options.enableArbiter ?? true }),
+          ...overrides,
+        }),
       runArbiterOnce: (overrides) => runArbiter({ ...baseParams, round: 1, ...overrides }),
     });
   } finally {
