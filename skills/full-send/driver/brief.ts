@@ -542,6 +542,11 @@ function buildBriefSuffix(params: AssembleBriefParams): string {
       "- Tag every finding/ruling with a required short `category` slug (lowercase, hyphens, e.g. `github-rate-limit`) naming the failure mode or outcome class.",
       "- Submit exactly one schema-valid JSON answer via `t3_submit_output`.",
     );
+    if (params.role === "integrity_judge") {
+      contextLines.push(
+        "- Put rulings for the scanned test-integrity flags ONLY in `rulings` using the exact scanned `flag_id` values (one entry per scanned flag, no missing or extra IDs). Put any verification of builder claims strictly in `claim_rulings` (or `[]` when no claims are listed), never in `rulings`.",
+      );
+    }
     if (params.role === "arbiter") {
       contextLines.push(
         "- Set `precedent_establishes_reading: true` ONLY when `precedent_cited` (`{ kind: \"codebase\" | \"standard\", reference, behavior }`) cites a concrete source that actually establishes the chosen reading; otherwise set `precedent_establishes_reading: false` (and `precedent_cited: null` if none exists).",

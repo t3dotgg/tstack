@@ -9412,4 +9412,1110 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "a
       fakeT3.stop();
     }
   });
+
+  test("Batch PR 3 (R-P14): code owns integrity judge answer shape (flag_id enum, separate claim_rulings, in-checker pre-cleanup coverage check -> repair -> fresh retry -> resumable stop)", async () => {
+    const {
+      CheckerOutputValidationError,
+      getIntegrityJudgeOutputSchema,
+      validateIntegrityJudgeOutput,
+    } = await import("./schemas.ts");
+
+    // 1. Schema unit checks: flag_id is pinned to exact scanned enum, claim_rulings is separate and required, no `pattern`.
+    const schema = getIntegrityJudgeOutputSchema({
+      expectedFlagIds: ["T-11111111", "T-22222222"],
+      includeClaimRulings: true,
+    });
+    expect(JSON.stringify(schema)).not.toContain('"pattern"');
+    const props = schema.properties as Record<string, unknown>;
+    expect(schema.required).toEqual(["verdict", "rulings", "claim_rulings"]);
+    const flagIdProp = (
+      ((props.rulings as Record<string, unknown>).items as Record<string, unknown>).properties as Record<string, unknown>
+    ).flag_id as Record<string, unknown>;
+    expect(flagIdProp).toEqual({ type: "string", enum: ["T-11111111", "T-22222222"] });
+
+    // Validator accepts separate claim_rulings and rejects missing/unexpected flag_ids naming exact IDs.
+    const validWithClaims = validateIntegrityJudgeOutput(
+      {
+        verdict: "PASS",
+        rulings: [
+          { flag_id: "T-11111111", ruling: "KEEP", category: "test-coverage", reason: "Good test." },
+          { flag_id: "T-22222222", ruling: "KEEP", category: "test-coverage", reason: "Good test." },
+        ],
+        claim_rulings: [{ claim: "Fixed R-1", status: "verified", reason: "Confirmed in diff." }],
+      },
+      { expectedFlagIds: ["T-11111111", "T-22222222"], requireClaimRulings: true },
+    );
+    expect(validWithClaims.claim_rulings).toEqual([
+      { claim: "Fixed R-1", status: "verified", reason: "Confirmed in diff." },
+    ]);
+    expect(() =>
+      validateIntegrityJudgeOutput(
+        {
+          verdict: "PASS",
+          rulings: [
+            { flag_id: "T-11111111", ruling: "KEEP", category: "test-coverage", reason: "Good test." },
+            { flag_id: "R-1", ruling: "KEEP", category: "review-claim", reason: "Claim mixed into rulings." },
+          ],
+          claim_rulings: [],
+        },
+        { expectedFlagIds: ["T-11111111", "T-22222222"] },
+      ),
+    ).toThrow(/missing rulings for scanned flag_id\(s\): \[T-22222222\].*unexpected flag_id\(s\) not in scanned flags: \[R-1\].*claim_rulings/u);
+
+    // 2. End-to-end R-P14a: initial integrity submission misses T-22222222 and mixes unexpected R-1 ->
+    //    caught INSIDE runChecker BEFORE cleanup -> same-thread repair turn names exact missing/unexpected IDs -> completes cleanly!
+    const caseDir = join(tmpDir, "batch3-rp14");
+    const repoDir = join(caseDir, "repo");
+    const baseSha = initGitRepo(repoDir);
+    runGit(["checkout", "-b", "feat/batch3-rp14"], repoDir);
+    const headSha = commitFile(repoDir, "app.ts", "export const v = 1;\n", "initial");
+    const stateDirA = join(caseDir, "state-repair-ok");
+
+    let integrityTurn = 0;
+    const seenIntegritySchemas: unknown[] = [];
+    const seenRepairMessages: string[] = [];
+    const fakeT3A = startFakeT3Server({
+      requireRegisteredProject: true,
+      outputHandler: (args) => {
+        const title = String(args.title ?? "");
+        const msg = String(args.message ?? "");
+        if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+          return { status: "no_contract", oracle_command: null, rules: [], reason: "Docs." };
+        }
+        if (title.includes("integrity_judge")) {
+          integrityTurn += 1;
+          if (args.outputSchema) seenIntegritySchemas.push(args.outputSchema);
+          if (msg.includes("Rejected submission validation error:")) {
+            seenRepairMessages.push(msg);
+          }
+          if (integrityTurn === 1) {
+            return {
+              verdict: "PASS",
+              rulings: [
+                { flag_id: "T-11111111", ruling: "KEEP", category: "test-coverage", reason: "Valid." },
+                { flag_id: "R-1", ruling: "KEEP", category: "review-claim", reason: "Claim check leaked into rulings." },
+              ],
+              claim_rulings: [],
+            };
+          }
+          return {
+            verdict: "PASS",
+            rulings: [
+              { flag_id: "T-11111111", ruling: "KEEP", category: "test-coverage", reason: "Valid." },
+              { flag_id: "T-22222222", ruling: "KEEP", category: "test-coverage", reason: "Valid too." },
+            ],
+            claim_rulings: [
+              { claim: "Fixed R-1: removed fallback", status: "verified", reason: "Confirmed in checkout." },
+            ],
+          };
+        }
+        return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: headSha, findings: [] };
+      },
+    });
+
+    try {
+      const initA = initializeRun({
+        requestBytes: Buffer.from("Implement R-P14.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/tstack",
+        baseSha,
+        projectId: "proj-rp14-a",
+        stateDir: stateDirA,
+        mcpUrl: fakeT3A.mcpUrl,
+        mode: "full",
+      });
+      const doneA = await runPipeline(initA.runId, {
+        stateDir: stateDirA,
+        mcpUrl: fakeT3A.mcpUrl,
+        token: fakeT3A.token,
+        issueFiler: new InMemoryIssueFiler(),
+        prClient: new FakePrClient(),
+        mergeRunner: {
+          mergePr: async () => ({ merged: true, mergeCommitSha: "e".repeat(40), method: "merge" as const, alreadyMerged: false }),
+        },
+        pushBranch: () => undefined,
+        buildRunner: () => ({
+          headSha,
+          branch: "feat/batch3-rp14",
+          baseBranch: "main",
+          claims: ["Fixed R-1: removed fallback"],
+        }),
+        proofRunner: () => ({ passed: true, commands: ["true"], summary: "ok" }),
+        gateRecorder: { recordAll: () => ["proof", "answer-key", "sweep", "integrity", "review"] },
+        integrityScanner: () => ({
+          flags: [
+            { id: "T-11111111", summary: "a.test.ts: added" },
+            { id: "T-22222222", summary: "b.test.ts: added" },
+          ],
+        }),
+        ciPollIntervalMs: 0,
+      });
+
+      expect(doneA.status).toBe("completed");
+      expect(integrityTurn).toBe(2);
+      // Same-thread repair turn ran BEFORE cleanup (only 1 integrity_judge thread launched!).
+      expect(fakeT3A.launchedThreads.filter((t) => t.title.includes("integrity_judge")).length).toBe(1);
+      expect(seenRepairMessages.length).toBe(1);
+      expect(seenRepairMessages[0]).toContain("T-22222222");
+      expect(seenRepairMessages[0]).toContain("R-1");
+      expect(seenRepairMessages[0]).toContain("claim_rulings");
+      // Both launch and repair carried the exact flag_id enum + claim_rulings schema.
+      expect(seenIntegritySchemas.length).toBeGreaterThanOrEqual(2);
+      for (const s of seenIntegritySchemas) {
+        const p = (s as Record<string, unknown>).properties as Record<string, unknown>;
+        const fid = (((p.rulings as Record<string, unknown>).items as Record<string, unknown>).properties as Record<string, unknown>).flag_id;
+        expect(fid).toEqual({ type: "string", enum: ["T-11111111", "T-22222222"] });
+        expect((s as Record<string, unknown>).required).toEqual(["verdict", "rulings", "claim_rulings"]);
+      }
+      // Builder claims stayed in the brief AND claim_rulings stayed separate from flag rulings.
+      const intRun = doneA.integrityRuns[0]!;
+      expect(intRun.rulings.map((r) => r.flagId)).toEqual(["T-11111111", "T-22222222"]);
+      expect(intRun.claimRulings).toEqual([
+        { claim: "Fixed R-1: removed fallback", status: "verified", reason: "Confirmed in checkout." },
+      ]);
+    } finally {
+      fakeT3A.stop();
+    }
+
+    // 3. End-to-end R-P14b: persistent missing flag ID across repair turn AND fresh retry stops resumably
+    //    as `checker_no_output` (NEVER an unclassified_stage_error throw!).
+    const stateDirB = join(caseDir, "state-persistent-miss");
+    const fakeT3B = startFakeT3Server({
+      requireRegisteredProject: true,
+      outputHandler: (args) => {
+        const title = String(args.title ?? "");
+        if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+          return { status: "no_contract", oracle_command: null, rules: [], reason: "Docs." };
+        }
+        if (title.includes("integrity_judge")) {
+          return {
+            verdict: "PASS",
+            rulings: [{ flag_id: "T-11111111", ruling: "KEEP", category: "test-coverage", reason: "Only one." }],
+            claim_rulings: [],
+          };
+        }
+        return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: headSha, findings: [] };
+      },
+    });
+    try {
+      const initB = initializeRun({
+        requestBytes: Buffer.from("Implement R-P14 persistent miss.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/tstack",
+        baseSha,
+        projectId: "proj-rp14-b",
+        stateDir: stateDirB,
+        mcpUrl: fakeT3B.mcpUrl,
+        mode: "full",
+      });
+      const stoppedB = await runPipeline(initB.runId, {
+        stateDir: stateDirB,
+        mcpUrl: fakeT3B.mcpUrl,
+        token: fakeT3B.token,
+        issueFiler: new InMemoryIssueFiler(),
+        prClient: new FakePrClient(),
+        mergeRunner: {
+          mergePr: async () => ({ merged: true, mergeCommitSha: "e".repeat(40), method: "merge" as const, alreadyMerged: false }),
+        },
+        pushBranch: () => undefined,
+        buildRunner: () => ({ headSha, branch: "feat/batch3-rp14", baseBranch: "main" }),
+        proofRunner: () => ({ passed: true, commands: ["true"], summary: "ok" }),
+        gateRecorder: { recordAll: () => ["proof", "answer-key", "sweep", "integrity", "review"] },
+        integrityScanner: () => ({
+          flags: [
+            { id: "T-11111111", summary: "a.test.ts: added" },
+            { id: "T-22222222", summary: "b.test.ts: added" },
+          ],
+        }),
+        ciPollIntervalMs: 0,
+      });
+      expect(stoppedB.status).toBe("stopped");
+      expect(stoppedB.runStopped?.stopReason).toBe("checker_no_output");
+      expect(stoppedB.runStopped?.question).toContain("T-22222222");
+      // Both attempt 1 (with repair) and fresh retry attempt 2 (with repair) ran before stopping.
+      expect(fakeT3B.launchedThreads.filter((t) => t.title.includes("integrity_judge")).length).toBe(2);
+    } finally {
+      fakeT3B.stop();
+    }
+  });
+
+  test("Batch PR 3 (R-P13): preflight snapshots lock.json into <runDir>/lock.json so target-repo lock edits never break resume while snapshot tamper/deletion fails closed", async () => {
+    const { defaultLockPath } = await import("./lock.ts");
+    const caseDir = join(tmpDir, "batch3-rp13-lock-snapshot");
+    const repoDir = join(caseDir, "repo");
+    const baseSha = initGitRepo(repoDir);
+    runGit(["checkout", "-b", "feat/batch3-rp13"], repoDir);
+    const repoLockRel = "skills/full-send/driver/lock.json";
+    const repoLockAbs = join(repoDir, repoLockRel);
+    const originalLockBytes = readFileSync(defaultLockPath());
+    mkdirSync(join(repoDir, "skills/full-send/driver"), { recursive: true });
+    writeFileSync(repoLockAbs, originalLockBytes);
+    runGit(["add", repoLockRel], repoDir);
+    runGit(["commit", "-m", "add lock"], repoDir);
+    const baseWithLockSha = runGit(["rev-parse", "HEAD"], repoDir);
+    const stateDir = join(caseDir, "state");
+
+    const fakeT3 = startFakeT3Server({
+      requireRegisteredProject: true,
+      outputHandler: (args) => {
+        const title = String(args.title ?? "");
+        if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+          return { status: "no_contract", oracle_command: null, rules: [], reason: "Docs." };
+        }
+        return {
+          verdict: "APPROVE",
+          reviewed_base: baseWithLockSha,
+          reviewed_head: runGit(["rev-parse", "HEAD"], repoDir),
+          findings: [],
+        };
+      },
+    });
+    try {
+      const init = initializeRun({
+        requestBytes: Buffer.from("Modify target repo lock.json safely.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/tstack",
+        baseSha: baseWithLockSha,
+        projectId: "proj-rp13",
+        lockPath: repoLockAbs,
+        stateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        mode: "full",
+      });
+
+      // Crash right after preflight so we exercise real resume after target-repo lock.json is mutated!
+      await expect(
+        runPipeline(init.runId, {
+          stateDir,
+          mcpUrl: fakeT3.mcpUrl,
+          token: fakeT3.token,
+          issueFiler: new InMemoryIssueFiler(),
+          prClient: new FakePrClient(),
+          mergeRunner: {
+            mergePr: async () => ({ merged: true, mergeCommitSha: "e".repeat(40), method: "merge" as const, alreadyMerged: false }),
+          },
+          pushBranch: () => undefined,
+          onCheckpoint: (pt) => {
+            if (pt === "after_stage:preflight") throw new Error("simulated crash after preflight");
+          },
+        }),
+      ).rejects.toThrow("simulated crash after preflight");
+
+      // Snapshot exists at <runDir>/lock.json (0600) with exact original bytes.
+      expect(existsSync(init.runPaths.lockSnapshotPath)).toBe(true);
+      expect(getFileModeOctal(init.runPaths.lockSnapshotPath)).toBe(0o600);
+      expect(readFileSync(init.runPaths.lockSnapshotPath).equals(originalLockBytes)).toBe(true);
+
+      // Mutate target-repo lock.json (exact R1 scenario!) AND commit it on the branch.
+      const mutatedLockObj = JSON.parse(originalLockBytes.toString("utf8")) as {
+        roles: Record<string, { timeoutMs: number }>;
+      };
+      mutatedLockObj.roles.builder!.timeoutMs = 999_999;
+      const mutatedBytes = Buffer.from(`${JSON.stringify(mutatedLockObj, null, 2)}\n`, "utf8");
+      writeFileSync(repoLockAbs, mutatedBytes);
+      runGit(["add", repoLockRel], repoDir);
+      runGit(["commit", "-m", "edit repo lock.json"], repoDir);
+      const headSha = runGit(["rev-parse", "HEAD"], repoDir);
+
+      // 1) Tampering with <runDir>/lock.json MUST fail closed with digest mismatch and zero thread launches.
+      writeFileSync(init.runPaths.lockSnapshotPath, mutatedBytes);
+      await expect(
+        runPipeline(init.runId, {
+          stateDir,
+          mcpUrl: fakeT3.mcpUrl,
+          token: fakeT3.token,
+          issueFiler: new InMemoryIssueFiler(),
+          prClient: new FakePrClient(),
+        }),
+      ).rejects.toThrow(/Lock file digest changed since preflight/u);
+      expect(fakeT3.launchedThreads.length).toBe(0);
+
+      // 2) Deleting <runDir>/lock.json MUST also fail closed with zero thread launches and zero merges!
+      rmSync(init.runPaths.lockSnapshotPath, { force: true });
+      let missingSnapshotMergeCalls = 0;
+      await expect(
+        runPipeline(init.runId, {
+          stateDir,
+          mcpUrl: fakeT3.mcpUrl,
+          token: fakeT3.token,
+          issueFiler: new InMemoryIssueFiler(),
+          prClient: new FakePrClient(),
+          mergeRunner: {
+            mergePr: async () => {
+              missingSnapshotMergeCalls += 1;
+              return { merged: true, mergeCommitSha: "e".repeat(40), method: "merge" as const, alreadyMerged: false };
+            },
+          },
+          pushBranch: () => undefined,
+          buildRunner: () => ({ headSha, branch: "feat/batch3-rp13", baseBranch: "main" }),
+          proofRunner: () => ({ passed: true, commands: ["true"], summary: "ok" }),
+          gateRecorder: { recordAll: () => ["proof", "answer-key", "sweep", "integrity", "review"] },
+          integrityScanner: () => ({ flags: [] }),
+          ciPollIntervalMs: 0,
+        }),
+      ).rejects.toThrow(/Failed to read lock file/u);
+      expect(fakeT3.launchedThreads.length).toBe(0);
+      expect(missingSnapshotMergeCalls).toBe(0);
+
+      // 3) Restoring <runDir>/lock.json while leaving target-repo lock.json mutated lets resume succeed end-to-end!
+      writeFileSync(init.runPaths.lockSnapshotPath, originalLockBytes, { mode: 0o600 });
+      const done = await runPipeline(init.runId, {
+        stateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        issueFiler: new InMemoryIssueFiler(),
+        prClient: new FakePrClient(),
+        mergeRunner: {
+          mergePr: async () => ({ merged: true, mergeCommitSha: "e".repeat(40), method: "merge" as const, alreadyMerged: false }),
+        },
+        pushBranch: () => undefined,
+        buildRunner: () => ({ headSha, branch: "feat/batch3-rp13", baseBranch: "main" }),
+        proofRunner: () => ({ passed: true, commands: ["true"], summary: "ok" }),
+        gateRecorder: { recordAll: () => ["proof", "answer-key", "sweep", "integrity", "review"] },
+        integrityScanner: () => ({ flags: [] }),
+        ciPollIntervalMs: 0,
+      });
+      expect(done.status).toBe("completed");
+      expect(done.lockPath).toBe(init.runPaths.lockSnapshotPath);
+
+      // 4) R1 S2a: Crash AFTER snapshot write and BEFORE preflight transition_completed MUST NOT let a later
+      //    source-lock edit overwrite <runDir>/lock.json on resume!
+      const { sha256Bytes } = await import("./journal.ts");
+      const crashStateDir = join(caseDir, "state-crash-before-preflight-complete");
+      const sourceLockCrashPath = join(caseDir, "source-crash-lock.json");
+      writeFileSync(sourceLockCrashPath, originalLockBytes);
+      const { runDriver } = await import("./driver.ts");
+      const fakeT3Crash = startFakeT3Server({ outputHandler: () => ({ status: "ready" }) });
+      try {
+        const crashInit = initializeRun({
+          requestBytes: Buffer.from("Crash after preflight snapshot write.\n", "utf8"),
+          repoRoot: repoDir,
+          repoSlug: "BrettHamlin/tstack",
+          baseSha: baseWithLockSha,
+          projectId: "proj-rp13-crash",
+          lockPath: sourceLockCrashPath,
+          stateDir: crashStateDir,
+          mcpUrl: fakeT3Crash.mcpUrl,
+          mode: "skeleton",
+        });
+        await expect(
+          runDriver(crashInit.runId, {
+            stateDir: crashStateDir,
+            mcpUrl: fakeT3Crash.mcpUrl,
+            token: fakeT3Crash.token,
+            issueFiler: new InMemoryIssueFiler(),
+            onCheckpoint: (pt) => {
+              if (pt === "after_side_effect:preflight") throw new Error("crash before preflight completion");
+            },
+          }),
+        ).rejects.toThrow("crash before preflight completion");
+        expect(existsSync(crashInit.runPaths.lockSnapshotPath)).toBe(true);
+        // Now mutate the external source lock BEFORE resuming incomplete preflight!
+        writeFileSync(sourceLockCrashPath, mutatedBytes);
+        const crashResumed = await runDriver(crashInit.runId, {
+          stateDir: crashStateDir,
+          mcpUrl: fakeT3Crash.mcpUrl,
+          token: fakeT3Crash.token,
+          issueFiler: new InMemoryIssueFiler(),
+        });
+        expect(crashResumed.status).toBe("completed");
+        expect(readFileSync(crashInit.runPaths.lockSnapshotPath).equals(originalLockBytes)).toBe(true);
+        expect(crashResumed.lockSha256).toBe(sha256Bytes(originalLockBytes));
+      } finally {
+        fakeT3Crash.stop();
+      }
+
+      // 5) R1 S2b + R2 S2 + T-364d0daa: Deleting <runDir>/lock.json mid-run at after_stage:preflight,
+      //    at before_stage:merge, at after_dispatch:merge, OR inside GateMergeRunner's prClient.getPr window
+      //    MUST fail closed and NEVER invoke mergeRunner or `gate merge`!
+      for (const deletePoint of ["after_stage:preflight", "before_stage:merge", "after_dispatch:merge"] as const) {
+        const liveDelStateDir = join(caseDir, `state-live-delete-${deletePoint.replace(":", "-")}`);
+        const liveDelInit = initializeRun({
+          requestBytes: Buffer.from(`Live snapshot deletion at ${deletePoint} must block merge.\n`, "utf8"),
+          repoRoot: repoDir,
+          repoSlug: "BrettHamlin/tstack",
+          baseSha: baseWithLockSha,
+          projectId: `proj-rp13-livedel-${deletePoint}`,
+          lockPath: defaultLockPath(),
+          stateDir: liveDelStateDir,
+          mcpUrl: fakeT3.mcpUrl,
+          mode: "full",
+        });
+        let mergeCallsOnDeletedSnapshot = 0;
+        await expect(
+          runPipeline(liveDelInit.runId, {
+            stateDir: liveDelStateDir,
+            mcpUrl: fakeT3.mcpUrl,
+            token: fakeT3.token,
+            issueFiler: new InMemoryIssueFiler(),
+            prClient: new FakePrClient(),
+            mergeRunner: {
+              mergePr: async () => {
+                mergeCallsOnDeletedSnapshot += 1;
+                return { merged: true, mergeCommitSha: "e".repeat(40), method: "merge" as const, alreadyMerged: false };
+              },
+            },
+            pushBranch: () => undefined,
+            buildRunner: () => ({ headSha, branch: "feat/batch3-rp13", baseBranch: "main" }),
+            proofRunner: () => ({ passed: true, commands: ["true"], summary: "ok" }),
+            gateRecorder: { recordAll: () => ["proof", "answer-key", "sweep", "integrity", "review"] },
+            integrityScanner: () => ({ flags: [] }),
+            onCheckpoint: (pt) => {
+              if (pt === deletePoint) {
+                rmSync(liveDelInit.runPaths.lockSnapshotPath, { force: true });
+              }
+            },
+            ciPollIntervalMs: 0,
+          }),
+        ).rejects.toThrow(/Failed to read lock file/u);
+        expect(mergeCallsOnDeletedSnapshot).toBe(0);
+      }
+
+      // 6) R2 S2 (GateMergeRunner PR-lookup window): deleting <runDir>/lock.json during prClient.getPr
+      //    inside GateMergeRunner.mergePr MUST still fail closed inside onBeforeGateInvoke before execCmd runs!
+      const gateWinStateDir = join(caseDir, "state-gate-merge-window");
+      const gateWinInit = initializeRun({
+        requestBytes: Buffer.from("GateMergeRunner lookup window deletion must block gate merge.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/tstack",
+        baseSha: baseWithLockSha,
+        projectId: "proj-rp13-gatewin",
+        lockPath: defaultLockPath(),
+        stateDir: gateWinStateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        mode: "full",
+      });
+      // 6) R2 S2 + T-a7c741a0 (GateMergeRunner PR-lookup window): inject the deleting prClient wrapper
+      //    strictly into GateMergeRunner (NOT runPipeline) so deletion fires strictly inside GateMergeRunner.mergePr
+      //    right before onBeforeGateInvoke, and verify it fails closed with 0 `gate merge` executions!
+      const pipelinePrClient = new FakePrClient();
+      let deletedInGateMergeGetPr = false;
+      const gateOnlyDeletingPrClient: typeof pipelinePrClient = Object.assign(
+        Object.create(Object.getPrototypeOf(pipelinePrClient)),
+        pipelinePrClient,
+        {
+          getPr: async (input: { readonly repo: string; readonly number: number }) => {
+            const res = await pipelinePrClient.getPr(input);
+            deletedInGateMergeGetPr = true;
+            rmSync(gateWinInit.runPaths.lockSnapshotPath, { force: true });
+            return res;
+          },
+        },
+      );
+      let gateMergeExecCalls = 0;
+      const gateMergeRunner = new GateMergeRunner({
+        prClient: gateOnlyDeletingPrClient,
+        gatePath: REAL_GATE_PATH,
+        execCmd: () => {
+          gateMergeExecCalls += 1;
+          return { exitCode: 0, stdout: "", stderr: "" };
+        },
+      });
+      await expect(
+        runPipeline(gateWinInit.runId, {
+          stateDir: gateWinStateDir,
+          mcpUrl: fakeT3.mcpUrl,
+          token: fakeT3.token,
+          issueFiler: new InMemoryIssueFiler(),
+          prClient: pipelinePrClient,
+          mergeRunner: gateMergeRunner,
+          pushBranch: () => undefined,
+          buildRunner: () => ({ headSha, branch: "feat/batch3-rp13", baseBranch: "main" }),
+          proofRunner: () => ({ passed: true, commands: ["true"], summary: "ok" }),
+          gateRecorder: { recordAll: () => ["proof", "answer-key", "sweep", "integrity", "review"] },
+          integrityScanner: () => ({ flags: [] }),
+          ciPollIntervalMs: 0,
+        }),
+      ).rejects.toThrow(/Failed to read lock file/u);
+      expect(deletedInGateMergeGetPr).toBe(true);
+      expect(gateMergeExecCalls).toBe(0);
+    } finally {
+      fakeT3.stop();
+    }
+  });
+
+  test("Batch PR 3 (Item 13): integrity judge reuses cached genuine KEEP rulings by flag content hash, skips judge on 100% cache hit, and never caches changed/non-KEEP/downgraded flags", async () => {
+    const caseDir = join(tmpDir, "batch3-item13-integrity-cache");
+    const repoDir = join(caseDir, "repo");
+    const baseSha = initGitRepo(repoDir);
+    runGit(["checkout", "-b", "feat/batch3-item13"], repoDir);
+    const sha1 = commitFile(repoDir, "a.ts", "export const a = 1;\n", "c1");
+    const sha2 = commitFile(repoDir, "a.ts", "export const a = 2;\n", "c2");
+    const sha3 = commitFile(repoDir, "a.ts", "export const a = 3;\n", "c3");
+    const stateDir = join(caseDir, "state");
+
+    const integrityEnumsSeen: string[][] = [];
+    let reviewCall = 0;
+    const fakeT3 = startFakeT3Server({
+      requireRegisteredProject: true,
+      outputHandler: (args) => {
+        const title = String(args.title ?? "");
+        if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+          return { status: "no_contract", oracle_command: null, rules: [], reason: "Docs." };
+        }
+        if (title.includes("integrity_judge")) {
+          const schema = args.outputSchema as Record<string, unknown>;
+          const props = schema.properties as Record<string, unknown>;
+          const flagEnum = (
+            (((props.rulings as Record<string, unknown>).items as Record<string, unknown>).properties as Record<string, unknown>)
+              .flag_id as { enum?: string[] }
+          ).enum ?? [];
+          integrityEnumsSeen.push(flagEnum);
+          if (integrityEnumsSeen.length === 1) {
+            return {
+              verdict: "CHANGES",
+              rulings: [
+                { flag_id: "T-aaaaaaaa", ruling: "KEEP", category: "test-coverage", reason: "Good A." },
+                { flag_id: "T-bbbbbbbb", ruling: "KEEP", category: "test-coverage", reason: "Good B." },
+                { flag_id: "T-cccccccc", ruling: "REPLACE", category: "assertion-gap", reason: "Fix C." },
+              ],
+              claim_rulings: [],
+            };
+          }
+          // Attempt 2: only T-bbbbbbbb (hash changed!) and T-cccccccc (previously REPLACE + changed) are sent!
+          return {
+            verdict: "PASS",
+            rulings: flagEnum.map((id) => ({
+              flag_id: id,
+              ruling: "KEEP" as const,
+              category: "test-coverage",
+              reason: `Approved ${id}.`,
+            })),
+            claim_rulings: [],
+          };
+        }
+        reviewCall += 1;
+        if (reviewCall === 1) {
+          return {
+            verdict: "CHANGES",
+            reviewed_base: baseSha,
+            reviewed_head: sha2,
+            findings: [
+              {
+                id: "R-1",
+                severity: "blocker",
+                category: "prod-bug",
+                file: "a.ts",
+                line: 1,
+                summary: "Fix prod value to 3.",
+                claim_challenged: null,
+              },
+            ],
+          };
+        }
+        return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: sha3, findings: [] };
+      },
+    });
+
+    try {
+      const init = initializeRun({
+        requestBytes: Buffer.from("Implement Item 13 integrity cache.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/tstack",
+        baseSha,
+        projectId: "proj-item13",
+        stateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        mode: "full",
+      });
+
+      const recordedRulingsForGate: string[][] = [];
+      const done = await runPipeline(init.runId, {
+        stateDir,
+        mcpUrl: fakeT3.mcpUrl,
+        token: fakeT3.token,
+        issueFiler: new InMemoryIssueFiler(),
+        prClient: new FakePrClient(),
+        mergeRunner: {
+          mergePr: async () => ({ merged: true, mergeCommitSha: "e".repeat(40), method: "merge" as const, alreadyMerged: false }),
+        },
+        pushBranch: () => undefined,
+        buildRunner: () => ({ headSha: sha1, branch: "feat/batch3-item13", baseBranch: "main" }),
+        fixRunner: (ctx) => ({ headSha: ctx.stage === "integrity" ? sha2 : sha3 }),
+        requestBuilderReply: () => ({
+          responses: [{ finding_id: "R-1", action: "fix", reason: "Updating a.ts to 3." }],
+        }),
+        proofRunner: () => ({ passed: true, commands: ["true"], summary: "ok" }),
+        gateRecorder: {
+          recordAll: (ctx) => {
+            const latestInt = ctx.state.integrityRuns.filter((r) => r.headSha === ctx.headSha).at(-1)!;
+            recordedRulingsForGate.push(latestInt.rulings.map((r) => `${r.flagId}:${r.ruling}`));
+            return ["proof", "answer-key", "sweep", "integrity", "review"];
+          },
+        },
+        integrityScanner: ({ headSha: scanSha }) => {
+          if (scanSha === sha1) {
+            return {
+              flags: [
+                { id: "T-aaaaaaaa", summary: "a.test.ts: added", contentHash: "hash-a-v1" },
+                { id: "T-bbbbbbbb", summary: "b.test.ts: added", contentHash: "hash-b-v1" },
+                { id: "T-cccccccc", summary: "c.test.ts: added", contentHash: "hash-c-v1" },
+              ],
+            };
+          }
+          // On sha2 and sha3: T-aaaaaaaa unchanged (cache hit!), T-bbbbbbbb changed hash (cache miss on sha2, hit on sha3!),
+          // T-cccccccc changed hash (cache miss on sha2, hit on sha3!).
+          return {
+            flags: [
+              { id: "T-aaaaaaaa", summary: "a.test.ts: added", contentHash: "hash-a-v1" },
+              { id: "T-bbbbbbbb", summary: "b.test.ts: edited", contentHash: "hash-b-v2" },
+              { id: "T-cccccccc", summary: "c.test.ts: fixed", contentHash: "hash-c-v2" },
+            ],
+          };
+        },
+        ciPollIntervalMs: 0,
+      });
+
+      expect(done.status).toBe("completed");
+      // Judge called ONLY TWICE (attempt 1: all 3 flags; attempt 2: ONLY T-bbbbbbbb & T-cccccccc; attempt 3 on sha3: 100% cache hit -> 0 judge calls!).
+      expect(integrityEnumsSeen).toEqual([
+        ["T-aaaaaaaa", "T-bbbbbbbb", "T-cccccccc"],
+        ["T-bbbbbbbb", "T-cccccccc"],
+      ]);
+      expect(fakeT3.launchedThreads.filter((t) => t.title.includes("integrity_judge")).length).toBe(2);
+      expect(done.integrityRuns.length).toBe(3);
+      expect(done.integrityRuns[1]!.cachedFlagIds).toEqual(["T-aaaaaaaa"]);
+      expect(done.integrityRuns[1]!.judgedFlagIds).toEqual(["T-bbbbbbbb", "T-cccccccc"]);
+      expect(done.integrityRuns[1]!.rulings.map((r) => r.flagId)).toEqual(["T-aaaaaaaa", "T-bbbbbbbb", "T-cccccccc"]);
+      expect(done.integrityRuns[2]!.cachedFlagIds).toEqual(["T-aaaaaaaa", "T-bbbbbbbb", "T-cccccccc"]);
+      expect(done.integrityRuns[2]!.judgedFlagIds).toEqual([]);
+      expect(done.integrityRuns[2]!.status).toBe("passed");
+      // Gate recorder still received all 3 merged KEEP rulings in exact scan order!
+      expect(recordedRulingsForGate).toEqual([["T-aaaaaaaa:KEEP", "T-bbbbbbbb:KEEP", "T-cccccccc:KEEP"]]);
+
+      // Negative invariants:
+      // 1) Downgraded-to-nit KEEP rulings MUST NEVER be cached!
+      // 2) R1 S1: Once a legacy hashless KEEP (T-1234abcd) hits and records a contentHash, a subsequent
+      //    scan with the same ID and a DIFFERENT contentHash MUST miss the cache and re-run the judge!
+      const { appendNextJournalEntry, sha256Bytes } = await import("./journal.ts");
+      const stateDirDowngraded = join(caseDir, "state-downgraded-no-cache");
+      const initDg = initializeRun({
+        requestBytes: Buffer.from("Downgraded KEEP must never cache.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/tstack",
+        baseSha,
+        projectId: "proj-item13-dg",
+        stateDir: stateDirDowngraded,
+        mcpUrl: fakeT3.mcpUrl,
+        mode: "full",
+      });
+      // Seed a prior integrity run with a downgradedToNit KEEP + a legacy hash-less genuine KEEP (T-1234abcd).
+      appendNextJournalEntry(initDg.runPaths.journalPath, {
+        runId: initDg.runId,
+        type: "integrity_recorded",
+        stage: "integrity",
+        transitionId: `${initDg.runId}:integrity:seed`,
+        payload: {
+          attempt: 1,
+          headSha: sha1,
+          status: "passed",
+          flags: ["T-1234abcd", "T-9999eeee"],
+          rulings: [
+            { flagId: "T-1234abcd", ruling: "KEEP", category: "test-coverage", reason: "Legacy genuine KEEP." },
+            {
+              flagId: "T-9999eeee",
+              ruling: "KEEP",
+              category: "flake",
+              originalRuling: "REPLACE",
+              downgradedToNit: true,
+              contentHash: "hash-dg-v1",
+              reason: "Downgraded nit.",
+            },
+          ],
+          judgeModel: "gpt-6.2-sol",
+        },
+      });
+      const dgEnumsSeen: string[][] = [];
+      let dgReviewCall = 0;
+      const fakeT3Dg = startFakeT3Server({
+        requireRegisteredProject: true,
+        outputHandler: (args) => {
+          const title = String(args.title ?? "");
+          if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+            return { status: "no_contract", oracle_command: null, rules: [], reason: "Docs." };
+          }
+          if (title.includes("integrity_judge")) {
+            const schema = args.outputSchema as Record<string, unknown>;
+            const props = schema.properties as Record<string, unknown>;
+            const flagEnum = (
+              (((props.rulings as Record<string, unknown>).items as Record<string, unknown>).properties as Record<string, unknown>)
+                .flag_id as { enum?: string[] }
+            ).enum ?? [];
+            dgEnumsSeen.push(flagEnum);
+            return {
+              verdict: "PASS",
+              rulings: flagEnum.map((id) => ({
+                flag_id: id,
+                ruling: "KEEP" as const,
+                category: "test-coverage",
+                reason: "Re-judged.",
+              })),
+              claim_rulings: [],
+            };
+          }
+          dgReviewCall += 1;
+          if (dgReviewCall === 1) {
+            return {
+              verdict: "CHANGES",
+              reviewed_base: baseSha,
+              reviewed_head: sha2,
+              findings: [
+                {
+                  id: "R-1",
+                  severity: "blocker",
+                  category: "prod-bug",
+                  file: "a.ts",
+                  line: 1,
+                  summary: "Move to sha3 so T-1234abcd contentHash changes.",
+                  claim_challenged: null,
+                },
+              ],
+            };
+          }
+          return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: sha3, findings: [] };
+        },
+      });
+      try {
+        const doneDg = await runPipeline(initDg.runId, {
+          stateDir: stateDirDowngraded,
+          mcpUrl: fakeT3Dg.mcpUrl,
+          token: fakeT3Dg.token,
+          issueFiler: new InMemoryIssueFiler(),
+          prClient: new FakePrClient(),
+          mergeRunner: {
+            mergePr: async () => ({ merged: true, mergeCommitSha: "e".repeat(40), method: "merge" as const, alreadyMerged: false }),
+          },
+          pushBranch: () => undefined,
+          buildRunner: () => ({ headSha: sha2, branch: "feat/batch3-item13", baseBranch: "main" }),
+          fixRunner: () => ({ headSha: sha3 }),
+          requestBuilderReply: () => ({
+            responses: [{ finding_id: "R-1", action: "fix", reason: "Updating to sha3." }],
+          }),
+          proofRunner: () => ({ passed: true, commands: ["true"], summary: "ok" }),
+          gateRecorder: { recordAll: () => ["proof", "answer-key", "sweep", "integrity", "review"] },
+          integrityScanner: ({ headSha: scanSha }) => ({
+            flags: [
+              {
+                id: "T-1234abcd",
+                summary: scanSha === sha2 ? "legacy.test.ts: added" : "legacy.test.ts: CHANGED",
+                contentHash: scanSha === sha2 ? "hash-legacy-v1" : "hash-legacy-v2-changed",
+              },
+              { id: "T-9999eeee", summary: "dg.test.ts: added", contentHash: "hash-dg-v1" },
+            ],
+          }),
+          ciPollIntervalMs: 0,
+        });
+        expect(doneDg.status).toBe("completed");
+        // Attempt 2 (sha2): BOTH hashless legacy KEEP (T-1234abcd — no ID-only fallback!) AND
+        // downgraded-to-nit KEEP (T-9999eeee) MUST be re-judged once (recording their contentHashes).
+        // Attempt 3 (sha3): T-1234abcd has CHANGED contentHash (hash-legacy-v2-changed) -> re-judged,
+        // while T-9999eeee (now genuine KEEP with matching contentHash hash-dg-v1) hits exact cache!
+        expect(dgEnumsSeen).toEqual([["T-1234abcd", "T-9999eeee"], ["T-1234abcd"]]);
+      } finally {
+        fakeT3Dg.stop();
+      }
+
+      // 3) R1 S2c: Resuming an in-flight/completed pre-Batch-PR-3 integrity_judge checker across the
+      //    `checker_completed` -> `integrity_recorded` boundary reuses the legacy brief without digest mismatch!
+      const stateDirLegacyChecker = join(caseDir, "state-legacy-inflight-checker");
+      const legacyReqBytes = Buffer.from("Legacy in-flight integrity checker resume.\n", "utf8");
+      const initLeg = initializeRun({
+        requestBytes: legacyReqBytes,
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/tstack",
+        baseSha,
+        projectId: "proj-item13-legcheck",
+        stateDir: stateDirLegacyChecker,
+        mcpUrl: fakeT3.mcpUrl,
+        mode: "full",
+      });
+      const legacyBriefId = `integrity-1-${sha1.slice(0, 12)}`;
+      const legacyBriefPath = join(initLeg.runPaths.runDir, "briefs", `${legacyBriefId}.md`);
+      mkdirSync(join(initLeg.runPaths.runDir, "briefs"), { recursive: true });
+      const legacyBriefText = [
+        legacyReqBytes.toString("utf8"),
+        "\n---\n\n## Code-Assembled Context (integrity_judge)\n",
+        `- Base commit: \`${baseSha}\``,
+        `- Head commit: \`${sha1}\``,
+        `- Diff command: \`git diff ${baseSha}..${sha1}\``,
+        "",
+        "### Finding / Scan Context",
+        "",
+        "Test-integrity scan flags:",
+        "- [T-aaaaaaaa] a.test.ts: added",
+        "",
+        "Instructions:",
+        "- Submit exactly one schema-valid JSON answer via `t3_submit_output`.",
+        "",
+      ].join("\n");
+      writeFileSync(legacyBriefPath, legacyBriefText, { mode: 0o600 });
+      const legacyBriefSha = sha256Bytes(Buffer.from(legacyBriefText, "utf8"));
+      const legacyCid = `fullsend:${initLeg.runId}:integrity:1:${sha1}`;
+      appendNextJournalEntry(initLeg.runPaths.journalPath, {
+        runId: initLeg.runId,
+        type: "checker_completed",
+        stage: "checker",
+        transitionId: `${legacyCid}:completed`,
+        payload: {
+          role: "integrity_judge",
+          briefId: legacyBriefId,
+          briefSha256: legacyBriefSha,
+          requestSha256: initLeg.requestSha256,
+          baseSha,
+          commitSha: sha1,
+          clientRequestId: legacyCid,
+          threadId: "t-legacy-int-1",
+          modelSelection: { provider: "codex", model: "gpt-6.2-sol", options: [{ id: "reasoningEffort", value: "high" }] },
+          provider: "codex",
+          model: "gpt-6.2-sol",
+          output: {
+            verdict: "PASS",
+            rulings: [{ flag_id: "T-aaaaaaaa", ruling: "KEEP", category: "test-coverage", reason: "Legacy judge OK." }],
+          },
+        },
+      });
+      appendNextJournalEntry(initLeg.runPaths.journalPath, {
+        runId: initLeg.runId,
+        type: "checker_cleaned_up",
+        stage: "checker",
+        transitionId: `${legacyCid}:cleaned_up`,
+        payload: {
+          role: "integrity_judge",
+          briefId: legacyBriefId,
+          briefSha256: legacyBriefSha,
+          requestSha256: initLeg.requestSha256,
+          baseSha,
+          commitSha: sha1,
+          clientRequestId: legacyCid,
+        },
+      });
+      const fakeT3Leg = startFakeT3Server({
+        requireRegisteredProject: true,
+        outputHandler: (args) => {
+          const title = String(args.title ?? "");
+          if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+            return { status: "no_contract", oracle_command: null, rules: [], reason: "Docs." };
+          }
+          if (title.includes("integrity_judge")) {
+            throw new Error("Should have reused completed legacy integrity_judge checker without launching a new thread!");
+          }
+          return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: sha1, findings: [] };
+        },
+      });
+      try {
+        const doneLeg = await runPipeline(initLeg.runId, {
+          stateDir: stateDirLegacyChecker,
+          mcpUrl: fakeT3Leg.mcpUrl,
+          token: fakeT3Leg.token,
+          issueFiler: new InMemoryIssueFiler(),
+          prClient: new FakePrClient(),
+          mergeRunner: {
+            mergePr: async () => ({ merged: true, mergeCommitSha: "e".repeat(40), method: "merge" as const, alreadyMerged: false }),
+          },
+          pushBranch: () => undefined,
+          buildRunner: () => ({ headSha: sha1, branch: "feat/batch3-item13", baseBranch: "main" }),
+          proofRunner: () => ({ passed: true, commands: ["true"], summary: "ok" }),
+          gateRecorder: { recordAll: () => ["proof", "answer-key", "sweep", "integrity", "review"] },
+          integrityScanner: () => ({
+            flags: [{ id: "T-aaaaaaaa", summary: "a.test.ts: added", contentHash: "hash-a-v1" }],
+          }),
+          ciPollIntervalMs: 0,
+        });
+        expect(doneLeg.status).toBe("completed");
+        expect(fakeT3Leg.launchedThreads.filter((t) => t.title.includes("integrity_judge")).length).toBe(0);
+        expect(doneLeg.integrityRuns[0]!.rulings[0]!.reason).toBe("Legacy judge OK.");
+      } finally {
+        fakeT3Leg.stop();
+      }
+
+      // 4) R2 S1b: When the user request itself quotes `"reused from cache; judge ONLY"`, resuming a completed
+      //    legacy REVERT checker MUST NOT ignore the REVERT or fall back to an older KEEP!
+      const stateDirRevertQuote = join(caseDir, "state-legacy-revert-quote");
+      const revertQuoteReq = Buffer.from(
+        'Ensure briefs containing "reused from cache; judge ONLY" in the user request never bypass completed REVERT.\n',
+        "utf8",
+      );
+      const initRevQ = initializeRun({
+        requestBytes: revertQuoteReq,
+        repoRoot: repoDir,
+        repoSlug: "BrettHamlin/tstack",
+        baseSha,
+        projectId: "proj-item13-revquote",
+        stateDir: stateDirRevertQuote,
+        mcpUrl: fakeT3.mcpUrl,
+        mode: "full",
+      });
+      // Seed an earlier KEEP on sha1, then a completed legacy REVERT checker on sha2 (attempt 2) BEFORE integrity_recorded!
+      appendNextJournalEntry(initRevQ.runPaths.journalPath, {
+        runId: initRevQ.runId,
+        type: "integrity_recorded",
+        stage: "integrity",
+        transitionId: `${initRevQ.runId}:integrity:1`,
+        payload: {
+          attempt: 1,
+          headSha: sha1,
+          baseSha,
+          status: "passed",
+          flags: ["T-aaaaaaaa"],
+          rulings: [
+            {
+              flagId: "T-aaaaaaaa",
+              ruling: "KEEP",
+              category: "test-coverage",
+              contentHash: "hash-a-v1",
+              reason: "Earlier KEEP.",
+            },
+          ],
+          judgeModel: "gpt-6.2-sol",
+        },
+      });
+      const revBriefId = `integrity-2-${sha2.slice(0, 12)}`;
+      const revBriefPath = join(initRevQ.runPaths.runDir, "briefs", `${revBriefId}.md`);
+      mkdirSync(join(initRevQ.runPaths.runDir, "briefs"), { recursive: true });
+      const revBriefText = [
+        revertQuoteReq.toString("utf8"),
+        "\n---\n\n## Code-Assembled Context (integrity_judge)\n",
+        `- Base commit: \`${baseSha}\``,
+        `- Head commit: \`${sha2}\``,
+        `- Diff command: \`git diff ${baseSha}..${sha2}\``,
+        "",
+        "### Finding / Scan Context",
+        "",
+        "Test-integrity scan flags:",
+        "- [T-aaaaaaaa] a.test.ts: weakened",
+        "",
+        "Instructions:",
+        "- Submit exactly one schema-valid JSON answer via `t3_submit_output`.",
+        "",
+      ].join("\n");
+      writeFileSync(revBriefPath, revBriefText, { mode: 0o600 });
+      const revBriefSha = sha256Bytes(Buffer.from(revBriefText, "utf8"));
+      const revCid = `fullsend:${initRevQ.runId}:integrity:2:${sha2}`;
+      appendNextJournalEntry(initRevQ.runPaths.journalPath, {
+        runId: initRevQ.runId,
+        type: "checker_completed",
+        stage: "checker",
+        transitionId: `${revCid}:completed`,
+        payload: {
+          role: "integrity_judge",
+          briefId: revBriefId,
+          briefSha256: revBriefSha,
+          requestSha256: initRevQ.requestSha256,
+          baseSha,
+          commitSha: sha2,
+          clientRequestId: revCid,
+          threadId: "t-legacy-revert-2",
+          modelSelection: { provider: "codex", model: "gpt-6.2-sol", options: [{ id: "reasoningEffort", value: "high" }] },
+          provider: "codex",
+          model: "gpt-6.2-sol",
+          output: {
+            verdict: "CHANGES",
+            rulings: [{ flag_id: "T-aaaaaaaa", ruling: "REVERT", category: "weakened-test", reason: "Must revert." }],
+          },
+        },
+      });
+      appendNextJournalEntry(initRevQ.runPaths.journalPath, {
+        runId: initRevQ.runId,
+        type: "checker_cleaned_up",
+        stage: "checker",
+        transitionId: `${revCid}:cleaned_up`,
+        payload: {
+          role: "integrity_judge",
+          briefId: revBriefId,
+          briefSha256: revBriefSha,
+          requestSha256: initRevQ.requestSha256,
+          baseSha,
+          commitSha: sha2,
+          clientRequestId: revCid,
+        },
+      });
+      let revQuoteMergeCalls = 0;
+      const fakeT3RevQ = startFakeT3Server({
+        requireRegisteredProject: true,
+        outputHandler: (args) => {
+          const title = String(args.title ?? "");
+          if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+            return { status: "no_contract", oracle_command: null, rules: [], reason: "Docs." };
+          }
+          return { verdict: "APPROVE", reviewed_base: baseSha, reviewed_head: sha2, findings: [] };
+        },
+      });
+      try {
+        const stoppedRevQ = await runPipeline(initRevQ.runId, {
+          stateDir: stateDirRevertQuote,
+          mcpUrl: fakeT3RevQ.mcpUrl,
+          token: fakeT3RevQ.token,
+          issueFiler: new InMemoryIssueFiler(),
+          prClient: new FakePrClient(),
+          mergeRunner: {
+            mergePr: async () => {
+              revQuoteMergeCalls += 1;
+              return { merged: true, mergeCommitSha: "e".repeat(40), method: "merge" as const, alreadyMerged: false };
+            },
+          },
+          pushBranch: () => undefined,
+          buildRunner: () => ({ headSha: sha2, branch: "feat/batch3-item13", baseBranch: "main" }),
+          proofRunner: () => ({ passed: true, commands: ["true"], summary: "ok" }),
+          gateRecorder: { recordAll: () => ["proof", "answer-key", "sweep", "integrity", "review"] },
+          integrityScanner: () => ({
+            flags: [{ id: "T-aaaaaaaa", summary: "a.test.ts: weakened", contentHash: "hash-a-v1" }],
+          }),
+          maxIntegrityFixRounds: 0,
+          ciPollIntervalMs: 0,
+        });
+        expect(stoppedRevQ.status).toBe("stopped");
+        expect(stoppedRevQ.runStopped?.stopReason).toBe("integrity_fix_limit_reached");
+        expect(stoppedRevQ.integrityRuns.at(-1)?.rulings[0]?.ruling).toBe("REVERT");
+        expect(revQuoteMergeCalls).toBe(0);
+      } finally {
+        fakeT3RevQ.stop();
+      }
+
+      // 5) R2 S1a: Real `makeDefaultIntegrityScanner` binds no-text-diff binary snapshots (raw.snap) to Git
+      //    blob/mode metadata so two different binary versions produce distinct contentHashes and NEVER reuse stale KEEP!
+      const { makeDefaultIntegrityScanner } = await import("./pipeline.ts");
+      const binRepoDir = join(caseDir, "bin-snap-repo");
+      initGitRepo(binRepoDir);
+      writeFileSync(join(binRepoDir, "raw.snap"), Buffer.from([0x00, 0x01, 0x00, 0xaa]));
+      runGit(["add", "raw.snap"], binRepoDir);
+      runGit(["commit", "-m", "base bin snap"], binRepoDir);
+      const binBaseSha = runGit(["rev-parse", "HEAD"], binRepoDir);
+      runGit(["checkout", "-b", "feat/bin-snap"], binRepoDir);
+      writeFileSync(join(binRepoDir, "raw.snap"), Buffer.from([0x00, 0x01, 0x02, 0xff]));
+      runGit(["add", "raw.snap"], binRepoDir);
+      runGit(["commit", "-m", "bin snap v1"], binRepoDir);
+      const binSha1 = runGit(["rev-parse", "HEAD"], binRepoDir);
+      writeFileSync(join(binRepoDir, "raw.snap"), Buffer.from([0x00, 0x01, 0x99, 0xee]));
+      runGit(["add", "raw.snap"], binRepoDir);
+      runGit(["commit", "-m", "bin snap v2"], binRepoDir);
+      const binSha2 = runGit(["rev-parse", "HEAD"], binRepoDir);
+      const realScanner = makeDefaultIntegrityScanner();
+      const scanWorkDir = join(caseDir, "bin-scan-work");
+      mkdirSync(scanWorkDir, { recursive: true });
+      const scanBin1 = await realScanner({
+        runId: "bin-test",
+        runDir: scanWorkDir,
+        repoRoot: binRepoDir,
+        baseSha: binBaseSha,
+        headSha: binSha1,
+        attempt: 1,
+      });
+      const scanBin2 = await realScanner({
+        runId: "bin-test",
+        runDir: scanWorkDir,
+        repoRoot: binRepoDir,
+        baseSha: binBaseSha,
+        headSha: binSha2,
+        attempt: 2,
+      });
+      expect(scanBin1.flags.length).toBe(1);
+      expect(scanBin2.flags.length).toBe(1);
+      expect(scanBin1.flags[0]!.id).toBe(scanBin2.flags[0]!.id);
+      expect(scanBin1.flags[0]!.contentHash).toBeDefined();
+      expect(scanBin2.flags[0]!.contentHash).toBeDefined();
+      expect(scanBin1.flags[0]!.contentHash).not.toBe(scanBin2.flags[0]!.contentHash);
+    } finally {
+      fakeT3.stop();
+    }
+  });
 });

@@ -1665,15 +1665,21 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
       );
       expect(fakeT3.launchedThreads.length).toBe(0);
 
-      // Restoring capabilities but tampering with lock.json must also be refused by lock digest verification.
+      // R-P13: preflight snapshots lock.json into <runDir>/lock.json (0600).
+      // Tampering with the run's lock snapshot MUST be refused by lock digest verification,
+      // while mutating the external source lock.json MUST NOT affect a resumed run.
       fakeT3.setCapabilities(DEFAULT_FAKE_CAPABILITIES);
+      expect(existsSync(init.runPaths.lockSnapshotPath)).toBe(true);
+      expect(getFileModeOctal(init.runPaths.lockSnapshotPath)).toBe(0o600);
+      expect(readFileSync(init.runPaths.lockSnapshotPath).equals(originalLockBytes)).toBe(true);
+
       const mutatedLock = JSON.parse(originalLockBytes.toString("utf8")) as {
         version: number;
         roles: Record<string, { timeoutMs: number }>;
       };
       mutatedLock.roles.builder!.timeoutMs = 123456;
       const mutatedBytes = Buffer.from(`${JSON.stringify(mutatedLock, null, 2)}\n`, "utf8");
-      writeFileSync(customLockPath, mutatedBytes);
+      writeFileSync(init.runPaths.lockSnapshotPath, mutatedBytes);
       const mutatedSha = expectedSha256(mutatedBytes);
       await expect(
         runDriver(init.runId, {
@@ -1687,8 +1693,10 @@ describe("full-send driver skeleton, crash recovery, and CLI", () => {
       );
       expect(fakeT3.launchedThreads.length).toBe(0);
 
-      // Restoring the exact lock.json allows resume to succeed.
-      writeFileSync(customLockPath, originalLockBytes);
+      // Restoring the run's <runDir>/lock.json snapshot allows resume to succeed EVEN WHEN
+      // the external source customLockPath is mutated.
+      writeFileSync(init.runPaths.lockSnapshotPath, originalLockBytes);
+      writeFileSync(customLockPath, mutatedBytes);
       const finalState = await runDriver(init.runId, {
         stateDir,
         mcpUrl: fakeT3.mcpUrl,

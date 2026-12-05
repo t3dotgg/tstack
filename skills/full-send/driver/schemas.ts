@@ -149,9 +149,19 @@ export interface IntegrityRuling {
   readonly reason: string;
 }
 
+export const INTEGRITY_CLAIM_STATUSES = ["verified", "unverified", "contradicted"] as const;
+export type IntegrityClaimStatus = (typeof INTEGRITY_CLAIM_STATUSES)[number];
+
+export interface IntegrityClaimRuling {
+  readonly claim: string;
+  readonly status: IntegrityClaimStatus;
+  readonly reason: string;
+}
+
 export interface IntegrityJudgeOutput {
   readonly verdict: "PASS" | "CHANGES";
   readonly rulings: ReadonlyArray<IntegrityRuling>;
+  readonly claim_rulings?: ReadonlyArray<IntegrityClaimRuling>;
 }
 
 export const ARBITER_AGREES_WITH = ["builder", "reviewer", "neither"] as const;
@@ -372,28 +382,62 @@ const REVIEWER_SCHEMA: Readonly<Record<string, unknown>> = {
   },
 };
 
-const INTEGRITY_JUDGE_SCHEMA: Readonly<Record<string, unknown>> = {
+const INTEGRITY_CLAIM_RULING_SCHEMA: Readonly<Record<string, unknown>> = {
   type: "object",
   additionalProperties: false,
-  required: ["verdict", "rulings"],
+  required: ["claim", "status", "reason"],
   properties: {
-    verdict: { type: "string", enum: ["PASS", "CHANGES"] },
-    rulings: {
-      type: "array",
-      items: {
-        type: "object",
-        additionalProperties: false,
-        required: ["flag_id", "ruling", "category", "reason"],
-        properties: {
-          flag_id: { type: "string" },
-          ruling: { type: "string", enum: ["KEEP", "REPLACE", "REVERT"] },
-          category: { type: "string" },
-          reason: { type: "string" },
-        },
-      },
-    },
+    claim: { type: "string" },
+    status: { type: "string", enum: [...INTEGRITY_CLAIM_STATUSES] },
+    reason: { type: "string" },
   },
 };
+
+export function getIntegrityJudgeOutputSchema(opts?: {
+  readonly expectedFlagIds?: ReadonlyArray<string>;
+  readonly includeClaimRulings?: boolean;
+}): Record<string, unknown> {
+  const uniqueFlagIds = opts?.expectedFlagIds ? [...new Set(opts.expectedFlagIds)] : [];
+  const flagIdSchema =
+    uniqueFlagIds.length > 0
+      ? { type: "string", enum: uniqueFlagIds }
+      : { type: "string" };
+  const includeClaimRulings = opts?.includeClaimRulings ?? true;
+  return {
+    type: "object",
+    additionalProperties: false,
+    required: includeClaimRulings ? ["verdict", "rulings", "claim_rulings"] : ["verdict", "rulings"],
+    properties: {
+      verdict: { type: "string", enum: ["PASS", "CHANGES"] },
+      rulings: {
+        type: "array",
+        items: {
+          type: "object",
+          additionalProperties: false,
+          required: ["flag_id", "ruling", "category", "reason"],
+          properties: {
+            flag_id: flagIdSchema,
+            ruling: { type: "string", enum: ["KEEP", "REPLACE", "REVERT"] },
+            category: { type: "string" },
+            reason: { type: "string" },
+          },
+        },
+      },
+      ...(includeClaimRulings
+        ? {
+            claim_rulings: {
+              type: "array",
+              items: structuredClone(INTEGRITY_CLAIM_RULING_SCHEMA),
+            },
+          }
+        : {}),
+    },
+  };
+}
+
+const INTEGRITY_JUDGE_SCHEMA: Readonly<Record<string, unknown>> = getIntegrityJudgeOutputSchema({
+  includeClaimRulings: true,
+});
 
 const ARBITER_PRECEDENT_SCHEMA: Readonly<Record<string, unknown>> = {
   type: "object",
@@ -1295,9 +1339,24 @@ function validateReviewerOutput(output: unknown): ReviewerOutput {
   };
 }
 
-function validateIntegrityJudgeOutput(output: unknown): IntegrityJudgeOutput {
+export function validateIntegrityJudgeOutput(
+  output: unknown,
+  opts?: {
+    readonly expectedFlagIds?: ReadonlyArray<string>;
+    readonly requireClaimRulings?: boolean;
+  },
+): IntegrityJudgeOutput {
   const errors: string[] = [];
-  const obj = asPlainObject(output, "output", ["verdict", "rulings"], errors);
+  const hasClaimRulingsProp =
+    typeof output === "object" &&
+    output !== null &&
+    !Array.isArray(output) &&
+    Object.prototype.hasOwnProperty.call(output, "claim_rulings");
+  const requiredTopKeys =
+    opts?.requireClaimRulings || hasClaimRulingsProp
+      ? ["verdict", "rulings", "claim_rulings"]
+      : ["verdict", "rulings"];
+  const obj = asPlainObject(output, "output", requiredTopKeys, errors);
   if (!obj) throw new CheckerOutputValidationError("integrity_judge", errors);
 
   const verdict = obj.verdict;
@@ -1345,6 +1404,50 @@ function validateIntegrityJudgeOutput(output: unknown): IntegrityJudgeOutput {
     }
   }
 
+  let claimRulings: IntegrityClaimRuling[] | undefined;
+  if (hasClaimRulingsProp || opts?.requireClaimRulings) {
+    if (!Array.isArray(obj.claim_rulings)) {
+      errors.push("claim_rulings must be an array");
+    } else {
+      claimRulings = [];
+      for (let i = 0; i < obj.claim_rulings.length; i++) {
+        const cr = asPlainObject(
+          obj.claim_rulings[i],
+          `claim_rulings[${i}]`,
+          ["claim", "status", "reason"],
+          errors,
+        );
+        if (!cr) continue;
+        const claim = requireNonEmptyString(cr.claim, `claim_rulings[${i}].claim`, errors);
+        const status = cr.status;
+        if (status !== "verified" && status !== "unverified" && status !== "contradicted") {
+          errors.push(`claim_rulings[${i}].status must be 'verified', 'unverified', or 'contradicted'`);
+        }
+        const reason = requireNonEmptyString(cr.reason, `claim_rulings[${i}].reason`, errors);
+        claimRulings.push({
+          claim,
+          status: status as IntegrityClaimStatus,
+          reason,
+        });
+      }
+    }
+  }
+
+  if (opts?.expectedFlagIds && opts.expectedFlagIds.length > 0 && Array.isArray(obj.rulings)) {
+    const expectedList = [...new Set(opts.expectedFlagIds)];
+    const expectedSet = new Set(expectedList);
+    const missingIds = expectedList.filter((id) => !seenFlags.has(id));
+    const unexpectedIds = [...seenFlags].filter((id) => !expectedSet.has(id));
+    if (missingIds.length > 0) {
+      errors.push(`missing rulings for scanned flag_id(s): [${missingIds.join(", ")}]`);
+    }
+    if (unexpectedIds.length > 0) {
+      errors.push(
+        `unexpected flag_id(s) not in scanned flags: [${unexpectedIds.join(", ")}] (put builder claim checks in 'claim_rulings', never in 'rulings')`,
+      );
+    }
+  }
+
   if (hasBlockingRuling && verdict !== "CHANGES") {
     errors.push("verdict must be 'CHANGES' when any ruling is 'REPLACE' or 'REVERT'");
   }
@@ -1356,6 +1459,7 @@ function validateIntegrityJudgeOutput(output: unknown): IntegrityJudgeOutput {
   return {
     verdict: verdict as "PASS" | "CHANGES",
     rulings,
+    ...(claimRulings !== undefined ? { claim_rulings: claimRulings } : {}),
   };
 }
 

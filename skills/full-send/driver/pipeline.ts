@@ -49,6 +49,7 @@ import {
   applyCategoryGeneralRulePolicy,
   computeCategoryStateBeforeSeq,
   type GradeConfigRecord,
+  type IntegrityRunRecord,
   type JournalEventType,
   type JournalStage,
   type LockedKeySpecRecord,
@@ -71,6 +72,7 @@ import {
   defaultLockPath,
   type LockFile,
   matchesPinnedLockDigest,
+  readLockFileRaw,
 } from "./lock.ts";
 import {
   assertPullRequestIdentity,
@@ -100,11 +102,13 @@ import {
   CATEGORY_GENERAL_RULE_THRESHOLD,
   formatRunnerCommandForKeytool,
   FULL_SHA_RE,
+  getIntegrityJudgeOutputSchema,
   normalizeRuleIds,
   type PublicFixtureCase,
   type ReviewerFinding,
   RUNNER_DESCRIPTOR_SCHEMA,
   type RunnerDescriptor,
+  validateIntegrityJudgeOutput,
   validateRunnerDescriptor,
 } from "./schemas.ts";
 import {
@@ -251,6 +255,126 @@ export type SweepRunner = (ctx: SweepContext) => Promise<SweepOutput> | SweepOut
 export interface IntegrityScanFlag {
   readonly id: string;
   readonly summary: string;
+  readonly contentHash?: string;
+  readonly cacheable?: boolean;
+}
+
+function extractDispatchedIntegrityFlagIds(
+  briefBytes: Buffer,
+  requestBytes: Buffer,
+): ReadonlyArray<string> | null {
+  if (
+    briefBytes.byteLength < requestBytes.byteLength ||
+    !briefBytes.subarray(0, requestBytes.byteLength).equals(requestBytes)
+  ) {
+    return null;
+  }
+  const suffixText = briefBytes.subarray(requestBytes.byteLength).toString("utf8");
+  const claimsMarker = "\n## Builder's claims:";
+  const claimsIdx = suffixText.indexOf(claimsMarker);
+  const beforeClaims = claimsIdx === -1 ? suffixText : suffixText.slice(0, claimsIdx);
+  const scanHeaderIdx = beforeClaims.indexOf("### Finding / Scan Context");
+  if (scanHeaderIdx === -1) return null;
+  const afterScanHeader = beforeClaims.slice(scanHeaderIdx);
+  const instructionsIdx = afterScanHeader.indexOf("\nInstructions:");
+  const scanSection = instructionsIdx === -1 ? afterScanHeader : afterScanHeader.slice(0, instructionsIdx);
+  const ids: string[] = [];
+  for (const line of scanSection.split("\n")) {
+    const m = line.match(/^- \[([^\]]+)\]\s/u);
+    if (m?.[1]) ids.push(m[1]);
+  }
+  return ids.length > 0 ? ids : null;
+}
+
+function readGitRawDiffEntries(
+  checkoutDir: string,
+  baseSha: string,
+  headSha: string,
+): Map<string, string> {
+  const out = new Map<string, string>();
+  const proc = Bun.spawnSync(
+    ["git", "diff", "--raw", "--no-renames", "-z", baseSha, headSha],
+    { cwd: checkoutDir, stdout: "pipe", stderr: "pipe" },
+  );
+  if (proc.exitCode !== 0) return out;
+  const parts = proc.stdout.toString("utf8").split("\0");
+  for (let i = 0; i + 1 < parts.length; i += 2) {
+    const meta = parts[i] ?? "";
+    const path = parts[i + 1] ?? "";
+    if (meta.startsWith(":") && path.length > 0) {
+      out.set(path, meta);
+    }
+  }
+  return out;
+}
+
+function baseIntegrityFlagId(flagId: string): string {
+  return flagId.replace(/-\d+$/u, "");
+}
+
+export function computeIntegrityFlagContentHash(baseSha: string, flag: IntegrityScanFlag): string {
+  if (typeof flag.contentHash === "string" && flag.contentHash.trim().length > 0) {
+    return flag.contentHash.trim();
+  }
+  return sha256Bytes(
+    Buffer.from(
+      JSON.stringify({
+        baseSha,
+        id: flag.id,
+        summary: flag.summary,
+      }),
+      "utf8",
+    ),
+  );
+}
+
+interface CachedIntegrityKeepRuling {
+  readonly flagId: string;
+  readonly ruling: "KEEP";
+  readonly category?: string;
+  readonly reason: string;
+  readonly contentHash: string;
+  readonly judgeModel?: string;
+}
+
+function buildIntegrityKeepCache(
+  integrityRuns: ReadonlyArray<IntegrityRunRecord>,
+  baseSha: string,
+  expectedJudgeModel: string,
+): Map<string, CachedIntegrityKeepRuling> {
+  const byExactHash = new Map<string, CachedIntegrityKeepRuling>();
+  const evictBaseId = (baseId: string): void => {
+    for (const [k, v] of byExactHash.entries()) {
+      if (baseIntegrityFlagId(v.flagId) === baseId) byExactHash.delete(k);
+    }
+  };
+  for (const run of integrityRuns) {
+    if (run.judgeModel && run.judgeModel !== expectedJudgeModel) continue;
+    if (run.baseSha && run.baseSha !== baseSha) continue;
+    const blockedBaseIds = new Set<string>();
+    for (const r of run.rulings) {
+      if (r.ruling !== "KEEP" || r.downgradedToNit === true) {
+        blockedBaseIds.add(baseIntegrityFlagId(r.flagId));
+      }
+    }
+    for (const b of blockedBaseIds) {
+      evictBaseId(b);
+    }
+    for (const r of run.rulings) {
+      if (r.ruling !== "KEEP" || r.downgradedToNit === true) continue;
+      if (!r.contentHash) continue;
+      if (blockedBaseIds.has(baseIntegrityFlagId(r.flagId))) continue;
+      byExactHash.set(`${r.flagId}:${r.contentHash}`, {
+        flagId: r.flagId,
+        ruling: "KEEP",
+        ...(r.category ? { category: r.category } : {}),
+        reason: r.reason,
+        contentHash: r.contentHash,
+        ...(run.judgeModel ? { judgeModel: run.judgeModel } : {}),
+      });
+    }
+  }
+  return byExactHash;
 }
 
 export interface IntegrityScanContext {
@@ -871,6 +995,7 @@ export function makeDefaultIntegrityScanner(
         : Array.isArray((parsed as { flags?: unknown }).flags)
           ? ((parsed as { flags: unknown[] }).flags)
           : [];
+      let gitRawEntries: Map<string, string> | undefined;
       const flags: IntegrityScanFlag[] = [];
       for (const item of rawFlags) {
         if (typeof item !== "object" || item === null) continue;
@@ -887,7 +1012,40 @@ export function makeDefaultIntegrityScanner(
               : typeof o.reason === "string"
                 ? o.reason
                 : "flagged";
-        flags.push({ id, summary: file ? `${file}: ${kind}` : kind });
+        const removed = Array.isArray(o.removed) ? o.removed.filter((l): l is string => typeof l === "string") : [];
+        const added = Array.isArray(o.added) ? o.added.filter((l): l is string => typeof l === "string") : [];
+        const addedTotal = typeof o.added_total === "number" ? o.added_total : added.length;
+        const removedTotal = typeof o.removed_total === "number" ? o.removed_total : removed.length;
+        const isNoTextDiff =
+          (removed.length === 0 && added.length === 0) ||
+          reasons.some((r) => r.includes("binary or mode change"));
+        let gitRawEntry: string | undefined;
+        if (isNoTextDiff && file) {
+          gitRawEntries ??= readGitRawDiffEntries(checkout.checkoutDir, ctx.baseSha, ctx.headSha);
+          gitRawEntry = gitRawEntries.get(file);
+        }
+        if (isNoTextDiff && !gitRawEntry) {
+          // If Git blob/mode metadata cannot be resolved for a no-text-diff flag, never cache it.
+          flags.push({ id, summary: file ? `${file}: ${kind}` : kind, cacheable: false });
+          continue;
+        }
+        const contentHash = sha256Bytes(
+          Buffer.from(
+            JSON.stringify({
+              baseSha: ctx.baseSha,
+              id,
+              file,
+              reasons,
+              removed,
+              added,
+              added_total: addedTotal,
+              removed_total: removedTotal,
+              ...(gitRawEntry ? { gitRawEntry } : {}),
+            }),
+            "utf8",
+          ),
+        );
+        flags.push({ id, summary: file ? `${file}: ${kind}` : kind, contentHash });
       }
       if (proc.exitCode === 1 && flags.length === 0) {
         throw new Error("test-integrity scan.py exited 1 but reported zero parseable flags.");
@@ -1674,6 +1832,26 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
     let activeTokenClaims: TokenClaims | undefined;
     let cachedPreflight: PreflightResult | undefined;
 
+    const verifyPinnedLockOnDisk = (currentState: ReplayedRunState): void => {
+      if (!currentState.completedStages.includes("preflight")) return;
+      const effectiveLockPath = existsSync(runPaths.lockSnapshotPath)
+        ? runPaths.lockSnapshotPath
+        : (currentState.lockPath ?? cliLockPath);
+      let raw: ReturnType<typeof readLockFileRaw>;
+      try {
+        raw = readLockFileRaw(effectiveLockPath);
+      } catch (err) {
+        throw new PipelineInvariantError(
+          `Failed to read lock file (${effectiveLockPath}): ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      if (!matchesPinnedLockDigest(currentState.lockSha256, raw.lockSha256, raw.legacyLockSha256Candidates)) {
+        throw new PipelineInvariantError(
+          `Lock file digest changed since preflight: expected ${currentState.lockSha256}, observed ${raw.lockSha256}.`,
+        );
+      }
+    };
+
     const ensureMcp = async (stage: JournalStage): Promise<{ client: McpToolCaller; preflight: PreflightResult }> => {
       if (!activeClient) {
         const conn = await openMcpClient(driverOpts, stateDir, env);
@@ -1696,7 +1874,9 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         stage,
       );
       if (!cachedPreflight) {
-        const effectiveLockPath = currentState.lockPath ?? cliLockPath;
+        const effectiveLockPath = existsSync(runPaths.lockSnapshotPath)
+          ? runPaths.lockSnapshotPath
+          : (currentState.lockPath ?? cliLockPath);
         const pf = await runPreflight({
           lockPath: effectiveLockPath,
           stateDir,
@@ -1711,6 +1891,9 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
           fetchImpl: opts.fetchImpl,
         });
         if (!pf.ok) {
+          if (pf.errors.some((e) => e.startsWith("Failed to read lock file"))) {
+            throw new PipelineInvariantError(`Resume preflight refused execution: ${pf.errors.join("; ")}`);
+          }
           throw new Error(`Resume preflight refused execution: ${pf.errors.join("; ")}`);
         }
         if (!matchesPinnedLockDigest(currentState.lockSha256, pf.lockSha256, pf.legacyLockSha256Candidates)) {
@@ -1735,6 +1918,8 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         }
         cachedPreflight = pf;
         await reconcileAllPendingCappedCheckers(activeClient, runPaths.journalPath, runId);
+      } else {
+        verifyPinnedLockOnDisk(currentState);
       }
       return { client: activeClient, preflight: cachedPreflight };
     };
@@ -2776,168 +2961,291 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
             append("integrity_recorded", "integrity", `${runId}:integrity:${attempt}`, {
               attempt,
               headSha,
+              baseSha,
               status: "clean",
               flags: [],
               rulings: [],
+              cachedFlagIds: [],
+              judgedFlagIds: [],
             });
           } else {
-            const flagLines = scan.flags.map((f) => `- [${f.id}] ${f.summary}`).join("\n");
-            const briefId = `integrity-${attempt}-${headSha.slice(0, 12)}`;
-            const brief = assembleBrief({
-              runDir: runPaths.runDir,
-              requestPath: runPaths.requestPath,
-              expectedRequestSha256: requestSha256,
-              role: "integrity_judge",
-              briefId,
-              baseSha,
-              headSha,
-              findingContext: `Test-integrity scan flags:\n${flagLines}`,
-              builderClaims: claims,
-            });
-            const checked = await runChecker({
-              runId,
-              runDir: runPaths.runDir,
-              requestPath: runPaths.requestPath,
-              journalPath: runPaths.journalPath,
-              repoRoot,
-              role: "integrity_judge",
-              commitSha: headSha,
-              baseSha,
-              brief: {
-                briefId: brief.briefId,
-                briefPath: brief.briefPath,
-                briefSha256: brief.briefSha256,
-                requestSha256: brief.requestSha256,
-              },
-              lock,
-              capabilities: caps,
-              client,
-              clientRequestId: `fullsend:${runId}:integrity:${attempt}:${headSha}`,
-              waitPollTimeoutMs: opts.waitPollTimeoutMs,
-              noProgressTimeoutMs: opts.checkerNoProgressTimeoutMs,
-              wallTimeoutMs: opts.checkerWallTimeoutMs,
-              now: opts.nowMsFn,
-              sleep: opts.sleepMsFn,
-              runtimeMode: opts.checkerRuntimeMode,
-            });
-
-            // Strict 1-to-1 ruling coverage check: every scanned flag ID must have a ruling, no extras!
-            const expectedIds = new Set(scan.flags.map((f) => f.id));
-            const ruledIds = new Set(checked.output.rulings.map((r) => r.flag_id));
-            const missingIds = [...expectedIds].filter((id) => !ruledIds.has(id));
-            const extraIds = [...ruledIds].filter((id) => !expectedIds.has(id));
-            if (missingIds.length > 0 || extraIds.length > 0) {
-              throw new Error(
-                `Integrity judge rulings must cover every scanned flag exactly once (missing: [${missingIds.join(", ")}], unexpected: [${extraIds.join(", ")}]).`,
-              );
+            // Item 13: Reuse genuine KEEP rulings cached by flag content hash from earlier attempts in this run.
+            const expectedJudgeModel = lock.roles.integrity_judge.model;
+            const keepCache = buildIntegrityKeepCache(postSweepState.integrityRuns, baseSha, expectedJudgeModel);
+            const enrichedFlags = scan.flags.map((f) => ({
+              flag: f,
+              contentHash: f.cacheable === false ? undefined : computeIntegrityFlagContentHash(baseSha, f),
+            }));
+            const cachedByFlagId = new Map<string, CachedIntegrityKeepRuling>();
+            let flagsToJudge: Array<{ readonly flag: IntegrityScanFlag; readonly contentHash?: string }> = [];
+            const integrityCid = `fullsend:${runId}:integrity:${attempt}:${headSha}`;
+            const existingIntegrityChecker = postSweepState.checkers[integrityCid];
+            let reusedExistingBrief:
+              | {
+                  readonly briefId: string;
+                  readonly briefPath: string;
+                  readonly briefSha256: string;
+                  readonly requestSha256: string;
+                }
+              | undefined;
+            let existingDispatchedFlagIds: Set<string> | null = null;
+            if (existingIntegrityChecker?.briefId && existingIntegrityChecker.briefSha256) {
+              const candidateBriefPath = join(runPaths.runDir, "briefs", `${existingIntegrityChecker.briefId}.md`);
+              if (existsSync(candidateBriefPath)) {
+                const candidateBytes = readFileSync(candidateBriefPath);
+                if (sha256Bytes(candidateBytes) === existingIntegrityChecker.briefSha256) {
+                  reusedExistingBrief = {
+                    briefId: existingIntegrityChecker.briefId,
+                    briefPath: candidateBriefPath,
+                    briefSha256: existingIntegrityChecker.briefSha256,
+                    requestSha256: existingIntegrityChecker.requestSha256 ?? requestSha256,
+                  };
+                  // Recover exact dispatched flag IDs strictly from the verified code-assembled scan section
+                  // (never matching against the verbatim user request or builder claims!).
+                  const extracted = extractDispatchedIntegrityFlagIds(
+                    candidateBytes,
+                    readFileSync(runPaths.requestPath),
+                  );
+                  existingDispatchedFlagIds = extracted ? new Set(extracted) : null;
+                }
+              }
             }
 
-            const priorCategoryState = computeCategoryStateBeforeSeq(runPaths.journalPath);
-            const blockingRaw = checked.output.rulings.filter(
-              (r) => r.ruling === "REPLACE" || r.ruling === "REVERT",
-            );
-            const integrityCategoryPolicy = applyCategoryGeneralRulePolicy({
-              priorCounts: priorCategoryState.counts,
-              alreadyTriggered: priorCategoryState.triggeredCategories,
-              items: blockingRaw.map((r) => ({
-                id: r.flag_id,
-                category: r.category,
-                blocking: true,
-                originalSeverity: r.ruling,
-              })),
-            });
-            const downgradedIntegrityIds = new Set(integrityCategoryPolicy.downgraded.map((d) => d.findingId));
-            const rulings = checked.output.rulings.map((r) => {
-              if (downgradedIntegrityIds.has(r.flag_id) && (r.ruling === "REPLACE" || r.ruling === "REVERT")) {
+            if (reusedExistingBrief && existingDispatchedFlagIds === null) {
+              // Unrecognized existing brief format: fail safe by requiring all scanned flags from the existing checker.
+              flagsToJudge = [...enrichedFlags];
+            } else {
+              for (const entry of enrichedFlags) {
+                if (existingDispatchedFlagIds?.has(entry.flag.id)) {
+                  // This flag was explicitly dispatched to the existing checker (e.g. legacy completed REVERT):
+                  // NEVER skip it via an older cache entry!
+                  flagsToJudge.push(entry);
+                  continue;
+                }
+                if (entry.flag.cacheable === false || !entry.contentHash) {
+                  flagsToJudge.push(entry);
+                  continue;
+                }
+                const hit = keepCache.get(`${entry.flag.id}:${entry.contentHash}`);
+                if (hit) {
+                  cachedByFlagId.set(entry.flag.id, hit);
+                } else {
+                  flagsToJudge.push(entry);
+                }
+              }
+            }
+
+            if (flagsToJudge.length === 0) {
+              const mergedCachedRulings = enrichedFlags.map(({ flag, contentHash }) => {
+                const cached = cachedByFlagId.get(flag.id)!;
+                return {
+                  flagId: flag.id,
+                  ruling: "KEEP" as const,
+                  ...(cached.category ? { category: cached.category } : {}),
+                  ...(contentHash ? { contentHash } : {}),
+                  reason: cached.reason,
+                };
+              });
+              append("integrity_recorded", "integrity", `${runId}:integrity:${attempt}`, {
+                attempt,
+                headSha,
+                baseSha,
+                status: "passed",
+                flags: scan.flags.map((f) => f.id),
+                rulings: mergedCachedRulings,
+                cachedFlagIds: scan.flags.map((f) => f.id),
+                judgedFlagIds: [],
+                judgeModel: expectedJudgeModel,
+              });
+            } else {
+              const expectedFlagIds = flagsToJudge.map((e) => e.flag.id);
+              const flagLines = flagsToJudge.map((e) => `- [${e.flag.id}] ${e.flag.summary}`).join("\n");
+              const cacheNote =
+                cachedByFlagId.size > 0
+                  ? `\n\n(${cachedByFlagId.size} unchanged previously-KEEP flag(s) are reused from cache; judge ONLY the ${flagsToJudge.length} flag(s) listed above.)`
+                  : "";
+              const briefId = `integrity-${attempt}-${headSha.slice(0, 12)}`;
+              const briefRef =
+                reusedExistingBrief ??
+                (() => {
+                  const assembled = assembleBrief({
+                    runDir: runPaths.runDir,
+                    requestPath: runPaths.requestPath,
+                    expectedRequestSha256: requestSha256,
+                    role: "integrity_judge",
+                    briefId,
+                    baseSha,
+                    headSha,
+                    findingContext: `Test-integrity scan flags:\n${flagLines}${cacheNote}`,
+                    builderClaims: claims,
+                  });
+                  return {
+                    briefId: assembled.briefId,
+                    briefPath: assembled.briefPath,
+                    briefSha256: assembled.briefSha256,
+                    requestSha256: assembled.requestSha256,
+                  };
+                })();
+              // R-P14 ("code owns the judge's answer shape"): constrain flag_id to an enum of scanned IDs,
+              // keep builder claims in separate claim_rulings, and validate 1-to-1 coverage inside runChecker
+              // BEFORE cleanup so misses route through repair turn -> fresh retry -> resumable stop (never a throw).
+              const checked = await runChecker({
+                runId,
+                runDir: runPaths.runDir,
+                requestPath: runPaths.requestPath,
+                journalPath: runPaths.journalPath,
+                repoRoot,
+                role: "integrity_judge",
+                commitSha: headSha,
+                baseSha,
+                brief: briefRef,
+                lock,
+                capabilities: caps,
+                client,
+                clientRequestId: integrityCid,
+                outputSchemaOverride: getIntegrityJudgeOutputSchema({
+                  expectedFlagIds,
+                  includeClaimRulings: true,
+                }),
+                validateOutputOverride: (raw) =>
+                  validateIntegrityJudgeOutput(raw, {
+                    expectedFlagIds,
+                  }),
+                waitPollTimeoutMs: opts.waitPollTimeoutMs,
+                noProgressTimeoutMs: opts.checkerNoProgressTimeoutMs,
+                wallTimeoutMs: opts.checkerWallTimeoutMs,
+                now: opts.nowMsFn,
+                sleep: opts.sleepMsFn,
+                runtimeMode: opts.checkerRuntimeMode,
+              });
+
+              const priorCategoryState = computeCategoryStateBeforeSeq(runPaths.journalPath);
+              const blockingRaw = checked.output.rulings.filter(
+                (r) => r.ruling === "REPLACE" || r.ruling === "REVERT",
+              );
+              const integrityCategoryPolicy = applyCategoryGeneralRulePolicy({
+                priorCounts: priorCategoryState.counts,
+                alreadyTriggered: priorCategoryState.triggeredCategories,
+                items: blockingRaw.map((r) => ({
+                  id: r.flag_id,
+                  category: r.category,
+                  blocking: true,
+                  originalSeverity: r.ruling,
+                })),
+              });
+              const downgradedIntegrityIds = new Set(integrityCategoryPolicy.downgraded.map((d) => d.findingId));
+              const judgedByFlagId = new Map(checked.output.rulings.map((r) => [r.flag_id, r]));
+              const rulings = enrichedFlags.map(({ flag, contentHash }) => {
+                const cached = cachedByFlagId.get(flag.id);
+                if (cached) {
+                  return {
+                    flagId: flag.id,
+                    ruling: "KEEP" as const,
+                    ...(cached.category ? { category: cached.category } : {}),
+                    ...(contentHash ? { contentHash } : {}),
+                    reason: cached.reason,
+                  };
+                }
+                const r = judgedByFlagId.get(flag.id)!;
+                if (downgradedIntegrityIds.has(r.flag_id) && (r.ruling === "REPLACE" || r.ruling === "REVERT")) {
+                  return {
+                    flagId: r.flag_id,
+                    ruling: "KEEP" as const,
+                    category: r.category,
+                    originalRuling: r.ruling,
+                    downgradedToNit: true,
+                    ...(contentHash ? { contentHash } : {}),
+                    reason: `[downgraded to nit: category '${r.category}' reached ${CATEGORY_GENERAL_RULE_THRESHOLD}+] ${r.reason}`,
+                  };
+                }
                 return {
                   flagId: r.flag_id,
-                  ruling: "KEEP" as const,
+                  ruling: r.ruling,
                   category: r.category,
-                  originalRuling: r.ruling,
-                  downgradedToNit: true,
-                  reason: `[downgraded to nit: category '${r.category}' reached ${CATEGORY_GENERAL_RULE_THRESHOLD}+] ${r.reason}`,
+                  ...(contentHash ? { contentHash } : {}),
+                  reason: r.reason,
                 };
-              }
-              return {
-                flagId: r.flag_id,
-                ruling: r.ruling,
-                category: r.category,
-                reason: r.reason,
-              };
-            });
-            const blocking = rulings.filter((r) => r.ruling === "REPLACE" || r.ruling === "REVERT");
-            const status =
-              (checked.output.verdict === "PASS" || downgradedIntegrityIds.size > 0) && blocking.length === 0
-                ? "passed"
-                : "changes_required";
-            append("integrity_recorded", "integrity", `${runId}:integrity:${attempt}`, {
-              attempt,
-              headSha,
-              status,
-              flags: scan.flags.map((f) => f.id),
-              rulings,
-              judgeModel: checked.model,
-            });
-            const existingIntegrityTids = new Set(
-              parseJournalFile(runPaths.journalPath).entries.map((e) => e.transitionId),
-            );
-            for (const trig of integrityCategoryPolicy.newlyTriggered) {
-              const tid = `${runId}:category-rule:${trig.category}`;
-              if (!existingIntegrityTids.has(tid)) {
-                append("category_general_rule_triggered", "integrity", tid, {
-                  category: trig.category,
-                  count: trig.count,
-                  attempt,
-                  headSha,
-                });
-                existingIntegrityTids.add(tid);
-              }
-            }
-            for (const dg of integrityCategoryPolicy.downgraded) {
-              const tid = `${runId}:integrity:attempt-${attempt}:downgrade:${dg.findingId}`;
-              if (!existingIntegrityTids.has(tid)) {
-                append("finding_category_downgraded", "integrity", tid, {
-                  category: dg.category,
-                  count: dg.count,
-                  attempt,
-                  headSha,
-                  findingId: dg.findingId,
-                  originalSeverity: dg.originalSeverity,
-                  downgradedSeverity: "nit",
-                });
-                existingIntegrityTids.add(tid);
-              }
-            }
-            if (status === "changes_required") {
-              const failedCount = replayJournal(runPaths.journalPath).state.integrityRuns.filter(
-                (i) => i.status === "changes_required",
-              ).length;
-              if (failedCount > maxIntegrityFixRounds) {
-                return {
-                  ok: false,
-                  stoppedState: stopRun(
-                    "integrity",
-                    "integrity_fix_limit_reached",
-                    `Test-integrity judge ruled REPLACE/REVERT on head ${headSha.slice(0, 12)} after ${failedCount} attempt(s): ${blocking.map((b) => `${b.flagId}=${b.ruling}`).join(", ")}. Resume with \`fullsend resume ${runId} --extend-limit <N>\` or \`--answer "<guidance>"\`.`,
-                    { headSha, blockingRulings: blocking },
-                  ),
-                };
-              }
-              const integrityGeneralRule =
-                integrityCategoryPolicy.newlyTriggered.length > 0
-                  ? `\n\n${buildGeneralRuleBuilderInstruction(integrityCategoryPolicy.newlyTriggered.map((t) => t.category))}`
-                  : "";
-              const fixed = await executeDurableFix({
-                stage: "integrity",
-                attempt: failedCount,
-                headSha,
-                branch,
-                baseBranch,
-                feedback: `Test-integrity rulings require changes on commit ${headSha}:\n${blocking.map((b) => `- ${b.flagId} ${b.ruling} (category=${b.category}): ${b.reason}`).join("\n")}${integrityGeneralRule}`,
               });
-              headSha = fixed.newHeadSha;
-              if (fixed.claims) claims = fixed.claims;
-              continue;
+              const blocking = rulings.filter((r) => r.ruling === "REPLACE" || r.ruling === "REVERT");
+              const status =
+                (checked.output.verdict === "PASS" || downgradedIntegrityIds.size > 0) && blocking.length === 0
+                  ? "passed"
+                  : "changes_required";
+              append("integrity_recorded", "integrity", `${runId}:integrity:${attempt}`, {
+                attempt,
+                headSha,
+                baseSha,
+                status,
+                flags: scan.flags.map((f) => f.id),
+                rulings,
+                ...(checked.output.claim_rulings && checked.output.claim_rulings.length > 0
+                  ? { claimRulings: checked.output.claim_rulings }
+                  : {}),
+                cachedFlagIds: [...cachedByFlagId.keys()],
+                judgedFlagIds: expectedFlagIds,
+                judgeModel: checked.model,
+              });
+              const existingIntegrityTids = new Set(
+                parseJournalFile(runPaths.journalPath).entries.map((e) => e.transitionId),
+              );
+              for (const trig of integrityCategoryPolicy.newlyTriggered) {
+                const tid = `${runId}:category-rule:${trig.category}`;
+                if (!existingIntegrityTids.has(tid)) {
+                  append("category_general_rule_triggered", "integrity", tid, {
+                    category: trig.category,
+                    count: trig.count,
+                    attempt,
+                    headSha,
+                  });
+                  existingIntegrityTids.add(tid);
+                }
+              }
+              for (const dg of integrityCategoryPolicy.downgraded) {
+                const tid = `${runId}:integrity:attempt-${attempt}:downgrade:${dg.findingId}`;
+                if (!existingIntegrityTids.has(tid)) {
+                  append("finding_category_downgraded", "integrity", tid, {
+                    category: dg.category,
+                    count: dg.count,
+                    attempt,
+                    headSha,
+                    findingId: dg.findingId,
+                    originalSeverity: dg.originalSeverity,
+                    downgradedSeverity: "nit",
+                  });
+                  existingIntegrityTids.add(tid);
+                }
+              }
+              if (status === "changes_required") {
+                const failedCount = replayJournal(runPaths.journalPath).state.integrityRuns.filter(
+                  (i) => i.status === "changes_required",
+                ).length;
+                if (failedCount > maxIntegrityFixRounds) {
+                  return {
+                    ok: false,
+                    stoppedState: stopRun(
+                      "integrity",
+                      "integrity_fix_limit_reached",
+                      `Test-integrity judge ruled REPLACE/REVERT on head ${headSha.slice(0, 12)} after ${failedCount} attempt(s): ${blocking.map((b) => `${b.flagId}=${b.ruling}`).join(", ")}. Resume with \`fullsend resume ${runId} --extend-limit <N>\` or \`--answer "<guidance>"\`.`,
+                      { headSha, blockingRulings: blocking },
+                    ),
+                  };
+                }
+                const integrityGeneralRule =
+                  integrityCategoryPolicy.newlyTriggered.length > 0
+                    ? `\n\n${buildGeneralRuleBuilderInstruction(integrityCategoryPolicy.newlyTriggered.map((t) => t.category))}`
+                    : "";
+                const fixed = await executeDurableFix({
+                  stage: "integrity",
+                  attempt: failedCount,
+                  headSha,
+                  branch,
+                  baseBranch,
+                  feedback: `Test-integrity rulings require changes on commit ${headSha}:\n${blocking.map((b) => `- ${b.flagId} ${b.ruling} (category=${b.category}): ${b.reason}`).join("\n")}${integrityGeneralRule}`,
+                });
+                headSha = fixed.newHeadSha;
+                if (fixed.claims) claims = fixed.claims;
+                continue;
+              }
             }
           }
           if (!postSweepState.completedStages.includes("integrity")) {
@@ -3402,7 +3710,10 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         await checkpoint("before_stage:preflight");
         const tid = `${runId}:preflight:1`;
         append("transition_started", "preflight", tid, { clientRequestId: `fullsend:${runId}:preflight`, attempt: 1 });
-        const effectiveLockPath = replay.state.lockPath ?? cliLockPath;
+        const snapshotAlreadyExists = existsSync(runPaths.lockSnapshotPath);
+        const effectiveLockPath = snapshotAlreadyExists
+          ? runPaths.lockSnapshotPath
+          : (replay.state.lockPath ?? cliLockPath);
         const preflight = await runPreflight({
           lockPath: effectiveLockPath,
           stateDir,
@@ -3419,10 +3730,19 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         if (!preflight.ok) {
           throw new Error(`Preflight refused run: ${preflight.errors.join("; ")}`);
         }
-        cachedPreflight = preflight;
+        if (!preflight.lockBytes) {
+          throw new Error(`Preflight succeeded without lock file bytes for '${preflight.lockPath}'.`);
+        }
+        // R-P13: Snapshot validated lock.json once into <runDir>/lock.json so neither target-repo edits
+        // nor a crash between snapshot write and transition_completed can replace the run's pinned lock.
+        if (!snapshotAlreadyExists) {
+          writeFileAtomic(runPaths.lockSnapshotPath, preflight.lockBytes, 0o600);
+        }
+        cachedPreflight = { ...preflight, lockPath: runPaths.lockSnapshotPath };
         append("transition_completed", "preflight", tid, {
           bunPath: preflight.bunPath,
-          lockPath: preflight.lockPath,
+          lockPath: runPaths.lockSnapshotPath,
+          sourceLockPath: snapshotAlreadyExists ? (replay.state.lockPath ?? preflight.lockPath) : preflight.lockPath,
           lockSha256: preflight.lockSha256,
           origin: preflight.origin,
           tokenSid: preflight.tokenSid,
@@ -4338,7 +4658,11 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                 });
               }
 
+              const verifyBeforeMerge = (): void => {
+                verifyPinnedLockOnDisk(replayJournal(runPaths.journalPath).state);
+              };
               const recordDispatch = async () => {
+                verifyBeforeMerge();
                 append("merge_progress", "merge", `${runId}:merge:dispatch`, {
                   phase: "merge_dispatched",
                   prNumber: prRec.number,
@@ -4346,11 +4670,14 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                   method: mergeMethod,
                 });
                 await checkpoint("after_dispatch:merge");
+                verifyBeforeMerge();
               };
+              verifyBeforeMerge();
               const usesGateMergeRunner = mergeRunner instanceof GateMergeRunner;
               if (!usesGateMergeRunner) {
                 await recordDispatch();
               }
+              verifyBeforeMerge();
               let merged: Awaited<ReturnType<MergeRunner["mergePr"]>>;
               try {
                 merged = await mergeRunner.mergePr({
