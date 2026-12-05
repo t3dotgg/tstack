@@ -47,9 +47,15 @@ describe("Tier 1 deterministic replay canary", () => {
       expect(resolved.keytoolPath).toBe(kt);
       expect(resolved.scanPath).toBe(sc);
 
-      // Relative env overrides must be resolved to absolute paths so fullsend running in temp checkouts finds them.
-      const relKt = relative(process.cwd(), kt);
-      const relSc = relative(process.cwd(), sc);
+      // Distinct override files passed as relative env overrides must resolve to their exact absolute paths.
+      const overrideDir = join(fakeHome, "custom-overrides");
+      mkdirSync(overrideDir, { recursive: true });
+      const overrideKt = join(overrideDir, "keytool.py");
+      const overrideSc = join(overrideDir, "scan.py");
+      writeFileSync(overrideKt, "# override keytool\n", "utf8");
+      writeFileSync(overrideSc, "# override scan\n", "utf8");
+      const relKt = relative(process.cwd(), overrideKt);
+      const relSc = relative(process.cwd(), overrideSc);
       const resolvedRel = resolveCanaryToolPaths({
         HOME: fakeHome,
         TSTACK_ANSWER_KEY_TOOL: relKt,
@@ -57,8 +63,8 @@ describe("Tier 1 deterministic replay canary", () => {
       });
       expect(isAbsolute(resolvedRel.keytoolPath)).toBe(true);
       expect(isAbsolute(resolvedRel.scanPath)).toBe(true);
-      expect(resolvedRel.keytoolPath).toBe(kt);
-      expect(resolvedRel.scanPath).toBe(sc);
+      expect(resolvedRel.keytoolPath).toBe(overrideKt);
+      expect(resolvedRel.scanPath).toBe(overrideSc);
     } finally {
       rmSync(fakeHome, { recursive: true, force: true });
     }
