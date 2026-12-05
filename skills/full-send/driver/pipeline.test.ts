@@ -28,6 +28,7 @@ import {
   MergeBaseUpdateRequiredError,
   MergeChecksNotReadyError,
   MergeOwnerActionError,
+  MergePrecheckRefusedError,
   OWNER_DECISION_SCOPE_NOTE,
   parseGateCheckJson,
   resolveEffectiveDiffBase,
@@ -10908,7 +10909,13 @@ sys.exit(2)
     mkdirSync(bareRemote, { recursive: true });
     runGit(["init", "--bare", "-b", "main"], bareRemote);
 
-    const baseSha1 = initGitRepo(repoDir);
+    initGitRepo(repoDir);
+    const baseSha1 = commitFile(
+      repoDir,
+      "checkpoints.json",
+      JSON.stringify({ sweep_paths: ["app.ts"] }) + "\n",
+      "add sweep checkpoints contract",
+    );
     runGit(["remote", "set-url", "origin", bareRemote], repoDir);
     runGit(["push", "-u", "origin", "main"], repoDir);
     runGit(["checkout", "-b", "feat/fb2-behind"], repoDir);
@@ -10946,10 +10953,10 @@ sys.exit(2)
           };
         }
         if (title.includes("reviewer")) {
-          // Require fresh proof, sweep, and integrity on currentHead BEFORE review approves.
+          // Require fresh proof, sweep (passed), and integrity on currentHead BEFORE review approves.
           const jState = replayJournal(runJournalPath).state;
           const proofOnHead = jState.proofs.filter((p) => p.headSha === currentHead && p.passed);
-          const sweepOnHead = jState.sweeps.filter((s) => s.headSha === currentHead && (s.status === "passed" || s.status === "skipped"));
+          const sweepOnHead = jState.sweeps.filter((s) => s.headSha === currentHead && s.status === "passed");
           const integrityOnHead = jState.integrityRuns.filter((i) => i.headSha === currentHead && (i.status === "clean" || i.status === "passed"));
           expect(proofOnHead.length).toBeGreaterThan(0);
           expect(sweepOnHead.length).toBeGreaterThan(0);
@@ -10970,6 +10977,7 @@ sys.exit(2)
         baseSha: baseSha1,
         baseBranch: "main",
         proofCommands: ["true"],
+        sweepConfig: { dir: join(caseDir, "sweep"), newCmd: "true" },
         projectId: "proj-fb2-routing",
         stateDir,
         mcpUrl: fakeT3.mcpUrl,
@@ -11057,6 +11065,7 @@ sys.exit(2)
           updatedHead = currentHead;
           return { headSha: currentHead };
         },
+        sweepRunner: () => ({ status: "passed" as const, reason: "fb2 sweep passed", groups: ["fb2-sweep"] }),
         integrityScanner: () => ({ flags: [] }),
         ciPollIntervalMs: 1,
       };
@@ -11120,7 +11129,7 @@ sys.exit(2)
       const ffHead = commitFile(ffRepo, "feat.ts", "export const feat = 2;\n", "feature tip commit");
 
       const ffReviewedPairs: Array<[string, string]> = [];
-      let ffPushedMainToMid = false;
+      let ffMergeAttempt = 0;
       const ffPrClient = new FakePrClient();
       const ffFakeT3 = startFakeT3Server({
         outputHandler: (args) => {
@@ -11162,8 +11171,6 @@ sys.exit(2)
         const realShellRecorder = new ShellGateRecorder();
         const ffGateRecorder = {
           recordAll: (ctx: Parameters<ShellGateRecorder["recordAll"]>[0]) => {
-            // Delegate the base-drift check to real ShellGateRecorder when liveMergeBase != approvedBase;
-            // once bases match after re-review, record cleanly without invoking external `gh`.
             const approved = ctx.state.reviewLoop?.approved;
             const approvedRound = approved
               ? ctx.state.reviewLoop?.rounds.find((r) => r.round === approved.round)
@@ -11185,38 +11192,67 @@ sys.exit(2)
           prClient: ffPrClient,
           gateRecorder: ffGateRecorder,
           mergeRunner: {
-            mergePr: async () => ({
-              merged: true,
-              mergeCommitSha: "a".repeat(40),
-              method: "merge" as const,
-              alreadyMerged: false,
-            }),
+            mergePr: async () => {
+              ffMergeAttempt += 1;
+              if (ffMergeAttempt === 1) {
+                // Base advances AFTER receipts were already recorded for (ffHead, ffBase1)!
+                runGit(["push", "origin", `${ffMid}:refs/heads/main`], ffRepo);
+                runGit(["fetch", "origin", "+refs/heads/main:refs/remotes/origin/main"], ffRepo);
+                throw new MergePrecheckRefusedError(101, "base moved after receipts were recorded");
+              }
+              return {
+                merged: true,
+                mergeCommitSha: "a".repeat(40),
+                method: "merge" as const,
+                alreadyMerged: false,
+              };
+            },
           },
           pushBranch: () => undefined,
-          onCheckpoint: (pt: string) => {
-            if (pt === "after_stage:ci_wait" && !ffPushedMainToMid) {
-              ffPushedMainToMid = true;
-              // Fast-forward origin/main to ffMid (already an ancestor of ffHead!).
-              runGit(["push", "origin", `${ffMid}:refs/heads/main`], ffRepo);
-            }
-          },
           buildRunner: () => ({ headSha: ffHead, branch: "feat/ff-same-head", baseBranch: "main" }),
           integrityScanner: () => ({ flags: [] }),
           ciPollIntervalMs: 1,
+          waitPollTimeoutMs: 15,
         };
-        const ffStopped = await runPipeline(ffInit.runId, ffRunOpts);
-        expect(ffStopped.status).toBe("stopped");
-        expect(ffStopped.runStopped?.stopReason).toBe("merge_precheck_refused");
-        expect(ffReviewedPairs).toEqual([[ffBase1, ffHead]]);
+        // Run 1: approves [ffBase1, ffHead], records receipts keyed by (ffHead, ffBase1), then base advances to ffMid!
+        const ffStoppedAfterReceipts = await runPipeline(ffInit.runId, ffRunOpts);
+        expect(ffStoppedAfterReceipts.status).toBe("stopped");
+        expect(ffStoppedAfterReceipts.runStopped?.stopReason).toBe("merge_precheck_refused");
+        expect(ffStoppedAfterReceipts.gateReceipts?.key).toBe(`${ffHead}:${ffBase1}`);
+        expect(recordedByBase).toEqual([`${ffBase1}:${ffHead}`]);
 
-        // Resume must NOT reuse [ffBase1, ffHead]; it re-reviews [ffMid, ffHead] on the same head and merges.
+        // Run 2 (resume): starts round 2 on [ffMid, ffHead] and stalls mid-round (status="started")!
+        ffFakeT3.injectFault("t3_thread_wait", {
+          kind: "stalled_on_approval",
+          pendingRequestCount: 1,
+          remaining: 1,
+          match: (_args, thread) => Boolean(thread?.title.includes("reviewer")),
+        });
+        const ffStalledMidRound2 = await runPipeline(ffInit.runId, ffRunOpts);
+        expect(ffStalledMidRound2.status).toBe("stopped");
+        expect(ffStalledMidRound2.runStopped?.stopReason).toBe("stalled_on_approval");
+        const round2InFlight = ffStalledMidRound2.reviewLoop?.rounds.find((r) => r.round === 2);
+        expect(round2InFlight?.status).toBe("started");
+        expect(round2InFlight?.headSha).toBe(ffHead);
+        expect(round2InFlight?.baseSha).toBe(ffMid);
+
+        // Run 3 (resume again): owner approves pending prompt -> resumes round 2 on (ffHead, ffMid) cleanly,
+        // rejects stale cached receipt key (ffHead:ffBase1) via receiptScopeKey, re-records for (ffHead:ffMid), and merges!
+        ffFakeT3.setThreadState(ffStalledMidRound2.runStopped!.threadId!, {
+          pendingRequestCount: 0,
+          status: "completed",
+        });
         const ffCompleted = await runPipeline(ffInit.runId, ffRunOpts);
+        expect(ffCompleted.runStopped).toBeUndefined();
         expect(ffCompleted.status).toBe("completed");
+        expect(ffCompleted.reviewLoop?.rounds.length).toBe(2);
         expect(ffReviewedPairs).toEqual([
           [ffBase1, ffHead],
           [ffMid, ffHead],
         ]);
-        expect(recordedByBase).toEqual([`${ffMid}:${ffHead}`]);
+        expect(recordedByBase).toEqual([`${ffBase1}:${ffHead}`, `${ffMid}:${ffHead}`]);
+        expect(ffCompleted.gateReceipts?.key).toBe(`${ffHead}:${ffMid}`);
+        expect(ffCompleted.gateReceipts?.baseSha).toBe(ffMid);
       } finally {
         ffFakeT3.stop();
       }

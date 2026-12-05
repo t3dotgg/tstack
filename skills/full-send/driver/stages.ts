@@ -2766,26 +2766,36 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
         `Journaled review loop maxRounds (${existingLoop.maxRounds}) disagrees with lock maxRounds (${maxRounds}).`,
       );
     }
-    const matchingHeadRound = existingLoop.rounds.find((r) => r.headSha === params.headSha);
+    const assertAncestorBase = (priorBaseSha: string): void => {
+      const anc = Bun.spawnSync(
+        ["git", "-C", params.repoRoot, "merge-base", "--is-ancestor", priorBaseSha, params.baseSha],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+      if (anc.exitCode !== 0) {
+        throw new Error(
+          `Requested review baseSha '${params.baseSha}' is not a descendant of journaled review baseSha '${priorBaseSha}'.`,
+        );
+      }
+    };
     if (existingLoop.baseSha && existingLoop.baseSha !== params.baseSha) {
       if (!params.allowBaseShaAdvance) {
         throw new Error(
           `Journaled review loop baseSha '${existingLoop.baseSha}' disagrees with requested '${params.baseSha}'.`,
         );
       }
-      const anc = Bun.spawnSync(
-        ["git", "-C", params.repoRoot, "merge-base", "--is-ancestor", existingLoop.baseSha, params.baseSha],
-        { stdout: "pipe", stderr: "pipe" },
-      );
-      if (anc.exitCode !== 0) {
-        throw new Error(
-          `Requested review baseSha '${params.baseSha}' is not a descendant of journaled review baseSha '${existingLoop.baseSha}'.`,
-        );
+      assertAncestorBase(existingLoop.baseSha);
+    }
+    for (const r of existingLoop.rounds) {
+      if (!r.baseSha || r.baseSha === params.baseSha) continue;
+      if (!params.allowBaseShaAdvance) {
+        if (r.headSha === params.headSha) {
+          throw new Error(
+            `Journaled review loop baseSha '${r.baseSha}' for head '${params.headSha}' disagrees with requested '${params.baseSha}'.`,
+          );
+        }
+        continue;
       }
-    } else if (matchingHeadRound && matchingHeadRound.baseSha && matchingHeadRound.baseSha !== params.baseSha) {
-      throw new Error(
-        `Journaled review loop baseSha '${matchingHeadRound.baseSha}' for head '${params.headSha}' disagrees with requested '${params.baseSha}'.`,
-      );
+      assertAncestorBase(r.baseSha);
     }
     if (existingLoop.stopped) {
       const stop = existingLoop.stopped;
@@ -2970,34 +2980,28 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
       };
     }
 
-    if (!isApprovedForRequestedHead && existingLoop.approved) {
+    const lastRoundAfterApproved = existingLoop.rounds.at(-1);
+    const hasPostApprovalRound = Boolean(
+      existingLoop.approved && lastRoundAfterApproved && lastRoundAfterApproved.round > existingLoop.approved.round,
+    );
+    if (!isApprovedForRequestedHead && existingLoop.approved && !hasPostApprovalRound) {
       // A newer commit (e.g., a post-CI fix) or advanced merge-base supersedes an earlier approval:
-      // resume an in-flight round for this (head, base), or start a fresh review round within maxRounds.
-      const lastRound = existingLoop.rounds.at(-1);
-      const resumingLastRunning =
-        lastRound?.status === "running" &&
-        lastRound.headSha === params.headSha &&
-        (!lastRound.baseSha || lastRound.baseSha === params.baseSha);
-      if (resumingLastRunning && lastRound) {
-        startRound = lastRound.round;
-        currentHeadSha = params.headSha;
-      } else {
-        const lastRoundNum = lastRound?.round ?? existingLoop.approved.round;
-        if (lastRoundNum >= maxRounds) {
-          return recordStageStop(
-            journalPath,
-            params.runId,
-            "review_round_limit_reached",
-            lastRoundNum,
-            params.headSha,
-            [],
-            { reason: "New commit or updated merge-base requires review after reaching maxRounds." },
-            replayed?.decisionsMade,
-          );
-        }
-        startRound = lastRoundNum + 1;
-        currentHeadSha = params.headSha;
+      // start a fresh review round within maxRounds.
+      const lastRoundNum = lastRoundAfterApproved?.round ?? existingLoop.approved.round;
+      if (lastRoundNum >= maxRounds) {
+        return recordStageStop(
+          journalPath,
+          params.runId,
+          "review_round_limit_reached",
+          lastRoundNum,
+          params.headSha,
+          [],
+          { reason: "New commit or updated merge-base requires review after reaching maxRounds." },
+          replayed?.decisionsMade,
+        );
       }
+      startRound = lastRoundNum + 1;
+      currentHeadSha = params.headSha;
     } else {
 
     const maxedOutRound = existingLoop.rounds.find((r) => {
@@ -3059,9 +3063,11 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
           (lastRound.startedSeq === undefined || r.recordedSeq > lastRound.startedSeq),
       );
       const advancedPastLastRound =
-        lastRound.status === "completed" &&
-        params.headSha !== lastRound.headSha &&
-        (!lastRound.fix || params.headSha !== lastRound.fix.newHeadSha || resumedReviewAfterLastRound);
+        (lastRound.status === "completed" &&
+          (params.headSha !== lastRound.headSha ||
+            (Boolean(lastRound.baseSha) && lastRound.baseSha !== params.baseSha)) &&
+          (!lastRound.fix || params.headSha !== lastRound.fix.newHeadSha || resumedReviewAfterLastRound)) ||
+        (lastRound.status === "started" && Boolean(lastRound.baseSha) && lastRound.baseSha !== params.baseSha);
       if (advancedPastLastRound) {
         if (lastRound.round >= maxRounds) {
           return recordStageStop(

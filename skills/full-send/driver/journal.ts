@@ -23,6 +23,7 @@ import {
   type BuilderFindingResponse,
   CATEGORY_GENERAL_RULE_THRESHOLD,
   type EntryPointSpec,
+  FULL_SHA_RE,
   type IntegrityClaimRuling,
   type IntegrityClaimStatus,
   type KeyGradeMode,
@@ -657,8 +658,14 @@ export interface PendingFixRecord {
   readonly startedSeq: number;
 }
 
+export function receiptScopeKey(headSha: string, baseSha: string): string {
+  return `${headSha}:${baseSha}`;
+}
+
 export interface GateReceiptsRecord {
+  readonly key: string;
   readonly headSha: string;
+  readonly baseSha?: string;
   readonly recordedAt: string;
   readonly recordedSeq: number;
   readonly receipts: ReadonlyArray<string>;
@@ -2150,8 +2157,18 @@ export function replayJournal(journalPath: string): ReplayResult {
           Array.isArray(p.receipts) &&
           p.receipts.every((r) => typeof r === "string")
         ) {
+          const recordedBaseSha =
+            typeof p.baseSha === "string" && FULL_SHA_RE.test(p.baseSha) ? p.baseSha : baseSha;
+          const key =
+            typeof p.key === "string" && p.key.length > 0
+              ? p.key
+              : recordedBaseSha
+                ? receiptScopeKey(p.headSha, recordedBaseSha)
+                : p.headSha;
           gateReceipts = {
+            key,
             headSha: p.headSha,
+            ...(recordedBaseSha ? { baseSha: recordedBaseSha } : {}),
             receipts: [...(p.receipts as string[])],
             recordedSeq: entry.seq,
             recordedAt: entry.ts,

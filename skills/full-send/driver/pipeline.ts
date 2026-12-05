@@ -56,6 +56,7 @@ import {
   parseJournalFile,
   type PendingFixRecord,
   PipelineInvariantError,
+  receiptScopeKey,
   repairJournalTail,
   replayJournal,
   type ReplayedRunState,
@@ -81,6 +82,7 @@ import {
   defaultGatePath,
   fetchOriginBaseBranch,
   formatPullRequestTitle,
+  type GateCheckItem,
   GateMergeRunner,
   GhPrClient,
   GitHubApiError,
@@ -4197,7 +4199,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         readonly prNumber: number;
         readonly prUrl: string;
         readonly currentHeadSha: string;
-        readonly failedChecks?: ReadonlyArray<string>;
+        readonly failedChecks?: ReadonlyArray<GateCheckItem>;
       }): Promise<
         | {
             readonly ok: true;
@@ -4813,16 +4815,24 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                 }
               }
 
-              // Record hash-chained gate receipts on currentHeadSha so `gate merge` has complete evidence!
+              // Record hash-chained gate receipts on (currentHeadSha, liveMergeBase) so `gate merge` has complete evidence!
               const recordGateReceiptsForHead = async (forceRerecord: boolean): Promise<void> => {
                 if (!effectiveGateRecorder) return;
+                fetchBase?.(repoRoot, baseBranch, env);
                 const latestBeforeRecord = replayJournal(runPaths.journalPath).state;
-                if (!forceRerecord && latestBeforeRecord.gateReceipts?.headSha === currentHeadSha) {
+                const currentReceiptBaseSha = resolveEffectiveDiffBase(
+                  repoRoot,
+                  baseBranch,
+                  currentHeadSha,
+                  latestBeforeRecord.baseSha!,
+                  env,
+                );
+                const expectedReceiptKey = receiptScopeKey(currentHeadSha, currentReceiptBaseSha);
+                if (!forceRerecord && latestBeforeRecord.gateReceipts?.key === expectedReceiptKey) {
                   return;
                 }
                 const { preflight } = await ensureMcp("merge");
                 const latestState = replayJournal(runPaths.journalPath).state;
-                fetchBase?.(repoRoot, baseBranch, env);
                 const existingSharedBrief = join(runPaths.runDir, "shared-brief.md");
                 const sharedFiles = latestState.keyStage?.lockedSpec
                   ? [
@@ -4892,8 +4902,18 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
                     throw recErr;
                   }
                 }
-                append("gate_receipts_recorded", "merge", `${runId}:gate-receipts:${currentHeadSha.slice(0, 12)}`, {
+                const recordedBaseSha = resolveEffectiveDiffBase(
+                  repoRoot,
+                  baseBranch,
+                  currentHeadSha,
+                  latestState.baseSha!,
+                  env,
+                );
+                const recordedKey = receiptScopeKey(currentHeadSha, recordedBaseSha);
+                append("gate_receipts_recorded", "merge", `${runId}:gate-receipts:${recordedKey}`, {
+                  key: recordedKey,
                   headSha: currentHeadSha,
+                  baseSha: recordedBaseSha,
                   receipts,
                 });
               };
