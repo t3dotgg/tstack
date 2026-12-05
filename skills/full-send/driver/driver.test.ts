@@ -871,6 +871,10 @@ describe("full-send driver, crash recovery, and CLI", () => {
             stopAt: spec.cp,
             beforeKillAssert: (pid) => {
               expect(readGhCreateCalls(ghDbPath)).toBe(spec.expectedCreateCallsBeforeKill);
+              expect(fakeT3.launchedThreads.length).toBe(0);
+              expect(fakeT3.calls.filter((c) => c.toolName === "orchestrator_capabilities").length).toBe(
+                spec.cp === "after_snapshot:preflight" ? 1 : 0,
+              );
               expect(readJournalTriples(init.runPaths.journalPath)).toEqual(spec.expectedPreKillTriples(init.runId, pid));
             },
           });
@@ -896,17 +900,39 @@ describe("full-send driver, crash recovery, and CLI", () => {
           expect(readGhCreateCalls(ghDbPath)).toBe(1);
           expect(readFileSync(init.runPaths.journalPath).subarray(0, committedPrefixBytes.length).equals(committedPrefixBytes)).toBe(true);
 
-          // Pin ordered early-stage completion records (strictly 1 completion & exact transitionId per stage).
+          // Pin exact ordered early-stage journal triples (intent, issue dispatch/created progress, and completions through preflight).
           const entries = parseJournalFile(init.runPaths.journalPath).entries;
           expect(entries.map((e) => e.seq)).toEqual(entries.map((_, i) => i + 1));
-          const earlyCompletions = entries
-            .filter((e) => e.type === "transition_completed" && (e.stage === "intake" || e.stage === "issue" || e.stage === "preflight"))
-            .map((e) => `${e.stage}:${e.transitionId}`);
-          expect(earlyCompletions).toEqual([
-            `intake:${init.runId}:intake:1`,
-            `issue:${init.runId}:issue:1`,
-            `preflight:${init.runId}:preflight:1`,
-          ]);
+          const preflightDoneIdx = entries.findIndex(
+            (e) => e.type === "transition_completed" && e.stage === "preflight",
+          );
+          expect(preflightDoneIdx).toBeGreaterThan(0);
+          const preKillTriples = spec.expectedPreKillTriples(init.runId, killedPid);
+          const resumeStage = preKillTriples.at(-1)!.split(":")[1]!;
+          const postKillEarlyTriples = entries
+            .slice(preKillTriples.length, preflightDoneIdx + 1)
+            .map((e) => `${e.type}:${e.stage}:${e.transitionId}`);
+          const fullEarlyStages = [
+            `transition_started:intake:${init.runId}:intake:1`,
+            `transition_completed:intake:${init.runId}:intake:1`,
+            `transition_started:issue:${init.runId}:issue:1`,
+            `transition_progress:issue:${init.runId}:issue:1`,
+            `transition_progress:issue:${init.runId}:issue:1`,
+            `transition_completed:issue:${init.runId}:issue:1`,
+            `transition_started:preflight:${init.runId}:preflight:1`,
+            `transition_completed:preflight:${init.runId}:preflight:1`,
+          ];
+          const expectedPostKillEarly =
+            spec.cp === "before_stage:intake" || spec.cp === "after_intent:intake"
+              ? [`worker_started:${resumeStage}:${init.runId}:worker:${process.pid}`, ...fullEarlyStages]
+              : spec.cp === "before_stage:issue"
+                ? [`worker_started:${resumeStage}:${init.runId}:worker:${process.pid}`, ...fullEarlyStages.slice(2)]
+                : spec.cp === "after_intent:issue" || spec.cp === "after_dispatch:issue"
+                  ? [`worker_started:${resumeStage}:${init.runId}:worker:${process.pid}`, ...fullEarlyStages.slice(3)]
+                  : spec.cp === "after_created:issue"
+                    ? [`worker_started:${resumeStage}:${init.runId}:worker:${process.pid}`, ...fullEarlyStages.slice(5)]
+                    : [`worker_started:${resumeStage}:${init.runId}:worker:${process.pid}`, ...fullEarlyStages.slice(6)];
+          expect(postKillEarlyTriples).toEqual(expectedPostKillEarly);
           expect(entries.filter((e) => e.type === "worker_started").map((e) => e.payload.pid)).toEqual([killedPid, process.pid]);
 
           // Second resume of a completed run must be a strict no-op preserving exact journal bytes & side effects.
@@ -978,6 +1004,7 @@ describe("full-send driver, crash recovery, and CLI", () => {
             expect(state.inFlightTransition?.progress?.threadRunId).toBeUndefined();
           },
         });
+        const lostReplyCommittedPrefix = readFileSync(init.runPaths.journalPath);
         const acceptedBuilderThread = fakeT3.launchedThreads.filter((t) => t.title.includes("fullsend-build-"))[0]!;
         const stubs = makeCompletePipelineStubOpts(headSha, fakeGh);
         // Align prClient headRefName with builder's branch (`feat/cli-build`).
@@ -1057,6 +1084,85 @@ describe("full-send driver, crash recovery, and CLI", () => {
         expect(builderWaits.map((c) => ({ threadId: c.args.threadId, runId: c.args.runId, untilOutput: c.args.untilOutput }))).toEqual([
           { threadId: acceptedBuilderThread.threadId, runId: acceptedBuilderThread.runId, untilOutput: true },
         ]);
+        expect(
+          readFileSync(init.runPaths.journalPath)
+            .subarray(0, lostReplyCommittedPrefix.length)
+            .equals(lostReplyCommittedPrefix),
+        ).toBe(true);
+      } finally {
+        fakeT3.stop();
+      }
+    }
+
+    // before_finalize crash recovery (clean and torn tail): pins strictly 1 merge and strictly 1 run_completed with preserved committed prefix.
+    for (const torn of [false, true]) {
+      const caseDir = join(tmpDir, `pipe-before-finalize-${torn ? "torn" : "clean"}`);
+      const caseRepo = join(caseDir, "repo");
+      const stateDir = join(caseDir, "state");
+      const ghDbPath = join(caseDir, "gh-db.json");
+      mkdirSync(caseDir, { recursive: true });
+      const caseBase = initTempGitRepo(caseRepo);
+      const runGit = (args: string[]) => {
+        const r = Bun.spawnSync(["git", ...args], { cwd: caseRepo, stdout: "pipe", stderr: "pipe" });
+        if (r.exitCode !== 0) throw new Error(r.stderr.toString());
+        return r.stdout.toString().trim();
+      };
+      runGit(["checkout", "-b", "feat/dl1-recovery"]);
+      writeFileSync(join(caseRepo, "README.md"), `# before_finalize ${torn}\n`);
+      runGit(["add", "README.md"]);
+      runGit(["commit", "-m", "finalize commit"]);
+      const headSha = runGit(["rev-parse", "HEAD"]);
+      const fakeGh = createFakeGhScript(caseDir, ghDbPath);
+      const fakeT3 = startFullPipelineT3({ unanimousNoContract: true, reviewBaseSha: caseBase, reviewHeadSha: headSha });
+      let mergeCalls = 0;
+      const stubs = makeCompletePipelineStubOpts(headSha, fakeGh);
+      const countingMergeRunner = {
+        mergePr: async () => {
+          mergeCalls += 1;
+          return stubs.mergeRunner.mergePr();
+        },
+      };
+      try {
+        const init = initializeRun({
+          requestBytes: Buffer.from(`Recover after crash at before_finalize (torn=${torn}).\n`, "utf8"),
+          repoRoot: caseRepo,
+          baseSha: caseBase,
+          proofCommands: ["true"],
+          projectId: TEST_PROJECT_ID,
+          stateDir,
+          mcpUrl: fakeT3.mcpUrl,
+        });
+        await expect(
+          runPipeline(init.runId, {
+            stateDir,
+            mcpUrl: fakeT3.mcpUrl,
+            token: fakeT3.token,
+            ...stubs,
+            mergeRunner: countingMergeRunner,
+            onCheckpoint: (pt) => {
+              if (pt === "before_finalize") throw new Error("planted crash at before_finalize");
+            },
+          }),
+        ).rejects.toThrow("planted crash at before_finalize");
+        expect(mergeCalls).toBe(1);
+        const committedPrefix = readFileSync(init.runPaths.journalPath);
+        if (torn) {
+          appendFileSync(init.runPaths.journalPath, '{"seq":999,"type":"run_comp');
+        }
+        const completed = await runPipeline(init.runId, {
+          stateDir,
+          mcpUrl: fakeT3.mcpUrl,
+          token: fakeT3.token,
+          ...stubs,
+          mergeRunner: countingMergeRunner,
+        });
+        expect(completed.runStopped).toBeUndefined();
+        expect(completed.status).toBe("completed");
+        expect(mergeCalls).toBe(1);
+        expect(readFileSync(init.runPaths.journalPath).subarray(0, committedPrefix.length).equals(committedPrefix)).toBe(true);
+        const entries = parseJournalFile(init.runPaths.journalPath).entries;
+        expect(entries.filter((e) => e.type === "run_completed").length).toBe(1);
+        expect(entries.filter((e) => e.type === "merge_recorded").length).toBe(1);
       } finally {
         fakeT3.stop();
       }
@@ -1149,6 +1255,49 @@ describe("full-send driver, crash recovery, and CLI", () => {
             `No T3 project registered for '${canonicalizePath(caseRepo)}'; pass --project-id <id> or register the repo in T3 first.`,
           );
           expect(readGhCreateCalls(ghDbPath)).toBe(1);
+
+          // Register the repo and resume the exact same run: must discover project, file strictly 1 issue, and route builder to it.
+          fakeMissingT3.registerProject({ id: "proj-registered-later", title: "target", workspaceRoot: caseRepo });
+          fakeMissingT3.setOutputHandler((args) => {
+            const title = String(args.title ?? "");
+            if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
+              return {
+                status: "no_contract",
+                grade_mode: null,
+                entry_point: null,
+                oracle_command: null,
+                base_runner: null,
+                rules: [],
+                public_fixtures: [],
+                reason: "No contract.",
+              };
+            }
+            return { head_sha: caseBase, branch: "feat/cli-build", base_branch: "main", claims: [] };
+          });
+          fakeMissingT3.injectFault("t3_thread_wait", {
+            kind: "on_call",
+            remaining: 10,
+            handler: async (args) => {
+              const bt = fakeMissingT3.launchedThreads.find((t) => t.title.includes("fullsend-build-"));
+              if (bt && args.threadId === bt.threadId) {
+                fakeMissingT3.setThreadState(bt.threadId, { status: "waiting", pendingRequestCount: 1 });
+              }
+            },
+          });
+          const recovered = await runPipeline(missingInit.runId, {
+            stateDir,
+            mcpUrl: fakeMissingT3.mcpUrl,
+            token: fakeMissingT3.token,
+            issueFiler: new GhIssueFiler({ ghBin: fakeGh }),
+          });
+          expect(recovered.status).toBe("stopped");
+          expect(recovered.runStopped?.stage).toBe("build");
+          expect(recovered.projectId).toBe("proj-registered-later");
+          expect(readGhCreateCalls(ghDbPath)).toBe(2);
+          const recoveredBuildLaunch = fakeMissingT3.calls.find(
+            (c) => c.toolName === "t3_thread_launch" && String(c.args.title ?? "").includes("fullsend-build-"),
+          );
+          expect(recoveredBuildLaunch?.args.projectId).toBe("proj-registered-later");
         } finally {
           fakeMissingT3.stop();
         }
@@ -1214,6 +1363,7 @@ describe("full-send driver, crash recovery, and CLI", () => {
         expect(negStatus.stage).toBe("issue");
         expect(readGhCreateCalls(ghDbPath)).toBe(0);
 
+        const journalBeforeBadRetries = readFileSync(init.runPaths.journalPath);
         for (const badVal of ["true", "false"] as const) {
           const badRetry = await runCliAsync(["resume", "--allow-issue-retry", badVal, init.runId], cliEnv);
           expect(badRetry.exitCode).toBe(1);
@@ -1221,7 +1371,41 @@ describe("full-send driver, crash recovery, and CLI", () => {
             `fullsend: Boolean option '--allow-issue-retry' does not take a value ('${badVal}'); omit the value or use '--no-allow-issue-retry'.`,
           );
           expect(readGhCreateCalls(ghDbPath)).toBe(0);
+          expect(readFileSync(init.runPaths.journalPath).equals(journalBeforeBadRetries)).toBe(true);
         }
+        const eqFalseRetry = await runCliAsync(["resume", "--allow-issue-retry=false", init.runId], cliEnv);
+        expect(eqFalseRetry.exitCode).toBe(1);
+        expect(eqFalseRetry.stderr.trim()).toBe("fullsend: Option '--allow-issue-retry' does not take an argument");
+        expect(readGhCreateCalls(ghDbPath)).toBe(0);
+        expect(readFileSync(init.runPaths.journalPath).equals(journalBeforeBadRetries)).toBe(true);
+
+        // Strict guard even when a pending run is literally named `false`.
+        const falseNamedInit = initializeRun({
+          runId: "false",
+          requestBytes: Buffer.from("Pending run literally named false.\n", "utf8"),
+          repoRoot: repoDir,
+          projectId: TEST_PROJECT_ID,
+          stateDir,
+          mcpUrl: fakeT3.mcpUrl,
+        });
+        await spawnAndSigkillPipelineAtCheckpoint({
+          runId: falseNamedInit.runId,
+          stateDir,
+          journalPath: falseNamedInit.runPaths.journalPath,
+          lockPath: falseNamedInit.runPaths.lockPath,
+          mcpUrl: fakeT3.mcpUrl,
+          token: fakeT3.token,
+          fakeGh,
+          stopAt: "after_dispatch:issue",
+        });
+        const falseJournalBefore = readFileSync(falseNamedInit.runPaths.journalPath);
+        const strictFalseGuard = await runCliAsync(["resume", "--allow-issue-retry", "false"], cliEnv);
+        expect(strictFalseGuard.exitCode).toBe(1);
+        expect(strictFalseGuard.stderr.trim()).toBe(
+          "fullsend: Boolean option '--allow-issue-retry' does not take a value ('false'); omit the value or use '--no-allow-issue-retry'.",
+        );
+        expect(readGhCreateCalls(ghDbPath)).toBe(0);
+        expect(readFileSync(falseNamedInit.runPaths.journalPath).equals(falseJournalBefore)).toBe(true);
 
         // Explicit CLI --allow-issue-retry creates strictly 1 issue and proceeds to key stage.
         const retried = await runCliAsync(["resume", init.runId, "--allow-issue-retry", "--json"], cliEnv);
@@ -1319,7 +1503,9 @@ describe("full-send driver, crash recovery, and CLI", () => {
           issueFiler: new GhIssueFiler({ ghBin: fakeGh }),
         });
         expect(stopped.status).toBe("stopped");
-        expect(stopped.runStopped?.error).toMatch(/arbiter.*claudeAgent|provider.*claudeAgent/iu);
+        expect(stopped.runStopped?.error).toBe(
+          "Resume preflight refused execution: Role 'arbiter' (claudeAgent/claude-fable-5-2): Provider 'claudeAgent' is not present in orchestrator_capabilities.",
+        );
         expect(fakeT3.launchedThreads.length).toBe(0);
       } finally {
         fakeT3.stop();
