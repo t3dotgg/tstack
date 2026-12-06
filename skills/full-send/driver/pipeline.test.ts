@@ -523,6 +523,8 @@ describe("stall detection, approval backstop & wait_timeout auto re-wait", () =>
       expect(done.stopResumptions).toEqual([]);
 
       const waitCalls = s.fake.calls.filter((c) => c.toolName === "t3_thread_wait");
+      // 10 key/build/review waits plus one wait for each split proposal.
+      expect(waitCalls).toHaveLength(12);
       const findThread = (pred: (title: string) => boolean) => {
         const found = s.fake.launchedThreads.find((t) => pred(t.title));
         if (!found) throw new Error("expected launched thread");
@@ -568,6 +570,8 @@ describe("stall detection, approval backstop & wait_timeout auto re-wait", () =>
       expect(stopped.runStopped?.pendingRequestCount).toBe(2);
       expect(stopped.runStopped?.threadStatus).toBe("running");
       const stallWaits = s.fake.calls.filter((c) => c.toolName === "t3_thread_wait");
+      // 2 split proposals + 2 key writers + 3 build waits.
+      expect(stallWaits).toHaveLength(7);
       const splitThreads = s.fake.launchedThreads.filter((t) => isSplitThreadTitle(t.title));
       const splitThreadIds = new Set(splitThreads.map((t) => t.threadId));
       expect(stallWaits.filter((c) => !splitThreadIds.has(String(c.args.threadId)))).toHaveLength(5);
