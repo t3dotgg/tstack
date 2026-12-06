@@ -383,7 +383,8 @@ async function runParts(ctx: PipelineContext, decided: SplitDecidedPayload): Pro
           ...(state.proofCommands ? { proofCommands: state.proofCommands } : {}),
           ...(state.sweepConfig ? { sweepConfig: state.sweepConfig } : {}),
           ...(state.projectId ? { projectId: state.projectId } : {}),
-          lockPath: existsSync(runPaths.lockSnapshotPath) ? runPaths.lockSnapshotPath : state.lockPath,
+          // The frozen driver lock, not the parent snapshot: the e2e gate resolves the driver checkout from it.
+          lockPath: state.lockPath ?? runPaths.lockSnapshotPath,
           ...(state.mcpUrl ? { mcpUrl: state.mcpUrl } : {}),
           stateDir,
           runId: childRunId,
