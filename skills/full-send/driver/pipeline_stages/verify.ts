@@ -168,6 +168,30 @@ export async function runVerificationCycle(
     const { client, preflight } = await inStage("proof", () => ensureMcp("proof"));
     const lock = preflight.lock!;
     const caps = preflight.capabilities!;
+    // Differential harness against base: first check on every build or fix head, so heads that later checks
+    // reject or supersede are still compared. A fix restarts the cycle; it never spends a review round.
+    if (harnessEnabled(opts.differentialHarness, env)) {
+      const harnessHead = headSha;
+      const harness = await inStage("harness", async () =>
+        checkHarnessOnHead({
+          runId, runDir: runPaths.runDir, journalPath: runPaths.journalPath, repoRoot, baseSha, headSha: harnessHead,
+          state: replayJournal(runPaths.journalPath).state, env,
+          append: (payload) => append("harness_recorded", "harness", `${runId}:harness:${payload.attempt}`, payload),
+        }),
+      );
+      if (harness.kind === "limit") {
+        return stopCycle("harness", "harness_regressions_unresolved", harness.question, { headSha });
+      }
+      if (harness.kind === "fix") {
+        const fixed = await inStage("harness", () =>
+          executeDurableFix({ stage: "harness", attempt: harness.attempt, headSha: harnessHead, branch, baseBranch, feedback: harness.feedback }),
+        );
+        headSha = fixed.newHeadSha;
+        if (fixed.claims) claims = fixed.claims;
+        continue;
+      }
+    }
+
     const resumeHint = `Resume with \`fullsend resume ${runId} --extend-limit <N>\` or \`--answer "<guidance>"\`.`;
 
     const proofCheck = defineVerificationCheck({
@@ -1130,29 +1154,6 @@ export async function runVerificationCycle(
       }
     }
     if (restarted) continue;
-
-    // Differential harness against base: last check on every head before review; never spends a review round.
-    if (harnessEnabled(opts.differentialHarness, env)) {
-      const harnessHead = headSha;
-      const harness = await inStage("harness", async () =>
-        checkHarnessOnHead({
-          runId, runDir: runPaths.runDir, journalPath: runPaths.journalPath, repoRoot, baseSha, headSha: harnessHead,
-          state: replayJournal(runPaths.journalPath).state, env,
-          append: (payload) => append("harness_recorded", "harness", `${runId}:harness:${payload.attempt}`, payload),
-        }),
-      );
-      if (harness.kind === "limit") {
-        return stopCycle("harness", "harness_regressions_unresolved", harness.question, { headSha });
-      }
-      if (harness.kind === "fix") {
-        const fixed = await inStage("harness", () =>
-          executeDurableFix({ stage: "harness", attempt: harness.attempt, headSha: harnessHead, branch, baseBranch, feedback: harness.feedback }),
-        );
-        headSha = fixed.newHeadSha;
-        if (fixed.claims) claims = fixed.claims;
-        continue;
-      }
-    }
 
     return { ok: true, headSha, claims };
   }

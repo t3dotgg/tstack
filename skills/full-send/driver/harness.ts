@@ -24,7 +24,6 @@ import type { McpToolCaller, OrchestratorCapabilities } from "./t3.ts";
 
 export const HARNESS_MAX_FIX_ATTEMPTS = 3;
 const HARNESS_RUN_TIMEOUT_MS = 15 * 60_000;
-const MAX_FEEDBACK_SIGNATURES = 20;
 const ABSENT = "<absent>";
 
 // --- Pure comparison -------------------------------------------------------------------------
@@ -128,7 +127,7 @@ export function compareHarnessRuns(
       return;
     }
     const ops = (opsBySeed.get(seed) ?? []).slice();
-    sigs.set(signature, { op, obs, count: 1, example: { seed, step, ops, base: b ?? ABSENT, candidate: c ?? ABSENT } });
+    sigs.set(signature, { op, obs, count: 1, example: { seed, step, ops, base: b === undefined ? ABSENT : b, candidate: c === undefined ? ABSENT : c } });
   };
 
   for (const b of baseSorted) {
@@ -139,6 +138,11 @@ export function compareHarnessRuns(
     if (!c) {
       diffCount++;
       note(b.op, "<step>", b.seed, b.step, "present", undefined);
+      continue;
+    }
+    if (c.op !== b.op) {
+      diffCount++;
+      note(b.op, "<op>", b.seed, b.step, b.op, c.op);
       continue;
     }
     let stepDiffers = false;
@@ -165,7 +169,7 @@ export function compareHarnessRuns(
 }
 
 export function formatHarnessFeedback(headSha: string, cmp: HarnessComparison): string {
-  const shown = cmp.signatures.slice(0, MAX_FEEDBACK_SIGNATURES);
+  const shown = cmp.signatures;
   const lines = [
     `The differential harness ran seeded scenarios through the public interface on base and on commit ${headSha}. ` +
       `It found ${cmp.signatures.length} kind(s) of behavior change (${cmp.diffCount} differing steps) that the request does not allow.`,
@@ -179,7 +183,6 @@ export function formatHarnessFeedback(headSha: string, cmp: HarnessComparison): 
       `  yours: ${canonical(s.example.candidate).slice(0, 400)}`,
     );
   }
-  if (cmp.signatures.length > shown.length) lines.push(`- ...and ${cmp.signatures.length - shown.length} more`);
   lines.push("", "Commit the fix.");
   return lines.join("\n");
 }
@@ -334,6 +337,8 @@ export function validateHarnessWriterOutput(raw: unknown): HarnessWriterOutput {
 
 export interface HarnessRunResult {
   readonly ok: boolean;
+  /** Process exit code or signal when the command failed; undefined when it exited 0. */
+  readonly exit?: string;
   readonly lines?: HarnessLine[];
   readonly stdout: string;
   readonly error?: string;
@@ -343,16 +348,14 @@ export function harnessDir(runDir: string): string {
   return join(runDir, "harness");
 }
 
+/** Every invocation starts from a fresh checkout, so one run's filesystem writes never reach the next. */
 function materializeCommit(repoRoot: string, sha: string, dir: string): void {
-  const marker = join(dir, ".fullsend-harness-checkout");
-  if (existsSync(marker) && readFileSync(marker, "utf8") === sha) return;
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
   const res = spawnSync("/bin/sh", ["-c", 'git -C "$1" archive --format=tar "$2" | tar -x -C "$3"', "sh", repoRoot, sha, dir], {
     encoding: "utf8",
   });
   if (res.status !== 0) throw new Error(`Could not check out ${sha} for the harness: ${res.stderr}`);
-  writeFileAtomic(marker, sha, 0o600);
 }
 
 export function runHarnessOnCommit(params: {
@@ -380,7 +383,8 @@ export function runHarnessOnCommit(params: {
   });
   const stdout = res.stdout ?? "";
   if (res.status !== 0) {
-    return { ok: false, stdout, error: `exit ${res.status ?? res.signal}: ${(res.stderr ?? "").slice(-2000)}` };
+    const exit = String(res.status ?? res.signal);
+    return { ok: false, exit, stdout, error: `exit ${exit}: ${(res.stderr ?? "").slice(-2000)}` };
   }
   try {
     return { ok: true, stdout, lines: parseHarnessOutput(stdout) };
@@ -464,7 +468,7 @@ export type HarnessKeyPhaseResult =
   | { readonly status: "decided" }
   | { readonly status: "stopped"; readonly stopReason: string; readonly question: string };
 
-const WRITER_INSTRUCTIONS = [
+const BASE_WRITER_INSTRUCTIONS = [
   "## Differential harness (hidden from the builder)",
   "",
   "Besides any answer key, write a blind differential harness for this request. The builder never sees it.",
@@ -562,6 +566,10 @@ function checkBaseDeterminism(p: HarnessKeyPhaseParams, command: string): { ok: 
   const second = runHarnessOnCommit({ runDir: p.runDir, repoRoot: p.repoRoot, sha: p.baseSha, command, label: "base", env: p.env });
   if (!second.ok) return { ok: false, problem: `The harness failed on its second base run: ${second.error}` };
   const cmp = compareHarnessRuns(first.lines!, second.lines!, []);
+  const ordered = (ls: ReadonlyArray<HarnessLine>) => ls.map((l) => canonical(l)).join("\n");
+  if (cmp.diffCount === 0 && ordered(first.lines!) !== ordered(second.lines!)) {
+    return { ok: false, problem: "Two runs on base print the same records in a different order, so the harness is nondeterministic." };
+  }
   if (cmp.diffCount > 0) {
     const s = cmp.signatures[0]!;
     return {
@@ -576,6 +584,10 @@ export async function runHarnessKeyPhase(p: HarnessKeyPhaseParams): Promise<Harn
   if (readHarnessDecision(p.journalPath)) return { status: "decided" };
   const attempt = 1 + p.state.stopResumptions.filter((r) => r.stage === "key" && r.stopReason.startsWith("harness_")).length;
   const writerSchemaValidate = validateHarnessWriterOutput;
+  const ownerAnswers = p.state.stopResumptions.filter((r) => r.stage === "key" && r.stopReason.startsWith("harness_") && r.answer).map((r) => r.answer!);
+  const WRITER_INSTRUCTIONS = ownerAnswers.length > 0
+    ? `${BASE_WRITER_INSTRUCTIONS}\n\nOwner guidance for the harness:\n${ownerAnswers.map((a) => `- ${a}`).join("\n")}`
+    : BASE_WRITER_INSTRUCTIONS;
 
   let written = await runHarnessChecker(p, "key_writer_a", "write", attempt, WRITER_INSTRUCTIONS, HARNESS_WRITER_OUTPUT_SCHEMA, writerSchemaValidate);
 
@@ -755,7 +767,7 @@ export function checkHarnessOnHead(params: {
       payload = {
         attempt, headSha: params.headSha, baseSha: params.baseSha, status: "run_failed", diffCount: 0, maskedCount: 0,
         signatures: [{ signature: "harness run failed", count: 1 }],
-        feedback: `The hidden differential harness, which passes on base, fails on commit ${params.headSha}: ${cand.error}\nThe public interface it drives must keep working. Fix it and commit.`,
+        feedback: `The hidden differential harness command failed on candidate commit ${params.headSha} (${cand.exit !== undefined ? `exit ${cand.exit}` : "its output was not valid JSONL"}); it runs cleanly on base. The public interface it drives must keep working. Fix it and commit.`,
       };
     } else {
       const cmp = compareHarnessRuns(baseLines, cand.lines!, decision.allowed ?? []);
@@ -772,14 +784,14 @@ export function checkHarnessOnHead(params: {
   }
   if (current.status === "passed") return { kind: "passed" };
 
-  const windowStart = Math.max(
-    0,
-    ...params.state.stopResumptions.filter((r) => r.stopReason === "harness_regressions_unresolved").map((r) => r.recordedSeq),
-    ...entriesOf(params.journalPath).filter((e) => e.type === "review_round_started").map((e) => e.seq),
-  );
+  // A window starts at each review round; each resume of a limit stop in it adds exactly its granted rounds.
+  const windowStart = Math.max(0, ...entriesOf(params.journalPath).filter((e) => e.type === "review_round_started").map((e) => e.seq));
+  const extended = params.state.stopResumptions
+    .filter((r) => r.stopReason === "harness_regressions_unresolved" && r.recordedSeq > windowStart)
+    .reduce((sum, r) => sum + (r.extraRounds ?? 0), 0);
   const allRuns = readHarnessRuns(params.journalPath);
   const failuresInWindow = allRuns.filter((r) => r.status !== "passed" && r.seq > windowStart).length;
-  if (failuresInWindow > HARNESS_MAX_FIX_ATTEMPTS) {
+  if (failuresInWindow > HARNESS_MAX_FIX_ATTEMPTS + extended) {
     return {
       kind: "limit",
       question: `The differential harness still finds unallowed behavior changes on head ${params.headSha.slice(0, 12)} after ${HARNESS_MAX_FIX_ATTEMPTS} fix attempts. Resume with \`fullsend resume ${params.runId} --extend-limit 1\` or \`--answer "<guidance>"\`.`,
