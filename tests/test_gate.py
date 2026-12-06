@@ -1238,6 +1238,178 @@ class GateTests(unittest.TestCase):
         self.assertFailsExactly(f, 'review',
                                 f'last review verdict on {f.head()[:12]} is CHANGES (same change as reviewed {old_head[:12]}, rebased)')
 
+    def record_review_round(self, f: Fixture, rounds: int, *extra: str):
+        return f.gate('record', 'review', '--model', 'gpt-6.2-sol', '--author-model', 'claude-opus-5-5',
+                      '--rounds', str(rounds), '--reviewed-base', f.base(), '--reviewed-head', f.head(), *extra)
+
+    def record_arbiter(self, f: Fixture, rounds: int, findings: list, model: str = 'grok-4.7'):
+        rulings = f.root / f'arbiter-{rounds}-{len(findings)}.json'
+        rulings.write_text(json.dumps({'model': model, 'findings': findings}))
+        return self.record_review_round(f, rounds, '--arbiter', '--rulings', str(rulings))
+
+    def driven_run(self, f: Fixture, name: str, blockers: list, approved: int, hard_cap: int = 5,
+                   max_rounds: int = 3, *, base_sha: str | None = None, head_sha: str | None = None,
+                   extra_entries: list | None = None) -> Path:
+        run = f.root / name
+        run.mkdir()
+        b_sha = base_sha or f.base()
+        h_sha = head_sha or f.head()
+        entries = []
+        for rnd, n in enumerate(blockers, 1):
+            entries.append({'type': 'review_round_started', 'payload': {
+                'round': rnd, 'maxRounds': max_rounds, 'hardCapRounds': hard_cap,
+                'baseSha': b_sha, 'headSha': h_sha}})
+            findings = [{'id': f'B{rnd}-{i}', 'severity': 'blocker', 'in_scope': True,
+                         'file': 'app.py', 'line': i + 1, 'summary': f'blocker {rnd}-{i}'} for i in range(n)]
+            entries.append({'type': 'review_round_completed', 'payload': {
+                'round': rnd, 'baseSha': b_sha, 'headSha': h_sha, 'verdict': 'CHANGES', 'findings': findings}})
+        if extra_entries:
+            entries.extend(extra_entries)
+        entries.append({'type': 'review_loop_approved', 'payload': {'round': approved, 'baseSha': b_sha, 'headSha': h_sha}})
+        (run / 'journal.jsonl').write_text(''.join(json.dumps(e) + '\n' for e in entries))
+        return run
+
+    def test_review_arbiter_and_driven_round_ceiling(self) -> None:
+        def snap_chain(f: Fixture) -> tuple[bytes, bytes]:
+            log = next((f.work / '.git' / 'tstack-gate').rglob('receipts.jsonl'))
+            tip = log.with_suffix('.tip')
+            return log.read_bytes(), tip.read_bytes()
+
+        # 1. Past round 3 without an arbiter receipt, a plain APPROVE fails check.
+        f1 = self.world('-plain-r4')
+        proc = self.record_review_round(f1, 4, '--verdict', 'APPROVE')
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertFailsExactly(
+            f1, 'review',
+            'review reached round 4, past round 3, so a plain APPROVE no longer counts; have a third-family arbiter '
+            f'rule each open finding, then `gate record review --arbiter --rulings FILE ...` on {f1.head()[:12]}')
+
+        # 2. Third-family arbiter ruling zero findings in scope passes and stores rulings.
+        f2 = self.world('-arbiter-ok')
+        self.assertEqual(self.record_review_round(f2, 4, '--verdict', 'CHANGES').returncode, 0)
+        findings = [{'id': 'F1', 'ruling': 'out_of_scope', 'reason': 'style preference, not a blocker'},
+                    {'id': 'F2', 'ruling': 'out_of_scope', 'reason': 'asks for a new feature'}]
+        proc = self.record_arbiter(f2, 4, findings)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        r = self.last_receipt(f2)
+        self.assertEqual((r['verdict'], r['rounds']), ('APPROVE', 4))
+        self.assertEqual(r['arbiter'], {'model': 'grok-4.7', 'rulings': findings, 'in_scope': []})
+        _, checks = f2.check()
+        self.assertEqual(checks['review'],
+                         ('PASS', 'arbiter grok-4.7 ruled 2 open finding(s) out of scope after 4 round(s) by gpt-6.2-sol'))
+
+        # 3. Third-family arbiter ruling any finding in scope records CHANGES and fails;
+        # omitting that open finding, passing empty findings, or letting a recorded author arbitrate is refused.
+        f3 = self.world('-arbiter-fail')
+        findings_in = [{'id': 'F1', 'ruling': 'in_scope', 'reason': 'data loss on retry'},
+                       {'id': 'F2', 'ruling': 'out_of_scope', 'reason': 'naming'}]
+        proc = self.record_arbiter(f3, 4, findings_in)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        r = self.last_receipt(f3)
+        self.assertEqual((r['verdict'], r['arbiter']['in_scope']), ('CHANGES', ['F1']))
+        self.assertFailsExactly(f3, 'review', f'last review verdict on {f3.head()[:12]} is CHANGES')
+        before_f3 = snap_chain(f3)
+        proc_empty = self.record_arbiter(f3, 4, [])
+        self.assertEqual(proc_empty.returncode, 2, proc_empty.stdout + proc_empty.stderr)
+        self.assertEqual(proc_empty.stderr,
+                         'gate: arbiter rulings must list at least one open finding; empty findings cannot clear a review veto\n')
+        self.assertEqual(snap_chain(f3), before_f3)
+        proc_omit = self.record_arbiter(f3, 4, [{'id': 'F2', 'ruling': 'out_of_scope', 'reason': 'naming'}])
+        self.assertEqual(proc_omit.returncode, 2, proc_omit.stdout + proc_omit.stderr)
+        self.assertEqual(proc_omit.stderr,
+                         f'gate: arbiter rulings omitted open finding(s) previously ruled in scope on {f3.head()[:12]}: F1\n')
+        self.assertEqual(snap_chain(f3), before_f3)
+        rulings_auth = f3.root / 'arbiter-author.json'
+        rulings_auth.write_text(json.dumps({'model': 'claude-fable-5-2', 'findings': [
+            {'id': 'F1', 'ruling': 'out_of_scope', 'reason': 'attempt'}]}))
+        proc_auth = f3.gate('record', 'review', '--model', 'gpt-6.2-sol', '--author-model', 'gemini-4-neon',
+                            '--rounds', '4', '--reviewed-base', f3.base(), '--reviewed-head', f3.head(),
+                            '--arbiter', '--rulings', str(rulings_auth))
+        self.assertEqual(proc_auth.returncode, 2, proc_auth.stdout + proc_auth.stderr)
+        self.assertEqual(proc_auth.stderr,
+                         "gate: arbiter 'claude-fable-5-2' is from the same model family as 'claude-opus-5-5', "
+                         "who authored this PR; the arbiter must be a third family\n")
+        self.assertEqual(snap_chain(f3), before_f3)
+
+        # 4. Driven run past round 3 with strictly decreasing blockers within hardCapRounds passes;
+        # a lower-round driven approval cannot override a later round-4 CHANGES; configured maxRounds=4
+        # does not trigger progress check at round 4; settled dismissals carry forward when the file is unchanged.
+        f4 = self.world('-driven-ok')
+        run = self.driven_run(f4, 'run-ok', [3, 2, 1, 0], approved=4)
+        proc = self.record_review_round(f4, 4, '--verdict', 'APPROVE', '--run-dir', str(run))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self.last_receipt(f4)['driven']['blockers_by_round'], [3, 2, 1, 0])
+        _, checks = f4.check()
+        self.assertEqual(checks['review'], ('PASS', 'approved by gpt-6.2-sol in 4 round(s), within the run\'s hard cap '
+                                                    'of 5 with in-scope blockers [3, 2, 1, 0]'))
+        self.assertEqual(self.record_review_round(f4, 4, '--verdict', 'CHANGES').returncode, 0)
+        run_r1 = self.driven_run(f4, 'run-r1', [0], approved=1)
+        self.assertEqual(self.record_review_round(f4, 1, '--verdict', 'APPROVE', '--run-dir', str(run_r1)).returncode, 0)
+        self.assertFailsExactly(
+            f4, 'review',
+            f'review reached round 4, past round 3, so a round-1 receipt cannot override it; '
+            f'record an arbiter or driven approval at round 4 on {f4.head()[:12]}')
+        f4m = self.world('-driven-max4')
+        run_m4 = self.driven_run(f4m, 'run-m4', [2, 2, 2, 0], approved=4, max_rounds=4, hard_cap=5)
+        self.assertEqual(self.record_review_round(f4m, 4, '--verdict', 'APPROVE', '--run-dir', str(run_m4)).returncode, 0)
+        f4s = self.world('-driven-settled')
+        dismissed_finding = {'id': 'B1-0', 'severity': 'blocker', 'in_scope': True,
+                             'file': 'app.py', 'line': 1, 'summary': 'recurring style issue'}
+        settled_entries = [
+            {'type': 'review_round_started', 'payload': {'round': 1, 'maxRounds': 3, 'hardCapRounds': 5, 'baseSha': f4s.base(), 'headSha': f4s.head()}},
+            {'type': 'review_round_completed', 'payload': {'round': 1, 'baseSha': f4s.base(), 'headSha': f4s.head(), 'verdict': 'CHANGES', 'findings': [
+                dismissed_finding, {'id': 'B1-1', 'severity': 'blocker', 'in_scope': True, 'file': 'app.py', 'line': 2, 'summary': 'real 1'},
+                {'id': 'B1-2', 'severity': 'blocker', 'in_scope': True, 'file': 'app.py', 'line': 3, 'summary': 'real 2'}]}},
+            {'type': 'arbiter_ruling_recorded', 'payload': {'round': 1, 'findingId': 'B1-0', 'headSha': f4s.head(),
+                'ruling': 'dismiss', 'outcome': 'dismissed', 'agreesWith': 'builder', 'finding': dismissed_finding}},
+            {'type': 'review_round_started', 'payload': {'round': 2, 'maxRounds': 3, 'hardCapRounds': 5, 'baseSha': f4s.base(), 'headSha': f4s.head()}},
+            {'type': 'review_round_completed', 'payload': {'round': 2, 'baseSha': f4s.base(), 'headSha': f4s.head(), 'verdict': 'CHANGES', 'findings': [
+                {'id': 'B2-0', 'severity': 'blocker', 'in_scope': True, 'file': 'app.py', 'line': 1, 'summary': 'recurring style issue'},
+                {'id': 'B2-1', 'severity': 'blocker', 'in_scope': True, 'file': 'app.py', 'line': 2, 'summary': 'real 1'},
+                {'id': 'B2-2', 'severity': 'blocker', 'in_scope': True, 'file': 'app.py', 'line': 3, 'summary': 'real 2'}]}},
+            {'type': 'review_round_started', 'payload': {'round': 3, 'maxRounds': 3, 'hardCapRounds': 5, 'baseSha': f4s.base(), 'headSha': f4s.head()}},
+            {'type': 'review_round_completed', 'payload': {'round': 3, 'baseSha': f4s.base(), 'headSha': f4s.head(), 'verdict': 'CHANGES', 'findings': [
+                {'id': 'B3-0', 'severity': 'blocker', 'in_scope': True, 'file': 'app.py', 'line': 1, 'summary': 'recurring style issue'},
+                {'id': 'B3-1', 'severity': 'blocker', 'in_scope': True, 'file': 'app.py', 'line': 2, 'summary': 'real 1'}]}},
+            {'type': 'review_round_started', 'payload': {'round': 4, 'maxRounds': 3, 'hardCapRounds': 5, 'baseSha': f4s.base(), 'headSha': f4s.head()}},
+            {'type': 'review_round_completed', 'payload': {'round': 4, 'baseSha': f4s.base(), 'headSha': f4s.head(), 'verdict': 'APPROVE', 'findings': []}},
+        ]
+        run_s = f4s.root / 'run-settled'
+        run_s.mkdir()
+        (run_s / 'journal.jsonl').write_text(''.join(json.dumps(e) + '\n' for e in settled_entries))
+        proc_s = self.record_review_round(f4s, 4, '--verdict', 'APPROVE', '--run-dir', str(run_s))
+        self.assertEqual(proc_s.returncode, 0, proc_s.stdout + proc_s.stderr)
+        self.assertEqual(self.last_receipt(f4s)['driven']['blockers_by_round'], [2, 2, 1, 0])
+
+        # 5. Driven run past hardCapRounds, without decreasing blockers, or for a different head is refused
+        # with exact stderr and zero writes to receipts.jsonl or receipts.tip.
+        f5 = self.world('-driven-fail')
+        before_f5 = snap_chain(f5)
+        run_cap = self.driven_run(f5, 'run-cap', [3, 2, 1, 0], approved=4, hard_cap=3)
+        j_cap = (run_cap / 'journal.jsonl').resolve()
+        proc = self.record_review_round(f5, 4, '--verdict', 'APPROVE', '--run-dir', str(run_cap))
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertEqual(proc.stderr, f"gate: --rounds 4 is past the run's review hard cap of 3 rounds ({j_cap})\n")
+        self.assertEqual(snap_chain(f5), before_f5)
+
+        run_stuck = self.driven_run(f5, 'run-stuck', [2, 2, 2, 0], approved=4)
+        j_stuck = (run_stuck / 'journal.jsonl').resolve()
+        proc = self.record_review_round(f5, 4, '--verdict', 'APPROVE', '--run-dir', str(run_stuck))
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertEqual(
+            proc.stderr,
+            f'gate: round 4 was past round 3 without progress: in-scope blockers went 2 -> 2 in rounds 2 and 3 ({j_stuck})\n')
+        self.assertEqual(snap_chain(f5), before_f5)
+
+        run_wrong_head = self.driven_run(f5, 'run-wrong-head', [3, 2, 1, 0], approved=4, head_sha='0' * 40)
+        j_wh = (run_wrong_head / 'journal.jsonl').resolve()
+        proc = self.record_review_round(f5, 4, '--verdict', 'APPROVE', '--run-dir', str(run_wrong_head))
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertEqual(
+            proc.stderr,
+            f'gate: the run journal {j_wh} has no review approval at round 4 for {f5.base()[:12]}..{f5.head()[:12]}\n')
+        self.assertEqual(snap_chain(f5), before_f5)
+
     def test_review_pin_later_changes_on_head_blocks_earlier_approve_after_base_rewind(self) -> None:
         # Approve H at base A, then record CHANGES on H at base B, then rewind base back to A:
         # the newer CHANGES on HEAD must still block both gate check and gate merge.

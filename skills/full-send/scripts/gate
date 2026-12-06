@@ -7,6 +7,8 @@
   gate record sweep (--dir WORK_FOLDER --new-cmd CMD | --skip-reason TEXT) [--base BRANCH] [--pr N]
   gate record integrity [--base BRANCH] [--pr N] --author-model M [--judge-model M --rulings FILE|-]
   gate record review --model M --author-model M --verdict APPROVE|CHANGES --rounds N --reviewed-base SHA --reviewed-head SHA [--pr N]
+  gate record review --model M --author-model M --verdict APPROVE --rounds N --run-dir DIR --reviewed-base SHA --reviewed-head SHA [--pr N]
+  gate record review --arbiter --rulings FILE|- --model M --author-model M --rounds N --reviewed-base SHA --reviewed-head SHA [--pr N]
   gate record canary
   gate record e2e --run-dir DIR
   gate drop proof --reason TEXT -- <command...>
@@ -24,6 +26,18 @@ targets, and full blob IDs). `check` accepts a review only while the PR's curren
 matches that fingerprint (carrying over a rebase onto unrelated base changes, never
 carrying an empty diff across distinct heads). Legacy review receipts without a pinned
 fingerprint fail until a fresh review and receipt are recorded.
+
+Review rounds are tracked per PR: `check` takes the highest --rounds recorded for the PR. Past
+round 3 a plain APPROVE no longer counts: `check` fails the review until an arbiter receipt is
+recorded on the current head. `record review --arbiter --rulings FILE` reads the
+arbiter's JSON reply, {"model": M, "findings": [{"id", "ruling": "in_scope"|"out_of_scope",
+"reason"}, ...]} with one entry per finding still open, refuses an arbiter whose family matches
+the author's or any reviewer's on the PR, stores the rulings, and passes only when no finding is
+ruled in_scope (otherwise it records a CHANGES receipt and exits 1). A driven run passes --run-dir
+instead: the ceiling is then the review loop's hardCapRounds from the run's journal.jsonl, the run
+must have approved at --rounds, and every round past 3 must have been allowed by the progress rule
+(in-scope blockers strictly fewer in each of the two rounds before it, after the run's arbiter
+dismissals and category downgrades).
 
 Models are named as the harness reports them (claude-opus-5-5,
 gpt-6.2-sol, gemini-4-neon, grok-4.7); families: anthropic (claude, opus, sonnet,
@@ -114,6 +128,8 @@ E2E_REQUIRED_PRIOR_STAGES = (
 FULL_SHA_RE = re.compile(r'^[0-9a-f]{40}$')
 SHA256_RE = re.compile(r'^[0-9a-f]{64}$')
 REFLOG_TS_RE = re.compile(r'^HEAD@\{(\d+)\}$')
+REVIEW_ROUND_CEILING = 3
+ARBITER_RULINGS = ('in_scope', 'out_of_scope')
 RULING = re.compile(r'^[\s>*\-+`]*(?:\d+[.)]\s*)?[*`]*(T-[0-9a-f]{8}(?:-\d+)?)[*`]*\s*(?:[:\-\u2013\u2014]\s*)?[*`]*(KEEP|REPLACE|REVERT)\b', re.MULTILINE)
 GH_QUERY = """
 query($owner: String!, $name: String!, $number: Int!) {
@@ -717,6 +733,189 @@ def diff_fingerprint(base: str, rev: str = 'HEAD') -> str:
     return hashlib.sha256(proc.stdout).hexdigest()
 
 
+def load_arbiter_rulings(src: str) -> tuple[str, list[Json]]:
+    """The arbiter's model and its rulings, one per open finding, from a JSON file (or - for stdin)."""
+    try:
+        text = sys.stdin.read() if src == '-' else Path(src).read_text()
+        data = json.loads(text)
+    except (OSError, ValueError) as e:
+        die(f'cannot read the arbiter rulings from {src} ({e})')
+    shape = ('the arbiter rulings must be a JSON object {"model": M, "findings": [{"id": ID, '
+             '"ruling": "in_scope"|"out_of_scope", "reason": TEXT}, ...]}')
+    if not isinstance(data, dict) or not isinstance(data.get('model'), str) or not data['model'].strip() \
+            or not isinstance(data.get('findings'), list):
+        die(shape)
+    rulings: list[Json] = []
+    seen: set[str] = set()
+    for n, item in enumerate(data['findings'], 1):
+        if not isinstance(item, dict):
+            die(f'{shape}; finding {n} is not an object')
+        fid, ruling, reason = item.get('id'), item.get('ruling'), item.get('reason')
+        if not isinstance(fid, str) or not fid.strip():
+            die(f'{shape}; finding {n} has no id')
+        if fid in seen:
+            die(f'finding {fid!r} is ruled twice in the arbiter rulings; rule each open finding once')
+        if ruling not in ARBITER_RULINGS:
+            die(f'finding {fid!r} has ruling {ruling!r}; the arbiter must rule in_scope or out_of_scope')
+        if not isinstance(reason, str) or not reason.strip():
+            die(f'finding {fid!r} has no reason; the arbiter must say why for every ruling')
+        seen.add(fid)
+        rulings.append({'id': fid, 'ruling': ruling, 'reason': reason})
+    if not rulings:
+        die('arbiter rulings must list at least one open finding; empty findings cannot clear a review veto')
+    return data['model'], rulings
+
+
+def _norm_finding_file(path: object) -> str:
+    if not isinstance(path, str):
+        return ''
+    s = path.strip().replace('\\', '/')
+    return s[2:] if s.startswith('./') else s
+
+
+def _norm_finding_summary(text: object) -> str:
+    if not isinstance(text, str):
+        return ''
+    return re.sub(r'[^a-z0-9]+', ' ', text.lower()).strip()
+
+
+def _git_regular_blob_entry(rev: str, rel_path: str) -> tuple[str, str] | None:
+    if not re.fullmatch(r'[0-9a-f]{40}', rev) or not rel_path or '\x00' in rel_path:
+        return None
+    proc = run(['git', '--literal-pathspecs', 'ls-tree', '-z', rev, '--', rel_path])
+    if proc.returncode != 0 or not proc.stdout.endswith('\x00'):
+        return None
+    records = proc.stdout[:-1].split('\x00')
+    if len(records) != 1:
+        return None
+    m = re.match(r'^([0-7]{6}) (blob|tree|commit) ([0-9a-f]{40})\t([\s\S]+)$', records[0])
+    if not m:
+        return None
+    mode, obj_type, oid, entry_path = m.groups()
+    if obj_type != 'blob' or mode not in ('100644', '100755') or entry_path != rel_path:
+        return None
+    return mode, oid
+
+
+def driven_review_loop(run_dir: str, rounds: int, reviewed_base: str, reviewed_head: str) -> Json:
+    """The review-loop facts a driven run's journal gives for a receipt approved at `rounds`; dies when the
+    journal does not show an approval at that round for (reviewed_base, reviewed_head) within the loop's
+    hard cap and the progress rule."""
+    journal = Path(run_dir).resolve() / 'journal.jsonl'
+    try:
+        raw = journal.read_bytes()
+        entries = [json.loads(line) for line in raw.decode().splitlines() if line.strip()]
+    except (OSError, ValueError) as e:
+        die(f'cannot read the run journal {journal} ({e})')
+    hard_cap: int | None = None
+    max_rounds: int | None = None
+    round_heads: dict[int, str] = {}
+    round_bases: dict[int, str] = {}
+    findings: dict[int, list[Json]] = {}
+    dismissed: dict[int, set[str]] = {}
+    downgraded: dict[int, set[str]] = {}
+    settled_dismissals: list[tuple[int, str, Json]] = []
+    approved: set[int] = set()
+    for e in entries:
+        pl = e.get('payload') if isinstance(e, dict) else None
+        if not isinstance(pl, dict) or not isinstance(pl.get('round'), int):
+            continue
+        rnd, kind = pl['round'], e.get('type')
+        if kind == 'review_round_started':
+            if isinstance(pl.get('hardCapRounds'), int):
+                hard_cap = max(hard_cap or 0, pl['hardCapRounds'])
+            if isinstance(pl.get('maxRounds'), int):
+                max_rounds = max(max_rounds or 0, pl['maxRounds'])
+            if isinstance(pl.get('headSha'), str):
+                round_heads[rnd] = pl['headSha']
+            if isinstance(pl.get('baseSha'), str):
+                round_bases[rnd] = pl['baseSha']
+        elif kind == 'review_round_completed' and isinstance(pl.get('findings'), list):
+            findings[rnd] = [f for f in pl['findings'] if isinstance(f, dict)]
+            if isinstance(pl.get('headSha'), str):
+                round_heads[rnd] = pl['headSha']
+            if isinstance(pl.get('baseSha'), str):
+                round_bases[rnd] = pl['baseSha']
+            if (pl.get('verdict') == 'APPROVE'
+                    and round_heads.get(rnd) == reviewed_head
+                    and round_bases.get(rnd) == reviewed_base):
+                approved.add(rnd)
+        elif kind == 'review_loop_approved':
+            loop_head = pl.get('headSha') if isinstance(pl.get('headSha'), str) else round_heads.get(rnd)
+            loop_base = pl.get('baseSha') if isinstance(pl.get('baseSha'), str) else round_bases.get(rnd)
+            if loop_head == reviewed_head and loop_base == reviewed_base:
+                approved.add(rnd)
+        elif kind == 'arbiter_ruling_recorded' and (pl.get('ruling') == 'dismiss' or pl.get('agreesWith') == 'builder'):
+            dismissed.setdefault(rnd, set()).add(str(pl.get('findingId')))
+            ruling_val = pl.get('ruling')
+            outcome_val = pl.get('outcome')
+            ok_settled = (
+                outcome_val in ('dismissed', 'decided_for_builder')
+                and pl.get('agreesWith') == 'builder'
+                and (ruling_val == 'dismiss' or (
+                    ruling_val == 'ambiguous'
+                    and pl.get('precedentEstablishesReading') is True
+                    and pl.get('reversible') is True
+                ))
+            )
+            if ok_settled and isinstance(pl.get('finding'), dict) and isinstance(pl.get('headSha'), str):
+                settled_dismissals.append((rnd, pl['headSha'], pl['finding']))
+        elif kind == 'decision_recorded' and pl.get('agreesWith') == 'builder':
+            dismissed.setdefault(rnd, set()).add(str(pl.get('findingId')))
+        elif kind == 'finding_category_downgraded':
+            downgraded.setdefault(rnd, set()).add(str(pl.get('findingId')))
+    # A loop journaled before the hard cap existed keeps its fixed limit.
+    base_limit = max_rounds if max_rounds is not None else REVIEW_ROUND_CEILING
+    cap = hard_cap if hard_cap is not None else base_limit
+    if rounds > cap:
+        die(f'--rounds {rounds} is past the run\'s review hard cap of {cap} rounds ({journal})')
+    if rounds not in approved:
+        die(f'the run journal {journal} has no review approval at round {rounds} for '
+            f'{reviewed_base[:12]}..{reviewed_head[:12]}')
+
+    def is_settled_in_round(rnd: int, f: Json) -> bool:
+        cur_head = round_heads.get(rnd)
+        if not cur_head:
+            return False
+        f_file = _norm_finding_file(f.get('file'))
+        f_summary = _norm_finding_summary(f.get('summary'))
+        f_line = f.get('line')
+        f_sev = f.get('severity')
+        for s_rnd, s_head, s_f in settled_dismissals:
+            if s_rnd >= rnd:
+                continue
+            if (s_f.get('severity') == f_sev
+                    and s_f.get('line') == f_line
+                    and _norm_finding_file(s_f.get('file')) == f_file
+                    and _norm_finding_summary(s_f.get('summary')) == f_summary):
+                old_entry = _git_regular_blob_entry(s_head, f_file)
+                if old_entry is None:
+                    continue
+                if s_head == cur_head:
+                    return True
+                new_entry = _git_regular_blob_entry(cur_head, f_file)
+                if new_entry is not None and old_entry == new_entry:
+                    return True
+        return False
+
+    def blockers(rnd: int) -> int | None:
+        if rnd not in findings:
+            return None
+        gone = dismissed.get(rnd, set()) | downgraded.get(rnd, set())
+        return sum(1 for f in findings[rnd] if f.get('severity') == 'blocker' and f.get('in_scope') is not False
+                   and str(f.get('id')) not in gone and not is_settled_in_round(rnd, f))
+
+    counts = {rnd: blockers(rnd) for rnd in range(1, rounds + 1)}
+    for rnd in range(base_limit + 1, rounds + 1):
+        before, last = counts.get(rnd - 2), counts.get(rnd - 1)
+        if before is None or last is None or last >= before:
+            die(f'round {rnd} was past round {base_limit} without progress: in-scope blockers went '
+                f'{before} -> {last} in rounds {rnd - 2} and {rnd - 1} ({journal})')
+    return {'run_dir': str(journal.parent), 'journal_sha256': hashlib.sha256(raw).hexdigest(),
+            'base_max_rounds': base_limit, 'hard_cap_rounds': cap,
+            'blockers_by_round': [counts[r] for r in range(1, rounds + 1)]}
+
+
 def require_clean(what: str) -> None:
     if git('status', '--porcelain'):
         die(f'the working tree has uncommitted changes; commit first, so the {what} covers the head')
@@ -1093,6 +1292,27 @@ def cmd_record(args: argparse.Namespace) -> int:
     if args.step == 'review':
         require_clean('review')
         different_families(args.model, args.author_model, 'reviewer')
+        arbiter_model: str | None = None
+        arbiter_rulings: list[Json] = []
+        if args.arbiter:
+            if args.verdict is not None:
+                die('--verdict comes from the arbiter rulings with --arbiter; leave it out')
+            if not args.rulings:
+                die('--arbiter needs --rulings FILE (or - for stdin) with the arbiter\'s ruling on each open finding')
+            if args.rounds < REVIEW_ROUND_CEILING:
+                die(f'the arbiter rules after review round {REVIEW_ROUND_CEILING}; --rounds is {args.rounds}, '
+                    'so keep reviewing and record the reviewer\'s verdict')
+            arbiter_model, arbiter_rulings = load_arbiter_rulings(args.rulings)
+            different_families(arbiter_model, args.author_model, 'arbiter')
+            if family(arbiter_model) == family(args.model):
+                die(f'arbiter {arbiter_model!r} is from the same model family as the reviewer {args.model!r} '
+                    f'({family(args.model)}); the arbiter must be a third family')
+        elif args.verdict is None:
+            die('--verdict is required (or, after review round 3, --arbiter --rulings FILE)')
+        elif args.rulings:
+            die('--rulings is the arbiter\'s reply; pass it with --arbiter')
+        if args.run_dir and args.arbiter:
+            die('--run-dir is for a driven run\'s review and --arbiter for a hand-built PR\'s; pass one')
         reviewed_base = full_commit_sha(args.reviewed_base, '--reviewed-base')
         reviewed_head = full_commit_sha(args.reviewed_head, '--reviewed-head')
         head = git('rev-parse', 'HEAD')
@@ -1101,6 +1321,9 @@ def cmd_record(args: argparse.Namespace) -> int:
             die(f'head moved since the review (HEAD is {head[:12]}, --reviewed-head is {reviewed_head[:12]}); review again')
         if run(['git', 'merge-base', '--is-ancestor', reviewed_base, head]).returncode != 0:
             die(f'--reviewed-base {reviewed_base[:12]} is not an ancestor of HEAD ({head[:12]})')
+        driven: Json | None = None
+        if args.run_dir and args.verdict == 'APPROVE':
+            driven = driven_review_loop(args.run_dir, args.rounds, reviewed_base, reviewed_head)
         pr_number, pr = review_pr(args.pr)
         if pr is not None:
             mb, err = pr_scope_base(pr, 'the review', 'review')
@@ -1117,11 +1340,50 @@ def cmd_record(args: argparse.Namespace) -> int:
             require_clean('review')
             if git('rev-parse', 'HEAD') != reviewed_head or receipts_path() != path:
                 die('HEAD or branch changed while recording review receipt; review again')
-            append_receipt_unlocked('review', {
+            receipts, chain_err = read_receipts(path)
+            if chain_err:
+                die(f'{chain_err}. Delete {path} and record every step again on the current head.')
+            prior_pr = [r for r in receipts if pr_number is None or for_pr(r, pr_number)]
+            prior = [r for r in prior_pr if r.get('kind') == 'review']
+            data: Json = {
                 'model': args.model, 'author_model': args.author_model,
                 'verdict': args.verdict, 'rounds': args.rounds,
                 'reviewed_base': reviewed_base, 'diff_sha256': fp, 'pr': pr_number,
-            }, head=reviewed_head, path=path)
+            }
+            in_scope: list[str] = []
+            if arbiter_model is not None:
+                arb_fam = family(arbiter_model)
+                for r in prior_pr:
+                    prev_author = r.get('author_model')
+                    if isinstance(prev_author, str) and family(prev_author) == arb_fam:
+                        die(f'arbiter {arbiter_model!r} is from the same model family as {prev_author!r}, who authored '
+                            'this PR; the arbiter must be a third family')
+                    if r.get('kind') == 'review':
+                        reviewer = r.get('model')
+                        if isinstance(reviewer, str) and family(reviewer) == arb_fam:
+                            die(f'arbiter {arbiter_model!r} is from the same model family as {reviewer!r}, who reviewed '
+                                'this PR; the arbiter must be a third family')
+                ruled_ids = {x['id'] for x in arbiter_rulings}
+                known_open: set[str] = set()
+                for r in prior:
+                    if r.get('head') == reviewed_head or (fp and r.get('diff_sha256') == fp):
+                        prev_arb = r.get('arbiter')
+                        if isinstance(prev_arb, dict) and isinstance(prev_arb.get('in_scope'), list):
+                            known_open.update(str(fid) for fid in prev_arb['in_scope'])
+                missing_open = sorted(known_open - ruled_ids)
+                if missing_open:
+                    die(f'arbiter rulings omitted open finding(s) previously ruled in scope on {reviewed_head[:12]}: '
+                        f'{", ".join(missing_open)}')
+                in_scope = [x['id'] for x in arbiter_rulings if x['ruling'] == 'in_scope']
+                data['verdict'] = 'CHANGES' if in_scope else 'APPROVE'
+                data['arbiter'] = {'model': arbiter_model, 'rulings': arbiter_rulings, 'in_scope': in_scope}
+            if driven is not None:
+                data['driven'] = driven
+            append_receipt_unlocked('review', data, head=reviewed_head, path=path)
+        if in_scope:
+            print(f'gate: the arbiter ruled {len(in_scope)} finding(s) in scope ({", ".join(in_scope)}); '
+                  'recorded a CHANGES receipt. Fix them and review again.', file=sys.stderr)
+            return 1
         return 0
     if args.step == 'bugfix-test':
         return record_bugfix_test(args)
@@ -2947,14 +3209,36 @@ def evaluate(repo: str, number: int, *, auto: bool = False) -> list[Json]:
             if isinstance(r.get('diff_sha256'), str)
             and (r.get('head') == head or (here != '' and r['diff_sha256'] == here))
         ]
+        top_round = max((r['rounds'] for r in pr_reviews if isinstance(r.get('rounds'), int)), default=0)
         if relevant:
             chosen = relevant[-1]
             carried = f' (same change as reviewed {chosen["head"][:12]}, rebased)' if chosen.get('head') != head else ''
+            arb = chosen.get('arbiter') if isinstance(chosen.get('arbiter'), dict) else None
+            drv = chosen.get('driven') if isinstance(chosen.get('driven'), dict) else None
+            drv_cap = drv.get('hard_cap_rounds') if drv is not None and chosen.get('head') == head else None
+            chosen_rounds = chosen.get('rounds') if isinstance(chosen.get('rounds'), int) else 0
             if chosen['verdict'] != 'APPROVE':
                 add('review', False, f'last review verdict on {head[:12]} is {chosen["verdict"]}{carried}')
             elif chosen['diff_sha256'] != here:
                 rb = str(chosen.get('reviewed_base') or '')[:12]
                 add('review', False, f"the PR's base moved since the review at {rb}; review again")
+            elif top_round > REVIEW_ROUND_CEILING and chosen_rounds < top_round:
+                add('review', False,
+                    f'review reached round {top_round}, past round {REVIEW_ROUND_CEILING}, so a round-{chosen_rounds} '
+                    f'receipt cannot override it; record an arbiter or driven approval at round {top_round} on {head[:12]}')
+            elif isinstance(drv_cap, int) and top_round > drv_cap:
+                add('review', False, f'review reached round {top_round}, past the run\'s hard cap of {drv_cap} rounds')
+            elif isinstance(drv_cap, int) and top_round > REVIEW_ROUND_CEILING:
+                add('review', True, f'approved by {chosen["model"]} in {chosen["rounds"]} round(s), within the run\'s '
+                                    f'hard cap of {drv_cap} with in-scope blockers {drv.get("blockers_by_round")}')
+            elif top_round > REVIEW_ROUND_CEILING and (arb is None or chosen.get('head') != head):
+                add('review', False,
+                    f'review reached round {top_round}, past round {REVIEW_ROUND_CEILING}, so a plain APPROVE no longer '
+                    f'counts; have a third-family arbiter rule each open finding, then '
+                    f'`gate record review --arbiter --rulings FILE ...` on {head[:12]}')
+            elif arb is not None:
+                add('review', True, f'arbiter {arb.get("model")} ruled {len(arb.get("rulings") or [])} open finding(s) '
+                                    f'out of scope after {chosen["rounds"]} round(s) by {chosen["model"]}{carried}')
             else:
                 add('review', True, f'approved by {chosen["model"]} in {chosen["rounds"]} round(s){carried}')
         elif any(r.get('head') == head for r in pr_reviews):
@@ -3380,7 +3664,13 @@ def main(argv: list[str] | None = None) -> int:
     rr = rsub.add_parser('review', help='record the review outcome (sol-loop, or another family\'s reviewer)')
     rr.add_argument('--model', required=True, help='the reviewer\'s model, from another family than the author')
     rr.add_argument('--author-model', required=True, help='the model that wrote the change')
-    rr.add_argument('--verdict', required=True, choices=['APPROVE', 'CHANGES'], help='the reviewer\'s final verdict')
+    rr.add_argument('--verdict', choices=['APPROVE', 'CHANGES'], help='the reviewer\'s final verdict (left out with --arbiter)')
+    rr.add_argument('--run-dir', help='a driven run\'s folder (with journal.jsonl): the review ceiling comes from its '
+                    'review loop\'s hardCapRounds and progress rule instead of round 3')
+    rr.add_argument('--arbiter', action='store_true',
+                    help=f'record a third-family arbiter\'s rulings instead of a verdict (after round {REVIEW_ROUND_CEILING})')
+    rr.add_argument('--rulings', help='with --arbiter: the arbiter\'s JSON reply, outside the repo, or - for stdin: '
+                    '{"model": M, "findings": [{"id", "ruling": "in_scope"|"out_of_scope", "reason"}]}')
     rr.add_argument('--rounds', required=True, type=int, help='how many review rounds it took')
     rr.add_argument('--reviewed-base', required=True,
                     help='full commit SHA of the merge-base the reviewer actually diffed against')
