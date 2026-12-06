@@ -770,22 +770,31 @@ def _norm_finding_file(path: object) -> str:
     if not isinstance(path, str):
         return ''
     s = path.strip().replace('\\', '/')
-    while s.startswith('./'):
-        s = s[2:]
-    return s
+    return s[2:] if s.startswith('./') else s
 
 
 def _norm_finding_summary(text: object) -> str:
     if not isinstance(text, str):
         return ''
-    return ' '.join(text.strip().lower().split())
+    return re.sub(r'[^a-z0-9]+', ' ', text.lower()).strip()
 
 
-def _git_blob_oid(rev: str, rel_path: str) -> str | None:
-    if not rev or not rel_path:
+def _git_regular_blob_entry(rev: str, rel_path: str) -> tuple[str, str] | None:
+    if not re.fullmatch(r'[0-9a-f]{40}', rev) or not rel_path or '\x00' in rel_path:
         return None
-    proc = run(['git', 'rev-parse', '--verify', '--quiet', f'{rev}:{rel_path}'])
-    return proc.stdout.strip() if proc.returncode == 0 else None
+    proc = run(['git', '--literal-pathspecs', 'ls-tree', '-z', rev, '--', rel_path])
+    if proc.returncode != 0 or not proc.stdout.endswith('\x00'):
+        return None
+    records = proc.stdout[:-1].split('\x00')
+    if len(records) != 1:
+        return None
+    m = re.match(r'^([0-7]{6}) (blob|tree|commit) ([0-9a-f]{40})\t([\s\S]+)$', records[0])
+    if not m:
+        return None
+    mode, obj_type, oid, entry_path = m.groups()
+    if obj_type != 'blob' or mode not in ('100644', '100755') or entry_path != rel_path:
+        return None
+    return mode, oid
 
 
 def driven_review_loop(run_dir: str, rounds: int, reviewed_base: str, reviewed_head: str) -> Json:
@@ -879,10 +888,13 @@ def driven_review_loop(run_dir: str, rounds: int, reviewed_base: str, reviewed_h
                     and s_f.get('line') == f_line
                     and _norm_finding_file(s_f.get('file')) == f_file
                     and _norm_finding_summary(s_f.get('summary')) == f_summary):
+                old_entry = _git_regular_blob_entry(s_head, f_file)
+                if old_entry is None:
+                    continue
                 if s_head == cur_head:
                     return True
-                b1, b2 = _git_blob_oid(s_head, f_file), _git_blob_oid(cur_head, f_file)
-                if b1 is not None and b1 == b2:
+                new_entry = _git_regular_blob_entry(cur_head, f_file)
+                if new_entry is not None and old_entry == new_entry:
                     return True
         return False
 
