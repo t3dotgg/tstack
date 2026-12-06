@@ -120,12 +120,31 @@ async function runFourRoundReview(name: string, withFixBuilder: boolean) {
 }
 
 describe("fix_builder: review fix turns from round 3 on run on a stronger model", () => {
-  test("round 3's fix turn launches on the fix_builder model in a fresh thread; rounds 1 and 2 stay on the builder", async () => {
+  test("validates optional fix_builder lock role, launches round 3+ review fixes on fix_builder, and keeps locks without it on builder", async () => {
     expect(FIX_BUILDER_FROM_ROUND).toBe(3);
+
+    // Optional lock validation: absent, shipped Claude Opus 5.5 default, and cross-family rejection.
+    const withoutRole = validateLockFile(JSON.parse(lockJson(false)));
+    expect(withoutRole.ok).toBe(true);
+    if (withoutRole.ok) expect(withoutRole.lock.roles.fix_builder).toBeUndefined();
+
+    const shipped = validateLockFile(rawDefaultLock());
+    expect(shipped.ok).toBe(true);
+    if (!shipped.ok) return;
+    expect(shipped.lock.roles.fix_builder?.provider).toBe("claudeAgent");
+    expect(shipped.lock.roles.fix_builder?.model).toBe("claude-opus-5-5");
+
+    const raw = rawDefaultLock();
+    const sol = raw.roles.reviewer as Record<string, unknown>;
+    const sameFamily = validateLockFile({ ...raw, roles: { ...raw.roles, fix_builder: sol } });
+    expect(sameFamily.ok).toBe(false);
+    if (sameFamily.ok) return;
+    expect(sameFamily.errors).toContain("Cross-family violation: reviewer and fix_builder share family 'openai'.");
+    expect(sameFamily.errors).toContain("Cross-family violation: integrity_judge and fix_builder share family 'openai'.");
+
+    // With fix_builder: round 3's fix launches one fresh thread on Claude Opus 5.5; rounds 1 and 2 stay on builder.
     const r = await runFourRoundReview("fix-builder-round-3", true);
     expect(r.final.status).toBe("completed");
-
-    // Round 3's fix: one fresh thread on Claude Opus 5.5, not a send on the builder's (Gemini) thread.
     expect(r.fixLaunches).toHaveLength(1);
     const launch = r.fixLaunches[0]!;
     expect(launch.providerInstanceId).toBe("claudeAgent");
@@ -160,39 +179,12 @@ describe("fix_builder: review fix turns from round 3 on run on a stronger model"
 
     // The builder's thread stays the builder's for later turns.
     expect(r.final.build?.threadId).toBe(r.buildThread!.threadId);
-  }, 30_000);
 
-  test("a lock without fix_builder keeps every review fix turn on the builder's thread", async () => {
-    const r = await runFourRoundReview("no-fix-builder", false);
-    expect(r.final.status).toBe("completed");
-    expect(r.fixLaunches).toHaveLength(0);
-    expect(r.fixSends).toHaveLength(3);
-    expect(r.reviewFixStarts.map((e) => e.model)).toEqual(["gemini-4-neon", "gemini-4-neon", "gemini-4-neon"]);
-  }, 30_000);
-});
-
-describe("fix_builder lock role", () => {
-  test("is optional: a lock without it still loads", () => {
-    const verdict = validateLockFile(JSON.parse(lockJson(false)));
-    expect(verdict.ok).toBe(true);
-    if (verdict.ok) expect(verdict.lock.roles.fix_builder).toBeUndefined();
-  });
-
-  test("the shipped lock pins Claude Opus 5.5 via T3", () => {
-    const verdict = validateLockFile(rawDefaultLock());
-    expect(verdict.ok).toBe(true);
-    if (!verdict.ok) return;
-    expect(verdict.lock.roles.fix_builder?.provider).toBe("claudeAgent");
-    expect(verdict.lock.roles.fix_builder?.model).toBe("claude-opus-5-5");
-  });
-
-  test("must not share a family with the reviewer or the integrity judge", () => {
-    const raw = rawDefaultLock();
-    const sol = raw.roles.reviewer as Record<string, unknown>;
-    const verdict = validateLockFile({ ...raw, roles: { ...raw.roles, fix_builder: sol } });
-    expect(verdict.ok).toBe(false);
-    if (verdict.ok) return;
-    expect(verdict.errors).toContain("Cross-family violation: reviewer and fix_builder share family 'openai'.");
-    expect(verdict.errors).toContain("Cross-family violation: integrity_judge and fix_builder share family 'openai'.");
-  });
+    // Without fix_builder: every review fix turn stays on the builder's thread.
+    const rNoFix = await runFourRoundReview("no-fix-builder", false);
+    expect(rNoFix.final.status).toBe("completed");
+    expect(rNoFix.fixLaunches).toHaveLength(0);
+    expect(rNoFix.fixSends).toHaveLength(3);
+    expect(rNoFix.reviewFixStarts.map((e) => e.model)).toEqual(["gemini-4-neon", "gemini-4-neon", "gemini-4-neon"]);
+  }, 60_000);
 });
