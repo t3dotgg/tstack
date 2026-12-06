@@ -7,6 +7,7 @@
   gate record sweep (--dir WORK_FOLDER --new-cmd CMD | --skip-reason TEXT) [--base BRANCH] [--pr N]
   gate record integrity [--base BRANCH] [--pr N] --author-model M [--judge-model M --rulings FILE|-]
   gate record review --model M --author-model M --verdict APPROVE|CHANGES --rounds N --reviewed-base SHA --reviewed-head SHA [--pr N]
+  gate record review --arbiter --rulings FILE|- --model M --author-model M --rounds N --reviewed-base SHA --reviewed-head SHA [--pr N]
   gate record canary
   gate record e2e --run-dir DIR
   gate drop proof --reason TEXT -- <command...>
@@ -24,6 +25,14 @@ targets, and full blob IDs). `check` accepts a review only while the PR's curren
 matches that fingerprint (carrying over a rebase onto unrelated base changes, never
 carrying an empty diff across distinct heads). Legacy review receipts without a pinned
 fingerprint fail until a fresh review and receipt are recorded.
+
+Review rounds are tracked per PR: --rounds may never go below a round already recorded for the
+PR. Past round 3 a plain APPROVE no longer counts: `check` fails the review until an arbiter
+receipt is recorded on the current head. `record review --arbiter --rulings FILE` reads the
+arbiter's JSON reply, {"model": M, "findings": [{"id", "ruling": "in_scope"|"out_of_scope",
+"reason"}, ...]} with one entry per finding still open, refuses an arbiter whose family matches
+the author's or any reviewer's on the PR, stores the rulings, and passes only when no finding is
+ruled in_scope (otherwise it records a CHANGES receipt and exits 1).
 
 Models are named as the harness reports them (claude-opus-5-5,
 gpt-6.2-sol, gemini-4-neon, grok-4.7); families: anthropic (claude, opus, sonnet,
@@ -114,6 +123,8 @@ E2E_REQUIRED_PRIOR_STAGES = (
 FULL_SHA_RE = re.compile(r'^[0-9a-f]{40}$')
 SHA256_RE = re.compile(r'^[0-9a-f]{64}$')
 REFLOG_TS_RE = re.compile(r'^HEAD@\{(\d+)\}$')
+REVIEW_ROUND_CEILING = 3
+ARBITER_RULINGS = ('in_scope', 'out_of_scope')
 RULING = re.compile(r'^[\s>*\-+`]*(?:\d+[.)]\s*)?[*`]*(T-[0-9a-f]{8}(?:-\d+)?)[*`]*\s*(?:[:\-\u2013\u2014]\s*)?[*`]*(KEEP|REPLACE|REVERT)\b', re.MULTILINE)
 GH_QUERY = """
 query($owner: String!, $name: String!, $number: Int!) {
@@ -717,6 +728,37 @@ def diff_fingerprint(base: str, rev: str = 'HEAD') -> str:
     return hashlib.sha256(proc.stdout).hexdigest()
 
 
+def load_arbiter_rulings(src: str) -> tuple[str, list[Json]]:
+    """The arbiter's model and its rulings, one per open finding, from a JSON file (or - for stdin)."""
+    try:
+        text = sys.stdin.read() if src == '-' else Path(src).read_text()
+        data = json.loads(text)
+    except (OSError, ValueError) as e:
+        die(f'cannot read the arbiter rulings from {src} ({e})')
+    shape = ('the arbiter rulings must be a JSON object {"model": M, "findings": [{"id": ID, '
+             '"ruling": "in_scope"|"out_of_scope", "reason": TEXT}, ...]}')
+    if not isinstance(data, dict) or not isinstance(data.get('model'), str) or not data['model'].strip() \
+            or not isinstance(data.get('findings'), list):
+        die(shape)
+    rulings: list[Json] = []
+    seen: set[str] = set()
+    for n, item in enumerate(data['findings'], 1):
+        if not isinstance(item, dict):
+            die(f'{shape}; finding {n} is not an object')
+        fid, ruling, reason = item.get('id'), item.get('ruling'), item.get('reason')
+        if not isinstance(fid, str) or not fid.strip():
+            die(f'{shape}; finding {n} has no id')
+        if fid in seen:
+            die(f'finding {fid!r} is ruled twice in the arbiter rulings; rule each open finding once')
+        if ruling not in ARBITER_RULINGS:
+            die(f'finding {fid!r} has ruling {ruling!r}; the arbiter must rule in_scope or out_of_scope')
+        if not isinstance(reason, str) or not reason.strip():
+            die(f'finding {fid!r} has no reason; the arbiter must say why for every ruling')
+        seen.add(fid)
+        rulings.append({'id': fid, 'ruling': ruling, 'reason': reason})
+    return data['model'], rulings
+
+
 def require_clean(what: str) -> None:
     if git('status', '--porcelain'):
         die(f'the working tree has uncommitted changes; commit first, so the {what} covers the head')
@@ -1093,6 +1135,25 @@ def cmd_record(args: argparse.Namespace) -> int:
     if args.step == 'review':
         require_clean('review')
         different_families(args.model, args.author_model, 'reviewer')
+        arbiter_model: str | None = None
+        arbiter_rulings: list[Json] = []
+        if args.arbiter:
+            if args.verdict is not None:
+                die('--verdict comes from the arbiter rulings with --arbiter; leave it out')
+            if not args.rulings:
+                die('--arbiter needs --rulings FILE (or - for stdin) with the arbiter\'s ruling on each open finding')
+            if args.rounds < REVIEW_ROUND_CEILING:
+                die(f'the arbiter rules after review round {REVIEW_ROUND_CEILING}; --rounds is {args.rounds}, '
+                    'so keep reviewing and record the reviewer\'s verdict')
+            arbiter_model, arbiter_rulings = load_arbiter_rulings(args.rulings)
+            different_families(arbiter_model, args.author_model, 'arbiter')
+            if family(arbiter_model) == family(args.model):
+                die(f'arbiter {arbiter_model!r} is from the same model family as the reviewer {args.model!r} '
+                    f'({family(args.model)}); the arbiter must be a third family')
+        elif args.verdict is None:
+            die('--verdict is required (or, after review round 3, --arbiter --rulings FILE)')
+        elif args.rulings:
+            die('--rulings is the arbiter\'s reply; pass it with --arbiter')
         reviewed_base = full_commit_sha(args.reviewed_base, '--reviewed-base')
         reviewed_head = full_commit_sha(args.reviewed_head, '--reviewed-head')
         head = git('rev-parse', 'HEAD')
@@ -1117,11 +1178,34 @@ def cmd_record(args: argparse.Namespace) -> int:
             require_clean('review')
             if git('rev-parse', 'HEAD') != reviewed_head or receipts_path() != path:
                 die('HEAD or branch changed while recording review receipt; review again')
-            append_receipt_unlocked('review', {
+            receipts, chain_err = read_receipts(path)
+            if chain_err:
+                die(f'{chain_err}. Delete {path} and record every step again on the current head.')
+            prior = [r for r in receipts if r.get('kind') == 'review' and (pr_number is None or for_pr(r, pr_number))]
+            last_round = max((r['rounds'] for r in prior if isinstance(r.get('rounds'), int)), default=0)
+            if args.rounds < last_round:
+                die(f'--rounds {args.rounds} is below round {last_round}, already recorded for this PR; '
+                    'review rounds only go up')
+            data: Json = {
                 'model': args.model, 'author_model': args.author_model,
                 'verdict': args.verdict, 'rounds': args.rounds,
                 'reviewed_base': reviewed_base, 'diff_sha256': fp, 'pr': pr_number,
-            }, head=reviewed_head, path=path)
+            }
+            in_scope: list[str] = []
+            if arbiter_model is not None:
+                for r in prior:
+                    reviewer = r.get('model')
+                    if isinstance(reviewer, str) and family(reviewer) == family(arbiter_model):
+                        die(f'arbiter {arbiter_model!r} is from the same model family as {reviewer!r}, who reviewed '
+                            'this PR; the arbiter must be a third family')
+                in_scope = [x['id'] for x in arbiter_rulings if x['ruling'] == 'in_scope']
+                data['verdict'] = 'CHANGES' if in_scope else 'APPROVE'
+                data['arbiter'] = {'model': arbiter_model, 'rulings': arbiter_rulings, 'in_scope': in_scope}
+            append_receipt_unlocked('review', data, head=reviewed_head, path=path)
+        if in_scope:
+            print(f'gate: the arbiter ruled {len(in_scope)} finding(s) in scope ({", ".join(in_scope)}); '
+                  'recorded a CHANGES receipt. Fix them and review again.', file=sys.stderr)
+            return 1
         return 0
     if args.step == 'bugfix-test':
         return record_bugfix_test(args)
@@ -2947,14 +3031,24 @@ def evaluate(repo: str, number: int, *, auto: bool = False) -> list[Json]:
             if isinstance(r.get('diff_sha256'), str)
             and (r.get('head') == head or (here != '' and r['diff_sha256'] == here))
         ]
+        top_round = max((r['rounds'] for r in pr_reviews if isinstance(r.get('rounds'), int)), default=0)
         if relevant:
             chosen = relevant[-1]
             carried = f' (same change as reviewed {chosen["head"][:12]}, rebased)' if chosen.get('head') != head else ''
+            arb = chosen.get('arbiter') if isinstance(chosen.get('arbiter'), dict) else None
             if chosen['verdict'] != 'APPROVE':
                 add('review', False, f'last review verdict on {head[:12]} is {chosen["verdict"]}{carried}')
             elif chosen['diff_sha256'] != here:
                 rb = str(chosen.get('reviewed_base') or '')[:12]
                 add('review', False, f"the PR's base moved since the review at {rb}; review again")
+            elif top_round > REVIEW_ROUND_CEILING and (arb is None or chosen.get('head') != head):
+                add('review', False,
+                    f'review reached round {top_round}, past round {REVIEW_ROUND_CEILING}, so a plain APPROVE no longer '
+                    f'counts; have a third-family arbiter rule each open finding, then '
+                    f'`gate record review --arbiter --rulings FILE ...` on {head[:12]}')
+            elif arb is not None:
+                add('review', True, f'arbiter {arb.get("model")} ruled {len(arb.get("rulings") or [])} open finding(s) '
+                                    f'out of scope after {chosen["rounds"]} round(s) by {chosen["model"]}{carried}')
             else:
                 add('review', True, f'approved by {chosen["model"]} in {chosen["rounds"]} round(s){carried}')
         elif any(r.get('head') == head for r in pr_reviews):
@@ -3380,7 +3474,11 @@ def main(argv: list[str] | None = None) -> int:
     rr = rsub.add_parser('review', help='record the review outcome (sol-loop, or another family\'s reviewer)')
     rr.add_argument('--model', required=True, help='the reviewer\'s model, from another family than the author')
     rr.add_argument('--author-model', required=True, help='the model that wrote the change')
-    rr.add_argument('--verdict', required=True, choices=['APPROVE', 'CHANGES'], help='the reviewer\'s final verdict')
+    rr.add_argument('--verdict', choices=['APPROVE', 'CHANGES'], help='the reviewer\'s final verdict (left out with --arbiter)')
+    rr.add_argument('--arbiter', action='store_true',
+                    help=f'record a third-family arbiter\'s rulings instead of a verdict (after round {REVIEW_ROUND_CEILING})')
+    rr.add_argument('--rulings', help='with --arbiter: the arbiter\'s JSON reply, outside the repo, or - for stdin: '
+                    '{"model": M, "findings": [{"id", "ruling": "in_scope"|"out_of_scope", "reason"}]}')
     rr.add_argument('--rounds', required=True, type=int, help='how many review rounds it took')
     rr.add_argument('--reviewed-base', required=True,
                     help='full commit SHA of the merge-base the reviewer actually diffed against')

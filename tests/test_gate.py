@@ -1238,6 +1238,48 @@ class GateTests(unittest.TestCase):
         self.assertFailsExactly(f, 'review',
                                 f'last review verdict on {f.head()[:12]} is CHANGES (same change as reviewed {old_head[:12]}, rebased)')
 
+    def record_review_round(self, f: Fixture, rounds: int, *extra: str):
+        return f.gate('record', 'review', '--model', 'gpt-6.2-sol', '--author-model', 'claude-opus-5-5',
+                      '--rounds', str(rounds), '--reviewed-base', f.base(), '--reviewed-head', f.head(), *extra)
+
+    def record_arbiter(self, f: Fixture, rounds: int, findings: list, model: str = 'grok-4.7'):
+        rulings = f.root / f'arbiter-{rounds}-{len(findings)}.json'
+        rulings.write_text(json.dumps({'model': model, 'findings': findings}))
+        return self.record_review_round(f, rounds, '--arbiter', '--rulings', str(rulings))
+
+    def test_review_past_round_3_plain_approve_fails_check(self) -> None:
+        f = self.world()
+        proc = self.record_review_round(f, 4, '--verdict', 'APPROVE')
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertFailsExactly(
+            f, 'review',
+            'review reached round 4, past round 3, so a plain APPROVE no longer counts; have a third-family arbiter '
+            f'rule each open finding, then `gate record review --arbiter --rulings FILE ...` on {f.head()[:12]}')
+
+    def test_review_arbiter_zero_in_scope_passes_and_stores_rulings(self) -> None:
+        f = self.world()
+        self.assertEqual(self.record_review_round(f, 4, '--verdict', 'CHANGES').returncode, 0)
+        findings = [{'id': 'F1', 'ruling': 'out_of_scope', 'reason': 'style preference, not a blocker'},
+                    {'id': 'F2', 'ruling': 'out_of_scope', 'reason': 'asks for a new feature'}]
+        proc = self.record_arbiter(f, 4, findings)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        r = self.last_receipt(f)
+        self.assertEqual((r['verdict'], r['rounds']), ('APPROVE', 4))
+        self.assertEqual(r['arbiter'], {'model': 'grok-4.7', 'rulings': findings, 'in_scope': []})
+        _, checks = f.check()
+        self.assertEqual(checks['review'],
+                         ('PASS', 'arbiter grok-4.7 ruled 2 open finding(s) out of scope after 4 round(s) by gpt-6.2-sol'))
+
+    def test_review_arbiter_one_in_scope_fails(self) -> None:
+        f = self.world()
+        findings = [{'id': 'F1', 'ruling': 'in_scope', 'reason': 'data loss on retry'},
+                    {'id': 'F2', 'ruling': 'out_of_scope', 'reason': 'naming'}]
+        proc = self.record_arbiter(f, 4, findings)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        r = self.last_receipt(f)
+        self.assertEqual((r['verdict'], r['arbiter']['in_scope']), ('CHANGES', ['F1']))
+        self.assertFailsExactly(f, 'review', f'last review verdict on {f.head()[:12]} is CHANGES')
+
     def test_review_pin_later_changes_on_head_blocks_earlier_approve_after_base_rewind(self) -> None:
         # Approve H at base A, then record CHANGES on H at base B, then rewind base back to A:
         # the newer CHANGES on HEAD must still block both gate check and gate merge.
