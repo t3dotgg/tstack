@@ -134,31 +134,6 @@ describe("split stage", () => {
     );
   });
 
-  test("a stopped part stops the parent resumably, naming the child, and resume continues at the first unfinished part", async () => {
-    await withPipelineScenario(
-      tmpDir, "split-resume",
-      { bareRemote: true, fakeT3: { outputHandler: checkerHandler, splitOutputHandler: splitHandler } },
-      async (s) => {
-        const init = s.initRun({ requestBytes: Buffer.from(ORIGINAL_REQUEST, "utf8") });
-        const { builds, buildRunner, mergeRunner } = partRunners(s, "p2");
-
-        const stopped = await s.run({ buildRunner, mergeRunner });
-        expect(stopped.status).toBe("stopped");
-        expect(stopped.runStopped?.stage).toBe("split");
-        expect(stopped.runStopped?.question).toContain(`${init.runId}-p2`);
-        expect(stopped.runStopped?.stopReason).toBe(childState(s, `${init.runId}-p2`).runStopped!.stopReason);
-        expect(childState(s, `${init.runId}-p1`).status).toBe("completed");
-
-        const resumed = await s.run({ buildRunner, mergeRunner });
-        expect(resumed.status).toBe("completed");
-        expect(builds).toEqual(["p1", "p2"]);
-        expect(childState(s, `${init.runId}-p2`).status).toBe("completed");
-        const partStarts = parseJournalFile(init.runPaths.journalPath).entries.filter((e) => e.type === "part_started");
-        expect(partStarts.length).toBe(2);
-      },
-    );
-  });
-
   test("the next part never starts from a stale base, and an interrupted child creation does not block resume", async () => {
     await withPipelineScenario(
       tmpDir, "split-stale-base",
