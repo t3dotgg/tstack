@@ -23,6 +23,7 @@ import {
   type SplitPartRunRecord,
   type SplitPartSpec,
   type SplitProposalRecord,
+  writeFileAtomic,
 } from "./journal.ts";
 import type { LockFile } from "./lock.ts";
 import { type ResumeInput, runGitSync, runPipeline } from "./pipeline.ts";
@@ -398,6 +399,10 @@ async function runParts(ctx: PipelineContext, decided: SplitDecidedPayload): Pro
           env: ctx.env,
           splitParent: { runId, partId: part.id },
         });
+      }
+      // Seed the child's pinned lock from the parent's snapshot, so a later part never reads a launch file that changed or vanished.
+      if (!existsSync(childPaths.lockSnapshotPath)) {
+        writeFileAtomic(childPaths.lockSnapshotPath, readFileSync(runPaths.lockSnapshotPath), 0o600);
       }
       append("part_started", "split", `${runId}:split:part:${part.id}:started`, { partId: part.id, index, childRunId, baseSha });
       record = ctx.state().split!.partRuns[part.id]!;
