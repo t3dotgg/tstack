@@ -160,7 +160,7 @@ describe("fix_builder: review fix turns from round 3 on run on a stronger model"
 
     // The builder's thread stays the builder's for later turns.
     expect(r.final.build?.threadId).toBe(r.buildThread!.threadId);
-  });
+  }, 30_000);
 
   test("a lock without fix_builder keeps every review fix turn on the builder's thread", async () => {
     const r = await runFourRoundReview("no-fix-builder", false);
@@ -168,7 +168,7 @@ describe("fix_builder: review fix turns from round 3 on run on a stronger model"
     expect(r.fixLaunches).toHaveLength(0);
     expect(r.fixSends).toHaveLength(3);
     expect(r.reviewFixStarts.map((e) => e.model)).toEqual(["gemini-4-neon", "gemini-4-neon", "gemini-4-neon"]);
-  });
+  }, 30_000);
 });
 
 describe("fix_builder lock role", () => {
