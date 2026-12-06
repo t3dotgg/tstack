@@ -791,6 +791,8 @@ def driven_review_loop(run_dir: str, rounds: int) -> Json:
                 max_rounds = max(max_rounds or 0, pl['maxRounds'])
         elif kind == 'review_round_completed' and isinstance(pl.get('findings'), list):
             findings[rnd] = [f for f in pl['findings'] if isinstance(f, dict)]
+            if pl.get('verdict') == 'APPROVE':  # a clean round approves without a separate event
+                approved.add(rnd)
         elif kind == 'review_loop_approved':
             approved.add(rnd)
         elif kind == 'arbiter_ruling_recorded' and (pl.get('ruling') == 'dismiss' or pl.get('agreesWith') == 'builder'):

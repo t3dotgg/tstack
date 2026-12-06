@@ -1288,7 +1288,7 @@ class GateTests(unittest.TestCase):
             entries.append({'type': 'review_round_started', 'payload': {'round': rnd, 'maxRounds': 3, 'hardCapRounds': hard_cap}})
             findings = [{'id': f'B{rnd}-{i}', 'severity': 'blocker', 'in_scope': True} for i in range(n)]
             entries.append({'type': 'review_round_completed', 'payload': {
-                'round': rnd, 'verdict': 'CHANGES' if n else 'APPROVE', 'findings': findings}})
+                'round': rnd, 'verdict': 'CHANGES', 'findings': findings}})
         entries.append({'type': 'review_loop_approved', 'payload': {'round': approved, 'headSha': f.head()}})
         (run / 'journal.jsonl').write_text(''.join(json.dumps(e) + '\n' for e in entries))
         return run
