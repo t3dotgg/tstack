@@ -125,7 +125,7 @@ export interface RunKeyStageParams {
   readonly wallTimeoutMs?: number;
   readonly now?: () => number;
   readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
-  readonly runtimeMode?: "approval-required" | "auto";
+  readonly runtimeMode?: "approval-required" | "auto" | "full-access";
   readonly ownerClarifications?: ReadonlyArray<string>;
   readonly attempt?: number;
   readonly oracleCrossCheckSeeds?: number;
@@ -295,7 +295,7 @@ export interface RunReviewLoopParams extends ReviewRoundContext {
   readonly wallTimeoutMs?: number;
   readonly now?: () => number;
   readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
-  readonly runtimeMode?: "approval-required" | "auto";
+  readonly runtimeMode?: "approval-required" | "auto" | "full-access";
   readonly extraMaxRounds?: number;
   readonly allowBaseShaAdvance?: boolean;
   /** Files the driver itself made the builder commit, resolved for each reviewed head (R-P18). */

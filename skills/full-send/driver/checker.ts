@@ -1,7 +1,7 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { verifyBriefIntegrity } from "./brief.ts";
+import { CHECKER_SCRATCH_DIR, verifyBriefIntegrity } from "./brief.ts";
 import {
   CheckerForbiddenToolError,
   type CheckerForbiddenToolErrorInit,
@@ -334,7 +334,7 @@ export interface RunCheckerParams<R extends CheckerRole = CheckerRole, Out = Che
   readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly scheduleTimer?: (callback: () => void, delayMs: number) => () => void;
   readonly signal?: AbortSignal;
-  readonly runtimeMode?: "approval-required" | "auto";
+  readonly runtimeMode?: "approval-required" | "auto" | "full-access";
   readonly baseOnly?: boolean;
   readonly outputSchemaOverride?: Record<string, unknown>;
   readonly validateOutputOverride?: (raw: unknown) => Out;
@@ -2616,6 +2616,9 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
         }
         const checkout = createIsolatedCheckout(params.repoRoot, commitSha, workRoot);
         checkoutDir = checkout.checkoutDir;
+        // R-P25: the checker's scratch space lives inside its own checkout, ignored by Git.
+        mkdirSync(join(checkoutDir, CHECKER_SCRATCH_DIR), { mode: 0o700 });
+        appendFileSync(join(checkoutDir, ".git", "info", "exclude"), `\n/${CHECKER_SCRATCH_DIR}/\n`);
 
         // Journal checkout BEFORE project registration so a lost create reply can reconcile by workspaceRoot.
         appendNextCheckerJournal(journalPath, params.runId, "checker_prepared", clientRequestId, {
@@ -2775,7 +2778,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
                 projectId,
                 title: expectedLaunchTitle,
                 modelSelection: pinnedModelSelection,
-                runtimeMode: params.runtimeMode ?? "auto",
+                runtimeMode: params.runtimeMode ?? "full-access",
                 workspaceStrategy: { type: "root" },
                 clientRequestId,
                 outputSchema: effectiveOutputSchema,

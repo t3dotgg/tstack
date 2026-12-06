@@ -369,7 +369,7 @@ export interface PipelineOptions extends DriverOptions {
   readonly emptyChecksGraceMs?: number;
   readonly nowMsFn?: () => number;
   readonly sleepMsFn?: (ms: number) => Promise<void>;
-  readonly checkerRuntimeMode?: "approval-required" | "auto";
+  readonly checkerRuntimeMode?: "approval-required" | "auto" | "full-access";
   readonly waitPollTimeoutMs?: number;
   readonly checkerNoProgressTimeoutMs?: number;
   readonly checkerWallTimeoutMs?: number;

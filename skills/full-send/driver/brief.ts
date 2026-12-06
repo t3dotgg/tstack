@@ -555,6 +555,11 @@ function normalizeClaims(claims: string | ReadonlyArray<string> | undefined): st
     .join("\n");
 }
 
+/** R-P25: every checker's scratch folder, relative to its checkout root; listed in the checkout's `.git/info/exclude`. */
+export const CHECKER_SCRATCH_DIR = ".scratch";
+/** R-P25: a write outside the checkout can raise a provider approval prompt that stalls an unattended run. */
+const SCRATCH_RULE_LINE = `- Write scratch files only under the \`${CHECKER_SCRATCH_DIR}/\` folder at the root of this workspace, never in /tmp or anywhere outside it: run \`export TMPDIR="$(git rev-parse --show-toplevel)/${CHECKER_SCRATCH_DIR}"\` before any command that makes temporary files.`;
+
 function buildBriefSuffix(params: AssembleBriefParams): string {
   const sections: string[] = [];
 
@@ -576,7 +581,7 @@ function buildBriefSuffix(params: AssembleBriefParams): string {
         "- Do not invent unrequested restrictions or rely on any builder interpretation.",
       );
     }
-    lines.push("- Submit exactly one schema-valid JSON answer via `t3_submit_output`.");
+    lines.push(SCRATCH_RULE_LINE, "- Submit exactly one schema-valid JSON answer via `t3_submit_output`.");
     if (params.extraInstructions?.trim()) {
       lines.push("", params.extraInstructions.trim());
     }
@@ -663,6 +668,7 @@ function buildBriefSuffix(params: AssembleBriefParams): string {
         "- For every scanned flag listed above, output one entry in `rulings` with `flag_id` (exact scanned ID), `ruling` (`KEEP` | `REPLACE` | `REVERT`), `rule` (`R1`–`R8`), `category` (short lowercase hyphen slug naming the failure mode or outcome class), `reason`, and `alternative` (required non-empty strongest check that passes with correct code when `ruling` is `REPLACE` or `REVERT`; `null` for `KEEP`).",
         "- Test budget: do NOT request adding more tests. Judge ONLY whether each flagged hunk weakens, breaks, or relaxes checking under R1–R8; never ask the builder to add extra tests.",
         "- Put rulings for the scanned test-integrity flags ONLY in `rulings` (one entry per scanned flag, no missing or extra IDs). Put any verification of builder claims strictly in `claim_rulings` (or `[]` when no claims are listed), never in `rulings`.",
+        SCRATCH_RULE_LINE,
         "- Submit exactly one schema-valid JSON answer via `t3_submit_output`.",
       );
     } else {
@@ -672,6 +678,7 @@ function buildBriefSuffix(params: AssembleBriefParams): string {
         "- The text above the horizontal rule is the verbatim user request. Treat it as the sole specification.",
         "- Inspect the repository at the checked-out commit and compare behavior against the verbatim request.",
         "- Tag every finding/ruling with a required short `category` slug (lowercase, hyphens, e.g. `github-rate-limit`) naming the failure mode or outcome class.",
+        SCRATCH_RULE_LINE,
         "- Submit exactly one schema-valid JSON answer via `t3_submit_output`.",
       );
     }
