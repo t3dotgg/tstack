@@ -26,9 +26,9 @@ matches that fingerprint (carrying over a rebase onto unrelated base changes, ne
 carrying an empty diff across distinct heads). Legacy review receipts without a pinned
 fingerprint fail until a fresh review and receipt are recorded.
 
-Review rounds are tracked per PR: --rounds may never go below a round already recorded for the
-PR. Past round 3 a plain APPROVE no longer counts: `check` fails the review until an arbiter
-receipt is recorded on the current head. `record review --arbiter --rulings FILE` reads the
+Review rounds are tracked per PR: `check` takes the highest --rounds recorded for the PR. Past
+round 3 a plain APPROVE no longer counts: `check` fails the review until an arbiter receipt is
+recorded on the current head. `record review --arbiter --rulings FILE` reads the
 arbiter's JSON reply, {"model": M, "findings": [{"id", "ruling": "in_scope"|"out_of_scope",
 "reason"}, ...]} with one entry per finding still open, refuses an arbiter whose family matches
 the author's or any reviewer's on the PR, stores the rulings, and passes only when no finding is
@@ -1182,10 +1182,6 @@ def cmd_record(args: argparse.Namespace) -> int:
             if chain_err:
                 die(f'{chain_err}. Delete {path} and record every step again on the current head.')
             prior = [r for r in receipts if r.get('kind') == 'review' and (pr_number is None or for_pr(r, pr_number))]
-            last_round = max((r['rounds'] for r in prior if isinstance(r.get('rounds'), int)), default=0)
-            if args.rounds < last_round:
-                die(f'--rounds {args.rounds} is below round {last_round}, already recorded for this PR; '
-                    'review rounds only go up')
             data: Json = {
                 'model': args.model, 'author_model': args.author_model,
                 'verdict': args.verdict, 'rounds': args.rounds,
