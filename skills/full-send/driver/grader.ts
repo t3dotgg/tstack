@@ -2,7 +2,7 @@ import { spawn as spawnNodeChild } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createIsolatedCheckout } from "./checker.ts";
 import type { ModelFamily } from "./lock.ts";
@@ -1290,12 +1290,20 @@ export function formatEffectiveRunnerCommand(
   return argv.map(quotePosixShellArg).join(" ");
 }
 
+/** The distinct lower-case extensions of the hidden oracle files: the languages a runner must not be written in. */
+export function oracleFileExtensions(oracleFiles: ReadonlyArray<string>): ReadonlyArray<string> {
+  return [...new Set(oracleFiles.map((f) => extname(f).toLowerCase()).filter(Boolean))];
+}
+
 /**
  * Verifies a candidate or base runner shim on an exact committed git SHA:
  * 1) `runner` validates cleanly against RunnerDescriptor rules (safe runtime, repo-relative entry, bound argv)
  * 2) `runner.entry` exists as a regular tracked file blob on `commitSha` (`git ls-tree`)
  * 3) Running the exact effective runner argv in a clean isolated checkout of `commitSha` (NO shell) speaks the
  *    exact `keytool.py` JSON protocol across all `fixtures`.
+ * R-P22: in oracle-grade mode the caller passes the hidden oracles' file extensions as
+ * `forbiddenEntryExtensions`. A runner in the oracles' language has to repeat code the contract dictates, which
+ * the copy check cannot tell from a copied oracle, so it is refused here before any grade is spent.
  */
 export async function verifyRunnerShimOnCommit(params: {
   readonly repoRoot: string;
@@ -1306,6 +1314,7 @@ export async function verifyRunnerShimOnCommit(params: {
   readonly fixtures: ReadonlyArray<PublicFixtureCase>;
   readonly timeoutMs?: number;
   readonly label?: string;
+  readonly forbiddenEntryExtensions?: ReadonlyArray<string>;
 }): Promise<JsonProtocolCheckResult> {
   const label = params.label ?? "candidate runner shim";
   if (!FULL_SHA_RE.test(params.commitSha)) {
@@ -1337,6 +1346,13 @@ export async function verifyRunnerShimOnCommit(params: {
     return {
       ok: false,
       reason: `${label} entry '${validated.entry}' is missing, untracked, or not a regular file blob on commit ${params.commitSha.slice(0, 12)}.`,
+    };
+  }
+  const ext = extname(validated.entry).toLowerCase();
+  if (ext && (params.forbiddenEntryExtensions ?? []).some((f) => f.toLowerCase() === ext)) {
+    return {
+      ok: false,
+      reason: `${label} '${validated.entry}' is written in the hidden oracles' language (${ext}). Rewrite it in the product's own language or as a Node script (.mjs) that speaks the same JSON protocol. A runner in the oracles' language has to repeat code the contract dictates (the evaluate_case signature, dispatch on the contract's constants), and the copy check cannot tell that from a copied oracle.`,
     };
   }
   const checkout = createIsolatedCheckout(params.repoRoot, params.commitSha, params.workRoot);

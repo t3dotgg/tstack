@@ -148,7 +148,8 @@ export function writeRunnerProtocolFrame(runDir: string): string {
 
 export const SHARED_RUNNER_PROTOCOL_SNIPPET = [
   "Reference runner JSON I/O envelope (stdin -> stdout): the driver's canonical runner-protocol frame, given to the builder and to both oracle authors.",
-  "Build your Python runner or oracle on this frame and keep its lines as written: define `evaluate_case(layer, case_input)` above `main()` with your own logic.",
+  "Oracle authors: build your Python oracle on this frame and keep its lines as written: define `evaluate_case(layer, case_input)` above `main()` with your own logic.",
+  "Builder: write your runner in the product's own language or as a Node script, never in Python. The hidden oracles are Python programs on this frame; a Python runner is rejected before grading.",
   "The frame is shared, so its text never counts as copying; everything beyond it must be your own code.",
   "```python",
   RUNNER_PROTOCOL_FRAME_PY.trimEnd(),

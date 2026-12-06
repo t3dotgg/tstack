@@ -27,6 +27,10 @@ import {
 const pyCasesScript = (valueExpr: string, header = ""): string =>
   `${header ? `${header}\n` : ""}import json, sys\ncases = json.load(sys.stdin)['cases']\nprint(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': ${valueExpr}} for c in cases]}))\n`;
 
+// R-P22: an oracle-grade runner is never written in the oracles' language (Python here), so builder runners are Node.
+const nodeCasesScript = (valueExpr: string, header = ""): string =>
+  `${header ? `${header}\n` : ""}import { readFileSync } from "node:fs";\nconst cases = JSON.parse(readFileSync(0, "utf8")).cases;\nconsole.log(JSON.stringify({ status: "ok", results: cases.map((c) => ({ ok: true, value: ${valueExpr} })) }));\n`;
+
 const pyInputGenScript = (cases: ReadonlyArray<{ layer: string; rule: string; input: Record<string, unknown> }>): string =>
   `import argparse, json\nap = argparse.ArgumentParser(); ap.add_argument('--seed', required=True); ap.add_argument('--attempt', required=True); ap.parse_args()\nprint(json.dumps({'cases': ${JSON.stringify(cases)}}))\n`;
 
@@ -56,16 +60,17 @@ const makeContractSpec = (
 });
 
 const INC_X_RUNNER = pyCasesScript("c['input']['x'] + 1");
+const INC_X_RUNNER_MJS = nodeCasesScript("c.input.x + 1");
 const INC_X_GEN = pyInputGenScript([{ layer: "unit", rule: "R1", input: { x: 5 } }]);
 const INC_X_SPEC = makeContractSpec("inc_x", "inc_x(x: int) -> int", '{"x": int}', "int", ["R1"], [
   { layer: "unit", rule: "R1", input_json: JSON.stringify({ x: 4 }) },
 ]);
 
-const pyRunnerBuild = (headSha: string, branch: string) => ({
+const nodeRunnerBuild = (headSha: string, branch: string) => ({
   headSha,
   branch,
   baseBranch: "main",
-  gradeRunner: { runtime: "python3" as const, entry: "runner.py", argv: ["runner.py"] },
+  gradeRunner: { runtime: "node" as const, entry: "runner.mjs", argv: ["runner.mjs"] },
 });
 
 function writeLoggingKeytool(path: string, logPath: string | null, opts: { drawSeed: string; logSharedFiles?: boolean }): string {
@@ -135,7 +140,8 @@ function extractFlagList(argv: ReadonlyArray<string>, flag: string): string[] {
 }
 
 const REFERENCE_ENVELOPE_SNIPPET = `\nReference runner JSON I/O envelope (stdin -> stdout): the driver's canonical runner-protocol frame, given to the builder and to both oracle authors.
-Build your Python runner or oracle on this frame and keep its lines as written: define \`evaluate_case(layer, case_input)\` above \`main()\` with your own logic.
+Oracle authors: build your Python oracle on this frame and keep its lines as written: define \`evaluate_case(layer, case_input)\` above \`main()\` with your own logic.
+Builder: write your runner in the product's own language or as a Node script, never in Python. The hidden oracles are Python programs on this frame; a Python runner is rejected before grading.
 The frame is shared, so its text never counts as copying; everything beyond it must be your own code.
 \`\`\`python
 import json
@@ -245,9 +251,9 @@ describe("pipeline key stage, grading, oracle arbitration, and shared-brief/requ
     test("R-P21: a failed oracle grade gives the builder each failed rule's public fixtures with expected and actual output", async () => {
       const mergeSha = "e".repeat(40);
       const fixHeads: string[] = [];
-      const correctShimPy = pyCasesScript("int(c['input']['n']) * 2");
+      const correctShimMjs = nodeCasesScript("Number(c.input.n) * 2");
       // Wrong for n >= 3: right on public fixture {"n": 1}, wrong on {"n": 4} and on the hidden draw's n = 5.
-      const buggyShimPy = pyCasesScript("int(c['input']['n']) * (2 if int(c['input']['n']) < 3 else 3)");
+      const buggyShimMjs = nodeCasesScript("Number(c.input.n) * (Number(c.input.n) < 3 ? 2 : 3)");
       const makeGenPy = (n: number) =>
         pyInputGenScript([{ layer: "core", rule: "R-DOUBLE", input: { n } }, { layer: "core", rule: "R-ZERO", input: { n: 0 } }]);
 
@@ -329,11 +335,11 @@ print(json.dumps(receipt))
               mkdirSync(join(s.repoDir, "scripts"), { recursive: true });
               const head =
                 fixHeads.length === 0
-                  ? s.commit("scripts/grade_runner.py", buggyShimPy, "add tracked runner shim")
-                  : s.commit("scripts/grade_runner.py", correctShimPy, "fix double for larger n");
+                  ? s.commit("scripts/grade_runner.mjs", buggyShimMjs, "add tracked runner shim")
+                  : s.commit("scripts/grade_runner.mjs", correctShimMjs, "fix double for larger n");
               fixHeads.push(head);
               gh.updateDb({ headSha: head });
-              return { headSha: head, gradeRunner: { runtime: "python3", entry: "scripts/grade_runner.py", argv: ["scripts/grade_runner.py"] } };
+              return { headSha: head, gradeRunner: { runtime: "node", entry: "scripts/grade_runner.mjs", argv: ["scripts/grade_runner.mjs"] } };
             },
             ciPollIntervalMs: 1,
           });
@@ -361,13 +367,13 @@ print(json.dumps(receipt))
           expect(failedGrade?.reason).toBe(seenFixFeedback[1]);
         },
       );
-    });
+    }, 30_000);
 
     test("R-P22: oracle_copy_detected reaches the builder as itself (flagged file + oracle) and is journaled as that outcome, not as every rule failing", async () => {
       const mergeSha = "e".repeat(40);
       const fixHeads: string[] = [];
-      const ownShimPy = pyCasesScript("int(c['input']['n']) * 2");
-      const copiedShimPy = `# COPIED_LOGIC\n${ownShimPy}`;
+      const ownShimMjs = nodeCasesScript("Number(c.input.n) * 2");
+      const copiedShimMjs = `// COPIED_LOGIC\n${ownShimMjs}`;
       const makeGenPy = (n: number) =>
         pyInputGenScript([{ layer: "core", rule: "R-DOUBLE", input: { n } }, { layer: "core", rule: "R-ZERO", input: { n: 0 } }]);
 
@@ -447,11 +453,11 @@ sys.exit(0 if not copied else 1)
               mkdirSync(join(s.repoDir, "scripts"), { recursive: true });
               const head =
                 fixHeads.length === 0
-                  ? s.commit("scripts/grade_runner.py", copiedShimPy, "add runner shim")
-                  : s.commit("scripts/grade_runner.py", ownShimPy, "rewrite runner logic");
+                  ? s.commit("scripts/grade_runner.mjs", copiedShimMjs, "add runner shim")
+                  : s.commit("scripts/grade_runner.mjs", ownShimMjs, "rewrite runner logic");
               fixHeads.push(head);
               gh.updateDb({ headSha: head });
-              return { headSha: head, gradeRunner: { runtime: "python3", entry: "scripts/grade_runner.py", argv: ["scripts/grade_runner.py"] } };
+              return { headSha: head, gradeRunner: { runtime: "node", entry: "scripts/grade_runner.mjs", argv: ["scripts/grade_runner.mjs"] } };
             },
             ciPollIntervalMs: 1,
           });
@@ -462,7 +468,7 @@ sys.exit(0 if not copied else 1)
             [
               `Answer-key grade failed on commit ${fixHeads[0]}: oracle_copy_detected. No rule was scored; this is a copy flag, not a rule failure.`,
               "The copy check found code in your commit that matches a hidden oracle:",
-              "- `scripts/grade_runner.py` matches oracle `oracle_a.py` (longest exact run 20 tokens, longest renamed-identifier run 20 tokens)",
+              "- `scripts/grade_runner.mjs` matches oracle `oracle_a.py` (longest exact run 20 tokens, longest renamed-identifier run 20 tokens)",
               "Rewrite your own logic in the flagged file(s). The runner-protocol frame from your brief is shared, so its lines never count as copying; everything beyond the frame must be your own code.",
             ].join("\n"),
           );
@@ -471,9 +477,124 @@ sys.exit(0 if not copied else 1)
           );
           expect(failedGrade?.failedRuleIds).toEqual(["oracle_copy_detected"]);
           expect(failedGrade?.copyMatches).toEqual([
-            { candidate: "scripts/grade_runner.py", oracle: "oracle_a.py", exactRun: 20, normRun: 20 },
+            { candidate: "scripts/grade_runner.mjs", oracle: "oracle_a.py", exactRun: 20, normRun: 20 },
           ]);
           expect(failedGrade?.reason).toBe(seenFixFeedback[1]);
+        },
+      );
+    }, 30_000);
+
+    test("R-P22: an oracle-grade Python runner is refused as runner_shim_invalid before keytool runs; a Node runner grades, and a non-runner .py file still reaches the copy check", async () => {
+      const mergeSha = "e".repeat(40);
+      const fixHeads: string[] = [];
+      const pyShim = pyCasesScript("int(c['input']['n']) * 2");
+      const mjsShim = nodeCasesScript("Number(c.input.n) * 2");
+      const makeGenPy = (n: number) =>
+        pyInputGenScript([{ layer: "core", rule: "R-DOUBLE", input: { n } }, { layer: "core", rule: "R-ZERO", input: { n: 0 } }]);
+
+      await withOracleScenario(
+        tmpDir,
+        "rp22-runner-language",
+        {
+          bareRemote: true,
+          branch: "feat/rp22-runner-language",
+          initialCommit: { file: "app.py", content: "def double_value(n):\n    return n * 2\n", message: "initial impl without shim" },
+          spec: makeContractSpec(
+            "double_value", "double_value(n: int) -> int", "integer n", "integer 2*n", ["R-DOUBLE", "R-ZERO"],
+            [{ layer: "core", rule: "R-DOUBLE", input_json: '{"n": 4}' }, { layer: "core", rule: "R-ZERO", input_json: '{"n": 0}' }],
+            "Deterministic double_value contract.",
+          ),
+          oracleA: pyCasesScript("int(c['input']['n']) * 2"),
+          genA: makeGenPy(2),
+          genB: makeGenPy(5),
+        },
+        async (s) => {
+          const keytoolLog = join(s.caseDir, "keytool-calls.jsonl");
+          const keytoolPath = writeExecScript(
+            join(s.caseDir, "logging-keytool.py"),
+            `#!/usr/bin/env python3
+import hashlib, json, os, shlex, subprocess, sys
+args = sys.argv[1:]
+get_one = lambda f: args[args.index(f) + 1]
+def flag_list(f):
+    if f not in args: return []
+    rest = args[args.index(f) + 1:]
+    return rest[: next((i for i, a in enumerate(rest) if a.startswith("--")), len(rest))]
+commit_sha, attempt = get_one("--commit-sha"), int(get_one("--attempt"))
+seed = get_one("--seed") if "--seed" in args else f"seed-lang-{commit_sha[:8]}"
+open(${JSON.stringify(keytoolLog)}, "a").write(json.dumps({"commit_sha": commit_sha, "runner": get_one("--runner"), "candidate_files": flag_list("--candidate-files")}) + "\\n")
+gen_proc = subprocess.run([*shlex.split(get_one("--input-gen")), "--seed", seed, "--attempt", str(attempt)], capture_output=True, text=True, check=True)
+drawn = json.loads(gen_proc.stdout)
+cases = drawn if isinstance(drawn, list) else drawn["cases"]
+canon = lambda obj: json.dumps(obj, sort_keys=True, separators=(",", ":"))
+inputs_sha = hashlib.sha256(canon(sorted([(c["layer"], c["rule"], canon(c["input"])) for c in cases])).encode()).hexdigest()
+receipt = {"accepted": True, "commit_sha": commit_sha, "attempt": attempt, "draw_seed": seed, "inputs_sha256": inputs_sha, "key_sha256": "b" * 64, "canary_leaked": False, "status": "ok", "failing_rules": []}
+if "--receipt-out" in args:
+    out_p = get_one("--receipt-out"); os.makedirs(os.path.dirname(out_p), exist_ok=True); open(out_p, "w").write(json.dumps(receipt))
+print(json.dumps(receipt))
+`,
+          );
+          const { gh, env: fakeEnv, gateRecorder } = makeGateHarness(s, {
+            prNumber: 94, branch: "feat/rp22-runner-language", mergeSha, keytoolPath, strictMergeArgs: false, requiredStatusCheck: "ci",
+          });
+          const init = s.initRun({
+            requestBytes: Buffer.from("Implement double_value(n) returning 2*n (R-DOUBLE) and 0 for 0 (R-ZERO).\n", "utf8"),
+            proofCommands: ["python3 -B -c 'import app; assert app.double_value(3) == 6'"],
+            mode: "full",
+          });
+
+          const seenFixFeedback: string[] = [];
+          const prClient = new GhPrClient({ ghBin: gh.fakeGhPath });
+          const finalState = await s.run({
+            env: fakeEnv, prClient, gatePath: REAL_GATE_PATH, gateRecorder,
+            pushBranch: undefined, proofRunner: undefined, sweepRunner: undefined,
+            mergeRunner: new GateMergeRunner({
+              prClient, gatePath: REAL_GATE_PATH,
+              execCmd: (cmd, cwd) => {
+                const p = Bun.spawnSync([...cmd], { cwd, env: fakeEnv, stdout: "pipe", stderr: "pipe" });
+                return { exitCode: p.exitCode, stdout: p.stdout.toString("utf8"), stderr: p.stderr.toString("utf8") };
+              },
+            }),
+            buildRunner: () => ({ headSha: s.headSha, branch: "feat/rp22-runner-language", baseBranch: "main" }),
+            fixRunner: (ctx) => {
+              seenFixFeedback.push(ctx.feedback);
+              expect(ctx.stage).toBe("grade");
+              mkdirSync(join(s.repoDir, "scripts"), { recursive: true });
+              if (fixHeads.length === 0) {
+                const head = s.commit("scripts/grade_runner.py", pyShim, "add python runner shim");
+                fixHeads.push(head);
+                gh.updateDb({ headSha: head });
+                return { headSha: head, gradeRunner: { runtime: "python3", entry: "scripts/grade_runner.py", argv: ["scripts/grade_runner.py"] } };
+              }
+              // The Node runner replaces the Python one; a non-runner Python helper is added in the same diff.
+              s.commit("scripts/grade_runner.mjs", mjsShim, "rewrite runner shim in node");
+              Bun.spawnSync(["git", "rm", "-q", "scripts/grade_runner.py"], { cwd: s.repoDir });
+              const head = s.commit("helper.py", "def triple(n):\n    return n * 3\n", "drop python runner, add helper");
+              fixHeads.push(head);
+              gh.updateDb({ headSha: head });
+              return { headSha: head, gradeRunner: { runtime: "node", entry: "scripts/grade_runner.mjs", argv: ["scripts/grade_runner.mjs"] } };
+            },
+            ciPollIntervalMs: 1,
+          });
+
+          expect(finalState.status).toBe("completed");
+          expect(fixHeads).toHaveLength(2);
+          const shimFeedback = seenFixFeedback[1] ?? "";
+          expect(shimFeedback).toContain(`Candidate runner shim verification failed on commit ${fixHeads[0]!.slice(0, 12)}`);
+          expect(shimFeedback).toContain("'scripts/grade_runner.py' is written in the hidden oracles' language (.py)");
+          const pyGrade = replayJournal(join(s.stateDir, "runs", init.runId, "journal.jsonl")).state.grades.find(
+            (g) => g.headSha === fixHeads[0],
+          );
+          expect(pyGrade?.status).toBe("failed");
+          expect(pyGrade?.failedRuleIds).toEqual(["runner_shim_invalid"]);
+          // keytool never ran on the Python runner's commit; it ran only on the Node runner's commit (the driver's
+          // grade and the gate's own check).
+          const calls = readJsonl<{ commit_sha: string; runner: string; candidate_files: string[] }>(keytoolLog);
+          expect([...new Set(calls.map((c) => c.commit_sha))]).toEqual([fixHeads[1]]);
+          expect(calls[0]!.runner).toBe("node scripts/grade_runner.mjs");
+          // The rule refuses the runner only: the non-runner .py file in the diff still goes to the copy check.
+          expect(calls[0]!.candidate_files).toContain("helper.py");
+          expect(calls[0]!.candidate_files).toContain("scripts/grade_runner.mjs");
         },
       );
     }, 30_000);
@@ -539,7 +660,7 @@ sys.exit(0 if not copied else 1)
       async () => {
         const lock = loadLockFile().lock;
         const mergeSha = "e".repeat(40);
-        const runnerScript = pyCasesScript("'small' if c['input']['x'] < 5 else 'A_REPAIRED_VAL'");
+        const runnerScript = nodeCasesScript("c.input.x < 5 ? 'small' : 'A_REPAIRED_VAL'");
         const genSrc = pyInputGenScript([{ layer: "unit", rule: "R1", input: { x: 2 } }]);
         const oracleA = pyCasesScript("'small' if c['input']['x'] < 5 else 'A_GRADE_VAL'");
         const oracleB = pyCasesScript("'small' if c['input']['x'] < 5 else 'B_GRADE_VAL'");
@@ -566,7 +687,7 @@ sys.exit(0 if not copied else 1)
           "fix-i-grade-exit3",
           {
             branch: "feat/fix-i-grade",
-            initialCommit: { file: "runner.py", content: runnerScript, message: "add runner shim" },
+            initialCommit: { file: "runner.mjs", content: runnerScript, message: "add runner shim" },
             mergeSha,
             spec: makeContractSpec("classify", "classify(x: int) -> str", '{"x": int}', "str", ["R1"], [{ layer: "unit", rule: "R1", input_json: JSON.stringify({ x: 1 }) }]),
             oracleA, oracleB, genA: genSrc,
@@ -632,7 +753,7 @@ log_call(0); sys.exit(0)
             const init = s.initRun({ requestBytes: Buffer.from("Classify x.\n", "utf8"), mode: "full" });
             const commonOpts = {
               env: fakeGateEnv, gateRecorder, oracleCrossCheckSeeds: 1,
-              buildRunner: () => pyRunnerBuild(s.headSha, "feat/fix-i-grade"),
+              buildRunner: () => nodeRunnerBuild(s.headSha, "feat/fix-i-grade"),
               fixRunner: () => { fixRunnerCalls += 1; throw new Error("must not dispatch builder fix when resuming key_oracle_ambiguous"); },
               proofRunner: passingProofRunner(["true"], "proof ok"),
             };
@@ -738,16 +859,16 @@ log_call(0); sys.exit(0)
 
   describe("--request-file and shared-brief.md (--shared-file) wiring", () => {
     test("driver and gate pass --request-file <runPaths.requestPath> to keytool.py oracle-grade and gate enforces mode/skip guards", async () => {
-      const runnerScript = pyCasesScript("c['input']['x'] * 2");
+      const oracleScript = pyCasesScript("c['input']['x'] * 2");
       await withOracleScenario(
         tmpDir,
         "rp8-request-file-wiring",
         {
           branch: "feat/rp8-request-file",
-          initialCommit: { file: "runner.py", content: runnerScript, message: "add runner" },
+          initialCommit: { file: "runner.mjs", content: nodeCasesScript("c.input.x * 2"), message: "add runner" },
           mergeSha: "d".repeat(40),
           spec: makeContractSpec("double_x", "double_x(x: int) -> int", '{"x": int}', "int", ["R1"], [{ layer: "unit", rule: "R1", input_json: JSON.stringify({ x: 2 }) }]),
-          oracleA: runnerScript,
+          oracleA: oracleScript,
           genA: pyInputGenScript([{ layer: "unit", rule: "R1", input: { x: 3 } }]),
         },
         async (s) => {
@@ -758,7 +879,7 @@ log_call(0); sys.exit(0)
           const init = s.initRun({ requestBytes: Buffer.from(requestBody, "utf8"), mode: "full" });
           const done = await s.run({
             env: fakeGateEnv, gateRecorder, oracleCrossCheckSeeds: 1,
-            buildRunner: () => pyRunnerBuild(s.headSha, "feat/rp8-request-file"),
+            buildRunner: () => nodeRunnerBuild(s.headSha, "feat/rp8-request-file"),
             proofRunner: passingProofRunner(["true"], "proof ok"),
           });
           expect(done.status).toBe("completed");
@@ -794,7 +915,7 @@ log_call(0); sys.exit(0)
         "batch2-shared-file-wiring",
         {
           branch: "feat/batch2-shared-file",
-          initialCommit: { file: "runner.py", content: INC_X_RUNNER, message: "add runner" },
+          initialCommit: { file: "runner.mjs", content: INC_X_RUNNER_MJS, message: "add runner" },
           mergeSha: "e".repeat(40),
           spec: INC_X_SPEC, oracleA: INC_X_RUNNER, genA: INC_X_GEN,
         },
@@ -805,7 +926,7 @@ log_call(0); sys.exit(0)
           const init = s.initRun({ requestBytes: Buffer.from("Increment integer x by one.\n", "utf8"), mode: "full" });
           const done = await s.run({
             env: fakeGateEnv, gateRecorder, oracleCrossCheckSeeds: 1,
-            buildRunner: () => pyRunnerBuild(s.headSha, "feat/batch2-shared-file"),
+            buildRunner: () => nodeRunnerBuild(s.headSha, "feat/batch2-shared-file"),
             proofRunner: passingProofRunner(["true"], "proof ok"),
           });
           expect(done.status).toBe("completed");
@@ -861,7 +982,7 @@ log_call(0); sys.exit(0)
           `batch2-legacy-shared-brief-${scenario}`,
           {
             branch: `feat/batch2-legacy-${scenario}`,
-            initialCommit: { file: "runner.py", content: INC_X_RUNNER, message: "add runner" },
+            initialCommit: { file: "runner.mjs", content: INC_X_RUNNER_MJS, message: "add runner" },
             mergeSha: "e".repeat(40),
             spec: INC_X_SPEC, oracleA: INC_X_RUNNER, genA: INC_X_GEN,
           },
@@ -873,7 +994,7 @@ log_call(0); sys.exit(0)
               env: { ...process.env, TSTACK_ANSWER_KEY_TOOL: fakeKeytoolPath },
               buildRunner: () => {
                 if (scenario === "post-build-missing-brief") rmSync(sharedBriefPath, { force: true });
-                return pyRunnerBuild(s.headSha, `feat/batch2-legacy-${scenario}`);
+                return nodeRunnerBuild(s.headSha, `feat/batch2-legacy-${scenario}`);
               },
               onCheckpoint: (point) => {
                 if (scenario === "pre-build-upgrade" && point === "before_stage:build") {
