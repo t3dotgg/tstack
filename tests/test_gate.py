@@ -1247,39 +1247,6 @@ class GateTests(unittest.TestCase):
         rulings.write_text(json.dumps({'model': model, 'findings': findings}))
         return self.record_review_round(f, rounds, '--arbiter', '--rulings', str(rulings))
 
-    def test_review_past_round_3_plain_approve_fails_check(self) -> None:
-        f = self.world()
-        proc = self.record_review_round(f, 4, '--verdict', 'APPROVE')
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertFailsExactly(
-            f, 'review',
-            'review reached round 4, past round 3, so a plain APPROVE no longer counts; have a third-family arbiter '
-            f'rule each open finding, then `gate record review --arbiter --rulings FILE ...` on {f.head()[:12]}')
-
-    def test_review_arbiter_zero_in_scope_passes_and_stores_rulings(self) -> None:
-        f = self.world()
-        self.assertEqual(self.record_review_round(f, 4, '--verdict', 'CHANGES').returncode, 0)
-        findings = [{'id': 'F1', 'ruling': 'out_of_scope', 'reason': 'style preference, not a blocker'},
-                    {'id': 'F2', 'ruling': 'out_of_scope', 'reason': 'asks for a new feature'}]
-        proc = self.record_arbiter(f, 4, findings)
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        r = self.last_receipt(f)
-        self.assertEqual((r['verdict'], r['rounds']), ('APPROVE', 4))
-        self.assertEqual(r['arbiter'], {'model': 'grok-4.7', 'rulings': findings, 'in_scope': []})
-        _, checks = f.check()
-        self.assertEqual(checks['review'],
-                         ('PASS', 'arbiter grok-4.7 ruled 2 open finding(s) out of scope after 4 round(s) by gpt-6.2-sol'))
-
-    def test_review_arbiter_one_in_scope_fails(self) -> None:
-        f = self.world()
-        findings = [{'id': 'F1', 'ruling': 'in_scope', 'reason': 'data loss on retry'},
-                    {'id': 'F2', 'ruling': 'out_of_scope', 'reason': 'naming'}]
-        proc = self.record_arbiter(f, 4, findings)
-        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
-        r = self.last_receipt(f)
-        self.assertEqual((r['verdict'], r['arbiter']['in_scope']), ('CHANGES', ['F1']))
-        self.assertFailsExactly(f, 'review', f'last review verdict on {f.head()[:12]} is CHANGES')
-
     def driven_run(self, f: Fixture, name: str, blockers: list, approved: int, hard_cap: int = 5) -> Path:
         run = f.root / name
         run.mkdir()
@@ -1293,27 +1260,61 @@ class GateTests(unittest.TestCase):
         (run / 'journal.jsonl').write_text(''.join(json.dumps(e) + '\n' for e in entries))
         return run
 
-    def test_review_driven_round_4_with_decreasing_blockers_passes(self) -> None:
-        f = self.world()
-        run = self.driven_run(f, 'run-ok', [3, 2, 1, 0], approved=4)
-        proc = self.record_review_round(f, 4, '--verdict', 'APPROVE', '--run-dir', str(run))
+    def test_review_arbiter_and_driven_round_ceiling(self) -> None:
+        # 1. Past round 3 without an arbiter receipt, a plain APPROVE fails check.
+        f1 = self.world('-plain-r4')
+        proc = self.record_review_round(f1, 4, '--verdict', 'APPROVE')
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertEqual(self.last_receipt(f)['driven']['blockers_by_round'], [3, 2, 1, 0])
-        _, checks = f.check()
+        self.assertFailsExactly(
+            f1, 'review',
+            'review reached round 4, past round 3, so a plain APPROVE no longer counts; have a third-family arbiter '
+            f'rule each open finding, then `gate record review --arbiter --rulings FILE ...` on {f1.head()[:12]}')
+
+        # 2. Third-family arbiter ruling zero findings in scope passes and stores rulings.
+        f2 = self.world('-arbiter-ok')
+        self.assertEqual(self.record_review_round(f2, 4, '--verdict', 'CHANGES').returncode, 0)
+        findings = [{'id': 'F1', 'ruling': 'out_of_scope', 'reason': 'style preference, not a blocker'},
+                    {'id': 'F2', 'ruling': 'out_of_scope', 'reason': 'asks for a new feature'}]
+        proc = self.record_arbiter(f2, 4, findings)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        r = self.last_receipt(f2)
+        self.assertEqual((r['verdict'], r['rounds']), ('APPROVE', 4))
+        self.assertEqual(r['arbiter'], {'model': 'grok-4.7', 'rulings': findings, 'in_scope': []})
+        _, checks = f2.check()
+        self.assertEqual(checks['review'],
+                         ('PASS', 'arbiter grok-4.7 ruled 2 open finding(s) out of scope after 4 round(s) by gpt-6.2-sol'))
+
+        # 3. Third-family arbiter ruling any finding in scope records CHANGES and fails.
+        f3 = self.world('-arbiter-fail')
+        findings_in = [{'id': 'F1', 'ruling': 'in_scope', 'reason': 'data loss on retry'},
+                       {'id': 'F2', 'ruling': 'out_of_scope', 'reason': 'naming'}]
+        proc = self.record_arbiter(f3, 4, findings_in)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        r = self.last_receipt(f3)
+        self.assertEqual((r['verdict'], r['arbiter']['in_scope']), ('CHANGES', ['F1']))
+        self.assertFailsExactly(f3, 'review', f'last review verdict on {f3.head()[:12]} is CHANGES')
+
+        # 4. Driven run past round 3 with strictly decreasing blockers within hardCapRounds passes.
+        f4 = self.world('-driven-ok')
+        run = self.driven_run(f4, 'run-ok', [3, 2, 1, 0], approved=4)
+        proc = self.record_review_round(f4, 4, '--verdict', 'APPROVE', '--run-dir', str(run))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self.last_receipt(f4)['driven']['blockers_by_round'], [3, 2, 1, 0])
+        _, checks = f4.check()
         self.assertEqual(checks['review'], ('PASS', 'approved by gpt-6.2-sol in 4 round(s), within the run\'s hard cap '
                                                     'of 5 with in-scope blockers [3, 2, 1, 0]'))
 
-    def test_review_driven_past_hard_cap_or_without_progress_refused(self) -> None:
-        f = self.world()
-        run = self.driven_run(f, 'run-cap', [3, 2, 1, 0], approved=4, hard_cap=3)
-        proc = self.record_review_round(f, 4, '--verdict', 'APPROVE', '--run-dir', str(run))
+        # 5. Driven run past hardCapRounds or without decreasing blockers is refused without recording.
+        f5 = self.world('-driven-fail')
+        run = self.driven_run(f5, 'run-cap', [3, 2, 1, 0], approved=4, hard_cap=3)
+        proc = self.record_review_round(f5, 4, '--verdict', 'APPROVE', '--run-dir', str(run))
         self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
         self.assertIn("--rounds 4 is past the run's review hard cap of 3 rounds", proc.stderr)
-        run = self.driven_run(f, 'run-stuck', [2, 2, 2, 0], approved=4)
-        proc = self.record_review_round(f, 4, '--verdict', 'APPROVE', '--run-dir', str(run))
+        run = self.driven_run(f5, 'run-stuck', [2, 2, 2, 0], approved=4)
+        proc = self.record_review_round(f5, 4, '--verdict', 'APPROVE', '--run-dir', str(run))
         self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
         self.assertIn('round 4 was past round 3 without progress: in-scope blockers went 2 -> 2', proc.stderr)
-        self.assertNotIn('driven', self.last_receipt(f))  # nothing recorded
+        self.assertNotIn('driven', self.last_receipt(f5))  # nothing recorded
 
     def test_review_pin_later_changes_on_head_blocks_earlier_approve_after_base_rewind(self) -> None:
         # Approve H at base A, then record CHANGES on H at base B, then rewind base back to A:
