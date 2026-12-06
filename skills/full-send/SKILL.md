@@ -167,6 +167,17 @@ When operating standalone (without `scripts/fullsend`)—or when completing a ru
 6. `gate record bugfix-test --test <path::name|name> [--base <branch>] -- <command...>` — optional: exempts an added bug-fix test from the feature test budget (`S` 1–3 rules: `1 journey + 1 test`; `M` 4–7: `1 + 2`; `L` 8+: `1 + 4`) by mechanically verifying that it **fails on base** (with only the test overlaid onto base production code) and **passes on head**. `gate check` fails when added journeys or non-bugfix tests exceed the budget.
 7. `gate record canary` — required on PRs touching `skills/full-send/driver/`, `skills/full-send/scripts/`, `skills/answer-key/`, or `skills/test-integrity/`. Runs the deterministic Tier 1 replay canary (`skills/full-send/scripts/replay-canary`: fixture repo + local bare remote + real `keytool.py`, `scan.py`, and `scripts/gate` + replayed model turns on recorded T3 capabilities, in both `standard` and `moving_base` variants) and requires both variants to reach `merge_recorded`.
 
+## Time-Boxed Runs
+
+`owner decision 2026-12-06`
+
+When the owner gives a full send a time limit, set recurring check-in timers at the start, without being asked:
+
+- A limit of 1 hour or less: a check-in every 15 minutes.
+- A limit over 1 hour: a check-in every 30 minutes.
+
+Each check-in gives the owner a short status: the run's stage, what is blocking, and whether it will make the limit. At the limit, give the final report whether or not the PR merged. Cancel the remaining timers when the work finishes early.
+
 ## Current Scope vs. Deferred Items
 
 `owner decision 2026-12-03: isolation and anti-tamper deferred`
