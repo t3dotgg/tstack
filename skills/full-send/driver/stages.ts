@@ -1287,6 +1287,13 @@ export async function repairOracleAuthorsForDisagreements(
     const ext = oracleExtFor(candidate.language);
     const tmpPath = join(params.oraclesDir, `oracle_${side}.repair-probe.${ext}`);
     writeFileAtomic(tmpPath, candidate.oracle_source, 0o600);
+    if (candidate.language !== existing.language) {
+      return {
+        ref: existing,
+        repaired: false,
+        protocolError: `Grade-time oracle repair for oracle_${side} changed language from '${existing.language}' to '${candidate.language}', which is forbidden after the key is locked.`,
+      };
+    }
     try {
       const check = await runJsonProtocolCommand({
         argv: [candidate.language, tmpPath],

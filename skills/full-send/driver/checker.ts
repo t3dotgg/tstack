@@ -1,7 +1,7 @@
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { basename, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { CHECKER_SCRATCH_DIR, verifyBriefIntegrity } from "./brief.ts";
+import { CHECKER_SCRATCH_DIR, formatCheckerScratchRuleLine, verifyBriefIntegrity } from "./brief.ts";
 import {
   CheckerForbiddenToolError,
   type CheckerForbiddenToolErrorInit,
@@ -2152,17 +2152,64 @@ export const OVERSIZED_BRIEF_PATH = ".git/fullsend-brief.md";
  * byte for byte, into the checker's own checkout and the launch message tells the checker to read it first, so
  * nothing in it (scan flags, diff context, claims) is ever truncated.
  */
+/**
+ * R-P25: allocate a checkout-local scratch folder (mode 0700) and exclude it from git status.
+ * Uses `.scratch` when free; if the checked-out commit already tracks a file or folder at `.scratch`,
+ * allocates a unique `.scratch-<random>` directory instead of failing with EEXIST.
+ */
+function allocateCheckerScratchDir(checkoutDir: string): string {
+  const excludePath = join(checkoutDir, ".git", "info", "exclude");
+  let scratchRel = CHECKER_SCRATCH_DIR;
+  try {
+    mkdirSync(join(checkoutDir, scratchRel), { mode: 0o700 });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") throw err;
+    const uniquePath = mkdtempSync(join(checkoutDir, `${CHECKER_SCRATCH_DIR}-`));
+    chmodSync(uniquePath, 0o700);
+    scratchRel = basename(uniquePath);
+  }
+  const existingExclude = existsSync(excludePath) ? readFileSync(excludePath, "utf8") : "";
+  const entry = `/${scratchRel}/`;
+  if (!existingExclude.split(/\r?\n/u).includes(entry)) {
+    appendFileSync(excludePath, `\n${entry}\n`);
+  }
+  return scratchRel;
+}
+
+/** Resolves the checkout's allocated scratch folder on resume, or allocates one if absent. */
+function resolveCheckerScratchDir(checkoutDir: string): string {
+  const excludePath = join(checkoutDir, ".git", "info", "exclude");
+  if (existsSync(excludePath)) {
+    const lines = readFileSync(excludePath, "utf8").split(/\r?\n/u).reverse();
+    for (const line of lines) {
+      const m = /^\/(\.scratch(?:-[^/]+)?)\/$/u.exec(line.trim());
+      if (m && existsSync(join(checkoutDir, m[1]!))) {
+        return m[1]!;
+      }
+    }
+  }
+  return allocateCheckerScratchDir(checkoutDir);
+}
+
 export function prepareCheckerLaunchMessage(params: {
   readonly briefText: string;
   readonly briefSha256: string;
   readonly checkoutDir: string;
+  readonly scratchDirRel?: string;
 }): string {
-  if (params.briefText.length <= INLINE_BRIEF_MAX_CHARS) return params.briefText;
-  writeFileSync(join(params.checkoutDir, OVERSIZED_BRIEF_PATH), params.briefText, { encoding: "utf8", mode: 0o600 });
+  const effectiveBriefText =
+    params.scratchDirRel && params.scratchDirRel !== CHECKER_SCRATCH_DIR
+      ? params.briefText.replaceAll(
+          formatCheckerScratchRuleLine(CHECKER_SCRATCH_DIR),
+          formatCheckerScratchRuleLine(params.scratchDirRel),
+        )
+      : params.briefText;
+  if (effectiveBriefText.length <= INLINE_BRIEF_MAX_CHARS) return effectiveBriefText;
+  writeFileSync(join(params.checkoutDir, OVERSIZED_BRIEF_PATH), effectiveBriefText, { encoding: "utf8", mode: 0o600 });
   return [
     "# Your brief is in a file",
     "",
-    `Your brief is ${params.briefText.length} characters, too large to send in this message, so the driver wrote it, complete and unabridged, to \`${OVERSIZED_BRIEF_PATH}\` under the root of this workspace (sha256 \`${params.briefSha256}\`).`,
+    `Your brief is ${effectiveBriefText.length} characters, too large to send in this message, so the driver wrote it, complete and unabridged, to \`${OVERSIZED_BRIEF_PATH}\` under the root of this workspace (sha256 \`${params.briefSha256}\`).`,
     "",
     "- Read that whole file before doing anything else. It is your complete and only brief: it starts with the verbatim user request and contains every item you must rule on.",
     "- Follow its instructions exactly, including the output it asks for. Do not answer from this message alone.",
@@ -2609,6 +2656,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
       }
     };
 
+    let scratchDirRel: string | undefined;
     try {
       if (!checkoutDir) {
         if (params.signal?.aborted) {
@@ -2617,8 +2665,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
         const checkout = createIsolatedCheckout(params.repoRoot, commitSha, workRoot);
         checkoutDir = checkout.checkoutDir;
         // R-P25: the checker's scratch space lives inside its own checkout, ignored by Git.
-        mkdirSync(join(checkoutDir, CHECKER_SCRATCH_DIR), { mode: 0o700 });
-        appendFileSync(join(checkoutDir, ".git", "info", "exclude"), `\n/${CHECKER_SCRATCH_DIR}/\n`);
+        scratchDirRel = allocateCheckerScratchDir(checkoutDir);
 
         // Journal checkout BEFORE project registration so a lost create reply can reconcile by workspaceRoot.
         appendNextCheckerJournal(journalPath, params.runId, "checker_prepared", clientRequestId, {
@@ -2786,6 +2833,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
                   briefText: verified.briefText,
                   briefSha256: brief.briefSha256,
                   checkoutDir,
+                  scratchDirRel: scratchDirRel ?? resolveCheckerScratchDir(checkoutDir),
                 }),
               },
               client.supportsBeforeForwardHook ? { onBeforeForward: persistDispatchBeforeForward } : undefined,

@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { extname, join } from "node:path";
 import { sha256Bytes, writeFileAtomic } from "./journal.ts";
 import {
   type CheckerRole,
@@ -149,7 +149,6 @@ export function writeRunnerProtocolFrame(runDir: string): string {
 export const SHARED_RUNNER_PROTOCOL_SNIPPET = [
   "Reference runner JSON I/O envelope (stdin -> stdout): the driver's canonical runner-protocol frame, given to the builder and to both oracle authors.",
   "Oracle authors: build your Python oracle on this frame and keep its lines as written: define `evaluate_case(layer, case_input)` above `main()` with your own logic.",
-  "Builder: write your runner in the product's own language or as a Node script, never in Python. The hidden oracles are Python programs on this frame; a Python runner is rejected before grading.",
   "The frame is shared, so its text never counts as copying; everything beyond it must be your own code.",
   "```python",
   RUNNER_PROTOCOL_FRAME_PY.trimEnd(),
@@ -455,6 +454,7 @@ export function buildLockedEntryPointBuilderSection(params: {
   readonly rules: ReadonlyArray<string>;
   readonly publicFixtures: ReadonlyArray<PublicFixtureCase>;
   readonly isTypeScriptRepo?: boolean;
+  readonly oracleFiles?: ReadonlyArray<string>;
 }): string {
   const lines = [
     "### Locked Test Entry Point & Runner Shim (Required)",
@@ -469,6 +469,24 @@ export function buildLockedEntryPointBuilderSection(params: {
     "- **Runner protocol:** your tracked shim reads `{\"cases\": [{\"layer\": \"...\", \"input\": ...}]}` on stdin and writes ONLY `{\"status\": \"ok\", \"results\": [{\"ok\": true, \"value\": ...}]}` to stdout (one result per case in order).",
     "- **Structured `grade_runner` output:** include `grade_runner: { \"runtime\": \"python3\"|\"bun\"|\"node\"|\"cargo\"|\"swift\", \"entry\": \"<repo-relative tracked path>\", \"args\": [...] }` in `t3_submit_output`. Supply ONLY `runtime`, `entry`, and extra `args` (use `[]` when no extra arguments are needed — do NOT repeat `runtime`, `\"run\"`, or `entry` in `args`; the driver composes the execution argv from `runtime` + `entry` + `args` without a shell).",
   ];
+  if (params.gradeMode === "oracle-grade") {
+    const exts = [...new Set((params.oracleFiles ?? []).map((f) => extname(f).toLowerCase()).filter(Boolean))];
+    const forbiddenNames: string[] = [];
+    if (exts.includes(".py") || exts.length === 0) forbiddenNames.push("Python (`.py` / `python3`)");
+    if (exts.some((e) => e === ".ts" || e === ".tsx" || e === ".mts" || e === ".cts")) {
+      forbiddenNames.push("Bun/TypeScript (`.ts` / `bun`)");
+    }
+    if (exts.some((e) => e === ".js" || e === ".mjs" || e === ".cjs")) {
+      forbiddenNames.push("JavaScript (`.js`/`.mjs` / `node`/`bun`)");
+    }
+    const fallbackSuggestion =
+      exts.length > 0 && !exts.includes(".py")
+        ? "the product's own language or Python (`.py`)"
+        : "the product's own language or as a Node script (`.mjs`)";
+    lines.push(
+      `- **Runner language rule (oracle-grade):** write your runner in ${fallbackSuggestion}, never in the hidden oracles' language (${forbiddenNames.join(" or ")}). A runner written in a hidden oracle's language or runtime is rejected before grading.`,
+    );
+  }
   if (params.isTypeScriptRepo) {
     lines.push(
       "- **TypeScript architecture rule:** place stdin/stdout I/O in a `.ts` file inside an allowed Node.js platform package (for example `packages/platform/<name>/src/grade-runner.ts`), never `.js` and never inside pure logic modules (`packages/contracts/` or `packages/features/`).",
@@ -556,10 +574,14 @@ function normalizeClaims(claims: string | ReadonlyArray<string> | undefined): st
     .join("\n");
 }
 
-/** R-P25: every checker's scratch folder, relative to its checkout root; listed in the checkout's `.git/info/exclude`. */
+/** R-P25: every checker's default scratch folder, relative to its checkout root; listed in the checkout's `.git/info/exclude`. */
 export const CHECKER_SCRATCH_DIR = ".scratch";
+/** R-P25: formats the checkout-local scratch rule for the actual allocated folder inside the checker's checkout. */
+export function formatCheckerScratchRuleLine(scratchDir: string = CHECKER_SCRATCH_DIR): string {
+  return `- Write scratch files only under the \`${scratchDir}/\` folder at the root of this workspace, never in /tmp or anywhere outside it: run \`export TMPDIR="$(git rev-parse --show-toplevel)/${scratchDir}"\` before any command that makes temporary files.`;
+}
 /** R-P25: a write outside the checkout can raise a provider approval prompt that stalls an unattended run. */
-const SCRATCH_RULE_LINE = `- Write scratch files only under the \`${CHECKER_SCRATCH_DIR}/\` folder at the root of this workspace, never in /tmp or anywhere outside it: run \`export TMPDIR="$(git rev-parse --show-toplevel)/${CHECKER_SCRATCH_DIR}"\` before any command that makes temporary files.`;
+const SCRATCH_RULE_LINE = formatCheckerScratchRuleLine(CHECKER_SCRATCH_DIR);
 
 function buildBriefSuffix(params: AssembleBriefParams): string {
   const sections: string[] = [];

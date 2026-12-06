@@ -161,6 +161,8 @@ export interface PipelineFixContext {
   readonly fixBuilder?: RoleLockConfig;
   /** The run's request, carried into a fresh fix_builder thread, which has no earlier context. */
   readonly requestPath?: string;
+  /** Saved owner clarifications from stop resumptions, carried into a fresh fix_builder thread. */
+  readonly ownerClarifications?: ReadonlyArray<string>;
 }
 
 export interface PipelineFixOutput {
@@ -838,6 +840,7 @@ export async function runDefaultT3Build(ctx: BuildContext): Promise<BuildOutput>
           rules: ctx.lockedKeySpec.rules,
           publicFixtures: ctx.lockedKeySpec.publicFixtures,
           isTypeScriptRepo: isTypeScriptStarterRepo(ctx.repoRoot, ctx.baseSha),
+          oracleFiles: ctx.lockedKeySpec.oracleFiles,
         }),
       );
     }
@@ -936,6 +939,7 @@ export async function runDefaultT3Fix(ctx: PipelineFixContext): Promise<Pipeline
           rules: ctx.lockedKeySpec.rules,
           publicFixtures: ctx.lockedKeySpec.publicFixtures,
           isTypeScriptRepo: isTypeScriptStarterRepo(ctx.repoRoot, ctx.baseSha),
+          oracleFiles: ctx.lockedKeySpec.oracleFiles,
         }),
       );
     }
@@ -1010,6 +1014,10 @@ function buildFreshFixThreadContext(ctx: PipelineFixContext): string[] {
   ];
   if (ctx.requestPath && existsSync(ctx.requestPath)) {
     lines.push("", "### The original request", "", readFileSync(ctx.requestPath, "utf8").trim());
+  }
+  const ownerSection = ctx.ownerClarifications ? buildOwnerClarificationsSection(ctx.ownerClarifications) : undefined;
+  if (ownerSection) {
+    lines.push("", ownerSection);
   }
   if (ctx.findings && ctx.findings.length > 0) {
     lines.push("", "### Every finding from this review round");
@@ -1936,6 +1944,7 @@ function buildPipelineContext(params: {
     // A fix_builder turn resumed after builder_no_output relaunches fresh rather than falling back to the builder's thread.
     const resumeThreadId = fixResumedFromBuilderNoOutput ? (fixBuilder ? undefined : builderThreadId) : p.existingPending?.threadId;
 
+    const ownerClarifications = current.stopResumptions.flatMap((r) => (r.answer ? [r.answer] : []));
     const fixed = await fixRunner({
       runId, stage: p.stage, attempt: p.attempt, repoRoot, baseSha, baseBranch: p.baseBranch, headSha: p.headSha,
       branch: p.branch, projectId: current.projectId, capabilities: preflight.capabilities, runtimeMode: "full-access",
@@ -1958,7 +1967,13 @@ function buildPipelineContext(params: {
       ...(p.failedRuleIds ? { failedRuleIds: p.failedRuleIds } : {}),
       ...(p.findings ? { findings: p.findings } : {}),
       ...(p.failingChecks ? { failingChecks: p.failingChecks } : {}),
-      ...(fixBuilder ? { fixBuilder, requestPath: runPaths.requestPath } : {}),
+      ...(fixBuilder
+        ? {
+            fixBuilder,
+            requestPath: runPaths.requestPath,
+            ...(ownerClarifications.length > 0 ? { ownerClarifications } : {}),
+          }
+        : {}),
       client, lock,
     });
 

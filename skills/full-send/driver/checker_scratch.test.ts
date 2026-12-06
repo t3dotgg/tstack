@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { commitFile } from "./test_helpers/pipeline_scenario.ts";
 import { withDocsHarness } from "./test_helpers/stages_scenario.ts";
 
 // R-P25 (Proof-8, fs-20261205-130239-ad7fabd3): key writer B wrote its generator draft to
@@ -22,6 +23,20 @@ describe("R-P25: checker scratch space stays inside its checkout", () => {
         expect(thread.runtimeMode).toBe("full-access");
         expect(thread.messages[0]).toContain("Write scratch files only under the `.scratch/` folder at the root of this workspace");
         expect(thread.messages[0]).toContain('export TMPDIR="$(git rev-parse --show-toplevel)/.scratch"');
+      }
+    });
+
+    // A repo that already tracks `.scratch` gets a unique checkout-local `.scratch-*` folder without EEXIST.
+    await withDocsHarness("rp25-tracked-scratch-collision", async (h) => {
+      const trackedScratchBase = commitFile(h.repoDir, ".scratch", "tracked file\n", "track .scratch file");
+      await h.runKey({ baseSha: trackedScratchBase, waitPollTimeoutMs: 25 });
+
+      const keyWriters = h.fake.launchedThreads.filter((t) => t.title.includes("key_writer"));
+      expect(keyWriters).toHaveLength(2);
+      for (const thread of keyWriters) {
+        expect(thread.runtimeMode).toBe("full-access");
+        expect(thread.messages[0]).toMatch(/Write scratch files only under the `\.scratch-[^`]+` folder at the root of this workspace/u);
+        expect(thread.messages[0]).toMatch(/export TMPDIR="\$\(git rev-parse --show-toplevel\)\/\.scratch-[^"]+"/u);
       }
     });
   });

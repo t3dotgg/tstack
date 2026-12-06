@@ -163,14 +163,16 @@ describe("fix_builder: review fix turns from round 2 on run on a stronger model"
     expect(brief2).toContain("Set x to the right value.");
     expect(brief2).toContain(MUST_STAY_FIXED);
     for (const id of ["R1B1", "R1B2"]) expect(brief2).toContain(`[${id}]`);
-    expect(brief2).toContain("[R2B1] (blocker, r2-b1) app.py:1: Round 2 blocker 1");
+    expect(brief2).toContain("### Every finding from this review round");
+    expect(brief2).toContain("- [R2B1] (blocker, r2-b1) app.py:1: Round 2 blocker 1");
+    expect(brief2).toContain("- [R2B2] (blocker, r2-b2) app.py:1: Round 2 blocker 2");
 
     const brief3 = launch3!.messages[0]!;
     expect(brief3).toContain("Set x to the right value.");
     expect(brief3).toContain(MUST_STAY_FIXED);
     for (const id of ["R1B1", "R1B2", "R2B1", "R2B2"]) expect(brief3).toContain(`[${id}]`);
     expect(brief3).toContain("### Every finding from this review round");
-    expect(brief3).toContain("[R3B1] (blocker, r3-b1) app.py:1: Round 3 blocker 1");
+    expect(brief3).toContain("- [R3B1] (blocker, r3-b1) app.py:1: Round 3 blocker 1");
 
     // The journal says which model ran each fix turn.
     expect(r.reviewFixStarts.map((e) => [e.attempt, e.fixRole, e.model])).toEqual([

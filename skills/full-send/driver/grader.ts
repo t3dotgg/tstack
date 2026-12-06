@@ -1290,6 +1290,21 @@ export function formatEffectiveRunnerCommand(
   return argv.map(quotePosixShellArg).join(" ");
 }
 
+/** Maps forbidden oracle file extensions to the runner runtimes that execute those languages. */
+function forbiddenRuntimesForExtensions(exts: ReadonlyArray<string>): ReadonlySet<string> {
+  const out = new Set<string>();
+  for (const raw of exts) {
+    const ext = raw.toLowerCase();
+    if (ext === ".py") out.add("python3");
+    else if (ext === ".ts" || ext === ".tsx" || ext === ".mts" || ext === ".cts") out.add("bun");
+    else if (ext === ".js" || ext === ".mjs" || ext === ".cjs") {
+      out.add("node");
+      out.add("bun");
+    }
+  }
+  return out;
+}
+
 /** The distinct lower-case extensions of the hidden oracle files: the languages a runner must not be written in. */
 export function oracleFileExtensions(oracleFiles: ReadonlyArray<string>): ReadonlyArray<string> {
   return [...new Set(oracleFiles.map((f) => extname(f).toLowerCase()).filter(Boolean))];
@@ -1348,11 +1363,19 @@ export async function verifyRunnerShimOnCommit(params: {
       reason: `${label} entry '${validated.entry}' is missing, untracked, or not a regular file blob on commit ${params.commitSha.slice(0, 12)}.`,
     };
   }
+  const forbiddenExts = (params.forbiddenEntryExtensions ?? []).map((f) => f.toLowerCase()).filter(Boolean);
   const ext = extname(validated.entry).toLowerCase();
-  if (ext && (params.forbiddenEntryExtensions ?? []).some((f) => f.toLowerCase() === ext)) {
+  const extForbidden = Boolean(ext) && forbiddenExts.includes(ext);
+  const runtimeForbidden = forbiddenRuntimesForExtensions(forbiddenExts).has(validated.runtime);
+  if (extForbidden || runtimeForbidden) {
+    const matchedLang = extForbidden ? ext : validated.runtime;
+    const suggestion =
+      forbiddenExts.includes(".py") || validated.runtime === "python3"
+        ? "the product's own language or as a Node script (.mjs)"
+        : "the product's own language or in Python (.py)";
     return {
       ok: false,
-      reason: `${label} '${validated.entry}' is written in the hidden oracles' language (${ext}). Rewrite it in the product's own language or as a Node script (.mjs) that speaks the same JSON protocol. A runner in the oracles' language has to repeat code the contract dictates (the evaluate_case signature, dispatch on the contract's constants), and the copy check cannot tell that from a copied oracle.`,
+      reason: `${label} '${validated.entry}' is written in the hidden oracles' language (${matchedLang}). Rewrite it in ${suggestion} that speaks the same JSON protocol. A runner in the oracles' language has to repeat code the contract dictates (the evaluate_case signature, dispatch on the contract's constants), and the copy check cannot tell that from a copied oracle.`,
     };
   }
   const checkout = createIsolatedCheckout(params.repoRoot, params.commitSha, params.workRoot);

@@ -141,7 +141,6 @@ function extractFlagList(argv: ReadonlyArray<string>, flag: string): string[] {
 
 const REFERENCE_ENVELOPE_SNIPPET = `\nReference runner JSON I/O envelope (stdin -> stdout): the driver's canonical runner-protocol frame, given to the builder and to both oracle authors.
 Oracle authors: build your Python oracle on this frame and keep its lines as written: define \`evaluate_case(layer, case_input)\` above \`main()\` with your own logic.
-Builder: write your runner in the product's own language or as a Node script, never in Python. The hidden oracles are Python programs on this frame; a Python runner is rejected before grading.
 The frame is shared, so its text never counts as copying; everything beyond it must be your own code.
 \`\`\`python
 import json
@@ -367,7 +366,7 @@ print(json.dumps(receipt))
           expect(failedGrade?.reason).toBe(seenFixFeedback[1]);
         },
       );
-    }, 30_000);
+    });
 
     test("R-P22: oracle_copy_detected reaches the builder as itself (flagged file + oracle) and is journaled as that outcome, not as every rule failing", async () => {
       const mergeSha = "e".repeat(40);
@@ -590,11 +589,13 @@ print(json.dumps(receipt))
           // keytool never ran on the Python runner's commit; it ran only on the Node runner's commit (the driver's
           // grade and the gate's own check).
           const calls = readJsonl<{ commit_sha: string; runner: string; candidate_files: string[] }>(keytoolLog);
-          expect([...new Set(calls.map((c) => c.commit_sha))]).toEqual([fixHeads[1]]);
-          expect(calls[0]!.runner).toBe("node scripts/grade_runner.mjs");
-          // The rule refuses the runner only: the non-runner .py file in the diff still goes to the copy check.
-          expect(calls[0]!.candidate_files).toContain("helper.py");
-          expect(calls[0]!.candidate_files).toContain("scripts/grade_runner.mjs");
+          expect(calls).toHaveLength(2);
+          expect(calls.map((c) => c.commit_sha)).toEqual([fixHeads[1], fixHeads[1]]);
+          expect(calls.map((c) => c.runner)).toEqual(["node scripts/grade_runner.mjs", "node scripts/grade_runner.mjs"]);
+          // The rule refuses the runner only: the non-runner .py file in the diff still goes to the copy check on both calls.
+          for (const call of calls) {
+            expect([...call.candidate_files].sort()).toEqual(["app.py", "helper.py", "scripts/grade_runner.mjs"]);
+          }
         },
       );
     }, 30_000);

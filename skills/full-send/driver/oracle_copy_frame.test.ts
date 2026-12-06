@@ -198,11 +198,16 @@ describe("R-P22 canonical runner-protocol frame", () => {
 
 // R-P22: the runner shims a real Proof-8b builder wrote for a Rust product. Its Python shim was flagged as a copy
 // of the Python oracles because both repeat code the contract dictates; its Node rewrite graded 204/204.
-const PROOF_8B_PY_SHIM = readFileSync(join(import.meta.dir, "fixtures", "rp22", "grade_runner.py"), "utf8");
-const PROOF_8B_MJS_SHIM = readFileSync(join(import.meta.dir, "fixtures", "rp22", "grade_runner.mjs"), "utf8");
+const PROOF_8B_PY_SHIM = readFileSync(join(import.meta.dir, "tests", "fixtures", "rp22", "grade_runner.py"), "utf8");
+const PROOF_8B_MJS_SHIM = readFileSync(join(import.meta.dir, "tests", "fixtures", "rp22", "grade_runner.mjs"), "utf8");
 
 describe("R-P22 runner language: never the oracles' language", () => {
-  const verifyShim = async (file: string, content: string, runtime: "python3" | "node") => {
+  const verifyShim = async (
+    file: string,
+    content: string,
+    runtime: "python3" | "node",
+    fixtures: ReadonlyArray<{ layer: string; rule: string; input: Record<string, unknown> }> = [],
+  ) => {
     const caseDir = mkdtempSync(join(tmpDir, "shim-lang-"));
     const repoRoot = join(caseDir, "repo");
     initGitRepo(repoRoot);
@@ -213,19 +218,38 @@ describe("R-P22 runner language: never the oracles' language", () => {
       workRoot: join(caseDir, "run", "shim-verify"),
       runDir: join(caseDir, "run"),
       runner: { runtime, entry: file, argv: [file] },
-      fixtures: [],
+      fixtures,
       timeoutMs: 20_000,
       forbiddenEntryExtensions: [".py"],
     });
   };
 
-  test("the real Proof-8b Python shim is refused as written in the oracles' language, while its Node rewrite is accepted", async () => {
+  test("the real Proof-8b Python shim and python3 runtime are refused before running, while Node runners execute cleanly", async () => {
     const pyRes = await verifyShim("grade_runner.py", PROOF_8B_PY_SHIM, "python3");
     expect(pyRes.ok).toBe(false);
     expect(pyRes.ok ? "" : pyRes.reason).toContain("'grade_runner.py' is written in the hidden oracles' language (.py)");
     expect(pyRes.ok ? "" : pyRes.reason).toContain("as a Node script (.mjs)");
 
-    const mjsRes = await verifyShim("grade_runner.mjs", PROOF_8B_MJS_SHIM, "node");
-    expect(mjsRes.ok ? "" : mjsRes.reason).not.toContain("oracles' language");
+    const noExtPyRes = await verifyShim("grade_runner", PROOF_8B_PY_SHIM, "python3");
+    expect(noExtPyRes.ok).toBe(false);
+    expect(noExtPyRes.ok ? "" : noExtPyRes.reason).toContain("'grade_runner' is written in the hidden oracles' language (python3)");
+
+    const workingMjs = [
+      'import { readFileSync } from "node:fs";',
+      'const payload = JSON.parse(readFileSync(0, "utf8"));',
+      'console.log(JSON.stringify({ status: "ok", results: payload.cases.map((c) => ({ ok: true, value: c.input.n * 2 })) }));',
+    ].join("\n");
+    const okMjsRes = await verifyShim("grade_runner.mjs", workingMjs, "node", [{ layer: "core", rule: "R1", input: { n: 4 } }]);
+    expect(okMjsRes).toEqual({
+      ok: true,
+      values: [8],
+      rawStdout: '{"status":"ok","results":[{"ok":true,"value":8}]}',
+    });
+
+    const proof8bMjsRes = await verifyShim("grade_runner.mjs", PROOF_8B_MJS_SHIM, "node");
+    expect(proof8bMjsRes).toEqual({
+      ok: false,
+      reason: "candidate runner shim (grade_runner.mjs) probe requires at least one public fixture.",
+    });
   });
 });
