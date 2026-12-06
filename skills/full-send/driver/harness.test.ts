@@ -2,9 +2,11 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { compareHarnessRuns, runHarnessOnCommit } from "./harness.ts";
 import { parseJournalFile } from "./journal.ts";
 import {
   approveReviewOut,
+  initGitRepo,
   noContractKeyOut,
   type PipelineScenario,
   withPipelineScenario,
@@ -131,4 +133,22 @@ describe("blind differential harness against base", () => {
       expect(resumed.reviewLoop?.rounds).toHaveLength(1);
     });
   }, 60_000);
+  test("every harness run starts from a fresh checkout, and a changed op is a difference that no allow entry masks", () => {
+    const repo = join(tmpDir, "fresh-checkout-repo");
+    const sha = initGitRepo(repo);
+    const runDir = join(tmpDir, "fresh-checkout-run");
+    const command = 'if [ -f state.db ]; then s=reused; else s=fresh; fi; touch state.db; printf \'{"seed":1,"step":0,"op":"open","obs":{"s":"%s"}}\\n\' "$s"';
+    const first = runHarnessOnCommit({ runDir, repoRoot: repo, sha, command, label: "base" });
+    const second = runHarnessOnCommit({ runDir, repoRoot: repo, sha, command, label: "base" });
+    expect(first.lines?.[0]?.obs).toEqual({ s: "fresh" });
+    expect(second.lines?.[0]?.obs).toEqual({ s: "fresh" });
+
+    const cmp = compareHarnessRuns(
+      [{ seed: 1, step: 0, op: "reset", obs: { v: 1 } }],
+      [{ seed: 1, step: 0, op: "delete", obs: { v: 2 } }],
+      [{ obs: "v", when_op: ["reset", "delete"] }],
+    );
+    expect(cmp.diffCount).toBe(1);
+    expect(cmp.signatures.map((x) => x.signature)).toEqual(["reset -> <op>"]);
+  });
 });

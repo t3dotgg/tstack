@@ -459,7 +459,8 @@ export const CORE_REDUCERS: EventReducerTable<CoreEventType> = {
     ctx.runStopped = undefined;
     ctx.stopped = undefined;
 
-    if (entry.stage === "key" && !isTransientStopReason(stopReason)) {
+    // A harness stop happens after the key is settled; resuming it rewrites only the harness.
+    if (entry.stage === "key" && !isTransientStopReason(stopReason) && !stopReason.startsWith("harness_")) {
       ctx.keyStage = undefined;
       ctx.completedStages.delete("key");
     }
