@@ -219,15 +219,13 @@ describe("R-P22 runner language: never the oracles' language", () => {
     });
   };
 
-  test("the real Proof-8b Python shim is refused as written in the oracles' language, before it is run", async () => {
-    const res = await verifyShim("grade_runner.py", PROOF_8B_PY_SHIM, "python3");
-    expect(res.ok).toBe(false);
-    expect(res.ok ? "" : res.reason).toContain("'grade_runner.py' is written in the hidden oracles' language (.py)");
-    expect(res.ok ? "" : res.reason).toContain("as a Node script (.mjs)");
-  });
+  test("the real Proof-8b Python shim is refused as written in the oracles' language, while its Node rewrite is accepted", async () => {
+    const pyRes = await verifyShim("grade_runner.py", PROOF_8B_PY_SHIM, "python3");
+    expect(pyRes.ok).toBe(false);
+    expect(pyRes.ok ? "" : pyRes.reason).toContain("'grade_runner.py' is written in the hidden oracles' language (.py)");
+    expect(pyRes.ok ? "" : pyRes.reason).toContain("as a Node script (.mjs)");
 
-  test("the real Proof-8b Node rewrite of that shim is not refused for its language", async () => {
-    const res = await verifyShim("grade_runner.mjs", PROOF_8B_MJS_SHIM, "node");
-    expect(res.ok ? "" : res.reason).not.toContain("oracles' language");
+    const mjsRes = await verifyShim("grade_runner.mjs", PROOF_8B_MJS_SHIM, "node");
+    expect(mjsRes.ok ? "" : mjsRes.reason).not.toContain("oracles' language");
   });
 });
