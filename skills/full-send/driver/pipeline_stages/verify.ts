@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { assembleBrief, buildOwnerClarificationsSection, writeRunnerProtocolFrame, writeSharedContractBrief } from "../brief.ts";
 import { runChecker } from "../checker.ts";
+import { checkHarnessOnHead, harnessEnabled } from "../harness.ts";
 import { type CheckLoopHost, type CheckRunOutcome, defineVerificationCheck, runVerificationCheck } from "../check_loop.ts";
 import { assertCommitLockedGradeResult, describeOracleCopyDetected, describePublicFixtureMismatches, formatEffectiveRunnerCommand, GradeOracleDisagreementError, type Grader, type GradeRequest, type GradeResult, KeytoolGrader, mergeRawCasesWithPython, type OracleDisagreementReport, type OracleSpec, oracleFileExtensions, verifyRunnerShimOnCommit } from "../grader.ts";
 import { applyCategoryGeneralRulePolicy, computeCategoryStateBeforeSeq, type IntegrityRunRecord, parseJournalFile, replayJournal, sha256Bytes } from "../journal.ts";
@@ -1129,6 +1130,29 @@ export async function runVerificationCycle(
       }
     }
     if (restarted) continue;
+
+    // Differential harness against base: last check on every head before review; never spends a review round.
+    if (harnessEnabled(opts.differentialHarness, env)) {
+      const harnessHead = headSha;
+      const harness = await inStage("harness", async () =>
+        checkHarnessOnHead({
+          runId, runDir: runPaths.runDir, journalPath: runPaths.journalPath, repoRoot, baseSha, headSha: harnessHead,
+          state: replayJournal(runPaths.journalPath).state, env,
+          append: (payload) => append("harness_recorded", "harness", `${runId}:harness:${payload.attempt}`, payload),
+        }),
+      );
+      if (harness.kind === "limit") {
+        return stopCycle("harness", "harness_regressions_unresolved", harness.question, { headSha });
+      }
+      if (harness.kind === "fix") {
+        const fixed = await inStage("harness", () =>
+          executeDurableFix({ stage: "harness", attempt: harness.attempt, headSha: harnessHead, branch, baseBranch, feedback: harness.feedback }),
+        );
+        headSha = fixed.newHeadSha;
+        if (fixed.claims) claims = fixed.claims;
+        continue;
+      }
+    }
 
     return { ok: true, headSha, claims };
   }

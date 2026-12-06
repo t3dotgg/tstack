@@ -936,6 +936,21 @@ describe("Step 2: codec, typed journal events, and split reducer", () => {
           violations: [],
         },
       });
+      // The differential harness events likewise follow the golden fixture.
+      append(jp, {
+        runId,
+        type: "harness_decided",
+        stage: "key",
+        transitionId: `${runId}:key:harness-decided`,
+        payload: { status: "provided", command: "sh run.sh", allowed: [{ obs: "v", when_op: ["set"] }], reason: "seeded scenarios" },
+      });
+      append(jp, {
+        runId,
+        type: "harness_recorded",
+        stage: "harness",
+        transitionId: `${runId}:harness:1`,
+        payload: { attempt: 1, headSha: head2, baseSha, status: "passed", diffCount: 0, maskedCount: 0, signatures: [] },
+      });
       const parsedWithFixE = parseJournalFile(jp);
       expect(new Set(parsedWithFixE.entries.map((e) => e.type)).size).toBe(JOURNAL_EVENT_TYPES.length);
       expect(parsed.entries.length).toBe(expectedFixture.eventCount);

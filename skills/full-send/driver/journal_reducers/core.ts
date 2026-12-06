@@ -50,7 +50,7 @@ export type CoreEventType =
   | "stop_resumed"
   | "run_completed";
 
-const FIXABLE_STAGES = ["proof", "grade", "sweep", "integrity", "review", "ci_wait", "merge"] as const;
+const FIXABLE_STAGES = ["proof", "grade", "sweep", "integrity", "harness", "review", "ci_wait", "merge"] as const;
 
 function recordTokenWarnings(ctx: Parameters<EventReducerTable<CoreEventType>["token_warning_recorded"]>[0], p: Readonly<Record<string, unknown>>): void {
   let addedAny = false;
