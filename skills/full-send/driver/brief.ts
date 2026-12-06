@@ -167,6 +167,7 @@ export function buildKeyOraclePhaseInstructions(params: {
   readonly rules: ReadonlyArray<string>;
   readonly publicFixtures: ReadonlyArray<PublicFixtureCase>;
   readonly generatorOnly?: boolean;
+  readonly requirePythonOracle?: boolean;
 }): string {
   const lines = [
     "### Phase 4b: Executable Oracle & Seeded Input Generator",
@@ -182,7 +183,9 @@ export function buildKeyOraclePhaseInstructions(params: {
     "```",
     "",
     "Protocol requirements:",
-    "- Choose `language: \"python3\"` (preferred, stdlib only) or `\"bun\"`.",
+    params.requirePythonOracle
+      ? '- Choose `language: "python3"` (stdlib only; required on TypeScript repos so the builder\'s `.ts` runner never collides with the hidden oracles\' language).'
+      : '- Choose `language: "python3"` (preferred, stdlib only) or `"bun"`.',
     params.generatorOnly || params.gradeMode === "old-code-grade"
       ? "- For `old-code-grade`, set `oracle_source: \"\"` (the base commit IS the oracle) and return only a complete deterministic seeded generator in `input_gen_source`."
       : "- `oracle_source` MUST be a self-contained executable script (no external network/packages) that reads JSON `{\"cases\": [{\"layer\": ..., \"input\": { ... }}]}` from stdin (where each `input` is a JSON object) and writes JSON `{\"status\": \"ok\", \"results\": [{\"ok\": true, \"value\": ...}]}` to stdout with one result per case in exact order, implementing the locked entry point behavior strictly from the verbatim user request.",
@@ -200,6 +203,7 @@ export function buildOracleProtocolRepairInstructions(params: {
   readonly rules: ReadonlyArray<string>;
   readonly publicFixtures: ReadonlyArray<PublicFixtureCase>;
   readonly generatorOnly?: boolean;
+  readonly requirePythonOracle?: boolean;
   readonly failureReason: string;
 }): string {
   const lines = [
@@ -209,6 +213,7 @@ export function buildOracleProtocolRepairInstructions(params: {
       rules: params.rules,
       publicFixtures: params.publicFixtures,
       generatorOnly: params.generatorOnly,
+      requirePythonOracle: params.requirePythonOracle,
     }),
     "",
     "### Protocol Validation Failure (Repair Required — Single Retry)",
@@ -279,6 +284,7 @@ export function buildOracleDisagreementRepairInstructions(params: {
   readonly publicFixtures: ReadonlyArray<PublicFixtureCase>;
   readonly cases: ReadonlyArray<IsolatedOracleAuthorCase>;
   readonly preferredLanguage?: OracleLanguage;
+  readonly preserveExistingLanguage?: boolean;
 }): string {
   const lines = [
     buildKeyOraclePhaseInstructions({
@@ -287,6 +293,7 @@ export function buildOracleDisagreementRepairInstructions(params: {
       rules: params.rules,
       publicFixtures: params.publicFixtures,
       generatorOnly: false,
+      requirePythonOracle: params.preserveExistingLanguage && params.preferredLanguage === "python3",
     }),
     "",
     "### Independent Oracle Cross-Check Repair (Single Retry)",
@@ -296,7 +303,11 @@ export function buildOracleDisagreementRepairInstructions(params: {
     "Re-check each case carefully against the verbatim user request above and the base repository.",
     "Fix any bug or oversight in your oracle implementation. If you are certain your reading of the verbatim request is right for a case, keep it.",
     ...(params.preferredLanguage
-      ? [`- Keep \`language: "${params.preferredLanguage}"\` if possible.`]
+      ? [
+          params.preserveExistingLanguage
+            ? `- You MUST keep \`language: "${params.preferredLanguage}"\` (the oracle language is locked after key lock).`
+            : `- Keep \`language: "${params.preferredLanguage}"\` if possible.`,
+        ]
       : []),
     "- Return your complete updated `{ \"language\", \"oracle_source\", \"input_gen_source\", \"reason\" }` via `t3_submit_output`.",
     "",

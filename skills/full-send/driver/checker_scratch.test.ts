@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { readdirSync, statSync } from "node:fs";
+import { join } from "node:path";
 import { commitFile } from "./test_helpers/pipeline_scenario.ts";
 import { withDocsHarness } from "./test_helpers/stages_scenario.ts";
 
@@ -26,17 +28,36 @@ describe("R-P25: checker scratch space stays inside its checkout", () => {
       }
     });
 
-    // A repo that already tracks `.scratch` gets a unique checkout-local `.scratch-*` folder without EEXIST.
+    // A repo that already tracks `.scratch` gets a unique checkout-local `.scratch-*` folder without EEXIST,
+    // and both the brief folder and TMPDIR point to that exact created directory.
     await withDocsHarness("rp25-tracked-scratch-collision", async (h) => {
       const trackedScratchBase = commitFile(h.repoDir, ".scratch", "tracked file\n", "track .scratch file");
+      const capturedScratchByTitle = new Map<string, string>();
+      h.fake.setOutputHandler((args) => {
+        const title = String(args.title ?? "");
+        const projectId = String(args.projectId ?? "");
+        const workspaceRoot = h.fake.projects.get(projectId)?.workspaceRoot ?? "";
+        if (title.includes("key_writer") && workspaceRoot) {
+          const fallbackDirs = readdirSync(workspaceRoot).filter(
+            (name) => name.startsWith(".scratch-") && statSync(join(workspaceRoot, name)).isDirectory(),
+          );
+          expect(fallbackDirs).toHaveLength(1);
+          capturedScratchByTitle.set(title, fallbackDirs[0]!);
+        }
+        return { status: "no_contract", oracle_command: null, grade_mode: null, entry_point: null, rules: [], public_fixtures: [], base_runner: null, reason: "Docs only." };
+      });
+
       await h.runKey({ baseSha: trackedScratchBase, waitPollTimeoutMs: 25 });
 
       const keyWriters = h.fake.launchedThreads.filter((t) => t.title.includes("key_writer"));
       expect(keyWriters).toHaveLength(2);
       for (const thread of keyWriters) {
         expect(thread.runtimeMode).toBe("full-access");
-        expect(thread.messages[0]).toMatch(/Write scratch files only under the `\.scratch-[^`]+` folder at the root of this workspace/u);
-        expect(thread.messages[0]).toMatch(/export TMPDIR="\$\(git rev-parse --show-toplevel\)\/\.scratch-[^"]+"/u);
+        const exactDir = capturedScratchByTitle.get(thread.title);
+        expect(exactDir).toBeDefined();
+        expect(thread.messages[0]).toContain(
+          `Write scratch files only under the \`${exactDir}/\` folder at the root of this workspace, never in /tmp or anywhere outside it: run \`export TMPDIR="$(git rev-parse --show-toplevel)/${exactDir}"\` before any command that makes temporary files.`,
+        );
       }
     });
   });

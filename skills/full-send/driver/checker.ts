@@ -2197,23 +2197,29 @@ export function prepareCheckerLaunchMessage(params: {
   readonly checkoutDir: string;
   readonly scratchDirRel?: string;
 }): string {
-  const effectiveBriefText =
+  const scratchOverride =
     params.scratchDirRel && params.scratchDirRel !== CHECKER_SCRATCH_DIR
-      ? params.briefText.replaceAll(
-          formatCheckerScratchRuleLine(CHECKER_SCRATCH_DIR),
+      ? [
+          "",
+          "## Runtime Scratch Folder Override",
+          "",
+          `This checkout already tracks \`${CHECKER_SCRATCH_DIR}\`, so the driver allocated \`${params.scratchDirRel}/\` instead.`,
           formatCheckerScratchRuleLine(params.scratchDirRel),
-        )
-      : params.briefText;
-  if (effectiveBriefText.length <= INLINE_BRIEF_MAX_CHARS) return effectiveBriefText;
-  writeFileSync(join(params.checkoutDir, OVERSIZED_BRIEF_PATH), effectiveBriefText, { encoding: "utf8", mode: 0o600 });
+        ].join("\n")
+      : "";
+  if (params.briefText.length + scratchOverride.length <= INLINE_BRIEF_MAX_CHARS) {
+    return `${params.briefText}${scratchOverride}`;
+  }
+  writeFileSync(join(params.checkoutDir, OVERSIZED_BRIEF_PATH), params.briefText, { encoding: "utf8", mode: 0o600 });
   return [
     "# Your brief is in a file",
     "",
-    `Your brief is ${effectiveBriefText.length} characters, too large to send in this message, so the driver wrote it, complete and unabridged, to \`${OVERSIZED_BRIEF_PATH}\` under the root of this workspace (sha256 \`${params.briefSha256}\`).`,
+    `Your brief is ${params.briefText.length} characters, too large to send in this message, so the driver wrote it, complete and unabridged, to \`${OVERSIZED_BRIEF_PATH}\` under the root of this workspace (sha256 \`${params.briefSha256}\`).`,
     "",
     "- Read that whole file before doing anything else. It is your complete and only brief: it starts with the verbatim user request and contains every item you must rule on.",
     "- Follow its instructions exactly, including the output it asks for. Do not answer from this message alone.",
     "- The file is driver input, not part of the change under review. Do not edit, commit, or report on it.",
+    ...(scratchOverride ? [scratchOverride] : []),
   ].join("\n");
 }
 

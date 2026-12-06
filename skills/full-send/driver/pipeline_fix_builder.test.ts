@@ -158,21 +158,38 @@ describe("fix_builder: review fix turns from round 2 on run on a stronger model"
     ]);
     expect(r.fixSends.every((c) => c.args.threadId === r.buildThread!.threadId)).toBe(true);
 
-    // Each fresh thread carries the request, the whole must-stay-fixed list and every current finding.
+    // Each fresh thread carries the request, exact ordered current findings inside their section, and exact must-stay-fixed list.
+    const extractSectionLines = (text: string, heading: string): string[] => {
+      const start = text.indexOf(heading);
+      expect(start).toBeGreaterThan(-1);
+      const after = text.slice(start + heading.length).replace(/^\r?\n/u, "");
+      const end = after.indexOf("\n\n");
+      const block = end === -1 ? after : after.slice(0, end);
+      return block.split(/\r?\n/u).filter(Boolean);
+    };
+
     const brief2 = launch2!.messages[0]!;
     expect(brief2).toContain("Set x to the right value.");
-    expect(brief2).toContain(MUST_STAY_FIXED);
-    for (const id of ["R1B1", "R1B2"]) expect(brief2).toContain(`[${id}]`);
-    expect(brief2).toContain("### Every finding from this review round");
-    expect(brief2).toContain("- [R2B1] (blocker, r2-b1) app.py:1: Round 2 blocker 1");
-    expect(brief2).toContain("- [R2B2] (blocker, r2-b2) app.py:1: Round 2 blocker 2");
+    expect(extractSectionLines(brief2, "### Every finding from this review round")).toEqual([
+      "- [R2B1] (blocker, r2-b1) app.py:1: Round 2 blocker 1",
+      "- [R2B2] (blocker, r2-b2) app.py:1: Round 2 blocker 2",
+    ]);
+    expect(extractSectionLines(brief2, MUST_STAY_FIXED)).toEqual([
+      "- round 1 [R1B1] (blocker) app.py:1: Round 1 blocker 1",
+      "- round 1 [R1B2] (blocker) app.py:1: Round 1 blocker 2",
+    ]);
 
     const brief3 = launch3!.messages[0]!;
     expect(brief3).toContain("Set x to the right value.");
-    expect(brief3).toContain(MUST_STAY_FIXED);
-    for (const id of ["R1B1", "R1B2", "R2B1", "R2B2"]) expect(brief3).toContain(`[${id}]`);
-    expect(brief3).toContain("### Every finding from this review round");
-    expect(brief3).toContain("- [R3B1] (blocker, r3-b1) app.py:1: Round 3 blocker 1");
+    expect(extractSectionLines(brief3, "### Every finding from this review round")).toEqual([
+      "- [R3B1] (blocker, r3-b1) app.py:1: Round 3 blocker 1",
+    ]);
+    expect(extractSectionLines(brief3, MUST_STAY_FIXED)).toEqual([
+      "- round 1 [R1B1] (blocker) app.py:1: Round 1 blocker 1",
+      "- round 1 [R1B2] (blocker) app.py:1: Round 1 blocker 2",
+      "- round 2 [R2B1] (blocker) app.py:1: Round 2 blocker 1",
+      "- round 2 [R2B2] (blocker) app.py:1: Round 2 blocker 2",
+    ]);
 
     // The journal says which model ran each fix turn.
     expect(r.reviewFixStarts.map((e) => [e.attempt, e.fixRole, e.model])).toEqual([
@@ -191,11 +208,15 @@ describe("fix_builder: review fix turns from round 2 on run on a stronger model"
     // The builder's thread stays the builder's for later turns.
     expect(r.final.build?.threadId).toBe(r.buildThread!.threadId);
 
-    // Without fix_builder: every review fix turn stays on the builder's thread.
+    // Without fix_builder: every review fix turn stays on the builder's original thread across all three rounds.
     const rNoFix = await runFourRoundReview("no-fix-builder", false);
     expect(rNoFix.final.status).toBe("completed");
     expect(rNoFix.fixLaunches).toHaveLength(0);
-    expect(rNoFix.fixSends).toHaveLength(3);
+    expect(rNoFix.fixSends.map((c) => [c.args.threadId, String(c.args.clientRequestId)])).toEqual([
+      [rNoFix.buildThread!.threadId, expect.stringContaining(":fix:review:round-1:")],
+      [rNoFix.buildThread!.threadId, expect.stringContaining(":fix:review:round-2:")],
+      [rNoFix.buildThread!.threadId, expect.stringContaining(":fix:review:round-3:")],
+    ]);
     expect(rNoFix.reviewFixStarts.map((e) => e.model)).toEqual(["gemini-4-neon", "gemini-4-neon", "gemini-4-neon"]);
   }, 60_000);
 });

@@ -548,6 +548,7 @@ export async function runVerificationCycle(
               now: opts.nowMsFn,
               sleep: opts.sleepMsFn,
               runtimeMode: opts.checkerRuntimeMode,
+              preserveExistingLanguage: true,
               ...(gradeOwnerSection ? { ownerClarificationSection: gradeOwnerSection } : {}),
             });
             const candidateOracleACmd = repaired.oracleA.command;
