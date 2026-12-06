@@ -577,6 +577,7 @@ describe("stall detection, approval backstop & wait_timeout auto re-wait", () =>
       expect(stallWaits.filter((c) => !splitThreadIds.has(String(c.args.threadId)))).toHaveLength(5);
       for (const writer of ["key_writer_a", "key_writer_b"]) {
         const thread = splitThreads.find((t) => t.title.includes(writer));
+        expect(thread).toBeDefined();
         expect(stallWaits.filter((c) => c.args.threadId === thread?.threadId).map((c) => c.args.runId)).toEqual([thread?.runId]);
       }
 
