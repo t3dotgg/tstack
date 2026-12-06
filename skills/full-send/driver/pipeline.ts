@@ -15,7 +15,7 @@ import {
   replayJournal, type ReplayedRunState, resolveRunPaths, resolveStateDir, type RunStoppedPayload, sha256Bytes,
   type SweepConfigRecord, writeFileAtomic, writeWorkerMeta,
 } from "./journal.ts";
-import type { BuildCompletedPayload, FixTurnRole, ProofRecordedPayload, SweepRecordedPayload } from "./journal_events.ts";
+import type { BuildCompletedPayload, FixableStage, FixTurnRole, ProofRecordedPayload, SweepRecordedPayload } from "./journal_events.ts";
 import { DEFAULT_REVIEWER_MAX_ROUNDS, defaultLockPath, type LockFile, matchesPinnedLockDigest, readLockFileRaw, type RoleLockConfig } from "./lock.ts";
 import { ciMergeStage, reportStage } from "./pipeline_stages/ci_merge.ts";
 import {
@@ -127,7 +127,7 @@ export type BuildRunner = (ctx: BuildContext) => Promise<BuildOutput> | BuildOut
 
 export interface PipelineFixContext {
   readonly runId: string;
-  readonly stage: "proof" | "grade" | "sweep" | "integrity" | "review" | "ci_wait" | "merge";
+  readonly stage: FixableStage;
   readonly attempt: number;
   readonly repoRoot: string;
   readonly baseSha: string;
@@ -386,6 +386,8 @@ export interface PipelineOptions extends DriverOptions {
   readonly checkerWallTimeoutMs?: number;
   readonly onCheckpoint?: (point: PipelineCheckpoint) => Promise<void> | void;
   readonly oracleCrossCheckSeeds?: number;
+  /** Blind differential harness against base (harness.ts); unset reads FULLSEND_DIFFERENTIAL_HARNESS=1. */
+  readonly differentialHarness?: boolean;
 }
 
 export const BUILD_OUTPUT_SCHEMA: Record<string, unknown> = {

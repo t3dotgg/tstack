@@ -13,4 +13,7 @@ else
   exit 127
 fi
 
+# The blind differential harness against base runs by default; FULLSEND_DIFFERENTIAL_HARNESS=0 turns it off.
+export FULLSEND_DIFFERENTIAL_HARNESS="${FULLSEND_DIFFERENTIAL_HARNESS:-1}"
+
 exec "$BUN_BIN" "$DRIVER_ENTRY" "$@"

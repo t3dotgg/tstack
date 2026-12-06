@@ -165,6 +165,18 @@ if __name__ == "__main__":
 `;
 
 // R-P22: the oracles are Python, so the runner is a Node script that calls the Python product.
+const CANARY_HARNESS_PY = `import json
+import random
+from calc import compute
+
+for seed in range(1, 21):
+    r = random.Random(seed)
+    for step in range(5):
+        op = r.choice(["add", "sub"])
+        a, b = r.randint(-9, 9), r.randint(-9, 9)
+        print(json.dumps({"seed": seed, "step": step, "op": op, "obs": {"result": compute(op, a, b)}}))
+`;
+
 const CANDIDATE_RUNNER_MJS = `import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 
@@ -482,6 +494,19 @@ export async function runCanaryVariant(
       const title = String(args.title ?? "");
       const message = String(args.message ?? "");
 
+      if (title.includes("-harness-write-")) {
+        return {
+          harness: "provided",
+          command: 'PYTHONPATH=. python3 "$HARNESS_DIR/run.py"',
+          files: [{ path: "run.py", content: CANARY_HARNESS_PY }],
+          allowed: [],
+          reason: "seeded add/sub scenarios through compute(); the request adds mul and changes nothing on base",
+        };
+      }
+      if (title.includes("-harness-review-")) {
+        return { allowed: [], reason: "add and sub must behave as on base" };
+      }
+
       if (title.includes("key_writer_a") || title.includes("key_writer_b")) {
         if (message.includes("Phase 4b: Executable Oracle")) {
           const isA = title.includes("key_writer_a");
@@ -659,6 +684,8 @@ export async function runCanaryVariant(
       "proof_recorded",
       "grade_recorded",
       "integrity_recorded",
+      "harness_decided",
+      "harness_recorded",
       "review_round_completed",
       "pr_recorded",
       "gate_receipts_recorded",
@@ -672,6 +699,12 @@ export async function runCanaryVariant(
     }
     if (replayed.state.status !== "completed" || !replayed.state.merge?.mergeCommitSha) {
       throw new Error(`Replay canary (${variant}) did not complete cleanly with merge_recorded.`);
+    }
+    const harnessStatuses = replayed.entries
+      .filter((e) => e.type === "harness_recorded")
+      .map((e) => (e.payload as { readonly status?: string }).status);
+    if (harnessStatuses.length === 0 || harnessStatuses.some((st) => st !== "passed")) {
+      throw new Error(`Replay canary (${variant}) expected every differential harness run to pass, got [${harnessStatuses.join(",")}].`);
     }
     if (scannedFlagCount < 1) {
       throw new Error(`Replay canary (${variant}) expected real scan.py to flag test_calc.py (>=1 flag), got 0.`);

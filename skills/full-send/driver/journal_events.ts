@@ -19,6 +19,7 @@ import type {
   ReviewerFinding,
   RunnerDescriptor,
 } from "./schemas.ts";
+import type { HarnessDecidedPayload, HarnessRecordedPayload } from "./harness.ts";
 import type { ModelSelection } from "./t3.ts";
 
 export const PIPELINE_STAGES = [
@@ -39,7 +40,7 @@ export const PIPELINE_STAGES = [
   "report",
 ] as const;
 
-export const JOURNAL_STAGES = [...PIPELINE_STAGES, "checker", "arbiter", "fix"] as const;
+export const JOURNAL_STAGES = [...PIPELINE_STAGES, "checker", "arbiter", "fix", "harness"] as const;
 
 export type JournalStage = (typeof JOURNAL_STAGES)[number];
 export type PipelineMode = "full";
@@ -75,6 +76,8 @@ export const JOURNAL_EVENT_TYPES = [
   "grade_recorded",
   "sweep_recorded",
   "integrity_recorded",
+  "harness_decided",
+  "harness_recorded",
   "pending_fix_started",
   "pending_fix_progress",
   "pending_fix_completed",
@@ -121,7 +124,7 @@ export type CheckerJournalEventType =
   | "checker_cleaned_up"
   | "checker_cleanup_deferred";
 
-export type FixableStage = "proof" | "grade" | "sweep" | "integrity" | "review" | "ci_wait" | "merge";
+export type FixableStage = "proof" | "grade" | "sweep" | "integrity" | "harness" | "review" | "ci_wait" | "merge";
 
 export type KeyStageDecision =
   | "skipped_no_contract"
@@ -1195,6 +1198,8 @@ export interface JournalEventPayloadMap {
   readonly grade_recorded: GradeRecordedPayload;
   readonly sweep_recorded: SweepRecordedPayload;
   readonly integrity_recorded: IntegrityRecordedPayload;
+  readonly harness_decided: HarnessDecidedPayload;
+  readonly harness_recorded: HarnessRecordedPayload;
   readonly pending_fix_started: PendingFixStartedPayload;
   readonly pending_fix_progress: PendingFixProgressPayload;
   readonly pending_fix_completed: PendingFixCompletedPayload;
