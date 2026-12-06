@@ -24,6 +24,7 @@ import {
   resolveStateDir,
   type RunPaths,
   type RunStatus,
+  type SplitParentRecord,
   type SweepConfigRecord,
 } from "./journal.ts";
 import { defaultLockPath } from "./lock.ts";
@@ -53,6 +54,8 @@ export interface InitializeRunOptions {
   readonly proofCommands?: ReadonlyArray<string>;
   readonly sweepConfig?: SweepConfigRecord;
   readonly env?: Record<string, string | undefined>;
+  /** The split stage's child run for one part of a parent run. */
+  readonly splitParent?: SplitParentRecord;
 }
 
 export interface InitializedRun {
@@ -163,6 +166,7 @@ export function initializeRun(opts: InitializeRunOptions): InitializedRun {
       requestPath: captured.requestPath,
       requestSha256: captured.requestSha256,
       requestBytesLength: captured.bytesLength,
+      ...(opts.splitParent ? { splitParent: opts.splitParent } : {}),
     },
   };
   appendJournalEntry(runPaths.journalPath, entry);

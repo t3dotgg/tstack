@@ -70,7 +70,7 @@ export interface AssembleBriefParams {
   readonly builderClaims?: string | ReadonlyArray<string>;
   readonly extraInstructions?: string;
   readonly keyArbitration?: boolean;
-  readonly keyPhase?: "spec" | "oracle";
+  readonly keyPhase?: "spec" | "oracle" | "split";
 }
 
 export interface AssembledBrief {
@@ -607,7 +607,7 @@ function buildBriefSuffix(params: AssembleBriefParams): string {
       "Instructions:",
       "- Judge solely from the verbatim user request above and the repository at the base commit.",
     ];
-    if (isKeyWriter(params.role) && params.keyPhase !== "oracle") {
+    if (isKeyWriter(params.role) && (params.keyPhase ?? "spec") === "spec") {
       lines.push(
         ...CONTRACT_VS_NO_CONTRACT_RULE_LINES,
         "- When `status: \"contract\"`, define a concrete `entry_point` (`kind`, `name`, `signature`, `input_schema`, `output_schema`), select `grade_mode` (`\"oracle-grade\"` for new features or when base has no callable entry point; `\"old-code-grade\"` for ports/regressions with a callable `base_runner` on the base commit), list non-empty rule IDs in `rules`, provide non-empty `public_fixtures` (`{ layer, rule, input_json }` where `input_json` encodes a JSON object as required by `keytool.py`), and set `oracle_command: null` (Phase 4b will author executable oracles against the locked entry point).",

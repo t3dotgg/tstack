@@ -50,6 +50,8 @@ import {
   type ReviewRoundRecord,
   type RunStatus,
   type RunStoppedRecord,
+  type SplitParentRecord,
+  type SplitStateRecord,
   type StageStopRecord,
   type StopResumedRecord,
   type SweepConfigRecord,
@@ -159,6 +161,8 @@ export interface ReducerContext {
   readonly generalRuleCategories: Set<string>;
   readonly downgradedFindings: DowngradedFindingRecord[];
   bumpCategoryCount(rawCategory: unknown): void;
+  splitParent?: SplitParentRecord;
+  split?: SplitStateRecord;
 }
 
 export function createReducerContext(first: JournalEntry): ReducerContext {
@@ -331,6 +335,8 @@ export function finalizeReducerContext(
     ...(ctx.runStopped ? { runStopped: ctx.runStopped } : {}),
     stopResumptions: ctx.stopResumptions,
     extraLimits: ctx.extraLimits,
+    ...(ctx.splitParent ? { splitParent: ctx.splitParent } : {}),
+    ...(ctx.split ? { split: ctx.split } : {}),
   };
 }
 

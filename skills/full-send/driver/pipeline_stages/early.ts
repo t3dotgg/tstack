@@ -8,9 +8,11 @@ import { type PendingFixRecord, PipelineInvariantError, type ReplayedRunState, r
 import { assertValidFeatureBranch } from "../pipeline.ts";
 import { runPreflight } from "../preflight.ts";
 import { buildGeneralRuleBuilderInstruction, FULL_SHA_RE } from "../schemas.ts";
+import { runSplitStage } from "../split.ts";
 import { assertReplayedKeyStageValid, runKeyStage } from "../stages.ts";
 import { isTransientStopReason } from "../stop.ts";
 import { getFileModeOctal } from "../t3.ts";
+import { harnessEnabled, runHarnessKeyPhase } from "../harness.ts";
 import { hasPendingCappedCleanup, type PipelineStage } from "./context.ts";
 
 export const earlyStages: PipelineStage = {
@@ -198,6 +200,10 @@ export const earlyStages: PipelineStage = {
       }
     }
 
+    // === Split: a request both key writers keep whole continues below unchanged; a split one runs its parts as child runs ===
+    const splitTerminal = await runSplitStage(ctx);
+    if (splitTerminal) return splitTerminal;
+
     // === Stage 4: key ===
     replay = replayJournal(runPaths.journalPath);
     if (!replay.state.completedStages.includes("key")) {
@@ -267,6 +273,30 @@ export const earlyStages: PipelineStage = {
             reason: keyResult.reason,
           },
         );
+      }
+      if (harnessEnabled(opts.differentialHarness, env)) {
+        const harnessResult = await runHarnessKeyPhase({
+          runId,
+          runDir: runPaths.runDir,
+          requestPath: runPaths.requestPath,
+          journalPath: runPaths.journalPath,
+          repoRoot: replay.state.repoRoot!,
+          baseSha: replay.state.baseSha!,
+          expectedRequestSha256: replay.state.requestSha256!,
+          lock: preflight.lock!,
+          capabilities: preflight.capabilities!,
+          client,
+          state: replayJournal(runPaths.journalPath).state,
+          append: (payload) => append("harness_decided", "key", `${runId}:key:harness-decided`, payload),
+          waitPollTimeoutMs: opts.waitPollTimeoutMs,
+          noProgressTimeoutMs: opts.checkerNoProgressTimeoutMs,
+          wallTimeoutMs: opts.checkerWallTimeoutMs,
+          now: opts.nowMsFn,
+          sleep: opts.sleepMsFn,
+          runtimeMode: opts.checkerRuntimeMode,
+          env,
+        });
+        if (harnessResult.status === "stopped") return stopRun("key", harnessResult.stopReason, harnessResult.question);
       }
       append("transition_completed", "key", `${runId}:key:completed`, {
         decision: keyResult.status,

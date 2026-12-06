@@ -936,6 +936,40 @@ describe("Step 2: codec, typed journal events, and split reducer", () => {
           violations: [],
         },
       });
+      // The split stage's four events, appended the same way so the baseline fixture stays unchanged.
+      const splitPart = { id: "P1", title: "t", request: "r", dependsOn: [] };
+      const splitProposal = { parts: [splitPart], decisions: [] };
+      append(jp, {
+        runId, type: "split_proposed", stage: "split", transitionId: `${runId}:split:proposed`,
+        payload: { proposalA: splitProposal, proposalB: splitProposal, modelA: "a", modelB: "b" },
+      });
+      append(jp, {
+        runId, type: "split_decided", stage: "split", transitionId: `${runId}:split:decided`,
+        payload: { split: false, parts: [], decisions: [] },
+      });
+      append(jp, {
+        runId, type: "part_started", stage: "split", transitionId: `${runId}:split:part:P1:started`,
+        payload: { partId: "P1", index: 0, childRunId: `${runId}-p1`, baseSha },
+      });
+      append(jp, {
+        runId, type: "part_completed", stage: "split", transitionId: `${runId}:split:part:P1:completed`,
+        payload: { partId: "P1", childRunId: `${runId}-p1`, mergeCommitSha: mergeSha },
+      });
+      // The differential harness events likewise follow the golden fixture.
+      append(jp, {
+        runId,
+        type: "harness_decided",
+        stage: "key",
+        transitionId: `${runId}:key:harness-decided`,
+        payload: { status: "provided", command: "sh run.sh", allowed: [{ obs: "v", when_op: ["set"] }], reason: "seeded scenarios" },
+      });
+      append(jp, {
+        runId,
+        type: "harness_recorded",
+        stage: "harness",
+        transitionId: `${runId}:harness:1`,
+        payload: { attempt: 1, headSha: head2, baseSha, status: "passed", diffCount: 0, maskedCount: 0, signatures: [] },
+      });
       const parsedWithFixE = parseJournalFile(jp);
       expect(new Set(parsedWithFixE.entries.map((e) => e.type)).size).toBe(JOURNAL_EVENT_TYPES.length);
       expect(parsed.entries.length).toBe(expectedFixture.eventCount);

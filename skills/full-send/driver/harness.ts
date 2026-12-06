@@ -1,0 +1,806 @@
+/**
+ * Blind differential harness against base.
+ *
+ * Key stage: key writer A writes a seeded scenario harness plus `allowed.json` (the observations the
+ * request may change), hidden from the builder like the oracles. Base runs twice and must match.
+ * Key writer B reviews the allowed list; code diffs the two lists and only disagreeing rows go to the
+ * arbiter. A "not_applicable" answer stands only when the arbiter agrees.
+ *
+ * Verify stage: after every build or fix commit, before review, code runs the harness on base (cached)
+ * and the candidate, masks allowed changes, groups the rest into signatures (op class + observation)
+ * and sends them back to the builder as a fix turn that never spends a review round.
+ */
+
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { dirname, isAbsolute, join, normalize } from "node:path";
+import { assembleBrief } from "./brief.ts";
+import { runChecker } from "./checker.ts";
+import { isRecord } from "./codec.ts";
+import type { JournalEntry, ReplayedRunState } from "./journal_events.ts";
+import { parseJournalFile, sha256Bytes, writeFileAtomic } from "./journal.ts";
+import type { LockFile } from "./lock.ts";
+import type { McpToolCaller, OrchestratorCapabilities } from "./t3.ts";
+
+export const HARNESS_MAX_FIX_ATTEMPTS = 3;
+const HARNESS_RUN_TIMEOUT_MS = 15 * 60_000;
+const ABSENT = "<absent>";
+
+// --- Pure comparison -------------------------------------------------------------------------
+
+export interface HarnessLine {
+  readonly seed: number;
+  readonly step: number;
+  readonly op: string;
+  readonly obs: Readonly<Record<string, unknown>>;
+}
+
+export interface AllowedRow {
+  readonly obs: string;
+  readonly when_op: ReadonlyArray<string> | "always";
+}
+
+export interface HarnessSignature {
+  readonly signature: string;
+  readonly op: string;
+  readonly obs: string;
+  readonly count: number;
+  readonly example: {
+    readonly seed: number;
+    readonly step: number;
+    readonly ops: ReadonlyArray<string>;
+    readonly base: unknown;
+    readonly candidate: unknown;
+  };
+}
+
+export interface HarnessComparison {
+  readonly diffCount: number;
+  readonly maskedCount: number;
+  readonly signatures: ReadonlyArray<HarnessSignature>;
+}
+
+function canonical(value: unknown): string {
+  if (value === undefined) return ABSENT;
+  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+  if (isRecord(value)) {
+    return `{${Object.keys(value).sort().map((k) => `${JSON.stringify(k)}:${canonical(value[k])}`).join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+export function parseHarnessOutput(stdout: string): HarnessLine[] {
+  const lines: HarnessLine[] = [];
+  const seen = new Set<string>();
+  stdout.split("\n").forEach((raw, idx) => {
+    const text = raw.trim();
+    if (!text) return;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      throw new Error(`harness output line ${idx + 1} is not JSON: ${text.slice(0, 120)}`);
+    }
+    if (
+      !isRecord(parsed) ||
+      !Number.isInteger(parsed.seed) ||
+      !Number.isInteger(parsed.step) ||
+      typeof parsed.op !== "string" ||
+      !parsed.op ||
+      !isRecord(parsed.obs)
+    ) {
+      throw new Error(`harness output line ${idx + 1} must be {"seed":int,"step":int,"op":string,"obs":object}`);
+    }
+    const key = `${parsed.seed}:${parsed.step}`;
+    if (seen.has(key)) throw new Error(`harness output repeats seed ${parsed.seed} step ${parsed.step}`);
+    seen.add(key);
+    lines.push({ seed: parsed.seed as number, step: parsed.step as number, op: parsed.op, obs: parsed.obs });
+  });
+  if (lines.length === 0) throw new Error("harness printed no JSONL observations");
+  return lines;
+}
+
+function isAllowed(allowed: ReadonlyArray<AllowedRow>, obs: string, op: string): boolean {
+  return allowed.some((r) => r.obs === obs && (r.when_op === "always" || r.when_op.includes(op)));
+}
+
+/** Compare per (seed, step); unmasked differences are grouped by op class + observation name. */
+export function compareHarnessRuns(
+  base: ReadonlyArray<HarnessLine>,
+  candidate: ReadonlyArray<HarnessLine>,
+  allowed: ReadonlyArray<AllowedRow>,
+): HarnessComparison {
+  const order = (a: HarnessLine, b: HarnessLine) => a.seed - b.seed || a.step - b.step;
+  const baseSorted = [...base].sort(order);
+  const candByKey = new Map(candidate.map((l) => [`${l.seed}:${l.step}`, l]));
+  const baseKeys = new Set(baseSorted.map((l) => `${l.seed}:${l.step}`));
+  const opsBySeed = new Map<number, string[]>();
+  const sigs = new Map<string, { op: string; obs: string; count: number; example: HarnessSignature["example"] }>();
+  let diffCount = 0;
+  let maskedCount = 0;
+
+  const note = (op: string, obs: string, seed: number, step: number, b: unknown, c: unknown) => {
+    const signature = `${op} -> ${obs}`;
+    const existing = sigs.get(signature);
+    if (existing) {
+      existing.count++;
+      return;
+    }
+    const ops = (opsBySeed.get(seed) ?? []).slice();
+    sigs.set(signature, { op, obs, count: 1, example: { seed, step, ops, base: b === undefined ? ABSENT : b, candidate: c === undefined ? ABSENT : c } });
+  };
+
+  for (const b of baseSorted) {
+    const seedOps = opsBySeed.get(b.seed) ?? [];
+    seedOps.push(b.op);
+    opsBySeed.set(b.seed, seedOps);
+    const c = candByKey.get(`${b.seed}:${b.step}`);
+    if (!c) {
+      diffCount++;
+      note(b.op, "<step>", b.seed, b.step, "present", undefined);
+      continue;
+    }
+    if (c.op !== b.op) {
+      diffCount++;
+      note(b.op, "<op>", b.seed, b.step, b.op, c.op);
+      continue;
+    }
+    let stepDiffers = false;
+    for (const name of new Set([...Object.keys(b.obs), ...Object.keys(c.obs)])) {
+      if (canonical(b.obs[name]) === canonical(c.obs[name])) continue;
+      if (isAllowed(allowed, name, b.op)) {
+        maskedCount++;
+        continue;
+      }
+      stepDiffers = true;
+      note(b.op, name, b.seed, b.step, b.obs[name], c.obs[name]);
+    }
+    if (stepDiffers) diffCount++;
+  }
+  for (const c of [...candidate].sort(order)) {
+    if (baseKeys.has(`${c.seed}:${c.step}`)) continue;
+    diffCount++;
+    note(c.op, "<step>", c.seed, c.step, undefined, "present");
+  }
+  const signatures = [...sigs.entries()]
+    .map(([signature, v]) => ({ signature, ...v }))
+    .sort((x, y) => y.count - x.count || x.signature.localeCompare(y.signature));
+  return { diffCount, maskedCount, signatures };
+}
+
+export function formatHarnessFeedback(headSha: string, cmp: HarnessComparison): string {
+  const shown = cmp.signatures;
+  const lines = [
+    `The differential harness ran seeded scenarios through the public interface on base and on commit ${headSha}. ` +
+      `It found ${cmp.signatures.length} kind(s) of behavior change (${cmp.diffCount} differing steps) that the request does not allow.`,
+    "Each one is an op class and an observation, with one example. Fix the regression so the observation matches base again, unless the request itself requires the change. The harness is hidden; do not try to find or edit it.",
+    "",
+  ];
+  for (const s of shown) {
+    lines.push(
+      `- ${s.signature} (${s.count} step(s)); example seed ${s.example.seed}, step ${s.example.step}, ops: ${s.example.ops.join(" > ")}`,
+      `  base: ${canonical(s.example.base).slice(0, 400)}`,
+      `  yours: ${canonical(s.example.candidate).slice(0, 400)}`,
+    );
+  }
+  lines.push("", "Commit the fix.");
+  return lines.join("\n");
+}
+
+// --- Allowed-list agreement ------------------------------------------------------------------
+
+/** Model outputs carry `when_op` as an array; `["always"]` means every op. */
+export function normalizeAllowedRows(rows: ReadonlyArray<{ obs: string; when_op: ReadonlyArray<string> | "always" }>): AllowedRow[] {
+  const byObs = new Map<string, Set<string> | "always">();
+  for (const r of rows) {
+    const obs = r.obs.trim();
+    if (!obs) continue;
+    const ops = r.when_op === "always" || r.when_op.includes("always") ? "always" : new Set(r.when_op.map((o) => o.trim()).filter(Boolean));
+    const prev = byObs.get(obs);
+    if (prev === "always" || ops === "always") byObs.set(obs, "always");
+    else byObs.set(obs, new Set([...(prev ?? []), ...ops]));
+  }
+  return [...byObs.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([obs, ops]) => ({ obs, when_op: ops === "always" ? "always" : [...ops].sort() }));
+}
+
+export interface AllowedDisagreement {
+  readonly obs: string;
+  readonly a: AllowedRow | null;
+  readonly b: AllowedRow | null;
+}
+
+export function diffAllowedLists(a: ReadonlyArray<AllowedRow>, b: ReadonlyArray<AllowedRow>): {
+  readonly agreed: AllowedRow[];
+  readonly disagreements: AllowedDisagreement[];
+} {
+  const am = new Map(normalizeAllowedRows(a).map((r) => [r.obs, r]));
+  const bm = new Map(normalizeAllowedRows(b).map((r) => [r.obs, r]));
+  const agreed: AllowedRow[] = [];
+  const disagreements: AllowedDisagreement[] = [];
+  for (const obs of [...new Set([...am.keys(), ...bm.keys()])].sort()) {
+    const ra = am.get(obs) ?? null;
+    const rb = bm.get(obs) ?? null;
+    if (ra && rb && canonical(ra.when_op) === canonical(rb.when_op)) agreed.push(ra);
+    else disagreements.push({ obs, a: ra, b: rb });
+  }
+  return { agreed, disagreements };
+}
+
+// --- Output schemas --------------------------------------------------------------------------
+
+const ALLOWED_ROW_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["obs", "when_op"],
+  properties: { obs: { type: "string" }, when_op: { type: "array", items: { type: "string" } } },
+};
+
+export const HARNESS_WRITER_OUTPUT_SCHEMA: Record<string, unknown> = {
+  type: "object",
+  additionalProperties: false,
+  required: ["harness", "command", "files", "allowed", "reason"],
+  properties: {
+    harness: { type: "string", enum: ["provided", "not_applicable"] },
+    command: { type: "string" },
+    files: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["path", "content"],
+        properties: { path: { type: "string" }, content: { type: "string" } },
+      },
+    },
+    allowed: { type: "array", items: ALLOWED_ROW_SCHEMA },
+    reason: { type: "string" },
+  },
+};
+
+const HARNESS_REVIEW_OUTPUT_SCHEMA: Record<string, unknown> = {
+  type: "object",
+  additionalProperties: false,
+  required: ["allowed", "reason"],
+  properties: { allowed: { type: "array", items: ALLOWED_ROW_SCHEMA }, reason: { type: "string" } },
+};
+
+const HARNESS_ALLOWED_ARBITER_SCHEMA: Record<string, unknown> = {
+  type: "object",
+  additionalProperties: false,
+  required: ["rows", "reason"],
+  properties: {
+    rows: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["obs", "allow", "when_op"],
+        properties: { obs: { type: "string" }, allow: { type: "boolean" }, when_op: { type: "array", items: { type: "string" } } },
+      },
+    },
+    reason: { type: "string" },
+  },
+};
+
+const HARNESS_NA_ARBITER_SCHEMA: Record<string, unknown> = {
+  type: "object",
+  additionalProperties: false,
+  required: ["agree", "reason"],
+  properties: { agree: { type: "boolean" }, reason: { type: "string" } },
+};
+
+export interface HarnessWriterOutput {
+  readonly harness: "provided" | "not_applicable";
+  readonly command: string;
+  readonly files: ReadonlyArray<{ readonly path: string; readonly content: string }>;
+  readonly allowed: ReadonlyArray<{ readonly obs: string; readonly when_op: ReadonlyArray<string> }>;
+  readonly reason: string;
+}
+
+function fail(role: string, msg: string): never {
+  throw new Error(`${role} harness output invalid: ${msg}`);
+}
+
+function readRows(role: string, raw: unknown): Array<{ obs: string; when_op: string[] }> {
+  if (!Array.isArray(raw)) fail(role, "allowed must be an array");
+  return raw.map((r, i) => {
+    if (!isRecord(r) || typeof r.obs !== "string" || !r.obs.trim() || !Array.isArray(r.when_op) || r.when_op.length === 0 || r.when_op.some((o) => typeof o !== "string" || !o.trim())) {
+      fail(role, `allowed[${i}] must be {obs: non-empty string, when_op: non-empty string array}`);
+    }
+    return { obs: r.obs, when_op: r.when_op as string[] };
+  });
+}
+
+export function validateHarnessWriterOutput(raw: unknown): HarnessWriterOutput {
+  const role = "key_writer_a";
+  if (!isRecord(raw)) fail(role, "must be an object");
+  if (raw.harness !== "provided" && raw.harness !== "not_applicable") fail(role, "harness must be 'provided' or 'not_applicable'");
+  if (typeof raw.reason !== "string" || !raw.reason.trim()) fail(role, "reason must be non-empty");
+  if (typeof raw.command !== "string") fail(role, "command must be a string");
+  if (!Array.isArray(raw.files)) fail(role, "files must be an array");
+  const files = raw.files.map((f, i) => {
+    if (!isRecord(f) || typeof f.path !== "string" || typeof f.content !== "string") fail(role, `files[${i}] must be {path, content}`);
+    const p = normalize(f.path);
+    if (!f.path.trim() || isAbsolute(f.path) || p.startsWith("..")) fail(role, `files[${i}].path must be relative inside the harness dir`);
+    return { path: p, content: f.content };
+  });
+  const allowed = readRows(role, raw.allowed);
+  if (raw.harness === "provided") {
+    if (!raw.command.trim()) fail(role, "command must be non-empty when harness is 'provided'");
+    if (files.length === 0) fail(role, "files must be non-empty when harness is 'provided'");
+  }
+  return { harness: raw.harness, command: raw.command, files, allowed, reason: raw.reason };
+}
+
+// --- Running ---------------------------------------------------------------------------------
+
+export interface HarnessRunResult {
+  readonly ok: boolean;
+  /** Process exit code or signal when the command failed; undefined when it exited 0. */
+  readonly exit?: string;
+  readonly lines?: HarnessLine[];
+  readonly stdout: string;
+  readonly error?: string;
+}
+
+export function harnessDir(runDir: string): string {
+  return join(runDir, "harness");
+}
+
+/** Every invocation starts from a fresh checkout, so one run's filesystem writes never reach the next. */
+function materializeCommit(repoRoot: string, sha: string, dir: string): void {
+  rmSync(dir, { recursive: true, force: true });
+  mkdirSync(dir, { recursive: true });
+  const res = spawnSync("/bin/sh", ["-c", 'git -C "$1" archive --format=tar "$2" | tar -x -C "$3"', "sh", repoRoot, sha, dir], {
+    encoding: "utf8",
+  });
+  if (res.status !== 0) throw new Error(`Could not check out ${sha} for the harness: ${res.stderr}`);
+}
+
+export function runHarnessOnCommit(params: {
+  readonly runDir: string;
+  readonly repoRoot: string;
+  readonly sha: string;
+  readonly command: string;
+  readonly label: string;
+  readonly env?: Record<string, string | undefined>;
+}): HarnessRunResult {
+  const root = harnessDir(params.runDir);
+  const checkout = join(root, "checkouts", params.label);
+  materializeCommit(params.repoRoot, params.sha, checkout);
+  const res = spawnSync("/bin/sh", ["-c", params.command], {
+    cwd: checkout,
+    encoding: "utf8",
+    timeout: HARNESS_RUN_TIMEOUT_MS,
+    maxBuffer: 512 * 1024 * 1024,
+    env: {
+      ...(params.env ?? process.env),
+      HARNESS_DIR: join(root, "files"),
+      HARNESS_REPO_ROOT: params.repoRoot,
+      HARNESS_COMMIT: params.sha,
+    },
+  });
+  const stdout = res.stdout ?? "";
+  if (res.status !== 0) {
+    const exit = String(res.status ?? res.signal);
+    return { ok: false, exit, stdout, error: `exit ${exit}: ${(res.stderr ?? "").slice(-2000)}` };
+  }
+  try {
+    return { ok: true, stdout, lines: parseHarnessOutput(stdout) };
+  } catch (err) {
+    return { ok: false, stdout, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+// --- Journal views ---------------------------------------------------------------------------
+
+export interface HarnessDecision {
+  readonly status: "provided" | "not_applicable";
+  readonly command?: string;
+  readonly allowed?: ReadonlyArray<AllowedRow>;
+  readonly reason: string;
+}
+
+export interface HarnessRunView {
+  readonly seq: number;
+  readonly headSha: string;
+  readonly status: "passed" | "differences" | "run_failed";
+  readonly feedback?: string;
+}
+
+function entriesOf(journalPath: string): ReadonlyArray<JournalEntry> {
+  return parseJournalFile(journalPath).entries;
+}
+
+export function readHarnessDecision(journalPath: string): HarnessDecision | undefined {
+  const e = entriesOf(journalPath).filter((x) => x.type === "harness_decided").at(-1);
+  return e ? (e.payload as unknown as HarnessDecision) : undefined;
+}
+
+export function readHarnessRuns(journalPath: string): HarnessRunView[] {
+  return entriesOf(journalPath)
+    .filter((x) => x.type === "harness_recorded")
+    .map((x) => ({ seq: x.seq, ...(x.payload as unknown as Omit<HarnessRunView, "seq">) }));
+}
+
+/** `PipelineOptions.differentialHarness` wins; unset, `FULLSEND_DIFFERENTIAL_HARNESS=1` turns it on. */
+export function harnessEnabled(opt: boolean | undefined, env: Record<string, string | undefined>): boolean {
+  if (opt !== undefined) return opt;
+  return env.FULLSEND_DIFFERENTIAL_HARNESS === "1";
+}
+
+// --- Key stage phase -------------------------------------------------------------------------
+
+export interface HarnessKeyPhaseParams {
+  readonly runId: string;
+  readonly runDir: string;
+  readonly requestPath: string;
+  readonly journalPath: string;
+  readonly repoRoot: string;
+  readonly baseSha: string;
+  readonly expectedRequestSha256: string;
+  readonly lock: LockFile;
+  readonly capabilities: OrchestratorCapabilities;
+  readonly client: McpToolCaller;
+  readonly state: ReplayedRunState;
+  readonly append: (payload: HarnessDecidedPayload) => void;
+  readonly waitPollTimeoutMs?: number;
+  readonly noProgressTimeoutMs?: number;
+  readonly wallTimeoutMs?: number;
+  readonly now?: () => number;
+  readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  readonly runtimeMode?: "approval-required" | "auto" | "full-access";
+  readonly env?: Record<string, string | undefined>;
+}
+
+export interface HarnessDecidedPayload {
+  readonly status: "provided" | "not_applicable";
+  readonly command?: string;
+  readonly filesSha256?: string;
+  readonly allowed?: ReadonlyArray<AllowedRow>;
+  readonly arbitratedObs?: ReadonlyArray<string>;
+  readonly baseOutputSha256?: string;
+  readonly reason: string;
+}
+
+export type HarnessKeyPhaseResult =
+  | { readonly status: "decided" }
+  | { readonly status: "stopped"; readonly stopReason: string; readonly question: string };
+
+const BASE_WRITER_INSTRUCTIONS = [
+  "## Differential harness (hidden from the builder)",
+  "",
+  "Besides any answer key, write a blind differential harness for this request. The builder never sees it.",
+  "- It is an executable that runs N seeded random scenarios (use at least a few hundred seeds when runs are fast) through the product's PUBLIC interface (its API, CLI or UI entry points as a user or caller would use them), and prints one JSON line per step to stdout:",
+  '  `{"seed":<int>,"step":<int>,"op":"<op class>","obs":{"<name>":<json>, ...}}`',
+  "- `op` is a short class name for the operation done at that step (for example `mount`, `reset(keepDirty)`, `submit`). `obs` holds what a user can observe after it.",
+  "- The output must be identical on two runs of the same commit: seed every random choice, no clocks, no unordered iteration.",
+  "- The same harness runs on the base commit and on the builder's commits, so it must use only interfaces that exist on base.",
+  "- Put every file in `files` (paths relative to the harness dir). `command` is run with `/bin/sh -c` from a clean `git archive` checkout of the commit under test (tracked files only, so no `node_modules`). Env: `HARNESS_DIR` (your files), `HARNESS_REPO_ROOT` (the original checkout; you may symlink its ignored dependency dirs, e.g. `ln -s \"$HARNESS_REPO_ROOT/node_modules\" node_modules`), `HARNESS_COMMIT`.",
+  "- `allowed` lists the observations the request is allowed to change versus base: `{\"obs\":\"<name>\",\"when_op\":[\"<op class>\",...]}`, or `when_op: [\"always\"]`. Everything else must stay as on base. Keep it as narrow as the request allows, but include every change the request really asks for.",
+  "- Set `harness: \"provided\"`. Only if the project has no runnable public interface, set `harness: \"not_applicable\"`, `command: \"\"`, `files: []`, `allowed: []` and say why in `reason`; an arbiter must agree.",
+].join("\n");
+
+function cidFor(runId: string, baseSha: string, what: string, attempt: number): { cid: string; briefId: string } {
+  const suffix = attempt > 1 ? `:r${attempt}` : "";
+  return {
+    cid: `fullsend:${runId}:key:harness:${what}:${baseSha}${suffix}`,
+    briefId: `harness-${what}-${baseSha.slice(0, 12)}${attempt > 1 ? `-r${attempt}` : ""}`,
+  };
+}
+
+async function runHarnessChecker<Out>(
+  p: HarnessKeyPhaseParams,
+  role: "key_writer_a" | "key_writer_b" | "arbiter",
+  what: string,
+  attempt: number,
+  instructions: string,
+  schema: Record<string, unknown>,
+  validate: (raw: unknown) => Out,
+): Promise<Out> {
+  const { cid, briefId } = cidFor(p.runId, p.baseSha, what, attempt);
+  const existing = p.state.checkers[cid];
+  const existingPath = existing?.briefId ? join(p.runDir, "briefs", `${existing.briefId}.md`) : undefined;
+  const brief =
+    existing?.briefId && existing.briefSha256 && existingPath && existsSync(existingPath)
+      ? { briefId: existing.briefId, briefPath: existingPath, briefSha256: existing.briefSha256, requestSha256: existing.requestSha256 ?? "" }
+      : assembleBrief({
+          runDir: p.runDir,
+          requestPath: p.requestPath,
+          expectedRequestSha256: p.expectedRequestSha256,
+          role,
+          briefId,
+          baseSha: p.baseSha,
+          ...(role === "arbiter" ? { keyArbitration: true } : { keyPhase: "oracle" as const }),
+          extraInstructions: instructions,
+        });
+  const checked = await runChecker({
+    runId: p.runId,
+    runDir: p.runDir,
+    requestPath: p.requestPath,
+    journalPath: p.journalPath,
+    repoRoot: p.repoRoot,
+    role,
+    commitSha: p.baseSha,
+    baseSha: p.baseSha,
+    brief: {
+      briefId: brief.briefId,
+      briefPath: brief.briefPath,
+      briefSha256: brief.briefSha256,
+      requestSha256: brief.requestSha256 || p.expectedRequestSha256,
+    },
+    lock: p.lock,
+    capabilities: p.capabilities,
+    client: p.client,
+    clientRequestId: cid,
+    waitPollTimeoutMs: p.waitPollTimeoutMs,
+    noProgressTimeoutMs: p.noProgressTimeoutMs,
+    wallTimeoutMs: p.wallTimeoutMs,
+    now: p.now,
+    sleep: p.sleep,
+    runtimeMode: p.runtimeMode,
+    baseOnly: true,
+    outputSchemaOverride: schema,
+    validateOutputOverride: validate as (raw: unknown) => never,
+  });
+  return checked.output as Out;
+}
+
+function writeHarnessFiles(runDir: string, out: HarnessWriterOutput): string {
+  const filesDir = join(harnessDir(runDir), "files");
+  rmSync(filesDir, { recursive: true, force: true });
+  mkdirSync(filesDir, { recursive: true });
+  for (const f of out.files) {
+    const target = join(filesDir, f.path);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileAtomic(target, f.content, 0o700);
+  }
+  return sha256Bytes(Buffer.from(canonical(out.files), "utf8"));
+}
+
+/** Two base runs; returns the stable base output or why it is not usable. */
+function checkBaseDeterminism(p: HarnessKeyPhaseParams, command: string): { ok: true; stdout: string; lines: HarnessLine[] } | { ok: false; problem: string } {
+  const first = runHarnessOnCommit({ runDir: p.runDir, repoRoot: p.repoRoot, sha: p.baseSha, command, label: "base", env: p.env });
+  if (!first.ok) return { ok: false, problem: `The harness failed on base ${p.baseSha.slice(0, 12)}: ${first.error}` };
+  const second = runHarnessOnCommit({ runDir: p.runDir, repoRoot: p.repoRoot, sha: p.baseSha, command, label: "base", env: p.env });
+  if (!second.ok) return { ok: false, problem: `The harness failed on its second base run: ${second.error}` };
+  const cmp = compareHarnessRuns(first.lines!, second.lines!, []);
+  const ordered = (ls: ReadonlyArray<HarnessLine>) => ls.map((l) => canonical(l)).join("\n");
+  if (cmp.diffCount === 0 && ordered(first.lines!) !== ordered(second.lines!)) {
+    return { ok: false, problem: "Two runs on base print the same records in a different order, so the harness is nondeterministic." };
+  }
+  if (cmp.diffCount > 0) {
+    const s = cmp.signatures[0]!;
+    return {
+      ok: false,
+      problem: `Two runs on base differ (${cmp.diffCount} steps), so the harness is nondeterministic. Example: ${s.signature} at seed ${s.example.seed} step ${s.example.step}: ${canonical(s.example.base).slice(0, 300)} vs ${canonical(s.example.candidate).slice(0, 300)}`,
+    };
+  }
+  return { ok: true, stdout: first.stdout, lines: first.lines! };
+}
+
+export async function runHarnessKeyPhase(p: HarnessKeyPhaseParams): Promise<HarnessKeyPhaseResult> {
+  if (readHarnessDecision(p.journalPath)) return { status: "decided" };
+  const attempt = 1 + p.state.stopResumptions.filter((r) => r.stage === "key" && r.stopReason.startsWith("harness_")).length;
+  const writerSchemaValidate = validateHarnessWriterOutput;
+  const ownerAnswers = p.state.stopResumptions.filter((r) => r.stage === "key" && r.stopReason.startsWith("harness_") && r.answer).map((r) => r.answer!);
+  const WRITER_INSTRUCTIONS = ownerAnswers.length > 0
+    ? `${BASE_WRITER_INSTRUCTIONS}\n\nOwner guidance for the harness:\n${ownerAnswers.map((a) => `- ${a}`).join("\n")}`
+    : BASE_WRITER_INSTRUCTIONS;
+
+  let written = await runHarnessChecker(p, "key_writer_a", "write", attempt, WRITER_INSTRUCTIONS, HARNESS_WRITER_OUTPUT_SCHEMA, writerSchemaValidate);
+
+  if (written.harness === "not_applicable") {
+    const verdict = await runHarnessChecker(
+      p, "arbiter", "na-arbiter", attempt,
+      [
+        "## Differential harness: not applicable?",
+        "",
+        "Key writer A says this project has no runnable public interface for a seeded differential harness against base, so none can be written.",
+        `Its reason: ${written.reason}`,
+        "",
+        "Inspect the repository at the base commit. Set `agree: true` only if no public interface (API, CLI, UI entry point) can be driven by a script; otherwise `agree: false` and say what could be driven.",
+      ].join("\n"),
+      HARNESS_NA_ARBITER_SCHEMA,
+      (raw) => {
+        if (!isRecord(raw) || typeof raw.agree !== "boolean" || typeof raw.reason !== "string") fail("arbiter", "must be {agree: boolean, reason: string}");
+        return { agree: raw.agree, reason: raw.reason };
+      },
+    );
+    if (verdict.agree) {
+      p.append({ status: "not_applicable", reason: `${written.reason} (arbiter agreed: ${verdict.reason})` });
+      return { status: "decided" };
+    }
+    written = await runHarnessChecker(
+      p, "key_writer_a", "write-required", attempt,
+      `${WRITER_INSTRUCTIONS}\n\nThe arbiter ruled a harness IS applicable here: ${verdict.reason}\nWrite it now (harness: "provided").`,
+      HARNESS_WRITER_OUTPUT_SCHEMA, writerSchemaValidate,
+    );
+    if (written.harness !== "provided") {
+      return {
+        status: "stopped",
+        stopReason: "harness_not_applicable_rejected",
+        question: `Key writer A says no differential harness can be written, and the arbiter disagreed: ${verdict.reason}. Resume with \`fullsend resume ${p.runId} --answer "<guidance>"\`.`,
+      };
+    }
+  }
+
+  let filesSha256 = writeHarnessFiles(p.runDir, written);
+  let base = checkBaseDeterminism(p, written.command);
+  if (!base.ok) {
+    written = await runHarnessChecker(
+      p, "key_writer_a", "repair", attempt,
+      `${WRITER_INSTRUCTIONS}\n\nYour previous harness is not usable: ${base.problem}\nYour previous command was: ${written.command}\nFix it and submit the full harness again (harness: "provided").`,
+      HARNESS_WRITER_OUTPUT_SCHEMA, writerSchemaValidate,
+    );
+    if (written.harness !== "provided") {
+      return { status: "stopped", stopReason: "harness_nondeterministic", question: `The harness repair turn did not return a harness. Resume with \`fullsend resume ${p.runId}\`.` };
+    }
+    filesSha256 = writeHarnessFiles(p.runDir, written);
+    base = checkBaseDeterminism(p, written.command);
+    if (!base.ok) {
+      return {
+        status: "stopped",
+        stopReason: "harness_nondeterministic",
+        question: `The differential harness is still not usable on base after one repair turn: ${base.problem}. Resume with \`fullsend resume ${p.runId}\` to have it rewritten.`,
+      };
+    }
+  }
+  writeFileAtomic(join(harnessDir(p.runDir), "base.jsonl"), base.stdout, 0o600);
+
+  const ops = [...new Set(base.lines.map((l) => l.op))].sort();
+  const obsNames = [...new Set(base.lines.flatMap((l) => Object.keys(l.obs)))].sort();
+  const allowedA = normalizeAllowedRows(written.allowed);
+  const reviewed = await runHarnessChecker(
+    p, "key_writer_b", "review", attempt,
+    [
+      "## Review a differential harness's allowed-change list",
+      "",
+      "Another key writer wrote a hidden harness that runs seeded scenarios on base and on the builder's commits and compares what it observes. Below is its list of observations the request is allowed to change versus base. Every other observation must stay as on base.",
+      `- Op classes the harness uses: ${ops.join(", ")}`,
+      `- Observations it records: ${obsNames.join(", ")}`,
+      `- Its allowed list: ${JSON.stringify(allowedA)}`,
+      "",
+      "Read the request and the base repository, then return YOUR allowed list in `allowed` (`{obs, when_op: [op classes] or [\"always\"]}`): the changes the request really asks for, no more. Copy rows you agree with exactly.",
+    ].join("\n"),
+    HARNESS_REVIEW_OUTPUT_SCHEMA,
+    (raw) => {
+      if (!isRecord(raw) || typeof raw.reason !== "string") fail("key_writer_b", "must be {allowed, reason}");
+      return { allowed: readRows("key_writer_b", raw.allowed), reason: raw.reason };
+    },
+  );
+  const allowedB = normalizeAllowedRows(reviewed.allowed);
+  const { agreed, disagreements } = diffAllowedLists(allowedA, allowedB);
+  let finalAllowed = agreed;
+  if (disagreements.length > 0) {
+    const expected = disagreements.map((d) => d.obs);
+    const ruling = await runHarnessChecker(
+      p, "arbiter", "allowed-arbiter", attempt,
+      [
+        "## Settle a differential harness's allowed-change list",
+        "",
+        "Two key writers listed which observations the request may change versus base. They agree on the other rows; decide only these. For each row, `allow: true` with the op classes (`when_op`, or `[\"always\"]`) if the request asks for that change, else `allow: false` and `when_op: []`.",
+        `- Op classes the harness uses: ${ops.join(", ")}`,
+        ...disagreements.map((d) => `- ${d.obs}: writer A ${d.a ? JSON.stringify(d.a.when_op) : "not allowed"}; writer B ${d.b ? JSON.stringify(d.b.when_op) : "not allowed"}`),
+        "",
+        `Return exactly one row per observation: ${expected.join(", ")}.`,
+      ].join("\n"),
+      HARNESS_ALLOWED_ARBITER_SCHEMA,
+      (raw) => {
+        if (!isRecord(raw) || !Array.isArray(raw.rows) || typeof raw.reason !== "string") fail("arbiter", "must be {rows, reason}");
+        const rows = raw.rows.map((r, i) => {
+          if (!isRecord(r) || typeof r.obs !== "string" || typeof r.allow !== "boolean" || !Array.isArray(r.when_op)) fail("arbiter", `rows[${i}] must be {obs, allow, when_op}`);
+          if (r.allow && r.when_op.length === 0) fail("arbiter", `rows[${i}] allows a change but lists no when_op`);
+          return { obs: r.obs, allow: r.allow, when_op: (r.when_op as unknown[]).map(String) };
+        });
+        const got = rows.map((r) => r.obs).sort();
+        if (canonical(got) !== canonical([...expected].sort())) fail("arbiter", `rows must cover exactly: ${expected.join(", ")}`);
+        return rows;
+      },
+    );
+    finalAllowed = normalizeAllowedRows([...agreed, ...ruling.filter((r) => r.allow)]);
+  }
+  writeFileAtomic(join(harnessDir(p.runDir), "allowed.json"), `${JSON.stringify(finalAllowed, null, 2)}\n`, 0o600);
+  writeFileAtomic(join(harnessDir(p.runDir), "harness.json"), `${JSON.stringify({ command: written.command }, null, 2)}\n`, 0o600);
+  p.append({
+    status: "provided",
+    command: written.command,
+    filesSha256,
+    allowed: finalAllowed,
+    ...(disagreements.length > 0 ? { arbitratedObs: disagreements.map((d) => d.obs) } : {}),
+    baseOutputSha256: sha256Bytes(Buffer.from(base.stdout, "utf8")),
+    reason: written.reason,
+  });
+  return { status: "decided" };
+}
+
+// --- Verify-stage check ----------------------------------------------------------------------
+
+export interface HarnessRecordedPayload {
+  readonly attempt: number;
+  readonly headSha: string;
+  readonly baseSha: string;
+  readonly status: "passed" | "differences" | "run_failed";
+  readonly diffCount: number;
+  readonly maskedCount: number;
+  readonly signatures: ReadonlyArray<{ readonly signature: string; readonly count: number }>;
+  readonly feedback?: string;
+}
+
+export type HarnessCheckOutcome =
+  | { readonly kind: "skipped" | "passed" }
+  | { readonly kind: "fix"; readonly attempt: number; readonly feedback: string }
+  | { readonly kind: "limit"; readonly question: string };
+
+/**
+ * Runs (or reuses) the harness verdict on `headSha`. Fix attempts are counted per window: a window
+ * starts at the latest review round or the latest resume of a harness limit stop.
+ */
+export function checkHarnessOnHead(params: {
+  readonly runId: string;
+  readonly runDir: string;
+  readonly journalPath: string;
+  readonly repoRoot: string;
+  readonly baseSha: string;
+  readonly headSha: string;
+  readonly state: ReplayedRunState;
+  readonly append: (payload: HarnessRecordedPayload) => void;
+  readonly env?: Record<string, string | undefined>;
+}): HarnessCheckOutcome {
+  const decision = readHarnessDecision(params.journalPath);
+  if (!decision || decision.status !== "provided" || !decision.command) return { kind: "skipped" };
+  const runs = readHarnessRuns(params.journalPath);
+  const latestOnHead = runs.filter((r) => r.headSha === params.headSha).at(-1);
+
+  let current = latestOnHead && latestOnHead === runs.at(-1) ? latestOnHead : undefined;
+  if (!current) {
+    const basePath = join(harnessDir(params.runDir), "base.jsonl");
+    const baseLines = existsSync(basePath)
+      ? parseHarnessOutput(readFileSync(basePath, "utf8"))
+      : runHarnessOnCommit({ runDir: params.runDir, repoRoot: params.repoRoot, sha: params.baseSha, command: decision.command, label: "base", env: params.env }).lines;
+    if (!baseLines) throw new Error("The differential harness no longer runs on base.");
+    const cand = runHarnessOnCommit({ runDir: params.runDir, repoRoot: params.repoRoot, sha: params.headSha, command: decision.command, label: "candidate", env: params.env });
+    const attempt = runs.length + 1;
+    let payload: HarnessRecordedPayload;
+    if (!cand.ok) {
+      payload = {
+        attempt, headSha: params.headSha, baseSha: params.baseSha, status: "run_failed", diffCount: 0, maskedCount: 0,
+        signatures: [{ signature: "harness run failed", count: 1 }],
+        feedback: `The hidden differential harness command failed on candidate commit ${params.headSha} (${cand.exit !== undefined ? `exit ${cand.exit}` : "its output was not valid JSONL"}); it runs cleanly on base. The public interface it drives must keep working. Fix it and commit.`,
+      };
+    } else {
+      const cmp = compareHarnessRuns(baseLines, cand.lines!, decision.allowed ?? []);
+      payload = {
+        attempt, headSha: params.headSha, baseSha: params.baseSha,
+        status: cmp.signatures.length === 0 ? "passed" : "differences",
+        diffCount: cmp.diffCount, maskedCount: cmp.maskedCount,
+        signatures: cmp.signatures.map((s) => ({ signature: s.signature, count: s.count })),
+        ...(cmp.signatures.length > 0 ? { feedback: formatHarnessFeedback(params.headSha, cmp) } : {}),
+      };
+    }
+    params.append(payload);
+    current = readHarnessRuns(params.journalPath).at(-1)!;
+  }
+  if (current.status === "passed") return { kind: "passed" };
+
+  // A window starts at each review round; each resume of a limit stop in it adds exactly its granted rounds.
+  const windowStart = Math.max(0, ...entriesOf(params.journalPath).filter((e) => e.type === "review_round_started").map((e) => e.seq));
+  const extended = params.state.stopResumptions
+    .filter((r) => r.stopReason === "harness_regressions_unresolved" && r.recordedSeq > windowStart)
+    .reduce((sum, r) => sum + (r.extraRounds ?? 0), 0);
+  const allRuns = readHarnessRuns(params.journalPath);
+  const failuresInWindow = allRuns.filter((r) => r.status !== "passed" && r.seq > windowStart).length;
+  if (failuresInWindow > HARNESS_MAX_FIX_ATTEMPTS + extended) {
+    return {
+      kind: "limit",
+      question: `The differential harness still finds unallowed behavior changes on head ${params.headSha.slice(0, 12)} after ${HARNESS_MAX_FIX_ATTEMPTS} fix attempts. Resume with \`fullsend resume ${params.runId} --extend-limit 1\` or \`--answer "<guidance>"\`.`,
+    };
+  }
+  const answer = params.state.stopResumptions.filter((r) => r.stopReason === "harness_regressions_unresolved" && r.answer).at(-1)?.answer;
+  return {
+    kind: "fix",
+    attempt: allRuns.filter((r) => r.status !== "passed").length,
+    feedback: `${current.feedback ?? "The differential harness found unallowed behavior changes."}${answer ? `\n\nOwner guidance: ${answer}` : ""}`,
+  };
+}

@@ -50,7 +50,7 @@ export type CoreEventType =
   | "stop_resumed"
   | "run_completed";
 
-const FIXABLE_STAGES = ["proof", "grade", "sweep", "integrity", "review", "ci_wait", "merge"] as const;
+const FIXABLE_STAGES = ["proof", "grade", "sweep", "integrity", "harness", "review", "ci_wait", "merge"] as const;
 
 function recordTokenWarnings(ctx: Parameters<EventReducerTable<CoreEventType>["token_warning_recorded"]>[0], p: Readonly<Record<string, unknown>>): void {
   let addedAny = false;
@@ -96,6 +96,11 @@ export const CORE_REDUCERS: EventReducerTable<CoreEventType> = {
     if (requestSha256 !== undefined) ctx.requestSha256 = requestSha256;
     const requestBytesLength = readNumber(p.requestBytesLength);
     if (requestBytesLength !== undefined) ctx.requestBytesLength = requestBytesLength;
+    if (isRecord(p.splitParent)) {
+      const parentRunId = readNonEmpty(p.splitParent.runId);
+      const partId = readNonEmpty(p.splitParent.partId);
+      if (parentRunId && partId) ctx.splitParent = { runId: parentRunId, partId };
+    }
   },
 
   worker_started(ctx, entry, p) {
@@ -454,7 +459,8 @@ export const CORE_REDUCERS: EventReducerTable<CoreEventType> = {
     ctx.runStopped = undefined;
     ctx.stopped = undefined;
 
-    if (entry.stage === "key" && !isTransientStopReason(stopReason)) {
+    // A harness stop happens after the key is settled; resuming it rewrites only the harness.
+    if (entry.stage === "key" && !isTransientStopReason(stopReason) && !stopReason.startsWith("harness_")) {
       ctx.keyStage = undefined;
       ctx.completedStages.delete("key");
     }

@@ -1529,3 +1529,163 @@ export function validateBuilderReply(
   if (errors.length > 0 || !parsed) throw new BuilderReplyValidationError(errors);
   return parsed;
 }
+
+// --- Split stage: key-writer proposals and the arbiter's settled plan ---
+
+export const SPLIT_MAX_PARTS = 6;
+
+export interface SplitPartOutput {
+  readonly id: string;
+  readonly title: string;
+  readonly request: string;
+  readonly depends_on: ReadonlyArray<string>;
+}
+
+export interface SplitProposalOutput {
+  readonly parts: ReadonlyArray<SplitPartOutput>;
+  readonly decisions: ReadonlyArray<{ readonly id: string; readonly question: string; readonly options: ReadonlyArray<string> }>;
+}
+
+export interface SplitArbiterDecisionOutput {
+  readonly id: string;
+  readonly question: string;
+  readonly answer: string;
+  readonly rationale: string;
+  readonly parts: ReadonlyArray<string>;
+  readonly covers: ReadonlyArray<string>;
+}
+
+export interface SplitArbiterOutput {
+  readonly parts: ReadonlyArray<SplitPartOutput>;
+  readonly decisions: ReadonlyArray<SplitArbiterDecisionOutput>;
+  readonly summary: string;
+}
+
+const SPLIT_PART_DEF = s.object({
+  id: s.string({ nonEmpty: true, trim: true }),
+  title: s.string({ nonEmpty: true, trim: true }),
+  request: s.string({ nonEmpty: true, trim: true }),
+  depends_on: s.array(s.string({ nonEmpty: true, trim: true })),
+});
+
+const SPLIT_PARTS_DEF = s.array(SPLIT_PART_DEF, { minItems: 1, maxItems: SPLIT_MAX_PARTS });
+
+function partsParsedCleanly(parts: ReadonlyArray<Partial<SplitPartOutput>> | undefined): parts is ReadonlyArray<SplitPartOutput> {
+  return Array.isArray(parts) && parts.every((p) => p && typeof p.id === "string" && Array.isArray(p.depends_on));
+}
+
+/**
+ * Orders parts so each runs after every part it depends on, keeping the given order where dependencies allow.
+ * Reports duplicate ids, unknown or self dependencies, and cycles into `errors`.
+ */
+export function orderSplitParts<P extends { readonly id: string; readonly depends_on: ReadonlyArray<string> }>(
+  parts: ReadonlyArray<P>,
+  path: string,
+  errors: string[],
+): P[] {
+  const start = errors.length;
+  if (parts.length < 1 || parts.length > SPLIT_MAX_PARTS) {
+    errors.push(`${path} must have 1 to ${SPLIT_MAX_PARTS} parts (got ${parts.length})`);
+  }
+  const ids = new Set<string>();
+  for (const part of parts) {
+    if (ids.has(part.id)) errors.push(`${path} has duplicate part id '${part.id}'`);
+    ids.add(part.id);
+  }
+  for (const part of parts) {
+    for (const dep of part.depends_on) {
+      if (dep === part.id) errors.push(`${path} part '${part.id}' depends on itself`);
+      else if (!ids.has(dep)) errors.push(`${path} part '${part.id}' depends on unknown part '${dep}'`);
+    }
+  }
+  if (errors.length > start) return [...parts];
+  const ordered: P[] = [];
+  const placed = new Set<string>();
+  while (ordered.length < parts.length) {
+    const next = parts.find((p) => !placed.has(p.id) && p.depends_on.every((d) => placed.has(d)));
+    if (!next) {
+      const stuck = parts.filter((p) => !placed.has(p.id)).map((p) => p.id);
+      errors.push(`${path} has a dependency cycle among parts ${stuck.join(", ")}`);
+      return [...parts];
+    }
+    ordered.push(next);
+    placed.add(next.id);
+  }
+  return ordered;
+}
+
+const SPLIT_PROPOSAL_DEF: OutputSchema<SplitProposalOutput> = s.refine(
+  s.object({
+    parts: SPLIT_PARTS_DEF,
+    decisions: s.array(
+      s.object({
+        id: s.string({ nonEmpty: true, trim: true }),
+        question: s.string({ nonEmpty: true, trim: true }),
+        options: s.array(s.string({ nonEmpty: true, trim: true })),
+      }),
+    ),
+  }),
+  (parsed, _raw, path, errors) => {
+    if (partsParsedCleanly(parsed.parts)) orderSplitParts(parsed.parts, `${path || "output"}.parts`, errors);
+    const seen = new Set<string>();
+    for (const d of parsed.decisions ?? []) {
+      if (d?.id && seen.has(d.id)) errors.push(`${path || "output"}.decisions has duplicate id '${d.id}'`);
+      if (d?.id) seen.add(d.id);
+    }
+  },
+);
+
+function makeSplitArbiterDef(requiredCovers: ReadonlyArray<string>): OutputSchema<SplitArbiterOutput> {
+  return s.refine(
+    s.object({
+      parts: SPLIT_PARTS_DEF,
+      decisions: s.array(
+        s.object({
+          id: s.string({ nonEmpty: true, trim: true }),
+          question: s.string({ nonEmpty: true, trim: true }),
+          answer: s.string({ nonEmpty: true, trim: true }),
+          rationale: s.string({ nonEmpty: true, trim: true }),
+          parts: s.array(s.string({ nonEmpty: true, trim: true }), { minItems: 1 }),
+          covers: s.array(s.string({ nonEmpty: true, trim: true })),
+        }),
+      ),
+      summary: s.string({ nonEmpty: true, trim: true }),
+    }),
+    (parsed, _raw, path, errors) => {
+      const label = path || "output";
+      if (!partsParsedCleanly(parsed.parts)) return;
+      orderSplitParts(parsed.parts, `${label}.parts`, errors);
+      const partIds = new Set(parsed.parts.map((p) => p.id));
+      const decisionIds = new Set<string>();
+      const covered = new Set<string>();
+      for (const d of parsed.decisions ?? []) {
+        if (!d) continue;
+        if (decisionIds.has(d.id)) errors.push(`${label}.decisions has duplicate id '${d.id}'`);
+        decisionIds.add(d.id);
+        for (const partId of d.parts ?? []) {
+          if (!partIds.has(partId)) errors.push(`${label}.decisions '${d.id}' names unknown part '${partId}'`);
+        }
+        for (const c of d.covers ?? []) covered.add(c);
+      }
+      for (const id of requiredCovers) {
+        if (!covered.has(id)) errors.push(`${label}.decisions must answer proposed decision '${id}' (list it in some decision's covers)`);
+      }
+    },
+  );
+}
+
+export function getSplitProposalOutputSchema(): Record<string, unknown> {
+  return SPLIT_PROPOSAL_DEF.toJsonSchema();
+}
+
+export function validateSplitProposalOutput(role: CheckerRole, output: unknown): SplitProposalOutput {
+  return parseCheckerDef(role, SPLIT_PROPOSAL_DEF, output);
+}
+
+export function getSplitArbiterOutputSchema(): Record<string, unknown> {
+  return makeSplitArbiterDef([]).toJsonSchema();
+}
+
+export function validateSplitArbiterOutput(output: unknown, requiredCovers: ReadonlyArray<string>): SplitArbiterOutput {
+  return parseCheckerDef("arbiter", makeSplitArbiterDef(requiredCovers), output);
+}
