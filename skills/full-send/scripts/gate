@@ -2278,14 +2278,12 @@ def diff_added_tests(base: str, head: str) -> tuple[list[str], list[str]]:
     for file_key in sorted(head_by_file):
         head_names = head_by_file[file_key]
         base_counts = Counter(base_by_file.get(file_key, []))
-        head_counts = Counter(head_names)
         seen: Counter[str] = Counter()
         target = added_journeys if is_journey_file(file_key) else added_tests
         for name in head_names:
             seen[name] += 1
             if seen[name] > base_counts[name]:
-                suffix = f'#{seen[name]}' if head_counts[name] > 1 else ''
-                target.append(f'{file_key}::{name}{suffix}')
+                target.append(f'{file_key}::{name}')
     return added_journeys, added_tests
 
 
@@ -2324,12 +2322,114 @@ def _safe_write_overlay_bytes(root: Path, rel_path: str, data: bytes, *, head: s
         os.chmod(dst, perm)
 
 
-ANSI_ESCAPE_RE = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
-ZERO_TESTS_RAN_RE = re.compile(
-    r'(?i)\b(?:ran\s+0\s+tests?|running\s+0\s+tests?|collected\s+0\s+items?|'
-    r'0\s+passed,\s*0\s+failed|no\s+tests?\s+(?:ran|found|to\s+run))\b'
-)
-UNITTEST_RUN_RE = re.compile(r'^([A-Za-z_]\w*)\s+\(([A-Za-z0-9_.]+)\)\s+\.\.\.\s+(ok|FAIL|ERROR)\s*$')
+_UNITTEST_RUN_SCRIPT = """
+import json, os, sys, unittest
+
+out_path = sys.argv[1]
+rel_file = sys.argv[2]
+k_json = sys.argv[3]
+targets = sys.argv[4:]
+root = os.getcwd()
+if root not in sys.path:
+    sys.path.insert(0, root)
+d = os.path.dirname(rel_file) or '.'
+f = os.path.basename(rel_file)
+stem = os.path.splitext(f)[0]
+abs_d = os.path.abspath(d)
+if abs_d not in sys.path:
+    sys.path.append(abs_d)
+
+pkg_prefix = rel_file[:-3].replace('/', '.') + '.'
+stem_prefix = stem + '.'
+
+def strip_prefix(tid):
+    for pfx in (pkg_prefix, stem_prefix):
+        if tid.startswith(pfx):
+            return tid[len(pfx):]
+    return tid
+
+class _JsonResult(unittest.TestResult):
+    def __init__(self):
+        super().__init__()
+        self.records = []
+
+    def _rec(self, test, outcome):
+        tid = test.id()
+        if tid.startswith('unittest.loader._FailedTest') or test.__class__.__name__ == '_FailedTest':
+            self.records.append({'id': tid, 'outcome': 'load_error'})
+            return
+        self.records.append({'id': strip_prefix(tid), 'full_id': tid, 'outcome': outcome})
+
+    def addSuccess(self, test):
+        super().addSuccess(test)
+        self._rec(test, 'pass')
+
+    def addFailure(self, test, err):
+        super().addFailure(test, err)
+        self._rec(test, 'fail')
+
+    def addError(self, test, err):
+        super().addError(test, err)
+        self._rec(test, 'error')
+
+    def addSkip(self, test, reason):
+        super().addSkip(test, reason)
+        self._rec(test, 'skip')
+
+    def addExpectedFailure(self, test, err):
+        super().addExpectedFailure(test, err)
+        self._rec(test, 'expected_failure')
+
+    def addUnexpectedSuccess(self, test):
+        super().addUnexpectedSuccess(test)
+        self._rec(test, 'fail')
+
+loader = unittest.TestLoader()
+k_pats = json.loads(k_json)
+if k_pats:
+    loader.testNamePatterns = [p if '*' in p else f'*{p}*' for p in k_pats]
+norm_targets = [t[:-3].replace('/', '.') if t.endswith('.py') else t for t in targets]
+suite = loader.loadTestsFromNames(norm_targets)
+res = _JsonResult()
+suite.run(res)
+with open(out_path, 'w', encoding='utf-8') as fh:
+    json.dump(res.records, fh)
+sys.exit(0 if res.wasSuccessful() else 1)
+"""
+
+
+def _parse_unittest_command(command: list[str]) -> tuple[str, list[str], list[str]] | None:
+    """Parse `python -m unittest [flags] <targets...>` into (python_exe, targets, k_patterns)."""
+    if len(command) < 4 or command[1] != '-m' or command[2] != 'unittest':
+        return None
+    py_exe = command[0]
+    targets: list[str] = []
+    k_patterns: list[str] = []
+    i = 3
+    while i < len(command):
+        arg = command[i]
+        if arg == 'discover':
+            return None
+        if arg in ('-v', '--verbose', '-q', '--quiet', '-f', '--failfast', '-c', '--catch', '-b', '--buffer', '--locals'):
+            i += 1
+            continue
+        if arg == '-k':
+            if i + 1 >= len(command):
+                return None
+            k_patterns.append(command[i + 1])
+            i += 2
+            continue
+        if arg.startswith('-k='):
+            k_patterns.append(arg[3:])
+            i += 1
+            continue
+        if arg.startswith('-'):
+            return None
+        targets.append(arg)
+        i += 1
+    if not targets:
+        return None
+    return py_exe, targets, k_patterns
 
 
 def _verify_bun_junit_outcome(
@@ -2341,76 +2441,72 @@ def _verify_bun_junit_outcome(
 ) -> str | None:
     """Verify Bun's JUnit XML proves the exact (file, suite > test) ran and failed (or passed)."""
     norm_target = _norm_repo_rel(target_file)
-    raw_name = target_name.split('#', 1)[0]
     try:
         entries = _parse_bun_junit_xml(xml_path, worktree)
     except ET.ParseError as e:
-        return f'cannot parse Bun JUnit XML for {norm_target}::{raw_name}: {e}'
+        return f'cannot parse Bun JUnit XML for {norm_target}::{target_name}: {e}'
     outcomes = [
         status
         for rel_file, full_name, status in entries
-        if rel_file == norm_target and full_name == raw_name and status != 'skip'
+        if rel_file == norm_target and full_name == target_name and status != 'skip'
     ]
     if not outcomes:
         return (
-            f'runner output did not prove test {norm_target}::{raw_name} ran and '
+            f'runner output did not prove test {norm_target}::{target_name} ran and '
             f'{"failed" if expected == "fail" else "passed"} '
             '(compile/import errors and skipped tests do not count)'
         )
     if expected == 'fail':
         if 'pass' in outcomes:
-            return f'test {norm_target}::{raw_name} PASSED on base even though the command exited non-zero'
+            return f'test {norm_target}::{target_name} PASSED on base even though the command exited non-zero'
         return None
     if 'fail' in outcomes:
-        return f'test {norm_target}::{raw_name} FAILED on head even though the command exited 0'
+        return f'test {norm_target}::{target_name} FAILED on head even though the command exited 0'
     return None
 
 
-def _verify_python_test_outcome(
-    output: bytes,
+def _verify_unittest_json_outcome(
+    json_path: Path,
     target_file: str,
     target_name: str,
     expected: str,
 ) -> str | None:
-    """Verify Python unittest -v runner output proves the specific target test ran and failed (or passed)."""
-    text = ANSI_ESCAPE_RE.sub('', output.decode('utf-8', errors='replace'))
-    if ZERO_TESTS_RAN_RE.search(text):
-        return f'runner reported 0 tests ran for {target_file}::{target_name}'
-
+    """Verify structured unittest.TestResult JSON proves the exact target test ran and failed (or passed)."""
     norm_target = _norm_repo_rel(target_file)
-    raw_name = target_name.split('#', 1)[0]
-    parts = [p for p in re.split(r'(?:\.|::)', raw_name) if p]
-    leaf = parts[-1] if parts else raw_name
-    class_parts = parts[:-1]
-    file_stem = PurePosixPath(norm_target).stem
-
+    if not json_path.is_file():
+        return (
+            f'runner output did not prove test {norm_target}::{target_name} ran and '
+            f'{"failed" if expected == "fail" else "passed"} '
+            '(compile/import errors do not count)'
+        )
+    try:
+        records = json.loads(json_path.read_text(encoding='utf-8'))
+    except ValueError as e:
+        return f'cannot parse unittest TestResult JSON for {norm_target}::{target_name}: {e}'
     outcomes: list[str] = []
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line:
+    for rec in records:
+        if not isinstance(rec, dict):
             continue
-        m_u = UNITTEST_RUN_RE.match(line)
-        if m_u:
-            method, qual, st = m_u.groups()
-            qual_parts = qual.split('.')
-            owner_parts = qual_parts[:-1] if qual_parts and qual_parts[-1] == method else qual_parts
-            if method == leaf and file_stem in owner_parts:
-                if not class_parts or owner_parts[-len(class_parts):] == class_parts:
-                    outcomes.append('pass' if st == 'ok' else 'fail')
+        rid = rec.get('id')
+        outcome = rec.get('outcome')
+        if rid != target_name:
             continue
-
+        if outcome == 'pass':
+            outcomes.append('pass')
+        elif outcome in ('fail', 'error'):
+            outcomes.append('fail')
     if not outcomes:
         return (
-            f'runner output did not prove test {norm_target}::{raw_name} ran and '
+            f'runner output did not prove test {norm_target}::{target_name} ran and '
             f'{"failed" if expected == "fail" else "passed"} '
-            '(pass a verbose flag like -v so per-test outcomes are printed; compile/import errors do not count)'
+            '(compile/import errors and skipped tests do not count)'
         )
     if expected == 'fail':
         if 'pass' in outcomes:
-            return f'test {norm_target}::{raw_name} PASSED on base even though the command exited non-zero'
+            return f'test {norm_target}::{target_name} PASSED on base even though the command exited non-zero'
         return None
     if 'fail' in outcomes:
-        return f'test {norm_target}::{raw_name} FAILED on head even though the command exited 0'
+        return f'test {norm_target}::{target_name} FAILED on head even though the command exited 0'
     return None
 
 
@@ -2453,21 +2549,28 @@ def record_bugfix_test(args: argparse.Namespace) -> int:
         die(f'bug-fix test {canonical} must live in a standalone test file, not production file {target_file}')
 
     is_bun_target = bool(BUN_TEST_FILE_RE.search(target_file))
-    if is_bun_target and _inject_bun_junit_reporter(args.command, Path('dummy.xml')) is None:
-        die(f'bug-fix verification for Bun test {canonical} must run `bun test ...` so structured JUnit XML outcomes can be verified')
+    unittest_spec: tuple[str, list[str], list[str]] | None = None
+    if is_bun_target:
+        if _inject_bun_junit_reporter(args.command, Path('dummy.xml')) is None:
+            die(f'bug-fix verification for Bun test {canonical} must run `bun test ...` so structured JUnit XML outcomes can be verified')
+    elif target_file.endswith('.py'):
+        unittest_spec = _parse_unittest_command(args.command)
+        if unittest_spec is None:
+            die(f'bug-fix verification for Python test {canonical} must run `python3 -m unittest <target>` so structured TestResult outcomes can be verified')
+    else:
+        die(f'bug-fix test {canonical} is not a supported Python unittest or Bun test file')
 
     # Anti-bundling check: command must target this test (or its file when it is the sole added test in that file).
     same_file_added = [t for t in all_added if t.startswith(f'{target_file}::')]
     cmd_str = shlex.join(args.command)
-    base_name_no_dup = target_name.split('#', 1)[0]
-    leaf = re.split(r'(?:\.|::|\s*>\s*)', base_name_no_dup)[-1]
-    targets_name = (base_name_no_dup in cmd_str) or (leaf in cmd_str)
+    leaf = re.split(r'(?:\.|::|\s*>\s*)', target_name)[-1]
+    targets_name = (target_name in cmd_str) or (leaf in cmd_str)
     targets_file = (target_file in cmd_str) or (PurePosixPath(target_file).stem in cmd_str)
     if len(same_file_added) > 1 and not targets_name:
         die(f'file {target_file} adds {len(same_file_added)} tests, so the bugfix-test command must target '
-            f'{base_name_no_dup!r} directly (command: `{cmd_str}`)')
+            f'{target_name!r} directly (command: `{cmd_str}`)')
     if len(same_file_added) == 1 and not (targets_name or targets_file):
-        die(f'bugfix-test command must name test {base_name_no_dup!r} or file {target_file!r} (command: `{cmd_str}`)')
+        die(f'bugfix-test command must name test {target_name!r} or file {target_file!r} (command: `{cmd_str}`)')
 
     diff_proc = run(['git', 'diff', '--name-status', '-z', '--no-renames', '--no-relative', base_sha, head])
     if diff_proc.returncode != 0:
@@ -2490,8 +2593,8 @@ def record_bugfix_test(args: argparse.Namespace) -> int:
     with tempfile.TemporaryDirectory(prefix='tstack-bugfix-verify-') as td:
         base_wt = Path(td) / 'base'
         head_wt = Path(td) / 'head'
-        base_xml = Path(td) / 'base-junit.xml'
-        head_xml = Path(td) / 'head-junit.xml'
+        base_out_file = Path(td) / ('base-junit.xml' if is_bun_target else 'base-unittest.json')
+        head_out_file = Path(td) / ('head-junit.xml' if is_bun_target else 'head-unittest.json')
         created_wts: list[Path] = []
         try:
             for wt, rev in ((base_wt, base_sha), (head_wt, head)):
@@ -2513,32 +2616,37 @@ def record_bugfix_test(args: argparse.Namespace) -> int:
                         _safe_write_overlay_bytes(base_wt, rel, blob, head=head, base=base_sha)
                         test_file_hashes[rel] = hashlib.sha256(blob).hexdigest()
 
-            base_cmd = _inject_bun_junit_reporter(args.command, base_xml) if is_bun_target else args.command
-            assert base_cmd is not None
-            base_proc = subprocess.run(base_cmd, cwd=base_wt, env=run_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            def build_cmd(out_file: Path) -> list[str]:
+                if is_bun_target:
+                    cmd = _inject_bun_junit_reporter(args.command, out_file)
+                    assert cmd is not None
+                    return cmd
+                assert unittest_spec is not None
+                py_exe, ut_targets, k_pats = unittest_spec
+                return [py_exe, '-c', _UNITTEST_RUN_SCRIPT, str(out_file), target_file, json.dumps(k_pats), *ut_targets]
+
+            base_proc = subprocess.run(build_cmd(base_out_file), cwd=base_wt, env=run_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             base_output = base_proc.stdout or b''
             if base_proc.returncode == 0:
                 die(f'bug-fix test {canonical} PASSED on base {base_sha[:12]} (exit 0); '
                     'a bug-fix test must FAIL on base and PASS on head', 1)
             base_outcome_err = (
-                _verify_bun_junit_outcome(base_xml, base_wt, target_file, target_name, 'fail')
+                _verify_bun_junit_outcome(base_out_file, base_wt, target_file, target_name, 'fail')
                 if is_bun_target
-                else _verify_python_test_outcome(base_output, target_file, target_name, 'fail')
+                else _verify_unittest_json_outcome(base_out_file, target_file, target_name, 'fail')
             )
             if base_outcome_err:
                 die(f'bug-fix test {canonical} base verification rejected: {base_outcome_err}', 1)
 
-            head_cmd = _inject_bun_junit_reporter(args.command, head_xml) if is_bun_target else args.command
-            assert head_cmd is not None
-            head_proc = subprocess.run(head_cmd, cwd=head_wt, env=run_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            head_proc = subprocess.run(build_cmd(head_out_file), cwd=head_wt, env=run_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             head_output = head_proc.stdout or b''
             if head_proc.returncode != 0:
                 detail = head_output.decode('utf-8', errors='replace').strip()[:400]
                 die(f'bug-fix test {canonical} FAILED on head {head[:12]} (exit {head_proc.returncode}): {detail}', 1)
             head_outcome_err = (
-                _verify_bun_junit_outcome(head_xml, head_wt, target_file, target_name, 'pass')
+                _verify_bun_junit_outcome(head_out_file, head_wt, target_file, target_name, 'pass')
                 if is_bun_target
-                else _verify_python_test_outcome(head_output, target_file, target_name, 'pass')
+                else _verify_unittest_json_outcome(head_out_file, target_file, target_name, 'pass')
             )
             if head_outcome_err:
                 die(f'bug-fix test {canonical} head verification rejected: {head_outcome_err}', 1)

@@ -2529,6 +2529,7 @@ class GateTests(unittest.TestCase):
             '    def test_add(self):\n        self.assertEqual(add(1, 2), 3)\n'
             '    def test_feature_commutes(self):\n        self.assertEqual(add(4, 5), 9)\n'
             '    def test_bugfix_rejects_none(self):\n'
+            '        """Rejects None inputs cleanly."""\n'
             '        with self.assertRaises(ValueError):\n            add(None, 1)\n\n\n'
             'class Other(unittest.TestCase):\n'
             '    def test_feature_commutes(self):\n'
@@ -2539,10 +2540,10 @@ class GateTests(unittest.TestCase):
             'import { describe, expect, test } from "bun:test";\n'
             'import { safeAdd } from "./calc.ts";\n'
             'describe("alpha", () => {\n'
-            '  test("dup", () => { expect(() => safeAdd(null, 1)).toThrow("null not allowed"); });\n'
+            '  test("dup #42", () => { expect(() => safeAdd(null, 1)).toThrow("null not allowed"); });\n'
             '});\n'
             'describe("beta", () => {\n'
-            '  test("dup", () => { expect(safeAdd(2, 3)).toBe(5); });\n'
+            '  test("dup #42", () => { expect(safeAdd(2, 3)).toBe(5); });\n'
             '});\n'
         )
         git(f.work, 'add', '.')
@@ -2578,47 +2579,47 @@ class GateTests(unittest.TestCase):
         self.assertEqual(bad_same_leaf.returncode, 1, bad_same_leaf.stdout + bad_same_leaf.stderr)
         self.assertIn('PASSED', bad_same_leaf.stderr)
 
-        # 3. Bun wrong-suite rejection: `alpha > dup` failing MUST NOT prove `beta > dup` failed
-        #    (neither when both run nor when only `alpha > dup` runs)!
+        # 3. Bun wrong-suite rejection: `alpha > dup #42` failing MUST NOT prove `beta > dup #42` failed
+        #    (neither when both run nor when only `alpha > dup #42` runs)!
         bad_bun_both = f.gate(
-            'record', 'bugfix-test', '--test', 'suite.test.ts::beta > dup', '--',
-            'bun', 'test', 'suite.test.ts', '-t', 'dup',
+            'record', 'bugfix-test', '--test', 'suite.test.ts::beta > dup #42', '--',
+            'bun', 'test', 'suite.test.ts', '-t', 'dup #42',
             env=env,
         )
         self.assertEqual(bad_bun_both.returncode, 1, bad_bun_both.stdout + bad_bun_both.stderr)
         self.assertIn('PASSED', bad_bun_both.stderr)
 
         bad_bun_wrong_suite = f.gate(
-            'record', 'bugfix-test', '--test', 'suite.test.ts::beta > dup', '--',
-            'bun', 'test', 'suite.test.ts', '-t', 'alpha dup',
+            'record', 'bugfix-test', '--test', 'suite.test.ts::beta > dup #42', '--',
+            'bun', 'test', 'suite.test.ts', '-t', 'alpha dup #42',
             env=env,
         )
         self.assertEqual(bad_bun_wrong_suite.returncode, 1, bad_bun_wrong_suite.stdout + bad_bun_wrong_suite.stderr)
         self.assertIn('did not prove test', bad_bun_wrong_suite.stderr)
 
-        # 4. Non-verbose / no runner proof (even if exit 1 on base and exit 0 on head) MUST be refused!
+        # 4. Non-runner / unstructured command (even if exit 1 on base and exit 0 on head) MUST be refused!
         bad_no_proof = f.gate(
             'record', 'bugfix-test', '--test', 'test_app.py::T.test_bugfix_rejects_none', '--',
-            sys.executable, '-m', 'unittest', 'test_app.T.test_bugfix_rejects_none',
+            sys.executable, '-c', 'import sys; sys.exit(1)', 'test_bugfix_rejects_none',
             env=env,
         )
-        self.assertEqual(bad_no_proof.returncode, 1, bad_no_proof.stdout + bad_no_proof.stderr)
-        self.assertIn('did not prove test', bad_no_proof.stderr)
+        self.assertEqual(bad_no_proof.returncode, 2, bad_no_proof.stdout + bad_no_proof.stderr)
+        self.assertIn('must run `python3 -m unittest <target>`', bad_no_proof.stderr)
 
         # 5. Untargeted command when multiple tests were added in the same file MUST be refused!
         bad_untargeted = f.gate(
             'record', 'bugfix-test', '--test', 'test_app.py::T.test_feature_commutes', '--',
-            sys.executable, '-m', 'unittest', '-v', 'test_app',
+            sys.executable, '-m', 'unittest', 'test_app',
             env=env,
         )
         self.assertEqual(bad_untargeted.returncode, 2, bad_untargeted.stdout + bad_untargeted.stderr)
         self.assertIn('must target', bad_untargeted.stderr)
 
-        # 6. Mechanically verify all 3 real bug-fix tests (2 Python + 1 Bun `alpha > dup`)!
+        # 6. Mechanically verify all 3 real bug-fix tests (2 Python including docstring + 1 Bun `alpha > dup #42`)!
         for test_id, cmd in (
-            ('test_app.py::T.test_bugfix_rejects_none', [sys.executable, '-m', 'unittest', '-v', 'test_app.T.test_bugfix_rejects_none']),
-            ('test_app.py::Other.test_feature_commutes', [sys.executable, '-m', 'unittest', '-v', 'test_app.Other.test_feature_commutes']),
-            ('suite.test.ts::alpha > dup', ['bun', 'test', 'suite.test.ts', '-t', 'alpha dup']),
+            ('test_app.py::T.test_bugfix_rejects_none', [sys.executable, '-m', 'unittest', 'test_app.T.test_bugfix_rejects_none']),
+            ('test_app.py::Other.test_feature_commutes', [sys.executable, '-m', 'unittest', 'test_app.Other.test_feature_commutes']),
+            ('suite.test.ts::alpha > dup #42', ['bun', 'test', 'suite.test.ts', '-t', 'alpha dup #42']),
         ):
             good_bf = f.gate('record', 'bugfix-test', '--test', test_id, '--', *cmd, env=env)
             self.assertEqual(good_bf.returncode, 0, good_bf.stdout + good_bf.stderr)
