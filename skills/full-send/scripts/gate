@@ -2384,6 +2384,11 @@ class _JsonResult(unittest.TestResult):
         super().addUnexpectedSuccess(test)
         self._rec(test, 'fail')
 
+    def addSubTest(self, test, subtest, err):
+        super().addSubTest(test, subtest, err)
+        if err is not None and not issubclass(err[0], unittest.SkipTest):
+            self._rec(test, 'fail')
+
 loader = unittest.TestLoader()
 k_pats = json.loads(k_json)
 if k_pats:
@@ -2975,7 +2980,7 @@ def evaluate(repo: str, number: int, *, auto: bool = False) -> list[Json]:
             add('test_budget', False, str(e))
         else:
             bugfix_recs = [r for r in on_head if r['kind'] == 'bugfix_test' and for_pr(r, number)]
-            verified_bugfix: set[str] = set()
+            verified_bugfix: Counter[str] = Counter()
             stale_bugfix_bases: list[str] = []
             for br in bugfix_recs:
                 if br.get('base') != budget_base:
@@ -2999,10 +3004,21 @@ def evaluate(repo: str, number: int, *, auto: bool = False) -> list[Json]:
                     continue
                 for tid in br.get('tests') or []:
                     if isinstance(tid, str) and tid:
-                        verified_bugfix.add(tid)
+                        verified_bugfix[tid] = 1
 
-            counted_journeys = [t for t in added_journeys if t not in verified_bugfix]
-            counted_tests = [t for t in added_tests if t not in verified_bugfix]
+            remaining_exempt = Counter(verified_bugfix)
+            counted_journeys: list[str] = []
+            for t in added_journeys:
+                if remaining_exempt[t] > 0:
+                    remaining_exempt[t] -= 1
+                else:
+                    counted_journeys.append(t)
+            counted_tests: list[str] = []
+            for t in added_tests:
+                if remaining_exempt[t] > 0:
+                    remaining_exempt[t] -= 1
+                else:
+                    counted_tests.append(t)
             exempt_count = (len(added_journeys) - len(counted_journeys)) + (len(added_tests) - len(counted_tests))
             ak_latest = ak_recs[-1] if ak_recs else None
             stale_note = (
