@@ -119,9 +119,9 @@ async function runFourRoundReview(name: string, withFixBuilder: boolean) {
   );
 }
 
-describe("fix_builder: review fix turns from round 3 on run on a stronger model", () => {
-  test("validates optional fix_builder lock role, launches round 3+ review fixes on fix_builder, and keeps locks without it on builder", async () => {
-    expect(FIX_BUILDER_FROM_ROUND).toBe(3);
+describe("fix_builder: review fix turns from round 2 on run on a stronger model", () => {
+  test("validates optional fix_builder lock role, launches round 2+ review fixes on fix_builder, and keeps locks without it on builder", async () => {
+    expect(FIX_BUILDER_FROM_ROUND).toBe(2);
 
     // Optional lock validation: absent, shipped Claude Opus 5.5 default, and cross-family rejection.
     const withoutRole = validateLockFile(JSON.parse(lockJson(false)));
@@ -142,40 +142,49 @@ describe("fix_builder: review fix turns from round 3 on run on a stronger model"
     expect(sameFamily.errors).toContain("Cross-family violation: reviewer and fix_builder share family 'openai'.");
     expect(sameFamily.errors).toContain("Cross-family violation: integrity_judge and fix_builder share family 'openai'.");
 
-    // With fix_builder: round 3's fix launches one fresh thread on Claude Opus 5.5; rounds 1 and 2 stay on builder.
-    const r = await runFourRoundReview("fix-builder-round-3", true);
+    // With fix_builder: round 1 stays on the builder; rounds 2 and 3 launch fresh threads on Claude Opus 5.5.
+    const r = await runFourRoundReview("fix-builder-round-2", true);
     expect(r.final.status).toBe("completed");
-    expect(r.fixLaunches).toHaveLength(1);
-    const launch = r.fixLaunches[0]!;
-    expect(launch.providerInstanceId).toBe("claudeAgent");
-    expect(launch.model).toBe("claude-opus-5-5");
-    expect(launch.clientRequestId).toContain(":fix:review:round-3:");
+    expect(r.fixLaunches).toHaveLength(2);
+    const [launch2, launch3] = r.fixLaunches;
+    expect(launch2!.providerInstanceId).toBe("claudeAgent");
+    expect(launch2!.model).toBe("claude-opus-5-5");
+    expect(launch2!.clientRequestId).toContain(":fix:review:round-2:");
+    expect(launch3!.providerInstanceId).toBe("claudeAgent");
+    expect(launch3!.model).toBe("claude-opus-5-5");
+    expect(launch3!.clientRequestId).toContain(":fix:review:round-3:");
     expect(r.fixSends.map((c) => String(c.args.clientRequestId))).toEqual([
       expect.stringContaining(":fix:review:round-1:"),
-      expect.stringContaining(":fix:review:round-2:"),
     ]);
     expect(r.fixSends.every((c) => c.args.threadId === r.buildThread!.threadId)).toBe(true);
 
-    // The fresh thread carries the request, the whole must-stay-fixed list and every current finding.
-    const brief = launch.messages[0]!;
-    expect(brief).toContain("Set x to the right value.");
-    expect(brief).toContain(MUST_STAY_FIXED);
-    for (const id of ["R1B1", "R1B2", "R2B1", "R2B2"]) expect(brief).toContain(`[${id}]`);
-    expect(brief).toContain("### Every finding from this review round");
-    expect(brief).toContain("[R3B1] (blocker, r3-b1) app.py:1: Round 3 blocker 1");
+    // Each fresh thread carries the request, the whole must-stay-fixed list and every current finding.
+    const brief2 = launch2!.messages[0]!;
+    expect(brief2).toContain("Set x to the right value.");
+    expect(brief2).toContain(MUST_STAY_FIXED);
+    for (const id of ["R1B1", "R1B2"]) expect(brief2).toContain(`[${id}]`);
+    expect(brief2).toContain("[R2B1] (blocker, r2-b1) app.py:1: Round 2 blocker 1");
+
+    const brief3 = launch3!.messages[0]!;
+    expect(brief3).toContain("Set x to the right value.");
+    expect(brief3).toContain(MUST_STAY_FIXED);
+    for (const id of ["R1B1", "R1B2", "R2B1", "R2B2"]) expect(brief3).toContain(`[${id}]`);
+    expect(brief3).toContain("### Every finding from this review round");
+    expect(brief3).toContain("[R3B1] (blocker, r3-b1) app.py:1: Round 3 blocker 1");
 
     // The journal says which model ran each fix turn.
     expect(r.reviewFixStarts.map((e) => [e.attempt, e.fixRole, e.model])).toEqual([
       [1, "builder", "gemini-4-neon"],
-      [2, "builder", "gemini-4-neon"],
+      [2, "fix_builder", "claude-opus-5-5"],
       [3, "fix_builder", "claude-opus-5-5"],
     ]);
     expect(r.reviewFixDone.map((e) => [e.fixRole, e.provider, e.model])).toEqual([
       ["builder", "antigravity", "gemini-4-neon"],
-      ["builder", "antigravity", "gemini-4-neon"],
+      ["fix_builder", "claudeAgent", "claude-opus-5-5"],
       ["fix_builder", "claudeAgent", "claude-opus-5-5"],
     ]);
-    expect(r.reviewFixDone[2]!.threadId).toBe(launch.threadId);
+    expect(r.reviewFixDone[1]!.threadId).toBe(launch2!.threadId);
+    expect(r.reviewFixDone[2]!.threadId).toBe(launch3!.threadId);
 
     // The builder's thread stays the builder's for later turns.
     expect(r.final.build?.threadId).toBe(r.buildThread!.threadId);

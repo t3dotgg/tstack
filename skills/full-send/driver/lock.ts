@@ -26,7 +26,7 @@ export type RoleName = (typeof REQUIRED_ROLES)[number];
  */
 export const OPTIONAL_ROLES = ["fix_builder"] as const;
 export type OptionalRoleName = (typeof OPTIONAL_ROLES)[number];
-export const FIX_BUILDER_FROM_ROUND = 3;
+export const FIX_BUILDER_FROM_ROUND = 2;
 
 export const MODEL_FAMILIES = ["anthropic", "openai", "google", "xai"] as const;
 export type ModelFamily = (typeof MODEL_FAMILIES)[number];
