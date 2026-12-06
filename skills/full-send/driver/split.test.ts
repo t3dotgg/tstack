@@ -1,10 +1,10 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseJournalFile, replayJournal, resolveRunPaths } from "./journal.ts";
 import type { BuildContext } from "./pipeline.ts";
-import type { MergeRunner } from "./pr.ts";
+import { fetchOriginBaseBranch, type MergeRunner } from "./pr.ts";
 import {
   approveReviewOut, noContractKeyOut, runGit, withPipelineScenario, type PipelineScenario,
 } from "./test_helpers/pipeline_scenario.ts";
@@ -155,6 +155,61 @@ describe("split stage", () => {
         expect(childState(s, `${init.runId}-p2`).status).toBe("completed");
         const partStarts = parseJournalFile(init.runPaths.journalPath).entries.filter((e) => e.type === "part_started");
         expect(partStarts.length).toBe(2);
+      },
+    );
+  });
+
+  test("the next part never starts from a stale base, and an interrupted child creation does not block resume", async () => {
+    await withPipelineScenario(
+      tmpDir, "split-stale-base",
+      { bareRemote: true, fakeT3: { outputHandler: checkerHandler, splitOutputHandler: splitHandler } },
+      async (s) => {
+        const init = s.initRun({ requestBytes: Buffer.from(ORIGINAL_REQUEST, "utf8") });
+        const { buildRunner } = partRunners(s);
+        // The host merges each part with a merge commit the local checkout has never seen, as GitHub does.
+        const peerDir = join(s.caseDir, "peer");
+        runGit(["clone", "-q", s.bareRemoteDir!, peerDir], s.caseDir);
+        runGit(["config", "user.name", "host"], peerDir);
+        runGit(["config", "user.email", "host@example.invalid"], peerDir);
+        let fetchBroken = false;
+        const mergeRunner: MergeRunner = {
+          async mergePr(input) {
+            runGit(["pull", "-q", "--ff-only", "origin", "main"], peerDir);
+            runGit(["fetch", "-q", s.repoDir, input.headSha], peerDir);
+            runGit(["merge", "-q", "--no-ff", "-m", "merge part", input.headSha], peerDir);
+            runGit(["push", "-q", "origin", "HEAD:main"], peerDir);
+            const mergeCommitSha = runGit(["rev-parse", "HEAD"], peerDir);
+            fetchBroken = true;
+            if (s.prClient.pr) s.prClient.pr = { ...s.prClient.pr, state: "MERGED", mergeCommitSha };
+            return { merged: true, mergeCommitSha, method: "merge", alreadyMerged: false };
+          },
+        };
+        const opts = {
+          buildRunner, mergeRunner, sleepMsFn: async () => undefined,
+          fetchBase: ((repoRoot, baseBranch, env, o) =>
+            fetchBroken && o?.force
+              ? { attempted: true, ok: false, detail: "simulated fetch failure" }
+              : fetchOriginBaseBranch(repoRoot, baseBranch, env, o)) as typeof fetchOriginBaseBranch,
+        };
+
+        const stopped = await s.run(opts);
+        const p1 = childState(s, `${init.runId}-p1`);
+        expect(p1.status).toBe("completed");
+        expect(stopped.status).toBe("stopped");
+        expect(stopped.runStopped?.stopReason).toBe("split_base_not_merged");
+        expect(stopped.split?.partRuns.P2).toBeUndefined();
+
+        // A crash inside the child's creation: directory reserved, request written, no run_created.
+        const p2Paths = resolveRunPaths(s.stateDir, `${init.runId}-p2`);
+        mkdirSync(p2Paths.runDir, { recursive: true });
+        writeFileSync(p2Paths.requestPath, "partial\n");
+
+        fetchBroken = false;
+        const resumed = await s.run(opts);
+        expect(resumed.status).toBe("completed");
+        const p2 = childState(s, `${init.runId}-p2`);
+        expect(p2.status).toBe("completed");
+        expect(p2.baseSha).toBe(p1.merge!.mergeCommitSha);
       },
     );
   });

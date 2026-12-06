@@ -7,13 +7,14 @@
  * pipeline on top of the previous part's merged base. The parent completes when the last part merges.
  */
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { assembleBrief } from "./brief.ts";
 import { reconcileAllPendingCappedCheckers, runChecker } from "./checker.ts";
 import { omitUndefined } from "./codec.ts";
 import { initializeRun } from "./driver.ts";
 import {
   type JournalEntry,
+  parseJournalFile,
   type ReplayedRunState,
   replayJournal,
   resolveRunPaths,
@@ -312,21 +313,39 @@ function mirroredStopDetails(entries: ReadonlyArray<JournalEntry>, childRunId: s
   });
 }
 
-function resolveMergedBase(ctx: PipelineContext, previous: SplitPartRunRecord): string {
-  const state = ctx.state();
-  const repoRoot = state.repoRoot!;
-  ctx.fetchBase(repoRoot, ctx.baseBranch, ctx.env, { force: true });
-  const remote = runGitSync(["rev-parse", "--verify", `origin/${ctx.baseBranch}^{commit}`], repoRoot);
+/** Attempts to fetch a base that contains the previous part's merge before a part stops as split_base_not_merged. */
+export const SPLIT_BASE_FETCH_ATTEMPTS = 3;
+const SPLIT_BASE_FETCH_BACKOFF_MS = 5_000;
+
+type MergedBase = { readonly ok: true; readonly base: string } | { readonly ok: false; readonly reason: string };
+
+function tryMergedBase(ctx: PipelineContext, repoRoot: string, previous: SplitPartRunRecord): MergedBase {
   const merged = previous.mergeCommitSha;
-  const mergedKnown = merged ? runGitSync(["cat-file", "-e", `${merged}^{commit}`], repoRoot).exitCode === 0 : false;
-  const base = remote.exitCode === 0 ? remote.stdout : mergedKnown ? merged! : undefined;
-  if (!base) {
-    throw new Error(`Cannot resolve the base for the part after ${previous.partId}: origin/${ctx.baseBranch} is unavailable and merge commit '${merged ?? "none"}' is not in the local repository.`);
+  if (!merged) return { ok: false, reason: `part ${previous.partId} completed without a recorded merge commit` };
+  const fetched = ctx.fetchBase(repoRoot, ctx.baseBranch, ctx.env, { force: true });
+  if (!fetched.attempted || !fetched.ok) return { ok: false, reason: `fetching origin/${ctx.baseBranch} failed: ${fetched.detail}` };
+  const remote = runGitSync(["rev-parse", "--verify", `origin/${ctx.baseBranch}^{commit}`], repoRoot);
+  if (remote.exitCode !== 0) return { ok: false, reason: `origin/${ctx.baseBranch} does not resolve after the fetch` };
+  if (runGitSync(["merge-base", "--is-ancestor", merged, remote.stdout], repoRoot).exitCode !== 0) {
+    return { ok: false, reason: `origin/${ctx.baseBranch} (${remote.stdout}) does not contain part ${previous.partId}'s merge commit ${merged}` };
   }
-  if (merged && mergedKnown && runGitSync(["merge-base", "--is-ancestor", merged, base], repoRoot).exitCode !== 0) {
-    throw new Error(`origin/${ctx.baseBranch} (${base}) does not contain part ${previous.partId}'s merge commit ${merged} yet.`);
+  return { ok: true, base: remote.stdout };
+}
+
+/** The next part's base: a freshly fetched origin/<base> that contains the previous part's merge, never a stale one. */
+async function resolveMergedBase(ctx: PipelineContext, previous: SplitPartRunRecord): Promise<MergedBase> {
+  const repoRoot = ctx.state().repoRoot!;
+  let result = tryMergedBase(ctx, repoRoot, previous);
+  for (let attempt = 2; attempt <= SPLIT_BASE_FETCH_ATTEMPTS && !result.ok; attempt += 1) {
+    await ctx.sleepMs(SPLIT_BASE_FETCH_BACKOFF_MS * (attempt - 1));
+    result = tryMergedBase(ctx, repoRoot, previous);
   }
-  return base;
+  return result;
+}
+
+/** True once the child's journal starts with run_created; an interrupted creation leaves the directory without it. */
+function childRunCreated(journalPath: string): boolean {
+  return existsSync(journalPath) && parseJournalFile(journalPath).entries[0]?.type === "run_created";
 }
 
 async function runParts(ctx: PipelineContext, decided: SplitDecidedPayload): Promise<ReplayedRunState> {
@@ -339,10 +358,22 @@ async function runParts(ctx: PipelineContext, decided: SplitDecidedPayload): Pro
 
     if (!record) {
       const previous = index > 0 ? state.split?.partRuns[decided.parts[index - 1]!.id] : undefined;
-      const baseSha = previous ? resolveMergedBase(ctx, previous) : state.baseSha!;
+      const resolved: MergedBase = previous ? await resolveMergedBase(ctx, previous) : { ok: true, base: state.baseSha! };
+      if (!resolved.ok) {
+        return ctx.stopRun(
+          "split",
+          "split_base_not_merged",
+          `Part ${part.id} ("${part.title}", ${index + 1} of ${decided.parts.length}) cannot start: after ${SPLIT_BASE_FETCH_ATTEMPTS} attempts, ${resolved.reason}. Resume with \`fullsend resume ${runId}\` once origin/${ctx.baseBranch} has the merge.`,
+          { details: { partId: part.id, previousPartId: previous!.partId, ...(previous!.mergeCommitSha ? { mergeCommitSha: previous!.mergeCommitSha } : {}) } },
+        );
+      }
+      const baseSha = resolved.base;
       const childRunId = `${runId}-p${index + 1}`.slice(0, 128);
-      // A crash between creating the child and journaling part_started leaves the child run in place: reuse it.
-      if (!existsSync(resolveRunPaths(stateDir, childRunId).journalPath)) {
+      const childPaths = resolveRunPaths(stateDir, childRunId);
+      // A crash after the child journaled run_created but before part_started leaves a usable child run: reuse it.
+      // A crash inside creation leaves the reserved directory without run_created; nothing ran there, so start it over.
+      if (!childRunCreated(childPaths.journalPath)) {
+        rmSync(childPaths.runDir, { recursive: true, force: true });
         initializeRun({
           requestBytes: Buffer.from(composeChildRequest({ part, index, parts: decided.parts, originalRequest }), "utf8"),
           repoRoot: state.repoRoot!,

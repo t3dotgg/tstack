@@ -40,6 +40,7 @@ export const STOP_TABLE = {
   ci_wait_timeout: AUTO_TRANSIENT,
   github_api_error: AUTO_TRANSIENT,
   unclassified_stage_error: AUTO_TRANSIENT,
+  split_base_not_merged: AUTO_TRANSIENT,
   key_oracle_protocol_failed: { resume: "auto", transient: false },
   harness_nondeterministic: { resume: "auto", transient: false },
   harness_regressions_unresolved: LIMIT,
