@@ -15,8 +15,8 @@ import {
   replayJournal, type ReplayedRunState, resolveRunPaths, resolveStateDir, type RunStoppedPayload, sha256Bytes,
   type SweepConfigRecord, writeFileAtomic, writeWorkerMeta,
 } from "./journal.ts";
-import type { BuildCompletedPayload, ProofRecordedPayload, SweepRecordedPayload } from "./journal_events.ts";
-import { DEFAULT_REVIEWER_MAX_ROUNDS, defaultLockPath, type LockFile, matchesPinnedLockDigest, readLockFileRaw } from "./lock.ts";
+import type { BuildCompletedPayload, FixTurnRole, ProofRecordedPayload, SweepRecordedPayload } from "./journal_events.ts";
+import { DEFAULT_REVIEWER_MAX_ROUNDS, defaultLockPath, type LockFile, matchesPinnedLockDigest, readLockFileRaw, type RoleLockConfig } from "./lock.ts";
 import { ciMergeStage, reportStage } from "./pipeline_stages/ci_merge.ts";
 import {
   certifiedReviewBaseSha, CheckpointCrashError, type DurableFixParams, hasPendingCappedCleanup,
@@ -154,6 +154,13 @@ export interface PipelineFixContext {
   readonly failingChecks?: ReadonlyArray<string>;
   readonly client: McpToolCaller;
   readonly lock: LockFile;
+  /**
+   * Set when this fix turn runs on the lock's fix_builder role (review round FIX_BUILDER_FROM_ROUND on):
+   * the turn launches in a fresh thread on that model instead of queueing on the builder's thread.
+   */
+  readonly fixBuilder?: RoleLockConfig;
+  /** The run's request, carried into a fresh fix_builder thread, which has no earlier context. */
+  readonly requestPath?: string;
 }
 
 export interface PipelineFixOutput {
@@ -699,6 +706,8 @@ async function executeBuilderTurnWithRecovery(ctx: BuildContext | PipelineFixCon
   readonly retryTitle: string;
   readonly resume: Partial<BuilderProgressUpdate>;
   readonly onProgress?: (update: BuilderProgressUpdate) => void;
+  /** The role that launches fresh threads and bounds the wait; the builder unless a fix runs on fix_builder. */
+  readonly role?: RoleLockConfig;
 }): Promise<{
   readonly headSha: string;
   readonly branch: string;
@@ -707,6 +716,7 @@ async function executeBuilderTurnWithRecovery(ctx: BuildContext | PipelineFixCon
   readonly threadId: string;
   readonly threadRunId?: string;
 }> {
+  const role = params.role ?? ctx.lock.roles.builder;
   const startTurn = async (target: BuilderTurnTarget, clientRequestId: string, message: string): Promise<AgentTurnRef> => {
     if ("threadId" in target) {
       const sent = await createT3Port(ctx.client).sendThread({
@@ -721,7 +731,7 @@ async function executeBuilderTurnWithRecovery(ctx: BuildContext | PipelineFixCon
     const launched = await launchGuardedThread(ctx.client, target.capabilities, {
       title: target.launchTitle,
       projectId: target.projectId,
-      modelSelection: ctx.lock.roles.builder,
+      modelSelection: role,
       clientRequestId,
       runtimeMode: ctx.runtimeMode ?? "full-access",
       workspaceStrategy: { type: "root" },
@@ -736,7 +746,7 @@ async function executeBuilderTurnWithRecovery(ctx: BuildContext | PipelineFixCon
     stage: params.waitStage,
     wait: () => ({
       failFastOnIdleMissingOutput: true,
-      timeoutMs: ctx.lock.roles.builder.timeoutMs,
+      timeoutMs: role.timeoutMs,
       ...(ctx.waitPollTimeoutMs !== undefined ? { pollCapMs: ctx.waitPollTimeoutMs } : {}),
       stage: params.waitStage,
     }),
@@ -886,9 +896,14 @@ export async function runDefaultT3Build(ctx: BuildContext): Promise<BuildOutput>
 }
 
 export async function runDefaultT3Fix(ctx: PipelineFixContext): Promise<PipelineFixOutput> {
-  const initialThreadId = ctx.existingThreadId ?? ctx.builderThreadId;
-  if (!initialThreadId) {
+  const fixBuilder = ctx.fixBuilder;
+  // A fix_builder turn never reuses the builder's thread: it resumes its own recorded thread or launches a fresh one.
+  const initialThreadId = fixBuilder ? ctx.existingThreadId : (ctx.existingThreadId ?? ctx.builderThreadId);
+  if (!initialThreadId && !fixBuilder) {
     throw new Error(`Cannot run default T3 fix for stage '${ctx.stage}' without builderThreadId.`);
+  }
+  if (fixBuilder && !initialThreadId && (!ctx.projectId || !ctx.capabilities)) {
+    throw new Error(`Cannot launch a fix_builder thread for stage '${ctx.stage}' without projectId and capabilities.`);
   }
   const rawBaseCid =
     ctx.clientRequestId ?? `fullsend:${ctx.runId}:fix:${ctx.stage}:${ctx.attempt}:${ctx.headSha}`;
@@ -903,6 +918,9 @@ export async function runDefaultT3Fix(ctx: PipelineFixContext): Promise<Pipeline
       "",
       ctx.feedback,
     ];
+    if (fixBuilder) {
+      lines.splice(1, 0, ...buildFreshFixThreadContext(ctx));
+    }
     if (ctx.lockedKeySpec) {
       const budgetSection = buildTestBudgetBuilderSection(ctx.lockedKeySpec.rules);
       if (budgetSection) {
@@ -948,14 +966,22 @@ export async function runDefaultT3Fix(ctx: PipelineFixContext): Promise<Pipeline
     expectedBranch: ctx.branch,
     baseClientRequestId,
     outputSchema: FIX_OUTPUT_SCHEMA,
-    initial: { threadId: initialThreadId },
+    initial: initialThreadId
+      ? { threadId: initialThreadId }
+      : {
+          launchTitle: `fullsend-fix-builder-${ctx.runId}-${ctx.stage}-${ctx.attempt}`,
+          projectId: ctx.projectId!,
+          capabilities: ctx.capabilities!,
+          noThreadError: `t3_thread_launch for fix_builder (${ctx.stage} round ${ctx.attempt}) returned no threadId.`,
+        },
+    ...(fixBuilder ? { role: fixBuilder } : {}),
     buildMessage: buildFixPrompt,
     retryTitle: `fullsend-fix-${ctx.runId}-${ctx.stage}-${ctx.attempt}-retry`,
     resume: {
       threadId: ctx.existingThreadRunId ? initialThreadId : undefined,
       threadRunId: ctx.existingThreadRunId,
       recoveryPhase: ctx.existingRecoveryPhase,
-      firstThreadId: ctx.existingFirstThreadId ?? initialThreadId,
+      firstThreadId: ctx.existingFirstThreadId ?? initialThreadId ?? undefined,
       firstError: ctx.existingFirstError,
     },
     onProgress: ctx.onDispatched,
@@ -967,6 +993,34 @@ export async function runDefaultT3Fix(ctx: PipelineFixContext): Promise<Pipeline
     claims: result.claims,
     ...(result.gradeRunner ? { gradeRunner: result.gradeRunner } : {}),
   };
+}
+
+/**
+ * A fresh fix_builder thread starts with no history: give it the request, the repo, the branch it must commit on,
+ * every finding of the current round in full, and the integrity rubric. The must-stay-fixed list rides in the feedback.
+ */
+function buildFreshFixThreadContext(ctx: PipelineFixContext): string[] {
+  const lines: string[] = [
+    "",
+    "You are taking over the fixes on a branch another builder wrote. Work in this repository and commit on this branch.",
+    "",
+    `- Repository: \`${ctx.repoRoot}\``,
+    `- Base commit: \`${ctx.baseSha}\` (base branch: \`${ctx.baseBranch ?? "main"}\`)`,
+    `- Branch: \`${ctx.branch}\` (check it out; never commit to the base branch)`,
+  ];
+  if (ctx.requestPath && existsSync(ctx.requestPath)) {
+    lines.push("", "### The original request", "", readFileSync(ctx.requestPath, "utf8").trim());
+  }
+  if (ctx.findings && ctx.findings.length > 0) {
+    lines.push("", "### Every finding from this review round");
+    for (const f of ctx.findings) {
+      const loc = f.line !== null ? `${f.file}:${f.line}` : f.file;
+      const scope = f.in_scope === false ? ", out of scope" : "";
+      lines.push(`- [${f.id}] (${f.severity}${scope}, ${f.category}) ${loc}: ${f.summary}`);
+    }
+  }
+  lines.push("", buildBuilderIntegrityRubricSection(), "");
+  return lines;
 }
 
 function defaultProofRunner(ctx: ProofContext): ProofOutput {
@@ -1856,11 +1910,19 @@ function buildPipelineContext(params: {
     const { client, preflight } = await ensureMcp(p.stage);
     const lock = preflight.lock!;
     const clientRequestId = p.existingPending?.clientRequestId ?? p.clientRequestIdOverride ?? `fullsend:${runId}:fix:${p.stage}:${p.attempt}:${p.headSha}`;
+    // A resumed pending fix keeps the role it started on (no fixRole: written before fix_builder, so the builder);
+    // a new one picks fix_builder when asked and the lock has it.
+    const wantsFixBuilder = p.existingPending ? p.existingPending.fixRole === "fix_builder" : p.useFixBuilder;
+    const fixBuilder = wantsFixBuilder ? lock.roles.fix_builder : undefined;
+    const fixRole: FixTurnRole = fixBuilder ? "fix_builder" : "builder";
+    const fixModel = fixBuilder ?? lock.roles.builder;
 
     if (!p.existingPending) {
       append("pending_fix_started", p.stage, `${runId}:fix:${p.stage}:${p.attempt}:start`, {
         stage: p.stage, attempt: p.attempt, headSha: p.headSha, branch: p.branch, clientRequestId,
-        feedback: p.feedback, failedRuleIds: p.failedRuleIds, failingChecks: p.failingChecks, threadId: builderThreadId || undefined,
+        feedback: p.feedback, failedRuleIds: p.failedRuleIds, failingChecks: p.failingChecks,
+        threadId: fixBuilder ? undefined : builderThreadId || undefined,
+        fixRole, provider: fixModel.provider, model: fixModel.model,
       });
     }
 
@@ -1871,12 +1933,14 @@ function buildPipelineContext(params: {
     const latestFixNoOutputResume = fixNoOutputResumptions.at(-1);
     const fixResumedFromBuilderNoOutput =
       latestFixNoOutputResume !== undefined && (p.existingPending?.lastProgressSeq ?? 0) < latestFixNoOutputResume.recordedSeq;
+    // A fix_builder turn resumed after builder_no_output relaunches fresh rather than falling back to the builder's thread.
+    const resumeThreadId = fixResumedFromBuilderNoOutput ? (fixBuilder ? undefined : builderThreadId) : p.existingPending?.threadId;
 
     const fixed = await fixRunner({
       runId, stage: p.stage, attempt: p.attempt, repoRoot, baseSha, baseBranch: p.baseBranch, headSha: p.headSha,
       branch: p.branch, projectId: current.projectId, capabilities: preflight.capabilities, runtimeMode: "full-access",
       builderThreadId, clientRequestId,
-      existingThreadId: fixResumedFromBuilderNoOutput ? builderThreadId : p.existingPending?.threadId,
+      existingThreadId: resumeThreadId,
       existingThreadRunId: fixResumedFromBuilderNoOutput ? undefined : p.existingPending?.threadRunId,
       existingRecoveryPhase: fixResumedFromBuilderNoOutput ? undefined : p.existingPending?.recoveryPhase,
       existingFirstThreadId: fixResumedFromBuilderNoOutput ? undefined : p.existingPending?.firstThreadId,
@@ -1894,6 +1958,7 @@ function buildPipelineContext(params: {
       ...(p.failedRuleIds ? { failedRuleIds: p.failedRuleIds } : {}),
       ...(p.findings ? { findings: p.findings } : {}),
       ...(p.failingChecks ? { failingChecks: p.failingChecks } : {}),
+      ...(fixBuilder ? { fixBuilder, requestPath: runPaths.requestPath } : {}),
       client, lock,
     });
 
@@ -1902,9 +1967,11 @@ function buildPipelineContext(params: {
       throw new Error(`Fix runner for ${p.stage} must advance headSha from '${p.headSha}'.`);
     }
 
-    const effectiveBuilderThreadId = fixed.threadId ?? builderThreadId;
+    // The builder's thread stays the builder's: a fix_builder thread never becomes the thread later turns queue on.
+    const effectiveBuilderThreadId = fixBuilder ? builderThreadId : (fixed.threadId ?? builderThreadId);
     append("pending_fix_completed", p.stage, `${runId}:fix:${p.stage}:${p.attempt}:done`, {
       clientRequestId, previousHeadSha: p.headSha, newHeadSha: fixed.headSha, claims: fixed.claims, gradeRunner: fixed.gradeRunner,
+      fixRole, provider: fixModel.provider, model: fixModel.model, threadId: fixed.threadId || undefined,
     });
     append("build_completed", "build", `${runId}:build:fix-${p.stage}-${p.attempt}`, {
       headSha: fixed.headSha, branch: p.branch, baseBranch: p.baseBranch,

@@ -11,7 +11,7 @@ import {
   type FakeThreadRecord,
 } from "../fake_t3.ts";
 import { captureRequestVerbatim, parseJournalFile, replayJournal, resolveRunPaths } from "../journal.ts";
-import { loadLockFile, type LockFile } from "../lock.ts";
+import { loadLockFile, type LockFile, type RoleName } from "../lock.ts";
 import { computeOracleDisagreementId, type ReviewerFinding, type ReviewerOutput } from "../schemas.ts";
 import {
   runKeyStage,
@@ -287,7 +287,7 @@ function buildHarness(
     journal: () => parseJournalFile(env.runPaths.journalPath),
     checker: (role: string) => Object.values(replay().checkers).find((c) => c.role === role)!,
     project: (substr: string) => fake.createdProjects.find((p) => p.title.includes(substr))!,
-    roleLaunch: (role: keyof LockFile["roles"], suffix: string) => ({
+    roleLaunch: (role: RoleName, suffix: string) => ({
       clientRequestId: cid(`${suffix}:${env.repo.baseSha}`),
       provider: lock.roles[role].provider,
       model: lock.roles[role].model,

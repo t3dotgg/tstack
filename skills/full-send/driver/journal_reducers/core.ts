@@ -275,6 +275,9 @@ export const CORE_REDUCERS: EventReducerTable<CoreEventType> = {
       failingChecks: readStringArray(p.failingChecks),
       threadId: readNonEmpty(p.threadId),
       threadRunId: readNonEmpty(p.threadRunId),
+      fixRole: readEnum(p.fixRole, ["builder", "fix_builder"] as const),
+      provider: readNonEmpty(p.provider),
+      model: readNonEmpty(p.model),
       startedSeq: entry.seq,
     });
   },

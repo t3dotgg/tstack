@@ -65,6 +65,18 @@
       "softCapRatio": 0.75,
       "softCapMaxMs": 1200000
     },
+    "fix_builder": {
+      "provider": "claudeAgent",
+      "model": "claude-opus-5-5",
+      "family": "anthropic",
+      "options": [
+        { "id": "effort", "value": "high" }
+      ],
+      "timeoutMs": 600000,
+      "maxRounds": 3,
+      "softCapRatio": 0.75,
+      "softCapMaxMs": 1200000
+    },
     "arbiter": {
       "provider": "claudeAgent",
       "model": "claude-fable-5-2",

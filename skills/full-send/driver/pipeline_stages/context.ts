@@ -77,6 +77,8 @@ export interface DurableFixParams {
   readonly clientRequestIdOverride?: string;
   readonly allowUnchangedHeadReturn?: boolean;
   readonly existingPending?: PendingFixRecord;
+  /** Run this fix turn on the lock's fix_builder role when the lock has one (review round FIX_BUILDER_FROM_ROUND on). */
+  readonly useFixBuilder?: boolean;
 }
 
 export type CycleOutcome =

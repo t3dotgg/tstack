@@ -12,6 +12,7 @@ import {
   resolveEffectiveDiffBase,
   runIdPrMarker,
 } from "../pr.ts";
+import { FIX_BUILDER_FROM_ROUND } from "../lock.ts";
 import { FULL_SHA_RE } from "../schemas.ts";
 import { runReviewLoop } from "../stages.ts";
 import { type CycleOutcome, isReviewRoundPendingFix, type PipelineContext, type PipelineStage, ReviewFixVerificationStoppedError } from "./context.ts";
@@ -110,6 +111,7 @@ export async function runReviewForHead(
           findings: fixCtx.reviewOutput.findings,
           existingPending: existingReviewPending,
           allowUnchangedHeadReturn: true,
+          useFixBuilder: fixCtx.round >= FIX_BUILDER_FROM_ROUND,
         });
         if (fixed.unchanged || !FULL_SHA_RE.test(fixed.newHeadSha) || fixed.newHeadSha === fixCtx.headSha) {
           return { proofPassed: false, headSha: fixCtx.headSha, failureReason: "Fix did not advance headSha." };

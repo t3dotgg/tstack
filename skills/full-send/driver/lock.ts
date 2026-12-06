@@ -20,6 +20,14 @@ export const REQUIRED_ROLES = [
 
 export type RoleName = (typeof REQUIRED_ROLES)[number];
 
+/**
+ * Roles a lock may leave out. Absent means today's behavior.
+ * fix_builder: from review round FIX_BUILDER_FROM_ROUND on, review fix turns run on this model in a fresh thread.
+ */
+export const OPTIONAL_ROLES = ["fix_builder"] as const;
+export type OptionalRoleName = (typeof OPTIONAL_ROLES)[number];
+export const FIX_BUILDER_FROM_ROUND = 3;
+
 export const MODEL_FAMILIES = ["anthropic", "openai", "google", "xai"] as const;
 export type ModelFamily = (typeof MODEL_FAMILIES)[number];
 
@@ -49,7 +57,7 @@ export interface RoleLockConfig extends ModelSelection {
 export interface LockFile {
   readonly version: 1;
   readonly checkerCaps: CheckerCapsConfig;
-  readonly roles: Readonly<Record<RoleName, RoleLockConfig>>;
+  readonly roles: Readonly<Record<RoleName, RoleLockConfig> & Partial<Record<OptionalRoleName, RoleLockConfig>>>;
 }
 
 const VALID_FAMILIES = new Set<string>(MODEL_FAMILIES);
@@ -76,7 +84,7 @@ export function inferModelFamily(model: string): ModelFamily | null {
 }
 
 function validateRoleConfig(
-  roleName: RoleName,
+  roleName: RoleName | OptionalRoleName,
   raw: unknown,
 ): { readonly ok: true; readonly role: RoleLockConfig } | { readonly ok: false; readonly errors: ReadonlyArray<string> } {
   const errors: string[] = [];
@@ -224,7 +232,7 @@ export function validateLockFile(
   }
 
   const rawRoles = obj.roles as Record<string, unknown>;
-  const roles = {} as Record<RoleName, RoleLockConfig>;
+  const roles = {} as Record<RoleName, RoleLockConfig> & Partial<Record<OptionalRoleName, RoleLockConfig>>;
 
   for (const roleName of REQUIRED_ROLES) {
     if (!(roleName in rawRoles)) {
@@ -237,6 +245,23 @@ export function validateLockFile(
     } else {
       roles[roleName] = checked.role;
     }
+  }
+
+  for (const roleName of OPTIONAL_ROLES) {
+    if (rawRoles[roleName] === undefined) continue;
+    const checked = validateRoleConfig(roleName, rawRoles[roleName]);
+    if (!checked.ok) {
+      errors.push(...checked.errors);
+    } else {
+      roles[roleName] = checked.role;
+    }
+  }
+  const fixBuilder = roles.fix_builder;
+  if (fixBuilder && roles.reviewer && fixBuilder.family === roles.reviewer.family) {
+    errors.push(`Cross-family violation: reviewer and fix_builder share family '${fixBuilder.family}'.`);
+  }
+  if (fixBuilder && roles.integrity_judge && fixBuilder.family === roles.integrity_judge.family) {
+    errors.push(`Cross-family violation: integrity_judge and fix_builder share family '${fixBuilder.family}'.`);
   }
 
   if (roles.key_writer_a && roles.key_writer_b && roles.key_writer_a.family === roles.key_writer_b.family) {
@@ -270,6 +295,14 @@ export function validateLockCapabilities(
   const errors: string[] = [];
   for (const roleName of REQUIRED_ROLES) {
     const role = lock.roles[roleName];
+    const verdict = validateModelSelection(role, capabilities);
+    if (!verdict.ok) {
+      errors.push(`Role '${roleName}' (${role.provider}/${role.model}): ${verdict.reason}`);
+    }
+  }
+  for (const roleName of OPTIONAL_ROLES) {
+    const role = lock.roles[roleName];
+    if (!role) continue;
     const verdict = validateModelSelection(role, capabilities);
     if (!verdict.ok) {
       errors.push(`Role '${roleName}' (${role.provider}/${role.model}): ${verdict.reason}`);
