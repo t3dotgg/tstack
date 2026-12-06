@@ -1280,6 +1280,41 @@ class GateTests(unittest.TestCase):
         self.assertEqual((r['verdict'], r['arbiter']['in_scope']), ('CHANGES', ['F1']))
         self.assertFailsExactly(f, 'review', f'last review verdict on {f.head()[:12]} is CHANGES')
 
+    def driven_run(self, f: Fixture, name: str, blockers: list, approved: int, hard_cap: int = 5) -> Path:
+        run = f.root / name
+        run.mkdir()
+        entries = []
+        for rnd, n in enumerate(blockers, 1):
+            entries.append({'type': 'review_round_started', 'payload': {'round': rnd, 'maxRounds': 3, 'hardCapRounds': hard_cap}})
+            findings = [{'id': f'B{rnd}-{i}', 'severity': 'blocker', 'in_scope': True} for i in range(n)]
+            entries.append({'type': 'review_round_completed', 'payload': {
+                'round': rnd, 'verdict': 'CHANGES' if n else 'APPROVE', 'findings': findings}})
+        entries.append({'type': 'review_loop_approved', 'payload': {'round': approved, 'headSha': f.head()}})
+        (run / 'journal.jsonl').write_text(''.join(json.dumps(e) + '\n' for e in entries))
+        return run
+
+    def test_review_driven_round_4_with_decreasing_blockers_passes(self) -> None:
+        f = self.world()
+        run = self.driven_run(f, 'run-ok', [3, 2, 1, 0], approved=4)
+        proc = self.record_review_round(f, 4, '--verdict', 'APPROVE', '--run-dir', str(run))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self.last_receipt(f)['driven']['blockers_by_round'], [3, 2, 1, 0])
+        _, checks = f.check()
+        self.assertEqual(checks['review'], ('PASS', 'approved by gpt-6.2-sol in 4 round(s), within the run\'s hard cap '
+                                                    'of 5 with in-scope blockers [3, 2, 1, 0]'))
+
+    def test_review_driven_past_hard_cap_or_without_progress_refused(self) -> None:
+        f = self.world()
+        run = self.driven_run(f, 'run-cap', [3, 2, 1, 0], approved=4, hard_cap=3)
+        proc = self.record_review_round(f, 4, '--verdict', 'APPROVE', '--run-dir', str(run))
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn("--rounds 4 is past the run's review hard cap of 3 rounds", proc.stderr)
+        run = self.driven_run(f, 'run-stuck', [2, 2, 2, 0], approved=4)
+        proc = self.record_review_round(f, 4, '--verdict', 'APPROVE', '--run-dir', str(run))
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn('round 4 was past round 3 without progress: in-scope blockers went 2 -> 2', proc.stderr)
+        self.assertNotIn('driven', self.last_receipt(f))  # nothing recorded
+
     def test_review_pin_later_changes_on_head_blocks_earlier_approve_after_base_rewind(self) -> None:
         # Approve H at base A, then record CHANGES on H at base B, then rewind base back to A:
         # the newer CHANGES on HEAD must still block both gate check and gate merge.

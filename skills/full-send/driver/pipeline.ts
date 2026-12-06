@@ -322,6 +322,8 @@ export interface GateRecordContext {
   readonly prNumber?: number;
   readonly requestPath?: string;
   readonly sharedFiles?: ReadonlyArray<string>;
+  /** The run's folder; the gate reads the review loop's hard cap and progress from its journal. */
+  readonly runDir?: string;
   readonly lock: LockFile;
   readonly state: ReplayedRunState;
 }
@@ -1474,7 +1476,7 @@ export class ShellGateRecorder implements GateRecorder {
 
     // 5. review
     this.runGate(
-      ["record", "review", "--model", ctx.lock.roles.reviewer.model, "--author-model", ctx.lock.roles.builder.model, "--verdict", "APPROVE", "--rounds", String(approved.round), "--reviewed-base", approvedBaseSha, "--reviewed-head", ctx.headSha, ...prArgs],
+      ["record", "review", "--model", ctx.lock.roles.reviewer.model, "--author-model", ctx.lock.roles.builder.model, "--verdict", "APPROVE", "--rounds", String(approved.round), "--reviewed-base", approvedBaseSha, "--reviewed-head", ctx.headSha, ...(ctx.runDir ? ["--run-dir", ctx.runDir] : []), ...prArgs],
       ctx.repoRoot,
     );
     recorded.push("review");

@@ -714,6 +714,7 @@ export const ciMergeStage: PipelineStage = {
                 prNumber: prRec.number,
                 requestPath: runPaths.requestPath,
                 sharedFiles,
+                runDir: runPaths.runDir,
                 lock: preflight.lock!,
                 state: latestState,
               };
