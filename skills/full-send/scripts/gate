@@ -2070,8 +2070,9 @@ targets = sys.argv[2:]
 collected = []
 
 class _Collector:
-    def pytest_collection_finish(self, session):
-        for item in session.items:
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_collection_modifyitems(self, items):
+        for item in items:
             collected.append(item.nodeid)
 
 rc = pytest.main(['--collect-only', f'--rootdir={os.getcwd()}', *targets], plugins=[_Collector()])

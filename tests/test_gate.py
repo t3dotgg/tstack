@@ -2488,6 +2488,74 @@ class GateTests(unittest.TestCase):
         self.assertEqual(chk_defer.returncode, 0, checks_defer)
         self.assertEqual(checks_defer['test_budget'], ('PASS', 'deferred to scripts/budget.py (enforced in proof)'))
 
+        # Pytest `addopts = -q -k nonexistent` MUST NOT hide added tests from the budget:
+        # collector counts items BEFORE selection filters remove them (fail-before for tryfirst hook).
+        f_pt = self.world('-pytest-deselect')
+        (f_pt.work / 'pytest.ini').write_text('[pytest]\naddopts = -q -k nonexistent\n')
+        (f_pt.work / 'test_hidden.py').write_text(
+            'def test_hidden_one():\n    assert True\n\n\n'
+            'def test_hidden_two():\n    assert True\n'
+        )
+        git(f_pt.work, 'add', 'pytest.ini', 'test_hidden.py')
+        git(f_pt.work, 'commit', '-qm', 'add 2 pytest tests with addopts -k nonexistent')
+        git(f_pt.work, 'push', '-qf', 'origin', 'feature')
+        f_pt.set_github()
+        f_pt.record_all()
+        pt_env = f_pt.env()
+        has_real_pytest = subprocess.run([sys.executable, '-c', 'import pytest'], capture_output=True).returncode == 0
+        if not has_real_pytest:
+            fake_pt = f_pt.root / 'fake_pytest'
+            fake_pt.mkdir(parents=True, exist_ok=True)
+            (fake_pt / 'pytest.py').write_text(
+                'import configparser, pathlib, re, shlex\n'
+                'def hookimpl(**kw):\n'
+                '    def dec(fn):\n'
+                '        fn._hookimpl = kw\n'
+                '        return fn\n'
+                '    return dec\n'
+                'class _Item:\n'
+                '    def __init__(self, nodeid): self.nodeid = nodeid\n'
+                'class _Session:\n'
+                '    def __init__(self, items): self.items = items\n'
+                'def main(args, plugins=()):\n'
+                '    targets = [a for a in args if not a.startswith("-") and a.endswith(".py")]\n'
+                '    items = []\n'
+                '    for rel in targets:\n'
+                '        src = pathlib.Path(rel).read_text(encoding="utf-8")\n'
+                '        for m in re.finditer(r"^def (test_\\w+)\\(", src, re.M):\n'
+                '            items.append(_Item(f"{rel}::{m.group(1)}"))\n'
+                '    for p in plugins:\n'
+                '        fn = getattr(p, "pytest_collection_modifyitems", None)\n'
+                '        if fn and getattr(fn, "_hookimpl", {}).get("tryfirst"):\n'
+                '            fn(items)\n'
+                '    cfg = configparser.ConfigParser()\n'
+                '    if pathlib.Path("pytest.ini").is_file():\n'
+                '        cfg.read("pytest.ini")\n'
+                '    addopts = shlex.split(cfg.get("pytest", "addopts", fallback=""))\n'
+                '    if "-k" in addopts:\n'
+                '        expr = addopts[addopts.index("-k") + 1]\n'
+                '        items[:] = [it for it in items if expr in it.nodeid]\n'
+                '    for p in plugins:\n'
+                '        fn = getattr(p, "pytest_collection_modifyitems", None)\n'
+                '        if fn and not getattr(fn, "_hookimpl", {}).get("tryfirst"):\n'
+                '            fn(items)\n'
+                '    sess = _Session(items)\n'
+                '    for p in plugins:\n'
+                '        fn = getattr(p, "pytest_collection_finish", None)\n'
+                '        if fn:\n'
+                '            fn(sess)\n'
+                '    return 0 if items else 5\n'
+            )
+            prev_pp = pt_env.get('PYTHONPATH', '')
+            pt_env['PYTHONPATH'] = f'{fake_pt}{os.pathsep}{prev_pp}' if prev_pp else str(fake_pt)
+        chk_pt = f_pt.gate('check', '--repo', 'owner/app', '--pr', '7', '--json', env=pt_env)
+        checks_pt = {c['name']: (c['status'], c['detail']) for c in json.loads(chk_pt.stdout)['checks']}
+        self.assertEqual(chk_pt.returncode, 1, checks_pt)
+        self.assertEqual(checks_pt['test_budget'][0], 'FAIL', checks_pt)
+        self.assertIn('tests 2 > 1', checks_pt['test_budget'][1])
+        self.assertIn('test_hidden.py::test_hidden_one', checks_pt['test_budget'][1])
+        self.assertIn('test_hidden.py::test_hidden_two', checks_pt['test_budget'][1])
+
     def test_bugfix_test_outside_budget_verified_mechanically_fail_on_base_pass_on_head(self) -> None:
         # Feature PR on Tier S (2 rules -> cap 1 journey + 1 test) adds:
         # - 1 feature test (passes on base AND head — NOT a bug fix)
