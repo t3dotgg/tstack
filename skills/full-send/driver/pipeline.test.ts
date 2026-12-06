@@ -523,14 +523,18 @@ describe("stall detection, approval backstop & wait_timeout auto re-wait", () =>
       expect(done.stopResumptions).toEqual([]);
 
       const waitCalls = s.fake.calls.filter((c) => c.toolName === "t3_thread_wait");
-      // 10 key/build/review waits plus one wait for each split proposal.
-      expect(waitCalls).toHaveLength(12);
       const findThread = (pred: (title: string) => boolean) => {
         const found = s.fake.launchedThreads.find((t) => pred(t.title));
         if (!found) throw new Error("expected launched thread");
         return found;
       };
       const waitsFor = (tid: string) => waitCalls.filter((c) => c.args.threadId === tid).map((c) => c.args.runId);
+      const splitThreadIds = new Set(s.fake.launchedThreads.filter((t) => isSplitThreadTitle(t.title)).map((t) => t.threadId));
+      expect(waitCalls.filter((c) => !splitThreadIds.has(String(c.args.threadId)))).toHaveLength(10);
+      const splitAThread = findThread((t) => isSplitThreadTitle(t) && t.includes("key_writer_a"));
+      const splitBThread = findThread((t) => isSplitThreadTitle(t) && t.includes("key_writer_b"));
+      expect(waitsFor(splitAThread.threadId)).toEqual([splitAThread.runId]);
+      expect(waitsFor(splitBThread.threadId)).toEqual([splitBThread.runId]);
       const keyAThread = findThread(isKeyA);
       const keyBThread = findThread((t) => t.includes("key_writer_b") && !isSplitThreadTitle(t));
       const buildThread = findThread((t) => t.startsWith("fullsend-build-"));
@@ -563,8 +567,14 @@ describe("stall detection, approval backstop & wait_timeout auto re-wait", () =>
       expect(stopped.runStopped?.stopReason).toBe("stalled_on_approval");
       expect(stopped.runStopped?.pendingRequestCount).toBe(2);
       expect(stopped.runStopped?.threadStatus).toBe("running");
-      // 2 split proposals + 2 key writers + 3 build waits.
-      expect(s.fake.calls.filter((c) => c.toolName === "t3_thread_wait")).toHaveLength(7);
+      const stallWaits = s.fake.calls.filter((c) => c.toolName === "t3_thread_wait");
+      const splitThreads = s.fake.launchedThreads.filter((t) => isSplitThreadTitle(t.title));
+      const splitThreadIds = new Set(splitThreads.map((t) => t.threadId));
+      expect(stallWaits.filter((c) => !splitThreadIds.has(String(c.args.threadId)))).toHaveLength(5);
+      for (const writer of ["key_writer_a", "key_writer_b"]) {
+        const thread = splitThreads.find((t) => t.title.includes(writer));
+        expect(stallWaits.filter((c) => c.args.threadId === thread?.threadId).map((c) => c.args.runId)).toEqual([thread?.runId]);
+      }
 
       s.fake.setThreadState(stopped.runStopped!.threadId!, { status: "completed", pendingRequestCount: 0 });
       const resumed = await s.run(runOpts);

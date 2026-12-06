@@ -118,13 +118,43 @@ describe("split stage", () => {
         expect(p1.baseSha).toBe(s.baseSha);
         expect(p2.baseSha).toBe(p1.merge!.mergeCommitSha);
 
-        const p2Request = readFileSync(resolveRunPaths(s.stateDir, `${init.runId}-p2`).requestPath, "utf8");
-        expect(p2Request).toContain("Add export function sub(a, b) to app.ts.");
-        expect(p2Request).toContain("sub throws a TypeError on non-integers.");
-        expect(p2Request).toContain('Already merged on the base branch: P1 ("add helper")');
-        expect(p2Request).toContain(ORIGINAL_REQUEST.trim());
         const p1Request = readFileSync(resolveRunPaths(s.stateDir, `${init.runId}-p1`).requestPath, "utf8");
-        expect(p1Request).not.toContain("sub throws a TypeError");
+        expect(p1Request).toBe([
+          "Add export function add(a, b) to app.ts.",
+          "",
+          "---",
+          "",
+          "## Split Context (part P1, 1 of 2)",
+          "",
+          'This request is one part ("add helper") of a larger request that the full-send driver split into 2 parts, built and merged one after another. Build only this part.',
+          "- No other part has merged yet; this is the first.",
+          '- Still to come after this part (do not build them): P2 ("sub helper").',
+          "",
+          "### Original Request (context only)",
+          "",
+          "Add an add() helper and a sub() helper to app.ts.",
+          "",
+        ].join("\n"));
+        const p2Request = readFileSync(resolveRunPaths(s.stateDir, `${init.runId}-p2`).requestPath, "utf8");
+        expect(p2Request).toBe([
+          "Add export function sub(a, b) to app.ts.",
+          "",
+          "Settled decisions (binding; decided by the split arbiter):",
+          "- D1: Should sub reject non-integers? Answer: sub throws a TypeError on non-integers. (Matches add's contract.)",
+          "",
+          "---",
+          "",
+          "## Split Context (part P2, 2 of 2)",
+          "",
+          'This request is one part ("sub helper") of a larger request that the full-send driver split into 2 parts, built and merged one after another. Build only this part.',
+          '- Already merged on the base branch: P1 ("add helper").',
+          "- This is the last part.",
+          "",
+          "### Original Request (context only)",
+          "",
+          "Add an add() helper and a sub() helper to app.ts.",
+          "",
+        ].join("\n"));
 
         const splitThreads = s.fake.launchedThreads.filter((t) => t.title.includes("-split-"));
         expect(splitThreads.map((t) => t.title.split("-split-")[0]).sort()).toEqual([
