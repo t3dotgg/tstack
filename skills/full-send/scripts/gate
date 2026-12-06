@@ -2067,19 +2067,20 @@ def _list_python_tests(worktree: Path, rel_paths: list[str]) -> dict[str, list[s
     if not existing:
         return {}
     out: dict[str, list[str]] = {}
-    proc = subprocess.run(
-        [sys.executable, '-c', _UNITTEST_LIST_SCRIPT, *existing],
-        cwd=worktree, capture_output=True, text=True,
-    )
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout).strip()[:400]
-        raise RuntimeError(f'python unittest discovery failed (exit {proc.returncode}): {detail}')
-    for line in proc.stdout.splitlines():
-        if '::' not in line:
-            continue
-        rel, name = line.split('::', 1)
-        if rel and name:
-            out.setdefault(_norm_repo_rel(rel), []).append(name)
+    for rel_file in existing:
+        proc = subprocess.run(
+            [sys.executable, '-c', _UNITTEST_LIST_SCRIPT, rel_file],
+            cwd=worktree, capture_output=True, text=True,
+        )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).strip()[:400]
+            raise RuntimeError(f'python unittest discovery failed for {rel_file} (exit {proc.returncode}): {detail}')
+        for line in proc.stdout.splitlines():
+            if '::' not in line:
+                continue
+            rel, name = line.split('::', 1)
+            if rel and name:
+                out.setdefault(_norm_repo_rel(rel), []).append(name)
     return out
 
 
