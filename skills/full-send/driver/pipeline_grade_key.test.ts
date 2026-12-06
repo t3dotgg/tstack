@@ -76,7 +76,23 @@ function writeLoggingKeytool(path: string, logPath: string | null, opts: { drawS
       : `open(${JSON.stringify(logPath)}, 'a').write(json.dumps({'subcommand': args[0] if args else '', 'request_file': get_one('--request-file')}) + '\\n')\n`;
   return writeExecScript(
     path,
-    `import json, sys\nargs = sys.argv[1:]\nget_one = lambda f: args[args.index(f) + 1] if f in args else ''\nsha = get_one('--commit-sha')\n${logLine}print(json.dumps({'accepted': True, 'commit_sha': sha, 'inputs_sha256': 'a' * 64, 'key_sha256': 'b' * 64, 'draw_seed': ${JSON.stringify(opts.drawSeed)}, 'failing_rules': [], 'canary_leaked': False}))\n`,
+    `import hashlib, json, shlex, subprocess, sys
+args = sys.argv[1:]
+get_one = lambda f: args[args.index(f) + 1] if f in args else ''
+sha = get_one('--commit-sha')
+seed = get_one('--seed') or ${JSON.stringify(opts.drawSeed)}
+attempt = int(get_one('--attempt') or '1')
+input_gen = get_one('--input-gen')
+if input_gen:
+    gp = subprocess.run([*shlex.split(input_gen), '--seed', seed, '--attempt', str(attempt)], capture_output=True, text=True, check=True)
+    raw = json.loads(gp.stdout)
+    cases = raw if isinstance(raw, list) else raw['cases']
+    canon = lambda obj: json.dumps(obj, sort_keys=True, separators=(',', ':'))
+    inputs_sha = hashlib.sha256(canon(sorted([(c['layer'], c['rule'], canon(c['input'])) for c in cases])).encode()).hexdigest()
+else:
+    inputs_sha = 'a' * 64
+${logLine}print(json.dumps({'accepted': True, 'commit_sha': sha, 'inputs_sha256': inputs_sha, 'key_sha256': 'b' * 64, 'draw_seed': seed, 'failing_rules': [], 'canary_leaked': False}))
+`,
   );
 }
 
@@ -265,8 +281,11 @@ args = sys.argv[1:]
 get_one = lambda f: args[args.index(f) + 1]
 oracle_a, oracle_b, runner, input_gen = get_one("--oracle-a"), get_one("--oracle-b"), get_one("--runner"), get_one("--input-gen")
 repo, commit_sha, attempt = get_one("--repo"), get_one("--commit-sha"), int(get_one("--attempt"))
-gen_proc = subprocess.run([*shlex.split(input_gen), "--seed", f"seed-{commit_sha[:8]}", "--attempt", str(attempt)], capture_output=True, text=True)
+gen_seed = args[args.index("--seed") + 1] if "--seed" in args else f"seed-{commit_sha[:8]}"
+gen_proc = subprocess.run([*shlex.split(input_gen), "--seed", gen_seed, "--attempt", str(attempt)], capture_output=True, text=True)
 cases = json.loads(gen_proc.stdout)["cases"]
+canon = lambda obj: json.dumps(obj, sort_keys=True, separators=(",", ":"))
+inputs_sha = hashlib.sha256(canon(sorted([(c["layer"], c["rule"], canon(c["input"])) for c in cases])).encode()).hexdigest()
 payload = json.dumps({"cases": [{"layer": c["layer"], "input": c["input"]} for c in cases]})
 def run_cmd(cmd_str):
     p = subprocess.run(shlex.split(cmd_str), input=payload, capture_output=True, text=True, cwd=repo)
@@ -275,7 +294,7 @@ def run_cmd(cmd_str):
 want, got = run_cmd(oracle_a), run_cmd(runner)
 assert want == run_cmd(oracle_b)
 failing = sorted({c["rule"] for c, g, w in zip(cases, got, want) if g != w})
-receipt = {"accepted": not failing, "commit_sha": commit_sha, "attempt": attempt, "inputs_sha256": hashlib.sha256(payload.encode()).hexdigest(), "key_sha256": hashlib.sha256(f"{oracle_a}:{oracle_b}".encode()).hexdigest(), "failing_rules": failing, "canary_leaked": False}
+receipt = {"accepted": not failing, "commit_sha": commit_sha, "attempt": attempt, "draw_seed": gen_seed, "inputs_sha256": inputs_sha, "key_sha256": hashlib.sha256(f"{oracle_a}:{oracle_b}".encode()).hexdigest(), "failing_rules": failing, "canary_leaked": False}
 if "--receipt-out" in args:
     out_p = get_one("--receipt-out"); os.makedirs(os.path.dirname(out_p), exist_ok=True); open(out_p, "w").write(json.dumps(receipt))
 print(json.dumps(receipt))
@@ -378,11 +397,17 @@ import hashlib, json, os, shlex, subprocess, sys
 args = sys.argv[1:]
 get_one = lambda f: args[args.index(f) + 1]
 runner, repo, commit_sha, attempt = get_one("--runner"), get_one("--repo"), get_one("--commit-sha"), int(get_one("--attempt"))
+seed = args[args.index("--seed") + 1] if "--seed" in args else f"seed-copy-{commit_sha[:8]}"
+gen_proc = subprocess.run([*shlex.split(get_one("--input-gen")), "--seed", seed, "--attempt", str(attempt)], capture_output=True, text=True, check=True)
+drawn = json.loads(gen_proc.stdout)
+cases = drawn if isinstance(drawn, list) else drawn["cases"]
+canon = lambda obj: json.dumps(obj, sort_keys=True, separators=(",", ":"))
+inputs_sha = hashlib.sha256(canon(sorted([(c["layer"], c["rule"], canon(c["input"])) for c in cases])).encode()).hexdigest()
 oracle_files = args[args.index("--oracle-files") + 1:] if "--oracle-files" in args else []
 oracle_files = [f for f in oracle_files[: next((i for i, a in enumerate(oracle_files) if a.startswith("--")), len(oracle_files))]]
 runner_file = os.path.join(repo, shlex.split(runner)[-1])
 copied = "COPIED_LOGIC" in open(runner_file).read()
-receipt = {"accepted": not copied, "commit_sha": commit_sha, "attempt": attempt, "inputs_sha256": "a" * 64, "key_sha256": "b" * 64, "canary_leaked": False,
+receipt = {"accepted": not copied, "commit_sha": commit_sha, "attempt": attempt, "draw_seed": seed, "inputs_sha256": inputs_sha, "key_sha256": "b" * 64, "canary_leaked": False,
            "status": "oracle_copy_detected" if copied else "ok",
            "failing_rules": ["R-DOUBLE", "R-ZERO"] if copied else [],
            "copy_check": {"flagged": copied, "exact_limit": 16, "norm_limit": 28, "checked_pairs": 2, "matches": [
@@ -591,7 +616,15 @@ def log_call(code):
 if va != vb and d_id not in resolutions:
     print(json.dumps({'status': 'DISAGREEMENTS', 'mode': 'two_family_oracle', 'attempt': attempt, 'commit_sha': sha, 'draw_seed': seed, 'inputs_sha256': 'a' * 64, 'model_a': ma, 'family_a': 'openai', 'model_b': mb, 'family_b': 'anthropic', 'agreed_count': 0, 'total_count': 1, 'disagreements': [{'id': d_id, 'layer': 'unit', 'rule_a': 'R1', 'rule_b': 'R1', 'input': {'x': 99}, 'expected_a': va, 'expected_b': vb}]}))
     log_call(3); sys.exit(3)
-print(json.dumps({'accepted': True, 'commit_sha': sha, 'inputs_sha256': 'a' * 64, 'key_sha256': 'b' * 64, 'failing_rules': [], 'canary_leaked': False}))
+input_gen = get_one('--input-gen')
+if input_gen:
+    gp = subprocess.run([*shlex.split(input_gen), '--seed', seed, '--attempt', str(attempt)], capture_output=True, text=True, check=True)
+    drawn = json.loads(gp.stdout)
+    drawn_cases = drawn if isinstance(drawn, list) else drawn['cases']
+    inputs_sha = hashlib.sha256(canon(sorted([(c['layer'], c['rule'], canon(c['input'])) for c in drawn_cases])).encode()).hexdigest()
+else:
+    inputs_sha = 'a' * 64
+print(json.dumps({'accepted': True, 'commit_sha': sha, 'draw_seed': seed, 'inputs_sha256': inputs_sha, 'key_sha256': 'b' * 64, 'failing_rules': [], 'canary_leaked': False}))
 log_call(0); sys.exit(0)
 `,
             );

@@ -3,6 +3,7 @@
 
   gate record proof -- <command...>
   gate record answer-key (--key FILE --runner CMD --files PATH... [--manifest FILE] [--redraw-cmd CMD] [--attempt N] | --skip-reason TEXT)
+  gate record bugfix-test --test TEST_ID [--base BRANCH] [--pr N] -- <command...>
   gate record sweep (--dir WORK_FOLDER --new-cmd CMD | --skip-reason TEXT) [--base BRANCH] [--pr N]
   gate record integrity [--base BRANCH] [--pr N] --author-model M [--judge-model M --rulings FILE|-]
   gate record review --model M --author-model M --verdict APPROVE|CHANGES --rounds N --reviewed-base SHA --reviewed-head SHA [--pr N]
@@ -76,11 +77,14 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
+from collections import Counter
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, NoReturn
 
 Json = dict[str, Any]
@@ -880,6 +884,15 @@ def cmd_record(args: argparse.Namespace) -> int:
                 prev_layers = _prior_manifest_layers(existing)
                 if prev_layers:
                     die('cannot drop previously locked layers; use --key/--manifest to preserve accepted layers', 1)
+                recorded_rules = _resolve_answer_key_rules(
+                    getattr(args, 'require_rules', None),
+                    inputs_path=args.inputs,
+                    input_gen=args.input_gen,
+                    draw_seed=rec_data.get('draw_seed') or getattr(args, 'seed', None),
+                    attempt=rec_data.get('attempt', args.attempt),
+                    expected_inputs_sha=inputs_sha,
+                )
+                _check_rule_set_immutability(existing, inputs_sha, recorded_rules)
                 append_receipt_unlocked('answer_key', {
                     'grade_mode': grade_mode,
                     'key_sha256': inputs_sha,
@@ -887,6 +900,8 @@ def cmd_record(args: argparse.Namespace) -> int:
                     'attempt': rec_data.get('attempt', args.attempt),
                     'accepted': True,
                     'canary_leaked': False,
+                    'rules': recorded_rules,
+                    'rule_count': len(recorded_rules),
                     'files': tracked_files,
                     'manifest': '',
                     'manifest_layers': {},
@@ -954,12 +969,16 @@ def cmd_record(args: argparse.Namespace) -> int:
                     or run(['git', 'symbolic-ref', '--quiet', 'HEAD']).stdout.strip() != start_ref
                     or receipts_path() != start_receipts_path):
                 die('HEAD or branch changed while recording answer-key receipt', 1)
+            recorded_rules = _extract_rules_from_json_file(str(key_p))
+            _check_rule_set_immutability(existing, rec_data['key_sha256'], recorded_rules)
             append_receipt_unlocked('answer_key', {
                 'key_sha256': rec_data['key_sha256'],
                 'cases_sha256': rec_data.get('cases_sha256', ''),
                 'attempt': rec_data.get('attempt', args.attempt),
                 'accepted': True,
                 'canary_leaked': False,
+                'rules': recorded_rules,
+                'rule_count': len(recorded_rules),
                 'files': tracked_files,
                 'manifest': manifest_str,
                 'manifest_layers': new_layers,
@@ -1104,6 +1123,8 @@ def cmd_record(args: argparse.Namespace) -> int:
                 'reviewed_base': reviewed_base, 'diff_sha256': fp, 'pr': pr_number,
             }, head=reviewed_head, path=path)
         return 0
+    if args.step == 'bugfix-test':
+        return record_bugfix_test(args)
     if args.step == 'canary':
         return record_canary()
     if args.step == 'e2e':
@@ -1720,6 +1741,943 @@ def record_e2e(run_dir_arg: str) -> int:
     return 0
 
 
+# -- test budget & bug-fix tests -------------------------------------------------------------
+BUDGET_NON_CODE_EXTS = (
+    '.md', '.txt', '.rst', '.adoc', '.toml', '.json', '.yml', '.yaml', '.lock', '.csv',
+    '.xml', '.plist', '.properties', '.snap', '.golden', '.png', '.jpg', '.jpeg', '.svg',
+    '.gif', '.pdf', '.webp', '.ico', '.html', '.css',
+)
+BUDGET_TEST_DIRS = {'test', 'tests', '__tests__', 'spec', 'specs'}
+BUDGET_JOURNEY_DIRS = {'journeys', 'e2e'}
+BUDGET_TEST_NAME_RE = re.compile(
+    r'(?:^test_.*\.py|_test\.py|(?:\.|_)(?:test|spec)\.[cm]?[jt]sx?)$'
+)
+BUDGET_JOURNEY_NAME_RE = re.compile(
+    r'(?:(?:\.|_)journey(?:\.(?:test|spec))?\.[cm]?[jt]sx?$|^test_.*journey.*\.py$|_journey\.py$)'
+)
+BUDGET_JOURNEY_EXCLUDED_FILES: set[str] = set()
+BUN_TEST_FILE_RE = re.compile(r'(?:\.(?:test|spec|journey)|_(?:test|spec|journey))\.[cm]?[jt]sx?$')
+
+
+def test_budget_for_rules(rule_count: int) -> tuple[str, int, int]:
+    """Return (tier, max_journeys, max_tests) from the locked answer key's rule count."""
+    if rule_count < 1:
+        raise ValueError(f'rule_count must be >= 1, got {rule_count}')
+    if rule_count <= 3:
+        return ('S', 1, 1)
+    if rule_count <= 7:
+        return ('M', 1, 2)
+    return ('L', 1, 4)
+
+
+def _parse_require_rules_arg(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    seen: set[str] = set()
+    out: list[str] = []
+    for part in raw.split(','):
+        rule = part.strip()
+        if rule and rule not in seen:
+            seen.add(rule)
+            out.append(rule)
+    return out
+
+
+def _canon_keytool_json(obj: Any) -> str:
+    return json.dumps(obj, sort_keys=True, separators=(',', ':'))
+
+
+def _extract_cases_from_json_data(data: Any) -> list[dict[str, Any]]:
+    raw_cases = data if isinstance(data, list) else (data.get('cases') if isinstance(data, dict) else None)
+    if not isinstance(raw_cases, list):
+        return []
+    return [item for item in raw_cases if isinstance(item, dict)]
+
+
+def _keytool_inputs_digest(cases: list[dict[str, Any]]) -> str | None:
+    """Match keytool.py's `_inputs_digest(cases)` byte-for-byte."""
+    rows: list[tuple[str, str, str]] = []
+    for c in cases:
+        layer = c.get('layer')
+        rule = c.get('rule')
+        if not (isinstance(layer, str) and isinstance(rule, str) and 'input' in c):
+            return None
+        rows.append((layer, rule, _canon_keytool_json(c['input'])))
+    normalized = sorted(rows)
+    return hashlib.sha256(_canon_keytool_json(normalized).encode()).hexdigest()
+
+
+def _extract_rules_from_json_data(data: Any) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in _extract_cases_from_json_data(data):
+        if isinstance(item.get('rule'), str):
+            rule = item['rule'].strip()
+            if rule and rule not in seen:
+                seen.add(rule)
+                out.append(rule)
+    return out
+
+
+def _extract_rules_from_json_file(path_str: str | None) -> list[str]:
+    if not path_str:
+        return []
+    try:
+        data = json.loads(Path(path_str).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return []
+    return _extract_rules_from_json_data(data)
+
+
+def _deterministic_child_env() -> dict[str, str]:
+    """Match keytool.py's pinned child environment so generator redraws match graded inputs."""
+    env = dict(os.environ)
+    env['PYTHONHASHSEED'] = '0'
+    env['TZ'] = 'UTC'
+    env['PYTHONUTF8'] = '1'
+    env['PYTHONDONTWRITEBYTECODE'] = '1'
+    return env
+
+
+def _resolve_answer_key_rules(
+    req_rules_arg: str | None,
+    *,
+    inputs_path: str | None = None,
+    input_gen: str | None = None,
+    draw_seed: Any = None,
+    attempt: int = 1,
+    expected_inputs_sha: str | None = None,
+) -> list[str]:
+    """Bind the answer-key receipt's rule set to the exact rules in the graded inputs/generator snapshot."""
+    req_rules = _parse_require_rules_arg(req_rules_arg)
+    actual_rules: list[str] = []
+    source_label = ''
+    if inputs_path:
+        actual_rules = _extract_rules_from_json_file(inputs_path)
+        source_label = '--inputs'
+    elif input_gen:
+        if not (isinstance(draw_seed, str) and draw_seed.strip()):
+            die('answer-key receipt with --input-gen requires a draw_seed to verify the graded rule set', 1)
+        cmd = [*shlex.split(input_gen), '--seed', draw_seed.strip(), '--attempt', str(attempt)]
+        proc = subprocess.run(cmd, capture_output=True, env=_deterministic_child_env())
+        stderr_text = proc.stderr.decode('utf-8', errors='replace')
+        if proc.returncode != 0:
+            die(f'cannot verify graded rule set from --input-gen (exit {proc.returncode}): {stderr_text.strip()}', 1)
+        try:
+            stdout_text = proc.stdout.decode('utf-8')
+        except UnicodeDecodeError as e:
+            die(f'--input-gen stdout is not valid UTF-8 during rule-set verification: {e}', 1)
+        if not stdout_text.strip():
+            die(f'cannot verify graded rule set from --input-gen (empty stdout): {stderr_text.strip()}', 1)
+        try:
+            drawn_data = json.loads(stdout_text)
+        except ValueError as e:
+            die(f'--input-gen returned invalid JSON during rule-set verification: {e}', 1)
+        drawn_cases = _extract_cases_from_json_data(drawn_data)
+        drawn_digest = _keytool_inputs_digest(drawn_cases)
+        if expected_inputs_sha and drawn_digest != expected_inputs_sha:
+            die(
+                f'--input-gen is non-deterministic: redrawn inputs digest ({str(drawn_digest)[:12]}) '
+                f'does not match graded inputs_sha256 ({expected_inputs_sha[:12]})',
+                1,
+            )
+        actual_rules = _extract_rules_from_json_data(drawn_data)
+        source_label = '--input-gen'
+    if actual_rules:
+        if req_rules and set(req_rules) != set(actual_rules):
+            die(
+                f'--require-rules ({", ".join(sorted(set(req_rules)))}) does not match the exact rule set in '
+                f'{source_label} ({", ".join(sorted(set(actual_rules)))}); pass the full locked rule set',
+                1,
+            )
+        return actual_rules
+    return req_rules
+
+
+def _check_rule_set_immutability(existing: list[Json], key_sha: str, recorded_rules: list[str]) -> None:
+    """Refuse re-recording the same key/inputs digest with a different rule set or count."""
+    new_set = sorted(set(recorded_rules))
+    for r in existing:
+        if r.get('kind') != 'answer_key':
+            continue
+        r_key = r.get('inputs_sha256') or r.get('key_sha256')
+        if r_key != key_sha:
+            continue
+        prev_rules = r.get('rules')
+        if not isinstance(prev_rules, list) or not prev_rules:
+            continue
+        prev_set = sorted(set(x for x in prev_rules if isinstance(x, str) and x.strip()))
+        if prev_set and new_set != prev_set:
+            die(
+                f'cannot change locked rule set for key {key_sha[:12]} '
+                f'(previously {len(prev_set)} rule(s), got {len(new_set)}); update the locked answer key instead',
+                1,
+            )
+
+
+def is_budget_excluded_file(path: str) -> bool:
+    return PurePosixPath(path).name in BUDGET_JOURNEY_EXCLUDED_FILES
+
+
+def is_journey_file(path: str) -> bool:
+    low = path.lower()
+    if low.endswith(BUDGET_NON_CODE_EXTS) or is_budget_excluded_file(path):
+        return False
+    p = PurePosixPath(path)
+    if BUDGET_JOURNEY_NAME_RE.search(p.name):
+        return True
+    return any(seg.lower() in BUDGET_JOURNEY_DIRS or seg.lower().endswith('journeys') for seg in p.parts[:-1])
+
+
+def is_standalone_test_file(path: str) -> bool:
+    low = path.lower()
+    if low.endswith(BUDGET_NON_CODE_EXTS) or is_budget_excluded_file(path):
+        return False
+    if is_journey_file(path):
+        return True
+    parts = PurePosixPath(path).parts
+    if BUDGET_TEST_NAME_RE.search(parts[-1]):
+        return True
+    return any(seg.lower() in BUDGET_TEST_DIRS for seg in parts[:-1])
+
+
+def is_test_budget_file(path: str) -> bool:
+    return is_standalone_test_file(path)
+
+
+def _norm_repo_rel(path: str) -> str:
+    """Normalize a repo-relative POSIX path while preserving leading-dot directory names like `.tests/`."""
+    s = path.replace('\\', '/')
+    while s.startswith('./'):
+        s = s[2:]
+    return PurePosixPath(s).as_posix()
+
+
+def _git_blob_bytes(rev: str, rel_path: str) -> bytes | None:
+    proc = subprocess.run(['git', 'show', f'{rev}:{rel_path}'], capture_output=True)
+    if proc.returncode != 0:
+        return None
+    return proc.stdout
+
+
+def _git_file_mode(rev: str, rel_path: str) -> str:
+    proc = run(['git', 'ls-tree', '--full-tree', rev, '--', rel_path])
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return '100644'
+    return proc.stdout.strip().split(' ', 1)[0]
+
+
+def _parse_name_status_z(raw: str) -> list[tuple[str, str, str | None]]:
+    """Parse `git diff --name-status -z [-M]` into (status_code, path, old_path_if_rename_or_copy)."""
+    fields = raw.split('\x00')
+    entries: list[tuple[str, str, str | None]] = []
+    i = 0
+    n = len(fields)
+    while i < n:
+        status = fields[i]
+        i += 1
+        if not status:
+            continue
+        code = status[0]
+        if code in ('R', 'C'):
+            if i + 1 >= n:
+                break
+            old_path = fields[i]
+            new_path = fields[i + 1]
+            i += 2
+            if new_path:
+                entries.append((code, new_path, old_path))
+        else:
+            if i >= n:
+                break
+            path = fields[i]
+            i += 1
+            if path:
+                entries.append((code, path, None))
+    return entries
+
+
+def _bun_env(repo_root: Path) -> dict[str, str]:
+    env = dict(os.environ)
+    nm = repo_root / 'node_modules'
+    if nm.is_dir():
+        nm_str = str(nm.resolve())
+        existing = env.get('NODE_PATH', '')
+        env['NODE_PATH'] = f'{nm_str}{os.pathsep}{existing}' if existing else nm_str
+    return env
+
+
+_UNITTEST_LIST_SCRIPT = """
+import os, sys, unittest
+root = os.getcwd()
+if root not in sys.path:
+    sys.path.insert(0, root)
+
+def walk(suite, out, errs):
+    for item in suite:
+        if isinstance(item, unittest.TestSuite):
+            walk(item, out, errs)
+        else:
+            tid = item.id()
+            if tid.startswith('unittest.loader._FailedTest') or item.__class__.__name__ == '_FailedTest':
+                errs.append(f'{tid}: {getattr(item, "_exception", "load failed")}')
+            else:
+                out.append(tid)
+
+def is_pkg_chain(rel_dir):
+    if not rel_dir or rel_dir == '.':
+        return True
+    cur = ''
+    for part in rel_dir.split('/'):
+        if not part.isidentifier():
+            return False
+        cur = os.path.join(cur, part) if cur else part
+        if not os.path.isfile(os.path.join(cur, '__init__.py')):
+            return False
+    return True
+
+errs = []
+for rel in sys.argv[1:]:
+    d = os.path.dirname(rel) or '.'
+    f = os.path.basename(rel)
+    stem = os.path.splitext(f)[0]
+    if is_pkg_chain(d) and stem.isidentifier():
+        top = '.'
+        mod = rel[:-3].replace('/', '.')
+    else:
+        top = d
+        mod = stem
+    loader = unittest.TestLoader()
+    suite = loader.discover(start_dir=d, pattern=f, top_level_dir=top)
+    out = []
+    walk(suite, out, errs)
+    prefix = mod + '.'
+    for tid in out:
+        short = tid[len(prefix):] if tid.startswith(prefix) else tid
+        print(f'{rel}::{short}')
+
+if errs:
+    print('\\n'.join(errs), file=sys.stderr)
+    sys.exit(1)
+"""
+
+
+def _list_python_tests(worktree: Path, rel_paths: list[str]) -> dict[str, list[str]]:
+    existing = sorted({p for p in rel_paths if (worktree / p).is_file()})
+    if not existing:
+        return {}
+    out: dict[str, list[str]] = {}
+    for rel_file in existing:
+        proc = subprocess.run(
+            [sys.executable, '-c', _UNITTEST_LIST_SCRIPT, rel_file],
+            cwd=worktree, capture_output=True, text=True,
+        )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).strip()[:400]
+            raise RuntimeError(f'python unittest discovery failed for {rel_file} (exit {proc.returncode}): {detail}')
+        for line in proc.stdout.splitlines():
+            if '::' not in line:
+                continue
+            rel, name = line.split('::', 1)
+            if rel and name:
+                out.setdefault(_norm_repo_rel(rel), []).append(name)
+    return out
+
+
+def _parse_bun_junit_xml(xml_path: Path, worktree: Path) -> list[tuple[str, str, str]]:
+    """Parse Bun JUnit XML into (repo_rel_file, full_suite_and_test_name, status) tuples."""
+    if not xml_path.is_file():
+        return []
+    wt_resolved = worktree.resolve()
+    root = ET.parse(xml_path).getroot()
+    results: list[tuple[str, str, str]] = []
+
+    def walk(elem: ET.Element, suite_file: str, suites: list[str], depth: int) -> None:
+        cur_file = elem.get('file') or suite_file
+        for child in elem:
+            if child.tag == 'testsuite':
+                sname = (child.get('name') or '').strip()
+                cfile = child.get('file') or cur_file
+                next_suites = suites if depth == 0 else ([*suites, sname] if sname else suites)
+                walk(child, cfile, next_suites, depth + 1)
+            elif child.tag == 'testcase':
+                raw_file = child.get('file') or cur_file
+                if not raw_file:
+                    continue
+                fp = Path(raw_file)
+                if fp.is_absolute():
+                    try:
+                        raw_file = fp.resolve().relative_to(wt_resolved).as_posix()
+                    except ValueError:
+                        raw_file = fp.as_posix()
+                rel_file = _norm_repo_rel(raw_file)
+                tname = (child.get('name') or '').strip()
+                if not tname:
+                    continue
+                full_name = ' > '.join([*suites, tname])
+                child_tags = {sub.tag for sub in child}
+                if 'skipped' in child_tags:
+                    status = 'skip'
+                elif 'failure' in child_tags or 'error' in child_tags:
+                    status = 'fail'
+                else:
+                    status = 'pass'
+                results.append((rel_file, full_name, status))
+
+    walk(root, '', [], 0)
+    return results
+
+
+def _inject_bun_junit_reporter(command: list[str], xml_path: Path) -> list[str] | None:
+    """Return a `bun test` command with JUnit XML reporting enabled, or None if not a `bun test` command."""
+    if len(command) < 2 or Path(command[0]).name != 'bun' or command[1] != 'test':
+        return None
+    cleaned: list[str] = [command[0], command[1], '--reporter=junit', f'--reporter-outfile={xml_path}']
+    i = 2
+    after_dd = False
+    while i < len(command):
+        arg = command[i]
+        if after_dd:
+            cleaned.append(arg)
+            i += 1
+            continue
+        if arg == '--':
+            after_dd = True
+            cleaned.append(arg)
+            i += 1
+            continue
+        if arg in ('--reporter', '--reporter-outfile'):
+            i += 2
+            continue
+        if arg.startswith(('--reporter=', '--reporter-outfile=')):
+            i += 1
+            continue
+        cleaned.append(arg)
+        i += 1
+    return cleaned
+
+
+def _list_bun_tests(worktree: Path, rel_paths: list[str], repo_root: Path) -> dict[str, list[str]]:
+    existing = sorted({p for p in rel_paths if (worktree / p).is_file()})
+    if not existing:
+        return {}
+    bun_bin = shutil.which('bun')
+    if not bun_bin:
+        raise RuntimeError('cannot list JS/TS tests: bun not found on PATH')
+    env = _bun_env(repo_root)
+    out: dict[str, list[str]] = {}
+    with tempfile.TemporaryDirectory(prefix='tstack-bun-list-') as td:
+        xml_path = Path(td) / 'junit.xml'
+        proc = subprocess.run(
+            [
+                bun_bin, 'test',
+                '--reporter=junit',
+                f'--reporter-outfile={xml_path}',
+                '--pass-with-no-tests',
+                '--test-name-pattern=[^\\s\\S]',
+                *(f'./{p}' for p in existing),
+            ],
+            cwd=worktree, env=env, capture_output=True, text=True,
+        )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).strip()[:400]
+            raise RuntimeError(f'bun test listing failed (exit {proc.returncode}): {detail}')
+        for rel_file, full_name, _ in _parse_bun_junit_xml(xml_path, worktree):
+            out.setdefault(rel_file, []).append(full_name)
+    return out
+
+
+def diff_added_tests(base: str, head: str) -> tuple[list[str], list[str]]:
+    """Count journeys and tests added between base and head using Python unittest and Bun."""
+    proc = run(['git', 'diff', '--name-status', '-z', '-M', '--no-relative', base, head])
+    if proc.returncode != 0:
+        raise RuntimeError(f'git diff --name-status failed: {proc.stderr.strip()}')
+    entries = _parse_name_status_z(proc.stdout)
+
+    rename_map: dict[str, str] = {}
+    py_head: list[str] = []
+    py_base: list[str] = []
+    bun_head: list[str] = []
+    bun_base: list[str] = []
+
+    for code, rel_path, old_path in entries:
+        if code == 'R' and old_path:
+            rename_map[old_path] = rel_path
+        if code == 'D':
+            continue
+        if rel_path.endswith('.py') and is_standalone_test_file(rel_path):
+            py_head.append(rel_path)
+            if code == 'R' and old_path and old_path.endswith('.py') and is_standalone_test_file(old_path):
+                py_base.append(old_path)
+            elif code not in ('A', 'C'):
+                py_base.append(rel_path)
+        elif BUN_TEST_FILE_RE.search(rel_path) and not is_budget_excluded_file(rel_path):
+            bun_head.append(rel_path)
+            if code == 'R' and old_path and BUN_TEST_FILE_RE.search(old_path) and not is_budget_excluded_file(old_path):
+                bun_base.append(old_path)
+            elif code not in ('A', 'C'):
+                bun_base.append(rel_path)
+
+    if not (py_head or bun_head):
+        return [], []
+    need_base = bool(py_base or bun_base)
+
+    repo_root = Path(git('rev-parse', '--show-toplevel')).resolve()
+    current_head = git('rev-parse', 'HEAD')
+    is_clean = not run(['git', 'status', '--porcelain']).stdout.strip()
+    reuse_head = (head == current_head and is_clean)
+
+    def collect(wt: Path, *, is_base: bool) -> dict[str, list[str]]:
+        combined: dict[str, list[str]] = {}
+        py_files = py_base if is_base else py_head
+        bun_files = bun_base if is_base else bun_head
+        for partial in (
+            _list_python_tests(wt, py_files) if py_files else {},
+            _list_bun_tests(wt, bun_files, repo_root) if bun_files else {},
+        ):
+            for k, vals in partial.items():
+                combined.setdefault(k, []).extend(vals)
+        return combined
+
+    with tempfile.TemporaryDirectory(prefix='tstack-budget-list-') as td:
+        created_wts: list[Path] = []
+        try:
+            if reuse_head:
+                head_wt = repo_root
+            else:
+                head_wt = Path(td) / 'head'
+                add_head = run(['git', 'worktree', 'add', '--detach', '--quiet', str(head_wt), head])
+                if add_head.returncode != 0:
+                    raise RuntimeError(f'cannot create temporary worktree at {head[:12]}: {add_head.stderr.strip()}')
+                created_wts.append(head_wt)
+
+            head_by_file = collect(head_wt, is_base=False)
+            if not head_by_file:
+                return [], []
+
+            if need_base:
+                base_wt = Path(td) / 'base'
+                add_base = run(['git', 'worktree', 'add', '--detach', '--quiet', str(base_wt), base])
+                if add_base.returncode != 0:
+                    raise RuntimeError(f'cannot create temporary worktree at {base[:12]}: {add_base.stderr.strip()}')
+                created_wts.append(base_wt)
+                raw_base = collect(base_wt, is_base=True)
+            else:
+                raw_base = {}
+        finally:
+            for wt in created_wts:
+                run(['git', 'worktree', 'remove', '--force', str(wt)])
+
+    base_by_file: dict[str, list[str]] = {}
+    for k, vals in raw_base.items():
+        mapped = rename_map.get(k, k)
+        base_by_file.setdefault(mapped, []).extend(vals)
+
+    added_journeys: list[str] = []
+    added_tests: list[str] = []
+    for file_key in sorted(head_by_file):
+        head_names = head_by_file[file_key]
+        base_counts = Counter(base_by_file.get(file_key, []))
+        seen: Counter[str] = Counter()
+        target = added_journeys if is_journey_file(file_key) else added_tests
+        for name in head_names:
+            seen[name] += 1
+            if seen[name] > base_counts[name]:
+                target.append(f'{file_key}::{name}')
+    return added_journeys, added_tests
+
+
+def _assert_no_symlink_components(root: Path, rel_path: str) -> Path:
+    p = PurePosixPath(rel_path)
+    if p.is_absolute() or '..' in p.parts:
+        die(f'refusing unsafe overlay path outside worktree: {rel_path!r}')
+    cur = root
+    for part in p.parts[:-1]:
+        cur = cur / part
+        if cur.is_symlink():
+            die(f'refusing to follow symlink directory {cur} while overlaying {rel_path!r}')
+        if not cur.exists():
+            cur.mkdir()
+    dst = cur / p.parts[-1]
+    if dst.is_symlink():
+        die(f'refusing to write through symlink destination {dst} for {rel_path!r}')
+    resolved_root = root.resolve()
+    if not dst.parent.resolve().is_relative_to(resolved_root):
+        die(f'overlay destination escapes temporary worktree: {rel_path!r}')
+    return dst
+
+
+def _safe_write_overlay_bytes(root: Path, rel_path: str, data: bytes, *, head: str, base: str) -> None:
+    if _git_file_mode(head, rel_path) == '120000' or _git_file_mode(base, rel_path) == '120000':
+        die(f'refusing to overlay symlink path {rel_path!r} in temporary worktree')
+    dst = _assert_no_symlink_components(root, rel_path)
+    perm = 0o755 if _git_file_mode(head, rel_path) == '100755' else 0o644
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_NOFOLLOW', 0)
+    fd = os.open(str(dst), flags, perm)
+    try:
+        os.write(fd, data)
+    finally:
+        os.close(fd)
+    if perm == 0o755:
+        os.chmod(dst, perm)
+
+
+_UNITTEST_RUN_SCRIPT = """
+import json, os, sys, unittest
+
+out_path = sys.argv[1]
+rel_file = sys.argv[2]
+k_json = sys.argv[3]
+targets = sys.argv[4:]
+root = os.getcwd()
+if root not in sys.path:
+    sys.path.insert(0, root)
+d = os.path.dirname(rel_file) or '.'
+f = os.path.basename(rel_file)
+stem = os.path.splitext(f)[0]
+abs_d = os.path.abspath(d)
+if abs_d not in sys.path:
+    sys.path.append(abs_d)
+
+pkg_prefix = rel_file[:-3].replace('/', '.') + '.'
+stem_prefix = stem + '.'
+
+def strip_prefix(tid):
+    for pfx in (pkg_prefix, stem_prefix):
+        if tid.startswith(pfx):
+            return tid[len(pfx):]
+    return tid
+
+class _JsonResult(unittest.TestResult):
+    def __init__(self):
+        super().__init__()
+        self.records = []
+
+    def _rec(self, test, outcome):
+        tid = test.id()
+        if tid.startswith('unittest.loader._FailedTest') or test.__class__.__name__ == '_FailedTest':
+            self.records.append({'id': tid, 'outcome': 'load_error'})
+            return
+        self.records.append({'id': strip_prefix(tid), 'full_id': tid, 'outcome': outcome})
+
+    def addSuccess(self, test):
+        super().addSuccess(test)
+        self._rec(test, 'pass')
+
+    def addFailure(self, test, err):
+        super().addFailure(test, err)
+        self._rec(test, 'fail')
+
+    def addError(self, test, err):
+        super().addError(test, err)
+        self._rec(test, 'error')
+
+    def addSkip(self, test, reason):
+        super().addSkip(test, reason)
+        self._rec(test, 'skip')
+
+    def addExpectedFailure(self, test, err):
+        super().addExpectedFailure(test, err)
+        self._rec(test, 'expected_failure')
+
+    def addUnexpectedSuccess(self, test):
+        super().addUnexpectedSuccess(test)
+        self._rec(test, 'fail')
+
+    def addSubTest(self, test, subtest, err):
+        super().addSubTest(test, subtest, err)
+        if err is not None and not issubclass(err[0], unittest.SkipTest):
+            self._rec(test, 'fail')
+
+loader = unittest.TestLoader()
+k_pats = json.loads(k_json)
+if k_pats:
+    loader.testNamePatterns = [p if '*' in p else f'*{p}*' for p in k_pats]
+norm_targets = [t[:-3].replace('/', '.') if t.endswith('.py') else t for t in targets]
+suite = loader.loadTestsFromNames(norm_targets)
+res = _JsonResult()
+suite.run(res)
+with open(out_path, 'w', encoding='utf-8') as fh:
+    json.dump(res.records, fh)
+sys.exit(0 if res.wasSuccessful() else 1)
+"""
+
+
+def _parse_unittest_command(command: list[str]) -> tuple[str, list[str], list[str]] | None:
+    """Parse `python -m unittest [flags] <targets...>` into (python_exe, targets, k_patterns)."""
+    if len(command) < 4 or command[1] != '-m' or command[2] != 'unittest':
+        return None
+    py_exe = command[0]
+    targets: list[str] = []
+    k_patterns: list[str] = []
+    i = 3
+    while i < len(command):
+        arg = command[i]
+        if arg == 'discover':
+            return None
+        if arg in ('-v', '--verbose', '-q', '--quiet', '-f', '--failfast', '-c', '--catch', '-b', '--buffer', '--locals'):
+            i += 1
+            continue
+        if arg == '-k':
+            if i + 1 >= len(command):
+                return None
+            k_patterns.append(command[i + 1])
+            i += 2
+            continue
+        if arg.startswith('-k='):
+            k_patterns.append(arg[3:])
+            i += 1
+            continue
+        if arg.startswith('-'):
+            return None
+        targets.append(arg)
+        i += 1
+    if not targets:
+        return None
+    return py_exe, targets, k_patterns
+
+
+def _verify_bun_junit_outcome(
+    xml_path: Path,
+    worktree: Path,
+    target_file: str,
+    target_name: str,
+    expected: str,
+) -> str | None:
+    """Verify Bun's JUnit XML proves the exact (file, suite > test) ran and failed (or passed)."""
+    norm_target = _norm_repo_rel(target_file)
+    try:
+        entries = _parse_bun_junit_xml(xml_path, worktree)
+    except ET.ParseError as e:
+        return f'cannot parse Bun JUnit XML for {norm_target}::{target_name}: {e}'
+    outcomes = [
+        status
+        for rel_file, full_name, status in entries
+        if rel_file == norm_target and full_name == target_name and status != 'skip'
+    ]
+    if not outcomes:
+        return (
+            f'runner output did not prove test {norm_target}::{target_name} ran and '
+            f'{"failed" if expected == "fail" else "passed"} '
+            '(compile/import errors and skipped tests do not count)'
+        )
+    if expected == 'fail':
+        if 'pass' in outcomes:
+            return f'test {norm_target}::{target_name} PASSED on base even though the command exited non-zero'
+        return None
+    if 'fail' in outcomes:
+        return f'test {norm_target}::{target_name} FAILED on head even though the command exited 0'
+    return None
+
+
+def _verify_unittest_json_outcome(
+    json_path: Path,
+    target_file: str,
+    target_name: str,
+    expected: str,
+) -> str | None:
+    """Verify structured unittest.TestResult JSON proves the exact target test ran and failed (or passed)."""
+    norm_target = _norm_repo_rel(target_file)
+    if not json_path.is_file():
+        return (
+            f'runner output did not prove test {norm_target}::{target_name} ran and '
+            f'{"failed" if expected == "fail" else "passed"} '
+            '(compile/import errors do not count)'
+        )
+    try:
+        records = json.loads(json_path.read_text(encoding='utf-8'))
+    except ValueError as e:
+        return f'cannot parse unittest TestResult JSON for {norm_target}::{target_name}: {e}'
+    outcomes: list[str] = []
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        rid = rec.get('id')
+        outcome = rec.get('outcome')
+        if rid != target_name:
+            continue
+        if outcome == 'pass':
+            outcomes.append('pass')
+        elif outcome in ('fail', 'error'):
+            outcomes.append('fail')
+    if not outcomes:
+        return (
+            f'runner output did not prove test {norm_target}::{target_name} ran and '
+            f'{"failed" if expected == "fail" else "passed"} '
+            '(compile/import errors and skipped tests do not count)'
+        )
+    if expected == 'fail':
+        if 'pass' in outcomes:
+            return f'test {norm_target}::{target_name} PASSED on base even though the command exited non-zero'
+        return None
+    if 'fail' in outcomes:
+        return f'test {norm_target}::{target_name} FAILED on head even though the command exited 0'
+    return None
+
+
+def _resolve_bugfix_test_id(requested: str, all_added: list[str]) -> str:
+    req = requested.strip()
+    if not req:
+        die('--test must be non-empty')
+    if req in all_added:
+        return req
+    matches = [
+        item for item in all_added
+        if item.split('::', 1)[1] == req
+        or re.split(r'(?:\.|::|\s*>\s*)', item.split('::', 1)[1])[-1] == req
+    ]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        die(f'--test {req!r} matches multiple added tests ({", ".join(matches)}); pass the full path::name')
+    listed = ', '.join(all_added[:10]) if all_added else '(none)'
+    die(f'--test {req!r} is not an added test between base and HEAD (added tests: {listed})')
+
+
+def record_bugfix_test(args: argparse.Namespace) -> int:
+    require_clean('bugfix-test')
+    if not args.command:
+        die('usage: gate record bugfix-test --test <path::name|name> [--base BRANCH] [--pr N] -- <command...>')
+    head = git('rev-parse', 'HEAD')
+    path = receipts_path()
+    repo_root = Path(git('rev-parse', '--show-toplevel')).resolve()
+    _, base_sha, pr_num = record_base(args.base, 'bugfix-test', 'the bug-fix test check', 'verify bugfix-test', args.pr)
+    try:
+        added_journeys, added_tests = diff_added_tests(base_sha, head)
+    except RuntimeError as e:
+        die(str(e), 1)
+    all_added = [*added_journeys, *added_tests]
+    canonical = _resolve_bugfix_test_id(args.test, all_added)
+    target_file, target_name = canonical.split('::', 1)
+
+    if not is_standalone_test_file(target_file):
+        die(f'bug-fix test {canonical} must live in a standalone test file, not production file {target_file}')
+
+    is_bun_target = bool(BUN_TEST_FILE_RE.search(target_file))
+    unittest_spec: tuple[str, list[str], list[str]] | None = None
+    if is_bun_target:
+        if _inject_bun_junit_reporter(args.command, Path('dummy.xml')) is None:
+            die(f'bug-fix verification for Bun test {canonical} must run `bun test ...` so structured JUnit XML outcomes can be verified')
+    elif target_file.endswith('.py'):
+        unittest_spec = _parse_unittest_command(args.command)
+        if unittest_spec is None:
+            die(f'bug-fix verification for Python test {canonical} must run `python3 -m unittest <target>` so structured TestResult outcomes can be verified')
+    else:
+        die(f'bug-fix test {canonical} is not a supported Python unittest or Bun test file')
+
+    # Anti-bundling check: command must target this test (or its file when it is the sole added test in that file).
+    same_file_added = [t for t in all_added if t.startswith(f'{target_file}::')]
+    cmd_str = shlex.join(args.command)
+    leaf = re.split(r'(?:\.|::|\s*>\s*)', target_name)[-1]
+    targets_name = (target_name in cmd_str) or (leaf in cmd_str)
+    targets_file = (target_file in cmd_str) or (PurePosixPath(target_file).stem in cmd_str)
+    if len(same_file_added) > 1 and not targets_name:
+        die(f'file {target_file} adds {len(same_file_added)} tests, so the bugfix-test command must target '
+            f'{target_name!r} directly (command: `{cmd_str}`)')
+    if len(same_file_added) == 1 and not (targets_name or targets_file):
+        die(f'bugfix-test command must name test {target_name!r} or file {target_file!r} (command: `{cmd_str}`)')
+
+    diff_proc = run(['git', 'diff', '--name-status', '-z', '--no-renames', '--no-relative', base_sha, head])
+    if diff_proc.returncode != 0:
+        die(f'git diff failed: {diff_proc.stderr.strip()}')
+    fields = diff_proc.stdout.split('\x00')
+    added_files_set = {item.split('::', 1)[0] for item in all_added}
+    overlay_helpers: list[tuple[str, str]] = []
+    for st, rel in zip(fields[0::2], fields[1::2]):
+        if not st or not rel or rel == target_file:
+            continue
+        if is_standalone_test_file(rel) and rel not in added_files_set:
+            overlay_helpers.append((st[0], rel))
+
+    head_target_bytes = _git_blob_bytes(head, target_file)
+    if head_target_bytes is None:
+        die(f'cannot read {target_file} at {head[:12]}')
+    test_file_hashes: dict[str, str] = {target_file: hashlib.sha256(head_target_bytes).hexdigest()}
+    run_env = _bun_env(repo_root)
+
+    with tempfile.TemporaryDirectory(prefix='tstack-bugfix-verify-') as td:
+        base_wt = Path(td) / 'base'
+        head_wt = Path(td) / 'head'
+        base_out_file = Path(td) / ('base-junit.xml' if is_bun_target else 'base-unittest.json')
+        head_out_file = Path(td) / ('head-junit.xml' if is_bun_target else 'head-unittest.json')
+        created_wts: list[Path] = []
+        try:
+            for wt, rev in ((base_wt, base_sha), (head_wt, head)):
+                add_proc = run(['git', 'worktree', 'add', '--detach', '--quiet', str(wt), rev])
+                if add_proc.returncode != 0:
+                    die(f'cannot create temporary worktree at {rev[:12]}: {add_proc.stderr.strip()}')
+                created_wts.append(wt)
+
+            _safe_write_overlay_bytes(base_wt, target_file, head_target_bytes, head=head, base=base_sha)
+
+            for st, rel in overlay_helpers:
+                if st == 'D':
+                    dst = _assert_no_symlink_components(base_wt, rel)
+                    if dst.exists():
+                        dst.unlink()
+                else:
+                    blob = _git_blob_bytes(head, rel)
+                    if blob is not None:
+                        _safe_write_overlay_bytes(base_wt, rel, blob, head=head, base=base_sha)
+                        test_file_hashes[rel] = hashlib.sha256(blob).hexdigest()
+
+            def build_cmd(out_file: Path) -> list[str]:
+                if is_bun_target:
+                    cmd = _inject_bun_junit_reporter(args.command, out_file)
+                    assert cmd is not None
+                    return cmd
+                assert unittest_spec is not None
+                py_exe, ut_targets, k_pats = unittest_spec
+                return [py_exe, '-c', _UNITTEST_RUN_SCRIPT, str(out_file), target_file, json.dumps(k_pats), *ut_targets]
+
+            base_proc = subprocess.run(build_cmd(base_out_file), cwd=base_wt, env=run_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            base_output = base_proc.stdout or b''
+            if base_proc.returncode == 0:
+                die(f'bug-fix test {canonical} PASSED on base {base_sha[:12]} (exit 0); '
+                    'a bug-fix test must FAIL on base and PASS on head', 1)
+            base_outcome_err = (
+                _verify_bun_junit_outcome(base_out_file, base_wt, target_file, target_name, 'fail')
+                if is_bun_target
+                else _verify_unittest_json_outcome(base_out_file, target_file, target_name, 'fail')
+            )
+            if base_outcome_err:
+                die(f'bug-fix test {canonical} base verification rejected: {base_outcome_err}', 1)
+
+            head_proc = subprocess.run(build_cmd(head_out_file), cwd=head_wt, env=run_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            head_output = head_proc.stdout or b''
+            if head_proc.returncode != 0:
+                detail = head_output.decode('utf-8', errors='replace').strip()[:400]
+                die(f'bug-fix test {canonical} FAILED on head {head[:12]} (exit {head_proc.returncode}): {detail}', 1)
+            head_outcome_err = (
+                _verify_bun_junit_outcome(head_out_file, head_wt, target_file, target_name, 'pass')
+                if is_bun_target
+                else _verify_unittest_json_outcome(head_out_file, target_file, target_name, 'pass')
+            )
+            if head_outcome_err:
+                die(f'bug-fix test {canonical} head verification rejected: {head_outcome_err}', 1)
+        finally:
+            for wt in created_wts:
+                run(['git', 'worktree', 'remove', '--force', str(wt)])
+
+    with receipt_lock(path):
+        require_clean('bugfix-test')
+        if git('rev-parse', 'HEAD') != head or receipts_path() != path:
+            die('HEAD or branch changed while verifying bugfix-test; run `gate record bugfix-test` again')
+        append_receipt_unlocked('bugfix_test', {
+            'ok': True,
+            'base': base_sha,
+            'pr': pr_num,
+            'tests': [canonical],
+            'command': args.command,
+            'base_exit': base_proc.returncode,
+            'head_exit': head_proc.returncode,
+            'base_output_sha': hashlib.sha256(base_output).hexdigest(),
+            'head_output_sha': hashlib.sha256(head_output).hexdigest(),
+            'test_file_hashes': test_file_hashes,
+        }, head=head, path=path)
+    return 0
+
+
 # -- GitHub ----------------------------------------------------------------------------------
 def gh(*args: str, ok: tuple[int, ...] = (0,)) -> subprocess.CompletedProcess[str]:
     proc = run([*shlex.split(os.environ.get('TSTACK_GH', 'gh')), *args])
@@ -2006,6 +2964,147 @@ def evaluate(repo: str, number: int, *, auto: bool = False) -> list[Json]:
         else:
             add('review', False, f'no review receipt for the change at {head[:12]}; review it (sol-loop), then `gate record review`')
 
+    # Test budget (Option 4): count journeys and tests added in the diff against the locked answer key's
+    # rule count: S (1-3) = 1 journey + 1 test, M (4-7) = 1 + 2, L (8+) = 1 + 4 (the cap).
+    # Bug-fix tests are outside the budget only when mechanically verified (fail on base, pass on head).
+    budget_base, budget_base_err = pr_scope_base(pr, 'the test budget check', 'check')
+    if budget_base_err:
+        add('test_budget', False, budget_base_err)
+    elif _git_blob_bytes(budget_base, 'scripts/budget.py') is not None and _git_blob_bytes(head, 'scripts/budget.py') is not None:
+        add('test_budget', True, 'deferred to scripts/budget.py (enforced in proof)')
+    else:
+        assert budget_base is not None
+        try:
+            added_journeys, added_tests = diff_added_tests(budget_base, head)
+        except RuntimeError as e:
+            add('test_budget', False, str(e))
+        else:
+            bugfix_recs = [r for r in on_head if r['kind'] == 'bugfix_test' and for_pr(r, number)]
+            verified_bugfix: Counter[str] = Counter()
+            stale_bugfix_bases: list[str] = []
+            for br in bugfix_recs:
+                if br.get('base') != budget_base:
+                    stale_bugfix_bases.append(str(br.get('base') or '')[:12])
+                    continue
+                if (br.get('ok') is not True
+                        or not isinstance(br.get('base_exit'), int) or isinstance(br.get('base_exit'), bool)
+                        or br['base_exit'] == 0
+                        or br.get('head_exit') != 0):
+                    continue
+                hashes = br.get('test_file_hashes')
+                if not isinstance(hashes, dict) or not hashes:
+                    continue
+                hashes_ok = True
+                for rel, expected_sha in hashes.items():
+                    blob = _git_blob_bytes(head, rel)
+                    if blob is None or hashlib.sha256(blob).hexdigest() != expected_sha:
+                        hashes_ok = False
+                        break
+                if not hashes_ok:
+                    continue
+                for tid in br.get('tests') or []:
+                    if isinstance(tid, str) and tid:
+                        verified_bugfix[tid] = 1
+
+            remaining_exempt = Counter(verified_bugfix)
+            counted_journeys: list[str] = []
+            for t in added_journeys:
+                if remaining_exempt[t] > 0:
+                    remaining_exempt[t] -= 1
+                else:
+                    counted_journeys.append(t)
+            counted_tests: list[str] = []
+            for t in added_tests:
+                if remaining_exempt[t] > 0:
+                    remaining_exempt[t] -= 1
+                else:
+                    counted_tests.append(t)
+            exempt_count = (len(added_journeys) - len(counted_journeys)) + (len(added_tests) - len(counted_tests))
+            ak_latest = ak_recs[-1] if ak_recs else None
+            stale_note = (
+                f' (stale bugfix-test receipt(s) recorded on base {", ".join(sorted(set(stale_bugfix_bases)))}, '
+                f'but PR base is {budget_base[:12]})'
+                if stale_bugfix_bases else ''
+            )
+
+            if ak_latest is None:
+                if counted_journeys or counted_tests:
+                    add('test_budget', False,
+                        f'cannot evaluate test budget without an answer-key receipt on {head[:12]} '
+                        f'(PR adds {len(counted_journeys)} journey(s) + {len(counted_tests)} test(s)){stale_note}')
+                else:
+                    exempt_str = f' ({exempt_count} bug-fix test(s) verified fail-on-base/pass-on-head)' if exempt_count else ''
+                    add('test_budget', True, f'0 non-bugfix test(s) added{exempt_str}')
+            elif ak_latest['kind'] == 'answer_key_skip':
+                # No locked answer key: fall back to smallest size S = 0 journeys + 1 test;
+                # mechanically verified bug-fix tests remain outside the budget.
+                over_parts = []
+                if len(counted_journeys) > 0:
+                    over_parts.append(f'journeys {len(counted_journeys)} > 0 [{", ".join(counted_journeys[:8])}]')
+                if len(counted_tests) > 1:
+                    over_parts.append(f'tests {len(counted_tests)} > 1 [{", ".join(counted_tests[:8])}]')
+                if over_parts:
+                    add('test_budget', False,
+                        f'over test budget for tier S (answer-key skipped, cap 0 journey + 1 test(s)): '
+                        f'{"; ".join(over_parts)}{stale_note}; remove excess tests or verify bug-fix tests with '
+                        '`gate record bugfix-test`')
+                else:
+                    exempt_str = f', {exempt_count} bug-fix test(s) verified' if exempt_count else ''
+                    add('test_budget', True,
+                        f'tier S (answer-key skipped, cap 0 journey + 1 test(s)): '
+                        f'added {len(counted_journeys)} journey(s) + {len(counted_tests)} test(s){exempt_str}')
+            else:
+                raw_rc = ak_latest.get('rule_count')
+                rule_count = raw_rc if isinstance(raw_rc, int) and not isinstance(raw_rc, bool) else len(ak_latest.get('rules') or [])
+                latest_key = ak_latest.get('inputs_sha256') or ak_latest.get('key_sha256')
+                latest_rules_set = sorted(set(x for x in (ak_latest.get('rules') or []) if isinstance(x, str) and x.strip()))
+                rule_drift_err = ''
+                if latest_key and latest_rules_set:
+                    for prior_r in receipts:
+                        if prior_r.get('kind') != 'answer_key':
+                            continue
+                        if (prior_r.get('inputs_sha256') or prior_r.get('key_sha256')) != latest_key:
+                            continue
+                        prior_set = sorted(set(x for x in (prior_r.get('rules') or []) if isinstance(x, str) and x.strip()))
+                        if prior_set and prior_set != latest_rules_set:
+                            rule_drift_err = (
+                                f'answer-key rule set changed for the same key {str(latest_key)[:12]} '
+                                f'({len(prior_set)} vs {len(latest_rules_set)} rule(s)) without changing the key'
+                            )
+                            break
+                if rule_drift_err:
+                    add('test_budget', False, rule_drift_err)
+                elif rule_count < 1:
+                    if counted_journeys or counted_tests:
+                        add('test_budget', False,
+                            f'answer-key receipt on {head[:12]} has no locked rule count '
+                            f'(PR adds {len(counted_journeys)} journey(s) + {len(counted_tests)} test(s)){stale_note}; '
+                            'record answer-key with --require-rules or --key rules')
+                    else:
+                        exempt_str = f' ({exempt_count} bug-fix test(s) verified fail-on-base/pass-on-head)' if exempt_count else ''
+                        add('test_budget', True, f'0 non-bugfix test(s) added{exempt_str}')
+                else:
+                    tier, max_journeys, max_tests = test_budget_for_rules(rule_count)
+                    over_parts: list[str] = []
+                    if len(counted_journeys) > max_journeys:
+                        over_parts.append(
+                            f'journeys {len(counted_journeys)} > {max_journeys} [{", ".join(counted_journeys[:8])}]'
+                        )
+                    if len(counted_tests) > max_tests:
+                        over_parts.append(
+                            f'tests {len(counted_tests)} > {max_tests} [{", ".join(counted_tests[:8])}]'
+                        )
+                    if over_parts:
+                        add('test_budget', False,
+                            f'over test budget for tier {tier} ({rule_count} rule(s), cap {max_journeys} journey + {max_tests} test(s)): '
+                            f'{"; ".join(over_parts)}{stale_note}; remove excess tests or verify bug-fix tests with '
+                            '`gate record bugfix-test`')
+                    else:
+                        exempt_str = f', {exempt_count} bug-fix test(s) verified' if exempt_count else ''
+                        add('test_budget', True,
+                            f'tier {tier} ({rule_count} rule(s), cap {max_journeys} journey + {max_tests} test(s)): '
+                            f'added {len(counted_journeys)} journey(s) + {len(counted_tests)} test(s){exempt_str}')
+
     # Replay canary (Tier 1): required on PRs touching driver, gate/scripts, keytool, or scan.
     repo_root_for_canary = Path(git('rev-parse', '--show-toplevel')).resolve()
     canary_base, canary_base_err = pr_scope_base(pr, 'the canary scope check', 'check')
@@ -2289,6 +3388,12 @@ def main(argv: list[str] | None = None) -> int:
                     help='full commit SHA of the head the reviewer actually inspected (must equal HEAD)')
     rr.add_argument('--pr', type=int, help='the PR this review covers, when the branch has more than one '
                                            '(default: the branch\'s PR, from gh)')
+    rb = rsub.add_parser('bugfix-test', help='mechanically verify an added bug-fix test fails on base and passes on head, exempting it from the feature test budget')
+    rb.add_argument('--test', required=True, help='added test ID (path::name or unambiguous test name)')
+    rb.add_argument('--base', help='the PR\'s base branch, e.g. main (default: the PR\'s base, from gh; needed before the PR exists)')
+    rb.add_argument('--pr', type=int, help='the PR to read the base from, when the branch has more than one')
+    rb.add_argument('command', nargs=argparse.REMAINDER,
+                    help='the test command to run on base (must fail) and head (must pass), after --')
     rsub.add_parser('canary', help='run the Tier 1 deterministic replay canary (standard + moving_base) and record its receipt')
     re2e = rsub.add_parser('e2e', help='verify a real fullsend run dir reached merge_recorded and record a Tier 2 e2e receipt')
     re2e.add_argument('--run-dir', required=True, help='path to the completed fullsend run directory containing journal.jsonl')
@@ -2311,7 +3416,7 @@ def main(argv: list[str] | None = None) -> int:
                            help='for repos that use auto-merge or a merge queue: allow required checks still running, and let '
                                 'GitHub merge when they pass (still pinned to this head; merges directly if it can now)')
     args = p.parse_args(argv)
-    if args.cmd == 'record' and args.step == 'proof' and args.command[:1] == ['--']:
+    if args.cmd == 'record' and args.step in ('proof', 'bugfix-test') and args.command[:1] == ['--']:
         args.command = args.command[1:]
     return {'record': cmd_record, 'drop': cmd_drop, 'check': cmd_check, 'merge': cmd_merge}[args.cmd](args)
 

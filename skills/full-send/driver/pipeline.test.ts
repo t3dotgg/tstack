@@ -217,7 +217,7 @@ print(json.dumps({"ok": True, "isolated": "NA", "isolated_na_reason": "nested", 
       writeExecutable(
         fakeKeytoolPath,
         `#!/usr/bin/env python3
-import json, sys
+import hashlib, json, shlex, subprocess, sys
 args = sys.argv[1:]
 with open(${JSON.stringify(keytoolCallsPath)}, "a") as f: f.write(json.dumps(args) + "\\n")
 if not args or args[0] != "oracle-grade":
@@ -236,7 +236,14 @@ if "--receipt-out" in args:
     while fi < len(args) and not args[fi].startswith("--"):
         files.append(args[fi]); fi += 1
     if files != ["app.ts", "scripts/grade_runner.py"]: sys.stderr.write(f"expected --files == ['app.ts', 'scripts/grade_runner.py'], got {files}\\n"); sys.exit(2)
-print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "inputs_sha256": "${"a".repeat(64)}", "failing_rules": [], "attempt": int(flag("--attempt")), "canary_leaked": False}))
+attempt = int(flag("--attempt"))
+seed = args[args.index("--seed") + 1] if "--seed" in args else "seed-contract-sweep"
+gen_proc = subprocess.run([*shlex.split(flag("--input-gen")), "--seed", seed, "--attempt", str(attempt)], capture_output=True, text=True, check=True)
+drawn = json.loads(gen_proc.stdout)
+cases = drawn if isinstance(drawn, list) else drawn["cases"]
+canon = lambda obj: json.dumps(obj, sort_keys=True, separators=(",", ":"))
+inputs_sha = hashlib.sha256(canon(sorted([(c["layer"], c["rule"], canon(c["input"])) for c in cases])).encode()).hexdigest()
+print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "draw_seed": seed, "inputs_sha256": inputs_sha, "failing_rules": [], "attempt": attempt, "canary_leaked": False}))
 `,
       );
 
@@ -325,7 +332,8 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "i
       const akReceipt = diskReceipts.filter((r) => r.kind === "answer_key" && r.head === headSha).at(-1);
       expect(akReceipt).toBeDefined();
       expect(akReceipt?.grade_mode).toBe("oracle-grade");
-      expect(akReceipt?.inputs_sha256).toBe("a".repeat(64));
+      expect(akReceipt?.inputs_sha256).toBe("ece651022e982ce2deba26e23ce5d4ba06e8fb07f54c67efeffb9c051fec4440");
+      expect(akReceipt?.rule_count).toBe(2);
       expect(akReceipt?.accepted).toBe(true);
       const sweepReceipt = diskReceipts.filter((r) => r.kind === "sweep" && r.head === headSha).at(-1);
       expect(sweepReceipt).toBeDefined();

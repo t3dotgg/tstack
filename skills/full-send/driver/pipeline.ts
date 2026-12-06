@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { type AgentTurnPhase, type AgentTurnProgress, type AgentTurnRef, runAgentTurn } from "./agent_turn.ts";
-import { buildBuilderIntegrityRubricSection, buildLockedEntryPointBuilderSection, buildOwnerClarificationsSection } from "./brief.ts";
+import { buildBuilderIntegrityRubricSection, buildLockedEntryPointBuilderSection, buildOwnerClarificationsSection, buildTestBudgetBuilderSection } from "./brief.ts";
 import { createIsolatedCheckout, reconcileAllPendingCappedCheckers } from "./checker.ts";
 import { isRecord, omitUndefined, readInt, readNumber, readString, readStringArray, readTrimmed } from "./codec.ts";
 import { type DriverOptions, openMcpClient } from "./driver.ts";
@@ -810,12 +810,16 @@ export async function runDefaultT3Build(ctx: BuildContext): Promise<BuildOutput>
       "",
       `- Base commit: \`${ctx.baseSha}\` (base branch: \`${ctx.baseBranch}\`)`,
       "- Create a dedicated feature branch (never commit directly to the base/default branch) and commit your changes cleanly.",
-      "- Do NOT skip required stages, close review blockers, or record gate receipts directly.",
+      "- Do NOT skip required stages, close review blockers, or record gate receipts directly (except `gate record bugfix-test` on your final commit when verifying a bug-fix test outside the feature budget).",
       "- Code derives `head_sha` and `branch` directly from `git rev-parse` in the repo; submit ONLY labelled `claims` and `grade_runner` (or `null` when no contract entry point was locked) via `t3_submit_output`.",
       "",
       buildBuilderIntegrityRubricSection(),
     ];
     if (ctx.lockedKeySpec) {
+      const budgetSection = buildTestBudgetBuilderSection(ctx.lockedKeySpec.rules);
+      if (budgetSection) {
+        promptLines.push("", budgetSection);
+      }
       promptLines.push(
         "",
         buildLockedEntryPointBuilderSection({
@@ -899,6 +903,12 @@ export async function runDefaultT3Fix(ctx: PipelineFixContext): Promise<Pipeline
       "",
       ctx.feedback,
     ];
+    if (ctx.lockedKeySpec) {
+      const budgetSection = buildTestBudgetBuilderSection(ctx.lockedKeySpec.rules);
+      if (budgetSection) {
+        lines.push("", budgetSection);
+      }
+    }
     if (ctx.stage === "grade" && ctx.lockedKeySpec) {
       lines.push(
         "",
