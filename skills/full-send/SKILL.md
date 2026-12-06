@@ -176,7 +176,13 @@ When the owner gives a full send a time limit, set recurring check-in timers at 
 - A limit of 1 hour or less: a check-in every 15 minutes.
 - A limit over 1 hour: a check-in every 30 minutes.
 
-Each check-in gives the owner a short status: the run's stage, what is blocking, and whether it will make the limit. At the limit, give the final report whether or not the PR merged. Cancel the remaining timers when the work finishes early.
+Each check-in is the agent's own pace check first and a report second:
+
+1. Compare the work left against the time left. Estimate from past runs of the same stages, not from hope.
+2. If the work won't make the limit, act at that check-in. Cut scope to a follow-up, start independent work in parallel, add agents for independent parts, or pre-stage the next step. Say which one and why.
+3. If a fixed serial wait (such as the real e2e run a driver PR needs) makes the limit impossible, say so at the first check-in where that is clear, with the expected finish time.
+
+Then give the owner a short status: the stage, what is blocking, the pace decision, and the expected finish. At the limit, give the final report whether or not the PR merged. Reaching the limit does not stop a running job. Cancel the remaining timers when the work finishes early.
 
 ## Current Scope vs. Deferred Items
 
