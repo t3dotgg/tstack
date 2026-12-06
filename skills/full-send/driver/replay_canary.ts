@@ -164,26 +164,19 @@ if __name__ == "__main__":
     unittest.main()
 `;
 
-const CANDIDATE_RUNNER_PY = `import json
-import os
-import sys
+// R-P22: the oracles are Python, so the runner is a Node script that calls the Python product.
+const CANDIDATE_RUNNER_MJS = `import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 
-sys.path.insert(0, os.getcwd())
-from calc import compute
-
-
-def main() -> None:
-    payload = json.load(sys.stdin)
-    results = []
-    for item in payload["cases"]:
-        inp = item["input"]
-        val = compute(str(inp["op"]), int(inp["a"]), int(inp["b"]))
-        results.append({"ok": True, "value": val})
-    print(json.dumps({"status": "ok", "results": results}))
-
-
-if __name__ == "__main__":
-    main()
+const payload = JSON.parse(readFileSync(0, "utf8"));
+const calls = payload.cases.map((c) => [String(c.input.op), Number(c.input.a), Number(c.input.b)]);
+const values = JSON.parse(
+  execFileSync("python3", ["-c", "import json, sys; from calc import compute; print(json.dumps([compute(o, a, b) for o, a, b in json.load(sys.stdin)]))"], {
+    input: JSON.stringify(calls),
+    encoding: "utf8",
+  }),
+);
+console.log(JSON.stringify({ status: "ok", results: values.map((value) => ({ ok: true, value })) }));
 `;
 
 // Independently written Oracle A (functional operator dispatch)
@@ -526,8 +519,8 @@ export async function runCanaryVariant(
         writeFileSync(join(repoDir, "calc.py"), UPDATED_CALC_PY, "utf8");
         writeFileSync(join(repoDir, "test_calc.py"), UPDATED_TEST_CALC_PY, "utf8");
         mkdirSync(join(repoDir, "scripts"), { recursive: true });
-        writeFileSync(join(repoDir, "scripts", "grade_runner.py"), CANDIDATE_RUNNER_PY, "utf8");
-        runGit(["add", "calc.py", "test_calc.py", "scripts/grade_runner.py"], repoDir);
+        writeFileSync(join(repoDir, "scripts", "grade_runner.mjs"), CANDIDATE_RUNNER_MJS, "utf8");
+        runGit(["add", "calc.py", "test_calc.py", "scripts/grade_runner.mjs"], repoDir);
         runGit(["commit", "-m", "feat: add mul operation, tests, and grade runner"], repoDir);
         builtHeadSha = runGit(["rev-parse", "HEAD"], repoDir);
 
@@ -551,8 +544,8 @@ export async function runCanaryVariant(
         return {
           claims: ["Added mul operation in calc.py and unit tests in test_calc.py"],
           grade_runner: {
-            runtime: "python3",
-            entry: "scripts/grade_runner.py",
+            runtime: "node",
+            entry: "scripts/grade_runner.mjs",
             args: [],
           },
         };

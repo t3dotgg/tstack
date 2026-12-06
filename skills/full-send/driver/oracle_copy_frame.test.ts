@@ -3,8 +3,9 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { RUNNER_PROTOCOL_FRAME_PY, writeRunnerProtocolFrame } from "./brief.ts";
-import { describeOracleCopyDetected, KeytoolGrader } from "./grader.ts";
+import { describeOracleCopyDetected, KeytoolGrader, verifyRunnerShimOnCommit } from "./grader.ts";
 import { commitFile, initGitRepo } from "./test_helpers/pipeline_scenario.ts";
+import { PROOF_8B_MJS_SHIM, PROOF_8B_PY_SHIM } from "./tests/rp22_fixtures.ts";
 
 // R-P22: the builder's runner shim and both oracles speak the same JSON protocol. Built on the driver's one
 // canonical frame, and with that frame passed to keytool as --shared-file via KeytoolGrader, the shared
@@ -193,5 +194,65 @@ describe("R-P22 canonical runner-protocol frame", () => {
         "Rewrite your own logic in the flagged file(s). The runner-protocol frame from your brief is shared, so its lines never count as copying; everything beyond the frame must be your own code.",
       ].join("\n"),
     );
+  });
+});
+
+// R-P22: the runner shims a real Proof-8b builder wrote for a Rust product. Its Python shim was flagged as a copy
+// of the Python oracles because both repeat code the contract dictates; its Node rewrite graded 204/204.
+describe("R-P22 runner language: never the oracles' language", () => {
+  const verifyShim = async (
+    file: string,
+    content: string,
+    runtime: "python3" | "node",
+    fixtures: ReadonlyArray<{ layer: string; rule: string; input: Record<string, unknown> }> = [],
+  ) => {
+    const caseDir = mkdtempSync(join(tmpDir, "shim-lang-"));
+    const repoRoot = join(caseDir, "repo");
+    initGitRepo(repoRoot);
+    const head = commitFile(repoRoot, file, content, `add ${file}`);
+    return verifyRunnerShimOnCommit({
+      repoRoot,
+      commitSha: head,
+      workRoot: join(caseDir, "run", "shim-verify"),
+      runDir: join(caseDir, "run"),
+      runner: { runtime, entry: file, argv: [file] },
+      fixtures,
+      timeoutMs: 20_000,
+      forbiddenEntryExtensions: [".py"],
+    });
+  };
+
+  test("the real Proof-8b Python shim and python3 runtime are refused before running, while Node runners execute cleanly", async () => {
+    const pyRes = await verifyShim("grade_runner.py", PROOF_8B_PY_SHIM, "python3");
+    expect(pyRes).toEqual({
+      ok: false,
+      reason:
+        "candidate runner shim 'grade_runner.py' is written in the hidden oracles' language (.py). Rewrite it in the product's own language or as a Node script (.mjs) that speaks the same JSON protocol. A runner in the oracles' language has to repeat code the contract dictates (the evaluate_case signature, dispatch on the contract's constants), and the copy check cannot tell that from a copied oracle.",
+    });
+
+    const noExtPyRes = await verifyShim("grade_runner", PROOF_8B_PY_SHIM, "python3");
+    expect(noExtPyRes).toEqual({
+      ok: false,
+      reason:
+        "candidate runner shim 'grade_runner' is written in the hidden oracles' language (python3). Rewrite it in the product's own language or as a Node script (.mjs) that speaks the same JSON protocol. A runner in the oracles' language has to repeat code the contract dictates (the evaluate_case signature, dispatch on the contract's constants), and the copy check cannot tell that from a copied oracle.",
+    });
+
+    const workingMjs = [
+      'import { readFileSync } from "node:fs";',
+      'const payload = JSON.parse(readFileSync(0, "utf8"));',
+      'console.log(JSON.stringify({ status: "ok", results: payload.cases.map((c) => ({ ok: true, value: c.input.n * 2 })) }));',
+    ].join("\n");
+    const okMjsRes = await verifyShim("grade_runner.mjs", workingMjs, "node", [{ layer: "core", rule: "R1", input: { n: 4 } }]);
+    expect(okMjsRes).toEqual({
+      ok: true,
+      values: [8],
+      rawStdout: '{"status":"ok","results":[{"ok":true,"value":8}]}',
+    });
+
+    const proof8bMjsRes = await verifyShim("grade_runner.mjs", PROOF_8B_MJS_SHIM, "node");
+    expect(proof8bMjsRes).toEqual({
+      ok: false,
+      reason: "candidate runner shim (grade_runner.mjs) probe requires at least one public fixture.",
+    });
   });
 });

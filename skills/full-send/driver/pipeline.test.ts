@@ -186,10 +186,10 @@ describe("core end-to-end pipeline & real gate integration", () => {
       writeFileSync(join(s.repoDir, "app.ts"), "export const answer = 42;\n");
       mkdirSync(join(s.repoDir, "scripts"), { recursive: true });
       writeFileSync(
-        join(s.repoDir, "scripts", "grade_runner.py"),
-        "import json, sys\ndata = json.load(sys.stdin)\nprint(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': 42} for c in data['cases']]}))\n",
+        join(s.repoDir, "scripts", "grade_runner.mjs"),
+        'import { readFileSync } from "node:fs";\nconst data = JSON.parse(readFileSync(0, "utf8"));\nconsole.log(JSON.stringify({ status: "ok", results: data.cases.map(() => ({ ok: true, value: 42 })) }));\n',
       );
-      runGit(["add", "app.ts", "scripts/grade_runner.py"], s.repoDir);
+      runGit(["add", "app.ts", "scripts/grade_runner.mjs"], s.repoDir);
       runGit(["commit", "-m", "implement contract with runner shim and remove obsolete"], s.repoDir);
       const headSha = runGit(["rev-parse", "HEAD"], s.repoDir);
 
@@ -226,7 +226,7 @@ def flag(name):
     if name not in args: sys.stderr.write(f"missing {name}\\n"); sys.exit(2)
     return args[args.index(name) + 1]
 if flag("--commit-sha") != ${JSON.stringify(headSha)}: sys.stderr.write("commit_sha mismatch\\n"); sys.exit(2)
-if flag("--runner") != "python3 scripts/grade_runner.py" or "--inputs" in args or not flag("--input-gen").endswith("/oracles/input-gen-wrapper.py"): sys.stderr.write("runner/input-gen mismatch\\n"); sys.exit(2)
+if flag("--runner") != "node scripts/grade_runner.mjs" or "--inputs" in args or not flag("--input-gen").endswith("/oracles/input-gen-wrapper.py"): sys.stderr.write("runner/input-gen mismatch\\n"); sys.exit(2)
 if flag("--require-rules") != "R-1,R-2": sys.stderr.write(f"require-rules mismatch: {flag('--require-rules')}\\n"); sys.exit(2)
 if not flag("--oracle-a").endswith("/oracles/oracle_a.py") or not flag("--oracle-b").endswith("/oracles/oracle_b.py"): sys.stderr.write("oracle files not passed\\n"); sys.exit(2)
 if "--receipt-out" in args:
@@ -235,7 +235,7 @@ if "--receipt-out" in args:
     files = []
     while fi < len(args) and not args[fi].startswith("--"):
         files.append(args[fi]); fi += 1
-    if files != ["app.ts", "scripts/grade_runner.py"]: sys.stderr.write(f"expected --files == ['app.ts', 'scripts/grade_runner.py'], got {files}\\n"); sys.exit(2)
+    if files != ["app.ts", "scripts/grade_runner.mjs"]: sys.stderr.write(f"expected --files == ['app.ts', 'scripts/grade_runner.mjs'], got {files}\\n"); sys.exit(2)
 attempt = int(flag("--attempt"))
 seed = args[args.index("--seed") + 1] if "--seed" in args else "seed-contract-sweep"
 gen_proc = subprocess.run([*shlex.split(flag("--input-gen")), "--seed", seed, "--attempt", str(attempt)], capture_output=True, text=True, check=True)
@@ -311,7 +311,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "d
           headSha,
           branch: "feat/contract-sweep-e2e",
           baseBranch: "main",
-          gradeRunner: { runtime: "python3", entry: "scripts/grade_runner.py", argv: ["scripts/grade_runner.py"] },
+          gradeRunner: { runtime: "node", entry: "scripts/grade_runner.mjs", argv: ["scripts/grade_runner.mjs"] },
         }),
       });
 
@@ -353,7 +353,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "d
           const idx = argv.indexOf(name);
           return idx === -1 ? undefined : argv[idx + 1];
         };
-        expect(flagValue("--runner")).toBe("python3 scripts/grade_runner.py");
+        expect(flagValue("--runner")).toBe("node scripts/grade_runner.mjs");
         expect(flagValue("--input-gen")).toBe(expectedPythonCmd(join(oraclesDir, "input-gen-wrapper.py")));
         expect(flagValue("--oracle-a")).toBe(expectedPythonCmd(join(oraclesDir, "oracle_a.py")));
         expect(flagValue("--oracle-b")).toBe(expectedPythonCmd(join(oraclesDir, "oracle_b.py")));
@@ -365,7 +365,7 @@ print(json.dumps({"accepted": True, "commit_sha": ${JSON.stringify(headSha)}, "d
       expect(filesIdx).toBeGreaterThan(-1);
       const filesEnd = gradeCall!.findIndex((arg, i) => i > filesIdx && arg.startsWith("--"));
       expect(filesEnd).toBeGreaterThan(filesIdx);
-      expect(gradeCall!.slice(filesIdx + 1, filesEnd)).toEqual(["app.ts", "scripts/grade_runner.py"]);
+      expect(gradeCall!.slice(filesIdx + 1, filesEnd)).toEqual(["app.ts", "scripts/grade_runner.mjs"]);
     });
   });
 

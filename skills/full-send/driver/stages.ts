@@ -125,7 +125,7 @@ export interface RunKeyStageParams {
   readonly wallTimeoutMs?: number;
   readonly now?: () => number;
   readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
-  readonly runtimeMode?: "approval-required" | "auto";
+  readonly runtimeMode?: "approval-required" | "auto" | "full-access";
   readonly ownerClarifications?: ReadonlyArray<string>;
   readonly attempt?: number;
   readonly oracleCrossCheckSeeds?: number;
@@ -295,7 +295,7 @@ export interface RunReviewLoopParams extends ReviewRoundContext {
   readonly wallTimeoutMs?: number;
   readonly now?: () => number;
   readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
-  readonly runtimeMode?: "approval-required" | "auto";
+  readonly runtimeMode?: "approval-required" | "auto" | "full-access";
   readonly extraMaxRounds?: number;
   readonly allowBaseShaAdvance?: boolean;
   /** Files the driver itself made the builder commit, resolved for each reviewed head (R-P18). */
@@ -1169,6 +1169,7 @@ export interface RepairOracleAuthorsParams extends KeyOracleCheckerContext {
   readonly briefIdPrefix: string;
   readonly cidPrefix: string;
   readonly ownerClarificationSection?: string;
+  readonly preserveExistingLanguage?: boolean;
 }
 
 export interface RepairOracleAuthorsResult {
@@ -1220,6 +1221,7 @@ export async function repairOracleAuthorsForDisagreements(
     publicFixtures: params.lockedSpec.publicFixtures,
     cases: casesForA,
     preferredLanguage: params.existingOracleA.language,
+    preserveExistingLanguage: params.preserveExistingLanguage,
   });
   const instrBBase = buildOracleDisagreementRepairInstructions({
     gradeMode: params.lockedSpec.gradeMode,
@@ -1228,6 +1230,7 @@ export async function repairOracleAuthorsForDisagreements(
     publicFixtures: params.lockedSpec.publicFixtures,
     cases: casesForB,
     preferredLanguage: params.existingOracleB.language,
+    preserveExistingLanguage: params.preserveExistingLanguage,
   });
   const instrA = params.ownerClarificationSection
     ? `${instrABase}\n\n${params.ownerClarificationSection}`
@@ -1284,6 +1287,13 @@ export async function repairOracleAuthorsForDisagreements(
     readonly rawStdout?: string;
     readonly protocolError?: string;
   }> => {
+    if (params.preserveExistingLanguage && candidate.language !== existing.language) {
+      return {
+        ref: existing,
+        repaired: false,
+        protocolError: `Grade-time oracle repair for oracle_${side} changed language from '${existing.language}' to '${candidate.language}', which is forbidden after the key is locked.`,
+      };
+    }
     const ext = oracleExtFor(candidate.language);
     const tmpPath = join(params.oraclesDir, `oracle_${side}.repair-probe.${ext}`);
     writeFileAtomic(tmpPath, candidate.oracle_source, 0o600);
@@ -1950,12 +1960,22 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
   mkdirSync(oraclesDir, { recursive: true, mode: 0o700 });
   chmodSync(oraclesDir, 0o700);
 
+  const hasBaseFile = (rel: string): boolean =>
+    Bun.spawnSync(["git", "cat-file", "-e", `${params.baseSha}:${rel}`], {
+      cwd: params.repoRoot,
+      stdout: "pipe",
+      stderr: "pipe",
+    }).exitCode === 0;
+  const requirePythonOracle =
+    lockedGradeMode === "oracle-grade" && hasBaseFile("tsconfig.base.json") && hasBaseFile("scripts/arch.py");
+
   const oraclePhaseBase = buildKeyOraclePhaseInstructions({
     gradeMode: lockedGradeMode,
     entryPoint: lockedEntryPoint,
     rules: lockedRules,
     publicFixtures: lockedPublicFixtures,
     generatorOnly: lockedGradeMode === "old-code-grade",
+    requirePythonOracle,
   });
   const oraclePhaseInstructions = ownerClarificationSection
     ? `${oraclePhaseBase}\n\n${ownerClarificationSection}`
@@ -2030,6 +2050,7 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
       rules: lockedRules,
       publicFixtures: lockedPublicFixtures,
       generatorOnly,
+      requirePythonOracle,
       failureReason,
     });
     return ownerClarificationSection ? `${base}\n\n${ownerClarificationSection}` : base;
@@ -2206,6 +2227,12 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
 
       const errsA: string[] = [];
       const errsB: string[] = [];
+      if (requirePythonOracle && authorA.language !== "python3") {
+        errsA.push(`oracle_a used language '${authorA.language}'; TypeScript repos require language 'python3' so the builder's .ts runner does not collide with the hidden oracles' language.`);
+      }
+      if (requirePythonOracle && authorB.language !== "python3") {
+        errsB.push(`oracle_b used language '${authorB.language}'; TypeScript repos require language 'python3' so the builder's .ts runner does not collide with the hidden oracles' language.`);
+      }
       if (!smokeA.ok) errsA.push(`oracle_a failed public-fixture protocol check: ${smokeA.reason}`);
       if (!smokeB.ok) errsB.push(`oracle_b failed public-fixture protocol check: ${smokeB.reason}`);
 
@@ -2393,6 +2420,7 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
         existingOracleB: oracleB,
         briefIdPrefix: `key-oracle-repair-${params.baseSha.slice(0, 12)}${briefSuffix}`,
         cidPrefix: `fullsend:${params.runId}:key:oracle-disagreement-repair:${params.baseSha}${cidSuffix}`,
+        ...(requirePythonOracle ? { preserveExistingLanguage: true } : {}),
         ...(ownerClarificationSection ? { ownerClarificationSection } : {}),
       });
       oracleA = repaired.oracleA;

@@ -204,6 +204,11 @@ export const DEFAULT_FAKE_CAPABILITIES: OrchestratorCapabilities = {
           label: "Claude Fable 5.2",
           options: [{ id: "effort", values: ["low", "medium", "high", "xhigh", "max"], default: "medium" }],
         },
+        {
+          id: "claude-opus-5-5",
+          label: "Claude Opus 5.5",
+          options: [{ id: "effort", values: ["low", "medium", "high", "xhigh", "max"], default: "medium" }],
+        },
       ],
       constraints: [],
     },

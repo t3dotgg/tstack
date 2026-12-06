@@ -604,6 +604,9 @@ export interface IntegrityRecordedPayload {
 
 export interface IntegrityRunRecord extends IntegrityRecordedPayload, RecordedStamp {}
 
+/** Which lock role ran a fix turn: the builder, or fix_builder from review round FIX_BUILDER_FROM_ROUND on. */
+export type FixTurnRole = "builder" | "fix_builder";
+
 export interface PendingFixStartedPayload {
   readonly stage: FixableStage;
   readonly attempt: number;
@@ -615,6 +618,10 @@ export interface PendingFixStartedPayload {
   readonly failingChecks?: ReadonlyArray<string>;
   readonly threadId?: string;
   readonly threadRunId?: string;
+  /** The role and model that run this fix turn; absent in journals written before fix_builder existed. */
+  readonly fixRole?: FixTurnRole;
+  readonly provider?: string;
+  readonly model?: string;
 }
 
 export interface PendingFixProgressPayload {
@@ -635,6 +642,11 @@ export interface PendingFixCompletedPayload {
   readonly clientRequestId?: string;
   readonly claims?: ReadonlyArray<string>;
   readonly gradeRunner?: RunnerDescriptor;
+  /** The role, model and thread that ran the fix turn; absent in journals written before fix_builder existed. */
+  readonly fixRole?: FixTurnRole;
+  readonly provider?: string;
+  readonly model?: string;
+  readonly threadId?: string;
 }
 
 export interface PendingFixRecord extends PendingFixStartedPayload {

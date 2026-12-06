@@ -533,7 +533,7 @@ export interface RunArbiterParams {
   readonly wallTimeoutMs?: number;
   readonly now?: () => number;
   readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
-  readonly runtimeMode?: "approval-required" | "auto";
+  readonly runtimeMode?: "approval-required" | "auto" | "full-access";
 }
 
 export interface RunArbiterResult {
@@ -827,7 +827,7 @@ export interface ResolveDisputesParams {
   readonly wallTimeoutMs?: number;
   readonly now?: () => number;
   readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
-  readonly runtimeMode?: "approval-required" | "auto";
+  readonly runtimeMode?: "approval-required" | "auto" | "full-access";
 }
 
 export type ResolveDisputesResult =

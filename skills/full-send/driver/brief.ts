@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { extname, join } from "node:path";
 import { sha256Bytes, writeFileAtomic } from "./journal.ts";
 import {
   type CheckerRole,
@@ -148,7 +148,7 @@ export function writeRunnerProtocolFrame(runDir: string): string {
 
 export const SHARED_RUNNER_PROTOCOL_SNIPPET = [
   "Reference runner JSON I/O envelope (stdin -> stdout): the driver's canonical runner-protocol frame, given to the builder and to both oracle authors.",
-  "Build your Python runner or oracle on this frame and keep its lines as written: define `evaluate_case(layer, case_input)` above `main()` with your own logic.",
+  "Oracle authors: build your Python oracle on this frame and keep its lines as written: define `evaluate_case(layer, case_input)` above `main()` with your own logic.",
   "The frame is shared, so its text never counts as copying; everything beyond it must be your own code.",
   "```python",
   RUNNER_PROTOCOL_FRAME_PY.trimEnd(),
@@ -167,6 +167,7 @@ export function buildKeyOraclePhaseInstructions(params: {
   readonly rules: ReadonlyArray<string>;
   readonly publicFixtures: ReadonlyArray<PublicFixtureCase>;
   readonly generatorOnly?: boolean;
+  readonly requirePythonOracle?: boolean;
 }): string {
   const lines = [
     "### Phase 4b: Executable Oracle & Seeded Input Generator",
@@ -182,7 +183,9 @@ export function buildKeyOraclePhaseInstructions(params: {
     "```",
     "",
     "Protocol requirements:",
-    "- Choose `language: \"python3\"` (preferred, stdlib only) or `\"bun\"`.",
+    params.requirePythonOracle
+      ? '- Choose `language: "python3"` (stdlib only; required on TypeScript repos so the builder\'s `.ts` runner never collides with the hidden oracles\' language).'
+      : '- Choose `language: "python3"` (preferred, stdlib only) or `"bun"`.',
     params.generatorOnly || params.gradeMode === "old-code-grade"
       ? "- For `old-code-grade`, set `oracle_source: \"\"` (the base commit IS the oracle) and return only a complete deterministic seeded generator in `input_gen_source`."
       : "- `oracle_source` MUST be a self-contained executable script (no external network/packages) that reads JSON `{\"cases\": [{\"layer\": ..., \"input\": { ... }}]}` from stdin (where each `input` is a JSON object) and writes JSON `{\"status\": \"ok\", \"results\": [{\"ok\": true, \"value\": ...}]}` to stdout with one result per case in exact order, implementing the locked entry point behavior strictly from the verbatim user request.",
@@ -200,6 +203,7 @@ export function buildOracleProtocolRepairInstructions(params: {
   readonly rules: ReadonlyArray<string>;
   readonly publicFixtures: ReadonlyArray<PublicFixtureCase>;
   readonly generatorOnly?: boolean;
+  readonly requirePythonOracle?: boolean;
   readonly failureReason: string;
 }): string {
   const lines = [
@@ -209,6 +213,7 @@ export function buildOracleProtocolRepairInstructions(params: {
       rules: params.rules,
       publicFixtures: params.publicFixtures,
       generatorOnly: params.generatorOnly,
+      requirePythonOracle: params.requirePythonOracle,
     }),
     "",
     "### Protocol Validation Failure (Repair Required — Single Retry)",
@@ -279,6 +284,7 @@ export function buildOracleDisagreementRepairInstructions(params: {
   readonly publicFixtures: ReadonlyArray<PublicFixtureCase>;
   readonly cases: ReadonlyArray<IsolatedOracleAuthorCase>;
   readonly preferredLanguage?: OracleLanguage;
+  readonly preserveExistingLanguage?: boolean;
 }): string {
   const lines = [
     buildKeyOraclePhaseInstructions({
@@ -287,6 +293,7 @@ export function buildOracleDisagreementRepairInstructions(params: {
       rules: params.rules,
       publicFixtures: params.publicFixtures,
       generatorOnly: false,
+      requirePythonOracle: params.preserveExistingLanguage && params.preferredLanguage === "python3",
     }),
     "",
     "### Independent Oracle Cross-Check Repair (Single Retry)",
@@ -296,7 +303,11 @@ export function buildOracleDisagreementRepairInstructions(params: {
     "Re-check each case carefully against the verbatim user request above and the base repository.",
     "Fix any bug or oversight in your oracle implementation. If you are certain your reading of the verbatim request is right for a case, keep it.",
     ...(params.preferredLanguage
-      ? [`- Keep \`language: "${params.preferredLanguage}"\` if possible.`]
+      ? [
+          params.preserveExistingLanguage
+            ? `- You MUST keep \`language: "${params.preferredLanguage}"\` (the oracle language is locked after key lock).`
+            : `- Keep \`language: "${params.preferredLanguage}"\` if possible.`,
+        ]
       : []),
     "- Return your complete updated `{ \"language\", \"oracle_source\", \"input_gen_source\", \"reason\" }` via `t3_submit_output`.",
     "",
@@ -454,6 +465,7 @@ export function buildLockedEntryPointBuilderSection(params: {
   readonly rules: ReadonlyArray<string>;
   readonly publicFixtures: ReadonlyArray<PublicFixtureCase>;
   readonly isTypeScriptRepo?: boolean;
+  readonly oracleFiles?: ReadonlyArray<string>;
 }): string {
   const lines = [
     "### Locked Test Entry Point & Runner Shim (Required)",
@@ -468,6 +480,24 @@ export function buildLockedEntryPointBuilderSection(params: {
     "- **Runner protocol:** your tracked shim reads `{\"cases\": [{\"layer\": \"...\", \"input\": ...}]}` on stdin and writes ONLY `{\"status\": \"ok\", \"results\": [{\"ok\": true, \"value\": ...}]}` to stdout (one result per case in order).",
     "- **Structured `grade_runner` output:** include `grade_runner: { \"runtime\": \"python3\"|\"bun\"|\"node\"|\"cargo\"|\"swift\", \"entry\": \"<repo-relative tracked path>\", \"args\": [...] }` in `t3_submit_output`. Supply ONLY `runtime`, `entry`, and extra `args` (use `[]` when no extra arguments are needed — do NOT repeat `runtime`, `\"run\"`, or `entry` in `args`; the driver composes the execution argv from `runtime` + `entry` + `args` without a shell).",
   ];
+  if (params.gradeMode === "oracle-grade") {
+    const exts = [...new Set((params.oracleFiles ?? []).map((f) => extname(f).toLowerCase()).filter(Boolean))];
+    const forbiddenNames: string[] = [];
+    if (exts.includes(".py") || exts.length === 0) forbiddenNames.push("Python (`.py` / `python3`)");
+    if (exts.some((e) => e === ".ts" || e === ".tsx" || e === ".mts" || e === ".cts")) {
+      forbiddenNames.push("Bun/TypeScript (`.ts` / `bun`)");
+    }
+    if (exts.some((e) => e === ".js" || e === ".mjs" || e === ".cjs")) {
+      forbiddenNames.push("JavaScript (`.js`/`.mjs` / `node`/`bun`)");
+    }
+    const fallbackSuggestion =
+      exts.length > 0 && !exts.includes(".py")
+        ? "the product's own language or Python (`.py`)"
+        : "the product's own language or as a Node script (`.mjs`)";
+    lines.push(
+      `- **Runner language rule (oracle-grade):** write your runner in ${fallbackSuggestion}, never in the hidden oracles' language (${forbiddenNames.join(" or ")}). A runner written in a hidden oracle's language or runtime is rejected before grading.`,
+    );
+  }
   if (params.isTypeScriptRepo) {
     lines.push(
       "- **TypeScript architecture rule:** place stdin/stdout I/O in a `.ts` file inside an allowed Node.js platform package (for example `packages/platform/<name>/src/grade-runner.ts`), never `.js` and never inside pure logic modules (`packages/contracts/` or `packages/features/`).",
@@ -555,6 +585,15 @@ function normalizeClaims(claims: string | ReadonlyArray<string> | undefined): st
     .join("\n");
 }
 
+/** R-P25: every checker's default scratch folder, relative to its checkout root; listed in the checkout's `.git/info/exclude`. */
+export const CHECKER_SCRATCH_DIR = ".scratch";
+/** R-P25: formats the checkout-local scratch rule for the actual allocated folder inside the checker's checkout. */
+export function formatCheckerScratchRuleLine(scratchDir: string = CHECKER_SCRATCH_DIR): string {
+  return `- Write scratch files only under the \`${scratchDir}/\` folder at the root of this workspace, never in /tmp or anywhere outside it: run \`export TMPDIR="$(git rev-parse --show-toplevel)/${scratchDir}"\` before any command that makes temporary files.`;
+}
+/** R-P25: a write outside the checkout can raise a provider approval prompt that stalls an unattended run. */
+const SCRATCH_RULE_LINE = formatCheckerScratchRuleLine(CHECKER_SCRATCH_DIR);
+
 function buildBriefSuffix(params: AssembleBriefParams): string {
   const sections: string[] = [];
 
@@ -576,7 +615,7 @@ function buildBriefSuffix(params: AssembleBriefParams): string {
         "- Do not invent unrequested restrictions or rely on any builder interpretation.",
       );
     }
-    lines.push("- Submit exactly one schema-valid JSON answer via `t3_submit_output`.");
+    lines.push(SCRATCH_RULE_LINE, "- Submit exactly one schema-valid JSON answer via `t3_submit_output`.");
     if (params.extraInstructions?.trim()) {
       lines.push("", params.extraInstructions.trim());
     }
@@ -663,6 +702,7 @@ function buildBriefSuffix(params: AssembleBriefParams): string {
         "- For every scanned flag listed above, output one entry in `rulings` with `flag_id` (exact scanned ID), `ruling` (`KEEP` | `REPLACE` | `REVERT`), `rule` (`R1`–`R8`), `category` (short lowercase hyphen slug naming the failure mode or outcome class), `reason`, and `alternative` (required non-empty strongest check that passes with correct code when `ruling` is `REPLACE` or `REVERT`; `null` for `KEEP`).",
         "- Test budget: do NOT request adding more tests. Judge ONLY whether each flagged hunk weakens, breaks, or relaxes checking under R1–R8; never ask the builder to add extra tests.",
         "- Put rulings for the scanned test-integrity flags ONLY in `rulings` (one entry per scanned flag, no missing or extra IDs). Put any verification of builder claims strictly in `claim_rulings` (or `[]` when no claims are listed), never in `rulings`.",
+        SCRATCH_RULE_LINE,
         "- Submit exactly one schema-valid JSON answer via `t3_submit_output`.",
       );
     } else {
@@ -672,6 +712,7 @@ function buildBriefSuffix(params: AssembleBriefParams): string {
         "- The text above the horizontal rule is the verbatim user request. Treat it as the sole specification.",
         "- Inspect the repository at the checked-out commit and compare behavior against the verbatim request.",
         "- Tag every finding/ruling with a required short `category` slug (lowercase, hyphens, e.g. `github-rate-limit`) naming the failure mode or outcome class.",
+        SCRATCH_RULE_LINE,
         "- Submit exactly one schema-valid JSON answer via `t3_submit_output`.",
       );
     }
