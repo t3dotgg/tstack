@@ -146,6 +146,11 @@ export interface FakeT3Options {
   readonly capabilities?: OrchestratorCapabilities;
   readonly defaultOutput?: unknown;
   readonly outputHandler?: FakeOutputHandler;
+  /**
+   * Answers the split stage's proposal and arbiter threads. Unset, every split proposal is one part,
+   * so a run continues exactly as an unsplit run and `outputHandler` never sees split threads.
+   */
+  readonly splitOutputHandler?: FakeOutputHandler;
   readonly requireRegisteredProject?: boolean;
   readonly waitDelayMs?: number;
   readonly initialProjects?: ReadonlyArray<FakeProjectRecord>;
@@ -154,6 +159,17 @@ export interface FakeT3Options {
   readonly activityMaxCharsPerItem?: number;
   readonly onInitializedNotification?: () => Promise<void> | void;
   readonly requireInitializedNotification?: boolean;
+}
+
+const SPLIT_THREAD_TITLE_RE = /^fullsend-(?:key_writer_[ab]-key-writer-[ab]|arbiter-arbiter)-split-/u;
+
+export const ONE_PART_SPLIT_PROPOSAL = {
+  parts: [{ id: "P1", title: "Whole request", request: "Build the whole request as one part.", depends_on: [] }],
+  decisions: [],
+} as const;
+
+export function isSplitThreadTitle(title: string): boolean {
+  return SPLIT_THREAD_TITLE_RE.test(title);
 }
 
 const DEFAULT_CAPABILITIES_FEATURES = {
@@ -386,6 +402,8 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
   let capabilities: OrchestratorCapabilities = structuredClone(opts.capabilities ?? DEFAULT_FAKE_CAPABILITIES);
   let defaultOutput: unknown = opts.defaultOutput ?? { status: "ready" };
   let outputHandler: FakeOutputHandler | undefined = opts.outputHandler;
+  const splitOutputFor = (args: Record<string, unknown>, title: string): unknown =>
+    opts.splitOutputHandler ? opts.splitOutputHandler({ title, ...args }) : ONE_PART_SPLIT_PROPOSAL;
   const requireRegisteredProject = opts.requireRegisteredProject ?? false;
   const waitDelayMs = opts.waitDelayMs ?? 0;
   const projectListPageSize = opts.projectListPageSize ?? 50;
@@ -638,7 +656,11 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
           const runs: FakeRunRecord[] = [];
 
           if (hasInitialMessage && runId !== null) {
-            computedOutput = outputHandler ? structuredClone(outputHandler(args)) : structuredClone(defaultOutput);
+            computedOutput = isSplitThreadTitle(title)
+              ? structuredClone(splitOutputFor(args, title))
+              : outputHandler
+                ? structuredClone(outputHandler(args))
+                : structuredClone(defaultOutput);
             runs.push({
               runId,
               ordinal: 1,
@@ -949,7 +971,9 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
               updatedAt: nowIso,
             }),
           );
-          if (outputHandler) {
+          if (isSplitThreadTitle(thread.title)) {
+            thread.output = structuredClone(splitOutputFor(args, thread.title));
+          } else if (outputHandler) {
             const isCheckerThread = /^fullsend-(?:key_writer_[ab]|reviewer|integrity_judge|arbiter)-/u.test(thread.title);
             const handlerArgs = isCheckerThread ? { title: thread.title, ...args } : args;
             thread.output = structuredClone(outputHandler(handlerArgs));

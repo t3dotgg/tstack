@@ -6,7 +6,7 @@ import { computeFindingKey, findUpheldRulingOnHead } from "./arbiter.ts";
 import { assembleBrief } from "./brief.ts";
 import { CHECKER_NO_OUTPUT_REPAIR_PROMPT, CheckerRunawayError, runChecker } from "./checker.ts";
 import { initializeRun } from "./driver.ts";
-import { DEFAULT_FAKE_CAPABILITIES, startFakeT3Server, type FakeT3Server } from "./fake_t3.ts";
+import { DEFAULT_FAKE_CAPABILITIES, isSplitThreadTitle, startFakeT3Server, type FakeT3Server } from "./fake_t3.ts";
 import {
   appendNextJournalEntry,
   applyCategoryGeneralRulePolicy,
@@ -955,11 +955,11 @@ describe("checker_no_output repair, fresh-thread retry, and wall/idle boundaries
       async ({ s, init, mergeRunner, mergeCalls }) => {
         s.fake.injectFault("t3_thread_launch", {
           kind: "activity_submissions", remaining: 2, submissions: [], clearOutput: true, assistantMessage: longLaunchAssistantMsg,
-          match: (args) => { const isB = String(args.title ?? "").includes("key_writer_b"); if (isB) keyWriterBLaunches += 1; return isB; },
+          match: (args) => { const title = String(args.title ?? ""); const isB = title.includes("key_writer_b") && !isSplitThreadTitle(title); if (isB) keyWriterBLaunches += 1; return isB; },
         });
         s.fake.injectFault("t3_thread_send", {
           kind: "activity_submissions", remaining: 2, submissions: [], clearOutput: true, assistantMessage: longAssistantMsg,
-          match: (_args, thread) => Boolean(thread?.title.includes("key_writer_b")),
+          match: (_args, thread) => Boolean(thread?.title.includes("key_writer_b") && !isSplitThreadTitle(thread.title)),
         });
         const commonOpts = { mergeRunner, buildRunner: () => ({ headSha: s.headSha, branch: "feat/fix-h", claims: ["Updated README wording"] }) };
 
@@ -970,7 +970,7 @@ describe("checker_no_output repair, fresh-thread retry, and wall/idle boundaries
         expect(keyWriterBLaunches).toBe(2);
 
         const expectedTruncPipe = truncated2KB(longAssistantMsg);
-        const bThreads = s.fake.launchedThreads.filter((t) => t.title.includes("key_writer_b"));
+        const bThreads = s.fake.launchedThreads.filter((t) => t.title.includes("key_writer_b") && !isSplitThreadTitle(t.title));
         expect(bThreads).toHaveLength(2);
         const repairSendsB = s.fake.calls.filter(
           (c) => c.toolName === "t3_thread_send" && String(c.args.clientRequestId ?? "").includes(":no-output-repair"),

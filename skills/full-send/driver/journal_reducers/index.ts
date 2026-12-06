@@ -10,6 +10,7 @@ import { CORE_REDUCERS } from "./core.ts";
 import { KEY_AND_CHECK_REDUCERS } from "./key.ts";
 import { PR_MERGE_REDUCERS } from "./pr_merge.ts";
 import { REVIEW_AND_ARBITER_REDUCERS } from "./review.ts";
+import { SPLIT_REDUCERS } from "./split.ts";
 import {
   createReducerContext,
   type EventReducer,
@@ -23,6 +24,7 @@ export const JOURNAL_REDUCERS: EventReducerTable<JournalEventType> = {
   ...KEY_AND_CHECK_REDUCERS,
   ...REVIEW_AND_ARBITER_REDUCERS,
   ...PR_MERGE_REDUCERS,
+  ...SPLIT_REDUCERS,
 };
 
 export function reduceJournalEntries(entries: ReadonlyArray<JournalEntry>): ReplayedRunState {

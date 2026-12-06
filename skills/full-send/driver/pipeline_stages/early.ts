@@ -8,6 +8,7 @@ import { type PendingFixRecord, PipelineInvariantError, type ReplayedRunState, r
 import { assertValidFeatureBranch } from "../pipeline.ts";
 import { runPreflight } from "../preflight.ts";
 import { buildGeneralRuleBuilderInstruction, FULL_SHA_RE } from "../schemas.ts";
+import { runSplitStage } from "../split.ts";
 import { assertReplayedKeyStageValid, runKeyStage } from "../stages.ts";
 import { isTransientStopReason } from "../stop.ts";
 import { getFileModeOctal } from "../t3.ts";
@@ -197,6 +198,10 @@ export const earlyStages: PipelineStage = {
         await ensureMcp(preDrainState.currentStage);
       }
     }
+
+    // === Split: a request both key writers keep whole continues below unchanged; a split one runs its parts as child runs ===
+    const splitTerminal = await runSplitStage(ctx);
+    if (splitTerminal) return splitTerminal;
 
     // === Stage 4: key ===
     replay = replayJournal(runPaths.journalPath);

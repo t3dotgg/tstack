@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { assembleBrief } from "./brief.ts";
 import { CheckerNoOutputError, runChecker } from "./checker.ts";
 import {  initializeRun } from "./driver.ts";
-import { DEFAULT_FAKE_CAPABILITIES,  startFakeT3Server } from "./fake_t3.ts";
+import { DEFAULT_FAKE_CAPABILITIES, isSplitThreadTitle, startFakeT3Server } from "./fake_t3.ts";
 import { KeytoolGrader } from "./grader.ts";
 import type { IssueFiler } from "./issue.ts";
 import { parseJournalFile, replayJournal, sha256Bytes } from "./journal.ts";
@@ -510,7 +510,8 @@ describe("stall detection, approval backstop & wait_timeout auto re-wait", () =>
 
     // 1. Multiple consecutive wait_timeouts across key, default T3 build, and review -> auto re-wait, ZERO stops, merges cleanly.
     await withFixCScenario("fix-c-auto-rewait", async (s) => {
-      for (const match of [(t: string) => t.includes("key_writer_a"), (t: string) => t.startsWith("fullsend-build-"), (t: string) => t.includes("reviewer")]) {
+      const isKeyA = (t: string) => t.includes("key_writer_a") && !isSplitThreadTitle(t);
+      for (const match of [isKeyA, (t: string) => t.startsWith("fullsend-build-"), (t: string) => t.includes("reviewer")]) {
         s.fake.injectFault("t3_thread_wait", { kind: "wait_timeout", remaining: 2, match: (_a, thread) => Boolean(thread && match(thread.title)) });
       }
       s.initRun({ requestBytes: Buffer.from("Update README wording.\n", "utf8") });
@@ -522,15 +523,16 @@ describe("stall detection, approval backstop & wait_timeout auto re-wait", () =>
       expect(done.stopResumptions).toEqual([]);
 
       const waitCalls = s.fake.calls.filter((c) => c.toolName === "t3_thread_wait");
-      expect(waitCalls).toHaveLength(10);
+      // 10 key/build/review waits plus one wait for each split proposal.
+      expect(waitCalls).toHaveLength(12);
       const findThread = (pred: (title: string) => boolean) => {
         const found = s.fake.launchedThreads.find((t) => pred(t.title));
         if (!found) throw new Error("expected launched thread");
         return found;
       };
       const waitsFor = (tid: string) => waitCalls.filter((c) => c.args.threadId === tid).map((c) => c.args.runId);
-      const keyAThread = findThread((t) => t.includes("key_writer_a"));
-      const keyBThread = findThread((t) => t.includes("key_writer_b"));
+      const keyAThread = findThread(isKeyA);
+      const keyBThread = findThread((t) => t.includes("key_writer_b") && !isSplitThreadTitle(t));
       const buildThread = findThread((t) => t.startsWith("fullsend-build-"));
       const reviewerThread = findThread((t) => t.includes("reviewer"));
       expect(waitsFor(keyAThread.threadId)).toEqual([keyAThread.runId, keyAThread.runId, keyAThread.runId]);
@@ -561,7 +563,8 @@ describe("stall detection, approval backstop & wait_timeout auto re-wait", () =>
       expect(stopped.runStopped?.stopReason).toBe("stalled_on_approval");
       expect(stopped.runStopped?.pendingRequestCount).toBe(2);
       expect(stopped.runStopped?.threadStatus).toBe("running");
-      expect(s.fake.calls.filter((c) => c.toolName === "t3_thread_wait")).toHaveLength(5);
+      // 2 split proposals + 2 key writers + 3 build waits.
+      expect(s.fake.calls.filter((c) => c.toolName === "t3_thread_wait")).toHaveLength(7);
 
       s.fake.setThreadState(stopped.runStopped!.threadId!, { status: "completed", pendingRequestCount: 0 });
       const resumed = await s.run(runOpts);
@@ -605,7 +608,8 @@ describe("stall detection, approval backstop & wait_timeout auto re-wait", () =>
           }),
         );
         const init = s.initRun({ requestBytes: Buffer.from("Set v to 42.\n", "utf8") });
-        s.fake.injectFault("t3_thread_wait", { kind: "on_call", remaining: 2, handler: () => undefined });
+        // Waits 1-4 (both split proposals, both key writers) pass; the build's wait stalls.
+        s.fake.injectFault("t3_thread_wait", { kind: "on_call", remaining: 4, handler: () => undefined });
         s.fake.injectFault("t3_thread_wait", { kind: "stalled_on_approval", pendingRequestCount: 1, threadStatus: "waiting", remaining: 1 });
 
         const stopped = await s.run({ sweepRunner: undefined });

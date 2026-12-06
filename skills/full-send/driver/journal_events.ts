@@ -25,6 +25,7 @@ export const PIPELINE_STAGES = [
   "intake",
   "issue",
   "preflight",
+  "split",
   "key",
   "build",
   "proof",
@@ -99,6 +100,10 @@ export const JOURNAL_EVENT_TYPES = [
   "run_stopped",
   "stop_resumed",
   "run_completed",
+  "split_proposed",
+  "split_decided",
+  "part_started",
+  "part_completed",
 ] as const;
 
 export type JournalEventType = (typeof JOURNAL_EVENT_TYPES)[number];
@@ -283,6 +288,8 @@ export interface RunCreatedPayload {
   readonly requestPath: string;
   readonly requestSha256: string;
   readonly requestBytesLength: number;
+  /** Set on a child run the split stage created for one part of a parent run; a child never splits again. */
+  readonly splitParent?: SplitParentRecord;
 }
 
 export interface WorkerStartedPayload {
@@ -1073,6 +1080,88 @@ export interface ReplayedRunState {
   readonly runStopped?: RunStoppedRecord;
   readonly stopResumptions: ReadonlyArray<StopResumedRecord>;
   readonly extraLimits: Readonly<Record<string, number>>;
+  readonly splitParent?: SplitParentRecord;
+  readonly split?: SplitStateRecord;
+}
+
+// --- Split stage ---
+
+export interface SplitParentRecord {
+  readonly runId: string;
+  readonly partId: string;
+}
+
+export interface SplitPartSpec {
+  readonly id: string;
+  readonly title: string;
+  readonly request: string;
+  readonly dependsOn: ReadonlyArray<string>;
+}
+
+export interface SplitDecisionQuestion {
+  readonly id: string;
+  readonly question: string;
+  readonly options: ReadonlyArray<string>;
+}
+
+export interface SplitProposalRecord {
+  readonly parts: ReadonlyArray<SplitPartSpec>;
+  readonly decisions: ReadonlyArray<SplitDecisionQuestion>;
+}
+
+export interface SplitDecisionAnswer {
+  readonly id: string;
+  readonly question: string;
+  readonly answer: string;
+  readonly rationale: string;
+  readonly parts: ReadonlyArray<string>;
+}
+
+export interface SplitProposedPayload {
+  readonly proposalA: SplitProposalRecord;
+  readonly proposalB: SplitProposalRecord;
+  readonly modelA: string;
+  readonly modelB: string;
+}
+
+export interface SplitDecidedPayload {
+  /** false: both writers proposed one part, so the run continues exactly as an unsplit run. */
+  readonly split: boolean;
+  /** Parts in run order, with every decision's answer already written into the requests it affects. */
+  readonly parts: ReadonlyArray<SplitPartSpec>;
+  readonly decisions: ReadonlyArray<SplitDecisionAnswer>;
+  readonly arbiterModel?: string;
+}
+
+export interface PartStartedPayload {
+  readonly partId: string;
+  readonly index: number;
+  readonly childRunId: string;
+  readonly baseSha: string;
+}
+
+export interface PartCompletedPayload {
+  readonly partId: string;
+  readonly childRunId: string;
+  readonly mergeCommitSha?: string;
+  readonly prNumber?: number;
+}
+
+export interface SplitPartRunRecord {
+  readonly partId: string;
+  readonly index: number;
+  readonly childRunId: string;
+  readonly baseSha: string;
+  readonly startedSeq: number;
+  readonly completedSeq?: number;
+  readonly mergeCommitSha?: string;
+  readonly prNumber?: number;
+}
+
+export interface SplitStateRecord {
+  readonly proposed?: SplitProposedPayload;
+  readonly decided?: SplitDecidedPayload;
+  readonly partRuns: Readonly<Record<string, SplitPartRunRecord>>;
 }
 
 // --- Event payload map & discriminated union ---
@@ -1131,6 +1220,10 @@ export interface JournalEventPayloadMap {
   readonly run_stopped: RunStoppedPayload;
   readonly stop_resumed: StopResumedPayload;
   readonly run_completed: RunCompletedPayload;
+  readonly split_proposed: SplitProposedPayload;
+  readonly split_decided: SplitDecidedPayload;
+  readonly part_started: PartStartedPayload;
+  readonly part_completed: PartCompletedPayload;
 }
 
 export interface JournalEntryOf<T extends JournalEventType> {

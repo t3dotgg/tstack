@@ -96,6 +96,11 @@ export const CORE_REDUCERS: EventReducerTable<CoreEventType> = {
     if (requestSha256 !== undefined) ctx.requestSha256 = requestSha256;
     const requestBytesLength = readNumber(p.requestBytesLength);
     if (requestBytesLength !== undefined) ctx.requestBytesLength = requestBytesLength;
+    if (isRecord(p.splitParent)) {
+      const parentRunId = readNonEmpty(p.splitParent.runId);
+      const partId = readNonEmpty(p.splitParent.partId);
+      if (parentRunId && partId) ctx.splitParent = { runId: parentRunId, partId };
+    }
   },
 
   worker_started(ctx, entry, p) {

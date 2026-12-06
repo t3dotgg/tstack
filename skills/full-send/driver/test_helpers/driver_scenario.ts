@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { initializeRun } from "../driver.ts";
-import { startFakeT3Server, type FakeT3Server } from "../fake_t3.ts";
+import { isSplitThreadTitle, startFakeT3Server, type FakeT3Server } from "../fake_t3.ts";
 import { GhIssueFiler } from "../issue.ts";
 import {
   appendJournalEntry,
@@ -362,7 +362,8 @@ export function createDriverCase(opts: {
       runPipeline(runId, { stateDir, mcpUrl: fakeT3.mcpUrl, token: fakeT3.token, issueFiler: new GhIssueFiler({ ghBin: fakeGh }), ...overrides }),
     cli: (args: ReadonlyArray<string>, envOverrides?: Record<string, string | undefined>) => runCliAsync(args, envOverrides ?? cliEnv),
     ghCreateCalls: () => readGhCreateCalls(ghDbPath),
-    threadsMatching: (substr: string) => fakeT3.launchedThreads.filter((t) => t.title.includes(substr)),
+    // The split stage's proposal threads share the key writers' role names; they are not the stage threads counted here.
+    threadsMatching: (substr: string) => fakeT3.launchedThreads.filter((t) => t.title.includes(substr) && !isSplitThreadTitle(t.title)),
     launchRpcs: (substr: string) => fakeT3.calls.filter((c) => c.toolName === "t3_thread_launch" && String(c.args.title ?? "").includes(substr)),
     waitsFor: (threadId: string) => fakeT3.calls.filter((c) => c.toolName === "t3_thread_wait" && c.args.threadId === threadId),
     stop: () => fakeT3.stop(),
