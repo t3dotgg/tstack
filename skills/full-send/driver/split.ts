@@ -343,6 +343,13 @@ async function resolveMergedBase(ctx: PipelineContext, previous: SplitPartRunRec
   return result;
 }
 
+/** The lockPath the run was launched with. Preflight later repoints the replayed state at the run's lock.json snapshot. */
+function createdLockPath(journalPath: string): string | undefined {
+  const first = parseJournalFile(journalPath).entries[0];
+  const lockPath = first?.type === "run_created" ? (first.payload as { lockPath?: unknown }).lockPath : undefined;
+  return typeof lockPath === "string" && lockPath.length > 0 ? lockPath : undefined;
+}
+
 /** True once the child's journal starts with run_created; an interrupted creation leaves the directory without it. */
 function childRunCreated(journalPath: string): boolean {
   return existsSync(journalPath) && parseJournalFile(journalPath).entries[0]?.type === "run_created";
@@ -383,8 +390,8 @@ async function runParts(ctx: PipelineContext, decided: SplitDecidedPayload): Pro
           ...(state.proofCommands ? { proofCommands: state.proofCommands } : {}),
           ...(state.sweepConfig ? { sweepConfig: state.sweepConfig } : {}),
           ...(state.projectId ? { projectId: state.projectId } : {}),
-          // The frozen driver lock, not the parent snapshot: the e2e gate resolves the driver checkout from it.
-          lockPath: state.lockPath ?? runPaths.lockSnapshotPath,
+          // The parent's launch lock (its run_created lockPath), not its snapshot: the e2e gate resolves the driver checkout from it.
+          lockPath: createdLockPath(runPaths.journalPath) ?? runPaths.lockSnapshotPath,
           ...(state.mcpUrl ? { mcpUrl: state.mcpUrl } : {}),
           stateDir,
           runId: childRunId,
