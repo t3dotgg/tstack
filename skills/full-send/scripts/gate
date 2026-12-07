@@ -2420,6 +2420,35 @@ def _inject_bun_junit_reporter(command: list[str], xml_path: Path) -> list[str] 
 
 
 _JS_TEST_CALL_RE = re.compile(r'(?<![\w$.])(describe|test|it)(?:\.(?:only|skip|todo|concurrent))*\s*\(\s*([\'"`])')
+_JS_EACH_RE = re.compile(r'(?<![\w$.])(describe|test|it)(?:\.(?:only|skip|concurrent))*\.each\s*')
+_JS_TITLE_OPEN_RE = re.compile(r'\s*\(\s*([\'"`])')
+
+
+def _skip_js_group(src: str, i: int) -> int:
+    """Return the index after the balanced (...) group or `template` starting at src[i], skipping strings."""
+    if src[i] == '`':
+        j = i + 1
+        while j < len(src) and src[j] != '`':
+            j += 2 if src[j] == '\\' else 1
+        return j + 1
+    depth = 0
+    j = i
+    while j < len(src):
+        c = src[j]
+        if c in '\'"`':
+            k = j + 1
+            while k < len(src) and src[k] != c:
+                k += 2 if src[k] == '\\' else 1
+            j = k + 1
+            continue
+        if c == '(':
+            depth += 1
+        elif c == ')':
+            depth -= 1
+            if depth == 0:
+                return j + 1
+        j += 1
+    return j
 
 
 def _list_js_tests_statically(src: str) -> list[str]:
@@ -2439,16 +2468,23 @@ def _list_js_tests_statically(src: str) -> list[str]:
             i = n if j < 0 else j + 2
             continue
         m = _JS_TEST_CALL_RE.match(src, i) if c in 'dti' else None
-        if m:
-            quote = m.group(2)
-            j = m.end()
+        kind, quote, j = (m.group(1), m.group(2), m.end()) if m else (None, None, i)
+        if not m and c in 'dti':
+            # `test.each(table)('title', fn)` / test.each`table`('title', fn): one test function, counted once.
+            e = _JS_EACH_RE.match(src, i)
+            if e and e.end() < n and src[e.end()] in '(`':
+                after = _skip_js_group(src, e.end())
+                t = _JS_TITLE_OPEN_RE.match(src, after)
+                if t:
+                    kind, quote, j = e.group(1), t.group(1), t.end()
+        if kind:
             title: list[str] = []
             while j < n and src[j] != quote:
                 if src[j] == '\\' and j + 1 < n:
                     j += 1
                 title.append(src[j])
                 j += 1
-            if m.group(1) == 'describe':
+            if kind == 'describe':
                 suites.append((''.join(title), depth))
             else:
                 names.append(' > '.join([*(s for s, _ in suites), ''.join(title)]))
@@ -2471,10 +2507,19 @@ def _list_js_tests_statically(src: str) -> list[str]:
     return names
 
 
-def _list_bun_tests(worktree: Path, rel_paths: list[str], repo_root: Path) -> dict[str, list[str]]:
+def _list_js_files_statically(worktree: Path, existing: list[str]) -> dict[str, list[str]]:
+    return {p: names for p in existing if (names := _list_js_tests_statically((worktree / p).read_text(errors='replace')))}
+
+
+def _list_bun_tests(worktree: Path, rel_paths: list[str], repo_root: Path, static: list[bool] | None = None) -> dict[str, list[str]]:
+    """List JS/TS tests with `bun test`; when Bun can't list them, or `static[0]` is already set, list them statically.
+
+    `static` is shared between the base and head listings so both sides are always listed the same way."""
     existing = sorted({p for p in rel_paths if (worktree / p).is_file()})
     if not existing:
         return {}
+    if static is not None and static[0]:
+        return _list_js_files_statically(worktree, existing)
     bun_bin = shutil.which('bun')
     if not bun_bin:
         raise RuntimeError('cannot list JS/TS tests: bun not found on PATH')
@@ -2495,7 +2540,9 @@ def _list_bun_tests(worktree: Path, rel_paths: list[str], repo_root: Path) -> di
         )
         if proc.returncode != 0:
             # Not a Bun project (e.g. Jest tests whose imports need node_modules): list without running.
-            return {p: names for p in existing if (names := _list_js_tests_statically((worktree / p).read_text(errors='replace')))}
+            if static is not None:
+                static[0] = True
+            return _list_js_files_statically(worktree, existing)
         for rel_file, full_name, _ in _parse_bun_junit_xml(xml_path, worktree):
             out.setdefault(rel_file, []).append(full_name)
     return out
@@ -2541,13 +2588,15 @@ def diff_added_tests(base: str, head: str) -> tuple[list[str], list[str]]:
     is_clean = not run(['git', 'status', '--porcelain']).stdout.strip()
     reuse_head = (head == current_head and is_clean)
 
+    js_static = [False]  # once either side needs static JS listing, both sides use it
+
     def collect(wt: Path, *, is_base: bool) -> dict[str, list[str]]:
         combined: dict[str, list[str]] = {}
         py_files = py_base if is_base else py_head
         bun_files = bun_base if is_base else bun_head
         for partial in (
             _list_python_tests(wt, py_files) if py_files else {},
-            _list_bun_tests(wt, bun_files, repo_root) if bun_files else {},
+            _list_bun_tests(wt, bun_files, repo_root, js_static) if bun_files else {},
         ):
             for k, vals in partial.items():
                 combined.setdefault(k, []).extend(vals)
@@ -2575,7 +2624,10 @@ def diff_added_tests(base: str, head: str) -> tuple[list[str], list[str]]:
                 if add_base.returncode != 0:
                     raise RuntimeError(f'cannot create temporary worktree at {base[:12]}: {add_base.stderr.strip()}')
                 created_wts.append(base_wt)
+                head_was_static = js_static[0]
                 raw_base = collect(base_wt, is_base=True)
+                if js_static[0] and not head_was_static:
+                    head_by_file = collect(head_wt, is_base=False)
             else:
                 raw_base = {}
         finally:
