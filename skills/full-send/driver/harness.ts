@@ -104,7 +104,11 @@ function isAllowed(allowed: ReadonlyArray<AllowedRow>, obs: string, op: string):
   return allowed.some((r) => r.obs === obs && (r.when_op === "always" || r.when_op.includes(op)));
 }
 
-/** Compare per (seed, step); unmasked differences are grouped by op class + observation name. */
+/**
+ * Compare per (seed, step); unmasked differences are grouped by op class + observation name.
+ * Scenarios are stateful: once a step's observation differs in an allowed way, later steps of the same seed inherit
+ * that requested change, so that observation is masked for the rest of the seed instead of reported as a regression.
+ */
 export function compareHarnessRuns(
   base: ReadonlyArray<HarnessLine>,
   candidate: ReadonlyArray<HarnessLine>,
@@ -118,6 +122,7 @@ export function compareHarnessRuns(
   const sigs = new Map<string, { op: string; obs: string; count: number; example: HarnessSignature["example"] }>();
   let diffCount = 0;
   let maskedCount = 0;
+  const carriedBySeed = new Map<number, Set<string>>();
 
   const note = (op: string, obs: string, seed: number, step: number, b: unknown, c: unknown) => {
     const signature = `${op} -> ${obs}`;
@@ -148,7 +153,14 @@ export function compareHarnessRuns(
     let stepDiffers = false;
     for (const name of new Set([...Object.keys(b.obs), ...Object.keys(c.obs)])) {
       if (canonical(b.obs[name]) === canonical(c.obs[name])) continue;
+      const carried = carriedBySeed.get(b.seed);
       if (isAllowed(allowed, name, b.op)) {
+        maskedCount++;
+        if (carried) carried.add(name);
+        else carriedBySeed.set(b.seed, new Set([name]));
+        continue;
+      }
+      if (carried?.has(name)) {
         maskedCount++;
         continue;
       }
