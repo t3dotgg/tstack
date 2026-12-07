@@ -2422,6 +2422,25 @@ def _inject_bun_junit_reporter(command: list[str], xml_path: Path) -> list[str] 
 _JS_TEST_CALL_RE = re.compile(r'(?<![\w$.])(describe|test|it)(?:\.(?:only|skip|todo|concurrent))*\s*\(\s*([\'"`])')
 _JS_EACH_RE = re.compile(r'(?<![\w$.])(describe|test|it)(?:\.(?:only|skip|concurrent))*\.each\s*')
 _JS_TITLE_OPEN_RE = re.compile(r'\s*\(\s*([\'"`])')
+_JS_TEST_CALL_ANY_RE = re.compile(r'(?<![\w$.])(describe|test|it)(?:\.(?:only|skip|todo|concurrent))*\s*\(\s*(?=[^\s\'"`)])')
+_JS_TITLE_ANY_RE = re.compile(r'\s*\(\s*(?=[^\s\'"`)])')
+
+
+def _js_expr_title(src: str, j: int) -> tuple[str, int]:
+    """A non-literal title (e.g. a constant): its source text up to the first top-level comma, as the test's name."""
+    k, depth = j, 0
+    while k < len(src):
+        c = src[k]
+        if c in '([{':
+            depth += 1
+        elif c in ')]}':
+            if depth == 0:
+                break
+            depth -= 1
+        elif c == ',' and depth == 0:
+            break
+        k += 1
+    return '<' + ' '.join(src[j:k].split()) + '>', k
 
 
 def _skip_js_group(src: str, i: int) -> int:
@@ -2435,6 +2454,14 @@ def _skip_js_group(src: str, i: int) -> int:
     j = i
     while j < len(src):
         c = src[j]
+        if src.startswith('//', j):
+            k = src.find('\n', j)
+            j = len(src) if k < 0 else k
+            continue
+        if src.startswith('/*', j):
+            k = src.find('*/', j + 2)
+            j = len(src) if k < 0 else k + 2
+            continue
         if c in '\'"`':
             k = j + 1
             while k < len(src) and src[k] != c:
@@ -2469,6 +2496,7 @@ def _list_js_tests_statically(src: str) -> list[str]:
             continue
         m = _JS_TEST_CALL_RE.match(src, i) if c in 'dti' else None
         kind, quote, j = (m.group(1), m.group(2), m.end()) if m else (None, None, i)
+        expr_title = None
         if not m and c in 'dti':
             # `test.each(table)('title', fn)` / test.each`table`('title', fn): one test function, counted once.
             e = _JS_EACH_RE.match(src, i)
@@ -2477,6 +2505,20 @@ def _list_js_tests_statically(src: str) -> list[str]:
                 t = _JS_TITLE_OPEN_RE.match(src, after)
                 if t:
                     kind, quote, j = e.group(1), t.group(1), t.end()
+                elif (t := _JS_TITLE_ANY_RE.match(src, after)):
+                    kind = e.group(1)
+                    expr_title, j = _js_expr_title(src, t.end())
+            elif (a := _JS_TEST_CALL_ANY_RE.match(src, i)):
+                kind = a.group(1)
+                expr_title, j = _js_expr_title(src, a.end())
+        if kind and expr_title is not None:
+            if kind == 'describe':
+                suites.append((expr_title, depth))
+            else:
+                names.append(' > '.join([*(s for s, _ in suites), expr_title]))
+            depth += 1
+            i = j
+            continue
         if kind:
             title: list[str] = []
             while j < n and src[j] != quote:
