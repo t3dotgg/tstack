@@ -177,7 +177,13 @@ export async function runVerificationCycle(
         checkHarnessOnHead({
           runId, runDir: runPaths.runDir, journalPath: runPaths.journalPath, repoRoot, baseSha, headSha: harnessHead,
           state: replayJournal(runPaths.journalPath).state, env,
-          ...(state.splitParent?.refactorScope ? { refactorScope: state.splitParent.refactorScope } : {}),
+          ...(state.splitParent?.refactorScope ? {
+            refactorScope: state.splitParent.refactorScope,
+            // After a base-drift merge, upstream changes outside the scope are not the builder's: diff from the updated base.
+            scopeBaseSha: (state.mergeBaseUpdateCount ?? 0) > 0
+              ? resolveEffectiveDiffBase(repoRoot, baseBranch, harnessHead, baseSha, env)
+              : baseSha,
+          } : {}),
           append: (payload) => append("harness_recorded", "harness", `${runId}:harness:${payload.attempt}`, payload),
         }),
       );

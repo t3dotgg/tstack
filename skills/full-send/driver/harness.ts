@@ -742,8 +742,8 @@ export async function runHarnessKeyPhase(p: HarnessKeyPhaseParams): Promise<Harn
  * reports both its old and new path; paths are NUL-delimited so none is quoted or split.
  */
 export function outOfScopeFiles(repoRoot: string, baseSha: string, headSha: string, scope: ReadonlyArray<string>): string[] {
-  const res = spawnSync("git", ["diff", "--no-renames", "--name-only", "-z", `${baseSha}..${headSha}`], { cwd: repoRoot, encoding: "utf8" });
-  if (res.status !== 0) throw new Error(`git diff --no-renames --name-only -z ${baseSha}..${headSha} failed: ${res.stderr}`);
+  const res = spawnSync("git", ["diff", "--no-renames", "--ignore-submodules=none", "--name-only", "-z", `${baseSha}..${headSha}`], { cwd: repoRoot, encoding: "utf8" });
+  if (res.status !== 0) throw new Error(`git diff --no-renames --ignore-submodules=none --name-only -z ${baseSha}..${headSha} failed: ${res.stderr}`);
   const allowed = new Set(scope.map((f) => normalize(f).replace(/^\.\//u, "")));
   return res.stdout.split("\0").filter((f) => f.length > 0 && !allowed.has(f));
 }
@@ -791,6 +791,8 @@ export function checkHarnessOnHead(params: {
   readonly env?: Record<string, string | undefined>;
   /** A refactor part's file scope: a head that changes any other file fails before the harness runs. */
   readonly refactorScope?: ReadonlyArray<string>;
+  /** The base the scope check diffs from: the updated base after a base-drift merge, else baseSha. */
+  readonly scopeBaseSha?: string;
 }): HarnessCheckOutcome {
   const decision = readHarnessDecision(params.journalPath);
   if (!decision || decision.status !== "provided" || !decision.command) {
@@ -802,7 +804,7 @@ export function checkHarnessOnHead(params: {
 
   let current = latestOnHead && latestOnHead === runs.at(-1) ? latestOnHead : undefined;
   const outside = !current && params.refactorScope
-    ? outOfScopeFiles(params.repoRoot, params.baseSha, params.headSha, params.refactorScope)
+    ? outOfScopeFiles(params.repoRoot, params.scopeBaseSha ?? params.baseSha, params.headSha, params.refactorScope)
     : [];
   if (outside.length > 0) {
     params.append({
