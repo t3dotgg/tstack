@@ -99,7 +99,12 @@ export const CORE_REDUCERS: EventReducerTable<CoreEventType> = {
     if (isRecord(p.splitParent)) {
       const parentRunId = readNonEmpty(p.splitParent.runId);
       const partId = readNonEmpty(p.splitParent.partId);
-      if (parentRunId && partId) ctx.splitParent = { runId: parentRunId, partId };
+      const scope = Array.isArray(p.splitParent.refactorScope)
+        ? p.splitParent.refactorScope.filter((f): f is string => typeof f === "string" && f.length > 0)
+        : undefined;
+      if (parentRunId && partId) {
+        ctx.splitParent = { runId: parentRunId, partId, ...(scope && scope.length > 0 ? { refactorScope: scope } : {}) };
+      }
     }
   },
 

@@ -176,6 +176,7 @@ export async function runVerificationCycle(
         checkHarnessOnHead({
           runId, runDir: runPaths.runDir, journalPath: runPaths.journalPath, repoRoot, baseSha, headSha: harnessHead,
           state: replayJournal(runPaths.journalPath).state, env,
+          ...(state.splitParent?.refactorScope ? { refactorScope: state.splitParent.refactorScope } : {}),
           append: (payload) => append("harness_recorded", "harness", `${runId}:harness:${payload.attempt}`, payload),
         }),
       );

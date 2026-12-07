@@ -12,7 +12,9 @@ import { runSplitStage } from "../split.ts";
 import { assertReplayedKeyStageValid, runKeyStage } from "../stages.ts";
 import { isTransientStopReason } from "../stop.ts";
 import { getFileModeOctal } from "../t3.ts";
-import { harnessEnabled, runHarnessKeyPhase } from "../harness.ts";
+import { harnessEnabled, readHarnessDecision, runHarnessKeyPhase } from "../harness.ts";
+
+export const REFACTOR_KEY_SKIP_REASON = "refactor part: behavior-preserving, no new behavior";
 import { hasPendingCappedCleanup, type PipelineStage } from "./context.ts";
 
 export const earlyStages: PipelineStage = {
@@ -216,6 +218,24 @@ export const earlyStages: PipelineStage = {
         (r) => r.stage === "key" && !isTransientStopReason(r.stopReason),
       );
       const keyOwnerClarifications = keyReDecisionResumptions.flatMap((r) => (r.answer ? [r.answer] : []));
+      const refactorScope = replay.state.splitParent?.refactorScope;
+      // A refactor part adds no behavior: no answer key, and the zero-difference harness is its only gate.
+      if (refactorScope && !harnessEnabled(opts.differentialHarness, env)) {
+        return stopRun("key", "refactor_unverifiable", `This split part is a behavior-preserving refactor, but the differential harness is turned off, so it can't be verified. Turn the harness on (FULLSEND_DIFFERENTIAL_HARNESS=1) and resume with \`fullsend resume ${runId}\`.`);
+      }
+      if (refactorScope && !replay.state.keyStage) {
+        const skipped = (role: "key_writer_a" | "key_writer_b") => {
+          const r = preflight.lock!.roles[role];
+          return {
+            role, family: r.family, provider: r.provider, model: r.model, briefId: "refactor-part", briefSha256: "refactor-part",
+            status: "no_contract" as const, oracleCommand: null, rules: [], reason: REFACTOR_KEY_SKIP_REASON,
+          };
+        };
+        append("key_stage_decided", "key", `${runId}:key:decided`, {
+          decision: "skipped_no_contract", baseSha: replay.state.baseSha!, requestSha256: replay.state.requestSha256!,
+          keyWriterA: skipped("key_writer_a"), keyWriterB: skipped("key_writer_b"), skipReason: REFACTOR_KEY_SKIP_REASON,
+        });
+      }
       const keyResult = await runKeyStage({
         runId,
         runDir: runPaths.runDir,
@@ -295,8 +315,12 @@ export const earlyStages: PipelineStage = {
           sleep: opts.sleepMsFn,
           runtimeMode: opts.checkerRuntimeMode,
           env,
+          ...(refactorScope ? { zeroAllowed: true } : {}),
         });
         if (harnessResult.status === "stopped") return stopRun("key", harnessResult.stopReason, harnessResult.question);
+        if (refactorScope && readHarnessDecision(runPaths.journalPath)?.status !== "provided") {
+          return stopRun("key", "refactor_unverifiable", `This split part is a behavior-preserving refactor, but the differential harness was ruled not applicable, so it can't be verified. Resume with \`fullsend resume ${runId} --answer "<how to verify it>"\`.`);
+        }
       }
       append("transition_completed", "key", `${runId}:key:completed`, {
         decision: keyResult.status,

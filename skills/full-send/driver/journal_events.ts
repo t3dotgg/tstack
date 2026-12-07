@@ -1092,6 +1092,8 @@ export interface ReplayedRunState {
 export interface SplitParentRecord {
   readonly runId: string;
   readonly partId: string;
+  /** Set when the part is a behavior-preserving refactor: the only files it may change. */
+  readonly refactorScope?: ReadonlyArray<string>;
 }
 
 export interface SplitPartSpec {
@@ -1099,6 +1101,8 @@ export interface SplitPartSpec {
   readonly title: string;
   readonly request: string;
   readonly dependsOn: ReadonlyArray<string>;
+  readonly kind?: "refactor";
+  readonly scope?: { readonly files: ReadonlyArray<string> };
 }
 
 export interface SplitDecisionQuestion {

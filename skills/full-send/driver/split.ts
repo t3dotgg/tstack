@@ -50,6 +50,7 @@ export const SPLIT_PROPOSAL_INSTRUCTIONS = [
   "- Use 1 to 6 parts. Give each a short unique `id` (P1, P2, ...), a `title`, and a self-contained `request`: a builder who reads only that text (plus the original request as background) must know what to build and what done means.",
   "- `depends_on` lists the ids of parts that must merge first. No cycles.",
   "- `decisions` lists behaviors the request leaves undefined that some part needs settled before it can be built. Give each an `id` (D1, D2, ...), the `question`, and the `options` you see. Use an empty array when nothing is undefined.",
+  "- Refactor part: only when the request's behaviors share tangled existing code (several behaviors mixed in a few functions, so fixing one regresses another), make the first part `\"kind\": \"refactor\"` with `\"scope\": { \"files\": [...] }` listing the repo-relative files it may change. It is the minimal, targeted untangling that gives those behaviors a single source of truth and single-purpose functions, never a rewrite, and it must not change behavior. Keep the scope to the smallest set of files that covers the shared code. At most one refactor part, always first; every other part omits `kind` and `scope`.",
   "- Do not write code or change files. Judge from the request and the repository at the base commit.",
   "- Submit exactly one JSON object `{ \"parts\": [...], \"decisions\": [...] }` via `t3_submit_output`.",
 ].join("\n");
@@ -62,7 +63,10 @@ export function buildSplitArbiterInstructions(params: {
   readonly decisionIds: ReadonlyArray<string>;
 }): string {
   const asWire = (p: SplitProposalRecord): unknown => ({
-    parts: p.parts.map((part) => ({ id: part.id, title: part.title, request: part.request, depends_on: part.dependsOn })),
+    parts: p.parts.map((part) => ({
+      id: part.id, title: part.title, request: part.request, depends_on: part.dependsOn,
+      ...(part.kind ? { kind: part.kind } : {}), ...(part.scope ? { scope: part.scope } : {}),
+    })),
     decisions: p.decisions,
   });
   return [
@@ -87,6 +91,7 @@ export function buildSplitArbiterInstructions(params: {
     "- Answer every open decision. The proposed decisions are named `A-<id>` and `B-<id>`: " +
       (params.decisionIds.length > 0 ? params.decisionIds.map((id) => `\`${id}\``).join(", ") : "(none)") +
       ". Each entry in `decisions` gives an `id`, the `question`, your `answer` (a concrete behavior, not a deferral), a one-sentence `rationale`, the final part ids it affects in `parts`, and the proposed decision names it settles in `covers` (merge duplicates into one entry). You may add decisions neither writer listed, with `covers: []`.",
+    "- A refactor part (`kind: \"refactor\"` with `scope.files`) is allowed only first and at most once. Keep one only when the request's behaviors share tangled existing code. When the writers name different scopes, pick the smaller scope that still covers the shared code.",
     "- Nobody else will be asked: your answers become binding requirements in the affected parts.",
     "- Submit exactly one JSON object `{ \"parts\": [...], \"decisions\": [...], \"summary\": \"...\" }` via `t3_submit_output`.",
   ].join("\n");
@@ -100,7 +105,8 @@ function toProposalRecord(out: SplitProposalOutput): SplitProposalRecord {
 }
 
 function toPartSpec(p: SplitPartOutput): SplitPartSpec {
-  return { id: p.id, title: p.title, request: p.request, dependsOn: [...p.depends_on] };
+  const spec = { id: p.id, title: p.title, request: p.request, dependsOn: [...p.depends_on] };
+  return p.kind === "refactor" && p.scope ? { ...spec, kind: "refactor", scope: { files: [...p.scope.files] } } : spec;
 }
 
 /** The proposed decision names the arbiter must settle: `A-<id>` and `B-<id>`. */
@@ -161,6 +167,15 @@ export function composeChildRequest(params: {
       ? `- Still to come after this part (do not build them): ${later.map((p) => `${p.id} ("${p.title}")`).join(", ")}.`
       : "- This is the last part.",
     "",
+    ...(part.kind === "refactor" && part.scope
+      ? [
+          "### Refactor Part (behavior-preserving)",
+          "",
+          "This part is a refactor. Behavior must not change: a hidden differential harness compares your commits with base and any difference fails. Only these files may change; a change to any other file is refused before review:",
+          ...part.scope.files.map((f) => `- \`${f}\``),
+          "",
+        ]
+      : []),
     "### Original Request (context only)",
     "",
     params.originalRequest.trim(),
@@ -397,7 +412,7 @@ async function runParts(ctx: PipelineContext, decided: SplitDecidedPayload): Pro
           stateDir,
           runId: childRunId,
           env: ctx.env,
-          splitParent: { runId, partId: part.id },
+          splitParent: { runId, partId: part.id, ...(part.kind === "refactor" && part.scope ? { refactorScope: [...part.scope.files] } : {}) },
         });
       }
       // Seed the child's pinned lock from the parent's snapshot, so a later part never reads a launch file that changed or vanished.
