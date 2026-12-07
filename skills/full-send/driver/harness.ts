@@ -104,7 +104,15 @@ function isAllowed(allowed: ReadonlyArray<AllowedRow>, obs: string, op: string):
   return allowed.some((r) => r.obs === obs && (r.when_op === "always" || r.when_op.includes(op)));
 }
 
-/** Compare per (seed, step); unmasked differences are grouped by op class + observation name. */
+/** Observations named with this prefix are persistent state (e.g. `state.tally`), not a per-command result. */
+export const HARNESS_STATE_PREFIX = "state.";
+
+/**
+ * Compare per (seed, step); unmasked differences are grouped by op class + observation name.
+ * Scenarios are stateful: once a persistent-state observation (`state.*`) differs in an allowed way, later steps of
+ * the same seed inherit that requested change, so it is masked for the rest of the seed instead of reported as a
+ * regression. Per-command observations (exit codes, output) are never carried forward.
+ */
 export function compareHarnessRuns(
   base: ReadonlyArray<HarnessLine>,
   candidate: ReadonlyArray<HarnessLine>,
@@ -118,6 +126,7 @@ export function compareHarnessRuns(
   const sigs = new Map<string, { op: string; obs: string; count: number; example: HarnessSignature["example"] }>();
   let diffCount = 0;
   let maskedCount = 0;
+  const carriedBySeed = new Map<number, Set<string>>();
 
   const note = (op: string, obs: string, seed: number, step: number, b: unknown, c: unknown) => {
     const signature = `${op} -> ${obs}`;
@@ -147,8 +156,20 @@ export function compareHarnessRuns(
     }
     let stepDiffers = false;
     for (const name of new Set([...Object.keys(b.obs), ...Object.keys(c.obs)])) {
-      if (canonical(b.obs[name]) === canonical(c.obs[name])) continue;
+      const carried = carriedBySeed.get(b.seed);
+      if (canonical(b.obs[name]) === canonical(c.obs[name])) {
+        carried?.delete(name); // states converged again: a later divergence is new
+        continue;
+      }
       if (isAllowed(allowed, name, b.op)) {
+        maskedCount++;
+        if (name.startsWith(HARNESS_STATE_PREFIX)) {
+          if (carried) carried.add(name);
+          else carriedBySeed.set(b.seed, new Set([name]));
+        }
+        continue;
+      }
+      if (carried?.has(name)) {
         maskedCount++;
         continue;
       }
@@ -476,6 +497,7 @@ const BASE_WRITER_INSTRUCTIONS = [
   "Besides any answer key, write a blind differential harness for this request. The builder never sees it.",
   "- It is an executable that runs N seeded random scenarios (use at least a few hundred seeds when runs are fast) through the product's PUBLIC interface (its API, CLI or UI entry points as a user or caller would use them), and prints one JSON line per step to stdout:",
   '  `{"seed":<int>,"step":<int>,"op":"<op class>","obs":{"<name>":<json>, ...}}`',
+  "- Name every observation of persistent state (data that survives to later steps, such as a saved file or store) with the `state.` prefix, e.g. `state.tally`. Per-command results (exit code, stdout, stderr) never get it. When a requested change alters state, later steps of the same seed inherit it, and only `state.` observations carry that allowance forward.",
   "- `op` is a short class name for the operation done at that step (for example `mount`, `reset(keepDirty)`, `submit`). `obs` holds what a user can observe after it.",
   "- The output must be identical on two runs of the same commit: seed every random choice, no clocks, no unordered iteration.",
   "- The same harness runs on the base commit and on the builder's commits, so it must use only interfaces that exist on base.",
