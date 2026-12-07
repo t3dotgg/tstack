@@ -452,6 +452,8 @@ export interface HarnessKeyPhaseParams {
   readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly runtimeMode?: "approval-required" | "auto" | "full-access";
   readonly env?: Record<string, string | undefined>;
+  /** A refactor part: the allowed-change list is empty by rule, so writer B's review and the arbiter are skipped. */
+  readonly zeroAllowed?: boolean;
 }
 
 export interface HarnessDecidedPayload {
@@ -581,10 +583,18 @@ function checkBaseDeterminism(p: HarnessKeyPhaseParams, command: string): { ok: 
 }
 
 export async function runHarnessKeyPhase(p: HarnessKeyPhaseParams): Promise<HarnessKeyPhaseResult> {
-  if (readHarnessDecision(p.journalPath)) return { status: "decided" };
-  const attempt = 1 + p.state.stopResumptions.filter((r) => r.stage === "key" && r.stopReason.startsWith("harness_")).length;
+  const harnessResumptions = p.state.stopResumptions.filter(
+    (r) => r.stage === "key" && (r.stopReason.startsWith("harness_") || (p.zeroAllowed && r.stopReason === "refactor_unverifiable")),
+  );
+  const prior = entriesOf(p.journalPath).filter((x) => x.type === "harness_decided").at(-1);
+  // A refactor run stopped on a not-applicable ruling re-asks the writer once the owner answers that stop.
+  const reAsk = prior !== undefined && p.zeroAllowed === true &&
+    (prior.payload as unknown as HarnessDecision).status === "not_applicable" &&
+    harnessResumptions.some((r) => r.stopReason === "refactor_unverifiable" && r.answer && r.stopSeq > prior.seq);
+  if (prior && !reAsk) return { status: "decided" };
+  const attempt = 1 + harnessResumptions.length;
   const writerSchemaValidate = validateHarnessWriterOutput;
-  const ownerAnswers = p.state.stopResumptions.filter((r) => r.stage === "key" && r.stopReason.startsWith("harness_") && r.answer).map((r) => r.answer!);
+  const ownerAnswers = harnessResumptions.filter((r) => r.answer).map((r) => r.answer!);
   const WRITER_INSTRUCTIONS = ownerAnswers.length > 0
     ? `${BASE_WRITER_INSTRUCTIONS}\n\nOwner guidance for the harness:\n${ownerAnswers.map((a) => `- ${a}`).join("\n")}`
     : BASE_WRITER_INSTRUCTIONS;
@@ -651,6 +661,16 @@ export async function runHarnessKeyPhase(p: HarnessKeyPhaseParams): Promise<Harn
 
   const ops = [...new Set(base.lines.map((l) => l.op))].sort();
   const obsNames = [...new Set(base.lines.flatMap((l) => Object.keys(l.obs)))].sort();
+  if (p.zeroAllowed) {
+    writeFileAtomic(join(harnessDir(p.runDir), "allowed.json"), "[]\n", 0o600);
+    writeFileAtomic(join(harnessDir(p.runDir), "harness.json"), `${JSON.stringify({ command: written.command }, null, 2)}\n`, 0o600);
+    p.append({
+      status: "provided", command: written.command, filesSha256, allowed: [],
+      baseOutputSha256: sha256Bytes(Buffer.from(base.stdout, "utf8")),
+      reason: `refactor part: behavior-preserving, empty allowed-change list (${written.reason})`,
+    });
+    return { status: "decided" };
+  }
   const allowedA = normalizeAllowedRows(written.allowed);
   const reviewed = await runHarnessChecker(
     p, "key_writer_b", "review", attempt,
@@ -715,6 +735,28 @@ export async function runHarnessKeyPhase(p: HarnessKeyPhaseParams): Promise<Harn
   return { status: "decided" };
 }
 
+// --- Refactor scope check (file level) -----
+
+/**
+ * Files changed between base and head that are not in the refactor's scope. Rename detection is off, so a rename
+ * reports both its old and new path; paths are NUL-delimited so none is quoted or split.
+ */
+export function outOfScopeFiles(repoRoot: string, baseSha: string, headSha: string, scope: ReadonlyArray<string>): string[] {
+  const res = spawnSync("git", ["diff", "--no-renames", "--ignore-submodules=none", "--name-only", "-z", `${baseSha}..${headSha}`], { cwd: repoRoot, encoding: "utf8" });
+  if (res.status !== 0) throw new Error(`git diff --no-renames --ignore-submodules=none --name-only -z ${baseSha}..${headSha} failed: ${res.stderr}`);
+  const allowed = new Set(scope.map((f) => normalize(f).replace(/^\.\//u, "")));
+  return res.stdout.split("\0").filter((f) => f.length > 0 && !allowed.has(f));
+}
+
+export function formatScopeFeedback(headSha: string, outside: ReadonlyArray<string>, scope: ReadonlyArray<string>): string {
+  return [
+    `This part is a behavior-preserving refactor limited to its scope files, but commit ${headSha} changes files outside that scope:`,
+    ...outside.map((f) => `- ${f}`),
+    "",
+    `Only these files may change: ${scope.join(", ")}. Revert the changes to the files above and commit.`,
+  ].join("\n");
+}
+
 // --- Verify-stage check ----------------------------------------------------------------------
 
 export interface HarnessRecordedPayload {
@@ -747,13 +789,32 @@ export function checkHarnessOnHead(params: {
   readonly state: ReplayedRunState;
   readonly append: (payload: HarnessRecordedPayload) => void;
   readonly env?: Record<string, string | undefined>;
+  /** A refactor part's file scope: a head that changes any other file fails before the harness runs. */
+  readonly refactorScope?: ReadonlyArray<string>;
+  /** The base the scope check diffs from: the updated base after a base-drift merge, else baseSha. */
+  readonly scopeBaseSha?: string;
 }): HarnessCheckOutcome {
   const decision = readHarnessDecision(params.journalPath);
-  if (!decision || decision.status !== "provided" || !decision.command) return { kind: "skipped" };
+  if (!decision || decision.status !== "provided" || !decision.command) {
+    if (params.refactorScope) throw new Error("A refactor part's head can't be checked: the run has no differential harness.");
+    return { kind: "skipped" };
+  }
   const runs = readHarnessRuns(params.journalPath);
   const latestOnHead = runs.filter((r) => r.headSha === params.headSha).at(-1);
 
   let current = latestOnHead && latestOnHead === runs.at(-1) ? latestOnHead : undefined;
+  const outside = !current && params.refactorScope
+    ? outOfScopeFiles(params.repoRoot, params.scopeBaseSha ?? params.baseSha, params.headSha, params.refactorScope)
+    : [];
+  if (outside.length > 0) {
+    params.append({
+      attempt: runs.length + 1, headSha: params.headSha, baseSha: params.baseSha, status: "differences",
+      diffCount: outside.length, maskedCount: 0,
+      signatures: [{ signature: "refactor changed files outside its scope", count: outside.length }],
+      feedback: formatScopeFeedback(params.headSha, outside, params.refactorScope!),
+    });
+    current = readHarnessRuns(params.journalPath).at(-1)!;
+  }
   if (!current) {
     const basePath = join(harnessDir(params.runDir), "base.jsonl");
     const baseLines = existsSync(basePath)

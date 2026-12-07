@@ -1539,6 +1539,9 @@ export interface SplitPartOutput {
   readonly title: string;
   readonly request: string;
   readonly depends_on: ReadonlyArray<string>;
+  /** A behavior-preserving refactor part: first, at most one, with the repo-relative files it may change. */
+  readonly kind?: "refactor" | "feature";
+  readonly scope?: { readonly files: ReadonlyArray<string> };
 }
 
 export interface SplitProposalOutput {
@@ -1566,7 +1569,25 @@ const SPLIT_PART_DEF = s.object({
   title: s.string({ nonEmpty: true, trim: true }),
   request: s.string({ nonEmpty: true, trim: true }),
   depends_on: s.array(s.string({ nonEmpty: true, trim: true })),
+  kind: s.optionalInValidator(s.enum(["refactor", "feature"] as const)),
+  scope: s.optionalInValidator(s.object({ files: s.array(s.string({ nonEmpty: true, trim: true })) })),
 });
+
+/** Given parts in run order: a refactor part must run first, depend on nothing, be the only one, and name a non-empty file scope. */
+export function validateRefactorParts(
+  parts: ReadonlyArray<{ readonly id: string; readonly depends_on: ReadonlyArray<string>; readonly kind?: string; readonly scope?: { readonly files: ReadonlyArray<string> } }>,
+  path: string,
+  errors: string[],
+): void {
+  const refactors = parts.filter((p) => p.kind === "refactor");
+  if (refactors.length > 1) errors.push(`${path} has ${refactors.length} refactor parts (at most 1)`);
+  parts.forEach((p, i) => {
+    if (p.kind !== "refactor") return;
+    if (i !== 0) errors.push(`${path} refactor part '${p.id}' must come first`);
+    if (p.depends_on.length > 0) errors.push(`${path} refactor part '${p.id}' must not depend on other parts`);
+    if (!p.scope || !Array.isArray(p.scope.files) || p.scope.files.length === 0) errors.push(`${path} refactor part '${p.id}' must name a non-empty scope.files`);
+  });
+}
 
 const SPLIT_PARTS_DEF = s.array(SPLIT_PART_DEF, { minItems: 1, maxItems: SPLIT_MAX_PARTS });
 
@@ -1626,7 +1647,10 @@ const SPLIT_PROPOSAL_DEF: OutputSchema<SplitProposalOutput> = s.refine(
     ),
   }),
   (parsed, _raw, path, errors) => {
-    if (partsParsedCleanly(parsed.parts)) orderSplitParts(parsed.parts, `${path || "output"}.parts`, errors);
+    if (partsParsedCleanly(parsed.parts)) {
+      const ordered = orderSplitParts(parsed.parts, `${path || "output"}.parts`, errors);
+      validateRefactorParts(ordered, `${path || "output"}.parts`, errors);
+    }
     const seen = new Set<string>();
     for (const d of parsed.decisions ?? []) {
       if (d?.id && seen.has(d.id)) errors.push(`${path || "output"}.decisions has duplicate id '${d.id}'`);
@@ -1654,7 +1678,8 @@ function makeSplitArbiterDef(requiredCovers: ReadonlyArray<string>): OutputSchem
     (parsed, _raw, path, errors) => {
       const label = path || "output";
       if (!partsParsedCleanly(parsed.parts)) return;
-      orderSplitParts(parsed.parts, `${label}.parts`, errors);
+      const ordered = orderSplitParts(parsed.parts, `${label}.parts`, errors);
+      validateRefactorParts(ordered, `${label}.parts`, errors);
       const partIds = new Set(parsed.parts.map((p) => p.id));
       const decisionIds = new Set<string>();
       const covered = new Set<string>();

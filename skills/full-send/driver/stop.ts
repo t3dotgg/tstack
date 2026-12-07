@@ -45,6 +45,8 @@ export const STOP_TABLE = {
   harness_nondeterministic: { resume: "auto", transient: false },
   harness_regressions_unresolved: LIMIT,
   harness_not_applicable_rejected: ANSWER,
+  // Resumes either way: with the harness turned on, or with an --answer that re-asks the harness writer.
+  refactor_unverifiable: { resume: "auto", transient: false },
   proof_command_required: { resume: "proof_cfg", grantMinExtraRound: true },
   sweep_adapter_required: { resume: "sweep_cfg", grantMinExtraRound: true },
   proof_fix_limit_reached: LIMIT,
