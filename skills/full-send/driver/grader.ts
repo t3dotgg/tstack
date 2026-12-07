@@ -4,7 +4,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, w
 import { homedir } from "node:os";
 import { basename, dirname, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createIsolatedCheckout } from "./checker.ts";
+import { createIsolatedCheckoutAsync } from "./checker.ts";
 import {
   formatRunnerCommandForKeytool,
   FULL_SHA_RE,
@@ -1377,7 +1377,7 @@ export async function verifyRunnerShimOnCommit(params: {
       reason: `${label} '${validated.entry}' is written in the hidden oracles' language (${matchedLang}). Rewrite it in ${suggestion} that speaks the same JSON protocol. A runner in the oracles' language has to repeat code the contract dictates (the evaluate_case signature, dispatch on the contract's constants), and the copy check cannot tell that from a copied oracle.`,
     };
   }
-  const checkout = createIsolatedCheckout(params.repoRoot, params.commitSha, params.workRoot);
+  const checkout = await createIsolatedCheckoutAsync(params.repoRoot, params.commitSha, params.workRoot);
   try {
     const argv = buildEffectiveRunnerExecArgv(validated, {
       repoRoot: params.repoRoot,
@@ -1443,6 +1443,10 @@ if lines:
 const FIXTURE_FEEDBACK_DEADLINE_MS = 120_000;
 
 function splitShellWords(command: string): ReadonlyArray<string> | undefined {
+  if (!/['"\\#]/u.test(command)) {
+    const words = command.trim().split(/\s+/u).filter(Boolean);
+    return words.length > 0 ? words : undefined;
+  }
   const proc = Bun.spawnSync(
     ["python3", "-c", "import json, shlex, sys; print(json.dumps(shlex.split(sys.argv[1])))", command],
     { stdout: "pipe", stderr: "pipe" },
@@ -1475,23 +1479,29 @@ export async function describePublicFixtureMismatches(params: {
   if (fixtures.length === 0 || params.oracles.length === 0) return undefined;
   const probe = async (): Promise<string | undefined> => {
     const oracleArgvs = params.oracles.map((o) => (o.rawCommand ? splitShellWords(o.rawCommand) : o.runnerCommand));
+    if (oracleArgvs.some((argv) => !argv || argv.length === 0)) return undefined;
+    const [oracleRuns, runnerRun] = await Promise.all([
+      Promise.all(
+        oracleArgvs.map((argv) =>
+          runJsonProtocolCommand({ argv: argv!, cwd: params.runDir, fixtures, timeoutMs: params.timeoutMs, label: "oracle" }),
+        ),
+      ),
+      verifyRunnerShimOnCommit({
+        repoRoot: params.repoRoot,
+        commitSha: params.commitSha,
+        workRoot: params.workRoot,
+        runDir: params.runDir,
+        runner: params.runner,
+        fixtures,
+        timeoutMs: params.timeoutMs,
+        label: "your runner",
+      }),
+    ]);
     const oracleRaw: string[] = [];
-    for (const argv of oracleArgvs) {
-      if (!argv || argv.length === 0) return undefined;
-      const run = await runJsonProtocolCommand({ argv, cwd: params.runDir, fixtures, timeoutMs: params.timeoutMs, label: "oracle" });
+    for (const run of oracleRuns) {
       if (!run.ok) return undefined;
       oracleRaw.push(run.rawStdout);
     }
-    const runnerRun = await verifyRunnerShimOnCommit({
-      repoRoot: params.repoRoot,
-      commitSha: params.commitSha,
-      workRoot: params.workRoot,
-      runDir: params.runDir,
-      runner: params.runner,
-      fixtures,
-      timeoutMs: params.timeoutMs,
-      label: "your runner",
-    });
     const rendered = await runSubprocessWithTimeout({
       argv: ["python3", "-c", FIXTURE_FEEDBACK_PY],
       cwd: params.runDir,

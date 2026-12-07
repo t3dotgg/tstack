@@ -371,6 +371,37 @@ function runGit(args: ReadonlyArray<string>, cwd?: string): string {
   return proc.stdout.toString("utf8").trim();
 }
 
+async function runGitAsync(args: ReadonlyArray<string>, cwd?: string): Promise<string> {
+  const proc = Bun.spawn(["git", ...args], {
+    cwd,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [exitCode, stdoutText, stderrText] = await Promise.all([
+    proc.exited,
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+  ]);
+  if (exitCode !== 0) {
+    throw new Error(`git ${args.join(" ")} failed (exit ${exitCode}): ${stderrText.trim()}`);
+  }
+  return stdoutText.trim();
+}
+
+function verifyIsolatedCheckoutDir(checkoutDir: string, commitSha: string): void {
+  const gitConfig = readFileSync(join(checkoutDir, ".git", "config"), "utf8");
+  if (/^\s*\[remote\s/mu.test(gitConfig)) {
+    const remainingRemotes = runGit(["-C", checkoutDir, "remote"]);
+    if (remainingRemotes !== "") {
+      throw new Error(`Isolated checkout still has remotes: ${remainingRemotes}`);
+    }
+  }
+  const actualHead = readFileSync(join(checkoutDir, ".git", "HEAD"), "utf8").trim();
+  if (actualHead !== commitSha) {
+    throw new Error(`Isolated checkout HEAD mismatch: expected ${commitSha}, observed ${actualHead}.`);
+  }
+}
+
 export function createIsolatedCheckout(
   repoRoot: string,
   commitSha: string,
@@ -381,11 +412,6 @@ export function createIsolatedCheckout(
   }
   assertStateDirOutsideRepo(workRoot, repoRoot);
 
-  const verifiedSha = runGit(["-C", repoRoot, "rev-parse", "--verify", `${commitSha}^{commit}`]);
-  if (verifiedSha !== commitSha) {
-    throw new Error(`Commit '${commitSha}' not found in '${repoRoot}' (resolved '${verifiedSha}').`);
-  }
-
   mkdirSync(workRoot, { recursive: true, mode: 0o700 });
   const checkoutDir = mkdtempSync(join(workRoot, "checker-"));
   chmodSync(checkoutDir, 0o700);
@@ -393,15 +419,20 @@ export function createIsolatedCheckout(
   try {
     // Use Git's pack-upload protocol (`file://`) instead of raw local-path file copying so transient
     // `.git/objects/tmp_objdir-*` directories created concurrently (e.g. T3 checkpoints) never cause ENOENT.
+    // Fetching directly into a fresh `git init` repo creates zero remotes.
     const repoFileUrl = pathToFileURL(resolve(repoRoot)).href;
-    runGit(["clone", "--quiet", "--no-checkout", "--no-tags", repoFileUrl, checkoutDir]);
+    runGit(["init", "--quiet", checkoutDir]);
+    runGit(["-C", checkoutDir, "fetch", "--quiet", "--no-tags", repoFileUrl, "+refs/heads/*:refs/isolated/*"]);
     const directCheckout = Bun.spawnSync(["git", "-C", checkoutDir, "checkout", "--quiet", "--detach", commitSha], {
       stdout: "pipe",
       stderr: "pipe",
     });
     if (directCheckout.exitCode !== 0) {
-      // If commitSha is not on any advertised ref (e.g. detached/unreferenced commit after rebase),
-      // fetch it directly over the pack protocol without copying raw `.git/objects/` files.
+      const verifiedSha = runGit(["-C", repoRoot, "rev-parse", "--verify", `${commitSha}^{commit}`]);
+      if (verifiedSha !== commitSha) {
+        throw new Error(`Commit '${commitSha}' not found in '${repoRoot}' (resolved '${verifiedSha}').`);
+      }
+      // Unreferenced/orphan commit: fetch it directly over the pack protocol.
       runGit([
         "-C",
         checkoutDir,
@@ -416,29 +447,56 @@ export function createIsolatedCheckout(
       runGit(["-C", checkoutDir, "checkout", "--quiet", "--detach", commitSha]);
     }
 
-    const remotes = runGit(["-C", checkoutDir, "remote"])
-      .split(/\r?\n/u)
-      .map((line) => line.trim())
-      .filter((line) => line.length > 0);
-    for (const remote of remotes) {
-      runGit(["-C", checkoutDir, "remote", "remove", remote]);
+    verifyIsolatedCheckoutDir(checkoutDir, commitSha);
+    return { checkoutDir, commitSha };
+  } catch (err) {
+    rmSync(checkoutDir, { recursive: true, force: true });
+    throw err;
+  }
+}
+
+export async function createIsolatedCheckoutAsync(
+  repoRoot: string,
+  commitSha: string,
+  workRoot: string,
+): Promise<IsolatedCheckout> {
+  if (!FULL_SHA_RE.test(commitSha)) {
+    throw new Error(`Invalid commitSha '${commitSha}' (expected 40-hex SHA).`);
+  }
+  assertStateDirOutsideRepo(workRoot, repoRoot);
+
+  mkdirSync(workRoot, { recursive: true, mode: 0o700 });
+  const checkoutDir = mkdtempSync(join(workRoot, "checker-"));
+  chmodSync(checkoutDir, 0o700);
+
+  try {
+    const repoFileUrl = pathToFileURL(resolve(repoRoot)).href;
+    await runGitAsync(["init", "--quiet", checkoutDir]);
+    await runGitAsync(["-C", checkoutDir, "fetch", "--quiet", "--no-tags", repoFileUrl, "+refs/heads/*:refs/isolated/*"]);
+    const directCheckout = Bun.spawn(["git", "-C", checkoutDir, "checkout", "--quiet", "--detach", commitSha], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    if ((await directCheckout.exited) !== 0) {
+      const verifiedSha = await runGitAsync(["-C", repoRoot, "rev-parse", "--verify", `${commitSha}^{commit}`]);
+      if (verifiedSha !== commitSha) {
+        throw new Error(`Commit '${commitSha}' not found in '${repoRoot}' (resolved '${verifiedSha}').`);
+      }
+      await runGitAsync([
+        "-C",
+        checkoutDir,
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--upload-pack",
+        "git -c uploadpack.allowAnySHA1InWant=true upload-pack",
+        repoFileUrl,
+        commitSha,
+      ]);
+      await runGitAsync(["-C", checkoutDir, "checkout", "--quiet", "--detach", commitSha]);
     }
 
-    const remainingRemotes = runGit(["-C", checkoutDir, "remote"]);
-    if (remainingRemotes !== "") {
-      throw new Error(`Isolated checkout still has remotes: ${remainingRemotes}`);
-    }
-
-    const actualHead = runGit(["-C", checkoutDir, "rev-parse", "HEAD"]);
-    if (actualHead !== commitSha) {
-      throw new Error(`Isolated checkout HEAD mismatch: expected ${commitSha}, observed ${actualHead}.`);
-    }
-
-    const status = runGit(["-C", checkoutDir, "status", "--porcelain"]);
-    if (status !== "") {
-      throw new Error(`Isolated checkout is not clean: ${status}`);
-    }
-
+    verifyIsolatedCheckoutDir(checkoutDir, commitSha);
     return { checkoutDir, commitSha };
   } catch (err) {
     rmSync(checkoutDir, { recursive: true, force: true });
@@ -2672,7 +2730,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
         if (params.signal?.aborted) {
           throw new WaitAbortedError(clientRequestId, `checker:${role}`);
         }
-        const checkout = createIsolatedCheckout(params.repoRoot, commitSha, workRoot);
+        const checkout = await createIsolatedCheckoutAsync(params.repoRoot, commitSha, workRoot);
         checkoutDir = checkout.checkoutDir;
         // R-P25: the checker's scratch space lives inside its own checkout, ignored by Git.
         scratchDirRel = allocateCheckerScratchDir(checkoutDir);

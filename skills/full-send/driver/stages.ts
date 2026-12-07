@@ -679,17 +679,22 @@ export async function drawSeededInputCasesFromCommand(
   cwd?: string,
   timeoutMs = 30_000,
 ): Promise<SeededDrawResult> {
-  const splitProc = Bun.spawnSync(
-    ["python3", "-c", "import json, shlex, sys; print(json.dumps(shlex.split(sys.argv[1])))", commandStr],
-    { stdout: "pipe", stderr: "pipe" },
-  );
-  if (splitProc.exitCode !== 0) {
-    return {
-      ok: false,
-      reason: `Failed to parse input-gen command '${commandStr}': ${splitProc.stderr.toString("utf8").trim()}`,
-    };
+  let argv: string[];
+  if (!/['"\\#]/u.test(commandStr)) {
+    argv = commandStr.trim().split(/\s+/u).filter(Boolean);
+  } else {
+    const splitProc = Bun.spawnSync(
+      ["python3", "-c", "import json, shlex, sys; print(json.dumps(shlex.split(sys.argv[1])))", commandStr],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+    if (splitProc.exitCode !== 0) {
+      return {
+        ok: false,
+        reason: `Failed to parse input-gen command '${commandStr}': ${splitProc.stderr.toString("utf8").trim()}`,
+      };
+    }
+    argv = JSON.parse(splitProc.stdout.toString("utf8").trim()) as string[];
   }
-  const argv = JSON.parse(splitProc.stdout.toString("utf8").trim()) as string[];
   if (!Array.isArray(argv) || argv.length === 0) {
     return { ok: false, reason: `Input-gen command '${commandStr}' parsed to empty argv.` };
   }
