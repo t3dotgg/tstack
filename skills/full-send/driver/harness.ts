@@ -583,10 +583,18 @@ function checkBaseDeterminism(p: HarnessKeyPhaseParams, command: string): { ok: 
 }
 
 export async function runHarnessKeyPhase(p: HarnessKeyPhaseParams): Promise<HarnessKeyPhaseResult> {
-  if (readHarnessDecision(p.journalPath)) return { status: "decided" };
-  const attempt = 1 + p.state.stopResumptions.filter((r) => r.stage === "key" && r.stopReason.startsWith("harness_")).length;
+  const harnessResumptions = p.state.stopResumptions.filter(
+    (r) => r.stage === "key" && (r.stopReason.startsWith("harness_") || (p.zeroAllowed && r.stopReason === "refactor_unverifiable")),
+  );
+  const prior = entriesOf(p.journalPath).filter((x) => x.type === "harness_decided").at(-1);
+  // A refactor run stopped on a not-applicable ruling re-asks the writer once the owner answers that stop.
+  const reAsk = prior !== undefined && p.zeroAllowed === true &&
+    (prior.payload as unknown as HarnessDecision).status === "not_applicable" &&
+    harnessResumptions.some((r) => r.stopReason === "refactor_unverifiable" && r.answer && r.stopSeq > prior.seq);
+  if (prior && !reAsk) return { status: "decided" };
+  const attempt = 1 + harnessResumptions.length;
   const writerSchemaValidate = validateHarnessWriterOutput;
-  const ownerAnswers = p.state.stopResumptions.filter((r) => r.stage === "key" && r.stopReason.startsWith("harness_") && r.answer).map((r) => r.answer!);
+  const ownerAnswers = harnessResumptions.filter((r) => r.answer).map((r) => r.answer!);
   const WRITER_INSTRUCTIONS = ownerAnswers.length > 0
     ? `${BASE_WRITER_INSTRUCTIONS}\n\nOwner guidance for the harness:\n${ownerAnswers.map((a) => `- ${a}`).join("\n")}`
     : BASE_WRITER_INSTRUCTIONS;
@@ -729,12 +737,15 @@ export async function runHarnessKeyPhase(p: HarnessKeyPhaseParams): Promise<Harn
 
 // --- Refactor scope check (file level) -----
 
-/** Files changed between base and head (`git diff --name-only base..head`) that are not in the refactor's scope. */
+/**
+ * Files changed between base and head that are not in the refactor's scope. Rename detection is off, so a rename
+ * reports both its old and new path; paths are NUL-delimited so none is quoted or split.
+ */
 export function outOfScopeFiles(repoRoot: string, baseSha: string, headSha: string, scope: ReadonlyArray<string>): string[] {
-  const res = spawnSync("git", ["diff", "--name-only", `${baseSha}..${headSha}`], { cwd: repoRoot, encoding: "utf8" });
-  if (res.status !== 0) throw new Error(`git diff --name-only ${baseSha}..${headSha} failed: ${res.stderr}`);
+  const res = spawnSync("git", ["diff", "--no-renames", "--name-only", "-z", `${baseSha}..${headSha}`], { cwd: repoRoot, encoding: "utf8" });
+  if (res.status !== 0) throw new Error(`git diff --no-renames --name-only -z ${baseSha}..${headSha} failed: ${res.stderr}`);
   const allowed = new Set(scope.map((f) => normalize(f).replace(/^\.\//u, "")));
-  return res.stdout.split("\n").filter((f) => f.length > 0 && !allowed.has(f));
+  return res.stdout.split("\0").filter((f) => f.length > 0 && !allowed.has(f));
 }
 
 export function formatScopeFeedback(headSha: string, outside: ReadonlyArray<string>, scope: ReadonlyArray<string>): string {
@@ -782,7 +793,10 @@ export function checkHarnessOnHead(params: {
   readonly refactorScope?: ReadonlyArray<string>;
 }): HarnessCheckOutcome {
   const decision = readHarnessDecision(params.journalPath);
-  if (!decision || decision.status !== "provided" || !decision.command) return { kind: "skipped" };
+  if (!decision || decision.status !== "provided" || !decision.command) {
+    if (params.refactorScope) throw new Error("A refactor part's head can't be checked: the run has no differential harness.");
+    return { kind: "skipped" };
+  }
   const runs = readHarnessRuns(params.journalPath);
   const latestOnHead = runs.filter((r) => r.headSha === params.headSha).at(-1);
 

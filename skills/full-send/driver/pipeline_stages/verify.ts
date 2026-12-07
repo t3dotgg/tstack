@@ -170,7 +170,8 @@ export async function runVerificationCycle(
     const caps = preflight.capabilities!;
     // Differential harness against base: first check on every build or fix head, so heads that later checks
     // reject or supersede are still compared. A fix restarts the cycle; it never spends a review round.
-    if (harnessEnabled(opts.differentialHarness, env)) {
+    // A refactor part is always checked (scope and zero difference), whatever the harness setting on this resume.
+    if (state.splitParent?.refactorScope || harnessEnabled(opts.differentialHarness, env)) {
       const harnessHead = headSha;
       const harness = await inStage("harness", async () =>
         checkHarnessOnHead({

@@ -23,6 +23,12 @@ test("split plan accepts a first refactor part with a scope and rejects a mispla
   expect(() =>
     validateSplitProposalOutput("key_writer_a", { parts: [part("P1", { kind: "refactor", scope: { files: [] } }), part("P2")], decisions: [] }),
   ).toThrow(/refactor part 'P1' must name a non-empty scope.files/);
+  expect(() =>
+    validateSplitProposalOutput("key_writer_a", {
+      parts: [part("P1", { kind: "refactor", scope: { files: ["src/form.ts"] }, depends_on: ["P2"] }), part("P2")],
+      decisions: [],
+    }),
+  ).toThrow(/refactor part 'P1' must not depend on other parts/);
 });
 
 test("refactor scope check refuses a file outside the scope", () => {
@@ -42,4 +48,7 @@ test("refactor scope check refuses a file outside the scope", () => {
   const head = git("rev-parse", "HEAD");
   expect(outOfScopeFiles(repo, base, head, ["a.ts"])).toEqual(["b.ts"]);
   expect(outOfScopeFiles(repo, base, head, ["a.ts", "./b.ts"])).toEqual([]);
+  git("mv", "b.ts", "a2.ts");
+  git("commit", "-qm", "rename");
+  expect(outOfScopeFiles(repo, head, git("rev-parse", "HEAD"), ["a2.ts"])).toEqual(["b.ts"]);
 });

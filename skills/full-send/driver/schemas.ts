@@ -1573,9 +1573,9 @@ const SPLIT_PART_DEF = s.object({
   scope: s.optionalInValidator(s.object({ files: s.array(s.string({ nonEmpty: true, trim: true })) })),
 });
 
-/** A refactor part must come first, be the only one, and name a non-empty file scope. */
+/** Given parts in run order: a refactor part must run first, depend on nothing, be the only one, and name a non-empty file scope. */
 export function validateRefactorParts(
-  parts: ReadonlyArray<{ readonly id: string; readonly kind?: string; readonly scope?: { readonly files: ReadonlyArray<string> } }>,
+  parts: ReadonlyArray<{ readonly id: string; readonly depends_on: ReadonlyArray<string>; readonly kind?: string; readonly scope?: { readonly files: ReadonlyArray<string> } }>,
   path: string,
   errors: string[],
 ): void {
@@ -1584,7 +1584,8 @@ export function validateRefactorParts(
   parts.forEach((p, i) => {
     if (p.kind !== "refactor") return;
     if (i !== 0) errors.push(`${path} refactor part '${p.id}' must come first`);
-    if (!p.scope || p.scope.files.length === 0) errors.push(`${path} refactor part '${p.id}' must name a non-empty scope.files`);
+    if (p.depends_on.length > 0) errors.push(`${path} refactor part '${p.id}' must not depend on other parts`);
+    if (!p.scope || !Array.isArray(p.scope.files) || p.scope.files.length === 0) errors.push(`${path} refactor part '${p.id}' must name a non-empty scope.files`);
   });
 }
 
@@ -1647,8 +1648,8 @@ const SPLIT_PROPOSAL_DEF: OutputSchema<SplitProposalOutput> = s.refine(
   }),
   (parsed, _raw, path, errors) => {
     if (partsParsedCleanly(parsed.parts)) {
-      orderSplitParts(parsed.parts, `${path || "output"}.parts`, errors);
-      validateRefactorParts(parsed.parts, `${path || "output"}.parts`, errors);
+      const ordered = orderSplitParts(parsed.parts, `${path || "output"}.parts`, errors);
+      validateRefactorParts(ordered, `${path || "output"}.parts`, errors);
     }
     const seen = new Set<string>();
     for (const d of parsed.decisions ?? []) {
@@ -1677,8 +1678,8 @@ function makeSplitArbiterDef(requiredCovers: ReadonlyArray<string>): OutputSchem
     (parsed, _raw, path, errors) => {
       const label = path || "output";
       if (!partsParsedCleanly(parsed.parts)) return;
-      orderSplitParts(parsed.parts, `${label}.parts`, errors);
-      validateRefactorParts(parsed.parts, `${label}.parts`, errors);
+      const ordered = orderSplitParts(parsed.parts, `${label}.parts`, errors);
+      validateRefactorParts(ordered, `${label}.parts`, errors);
       const partIds = new Set(parsed.parts.map((p) => p.id));
       const decisionIds = new Set<string>();
       const covered = new Set<string>();
