@@ -415,14 +415,14 @@ export function runGitSync(args: ReadonlyArray<string>, cwd: string): { exitCode
 }
 
 export function detectRemoteDefaultBranch(repoRoot: string): string | undefined {
+  const localOriginHead = runGitSync(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], repoRoot);
+  if (localOriginHead.exitCode === 0 && localOriginHead.stdout.startsWith("origin/")) {
+    return localOriginHead.stdout.slice("origin/".length).trim() || undefined;
+  }
   const remoteSymref = runGitSync(["ls-remote", "--symref", "origin", "HEAD"], repoRoot);
   if (remoteSymref.exitCode === 0 && remoteSymref.stdout) {
     const match = remoteSymref.stdout.match(/^ref:\s+refs\/heads\/([^\s]+)\s+HEAD$/mu);
     if (match?.[1]) return match[1].trim();
-  }
-  const localOriginHead = runGitSync(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], repoRoot);
-  if (localOriginHead.exitCode === 0 && localOriginHead.stdout.startsWith("origin/")) {
-    return localOriginHead.stdout.slice("origin/".length).trim() || undefined;
   }
   return undefined;
 }
