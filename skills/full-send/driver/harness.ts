@@ -801,6 +801,23 @@ export type HarnessCheckOutcome =
  * Runs (or reuses) the harness verdict on `headSha`. Fix attempts are counted per window: a window
  * starts at the latest review round or the latest resume of a harness limit stop.
  */
+/**
+ * Harness output on the updated base after a base-drift merge, so upstream changes merged into the branch are not
+ * reported as the builder's regressions. Cached per base commit; the base must still be deterministic.
+ */
+function updatedBaseLines(runDir: string, repoRoot: string, sha: string, command: string, env?: Record<string, string | undefined>): HarnessLine[] | undefined {
+  const cachePath = join(harnessDir(runDir), `base-${sha}.jsonl`);
+  if (existsSync(cachePath)) return parseHarnessOutput(readFileSync(cachePath, "utf8"));
+  const label = `base-${sha.slice(0, 12)}`;
+  const first = runHarnessOnCommit({ runDir, repoRoot, sha, command, label, env });
+  const second = runHarnessOnCommit({ runDir, repoRoot, sha, command, label, env });
+  if (!first.ok || !second.ok || first.stdout !== second.stdout) {
+    throw new Error(`The differential harness is not deterministic on the updated base ${sha.slice(0, 12)}.`);
+  }
+  writeFileAtomic(cachePath, first.stdout, 0o600);
+  return first.lines;
+}
+
 export function checkHarnessOnHead(params: {
   readonly runId: string;
   readonly runDir: string;
@@ -815,6 +832,8 @@ export function checkHarnessOnHead(params: {
   readonly refactorScope?: ReadonlyArray<string>;
   /** The base the scope check diffs from: the updated base after a base-drift merge, else baseSha. */
   readonly scopeBaseSha?: string;
+  /** The base the harness compares against: the updated base after a base-drift merge, else baseSha. */
+  readonly compareBaseSha?: string;
 }): HarnessCheckOutcome {
   const decision = readHarnessDecision(params.journalPath);
   if (!decision || decision.status !== "provided" || !decision.command) {
@@ -838,10 +857,15 @@ export function checkHarnessOnHead(params: {
     current = readHarnessRuns(params.journalPath).at(-1)!;
   }
   if (!current) {
-    const basePath = join(harnessDir(params.runDir), "base.jsonl");
-    const baseLines = existsSync(basePath)
-      ? parseHarnessOutput(readFileSync(basePath, "utf8"))
-      : runHarnessOnCommit({ runDir: params.runDir, repoRoot: params.repoRoot, sha: params.baseSha, command: decision.command, label: "base", env: params.env }).lines;
+    const compareBase = params.compareBaseSha ?? params.baseSha;
+    const baseLines = compareBase === params.baseSha
+      ? (() => {
+          const basePath = join(harnessDir(params.runDir), "base.jsonl");
+          return existsSync(basePath)
+            ? parseHarnessOutput(readFileSync(basePath, "utf8"))
+            : runHarnessOnCommit({ runDir: params.runDir, repoRoot: params.repoRoot, sha: params.baseSha, command: decision.command, label: "base", env: params.env }).lines;
+        })()
+      : updatedBaseLines(params.runDir, params.repoRoot, compareBase, decision.command, params.env);
     if (!baseLines) throw new Error("The differential harness no longer runs on base.");
     const cand = runHarnessOnCommit({ runDir: params.runDir, repoRoot: params.repoRoot, sha: params.headSha, command: decision.command, label: "candidate", env: params.env });
     const attempt = runs.length + 1;
