@@ -156,8 +156,11 @@ export function compareHarnessRuns(
     }
     let stepDiffers = false;
     for (const name of new Set([...Object.keys(b.obs), ...Object.keys(c.obs)])) {
-      if (canonical(b.obs[name]) === canonical(c.obs[name])) continue;
       const carried = carriedBySeed.get(b.seed);
+      if (canonical(b.obs[name]) === canonical(c.obs[name])) {
+        carried?.delete(name); // states converged again: a later divergence is new
+        continue;
+      }
       if (isAllowed(allowed, name, b.op)) {
         maskedCount++;
         if (name.startsWith(HARNESS_STATE_PREFIX)) {
