@@ -330,6 +330,7 @@ export interface GateRecordContext {
 
 export interface GateRecorder {
   recordAll(ctx: GateRecordContext): Promise<ReadonlyArray<string>> | ReadonlyArray<string>;
+  recordAllAsync?(ctx: GateRecordContext): Promise<ReadonlyArray<string>>;
 }
 
 export type PushBranchRunner = (ctx: {
@@ -1357,12 +1358,35 @@ export class ShellGateRecorder implements GateRecorder {
     }
   }
 
-  recordAll(ctx: GateRecordContext): ReadonlyArray<string> {
+  private async runGateAsync(args: ReadonlyArray<string>, cwd: string, stdin?: string): Promise<void> {
+    const proc = Bun.spawn([this.pythonBin, this.gatePath, ...args], {
+      cwd,
+      env: this.env,
+      stdin: stdin !== undefined ? Buffer.from(stdin, "utf8") : "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [exitCode, stdoutText, stderrText] = await Promise.all([
+      proc.exited,
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+    ]);
+    if (exitCode !== 0) {
+      throw new Error(
+        `gate ${args.join(" ")} failed (exit ${exitCode}): ${(stderrText || stdoutText).trim()}`,
+      );
+    }
+  }
+
+  private buildRecordPlan(ctx: GateRecordContext): {
+    readonly proofCmds: ReadonlyArray<ReadonlyArray<string>>;
+    readonly parallelSteps: ReadonlyArray<{ readonly name: string; readonly args: ReadonlyArray<string>; readonly stdin?: string }>;
+    readonly canaryArgs?: ReadonlyArray<string>;
+  } {
     assertCleanCheckoutAtSha(ctx.repoRoot, ctx.headSha, "Gate receipt recording");
     // Fetch origin/<baseBranch> first so GitHub's latest baseRefOid exists in the local object store
     // before `gate record sweep|integrity|review` verifies it via `pr_scope_base`.
     fetchOriginBaseBranch(ctx.repoRoot, ctx.baseBranch, this.env);
-    const recorded: string[] = [];
     const prArgs = ctx.prNumber !== undefined ? ["--pr", String(ctx.prNumber)] : [];
     const approved = ctx.state.reviewLoop?.approved;
     const approvedBaseSha = certifiedReviewBaseSha(ctx.state, ctx.baseSha);
@@ -1383,15 +1407,12 @@ export class ShellGateRecorder implements GateRecorder {
     if (!latestProof || latestProof.commands.length === 0) {
       throw new Error(`Cannot record gate proof receipt: no passing proof commands recorded on ${ctx.headSha}.`);
     }
-    for (const cmd of latestProof.commands) {
-      this.runGate(["record", "proof", "--", "sh", "-c", cmd], ctx.repoRoot);
-    }
-    recorded.push("proof");
+    const proofCmds = latestProof.commands.map((cmd) => ["record", "proof", "--", "sh", "-c", cmd]);
 
     // 2. answer-key
+    let akArgs: string[];
     if (ctx.state.keyStage?.decision === "skipped_no_contract") {
-      this.runGate(["record", "answer-key", "--skip-reason", ctx.state.keyStage.skipReason ?? "Two independent cross-family key writers returned no_contract."], ctx.repoRoot);
-      recorded.push("answer-key");
+      akArgs = ["record", "answer-key", "--skip-reason", ctx.state.keyStage.skipReason ?? "Two independent cross-family key writers returned no_contract."];
     } else if (ctx.state.keyStage?.decision === "contract_required") {
       const latestGrade = ctx.state.grades.filter((g) => g.headSha === ctx.headSha && g.status === "passed").at(-1);
       if (!latestGrade) throw new Error(`Cannot record gate answer-key receipt: no passing grade recorded on ${ctx.headSha}.`);
@@ -1405,7 +1426,7 @@ export class ShellGateRecorder implements GateRecorder {
       if (!runnerCommand?.trim() || Boolean(inputsPath?.trim()) === Boolean(inputGen?.trim())) {
         throw new Error(`Cannot record gate answer-key receipt (${gradeMode}): missing grade runner or exclusive inputs/input generator.`);
       }
-      const akArgs: string[] = ["record", "answer-key", "--grade-mode", gradeMode, "--runner", runnerCommand.trim(), "--attempt", String(latestGrade.attempt)];
+      akArgs = ["record", "answer-key", "--grade-mode", gradeMode, "--runner", runnerCommand.trim(), "--attempt", String(latestGrade.attempt)];
       if (gradeMode === "oracle-grade") {
         const oracleA = ctx.state.keyStage.keyWriterA.oracleCommand;
         const oracleB = ctx.state.keyStage.keyWriterB.oracleCommand;
@@ -1443,20 +1464,17 @@ export class ShellGateRecorder implements GateRecorder {
         const oracleFiles = gradeMode === "oracle-grade" ? (lockedSpec?.oracleFiles ?? plan?.oracleFiles) : undefined;
         if (gradeMode === "oracle-grade" && oracleFiles && oracleFiles.length > 0) akArgs.push("--oracle-files", ...oracleFiles);
       }
-      this.runGate(akArgs, ctx.repoRoot);
-      recorded.push("answer-key");
     } else {
       throw new Error("Cannot record gate answer-key receipt: key stage decision is missing or unresolved.");
     }
 
     // 3. sweep
     const latestSweep = ctx.state.sweeps.filter((s) => s.headSha === ctx.headSha).at(-1);
+    let sweepArgs: string[];
     if (latestSweep?.status === "skipped") {
-      this.runGate(["record", "sweep", "--skip-reason", latestSweep.reason, "--base", ctx.baseBranch, ...prArgs], ctx.repoRoot);
-      recorded.push("sweep");
+      sweepArgs = ["record", "sweep", "--skip-reason", latestSweep.reason, "--base", ctx.baseBranch, ...prArgs];
     } else if (latestSweep?.status === "passed" && ctx.state.sweepConfig) {
-      this.runGate(["record", "sweep", "--dir", ctx.state.sweepConfig.dir, "--new-cmd", ctx.state.sweepConfig.newCmd, "--base", ctx.baseBranch, ...prArgs], ctx.repoRoot);
-      recorded.push("sweep");
+      sweepArgs = ["record", "sweep", "--dir", ctx.state.sweepConfig.dir, "--new-cmd", ctx.state.sweepConfig.newCmd, "--base", ctx.baseBranch, ...prArgs];
     } else {
       throw new Error(`Cannot record automatic gate sweep receipt on ${ctx.headSha}: status is '${latestSweep?.status ?? "missing"}' (pass --sweep-dir and --sweep-new-cmd for required sweeps).`);
     }
@@ -1467,21 +1485,18 @@ export class ShellGateRecorder implements GateRecorder {
       throw new Error(`Cannot record gate integrity receipt: no clean/passed integrity run on ${ctx.headSha}.`);
     }
     const integrityArgs = ["record", "integrity", "--base", ctx.baseBranch, "--author-model", ctx.lock.roles.builder.model, ...prArgs];
+    let integrityStdin: string | undefined;
     if (latestIntegrity.flags.length > 0) {
-      const rulingsText = latestIntegrity.rulings.map((r) => `${r.flagId} ${r.ruling} ${r.reason}`).join("\n") + "\n";
+      integrityStdin = latestIntegrity.rulings.map((r) => `${r.flagId} ${r.ruling} ${r.reason}`).join("\n") + "\n";
       integrityArgs.push("--judge-model", latestIntegrity.judgeModel ?? ctx.lock.roles.integrity_judge.model, "--rulings", "-");
-      this.runGate(integrityArgs, ctx.repoRoot, rulingsText);
-    } else {
-      this.runGate(integrityArgs, ctx.repoRoot);
     }
-    recorded.push("integrity");
 
     // 5. review
-    this.runGate(
-      ["record", "review", "--model", ctx.lock.roles.reviewer.model, "--author-model", ctx.lock.roles.builder.model, "--verdict", "APPROVE", "--rounds", String(approved.round), "--reviewed-base", approvedBaseSha, "--reviewed-head", ctx.headSha, ...(ctx.runDir ? ["--run-dir", ctx.runDir] : []), ...prArgs],
-      ctx.repoRoot,
-    );
-    recorded.push("review");
+    const reviewArgs = [
+      "record", "review", "--model", ctx.lock.roles.reviewer.model, "--author-model", ctx.lock.roles.builder.model,
+      "--verdict", "APPROVE", "--rounds", String(approved.round), "--reviewed-base", approvedBaseSha, "--reviewed-head", ctx.headSha,
+      ...(ctx.runDir ? ["--run-dir", ctx.runDir] : []), ...prArgs,
+    ];
 
     // 6. canary (Tier 1 replay canary): automatically record when PR touches driver, gate/scripts, keytool, or scan
     const canaryDiff = Bun.spawnSync(
@@ -1493,11 +1508,54 @@ export class ShellGateRecorder implements GateRecorder {
     }
     const canaryScopePrefixes = ["skills/full-send/driver/", "skills/full-send/scripts/", "skills/answer-key/", "skills/test-integrity/"];
     const touchedCanaryPaths = canaryDiff.stdout.toString("utf8").split("\0").filter((p) => p.length > 0 && canaryScopePrefixes.some((prefix) => p.startsWith(prefix)));
-    if (touchedCanaryPaths.length > 0) {
-      this.runGate(["record", "canary"], ctx.repoRoot);
+    const canaryArgs = touchedCanaryPaths.length > 0 ? ["record", "canary"] : undefined;
+
+    return {
+      proofCmds,
+      parallelSteps: [
+        { name: "answer-key", args: akArgs },
+        { name: "sweep", args: sweepArgs },
+        { name: "integrity", args: integrityArgs, ...(integrityStdin !== undefined ? { stdin: integrityStdin } : {}) },
+        { name: "review", args: reviewArgs },
+      ],
+      ...(canaryArgs ? { canaryArgs } : {}),
+    };
+  }
+
+  recordAll(ctx: GateRecordContext): ReadonlyArray<string> {
+    const plan = this.buildRecordPlan(ctx);
+    const recorded: string[] = [];
+    for (const args of plan.proofCmds) {
+      this.runGate(args, ctx.repoRoot);
+    }
+    recorded.push("proof");
+    for (const step of plan.parallelSteps) {
+      this.runGate(step.args, ctx.repoRoot, step.stdin);
+      recorded.push(step.name);
+    }
+    if (plan.canaryArgs) {
+      this.runGate(plan.canaryArgs, ctx.repoRoot);
       recorded.push("canary");
     }
+    return recorded;
+  }
 
+  async recordAllAsync(ctx: GateRecordContext): Promise<ReadonlyArray<string>> {
+    const plan = this.buildRecordPlan(ctx);
+    const recorded: string[] = [];
+    for (const args of plan.proofCmds) {
+      await this.runGateAsync(args, ctx.repoRoot);
+    }
+    recorded.push("proof");
+    // Read-only verifiers (answer-key, sweep, integrity, review) run concurrently and serialize receipt writes via gate's flock.
+    await Promise.all(plan.parallelSteps.map((step) => this.runGateAsync(step.args, ctx.repoRoot, step.stdin)));
+    for (const step of plan.parallelSteps) {
+      recorded.push(step.name);
+    }
+    if (plan.canaryArgs) {
+      await this.runGateAsync(plan.canaryArgs, ctx.repoRoot);
+      recorded.push("canary");
+    }
     return recorded;
   }
 }

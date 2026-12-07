@@ -718,9 +718,13 @@ export const ciMergeStage: PipelineStage = {
                 lock: preflight.lock!,
                 state: latestState,
               };
+              const runRecordAll = () =>
+                effectiveGateRecorder.recordAllAsync
+                  ? effectiveGateRecorder.recordAllAsync(recordCtx)
+                  : Promise.resolve(effectiveGateRecorder.recordAll(recordCtx));
               let receipts: ReadonlyArray<string>;
               try {
-                receipts = await effectiveGateRecorder.recordAll(recordCtx);
+                receipts = await runRecordAll();
               } catch (recErr) {
                 if (recErr instanceof MergePrecheckRefusedError) {
                   throw new MergePrecheckRefusedError(
@@ -744,7 +748,7 @@ export const ciMergeStage: PipelineStage = {
                     );
                   }
                   try {
-                    receipts = await effectiveGateRecorder.recordAll(recordCtx);
+                    receipts = await runRecordAll();
                   } catch (retryErr) {
                     const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr);
                     if (retryErr instanceof MergePrecheckRefusedError || retryMsg.includes("fetch the PR base")) {
