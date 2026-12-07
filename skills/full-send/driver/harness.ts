@@ -587,9 +587,16 @@ function writeHarnessFiles(runDir: string, out: HarnessWriterOutput): string {
 
 /** Two base runs; returns the stable base output or why it is not usable. */
 function checkBaseDeterminism(p: HarnessKeyPhaseParams, command: string): { ok: true; stdout: string; lines: HarnessLine[] } | { ok: false; problem: string } {
-  const first = runHarnessOnCommit({ runDir: p.runDir, repoRoot: p.repoRoot, sha: p.baseSha, command, label: "base", env: p.env });
-  if (!first.ok) return { ok: false, problem: `The harness failed on base ${p.baseSha.slice(0, 12)}: ${first.error}` };
-  const second = runHarnessOnCommit({ runDir: p.runDir, repoRoot: p.repoRoot, sha: p.baseSha, command, label: "base", env: p.env });
+  return checkDeterminism(p.runDir, p.repoRoot, p.baseSha, command, "base", p.env);
+}
+
+/** Two runs of the harness on `sha`, compared record by record (canonical JSON, same order). */
+function checkDeterminism(
+  runDir: string, repoRoot: string, sha: string, command: string, label: string, env?: Record<string, string | undefined>,
+): { ok: true; stdout: string; lines: HarnessLine[] } | { ok: false; problem: string } {
+  const first = runHarnessOnCommit({ runDir, repoRoot, sha, command, label, env });
+  if (!first.ok) return { ok: false, problem: `The harness failed on base ${sha.slice(0, 12)}: ${first.error}` };
+  const second = runHarnessOnCommit({ runDir, repoRoot, sha, command, label, env });
   if (!second.ok) return { ok: false, problem: `The harness failed on its second base run: ${second.error}` };
   const cmp = compareHarnessRuns(first.lines!, second.lines!, []);
   const ordered = (ls: ReadonlyArray<HarnessLine>) => ls.map((l) => canonical(l)).join("\n");
@@ -812,18 +819,16 @@ function updatedBaseLines(
 ): { readonly lines: HarnessLine[] } | { readonly problem: string } {
   const cachePath = join(harnessDir(runDir), `base-${sha}.jsonl`);
   if (existsSync(cachePath)) return { lines: parseHarnessOutput(readFileSync(cachePath, "utf8")) };
-  const label = `base-${sha.slice(0, 12)}`;
-  const first = runHarnessOnCommit({ runDir, repoRoot, sha, command, label, env });
-  const second = first.ok ? runHarnessOnCommit({ runDir, repoRoot, sha, command, label, env }) : first;
-  const stop = `The gate stays enforced: the run stops here instead of comparing against the old base. Inspect ${harnessDir(runDir)}, then either restart the run from the updated base or resume after the base no longer differs.`;
-  if (!first.ok || !first.lines) {
-    return { problem: `The hidden differential harness fails on the updated base ${sha.slice(0, 12)} after a base-drift merge: ${first.error ?? "no valid JSONL output"}. Upstream changes may have altered an interface the harness drives. ${stop}` };
+  const checked = checkDeterminism(runDir, repoRoot, sha, command, `base-${sha.slice(0, 12)}`, env);
+  if (!checked.ok) {
+    return {
+      problem: `The hidden differential harness can't be used on the updated base ${sha.slice(0, 12)} after a base-drift merge: ${checked.problem} ` +
+        `Upstream changes may have altered an interface the harness drives. The gate stays enforced: the run stops here instead of comparing against the old base. ` +
+        `Inspect ${harnessDir(runDir)}, then either restart the run from the updated base or resume after the base no longer differs.`,
+    };
   }
-  if (!second.ok || second.stdout !== first.stdout) {
-    return { problem: `The hidden differential harness is not deterministic on the updated base ${sha.slice(0, 12)} after a base-drift merge. ${stop}` };
-  }
-  writeFileAtomic(cachePath, first.stdout, 0o600);
-  return { lines: first.lines };
+  writeFileAtomic(cachePath, checked.stdout, 0o600);
+  return { lines: checked.lines };
 }
 
 export function checkHarnessOnHead(params: {
