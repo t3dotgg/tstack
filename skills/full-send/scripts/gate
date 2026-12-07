@@ -2419,10 +2419,180 @@ def _inject_bun_junit_reporter(command: list[str], xml_path: Path) -> list[str] 
     return cleaned
 
 
-def _list_bun_tests(worktree: Path, rel_paths: list[str], repo_root: Path) -> dict[str, list[str]]:
+_JS_TEST_CALL_RE = re.compile(r'(?<![\w$.])(describe|test|it)(?:\.(?:only|skip|todo|concurrent))*\s*\(\s*([\'"`])')
+_JS_EACH_RE = re.compile(r'(?<![\w$.])(describe|test|it)(?:\.(?:only|skip|concurrent))*\.each\s*')
+_JS_TITLE_OPEN_RE = re.compile(r'\s*\(\s*([\'"`])')
+_JS_TEST_CALL_ANY_RE = re.compile(r'(?<![\w$.])(describe|test|it)(?:\.(?:only|skip|todo|concurrent))*\s*\(\s*(?=[^\s)])')
+_JS_TITLE_ANY_RE = re.compile(r'\s*\(\s*(?=[^\s)])')
+
+
+def _js_expr_title(src: str, j: int) -> tuple[str, int]:
+    """A non-literal title (e.g. a constant): its source text up to the first top-level comma, as the test's name."""
+    while True:  # comments before the title are not part of it
+        stripped = len(src) - len(src[j:].lstrip())
+        j = stripped
+        if src.startswith('//', j):
+            e = src.find('\n', j)
+            j = len(src) if e < 0 else e
+        elif src.startswith('/*', j):
+            e = src.find('*/', j + 2)
+            j = len(src) if e < 0 else e + 2
+        else:
+            break
+    if j < len(src) and src[j] in '\'"`':
+        q, k = src[j], j + 1
+        while k < len(src) and src[k] != q:
+            k += 2 if src[k] == '\\' else 1
+        return src[j + 1:k], k + 1
+    k, depth = j, 0
+    start = j
+    while k < len(src):
+        c = src[k]
+        if src.startswith('//', k):
+            e = src.find('\n', k)
+            k = len(src) if e < 0 else e
+            continue
+        if src.startswith('/*', k):
+            e = src.find('*/', k + 2)
+            k = len(src) if e < 0 else e + 2
+            continue
+        if c in '\'"`':
+            q, e = c, k + 1
+            while e < len(src) and src[e] != q:
+                e += 2 if src[e] == '\\' else 1
+            k = e + 1
+            continue
+        if c in '([{':
+            depth += 1
+        elif c in ')]}':
+            if depth == 0:
+                break
+            depth -= 1
+        elif c == ',' and depth == 0:
+            break
+        k += 1
+    return '<' + ' '.join(src[start:k].split()) + '>', k
+
+
+def _skip_js_group(src: str, i: int) -> int:
+    """Return the index after the balanced (...) group or `template` starting at src[i], skipping strings."""
+    if src[i] == '`':
+        j = i + 1
+        while j < len(src) and src[j] != '`':
+            j += 2 if src[j] == '\\' else 1
+        return j + 1
+    depth = 0
+    j = i
+    while j < len(src):
+        c = src[j]
+        if src.startswith('//', j):
+            k = src.find('\n', j)
+            j = len(src) if k < 0 else k
+            continue
+        if src.startswith('/*', j):
+            k = src.find('*/', j + 2)
+            j = len(src) if k < 0 else k + 2
+            continue
+        if c in '\'"`':
+            k = j + 1
+            while k < len(src) and src[k] != c:
+                k += 2 if src[k] == '\\' else 1
+            j = k + 1
+            continue
+        if c == '(':
+            depth += 1
+        elif c == ')':
+            depth -= 1
+            if depth == 0:
+                return j + 1
+        j += 1
+    return j
+
+
+def _list_js_tests_statically(src: str) -> list[str]:
+    """Find `test(`/`it(` titles, prefixed by enclosing `describe(` titles, without running the file."""
+    names: list[str] = []
+    suites: list[tuple[str, int]] = []
+    depth = 0
+    i, n = 0, len(src)
+    while i < n:
+        c = src[i]
+        if src.startswith('//', i):
+            j = src.find('\n', i)
+            i = n if j < 0 else j
+            continue
+        if src.startswith('/*', i):
+            j = src.find('*/', i + 2)
+            i = n if j < 0 else j + 2
+            continue
+        m = _JS_TEST_CALL_RE.match(src, i) if c in 'dti' else None
+        kind, quote, j = (m.group(1), m.group(2), m.end()) if m else (None, None, i)
+        expr_title = None
+        if not m and c in 'dti':
+            # `test.each(table)('title', fn)` / test.each`table`('title', fn): one test function, counted once.
+            e = _JS_EACH_RE.match(src, i)
+            if e and e.end() < n and src[e.end()] in '(`':
+                after = _skip_js_group(src, e.end())
+                t = _JS_TITLE_OPEN_RE.match(src, after)
+                if t:
+                    kind, quote, j = e.group(1), t.group(1), t.end()
+                elif (t := _JS_TITLE_ANY_RE.match(src, after)):
+                    kind = e.group(1)
+                    expr_title, j = _js_expr_title(src, t.end())
+            elif (a := _JS_TEST_CALL_ANY_RE.match(src, i)):
+                kind = a.group(1)
+                expr_title, j = _js_expr_title(src, a.end())
+        if kind and expr_title is not None:
+            if kind == 'describe':
+                suites.append((expr_title, depth))
+            else:
+                names.append(' > '.join([*(s for s, _ in suites), expr_title]))
+            depth += 1
+            i = j
+            continue
+        if kind:
+            title: list[str] = []
+            while j < n and src[j] != quote:
+                if src[j] == '\\' and j + 1 < n:
+                    j += 1
+                title.append(src[j])
+                j += 1
+            if kind == 'describe':
+                suites.append((''.join(title), depth))
+            else:
+                names.append(' > '.join([*(s for s, _ in suites), ''.join(title)]))
+            depth += 1
+            i = j + 1
+            continue
+        if c in '\'"`':
+            j = i + 1
+            while j < n and src[j] != c:
+                j += 2 if src[j] == '\\' else 1
+            i = j + 1
+            continue
+        if c == '(':
+            depth += 1
+        elif c == ')':
+            depth -= 1
+            while suites and suites[-1][1] >= depth:
+                suites.pop()
+        i += 1
+    return names
+
+
+def _list_js_files_statically(worktree: Path, existing: list[str]) -> dict[str, list[str]]:
+    return {p: names for p in existing if (names := _list_js_tests_statically((worktree / p).read_text(errors='replace')))}
+
+
+def _list_bun_tests(worktree: Path, rel_paths: list[str], repo_root: Path, static: list[bool] | None = None) -> dict[str, list[str]]:
+    """List JS/TS tests with `bun test`; when Bun can't list them, or `static[0]` is already set, list them statically.
+
+    `static` is shared between the base and head listings so both sides are always listed the same way."""
     existing = sorted({p for p in rel_paths if (worktree / p).is_file()})
     if not existing:
         return {}
+    if static is not None and static[0]:
+        return _list_js_files_statically(worktree, existing)
     bun_bin = shutil.which('bun')
     if not bun_bin:
         raise RuntimeError('cannot list JS/TS tests: bun not found on PATH')
@@ -2442,8 +2612,10 @@ def _list_bun_tests(worktree: Path, rel_paths: list[str], repo_root: Path) -> di
             cwd=worktree, env=env, capture_output=True, text=True,
         )
         if proc.returncode != 0:
-            detail = (proc.stderr or proc.stdout).strip()[:400]
-            raise RuntimeError(f'bun test listing failed (exit {proc.returncode}): {detail}')
+            # Not a Bun project (e.g. Jest tests whose imports need node_modules): list without running.
+            if static is not None:
+                static[0] = True
+            return _list_js_files_statically(worktree, existing)
         for rel_file, full_name, _ in _parse_bun_junit_xml(xml_path, worktree):
             out.setdefault(rel_file, []).append(full_name)
     return out
@@ -2489,13 +2661,15 @@ def diff_added_tests(base: str, head: str) -> tuple[list[str], list[str]]:
     is_clean = not run(['git', 'status', '--porcelain']).stdout.strip()
     reuse_head = (head == current_head and is_clean)
 
+    js_static = [False]  # once either side needs static JS listing, both sides use it
+
     def collect(wt: Path, *, is_base: bool) -> dict[str, list[str]]:
         combined: dict[str, list[str]] = {}
         py_files = py_base if is_base else py_head
         bun_files = bun_base if is_base else bun_head
         for partial in (
             _list_python_tests(wt, py_files) if py_files else {},
-            _list_bun_tests(wt, bun_files, repo_root) if bun_files else {},
+            _list_bun_tests(wt, bun_files, repo_root, js_static) if bun_files else {},
         ):
             for k, vals in partial.items():
                 combined.setdefault(k, []).extend(vals)
@@ -2523,7 +2697,10 @@ def diff_added_tests(base: str, head: str) -> tuple[list[str], list[str]]:
                 if add_base.returncode != 0:
                     raise RuntimeError(f'cannot create temporary worktree at {base[:12]}: {add_base.stderr.strip()}')
                 created_wts.append(base_wt)
+                head_was_static = js_static[0]
                 raw_base = collect(base_wt, is_base=True)
+                if js_static[0] and not head_was_static:
+                    head_by_file = collect(head_wt, is_base=False)
             else:
                 raw_base = {}
         finally:
