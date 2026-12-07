@@ -2419,6 +2419,58 @@ def _inject_bun_junit_reporter(command: list[str], xml_path: Path) -> list[str] 
     return cleaned
 
 
+_JS_TEST_CALL_RE = re.compile(r'(?<![\w$.])(describe|test|it)(?:\.(?:only|skip|todo|concurrent))*\s*\(\s*([\'"`])')
+
+
+def _list_js_tests_statically(src: str) -> list[str]:
+    """Find `test(`/`it(` titles, prefixed by enclosing `describe(` titles, without running the file."""
+    names: list[str] = []
+    suites: list[tuple[str, int]] = []
+    depth = 0
+    i, n = 0, len(src)
+    while i < n:
+        c = src[i]
+        if src.startswith('//', i):
+            j = src.find('\n', i)
+            i = n if j < 0 else j
+            continue
+        if src.startswith('/*', i):
+            j = src.find('*/', i + 2)
+            i = n if j < 0 else j + 2
+            continue
+        m = _JS_TEST_CALL_RE.match(src, i) if c in 'dti' else None
+        if m:
+            quote = m.group(2)
+            j = m.end()
+            title: list[str] = []
+            while j < n and src[j] != quote:
+                if src[j] == '\\' and j + 1 < n:
+                    j += 1
+                title.append(src[j])
+                j += 1
+            if m.group(1) == 'describe':
+                suites.append((''.join(title), depth))
+            else:
+                names.append(' > '.join([*(s for s, _ in suites), ''.join(title)]))
+            depth += 1
+            i = j + 1
+            continue
+        if c in '\'"`':
+            j = i + 1
+            while j < n and src[j] != c:
+                j += 2 if src[j] == '\\' else 1
+            i = j + 1
+            continue
+        if c == '(':
+            depth += 1
+        elif c == ')':
+            depth -= 1
+            while suites and suites[-1][1] >= depth:
+                suites.pop()
+        i += 1
+    return names
+
+
 def _list_bun_tests(worktree: Path, rel_paths: list[str], repo_root: Path) -> dict[str, list[str]]:
     existing = sorted({p for p in rel_paths if (worktree / p).is_file()})
     if not existing:
@@ -2442,8 +2494,8 @@ def _list_bun_tests(worktree: Path, rel_paths: list[str], repo_root: Path) -> di
             cwd=worktree, env=env, capture_output=True, text=True,
         )
         if proc.returncode != 0:
-            detail = (proc.stderr or proc.stdout).strip()[:400]
-            raise RuntimeError(f'bun test listing failed (exit {proc.returncode}): {detail}')
+            # Not a Bun project (e.g. Jest tests whose imports need node_modules): list without running.
+            return {p: names for p in existing if (names := _list_js_tests_statically((worktree / p).read_text(errors='replace')))}
         for rel_file, full_name, _ in _parse_bun_junit_xml(xml_path, worktree):
             out.setdefault(rel_file, []).append(full_name)
     return out

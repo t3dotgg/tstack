@@ -2429,6 +2429,40 @@ class GateTests(unittest.TestCase):
         env, _ = self._record_graded_ak(f, rules)
         return env
 
+    def test_test_budget_counts_jest_tests_whose_imports_bun_cannot_resolve(self) -> None:
+        # #93: a Jest project's tests import packages that aren't installed in the gate's temporary
+        # worktrees, so `bun test` can't list them; the budget must still count the added test.
+        repo = Path(self.tmp.name) / 'jest_repo'
+        (repo / 'src').mkdir(parents=True)
+        git(repo, 'init', '-q', '-b', 'main')
+        git(repo, 'config', 'user.email', 't@example.com')
+        git(repo, 'config', 'user.name', 't')
+        test_file = repo / 'src' / 'useForm.test.tsx'
+        head_src = (
+            "import React from 'react';\n"
+            "describe('useForm', () => {\n"
+            "  it('starts empty', () => { expect(React).toBeDefined(); });\n"
+            "  it('validates on submit', () => { expect(1).toBe(1); });\n"
+            "});\n"
+        )
+        test_file.write_text(head_src.replace("  it('validates on submit', () => { expect(1).toBe(1); });\n", ''))
+        git(repo, 'add', '.')
+        git(repo, 'commit', '-qm', 'base')
+        base = subprocess.run(['git', '-C', str(repo), 'rev-parse', 'HEAD'], capture_output=True, text=True).stdout.strip()
+        test_file.write_text(head_src)
+        git(repo, 'commit', '-qam', 'add a test')
+        loader = importlib.machinery.SourceFileLoader('tstack_gate', str(GATE))
+        spec = importlib.util.spec_from_loader('tstack_gate', loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        old = os.getcwd()
+        os.chdir(repo)
+        try:
+            journeys, tests = mod.diff_added_tests(base, 'HEAD')
+        finally:
+            os.chdir(old)
+        self.assertEqual((journeys, tests), ([], ['src/useForm.test.tsx::useForm > validates on submit']))
+
     def test_test_budget_enforces_sml_tiers_and_journey_cap(self) -> None:
         # S (1-3 rules) = 1 journey + 1 test; M (4-7) = 1 + 2; L (8+) = 1 + 4 (the cap).
         f = self.world()
