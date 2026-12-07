@@ -58,7 +58,15 @@ import {
   type ReviewRoundRecord,
   writeFileAtomic,
 } from "./journal.ts";
-import { DEFAULT_REVIEWER_MAX_ROUNDS, inferModelFamily, type LockFile } from "./lock.ts";
+import { edgesForSlots, evaluateDistinctFamilyEdges, type SlotName } from "./graph.ts";
+import {
+  checkLockArbiterIndependence,
+  DEFAULT_REVIEWER_MAX_ROUNDS,
+  getSlotConfig,
+  type LockFile,
+  requireSlotConfig,
+  verifySlotFamily,
+} from "./lock.ts";
 import {
   type BuilderFindingResponse,
   blocksApproval,
@@ -362,45 +370,48 @@ export interface RequestBuilderReplyViaT3Params {
   readonly generalRuleInstruction?: string;
 }
 
-function assertRoleFamilyConsistent(roleName: string, model: string, family: string): void {
-  const inferred = inferModelFamily(model);
-  if (inferred !== null && inferred !== family) {
-    throw new Error(
-      `Role '${roleName}' declares family '${family}' but model '${model}' belongs to '${inferred}'.`,
-    );
-  }
+function assertRoleFamilyConsistent(lock: LockFile, slot: SlotName): string {
+  return verifySlotFamily(lock, slot);
 }
 
 function assertCrossFamilyKeyWriters(lock: LockFile): void {
-  const writerA = lock.roles.key_writer_a;
-  const writerB = lock.roles.key_writer_b;
+  const writerA = getSlotConfig(lock, "key_writer_a");
+  const writerB = getSlotConfig(lock, "key_writer_b");
   if (!writerA || !writerB) {
     throw new Error("Lock file must define both 'key_writer_a' and 'key_writer_b'.");
   }
-  assertRoleFamilyConsistent("key_writer_a", writerA.model, writerA.family);
-  assertRoleFamilyConsistent("key_writer_b", writerB.model, writerB.family);
-  if (writerA.family === writerB.family) {
+  const familyA = assertRoleFamilyConsistent(lock, "key_writer_a");
+  const familyB = assertRoleFamilyConsistent(lock, "key_writer_b");
+  const violations = evaluateDistinctFamilyEdges({
+    current: { key_writer_a: familyA, key_writer_b: familyB },
+    edges: edgesForSlots(["key_writer_a", "key_writer_b"]),
+  });
+  if (violations.length > 0) {
     throw new Error(
-      `Cross-family violation: key_writer_a and key_writer_b share family '${writerA.family}'.`,
+      `Cross-family violation: key_writer_a and key_writer_b share family '${violations[0]!.family}'.`,
     );
   }
 }
 
 function assertCrossFamilyReviewerAndBuilder(lock: LockFile): void {
-  const reviewer = lock.roles.reviewer;
-  const builder = lock.roles.builder;
+  const reviewer = getSlotConfig(lock, "reviewer");
+  const builder = getSlotConfig(lock, "builder");
   if (!reviewer || !builder) {
     throw new Error("Lock file must define both 'reviewer' and 'builder'.");
   }
-  assertRoleFamilyConsistent("reviewer", reviewer.model, reviewer.family);
-  assertRoleFamilyConsistent("builder", builder.model, builder.family);
-  if (reviewer.family === builder.family) {
-    throw new Error(`Cross-family violation: reviewer and builder share family '${reviewer.family}'.`);
+  const reviewerFamily = assertRoleFamilyConsistent(lock, "reviewer");
+  const builderFamily = assertRoleFamilyConsistent(lock, "builder");
+  const violations = evaluateDistinctFamilyEdges({
+    current: { reviewer: reviewerFamily, builder: builderFamily },
+    edges: edgesForSlots(["reviewer", "builder"]),
+  });
+  if (violations.length > 0) {
+    throw new Error(`Cross-family violation: reviewer and builder share family '${violations[0]!.family}'.`);
   }
 }
 
 function resolveReviewerMaxRounds(lock: LockFile): number {
-  const raw = (lock.roles.reviewer as { maxRounds?: unknown } | undefined)?.maxRounds;
+  const raw = (getSlotConfig(lock, "reviewer") as { maxRounds?: unknown } | undefined)?.maxRounds;
   if (raw === undefined) return DEFAULT_REVIEW_MAX_ROUNDS;
   if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 1) {
     throw new Error(`Invalid reviewer maxRounds '${String(raw)}' (expected integer >= 1).`);
@@ -422,14 +433,18 @@ function decideKeyStage(
 }
 
 function assertThirdFamilyKeyArbiter(lock: LockFile): void {
-  const arbiter = lock.roles.arbiter;
-  const writerA = lock.roles.key_writer_a;
-  const writerB = lock.roles.key_writer_b;
+  const arbiter = getSlotConfig(lock, "key_arbiter");
+  const writerA = getSlotConfig(lock, "key_writer_a");
+  const writerB = getSlotConfig(lock, "key_writer_b");
   if (!arbiter) {
     throw new Error("Lock file must define 'arbiter' to arbitrate key-writer entry-point disagreements.");
   }
-  assertRoleFamilyConsistent("arbiter", arbiter.model, arbiter.family);
-  if (arbiter.family === writerA.family || arbiter.family === writerB.family) {
+  if (!writerA || !writerB) {
+    throw new Error("Lock file must define both 'key_writer_a' and 'key_writer_b'.");
+  }
+  assertRoleFamilyConsistent(lock, "key_arbiter");
+  const check = checkLockArbiterIndependence(lock, "key");
+  if (!check.ok) {
     throw new Error(
       `Third-family arbiter violation for key stage: arbiter family '${arbiter.family}' must differ from both key_writer_a ('${writerA.family}') and key_writer_b ('${writerB.family}').`,
     );
@@ -884,8 +899,8 @@ export function assertReplayedKeyStageValid(
       `Journaled key_stage_decided disagrees with requested run (baseSha=${record.baseSha}/${params.baseSha}, requestSha256=${record.requestSha256}/${params.expectedRequestSha256}).`,
     );
   }
-  const lockA = params.lock.roles.key_writer_a;
-  const lockB = params.lock.roles.key_writer_b;
+  const lockA = requireSlotConfig(params.lock, "key_writer_a");
+  const lockB = requireSlotConfig(params.lock, "key_writer_b");
   if (
     record.keyWriterA.family !== lockA.family ||
     record.keyWriterA.provider !== lockA.provider ||
@@ -896,9 +911,13 @@ export function assertReplayedKeyStageValid(
   ) {
     throw new PipelineInvariantError("Journaled key_stage_decided writer models/families disagree with lock file.");
   }
-  if (record.keyWriterA.family === record.keyWriterB.family) {
+  const writerViolations = evaluateDistinctFamilyEdges({
+    current: { key_writer_a: record.keyWriterA.family, key_writer_b: record.keyWriterB.family },
+    edges: edgesForSlots(["key_writer_a", "key_writer_b"]),
+  });
+  if (writerViolations.length > 0) {
     throw new PipelineInvariantError(
-      `Journaled key_stage_decided violates cross-family rule (both '${record.keyWriterA.family}').`,
+      `Journaled key_stage_decided violates cross-family rule (both '${writerViolations[0]!.family}').`,
     );
   }
   const expectedDecision = decideKeyStage(record.keyWriterA.status, record.keyWriterB.status);
@@ -1013,7 +1032,7 @@ async function runOneKeyWriter(
   });
   return {
     role,
-    family: params.lock.roles[role].family,
+    family: requireSlotConfig(params.lock, role).family,
     provider: checked.provider,
     model: checked.model,
     briefId: brief.briefId,
@@ -1400,7 +1419,7 @@ export async function resolveOracleDisagreementsWithArbiter(
   params: ResolveOracleDisagreementsParams,
 ): Promise<ResolveOracleDisagreementsResult> {
   assertThirdFamilyKeyArbiter(params.lock);
-  const arbiterFamily = params.lock.roles.arbiter!.family;
+  const arbiterFamily = requireSlotConfig(params.lock, "key_arbiter").family;
   const expectedIds = params.disagreements.map((d) => d.id);
   const arbInstructionsBase = buildOracleDisagreementArbitrationInstructions({
     entryPoint: params.entryPoint,
@@ -1439,6 +1458,7 @@ export async function resolveOracleDisagreementsWithArbiter(
     repoRoot: params.repoRoot,
     workRoot: params.workRoot,
     role: "arbiter",
+    slot: "key_arbiter",
     commitSha: params.baseSha,
     baseSha: params.baseSha,
     brief: {
@@ -1844,6 +1864,7 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
       repoRoot: params.repoRoot,
       workRoot: params.workRoot,
       role: "arbiter",
+      slot: "key_arbiter",
       commitSha: params.baseSha,
       baseSha: params.baseSha,
       brief: {
@@ -3597,7 +3618,7 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
             reviewOutput: activeReviewOutput,
             attempt: pendingAttempt.attempt,
             clientRequestId: pendingAttempt.clientRequestId,
-            timeoutMs: params.timeoutMs ?? params.lock.roles.builder.timeoutMs,
+            timeoutMs: params.timeoutMs ?? requireSlotConfig(params.lock, "builder").timeoutMs,
             waitPollTimeoutMs: params.waitPollTimeoutMs,
             ...(generalRuleInstruction ? { generalRuleInstruction } : {}),
           });

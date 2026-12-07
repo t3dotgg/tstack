@@ -11,7 +11,8 @@ import {
   type FakeThreadRecord,
 } from "../fake_t3.ts";
 import { captureRequestVerbatim, parseJournalFile, replayJournal, resolveRunPaths } from "../journal.ts";
-import { loadLockFile, type LockFile, type RoleName } from "../lock.ts";
+import type { SlotName } from "../graph.ts";
+import { loadLockFile, type LockFile, requireSlotConfig, type RoleLockConfig, type RoleName } from "../lock.ts";
 import { computeOracleDisagreementId, type ReviewerFinding, type ReviewerOutput } from "../schemas.ts";
 import {
   runKeyStage,
@@ -157,11 +158,14 @@ export const pythonShellCmd = (scriptPath: string) =>
     ? `python3 ${scriptPath}`
     : `python3 '${scriptPath.replaceAll("'", "'\"'\"'")}'`;
 
-export const lockWithRole = <K extends keyof LockFile["roles"]>(
-  lock: LockFile,
-  role: K,
-  value: LockFile["roles"][K],
-): LockFile => ({ ...lock, roles: { ...lock.roles, [role]: value } });
+export function lockWithRole(lock: LockFile, role: RoleName | SlotName, value: RoleLockConfig): LockFile {
+  if (lock.version === 1) {
+    const key = role === "key_arbiter" || role === "review_arbiter" ? "arbiter" : role;
+    return { ...lock, roles: { ...lock.roles, [key]: value } } as LockFile;
+  }
+  const key = role === "arbiter" ? "review_arbiter" : role;
+  return { ...lock, roles: { ...lock.roles, [key]: value } } as LockFile;
+}
 
 export function createDeferred<T = void>() {
   let resolve!: (value: T) => void;
@@ -287,11 +291,14 @@ function buildHarness(
     journal: () => parseJournalFile(env.runPaths.journalPath),
     checker: (role: string) => Object.values(replay().checkers).find((c) => c.role === role)!,
     project: (substr: string) => fake.createdProjects.find((p) => p.title.includes(substr))!,
-    roleLaunch: (role: RoleName, suffix: string) => ({
-      clientRequestId: cid(`${suffix}:${env.repo.baseSha}`),
-      provider: lock.roles[role].provider,
-      model: lock.roles[role].model,
-    }),
+    roleLaunch: (role: RoleName, suffix: string) => {
+      const cfg = requireSlotConfig(lock, role === "arbiter" ? "review_arbiter" : role);
+      return {
+        clientRequestId: cid(`${suffix}:${env.repo.baseSha}`),
+        provider: cfg.provider,
+        model: cfg.model,
+      };
+    },
     disagreementId: (input: unknown, expectedA: unknown, expectedB: unknown, layer = "unit", rule = "R1") =>
       computeOracleDisagreementId({
         modelA: lock.roles.key_writer_a.model,

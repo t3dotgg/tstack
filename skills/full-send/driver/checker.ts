@@ -23,7 +23,8 @@ import {
   replayJournalIfPresent,
 } from "./journal.ts";
 import { type StopOutcome, TO_STOP_OUTCOME } from "./stop.ts";
-import { type LockFile, softCapMs } from "./lock.ts";
+import type { SlotName } from "./graph.ts";
+import { getSlotConfig, type LockFile, softCapMs } from "./lock.ts";
 import {
   type CheckerOutputByRole,
   type CheckerRole,
@@ -317,6 +318,8 @@ export interface RunCheckerParams<R extends CheckerRole = CheckerRole, Out = Che
   readonly repoRoot: string;
   readonly workRoot?: string;
   readonly role: R;
+  /** Lock slot used to look up model assignment (e.g. "key_arbiter" vs "review_arbiter" while keeping role="arbiter"). */
+  readonly slot?: SlotName;
   readonly commitSha: string;
   readonly baseSha?: string;
   readonly brief: CheckerBriefRef;
@@ -2249,7 +2252,8 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
     throw new Error(`Invalid baseSha '${params.baseSha}' (expected 40-hex SHA).`);
   }
 
-  const roleConfig = lock.roles[role];
+  const effectiveSlot: SlotName = params.slot ?? (role === "arbiter" ? "review_arbiter" : role);
+  const roleConfig = getSlotConfig(lock, effectiveSlot);
   if (!roleConfig) {
     throw new Error(`Lock file is missing configuration for checker role '${role}'.`);
   }

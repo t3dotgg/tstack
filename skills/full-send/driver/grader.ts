@@ -5,7 +5,6 @@ import { homedir } from "node:os";
 import { basename, dirname, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createIsolatedCheckout } from "./checker.ts";
-import type { ModelFamily } from "./lock.ts";
 import {
   formatRunnerCommandForKeytool,
   FULL_SHA_RE,
@@ -18,7 +17,7 @@ import {
 
 export interface OracleSpec {
   readonly id: string;
-  readonly family: ModelFamily;
+  readonly family: string;
   readonly provider: string;
   readonly model: string;
   readonly oracleSha256: string;

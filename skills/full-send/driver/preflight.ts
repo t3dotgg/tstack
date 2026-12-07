@@ -1,12 +1,12 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { GRAPH_SLOTS, type SlotName } from "./graph.ts";
 import {
   defaultLockPath,
+  getSlotConfig,
   type LockFile,
-  type ModelFamily,
   readLockFileRaw,
   REQUIRED_ROLES,
-  type RoleName,
   validateLockCapabilities,
   validateLockFile,
 } from "./lock.ts";
@@ -35,7 +35,7 @@ export interface TokenExpiryCheck {
 export interface PreflightRoleSummary {
   readonly provider: string;
   readonly model: string;
-  readonly family: ModelFamily;
+  readonly family: string;
 }
 
 export interface PreflightResult {
@@ -50,7 +50,7 @@ export interface PreflightResult {
   readonly tokenRemainingMs?: number;
   readonly warnings: ReadonlyArray<string>;
   readonly errors: ReadonlyArray<string>;
-  readonly roles?: Readonly<Record<RoleName, PreflightRoleSummary>>;
+  readonly roles?: Readonly<Record<string, PreflightRoleSummary>>;
   readonly lock?: LockFile;
   readonly capabilities?: OrchestratorCapabilities;
 }
@@ -96,10 +96,18 @@ export function checkTokenExpiry(
   return { ok: true, expiresAt, remainingMs };
 }
 
-function summarizeRoles(lock: LockFile): Record<RoleName, PreflightRoleSummary> {
-  const out = {} as Record<RoleName, PreflightRoleSummary>;
+export function summarizeRoles(lock: LockFile): Record<string, PreflightRoleSummary> {
+  const out: Record<string, PreflightRoleSummary> = {};
+  if (lock.version === 2) {
+    for (const slotName of GRAPH_SLOTS) {
+      const role = getSlotConfig(lock, slotName)!;
+      out[slotName] = { provider: role.provider, model: role.model, family: role.family };
+    }
+    return out;
+  }
   for (const roleName of REQUIRED_ROLES) {
-    const role = lock.roles[roleName];
+    const slotName: SlotName = roleName === "arbiter" ? "review_arbiter" : roleName;
+    const role = getSlotConfig(lock, slotName)!;
     out[roleName] = { provider: role.provider, model: role.model, family: role.family };
   }
   return out;

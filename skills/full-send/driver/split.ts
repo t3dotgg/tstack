@@ -25,7 +25,12 @@ import {
   type SplitProposalRecord,
   writeFileAtomic,
 } from "./journal.ts";
-import type { LockFile } from "./lock.ts";
+import {
+  checkLockArbiterIndependence,
+  getSlotConfig,
+  type LockFile,
+  verifySlotFamily,
+} from "./lock.ts";
 import { type ResumeInput, runGitSync, runPipeline } from "./pipeline.ts";
 import { hasPendingCappedCleanup, type PipelineContext } from "./pipeline_stages/context.ts";
 import {
@@ -228,6 +233,7 @@ async function runSplitChecker<Out>(
     journalPath: c.journalPath,
     repoRoot: c.repoRoot,
     role,
+    slot: role === "arbiter" ? "key_arbiter" : role,
     commitSha: c.baseSha,
     baseSha: c.baseSha,
     brief: {
@@ -254,8 +260,15 @@ async function runSplitChecker<Out>(
 }
 
 function assertSplitArbiterIsThirdFamily(lock: LockFile): void {
-  const { arbiter, key_writer_a: a, key_writer_b: b } = lock.roles;
-  if (arbiter.family === a.family || arbiter.family === b.family) {
+  const arbiter = getSlotConfig(lock, "key_arbiter");
+  const a = getSlotConfig(lock, "key_writer_a");
+  const b = getSlotConfig(lock, "key_writer_b");
+  if (!arbiter || !a || !b) {
+    throw new Error("Lock file must define key_arbiter (or arbiter), key_writer_a, and key_writer_b.");
+  }
+  verifySlotFamily(lock, "key_arbiter");
+  const check = checkLockArbiterIndependence(lock, "split");
+  if (!check.ok) {
     throw new Error(
       `Split arbiter family '${arbiter.family}' must differ from both key_writer_a ('${a.family}') and key_writer_b ('${b.family}').`,
     );
