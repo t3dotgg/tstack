@@ -400,7 +400,10 @@ function verifyIsolatedCheckoutDir(checkoutDir: string, commitSha: string): void
   if (actualHead !== commitSha) {
     throw new Error(`Isolated checkout HEAD mismatch: expected ${commitSha}, observed ${actualHead}.`);
   }
+  mkdirSync(join(checkoutDir, ".git", "info"), { recursive: true });
 }
+
+const EPHEMERAL_GIT_CONFIG = ["-c", "core.fsync=none", "-c", "gc.auto=0"] as const;
 
 export function createIsolatedCheckout(
   repoRoot: string,
@@ -419,14 +422,23 @@ export function createIsolatedCheckout(
   try {
     // Use Git's pack-upload protocol (`file://`) instead of raw local-path file copying so transient
     // `.git/objects/tmp_objdir-*` directories created concurrently (e.g. T3 checkpoints) never cause ENOENT.
-    // Fetching directly into a fresh `git init` repo creates zero remotes.
+    // Fetching directly into a fresh `git init --template=` repo creates zero remotes.
     const repoFileUrl = pathToFileURL(resolve(repoRoot)).href;
-    runGit(["init", "--quiet", checkoutDir]);
-    runGit(["-C", checkoutDir, "fetch", "--quiet", "--no-tags", repoFileUrl, "+refs/heads/*:refs/isolated/*"]);
-    const directCheckout = Bun.spawnSync(["git", "-C", checkoutDir, "checkout", "--quiet", "--detach", commitSha], {
-      stdout: "pipe",
-      stderr: "pipe",
-    });
+    runGit([...EPHEMERAL_GIT_CONFIG, "init", "--quiet", "--template=", checkoutDir]);
+    runGit([
+      ...EPHEMERAL_GIT_CONFIG,
+      "-C",
+      checkoutDir,
+      "fetch",
+      "--quiet",
+      "--no-tags",
+      repoFileUrl,
+      "+refs/heads/*:refs/isolated/*",
+    ]);
+    const directCheckout = Bun.spawnSync(
+      ["git", ...EPHEMERAL_GIT_CONFIG, "-C", checkoutDir, "checkout", "--quiet", "--detach", commitSha],
+      { stdout: "pipe", stderr: "pipe" },
+    );
     if (directCheckout.exitCode !== 0) {
       const verifiedSha = runGit(["-C", repoRoot, "rev-parse", "--verify", `${commitSha}^{commit}`]);
       if (verifiedSha !== commitSha) {
@@ -434,6 +446,7 @@ export function createIsolatedCheckout(
       }
       // Unreferenced/orphan commit: fetch it directly over the pack protocol.
       runGit([
+        ...EPHEMERAL_GIT_CONFIG,
         "-C",
         checkoutDir,
         "fetch",
@@ -444,7 +457,7 @@ export function createIsolatedCheckout(
         repoFileUrl,
         commitSha,
       ]);
-      runGit(["-C", checkoutDir, "checkout", "--quiet", "--detach", commitSha]);
+      runGit([...EPHEMERAL_GIT_CONFIG, "-C", checkoutDir, "checkout", "--quiet", "--detach", commitSha]);
     }
 
     verifyIsolatedCheckoutDir(checkoutDir, commitSha);
@@ -471,18 +484,28 @@ export async function createIsolatedCheckoutAsync(
 
   try {
     const repoFileUrl = pathToFileURL(resolve(repoRoot)).href;
-    await runGitAsync(["init", "--quiet", checkoutDir]);
-    await runGitAsync(["-C", checkoutDir, "fetch", "--quiet", "--no-tags", repoFileUrl, "+refs/heads/*:refs/isolated/*"]);
-    const directCheckout = Bun.spawn(["git", "-C", checkoutDir, "checkout", "--quiet", "--detach", commitSha], {
-      stdout: "pipe",
-      stderr: "pipe",
-    });
+    await runGitAsync([...EPHEMERAL_GIT_CONFIG, "init", "--quiet", "--template=", checkoutDir]);
+    await runGitAsync([
+      ...EPHEMERAL_GIT_CONFIG,
+      "-C",
+      checkoutDir,
+      "fetch",
+      "--quiet",
+      "--no-tags",
+      repoFileUrl,
+      "+refs/heads/*:refs/isolated/*",
+    ]);
+    const directCheckout = Bun.spawn(
+      ["git", ...EPHEMERAL_GIT_CONFIG, "-C", checkoutDir, "checkout", "--quiet", "--detach", commitSha],
+      { stdout: "pipe", stderr: "pipe" },
+    );
     if ((await directCheckout.exited) !== 0) {
       const verifiedSha = await runGitAsync(["-C", repoRoot, "rev-parse", "--verify", `${commitSha}^{commit}`]);
       if (verifiedSha !== commitSha) {
         throw new Error(`Commit '${commitSha}' not found in '${repoRoot}' (resolved '${verifiedSha}').`);
       }
       await runGitAsync([
+        ...EPHEMERAL_GIT_CONFIG,
         "-C",
         checkoutDir,
         "fetch",
@@ -493,7 +516,7 @@ export async function createIsolatedCheckoutAsync(
         repoFileUrl,
         commitSha,
       ]);
-      await runGitAsync(["-C", checkoutDir, "checkout", "--quiet", "--detach", commitSha]);
+      await runGitAsync([...EPHEMERAL_GIT_CONFIG, "-C", checkoutDir, "checkout", "--quiet", "--detach", commitSha]);
     }
 
     verifyIsolatedCheckoutDir(checkoutDir, commitSha);
