@@ -161,11 +161,18 @@ def git(*args: str) -> str:
     return proc.stdout.strip()
 
 
-def family(model: str) -> str:
+def _catalog_family(model: str) -> str | None:
     m = model.lower()
     for name, words in FAMILIES:
         if any(re.search(rf'(^|[^a-z]){w}', m) for w in words):
             return name
+    return None
+
+
+def family(model: str) -> str:
+    found = _catalog_family(model)
+    if found is not None:
+        return found
     die(f'unknown model family for {model!r}; name the model as the harness reports it (e.g. claude-opus-5-5, gpt-6.2-sol)')
 
 
@@ -289,20 +296,35 @@ def resolve_family(
     run_prov: Json | None = None,
     slot_hint: str | None = None,
 ) -> str:
-    if isinstance(explicit, str) and explicit.strip():
-        return explicit.strip()
+    explicit_clean = explicit.strip() if isinstance(explicit, str) and explicit.strip() else None
+    prov_by_model: str | None = None
     if run_prov:
         by_model = run_prov.get('model_to_family')
         if isinstance(by_model, dict):
             found = by_model.get(model.strip())
             if isinstance(found, str) and found.strip():
-                return found.strip()
-        if slot_hint:
-            slot_map = run_prov.get('slot_families')
-            if isinstance(slot_map, dict):
-                fams = slot_map.get(slot_hint)
-                if isinstance(fams, list) and len(fams) == 1 and isinstance(fams[0], str) and fams[0].strip():
-                    return fams[0].strip()
+                prov_by_model = found.strip()
+
+    catalog_fam = _catalog_family(model)
+    if catalog_fam is not None:
+        if explicit_clean is not None and explicit_clean.lower() != catalog_fam.lower():
+            die(f'explicit family {explicit_clean!r} disagrees with catalog family {catalog_fam!r} for model {model!r}')
+        if prov_by_model is not None and prov_by_model.lower() != catalog_fam.lower():
+            die(f'run-dir family {prov_by_model!r} disagrees with catalog family {catalog_fam!r} for model {model!r}')
+        return catalog_fam
+
+    if explicit_clean is not None:
+        if prov_by_model is not None and prov_by_model.lower() != explicit_clean.lower():
+            die(f'explicit family {explicit_clean!r} disagrees with run-dir family {prov_by_model!r} for model {model!r}')
+        return explicit_clean
+    if prov_by_model is not None:
+        return prov_by_model
+    if run_prov and slot_hint:
+        slot_map = run_prov.get('slot_families')
+        if isinstance(slot_map, dict):
+            fams = slot_map.get(slot_hint)
+            if isinstance(fams, list) and len(fams) == 1 and isinstance(fams[0], str) and fams[0].strip():
+                return fams[0].strip()
     return family(model)
 
 
@@ -320,17 +342,12 @@ def resolve_authors_and_families(
     if explicit_fams and len(explicit_fams) == len(models):
         for m, f in zip(models, explicit_fams):
             _append_unique(families, resolve_family(m, f, run_prov))
-    elif explicit_fams:
-        for f in explicit_fams:
-            _append_unique(families, f)
-        for m in models:
-            # Resolve any additional models from run_prov if present; don't die on opaque model when explicit families were provided.
-            if run_prov and m in run_prov.get('model_to_family', {}):
-                _append_unique(families, run_prov['model_to_family'][m])
     else:
         for m in models:
             _append_unique(families, resolve_family(m, None, run_prov))
-    if run_prov and not explicit_fams:
+        for f in explicit_fams:
+            _append_unique(families, f)
+    if run_prov:
         for f in run_prov.get('author_families', []):
             _append_unique(families, f)
     return models, families
