@@ -5,7 +5,8 @@
 
 import type { EventReducerTable } from "./types.ts";
 
-export const HARNESS_REDUCERS: EventReducerTable<"harness_decided" | "harness_recorded"> = {
+export const HARNESS_REDUCERS: EventReducerTable<"harness_decided" | "harness_recorded" | "harness_variants_ruled"> = {
   harness_decided() {},
   harness_recorded() {},
+  harness_variants_ruled() {},
 };

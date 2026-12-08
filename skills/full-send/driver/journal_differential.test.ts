@@ -970,6 +970,13 @@ describe("Step 2: codec, typed journal events, and split reducer", () => {
         transitionId: `${runId}:harness:1`,
         payload: { attempt: 1, headSha: head2, baseSha, status: "passed", diffCount: 0, maskedCount: 0, signatures: [] },
       });
+      append(jp, {
+        runId,
+        type: "harness_variants_ruled",
+        stage: "harness",
+        transitionId: `${runId}:harness:ruled`,
+        payload: { headSha: head2, baseSha, rulings: [{ key: "k", signature: "add -> stderr", base: "a", candidate: "b", allow: false, reason: "not requested" }] },
+      });
       const parsedWithFixE = parseJournalFile(jp);
       expect(new Set(parsedWithFixE.entries.map((e) => e.type)).size).toBe(JOURNAL_EVENT_TYPES.length);
       expect(parsed.entries.length).toBe(expectedFixture.eventCount);

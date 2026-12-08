@@ -421,7 +421,7 @@ function decideKeyStage(
   return "key_writer_disagreement";
 }
 
-function assertThirdFamilyKeyArbiter(lock: LockFile): void {
+export function assertThirdFamilyKeyArbiter(lock: LockFile): void {
   const arbiter = lock.roles.arbiter;
   const writerA = lock.roles.key_writer_a;
   const writerB = lock.roles.key_writer_b;
