@@ -22,12 +22,15 @@ const EXPECTED_DRIVER_TOOLS: ReadonlyArray<string> = [
   "t3_project_create",
   "t3_project_delete",
   "t3_project_list",
+  "t3_report_route_health",
+  "t3_resolve_models",
   "t3_thread_interrupt",
   "t3_thread_launch",
   "t3_thread_list",
   "t3_thread_read",
   "t3_thread_send",
   "t3_thread_wait",
+  "t3_validate_assignment",
 ];
 
 function jsonKind(v: unknown): string {

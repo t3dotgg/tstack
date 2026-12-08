@@ -10,13 +10,18 @@ import { type DriverOptions, openMcpClient } from "./driver.ts";
 import type { Grader } from "./grader.ts";
 import { GhIssueFiler } from "./issue.ts";
 import {
-  acquireRunLock, appendJournalEvent, type JournalEventPayloadMap, type JournalEventType,
-  type JournalStage, type LockedKeySpecRecord, PipelineInvariantError, repairJournalTail,
+  acquireRunLock, appendJournalEvent, effectiveAssignment, effectiveLockForState, effectiveThread,
+  isDynamicLock, type JournalEventPayloadMap, type JournalEventType,
+  type JournalStage, type LockedKeySpecRecord, nonFinishedSlotsForState, PipelineInvariantError, repairJournalTail,
   replayJournal, type ReplayedRunState, resolveRunPaths, resolveStateDir, type RunStoppedPayload, sha256Bytes,
-  type SweepConfigRecord, writeFileAtomic, writeWorkerMeta,
+  slotHistory, type SweepConfigRecord, writeFileAtomic, writeWorkerMeta,
 } from "./journal.ts";
 import type { BuildCompletedPayload, FixableStage, FixTurnRole, ProofRecordedPayload, SweepRecordedPayload } from "./journal_events.ts";
 import { DEFAULT_REVIEWER_MAX_ROUNDS, defaultLockPath, type LockFile, matchesPinnedLockDigest, readLockFileRaw, type RoleLockConfig } from "./lock.ts";
+import {
+  bindWriteAttempt, executeWithSlotFailover, prepareIsolatedWriteAttempt, promoteWriteAttemptCas,
+  reconcilePendingWriteAttempts, removeWorktreeBestEffort, validateAndReassignSlots, verifyWriteAttempt,
+} from "./routing.ts";
 import { ciMergeStage, reportStage } from "./pipeline_stages/ci_merge.ts";
 import {
   certifiedReviewBaseSha, CheckpointCrashError, type DurableFixParams, hasPendingCappedCleanup,
@@ -98,6 +103,7 @@ export class BuilderInvalidOutputError extends Error {
 export interface BuildContext {
   readonly runId: string;
   readonly runDir: string;
+  readonly journalPath?: string;
   readonly repoRoot: string;
   readonly baseSha: string;
   readonly baseBranch: string;
@@ -127,6 +133,8 @@ export type BuildRunner = (ctx: BuildContext) => Promise<BuildOutput> | BuildOut
 
 export interface PipelineFixContext {
   readonly runId: string;
+  readonly runDir?: string;
+  readonly journalPath?: string;
   readonly stage: FixableStage;
   readonly attempt: number;
   readonly repoRoot: string;
@@ -389,6 +397,8 @@ export interface PipelineOptions extends DriverOptions {
   readonly oracleCrossCheckSeeds?: number;
   /** Blind differential harness against base (harness.ts); unset reads FULLSEND_DIFFERENTIAL_HARNESS=1. */
   readonly differentialHarness?: boolean;
+  /** Enable dynamic model routing (Lock v2 via `t3_resolve_models`); unset reads FULLSEND_DYNAMIC_ROUTING=1. */
+  readonly dynamicRouting?: boolean;
 }
 
 export const BUILD_OUTPUT_SCHEMA: Record<string, unknown> = {
@@ -539,6 +549,7 @@ function deriveBuilderGitFacts(params: {
   readonly baseBranch: string;
   readonly priorHeadSha?: string;
   readonly expectedBranch?: string;
+  readonly detachedFallbackBranch?: string;
 }): { readonly ok: true; readonly headSha: string; readonly branch: string } | { readonly ok: false; readonly errors: string[] } {
   const errors: string[] = [];
   const headRes = runGitSync(["rev-parse", "--verify", "HEAD^{commit}"], params.repoRoot);
@@ -552,9 +563,18 @@ function deriveBuilderGitFacts(params: {
   const rawBranch = branchRes.exitCode === 0 ? branchRes.stdout.trim() : "";
   let branch = "";
   if (!rawBranch || rawBranch === "HEAD") {
-    errors.push(
-      `Working tree '${params.repoRoot}' is on a detached HEAD; checkout a dedicated feature branch before submitting.`,
-    );
+    if (params.detachedFallbackBranch) {
+      try {
+        const remoteDefault = detectRemoteDefaultBranch(params.repoRoot);
+        branch = assertValidFeatureBranch(params.detachedFallbackBranch, params.baseBranch, remoteDefault);
+      } catch (err) {
+        errors.push(err instanceof Error ? err.message : String(err));
+      }
+    } else {
+      errors.push(
+        `Working tree '${params.repoRoot}' is on a detached HEAD; checkout a dedicated feature branch before submitting.`,
+      );
+    }
   } else {
     try {
       const remoteDefault = detectRemoteDefaultBranch(params.repoRoot);
@@ -615,6 +635,7 @@ export function validateBuilderTurnSubmission(params: {
   readonly baseBranch: string;
   readonly priorHeadSha?: string;
   readonly expectedBranch?: string;
+  readonly detachedFallbackBranch?: string;
 }):
   | {
       readonly ok: true;
@@ -656,6 +677,7 @@ export function validateBuilderTurnSubmission(params: {
     baseBranch: params.baseBranch,
     priorHeadSha: params.priorHeadSha,
     expectedBranch: params.expectedBranch,
+    ...(params.detachedFallbackBranch ? { detachedFallbackBranch: params.detachedFallbackBranch } : {}),
   });
   if (!gitFacts.ok) {
     errors.push(...gitFacts.errors);
@@ -709,12 +731,13 @@ async function executeBuilderTurnWithRecovery(ctx: BuildContext | PipelineFixCon
   readonly baseClientRequestId: string;
   readonly outputSchema: Record<string, unknown>;
   readonly initial: BuilderTurnTarget;
-  readonly buildMessage: (retryDefect?: string) => string;
+  readonly buildMessage: (retryDefect?: string, opts?: { readonly rehydrated?: boolean; readonly worktreePath?: string }) => string;
   readonly retryTitle: string;
   readonly resume: Partial<BuilderProgressUpdate>;
   readonly onProgress?: (update: BuilderProgressUpdate) => void;
   /** The role that launches fresh threads and bounds the wait; the builder unless a fix runs on fix_builder. */
   readonly role?: RoleLockConfig;
+  readonly slot?: "builder" | "fix_builder";
 }): Promise<{
   readonly headSha: string;
   readonly branch: string;
@@ -723,6 +746,296 @@ async function executeBuilderTurnWithRecovery(ctx: BuildContext | PipelineFixCon
   readonly threadId: string;
   readonly threadRunId?: string;
 }> {
+  const slot: "builder" | "fix_builder" = params.slot ?? "builder";
+  const journalPath = ctx.journalPath ?? (ctx.runDir ? join(ctx.runDir, "journal.jsonl") : undefined);
+
+  // Dynamic Lock v2 isolated write attempt protocol with validated dispatch, failover,
+  // fresh-thread rehydration on reassignment, Turn Verification Gate, and atomic CAS promotion.
+  if (isDynamicLock(ctx.lock) && ctx.runDir && journalPath) {
+    const runDir = ctx.runDir;
+    let currentAttemptId: string | undefined;
+    const baseHeadSha = params.priorHeadSha ?? ctx.baseSha;
+    const fallbackBranch = params.expectedBranch ?? `feat/${ctx.runId}`;
+
+    return executeWithSlotFailover({
+      runId: ctx.runId,
+      stage: params.stage,
+      journalPath,
+      client: ctx.client,
+      baseLock: ctx.lock,
+      slot,
+      clientRequestId: params.baseClientRequestId,
+      attemptIdForQuarantine: () => currentAttemptId,
+      run: async ({ role, epoch, reassigned }) => {
+        const attemptId = `${params.baseClientRequestId}:e${epoch}`;
+        currentAttemptId = attemptId;
+        const attemptCid = epoch > 0 ? `${params.baseClientRequestId}:e${epoch}` : params.baseClientRequestId;
+        const resolvedRoute = "resolvedRoute" in role ? role.resolvedRoute : undefined;
+
+        const existingState = replayJournal(journalPath).state;
+        const existingAttempt = existingState.routing?.attempts[attemptId];
+        if (existingAttempt?.status === "accepted" && existingAttempt.candidateHeadSha && existingAttempt.branch) {
+          return {
+            headSha: existingAttempt.candidateHeadSha,
+            branch: existingAttempt.branch,
+            claims: [],
+            threadId: existingAttempt.threadId ?? "",
+            threadRunId: existingAttempt.threadRunId,
+          };
+        }
+        if (existingAttempt?.status === "verified" && existingAttempt.candidateHeadSha && existingAttempt.branch) {
+          promoteWriteAttemptCas({
+            runId: ctx.runId,
+            stage: params.stage,
+            journalPath,
+            repoRoot: ctx.repoRoot,
+            attemptId,
+            slot,
+            epoch,
+            clientRequestId: attemptCid,
+            threadId: existingAttempt.threadId,
+            baseHeadSha: existingAttempt.baseHeadSha,
+            candidateHeadSha: existingAttempt.candidateHeadSha,
+            acceptedRef: existingAttempt.acceptedRef,
+            branch: existingAttempt.branch,
+            worktreePath: existingAttempt.worktreePath,
+            provider: existingAttempt.provider,
+            model: existingAttempt.model,
+            family: existingAttempt.family,
+            canonicalModel: existingAttempt.canonicalModel,
+            resolvedRoute: existingAttempt.resolvedRoute,
+            allowCreateRef: !params.expectedBranch,
+          });
+          return {
+            headSha: existingAttempt.candidateHeadSha,
+            branch: existingAttempt.branch,
+            claims: [],
+            threadId: existingAttempt.threadId ?? "",
+            threadRunId: existingAttempt.threadRunId,
+          };
+        }
+
+        const activeSlotThread = effectiveThread(existingState, slot, ctx.lock);
+        const needsRehydration = reassigned || (!activeSlotThread && "threadId" in params.initial);
+        const prepared =
+          existingAttempt && existingAttempt.worktreePath && existsSync(existingAttempt.worktreePath)
+            ? {
+                attemptId,
+                worktreePath: existingAttempt.worktreePath,
+                acceptedRef: existingAttempt.acceptedRef,
+              }
+            : prepareIsolatedWriteAttempt({
+                runId: ctx.runId,
+                runDir,
+                stage: params.stage,
+                journalPath,
+                repoRoot: ctx.repoRoot,
+                attemptId,
+                slot,
+                epoch,
+                clientRequestId: attemptCid,
+                baseHeadSha,
+                branch: fallbackBranch,
+                role,
+                rehydrated: needsRehydration,
+              });
+
+        const worktreePath = prepared.worktreePath;
+        const effectiveInitialTarget: BuilderTurnTarget = (() => {
+          if (!needsRehydration && "threadId" in params.initial && activeSlotThread?.threadId === params.initial.threadId) {
+            return params.initial;
+          }
+          if (ctx.projectId && ctx.capabilities) {
+            return {
+              launchTitle: `${params.retryTitle.replace(/-retry$/u, "")}-e${epoch}`,
+              projectId: ctx.projectId,
+              capabilities: ctx.capabilities,
+              noThreadError: `t3_thread_launch for ${slot} (${params.waitStage}) returned no threadId.`,
+            };
+          }
+          return params.initial;
+        })();
+
+        const startTurn = async (target: BuilderTurnTarget, clientRequestId: string, message: string): Promise<AgentTurnRef> => {
+          if ("threadId" in target) {
+            const sent = await createT3Port(ctx.client).sendThread({
+              threadId: target.threadId,
+              mode: "queue",
+              clientRequestId,
+              outputSchema: params.outputSchema,
+              message,
+              ...(resolvedRoute !== undefined ? { resolvedRoute } : {}),
+            });
+            bindWriteAttempt({
+              runId: ctx.runId,
+              stage: params.stage,
+              journalPath,
+              attemptId,
+              slot,
+              epoch,
+              clientRequestId,
+              threadId: target.threadId,
+              threadRunId: sent.runId,
+              worktreePath,
+            });
+            return { threadId: target.threadId, threadRunId: sent.runId };
+          }
+          const launched = await launchGuardedThread(ctx.client, target.capabilities, {
+            title: target.launchTitle,
+            projectId: target.projectId,
+            modelSelection: role,
+            ...(resolvedRoute !== undefined ? { resolvedRoute } : {}),
+            clientRequestId,
+            runtimeMode: ctx.runtimeMode ?? "full-access",
+            workspaceStrategy: { type: "existing_worktree", worktreePath },
+            outputSchema: params.outputSchema,
+            message,
+          });
+          if (!launched.threadId) throw new Error(target.noThreadError);
+          bindWriteAttempt({
+            runId: ctx.runId,
+            stage: params.stage,
+            journalPath,
+            attemptId,
+            slot,
+            epoch,
+            clientRequestId,
+            threadId: launched.threadId,
+            threadRunId: launched.runId,
+            worktreePath,
+          });
+          return { threadId: launched.threadId, threadRunId: launched.runId };
+        };
+
+        try {
+          const resumeForEpoch =
+            reassigned || (existingAttempt?.epoch !== undefined && existingAttempt.epoch !== epoch)
+              ? {}
+              : {
+                  ...params.resume,
+                  ...(existingAttempt?.threadId && !params.resume.threadId
+                    ? { threadId: existingAttempt.threadId, threadRunId: existingAttempt.threadRunId }
+                    : {}),
+                };
+          const result = await runAgentTurn({
+            client: ctx.client,
+            stage: params.waitStage,
+            wait: () => ({
+              failFastOnIdleMissingOutput: true,
+              timeoutMs: role.timeoutMs,
+              ...(ctx.waitPollTimeoutMs !== undefined ? { pollCapMs: ctx.waitPollTimeoutMs } : {}),
+              stage: params.waitStage,
+            }),
+            idleNoOutputDefect: "Builder turn completed without submitting required structured output via t3_submit_output.",
+            dispatch: () =>
+              startTurn(
+                effectiveInitialTarget,
+                attemptCid,
+                params.buildMessage(undefined, { rehydrated: needsRehydration, worktreePath }),
+              ),
+            validate: (waited) => {
+              const checked = validateBuilderTurnSubmission({
+                waited,
+                label: params.label,
+                repoRoot: worktreePath,
+                baseSha: ctx.baseSha,
+                baseBranch: params.baseBranch,
+                priorHeadSha: params.priorHeadSha,
+                expectedBranch: params.expectedBranch,
+                detachedFallbackBranch: fallbackBranch,
+              });
+              return checked.ok ? { ok: true, value: checked } : checked;
+            },
+            recovery: {
+              repair: ({ threadId }, defect) =>
+                startTurn(
+                  { threadId },
+                  `${attemptCid}:repair`,
+                  buildBuilderRepairPrompt({ stageLabel: params.waitStage, defect }),
+                ),
+              retry: ({ threadId }, defect) =>
+                startTurn(
+                  ctx.projectId && ctx.capabilities
+                    ? {
+                        launchTitle: `${params.retryTitle}-e${epoch}`,
+                        projectId: ctx.projectId,
+                        capabilities: ctx.capabilities,
+                        noThreadError: `t3_thread_launch for builder retry (${params.waitStage}) returned no threadId.`,
+                      }
+                    : { threadId },
+                  `${attemptCid}:retry`,
+                  params.buildMessage(defect, { rehydrated: true, worktreePath }),
+                ),
+              exhausted: ({ threadId, firstThreadId, lastError, firstError }) =>
+                new BuilderInvalidOutputError({
+                  stage: params.stage,
+                  threadId,
+                  firstThreadId,
+                  lastError,
+                  ...(firstError ? { firstError } : {}),
+                  question: `Builder failed to produce valid committed output in stage '${params.waitStage}' after a same-thread repair turn and one fresh retry (${lastError}). Inspect thread ${threadId} (initial thread ${firstThreadId}) and resume with \`fullsend resume ${ctx.runId}\`.`,
+                }),
+            },
+            resume: resumeForEpoch,
+            onProgress: params.onProgress,
+          });
+
+          const finalBranch = result.value.branch;
+          const finalAcceptedRef = finalBranch.startsWith("refs/") ? finalBranch : `refs/heads/${finalBranch}`;
+          await verifyWriteAttempt({
+            runId: ctx.runId,
+            stage: params.stage,
+            journalPath,
+            repoRoot: ctx.repoRoot,
+            worktreePath,
+            attemptId,
+            slot,
+            epoch,
+            clientRequestId: attemptCid,
+            threadId: result.threadId,
+            threadRunId: result.threadRunId,
+            baseHeadSha,
+            candidateHeadSha: result.value.headSha,
+            acceptedRef: finalAcceptedRef,
+            branch: finalBranch,
+            role,
+            client: ctx.client,
+            capabilities: ctx.capabilities,
+          });
+
+          const v2Role = "canonicalModel" in role ? role : undefined;
+          promoteWriteAttemptCas({
+            runId: ctx.runId,
+            stage: params.stage,
+            journalPath,
+            repoRoot: ctx.repoRoot,
+            attemptId,
+            slot,
+            epoch,
+            clientRequestId: attemptCid,
+            threadId: result.threadId,
+            baseHeadSha,
+            candidateHeadSha: result.value.headSha,
+            acceptedRef: finalAcceptedRef,
+            branch: finalBranch,
+            worktreePath,
+            provider: role.provider,
+            model: role.model,
+            family: role.family,
+            canonicalModel: v2Role?.canonicalModel,
+            resolvedRoute,
+            allowCreateRef: !params.expectedBranch,
+          });
+
+          return { ...result.value, threadId: result.threadId, threadRunId: result.threadRunId };
+        } catch (err) {
+          removeWorktreeBestEffort(ctx.repoRoot, worktreePath);
+          throw err;
+        }
+      },
+    });
+  }
+
   const role = params.role ?? ctx.lock.roles.builder;
   const startTurn = async (target: BuilderTurnTarget, clientRequestId: string, message: string): Promise<AgentTurnRef> => {
     if ("threadId" in target) {
@@ -871,6 +1184,7 @@ export async function runDefaultT3Build(ctx: BuildContext): Promise<BuildOutput>
     stage: "build",
     waitStage: "build",
     label: "builder",
+    slot: "builder",
     baseBranch: ctx.baseBranch,
     baseClientRequestId,
     outputSchema: BUILD_OUTPUT_SCHEMA,
@@ -907,7 +1221,8 @@ export async function runDefaultT3Fix(ctx: PipelineFixContext): Promise<Pipeline
   const fixBuilder = ctx.fixBuilder;
   // A fix_builder turn never reuses the builder's thread: it resumes its own recorded thread or launches a fresh one.
   const initialThreadId = fixBuilder ? ctx.existingThreadId : (ctx.existingThreadId ?? ctx.builderThreadId);
-  if (!initialThreadId && !fixBuilder) {
+  const canLaunchFreshBuilderFix = isDynamicLock(ctx.lock) && Boolean(ctx.projectId && ctx.capabilities);
+  if (!initialThreadId && !fixBuilder && !canLaunchFreshBuilderFix) {
     throw new Error(`Cannot run default T3 fix for stage '${ctx.stage}' without builderThreadId.`);
   }
   if (fixBuilder && !initialThreadId && (!ctx.projectId || !ctx.capabilities)) {
@@ -918,7 +1233,10 @@ export async function runDefaultT3Fix(ctx: PipelineFixContext): Promise<Pipeline
   const baseClientRequestId =
     ctx.resumedCycle && ctx.resumedCycle > 0 ? `${rawBaseCid}:resumed-${ctx.resumedCycle}` : rawBaseCid;
 
-  const buildFixPrompt = (extraRetryDefect?: string): string => {
+  const buildFixPrompt = (
+    extraRetryDefect?: string,
+    turnOpts?: { readonly rehydrated?: boolean; readonly worktreePath?: string },
+  ): string => {
     const lines = [
       `## Fix Required (${ctx.stage}, attempt ${ctx.attempt})`,
       "",
@@ -926,7 +1244,7 @@ export async function runDefaultT3Fix(ctx: PipelineFixContext): Promise<Pipeline
       "",
       ctx.feedback,
     ];
-    if (fixBuilder) {
+    if (fixBuilder || turnOpts?.rehydrated) {
       lines.splice(1, 0, ...buildFreshFixThreadContext(ctx));
     }
     if (ctx.lockedKeySpec) {
@@ -983,7 +1301,7 @@ export async function runDefaultT3Fix(ctx: PipelineFixContext): Promise<Pipeline
           capabilities: ctx.capabilities!,
           noThreadError: `t3_thread_launch for fix_builder (${ctx.stage} round ${ctx.attempt}) returned no threadId.`,
         },
-    ...(fixBuilder ? { role: fixBuilder } : {}),
+    ...(fixBuilder ? { role: fixBuilder, slot: "fix_builder" as const } : { slot: "builder" as const }),
     buildMessage: buildFixPrompt,
     retryTitle: `fullsend-fix-${ctx.runId}-${ctx.stage}-${ctx.attempt}-retry`,
     resume: {
@@ -1432,6 +1750,10 @@ export class ShellGateRecorder implements GateRecorder {
         const oracleB = ctx.state.keyStage.keyWriterB.oracleCommand;
         if (!oracleA?.trim() || !oracleB?.trim()) throw new Error("Cannot record gate answer-key (oracle-grade): missing key-writer oracle commands.");
         akArgs.push("--oracle-a", oracleA, "--model-a", ctx.state.keyStage.keyWriterA.model, "--oracle-b", oracleB, "--model-b", ctx.state.keyStage.keyWriterB.model);
+        if (isDynamicLock(ctx.lock)) {
+          akArgs.push("--family-a", ctx.state.keyStage.keyWriterA.family, "--family-b", ctx.state.keyStage.keyWriterB.family);
+          if (ctx.runDir) akArgs.push("--run-dir", ctx.runDir);
+        }
       } else {
         if (!baseRunnerCommand?.trim()) throw new Error("Cannot record gate answer-key (old-code-grade): missing --grade-base-runner.");
         akArgs.push("--base-runner", baseRunnerCommand.trim(), "--base-ref", ctx.baseSha);
@@ -1479,21 +1801,58 @@ export class ShellGateRecorder implements GateRecorder {
       throw new Error(`Cannot record automatic gate sweep receipt on ${ctx.headSha}: status is '${latestSweep?.status ?? "missing"}' (pass --sweep-dir and --sweep-new-cmd for required sweeps).`);
     }
 
+    // Collect author provenance across builder + fix_builder (current + accepted history).
+    const builderCfg = effectiveAssignment(ctx.state, "builder", ctx.lock) ?? ctx.lock.roles.builder;
+    const fixBuilderCfg = effectiveAssignment(ctx.state, "fix_builder", ctx.lock);
+    const judgeCfg = effectiveAssignment(ctx.state, "integrity_judge", ctx.lock) ?? ctx.lock.roles.integrity_judge;
+    const reviewerCfg = effectiveAssignment(ctx.state, "reviewer", ctx.lock) ?? ctx.lock.roles.reviewer;
+    const builderHist = slotHistory(ctx.state, "builder");
+    const fixBuilderHist = slotHistory(ctx.state, "fix_builder");
+    const authorModels: string[] = [];
+    const authorFamilies: string[] = [];
+    const pushAuthor = (m?: string, f?: string): void => {
+      if (m && !authorModels.includes(m)) authorModels.push(m);
+      if (f && !authorFamilies.includes(f)) authorFamilies.push(f);
+    };
+    pushAuthor(builderCfg.model, builderCfg.family);
+    for (const att of [...builderHist.attempts, ...fixBuilderHist.attempts]) {
+      pushAuthor(att.model, att.family);
+    }
+    for (const f of [...builderHist.families, ...fixBuilderHist.families]) {
+      pushAuthor(undefined, f);
+    }
+    if (fixBuilderCfg && fixBuilderHist.attempts.length > 0) {
+      pushAuthor(fixBuilderCfg.model, fixBuilderCfg.family);
+    }
+    const authorModelArgs = authorModels.flatMap((m) => ["--author-model", m]);
+    const authorFamilyArgs = isDynamicLock(ctx.lock)
+      ? authorFamilies.flatMap((f) => ["--author-family", f])
+      : [];
+
     // 4. integrity
     const latestIntegrity = ctx.state.integrityRuns.filter((i) => i.headSha === ctx.headSha).at(-1);
     if (!latestIntegrity || (latestIntegrity.status !== "clean" && latestIntegrity.status !== "passed")) {
       throw new Error(`Cannot record gate integrity receipt: no clean/passed integrity run on ${ctx.headSha}.`);
     }
-    const integrityArgs = ["record", "integrity", "--base", ctx.baseBranch, "--author-model", ctx.lock.roles.builder.model, ...prArgs];
+    const integrityArgs = [
+      "record", "integrity", "--base", ctx.baseBranch, ...authorModelArgs, ...authorFamilyArgs,
+      ...(isDynamicLock(ctx.lock) && ctx.runDir ? ["--run-dir", ctx.runDir] : []),
+      ...prArgs,
+    ];
     let integrityStdin: string | undefined;
     if (latestIntegrity.flags.length > 0) {
       integrityStdin = latestIntegrity.rulings.map((r) => `${r.flagId} ${r.ruling} ${r.reason}`).join("\n") + "\n";
-      integrityArgs.push("--judge-model", latestIntegrity.judgeModel ?? ctx.lock.roles.integrity_judge.model, "--rulings", "-");
+      integrityArgs.push(
+        "--judge-model", latestIntegrity.judgeModel ?? judgeCfg.model,
+        ...(isDynamicLock(ctx.lock) ? ["--checker-family", judgeCfg.family] : []),
+        "--rulings", "-",
+      );
     }
 
     // 5. review
     const reviewArgs = [
-      "record", "review", "--model", ctx.lock.roles.reviewer.model, "--author-model", ctx.lock.roles.builder.model,
+      "record", "review", "--model", reviewerCfg.model, ...authorModelArgs, ...authorFamilyArgs,
+      ...(isDynamicLock(ctx.lock) ? ["--checker-family", reviewerCfg.family] : []),
       "--verdict", "APPROVE", "--rounds", String(approved.round), "--reviewed-base", approvedBaseSha, "--reviewed-head", ctx.headSha,
       ...(ctx.runDir ? ["--run-dir", ctx.runDir] : []), ...prArgs,
     ];
@@ -1931,13 +2290,24 @@ function buildPipelineContext(params: {
     const currentState = state();
     syncResumeTokenMetadata(activeTokenClaims, currentState, opts.nowMs ?? Date.now(), warnWindowMs, append, stage);
     if (!cachedPreflight) {
-      const effectiveLockPath = existsSync(runPaths.lockSnapshotPath) ? runPaths.lockSnapshotPath : (currentState.lockPath ?? cliLockPath);
+      const snapshotOnDisk = existsSync(runPaths.lockSnapshotPath);
+      const effectiveLockPath = snapshotOnDisk ? runPaths.lockSnapshotPath : (currentState.lockPath ?? cliLockPath);
+      let isV2LockOnDisk = false;
+      try {
+        const peek = readLockFileRaw(effectiveLockPath);
+        isV2LockOnDisk = isRecord(peek.parsed) && peek.parsed.version === 2;
+      } catch {
+        isV2LockOnDisk = false;
+      }
       const pf = await runPreflight({
         lockPath: effectiveLockPath, stateDir, t3Home: driverOpts.t3Home, mcpUrl: driverOpts.mcpUrl, token: driverOpts.token,
         tokenClaims: activeTokenClaims ?? driverOpts.tokenClaims, client: activeClient, env, nowMs: opts.nowMs,
         tokenWarnWindowMs: warnWindowMs, fetchImpl: opts.fetchImpl,
+        fromRunSnapshot: snapshotOnDisk,
+        skipLockCapabilityValidation: isV2LockOnDisk,
       });
       if (!pf.ok) {
+        if (pf.stopError) throw pf.stopError;
         if (pf.errors.some((e) => e.startsWith("Failed to read lock file"))) {
           throw new PipelineInvariantError(`Resume preflight refused execution: ${pf.errors.join("; ")}`);
         }
@@ -1955,12 +2325,41 @@ function buildPipelineContext(params: {
           tokenSid: pf.tokenSid || undefined, tokenExpiresAt: pf.tokenExpiresAt || undefined, warnings: newWarnings,
         });
       }
+      if (pf.lock && isDynamicLock(pf.lock)) {
+        // 1. Idempotently reconcile any pending verified CAS promotion or missing prepared thread binding.
+        if (refreshedState.repoRoot) {
+          await reconcilePendingWriteAttempts({
+            runId,
+            journalPath: runPaths.journalPath,
+            repoRoot: refreshedState.repoRoot,
+            projectId: refreshedState.projectId,
+            client: activeClient,
+          });
+        }
+        // 2. Validate ONLY non-finished slots via t3_validate_assignment (triggering resolve_remaining on replaceable refusals).
+        const afterReconcile = state();
+        const nonFinished = nonFinishedSlotsForState(afterReconcile);
+        if (nonFinished.length > 0) {
+          await validateAndReassignSlots({
+            runId,
+            stage,
+            journalPath: runPaths.journalPath,
+            client: activeClient,
+            baseLock: pf.lock,
+            slots: nonFinished,
+          });
+        }
+      }
       cachedPreflight = pf;
       await reconcileAllPendingCappedCheckers(activeClient, runPaths.journalPath, runId);
     } else {
       verifyPinnedLockOnDisk(currentState);
     }
-    return { client: activeClient, preflight: cachedPreflight };
+    const latestState = state();
+    const effectivePreflight: PreflightResult = cachedPreflight.lock && isDynamicLock(cachedPreflight.lock)
+      ? { ...cachedPreflight, lock: effectiveLockForState(cachedPreflight.lock, latestState) }
+      : cachedPreflight;
+    return { client: activeClient, preflight: effectivePreflight };
   };
 
   const inStage = async <T>(stage: JournalStage, fn: () => Promise<T>): Promise<T> => {
@@ -1976,16 +2375,17 @@ function buildPipelineContext(params: {
     const current = state();
     const repoRoot = current.repoRoot!;
     const baseSha = p.baseShaOverride ?? current.baseSha!;
-    const builderThreadId = current.build?.threadId;
     const { client, preflight } = await ensureMcp(p.stage);
     const lock = preflight.lock!;
+    const freshState = state();
+    const builderThreadId = effectiveThread(freshState, "builder", lock)?.threadId ?? freshState.build?.threadId;
     const clientRequestId = p.existingPending?.clientRequestId ?? p.clientRequestIdOverride ?? `fullsend:${runId}:fix:${p.stage}:${p.attempt}:${p.headSha}`;
     // A resumed pending fix keeps the role it started on (no fixRole: written before fix_builder, so the builder);
     // a new one picks fix_builder when asked and the lock has it.
     const wantsFixBuilder = p.existingPending ? p.existingPending.fixRole === "fix_builder" : p.useFixBuilder;
-    const fixBuilder = wantsFixBuilder ? lock.roles.fix_builder : undefined;
+    const fixBuilder = wantsFixBuilder ? effectiveAssignment(freshState, "fix_builder", lock) : undefined;
     const fixRole: FixTurnRole = fixBuilder ? "fix_builder" : "builder";
-    const fixModel = fixBuilder ?? lock.roles.builder;
+    const fixModel = fixBuilder ?? effectiveAssignment(freshState, "builder", lock) ?? lock.roles.builder;
 
     if (!p.existingPending) {
       append("pending_fix_started", p.stage, `${runId}:fix:${p.stage}:${p.attempt}:start`, {
@@ -2008,7 +2408,8 @@ function buildPipelineContext(params: {
 
     const ownerClarifications = current.stopResumptions.flatMap((r) => (r.answer ? [r.answer] : []));
     const fixed = await fixRunner({
-      runId, stage: p.stage, attempt: p.attempt, repoRoot, baseSha, baseBranch: p.baseBranch, headSha: p.headSha,
+      runId, runDir: runPaths.runDir, journalPath: runPaths.journalPath,
+      stage: p.stage, attempt: p.attempt, repoRoot, baseSha, baseBranch: p.baseBranch, headSha: p.headSha,
       branch: p.branch, projectId: current.projectId, capabilities: preflight.capabilities, runtimeMode: "full-access",
       builderThreadId, clientRequestId,
       existingThreadId: resumeThreadId,
@@ -2029,13 +2430,9 @@ function buildPipelineContext(params: {
       ...(p.failedRuleIds ? { failedRuleIds: p.failedRuleIds } : {}),
       ...(p.findings ? { findings: p.findings } : {}),
       ...(p.failingChecks ? { failingChecks: p.failingChecks } : {}),
-      ...(fixBuilder
-        ? {
-            fixBuilder,
-            requestPath: runPaths.requestPath,
-            ...(ownerClarifications.length > 0 ? { ownerClarifications } : {}),
-          }
-        : {}),
+      requestPath: runPaths.requestPath,
+      ...(ownerClarifications.length > 0 ? { ownerClarifications } : {}),
+      ...(fixBuilder ? { fixBuilder } : {}),
       client, lock,
     });
 

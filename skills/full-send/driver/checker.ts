@@ -18,6 +18,8 @@ import {
   type CheckerForbiddenToolViolation,
   type CheckerJournalEventType,
   type CheckerRunRecord,
+  effectiveAssignment,
+  isDynamicLock,
   type JournalEventPayloadMap,
   type JournalStage,
   replayJournalIfPresent,
@@ -25,6 +27,11 @@ import {
 import { type StopOutcome, TO_STOP_OUTCOME } from "./stop.ts";
 import type { SlotName } from "./graph.ts";
 import { getSlotConfig, type LockFile, softCapMs } from "./lock.ts";
+import {
+  assertReservationEpochFresh,
+  checkServedModelConsistency,
+  executeWithSlotFailover,
+} from "./routing.ts";
 import {
   type CheckerOutputByRole,
   type CheckerRole,
@@ -35,6 +42,7 @@ import {
   validateCheckerOutput,
 } from "./schemas.ts";
 import {
+  capabilitiesSupportsEffectiveAccess,
   CheckerCapExceededError,
   type CheckerCapKind,
   classifyThreadInspectionIdleState,
@@ -341,6 +349,12 @@ export interface RunCheckerParams<R extends CheckerRole = CheckerRole, Out = Che
   readonly baseOnly?: boolean;
   readonly outputSchemaOverride?: Record<string, unknown>;
   readonly validateOutputOverride?: (raw: unknown) => Out;
+  /** Epoch fenced by `reserveParallelDispatches`; verified right before forwarding launch. */
+  readonly expectedEpoch?: number;
+  /** Skip redundant pre-dispatch `t3_validate_assignment` when caller already reserved this dispatch. */
+  readonly skipPreDispatchValidation?: boolean;
+  /** Backoff base ms for transient rate-limit retries in dynamic routing (overridable in tests). */
+  readonly rateLimitBackoffMs?: number;
 }
 
 export interface RunCheckerResult<R extends CheckerRole = CheckerRole, Out = CheckerOutputByRole[R]> {
@@ -2310,6 +2324,40 @@ export function prepareCheckerLaunchMessage(params: {
 export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRole[R]>(
   params: RunCheckerParams<R, Out>,
 ): Promise<RunCheckerResult<R, Out>> {
+  const effectiveSlot: SlotName = params.slot ?? (params.role === "arbiter" ? "review_arbiter" : params.role);
+  const journalPath = params.journalPath ?? join(params.runDir, "journal.jsonl");
+  if (!isDynamicLock(params.lock)) {
+    return runCheckerOnce(params);
+  }
+  const initialEpoch = params.expectedEpoch ?? (replayJournalIfPresent(journalPath)?.routing?.currentEpoch ?? 0);
+  const baseCid =
+    params.clientRequestId?.trim() || `fullsend:${params.runId}:checker:${params.role}:${params.brief.briefId}`;
+  return executeWithSlotFailover({
+    runId: params.runId,
+    stage: "checker",
+    journalPath,
+    client: params.client,
+    baseLock: params.lock,
+    slot: effectiveSlot,
+    clientRequestId: baseCid,
+    skipInitialValidation: params.skipPreDispatchValidation === true,
+    rateLimitBackoffMs: params.rateLimitBackoffMs,
+    sleep: params.sleep ? (ms) => params.sleep!(ms, params.signal) : undefined,
+    run: async ({ lock: effectiveLock, epoch, reassigned }) => {
+      const attemptCid = reassigned && epoch > initialEpoch ? `${baseCid}:e${epoch}` : params.clientRequestId;
+      return runCheckerOnce({
+        ...params,
+        lock: effectiveLock,
+        clientRequestId: attemptCid,
+        expectedEpoch: reassigned ? epoch : params.expectedEpoch,
+      });
+    },
+  });
+}
+
+async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R]>(
+  params: RunCheckerParams<R, Out>,
+): Promise<RunCheckerResult<R, Out>> {
   const { role, commitSha, brief, lock, capabilities, client } = params;
   if (!isCheckerRole(role)) {
     throw new Error(`Role '${String(role)}' is not a valid checker role.`);
@@ -2333,11 +2381,18 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
     throw new Error(`Invalid baseSha '${params.baseSha}' (expected 40-hex SHA).`);
   }
 
+  const requestPath = params.requestPath ?? join(params.runDir, "request.txt");
+  const journalPath = params.journalPath ?? join(params.runDir, "journal.jsonl");
   const effectiveSlot: SlotName = params.slot ?? (role === "arbiter" ? "review_arbiter" : role);
-  const roleConfig = getSlotConfig(lock, effectiveSlot);
+  const initialReplayedForRole = replayJournalIfPresent(journalPath);
+  const roleConfig =
+    (initialReplayedForRole ? effectiveAssignment(initialReplayedForRole, effectiveSlot, lock) : undefined) ??
+    getSlotConfig(lock, effectiveSlot);
   if (!roleConfig) {
     throw new Error(`Lock file is missing configuration for checker role '${role}'.`);
   }
+  const resolvedRoute = "resolvedRoute" in roleConfig ? roleConfig.resolvedRoute : undefined;
+  const useReadOnlyAccess = isDynamicLock(lock) || capabilitiesSupportsEffectiveAccess(capabilities);
   const pinnedModelSelection: ModelSelection = {
     provider: roleConfig.provider,
     model: roleConfig.model,
@@ -2348,8 +2403,6 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
     throw new Error(`Lock check rejected checker '${role}': ${modelCheck.reason}`);
   }
 
-  const requestPath = params.requestPath ?? join(params.runDir, "request.txt");
-  const journalPath = params.journalPath ?? join(params.runDir, "journal.jsonl");
   const workRoot = params.workRoot ?? join(params.runDir, "checkouts");
   const baseClientRequestId =
     params.clientRequestId?.trim() || `fullsend:${params.runId}:checker:${role}:${brief.briefId}`;
@@ -2876,6 +2929,9 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
 
           const expectedLaunchTitle = formatExpectedCheckerTitle(role, brief.briefId, attemptNumber);
           const persistDispatchBeforeForward = (): void => {
+            if (params.expectedEpoch !== undefined) {
+              assertReservationEpochFresh(journalPath, effectiveSlot, params.expectedEpoch);
+            }
             if (!dispatchPersisted) {
               dispatchStartMs = nowFn();
               dispatchProgressMs = dispatchProgressMs ?? dispatchStartMs;
@@ -2909,6 +2965,9 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
 
           let launched: T3ThreadLaunchReply;
           try {
+            if (params.expectedEpoch !== undefined) {
+              assertReservationEpochFresh(journalPath, effectiveSlot, params.expectedEpoch);
+            }
             const launchCall = launchGuardedThread(
               client,
               capabilities,
@@ -2916,6 +2975,8 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
                 projectId,
                 title: expectedLaunchTitle,
                 modelSelection: pinnedModelSelection,
+                ...(resolvedRoute !== undefined ? { resolvedRoute } : {}),
+                ...(useReadOnlyAccess ? { effectiveAccess: "read_only" as const } : {}),
                 runtimeMode: params.runtimeMode ?? "full-access",
                 workspaceStrategy: { type: "root" },
                 clientRequestId,
@@ -3178,6 +3239,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
                   mode: "steer",
                   clientRequestId: softCid,
                   message: CHECKER_SOFT_CAP_PROMPT,
+                  ...(resolvedRoute !== undefined ? { resolvedRoute } : {}),
                 }),
               ),
             );
@@ -3512,6 +3574,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
                   clientRequestId: repairCid,
                   outputSchema: effectiveOutputSchema,
                   message: msg,
+                  ...(resolvedRoute !== undefined ? { resolvedRoute } : {}),
                 },
                 client.supportsBeforeForwardHook ? { onBeforeForward: persistRepairDispatched } : undefined,
               ),
@@ -3913,6 +3976,36 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
         });
       }
 
+      if (isDynamicLock(lock)) {
+        try {
+          const servedRead = await createT3Port(client).readThread({
+            threadId,
+            view: "messages",
+            limit: 1,
+          });
+          const matchedRun = effectiveRunId
+            ? servedRead.recentRuns.find((r) => r.runId === effectiveRunId)
+            : servedRead.recentRuns.at(-1);
+          const observedModel =
+            matchedRun?.servedModel ??
+            matchedRun?.executedModel ??
+            servedRead.thread?.servedModel ??
+            servedRead.thread?.executedModel;
+          if (observedModel) {
+            checkServedModelConsistency({
+              role: roleConfig,
+              observedModel,
+              capabilities,
+            });
+          }
+        } catch (servedErr) {
+          if (servedErr instanceof Error && servedErr.name === "ServedModelVerificationError") {
+            throw servedErr;
+          }
+          // Best-effort read; ignore transient read failure if transcript scan already succeeded.
+        }
+      }
+
       appendNextCheckerJournal(journalPath, params.runId, "checker_completed", clientRequestId, {
         role,
         briefId: brief.briefId,
@@ -3931,6 +4024,32 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
         ...(repairRequested ? { repairAttempted: true } : {}),
         output: validated,
       });
+
+      if (isDynamicLock(lock)) {
+        const curEpoch = replayJournalIfPresent(journalPath)?.routing?.currentEpoch ?? 0;
+        const v2 = "canonicalModel" in roleConfig ? roleConfig : undefined;
+        appendJournalEvent(journalPath, {
+          runId: params.runId,
+          type: "attempt_accepted",
+          stage: "checker",
+          transitionId: `${params.runId}:attempt:${clientRequestId}:accepted`,
+          payload: omitUndefined({
+            attemptId: clientRequestId,
+            slot: effectiveSlot,
+            epoch: curEpoch,
+            clientRequestId,
+            threadId,
+            baseHeadSha: effectiveBaseSha,
+            candidateHeadSha: commitSha,
+            acceptedRef: `refs/checkers/${effectiveSlot}`,
+            family: roleConfig.family,
+            provider: roleConfig.provider,
+            model: roleConfig.model,
+            canonicalModel: v2?.canonicalModel,
+            resolvedRoute: v2?.resolvedRoute,
+          }),
+        });
+      }
 
       return {
         role,

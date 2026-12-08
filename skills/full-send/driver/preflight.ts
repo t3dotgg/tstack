@@ -1,6 +1,8 @@
+import { existsSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { GRAPH_SLOTS, type SlotName } from "./graph.ts";
+import { sha256Bytes } from "./journal.ts";
 import {
   defaultLockPath,
   getSlotConfig,
@@ -10,6 +12,7 @@ import {
   validateLockCapabilities,
   validateLockFile,
 } from "./lock.ts";
+import { resolveInitialEpoch0Lock, RouteFailoverStopError } from "./routing.ts";
 import {
   authenticateHeadless,
   decodeTokenClaims,
@@ -53,6 +56,8 @@ export interface PreflightResult {
   readonly roles?: Readonly<Record<string, PreflightRoleSummary>>;
   readonly lock?: LockFile;
   readonly capabilities?: OrchestratorCapabilities;
+  readonly dynamicResolved?: boolean;
+  readonly stopError?: RouteFailoverStopError;
 }
 
 export interface PreflightOptions {
@@ -67,6 +72,21 @@ export interface PreflightOptions {
   readonly nowMs?: number;
   readonly tokenWarnWindowMs?: number;
   readonly fetchImpl?: typeof fetch;
+  /** Enable dynamic Epoch 0 resolution via `t3_resolve_models(mode: "initial")` when no static v1 lock overrides it. */
+  readonly dynamicRouting?: boolean;
+  /** Skip full-lock capability validation (used on Lock v2 resume where only non-finished slots are validated via `t3_validate_assignment`). */
+  readonly skipLockCapabilityValidation?: boolean;
+  /** True when reading an already-snapshotted `<runDir>/lock.json` (immutable Epoch 0). */
+  readonly fromRunSnapshot?: boolean;
+}
+
+export function isDynamicRoutingEnabled(
+  explicit?: boolean,
+  env: Record<string, string | undefined> = process.env,
+): boolean {
+  if (explicit !== undefined) return explicit;
+  const raw = env.FULLSEND_DYNAMIC_ROUTING?.trim().toLowerCase();
+  return raw === "1" || raw === "true" || raw === "yes" || raw === "on";
 }
 
 export function checkTokenExpiry(
@@ -117,7 +137,9 @@ export async function runPreflight(opts: PreflightOptions = {}): Promise<Preflig
   const env = opts.env ?? process.env;
   const nowMs = opts.nowMs ?? Date.now();
   const warnWindowMs = opts.tokenWarnWindowMs ?? DEFAULT_TOKEN_WARN_WINDOW_MS;
-  const lockPath = opts.lockPath?.trim() || env.FULLSEND_LOCK_PATH?.trim() || defaultLockPath();
+  const defaultLock = defaultLockPath();
+  const explicitLockPath = opts.lockPath?.trim() || env.FULLSEND_LOCK_PATH?.trim();
+  const lockPath = explicitLockPath || defaultLock;
   const warnings: string[] = [];
   const errors: string[] = [];
 
@@ -128,21 +150,35 @@ export async function runPreflight(opts: PreflightOptions = {}): Promise<Preflig
     errors.push(err instanceof Error ? err.message : String(err));
   }
 
+  const dynamicRequested = isDynamicRoutingEnabled(opts.dynamicRouting, env);
+  const hasExplicitNonDefaultLock =
+    Boolean(explicitLockPath) && resolve(explicitLockPath!) !== resolve(defaultLock);
+  let shouldResolveDynamicEpoch0 = false;
+  let dynamicResolved = false;
+
   let lock: LockFile | undefined;
   let lockBytes: Buffer | undefined;
   let lockSha256: string | undefined;
-  try {
-    const raw = readLockFileRaw(lockPath);
-    lockBytes = raw.lockBytes;
-    lockSha256 = raw.lockSha256;
-    const staticCheck = validateLockFile(raw.parsed);
-    if (!staticCheck.ok) {
-      errors.push(...staticCheck.errors);
-    } else {
-      lock = staticCheck.lock;
+  let stopError: RouteFailoverStopError | undefined;
+
+  if (dynamicRequested && !opts.fromRunSnapshot && !hasExplicitNonDefaultLock) {
+    shouldResolveDynamicEpoch0 = true;
+  } else if (dynamicRequested && !opts.fromRunSnapshot && hasExplicitNonDefaultLock && !existsSync(lockPath)) {
+    errors.push(`Failed to read lock file (${lockPath}): ENOENT: no such file or directory`);
+  } else {
+    try {
+      const raw = readLockFileRaw(lockPath);
+      lockBytes = raw.lockBytes;
+      lockSha256 = raw.lockSha256;
+      const staticCheck = validateLockFile(raw.parsed);
+      if (!staticCheck.ok) {
+        errors.push(...staticCheck.errors);
+      } else {
+        lock = staticCheck.lock;
+      }
+    } catch (err) {
+      errors.push(`Failed to read lock file (${lockPath}): ${err instanceof Error ? err.message : String(err)}`);
     }
-  } catch (err) {
-    errors.push(`Failed to read lock file (${lockPath}): ${err instanceof Error ? err.message : String(err)}`);
   }
 
   let origin: string | undefined;
@@ -238,7 +274,25 @@ export async function runPreflight(opts: PreflightOptions = {}): Promise<Preflig
           throw capErr;
         }
       }
-      if (capabilities && lock) {
+      if (shouldResolveDynamicEpoch0 && !lock) {
+        try {
+          const resolved = await resolveInitialEpoch0Lock(client);
+          lock = resolved.lock;
+          lockBytes = resolved.lockBytes;
+          lockSha256 = sha256Bytes(resolved.lockBytes);
+          dynamicResolved = true;
+        } catch (resolveErr) {
+          if (resolveErr instanceof RouteFailoverStopError) {
+            stopError = resolveErr;
+            errors.push(resolveErr.message);
+          } else {
+            errors.push(
+              `Dynamic model resolution failed: ${resolveErr instanceof Error ? resolveErr.message : String(resolveErr)}`,
+            );
+          }
+        }
+      }
+      if (capabilities && lock && !opts.skipLockCapabilityValidation) {
         const capCheck = validateLockCapabilities(lock, capabilities);
         if (!capCheck.ok) {
           errors.push(...capCheck.errors);
@@ -265,5 +319,7 @@ export async function runPreflight(opts: PreflightOptions = {}): Promise<Preflig
     errors,
     ...(lock ? { roles: summarizeRoles(lock), lock } : {}),
     ...(capabilities ? { capabilities } : {}),
+    ...(dynamicResolved ? { dynamicResolved: true } : {}),
+    ...(stopError ? { stopError } : {}),
   };
 }

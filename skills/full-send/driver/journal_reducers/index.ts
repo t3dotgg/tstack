@@ -11,6 +11,7 @@ import { HARNESS_REDUCERS } from "./harness.ts";
 import { KEY_AND_CHECK_REDUCERS } from "./key.ts";
 import { PR_MERGE_REDUCERS } from "./pr_merge.ts";
 import { REVIEW_AND_ARBITER_REDUCERS } from "./review.ts";
+import { ROUTING_REDUCERS } from "./routing.ts";
 import { SPLIT_REDUCERS } from "./split.ts";
 import {
   createReducerContext,
@@ -27,6 +28,7 @@ export const JOURNAL_REDUCERS: EventReducerTable<JournalEventType> = {
   ...PR_MERGE_REDUCERS,
   ...SPLIT_REDUCERS,
   ...HARNESS_REDUCERS,
+  ...ROUTING_REDUCERS,
 };
 
 export function reduceJournalEntries(entries: ReadonlyArray<JournalEntry>): ReplayedRunState {

@@ -13,6 +13,10 @@ import { reconcileAllPendingCappedCheckers, runChecker } from "./checker.ts";
 import { omitUndefined } from "./codec.ts";
 import { initializeRun } from "./driver.ts";
 import {
+  allHistoricalFamilies,
+  effectiveAssignment,
+  effectiveLockForState,
+  isDynamicLock,
   type JournalEntry,
   parseJournalFile,
   type ReplayedRunState,
@@ -25,6 +29,7 @@ import {
   type SplitProposalRecord,
   writeFileAtomic,
 } from "./journal.ts";
+import { arbiterCheckEdgesForStage, evaluateDistinctFamilyEdges } from "./graph.ts";
 import {
   checkLockArbiterIndependence,
   getSlotConfig,
@@ -33,6 +38,7 @@ import {
 } from "./lock.ts";
 import { type ResumeInput, runGitSync, runPipeline } from "./pipeline.ts";
 import { hasPendingCappedCleanup, type PipelineContext } from "./pipeline_stages/context.ts";
+import { reserveParallelDispatches, seedChildRoutingFromParent } from "./routing.ts";
 import {
   getSplitArbiterOutputSchema,
   getSplitProposalOutputSchema,
@@ -210,8 +216,10 @@ async function runSplitChecker<Out>(
   extraInstructions: string,
   outputSchema: Record<string, unknown>,
   validate: (raw: unknown) => Out,
+  dispatchOpts?: { readonly expectedEpoch?: number; readonly skipPreDispatchValidation?: boolean; readonly lockOverride?: LockFile },
 ): Promise<{ readonly output: Out; readonly model: string }> {
-  const existing = replayJournal(c.journalPath).state.checkers[clientRequestId];
+  const state = replayJournal(c.journalPath).state;
+  const existing = state.checkers[clientRequestId];
   const existingBriefPath = existing?.briefId ? `${c.runDir}/briefs/${existing.briefId}.md` : undefined;
   const brief =
     existing?.briefId && existing.briefSha256 && existingBriefPath && existsSync(existingBriefPath)
@@ -226,6 +234,7 @@ async function runSplitChecker<Out>(
           ...(role === "arbiter" ? { keyArbitration: true } : { keyPhase: "split" as const }),
           extraInstructions,
         });
+  const effectiveLock = dispatchOpts?.lockOverride ?? effectiveLockForState(c.lock, state);
   const checked = await runChecker({
     runId: c.runId,
     runDir: c.runDir,
@@ -242,7 +251,7 @@ async function runSplitChecker<Out>(
       briefSha256: brief.briefSha256,
       requestSha256: brief.requestSha256 || c.requestSha256,
     },
-    lock: c.lock,
+    lock: effectiveLock,
     capabilities: c.capabilities,
     client: c.client,
     clientRequestId,
@@ -255,23 +264,39 @@ async function runSplitChecker<Out>(
     baseOnly: true,
     outputSchemaOverride: outputSchema,
     validateOutputOverride: validate,
+    ...(dispatchOpts?.expectedEpoch !== undefined ? { expectedEpoch: dispatchOpts.expectedEpoch } : {}),
+    ...(dispatchOpts?.skipPreDispatchValidation ? { skipPreDispatchValidation: true } : {}),
   });
   return { output: checked.output as Out, model: checked.model };
 }
 
-function assertSplitArbiterIsThirdFamily(lock: LockFile): void {
-  const arbiter = getSlotConfig(lock, "key_arbiter");
-  const a = getSlotConfig(lock, "key_writer_a");
-  const b = getSlotConfig(lock, "key_writer_b");
+function assertSplitArbiterIsThirdFamily(lock: LockFile, state?: ReplayedRunState): void {
+  const effectiveLock = state ? effectiveLockForState(lock, state) : lock;
+  const arbiter = state ? effectiveAssignment(state, "key_arbiter", effectiveLock) : getSlotConfig(effectiveLock, "key_arbiter");
+  const a = state ? effectiveAssignment(state, "key_writer_a", effectiveLock) : getSlotConfig(effectiveLock, "key_writer_a");
+  const b = state ? effectiveAssignment(state, "key_writer_b", effectiveLock) : getSlotConfig(effectiveLock, "key_writer_b");
   if (!arbiter || !a || !b) {
     throw new Error("Lock file must define key_arbiter (or arbiter), key_writer_a, and key_writer_b.");
   }
-  verifySlotFamily(lock, "key_arbiter");
-  const check = checkLockArbiterIndependence(lock, "split");
+  verifySlotFamily(effectiveLock, "key_arbiter");
+  const check = checkLockArbiterIndependence(effectiveLock, "split");
   if (!check.ok) {
     throw new Error(
       `Split arbiter family '${arbiter.family}' must differ from both key_writer_a ('${a.family}') and key_writer_b ('${b.family}').`,
     );
+  }
+  if (state && isDynamicLock(effectiveLock)) {
+    const history = allHistoricalFamilies(state);
+    const histViolations = evaluateDistinctFamilyEdges({
+      current: { key_arbiter: arbiter.family, key_writer_a: a.family, key_writer_b: b.family },
+      history,
+      edges: arbiterCheckEdgesForStage("split", 2),
+    });
+    if (histViolations.length > 0) {
+      throw new Error(
+        `Split arbiter family '${arbiter.family}' violates historical independence with '${histViolations[0]!.pair[0]}'/'${histViolations[0]!.pair[1]}' on family '${histViolations[0]!.family}'.`,
+      );
+    }
   }
 }
 
@@ -288,15 +313,39 @@ async function decideSplit(ctx: PipelineContext): Promise<void> {
   };
 
   if (!state.split?.proposed) {
-    const propose = (role: KeyWriterRole) =>
-      runSplitChecker(
+    const cidA = `fullsend:${runId}:split:key_writer_a:${baseSha}`;
+    const cidB = `fullsend:${runId}:split:key_writer_b:${baseSha}`;
+    const reserved = isDynamicLock(c.lock)
+      ? await reserveParallelDispatches({
+          runId,
+          stage: "split",
+          journalPath: runPaths.journalPath,
+          client,
+          baseLock: c.lock,
+          entries: [
+            { slot: "key_writer_a", clientRequestId: cidA },
+            { slot: "key_writer_b", clientRequestId: cidB },
+          ],
+        })
+      : undefined;
+    const propose = (role: KeyWriterRole) => {
+      const cid = role === "key_writer_a" ? cidA : cidB;
+      return runSplitChecker(
         c, role,
         `${role.replaceAll("_", "-")}-split-${baseSha.slice(0, 12)}`,
-        `fullsend:${runId}:split:${role}:${baseSha}`,
+        cid,
         SPLIT_PROPOSAL_INSTRUCTIONS,
         getSplitProposalOutputSchema(),
         (raw) => validateSplitProposalOutput(role, raw),
+        reserved
+          ? {
+              expectedEpoch: reserved.epoch,
+              skipPreDispatchValidation: true,
+              lockOverride: reserved.lock,
+            }
+          : undefined,
       );
+    };
     // Wait for both writers before acting on either failure, so no checker is left running past this stage.
     const [a, b] = await Promise.allSettled([propose("key_writer_a"), propose("key_writer_b")]);
     if (a.status === "rejected") throw a.reason;
@@ -307,13 +356,14 @@ async function decideSplit(ctx: PipelineContext): Promise<void> {
     });
   }
 
-  const proposed = ctx.state().split!.proposed!;
+  const latestAfterProposals = ctx.state();
+  const proposed = latestAfterProposals.split!.proposed!;
   if (proposed.proposalA.parts.length === 1 && proposed.proposalB.parts.length === 1) {
     append("split_decided", "split", `${runId}:split:decided`, { split: false, parts: [], decisions: [] });
     return;
   }
 
-  assertSplitArbiterIsThirdFamily(c.lock);
+  assertSplitArbiterIsThirdFamily(c.lock, latestAfterProposals);
   const decisionIds = proposedDecisionIds(proposed.proposalA, proposed.proposalB);
   const arb = await runSplitChecker(
     c, "arbiter",
@@ -408,6 +458,8 @@ async function runParts(ctx: PipelineContext, decided: SplitDecidedPayload): Pro
       const childPaths = resolveRunPaths(stateDir, childRunId);
       // A crash after the child journaled run_created but before part_started leaves a usable child run: reuse it.
       // A crash inside creation leaves the reserved directory without run_created; nothing ran there, so start it over.
+      const parentHistoricalFamilies = allHistoricalFamilies(state);
+      const hasParentHistory = Object.keys(parentHistoricalFamilies).length > 0;
       if (!childRunCreated(childPaths.journalPath)) {
         rmSync(childPaths.runDir, { recursive: true, force: true });
         initializeRun({
@@ -425,13 +477,24 @@ async function runParts(ctx: PipelineContext, decided: SplitDecidedPayload): Pro
           stateDir,
           runId: childRunId,
           env: ctx.env,
-          splitParent: { runId, partId: part.id, ...(part.kind === "refactor" && part.scope ? { refactorScope: [...part.scope.files] } : {}) },
+          splitParent: {
+            runId,
+            partId: part.id,
+            ...(part.kind === "refactor" && part.scope ? { refactorScope: [...part.scope.files] } : {}),
+            ...(hasParentHistory ? { historicalFamilies: parentHistoricalFamilies } : {}),
+          },
         });
       }
-      // Seed the child's pinned lock from the parent's snapshot, so a later part never reads a launch file that changed or vanished.
+      // Seed the child's pinned lock from the parent's snapshot, so Epoch 0 stays byte-for-byte identical.
       if (!existsSync(childPaths.lockSnapshotPath)) {
         writeFileAtomic(childPaths.lockSnapshotPath, readFileSync(runPaths.lockSnapshotPath), 0o600);
       }
+      // Seed child journal with parent's assignment_epoch events and accepted-attempt historicalFamilies.
+      seedChildRoutingFromParent({
+        parentState: state,
+        childRunId,
+        childJournalPath: childPaths.journalPath,
+      });
       append("part_started", "split", `${runId}:split:part:${part.id}:started`, { partId: part.id, index, childRunId, baseSha });
       record = ctx.state().split!.partRuns[part.id]!;
     }

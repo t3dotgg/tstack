@@ -109,6 +109,9 @@ export interface FakeThreadRecord {
   readonly runtimeMode: string;
   readonly interactionMode: string;
   readonly modelSelection?: Record<string, unknown>;
+  readonly resolvedRoute?: unknown;
+  readonly effectiveAccess?: string;
+  readonly workspaceStrategy?: Record<string, unknown>;
   readonly outputSchema?: Record<string, unknown>;
   readonly clientRequestId?: string;
   readonly messages: string[];
@@ -159,6 +162,10 @@ export interface FakeT3Options {
   readonly activityMaxCharsPerItem?: number;
   readonly onInitializedNotification?: () => Promise<void> | void;
   readonly requireInitializedNotification?: boolean;
+  readonly resolveModelsHandler?: (args: Record<string, unknown>) => Record<string, unknown>;
+  readonly validateAssignmentHandler?: (args: Record<string, unknown>) => Record<string, unknown>;
+  readonly reportRouteHealthHandler?: (args: Record<string, unknown>) => Record<string, unknown>;
+  readonly executedModelForThread?: (args: Record<string, unknown>) => string | undefined;
 }
 
 const SPLIT_THREAD_TITLE_RE = /^fullsend-(?:key_writer_[ab]-key-writer-[ab]|arbiter-arbiter)-split-/u;
@@ -661,13 +668,14 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
               : outputHandler
                 ? structuredClone(outputHandler(args))
                 : structuredClone(defaultOutput);
+            const executedModel = opts.executedModelForThread?.(args) ?? normModel.model;
             runs.push({
               runId,
               ordinal: 1,
               status: "completed",
               providerInstanceId: normModel.providerInstanceId,
               model: normModel.model,
-              executedModel: normModel.model,
+              executedModel,
               requestedAt: nowIso,
               startedAt: nowIso,
               completedAt: nowIso,
@@ -879,6 +887,12 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
             modelSelection:
               typeof args.modelSelection === "object" && args.modelSelection !== null
                 ? structuredClone(args.modelSelection as Record<string, unknown>)
+                : undefined,
+            resolvedRoute: args.resolvedRoute !== undefined ? structuredClone(args.resolvedRoute) : undefined,
+            effectiveAccess: typeof args.effectiveAccess === "string" ? args.effectiveAccess : undefined,
+            workspaceStrategy:
+              typeof args.workspaceStrategy === "object" && args.workspaceStrategy !== null
+                ? structuredClone(args.workspaceStrategy as Record<string, unknown>)
                 : undefined,
             outputSchema:
               typeof args.outputSchema === "object" && args.outputSchema !== null
@@ -1457,6 +1471,97 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
             });
           }
           return ok(formatProjectResponse(rec, null));
+        }
+
+        case "t3_resolve_models": {
+          if (opts.resolveModelsHandler) {
+            return ok(structuredClone(opts.resolveModelsHandler(args)));
+          }
+          return ok({
+            ok: true,
+            status: "ok",
+            snapshotId: "snap-fake-default",
+            checkerCaps: { noProgressTimeoutMs: 900_000, wallTimeoutMs: 3_600_000 },
+            assignments: {
+              builder: {
+                provider: "antigravity",
+                model: "gemini-4-neon",
+                canonicalModel: "google/gemini-4-neon",
+                family: "google",
+                options: [{ id: "thought_level", value: "high" }],
+                resolvedRoute: "route-builder-0",
+              },
+              fix_builder: {
+                provider: "claudeAgent",
+                model: "claude-opus-5-5",
+                canonicalModel: "anthropic/claude-opus-5-5",
+                family: "anthropic",
+                options: [{ id: "effort", value: "high" }],
+                resolvedRoute: "route-fix-builder-0",
+              },
+              key_writer_a: {
+                provider: "codex",
+                model: "gpt-6.2-sol",
+                canonicalModel: "openai/gpt-6.2-sol",
+                family: "openai",
+                options: [{ id: "reasoningEffort", value: "high" }],
+                resolvedRoute: "route-kwa-0",
+              },
+              key_writer_b: {
+                provider: "antigravity",
+                model: "gemini-4-neon",
+                canonicalModel: "google/gemini-4-neon",
+                family: "google",
+                options: [{ id: "thought_level", value: "high" }],
+                resolvedRoute: "route-kwb-0",
+              },
+              key_arbiter: {
+                provider: "claudeAgent",
+                model: "claude-opus-5-5",
+                canonicalModel: "anthropic/claude-opus-5-5",
+                family: "anthropic",
+                options: [{ id: "effort", value: "high" }],
+                resolvedRoute: "route-karb-0",
+              },
+              integrity_judge: {
+                provider: "codex",
+                model: "gpt-6.2-sol",
+                canonicalModel: "openai/gpt-6.2-sol",
+                family: "openai",
+                options: [{ id: "reasoningEffort", value: "high" }],
+                resolvedRoute: "route-ij-0",
+              },
+              reviewer: {
+                provider: "codex",
+                model: "gpt-6.2-sol",
+                canonicalModel: "openai/gpt-6.2-sol",
+                family: "openai",
+                options: [{ id: "reasoningEffort", value: "high" }],
+                resolvedRoute: "route-rev-0",
+              },
+              review_arbiter: {
+                provider: "xai",
+                model: "grok-4",
+                canonicalModel: "xai/grok-4",
+                family: "xai",
+                resolvedRoute: "route-rarb-0",
+              },
+            },
+          });
+        }
+
+        case "t3_validate_assignment": {
+          if (opts.validateAssignmentHandler) {
+            return ok(structuredClone(opts.validateAssignmentHandler(args)));
+          }
+          return ok({ ok: true, refusals: [] });
+        }
+
+        case "t3_report_route_health": {
+          if (opts.reportRouteHealthHandler) {
+            return ok(structuredClone(opts.reportRouteHealthHandler(args)));
+          }
+          return ok({ ok: true });
         }
 
         case "t3_project_delete": {
