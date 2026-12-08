@@ -361,7 +361,7 @@ def assert_distinct_from_families(
     role: str,
     target_label: str = 'the author',
 ) -> None:
-    if checker_family in target_families:
+    if checker_family.lower() in {f.lower() for f in target_families}:
         models_str = ', '.join(repr(m) for m in target_models) if target_models else repr('unknown')
         die(f'{role} {checker_model!r} is from the same model family as {target_label} {models_str} ({checker_family}); '
             'use a model from another family so it does not share the author\'s blind spots')
@@ -1607,9 +1607,10 @@ def cmd_record(args: argparse.Namespace) -> int:
                     stored_author_fams = r.get('author_families')
                     if isinstance(stored_author_fams, list) and any(isinstance(f, str) and f.strip() for f in stored_author_fams):
                         clean_fams = [f.strip() for f in stored_author_fams if isinstance(f, str) and f.strip()]
-                        if arb_fam in clean_fams:
-                            prev_label = r.get('author_models') or r.get('author_model') or 'previous author'
-                            die(f'arbiter {arbiter_model!r} is from the same model family ({arb_fam}) as {prev_label!r}, who authored '
+                        if arb_fam.lower() in {f.lower() for f in clean_fams}:
+                            prev_author = r.get('author_model') or 'previous author'
+                            fam_note = f' ({arb_fam})' if _catalog_family(arbiter_model) is None else ''
+                            die(f'arbiter {arbiter_model!r} is from the same model family{fam_note} as {prev_author!r}, who authored '
                                 'this PR; the arbiter must be a third family')
                     else:
                         prev_author = r.get('author_model')
@@ -1619,9 +1620,10 @@ def cmd_record(args: argparse.Namespace) -> int:
                     if r.get('kind') == 'review':
                         stored_rev_fam = r.get('reviewer_family')
                         if isinstance(stored_rev_fam, str) and stored_rev_fam.strip():
-                            if stored_rev_fam.strip() == arb_fam:
+                            if stored_rev_fam.strip().lower() == arb_fam.lower():
                                 reviewer = r.get('model') or 'previous reviewer'
-                                die(f'arbiter {arbiter_model!r} is from the same model family ({arb_fam}) as {reviewer!r}, who reviewed '
+                                fam_note = f' ({arb_fam})' if _catalog_family(arbiter_model) is None else ''
+                                die(f'arbiter {arbiter_model!r} is from the same model family{fam_note} as {reviewer!r}, who reviewed '
                                     'this PR; the arbiter must be a third family')
                         else:
                             reviewer = r.get('model')
@@ -1641,9 +1643,12 @@ def cmd_record(args: argparse.Namespace) -> int:
                         f'{", ".join(missing_open)}')
                 in_scope = [x['id'] for x in arbiter_rulings if x['ruling'] == 'in_scope']
                 data['verdict'] = 'CHANGES' if in_scope else 'APPROVE'
-                data['arbiter'] = {
-                    'model': arbiter_model, 'family': arb_fam, 'rulings': arbiter_rulings, 'in_scope': in_scope,
+                arbiter_entry: Json = {
+                    'model': arbiter_model, 'rulings': arbiter_rulings, 'in_scope': in_scope,
                 }
+                if _catalog_family(arbiter_model) is None:
+                    arbiter_entry['family'] = arb_fam
+                data['arbiter'] = arbiter_entry
             if driven is not None:
                 data['driven'] = driven
             append_receipt_unlocked('review', data, head=reviewed_head, path=path)
