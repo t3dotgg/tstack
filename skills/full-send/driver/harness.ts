@@ -426,6 +426,8 @@ export interface HarnessDecision {
 export interface HarnessRunView {
   readonly seq: number;
   readonly headSha: string;
+  /** The base this verdict compared against (the updated base after a base-drift merge). */
+  readonly baseSha: string;
   readonly status: "passed" | "differences" | "run_failed";
   readonly feedback?: string;
 }
@@ -596,9 +598,16 @@ function writeHarnessFiles(runDir: string, out: HarnessWriterOutput): string {
 
 /** Two base runs; returns the stable base output or why it is not usable. */
 function checkBaseDeterminism(p: HarnessKeyPhaseParams, command: string): { ok: true; stdout: string; lines: HarnessLine[] } | { ok: false; problem: string } {
-  const first = runHarnessOnCommit({ runDir: p.runDir, repoRoot: p.repoRoot, sha: p.baseSha, command, label: "base", env: p.env });
-  if (!first.ok) return { ok: false, problem: `The harness failed on base ${p.baseSha.slice(0, 12)}: ${first.error}` };
-  const second = runHarnessOnCommit({ runDir: p.runDir, repoRoot: p.repoRoot, sha: p.baseSha, command, label: "base", env: p.env });
+  return checkDeterminism(p.runDir, p.repoRoot, p.baseSha, command, "base", p.env);
+}
+
+/** Two runs of the harness on `sha`, compared record by record (canonical JSON, same order). */
+function checkDeterminism(
+  runDir: string, repoRoot: string, sha: string, command: string, label: string, env?: Record<string, string | undefined>,
+): { ok: true; stdout: string; lines: HarnessLine[] } | { ok: false; problem: string } {
+  const first = runHarnessOnCommit({ runDir, repoRoot, sha, command, label, env });
+  if (!first.ok) return { ok: false, problem: `The harness failed on base ${sha.slice(0, 12)}: ${first.error}` };
+  const second = runHarnessOnCommit({ runDir, repoRoot, sha, command, label, env });
   if (!second.ok) return { ok: false, problem: `The harness failed on its second base run: ${second.error}` };
   const cmp = compareHarnessRuns(first.lines!, second.lines!, []);
   const ordered = (ls: ReadonlyArray<HarnessLine>) => ls.map((l) => canonical(l)).join("\n");
@@ -812,6 +821,27 @@ export type HarnessCheckOutcome =
  * Runs (or reuses) the harness verdict on `headSha`. Fix attempts are counted per window: a window
  * starts at the latest review round or the latest resume of a harness limit stop.
  */
+/**
+ * Harness output on the updated base after a base-drift merge, so upstream changes merged into the branch are not
+ * reported as the builder's regressions. Cached per base commit; the base must still be deterministic.
+ */
+function updatedBaseLines(
+  runDir: string, repoRoot: string, sha: string, command: string, env?: Record<string, string | undefined>,
+): { readonly lines: HarnessLine[] } | { readonly problem: string } {
+  const cachePath = join(harnessDir(runDir), `base-${sha}.jsonl`);
+  if (existsSync(cachePath)) return { lines: parseHarnessOutput(readFileSync(cachePath, "utf8")) };
+  const checked = checkDeterminism(runDir, repoRoot, sha, command, `base-${sha.slice(0, 12)}`, env);
+  if (!checked.ok) {
+    return {
+      problem: `The hidden differential harness can't be used on the updated base ${sha.slice(0, 12)} after a base-drift merge: ${checked.problem} ` +
+        `Upstream changes may have altered an interface the harness drives. The gate stays enforced: the run stops here instead of comparing against the old base. ` +
+        `Inspect ${harnessDir(runDir)}, then either restart the run from the updated base or resume after the base no longer differs.`,
+    };
+  }
+  writeFileAtomic(cachePath, checked.stdout, 0o600);
+  return { lines: checked.lines };
+}
+
 export function checkHarnessOnHead(params: {
   readonly runId: string;
   readonly runDir: string;
@@ -826,6 +856,8 @@ export function checkHarnessOnHead(params: {
   readonly refactorScope?: ReadonlyArray<string>;
   /** The base the scope check diffs from: the updated base after a base-drift merge, else baseSha. */
   readonly scopeBaseSha?: string;
+  /** The base the harness compares against: the updated base after a base-drift merge, else baseSha. */
+  readonly compareBaseSha?: string;
 }): HarnessCheckOutcome {
   const decision = readHarnessDecision(params.journalPath);
   if (!decision || decision.status !== "provided" || !decision.command) {
@@ -833,7 +865,9 @@ export function checkHarnessOnHead(params: {
     return { kind: "skipped" };
   }
   const runs = readHarnessRuns(params.journalPath);
-  const latestOnHead = runs.filter((r) => r.headSha === params.headSha).at(-1);
+  const compareBase = params.compareBaseSha ?? params.baseSha;
+  // A verdict is reused only for the same head AND the same comparison base: a base-drift merge can change the base.
+  const latestOnHead = runs.filter((r) => r.headSha === params.headSha && r.baseSha === compareBase).at(-1);
 
   let current = latestOnHead && latestOnHead === runs.at(-1) ? latestOnHead : undefined;
   const outside = !current && params.refactorScope
@@ -841,7 +875,7 @@ export function checkHarnessOnHead(params: {
     : [];
   if (outside.length > 0) {
     params.append({
-      attempt: runs.length + 1, headSha: params.headSha, baseSha: params.baseSha, status: "differences",
+      attempt: runs.length + 1, headSha: params.headSha, baseSha: compareBase, status: "differences",
       diffCount: outside.length, maskedCount: 0,
       signatures: [{ signature: "refactor changed files outside its scope", count: outside.length }],
       feedback: formatScopeFeedback(params.headSha, outside, params.refactorScope!),
@@ -849,24 +883,30 @@ export function checkHarnessOnHead(params: {
     current = readHarnessRuns(params.journalPath).at(-1)!;
   }
   if (!current) {
-    const basePath = join(harnessDir(params.runDir), "base.jsonl");
-    const baseLines = existsSync(basePath)
-      ? parseHarnessOutput(readFileSync(basePath, "utf8"))
-      : runHarnessOnCommit({ runDir: params.runDir, repoRoot: params.repoRoot, sha: params.baseSha, command: decision.command, label: "base", env: params.env }).lines;
+    const updated = compareBase === params.baseSha ? undefined : updatedBaseLines(params.runDir, params.repoRoot, compareBase, decision.command, params.env);
+    if (updated && "problem" in updated) return { kind: "limit", question: updated.problem };
+    const baseLines = compareBase === params.baseSha
+      ? (() => {
+          const basePath = join(harnessDir(params.runDir), "base.jsonl");
+          return existsSync(basePath)
+            ? parseHarnessOutput(readFileSync(basePath, "utf8"))
+            : runHarnessOnCommit({ runDir: params.runDir, repoRoot: params.repoRoot, sha: params.baseSha, command: decision.command, label: "base", env: params.env }).lines;
+        })()
+      : updated!.lines;
     if (!baseLines) throw new Error("The differential harness no longer runs on base.");
     const cand = runHarnessOnCommit({ runDir: params.runDir, repoRoot: params.repoRoot, sha: params.headSha, command: decision.command, label: "candidate", env: params.env });
     const attempt = runs.length + 1;
     let payload: HarnessRecordedPayload;
     if (!cand.ok) {
       payload = {
-        attempt, headSha: params.headSha, baseSha: params.baseSha, status: "run_failed", diffCount: 0, maskedCount: 0,
+        attempt, headSha: params.headSha, baseSha: compareBase, status: "run_failed", diffCount: 0, maskedCount: 0,
         signatures: [{ signature: "harness run failed", count: 1 }],
         feedback: `The hidden differential harness command failed on candidate commit ${params.headSha} (${cand.exit !== undefined ? `exit ${cand.exit}` : "its output was not valid JSONL"}); it runs cleanly on base. The public interface it drives must keep working. Fix it and commit.`,
       };
     } else {
       const cmp = compareHarnessRuns(baseLines, cand.lines!, decision.allowed ?? []);
       payload = {
-        attempt, headSha: params.headSha, baseSha: params.baseSha,
+        attempt, headSha: params.headSha, baseSha: compareBase,
         status: cmp.signatures.length === 0 ? "passed" : "differences",
         diffCount: cmp.diffCount, maskedCount: cmp.maskedCount,
         signatures: cmp.signatures.map((s) => ({ signature: s.signature, count: s.count })),
