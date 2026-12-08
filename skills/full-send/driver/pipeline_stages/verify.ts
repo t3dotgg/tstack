@@ -4,13 +4,13 @@ import { assembleBrief, buildOwnerClarificationsSection, writeRunnerProtocolFram
 import { runChecker } from "../checker.ts";
 import { checkHarnessOnHead, harnessEnabled, ruleHarnessVariantsWithArbiter } from "../harness.ts";
 import { type CheckLoopHost, type CheckRunOutcome, defineVerificationCheck, runVerificationCheck } from "../check_loop.ts";
-import { assertCommitLockedGradeResult, describeOracleCopyDetected, describePublicFixtureMismatches, formatEffectiveRunnerCommand, GradeOracleDisagreementError, type Grader, type GradeRequest, type GradeResult, KeytoolGrader, mergeRawCasesWithPython, type OracleDisagreementReport, type OracleSpec, oracleFileExtensions, verifyRunnerShimOnCommit } from "../grader.ts";
+import { assertCommitLockedGradeResult, describeOracleCopyDetected, describePublicFixtureMismatches, formatEffectiveRunnerCommand, GradeOracleDisagreementError, type Grader, type GradeRequest, type GradeResult, KeytoolGrader, mergeRawCasesWithPython, NonFiniteNumberError, type OracleDisagreementReport, type OracleSpec, oracleFileExtensions, verifyRunnerShimOnCommit } from "../grader.ts";
 import { applyCategoryGeneralRulePolicy, computeCategoryStateBeforeSeq, effectiveAssignment, type IntegrityRunRecord, parseJournalFile, replayJournal, sha256Bytes } from "../journal.ts";
 import type { LockFile } from "../lock.ts";
 import { computeIntegrityFlagContentHash, formatIntegrityScanFlagForBrief, type IntegrityScanFlag, listExistingChangedFiles } from "../pipeline.ts";
 import { resolveEffectiveDiffBase } from "../pr.ts";
 import { buildGeneralRuleBuilderInstruction, CATEGORY_GENERAL_RULE_THRESHOLD, getIntegrityJudgeOutputSchema, type IntegrityRule, normalizeRuleIds, type PublicFixtureCase, validateIntegrityJudgeOutput } from "../schemas.ts";
-import { drawSeededInputCasesFromCommand, inferOracleLanguageFromPath, type KeyOracleSpec, repairOracleAuthorsForDisagreements, resolveOracleDisagreementsWithArbiter } from "../stages.ts";
+import { drawSeededInputCasesFromCommand, ensureFiniteInputGenCommand, inferOracleLanguageFromPath, type KeyOracleSpec, repairOracleAuthorsForDisagreements, resolveOracleDisagreementsWithArbiter } from "../stages.ts";
 import { type CycleOutcome, isReviewRoundPendingFix, type PipelineContext, type PipelineStage } from "./context.ts";
 
 function baseIntegrityFlagId(flagId: string): string {
@@ -338,7 +338,9 @@ export async function runVerificationCycle(
         const effectiveBaseRunnerCommand = lockedSpec.baseRunner
           ? formatEffectiveRunnerCommand(lockedSpec.baseRunner, { repoRoot, commitSha: baseSha, runDir: runPaths.runDir })
           : undefined;
-        const effectiveInputGen = lockedSpec.inputGenCommand || undefined;
+        const effectiveInputGen = lockedSpec.inputGenCommand
+          ? ensureFiniteInputGenCommand(lockedSpec.inputGenCommand, runPaths.runDir)
+          : undefined;
         const effectiveOracleFiles = effectiveMode === "oracle-grade" ? lockedSpec.oracleFiles : undefined;
         const requiredRules = normalizeRuleIds(lockedSpec.rules);
 
@@ -350,7 +352,8 @@ export async function runVerificationCycle(
         const pinnedGradeSeed =
           postProofState.pinnedGradeDraws?.[`${headSha}:${attempt}`] ??
           (priorStoppedBeforeResume?.stage === "grade" &&
-          priorStoppedBeforeResume.stopReason === "key_oracle_ambiguous" &&
+          (priorStoppedBeforeResume.stopReason === "key_oracle_ambiguous" ||
+            priorStoppedBeforeResume.stopReason === "non_finite_number") &&
           priorStoppedBeforeResume.drawSeed
             ? priorStoppedBeforeResume.drawSeed
             : undefined);
@@ -461,6 +464,22 @@ export async function runVerificationCycle(
         try {
           gradeRes = await activeGrader.grade(activeGradeReq);
         } catch (gradeErr) {
+          if (gradeErr instanceof NonFiniteNumberError) {
+            const failedSeed = gradeErr.drawSeed ?? pinnedGradeSeed;
+            if (failedSeed && postProofState.pinnedGradeDraws?.[`${headSha}:${attempt}`] !== failedSeed) {
+              append(
+                "grade_draw_pinned",
+                "grade",
+                `${runId}:grade:draw-pinned:${headSha.slice(0, 12)}:a${attempt}`,
+                {
+                  headSha,
+                  attempt,
+                  drawSeed: failedSeed,
+                },
+              );
+            }
+            throw gradeErr;
+          }
           if (!(gradeErr instanceof GradeOracleDisagreementError)) {
             throw gradeErr;
           }

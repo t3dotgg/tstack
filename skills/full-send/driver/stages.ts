@@ -31,7 +31,7 @@ import {
   reconcileCappedChecker,
   runChecker,
 } from "./checker.ts";
-import { isRecord, readString, readTrimmed } from "./codec.ts";
+import { findOverflowingFloat, isRecord, NON_FINITE_MARKER, readString, readTrimmed } from "./codec.ts";
 import {
   crossCheckOracleOutputsWithPython,
   mergeRawCasesWithPython,
@@ -523,11 +523,25 @@ function buildInputGenWrapperSource(
     "#!/usr/bin/env python3",
     "import argparse",
     "import json",
+    "import math",
     "import subprocess",
     "import sys",
     "",
     `GENERATORS = ${JSON.stringify(generators.map((g) => [g.runtime, g.scriptPath]))}`,
+    `NON_FINITE_MARKER = ${JSON.stringify(NON_FINITE_MARKER)}`,
     `REQUIRED_RULES = ${JSON.stringify([...requiredRules])}`,
+    "",
+    "# Python reads 1e999, Infinity and NaN as non-finite floats and would write them back as bare",
+    "# Infinity/NaN, which is not JSON. Integers stay exact, so only floats are refused.",
+    "def non_finite_path(v, path):",
+    "    if isinstance(v, float) and not math.isfinite(v):",
+    "        return path",
+    "    children = enumerate(v) if isinstance(v, list) else (v.items() if isinstance(v, dict) else ())",
+    "    for k, x in children:",
+    "        found = non_finite_path(x, f'{path}[{k}]' if isinstance(v, list) else f'{path}.{k}')",
+    "        if found:",
+    "            return found",
+    "    return None",
     "",
     "def main() -> int:",
     "    ap = argparse.ArgumentParser()",
@@ -547,9 +561,13 @@ function buildInputGenWrapperSource(
     "        if not isinstance(cases, list) or len(cases) == 0:",
     "            sys.stderr.write(f'generator {cmd} did not return a non-empty JSON list or {{\"cases\": [...]}}\\n')",
     "            return 2",
-    "        for c in cases:",
+    "        for i, c in enumerate(cases):",
     "            if not isinstance(c, dict):",
     "                sys.stderr.write('generator case must be an object\\n')",
+    "                return 2",
+    "            bad = non_finite_path(c.get('input'), 'input')",
+    "            if bad:",
+    "                sys.stderr.write(f'{NON_FINITE_MARKER}: generator {cmd} case #{i} {bad} is not a finite number (seed={args.seed}:g{idx}). JSON has no Infinity or NaN; generators must emit finite numbers only.\\n')",
     "                return 2",
     "            raw_layer = c.get('layer')",
     "            raw_rule = c.get('rule')",
@@ -583,6 +601,96 @@ function buildInputGenWrapperSource(
   ].join("\n");
 }
 
+function buildInputGenFiniteGuardSource(innerCommand: string): string {
+  return [
+    "#!/usr/bin/env python3",
+    "import json",
+    "import math",
+    "import shlex",
+    "import subprocess",
+    "import sys",
+    "",
+    `INNER_CMD = ${JSON.stringify(innerCommand)}`,
+    `NON_FINITE_MARKER = ${JSON.stringify(NON_FINITE_MARKER)}`,
+    "",
+    "def non_finite_path(v, path):",
+    "    if isinstance(v, float) and not math.isfinite(v):",
+    "        return path",
+    "    children = enumerate(v) if isinstance(v, list) else (v.items() if isinstance(v, dict) else ())",
+    "    for k, x in children:",
+    "        found = non_finite_path(x, f'{path}[{k}]' if isinstance(v, list) else f'{path}.{k}')",
+    "        if found:",
+    "            return found",
+    "    return None",
+    "",
+    "def main() -> int:",
+    "    args = sys.argv[1:]",
+    "    seed = ''",
+    "    for i, a in enumerate(args):",
+    "        if a == '--seed' and i + 1 < len(args):",
+    "            seed = args[i + 1]",
+    "            break",
+    "        if a.startswith('--seed='):",
+    "            seed = a.split('=', 1)[1]",
+    "            break",
+    "    proc = subprocess.run([*shlex.split(INNER_CMD), *args], capture_output=True, text=True)",
+    "    if proc.returncode != 0:",
+    "        if proc.stderr:",
+    "            sys.stderr.write(proc.stderr)",
+    "        if proc.stdout:",
+    "            sys.stdout.write(proc.stdout)",
+    "        return proc.returncode",
+    "    try:",
+    "        raw = json.loads(proc.stdout)",
+    "    except Exception:",
+    "        sys.stdout.write(proc.stdout)",
+    "        return 0",
+    "    cases = raw.get('cases') if isinstance(raw, dict) else raw",
+    "    if isinstance(cases, list):",
+    "        for i, c in enumerate(cases):",
+    "            if isinstance(c, dict):",
+    "                bad = non_finite_path(c.get('input'), 'input')",
+    "                if bad:",
+    "                    seed_suffix = f' (seed={seed})' if seed else ''",
+    "                    sys.stderr.write(f'{NON_FINITE_MARKER}: input-gen case #{i} {bad} is not a finite number{seed_suffix}. JSON has no Infinity or NaN; generators must emit finite numbers only.\\n')",
+    "                    return 2",
+    "    sys.stdout.write(proc.stdout)",
+    "    return 0",
+    "",
+    "if __name__ == '__main__':",
+    "    sys.exit(main())",
+    "",
+  ].join("\n");
+}
+
+/**
+ * Ensures grade-time draws from an already-locked input-gen command are checked for non-finite
+ * floats before keytool sends them to oracles (e.g. runs whose key locked before #106).
+ */
+export function ensureFiniteInputGenCommand(inputGenCommand: string, runDir: string): string {
+  const trimmed = inputGenCommand.trim();
+  if (!trimmed) return trimmed;
+  const oraclesDir = join(runDir, "oracles");
+  const wrapperPath = join(oraclesDir, "input-gen-wrapper.py");
+  const guardPath = join(oraclesDir, "input-gen-finite-guard.py");
+  if (trimmed === formatScriptCommand("python3", guardPath) && existsSync(guardPath)) {
+    return trimmed;
+  }
+  if (trimmed === formatScriptCommand("python3", wrapperPath) && existsSync(wrapperPath)) {
+    try {
+      if (readFileSync(wrapperPath, "utf8").includes(NON_FINITE_MARKER)) {
+        return trimmed;
+      }
+    } catch {
+      // Fall through to guard wrapper.
+    }
+  }
+  mkdirSync(oraclesDir, { recursive: true });
+  writeFileAtomic(guardPath, buildInputGenFiniteGuardSource(trimmed), 0o700);
+  chmodSync(guardPath, 0o700);
+  return formatScriptCommand("python3", guardPath);
+}
+
 export type SeededDrawResult =
   | { readonly ok: true; readonly cases: ReadonlyArray<PublicFixtureCase>; readonly rawStdout: string }
   | { readonly ok: false; readonly reason: string };
@@ -603,6 +711,16 @@ function parseInputGeneratorCases(
     return {
       ok: false,
       reason: opts.invalidJsonFormat(err instanceof Error ? err.message : String(err), rawStdout),
+    };
+  }
+  const overflow = findOverflowingFloat(rawStdout, (p) => {
+    const list = Array.isArray(p) ? p : isRecord(p) && Array.isArray(p.cases) ? p.cases : [];
+    return { cases: list.map((c) => ({ input: isRecord(c) ? c.input : undefined })) };
+  });
+  if (overflow) {
+    return {
+      ok: false,
+      reason: `${label} output ${overflow} is a number literal that overflows to infinity (seed=${seed}). JSON has no Infinity or NaN; emit finite numbers only.`,
     };
   }
   const rawCases = Array.isArray(parsed)

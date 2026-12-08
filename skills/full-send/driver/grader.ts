@@ -5,6 +5,9 @@ import { homedir } from "node:os";
 import { basename, dirname, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createIsolatedCheckoutAsync } from "./checker.ts";
+import { findOverflowingFloat, isRecord, NON_FINITE_MARKER } from "./codec.ts";
+import type { JournalStage } from "./journal_events.ts";
+import { type StopConvertible, type StopOutcome, TO_STOP_OUTCOME } from "./stop.ts";
 import {
   formatRunnerCommandForKeytool,
   FULL_SHA_RE,
@@ -69,6 +72,75 @@ export class GradeOracleDisagreementError extends Error {
         `ids=${report.disagreements.map((d) => d.id).join(", ")}).`,
     );
     this.name = "GradeOracleDisagreementError";
+  }
+}
+
+/**
+ * A grade input or oracle result that is not a finite number (#106). JSON has no Infinity or NaN, so
+ * the value cannot be judged, repaired or arbitrated; the run stops with a classified, resumable reason.
+ */
+export class NonFiniteNumberError extends Error implements StopConvertible {
+  readonly stopReason = "non_finite_number" as const;
+  constructor(
+    readonly detail: string,
+    readonly drawSeed?: string,
+  ) {
+    super(
+      `Hidden grading hit a value that is not a finite number: ${detail}. JSON has no Infinity or NaN, ` +
+        "so the key's generators and oracles must produce finite numbers only.",
+    );
+    this.name = "NonFiniteNumberError";
+  }
+
+  [TO_STOP_OUTCOME](stage: JournalStage, runId: string): StopOutcome {
+    return {
+      stage,
+      stopReason: this.stopReason,
+      question: `${this.message} Resume with \`fullsend resume ${runId}\`.`,
+      extra: {
+        error: this.message,
+        ...(this.drawSeed ? { drawSeed: this.drawSeed } : {}),
+      },
+    };
+  }
+}
+
+/**
+ * keytool's disagreement report is not JSON when Python wrote a non-finite float as bare Infinity/NaN.
+ * Python reads it back, so the report is parsed structurally there and the containing record's id named.
+ */
+const NON_FINITE_REPORT_PY = String.raw`
+import json, math, sys
+def bad(v, path):
+    if isinstance(v, float) and not math.isfinite(v):
+        return path
+    children = enumerate(v) if isinstance(v, list) else (v.items() if isinstance(v, dict) else ())
+    for k, x in children:
+        found = bad(x, f'{path}[{k}]' if isinstance(v, list) else f'{path}.{k}')
+        if found:
+            return found
+    return None
+report = json.loads(sys.stdin.read())
+draw_seed = report.get('draw_seed') if isinstance(report, dict) and isinstance(report.get('draw_seed'), str) else None
+for d in (report.get('disagreements') if isinstance(report, dict) else None) or []:
+    for field in ('input', 'expected_a', 'expected_b'):
+        path = bad(d.get(field), field) if isinstance(d, dict) else None
+        if path:
+            print(json.dumps({'id': str(d.get('id')), 'path': path, 'draw_seed': draw_seed}))
+            sys.exit(0)
+print('null')
+`;
+
+function nonFiniteInKeytoolReport(stdout: string): { readonly detail: string; readonly drawSeed?: string } | undefined {
+  const proc = Bun.spawnSync(["python3", "-c", NON_FINITE_REPORT_PY], { stdin: Buffer.from(stdout), stdout: "pipe", stderr: "pipe" });
+  if (proc.exitCode !== 0) return undefined;
+  try {
+    const hit = JSON.parse(proc.stdout.toString("utf8")) as { id: string; path: string; draw_seed?: string | null } | null;
+    if (!hit) return undefined;
+    const drawSeed = typeof hit.draw_seed === "string" && hit.draw_seed.trim() ? hit.draw_seed.trim() : undefined;
+    return { detail: `disagreement ${hit.id} has ${hit.path} that is not a finite number`, ...(drawSeed ? { drawSeed } : {}) };
+  } catch {
+    return undefined;
   }
 }
 
@@ -207,12 +279,17 @@ function parseOracleDisagreementReport(
     readonly familyA: string;
     readonly modelB: string;
     readonly familyB: string;
+    readonly drawSeed?: string;
   },
 ): OracleDisagreementReport {
   let raw: unknown;
   try {
     raw = JSON.parse(stdout.trim());
   } catch (err) {
+    const nonFinite = nonFiniteInKeytoolReport(stdout);
+    if (nonFinite) {
+      throw new NonFiniteNumberError(`keytool.py oracle-grade ${nonFinite.detail}`, nonFinite.drawSeed ?? fallback.drawSeed);
+    }
     throw new Error(
       `keytool.py oracle-grade exited 3 (DISAGREEMENTS) with invalid JSON stdout (${err instanceof Error ? err.message : String(err)}): ${stdout.trim()}`,
     );
@@ -499,6 +576,7 @@ export class KeytoolGrader implements Grader {
         familyA: oracleA?.family ?? "unknown",
         modelB: oracleB?.model ?? "oracle_b",
         familyB: oracleB?.family ?? "unknown",
+        ...(effectiveSeed ? { drawSeed: effectiveSeed } : {}),
       });
       throw new GradeOracleDisagreementError(report);
     }
@@ -509,6 +587,15 @@ export class KeytoolGrader implements Grader {
         stderrText && stdoutText && stderrText !== stdoutText
           ? `stderr=${stderrText}\nstdout=${stdoutText}`
           : stderrText || stdoutText;
+      const marked = detail.split("\n").find((l) => l.includes(NON_FINITE_MARKER));
+      if (marked) {
+        const seedMatch = marked.match(/\(seed=([^)]+?)(?::g\d+)?\)/u);
+        const nonFiniteSeed = seedMatch?.[1]?.trim() || effectiveSeed;
+        throw new NonFiniteNumberError(
+          marked.slice(marked.indexOf(NON_FINITE_MARKER) + NON_FINITE_MARKER.length + 1).trim(),
+          nonFiniteSeed,
+        );
+      }
       throw new Error(`keytool.py ${mode} failed with exit ${res.exitCode}: ${detail}`);
     }
     let parsed: Record<string, unknown>;
@@ -927,6 +1014,15 @@ export async function runJsonProtocolCommand(params: {
       return { ok: false, reason: `${label} results[${i}] is missing required 'value' field.` };
     }
     values.push(r.value);
+  }
+  const overflow = findOverflowingFloat(stdout.trim(), (p) => ({
+    results: (isRecord(p) && Array.isArray(p.results) ? p.results : []).map((r) => ({ value: isRecord(r) ? r.value : undefined })),
+  }));
+  if (overflow) {
+    return {
+      ok: false,
+      reason: `${label} output ${overflow} is a number literal that overflows to infinity. JSON has no Infinity or NaN; return finite numbers only.`,
+    };
   }
   return { ok: true, values, rawStdout: stdout.trim() };
 }

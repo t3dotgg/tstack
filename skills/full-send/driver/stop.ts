@@ -48,6 +48,7 @@ export const STOP_TABLE = {
   served_model_uncataloged: AUTO_TRANSIENT,
   auth_error: AUTO_TRANSIENT,
   key_oracle_protocol_failed: { resume: "auto", transient: false },
+  non_finite_number: { resume: "auto", transient: false },
   harness_nondeterministic: { resume: "auto", transient: false },
   harness_regressions_unresolved: LIMIT,
   harness_not_applicable_rejected: ANSWER,

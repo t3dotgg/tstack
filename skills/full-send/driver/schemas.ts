@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { findNonFiniteNumber } from "./codec.ts";
 
 export const CHECKER_ROLES = [
   "key_writer_a",
@@ -892,6 +893,15 @@ const PUBLIC_FIXTURE_DEF: OutputSchema<PublicFixtureCase> = {
       }
     } else {
       errors.push(`${path} missing required 'input_json' (or 'input')`);
+    }
+    // JSON.stringify writes Infinity (from 1e999, or an integer too large for a double) as null, so the
+    // oracles would be probed with a different input than the fixture states (#106).
+    const nonFinite = inputVal === undefined ? undefined : findNonFiniteNumber(inputVal, "input");
+    if (nonFinite) {
+      errors.push(
+        `${path}.${hasInputJson ? "input_json" : "input"} has ${nonFinite} that is not a finite number JavaScript can carry (it would reach the oracles as null); use finite numbers within double range`,
+      );
+      inputVal = undefined;
     }
     return layer && rule && (hasInputJson || hasRawInput) ? { layer, rule, input: inputVal } : undefined;
   },
