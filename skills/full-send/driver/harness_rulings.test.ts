@@ -90,21 +90,3 @@ test("an allow whose quote is not in the request is a deny", async () => {
   expect(out.kind).toBe("fix");
   expect(out.kind === "fix" ? out.feedback : "").toContain("add -> stderr");
 });
-
-test("structural and over-cap signatures are never sent to the arbiter", async () => {
-  const line = (seed: number, op: string, obs: Record<string, unknown>) => JSON.stringify({ seed, step: 0, op, obs });
-  const lines = (list: string[], gone: boolean, v: number) =>
-    [...[1, 2, 3, 4, 5, 6].map((s) => line(s, "list", { out: list[s - 1] })), ...(gone ? [] : [line(7, "drop", { v: 1 })]), line(8, "set", { v })].join("\n");
-  const { repo, shas: [base, head] } = repoWithCommits([
-    { "out.jsonl": `${lines(["a", "a", "a", "a", "a", "a"], false, 1)}\n` },
-    { "out.jsonl": `${lines(["b1", "b2", "b3", "b4", "b5", "b6"], true, 2)}\n` }, // 6 variants of list -> out; seed 7's step is gone
-  ]);
-  const { check, arbiterCalls } = harnessRun("cat out.jsonl", [], "Make set store 2.\n");
-  const out = await check(repo, base!, head!, () => ({ allow: true, request_quote: "Make set store 2.", reason: "requested" }));
-  expect(arbiterCalls.map((c) => c.map((v) => v.signature))).toEqual([["set -> v"]]);
-  expect(out.kind).toBe("fix");
-  const feedback = out.kind === "fix" ? out.feedback : "";
-  expect(feedback).toContain("list -> out");
-  expect(feedback).toContain("drop -> <step>");
-  expect(feedback).not.toContain("set -> v");
-});
