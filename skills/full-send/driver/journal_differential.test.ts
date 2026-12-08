@@ -975,7 +975,7 @@ describe("Step 2: codec, typed journal events, and split reducer", () => {
         type: "harness_variants_ruled",
         stage: "harness",
         transitionId: `${runId}:harness:ruled`,
-        payload: { headSha: head2, baseSha, rulings: [{ key: "k", signature: "add -> stderr", base: "a", candidate: "b", allow: false, reason: "not requested" }] },
+        payload: { headSha: head2, baseSha, rulings: [{ key: "k", signature: "add -> stderr", base: "a", candidate: "b", allow: false, steps: ["1:0"], reason: "not requested" }] },
       });
       // Dynamic routing & isolated write-attempt events likewise follow the golden fixture.
       append(jp, {

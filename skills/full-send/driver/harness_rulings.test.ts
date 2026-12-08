@@ -46,44 +46,64 @@ function harnessRun(command: string, allowed: ReadonlyArray<AllowedRow>, request
   return { check, arbiterCalls };
 }
 
-const APP = (usage: string, addError: string) =>
-  `#!/bin/sh\nUSAGE="${usage}"\ncase "$1" in\n  usage) echo "$USAGE" >&2; exit 2;;\n  add) if [ -z "$2" ]; then echo "${addError}; $USAGE" >&2; exit 2; fi; echo "added $2";;\nesac\n`;
+// `add` with no name prints USAGE; `add -` prints its own copy, USAGE2, so a head can change it separately.
+const APP = (usage: string, usage2: string, added = "added") =>
+  `#!/bin/sh\nUSAGE="${usage}"\nUSAGE2="${usage2}"\ncase "$1" in\n  usage) echo "$USAGE" >&2; exit 2;;\n  add) if [ -z "$2" ]; then echo "error: bad name; $USAGE" >&2; exit 2; fi; if [ "$2" = "-" ]; then echo "error: bad name; $USAGE2" >&2; exit 2; fi; echo "${added} $2";;\nesac\n`;
 const HARNESS = [
   "for seed in 1 2 3; do",
   `  printf '{"seed":%d,"step":0,"op":"usage","obs":{"usage_suffix":"%s"}}\\n' "$seed" "$(sh app.sh usage 2>&1)"`,
   `  printf '{"seed":%d,"step":1,"op":"add","obs":{"stderr":"%s"}}\\n' "$seed" "$(sh app.sh add 2>&1)"`,
-  `  printf '{"seed":%d,"step":2,"op":"add","obs":{"stdout":"%s"}}\\n' "$seed" "$(sh app.sh add "n$seed" 2>/dev/null)"`,
+  `  printf '{"seed":%d,"step":2,"op":"add","obs":{"stdout":"%s"}}\\n' "$seed" "$(sh app.sh add n 2>/dev/null)"`,
+  `  printf '{"seed":%d,"step":3,"op":"add","obs":{"stderr":"%s"}}\\n' "$seed" "$(sh app.sh add - 2>&1)"`,
   "done",
 ].join("\n");
 const REQUEST = "Add an `avg` command. Append ` | app avg` to the usage line.\n";
+// Longer than 600 characters, so a ruling has to see the full values.
+const OLD_USAGE = `usage: app ${"add|has|remove|rename|reset|".repeat(25)}`;
+const NEW_USAGE = `${OLD_USAGE} | app avg`;
 
 test("journey: a shared-output change the request asks for is ruled once by the arbiter; a real regression still goes to the builder", async () => {
-  const { repo, shas: [base, headA, headB] } = repoWithCommits([
-    { "app.sh": APP("usage: app add|has", "error: bad name") },
-    { "app.sh": APP("usage: app add|has | app avg", "error: bad name") },
-    { "app.sh": APP("usage: app add|has | app avg", "error: invalid name") },
+  const { repo, shas: [base, headA, headB, headC] } = repoWithCommits([
+    { "app.sh": APP(OLD_USAGE, OLD_USAGE) },
+    { "app.sh": APP(NEW_USAGE, OLD_USAGE) },
+    { "app.sh": APP(NEW_USAGE, OLD_USAGE, "Added") }, // the allowed variant again, plus a stdout regression
+    { "app.sh": APP(NEW_USAGE, NEW_USAGE) }, // the allowed variant at new steps (`add -`)
   ]);
+  expect(OLD_USAGE.length).toBeGreaterThan(600);
   const { check, arbiterCalls } = harnessRun(HARNESS, [{ obs: "usage_suffix", when_op: ["usage"] }], REQUEST);
   // The fake arbiter allows a change that only appends the requested suffix, quoting the request verbatim.
   const rule = (v: HarnessVariantToRule) =>
     String(v.candidate) === `${String(v.base)} | app avg`
       ? { allow: true, request_quote: "Append ` | app avg` to the usage line.", reason: "requested usage suffix" }
       : { allow: false, request_quote: "", reason: "not requested" };
+  const sent = (call: number) => arbiterCalls[call]!.map((v) => `${v.signature}: ${String(v.candidate).endsWith(" | app avg") ? "usage suffix" : String(v.candidate)}`);
 
   const a = await check(repo, base!, headA!, rule);
   expect(a.kind).toBe("passed");
-  expect(arbiterCalls.map((c) => c.map((v) => v.signature))).toEqual([["add -> stderr"]]);
+  expect(arbiterCalls.length).toBe(1);
+  expect(sent(0)).toEqual(["add -> stderr: usage suffix"]);
 
+  // Head B: the allowed variant stays masked at its ruled steps; only the new regression goes to the arbiter.
   const b = await check(repo, base!, headB!, rule);
+  expect(arbiterCalls.length).toBe(2);
+  expect(sent(1)).toEqual(["add -> stdout: Added n"]);
   expect(b.kind).toBe("fix");
-  expect(b.kind === "fix" ? b.feedback : "").toContain("add -> stderr");
-  expect(arbiterCalls.length).toBe(2); // only head B's new variant was sent; head A's ruling stays recorded
+  const bFeedback = b.kind === "fix" ? b.feedback : "";
+  expect(bFeedback).toContain("add -> stdout");
+  expect(bFeedback).not.toContain("add -> stderr");
+
+  // Head C: the same variant at steps it was never ruled on is ruled again; a deny goes to the builder.
+  const c = await check(repo, base!, headC!, () => ({ allow: false, request_quote: "", reason: "not at these steps" }));
+  expect(arbiterCalls.length).toBe(3);
+  expect(sent(2)).toEqual(["add -> stderr: usage suffix"]);
+  expect(c.kind).toBe("fix");
+  expect(c.kind === "fix" ? c.feedback : "").toContain("add -> stderr");
 });
 
 test("an allow whose quote is not in the request is a deny", async () => {
   const { repo, shas: [base, headA] } = repoWithCommits([
-    { "app.sh": APP("usage: app add|has", "error: bad name") },
-    { "app.sh": APP("usage: app add|has | app avg", "error: bad name") },
+    { "app.sh": APP(OLD_USAGE, OLD_USAGE) },
+    { "app.sh": APP(NEW_USAGE, OLD_USAGE) },
   ]);
   const { check } = harnessRun(HARNESS, [{ obs: "usage_suffix", when_op: ["usage"] }], REQUEST);
   const out = await check(repo, base!, headA!, () => ({ allow: true, request_quote: "the request says every op may change stderr", reason: "made up" }));
