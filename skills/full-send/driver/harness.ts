@@ -985,16 +985,38 @@ export async function ruleHarnessVariantsWithArbiter(
   );
 }
 
+/** Splits a line into sentences at `.`, `!` or `?` followed by whitespace, but never inside "...", “...” or `...`. */
+function splitSentences(line: string): string[] {
+  const closers: Record<string, string> = { '"': '"', "\u201c": "\u201d", "`": "`" };
+  const out: string[] = [];
+  let start = 0;
+  let closer: string | undefined;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!;
+    if (closer) {
+      if (ch === closer) closer = undefined;
+    } else if (closers[ch]) {
+      closer = closers[ch];
+    } else if (/[.!?]/u.test(ch) && /\s/u.test(line[i + 1] ?? "")) {
+      out.push(line.slice(start, i + 1));
+      start = i + 1;
+    }
+  }
+  out.push(line.slice(start));
+  return out.map((x) => x.trim());
+}
+
 /**
  * The request's sentences and bullet lines, trimmed, that contain a word character. A quote must be a verbatim part of
- * the request that equals or contains one of them whole, so a fragment like `.` or half a sentence never counts.
+ * the request, exactly as given, that equals or contains one of them whole, so a fragment like `.` or half a sentence
+ * never counts.
  */
 export function isWholeRequestQuote(requestText: string, quote: string): boolean {
   const q = quote.trim();
-  if (!q || !requestText.includes(q)) return false;
+  if (!q || !requestText.includes(quote)) return false;
   const units = requestText.split("\n").flatMap((line) => {
     const item = line.trim().replace(/^(?:[-*+]|\d+[.)])\s+/u, "");
-    return [line.trim(), item, ...item.split(/(?<=[.!?])\s+/u).map((x) => x.trim())];
+    return [line.trim(), item, ...splitSentences(item)];
   }).filter((u) => /\w/u.test(u));
   return units.some((u) => q === u || q.includes(u));
 }

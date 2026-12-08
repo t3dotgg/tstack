@@ -118,4 +118,5 @@ test("an allow whose quote is not in the request is a deny", async () => {
   expect(out.kind === "fix" ? out.feedback : "").toContain("add -> stderr");
   // A verbatim fragment that is not a whole sentence is no proof either.
   expect(isWholeRequestQuote(REQUEST, ".")).toBe(false);
+  expect(isWholeRequestQuote('Preserve the exact text "Error. Retry now. Contact support."\n', "Retry now.")).toBe(false);
 });
