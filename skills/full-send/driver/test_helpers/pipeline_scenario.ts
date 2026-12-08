@@ -53,6 +53,7 @@ export function initGitRepo(
   } else {
     runGit(["remote", "add", "origin", "https://github.com/BrettHamlin/tstack.git"], dir);
   }
+  runGit(["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"], dir);
   const file = opts?.initialFile ?? "app.ts";
   writeFileSync(join(dir, file), opts?.initialContent ?? "export const answer = 41;\n");
   runGit(["add", file], dir);

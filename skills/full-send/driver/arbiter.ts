@@ -3,18 +3,24 @@ import { join } from "node:path";
 import { assembleBrief, verifyBriefIntegrity } from "./brief.ts";
 import { runChecker } from "./checker.ts";
 import {
+  allHistoricalFamilies,
   appendJournalEvent,
   applyCategoryGeneralRulePolicy,
   type ArbiterRulingRecord,
   type CheckerRunRecord,
   computeCategoryStateBeforeSeq,
   type DowngradedFindingRecord,
+  effectiveAssignment,
+  effectiveLockForState,
+  isDynamicLock,
   parseJournalFile,
   type RecordedDecisionRecord,
+  type ReplayedRunState,
   replayJournalIfPresent,
   sha256Bytes,
 } from "./journal.ts";
-import { inferModelFamily, type LockFile, type ModelFamily } from "./lock.ts";
+import { arbiterCheckEdgesForStage, edgesForSlots, evaluateDistinctFamilyEdges, type SlotName } from "./graph.ts";
+import { getSlotConfig, type LockFile, requireSlotConfig, verifySlotFamily } from "./lock.ts";
 import {
   type ArbiterOutput,
   type ArbiterPrecedentCitation,
@@ -55,47 +61,66 @@ export class UpheldBlockerRedisputeError extends Error {
 }
 
 export interface ThreeFamilyTuple {
-  readonly builderFamily: ModelFamily;
-  readonly reviewerFamily: ModelFamily;
-  readonly arbiterFamily: ModelFamily;
+  readonly builderFamily: string;
+  readonly reviewerFamily: string;
+  readonly arbiterFamily: string;
 }
 
-function resolveVerifiedRoleFamily(roleName: "builder" | "reviewer" | "arbiter", lock: LockFile): ModelFamily {
-  const cfg = lock.roles[roleName];
-  if (!cfg) {
-    throw new ThirdFamilyViolationError(`Lock file is missing required role '${roleName}'.`);
-  }
-  const inferred = inferModelFamily(cfg.model);
-  if (inferred !== null && inferred !== cfg.family) {
-    throw new ThirdFamilyViolationError(
-      `Role '${roleName}' declares family '${cfg.family}' but model '${cfg.model}' belongs to '${inferred}'.`,
-    );
-  }
-  return inferred ?? cfg.family;
+function resolveVerifiedRoleFamily(
+  slot: "builder" | "fix_builder" | "reviewer" | "review_arbiter",
+  lock: LockFile,
+): string {
+  return verifySlotFamily(lock, slot, (message) => new ThirdFamilyViolationError(message));
 }
 
 /**
- * Enforces Design §5: the arbiter MUST belong to a strictly third model family,
- * distinct from BOTH builder and reviewer (and builder != reviewer).
+ * Enforces Design §5: the review arbiter MUST belong to a strictly third model family,
+ * distinct from BOTH builder and reviewer (and builder != reviewer), plus fix_builder edges on Lock v2.
  */
-export function assertThirdFamilyArbiter(lock: LockFile): ThreeFamilyTuple {
-  const builderFamily = resolveVerifiedRoleFamily("builder", lock);
-  const reviewerFamily = resolveVerifiedRoleFamily("reviewer", lock);
-  const arbiterFamily = resolveVerifiedRoleFamily("arbiter", lock);
+export function assertThirdFamilyArbiter(lock: LockFile, state?: ReplayedRunState): ThreeFamilyTuple {
+  const effectiveLock = state ? effectiveLockForState(lock, state) : lock;
+  const builderFamily = resolveVerifiedRoleFamily("builder", effectiveLock);
+  const reviewerFamily = resolveVerifiedRoleFamily("reviewer", effectiveLock);
+  const arbiterFamily = resolveVerifiedRoleFamily("review_arbiter", effectiveLock);
+  const fixBuilderFamily = effectiveLock.version === 2 ? resolveVerifiedRoleFamily("fix_builder", effectiveLock) : undefined;
 
-  if (arbiterFamily === builderFamily) {
+  const current: Partial<Record<SlotName, string>> = {
+    builder: builderFamily,
+    reviewer: reviewerFamily,
+    review_arbiter: arbiterFamily,
+    ...(fixBuilderFamily !== undefined ? { fix_builder: fixBuilderFamily } : {}),
+  };
+  const violations = evaluateDistinctFamilyEdges({
+    current,
+    ...(state && isDynamicLock(effectiveLock) ? { history: allHistoricalFamilies(state) } : {}),
+    edges: arbiterCheckEdgesForStage("review", effectiveLock.version),
+  });
+  if (violations.length > 0) {
+    const builderCfg = requireSlotConfig(effectiveLock, "builder");
+    const reviewerCfg = requireSlotConfig(effectiveLock, "reviewer");
+    const arbiterCfg = requireSlotConfig(effectiveLock, "review_arbiter");
+    const byPair = new Map(violations.map((v) => [`${v.pair[0]}:${v.pair[1]}`, v]));
+
+    if (byPair.has("builder:review_arbiter")) {
+      throw new ThirdFamilyViolationError(
+        `Third-family violation: arbiter (${arbiterCfg.model}, family '${arbiterFamily}') shares family with builder (${builderCfg.model}, family '${builderFamily}').`,
+      );
+    }
+    if (byPair.has("review_arbiter:reviewer")) {
+      throw new ThirdFamilyViolationError(
+        `Third-family violation: arbiter (${arbiterCfg.model}, family '${arbiterFamily}') shares family with reviewer (${reviewerCfg.model}, family '${reviewerFamily}').`,
+      );
+    }
+    if (byPair.has("builder:reviewer")) {
+      throw new ThirdFamilyViolationError(
+        `Cross-family violation: builder (${builderCfg.model}, family '${builderFamily}') and reviewer (${reviewerCfg.model}, family '${reviewerFamily}') share family '${builderFamily}'.`,
+      );
+    }
+    const first = violations[0]!;
+    const leftCfg = requireSlotConfig(effectiveLock, first.pair[0]);
+    const rightCfg = requireSlotConfig(effectiveLock, first.pair[1]);
     throw new ThirdFamilyViolationError(
-      `Third-family violation: arbiter (${lock.roles.arbiter.model}, family '${arbiterFamily}') shares family with builder (${lock.roles.builder.model}, family '${builderFamily}').`,
-    );
-  }
-  if (arbiterFamily === reviewerFamily) {
-    throw new ThirdFamilyViolationError(
-      `Third-family violation: arbiter (${lock.roles.arbiter.model}, family '${arbiterFamily}') shares family with reviewer (${lock.roles.reviewer.model}, family '${reviewerFamily}').`,
-    );
-  }
-  if (builderFamily === reviewerFamily) {
-    throw new ThirdFamilyViolationError(
-      `Cross-family violation: builder (${lock.roles.builder.model}, family '${builderFamily}') and reviewer (${lock.roles.reviewer.model}, family '${reviewerFamily}') share family '${builderFamily}'.`,
+      `Third-family violation: ${first.pair[0]} (${leftCfg.model}, family '${first.family}') shares family with ${first.pair[1]} (${rightCfg.model}, family '${first.family}').`,
     );
   }
   return { builderFamily, reviewerFamily, arbiterFamily };
@@ -199,7 +224,7 @@ export type EvaluatedArbiterOutcome =
       readonly settledDismissal: true;
       readonly recordDecision: true;
       readonly precedent: ArbiterPrecedentCitation;
-      readonly agreeingFamilies: readonly [ModelFamily, ModelFamily];
+      readonly agreeingFamilies: readonly [string, string];
       readonly stopForOwner: false;
     }
   | {
@@ -208,7 +233,7 @@ export type EvaluatedArbiterOutcome =
       readonly settledDismissal: false;
       readonly recordDecision: true;
       readonly precedent: ArbiterPrecedentCitation;
-      readonly agreeingFamilies: readonly [ModelFamily, ModelFamily];
+      readonly agreeingFamilies: readonly [string, string];
       readonly stopForOwner: false;
     }
   | {
@@ -273,10 +298,22 @@ export function evaluateArbiterRuling(
     stopReasons.push("irreversible");
   }
 
-  let agreeingFamilies: readonly [ModelFamily, ModelFamily] | null = null;
-  if (output.agrees_with === "builder" && families.arbiterFamily !== families.builderFamily) {
+  let agreeingFamilies: readonly [string, string] | null = null;
+  if (
+    output.agrees_with === "builder" &&
+    evaluateDistinctFamilyEdges({
+      current: { review_arbiter: families.arbiterFamily, builder: families.builderFamily },
+      edges: edgesForSlots(["review_arbiter", "builder"]),
+    }).length === 0
+  ) {
     agreeingFamilies = [families.arbiterFamily, families.builderFamily];
-  } else if (output.agrees_with === "reviewer" && families.arbiterFamily !== families.reviewerFamily) {
+  } else if (
+    output.agrees_with === "reviewer" &&
+    evaluateDistinctFamilyEdges({
+      current: { review_arbiter: families.arbiterFamily, reviewer: families.reviewerFamily },
+      edges: edgesForSlots(["review_arbiter", "reviewer"]),
+    }).length === 0
+  ) {
     agreeingFamilies = [families.arbiterFamily, families.reviewerFamily];
   } else {
     stopReasons.push("no_two_family_agreement");
@@ -364,8 +401,20 @@ export function isVerifiedSettledDismissal(
   checkers?: Readonly<Record<string, CheckerRunRecord>>,
 ): boolean {
   if (ruling.outcome !== "dismissed" && ruling.outcome !== "decided_for_builder") return false;
-  if (ruling.arbiterFamily === ruling.builderFamily || ruling.arbiterFamily === ruling.reviewerFamily) return false;
-  const lockedArbiter = lock.roles.arbiter;
+  const rulingArbiterEdges = arbiterCheckEdgesForStage("review", 1).filter(
+    (e) => e.left === "review_arbiter" || e.right === "review_arbiter",
+  );
+  const rulingViolations = evaluateDistinctFamilyEdges({
+    current: {
+      review_arbiter: ruling.arbiterFamily,
+      builder: ruling.builderFamily,
+      reviewer: ruling.reviewerFamily,
+    },
+    edges: rulingArbiterEdges,
+  });
+  if (rulingViolations.length > 0) return false;
+  const lockedArbiter = getSlotConfig(lock, "review_arbiter");
+  if (!lockedArbiter) return false;
   if (
     ruling.arbiterProvider !== lockedArbiter.provider ||
     ruling.arbiterModel !== lockedArbiter.model ||
@@ -559,15 +608,14 @@ export async function runArbiter(params: RunArbiterParams): Promise<RunArbiterRe
     throw new Error(`Cannot invoke arbiter for '${params.finding.id}' without a non-empty builder dispute reason.`);
   }
 
-  // Strict third-family lock BEFORE creating any brief, clone, project, or thread.
-  const families = assertThirdFamilyArbiter(params.lock);
-
   const requestPath = params.requestPath ?? join(params.runDir, "request.txt");
   const journalPath = params.journalPath ?? join(params.runDir, "journal.jsonl");
   const findingKey = computeFindingKey(params.finding);
   const idSlug = findingIdSlug(params.finding.id);
 
   const existingState = replayJournalIfPresent(journalPath);
+  // Strict third-family lock BEFORE creating any brief, clone, project, or thread.
+  const families = assertThirdFamilyArbiter(params.lock, existingState);
   if (existingState) {
     const priorUpheld = findUpheldRulingOnHead(
       params.finding,
@@ -656,6 +704,7 @@ export async function runArbiter(params: RunArbiterParams): Promise<RunArbiterRe
     repoRoot: params.repoRoot,
     workRoot: params.workRoot,
     role: "arbiter",
+    slot: "review_arbiter",
     commitSha: params.headSha,
     baseSha: params.baseSha,
     brief: briefRef,
@@ -854,9 +903,9 @@ export type ResolveDisputesResult =
     };
 
 export async function resolveDisputesWithArbiter(params: ResolveDisputesParams): Promise<ResolveDisputesResult> {
-  const families = assertThirdFamilyArbiter(params.lock);
   const journalPath = params.journalPath ?? join(params.runDir, "journal.jsonl");
   const initialState = replayJournalIfPresent(journalPath);
+  const families = assertThirdFamilyArbiter(params.lock, initialState);
   const existingRulings = initialState?.arbiterRulings ?? [];
   const existingDecisions = initialState?.decisionsMade ?? [];
   const existingDowngrades = initialState?.downgradedFindings ?? [];
@@ -893,14 +942,25 @@ export async function resolveDisputesWithArbiter(params: ResolveDisputesParams):
     let decisionRecord: RecordedDecisionRecord | undefined;
 
     if (replayedRuling) {
-      const lockedArbiter = params.lock.roles.arbiter;
+      const lockedArbiter =
+        (initialState ? effectiveAssignment(initialState, "review_arbiter", params.lock) : undefined) ??
+        requireSlotConfig(params.lock, "review_arbiter");
       const checkerRec = initialState?.checkers[replayedRuling.clientRequestId];
-      if (
-        replayedRuling.arbiterProvider !== lockedArbiter.provider ||
-        replayedRuling.arbiterModel !== lockedArbiter.model ||
-        replayedRuling.arbiterFamily !== families.arbiterFamily ||
-        !rulingMatchesCompletedChecker(replayedRuling, checkerRec)
-      ) {
+      const matchesCurrentArbiter =
+        replayedRuling.arbiterProvider === lockedArbiter.provider &&
+        replayedRuling.arbiterModel === lockedArbiter.model &&
+        replayedRuling.arbiterFamily === families.arbiterFamily;
+      const matchesHistoricalDynamicArbiter =
+        isDynamicLock(params.lock) &&
+        Boolean(
+          initialState?.routing?.acceptedHistory.review_arbiter?.some(
+            (h) =>
+              h.provider === replayedRuling.arbiterProvider &&
+              h.model === replayedRuling.arbiterModel &&
+              h.family === replayedRuling.arbiterFamily,
+          ),
+        );
+      if ((!matchesCurrentArbiter && !matchesHistoricalDynamicArbiter) || !rulingMatchesCompletedChecker(replayedRuling, checkerRec)) {
         throw new Error(
           `Journaled arbiter ruling '${replayedRuling.clientRequestId}' disagrees with locked third-family arbiter or completed checker output.`,
         );

@@ -125,10 +125,10 @@ describe("R-P23: one submit-now turn at the soft cap before any checker cap inte
       const brief = s.brief("rp23-wall");
       const cid = s.cid("rp23-wall");
       s.injectWaitTimeout("rp23-wall");
-      const lock: LockFile = {
-        ...s.lock,
-        roles: { ...s.lock.roles, reviewer: { ...s.lock.roles.reviewer, softCapMaxMs: 100 } },
-      };
+      const lock: LockFile =
+        s.lock.version === 1
+          ? { ...s.lock, roles: { ...s.lock.roles, reviewer: { ...s.lock.roles.reviewer, softCapMaxMs: 100 } } }
+          : { ...s.lock, roles: { ...s.lock.roles, reviewer: { ...s.lock.roles.reviewer, softCapMaxMs: 100 } } };
       let items = 1;
       let steeredAtMs: number | undefined;
       const client = wrapClient(s.client, (name, args, next) => {

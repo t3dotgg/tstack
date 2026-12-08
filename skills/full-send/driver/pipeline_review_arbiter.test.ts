@@ -15,7 +15,7 @@ import {
   type ArbiterRulingRecord,
   type JournalEventType,
 } from "./journal.ts";
-import { defaultLockPath, loadLockFile } from "./lock.ts";
+import { defaultLockPath, loadLockFile, requireSlotConfig } from "./lock.ts";
 import { buildReviewFixFeedback, prepareDetachedResume } from "./pipeline.ts";
 import { runPreflight } from "./preflight.ts";
 import {
@@ -518,8 +518,8 @@ describe("category general-rule policy and auto-downgrade", () => {
     const dgFinding = makeFinding("U1", "blocker", "other", "same finding", { file: "a.ts" });
     const upheldRec: ArbiterRulingRecord = {
       round: 1, headSha: headHex, findingId: "U1", findingKey: computeFindingKey(dgFinding), finding: dgFinding,
-      builderReason: "dispute", arbiterProvider: defaultLock.roles.arbiter.provider, arbiterModel: defaultLock.roles.arbiter.model,
-      arbiterFamily: defaultLock.roles.arbiter.family, builderFamily: defaultLock.roles.builder.family, reviewerFamily: defaultLock.roles.reviewer.family,
+      builderReason: "dispute", arbiterProvider: requireSlotConfig(defaultLock, "review_arbiter").provider, arbiterModel: requireSlotConfig(defaultLock, "review_arbiter").model,
+      arbiterFamily: requireSlotConfig(defaultLock, "review_arbiter").family, builderFamily: defaultLock.roles.builder.family, reviewerFamily: defaultLock.roles.reviewer.family,
       briefId: "b1", briefSha256: "c".repeat(64), clientRequestId: "cid-u1", ruling: "uphold", agreesWith: "reviewer",
       category: "retry-edge", precedentEstablishesReading: false, precedentCited: null, reversible: true, decision: "fix",
       reason: "upheld", outcome: "upheld", recordedSeq: 5, recordedAt: "2026-12-04T00:00:00.000Z",

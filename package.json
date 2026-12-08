@@ -2,7 +2,7 @@
   "name": "tstack",
   "private": true,
   "scripts": {
-    "typecheck": "tsc --noEmit",
+    "typecheck": "(test -x node_modules/.bin/tsc || bun install --frozen-lockfile --silent) && node_modules/.bin/tsc --noEmit",
     "test:driver": "bun test skills/full-send/driver/"
   },
   "devDependencies": {

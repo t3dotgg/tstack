@@ -20,7 +20,9 @@ import type {
   RunnerDescriptor,
 } from "./schemas.ts";
 import type { HarnessDecidedPayload, HarnessRecordedPayload, HarnessVariantsRuledPayload } from "./harness.ts";
-import type { ModelSelection } from "./t3.ts";
+import type { SlotName } from "./graph.ts";
+import type { ResolvedRouteValue, RoleLockConfigV2 } from "./lock.ts";
+import type { ModelSelection, RouteErrorClass } from "./t3.ts";
 
 export const PIPELINE_STAGES = [
   "intake",
@@ -108,6 +110,13 @@ export const JOURNAL_EVENT_TYPES = [
   "split_decided",
   "part_started",
   "part_completed",
+  "assignment_epoch",
+  "dispatch_reserved",
+  "attempt_prepared",
+  "attempt_bound",
+  "attempt_verified",
+  "attempt_accepted",
+  "attempt_quarantined",
 ] as const;
 
 export type JournalEventType = (typeof JOURNAL_EVENT_TYPES)[number];
@@ -947,6 +956,7 @@ export interface RunStoppedBase {
   readonly logPath?: string;
   readonly drawSeed?: string;
   readonly disagreementIds?: ReadonlyArray<string>;
+  readonly earliestResetAt?: string;
   readonly details?: Readonly<Record<string, unknown>>;
 }
 
@@ -1086,6 +1096,186 @@ export interface ReplayedRunState {
   readonly extraLimits: Readonly<Record<string, number>>;
   readonly splitParent?: SplitParentRecord;
   readonly split?: SplitStateRecord;
+  readonly routing?: RoutingStateRecord;
+}
+
+// --- Dynamic routing & crash-safe write-attempt events ---
+
+export interface AssignmentEpochPayload {
+  readonly epoch: number;
+  readonly snapshotId: string;
+  readonly mode: "initial" | "resolve_remaining";
+  readonly reason?: string;
+  readonly assignments: Readonly<Partial<Record<SlotName, RoleLockConfigV2>>>;
+  readonly pinnedSlots?: ReadonlyArray<SlotName>;
+  readonly reassignedSlots?: ReadonlyArray<SlotName>;
+  readonly inheritedHistoricalFamilies?: Readonly<Partial<Record<SlotName, ReadonlyArray<string>>>>;
+}
+
+export interface AssignmentEpochRecord extends AssignmentEpochPayload, RecordedStamp {}
+
+export interface DispatchReservedPayload {
+  readonly reservationId: string;
+  readonly epoch: number;
+  readonly slot: SlotName;
+  readonly clientRequestId: string;
+  readonly pinReason: "in_flight" | string;
+  readonly family: string;
+  readonly provider: string;
+  readonly model: string;
+  readonly canonicalModel?: string;
+  readonly resolvedRoute?: ResolvedRouteValue;
+}
+
+export interface DispatchReservationRecord extends DispatchReservedPayload, RecordedStamp {}
+
+export interface AttemptPreparedPayload {
+  readonly attemptId: string;
+  readonly slot: SlotName;
+  readonly epoch: number;
+  readonly clientRequestId: string;
+  readonly baseHeadSha: string;
+  readonly acceptedRef: string;
+  readonly worktreePath?: string;
+  readonly branch?: string;
+  readonly provider: string;
+  readonly model: string;
+  readonly family: string;
+  readonly canonicalModel?: string;
+  readonly resolvedRoute?: ResolvedRouteValue;
+  readonly rehydrated?: boolean;
+}
+
+export interface AttemptBoundPayload {
+  readonly attemptId: string;
+  readonly slot: SlotName;
+  readonly epoch: number;
+  readonly clientRequestId: string;
+  readonly threadId: string;
+  readonly threadRunId?: string;
+  readonly worktreePath?: string;
+}
+
+export interface AttemptVerifiedPayload {
+  readonly attemptId: string;
+  readonly slot: SlotName;
+  readonly epoch: number;
+  readonly clientRequestId: string;
+  readonly threadId?: string;
+  readonly baseHeadSha: string;
+  readonly candidateHeadSha: string;
+  readonly acceptedRef: string;
+  readonly branch?: string;
+  readonly requestEvidence?: Readonly<Record<string, unknown>>;
+  readonly bugfixTestProof?: Readonly<Record<string, unknown>>;
+  readonly servedModel?: string;
+  readonly family: string;
+  readonly provider: string;
+  readonly model: string;
+  readonly canonicalModel?: string;
+}
+
+export interface AttemptAcceptedPayload {
+  readonly attemptId: string;
+  readonly slot: SlotName;
+  readonly epoch: number;
+  readonly clientRequestId: string;
+  readonly threadId?: string;
+  readonly baseHeadSha: string;
+  readonly candidateHeadSha: string;
+  readonly acceptedRef: string;
+  readonly branch?: string;
+  readonly family: string;
+  readonly provider: string;
+  readonly model: string;
+  readonly canonicalModel?: string;
+  readonly resolvedRoute?: ResolvedRouteValue;
+}
+
+export interface AttemptQuarantinedPayload {
+  readonly attemptId: string;
+  readonly slot: SlotName;
+  readonly epoch: number;
+  readonly clientRequestId?: string;
+  readonly threadId?: string;
+  readonly reason: string;
+  readonly errorClass: RouteErrorClass | string;
+  readonly servedModel?: string;
+  readonly provider?: string;
+  readonly model?: string;
+  readonly family?: string;
+  readonly worktreePath?: string;
+}
+
+export interface WriteAttemptRecord {
+  readonly attemptId: string;
+  readonly slot: SlotName;
+  readonly epoch: number;
+  readonly clientRequestId: string;
+  readonly status: "prepared" | "bound" | "verified" | "accepted" | "quarantined";
+  readonly baseHeadSha: string;
+  readonly candidateHeadSha?: string;
+  readonly acceptedRef: string;
+  readonly worktreePath?: string;
+  readonly branch?: string;
+  readonly threadId?: string;
+  readonly threadRunId?: string;
+  readonly provider: string;
+  readonly model: string;
+  readonly family: string;
+  readonly canonicalModel?: string;
+  readonly resolvedRoute?: ResolvedRouteValue;
+  readonly rehydrated?: boolean;
+  readonly requestEvidence?: Readonly<Record<string, unknown>>;
+  readonly bugfixTestProof?: Readonly<Record<string, unknown>>;
+  readonly servedModel?: string;
+  readonly quarantineReason?: string;
+  readonly quarantineErrorClass?: string;
+  readonly preparedSeq: number;
+  readonly boundSeq?: number;
+  readonly verifiedSeq?: number;
+  readonly acceptedSeq?: number;
+  readonly quarantinedSeq?: number;
+}
+
+export interface SlotHistoryEntry {
+  readonly attemptId: string;
+  readonly slot: SlotName;
+  readonly epoch: number;
+  readonly family: string;
+  readonly provider: string;
+  readonly model: string;
+  readonly canonicalModel?: string;
+  readonly candidateHeadSha?: string;
+  readonly threadId?: string;
+  readonly recordedSeq: number;
+  readonly recordedAt: string;
+}
+
+export interface EffectiveThreadRecord {
+  readonly slot: SlotName;
+  readonly threadId: string;
+  readonly threadRunId?: string;
+  readonly epoch: number;
+  readonly attemptId?: string;
+  readonly clientRequestId: string;
+  readonly provider: string;
+  readonly model: string;
+  readonly family: string;
+  readonly canonicalModel?: string;
+  readonly resolvedRoute?: ResolvedRouteValue;
+  readonly updatedSeq: number;
+}
+
+export interface RoutingStateRecord {
+  readonly currentEpoch: number;
+  readonly snapshotId?: string;
+  readonly epochs: ReadonlyArray<AssignmentEpochRecord>;
+  readonly reservations: Readonly<Record<string, DispatchReservationRecord>>;
+  readonly attempts: Readonly<Record<string, WriteAttemptRecord>>;
+  readonly acceptedHistory: Readonly<Partial<Record<SlotName, ReadonlyArray<SlotHistoryEntry>>>>;
+  readonly effectiveThreads: Readonly<Partial<Record<SlotName, EffectiveThreadRecord>>>;
+  readonly inheritedHistoricalFamilies?: Readonly<Partial<Record<SlotName, ReadonlyArray<string>>>>;
 }
 
 // --- Split stage ---
@@ -1095,6 +1285,8 @@ export interface SplitParentRecord {
   readonly partId: string;
   /** Set when the part is a behavior-preserving refactor: the only files it may change. */
   readonly refactorScope?: ReadonlyArray<string>;
+  /** Accepted-attempt families inherited from the parent run for Lock v2 family-independence constraints. */
+  readonly historicalFamilies?: Readonly<Partial<Record<SlotName, ReadonlyArray<string>>>>;
 }
 
 export interface SplitPartSpec {
@@ -1235,6 +1427,13 @@ export interface JournalEventPayloadMap {
   readonly split_decided: SplitDecidedPayload;
   readonly part_started: PartStartedPayload;
   readonly part_completed: PartCompletedPayload;
+  readonly assignment_epoch: AssignmentEpochPayload;
+  readonly dispatch_reserved: DispatchReservedPayload;
+  readonly attempt_prepared: AttemptPreparedPayload;
+  readonly attempt_bound: AttemptBoundPayload;
+  readonly attempt_verified: AttemptVerifiedPayload;
+  readonly attempt_accepted: AttemptAcceptedPayload;
+  readonly attempt_quarantined: AttemptQuarantinedPayload;
 }
 
 export interface JournalEntryOf<T extends JournalEventType> {

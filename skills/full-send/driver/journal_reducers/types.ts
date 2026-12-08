@@ -48,6 +48,7 @@ import {
   type ReportEmittedRecord,
   type ReviewLoopRecord,
   type ReviewRoundRecord,
+  type RoutingStateRecord,
   type RunStatus,
   type RunStoppedRecord,
   type SplitParentRecord,
@@ -163,6 +164,7 @@ export interface ReducerContext {
   bumpCategoryCount(rawCategory: unknown): void;
   splitParent?: SplitParentRecord;
   split?: SplitStateRecord;
+  routing?: RoutingStateRecord;
 }
 
 export function createReducerContext(first: JournalEntry): ReducerContext {
@@ -337,6 +339,7 @@ export function finalizeReducerContext(
     extraLimits: ctx.extraLimits,
     ...(ctx.splitParent ? { splitParent: ctx.splitParent } : {}),
     ...(ctx.split ? { split: ctx.split } : {}),
+    ...(ctx.routing ? { routing: ctx.routing } : {}),
   };
 }
 

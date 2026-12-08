@@ -18,12 +18,20 @@ import {
   type CheckerForbiddenToolViolation,
   type CheckerJournalEventType,
   type CheckerRunRecord,
+  effectiveAssignment,
+  isDynamicLock,
   type JournalEventPayloadMap,
   type JournalStage,
   replayJournalIfPresent,
 } from "./journal.ts";
 import { type StopOutcome, TO_STOP_OUTCOME } from "./stop.ts";
-import { type LockFile, softCapMs } from "./lock.ts";
+import type { SlotName } from "./graph.ts";
+import { getSlotConfig, type LockFile, softCapMs } from "./lock.ts";
+import {
+  assertReservationEpochFresh,
+  checkServedModelConsistency,
+  executeWithSlotFailover,
+} from "./routing.ts";
 import {
   type CheckerOutputByRole,
   type CheckerRole,
@@ -34,6 +42,7 @@ import {
   validateCheckerOutput,
 } from "./schemas.ts";
 import {
+  capabilitiesSupportsEffectiveAccess,
   CheckerCapExceededError,
   type CheckerCapKind,
   classifyThreadInspectionIdleState,
@@ -317,6 +326,8 @@ export interface RunCheckerParams<R extends CheckerRole = CheckerRole, Out = Che
   readonly repoRoot: string;
   readonly workRoot?: string;
   readonly role: R;
+  /** Lock slot used to look up model assignment (e.g. "key_arbiter" vs "review_arbiter" while keeping role="arbiter"). */
+  readonly slot?: SlotName;
   readonly commitSha: string;
   readonly baseSha?: string;
   readonly brief: CheckerBriefRef;
@@ -338,6 +349,12 @@ export interface RunCheckerParams<R extends CheckerRole = CheckerRole, Out = Che
   readonly baseOnly?: boolean;
   readonly outputSchemaOverride?: Record<string, unknown>;
   readonly validateOutputOverride?: (raw: unknown) => Out;
+  /** Epoch fenced by `reserveParallelDispatches`; verified right before forwarding launch. */
+  readonly expectedEpoch?: number;
+  /** Skip redundant pre-dispatch `t3_validate_assignment` when caller already reserved this dispatch. */
+  readonly skipPreDispatchValidation?: boolean;
+  /** Backoff base ms for transient rate-limit retries in dynamic routing (overridable in tests). */
+  readonly rateLimitBackoffMs?: number;
 }
 
 export interface RunCheckerResult<R extends CheckerRole = CheckerRole, Out = CheckerOutputByRole[R]> {
@@ -368,6 +385,40 @@ function runGit(args: ReadonlyArray<string>, cwd?: string): string {
   return proc.stdout.toString("utf8").trim();
 }
 
+async function runGitAsync(args: ReadonlyArray<string>, cwd?: string): Promise<string> {
+  const proc = Bun.spawn(["git", ...args], {
+    cwd,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [exitCode, stdoutText, stderrText] = await Promise.all([
+    proc.exited,
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+  ]);
+  if (exitCode !== 0) {
+    throw new Error(`git ${args.join(" ")} failed (exit ${exitCode}): ${stderrText.trim()}`);
+  }
+  return stdoutText.trim();
+}
+
+function verifyIsolatedCheckoutDir(checkoutDir: string, commitSha: string): void {
+  const gitConfig = readFileSync(join(checkoutDir, ".git", "config"), "utf8");
+  if (/^\s*\[remote\s/mu.test(gitConfig)) {
+    const remainingRemotes = runGit(["-C", checkoutDir, "remote"]);
+    if (remainingRemotes !== "") {
+      throw new Error(`Isolated checkout still has remotes: ${remainingRemotes}`);
+    }
+  }
+  const actualHead = readFileSync(join(checkoutDir, ".git", "HEAD"), "utf8").trim();
+  if (actualHead !== commitSha) {
+    throw new Error(`Isolated checkout HEAD mismatch: expected ${commitSha}, observed ${actualHead}.`);
+  }
+  mkdirSync(join(checkoutDir, ".git", "info"), { recursive: true });
+}
+
+const EPHEMERAL_GIT_CONFIG = ["-c", "core.fsync=none", "-c", "gc.auto=0"] as const;
+
 export function createIsolatedCheckout(
   repoRoot: string,
   commitSha: string,
@@ -378,11 +429,6 @@ export function createIsolatedCheckout(
   }
   assertStateDirOutsideRepo(workRoot, repoRoot);
 
-  const verifiedSha = runGit(["-C", repoRoot, "rev-parse", "--verify", `${commitSha}^{commit}`]);
-  if (verifiedSha !== commitSha) {
-    throw new Error(`Commit '${commitSha}' not found in '${repoRoot}' (resolved '${verifiedSha}').`);
-  }
-
   mkdirSync(workRoot, { recursive: true, mode: 0o700 });
   const checkoutDir = mkdtempSync(join(workRoot, "checker-"));
   chmodSync(checkoutDir, 0o700);
@@ -390,16 +436,31 @@ export function createIsolatedCheckout(
   try {
     // Use Git's pack-upload protocol (`file://`) instead of raw local-path file copying so transient
     // `.git/objects/tmp_objdir-*` directories created concurrently (e.g. T3 checkpoints) never cause ENOENT.
+    // Fetching directly into a fresh `git init --template=` repo creates zero remotes.
     const repoFileUrl = pathToFileURL(resolve(repoRoot)).href;
-    runGit(["clone", "--quiet", "--no-checkout", "--no-tags", repoFileUrl, checkoutDir]);
-    const directCheckout = Bun.spawnSync(["git", "-C", checkoutDir, "checkout", "--quiet", "--detach", commitSha], {
-      stdout: "pipe",
-      stderr: "pipe",
-    });
+    runGit([...EPHEMERAL_GIT_CONFIG, "init", "--quiet", "--template=", checkoutDir]);
+    runGit([
+      ...EPHEMERAL_GIT_CONFIG,
+      "-C",
+      checkoutDir,
+      "fetch",
+      "--quiet",
+      "--no-tags",
+      repoFileUrl,
+      "+refs/heads/*:refs/isolated/*",
+    ]);
+    const directCheckout = Bun.spawnSync(
+      ["git", ...EPHEMERAL_GIT_CONFIG, "-C", checkoutDir, "checkout", "--quiet", "--detach", commitSha],
+      { stdout: "pipe", stderr: "pipe" },
+    );
     if (directCheckout.exitCode !== 0) {
-      // If commitSha is not on any advertised ref (e.g. detached/unreferenced commit after rebase),
-      // fetch it directly over the pack protocol without copying raw `.git/objects/` files.
+      const verifiedSha = runGit(["-C", repoRoot, "rev-parse", "--verify", `${commitSha}^{commit}`]);
+      if (verifiedSha !== commitSha) {
+        throw new Error(`Commit '${commitSha}' not found in '${repoRoot}' (resolved '${verifiedSha}').`);
+      }
+      // Unreferenced/orphan commit: fetch it directly over the pack protocol.
       runGit([
+        ...EPHEMERAL_GIT_CONFIG,
         "-C",
         checkoutDir,
         "fetch",
@@ -410,32 +471,69 @@ export function createIsolatedCheckout(
         repoFileUrl,
         commitSha,
       ]);
-      runGit(["-C", checkoutDir, "checkout", "--quiet", "--detach", commitSha]);
+      runGit([...EPHEMERAL_GIT_CONFIG, "-C", checkoutDir, "checkout", "--quiet", "--detach", commitSha]);
     }
 
-    const remotes = runGit(["-C", checkoutDir, "remote"])
-      .split(/\r?\n/u)
-      .map((line) => line.trim())
-      .filter((line) => line.length > 0);
-    for (const remote of remotes) {
-      runGit(["-C", checkoutDir, "remote", "remove", remote]);
+    verifyIsolatedCheckoutDir(checkoutDir, commitSha);
+    return { checkoutDir, commitSha };
+  } catch (err) {
+    rmSync(checkoutDir, { recursive: true, force: true });
+    throw err;
+  }
+}
+
+export async function createIsolatedCheckoutAsync(
+  repoRoot: string,
+  commitSha: string,
+  workRoot: string,
+): Promise<IsolatedCheckout> {
+  if (!FULL_SHA_RE.test(commitSha)) {
+    throw new Error(`Invalid commitSha '${commitSha}' (expected 40-hex SHA).`);
+  }
+  assertStateDirOutsideRepo(workRoot, repoRoot);
+
+  mkdirSync(workRoot, { recursive: true, mode: 0o700 });
+  const checkoutDir = mkdtempSync(join(workRoot, "checker-"));
+  chmodSync(checkoutDir, 0o700);
+
+  try {
+    const repoFileUrl = pathToFileURL(resolve(repoRoot)).href;
+    await runGitAsync([...EPHEMERAL_GIT_CONFIG, "init", "--quiet", "--template=", checkoutDir]);
+    await runGitAsync([
+      ...EPHEMERAL_GIT_CONFIG,
+      "-C",
+      checkoutDir,
+      "fetch",
+      "--quiet",
+      "--no-tags",
+      repoFileUrl,
+      "+refs/heads/*:refs/isolated/*",
+    ]);
+    const directCheckout = Bun.spawn(
+      ["git", ...EPHEMERAL_GIT_CONFIG, "-C", checkoutDir, "checkout", "--quiet", "--detach", commitSha],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+    if ((await directCheckout.exited) !== 0) {
+      const verifiedSha = await runGitAsync(["-C", repoRoot, "rev-parse", "--verify", `${commitSha}^{commit}`]);
+      if (verifiedSha !== commitSha) {
+        throw new Error(`Commit '${commitSha}' not found in '${repoRoot}' (resolved '${verifiedSha}').`);
+      }
+      await runGitAsync([
+        ...EPHEMERAL_GIT_CONFIG,
+        "-C",
+        checkoutDir,
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--upload-pack",
+        "git -c uploadpack.allowAnySHA1InWant=true upload-pack",
+        repoFileUrl,
+        commitSha,
+      ]);
+      await runGitAsync([...EPHEMERAL_GIT_CONFIG, "-C", checkoutDir, "checkout", "--quiet", "--detach", commitSha]);
     }
 
-    const remainingRemotes = runGit(["-C", checkoutDir, "remote"]);
-    if (remainingRemotes !== "") {
-      throw new Error(`Isolated checkout still has remotes: ${remainingRemotes}`);
-    }
-
-    const actualHead = runGit(["-C", checkoutDir, "rev-parse", "HEAD"]);
-    if (actualHead !== commitSha) {
-      throw new Error(`Isolated checkout HEAD mismatch: expected ${commitSha}, observed ${actualHead}.`);
-    }
-
-    const status = runGit(["-C", checkoutDir, "status", "--porcelain"]);
-    if (status !== "") {
-      throw new Error(`Isolated checkout is not clean: ${status}`);
-    }
-
+    verifyIsolatedCheckoutDir(checkoutDir, commitSha);
     return { checkoutDir, commitSha };
   } catch (err) {
     rmSync(checkoutDir, { recursive: true, force: true });
@@ -2226,6 +2324,40 @@ export function prepareCheckerLaunchMessage(params: {
 export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRole[R]>(
   params: RunCheckerParams<R, Out>,
 ): Promise<RunCheckerResult<R, Out>> {
+  const effectiveSlot: SlotName = params.slot ?? (params.role === "arbiter" ? "review_arbiter" : params.role);
+  const journalPath = params.journalPath ?? join(params.runDir, "journal.jsonl");
+  if (!isDynamicLock(params.lock)) {
+    return runCheckerOnce(params);
+  }
+  const initialEpoch = params.expectedEpoch ?? (replayJournalIfPresent(journalPath)?.routing?.currentEpoch ?? 0);
+  const baseCid =
+    params.clientRequestId?.trim() || `fullsend:${params.runId}:checker:${params.role}:${params.brief.briefId}`;
+  return executeWithSlotFailover({
+    runId: params.runId,
+    stage: "checker",
+    journalPath,
+    client: params.client,
+    baseLock: params.lock,
+    slot: effectiveSlot,
+    clientRequestId: baseCid,
+    skipInitialValidation: params.skipPreDispatchValidation === true,
+    rateLimitBackoffMs: params.rateLimitBackoffMs,
+    sleep: params.sleep ? (ms) => params.sleep!(ms, params.signal) : undefined,
+    run: async ({ lock: effectiveLock, epoch, reassigned }) => {
+      const attemptCid = reassigned && epoch > initialEpoch ? `${baseCid}:e${epoch}` : params.clientRequestId;
+      return runCheckerOnce({
+        ...params,
+        lock: effectiveLock,
+        clientRequestId: attemptCid,
+        expectedEpoch: reassigned ? epoch : params.expectedEpoch,
+      });
+    },
+  });
+}
+
+async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R]>(
+  params: RunCheckerParams<R, Out>,
+): Promise<RunCheckerResult<R, Out>> {
   const { role, commitSha, brief, lock, capabilities, client } = params;
   if (!isCheckerRole(role)) {
     throw new Error(`Role '${String(role)}' is not a valid checker role.`);
@@ -2249,10 +2381,18 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
     throw new Error(`Invalid baseSha '${params.baseSha}' (expected 40-hex SHA).`);
   }
 
-  const roleConfig = lock.roles[role];
+  const requestPath = params.requestPath ?? join(params.runDir, "request.txt");
+  const journalPath = params.journalPath ?? join(params.runDir, "journal.jsonl");
+  const effectiveSlot: SlotName = params.slot ?? (role === "arbiter" ? "review_arbiter" : role);
+  const initialReplayedForRole = replayJournalIfPresent(journalPath);
+  const roleConfig =
+    (initialReplayedForRole ? effectiveAssignment(initialReplayedForRole, effectiveSlot, lock) : undefined) ??
+    getSlotConfig(lock, effectiveSlot);
   if (!roleConfig) {
     throw new Error(`Lock file is missing configuration for checker role '${role}'.`);
   }
+  const resolvedRoute = "resolvedRoute" in roleConfig ? roleConfig.resolvedRoute : undefined;
+  const useReadOnlyAccess = isDynamicLock(lock) || capabilitiesSupportsEffectiveAccess(capabilities);
   const pinnedModelSelection: ModelSelection = {
     provider: roleConfig.provider,
     model: roleConfig.model,
@@ -2263,8 +2403,6 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
     throw new Error(`Lock check rejected checker '${role}': ${modelCheck.reason}`);
   }
 
-  const requestPath = params.requestPath ?? join(params.runDir, "request.txt");
-  const journalPath = params.journalPath ?? join(params.runDir, "journal.jsonl");
   const workRoot = params.workRoot ?? join(params.runDir, "checkouts");
   const baseClientRequestId =
     params.clientRequestId?.trim() || `fullsend:${params.runId}:checker:${role}:${brief.briefId}`;
@@ -2668,7 +2806,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
         if (params.signal?.aborted) {
           throw new WaitAbortedError(clientRequestId, `checker:${role}`);
         }
-        const checkout = createIsolatedCheckout(params.repoRoot, commitSha, workRoot);
+        const checkout = await createIsolatedCheckoutAsync(params.repoRoot, commitSha, workRoot);
         checkoutDir = checkout.checkoutDir;
         // R-P25: the checker's scratch space lives inside its own checkout, ignored by Git.
         scratchDirRel = allocateCheckerScratchDir(checkoutDir);
@@ -2791,6 +2929,9 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
 
           const expectedLaunchTitle = formatExpectedCheckerTitle(role, brief.briefId, attemptNumber);
           const persistDispatchBeforeForward = (): void => {
+            if (params.expectedEpoch !== undefined) {
+              assertReservationEpochFresh(journalPath, effectiveSlot, params.expectedEpoch);
+            }
             if (!dispatchPersisted) {
               dispatchStartMs = nowFn();
               dispatchProgressMs = dispatchProgressMs ?? dispatchStartMs;
@@ -2824,6 +2965,9 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
 
           let launched: T3ThreadLaunchReply;
           try {
+            if (params.expectedEpoch !== undefined) {
+              assertReservationEpochFresh(journalPath, effectiveSlot, params.expectedEpoch);
+            }
             const launchCall = launchGuardedThread(
               client,
               capabilities,
@@ -2831,6 +2975,8 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
                 projectId,
                 title: expectedLaunchTitle,
                 modelSelection: pinnedModelSelection,
+                ...(resolvedRoute !== undefined ? { resolvedRoute } : {}),
+                ...(useReadOnlyAccess ? { effectiveAccess: "read_only" as const } : {}),
                 runtimeMode: params.runtimeMode ?? "full-access",
                 workspaceStrategy: { type: "root" },
                 clientRequestId,
@@ -3093,6 +3239,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
                   mode: "steer",
                   clientRequestId: softCid,
                   message: CHECKER_SOFT_CAP_PROMPT,
+                  ...(resolvedRoute !== undefined ? { resolvedRoute } : {}),
                 }),
               ),
             );
@@ -3427,6 +3574,7 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
                   clientRequestId: repairCid,
                   outputSchema: effectiveOutputSchema,
                   message: msg,
+                  ...(resolvedRoute !== undefined ? { resolvedRoute } : {}),
                 },
                 client.supportsBeforeForwardHook ? { onBeforeForward: persistRepairDispatched } : undefined,
               ),
@@ -3828,6 +3976,36 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
         });
       }
 
+      if (isDynamicLock(lock)) {
+        try {
+          const servedRead = await createT3Port(client).readThread({
+            threadId,
+            view: "messages",
+            limit: 1,
+          });
+          const matchedRun = effectiveRunId
+            ? servedRead.recentRuns.find((r) => r.runId === effectiveRunId)
+            : servedRead.recentRuns.at(-1);
+          const observedModel =
+            matchedRun?.servedModel ??
+            matchedRun?.executedModel ??
+            servedRead.thread?.servedModel ??
+            servedRead.thread?.executedModel;
+          if (observedModel) {
+            checkServedModelConsistency({
+              role: roleConfig,
+              observedModel,
+              capabilities,
+            });
+          }
+        } catch (servedErr) {
+          if (servedErr instanceof Error && servedErr.name === "ServedModelVerificationError") {
+            throw servedErr;
+          }
+          // Best-effort read; ignore transient read failure if transcript scan already succeeded.
+        }
+      }
+
       appendNextCheckerJournal(journalPath, params.runId, "checker_completed", clientRequestId, {
         role,
         briefId: brief.briefId,
@@ -3846,6 +4024,32 @@ export async function runChecker<R extends CheckerRole, Out = CheckerOutputByRol
         ...(repairRequested ? { repairAttempted: true } : {}),
         output: validated,
       });
+
+      if (isDynamicLock(lock)) {
+        const curEpoch = replayJournalIfPresent(journalPath)?.routing?.currentEpoch ?? 0;
+        const v2 = "canonicalModel" in roleConfig ? roleConfig : undefined;
+        appendJournalEvent(journalPath, {
+          runId: params.runId,
+          type: "attempt_accepted",
+          stage: "checker",
+          transitionId: `${params.runId}:attempt:${clientRequestId}:accepted`,
+          payload: omitUndefined({
+            attemptId: clientRequestId,
+            slot: effectiveSlot,
+            epoch: curEpoch,
+            clientRequestId,
+            threadId,
+            baseHeadSha: effectiveBaseSha,
+            candidateHeadSha: commitSha,
+            acceptedRef: `refs/checkers/${effectiveSlot}`,
+            family: roleConfig.family,
+            provider: roleConfig.provider,
+            model: roleConfig.model,
+            canonicalModel: v2?.canonicalModel,
+            resolvedRoute: v2?.resolvedRoute,
+          }),
+        });
+      }
 
       return {
         role,
