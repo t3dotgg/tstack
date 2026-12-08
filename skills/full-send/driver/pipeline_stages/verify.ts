@@ -437,10 +437,16 @@ export async function runVerificationCycle(
                 ]
               : []),
           ];
+          const effectiveBaseSha =
+            (postProofState.mergeBaseUpdateCount ?? 0) > 0
+              ? resolveEffectiveDiffBase(repoRoot, baseBranch, headSha, baseSha, env)
+              : baseSha;
           return {
             runId,
             repoRoot,
             baseCommitSha: baseSha,
+            // Keep copy-check discounting pinned to the locked oracle base (baseCommitSha), while
+            // selecting changed candidate files against effectiveBaseSha after base-drift merges.
             headCommitSha: headSha,
             requestSha256,
             oracles: buildOracleSpecsFromKeyStage(keyOracles, lock),
@@ -450,7 +456,7 @@ export async function runVerificationCycle(
             ...(resPath ? { resolutionsPath: resPath } : {}),
             requestPath: runPaths.requestPath,
             sharedFiles,
-            trackedFiles: listExistingChangedFiles(repoRoot, baseSha, headSha),
+            trackedFiles: listExistingChangedFiles(repoRoot, effectiveBaseSha, headSha),
             attempt,
           };
         };

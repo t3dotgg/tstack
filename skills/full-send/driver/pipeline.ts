@@ -1784,7 +1784,9 @@ export class ShellGateRecorder implements GateRecorder {
       if (trackedFiles.length > 0) {
         akArgs.push("--files", ...trackedFiles);
         const oracleFiles = gradeMode === "oracle-grade" ? (lockedSpec?.oracleFiles ?? plan?.oracleFiles) : undefined;
-        if (gradeMode === "oracle-grade" && oracleFiles && oracleFiles.length > 0) akArgs.push("--oracle-files", ...oracleFiles);
+        if (gradeMode === "oracle-grade" && oracleFiles && oracleFiles.length > 0) {
+          akArgs.push("--oracle-files", ...oracleFiles, "--copy-base-ref", ctx.baseSha);
+        }
       }
     } else {
       throw new Error("Cannot record gate answer-key receipt: key stage decision is missing or unresolved.");

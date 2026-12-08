@@ -1137,6 +1137,7 @@ def cmd_record(args: argparse.Namespace) -> int:
                     or getattr(args, 'base_ref', None) or getattr(args, 'inputs', None)
                     or getattr(args, 'input_gen', None) or getattr(args, 'require_rules', None)
                     or getattr(args, 'oracle_files', None)
+                    or getattr(args, 'copy_base_ref', None)
                     or getattr(args, 'seed', None) is not None
                     or getattr(args, 'resolutions', None) is not None
                     or getattr(args, 'request_file', None) is not None
@@ -1182,6 +1183,11 @@ def cmd_record(args: argparse.Namespace) -> int:
                     die('--oracle-files is only valid with --grade-mode oracle-grade')
                 if not args.files:
                     die('--oracle-files requires --files')
+            copy_base_sha = None
+            if getattr(args, 'copy_base_ref', None):
+                if not oracle_files:
+                    die('--copy-base-ref requires --oracle-files')
+                copy_base_sha = full_commit_sha(args.copy_base_ref, '--copy-base-ref')
             if bool(args.inputs) == bool(args.input_gen):
                 die(f'usage: gate record answer-key --grade-mode {grade_mode} requires exactly one of --inputs or --input-gen')
             if not args.runner:
@@ -1260,9 +1266,22 @@ def cmd_record(args: argparse.Namespace) -> int:
                     if not text_candidates:
                         die('--oracle-files requires at least one UTF-8 text file in --files')
                     grade_cmd += ['--candidate-files', *text_candidates, '--oracle-files', *oracle_files]
+                    if copy_base_sha:
+                        grade_cmd += ['--copy-base-ref', copy_base_sha]
             grade_cmd += ['--json']
             gproc = run(grade_cmd)
             if gproc.returncode != 0:
+                if (
+                    grade_mode == 'oracle-grade'
+                    and gproc.returncode == 2
+                    and '--copy-base-ref' in gproc.stderr
+                    and 'unrecognized arguments' in gproc.stderr
+                ):
+                    die(
+                        f'answer-key oracle-grade requires a newer b-stack answer-key/keytool.py that supports --copy-base-ref '
+                        f'(resolved: {kt}). Update your installed b-stack answer-key skill or set TSTACK_ANSWER_KEY_TOOL to an updated keytool.py.',
+                        1,
+                    )
                 die(f'answer-key {grade_mode} failed (exit {gproc.returncode}): {gproc.stderr.strip() or gproc.stdout.strip()}', 1)
             try:
                 rec_data = json.loads(gproc.stdout)
@@ -1332,6 +1351,8 @@ def cmd_record(args: argparse.Namespace) -> int:
             return 0
         if getattr(args, 'oracle_files', None):
             die('--oracle-files is only valid with --grade-mode oracle-grade')
+        if getattr(args, 'copy_base_ref', None):
+            die('--copy-base-ref is only valid with --grade-mode oracle-grade')
         if not (args.key and args.runner and args.files):
             die('usage: gate record answer-key --key FILE --runner CMD --files PATH... [--manifest FILE] (or --grade-mode oracle-grade|old-code-grade ... or --skip-reason TEXT)')
         key_p = Path(args.key).resolve()
@@ -4091,6 +4112,7 @@ def main(argv: list[str] | None = None) -> int:
     ra.add_argument('--runner', help='deterministic JSON runner command passed to keytool.py')
     ra.add_argument('--files', nargs='+', help='tracked repo files covered by the answer-key grade')
     ra.add_argument('--oracle-files', nargs='+', help='oracle script paths outside the repo for oracle-grade copy/independence checks')
+    ra.add_argument('--copy-base-ref', help='commit the oracles were built on; the copy check ignores runs both sides share in order with it (oracle-grade)')
     ra.add_argument('--manifest', help='optional layers.json manifest verified via keytool.py check-layers')
     ra.add_argument('--redraw-cmd', help='optional redraw generator command passed to keytool.py grade')
     ra.add_argument('--attempt', type=int, default=1, help='attempt number for keytool.py')

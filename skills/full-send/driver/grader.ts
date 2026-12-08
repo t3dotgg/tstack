@@ -32,6 +32,8 @@ export interface GradeRequest {
   readonly runId: string;
   readonly repoRoot: string;
   readonly baseCommitSha: string;
+  /** Base for the oracle copy check, after any base-drift merge; defaults to baseCommitSha. */
+  readonly copyBaseSha?: string;
   readonly headCommitSha: string;
   readonly requestSha256: string;
   readonly keyPath?: string;
@@ -433,6 +435,9 @@ export class KeytoolGrader implements Grader {
     if (!FULL_SHA_RE.test(request.baseCommitSha)) {
       throw new Error(`Invalid baseCommitSha '${request.baseCommitSha}' (expected 40-hex SHA).`);
     }
+    if (request.copyBaseSha !== undefined && !FULL_SHA_RE.test(request.copyBaseSha)) {
+      throw new Error(`Invalid copyBaseSha '${request.copyBaseSha}' (expected 40-hex SHA).`);
+    }
     const env = this.opts.env ?? process.env;
     const keytoolPath = this.opts.runCommand
       ? this.opts.keytoolPath?.trim() || env.TSTACK_ANSWER_KEY_TOOL?.trim() || "keytool.py"
@@ -555,6 +560,8 @@ export class KeytoolGrader implements Grader {
             "KeytoolGrader (oracle-grade) --oracle-files requires at least one UTF-8 text file in trackedFiles.",
           );
         }
+        // #111: oracles are written on the base code; keytool ignores in-order runs both sides share with it.
+        args.push("--copy-base-ref", request.copyBaseSha ?? request.baseCommitSha);
         args.push("--candidate-files", ...textCandidates, "--oracle-files", ...request.oracleFiles);
       }
     }
@@ -582,6 +589,16 @@ export class KeytoolGrader implements Grader {
     }
     if (res.exitCode !== 0 && res.exitCode !== 1) {
       const stderrText = res.stderr.trim();
+      if (
+        mode === "oracle-grade" &&
+        res.exitCode === 2 &&
+        stderrText.includes("--copy-base-ref") &&
+        stderrText.includes("unrecognized arguments")
+      ) {
+        throw new Error(
+          `KeytoolGrader requires a newer b-stack answer-key/keytool.py that supports --copy-base-ref (resolved: ${keytoolPath}). Update your installed b-stack answer-key skill or point TSTACK_ANSWER_KEY_TOOL to an updated keytool.py.`,
+        );
+      }
       const stdoutText = res.stdout.trim();
       const detail =
         stderrText && stdoutText && stderrText !== stdoutText
