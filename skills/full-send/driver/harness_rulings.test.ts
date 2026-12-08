@@ -3,7 +3,8 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type AllowedRow, checkHarnessOnHead, type HarnessVariantRuling, type HarnessVariantToRule, isWholeRequestQuote } from "./harness.ts";
+import { type AllowedRow, checkHarnessOnHead, type HarnessVariantRuling, type HarnessVariantToRule } from "./harness.ts";
+import * as harness from "./harness.ts";
 import { appendNextJournalEntry, type ReplayedRunState } from "./journal.ts";
 
 /** One commit per entry, each writing its files on top of the previous one. */
@@ -117,6 +118,6 @@ test("an allow whose quote is not in the request is a deny", async () => {
   expect(out.kind).toBe("fix");
   expect(out.kind === "fix" ? out.feedback : "").toContain("add -> stderr");
   // A verbatim fragment that is not a whole sentence is no proof either.
-  expect(isWholeRequestQuote(REQUEST, ".")).toBe(false);
-  expect(isWholeRequestQuote('Preserve the exact text "Error. Retry now. Contact support."\n', "Retry now.")).toBe(false);
+  expect(harness.isWholeRequestQuote(REQUEST, ".")).toBe(false);
+  expect(harness.isWholeRequestQuote('Preserve the exact text "Error. Retry now. Contact support."\n', "Retry now.")).toBe(false);
 });
