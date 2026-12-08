@@ -185,13 +185,13 @@ export async function runVerificationCycle(
           // Differences the allowed list missed go to the arbiter before any builder fix. A refactor part allows none.
           ...(state.splitParent?.refactorScope ? {} : {
             requestText: readFileSync(runPaths.requestPath, "utf8"),
-            ruleVariants: (variants) => ruleHarnessVariantsWithArbiter({
+            ruleVariants: (variants, setId) => ruleHarnessVariantsWithArbiter({
               runId, runDir: runPaths.runDir, requestPath: runPaths.requestPath, journalPath: runPaths.journalPath, repoRoot, baseSha,
               expectedRequestSha256: requestSha256, lock, capabilities: caps, client, state: replayJournal(runPaths.journalPath).state,
               waitPollTimeoutMs: opts.waitPollTimeoutMs, noProgressTimeoutMs: opts.checkerNoProgressTimeoutMs,
               wallTimeoutMs: opts.checkerWallTimeoutMs, now: opts.nowMsFn, sleep: opts.sleepMsFn, runtimeMode: opts.checkerRuntimeMode,
               headSha: harnessHead, compareBaseSha,
-            }, variants),
+            }, variants, setId),
             appendRuling: (payload) => append("harness_variants_ruled", "harness", `${runId}:harness:ruled:${payload.headSha.slice(0, 12)}:${payload.baseSha.slice(0, 12)}`, payload),
           }),
           ...(state.splitParent?.refactorScope ? {

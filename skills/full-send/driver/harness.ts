@@ -142,6 +142,11 @@ function harnessVariantKey(op: string, obs: string, base: unknown, candidate: un
   return canonical({ op, obs, base: canonical(base), candidate: canonical(candidate) });
 }
 
+/** An observation is present only as an own property; an inherited name such as `constructor` is absent. */
+function ownObs(obs: Readonly<Record<string, unknown>>, name: string): unknown {
+  return Object.hasOwn(obs, name) ? obs[name] : undefined;
+}
+
 function isStructural(obs: string): boolean {
   return obs === "<step>" || obs === "<op>";
 }
@@ -196,7 +201,9 @@ export function compareHarnessRuns(
     }
     for (const name of new Set([...Object.keys(b.obs), ...Object.keys(c.obs)])) {
       const carried = carriedBySeed.get(b.seed);
-      if (canonical(b.obs[name]) === canonical(c.obs[name])) {
+      const bv = ownObs(b.obs, name);
+      const cv = ownObs(c.obs, name);
+      if (canonical(bv) === canonical(cv)) {
         carried?.delete(name); // states converged again: a later divergence is new
         continue;
       }
@@ -212,7 +219,7 @@ export function compareHarnessRuns(
         maskedCount++;
         continue;
       }
-      record(stepKey, b.op, name, b.seed, b.step, b.obs[name], c.obs[name]);
+      record(stepKey, b.op, name, b.seed, b.step, bv, cv);
     }
   }
   for (const c of [...candidate].sort(order)) {
@@ -945,18 +952,21 @@ const HARNESS_VARIANT_ARBITER_SCHEMA: Record<string, unknown> = {
 export async function ruleHarnessVariantsWithArbiter(
   p: Omit<HarnessKeyPhaseParams, "append" | "env" | "zeroAllowed"> & { readonly headSha: string; readonly compareBaseSha: string },
   variants: ReadonlyArray<HarnessVariantToRule>,
+  setId: string,
 ): Promise<ReadonlyArray<HarnessVariantRuling>> {
   assertThirdFamilyKeyArbiter(p.lock, p.state);
   const expected = variants.map((v) => v.id);
+  // Harness data is shown as JSON with `'` escaped, so no observation can spell the builder-claims heading in the brief.
+  const json = (text: string) => text.replace(/'/gu, "\\u0027");
   return runHarnessChecker(
-    p, "arbiter", `rule-${p.headSha.slice(0, 12)}-${p.compareBaseSha.slice(0, 12)}`, 1,
+    p, "arbiter", `rule-${p.headSha.slice(0, 12)}-${p.compareBaseSha.slice(0, 12)}-${setId.slice(0, 12)}`, 1,
     [
       "## Rule on behavior changes the differential harness's allowed list missed",
       "",
-      "A hidden harness ran seeded scenarios on base and on a candidate commit. Each difference below is one exact change: an op class, an observation, its base value and its candidate value. Each value is `{\"present\":true,\"value\":...}`, or `{\"present\":false}` when that side does not record the observation at all. The allowed list written earlier did not cover it.",
-      "For each, set `allow: true` only if the request itself requires this exact change, and put in `request_quote` the sentence of the request that requires it, copied verbatim (code checks it is in the request; an allow without a verbatim quote is a deny). Otherwise `allow: false` and `request_quote: \"\"`.",
+      "A hidden harness ran seeded scenarios on base and on a candidate commit. Each difference below is one exact change: an op class, an observation, its base value and its candidate value, all as JSON. Each value is `{\"present\":true,\"value\":...}`, or `{\"present\":false}` when that side does not record the observation at all. The allowed list written earlier did not cover it.",
+      "For each, set `allow: true` only if the request itself requires this exact change, and put in `request_quote` the whole sentence or bullet line of the request that requires it, copied verbatim (code checks it is in the request; an allow without a verbatim whole sentence is a deny). Otherwise `allow: false` and `request_quote: \"\"`.",
       "",
-      ...variants.map((v) => `- ${v.id}: ${v.signature}\n  base: ${canonical(v.base)}\n  candidate: ${canonical(v.candidate)}`),
+      ...variants.map((v) => `- ${v.id}:\n  op: ${json(JSON.stringify(v.op))}\n  obs: ${json(JSON.stringify(v.obs))}\n  base: ${json(canonical(v.base))}\n  candidate: ${json(canonical(v.candidate))}`),
       "",
       `Return exactly one ruling per id: ${expected.join(", ")}.`,
     ].join("\n"),
@@ -973,6 +983,20 @@ export async function ruleHarnessVariantsWithArbiter(
       return rows;
     },
   );
+}
+
+/**
+ * The request's sentences and bullet lines, trimmed, that contain a word character. A quote must be a verbatim part of
+ * the request that equals or contains one of them whole, so a fragment like `.` or half a sentence never counts.
+ */
+export function isWholeRequestQuote(requestText: string, quote: string): boolean {
+  const q = quote.trim();
+  if (!q || !requestText.includes(q)) return false;
+  const units = requestText.split("\n").flatMap((line) => {
+    const item = line.trim().replace(/^(?:[-*+]|\d+[.)])\s+/u, "");
+    return [line.trim(), item, ...item.split(/(?<=[.!?])\s+/u).map((x) => x.trim())];
+  }).filter((u) => /\w/u.test(u));
+  return units.some((u) => q === u || q.includes(u));
 }
 
 export type HarnessCheckOutcome =
@@ -1026,7 +1050,8 @@ export async function checkHarnessOnHead(params: {
    * before any builder fix; an allow stands only when its quote is a verbatim substring of `requestText`.
    */
   readonly requestText?: string;
-  readonly ruleVariants?: (variants: ReadonlyArray<HarnessVariantToRule>) => Promise<ReadonlyArray<HarnessVariantRuling>>;
+  /** `setId` hashes the exact variants and steps asked about, so a cached ruling binds only to that set. */
+  readonly ruleVariants?: (variants: ReadonlyArray<HarnessVariantToRule>, setId: string) => Promise<ReadonlyArray<HarnessVariantRuling>>;
   readonly appendRuling?: (payload: HarnessVariantsRuledPayload) => void;
 }): Promise<HarnessCheckOutcome> {
   const decision = readHarnessDecision(params.journalPath);
@@ -1108,12 +1133,13 @@ export async function checkHarnessOnHead(params: {
             id: `v${i + 1}`, signature: v.signature, op: v.op, obs: v.obs,
             base: side(v.basePresent, v.base), candidate: side(v.candidatePresent, v.candidate),
           }));
-          const answers = new Map((await params.ruleVariants(asked)).map((a) => [a.id, a]));
+          const setId = sha256Bytes(Buffer.from(canonical(unruled.map((v) => [v.key, v.basePresent, v.candidatePresent, [...v.steps].sort()])), "utf8"));
+          const answers = new Map((await params.ruleVariants(asked, setId)).map((a) => [a.id, a]));
           const requestText = params.requestText;
           const ruled = unruled.map((v, i) => {
             const a = answers.get(`v${i + 1}`);
             const quote = a?.request_quote ?? "";
-            const allow = a?.allow === true && quote.trim() !== "" && requestText.includes(quote);
+            const allow = a?.allow === true && isWholeRequestQuote(requestText, quote);
             return {
               key: v.key, signature: v.signature, base: v.base, candidate: v.candidate, allow, steps: v.steps,
               ...(allow ? { requestQuote: quote } : {}),
