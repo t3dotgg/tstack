@@ -19,7 +19,7 @@ import type {
   ReviewerFinding,
   RunnerDescriptor,
 } from "./schemas.ts";
-import type { HarnessDecidedPayload, HarnessRecordedPayload } from "./harness.ts";
+import type { HarnessDecidedPayload, HarnessRecordedPayload, HarnessVariantsRuledPayload } from "./harness.ts";
 import type { SlotName } from "./graph.ts";
 import type { ResolvedRouteValue, RoleLockConfigV2 } from "./lock.ts";
 import type { ModelSelection, RouteErrorClass } from "./t3.ts";
@@ -80,6 +80,7 @@ export const JOURNAL_EVENT_TYPES = [
   "integrity_recorded",
   "harness_decided",
   "harness_recorded",
+  "harness_variants_ruled",
   "pending_fix_started",
   "pending_fix_progress",
   "pending_fix_completed",
@@ -1396,6 +1397,7 @@ export interface JournalEventPayloadMap {
   readonly integrity_recorded: IntegrityRecordedPayload;
   readonly harness_decided: HarnessDecidedPayload;
   readonly harness_recorded: HarnessRecordedPayload;
+  readonly harness_variants_ruled: HarnessVariantsRuledPayload;
   readonly pending_fix_started: PendingFixStartedPayload;
   readonly pending_fix_progress: PendingFixProgressPayload;
   readonly pending_fix_completed: PendingFixCompletedPayload;

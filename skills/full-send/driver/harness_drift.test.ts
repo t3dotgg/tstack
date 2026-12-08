@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { checkHarnessOnHead } from "./harness.ts";
 import type { ReplayedRunState } from "./journal.ts";
 
-test("after a base-drift merge the harness compares against the updated base, not the run's original one", () => {
+test("after a base-drift merge the harness compares against the updated base, not the run's original one", async () => {
   const repo = mkdtempSync(join(tmpdir(), "drift-repo-"));
   const git = (...args: string[]) => spawnSync("git", args, { cwd: repo, encoding: "utf8" }).stdout.trim();
   git("init", "-q");
@@ -34,7 +34,7 @@ test("after a base-drift merge the harness compares against the updated base, no
   })}\n`);
   const recorded: Array<{ status: string; diffCount: number; baseSha: string }> = [];
   let seq = 1;
-  const outcome = checkHarnessOnHead({
+  const outcome = await checkHarnessOnHead({
     runId: "r", runDir, journalPath, repoRoot: repo, baseSha: base, headSha: head, compareBaseSha: updatedBase,
     state: { stopResumptions: [], checkers: {} } as unknown as ReplayedRunState,
     append: (p) => {

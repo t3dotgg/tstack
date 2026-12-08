@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { assembleBrief, buildOwnerClarificationsSection, writeRunnerProtocolFrame, writeSharedContractBrief } from "../brief.ts";
 import { runChecker } from "../checker.ts";
-import { checkHarnessOnHead, harnessEnabled } from "../harness.ts";
+import { checkHarnessOnHead, harnessEnabled, ruleHarnessVariantsWithArbiter } from "../harness.ts";
 import { type CheckLoopHost, type CheckRunOutcome, defineVerificationCheck, runVerificationCheck } from "../check_loop.ts";
 import { assertCommitLockedGradeResult, describeOracleCopyDetected, describePublicFixtureMismatches, formatEffectiveRunnerCommand, GradeOracleDisagreementError, type Grader, type GradeRequest, type GradeResult, KeytoolGrader, mergeRawCasesWithPython, type OracleDisagreementReport, type OracleSpec, oracleFileExtensions, verifyRunnerShimOnCommit } from "../grader.ts";
 import { applyCategoryGeneralRulePolicy, computeCategoryStateBeforeSeq, effectiveAssignment, type IntegrityRunRecord, parseJournalFile, replayJournal, sha256Bytes } from "../journal.ts";
@@ -173,14 +173,27 @@ export async function runVerificationCycle(
     // A refactor part is always checked (scope and zero difference), whatever the harness setting on this resume.
     if (state.splitParent?.refactorScope || harnessEnabled(opts.differentialHarness, env)) {
       const harnessHead = headSha;
-      const harness = await inStage("harness", async () =>
-        checkHarnessOnHead({
+      const harness = await inStage("harness", async () => {
+        // After a base-drift merge, compare against the updated base, not the run's original one.
+        const compareBaseSha = (state.mergeBaseUpdateCount ?? 0) > 0
+          ? resolveEffectiveDiffBase(repoRoot, baseBranch, harnessHead, baseSha, env)
+          : baseSha;
+        return checkHarnessOnHead({
           runId, runDir: runPaths.runDir, journalPath: runPaths.journalPath, repoRoot, baseSha, headSha: harnessHead,
           state: replayJournal(runPaths.journalPath).state, env,
-          // After a base-drift merge, compare against the updated base, not the run's original one.
-          ...((state.mergeBaseUpdateCount ?? 0) > 0
-            ? { compareBaseSha: resolveEffectiveDiffBase(repoRoot, baseBranch, harnessHead, baseSha, env) }
-            : {}),
+          ...(compareBaseSha !== baseSha ? { compareBaseSha } : {}),
+          // Differences the allowed list missed go to the arbiter before any builder fix. A refactor part allows none.
+          ...(state.splitParent?.refactorScope ? {} : {
+            requestText: readFileSync(runPaths.requestPath, "utf8"),
+            ruleVariants: (variants, setId) => ruleHarnessVariantsWithArbiter({
+              runId, runDir: runPaths.runDir, requestPath: runPaths.requestPath, journalPath: runPaths.journalPath, repoRoot, baseSha,
+              expectedRequestSha256: requestSha256, lock, capabilities: caps, client, state: replayJournal(runPaths.journalPath).state,
+              waitPollTimeoutMs: opts.waitPollTimeoutMs, noProgressTimeoutMs: opts.checkerNoProgressTimeoutMs,
+              wallTimeoutMs: opts.checkerWallTimeoutMs, now: opts.nowMsFn, sleep: opts.sleepMsFn, runtimeMode: opts.checkerRuntimeMode,
+              headSha: harnessHead, compareBaseSha,
+            }, variants, setId),
+            appendRuling: (payload) => append("harness_variants_ruled", "harness", `${runId}:harness:ruled:${payload.headSha.slice(0, 12)}:${payload.baseSha.slice(0, 12)}`, payload),
+          }),
           ...(state.splitParent?.refactorScope ? {
             refactorScope: state.splitParent.refactorScope,
             // After a base-drift merge, upstream changes outside the scope are not the builder's: diff from the updated base.
@@ -189,8 +202,8 @@ export async function runVerificationCycle(
               : baseSha,
           } : {}),
           append: (payload) => append("harness_recorded", "harness", `${runId}:harness:${payload.attempt}`, payload),
-        }),
-      );
+        });
+      });
       if (harness.kind === "limit") {
         return stopCycle("harness", "harness_regressions_unresolved", harness.question, { headSha });
       }

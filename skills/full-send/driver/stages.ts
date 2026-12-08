@@ -440,7 +440,7 @@ function decideKeyStage(
   return "key_writer_disagreement";
 }
 
-function assertThirdFamilyKeyArbiter(lock: LockFile, state?: ReplayedRunState): void {
+export function assertThirdFamilyKeyArbiter(lock: LockFile, state?: ReplayedRunState): void {
   const effectiveLock = state ? effectiveLockForState(lock, state) : lock;
   const arbiter = state ? effectiveAssignment(state, "key_arbiter", effectiveLock) : getSlotConfig(effectiveLock, "key_arbiter");
   const writerA = state ? effectiveAssignment(state, "key_writer_a", effectiveLock) : getSlotConfig(effectiveLock, "key_writer_a");
