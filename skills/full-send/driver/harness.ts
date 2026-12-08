@@ -51,6 +51,9 @@ export interface HarnessVariant {
   readonly candidate: unknown;
   /** The (seed, step) keys where this variant differs unmasked on this head. */
   readonly steps: ReadonlyArray<string>;
+  /** Whether the observation exists on each side; `base`/`candidate` show a missing one as "<absent>". */
+  readonly basePresent: boolean;
+  readonly candidatePresent: boolean;
 }
 
 /** A signature with more distinct variants than this is never exemptible; it goes to the builder. */
@@ -236,14 +239,14 @@ export function compareHarnessRuns(
       const v = existing.variants.get(d.key);
       if (v) v.steps.push(d.stepKey);
       else if (existing.variants.size <= HARNESS_MAX_RULED_VARIANTS) {
-        existing.variants.set(d.key, { key: d.key, signature, op: d.op, obs: d.obs, base, candidate: cand, steps: [d.stepKey] });
+        existing.variants.set(d.key, { key: d.key, signature, op: d.op, obs: d.obs, base, candidate: cand, steps: [d.stepKey], basePresent: d.b !== undefined, candidatePresent: d.c !== undefined });
       }
       continue;
     }
     const ops = (opsBySeed.get(d.seed) ?? []).slice(0, d.opsLen);
     sigs.set(id, {
       signature, op: d.op, obs: d.obs, count: 1,
-      variants: new Map([[d.key, { key: d.key, signature, op: d.op, obs: d.obs, base, candidate: cand, steps: [d.stepKey] }]]),
+      variants: new Map([[d.key, { key: d.key, signature, op: d.op, obs: d.obs, base, candidate: cand, steps: [d.stepKey], basePresent: d.b !== undefined, candidatePresent: d.c !== undefined }]]),
       example: { seed: d.seed, step: d.step, ops, base, candidate: cand },
     });
   }
@@ -876,13 +879,16 @@ export interface HarnessRecordedPayload {
   readonly feedback?: string;
 }
 
+/** A side's value as the arbiter sees it: a missing observation is `{present: false}`, never a placeholder string. */
+export type HarnessRuledValue = { readonly present: false } | { readonly present: true; readonly value: unknown };
+
 export interface HarnessVariantToRule {
   readonly id: string;
   readonly signature: string;
   readonly op: string;
   readonly obs: string;
-  readonly base: unknown;
-  readonly candidate: unknown;
+  readonly base: HarnessRuledValue;
+  readonly candidate: HarnessRuledValue;
 }
 
 export interface HarnessVariantRuling {
@@ -947,7 +953,7 @@ export async function ruleHarnessVariantsWithArbiter(
     [
       "## Rule on behavior changes the differential harness's allowed list missed",
       "",
-      "A hidden harness ran seeded scenarios on base and on a candidate commit. Each difference below is one exact change: an op class, an observation, its base value and its candidate value. The allowed list written earlier did not cover it.",
+      "A hidden harness ran seeded scenarios on base and on a candidate commit. Each difference below is one exact change: an op class, an observation, its base value and its candidate value. Each value is `{\"present\":true,\"value\":...}`, or `{\"present\":false}` when that side does not record the observation at all. The allowed list written earlier did not cover it.",
       "For each, set `allow: true` only if the request itself requires this exact change, and put in `request_quote` the sentence of the request that requires it, copied verbatim (code checks it is in the request; an allow without a verbatim quote is a deny). Otherwise `allow: false` and `request_quote: \"\"`.",
       "",
       ...variants.map((v) => `- ${v.id}: ${v.signature}\n  base: ${canonical(v.base)}\n  candidate: ${canonical(v.candidate)}`),
@@ -1097,7 +1103,11 @@ export async function checkHarnessOnHead(params: {
           .map((v) => ({ ...v, steps: v.steps.filter((st) => !ruledSteps.get(v.key)?.has(st)) }))
           .filter((v) => v.steps.length > 0);
         if (unruled.length > 0) {
-          const asked = unruled.map((v, i) => ({ id: `v${i + 1}`, signature: v.signature, op: v.op, obs: v.obs, base: v.base, candidate: v.candidate }));
+          const side = (present: boolean, value: unknown): HarnessRuledValue => (present ? { present: true, value } : { present: false });
+          const asked = unruled.map((v, i) => ({
+            id: `v${i + 1}`, signature: v.signature, op: v.op, obs: v.obs,
+            base: side(v.basePresent, v.base), candidate: side(v.candidatePresent, v.candidate),
+          }));
           const answers = new Map((await params.ruleVariants(asked)).map((a) => [a.id, a]));
           const requestText = params.requestText;
           const ruled = unruled.map((v, i) => {

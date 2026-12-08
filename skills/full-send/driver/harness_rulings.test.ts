@@ -73,20 +73,27 @@ test("journey: a shared-output change the request asks for is ruled once by the 
   const { check, arbiterCalls } = harnessRun(HARNESS, [{ obs: "usage_suffix", when_op: ["usage"] }], REQUEST);
   // The fake arbiter allows a change that only appends the requested suffix, quoting the request verbatim.
   const rule = (v: HarnessVariantToRule) =>
-    String(v.candidate) === `${String(v.base)} | app avg`
+    v.base.present && v.candidate.present && v.candidate.value === `${String(v.base.value)} | app avg`
       ? { allow: true, request_quote: "Append ` | app avg` to the usage line.", reason: "requested usage suffix" }
       : { allow: false, request_quote: "", reason: "not requested" };
-  const sent = (call: number) => arbiterCalls[call]!.map((v) => `${v.signature}: ${String(v.candidate).endsWith(" | app avg") ? "usage suffix" : String(v.candidate)}`);
+  const usageVariant = {
+    id: "v1", signature: "add -> stderr", op: "add", obs: "stderr",
+    base: { present: true, value: `error: bad name; ${OLD_USAGE}` },
+    candidate: { present: true, value: `error: bad name; ${NEW_USAGE}` },
+  };
 
   const a = await check(repo, base!, headA!, rule);
   expect(a.kind).toBe("passed");
   expect(arbiterCalls.length).toBe(1);
-  expect(sent(0)).toEqual(["add -> stderr: usage suffix"]);
+  expect(arbiterCalls[0]).toEqual([usageVariant]);
 
   // Head B: the allowed variant stays masked at its ruled steps; only the new regression goes to the arbiter.
   const b = await check(repo, base!, headB!, rule);
   expect(arbiterCalls.length).toBe(2);
-  expect(sent(1)).toEqual(["add -> stdout: Added n"]);
+  expect(arbiterCalls[1]).toEqual([{
+    id: "v1", signature: "add -> stdout", op: "add", obs: "stdout",
+    base: { present: true, value: "added n" }, candidate: { present: true, value: "Added n" },
+  }]);
   expect(b.kind).toBe("fix");
   const bFeedback = b.kind === "fix" ? b.feedback : "";
   expect(bFeedback).toContain("add -> stdout");
@@ -95,7 +102,7 @@ test("journey: a shared-output change the request asks for is ruled once by the 
   // Head C: the same variant at steps it was never ruled on is ruled again; a deny goes to the builder.
   const c = await check(repo, base!, headC!, () => ({ allow: false, request_quote: "", reason: "not at these steps" }));
   expect(arbiterCalls.length).toBe(3);
-  expect(sent(2)).toEqual(["add -> stderr: usage suffix"]);
+  expect(arbiterCalls[2]).toEqual([usageVariant]);
   expect(c.kind).toBe("fix");
   expect(c.kind === "fix" ? c.feedback : "").toContain("add -> stderr");
 });
