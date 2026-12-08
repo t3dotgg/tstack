@@ -102,8 +102,23 @@ export const CORE_REDUCERS: EventReducerTable<CoreEventType> = {
       const scope = Array.isArray(p.splitParent.refactorScope)
         ? p.splitParent.refactorScope.filter((f): f is string => typeof f === "string" && f.length > 0)
         : undefined;
+      const rawHist = isRecord(p.splitParent.historicalFamilies) ? p.splitParent.historicalFamilies : undefined;
+      let historicalFamilies: Record<string, string[]> | undefined;
+      if (rawHist) {
+        const parsed: Record<string, string[]> = {};
+        for (const [k, v] of Object.entries(rawHist)) {
+          const arr = readStringArray(v)?.filter((s) => s.trim().length > 0);
+          if (arr && arr.length > 0) parsed[k] = arr;
+        }
+        if (Object.keys(parsed).length > 0) historicalFamilies = parsed;
+      }
       if (parentRunId && partId) {
-        ctx.splitParent = { runId: parentRunId, partId, ...(scope && scope.length > 0 ? { refactorScope: scope } : {}) };
+        ctx.splitParent = {
+          runId: parentRunId,
+          partId,
+          ...(scope && scope.length > 0 ? { refactorScope: scope } : {}),
+          ...(historicalFamilies ? { historicalFamilies } : {}),
+        };
       }
     }
   },
@@ -418,6 +433,7 @@ export const CORE_REDUCERS: EventReducerTable<CoreEventType> = {
       logPath: readNonEmpty(p.logPath),
       drawSeed: readNonEmpty(p.drawSeed),
       disagreementIds: readStringArray(p.disagreementIds),
+      earliestResetAt: readNonEmpty(p.earliestResetAt),
       details: readRecord(p.details),
       stoppedSeq: entry.seq,
       stoppedAt: entry.ts,

@@ -970,6 +970,114 @@ describe("Step 2: codec, typed journal events, and split reducer", () => {
         transitionId: `${runId}:harness:1`,
         payload: { attempt: 1, headSha: head2, baseSha, status: "passed", diffCount: 0, maskedCount: 0, signatures: [] },
       });
+      // Dynamic routing & isolated write-attempt events likewise follow the golden fixture.
+      append(jp, {
+        runId,
+        type: "assignment_epoch",
+        stage: "preflight",
+        transitionId: `${runId}:routing:epoch:1`,
+        payload: {
+          epoch: 1,
+          snapshotId: "snap-1",
+          mode: "resolve_remaining",
+          assignments: {},
+        },
+      });
+      append(jp, {
+        runId,
+        type: "dispatch_reserved",
+        stage: "key",
+        transitionId: `${runId}:routing:reserve:key_writer_a:e1`,
+        payload: {
+          reservationId: `res-1`,
+          epoch: 1,
+          slot: "key_writer_a",
+          clientRequestId: cid1,
+          pinReason: "in_flight",
+          family: "openai",
+          provider: "codex",
+          model: "gpt-6.2-sol",
+        },
+      });
+      append(jp, {
+        runId,
+        type: "attempt_prepared",
+        stage: "build",
+        transitionId: `${runId}:attempt:att-1:prepared`,
+        payload: {
+          attemptId: "att-1",
+          slot: "builder",
+          epoch: 1,
+          clientRequestId: `fullsend:${runId}:build`,
+          baseHeadSha: baseSha,
+          acceptedRef: "refs/heads/feat/test",
+          provider: "antigravity",
+          model: "gemini-4-neon",
+          family: "google",
+        },
+      });
+      append(jp, {
+        runId,
+        type: "attempt_bound",
+        stage: "build",
+        transitionId: `${runId}:attempt:att-1:bound`,
+        payload: {
+          attemptId: "att-1",
+          slot: "builder",
+          epoch: 1,
+          clientRequestId: `fullsend:${runId}:build`,
+          threadId: "th-build-1",
+        },
+      });
+      append(jp, {
+        runId,
+        type: "attempt_verified",
+        stage: "build",
+        transitionId: `${runId}:attempt:att-1:verified`,
+        payload: {
+          attemptId: "att-1",
+          slot: "builder",
+          epoch: 1,
+          clientRequestId: `fullsend:${runId}:build`,
+          baseHeadSha: baseSha,
+          candidateHeadSha: head1,
+          acceptedRef: "refs/heads/feat/test",
+          family: "google",
+          provider: "antigravity",
+          model: "gemini-4-neon",
+        },
+      });
+      append(jp, {
+        runId,
+        type: "attempt_accepted",
+        stage: "build",
+        transitionId: `${runId}:attempt:att-1:accepted`,
+        payload: {
+          attemptId: "att-1",
+          slot: "builder",
+          epoch: 1,
+          clientRequestId: `fullsend:${runId}:build`,
+          baseHeadSha: baseSha,
+          candidateHeadSha: head1,
+          acceptedRef: "refs/heads/feat/test",
+          family: "google",
+          provider: "antigravity",
+          model: "gemini-4-neon",
+        },
+      });
+      append(jp, {
+        runId,
+        type: "attempt_quarantined",
+        stage: "fix",
+        transitionId: `${runId}:attempt:att-2:quarantined`,
+        payload: {
+          attemptId: "att-2",
+          slot: "fix_builder",
+          epoch: 1,
+          reason: "served_model_mismatch",
+          errorClass: "served_model_mismatch",
+        },
+      });
       const parsedWithFixE = parseJournalFile(jp);
       expect(new Set(parsedWithFixE.entries.map((e) => e.type)).size).toBe(JOURNAL_EVENT_TYPES.length);
       expect(parsed.entries.length).toBe(expectedFixture.eventCount);

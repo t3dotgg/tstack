@@ -161,17 +161,209 @@ def git(*args: str) -> str:
     return proc.stdout.strip()
 
 
-def family(model: str) -> str:
+def _catalog_family(model: str) -> str | None:
     m = model.lower()
     for name, words in FAMILIES:
         if any(re.search(rf'(^|[^a-z]){w}', m) for w in words):
             return name
+    return None
+
+
+def family(model: str) -> str:
+    found = _catalog_family(model)
+    if found is not None:
+        return found
     die(f'unknown model family for {model!r}; name the model as the harness reports it (e.g. claude-opus-5-5, gpt-6.2-sol)')
 
 
 def different_families(other: str, author: str, role: str) -> None:
     if family(other) == family(author):
         die(f'{role} {other!r} is from the same model family as the author {author!r} ({family(author)}); '
+            'use a model from another family so it does not share the author\'s blind spots')
+
+
+def _append_unique(items: list[str], value: str) -> None:
+    v = value.strip()
+    if v and v not in items:
+        items.append(v)
+
+
+def load_run_dir_provenance(run_dir: str | None) -> Json | None:
+    """Read Lock v2 opaque families and accepted-attempt provenance from a driven run dir."""
+    if not run_dir:
+        return None
+    base = Path(run_dir).resolve()
+    model_to_family: dict[str, str] = {}
+    slot_families: dict[str, list[str]] = {}
+    author_models: list[str] = []
+    author_families: list[str] = []
+
+    def record_slot(slot: str, model: object, fam: object, canonical: object = None) -> None:
+        fam_s = fam.strip() if isinstance(fam, str) else ''
+        mod_s = model.strip() if isinstance(model, str) else ''
+        can_s = canonical.strip() if isinstance(canonical, str) else ''
+        if fam_s:
+            if mod_s:
+                model_to_family[mod_s] = fam_s
+            if can_s:
+                model_to_family[can_s] = fam_s
+            _append_unique(slot_families.setdefault(slot, []), fam_s)
+            if slot in ('builder', 'fix_builder'):
+                _append_unique(author_families, fam_s)
+        if slot in ('builder', 'fix_builder') and mod_s:
+            _append_unique(author_models, mod_s)
+
+    lock_file = base / 'lock.json'
+    if lock_file.is_file():
+        try:
+            lock_data = json.loads(lock_file.read_text())
+        except (OSError, ValueError):
+            lock_data = None
+        if isinstance(lock_data, dict) and isinstance(lock_data.get('roles'), dict):
+            for slot, cfg in lock_data['roles'].items():
+                if isinstance(cfg, dict):
+                    record_slot(str(slot), cfg.get('model'), cfg.get('family'), cfg.get('canonicalModel'))
+
+    journal_file = base / 'journal.jsonl'
+    if journal_file.is_file():
+        try:
+            raw_lines = journal_file.read_text().splitlines()
+        except OSError:
+            raw_lines = []
+        for line in raw_lines:
+            if not line.strip():
+                continue
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            etype = entry.get('type')
+            pl = entry.get('payload')
+            if not isinstance(pl, dict):
+                continue
+            if etype == 'run_created' and isinstance(pl.get('splitParent'), dict):
+                hist = pl['splitParent'].get('historicalFamilies')
+                if isinstance(hist, dict):
+                    for slot, fams in hist.items():
+                        if isinstance(fams, list):
+                            for f in fams:
+                                record_slot(str(slot), None, f)
+            elif etype == 'assignment_epoch':
+                assigns = pl.get('assignments')
+                if isinstance(assigns, dict):
+                    for slot, cfg in assigns.items():
+                        if isinstance(cfg, dict):
+                            record_slot(str(slot), cfg.get('model'), cfg.get('family'), cfg.get('canonicalModel'))
+                hist = pl.get('inheritedHistoricalFamilies')
+                if isinstance(hist, dict):
+                    for slot, fams in hist.items():
+                        if isinstance(fams, list):
+                            for f in fams:
+                                record_slot(str(slot), None, f)
+            elif etype == 'attempt_accepted':
+                slot = str(pl.get('slot') or '')
+                if slot:
+                    record_slot(slot, pl.get('model'), pl.get('family'), pl.get('canonicalModel'))
+            elif etype == 'key_stage_decided':
+                for key, slot in (('keyWriterA', 'key_writer_a'), ('keyWriterB', 'key_writer_b')):
+                    kw = pl.get(key)
+                    if isinstance(kw, dict):
+                        record_slot(slot, kw.get('model'), kw.get('family'))
+            elif etype == 'pending_fix_completed':
+                fix_role = str(pl.get('fixRole') or 'builder')
+                if fix_role in ('builder', 'fix_builder'):
+                    mod = pl.get('model')
+                    fam = model_to_family.get(mod.strip()) if isinstance(mod, str) else None
+                    record_slot(fix_role, mod, fam)
+            elif etype == 'arbiter_ruling_recorded':
+                record_slot('review_arbiter', pl.get('arbiterModel'), pl.get('arbiterFamily'))
+
+    if not model_to_family and not slot_families:
+        return None
+    return {
+        'model_to_family': model_to_family,
+        'slot_families': slot_families,
+        'author_models': author_models,
+        'author_families': author_families,
+    }
+
+
+def resolve_family(
+    model: str,
+    explicit: str | None = None,
+    run_prov: Json | None = None,
+    slot_hint: str | None = None,
+) -> str:
+    explicit_clean = explicit.strip() if isinstance(explicit, str) and explicit.strip() else None
+    prov_by_model: str | None = None
+    if run_prov:
+        by_model = run_prov.get('model_to_family')
+        if isinstance(by_model, dict):
+            found = by_model.get(model.strip())
+            if isinstance(found, str) and found.strip():
+                prov_by_model = found.strip()
+
+    catalog_fam = _catalog_family(model)
+    if catalog_fam is not None:
+        if explicit_clean is not None and explicit_clean.lower() != catalog_fam.lower():
+            die(f'explicit family {explicit_clean!r} disagrees with catalog family {catalog_fam!r} for model {model!r}')
+        if prov_by_model is not None and prov_by_model.lower() != catalog_fam.lower():
+            die(f'run-dir family {prov_by_model!r} disagrees with catalog family {catalog_fam!r} for model {model!r}')
+        return catalog_fam
+
+    if explicit_clean is not None:
+        if prov_by_model is not None and prov_by_model.lower() != explicit_clean.lower():
+            die(f'explicit family {explicit_clean!r} disagrees with run-dir family {prov_by_model!r} for model {model!r}')
+        return explicit_clean
+    if prov_by_model is not None:
+        return prov_by_model
+    if run_prov and slot_hint:
+        slot_map = run_prov.get('slot_families')
+        if isinstance(slot_map, dict):
+            fams = slot_map.get(slot_hint)
+            if isinstance(fams, list) and len(fams) == 1 and isinstance(fams[0], str) and fams[0].strip():
+                return fams[0].strip()
+    return family(model)
+
+
+def resolve_authors_and_families(
+    raw_models: list[str] | str,
+    raw_families: list[str] | None = None,
+    run_prov: Json | None = None,
+) -> tuple[list[str], list[str]]:
+    models_in = [raw_models] if isinstance(raw_models, str) else list(raw_models or [])
+    models: list[str] = []
+    for m in models_in:
+        _append_unique(models, m)
+    explicit_fams = [f.strip() for f in (raw_families or []) if isinstance(f, str) and f.strip()]
+    families: list[str] = []
+    if explicit_fams and len(explicit_fams) == len(models):
+        for m, f in zip(models, explicit_fams):
+            _append_unique(families, resolve_family(m, f, run_prov))
+    else:
+        for m in models:
+            _append_unique(families, resolve_family(m, None, run_prov))
+        for f in explicit_fams:
+            _append_unique(families, f)
+    if run_prov:
+        for f in run_prov.get('author_families', []):
+            _append_unique(families, f)
+    return models, families
+
+
+def assert_distinct_from_families(
+    checker_model: str,
+    checker_family: str,
+    target_models: list[str],
+    target_families: list[str],
+    role: str,
+    target_label: str = 'the author',
+) -> None:
+    if checker_family.lower() in {f.lower() for f in target_families}:
+        models_str = ', '.join(repr(m) for m in target_models) if target_models else repr('unknown')
+        die(f'{role} {checker_model!r} is from the same model family as {target_label} {models_str} ({checker_family}); '
             'use a model from another family so it does not share the author\'s blind spots')
 
 
@@ -733,8 +925,8 @@ def diff_fingerprint(base: str, rev: str = 'HEAD') -> str:
     return hashlib.sha256(proc.stdout).hexdigest()
 
 
-def load_arbiter_rulings(src: str) -> tuple[str, list[Json]]:
-    """The arbiter's model and its rulings, one per open finding, from a JSON file (or - for stdin)."""
+def load_arbiter_rulings(src: str) -> tuple[str, list[Json], str | None]:
+    """The arbiter's model, its rulings, and optional explicit family from a JSON file (or - for stdin)."""
     try:
         text = sys.stdin.read() if src == '-' else Path(src).read_text()
         data = json.loads(text)
@@ -763,7 +955,9 @@ def load_arbiter_rulings(src: str) -> tuple[str, list[Json]]:
         rulings.append({'id': fid, 'ruling': ruling, 'reason': reason})
     if not rulings:
         die('arbiter rulings must list at least one open finding; empty findings cannot clear a review veto')
-    return data['model'], rulings
+    raw_fam = data.get('family')
+    explicit_fam = raw_fam.strip() if isinstance(raw_fam, str) and raw_fam.strip() else None
+    return data['model'], rulings, explicit_fam
 
 
 def _norm_finding_file(path: object) -> str:
@@ -999,10 +1193,29 @@ def cmd_record(args: argparse.Namespace) -> int:
             tracked_files = _verify_tracked_files(args.files) if args.files else {}
             kt = keytool_script()
             grade_cmd = [sys.executable, kt, grade_mode]
+            ak_run_prov = load_run_dir_provenance(getattr(args, 'run_dir', None))
+            ak_family_a: str | None = None
+            ak_family_b: str | None = None
+            ak_author_models: list[str] = []
+            ak_author_families: list[str] = []
+            if getattr(args, 'author_model', None) or getattr(args, 'author_family', None):
+                ak_author_models, ak_author_families = resolve_authors_and_families(
+                    getattr(args, 'author_model', None) or [],
+                    getattr(args, 'author_family', None),
+                    ak_run_prov,
+                )
             if grade_mode == 'oracle-grade':
                 if not (args.oracle_a and args.model_a and args.oracle_b and args.model_b):
                     die('usage: gate record answer-key --grade-mode oracle-grade requires --oracle-a --model-a --oracle-b --model-b --runner (--inputs | --input-gen)')
-                different_families(args.model_a, args.model_b, 'oracle writer')
+                explicit_fam_a = getattr(args, 'family_a', None)
+                explicit_fam_b = getattr(args, 'family_b', None) or getattr(args, 'checker_family', None)
+                if not explicit_fam_a and ak_author_families and not getattr(args, 'author_model', None):
+                    explicit_fam_a = ak_author_families[0]
+                ak_family_a = resolve_family(args.model_a, explicit_fam_a, ak_run_prov, 'key_writer_a')
+                ak_family_b = resolve_family(args.model_b, explicit_fam_b, ak_run_prov, 'key_writer_b')
+                if ak_family_a == ak_family_b:
+                    die(f'oracle writer {args.model_a!r} is from the same model family as {args.model_b!r} ({ak_family_a}); '
+                        'use a model from another family so it does not share the author\'s blind spots')
                 grade_cmd += [
                     '--oracle-a', args.oracle_a, '--model-a', args.model_a,
                     '--oracle-b', args.oracle_b, '--model-b', args.model_b,
@@ -1092,7 +1305,7 @@ def cmd_record(args: argparse.Namespace) -> int:
                     expected_inputs_sha=inputs_sha,
                 )
                 _check_rule_set_immutability(existing, inputs_sha, recorded_rules)
-                append_receipt_unlocked('answer_key', {
+                ak_receipt: Json = {
                     'grade_mode': grade_mode,
                     'key_sha256': inputs_sha,
                     'inputs_sha256': inputs_sha,
@@ -1104,7 +1317,18 @@ def cmd_record(args: argparse.Namespace) -> int:
                     'files': tracked_files,
                     'manifest': '',
                     'manifest_layers': {},
-                }, head=start_head, path=start_receipts_path)
+                }
+                if grade_mode == 'oracle-grade' and ak_family_a and ak_family_b:
+                    ak_receipt['model_a'] = args.model_a
+                    ak_receipt['model_b'] = args.model_b
+                    ak_receipt['family_a'] = ak_family_a
+                    ak_receipt['family_b'] = ak_family_b
+                if ak_author_models:
+                    ak_receipt['author_model'] = ak_author_models[0]
+                    ak_receipt['author_models'] = ak_author_models
+                if ak_author_families:
+                    ak_receipt['author_families'] = ak_author_families
+                append_receipt_unlocked('answer_key', ak_receipt, head=start_head, path=start_receipts_path)
             return 0
         if getattr(args, 'oracle_files', None):
             die('--oracle-files is only valid with --grade-mode oracle-grade')
@@ -1271,28 +1495,49 @@ def cmd_record(args: argparse.Namespace) -> int:
         return 0 if passed else 1
     if args.step == 'integrity':
         require_clean('scan')
-        family(args.author_model)
+        integ_prov = load_run_dir_provenance(getattr(args, 'run_dir', None))
+        author_models, author_families = resolve_authors_and_families(
+            args.author_model, getattr(args, 'author_family', None), integ_prov,
+        )
         _, base, integ_pr = record_base(args.base, 'test-integrity', 'the test-integrity scan', 'rescan', args.pr)
         flags = scan(base)
         rulings: dict[str, str] = {}
+        judge_family: str | None = None
         if flags:
             if not (args.judge_model and args.rulings):
                 die(f'the scan found {len(flags)} flag(s): {", ".join(flags)}. Have a judge from another model family '
                     'rule on them, then pass --judge-model and --rulings')
-            different_families(args.judge_model, args.author_model, 'judge')
+            judge_family = resolve_family(
+                args.judge_model, getattr(args, 'checker_family', None), integ_prov, 'integrity_judge',
+            )
+            assert_distinct_from_families(args.judge_model, judge_family, author_models, author_families, 'judge')
             text = sys.stdin.read() if args.rulings == '-' else Path(args.rulings).read_text()
             rulings = {m.group(1): m.group(2) for m in RULING.finditer(text)}
             missing = [f for f in flags if f not in rulings]
             if missing:
                 die(f'flags with no ruling in {args.rulings}: {", ".join(missing)}; the judge must answer every flag '
                     '(one line each: "T-xxxxxxxx KEEP|REPLACE|REVERT ...")')
-        append_receipt('integrity', {'base': base, 'flags': flags, 'rulings': rulings, 'pr': integ_pr,
-                                     'judge_model': args.judge_model, 'author_model': args.author_model})
+        integ_data: Json = {
+            'base': base, 'flags': flags, 'rulings': rulings, 'pr': integ_pr,
+            'judge_model': args.judge_model, 'author_model': author_models[0],
+            'author_models': author_models, 'author_families': author_families,
+        }
+        if judge_family is not None:
+            integ_data['judge_family'] = judge_family
+        append_receipt('integrity', integ_data)
         return 0
     if args.step == 'review':
         require_clean('review')
-        different_families(args.model, args.author_model, 'reviewer')
+        review_prov = load_run_dir_provenance(getattr(args, 'run_dir', None))
+        author_models, author_families = resolve_authors_and_families(
+            args.author_model, getattr(args, 'author_family', None), review_prov,
+        )
+        reviewer_family = resolve_family(
+            args.model, getattr(args, 'checker_family', None), review_prov, 'reviewer',
+        )
+        assert_distinct_from_families(args.model, reviewer_family, author_models, author_families, 'reviewer')
         arbiter_model: str | None = None
+        arbiter_family: str | None = None
         arbiter_rulings: list[Json] = []
         if args.arbiter:
             if args.verdict is not None:
@@ -1302,11 +1547,14 @@ def cmd_record(args: argparse.Namespace) -> int:
             if args.rounds < REVIEW_ROUND_CEILING:
                 die(f'the arbiter rules after review round {REVIEW_ROUND_CEILING}; --rounds is {args.rounds}, '
                     'so keep reviewing and record the reviewer\'s verdict')
-            arbiter_model, arbiter_rulings = load_arbiter_rulings(args.rulings)
-            different_families(arbiter_model, args.author_model, 'arbiter')
-            if family(arbiter_model) == family(args.model):
+            arbiter_model, arbiter_rulings, rulings_arb_family = load_arbiter_rulings(args.rulings)
+            arbiter_family = resolve_family(
+                arbiter_model, getattr(args, 'arbiter_family', None) or rulings_arb_family, review_prov, 'review_arbiter',
+            )
+            assert_distinct_from_families(arbiter_model, arbiter_family, author_models, author_families, 'arbiter')
+            if arbiter_family == reviewer_family:
                 die(f'arbiter {arbiter_model!r} is from the same model family as the reviewer {args.model!r} '
-                    f'({family(args.model)}); the arbiter must be a third family')
+                    f'({reviewer_family}); the arbiter must be a third family')
         elif args.verdict is None:
             die('--verdict is required (or, after review round 3, --arbiter --rulings FILE)')
         elif args.rulings:
@@ -1346,23 +1594,42 @@ def cmd_record(args: argparse.Namespace) -> int:
             prior_pr = [r for r in receipts if pr_number is None or for_pr(r, pr_number)]
             prior = [r for r in prior_pr if r.get('kind') == 'review']
             data: Json = {
-                'model': args.model, 'author_model': args.author_model,
+                'model': args.model, 'author_model': author_models[0],
+                'author_models': author_models, 'author_families': author_families,
+                'reviewer_family': reviewer_family,
                 'verdict': args.verdict, 'rounds': args.rounds,
                 'reviewed_base': reviewed_base, 'diff_sha256': fp, 'pr': pr_number,
             }
             in_scope: list[str] = []
-            if arbiter_model is not None:
-                arb_fam = family(arbiter_model)
+            if arbiter_model is not None and arbiter_family is not None:
+                arb_fam = arbiter_family
                 for r in prior_pr:
-                    prev_author = r.get('author_model')
-                    if isinstance(prev_author, str) and family(prev_author) == arb_fam:
-                        die(f'arbiter {arbiter_model!r} is from the same model family as {prev_author!r}, who authored '
-                            'this PR; the arbiter must be a third family')
-                    if r.get('kind') == 'review':
-                        reviewer = r.get('model')
-                        if isinstance(reviewer, str) and family(reviewer) == arb_fam:
-                            die(f'arbiter {arbiter_model!r} is from the same model family as {reviewer!r}, who reviewed '
+                    stored_author_fams = r.get('author_families')
+                    if isinstance(stored_author_fams, list) and any(isinstance(f, str) and f.strip() for f in stored_author_fams):
+                        clean_fams = [f.strip() for f in stored_author_fams if isinstance(f, str) and f.strip()]
+                        if arb_fam.lower() in {f.lower() for f in clean_fams}:
+                            prev_author = r.get('author_model') or 'previous author'
+                            fam_note = f' ({arb_fam})' if _catalog_family(arbiter_model) is None else ''
+                            die(f'arbiter {arbiter_model!r} is from the same model family{fam_note} as {prev_author!r}, who authored '
                                 'this PR; the arbiter must be a third family')
+                    else:
+                        prev_author = r.get('author_model')
+                        if isinstance(prev_author, str) and family(prev_author) == arb_fam:
+                            die(f'arbiter {arbiter_model!r} is from the same model family as {prev_author!r}, who authored '
+                                'this PR; the arbiter must be a third family')
+                    if r.get('kind') == 'review':
+                        stored_rev_fam = r.get('reviewer_family')
+                        if isinstance(stored_rev_fam, str) and stored_rev_fam.strip():
+                            if stored_rev_fam.strip().lower() == arb_fam.lower():
+                                reviewer = r.get('model') or 'previous reviewer'
+                                fam_note = f' ({arb_fam})' if _catalog_family(arbiter_model) is None else ''
+                                die(f'arbiter {arbiter_model!r} is from the same model family{fam_note} as {reviewer!r}, who reviewed '
+                                    'this PR; the arbiter must be a third family')
+                        else:
+                            reviewer = r.get('model')
+                            if isinstance(reviewer, str) and family(reviewer) == arb_fam:
+                                die(f'arbiter {arbiter_model!r} is from the same model family as {reviewer!r}, who reviewed '
+                                    'this PR; the arbiter must be a third family')
                 ruled_ids = {x['id'] for x in arbiter_rulings}
                 known_open: set[str] = set()
                 for r in prior:
@@ -1376,7 +1643,12 @@ def cmd_record(args: argparse.Namespace) -> int:
                         f'{", ".join(missing_open)}')
                 in_scope = [x['id'] for x in arbiter_rulings if x['ruling'] == 'in_scope']
                 data['verdict'] = 'CHANGES' if in_scope else 'APPROVE'
-                data['arbiter'] = {'model': arbiter_model, 'rulings': arbiter_rulings, 'in_scope': in_scope}
+                arbiter_entry: Json = {
+                    'model': arbiter_model, 'rulings': arbiter_rulings, 'in_scope': in_scope,
+                }
+                if _catalog_family(arbiter_model) is None:
+                    arbiter_entry['family'] = arb_fam
+                data['arbiter'] = arbiter_entry
             if driven is not None:
                 data['driven'] = driven
             append_receipt_unlocked('review', data, head=reviewed_head, path=path)
@@ -3799,8 +4071,14 @@ def main(argv: list[str] | None = None) -> int:
     ra.add_argument('--key', help='path to the locked answer-key JSON in the vault (grade mode)')
     ra.add_argument('--oracle-a', help='oracle A runner command (oracle-grade mode)')
     ra.add_argument('--model-a', help='oracle A writer model (oracle-grade mode)')
+    ra.add_argument('--family-a', help='explicit opaque catalog family for --model-a (oracle-grade mode)')
     ra.add_argument('--oracle-b', help='oracle B runner command (oracle-grade mode)')
     ra.add_argument('--model-b', help='oracle B writer model (oracle-grade mode)')
+    ra.add_argument('--family-b', help='explicit opaque catalog family for --model-b (oracle-grade mode)')
+    ra.add_argument('--author-model', action='append', default=None, help='repeatable author model provenance')
+    ra.add_argument('--author-family', action='append', default=None, help='repeatable explicit opaque family for author / oracle A')
+    ra.add_argument('--checker-family', help='explicit opaque catalog family for oracle B / checker')
+    ra.add_argument('--run-dir', help='driven run directory for Lock v2 opaque family provenance')
     ra.add_argument('--base-runner', help='base-commit runner command (old-code-grade mode)')
     ra.add_argument('--base-ref', help='base commit SHA (old-code-grade mode)')
     ra.add_argument('--inputs', help='inputs JSON file (oracle-grade / old-code-grade mode)')
@@ -3835,12 +4113,18 @@ def main(argv: list[str] | None = None) -> int:
                                    'the PR exists)')
     ri.add_argument('--pr', type=int, help='the PR to read the base from, when the branch has more than one '
                                            '(default: the branch\'s PR, from gh)')
-    ri.add_argument('--author-model', required=True, help='the model that wrote the change, as the harness names it')
+    ri.add_argument('--author-model', action='append', required=True, help='repeatable model that wrote the change, as the harness names it')
+    ri.add_argument('--author-family', action='append', default=None, help='repeatable explicit opaque catalog family for the author model(s)')
     ri.add_argument('--judge-model', help='the judge\'s model, from another family (needed when the scan finds flags)')
+    ri.add_argument('--checker-family', help='explicit opaque catalog family for --judge-model')
+    ri.add_argument('--run-dir', help='driven run directory for Lock v2 opaque family provenance')
     ri.add_argument('--rulings', help='the judge\'s reply, outside the repo, or - for stdin: lines "T-xxxxxxxx KEEP|REPLACE|REVERT ..."')
     rr = rsub.add_parser('review', help='record the review outcome (sol-loop, or another family\'s reviewer)')
     rr.add_argument('--model', required=True, help='the reviewer\'s model, from another family than the author')
-    rr.add_argument('--author-model', required=True, help='the model that wrote the change')
+    rr.add_argument('--author-model', action='append', required=True, help='repeatable model that wrote the change')
+    rr.add_argument('--author-family', action='append', default=None, help='repeatable explicit opaque catalog family for the author model(s)')
+    rr.add_argument('--checker-family', help='explicit opaque catalog family for the reviewer --model')
+    rr.add_argument('--arbiter-family', help='explicit opaque catalog family for the arbiter (with --arbiter)')
     rr.add_argument('--verdict', choices=['APPROVE', 'CHANGES'], help='the reviewer\'s final verdict (left out with --arbiter)')
     rr.add_argument('--run-dir', help='a driven run\'s folder (with journal.jsonl): the review ceiling comes from its '
                     'review loop\'s hardCapRounds and progress rule instead of round 3')

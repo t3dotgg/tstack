@@ -41,6 +41,16 @@ import {
 } from "./schemas.ts";
 
 export * from "./journal_events.ts";
+export {
+  allHistoricalFamilies,
+  effectiveAssignment,
+  effectiveLockForState,
+  effectiveThread,
+  isDynamicLock,
+  nonFinishedSlotsForState,
+  slotHistory,
+  type SlotHistorySummary,
+} from "./routing_state.ts";
 
 export class PipelineInvariantError extends Error {
   constructor(message: string) {

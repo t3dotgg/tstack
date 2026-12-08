@@ -164,8 +164,12 @@ export const earlyStages: PipelineStage = {
         nowMs: opts.nowMs,
         tokenWarnWindowMs: warnWindowMs,
         fetchImpl: opts.fetchImpl,
+        dynamicRouting: opts.dynamicRouting,
+        fromRunSnapshot: snapshotAlreadyExists,
+        skipLockCapabilityValidation: snapshotAlreadyExists && (replay.state.routing?.epochs.length ?? 0) > 0,
       });
       if (!preflight.ok) {
+        if (preflight.stopError) throw preflight.stopError;
         throw new Error(`Preflight refused run: ${preflight.errors.join("; ")}`);
       }
       if (!preflight.lockBytes) {
@@ -417,6 +421,7 @@ export const earlyStages: PipelineStage = {
       const built = await buildRunner({
         runId,
         runDir: runPaths.runDir,
+        journalPath: runPaths.journalPath,
         repoRoot: replay.state.repoRoot!,
         baseSha: replay.state.baseSha!,
         baseBranch,

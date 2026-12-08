@@ -7,10 +7,42 @@ import type { JournalStage } from "./journal_events.ts";
 import { type StopOutcome, TO_STOP_OUTCOME } from "./stop.ts";
 import {
   createT3Port,
+  REPLACEABLE_VALIDATION_REFUSAL_CODES,
+  type ReplaceableValidationRefusalCode,
+  type RouteErrorClass,
+  type RouteHealthOutcome,
+  type T3AssignmentRefusal,
+  type T3ReportRouteHealthReply,
+  type T3ReportRouteHealthRequest,
+  type T3ResolveModelsPin,
+  type T3ResolveModelsReply,
+  type T3ResolveModelsRequest,
+  type T3ResolveSlotRequest,
   type T3ThreadInterruptReply,
   type T3ThreadLaunchReply,
   type T3ThreadWaitReply,
+  type T3ValidateAssignmentReply,
+  type T3ValidateAssignmentRequest,
+  type T3ValidateAssignmentSlotInput,
 } from "./t3_port.ts";
+import type { ResolvedRouteValue } from "./lock.ts";
+
+export {
+  REPLACEABLE_VALIDATION_REFUSAL_CODES,
+  type ReplaceableValidationRefusalCode,
+  type RouteErrorClass,
+  type RouteHealthOutcome,
+  type T3AssignmentRefusal,
+  type T3ReportRouteHealthReply,
+  type T3ReportRouteHealthRequest,
+  type T3ResolveModelsPin,
+  type T3ResolveModelsReply,
+  type T3ResolveModelsRequest,
+  type T3ResolveSlotRequest,
+  type T3ValidateAssignmentReply,
+  type T3ValidateAssignmentRequest,
+  type T3ValidateAssignmentSlotInput,
+};
 
 export type McpAccessLevel = "read-only" | "approval-required" | "auto-accept-edits" | "auto" | "full-access";
 
@@ -70,6 +102,16 @@ export interface CapabilityProvider {
 
 export interface OrchestratorCapabilities {
   readonly providers: ReadonlyArray<CapabilityProvider>;
+  readonly features?: Readonly<Record<string, unknown>>;
+}
+
+export function capabilitiesSupportsEffectiveAccess(capabilities?: OrchestratorCapabilities): boolean {
+  if (!capabilities?.features) return false;
+  return (
+    capabilities.features.effectiveAccess === true ||
+    capabilities.features.readOnlyEnforcement === true ||
+    capabilities.features.dynamicModelRouting === true
+  );
 }
 
 export class McpToolError extends Error {
@@ -566,17 +608,55 @@ export async function deleteProject(
   await createT3Port(client).deleteProject({ projectId, force });
 }
 
+export async function resolveModels(
+  client: McpToolCaller,
+  params: T3ResolveModelsRequest,
+): Promise<T3ResolveModelsReply> {
+  return createT3Port(client).resolveModels(params);
+}
+
+export async function validateAssignment(
+  client: McpToolCaller,
+  params: T3ValidateAssignmentRequest,
+): Promise<T3ValidateAssignmentReply> {
+  return createT3Port(client).validateAssignment(params);
+}
+
+export async function reportRouteHealth(
+  client: McpToolCaller,
+  params: T3ReportRouteHealthRequest,
+): Promise<T3ReportRouteHealthReply> {
+  return createT3Port(client).reportRouteHealth(params);
+}
+
 export async function launchGuardedThread(
   client: McpToolCaller,
   capabilities: OrchestratorCapabilities,
-  params: Record<string, unknown> & { readonly modelSelection: ModelSelection },
+  params: Record<string, unknown> & {
+    readonly modelSelection: ModelSelection & { readonly resolvedRoute?: ResolvedRouteValue };
+    readonly resolvedRoute?: ResolvedRouteValue;
+    readonly effectiveAccess?: "read_only" | "worktree_write";
+  },
   hooks?: McpToolCallHooks,
 ): Promise<T3ThreadLaunchReply> {
   const verdict = validateModelSelection(params.modelSelection, capabilities);
   if (!verdict.ok) {
     throw new Error(`Model lock rejected launch: ${verdict.reason}`);
   }
-  return createT3Port(client).launchThread(params, hooks);
+  const resolvedRoute = params.resolvedRoute ?? params.modelSelection.resolvedRoute;
+  const cleanModelSelection: ModelSelection = {
+    provider: params.modelSelection.provider,
+    model: params.modelSelection.model,
+    ...(params.modelSelection.options && params.modelSelection.options.length > 0
+      ? { options: params.modelSelection.options }
+      : {}),
+  };
+  const wireParams = omitUndefined({
+    ...params,
+    modelSelection: cleanModelSelection,
+    ...(resolvedRoute !== undefined ? { resolvedRoute } : {}),
+  });
+  return createT3Port(client).launchThread(wireParams, hooks);
 }
 
 export type StallReason = "stalled_on_approval" | "wait_timeout";

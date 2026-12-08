@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { buildOwnerClarificationsSection } from "../brief.ts";
 import { readTrimmed } from "../codec.ts";
-import { replayJournal } from "../journal.ts";
+import { effectiveThread, replayJournal } from "../journal.ts";
 import { buildReviewFixFeedback } from "../pipeline.ts";
 import {
   assertPullRequestIdentity,
@@ -71,7 +71,7 @@ export async function runReviewForHead(
       lock,
       capabilities: caps,
       client,
-      builderThreadId: state.build?.threadId,
+      builderThreadId: effectiveThread(state, "builder", lock)?.threadId ?? state.build?.threadId,
       requestBuilderReply: opts.requestBuilderReply,
       enableArbiter: true,
       proofSummary: latestProof?.summary,

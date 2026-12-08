@@ -40,10 +40,15 @@ import {
   verifyRunnerShimOnCommit,
 } from "./grader.ts";
 import {
+  allHistoricalFamilies,
   appendJournalEvent,
   applyCategoryGeneralRulePolicy,
   type ArbiterRulingRecord,
   computeCategoryStateBeforeSeq,
+  effectiveAssignment,
+  effectiveLockForState,
+  effectiveThread,
+  isDynamicLock,
   type JournalStage,
   type KeyStageDecision,
   type KeyStageRecord,
@@ -58,7 +63,17 @@ import {
   type ReviewRoundRecord,
   writeFileAtomic,
 } from "./journal.ts";
-import { DEFAULT_REVIEWER_MAX_ROUNDS, inferModelFamily, type LockFile } from "./lock.ts";
+import { arbiterCheckEdgesForStage, edgesForSlots, evaluateDistinctFamilyEdges, type SlotName } from "./graph.ts";
+import {
+  checkLockArbiterIndependence,
+  DEFAULT_REVIEWER_MAX_ROUNDS,
+  getSlotConfig,
+  type LockFile,
+  type ResolvedRouteValue,
+  requireSlotConfig,
+  verifySlotFamily,
+} from "./lock.ts";
+import { reserveParallelDispatches } from "./routing.ts";
 import {
   type BuilderFindingResponse,
   blocksApproval,
@@ -360,47 +375,51 @@ export interface RequestBuilderReplyViaT3Params {
   readonly timeoutMs?: number;
   readonly waitPollTimeoutMs?: number;
   readonly generalRuleInstruction?: string;
+  readonly resolvedRoute?: ResolvedRouteValue;
 }
 
-function assertRoleFamilyConsistent(roleName: string, model: string, family: string): void {
-  const inferred = inferModelFamily(model);
-  if (inferred !== null && inferred !== family) {
-    throw new Error(
-      `Role '${roleName}' declares family '${family}' but model '${model}' belongs to '${inferred}'.`,
-    );
-  }
+function assertRoleFamilyConsistent(lock: LockFile, slot: SlotName): string {
+  return verifySlotFamily(lock, slot);
 }
 
 function assertCrossFamilyKeyWriters(lock: LockFile): void {
-  const writerA = lock.roles.key_writer_a;
-  const writerB = lock.roles.key_writer_b;
+  const writerA = getSlotConfig(lock, "key_writer_a");
+  const writerB = getSlotConfig(lock, "key_writer_b");
   if (!writerA || !writerB) {
     throw new Error("Lock file must define both 'key_writer_a' and 'key_writer_b'.");
   }
-  assertRoleFamilyConsistent("key_writer_a", writerA.model, writerA.family);
-  assertRoleFamilyConsistent("key_writer_b", writerB.model, writerB.family);
-  if (writerA.family === writerB.family) {
+  const familyA = assertRoleFamilyConsistent(lock, "key_writer_a");
+  const familyB = assertRoleFamilyConsistent(lock, "key_writer_b");
+  const violations = evaluateDistinctFamilyEdges({
+    current: { key_writer_a: familyA, key_writer_b: familyB },
+    edges: edgesForSlots(["key_writer_a", "key_writer_b"]),
+  });
+  if (violations.length > 0) {
     throw new Error(
-      `Cross-family violation: key_writer_a and key_writer_b share family '${writerA.family}'.`,
+      `Cross-family violation: key_writer_a and key_writer_b share family '${violations[0]!.family}'.`,
     );
   }
 }
 
 function assertCrossFamilyReviewerAndBuilder(lock: LockFile): void {
-  const reviewer = lock.roles.reviewer;
-  const builder = lock.roles.builder;
+  const reviewer = getSlotConfig(lock, "reviewer");
+  const builder = getSlotConfig(lock, "builder");
   if (!reviewer || !builder) {
     throw new Error("Lock file must define both 'reviewer' and 'builder'.");
   }
-  assertRoleFamilyConsistent("reviewer", reviewer.model, reviewer.family);
-  assertRoleFamilyConsistent("builder", builder.model, builder.family);
-  if (reviewer.family === builder.family) {
-    throw new Error(`Cross-family violation: reviewer and builder share family '${reviewer.family}'.`);
+  const reviewerFamily = assertRoleFamilyConsistent(lock, "reviewer");
+  const builderFamily = assertRoleFamilyConsistent(lock, "builder");
+  const violations = evaluateDistinctFamilyEdges({
+    current: { reviewer: reviewerFamily, builder: builderFamily },
+    edges: edgesForSlots(["reviewer", "builder"]),
+  });
+  if (violations.length > 0) {
+    throw new Error(`Cross-family violation: reviewer and builder share family '${violations[0]!.family}'.`);
   }
 }
 
 function resolveReviewerMaxRounds(lock: LockFile): number {
-  const raw = (lock.roles.reviewer as { maxRounds?: unknown } | undefined)?.maxRounds;
+  const raw = (getSlotConfig(lock, "reviewer") as { maxRounds?: unknown } | undefined)?.maxRounds;
   if (raw === undefined) return DEFAULT_REVIEW_MAX_ROUNDS;
   if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 1) {
     throw new Error(`Invalid reviewer maxRounds '${String(raw)}' (expected integer >= 1).`);
@@ -421,18 +440,35 @@ function decideKeyStage(
   return "key_writer_disagreement";
 }
 
-function assertThirdFamilyKeyArbiter(lock: LockFile): void {
-  const arbiter = lock.roles.arbiter;
-  const writerA = lock.roles.key_writer_a;
-  const writerB = lock.roles.key_writer_b;
+function assertThirdFamilyKeyArbiter(lock: LockFile, state?: ReplayedRunState): void {
+  const effectiveLock = state ? effectiveLockForState(lock, state) : lock;
+  const arbiter = state ? effectiveAssignment(state, "key_arbiter", effectiveLock) : getSlotConfig(effectiveLock, "key_arbiter");
+  const writerA = state ? effectiveAssignment(state, "key_writer_a", effectiveLock) : getSlotConfig(effectiveLock, "key_writer_a");
+  const writerB = state ? effectiveAssignment(state, "key_writer_b", effectiveLock) : getSlotConfig(effectiveLock, "key_writer_b");
   if (!arbiter) {
     throw new Error("Lock file must define 'arbiter' to arbitrate key-writer entry-point disagreements.");
   }
-  assertRoleFamilyConsistent("arbiter", arbiter.model, arbiter.family);
-  if (arbiter.family === writerA.family || arbiter.family === writerB.family) {
+  if (!writerA || !writerB) {
+    throw new Error("Lock file must define both 'key_writer_a' and 'key_writer_b'.");
+  }
+  assertRoleFamilyConsistent(effectiveLock, "key_arbiter");
+  const check = checkLockArbiterIndependence(effectiveLock, "key");
+  if (!check.ok) {
     throw new Error(
       `Third-family arbiter violation for key stage: arbiter family '${arbiter.family}' must differ from both key_writer_a ('${writerA.family}') and key_writer_b ('${writerB.family}').`,
     );
+  }
+  if (state && isDynamicLock(effectiveLock)) {
+    const violations = evaluateDistinctFamilyEdges({
+      current: { key_arbiter: arbiter.family, key_writer_a: writerA.family, key_writer_b: writerB.family },
+      history: allHistoricalFamilies(state),
+      edges: arbiterCheckEdgesForStage("key", 2),
+    });
+    if (violations.length > 0) {
+      throw new Error(
+        `Third-family arbiter violation for key stage (historical): arbiter family '${arbiter.family}' shares family '${violations[0]!.family}' with '${violations[0]!.pair[0]}'/'${violations[0]!.pair[1]}'.`,
+      );
+    }
   }
 }
 
@@ -664,17 +700,22 @@ export async function drawSeededInputCasesFromCommand(
   cwd?: string,
   timeoutMs = 30_000,
 ): Promise<SeededDrawResult> {
-  const splitProc = Bun.spawnSync(
-    ["python3", "-c", "import json, shlex, sys; print(json.dumps(shlex.split(sys.argv[1])))", commandStr],
-    { stdout: "pipe", stderr: "pipe" },
-  );
-  if (splitProc.exitCode !== 0) {
-    return {
-      ok: false,
-      reason: `Failed to parse input-gen command '${commandStr}': ${splitProc.stderr.toString("utf8").trim()}`,
-    };
+  let argv: string[];
+  if (!/['"\\#]/u.test(commandStr)) {
+    argv = commandStr.trim().split(/\s+/u).filter(Boolean);
+  } else {
+    const splitProc = Bun.spawnSync(
+      ["python3", "-c", "import json, shlex, sys; print(json.dumps(shlex.split(sys.argv[1])))", commandStr],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+    if (splitProc.exitCode !== 0) {
+      return {
+        ok: false,
+        reason: `Failed to parse input-gen command '${commandStr}': ${splitProc.stderr.toString("utf8").trim()}`,
+      };
+    }
+    argv = JSON.parse(splitProc.stdout.toString("utf8").trim()) as string[];
   }
-  const argv = JSON.parse(splitProc.stdout.toString("utf8").trim()) as string[];
   if (!Array.isArray(argv) || argv.length === 0) {
     return { ok: false, reason: `Input-gen command '${commandStr}' parsed to empty argv.` };
   }
@@ -884,8 +925,8 @@ export function assertReplayedKeyStageValid(
       `Journaled key_stage_decided disagrees with requested run (baseSha=${record.baseSha}/${params.baseSha}, requestSha256=${record.requestSha256}/${params.expectedRequestSha256}).`,
     );
   }
-  const lockA = params.lock.roles.key_writer_a;
-  const lockB = params.lock.roles.key_writer_b;
+  const lockA = requireSlotConfig(params.lock, "key_writer_a");
+  const lockB = requireSlotConfig(params.lock, "key_writer_b");
   if (
     record.keyWriterA.family !== lockA.family ||
     record.keyWriterA.provider !== lockA.provider ||
@@ -896,9 +937,13 @@ export function assertReplayedKeyStageValid(
   ) {
     throw new PipelineInvariantError("Journaled key_stage_decided writer models/families disagree with lock file.");
   }
-  if (record.keyWriterA.family === record.keyWriterB.family) {
+  const writerViolations = evaluateDistinctFamilyEdges({
+    current: { key_writer_a: record.keyWriterA.family, key_writer_b: record.keyWriterB.family },
+    edges: edgesForSlots(["key_writer_a", "key_writer_b"]),
+  });
+  if (writerViolations.length > 0) {
     throw new PipelineInvariantError(
-      `Journaled key_stage_decided violates cross-family rule (both '${record.keyWriterA.family}').`,
+      `Journaled key_stage_decided violates cross-family rule (both '${writerViolations[0]!.family}').`,
     );
   }
   const expectedDecision = decideKeyStage(record.keyWriterA.status, record.keyWriterB.status);
@@ -960,6 +1005,7 @@ async function runOneKeyWriter(
   attempt: number,
   ownerClarificationSection?: string,
   signal?: AbortSignal,
+  dispatchOpts?: { readonly expectedEpoch?: number; readonly skipPreDispatchValidation?: boolean; readonly lockOverride?: LockFile },
 ): Promise<KeyWriterDecisionSummary> {
   // Design §3 & §4: builder claims / skip requests are NEVER forwarded to key writers and NEVER skip this stage.
   const briefSuffix = attempt > 1 ? `-r${attempt}` : "";
@@ -998,7 +1044,7 @@ async function runOneKeyWriter(
       briefSha256: brief.briefSha256,
       requestSha256: brief.requestSha256 || params.expectedRequestSha256,
     },
-    lock: params.lock,
+    lock: dispatchOpts?.lockOverride ?? params.lock,
     capabilities: params.capabilities,
     client: params.client,
     clientRequestId,
@@ -1010,10 +1056,16 @@ async function runOneKeyWriter(
     sleep: params.sleep,
     signal,
     runtimeMode: params.runtimeMode,
+    ...(dispatchOpts?.expectedEpoch !== undefined ? { expectedEpoch: dispatchOpts.expectedEpoch } : {}),
+    ...(dispatchOpts?.skipPreDispatchValidation ? { skipPreDispatchValidation: true } : {}),
   });
+  const postState = replayJournalIfPresent(journalPath);
+  const resolvedFamily =
+    (postState ? effectiveAssignment(postState, role, params.lock)?.family : undefined) ??
+    requireSlotConfig(params.lock, role).family;
   return {
     role,
-    family: params.lock.roles[role].family,
+    family: resolvedFamily,
     provider: checked.provider,
     model: checked.model,
     briefId: brief.briefId,
@@ -1061,6 +1113,7 @@ async function runKeyOracleAuthorWithIds(
   extraInstructions: string,
   allowEmptyOracle: boolean,
   signal?: AbortSignal,
+  dispatchOpts?: { readonly expectedEpoch?: number; readonly skipPreDispatchValidation?: boolean; readonly lockOverride?: LockFile },
 ): Promise<KeyOracleAuthorOutput> {
   const brief = resolveOrAssembleKeyBrief({
     runDir: ctx.runDir,
@@ -1094,7 +1147,7 @@ async function runKeyOracleAuthorWithIds(
       briefSha256: brief.briefSha256,
       requestSha256: brief.requestSha256 || ctx.expectedRequestSha256,
     },
-    lock: ctx.lock,
+    lock: dispatchOpts?.lockOverride ?? ctx.lock,
     capabilities: ctx.capabilities,
     client: ctx.client,
     clientRequestId,
@@ -1109,6 +1162,8 @@ async function runKeyOracleAuthorWithIds(
     baseOnly: true,
     outputSchemaOverride: getKeyOracleAuthorOutputSchema(),
     validateOutputOverride: (raw) => validateKeyOracleAuthorOutput(role, raw, allowEmptyOracle),
+    ...(dispatchOpts?.expectedEpoch !== undefined ? { expectedEpoch: dispatchOpts.expectedEpoch } : {}),
+    ...(dispatchOpts?.skipPreDispatchValidation ? { skipPreDispatchValidation: true } : {}),
   });
   return checked.output as KeyOracleAuthorOutput;
 }
@@ -1122,6 +1177,7 @@ async function runKeyOracleAuthor(
   allowEmptyOracle: boolean,
   attempt: number,
   signal?: AbortSignal,
+  dispatchOpts?: { readonly expectedEpoch?: number; readonly skipPreDispatchValidation?: boolean; readonly lockOverride?: LockFile },
 ): Promise<KeyOracleAuthorOutput> {
   const briefSuffix = attempt > 1 ? `-r${attempt}` : "";
   const cidSuffix = attempt > 1 ? `:r${attempt}` : "";
@@ -1137,6 +1193,7 @@ async function runKeyOracleAuthor(
     extraInstructions,
     allowEmptyOracle,
     signal,
+    dispatchOpts,
   );
 }
 
@@ -1400,7 +1457,7 @@ export async function resolveOracleDisagreementsWithArbiter(
   params: ResolveOracleDisagreementsParams,
 ): Promise<ResolveOracleDisagreementsResult> {
   assertThirdFamilyKeyArbiter(params.lock);
-  const arbiterFamily = params.lock.roles.arbiter!.family;
+  const arbiterFamily = requireSlotConfig(params.lock, "key_arbiter").family;
   const expectedIds = params.disagreements.map((d) => d.id);
   const arbInstructionsBase = buildOracleDisagreementArbitrationInstructions({
     entryPoint: params.entryPoint,
@@ -1439,6 +1496,7 @@ export async function resolveOracleDisagreementsWithArbiter(
     repoRoot: params.repoRoot,
     workRoot: params.workRoot,
     role: "arbiter",
+    slot: "key_arbiter",
     commitSha: params.baseSha,
     baseSha: params.baseSha,
     brief: {
@@ -1702,11 +1760,27 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
   const cidSuffix = attempt > 1 ? `:r${attempt}` : "";
   const phase4aCidA = `fullsend:${params.runId}:key:key_writer_a:${params.baseSha}${cidSuffix}`;
   const phase4aCidB = `fullsend:${params.runId}:key:key_writer_b:${params.baseSha}${cidSuffix}`;
+  const reserved4a = isDynamicLock(params.lock)
+    ? await reserveParallelDispatches({
+        runId: params.runId,
+        stage: "key",
+        journalPath,
+        client: params.client,
+        baseLock: params.lock,
+        entries: [
+          { slot: "key_writer_a", clientRequestId: phase4aCidA },
+          { slot: "key_writer_b", clientRequestId: phase4aCidB },
+        ],
+      })
+    : undefined;
+  const dispatchOpts4a = reserved4a
+    ? { expectedEpoch: reserved4a.epoch, skipPreDispatchValidation: true, lockOverride: reserved4a.lock }
+    : undefined;
   let [keyWriterA, keyWriterB] = await runKeyWriterPairInParallel(
     (signal) =>
-      runOneKeyWriter("key_writer_a", params, requestPath, journalPath, attempt, ownerClarificationSection, signal),
+      runOneKeyWriter("key_writer_a", params, requestPath, journalPath, attempt, ownerClarificationSection, signal, dispatchOpts4a),
     (signal) =>
-      runOneKeyWriter("key_writer_b", params, requestPath, journalPath, attempt, ownerClarificationSection, signal),
+      runOneKeyWriter("key_writer_b", params, requestPath, journalPath, attempt, ownerClarificationSection, signal, dispatchOpts4a),
     {
       getPermanentFailureFlags: () => getPairPermanentFailureFlags(journalPath, [phase4aCidA, phase4aCidB]),
       reconcileAfterError: () =>
@@ -1781,7 +1855,7 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
     lockedPublicFixtures = mergePublicFixtures(keyWriterA.publicFixtures!, keyWriterB.publicFixtures!);
     lockedBaseRunner = keyWriterA.baseRunner;
   } else {
-    assertThirdFamilyKeyArbiter(params.lock);
+    assertThirdFamilyKeyArbiter(params.lock, replayJournalIfPresent(journalPath));
     const proposalAObj = {
       role: "key_writer_a",
       ...(isContractSplit ? { status: keyWriterA.status } : {}),
@@ -1844,6 +1918,7 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
       repoRoot: params.repoRoot,
       workRoot: params.workRoot,
       role: "arbiter",
+      slot: "key_arbiter",
       commitSha: params.baseSha,
       baseSha: params.baseSha,
       brief: {
@@ -2139,11 +2214,27 @@ export async function runKeyStage(params: RunKeyStageParams): Promise<RunKeyStag
   if (lockedGradeMode === "oracle-grade") {
     const phase4bCidA = `fullsend:${params.runId}:key:oracle:key_writer_a:${params.baseSha}${cidSuffix}`;
     const phase4bCidB = `fullsend:${params.runId}:key:oracle:key_writer_b:${params.baseSha}${cidSuffix}`;
+    const reserved4b = isDynamicLock(params.lock)
+      ? await reserveParallelDispatches({
+          runId: params.runId,
+          stage: "key",
+          journalPath,
+          client: params.client,
+          baseLock: params.lock,
+          entries: [
+            { slot: "key_writer_a", clientRequestId: phase4bCidA },
+            { slot: "key_writer_b", clientRequestId: phase4bCidB },
+          ],
+        })
+      : undefined;
+    const dispatchOpts4b = reserved4b
+      ? { expectedEpoch: reserved4b.epoch, skipPreDispatchValidation: true, lockOverride: reserved4b.lock }
+      : undefined;
     let [authorA, authorB] = await runKeyWriterPairInParallel(
       (signal) =>
-        runKeyOracleAuthor("key_writer_a", params, requestPath, journalPath, oraclePhaseInstructions, false, attempt, signal),
+        runKeyOracleAuthor("key_writer_a", params, requestPath, journalPath, oraclePhaseInstructions, false, attempt, signal, dispatchOpts4b),
       (signal) =>
-        runKeyOracleAuthor("key_writer_b", params, requestPath, journalPath, oraclePhaseInstructions, false, attempt, signal),
+        runKeyOracleAuthor("key_writer_b", params, requestPath, journalPath, oraclePhaseInstructions, false, attempt, signal, dispatchOpts4b),
       {
         getPermanentFailureFlags: () => getPairPermanentFailureFlags(journalPath, [phase4bCidA, phase4bCidB]),
         reconcileAfterError: () =>
@@ -2619,6 +2710,7 @@ export async function requestBuilderReplyViaT3(params: RequestBuilderReplyViaT3P
           params.reviewOutput,
           params.generalRuleInstruction,
         ),
+        ...(params.resolvedRoute !== undefined ? { resolvedRoute: params.resolvedRoute } : {}),
       });
       return { threadId: params.threadId, threadRunId: sent.runId };
     },
@@ -3588,17 +3680,26 @@ export async function runReviewLoop(params: RunReviewLoopParams): Promise<RunRev
           pendingAttempt = { attempt, clientRequestId };
         }
         try {
+          const latestStateForReply = replayJournalIfPresent(journalPath);
+          const builderRole =
+            (latestStateForReply ? effectiveAssignment(latestStateForReply, "builder", params.lock) : undefined) ??
+            requireSlotConfig(params.lock, "builder");
+          const effectiveBuilderThread =
+            (latestStateForReply ? effectiveThread(latestStateForReply, "builder", params.lock)?.threadId : undefined) ??
+            params.builderThreadId;
+          const builderResolvedRoute = "resolvedRoute" in builderRole ? builderRole.resolvedRoute : undefined;
           rawReply = await requestBuilderReplyViaT3({
             client: params.client,
-            threadId: params.builderThreadId,
+            threadId: effectiveBuilderThread,
             runId: params.runId,
             round,
             headSha: currentHeadSha,
             reviewOutput: activeReviewOutput,
             attempt: pendingAttempt.attempt,
             clientRequestId: pendingAttempt.clientRequestId,
-            timeoutMs: params.timeoutMs ?? params.lock.roles.builder.timeoutMs,
+            timeoutMs: params.timeoutMs ?? builderRole.timeoutMs,
             waitPollTimeoutMs: params.waitPollTimeoutMs,
+            ...(builderResolvedRoute !== undefined ? { resolvedRoute: builderResolvedRoute } : {}),
             ...(generalRuleInstruction ? { generalRuleInstruction } : {}),
           });
         } catch (err) {

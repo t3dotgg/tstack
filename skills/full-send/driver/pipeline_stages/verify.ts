@@ -5,7 +5,7 @@ import { runChecker } from "../checker.ts";
 import { checkHarnessOnHead, harnessEnabled } from "../harness.ts";
 import { type CheckLoopHost, type CheckRunOutcome, defineVerificationCheck, runVerificationCheck } from "../check_loop.ts";
 import { assertCommitLockedGradeResult, describeOracleCopyDetected, describePublicFixtureMismatches, formatEffectiveRunnerCommand, GradeOracleDisagreementError, type Grader, type GradeRequest, type GradeResult, KeytoolGrader, mergeRawCasesWithPython, type OracleDisagreementReport, type OracleSpec, oracleFileExtensions, verifyRunnerShimOnCommit } from "../grader.ts";
-import { applyCategoryGeneralRulePolicy, computeCategoryStateBeforeSeq, type IntegrityRunRecord, parseJournalFile, replayJournal, sha256Bytes } from "../journal.ts";
+import { applyCategoryGeneralRulePolicy, computeCategoryStateBeforeSeq, effectiveAssignment, type IntegrityRunRecord, parseJournalFile, replayJournal, sha256Bytes } from "../journal.ts";
 import type { LockFile } from "../lock.ts";
 import { computeIntegrityFlagContentHash, formatIntegrityScanFlagForBrief, type IntegrityScanFlag, listExistingChangedFiles } from "../pipeline.ts";
 import { resolveEffectiveDiffBase } from "../pr.ts";
@@ -875,7 +875,8 @@ export async function runVerificationCycle(
         });
       } else {
         // Item 13: Reuse genuine KEEP rulings cached by flag content hash from earlier attempts in this run.
-        const expectedJudgeModel = lock.roles.integrity_judge.model;
+        const expectedJudgeModel =
+          effectiveAssignment(postSweepState, "integrity_judge", lock)?.model ?? lock.roles.integrity_judge.model;
         const keepCache = buildIntegrityKeepCache(postSweepState.integrityRuns, integrityDiffBase, expectedJudgeModel);
         const enrichedFlags = scan.flags.map((f) => ({
           flag: f,

@@ -7,6 +7,16 @@
  */
 
 import { isRecord, omitUndefined, readBool, readInt, readNumber, readRecord, readString, readTrimmed } from "./codec.ts";
+import {
+  DEFAULT_CHECKER_CAPS,
+  DEFAULT_SOFT_CAP_MAX_MS,
+  DEFAULT_SOFT_CAP_RATIO,
+  GRAPH_SLOTS,
+  SLOT_SPECS,
+  type SlotEvalRequirement,
+  type SlotName,
+} from "./graph.ts";
+import type { CheckerCapsConfig, ResolvedRouteValue, RoleLockConfigV2 } from "./lock.ts";
 import type {
   CreatedT3Project,
   McpToolCaller,
@@ -42,6 +52,7 @@ export interface T3ListedThread {
   readonly status?: string;
   readonly title?: string;
   readonly link?: string;
+  readonly clientRequestId?: string;
 }
 
 export interface T3ThreadListPage {
@@ -91,6 +102,9 @@ export interface T3ThreadRunSummary {
   readonly status?: string;
   readonly clientRequestId?: string;
   readonly ordinal?: number;
+  readonly model?: string;
+  readonly executedModel?: string;
+  readonly servedModel?: string;
 }
 
 export interface T3ThreadSummary {
@@ -102,6 +116,8 @@ export interface T3ThreadSummary {
   readonly itemCount?: number;
   readonly providerInstanceId?: string;
   readonly model?: string;
+  readonly executedModel?: string;
+  readonly servedModel?: string;
   readonly link?: string;
 }
 
@@ -159,6 +175,125 @@ export interface T3PendingRequestReadReply {
   readonly request: Readonly<Record<string, unknown>>;
   readonly requestId?: string;
   readonly questions?: ReadonlyArray<unknown>;
+}
+
+// --- Dynamic model router MCP types (Lock v2) ---
+
+export const REPLACEABLE_VALIDATION_REFUSAL_CODES = [
+  "banned",
+  "eval_version_stale",
+  "harness_profile_drift",
+  "tripped",
+  "exhausted",
+  "unattested",
+  "unavailable",
+  "snapshot_drift",
+] as const;
+
+export type ReplaceableValidationRefusalCode = (typeof REPLACEABLE_VALIDATION_REFUSAL_CODES)[number];
+
+export type RouteHealthOutcome =
+  | "rate_limited"
+  | "quota_exhausted"
+  | "model_unavailable"
+  | "served_model_mismatch"
+  | "served_model_uncataloged"
+  | "auth_error"
+  | "healthy";
+
+export type RouteErrorClass =
+  | "transient_rate_limit"
+  | "quota_exhausted"
+  | "model_unavailable"
+  | "served_model_mismatch"
+  | "served_model_uncataloged"
+  | "auth_error";
+
+export interface T3ResolveSlotRequest {
+  readonly slot: SlotName;
+  readonly requiresEvals: ReadonlyArray<SlotEvalRequirement>;
+}
+
+export interface T3ResolveModelsPin {
+  readonly provider?: string;
+  readonly model?: string;
+  readonly canonicalModel?: string;
+  readonly family?: string;
+  readonly resolvedRoute?: ResolvedRouteValue;
+  readonly pinReason?: string;
+}
+
+export interface T3ResolveModelsRequest {
+  readonly mode: "initial" | "resolve_remaining";
+  readonly snapshotId?: string;
+  readonly slots?: ReadonlyArray<T3ResolveSlotRequest>;
+  readonly distinctFamilyEdges?: ReadonlyArray<{
+    readonly left: SlotName;
+    readonly right: SlotName;
+    readonly scope: "history";
+  }>;
+  readonly pinned?: Readonly<Partial<Record<SlotName, T3ResolveModelsPin>>>;
+  readonly historicalFamilies?: Readonly<Partial<Record<SlotName, ReadonlyArray<string>>>>;
+  readonly excludeRoutes?: ReadonlyArray<string>;
+  readonly reason?: string;
+}
+
+export interface T3ResolveModelsReply {
+  readonly ok: boolean;
+  readonly status: "ok" | "quota_exhausted" | "unsatisfiable";
+  readonly snapshotId: string;
+  readonly assignments: Readonly<Partial<Record<SlotName, RoleLockConfigV2>>>;
+  readonly checkerCaps: CheckerCapsConfig;
+  readonly earliestResetAt?: string;
+  readonly reason?: string;
+  readonly errorCode?: string;
+}
+
+export interface T3ValidateAssignmentSlotInput {
+  readonly provider: string;
+  readonly model: string;
+  readonly canonicalModel?: string;
+  readonly family?: string;
+  readonly resolvedRoute?: ResolvedRouteValue;
+  readonly options?: ReadonlyArray<{ readonly id: string; readonly value: string | boolean }>;
+}
+
+export interface T3ValidateAssignmentRequest {
+  readonly snapshotId?: string;
+  readonly assignments: Readonly<Partial<Record<SlotName, T3ValidateAssignmentSlotInput>>>;
+  readonly slots?: ReadonlyArray<SlotName>;
+}
+
+export interface T3AssignmentRefusal {
+  readonly slot: SlotName;
+  readonly code: string;
+  readonly reason?: string;
+  readonly earliestResetAt?: string;
+}
+
+export interface T3ValidateAssignmentReply {
+  readonly ok: boolean;
+  readonly snapshotId?: string;
+  readonly refusals: ReadonlyArray<T3AssignmentRefusal>;
+  readonly earliestResetAt?: string;
+}
+
+export interface T3ReportRouteHealthRequest {
+  readonly slot?: SlotName;
+  readonly provider?: string;
+  readonly model?: string;
+  readonly canonicalModel?: string;
+  readonly resolvedRoute?: ResolvedRouteValue;
+  readonly outcome: RouteHealthOutcome;
+  readonly error?: string;
+  readonly resetAt?: string;
+  readonly observedModel?: string;
+}
+
+export interface T3ReportRouteHealthReply {
+  readonly ok: boolean;
+  readonly tripped?: boolean;
+  readonly earliestResetAt?: string;
 }
 
 // --- Boundary parsers (exported for contract testing against fixtures/t3/) ---
@@ -257,6 +392,7 @@ export function parseThreadListPageReply(raw: unknown): T3ThreadListPage {
       status: readTrimmed(item.status),
       title: readString(item.title),
       link: readString(item.link),
+      clientRequestId: readTrimmed(item.clientRequestId),
     });
   });
   const nextCursor = raw.nextCursor === null ? null : readInt(raw.nextCursor);
@@ -356,6 +492,9 @@ function parseThreadRunSummary(raw: Record<string, unknown>): T3ThreadRunSummary
     status: readTrimmed(raw.status),
     clientRequestId: readTrimmed(raw.clientRequestId),
     ordinal: readNumber(raw.ordinal),
+    model: readTrimmed(raw.model),
+    executedModel: readTrimmed(raw.executedModel),
+    servedModel: readTrimmed(raw.servedModel),
   });
 }
 
@@ -527,6 +666,8 @@ export function parseThreadReadReply(raw: unknown): T3ThreadReadReply {
         itemCount: readInt(nested.itemCount, 0),
         providerInstanceId: readTrimmed(nested.providerInstanceId),
         model: readTrimmed(nested.model),
+        executedModel: readTrimmed(nested.executedModel),
+        servedModel: readTrimmed(nested.servedModel),
         link: readString(nested.link),
       })
     : undefined;
@@ -607,10 +748,168 @@ export function parsePendingRequestReadReply(raw: unknown): T3PendingRequestRead
   });
 }
 
+const VALID_SLOT_SET = new Set<string>(GRAPH_SLOTS);
+
+function parseResolvedRouteValue(raw: unknown): ResolvedRouteValue | undefined {
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    return trimmed.length > 0 ? trimmed : undefined;
+  }
+  if (isRecord(raw)) return raw;
+  return undefined;
+}
+
+function parseRoleAssignmentV2(slot: SlotName, raw: unknown): RoleLockConfigV2 | undefined {
+  if (!isRecord(raw)) return undefined;
+  const provider = readTrimmed(raw.provider) ?? readTrimmed(raw.providerInstanceId);
+  const model = readTrimmed(raw.model);
+  const canonicalModel = readTrimmed(raw.canonicalModel) ?? (provider && model ? `${provider}/${model}` : undefined);
+  const family = readTrimmed(raw.family);
+  const resolvedRoute = parseResolvedRouteValue(raw.resolvedRoute);
+  if (!provider || !model || !canonicalModel || !family || resolvedRoute === undefined) return undefined;
+
+  const options: Array<{ readonly id: string; readonly value: string | boolean }> = [];
+  if (Array.isArray(raw.options)) {
+    for (const opt of raw.options) {
+      if (isRecord(opt)) {
+        const id = readTrimmed(opt.id);
+        if (id && (typeof opt.value === "string" || typeof opt.value === "boolean")) {
+          options.push({ id, value: opt.value });
+        }
+      }
+    }
+  }
+  const auxiliaryModels = Array.isArray(raw.auxiliaryModels)
+    ? raw.auxiliaryModels
+        .filter((m): m is string => typeof m === "string" && m.trim().length > 0)
+        .map((m) => m.trim())
+    : undefined;
+
+  const defaults = SLOT_SPECS[slot].defaults;
+  const timeoutMs = readInt(raw.timeoutMs, 1) ?? defaults.timeoutMs;
+  const maxRounds = readInt(raw.maxRounds, 1) ?? defaults.maxRounds;
+  const softCapRatioRaw = readNumber(raw.softCapRatio);
+  const softCapRatio =
+    softCapRatioRaw !== undefined && softCapRatioRaw > 0 && softCapRatioRaw < 1
+      ? softCapRatioRaw
+      : defaults.softCapRatio ?? DEFAULT_SOFT_CAP_RATIO;
+  const softCapMaxMs = readInt(raw.softCapMaxMs, 1) ?? defaults.softCapMaxMs ?? DEFAULT_SOFT_CAP_MAX_MS;
+
+  return {
+    provider,
+    model,
+    canonicalModel,
+    family,
+    ...(options.length > 0 ? { options } : {}),
+    resolvedRoute,
+    ...(auxiliaryModels && auxiliaryModels.length > 0 ? { auxiliaryModels } : {}),
+    timeoutMs,
+    maxRounds,
+    softCapRatio,
+    softCapMaxMs,
+  };
+}
+
+export function parseResolveModelsReply(raw: unknown): T3ResolveModelsReply {
+  if (!isRecord(raw)) {
+    throw new Error("t3_resolve_models returned a non-object response.");
+  }
+  const snapshotId = readTrimmed(raw.snapshotId) ?? "";
+  const rawStatus = readTrimmed(raw.status);
+  const rawErrorCode = readTrimmed(raw.errorCode) ?? readTrimmed(raw.code);
+  const explicitOk = readBool(raw.ok);
+  const rawAssignments = isRecord(raw.assignments)
+    ? raw.assignments
+    : isRecord(raw.roles)
+      ? raw.roles
+      : {};
+  const assignments: Partial<Record<SlotName, RoleLockConfigV2>> = {};
+  for (const [k, v] of Object.entries(rawAssignments)) {
+    if (!VALID_SLOT_SET.has(k)) continue;
+    const slot = k as SlotName;
+    const parsed = parseRoleAssignmentV2(slot, v);
+    if (parsed) assignments[slot] = parsed;
+  }
+  const rawCaps = isRecord(raw.checkerCaps) ? raw.checkerCaps : {};
+  const checkerCaps: CheckerCapsConfig = {
+    noProgressTimeoutMs: readInt(rawCaps.noProgressTimeoutMs, 1) ?? DEFAULT_CHECKER_CAPS.noProgressTimeoutMs,
+    wallTimeoutMs: readInt(rawCaps.wallTimeoutMs, 1) ?? DEFAULT_CHECKER_CAPS.wallTimeoutMs,
+  };
+  const earliestResetAt = readTrimmed(raw.earliestResetAt);
+  const reason = readTrimmed(raw.reason) ?? readTrimmed(raw.error);
+  const isQuotaExhausted =
+    rawStatus === "quota_exhausted" ||
+    rawErrorCode === "quota_exhausted" ||
+    rawErrorCode === "exhausted";
+  const ok =
+    explicitOk !== undefined
+      ? explicitOk
+      : rawStatus === "ok" || (rawStatus === undefined && Object.keys(assignments).length > 0 && !isQuotaExhausted);
+  const status: T3ResolveModelsReply["status"] = ok
+    ? "ok"
+    : isQuotaExhausted
+      ? "quota_exhausted"
+      : "unsatisfiable";
+
+  return omitUndefined({
+    ok,
+    status,
+    snapshotId,
+    assignments,
+    checkerCaps,
+    earliestResetAt,
+    reason,
+    errorCode: rawErrorCode,
+  });
+}
+
+export function parseValidateAssignmentReply(raw: unknown): T3ValidateAssignmentReply {
+  if (!isRecord(raw)) {
+    throw new Error("t3_validate_assignment returned a non-object response.");
+  }
+  const refusals: T3AssignmentRefusal[] = [];
+  if (Array.isArray(raw.refusals)) {
+    for (const item of raw.refusals) {
+      if (!isRecord(item)) continue;
+      const slotRaw = readTrimmed(item.slot);
+      const code = readTrimmed(item.code) ?? readTrimmed(item.reasonCode);
+      if (!slotRaw || !VALID_SLOT_SET.has(slotRaw) || !code) continue;
+      refusals.push(
+        omitUndefined({
+          slot: slotRaw as SlotName,
+          code,
+          reason: readTrimmed(item.reason) ?? readTrimmed(item.message),
+          earliestResetAt: readTrimmed(item.earliestResetAt) ?? readTrimmed(item.resetAt),
+        }),
+      );
+    }
+  }
+  const explicitOk = readBool(raw.ok) ?? readBool(raw.valid);
+  const ok = explicitOk !== undefined ? explicitOk && refusals.length === 0 : refusals.length === 0;
+  return omitUndefined({
+    ok,
+    snapshotId: readTrimmed(raw.snapshotId),
+    refusals,
+    earliestResetAt: readTrimmed(raw.earliestResetAt),
+  });
+}
+
+export function parseReportRouteHealthReply(raw: unknown): T3ReportRouteHealthReply {
+  if (!isRecord(raw)) return { ok: true };
+  return omitUndefined({
+    ok: readBool(raw.ok) ?? true,
+    tripped: readBool(raw.tripped),
+    earliestResetAt: readTrimmed(raw.earliestResetAt),
+  });
+}
+
 // --- Typed T3Port interface and factory ---
 
 export interface T3Port {
   capabilities(args?: { readonly search?: string }): Promise<OrchestratorCapabilities>;
+  resolveModels(args: T3ResolveModelsRequest): Promise<T3ResolveModelsReply>;
+  validateAssignment(args: T3ValidateAssignmentRequest): Promise<T3ValidateAssignmentReply>;
+  reportRouteHealth(args: T3ReportRouteHealthRequest): Promise<T3ReportRouteHealthReply>;
   createProject(args: { readonly title: string; readonly workspaceRoot: string }): Promise<CreatedT3Project>;
   deleteProject(args: { readonly projectId: string; readonly force?: boolean }): Promise<T3ProjectDeleteReply>;
   listProjects(args?: { readonly cursor?: number; readonly limit?: number }, opts?: { readonly strict?: boolean }): Promise<T3ProjectListPage>;
@@ -621,7 +920,11 @@ export interface T3Port {
     readonly includeSubagents?: boolean;
   }): Promise<T3ThreadListPage>;
   launchThread(
-    args: Record<string, unknown> & { readonly modelSelection?: ModelSelection },
+    args: Record<string, unknown> & {
+      readonly modelSelection?: ModelSelection;
+      readonly resolvedRoute?: ResolvedRouteValue;
+      readonly effectiveAccess?: "read_only" | "worktree_write";
+    },
     hooks?: McpToolCallHooks,
   ): Promise<T3ThreadLaunchReply>;
   sendThread(
@@ -631,6 +934,7 @@ export interface T3Port {
       readonly mode?: "auto" | "queue" | "steer" | "restart";
       readonly clientRequestId?: string;
       readonly outputSchema?: Readonly<Record<string, unknown>>;
+      readonly resolvedRoute?: ResolvedRouteValue;
     },
     hooks?: McpToolCallHooks,
   ): Promise<T3ThreadSendReply>;
@@ -667,6 +971,15 @@ export function createT3Port(client: McpToolCaller): T3Port {
   return {
     async capabilities(args) {
       return parseCapabilitiesReply(await client.callTool("orchestrator_capabilities", args ?? {}));
+    },
+    async resolveModels(args) {
+      return parseResolveModelsReply(await client.callTool("t3_resolve_models", omitUndefined({ ...args })));
+    },
+    async validateAssignment(args) {
+      return parseValidateAssignmentReply(await client.callTool("t3_validate_assignment", omitUndefined({ ...args })));
+    },
+    async reportRouteHealth(args) {
+      return parseReportRouteHealthReply(await client.callTool("t3_report_route_health", omitUndefined({ ...args })));
     },
     async createProject(args) {
       return parseProjectCreateReply(await client.callTool("t3_project_create", args), args);

@@ -19,7 +19,7 @@ import { runChecker } from "./checker.ts";
 import { isRecord } from "./codec.ts";
 import type { JournalEntry, ReplayedRunState } from "./journal_events.ts";
 import { parseJournalFile, sha256Bytes, writeFileAtomic } from "./journal.ts";
-import type { LockFile } from "./lock.ts";
+import { checkLockArbiterIndependence, getSlotConfig, type LockFile } from "./lock.ts";
 import type { McpToolCaller, OrchestratorCapabilities } from "./t3.ts";
 
 export const HARNESS_MAX_FIX_ATTEMPTS = 3;
@@ -539,6 +539,16 @@ async function runHarnessChecker<Out>(
           ...(role === "arbiter" ? { keyArbitration: true } : { keyPhase: "oracle" as const }),
           extraInstructions: instructions,
         });
+  if (role === "arbiter") {
+    const check = checkLockArbiterIndependence(p.lock, "harness");
+    if (!check.ok) {
+      const a = getSlotConfig(p.lock, "key_writer_a");
+      const b = getSlotConfig(p.lock, "key_writer_b");
+      throw new Error(
+        `Third-family arbiter violation for harness stage: arbiter family '${check.arbiter.family}' must differ from both key_writer_a ('${a?.family ?? "missing"}') and key_writer_b ('${b?.family ?? "missing"}').`,
+      );
+    }
+  }
   const checked = await runChecker({
     runId: p.runId,
     runDir: p.runDir,
@@ -546,6 +556,7 @@ async function runHarnessChecker<Out>(
     journalPath: p.journalPath,
     repoRoot: p.repoRoot,
     role,
+    slot: role === "arbiter" ? "key_arbiter" : role,
     commitSha: p.baseSha,
     baseSha: p.baseSha,
     brief: {

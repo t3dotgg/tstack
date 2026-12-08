@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { runArbiter } from "../arbiter.ts";
 import { DEFAULT_FAKE_CAPABILITIES, startFakeT3Server } from "../fake_t3.ts";
 import { appendNextJournalEntry, captureRequestVerbatim, resolveRunPaths } from "../journal.ts";
-import { loadLockFile, type LockFile } from "../lock.ts";
+import { loadLockFile, type LockFile, requireSlotConfig } from "../lock.ts";
 import { type ArbiterOutput, type ArbiterPrecedentCitation, type ReviewerFinding, type ReviewerOutput } from "../schemas.ts";
 import { runReviewLoop } from "../stages.ts";
 import { McpClient } from "../t3.ts";
@@ -187,9 +187,9 @@ export function appendArbiterRulingEntry(
       headSha,
       findingId: "B1",
       builderReason: "dispute",
-      arbiterProvider: lock.roles.arbiter.provider,
-      arbiterModel: lock.roles.arbiter.model,
-      arbiterFamily: lock.roles.arbiter.family,
+      arbiterProvider: requireSlotConfig(lock, "review_arbiter").provider,
+      arbiterModel: requireSlotConfig(lock, "review_arbiter").model,
+      arbiterFamily: requireSlotConfig(lock, "review_arbiter").family,
       builderFamily: lock.roles.builder.family,
       reviewerFamily: lock.roles.reviewer.family,
       briefId: "forged-brief",
@@ -231,7 +231,7 @@ export function appendDecisionEntry(
       reversible: true,
       agreesWith: "builder",
       agreeingFamilies: ["anthropic", "google"],
-      arbiterModel: lock.roles.arbiter.model,
+      arbiterModel: requireSlotConfig(lock, "review_arbiter").model,
       reason: "No precedent",
     },
   });
