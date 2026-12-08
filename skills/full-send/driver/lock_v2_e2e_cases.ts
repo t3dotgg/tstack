@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { expect } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -29,8 +29,7 @@ function runGit(args: ReadonlyArray<string>, cwd: string): string {
   return proc.stdout.toString("utf8").trim();
 }
 
-describe("Lock v2 end-to-end slot routing journey", () => {
-  test("routes preflight, key-stage arbitration (key_arbiter), and review arbitration (review_arbiter) with opaque families while keeping checker role 'arbiter'", async () => {
+export async function runLockV2E2eCases(): Promise<void> {
     const tmp = mkdtempSync(join(tmpdir(), "tstack-lock-v2-journey-"));
     const repoDir = join(tmp, "repo");
     const stateDir = join(tmp, "state");
@@ -323,5 +322,4 @@ describe("Lock v2 end-to-end slot routing journey", () => {
       fake.stop();
       rmSync(tmp, { recursive: true, force: true });
     }
-  });
-});
+}

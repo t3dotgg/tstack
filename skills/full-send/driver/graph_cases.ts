@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { expect } from "bun:test";
 import { readFileSync } from "node:fs";
 import { assertThirdFamilyArbiter, isVerifiedSettledDismissal, ThirdFamilyViolationError } from "./arbiter.ts";
 import {
@@ -118,8 +118,9 @@ function cloneTrackedLockV1(): Record<string, unknown> & { roles: Record<string,
   };
 }
 
-describe("full-send slot constraint graph and Lock v2 schema", () => {
-  test("declares all 8 slots, 10 history-scoped edges, requiresEvals, operational defaults, and history evaluation", () => {
+export function runGraphCases(): void {
+  // declares all 8 slots, 10 history-scoped edges, requiresEvals, operational defaults, and history evaluation
+  {
     expect(sortedGraphSlots()).toEqual([
       "builder",
       "fix_builder",
@@ -227,9 +228,10 @@ describe("full-send slot constraint graph and Lock v2 schema", () => {
       },
     });
     expect(allowed).toEqual([]);
-  });
+  }
 
-  test("validates Lock v2 with opaque catalog families, separate arbiters, full 10-edge enforcement, and schema errors", () => {
+  // validates Lock v2 with opaque catalog families, separate arbiters, full 10-edge enforcement, and schema errors
+  {
     const raw = makeValidLockV2();
     const valid = validateLockFile(raw);
     expect(valid.ok).toBe(true);
@@ -306,9 +308,10 @@ describe("full-send slot constraint graph and Lock v2 schema", () => {
     mutateAndReject((d) => { d.roles.builder.options = "bad"; });
     mutateAndReject((d) => { d.roles.builder.options = [{ id: "", value: "high" }]; });
     mutateAndReject((d) => { d.roles.builder.options = [{ id: "effort", value: 42 }]; });
-  });
+  }
 
-  test("preserves Lock v1 validation results, exact messages/order, tracked lock.json loading, and unified slot lookup", () => {
+  // preserves Lock v1 validation results, exact messages/order, tracked lock.json loading, and unified slot lookup
+  {
     // Tracked driver/lock.json loads cleanly even though fix_builder and arbiter share 'anthropic'.
     const tracked = loadLockFile();
     expect(tracked.lock.version).toBe(1);
@@ -383,9 +386,10 @@ describe("full-send slot constraint graph and Lock v2 schema", () => {
     if (!v2Res.ok) throw new Error("expected valid v2");
     expect(getSlotConfig(v2Res.lock, "key_arbiter")?.model).toBe("claude-fable-5-2");
     expect(getSlotConfig(v2Res.lock, "review_arbiter")?.model).toBe("deepseek-r2");
-  });
+  }
 
-  test("enforces stage arbiter independence, preflight role summary, settled dismissal slot lookup, and contract adapter", () => {
+  // enforces stage arbiter independence, preflight role summary, settled dismissal slot lookup, and contract adapter
+  {
     // Stage arbiter checks on Lock v1: key/split fail when arbiter == key_writer_a, harness adds no check, review ignores fix_builder == arbiter.
     const v1Raw = cloneTrackedLockV1();
     v1Raw.roles.key_writer_a = {
@@ -550,5 +554,5 @@ describe("full-send slot constraint graph and Lock v2 schema", () => {
       arbiter: null,
       violations: [],
     });
-  });
-});
+  }
+}

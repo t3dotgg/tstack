@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { assembleBrief } from "./brief.ts";
+import { runGraphCases } from "./graph_cases.ts";
+import { runLockV2E2eCases } from "./lock_v2_e2e_cases.ts";
 import { runChecker } from "./checker.ts";
 import { DEFAULT_FAKE_CAPABILITIES, startFakeT3Server } from "./fake_t3.ts";
 import {
@@ -205,8 +207,12 @@ function seedRunCreated(journalPath: string, runId: string, repoDir: string, bas
   return requestSha256;
 }
 
-describe("Dynamic Model Routing (Parts 2-6)", () => {
-  test("Epoch 0 preflight calls t3_resolve_models(mode: 'initial'), snapshots Lock v2, and respects static Lock v1 override", async () => {
+describe("Lock v2 constraint graph and dynamic model routing", () => {
+  test("verifies Lock v2 constraint graph, dynamic model routing, scripts/gate provenance, and end-to-end slot routing", async () => {
+    runGraphCases();
+    await runLockV2E2eCases();
+    // Epoch 0 preflight calls t3_resolve_models(mode: 'initial'), snapshots Lock v2, and respects static Lock v1 override
+    {
     const tmp = mkdtempSync(join(tmpdir(), "fs-dyn-preflight-"));
     const stateDir = join(tmp, "state");
     mkdirSync(stateDir, { recursive: true });
@@ -259,9 +265,10 @@ describe("Dynamic Model Routing (Parts 2-6)", () => {
       fake.stop();
       rmSync(tmp, { recursive: true, force: true });
     }
-  });
+    }
 
-  test("validated dispatch, replaceable refusal reassignment, rate-limit escalation, quota_exhausted_resumable, served_model_mismatch quarantine, and read-only enforcement", async () => {
+    // validated dispatch, replaceable refusal reassignment, rate-limit escalation, quota_exhausted_resumable, served_model_mismatch quarantine, and read-only enforcement
+    {
     const tmp = mkdtempSync(join(tmpdir(), "fs-dyn-failover-"));
     const repoDir = join(tmp, "repo");
     const stateDir = join(tmp, "state");
@@ -464,9 +471,10 @@ describe("Dynamic Model Routing (Parts 2-6)", () => {
       fake.stop();
       rmSync(tmp, { recursive: true, force: true });
     }
-  });
+    }
 
-  test("parallel dispatch serialization writes dispatch_reserved (pinReason: in_flight) and epoch fence blocks stale launch", async () => {
+    // parallel dispatch serialization writes dispatch_reserved (pinReason: in_flight) and epoch fence blocks stale launch
+    {
     const tmp = mkdtempSync(join(tmpdir(), "fs-dyn-fence-"));
     const repoDir = join(tmp, "repo");
     const stateDir = join(tmp, "state");
@@ -531,9 +539,10 @@ describe("Dynamic Model Routing (Parts 2-6)", () => {
       fake.stop();
       rmSync(tmp, { recursive: true, force: true });
     }
-  });
+    }
 
-  test("crash-safe isolated write protocol: worktree launch, Turn Verification Gate, atomic CAS, idempotent resume reconciliation, and missing threadId recovery", async () => {
+    // crash-safe isolated write protocol: worktree launch, Turn Verification Gate, atomic CAS, idempotent resume reconciliation, and missing threadId recovery
+    {
     const tmp = mkdtempSync(join(tmpdir(), "fs-dyn-write-cas-"));
     const repoDir = join(tmp, "repo");
     const stateDir = join(tmp, "state");
@@ -718,9 +727,10 @@ describe("Dynamic Model Routing (Parts 2-6)", () => {
       fake.stop();
       rmSync(tmp, { recursive: true, force: true });
     }
-  });
+    }
 
-  test("resume validates ONLY non-finished slots via t3_validate_assignment instead of hard-failing on finished slot's retired Epoch 0 model, and split child inherits Epoch 0 + epochs + historicalFamilies", async () => {
+    // resume validates ONLY non-finished slots via t3_validate_assignment instead of hard-failing on finished slot's retired Epoch 0 model, and split child inherits Epoch 0 + epochs + historicalFamilies
+    {
     const tmp = mkdtempSync(join(tmpdir(), "fs-dyn-resume-split-"));
     const repoDir = join(tmp, "repo");
     const stateDir = join(tmp, "state");
@@ -891,9 +901,10 @@ describe("Dynamic Model Routing (Parts 2-6)", () => {
       fake.stop();
       rmSync(tmp, { recursive: true, force: true });
     }
-  });
+    }
 
-  test("scripts/gate supports repeatable --author-model, explicit opaque --author-family/--checker-family, --run-dir Lock v2 provenance, arbiter third-family stored-family checks, and legacy receipts", () => {
+    // scripts/gate supports repeatable --author-model, explicit opaque --author-family/--checker-family, --run-dir Lock v2 provenance, arbiter third-family stored-family checks, and legacy receipts
+    {
     const tmp = mkdtempSync(join(tmpdir(), "fs-gate-opaque-"));
     const bareRemote = join(tmp, "origin.git");
     const repoDir = join(tmp, "repo");
@@ -1100,5 +1111,6 @@ print(json.dumps({
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
-  });
+    }
+  }, 30_000);
 });
