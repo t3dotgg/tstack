@@ -38,6 +38,7 @@ export interface FakePendingRequestRecord {
 export interface FakeRunRecord {
   readonly runId: string;
   readonly ordinal: number;
+  readonly clientRequestId?: string;
   status: string;
   readonly providerInstanceId: string;
   readonly model: string;
@@ -166,6 +167,7 @@ export interface FakeT3Options {
   readonly validateAssignmentHandler?: (args: Record<string, unknown>) => Record<string, unknown>;
   readonly reportRouteHealthHandler?: (args: Record<string, unknown>) => Record<string, unknown>;
   readonly executedModelForThread?: (args: Record<string, unknown>) => string | undefined;
+  readonly exposeRunClientRequestId?: boolean;
 }
 
 const SPLIT_THREAD_TITLE_RE = /^fullsend-(?:key_writer_[ab]-key-writer-[ab]|arbiter-arbiter)-split-/u;
@@ -672,6 +674,7 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
             runs.push({
               runId,
               ordinal: 1,
+              ...(opts.exposeRunClientRequestId && clientRequestId ? { clientRequestId } : {}),
               status: "completed",
               providerInstanceId: normModel.providerInstanceId,
               model: normModel.model,
@@ -962,6 +965,7 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
           thread.runs.push({
             runId,
             ordinal: thread.runs.length + 1,
+            ...(opts.exposeRunClientRequestId && clientRequestId ? { clientRequestId } : {}),
             status: "completed",
             providerInstanceId: thread.providerInstanceId,
             model: thread.model,

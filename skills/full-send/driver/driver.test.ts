@@ -228,10 +228,11 @@ describe("full-send driver, crash recovery, and CLI", () => {
         // Park and SIGKILL a full-pipeline worker after acquiring the flock so all 3 resumes race on a killed lock file.
         await sigkillAt(ctx, init, "before_stage:intake");
 
+        const flockEnv = { ...ctx.cliEnv, FULLSEND_DIFFERENTIAL_HARNESS: "1" };
         const results = await Promise.all([
-          ctx.cli(["resume", init.runId, "--json"]),
-          ctx.cli(["resume", init.runId, "--json"]),
-          ctx.cli(["resume", init.runId, "--json"]),
+          ctx.cli(["resume", init.runId, "--json"], flockEnv),
+          ctx.cli(["resume", init.runId, "--json"], flockEnv),
+          ctx.cli(["resume", init.runId, "--json"], flockEnv),
         ]);
         const winners = results.filter((r) => r.exitCode === 2);
         const lockedOut = results.filter((r) => r.exitCode === 1);
@@ -241,9 +242,15 @@ describe("full-send driver, crash recovery, and CLI", () => {
           expect(fail.stderr.trim()).toBe(`fullsend: Run lock '${init.runPaths.lockPath}' is held by an active worker.`);
         }
         expect(ctx.ghCreateCalls()).toBe(1);
-        expect(ctx.threadsMatching("key_writer_a").length).toBe(1);
+        const keyWriterAThreads = ctx.threadsMatching("key_writer_a");
+        expect(keyWriterAThreads.filter((t) => t.clientRequestId === `fullsend:${init.runId}:key:key_writer_a:${baseSha}`).length).toBe(1);
+        expect(keyWriterAThreads.filter((t) => t.clientRequestId === `fullsend:${init.runId}:key:harness:write:${baseSha}`).length).toBe(1);
+        expect(keyWriterAThreads.length).toBe(2);
         expect(ctx.threadsMatching("key_writer_b").length).toBe(1);
-        expect(ctx.threadsMatching("arbiter").length).toBe(1);
+        const arbiterThreads = ctx.threadsMatching("arbiter");
+        expect(arbiterThreads.filter((t) => t.clientRequestId === `fullsend:${init.runId}:key:arbitrate:${baseSha}`).length).toBe(1);
+        expect(arbiterThreads.filter((t) => t.clientRequestId === `fullsend:${init.runId}:key:harness:na-arbiter:${baseSha}`).length).toBe(1);
+        expect(arbiterThreads.length).toBe(2);
         const status = getRunStatus(init.runId, ctx.stateDir);
         expect(status.pipelineMode).toBe("full");
         expect(status.status).toBe("stopped");
@@ -256,7 +263,7 @@ describe("full-send driver, crash recovery, and CLI", () => {
       await withCase("unknown-resume-and-persisted-mcp", {}, async (ctx) => {
         const missingRunId = "fs-unknown-id-test";
         const missingRunDir = join(ctx.stateDir, "runs", missingRunId);
-        const baseEnv: Record<string, string | undefined> = { ...ctx.cliEnv };
+        const baseEnv: Record<string, string | undefined> = { ...ctx.cliEnv, FULLSEND_DIFFERENTIAL_HARNESS: "1" };
         delete baseEnv.FULLSEND_MCP_URL;
 
         for (const args of [["resume", missingRunId], ["resume", missingRunId, "--detach"]] as const) {
@@ -283,9 +290,15 @@ describe("full-send driver, crash recovery, and CLI", () => {
         expect(statusAfter.stopReason).toBe("key_spec_ambiguous");
         expect(statusAfter.mcpUrl).toBe(ctx.fakeT3.mcpUrl);
         expect(statusAfter.completedStages).toEqual(["intake", "issue", "preflight"]);
-        expect(ctx.threadsMatching("key_writer_a").length).toBe(1);
+        const keyWriterAThreads = ctx.threadsMatching("key_writer_a");
+        expect(keyWriterAThreads.filter((t) => t.clientRequestId === `fullsend:${init.runId}:key:key_writer_a:${baseSha}`).length).toBe(1);
+        expect(keyWriterAThreads.filter((t) => t.clientRequestId === `fullsend:${init.runId}:key:harness:write:${baseSha}`).length).toBe(1);
+        expect(keyWriterAThreads.length).toBe(2);
         expect(ctx.threadsMatching("key_writer_b").length).toBe(1);
-        expect(ctx.threadsMatching("arbiter").length).toBe(1);
+        const arbiterThreads = ctx.threadsMatching("arbiter");
+        expect(arbiterThreads.filter((t) => t.clientRequestId === `fullsend:${init.runId}:key:arbitrate:${baseSha}`).length).toBe(1);
+        expect(arbiterThreads.filter((t) => t.clientRequestId === `fullsend:${init.runId}:key:harness:na-arbiter:${baseSha}`).length).toBe(1);
+        expect(arbiterThreads.length).toBe(2);
         expect(ctx.ghCreateCalls()).toBe(1);
       });
     });

@@ -11,7 +11,7 @@
  * and sends them back to the builder as a fix turn that never spends a review round.
  */
 
-import { spawnSync } from "node:child_process";
+import { type ExecFileException, execFile, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { dirname, isAbsolute, join, normalize } from "node:path";
 import { assembleBrief } from "./brief.ts";
@@ -443,30 +443,47 @@ export function harnessDir(runDir: string): string {
   return join(runDir, "harness");
 }
 
+/** `/bin/sh` without blocking the event loop, so the other key-stage lane keeps polling while the harness runs. */
+function runShell(
+  args: ReadonlyArray<string>,
+  opts: { readonly cwd?: string; readonly env?: Record<string, string | undefined>; readonly timeout?: number; readonly maxBuffer?: number } = {},
+): Promise<{ readonly status: number | null; readonly signal: string | null; readonly stdout: string; readonly stderr: string }> {
+  return new Promise((resolve) => {
+    const child = execFile("/bin/sh", [...args], { encoding: "utf8", ...opts }, (err, stdout, stderr) => {
+      const e = err as ExecFileException | null;
+      resolve({
+        status: e ? (typeof e.code === "number" ? e.code : null) : 0,
+        signal: e?.signal ?? null,
+        stdout: stdout ?? "",
+        stderr: stderr ?? "",
+      });
+    });
+    // spawnSync gave the child an empty stdin; a harness that reads stdin must see EOF, not hang until the timeout.
+    child.stdin?.end();
+  });
+}
+
 /** Every invocation starts from a fresh checkout, so one run's filesystem writes never reach the next. */
-function materializeCommit(repoRoot: string, sha: string, dir: string): void {
+async function materializeCommit(repoRoot: string, sha: string, dir: string): Promise<void> {
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
-  const res = spawnSync("/bin/sh", ["-c", 'git -C "$1" archive --format=tar "$2" | tar -x -C "$3"', "sh", repoRoot, sha, dir], {
-    encoding: "utf8",
-  });
+  const res = await runShell(["-c", 'git -C "$1" archive --format=tar "$2" | tar -x -C "$3"', "sh", repoRoot, sha, dir]);
   if (res.status !== 0) throw new Error(`Could not check out ${sha} for the harness: ${res.stderr}`);
 }
 
-export function runHarnessOnCommit(params: {
+export async function runHarnessOnCommit(params: {
   readonly runDir: string;
   readonly repoRoot: string;
   readonly sha: string;
   readonly command: string;
   readonly label: string;
   readonly env?: Record<string, string | undefined>;
-}): HarnessRunResult {
+}): Promise<HarnessRunResult> {
   const root = harnessDir(params.runDir);
   const checkout = join(root, "checkouts", params.label);
-  materializeCommit(params.repoRoot, params.sha, checkout);
-  const res = spawnSync("/bin/sh", ["-c", params.command], {
+  await materializeCommit(params.repoRoot, params.sha, checkout);
+  const res = await runShell(["-c", params.command], {
     cwd: checkout,
-    encoding: "utf8",
     timeout: HARNESS_RUN_TIMEOUT_MS,
     maxBuffer: 512 * 1024 * 1024,
     env: {
@@ -476,10 +493,10 @@ export function runHarnessOnCommit(params: {
       HARNESS_COMMIT: params.sha,
     },
   });
-  const stdout = res.stdout ?? "";
+  const stdout = res.stdout;
   if (res.status !== 0) {
     const exit = String(res.status ?? res.signal);
-    return { ok: false, exit, stdout, error: `exit ${exit}: ${(res.stderr ?? "").slice(-2000)}` };
+    return { ok: false, exit, stdout, error: `exit ${exit}: ${res.stderr.slice(-2000)}` };
   }
   try {
     return { ok: true, stdout, lines: parseHarnessOutput(stdout) };
@@ -538,6 +555,7 @@ export interface HarnessKeyPhaseParams {
   readonly baseSha: string;
   readonly expectedRequestSha256: string;
   readonly lock: LockFile;
+  readonly baseLock?: LockFile;
   readonly capabilities: OrchestratorCapabilities;
   readonly client: McpToolCaller;
   readonly state: ReplayedRunState;
@@ -642,6 +660,7 @@ async function runHarnessChecker<Out>(
       requestSha256: brief.requestSha256 || p.expectedRequestSha256,
     },
     lock: p.lock,
+    baseLock: p.baseLock ?? p.lock,
     capabilities: p.capabilities,
     client: p.client,
     clientRequestId: cid,
@@ -670,18 +689,20 @@ function writeHarnessFiles(runDir: string, out: HarnessWriterOutput): string {
   return sha256Bytes(Buffer.from(canonical(out.files), "utf8"));
 }
 
+type DeterminismCheck = { ok: true; stdout: string; lines: HarnessLine[] } | { ok: false; problem: string };
+
 /** Two base runs; returns the stable base output or why it is not usable. */
-function checkBaseDeterminism(p: HarnessKeyPhaseParams, command: string): { ok: true; stdout: string; lines: HarnessLine[] } | { ok: false; problem: string } {
+function checkBaseDeterminism(p: HarnessKeyPhaseParams, command: string): Promise<DeterminismCheck> {
   return checkDeterminism(p.runDir, p.repoRoot, p.baseSha, command, "base", p.env);
 }
 
-/** Two runs of the harness on `sha`, compared record by record (canonical JSON, same order). */
-function checkDeterminism(
+/** Two runs of the harness on `sha`, one after the other in the same checkout, compared record by record (canonical JSON, same order). */
+async function checkDeterminism(
   runDir: string, repoRoot: string, sha: string, command: string, label: string, env?: Record<string, string | undefined>,
-): { ok: true; stdout: string; lines: HarnessLine[] } | { ok: false; problem: string } {
-  const first = runHarnessOnCommit({ runDir, repoRoot, sha, command, label, env });
+): Promise<DeterminismCheck> {
+  const first = await runHarnessOnCommit({ runDir, repoRoot, sha, command, label, env });
   if (!first.ok) return { ok: false, problem: `The harness failed on base ${sha.slice(0, 12)}: ${first.error}` };
-  const second = runHarnessOnCommit({ runDir, repoRoot, sha, command, label, env });
+  const second = await runHarnessOnCommit({ runDir, repoRoot, sha, command, label, env });
   if (!second.ok) return { ok: false, problem: `The harness failed on its second base run: ${second.error}` };
   const cmp = compareHarnessRuns(first.lines!, second.lines!, []);
   const ordered = (ls: ReadonlyArray<HarnessLine>) => ls.map((l) => canonical(l)).join("\n");
@@ -753,7 +774,7 @@ export async function runHarnessKeyPhase(p: HarnessKeyPhaseParams): Promise<Harn
   }
 
   let filesSha256 = writeHarnessFiles(p.runDir, written);
-  let base = checkBaseDeterminism(p, written.command);
+  let base = await checkBaseDeterminism(p, written.command);
   if (!base.ok) {
     written = await runHarnessChecker(
       p, "key_writer_a", "repair", attempt,
@@ -764,7 +785,7 @@ export async function runHarnessKeyPhase(p: HarnessKeyPhaseParams): Promise<Harn
       return { status: "stopped", stopReason: "harness_nondeterministic", question: `The harness repair turn did not return a harness. Resume with \`fullsend resume ${p.runId}\`.` };
     }
     filesSha256 = writeHarnessFiles(p.runDir, written);
-    base = checkBaseDeterminism(p, written.command);
+    base = await checkBaseDeterminism(p, written.command);
     if (!base.ok) {
       return {
         status: "stopped",
@@ -1034,12 +1055,12 @@ export type HarnessCheckOutcome =
  * Harness output on the updated base after a base-drift merge, so upstream changes merged into the branch are not
  * reported as the builder's regressions. Cached per base commit; the base must still be deterministic.
  */
-function updatedBaseLines(
+async function updatedBaseLines(
   runDir: string, repoRoot: string, sha: string, command: string, env?: Record<string, string | undefined>,
-): { readonly lines: HarnessLine[] } | { readonly problem: string } {
+): Promise<{ readonly lines: HarnessLine[] } | { readonly problem: string }> {
   const cachePath = join(harnessDir(runDir), `base-${sha}.jsonl`);
   if (existsSync(cachePath)) return { lines: parseHarnessOutput(readFileSync(cachePath, "utf8")) };
-  const checked = checkDeterminism(runDir, repoRoot, sha, command, `base-${sha.slice(0, 12)}`, env);
+  const checked = await checkDeterminism(runDir, repoRoot, sha, command, `base-${sha.slice(0, 12)}`, env);
   if (!checked.ok) {
     return {
       problem: `The hidden differential harness can't be used on the updated base ${sha.slice(0, 12)} after a base-drift merge: ${checked.problem} ` +
@@ -1103,18 +1124,16 @@ export async function checkHarnessOnHead(params: {
     current = readHarnessRuns(params.journalPath).at(-1)!;
   }
   if (!current) {
-    const updated = compareBase === params.baseSha ? undefined : updatedBaseLines(params.runDir, params.repoRoot, compareBase, decision.command, params.env);
+    const updated = compareBase === params.baseSha ? undefined : await updatedBaseLines(params.runDir, params.repoRoot, compareBase, decision.command, params.env);
     if (updated && "problem" in updated) return { kind: "limit", question: updated.problem };
-    const baseLines = compareBase === params.baseSha
-      ? (() => {
-          const basePath = join(harnessDir(params.runDir), "base.jsonl");
-          return existsSync(basePath)
-            ? parseHarnessOutput(readFileSync(basePath, "utf8"))
-            : runHarnessOnCommit({ runDir: params.runDir, repoRoot: params.repoRoot, sha: params.baseSha, command: decision.command, label: "base", env: params.env }).lines;
-        })()
-      : updated!.lines;
+    const basePath = join(harnessDir(params.runDir), "base.jsonl");
+    const baseLines = compareBase !== params.baseSha
+      ? updated!.lines
+      : existsSync(basePath)
+        ? parseHarnessOutput(readFileSync(basePath, "utf8"))
+        : (await runHarnessOnCommit({ runDir: params.runDir, repoRoot: params.repoRoot, sha: params.baseSha, command: decision.command, label: "base", env: params.env })).lines;
     if (!baseLines) throw new Error("The differential harness no longer runs on base.");
-    const cand = runHarnessOnCommit({ runDir: params.runDir, repoRoot: params.repoRoot, sha: params.headSha, command: decision.command, label: "candidate", env: params.env });
+    const cand = await runHarnessOnCommit({ runDir: params.runDir, repoRoot: params.repoRoot, sha: params.headSha, command: decision.command, label: "candidate", env: params.env });
     const attempt = runs.length + 1;
     let payload: HarnessRecordedPayload;
     if (!cand.ok) {

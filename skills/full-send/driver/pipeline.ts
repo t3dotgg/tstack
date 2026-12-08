@@ -2282,7 +2282,7 @@ function buildPipelineContext(params: {
     }
   };
 
-  const ensureMcp = async (stage: JournalStage): Promise<{ client: McpToolCaller; preflight: PreflightResult }> => {
+  const ensureMcp = async (stage: JournalStage): Promise<{ client: McpToolCaller; preflight: PreflightResult; baseLock?: LockFile }> => {
     if (!activeClient) {
       const conn = await openMcpClient(driverOpts, stateDir, env);
       setOwnedClient(conn.owned);
@@ -2361,7 +2361,7 @@ function buildPipelineContext(params: {
     const effectivePreflight: PreflightResult = cachedPreflight.lock && isDynamicLock(cachedPreflight.lock)
       ? { ...cachedPreflight, lock: effectiveLockForState(cachedPreflight.lock, latestState) }
       : cachedPreflight;
-    return { client: activeClient, preflight: effectivePreflight };
+    return { client: activeClient, preflight: effectivePreflight, baseLock: cachedPreflight.lock };
   };
 
   const inStage = async <T>(stage: JournalStage, fn: () => Promise<T>): Promise<T> => {
@@ -2564,7 +2564,23 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         nextSeq: () => { try { return ctx.state().lastSeq + 1; } catch { return Date.now(); } },
         writeAtomic: writeFileAtomic,
       });
-      return ctx.stopRun(outcome.stage, outcome.stopReason, outcome.question, outcome.extra);
+      const keptHarness =
+        outcome.stage === "key"
+          ? Object.values(ctx.state().checkers)
+              .filter(
+                (c) =>
+                  c.clientRequestId.includes(":key:harness:") &&
+                  (c.status === "started" || (c.status === "prepared" && c.launchDispatched === true)) &&
+                  !c.cleanedUp &&
+                  (!outcome.extra?.threadId || c.threadId !== outcome.extra.threadId),
+              )
+              .map((c) => c.clientRequestId)
+          : [];
+      const extra =
+        keptHarness.length > 0
+          ? { ...(outcome.extra ?? {}), pendingHarnessCheckers: keptHarness }
+          : outcome.extra;
+      return ctx.stopRun(outcome.stage, outcome.stopReason, outcome.question, extra);
     }
   } finally {
     if (ownedClient) await ownedClient.close();

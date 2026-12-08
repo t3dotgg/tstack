@@ -276,6 +276,11 @@ export function formatRunReportMarkdown(report: JournalRunReport): string {
     if (report.stop.disagreementIds && report.stop.disagreementIds.length > 0) {
       lines.push(`- **Disagreement IDs:** ${report.stop.disagreementIds.map((id) => `\`${id}\``).join(", ")}`);
     }
+    if (report.stop.pendingHarnessCheckers && report.stop.pendingHarnessCheckers.length > 0) {
+      lines.push(
+        `- **Pending Harness Checkers:** ${report.stop.pendingHarnessCheckers.map((id) => `\`${id}\``).join(", ")}`,
+      );
+    }
     if (report.stop.logPath) {
       lines.push(`- **Log Path:** \`${report.stop.logPath}\``);
     }

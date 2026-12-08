@@ -242,6 +242,13 @@ export function startFullPipelineT3(baseSha: string, opts: FullPipelineT3Options
     ...(opts.waitDelayMs !== undefined ? { waitDelayMs: opts.waitDelayMs } : {}),
     ...(opts.projectListPageSize !== undefined ? { projectListPageSize: opts.projectListPageSize } : {}),
     outputHandler: (args) => {
+      const msg = String(args.message ?? "");
+      if (msg.includes("## Differential harness (hidden from the builder)")) {
+        return { harness: "not_applicable", command: "", files: [], allowed: [], reason: "Not applicable in test fixture." };
+      }
+      if (msg.includes("## Differential harness: not applicable?")) {
+        return { agree: true, reason: "Agreed: test fixture." };
+      }
       const title = String(args.title ?? "");
       if (title.includes("key_writer_a")) return noContractOutput("Writer A sees no contract.");
       if (title.includes("key_writer_b")) {

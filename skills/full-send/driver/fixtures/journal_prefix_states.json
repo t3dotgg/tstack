@@ -771,6 +771,7 @@
           "lastItemCount": 0,
           "lastProgressAtMs": 1000,
           "launchDispatched": true,
+          "launchDispatchedSeq": 10,
           "model": "gpt-6.2-sol",
           "modelSelection": {
             "model": "gpt-6.2-sol",
@@ -901,6 +902,7 @@
           "lastItemCount": 3,
           "lastProgressAtMs": 2000,
           "launchDispatched": true,
+          "launchDispatchedSeq": 10,
           "model": "gpt-6.2-sol",
           "modelSelection": {
             "model": "gpt-6.2-sol",
@@ -1033,6 +1035,7 @@
           "lastItemCount": 4,
           "lastProgressAtMs": 2000,
           "launchDispatched": true,
+          "launchDispatchedSeq": 10,
           "model": "gpt-6.2-sol",
           "modelSelection": {
             "model": "gpt-6.2-sol",
@@ -1173,6 +1176,7 @@
           "lastItemCount": 4,
           "lastProgressAtMs": 2000,
           "launchDispatched": true,
+          "launchDispatchedSeq": 10,
           "model": "gpt-6.2-sol",
           "modelSelection": {
             "model": "gpt-6.2-sol",
@@ -1314,6 +1318,8 @@
           "initialThreadRunId": "run-c1",
           "lastItemCount": 4,
           "lastProgressAtMs": 2000,
+          "launchDispatched": true,
+          "launchDispatchedSeq": 10,
           "model": "gpt-6.2-sol",
           "modelSelection": {
             "model": "gpt-6.2-sol",
@@ -1456,6 +1462,8 @@
           "initialThreadRunId": "run-c1",
           "lastItemCount": 4,
           "lastProgressAtMs": 2000,
+          "launchDispatched": true,
+          "launchDispatchedSeq": 10,
           "model": "gpt-6.2-sol",
           "modelSelection": {
             "model": "gpt-6.2-sol",
@@ -1594,6 +1602,8 @@
           "initialThreadRunId": "run-c1",
           "lastItemCount": 4,
           "lastProgressAtMs": 2000,
+          "launchDispatched": true,
+          "launchDispatchedSeq": 10,
           "model": "gpt-6.2-sol",
           "modelSelection": {
             "model": "gpt-6.2-sol",
@@ -1749,6 +1759,8 @@
           "initialThreadRunId": "run-c1",
           "lastItemCount": 4,
           "lastProgressAtMs": 2000,
+          "launchDispatched": true,
+          "launchDispatchedSeq": 10,
           "model": "gpt-6.2-sol",
           "modelSelection": {
             "model": "gpt-6.2-sol",
@@ -1936,6 +1948,8 @@
           "initialThreadRunId": "run-c1",
           "lastItemCount": 4,
           "lastProgressAtMs": 2000,
+          "launchDispatched": true,
+          "launchDispatchedSeq": 10,
           "model": "gpt-6.2-sol",
           "modelSelection": {
             "model": "gpt-6.2-sol",
@@ -2123,6 +2137,8 @@
           "initialThreadRunId": "run-c1",
           "lastItemCount": 4,
           "lastProgressAtMs": 2000,
+          "launchDispatched": true,
+          "launchDispatchedSeq": 10,
           "model": "gpt-6.2-sol",
           "modelSelection": {
             "model": "gpt-6.2-sol",
@@ -2367,6 +2383,8 @@
           "initialThreadRunId": "run-c1",
           "lastItemCount": 4,
           "lastProgressAtMs": 2000,
+          "launchDispatched": true,
+          "launchDispatchedSeq": 10,
           "model": "gpt-6.2-sol",
           "modelSelection": {
             "model": "gpt-6.2-sol",
@@ -2614,6 +2632,8 @@
           "initialThreadRunId": "run-c1",
           "lastItemCount": 4,
           "lastProgressAtMs": 2000,
+          "launchDispatched": true,
+          "launchDispatchedSeq": 10,
           "model": "gpt-6.2-sol",
           "modelSelection": {
             "model": "gpt-6.2-sol",
@@ -2880,6 +2900,8 @@
           "initialThreadRunId": "run-c1",
           "lastItemCount": 4,
           "lastProgressAtMs": 2000,
+          "launchDispatched": true,
+          "launchDispatchedSeq": 10,
           "model": "gpt-6.2-sol",
           "modelSelection": {
             "model": "gpt-6.2-sol",
@@ -3147,6 +3169,8 @@
           "initialThreadRunId": "run-c1",
           "lastItemCount": 4,
           "lastProgressAtMs": 2000,
+          "launchDispatched": true,
+          "launchDispatchedSeq": 10,
           "model": "gpt-6.2-sol",
           "modelSelection": {
             "model": "gpt-6.2-sol",
@@ -3426,6 +3450,8 @@
           "initialThreadRunId": "run-c1",
           "lastItemCount": 4,
           "lastProgressAtMs": 2000,
+          "launchDispatched": true,
+          "launchDispatchedSeq": 10,
           "model": "gpt-6.2-sol",
           "modelSelection": {
             "model": "gpt-6.2-sol",
@@ -3717,6 +3743,8 @@
           "initialThreadRunId": "run-c1",
           "lastItemCount": 4,
           "lastProgressAtMs": 2000,
+          "launchDispatched": true,
+          "launchDispatchedSeq": 10,
           "model": "gpt-6.2-sol",
           "modelSelection": {
             "model": "gpt-6.2-sol",
@@ -4015,6 +4043,8 @@
           "initialThreadRunId": "run-c1",
           "lastItemCount": 4,
           "lastProgressAtMs": 2000,
+          "launchDispatched": true,
+          "launchDispatchedSeq": 10,
           "model": "gpt-6.2-sol",
           "modelSelection": {
             "model": "gpt-6.2-sol",
@@ -4326,6 +4356,8 @@
           "initialThreadRunId": "run-c1",
           "lastItemCount": 4,
           "lastProgressAtMs": 2000,
+          "launchDispatched": true,
+          "launchDispatchedSeq": 10,
           "model": "gpt-6.2-sol",
           "modelSelection": {
             "model": "gpt-6.2-sol",
@@ -4658,6 +4690,8 @@
           "initialThreadRunId": "run-c1",
           "lastItemCount": 4,
           "lastProgressAtMs": 2000,
+          "launchDispatched": true,
+          "launchDispatchedSeq": 10,
           "model": "gpt-6.2-sol",
           "modelSelection": {
             "model": "gpt-6.2-sol",
@@ -4999,6 +5033,8 @@
           "initialThreadRunId": "run-c1",
           "lastItemCount": 4,
           "lastProgressAtMs": 2000,
+          "launchDispatched": true,
+          "launchDispatchedSeq": 10,
           "model": "gpt-6.2-sol",
           "modelSelection": {
             "model": "gpt-6.2-sol",
@@ -5344,6 +5380,8 @@
           "initialThreadRunId": "run-c1",
           "lastItemCount": 4,
           "lastProgressAtMs": 2000,
+          "launchDispatched": true,
+          "launchDispatchedSeq": 10,
           "model": "gpt-6.2-sol",
           "modelSelection": {
             "model": "gpt-6.2-sol",
@@ -5677,6 +5715,8 @@
           "initialThreadRunId": "run-c1",
           "lastItemCount": 4,
           "lastProgressAtMs": 2000,
+          "launchDispatched": true,
+          "launchDispatchedSeq": 10,
           "model": "gpt-6.2-sol",
           "modelSelection": {
             "model": "gpt-6.2-sol",
@@ -6028,6 +6068,8 @@
           "initialThreadRunId": "run-c1",
           "lastItemCount": 4,
           "lastProgressAtMs": 2000,
+          "launchDispatched": true,
+          "launchDispatchedSeq": 10,
           "model": "gpt-6.2-sol",
           "modelSelection": {
             "model": "gpt-6.2-sol",
@@ -6392,6 +6434,8 @@
           "initialThreadRunId": "run-c1",
           "lastItemCount": 4,
           "lastProgressAtMs": 2000,
+          "launchDispatched": true,
+          "launchDispatchedSeq": 10,
           "model": "gpt-6.2-sol",
           "modelSelection": {
             "model": "gpt-6.2-sol",
@@ -6762,6 +6806,8 @@
           "initialThreadRunId": "run-c1",
           "lastItemCount": 4,
           "lastProgressAtMs": 2000,
+          "launchDispatched": true,
+          "launchDispatchedSeq": 10,
           "model": "gpt-6.2-sol",
           "modelSelection": {
             "model": "gpt-6.2-sol",
@@ -7127,6 +7173,8 @@
           "initialThreadRunId": "run-c1",
           "lastItemCount": 4,
           "lastProgressAtMs": 2000,
+          "launchDispatched": true,
+          "launchDispatchedSeq": 10,
           "model": "gpt-6.2-sol",
           "modelSelection": {
             "model": "gpt-6.2-sol",
@@ -7539,6 +7587,8 @@
           "initialThreadRunId": "run-c1",
           "lastItemCount": 4,
           "lastProgressAtMs": 2000,
+          "launchDispatched": true,
+          "launchDispatchedSeq": 10,
           "model": "gpt-6.2-sol",
           "modelSelection": {
             "model": "gpt-6.2-sol",
@@ -7991,6 +8041,8 @@
           "initialThreadRunId": "run-c1",
           "lastItemCount": 4,
           "lastProgressAtMs": 2000,
+          "launchDispatched": true,
+          "launchDispatchedSeq": 10,
           "model": "gpt-6.2-sol",
           "modelSelection": {
             "model": "gpt-6.2-sol",
@@ -8445,6 +8497,8 @@
           "initialThreadRunId": "run-c1",
           "lastItemCount": 4,
           "lastProgressAtMs": 2000,
+          "launchDispatched": true,
+          "launchDispatchedSeq": 10,
           "model": "gpt-6.2-sol",
           "modelSelection": {
             "model": "gpt-6.2-sol",
@@ -8911,6 +8965,8 @@
           "initialThreadRunId": "run-c1",
           "lastItemCount": 4,
           "lastProgressAtMs": 2000,
+          "launchDispatched": true,
+          "launchDispatchedSeq": 10,
           "model": "gpt-6.2-sol",
           "modelSelection": {
             "model": "gpt-6.2-sol",
@@ -9400,6 +9456,8 @@
           "initialThreadRunId": "run-c1",
           "lastItemCount": 4,
           "lastProgressAtMs": 2000,
+          "launchDispatched": true,
+          "launchDispatchedSeq": 10,
           "model": "gpt-6.2-sol",
           "modelSelection": {
             "model": "gpt-6.2-sol",
@@ -9894,6 +9952,8 @@
           "initialThreadRunId": "run-c1",
           "lastItemCount": 4,
           "lastProgressAtMs": 2000,
+          "launchDispatched": true,
+          "launchDispatchedSeq": 10,
           "model": "gpt-6.2-sol",
           "modelSelection": {
             "model": "gpt-6.2-sol",
@@ -10394,6 +10454,8 @@
           "initialThreadRunId": "run-c1",
           "lastItemCount": 4,
           "lastProgressAtMs": 2000,
+          "launchDispatched": true,
+          "launchDispatchedSeq": 10,
           "model": "gpt-6.2-sol",
           "modelSelection": {
             "model": "gpt-6.2-sol",
@@ -10905,6 +10967,8 @@
           "initialThreadRunId": "run-c1",
           "lastItemCount": 4,
           "lastProgressAtMs": 2000,
+          "launchDispatched": true,
+          "launchDispatchedSeq": 10,
           "model": "gpt-6.2-sol",
           "modelSelection": {
             "model": "gpt-6.2-sol",
@@ -11423,6 +11487,8 @@
           "initialThreadRunId": "run-c1",
           "lastItemCount": 4,
           "lastProgressAtMs": 2000,
+          "launchDispatched": true,
+          "launchDispatchedSeq": 10,
           "model": "gpt-6.2-sol",
           "modelSelection": {
             "model": "gpt-6.2-sol",
@@ -11952,6 +12018,8 @@
           "initialThreadRunId": "run-c1",
           "lastItemCount": 4,
           "lastProgressAtMs": 2000,
+          "launchDispatched": true,
+          "launchDispatchedSeq": 10,
           "model": "gpt-6.2-sol",
           "modelSelection": {
             "model": "gpt-6.2-sol",
@@ -12499,6 +12567,8 @@
           "initialThreadRunId": "run-c1",
           "lastItemCount": 4,
           "lastProgressAtMs": 2000,
+          "launchDispatched": true,
+          "launchDispatchedSeq": 10,
           "model": "gpt-6.2-sol",
           "modelSelection": {
             "model": "gpt-6.2-sol",
@@ -13053,6 +13123,8 @@
           "initialThreadRunId": "run-c1",
           "lastItemCount": 4,
           "lastProgressAtMs": 2000,
+          "launchDispatched": true,
+          "launchDispatchedSeq": 10,
           "model": "gpt-6.2-sol",
           "modelSelection": {
             "model": "gpt-6.2-sol",
@@ -13617,6 +13689,8 @@
           "initialThreadRunId": "run-c1",
           "lastItemCount": 4,
           "lastProgressAtMs": 2000,
+          "launchDispatched": true,
+          "launchDispatchedSeq": 10,
           "model": "gpt-6.2-sol",
           "modelSelection": {
             "model": "gpt-6.2-sol",
@@ -14197,6 +14271,8 @@
           "initialThreadRunId": "run-c1",
           "lastItemCount": 4,
           "lastProgressAtMs": 2000,
+          "launchDispatched": true,
+          "launchDispatchedSeq": 10,
           "model": "gpt-6.2-sol",
           "modelSelection": {
             "model": "gpt-6.2-sol",
@@ -14784,6 +14860,8 @@
           "initialThreadRunId": "run-c1",
           "lastItemCount": 4,
           "lastProgressAtMs": 2000,
+          "launchDispatched": true,
+          "launchDispatchedSeq": 10,
           "model": "gpt-6.2-sol",
           "modelSelection": {
             "model": "gpt-6.2-sol",
@@ -15359,6 +15437,8 @@
           "initialThreadRunId": "run-c1",
           "lastItemCount": 4,
           "lastProgressAtMs": 2000,
+          "launchDispatched": true,
+          "launchDispatchedSeq": 10,
           "model": "gpt-6.2-sol",
           "modelSelection": {
             "model": "gpt-6.2-sol",
@@ -15940,6 +16020,8 @@
           "initialThreadRunId": "run-c1",
           "lastItemCount": 4,
           "lastProgressAtMs": 2000,
+          "launchDispatched": true,
+          "launchDispatchedSeq": 10,
           "model": "gpt-6.2-sol",
           "modelSelection": {
             "model": "gpt-6.2-sol",

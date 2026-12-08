@@ -7,7 +7,8 @@
  * mega-function.
  */
 
-import { omitUndefined, readBool, readEnum, readInt, readNumber, readString } from "../codec.ts";
+import { isRecord, omitUndefined, readBool, readEnum, readInt, readNumber, readString } from "../codec.ts";
+import type { ResolvedRouteValue } from "../lock.ts";
 import type {
   CheckerForbiddenToolViolation,
   CheckerJournalEventType,
@@ -37,6 +38,12 @@ const LIFECYCLE_STATUS: Record<CheckerLifecycleEventType, CheckerRunRecord["stat
 
 const nonEmpty = (val: string | undefined): string | undefined => (val && val.length > 0 ? val : undefined);
 
+function readResolvedRoute(raw: unknown): ResolvedRouteValue | undefined {
+  if (typeof raw === "string" && raw.trim().length > 0) return raw.trim();
+  if (isRecord(raw)) return raw;
+  return undefined;
+}
+
 function extractCommonFields(
   prev: CheckerRunRecord | undefined,
   entry: { readonly seq: number; readonly transitionId: string },
@@ -63,6 +70,10 @@ function extractCommonFields(
       modelSelection,
       provider: nonEmpty(str("provider", modelSelection?.provider ?? prev?.provider)),
       model: nonEmpty(str("model", modelSelection?.model ?? prev?.model)),
+      assignmentEpoch: readInt(p.assignmentEpoch, 0) ?? prev?.assignmentEpoch,
+      family: nonEmpty(str("family", prev?.family)),
+      canonicalModel: nonEmpty(str("canonicalModel", prev?.canonicalModel)),
+      resolvedRoute: readResolvedRoute(p.resolvedRoute) ?? prev?.resolvedRoute,
       startedSeq: prev?.startedSeq ?? entry.seq,
     },
   };
@@ -138,11 +149,16 @@ function reduceLifecycle<T extends CheckerLifecycleEventType>(
   const startedAt = entry.type === "checker_started" ? (prev?.startedAt ?? entry.ts) : prev?.startedAt;
   const launchDispatched =
     entry.type === "checker_started" ? true : (readBool(p.launchDispatched) ?? prev?.launchDispatched);
+  const launchDispatchedSeq =
+    entry.type === "checker_started" || readBool(p.launchDispatched) === true
+      ? (prev?.launchDispatchedSeq ?? entry.seq)
+      : prev?.launchDispatchedSeq;
 
   const record: CheckerRunRecord = omitUndefined({
     ...base,
     status,
     cleanedUp: prev?.cleanedUp ?? false,
+    launchDispatchedSeq,
     completedSeq: isTerminal ? entry.seq : undefined,
     error:
       status === "failed" || status === "capped" || status === "no_output"
@@ -193,10 +209,13 @@ export const CHECKER_REDUCERS: EventReducerTable<CheckerJournalEventType> = {
     const prev = ctx.checkers[clientRequestId];
     const { base } = extractCommonFields(prev, entry, p);
     const measuredItemCount = readInt(p.lastItemCount, 0);
+    const launchDispatchedSeq =
+      readBool(p.launchDispatched) === true ? (prev?.launchDispatchedSeq ?? entry.seq) : prev?.launchDispatchedSeq;
     ctx.checkers[clientRequestId] = omitUndefined({
       ...base,
       status: prev?.status ?? "started",
       cleanedUp: prev?.cleanedUp ?? false,
+      launchDispatchedSeq,
       completedSeq: prev?.completedSeq,
       output: prev?.output,
       error: prev?.error,
@@ -237,6 +256,7 @@ export const CHECKER_REDUCERS: EventReducerTable<CheckerJournalEventType> = {
       threadRunId: nonEmpty(rawRepairRunId) ?? base.threadRunId,
       status: prev?.status ?? "started",
       cleanedUp: prev?.cleanedUp ?? false,
+      launchDispatchedSeq: prev?.launchDispatchedSeq,
       completedSeq: prev?.completedSeq,
       output: prev?.output,
       error: nonEmpty(str("error", prev?.error)),
@@ -273,6 +293,7 @@ export const CHECKER_REDUCERS: EventReducerTable<CheckerJournalEventType> = {
       ...base,
       status: prev?.status ?? "started",
       cleanedUp: prev?.cleanedUp ?? false,
+      launchDispatchedSeq: prev?.launchDispatchedSeq,
       completedSeq: prev?.completedSeq,
       output: prev?.output,
       error: prev?.error,
@@ -301,6 +322,7 @@ export const CHECKER_REDUCERS: EventReducerTable<CheckerJournalEventType> = {
       ...base,
       status: prev?.status ?? "completed",
       cleanedUp: true,
+      launchDispatchedSeq: prev?.launchDispatchedSeq,
       completedSeq: prev?.completedSeq,
       output: prev?.output,
       error: prev?.error,
@@ -308,6 +330,8 @@ export const CHECKER_REDUCERS: EventReducerTable<CheckerJournalEventType> = {
       waitStartedAtMs: prev?.waitStartedAtMs,
       lastProgressAtMs: prev?.lastProgressAtMs,
       lastItemCount: prev?.lastItemCount,
+      launchDispatched: readBool(p.launchDispatched) ?? prev?.launchDispatched,
+      projectPreserved: prev?.projectPreserved === true || p.projectPreserved === true ? true : undefined,
       ...carriedRepairMetadata(prev),
       softCapRequested: prev?.softCapRequested,
       ...carriedTranscriptScan(prev),
@@ -318,10 +342,13 @@ export const CHECKER_REDUCERS: EventReducerTable<CheckerJournalEventType> = {
     const clientRequestId = readString(p.clientRequestId) ?? entry.transitionId;
     const prev = ctx.checkers[clientRequestId];
     const { base, str } = extractCommonFields(prev, entry, p);
+    const launchDispatchedSeq =
+      readBool(p.launchDispatched) === true ? (prev?.launchDispatchedSeq ?? entry.seq) : prev?.launchDispatchedSeq;
     ctx.checkers[clientRequestId] = omitUndefined({
       ...base,
       status: prev?.status ?? "started",
       cleanedUp: prev?.cleanedUp ?? false,
+      launchDispatchedSeq,
       completedSeq: prev?.completedSeq,
       output: prev?.output,
       error: prev?.error,
@@ -331,6 +358,7 @@ export const CHECKER_REDUCERS: EventReducerTable<CheckerJournalEventType> = {
       lastItemCount: prev?.lastItemCount,
       preparedAt: nonEmpty(prev?.preparedAt),
       startedAt: nonEmpty(prev?.startedAt),
+      launchDispatched: readBool(p.launchDispatched) ?? prev?.launchDispatched,
       projectPreserved: prev?.projectPreserved === true || p.projectPreserved === true ? true : undefined,
       ...carriedRepairMetadata(prev),
       softCapRequested: prev?.softCapRequested,

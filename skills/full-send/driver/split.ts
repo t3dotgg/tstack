@@ -252,6 +252,7 @@ async function runSplitChecker<Out>(
       requestSha256: brief.requestSha256 || c.requestSha256,
     },
     lock: effectiveLock,
+    baseLock: c.lock,
     capabilities: c.capabilities,
     client: c.client,
     clientRequestId,

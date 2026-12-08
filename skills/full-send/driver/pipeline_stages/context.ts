@@ -6,6 +6,7 @@
  */
 
 import type { IssueFiler } from "../issue.ts";
+import type { LockFile } from "../lock.ts";
 import type {
   JournalEventPayloadMap,
   JournalEventType,
@@ -134,7 +135,7 @@ export interface PipelineContext {
   emitReportMarker(status: ReplayedRunState["status"]): void;
   stopRun(stage: JournalStage, stopReason: string, question: string, extra?: Partial<Omit<RunStoppedPayload, "stopReason" | "question">>): ReplayedRunState;
   stopCycle(stage: JournalStage, stopReason: string, question: string, extra?: Partial<Omit<RunStoppedPayload, "stopReason" | "question">>): { readonly ok: false; readonly stoppedState: ReplayedRunState };
-  ensureMcp(stage: JournalStage): Promise<{ client: McpToolCaller; preflight: PreflightResult }>;
+  ensureMcp(stage: JournalStage): Promise<{ client: McpToolCaller; preflight: PreflightResult; baseLock?: LockFile }>;
   verifyPinnedLockOnDisk(currentState: ReplayedRunState): void;
   inStage<T>(stage: JournalStage, fn: () => Promise<T>): Promise<T>;
   executeDurableFix(params: DurableFixParams): Promise<{ readonly newHeadSha: string; readonly claims?: ReadonlyArray<string>; readonly unchanged?: boolean }>;

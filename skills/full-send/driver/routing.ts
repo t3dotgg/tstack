@@ -345,8 +345,17 @@ function toPinInput(role: RoleLockConfig, pinReason: string): T3ResolveModelsPin
  * On any replaceable refusal, calls `t3_resolve_models(mode: "resolve_remaining")`,
  * enforces the full distinct-family constraint graph against both current assignments
  * and historical families, and appends an `assignment_epoch` event to the journal.
+ * Runs in the journal's reservation queue, so concurrent lanes each resolve against the state the last one committed.
  */
-export async function validateAndReassignSlots(params: {
+export function validateAndReassignSlots(params: ValidateAndReassignParams): Promise<{
+  readonly lock: LockFile;
+  readonly epoch: number;
+  readonly reassigned: boolean;
+}> {
+  return serializeByJournal(params.journalPath, () => validateAndReassignSlotsInQueue(params));
+}
+
+interface ValidateAndReassignParams {
   readonly runId: string;
   readonly stage: JournalStage;
   readonly journalPath: string;
@@ -356,7 +365,10 @@ export async function validateAndReassignSlots(params: {
   readonly pinnedOverrides?: Readonly<Partial<Record<SlotName, { readonly role: RoleLockConfig; readonly pinReason: string }>>>;
   readonly excludeRoutes?: ReadonlyArray<string>;
   readonly forceReassignReason?: string;
-}): Promise<{
+}
+
+/** Callers must already hold the journal's reservation queue. */
+async function validateAndReassignSlotsInQueue(params: ValidateAndReassignParams): Promise<{
   readonly lock: LockFile;
   readonly epoch: number;
   readonly reassigned: boolean;
@@ -618,7 +630,7 @@ export async function reserveParallelDispatches(params: {
     let currentLock: LockFile = params.baseLock;
     let currentEpoch = replayJournalIfPresent(params.journalPath)?.routing?.currentEpoch ?? 0;
 
-    const validated = await validateAndReassignSlots({
+    const validated = await validateAndReassignSlotsInQueue({
       runId: params.runId,
       stage: params.stage,
       journalPath: params.journalPath,
@@ -639,7 +651,7 @@ export async function reserveParallelDispatches(params: {
     for (const entry of params.entries) {
       // Re-validate this slot while pinning previously reserved siblings as `in_flight`.
       if (Object.keys(pinnedInFlight).length > 0) {
-        const rechecked = await validateAndReassignSlots({
+        const rechecked = await validateAndReassignSlotsInQueue({
           runId: params.runId,
           stage: params.stage,
           journalPath: params.journalPath,
@@ -786,6 +798,8 @@ export async function executeWithSlotFailover<T>(params: {
     readonly role: RoleLockConfig;
     readonly epoch: number;
     readonly reassigned: boolean;
+    readonly rateLimitRetry?: boolean;
+    readonly staleEpochRetry?: boolean;
   }) => Promise<T>;
 }): Promise<T> {
   if (!isDynamicLock(params.baseLock)) {
@@ -824,6 +838,8 @@ export async function executeWithSlotFailover<T>(params: {
 
   let failovers = 0;
   let rateLimitRetries = 0;
+  let isRateLimitRetry = false;
+  let isStaleEpochRetry = false;
 
   while (true) {
     const state = replayJournalIfPresent(params.journalPath);
@@ -832,7 +848,14 @@ export async function executeWithSlotFailover<T>(params: {
     const v2 = "canonicalModel" in role ? role : undefined;
 
     try {
-      return await params.run({ lock: currentLock, role, epoch: currentEpoch, reassigned });
+      return await params.run({
+        lock: currentLock,
+        role,
+        epoch: currentEpoch,
+        reassigned,
+        rateLimitRetry: isRateLimitRetry,
+        staleEpochRetry: isStaleEpochRetry,
+      });
     } catch (err) {
       if (err instanceof RouteFailoverStopError) throw err;
 
@@ -851,6 +874,8 @@ export async function executeWithSlotFailover<T>(params: {
         currentLock = refreshed.lock;
         currentEpoch = refreshed.epoch;
         reassigned = true;
+        isRateLimitRetry = false;
+        isStaleEpochRetry = true;
         continue;
       }
 
@@ -871,6 +896,8 @@ export async function executeWithSlotFailover<T>(params: {
           resetAt: classified.resetAt,
         })).catch(() => {});
         await sleepFn(rateLimitBackoffMs * Math.pow(2, rateLimitRetries - 1));
+        isRateLimitRetry = true;
+        isStaleEpochRetry = false;
         continue;
       }
 
@@ -953,6 +980,8 @@ export async function executeWithSlotFailover<T>(params: {
         currentLock = reassignedRes.lock;
         currentEpoch = reassignedRes.epoch;
         reassigned = true;
+        isRateLimitRetry = false;
+        isStaleEpochRetry = false;
       } catch (reassignErr) {
         if (reassignErr instanceof RouteFailoverStopError) {
           if (escalatedClass === "quota_exhausted" && reassignErr.stopReason !== "quota_exhausted_resumable") {

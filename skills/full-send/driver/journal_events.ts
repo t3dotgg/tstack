@@ -351,6 +351,10 @@ export interface CheckerBasePayload {
   readonly modelSelection?: ModelSelection;
   readonly provider?: string;
   readonly model?: string;
+  readonly assignmentEpoch?: number;
+  readonly family?: string;
+  readonly canonicalModel?: string;
+  readonly resolvedRoute?: ResolvedRouteValue;
   readonly projectPreserved?: boolean;
 }
 
@@ -441,6 +445,7 @@ export interface CheckerTranscriptScannedPayload extends CheckerBasePayload {
 export type CheckerCleanedUpPayload = CheckerBasePayload;
 
 export interface CheckerCleanupDeferredPayload extends CheckerBasePayload {
+  readonly launchDispatched?: boolean;
   readonly error: string;
 }
 
@@ -452,6 +457,7 @@ export interface CheckerRunRecord extends CheckerBasePayload {
   readonly status: "prepared" | "started" | "completed" | "failed" | "capped" | "no_output";
   readonly cleanedUp: boolean;
   readonly startedSeq: number;
+  readonly launchDispatchedSeq?: number;
   readonly completedSeq?: number;
   readonly output?: unknown;
   readonly error?: string;
@@ -832,6 +838,8 @@ export interface StageStoppedPayload {
   readonly roundsUsed?: number;
   readonly headSha?: string;
   readonly openFindings?: ReadonlyArray<ReviewerFinding>;
+  /** Harness checkers kept for resume (live remote thread) when a key-lane stop won over the harness lane. */
+  readonly pendingHarnessCheckers?: ReadonlyArray<string>;
   readonly details?: Readonly<Record<string, unknown>>;
 }
 
@@ -957,6 +965,8 @@ export interface RunStoppedBase {
   readonly drawSeed?: string;
   readonly disagreementIds?: ReadonlyArray<string>;
   readonly earliestResetAt?: string;
+  /** Harness checkers kept for resume (live remote thread) when a key-lane stop won over the harness lane. */
+  readonly pendingHarnessCheckers?: ReadonlyArray<string>;
   readonly details?: Readonly<Record<string, unknown>>;
 }
 

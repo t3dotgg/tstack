@@ -433,6 +433,7 @@ export const CORE_REDUCERS: EventReducerTable<CoreEventType> = {
       logPath: readNonEmpty(p.logPath),
       drawSeed: readNonEmpty(p.drawSeed),
       disagreementIds: readStringArray(p.disagreementIds),
+      pendingHarnessCheckers: readStringArray(p.pendingHarnessCheckers),
       earliestResetAt: readNonEmpty(p.earliestResetAt),
       details: readRecord(p.details),
       stoppedSeq: entry.seq,

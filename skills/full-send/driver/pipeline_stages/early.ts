@@ -1,6 +1,7 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { SHARED_RUNNER_PROTOCOL_SNIPPET, writeSharedContractBrief } from "../brief.ts";
+import { CheckerForbiddenToolError, cleanupRetainedChecker, makeForbiddenErrorFromRecord } from "../checker.ts";
 import { readNumber, readString } from "../codec.ts";
 import { createAndVerifyIssue, resolveProjectIdForRepo } from "../driver.ts";
 import { type FiledIssue, formatRequestIssueTitle, resolveBaseShaFromGit, resolveRepoSlugFromGit } from "../issue.ts";
@@ -215,13 +216,50 @@ export const earlyStages: PipelineStage = {
     if (!replay.state.completedStages.includes("key")) {
       const keyStopped = await inStage("key", async (): Promise<ReplayedRunState | undefined> => {
       await checkpoint("before_stage:key");
-      const { client, preflight } = await ensureMcp("key");
+      const { client, preflight, baseLock } = await ensureMcp("key");
       // S2: Advance attempt for key re-decision resumptions (owner clarifications AND oracle protocol failures);
       // transient stops (stalled_on_approval, wait_timeout, token_expired) reattach to attempt N without duplicating checkers.
       const keyReDecisionResumptions = replay.state.stopResumptions.filter(
         (r) => r.stage === "key" && !isTransientStopReason(r.stopReason),
       );
       const keyOwnerClarifications = keyReDecisionResumptions.flatMap((r) => (r.answer ? [r.answer] : []));
+      // A harness checker kept for resume (wait timeout, approval stall, or lost launch reply) whose remote thread may still be live.
+      const keptHarnessCheckers = (): string[] =>
+        Object.values(replayJournal(runPaths.journalPath).state.checkers)
+          .filter(
+            (c) =>
+              c.clientRequestId.includes(":key:harness:") &&
+              (c.status === "started" || (c.status === "prepared" && c.launchDispatched === true)) &&
+              !c.cleanedUp,
+          )
+          .map((c) => c.clientRequestId);
+      const uncleanedHarnessCheckers = (): string[] =>
+        Object.values(replayJournal(runPaths.journalPath).state.checkers)
+          .filter(
+            (c) =>
+              c.clientRequestId.includes(":key:harness:") &&
+              (c.status === "started" ||
+                (c.status === "prepared" && (c.launchDispatched === true || Boolean(c.projectId || c.checkoutDir)))) &&
+              !c.cleanedUp,
+          )
+          .map((c) => c.clientRequestId);
+      const withKeptHarness = <T extends object>(extra: T): T & { pendingHarnessCheckers?: string[] } => {
+        const kept = keptHarnessCheckers();
+        return kept.length > 0 ? { ...extra, pendingHarnessCheckers: kept } : extra;
+      };
+      // Resumed with the harness turned off: nothing will reattach a kept harness checker, so stop, scan, and clean it up now
+      // (including before returning refactor_unverifiable for refactor children).
+      if (!harnessEnabled(opts.differentialHarness, env)) {
+        for (const cid of uncleanedHarnessCheckers()) await cleanupRetainedChecker(client, runPaths.journalPath, runId, cid);
+      }
+      // Enforce any recorded harness forbidden-tool scan failure regardless of whether the harness is currently enabled or disabled
+      // (e.g., if a prior key-writer approval stall stopped the run after the harness scanned and cleaned up).
+      const forbiddenHarnessChecker = Object.values(replayJournal(runPaths.journalPath).state.checkers).find(
+        (c) => c.clientRequestId.includes(":key:harness:") && c.transcriptScanOk === false,
+      );
+      if (forbiddenHarnessChecker) {
+        throw makeForbiddenErrorFromRecord(forbiddenHarnessChecker);
+      }
       const refactorScope = replay.state.splitParent?.refactorScope;
       // A refactor part adds no behavior: no answer key, and the zero-difference harness is its only gate.
       if (refactorScope && !harnessEnabled(opts.differentialHarness, env)) {
@@ -240,7 +278,34 @@ export const earlyStages: PipelineStage = {
           keyWriterA: skipped("key_writer_a"), keyWriterB: skipped("key_writer_b"), skipReason: REFACTOR_KEY_SKIP_REASON,
         });
       }
-      const keyResult = await runKeyStage({
+      // The harness lane reads only the request and base, never the locked key spec, so it runs beside the key lane.
+      // Both lanes are drained before any stop or completion, so neither leaves a checker running behind it.
+      const harnessLane = harnessEnabled(opts.differentialHarness, env)
+        ? runHarnessKeyPhase({
+            runId,
+            runDir: runPaths.runDir,
+            requestPath: runPaths.requestPath,
+            journalPath: runPaths.journalPath,
+            repoRoot: replay.state.repoRoot!,
+            baseSha: replay.state.baseSha!,
+            expectedRequestSha256: replay.state.requestSha256!,
+            lock: preflight.lock!,
+            baseLock: baseLock ?? preflight.lock!,
+            capabilities: preflight.capabilities!,
+            client,
+            state: replayJournal(runPaths.journalPath).state,
+            append: (payload) => append("harness_decided", "key", `${runId}:key:harness-decided`, payload),
+            waitPollTimeoutMs: opts.waitPollTimeoutMs,
+            noProgressTimeoutMs: opts.checkerNoProgressTimeoutMs,
+            wallTimeoutMs: opts.checkerWallTimeoutMs,
+            now: opts.nowMsFn,
+            sleep: opts.sleepMsFn,
+            runtimeMode: opts.checkerRuntimeMode,
+            env,
+            ...(refactorScope ? { zeroAllowed: true } : {}),
+          })
+        : undefined;
+      const keyLane = runKeyStage({
         runId,
         runDir: runPaths.runDir,
         requestPath: runPaths.requestPath,
@@ -249,6 +314,7 @@ export const earlyStages: PipelineStage = {
         baseSha: replay.state.baseSha!,
         expectedRequestSha256: replay.state.requestSha256!,
         lock: preflight.lock!,
+        baseLock: baseLock ?? preflight.lock!,
         capabilities: preflight.capabilities!,
         client,
         waitPollTimeoutMs: opts.waitPollTimeoutMs,
@@ -261,12 +327,24 @@ export const earlyStages: PipelineStage = {
         ...(opts.oracleCrossCheckSeeds !== undefined ? { oracleCrossCheckSeeds: opts.oracleCrossCheckSeeds } : {}),
         ...(keyOwnerClarifications.length > 0 ? { ownerClarifications: keyOwnerClarifications } : {}),
       });
+      const [keySettled, harnessSettled] = await Promise.allSettled([keyLane, harnessLane]);
+      // Never let a transient key-lane stall or non-forbidden outcome mask a harness forbidden-tool violation.
+      if (
+        harnessSettled.status === "rejected" &&
+        harnessSettled.reason instanceof CheckerForbiddenToolError &&
+        !(keySettled.status === "rejected" && keySettled.reason instanceof CheckerForbiddenToolError)
+      ) {
+        throw harnessSettled.reason;
+      }
+      // A key-lane failure or stop wins, as it did when the harness lane ran only after the key lane.
+      if (keySettled.status === "rejected") throw keySettled.reason;
+      const keyResult = keySettled.value;
       if (keyResult.status === "key_writer_disagreement") {
         return stopRun(
           "key",
           "key_writer_disagreement",
           `Independent cross-family key writers disagreed on whether this request has a deterministic contract (${keyResult.keyWriterA.model}=${keyResult.keyWriterA.status}, ${keyResult.keyWriterB.model}=${keyResult.keyWriterB.status}). Resume with \`fullsend resume ${runId} --answer "<clarification>"\`.`,
-          { keyWriterA: keyResult.keyWriterA, keyWriterB: keyResult.keyWriterB },
+          withKeptHarness({ keyWriterA: keyResult.keyWriterA, keyWriterB: keyResult.keyWriterB }),
         );
       }
       if (keyResult.status === "key_spec_ambiguous") {
@@ -274,7 +352,7 @@ export const earlyStages: PipelineStage = {
           "key",
           "key_spec_ambiguous",
           `Independent cross-family key writers disagreed on the entry point or contract rules, and the third-family arbiter ruled the specification ambiguous: ${keyResult.reason}. Resume with \`fullsend resume ${runId} --answer "<clarification>"\`.`,
-          { keyWriterA: keyResult.keyWriterA, keyWriterB: keyResult.keyWriterB, reason: keyResult.reason },
+          withKeptHarness({ keyWriterA: keyResult.keyWriterA, keyWriterB: keyResult.keyWriterB, reason: keyResult.reason }),
         );
       }
       if (keyResult.status === "key_oracle_protocol_failed") {
@@ -282,7 +360,7 @@ export const earlyStages: PipelineStage = {
           "key",
           "key_oracle_protocol_failed",
           `Answer-key oracle/generator protocol validation failed after independent author repair: ${keyResult.reason}. Resume with \`fullsend resume ${runId}\` (or pass \`--answer "<guidance>"\`).`,
-          { keyWriterA: keyResult.keyWriterA, keyWriterB: keyResult.keyWriterB, error: keyResult.reason, reason: keyResult.reason },
+          withKeptHarness({ keyWriterA: keyResult.keyWriterA, keyWriterB: keyResult.keyWriterB, error: keyResult.reason, reason: keyResult.reason }),
         );
       }
       if (keyResult.status === "key_oracle_ambiguous") {
@@ -290,37 +368,17 @@ export const earlyStages: PipelineStage = {
           "key",
           "key_oracle_ambiguous",
           `Independent cross-family oracles disagreed on pre-build cross-check inputs after author repair, and the third-family arbiter ruled one or more cases ambiguous: ${keyResult.reason}. Resume with \`fullsend resume ${runId} --answer "<clarification>"\`.`,
-          {
+          withKeptHarness({
             keyWriterA: keyResult.keyWriterA,
             keyWriterB: keyResult.keyWriterB,
             disagreementIds: keyResult.disagreementIds?.length ? keyResult.disagreementIds : undefined,
             reason: keyResult.reason,
-          },
+          }),
         );
       }
-      if (harnessEnabled(opts.differentialHarness, env)) {
-        const harnessResult = await runHarnessKeyPhase({
-          runId,
-          runDir: runPaths.runDir,
-          requestPath: runPaths.requestPath,
-          journalPath: runPaths.journalPath,
-          repoRoot: replay.state.repoRoot!,
-          baseSha: replay.state.baseSha!,
-          expectedRequestSha256: replay.state.requestSha256!,
-          lock: preflight.lock!,
-          capabilities: preflight.capabilities!,
-          client,
-          state: replayJournal(runPaths.journalPath).state,
-          append: (payload) => append("harness_decided", "key", `${runId}:key:harness-decided`, payload),
-          waitPollTimeoutMs: opts.waitPollTimeoutMs,
-          noProgressTimeoutMs: opts.checkerNoProgressTimeoutMs,
-          wallTimeoutMs: opts.checkerWallTimeoutMs,
-          now: opts.nowMsFn,
-          sleep: opts.sleepMsFn,
-          runtimeMode: opts.checkerRuntimeMode,
-          env,
-          ...(refactorScope ? { zeroAllowed: true } : {}),
-        });
+      if (harnessSettled.status === "rejected") throw harnessSettled.reason;
+      const harnessResult = harnessSettled.value;
+      if (harnessResult) {
         if (harnessResult.status === "stopped") return stopRun("key", harnessResult.stopReason, harnessResult.question);
         if (refactorScope && readHarnessDecision(runPaths.journalPath)?.status !== "provided") {
           return stopRun("key", "refactor_unverifiable", `This split part is a behavior-preserving refactor, but the differential harness was ruled not applicable, so it can't be verified. Resume with \`fullsend resume ${runId} --answer "<how to verify it>"\`.`);
@@ -344,12 +402,17 @@ export const earlyStages: PipelineStage = {
       );
     }
     {
-      const { preflight } = await inStage("key", () => ensureMcp("key"));
+      const { preflight, baseLock } = await inStage("key", () => ensureMcp("key"));
       try {
         assertReplayedKeyStageValid(replay.state.keyStage, {
+          runId,
           baseSha: replay.state.baseSha!,
           expectedRequestSha256: replay.state.requestSha256!,
           lock: preflight.lock!,
+          baseLock: baseLock ?? preflight.lock!,
+          routing: replay.state.routing,
+          checkers: replay.state.checkers,
+          refactorScope: replay.state.splitParent?.refactorScope,
         });
       } catch (invErr) {
         throw new PipelineInvariantError(invErr instanceof Error ? invErr.message : String(invErr));
