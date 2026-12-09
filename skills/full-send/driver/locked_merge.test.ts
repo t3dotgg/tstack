@@ -80,28 +80,36 @@ describe("L2 locked merge path", () => {
 
       // Missing credentials must refuse naming the missing field before any HTTP call.
       let missingHttpCalls = 0;
-      expect(
-        () =>
-          new DriverGitHubAppTokenProvider({
-            app: { appId: "101", privateKeyPath: keyPath },
-            httpRequest: async () => {
-              missingHttpCalls += 1;
-              return { status: 200, text: async () => "{}" };
-            },
-          }),
-      ).toThrow(
+      let missingInstallErr: unknown;
+      try {
+        new DriverGitHubAppTokenProvider({
+          app: { appId: "101", privateKeyPath: keyPath },
+          httpRequest: async () => {
+            missingHttpCalls += 1;
+            return { status: 200, text: async () => "{}" };
+          },
+        });
+      } catch (err) {
+        missingInstallErr = err;
+      }
+      expect(missingInstallErr).toBeInstanceOf(GitHubAppAuthError);
+      expect((missingInstallErr as Error).message).toBe(
         "Locked repository requires GitHub App credentials; missing: githubApp.installationId (or FULLSEND_GITHUB_APP_INSTALLATION_ID).",
       );
-      expect(
-        () =>
-          new DriverGitHubAppTokenProvider({
-            app: { appId: "101", installationId: "202" },
-            httpRequest: async () => {
-              missingHttpCalls += 1;
-              return { status: 200, text: async () => "{}" };
-            },
-          }),
-      ).toThrow(
+      let missingKeyPathErr: unknown;
+      try {
+        new DriverGitHubAppTokenProvider({
+          app: { appId: "101", installationId: "202" },
+          httpRequest: async () => {
+            missingHttpCalls += 1;
+            return { status: 200, text: async () => "{}" };
+          },
+        });
+      } catch (err) {
+        missingKeyPathErr = err;
+      }
+      expect(missingKeyPathErr).toBeInstanceOf(GitHubAppAuthError);
+      expect((missingKeyPathErr as Error).message).toBe(
         "Locked repository requires GitHub App credentials; missing: githubApp.privateKeyPath (or FULLSEND_GITHUB_APP_PRIVATE_KEY_PATH).",
       );
       expect(missingHttpCalls).toBe(0);
@@ -118,7 +126,16 @@ describe("L2 locked merge path", () => {
           return { status: 201, text: async () => JSON.stringify({ token: "ghs_bad" }) };
         },
       });
-      await expect(badModeProvider.getInstallationToken()).rejects.toThrow(/must have mode 0600 \(found 0644\)/u);
+      let badModeErr: unknown;
+      try {
+        await badModeProvider.getInstallationToken();
+      } catch (err) {
+        badModeErr = err;
+      }
+      expect(badModeErr).toBeInstanceOf(GitHubAppAuthError);
+      expect((badModeErr as Error).message).toBe(
+        `GitHub App private key '${badModeKey}' must have mode 0600 (found 0644). Run \`chmod 600 ${badModeKey}\`.`,
+      );
       expect(badModeHttpCalls).toBe(0);
 
       // Key inside a git repository must refuse with the specific location message and zero HTTP calls.
@@ -135,7 +152,16 @@ describe("L2 locked merge path", () => {
           return { status: 201, text: async () => JSON.stringify({ token: "ghs_bad" }) };
         },
       });
-      await expect(repoKeyProvider.getInstallationToken()).rejects.toThrow(/must not be located inside any git repository/u);
+      let repoKeyErr: unknown;
+      try {
+        await repoKeyProvider.getInstallationToken();
+      } catch (err) {
+        repoKeyErr = err;
+      }
+      expect(repoKeyErr).toBeInstanceOf(GitHubAppAuthError);
+      expect((repoKeyErr as Error).message).toBe(
+        `GitHub App private key '${keyInRepo}' must not be located inside any git repository. Move it outside all git repositories.`,
+      );
       expect(repoKeyHttpCalls).toBe(0);
 
       // Token minting, exact JWT claims & RS256 signature verification, caching, and re-mint before expiry.
