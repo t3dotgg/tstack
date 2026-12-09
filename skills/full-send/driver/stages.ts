@@ -28,8 +28,10 @@ import {
   CheckerNoOutputError,
   CheckerRunawayError,
   cleanupRetainedChecker,
+  findExhaustedForbiddenChecker,
   reconcileCappedChecker,
   runChecker,
+  stripCheckerLogicalTurnCid,
 } from "./checker.ts";
 import { findOverflowingFloat, isRecord, NON_FINITE_MARKER, readString, readTrimmed } from "./codec.ts";
 import {
@@ -1040,7 +1042,7 @@ function buildKeyStageResult(
 }
 
 function extractCheckerEpoch(clientRequestId: string): number | undefined {
-  const m = /:e(\d+)(?::(?:retry-\d+|resumed-\d+|cap-retry-2))*$/u.exec(clientRequestId);
+  const m = /:e(\d+)(?::(?:retry-\d+|resumed-\d+|cap-retry-2|forbidden-retry-2))*$/u.exec(clientRequestId);
   return m ? Number(m[1]) : undefined;
 }
 
@@ -1920,7 +1922,15 @@ async function retryDeferredCheckerCleanups(
     (r): r is PromiseRejectedResult => r.status === "rejected" && r.reason instanceof CheckerForbiddenToolError,
   );
   if (forbiddenRejection) {
-    throw forbiddenRejection.reason;
+    const postState = replayJournalIfPresent(journalPath);
+    const forbiddenErr = forbiddenRejection.reason as CheckerForbiddenToolError;
+    const turnKey = stripCheckerLogicalTurnCid(forbiddenErr.clientRequestId);
+    const exhausted = postState
+      ? findExhaustedForbiddenChecker(postState.checkers, (c) => stripCheckerLogicalTurnCid(c.clientRequestId) === turnKey)
+      : undefined;
+    if (exhausted) {
+      throw forbiddenErr;
+    }
   }
 }
 

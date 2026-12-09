@@ -1,7 +1,12 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { SHARED_RUNNER_PROTOCOL_SNIPPET, writeSharedContractBrief } from "../brief.ts";
-import { CheckerForbiddenToolError, cleanupRetainedChecker, makeForbiddenErrorFromRecord } from "../checker.ts";
+import {
+  CheckerForbiddenToolError,
+  cleanupRetainedChecker,
+  findExhaustedForbiddenChecker,
+  makeForbiddenErrorFromRecord,
+} from "../checker.ts";
 import { readNumber, readString } from "../codec.ts";
 import { createAndVerifyIssue, resolveProjectIdForRepo } from "../driver.ts";
 import { type FiledIssue, formatRequestIssueTitle, resolveBaseShaFromGit, resolveRepoSlugFromGit } from "../issue.ts";
@@ -254,8 +259,12 @@ export const earlyStages: PipelineStage = {
       }
       // Enforce any recorded harness forbidden-tool scan failure regardless of whether the harness is currently enabled or disabled
       // (e.g., if a prior key-writer approval stall stopped the run after the harness scanned and cleaned up).
-      const forbiddenHarnessChecker = Object.values(replayJournal(runPaths.journalPath).state.checkers).find(
-        (c) => c.clientRequestId.includes(":key:harness:") && c.transcriptScanOk === false,
+      // A first-attempt forbidden hit that already recovered on its fresh-thread retry does not block, and when the harness
+      // is enabled a single un-retried hit proceeds into runHarnessKeyPhase for its one allowed retry.
+      const forbiddenHarnessChecker = findExhaustedForbiddenChecker(
+        replayJournal(runPaths.journalPath).state.checkers,
+        (c) => c.clientRequestId.includes(":key:harness:"),
+        { treatUnretriedAsBlocked: !harnessEnabled(opts.differentialHarness, env) },
       );
       if (forbiddenHarnessChecker) {
         throw makeForbiddenErrorFromRecord(forbiddenHarnessChecker);
