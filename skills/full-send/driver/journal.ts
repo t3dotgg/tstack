@@ -492,6 +492,102 @@ export function isRunLockHeld(lockPath: string): boolean {
   }
 }
 
+export class SharedCheckoutBuilderLockError extends Error {
+  readonly checkoutPath: string;
+  readonly lockPath: string;
+  readonly holderRunId?: string;
+  readonly holderPid?: number;
+
+  constructor(params: {
+    readonly checkoutPath: string;
+    readonly lockPath: string;
+    readonly holderRunId?: string;
+    readonly holderPid?: number;
+  }) {
+    const holderDesc = params.holderRunId
+      ? `run '${params.holderRunId}'${params.holderPid ? ` (pid ${params.holderPid})` : ""}`
+      : params.holderPid
+        ? `pid ${params.holderPid}`
+        : "another active run";
+    super(
+      `Shared checkout '${params.checkoutPath}' already has an active builder lock held by ${holderDesc}; refusing to clobber HEAD. Ensure T3 worktree isolation is enabled or wait for the other run's builder turn to finish.`,
+    );
+    this.name = "SharedCheckoutBuilderLockError";
+    this.checkoutPath = params.checkoutPath;
+    this.lockPath = params.lockPath;
+    this.holderRunId = params.holderRunId;
+    this.holderPid = params.holderPid;
+  }
+}
+
+export function resolveSharedCheckoutLockPath(stateDir: string, checkoutPath: string): string {
+  const canonical = canonicalizePath(checkoutPath);
+  const digest = sha256Bytes(Buffer.from(canonical, "utf8")).slice(0, 32);
+  return join(resolve(stateDir), "checkout-locks", `${digest}.lock`);
+}
+
+/**
+ * Defense-in-depth exclusive flock for a shared checkout when a builder/fix turn falls back to
+ * `repoRoot` instead of an isolated git worktree. Fails fast if another run holds the lock.
+ */
+export function acquireSharedCheckoutBuilderLock(
+  stateDir: string,
+  checkoutPath: string,
+  runId: string,
+  pid = process.pid,
+): RunLockHandle {
+  const canonicalCheckout = canonicalizePath(checkoutPath);
+  const lockPath = resolveSharedCheckoutLockPath(stateDir, canonicalCheckout);
+  mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
+  const fd = openSync(lockPath, constants.O_CREAT | constants.O_RDWR, 0o600);
+  chmodSync(lockPath, 0o600);
+  const flock = getFlock();
+  const rc = flock(fd, FLOCK_LOCK_EX | FLOCK_LOCK_NB);
+  if (rc !== 0) {
+    let holderRunId: string | undefined;
+    let holderPid: number | undefined;
+    try {
+      const raw = readFileSync(lockPath, "utf8").trim();
+      if (raw) {
+        const parsed = JSON.parse(raw) as { runId?: unknown; pid?: unknown };
+        if (typeof parsed.runId === "string" && parsed.runId.trim()) holderRunId = parsed.runId.trim();
+        if (typeof parsed.pid === "number" && Number.isInteger(parsed.pid)) holderPid = parsed.pid;
+      }
+    } catch {
+      // Best-effort holder metadata read.
+    }
+    closeSync(fd);
+    throw new SharedCheckoutBuilderLockError({
+      checkoutPath: canonicalCheckout,
+      lockPath,
+      holderRunId,
+      holderPid,
+    });
+  }
+  const payload = Buffer.from(
+    `${JSON.stringify({ runId, pid, checkoutPath: canonicalCheckout, acquiredAt: new Date().toISOString() })}\n`,
+    "utf8",
+  );
+  ftruncateSync(fd, 0);
+  writeSync(fd, payload, 0, payload.length, 0);
+  fsyncSync(fd);
+
+  let released = false;
+  return {
+    fd,
+    lockPath,
+    release() {
+      if (released) return;
+      released = true;
+      try {
+        flock(fd, FLOCK_LOCK_UN);
+      } finally {
+        closeSync(fd);
+      }
+    },
+  };
+}
+
 export interface CategoryFindingPolicyItem {
   readonly id: string;
   readonly category: string;

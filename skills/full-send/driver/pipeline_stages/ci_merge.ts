@@ -12,7 +12,7 @@ import {
   type MergeRunner, type PrClient, type PullRequestInfo, type RepoChecksPolicy, resolveEffectiveDiffBase,
 } from "../pr.ts";
 import { FULL_SHA_RE } from "../schemas.ts";
-import { certifiedReviewBaseSha, hasPendingCappedCleanup, type PipelineStage } from "./context.ts";
+import { certifiedReviewBaseSha, hasPendingCappedCleanup, type PipelineStage, resolveBuilderCheckoutDir } from "./context.ts";
 import { verifyPrIdentityIfMetadataPresent } from "./review_pr.ts";
 
 export const ciMergeStage: PipelineStage = {
@@ -729,7 +729,7 @@ export const ciMergeStage: PipelineStage = {
               ];
               const recordCtx: GateRecordContext = {
                 runId,
-                repoRoot,
+                repoRoot: resolveBuilderCheckoutDir(latestState),
                 repoSlug: repo,
                 baseBranch,
                 baseSha: latestState.baseSha!,
@@ -830,7 +830,7 @@ export const ciMergeStage: PipelineStage = {
                 headSha: currentHeadSha,
                 baseBranch,
                 method: mergeMethod,
-                repoRoot,
+                repoRoot: resolveBuilderCheckoutDir(replay.state),
                 priorMergeDispatched,
                 ...(usesGateMergeRunner ? { onBeforeGateInvoke: recordDispatch } : {}),
               });

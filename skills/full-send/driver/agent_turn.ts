@@ -10,6 +10,7 @@ const WAIT_LABEL = { initial: "builder turn", repair: "builder repair turn", ret
 export interface AgentTurnRef {
   readonly threadId: string;
   readonly threadRunId?: string;
+  readonly worktreePath?: string;
 }
 
 export interface AgentTurnProgress extends AgentTurnRef {
@@ -41,18 +42,24 @@ export interface AgentTurnSpec<T> {
 
 export async function runAgentTurn<T>(spec: AgentTurnSpec<T>): Promise<AgentTurnRef & { readonly value: T }> {
   let phase: AgentTurnPhase = spec.resume?.recoveryPhase ?? "initial";
-  let { threadId, threadRunId, firstError } = spec.resume ?? {};
+  let { threadId, threadRunId, worktreePath, firstError } = spec.resume ?? {};
   let firstThreadId = spec.resume?.firstThreadId ?? threadId;
   if (phase === "initial" && (!threadId || !threadRunId)) {
-    ({ threadId, threadRunId } = await spec.dispatch());
+    ({ threadId, threadRunId, worktreePath } = await spec.dispatch());
     firstThreadId = firstThreadId ?? threadId;
-    spec.onProgress?.({ threadId, ...(threadRunId ? { threadRunId } : {}), recoveryPhase: "initial", firstThreadId });
+    spec.onProgress?.({
+      threadId,
+      ...(threadRunId ? { threadRunId } : {}),
+      ...(worktreePath ? { worktreePath } : {}),
+      recoveryPhase: "initial",
+      firstThreadId,
+    });
   }
   for (;;) {
     if (!threadId) throw new Error(`Cannot wait on ${WAIT_LABEL[phase]} for '${spec.stage}' without threadId.`);
     let res: TurnCheck<T>;
     try {
-      const turn = { threadId, threadRunId };
+      const turn = { threadId, threadRunId, ...(worktreePath ? { worktreePath } : {}) };
       res = spec.validate(
         await waitWithStallDetection(spec.client, { threadId, runId: threadRunId, untilOutput: true, ...spec.wait(turn) }),
       );
@@ -61,7 +68,7 @@ export async function runAgentTurn<T>(spec: AgentTurnSpec<T>): Promise<AgentTurn
       if (spec.idleNoOutputDefect === undefined || !idle) throw err;
       res = { ok: false, error: spec.idleNoOutputDefect };
     }
-    if (res.ok) return { value: res.value, threadId, threadRunId };
+    if (res.ok) return { value: res.value, threadId, threadRunId, ...(worktreePath ? { worktreePath } : {}) };
     if (!spec.recovery) throw new Error(res.error);
     if (phase === "initial") firstError = res.error;
     const next = NEXT_PHASE[phase];
@@ -74,9 +81,17 @@ export async function runAgentTurn<T>(spec: AgentTurnSpec<T>): Promise<AgentTurn
         ...(firstError ? { firstError } : {}),
       });
     }
-    ({ threadId, threadRunId } = await spec.recovery[next]({ threadId, threadRunId }, res.error));
+    const nextTurn = await spec.recovery[next]({ threadId, threadRunId, ...(worktreePath ? { worktreePath } : {}) }, res.error);
+    threadId = nextTurn.threadId;
+    threadRunId = nextTurn.threadRunId;
+    worktreePath = nextTurn.worktreePath ?? worktreePath;
     phase = next;
     const progress = { recoveryPhase: phase, firstThreadId: firstThreadId ?? threadId, firstError };
-    spec.onProgress?.({ threadId, ...(threadRunId ? { threadRunId } : {}), ...progress });
+    spec.onProgress?.({
+      threadId,
+      ...(threadRunId ? { threadRunId } : {}),
+      ...(worktreePath ? { worktreePath } : {}),
+      ...progress,
+    });
   }
 }

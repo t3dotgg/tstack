@@ -317,6 +317,7 @@ export const CORE_REDUCERS: EventReducerTable<CoreEventType> = {
       failingChecks: readStringArray(p.failingChecks),
       threadId: readNonEmpty(p.threadId),
       threadRunId: readNonEmpty(p.threadRunId),
+      worktreePath: readNonEmpty(p.worktreePath),
       fixRole: readEnum(p.fixRole, ["builder", "fix_builder"] as const),
       provider: readNonEmpty(p.provider),
       model: readNonEmpty(p.model),
@@ -331,6 +332,7 @@ export const CORE_REDUCERS: EventReducerTable<CoreEventType> = {
       ...omitUndefined({
         threadId: readNonEmpty(p.threadId),
         threadRunId: readNonEmpty(p.threadRunId),
+        worktreePath: readNonEmpty(p.worktreePath),
         recoveryPhase: readEnum(p.recoveryPhase, ["initial", "repair", "retry"] as const),
         firstThreadId: readNonEmpty(p.firstThreadId),
         firstError: readNonEmpty(p.firstError),
@@ -348,10 +350,12 @@ export const CORE_REDUCERS: EventReducerTable<CoreEventType> = {
       ctx.headSha = newHeadSha;
       const fixClaims = readStringArray(p.claims);
       const fixGradeRunner = parseStoredRunnerDescriptor(p.gradeRunner);
+      const fixWorktreePath = readNonEmpty(p.worktreePath);
       if (ctx.build) {
         ctx.build = {
           ...ctx.build,
           headSha: newHeadSha,
+          ...(fixWorktreePath ? { worktreePath: fixWorktreePath } : {}),
           ...(fixClaims ? { claims: fixClaims } : {}),
           ...(fixGradeRunner ? { gradeRunner: fixGradeRunner } : {}),
           completedSeq: entry.seq,

@@ -460,6 +460,7 @@ export const earlyStages: PipelineStage = {
           : undefined;
       const existingThreadId = buildResumedFromNoOutput ? undefined : rawExistingThreadId;
       const existingThreadRunId = buildResumedFromNoOutput ? undefined : rawExistingThreadRunId;
+      const existingWorktreePath = readString(inFlightBuildProgress?.worktreePath);
       const existingRecoveryPhase = buildResumedFromNoOutput ? undefined : rawExistingRecoveryPhase;
       const existingFirstThreadId = buildResumedFromNoOutput ? undefined : readString(inFlightBuildProgress?.firstThreadId);
       const existingFirstError = buildResumedFromNoOutput ? undefined : readString(inFlightBuildProgress?.firstError);
@@ -505,6 +506,7 @@ export const earlyStages: PipelineStage = {
         client,
         existingThreadId,
         existingThreadRunId,
+        existingWorktreePath,
         existingRecoveryPhase,
         existingFirstThreadId,
         existingFirstError,
@@ -513,9 +515,9 @@ export const earlyStages: PipelineStage = {
         ...(replay.state.keyStage?.lockedSpec ? { lockedKeySpec: replay.state.keyStage.lockedSpec } : {}),
         ...(buildOwnerClarifications.length > 0 ? { ownerClarifications: buildOwnerClarifications } : {}),
         ...(opts.waitPollTimeoutMs !== undefined ? { waitPollTimeoutMs: opts.waitPollTimeoutMs } : {}),
-        onThreadStarted: ({ threadId, threadRunId, recoveryPhase, firstThreadId, firstError }) => {
+        onThreadStarted: ({ threadId, threadRunId, worktreePath, recoveryPhase, firstThreadId, firstError }) => {
           append("transition_progress", "build", tid, {
-            threadId, threadRunId: threadRunId || undefined, recoveryPhase,
+            threadId, threadRunId: threadRunId || undefined, worktreePath: worktreePath || undefined, recoveryPhase,
             firstThreadId: firstThreadId || undefined, firstError: firstError || undefined,
             resumedCycle: buildNoOutputResumptions > 0 ? buildNoOutputResumptions : undefined,
           });
@@ -528,6 +530,7 @@ export const earlyStages: PipelineStage = {
       append("build_completed", "build", `${runId}:build:record`, {
         headSha: built.headSha, branch: validatedBranch, baseBranch: built.baseBranch ?? baseBranch,
         threadId: built.threadId || undefined, threadRunId: built.threadRunId || undefined,
+        worktreePath: built.worktreePath || undefined,
         claims: built.claims, gradeRunner: built.gradeRunner,
       });
       append("transition_completed", "build", tid, {

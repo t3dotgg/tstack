@@ -552,6 +552,7 @@ export interface BuildCompletedPayload {
   readonly baseBranch?: string;
   readonly threadId?: string;
   readonly threadRunId?: string;
+  readonly worktreePath?: string;
   readonly claims?: ReadonlyArray<string>;
   readonly gradeRunner?: RunnerDescriptor;
 }
@@ -658,6 +659,7 @@ export interface PendingFixStartedPayload {
   readonly failingChecks?: ReadonlyArray<string>;
   readonly threadId?: string;
   readonly threadRunId?: string;
+  readonly worktreePath?: string;
   /** The role and model that run this fix turn; absent in journals written before fix_builder existed. */
   readonly fixRole?: FixTurnRole;
   readonly provider?: string;
@@ -668,6 +670,7 @@ export interface PendingFixProgressPayload {
   readonly clientRequestId: string;
   readonly threadId?: string;
   readonly threadRunId?: string;
+  readonly worktreePath?: string;
   readonly recoveryPhase?: "initial" | "repair" | "retry";
   readonly firstThreadId?: string;
   readonly firstError?: string;
@@ -687,6 +690,7 @@ export interface PendingFixCompletedPayload {
   readonly provider?: string;
   readonly model?: string;
   readonly threadId?: string;
+  readonly worktreePath?: string;
 }
 
 export interface PendingFixRecord extends PendingFixStartedPayload {

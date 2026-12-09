@@ -5,6 +5,7 @@
  * focused module under `pipeline_stages/` and `runPipeline` stays ~150 lines.
  */
 
+import { existsSync } from "node:fs";
 import type { IssueFiler } from "../issue.ts";
 import type { LockFile } from "../lock.ts";
 import type {
@@ -63,6 +64,16 @@ export function certifiedReviewBaseSha(state: ReplayedRunState, fallbackBaseSha:
   const approved = state.reviewLoop?.approved;
   const approvedRound = approved ? state.reviewLoop?.rounds.find((r) => r.round === approved.round) : undefined;
   return approvedRound?.baseSha ?? state.reviewLoop?.baseSha ?? fallbackBaseSha;
+}
+
+/**
+ * Returns the builder's isolated git worktree when recorded and still present on disk,
+ * falling back to `state.repoRoot` for older/shared-checkout runs.
+ */
+export function resolveBuilderCheckoutDir(state: Pick<ReplayedRunState, "repoRoot" | "build">): string {
+  const wt = state.build?.worktreePath;
+  if (wt && existsSync(wt)) return wt;
+  return state.repoRoot!;
 }
 
 export interface DurableFixParams {

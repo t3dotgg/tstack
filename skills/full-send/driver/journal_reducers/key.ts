@@ -155,6 +155,7 @@ export const KEY_AND_CHECK_REDUCERS: EventReducerTable<KeyAndCheckEventType> = {
       baseBranch,
       threadId: readNonEmpty(p.threadId),
       threadRunId: readNonEmpty(p.threadRunId),
+      worktreePath: readNonEmpty(p.worktreePath) ?? ctx.build?.worktreePath,
       claims: readStringArray(p.claims),
       gradeRunner,
       completedSeq: entry.seq,

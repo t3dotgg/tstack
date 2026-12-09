@@ -11,7 +11,7 @@ import { computeIntegrityFlagContentHash, formatIntegrityScanFlagForBrief, type 
 import { resolveEffectiveDiffBase } from "../pr.ts";
 import { buildGeneralRuleBuilderInstruction, CATEGORY_GENERAL_RULE_THRESHOLD, getIntegrityJudgeOutputSchema, type IntegrityRule, normalizeRuleIds, type PublicFixtureCase, validateIntegrityJudgeOutput } from "../schemas.ts";
 import { drawSeededInputCasesFromCommand, ensureFiniteInputGenCommand, inferOracleLanguageFromPath, type KeyOracleSpec, repairOracleAuthorsForDisagreements, resolveOracleDisagreementsWithArbiter } from "../stages.ts";
-import { type CycleOutcome, isReviewRoundPendingFix, type PipelineContext, type PipelineStage } from "./context.ts";
+import { type CycleOutcome, isReviewRoundPendingFix, type PipelineContext, type PipelineStage, resolveBuilderCheckoutDir } from "./context.ts";
 
 function baseIntegrityFlagId(flagId: string): string {
   return flagId.replace(/-\d+$/u, "");
@@ -842,7 +842,7 @@ export async function runVerificationCycle(
             ? resolveEffectiveDiffBase(repoRoot, baseBranch, sha, baseSha, env)
             : baseSha;
         const sweepOut = await sweepRunner({
-          runId, repoRoot, baseSha: sweepDiffBase, headSha: sha, baseBranch,
+          runId, repoRoot: resolveBuilderCheckoutDir(postGradeState), baseSha: sweepDiffBase, headSha: sha, baseBranch,
           sweepConfig: postGradeState.sweepConfig, gatePath: opts.gatePath, env, attempt,
         });
         const unexplained = sweepOut.unexplainedGroups ?? [];

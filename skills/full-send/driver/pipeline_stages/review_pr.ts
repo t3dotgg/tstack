@@ -15,7 +15,7 @@ import {
 import { FIX_BUILDER_FROM_ROUND } from "../lock.ts";
 import { FULL_SHA_RE } from "../schemas.ts";
 import { runReviewLoop } from "../stages.ts";
-import { type CycleOutcome, isReviewRoundPendingFix, type PipelineContext, type PipelineStage, ReviewFixVerificationStoppedError } from "./context.ts";
+import { type CycleOutcome, isReviewRoundPendingFix, type PipelineContext, type PipelineStage, resolveBuilderCheckoutDir, ReviewFixVerificationStoppedError } from "./context.ts";
 
 export async function runReviewForHead(
   ctx: PipelineContext,
@@ -238,7 +238,7 @@ export async function runPrStage(
     }
   }
 
-  await pushBranch({ repoRoot, branch, baseBranch, headSha });
+  await pushBranch({ repoRoot: resolveBuilderCheckoutDir(current), branch, baseBranch, headSha });
 
   const recordPrProgress = (phase: "created" | "updated", info: PullRequestInfo, transitionId: string): void => {
     append("pr_progress", "pr", transitionId, {

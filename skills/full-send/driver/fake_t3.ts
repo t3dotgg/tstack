@@ -1,3 +1,6 @@
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { decodeTokenClaims, type OrchestratorCapabilities, type TokenClaims } from "./t3.ts";
 
 export interface FakeActivityItem {
@@ -113,6 +116,7 @@ export interface FakeThreadRecord {
   readonly resolvedRoute?: unknown;
   readonly effectiveAccess?: string;
   readonly workspaceStrategy?: Record<string, unknown>;
+  worktreePath?: string | null;
   readonly outputSchema?: Record<string, unknown>;
   readonly clientRequestId?: string;
   readonly messages: string[];
@@ -168,6 +172,15 @@ export interface FakeT3Options {
   readonly reportRouteHealthHandler?: (args: Record<string, unknown>) => Record<string, unknown>;
   readonly executedModelForThread?: (args: Record<string, unknown>) => string | undefined;
   readonly exposeRunClientRequestId?: boolean;
+  /** When true, `t3_thread_launch` with `workspaceStrategy.type === "worktree"` materializes a real git worktree. */
+  readonly materializeWorktrees?: boolean;
+  /** Optional custom worktree provisioner for `workspaceStrategy.type === "worktree"`. */
+  readonly worktreeProvisioner?: (params: {
+    readonly projectId: string;
+    readonly workspaceRoot?: string;
+    readonly threadId: string;
+    readonly workspaceStrategy: Record<string, unknown>;
+  }) => string | null;
 }
 
 const SPLIT_THREAD_TITLE_RE = /^fullsend-(?:key_writer_[ab]-key-writer-[ab]|arbiter-arbiter)-split-/u;
@@ -507,6 +520,9 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
     };
   }
 
+  let materializedWorktreeRoot: string | undefined;
+  const materializedWorktrees: Array<{ readonly repoRoot: string; readonly worktreePath: string }> = [];
+
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
@@ -664,17 +680,53 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
           const runtimeMode = typeof args.runtimeMode === "string" ? args.runtimeMode : "full-access";
           const interactionMode = typeof args.interactionMode === "string" ? args.interactionMode : "default";
 
+          const wsArg =
+            typeof args.workspaceStrategy === "object" && args.workspaceStrategy !== null
+              ? (args.workspaceStrategy as Record<string, unknown>)
+              : undefined;
+          let resolvedWorktreePath: string | null = null;
+          if (wsArg?.type === "existing_worktree" && typeof wsArg.worktreePath === "string" && wsArg.worktreePath.trim()) {
+            resolvedWorktreePath = wsArg.worktreePath.trim();
+          } else if (wsArg?.type === "worktree") {
+            const proj = projects.get(projectId);
+            if (opts.worktreeProvisioner) {
+              resolvedWorktreePath = opts.worktreeProvisioner({
+                projectId,
+                workspaceRoot: proj?.workspaceRoot,
+                threadId,
+                workspaceStrategy: structuredClone(wsArg),
+              });
+            } else if (opts.materializeWorktrees && proj?.workspaceRoot) {
+              if (!materializedWorktreeRoot) {
+                materializedWorktreeRoot = mkdtempSync(join(tmpdir(), "fake-t3-wt-"));
+              }
+              const wtDir = join(materializedWorktreeRoot, threadId.replace(/[^A-Za-z0-9._-]/gu, "_"));
+              const baseRef = typeof wsArg.baseRef === "string" && wsArg.baseRef.trim() ? wsArg.baseRef.trim() : "HEAD";
+              const wtBranch = `t3/${threadId.replace(/[^A-Za-z0-9._-]/gu, "-")}`;
+              const added = Bun.spawnSync(["git", "-C", proj.workspaceRoot, "worktree", "add", "-b", wtBranch, wtDir, baseRef], {
+                stdout: "pipe",
+                stderr: "pipe",
+              });
+              if (added.exitCode !== 0) {
+                return toolErr(`Failed to materialize fake worktree at '${wtDir}' from '${baseRef}': ${added.stderr.toString("utf8").trim()}`);
+              }
+              resolvedWorktreePath = wtDir;
+              materializedWorktrees.push({ repoRoot: proj.workspaceRoot, worktreePath: wtDir });
+            }
+          }
+
           let computedOutput: unknown = null;
           const activityItems: FakeActivityItem[] = [];
           const runs: FakeRunRecord[] = [];
+          const handlerArgs = resolvedWorktreePath ? { ...args, worktreePath: resolvedWorktreePath } : args;
 
           if (hasInitialMessage && runId !== null) {
             computedOutput = isSplitThreadTitle(title)
-              ? structuredClone(splitOutputFor(args, title))
+              ? structuredClone(splitOutputFor(handlerArgs, title))
               : outputHandler
-                ? structuredClone(outputHandler(args))
+                ? structuredClone(outputHandler(handlerArgs))
                 : structuredClone(defaultOutput);
-            const executedModel = opts.executedModelForThread?.(args) ?? normModel.model;
+            const executedModel = opts.executedModelForThread?.(handlerArgs) ?? normModel.model;
             runs.push({
               runId,
               ordinal: 1,
@@ -901,6 +953,7 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
               typeof args.workspaceStrategy === "object" && args.workspaceStrategy !== null
                 ? structuredClone(args.workspaceStrategy as Record<string, unknown>)
                 : undefined,
+            worktreePath: resolvedWorktreePath,
             outputSchema:
               typeof args.outputSchema === "object" && args.outputSchema !== null
                 ? structuredClone(args.outputSchema as Record<string, unknown>)
@@ -997,7 +1050,8 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
             thread.output = structuredClone(splitOutputFor(args, thread.title));
           } else if (outputHandler) {
             const isCheckerThread = /^fullsend-(?:key_writer_[ab]|reviewer|integrity_judge|arbiter)-/u.test(thread.title);
-            const handlerArgs = isCheckerThread ? { title: thread.title, ...args } : args;
+            const baseArgs = isCheckerThread ? { title: thread.title, ...args } : args;
+            const handlerArgs = thread.worktreePath ? { ...baseArgs, worktreePath: thread.worktreePath } : baseArgs;
             thread.output = structuredClone(outputHandler(handlerArgs));
           } else if (thread.output === null || thread.output === undefined) {
             thread.output = structuredClone(defaultOutput);
@@ -1205,7 +1259,7 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
             titleRegeneration: null,
             lastTitleRegeneration: null,
             branch: null,
-            worktreePath: null,
+            worktreePath: thread.worktreePath ?? null,
             parentThreadId: null,
             relationshipToParent: null,
             runCount: thread.runs.length,
@@ -1850,6 +1904,17 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
     },
     stop() {
       server.stop(true);
+      for (const wt of materializedWorktrees) {
+        if (existsSync(wt.repoRoot)) {
+          Bun.spawnSync(["git", "-C", wt.repoRoot, "worktree", "remove", "--force", wt.worktreePath], {
+            stdout: "pipe",
+            stderr: "pipe",
+          });
+        }
+      }
+      if (materializedWorktreeRoot && existsSync(materializedWorktreeRoot)) {
+        rmSync(materializedWorktreeRoot, { recursive: true, force: true });
+      }
     },
   };
 }
