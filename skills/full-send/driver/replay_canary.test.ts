@@ -210,6 +210,7 @@ sys.exit(2)
       });
       const fakeEnv: Record<string, string | undefined> = {
         ...process.env,
+        T3CODE_THREAD_ID: "",
         TSTACK_GH: fakeGhPath,
         TSTACK_CANARY_CMD: `python3 ${fakeCanaryPath}`,
       };
@@ -226,6 +227,7 @@ sys.exit(2)
           projectId: "proj-driven-canary",
           stateDir,
           mcpUrl: fakeT3.mcpUrl,
+          env: fakeEnv,
           mode: "full",
         });
 

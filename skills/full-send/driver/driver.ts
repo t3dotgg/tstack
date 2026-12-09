@@ -31,6 +31,7 @@ import {
 } from "./journal.ts";
 import { defaultLockPath } from "./lock.ts";
 import { checkTokenExpiry } from "./preflight.ts";
+import { readOriginThreadIdFromEnv } from "./run_report.ts";
 import { createT3Port } from "./t3_port.ts";
 import {
   authenticateHeadless,
@@ -77,6 +78,7 @@ export interface InitializedRun {
   readonly driverTreeSha?: string;
   readonly driverDirty?: boolean;
   readonly mcpUrl?: string;
+  readonly originThreadId?: string;
   readonly mode: PipelineMode;
 }
 
@@ -231,6 +233,7 @@ export function initializeRun(opts: InitializeRunOptions): InitializedRun {
   const projectId = opts.projectId?.trim() || env.FULLSEND_PROJECT_ID?.trim() || undefined;
   const lockPath = resolve(opts.lockPath?.trim() || env.FULLSEND_LOCK_PATH?.trim() || defaultLockPath());
   const mcpUrl = opts.mcpUrl?.trim() || env.FULLSEND_MCP_URL?.trim() || undefined;
+  const originThreadId = opts.splitParent ? undefined : readOriginThreadIdFromEnv(env);
   const mode: PipelineMode = opts.mode ?? "full";
   const hasExplicitRevision =
     opts.driverCommitSha !== undefined ||
@@ -271,6 +274,7 @@ export function initializeRun(opts: InitializeRunOptions): InitializedRun {
       ...(driverRevision.driverTreeSha ? { driverTreeSha: driverRevision.driverTreeSha } : {}),
       ...(driverRevision.driverDirty ? { driverDirty: true } : {}),
       ...(mcpUrl ? { mcpUrl } : {}),
+      ...(originThreadId ? { originThreadId } : {}),
       requestPath: captured.requestPath,
       requestSha256: captured.requestSha256,
       requestBytesLength: captured.bytesLength,
@@ -293,6 +297,7 @@ export function initializeRun(opts: InitializeRunOptions): InitializedRun {
     ...(driverRevision.driverTreeSha ? { driverTreeSha: driverRevision.driverTreeSha } : {}),
     ...(driverRevision.driverDirty ? { driverDirty: true } : {}),
     mcpUrl,
+    ...(originThreadId ? { originThreadId } : {}),
     mode,
   };
 }

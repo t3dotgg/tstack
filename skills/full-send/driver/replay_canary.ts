@@ -645,6 +645,7 @@ export async function runCanaryVariant(
         stderr: "pipe",
         env: {
           ...process.env,
+          T3CODE_THREAD_ID: "",
           PATH: `${binDir}:${process.env.PATH ?? ""}`,
           FULLSEND_MCP_URL: fakeT3.mcpUrl,
           FULLSEND_MCP_TOKEN: fakeT3.token,
