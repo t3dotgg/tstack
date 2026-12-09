@@ -287,7 +287,9 @@ function appendIntegrityRulings(
 }
 
 describe("Outer Loop Step 1: repeated-mistake detection, validation, and post-merge correction-loop handoff", () => {
-  test("detects integrity REVERT rulings and repeated same-category findings across runs while excluding dismissed, out-of-scope, and other-repo runs", () => {
+  test("detects REVERT and >=3 same-category findings, deduplicates across overlapping runs, validates output, and hands off post-merge with crash-resume and failure resilience", async () => {
+    // 1. Detects integrity REVERT rulings and repeated same-category findings across runs while excluding dismissed, out-of-scope, and other-repo runs
+    (() => {
     const tmp = makeTempDir("fs-corr-detect-");
     try {
       const repoRoot = join(tmp, "repo");
@@ -424,9 +426,10 @@ describe("Outer Loop Step 1: repeated-mistake detection, validation, and post-me
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
-  });
+    })();
 
-  test("dedupes against prior routed correction-loop runs and enforces per-run candidate cap", () => {
+    // 2. Dedupes against prior routed correction-loop runs and enforces per-run candidate cap
+    (() => {
     const tmp = makeTempDir("fs-corr-dedupe-");
     try {
       const repoRoot = join(tmp, "repo");
@@ -525,9 +528,10 @@ describe("Outer Loop Step 1: repeated-mistake detection, validation, and post-me
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
-  });
+    })();
 
-  test("validates correction-loop output strictly and rejects merged PR URLs or missing candidate keys", () => {
+    // 3. Validates correction-loop output strictly and rejects merged PR URLs or missing candidate keys
+    (() => {
     const mergedUrl = "https://github.com/owner/app/pull/42";
     const ok = validateCorrectionLoopOutput(
       {
@@ -637,9 +641,10 @@ describe("Outer Loop Step 1: repeated-mistake detection, validation, and post-me
       HOME: "/tmp/does-not-exist",
     });
     expect(resolved.skillPath).toBeUndefined();
-  });
+    })();
 
-  test("runPipeline post-merge correction stage skips with zero runner calls on clean runs", async () => {
+    // 4. runPipeline post-merge correction stage skips with zero runner calls on clean runs
+    await (async () => {
     const tmp = makeTempDir("fs-corr-clean-");
     try {
       let baseShaRef = "";
@@ -691,9 +696,10 @@ describe("Outer Loop Step 1: repeated-mistake detection, validation, and post-me
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
-  });
+    })();
 
-  test("runPipeline automatically hands off REVERT candidate post-merge, survives crash-resume, and renders in report and status", async () => {
+    // 5. runPipeline automatically hands off REVERT candidate post-merge, survives crash-resume, and renders in report and status
+    await (async () => {
     const tmp = makeTempDir("fs-corr-handoff-");
     try {
       let baseShaRef = "";
@@ -863,9 +869,10 @@ describe("Outer Loop Step 1: repeated-mistake detection, validation, and post-me
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
-  });
+    })();
 
-  test("correctionRunner failure after merge still completes the run and surfaces candidates + error in report", async () => {
+    // 6. correctionRunner failure after merge still completes the run and surfaces candidates + error in report
+    await (async () => {
     const tmp = makeTempDir("fs-corr-fail-");
     try {
       let baseShaRef = "";
@@ -942,9 +949,10 @@ describe("Outer Loop Step 1: repeated-mistake detection, validation, and post-me
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
-  });
+    })();
 
-  test("default T3 correction-loop runner launches T3 thread, repairs invalid output, and records routed results", async () => {
+    // 7. default T3 correction-loop runner launches T3 thread, repairs invalid output, and records routed results
+    await (async () => {
     const tmp = makeTempDir("fs-corr-t3-");
     try {
       let baseShaRef = "";
@@ -1055,9 +1063,10 @@ describe("Outer Loop Step 1: repeated-mistake detection, validation, and post-me
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
-  });
+    })();
 
-  test("deduplicates consumed evidence across overlapping runs regardless of run creation order", () => {
+    // 8. Deduplicates consumed evidence across overlapping runs regardless of run creation order (including when active Run B itself reaches correction)
+    (() => {
     const tmp = makeTempDir("fs-corr-overlap-");
     try {
       const repoRoot = join(tmp, "repo");
@@ -1148,14 +1157,20 @@ describe("Outer Loop Step 1: repeated-mistake detection, validation, and post-me
       });
       appendReviewFindings(jpC, runC, 1, [{ id: "C1", category: "raw-timer" }]);
 
+      // Run B itself reaching correction after Run A already consumed B's findings must NOT re-emit them
+      const detectedForB = detectCorrectionCandidates({ state: replayJournal(jpB).state, stateDir });
+      expect(detectedForB.candidates).toEqual([]);
+      expect(detectedForB.dedupedKeys).toEqual(["category:raw-timer"]);
+
       const detected = detectCorrectionCandidates({ state: replayJournal(jpC).state, stateDir });
       expect(detected.candidates).toEqual([]);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
-  });
+    })();
 
-  test("preserves terminal correction_loop_recorded outcome across crash before transition_completed and finalizes on PipelineInvariantError", async () => {
+    // 9. Preserves terminal correction_loop_recorded outcome across crash before transition_completed and finalizes on PipelineInvariantError
+    await (async () => {
     const tmp = makeTempDir("fs-corr-terminal-");
     try {
       let baseShaRef = "";
@@ -1378,5 +1393,6 @@ describe("Outer Loop Step 1: repeated-mistake detection, validation, and post-me
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
+    })();
   });
 });

@@ -319,7 +319,22 @@ export function detectCorrectionCandidates(
   }
 
   // 2. Repeated same-category findings across current run + eligible prior runs
-  const currentCategoriesPresent = new Set(currentExtracted.categoryFindings.map((o) => o.category));
+  // Exclude current-run findings already consumed by a sibling run that routed earlier.
+  const dedupedCategoryKeys = new Set<string>();
+  const unconsumedCurrentCategoryFindings: ExtractedOccurrence[] = [];
+  for (const occ of currentExtracted.categoryFindings) {
+    const key = `category:${occ.category}`;
+    if (consumedRunsByCategoryKey.get(key)?.has(current.runId)) {
+      dedupedCategoryKeys.add(key);
+      continue;
+    }
+    unconsumedCurrentCategoryFindings.push(occ);
+  }
+  for (const key of dedupedCategoryKeys) {
+    dedupedKeys.push(key);
+  }
+
+  const currentCategoriesPresent = new Set(unconsumedCurrentCategoryFindings.map((o) => o.category));
   const occurrencesByCategory = new Map<string, ExtractedOccurrence[]>();
 
   for (const prior of priorStates) {
@@ -334,7 +349,7 @@ export function detectCorrectionCandidates(
     }
   }
 
-  for (const occ of currentExtracted.categoryFindings) {
+  for (const occ of unconsumedCurrentCategoryFindings) {
     const list = occurrencesByCategory.get(occ.category) ?? [];
     list.push(occ);
     occurrencesByCategory.set(occ.category, list);
