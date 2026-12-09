@@ -31,7 +31,9 @@ Review rounds are tracked per PR: `check` takes the highest --rounds recorded fo
 round 3 a plain APPROVE no longer counts: `check` fails the review until an arbiter receipt is
 recorded on the current head. `record review --arbiter --rulings FILE` reads the
 arbiter's JSON reply, {"model": M, "findings": [{"id", "ruling": "in_scope"|"out_of_scope",
-"reason"}, ...]} with one entry per finding still open, refuses an arbiter whose family matches
+"reason"}, ...]} with one entry per finding still open (empty findings are accepted only to
+confirm an uncontested reviewer APPROVE on the current diff, never to clear a CHANGES veto),
+refuses an arbiter whose family matches
 the author's or any reviewer's on the PR, stores the rulings, and passes only when no finding is
 ruled in_scope (otherwise it records a CHANGES receipt and exits 1). A driven run passes --run-dir
 instead: the ceiling is then the review loop's hardCapRounds from the run's journal.jsonl, the run
@@ -954,8 +956,6 @@ def load_arbiter_rulings(src: str) -> tuple[str, list[Json], str | None]:
             die(f'finding {fid!r} has no reason; the arbiter must say why for every ruling')
         seen.add(fid)
         rulings.append({'id': fid, 'ruling': ruling, 'reason': reason})
-    if not rulings:
-        die('arbiter rulings must list at least one open finding; empty findings cannot clear a review veto')
     raw_fam = data.get('family')
     explicit_fam = raw_fam.strip() if isinstance(raw_fam, str) and raw_fam.strip() else None
     return data['model'], rulings, explicit_fam
@@ -1659,6 +1659,30 @@ def cmd_record(args: argparse.Namespace) -> int:
                         prev_arb = r.get('arbiter')
                         if isinstance(prev_arb, dict) and isinstance(prev_arb.get('in_scope'), list):
                             known_open.update(str(fid) for fid in prev_arb['in_scope'])
+                if not arbiter_rulings:
+                    top_prior_round = max(
+                        (r['rounds'] for r in prior if isinstance(r.get('rounds'), int)),
+                        default=0,
+                    )
+                    same_change = [
+                        r for r in prior
+                        if isinstance(r.get('diff_sha256'), str)
+                        and (r.get('head') == reviewed_head or (fp != '' and r.get('diff_sha256') == fp))
+                    ]
+                    latest_same = same_change[-1] if same_change else None
+                    has_uncontested_approve = (
+                        not known_open
+                        and latest_same is not None
+                        and latest_same.get('verdict') == 'APPROVE'
+                        and latest_same.get('arbiter') is None
+                        and latest_same.get('diff_sha256') == fp
+                        and isinstance(latest_same.get('rounds'), int)
+                        and latest_same['rounds'] >= top_prior_round
+                        and latest_same['rounds'] >= args.rounds
+                        and args.rounds >= top_prior_round
+                    )
+                    if not has_uncontested_approve:
+                        die('arbiter rulings must list at least one open finding; empty findings cannot clear a review veto')
                 missing_open = sorted(known_open - ruled_ids)
                 if missing_open:
                     die(f'arbiter rulings omitted open finding(s) previously ruled in scope on {reviewed_head[:12]}: '
@@ -3767,8 +3791,13 @@ def evaluate(repo: str, number: int, *, auto: bool = False, locked: bool = False
                     f'counts; have a third-family arbiter rule each open finding, then '
                     f'`gate record review --arbiter --rulings FILE ...` on {head[:12]}')
             elif arb is not None:
-                add('review', True, f'arbiter {arb.get("model")} ruled {len(arb.get("rulings") or [])} open finding(s) '
-                                    f'out of scope after {chosen["rounds"]} round(s) by {chosen["model"]}{carried}')
+                n_rulings = len(arb.get('rulings') or [])
+                if n_rulings == 0:
+                    add('review', True, f'arbiter {arb.get("model")} confirmed 0 open findings '
+                                        f'after {chosen["rounds"]} round(s) by {chosen["model"]}{carried}')
+                else:
+                    add('review', True, f'arbiter {arb.get("model")} ruled {n_rulings} open finding(s) '
+                                        f'out of scope after {chosen["rounds"]} round(s) by {chosen["model"]}{carried}')
             else:
                 add('review', True, f'approved by {chosen["model"]} in {chosen["rounds"]} round(s){carried}')
         elif any(r.get('head') == head for r in pr_reviews):
