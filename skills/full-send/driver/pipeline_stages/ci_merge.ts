@@ -684,7 +684,15 @@ export const ciMergeStage: PipelineStage = {
                 env,
               );
               const expectedReceiptKey = receiptScopeKey(currentHeadSha, currentReceiptBaseSha);
-              if (!forceRerecord && latestBeforeRecord.gateReceipts?.key === expectedReceiptKey) {
+              const existingReceipts = latestBeforeRecord.gateReceipts;
+              const latestGreenCiSeq = latestBeforeRecord.ciChecks
+                .filter((c) => c.headSha === currentHeadSha && c.prNumber === prRec.number && c.status === "green")
+                .at(-1)?.recordedSeq;
+              const receiptsCurrent =
+                existingReceipts !== undefined &&
+                existingReceipts.key === expectedReceiptKey &&
+                (latestGreenCiSeq === undefined || existingReceipts.recordedSeq > latestGreenCiSeq);
+              if (!forceRerecord && receiptsCurrent) {
                 return;
               }
               const { preflight } = await ensureMcp("merge");
