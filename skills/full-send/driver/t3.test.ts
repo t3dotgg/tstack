@@ -16,7 +16,7 @@ import {
   
   waitWithStallDetection,
 } from "./t3.ts";
-import { parseResolveModelsReply } from "./t3_port.ts";
+import { parseReportRouteHealthReply, parseResolveModelsReply, parseValidateAssignmentReply } from "./t3_port.ts";
 
 function makeFakeToken(sid: string, expMs: number): string {
   const payload = Buffer.from(JSON.stringify({ sid, exp: expMs, iat: Date.now() })).toString("base64url");
@@ -592,13 +592,22 @@ describe("full-send driver T3 client (offline)", () => {
           family: "google",
           options: [{ id: "thought_level", value: "medium" }],
           resolvedRoute: {
-            environmentId: "env-1",
-            providerInstanceId: "antigravity",
-            model: "gemini-4-neon",
-            accountPoolId: "default",
-            driverKind: "antigravity",
-            canonicalModel: "gemini-4-neon",
+            grant: { kind: "production" },
+            route: {
+              environmentId: "env-1",
+              providerInstanceId: "antigravity",
+              model: "gemini-4-neon",
+              accountPoolId: "default",
+              driverKind: "antigravity",
+              canonicalModel: "gemini-4-neon",
+              family: "google",
+              attestation: "attested",
+              access: ["read_only"],
+              structuredOutput: false,
+            },
             options: { thought_level: "medium" },
+            requestedAccess: "read_only",
+            requiresEvals: ["code-review"],
           },
           timeoutMs: 600_000,
           maxRounds: 3,
@@ -611,13 +620,22 @@ describe("full-send driver T3 client (offline)", () => {
           canonicalModel: "gpt-6.1-sol",
           family: "openai",
           resolvedRoute: {
-            environmentId: "env-1",
-            providerInstanceId: "codex",
-            model: "gpt-6.1-sol",
-            accountPoolId: "default",
-            driverKind: "codex",
-            canonicalModel: "gpt-6.1-sol",
+            grant: { kind: "production" },
+            route: {
+              environmentId: "env-1",
+              providerInstanceId: "codex",
+              model: "gpt-6.1-sol",
+              accountPoolId: "default",
+              driverKind: "codex",
+              canonicalModel: "gpt-6.1-sol",
+              family: "openai",
+              attestation: "attested",
+              access: ["read_only"],
+              structuredOutput: false,
+            },
             options: {},
+            requestedAccess: "read_only",
+            requiresEvals: ["code-review"],
           },
           timeoutMs: 300_000,
           maxRounds: 2,
@@ -658,5 +676,59 @@ describe("full-send driver T3 client (offline)", () => {
     expect(invalidReply.ok).toBe(false);
     expect(invalidReply.status).toBe("unsatisfiable");
     expect(invalidReply.reason).toBe("Slot builder requires unknown eval foo.");
+  });
+
+  test("parseValidateAssignmentReply and parseReportRouteHealthReply parse v19 shapes", () => {
+    expect(parseValidateAssignmentReply({ valid: true, violations: [] })).toEqual({
+      ok: true,
+      refusals: [],
+    });
+
+    const invalid = parseValidateAssignmentReply({
+      valid: false,
+      violations: [
+        "Slot reviewer: gemini-4-neon on antigravity is not a usable qualified route.",
+        "Constraint different_family between key_writer_a and key_writer_b does not hold.",
+      ],
+    });
+    expect(invalid.ok).toBe(false);
+    expect(invalid.violations).toHaveLength(2);
+    expect(invalid.refusals).toEqual([
+      {
+        slot: "reviewer",
+        code: "unavailable",
+        reason: "Slot reviewer: gemini-4-neon on antigravity is not a usable qualified route.",
+      },
+      {
+        slot: "key_writer_a",
+        code: "unavailable",
+        reason: "Constraint different_family between key_writer_a and key_writer_b does not hold.",
+      },
+      {
+        slot: "key_writer_b",
+        code: "unavailable",
+        reason: "Constraint different_family between key_writer_a and key_writer_b does not hold.",
+      },
+    ]);
+
+    const healthReply = parseReportRouteHealthReply({
+      key: "codex:gpt-6.2-sol:default",
+      canonicalModel: "gpt-6.2-sol",
+      health: {
+        tier: "tripped",
+        usable: false,
+        headroomPercent: null,
+        recoversAt: "2026-12-10T01:00:00.000Z",
+        quotaRecovery: true,
+        reason: "quota_exhausted",
+      },
+    });
+    expect(healthReply).toEqual({
+      ok: true,
+      key: "codex:gpt-6.2-sol:default",
+      canonicalModel: "gpt-6.2-sol",
+      tripped: true,
+      earliestResetAt: "2026-12-10T01:00:00.000Z",
+    });
   });
 });

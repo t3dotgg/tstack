@@ -101,6 +101,23 @@ describe("full-send lock file and preflight", () => {
           distinctFamilyEdges: [],
         }),
       ).rejects.toThrow(/Unknown arguments "mode", "distinctFamilyEdges"/u);
+
+      await expect(
+        client.callTool("t3_validate_assignment", {
+          snapshotId: "snap-1",
+          slots: [],
+          assignments: {},
+        }),
+      ).rejects.toThrow(/Unknown argument "snapshotId"/u);
+
+      await expect(
+        client.callTool("t3_report_route_health", {
+          slot: "reviewer",
+          provider: "antigravity",
+          model: "gemini-4-neon",
+          outcome: "rate_limited",
+        }),
+      ).rejects.toThrow(/Unknown arguments "slot", "provider", "outcome"/u);
     } finally {
       await client.close();
     }

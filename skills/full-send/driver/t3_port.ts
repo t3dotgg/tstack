@@ -12,6 +12,7 @@ import {
   DEFAULT_SOFT_CAP_MAX_MS,
   DEFAULT_SOFT_CAP_RATIO,
   GRAPH_SLOTS,
+  SLOT_EVAL_IDS,
   SLOT_SPECS,
   type SlotAccess,
   type SlotName,
@@ -262,19 +263,62 @@ export interface T3ResolveModelsReply {
   readonly errorCode?: string;
 }
 
-export interface T3ValidateAssignmentSlotInput {
-  readonly provider: string;
-  readonly model: string;
-  readonly canonicalModel?: string;
-  readonly family?: string;
-  readonly resolvedRoute?: ResolvedRouteValue;
-  readonly options?: ReadonlyArray<{ readonly id: string; readonly value: string | boolean }>;
+export type T3ModelRoutingHealthErrorClass =
+  | "quota_exhausted"
+  | "rate_limited"
+  | "auth_failed"
+  | "provider_error"
+  | "served_model_mismatch"
+  | "served_model_uncataloged";
+
+export type T3ModelRoutingHealthReport =
+  | {
+      readonly state: "measured";
+      readonly window5h: { readonly remainingPercent: number; readonly resetsAt: string | null };
+      readonly windowWeekly: { readonly remainingPercent: number; readonly resetsAt: string | null };
+    }
+  | {
+      readonly state: "tripped";
+      readonly errorClass: T3ModelRoutingHealthErrorClass;
+      readonly until: string | null;
+      readonly uncatalogedRawModelId?: string;
+      readonly reason: string;
+    }
+  | {
+      readonly state: "unknown";
+    };
+
+export interface T3ModelRoutingResolvedRouteAdmission {
+  readonly grant: { readonly kind: "production" };
+  readonly route: {
+    readonly environmentId: string;
+    readonly providerInstanceId: string;
+    readonly model: string;
+    readonly accountPoolId: string;
+    readonly driverKind: string;
+    readonly canonicalModel: string;
+    readonly family: string;
+    readonly attestation: "attested" | "unattested";
+    readonly access: ReadonlyArray<SlotAccess>;
+    readonly structuredOutput: boolean;
+  };
+  readonly options: Readonly<Record<string, string | boolean>>;
+  readonly requestedAccess: SlotAccess;
+  readonly requiresEvals: ReadonlyArray<string>;
+  readonly policyDigest?: string;
+}
+
+export interface T3ValidateAssignmentEntry {
+  readonly slot: SlotName;
+  readonly candidate: T3ModelRoutingCandidateRef;
 }
 
 export interface T3ValidateAssignmentRequest {
-  readonly snapshotId?: string;
-  readonly assignments: Readonly<Partial<Record<SlotName, T3ValidateAssignmentSlotInput>>>;
-  readonly slots?: ReadonlyArray<SlotName>;
+  readonly environmentId?: string;
+  readonly slots: ReadonlyArray<T3ResolveSlotRequest>;
+  readonly constraints?: ReadonlyArray<T3ResolveConstraint>;
+  readonly historicalFamilies?: ReadonlyArray<string>;
+  readonly assignments: ReadonlyArray<T3ValidateAssignmentEntry>;
 }
 
 export interface T3AssignmentRefusal {
@@ -288,23 +332,23 @@ export interface T3ValidateAssignmentReply {
   readonly ok: boolean;
   readonly snapshotId?: string;
   readonly refusals: ReadonlyArray<T3AssignmentRefusal>;
+  readonly violations?: ReadonlyArray<string>;
   readonly earliestResetAt?: string;
 }
 
 export interface T3ReportRouteHealthRequest {
-  readonly slot?: SlotName;
-  readonly provider?: string;
-  readonly model?: string;
-  readonly canonicalModel?: string;
-  readonly resolvedRoute?: ResolvedRouteValue;
-  readonly outcome: RouteHealthOutcome;
-  readonly error?: string;
-  readonly resetAt?: string;
-  readonly observedModel?: string;
+  readonly environmentId?: string;
+  readonly providerInstanceId: string;
+  readonly model: string;
+  readonly accountPoolId: string;
+  readonly driverKind: string;
+  readonly report: T3ModelRoutingHealthReport;
 }
 
 export interface T3ReportRouteHealthReply {
   readonly ok: boolean;
+  readonly key?: string;
+  readonly canonicalModel?: string;
   readonly tripped?: boolean;
   readonly earliestResetAt?: string;
 }
@@ -786,11 +830,6 @@ function parseRoleAssignmentV2(slot: SlotName, raw: unknown): RoleLockConfigV2 |
     readTrimmed(candidate?.canonicalModel) ??
     (provider && model ? `${provider}/${model}` : undefined);
   const family = readTrimmed(raw.family) ?? readTrimmed(candidate?.family);
-  const resolvedRoute =
-    parseResolvedRouteValue(raw.resolvedRoute) ??
-    (candidate !== undefined ? parseResolvedRouteValue(candidate) : undefined);
-  if (!provider || !model || !canonicalModel || !family || resolvedRoute === undefined) return undefined;
-
   const options: Array<{ readonly id: string; readonly value: string | boolean }> = [];
   const rawOptions = raw.options ?? candidate?.options;
   if (Array.isArray(rawOptions)) {
@@ -809,6 +848,38 @@ function parseRoleAssignmentV2(slot: SlotName, raw: unknown): RoleLockConfigV2 |
       }
     }
   }
+
+  let resolvedRoute = parseResolvedRouteValue(raw.resolvedRoute);
+  if (resolvedRoute === undefined && candidate !== undefined && provider && model && canonicalModel && family) {
+    const slotReq = SLOT_SPECS[slot].requiresEvals[0];
+    const attestationRaw = readTrimmed(raw.attestation);
+    const attestation: "attested" | "unattested" =
+      attestationRaw === "unattested" ? "unattested" : "attested";
+    const optionsRecord: Record<string, string | boolean> = {};
+    for (const opt of options) {
+      optionsRecord[opt.id] = opt.value;
+    }
+    const admission: T3ModelRoutingResolvedRouteAdmission = {
+      grant: { kind: "production" },
+      route: {
+        environmentId: readTrimmed(candidate.environmentId) ?? "local",
+        providerInstanceId: readTrimmed(candidate.providerInstanceId) ?? provider,
+        model: readTrimmed(candidate.model) ?? model,
+        accountPoolId: readTrimmed(candidate.accountPoolId) ?? "default",
+        driverKind: readTrimmed(candidate.driverKind) ?? provider,
+        canonicalModel: readTrimmed(candidate.canonicalModel) ?? canonicalModel,
+        family,
+        attestation,
+        access: [slotReq.access],
+        structuredOutput: false,
+      },
+      options: optionsRecord,
+      requestedAccess: slotReq.access,
+      requiresEvals: [...SLOT_EVAL_IDS[slot]],
+    };
+    resolvedRoute = admission as unknown as ResolvedRouteValue;
+  }
+  if (!provider || !model || !canonicalModel || !family || resolvedRoute === undefined) return undefined;
   const auxiliaryModels = Array.isArray(raw.auxiliaryModels)
     ? raw.auxiliaryModels
         .filter((m): m is string => typeof m === "string" && m.trim().length > 0)
@@ -911,6 +982,35 @@ export function parseResolveModelsReply(raw: unknown): T3ResolveModelsReply {
   });
 }
 
+function inferViolationRefusalCode(violation: string): string {
+  const lower = violation.toLowerCase();
+  if (/\bbanned\b/u.test(lower)) return "banned";
+  if (/\bexhausted\b/u.test(lower)) return "exhausted";
+  if (/\btripped\b/u.test(lower)) return "tripped";
+  if (/\bunattested\b/u.test(lower)) return "unattested";
+  if (/\beval_version_stale\b/u.test(lower)) return "eval_version_stale";
+  if (/\bharness_profile_drift\b/u.test(lower)) return "harness_profile_drift";
+  if (/\bsnapshot_drift\b/u.test(lower)) return "snapshot_drift";
+  return "unavailable";
+}
+
+function extractViolationSlots(violation: string): ReadonlyArray<SlotName> {
+  const found: SlotName[] = [];
+  const pushIfValid = (candidate: string | undefined): void => {
+    if (candidate && VALID_SLOT_SET.has(candidate) && !found.includes(candidate as SlotName)) {
+      found.push(candidate as SlotName);
+    }
+  };
+  const slotMatch = /\bSlot\s+([a-z0-9_]+)\b/iu.exec(violation);
+  if (slotMatch) pushIfValid(slotMatch[1]);
+  const constraintMatch = /\bbetween\s+([a-z0-9_]+)\s+and\s+([a-z0-9_]+)\b/iu.exec(violation);
+  if (constraintMatch) {
+    pushIfValid(constraintMatch[1]);
+    pushIfValid(constraintMatch[2]);
+  }
+  return found;
+}
+
 export function parseValidateAssignmentReply(raw: unknown): T3ValidateAssignmentReply {
   if (!isRecord(raw)) {
     throw new Error("t3_validate_assignment returned a non-object response.");
@@ -932,22 +1032,45 @@ export function parseValidateAssignmentReply(raw: unknown): T3ValidateAssignment
       );
     }
   }
+  const violations: string[] = Array.isArray(raw.violations)
+    ? raw.violations.filter((v): v is string => typeof v === "string" && v.trim().length > 0).map((v) => v.trim())
+    : [];
+  if (refusals.length === 0 && violations.length > 0) {
+    for (const violation of violations) {
+      const code = inferViolationRefusalCode(violation);
+      for (const slot of extractViolationSlots(violation)) {
+        refusals.push({ slot, code, reason: violation });
+      }
+    }
+  }
   const explicitOk = readBool(raw.ok) ?? readBool(raw.valid);
-  const ok = explicitOk !== undefined ? explicitOk && refusals.length === 0 : refusals.length === 0;
+  const ok =
+    explicitOk !== undefined
+      ? explicitOk && refusals.length === 0 && violations.length === 0
+      : refusals.length === 0 && violations.length === 0;
   return omitUndefined({
     ok,
     snapshotId: readTrimmed(raw.snapshotId),
     refusals,
+    violations: violations.length > 0 ? violations : undefined,
     earliestResetAt: readTrimmed(raw.earliestResetAt),
   });
 }
 
 export function parseReportRouteHealthReply(raw: unknown): T3ReportRouteHealthReply {
   if (!isRecord(raw)) return { ok: true };
+  const health = isRecord(raw.health) ? raw.health : undefined;
+  const healthTier = readTrimmed(health?.tier);
+  const tripped =
+    readBool(raw.tripped) ??
+    (healthTier !== undefined ? healthTier === "tripped" || health?.usable === false : undefined);
+  const earliestResetAt = readTrimmed(raw.earliestResetAt) ?? readTrimmed(health?.recoversAt);
   return omitUndefined({
     ok: readBool(raw.ok) ?? true,
-    tripped: readBool(raw.tripped),
-    earliestResetAt: readTrimmed(raw.earliestResetAt),
+    key: readTrimmed(raw.key),
+    canonicalModel: readTrimmed(raw.canonicalModel),
+    tripped,
+    earliestResetAt,
   });
 }
 

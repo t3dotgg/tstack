@@ -347,6 +347,152 @@ export function makeFakeBearerToken(sid: string, expMs: number): string {
   return `${payload}.fake_signature`;
 }
 
+const VALID_HEALTH_ERROR_CLASSES = new Set([
+  "quota_exhausted",
+  "rate_limited",
+  "auth_failed",
+  "provider_error",
+  "served_model_mismatch",
+  "served_model_uncataloged",
+]);
+
+function isValidModelRoutingCandidateRef(raw: unknown): boolean {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return false;
+  const cand = raw as Record<string, unknown>;
+  if (
+    typeof cand.environmentId !== "string" ||
+    cand.environmentId.length === 0 ||
+    typeof cand.providerInstanceId !== "string" ||
+    cand.providerInstanceId.length === 0 ||
+    typeof cand.model !== "string" ||
+    cand.model.length === 0 ||
+    typeof cand.accountPoolId !== "string" ||
+    cand.accountPoolId.length === 0 ||
+    typeof cand.driverKind !== "string" ||
+    cand.driverKind.length === 0 ||
+    typeof cand.canonicalModel !== "string" ||
+    cand.canonicalModel.length === 0 ||
+    typeof cand.options !== "object" ||
+    cand.options === null ||
+    Array.isArray(cand.options)
+  ) {
+    return false;
+  }
+  for (const val of Object.values(cand.options as Record<string, unknown>)) {
+    if (typeof val !== "string" && typeof val !== "boolean") return false;
+  }
+  return true;
+}
+
+function validateModelRoutingBaseArgs(toolName: string, args: Record<string, unknown>): string | null {
+  if (!Array.isArray(args.slots) || args.slots.length === 0) {
+    return `Invalid parameters for tool '${toolName}': 'slots' must be a non-empty array.`;
+  }
+  const slotNames = new Set<string>();
+  for (const rawSlot of args.slots) {
+    if (typeof rawSlot !== "object" || rawSlot === null || Array.isArray(rawSlot)) {
+      return `Invalid parameters for tool '${toolName}': each slot entry must be an object.`;
+    }
+    const s = rawSlot as Record<string, unknown>;
+    if (
+      typeof s.slot !== "string" ||
+      s.slot.length === 0 ||
+      (s.access !== "read_only" && s.access !== "worktree_write") ||
+      typeof s.structuredOutput !== "boolean" ||
+      (s.weight !== "heavy" && s.weight !== "normal" && s.weight !== "conditional") ||
+      !Array.isArray(s.requiresEvals) ||
+      s.requiresEvals.length === 0 ||
+      s.requiresEvals.some((e) => typeof e !== "string" || e.length === 0)
+    ) {
+      return `Invalid parameters for tool '${toolName}': slot '${String(s.slot ?? "")}' must provide slot, access, structuredOutput, weight, and non-empty string[] requiresEvals.`;
+    }
+    slotNames.add(s.slot);
+    if (s.pinned !== undefined) {
+      const pin = s.pinned as Record<string, unknown>;
+      if (
+        typeof pin !== "object" ||
+        pin === null ||
+        Array.isArray(pin) ||
+        (pin.state !== "finished" && pin.state !== "in_flight") ||
+        typeof pin.family !== "string" ||
+        pin.family.length === 0 ||
+        !isValidModelRoutingCandidateRef(pin.candidate)
+      ) {
+        return `Invalid parameters for tool '${toolName}': slot '${s.slot}' has malformed pinned entry.`;
+      }
+    }
+  }
+  if (args.constraints !== undefined) {
+    if (
+      !Array.isArray(args.constraints) ||
+      args.constraints.some((c) => {
+        if (typeof c !== "object" || c === null || Array.isArray(c)) return true;
+        const rec = c as Record<string, unknown>;
+        return (
+          !Array.isArray(rec.slots) ||
+          rec.slots.length !== 2 ||
+          typeof rec.slots[0] !== "string" ||
+          typeof rec.slots[1] !== "string" ||
+          (rec.kind !== "different_family" && rec.kind !== "same_family")
+        );
+      })
+    ) {
+      return `Invalid parameters for tool '${toolName}': 'constraints' must be an array of { slots: [string, string], kind: 'different_family' | 'same_family' }.`;
+    }
+  }
+  if (
+    args.historicalFamilies !== undefined &&
+    (!Array.isArray(args.historicalFamilies) ||
+      args.historicalFamilies.some((f) => typeof f !== "string" || f.length === 0))
+  ) {
+    return `Invalid parameters for tool '${toolName}': 'historicalFamilies' must be an array of non-empty strings.`;
+  }
+  return null;
+}
+
+function validateModelRoutingHealthReport(raw: unknown): string | null {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return "'report' must be an object.";
+  }
+  const report = raw as Record<string, unknown>;
+  if (report.state === "unknown") return null;
+  if (report.state === "tripped") {
+    if (typeof report.errorClass !== "string" || !VALID_HEALTH_ERROR_CLASSES.has(report.errorClass)) {
+      return `'report.errorClass' must be a valid ModelRoutingHealthErrorClass, got '${String(report.errorClass ?? "")}'.`;
+    }
+    if (report.until !== null && (typeof report.until !== "string" || report.until.length === 0)) {
+      return "'report.until' must be null or an ISO-8601 datetime string.";
+    }
+    if (typeof report.reason !== "string") {
+      return "'report.reason' must be a string.";
+    }
+    if (
+      report.uncatalogedRawModelId !== undefined &&
+      (typeof report.uncatalogedRawModelId !== "string" || report.uncatalogedRawModelId.length === 0)
+    ) {
+      return "'report.uncatalogedRawModelId' must be a non-empty string when provided.";
+    }
+    return null;
+  }
+  if (report.state === "measured") {
+    for (const wKey of ["window5h", "windowWeekly"] as const) {
+      const w = report[wKey];
+      if (typeof w !== "object" || w === null || Array.isArray(w)) {
+        return `'report.${wKey}' must be an object.`;
+      }
+      const rec = w as Record<string, unknown>;
+      if (typeof rec.remainingPercent !== "number" || rec.remainingPercent < 0 || rec.remainingPercent > 100) {
+        return `'report.${wKey}.remainingPercent' must be a number in [0, 100].`;
+      }
+      if (rec.resetsAt !== null && typeof rec.resetsAt !== "string") {
+        return `'report.${wKey}.resetsAt' must be null or a string.`;
+      }
+    }
+    return null;
+  }
+  return `'report.state' must be 'measured', 'tripped', or 'unknown'.`;
+}
+
 export interface FakeT3Server {
   readonly origin: string;
   readonly mcpUrl: string;
@@ -1489,84 +1635,8 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
               `Invalid parameters for tool 't3_resolve_models': Unknown arguments ${unknownKeys.map((k) => `"${k}"`).join(", ")}. Accepted arguments: environmentId, slots, constraints, historicalFamilies.`,
             );
           }
-          if (!Array.isArray(args.slots) || args.slots.length === 0) {
-            return toolErr("Invalid parameters for tool 't3_resolve_models': 'slots' must be a non-empty array.");
-          }
-          for (const rawSlot of args.slots) {
-            if (typeof rawSlot !== "object" || rawSlot === null || Array.isArray(rawSlot)) {
-              return toolErr("Invalid parameters for tool 't3_resolve_models': each slot entry must be an object.");
-            }
-            const s = rawSlot as Record<string, unknown>;
-            if (
-              typeof s.slot !== "string" ||
-              s.slot.length === 0 ||
-              (s.access !== "read_only" && s.access !== "worktree_write") ||
-              typeof s.structuredOutput !== "boolean" ||
-              (s.weight !== "heavy" && s.weight !== "normal" && s.weight !== "conditional") ||
-              !Array.isArray(s.requiresEvals) ||
-              s.requiresEvals.length === 0 ||
-              s.requiresEvals.some((e) => typeof e !== "string" || e.length === 0)
-            ) {
-              return toolErr(
-                `Invalid parameters for tool 't3_resolve_models': slot '${String(s.slot ?? "")}' must provide slot, access, structuredOutput, weight, and non-empty string[] requiresEvals.`,
-              );
-            }
-            if (s.pinned !== undefined) {
-              const pin = s.pinned as Record<string, unknown>;
-              const cand =
-                typeof pin === "object" && pin !== null && typeof pin.candidate === "object" && pin.candidate !== null
-                  ? (pin.candidate as Record<string, unknown>)
-                  : null;
-              if (
-                !cand ||
-                (pin.state !== "finished" && pin.state !== "in_flight") ||
-                typeof pin.family !== "string" ||
-                pin.family.length === 0 ||
-                typeof cand.environmentId !== "string" ||
-                typeof cand.providerInstanceId !== "string" ||
-                typeof cand.model !== "string" ||
-                typeof cand.accountPoolId !== "string" ||
-                typeof cand.driverKind !== "string" ||
-                typeof cand.canonicalModel !== "string" ||
-                typeof cand.options !== "object" ||
-                cand.options === null ||
-                Array.isArray(cand.options)
-              ) {
-                return toolErr(
-                  `Invalid parameters for tool 't3_resolve_models': slot '${s.slot}' has malformed pinned entry.`,
-                );
-              }
-            }
-          }
-          if (args.constraints !== undefined) {
-            if (
-              !Array.isArray(args.constraints) ||
-              args.constraints.some((c) => {
-                if (typeof c !== "object" || c === null || Array.isArray(c)) return true;
-                const rec = c as Record<string, unknown>;
-                return (
-                  !Array.isArray(rec.slots) ||
-                  rec.slots.length !== 2 ||
-                  typeof rec.slots[0] !== "string" ||
-                  typeof rec.slots[1] !== "string" ||
-                  (rec.kind !== "different_family" && rec.kind !== "same_family")
-                );
-              })
-            ) {
-              return toolErr(
-                "Invalid parameters for tool 't3_resolve_models': 'constraints' must be an array of { slots: [string, string], kind: 'different_family' | 'same_family' }.",
-              );
-            }
-          }
-          if (
-            args.historicalFamilies !== undefined &&
-            (!Array.isArray(args.historicalFamilies) ||
-              args.historicalFamilies.some((f) => typeof f !== "string" || f.length === 0))
-          ) {
-            return toolErr(
-              "Invalid parameters for tool 't3_resolve_models': 'historicalFamilies' must be an array of non-empty strings.",
-            );
-          }
+          const validationError = validateModelRoutingBaseArgs("t3_resolve_models", args);
+          if (validationError) return toolErr(validationError);
           if (opts.resolveModelsHandler) {
             return ok(structuredClone(opts.resolveModelsHandler(args)));
           }
@@ -1629,17 +1699,76 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
         }
 
         case "t3_validate_assignment": {
+          const acceptedKeys = new Set(["environmentId", "slots", "constraints", "historicalFamilies", "assignments"]);
+          const unknownKeys = Object.keys(args).filter((k) => !acceptedKeys.has(k));
+          if (unknownKeys.length > 0) {
+            return toolErr(
+              `Invalid parameters for tool 't3_validate_assignment': Unknown ${unknownKeys.length === 1 ? "argument" : "arguments"} ${unknownKeys.map((k) => `"${k}"`).join(", ")}. Accepted arguments: environmentId, slots, constraints, historicalFamilies, assignments.`,
+            );
+          }
+          const baseErr = validateModelRoutingBaseArgs("t3_validate_assignment", args);
+          if (baseErr) return toolErr(baseErr);
+          if (!Array.isArray(args.assignments)) {
+            return toolErr("Invalid parameters for tool 't3_validate_assignment': 'assignments' must be an array.");
+          }
+          for (const entry of args.assignments) {
+            if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+              return toolErr("Invalid parameters for tool 't3_validate_assignment': each assignment must be an object.");
+            }
+            const rec = entry as Record<string, unknown>;
+            if (typeof rec.slot !== "string" || rec.slot.length === 0 || !isValidModelRoutingCandidateRef(rec.candidate)) {
+              return toolErr(
+                `Invalid parameters for tool 't3_validate_assignment': assignment for slot '${String(rec.slot ?? "")}' must provide non-empty slot and valid candidate.`,
+              );
+            }
+          }
           if (opts.validateAssignmentHandler) {
             return ok(structuredClone(opts.validateAssignmentHandler(args)));
           }
-          return ok({ ok: true, refusals: [] });
+          return ok({ valid: true, violations: [] });
         }
 
         case "t3_report_route_health": {
+          const acceptedKeys = new Set([
+            "environmentId",
+            "providerInstanceId",
+            "model",
+            "accountPoolId",
+            "driverKind",
+            "report",
+          ]);
+          const unknownKeys = Object.keys(args).filter((k) => !acceptedKeys.has(k));
+          if (unknownKeys.length > 0) {
+            return toolErr(
+              `Invalid parameters for tool 't3_report_route_health': Unknown ${unknownKeys.length === 1 ? "argument" : "arguments"} ${unknownKeys.map((k) => `"${k}"`).join(", ")}. Accepted arguments: environmentId, providerInstanceId, model, accountPoolId, driverKind, report.`,
+            );
+          }
+          for (const key of ["providerInstanceId", "model", "accountPoolId", "driverKind"] as const) {
+            if (typeof args[key] !== "string" || (args[key] as string).length === 0) {
+              return toolErr(`Invalid parameters for tool 't3_report_route_health': '${key}' must be a non-empty string.`);
+            }
+          }
+          const reportErr = validateModelRoutingHealthReport(args.report);
+          if (reportErr) {
+            return toolErr(`Invalid parameters for tool 't3_report_route_health': ${reportErr}`);
+          }
           if (opts.reportRouteHealthHandler) {
             return ok(structuredClone(opts.reportRouteHealthHandler(args)));
           }
-          return ok({ ok: true });
+          const report = args.report as Record<string, unknown>;
+          const isTripped = report.state === "tripped";
+          return ok({
+            key: `${String(args.providerInstanceId)}:${String(args.model)}:${String(args.accountPoolId)}`,
+            canonicalModel: String(args.model),
+            health: {
+              tier: isTripped ? "tripped" : "unknown",
+              usable: !isTripped,
+              headroomPercent: null,
+              recoversAt: isTripped && typeof report.until === "string" ? report.until : null,
+              quotaRecovery: isTripped && report.errorClass === "quota_exhausted",
+              ...(isTripped && typeof report.reason === "string" ? { reason: report.reason } : {}),
+            },
+          });
         }
 
         case "t3_project_delete": {

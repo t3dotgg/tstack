@@ -359,8 +359,23 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
         };
       },
       reportRouteHealthHandler: (args) => {
-        healthOutcomes.push(String(args.outcome ?? ""));
-        return { ok: true, tripped: true };
+        expect("slot" in args).toBe(false);
+        expect("provider" in args).toBe(false);
+        expect("outcome" in args).toBe(false);
+        const report = args.report as { state?: string; errorClass?: string } | undefined;
+        expect(report?.state).toBe("tripped");
+        healthOutcomes.push(String(report?.errorClass ?? ""));
+        return {
+          key: `${String(args.providerInstanceId)}:${String(args.model)}:${String(args.accountPoolId)}`,
+          canonicalModel: String(args.model),
+          health: {
+            tier: "tripped",
+            usable: false,
+            headroomPercent: null,
+            recoversAt: null,
+            quotaRecovery: false,
+          },
+        };
       },
       executedModelForThread: (args) => {
         const ms = args.modelSelection as { model?: string } | undefined;
@@ -2876,15 +2891,18 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
     const fake = startFakeT3Server({
       capabilities: makeOpaqueCapabilities(), // Notice retired-model-v0 is NOT in capabilities!
       validateAssignmentHandler: (args) => {
-        const slots = Array.isArray(args.slots) ? (args.slots as string[]) : [];
+        expect("snapshotId" in args).toBe(false);
+        const slots = Array.isArray(args.slots)
+          ? (args.slots as Array<{ slot?: string }>).map((s) => String(s.slot ?? ""))
+          : [];
         validatedSlotsCalls.push(slots);
         if (slots.includes("reviewer")) {
           return {
-            ok: false,
-            refusals: [{ slot: "reviewer", code: "banned", reason: "Model banned" }],
+            valid: false,
+            violations: ["Slot reviewer: model is banned."],
           };
         }
-        return { ok: true, refusals: [] };
+        return { valid: true, violations: [] };
       },
       resolveModelsHandler: () => ({
         ok: true,

@@ -13,6 +13,9 @@ import {
   type RouteHealthOutcome,
   type T3AssignmentRefusal,
   type T3ModelRoutingCandidateRef,
+  type T3ModelRoutingHealthErrorClass,
+  type T3ModelRoutingHealthReport,
+  type T3ModelRoutingResolvedRouteAdmission,
   type T3ModelRoutingRouteId,
   type T3ReportRouteHealthReply,
   type T3ReportRouteHealthRequest,
@@ -24,9 +27,9 @@ import {
   type T3ThreadInterruptReply,
   type T3ThreadLaunchReply,
   type T3ThreadWaitReply,
+  type T3ValidateAssignmentEntry,
   type T3ValidateAssignmentReply,
   type T3ValidateAssignmentRequest,
-  type T3ValidateAssignmentSlotInput,
 } from "./t3_port.ts";
 import type { ResolvedRouteValue } from "./lock.ts";
 
@@ -37,6 +40,9 @@ export {
   type RouteHealthOutcome,
   type T3AssignmentRefusal,
   type T3ModelRoutingCandidateRef,
+  type T3ModelRoutingHealthErrorClass,
+  type T3ModelRoutingHealthReport,
+  type T3ModelRoutingResolvedRouteAdmission,
   type T3ModelRoutingRouteId,
   type T3ReportRouteHealthReply,
   type T3ReportRouteHealthRequest,
@@ -45,9 +51,9 @@ export {
   type T3ResolveModelsReply,
   type T3ResolveModelsRequest,
   type T3ResolveSlotRequest,
+  type T3ValidateAssignmentEntry,
   type T3ValidateAssignmentReply,
   type T3ValidateAssignmentRequest,
-  type T3ValidateAssignmentSlotInput,
 };
 
 export type McpAccessLevel = "read-only" | "approval-required" | "auto-accept-edits" | "auto" | "full-access";

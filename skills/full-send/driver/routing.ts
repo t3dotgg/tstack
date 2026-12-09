@@ -52,10 +52,12 @@ import {
   resolveModels,
   type RouteErrorClass,
   type T3ModelRoutingCandidateRef,
+  type T3ModelRoutingHealthErrorClass,
+  type T3ReportRouteHealthRequest,
   type T3ResolveConstraint,
   type T3ResolveModelsPin,
   type T3ResolveSlotRequest,
-  type T3ValidateAssignmentSlotInput,
+  type T3ValidateAssignmentEntry,
   validateAssignment,
 } from "./t3.ts";
 import { createT3Port } from "./t3_port.ts";
@@ -81,9 +83,11 @@ export function isReplaceableRefusalCode(code: string): boolean {
 }
 
 export function buildResolveSlotRequests(opts?: {
+  readonly slots?: ReadonlyArray<SlotName>;
   readonly pinned?: Readonly<Partial<Record<SlotName, T3ResolveModelsPin>>>;
 }): ReadonlyArray<T3ResolveSlotRequest> {
-  return GRAPH_SLOTS.map((slot) => {
+  const targetSlots = opts?.slots ?? GRAPH_SLOTS;
+  return targetSlots.map((slot) => {
     const req = SLOT_SPECS[slot].requiresEvals[0];
     const pin = opts?.pinned?.[slot];
     return omitUndefined({
@@ -97,8 +101,13 @@ export function buildResolveSlotRequests(opts?: {
   });
 }
 
-export function buildResolveConstraints(): ReadonlyArray<T3ResolveConstraint> {
-  return DISTINCT_FAMILY_EDGES.map((e) => ({
+export function buildResolveConstraints(
+  slots?: ReadonlyArray<SlotName>,
+): ReadonlyArray<T3ResolveConstraint> {
+  const slotSet = slots ? new Set<SlotName>(slots) : undefined;
+  return DISTINCT_FAMILY_EDGES.filter(
+    (e) => !slotSet || (slotSet.has(e.left) && slotSet.has(e.right)),
+  ).map((e) => ({
     slots: [e.left, e.right] as const,
     kind: "different_family" as const,
   }));
@@ -350,18 +359,6 @@ export async function resolveInitialEpoch0Lock(client: McpToolCaller): Promise<{
   };
 }
 
-function toValidationInput(role: RoleLockConfig): T3ValidateAssignmentSlotInput {
-  const v2 = "canonicalModel" in role ? role : undefined;
-  return omitUndefined({
-    provider: role.provider,
-    model: role.model,
-    canonicalModel: v2?.canonicalModel,
-    family: role.family,
-    resolvedRoute: v2?.resolvedRoute,
-    options: role.options,
-  });
-}
-
 function optionsArrayToRecord(
   options?: ReadonlyArray<{ readonly id: string; readonly value: string | boolean }>,
 ): Record<string, string | boolean> {
@@ -373,12 +370,26 @@ function optionsArrayToRecord(
   return out;
 }
 
-function toCandidateRef(role: RoleLockConfig): T3ModelRoutingCandidateRef {
+function readExplicitEnvironmentId(role: RoleLockConfig): string | undefined {
   const v2 = "canonicalModel" in role ? role : undefined;
   const routeObj = v2 && isRecord(v2.resolvedRoute) ? v2.resolvedRoute : undefined;
+  const innerRoute = routeObj && isRecord(routeObj.route) ? routeObj.route : routeObj;
+  const raw = innerRoute?.environmentId;
+  return typeof raw === "string" && raw.trim().length > 0 ? raw.trim() : undefined;
+}
+
+export function toCandidateRef(role: RoleLockConfig): T3ModelRoutingCandidateRef {
+  const v2 = "canonicalModel" in role ? role : undefined;
+  const routeObj = v2 && isRecord(v2.resolvedRoute) ? v2.resolvedRoute : undefined;
+  const innerRoute = routeObj && isRecord(routeObj.route) ? routeObj.route : routeObj;
   const readStr = (v: unknown): string | undefined =>
     typeof v === "string" && v.trim().length > 0 ? v.trim() : undefined;
-  const rawOptions = routeObj && isRecord(routeObj.options) ? routeObj.options : undefined;
+  const rawOptions =
+    routeObj && isRecord(routeObj.options)
+      ? routeObj.options
+      : innerRoute && isRecord(innerRoute.options)
+        ? innerRoute.options
+        : undefined;
   const options: Record<string, string | boolean> = {};
   if (rawOptions) {
     for (const [k, v] of Object.entries(rawOptions)) {
@@ -390,14 +401,72 @@ function toCandidateRef(role: RoleLockConfig): T3ModelRoutingCandidateRef {
     Object.assign(options, optionsArrayToRecord(role.options));
   }
   return {
-    environmentId: readStr(routeObj?.environmentId) ?? "local",
-    providerInstanceId: readStr(routeObj?.providerInstanceId) ?? role.provider,
-    model: readStr(routeObj?.model) ?? role.model,
-    accountPoolId: readStr(routeObj?.accountPoolId) ?? "default",
-    driverKind: readStr(routeObj?.driverKind) ?? role.provider,
-    canonicalModel: readStr(routeObj?.canonicalModel) ?? v2?.canonicalModel ?? role.model,
+    environmentId: readStr(innerRoute?.environmentId) ?? "local",
+    providerInstanceId: readStr(innerRoute?.providerInstanceId) ?? role.provider,
+    model: readStr(innerRoute?.model) ?? role.model,
+    accountPoolId: readStr(innerRoute?.accountPoolId) ?? "default",
+    driverKind: readStr(innerRoute?.driverKind) ?? role.provider,
+    canonicalModel: readStr(innerRoute?.canonicalModel) ?? v2?.canonicalModel ?? role.model,
     options,
   };
+}
+
+function toRouteHealthErrorClass(errorClass: RouteErrorClass): T3ModelRoutingHealthErrorClass {
+  switch (errorClass) {
+    case "transient_rate_limit":
+      return "rate_limited";
+    case "quota_exhausted":
+      return "quota_exhausted";
+    case "model_unavailable":
+      return "provider_error";
+    case "auth_error":
+      return "auth_failed";
+    case "served_model_mismatch":
+      return "served_model_mismatch";
+    case "served_model_uncataloged":
+      return "served_model_uncataloged";
+  }
+}
+
+function normalizeStrictIsoOrNull(raw?: string): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const parsed = Date.parse(trimmed);
+  if (!Number.isFinite(parsed)) return null;
+  return new Date(parsed).toISOString();
+}
+
+export function buildReportRouteHealthRequest(
+  role: RoleLockConfig,
+  detail: {
+    readonly errorClass: RouteErrorClass;
+    readonly reason: string;
+    readonly resetAt?: string;
+    readonly observedModel?: string;
+  },
+): T3ReportRouteHealthRequest {
+  const candidate = toCandidateRef(role);
+  const explicitEnvId = readExplicitEnvironmentId(role);
+  const v19ErrorClass = toRouteHealthErrorClass(detail.errorClass);
+  const uncatalogedRawModelId =
+    v19ErrorClass === "served_model_uncataloged" && detail.observedModel?.trim()
+      ? detail.observedModel.trim()
+      : undefined;
+  return omitUndefined({
+    ...(explicitEnvId && explicitEnvId !== "local" ? { environmentId: explicitEnvId } : {}),
+    providerInstanceId: candidate.providerInstanceId,
+    model: candidate.model,
+    accountPoolId: candidate.accountPoolId,
+    driverKind: candidate.driverKind,
+    report: omitUndefined({
+      state: "tripped" as const,
+      errorClass: v19ErrorClass,
+      until: normalizeStrictIsoOrNull(detail.resetAt),
+      uncatalogedRawModelId,
+      reason: detail.reason,
+    }),
+  });
 }
 
 function toPinInput(role: RoleLockConfig, pinReason: string): T3ResolveModelsPin {
@@ -455,10 +524,13 @@ async function validateAndReassignSlotsInQueue(params: ValidateAndReassignParams
   const currentEpoch = state?.routing?.currentEpoch ?? 0;
   const snapshotId = state?.routing?.snapshotId || params.baseLock.snapshotId;
 
-  const assignmentsInput: Partial<Record<SlotName, T3ValidateAssignmentSlotInput>> = {};
+  const historicalFamilies = state ? allHistoricalFamilies(state) : {};
+  const flatHistoricalFamilies = flattenHistoricalFamilies(historicalFamilies);
+
+  const assignmentsInput: T3ValidateAssignmentEntry[] = [];
   for (const slot of params.slots) {
     const role = state ? effectiveAssignment(state, slot, params.baseLock) : params.baseLock.roles[slot];
-    if (role) assignmentsInput[slot] = toValidationInput(role);
+    if (role) assignmentsInput.push({ slot, candidate: toCandidateRef(role) });
   }
 
   let needsResolve = Boolean(params.forceReassignReason);
@@ -466,9 +538,11 @@ async function validateAndReassignSlotsInQueue(params: ValidateAndReassignParams
   const refusedSlots = new Set<SlotName>(params.forceReassignReason ? params.slots : []);
 
   if (!needsResolve) {
+    const validateConstraints = buildResolveConstraints(params.slots);
     const validated = await validateAssignment(params.client, {
-      snapshotId,
-      slots: params.slots,
+      slots: buildResolveSlotRequests({ slots: params.slots }),
+      ...(validateConstraints.length > 0 ? { constraints: validateConstraints } : {}),
+      ...(flatHistoricalFamilies.length > 0 ? { historicalFamilies: flatHistoricalFamilies } : {}),
       assignments: assignmentsInput,
     });
     if (validated.ok) {
@@ -482,12 +556,18 @@ async function validateAndReassignSlotsInQueue(params: ValidateAndReassignParams
         slot: first.slot,
         earliestResetAt: first.earliestResetAt ?? validated.earliestResetAt,
         message: `Assignment validation refused slot '${first.slot}' with non-replaceable code '${first.code}'${first.reason ? `: ${first.reason}` : ""}.`,
-        details: { refusals: validated.refusals },
+        details: { refusals: validated.refusals, violations: validated.violations },
       });
     }
     needsResolve = true;
     for (const r of validated.refusals) refusedSlots.add(r.slot);
-    resolveReason = validated.refusals.map((r) => `${r.slot}:${r.code}`).join(",");
+    if (refusedSlots.size === 0) {
+      for (const slot of params.slots) refusedSlots.add(slot);
+    }
+    resolveReason =
+      validated.refusals.length > 0
+        ? validated.refusals.map((r) => `${r.slot}:${r.code}`).join(",")
+        : validated.violations?.join("; ") || params.slots.map((s) => `${s}:unavailable`).join(",");
   }
 
   // Build pinned slots (all active non-refused slots + explicit in_flight pins) and historical families.
@@ -527,8 +607,6 @@ async function validateAndReassignSlotsInQueue(params: ValidateAndReassignParams
     }
   }
 
-  const historicalFamilies = state ? allHistoricalFamilies(state) : {};
-  const flatHistoricalFamilies = flattenHistoricalFamilies(historicalFamilies);
   const resolved = await resolveModels(params.client, {
     slots: buildResolveSlotRequests({ pinned }),
     constraints: buildResolveConstraints(),
@@ -949,16 +1027,14 @@ export async function executeWithSlotFailover<T>(params: {
       // 1. transient_rate_limit: bounded backoff -> escalate to model_unavailable
       if (classified.errorClass === "transient_rate_limit" && rateLimitRetries < maxRateLimitRetries) {
         rateLimitRetries += 1;
-        await reportRouteHealth(params.client, omitUndefined({
-          slot: params.slot,
-          provider: role.provider,
-          model: role.model,
-          canonicalModel: v2?.canonicalModel,
-          resolvedRoute: v2?.resolvedRoute,
-          outcome: "rate_limited" as const,
-          error: classified.message,
-          resetAt: classified.resetAt,
-        })).catch(() => {});
+        await reportRouteHealth(
+          params.client,
+          buildReportRouteHealthRequest(role, {
+            errorClass: "transient_rate_limit",
+            reason: classified.message,
+            resetAt: classified.resetAt,
+          }),
+        ).catch(() => {});
         await sleepFn(rateLimitBackoffMs * Math.pow(2, rateLimitRetries - 1));
         isRateLimitRetry = true;
         isStaleEpochRetry = false;
@@ -1001,14 +1077,9 @@ export async function executeWithSlotFailover<T>(params: {
 
       const healthReply = await reportRouteHealth(
         params.client,
-        omitUndefined({
-          slot: params.slot,
-          provider: role.provider,
-          model: role.model,
-          canonicalModel: v2?.canonicalModel,
-          resolvedRoute: v2?.resolvedRoute,
-          outcome: escalatedClass,
-          error: classified.message,
+        buildReportRouteHealthRequest(role, {
+          errorClass: escalatedClass,
+          reason: classified.message,
           resetAt: classified.resetAt,
           observedModel: classified.observedModel,
         }),
