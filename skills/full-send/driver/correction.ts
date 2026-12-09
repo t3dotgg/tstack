@@ -241,24 +241,45 @@ export function detectCorrectionCandidates(
         : []
   ).slice().sort((a, b) => runSortKey(a).localeCompare(runSortKey(b)));
 
-  // Track prior routed keys:
-  // - For `category:<slug>`, find the last chronological prior run index that routed it
-  //   so only findings from runs strictly after that routing accumulate toward the next trigger.
+  // Track prior routed evidence independently of run creation order:
+  // - For `category:<slug>`, record every `runId` already consumed by a prior routed handoff
+  //   (from `candidate.runIds` plus the routing run itself), so overlapping runs with reversed
+  //   start/routing order never double-count already-consumed findings.
   // - For `revert:<slug>`, remember keys that already opened a PR or were ruled already_covered.
-  const lastRoutedCategoryRunIndex = new Map<string, number>();
+  const consumedRunsByCategoryKey = new Map<string, Set<string>>();
   const priorSettledRevertKeys = new Set<string>();
 
-  for (let i = 0; i < priorStates.length; i += 1) {
-    const cl = priorStates[i]!.correctionLoop;
+  for (const prior of priorStates) {
+    const cl = prior.correctionLoop;
     if (!cl || cl.status !== "routed") continue;
+    const routedKeys = new Set(cl.results.map((r) => r.candidate_key));
     for (const res of cl.results) {
       if (res.candidate_key.startsWith("category:")) {
-        lastRoutedCategoryRunIndex.set(res.candidate_key, i);
+        let consumed = consumedRunsByCategoryKey.get(res.candidate_key);
+        if (!consumed) {
+          consumed = new Set<string>();
+          consumedRunsByCategoryKey.set(res.candidate_key, consumed);
+        }
+        consumed.add(prior.runId);
       } else if (
         res.candidate_key.startsWith("revert:") &&
         (res.action === "pr_opened" || res.action === "already_covered")
       ) {
         priorSettledRevertKeys.add(res.candidate_key);
+      }
+    }
+    for (const cand of cl.candidates) {
+      if (!cand.key.startsWith("category:") || !routedKeys.has(cand.key)) continue;
+      let consumed = consumedRunsByCategoryKey.get(cand.key);
+      if (!consumed) {
+        consumed = new Set<string>();
+        consumedRunsByCategoryKey.set(cand.key, consumed);
+      }
+      for (const rid of cand.runIds) {
+        consumed.add(rid);
+      }
+      for (const ev of cand.evidence) {
+        consumed.add(ev.runId);
       }
     }
   }
@@ -301,13 +322,12 @@ export function detectCorrectionCandidates(
   const currentCategoriesPresent = new Set(currentExtracted.categoryFindings.map((o) => o.category));
   const occurrencesByCategory = new Map<string, ExtractedOccurrence[]>();
 
-  for (let i = 0; i < priorStates.length; i += 1) {
-    const extracted = extractRunOccurrences(priorStates[i]!);
+  for (const prior of priorStates) {
+    const extracted = extractRunOccurrences(prior);
     for (const occ of extracted.categoryFindings) {
       if (!currentCategoriesPresent.has(occ.category)) continue;
       const key = `category:${occ.category}`;
-      const cutoff = lastRoutedCategoryRunIndex.get(key);
-      if (cutoff !== undefined && i <= cutoff) continue;
+      if (consumedRunsByCategoryKey.get(key)?.has(prior.runId)) continue;
       const list = occurrencesByCategory.get(occ.category) ?? [];
       list.push(occ);
       occurrencesByCategory.set(occ.category, list);
@@ -394,7 +414,40 @@ const VALID_ACTIONS = new Set<string>(CORRECTION_CANDIDATE_ACTIONS);
 const VALID_SCOPES = new Set<string>(CORRECTION_CANDIDATE_SCOPES);
 
 function isHttpUrl(value: string): boolean {
-  return /^https?:\/\/\S+$/u.test(value.trim());
+  try {
+    const u = new URL(value.trim());
+    return u.protocol === "http:" || u.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Extracts a canonical PR identity (`host/owner/repo/pull/N`) so trailing slashes,
+ * subpaths (`/files`, `/commits`), query strings, fragments, and host/repo case
+ * cannot disguise the already-merged PR URL.
+ */
+export function canonicalPrIdentity(rawUrl: string): string | undefined {
+  try {
+    const u = new URL(rawUrl.trim());
+    if (u.protocol !== "http:" && u.protocol !== "https:") return undefined;
+    const host = u.host.toLowerCase();
+    const parts = u.pathname.replace(/\/+$/u, "").split("/").filter(Boolean);
+    if (parts.length >= 4 && parts[2]?.toLowerCase() === "pull" && /^\d+$/u.test(parts[3]!)) {
+      return `${host}/${parts[0]!.toLowerCase()}/${parts[1]!.toLowerCase()}/pull/${parts[3]!}`;
+    }
+    return `${host}${u.pathname.replace(/\/+$/u, "")}`;
+  } catch {
+    return undefined;
+  }
+}
+
+function isSamePullRequestUrl(candidateUrl: string | null, mergedPrUrl: string | undefined): boolean {
+  if (!candidateUrl || !mergedPrUrl) return false;
+  const candId = canonicalPrIdentity(candidateUrl);
+  const mergedId = canonicalPrIdentity(mergedPrUrl);
+  if (candId && mergedId) return candId === mergedId;
+  return candidateUrl.trim() === mergedPrUrl.trim();
 }
 
 export function validateCorrectionLoopOutput(
@@ -462,7 +515,7 @@ export function validateCorrectionLoopOutput(
     if (bstackPrUrl === undefined || (bstackPrUrl !== null && !isHttpUrl(bstackPrUrl))) {
       errors.push(`results[${i}].bstack_pr_url must be an http(s) URL or null.`);
     }
-    if (mergedPrUrl && (prUrl === mergedPrUrl || bstackPrUrl === mergedPrUrl)) {
+    if (isSamePullRequestUrl(prUrl ?? null, mergedPrUrl) || isSamePullRequestUrl(bstackPrUrl ?? null, mergedPrUrl)) {
       errors.push(`results[${i}] must not reference the already-merged PR (${mergedPrUrl}).`);
     }
     if (action === "pr_opened" && !prUrl && !bstackPrUrl) {

@@ -10,7 +10,6 @@ import {
 } from "../correction.ts";
 import {
   type CorrectionCandidate,
-  PipelineInvariantError,
   type ReplayedRunState,
   replayJournal,
 } from "../journal.ts";
@@ -173,6 +172,21 @@ export const correctionStage: PipelineStage = {
       await checkpoint("before_stage:correction");
       const freshState = replayJournal(runPaths.journalPath).state;
 
+      // Preserve any already-recorded terminal correction outcome across a crash between
+      // `correction_loop_recorded` and `transition_completed` — never re-detect or overwrite it.
+      if (
+        freshState.correctionLoop &&
+        freshState.correctionLoop.status !== "detected"
+      ) {
+        append("transition_completed", "correction", `${runId}:correction:completed`, {
+          status: freshState.correctionLoop.status,
+          candidatesCount: freshState.correctionLoop.candidates.length,
+          ...(freshState.correctionLoop.error ? { error: freshState.correctionLoop.error } : {}),
+        });
+        await checkpoint("after_stage:correction");
+        return;
+      }
+
       const detection =
         freshState.correctionLoop && freshState.correctionLoop.status === "detected"
           ? {
@@ -291,12 +305,13 @@ export const correctionStage: PipelineStage = {
           candidatesCount: detection.candidates.length,
         });
       } catch (err) {
-        if (err instanceof CheckpointCrashError || err instanceof PipelineInvariantError) {
+        if (err instanceof CheckpointCrashError) {
           throw err;
         }
         const errMsg = err instanceof Error ? err.message : String(err);
-        // Main PR is already merged; record the correction-loop failure cleanly so the run still
-        // completes and surfaces the detected candidates + error in `fullsend report`.
+        // Main PR is already merged; record any handoff or preflight refusal (including
+        // PipelineInvariantError on a changed/missing pinned lock) as `failed` so the run
+        // still finalizes cleanly and surfaces the detected candidates + error in `fullsend report`.
         append("correction_loop_recorded", "correction", `${runId}:correction:recorded`, {
           status: "failed",
           candidates: detection.candidates,

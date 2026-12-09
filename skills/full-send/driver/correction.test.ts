@@ -13,6 +13,7 @@ import {
   appendJournalEvent,
   type CorrectionCandidate,
   type JournalStage,
+  PipelineInvariantError,
   replayJournal,
   resolveRunPaths,
 } from "./journal.ts";
@@ -571,6 +572,34 @@ describe("Outer Loop Step 1: repeated-mistake detection, validation, and post-me
       expect(badMerged.errors.some((e) => e.includes("already-merged PR"))).toBe(true);
     }
 
+    // Trailing slashes, query strings, fragments, subpaths, and host/repo case variants of the merged PR must also be rejected
+    for (const disguised of [
+      "https://github.com/owner/app/pull/42/",
+      "https://github.com/owner/app/pull/42?w=1",
+      "https://github.com/owner/app/pull/42#issuecomment-999",
+      "https://github.com/OWNER/APP/pull/42/files",
+    ]) {
+      const check = validateCorrectionLoopOutput(
+        {
+          results: [
+            {
+              candidate_key: "revert:weakened-assertion",
+              action: "pr_opened",
+              scope: "project",
+              rule_id: null,
+              pr_url: disguised,
+              bstack_pr_url: null,
+              reason: "Disguised merged PR URL",
+            },
+          ],
+          summary: "Bad.",
+        },
+        ["revert:weakened-assertion"],
+        mergedUrl,
+      );
+      expect(check.ok).toBe(false);
+    }
+
     const missingKey = validateCorrectionLoopOutput(
       { results: [], summary: "Empty." },
       ["revert:weakened-assertion"],
@@ -1021,6 +1050,329 @@ describe("Outer Loop Step 1: repeated-mistake detection, validation, and post-me
           expect(finalState.correctionLoop?.threadId).toBeTruthy();
           expect(finalState.correctionLoop?.results[0]?.candidate_key).toBe("revert:test-skip");
           expect(finalState.correctionLoop?.results[0]?.action).toBe("listed_only");
+        },
+      );
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("deduplicates consumed evidence across overlapping runs regardless of run creation order", () => {
+    const tmp = makeTempDir("fs-corr-overlap-");
+    try {
+      const repoRoot = join(tmp, "repo");
+      const baseSha = initTempGitRepo(repoRoot);
+      const stateDir = join(tmp, "state");
+
+      // Run A starts BEFORE Run B, but routes AFTER consuming A's 1 finding + B's 2 findings
+      const runA = "fs-20261201-000001-runA";
+      const runB = "fs-20261201-000002-runB";
+      const runC = "fs-20261201-000003-runC";
+
+      const jpA = seedMergedRunJournal({
+        stateDir,
+        repoRoot,
+        repoSlug: "owner/app",
+        runId: runA,
+        baseSha,
+        prNumber: 1,
+        createdAt: "2026-12-01T00:00:01.000Z",
+        markCorrectionComplete: true,
+        markCompleted: true,
+      });
+      appendReviewFindings(jpA, runA, 1, [{ id: "A1", category: "raw-timer" }]);
+      appendJournalEvent(jpA, {
+        runId: runA,
+        type: "correction_loop_recorded",
+        stage: "correction",
+        transitionId: `${runA}:correction:recorded`,
+        payload: {
+          status: "routed",
+          candidates: [
+            {
+              key: "category:raw-timer",
+              trigger: "repeated_category",
+              category: "raw-timer",
+              count: 3,
+              runIds: [runA, runB],
+              prNumbers: [1, 2],
+              evidence: [
+                { runId: runA, prNumber: 1, source: "review", category: "raw-timer", summary: "t1" },
+                { runId: runB, prNumber: 2, source: "review", category: "raw-timer", summary: "t2" },
+                { runId: runB, prNumber: 2, source: "review", category: "raw-timer", summary: "t3" },
+              ],
+            },
+          ],
+          results: [
+            {
+              candidate_key: "category:raw-timer",
+              action: "pr_opened",
+              scope: "project",
+              rule_id: "no-raw-timer",
+              pr_url: "https://github.com/owner/app/pull/50",
+              bstack_pr_url: null,
+              reason: "Opened lint rule PR.",
+            },
+          ],
+          dedupedKeys: [],
+          cappedKeys: [],
+          scannedPriorRuns: 1,
+        },
+      });
+
+      const jpB = seedMergedRunJournal({
+        stateDir,
+        repoRoot,
+        repoSlug: "owner/app",
+        runId: runB,
+        baseSha,
+        prNumber: 2,
+        createdAt: "2026-12-01T00:00:02.000Z",
+        markCorrectionComplete: true,
+        markCompleted: true,
+      });
+      appendReviewFindings(jpB, runB, 1, [
+        { id: "B1", category: "raw-timer" },
+        { id: "B2", category: "raw-timer" },
+      ]);
+
+      // Later Run C adds only 1 finding: B's findings were already consumed by A, so total eligible = 1 (< 3)
+      const jpC = seedMergedRunJournal({
+        stateDir,
+        repoRoot,
+        repoSlug: "owner/app",
+        runId: runC,
+        baseSha,
+        prNumber: 3,
+        createdAt: "2026-12-01T00:00:03.000Z",
+      });
+      appendReviewFindings(jpC, runC, 1, [{ id: "C1", category: "raw-timer" }]);
+
+      const detected = detectCorrectionCandidates({ state: replayJournal(jpC).state, stateDir });
+      expect(detected.candidates).toEqual([]);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("preserves terminal correction_loop_recorded outcome across crash before transition_completed and finalizes on PipelineInvariantError", async () => {
+    const tmp = makeTempDir("fs-corr-terminal-");
+    try {
+      let baseShaRef = "";
+      let head1 = "";
+      let head2 = "";
+      await withPipelineScenario(
+        tmp,
+        "terminal-resume",
+        {
+          branch: "feat/terminal-resume",
+          fakeT3: {
+            outputHandler: (args) => {
+              const title = String(args.title ?? "");
+              if (title.includes("key_writer_a") || title.includes("key_writer_b")) return noContractKeyOut();
+              if (title.includes("integrity_judge")) {
+                return {
+                  verdict: "CHANGES",
+                  rulings: [
+                    {
+                      flag_id: "T-99999999",
+                      ruling: "REVERT",
+                      rule: "R1",
+                      category: "weakened-assertion",
+                      reason: "Weakened check",
+                      alternative: "Keep strict check",
+                    },
+                  ],
+                };
+              }
+              if (title.includes("reviewer")) return approveReviewOut(baseShaRef, head2);
+              return undefined;
+            },
+          },
+        },
+        async (s) => {
+          baseShaRef = s.baseSha;
+          head1 = s.commit("app.ts", "export const answer = 42;\n", "feat 1");
+          head2 = head1;
+          s.initRun();
+          let integrityCalls = 0;
+
+          const sharedOpts = {
+            buildRunner: () => ({ headSha: head1, branch: "feat/terminal-resume", baseBranch: "main", claims: [] }),
+            fixRunner: () => {
+              head2 = s.commit("app.ts", "export const answer = 42; // fixed\n", "fix");
+              return { headSha: head2, branch: "feat/terminal-resume", claims: [] };
+            },
+            proofRunner: passingProofRunner(),
+            sweepRunner: skippedSweepRunner(),
+            integrityScanner: () => {
+              integrityCalls += 1;
+              if (integrityCalls === 1) {
+                return {
+                  flags: [
+                    {
+                      id: "T-99999999",
+                      rule: "R1",
+                      file: "app.test.ts",
+                      line: 2,
+                      kind: "assertion_weakened",
+                      summary: "Weakened assertion",
+                      snippet: "expect(x).toBeTruthy()",
+                    },
+                  ],
+                  rawJson: "{}",
+                };
+              }
+              return { flags: [], rawJson: "{}" };
+            },
+            gateRecorder: { recordAll: () => ["proof", "answer-key", "sweep", "integrity", "review"] },
+          };
+
+          // Crash right before correction runs, then simulate a crash right AFTER correction_loop_recorded
+          // (before transition_completed) by appending correction_loop_recorded directly.
+          try {
+            await s.run({
+              ...sharedOpts,
+              onCheckpoint: (point) => {
+                if (point === "before_stage:correction") {
+                  throw new Error("stop before correction");
+                }
+              },
+            });
+          } catch {
+            // expected
+          }
+
+          const jp = resolveRunPaths(s.stateDir, s.runId).journalPath;
+          appendJournalEvent(jp, {
+            runId: s.runId,
+            type: "correction_loop_recorded",
+            stage: "correction",
+            transitionId: `${s.runId}:correction:recorded`,
+            payload: {
+              status: "routed",
+              candidates: [
+                {
+                  key: "revert:weakened-assertion",
+                  trigger: "integrity_revert",
+                  category: "weakened-assertion",
+                  count: 1,
+                  runIds: [s.runId],
+                  prNumbers: [1],
+                  evidence: [],
+                },
+              ],
+              results: [
+                {
+                  candidate_key: "revert:weakened-assertion",
+                  action: "pr_opened",
+                  scope: "project",
+                  rule_id: "no-weakened-assertion",
+                  pr_url: "https://github.com/BrettHamlin/tstack/pull/43",
+                  bstack_pr_url: null,
+                  reason: "Preserved PR.",
+                },
+              ],
+              dedupedKeys: [],
+              cappedKeys: [],
+              scannedPriorRuns: 0,
+              summary: "Opened PR #43.",
+            },
+          });
+
+          // Resume must preserve the recorded `routed` result and never invoke correctionRunner
+          let runnerCalls = 0;
+          const resumed = await s.run({
+            ...sharedOpts,
+            correctionRunner: async () => {
+              runnerCalls += 1;
+              return { output: { results: [], summary: "should not run" } };
+            },
+          });
+          expect(runnerCalls).toBe(0);
+          expect(resumed.status).toBe("completed");
+          expect(resumed.completedStages).toContain("correction");
+          expect(resumed.correctionLoop?.status).toBe("routed");
+          expect(resumed.correctionLoop?.results[0]?.pr_url).toBe("https://github.com/BrettHamlin/tstack/pull/43");
+        },
+      );
+
+      // Also verify PipelineInvariantError during correction preflight/execution still finalizes the merged run
+      await withPipelineScenario(
+        tmp,
+        "invariant-finalize",
+        {
+          branch: "feat/invariant-finalize",
+          fakeT3: {
+            outputHandler: (args) => {
+              const title = String(args.title ?? "");
+              if (title.includes("key_writer_a") || title.includes("key_writer_b")) return noContractKeyOut();
+              if (title.includes("integrity_judge")) {
+                return {
+                  verdict: "CHANGES",
+                  rulings: [
+                    {
+                      flag_id: "T-88888888",
+                      ruling: "REVERT",
+                      rule: "R1",
+                      category: "weakened-assertion",
+                      reason: "Weakened check",
+                      alternative: "Keep strict check",
+                    },
+                  ],
+                };
+              }
+              if (title.includes("reviewer")) return approveReviewOut(baseShaRef, head2);
+              return undefined;
+            },
+          },
+        },
+        async (s) => {
+          baseShaRef = s.baseSha;
+          head1 = s.commit("app.ts", "export const answer = 42;\n", "feat 1");
+          head2 = head1;
+          s.initRun();
+          let integrityCalls = 0;
+
+          const finalState = await s.run({
+            buildRunner: () => ({ headSha: head1, branch: "feat/invariant-finalize", baseBranch: "main", claims: [] }),
+            fixRunner: () => {
+              head2 = s.commit("app.ts", "export const answer = 42; // fixed\n", "fix");
+              return { headSha: head2, branch: "feat/invariant-finalize", claims: [] };
+            },
+            proofRunner: passingProofRunner(),
+            sweepRunner: skippedSweepRunner(),
+            integrityScanner: () => {
+              integrityCalls += 1;
+              if (integrityCalls === 1) {
+                return {
+                  flags: [
+                    {
+                      id: "T-88888888",
+                      rule: "R1",
+                      file: "app.test.ts",
+                      line: 2,
+                      kind: "assertion_weakened",
+                      summary: "Weakened assertion",
+                      snippet: "expect(x).toBeTruthy()",
+                    },
+                  ],
+                  rawJson: "{}",
+                };
+              }
+              return { flags: [], rawJson: "{}" };
+            },
+            gateRecorder: { recordAll: () => ["proof", "answer-key", "sweep", "integrity", "review"] },
+            correctionRunner: async () => {
+              throw new PipelineInvariantError("Pinned lock.json changed during correction preflight.");
+            },
+          });
+
+          expect(finalState.status).toBe("completed");
+          expect(finalState.completedStages).toContain("correction");
+          expect(finalState.completedStages).toContain("report");
+          expect(finalState.correctionLoop?.status).toBe("failed");
+          expect(finalState.correctionLoop?.error).toContain("Pinned lock.json changed");
         },
       );
     } finally {
