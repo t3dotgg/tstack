@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { createIsolatedCheckoutAsync } from "./checker.ts";
 import { findOverflowingFloat, isRecord, NON_FINITE_MARKER } from "./codec.ts";
 import type { JournalStage } from "./journal_events.ts";
+import { encodeRequireRulesArg } from "./schemas.ts";
 import { type StopConvertible, type StopOutcome, TO_STOP_OUTCOME } from "./stop.ts";
 import {
   formatRunnerCommandForKeytool,
@@ -548,7 +549,7 @@ export class KeytoolGrader implements Grader {
     if (request.requiredRules && request.requiredRules.length > 0) {
       const normalizedRules = [...new Set(request.requiredRules.map((r) => r.trim()).filter(Boolean))].sort();
       if (normalizedRules.length > 0) {
-        args.push("--require-rules", normalizedRules.join(","));
+        args.push("--require-rules", encodeRequireRulesArg(normalizedRules));
       }
     }
     if (request.trackedFiles.length > 0) {
