@@ -111,7 +111,8 @@ Mark each old id `resolved` or `still open: <reason>`.
 Agreed: APPROVE on the current behavior diff, no blocker or should open,
 no concern of your own. Stuck: an item stays disputed after two replies,
 or budget ends. Show both sides in 2-3 lines each. The user decides.
-Budget end is not approval.
+Budget end is not approval. When budget ends, use the `epicycles` skill to
+step back and question whether the underlying model needs to change.
 
 Do not push during the loop. Push after agreement only if the user asked
 to push, ship, or update the PR. If you push to a PR, add above the model
