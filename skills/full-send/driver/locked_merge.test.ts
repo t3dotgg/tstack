@@ -529,12 +529,16 @@ sys.exit(1)
       writeFileSync(ghCallsFile, "", "utf8");
       const mergeRefused = runGate(["merge", "--repo", "owner/locked", "--pr", "10", "--method", "merge"]);
       expect(mergeRefused.exitCode).toBe(1);
-      expect(mergeRefused.stderr.toString("utf8")).toContain("merges only through the fullsend driver");
+      expect(mergeRefused.stderr.toString("utf8")).toBe(
+        "gate: locked repository owner/locked merges only through the fullsend driver, not `gate merge`\n",
+      );
       expect(Bun.spawnSync(["cat", ghCallsFile]).stdout.toString("utf8")).not.toContain("pr merge");
 
       const mergeFlagRefused = runGate(["merge", "--repo", "Owner/Unlocked", "--pr", "10", "--locked"]);
       expect(mergeFlagRefused.exitCode).toBe(1);
-      expect(mergeFlagRefused.stderr.toString("utf8")).toContain("merges only through the fullsend driver");
+      expect(mergeFlagRefused.stderr.toString("utf8")).toBe(
+        "gate: locked repository Owner/Unlocked merges only through the fullsend driver, not `gate merge`\n",
+      );
 
       // 2. `gate check --locked --json` rejects BLOCKED when other checks (receipts) fail.
       writeFileSync(prResponsesFile, JSON.stringify([makePrPayload()]), "utf8");
@@ -544,9 +548,11 @@ sys.exit(1)
         ok: boolean;
         checks: Array<{ name: string; status: string; detail: string }>;
       };
-      const msOtherFail = parsedOtherFail.checks.find((c) => c.name === "merge_state");
-      expect(msOtherFail?.status).toBe("FAIL");
-      expect(msOtherFail?.detail).toContain("other gate checks failed");
+      expect(parsedOtherFail.checks.find((c) => c.name === "merge_state")).toEqual({
+        name: "merge_state",
+        status: "FAIL",
+        detail: "mergeStateStatus BLOCKED: other gate checks failed",
+      });
 
       // 3. `gate check --locked --json` retries `mergeable == UNKNOWN` 3 times before failing.
       writeFileSync(ghCallsFile, "", "utf8");
