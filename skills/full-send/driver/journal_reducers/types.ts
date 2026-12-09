@@ -103,6 +103,9 @@ export interface ReducerContext {
   sweepConfig?: SweepConfigRecord;
   projectId?: string;
   lockPath?: string;
+  driverCommitSha?: string;
+  driverTreeSha?: string;
+  driverDirty?: boolean;
   mcpUrl?: string;
   requestPath?: string;
   requestSha256?: string;
@@ -281,6 +284,9 @@ export function finalizeReducerContext(
     ...(ctx.sweepConfig ? { sweepConfig: ctx.sweepConfig } : {}),
     projectId: ctx.projectId,
     lockPath: ctx.lockPath,
+    ...(ctx.driverCommitSha ? { driverCommitSha: ctx.driverCommitSha } : {}),
+    ...(ctx.driverTreeSha ? { driverTreeSha: ctx.driverTreeSha } : {}),
+    ...(ctx.driverDirty ? { driverDirty: ctx.driverDirty } : {}),
     mcpUrl: ctx.mcpUrl,
     requestPath: ctx.requestPath,
     requestSha256: ctx.requestSha256,

@@ -6,11 +6,13 @@ description: Use when the user says "sol loop".
 # sol-loop
 
 This is a workflow for making your code changes more correct before (or
-sometimes after) filing a pull request. tl;dr - use OpenAI's GPT Sol to review
-your code in a loop.
+sometimes after) filing a pull request. In T3 Code, it resolves the
+highest-scoring cross-family reviewer via `t3_resolve_models`
+(`requiresEvals: ["code-review"]`), falling back to OpenAI's GPT Sol when
+Model Routing is unavailable or when the user asks for Sol explicitly.
 
-Make the most minimal possible changes to appease the Sol reviewers. Be careful
-of scope creep and don't be scared to push back.
+Make the most minimal possible changes to address real review findings. Be
+careful of scope creep and don't be scared to push back.
 
 ## Budget
 
@@ -44,14 +46,26 @@ Use one diff command all rounds. State intent and out-of-scope in 1-2
 sentences. Run covering checks. Do not send code this change breaks. Note
 missing or pre-failing checks in the brief.
 
-## 2. Start Sol
+## 2. Start Reviewer
 
-In T3, call `orchestrator_capabilities`. Pick the latest Sol unless the user
-named a version. Do not hardcode an ID. Record provider, model, and effort
-only if exposed. Use `delegate_task` every round (`role: "review"`,
-`mode: "async"`). Save `taskId`. New `clientRequestId` per round.
-`childThreadId` is storage, not the next target. Do not use
-`t3_thread_send`, `create_threads`, or `t3_thread_launch` for review.
+In T3, unless the user explicitly named a specific model/version, first call
+`t3_resolve_models` (via `tool_search` if deferred) with:
+- `slots: [{ slot: "reviewer", access: "read_only", structuredOutput: false, weight: "heavy", requiresEvals: ["code-review"] }]`
+- `historicalFamilies`: include your own current model family (e.g. `["anthropic"]`, `["google"]`, or `["openai"]`) so the solver prefers a cross-family reviewer when available.
+
+If `t3_resolve_models` returns `status: "ok"` with an assignment, use its
+`candidate` (`providerInstanceId`, `model`, and `options` mapped to
+`target.options`) in `delegate_task` (`role: "review"`, `mode: "async"`). If
+the chosen route fails with quota exhaustion or a route error, report it via
+`t3_report_route_health` and re-resolve once via `t3_resolve_models`.
+
+If `t3_resolve_models` is unavailable or returns infeasible (or the user named
+a specific Sol version), call `orchestrator_capabilities` and pick the latest
+Sol. Do not hardcode a model ID. Record provider, model, and effort only if
+exposed. Use `delegate_task` every round (`role: "review"`, `mode: "async"`).
+Save `taskId`. New `clientRequestId` per round. `childThreadId` is storage,
+not the next target. Do not use `t3_thread_send`, `create_threads`, or
+`t3_thread_launch` for review.
 
 If T3 tools are not listed, try one direct capability call. Outside T3, use
 a native Sol subagent and keep its ID. In Claude Code, use a custom subagent

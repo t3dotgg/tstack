@@ -472,8 +472,11 @@ async function runParts(ctx: PipelineContext, decided: SplitDecidedPayload): Pro
           ...(state.proofCommands ? { proofCommands: state.proofCommands } : {}),
           ...(state.sweepConfig ? { sweepConfig: state.sweepConfig } : {}),
           ...(state.projectId ? { projectId: state.projectId } : {}),
-          // The parent's launch lock (its run_created lockPath), not its snapshot: the e2e gate resolves the driver checkout from it.
+          // Carry the parent's launch lockPath and driver revision so moving the frozen checkout before part creation cannot shift e2e attribution.
           lockPath: createdLockPath(runPaths.journalPath) ?? runPaths.lockSnapshotPath,
+          ...(state.driverCommitSha ? { driverCommitSha: state.driverCommitSha } : {}),
+          ...(state.driverTreeSha ? { driverTreeSha: state.driverTreeSha } : {}),
+          ...(state.driverDirty ? { driverDirty: true } : {}),
           ...(state.mcpUrl ? { mcpUrl: state.mcpUrl } : {}),
           stateDir,
           runId: childRunId,

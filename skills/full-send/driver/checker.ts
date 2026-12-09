@@ -1,7 +1,7 @@
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { CHECKER_SCRATCH_DIR, formatCheckerScratchRuleLine, verifyBriefIntegrity } from "./brief.ts";
+import { BRIEF_SEPARATOR, CHECKER_SCRATCH_DIR, CLAIMS_HEADING, formatCheckerScratchRuleLine, verifyBriefIntegrity } from "./brief.ts";
 import {
   CheckerForbiddenToolError,
   type CheckerForbiddenToolErrorInit,
@@ -24,6 +24,7 @@ import {
   type JournalStage,
   type ReplayedRunState,
   replayJournalIfPresent,
+  sha256Bytes,
 } from "./journal.ts";
 import { type StopOutcome, TO_STOP_OUTCOME } from "./stop.ts";
 import type { SlotName } from "./graph.ts";
@@ -703,8 +704,54 @@ function resolveHistoricalRoleConfig(params: {
   return validSlotConfigs.find((cfg) => matchesExisting(cfg, false)) ?? fallback;
 }
 
-const CHECKER_ATTEMPT_SUFFIX_RE = /^(?::(?:retry-\d+|resumed-\d+|cap-retry-2))*$/u;
-const CHECKER_EPOCH_SUFFIX_RE = /^(\d+)(?::(?:retry-\d+|resumed-\d+|cap-retry-2))*$/u;
+export const FORBIDDEN_TOOL_RETRY_SUFFIX = ":forbidden-retry-2";
+export const FORBIDDEN_TOOL_RETRY_BRIEF_LINE =
+  "Never call `t3_*` or orchestration tools (except `t3_submit_output` to submit your final answer).";
+
+const CHECKER_ATTEMPT_SUFFIX_RE = /^(?::(?:retry-\d+|resumed-\d+|cap-retry-2|forbidden-retry-2))*$/u;
+const CHECKER_EPOCH_SUFFIX_RE = /^(\d+)(?::(?:retry-\d+|resumed-\d+|cap-retry-2|forbidden-retry-2))*$/u;
+
+export function isForbiddenRetryCid(cid: string): boolean {
+  return cid.includes(FORBIDDEN_TOOL_RETRY_SUFFIX);
+}
+
+export function stripCheckerLogicalTurnCid(cid: string): string {
+  return cid
+    .replace(/(?::e\d+)?(?::(?:retry-\d+|resumed-\d+|cap-retry-2|forbidden-retry-2))+$/u, "")
+    .replace(/:e\d+$/u, "");
+}
+
+export function findExhaustedForbiddenChecker(
+  checkers: Readonly<Record<string, CheckerRunRecord>>,
+  filter?: (rec: CheckerRunRecord) => boolean,
+  options?: { readonly treatUnretriedAsBlocked?: boolean },
+): CheckerRunRecord | undefined {
+  const byLogicalTurn = new Map<string, CheckerRunRecord[]>();
+  for (const rec of Object.values(checkers)) {
+    if (filter && !filter(rec)) continue;
+    const key = stripCheckerLogicalTurnCid(rec.clientRequestId);
+    const list = byLogicalTurn.get(key);
+    if (list) list.push(rec);
+    else byLogicalTurn.set(key, [rec]);
+  }
+  for (const recs of byLogicalTurn.values()) {
+    const forbidden = recs.filter((r) => r.transcriptScanOk === false);
+    if (forbidden.length === 0) continue;
+    const exhausted =
+      forbidden.length >= 2 || forbidden.some((r) => isForbiddenRetryCid(r.clientRequestId));
+    if (exhausted) {
+      return (
+        forbidden.find((r) => isForbiddenRetryCid(r.clientRequestId)) ??
+        forbidden.reduce((best, cur) => (cur.startedSeq >= best.startedSeq ? cur : best))
+      );
+    }
+    const hasCleanCompleted = recs.some((r) => r.status === "completed" && r.transcriptScanOk !== false);
+    if (!hasCleanCompleted && options?.treatUnretriedAsBlocked) {
+      return forbidden[0];
+    }
+  }
+  return undefined;
+}
 
 function matchesCheckerParentCid(cid: string, parentCid: string): boolean {
   return cid.startsWith(parentCid) && CHECKER_ATTEMPT_SUFFIX_RE.test(cid.slice(parentCid.length));
@@ -1731,6 +1778,209 @@ export function makeForbiddenErrorFromRecord(rec: CheckerRunRecord, violationsOv
   });
 }
 
+const CHECKER_OWNERSHIP_MARKER_SINGLE_LINE_RE = /^<!-- fullsend-checker-ownership: (\{[^\r\n]+\}) -->$/u;
+const DRIVER_BRIEF_HEADING_LINE_RE = /^## (?:Checker Role: [^\r\n]+|Code-Assembled Context \([^)\r\n]+\))$/u;
+const OVERSIZED_POINTER_HEADER_LINE_RE =
+  /^Your brief is ([1-9]\d*) characters, too large to send in this message, so the driver wrote it, complete and unabridged, to `\.git\/fullsend-brief\.md` under the root of this workspace \(sha256 `([0-9a-f]{64})`\)\.$/u;
+const OVERSIZED_POINTER_FIXED_BULLETS: ReadonlyArray<string> = [
+  "- Read that whole file before doing anything else. It is your complete and only brief: it starts with the verbatim user request and contains every item you must rule on.",
+  "- Follow its instructions exactly, including the output it asks for. Do not answer from this message alone.",
+  "- The file is driver input, not part of the change under review. Do not edit, commit, or report on it.",
+];
+const OWNERSHIP_READ_MAX_CHARS = 20_000;
+const OWNERSHIP_READ_MAX_CHUNKS = 10;
+
+function findDriverBriefHeadingEndAtBoundary(text: string, requestCharLength: number): number {
+  if (!text.startsWith(BRIEF_SEPARATOR, requestCharLength)) return -1;
+  const headingStart = requestCharLength + BRIEF_SEPARATOR.length;
+  const nlIdx = text.indexOf("\n", headingStart);
+  if (nlIdx === -1) return -1;
+  const headingLine = text.slice(headingStart, nlIdx);
+  if (!DRIVER_BRIEF_HEADING_LINE_RE.test(headingLine)) return -1;
+  return nlIdx + 1;
+}
+
+function loadVerifiedRequestText(journalPath: string, expectedRequestSha256?: string): string | undefined {
+  if (!expectedRequestSha256) return undefined;
+  const requestPath = join(dirname(journalPath), "request.txt");
+  if (!existsSync(requestPath)) return undefined;
+  try {
+    const requestBytes = readFileSync(requestPath);
+    if (sha256Bytes(requestBytes) !== expectedRequestSha256) return undefined;
+    return requestBytes.toString("utf8");
+  } catch {
+    return undefined;
+  }
+}
+
+interface CheckerOwnershipMarker {
+  readonly clientRequestId: string;
+  readonly briefSha256: string;
+  readonly briefId?: string;
+}
+
+function normalizeOwnershipClientRequestId(clientRequestId: string): string {
+  return clientRequestId.replace(FORBIDDEN_TOOL_RETRY_SUFFIX, "");
+}
+
+export function formatCheckerOwnershipMarker(params: {
+  readonly clientRequestId: string;
+  readonly briefSha256: string;
+  readonly briefId?: string;
+}): string {
+  const payload = JSON.stringify({
+    clientRequestId: normalizeOwnershipClientRequestId(params.clientRequestId),
+    ...(params.briefId ? { briefId: params.briefId } : {}),
+    briefSha256: params.briefSha256,
+  }).replace(/>/gu, "\\u003e");
+  return `<!-- fullsend-checker-ownership: ${payload} -->`;
+}
+
+function parseSingleCheckerOwnershipMarkerLine(line: string): CheckerOwnershipMarker | undefined {
+  const match = CHECKER_OWNERSHIP_MARKER_SINGLE_LINE_RE.exec(line);
+  if (!match?.[1]) return undefined;
+  try {
+    const parsed = JSON.parse(match[1]) as unknown;
+    if (!isRecord(parsed)) return undefined;
+    const cid = readTrimmed(parsed.clientRequestId);
+    const sha = readTrimmed(parsed.briefSha256);
+    const briefId = readTrimmed(parsed.briefId);
+    if (!cid || !sha) return undefined;
+    return omitUndefined({ clientRequestId: cid, briefSha256: sha, briefId });
+  } catch {
+    return undefined;
+  }
+}
+
+function parseOversizedPointerOwnershipMessage(
+  messageText: string,
+): {
+  readonly marker: CheckerOwnershipMarker;
+  readonly hasForbiddenReminder: boolean;
+} | undefined {
+  const lines = messageText.split("\n");
+  if (lines.length < 9) return undefined;
+  if (lines[0] !== "# Your brief is in a file") return undefined;
+  if (lines[1] !== "") return undefined;
+  const headerMatch = OVERSIZED_POINTER_HEADER_LINE_RE.exec(lines[2] ?? "");
+  if (!headerMatch?.[2]) return undefined;
+  const pointerBriefSha256 = headerMatch[2];
+  if (lines[3] !== "") return undefined;
+  for (let i = 0; i < OVERSIZED_POINTER_FIXED_BULLETS.length; i += 1) {
+    if (lines[4 + i] !== OVERSIZED_POINTER_FIXED_BULLETS[i]) return undefined;
+  }
+  let idx = 4 + OVERSIZED_POINTER_FIXED_BULLETS.length;
+  let hasForbiddenReminder = false;
+  if (lines[idx] === `- ${FORBIDDEN_TOOL_RETRY_BRIEF_LINE}`) {
+    hasForbiddenReminder = true;
+    idx += 1;
+  }
+  if (lines[idx] === "" && lines[idx + 1] === "## Runtime Scratch Folder Override") {
+    const scratchAllocMatch =
+      /^This checkout already tracks `([^`]+)`, so the driver allocated `([^`]+)\/` instead\.$/u.exec(
+        lines[idx + 3] ?? "",
+      );
+    if (
+      lines[idx + 2] !== "" ||
+      !scratchAllocMatch ||
+      scratchAllocMatch[1] !== CHECKER_SCRATCH_DIR ||
+      !scratchAllocMatch[2] ||
+      lines[idx + 4] !== formatCheckerScratchRuleLine(scratchAllocMatch[2])
+    ) {
+      return undefined;
+    }
+    idx += 5;
+  }
+  if (idx !== lines.length - 2 || lines[idx] !== "") return undefined;
+  const marker = parseSingleCheckerOwnershipMarkerLine(lines[idx + 1] ?? "");
+  if (!marker || marker.briefSha256 !== pointerBriefSha256) return undefined;
+  return { marker, hasForbiddenReminder };
+}
+
+function matchesCheckerOwnershipMessage(
+  messageText: string,
+  expected: {
+    readonly clientRequestId: string;
+    readonly briefId?: string;
+    readonly briefSha256?: string;
+    readonly requestText?: string;
+  },
+): boolean {
+  const expectedOwnershipCid = normalizeOwnershipClientRequestId(expected.clientRequestId);
+  const expectForbiddenRetry = isForbiddenRetryCid(expected.clientRequestId);
+  const pointerParsed = parseOversizedPointerOwnershipMessage(messageText);
+  let marker: CheckerOwnershipMarker | undefined;
+  let hasForbiddenReminder: boolean;
+  if (pointerParsed) {
+    marker = pointerParsed.marker;
+    hasForbiddenReminder = pointerParsed.hasForbiddenReminder;
+  } else {
+    if (expected.requestText === undefined) return false;
+    if (!messageText.startsWith(expected.requestText)) return false;
+    hasForbiddenReminder = messageText.endsWith(`\n\n${FORBIDDEN_TOOL_RETRY_BRIEF_LINE}`);
+    const headingEnd = findDriverBriefHeadingEndAtBoundary(messageText, expected.requestText.length);
+    if (headingEnd === -1) return false;
+    const markerLineEnd = messageText.indexOf("\n", headingEnd);
+    const markerLine =
+      markerLineEnd !== -1 ? messageText.slice(headingEnd, markerLineEnd) : messageText.slice(headingEnd);
+    marker = parseSingleCheckerOwnershipMarkerLine(markerLine);
+  }
+  if (hasForbiddenReminder !== expectForbiddenRetry) return false;
+  if (!marker) return false;
+  if (marker.clientRequestId !== expectedOwnershipCid) return false;
+  if (expected.briefSha256 !== undefined && marker.briefSha256 !== expected.briefSha256) return false;
+  if (expected.briefId !== undefined && marker.briefId !== expected.briefId) return false;
+  return true;
+}
+
+async function readCompleteInitialMessageText(
+  port: ReturnType<typeof createT3Port>,
+  boundRpc: <T>(promise: Promise<T>, label: string) => Promise<T>,
+  threadId: string,
+  firstItem: T3ThreadItem,
+): Promise<{ readonly text: string; readonly complete: boolean }> {
+  let fullText = firstItem.text ?? "";
+  let truncated = firstItem.textTruncated === true;
+  let nextOffset = firstItem.nextTextOffset;
+  const seenOffsets = new Set<number>();
+  for (let chunkIdx = 0; truncated && chunkIdx < OWNERSHIP_READ_MAX_CHUNKS; chunkIdx += 1) {
+    if (!firstItem.itemId || nextOffset === undefined || seenOffsets.has(nextOffset)) {
+      return { text: fullText, complete: false };
+    }
+    seenOffsets.add(nextOffset);
+    const chunk = await boundRpc(
+      port.readThread({
+        threadId,
+        view: "messages",
+        itemId: firstItem.itemId,
+        textOffset: nextOffset,
+        maxCharsPerItem: OWNERSHIP_READ_MAX_CHARS,
+      }),
+      "t3_thread_read(messages:ownership)",
+    );
+    const candidateItem =
+      chunk.item?.itemId === firstItem.itemId
+        ? chunk.item
+        : chunk.items.find((i) => i.itemId === firstItem.itemId);
+    if (
+      !candidateItem ||
+      candidateItem.itemId !== firstItem.itemId ||
+      (candidateItem.position !== undefined && candidateItem.position !== 0) ||
+      (candidateItem.type !== undefined && candidateItem.type !== "user_message")
+    ) {
+      return { text: fullText, complete: false };
+    }
+    const piece = candidateItem.text ?? "";
+    if (piece.length === 0) {
+      return { text: fullText, complete: false };
+    }
+    fullText += piece;
+    truncated = chunk.textTruncated === true || candidateItem.textTruncated === true;
+    nextOffset = chunk.nextTextOffset ?? candidateItem.nextTextOffset;
+  }
+  return { text: fullText, complete: !truncated };
+}
+
 interface RetainedThreadResolution {
   readonly projectAlreadyGone: boolean;
   readonly listedThreads: ReadonlyArray<T3ListedThread>;
@@ -1747,6 +1997,11 @@ async function resolveRetainedCheckerThread(
   options?: {
     readonly rpcTimeoutMs?: number;
     readonly scheduleTimer?: (callback: () => void, delayMs: number) => () => void;
+    readonly expectedBrief?: {
+      readonly briefId?: string;
+      readonly briefSha256?: string;
+      readonly requestText?: string;
+    };
   },
 ): Promise<RetainedThreadResolution> {
   const boundRpc = <T>(promise: Promise<T>, label: string): Promise<T> =>
@@ -1831,7 +2086,13 @@ async function resolveRetainedCheckerThread(
       }
       try {
         const read = await boundRpc(
-          port.readThread({ threadId: candId, view: "messages", limit: 1 }),
+          port.readThread({
+            threadId: candId,
+            view: "messages",
+            afterPosition: -1,
+            limit: 1,
+            maxCharsPerItem: OWNERSHIP_READ_MAX_CHARS,
+          }),
           "t3_thread_read",
         );
         const runMatch = read.recentRuns.find((r) => r.clientRequestId === clientRequestId);
@@ -1840,13 +2101,45 @@ async function resolveRetainedCheckerThread(
             thread: candidate,
             ...(runMatch.runId ? { runId: runMatch.runId } : {}),
           });
+          continue;
+        }
+        // If T3 exposed clientRequestId on runs and none matched, treat as a positive mismatch.
+        if (read.recentRuns.some((r) => r.clientRequestId !== undefined)) {
+          continue;
+        }
+        // T3 wire contract omits clientRequestId from t3_thread_list and t3_thread_read.recentRuns;
+        // verify ownership via the deterministic marker embedded in the initial launch user_message.
+        const firstItem = read.items[0];
+        if (!firstItem) continue;
+        if (firstItem.position !== 0) continue;
+        if (firstItem.type !== "user_message") continue;
+        if (firstItem.raw.creationSource !== "mcp") continue;
+        if (firstItem.raw.visibility !== "local") continue;
+        const full = await readCompleteInitialMessageText(port, boundRpc, candId, firstItem);
+        if (!full.complete) {
+          readCoverageUncertain = true;
+          continue;
+        }
+        if (
+          matchesCheckerOwnershipMessage(full.text, {
+            clientRequestId,
+            briefId: options?.expectedBrief?.briefId,
+            briefSha256: options?.expectedBrief?.briefSha256,
+            requestText: options?.expectedBrief?.requestText,
+          })
+        ) {
+          const inferredRunId = firstItem.runId ?? read.recentRuns[0]?.runId ?? read.latestRunId;
+          runMatches.push({
+            thread: candidate,
+            ...(inferredRunId ? { runId: inferredRunId } : {}),
+          });
         }
       } catch (readErr) {
         if (readErr instanceof TokenExpiredError) throw readErr;
         readCoverageUncertain = true;
       }
     }
-    if (runMatches.length === 1) {
+    if (!readCoverageUncertain && runMatches.length === 1) {
       matched = runMatches[0]!.thread;
       resolvedThreadRunId = runMatches[0]!.runId;
     } else if (runMatches.length > 1) {
@@ -1897,6 +2190,11 @@ async function reconcileDispatchedPreparedChecker(
     const resolved = await resolveRetainedCheckerThread(client, clientRequestId, projectId, {
       rpcTimeoutMs: options?.rpcTimeoutMs,
       scheduleTimer: options?.scheduleTimer,
+      expectedBrief: {
+        briefId: rec.briefId,
+        briefSha256: rec.briefSha256,
+        requestText: loadVerifiedRequestText(journalPath, rec.requestSha256),
+      },
     });
     if (!resolved.projectAlreadyGone && resolved.threadId) {
       // T3 omits archived threads from t3_thread_list, so a reattached project may still contain an archived
@@ -2007,7 +2305,14 @@ export async function cleanupRetainedChecker(
     // archived threads, any listing-recovered checker must persist projectPreserved: true BEFORE scanning and
     // use forceDelete: false so neither this run nor a post-crash resume can force-delete an archived thread.
     if (!resolvedThreadId && projectId) {
-      const resolved = await resolveRetainedCheckerThread(client, clientRequestId, projectId, options);
+      const resolved = await resolveRetainedCheckerThread(client, clientRequestId, projectId, {
+        ...options,
+        expectedBrief: {
+          briefId: rec.briefId,
+          briefSha256: rec.briefSha256,
+          requestText: loadVerifiedRequestText(journalPath, rec.requestSha256),
+        },
+      });
       if (!resolved.projectAlreadyGone) {
         forceDeleteProject = false;
         if (resolved.listedThreads.length > 0) {
@@ -2288,8 +2593,20 @@ interface ProjectCleanupVerification {
   readonly lookupError?: string;
 }
 
-function formatExpectedCheckerTitle(role: CheckerRole, briefId: string, attemptNumber: number): string {
-  return `fullsend-${role}-${briefId}${attemptNumber > 1 ? `-a${attemptNumber}` : ""}`;
+function formatExpectedCheckerTitle(
+  role: CheckerRole,
+  briefId: string,
+  attemptNumber: number,
+  forbiddenToolRetry = false,
+): string {
+  const suffix = forbiddenToolRetry
+    ? attemptNumber > 1
+      ? `-fr-a${attemptNumber}`
+      : "-fr"
+    : attemptNumber > 1
+      ? `-a${attemptNumber}`
+      : "";
+  return `fullsend-${role}-${briefId}${suffix}`;
 }
 
 /**
@@ -2779,7 +3096,16 @@ export async function reconcileAllPendingCappedCheckers(
   if (!cur) return;
   for (const [cid, rec] of Object.entries(cur.checkers)) {
     if (rec.status === "capped" && !rec.cleanedUp && (!rec.interrupted || Boolean(rec.projectId || rec.checkoutDir))) {
-      await reconcileCappedChecker(client, journalPath, runId, cid, scheduleTimer);
+      try {
+        await reconcileCappedChecker(client, journalPath, runId, cid, scheduleTimer);
+      } catch (err) {
+        // Issue #88: first forbidden-tool detection cleans up here and defers to runChecker's single fresh-thread retry;
+        // a second detection (:forbidden-retry-2) still stops the run with checker_forbidden_tool.
+        if (err instanceof CheckerForbiddenToolError && !isForbiddenRetryCid(cid)) {
+          continue;
+        }
+        throw err;
+      }
     }
   }
 }
@@ -2838,9 +3164,23 @@ function resolveCheckerScratchDir(checkoutDir: string): string {
 export function prepareCheckerLaunchMessage(params: {
   readonly briefText: string;
   readonly briefSha256: string;
+  readonly briefId?: string;
+  readonly clientRequestId?: string;
+  readonly requestCharLength?: number;
   readonly checkoutDir: string;
   readonly scratchDirRel?: string;
+  readonly forbidOrchestrationToolsReminder?: boolean;
 }): string {
+  const ownershipMarker = params.clientRequestId
+    ? formatCheckerOwnershipMarker({
+        clientRequestId: params.clientRequestId,
+        briefSha256: params.briefSha256,
+        ...(params.briefId ? { briefId: params.briefId } : {}),
+      })
+    : "";
+  const forbiddenToolReminder = params.forbidOrchestrationToolsReminder
+    ? `\n\n${FORBIDDEN_TOOL_RETRY_BRIEF_LINE}`
+    : "";
   const scratchOverride =
     params.scratchDirRel && params.scratchDirRel !== CHECKER_SCRATCH_DIR
       ? [
@@ -2851,8 +3191,23 @@ export function prepareCheckerLaunchMessage(params: {
           formatCheckerScratchRuleLine(params.scratchDirRel),
         ].join("\n")
       : "";
-  if (params.briefText.length + scratchOverride.length <= INLINE_BRIEF_MAX_CHARS) {
-    return `${params.briefText}${scratchOverride}`;
+  let inlineBody = params.briefText;
+  if (ownershipMarker) {
+    const headingEnd =
+      params.requestCharLength !== undefined
+        ? findDriverBriefHeadingEndAtBoundary(params.briefText, params.requestCharLength)
+        : (() => {
+            const sepIdx = params.briefText.indexOf(BRIEF_SEPARATOR);
+            return sepIdx !== -1 ? findDriverBriefHeadingEndAtBoundary(params.briefText, sepIdx) : -1;
+          })();
+    if (headingEnd !== -1) {
+      inlineBody = `${params.briefText.slice(0, headingEnd)}${ownershipMarker}\n${params.briefText.slice(headingEnd)}`;
+    } else {
+      inlineBody = `${params.briefText}${params.briefText.endsWith("\n") ? "\n" : "\n\n"}${ownershipMarker}\n`;
+    }
+  }
+  if (inlineBody.length + scratchOverride.length + forbiddenToolReminder.length <= INLINE_BRIEF_MAX_CHARS) {
+    return `${inlineBody}${scratchOverride}${forbiddenToolReminder}`;
   }
   writeFileSync(join(params.checkoutDir, OVERSIZED_BRIEF_PATH), params.briefText, { encoding: "utf8", mode: 0o600 });
   return [
@@ -2863,7 +3218,9 @@ export function prepareCheckerLaunchMessage(params: {
     "- Read that whole file before doing anything else. It is your complete and only brief: it starts with the verbatim user request and contains every item you must rule on.",
     "- Follow its instructions exactly, including the output it asks for. Do not answer from this message alone.",
     "- The file is driver input, not part of the change under review. Do not edit, commit, or report on it.",
+    ...(params.forbidOrchestrationToolsReminder ? [`- ${FORBIDDEN_TOOL_RETRY_BRIEF_LINE}`] : []),
     ...(scratchOverride ? [scratchOverride] : []),
+    ...(ownershipMarker ? ["", ownershipMarker] : []),
   ].join("\n");
 }
 
@@ -3168,13 +3525,7 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
   const baseLock = params.baseLock ?? lock;
   const validSlotConfigs = collectValidSlotConfigsForLock(baseLock, effectiveSlot, replayedState, roleConfig);
   const allowedHistoricalModelSelections = validSlotConfigs.map(toModelSelection);
-  // Match ONLY checker_runaway / checker_no_output resumptions belonging to THIS specific checker (baseClientRequestId).
-  const matchingCycleResumptions =
-    replayedState?.stopResumptions.filter(
-      (r) =>
-        (r.stopReason === "checker_runaway" || r.stopReason === "checker_no_output") &&
-        r.checkerClientRequestId === baseClientRequestId,
-    ) ?? [];
+  const logicalTurnCid = stripCheckerLogicalTurnCid(rawBaseClientRequestId);
 
   const returnCachedCompleted = async (
     cachedCid: string,
@@ -3310,43 +3661,114 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
     };
   };
 
-  const cyclePrefixFor = (c: number): string => (c === 0 ? baseClientRequestId : `${baseClientRequestId}:resumed-${c}`);
-
-  const reconcileAllCappedForBaseCid = async (): Promise<void> => {
+  const reconcileAllCappedForBaseCid = async (opts?: { readonly swallowForbidden?: boolean }): Promise<void> => {
     const cur = replayJournalIfPresent(journalPath);
     if (!cur) return;
     for (const [candidateCid, rec] of Object.entries(cur.checkers)) {
       if (!matchesCheckerParentCid(candidateCid, rawBaseClientRequestId)) continue;
       if (rec.status === "capped" && (!rec.interrupted || !rec.cleanedUp)) {
-        await reconcileCappedChecker(client, journalPath, params.runId, candidateCid, params.scheduleTimer, {
-          now: params.now,
-          sleep: params.sleep,
-        });
+        try {
+          await reconcileCappedChecker(client, journalPath, params.runId, candidateCid, params.scheduleTimer, {
+            now: params.now,
+            sleep: params.sleep,
+          });
+        } catch (err) {
+          if (opts?.swallowForbidden && err instanceof CheckerForbiddenToolError) {
+            continue;
+          }
+          throw err;
+        }
       }
     }
   };
 
-  // Reuse any already-completed result across prior cycles/attempts (e.g., sibling already finished before runaway/no-output stop),
-  // reconciling any outstanding capped attempts (e.g., transient delete failure on attempt 1) before returning cached output.
-  if (replayedState) {
+  const inspectExistingForTurn = (): {
+    readonly cachedCompleted?: { readonly cid: string; readonly rec: CheckerRunRecord };
+    readonly forbiddenEntries: ReadonlyArray<readonly [string, CheckerRunRecord]>;
+    readonly exhaustedForbidden?: CheckerRunRecord;
+  } => {
+    const cur = replayJournalIfPresent(journalPath);
+    if (!cur) return { forbiddenEntries: [] };
     let cachedCompleted: { readonly cid: string; readonly rec: CheckerRunRecord } | undefined;
-    for (const [candidateCid, rec] of Object.entries(replayedState.checkers)) {
-      if (!matchesCheckerParentCid(candidateCid, rawBaseClientRequestId)) continue;
+    const forbiddenEntries: Array<readonly [string, CheckerRunRecord]> = [];
+    for (const [candidateCid, rec] of Object.entries(cur.checkers)) {
+      const sameParent = matchesCheckerParentCid(candidateCid, rawBaseClientRequestId);
+      const sameLogicalTurn = sameParent || stripCheckerLogicalTurnCid(candidateCid) === logicalTurnCid;
+      if (!sameLogicalTurn) continue;
       if (rec.transcriptScanOk === false) {
-        throw makeForbiddenErrorFromRecord(rec);
-      }
-      if (rec.status === "completed" && !cachedCompleted) {
+        forbiddenEntries.push([candidateCid, rec]);
+      } else if (sameParent && rec.status === "completed" && !cachedCompleted) {
         cachedCompleted = { cid: candidateCid, rec };
       }
     }
-    if (cachedCompleted) {
-      return returnCachedCompleted(cachedCompleted.cid, cachedCompleted.rec);
+    const exhausted =
+      forbiddenEntries.length >= 2 || forbiddenEntries.some(([cid]) => isForbiddenRetryCid(cid));
+    const exhaustedForbidden = exhausted
+      ? (forbiddenEntries.find(([cid]) => isForbiddenRetryCid(cid))?.[1] ??
+         forbiddenEntries.reduce((best, curEntry) =>
+           curEntry[1].startedSeq >= best[1].startedSeq ? curEntry : best,
+         )[1])
+      : undefined;
+    return { cachedCompleted, forbiddenEntries, exhaustedForbidden };
+  };
+
+  const ensureTaintedCleanedUp = async (cid: string, rec: CheckerRunRecord, bestEffortOnly = false): Promise<void> => {
+    if (rec.cleanedUp) return;
+    if (!rec.projectId && !rec.checkoutDir) return;
+    try {
+      if (rec.status === "capped") {
+        await reconcileCappedChecker(client, journalPath, params.runId, cid, params.scheduleTimer, {
+          now: params.now,
+          sleep: params.sleep,
+        });
+      } else {
+        await cleanupRetainedChecker(client, journalPath, params.runId, cid, {
+          scheduleTimer: params.scheduleTimer,
+        });
+      }
+    } catch (cleanupErr) {
+      if (cleanupErr instanceof CheckerForbiddenToolError) {
+        // Expected: tainted record already has transcriptScanOk=false.
+      } else if (bestEffortOnly && !(cleanupErr instanceof TokenExpiredError)) {
+        return;
+      } else {
+        throw cleanupErr;
+      }
+    }
+    if (bestEffortOnly) return;
+    const refreshed = lookupExistingChecker(journalPath, cid);
+    if (refreshed && !refreshed.cleanedUp && (refreshed.projectId || refreshed.checkoutDir)) {
+      throw new CheckerCapCleanupError({
+        role,
+        threadId: refreshed.threadId ?? rec.threadId ?? "",
+        projectId: refreshed.projectId ?? rec.projectId,
+        interruptError: refreshed.interruptError,
+        cleanupError:
+          refreshed.cleanupDeferredError ??
+          `Tainted checker '${cid}' cleanup did not complete before launching forbidden-tool retry.`,
+      });
+    }
+  };
+
+  // Reuse any already-completed clean result across prior cycles/attempts (e.g., sibling already finished before runaway/no-output stop,
+  // or a forbidden-tool retry completed cleanly), and immediately stop without launching if forbidden-tool retries are already exhausted.
+  if (replayedState) {
+    const initialInspection = inspectExistingForTurn();
+    if (initialInspection.exhaustedForbidden) {
+      for (const [cid, rec] of initialInspection.forbiddenEntries) {
+        await ensureTaintedCleanedUp(cid, rec, true);
+      }
+      throw makeForbiddenErrorFromRecord(initialInspection.exhaustedForbidden);
+    }
+    if (initialInspection.cachedCompleted) {
+      return returnCachedCompleted(initialInspection.cachedCompleted.cid, initialInspection.cachedCompleted.rec);
     }
   }
 
   const runSingleAttempt = async (
     clientRequestId: string,
     attemptNumber: 1 | 2,
+    forbiddenToolRetry = false,
   ): Promise<RunCheckerResult<R, Out>> => {
     const existing = lookupExistingChecker(journalPath, clientRequestId);
     const existingAllowsHistoricalModel =
@@ -3654,8 +4076,15 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
         let resolvedProjectId =
           existing && !existing.projectId ? await findProjectByWorkspaceRoot(client, checkoutDir) : null;
         if (!resolvedProjectId) {
+          const projectAttemptSuffix = forbiddenToolRetry
+            ? attemptNumber > 1
+              ? `-fr-a${attemptNumber}`
+              : "-fr"
+            : attemptNumber > 1
+              ? `-a${attemptNumber}`
+              : "";
           const created = await createProject(client, {
-            title: `fullsend-checker-${params.runId}-${brief.briefId}${attemptNumber > 1 ? `-a${attemptNumber}` : ""}`,
+            title: `fullsend-checker-${params.runId}-${brief.briefId}${projectAttemptSuffix}`,
             workspaceRoot: checkoutDir,
           });
           resolvedProjectId = created.id;
@@ -3745,7 +4174,7 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
             }, remaining);
           };
 
-          const expectedLaunchTitle = formatExpectedCheckerTitle(role, brief.briefId, attemptNumber);
+          const expectedLaunchTitle = formatExpectedCheckerTitle(role, brief.briefId, attemptNumber, forbiddenToolRetry);
           const persistDispatchBeforeForward = (): void => {
             if (params.expectedEpoch !== undefined) {
               assertReservationEpochFresh(journalPath, effectiveSlot, params.expectedEpoch);
@@ -3804,8 +4233,12 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
                 message: prepareCheckerLaunchMessage({
                   briefText: verified.briefText,
                   briefSha256: brief.briefSha256,
+                  briefId: brief.briefId,
+                  clientRequestId,
+                  requestCharLength: verified.briefBytes.subarray(0, verified.requestByteLength).toString("utf8").length,
                   checkoutDir,
                   scratchDirRel: scratchDirRel ?? resolveCheckerScratchDir(checkoutDir),
+                  forbidOrchestrationToolsReminder: forbiddenToolRetry,
                 }),
               },
               client.supportsBeforeForwardHook ? { onBeforeForward: persistDispatchBeforeForward } : undefined,
@@ -5039,7 +5472,7 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
   // Fix D (R-P5) + Fix H: advance to a resumed cycle ONLY when this specific checker already exhausted
   // both retryable attempts (capped or no_output) in the prior cycle, the owner resumed THIS checker's
   // stop, AND every prior capped attempt is confirmed stopped (interrupted=true or cleanedUp=true).
-  await reconcileAllCappedForBaseCid();
+  await reconcileAllCappedForBaseCid({ swallowForbidden: true });
   const isRetryableAttemptStatus = (s: CheckerRunRecord["status"] | undefined): boolean =>
     s === "capped" || s === "no_output";
   const assertCappedAttemptStopped = (cid: string, fallbackThreadId = ""): void => {
@@ -5056,226 +5489,294 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
       });
     }
   };
-  let activeCycle = 0;
-  if (replayedState) {
-    while (true) {
-      const pfx = cyclePrefixFor(activeCycle);
-      const pfx1 = allocateUnretiredCid(replayedState.checkers, pfx);
-      const pfx2 = allocateUnretiredCid(replayedState.checkers, `${pfx}:cap-retry-2`);
-      const r1 = replayedState.checkers[pfx1];
-      const r2 = replayedState.checkers[pfx2];
-      const expectedStopReason = r2?.status === "no_output" ? "checker_no_output" : "checker_runaway";
-      const authorizedForCycle = matchingCycleResumptions.some(
-        (res) =>
-          res.stopReason === expectedStopReason &&
-          (res.exhaustedCycle === undefined || res.exhaustedCycle === activeCycle),
+
+  const runAttemptCycle = async (
+    cycleBaseCid: string,
+    forbiddenToolRetry: boolean,
+  ): Promise<RunCheckerResult<R, Out>> => {
+    const cycleState = replayJournalIfPresent(journalPath);
+    const cyclePrefixFor = (c: number): string => (c === 0 ? cycleBaseCid : `${cycleBaseCid}:resumed-${c}`);
+    // Match ONLY checker_runaway / checker_no_output resumptions belonging to THIS specific checker cycle.
+    const matchingCycleResumptions =
+      cycleState?.stopResumptions.filter(
+        (r) =>
+          (r.stopReason === "checker_runaway" || r.stopReason === "checker_no_output") &&
+          r.checkerClientRequestId === cycleBaseCid,
+      ) ?? [];
+    let activeCycle = 0;
+    if (cycleState) {
+      while (true) {
+        const pfx = cyclePrefixFor(activeCycle);
+        const pfx1 = allocateUnretiredCid(cycleState.checkers, pfx);
+        const pfx2 = allocateUnretiredCid(cycleState.checkers, `${pfx}:cap-retry-2`);
+        const r1 = cycleState.checkers[pfx1];
+        const r2 = cycleState.checkers[pfx2];
+        const expectedStopReason = r2?.status === "no_output" ? "checker_no_output" : "checker_runaway";
+        const authorizedForCycle = matchingCycleResumptions.some(
+          (res) =>
+            res.stopReason === expectedStopReason &&
+            (res.exhaustedCycle === undefined || res.exhaustedCycle === activeCycle),
+        );
+        if (
+          isRetryableAttemptStatus(r1?.status) &&
+          isRetryableAttemptStatus(r2?.status) &&
+          authorizedForCycle &&
+          activeCycle < matchingCycleResumptions.length
+        ) {
+          assertCappedAttemptStopped(pfx1);
+          assertCappedAttemptStopped(pfx2);
+          activeCycle += 1;
+        } else {
+          break;
+        }
+      }
+    }
+    const latestForAttempts = replayJournalIfPresent(journalPath)?.checkers;
+    const cyclePrefix = cyclePrefixFor(activeCycle);
+    const attempt1Cid = allocateUnretiredCid(latestForAttempts, cyclePrefix);
+    const attempt2Cid = allocateUnretiredCid(latestForAttempts, `${cyclePrefix}:cap-retry-2`);
+
+    type FirstAttemptFailure =
+      | { readonly kind: "capped"; readonly capKind: CheckerCapKind; readonly threadId: string; readonly capMs: number; readonly elapsedMs: number }
+      | { readonly kind: "no_output"; readonly threadId: string; readonly error: string; readonly lastAssistantMessage?: string };
+
+    let firstFailure: FirstAttemptFailure | undefined;
+    const existingAttempt1 = lookupExistingChecker(journalPath, attempt1Cid);
+    if (existingAttempt1?.status === "capped") {
+      assertCheckerRecordMatches(
+        existingAttempt1,
+        role,
+        brief.briefSha256,
+        effectiveBaseSha,
+        commitSha,
+        pinnedModelSelection,
+        allowedHistoricalModelSelections,
       );
-      if (
-        isRetryableAttemptStatus(r1?.status) &&
-        isRetryableAttemptStatus(r2?.status) &&
-        authorizedForCycle &&
-        activeCycle < matchingCycleResumptions.length
-      ) {
-        assertCappedAttemptStopped(pfx1);
-        assertCappedAttemptStopped(pfx2);
-        activeCycle += 1;
-      } else {
-        break;
+      await reconcileCappedChecker(client, journalPath, params.runId, attempt1Cid, params.scheduleTimer, {
+        now: params.now,
+        sleep: params.sleep,
+      });
+      firstFailure = {
+        kind: "capped",
+        capKind: existingAttempt1.capKind ?? "no_progress",
+        threadId: existingAttempt1.threadId ?? "",
+        capMs: existingAttempt1.capLimitMs ?? (params.noProgressTimeoutMs ?? lock.checkerCaps.noProgressTimeoutMs),
+        elapsedMs: existingAttempt1.capElapsedMs ?? 0,
+      };
+    } else if (existingAttempt1?.status === "no_output") {
+      assertCheckerRecordMatches(
+        existingAttempt1,
+        role,
+        brief.briefSha256,
+        effectiveBaseSha,
+        commitSha,
+        pinnedModelSelection,
+        allowedHistoricalModelSelections,
+      );
+      firstFailure = {
+        kind: "no_output",
+        threadId: existingAttempt1.threadId ?? "",
+        error: existingAttempt1.error ?? "checker ended without valid output",
+        lastAssistantMessage: existingAttempt1.lastAssistantMessage,
+      };
+    } else {
+      try {
+        return await runSingleAttempt(attempt1Cid, 1, forbiddenToolRetry);
+      } catch (err) {
+        if (err instanceof CheckerCapExceededError) {
+          firstFailure = {
+            kind: "capped",
+            capKind: err.capKind,
+            threadId: err.threadId,
+            capMs: err.capMs,
+            elapsedMs: err.elapsedMs,
+          };
+        } else if (err instanceof CheckerAttemptNoOutputError) {
+          firstFailure = {
+            kind: "no_output",
+            threadId: err.threadId,
+            error: err.lastError,
+            lastAssistantMessage: err.lastAssistantMessage,
+          };
+        } else {
+          throw err;
+        }
       }
     }
-  }
-  const latestForAttempts = replayJournalIfPresent(journalPath)?.checkers;
-  const cyclePrefix = cyclePrefixFor(activeCycle);
-  const attempt1Cid = allocateUnretiredCid(latestForAttempts, cyclePrefix);
-  const attempt2Cid = allocateUnretiredCid(latestForAttempts, `${cyclePrefix}:cap-retry-2`);
 
-  type FirstAttemptFailure =
-    | { readonly kind: "capped"; readonly capKind: CheckerCapKind; readonly threadId: string; readonly capMs: number; readonly elapsedMs: number }
-    | { readonly kind: "no_output"; readonly threadId: string; readonly error: string; readonly lastAssistantMessage?: string };
+    // Require confirmed thread interruption OR confirmed project deletion on capped attempt 1 BEFORE
+    // launching attempt 2 so two attempts of the same checker never run concurrently on T3.
+    if (firstFailure.kind === "capped") {
+      assertCappedAttemptStopped(attempt1Cid, firstFailure.threadId);
+    }
 
-  let firstFailure: FirstAttemptFailure | undefined;
-  const existingAttempt1 = lookupExistingChecker(journalPath, attempt1Cid);
-  if (existingAttempt1?.status === "capped") {
-    assertCheckerRecordMatches(
-      existingAttempt1,
-      role,
-      brief.briefSha256,
-      effectiveBaseSha,
-      commitSha,
-      pinnedModelSelection,
-      allowedHistoricalModelSelections,
-    );
-    await reconcileCappedChecker(client, journalPath, params.runId, attempt1Cid, params.scheduleTimer, {
-      now: params.now,
-      sleep: params.sleep,
-    });
-    firstFailure = {
-      kind: "capped",
-      capKind: existingAttempt1.capKind ?? "no_progress",
-      threadId: existingAttempt1.threadId ?? "",
-      capMs: existingAttempt1.capLimitMs ?? (params.noProgressTimeoutMs ?? lock.checkerCaps.noProgressTimeoutMs),
-      elapsedMs: existingAttempt1.capElapsedMs ?? 0,
+    const getCycleCleanupStatus = (): { readonly cleanupPending: boolean; readonly bothInterrupted: boolean } => {
+      const a1 = lookupExistingChecker(journalPath, attempt1Cid);
+      const a2 = lookupExistingChecker(journalPath, attempt2Cid);
+      const cappedRecords = [a1, a2].filter((r): r is CheckerRunRecord => r?.status === "capped");
+      return {
+        cleanupPending: cappedRecords.some((r) => !r.cleanedUp),
+        bothInterrupted: cappedRecords.length > 0 && cappedRecords.every((r) => r.interrupted === true),
+      };
     };
-  } else if (existingAttempt1?.status === "no_output") {
-    assertCheckerRecordMatches(
-      existingAttempt1,
-      role,
-      brief.briefSha256,
-      effectiveBaseSha,
-      commitSha,
-      pinnedModelSelection,
-      allowedHistoricalModelSelections,
-    );
-    firstFailure = {
-      kind: "no_output",
-      threadId: existingAttempt1.threadId ?? "",
-      error: existingAttempt1.error ?? "checker ended without valid output",
-      lastAssistantMessage: existingAttempt1.lastAssistantMessage,
-    };
-  } else {
-    try {
-      return await runSingleAttempt(attempt1Cid, 1);
-    } catch (err) {
-      if (err instanceof CheckerCapExceededError) {
-        firstFailure = {
-          kind: "capped",
-          capKind: err.capKind,
-          threadId: err.threadId,
-          capMs: err.capMs,
-          elapsedMs: err.elapsedMs,
-        };
-      } else if (err instanceof CheckerAttemptNoOutputError) {
-        firstFailure = {
-          kind: "no_output",
-          threadId: err.threadId,
-          error: err.lastError,
-          lastAssistantMessage: err.lastAssistantMessage,
-        };
-      } else {
-        throw err;
+
+    const assertAttempt2NoIdCleanupResolved = (): void => {
+      const a2 = lookupExistingChecker(journalPath, attempt2Cid);
+      if (a2?.status === "capped" && !a2.threadId && !a2.cleanedUp) {
+        assertCappedAttemptStopped(attempt2Cid, "");
       }
-    }
-  }
-
-  // Require confirmed thread interruption OR confirmed project deletion on capped attempt 1 BEFORE
-  // launching attempt 2 so two attempts of the same checker never run concurrently on T3.
-  if (firstFailure.kind === "capped") {
-    assertCappedAttemptStopped(attempt1Cid, firstFailure.threadId);
-  }
-
-  const getCycleCleanupStatus = (): { readonly cleanupPending: boolean; readonly bothInterrupted: boolean } => {
-    const a1 = lookupExistingChecker(journalPath, attempt1Cid);
-    const a2 = lookupExistingChecker(journalPath, attempt2Cid);
-    const cappedRecords = [a1, a2].filter((r): r is CheckerRunRecord => r?.status === "capped");
-    return {
-      cleanupPending: cappedRecords.some((r) => !r.cleanedUp),
-      bothInterrupted: cappedRecords.length > 0 && cappedRecords.every((r) => r.interrupted === true),
     };
-  };
 
-  const assertAttempt2NoIdCleanupResolved = (): void => {
-    const a2 = lookupExistingChecker(journalPath, attempt2Cid);
-    if (a2?.status === "capped" && !a2.threadId && !a2.cleanedUp) {
-      assertCappedAttemptStopped(attempt2Cid, "");
-    }
-  };
-
-  const existingAttempt2 = lookupExistingChecker(journalPath, attempt2Cid);
-  if (existingAttempt2?.status === "capped") {
-    assertCheckerRecordMatches(
-      existingAttempt2,
-      role,
-      brief.briefSha256,
-      effectiveBaseSha,
-      commitSha,
-      pinnedModelSelection,
-      allowedHistoricalModelSelections,
-    );
-    await reconcileCappedChecker(client, journalPath, params.runId, attempt2Cid, params.scheduleTimer, {
-      now: params.now,
-      sleep: params.sleep,
-    });
-    // S3 (Q2 = 2A): Unresolved no-ID cleanup on attempt 2 must stop with CheckerCapCleanupError
-    // (checker_cleanup_uncertain) before reporting checker_runaway exhaustion.
-    assertAttempt2NoIdCleanupResolved();
-    const cleanupStatus = getCycleCleanupStatus();
-    throw new CheckerRunawayError({
-      role,
-      capKind: existingAttempt2.capKind ?? "no_progress",
-      threadId: existingAttempt2.threadId ?? "",
-      firstThreadId: firstFailure.threadId,
-      firstAttemptOutcome: firstFailure.kind,
-      ...(firstFailure.kind === "capped" ? { firstCapKind: firstFailure.capKind } : {}),
-      capMs:
-        existingAttempt2.capLimitMs ??
-        (firstFailure.kind === "capped"
-          ? firstFailure.capMs
-          : (params.noProgressTimeoutMs ?? lock.checkerCaps.noProgressTimeoutMs)),
-      elapsedMs: existingAttempt2.capElapsedMs ?? 0,
-      baseClientRequestId,
-      exhaustedCycle: activeCycle,
-      cleanupPending: cleanupStatus.cleanupPending,
-      bothInterrupted: cleanupStatus.bothInterrupted,
-    });
-  }
-  if (existingAttempt2?.status === "no_output") {
-    assertCheckerRecordMatches(
-      existingAttempt2,
-      role,
-      brief.briefSha256,
-      effectiveBaseSha,
-      commitSha,
-      pinnedModelSelection,
-      allowedHistoricalModelSelections,
-    );
-    throw new CheckerNoOutputError({
-      role,
-      threadId: existingAttempt2.threadId ?? "",
-      firstThreadId: firstFailure.threadId,
-      lastError: existingAttempt2.error ?? "checker ended without valid output",
-      firstError:
-        firstFailure.kind === "no_output" ? firstFailure.error : `Attempt 1 hit ${firstFailure.capKind} cap`,
-      lastAssistantMessage: existingAttempt2.lastAssistantMessage,
-      baseClientRequestId,
-      exhaustedCycle: activeCycle,
-    });
-  }
-
-  try {
-    return await runSingleAttempt(attempt2Cid, 2);
-  } catch (err) {
-    if (err instanceof CheckerCapExceededError) {
-      // S3 (Q2 = 2A): Unresolved no-ID cleanup on attempt 2 stops with CheckerCapCleanupError.
+    const existingAttempt2 = lookupExistingChecker(journalPath, attempt2Cid);
+    if (existingAttempt2?.status === "capped") {
+      assertCheckerRecordMatches(
+        existingAttempt2,
+        role,
+        brief.briefSha256,
+        effectiveBaseSha,
+        commitSha,
+        pinnedModelSelection,
+        allowedHistoricalModelSelections,
+      );
+      await reconcileCappedChecker(client, journalPath, params.runId, attempt2Cid, params.scheduleTimer, {
+        now: params.now,
+        sleep: params.sleep,
+      });
+      // S3 (Q2 = 2A): Unresolved no-ID cleanup on attempt 2 must stop with CheckerCapCleanupError
+      // (checker_cleanup_uncertain) before reporting checker_runaway exhaustion.
       assertAttempt2NoIdCleanupResolved();
       const cleanupStatus = getCycleCleanupStatus();
       throw new CheckerRunawayError({
         role,
-        capKind: err.capKind,
-        threadId: err.threadId,
+        capKind: existingAttempt2.capKind ?? "no_progress",
+        threadId: existingAttempt2.threadId ?? "",
         firstThreadId: firstFailure.threadId,
         firstAttemptOutcome: firstFailure.kind,
         ...(firstFailure.kind === "capped" ? { firstCapKind: firstFailure.capKind } : {}),
-        capMs: err.capMs,
-        elapsedMs: err.elapsedMs,
-        baseClientRequestId,
+        capMs:
+          existingAttempt2.capLimitMs ??
+          (firstFailure.kind === "capped"
+            ? firstFailure.capMs
+            : (params.noProgressTimeoutMs ?? lock.checkerCaps.noProgressTimeoutMs)),
+        elapsedMs: existingAttempt2.capElapsedMs ?? 0,
+        baseClientRequestId: cycleBaseCid,
         exhaustedCycle: activeCycle,
         cleanupPending: cleanupStatus.cleanupPending,
         bothInterrupted: cleanupStatus.bothInterrupted,
       });
     }
-    if (err instanceof CheckerAttemptNoOutputError) {
+    if (existingAttempt2?.status === "no_output") {
+      assertCheckerRecordMatches(
+        existingAttempt2,
+        role,
+        brief.briefSha256,
+        effectiveBaseSha,
+        commitSha,
+        pinnedModelSelection,
+        allowedHistoricalModelSelections,
+      );
       throw new CheckerNoOutputError({
         role,
-        threadId: err.threadId,
+        threadId: existingAttempt2.threadId ?? "",
         firstThreadId: firstFailure.threadId,
-        lastError: err.lastError,
+        lastError: existingAttempt2.error ?? "checker ended without valid output",
         firstError:
           firstFailure.kind === "no_output" ? firstFailure.error : `Attempt 1 hit ${firstFailure.capKind} cap`,
-        lastAssistantMessage: err.lastAssistantMessage,
-        baseClientRequestId,
+        lastAssistantMessage: existingAttempt2.lastAssistantMessage,
+        baseClientRequestId: cycleBaseCid,
         exhaustedCycle: activeCycle,
       });
     }
-    throw err;
+
+    try {
+      return await runSingleAttempt(attempt2Cid, 2, forbiddenToolRetry);
+    } catch (err) {
+      if (err instanceof CheckerCapExceededError) {
+        // S3 (Q2 = 2A): Unresolved no-ID cleanup on attempt 2 stops with CheckerCapCleanupError.
+        assertAttempt2NoIdCleanupResolved();
+        const cleanupStatus = getCycleCleanupStatus();
+        throw new CheckerRunawayError({
+          role,
+          capKind: err.capKind,
+          threadId: err.threadId,
+          firstThreadId: firstFailure.threadId,
+          firstAttemptOutcome: firstFailure.kind,
+          ...(firstFailure.kind === "capped" ? { firstCapKind: firstFailure.capKind } : {}),
+          capMs: err.capMs,
+          elapsedMs: err.elapsedMs,
+          baseClientRequestId: cycleBaseCid,
+          exhaustedCycle: activeCycle,
+          cleanupPending: cleanupStatus.cleanupPending,
+          bothInterrupted: cleanupStatus.bothInterrupted,
+        });
+      }
+      if (err instanceof CheckerAttemptNoOutputError) {
+        throw new CheckerNoOutputError({
+          role,
+          threadId: err.threadId,
+          firstThreadId: firstFailure.threadId,
+          lastError: err.lastError,
+          firstError:
+            firstFailure.kind === "no_output" ? firstFailure.error : `Attempt 1 hit ${firstFailure.capKind} cap`,
+          lastAssistantMessage: err.lastAssistantMessage,
+          baseClientRequestId: cycleBaseCid,
+          exhaustedCycle: activeCycle,
+        });
+      }
+      throw err;
+    }
+  };
+
+  const postReconcileInspection = inspectExistingForTurn();
+  if (postReconcileInspection.exhaustedForbidden) {
+    for (const [cid, rec] of postReconcileInspection.forbiddenEntries) {
+      await ensureTaintedCleanedUp(cid, rec, true);
+    }
+    throw makeForbiddenErrorFromRecord(postReconcileInspection.exhaustedForbidden);
+  }
+  if (postReconcileInspection.cachedCompleted) {
+    return returnCachedCompleted(postReconcileInspection.cachedCompleted.cid, postReconcileInspection.cachedCompleted.rec);
+  }
+
+  const forbiddenRetryBaseCid = `${baseClientRequestId}${FORBIDDEN_TOOL_RETRY_SUFFIX}`;
+  if (postReconcileInspection.forbiddenEntries.length === 1) {
+    const [firstForbiddenCid, firstForbiddenRec] = postReconcileInspection.forbiddenEntries[0]!;
+    assertCheckerRecordMatches(
+      firstForbiddenRec,
+      role,
+      brief.briefSha256,
+      effectiveBaseSha,
+      commitSha,
+      pinnedModelSelection,
+      allowedHistoricalModelSelections,
+    );
+    await ensureTaintedCleanedUp(firstForbiddenCid, firstForbiddenRec);
+    return await runAttemptCycle(forbiddenRetryBaseCid, true);
+  }
+
+  try {
+    return await runAttemptCycle(baseClientRequestId, false);
+  } catch (err) {
+    if (!(err instanceof CheckerForbiddenToolError)) {
+      throw err;
+    }
+    // Issue #88: on the first forbidden-tool detection for a checker turn, discard that output
+    // (scan receipt already journaled before cleanup), confirm tainted resources are cleaned up,
+    // and rerun the turn ONCE in a fresh thread with the added no-t3_*/orchestration-tools line.
+    // A second detection inside the retry cycle propagates CheckerForbiddenToolError directly.
+    const taintedCid = err.clientRequestId || baseClientRequestId;
+    const taintedRec = lookupExistingChecker(journalPath, taintedCid);
+    if (taintedRec && !taintedRec.cleanedUp && (taintedRec.projectId || taintedRec.checkoutDir)) {
+      throw new CheckerCapCleanupError({
+        role,
+        threadId: taintedRec.threadId ?? err.threadId,
+        projectId: taintedRec.projectId ?? err.projectId,
+        interruptError: taintedRec.interruptError,
+        cleanupError:
+          taintedRec.cleanupDeferredError ??
+          `Tainted checker '${taintedCid}' cleanup did not complete before launching forbidden-tool retry.`,
+      });
+    }
+    return await runAttemptCycle(forbiddenRetryBaseCid, true);
   }
 }

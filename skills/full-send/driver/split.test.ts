@@ -1,12 +1,13 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseJournalFile, replayJournal, resolveRunPaths } from "./journal.ts";
+import { defaultLockPath } from "./lock.ts";
 import type { BuildContext } from "./pipeline.ts";
 import { fetchOriginBaseBranch, type MergeRunner } from "./pr.ts";
 import {
-  approveReviewOut, noContractKeyOut, runGit, withPipelineScenario, type PipelineScenario,
+  approveReviewOut, noContractKeyOut, REAL_GATE_PATH, runGit, withPipelineScenario, type PipelineScenario,
 } from "./test_helpers/pipeline_scenario.ts";
 
 let tmpDir = "";
@@ -160,6 +161,157 @@ describe("split stage", () => {
         expect(splitThreads.map((t) => t.title.split("-split-")[0]).sort()).toEqual([
           "fullsend-arbiter-arbiter", "fullsend-key_writer_a-key-writer-a", "fullsend-key_writer_b-key-writer-b",
         ]);
+      },
+    );
+  });
+
+  test("split parts carry the parent's driverCommitSha and driverTreeSha into run_created even after the frozen driver checkout moves (#89)", async () => {
+    const t1Sec = Math.floor(Date.now() / 1000) - 60;
+    const t2Sec = Math.floor(Date.now() / 1000) - 30;
+    const gitWithDate = (args: string[], cwd: string, epochSec: number): string => {
+      const iso = new Date(epochSec * 1000).toISOString();
+      const res = Bun.spawnSync(["git", ...args], {
+        cwd,
+        env: { ...process.env, GIT_AUTHOR_DATE: iso, GIT_COMMITTER_DATE: iso },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      if (res.exitCode !== 0) {
+        throw new Error(`git ${args.join(" ")} failed: ${res.stderr.toString("utf8")}`);
+      }
+      return res.stdout.toString("utf8").trim();
+    };
+
+    const driverCaseDir = mkdtempSync(join(tmpDir, "driver-rev-89-"));
+    const prDriverRepo = join(driverCaseDir, "pr-driver-repo");
+    mkdirSync(join(prDriverRepo, "skills", "full-send", "driver"), { recursive: true });
+    copyFileSync(defaultLockPath(), join(prDriverRepo, "skills", "full-send", "driver", "lock.json"));
+    writeFileSync(join(prDriverRepo, "skills", "full-send", "driver", "driver.ts"), "export const v = 1;\n");
+    gitWithDate(["init", "-b", "issue-89-c2"], prDriverRepo, t1Sec);
+    gitWithDate(["config", "user.name", "Test User"], prDriverRepo, t1Sec);
+    gitWithDate(["config", "user.email", "test@example.com"], prDriverRepo, t1Sec);
+    gitWithDate(["add", "skills/full-send/driver/lock.json", "skills/full-send/driver/driver.ts"], prDriverRepo, t1Sec);
+    gitWithDate(["commit", "-m", "driver v1"], prDriverRepo, t1Sec);
+    const commit1 = gitWithDate(["rev-parse", "HEAD"], prDriverRepo, t1Sec);
+    const tree1 = gitWithDate(["rev-parse", "HEAD:skills/full-send"], prDriverRepo, t1Sec);
+
+    // Second revision changes driver code while keeping lock.json byte-for-byte identical.
+    writeFileSync(join(prDriverRepo, "skills", "full-send", "driver", "driver.ts"), "export const v = 2;\n");
+    gitWithDate(["add", "skills/full-send/driver/driver.ts"], prDriverRepo, t2Sec);
+    gitWithDate(["commit", "-m", "driver v2 (unchanged lock.json)"], prDriverRepo, t2Sec);
+    const commit2 = gitWithDate(["rev-parse", "HEAD"], prDriverRepo, t2Sec);
+    const tree2 = gitWithDate(["rev-parse", "HEAD:skills/full-send"], prDriverRepo, t2Sec);
+    expect(commit2).not.toBe(commit1);
+    expect(tree2).not.toBe(tree1);
+
+    const frozenDriverRepo = join(driverCaseDir, "frozen-driver-repo");
+    gitWithDate(["clone", "-q", prDriverRepo, frozenDriverRepo], driverCaseDir, t1Sec);
+    gitWithDate(["checkout", "-q", "--detach", commit1], frozenDriverRepo, t1Sec);
+    utimesSync(join(frozenDriverRepo, ".git", "HEAD"), t1Sec, t1Sec);
+    const frozenLockPath = join(frozenDriverRepo, "skills", "full-send", "driver", "lock.json");
+
+    let movedFrozenCheckout = false;
+    const movingSplitHandler = (args: Record<string, unknown>): unknown => {
+      const result = splitHandler(args);
+      const title = String(args.title ?? "");
+      if (!movedFrozenCheckout && !title.includes("key_writer_a") && !title.includes("key_writer_b")) {
+        // Retarget the detached frozen checkout to commit2 AFTER parent run_created and BEFORE part creation.
+        gitWithDate(["checkout", "-q", "--detach", commit2], frozenDriverRepo, t2Sec);
+        utimesSync(join(frozenDriverRepo, ".git", "HEAD"), t2Sec, t2Sec);
+        movedFrozenCheckout = true;
+      }
+      return result;
+    };
+
+    await withPipelineScenario(
+      tmpDir,
+      "split-driver-revision-89",
+      { bareRemote: true, fakeT3: { outputHandler: checkerHandler, splitOutputHandler: movingSplitHandler } },
+      async (s) => {
+        const init = s.initRun({
+          requestBytes: Buffer.from(ORIGINAL_REQUEST, "utf8"),
+          lockPath: frozenLockPath,
+          mode: "full",
+        });
+        const { buildRunner, mergeRunner } = partRunners(s);
+        const final = await s.run({
+          buildRunner,
+          mergeRunner,
+          gateRecorder: { recordAll: () => ["proof", "answer-key", "sweep", "integrity", "review"] },
+        });
+        expect(final.status).toBe("completed");
+        expect(movedFrozenCheckout).toBe(true);
+
+        const createdPayload = (journalPath: string): Record<string, unknown> => {
+          const first = parseJournalFile(journalPath).entries[0];
+          expect(first?.type).toBe("run_created");
+          return first!.payload as Record<string, unknown>;
+        };
+
+        const p1Paths = resolveRunPaths(s.stateDir, `${init.runId}-p1`);
+        const p2Paths = resolveRunPaths(s.stateDir, `${init.runId}-p2`);
+
+        const parentCreated = createdPayload(init.runPaths.journalPath);
+        const p1Created = createdPayload(p1Paths.journalPath);
+        const p2Created = createdPayload(p2Paths.journalPath);
+
+        expect(parentCreated.driverCommitSha).toBe(commit1);
+        expect(parentCreated.driverTreeSha).toBe(tree1);
+        expect(parentCreated.driverDirty).toBeUndefined();
+
+        expect(p1Created.driverCommitSha).toBe(commit1);
+        expect(p1Created.driverTreeSha).toBe(tree1);
+        expect(p1Created.driverDirty).toBeUndefined();
+        expect(p1Created.lockPath).toBe(frozenLockPath);
+
+        expect(p2Created.driverCommitSha).toBe(commit1);
+        expect(p2Created.driverTreeSha).toBe(tree1);
+        expect(p2Created.driverDirty).toBeUndefined();
+        expect(p2Created.lockPath).toBe(frozenLockPath);
+
+        // On prDriverRepo at commit2 (where the frozen checkout moved before part creation),
+        // gate record e2e must refuse P1 as stale rather than attributing it to commit2.
+        const e2eAtC2 = Bun.spawnSync(
+          ["python3", REAL_GATE_PATH, "record", "e2e", "--run-dir", p1Paths.runDir],
+          { cwd: prDriverRepo, stdout: "pipe", stderr: "pipe" },
+        );
+        expect(e2eAtC2.exitCode).toBe(1);
+        expect(e2eAtC2.stderr.toString("utf8")).toContain(`e2e run frozen at ${commit1.slice(0, 12)} is stale`);
+
+        // On prDriverRepo at commit1 (the parent's launch revision), gate record e2e accepts both parts
+        // via journal metadata and attributes them to commit1/tree1.
+        gitWithDate(["checkout", "-q", "-B", "issue-89-c1", commit1], prDriverRepo, t1Sec);
+        for (const childPaths of [p1Paths, p2Paths]) {
+          const e2eAtC1 = Bun.spawnSync(
+            ["python3", REAL_GATE_PATH, "record", "e2e", "--run-dir", childPaths.runDir],
+            { cwd: prDriverRepo, stdout: "pipe", stderr: "pipe" },
+          );
+          expect(e2eAtC1.stderr.toString("utf8")).toBe("");
+          expect(e2eAtC1.exitCode).toBe(0);
+        }
+        const receipts = readFileSync(join(prDriverRepo, ".git", "tstack-gate", "issue-89-c1", "receipts.jsonl"), "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line) as Record<string, unknown>);
+        expect(receipts.length).toBe(2);
+        for (const r of receipts) {
+          expect(r.kind).toBe("e2e");
+          expect(r.driver_source).toBe("journal");
+          expect(r.driver_commit_sha).toBe(commit1);
+          expect(r.driver_tree_sha).toBe(tree1);
+          expect(r.match_mode).toBe("exact_tree");
+        }
+
+        // Untracked driver files must mark driverDirty even when git config status.showUntrackedFiles=no.
+        gitWithDate(["config", "status.showUntrackedFiles", "no"], frozenDriverRepo, t2Sec);
+        writeFileSync(join(frozenDriverRepo, "skills", "full-send", "driver", "untracked-probe.ts"), "export const x = 1;\n");
+        const dirtyInit = s.initRun({
+          requestBytes: Buffer.from("Check untracked driver file detection.\n", "utf8"),
+          lockPath: frozenLockPath,
+          mode: "full",
+        });
+        expect(createdPayload(dirtyInit.runPaths.journalPath).driverDirty).toBe(true);
+        expect(replayJournal(dirtyInit.runPaths.journalPath).state.driverDirty).toBe(true);
       },
     );
   });

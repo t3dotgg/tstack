@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseJournalFile, replayJournal } from "./journal.ts";
@@ -1212,6 +1212,171 @@ describe("CI wait, policy resolution, GitHub API retry, pre-merge revalidation, 
           expect(orgCompleted.mergeBaseUpdateCount).toBe(1);
           expect(orgMergedHead).toBeTruthy();
           expect(gitCommitParents(s.repoDir, orgMergedHead)).toEqual([orgMergedHead, orgHead1, orgBase2]);
+        },
+      );
+    });
+
+    test("re-records gate receipts after resumed green ci_wait before merge_recorded and passes real gate record e2e", async () => {
+      await withApproveScenario(
+        tmpDir,
+        "issue-105-merge-resume-receipts",
+        {
+          branch: "feat/issue-105-receipts",
+          initialCommit: { file: "feature.ts", content: "export const feature = 105;\n", message: "issue 105 feature" },
+          mergeSha: MERGE_SHA_F,
+        },
+        async (s) => {
+          const backdatedSec = Math.floor(Date.now() / 1000) - 60;
+          const backdatedIso = new Date(backdatedSec * 1000).toISOString();
+          const backdatedEnv = {
+            ...process.env,
+            GIT_AUTHOR_DATE: backdatedIso,
+            GIT_COMMITTER_DATE: backdatedIso,
+          };
+          const prDriverRepo = join(s.caseDir, "pr-driver-repo");
+          mkdirSync(join(prDriverRepo, "skills", "full-send", "driver"), { recursive: true });
+          copyFileSync(
+            join(process.cwd(), "skills", "full-send", "driver", "lock.json"),
+            join(prDriverRepo, "skills", "full-send", "driver", "lock.json"),
+          );
+          const runGitWithEnv = (args: string[], cwd: string) => {
+            const res = Bun.spawnSync(["git", ...args], { cwd, env: backdatedEnv, stdout: "pipe", stderr: "pipe" });
+            if (res.exitCode !== 0) {
+              throw new Error(`git ${args.join(" ")} failed: ${res.stderr.toString("utf8")}`);
+            }
+            return res.stdout.toString("utf8").trim();
+          };
+          runGitWithEnv(["init", "-b", "feat/issue-105-e2e"], prDriverRepo);
+          runGitWithEnv(["config", "user.name", "Test User"], prDriverRepo);
+          runGitWithEnv(["config", "user.email", "test@example.com"], prDriverRepo);
+          runGitWithEnv(["add", "skills/full-send/driver/lock.json"], prDriverRepo);
+          runGitWithEnv(["commit", "-m", "frozen driver checkout"], prDriverRepo);
+          const frozenDriverRepo = join(s.caseDir, "frozen-driver-repo");
+          runGitWithEnv(["clone", "-q", prDriverRepo, frozenDriverRepo], s.caseDir);
+          runGitWithEnv(["checkout", "-q", "--detach", "HEAD"], frozenDriverRepo);
+          utimesSync(join(frozenDriverRepo, ".git", "HEAD"), backdatedSec, backdatedSec);
+          const frozenLockPath = join(frozenDriverRepo, "skills", "full-send", "driver", "lock.json");
+
+          let now = 1_000;
+          let receiptRecordCalls = 0;
+          let mergeAttempt = 0;
+          let ciPhase: "initial_green" | "pending_timeout" | "resumed_green" = "initial_green";
+
+          s.prClient.getChecksPolicy = async () => ({
+            requiredChecks: [{ context: "ci" }],
+            requiredPolicyResolved: true,
+          });
+          s.prClient.checkResponder = ({ headSha: qHead }) =>
+            ciPhase === "pending_timeout"
+              ? {
+                  headSha: qHead,
+                  state: "pending",
+                  checks: [{ name: "ci", status: "in_progress", conclusion: null }],
+                  failingChecks: [],
+                  mergeStateStatus: "BLOCKED",
+                  summary: "ci still running",
+                }
+              : {
+                  headSha: qHead,
+                  state: "green",
+                  checks: [{ name: "ci", status: "completed", conclusion: "success" }],
+                  failingChecks: [],
+                  mergeStateStatus: "CLEAN",
+                  summary: "1 check passed",
+                };
+
+          const init = s.initRun({
+            requestBytes: Buffer.from("Re-record gate receipts after resumed green CI.\n", "utf8"),
+            mode: "full",
+            lockPath: frozenLockPath,
+          });
+
+          const runOverrides: Partial<PipelineOptions> = {
+            buildRunner: () => ({ headSha: s.headSha, branch: "feat/issue-105-receipts", baseBranch: "main" }),
+            gateRecorder: {
+              recordAll: () => {
+                receiptRecordCalls += 1;
+                return ["proof", "answer-key", "sweep", "integrity", "review"];
+              },
+            },
+            mergeRunner: {
+              async mergePr(input) {
+                mergeAttempt += 1;
+                if (mergeAttempt === 1) {
+                  ciPhase = "pending_timeout";
+                  throw new MergeChecksNotReadyError(input.prNumber, "FAIL checks: ci still running");
+                }
+                if (mergeAttempt === 2) {
+                  throw new MergePrecheckRefusedError(
+                    input.prNumber,
+                    "Post https://api.github.com/graphql: net/http: TLS handshake timeout",
+                  );
+                }
+                return s.mergeRunner.mergePr(input);
+              },
+            },
+            nowMsFn: () => now,
+            sleepMsFn: async (ms) => {
+              now += ms;
+            },
+            ciPollIntervalMs: 10,
+            ciTimeoutMs: 25,
+          };
+
+          // Run 1: initial green ci_wait -> gate_receipts_recorded -> merge checks pending -> ci_wait_timeout stop.
+          const stoppedOnCi = await s.run(runOverrides);
+          expect(stoppedOnCi.status).toBe("stopped");
+          expect(stoppedOnCi.runStopped?.stopReason).toBe("ci_wait_timeout");
+          expect(receiptRecordCalls).toBe(1);
+
+          // Run 2 (resume): ci_wait re-verifies green on the same head -> fresh gate_receipts_recorded -> transient TLS refusal.
+          ciPhase = "resumed_green";
+          const stoppedOnTls = await s.run(runOverrides);
+          expect(stoppedOnTls.status).toBe("stopped");
+          expect(stoppedOnTls.runStopped?.stopReason).toBe("merge_precheck_refused");
+
+          // Run 3 (resume): no newer ci_wait ran -> remains idempotent (no redundant receipt re-record) and merges cleanly.
+          const completed = await s.run(runOverrides);
+          expect(completed.runStopped).toBeUndefined();
+          expect(completed.status).toBe("completed");
+          expect(completed.merge?.mergeCommitSha).toBe(MERGE_SHA_F);
+
+          const e2eProc = Bun.spawnSync(
+            ["python3", REAL_GATE_PATH, "record", "e2e", "--run-dir", init.runPaths.runDir],
+            { cwd: prDriverRepo, stdout: "pipe", stderr: "pipe" },
+          );
+          expect(e2eProc.stderr.toString("utf8")).toBe("");
+          expect(e2eProc.exitCode).toBe(0);
+
+          expect(receiptRecordCalls).toBe(2);
+          const entries = parseJournalFile(init.runPaths.journalPath).entries;
+          const latestGreenCi = entries
+            .filter(
+              (e) =>
+                e.type === "ci_check_recorded" &&
+                e.stage === "ci_wait" &&
+                (e.payload as { status?: string }).status === "green",
+            )
+            .at(-1);
+          const gateRecEntries = entries.filter((e) => e.type === "gate_receipts_recorded" && e.stage === "merge");
+          const latestGateRec = gateRecEntries.at(-1);
+          const latestDispatch = entries
+            .filter(
+              (e) =>
+                e.type === "merge_progress" &&
+                e.stage === "merge" &&
+                (e.payload as { phase?: string }).phase === "merge_dispatched",
+            )
+            .at(-1);
+          const mergeRecorded = entries.find((e) => e.type === "merge_recorded" && e.stage === "merge");
+          expect(gateRecEntries.length).toBe(2);
+          expect(latestGreenCi).toBeDefined();
+          expect(latestGateRec).toBeDefined();
+          expect(latestDispatch).toBeDefined();
+          expect(mergeRecorded).toBeDefined();
+          expect(latestGateRec!.seq).toBeGreaterThan(latestGreenCi!.seq);
+          expect(latestDispatch!.seq).toBeGreaterThan(latestGateRec!.seq);
+          expect(mergeRecorded!.seq).toBeGreaterThan(latestDispatch!.seq);
         },
       );
     });

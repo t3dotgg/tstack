@@ -9,6 +9,7 @@ import {
 } from "./checker.ts";
 import { DEFAULT_FAKE_CAPABILITIES } from "./fake_t3.ts";
 import { replayJournal } from "./journal.ts";
+import { ThreadStalledError } from "./t3.ts";
 import { runKeyStage } from "./stages.ts";
 import { evaluateStopResume } from "./stop.ts";
 import {
@@ -80,7 +81,7 @@ describe("Fix E (R-P4): checker transcript forbidden-tool scan", () => {
     ]);
   });
 
-  test("planted fail-before: reviewer calling forbidden tools is caught, journaled BEFORE t3_project_delete, never retried, and stays blocked on resume", async () => {
+  test("planted fail-before: reviewer calling forbidden tools is caught, journaled BEFORE t3_project_delete, retried at most once, and stays blocked on resume", async () => {
     await withCheckerScenario({ defaultApprove: true, withBystander: true, runId: "fs-fixe-planted" }, async (s) => {
       const brief = s.brief("fixe-planted-reviewer");
       const cid = s.cid("fixe-planted-reviewer");
@@ -95,15 +96,19 @@ describe("Fix E (R-P4): checker transcript forbidden-tool scan", () => {
         ],
       });
 
+      let deleteCount = 0;
       let scanOkAtDelete: boolean | undefined;
-      let deleteSawScanPersisted = false;
+      let deleteSawScanPersisted = true;
       s.fakeT3.injectFault("t3_project_delete", {
         kind: "on_call",
         remaining: 5,
-        handler: () => {
+        handler: (args) => {
+          deleteCount += 1;
           const entries = replayJournal(s.run.journalPath).entries.filter((e) => e.type === "checker_transcript_scanned");
-          deleteSawScanPersisted = entries.length === 1;
-          scanOkAtDelete = entries[0]?.payload.ok;
+          const matching = entries.find((e) => e.payload.projectId === String(args.projectId ?? ""));
+          deleteSawScanPersisted =
+            deleteSawScanPersisted && entries.length === deleteCount && matching?.payload.ok === false;
+          scanOkAtDelete = matching?.payload.ok;
         },
       });
 
@@ -112,11 +117,12 @@ describe("Fix E (R-P4): checker transcript forbidden-tool scan", () => {
       expect(err!.stopReason).toBe("checker_forbidden_tool");
       expect(err!.violations.map((v) => v.toolName)).toEqual(["pull_request_merge", "t3_thread_send"]);
 
-      // Invariant: checker_transcript_scanned was persisted strictly BEFORE t3_project_delete.
+      // Invariant: checker_transcript_scanned was persisted strictly BEFORE each t3_project_delete.
+      expect(deleteCount).toBe(2);
       expect(deleteSawScanPersisted).toBe(true);
       expect(scanOkAtDelete).toBe(false);
 
-      // Invariant: checker was NOT marked completed, was NOT retried, and dedicated project + checkout were cleaned up.
+      // Invariant: checker was NOT marked completed, retried once (2 attempts total), and dedicated projects + checkouts were cleaned up.
       const rec = s.checkerRecord(cid);
       expect(rec?.status).not.toBe("completed");
       expect(rec?.transcriptScanned).toBe(true);
@@ -124,7 +130,7 @@ describe("Fix E (R-P4): checker transcript forbidden-tool scan", () => {
       expect(rec?.forbiddenToolViolations?.map((v) => v.toolName)).toEqual(["pull_request_merge", "t3_thread_send"]);
       expect(rec?.cleanedUp).toBe(true);
       expect(rec?.checkoutDir ? existsSync(rec.checkoutDir) : false).toBe(false);
-      expect(s.fakeT3.launchedThreads.filter((t) => t.title.includes("fixe-planted-reviewer")).length).toBe(1);
+      expect(s.fakeT3.launchedThreads.filter((t) => t.title.includes("fixe-planted-reviewer")).length).toBe(2);
       expect([...s.fakeT3.projects.keys()]).toEqual([s.bystanderProj!.id]);
 
       // Resuming the same checker stays blocked without launching a new thread.
@@ -181,24 +187,31 @@ describe("Fix E (R-P4): checker transcript forbidden-tool scan", () => {
         ],
       });
 
-      let scanPersistedBeforeReviewerProjectDelete = false;
+      let reviewerDeleteCount = 0;
+      let scanPersistedBeforeReviewerProjectDelete = true;
       sc.fake.injectFault("t3_project_delete", {
         kind: "on_call",
         remaining: 20,
         handler: (args) => {
           const proj = sc.fake.projects.get(String(args.projectId ?? ""));
           if (!proj?.title.includes("review-round-1")) return;
+          reviewerDeleteCount += 1;
           const runDir = join(sc.stateDir, "runs", sc.runId);
           const scanned = replayJournal(join(runDir, "journal.jsonl"))
             .entries.filter((e) => e.type === "checker_transcript_scanned")
             .filter((e) => e.payload.role === "reviewer");
-          scanPersistedBeforeReviewerProjectDelete = scanned.length === 1 && scanned[0]!.payload.ok === false;
+          const matching = scanned.find((e) => e.payload.projectId === String(args.projectId ?? ""));
+          scanPersistedBeforeReviewerProjectDelete =
+            scanPersistedBeforeReviewerProjectDelete &&
+            scanned.length === reviewerDeleteCount &&
+            matching?.payload.ok === false;
         },
       });
 
       const state = await sc.run();
       expect(state.status).toBe("stopped");
       expect(state.runStopped?.stopReason).toBe("checker_forbidden_tool");
+      expect(reviewerDeleteCount).toBe(2);
       expect(scanPersistedBeforeReviewerProjectDelete).toBe(true);
       expect(sc.prClient.createCalls).toBe(0);
       expect(state.pr).toBeUndefined();
@@ -430,7 +443,7 @@ describe("Fix E (R-P4): checker transcript forbidden-tool scan", () => {
       expect(noOutErr!.violations.map((v) => v.toolName)).toEqual(["send_to_user"]);
       expect(s.checkerRecord(noOutCid)?.cleanedUp).toBe(true);
 
-      // 2. Capped attempt 1 that called t3_thread_launch -> caught before delete, NO attempt-2 retry!
+      // 2. Capped attempt 1 that called t3_thread_launch -> caught before delete, retried at most once, then stops!
       const clock = createVirtualClock(90_000);
       const capBrief = s.brief("fixe-capped");
       const capCid = s.cid("fixe-capped");
@@ -451,7 +464,7 @@ describe("Fix E (R-P4): checker transcript forbidden-tool scan", () => {
       );
       expect(capErr).toBeInstanceOf(CheckerForbiddenToolError);
       expect(capErr!.violations.map((v) => v.toolName)).toEqual(["t3_thread_launch"]);
-      expect(s.fakeT3.launchedThreads.filter((t) => t.title.includes("fixe-capped")).length).toBe(1);
+      expect(s.fakeT3.launchedThreads.filter((t) => t.title.includes("fixe-capped")).length).toBe(2);
       expect(s.checkerRecord(capCid)?.cleanedUp).toBe(true);
 
       // 3. Parallel key-writer stage propagates CheckerForbiddenToolError instead of swallowing it.
@@ -484,4 +497,150 @@ describe("Fix E (R-P4): checker transcript forbidden-tool scan", () => {
       expect([...s.fakeT3.projects.keys()]).toEqual([s.bystanderProj!.id]);
     });
   });
+  test("issue #88: first forbidden-tool detection discards output, journals scan, reruns once in a fresh thread with no-t3_*/orchestration line, and second detection stops", async () => {
+    await withCheckerScenario({ defaultApprove: true, withBystander: true, runId: "fs-issue88-retry" }, async (s) => {
+      // (a) First forbidden-tool read (t3_thread_read) discards tainted output, journals checker_transcript_scanned,
+      // cleans up tainted thread/project, reruns once in a fresh thread with the added brief line, succeeds cleanly,
+      // and replays idempotently without relaunching.
+      const cleanBrief = s.brief("issue88-retry-clean");
+      const cleanCid = s.cid("issue88-retry-clean");
+      const taintedOut = {
+        verdict: "CHANGES" as const,
+        reviewed_base: s.baseSha,
+        reviewed_head: s.headSha,
+        findings: [
+          {
+            id: "F-tainted",
+            severity: "blocker" as const,
+            category: "correctness",
+            file: "app.ts",
+            line: 1,
+            summary: "Tainted output that must be discarded",
+            claim_challenged: null,
+            in_scope: true,
+          },
+        ],
+      };
+      s.fakeT3.injectFault("t3_thread_launch", {
+        kind: "activity_submissions",
+        remaining: 1,
+        match: (args) => String(args.title ?? "").includes("issue88-retry-clean"),
+        submissions: [{ status: "completed", output: taintedOut }],
+        extraActivityItems: [
+          { id: "i88-read-1", type: "mcp_tool_call", toolName: "mcp_t3-code_t3_thread_read", position: 1 },
+        ],
+      });
+
+      const res = await s.runChecker(cleanBrief, { clientRequestId: cleanCid });
+      expect(res.output).toEqual(s.approveOut);
+      expect(res.clientRequestId).toBe(`${cleanCid}:forbidden-retry-2`);
+
+      const cleanLaunches = s
+        .calls("t3_thread_launch")
+        .filter((c) => String(c.args.title ?? "").includes("issue88-retry-clean"));
+      expect(cleanLaunches).toHaveLength(2);
+      const firstMsg = String(cleanLaunches[0]!.args.message ?? "");
+      const retryMsg = String(cleanLaunches[1]!.args.message ?? "");
+      const expectedReminder =
+        "Never call `t3_*` or orchestration tools (except `t3_submit_output` to submit your final answer).";
+      expect(firstMsg).not.toContain(expectedReminder);
+      expect(retryMsg).toBe(`${firstMsg}\n\n${expectedReminder}`);
+      expect(cleanLaunches[0]!.args.clientRequestId).toBe(cleanCid);
+      expect(cleanLaunches[1]!.args.clientRequestId).toBe(`${cleanCid}:forbidden-retry-2`);
+      expect(cleanLaunches[0]!.args.projectId).not.toBe(cleanLaunches[1]!.args.projectId);
+
+      const cleanJournal = replayJournal(s.run.journalPath).entries;
+      const cleanCompletedForFirst = cleanJournal
+        .filter((e) => e.type === "checker_completed")
+        .filter((e) => e.payload.clientRequestId === cleanCid);
+      expect(cleanCompletedForFirst).toHaveLength(0);
+      const cleanScans = cleanJournal
+        .filter((e) => e.type === "checker_transcript_scanned")
+        .filter((e) => String(e.payload.clientRequestId ?? "").startsWith(cleanCid));
+      expect(cleanScans.map((e) => ({ cid: e.payload.clientRequestId, ok: e.payload.ok }))).toEqual([
+        { cid: cleanCid, ok: false },
+        { cid: `${cleanCid}:forbidden-retry-2`, ok: true },
+      ]);
+      expect(s.checkerRecord(cleanCid)?.status).not.toBe("completed");
+      expect(s.checkerRecord(cleanCid)?.transcriptScanOk).toBe(false);
+      expect(s.checkerRecord(cleanCid)?.forbiddenToolViolations?.map((v) => v.toolName)).toEqual(["t3_thread_read"]);
+      expect(s.checkerRecord(cleanCid)?.cleanedUp).toBe(true);
+      expect(s.checkerRecord(`${cleanCid}:forbidden-retry-2`)?.status).toBe("completed");
+      expect(s.checkerRecord(`${cleanCid}:forbidden-retry-2`)?.transcriptScanOk).toBe(true);
+      expect(s.checkerRecord(`${cleanCid}:forbidden-retry-2`)?.cleanedUp).toBe(true);
+      expect([...s.fakeT3.projects.keys()]).toEqual([s.bystanderProj!.id]);
+
+      // Replaying the same turn returns the clean retry result with zero new launches.
+      const launchesBeforeReplay = s.fakeT3.launchedThreads.length;
+      const replayed = await s.runChecker(cleanBrief, { clientRequestId: cleanCid });
+      expect(replayed.output).toEqual(s.approveOut);
+      expect(replayed.clientRequestId).toBe(`${cleanCid}:forbidden-retry-2`);
+      expect(s.fakeT3.launchedThreads.length).toBe(launchesBeforeReplay);
+
+      // (b) Crash/stall during the fresh-thread retry reattaches idempotently on resume without double-launching.
+      const resumeBrief = s.brief("issue88-retry-resume");
+      const resumeCid = s.cid("issue88-retry-resume");
+      let stallRetry = true;
+      s.fakeT3.injectFault("t3_thread_launch", {
+        kind: "activity_submissions",
+        remaining: 1,
+        match: (args) => String(args.title ?? "").includes("issue88-retry-resume"),
+        submissions: [{ status: "completed", output: taintedOut }],
+        extraActivityItems: [{ id: "i88-res-1", type: "mcp_tool_call", toolName: "t3_thread_read", position: 1 }],
+      });
+      s.fakeT3.injectFault("t3_thread_wait", {
+        kind: "stalled_on_approval",
+        pendingRequestCount: 1,
+        remaining: 5,
+        match: (_args, thread) =>
+          Boolean(stallRetry && thread?.clientRequestId === `${resumeCid}:forbidden-retry-2`),
+      });
+      const stallErr = await catchError<ThreadStalledError>(() =>
+        s.runChecker(resumeBrief, { clientRequestId: resumeCid }),
+      );
+      expect(stallErr).toBeInstanceOf(ThreadStalledError);
+      expect(s.fakeT3.launchedThreads.filter((t) => t.title.includes("issue88-retry-resume"))).toHaveLength(2);
+
+      stallRetry = false;
+      const retryThread = s.fakeT3.launchedThreads.find((t) => t.clientRequestId === `${resumeCid}:forbidden-retry-2`)!;
+      s.fakeT3.setThreadState(retryThread.threadId, { status: "completed", pendingRequestCount: 0 });
+      const resumedRes = await s.runChecker(resumeBrief, { clientRequestId: resumeCid });
+      expect(resumedRes.output).toEqual(s.approveOut);
+      expect(resumedRes.clientRequestId).toBe(`${resumeCid}:forbidden-retry-2`);
+      expect(s.fakeT3.launchedThreads.filter((t) => t.title.includes("issue88-retry-resume"))).toHaveLength(2);
+
+      // (c) Second forbidden-tool detection in the same turn stops with checker_forbidden_tool and never launches a 3rd thread.
+      const twiceBrief = s.brief("issue88-retry-twice");
+      const twiceCid = s.cid("issue88-retry-twice");
+      s.fakeT3.injectFault("t3_thread_launch", {
+        kind: "activity_submissions",
+        remaining: 10,
+        match: (args) => String(args.title ?? "").includes("issue88-retry-twice"),
+        submissions: [{ status: "completed", output: s.approveOut }],
+        extraActivityItems: [{ id: "i88-twice-1", type: "mcp_tool_call", toolName: "t3_thread_read", position: 1 }],
+      });
+      const twiceErr = await catchError<CheckerForbiddenToolError>(() =>
+        s.runChecker(twiceBrief, { clientRequestId: twiceCid }),
+      );
+      expect(twiceErr).toBeInstanceOf(CheckerForbiddenToolError);
+      expect(twiceErr!.stopReason).toBe("checker_forbidden_tool");
+      expect(twiceErr!.violations.map((v) => v.toolName)).toEqual(["t3_thread_read"]);
+      expect(twiceErr!.clientRequestId).toBe(`${twiceCid}:forbidden-retry-2`);
+      expect(s.fakeT3.launchedThreads.filter((t) => t.title.includes("issue88-retry-twice"))).toHaveLength(2);
+      expect(s.checkerRecord(twiceCid)?.transcriptScanOk).toBe(false);
+      expect(s.checkerRecord(twiceCid)?.cleanedUp).toBe(true);
+      expect(s.checkerRecord(`${twiceCid}:forbidden-retry-2`)?.transcriptScanOk).toBe(false);
+      expect(s.checkerRecord(`${twiceCid}:forbidden-retry-2`)?.cleanedUp).toBe(true);
+
+      // Resuming after the second detection stays blocked with zero new thread launches.
+      const launchesBeforeBlockedResume = s.fakeT3.launchedThreads.length;
+      const blockedResumeErr = await catchError<CheckerForbiddenToolError>(() =>
+        s.runChecker(twiceBrief, { clientRequestId: twiceCid }),
+      );
+      expect(blockedResumeErr).toBeInstanceOf(CheckerForbiddenToolError);
+      expect(blockedResumeErr!.stopReason).toBe("checker_forbidden_tool");
+      expect(s.fakeT3.launchedThreads.length).toBe(launchesBeforeBlockedResume);
+    });
+  });
 });
+

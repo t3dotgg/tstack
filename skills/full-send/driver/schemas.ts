@@ -555,6 +555,11 @@ export function normalizeRuleIds(rules: ReadonlyArray<string>): string[] {
   return [...new Set(rules.map((r) => r.trim()).filter((r) => r.length > 0))].sort();
 }
 
+/** `--require-rules` for keytool and gate: `R1,R2`, or a JSON array when a rule's text contains a comma. */
+export function encodeRequireRulesArg(rules: ReadonlyArray<string>): string {
+  return rules.some((r) => r.includes(",")) ? JSON.stringify(rules) : rules.join(",");
+}
+
 /**
  * Matches Python `json.dumps(obj, sort_keys=True, separators=(',', ':'))` (ASCII-escaped,
  * compact separators, code-point sorted object keys) so disagreement IDs match `keytool.py`.

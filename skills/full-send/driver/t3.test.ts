@@ -16,6 +16,7 @@ import {
   
   waitWithStallDetection,
 } from "./t3.ts";
+import { parseResolveModelsReply } from "./t3_port.ts";
 
 function makeFakeToken(sid: string, expMs: number): string {
   const payload = Buffer.from(JSON.stringify({ sid, exp: expMs, iat: Date.now() })).toString("base64url");
@@ -538,5 +539,96 @@ describe("full-send driver T3 client (offline)", () => {
       expect(waitCalls).toBe(2);
       expect(result.output).toEqual({ ok: 2 });
     }
+  });
+
+  test("parseResolveModelsReply parses T3 Code array-shaped assignments with nested candidate objects", () => {
+    const reply = parseResolveModelsReply({
+      status: "ok",
+      assignments: [
+        {
+          slot: "reviewer",
+          candidate: {
+            environmentId: "env-1",
+            providerInstanceId: "antigravity",
+            model: "gemini-4-neon",
+            accountPoolId: "default",
+            driverKind: "antigravity",
+            canonicalModel: "gemini-4-neon",
+            options: { thought_level: "medium" },
+          },
+          family: "google",
+          attestation: "attested",
+          score: 0.975,
+          pinned: false,
+        },
+        {
+          slot: "review_arbiter",
+          candidate: {
+            environmentId: "env-1",
+            providerInstanceId: "codex",
+            model: "gpt-6.1-sol",
+            accountPoolId: "default",
+            driverKind: "codex",
+            canonicalModel: "gpt-6.1-sol",
+            options: {},
+          },
+          family: "openai",
+          attestation: "attested",
+          score: 0.8917,
+          pinned: false,
+        },
+      ],
+    });
+
+    expect(reply).toEqual({
+      ok: true,
+      status: "ok",
+      snapshotId: "",
+      assignments: {
+        reviewer: {
+          provider: "antigravity",
+          model: "gemini-4-neon",
+          canonicalModel: "gemini-4-neon",
+          family: "google",
+          options: [{ id: "thought_level", value: "medium" }],
+          resolvedRoute: {
+            environmentId: "env-1",
+            providerInstanceId: "antigravity",
+            model: "gemini-4-neon",
+            accountPoolId: "default",
+            driverKind: "antigravity",
+            canonicalModel: "gemini-4-neon",
+            options: { thought_level: "medium" },
+          },
+          timeoutMs: 600_000,
+          maxRounds: 3,
+          softCapRatio: 0.75,
+          softCapMaxMs: 1_200_000,
+        },
+        review_arbiter: {
+          provider: "codex",
+          model: "gpt-6.1-sol",
+          canonicalModel: "gpt-6.1-sol",
+          family: "openai",
+          resolvedRoute: {
+            environmentId: "env-1",
+            providerInstanceId: "codex",
+            model: "gpt-6.1-sol",
+            accountPoolId: "default",
+            driverKind: "codex",
+            canonicalModel: "gpt-6.1-sol",
+            options: {},
+          },
+          timeoutMs: 300_000,
+          maxRounds: 2,
+          softCapRatio: 0.75,
+          softCapMaxMs: 1_200_000,
+        },
+      },
+      checkerCaps: {
+        noProgressTimeoutMs: 900_000,
+        wallTimeoutMs: 3_600_000,
+      },
+    });
   });
 });
