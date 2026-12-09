@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { PROVISION_TIMEOUT_MS } from "./grader.ts";
-import { evaluate_case } from "./p1_provision_runner.ts";
+import { evaluate_case, runFeedbackScenario } from "./p1_provision_runner.ts";
 
 describe("P1 provisioning primitives, typed shim checks, and base checkout", () => {
   test("provisionTypeScriptStarter bounds, env, pinned node, kept clean-tree, and applicability", async () => {
@@ -98,8 +98,8 @@ describe("P1 provisioning primitives, typed shim checks, and base checkout", () 
           shimMode: "echo",
           fixtureInputs: [{ a: "ok" }],
         }),
-        evaluate_case("unit", { op: "feedback", runtime: "node", layout: "full", feedbackMode: "complete" }),
-        evaluate_case("unit", { op: "feedback", runtime: "node", layout: "full", feedbackMode: "deadline" }),
+        runFeedbackScenario({ runtime: "node", layout: "full", feedbackMode: "complete" }),
+        runFeedbackScenario({ runtime: "node", layout: "full", feedbackMode: "deadline" }),
       ]);
 
     expect(staticMissing).toEqual({
@@ -143,14 +143,16 @@ describe("P1 provisioning primitives, typed shim checks, and base checkout", () 
     });
 
     expect(fbComplete).toEqual({
-      feedbackDefined: true,
+      feedback:
+        "Public fixtures for the failed rule(s): the output every oracle agrees on, and what your runner returned. Make your code and runner return exactly the expected output for these, and for every hidden input of the same rules:\n" +
+        '- [R1] input {"n": 1}: expected {"expected": 1}; your runner returned {"expected": 2} (differs)',
       installCalls: 0,
       directoryExists: true,
       probeProcessesAliveAfterSettlement: 0,
     });
 
     expect(fbDeadline).toEqual({
-      feedbackDefined: false,
+      feedback: undefined,
       installCalls: 0,
       directoryExists: true,
       probeProcessesAliveAfterSettlement: 0,

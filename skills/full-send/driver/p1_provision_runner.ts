@@ -423,6 +423,93 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
+export async function runFeedbackScenario(opts: {
+  readonly runtime?: "bun" | "node" | "python3";
+  readonly layout?: "full" | "tools-only" | "lock-only" | "none";
+  readonly feedbackMode?: "complete" | "deadline";
+}): Promise<{
+  readonly feedback: string | undefined;
+  readonly installCalls: number;
+  readonly directoryExists: boolean;
+  readonly probeProcessesAliveAfterSettlement: number;
+}> {
+  const rt = opts.runtime ?? "node";
+  const layout = opts.layout ?? "full";
+  const feedbackMode = opts.feedbackMode ?? "complete";
+  const fx = buildFixture({ layout, feedbackMode });
+  try {
+    const preparedDir = join(fx.outsideDir, "prepared-fb");
+    await createIsolatedCheckoutAtPathAsync(fx.repoDir, fx.commitSha, preparedDir);
+
+    const oracleScript = join(fx.outsideDir, "oracle.py");
+    writeFileSync(
+      oracleScript,
+      [
+        "import json, os, signal, sys, time",
+        `PIDS_LOG = ${JSON.stringify(fx.probePidsLogPath)}`,
+        `MODE = ${JSON.stringify(feedbackMode)}`,
+        "with open(PIDS_LOG, 'a', encoding='utf-8') as f: f.write(str(os.getpid()) + '\\n')",
+        "signal.signal(signal.SIGTERM, lambda _s, _f: sys.exit(143))",
+        "if MODE == 'deadline':",
+        "    time.sleep(3.0)",
+        "    sys.exit(0)",
+        "payload = json.load(sys.stdin)",
+        "print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': {'expected': 1}} for _ in payload['cases']]}))",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    let settlement: FixtureFeedbackSettlement | undefined;
+    const feedback = await describePublicFixtureMismatches({
+      repoRoot: fx.repoDir,
+      commitSha: fx.commitSha,
+      workRoot: join(fx.runDir, "work"),
+      runDir: fx.runDir,
+      runner: runnerForRuntime(rt),
+      oracles: [
+        { runnerCommand: ["python3", oracleScript] },
+        { runnerCommand: ["python3", oracleScript] },
+      ],
+      fixtures: [{ layer: "unit", rule: "R1", input: { n: 1 } }],
+      failedRuleIds: ["R1"],
+      preparedCheckout: {
+        dir: preparedDir,
+        env: { PATH: `${fx.decoyNodeDir}${delimiter}${process.env.PATH ?? ""}` },
+      },
+      deadlineMs: feedbackMode === "deadline" ? 250 : 15_000,
+      timeoutMs: 10_000,
+      onSettlement: (h) => {
+        settlement = h;
+      },
+    });
+
+    if (!settlement) {
+      throw new Error("Expected describePublicFixtureMismatches to supply onSettlement handle.");
+    }
+    await settlement.settled;
+
+    const pids = existsSync(fx.probePidsLogPath)
+      ? readFileSync(fx.probePidsLogPath, "utf8")
+          .split("\n")
+          .filter(Boolean)
+          .map((s) => Number.parseInt(s, 10))
+          .filter((n) => Number.isFinite(n) && n > 0)
+      : [];
+    const aliveCount = pids.filter((pid) => isPidAlive(pid)).length;
+    const installs = readToolsLog(fx.toolsLogPath).filter((l) => l.subcommand === "install");
+
+    return {
+      feedback,
+      installCalls: installs.length,
+      directoryExists: existsSync(preparedDir),
+      probeProcessesAliveAfterSettlement: aliveCount,
+    };
+  } finally {
+    fx.cleanup();
+  }
+}
+
 export async function evaluate_case(_layer: string, input: ProvisioningCase): Promise<Record<string, unknown>> {
   const op = input.op;
 
@@ -825,73 +912,16 @@ export async function evaluate_case(_layer: string, input: ProvisioningCase): Pr
     }
 
     if (op === "feedback") {
-      const rt = runtime as "bun" | "node" | "python3";
-      const feedbackMode = input.feedbackMode ?? "complete";
-      const preparedDir = join(fx.outsideDir, "prepared-fb");
-      await createIsolatedCheckoutAtPathAsync(fx.repoDir, fx.commitSha, preparedDir);
-
-      const oracleScript = join(fx.outsideDir, "oracle.py");
-      writeFileSync(
-        oracleScript,
-        [
-          "import json, os, signal, sys, time",
-          `PIDS_LOG = ${JSON.stringify(fx.probePidsLogPath)}`,
-          `MODE = ${JSON.stringify(feedbackMode)}`,
-          "with open(PIDS_LOG, 'a', encoding='utf-8') as f: f.write(str(os.getpid()) + '\\n')",
-          "signal.signal(signal.SIGTERM, lambda _s, _f: sys.exit(143))",
-          "if MODE == 'deadline':",
-          "    time.sleep(3.0)",
-          "    sys.exit(0)",
-          "payload = json.load(sys.stdin)",
-          "print(json.dumps({'status': 'ok', 'results': [{'ok': True, 'value': {'expected': 1}} for _ in payload['cases']]}))",
-          "",
-        ].join("\n"),
-        "utf8",
-      );
-
-      let settlement: FixtureFeedbackSettlement | undefined;
-      const feedback = await describePublicFixtureMismatches({
-        repoRoot: fx.repoDir,
-        commitSha: fx.commitSha,
-        workRoot: join(fx.runDir, "work"),
-        runDir: fx.runDir,
-        runner: runnerForRuntime(rt),
-        oracles: [
-          { runnerCommand: ["python3", oracleScript] },
-          { runnerCommand: ["python3", oracleScript] },
-        ],
-        fixtures: [{ layer: "unit", rule: "R1", input: { n: 1 } }],
-        failedRuleIds: ["R1"],
-        preparedCheckout: {
-          dir: preparedDir,
-          env: { PATH: `${fx.decoyNodeDir}${delimiter}${process.env.PATH ?? ""}` },
-        },
-        deadlineMs: feedbackMode === "deadline" ? 250 : 15_000,
-        timeoutMs: 10_000,
-        onSettlement: (h) => {
-          settlement = h;
-        },
+      const res = await runFeedbackScenario({
+        runtime: runtime as "bun" | "node" | "python3",
+        layout,
+        feedbackMode: input.feedbackMode ?? "complete",
       });
-
-      if (settlement) {
-        await settlement.settled;
-      }
-
-      const pids = existsSync(fx.probePidsLogPath)
-        ? readFileSync(fx.probePidsLogPath, "utf8")
-            .split("\n")
-            .filter(Boolean)
-            .map((s) => Number.parseInt(s, 10))
-            .filter((n) => Number.isFinite(n) && n > 0)
-        : [];
-      const aliveCount = pids.filter((pid) => isPidAlive(pid)).length;
-      const installs = readToolsLog(fx.toolsLogPath).filter((l) => l.subcommand === "install");
-
       return {
-        feedbackDefined: typeof feedback === "string" && feedback.length > 0,
-        installCalls: installs.length,
-        directoryExists: existsSync(preparedDir),
-        probeProcessesAliveAfterSettlement: aliveCount,
+        feedbackDefined: typeof res.feedback === "string" && res.feedback.length > 0,
+        installCalls: res.installCalls,
+        directoryExists: res.directoryExists,
+        probeProcessesAliveAfterSettlement: res.probeProcessesAliveAfterSettlement,
       };
     }
 
