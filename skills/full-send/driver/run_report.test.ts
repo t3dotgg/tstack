@@ -381,10 +381,14 @@ describe("fullsend_run_report lifecycle (L4b)", () => {
         openClient: failMcp.openClient,
         stderrWrite: (line) => failStderr.push(line),
       });
-      expect(failRes.sent).toBe(true);
-      expect(failRes.ok).toBe(false);
-      expect(failRes.warning).toBeDefined();
-      expect(failStderr.length).toBe(1);
+      expect(failRes).toEqual({
+        sent: true,
+        ok: false,
+        warning: "fullsend_run_report(refused) failed (unknown_tool): Unknown tool: fullsend_run_report",
+      });
+      expect(failStderr).toEqual([
+        "warning: fullsend_run_report(refused) failed (unknown_tool): Unknown tool: fullsend_run_report\n",
+      ]);
 
       const noThreadMcp = makeFakeReportMcp("ok");
       const noThreadRes = await sendPreRunRefusedReport({
