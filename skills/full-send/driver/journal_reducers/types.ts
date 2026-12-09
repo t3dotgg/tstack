@@ -168,6 +168,7 @@ export interface ReducerContext {
   readonly downgradedFindings: DowngradedFindingRecord[];
   bumpCategoryCount(rawCategory: unknown): void;
   splitParent?: SplitParentRecord;
+  originThreadId?: string;
   split?: SplitStateRecord;
   routing?: RoutingStateRecord;
 }
@@ -347,6 +348,7 @@ export function finalizeReducerContext(
     stopResumptions: ctx.stopResumptions,
     extraLimits: ctx.extraLimits,
     ...(ctx.splitParent ? { splitParent: ctx.splitParent } : {}),
+    ...(ctx.originThreadId ? { originThreadId: ctx.originThreadId } : {}),
     ...(ctx.split ? { split: ctx.split } : {}),
     ...(ctx.routing ? { routing: ctx.routing } : {}),
   };

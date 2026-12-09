@@ -8,6 +8,14 @@ import { createIsolatedCheckout, reconcileAllPendingCappedCheckers } from "./che
 import { isRecord, omitUndefined, readInt, readNumber, readString, readStringArray, readTrimmed } from "./codec.ts";
 import { DriverConfigError, isRepoLocked, loadDriverConfig } from "./config.ts";
 import { type DriverOptions, openMcpClient } from "./driver.ts";
+import {
+  createRunReporter,
+  formatCrashQuestion,
+  type RunHeartbeatHandle,
+  type RunReportClock,
+  type RunReporter,
+  startRunHeartbeat,
+} from "./run_report.ts";
 import { DriverGitHubAppTokenProvider, GitHubAppAuthError, type GitHubAppTokenProvider } from "./github_app.ts";
 import type { Grader } from "./grader.ts";
 import { GhIssueFiler } from "./issue.ts";
@@ -403,6 +411,12 @@ export interface PipelineOptions extends DriverOptions {
   readonly oracleCrossCheckSeeds?: number;
   /** Blind differential harness against base (harness.ts); unset reads FULLSEND_DIFFERENTIAL_HARNESS=1. */
   readonly differentialHarness?: boolean;
+  readonly reportClock?: RunReportClock;
+  readonly reportTimeoutMs?: number;
+  readonly heartbeatIntervalMs?: number;
+  readonly reportOpenClient?: () => Promise<{ readonly client: McpToolCaller; readonly owned?: McpClient }>;
+  readonly reportSeenReasons?: Set<string>;
+  readonly sendStartedOnProceed?: boolean;
   /** Enable dynamic model routing (Lock v2 via `t3_resolve_models`); unset reads FULLSEND_DYNAMIC_ROUTING=1. */
   readonly dynamicRouting?: boolean;
 }
@@ -2532,7 +2546,58 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
     throw new Error(`Run '${runId}' does not exist at '${runPaths.runDir}'.`);
   }
 
-  const lockHandle = acquireRunLock(runPaths.lockPath);
+  // D7: every `started` must be followed by a terminal report on every exit path, including errors
+  // thrown while the run is still being set up (lock, journal repair/replay, context). `fullsend start`
+  // (foreground) and the detached worker run after `started` was already sent; a resume that sends its
+  // own `started` (sendStartedOnProceed) counts only once that report has gone out, so a resume that
+  // never proceeds stays silent.
+  const reportCtl: {
+    startedEmitted: boolean;
+    terminalSent: boolean;
+    reporter?: RunReporter;
+    originThreadId?: string;
+    stage?: JournalStage;
+  } = { startedEmitted: opts.sendStartedOnProceed !== true, terminalSent: false };
+  const reportUnhandledError = async (err: unknown): Promise<void> => {
+    if (!reportCtl.startedEmitted || reportCtl.terminalSent) return;
+    reportCtl.terminalSent = true;
+    try {
+      let { reporter, originThreadId, stage } = reportCtl;
+      if (!reporter || !originThreadId) {
+        const state = replayJournal(runPaths.journalPath).state;
+        // A completed run (e.g. a cleanup-only worker) never had `started` sent; child runs never report.
+        if (state.status === "completed" || state.splitParent || !state.originThreadId) return;
+        originThreadId = state.originThreadId;
+        stage = state.currentStage;
+        const effectiveMcpUrl = opts.mcpUrl?.trim() || state.mcpUrl || env.FULLSEND_MCP_URL?.trim();
+        reporter = createRunReporter({
+          driverOpts: { ...opts, ...(effectiveMcpUrl ? { mcpUrl: effectiveMcpUrl } : {}) },
+          stateDir,
+          env,
+          runId,
+          journalPath: runPaths.journalPath,
+          clock: opts.reportClock,
+          timeoutMs: opts.reportTimeoutMs,
+          seenReasons: opts.reportSeenReasons,
+          openClient: opts.reportOpenClient,
+        });
+      }
+      await reporter.report(
+        { status: "stopped", runId, originThreadId, question: formatCrashQuestion(runId, err) },
+        stage,
+      );
+    } catch {
+      // Reporting is best effort and must never mask the original error.
+    }
+  };
+
+  let lockHandle: ReturnType<typeof acquireRunLock>;
+  try {
+    lockHandle = acquireRunLock(runPaths.lockPath);
+  } catch (err) {
+    await reportUnhandledError(err);
+    throw err;
+  }
   let ownedClient: McpClient | undefined;
   try {
     repairJournalTail(runPaths.journalPath);
@@ -2576,46 +2641,126 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       driverOpts, cliLockPath, warnWindowMs, setOwnedClient: (c) => { ownedClient = c; },
     });
 
-    writeWorkerMeta(runPaths.workerMetaPath, { pid: process.pid, startedAt: new Date().toISOString() });
-    ctx.append("worker_started", replay.state.currentStage, `${runId}:worker:${process.pid}`, { pid: process.pid });
+    const originThreadId = replay.state.splitParent ? undefined : replay.state.originThreadId;
+    const reporter: RunReporter | undefined = originThreadId
+      ? createRunReporter({
+          driverOpts,
+          stateDir,
+          env,
+          runId,
+          journalPath: runPaths.journalPath,
+          clock: opts.reportClock,
+          timeoutMs: opts.reportTimeoutMs,
+          seenReasons: opts.reportSeenReasons,
+          openClient: opts.reportOpenClient,
+        })
+      : undefined;
+
+    if (reporter && originThreadId) {
+      reportCtl.reporter = reporter;
+      reportCtl.originThreadId = originThreadId;
+      reportCtl.stage = replay.state.currentStage;
+    }
+
+    if (reporter && originThreadId && opts.sendStartedOnProceed) {
+      reportCtl.startedEmitted = true;
+      await reporter.report({ status: "started", runId, originThreadId }, replay.state.currentStage);
+    }
+
+    let heartbeat: RunHeartbeatHandle | undefined;
+
+    const sendTerminalReport = async (finalState: ReplayedRunState): Promise<ReplayedRunState> => {
+      heartbeat?.stop();
+      if (reporter && originThreadId && !reportCtl.terminalSent) {
+        reportCtl.terminalSent = true;
+        if (finalState.status === "completed") {
+          await reporter.report({ status: "completed", runId, originThreadId }, finalState.currentStage);
+        } else if (finalState.status === "stopped") {
+          const question = finalState.runStopped?.question ?? finalState.lastError ?? "Run stopped.";
+          await reporter.report({ status: "stopped", runId, originThreadId, question }, finalState.currentStage);
+        }
+      }
+      return finalState;
+    };
+
+    const sendCrashReport = async (err: unknown): Promise<void> => {
+      heartbeat?.stop();
+      if (reporter && originThreadId && !reportCtl.terminalSent) {
+        reportCtl.terminalSent = true;
+        await reporter.report(
+          { status: "stopped", runId, originThreadId, question: formatCrashQuestion(runId, err) },
+          replay.state.currentStage,
+        );
+      }
+    };
 
     try {
-      if (startupConfigError) {
-        throw startupConfigError;
+      writeWorkerMeta(runPaths.workerMetaPath, { pid: process.pid, startedAt: new Date().toISOString() });
+      ctx.append("worker_started", replay.state.currentStage, `${runId}:worker:${process.pid}`, { pid: process.pid });
+
+      if (reporter && originThreadId) {
+        heartbeat = startRunHeartbeat({
+          reporter,
+          runId,
+          originThreadId,
+          clock: opts.reportClock,
+          intervalMs: opts.heartbeatIntervalMs,
+        });
       }
-      for (const stage of PIPELINE_STAGES) {
-        const terminal = await stage.run(ctx);
-        if (terminal) return terminal;
+
+      try {
+        if (startupConfigError) {
+          throw startupConfigError;
+        }
+        for (const stage of PIPELINE_STAGES) {
+          const terminal = await stage.run(ctx);
+          if (terminal) return await sendTerminalReport(terminal);
+        }
+        return await sendTerminalReport(ctx.state());
+      } catch (err) {
+        if (err instanceof CheckpointCrashError) {
+          await sendCrashReport(err.causeError);
+          throw err.causeError;
+        }
+        if (err instanceof PipelineInvariantError) {
+          await sendCrashReport(err);
+          throw err;
+        }
+        const stage = err instanceof StageScopedError ? err.stage : "intake";
+        const cause = err instanceof StageScopedError ? err.causeError : err;
+        const outcome = errorToStop(stage, runId, cause, {
+          runDir: runPaths.runDir,
+          nextSeq: () => { try { return ctx.state().lastSeq + 1; } catch { return Date.now(); } },
+          writeAtomic: writeFileAtomic,
+        });
+        const keptHarness =
+          outcome.stage === "key"
+            ? Object.values(ctx.state().checkers)
+                .filter(
+                  (c) =>
+                    c.clientRequestId.includes(":key:harness:") &&
+                    (c.status === "started" || (c.status === "prepared" && c.launchDispatched === true)) &&
+                    !c.cleanedUp &&
+                    (!outcome.extra?.threadId || c.threadId !== outcome.extra.threadId),
+                )
+                .map((c) => c.clientRequestId)
+            : [];
+        const extra =
+          keptHarness.length > 0
+            ? { ...(outcome.extra ?? {}), pendingHarnessCheckers: keptHarness }
+            : outcome.extra;
+        return await sendTerminalReport(ctx.stopRun(outcome.stage, outcome.stopReason, outcome.question, extra));
       }
-      return ctx.state();
     } catch (err) {
-      if (err instanceof CheckpointCrashError) throw err.causeError;
-      if (err instanceof PipelineInvariantError) throw err;
-      const stage = err instanceof StageScopedError ? err.stage : "intake";
-      const cause = err instanceof StageScopedError ? err.causeError : err;
-      const outcome = errorToStop(stage, runId, cause, {
-        runDir: runPaths.runDir,
-        nextSeq: () => { try { return ctx.state().lastSeq + 1; } catch { return Date.now(); } },
-        writeAtomic: writeFileAtomic,
-      });
-      const keptHarness =
-        outcome.stage === "key"
-          ? Object.values(ctx.state().checkers)
-              .filter(
-                (c) =>
-                  c.clientRequestId.includes(":key:harness:") &&
-                  (c.status === "started" || (c.status === "prepared" && c.launchDispatched === true)) &&
-                  !c.cleanedUp &&
-                  (!outcome.extra?.threadId || c.threadId !== outcome.extra.threadId),
-              )
-              .map((c) => c.clientRequestId)
-          : [];
-      const extra =
-        keptHarness.length > 0
-          ? { ...(outcome.extra ?? {}), pendingHarnessCheckers: keptHarness }
-          : outcome.extra;
-      return ctx.stopRun(outcome.stage, outcome.stopReason, outcome.question, extra);
+      await sendCrashReport(err);
+      throw err;
+    } finally {
+      heartbeat?.stop();
     }
+  } catch (err) {
+    // Setup errors (journal repair/replay, context) escape before the inner crash catch.
+    await reportUnhandledError(err);
+    throw err;
   } finally {
     if (ownedClient) await ownedClient.close();
     lockHandle.release();
