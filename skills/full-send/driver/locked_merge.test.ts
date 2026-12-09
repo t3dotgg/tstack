@@ -221,7 +221,15 @@ describe("L2 locked merge path", () => {
       appTokenProvider: { getInstallationToken: async () => "ghs_policy_tok" },
       runGh: (args) => {
         if (args[0] === "pr" && args[1] === "view") {
-          expect(args).toContain("headRefOid,mergeStateStatus,mergeable,reviewDecision,statusCheckRollup");
+          expect(args).toEqual([
+            "pr",
+            "view",
+            "7",
+            "--repo",
+            "Owner/Repo",
+            "--json",
+            "headRefOid,mergeStateStatus,mergeable,reviewDecision,statusCheckRollup",
+          ]);
           return {
             exitCode: 0,
             stdout: JSON.stringify({
