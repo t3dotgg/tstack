@@ -180,8 +180,8 @@ export class DriverGitHubAppTokenProvider implements GitHubAppTokenProvider {
   }) {
     const missing: string[] = [];
     if (!opts.app?.appId?.trim()) missing.push("githubApp.appId (or FULLSEND_GITHUB_APP_ID)");
-    if (!opts.app?.installationId?.trim() && !opts.repo?.trim()) {
-      missing.push("githubApp.installationId (or FULLSEND_GITHUB_APP_INSTALLATION_ID) or a repository to resolve it from");
+    if (!opts.app?.installationId?.trim()) {
+      missing.push("githubApp.installationId (or FULLSEND_GITHUB_APP_INSTALLATION_ID)");
     }
     if (!opts.app?.privateKeyPath?.trim()) {
       missing.push("githubApp.privateKeyPath (or FULLSEND_GITHUB_APP_PRIVATE_KEY_PATH)");

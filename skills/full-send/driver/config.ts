@@ -141,9 +141,7 @@ export function loadDriverConfig(env: Record<string, string | undefined> = proce
 
   const mergedAppId = envAppId ?? fileApp?.appId;
   const mergedInstallationId = envInstallationId ?? fileApp?.installationId;
-  // With an App ID configured, the key defaults to the standard location outside every repo.
-  const mergedPrivateKeyPath =
-    envPrivateKeyPath ?? fileApp?.privateKeyPath ?? (mergedAppId !== undefined ? defaultAppPrivateKeyPath(env) : undefined);
+  const mergedPrivateKeyPath = envPrivateKeyPath ?? fileApp?.privateKeyPath;
 
   const githubApp: GitHubAppConfig | undefined =
     mergedAppId !== undefined || mergedInstallationId !== undefined || mergedPrivateKeyPath !== undefined

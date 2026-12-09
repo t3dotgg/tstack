@@ -3479,17 +3479,19 @@ def load_driver_config() -> dict[str, Any]:
         die(f'invalid driver config at {path}: {e}', 1)
     if not isinstance(parsed, dict):
         die(f'invalid driver config at {path}: root value must be a JSON object', 1)
-    locked_repos = parsed.get('lockedRepos', [])
-    if locked_repos is None:
+    if 'lockedRepos' in parsed:
+        locked_repos = parsed['lockedRepos']
+        if not isinstance(locked_repos, list) or any(not isinstance(r, str) or not r.strip() for r in locked_repos):
+            die(f'invalid driver config at {path}: lockedRepos must be an array of non-empty strings', 1)
+    else:
         locked_repos = []
-    if not isinstance(locked_repos, list) or any(not isinstance(r, str) or not r.strip() for r in locked_repos):
-        die(f'invalid driver config at {path}: lockedRepos must be an array of non-empty strings', 1)
-    github_app = parsed.get('githubApp')
-    if github_app is not None:
+    github_app = None
+    if 'githubApp' in parsed:
+        github_app = parsed['githubApp']
         if not isinstance(github_app, dict):
             die(f'invalid driver config at {path}: githubApp must be a JSON object', 1)
         for field in ('appId', 'installationId', 'privateKeyPath'):
-            if field in github_app and github_app[field] is not None:
+            if field in github_app:
                 if not isinstance(github_app[field], str) or not github_app[field].strip():
                     die(f'invalid driver config at {path}: githubApp.{field} must be a non-empty string', 1)
     return {'lockedRepos': [r.strip() for r in locked_repos], 'githubApp': github_app}
@@ -3619,6 +3621,14 @@ def evaluate(repo: str, number: int, *, auto: bool = False, locked: bool = False
     pr: Json = {}
     try:
         pr = fetch_pr(repo, number)
+        if locked and pr.get('mergeable') == 'UNKNOWN':
+            retry_delay = 0.0 if os.environ.get('FULLSEND_GATE_NO_WAIT') == '1' else (5.0 / 3.0)
+            for _ in range(3):
+                if retry_delay > 0:
+                    time.sleep(retry_delay)
+                pr = fetch_pr(repo, number)
+                if pr.get('mergeable') != 'UNKNOWN':
+                    break
     except (RuntimeError, ValueError, KeyError) as e:
         add('github', False, f'cannot read {repo}#{number}: {e}')
 
@@ -4047,23 +4057,11 @@ def evaluate(repo: str, number: int, *, auto: bool = False, locked: bool = False
     add('threads', not open_threads,
         'unresolved: ' + ', '.join(f'{t.get("path")}:{t.get("line")}' for t in open_threads) if open_threads
         else 'no unresolved review threads')
-    if locked and pr.get('mergeable') == 'UNKNOWN':
-        retry_delay = 0.0 if os.environ.get('FULLSEND_GATE_NO_WAIT') == '1' else (5.0 / 3.0)
-        for _ in range(3):
-            if retry_delay > 0:
-                time.sleep(retry_delay)
-            try:
-                pr = fetch_pr(repo, number)
-            except RuntimeError:
-                break
-            if pr.get('mergeable') != 'UNKNOWN':
-                break
-
     ms = pr.get('mergeStateStatus')
     mergeable = pr.get('mergeable')
-    # With --auto, BLOCKED is fine while it only waits on required checks, but not on a missing approval.
-    # With --locked, BLOCKED is accepted only when mergeable == MERGEABLE, reviewDecision is not blocking,
-    # and every other gate check passed.
+    # With --auto (unlocked only), BLOCKED is fine while it only waits on required checks, not on a missing approval.
+    # With --locked, BLOCKED is accepted exclusively when mergeable == MERGEABLE, reviewDecision is not blocking,
+    # and every other gate check passed; exhausted mergeable == UNKNOWN always fails.
     approval_missing = pr.get('reviewDecision') in ('REVIEW_REQUIRED', 'CHANGES_REQUESTED')
     other_checks_ok = all(c['status'] == 'PASS' for c in checks)
     locked_blocked_ok = (
@@ -4073,11 +4071,15 @@ def evaluate(repo: str, number: int, *, auto: bool = False, locked: bool = False
         and not approval_missing
         and other_checks_ok
     )
-    ok_states = {'CLEAN', 'HAS_HOOKS', 'UNSTABLE'} | (
-        {'BLOCKED'} if (auto and not approval_missing) or locked_blocked_ok else set()
-    )
+    block_ok = locked_blocked_ok if locked else (auto and not approval_missing)
+    if locked and mergeable == 'UNKNOWN':
+        ok_states: set[str] = set()
+    else:
+        ok_states = {'CLEAN', 'HAS_HOOKS', 'UNSTABLE'} | ({'BLOCKED'} if block_ok else set())
     if ms in ok_states:
         ms_detail = f'mergeStateStatus {ms}'
+    elif locked and mergeable == 'UNKNOWN':
+        ms_detail = f'mergeStateStatus {ms}: mergeable is UNKNOWN (expected MERGEABLE)'
     elif ms == 'BLOCKED' and approval_missing:
         ms_detail = f'mergeStateStatus {ms}: a required approval is missing (reviewDecision {pr.get("reviewDecision")}); ask the user'
     elif locked and ms == 'BLOCKED' and mergeable != 'MERGEABLE':

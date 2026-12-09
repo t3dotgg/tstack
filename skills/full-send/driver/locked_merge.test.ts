@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { generateKeyPairSync } from "node:crypto";
+import { createVerify, generateKeyPairSync } from "node:crypto";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -44,7 +44,7 @@ describe("L2 locked merge path", () => {
       writeFileSync(badShapePath, JSON.stringify({ lockedRepos: "Owner/Repo" }), "utf8");
       expect(() => loadDriverConfig({ FULLSEND_CONFIG_PATH: badShapePath })).toThrow(DriverConfigError);
 
-      const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+      const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
       const pem = privateKey.export({ type: "pkcs1", format: "pem" }).toString();
       const keyPath = join(dir, "app.pem");
       writeFileSync(keyPath, pem, "utf8");
@@ -67,45 +67,64 @@ describe("L2 locked merge path", () => {
       expect(isRepoLocked(loaded, "owner/other")).toBe(false);
       expect(loaded.githubApp).toEqual({ appId: "999", installationId: "202", privateKeyPath: keyPath });
 
-      // With only an App ID set, the key path defaults to ~/.config/fullsend/fullsend-gate.private-key.pem.
-      const appOnlyPath = join(dir, "app-only.json");
-      writeFileSync(appOnlyPath, JSON.stringify({ githubApp: { appId: "6129911" } }), "utf8");
-      expect(loadDriverConfig({ FULLSEND_CONFIG_PATH: appOnlyPath, HOME: "/home/someone" }).githubApp).toEqual({
-        appId: "6129911",
-        privateKeyPath: "/home/someone/.config/fullsend/fullsend-gate.private-key.pem",
-      });
+      // Missing credentials must refuse before any HTTP call (D1/D4).
+      let missingHttpCalls = 0;
       expect(
-        loadDriverConfig({ FULLSEND_CONFIG_PATH: appOnlyPath, HOME: "/home/someone", FULLSEND_GITHUB_APP_PRIVATE_KEY_PATH: keyPath })
-          .githubApp,
-      ).toEqual({ appId: "6129911", privateKeyPath: keyPath });
+        () =>
+          new DriverGitHubAppTokenProvider({
+            app: { appId: "101", privateKeyPath: keyPath },
+            repo: "Owner/LockedRepo",
+            httpRequest: async () => {
+              missingHttpCalls += 1;
+              return { status: 200, text: async () => "{}" };
+            },
+          }),
+      ).toThrow(/githubApp\.installationId/u);
+      expect(
+        () =>
+          new DriverGitHubAppTokenProvider({
+            app: { appId: "101", installationId: "202" },
+            httpRequest: async () => {
+              missingHttpCalls += 1;
+              return { status: 200, text: async () => "{}" };
+            },
+          }),
+      ).toThrow(/githubApp\.privateKeyPath/u);
+      expect(missingHttpCalls).toBe(0);
 
-      // Bad key mode (0644) must refuse.
+      // Bad key mode (0644) must refuse with the specific mode message and zero HTTP calls.
       const badModeKey = join(dir, "bad-mode.pem");
       writeFileSync(badModeKey, pem, "utf8");
       chmodSync(badModeKey, 0o644);
+      let badModeHttpCalls = 0;
       const badModeProvider = new DriverGitHubAppTokenProvider({
         app: { appId: "101", installationId: "202", privateKeyPath: badModeKey },
         httpRequest: async () => {
-          throw new Error("should not call HTTP");
+          badModeHttpCalls += 1;
+          return { status: 201, text: async () => JSON.stringify({ token: "ghs_bad" }) };
         },
       });
-      await expect(badModeProvider.getInstallationToken()).rejects.toThrow(GitHubAppAuthError);
+      await expect(badModeProvider.getInstallationToken()).rejects.toThrow(/must have mode 0600 \(found 0644\)/u);
+      expect(badModeHttpCalls).toBe(0);
 
-      // Key inside a git repository must refuse.
+      // Key inside a git repository must refuse with the specific location message and zero HTTP calls.
       const gitDir = join(dir, "some-repo");
       mkdirSync(join(gitDir, ".git"), { recursive: true });
       const keyInRepo = join(gitDir, "in-repo.pem");
       writeFileSync(keyInRepo, pem, "utf8");
       chmodSync(keyInRepo, 0o600);
+      let repoKeyHttpCalls = 0;
       const repoKeyProvider = new DriverGitHubAppTokenProvider({
         app: { appId: "101", installationId: "202", privateKeyPath: keyInRepo },
         httpRequest: async () => {
-          throw new Error("should not call HTTP");
+          repoKeyHttpCalls += 1;
+          return { status: 201, text: async () => JSON.stringify({ token: "ghs_bad" }) };
         },
       });
-      await expect(repoKeyProvider.getInstallationToken()).rejects.toThrow(GitHubAppAuthError);
+      await expect(repoKeyProvider.getInstallationToken()).rejects.toThrow(/must not be located inside any git repository/u);
+      expect(repoKeyHttpCalls).toBe(0);
 
-      // Token minting, caching, and re-mint before expiry against fake HTTP.
+      // Token minting, exact JWT claims & RS256 signature verification, caching, and re-mint before expiry.
       let nowMs = 1_700_000_000_000;
       const calls: Array<{ url: string; method: string; auth: string }> = [];
       let mintCount = 0;
@@ -129,7 +148,21 @@ describe("L2 locked merge path", () => {
       expect(calls[0]!.url).toBe("https://api.github.com/app/installations/202/access_tokens");
       expect(calls[0]!.method).toBe("POST");
       expect(calls[0]!.auth.startsWith("Bearer ")).toBe(true);
-      expect(calls[0]!.auth.slice("Bearer ".length).split(".")).toHaveLength(3);
+      const jwt = calls[0]!.auth.slice("Bearer ".length);
+      const jwtParts = jwt.split(".");
+      expect(jwtParts).toHaveLength(3);
+      const [headerB64, payloadB64, sigB64] = jwtParts as [string, string, string];
+      expect(JSON.parse(Buffer.from(headerB64, "base64url").toString("utf8"))).toEqual({ alg: "RS256", typ: "JWT" });
+      const expectedNowSec = Math.floor(nowMs / 1000);
+      expect(JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf8"))).toEqual({
+        iat: expectedNowSec - 60,
+        exp: expectedNowSec + 540,
+        iss: "101",
+      });
+      const verifier = createVerify("RSA-SHA256");
+      verifier.update(`${headerB64}.${payloadB64}`);
+      verifier.end();
+      expect(verifier.verify(publicKey, Buffer.from(sigB64, "base64url"))).toBe(true);
 
       // Cached while well before expiry.
       nowMs += 60_000;
@@ -140,38 +173,6 @@ describe("L2 locked merge path", () => {
       nowMs += 200_000;
       expect(await provider.getInstallationToken()).toBe("ghs_tok_2");
       expect(calls).toHaveLength(2);
-
-      // No installationId configured: the installation is resolved per repo with the App JWT, then reused.
-      const lookupCalls: Array<{ url: string; method: string }> = [];
-      const perRepo = new DriverGitHubAppTokenProvider({
-        app: { appId: "101", privateKeyPath: keyPath },
-        repo: "Owner/LockedRepo",
-        nowMs: () => nowMs,
-        httpRequest: async (url, init) => {
-          lookupCalls.push({ url, method: init.method });
-          if (init.method === "GET") return { status: 200, text: async () => JSON.stringify({ id: 4242 }) };
-          return { status: 201, text: async () => JSON.stringify({ token: "ghs_repo", expires_at: new Date(nowMs + 120_000).toISOString() }) };
-        },
-        refreshMarginMs: 60_000,
-      });
-      expect(await perRepo.getInstallationToken()).toBe("ghs_repo");
-      nowMs += 90_000;
-      expect(await perRepo.getInstallationToken()).toBe("ghs_repo");
-      expect(lookupCalls).toEqual([
-        { url: "https://api.github.com/repos/Owner/LockedRepo/installation", method: "GET" },
-        { url: "https://api.github.com/app/installations/4242/access_tokens", method: "POST" },
-        { url: "https://api.github.com/app/installations/4242/access_tokens", method: "POST" },
-      ]);
-
-      // App not installed on the repo: a classified App-configuration refusal naming the repo.
-      const notInstalled = new DriverGitHubAppTokenProvider({
-        app: { appId: "101", privateKeyPath: keyPath },
-        repo: "Owner/Elsewhere",
-        httpRequest: async () => ({ status: 404, text: async () => JSON.stringify({ message: "Not Found" }) }),
-      });
-      await expect(notInstalled.getInstallationToken()).rejects.toThrow(
-        "GitHub App 101 is not installed on 'Owner/Elsewhere' (GET /repos/Owner/Elsewhere/installation returned 404). Install the App on that repository or set githubApp.installationId.",
-      );
     });
   });
 
@@ -251,8 +252,7 @@ describe("L2 locked merge path", () => {
 
     const policy = await client.getChecksPolicy({ repo: "Owner/Repo", baseBranch: "main", headSha: HEAD_SHA });
     expect(policy.requiredPolicyResolved).toBe(true);
-    expect(policyTokens.length).toBeGreaterThan(0);
-    expect(policyTokens.every((t) => t === "ghs_policy_tok")).toBe(true);
+    expect(policyTokens).toEqual(["ghs_policy_tok", "ghs_policy_tok", "ghs_policy_tok", "ghs_policy_tok"]);
   });
 
   test("GateMergeRunner locked branch (check refusal, dispatch order, sha PUT, 405/409, resume) and unlocked branch", async () => {
