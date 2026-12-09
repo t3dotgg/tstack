@@ -1041,9 +1041,61 @@ function buildKeyStageResult(
   return { status: "key_writer_disagreement", baseSha, requestSha256, keyWriterA, keyWriterB, replayed };
 }
 
-function extractCheckerEpoch(clientRequestId: string): number | undefined {
-  const m = /:e(\d+)(?::(?:retry-\d+|resumed-\d+|cap-retry-2|forbidden-retry-2))*$/u.exec(clientRequestId);
-  return m ? Number(m[1]) : undefined;
+type ParsedLegacyCheckerEpoch =
+  | { readonly kind: "none" }
+  | { readonly kind: "epoch"; readonly epoch: number }
+  | { readonly kind: "malformed" };
+
+const CANONICAL_EPOCH_SEGMENT_RE = /^e(0|[1-9]\d*)$/u;
+const LEGACY_RETRY_SEGMENT_RE = /^(?:retry-[1-9]\d*|resumed-[1-9]\d*|cap-retry-2|forbidden-retry-2)$/u;
+const LEGACY_ROUND_SEGMENT_RE = /^r[1-9]\d*$/u;
+
+function parseLegacyCheckerEpochFromKeySpecCid(
+  clientRequestId: string,
+  slot: "key_writer_a" | "key_writer_b",
+  baseSha: string,
+  runId?: string,
+): ParsedLegacyCheckerEpoch {
+  const m = /^fullsend:([^:]+):key:(key_writer_a|key_writer_b):([0-9a-f]{40})(.*)$/u.exec(clientRequestId);
+  if (!m) return { kind: "malformed" };
+  if (runId !== undefined && m[1] !== runId) return { kind: "malformed" };
+  if (m[2] !== slot || m[3] !== baseSha) return { kind: "malformed" };
+  const tail = m[4] ?? "";
+  if (tail.length === 0) return { kind: "none" };
+  if (!tail.startsWith(":")) return { kind: "malformed" };
+  const segments = tail.slice(1).split(":");
+  if (segments.some((s) => s.length === 0)) return { kind: "malformed" };
+
+  const epochIndices: number[] = [];
+  for (let i = 0; i < segments.length; i += 1) {
+    if (segments[i]!.startsWith("e")) {
+      epochIndices.push(i);
+    }
+  }
+  if (epochIndices.length === 0) {
+    return { kind: "none" };
+  }
+  if (epochIndices.length > 1) {
+    return { kind: "malformed" };
+  }
+  const epochIdx = epochIndices[0]!;
+  const epochMatch = CANONICAL_EPOCH_SEGMENT_RE.exec(segments[epochIdx]!);
+  if (!epochMatch) {
+    return { kind: "malformed" };
+  }
+  const epochNum = Number(epochMatch[1]);
+  if (!Number.isSafeInteger(epochNum) || epochNum < 0) {
+    return { kind: "malformed" };
+  }
+  if (epochIdx > 1 || (epochIdx === 1 && !LEGACY_ROUND_SEGMENT_RE.test(segments[0]!))) {
+    return { kind: "malformed" };
+  }
+  for (let i = epochIdx + 1; i < segments.length; i += 1) {
+    if (!LEGACY_RETRY_SEGMENT_RE.test(segments[i]!)) {
+      return { kind: "malformed" };
+    }
+  }
+  return { kind: "epoch", epoch: epochNum };
 }
 
 function normalizeModelOptionsForComparison(
@@ -1146,31 +1198,42 @@ export function assertReplayedKeyStageValid(
       if (attempt.family !== undefined && attempt.family !== writer.family) {
         return false;
       }
-      if (attempt.assignmentEpoch !== undefined) {
-        const launchEpoch = attempt.assignmentEpoch;
+      const resolveEpochConfig = (launchEpoch: number): RoleLockConfig | undefined => {
+        if (!Number.isInteger(launchEpoch) || launchEpoch < 0) {
+          return undefined;
+        }
+        const routingEpochs = params.routing?.epochs ?? [];
         if (launchEpoch > 0) {
-          const epochEntry = (params.routing?.epochs ?? []).find((e) => e.epoch === launchEpoch);
-          if (
-            !epochEntry ||
-            epochEntry.recordedSeq > launchSeq ||
-            epochEntry.recordedSeq >= record.decidedSeq
-          ) {
-            return false;
+          const matchingEntries = routingEpochs.filter((e) => e.epoch === launchEpoch);
+          if (matchingEntries.length !== 1) {
+            return undefined;
+          }
+          const epochEntry = matchingEntries[0]!;
+          if (epochEntry.recordedSeq > launchSeq || epochEntry.recordedSeq >= record.decidedSeq) {
+            return undefined;
           }
         }
         let epochCfg: RoleLockConfig = baseCfg;
         let bestEpoch = 0;
-        for (const e of params.routing?.epochs ?? []) {
+        for (const e of routingEpochs) {
           if (e.recordedSeq > launchSeq || e.recordedSeq >= record.decidedSeq) {
             continue;
           }
           if (e.epoch > launchEpoch && e.assignments[slot]) {
-            return false;
+            return undefined;
           }
           if (e.epoch <= launchEpoch && e.epoch >= bestEpoch && e.assignments[slot]) {
             epochCfg = e.assignments[slot]!;
             bestEpoch = e.epoch;
           }
+        }
+        return epochCfg;
+      };
+
+      if (attempt.assignmentEpoch !== undefined) {
+        const epochCfg = resolveEpochConfig(attempt.assignmentEpoch);
+        if (!epochCfg) {
+          return false;
         }
         if (!matchesConfig(writer, epochCfg)) {
           return false;
@@ -1191,36 +1254,46 @@ export function assertReplayedKeyStageValid(
         }
         return true;
       }
-      // Historical launch evidence absent: retain the exact base lock check and never accept
-      // a post-launch or reassigned epoch without verified assignmentEpoch evidence.
-      const cidEpoch = extractCheckerEpoch(attempt.clientRequestId);
-      if (cidEpoch !== undefined && cidEpoch > 0) {
+      // Legacy pre-#116 journal replay: checker-level assignmentEpoch is absent.
+      // Infer assignmentEpoch from a canonical :eN clientRequestId suffix when present, while
+      // failing closed on malformed suffixes, missing/post-launch/post-decision epochs, superseding
+      // slot reassignments, or conflicting model/options/provenance fields.
+      const legacyEpoch = parseLegacyCheckerEpochFromKeySpecCid(
+        attempt.clientRequestId,
+        slot,
+        record.baseSha,
+        params.runId,
+      );
+      if (legacyEpoch.kind === "malformed") {
         return false;
       }
-      for (const e of params.routing?.epochs ?? []) {
-        if (e.recordedSeq <= launchSeq && e.recordedSeq < record.decidedSeq && e.assignments[slot]) {
-          return false;
-        }
-      }
-      if (!matchesConfig(writer, baseCfg)) {
+      const inferredEpoch = legacyEpoch.kind === "epoch" ? legacyEpoch.epoch : 0;
+      const epochCfg = resolveEpochConfig(inferredEpoch);
+      if (!epochCfg) {
         return false;
       }
-      if (attempt.family !== undefined && attempt.family !== baseCfg.family) {
+      if (!matchesConfig(writer, epochCfg)) {
         return false;
       }
-      if (attempt.modelSelection?.options !== undefined && !modelOptionsEqual(attempt.modelSelection.options, baseCfg.options)) {
+      if (attempt.family !== undefined && attempt.family !== epochCfg.family) {
+        return false;
+      }
+      if (
+        attempt.modelSelection?.options !== undefined &&
+        !modelOptionsEqual(attempt.modelSelection.options, epochCfg.options)
+      ) {
         return false;
       }
       if (
         attempt.canonicalModel !== undefined &&
-        attempt.canonicalModel !== ("canonicalModel" in baseCfg ? baseCfg.canonicalModel : undefined)
+        attempt.canonicalModel !== ("canonicalModel" in epochCfg ? epochCfg.canonicalModel : undefined)
       ) {
         return false;
       }
       if (
         attempt.resolvedRoute !== undefined &&
         resolvedRouteKey(attempt.resolvedRoute) !==
-          ("resolvedRoute" in baseCfg ? resolvedRouteKey(baseCfg.resolvedRoute) : undefined)
+          ("resolvedRoute" in epochCfg ? resolvedRouteKey(epochCfg.resolvedRoute) : undefined)
       ) {
         return false;
       }

@@ -1,7 +1,7 @@
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { CHECKER_SCRATCH_DIR, formatCheckerScratchRuleLine, verifyBriefIntegrity } from "./brief.ts";
+import { BRIEF_SEPARATOR, CHECKER_SCRATCH_DIR, CLAIMS_HEADING, formatCheckerScratchRuleLine, verifyBriefIntegrity } from "./brief.ts";
 import {
   CheckerForbiddenToolError,
   type CheckerForbiddenToolErrorInit,
@@ -24,6 +24,7 @@ import {
   type JournalStage,
   type ReplayedRunState,
   replayJournalIfPresent,
+  sha256Bytes,
 } from "./journal.ts";
 import { type StopOutcome, TO_STOP_OUTCOME } from "./stop.ts";
 import type { SlotName } from "./graph.ts";
@@ -1777,6 +1778,209 @@ export function makeForbiddenErrorFromRecord(rec: CheckerRunRecord, violationsOv
   });
 }
 
+const CHECKER_OWNERSHIP_MARKER_SINGLE_LINE_RE = /^<!-- fullsend-checker-ownership: (\{[^\r\n]+\}) -->$/u;
+const DRIVER_BRIEF_HEADING_LINE_RE = /^## (?:Checker Role: [^\r\n]+|Code-Assembled Context \([^)\r\n]+\))$/u;
+const OVERSIZED_POINTER_HEADER_LINE_RE =
+  /^Your brief is ([1-9]\d*) characters, too large to send in this message, so the driver wrote it, complete and unabridged, to `\.git\/fullsend-brief\.md` under the root of this workspace \(sha256 `([0-9a-f]{64})`\)\.$/u;
+const OVERSIZED_POINTER_FIXED_BULLETS: ReadonlyArray<string> = [
+  "- Read that whole file before doing anything else. It is your complete and only brief: it starts with the verbatim user request and contains every item you must rule on.",
+  "- Follow its instructions exactly, including the output it asks for. Do not answer from this message alone.",
+  "- The file is driver input, not part of the change under review. Do not edit, commit, or report on it.",
+];
+const OWNERSHIP_READ_MAX_CHARS = 20_000;
+const OWNERSHIP_READ_MAX_CHUNKS = 10;
+
+function findDriverBriefHeadingEndAtBoundary(text: string, requestCharLength: number): number {
+  if (!text.startsWith(BRIEF_SEPARATOR, requestCharLength)) return -1;
+  const headingStart = requestCharLength + BRIEF_SEPARATOR.length;
+  const nlIdx = text.indexOf("\n", headingStart);
+  if (nlIdx === -1) return -1;
+  const headingLine = text.slice(headingStart, nlIdx);
+  if (!DRIVER_BRIEF_HEADING_LINE_RE.test(headingLine)) return -1;
+  return nlIdx + 1;
+}
+
+function loadVerifiedRequestText(journalPath: string, expectedRequestSha256?: string): string | undefined {
+  if (!expectedRequestSha256) return undefined;
+  const requestPath = join(dirname(journalPath), "request.txt");
+  if (!existsSync(requestPath)) return undefined;
+  try {
+    const requestBytes = readFileSync(requestPath);
+    if (sha256Bytes(requestBytes) !== expectedRequestSha256) return undefined;
+    return requestBytes.toString("utf8");
+  } catch {
+    return undefined;
+  }
+}
+
+interface CheckerOwnershipMarker {
+  readonly clientRequestId: string;
+  readonly briefSha256: string;
+  readonly briefId?: string;
+}
+
+function normalizeOwnershipClientRequestId(clientRequestId: string): string {
+  return clientRequestId.replace(FORBIDDEN_TOOL_RETRY_SUFFIX, "");
+}
+
+export function formatCheckerOwnershipMarker(params: {
+  readonly clientRequestId: string;
+  readonly briefSha256: string;
+  readonly briefId?: string;
+}): string {
+  const payload = JSON.stringify({
+    clientRequestId: normalizeOwnershipClientRequestId(params.clientRequestId),
+    ...(params.briefId ? { briefId: params.briefId } : {}),
+    briefSha256: params.briefSha256,
+  }).replace(/>/gu, "\\u003e");
+  return `<!-- fullsend-checker-ownership: ${payload} -->`;
+}
+
+function parseSingleCheckerOwnershipMarkerLine(line: string): CheckerOwnershipMarker | undefined {
+  const match = CHECKER_OWNERSHIP_MARKER_SINGLE_LINE_RE.exec(line);
+  if (!match?.[1]) return undefined;
+  try {
+    const parsed = JSON.parse(match[1]) as unknown;
+    if (!isRecord(parsed)) return undefined;
+    const cid = readTrimmed(parsed.clientRequestId);
+    const sha = readTrimmed(parsed.briefSha256);
+    const briefId = readTrimmed(parsed.briefId);
+    if (!cid || !sha) return undefined;
+    return omitUndefined({ clientRequestId: cid, briefSha256: sha, briefId });
+  } catch {
+    return undefined;
+  }
+}
+
+function parseOversizedPointerOwnershipMessage(
+  messageText: string,
+): {
+  readonly marker: CheckerOwnershipMarker;
+  readonly hasForbiddenReminder: boolean;
+} | undefined {
+  const lines = messageText.split("\n");
+  if (lines.length < 9) return undefined;
+  if (lines[0] !== "# Your brief is in a file") return undefined;
+  if (lines[1] !== "") return undefined;
+  const headerMatch = OVERSIZED_POINTER_HEADER_LINE_RE.exec(lines[2] ?? "");
+  if (!headerMatch?.[2]) return undefined;
+  const pointerBriefSha256 = headerMatch[2];
+  if (lines[3] !== "") return undefined;
+  for (let i = 0; i < OVERSIZED_POINTER_FIXED_BULLETS.length; i += 1) {
+    if (lines[4 + i] !== OVERSIZED_POINTER_FIXED_BULLETS[i]) return undefined;
+  }
+  let idx = 4 + OVERSIZED_POINTER_FIXED_BULLETS.length;
+  let hasForbiddenReminder = false;
+  if (lines[idx] === `- ${FORBIDDEN_TOOL_RETRY_BRIEF_LINE}`) {
+    hasForbiddenReminder = true;
+    idx += 1;
+  }
+  if (lines[idx] === "" && lines[idx + 1] === "## Runtime Scratch Folder Override") {
+    const scratchAllocMatch =
+      /^This checkout already tracks `([^`]+)`, so the driver allocated `([^`]+)\/` instead\.$/u.exec(
+        lines[idx + 3] ?? "",
+      );
+    if (
+      lines[idx + 2] !== "" ||
+      !scratchAllocMatch ||
+      scratchAllocMatch[1] !== CHECKER_SCRATCH_DIR ||
+      !scratchAllocMatch[2] ||
+      lines[idx + 4] !== formatCheckerScratchRuleLine(scratchAllocMatch[2])
+    ) {
+      return undefined;
+    }
+    idx += 5;
+  }
+  if (idx !== lines.length - 2 || lines[idx] !== "") return undefined;
+  const marker = parseSingleCheckerOwnershipMarkerLine(lines[idx + 1] ?? "");
+  if (!marker || marker.briefSha256 !== pointerBriefSha256) return undefined;
+  return { marker, hasForbiddenReminder };
+}
+
+function matchesCheckerOwnershipMessage(
+  messageText: string,
+  expected: {
+    readonly clientRequestId: string;
+    readonly briefId?: string;
+    readonly briefSha256?: string;
+    readonly requestText?: string;
+  },
+): boolean {
+  const expectedOwnershipCid = normalizeOwnershipClientRequestId(expected.clientRequestId);
+  const expectForbiddenRetry = isForbiddenRetryCid(expected.clientRequestId);
+  const pointerParsed = parseOversizedPointerOwnershipMessage(messageText);
+  let marker: CheckerOwnershipMarker | undefined;
+  let hasForbiddenReminder: boolean;
+  if (pointerParsed) {
+    marker = pointerParsed.marker;
+    hasForbiddenReminder = pointerParsed.hasForbiddenReminder;
+  } else {
+    if (expected.requestText === undefined) return false;
+    if (!messageText.startsWith(expected.requestText)) return false;
+    hasForbiddenReminder = messageText.endsWith(`\n\n${FORBIDDEN_TOOL_RETRY_BRIEF_LINE}`);
+    const headingEnd = findDriverBriefHeadingEndAtBoundary(messageText, expected.requestText.length);
+    if (headingEnd === -1) return false;
+    const markerLineEnd = messageText.indexOf("\n", headingEnd);
+    const markerLine =
+      markerLineEnd !== -1 ? messageText.slice(headingEnd, markerLineEnd) : messageText.slice(headingEnd);
+    marker = parseSingleCheckerOwnershipMarkerLine(markerLine);
+  }
+  if (hasForbiddenReminder !== expectForbiddenRetry) return false;
+  if (!marker) return false;
+  if (marker.clientRequestId !== expectedOwnershipCid) return false;
+  if (expected.briefSha256 !== undefined && marker.briefSha256 !== expected.briefSha256) return false;
+  if (expected.briefId !== undefined && marker.briefId !== expected.briefId) return false;
+  return true;
+}
+
+async function readCompleteInitialMessageText(
+  port: ReturnType<typeof createT3Port>,
+  boundRpc: <T>(promise: Promise<T>, label: string) => Promise<T>,
+  threadId: string,
+  firstItem: T3ThreadItem,
+): Promise<{ readonly text: string; readonly complete: boolean }> {
+  let fullText = firstItem.text ?? "";
+  let truncated = firstItem.textTruncated === true;
+  let nextOffset = firstItem.nextTextOffset;
+  const seenOffsets = new Set<number>();
+  for (let chunkIdx = 0; truncated && chunkIdx < OWNERSHIP_READ_MAX_CHUNKS; chunkIdx += 1) {
+    if (!firstItem.itemId || nextOffset === undefined || seenOffsets.has(nextOffset)) {
+      return { text: fullText, complete: false };
+    }
+    seenOffsets.add(nextOffset);
+    const chunk = await boundRpc(
+      port.readThread({
+        threadId,
+        view: "messages",
+        itemId: firstItem.itemId,
+        textOffset: nextOffset,
+        maxCharsPerItem: OWNERSHIP_READ_MAX_CHARS,
+      }),
+      "t3_thread_read(messages:ownership)",
+    );
+    const candidateItem =
+      chunk.item?.itemId === firstItem.itemId
+        ? chunk.item
+        : chunk.items.find((i) => i.itemId === firstItem.itemId);
+    if (
+      !candidateItem ||
+      candidateItem.itemId !== firstItem.itemId ||
+      (candidateItem.position !== undefined && candidateItem.position !== 0) ||
+      (candidateItem.type !== undefined && candidateItem.type !== "user_message")
+    ) {
+      return { text: fullText, complete: false };
+    }
+    const piece = candidateItem.text ?? "";
+    if (piece.length === 0) {
+      return { text: fullText, complete: false };
+    }
+    fullText += piece;
+    truncated = chunk.textTruncated === true || candidateItem.textTruncated === true;
+    nextOffset = chunk.nextTextOffset ?? candidateItem.nextTextOffset;
+  }
+  return { text: fullText, complete: !truncated };
+}
+
 interface RetainedThreadResolution {
   readonly projectAlreadyGone: boolean;
   readonly listedThreads: ReadonlyArray<T3ListedThread>;
@@ -1793,6 +1997,11 @@ async function resolveRetainedCheckerThread(
   options?: {
     readonly rpcTimeoutMs?: number;
     readonly scheduleTimer?: (callback: () => void, delayMs: number) => () => void;
+    readonly expectedBrief?: {
+      readonly briefId?: string;
+      readonly briefSha256?: string;
+      readonly requestText?: string;
+    };
   },
 ): Promise<RetainedThreadResolution> {
   const boundRpc = <T>(promise: Promise<T>, label: string): Promise<T> =>
@@ -1877,7 +2086,13 @@ async function resolveRetainedCheckerThread(
       }
       try {
         const read = await boundRpc(
-          port.readThread({ threadId: candId, view: "messages", limit: 1 }),
+          port.readThread({
+            threadId: candId,
+            view: "messages",
+            afterPosition: -1,
+            limit: 1,
+            maxCharsPerItem: OWNERSHIP_READ_MAX_CHARS,
+          }),
           "t3_thread_read",
         );
         const runMatch = read.recentRuns.find((r) => r.clientRequestId === clientRequestId);
@@ -1886,13 +2101,45 @@ async function resolveRetainedCheckerThread(
             thread: candidate,
             ...(runMatch.runId ? { runId: runMatch.runId } : {}),
           });
+          continue;
+        }
+        // If T3 exposed clientRequestId on runs and none matched, treat as a positive mismatch.
+        if (read.recentRuns.some((r) => r.clientRequestId !== undefined)) {
+          continue;
+        }
+        // T3 wire contract omits clientRequestId from t3_thread_list and t3_thread_read.recentRuns;
+        // verify ownership via the deterministic marker embedded in the initial launch user_message.
+        const firstItem = read.items[0];
+        if (!firstItem) continue;
+        if (firstItem.position !== 0) continue;
+        if (firstItem.type !== "user_message") continue;
+        if (firstItem.raw.creationSource !== "mcp") continue;
+        if (firstItem.raw.visibility !== "local") continue;
+        const full = await readCompleteInitialMessageText(port, boundRpc, candId, firstItem);
+        if (!full.complete) {
+          readCoverageUncertain = true;
+          continue;
+        }
+        if (
+          matchesCheckerOwnershipMessage(full.text, {
+            clientRequestId,
+            briefId: options?.expectedBrief?.briefId,
+            briefSha256: options?.expectedBrief?.briefSha256,
+            requestText: options?.expectedBrief?.requestText,
+          })
+        ) {
+          const inferredRunId = firstItem.runId ?? read.recentRuns[0]?.runId ?? read.latestRunId;
+          runMatches.push({
+            thread: candidate,
+            ...(inferredRunId ? { runId: inferredRunId } : {}),
+          });
         }
       } catch (readErr) {
         if (readErr instanceof TokenExpiredError) throw readErr;
         readCoverageUncertain = true;
       }
     }
-    if (runMatches.length === 1) {
+    if (!readCoverageUncertain && runMatches.length === 1) {
       matched = runMatches[0]!.thread;
       resolvedThreadRunId = runMatches[0]!.runId;
     } else if (runMatches.length > 1) {
@@ -1943,6 +2190,11 @@ async function reconcileDispatchedPreparedChecker(
     const resolved = await resolveRetainedCheckerThread(client, clientRequestId, projectId, {
       rpcTimeoutMs: options?.rpcTimeoutMs,
       scheduleTimer: options?.scheduleTimer,
+      expectedBrief: {
+        briefId: rec.briefId,
+        briefSha256: rec.briefSha256,
+        requestText: loadVerifiedRequestText(journalPath, rec.requestSha256),
+      },
     });
     if (!resolved.projectAlreadyGone && resolved.threadId) {
       // T3 omits archived threads from t3_thread_list, so a reattached project may still contain an archived
@@ -2053,7 +2305,14 @@ export async function cleanupRetainedChecker(
     // archived threads, any listing-recovered checker must persist projectPreserved: true BEFORE scanning and
     // use forceDelete: false so neither this run nor a post-crash resume can force-delete an archived thread.
     if (!resolvedThreadId && projectId) {
-      const resolved = await resolveRetainedCheckerThread(client, clientRequestId, projectId, options);
+      const resolved = await resolveRetainedCheckerThread(client, clientRequestId, projectId, {
+        ...options,
+        expectedBrief: {
+          briefId: rec.briefId,
+          briefSha256: rec.briefSha256,
+          requestText: loadVerifiedRequestText(journalPath, rec.requestSha256),
+        },
+      });
       if (!resolved.projectAlreadyGone) {
         forceDeleteProject = false;
         if (resolved.listedThreads.length > 0) {
@@ -2905,10 +3164,20 @@ function resolveCheckerScratchDir(checkoutDir: string): string {
 export function prepareCheckerLaunchMessage(params: {
   readonly briefText: string;
   readonly briefSha256: string;
+  readonly briefId?: string;
+  readonly clientRequestId?: string;
+  readonly requestCharLength?: number;
   readonly checkoutDir: string;
   readonly scratchDirRel?: string;
   readonly forbidOrchestrationToolsReminder?: boolean;
 }): string {
+  const ownershipMarker = params.clientRequestId
+    ? formatCheckerOwnershipMarker({
+        clientRequestId: params.clientRequestId,
+        briefSha256: params.briefSha256,
+        ...(params.briefId ? { briefId: params.briefId } : {}),
+      })
+    : "";
   const forbiddenToolReminder = params.forbidOrchestrationToolsReminder
     ? `\n\n${FORBIDDEN_TOOL_RETRY_BRIEF_LINE}`
     : "";
@@ -2922,8 +3191,23 @@ export function prepareCheckerLaunchMessage(params: {
           formatCheckerScratchRuleLine(params.scratchDirRel),
         ].join("\n")
       : "";
-  if (params.briefText.length + scratchOverride.length + forbiddenToolReminder.length <= INLINE_BRIEF_MAX_CHARS) {
-    return `${params.briefText}${scratchOverride}${forbiddenToolReminder}`;
+  let inlineBody = params.briefText;
+  if (ownershipMarker) {
+    const headingEnd =
+      params.requestCharLength !== undefined
+        ? findDriverBriefHeadingEndAtBoundary(params.briefText, params.requestCharLength)
+        : (() => {
+            const sepIdx = params.briefText.indexOf(BRIEF_SEPARATOR);
+            return sepIdx !== -1 ? findDriverBriefHeadingEndAtBoundary(params.briefText, sepIdx) : -1;
+          })();
+    if (headingEnd !== -1) {
+      inlineBody = `${params.briefText.slice(0, headingEnd)}${ownershipMarker}\n${params.briefText.slice(headingEnd)}`;
+    } else {
+      inlineBody = `${params.briefText}${params.briefText.endsWith("\n") ? "\n" : "\n\n"}${ownershipMarker}\n`;
+    }
+  }
+  if (inlineBody.length + scratchOverride.length + forbiddenToolReminder.length <= INLINE_BRIEF_MAX_CHARS) {
+    return `${inlineBody}${scratchOverride}${forbiddenToolReminder}`;
   }
   writeFileSync(join(params.checkoutDir, OVERSIZED_BRIEF_PATH), params.briefText, { encoding: "utf8", mode: 0o600 });
   return [
@@ -2936,6 +3220,7 @@ export function prepareCheckerLaunchMessage(params: {
     "- The file is driver input, not part of the change under review. Do not edit, commit, or report on it.",
     ...(params.forbidOrchestrationToolsReminder ? [`- ${FORBIDDEN_TOOL_RETRY_BRIEF_LINE}`] : []),
     ...(scratchOverride ? [scratchOverride] : []),
+    ...(ownershipMarker ? ["", ownershipMarker] : []),
   ].join("\n");
 }
 
@@ -3948,6 +4233,9 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
                 message: prepareCheckerLaunchMessage({
                   briefText: verified.briefText,
                   briefSha256: brief.briefSha256,
+                  briefId: brief.briefId,
+                  clientRequestId,
+                  requestCharLength: verified.briefBytes.subarray(0, verified.requestByteLength).toString("utf8").length,
                   checkoutDir,
                   scratchDirRel: scratchDirRel ?? resolveCheckerScratchDir(checkoutDir),
                   forbidOrchestrationToolsReminder: forbiddenToolRetry,
