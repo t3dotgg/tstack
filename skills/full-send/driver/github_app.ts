@@ -28,7 +28,7 @@ export class GitHubAppAuthError extends Error {
     return {
       stage,
       stopReason: "locked_app_config_invalid",
-      question: `${this.message} Fix the fullsend-gate GitHub App configuration and run \`fullsend resume <run-id>\`.`,
+      question: `${this.message} Fix the GitHub App configuration and run \`fullsend resume <run-id>\`.`,
     };
   }
 }
@@ -180,15 +180,15 @@ export class DriverGitHubAppTokenProvider implements GitHubAppTokenProvider {
   }) {
     const missing: string[] = [];
     if (!opts.app?.appId?.trim()) missing.push("githubApp.appId (or FULLSEND_GITHUB_APP_ID)");
-    if (!opts.app?.installationId?.trim()) {
-      missing.push("githubApp.installationId (or FULLSEND_GITHUB_APP_INSTALLATION_ID)");
+    if (!opts.app?.installationId?.trim() && !opts.repo?.trim()) {
+      missing.push("githubApp.installationId (or FULLSEND_GITHUB_APP_INSTALLATION_ID) or a repository to resolve it from");
     }
     if (!opts.app?.privateKeyPath?.trim()) {
       missing.push("githubApp.privateKeyPath (or FULLSEND_GITHUB_APP_PRIVATE_KEY_PATH)");
     }
     if (missing.length > 0) {
       throw new GitHubAppAuthError(
-        `Locked repository requires fullsend-gate GitHub App credentials; missing: ${missing.join(", ")}.`,
+        `Locked repository requires GitHub App credentials; missing: ${missing.join(", ")}.`,
       );
     }
 

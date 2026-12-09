@@ -1988,7 +1988,7 @@ export class GateMergeRunner implements MergeRunner {
 
       if (!this.appTokenProvider) {
         throw new GitHubAppAuthError(
-          `Locked repository '${input.repo}' requires a fullsend-gate GitHub App token provider to merge.`,
+          `Locked repository '${input.repo}' requires a GitHub App token provider to merge.`,
         );
       }
       const appToken = await this.appTokenProvider.getInstallationToken();
