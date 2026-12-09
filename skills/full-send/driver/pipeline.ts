@@ -2609,23 +2609,13 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       await reporter.report({ status: "started", runId, originThreadId }, replay.state.currentStage);
     }
 
-    writeWorkerMeta(runPaths.workerMetaPath, { pid: process.pid, startedAt: new Date().toISOString() });
-    ctx.append("worker_started", replay.state.currentStage, `${runId}:worker:${process.pid}`, { pid: process.pid });
-
-    const heartbeat: RunHeartbeatHandle | undefined =
-      reporter && originThreadId
-        ? startRunHeartbeat({
-            reporter,
-            runId,
-            originThreadId,
-            clock: opts.reportClock,
-            intervalMs: opts.heartbeatIntervalMs,
-          })
-        : undefined;
+    let heartbeat: RunHeartbeatHandle | undefined;
+    let terminalReportSent = false;
 
     const sendTerminalReport = async (finalState: ReplayedRunState): Promise<ReplayedRunState> => {
       heartbeat?.stop();
-      if (reporter && originThreadId) {
+      if (reporter && originThreadId && !terminalReportSent) {
+        terminalReportSent = true;
         if (finalState.status === "completed") {
           await reporter.report({ status: "completed", runId, originThreadId }, finalState.currentStage);
         } else if (finalState.status === "stopped") {
@@ -2636,60 +2626,77 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       return finalState;
     };
 
+    const sendCrashReport = async (err: unknown): Promise<void> => {
+      heartbeat?.stop();
+      if (reporter && originThreadId && !terminalReportSent) {
+        terminalReportSent = true;
+        await reporter.report(
+          { status: "stopped", runId, originThreadId, question: formatCrashQuestion(runId, err) },
+          replay.state.currentStage,
+        );
+      }
+    };
+
     try {
-      if (startupConfigError) {
-        throw startupConfigError;
+      writeWorkerMeta(runPaths.workerMetaPath, { pid: process.pid, startedAt: new Date().toISOString() });
+      ctx.append("worker_started", replay.state.currentStage, `${runId}:worker:${process.pid}`, { pid: process.pid });
+
+      if (reporter && originThreadId) {
+        heartbeat = startRunHeartbeat({
+          reporter,
+          runId,
+          originThreadId,
+          clock: opts.reportClock,
+          intervalMs: opts.heartbeatIntervalMs,
+        });
       }
-      for (const stage of PIPELINE_STAGES) {
-        const terminal = await stage.run(ctx);
-        if (terminal) return await sendTerminalReport(terminal);
+
+      try {
+        if (startupConfigError) {
+          throw startupConfigError;
+        }
+        for (const stage of PIPELINE_STAGES) {
+          const terminal = await stage.run(ctx);
+          if (terminal) return await sendTerminalReport(terminal);
+        }
+        return await sendTerminalReport(ctx.state());
+      } catch (err) {
+        if (err instanceof CheckpointCrashError) {
+          await sendCrashReport(err.causeError);
+          throw err.causeError;
+        }
+        if (err instanceof PipelineInvariantError) {
+          await sendCrashReport(err);
+          throw err;
+        }
+        const stage = err instanceof StageScopedError ? err.stage : "intake";
+        const cause = err instanceof StageScopedError ? err.causeError : err;
+        const outcome = errorToStop(stage, runId, cause, {
+          runDir: runPaths.runDir,
+          nextSeq: () => { try { return ctx.state().lastSeq + 1; } catch { return Date.now(); } },
+          writeAtomic: writeFileAtomic,
+        });
+        const keptHarness =
+          outcome.stage === "key"
+            ? Object.values(ctx.state().checkers)
+                .filter(
+                  (c) =>
+                    c.clientRequestId.includes(":key:harness:") &&
+                    (c.status === "started" || (c.status === "prepared" && c.launchDispatched === true)) &&
+                    !c.cleanedUp &&
+                    (!outcome.extra?.threadId || c.threadId !== outcome.extra.threadId),
+                )
+                .map((c) => c.clientRequestId)
+            : [];
+        const extra =
+          keptHarness.length > 0
+            ? { ...(outcome.extra ?? {}), pendingHarnessCheckers: keptHarness }
+            : outcome.extra;
+        return await sendTerminalReport(ctx.stopRun(outcome.stage, outcome.stopReason, outcome.question, extra));
       }
-      return await sendTerminalReport(ctx.state());
     } catch (err) {
-      if (err instanceof CheckpointCrashError) {
-        heartbeat?.stop();
-        if (reporter && originThreadId) {
-          await reporter.report(
-            { status: "stopped", runId, originThreadId, question: formatCrashQuestion(runId, err.causeError) },
-            replay.state.currentStage,
-          );
-        }
-        throw err.causeError;
-      }
-      if (err instanceof PipelineInvariantError) {
-        heartbeat?.stop();
-        if (reporter && originThreadId) {
-          await reporter.report(
-            { status: "stopped", runId, originThreadId, question: formatCrashQuestion(runId, err) },
-            replay.state.currentStage,
-          );
-        }
-        throw err;
-      }
-      const stage = err instanceof StageScopedError ? err.stage : "intake";
-      const cause = err instanceof StageScopedError ? err.causeError : err;
-      const outcome = errorToStop(stage, runId, cause, {
-        runDir: runPaths.runDir,
-        nextSeq: () => { try { return ctx.state().lastSeq + 1; } catch { return Date.now(); } },
-        writeAtomic: writeFileAtomic,
-      });
-      const keptHarness =
-        outcome.stage === "key"
-          ? Object.values(ctx.state().checkers)
-              .filter(
-                (c) =>
-                  c.clientRequestId.includes(":key:harness:") &&
-                  (c.status === "started" || (c.status === "prepared" && c.launchDispatched === true)) &&
-                  !c.cleanedUp &&
-                  (!outcome.extra?.threadId || c.threadId !== outcome.extra.threadId),
-              )
-              .map((c) => c.clientRequestId)
-          : [];
-      const extra =
-        keptHarness.length > 0
-          ? { ...(outcome.extra ?? {}), pendingHarnessCheckers: keptHarness }
-          : outcome.extra;
-      return await sendTerminalReport(ctx.stopRun(outcome.stage, outcome.stopReason, outcome.question, extra));
+      await sendCrashReport(err);
+      throw err;
     } finally {
       heartbeat?.stop();
     }

@@ -344,7 +344,7 @@ export function createDriverCase(opts: {
     ...(opts.freshRepo?.branch ? { reviewBaseSha: baseSha, reviewHeadSha: headSha } : {}),
   });
   const cliEnv: Record<string, string | undefined> = {
-    ...process.env, TSTACK_GH: fakeGh, FULLSEND_STATE_DIR: stateDir,
+    ...process.env, T3CODE_THREAD_ID: "", TSTACK_GH: fakeGh, FULLSEND_STATE_DIR: stateDir,
     FULLSEND_MCP_URL: fakeT3.mcpUrl, FULLSEND_MCP_TOKEN: fakeT3.token,
     ...(opts.includeLockPathEnv ? { FULLSEND_LOCK_PATH: defaultLockPath() } : {}),
   };
