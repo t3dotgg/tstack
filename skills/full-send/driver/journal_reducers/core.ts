@@ -127,6 +127,7 @@ export const CORE_REDUCERS: EventReducerTable<CoreEventType> = {
         };
       }
     }
+    // Persisted originThreadId from run_created never changes across resumes and is omitted on child runs (D5).
     const originThreadId = readNonEmpty(p.originThreadId);
     if (originThreadId && !ctx.splitParent) {
       ctx.originThreadId = originThreadId;
