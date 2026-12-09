@@ -1425,27 +1425,12 @@ export async function provisionTypeScriptStarter(params: {
     };
   }
 
-  if (params.kept) {
-    const status = Bun.spawnSync(["git", "status", "--porcelain"], {
-      cwd: params.dir,
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const porcelain = status.stdout.toString("utf8").trimEnd();
-    if (status.exitCode !== 0 || porcelain.length > 0) {
-      return {
-        ok: false,
-        kind: "provision",
-        reason: `Provisioning left kept directory dirty:\n${porcelain || status.stderr.toString("utf8").trim()}`,
-      };
-    }
-  }
-
   const resultEnv: Record<string, string | undefined> = {
     ...callerEnv,
     BSTACK_TOOLS_DIR: toolsDir,
   };
 
+  let resolvedNodePath: string | undefined;
   if (params.runtime === "node") {
     const nodeProc = await runSubprocessWithTimeout({
       argv: ["python3", "scripts/tools.py", "node"],
@@ -1488,10 +1473,28 @@ export async function provisionTypeScriptStarter(params: {
     const nodeDir = dirname(nodePath);
     const existingPath = resultEnv.PATH ?? process.env.PATH ?? "";
     resultEnv.PATH = existingPath ? `${nodeDir}${delimiter}${existingPath}` : nodeDir;
-    return { ok: true, dir: params.dir, env: resultEnv, nodePath };
+    resolvedNodePath = nodePath;
   }
 
-  return { ok: true, dir: params.dir, env: resultEnv };
+  if (params.kept) {
+    const status = Bun.spawnSync(["git", "status", "--porcelain"], {
+      cwd: params.dir,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const porcelain = status.stdout.toString("utf8").trimEnd();
+    if (status.exitCode !== 0 || porcelain.length > 0) {
+      return {
+        ok: false,
+        kind: "provision",
+        reason: `Provisioning left kept directory dirty:\n${porcelain || status.stderr.toString("utf8").trim()}`,
+      };
+    }
+  }
+
+  return resolvedNodePath
+    ? { ok: true, dir: params.dir, env: resultEnv, nodePath: resolvedNodePath }
+    : { ok: true, dir: params.dir, env: resultEnv };
 }
 
 export type BaseCheckoutResult =
@@ -1533,35 +1536,81 @@ export async function ensureProvisionedBaseCheckout(params: {
   const checkoutDir = join(params.runDir, "base-checkout");
   const markerPath = join(params.runDir, "base-checkout.ready");
 
-  let canReuse = false;
-  if (existsSync(markerPath) && existsSync(checkoutDir)) {
-    try {
-      const markerSha = readFileSync(markerPath, "utf8").trim();
-      if (markerSha === params.baseSha) {
-        const headProc = Bun.spawnSync(["git", "-C", checkoutDir, "rev-parse", "HEAD"], {
-          stdout: "pipe",
-          stderr: "pipe",
-        });
-        const statusProc = Bun.spawnSync(["git", "-C", checkoutDir, "status", "--porcelain"], {
-          stdout: "pipe",
-          stderr: "pipe",
-        });
-        if (
-          headProc.exitCode === 0 &&
-          headProc.stdout.toString("utf8").trim() === params.baseSha &&
-          statusProc.exitCode === 0 &&
-          statusProc.stdout.toString("utf8").trim().length === 0
-        ) {
-          canReuse = true;
-        }
-      }
-    } catch {
-      canReuse = false;
+  const assertCleanTree = (): string | undefined => {
+    const status = Bun.spawnSync(["git", "-C", checkoutDir, "status", "--porcelain"], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const porcelain = status.stdout.toString("utf8").trimEnd();
+    if (status.exitCode !== 0 || porcelain.length > 0) {
+      return `Base checkout is dirty after provisioning:\n${porcelain || status.stderr.toString("utf8").trim()}`;
     }
-  }
+    return undefined;
+  };
 
-  if (canReuse) {
-    rmSync(markerPath, { force: true });
+  try {
+    let canReuse = false;
+    if (existsSync(markerPath) && existsSync(checkoutDir)) {
+      try {
+        const markerSha = readFileSync(markerPath, "utf8").trim();
+        if (markerSha === params.baseSha) {
+          const headProc = Bun.spawnSync(["git", "-C", checkoutDir, "rev-parse", "HEAD"], {
+            stdout: "pipe",
+            stderr: "pipe",
+          });
+          const statusProc = Bun.spawnSync(["git", "-C", checkoutDir, "status", "--porcelain"], {
+            stdout: "pipe",
+            stderr: "pipe",
+          });
+          if (
+            headProc.exitCode === 0 &&
+            headProc.stdout.toString("utf8").trim() === params.baseSha &&
+            statusProc.exitCode === 0 &&
+            statusProc.stdout.toString("utf8").trim().length === 0
+          ) {
+            canReuse = true;
+          }
+        }
+      } catch {
+        canReuse = false;
+      }
+    }
+
+    if (canReuse) {
+      rmSync(markerPath, { force: true });
+      const prov = await provisionTypeScriptStarter({
+        repoRoot: params.repoRoot,
+        commitSha: params.baseSha,
+        dir: checkoutDir,
+        runtime: params.runtime,
+        env: params.env,
+        runDir: params.runDir,
+        kept: true,
+        timeoutMs: params.timeoutMs,
+      });
+      if (!prov.ok) {
+        removeProvisionedBaseCheckout(params.runDir);
+        return prov;
+      }
+      const dirtyReason = assertCleanTree();
+      if (dirtyReason) {
+        removeProvisionedBaseCheckout(params.runDir);
+        return { ok: false, kind: "provision", reason: dirtyReason };
+      }
+      writeFileSync(markerPath, `${params.baseSha}\n`, { encoding: "utf8", mode: 0o600 });
+      return {
+        ok: true,
+        applicable: true,
+        dir: prov.dir,
+        env: prov.env,
+        ...(prov.nodePath ? { nodePath: prov.nodePath } : {}),
+        reused: true,
+      };
+    }
+
+    removeProvisionedBaseCheckout(params.runDir);
+    await createIsolatedCheckoutAtPathAsync(params.repoRoot, params.baseSha, checkoutDir);
+
     const prov = await provisionTypeScriptStarter({
       repoRoot: params.repoRoot,
       commitSha: params.baseSha,
@@ -1576,6 +1625,12 @@ export async function ensureProvisionedBaseCheckout(params: {
       removeProvisionedBaseCheckout(params.runDir);
       return prov;
     }
+    const dirtyReason = assertCleanTree();
+    if (dirtyReason) {
+      removeProvisionedBaseCheckout(params.runDir);
+      return { ok: false, kind: "provision", reason: dirtyReason };
+    }
+
     writeFileSync(markerPath, `${params.baseSha}\n`, { encoding: "utf8", mode: 0o600 });
     return {
       ok: true,
@@ -1583,46 +1638,16 @@ export async function ensureProvisionedBaseCheckout(params: {
       dir: prov.dir,
       env: prov.env,
       ...(prov.nodePath ? { nodePath: prov.nodePath } : {}),
-      reused: true,
+      reused: false,
     };
-  }
-
-  removeProvisionedBaseCheckout(params.runDir);
-  try {
-    await createIsolatedCheckoutAtPathAsync(params.repoRoot, params.baseSha, checkoutDir);
   } catch (err) {
     removeProvisionedBaseCheckout(params.runDir);
     return {
       ok: false,
       kind: "provision",
-      reason: `Failed to create base checkout at ${checkoutDir}: ${err instanceof Error ? err.message : String(err)}`,
+      reason: `Failed to provision base checkout at ${checkoutDir}: ${err instanceof Error ? err.message : String(err)}`,
     };
   }
-
-  const prov = await provisionTypeScriptStarter({
-    repoRoot: params.repoRoot,
-    commitSha: params.baseSha,
-    dir: checkoutDir,
-    runtime: params.runtime,
-    env: params.env,
-    runDir: params.runDir,
-    kept: true,
-    timeoutMs: params.timeoutMs,
-  });
-  if (!prov.ok) {
-    removeProvisionedBaseCheckout(params.runDir);
-    return prov;
-  }
-
-  writeFileSync(markerPath, `${params.baseSha}\n`, { encoding: "utf8", mode: 0o600 });
-  return {
-    ok: true,
-    applicable: true,
-    dir: prov.dir,
-    env: prov.env,
-    ...(prov.nodePath ? { nodePath: prov.nodePath } : {}),
-    reused: false,
-  };
 }
 
 /**
@@ -2011,32 +2036,42 @@ export async function describePublicFixtureMismatches(params: {
   const probe = async (): Promise<string | undefined> => {
     const oracleArgvs = params.oracles.map((o) => (o.rawCommand ? splitShellWords(o.rawCommand) : o.runnerCommand));
     if (oracleArgvs.some((argv) => !argv || argv.length === 0)) return undefined;
-    const [oracleRuns, runnerRun] = await Promise.all([
-      Promise.all(
-        oracleArgvs.map((argv) =>
-          runJsonProtocolCommand({
-            argv: argv!,
-            cwd: params.runDir,
-            fixtures,
-            timeoutMs: params.timeoutMs,
-            label: "oracle",
-            signal: abortController.signal,
-          }),
-        ),
-      ),
-      verifyRunnerShimOnCommit({
-        repoRoot: params.repoRoot,
-        commitSha: params.commitSha,
-        workRoot: params.workRoot,
-        runDir: params.runDir,
-        runner: params.runner,
+    const oracleTasks = oracleArgvs.map((argv) =>
+      runJsonProtocolCommand({
+        argv: argv!,
+        cwd: params.runDir,
         fixtures,
-        preparedCheckout: params.preparedCheckout,
         timeoutMs: params.timeoutMs,
-        label: "your runner",
+        label: "oracle",
         signal: abortController.signal,
+      }).catch((err) => {
+        abortController.abort();
+        throw err;
       }),
-    ]);
+    );
+    const runnerTask = verifyRunnerShimOnCommit({
+      repoRoot: params.repoRoot,
+      commitSha: params.commitSha,
+      workRoot: params.workRoot,
+      runDir: params.runDir,
+      runner: params.runner,
+      fixtures,
+      preparedCheckout: params.preparedCheckout,
+      timeoutMs: params.timeoutMs,
+      label: "your runner",
+      signal: abortController.signal,
+    }).catch((err) => {
+      abortController.abort();
+      throw err;
+    });
+    const settledTasks = await Promise.allSettled([...oracleTasks, runnerTask]);
+    if (abortController.signal.aborted || settledTasks.some((r) => r.status === "rejected")) {
+      return undefined;
+    }
+    const oracleRuns = settledTasks
+      .slice(0, oracleTasks.length)
+      .map((r) => (r as PromiseFulfilledResult<JsonProtocolCheckResult>).value);
+    const runnerRun = (settledTasks[oracleTasks.length] as PromiseFulfilledResult<VerifyRunnerShimResult>).value;
     if (abortController.signal.aborted) return undefined;
     const oracleRaw: string[] = [];
     for (const run of oracleRuns) {
