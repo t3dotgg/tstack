@@ -36,7 +36,7 @@ const harnessOut = {
   harness: "provided",
   command: "sh \"$HARNESS_DIR/h.sh\"",
   // Reads stdin first: the harness must get EOF on stdin, as it did under spawnSync, not hang until the run timeout.
-  files: [{ path: "h.sh", content: "cat >/dev/null\nprintf '{\"seed\":1,\"step\":0,\"op\":\"read\",\"obs\":{\"v\":\"%s\"}}\\n' \"$(cat app.ts)\"\n" }],
+  files: [{ path: "h.sh", content: "cat >/dev/null\nprintf '{\"seed\":1,\"step\":0,\"op\":\"read\",\"input\":[\"read\"],\"obs\":{\"v\":\"%s\"}}\\n' \"$(cat app.ts)\"\n" }],
   allowed: [],
   reason: "Reads the answer export.",
 };

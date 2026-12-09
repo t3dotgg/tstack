@@ -174,7 +174,7 @@ for seed in range(1, 21):
     for step in range(5):
         op = r.choice(["add", "sub"])
         a, b = r.randint(-9, 9), r.randint(-9, 9)
-        print(json.dumps({"seed": seed, "step": step, "op": op, "obs": {"result": compute(op, a, b)}}))
+        print(json.dumps({"seed": seed, "step": step, "op": op, "input": {"op": op, "a": a, "b": b}, "obs": {"result": compute(op, a, b)}}))
 `;
 
 const CANDIDATE_RUNNER_MJS = `import { execFileSync } from "node:child_process";

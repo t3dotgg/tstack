@@ -33,6 +33,8 @@ export interface HarnessLine {
   readonly seed: number;
   readonly step: number;
   readonly op: string;
+  /** Step command/arguments/input (any JSON value). Optional only for legacy harnesses written before #113. */
+  readonly input?: unknown;
   readonly obs: Readonly<Record<string, unknown>>;
 }
 
@@ -41,12 +43,13 @@ export interface AllowedRow {
   readonly when_op: ReadonlyArray<string> | "always";
 }
 
-/** One exact difference: op class, observation, base value and candidate value. The unit an arbiter rules on. */
+/** One exact difference: op class, step input (when recorded), observation, base value and candidate value. The unit an arbiter rules on. */
 export interface HarnessVariant {
   readonly key: string;
   readonly signature: string;
   readonly op: string;
   readonly obs: string;
+  readonly input?: unknown;
   readonly base: unknown;
   readonly candidate: unknown;
   /** The (seed, step) keys where this variant differs unmasked on this head. */
@@ -56,24 +59,31 @@ export interface HarnessVariant {
   readonly candidatePresent: boolean;
 }
 
-/** A signature with more distinct variants than this is never exemptible; it goes to the builder. */
+/** A signature with more distinct output transitions (base -> candidate) than this is never exemptible; it goes to the builder. */
 export const HARNESS_MAX_RULED_VARIANTS = 5;
-/** A variant whose base or candidate value is longer than this (canonical JSON) is never exemptible. */
+/** Maximum variants sent in a single arbiter call; larger unruled sets are split into batches. */
+export const HARNESS_ARBITER_BATCH_SIZE = 20;
+/** A variant whose input, base or candidate value is longer than this (canonical JSON) is never exemptible. */
 export const HARNESS_MAX_RULED_VALUE_CHARS = 8000;
 
 export interface HarnessSignature {
   readonly signature: string;
   readonly op: string;
   readonly obs: string;
+  /** True only for harness-level structural mismatches (<step>, <op>, <input>), never for ordinary observations in obs. */
+  readonly structural: boolean;
   readonly count: number;
-  /** Distinct unmasked variants, at most HARNESS_MAX_RULED_VARIANTS + 1. */
+  /** Distinct unmasked variants (all of them for non-structural signatures within HARNESS_MAX_RULED_VARIANTS output transitions). */
   readonly variants: ReadonlyArray<HarnessVariant>;
-  /** Distinct variants, including ones masked by an arbiter's exemption. */
+  /** Distinct variants (including input), including ones masked by an arbiter's exemption. */
   readonly variantCount: number;
+  /** Distinct output transitions (base -> candidate), including ones masked by an arbiter's exemption. */
+  readonly outputVariantCount: number;
   readonly example: {
     readonly seed: number;
     readonly step: number;
     readonly ops: ReadonlyArray<string>;
+    readonly input?: unknown;
     readonly base: unknown;
     readonly candidate: unknown;
   };
@@ -94,15 +104,63 @@ function canonical(value: unknown): string {
   return JSON.stringify(value);
 }
 
-export function parseHarnessOutput(stdout: string): HarnessLine[] {
+/** Normalize a finite decimal JSON number literal to canonical `(neg, digits, exp10)` to detect IEEE-754 rounding. */
+function normalizeDecimalLiteral(raw: string): string | null {
+  const m = /^(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/u.exec(raw);
+  if (!m) return null;
+  const neg = m[1] === "-";
+  const intPart = m[2]!;
+  const fracPart = m[3] ?? "";
+  let digits = `${intPart}${fracPart}`.replace(/^0+/u, "");
+  if (!digits) return "0";
+  const exp = m[4] ? Number.parseInt(m[4], 10) : 0;
+  if (!Number.isSafeInteger(exp)) return null;
+  const trailing = /0+$/u.exec(digits)?.[0].length ?? 0;
+  digits = digits.slice(0, digits.length - trailing);
+  const exp10 = exp - fracPart.length + trailing;
+  return `${neg ? "-" : ""}${digits}e${exp10}`;
+}
+
+function isLossyJsonNumber(source: string | undefined, value: number): boolean {
+  if (!Number.isFinite(value)) return true;
+  if (Object.is(value, -0)) return true;
+  // Integers outside the safe IEEE-754 range (including 2^53 = 9007199254740992) cannot keep adjacent integers distinct.
+  if (Number.isInteger(value) && !Number.isSafeInteger(value)) return true;
+  if (source === undefined) return false;
+  const srcNorm = normalizeDecimalLiteral(source);
+  const valNorm = normalizeDecimalLiteral(String(value));
+  return srcNorm === null || valNorm === null || srcNorm !== valNorm;
+}
+
+type JsonReviverWithSource = (this: unknown, key: string, value: unknown, context?: { readonly source?: string }) => unknown;
+
+export function parseHarnessOutput(stdout: string, opts: { readonly requireInput?: boolean } = {}): HarnessLine[] {
   const lines: HarnessLine[] = [];
   const seen = new Set<string>();
   stdout.split("\n").forEach((raw, idx) => {
     const text = raw.trim();
     if (!text) return;
+    const lossyProps = new WeakMap<object, Set<string>>();
+    const markLossy = (holder: unknown, key: string) => {
+      if (holder === null || typeof holder !== "object") return;
+      let set = lossyProps.get(holder);
+      if (!set) {
+        set = new Set();
+        lossyProps.set(holder, set);
+      }
+      set.add(key);
+    };
+    const reviver: JsonReviverWithSource = function (key, value, context) {
+      if (typeof value === "number" && isLossyJsonNumber(context?.source, value)) {
+        markLossy(this, key);
+      } else if (value !== null && typeof value === "object" && lossyProps.has(value)) {
+        markLossy(this, key);
+      }
+      return value;
+    };
     let parsed: unknown;
     try {
-      parsed = JSON.parse(text);
+      parsed = (JSON.parse as (input: string, reviver: JsonReviverWithSource) => unknown)(text, reviver);
     } catch {
       throw new Error(`harness output line ${idx + 1} is not JSON: ${text.slice(0, 120)}`);
     }
@@ -114,12 +172,25 @@ export function parseHarnessOutput(stdout: string): HarnessLine[] {
       !parsed.op ||
       !isRecord(parsed.obs)
     ) {
-      throw new Error(`harness output line ${idx + 1} must be {"seed":int,"step":int,"op":string,"obs":object}`);
+      throw new Error(`harness output line ${idx + 1} must be {"seed":int,"step":int,"op":string,"input":<json>,"obs":object}`);
+    }
+    const hasInput = Object.hasOwn(parsed, "input");
+    if (opts.requireInput && !hasInput) {
+      throw new Error(`harness output line ${idx + 1} must include "input" (the step's command/arguments/input): {"seed":int,"step":int,"op":string,"input":<json>,"obs":object}`);
+    }
+    if (hasInput && lossyProps.get(parsed)?.has("input")) {
+      throw new Error(`harness output line ${idx + 1} input contains a number that loses precision or signed zero (-0) in JSON; encode large integers and signed zeros as strings`);
     }
     const key = `${parsed.seed}:${parsed.step}`;
     if (seen.has(key)) throw new Error(`harness output repeats seed ${parsed.seed} step ${parsed.step}`);
     seen.add(key);
-    lines.push({ seed: parsed.seed as number, step: parsed.step as number, op: parsed.op, obs: parsed.obs });
+    lines.push({
+      seed: parsed.seed as number,
+      step: parsed.step as number,
+      op: parsed.op,
+      ...(hasInput ? { input: parsed.input } : {}),
+      obs: parsed.obs,
+    });
   });
   if (lines.length === 0) throw new Error("harness printed no JSONL observations");
   return lines;
@@ -138,8 +209,14 @@ export const HARNESS_STATE_PREFIX = "state.";
  * the same seed inherit that requested change, so it is masked for the rest of the seed instead of reported as a
  * regression. Per-command observations (exit codes, output) are never carried forward.
  */
-function harnessVariantKey(op: string, obs: string, base: unknown, candidate: unknown): string {
-  return canonical({ op, obs, base: canonical(base), candidate: canonical(candidate) });
+function harnessVariantKey(op: string, obs: string, input: unknown, base: unknown, candidate: unknown): string {
+  return canonical({
+    op,
+    obs,
+    ...(input !== undefined ? { input: canonical(input) } : {}),
+    base: canonical(base),
+    candidate: canonical(candidate),
+  });
 }
 
 /** An observation is present only as an own property; an inherited name such as `constructor` is absent. */
@@ -147,14 +224,10 @@ function ownObs(obs: Readonly<Record<string, unknown>>, name: string): unknown {
   return Object.hasOwn(obs, name) ? obs[name] : undefined;
 }
 
-function isStructural(obs: string): boolean {
-  return obs === "<step>" || obs === "<op>";
-}
-
 /**
  * `exempt` maps each variant key an arbiter allowed to the (seed, step) keys it covered on the ruled head. Only that
  * variant at those steps is masked, and only in a signature that is not structural and has at most
- * HARNESS_MAX_RULED_VARIANTS distinct variants. The same variant at any other step stays a difference.
+ * HARNESS_MAX_RULED_VARIANTS distinct output transitions (base -> candidate). The same variant at any other step stays a difference.
  */
 export function compareHarnessRuns(
   base: ReadonlyArray<HarnessLine>,
@@ -167,22 +240,27 @@ export function compareHarnessRuns(
   const candByKey = new Map(candidate.map((l) => [`${l.seed}:${l.step}`, l]));
   const baseKeys = new Set(baseSorted.map((l) => `${l.seed}:${l.step}`));
   const opsBySeed = new Map<number, string[]>();
-  const sigs = new Map<string, { signature: string; op: string; obs: string; count: number; variants: Map<string, HarnessVariant & { steps: string[] }>; example: HarnessSignature["example"] }>();
+  const sigs = new Map<string, { signature: string; op: string; obs: string; structural: boolean; count: number; variants: Map<string, HarnessVariant & { steps: string[] }>; example: HarnessSignature["example"] }>();
   let maskedCount = 0;
   const carriedBySeed = new Map<number, Set<string>>();
-  // Differences are collected first: whether an exemption applies depends on the signature's total variant count.
-  const pending: Array<{ stepKey: string; op: string; obs: string; seed: number; step: number; opsLen: number; b: unknown; c: unknown; key: string }> = [];
+  // Differences are collected first: whether an exemption applies depends on the signature's total output-transition count.
+  const pending: Array<{ stepKey: string; op: string; obs: string; structural: boolean; seed: number; step: number; opsLen: number; input: unknown; b: unknown; c: unknown; key: string }> = [];
   const variantsBySig = new Map<string, Set<string>>();
+  const outputVariantsBySig = new Map<string, Set<string>>();
 
-  // Signatures are grouped by the (op, obs) pair; the joined string is only for display, since an op or obs may contain " -> ".
-  const sigId = (op: string, obs: string) => JSON.stringify([op, obs]);
-  const record = (stepKey: string, op: string, obs: string, seed: number, step: number, b: unknown, c: unknown) => {
-    const key = harnessVariantKey(op, obs, b, c);
-    const id = sigId(op, obs);
+  // Signatures are grouped by (op, obs, structural); the joined string is only for display, since an op or obs may contain " -> " or match a structural label like "<input>".
+  const sigId = (op: string, obs: string, structural: boolean) => JSON.stringify([op, obs, structural]);
+  const record = (stepKey: string, op: string, obs: string, seed: number, step: number, input: unknown, b: unknown, c: unknown, structural: boolean) => {
+    const key = harnessVariantKey(op, obs, input, b, c);
+    const outputKey = canonical({ base: canonical(b), candidate: canonical(c) });
+    const id = sigId(op, obs, structural);
     const keys = variantsBySig.get(id);
     if (keys) keys.add(key);
     else variantsBySig.set(id, new Set([key]));
-    pending.push({ stepKey, op, obs, seed, step, opsLen: opsBySeed.get(seed)?.length ?? 0, b, c, key });
+    const outKeys = outputVariantsBySig.get(id);
+    if (outKeys) outKeys.add(outputKey);
+    else outputVariantsBySig.set(id, new Set([outputKey]));
+    pending.push({ stepKey, op, obs, structural, seed, step, opsLen: opsBySeed.get(seed)?.length ?? 0, input, b, c, key });
   };
 
   for (const b of baseSorted) {
@@ -192,11 +270,15 @@ export function compareHarnessRuns(
     const stepKey = `${b.seed}:${b.step}`;
     const c = candByKey.get(stepKey);
     if (!c) {
-      record(stepKey, b.op, "<step>", b.seed, b.step, "present", undefined);
+      record(stepKey, b.op, "<step>", b.seed, b.step, b.input, "present", undefined, true);
       continue;
     }
     if (c.op !== b.op) {
-      record(stepKey, b.op, "<op>", b.seed, b.step, b.op, c.op);
+      record(stepKey, b.op, "<op>", b.seed, b.step, b.input, b.op, c.op, true);
+      continue;
+    }
+    if (canonical(b.input) !== canonical(c.input)) {
+      record(stepKey, b.op, "<input>", b.seed, b.step, b.input, b.input, c.input, true);
       continue;
     }
     for (const name of new Set([...Object.keys(b.obs), ...Object.keys(c.obs)])) {
@@ -219,47 +301,54 @@ export function compareHarnessRuns(
         maskedCount++;
         continue;
       }
-      record(stepKey, b.op, name, b.seed, b.step, bv, cv);
+      record(stepKey, b.op, name, b.seed, b.step, b.input, bv, cv, false);
     }
   }
   for (const c of [...candidate].sort(order)) {
     const stepKey = `${c.seed}:${c.step}`;
     if (baseKeys.has(stepKey)) continue;
-    record(`cand:${stepKey}`, c.op, "<step>", c.seed, c.step, undefined, "present");
+    record(`cand:${stepKey}`, c.op, "<step>", c.seed, c.step, c.input, undefined, "present", true);
   }
 
   const differingSteps = new Set<string>();
   for (const d of pending) {
     const signature = `${d.op} -> ${d.obs}`;
-    const id = sigId(d.op, d.obs);
-    const variantCount = variantsBySig.get(id)!.size;
-    if (!isStructural(d.obs) && variantCount <= HARNESS_MAX_RULED_VARIANTS && exempt.get(d.key)?.has(d.stepKey)) {
+    const id = sigId(d.op, d.obs, d.structural);
+    const outputVariantCount = outputVariantsBySig.get(id)!.size;
+    if (!d.structural && outputVariantCount <= HARNESS_MAX_RULED_VARIANTS && exempt.get(d.key)?.has(d.stepKey)) {
       maskedCount++;
       continue;
     }
     differingSteps.add(d.stepKey);
     const base = d.b === undefined ? ABSENT : d.b;
     const cand = d.c === undefined ? ABSENT : d.c;
+    const inputField = d.input !== undefined ? { input: d.input } : {};
     const existing = sigs.get(id);
     if (existing) {
       existing.count++;
       const v = existing.variants.get(d.key);
       if (v) v.steps.push(d.stepKey);
-      else if (existing.variants.size <= HARNESS_MAX_RULED_VARIANTS) {
-        existing.variants.set(d.key, { key: d.key, signature, op: d.op, obs: d.obs, base, candidate: cand, steps: [d.stepKey], basePresent: d.b !== undefined, candidatePresent: d.c !== undefined });
+      else if ((!d.structural && outputVariantCount <= HARNESS_MAX_RULED_VARIANTS) || existing.variants.size <= HARNESS_MAX_RULED_VARIANTS) {
+        existing.variants.set(d.key, { key: d.key, signature, op: d.op, obs: d.obs, ...inputField, base, candidate: cand, steps: [d.stepKey], basePresent: d.b !== undefined, candidatePresent: d.c !== undefined });
       }
       continue;
     }
     const ops = (opsBySeed.get(d.seed) ?? []).slice(0, d.opsLen);
     sigs.set(id, {
-      signature, op: d.op, obs: d.obs, count: 1,
-      variants: new Map([[d.key, { key: d.key, signature, op: d.op, obs: d.obs, base, candidate: cand, steps: [d.stepKey], basePresent: d.b !== undefined, candidatePresent: d.c !== undefined }]]),
-      example: { seed: d.seed, step: d.step, ops, base, candidate: cand },
+      signature, op: d.op, obs: d.obs, structural: d.structural, count: 1,
+      variants: new Map([[d.key, { key: d.key, signature, op: d.op, obs: d.obs, ...inputField, base, candidate: cand, steps: [d.stepKey], basePresent: d.b !== undefined, candidatePresent: d.c !== undefined }]]),
+      example: { seed: d.seed, step: d.step, ops, ...inputField, base, candidate: cand },
     });
   }
   const signatures = [...sigs.entries()]
-    .map(([id, v]) => ({ signature: v.signature, op: v.op, obs: v.obs, count: v.count, variants: [...v.variants.values()], variantCount: variantsBySig.get(id)!.size, example: v.example }))
-    .sort((x, y) => y.count - x.count || x.signature.localeCompare(y.signature));
+    .map(([id, v]) => ({
+      signature: v.signature, op: v.op, obs: v.obs, structural: v.structural, count: v.count,
+      variants: [...v.variants.values()],
+      variantCount: variantsBySig.get(id)!.size,
+      outputVariantCount: outputVariantsBySig.get(id)!.size,
+      example: v.example,
+    }))
+    .sort((x, y) => y.count - x.count || x.signature.localeCompare(y.signature) || Number(x.structural) - Number(y.structural));
   return { diffCount: differingSteps.size, maskedCount, signatures };
 }
 
@@ -274,6 +363,7 @@ export function formatHarnessFeedback(headSha: string, cmp: HarnessComparison): 
   for (const s of shown) {
     lines.push(
       `- ${s.signature} (${s.count} step(s)); example seed ${s.example.seed}, step ${s.example.step}, ops: ${s.example.ops.join(" > ")}`,
+      ...(s.example.input !== undefined ? [`  input: ${canonical(s.example.input).slice(0, 400)}`] : []),
       `  base: ${canonical(s.example.base).slice(0, 400)}`,
       `  yours: ${canonical(s.example.candidate).slice(0, 400)}`,
     );
@@ -478,6 +568,7 @@ export async function runHarnessOnCommit(params: {
   readonly command: string;
   readonly label: string;
   readonly env?: Record<string, string | undefined>;
+  readonly requireInput?: boolean;
 }): Promise<HarnessRunResult> {
   const root = harnessDir(params.runDir);
   const checkout = join(root, "checkouts", params.label);
@@ -499,7 +590,7 @@ export async function runHarnessOnCommit(params: {
     return { ok: false, exit, stdout, error: `exit ${exit}: ${res.stderr.slice(-2000)}` };
   }
   try {
-    return { ok: true, stdout, lines: parseHarnessOutput(stdout) };
+    return { ok: true, stdout, lines: parseHarnessOutput(stdout, { requireInput: params.requireInput }) };
   } catch (err) {
     return { ok: false, stdout, error: err instanceof Error ? err.message : String(err) };
   }
@@ -590,9 +681,9 @@ const BASE_WRITER_INSTRUCTIONS = [
   "",
   "Besides any answer key, write a blind differential harness for this request. The builder never sees it.",
   "- It is an executable that runs N seeded random scenarios (use at least a few hundred seeds when runs are fast) through the product's PUBLIC interface (its API, CLI or UI entry points as a user or caller would use them), and prints one JSON line per step to stdout:",
-  '  `{"seed":<int>,"step":<int>,"op":"<op class>","obs":{"<name>":<json>, ...}}`',
+  '  `{"seed":<int>,"step":<int>,"op":"<op class>","input":<json>,"obs":{"<name>":<json>, ...}}`',
   "- Name every observation of persistent state (data that survives to later steps, such as a saved file or store) with the `state.` prefix, e.g. `state.tally`. Per-command results (exit code, stdout, stderr) never get it. When a requested change alters state, later steps of the same seed inherit it, and only `state.` observations carry that allowance forward.",
-  "- `op` is a short class name for the operation done at that step (for example `mount`, `reset(keepDirty)`, `submit`). `obs` holds what a user can observe after it.",
+  '- `op` is a short class name for the operation done at that step (for example `mount`, `reset(keepDirty)`, `submit`). `input` is required on every line and records the exact command, arguments, or input passed at that step (for example `["rename","a","a"]` or `{"a":1,"b":2}`), so later arbitration can rule per input rather than per output alone. `obs` holds what a user can observe after it.',
   "- The output must be identical on two runs of the same commit: seed every random choice, no clocks, no unordered iteration.",
   "- The same harness runs on the base commit and on the builder's commits, so it must use only interfaces that exist on base.",
   "- Put every file in `files` (paths relative to the harness dir). `command` is run with `/bin/sh -c` from a clean `git archive` checkout of the commit under test (tracked files only, so no `node_modules`). Env: `HARNESS_DIR` (your files), `HARNESS_REPO_ROOT` (the original checkout; you may symlink its ignored dependency dirs, e.g. `ln -s \"$HARNESS_REPO_ROOT/node_modules\" node_modules`), `HARNESS_COMMIT`.",
@@ -691,18 +782,19 @@ function writeHarnessFiles(runDir: string, out: HarnessWriterOutput): string {
 
 type DeterminismCheck = { ok: true; stdout: string; lines: HarnessLine[] } | { ok: false; problem: string };
 
-/** Two base runs; returns the stable base output or why it is not usable. */
+/** Two base runs; returns the stable base output or why it is not usable. Newly written harnesses must record `input` on every step. */
 function checkBaseDeterminism(p: HarnessKeyPhaseParams, command: string): Promise<DeterminismCheck> {
-  return checkDeterminism(p.runDir, p.repoRoot, p.baseSha, command, "base", p.env);
+  return checkDeterminism(p.runDir, p.repoRoot, p.baseSha, command, "base", p.env, true);
 }
 
 /** Two runs of the harness on `sha`, one after the other in the same checkout, compared record by record (canonical JSON, same order). */
 async function checkDeterminism(
   runDir: string, repoRoot: string, sha: string, command: string, label: string, env?: Record<string, string | undefined>,
+  requireInput = false,
 ): Promise<DeterminismCheck> {
-  const first = await runHarnessOnCommit({ runDir, repoRoot, sha, command, label, env });
+  const first = await runHarnessOnCommit({ runDir, repoRoot, sha, command, label, env, requireInput });
   if (!first.ok) return { ok: false, problem: `The harness failed on base ${sha.slice(0, 12)}: ${first.error}` };
-  const second = await runHarnessOnCommit({ runDir, repoRoot, sha, command, label, env });
+  const second = await runHarnessOnCommit({ runDir, repoRoot, sha, command, label, env, requireInput });
   if (!second.ok) return { ok: false, problem: `The harness failed on its second base run: ${second.error}` };
   const cmp = compareHarnessRuns(first.lines!, second.lines!, []);
   const ordered = (ls: ReadonlyArray<HarnessLine>) => ls.map((l) => canonical(l)).join("\n");
@@ -819,7 +911,7 @@ export async function runHarnessKeyPhase(p: HarnessKeyPhaseParams): Promise<Harn
       `- Observations it records: ${obsNames.join(", ")}`,
       `- Its allowed list: ${JSON.stringify(allowedA)}`,
       "",
-      "Read the request and the base repository, then return YOUR allowed list in `allowed` (`{obs, when_op: [op classes] or [\"always\"]}`): the changes the request really asks for, no more. Copy rows you agree with exactly.",
+      "Read the request and the base repository, then return YOUR allowed list in `allowed` (`{obs, when_op: [op classes] or [\"always\"]}`): the changes the request really asks for across the whole op class, no more (differences that only apply to specific step inputs are ruled per input later). Copy rows you agree with exactly.",
     ].join("\n"),
     HARNESS_REVIEW_OUTPUT_SCHEMA,
     (raw) => {
@@ -915,6 +1007,7 @@ export interface HarnessVariantToRule {
   readonly signature: string;
   readonly op: string;
   readonly obs: string;
+  readonly input?: unknown;
   readonly base: HarnessRuledValue;
   readonly candidate: HarnessRuledValue;
 }
@@ -933,6 +1026,7 @@ export interface HarnessVariantsRuledPayload {
   readonly rulings: ReadonlyArray<{
     readonly key: string;
     readonly signature: string;
+    readonly input?: unknown;
     readonly base: unknown;
     readonly candidate: unknown;
     readonly allow: boolean;
@@ -970,6 +1064,29 @@ const HARNESS_VARIANT_ARBITER_SCHEMA: Record<string, unknown> = {
  * The third-family arbiter rules on exact differences the allowed list missed. It sees the request and base only,
  * never the builder's claims. Code checks each allow's quote against the request afterwards.
  */
+export function formatHarnessVariantArbiterInstructions(variants: ReadonlyArray<HarnessVariantToRule>): string {
+  const expected = variants.map((v) => v.id);
+  // Harness data is shown as JSON with `'` escaped, so no observation or input can spell the builder-claims heading in the brief.
+  const json = (text: string) => text.replace(/'/gu, "\\u0027");
+  return [
+    "## Rule on behavior changes the differential harness's allowed list missed",
+    "",
+    "A hidden harness ran seeded scenarios on base and on a candidate commit. Each difference below is one exact change: an op class, the step's input (when recorded by the harness), an observation, its base value and its candidate value, all as JSON. Each value is `{\"present\":true,\"value\":...}`, or `{\"present\":false}` when that side does not record the observation at all. The allowed list written earlier did not cover it.",
+    "For each, set `allow: true` only if the request itself requires this exact change for this input, and put in `request_quote` the whole sentence or bullet line of the request that requires it, copied verbatim (code checks it is in the request; an allow without a verbatim whole sentence is a deny). Otherwise `allow: false` and `request_quote: \"\"`.",
+    "",
+    ...variants.map((v) => [
+      `- ${v.id}:`,
+      `  op: ${json(JSON.stringify(v.op))}`,
+      ...(v.input !== undefined ? [`  input: ${json(canonical(v.input))}`] : []),
+      `  obs: ${json(JSON.stringify(v.obs))}`,
+      `  base: ${json(canonical(v.base))}`,
+      `  candidate: ${json(canonical(v.candidate))}`,
+    ].join("\n")),
+    "",
+    `Return exactly one ruling per id: ${expected.join(", ")}.`,
+  ].join("\n");
+}
+
 export async function ruleHarnessVariantsWithArbiter(
   p: Omit<HarnessKeyPhaseParams, "append" | "env" | "zeroAllowed"> & { readonly headSha: string; readonly compareBaseSha: string },
   variants: ReadonlyArray<HarnessVariantToRule>,
@@ -977,20 +1094,9 @@ export async function ruleHarnessVariantsWithArbiter(
 ): Promise<ReadonlyArray<HarnessVariantRuling>> {
   assertThirdFamilyKeyArbiter(p.lock, p.state);
   const expected = variants.map((v) => v.id);
-  // Harness data is shown as JSON with `'` escaped, so no observation can spell the builder-claims heading in the brief.
-  const json = (text: string) => text.replace(/'/gu, "\\u0027");
   return runHarnessChecker(
     p, "arbiter", `rule-${p.headSha.slice(0, 12)}-${p.compareBaseSha.slice(0, 12)}-${setId.slice(0, 12)}`, 1,
-    [
-      "## Rule on behavior changes the differential harness's allowed list missed",
-      "",
-      "A hidden harness ran seeded scenarios on base and on a candidate commit. Each difference below is one exact change: an op class, an observation, its base value and its candidate value, all as JSON. Each value is `{\"present\":true,\"value\":...}`, or `{\"present\":false}` when that side does not record the observation at all. The allowed list written earlier did not cover it.",
-      "For each, set `allow: true` only if the request itself requires this exact change, and put in `request_quote` the whole sentence or bullet line of the request that requires it, copied verbatim (code checks it is in the request; an allow without a verbatim whole sentence is a deny). Otherwise `allow: false` and `request_quote: \"\"`.",
-      "",
-      ...variants.map((v) => `- ${v.id}:\n  op: ${json(JSON.stringify(v.op))}\n  obs: ${json(JSON.stringify(v.obs))}\n  base: ${json(canonical(v.base))}\n  candidate: ${json(canonical(v.candidate))}`),
-      "",
-      `Return exactly one ruling per id: ${expected.join(", ")}.`,
-    ].join("\n"),
+    formatHarnessVariantArbiterInstructions(variants),
     HARNESS_VARIANT_ARBITER_SCHEMA,
     (raw) => {
       if (!isRecord(raw) || !Array.isArray(raw.rulings)) fail("arbiter", "must be {rulings}");
@@ -1160,33 +1266,45 @@ export async function checkHarnessOnHead(params: {
       let cmp = compareHarnessRuns(baseLines, cand.lines!, decision.allowed ?? [], allowedSteps);
       if (cmp.signatures.length > 0 && params.ruleVariants && params.appendRuling && params.requestText !== undefined) {
         const ruledSteps = stepsByKey(false);
-        // Structural signatures, ones with too many variants, and variants with a value too long to show in full are
+        // Structural signatures, ones with too many output transitions, and variants with a value too long to show in full are
         // never exemptible; they go to the builder as is. A variant is ruled only at steps not ruled before.
         const unruled = cmp.signatures
-          .filter((s) => !isStructural(s.obs) && s.variantCount <= HARNESS_MAX_RULED_VARIANTS)
+          .filter((s) => !s.structural && s.outputVariantCount <= HARNESS_MAX_RULED_VARIANTS)
           .flatMap((s) => s.variants)
-          .filter((v) => canonical(v.base).length <= HARNESS_MAX_RULED_VALUE_CHARS && canonical(v.candidate).length <= HARNESS_MAX_RULED_VALUE_CHARS)
+          .filter((v) =>
+            (v.input === undefined || canonical(v.input).length <= HARNESS_MAX_RULED_VALUE_CHARS) &&
+            canonical(v.base).length <= HARNESS_MAX_RULED_VALUE_CHARS &&
+            canonical(v.candidate).length <= HARNESS_MAX_RULED_VALUE_CHARS,
+          )
           .map((v) => ({ ...v, steps: v.steps.filter((st) => !ruledSteps.get(v.key)?.has(st)) }))
           .filter((v) => v.steps.length > 0);
         if (unruled.length > 0) {
           const side = (present: boolean, value: unknown): HarnessRuledValue => (present ? { present: true, value } : { present: false });
-          const asked = unruled.map((v, i) => ({
-            id: `v${i + 1}`, signature: v.signature, op: v.op, obs: v.obs,
-            base: side(v.basePresent, v.base), candidate: side(v.candidatePresent, v.candidate),
-          }));
-          const setId = sha256Bytes(Buffer.from(canonical(unruled.map((v) => [v.key, v.basePresent, v.candidatePresent, [...v.steps].sort()])), "utf8"));
-          const answers = new Map((await params.ruleVariants(asked, setId)).map((a) => [a.id, a]));
           const requestText = params.requestText;
-          const ruled = unruled.map((v, i) => {
-            const a = answers.get(`v${i + 1}`);
-            const quote = a?.request_quote ?? "";
-            const allow = a?.allow === true && isWholeRequestQuote(requestText, quote);
-            return {
-              key: v.key, signature: v.signature, base: v.base, candidate: v.candidate, allow, steps: v.steps,
-              ...(allow ? { requestQuote: quote } : {}),
-              reason: !a ? "the arbiter returned no ruling" : a.allow && !allow ? `quote not found verbatim in the request: ${a.reason}` : a.reason,
-            };
-          });
+          const ruled: Array<HarnessVariantsRuledPayload["rulings"][number]> = [];
+          for (let offset = 0; offset < unruled.length; offset += HARNESS_ARBITER_BATCH_SIZE) {
+            const batch = unruled.slice(offset, offset + HARNESS_ARBITER_BATCH_SIZE);
+            const asked: HarnessVariantToRule[] = batch.map((v, i) => ({
+              id: `v${i + 1}`, signature: v.signature, op: v.op, obs: v.obs,
+              ...(v.input !== undefined ? { input: v.input } : {}),
+              base: side(v.basePresent, v.base), candidate: side(v.candidatePresent, v.candidate),
+            }));
+            const setId = sha256Bytes(Buffer.from(canonical(batch.map((v) => [v.key, v.basePresent, v.candidatePresent, [...v.steps].sort()])), "utf8"));
+            const answers = new Map((await params.ruleVariants(asked, setId)).map((a) => [a.id, a]));
+            for (let i = 0; i < batch.length; i++) {
+              const v = batch[i]!;
+              const a = answers.get(`v${i + 1}`);
+              const quote = a?.request_quote ?? "";
+              const allow = a?.allow === true && isWholeRequestQuote(requestText, quote);
+              ruled.push({
+                key: v.key, signature: v.signature,
+                ...(v.input !== undefined ? { input: v.input } : {}),
+                base: v.base, candidate: v.candidate, allow, steps: v.steps,
+                ...(allow ? { requestQuote: quote } : {}),
+                reason: !a ? "the arbiter returned no ruling" : a.allow && !allow ? `quote not found verbatim in the request: ${a.reason}` : a.reason,
+              });
+            }
+          }
           params.appendRuling({ headSha: params.headSha, baseSha: compareBase, rulings: ruled });
           for (const r of ruled) {
             if (!r.allow) continue;
