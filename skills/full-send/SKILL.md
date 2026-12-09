@@ -112,11 +112,11 @@ Repositories listed in `lockedRepos` merge **only through the full-send driver**
     "githubApp": {
       "appId": "6129911",
       "installationId": "<installation-id>",
-      "privateKeyPath": "~/.config/fullsend/fullsend-gate.private-key.pem"
+      "privateKeyPath": "/Users/<you>/.config/fullsend/fullsend-gate.private-key.pem"
     }
   }
   ```
-- **App credentials:** `FULLSEND_GITHUB_APP_ID`, `FULLSEND_GITHUB_APP_INSTALLATION_ID`, and `FULLSEND_GITHUB_APP_PRIVATE_KEY_PATH` override the file values. The private key file must be mode `0600` and located outside any git repository. The installation token is minted in-memory inside the driver process only and is never written to disk, logs, or passed to `scripts/gate`.
+- **App credentials:** `FULLSEND_GITHUB_APP_ID`, `FULLSEND_GITHUB_APP_INSTALLATION_ID`, and `FULLSEND_GITHUB_APP_PRIVATE_KEY_PATH` override the file values. `privateKeyPath` must be an absolute path (`~` is not expanded), mode `0600`, and located outside any git repository. The installation token is minted in-memory inside the driver process only and is never written to disk, logs, or passed to `scripts/gate`.
 - **`scripts/gate check --locked`:** accepts `mergeStateStatus == BLOCKED` only when `mergeable == MERGEABLE`, `reviewDecision` is neither `REVIEW_REQUIRED` nor `CHANGES_REQUESTED`, and every other gate check passes (still rejecting `BEHIND`, `DIRTY`, `DRAFT`, and `UNKNOWN`, retrying `mergeable == UNKNOWN` 3 times before failing).
 - **Unlocked repos:** any repo not in `lockedRepos` keeps the standard `scripts/gate merge` path unchanged.
 
