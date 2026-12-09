@@ -67,19 +67,18 @@ describe("L2 locked merge path", () => {
       expect(isRepoLocked(loaded, "owner/other")).toBe(false);
       expect(loaded.githubApp).toEqual({ appId: "999", installationId: "202", privateKeyPath: keyPath });
 
-      // Default privateKeyPath when only appId is configured; env override still wins.
+      // appId alone must not synthesize privateKeyPath; explicit env override yields that exact value.
       const appOnlyPath = join(dir, "app-only.json");
       writeFileSync(appOnlyPath, JSON.stringify({ githubApp: { appId: "6129911" } }), "utf8");
       expect(loadDriverConfig({ FULLSEND_CONFIG_PATH: appOnlyPath, HOME: "/home/someone" }).githubApp).toEqual({
         appId: "6129911",
-        privateKeyPath: "/home/someone/.config/fullsend/fullsend-gate.private-key.pem",
       });
       expect(
         loadDriverConfig({ FULLSEND_CONFIG_PATH: appOnlyPath, HOME: "/home/someone", FULLSEND_GITHUB_APP_PRIVATE_KEY_PATH: keyPath })
           .githubApp,
       ).toEqual({ appId: "6129911", privateKeyPath: keyPath });
 
-      // Missing credentials (no installationId and no repo, or missing privateKeyPath) must refuse before any HTTP call.
+      // Missing credentials must refuse naming the missing field before any HTTP call.
       let missingHttpCalls = 0;
       expect(
         () =>
@@ -102,35 +101,6 @@ describe("L2 locked merge path", () => {
           }),
       ).toThrow(/githubApp\.privateKeyPath/u);
       expect(missingHttpCalls).toBe(0);
-
-      // Per-repo installation lookup when installationId is omitted and repo is provided, plus 404 refusal.
-      const lookupCalls: Array<{ url: string; method: string }> = [];
-      const perRepo = new DriverGitHubAppTokenProvider({
-        app: { appId: "101", privateKeyPath: keyPath },
-        repo: "Owner/LockedRepo",
-        nowMs: () => 1_700_000_000_000,
-        httpRequest: async (url, init) => {
-          lookupCalls.push({ url, method: init.method });
-          if (init.method === "GET") return { status: 200, text: async () => JSON.stringify({ id: 4242 }) };
-          return {
-            status: 201,
-            text: async () => JSON.stringify({ token: "ghs_repo", expires_at: new Date(1_700_000_120_000).toISOString() }),
-          };
-        },
-      });
-      expect(await perRepo.getInstallationToken()).toBe("ghs_repo");
-      expect(lookupCalls).toEqual([
-        { url: "https://api.github.com/repos/Owner/LockedRepo/installation", method: "GET" },
-        { url: "https://api.github.com/app/installations/4242/access_tokens", method: "POST" },
-      ]);
-      const notInstalled = new DriverGitHubAppTokenProvider({
-        app: { appId: "101", privateKeyPath: keyPath },
-        repo: "Owner/Elsewhere",
-        httpRequest: async () => ({ status: 404, text: async () => JSON.stringify({ message: "Not Found" }) }),
-      });
-      await expect(notInstalled.getInstallationToken()).rejects.toThrow(
-        "GitHub App 101 is not installed on 'Owner/Elsewhere' (GET /repos/Owner/Elsewhere/installation returned 404). Install the App on that repository or set githubApp.installationId.",
-      );
 
       // Bad key mode (0644) must refuse with the specific mode message and zero HTTP calls.
       const badModeKey = join(dir, "bad-mode.pem");

@@ -39,11 +39,6 @@ export function resolveDriverConfigPath(env: Record<string, string | undefined> 
   return join(home, ".config", "tstack-fullsend", "config.json");
 }
 
-export function defaultAppPrivateKeyPath(env: Record<string, string | undefined> = process.env): string {
-  const home = env.HOME?.trim() || homedir();
-  return join(home, ".config", "fullsend", "fullsend-gate.private-key.pem");
-}
-
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -141,8 +136,7 @@ export function loadDriverConfig(env: Record<string, string | undefined> = proce
 
   const mergedAppId = envAppId ?? fileApp?.appId;
   const mergedInstallationId = envInstallationId ?? fileApp?.installationId;
-  const mergedPrivateKeyPath =
-    envPrivateKeyPath ?? fileApp?.privateKeyPath ?? (mergedAppId !== undefined ? defaultAppPrivateKeyPath(env) : undefined);
+  const mergedPrivateKeyPath = envPrivateKeyPath ?? fileApp?.privateKeyPath;
 
   const githubApp: GitHubAppConfig | undefined =
     mergedAppId !== undefined || mergedInstallationId !== undefined || mergedPrivateKeyPath !== undefined

@@ -110,9 +110,9 @@ Repositories listed in `lockedRepos` merge **only through the full-send driver**
   {
     "lockedRepos": ["owner/repo"],
     "githubApp": {
-      "appId": "123456",
-      "installationId": "78901234",
-      "privateKeyPath": "/absolute/path/to/fullsend-gate.pem"
+      "appId": "6129911",
+      "installationId": "<installation-id>",
+      "privateKeyPath": "~/.config/fullsend/fullsend-gate.private-key.pem"
     }
   }
   ```
