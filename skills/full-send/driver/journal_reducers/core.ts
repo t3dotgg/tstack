@@ -282,6 +282,7 @@ export const CORE_REDUCERS: EventReducerTable<CoreEventType> = {
     recordTokenWarnings(ctx, p);
   },
 
+  // Persisted run-report warnings from prior start/resume/worker processes remain visible across replays (D6).
   run_report_warning(ctx, _entry, p) {
     const warning = readNonEmpty(p.warning);
     if (warning) ctx.addWarning(warning);
