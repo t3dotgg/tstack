@@ -426,7 +426,9 @@ export function createPipelineScenario(
       return init;
     },
     run(overrides = {}, runIdOverride?: string) {
+      const isolatedConfigPath = join(caseDir, "driver-config.json");
       return runPipeline(runIdOverride ?? scenario.runId, {
+        env: { ...process.env, FULLSEND_CONFIG_PATH: isolatedConfigPath },
         stateDir,
         mcpUrl: fake.mcpUrl,
         token: fake.token,

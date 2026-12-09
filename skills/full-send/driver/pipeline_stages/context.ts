@@ -91,6 +91,7 @@ export interface PipelineContext {
   readonly runId: string;
   readonly opts: PipelineOptions;
   readonly env: Record<string, string | undefined>;
+  readonly lockedRepo: boolean;
   readonly stateDir: string;
   readonly runPaths: RunPaths;
   readonly issueFiler: IssueFiler;
