@@ -118,6 +118,9 @@ export interface RunStatusReport {
   readonly prUrl?: string;
   readonly prNumber?: number;
   readonly mergeSha?: string;
+  readonly correctionStatus?: string;
+  readonly correctionCandidatesCount?: number;
+  readonly correctionPrUrls?: ReadonlyArray<string>;
   readonly stopReason?: string;
   readonly stopQuestion?: string;
   readonly tokenExpiresAt?: string;
@@ -335,6 +338,16 @@ export function getRunStatus(
     ...(replay.state.pr?.url ? { prUrl: replay.state.pr.url } : {}),
     ...(replay.state.pr?.number !== undefined ? { prNumber: replay.state.pr.number } : {}),
     ...(replay.state.merge?.mergeCommitSha ? { mergeSha: replay.state.merge.mergeCommitSha } : {}),
+    ...(replay.state.correctionLoop ? { correctionStatus: replay.state.correctionLoop.status } : {}),
+    ...(replay.state.correctionLoop ? { correctionCandidatesCount: replay.state.correctionLoop.candidates.length } : {}),
+    ...(replay.state.correctionLoop
+      ? (() => {
+          const urls = replay.state.correctionLoop.results
+            .flatMap((r) => [r.pr_url, r.bstack_pr_url])
+            .filter((u): u is string => Boolean(u));
+          return urls.length > 0 ? { correctionPrUrls: urls } : {};
+        })()
+      : {}),
     ...(replay.state.runStopped?.stopReason ? { stopReason: replay.state.runStopped.stopReason } : {}),
     ...(replay.state.runStopped?.question ? { stopQuestion: replay.state.runStopped.question } : {}),
     ...(replay.state.tokenExpiresAt ? { tokenExpiresAt: replay.state.tokenExpiresAt } : {}),

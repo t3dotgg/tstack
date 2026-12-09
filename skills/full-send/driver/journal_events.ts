@@ -39,6 +39,7 @@ export const PIPELINE_STAGES = [
   "pr",
   "ci_wait",
   "merge",
+  "correction",
   "report",
 ] as const;
 
@@ -101,6 +102,8 @@ export const JOURNAL_EVENT_TYPES = [
   "ci_check_recorded",
   "merge_progress",
   "merge_recorded",
+  "correction_candidates_detected",
+  "correction_loop_recorded",
   "report_emitted",
   "stage_stopped",
   "run_stopped",
@@ -1105,6 +1108,7 @@ export interface ReplayedRunState {
   readonly merge?: MergeRecord;
   readonly mergeProgress?: MergeProgressRecord;
   readonly mergeBaseUpdateCount?: number;
+  readonly correctionLoop?: CorrectionLoopRecord;
   readonly reportEmitted?: ReportEmittedRecord;
   readonly stopped?: StageStopRecord;
   readonly runStopped?: RunStoppedRecord;
@@ -1380,6 +1384,90 @@ export interface SplitStateRecord {
   readonly partRuns: Readonly<Record<string, SplitPartRunRecord>>;
 }
 
+// --- Post-merge correction loop ---
+
+export type CorrectionTriggerKind = "integrity_revert" | "repeated_category";
+
+export interface CorrectionEvidenceItem {
+  readonly runId: string;
+  readonly prNumber?: number;
+  readonly source: "integrity_revert" | "integrity" | "review";
+  readonly category: string;
+  readonly summary: string;
+  readonly headSha?: string;
+  readonly findingId?: string;
+  readonly flagId?: string;
+  readonly rule?: string;
+  readonly severity?: "blocker" | "should" | "nit";
+  readonly file?: string;
+  readonly line?: number | null;
+}
+
+export interface CorrectionCandidate {
+  readonly key: string;
+  readonly trigger: CorrectionTriggerKind;
+  readonly category: string;
+  readonly count: number;
+  readonly runIds: ReadonlyArray<string>;
+  readonly prNumbers: ReadonlyArray<number>;
+  readonly evidence: ReadonlyArray<CorrectionEvidenceItem>;
+}
+
+export type CorrectionCandidateAction = "pr_opened" | "already_covered" | "listed_only" | "skipped";
+export type CorrectionCandidateScope = "project" | "universal" | "both" | "none";
+
+export interface CorrectionCandidateResult {
+  readonly candidate_key: string;
+  readonly action: CorrectionCandidateAction;
+  readonly scope: CorrectionCandidateScope;
+  readonly rule_id: string | null;
+  readonly pr_url: string | null;
+  readonly bstack_pr_url: string | null;
+  readonly reason: string;
+}
+
+export interface CorrectionCandidatesDetectedPayload {
+  readonly candidates: ReadonlyArray<CorrectionCandidate>;
+  readonly dedupedKeys: ReadonlyArray<string>;
+  readonly cappedKeys: ReadonlyArray<string>;
+  readonly scannedPriorRuns: number;
+}
+
+export type CorrectionLoopStatus = "detected" | "skipped_no_candidates" | "routed" | "failed";
+
+export interface CorrectionLoopRecordedPayload {
+  readonly status: Exclude<CorrectionLoopStatus, "detected">;
+  readonly candidates: ReadonlyArray<CorrectionCandidate>;
+  readonly results: ReadonlyArray<CorrectionCandidateResult>;
+  readonly dedupedKeys: ReadonlyArray<string>;
+  readonly cappedKeys: ReadonlyArray<string>;
+  readonly scannedPriorRuns: number;
+  readonly summary?: string;
+  readonly error?: string;
+  readonly threadId?: string;
+  readonly threadRunId?: string;
+  readonly skillPath?: string;
+  readonly bstackRepoRoot?: string;
+}
+
+export interface CorrectionLoopRecord {
+  readonly status: CorrectionLoopStatus;
+  readonly candidates: ReadonlyArray<CorrectionCandidate>;
+  readonly results: ReadonlyArray<CorrectionCandidateResult>;
+  readonly dedupedKeys: ReadonlyArray<string>;
+  readonly cappedKeys: ReadonlyArray<string>;
+  readonly scannedPriorRuns: number;
+  readonly summary?: string;
+  readonly error?: string;
+  readonly threadId?: string;
+  readonly threadRunId?: string;
+  readonly skillPath?: string;
+  readonly bstackRepoRoot?: string;
+  readonly detectedSeq?: number;
+  readonly recordedSeq: number;
+  readonly recordedAt: string;
+}
+
 // --- Event payload map & discriminated union ---
 
 export interface JournalEventPayloadMap {
@@ -1434,6 +1522,8 @@ export interface JournalEventPayloadMap {
   readonly ci_check_recorded: CiCheckRecordedPayload;
   readonly merge_progress: MergeProgressPayload;
   readonly merge_recorded: MergeRecordedPayload;
+  readonly correction_candidates_detected: CorrectionCandidatesDetectedPayload;
+  readonly correction_loop_recorded: CorrectionLoopRecordedPayload;
   readonly report_emitted: ReportEmittedPayload;
   readonly stage_stopped: StageStoppedPayload;
   readonly run_stopped: RunStoppedPayload;
