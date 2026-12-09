@@ -930,7 +930,7 @@ export async function evaluate_case(_layer: string, input: ProvisioningCase): Pr
           if (directoryExists) {
             try {
               headIsBaseSha = runGit(baseCheckoutDir, ["rev-parse", "HEAD"]) === fx.commitSha;
-              treeClean = runGit(baseCheckoutDir, ["status", "--porcelain"]) === "";
+              treeClean = runGit(baseCheckoutDir, ["status", "--porcelain", "--untracked-files=all"]) === "";
             } catch {
               headIsBaseSha = false;
               treeClean = false;

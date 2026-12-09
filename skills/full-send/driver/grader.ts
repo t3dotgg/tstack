@@ -1477,7 +1477,7 @@ export async function provisionTypeScriptStarter(params: {
   }
 
   if (params.kept) {
-    const status = Bun.spawnSync(["git", "status", "--porcelain"], {
+    const status = Bun.spawnSync(["git", "status", "--porcelain", "--untracked-files=all"], {
       cwd: params.dir,
       stdout: "pipe",
       stderr: "pipe",
@@ -1537,7 +1537,7 @@ export async function ensureProvisionedBaseCheckout(params: {
   const markerPath = join(params.runDir, "base-checkout.ready");
 
   const assertCleanTree = (): string | undefined => {
-    const status = Bun.spawnSync(["git", "-C", checkoutDir, "status", "--porcelain"], {
+    const status = Bun.spawnSync(["git", "-C", checkoutDir, "status", "--porcelain", "--untracked-files=all"], {
       stdout: "pipe",
       stderr: "pipe",
     });
@@ -1558,7 +1558,7 @@ export async function ensureProvisionedBaseCheckout(params: {
             stdout: "pipe",
             stderr: "pipe",
           });
-          const statusProc = Bun.spawnSync(["git", "-C", checkoutDir, "status", "--porcelain"], {
+          const statusProc = Bun.spawnSync(["git", "-C", checkoutDir, "status", "--porcelain", "--untracked-files=all"], {
             stdout: "pipe",
             stderr: "pipe",
           });
