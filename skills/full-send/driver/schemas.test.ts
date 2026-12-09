@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 
 import {
+  encodeRequireRulesArg,
   
   
   
@@ -149,4 +150,11 @@ describe("Step 8: unified output schemas byte-for-byte snapshot & validator pari
       ),
     ).toThrow(/rulings\[0\] must be a JSON object.*rulings\[1\]\.id 'D-WRONG' is not in the expected disagreement ID set/u);
   });
+});
+
+test("encodeRequireRulesArg passes rules whose text contains commas as a JSON array", () => {
+  expect([
+    encodeRequireRulesArg(["R1", "R2"]),
+    JSON.parse(encodeRequireRulesArg(["R1_OPEN: With no workspace yet, dev opens it", "R2"])),
+  ]).toEqual(["R1,R2", ["R1_OPEN: With no workspace yet, dev opens it", "R2"]]);
 });

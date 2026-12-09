@@ -38,7 +38,7 @@ import { checkTokenExpiry, DEFAULT_TOKEN_WARN_WINDOW_MS, type PreflightResult, r
 import { buildRunReportFromState, hashRunReport } from "./report.ts";
 import {
   BUILDER_GRADE_RUNNER_SCHEMA, composeBuilderGradeRunner, formatRunnerCommandForKeytool, FULL_SHA_RE,
-  normalizeRuleIds, type ReviewerFinding, type RunnerDescriptor,
+  encodeRequireRulesArg, normalizeRuleIds, type ReviewerFinding, type RunnerDescriptor,
 } from "./schemas.ts";
 import type { BuilderReplyProvider, FixContext } from "./stages.ts";
 import { errorToStop, evaluateStopResume, StageScopedError, type StopOutcome, TO_STOP_OUTCOME } from "./stop.ts";
@@ -1779,7 +1779,7 @@ export class ShellGateRecorder implements GateRecorder {
         : lockedSpec && lockedSpec.rules.length > 0
           ? normalizeRuleIds(lockedSpec.rules)
           : normalizeRuleIds([...ctx.state.keyStage.keyWriterA.rules, ...ctx.state.keyStage.keyWriterB.rules]);
-      if (requiredRules.length > 0) akArgs.push("--require-rules", requiredRules.join(","));
+      if (requiredRules.length > 0) akArgs.push("--require-rules", encodeRequireRulesArg(requiredRules));
       const trackedFiles = listExistingChangedFiles(ctx.repoRoot, diffBaseSha, ctx.headSha);
       if (trackedFiles.length > 0) {
         akArgs.push("--files", ...trackedFiles);

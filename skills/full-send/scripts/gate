@@ -2330,7 +2330,10 @@ def _parse_require_rules_arg(raw: str | None) -> list[str]:
         return []
     seen: set[str] = set()
     out: list[str] = []
-    for part in raw.split(','):
+    parts = json.loads(raw) if raw.lstrip().startswith('[') else raw.split(',')
+    if not isinstance(parts, list) or not all(isinstance(p, str) for p in parts):
+        raise ValueError('--require-rules JSON must be an array of strings')
+    for part in parts:
         rule = part.strip()
         if rule and rule not in seen:
             seen.add(rule)
