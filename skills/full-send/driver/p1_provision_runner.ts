@@ -36,11 +36,6 @@ import {
   TO_STOP_OUTCOME,
 } from "./stop.ts";
 
-// Remove ambient env vars before running any APIs.
-delete process.env.CI;
-delete process.env.BSTACK_TOOLS_DIR;
-delete process.env.BSTACK_CACHE_DIR;
-
 const REAL_NODE = (() => {
   const proc = Bun.spawnSync(["which", "node"], { stdout: "pipe", stderr: "pipe" });
   const p = proc.stdout.toString("utf8").trim();
@@ -1062,6 +1057,9 @@ export async function evaluate_case(_layer: string, input: ProvisioningCase): Pr
 }
 
 if (import.meta.main) {
+  delete process.env.CI;
+  delete process.env.BSTACK_TOOLS_DIR;
+  delete process.env.BSTACK_CACHE_DIR;
   const payload = JSON.parse(readFileSync(0, "utf8")) as {
     cases: ReadonlyArray<{ layer: string; input: ProvisioningCase }>;
   };
