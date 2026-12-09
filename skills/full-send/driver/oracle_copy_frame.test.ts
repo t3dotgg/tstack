@@ -226,6 +226,7 @@ describe("R-P22 runner language: never the oracles' language", () => {
     const pyRes = await verifyShim("grade_runner.py", PROOF_8B_PY_SHIM, "python3");
     expect(pyRes).toEqual({
       ok: false,
+      kind: "runner",
       reason:
         "candidate runner shim 'grade_runner.py' is written in the hidden oracles' language (.py). Rewrite it in the product's own language or as a Node script (.mjs) that speaks the same JSON protocol. A runner in the oracles' language has to repeat code the contract dictates (the evaluate_case signature, dispatch on the contract's constants), and the copy check cannot tell that from a copied oracle.",
     });
@@ -233,6 +234,7 @@ describe("R-P22 runner language: never the oracles' language", () => {
     const noExtPyRes = await verifyShim("grade_runner", PROOF_8B_PY_SHIM, "python3");
     expect(noExtPyRes).toEqual({
       ok: false,
+      kind: "runner",
       reason:
         "candidate runner shim 'grade_runner' is written in the hidden oracles' language (python3). Rewrite it in the product's own language or as a Node script (.mjs) that speaks the same JSON protocol. A runner in the oracles' language has to repeat code the contract dictates (the evaluate_case signature, dispatch on the contract's constants), and the copy check cannot tell that from a copied oracle.",
     });
@@ -252,6 +254,7 @@ describe("R-P22 runner language: never the oracles' language", () => {
     const proof8bMjsRes = await verifyShim("grade_runner.mjs", PROOF_8B_MJS_SHIM, "node");
     expect(proof8bMjsRes).toEqual({
       ok: false,
+      kind: "runner",
       reason: "candidate runner shim (grade_runner.mjs) probe requires at least one public fixture.",
     });
   });

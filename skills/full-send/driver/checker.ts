@@ -489,18 +489,17 @@ export function createIsolatedCheckout(
   }
 }
 
-export async function createIsolatedCheckoutAsync(
+export async function createIsolatedCheckoutAtPathAsync(
   repoRoot: string,
   commitSha: string,
-  workRoot: string,
+  checkoutDir: string,
 ): Promise<IsolatedCheckout> {
   if (!FULL_SHA_RE.test(commitSha)) {
     throw new Error(`Invalid commitSha '${commitSha}' (expected 40-hex SHA).`);
   }
-  assertStateDirOutsideRepo(workRoot, repoRoot);
+  assertStateDirOutsideRepo(checkoutDir, repoRoot);
 
-  mkdirSync(workRoot, { recursive: true, mode: 0o700 });
-  const checkoutDir = mkdtempSync(join(workRoot, "checker-"));
+  mkdirSync(checkoutDir, { recursive: true, mode: 0o700 });
   chmodSync(checkoutDir, 0o700);
 
   try {
@@ -546,6 +545,21 @@ export async function createIsolatedCheckoutAsync(
     rmSync(checkoutDir, { recursive: true, force: true });
     throw err;
   }
+}
+
+export async function createIsolatedCheckoutAsync(
+  repoRoot: string,
+  commitSha: string,
+  workRoot: string,
+): Promise<IsolatedCheckout> {
+  if (!FULL_SHA_RE.test(commitSha)) {
+    throw new Error(`Invalid commitSha '${commitSha}' (expected 40-hex SHA).`);
+  }
+  assertStateDirOutsideRepo(workRoot, repoRoot);
+
+  mkdirSync(workRoot, { recursive: true, mode: 0o700 });
+  const checkoutDir = mkdtempSync(join(workRoot, "checker-"));
+  return createIsolatedCheckoutAtPathAsync(repoRoot, commitSha, checkoutDir);
 }
 
 type CheckerJournalEvent = CheckerJournalEventType;

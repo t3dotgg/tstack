@@ -2,9 +2,9 @@ import { spawn as spawnNodeChild } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, extname, join } from "node:path";
+import { basename, delimiter, dirname, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createIsolatedCheckoutAsync } from "./checker.ts";
+import { createIsolatedCheckoutAsync, createIsolatedCheckoutAtPathAsync } from "./checker.ts";
 import { findOverflowingFloat, isRecord, NON_FINITE_MARKER } from "./codec.ts";
 import type { JournalStage } from "./journal_events.ts";
 import { encodeRequireRulesArg } from "./schemas.ts";
@@ -217,6 +217,7 @@ export interface KeytoolGraderOptions {
   readonly pythonBin?: string;
   readonly runnerCommand?: string;
   readonly baseRunnerCommand?: string;
+  readonly baseCwd?: string;
   readonly inputGen?: string;
   readonly inputsPath?: string;
   readonly seed?: string;
@@ -496,6 +497,9 @@ export class KeytoolGrader implements Grader {
         "--base-ref",
         request.baseCommitSha,
       );
+      if (this.opts.baseCwd?.trim()) {
+        args.push("--base-cwd", this.opts.baseCwd.trim());
+      }
     }
 
     const hasInputsPath = Boolean(this.opts.inputsPath?.trim());
@@ -779,11 +783,15 @@ export async function runSubprocessWithTimeout(params: {
   readonly env?: Record<string, string | undefined>;
   readonly timeoutMs?: number;
   readonly killGraceMs?: number;
+  readonly signal?: AbortSignal;
 }): Promise<SubprocessTimeoutResult> {
   const timeoutMs = params.timeoutMs ?? 30_000;
   const killGraceMs = params.killGraceMs ?? 1_500;
   if (params.argv.length === 0) {
     return { spawned: false, spawnError: "empty argv", timedOut: false, exitCode: -1, stdout: "", stderr: "" };
+  }
+  if (params.signal?.aborted) {
+    return { spawned: false, spawnError: "aborted", timedOut: true, exitCode: -1, stdout: "", stderr: "" };
   }
   const useProcessGroup = process.platform !== "win32";
 
@@ -848,11 +856,13 @@ export async function runSubprocessWithTimeout(params: {
       }
     };
 
+    let onAbort: (() => void) | undefined;
     const finish = (result: SubprocessTimeoutResult): void => {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
       if (killTimer) clearTimeout(killTimer);
+      if (onAbort && params.signal) params.signal.removeEventListener("abort", onAbort);
       resolve(result);
     };
 
@@ -892,8 +902,10 @@ export async function runSubprocessWithTimeout(params: {
       finish({ spawned: true, timedOut, exitCode, stdout, stderr });
     });
 
-    timer = setTimeout(() => {
+    const triggerTermination = (): void => {
+      if (settled || timedOut) return;
       timedOut = true;
+      if (timer) clearTimeout(timer);
       signalTree("SIGTERM");
       child.stdout?.destroy();
       child.stderr?.destroy();
@@ -928,7 +940,17 @@ export async function runSubprocessWithTimeout(params: {
         killTimer = setTimeout(pollCleanup, 25);
       };
       killTimer = setTimeout(pollCleanup, 25);
-    }, timeoutMs);
+    };
+
+    timer = setTimeout(triggerTermination, timeoutMs);
+    if (params.signal) {
+      onAbort = triggerTermination;
+      if (params.signal.aborted) {
+        triggerTermination();
+      } else {
+        params.signal.addEventListener("abort", onAbort, { once: true });
+      }
+    }
   });
 }
 
@@ -950,6 +972,7 @@ export async function runJsonProtocolCommand(params: {
   readonly env?: Record<string, string | undefined>;
   readonly timeoutMs?: number;
   readonly label?: string;
+  readonly signal?: AbortSignal;
 }): Promise<JsonProtocolCheckResult> {
   const label = params.label ?? "runner";
   if (params.argv.length === 0) {
@@ -972,6 +995,7 @@ export async function runJsonProtocolCommand(params: {
     stdin: payload,
     env: params.env,
     timeoutMs,
+    signal: params.signal,
   });
   if (!sub.spawned) {
     return {
@@ -1304,6 +1328,303 @@ function commitHasTypeScriptStarterTools(repoRoot: string, commitSha: string): b
   return hasTools && hasLock;
 }
 
+export const PROVISION_TIMEOUT_MS = 600_000;
+const PROVISION_KILL_GRACE_MS = 10_000;
+const PROVISION_STDERR_TAIL_BYTES = 4096;
+
+export type ProvisionTypeScriptStarterResult =
+  | {
+      readonly ok: true;
+      readonly dir: string;
+      readonly env: Record<string, string | undefined>;
+      readonly nodePath?: string;
+    }
+  | {
+      readonly ok: false;
+      readonly kind: "provision";
+      readonly reason: string;
+    };
+
+function tailStderr(stderr: string, maxChars = PROVISION_STDERR_TAIL_BYTES): string {
+  const trimmed = stderr.trim();
+  if (!trimmed) return "";
+  return trimmed.length <= maxChars ? trimmed : trimmed.slice(-maxChars);
+}
+
+/**
+ * Provisions TypeScript starter dependencies (`scripts/tools.py install`, and `scripts/tools.py node`
+ * for `node` runtimes) on its own bounded timeout so timed runner calls measure only the runner.
+ */
+export async function provisionTypeScriptStarter(params: {
+  readonly repoRoot: string;
+  readonly commitSha: string;
+  readonly dir: string;
+  readonly runtime: string;
+  readonly env?: Record<string, string | undefined>;
+  readonly runDir: string;
+  readonly kept?: boolean;
+  readonly timeoutMs?: number;
+}): Promise<ProvisionTypeScriptStarterResult> {
+  const callerEnv: Record<string, string | undefined> = params.env ? { ...params.env } : {};
+  if (
+    (params.runtime !== "bun" && params.runtime !== "node") ||
+    !commitHasTypeScriptStarterTools(params.repoRoot, params.commitSha)
+  ) {
+    return { ok: true, dir: params.dir, env: callerEnv };
+  }
+
+  const callerToolsDir = typeof callerEnv.BSTACK_TOOLS_DIR === "string" ? callerEnv.BSTACK_TOOLS_DIR.trim() : "";
+  let toolsDir: string;
+  if (callerToolsDir.length > 0) {
+    toolsDir = callerEnv.BSTACK_TOOLS_DIR!;
+  } else {
+    toolsDir = join(params.runDir, "provision-tools");
+    mkdirSync(toolsDir, { recursive: true, mode: 0o700 });
+    chmodSync(toolsDir, 0o700);
+  }
+
+  const timeoutMs = params.timeoutMs ?? PROVISION_TIMEOUT_MS;
+  const installEnv: Record<string, string | undefined> = {
+    ...callerEnv,
+    CI: "1",
+    BSTACK_TOOLS_DIR: toolsDir,
+  };
+
+  const inst = await runSubprocessWithTimeout({
+    argv: ["python3", "scripts/tools.py", "install"],
+    cwd: params.dir,
+    env: installEnv,
+    timeoutMs,
+    killGraceMs: PROVISION_KILL_GRACE_MS,
+  });
+
+  if (!inst.spawned || inst.timedOut || inst.exitCode !== 0) {
+    // Note: this does not remove nested apps/*/node_modules or the pnpm virtual store;
+    // kept dirs reinstall every time anyway.
+    rmSync(join(params.dir, "node_modules"), { recursive: true, force: true });
+    const stderrTail = tailStderr(inst.stderr);
+    const detail = stderrTail ? `\n${stderrTail}` : "";
+    if (!inst.spawned) {
+      return {
+        ok: false,
+        kind: "provision",
+        reason: `Provisioning TypeScript starter dependencies failed to spawn scripts/tools.py install: ${inst.spawnError ?? "unknown error"}${detail}`,
+      };
+    }
+    if (inst.timedOut) {
+      return {
+        ok: false,
+        kind: "provision",
+        reason: `Provisioning TypeScript starter dependencies timed out after ${timeoutMs}ms.${detail}`,
+      };
+    }
+    return {
+      ok: false,
+      kind: "provision",
+      reason: `Provisioning TypeScript starter dependencies failed (scripts/tools.py install exited ${inst.exitCode}).${detail}`,
+    };
+  }
+
+  if (params.kept) {
+    const status = Bun.spawnSync(["git", "status", "--porcelain"], {
+      cwd: params.dir,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const porcelain = status.stdout.toString("utf8").trimEnd();
+    if (status.exitCode !== 0 || porcelain.length > 0) {
+      return {
+        ok: false,
+        kind: "provision",
+        reason: `Provisioning left kept directory dirty:\n${porcelain || status.stderr.toString("utf8").trim()}`,
+      };
+    }
+  }
+
+  const resultEnv: Record<string, string | undefined> = {
+    ...callerEnv,
+    BSTACK_TOOLS_DIR: toolsDir,
+  };
+
+  if (params.runtime === "node") {
+    const nodeProc = await runSubprocessWithTimeout({
+      argv: ["python3", "scripts/tools.py", "node"],
+      cwd: params.dir,
+      env: installEnv,
+      timeoutMs,
+      killGraceMs: PROVISION_KILL_GRACE_MS,
+    });
+    const nodePath = nodeProc.stdout.trim();
+    if (!nodeProc.spawned || nodeProc.timedOut || nodeProc.exitCode !== 0 || !nodePath) {
+      const stderrTail = tailStderr(nodeProc.stderr);
+      const detail = stderrTail ? `\n${stderrTail}` : "";
+      if (!nodeProc.spawned) {
+        return {
+          ok: false,
+          kind: "provision",
+          reason: `Provisioning failed to spawn scripts/tools.py node: ${nodeProc.spawnError ?? "unknown error"}${detail}`,
+        };
+      }
+      if (nodeProc.timedOut) {
+        return {
+          ok: false,
+          kind: "provision",
+          reason: `Provisioning timed out resolving pinned node after ${timeoutMs}ms.${detail}`,
+        };
+      }
+      if (nodeProc.exitCode !== 0) {
+        return {
+          ok: false,
+          kind: "provision",
+          reason: `Provisioning failed resolving pinned node (scripts/tools.py node exited ${nodeProc.exitCode}).${detail}`,
+        };
+      }
+      return {
+        ok: false,
+        kind: "provision",
+        reason: `Provisioning failed resolving pinned node: scripts/tools.py node produced empty output.${detail}`,
+      };
+    }
+    const nodeDir = dirname(nodePath);
+    const existingPath = resultEnv.PATH ?? process.env.PATH ?? "";
+    resultEnv.PATH = existingPath ? `${nodeDir}${delimiter}${existingPath}` : nodeDir;
+    return { ok: true, dir: params.dir, env: resultEnv, nodePath };
+  }
+
+  return { ok: true, dir: params.dir, env: resultEnv };
+}
+
+export type BaseCheckoutResult =
+  | { readonly ok: true; readonly applicable: false }
+  | {
+      readonly ok: true;
+      readonly applicable: true;
+      readonly dir: string;
+      readonly env: Record<string, string | undefined>;
+      readonly nodePath?: string;
+      readonly reused: boolean;
+    }
+  | {
+      readonly ok: false;
+      readonly kind: "provision";
+      readonly reason: string;
+    };
+
+export function removeProvisionedBaseCheckout(runDir: string): void {
+  rmSync(join(runDir, "base-checkout.ready"), { force: true });
+  rmSync(join(runDir, "base-checkout"), { recursive: true, force: true });
+}
+
+export async function ensureProvisionedBaseCheckout(params: {
+  readonly repoRoot: string;
+  readonly baseSha: string;
+  readonly runDir: string;
+  readonly runtime: string;
+  readonly env?: Record<string, string | undefined>;
+  readonly timeoutMs?: number;
+}): Promise<BaseCheckoutResult> {
+  if (
+    (params.runtime !== "bun" && params.runtime !== "node") ||
+    !commitHasTypeScriptStarterTools(params.repoRoot, params.baseSha)
+  ) {
+    return { ok: true, applicable: false };
+  }
+
+  const checkoutDir = join(params.runDir, "base-checkout");
+  const markerPath = join(params.runDir, "base-checkout.ready");
+
+  let canReuse = false;
+  if (existsSync(markerPath) && existsSync(checkoutDir)) {
+    try {
+      const markerSha = readFileSync(markerPath, "utf8").trim();
+      if (markerSha === params.baseSha) {
+        const headProc = Bun.spawnSync(["git", "-C", checkoutDir, "rev-parse", "HEAD"], {
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const statusProc = Bun.spawnSync(["git", "-C", checkoutDir, "status", "--porcelain"], {
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        if (
+          headProc.exitCode === 0 &&
+          headProc.stdout.toString("utf8").trim() === params.baseSha &&
+          statusProc.exitCode === 0 &&
+          statusProc.stdout.toString("utf8").trim().length === 0
+        ) {
+          canReuse = true;
+        }
+      }
+    } catch {
+      canReuse = false;
+    }
+  }
+
+  if (canReuse) {
+    rmSync(markerPath, { force: true });
+    const prov = await provisionTypeScriptStarter({
+      repoRoot: params.repoRoot,
+      commitSha: params.baseSha,
+      dir: checkoutDir,
+      runtime: params.runtime,
+      env: params.env,
+      runDir: params.runDir,
+      kept: true,
+      timeoutMs: params.timeoutMs,
+    });
+    if (!prov.ok) {
+      removeProvisionedBaseCheckout(params.runDir);
+      return prov;
+    }
+    writeFileSync(markerPath, `${params.baseSha}\n`, { encoding: "utf8", mode: 0o600 });
+    return {
+      ok: true,
+      applicable: true,
+      dir: prov.dir,
+      env: prov.env,
+      ...(prov.nodePath ? { nodePath: prov.nodePath } : {}),
+      reused: true,
+    };
+  }
+
+  removeProvisionedBaseCheckout(params.runDir);
+  try {
+    await createIsolatedCheckoutAtPathAsync(params.repoRoot, params.baseSha, checkoutDir);
+  } catch (err) {
+    removeProvisionedBaseCheckout(params.runDir);
+    return {
+      ok: false,
+      kind: "provision",
+      reason: `Failed to create base checkout at ${checkoutDir}: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
+  const prov = await provisionTypeScriptStarter({
+    repoRoot: params.repoRoot,
+    commitSha: params.baseSha,
+    dir: checkoutDir,
+    runtime: params.runtime,
+    env: params.env,
+    runDir: params.runDir,
+    kept: true,
+    timeoutMs: params.timeoutMs,
+  });
+  if (!prov.ok) {
+    removeProvisionedBaseCheckout(params.runDir);
+    return prov;
+  }
+
+  writeFileSync(markerPath, `${params.baseSha}\n`, { encoding: "utf8", mode: 0o600 });
+  return {
+    ok: true,
+    applicable: true,
+    dir: prov.dir,
+    env: prov.env,
+    ...(prov.nodePath ? { nodePath: prov.nodePath } : {}),
+    reused: false,
+  };
+}
+
 /**
  * Writes a driver-owned wrapper under `<runDir>/oracles/ts-runner-wrapper.py` so probe,
  * hidden grading (both oracle-grade and old-code-grade exported base trees), and gate
@@ -1321,6 +1642,7 @@ export function ensureTypeScriptRunnerWrapper(runDir: string): string {
     "import signal",
     "import subprocess",
     "import sys",
+    "import time",
     "",
     "def main() -> int:",
     "    argv = sys.argv[1:]",
@@ -1342,20 +1664,30 @@ export function ensureTypeScriptRunnerWrapper(runDir: string): string {
     "            except _Terminated:",
     "                signal.signal(signal.SIGTERM, signal.SIG_IGN)",
     "                try:",
-    "                    inst.terminate()",
+    "                    os.killpg(inst.pid, signal.SIGTERM)",
+    "                except ProcessLookupError:",
+    "                    pass",
+    "                except OSError:",
+    "                    pass",
+    "                deadline = time.monotonic() + 0.5",
+    "                while time.monotonic() < deadline:",
+    "                    try:",
+    "                        os.killpg(inst.pid, 0)",
+    "                    except ProcessLookupError:",
+    "                        break",
+    "                    except OSError:",
+    "                        break",
+    "                    time.sleep(0.02)",
+    "                try:",
+    "                    os.killpg(inst.pid, signal.SIGKILL)",
+    "                except ProcessLookupError:",
+    "                    pass",
     "                except OSError:",
     "                    pass",
     "                try:",
-    "                    inst.wait(timeout=2.0)",
+    "                    inst.wait(timeout=0.5)",
     "                except subprocess.TimeoutExpired:",
-    "                    try:",
-    "                        os.killpg(inst.pid, signal.SIGKILL)",
-    "                    except OSError:",
-    "                        pass",
-    "                    try:",
-    "                        inst.wait(timeout=0.5)",
-    "                    except subprocess.TimeoutExpired:",
-    "                        pass",
+    "                    pass",
     "                sys.exit(124)",
     "            finally:",
     "                signal.signal(signal.SIGTERM, signal.SIG_DFL)",
@@ -1423,35 +1755,39 @@ export function oracleFileExtensions(oracleFiles: ReadonlyArray<string>): Readon
   return [...new Set(oracleFiles.map((f) => extname(f).toLowerCase()).filter(Boolean))];
 }
 
+export interface PreparedCheckout {
+  readonly dir: string;
+  readonly env?: Record<string, string | undefined>;
+  readonly nodePath?: string;
+}
+
+export type StaticRunnerShimCheckResult =
+  | { readonly ok: true; readonly validated: RunnerDescriptor }
+  | { readonly ok: false; readonly kind: "runner"; readonly reason: string };
+
 /**
- * Verifies a candidate or base runner shim on an exact committed git SHA:
- * 1) `runner` validates cleanly against RunnerDescriptor rules (safe runtime, repo-relative entry, bound argv)
- * 2) `runner.entry` exists as a regular tracked file blob on `commitSha` (`git ls-tree`)
- * 3) Running the exact effective runner argv in a clean isolated checkout of `commitSha` (NO shell) speaks the
- *    exact `keytool.py` JSON protocol across all `fixtures`.
- * R-P22: in oracle-grade mode the caller passes the hidden oracles' file extensions as
- * `forbiddenEntryExtensions`. A runner in the oracles' language has to repeat code the contract dictates, which
- * the copy check cannot tell from a copied oracle, so it is refused here before any grade is spent.
+ * Static pre-check for a candidate or base runner shim on an exact committed git SHA:
+ * 1) `commitSha` is a 40-hex full SHA
+ * 2) `runner` validates cleanly against RunnerDescriptor rules
+ * 3) `runner.entry` exists as a regular tracked file blob on `commitSha`
+ * 4) `runner` is not written in a forbidden oracle language
+ * Touches no checkout and runs no install.
  */
-export async function verifyRunnerShimOnCommit(params: {
+export function validateRunnerShimStatic(params: {
   readonly repoRoot: string;
   readonly commitSha: string;
-  readonly workRoot: string;
-  readonly runDir?: string;
   readonly runner: RunnerDescriptor;
-  readonly fixtures: ReadonlyArray<PublicFixtureCase>;
-  readonly timeoutMs?: number;
   readonly label?: string;
   readonly forbiddenEntryExtensions?: ReadonlyArray<string>;
-}): Promise<JsonProtocolCheckResult> {
+}): StaticRunnerShimCheckResult {
   const label = params.label ?? "candidate runner shim";
   if (!FULL_SHA_RE.test(params.commitSha)) {
-    return { ok: false, reason: `Invalid commit SHA '${params.commitSha}' for ${label} verification.` };
+    return { ok: false, kind: "runner", reason: `Invalid commit SHA '${params.commitSha}' for ${label} verification.` };
   }
   const errors: string[] = [];
   const validated = validateRunnerDescriptor(params.runner, label, errors);
   if (errors.length > 0 || !validated) {
-    return { ok: false, reason: errors.join("; ") || `Invalid ${label} descriptor.` };
+    return { ok: false, kind: "runner", reason: errors.join("; ") || `Invalid ${label} descriptor.` };
   }
   // Verify `validated.entry` is a regular tracked file blob (mode 100644/100755, NOT symlink/submodule/tree) on `commitSha`.
   const tree = Bun.spawnSync(["git", "ls-tree", "-z", params.commitSha, "--", validated.entry], {
@@ -1473,6 +1809,7 @@ export async function verifyRunnerShimOnCommit(params: {
   ) {
     return {
       ok: false,
+      kind: "runner",
       reason: `${label} entry '${validated.entry}' is missing, untracked, or not a regular file blob on commit ${params.commitSha.slice(0, 12)}.`,
     };
   }
@@ -1488,23 +1825,92 @@ export async function verifyRunnerShimOnCommit(params: {
         : "the product's own language or in Python (.py)";
     return {
       ok: false,
+      kind: "runner",
       reason: `${label} '${validated.entry}' is written in the hidden oracles' language (${matchedLang}). Rewrite it in ${suggestion} that speaks the same JSON protocol. A runner in the oracles' language has to repeat code the contract dictates (the evaluate_case signature, dispatch on the contract's constants), and the copy check cannot tell that from a copied oracle.`,
     };
   }
-  const checkout = await createIsolatedCheckoutAsync(params.repoRoot, params.commitSha, params.workRoot);
-  try {
-    const argv = buildEffectiveRunnerExecArgv(validated, {
-      repoRoot: params.repoRoot,
-      commitSha: params.commitSha,
-      runDir: params.runDir ?? dirname(params.workRoot),
-    });
-    return await runJsonProtocolCommand({
-      argv,
-      cwd: checkout.checkoutDir,
+  return { ok: true, validated };
+}
+
+export type VerifyRunnerShimResult =
+  | { readonly ok: true; readonly values: ReadonlyArray<unknown>; readonly rawStdout: string }
+  | { readonly ok: false; readonly kind: "provision" | "runner"; readonly reason: string };
+
+/**
+ * Verifies a candidate or base runner shim on an exact committed git SHA:
+ * 1) Static pre-check (`validateRunnerShimStatic`)
+ * 2) Provisioning (if no `preparedCheckout` is supplied) on its own bounded timeout
+ * 3) Running the bare runner argv (with pinned node path for `node` runtimes) under the unchanged 30 s default limit.
+ */
+export async function verifyRunnerShimOnCommit(params: {
+  readonly repoRoot: string;
+  readonly commitSha: string;
+  readonly workRoot: string;
+  readonly runDir?: string;
+  readonly runner: RunnerDescriptor;
+  readonly fixtures: ReadonlyArray<PublicFixtureCase>;
+  readonly timeoutMs?: number;
+  readonly provisionTimeoutMs?: number;
+  readonly env?: Record<string, string | undefined>;
+  readonly preparedCheckout?: PreparedCheckout;
+  readonly label?: string;
+  readonly forbiddenEntryExtensions?: ReadonlyArray<string>;
+  readonly signal?: AbortSignal;
+}): Promise<VerifyRunnerShimResult> {
+  const label = params.label ?? "candidate runner shim";
+  const staticCheck = validateRunnerShimStatic({
+    repoRoot: params.repoRoot,
+    commitSha: params.commitSha,
+    runner: params.runner,
+    label,
+    forbiddenEntryExtensions: params.forbiddenEntryExtensions,
+  });
+  if (!staticCheck.ok) {
+    return staticCheck;
+  }
+  const validated = staticCheck.validated;
+  const bareArgv = runnerDescriptorToExecArgv(validated);
+  const execArgvFor = (nodePath?: string): ReadonlyArray<string> =>
+    validated.runtime === "node" && nodePath ? [nodePath, ...bareArgv.slice(1)] : bareArgv;
+
+  if (params.preparedCheckout) {
+    const res = await runJsonProtocolCommand({
+      argv: execArgvFor(params.preparedCheckout.nodePath),
+      cwd: params.preparedCheckout.dir,
+      env: params.preparedCheckout.env,
       fixtures: params.fixtures,
       timeoutMs: params.timeoutMs,
       label: `${label} (${validated.entry})`,
+      signal: params.signal,
     });
+    return res.ok ? res : { ok: false, kind: "runner", reason: res.reason };
+  }
+
+  const checkout = await createIsolatedCheckoutAsync(params.repoRoot, params.commitSha, params.workRoot);
+  try {
+    const prov = await provisionTypeScriptStarter({
+      repoRoot: params.repoRoot,
+      commitSha: params.commitSha,
+      dir: checkout.checkoutDir,
+      runtime: validated.runtime,
+      env: params.env,
+      runDir: params.runDir ?? dirname(params.workRoot),
+      kept: false,
+      timeoutMs: params.provisionTimeoutMs,
+    });
+    if (!prov.ok) {
+      return prov;
+    }
+    const res = await runJsonProtocolCommand({
+      argv: execArgvFor(prov.nodePath),
+      cwd: prov.dir,
+      env: prov.env,
+      fixtures: params.fixtures,
+      timeoutMs: params.timeoutMs,
+      label: `${label} (${validated.entry})`,
+      signal: params.signal,
+    });
+    return res.ok ? res : { ok: false, kind: "runner", reason: res.reason };
   } finally {
     rmSync(checkout.checkoutDir, { recursive: true, force: true });
   }
@@ -1570,6 +1976,11 @@ function splitShellWords(command: string): ReadonlyArray<string> | undefined {
   return Array.isArray(argv) && argv.length > 0 && argv.every((a) => typeof a === "string") ? argv : undefined;
 }
 
+export interface FixtureFeedbackSettlement {
+  readonly settled: Promise<void>;
+  readonly abort: () => void;
+}
+
 /**
  * R-P21: when hidden grading fails, show the builder each failed rule's public fixtures with the output every
  * oracle agrees on next to what its runner returned. Rule IDs alone can't tell a builder what output shape the
@@ -1585,19 +1996,32 @@ export async function describePublicFixtureMismatches(params: {
   readonly oracles: ReadonlyArray<Pick<OracleSpec, "runnerCommand" | "rawCommand">>;
   readonly fixtures: ReadonlyArray<PublicFixtureCase>;
   readonly failedRuleIds: ReadonlyArray<string>;
+  readonly preparedCheckout?: PreparedCheckout;
   readonly timeoutMs?: number;
   readonly deadlineMs?: number;
+  readonly onSettlement?: (handle: FixtureFeedbackSettlement) => void;
 }): Promise<string | undefined> {
   const failed = new Set(params.failedRuleIds);
   const fixtures = params.fixtures.filter((f) => failed.has(f.rule));
-  if (fixtures.length === 0 || params.oracles.length === 0) return undefined;
+  if (fixtures.length === 0 || params.oracles.length === 0) {
+    params.onSettlement?.({ settled: Promise.resolve(), abort: () => undefined });
+    return undefined;
+  }
+  const abortController = new AbortController();
   const probe = async (): Promise<string | undefined> => {
     const oracleArgvs = params.oracles.map((o) => (o.rawCommand ? splitShellWords(o.rawCommand) : o.runnerCommand));
     if (oracleArgvs.some((argv) => !argv || argv.length === 0)) return undefined;
     const [oracleRuns, runnerRun] = await Promise.all([
       Promise.all(
         oracleArgvs.map((argv) =>
-          runJsonProtocolCommand({ argv: argv!, cwd: params.runDir, fixtures, timeoutMs: params.timeoutMs, label: "oracle" }),
+          runJsonProtocolCommand({
+            argv: argv!,
+            cwd: params.runDir,
+            fixtures,
+            timeoutMs: params.timeoutMs,
+            label: "oracle",
+            signal: abortController.signal,
+          }),
         ),
       ),
       verifyRunnerShimOnCommit({
@@ -1607,10 +2031,13 @@ export async function describePublicFixtureMismatches(params: {
         runDir: params.runDir,
         runner: params.runner,
         fixtures,
+        preparedCheckout: params.preparedCheckout,
         timeoutMs: params.timeoutMs,
         label: "your runner",
+        signal: abortController.signal,
       }),
     ]);
+    if (abortController.signal.aborted) return undefined;
     const oracleRaw: string[] = [];
     for (const run of oracleRuns) {
       if (!run.ok) return undefined;
@@ -1626,16 +2053,26 @@ export async function describePublicFixtureMismatches(params: {
         runnerError: runnerRun.ok ? null : runnerRun.reason,
       }),
       timeoutMs: params.timeoutMs ?? 30_000,
+      signal: abortController.signal,
     });
     if (!rendered.spawned || rendered.timedOut || rendered.exitCode !== 0) return undefined;
     return rendered.stdout.trim() || undefined;
   };
+  const probePromise = probe().catch(() => undefined);
+  const settled = probePromise.then(() => undefined);
+  params.onSettlement?.({
+    settled,
+    abort: () => abortController.abort(),
+  });
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<undefined>((resolveDeadline) => {
-    timer = setTimeout(() => resolveDeadline(undefined), params.deadlineMs ?? FIXTURE_FEEDBACK_DEADLINE_MS);
+    timer = setTimeout(() => {
+      abortController.abort();
+      resolveDeadline(undefined);
+    }, params.deadlineMs ?? FIXTURE_FEEDBACK_DEADLINE_MS);
   });
   try {
-    return await Promise.race([probe().catch(() => undefined), deadline]);
+    return await Promise.race([probePromise, deadline]);
   } finally {
     clearTimeout(timer);
   }

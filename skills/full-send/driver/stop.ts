@@ -47,6 +47,8 @@ export const STOP_TABLE = {
   served_model_mismatch: AUTO_TRANSIENT,
   served_model_uncataloged: AUTO_TRANSIENT,
   auth_error: AUTO_TRANSIENT,
+  candidate_provision_failed: AUTO_TRANSIENT,
+  base_provision_failed: AUTO_TRANSIENT,
   key_oracle_protocol_failed: { resume: "auto", transient: false },
   non_finite_number: { resume: "auto", transient: false },
   harness_nondeterministic: { resume: "auto", transient: false },
@@ -136,6 +138,36 @@ export class StageScopedError extends Error {
   constructor(readonly stage: JournalStage, readonly causeError: unknown) {
     super(causeError instanceof Error ? causeError.message : String(causeError));
     this.name = "StageScopedError";
+  }
+}
+
+export type ProvisionSide = "candidate" | "base";
+
+export class ProvisionFailedError extends Error implements StopConvertible {
+  readonly stopReason: "candidate_provision_failed" | "base_provision_failed";
+
+  constructor(
+    readonly side: ProvisionSide,
+    readonly reason: string,
+  ) {
+    super(`Failed to provision ${side} checkout: ${reason}`);
+    this.name = "ProvisionFailedError";
+    this.stopReason = side === "candidate" ? "candidate_provision_failed" : "base_provision_failed";
+  }
+
+  [TO_STOP_OUTCOME](stage: JournalStage, runId: string): StopOutcome {
+    return {
+      stage,
+      stopReason: this.stopReason,
+      question: `Provisioning the ${this.side} checkout failed: ${this.reason}\nResume with \`fullsend resume ${runId}\`.`,
+      extra: {
+        error: this.message,
+        details: {
+          side: this.side,
+          reason: this.reason,
+        },
+      },
+    };
   }
 }
 
