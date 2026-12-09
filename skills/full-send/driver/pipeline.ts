@@ -25,6 +25,7 @@ import {
   reconcilePendingWriteAttempts, removeWorktreeBestEffort, validateAndReassignSlots, verifyWriteAttempt,
 } from "./routing.ts";
 import { ciMergeStage, reportStage } from "./pipeline_stages/ci_merge.ts";
+import { type CorrectionRunner, correctionStage } from "./pipeline_stages/correction.ts";
 import {
   certifiedReviewBaseSha, CheckpointCrashError, type DurableFixParams, hasPendingCappedCleanup,
   type PipelineContext, type PipelineStage, ReviewFixVerificationStoppedError,
@@ -371,6 +372,9 @@ export interface PipelineOptions extends DriverOptions {
   readonly requestBuilderReply?: BuilderReplyProvider;
   readonly prClient?: PrClient;
   readonly mergeRunner?: MergeRunner;
+  readonly correctionRunner?: CorrectionRunner;
+  readonly correctionCategoryThreshold?: number;
+  readonly maxCorrectionCandidates?: number;
   readonly pushBranch?: PushBranchRunner;
   readonly fetchBase?: (
     repoRoot: string,
@@ -2485,6 +2489,7 @@ function buildPipelineContext(params: {
   const ctx: PipelineContext = {
     runId, opts, env, lockedRepo, stateDir, runPaths, issueFiler, prClient, mergeRunner, pushBranch,
     buildRunner, fixRunner, proofRunner, sweepRunner, integrityScanner, effectiveGateRecorder,
+    ...(opts.correctionRunner ? { correctionRunner: opts.correctionRunner } : {}),
     fetchBase, cliLockPath, driverOpts, warnWindowMs,
     ciPollIntervalMs: opts.ciPollIntervalMs ?? 10_000,
     ciTimeoutMs: opts.ciTimeoutMs ?? 1_800_000,
@@ -2513,7 +2518,7 @@ function buildPipelineContext(params: {
 }
 
 const PIPELINE_STAGES: ReadonlyArray<PipelineStage> = [
-  earlyStages, verifyStage, reviewStage, prStage, ciMergeStage, reportStage,
+  earlyStages, verifyStage, reviewStage, prStage, ciMergeStage, correctionStage, reportStage,
 ];
 
 export async function runPipeline(runId: string, opts: PipelineOptions = {}): Promise<ReplayedRunState> {

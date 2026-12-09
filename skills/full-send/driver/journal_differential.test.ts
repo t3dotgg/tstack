@@ -1085,6 +1085,83 @@ describe("Step 2: codec, typed journal events, and split reducer", () => {
           errorClass: "served_model_mismatch",
         },
       });
+      append(jp, {
+        runId,
+        type: "correction_candidates_detected",
+        stage: "correction",
+        transitionId: `${runId}:correction:detected`,
+        payload: {
+          candidates: [
+            {
+              key: "revert:weakened-assertion",
+              trigger: "integrity_revert",
+              category: "weakened-assertion",
+              count: 1,
+              runIds: [runId],
+              prNumbers: [99],
+              evidence: [
+                {
+                  runId,
+                  prNumber: 99,
+                  source: "integrity_revert",
+                  category: "weakened-assertion",
+                  summary: "Relaxed assertion to pass broken code",
+                  flagId: "T-00000001",
+                  rule: "R1",
+                },
+              ],
+            },
+          ],
+          dedupedKeys: [],
+          cappedKeys: [],
+          scannedPriorRuns: 2,
+        },
+      });
+      append(jp, {
+        runId,
+        type: "correction_loop_recorded",
+        stage: "correction",
+        transitionId: `${runId}:correction:recorded`,
+        payload: {
+          status: "routed",
+          candidates: [
+            {
+              key: "revert:weakened-assertion",
+              trigger: "integrity_revert",
+              category: "weakened-assertion",
+              count: 1,
+              runIds: [runId],
+              prNumbers: [99],
+              evidence: [
+                {
+                  runId,
+                  prNumber: 99,
+                  source: "integrity_revert",
+                  category: "weakened-assertion",
+                  summary: "Relaxed assertion to pass broken code",
+                  flagId: "T-00000001",
+                  rule: "R1",
+                },
+              ],
+            },
+          ],
+          results: [
+            {
+              candidate_key: "revert:weakened-assertion",
+              action: "pr_opened",
+              scope: "project",
+              rule_id: "no-weakened-assertion",
+              pr_url: "https://github.com/o/r/pull/100",
+              bstack_pr_url: null,
+              reason: "Added lint check in project repo.",
+            },
+          ],
+          dedupedKeys: [],
+          cappedKeys: [],
+          scannedPriorRuns: 2,
+          summary: "Opened 1 project rule PR (unmerged).",
+        },
+      });
       const parsedWithFixE = parseJournalFile(jp);
       expect(new Set(parsedWithFixE.entries.map((e) => e.type)).size).toBe(JOURNAL_EVENT_TYPES.length);
       expect(parsed.entries.length).toBe(expectedFixture.eventCount);
@@ -1108,6 +1185,8 @@ describe("Step 2: codec, typed journal events, and split reducer", () => {
       expect(final.downgradedFindings).toHaveLength(1);
       expect(final.pr?.number).toBe(99);
       expect(final.ciChecks).toHaveLength(1);
+      expect(final.correctionLoop?.status).toBe("routed");
+      expect(final.correctionLoop?.results).toHaveLength(1);
       expect(final.merge?.mergeCommitSha).toBe(mergeSha);
       expect(final.extraLimits.review).toBe(2);
     } finally {
