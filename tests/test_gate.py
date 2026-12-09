@@ -1410,6 +1410,88 @@ class GateTests(unittest.TestCase):
             f'gate: the run journal {j_wh} has no review approval at round 4 for {f5.base()[:12]}..{f5.head()[:12]}\n')
         self.assertEqual(snap_chain(f5), before_f5)
 
+    def test_review_arbiter_zero_open_findings_after_round_4_approve(self) -> None:
+        def snap_chain(f: Fixture) -> tuple[bytes, bytes]:
+            log = next((f.work / '.git' / 'tstack-gate').rglob('receipts.jsonl'))
+            tip = log.with_suffix('.tip')
+            return log.read_bytes(), tip.read_bytes()
+
+        def commit_file(f: Fixture, name: str, text: str, msg: str) -> None:
+            (f.work / name).write_text(text)
+            git(f.work, 'add', name)
+            git(f.work, 'commit', '-qm', msg)
+            git(f.work, 'push', '-q')
+            f.set_github()
+
+        empty_err = 'gate: arbiter rulings must list at least one open finding; empty findings cannot clear a review veto\n'
+
+        # 1. Round 3 APPROVE, follow-up commit, round 4 reviewer APPROVE -> third-family arbiter confirms
+        # findings: [] and unblocks gate check.
+        f1 = self.world('-r4-zero-ok')
+        self.assertEqual(self.record_review_round(f1, 3, '--verdict', 'APPROVE').returncode, 0)
+        commit_file(f1, 'followup.py', 'X = 1\n', 'follow-up fix')
+        self.assertEqual(self.record_review_round(f1, 4, '--verdict', 'APPROVE').returncode, 0)
+        self.assertFailsExactly(
+            f1, 'review',
+            'review reached round 4, past round 3, so a plain APPROVE no longer counts; have a third-family arbiter '
+            f'rule each open finding, then `gate record review --arbiter --rulings FILE ...` on {f1.head()[:12]}')
+        proc_ok = self.record_arbiter(f1, 4, [])
+        self.assertEqual(proc_ok.returncode, 0, proc_ok.stdout + proc_ok.stderr)
+        r = self.last_receipt(f1)
+        self.assertEqual((r['verdict'], r['rounds']), ('APPROVE', 4))
+        self.assertEqual(r['arbiter'], {'model': 'grok-4.7', 'rulings': [], 'in_scope': []})
+        _, checks = f1.check()
+        self.assertEqual(
+            checks['review'],
+            ('PASS', 'arbiter grok-4.7 confirmed 0 open findings after 4 round(s) by gpt-6.2-sol'))
+
+        # 2. Empty findings is refused when HEAD only has a round-1 APPROVE (not round 4)
+        # or when HEAD has no reviewer APPROVE at all.
+        f2 = self.world('-r4-zero-no-approve')
+        before_f2 = snap_chain(f2)
+        proc_r1 = self.record_arbiter(f2, 4, [])
+        self.assertEqual(proc_r1.returncode, 2, proc_r1.stdout + proc_r1.stderr)
+        self.assertEqual(proc_r1.stderr, empty_err)
+        self.assertEqual(snap_chain(f2), before_f2)
+        commit_file(f2, 'unreviewed.py', 'U = 1\n', 'unreviewed commit')
+        before_f2_unrev = snap_chain(f2)
+        proc_none = self.record_arbiter(f2, 4, [])
+        self.assertEqual(proc_none.returncode, 2, proc_none.stdout + proc_none.stderr)
+        self.assertEqual(proc_none.stderr, empty_err)
+        self.assertEqual(snap_chain(f2), before_f2_unrev)
+
+        # 3. Empty findings cannot clear a reviewer CHANGES veto (even after an earlier APPROVE on HEAD).
+        f3 = self.world('-r4-zero-changes')
+        self.assertEqual(self.record_review_round(f3, 4, '--verdict', 'APPROVE').returncode, 0)
+        self.assertEqual(self.record_review_round(f3, 4, '--verdict', 'CHANGES').returncode, 0)
+        before_f3 = snap_chain(f3)
+        proc_chg = self.record_arbiter(f3, 4, [])
+        self.assertEqual(proc_chg.returncode, 2, proc_chg.stdout + proc_chg.stderr)
+        self.assertEqual(proc_chg.stderr, empty_err)
+        self.assertEqual(snap_chain(f3), before_f3)
+
+        # 4. Empty findings cannot clear an arbiter in_scope veto on HEAD even if a plain APPROVE follows.
+        f4 = self.world('-r4-zero-known-open')
+        proc_in = self.record_arbiter(f4, 4, [{'id': 'F1', 'ruling': 'in_scope', 'reason': 'real bug'}])
+        self.assertEqual(proc_in.returncode, 1, proc_in.stdout + proc_in.stderr)
+        self.assertEqual(self.record_review_round(f4, 4, '--verdict', 'APPROVE').returncode, 0)
+        before_f4 = snap_chain(f4)
+        proc_open = self.record_arbiter(f4, 4, [])
+        self.assertEqual(proc_open.returncode, 2, proc_open.stdout + proc_open.stderr)
+        self.assertEqual(proc_open.stderr, empty_err)
+        self.assertEqual(snap_chain(f4), before_f4)
+
+        # 5. Empty findings cannot confirm a lower-round APPROVE after a higher-round review on the PR.
+        f5 = self.world('-r4-zero-lower-round')
+        self.assertEqual(self.record_review_round(f5, 4, '--verdict', 'CHANGES').returncode, 0)
+        commit_file(f5, 'fix.py', 'Y = 2\n', 'fix')
+        self.assertEqual(self.record_review_round(f5, 2, '--verdict', 'APPROVE').returncode, 0)
+        before_f5 = snap_chain(f5)
+        proc_low = self.record_arbiter(f5, 4, [])
+        self.assertEqual(proc_low.returncode, 2, proc_low.stdout + proc_low.stderr)
+        self.assertEqual(proc_low.stderr, empty_err)
+        self.assertEqual(snap_chain(f5), before_f5)
+
     def test_review_pin_later_changes_on_head_blocks_earlier_approve_after_base_rewind(self) -> None:
         # Approve H at base A, then record CHANGES on H at base B, then rewind base back to A:
         # the newer CHANGES on HEAD must still block both gate check and gate merge.
