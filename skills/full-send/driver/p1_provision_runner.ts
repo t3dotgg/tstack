@@ -983,11 +983,7 @@ export async function evaluate_case(_layer: string, input: ProvisioningCase): Pr
             writeFileSync(join(baseCheckoutDir, "untracked-dirty.txt"), "dirty\n", "utf8");
           }
         } else if (step === "remove") {
-          try {
-            removeProvisionedBaseCheckout(fx.runDir);
-          } catch {
-            // ignore
-          }
+          removeProvisionedBaseCheckout(fx.runDir);
         }
       }
 
