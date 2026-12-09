@@ -2,6 +2,7 @@ import { formatDecisionMadeForYou } from "./arbiter.ts";
 import {
   type ArbiterRulingRecord,
   type CiCheckRunRecord,
+  type CorrectionLoopRecord,
   type GradeRunRecord,
   type IntegrityRunRecord,
   type KeyStageRecord,
@@ -94,6 +95,7 @@ export interface JournalRunReport {
     readonly pr?: PullRequestRecord;
     readonly ciChecks: ReadonlyArray<CiCheckRunRecord>;
     readonly merge?: MergeRecord;
+    readonly correctionLoop?: CorrectionLoopRecord;
   };
   readonly decisionsMadeForYou: ReadonlyArray<ReportDecisionItem>;
   readonly scopeNote: typeof OWNER_DECISION_SCOPE_NOTE;
@@ -191,6 +193,7 @@ export function buildRunReportFromState(
       ...(state.pr ? { pr: state.pr } : {}),
       ciChecks: [...state.ciChecks],
       ...(state.merge ? { merge: state.merge } : {}),
+      ...(state.correctionLoop ? { correctionLoop: state.correctionLoop } : {}),
     },
     decisionsMadeForYou: state.decisionsMade.map(toReportDecisionItem),
     scopeNote: OWNER_DECISION_SCOPE_NOTE,
@@ -353,6 +356,45 @@ export function formatRunReportMarkdown(report: JournalRunReport): string {
         ? `- **Merge:** MERGED externally (observed on GitHub, not dispatched via \`gate merge\`) (\`${report.stages.merge.mergeCommitSha}\`)`
         : `- **Merge:** MERGED via \`gate merge --method ${report.stages.merge.method}\` (\`${report.stages.merge.mergeCommitSha}\`)`,
     );
+  }
+  if (report.stages.correctionLoop) {
+    const cl = report.stages.correctionLoop;
+    const prUrls = cl.results
+      .flatMap((r) => [r.pr_url, r.bstack_pr_url])
+      .filter((u): u is string => Boolean(u));
+    lines.push(
+      `- **Correction Loop:** ${cl.status} (candidates=${cl.candidates.length}, scanned_prior_runs=${cl.scannedPriorRuns}${prUrls.length > 0 ? `, prs=${prUrls.join(", ")}` : ""}${cl.error ? `, error=${cl.error}` : ""})`,
+    );
+  }
+
+  if (report.stages.correctionLoop && report.stages.correctionLoop.candidates.length > 0) {
+    const cl = report.stages.correctionLoop;
+    lines.push("", "## Correction Loop", "");
+    if (cl.summary) {
+      lines.push(cl.summary, "");
+    }
+    if (cl.error) {
+      lines.push(`- **Error:** ${cl.error}`);
+    }
+    for (const c of cl.candidates) {
+      const result = cl.results.find((r) => r.candidate_key === c.key);
+      const prParts = [
+        result?.pr_url ? `project PR: ${result.pr_url}` : undefined,
+        result?.bstack_pr_url ? `b-stack PR: ${result.bstack_pr_url}` : undefined,
+      ].filter(Boolean);
+      const outcomeText = result
+        ? ` -> \`${result.action}\` (scope: \`${result.scope}\`${result.rule_id ? `, rule: \`${result.rule_id}\`` : ""}${prParts.length > 0 ? `, ${prParts.join(", ")}` : ""}): ${result.reason}`
+        : "";
+      lines.push(
+        `- \`${c.key}\` (${c.trigger}, count=${c.count}, runs=${c.runIds.join(", ")})${outcomeText}`,
+      );
+    }
+    if (cl.dedupedKeys.length > 0) {
+      lines.push(`- **Deduped against prior runs:** ${cl.dedupedKeys.map((k) => `\`${k}\``).join(", ")}`);
+    }
+    if (cl.cappedKeys.length > 0) {
+      lines.push(`- **Deferred by per-run cap:** ${cl.cappedKeys.map((k) => `\`${k}\``).join(", ")}`);
+    }
   }
 
   lines.push("", "## Decisions made for you", "");

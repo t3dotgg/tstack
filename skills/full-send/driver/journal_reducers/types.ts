@@ -20,6 +20,7 @@ import {
   type BuildRecord,
   type CheckerRunRecord,
   type CiCheckRunRecord,
+  type CorrectionLoopRecord,
   type DowngradedFindingRecord,
   type EffectiveGradePlanRecord,
   type FiledIssueSummary,
@@ -146,6 +147,7 @@ export interface ReducerContext {
   merge?: MergeRecord;
   mergeProgress?: MergeProgressRecord;
   mergeBaseUpdateCount: number;
+  correctionLoop?: CorrectionLoopRecord;
   reportEmitted?: ReportEmittedRecord;
   stopped?: StageStopRecord;
   runStopped?: RunStoppedRecord;
@@ -338,6 +340,7 @@ export function finalizeReducerContext(
     ...(ctx.merge ? { merge: ctx.merge } : {}),
     ...(ctx.mergeProgress ? { mergeProgress: ctx.mergeProgress } : {}),
     ...(ctx.mergeBaseUpdateCount > 0 ? { mergeBaseUpdateCount: ctx.mergeBaseUpdateCount } : {}),
+    ...(ctx.correctionLoop ? { correctionLoop: ctx.correctionLoop } : {}),
     ...(ctx.reportEmitted ? { reportEmitted: ctx.reportEmitted } : {}),
     ...(ctx.stopped ? { stopped: ctx.stopped } : {}),
     ...(ctx.runStopped ? { runStopped: ctx.runStopped } : {}),

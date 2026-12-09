@@ -7,6 +7,7 @@
 import type { JournalEntry, JournalEventType, ReplayedRunState } from "../journal_events.ts";
 import { CHECKER_REDUCERS } from "./checkers.ts";
 import { CORE_REDUCERS } from "./core.ts";
+import { CORRECTION_REDUCERS } from "./correction.ts";
 import { HARNESS_REDUCERS } from "./harness.ts";
 import { KEY_AND_CHECK_REDUCERS } from "./key.ts";
 import { PR_MERGE_REDUCERS } from "./pr_merge.ts";
@@ -26,6 +27,7 @@ export const JOURNAL_REDUCERS: EventReducerTable<JournalEventType> = {
   ...KEY_AND_CHECK_REDUCERS,
   ...REVIEW_AND_ARBITER_REDUCERS,
   ...PR_MERGE_REDUCERS,
+  ...CORRECTION_REDUCERS,
   ...SPLIT_REDUCERS,
   ...HARNESS_REDUCERS,
   ...ROUTING_REDUCERS,
