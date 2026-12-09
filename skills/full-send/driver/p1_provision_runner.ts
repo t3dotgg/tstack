@@ -433,7 +433,9 @@ export async function evaluate_case(_layer: string, input: ProvisioningCase): Pr
   if (op === "keytool") {
     const gradeMode = input.gradeMode ?? "old-code-grade";
     const baseCwd = input.baseCwd === undefined ? "/run/base-checkout" : input.baseCwd;
+    const sha = "a".repeat(40);
     let capturedCmd: ReadonlyArray<string> = [];
+    let invocations = 0;
     const grader = new KeytoolGrader({
       mode: gradeMode,
       runnerCommand: "node shim.mjs",
@@ -441,30 +443,37 @@ export async function evaluate_case(_layer: string, input: ProvisioningCase): Pr
       inputsPath: "/tmp/inputs.json",
       ...(baseCwd !== null ? { baseCwd } : {}),
       runCommand: (cmd) => {
+        invocations += 1;
         capturedCmd = cmd;
-        return { exitCode: 0, stdout: "{}", stderr: "" };
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            accepted: true,
+            commit_sha: sha,
+            inputs_sha256: "c".repeat(64),
+          }),
+          stderr: "",
+        };
       },
     });
-    const sha = "a".repeat(40);
-    try {
-      await grader.grade({
-        runId: "fs-keytool-test",
-        repoRoot: "/tmp/repo",
-        baseCommitSha: sha,
-        headCommitSha: sha,
-        requestSha256: "b".repeat(64),
-        oracles:
-          gradeMode === "oracle-grade"
-            ? [
-                { id: "a", family: "famA", provider: "p1", model: "m1", oracleSha256: "0".repeat(64), runnerCommand: ["python3", "a.py"] },
-                { id: "b", family: "famB", provider: "p2", model: "m2", oracleSha256: "1".repeat(64), runnerCommand: ["python3", "b.py"] },
-              ]
-            : [],
-        trackedFiles: [],
-        attempt: 1,
-      });
-    } catch {
-      // Ignore post-capture parse errors.
+    await grader.grade({
+      runId: "fs-keytool-test",
+      repoRoot: "/tmp/repo",
+      baseCommitSha: sha,
+      headCommitSha: sha,
+      requestSha256: "b".repeat(64),
+      oracles:
+        gradeMode === "oracle-grade"
+          ? [
+              { id: "a", family: "famA", provider: "p1", model: "m1", oracleSha256: "0".repeat(64), runnerCommand: ["python3", "a.py"] },
+              { id: "b", family: "famB", provider: "p2", model: "m2", oracleSha256: "1".repeat(64), runnerCommand: ["python3", "b.py"] },
+            ]
+          : [],
+      trackedFiles: [],
+      attempt: 1,
+    });
+    if (invocations !== 1) {
+      throw new Error(`Expected KeytoolGrader runCommand to be invoked exactly once, got ${invocations}.`);
     }
     let occurrences = 0;
     let forwardedBaseCwd: string | null = null;
