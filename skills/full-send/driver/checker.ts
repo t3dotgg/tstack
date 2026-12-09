@@ -566,6 +566,8 @@ function appendNextCheckerJournal<T extends CheckerJournalEvent>(
   });
 }
 
+const TRANSIENT_T3_ERROR = /^MCP HTTP 5\d\d /u;
+
 function lookupExistingChecker(journalPath: string, clientRequestId: string): CheckerRunRecord | undefined {
   return replayJournalIfPresent(journalPath)?.checkers[clientRequestId];
 }
@@ -5562,6 +5564,14 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
         threadId: existingAttempt1.threadId ?? "",
         capMs: existingAttempt1.capLimitMs ?? (params.noProgressTimeoutMs ?? lock.checkerCaps.noProgressTimeoutMs),
         elapsedMs: existingAttempt1.capElapsedMs ?? 0,
+      };
+    } else if (existingAttempt1?.status === "failed" && TRANSIENT_T3_ERROR.test(existingAttempt1.error ?? "")) {
+      // T3 was briefly unavailable (e.g. restarting): the attempt never ran to an answer, so retry on a fresh thread.
+      firstFailure = {
+        kind: "no_output",
+        threadId: existingAttempt1.threadId ?? "",
+        error: existingAttempt1.error ?? "",
+        lastAssistantMessage: existingAttempt1.lastAssistantMessage,
       };
     } else if (existingAttempt1?.status === "no_output") {
       assertCheckerRecordMatches(
