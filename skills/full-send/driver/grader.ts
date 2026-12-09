@@ -784,6 +784,8 @@ export async function runSubprocessWithTimeout(params: {
   readonly timeoutMs?: number;
   readonly killGraceMs?: number;
   readonly signal?: AbortSignal;
+  /** Called with the child's process-group id (its pid) right after spawn, so callers can reap leftover descendants. */
+  readonly onSpawn?: (processGroupId: number) => void;
 }): Promise<SubprocessTimeoutResult> {
   const timeoutMs = params.timeoutMs ?? 30_000;
   const killGraceMs = params.killGraceMs ?? 1_500;
@@ -829,6 +831,9 @@ export async function runSubprocessWithTimeout(params: {
         stderr: "",
       });
       return;
+    }
+    if (useProcessGroup && typeof child.pid === "number" && child.pid > 0) {
+      params.onSpawn?.(child.pid);
     }
 
     const signalTree = (sig: NodeJS.Signals): void => {
@@ -973,6 +978,7 @@ export async function runJsonProtocolCommand(params: {
   readonly timeoutMs?: number;
   readonly label?: string;
   readonly signal?: AbortSignal;
+  readonly onSpawn?: (processGroupId: number) => void;
 }): Promise<JsonProtocolCheckResult> {
   const label = params.label ?? "runner";
   if (params.argv.length === 0) {
@@ -996,6 +1002,7 @@ export async function runJsonProtocolCommand(params: {
     env: params.env,
     timeoutMs,
     signal: params.signal,
+    onSpawn: params.onSpawn,
   });
   if (!sub.spawned) {
     return {
@@ -1364,6 +1371,7 @@ export async function provisionTypeScriptStarter(params: {
   readonly runDir: string;
   readonly kept?: boolean;
   readonly timeoutMs?: number;
+  readonly onSpawn?: (processGroupId: number) => void;
 }): Promise<ProvisionTypeScriptStarterResult> {
   const callerEnv: Record<string, string | undefined> = params.env ? { ...params.env } : {};
   if (
@@ -1396,6 +1404,7 @@ export async function provisionTypeScriptStarter(params: {
     env: installEnv,
     timeoutMs,
     killGraceMs: PROVISION_KILL_GRACE_MS,
+    onSpawn: params.onSpawn,
   });
 
   if (!inst.spawned || inst.timedOut || inst.exitCode !== 0) {
@@ -1438,6 +1447,7 @@ export async function provisionTypeScriptStarter(params: {
       env: installEnv,
       timeoutMs,
       killGraceMs: PROVISION_KILL_GRACE_MS,
+      onSpawn: params.onSpawn,
     });
     const nodePath = nodeProc.stdout.trim();
     if (!nodeProc.spawned || nodeProc.timedOut || nodeProc.exitCode !== 0 || !nodePath) {
@@ -1881,6 +1891,8 @@ export async function verifyRunnerShimOnCommit(params: {
   readonly label?: string;
   readonly forbiddenEntryExtensions?: ReadonlyArray<string>;
   readonly signal?: AbortSignal;
+  /** Receives the process-group id of every subprocess it starts (provisioning and the timed runner). */
+  readonly onSpawn?: (processGroupId: number) => void;
 }): Promise<VerifyRunnerShimResult> {
   const label = params.label ?? "candidate runner shim";
   const staticCheck = validateRunnerShimStatic({
@@ -1907,6 +1919,7 @@ export async function verifyRunnerShimOnCommit(params: {
       timeoutMs: params.timeoutMs,
       label: `${label} (${validated.entry})`,
       signal: params.signal,
+      onSpawn: params.onSpawn,
     });
     return res.ok ? res : { ok: false, kind: "runner", reason: res.reason };
   }
@@ -1922,6 +1935,7 @@ export async function verifyRunnerShimOnCommit(params: {
       runDir: params.runDir ?? dirname(params.workRoot),
       kept: false,
       timeoutMs: params.provisionTimeoutMs,
+      onSpawn: params.onSpawn,
     });
     if (!prov.ok) {
       return prov;
@@ -1934,6 +1948,7 @@ export async function verifyRunnerShimOnCommit(params: {
       timeoutMs: params.timeoutMs,
       label: `${label} (${validated.entry})`,
       signal: params.signal,
+      onSpawn: params.onSpawn,
     });
     return res.ok ? res : { ok: false, kind: "runner", reason: res.reason };
   } finally {
@@ -1987,6 +2002,47 @@ if lines:
 
 const FIXTURE_FEEDBACK_DEADLINE_MS = 120_000;
 
+function isProcessGroupAlive(pgid: number): boolean {
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+function signalProcessGroup(pgid: number, sig: NodeJS.Signals): void {
+  try {
+    process.kill(-pgid, sig);
+  } catch {
+    // The group may already be empty.
+  }
+}
+
+/**
+ * Terminates whatever is still running in the given process groups (including groups whose leader already
+ * exited): SIGTERM, up to `graceMs` for it to exit, then SIGKILL, and waits until every group is empty
+ * (bounded by `graceMs` again after SIGKILL). Safe to call concurrently and repeatedly.
+ */
+async function terminateProcessGroups(groups: ReadonlySet<number>, graceMs = 1_500): Promise<void> {
+  if (process.platform === "win32") return;
+  const alive = (): number[] => [...groups].filter((pgid) => isProcessGroupAlive(pgid));
+  const waitUntilEmpty = async (untilMs: number): Promise<boolean> => {
+    while (alive().length > 0) {
+      if (Date.now() >= untilMs) return false;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    return true;
+  };
+  let remaining = alive();
+  if (remaining.length === 0) return;
+  for (const pgid of remaining) signalProcessGroup(pgid, "SIGTERM");
+  if (await waitUntilEmpty(Date.now() + graceMs)) return;
+  remaining = alive();
+  for (const pgid of remaining) signalProcessGroup(pgid, "SIGKILL");
+  await waitUntilEmpty(Date.now() + graceMs);
+}
+
 function splitShellWords(command: string): ReadonlyArray<string> | undefined {
   if (!/['"\\#]/u.test(command)) {
     const words = command.trim().split(/\s+/u).filter(Boolean);
@@ -2033,6 +2089,12 @@ export async function describePublicFixtureMismatches(params: {
     return undefined;
   }
   const abortController = new AbortController();
+  // Every subprocess the probe starts leads its own process group. A leader can exit (or be killed) while
+  // descendants it started keep running in its group, so settlement reaps the groups, not just the leaders.
+  const processGroups = new Set<number>();
+  const trackGroup = (pgid: number): void => {
+    processGroups.add(pgid);
+  };
   const probe = async (): Promise<string | undefined> => {
     const oracleArgvs = params.oracles.map((o) => (o.rawCommand ? splitShellWords(o.rawCommand) : o.runnerCommand));
     if (oracleArgvs.some((argv) => !argv || argv.length === 0)) return undefined;
@@ -2044,6 +2106,7 @@ export async function describePublicFixtureMismatches(params: {
         timeoutMs: params.timeoutMs,
         label: "oracle",
         signal: abortController.signal,
+        onSpawn: trackGroup,
       }).catch((err) => {
         abortController.abort();
         throw err;
@@ -2060,6 +2123,7 @@ export async function describePublicFixtureMismatches(params: {
       timeoutMs: params.timeoutMs,
       label: "your runner",
       signal: abortController.signal,
+      onSpawn: trackGroup,
     }).catch((err) => {
       abortController.abort();
       throw err;
@@ -2089,15 +2153,20 @@ export async function describePublicFixtureMismatches(params: {
       }),
       timeoutMs: params.timeoutMs ?? 30_000,
       signal: abortController.signal,
+      onSpawn: trackGroup,
     });
     if (!rendered.spawned || rendered.timedOut || rendered.exitCode !== 0) return undefined;
     return rendered.stdout.trim() || undefined;
   };
   const probePromise = probe().catch(() => undefined);
-  const settled = probePromise.then(() => undefined);
+  // Resolves only once every leader has exited and every tracked process group is empty.
+  const settled = probePromise.then(() => terminateProcessGroups(processGroups));
   params.onSettlement?.({
     settled,
-    abort: () => abortController.abort(),
+    abort: () => {
+      abortController.abort();
+      void terminateProcessGroups(processGroups);
+    },
   });
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<undefined>((resolveDeadline) => {
