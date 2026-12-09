@@ -216,6 +216,10 @@ export const DEFAULT_FAKE_CAPABILITIES: OrchestratorCapabilities = {
           id: "gpt-6.2-sol",
           options: [{ id: "reasoningEffort", values: ["low", "medium", "high", "xhigh", "max"], default: "low" }],
         },
+        {
+          id: "gpt-6.1-sol",
+          options: [{ id: "reasoningEffort", values: ["low", "medium", "high", "xhigh", "max", "ultra"], default: "low" }],
+        },
       ],
       constraints: [],
     },

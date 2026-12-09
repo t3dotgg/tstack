@@ -23,7 +23,7 @@ type FakeT3Args = Parameters<NonNullable<NonNullable<Parameters<typeof startFake
 type InitRunResult = ReturnType<PipelineScenario["initRun"]>;
 type GateRecordCtx = Parameters<NonNullable<PipelineOptions["gateRecorder"]>["recordAll"]>[0];
 
-const LEGACY_MODEL = { provider: "codex", model: "gpt-6.2-sol", options: [{ id: "reasoningEffort", value: "high" }] } as const;
+const LEGACY_MODEL = { provider: "codex", model: "gpt-6.1-sol", options: [{ id: "reasoningEffort", value: "high" }] } as const;
 const ALL_GATE_STAGES = ["proof", "answer-key", "sweep", "integrity", "review"] as const;
 
 // Independent literal fixture copied verbatim from b-stack/skills/test-integrity/SKILL.md (not read from brief.ts).
@@ -177,7 +177,7 @@ function seedCompletedIntegrityChecker(
     ...(opts.threadId ? { threadId: opts.threadId } : {}),
     modelSelection: LEGACY_MODEL,
     provider: "codex",
-    model: "gpt-6.2-sol",
+    model: "gpt-6.1-sol",
     output: opts.output,
   });
   appendEntry(init, "checker_cleaned_up", "checker", `${opts.clientRequestId}:cleaned_up`, common);
@@ -328,7 +328,7 @@ describe("Integrity judge KEEP content-hash caching & legacy resume (Item 13)", 
           { flagId: "T-1234abcd", ruling: "KEEP", category: "test-coverage", reason: "Legacy genuine KEEP." },
           { flagId: "T-9999eeee", ruling: "KEEP", category: "flake", originalRuling: "REPLACE", downgradedToNit: true, contentHash: "hash-dg-v1", reason: "Downgraded nit." },
         ],
-        judgeModel: "gpt-6.2-sol",
+        judgeModel: "gpt-6.1-sol",
       });
 
       const dgEnumsSeen: string[][] = [];
@@ -415,7 +415,7 @@ describe("Integrity judge KEEP content-hash caching & legacy resume (Item 13)", 
         status: "passed",
         flags: ["T-aaaaaaaa"],
         rulings: [{ flagId: "T-aaaaaaaa", ruling: "KEEP", category: "test-coverage", contentHash: "hash-a-v1", reason: "Earlier KEEP." }],
-        judgeModel: "gpt-6.2-sol",
+        judgeModel: "gpt-6.1-sol",
       });
       seedCompletedIntegrityChecker(init, {
         baseSha: s.baseSha,
@@ -645,7 +645,7 @@ describe("Integrity judge hunk evidence, verbatim R1-R8 rubric, and cap-retry re
         clientRequestId: cidBase,
         modelSelection: LEGACY_MODEL,
         provider: "codex",
-        model: "gpt-6.2-sol",
+        model: "gpt-6.1-sol",
         error: "attempt 1 produced no output",
       });
       seedCompletedIntegrityChecker(init, {

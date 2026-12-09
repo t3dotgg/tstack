@@ -19,10 +19,10 @@
     },
     "key_writer_a": {
       "provider": "codex",
-      "model": "gpt-6.2-sol",
+      "model": "gpt-6.1-sol",
       "family": "openai",
       "options": [
-        { "id": "reasoningEffort", "value": "high" }
+        { "id": "reasoningEffort", "value": "medium" }
       ],
       "timeoutMs": 300000,
       "maxRounds": 1,
@@ -43,7 +43,7 @@
     },
     "integrity_judge": {
       "provider": "codex",
-      "model": "gpt-6.2-sol",
+      "model": "gpt-6.1-sol",
       "family": "openai",
       "options": [
         { "id": "reasoningEffort", "value": "high" }
@@ -55,7 +55,7 @@
     },
     "reviewer": {
       "provider": "codex",
-      "model": "gpt-6.2-sol",
+      "model": "gpt-6.1-sol",
       "family": "openai",
       "options": [
         { "id": "reasoningEffort", "value": "high" }

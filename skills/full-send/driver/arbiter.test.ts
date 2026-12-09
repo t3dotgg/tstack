@@ -85,7 +85,7 @@ describe("third-family arbiter rulings and settled dismissal carry-forward", () 
         expect(h.counts.reviewer).toBe(2);
         expect(h.counts.arbiter).toBe(1);
         expect(builderReplyCalls).toBe(1);
-        expect(h.launched.map((m) => m.model)).toEqual(["gpt-6.2-sol", "claude-fable-5-2", "gpt-6.2-sol"]);
+        expect(h.launched.map((m) => m.model)).toEqual(["gpt-6.1-sol", "claude-fable-5-2", "gpt-6.1-sol"]);
 
         // Arbiter brief: verbatim request prefix + dispute reason strictly under Builder's claims heading.
         const expectedKey = computeFindingKey(makeFinding({ id: "B1" }));
