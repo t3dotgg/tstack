@@ -295,6 +295,7 @@ describe("L2 locked merge path", () => {
           return { exitCode: 0, stdout: JSON.stringify({ ok: true, checks: [] }), stderr: "" };
         },
         httpRequest: async (url, init) => {
+          expect(init.method).toBe("PUT");
           events.push(`put:${url}`);
           putUrl = url;
           putBody = init.body ?? "";
@@ -561,7 +562,11 @@ sys.exit(1)
       const parsedUnknown = JSON.parse(checkUnknown.stdout.toString("utf8")) as {
         checks: Array<{ name: string; status: string; detail: string }>;
       };
-      expect(parsedUnknown.checks.find((c) => c.name === "merge_state")?.detail).toContain("mergeable is UNKNOWN");
+      expect(parsedUnknown.checks.find((c) => c.name === "merge_state")).toEqual({
+        name: "merge_state",
+        status: "FAIL",
+        detail: "mergeStateStatus BLOCKED: mergeable is UNKNOWN (expected MERGEABLE)",
+      });
     });
   });
 });
