@@ -30,6 +30,7 @@ import type {
 } from "../pipeline.ts";
 import type { DriverOptions } from "../driver.ts";
 import type { fetchOriginBaseBranch, MergeMethod, MergeRunner, PrClient, PullRequestInfo } from "../pr.ts";
+import type { CorrectionRunner } from "./correction.ts";
 import type { PreflightResult } from "../preflight.ts";
 import type { ReviewerFinding } from "../schemas.ts";
 import type { McpToolCaller } from "../t3.ts";
@@ -102,6 +103,7 @@ export interface PipelineContext {
   readonly sweepRunner: SweepRunner;
   readonly integrityScanner: IntegrityScanner;
   readonly effectiveGateRecorder?: GateRecorder;
+  readonly correctionRunner?: CorrectionRunner;
   readonly fetchBase: typeof fetchOriginBaseBranch;
   readonly cliLockPath: string;
   readonly driverOpts: DriverOptions;
