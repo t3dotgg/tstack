@@ -761,21 +761,38 @@ function parseResolvedRouteValue(raw: unknown): ResolvedRouteValue | undefined {
 
 function parseRoleAssignmentV2(slot: SlotName, raw: unknown): RoleLockConfigV2 | undefined {
   if (!isRecord(raw)) return undefined;
-  const provider = readTrimmed(raw.provider) ?? readTrimmed(raw.providerInstanceId);
-  const model = readTrimmed(raw.model);
-  const canonicalModel = readTrimmed(raw.canonicalModel) ?? (provider && model ? `${provider}/${model}` : undefined);
-  const family = readTrimmed(raw.family);
-  const resolvedRoute = parseResolvedRouteValue(raw.resolvedRoute);
+  const candidate = isRecord(raw.candidate) ? raw.candidate : undefined;
+  const provider =
+    readTrimmed(raw.provider) ??
+    readTrimmed(raw.providerInstanceId) ??
+    readTrimmed(candidate?.providerInstanceId) ??
+    readTrimmed(candidate?.provider);
+  const model = readTrimmed(raw.model) ?? readTrimmed(candidate?.model);
+  const canonicalModel =
+    readTrimmed(raw.canonicalModel) ??
+    readTrimmed(candidate?.canonicalModel) ??
+    (provider && model ? `${provider}/${model}` : undefined);
+  const family = readTrimmed(raw.family) ?? readTrimmed(candidate?.family);
+  const resolvedRoute =
+    parseResolvedRouteValue(raw.resolvedRoute) ??
+    (candidate !== undefined ? parseResolvedRouteValue(candidate) : undefined);
   if (!provider || !model || !canonicalModel || !family || resolvedRoute === undefined) return undefined;
 
   const options: Array<{ readonly id: string; readonly value: string | boolean }> = [];
-  if (Array.isArray(raw.options)) {
-    for (const opt of raw.options) {
+  const rawOptions = raw.options ?? candidate?.options;
+  if (Array.isArray(rawOptions)) {
+    for (const opt of rawOptions) {
       if (isRecord(opt)) {
         const id = readTrimmed(opt.id);
         if (id && (typeof opt.value === "string" || typeof opt.value === "boolean")) {
           options.push({ id, value: opt.value });
         }
+      }
+    }
+  } else if (isRecord(rawOptions)) {
+    for (const [id, value] of Object.entries(rawOptions)) {
+      if (id.trim().length > 0 && (typeof value === "string" || typeof value === "boolean")) {
+        options.push({ id: id.trim(), value });
       }
     }
   }
@@ -818,17 +835,28 @@ export function parseResolveModelsReply(raw: unknown): T3ResolveModelsReply {
   const rawStatus = readTrimmed(raw.status);
   const rawErrorCode = readTrimmed(raw.errorCode) ?? readTrimmed(raw.code);
   const explicitOk = readBool(raw.ok);
-  const rawAssignments = isRecord(raw.assignments)
-    ? raw.assignments
-    : isRecord(raw.roles)
-      ? raw.roles
-      : {};
   const assignments: Partial<Record<SlotName, RoleLockConfigV2>> = {};
-  for (const [k, v] of Object.entries(rawAssignments)) {
-    if (!VALID_SLOT_SET.has(k)) continue;
-    const slot = k as SlotName;
-    const parsed = parseRoleAssignmentV2(slot, v);
-    if (parsed) assignments[slot] = parsed;
+  if (Array.isArray(raw.assignments)) {
+    for (const item of raw.assignments) {
+      if (!isRecord(item)) continue;
+      const slotName = readTrimmed(item.slot);
+      if (!slotName || !VALID_SLOT_SET.has(slotName)) continue;
+      const slot = slotName as SlotName;
+      const parsed = parseRoleAssignmentV2(slot, item);
+      if (parsed) assignments[slot] = parsed;
+    }
+  } else {
+    const rawAssignments = isRecord(raw.assignments)
+      ? raw.assignments
+      : isRecord(raw.roles)
+        ? raw.roles
+        : {};
+    for (const [k, v] of Object.entries(rawAssignments)) {
+      if (!VALID_SLOT_SET.has(k)) continue;
+      const slot = k as SlotName;
+      const parsed = parseRoleAssignmentV2(slot, v);
+      if (parsed) assignments[slot] = parsed;
+    }
   }
   const rawCaps = isRecord(raw.checkerCaps) ? raw.checkerCaps : {};
   const checkerCaps: CheckerCapsConfig = {
