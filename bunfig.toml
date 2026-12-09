@@ -1,0 +1,4 @@
+[test]
+# Driver tests must not inherit the caller's full-send settings (scripts/fullsend exports
+# FULLSEND_DIFFERENTIAL_HARNESS=1, and proof commands run under the driver's environment).
+preload = ["./skills/full-send/driver/test_helpers/hermetic_env.ts"]
