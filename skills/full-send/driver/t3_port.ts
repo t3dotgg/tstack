@@ -13,8 +13,9 @@ import {
   DEFAULT_SOFT_CAP_RATIO,
   GRAPH_SLOTS,
   SLOT_SPECS,
-  type SlotEvalRequirement,
+  type SlotAccess,
   type SlotName,
+  type SlotUsageWeight,
 } from "./graph.ts";
 import type { CheckerCapsConfig, ResolvedRouteValue, RoleLockConfigV2 } from "./lock.ts";
 import type {
@@ -209,33 +210,45 @@ export type RouteErrorClass =
   | "served_model_uncataloged"
   | "auth_error";
 
-export interface T3ResolveSlotRequest {
-  readonly slot: SlotName;
-  readonly requiresEvals: ReadonlyArray<SlotEvalRequirement>;
+export interface T3ModelRoutingRouteId {
+  readonly environmentId: string;
+  readonly providerInstanceId: string;
+  readonly model: string;
+  readonly accountPoolId: string;
+}
+
+export interface T3ModelRoutingCandidateRef extends T3ModelRoutingRouteId {
+  readonly driverKind: string;
+  readonly canonicalModel: string;
+  readonly options: Readonly<Record<string, string | boolean>>;
 }
 
 export interface T3ResolveModelsPin {
-  readonly provider?: string;
-  readonly model?: string;
-  readonly canonicalModel?: string;
-  readonly family?: string;
-  readonly resolvedRoute?: ResolvedRouteValue;
-  readonly pinReason?: string;
+  readonly state: "finished" | "in_flight";
+  readonly candidate: T3ModelRoutingCandidateRef;
+  readonly family: string;
+}
+
+export interface T3ResolveSlotRequest {
+  readonly slot: SlotName;
+  readonly access: SlotAccess;
+  readonly structuredOutput: boolean;
+  readonly weight: SlotUsageWeight;
+  readonly requiresEvals: ReadonlyArray<string>;
+  readonly preferredRoute?: T3ModelRoutingRouteId;
+  readonly pinned?: T3ResolveModelsPin;
+}
+
+export interface T3ResolveConstraint {
+  readonly slots: readonly [SlotName, SlotName];
+  readonly kind: "different_family" | "same_family";
 }
 
 export interface T3ResolveModelsRequest {
-  readonly mode: "initial" | "resolve_remaining";
-  readonly snapshotId?: string;
-  readonly slots?: ReadonlyArray<T3ResolveSlotRequest>;
-  readonly distinctFamilyEdges?: ReadonlyArray<{
-    readonly left: SlotName;
-    readonly right: SlotName;
-    readonly scope: "history";
-  }>;
-  readonly pinned?: Readonly<Partial<Record<SlotName, T3ResolveModelsPin>>>;
-  readonly historicalFamilies?: Readonly<Partial<Record<SlotName, ReadonlyArray<string>>>>;
-  readonly excludeRoutes?: ReadonlyArray<string>;
-  readonly reason?: string;
+  readonly environmentId?: string;
+  readonly slots: ReadonlyArray<T3ResolveSlotRequest>;
+  readonly constraints?: ReadonlyArray<T3ResolveConstraint>;
+  readonly historicalFamilies?: ReadonlyArray<string>;
 }
 
 export interface T3ResolveModelsReply {
@@ -864,11 +877,18 @@ export function parseResolveModelsReply(raw: unknown): T3ResolveModelsReply {
     wallTimeoutMs: readInt(rawCaps.wallTimeoutMs, 1) ?? DEFAULT_CHECKER_CAPS.wallTimeoutMs,
   };
   const earliestResetAt = readTrimmed(raw.earliestResetAt);
-  const reason = readTrimmed(raw.reason) ?? readTrimmed(raw.error);
+  const rawErrors = Array.isArray(raw.errors)
+    ? raw.errors.filter((e): e is string => typeof e === "string" && e.trim().length > 0).map((e) => e.trim())
+    : [];
+  const reason =
+    readTrimmed(raw.reason) ??
+    readTrimmed(raw.error) ??
+    (rawErrors.length > 0 ? rawErrors.join("; ") : undefined);
   const isQuotaExhausted =
     rawStatus === "quota_exhausted" ||
     rawErrorCode === "quota_exhausted" ||
-    rawErrorCode === "exhausted";
+    rawErrorCode === "exhausted" ||
+    (rawStatus === "infeasible" && earliestResetAt !== undefined);
   const ok =
     explicitOk !== undefined
       ? explicitOk

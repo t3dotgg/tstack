@@ -1482,79 +1482,149 @@ export function startFakeT3Server(opts: FakeT3Options = {}): FakeT3Server {
         }
 
         case "t3_resolve_models": {
+          const acceptedKeys = new Set(["environmentId", "slots", "constraints", "historicalFamilies"]);
+          const unknownKeys = Object.keys(args).filter((k) => !acceptedKeys.has(k));
+          if (unknownKeys.length > 0) {
+            return toolErr(
+              `Invalid parameters for tool 't3_resolve_models': Unknown arguments ${unknownKeys.map((k) => `"${k}"`).join(", ")}. Accepted arguments: environmentId, slots, constraints, historicalFamilies.`,
+            );
+          }
+          if (!Array.isArray(args.slots) || args.slots.length === 0) {
+            return toolErr("Invalid parameters for tool 't3_resolve_models': 'slots' must be a non-empty array.");
+          }
+          for (const rawSlot of args.slots) {
+            if (typeof rawSlot !== "object" || rawSlot === null || Array.isArray(rawSlot)) {
+              return toolErr("Invalid parameters for tool 't3_resolve_models': each slot entry must be an object.");
+            }
+            const s = rawSlot as Record<string, unknown>;
+            if (
+              typeof s.slot !== "string" ||
+              s.slot.length === 0 ||
+              (s.access !== "read_only" && s.access !== "worktree_write") ||
+              typeof s.structuredOutput !== "boolean" ||
+              (s.weight !== "heavy" && s.weight !== "normal" && s.weight !== "conditional") ||
+              !Array.isArray(s.requiresEvals) ||
+              s.requiresEvals.length === 0 ||
+              s.requiresEvals.some((e) => typeof e !== "string" || e.length === 0)
+            ) {
+              return toolErr(
+                `Invalid parameters for tool 't3_resolve_models': slot '${String(s.slot ?? "")}' must provide slot, access, structuredOutput, weight, and non-empty string[] requiresEvals.`,
+              );
+            }
+            if (s.pinned !== undefined) {
+              const pin = s.pinned as Record<string, unknown>;
+              const cand =
+                typeof pin === "object" && pin !== null && typeof pin.candidate === "object" && pin.candidate !== null
+                  ? (pin.candidate as Record<string, unknown>)
+                  : null;
+              if (
+                !cand ||
+                (pin.state !== "finished" && pin.state !== "in_flight") ||
+                typeof pin.family !== "string" ||
+                pin.family.length === 0 ||
+                typeof cand.environmentId !== "string" ||
+                typeof cand.providerInstanceId !== "string" ||
+                typeof cand.model !== "string" ||
+                typeof cand.accountPoolId !== "string" ||
+                typeof cand.driverKind !== "string" ||
+                typeof cand.canonicalModel !== "string" ||
+                typeof cand.options !== "object" ||
+                cand.options === null ||
+                Array.isArray(cand.options)
+              ) {
+                return toolErr(
+                  `Invalid parameters for tool 't3_resolve_models': slot '${s.slot}' has malformed pinned entry.`,
+                );
+              }
+            }
+          }
+          if (args.constraints !== undefined) {
+            if (
+              !Array.isArray(args.constraints) ||
+              args.constraints.some((c) => {
+                if (typeof c !== "object" || c === null || Array.isArray(c)) return true;
+                const rec = c as Record<string, unknown>;
+                return (
+                  !Array.isArray(rec.slots) ||
+                  rec.slots.length !== 2 ||
+                  typeof rec.slots[0] !== "string" ||
+                  typeof rec.slots[1] !== "string" ||
+                  (rec.kind !== "different_family" && rec.kind !== "same_family")
+                );
+              })
+            ) {
+              return toolErr(
+                "Invalid parameters for tool 't3_resolve_models': 'constraints' must be an array of { slots: [string, string], kind: 'different_family' | 'same_family' }.",
+              );
+            }
+          }
+          if (
+            args.historicalFamilies !== undefined &&
+            (!Array.isArray(args.historicalFamilies) ||
+              args.historicalFamilies.some((f) => typeof f !== "string" || f.length === 0))
+          ) {
+            return toolErr(
+              "Invalid parameters for tool 't3_resolve_models': 'historicalFamilies' must be an array of non-empty strings.",
+            );
+          }
           if (opts.resolveModelsHandler) {
             return ok(structuredClone(opts.resolveModelsHandler(args)));
           }
-          return ok({
-            ok: true,
-            status: "ok",
-            snapshotId: "snap-fake-default",
-            checkerCaps: { noProgressTimeoutMs: 900_000, wallTimeoutMs: 3_600_000 },
-            assignments: {
-              builder: {
-                provider: "antigravity",
-                model: "gemini-4-neon",
-                canonicalModel: "google/gemini-4-neon",
-                family: "google",
-                options: [{ id: "thought_level", value: "high" }],
-                resolvedRoute: "route-builder-0",
-              },
-              fix_builder: {
-                provider: "claudeAgent",
-                model: "claude-opus-5-5",
-                canonicalModel: "anthropic/claude-opus-5-5",
-                family: "anthropic",
-                options: [{ id: "effort", value: "high" }],
-                resolvedRoute: "route-fix-builder-0",
-              },
-              key_writer_a: {
-                provider: "codex",
-                model: "gpt-6.2-sol",
-                canonicalModel: "openai/gpt-6.2-sol",
-                family: "openai",
-                options: [{ id: "reasoningEffort", value: "high" }],
-                resolvedRoute: "route-kwa-0",
-              },
-              key_writer_b: {
-                provider: "antigravity",
-                model: "gemini-4-neon",
-                canonicalModel: "google/gemini-4-neon",
-                family: "google",
-                options: [{ id: "thought_level", value: "high" }],
-                resolvedRoute: "route-kwb-0",
-              },
-              key_arbiter: {
-                provider: "claudeAgent",
-                model: "claude-opus-5-5",
-                canonicalModel: "anthropic/claude-opus-5-5",
-                family: "anthropic",
-                options: [{ id: "effort", value: "high" }],
-                resolvedRoute: "route-karb-0",
-              },
-              integrity_judge: {
-                provider: "codex",
-                model: "gpt-6.2-sol",
-                canonicalModel: "openai/gpt-6.2-sol",
-                family: "openai",
-                options: [{ id: "reasoningEffort", value: "high" }],
-                resolvedRoute: "route-ij-0",
-              },
-              reviewer: {
-                provider: "codex",
-                model: "gpt-6.2-sol",
-                canonicalModel: "openai/gpt-6.2-sol",
-                family: "openai",
-                options: [{ id: "reasoningEffort", value: "high" }],
-                resolvedRoute: "route-rev-0",
-              },
-              review_arbiter: {
-                provider: "xai",
-                model: "grok-4",
-                canonicalModel: "xai/grok-4",
-                family: "xai",
-                resolvedRoute: "route-rarb-0",
-              },
+          const fakeEntry = (
+            slot: string,
+            providerInstanceId: string,
+            model: string,
+            canonicalModel: string,
+            family: string,
+            options: Record<string, string | boolean> = {},
+          ) => ({
+            slot,
+            candidate: {
+              environmentId: "env-fake-local",
+              providerInstanceId,
+              model,
+              accountPoolId: "default",
+              driverKind: providerInstanceId,
+              canonicalModel,
+              options,
             },
+            family,
+            optionsHash: "0000000000000000000000000000000000000000000000000000000000000000",
+            attestation: "attested",
+            healthTier: "healthy",
+            score: 1,
+            pinned: false,
+          });
+          return ok({
+            status: "ok",
+            assignments: [
+              fakeEntry("builder", "claudeAgent", "claude-opus-5-5", "anthropic/claude-opus-5-5", "anthropic", {
+                effort: "high",
+              }),
+              fakeEntry("fix_builder", "claudeAgent", "claude-opus-5-5", "anthropic/claude-opus-5-5", "anthropic", {
+                effort: "high",
+              }),
+              fakeEntry("key_writer_a", "antigravity", "gemini-4-neon", "google/gemini-4-neon", "google", {
+                thought_level: "high",
+              }),
+              fakeEntry("key_writer_b", "codex", "gpt-6.2-sol", "openai/gpt-6.2-sol", "openai", {
+                reasoningEffort: "high",
+              }),
+              fakeEntry("key_arbiter", "claudeAgent", "claude-opus-5-5", "anthropic/claude-opus-5-5", "anthropic", {
+                effort: "high",
+              }),
+              fakeEntry("integrity_judge", "antigravity", "gemini-4-neon", "google/gemini-4-neon", "google", {
+                thought_level: "high",
+              }),
+              fakeEntry("reviewer", "antigravity", "gemini-4-neon", "google/gemini-4-neon", "google", {
+                thought_level: "high",
+              }),
+              fakeEntry("review_arbiter", "codex", "gpt-6.2-sol", "openai/gpt-6.2-sol", "openai", {
+                reasoningEffort: "high",
+              }),
+            ],
+            objective: [3, 0, 0, -1, -50, 0],
+            warnings: [],
           });
         }
 

@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import {  join } from "node:path";
 import {  type FakeT3Server,  startFakeT3Server } from "./fake_t3.ts";
 import { defaultLockPath, loadLockFile, validateLockFile } from "./lock.ts";
+import { runPreflight } from "./preflight.ts";
+import { McpClient } from "./t3.ts";
 
 function cloneDefaultLock(): Record<string, unknown> {
   return JSON.parse(readFileSync(defaultLockPath(), "utf8")) as Record<string, unknown>;
@@ -64,5 +66,43 @@ describe("full-send lock file and preflight", () => {
       ok: false,
       errors: ["Lock file checkerCaps.noProgressTimeoutMs (120000) cannot exceed checkerCaps.wallTimeoutMs (60000)."],
     });
+  });
+
+  test("dynamic preflight resolves v19 array response without snapshotId and fake T3 rejects legacy mode/distinctFamilyEdges", async () => {
+    const client = new McpClient({ mcpUrl: fakeT3.mcpUrl, token: fakeT3.token });
+    await client.initialize();
+    try {
+      const res = await runPreflight({
+        dynamicRouting: true,
+        client,
+        stateDir: tmpDir,
+      });
+      expect(res.ok).toBe(true);
+      expect(res.dynamicResolved).toBe(true);
+      expect(res.lock?.version).toBe(2);
+      if (res.lock?.version === 2) {
+        expect(res.lock.snapshotId).toMatch(/^mr-[0-9a-f]{16}$/u);
+        expect(Object.keys(res.lock.roles).sort()).toEqual([
+          "builder",
+          "fix_builder",
+          "integrity_judge",
+          "key_arbiter",
+          "key_writer_a",
+          "key_writer_b",
+          "review_arbiter",
+          "reviewer",
+        ]);
+      }
+
+      await expect(
+        client.callTool("t3_resolve_models", {
+          mode: "initial",
+          slots: [],
+          distinctFamilyEdges: [],
+        }),
+      ).rejects.toThrow(/Unknown arguments "mode", "distinctFamilyEdges"/u);
+    } finally {
+      await client.close();
+    }
   });
 });

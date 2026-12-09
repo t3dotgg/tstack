@@ -228,7 +228,12 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
       capabilities,
       resolveModelsHandler: (args) => {
         resolveCalls += 1;
-        expect(args.mode).toBe("initial");
+        expect("mode" in args).toBe(false);
+        expect("distinctFamilyEdges" in args).toBe(false);
+        expect(Array.isArray(args.slots)).toBe(true);
+        expect((args.slots as unknown[]).length).toBe(8);
+        expect(Array.isArray(args.constraints)).toBe(true);
+        expect((args.constraints as unknown[]).length).toBe(10);
         return {
           ok: true,
           status: "ok",
@@ -312,7 +317,14 @@ describe("Lock v2 constraint graph and dynamic model routing", () => {
       },
       resolveModelsHandler: (args) => {
         resolveRemainingCount += 1;
-        expect(args.mode).toBe("resolve_remaining");
+        expect("mode" in args).toBe(false);
+        expect("distinctFamilyEdges" in args).toBe(false);
+        expect(Array.isArray(args.slots)).toBe(true);
+        expect(Array.isArray(args.constraints)).toBe(true);
+        const slotList = args.slots as Array<{ slot: string; pinned?: { state: string; family: string } }>;
+        // Reviewer is being replaced (unpinned); unchanged healthy slots carry per-slot in_flight pins.
+        expect(slotList.find((s) => s.slot === "reviewer")?.pinned).toBeUndefined();
+        expect(slotList.find((s) => s.slot === "builder")?.pinned?.state).toBe("in_flight");
         if (resolveRemainingCount === 1) {
           // Reassign reviewer to qwen-3-coder (cat-eps).
           return {
