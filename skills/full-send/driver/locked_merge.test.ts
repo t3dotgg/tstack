@@ -67,6 +67,18 @@ describe("L2 locked merge path", () => {
       expect(isRepoLocked(loaded, "owner/other")).toBe(false);
       expect(loaded.githubApp).toEqual({ appId: "999", installationId: "202", privateKeyPath: keyPath });
 
+      // With only an App ID set, the key path defaults to ~/.config/fullsend/fullsend-gate.private-key.pem.
+      const appOnlyPath = join(dir, "app-only.json");
+      writeFileSync(appOnlyPath, JSON.stringify({ githubApp: { appId: "6129911" } }), "utf8");
+      expect(loadDriverConfig({ FULLSEND_CONFIG_PATH: appOnlyPath, HOME: "/home/someone" }).githubApp).toEqual({
+        appId: "6129911",
+        privateKeyPath: "/home/someone/.config/fullsend/fullsend-gate.private-key.pem",
+      });
+      expect(
+        loadDriverConfig({ FULLSEND_CONFIG_PATH: appOnlyPath, HOME: "/home/someone", FULLSEND_GITHUB_APP_PRIVATE_KEY_PATH: keyPath })
+          .githubApp,
+      ).toEqual({ appId: "6129911", privateKeyPath: keyPath });
+
       // Bad key mode (0644) must refuse.
       const badModeKey = join(dir, "bad-mode.pem");
       writeFileSync(badModeKey, pem, "utf8");
@@ -128,6 +140,38 @@ describe("L2 locked merge path", () => {
       nowMs += 200_000;
       expect(await provider.getInstallationToken()).toBe("ghs_tok_2");
       expect(calls).toHaveLength(2);
+
+      // No installationId configured: the installation is resolved per repo with the App JWT, then reused.
+      const lookupCalls: Array<{ url: string; method: string }> = [];
+      const perRepo = new DriverGitHubAppTokenProvider({
+        app: { appId: "101", privateKeyPath: keyPath },
+        repo: "Owner/LockedRepo",
+        nowMs: () => nowMs,
+        httpRequest: async (url, init) => {
+          lookupCalls.push({ url, method: init.method });
+          if (init.method === "GET") return { status: 200, text: async () => JSON.stringify({ id: 4242 }) };
+          return { status: 201, text: async () => JSON.stringify({ token: "ghs_repo", expires_at: new Date(nowMs + 120_000).toISOString() }) };
+        },
+        refreshMarginMs: 60_000,
+      });
+      expect(await perRepo.getInstallationToken()).toBe("ghs_repo");
+      nowMs += 90_000;
+      expect(await perRepo.getInstallationToken()).toBe("ghs_repo");
+      expect(lookupCalls).toEqual([
+        { url: "https://api.github.com/repos/Owner/LockedRepo/installation", method: "GET" },
+        { url: "https://api.github.com/app/installations/4242/access_tokens", method: "POST" },
+        { url: "https://api.github.com/app/installations/4242/access_tokens", method: "POST" },
+      ]);
+
+      // App not installed on the repo: a classified App-configuration refusal naming the repo.
+      const notInstalled = new DriverGitHubAppTokenProvider({
+        app: { appId: "101", privateKeyPath: keyPath },
+        repo: "Owner/Elsewhere",
+        httpRequest: async () => ({ status: 404, text: async () => JSON.stringify({ message: "Not Found" }) }),
+      });
+      await expect(notInstalled.getInstallationToken()).rejects.toThrow(
+        "GitHub App 101 is not installed on 'Owner/Elsewhere' (GET /repos/Owner/Elsewhere/installation returned 404). Install the App on that repository or set githubApp.installationId.",
+      );
     });
   });
 

@@ -2233,7 +2233,7 @@ function buildPipelineContext(params: {
     const repoForLock = replayState.repoSlug?.trim() || "";
     lockedRepo = repoForLock ? isRepoLocked(driverConfig, repoForLock) : false;
     if (lockedRepo) {
-      appTokenProvider = new DriverGitHubAppTokenProvider({ app: driverConfig.githubApp });
+      appTokenProvider = new DriverGitHubAppTokenProvider({ app: driverConfig.githubApp, repo: repoForLock });
     }
   } catch (err) {
     if (err instanceof DriverConfigError || err instanceof GitHubAppAuthError) {
