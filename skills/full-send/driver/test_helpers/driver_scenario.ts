@@ -362,6 +362,7 @@ export function createDriverCase(opts: {
         ...(omitProjectId ? {} : { projectId: TEST_PROJECT_ID }),
         stateDir,
         ...(omitMcpUrl ? {} : { mcpUrl: fakeT3.mcpUrl }),
+        env: { ...process.env, T3CODE_THREAD_ID: "" },
         ...rest,
       });
     },

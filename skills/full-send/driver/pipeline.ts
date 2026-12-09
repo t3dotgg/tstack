@@ -8,6 +8,14 @@ import { createIsolatedCheckout, reconcileAllPendingCappedCheckers } from "./che
 import { isRecord, omitUndefined, readInt, readNumber, readString, readStringArray, readTrimmed } from "./codec.ts";
 import { DriverConfigError, isRepoLocked, loadDriverConfig } from "./config.ts";
 import { type DriverOptions, openMcpClient } from "./driver.ts";
+import {
+  createRunReporter,
+  formatCrashQuestion,
+  type RunHeartbeatHandle,
+  type RunReportClock,
+  type RunReporter,
+  startRunHeartbeat,
+} from "./run_report.ts";
 import { DriverGitHubAppTokenProvider, GitHubAppAuthError, type GitHubAppTokenProvider } from "./github_app.ts";
 import type { Grader } from "./grader.ts";
 import { GhIssueFiler } from "./issue.ts";
@@ -403,6 +411,12 @@ export interface PipelineOptions extends DriverOptions {
   readonly oracleCrossCheckSeeds?: number;
   /** Blind differential harness against base (harness.ts); unset reads FULLSEND_DIFFERENTIAL_HARNESS=1. */
   readonly differentialHarness?: boolean;
+  readonly reportClock?: RunReportClock;
+  readonly reportTimeoutMs?: number;
+  readonly heartbeatIntervalMs?: number;
+  readonly reportOpenClient?: () => Promise<{ readonly client: McpToolCaller; readonly owned?: McpClient }>;
+  readonly reportSeenReasons?: Set<string>;
+  readonly sendStartedOnProceed?: boolean;
   /** Enable dynamic model routing (Lock v2 via `t3_resolve_models`); unset reads FULLSEND_DYNAMIC_ROUTING=1. */
   readonly dynamicRouting?: boolean;
 }
@@ -2576,8 +2590,51 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       driverOpts, cliLockPath, warnWindowMs, setOwnedClient: (c) => { ownedClient = c; },
     });
 
+    const originThreadId = replay.state.splitParent ? undefined : replay.state.originThreadId;
+    const reporter: RunReporter | undefined = originThreadId
+      ? createRunReporter({
+          driverOpts,
+          stateDir,
+          env,
+          runId,
+          journalPath: runPaths.journalPath,
+          clock: opts.reportClock,
+          timeoutMs: opts.reportTimeoutMs,
+          seenReasons: opts.reportSeenReasons,
+          openClient: opts.reportOpenClient,
+        })
+      : undefined;
+
+    if (reporter && originThreadId && opts.sendStartedOnProceed) {
+      await reporter.report({ status: "started", runId, originThreadId }, replay.state.currentStage);
+    }
+
     writeWorkerMeta(runPaths.workerMetaPath, { pid: process.pid, startedAt: new Date().toISOString() });
     ctx.append("worker_started", replay.state.currentStage, `${runId}:worker:${process.pid}`, { pid: process.pid });
+
+    const heartbeat: RunHeartbeatHandle | undefined =
+      reporter && originThreadId
+        ? startRunHeartbeat({
+            reporter,
+            runId,
+            originThreadId,
+            clock: opts.reportClock,
+            intervalMs: opts.heartbeatIntervalMs,
+          })
+        : undefined;
+
+    const sendTerminalReport = async (finalState: ReplayedRunState): Promise<ReplayedRunState> => {
+      heartbeat?.stop();
+      if (reporter && originThreadId) {
+        if (finalState.status === "completed") {
+          await reporter.report({ status: "completed", runId, originThreadId }, finalState.currentStage);
+        } else if (finalState.status === "stopped") {
+          const question = finalState.runStopped?.question ?? finalState.lastError ?? "Run stopped.";
+          await reporter.report({ status: "stopped", runId, originThreadId, question }, finalState.currentStage);
+        }
+      }
+      return finalState;
+    };
 
     try {
       if (startupConfigError) {
@@ -2585,12 +2642,30 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
       }
       for (const stage of PIPELINE_STAGES) {
         const terminal = await stage.run(ctx);
-        if (terminal) return terminal;
+        if (terminal) return await sendTerminalReport(terminal);
       }
-      return ctx.state();
+      return await sendTerminalReport(ctx.state());
     } catch (err) {
-      if (err instanceof CheckpointCrashError) throw err.causeError;
-      if (err instanceof PipelineInvariantError) throw err;
+      if (err instanceof CheckpointCrashError) {
+        heartbeat?.stop();
+        if (reporter && originThreadId) {
+          await reporter.report(
+            { status: "stopped", runId, originThreadId, question: formatCrashQuestion(runId, err.causeError) },
+            replay.state.currentStage,
+          );
+        }
+        throw err.causeError;
+      }
+      if (err instanceof PipelineInvariantError) {
+        heartbeat?.stop();
+        if (reporter && originThreadId) {
+          await reporter.report(
+            { status: "stopped", runId, originThreadId, question: formatCrashQuestion(runId, err) },
+            replay.state.currentStage,
+          );
+        }
+        throw err;
+      }
       const stage = err instanceof StageScopedError ? err.stage : "intake";
       const cause = err instanceof StageScopedError ? err.causeError : err;
       const outcome = errorToStop(stage, runId, cause, {
@@ -2614,7 +2689,9 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         keptHarness.length > 0
           ? { ...(outcome.extra ?? {}), pendingHarnessCheckers: keptHarness }
           : outcome.extra;
-      return ctx.stopRun(outcome.stage, outcome.stopReason, outcome.question, extra);
+      return await sendTerminalReport(ctx.stopRun(outcome.stage, outcome.stopReason, outcome.question, extra));
+    } finally {
+      heartbeat?.stop();
     }
   } finally {
     if (ownedClient) await ownedClient.close();
