@@ -555,7 +555,8 @@ export async function runCli(
         }
         return prep.state.status === "completed" ? 0 : prep.state.status === "stopped" ? 2 : 1;
       }
-      const originThreadId = prep.state.splitParent ? undefined : prep.state.originThreadId;
+      const originThreadId =
+        prep.state.status === "completed" || prep.state.splitParent ? undefined : prep.state.originThreadId;
       if (originThreadId) {
         const cliEnv = overrides?.pipeline?.env ?? process.env;
         const effectiveMcpUrl = mcpUrl ?? prep.state.mcpUrl ?? cliEnv.FULLSEND_MCP_URL?.trim();
