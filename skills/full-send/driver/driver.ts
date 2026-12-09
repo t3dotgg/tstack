@@ -1,4 +1,6 @@
-import { join, resolve } from "node:path";
+import { existsSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   type FiledIssue,
   type IssueFiler,
@@ -47,6 +49,9 @@ export interface InitializeRunOptions {
   readonly baseBranch?: string;
   readonly projectId?: string;
   readonly lockPath?: string;
+  readonly driverCommitSha?: string;
+  readonly driverTreeSha?: string;
+  readonly driverDirty?: boolean;
   readonly mcpUrl?: string;
   readonly stateDir?: string;
   readonly runId?: string;
@@ -68,6 +73,9 @@ export interface InitializedRun {
   readonly repoSlug: string;
   readonly projectId?: string;
   readonly lockPath: string;
+  readonly driverCommitSha?: string;
+  readonly driverTreeSha?: string;
+  readonly driverDirty?: boolean;
   readonly mcpUrl?: string;
   readonly mode: PipelineMode;
 }
@@ -124,6 +132,88 @@ export interface RunStatusReport {
   readonly lastSeq: number;
 }
 
+const FULL_SHA_RE = /^[0-9a-f]{40}$/u;
+const E2E_TREE_PATH = "skills/full-send";
+const LOCK_PATH_SUFFIX = ["skills", "full-send", "driver", "lock.json"] as const;
+
+export interface DriverRevision {
+  readonly driverCommitSha?: string;
+  readonly driverTreeSha?: string;
+  readonly driverDirty?: boolean;
+}
+
+function cleanGitEnv(): Record<string, string | undefined> {
+  const env: Record<string, string | undefined> = { ...process.env };
+  delete env.GIT_DIR;
+  delete env.GIT_WORK_TREE;
+  delete env.GIT_INDEX_FILE;
+  delete env.GIT_COMMON_DIR;
+  return env;
+}
+
+function runGitIn(repoDir: string, args: ReadonlyArray<string>): { readonly exitCode: number; readonly stdout: string } {
+  const proc = Bun.spawnSync(["git", "-C", repoDir, ...args], {
+    env: cleanGitEnv(),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  return { exitCode: proc.exitCode, stdout: proc.stdout.toString("utf8") };
+}
+
+function driverRepoFromLockPath(lockPath: string): string | undefined {
+  let cursor = canonicalizePath(lockPath);
+  for (let i = LOCK_PATH_SUFFIX.length - 1; i >= 0; i -= 1) {
+    if (basename(cursor) !== LOCK_PATH_SUFFIX[i]) return undefined;
+    const parent = dirname(cursor);
+    if (parent === cursor) return undefined;
+    cursor = parent;
+  }
+  return cursor;
+}
+
+function defaultDriverRepoRoot(): string {
+  return resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
+}
+
+function readDriverRevisionFromRepo(repoDir: string): DriverRevision | undefined {
+  if (!existsSync(repoDir)) return undefined;
+  const canonicalRepo = canonicalizePath(repoDir);
+  const top = runGitIn(canonicalRepo, ["rev-parse", "--show-toplevel"]);
+  if (top.exitCode !== 0 || !top.stdout.trim() || canonicalizePath(top.stdout.trim()) !== canonicalRepo) {
+    return undefined;
+  }
+  const head = runGitIn(canonicalRepo, ["rev-parse", "--verify", "--quiet", "HEAD"]);
+  const commitSha = head.stdout.trim();
+  if (head.exitCode !== 0 || !FULL_SHA_RE.test(commitSha)) {
+    return undefined;
+  }
+  const tree = runGitIn(canonicalRepo, ["rev-parse", "--verify", "--quiet", `HEAD:${E2E_TREE_PATH}`]);
+  const treeSha = tree.stdout.trim();
+  if (tree.exitCode !== 0 || !FULL_SHA_RE.test(treeSha)) {
+    return undefined;
+  }
+  const treeType = runGitIn(canonicalRepo, ["cat-file", "-t", treeSha]);
+  if (treeType.exitCode !== 0 || treeType.stdout.trim() !== "tree") {
+    return undefined;
+  }
+  const status = runGitIn(canonicalRepo, ["status", "--porcelain", "--untracked-files=all", "--", E2E_TREE_PATH]);
+  const driverDirty = status.exitCode !== 0 || status.stdout.trim().length > 0;
+  return {
+    driverCommitSha: commitSha,
+    driverTreeSha: treeSha,
+    ...(driverDirty ? { driverDirty: true } : {}),
+  };
+}
+
+export function resolveDriverRevision(lockPath: string): DriverRevision {
+  const fromLock = driverRepoFromLockPath(lockPath);
+  if (fromLock) {
+    const rev = readDriverRevisionFromRepo(fromLock);
+    if (rev) return rev;
+  }
+  return readDriverRevisionFromRepo(defaultDriverRepoRoot()) ?? {};
+}
+
 export function initializeRun(opts: InitializeRunOptions): InitializedRun {
   const env = opts.env ?? process.env;
   const repoRoot = resolveGitTopLevel(opts.repoRoot?.trim() || process.cwd());
@@ -139,6 +229,18 @@ export function initializeRun(opts: InitializeRunOptions): InitializedRun {
   const lockPath = resolve(opts.lockPath?.trim() || env.FULLSEND_LOCK_PATH?.trim() || defaultLockPath());
   const mcpUrl = opts.mcpUrl?.trim() || env.FULLSEND_MCP_URL?.trim() || undefined;
   const mode: PipelineMode = opts.mode ?? "full";
+  const hasExplicitRevision =
+    opts.driverCommitSha !== undefined ||
+    opts.driverTreeSha !== undefined ||
+    opts.driverDirty !== undefined;
+  const driverRevision: DriverRevision =
+    hasExplicitRevision || opts.splitParent
+      ? {
+          ...(opts.driverCommitSha?.trim() ? { driverCommitSha: opts.driverCommitSha.trim() } : {}),
+          ...(opts.driverTreeSha?.trim() ? { driverTreeSha: opts.driverTreeSha.trim() } : {}),
+          ...(opts.driverDirty === true ? { driverDirty: true } : {}),
+        }
+      : resolveDriverRevision(lockPath);
 
   // Exclusively reserve the run directory before writing any state (refuses duplicate run IDs).
   reserveRunDir(runPaths);
@@ -162,6 +264,9 @@ export function initializeRun(opts: InitializeRunOptions): InitializedRun {
       ...(opts.sweepConfig ? { sweepConfig: opts.sweepConfig } : {}),
       ...(projectId ? { projectId } : {}),
       lockPath,
+      ...(driverRevision.driverCommitSha ? { driverCommitSha: driverRevision.driverCommitSha } : {}),
+      ...(driverRevision.driverTreeSha ? { driverTreeSha: driverRevision.driverTreeSha } : {}),
+      ...(driverRevision.driverDirty ? { driverDirty: true } : {}),
       ...(mcpUrl ? { mcpUrl } : {}),
       requestPath: captured.requestPath,
       requestSha256: captured.requestSha256,
@@ -181,6 +286,9 @@ export function initializeRun(opts: InitializeRunOptions): InitializedRun {
     repoSlug,
     projectId,
     lockPath,
+    ...(driverRevision.driverCommitSha ? { driverCommitSha: driverRevision.driverCommitSha } : {}),
+    ...(driverRevision.driverTreeSha ? { driverTreeSha: driverRevision.driverTreeSha } : {}),
+    ...(driverRevision.driverDirty ? { driverDirty: true } : {}),
     mcpUrl,
     mode,
   };

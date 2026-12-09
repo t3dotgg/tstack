@@ -88,6 +88,11 @@ export const CORE_REDUCERS: EventReducerTable<CoreEventType> = {
     if (projectId) ctx.projectId = projectId;
     const lockPath = readNonEmpty(p.lockPath);
     if (lockPath) ctx.lockPath = lockPath;
+    const driverCommitSha = readNonEmpty(p.driverCommitSha);
+    if (driverCommitSha) ctx.driverCommitSha = driverCommitSha;
+    const driverTreeSha = readNonEmpty(p.driverTreeSha);
+    if (driverTreeSha) ctx.driverTreeSha = driverTreeSha;
+    if (p.driverDirty === true) ctx.driverDirty = true;
     const mcpUrl = readNonEmpty(p.mcpUrl);
     if (mcpUrl) ctx.mcpUrl = mcpUrl;
     const requestPath = readString(p.requestPath);

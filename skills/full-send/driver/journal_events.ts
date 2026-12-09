@@ -297,6 +297,9 @@ export interface RunCreatedPayload {
   readonly sweepConfig?: SweepConfigRecord;
   readonly projectId?: string;
   readonly lockPath?: string;
+  readonly driverCommitSha?: string;
+  readonly driverTreeSha?: string;
+  readonly driverDirty?: boolean;
   readonly mcpUrl?: string;
   readonly requestPath: string;
   readonly requestSha256: string;
@@ -1052,6 +1055,9 @@ export interface ReplayedRunState {
   readonly sweepConfig?: SweepConfigRecord;
   readonly projectId?: string;
   readonly lockPath?: string;
+  readonly driverCommitSha?: string;
+  readonly driverTreeSha?: string;
+  readonly driverDirty?: boolean;
   readonly mcpUrl?: string;
   readonly requestPath?: string;
   readonly requestSha256?: string;
