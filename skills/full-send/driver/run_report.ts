@@ -3,7 +3,9 @@ import { appendJournalEvent, type JournalStage } from "./journal.ts";
 import type { McpClient, McpToolCaller } from "./t3.ts";
 
 export const FULLSEND_RUN_REPORT_TOOL = "fullsend_run_report";
+/** Per-call timeout for fullsend_run_report (D6 / R15). */
 export const REPORT_TIMEOUT_MS = 10_000;
+/** Heartbeat interval while runPipeline is running (C2 / R08). */
 export const HEARTBEAT_INTERVAL_MS = 600_000;
 
 export type RunReportStatus = "started" | "heartbeat" | "stopped" | "refused" | "completed";
