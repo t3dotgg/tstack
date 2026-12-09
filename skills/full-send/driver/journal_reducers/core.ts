@@ -40,6 +40,7 @@ export type CoreEventType =
   | "transition_failed"
   | "token_warning_recorded"
   | "token_metadata_updated"
+  | "run_report_warning"
   | "pending_fix_started"
   | "pending_fix_progress"
   | "pending_fix_completed"
@@ -125,6 +126,11 @@ export const CORE_REDUCERS: EventReducerTable<CoreEventType> = {
           ...(historicalFamilies ? { historicalFamilies } : {}),
         };
       }
+    }
+    // Persisted originThreadId from run_created never changes across resumes and is omitted on child runs (D5).
+    const originThreadId = readNonEmpty(p.originThreadId);
+    if (originThreadId && !ctx.splitParent) {
+      ctx.originThreadId = originThreadId;
     }
   },
 
@@ -275,6 +281,12 @@ export const CORE_REDUCERS: EventReducerTable<CoreEventType> = {
       }
     }
     recordTokenWarnings(ctx, p);
+  },
+
+  // Persisted run-report warnings from prior start/resume/worker processes remain visible across replays (D6).
+  run_report_warning(ctx, _entry, p) {
+    const warning = readNonEmpty(p.warning);
+    if (warning) ctx.addWarning(warning);
   },
 
   pending_fix_started(ctx, entry, p) {

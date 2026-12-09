@@ -1216,6 +1216,65 @@ describe("CI wait, policy resolution, GitHub API retry, pre-merge revalidation, 
       );
     });
 
+    test("routes a BEHIND PR waiting on a required check added to the base to base merge instead of timing out", async () => {
+      let curHead = "";
+      await withApproveScenario(
+        tmpDir,
+        "behind-missing-required",
+        {
+          bareRemote: true,
+          branch: "feat/behind-missing",
+          initialCommit: { file: "f.ts", content: "export const f = 1;\n", message: "feature" },
+          mergeSha: "b".repeat(40),
+          getBase: (s) => resolveEffectiveDiffBase(s.repoDir, "main", curHead, s.baseSha),
+          getHead: () => curHead,
+        },
+        async (s) => {
+          const head1 = s.headSha;
+          curHead = head1;
+          pushPeerCommit(clonePeer(s.bareRemoteDir!, s.caseDir), "ci.yml", "new required check\n", "require a new check");
+          s.prClient.getChecksPolicy = async () => ({ requiredChecks: [{ context: "ci" }, { context: "new-required" }], requiredPolicyResolved: true, requiredWorkflowCount: 0 });
+          s.prClient.checkResponder = ({ headSha: qHead }) =>
+            qHead === head1
+              ? {
+                  headSha: qHead,
+                  state: "pending",
+                  checks: [{ name: "ci", status: "completed", conclusion: "success" }],
+                  failingChecks: [],
+                  missingRequiredChecks: ["new-required"],
+                  mergeStateStatus: "BEHIND",
+                  summary: "Waiting for required status check(s): new-required.",
+                }
+              : {
+                  headSha: qHead,
+                  state: "green",
+                  checks: [
+                    { name: "ci", status: "completed", conclusion: "success" },
+                    { name: "new-required", status: "completed", conclusion: "success" },
+                  ],
+                  failingChecks: [],
+                  mergeStateStatus: "CLEAN",
+                  summary: "2 checks passed (CLEAN)",
+                };
+
+          s.initRun({ requestBytes: Buffer.from("Behind with a new required check.\n", "utf8"), mode: "full" });
+          const done = await s.run({
+            buildRunner: () => ({ headSha: head1, branch: "feat/behind-missing", baseBranch: "main" }),
+            fixRunner: () => {
+              runGit(["merge", "--no-edit", "origin/main"], s.repoDir);
+              curHead = runGit(["rev-parse", "HEAD"], s.repoDir);
+              return { headSha: curHead };
+            },
+            integrityScanner: cleanIntegrityScanner(),
+            ciPollIntervalMs: 1,
+            ciTimeoutMs: 50,
+          });
+
+          expect({ stopped: done.runStopped, status: done.status, updates: done.mergeBaseUpdateCount }).toEqual({ stopped: undefined, status: "completed", updates: 1 });
+        },
+      );
+    });
+
     test("re-records gate receipts after resumed green ci_wait before merge_recorded and passes real gate record e2e", async () => {
       await withApproveScenario(
         tmpDir,

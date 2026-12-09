@@ -341,6 +341,16 @@ export const ciMergeStage: PipelineStage = {
                 break;
               }
             }
+            // A required check added to the base after this branch was cut never reports until the branch is updated.
+            if (
+              snap.state === "pending" &&
+              snap.mergeStateStatus === "BEHIND" &&
+              (snap.missingRequiredChecks?.length ?? 0) > 0 &&
+              snap.checks.every((c) => c.status.toUpperCase() === "COMPLETED")
+            ) {
+              baseDriftToRepair = { mergeState: "BEHIND", detail: snap.summary };
+              break;
+            }
             if (snap.mergeStateStatus === "DIRTY" && snap.checks.length === 0 && snap.state === "pending") {
               baseDriftToRepair = { mergeState: "DIRTY", detail: snap.summary };
               break;

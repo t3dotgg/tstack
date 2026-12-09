@@ -13,6 +13,7 @@ import {
 import { type PipelineOptions, prepareDetachedResume, type ResumeInput, runPipeline } from "./pipeline.ts";
 import { runPreflight } from "./preflight.ts";
 import { buildRunReport, formatRunReportMarkdown } from "./report.ts";
+import { createRunReporter } from "./run_report.ts";
 import { resolveBun } from "./t3.ts";
 
 type OptionsConfig = NonNullable<ParseArgsConfig["options"]>;
@@ -204,6 +205,8 @@ function executeRun(
     readonly projectId?: string;
     readonly allowIssueRetry?: boolean;
     readonly resumeInput?: ResumeInput;
+    readonly reportSeenReasons?: Set<string>;
+    readonly sendStartedOnProceed?: boolean;
   },
   overrides?: CliExecutionOverrides,
 ) {
@@ -336,6 +339,7 @@ export async function runCli(
     const detach = values.foreground === true ? false : values.detach === false ? false : true;
 
     const { proofCommands, sweepConfig } = parseProofAndSweepOptions(values);
+    const cliEnv = overrides?.pipeline?.env ?? process.env;
     const init = initializeRun({
       requestBytes,
       repoRoot: strOpt(values, "repo-root"),
@@ -349,7 +353,28 @@ export async function runCli(
       mcpUrl,
       stateDir,
       runId: strOpt(values, "run-id"),
+      env: cliEnv,
     });
+
+    const reportSeenReasons = overrides?.pipeline?.reportSeenReasons ?? new Set<string>();
+    if (init.originThreadId) {
+      const effectiveMcpUrl = mcpUrl ?? init.mcpUrl ?? cliEnv.FULLSEND_MCP_URL?.trim();
+      const reporter = createRunReporter({
+        driverOpts: {
+          ...(overrides?.pipeline ?? {}),
+          ...(effectiveMcpUrl ? { mcpUrl: effectiveMcpUrl } : {}),
+        },
+        stateDir,
+        env: cliEnv,
+        runId: init.runId,
+        journalPath: init.runPaths.journalPath,
+        clock: overrides?.pipeline?.reportClock,
+        timeoutMs: overrides?.pipeline?.reportTimeoutMs,
+        seenReasons: reportSeenReasons,
+        openClient: overrides?.pipeline?.reportOpenClient,
+      });
+      await reporter.report({ status: "started", runId: init.runId, originThreadId: init.originThreadId }, "intake");
+    }
 
     if (detach) {
       const { pid } = spawnDetachedWorker(init.runId, stateDir, { lockPath, mcpUrl, projectId });
@@ -377,7 +402,7 @@ export async function runCli(
     const finalState = await executeRun(
       init.runId,
       stateDir,
-      { lockPath, mcpUrl, projectId },
+      { lockPath, mcpUrl, projectId, reportSeenReasons },
       overrides,
     );
     if (asJson) {
@@ -530,6 +555,27 @@ export async function runCli(
         }
         return prep.state.status === "completed" ? 0 : prep.state.status === "stopped" ? 2 : 1;
       }
+      const originThreadId =
+        prep.state.status === "completed" || prep.state.splitParent ? undefined : prep.state.originThreadId;
+      if (originThreadId) {
+        const cliEnv = overrides?.pipeline?.env ?? process.env;
+        const effectiveMcpUrl = mcpUrl ?? prep.state.mcpUrl ?? cliEnv.FULLSEND_MCP_URL?.trim();
+        const reporter = createRunReporter({
+          driverOpts: {
+            ...(overrides?.pipeline ?? {}),
+            ...(effectiveMcpUrl ? { mcpUrl: effectiveMcpUrl } : {}),
+          },
+          stateDir,
+          env: cliEnv,
+          runId,
+          journalPath: runPaths.journalPath,
+          clock: overrides?.pipeline?.reportClock,
+          timeoutMs: overrides?.pipeline?.reportTimeoutMs,
+          seenReasons: overrides?.pipeline?.reportSeenReasons,
+          openClient: overrides?.pipeline?.reportOpenClient,
+        });
+        await reporter.report({ status: "started", runId, originThreadId }, prep.state.currentStage);
+      }
       const { pid } = spawnDetachedWorker(runId, stateDir, { lockPath, mcpUrl, projectId, allowIssueRetry });
       if (asJson) {
         console.log(JSON.stringify({ runId, pid, detached: true }, null, 2));
@@ -546,6 +592,7 @@ export async function runCli(
         mcpUrl,
         projectId,
         allowIssueRetry,
+        sendStartedOnProceed: true,
         ...(resumeInput ? { resumeInput } : {}),
       },
       overrides,

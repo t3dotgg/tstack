@@ -118,6 +118,18 @@ Repositories listed in `lockedRepos` merge **only through the full-send driver**
   }
   ```
 - **App credentials:** `FULLSEND_GITHUB_APP_ID`, `FULLSEND_GITHUB_APP_INSTALLATION_ID`, and `FULLSEND_GITHUB_APP_PRIVATE_KEY_PATH` override the file values. `privateKeyPath` must be an absolute path (`~` is not expanded), mode `0600`, and located outside any git repository. The installation token is minted in-memory inside the driver process only and is never written to disk, logs, or passed to `scripts/gate`.
+
+## Run Reports to T3 (`fullsend_run_report`)
+
+When `fullsend start` sees a non-empty `T3CODE_THREAD_ID`, it persists that value as the run's `originThreadId` (never changed on resume, and never set on split child runs) and reports run lifecycle state to T3 via the headless MCP tool `fullsend_run_report`:
+
+- **`started`**: sent synchronously by `fullsend start` before returning (detached) or before `runPipeline` runs (foreground), and again by `fullsend resume` when the resume actually proceeds to run the pipeline (using the recorded `originThreadId`, never the resuming shell's thread id). Resumes that stay stopped or find the run already completed send nothing; the detached `_run` worker does not re-send `started`.
+- **`heartbeat`**: sent every 10 minutes while `runPipeline` is running (both detached and foreground), with an unref'd timer that is cleared on every exit path.
+- **`stopped`**: sent when `runPipeline` stops (carrying the owner question) or exits with an unhandled error (carrying the error message and the `fullsend resume <run-id>` command).
+- **`completed`**: sent when the run completes.
+- **`refused`**: sent before any run exists (with a question and no `runId`) when a pre-run check refuses and `T3CODE_THREAD_ID` is set.
+
+Every report call has a 10-second timeout. A failed or timed-out report (including unknown tool or unreachable T3) is recorded as a warning (deduplicated to at most one journal entry per distinct failure reason per worker process, or written to stderr for pre-run `refused`) and never fails, stops, or delays the run. Runs started without `T3CODE_THREAD_ID` and split child runs send no reports and open no MCP connection for reporting.
 - **`scripts/gate check --locked`:** accepts `mergeStateStatus == BLOCKED` only when `mergeable == MERGEABLE`, `reviewDecision` is neither `REVIEW_REQUIRED` nor `CHANGES_REQUESTED`, and every other gate check passes (still rejecting `BEHIND`, `DIRTY`, `DRAFT`, and `UNKNOWN`, retrying `mergeable == UNKNOWN` 3 times before failing).
 - **Unlocked repos:** any repo not in `lockedRepos` keeps the standard `scripts/gate merge` path unchanged.
 

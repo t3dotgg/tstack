@@ -83,6 +83,23 @@ describe("Fix D (R-P5): runaway checker caps and retry limits", () => {
     });
   });
 
+  test("an attempt that failed while T3 returned HTTP 503 is retried on a fresh thread when the run resumes", async () => {
+    await withCheckerScenario(FIX_D_OPTS, async (s) => {
+      const brief = s.brief("fixd-retry-after-503");
+      const cid1 = s.cid("fixd-retry-after-503");
+      s.fakeT3.injectFault("t3_thread_wait", { kind: "http_error", status: 503, remaining: 1 });
+      const first = await catchError(() => s.runChecker(brief, { clientRequestId: cid1 }));
+
+      const resumed = await s.runChecker(brief, { clientRequestId: cid1 });
+      expect({
+        firstError: String((first as Error).message).startsWith("MCP HTTP 503 "),
+        firstStatus: s.checkerRecord(cid1)?.status,
+        output: resumed.output,
+        retriedAs: resumed.clientRequestId,
+      }).toEqual({ firstError: true, firstStatus: "failed", output: s.approveOut, retriedAs: `${cid1}:cap-retry-2` });
+    });
+  });
+
   test("double cap interrupts both attempts, skips post-deadline reads, stops cleanly, and refuses attempt 3 even after unrelated stop_resumed", async () => {
     await withCheckerScenario(FIX_D_OPTS, async (s) => {
       const clock = createVirtualClock(50_000);

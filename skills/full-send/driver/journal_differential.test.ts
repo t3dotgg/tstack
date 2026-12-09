@@ -1162,13 +1162,24 @@ describe("Step 2: codec, typed journal events, and split reducer", () => {
           summary: "Opened 1 project rule PR (unmerged).",
         },
       });
+      appendJournalEvent(jp, {
+        runId,
+        type: "run_report_warning",
+        stage: "intake",
+        transitionId: `${runId}:run_report_warning:unknown_tool`,
+        payload: {
+          status: "started",
+          reason: "unknown_tool",
+          warning: "fullsend_run_report(started) failed (unknown_tool): Unknown tool",
+        },
+      });
       const parsedWithFixE = parseJournalFile(jp);
       expect(new Set(parsedWithFixE.entries.map((e) => e.type)).size).toBe(JOURNAL_EVENT_TYPES.length);
       expect(parsed.entries.length).toBe(expectedFixture.eventCount);
 
       const final = replayJournal(jp).state;
       expect(final.status).toBe("completed");
-      expect(final.warnings).toEqual([]);
+      expect(final.warnings).toEqual(["fullsend_run_report(started) failed (unknown_tool): Unknown tool"]);
       expect(final.tokenSid).toBe("sid-2");
       expect(final.lastError).toBe("transient 502");
       expect(final.checkers[cid1]?.cleanedUp).toBe(true);

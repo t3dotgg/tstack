@@ -420,6 +420,7 @@ export function createPipelineScenario(
         projectId,
         stateDir,
         mcpUrl: fake.mcpUrl,
+        env: { ...process.env, T3CODE_THREAD_ID: "" },
         ...overrides,
       });
       scenario.runId = init.runId;

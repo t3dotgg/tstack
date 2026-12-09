@@ -580,6 +580,13 @@ function appendNextCheckerJournal<T extends CheckerJournalEvent>(
   });
 }
 
+const TRANSIENT_T3_ERROR = /^MCP HTTP 5\d\d /u;
+
+/** The attempt failed only because T3 was briefly unavailable (e.g. restarting), so it can run again. */
+function isTransientFailure(rec: CheckerRunRecord | undefined): boolean {
+  return rec?.status === "failed" && TRANSIENT_T3_ERROR.test(rec.error ?? "");
+}
+
 function lookupExistingChecker(journalPath: string, clientRequestId: string): CheckerRunRecord | undefined {
   return replayJournalIfPresent(journalPath)?.checkers[clientRequestId];
 }
@@ -5487,8 +5494,8 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
   // both retryable attempts (capped or no_output) in the prior cycle, the owner resumed THIS checker's
   // stop, AND every prior capped attempt is confirmed stopped (interrupted=true or cleanedUp=true).
   await reconcileAllCappedForBaseCid({ swallowForbidden: true });
-  const isRetryableAttemptStatus = (s: CheckerRunRecord["status"] | undefined): boolean =>
-    s === "capped" || s === "no_output";
+  const isRetryableAttempt = (r: CheckerRunRecord | undefined): boolean =>
+    r?.status === "capped" || r?.status === "no_output" || isTransientFailure(r);
   const assertCappedAttemptStopped = (cid: string, fallbackThreadId = ""): void => {
     const rec = lookupExistingChecker(journalPath, cid);
     // General rule (uncertain cleanup/recovery): require confirmed cleanup (!rec.cleanedUp stops
@@ -5525,15 +5532,15 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
         const pfx2 = allocateUnretiredCid(cycleState.checkers, `${pfx}:cap-retry-2`);
         const r1 = cycleState.checkers[pfx1];
         const r2 = cycleState.checkers[pfx2];
-        const expectedStopReason = r2?.status === "no_output" ? "checker_no_output" : "checker_runaway";
+        const expectedStopReason = r2?.status === "no_output" || isTransientFailure(r2) ? "checker_no_output" : "checker_runaway";
         const authorizedForCycle = matchingCycleResumptions.some(
           (res) =>
             res.stopReason === expectedStopReason &&
             (res.exhaustedCycle === undefined || res.exhaustedCycle === activeCycle),
         );
         if (
-          isRetryableAttemptStatus(r1?.status) &&
-          isRetryableAttemptStatus(r2?.status) &&
+          isRetryableAttempt(r1) &&
+          isRetryableAttempt(r2) &&
           authorizedForCycle &&
           activeCycle < matchingCycleResumptions.length
         ) {
@@ -5576,6 +5583,14 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
         threadId: existingAttempt1.threadId ?? "",
         capMs: existingAttempt1.capLimitMs ?? (params.noProgressTimeoutMs ?? lock.checkerCaps.noProgressTimeoutMs),
         elapsedMs: existingAttempt1.capElapsedMs ?? 0,
+      };
+    } else if (existingAttempt1 !== undefined && isTransientFailure(existingAttempt1)) {
+      // T3 was briefly unavailable (e.g. restarting): the attempt never ran to an answer, so retry on a fresh thread.
+      firstFailure = {
+        kind: "no_output",
+        threadId: existingAttempt1.threadId ?? "",
+        error: existingAttempt1.error ?? "",
+        lastAssistantMessage: existingAttempt1.lastAssistantMessage,
       };
     } else if (existingAttempt1?.status === "no_output") {
       assertCheckerRecordMatches(
@@ -5679,7 +5694,7 @@ async function runCheckerOnce<R extends CheckerRole, Out = CheckerOutputByRole[R
         bothInterrupted: cleanupStatus.bothInterrupted,
       });
     }
-    if (existingAttempt2?.status === "no_output") {
+    if (existingAttempt2 !== undefined && (existingAttempt2.status === "no_output" || isTransientFailure(existingAttempt2))) {
       assertCheckerRecordMatches(
         existingAttempt2,
         role,

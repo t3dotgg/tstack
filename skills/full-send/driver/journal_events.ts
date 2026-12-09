@@ -59,6 +59,7 @@ export const JOURNAL_EVENT_TYPES = [
   "transition_failed",
   "token_warning_recorded",
   "token_metadata_updated",
+  "run_report_warning",
   "checker_prepared",
   "checker_started",
   "checker_progress",
@@ -304,6 +305,7 @@ export interface RunCreatedPayload {
   readonly driverTreeSha?: string;
   readonly driverDirty?: boolean;
   readonly mcpUrl?: string;
+  readonly originThreadId?: string;
   readonly requestPath: string;
   readonly requestSha256: string;
   readonly requestBytesLength: number;
@@ -340,6 +342,12 @@ export interface TokenWarningRecordedPayload {
 
 export interface TokenMetadataUpdatedPayload extends TokenWarningRecordedPayload {
   readonly clearPreviousTokenWarnings?: boolean;
+}
+
+export interface RunReportWarningPayload {
+  readonly status?: string;
+  readonly reason: string;
+  readonly warning: string;
 }
 
 export interface CheckerBasePayload {
@@ -1062,6 +1070,7 @@ export interface ReplayedRunState {
   readonly driverTreeSha?: string;
   readonly driverDirty?: boolean;
   readonly mcpUrl?: string;
+  readonly originThreadId?: string;
   readonly requestPath?: string;
   readonly requestSha256?: string;
   readonly requestBytesLength?: number;
@@ -1479,6 +1488,7 @@ export interface JournalEventPayloadMap {
   readonly transition_failed: TransitionFailedPayload;
   readonly token_warning_recorded: TokenWarningRecordedPayload;
   readonly token_metadata_updated: TokenMetadataUpdatedPayload;
+  readonly run_report_warning: RunReportWarningPayload;
   readonly checker_prepared: CheckerPreparedPayload;
   readonly checker_started: CheckerStartedPayload;
   readonly checker_progress: CheckerProgressPayload;
