@@ -89,7 +89,9 @@ describe("L2 locked merge path", () => {
               return { status: 200, text: async () => "{}" };
             },
           }),
-      ).toThrow(/githubApp\.installationId/u);
+      ).toThrow(
+        "Locked repository requires GitHub App credentials; missing: githubApp.installationId (or FULLSEND_GITHUB_APP_INSTALLATION_ID).",
+      );
       expect(
         () =>
           new DriverGitHubAppTokenProvider({
@@ -99,7 +101,9 @@ describe("L2 locked merge path", () => {
               return { status: 200, text: async () => "{}" };
             },
           }),
-      ).toThrow(/githubApp\.privateKeyPath/u);
+      ).toThrow(
+        "Locked repository requires GitHub App credentials; missing: githubApp.privateKeyPath (or FULLSEND_GITHUB_APP_PRIVATE_KEY_PATH).",
+      );
       expect(missingHttpCalls).toBe(0);
 
       // Bad key mode (0644) must refuse with the specific mode message and zero HTTP calls.
