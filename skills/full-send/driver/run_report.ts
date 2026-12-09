@@ -40,10 +40,20 @@ export interface RunReportResult {
   readonly ok: boolean;
   readonly warning?: string;
   readonly reason?: string;
+  /** True when the report was cancelled before it was dispatched (no tool call was made). */
+  readonly skipped?: boolean;
+}
+
+export interface RunReportCallOptions {
+  /**
+   * Checked before the connection is opened and again once it is open; when it returns true the
+   * report is dropped without calling the tool (a stopped heartbeat must never be dispatched late).
+   */
+  readonly isCancelled?: () => boolean;
 }
 
 export interface RunReporter {
-  report(input: RunReportInput, stage?: JournalStage): Promise<RunReportResult>;
+  report(input: RunReportInput, stage?: JournalStage, callOpts?: RunReportCallOptions): Promise<RunReportResult>;
 }
 
 export interface RunReporterOptions {
@@ -129,10 +139,17 @@ export function createRunReporter(opts: RunReporterOptions): RunReporter {
   const env = opts.env ?? process.env;
 
   return {
-    async report(input: RunReportInput, stage: JournalStage = "intake"): Promise<RunReportResult> {
+    async report(
+      input: RunReportInput,
+      stage: JournalStage = "intake",
+      callOpts: RunReportCallOptions = {},
+    ): Promise<RunReportResult> {
+      const isCancelled = callOpts.isCancelled ?? (() => false);
+      if (isCancelled()) return { ok: true, skipped: true };
       const args = buildRunReportArgs(input);
       let timerHandle: unknown;
       let timedOut = false;
+      let skipped = false;
 
       const callPromise = (async (): Promise<void> => {
         const conn = opts.openClient
@@ -140,6 +157,10 @@ export function createRunReporter(opts: RunReporterOptions): RunReporter {
           : await openMcpClient(opts.driverOpts ?? {}, opts.stateDir, env);
         try {
           if (timedOut) return;
+          if (isCancelled()) {
+            skipped = true;
+            return;
+          }
           await conn.client.callTool(FULLSEND_RUN_REPORT_TOOL, args);
         } finally {
           if (conn.owned) {
@@ -158,10 +179,12 @@ export function createRunReporter(opts: RunReporterOptions): RunReporter {
 
       try {
         await Promise.race([callPromise, timeoutPromise]);
-        return { ok: true };
+        return skipped ? { ok: true, skipped: true } : { ok: true };
       } catch (err) {
         // Prevent unhandled rejection if callPromise settles after timeout.
         callPromise.catch(() => {});
+        // A report cancelled while pending (a stopped heartbeat) was never dispatched; its failure is moot.
+        if (isCancelled()) return { ok: true, skipped: true };
         const reason = normalizeReportFailureReason(err);
         const detail = err instanceof Error ? err.message : String(err);
         const warning = `fullsend_run_report(${input.status}) failed (${reason}): ${detail}`;
@@ -262,11 +285,17 @@ export function startRunHeartbeat(opts: {
   let stopped = false;
   const handle = clock.setInterval(() => {
     if (stopped) return;
-    void opts.reporter.report({
-      status: "heartbeat",
-      runId: opts.runId,
-      originThreadId: opts.originThreadId,
-    });
+    // A heartbeat still waiting for its connection when stop() runs is dropped, so it can never
+    // reach T3 after the pipeline has exited (and after its terminal report).
+    void opts.reporter.report(
+      {
+        status: "heartbeat",
+        runId: opts.runId,
+        originThreadId: opts.originThreadId,
+      },
+      undefined,
+      { isCancelled: () => stopped },
+    );
   }, intervalMs);
   clock.unref?.(handle);
 

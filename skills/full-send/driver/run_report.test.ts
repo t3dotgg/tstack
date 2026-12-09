@@ -1,14 +1,14 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { initializeRun } from "./driver.ts";
 import { runCli } from "./fullsend.ts";
-import { appendJournalEvent, replayJournal } from "./journal.ts";
+import { appendJournalEvent, replayJournal, resolveRunPaths } from "./journal.ts";
 import { runPipeline } from "./pipeline.ts";
 import { REPORT_TIMEOUT_MS, sendPreRunRefusedReport } from "./run_report.ts";
 import { FakeReportClock } from "./run_report_lifecycle.ts";
-import type { McpToolCaller } from "./t3.ts";
+import type { McpClient, McpToolCaller } from "./t3.ts";
 
 interface RecordedReport {
   readonly toolName: string;
@@ -342,6 +342,130 @@ describe("fullsend_run_report lifecycle (L4b)", () => {
       const crashQ = String(crashMcp.reports[1]!.args.question ?? "");
       expect(crashQ.includes("Disk full during build")).toBe(true);
       expect(crashQ.includes("fullsend resume run-crash-1")).toBe(true);
+
+      // 3. Setup failure (run.lock is a directory) after `started` was already sent (foreground start /
+      //    worker) sends exactly one stopped carrying the error and the resume command.
+      initializeRun({
+        requestBytes: Buffer.from("Setup crash test.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "owner/repo",
+        baseSha,
+        projectId: "proj-1",
+        stateDir,
+        runId: "run-setup-crash-1",
+        mcpUrl: "http://fake.invalid/mcp",
+        env: { ...process.env, T3CODE_THREAD_ID: "thread-origin-2" },
+      });
+      const setupLockPath = resolveRunPaths(stateDir, "run-setup-crash-1").lockPath;
+      rmSync(setupLockPath, { force: true });
+      mkdirSync(setupLockPath);
+      const setupMcp = makeFakeReportMcp("ok");
+      let setupCaught: unknown;
+      try {
+        await runPipeline("run-setup-crash-1", {
+          stateDir,
+          mcpUrl: "http://fake.invalid/mcp",
+          env: { ...process.env, T3CODE_THREAD_ID: "" },
+          reportClock: new FakeReportClock(),
+          reportOpenClient: setupMcp.openClient,
+        });
+      } catch (err) {
+        setupCaught = err;
+      }
+      expect((setupCaught as NodeJS.ErrnoException).code).toBe("EISDIR");
+      expect(setupMcp.reports.map((r) => [r.args.status, r.args.runId, r.args.originThreadId])).toEqual([
+        ["stopped", "run-setup-crash-1", "thread-origin-2"],
+      ]);
+      expect(setupMcp.reports[0]!.args.question).toBe(
+        `Run crashed with an unhandled error: ${(setupCaught as Error).message}. Resume with: fullsend resume run-setup-crash-1`,
+      );
+
+      //    The same setup failure on a resume that sends its own `started` never proceeded: no report, no connection.
+      const resumeSetupMcp = makeFakeReportMcp("ok");
+      let resumeSetupCaught: unknown;
+      try {
+        await runPipeline("run-setup-crash-1", {
+          stateDir,
+          mcpUrl: "http://fake.invalid/mcp",
+          env: { ...process.env, T3CODE_THREAD_ID: "" },
+          reportClock: new FakeReportClock(),
+          reportOpenClient: resumeSetupMcp.openClient,
+          sendStartedOnProceed: true,
+        });
+      } catch (err) {
+        resumeSetupCaught = err;
+      }
+      expect((resumeSetupCaught as NodeJS.ErrnoException).code).toBe("EISDIR");
+      expect(resumeSetupMcp.reports).toEqual([]);
+      expect(resumeSetupMcp.getConnectionAttempts()).toBe(0);
+
+      // 4. A heartbeat still waiting for its connection when the run stops is never dispatched afterwards.
+      initializeRun({
+        requestBytes: Buffer.from("Late heartbeat test.\n", "utf8"),
+        repoRoot: repoDir,
+        repoSlug: "owner/repo",
+        baseSha,
+        projectId: "proj-1",
+        stateDir,
+        runId: "run-late-hb-1",
+        mcpUrl: "http://fake.invalid/mcp",
+        env: { ...process.env, T3CODE_THREAD_ID: "thread-origin-2" },
+      });
+      const lateClock = new FakeReportClock();
+      const lateMcp = makeFakeReportMcp("ok");
+      let releaseHeldConnection!: () => void;
+      const heldConnection = new Promise<void>((resolve) => {
+        releaseHeldConnection = resolve;
+      });
+      let lateOpenCalls = 0;
+      let heldConnectionClosed = 0;
+      const lateOpenClient = async () => {
+        lateOpenCalls += 1;
+        if (lateOpenCalls === 1) {
+          await heldConnection;
+          const conn = await lateMcp.openClient();
+          return {
+            ...conn,
+            owned: {
+              close: async () => {
+                heldConnectionClosed += 1;
+              },
+            } as unknown as McpClient,
+          };
+        }
+        return lateMcp.openClient();
+      };
+      const stopIssue = async (): Promise<never> => {
+        await lateClock.advance(600_000);
+        throw new Error("Simulated stop while a heartbeat is pending");
+      };
+      const lateState = await runPipeline("run-late-hb-1", {
+        stateDir,
+        mcpUrl: "http://fake.invalid/mcp",
+        env: { ...process.env, T3CODE_THREAD_ID: "" },
+        reportClock: lateClock,
+        reportOpenClient: lateOpenClient,
+        issueFiler: {
+          fileRequestIssue: stopIssue,
+          findExistingIssue: async () => null,
+          createRequestIssue: stopIssue,
+          verifyRequestIssue: async (q) => ({
+            repo: q.repo,
+            number: q.number,
+            url: "https://github.com/owner/repo/issues/1",
+            bodySha256: q.requestSha256,
+            createdAt: "2026-01-01T00:00:00Z",
+          }),
+        },
+      });
+      expect(lateState.status).toBe("stopped");
+      expect(lateMcp.reports.map((r) => r.args.status)).toEqual(["stopped"]);
+      releaseHeldConnection();
+      for (let i = 0; i < 10; i += 1) await Promise.resolve();
+      expect(lateMcp.reports.map((r) => r.args.status)).toEqual(["stopped"]);
+      expect(heldConnectionClosed).toBe(1);
+      await lateClock.advance(REPORT_TIMEOUT_MS);
+      expect(countReportWarningsInJournal(resolveRunPaths(stateDir, "run-late-hb-1").journalPath)).toBe(0);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

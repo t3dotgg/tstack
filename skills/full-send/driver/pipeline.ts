@@ -2546,7 +2546,58 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
     throw new Error(`Run '${runId}' does not exist at '${runPaths.runDir}'.`);
   }
 
-  const lockHandle = acquireRunLock(runPaths.lockPath);
+  // D7: every `started` must be followed by a terminal report on every exit path, including errors
+  // thrown while the run is still being set up (lock, journal repair/replay, context). `fullsend start`
+  // (foreground) and the detached worker run after `started` was already sent; a resume that sends its
+  // own `started` (sendStartedOnProceed) counts only once that report has gone out, so a resume that
+  // never proceeds stays silent.
+  const reportCtl: {
+    startedEmitted: boolean;
+    terminalSent: boolean;
+    reporter?: RunReporter;
+    originThreadId?: string;
+    stage?: JournalStage;
+  } = { startedEmitted: opts.sendStartedOnProceed !== true, terminalSent: false };
+  const reportUnhandledError = async (err: unknown): Promise<void> => {
+    if (!reportCtl.startedEmitted || reportCtl.terminalSent) return;
+    reportCtl.terminalSent = true;
+    try {
+      let { reporter, originThreadId, stage } = reportCtl;
+      if (!reporter || !originThreadId) {
+        const state = replayJournal(runPaths.journalPath).state;
+        // A completed run (e.g. a cleanup-only worker) never had `started` sent; child runs never report.
+        if (state.status === "completed" || state.splitParent || !state.originThreadId) return;
+        originThreadId = state.originThreadId;
+        stage = state.currentStage;
+        const effectiveMcpUrl = opts.mcpUrl?.trim() || state.mcpUrl || env.FULLSEND_MCP_URL?.trim();
+        reporter = createRunReporter({
+          driverOpts: { ...opts, ...(effectiveMcpUrl ? { mcpUrl: effectiveMcpUrl } : {}) },
+          stateDir,
+          env,
+          runId,
+          journalPath: runPaths.journalPath,
+          clock: opts.reportClock,
+          timeoutMs: opts.reportTimeoutMs,
+          seenReasons: opts.reportSeenReasons,
+          openClient: opts.reportOpenClient,
+        });
+      }
+      await reporter.report(
+        { status: "stopped", runId, originThreadId, question: formatCrashQuestion(runId, err) },
+        stage,
+      );
+    } catch {
+      // Reporting is best effort and must never mask the original error.
+    }
+  };
+
+  let lockHandle: ReturnType<typeof acquireRunLock>;
+  try {
+    lockHandle = acquireRunLock(runPaths.lockPath);
+  } catch (err) {
+    await reportUnhandledError(err);
+    throw err;
+  }
   let ownedClient: McpClient | undefined;
   try {
     repairJournalTail(runPaths.journalPath);
@@ -2605,17 +2656,23 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
         })
       : undefined;
 
+    if (reporter && originThreadId) {
+      reportCtl.reporter = reporter;
+      reportCtl.originThreadId = originThreadId;
+      reportCtl.stage = replay.state.currentStage;
+    }
+
     if (reporter && originThreadId && opts.sendStartedOnProceed) {
+      reportCtl.startedEmitted = true;
       await reporter.report({ status: "started", runId, originThreadId }, replay.state.currentStage);
     }
 
     let heartbeat: RunHeartbeatHandle | undefined;
-    let terminalReportSent = false;
 
     const sendTerminalReport = async (finalState: ReplayedRunState): Promise<ReplayedRunState> => {
       heartbeat?.stop();
-      if (reporter && originThreadId && !terminalReportSent) {
-        terminalReportSent = true;
+      if (reporter && originThreadId && !reportCtl.terminalSent) {
+        reportCtl.terminalSent = true;
         if (finalState.status === "completed") {
           await reporter.report({ status: "completed", runId, originThreadId }, finalState.currentStage);
         } else if (finalState.status === "stopped") {
@@ -2628,8 +2685,8 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
 
     const sendCrashReport = async (err: unknown): Promise<void> => {
       heartbeat?.stop();
-      if (reporter && originThreadId && !terminalReportSent) {
-        terminalReportSent = true;
+      if (reporter && originThreadId && !reportCtl.terminalSent) {
+        reportCtl.terminalSent = true;
         await reporter.report(
           { status: "stopped", runId, originThreadId, question: formatCrashQuestion(runId, err) },
           replay.state.currentStage,
@@ -2700,6 +2757,10 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
     } finally {
       heartbeat?.stop();
     }
+  } catch (err) {
+    // Setup errors (journal repair/replay, context) escape before the inner crash catch.
+    await reportUnhandledError(err);
+    throw err;
   } finally {
     if (ownedClient) await ownedClient.close();
     lockHandle.release();
