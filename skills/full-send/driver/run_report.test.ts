@@ -639,10 +639,11 @@ describe("fullsend_run_report lifecycle (L4b)", () => {
       });
       await Promise.resolve();
       await Promise.resolve();
+      expect(REPORT_TIMEOUT_MS).toBe(10_000);
       expect(startDone).toBe(false);
-      await timeoutClock.advance(REPORT_TIMEOUT_MS);
+      await timeoutClock.advance(10_000);
       for (let i = 0; i < 20; i += 1) await Promise.resolve();
-      await timeoutClock.advance(REPORT_TIMEOUT_MS);
+      await timeoutClock.advance(10_000);
       const timeoutCode = await startPromise;
       expect(timeoutCode).toBe(2);
       expect(timeoutMcp.reports.map((r) => r.args.status)).toEqual(["started", "stopped"]);
