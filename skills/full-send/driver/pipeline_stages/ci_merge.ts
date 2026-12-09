@@ -7,9 +7,9 @@ import { receiptScopeKey, type ReplayedRunState, replayJournal } from "../journa
 import type { CiCheckRecordedPayload } from "../journal_events.ts";
 import type { GateRecordContext } from "../pipeline.ts";
 import {
-  type GateCheckItem, GateMergeRunner, GitHubApiError, MergeBaseFetchRequiredError, MergeBaseUpdateRequiredError,
-  MergeChecksNotReadyError, MergeOwnerActionError, MergePrecheckRefusedError, type MergeRunner, PR_READY_MERGE_STATES,
-  type PrClient, type PullRequestInfo, type RepoChecksPolicy, resolveEffectiveDiffBase,
+  type GateCheckItem, GateMergeRunner, GitHubApiError, isPrMergeStateReady, MergeBaseFetchRequiredError,
+  MergeBaseUpdateRequiredError, MergeChecksNotReadyError, MergeOwnerActionError, MergePrecheckRefusedError,
+  type MergeRunner, type PrClient, type PullRequestInfo, type RepoChecksPolicy, resolveEffectiveDiffBase,
 } from "../pr.ts";
 import { FULL_SHA_RE } from "../schemas.ts";
 import { certifiedReviewBaseSha, hasPendingCappedCleanup, type PipelineStage } from "./context.ts";
@@ -307,8 +307,11 @@ export const ciMergeStage: PipelineStage = {
               return stopCiTimeout(snap.summary, lastPolicyNote, snap.checks, snap.failingChecks);
             }
             const requiredWorkflowCount = checksPolicy?.requiredWorkflowCount ?? 0;
-            const prReadinessConfirmed =
-              snap.mergeStateStatus !== undefined && PR_READY_MERGE_STATES.has(snap.mergeStateStatus);
+            const prReadinessConfirmed = isPrMergeStateReady(snap, {
+              locked: ctx.lockedRepo,
+              requiredPolicyResolved: checksPolicy?.requiredPolicyResolved === true,
+              requiredWorkflowCount,
+            });
             const policyBlocksNonEmptyGreen =
               Boolean(prClient.getChecksPolicy) &&
               ((checksPolicy?.requiredPolicyResolved !== true || requiredWorkflowCount > 0) &&
@@ -598,9 +601,11 @@ export const ciMergeStage: PipelineStage = {
                 );
               }
               const preMergeRequiredWorkflows = preMergePolicy.requiredWorkflowCount ?? 0;
-              const preMergePrReady =
-                preMergeSnap.mergeStateStatus !== undefined &&
-                PR_READY_MERGE_STATES.has(preMergeSnap.mergeStateStatus);
+              const preMergePrReady = isPrMergeStateReady(preMergeSnap, {
+                locked: ctx.lockedRepo,
+                requiredPolicyResolved: preMergePolicy.requiredPolicyResolved,
+                requiredWorkflowCount: preMergeRequiredWorkflows,
+              });
               const readyNonEmptyGreen =
                 preMergeSnap.state === "green" &&
                 preMergeSnap.checks.length > 0 &&

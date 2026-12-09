@@ -98,8 +98,27 @@ The driver executes crash-resumable, idempotent stages in order:
 10. **`review` & `arbiter`** — Runs cross-family review rounds in a separate detached clone (bounded by `lock.json`'s `roles.reviewer.maxRounds`, default 3; reviewers may not request adding more tests). Builder responds with structured `fix` / `dispute` / `decline`. Disputed blockers go to the strictly third-family `arbiter`. Fixes re-run `proof -> grade -> sweep -> integrity` before the next review round.
 11. **`pr`** — Verifies approved review on the exact `head_sha`, checks that `branch` is not `origin`'s default branch and has no unrelated open PR on `origin`, verifies local branch tip equals `head_sha`, pushes `<head_sha>:refs/heads/<branch>` strictly to `origin` (never `upstream`), and idempotently opens or updates the PR (matching exact origin owner/repo, branch, base branch, and durable `<!-- fullsend-run-id: ... -->` marker) with a deterministic journal-built body.
 12. **`ci_wait`** — Polls PR status checks on the exact `head_sha` (requiring `headRefOid === head_sha` and non-empty completed checks before reporting green). Failing checks route through durable `fix -> proof -> grade -> sweep -> integrity -> review -> push -> update PR` within the CI fix budget; budget exhaustion or timeout stops cleanly and leaves the PR open.
-13. **`merge`** — Revalidates PR identity, distinguishes a prior gate dispatch from an externally observed merge on `head_sha`, records all five hash-chained `scripts/gate` receipts on `head_sha` (including `oracle-grade`/`old-code-grade` answer-key receipts and `checkpoints.json` sweep receipts via `ShellGateRecorder`), verifies local `HEAD === head_sha`, runs `skills/full-send/scripts/gate merge --repo <owner/repo> --pr <N> --method merge` (never `--admin`), stops cleanly with `approval_required` if GitHub branch protection requires a missing approval, and confirms `MERGED` + exact 40-hex `mergeCommitSha`.
+13. **`merge`** — Revalidates PR identity, distinguishes a prior gate dispatch from an externally observed merge on `head_sha`, records all five hash-chained `scripts/gate` receipts on `head_sha` (including `oracle-grade`/`old-code-grade` answer-key receipts and `checkpoints.json` sweep receipts via `ShellGateRecorder`), verifies local `HEAD === head_sha`, and merges (for unlocked repos via `skills/full-send/scripts/gate merge --repo <owner/repo> --pr <N> --method merge`; for locked repos via `scripts/gate check --locked --json` followed by a driver-side `PUT /repos/{o}/{r}/pulls/{n}/merge` using the `fullsend-gate` GitHub App token, never `--admin`). Stops cleanly with `approval_required` if GitHub branch protection requires a missing approval, and confirms `MERGED` + exact 40-hex `mergeCommitSha`.
 14. **`report`** — Clears any prior resumable stop, marks the run completed, and hashes the finalized journal-built report snapshot (recovering any missing final report hash on resume; rendered on demand with `fullsend report <run-id>`).
+
+## Locked Repositories & Driver Config
+
+Repositories listed in `lockedRepos` merge **only through the full-send driver** — `scripts/gate merge` refuses in locked mode (whether the repo is listed in `lockedRepos` or `--locked` is passed) before calling `gh pr merge`.
+
+- **Config file:** `~/.config/tstack-fullsend/config.json` (override with `FULLSEND_CONFIG_PATH`). A missing file defaults to `lockedRepos: []` and no App; an existing file with invalid JSON or shape is an error.
+  ```json
+  {
+    "lockedRepos": ["owner/repo"],
+    "githubApp": {
+      "appId": "123456",
+      "installationId": "78901234",
+      "privateKeyPath": "/absolute/path/to/fullsend-gate.pem"
+    }
+  }
+  ```
+- **App credentials:** `FULLSEND_GITHUB_APP_ID`, `FULLSEND_GITHUB_APP_INSTALLATION_ID`, and `FULLSEND_GITHUB_APP_PRIVATE_KEY_PATH` override the file values. The private key file must be mode `0600` and located outside any git repository. The installation token is minted in-memory inside the driver process only and is never written to disk, logs, or passed to `scripts/gate`.
+- **`scripts/gate check --locked`:** accepts `mergeStateStatus == BLOCKED` only when `mergeable == MERGEABLE`, `reviewDecision` is neither `REVIEW_REQUIRED` nor `CHANGES_REQUESTED`, and every other gate check passes (still rejecting `BEHIND`, `DIRTY`, `DRAFT`, and `UNKNOWN`, retrying `mergeable == UNKNOWN` 3 times before failing).
+- **Unlocked repos:** any repo not in `lockedRepos` keeps the standard `scripts/gate merge` path unchanged.
 
 ## Builder Rules During a Driven Run
 

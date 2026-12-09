@@ -93,6 +93,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import time
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
@@ -3460,8 +3461,56 @@ def repo_and_pr(args: argparse.Namespace) -> tuple[str, int]:
     return repo, int(pr)
 
 
+def resolve_driver_config_path() -> Path:
+    override = os.environ.get('FULLSEND_CONFIG_PATH', '').strip()
+    if override:
+        return Path(override)
+    return Path.home() / '.config' / 'tstack-fullsend' / 'config.json'
+
+
+def load_driver_config() -> dict[str, Any]:
+    path = resolve_driver_config_path()
+    if not path.exists():
+        return {'lockedRepos': []}
+    try:
+        raw = path.read_text(encoding='utf-8')
+        parsed = json.loads(raw)
+    except Exception as e:
+        die(f'invalid driver config at {path}: {e}', 1)
+    if not isinstance(parsed, dict):
+        die(f'invalid driver config at {path}: root value must be a JSON object', 1)
+    locked_repos = parsed.get('lockedRepos', [])
+    if locked_repos is None:
+        locked_repos = []
+    if not isinstance(locked_repos, list) or any(not isinstance(r, str) or not r.strip() for r in locked_repos):
+        die(f'invalid driver config at {path}: lockedRepos must be an array of non-empty strings', 1)
+    github_app = parsed.get('githubApp')
+    if github_app is not None:
+        if not isinstance(github_app, dict):
+            die(f'invalid driver config at {path}: githubApp must be a JSON object', 1)
+        for field in ('appId', 'installationId', 'privateKeyPath'):
+            if field in github_app and github_app[field] is not None:
+                if not isinstance(github_app[field], str) or not github_app[field].strip():
+                    die(f'invalid driver config at {path}: githubApp.{field} must be a non-empty string', 1)
+    return {'lockedRepos': [r.strip() for r in locked_repos], 'githubApp': github_app}
+
+
+def is_repo_locked(repo: str) -> bool:
+    cfg = load_driver_config()
+    target = repo.strip().lower()
+    if not target:
+        return False
+    return any(r.strip().lower() == target for r in cfg.get('lockedRepos', []))
+
+
+def fetch_pr(repo: str, number: int) -> Json:
+    data = json.loads(gh('api', 'graphql', '-f', f'query={GH_QUERY}', '-f', f'owner={repo.split("/")[0]}',
+                         '-f', f'name={repo.split("/")[1]}', '-F', f'number={number}').stdout)
+    return data['data']['repository']['pullRequest'] or {}
+
+
 # -- the gate ---------------------------------------------------------------------------------
-def evaluate(repo: str, number: int, *, auto: bool = False) -> list[Json]:
+def evaluate(repo: str, number: int, *, auto: bool = False, locked: bool = False) -> list[Json]:
     checks: list[Json] = []
 
     def add(name: str, ok: bool, detail: str) -> None:
@@ -3569,9 +3618,7 @@ def evaluate(repo: str, number: int, *, auto: bool = False) -> list[Json]:
 
     pr: Json = {}
     try:
-        data = json.loads(gh('api', 'graphql', '-f', f'query={GH_QUERY}', '-f', f'owner={repo.split("/")[0]}',
-                             '-f', f'name={repo.split("/")[1]}', '-F', f'number={number}').stdout)
-        pr = data['data']['repository']['pullRequest'] or {}
+        pr = fetch_pr(repo, number)
     except (RuntimeError, ValueError, KeyError) as e:
         add('github', False, f'cannot read {repo}#{number}: {e}')
 
@@ -4000,19 +4047,51 @@ def evaluate(repo: str, number: int, *, auto: bool = False) -> list[Json]:
     add('threads', not open_threads,
         'unresolved: ' + ', '.join(f'{t.get("path")}:{t.get("line")}' for t in open_threads) if open_threads
         else 'no unresolved review threads')
+    if locked and pr.get('mergeable') == 'UNKNOWN':
+        retry_delay = 0.0 if os.environ.get('FULLSEND_GATE_NO_WAIT') == '1' else (5.0 / 3.0)
+        for _ in range(3):
+            if retry_delay > 0:
+                time.sleep(retry_delay)
+            try:
+                pr = fetch_pr(repo, number)
+            except RuntimeError:
+                break
+            if pr.get('mergeable') != 'UNKNOWN':
+                break
+
     ms = pr.get('mergeStateStatus')
+    mergeable = pr.get('mergeable')
     # With --auto, BLOCKED is fine while it only waits on required checks, but not on a missing approval.
+    # With --locked, BLOCKED is accepted only when mergeable == MERGEABLE, reviewDecision is not blocking,
+    # and every other gate check passed.
     approval_missing = pr.get('reviewDecision') in ('REVIEW_REQUIRED', 'CHANGES_REQUESTED')
-    ok_states = {'CLEAN', 'HAS_HOOKS', 'UNSTABLE'} | ({'BLOCKED'} if auto and not approval_missing else set())
-    add('merge_state', ms in ok_states,
-        f'mergeStateStatus {ms}' + ('' if ms in ok_states else
-        f': a required approval is missing (reviewDecision {pr.get("reviewDecision")}); ask the user' if ms == 'BLOCKED' and approval_missing
-        else {
+    other_checks_ok = all(c['status'] == 'PASS' for c in checks)
+    locked_blocked_ok = (
+        locked
+        and ms == 'BLOCKED'
+        and mergeable == 'MERGEABLE'
+        and not approval_missing
+        and other_checks_ok
+    )
+    ok_states = {'CLEAN', 'HAS_HOOKS', 'UNSTABLE'} | (
+        {'BLOCKED'} if (auto and not approval_missing) or locked_blocked_ok else set()
+    )
+    if ms in ok_states:
+        ms_detail = f'mergeStateStatus {ms}'
+    elif ms == 'BLOCKED' and approval_missing:
+        ms_detail = f'mergeStateStatus {ms}: a required approval is missing (reviewDecision {pr.get("reviewDecision")}); ask the user'
+    elif locked and ms == 'BLOCKED' and mergeable != 'MERGEABLE':
+        ms_detail = f'mergeStateStatus {ms}: mergeable is {mergeable} (expected MERGEABLE)'
+    elif locked and ms == 'BLOCKED' and not other_checks_ok:
+        ms_detail = f'mergeStateStatus {ms}: other gate checks failed'
+    else:
+        ms_detail = f'mergeStateStatus {ms}' + {
             'BEHIND': ': rebase onto the base branch, then prove and record again',
             'DIRTY': ': resolve the conflicts with the base branch',
             'BLOCKED': ': branch protection blocks it (a required approval or check)',
             'DRAFT': ': mark the PR ready',
-        }.get(ms, ': GitHub has not computed it yet, or it cannot merge; check again')))
+        }.get(ms, ': GitHub has not computed it yet, or it cannot merge; check again')
+    add('merge_state', ms in ok_states, ms_detail)
     return checks
 
 
@@ -4043,11 +4122,13 @@ def cmd_drop(args: argparse.Namespace) -> int:
 
 def cmd_check(args: argparse.Namespace) -> int:
     repo, number = repo_and_pr(args)
-    return report(evaluate(repo, number, auto=args.auto), args.json)
+    return report(evaluate(repo, number, auto=args.auto, locked=args.locked), args.json)
 
 
 def cmd_merge(args: argparse.Namespace) -> int:
     repo, number = repo_and_pr(args)
+    if args.locked or is_repo_locked(repo):
+        die(f'locked repository {repo} merges only through the fullsend driver, not `gate merge`', 1)
     checks = evaluate(repo, number, auto=args.auto)
     if report(checks, False) != 0:
         print('gate: not merging', file=sys.stderr)
@@ -4182,12 +4263,14 @@ def main(argv: list[str] | None = None) -> int:
         if name == 'check':
             c.add_argument('--json', action='store_true', help='print JSON instead of lines')
             c.add_argument('--auto', action='store_true', help='check readiness for `gate merge --auto`')
+            c.add_argument('--locked', action='store_true', help='check readiness for a locked repository merged by the fullsend driver')
         else:
             c.add_argument('--method', choices=['squash', 'merge', 'rebase'],
                            help='needed when the repo allows more than one; use the one recent PRs used')
             c.add_argument('--auto', action='store_true',
                            help='for repos that use auto-merge or a merge queue: allow required checks still running, and let '
                                 'GitHub merge when they pass (still pinned to this head; merges directly if it can now)')
+            c.add_argument('--locked', action='store_true', help='refuse merge in locked mode (locked repos merge only through the driver)')
     args = p.parse_args(argv)
     if args.cmd == 'record' and args.step in ('proof', 'bugfix-test') and args.command[:1] == ['--']:
         args.command = args.command[1:]
