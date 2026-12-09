@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { assembleBrief } from "./brief.ts";
 import { CheckerNoOutputError, runChecker } from "./checker.ts";
 import {  initializeRun } from "./driver.ts";
@@ -69,7 +69,12 @@ function writeRealGateFakeGh(opts: Parameters<typeof writeFakeGh>[0]) {
 }
 
 function realGateRunOverrides(fakeGhPath: string, extraEnv?: Record<string, string | undefined>): Partial<PipelineOptions> {
-  const env: Record<string, string | undefined> = { ...process.env, TSTACK_GH: fakeGhPath, ...extraEnv };
+  const env: Record<string, string | undefined> = {
+    ...process.env,
+    FULLSEND_CONFIG_PATH: join(dirname(fakeGhPath), "driver-config.json"),
+    TSTACK_GH: fakeGhPath,
+    ...extraEnv,
+  };
   const prClient = new GhPrClient({ ghBin: fakeGhPath });
   return {
     env,

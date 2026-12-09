@@ -6,7 +6,9 @@ import { type AgentTurnPhase, type AgentTurnProgress, type AgentTurnRef, runAgen
 import { buildBuilderIntegrityRubricSection, buildLockedEntryPointBuilderSection, buildOwnerClarificationsSection, buildTestBudgetBuilderSection } from "./brief.ts";
 import { createIsolatedCheckout, reconcileAllPendingCappedCheckers } from "./checker.ts";
 import { isRecord, omitUndefined, readInt, readNumber, readString, readStringArray, readTrimmed } from "./codec.ts";
+import { DriverConfigError, isRepoLocked, loadDriverConfig } from "./config.ts";
 import { type DriverOptions, openMcpClient } from "./driver.ts";
+import { DriverGitHubAppTokenProvider, GitHubAppAuthError, type GitHubAppTokenProvider } from "./github_app.ts";
 import type { Grader } from "./grader.ts";
 import { GhIssueFiler } from "./issue.ts";
 import {
@@ -2225,11 +2227,35 @@ function buildPipelineContext(params: {
   readonly cliLockPath: string;
   readonly warnWindowMs: number;
   readonly setOwnedClient: (client: McpClient | undefined) => void;
-}): PipelineContext {
+}): { readonly ctx: PipelineContext; readonly startupConfigError?: Error } {
   const { runId, opts, env, stateDir, runPaths, replayState, priorStoppedBeforeResume, driverOpts, cliLockPath, warnWindowMs, setOwnedClient } = params;
+  let lockedRepo = false;
+  let appTokenProvider: GitHubAppTokenProvider | undefined;
+  let startupConfigError: Error | undefined;
+  try {
+    const driverConfig = loadDriverConfig(env);
+    const repoForLock = replayState.repoSlug?.trim() || "";
+    lockedRepo = repoForLock ? isRepoLocked(driverConfig, repoForLock) : false;
+    if (lockedRepo) {
+      appTokenProvider = new DriverGitHubAppTokenProvider({ app: driverConfig.githubApp });
+    }
+  } catch (err) {
+    if (err instanceof DriverConfigError || err instanceof GitHubAppAuthError) {
+      startupConfigError = err;
+    } else {
+      throw err;
+    }
+  }
+
   const issueFiler = opts.issueFiler ?? new GhIssueFiler();
-  const prClient = opts.prClient ?? new GhPrClient();
-  const mergeRunner = opts.mergeRunner ?? new GateMergeRunner({ prClient, gatePath: opts.gatePath });
+  const prClient = opts.prClient ?? new GhPrClient(appTokenProvider ? { appTokenProvider } : undefined);
+  const mergeRunner =
+    opts.mergeRunner ??
+    new GateMergeRunner({
+      prClient,
+      gatePath: opts.gatePath,
+      ...(lockedRepo ? { locked: true, appTokenProvider } : {}),
+    });
   const pushBranch = opts.pushBranch ?? defaultPushBranch;
   const buildRunner = opts.buildRunner ?? runDefaultT3Build;
   const fixRunner = opts.fixRunner ?? runDefaultT3Fix;
@@ -2461,7 +2487,7 @@ function buildPipelineContext(params: {
   };
 
   const ctx: PipelineContext = {
-    runId, opts, env, stateDir, runPaths, issueFiler, prClient, mergeRunner, pushBranch,
+    runId, opts, env, lockedRepo, stateDir, runPaths, issueFiler, prClient, mergeRunner, pushBranch,
     buildRunner, fixRunner, proofRunner, sweepRunner, integrityScanner, effectiveGateRecorder,
     ...(opts.correctionRunner ? { correctionRunner: opts.correctionRunner } : {}),
     fetchBase, cliLockPath, driverOpts, warnWindowMs,
@@ -2488,7 +2514,7 @@ function buildPipelineContext(params: {
     runReviewForHead: (h, b, bb, c) => runReviewForHead(ctx, h, b, bb, c),
     runPrStage: (h, b, bb) => runPrStage(ctx, h, b, bb),
   };
-  return ctx;
+  return { ctx, startupConfigError };
 }
 
 const PIPELINE_STAGES: ReadonlyArray<PipelineStage> = [
@@ -2545,7 +2571,7 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
 
     const effectiveMcpUrl = opts.mcpUrl?.trim() || replay.state.mcpUrl || env.FULLSEND_MCP_URL?.trim();
     const driverOpts: DriverOptions = { ...opts, ...(effectiveMcpUrl ? { mcpUrl: effectiveMcpUrl } : {}) };
-    const ctx = buildPipelineContext({
+    const { ctx, startupConfigError } = buildPipelineContext({
       runId, opts, env, stateDir, runPaths, replayState: replay.state, priorStoppedBeforeResume,
       driverOpts, cliLockPath, warnWindowMs, setOwnedClient: (c) => { ownedClient = c; },
     });
@@ -2554,6 +2580,9 @@ export async function runPipeline(runId: string, opts: PipelineOptions = {}): Pr
     ctx.append("worker_started", replay.state.currentStage, `${runId}:worker:${process.pid}`, { pid: process.pid });
 
     try {
+      if (startupConfigError) {
+        throw startupConfigError;
+      }
       for (const stage of PIPELINE_STAGES) {
         const terminal = await stage.run(ctx);
         if (terminal) return terminal;

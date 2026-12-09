@@ -3,6 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { formatDecisionMadeForYou } from "./arbiter.ts";
 import { omitUndefined } from "./codec.ts";
+import { GitHubAppAuthError, type GitHubAppTokenProvider, type HttpRequestFn } from "./github_app.ts";
 import { type GhRunner } from "./issue.ts";
 import type { CiCheckItemRecord, ReplayedRunState } from "./journal.ts";
 import { FULL_SHA_RE } from "./schemas.ts";
@@ -498,7 +499,41 @@ export interface PrChecksSnapshot {
   readonly missingRequiredChecks?: ReadonlyArray<string>;
   readonly headObserved?: boolean;
   readonly mergeStateStatus?: string;
+  readonly mergeable?: string;
+  readonly reviewDecision?: string;
   readonly summary: string;
+}
+
+export function isPrMergeStateReady(
+  snap: PrChecksSnapshot,
+  opts: {
+    readonly locked: boolean;
+    readonly requiredPolicyResolved?: boolean;
+    readonly requiredWorkflowCount?: number;
+  },
+): boolean {
+  if (snap.mergeStateStatus !== undefined && PR_READY_MERGE_STATES.has(snap.mergeStateStatus)) {
+    return true;
+  }
+  if (!opts.locked) {
+    return false;
+  }
+  if (snap.mergeStateStatus !== "BLOCKED") {
+    return false;
+  }
+  if (opts.requiredPolicyResolved !== true) {
+    return false;
+  }
+  if (opts.requiredWorkflowCount !== 0) {
+    return false;
+  }
+  if (snap.mergeable !== "MERGEABLE") {
+    return false;
+  }
+  if (snap.reviewDecision === "REVIEW_REQUIRED" || snap.reviewDecision === "CHANGES_REQUESTED") {
+    return false;
+  }
+  return snap.state === "green";
 }
 
 export interface PrClient {
@@ -1252,14 +1287,46 @@ const PR_ROLLUP_CONTEXTS_GRAPHQL = `query($owner: String!, $name: String!, $numb
 }`;
 
 export class GhPrClient implements PrClient {
+  private readonly ghBin: string;
   private readonly runGh: GhRunner;
+  private readonly runGhWithEnv?: (
+    args: ReadonlyArray<string>,
+    envOverrides?: Record<string, string>,
+  ) => ReturnType<GhRunner>;
+  private readonly appTokenProvider?: GitHubAppTokenProvider;
 
   constructor(opts?: {
     readonly ghBin?: string;
     readonly runGh?: GhRunner;
+    readonly runGhWithEnv?: (
+      args: ReadonlyArray<string>,
+      envOverrides?: Record<string, string>,
+    ) => ReturnType<GhRunner>;
+    readonly appTokenProvider?: GitHubAppTokenProvider;
   }) {
-    const ghBin = opts?.ghBin?.trim() || process.env.TSTACK_GH?.trim() || "gh";
-    this.runGh = opts?.runGh ?? defaultGhRunner(ghBin);
+    this.ghBin = opts?.ghBin?.trim() || process.env.TSTACK_GH?.trim() || "gh";
+    this.runGh = opts?.runGh ?? defaultGhRunner(this.ghBin);
+    this.runGhWithEnv = opts?.runGhWithEnv;
+    this.appTokenProvider = opts?.appTokenProvider;
+  }
+
+  private execGhWithEnv(args: ReadonlyArray<string>, envOverrides?: Record<string, string>): ReturnType<GhRunner> {
+    if (!envOverrides) {
+      return this.runGh(args);
+    }
+    if (this.runGhWithEnv) {
+      return this.runGhWithEnv(args, envOverrides);
+    }
+    const proc = Bun.spawnSync([this.ghBin, ...args], {
+      stdout: "pipe",
+      stderr: "pipe",
+      env: { ...process.env, ...envOverrides },
+    });
+    return {
+      exitCode: proc.exitCode,
+      stdout: proc.stdout.toString("utf8"),
+      stderr: proc.stderr.toString("utf8"),
+    };
   }
 
   async listOpenPrsForBranch(query: {
@@ -1417,6 +1484,10 @@ export class GhPrClient implements PrClient {
     readonly baseBranch: string;
     readonly headSha: string;
   }): Promise<RepoChecksPolicy> {
+    const policyEnv = this.appTokenProvider
+      ? { GH_TOKEN: await this.appTokenProvider.getInstallationToken() }
+      : undefined;
+    const runPolicyGh = (args: ReadonlyArray<string>) => this.execGhWithEnv(args, policyEnv);
     const encodedBase = encodeURIComponent(query.baseBranch);
     const required: RequiredStatusCheck[] = [];
     const diagnostics: string[] = [];
@@ -1433,7 +1504,7 @@ export class GhPrClient implements PrClient {
         break;
       }
       seenRulesPages.add(nextRulesPath);
-      const rulesRaw = this.runGh(["api", "-i", nextRulesPath]);
+      const rulesRaw = runPolicyGh(["api", "-i", nextRulesPath]);
       const rulesRes = parseGhApiResponse(rulesRaw);
       throwIfTransientGitHubError("rulesets lookup", rulesRaw, rulesRes);
       if (rulesRes.status === 200 && Array.isArray(rulesRes.body)) {
@@ -1477,7 +1548,7 @@ export class GhPrClient implements PrClient {
 
     // 2. Classic branch protection required status checks (with branch metadata fallback for tokens lacking Administration:read)
     let protectionResolved = false;
-    const protRaw = this.runGh([
+    const protRaw = runPolicyGh([
       "api",
       "-i",
       `repos/${query.repo}/branches/${encodedBase}/protection/required_status_checks`,
@@ -1527,7 +1598,7 @@ export class GhPrClient implements PrClient {
     // Fallback: GET /repos/{repo}/branches/{base} requires only Contents:read and reports `protected: false`
     // for unprotected branches even when the token lacks Administration:read for /protection.
     if (!protectionResolved && (protRes.status === 403 || protRes.status === 404)) {
-      const branchRaw = this.runGh(["api", "-i", `repos/${query.repo}/branches/${encodedBase}`]);
+      const branchRaw = runPolicyGh(["api", "-i", `repos/${query.repo}/branches/${encodedBase}`]);
       const branchRes = parseGhApiResponse(branchRaw);
       throwIfTransientGitHubError("branch metadata lookup", branchRaw, branchRes);
       if (
@@ -1554,7 +1625,7 @@ export class GhPrClient implements PrClient {
     // 3. GitHub Actions permissions & active workflows (advisory only)
     let actionsEnabled: boolean | undefined;
     let activeWorkflowCount: number | undefined;
-    const permRaw = this.runGh(["api", "-i", `repos/${query.repo}/actions/permissions`]);
+    const permRaw = runPolicyGh(["api", "-i", `repos/${query.repo}/actions/permissions`]);
     const permRes = parseGhApiResponse(permRaw);
     throwIfTransientGitHubError("actions permissions lookup", permRaw, permRes);
     if (permRes.status === 200 && typeof permRes.body === "object" && permRes.body !== null && !Array.isArray(permRes.body)) {
@@ -1563,7 +1634,7 @@ export class GhPrClient implements PrClient {
     }
 
     if (actionsEnabled !== false) {
-      const wfRaw = this.runGh(["api", "-i", `repos/${query.repo}/actions/workflows`]);
+      const wfRaw = runPolicyGh(["api", "-i", `repos/${query.repo}/actions/workflows`]);
       const wfRes = parseGhApiResponse(wfRaw);
       throwIfTransientGitHubError("actions workflows lookup", wfRaw, wfRes);
       if (wfRes.status === 200 && typeof wfRes.body === "object" && wfRes.body !== null && !Array.isArray(wfRes.body)) {
@@ -1601,7 +1672,7 @@ export class GhPrClient implements PrClient {
       "--repo",
       query.repo,
       "--json",
-      "headRefOid,mergeStateStatus,statusCheckRollup",
+      "headRefOid,mergeStateStatus,mergeable,reviewDecision,statusCheckRollup",
     ]);
     if (res.exitCode !== 0) {
       throw new GitHubApiError(
@@ -1611,10 +1682,14 @@ export class GhPrClient implements PrClient {
     const parsed = JSON.parse(res.stdout) as {
       headRefOid?: unknown;
       mergeStateStatus?: unknown;
+      mergeable?: unknown;
+      reviewDecision?: unknown;
       statusCheckRollup?: unknown;
     };
     const observedHead = typeof parsed.headRefOid === "string" ? parsed.headRefOid : undefined;
     const mergeStateStatus = typeof parsed.mergeStateStatus === "string" ? parsed.mergeStateStatus : undefined;
+    const mergeable = typeof parsed.mergeable === "string" ? parsed.mergeable : undefined;
+    const reviewDecision = typeof parsed.reviewDecision === "string" ? parsed.reviewDecision : undefined;
 
     let checkRunsWithApp: EvaluatedCheckRunWithApp[] | undefined;
     const requiredWithApp = (query.requiredChecks ?? []).filter(
@@ -1731,11 +1806,16 @@ export class GhPrClient implements PrClient {
       }
     }
 
-    return evaluateStatusCheckRollup(parsed.statusCheckRollup, query.headSha, observedHead, {
+    const snap = evaluateStatusCheckRollup(parsed.statusCheckRollup, query.headSha, observedHead, {
       ...(query.requiredChecks ? { requiredChecks: query.requiredChecks } : {}),
       ...(checkRunsWithApp ? { checkRunsWithApp } : {}),
       ...(mergeStateStatus ? { mergeStateStatus } : {}),
     });
+    return {
+      ...snap,
+      ...(mergeable !== undefined ? { mergeable } : {}),
+      ...(reviewDecision !== undefined ? { reviewDecision } : {}),
+    };
   }
 }
 
@@ -1749,12 +1829,53 @@ export function defaultGatePath(): string {
  * confirms `MERGED` and exact 40-hex `mergeCommitSha` via `PrClient.getPr`, and requires matching
  * `headSha` when adopting an already-merged PR on resume.
  */
+function mapMergePutFailureToGateChecks(status: number, message: string): ReadonlyArray<GateCheckItem> {
+  if (
+    /merge commits? (?:are|is) not allowed|squash merges? (?:are|is) not allowed|rebase merges? (?:are|is) not allowed|method is not allowed|not allowed on this repository/iu.test(
+      message,
+    )
+  ) {
+    return [];
+  }
+  if (/base branch was modified|out[- ]of[- ]date|behind/iu.test(message)) {
+    return [{ name: "merge_state", status: "FAIL", detail: `mergeStateStatus BEHIND: ${message}` }];
+  }
+  if (/merge conflict|conflicting|dirty/iu.test(message)) {
+    return [{ name: "merge_state", status: "FAIL", detail: `mergeStateStatus DIRTY: ${message}` }];
+  }
+  if (/required status check/iu.test(message)) {
+    return [{ name: "checks", status: "FAIL", detail: message }];
+  }
+  if (/review is required|required approving review/iu.test(message)) {
+    return [
+      {
+        name: "merge_state",
+        status: "FAIL",
+        detail: `mergeStateStatus BLOCKED: a required approval is missing (${message})`,
+      },
+    ];
+  }
+  return [{ name: "merge_state", status: "FAIL", detail: `HTTP ${status}: ${message}` }];
+}
+
+const defaultMergeHttpRequest: HttpRequestFn = async (url, init) => {
+  const res = await fetch(url, init);
+  return {
+    status: res.status,
+    text: () => res.text(),
+  };
+};
+
 export class GateMergeRunner implements MergeRunner {
   private readonly prClient: PrClient;
   private readonly gatePath: string;
   private readonly pythonBin: string;
   private readonly execCmd: CommandExec;
   private readonly fetchBase?: (repoRoot: string, baseBranch: string) => FetchBaseResult;
+  private readonly locked: boolean;
+  private readonly appTokenProvider?: GitHubAppTokenProvider;
+  private readonly httpRequest: HttpRequestFn;
+  private readonly apiBaseUrl: string;
   readonly usesLiveFetch: boolean;
 
   constructor(opts: {
@@ -1763,12 +1884,20 @@ export class GateMergeRunner implements MergeRunner {
     readonly pythonBin?: string;
     readonly execCmd?: CommandExec;
     readonly fetchBase?: (repoRoot: string, baseBranch: string) => FetchBaseResult;
+    readonly locked?: boolean;
+    readonly appTokenProvider?: GitHubAppTokenProvider;
+    readonly httpRequest?: HttpRequestFn;
+    readonly apiBaseUrl?: string;
   }) {
     this.prClient = opts.prClient;
     this.gatePath = opts.gatePath?.trim() || defaultGatePath();
     this.pythonBin = opts.pythonBin?.trim() || "python3";
     this.execCmd = opts.execCmd ?? defaultCommandExec;
     this.fetchBase = opts.fetchBase ?? (opts.execCmd ? undefined : fetchOriginBaseBranch);
+    this.locked = opts.locked === true;
+    this.appTokenProvider = opts.appTokenProvider;
+    this.httpRequest = opts.httpRequest ?? defaultMergeHttpRequest;
+    this.apiBaseUrl = (opts.apiBaseUrl ?? "https://api.github.com").replace(/\/+$/u, "");
     this.usesLiveFetch = Boolean(this.fetchBase);
   }
 
@@ -1826,21 +1955,9 @@ export class GateMergeRunner implements MergeRunner {
       this.fetchBase(input.repoRoot, effectiveBaseBranch);
     }
 
-    const cmd = [
-      this.pythonBin,
-      this.gatePath,
-      "merge",
-      "--repo",
-      input.repo,
-      "--pr",
-      String(input.prNumber),
-      "--method",
-      method,
-    ];
     await input.onBeforeGateInvoke?.();
-    const res = await this.execCmd(cmd, input.repoRoot);
-    if (res.exitCode !== 0) {
-      const detail = [res.stderr.trim(), res.stdout.trim()].filter(Boolean).join("\n");
+
+    if (this.locked) {
       const checkCmd = [
         this.pythonBin,
         this.gatePath,
@@ -1849,29 +1966,119 @@ export class GateMergeRunner implements MergeRunner {
         input.repo,
         "--pr",
         String(input.prNumber),
+        "--locked",
         "--json",
       ];
-      let checks: ReadonlyArray<GateCheckItem> = [];
-      try {
-        const checkRes = await this.execCmd(checkCmd, input.repoRoot);
+      const checkRes = await this.execCmd(checkCmd, input.repoRoot);
+      if (checkRes.exitCode !== 0) {
+        const detail = [checkRes.stderr.trim(), checkRes.stdout.trim()].filter(Boolean).join("\n");
         const jsonChecks = parseGateCheckJson(checkRes.stdout);
-        // If a transient failure (e.g. `FAIL checks: still running`) cleared between `gate merge`
-        // and `gate check --json`, preserve the original `gate merge` refusal rows so it routes
-        // through the matching retry/CI path instead of falling back to `merge_precheck_refused`.
-        checks =
+        const checks =
           jsonChecks && jsonChecks.some((c) => c.status === "FAIL")
             ? jsonChecks
             : parseGateCheckText(detail);
-      } catch {
-        checks = parseGateCheckText(detail);
+        throw classifyGateRefusal({
+          checks,
+          rawDetail: detail,
+          prNumber: input.prNumber,
+          prUrl: before.url,
+          method,
+        });
       }
-      throw classifyGateRefusal({
-        checks,
-        rawDetail: detail,
-        prNumber: input.prNumber,
-        prUrl: before.url,
-        method,
+
+      if (!this.appTokenProvider) {
+        throw new GitHubAppAuthError(
+          `Locked repository '${input.repo}' requires a GitHub App token provider to merge.`,
+        );
+      }
+      const appToken = await this.appTokenProvider.getInstallationToken();
+      const mergeUrl = `${this.apiBaseUrl}/repos/${input.repo}/pulls/${input.prNumber}/merge`;
+      const putRes = await this.httpRequest(mergeUrl, {
+        method: "PUT",
+        headers: {
+          Authorization: `Bearer ${appToken}`,
+          Accept: "application/vnd.github+json",
+          "Content-Type": "application/json",
+          "X-GitHub-Api-Version": "2022-11-28",
+          "User-Agent": "tstack-fullsend-driver",
+        },
+        body: JSON.stringify({
+          sha: input.headSha,
+          merge_method: method,
+        }),
       });
+      const bodyText = await putRes.text();
+      if (putRes.status === 405 || putRes.status === 409) {
+        let message = bodyText.trim();
+        try {
+          const parsed = JSON.parse(bodyText) as { message?: unknown };
+          if (typeof parsed.message === "string" && parsed.message.trim()) {
+            message = parsed.message.trim();
+          }
+        } catch {
+          // Use raw body text.
+        }
+        throw classifyGateRefusal({
+          checks: mapMergePutFailureToGateChecks(putRes.status, message),
+          rawDetail: message || `HTTP ${putRes.status}`,
+          prNumber: input.prNumber,
+          prUrl: before.url,
+          method,
+        });
+      }
+      if (putRes.status < 200 || putRes.status >= 300) {
+        throw new GitHubApiError(
+          `GitHub merge PUT failed for ${input.repo}#${input.prNumber} (HTTP ${putRes.status}): ${bodyText.trim() || "no response body"}`,
+          putRes.status,
+        );
+      }
+    } else {
+      const cmd = [
+        this.pythonBin,
+        this.gatePath,
+        "merge",
+        "--repo",
+        input.repo,
+        "--pr",
+        String(input.prNumber),
+        "--method",
+        method,
+      ];
+      const res = await this.execCmd(cmd, input.repoRoot);
+      if (res.exitCode !== 0) {
+        const detail = [res.stderr.trim(), res.stdout.trim()].filter(Boolean).join("\n");
+        const checkCmd = [
+          this.pythonBin,
+          this.gatePath,
+          "check",
+          "--repo",
+          input.repo,
+          "--pr",
+          String(input.prNumber),
+          "--json",
+        ];
+        let checks: ReadonlyArray<GateCheckItem> = [];
+        try {
+          const checkRes = await this.execCmd(checkCmd, input.repoRoot);
+          const jsonChecks = parseGateCheckJson(checkRes.stdout);
+          // If a transient failure (e.g. `FAIL checks: still running`) cleared between `gate merge`
+          // and `gate check --json`, preserve the original `gate merge` refusal rows so it routes
+          // through the matching retry/CI path instead of falling back to `merge_precheck_refused`.
+          checks =
+            jsonChecks && jsonChecks.some((c) => c.status === "FAIL")
+              ? jsonChecks
+              : parseGateCheckText(detail);
+        } catch {
+          checks = parseGateCheckText(detail);
+        }
+        throw classifyGateRefusal({
+          checks,
+          rawDetail: detail,
+          prNumber: input.prNumber,
+          prUrl: before.url,
+          method,
+        });
+      }
     }
 
     const after = await this.prClient.getPr({ repo: input.repo, number: input.prNumber });
