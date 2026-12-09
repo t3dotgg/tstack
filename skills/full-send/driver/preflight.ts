@@ -72,7 +72,7 @@ export interface PreflightOptions {
   readonly nowMs?: number;
   readonly tokenWarnWindowMs?: number;
   readonly fetchImpl?: typeof fetch;
-  /** Enable dynamic Epoch 0 resolution via `t3_resolve_models(mode: "initial")` when no static v1 lock overrides it. */
+  /** Enable dynamic Epoch 0 resolution via `t3_resolve_models` when no static v1 lock overrides it. */
   readonly dynamicRouting?: boolean;
   /** Skip full-lock capability validation (used on Lock v2 resume where only non-finished slots are validated via `t3_validate_assignment`). */
   readonly skipLockCapabilityValidation?: boolean;

@@ -125,6 +125,21 @@ export const SLOT_SPECS: Readonly<Record<SlotName, SlotSpec>> = {
   },
 };
 
+/**
+ * T3 Code `model-routing` eval IDs required for each full-send slot.
+ * Kept separate from `SLOT_SPECS[*].requiresEvals` to preserve the lock-graph contract schema.
+ */
+export const SLOT_EVAL_IDS: Readonly<Record<SlotName, readonly [string, ...string[]]>> = {
+  builder: ["repo-edit"],
+  fix_builder: ["repo-edit"],
+  key_writer_a: ["answer-key-authoring"],
+  key_writer_b: ["answer-key-authoring"],
+  key_arbiter: ["code-review"],
+  integrity_judge: ["test-integrity"],
+  reviewer: ["code-review"],
+  review_arbiter: ["code-review"],
+};
+
 export type EdgeScope = "history";
 
 /**

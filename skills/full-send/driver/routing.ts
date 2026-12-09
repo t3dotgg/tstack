@@ -13,6 +13,7 @@ import {
   DISTINCT_FAMILY_EDGES,
   evaluateDistinctFamilyEdges,
   GRAPH_SLOTS,
+  SLOT_EVAL_IDS,
   SLOT_SPECS,
   type SlotName,
 } from "./graph.ts";
@@ -28,6 +29,7 @@ import {
   type ReplayedRunState,
   replayJournal,
   replayJournalIfPresent,
+  sha256Bytes,
   slotHistory,
   type WriteAttemptRecord,
 } from "./journal.ts";
@@ -49,6 +51,8 @@ import {
   reportRouteHealth,
   resolveModels,
   type RouteErrorClass,
+  type T3ModelRoutingCandidateRef,
+  type T3ResolveConstraint,
   type T3ResolveModelsPin,
   type T3ResolveSlotRequest,
   type T3ValidateAssignmentSlotInput,
@@ -76,23 +80,53 @@ export function isReplaceableRefusalCode(code: string): boolean {
   return REPLACEABLE_CODES.has(code);
 }
 
-export function buildResolveSlotRequests(): ReadonlyArray<T3ResolveSlotRequest> {
-  return GRAPH_SLOTS.map((slot) => ({
-    slot,
-    requiresEvals: SLOT_SPECS[slot].requiresEvals,
+export function buildResolveSlotRequests(opts?: {
+  readonly pinned?: Readonly<Partial<Record<SlotName, T3ResolveModelsPin>>>;
+}): ReadonlyArray<T3ResolveSlotRequest> {
+  return GRAPH_SLOTS.map((slot) => {
+    const req = SLOT_SPECS[slot].requiresEvals[0];
+    const pin = opts?.pinned?.[slot];
+    return omitUndefined({
+      slot,
+      access: req.access,
+      structuredOutput: false,
+      weight: req.usageWeight,
+      requiresEvals: [...SLOT_EVAL_IDS[slot]],
+      pinned: pin,
+    });
+  });
+}
+
+export function buildResolveConstraints(): ReadonlyArray<T3ResolveConstraint> {
+  return DISTINCT_FAMILY_EDGES.map((e) => ({
+    slots: [e.left, e.right] as const,
+    kind: "different_family" as const,
   }));
 }
 
-export function buildDistinctFamilyEdgeRequests(): ReadonlyArray<{
-  readonly left: SlotName;
-  readonly right: SlotName;
-  readonly scope: "history";
-}> {
-  return DISTINCT_FAMILY_EDGES.map((e) => ({
-    left: e.left,
-    right: e.right,
-    scope: e.scope,
-  }));
+export function flattenHistoricalFamilies(
+  history: Readonly<Partial<Record<SlotName, ReadonlyArray<string>>>>,
+): ReadonlyArray<string> {
+  const families = new Set<string>();
+  for (const list of Object.values(history)) {
+    if (!list) continue;
+    for (const family of list) {
+      const trimmed = family.trim();
+      if (trimmed.length > 0) families.add(trimmed);
+    }
+  }
+  return [...families].sort();
+}
+
+function synthesizeSnapshotId(assignments: Readonly<Partial<Record<SlotName, RoleLockConfigV2>>>): string {
+  const canonical = GRAPH_SLOTS.map((slot) => {
+    const role = assignments[slot];
+    return role
+      ? [slot, role.provider, role.model, role.canonicalModel, role.family, resolvedRouteKey(role.resolvedRoute) ?? ""]
+      : [slot, ""];
+  });
+  const digest = sha256Bytes(Buffer.from(JSON.stringify(canonical), "utf8")).slice(0, 16);
+  return `mr-${digest}`;
 }
 
 export function resolvedRouteKey(route: ResolvedRouteValue | undefined): string | undefined {
@@ -272,7 +306,7 @@ export function classifyRouteError(err: unknown): ClassifiedRouteError | undefin
 }
 
 /**
- * Calls `t3_resolve_models(mode: "initial")` and validates the resulting Lock v2 Epoch 0 snapshot.
+ * Calls `t3_resolve_models` and validates the resulting Lock v2 Epoch 0 snapshot.
  */
 export async function resolveInitialEpoch0Lock(client: McpToolCaller): Promise<{
   readonly lock: LockFileV2;
@@ -280,9 +314,8 @@ export async function resolveInitialEpoch0Lock(client: McpToolCaller): Promise<{
   readonly snapshotId: string;
 }> {
   const reply = await resolveModels(client, {
-    mode: "initial",
     slots: buildResolveSlotRequests(),
-    distinctFamilyEdges: buildDistinctFamilyEdgeRequests(),
+    constraints: buildResolveConstraints(),
   });
   if (!reply.ok) {
     if (reply.status === "quota_exhausted") {
@@ -294,19 +327,20 @@ export async function resolveInitialEpoch0Lock(client: McpToolCaller): Promise<{
     }
     throw new RouteFailoverStopError({
       stopReason: "route_unsatisfiable",
-      message: reply.reason ?? "t3_resolve_models(mode: 'initial') could not satisfy the slot constraint graph.",
+      message: reply.reason ?? "t3_resolve_models could not satisfy the slot constraint graph.",
     });
   }
+  const snapshotId = reply.snapshotId || synthesizeSnapshotId(reply.assignments);
   const rawLock = {
     version: 2,
-    snapshotId: reply.snapshotId,
+    snapshotId,
     checkerCaps: reply.checkerCaps,
     roles: reply.assignments,
   };
   const checked = validateLockFile(rawLock);
   if (!checked.ok || checked.lock.version !== 2) {
     const errs = checked.ok ? ["Expected Lock v2 snapshot."] : checked.errors;
-    throw new Error(`t3_resolve_models(mode: 'initial') returned invalid Lock v2 snapshot: ${errs.join("; ")}`);
+    throw new Error(`t3_resolve_models returned invalid Lock v2 snapshot: ${errs.join("; ")}`);
   }
   const lockBytes = Buffer.from(serializeLockSnapshot(checked.lock), "utf8");
   return {
@@ -328,16 +362,50 @@ function toValidationInput(role: RoleLockConfig): T3ValidateAssignmentSlotInput 
   });
 }
 
-function toPinInput(role: RoleLockConfig, pinReason: string): T3ResolveModelsPin {
+function optionsArrayToRecord(
+  options?: ReadonlyArray<{ readonly id: string; readonly value: string | boolean }>,
+): Record<string, string | boolean> {
+  const out: Record<string, string | boolean> = {};
+  if (!options) return out;
+  for (const opt of options) {
+    if (opt.id.trim().length > 0) out[opt.id.trim()] = opt.value;
+  }
+  return out;
+}
+
+function toCandidateRef(role: RoleLockConfig): T3ModelRoutingCandidateRef {
   const v2 = "canonicalModel" in role ? role : undefined;
-  return omitUndefined({
-    provider: role.provider,
-    model: role.model,
-    canonicalModel: v2?.canonicalModel,
+  const routeObj = v2 && isRecord(v2.resolvedRoute) ? v2.resolvedRoute : undefined;
+  const readStr = (v: unknown): string | undefined =>
+    typeof v === "string" && v.trim().length > 0 ? v.trim() : undefined;
+  const rawOptions = routeObj && isRecord(routeObj.options) ? routeObj.options : undefined;
+  const options: Record<string, string | boolean> = {};
+  if (rawOptions) {
+    for (const [k, v] of Object.entries(rawOptions)) {
+      if (k.trim().length > 0 && (typeof v === "string" || typeof v === "boolean")) {
+        options[k.trim()] = v;
+      }
+    }
+  } else {
+    Object.assign(options, optionsArrayToRecord(role.options));
+  }
+  return {
+    environmentId: readStr(routeObj?.environmentId) ?? "local",
+    providerInstanceId: readStr(routeObj?.providerInstanceId) ?? role.provider,
+    model: readStr(routeObj?.model) ?? role.model,
+    accountPoolId: readStr(routeObj?.accountPoolId) ?? "default",
+    driverKind: readStr(routeObj?.driverKind) ?? role.provider,
+    canonicalModel: readStr(routeObj?.canonicalModel) ?? v2?.canonicalModel ?? role.model,
+    options,
+  };
+}
+
+function toPinInput(role: RoleLockConfig, pinReason: string): T3ResolveModelsPin {
+  return {
+    state: pinReason === "finished" ? "finished" : "in_flight",
+    candidate: toCandidateRef(role),
     family: role.family,
-    resolvedRoute: v2?.resolvedRoute,
-    pinReason,
-  });
+  };
 }
 
 /**
@@ -460,15 +528,11 @@ async function validateAndReassignSlotsInQueue(params: ValidateAndReassignParams
   }
 
   const historicalFamilies = state ? allHistoricalFamilies(state) : {};
+  const flatHistoricalFamilies = flattenHistoricalFamilies(historicalFamilies);
   const resolved = await resolveModels(params.client, {
-    mode: "resolve_remaining",
-    snapshotId,
-    slots: buildResolveSlotRequests(),
-    distinctFamilyEdges: buildDistinctFamilyEdgeRequests(),
-    pinned,
-    historicalFamilies,
-    ...(params.excludeRoutes && params.excludeRoutes.length > 0 ? { excludeRoutes: params.excludeRoutes } : {}),
-    reason: resolveReason,
+    slots: buildResolveSlotRequests({ pinned }),
+    constraints: buildResolveConstraints(),
+    ...(flatHistoricalFamilies.length > 0 ? { historicalFamilies: flatHistoricalFamilies } : {}),
   });
 
   if (!resolved.ok) {

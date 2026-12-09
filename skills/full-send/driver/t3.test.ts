@@ -631,4 +631,32 @@ describe("full-send driver T3 client (offline)", () => {
       },
     });
   });
+
+  test("parseResolveModelsReply maps v19 infeasible+earliestResetAt to quota_exhausted and invalid errors[] to reason", () => {
+    const quotaReply = parseResolveModelsReply({
+      status: "infeasible",
+      reason: "No usable qualified route for slot(s): reviewer.",
+      earliestResetAt: "2026-12-10T00:00:00.000Z",
+    });
+    expect(quotaReply.ok).toBe(false);
+    expect(quotaReply.status).toBe("quota_exhausted");
+    expect(quotaReply.earliestResetAt).toBe("2026-12-10T00:00:00.000Z");
+
+    const unsatReply = parseResolveModelsReply({
+      status: "infeasible",
+      reason: "No assignment satisfies every constraint.",
+      earliestResetAt: null,
+    });
+    expect(unsatReply.ok).toBe(false);
+    expect(unsatReply.status).toBe("unsatisfiable");
+    expect(unsatReply.earliestResetAt).toBeUndefined();
+
+    const invalidReply = parseResolveModelsReply({
+      status: "invalid",
+      errors: ["Slot builder requires unknown eval foo."],
+    });
+    expect(invalidReply.ok).toBe(false);
+    expect(invalidReply.status).toBe("unsatisfiable");
+    expect(invalidReply.reason).toBe("Slot builder requires unknown eval foo.");
+  });
 });
