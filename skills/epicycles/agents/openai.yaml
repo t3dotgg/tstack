@@ -1,0 +1,4 @@
+interface:
+  display_name: "Epicycles"
+  short_description: "Step back and simplify the underlying model"
+  default_prompt: "Use $epicycles to step back from piled-on fixes and question the underlying model, contract, or scope."
