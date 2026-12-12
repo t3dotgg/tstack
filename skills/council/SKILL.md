@@ -32,6 +32,9 @@ instructions mark a delegate as non-blocking, do not wait for it; treat a
 late result as feedback and do not record its score.
 
 For a code review, ask each delegate for a score out of 10.
+Tell code-review delegates not to deduct points for missing permanent tests on
+narrow fixes, UI polish, or exotic edges when the author provides verification
+proof, and to flag low-value or redundant new tests in the diff.
 Count each full review pass as one round.
 A fresh review after fixes starts a new round.
 
@@ -59,4 +62,5 @@ review after. Continue this process until all delegates are satisfied with the
 outcome.
 
 Do not let repeated reviews result in scope creep. It is your job to fight to
-keep scope limited.
+keep scope limited. Never add tests or extract helpers solely to satisfy
+optional nits or chase a higher score once real bugs are fixed.
