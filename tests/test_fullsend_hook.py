@@ -450,8 +450,16 @@ class FullsendHookTests(unittest.TestCase):
             json.dumps({"seq": 1, "ts": "2000-01-01T00:00:00.000Z", "type": "run_created", "payload": {}}),
             json.dumps({"seq": 2, "ts": "2099-01-01T00:01:00.000Z", "type": "run_completed", "payload": {}}),
         ])
-        # 5. Corrupt journal line leaves the mark intact
+        # 5. Scan errors (corrupt JSON line and unreadable journal) leave the mark intact.
+        # Under R8_OUTSIDE_T3_JOURNAL_CLEAR, scan errors are isolated per journal so a bad
+        # journal neither clears the mark nor prevents a separate qualifying completed run from clearing.
         write_journal("run-corrupt", ["{not json"])
+        write_journal("run-unreadable", [
+            json.dumps({"seq": 1, "ts": "2099-01-01T00:00:00.000Z", "type": "run_created", "payload": {}}),
+            json.dumps({"seq": 2, "ts": "2099-01-01T00:01:00.000Z", "type": "run_completed", "payload": {}}),
+        ])
+        unreadable_journal = runs_dir / "run-unreadable" / "journal.jsonl"
+        os.chmod(unreadable_journal, 0o000)
         mark_before = {
             p.name: p.read_text(encoding="utf-8")
             for p in sorted(hs_dir.glob("*.json"))
@@ -463,7 +471,9 @@ class FullsendHookTests(unittest.TestCase):
         }
         self.assertEqual(mark_after, mark_before)
 
-        # Remove corrupt journal, then add a clean qualifying completed run: clears the mark and allows
+        # Clean up scan-error runs, then add a qualifying completed run: clears the mark and allows
+        os.chmod(unreadable_journal, 0o600)
+        shutil.rmtree(runs_dir / "run-unreadable")
         shutil.rmtree(runs_dir / "run-corrupt")
         write_journal("run-done", [
             json.dumps({"seq": 1, "ts": "2099-01-01T00:00:00.000Z", "type": "run_created", "payload": {}}),
