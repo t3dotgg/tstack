@@ -1,0 +1,37 @@
+{
+  "harness_arg": "claude",
+  "supports_user_prompt_submit": true,
+  "session_id": "claude-sess-001",
+  "pre_tool_use_shell": {
+    "session_id": "claude-sess-001",
+    "transcript_path": "$HOME/.claude/projects/repo/claude-sess-001.jsonl",
+    "cwd": "$REPO",
+    "permission_mode": "default",
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Bash",
+    "tool_use_id": "toolu_01ClaudeShell",
+    "tool_input": {
+      "command": "$CMD"
+    }
+  },
+  "pre_tool_use_non_shell": {
+    "session_id": "claude-sess-001",
+    "transcript_path": "$HOME/.claude/projects/repo/claude-sess-001.jsonl",
+    "cwd": "$REPO",
+    "permission_mode": "default",
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Read",
+    "tool_use_id": "toolu_01ClaudeRead",
+    "tool_input": {
+      "file_path": "$REPO/README.md"
+    }
+  },
+  "user_prompt_submit": {
+    "session_id": "claude-sess-001",
+    "transcript_path": "$HOME/.claude/projects/repo/claude-sess-001.jsonl",
+    "cwd": "$REPO",
+    "permission_mode": "default",
+    "hook_event_name": "UserPromptSubmit",
+    "prompt": "$PROMPT"
+  }
+}

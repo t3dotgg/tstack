@@ -1,0 +1,43 @@
+{
+  "harness_arg": "codex",
+  "supports_user_prompt_submit": true,
+  "session_id": "codex-native-001",
+  "pre_tool_use_shell": {
+    "session_id": "codex-native-001",
+    "transcript_path": "$HOME/.codex/sessions/codex-native-001.jsonl",
+    "cwd": "$REPO",
+    "permission_mode": "default",
+    "model": "gpt-5-codex",
+    "turn_id": "turn-001",
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Bash",
+    "tool_use_id": "call_01CodexShell",
+    "tool_input": {
+      "command": "$CMD"
+    }
+  },
+  "pre_tool_use_non_shell": {
+    "session_id": "codex-native-001",
+    "transcript_path": "$HOME/.codex/sessions/codex-native-001.jsonl",
+    "cwd": "$REPO",
+    "permission_mode": "default",
+    "model": "gpt-5-codex",
+    "turn_id": "turn-001",
+    "hook_event_name": "PreToolUse",
+    "tool_name": "apply_patch",
+    "tool_use_id": "call_01CodexPatch",
+    "tool_input": {
+      "command": "*** Begin Patch\n*** End Patch"
+    }
+  },
+  "user_prompt_submit": {
+    "session_id": "codex-native-001",
+    "transcript_path": "$HOME/.codex/sessions/codex-native-001.jsonl",
+    "cwd": "$REPO",
+    "permission_mode": "default",
+    "model": "gpt-5-codex",
+    "turn_id": "turn-001",
+    "hook_event_name": "UserPromptSubmit",
+    "prompt": "$PROMPT"
+  }
+}
