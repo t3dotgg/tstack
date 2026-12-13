@@ -911,6 +911,54 @@ def _expand_dir_word(word: str, shell_dir: Optional[str]) -> Optional[str]:
     return out
 
 
+_CURRENT_BRANCH_CMD = (
+    r"git\s+(?:branch\s+--show-current"
+    r"|rev-parse\s+--abbrev-ref\s+HEAD"
+    r"|symbolic-ref\s+(?:(?:--short|-q|--quiet)\s+)*--short(?:\s+(?:-q|--quiet))*\s+HEAD)"
+)
+_CURRENT_BRANCH_SUBST_RE = re.compile(
+    r"\$\(\s*" + _CURRENT_BRANCH_CMD + r"\s*\)|`\s*" + _CURRENT_BRANCH_CMD + r"\s*`"
+)
+
+
+def _current_branch(shell_dir: Optional[str]) -> Optional[str]:
+    if shell_dir is None:
+        return None
+    res = subprocess.run(
+        ["git", "-C", shell_dir, "symbolic-ref", "--quiet", "--short", "HEAD"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=5,
+    )
+    branch = res.stdout.strip() if res.returncode == 0 else ""
+    return branch or None
+
+
+def _expand_push_word(word: str, shell_dir: Optional[str]) -> Optional[str]:
+    """Expand a git push argument the way the shell would, for the one kind of
+    expression the hook resolves locally: a substitution that prints the branch
+    checked out in the shell's directory ($(git branch --show-current),
+    $(git rev-parse --abbrev-ref HEAD), $(git symbolic-ref --short HEAD), or the
+    backtick forms). Any other parameter or command substitution is unresolved."""
+    if "$" not in word and "`" not in word:
+        return word
+    failed = False
+
+    def sub_branch(_m: "re.Match[str]") -> str:
+        nonlocal failed
+        branch = _current_branch(shell_dir)
+        if branch is None:
+            failed = True
+            return ""
+        return branch
+
+    out = _CURRENT_BRANCH_SUBST_RE.sub(sub_branch, word)
+    if failed or "$" in out or "`" in out:
+        return None
+    return out
+
+
 def _expand_dir(origin: Optional[str], target: str, shell_dir: Optional[str] = None) -> Optional[str]:
     """Resolve a directory argument; None means the directory cannot be known."""
     if not target:
@@ -1849,7 +1897,12 @@ class CommandPolicy:
         return False
 
     def _inspect_git_push(
-        self, args: List[str], repo_dir: Optional[str], git_dir: Optional[str], git_dir_unresolved: bool = False
+        self,
+        args: List[str],
+        repo_dir: Optional[str],
+        git_dir: Optional[str],
+        git_dir_unresolved: bool = False,
+        shell_dir: Optional[str] = None,
     ) -> Optional[str]:
         all_branches = False
         mirror_mode = False
@@ -1885,8 +1938,18 @@ class CommandPolicy:
         if all_branches or mirror_mode:
             return "Full-send enforcement blocked `git push --all/--mirror`. " + GUIDANCE
 
-        remote = positionals[0] if positionals else None
-        specs = positionals[1:]
+        unknown_dest = (
+            "Full-send enforcement blocked `git push`: a destination uses a shell expression "
+            "it cannot resolve, so it cannot be shown not to push the default branch. " + GUIDANCE
+        )
+        remote_word = positionals[0] if positionals else None
+        remote = _expand_push_word(remote_word, shell_dir) if remote_word is not None else None
+        specs: List[str] = []
+        for raw_spec in positionals[1:]:
+            expanded = _expand_push_word(raw_spec, shell_dir)
+            if expanded is None:
+                return unknown_dest
+            specs.append(expanded)
         unknown_target = (
             "Full-send enforcement blocked `git push`: the repository it targets could not be resolved, "
             "so it cannot be shown not to push the default branch. " + GUIDANCE
@@ -1948,7 +2011,7 @@ class CommandPolicy:
                 next(it, None)
         if subcmd != "push":
             return None
-        return self._inspect_git_push(list(it), repo_dir, git_dir, git_dir_unresolved)
+        return self._inspect_git_push(list(it), repo_dir, git_dir, git_dir_unresolved, shell_dir)
 
     def _extract_subshell_script(self, args: List[str]) -> Optional[str]:
         seen_c = False

@@ -343,6 +343,14 @@ class FullsendHookTests(unittest.TestCase):
             ("skipped_and_cd_then_push", f"test -f {missing_dir}/flag && cd sub/sub; git push"),
             ("skipped_case_cd_then_push", 'case "$MODE" in feature) cd sub/sub;; esac; git push'),
             ("skipped_loop_cd_then_push", f"while [ -f {missing_dir}/flag ]; do cd sub/sub; done; git push"),
+            # Destinations computed by the shell: the current branch of the main
+            # checkout resolves to main; anything unresolvable fails closed.
+            ("push_show_current_subst", 'git push origin "$(git branch --show-current)"'),
+            ("push_abbrev_ref_backticks", "git push -u origin `git rev-parse --abbrev-ref HEAD`"),
+            ("push_head_to_symbolic_ref_subst", 'git push origin "HEAD:$(git symbolic-ref --short HEAD)"'),
+            ("push_cd_main_then_show_current", 'cd sub/sub; cd ../.. && git push origin "$(git branch --show-current)"'),
+            ("push_variable_destination", 'git push origin "$BRANCH"'),
+            ("push_unknown_subst_destination", 'git push origin "$(pick_a_branch)"'),
             ("compound_with_blocked", "git status && gh pr create --fill"),
             ("command_after_heredoc", "cat <<'EOF'\nhello\nEOF\ngh pr create --fill"),
             ("unquoted_heredoc_subst", "cat <<EOF\n$(gh pr create --fill)\nEOF"),
@@ -360,6 +368,8 @@ class FullsendHookTests(unittest.TestCase):
             ("git_C_quoted_pwd_feature", 'git -C "$PWD" push origin feat/my-branch'),
             ("git_C_unresolvable_subst_feature", 'git -C "$(pick_a_dir)" push origin feat/my-branch'),
             ("cd_nested_feature_repo_bare", "cd sub/sub && git push"),
+            ("cd_feature_then_push_show_current", 'cd sub/sub && git push -u origin "$(git branch --show-current)"'),
+            ("git_C_feat_repo_show_current", f'cd {feat_repo} && git push origin "HEAD:$(git rev-parse --abbrev-ref HEAD)"'),
             ("guarded_cd_feature_then_push", "cd sub/sub || exit 1; git push"),
             ("cd_feature_then_substituted_push", "cd sub/sub && output=$(git push 2>&1)"),
             ("guarded_cd_fallback_runs_in_prior_dir", "cd sub/sub; cd ../.. || git push; cd sub/sub; git push"),
