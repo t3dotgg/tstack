@@ -295,6 +295,11 @@ class FullsendHookTests(unittest.TestCase):
         init_local_repo(fallback_repo, home_dir, current_branch="master", origin_head=None)
         feat_repo = sandbox / "feat-repo"
         init_local_repo(feat_repo, home_dir, current_branch="feat/work", origin_head="main")
+        # A feature-branch repo nested two levels below the main-branch repo, so a
+        # cwd resolved one level too deep lands on a non-default branch.
+        nested_feat_repo = repo_dir / "sub" / "sub"
+        init_local_repo(nested_feat_repo, home_dir, current_branch="feat/nested", origin_head="main")
+        missing_dir = sandbox / "no-such-dir"
 
         write_t3_state(home_dir, "thr-marked.json", json.dumps({"fullSend": True, "role": None, "runId": None, "status": None}))
         t3_env = {"T3CODE_MANAGED": "1", "T3CODE_THREAD_ID": "thr-marked"}
@@ -321,6 +326,12 @@ class FullsendHookTests(unittest.TestCase):
             ("git_push_mirror", "git push --mirror"),
             ("git_C_other_repo_default", f"git -C {other_repo} push"),
             ("git_C_fallback_master", f"git -C {fallback_repo} push"),
+            ("git_C_quoted_pwd", 'git -C "$PWD" push'),
+            ("git_C_braced_pwd", "git -C ${PWD} push"),
+            ("cd_toplevel_subst_then_push", 'cd "$(git rev-parse --show-toplevel)" && git push'),
+            ("git_C_unresolvable_subst_bare", 'git -C "$(pick_a_dir)" push'),
+            ("git_C_unresolvable_subst_head", 'git -C "$(pick_a_dir)" push origin HEAD'),
+            ("git_C_missing_dir_bare", f"git -C {missing_dir} push"),
             ("compound_with_blocked", "git status && gh pr create --fill"),
             ("command_after_heredoc", "cat <<'EOF'\nhello\nEOF\ngh pr create --fill"),
             ("unquoted_heredoc_subst", "cat <<EOF\n$(gh pr create --fill)\nEOF"),
@@ -335,6 +346,9 @@ class FullsendHookTests(unittest.TestCase):
             ("git_push_main_to_feature", "git push origin main:feat/my-branch"),
             ("git_C_feat_repo_bare", f"git -C {feat_repo} push"),
             ("git_C_other_repo_non_default_main", f"git -C {other_repo} push origin main"),
+            ("git_C_quoted_pwd_feature", 'git -C "$PWD" push origin feat/my-branch'),
+            ("git_C_unresolvable_subst_feature", 'git -C "$(pick_a_dir)" push origin feat/my-branch'),
+            ("cd_nested_feature_repo_bare", "cd sub/sub && git push"),
             ("quoted_string_not_command", "echo 'gh pr create && git push origin main'"),
             ("quoted_heredoc_literal", "cat <<'EOF'\ngh pr create --fill\ngit push origin main\nEOF"),
             ("tab_stripped_heredoc_literal", "cat <<-'EOF'\n\tgh pr merge 1\n\tEOF"),
@@ -369,6 +383,21 @@ class FullsendHookTests(unittest.TestCase):
                     )
                     proc = run_hook(h_arg, payload, home_dir, repo_dir, t3_env)
                     assert_protocol_allow(self, h_arg, proc)
+
+            # Grok with an external tool runtime: top-level cwd is the already-resolved
+            # step directory and toolInput.cwd keeps the original relative argument, so
+            # the push runs in <repo>/sub (main-branch repo), not <repo>/sub/sub.
+            if fx_name == "grok":
+                with self.subTest(harness=fx_name, grok_relative_tool_cwd=True):
+                    step = substitute_obj(
+                        fx["pre_tool_use_shell"],
+                        {"$HOME": str(home_dir), "$REPO": str(repo_dir), "$CMD": "git push"},
+                    )
+                    step["cwd"] = str(repo_dir / "sub")
+                    step["toolInput"]["cwd"] = "sub"
+                    step["tool_input"]["cwd"] = "sub"
+                    proc = run_hook(h_arg, json.dumps(step), home_dir, repo_dir, t3_env)
+                    assert_protocol_block(self, h_arg, proc, require_redirect=True)
 
             # Non-shell tool is always allowed even in a marked thread
             with self.subTest(harness=fx_name, non_shell=True):

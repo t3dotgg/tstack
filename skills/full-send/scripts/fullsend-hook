@@ -852,16 +852,74 @@ def _mark_name_parts(session_id: str) -> List[str]:
     return [enc[i : i + MARK_NAME_CHUNK] for i in range(0, len(enc), MARK_NAME_CHUNK)]
 
 
-def _expand_dir(origin: str, target: str) -> str:
+_DIR_VAR_RE = re.compile(r"\$(?:\{(PWD|HOME)\}|(PWD|HOME)(?![A-Za-z0-9_]))")
+_TOPLEVEL_SUBST_RE = re.compile(
+    r"\$\(\s*git\s+rev-parse\s+--show-toplevel\s*\)|`\s*git\s+rev-parse\s+--show-toplevel\s*`"
+)
+
+
+def _git_toplevel(shell_dir: Optional[str]) -> Optional[str]:
+    if shell_dir is None:
+        return None
+    res = subprocess.run(
+        ["git", "-C", shell_dir, "rev-parse", "--show-toplevel"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=5,
+    )
+    top = res.stdout.strip() if res.returncode == 0 else ""
+    return top or None
+
+
+def _expand_dir_word(word: str, shell_dir: Optional[str]) -> Optional[str]:
+    """Expand the few directory expressions the hook can resolve without running
+    arbitrary commands: $PWD/${PWD}, $HOME/${HOME} and an exact
+    $(git rev-parse --show-toplevel). Anything else that would need the shell
+    (other parameters, other substitutions, globs) makes the word unresolved."""
+    failed = False
+
+    def sub_toplevel(_m: "re.Match[str]") -> str:
+        nonlocal failed
+        top = _git_toplevel(shell_dir)
+        if top is None:
+            failed = True
+            return ""
+        return top
+
+    def sub_var(m: "re.Match[str]") -> str:
+        nonlocal failed
+        name = m.group(1) or m.group(2)
+        value = shell_dir if name == "PWD" else os.environ.get("HOME")
+        if not value:
+            failed = True
+            return ""
+        return value
+
+    out = _TOPLEVEL_SUBST_RE.sub(sub_toplevel, word)
+    out = _DIR_VAR_RE.sub(sub_var, out)
+    if failed or any(ch in out for ch in ("$", "`", "*", "?", "[")):
+        return None
+    return out
+
+
+def _expand_dir(origin: Optional[str], target: str, shell_dir: Optional[str] = None) -> Optional[str]:
+    """Resolve a directory argument; None means the directory cannot be known."""
     if not target:
         return origin
+    expanded = _expand_dir_word(target, origin if shell_dir is None else shell_dir)
+    if expanded is None:
+        return None
+    target = expanded
     home = os.environ.get("HOME", "")
-    if target == "~" and home:
-        return home
-    if target.startswith("~/") and home:
-        return os.path.normpath(os.path.join(home, target[2:]))
+    if target == "~" or target.startswith("~/"):
+        if not home:
+            return None
+        return os.path.normpath(os.path.join(home, target[2:])) if target != "~" else home
     if os.path.isabs(target):
         return os.path.normpath(target)
+    if origin is None:
+        return None
     return os.path.normpath(os.path.join(origin, target))
 
 
@@ -957,11 +1015,20 @@ def _extract_claude_call(doc: Dict[str, Any]) -> Tuple[bool, Optional[str], str,
     cmd = params.get("command")
     if not isinstance(cmd, str):
         return True, None, fallback_cwd, "missing command string"
-    root_dir = doc.get("cwd") if isinstance(doc.get("cwd"), str) and doc.get("cwd") else (
-        doc.get("workspaceRoot") if isinstance(doc.get("workspaceRoot"), str) and doc.get("workspaceRoot") else fallback_cwd
-    )
-    sub_dir = params.get("cwd")
-    eff_dir = _expand_dir(root_dir, sub_dir) if isinstance(sub_dir, str) and sub_dir else root_dir
+    # Grok documents the top-level `cwd` as the already-resolved directory the step
+    # runs in, while toolInput keeps the original (possibly relative) `cwd`
+    # argument. So a present top-level cwd is used as-is; a relative tool cwd is
+    # only joined onto workspaceRoot when no top-level cwd was sent. An absolute
+    # tool cwd names the same directory either way.
+    top_dir = doc.get("cwd") if isinstance(doc.get("cwd"), str) and doc.get("cwd") else None
+    sub_dir = params.get("cwd") if isinstance(params.get("cwd"), str) and params.get("cwd") else None
+    if sub_dir is not None and os.path.isabs(sub_dir):
+        eff_dir = os.path.normpath(sub_dir)
+    elif top_dir is not None:
+        eff_dir = top_dir
+    else:
+        root_dir = doc.get("workspaceRoot") if isinstance(doc.get("workspaceRoot"), str) and doc.get("workspaceRoot") else fallback_cwd
+        eff_dir = os.path.normpath(os.path.join(root_dir, sub_dir)) if sub_dir is not None else root_dir
     return True, cmd, eff_dir, None
 
 
@@ -1564,7 +1631,7 @@ class CommandPolicy:
     GIT_GLOBAL_VALUE_FLAGS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"})
     GIT_PUSH_VALUE_FLAGS = frozenset({"--repo", "--receive-pack", "--exec", "-o", "--push-option", "--recurse-submodules"})
 
-    def _strip_wrappers(self, words: List[str], workdir: str) -> Tuple[List[str], str]:
+    def _strip_wrappers(self, words: List[str], workdir: Optional[str]) -> Tuple[List[str], Optional[str]]:
         q = deque(words)
         cur_dir = workdir
         while q:
@@ -1584,14 +1651,14 @@ class CommandPolicy:
                         q.popleft()
                         arg = q.popleft() if q else ""
                         if opt in ("-C", "--chdir") and arg:
-                            cur_dir = _expand_dir(cur_dir, arg)
+                            cur_dir = _expand_dir(cur_dir, arg, workdir)
                         continue
                     if opt.startswith("--chdir="):
-                        cur_dir = _expand_dir(cur_dir, opt.split("=", 1)[1])
+                        cur_dir = _expand_dir(cur_dir, opt.split("=", 1)[1], workdir)
                         q.popleft()
                         continue
                     if opt.startswith("-C") and len(opt) > 2:
-                        cur_dir = _expand_dir(cur_dir, opt[2:])
+                        cur_dir = _expand_dir(cur_dir, opt[2:], workdir)
                         q.popleft()
                         continue
                     if (opt.startswith("-") and opt != "-") or ENV_VAR_PREFIX.match(opt):
@@ -1723,6 +1790,12 @@ class CommandPolicy:
         res = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5)
         return res.stdout.strip() if res.returncode == 0 else None
 
+    def _repo_resolvable(self, repo_dir: Optional[str], git_dir: Optional[str], git_dir_unresolved: bool) -> bool:
+        """True only when the push target is a known directory that Git can open."""
+        if git_dir_unresolved or (git_dir is None and repo_dir is None):
+            return False
+        return self._git_query(repo_dir or "", git_dir, ["rev-parse", "--git-dir"]) is not None
+
     def _local_default_branches(self, repo_dir: str, git_dir: Optional[str], remote: Optional[str]) -> Set[str]:
         refs_to_try: List[str] = []
         if remote and remote != "origin" and _is_valid_segment(remote):
@@ -1762,7 +1835,9 @@ class CommandPolicy:
             return any(fnmatch.fnmatchcase(branch, target) for branch in defaults)
         return False
 
-    def _inspect_git_push(self, args: List[str], repo_dir: str, git_dir: Optional[str]) -> Optional[str]:
+    def _inspect_git_push(
+        self, args: List[str], repo_dir: Optional[str], git_dir: Optional[str], git_dir_unresolved: bool = False
+    ) -> Optional[str]:
         all_branches = False
         mirror_mode = False
         tags_only = False
@@ -1799,8 +1874,22 @@ class CommandPolicy:
 
         remote = positionals[0] if positionals else None
         specs = positionals[1:]
-        defaults = self._local_default_branches(repo_dir, git_dir, remote)
-        checked_out = self._git_query(repo_dir, git_dir, ["symbolic-ref", "--quiet", "--short", "HEAD"])
+        unknown_target = (
+            "Full-send enforcement blocked `git push`: the repository it targets could not be resolved, "
+            "so it cannot be shown not to push the default branch. " + GUIDANCE
+        )
+        repo_ok = self._repo_resolvable(repo_dir, git_dir, git_dir_unresolved)
+        if not repo_ok:
+            # Without a readable repository neither the checked-out branch nor the
+            # default branch is known: fail closed for anything that depends on HEAD,
+            # and fall back to main/master for explicit destinations.
+            if not specs:
+                return None if tags_only else unknown_target
+            defaults = {"main", "master"}
+            checked_out = None
+        else:
+            defaults = self._local_default_branches(repo_dir or "", git_dir, remote)
+            checked_out = self._git_query(repo_dir or "", git_dir, ["symbolic-ref", "--quiet", "--short", "HEAD"])
 
         if not specs:
             if not tags_only and self._hits_default(checked_out, defaults):
@@ -1810,14 +1899,18 @@ class CommandPolicy:
         for spec in specs:
             clean = spec[1:] if spec.startswith("+") else spec
             dest_ref = clean.split(":", 1)[1] if ":" in clean else clean
+            if dest_ref == "HEAD" and not repo_ok:
+                return unknown_target
             dest_branch = self._dest_branch_name(dest_ref, checked_out)
             if self._hits_default(dest_branch, defaults):
                 return "Full-send enforcement blocked `git push` to default branch `%s`. %s" % (dest_branch, GUIDANCE)
         return None
 
-    def _inspect_git(self, args: List[str], workdir: str) -> Optional[str]:
+    def _inspect_git(self, args: List[str], workdir: Optional[str], shell_dir: Optional[str] = None) -> Optional[str]:
         repo_dir = workdir
+        shell_dir = workdir if shell_dir is None else shell_dir
         git_dir: Optional[str] = None
+        git_dir_unresolved = False
         it = iter(args)
         subcmd = None
         for tok in it:
@@ -1830,20 +1923,19 @@ class CommandPolicy:
             if tok == "-C":
                 val = next(it, None)
                 if val is not None:
-                    repo_dir = _expand_dir(repo_dir, val)
+                    repo_dir = _expand_dir(repo_dir, val, shell_dir)
             elif tok.startswith("-C") and len(tok) > 2:
-                repo_dir = _expand_dir(repo_dir, tok[2:])
-            elif tok == "--git-dir":
-                val = next(it, None)
+                repo_dir = _expand_dir(repo_dir, tok[2:], shell_dir)
+            elif tok == "--git-dir" or tok.startswith("--git-dir="):
+                val = next(it, None) if tok == "--git-dir" else tok.split("=", 1)[1]
                 if val is not None:
-                    git_dir = _expand_dir(repo_dir, val)
-            elif tok.startswith("--git-dir="):
-                git_dir = _expand_dir(repo_dir, tok.split("=", 1)[1])
+                    git_dir = _expand_dir(repo_dir, val, shell_dir)
+                    git_dir_unresolved = git_dir is None
             elif tok in self.GIT_GLOBAL_VALUE_FLAGS:
                 next(it, None)
         if subcmd != "push":
             return None
-        return self._inspect_git_push(list(it), repo_dir, git_dir)
+        return self._inspect_git_push(list(it), repo_dir, git_dir, git_dir_unresolved)
 
     def _extract_subshell_script(self, args: List[str]) -> Optional[str]:
         seen_c = False
@@ -1858,7 +1950,7 @@ class CommandPolicy:
             return tok if seen_c else None
         return None
 
-    def _apply_cd(self, args: List[str], cur_dir: str) -> str:
+    def _apply_cd(self, args: List[str], cur_dir: Optional[str]) -> Optional[str]:
         it = iter(args)
         dest: Optional[str] = None
         for tok in it:
@@ -1872,10 +1964,11 @@ class CommandPolicy:
         if dest is None:
             return _expand_dir(cur_dir, "~")
         if dest == "-":
-            return cur_dir
+            # $OLDPWD is not tracked, so the destination is unknown.
+            return None
         return _expand_dir(cur_dir, dest)
 
-    def evaluate(self, command_text: str, start_dir: str, depth: int = 0) -> Optional[str]:
+    def evaluate(self, command_text: str, start_dir: Optional[str], depth: int = 0) -> Optional[str]:
         if depth > 5:
             raise CommandSyntaxError("command nesting limit exceeded")
         tokens, nested_cmds = ShellLexer(command_text).lex()
@@ -1942,7 +2035,7 @@ class CommandPolicy:
                     return verdict
                 continue
             if exe == "git":
-                verdict = self._inspect_git(tail, eff_dir)
+                verdict = self._inspect_git(tail, eff_dir, dir_stack[-1])
                 if verdict is not None:
                     return verdict
                 continue
