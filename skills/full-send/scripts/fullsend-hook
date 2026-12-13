@@ -789,7 +789,7 @@ import sys
 import tempfile
 import urllib.parse
 from collections import deque
-from typing import Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Set, Tuple
+from typing import Any, Callable, Dict, FrozenSet, Iterable, List, NamedTuple, Optional, Set, Tuple
 
 GUIDANCE = (
     "Use `scripts/fullsend start` to run the full-send pipeline, "
@@ -815,6 +815,14 @@ EVENT_ALIASES = {
 PASSIVE_HTTP_VERBS = frozenset({"GET", "HEAD", "OPTIONS"})
 SHELL_BINARIES = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
 SHELL_CONTROL_KEYWORDS = frozenset({"if", "then", "else", "elif", "while", "until", "do", "{", "}", "!"})
+# Words the shell treats as reserved when they start a command.
+RESERVED_WORDS = frozenset({
+    "if", "then", "elif", "else", "fi", "while", "until", "for", "select",
+    "do", "done", "case", "esac", "{", "}", "!", "function",
+})
+# A set of directories the shell may be in; None stands for one the hook cannot know.
+DirSet = FrozenSet[Optional[str]]
+EMPTY_DIRS: DirSet = frozenset()
 ENV_VAR_PREFIX = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 SENTENCE_SPLIT = re.compile(r"[.!?]+(?:\s+|$)")
 # Session marks are named by percent-encoding every UTF-8 byte of the session id
@@ -1973,10 +1981,6 @@ class CommandPolicy:
             return None
         return _expand_dir(cur_dir, dest)
 
-    # Operators after which the next command still belongs to the `||` fallback of
-    # a preceding `cd` (it runs only when that cd failed).
-    FALLBACK_CONTINUATION_OPS = frozenset({"||", "|", "|&"})
-
     def _group_units(self, tokens: List[Tuple[str, str]], nested: List[Tuple[str, int]]) -> List[List[Any]]:
         """Group tokens into simple commands, dropping redirection operands.
 
@@ -1998,6 +2002,9 @@ class CommandPolicy:
                 words, subs = [], []
             elif units and units[-1][0] == "GROUP" and units[-1][1] == ")" and units[-1][2] is None:
                 units[-1][2] = op
+            elif op == "&" and units and units[-1][2] in (";", ";;"):
+                # `;&` / `;;&`: case-arm terminators that fall through to the next arm.
+                units[-1][2] += "&"
 
         def take_op(val: str) -> None:
             if val in ("(", ")"):
@@ -2029,89 +2036,513 @@ class CommandPolicy:
             units.append(["CMD", [], None, subs])
         return units
 
+    def _build_items(self, units: List[List[Any]]) -> List[Tuple[Any, ...]]:
+        """Flatten units into parser items, splitting off reserved words that sit
+        in command position: ("KW", word), ("HDR", words, subs) for the words a
+        for/select/case/function keyword owns, ("SUBS", subs), ("CMD", words),
+        ("OP", op), ("LP",) and ("RP",)."""
+        items: List[Tuple[Any, ...]] = []
+        for kind, payload, op, subs in units:
+            if kind == "GROUP":
+                items.append(("LP",) if payload == "(" else ("RP",))
+            else:
+                words = list(payload)
+                subs = list(subs)
+                while words and words[0] in RESERVED_WORDS:
+                    word = words.pop(0)
+                    items.append(("KW", word))
+                    if word in ("for", "select"):
+                        if len(words) >= 2 and words[1] == "do":
+                            hdr, words = words[:1], words[1:]
+                        else:
+                            hdr, words = words, []
+                    elif word == "case":
+                        cut = words.index("in") + 1 if "in" in words else len(words)
+                        hdr, rest = words[:cut], words[cut:]
+                        # Words after `in` start the first pattern; only an immediate
+                        # `esac` (an empty case) is a reserved word there.
+                        if rest[:1] == ["esac"]:
+                            words = rest
+                        else:
+                            items.append(("HDR", hdr, subs))
+                            subs = []
+                            if rest:
+                                items.append(("CMD", rest))
+                            words = []
+                            continue
+                    elif word == "function":
+                        hdr, words = words[:1], words[1:]
+                    else:
+                        continue
+                    items.append(("HDR", hdr, subs))
+                    subs = []
+                if subs:
+                    items.append(("SUBS", subs))
+                if words:
+                    items.append(("CMD", words))
+            if op is not None and op not in ("(", ")"):
+                items.append(("OP", op))
+        return items
+
     def evaluate(self, command_text: str, start_dir: Optional[str], depth: int = 0) -> Optional[str]:
+        """Return a block message when the command would do something blocked."""
+        try:
+            self._evaluate_text(command_text, frozenset({start_dir}), depth)
+        except _Blocked as blocked:
+            return blocked.message
+        return None
+
+    def _evaluate_text(self, command_text: str, dirs: DirSet, depth: int) -> None:
         if depth > 5:
             raise CommandSyntaxError("command nesting limit exceeded")
         tokens, nested_cmds = ShellLexer(command_text).lex()
-        units = self._group_units(tokens, nested_cmds)
+        tree = _ShellParser(self._build_items(self._group_units(tokens, nested_cmds))).parse_program()
+        saved_depth = getattr(self, "_depth", 0)
+        self._depth = depth
+        try:
+            self._run_list(tree, dirs, dirs)
+        finally:
+            self._depth = saved_depth
 
-        dir_stack: List[Optional[str]] = [start_dir]
-        # Open `cd <dir> || <fallback>` regions. The fallback runs in the directory
-        # before the cd; once the fallback ends, later commands run in <dir>, the
-        # directory the shell is in whenever the cd succeeded.
-        regions: List[Dict[str, Any]] = []
+    # The evaluator below tracks the *set* of directories the shell may be in at
+    # each point (None = a directory the hook cannot know). Every command runs
+    # with an input set and yields (success set, failure set): the directories in
+    # which execution can continue after it succeeded or failed. Conditional
+    # constructs union the sets of all paths that reach a point, so a `cd` the
+    # shell may skip never replaces the directory it could still be in. `ghost` is
+    # the set checked for code no path reaches (for example the `||` fallback of
+    # a cd that cannot fail), so such code is still checked where it would run.
 
-        def close_regions(op: Optional[str]) -> None:
-            while regions and regions[-1]["depth"] == 0 and op not in self.FALLBACK_CONTINUATION_OPS:
-                region = regions.pop()
-                del dir_stack[region["base"] :]
-                dir_stack[-1] = region["resume"]
+    def _check_subs(self, subs: Iterable[str], dirs: DirSet) -> None:
+        for sub in subs:
+            self._evaluate_text(sub, dirs, self._depth + 1)
 
-        for ukind, payload_val, trailing_op, subs in units:
-            if ukind == "GROUP":
-                if payload_val == "(":
-                    dir_stack.append(dir_stack[-1])
-                    if regions:
-                        regions[-1]["depth"] += 1
-                else:
-                    if len(dir_stack) > 1:
-                        dir_stack.pop()
-                    if regions and regions[-1]["depth"] > 0:
-                        regions[-1]["depth"] -= 1
-                    close_regions(trailing_op)
+    def _run_list(self, node: List[Any], live: DirSet, ghost: DirSet) -> Tuple[DirSet, DirSet]:
+        cur = live
+        last: Tuple[DirSet, DirSet] = (live, live)
+        for and_or, terminator in node[1]:
+            ok, failed = self._run_and_or(and_or, cur, cur or ghost)
+            if terminator == "&":
+                # A background list runs in a subshell; this shell stays put.
+                last = (cur, cur)
                 continue
+            last = (ok, failed)
+            nxt = ok | failed
+            if cur and not nxt:
+                ghost = cur
+            cur = nxt
+        return last
 
-            # Substitutions are expanded by the shell in its current directory,
-            # before the command (and any wrapper such as `env -C`) runs.
-            for sub in subs:
-                verdict = self.evaluate(sub, dir_stack[-1], depth + 1)
-                if verdict is not None:
-                    return verdict
+    def _run_and_or(self, node: List[Any], live: DirSet, ghost: DirSet) -> Tuple[DirSet, DirSet]:
+        pipelines, ops = node[1], node[2]
+        ok, failed = self._run_pipeline(pipelines[0], live, ghost)
+        prev = live or ghost
+        for op, pipeline in zip(ops, pipelines[1:]):
+            entry = ok if op == "&&" else failed
+            sub_ghost = entry or prev
+            ok2, failed2 = self._run_pipeline(pipeline, entry, sub_ghost)
+            if op == "&&":
+                ok, failed = ok2, failed | failed2
+            else:
+                ok, failed = ok | ok2, failed2
+            prev = sub_ghost
+        return ok, failed
 
-            verdict = self._evaluate_simple(payload_val, trailing_op, dir_stack, regions, depth)
-            if verdict is not None:
-                return verdict
-            close_regions(trailing_op)
-        return None
+    def _run_pipeline(self, node: List[Any], live: DirSet, ghost: DirSet) -> Tuple[DirSet, DirSet]:
+        negated, commands = node[1], node[2]
+        if len(commands) == 1:
+            ok, failed = self._run_command(commands[0], live, ghost)
+        else:
+            # Pipeline members run in subshells, except that some shells (zsh,
+            # bash with lastpipe) run the last one in the current shell.
+            for command in commands[:-1]:
+                self._run_command(command, live, ghost)
+            last_ok, last_failed = self._run_command(commands[-1], live, ghost)
+            ok = failed = live | last_ok | last_failed
+        return (failed, ok) if negated else (ok, failed)
 
-    def _evaluate_simple(
-        self,
-        raw_words: List[str],
-        trailing_op: Optional[str],
-        dir_stack: List[Optional[str]],
-        regions: List[Dict[str, Any]],
-        depth: int,
-    ) -> Optional[str]:
-        if regions:
-            lead = 0
-            while lead < len(raw_words) and raw_words[lead] == "{":
-                lead += 1
-            regions[-1]["depth"] += lead
-            if raw_words and raw_words[0] == "}" and regions[-1]["depth"] > 0:
-                regions[-1]["depth"] -= 1
+    def _run_command(self, node: List[Any], live: DirSet, ghost: DirSet) -> Tuple[DirSet, DirSet]:
+        kind = node[0]
+        checked = live or ghost
+        if kind == "simple":
+            return self._run_simple(node, live, ghost)
+        # Redirections on a compound command are expanded before it runs.
+        self._check_subs(node[-1], checked)
+        if kind == "brace":
+            return self._run_list(node[1], live, ghost)
+        if kind == "subshell":
+            self._run_list(node[1], live, ghost)
+            return live, live
+        if kind == "if":
+            return self._run_if(node, live, ghost)
+        if kind == "while":
+            return self._run_loop(node[2], node[1], node[3], live, ghost)
+        if kind == "for":
+            self._check_subs(node[1], checked)
+            return self._run_loop(None, False, node[2], live, ghost)
+        if kind == "case":
+            self._check_subs(node[1], checked)
+            # No arm may match (patterns are not evaluated).
+            reached = set(live)
+            carried: DirSet = EMPTY_DIRS
+            for body, falls_through in node[2]:
+                entry = live | carried
+                ok, failed = self._run_list(body, entry, entry or ghost)
+                reached |= ok | failed
+                carried = (ok | failed) if falls_through else EMPTY_DIRS
+            out = frozenset(reached)
+            return out, out
+        if kind == "funcdef":
+            # The body runs at some later call, from a directory the hook does not
+            # know; any directory change it makes may then apply to later commands.
+            entry = live | {None}
+            ok, failed = self._run_command(node[1], entry, entry)
+            out = live if (ok | failed) == entry else live | ok | failed | {None}
+            return out, out
+        raise CommandSyntaxError("unknown command node %r" % (kind,))
 
-        words, eff_dir = self._strip_wrappers(raw_words, dir_stack[-1])
+    def _run_if(self, node: List[Any], live: DirSet, ghost: DirSet) -> Tuple[DirSet, DirSet]:
+        out_ok: Set[Optional[str]] = set()
+        out_failed: Set[Optional[str]] = set()
+        cur, cur_ghost = live, ghost
+        for cond, body in node[1]:
+            cond_ok, cond_failed = self._run_list(cond, cur, cur or cur_ghost)
+            body_ok, body_failed = self._run_list(body, cond_ok, cond_ok or cur or cur_ghost)
+            out_ok |= body_ok
+            out_failed |= body_failed
+            cur_ghost = cur or cur_ghost
+            cur = cond_failed
+        if node[2] is not None:
+            else_ok, else_failed = self._run_list(node[2], cur, cur or cur_ghost)
+            out_ok |= else_ok
+            out_failed |= else_failed
+        else:
+            out_ok |= cur
+        return frozenset(out_ok), frozenset(out_failed)
+
+    def _run_loop(
+        self, cond: Optional[List[Any]], until: bool, body: List[Any], live: DirSet, ghost: DirSet
+    ) -> Tuple[DirSet, DirSet]:
+        """A loop body may run any number of times, each pass starting where the
+        previous one ended. Iterate until the reachable set stops growing; if it
+        keeps growing (for example a relative cd), add the unknown directory."""
+
+        def one_pass(entry: DirSet) -> DirSet:
+            body_entry = entry
+            reached = set(entry)
+            if cond is not None:
+                cond_ok, cond_failed = self._run_list(cond, entry, entry or ghost)
+                if until:
+                    cond_ok, cond_failed = cond_failed, cond_ok
+                reached |= cond_ok | cond_failed
+                body_entry = cond_ok
+            body_ok, body_failed = self._run_list(body, body_entry, body_entry or entry or ghost)
+            reached |= body_ok | body_failed
+            return frozenset(reached)
+
+        reach = frozenset(live)
+        for _ in range(3):
+            grown = reach | one_pass(reach)
+            if grown == reach:
+                break
+            reach = grown
+        else:
+            reach = reach | {None}
+            reach = reach | one_pass(reach)
+        return reach, reach
+
+    def _run_simple(self, node: List[Any], live: DirSet, ghost: DirSet) -> Tuple[DirSet, DirSet]:
+        raw_words, subs, paren_lists = node[1], node[2], node[3]
+        checked = live or ghost
+        self._check_subs(subs, checked)
+        for inner in paren_lists:
+            # Parenthesised text after a word (process substitution, array values)
+            # never changes this shell's directory; check what it would run.
+            self._run_list(inner, live, ghost)
+        if not raw_words:
+            return live, live
+        words, _ = self._strip_wrappers(raw_words, None)
         if not words:
-            return None
+            return live, live
+        eff = {d: self._strip_wrappers(raw_words, d)[1] for d in checked | live}
         exe = os.path.basename(words[0])
         tail = words[1:]
 
-        if exe == "cd":
-            if trailing_op in ("&&", ";", "\n", None):
-                dir_stack[-1] = self._apply_cd(tail, eff_dir)
-            elif trailing_op == "||":
-                regions.append({"base": len(dir_stack), "depth": 0, "resume": self._apply_cd(tail, eff_dir)})
-            return None
+        if exe in ("cd", "pushd"):
+            moved: Set[Optional[str]] = set()
+            stayed: Set[Optional[str]] = set()
+            for d in live:
+                if exe == "pushd" and (not tail or any(t.startswith(("-", "+")) for t in tail)):
+                    dest = None
+                else:
+                    dest = self._apply_cd(tail, eff[d])
+                moved.add(dest)
+                # A cd to an existing directory is taken to succeed; any other cd
+                # may fail and leave the shell where it was.
+                if dest is None or not os.path.isdir(dest):
+                    stayed.add(d)
+            return frozenset(moved), frozenset(stayed)
+        if exe == "popd":
+            return (frozenset({None}) if live else live), live
+        if exe in ("exit", "return", "logout"):
+            return EMPTY_DIRS, EMPTY_DIRS
         if exe in SHELL_BINARIES:
             inner_script = self._extract_subshell_script(tail)
             if inner_script is not None:
-                return self.evaluate(inner_script, eff_dir, depth + 1)
-            return None
+                self._evaluate_text(inner_script, frozenset(eff[d] for d in checked), self._depth + 1)
+            return live, live
         if exe == "gh":
-            return self._inspect_gh(tail)
+            verdict = self._inspect_gh(tail)
+            if verdict is not None:
+                raise _Blocked(verdict)
+            return live, live
         if exe == "git":
-            return self._inspect_git(tail, eff_dir, dir_stack[-1])
-        return None
+            for d in checked:
+                verdict = self._inspect_git(tail, eff[d], d)
+                if verdict is not None:
+                    raise _Blocked(verdict)
+            return live, live
+        return live, live
+
+
+class _Blocked(Exception):
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.message = message
+
+
+class _ShellParser:
+    """Recursive-descent parser for the shell grammar the policy needs: lists,
+    and-or lists, pipelines, simple commands, `{ }`, `( )`, if/elif/else,
+    while/until, for/select, case and function definitions."""
+
+    CLOSERS = frozenset({"then", "elif", "else", "fi", "do", "done", "esac", "}"})
+
+    def __init__(self, items: List[Tuple[Any, ...]]) -> None:
+        self.items = items
+        self.pos = 0
+
+    def _peek(self, offset: int = 0) -> Optional[Tuple[Any, ...]]:
+        idx = self.pos + offset
+        return self.items[idx] if idx < len(self.items) else None
+
+    @staticmethod
+    def _is(item: Optional[Tuple[Any, ...]], kind: str, *values: str) -> bool:
+        return item is not None and item[0] == kind and (not values or item[1] in values)
+
+    def _skip_newlines(self) -> None:
+        while self._is(self._peek(), "OP", "\n"):
+            self.pos += 1
+
+    def _expect_kw(self, word: str) -> None:
+        if not self._is(self._peek(), "KW", word):
+            raise CommandSyntaxError("expected `%s`" % word)
+        self.pos += 1
+
+    def _at_list_end(self) -> bool:
+        item = self._peek()
+        return (
+            item is None
+            or item[0] == "RP"
+            or self._is(item, "OP", ";;", ";&", ";;&")
+            or self._is(item, "KW", *self.CLOSERS)
+        )
+
+    def parse_program(self) -> List[Any]:
+        tree = self._parse_list()
+        if self.pos != len(self.items):
+            raise CommandSyntaxError("unexpected %r" % (self._peek(),))
+        return tree
+
+    def _parse_list(self) -> List[Any]:
+        entries: List[Tuple[List[Any], Optional[str]]] = []
+        while True:
+            while self._is(self._peek(), "OP", "\n", ";"):
+                self.pos += 1
+            if self._at_list_end():
+                break
+            and_or = self._parse_and_or()
+            terminator = None
+            item = self._peek()
+            if self._is(item, "OP", "&", ";", "\n"):
+                terminator = item[1]
+                self.pos += 1
+            elif not self._at_list_end():
+                raise CommandSyntaxError("unexpected %r" % (item,))
+            entries.append((and_or, terminator))
+        return ["list", entries]
+
+    def _parse_and_or(self) -> List[Any]:
+        pipelines = [self._parse_pipeline()]
+        ops: List[str] = []
+        while self._is(self._peek(), "OP", "&&", "||"):
+            ops.append(self._peek()[1])  # type: ignore[index]
+            self.pos += 1
+            self._skip_newlines()
+            pipelines.append(self._parse_pipeline())
+        return ["and_or", pipelines, ops]
+
+    def _parse_pipeline(self) -> List[Any]:
+        negated = False
+        while self._is(self._peek(), "KW", "!"):
+            negated = not negated
+            self.pos += 1
+        commands = [self._parse_command()]
+        while self._is(self._peek(), "OP", "|", "|&"):
+            self.pos += 1
+            self._skip_newlines()
+            commands.append(self._parse_command())
+        return ["pipeline", negated, commands]
+
+    def _parse_command(self) -> List[Any]:
+        item = self._peek()
+        if item is None:
+            raise CommandSyntaxError("missing command")
+        if item[0] in ("SUBS", "CMD"):
+            return self._parse_simple()
+        if item[0] == "LP":
+            self.pos += 1
+            body = self._parse_list()
+            self._expect_rp()
+            return self._finish_compound(["subshell", body])
+        if item[0] != "KW":
+            raise CommandSyntaxError("unexpected %r" % (item,))
+        word = item[1]
+        self.pos += 1
+        if word == "if":
+            arms = []
+            cond = self._parse_list()
+            self._expect_kw("then")
+            arms.append((cond, self._parse_list()))
+            else_body = None
+            while self._is(self._peek(), "KW", "elif"):
+                self.pos += 1
+                cond = self._parse_list()
+                self._expect_kw("then")
+                arms.append((cond, self._parse_list()))
+            if self._is(self._peek(), "KW", "else"):
+                self.pos += 1
+                else_body = self._parse_list()
+            self._expect_kw("fi")
+            return self._finish_compound(["if", arms, else_body])
+        if word in ("while", "until"):
+            cond = self._parse_list()
+            self._expect_kw("do")
+            body = self._parse_list()
+            self._expect_kw("done")
+            return self._finish_compound(["while", word == "until", cond, body])
+        if word in ("for", "select"):
+            subs = self._take_header()
+            if self._is(self._peek(), "LP"):
+                subs += self._skip_parens()  # arithmetic for ((...))
+            while self._is(self._peek(), "OP", ";", "\n"):
+                self.pos += 1
+            self._expect_kw("do")
+            body = self._parse_list()
+            self._expect_kw("done")
+            return self._finish_compound(["for", subs, body])
+        if word == "case":
+            return self._finish_compound(self._parse_case())
+        if word == "{":
+            body = self._parse_list()
+            self._expect_kw("}")
+            return self._finish_compound(["brace", body])
+        if word == "function":
+            self._take_header()
+            if self._is(self._peek(), "LP") and self._is(self._peek(1), "RP"):
+                self.pos += 2
+            self._skip_newlines()
+            return self._finish_compound(["funcdef", self._parse_command()])
+        raise CommandSyntaxError("unexpected `%s`" % word)
+
+    def _take_header(self) -> List[str]:
+        item = self._peek()
+        if self._is(item, "HDR"):
+            self.pos += 1
+            return list(item[2])  # type: ignore[index]
+        return []
+
+    def _expect_rp(self) -> None:
+        if not self._is(self._peek(), "RP"):
+            raise CommandSyntaxError("expected `)`")
+        self.pos += 1
+
+    def _skip_parens(self) -> List[str]:
+        """Consume a balanced (...) group that is not shell code, keeping its substitutions."""
+        subs: List[str] = []
+        depth = 0
+        while True:
+            item = self._peek()
+            if item is None:
+                raise CommandSyntaxError("unbalanced `(`")
+            self.pos += 1
+            if item[0] == "LP":
+                depth += 1
+            elif item[0] == "RP":
+                depth -= 1
+                if depth == 0:
+                    return subs
+            elif item[0] in ("SUBS", "HDR"):
+                subs += list(item[-1])
+
+    def _parse_case(self) -> List[Any]:
+        subs = self._take_header()
+        arms: List[Tuple[List[Any], bool]] = []
+        while True:
+            self._skip_newlines()
+            if self._is(self._peek(), "KW", "esac"):
+                self.pos += 1
+                return ["case", subs, arms]
+            if self._is(self._peek(), "LP"):
+                self.pos += 1
+            while True:
+                item = self._peek()
+                if item is None:
+                    raise CommandSyntaxError("unterminated case pattern")
+                self.pos += 1
+                if item[0] == "RP":
+                    break
+                if item[0] in ("SUBS", "HDR"):
+                    subs += list(item[-1])
+                elif not (item[0] in ("CMD", "KW") or self._is(item, "OP", "|")):
+                    raise CommandSyntaxError("bad case pattern")
+            body = self._parse_list()
+            item = self._peek()
+            if self._is(item, "OP", ";;", ";&", ";;&"):
+                self.pos += 1
+                arms.append((body, item[1] != ";;"))  # type: ignore[index]
+            elif self._is(item, "KW", "esac"):
+                arms.append((body, False))
+            else:
+                raise CommandSyntaxError("bad case arm")
+
+    def _parse_simple(self) -> List[Any]:
+        words: List[str] = []
+        subs: List[str] = []
+        paren_lists: List[List[Any]] = []
+        if self._is(self._peek(), "SUBS"):
+            subs += list(self._peek()[1])  # type: ignore[index]
+            self.pos += 1
+        if self._is(self._peek(), "CMD"):
+            words = list(self._peek()[1])  # type: ignore[index]
+            self.pos += 1
+            if len(words) == 1 and self._is(self._peek(), "LP") and self._is(self._peek(1), "RP"):
+                self.pos += 2
+                self._skip_newlines()
+                return self._finish_compound(["funcdef", self._parse_command()])
+            while self._is(self._peek(), "LP"):
+                self.pos += 1
+                paren_lists.append(self._parse_list())
+                self._expect_rp()
+        return ["simple", words, subs, paren_lists]
+
+    def _finish_compound(self, node: List[Any]) -> List[Any]:
+        subs: List[str] = []
+        while self._is(self._peek(), "SUBS"):
+            subs += list(self._peek()[1])  # type: ignore[index]
+            self.pos += 1
+        node.append(subs)
+        return node
 
 
 def _parse_cli(argv: List[str]) -> Tuple[Optional[HarnessProtocol], Optional[str]]:
