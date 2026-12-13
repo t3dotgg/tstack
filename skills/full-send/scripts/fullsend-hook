@@ -545,19 +545,20 @@ class StateStore:
                 stripped = line.strip()
                 if not stripped:
                     continue
-                try:
-                    item = json.loads(stripped)
-                except Exception:
-                    continue
-                if isinstance(item, dict):
-                    yield item
+                item = json.loads(stripped)
+                if not isinstance(item, dict):
+                    raise ValueError("journal line is not a JSON object")
+                yield item
 
     def has_finished_standalone_run(self, state_dir: str, marked_us: int) -> bool:
         runs_root = pathlib.Path(state_dir) / "runs"
+        if not runs_root.exists():
+            return False
         try:
-            journal_paths = list(runs_root.glob("*/journal.jsonl"))
+            journal_paths = sorted(runs_root.glob("*/journal.jsonl"))
         except Exception:
             return False
+        found_completed = False
         for jp in journal_paths:
             try:
                 if not jp.is_file():
@@ -576,14 +577,15 @@ class StateStore:
                             break
                         created_ok = True
                         if completed_seen:
-                            return True
+                            found_completed = True
                     elif kind == "run_completed":
                         completed_seen = True
                         if created_ok:
-                            return True
+                            found_completed = True
             except Exception:
-                continue
-        return False
+                # Any error while scanning leaves the mark in place.
+                return False
+        return found_completed
 
 
 def _prompt_has_phrase(prompt: str, target_words: Tuple[str, ...]) -> bool:

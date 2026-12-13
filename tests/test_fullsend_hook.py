@@ -456,11 +456,24 @@ class FullsendHookTests(unittest.TestCase):
         assert_protocol_block(self, "claude", tool_call("gh pr create --fill"), require_redirect=True)
         self.assertEqual(len(list(hs_dir.glob("*.json"))), 1)
 
-        # Qualifying completed run clears the mark and allows the call
+        # Scanning error (run-corrupt) must leave the mark in place even when a completed run also exists
+        mark_before = {
+            p.name: p.read_text(encoding="utf-8")
+            for p in sorted(hs_dir.glob("*.json"))
+        }
         write_journal("run-done", [
             json.dumps({"seq": 1, "ts": "2099-01-01T00:00:00.000Z", "type": "run_created", "payload": {}}),
             json.dumps({"seq": 2, "ts": "2099-01-01T00:02:00.000Z", "type": "run_completed", "payload": {}}),
         ])
+        assert_protocol_block(self, "claude", tool_call("gh pr create --fill"), require_redirect=True)
+        mark_after = {
+            p.name: p.read_text(encoding="utf-8")
+            for p in sorted(hs_dir.glob("*.json"))
+        }
+        self.assertEqual(mark_after, mark_before)
+
+        # Once the corrupt journal is removed, the qualifying completed run clears the mark and allows
+        shutil.rmtree(runs_dir / "run-corrupt")
         assert_protocol_allow(self, "claude", tool_call("gh pr create --fill"))
         self.assertEqual(list(hs_dir.glob("*.json")), [])
 
