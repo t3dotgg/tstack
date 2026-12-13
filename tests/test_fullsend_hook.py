@@ -332,6 +332,12 @@ class FullsendHookTests(unittest.TestCase):
             ("git_C_unresolvable_subst_bare", 'git -C "$(pick_a_dir)" push'),
             ("git_C_unresolvable_subst_head", 'git -C "$(pick_a_dir)" push origin HEAD'),
             ("git_C_missing_dir_bare", f"git -C {missing_dir} push"),
+            # Starting in the nested feature repo, a guarded cd back to the main
+            # checkout moves later commands (and their substitutions) to main.
+            ("guarded_cd_then_push", "cd sub/sub; cd ../.. || exit 1; git push"),
+            ("guarded_cd_brace_fallback_then_push", "cd sub/sub; cd ../.. || { echo failed; exit 1; }; git push"),
+            ("guarded_cd_then_substituted_push", "cd sub/sub; cd ../.. || exit 1; output=$(git push 2>&1)"),
+            ("cd_then_substituted_push_from_feature", "cd sub/sub && cd ../.. && output=$(git push 2>&1)"),
             ("compound_with_blocked", "git status && gh pr create --fill"),
             ("command_after_heredoc", "cat <<'EOF'\nhello\nEOF\ngh pr create --fill"),
             ("unquoted_heredoc_subst", "cat <<EOF\n$(gh pr create --fill)\nEOF"),
@@ -349,6 +355,9 @@ class FullsendHookTests(unittest.TestCase):
             ("git_C_quoted_pwd_feature", 'git -C "$PWD" push origin feat/my-branch'),
             ("git_C_unresolvable_subst_feature", 'git -C "$(pick_a_dir)" push origin feat/my-branch'),
             ("cd_nested_feature_repo_bare", "cd sub/sub && git push"),
+            ("guarded_cd_feature_then_push", "cd sub/sub || exit 1; git push"),
+            ("cd_feature_then_substituted_push", "cd sub/sub && output=$(git push 2>&1)"),
+            ("guarded_cd_fallback_runs_in_prior_dir", "cd sub/sub; cd ../.. || git push; cd sub/sub; git push"),
             ("quoted_string_not_command", "echo 'gh pr create && git push origin main'"),
             ("quoted_heredoc_literal", "cat <<'EOF'\ngh pr create --fill\ngit push origin main\nEOF"),
             ("tab_stripped_heredoc_literal", "cat <<-'EOF'\n\tgh pr merge 1\n\tEOF"),

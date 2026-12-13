@@ -1325,7 +1325,9 @@ class ShellLexer:
         self.length = len(source)
         self.pos = 0
         self.tokens: List[Tuple[str, str]] = []
-        self.nested: List[str] = []
+        # Each nested substitution is recorded with the index of the token it belongs
+        # to, so the policy can run it in the working directory of its own command.
+        self.nested: List[Tuple[str, int]] = []
         self._pending_heredocs: deque = deque()
         self._expect_heredoc_strip: Optional[bool] = None
 
@@ -1340,7 +1342,7 @@ class ShellLexer:
             sub.lex(stop_at_close=True)
             self.pos = sub.pos
             inner = self.src[start : self.pos - 1]
-            self.nested.append(inner)
+            self.nested.append((inner, len(self.tokens)))
             return inner
         depth = 1
         quote: Optional[str] = None
@@ -1396,7 +1398,7 @@ class ShellLexer:
             elif c == "`":
                 self.pos += 1
                 inner = "".join(chars)
-                self.nested.append(inner)
+                self.nested.append((inner, len(self.tokens)))
                 return inner
             else:
                 chars.append(c)
@@ -1471,7 +1473,10 @@ class ShellLexer:
                 sub_lexer._consume_backtick()
             else:
                 sub_lexer.pos += 1
-        self.nested.extend(sub_lexer.nested)
+        # Heredoc bodies are read after the newline token that ends their command;
+        # anchor their substitutions to that token so they belong to that command.
+        anchor = max(len(self.tokens) - 1, 0)
+        self.nested.extend((inner, anchor) for inner, _ in sub_lexer.nested)
 
     def _consume_pending_heredocs(self) -> None:
         while self._pending_heredocs:
@@ -1506,7 +1511,7 @@ class ShellLexer:
             self.tokens.append(("OP", self.src[self.pos]))
             self.pos += 1
 
-    def lex(self, stop_at_close: bool = False) -> Tuple[List[Tuple[str, str]], List[str]]:
+    def lex(self, stop_at_close: bool = False) -> Tuple[List[Tuple[str, str]], List[Tuple[str, int]]]:
         word_parts: List[str] = []
         building = False
         word_quoted = False
@@ -1968,77 +1973,144 @@ class CommandPolicy:
             return None
         return _expand_dir(cur_dir, dest)
 
+    # Operators after which the next command still belongs to the `||` fallback of
+    # a preceding `cd` (it runs only when that cd failed).
+    FALLBACK_CONTINUATION_OPS = frozenset({"||", "|", "|&"})
+
+    def _group_units(self, tokens: List[Tuple[str, str]], nested: List[Tuple[str, int]]) -> List[List[Any]]:
+        """Group tokens into simple commands, dropping redirection operands.
+
+        Each unit is [kind, payload, trailing_op, substitutions]; kind is "CMD"
+        (payload = words) or "GROUP" (payload = "(" or ")"). Substitutions are the
+        nested command texts that the shell expands while running that unit."""
+        subs_at: Dict[int, List[str]] = {}
+        for inner, anchor in nested:
+            subs_at.setdefault(min(anchor, max(len(tokens) - 1, 0)), []).append(inner)
+
+        units: List[List[Any]] = []
+        words: List[str] = []
+        subs: List[str] = []
+
+        def close_unit(op: Optional[str]) -> None:
+            nonlocal words, subs
+            if words or subs:
+                units.append(["CMD", words, op, subs])
+                words, subs = [], []
+            elif units and units[-1][0] == "GROUP" and units[-1][1] == ")" and units[-1][2] is None:
+                units[-1][2] = op
+
+        def take_op(val: str) -> None:
+            if val in ("(", ")"):
+                close_unit(val)
+                units.append(["GROUP", val, None, []])
+            else:
+                close_unit(val)
+
+        idx = 0
+        while idx < len(tokens):
+            kind, val = tokens[idx]
+            subs.extend(subs_at.get(idx, ()))
+            idx += 1
+            if kind == "OP":
+                take_op(val)
+            elif kind == "REDIR":
+                if idx < len(tokens):
+                    nkind, nval = tokens[idx]
+                    subs.extend(subs_at.get(idx, ()))
+                    idx += 1
+                    if nkind == "OP":
+                        take_op(nval)
+                    elif nkind == "REDIR":
+                        idx -= 1
+            else:
+                words.append(val)
+        close_unit(None)
+        if subs:
+            units.append(["CMD", [], None, subs])
+        return units
+
     def evaluate(self, command_text: str, start_dir: Optional[str], depth: int = 0) -> Optional[str]:
         if depth > 5:
             raise CommandSyntaxError("command nesting limit exceeded")
         tokens, nested_cmds = ShellLexer(command_text).lex()
-        for sub in nested_cmds:
-            verdict = self.evaluate(sub, start_dir, depth + 1)
-            if verdict is not None:
-                return verdict
+        units = self._group_units(tokens, nested_cmds)
 
-        # Group tokens into simple commands while discarding redirection targets
-        units: List[Tuple[str, Any, Optional[str]]] = []
-        current_words: List[str] = []
-        tok_iter = iter(tokens)
-        for kind, val in tok_iter:
-            if kind == "OP":
-                if current_words:
-                    units.append(("CMD", current_words, val))
-                    current_words = []
-                if val in ("(", ")"):
-                    units.append(("GROUP", val, None))
-            elif kind == "REDIR":
-                # Drop redirection operand if next token is a word
-                nxt = next(tok_iter, None)
-                if nxt is not None and nxt[0] != "WORD":
-                    if nxt[0] == "OP":
-                        if current_words:
-                            units.append(("CMD", current_words, nxt[1]))
-                            current_words = []
-                        if nxt[1] in ("(", ")"):
-                            units.append(("GROUP", nxt[1], None))
-            else:
-                current_words.append(val)
-        if current_words:
-            units.append(("CMD", current_words, None))
+        dir_stack: List[Optional[str]] = [start_dir]
+        # Open `cd <dir> || <fallback>` regions. The fallback runs in the directory
+        # before the cd; once the fallback ends, later commands run in <dir>, the
+        # directory the shell is in whenever the cd succeeded.
+        regions: List[Dict[str, Any]] = []
 
-        dir_stack = [start_dir]
-        for ukind, payload_val, trailing_op in units:
+        def close_regions(op: Optional[str]) -> None:
+            while regions and regions[-1]["depth"] == 0 and op not in self.FALLBACK_CONTINUATION_OPS:
+                region = regions.pop()
+                del dir_stack[region["base"] :]
+                dir_stack[-1] = region["resume"]
+
+        for ukind, payload_val, trailing_op, subs in units:
             if ukind == "GROUP":
                 if payload_val == "(":
                     dir_stack.append(dir_stack[-1])
-                elif payload_val == ")" and len(dir_stack) > 1:
-                    dir_stack.pop()
+                    if regions:
+                        regions[-1]["depth"] += 1
+                else:
+                    if len(dir_stack) > 1:
+                        dir_stack.pop()
+                    if regions and regions[-1]["depth"] > 0:
+                        regions[-1]["depth"] -= 1
+                    close_regions(trailing_op)
                 continue
 
-            words, eff_dir = self._strip_wrappers(payload_val, dir_stack[-1])
-            if not words:
-                continue
-            exe = os.path.basename(words[0])
-            tail = words[1:]
+            # Substitutions are expanded by the shell in its current directory,
+            # before the command (and any wrapper such as `env -C`) runs.
+            for sub in subs:
+                verdict = self.evaluate(sub, dir_stack[-1], depth + 1)
+                if verdict is not None:
+                    return verdict
 
-            if exe == "cd":
-                if trailing_op in ("&&", ";", "\n", None):
-                    dir_stack[-1] = self._apply_cd(tail, eff_dir)
-                continue
-            if exe in SHELL_BINARIES:
-                inner_script = self._extract_subshell_script(tail)
-                if inner_script is not None:
-                    verdict = self.evaluate(inner_script, eff_dir, depth + 1)
-                    if verdict is not None:
-                        return verdict
-                continue
-            if exe == "gh":
-                verdict = self._inspect_gh(tail)
-                if verdict is not None:
-                    return verdict
-                continue
-            if exe == "git":
-                verdict = self._inspect_git(tail, eff_dir, dir_stack[-1])
-                if verdict is not None:
-                    return verdict
-                continue
+            verdict = self._evaluate_simple(payload_val, trailing_op, dir_stack, regions, depth)
+            if verdict is not None:
+                return verdict
+            close_regions(trailing_op)
+        return None
+
+    def _evaluate_simple(
+        self,
+        raw_words: List[str],
+        trailing_op: Optional[str],
+        dir_stack: List[Optional[str]],
+        regions: List[Dict[str, Any]],
+        depth: int,
+    ) -> Optional[str]:
+        if regions:
+            lead = 0
+            while lead < len(raw_words) and raw_words[lead] == "{":
+                lead += 1
+            regions[-1]["depth"] += lead
+            if raw_words and raw_words[0] == "}" and regions[-1]["depth"] > 0:
+                regions[-1]["depth"] -= 1
+
+        words, eff_dir = self._strip_wrappers(raw_words, dir_stack[-1])
+        if not words:
+            return None
+        exe = os.path.basename(words[0])
+        tail = words[1:]
+
+        if exe == "cd":
+            if trailing_op in ("&&", ";", "\n", None):
+                dir_stack[-1] = self._apply_cd(tail, eff_dir)
+            elif trailing_op == "||":
+                regions.append({"base": len(dir_stack), "depth": 0, "resume": self._apply_cd(tail, eff_dir)})
+            return None
+        if exe in SHELL_BINARIES:
+            inner_script = self._extract_subshell_script(tail)
+            if inner_script is not None:
+                return self.evaluate(inner_script, eff_dir, depth + 1)
+            return None
+        if exe == "gh":
+            return self._inspect_gh(tail)
+        if exe == "git":
+            return self._inspect_git(tail, eff_dir, dir_stack[-1])
         return None
 
 
