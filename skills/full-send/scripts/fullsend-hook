@@ -828,6 +828,7 @@ class CommandPolicy:
         "-q", "--jq",
         "-p", "--preview",
         "-t", "--template",
+        "-R", "--repo",
     })
     GIT_GLOBAL_VALUE_FLAGS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"})
     GIT_PUSH_VALUE_FLAGS = frozenset({"--repo", "--receive-pack", "--exec", "-o", "--push-option", "--recurse-submodules"})
@@ -918,28 +919,41 @@ class CommandPolicy:
             if not raw_mode and tok == "--":
                 raw_mode = True
                 continue
-            if not raw_mode and tok.startswith("-") and tok != "-":
+            if not raw_mode and tok.startswith("--"):
                 if "=" in tok:
                     opt, val = tok.split("=", 1)
-                    if opt in ("-X", "--method"):
+                    if opt == "--method":
                         explicit_verb = val
                     elif opt in self.GH_API_BODY_FLAGS:
                         implied_post = True
-                    continue
-                if tok in self.GH_API_VALUE_FLAGS:
+                elif tok in self.GH_API_VALUE_FLAGS:
                     val = next(it, "")
-                    if tok in ("-X", "--method"):
+                    if tok == "--method":
                         explicit_verb = val
                     elif tok in self.GH_API_BODY_FLAGS:
                         implied_post = True
-                    continue
-                if len(tok) > 2 and tok[1] != "-":
-                    short = tok[:2]
-                    if short == "-X":
-                        explicit_verb = tok[2:]
-                    elif short in ("-f", "-F"):
+                continue
+            if not raw_mode and tok.startswith("-") and tok != "-":
+                idx = 1
+                while idx < len(tok):
+                    ch = tok[idx]
+                    rest = tok[idx + 1 :]
+                    if ch == "X":
+                        if rest:
+                            explicit_verb = rest[1:] if rest.startswith("=") else rest
+                        else:
+                            explicit_verb = next(it, "")
+                        break
+                    if ch in ("f", "F"):
                         implied_post = True
-                    continue
+                        if not rest:
+                            next(it, "")
+                        break
+                    if ch in ("H", "q", "p", "t", "R"):
+                        if not rest:
+                            next(it, "")
+                        break
+                    idx += 1
                 continue
             positionals.append(tok)
 
