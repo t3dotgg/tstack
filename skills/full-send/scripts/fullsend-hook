@@ -865,18 +865,47 @@ class HarnessProtocol(NamedTuple):
     build_deny: Callable[[str], Dict[str, Any]]
 
 
+def _nonempty_str(mapping: Dict[str, Any], key: str) -> Optional[str]:
+    val = mapping.get(key)
+    return val if isinstance(val, str) and len(val) > 0 else None
+
+
 def _is_valid_segment(text: str) -> bool:
     return bool(text) and text not in (".", "..") and not any(c in text for c in ("/", "\\", "\x00"))
 
 
 def _has_surrogate(text: str) -> bool:
-    return any(0xD800 <= ord(c) <= 0xDFFF for c in text)
+    for ch in text:
+        if 0xD800 <= ord(ch) <= 0xDFFF:
+            return True
+    return False
 
 
 def _mark_name_parts(session_id: str) -> List[str]:
-    raw = session_id.encode("utf-8", "surrogatepass")
-    enc = "".join(chr(b) if b in MARK_SAFE_BYTES else "%%%02X" % b for b in raw)
-    return [enc[i : i + MARK_NAME_CHUNK] for i in range(0, len(enc), MARK_NAME_CHUNK)]
+    pieces: List[str] = []
+    for byte in session_id.encode("utf-8", "surrogatepass"):
+        pieces.append(chr(byte) if byte in MARK_SAFE_BYTES else "%%%02X" % byte)
+    joined = "".join(pieces)
+    return [joined[pos : pos + MARK_NAME_CHUNK] for pos in range(0, len(joined), MARK_NAME_CHUNK)]
+
+
+def _exec_git(location_args: List[str], query_args: List[str]) -> Optional[str]:
+    proc = subprocess.Popen(
+        ["git", *location_args, *query_args],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        universal_newlines=True,
+    )
+    try:
+        out_text, _err_text = proc.communicate(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        raise
+    if proc.returncode != 0:
+        return None
+    cleaned = out_text.strip()
+    return cleaned if cleaned else None
 
 
 _DIR_VAR_RE = re.compile(r"\$(?:\{(PWD|HOME)\}|(PWD|HOME)(?![A-Za-z0-9_]))")
@@ -888,46 +917,36 @@ _TOPLEVEL_SUBST_RE = re.compile(
 def _git_toplevel(shell_dir: Optional[str]) -> Optional[str]:
     if shell_dir is None:
         return None
-    res = subprocess.run(
-        ["git", "-C", shell_dir, "rev-parse", "--show-toplevel"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        timeout=5,
-    )
-    top = res.stdout.strip() if res.returncode == 0 else ""
-    return top or None
+    return _exec_git(["-C", shell_dir], ["rev-parse", "--show-toplevel"])
 
 
 def _expand_dir_word(word: str, shell_dir: Optional[str]) -> Optional[str]:
-    """Expand the few directory expressions the hook can resolve without running
-    arbitrary commands: $PWD/${PWD}, $HOME/${HOME} and an exact
-    $(git rev-parse --show-toplevel). Anything else that would need the shell
-    (other parameters, other substitutions, globs) makes the word unresolved."""
-    failed = False
+    """Expand $PWD/${PWD}, $HOME/${HOME}, and exact $(git rev-parse --show-toplevel)."""
+    unresolved = [False]
 
-    def sub_toplevel(_m: "re.Match[str]") -> str:
-        nonlocal failed
-        top = _git_toplevel(shell_dir)
-        if top is None:
-            failed = True
+    def replace_toplevel(_match: "re.Match[str]") -> str:
+        root = _git_toplevel(shell_dir)
+        if root is None:
+            unresolved[0] = True
             return ""
-        return top
+        return root
 
-    def sub_var(m: "re.Match[str]") -> str:
-        nonlocal failed
-        name = m.group(1) or m.group(2)
-        value = shell_dir if name == "PWD" else os.environ.get("HOME")
-        if not value:
-            failed = True
+    def replace_env(match: "re.Match[str]") -> str:
+        var_name = match.group(1) or match.group(2)
+        resolved = shell_dir if var_name == "PWD" else os.environ.get("HOME")
+        if not resolved:
+            unresolved[0] = True
             return ""
-        return value
+        return resolved
 
-    out = _TOPLEVEL_SUBST_RE.sub(sub_toplevel, word)
-    out = _DIR_VAR_RE.sub(sub_var, out)
-    if failed or any(ch in out for ch in ("$", "`", "*", "?", "[")):
+    step1 = _TOPLEVEL_SUBST_RE.sub(replace_toplevel, word)
+    step2 = _DIR_VAR_RE.sub(replace_env, step1)
+    if unresolved[0]:
         return None
-    return out
+    for meta in ("$", "`", "*", "?", "["):
+        if meta in step2:
+            return None
+    return step2
 
 
 _CURRENT_BRANCH_CMD = (
@@ -941,111 +960,74 @@ _CURRENT_BRANCH_SUBST_RE = re.compile(
 
 
 def _expand_push_word(word: str, branch_of_shell: Callable[[], Optional[str]]) -> Optional[str]:
-    """Expand a git push argument the way the shell would, for the one kind of
-    expression the hook resolves locally: a substitution that prints the branch
-    checked out in the shell's directory ($(git branch --show-current),
-    $(git rev-parse --abbrev-ref HEAD), $(git symbolic-ref --short HEAD), or the
-    backtick forms). branch_of_shell gives that branch as it stands when the push
-    runs (None when it cannot be known). Any other parameter or command
-    substitution is unresolved."""
+    """Expand supported local current-branch substitutions in git push arguments."""
     if "$" not in word and "`" not in word:
         return word
-    failed = False
+    unresolved = [False]
 
-    def sub_branch(_m: "re.Match[str]") -> str:
-        nonlocal failed
-        branch = branch_of_shell()
-        if branch is None:
-            failed = True
+    def replace_branch(_match: "re.Match[str]") -> str:
+        current = branch_of_shell()
+        if current is None:
+            unresolved[0] = True
             return ""
-        return branch
+        return current
 
-    out = _CURRENT_BRANCH_SUBST_RE.sub(sub_branch, word)
-    if failed or "$" in out or "`" in out:
+    expanded = _CURRENT_BRANCH_SUBST_RE.sub(replace_branch, word)
+    if unresolved[0] or "$" in expanded or "`" in expanded:
         return None
-    return out
+    return expanded
 
 
 def _expand_dir(origin: Optional[str], target: str, shell_dir: Optional[str] = None) -> Optional[str]:
     """Resolve a directory argument; None means the directory cannot be known."""
     if not target:
         return origin
-    expanded = _expand_dir_word(target, origin if shell_dir is None else shell_dir)
-    if expanded is None:
+    base_for_shell = origin if shell_dir is None else shell_dir
+    resolved_target = _expand_dir_word(target, base_for_shell)
+    if resolved_target is None:
         return None
-    target = expanded
-    home = os.environ.get("HOME", "")
-    if target == "~" or target.startswith("~/"):
-        if not home:
+    if resolved_target == "~" or resolved_target.startswith("~/"):
+        user_home = os.environ.get("HOME", "")
+        if not user_home:
             return None
-        return os.path.normpath(os.path.join(home, target[2:])) if target != "~" else home
-    if os.path.isabs(target):
-        return os.path.normpath(target)
+        tail_part = resolved_target[2:]
+        return os.path.normpath(os.path.join(user_home, tail_part)) if tail_part else user_home
+    if os.path.isabs(resolved_target):
+        return os.path.normpath(resolved_target)
     if origin is None:
         return None
-    return os.path.normpath(os.path.join(origin, target))
+    return os.path.normpath(os.path.join(origin, resolved_target))
+
+
+_ISO_TS_RE = re.compile(
+    r"^(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(?:([Zz])|([+-])(\d{2}):?(\d{2}))?$"
+)
 
 
 def _iso_to_epoch_micros(raw: Any) -> Optional[int]:
-    """Parse an ISO-8601 timestamp into integer UTC epoch microseconds (Python 3.9+ safe)."""
+    """Convert an ISO-8601 timestamp string into UTC epoch microseconds."""
     if not isinstance(raw, str):
         return None
-    s = raw.strip()
-    if len(s) < 19:
+    match = _ISO_TS_RE.match(raw.strip())
+    if match is None:
         return None
-
-    # Split date and time components
-    sep = "T" if "T" in s else ("t" if "t" in s else (" " if " " in s else ""))
-    if not sep:
+    yr, mo, dy, hr, mn, sc = (int(match.group(k)) for k in range(1, 7))
+    if hr > 23 or mn > 59 or sc > 60:
         return None
-    date_part, rest = s.split(sep, 1)
-    date_bits = date_part.split("-")
-    if len(date_bits) != 3 or not all(b.isdigit() for b in date_bits):
-        return None
-    year, month, day = int(date_bits[0]), int(date_bits[1]), int(date_bits[2])
     try:
-        datetime.date(year, month, day)
+        datetime.date(yr, mo, dy)
     except ValueError:
         return None
-
-    # Extract timezone suffix
-    tz_offset_sec = 0
-    if rest.endswith(("Z", "z")):
-        time_body = rest[:-1]
-    else:
-        tz_pos = max(rest.rfind("+"), rest.rfind("-"))
-        if tz_pos != -1:
-            time_body, tz_str = rest[:tz_pos], rest[tz_pos:]
-            sign = 1 if tz_str[0] == "+" else -1
-            tz_digits = tz_str[1:].replace(":", "")
-            if len(tz_digits) != 4 or not tz_digits.isdigit():
-                return None
-            tz_h, tz_m = int(tz_digits[:2]), int(tz_digits[2:])
-            if tz_h > 23 or tz_m > 59:
-                return None
-            tz_offset_sec = sign * (tz_h * 3600 + tz_m * 60)
-        else:
-            time_body = rest
-
-    # Extract optional fractional seconds
-    micros = 0
-    if "." in time_body:
-        hms_part, frac_part = time_body.split(".", 1)
-        if not frac_part.isdigit():
+    frac_str = match.group(7)
+    frac_us = int(frac_str[:6].ljust(6, "0")) if frac_str else 0
+    offset_sec = 0
+    if match.group(9) is not None:
+        oh, om = int(match.group(10)), int(match.group(11))
+        if oh > 23 or om > 59:
             return None
-        micros = int(frac_part[:6].ljust(6, "0"))
-    else:
-        hms_part = time_body
-
-    hms_bits = hms_part.split(":")
-    if len(hms_bits) != 3 or not all(b.isdigit() for b in hms_bits):
-        return None
-    hour, minute, second = int(hms_bits[0]), int(hms_bits[1]), int(hms_bits[2])
-    if not (0 <= hour <= 23 and 0 <= minute <= 59 and 0 <= second <= 60):
-        return None
-
-    whole_secs = calendar.timegm((year, month, day, hour, minute, min(second, 59), 0, 0, 0))
-    return (whole_secs - tz_offset_sec) * 1_000_000 + micros
+        offset_sec = (1 if match.group(9) == "+" else -1) * (oh * 3600 + om * 60)
+    epoch_sec = calendar.timegm((yr, mo, dy, hr, mn, min(sc, 59), 0, 0, 0)) - offset_sec
+    return epoch_sec * 1_000_000 + frac_us
 
 
 def _now_iso_utc() -> str:
@@ -1063,10 +1045,8 @@ def _now_iso_utc() -> str:
 
 def _extract_claude_call(doc: Dict[str, Any]) -> Tuple[bool, Optional[str], str, Optional[str]]:
     fallback_cwd = os.getcwd()
-    tool = doc.get("tool_name")
-    if not isinstance(tool, str) or not tool:
-        tool = doc.get("toolName")
-    if not isinstance(tool, str) or not tool:
+    tool = _nonempty_str(doc, "tool_name") or _nonempty_str(doc, "toolName")
+    if tool is None:
         return False, None, fallback_cwd, "missing tool_name"
     if tool not in ("Bash", "run_terminal_command", "run_terminal_cmd", "Shell"):
         return False, None, fallback_cwd, None
@@ -1078,27 +1058,22 @@ def _extract_claude_call(doc: Dict[str, Any]) -> Tuple[bool, Optional[str], str,
     cmd = params.get("command")
     if not isinstance(cmd, str):
         return True, None, fallback_cwd, "missing command string"
-    # Grok documents the top-level `cwd` as the already-resolved directory the step
-    # runs in, while toolInput keeps the original (possibly relative) `cwd`
-    # argument. So a present top-level cwd is used as-is; a relative tool cwd is
-    # only joined onto workspaceRoot when no top-level cwd was sent. An absolute
-    # tool cwd names the same directory either way.
-    top_dir = doc.get("cwd") if isinstance(doc.get("cwd"), str) and doc.get("cwd") else None
-    sub_dir = params.get("cwd") if isinstance(params.get("cwd"), str) and params.get("cwd") else None
+    top_dir = _nonempty_str(doc, "cwd")
+    sub_dir = _nonempty_str(params, "cwd")
     if sub_dir is not None and os.path.isabs(sub_dir):
         eff_dir = os.path.normpath(sub_dir)
     elif top_dir is not None:
         eff_dir = top_dir
     else:
-        root_dir = doc.get("workspaceRoot") if isinstance(doc.get("workspaceRoot"), str) and doc.get("workspaceRoot") else fallback_cwd
+        root_dir = _nonempty_str(doc, "workspaceRoot") or fallback_cwd
         eff_dir = os.path.normpath(os.path.join(root_dir, sub_dir)) if sub_dir is not None else root_dir
     return True, cmd, eff_dir, None
 
 
 def _extract_codex_call(doc: Dict[str, Any]) -> Tuple[bool, Optional[str], str, Optional[str]]:
     fallback_cwd = os.getcwd()
-    tool = doc.get("tool_name")
-    if not isinstance(tool, str) or not tool:
+    tool = _nonempty_str(doc, "tool_name")
+    if tool is None:
         return False, None, fallback_cwd, "missing tool_name"
     if tool != "Bash":
         return False, None, fallback_cwd, None
@@ -1108,7 +1083,7 @@ def _extract_codex_call(doc: Dict[str, Any]) -> Tuple[bool, Optional[str], str, 
     cmd = params.get("command")
     if not isinstance(cmd, str):
         return True, None, fallback_cwd, "missing command string"
-    eff_dir = doc.get("cwd") if isinstance(doc.get("cwd"), str) and doc.get("cwd") else fallback_cwd
+    eff_dir = _nonempty_str(doc, "cwd") or fallback_cwd
     return True, cmd, eff_dir, None
 
 
@@ -1117,8 +1092,8 @@ def _extract_antigravity_call(doc: Dict[str, Any]) -> Tuple[bool, Optional[str],
     call = doc.get("toolCall")
     if not isinstance(call, dict):
         return False, None, fallback_cwd, "missing toolCall object"
-    tool = call.get("name")
-    if not isinstance(tool, str) or not tool:
+    tool = _nonempty_str(call, "name")
+    if tool is None:
         return False, None, fallback_cwd, "missing toolCall.name"
     if tool != "run_command":
         return False, None, fallback_cwd, None
@@ -1128,10 +1103,11 @@ def _extract_antigravity_call(doc: Dict[str, Any]) -> Tuple[bool, Optional[str],
     cmd = args.get("CommandLine")
     if not isinstance(cmd, str):
         return True, None, fallback_cwd, "missing toolCall.args.CommandLine"
-    eff_dir = doc.get("cwd")
-    if not isinstance(eff_dir, str) or not eff_dir:
+    eff_dir = _nonempty_str(doc, "cwd")
+    if eff_dir is None:
         workspaces = doc.get("workspacePaths")
-        eff_dir = workspaces[0] if isinstance(workspaces, list) and workspaces and isinstance(workspaces[0], str) and workspaces[0] else fallback_cwd
+        first_ws = workspaces[0] if isinstance(workspaces, list) and workspaces else None
+        eff_dir = first_ws if isinstance(first_ws, str) and first_ws else fallback_cwd
     return True, cmd, eff_dir, None
 
 
@@ -1211,94 +1187,94 @@ class StateStore:
             # A name too long to exist cannot be a state file; anything else (EACCES, ELOOP) is unreadable.
             return "absent" if err.errno == errno.ENAMETOOLONG else "unreadable"
 
-    def _validate_t3_file(self, path: str) -> Tuple[str, Optional[str]]:
+    def _check_t3_json(self, path: str) -> Tuple[str, Optional[str]]:
         try:
-            raw_obj = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+            with open(path, "r", encoding="utf-8") as handle:
+                payload = json.load(handle)
         except Exception as err:
             return "corrupt", "unreadable or invalid T3 state (%s)" % err
-        if not isinstance(raw_obj, dict):
+        if not isinstance(payload, dict):
             return "corrupt", "T3 state is not a JSON object"
-        valid_contract = all(
-            (key in raw_obj) and (type(raw_obj[key]) in allowed_types)
-            for key, allowed_types in T3_CONTRACT_FIELDS
-        )
-        if not valid_contract:
-            return "corrupt", "T3 state does not match contract"
-        role_val = raw_obj["role"]
-        enforced = raw_obj["fullSend"] or (isinstance(role_val, str) and bool(role_val.strip()))
-        return ("enforced", None) if enforced else ("unmarked", None)
+        for field_name, allowed in T3_CONTRACT_FIELDS:
+            if field_name not in payload or type(payload[field_name]) not in allowed:
+                return "corrupt", "T3 state does not match contract"
+        role_text = payload["role"]
+        is_tagged = isinstance(role_text, str) and bool(role_text.strip())
+        if payload["fullSend"] or is_tagged:
+            return "enforced", None
+        return "unmarked", None
 
     def resolve_t3(self, session_id: Optional[str]) -> Tuple[str, Optional[str]]:
-        root = os.path.join(self.home, ".t3", "fullsend")
-        tid = os.environ.get("T3CODE_THREAD_ID", "")
-        if tid:
-            if not _is_valid_segment(tid):
+        t3_root = pathlib.Path(self.home) / ".t3" / "fullsend"
+        candidates: List[Tuple[str, str]] = []
+        thread_id = os.environ.get("T3CODE_THREAD_ID", "")
+        if thread_id:
+            if not _is_valid_segment(thread_id):
                 return "corrupt", "invalid T3CODE_THREAD_ID"
-            primary = os.path.join(root, "%s.json" % tid)
-            status = self._probe(primary)
-            if status == "present":
-                return self._validate_t3_file(primary)
-            if status == "unreadable":
-                return "corrupt", "cannot stat primary T3 state file"
+            candidates.append((str(t3_root / ("%s.json" % thread_id)), "primary"))
         if session_id and _is_valid_segment(session_id) and not _has_surrogate(session_id):
-            secondary = os.path.join(root, "by-session", "%s.json" % session_id)
-            status = self._probe(secondary)
-            if status == "present":
-                return self._validate_t3_file(secondary)
-            if status == "unreadable":
-                return "corrupt", "cannot stat by-session T3 state file"
+            candidates.append((str(t3_root / "by-session" / ("%s.json" % session_id)), "by-session"))
+        for candidate_path, label in candidates:
+            probe_result = self._probe(candidate_path)
+            if probe_result == "present":
+                return self._check_t3_json(candidate_path)
+            if probe_result == "unreadable":
+                return "corrupt", "cannot stat %s T3 state file" % label
         return "unmarked", None
 
     def outside_state_dir(self) -> str:
-        override = os.environ.get("FULLSEND_STATE_DIR", "").strip()
-        return override if override else os.path.join(self.home, ".local", "state", "tstack-fullsend")
+        custom_dir = os.environ.get("FULLSEND_STATE_DIR", "").strip()
+        if custom_dir:
+            return custom_dir
+        return str(pathlib.Path(self.home) / ".local" / "state" / "tstack-fullsend")
 
     def mark_location(self, state_dir: str, session_id: str) -> Tuple[str, str]:
-        sessions_dir = os.path.join(state_dir, "hook-sessions")
-        parts = _mark_name_parts(session_id)
-        return sessions_dir, os.path.join(sessions_dir, *parts[:-1], "%s.json" % parts[-1])
+        base = pathlib.Path(state_dir) / "hook-sessions"
+        segments = _mark_name_parts(session_id)
+        leaf = base.joinpath(*segments[:-1], "%s.json" % segments[-1])
+        return str(base), str(leaf)
 
     def read_outside_mark(self, mark_file: str) -> Tuple[str, Any]:
-        status = self._probe(mark_file)
-        if status == "absent":
+        probe_result = self._probe(mark_file)
+        if probe_result == "absent":
             return "unmarked", None
-        if status == "unreadable":
+        if probe_result == "unreadable":
             return "corrupt", "cannot access session mark file"
         try:
-            doc = json.loads(pathlib.Path(mark_file).read_text(encoding="utf-8"))
+            with open(mark_file, "r", encoding="utf-8") as handle:
+                record = json.load(handle)
         except Exception as err:
             return "corrupt", "unreadable or invalid session mark (%s)" % err
-        if not isinstance(doc, dict):
+        if not isinstance(record, dict):
             return "corrupt", "session mark is not a JSON object"
-        sid = doc.get("sessionId") if isinstance(doc.get("sessionId"), str) and doc.get("sessionId") else doc.get("session_id")
-        if not isinstance(sid, str) or not sid:
+        recorded_sid = _nonempty_str(record, "sessionId") or _nonempty_str(record, "session_id")
+        if recorded_sid is None:
             return "corrupt", "session mark lacks session id"
-        marked_us = _iso_to_epoch_micros(doc.get("markedAt"))
+        marked_us = _iso_to_epoch_micros(record.get("markedAt"))
         if marked_us is None:
             return "corrupt", "session mark lacks valid markedAt"
         return "enforced", marked_us
 
     def save_outside_mark(self, sessions_dir: str, mark_file: str, session_id: str) -> None:
-        mark_dir = os.path.dirname(mark_file)
-        os.makedirs(mark_dir, mode=0o700, exist_ok=True)
-        walk = mark_dir
-        while True:
-            os.chmod(walk, 0o700)
-            if os.path.normpath(walk) == os.path.normpath(sessions_dir):
+        target_path = pathlib.Path(mark_file)
+        root_path = pathlib.Path(sessions_dir)
+        target_dir = target_path.parent
+        target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        for ancestor in (target_dir, *target_dir.parents):
+            os.chmod(str(ancestor), 0o700)
+            if os.path.normpath(str(ancestor)) == os.path.normpath(str(root_path)):
                 break
-            walk = os.path.dirname(walk)
-        body = json.dumps({"sessionId": session_id, "markedAt": _now_iso_utc()}) + "\n"
-        fd, staging = tempfile.mkstemp(prefix=".m-", suffix=".tmp", dir=mark_dir)
+        encoded = json.dumps({"sessionId": session_id, "markedAt": _now_iso_utc()}) + "\n"
+        tmp_fd, tmp_name = tempfile.mkstemp(prefix=".m-", suffix=".tmp", dir=str(target_dir))
         try:
-            os.chmod(staging, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(body)
-            os.chmod(staging, 0o600)
-            os.replace(staging, mark_file)
-            os.chmod(mark_file, 0o600)
+            with os.fdopen(tmp_fd, "w", encoding="utf-8") as out:
+                out.write(encoded)
+            os.chmod(tmp_name, 0o600)
+            os.replace(tmp_name, str(target_path))
+            os.chmod(str(target_path), 0o600)
         except Exception:
             try:
-                os.unlink(staging)
+                os.unlink(tmp_name)
             except OSError:
                 pass
             raise
@@ -1320,47 +1296,51 @@ class StateStore:
             return bool(val)
         return True
 
-    @classmethod
-    def _journal_records(cls, journal_path: pathlib.Path) -> Iterable[Dict[str, Any]]:
-        with journal_path.open("r", encoding="utf-8") as stream:
-            for line in stream:
-                stripped = line.strip()
-                if not stripped:
+    @staticmethod
+    def _inspect_single_journal(journal_path: pathlib.Path, marked_us: int) -> bool:
+        if not journal_path.is_file():
+            return False
+        saw_valid_create = False
+        saw_complete = False
+        with journal_path.open("r", encoding="utf-8") as fh:
+            for raw_line in fh:
+                text = raw_line.strip()
+                if not text:
                     continue
-                item = json.loads(stripped)
-                if not isinstance(item, dict):
-                    raise ValueError("journal line is not a JSON object")
-                yield item
+                entry = json.loads(text)
+                if not isinstance(entry, dict):
+                    raise ValueError("journal record must be an object")
+                ev = entry.get("type")
+                if ev == "run_created":
+                    created_us = _iso_to_epoch_micros(entry.get("ts"))
+                    payload_obj = entry.get("payload")
+                    payload_map = payload_obj if isinstance(payload_obj, dict) else {}
+                    disqualified = (
+                        created_us is None
+                        or created_us < marked_us
+                        or StateStore._field_populated(payload_map, "splitParent")
+                        or StateStore._field_populated(entry, "splitParent")
+                        or StateStore._field_populated(payload_map, "originThreadId")
+                        or StateStore._field_populated(entry, "originThreadId")
+                    )
+                    if disqualified:
+                        return False
+                    saw_valid_create = True
+                elif ev == "run_completed":
+                    saw_complete = True
+        return saw_valid_create and saw_complete
 
     def has_finished_standalone_run(self, state_dir: str, marked_us: int) -> bool:
-        runs_root = pathlib.Path(state_dir) / "runs"
+        runs_dir = pathlib.Path(state_dir).joinpath("runs")
         try:
-            journal_paths = sorted(runs_root.glob("*/journal.jsonl"))
+            candidates = sorted(runs_dir.glob("*/journal.jsonl"))
         except Exception:
             return False
-        for jp in journal_paths:
+        for candidate in candidates:
             try:
-                if not jp.is_file():
-                    continue
-                created_ok = False
-                completed_seen = False
-                for rec in self._journal_records(jp):
-                    kind = rec.get("type")
-                    if kind == "run_created":
-                        ts_us = _iso_to_epoch_micros(rec.get("ts"))
-                        body = rec.get("payload") if isinstance(rec.get("payload"), dict) else {}
-                        has_parent = self._field_populated(body, "splitParent") or self._field_populated(rec, "splitParent")
-                        has_origin = self._field_populated(body, "originThreadId") or self._field_populated(rec, "originThreadId")
-                        if ts_us is None or ts_us < marked_us or has_parent or has_origin:
-                            created_ok = False
-                            break
-                        created_ok = True
-                    elif kind == "run_completed":
-                        completed_seen = True
-                if created_ok and completed_seen:
+                if self._inspect_single_journal(candidate, marked_us):
                     return True
             except Exception:
-                # Reject damaged/unreadable journal as completion evidence without aborting other runs.
                 continue
         return False
 
@@ -1775,65 +1755,81 @@ class CommandPolicy:
         return None
 
     def _inspect_gh_api(self, args: List[str]) -> Optional[str]:
-        explicit_verb: Optional[str] = None
-        implied_post = False
-        positionals: List[str] = []
-        raw_mode = False
-        it = iter(args)
+        verb_override: Optional[str] = None
+        sends_body = False
+        endpoints: List[str] = []
+        literal_args = False
+        idx = 0
+        total = len(args)
 
-        for tok in it:
-            if not raw_mode and tok == "--":
-                raw_mode = True
+        while idx < total:
+            arg = args[idx]
+            idx += 1
+            if not literal_args and arg == "--":
+                literal_args = True
                 continue
-            if not raw_mode and tok.startswith("--"):
-                if "=" in tok:
-                    opt, val = tok.split("=", 1)
-                    if opt == "--method":
-                        explicit_verb = val
-                    elif opt in self.GH_API_BODY_FLAGS:
-                        implied_post = True
-                elif tok in self.GH_API_VALUE_FLAGS:
-                    val = next(it, "")
-                    if tok == "--method":
-                        explicit_verb = val
-                    elif tok in self.GH_API_BODY_FLAGS:
-                        implied_post = True
+            if literal_args or not arg.startswith("-") or arg == "-":
+                endpoints.append(arg)
                 continue
-            if not raw_mode and tok.startswith("-") and tok != "-":
-                idx = 1
-                while idx < len(tok):
-                    ch = tok[idx]
-                    rest = tok[idx + 1 :]
-                    if ch == "X":
-                        if rest:
-                            explicit_verb = rest[1:] if rest.startswith("=") else rest
-                        else:
-                            explicit_verb = next(it, "")
-                        break
-                    if ch in ("f", "F"):
-                        implied_post = True
-                        if not rest:
-                            next(it, "")
-                        break
-                    if ch in ("H", "q", "p", "t", "R"):
-                        if not rest:
-                            next(it, "")
-                        break
+            if arg.startswith("--"):
+                flag_name, has_eq, inline_val = arg.partition("=")
+                if has_eq:
+                    if flag_name == "--method":
+                        verb_override = inline_val
+                    elif flag_name in self.GH_API_BODY_FLAGS:
+                        sends_body = True
+                elif flag_name in self.GH_API_VALUE_FLAGS:
+                    next_val = args[idx] if idx < total else ""
                     idx += 1
+                    if flag_name == "--method":
+                        verb_override = next_val
+                    elif flag_name in self.GH_API_BODY_FLAGS:
+                        sends_body = True
                 continue
-            positionals.append(tok)
+            pos = 1
+            while pos < len(arg):
+                letter = arg[pos]
+                tail = arg[pos + 1 :]
+                if letter == "X":
+                    if tail:
+                        verb_override = tail[1:] if tail.startswith("=") else tail
+                    elif idx < total:
+                        verb_override = args[idx]
+                        idx += 1
+                    else:
+                        verb_override = ""
+                    break
+                if letter in ("f", "F"):
+                    sends_body = True
+                    if not tail and idx < total:
+                        idx += 1
+                    break
+                if letter in ("H", "q", "p", "t", "R"):
+                    if not tail and idx < total:
+                        idx += 1
+                    break
+                pos += 1
 
-        if not positionals:
+        if not endpoints:
             return None
-        endpoint = positionals[0]
-        verb = explicit_verb.strip().upper() if explicit_verb is not None else ("POST" if implied_post else "GET")
-        if verb in PASSIVE_HTTP_VERBS:
+        target_endpoint = endpoints[0]
+        http_verb = (
+            verb_override.strip().upper()
+            if verb_override is not None
+            else ("POST" if sends_body else "GET")
+        )
+        if http_verb in PASSIVE_HTTP_VERBS:
             return None
 
-        raw_path = urllib.parse.unquote(urllib.parse.urlparse(endpoint).path or "")
-        norm_path = ("/" + raw_path.lstrip("/")).lower()
-        if "/pulls" in norm_path or "/merge" in norm_path:
-            return "Full-send enforcement blocked `gh api` %s to `%s`. %s" % (verb, endpoint, GUIDANCE)
+        parsed_url = urllib.parse.urlsplit(target_endpoint)
+        decoded_path = urllib.parse.unquote(parsed_url.path)
+        canonical = ("/" + decoded_path.lstrip("/")).lower()
+        if any(needle in canonical for needle in ("/pulls", "/merge")):
+            return "Full-send enforcement blocked `gh api` %s to `%s`. %s" % (
+                http_verb,
+                target_endpoint,
+                GUIDANCE,
+            )
         return None
 
     def _inspect_gh(self, args: List[str]) -> Optional[str]:
@@ -1854,9 +1850,8 @@ class CommandPolicy:
         return None
 
     def _git_query(self, repo_dir: str, git_dir: Optional[str], sub_args: List[str]) -> Optional[str]:
-        argv = ["git"] + (["--git-dir", git_dir] if git_dir else ["-C", repo_dir]) + sub_args
-        res = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5)
-        return res.stdout.strip() if res.returncode == 0 else None
+        loc = ["--git-dir", git_dir] if git_dir else ["-C", repo_dir]
+        return _exec_git(loc, sub_args)
 
     def _repo_resolvable(self, repo_dir: Optional[str], git_dir: Optional[str], git_dir_unresolved: bool) -> bool:
         """True only when the push target is a known directory that Git can open."""
@@ -1865,22 +1860,21 @@ class CommandPolicy:
         return self._git_query(repo_dir or "", git_dir, ["rev-parse", "--git-dir"]) is not None
 
     def _local_default_branches(self, repo_dir: str, git_dir: Optional[str], remote: Optional[str]) -> Set[str]:
-        refs_to_try: List[str] = []
+        probe_refs = ["refs/remotes/origin/HEAD"]
         if remote and remote != "origin" and _is_valid_segment(remote):
-            refs_to_try.append("refs/remotes/%s/HEAD" % remote)
-        refs_to_try.append("refs/remotes/origin/HEAD")
-        for ref_name in refs_to_try:
-            resolved = self._git_query(repo_dir, git_dir, ["symbolic-ref", "--quiet", ref_name])
-            if not resolved:
+            probe_refs.insert(0, "refs/remotes/%s/HEAD" % remote)
+        for symbolic in probe_refs:
+            target_ref = self._git_query(repo_dir, git_dir, ["symbolic-ref", "--quiet", symbolic])
+            if not target_ref:
                 continue
-            segments = resolved.split("/")
-            if len(segments) >= 4 and segments[0] == "refs" and segments[1] == "remotes":
-                return {"/".join(segments[3:])}
-            if resolved.startswith("refs/heads/"):
-                return {resolved[len("refs/heads/") :]}
-            if "/" in resolved:
-                return {resolved.split("/", 1)[1]}
-            return {resolved}
+            if target_ref.startswith("refs/remotes/"):
+                parts = target_ref.split("/", 3)
+                if len(parts) == 4 and parts[3]:
+                    return {parts[3]}
+            if target_ref.startswith("refs/heads/"):
+                return {target_ref[11:]}
+            _, slash, suffix = target_ref.partition("/")
+            return {suffix if slash else target_ref}
         return {"main", "master"}
 
     def _git_dir_key(self, repo_dir: Optional[str], git_dir: Optional[str]) -> Optional[str]:
@@ -1929,9 +1923,38 @@ class CommandPolicy:
             return False
         if target in defaults:
             return True
-        if any(ch in target for ch in ("*", "?", "[")):
-            return any(fnmatch.fnmatchcase(branch, target) for branch in defaults)
+        for pattern_char in ("*", "?", "["):
+            if pattern_char in target:
+                return any(fnmatch.fnmatchcase(branch, target) for branch in defaults)
         return False
+
+    def _evaluate_push_refspec(
+        self,
+        spec: str,
+        repo_ok: bool,
+        head_unknown: bool,
+        checked_out: Optional[str],
+        defaults: Set[str],
+        unknown_target: str,
+        unknown_head: str,
+    ) -> Optional[str]:
+        body = spec[1:] if spec.startswith("+") else spec
+        if body == ":":
+            return (
+                "Full-send enforcement blocked `git push` matching refspec `%s`, "
+                "which can update the default branch. %s" % (spec, GUIDANCE)
+            )
+        _src, sep, rhs = body.partition(":")
+        dest_ref = rhs if sep else body
+        if dest_ref in ("HEAD", "@"):
+            if not repo_ok:
+                return unknown_target
+            if head_unknown:
+                return unknown_head
+        dest_branch = self._dest_branch_name(dest_ref, checked_out)
+        if self._hits_default(dest_branch, defaults):
+            return "Full-send enforcement blocked `git push` to default branch `%s`. %s" % (dest_branch, GUIDANCE)
+        return None
 
     def _inspect_git_push(
         self,
@@ -2023,20 +2046,11 @@ class CommandPolicy:
             return None
 
         for spec in specs:
-            clean = spec[1:] if spec.startswith("+") else spec
-            if clean == ":":
-                return (
-                    "Full-send enforcement blocked `git push` matching refspec `%s`, "
-                    "which can update the default branch. %s" % (spec, GUIDANCE)
-                )
-            dest_ref = clean.split(":", 1)[1] if ":" in clean else clean
-            if dest_ref in ("HEAD", "@") and not repo_ok:
-                return unknown_target
-            if dest_ref in ("HEAD", "@") and head_unknown:
-                return unknown_head
-            dest_branch = self._dest_branch_name(dest_ref, checked_out)
-            if self._hits_default(dest_branch, defaults):
-                return "Full-send enforcement blocked `git push` to default branch `%s`. %s" % (dest_branch, GUIDANCE)
+            verdict = self._evaluate_push_refspec(
+                spec, repo_ok, head_unknown, checked_out, defaults, unknown_target, unknown_head
+            )
+            if verdict is not None:
+                return verdict
         return None
 
     def _parse_git_globals(
@@ -2924,82 +2938,89 @@ def _extract_session(proto: Optional[HarnessProtocol], doc: Optional[Dict[str, A
     return None
 
 
+def _deny_internal(proto: Optional[HarnessProtocol], cause: str) -> None:
+    _finish_deny(
+        proto,
+        "Full-send enforcement blocked this call due to an internal error (%s). %s" % (cause, GUIDANCE),
+    )
+
+
 def _execute(proto: Optional[HarnessProtocol], cli_err: Optional[str], status_box: Dict[str, str]) -> None:
     doc, stdin_err = _read_payload()
     event = _extract_event(doc)
     session_id = _extract_session(proto, doc)
     store = StateStore(os.environ.get("HOME", ""))
-    managed_by_t3 = os.environ.get("T3CODE_MANAGED") == "1"
+    in_t3 = os.environ.get("T3CODE_MANAGED") == "1"
 
-    # Step 1: Resolve mark/tag state before inspecting commands or failing on errors.
-    if managed_by_t3:
+    # Phase 1: resolve mark/tag state before enforcing or failing closed on errors.
+    if in_t3:
         if doc is not None and event == "UserPromptSubmit":
             status_box["state"] = "unmarked"
             _finish_allow(proto)
-        state, state_err = store.resolve_t3(session_id)
-        status_box["state"] = state
-        if state == "unmarked":
+        verdict_state, reason = store.resolve_t3(session_id)
+        status_box["state"] = verdict_state
+        if verdict_state == "unmarked":
             _finish_allow(proto)
-        if state == "corrupt":
-            _finish_deny(proto, "Full-send enforcement blocked this call due to an internal error (%s). %s" % (state_err, GUIDANCE))
+        if verdict_state == "corrupt":
+            _deny_internal(proto, reason or "invalid T3 state")
     else:
-        if os.environ.get("FULLSEND_RUN_ID", "").strip():
+        run_id_env = os.environ.get("FULLSEND_RUN_ID", "").strip()
+        if run_id_env or doc is None or not session_id:
             status_box["state"] = "unmarked"
             _finish_allow(proto)
-        if doc is None or not session_id:
-            status_box["state"] = "unmarked"
-            _finish_allow(proto)
 
-        state_dir = store.outside_state_dir()
-        sessions_dir, mark_file = store.mark_location(state_dir, session_id)
-        state, mark_meta = store.read_outside_mark(mark_file)
+        state_root = store.outside_state_dir()
+        sessions_root, mark_path = store.mark_location(state_root, session_id)
+        verdict_state, meta = store.read_outside_mark(mark_path)
 
-        if state == "enforced" and store.has_finished_standalone_run(state_dir, mark_meta):
-            store.drop_outside_mark(mark_file)
-            state, mark_meta = "unmarked", None
+        if verdict_state == "enforced" and store.has_finished_standalone_run(state_root, meta):
+            store.drop_outside_mark(mark_path)
+            verdict_state, meta = "unmarked", None
 
-        status_box["state"] = state
+        status_box["state"] = verdict_state
 
         if event == "UserPromptSubmit":
-            prompt_text = doc.get("prompt")
-            if isinstance(prompt_text, str):
-                if _prompt_has_phrase(prompt_text, ("cancel", "full", "send")):
-                    store.drop_outside_mark(mark_file)
+            submitted = doc.get("prompt")
+            if isinstance(submitted, str):
+                if _prompt_has_phrase(submitted, ("cancel", "full", "send")):
+                    store.drop_outside_mark(mark_path)
                     status_box["state"] = "unmarked"
-                    _finish_allow(proto)
-                if _prompt_has_phrase(prompt_text, ("full", "send")):
-                    store.save_outside_mark(sessions_dir, mark_file, session_id)
-                    _finish_allow(proto)
+                elif _prompt_has_phrase(submitted, ("full", "send")):
+                    store.save_outside_mark(sessions_root, mark_path, session_id)
             _finish_allow(proto)
 
-        if state == "unmarked":
+        if verdict_state == "unmarked":
             _finish_allow(proto)
-        if state == "corrupt":
-            _finish_deny(proto, "Full-send enforcement blocked this call due to an internal error (%s). %s" % (mark_meta, GUIDANCE))
+        if verdict_state == "corrupt":
+            _deny_internal(proto, str(meta or "corrupt session mark"))
 
-    # Step 2: Marked or tagged thread/session; any error from here fails closed.
-    if cli_err is not None or proto is None:
-        _finish_deny(proto, "Full-send enforcement blocked this call due to an internal error (%s). %s" % (cli_err or "invalid harness", GUIDANCE))
-    if stdin_err is not None or doc is None:
-        _finish_deny(proto, "Full-send enforcement blocked this call due to an internal error (%s). %s" % (stdin_err or "bad payload", GUIDANCE))
-    if not event:
-        _finish_deny(proto, "Full-send enforcement blocked this call due to an internal error (missing event name). %s" % GUIDANCE)
+    # Phase 2: enforced thread/session; any remaining error fails closed.
+    for failure in (
+        cli_err if (cli_err is not None or proto is None) else None,
+        stdin_err if (stdin_err is not None or doc is None) else None,
+        "missing event name" if not event else None,
+    ):
+        if failure is not None:
+            _deny_internal(proto, failure)
+    if proto is None or doc is None:
+        _deny_internal(proto, "invalid hook invocation")
     if event != "PreToolUse":
         _finish_allow(proto)
 
-    is_shell, cmd_text, workdir, call_err = proto.extract_call(doc)
-    if call_err is not None:
-        _finish_deny(proto, "Full-send enforcement blocked this call due to an internal error (%s). %s" % (call_err, GUIDANCE))
-    if not is_shell or cmd_text is None:
+    is_shell, command_line, workdir, extract_err = proto.extract_call(doc)
+    if extract_err is not None:
+        _deny_internal(proto, extract_err)
+    if not is_shell or command_line is None:
         _finish_allow(proto)
 
     try:
-        block_msg = CommandPolicy().evaluate(cmd_text, workdir)
-    except CommandSyntaxError as err:
-        _finish_deny(proto, "Full-send enforcement blocked this call due to an internal error (command parse failed: %s). %s" % (err, GUIDANCE))
+        denial = CommandPolicy().evaluate(command_line, workdir)
+    except CommandSyntaxError as syntax_err:
+        _deny_internal(proto, "command parse failed: %s" % syntax_err)
+        return
 
-    if block_msg is not None:
-        _finish_deny(proto, block_msg)
+    if denial is not None:
+        _finish_deny(proto, denial)
     _finish_allow(proto)
 
 
