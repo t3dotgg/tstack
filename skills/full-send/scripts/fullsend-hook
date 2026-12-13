@@ -19,6 +19,13 @@ exec(compile(pad + text[lo:hi] + "\n", script_path, "exec"), {"__name__": "__mai
 fi
 
 # Pure POSIX built-ins fallback when python3 is absent from PATH.
+# It mirrors the Python state resolution: the payload is fully validated as JSON
+# (an invalid payload has no session id), T3 state files are contract-checked,
+# and only the current session's own mark file is consulted. Any enforced or
+# unreadable state blocks, because the command policy itself needs python3.
+LC_ALL=C
+export LC_ALL
+
 _fs_harness=""
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -55,381 +62,724 @@ _fs_nl='
 '
 _fs_tab='	'
 _fs_cr=$(printf '\r')
+_fs_hitab=$(printf '\20080\20181\20282\20383\20484\20585\20686\20787\21088\21189\2128A\2138B\2148C\2158D\2168E\2178F\22090\22191\22292\22393\22494\22595\22696\22797\23098\23199\2329A\2339B\2349C\2359D\2369E\2379F\240A0\241A1\242A2\243A3\244A4\245A5\246A6\247A7\250A8\251A9\252AA\253AB\254AC\255AD\256AE\257AF\260B0\261B1\262B2\263B3\264B4\265B5\266B6\267B7\270B8\271B9\272BA\273BB\274BC\275BD\276BE\277BF\300C0\301C1\302C2\303C3\304C4\305C5\306C6\307C7\310C8\311C9\312CA\313CB\314CC\315CD\316CE\317CF\320D0\321D1\322D2\323D3\324D4\325D5\326D6\327D7\330D8\331D9\332DA\333DB\334DC\335DD\336DE\337DF\340E0\341E1\342E2\343E3\344E4\345E5\346E6\347E7\350E8\351E9\352EA\353EB\354EC\355ED\356EE\357EF\360F0\361F1\362F2\363F3\364F4\365F5\366F6\367F7\370F8\371F9\372FA\373FB\374FC\375FD\376FE\377FF')
+_fs_asctab=$(printf '\04020\04121\04222\04323\04424\04525\04626\04727\05028\05129\0522A\0532B\0542C\0562E\0572F\0723A\0733B\0743C\0753D\0763E\0773F\10040\1335B\1345C\1355D\1365E\14060\1737B\1747C\1757D\1767E\1777F')
+_fs_safetab=':2D-:300:311:322:333:344:355:366:377:388:399:41A:42B:43C:44D:45E:46F:47G:48H:49I:4AJ:4BK:4CL:4DM:4EN:4FO:50P:51Q:52R:53S:54T:55U:56V:57W:58X:59Y:5AZ:5F_:61a:62b:63c:64d:65e:66f:67g:68h:69i:6Aj:6Bk:6Cl:6Dm:6En:6Fo:70p:71q:72r:73s:74t:75u:76v:77w:78x:79y:7Az'
+_fs_ctl=$(printf '\001\002\003\004\005\006\007\010\011\012\013\014\015\016\017\020\021\022\023\024\025\026\027\030\031\032\033\034\035\036\037')
+_fs_hib=$(printf '\200\201\202\203\204\205\206\207\210\211\212\213\214\215\216\217\220\221\222\223\224\225\226\227\230\231\232\233\234\235\236\237\240\241\242\243\244\245\246\247\250\251\252\253\254\255\256\257\260\261\262\263\264\265\266\267\270\271\272\273\274\275\276\277\300\301\302\303\304\305\306\307\310\311\312\313\314\315\316\317\320\321\322\323\324\325\326\327\330\331\332\333\334\335\336\337\340\341\342\343\344\345\346\347\350\351\352\353\354\355\356\357\360\361\362\363\364\365\366\367\370\371\372\373\374\375\376\377')
+_fs_wsset=$(printf ' \011\012\013\014\015\034\035\036\037')
+_fs_q200=""
+_i=0
+while [ "$_i" -lt 200 ]; do _fs_q200="${_fs_q200}?"; _i=$((_i + 1)); done
+_u_c=$(printf '\200\201\202\203\204\205\206\207\210\211\212\213\214\215\216\217\220\221\222\223\224\225\226\227\230\231\232\233\234\235\236\237\240\241\242\243\244\245\246\247\250\251\252\253\254\255\256\257\260\261\262\263\264\265\266\267\270\271\272\273\274\275\276\277')
+_u_2=$(printf '\302\303\304\305\306\307\310\311\312\313\314\315\316\317\320\321\322\323\324\325\326\327\330\331\332\333\334\335\336\337')
+_u_e0=$(printf '\340')
+_u_a0bf=$(printf '\240\241\242\243\244\245\246\247\250\251\252\253\254\255\256\257\260\261\262\263\264\265\266\267\270\271\272\273\274\275\276\277')
+_u_e3=$(printf '\341\342\343\344\345\346\347\350\351\352\353\354\356\357')
+_u_ed=$(printf '\355')
+_u_809f=$(printf '\200\201\202\203\204\205\206\207\210\211\212\213\214\215\216\217\220\221\222\223\224\225\226\227\230\231\232\233\234\235\236\237')
+_u_f0=$(printf '\360')
+_u_90bf=$(printf '\220\221\222\223\224\225\226\227\230\231\232\233\234\235\236\237\240\241\242\243\244\245\246\247\250\251\252\253\254\255\256\257\260\261\262\263\264\265\266\267\270\271\272\273\274\275\276\277')
+_u_f13=$(printf '\361\362\363')
+_u_f4=$(printf '\364')
+_u_808f=$(printf '\200\201\202\203\204\205\206\207\210\211\212\213\214\215\216\217')
+_fs_ascall=$(printf '\001\002\003\004\005\006\007\010\011\012\013\014\015\016\017\020\021\022\023\024\025\026\027\030\031\032\033\034\035\036\037\040\041\042\043\044\045\046\047\050\051\052\053\054\055\056\057\060\061\062\063\064\065\066\067\070\071\072\073\074\075\076\077\100\101\102\103\104\105\106\107\110\111\112\113\114\115\116\117\120\121\122\123\124\125\126\127\130\131\132\133\134\135\136\137\140\141\142\143\144\145\146\147\150\151\152\153\154\155\156\157\160\161\162\163\164\165\166\167\170\171\172\173\174\175\176\177')
+set -f
 
-_fs_squeeze() {
-    _sq_out=""
-    _sq_old="$IFS"
-    IFS=" ${_fs_tab}${_fs_cr}${_fs_nl}"
-    set -f
+# bash 3.2 (macOS /bin/sh) makes most pattern operations on long strings slow or
+# quadratic, so the JSON scanner never applies them to the whole input. _p_load
+# splits the text on '"' into numbered fields _F0.._F(n-1) with field splitting;
+# _p_rest holds the current structural text (outside strings), which is short,
+# and string bodies are checked in bulk with case patterns and field splitting.
+_p_load() {
+    _ld="${1}~"
+    _ifs_sv="$IFS"
+    IFS='"'
     # shellcheck disable=SC2086
-    for _w in $1; do _sq_out="${_sq_out}${_w}"; done
-    set +f
-    IFS="$_sq_old"
+    set -- $_ld
+    IFS="$_ifs_sv"
+    _nf=$#
+    _i=0
+    for _fv in "$@"; do
+        eval "_F$_i=\$_fv"
+        _i=$((_i + 1))
+    done
+    eval "_F$((_nf - 1))=\${_F$((_nf - 1))%?}"
+    _p_rest="$_F0"
+    _fi=1
 }
 
-_p_ws() {
-    while [ -n "$_p_rest" ]; do
-        _c="${_p_rest%"${_p_rest#?}"}"
-        case "$_c" in
-            ' '|"$_fs_tab"|"$_fs_cr"|"$_fs_nl") _p_rest="${_p_rest#?}" ;;
+_p_at_quote() {
+    [ -z "$_p_rest" ] && [ "$_fi" -lt "$_nf" ]
+}
+
+_p_at_end() {
+    [ -z "$_p_rest" ] && [ "$_fi" -ge "$_nf" ]
+}
+_fs_trim() {
+    _tr="$1"
+    while :; do
+        case "$_tr" in
+            [$_fs_wsset]*) _tr="${_tr#?}" ;;
+            *[$_fs_wsset]) _tr="${_tr%?}" ;;
             *) break ;;
         esac
     done
 }
 
-_p_delim_ok() {
-    [ -z "$_p_rest" ] && return 0
-    _c="${_p_rest%"${_p_rest#?}"}"
-    case "$_c" in
-        ','|'}'|']'|' '|"$_fs_tab"|"$_fs_cr"|"$_fs_nl") return 0 ;;
-        *) return 1 ;;
+# Stat-like probe matching the Python side: present, absent, or unreadable.
+_fs_probe() {
+    if [ -e "$1" ]; then _pr=present; return 0; fi
+    if [ -L "$1" ]; then _pr=absent; return 0; fi
+    _pd="$1"
+    while :; do
+        case "$_pd" in
+            */*) _pd="${_pd%/*}" ;;
+            *) _pr=absent; return 0 ;;
+        esac
+        [ -n "$_pd" ] || { _pr=absent; return 0; }
+        if [ -e "$_pd" ]; then
+            if [ -d "$_pd" ] && ! [ -x "$_pd" ]; then _pr=unreadable; else _pr=absent; fi
+            return 0
+        fi
+    done
+}
+
+_fs_slurp() {
+    _sl=""
+    _ln=""
+    { while IFS= read -r _ln; do _sl="${_sl}${_ln}${_fs_nl}"; _ln=""; done; } 2>/dev/null < "$1" || return 1
+    _p_load "${_sl}${_ln}"
+}
+
+_fs_hexdig() {
+    case "$1" in
+        10) _hd=A ;; 11) _hd=B ;; 12) _hd=C ;; 13) _hd=D ;; 14) _hd=E ;; 15) _hd=F ;;
+        *) _hd="$1" ;;
     esac
 }
 
-_p_str() {
+_fs_hex2() {
+    _fs_hexdig $(($1 / 16))
+    _h="$_hd"
+    _fs_hexdig $(($1 % 16))
+    _h="${_h}${_hd}"
+}
+
+# Append one byte to _p_enc using the mark-name encoding (safe ASCII kept, else %XX).
+_fs_enc_byte() {
+    _fs_hex2 "$1"
+    case "$_fs_safetab" in
+        *":$_h"*)
+            _t="${_fs_safetab#*":$_h"}"
+            _p_enc="${_p_enc}${_t%"${_t#?}"}"
+            ;;
+        *) _p_enc="${_p_enc}%${_h}" ;;
+    esac
+}
+
+# Append the UTF-8 encoding (surrogates encoded as-is) of code point $1.
+_fs_enc_cp() {
+    if [ "$1" -lt 128 ]; then
+        _fs_enc_byte "$1"
+    elif [ "$1" -lt 2048 ]; then
+        _fs_enc_byte $((192 | ($1 >> 6)))
+        _fs_enc_byte $((128 | ($1 & 63)))
+    elif [ "$1" -lt 65536 ]; then
+        _fs_enc_byte $((224 | ($1 >> 12)))
+        _fs_enc_byte $((128 | (($1 >> 6) & 63)))
+        _fs_enc_byte $((128 | ($1 & 63)))
+    else
+        _fs_enc_byte $((240 | ($1 >> 18)))
+        _fs_enc_byte $((128 | (($1 >> 12) & 63)))
+        _fs_enc_byte $((128 | (($1 >> 6) & 63)))
+        _fs_enc_byte $((128 | ($1 & 63)))
+    fi
+}
+
+# Strict UTF-8 decoder step (same rules as Python's utf-8 codec).
+_fs_utf8_step() {
+    if [ "$_u_need" -gt 0 ]; then
+        [ "$1" -ge "$_u_lo" ] && [ "$1" -le "$_u_hi" ] || return 1
+        _u_need=$((_u_need - 1))
+        _u_lo=128
+        _u_hi=191
+        return 0
+    fi
+    _u_lo=128
+    _u_hi=191
+    if [ "$1" -ge 194 ] && [ "$1" -le 223 ]; then _u_need=1
+    elif [ "$1" -eq 224 ]; then _u_need=2; _u_lo=160
+    elif [ "$1" -ge 225 ] && [ "$1" -le 236 ]; then _u_need=2
+    elif [ "$1" -eq 237 ]; then _u_need=2; _u_hi=159
+    elif [ "$1" -ge 238 ] && [ "$1" -le 239 ]; then _u_need=2
+    elif [ "$1" -eq 240 ]; then _u_need=3; _u_lo=144
+    elif [ "$1" -ge 241 ] && [ "$1" -le 243 ]; then _u_need=3
+    elif [ "$1" -eq 244 ]; then _u_need=3; _u_hi=143
+    else return 1
+    fi
+    return 0
+}
+
+_p_ws() {
+    while :; do
+        case "$_p_rest" in
+            " "*|"$_fs_tab"*|"$_fs_cr"*|"$_fs_nl"*) _p_rest="${_p_rest#?}" ;;
+            *) return 0 ;;
+        esac
+    done
+}
+
+_p_delim_ok() {
+    case "$_p_rest" in
+        "") [ "$_fi" -ge "$_nf" ]; return ;;
+        ,*|"}"*|"]"*|" "*|"$_fs_tab"*|"$_fs_cr"*|"$_fs_nl"*) return 0 ;;
+    esac
+    return 1
+}
+
+_p_hex4() {
+    _hs=""
+    _hi=0
+    while [ "$_hi" -lt 4 ]; do
+        _hc="${_p_rest%"${_p_rest#?}"}"
+        case "$_hc" in [0-9a-fA-F]) ;; *) return 1 ;; esac
+        _hs="${_hs}${_hc}"
+        _p_rest="${_p_rest#?}"
+        _hi=$((_hi + 1))
+    done
+    _hx=$((0x$_hs))
+}
+
+_p_esc() {
     [ -n "$_p_rest" ] || return 1
-    _c="${_p_rest%"${_p_rest#?}"}"
-    [ "$_c" = '"' ] || return 1
+    _e="${_p_rest%"${_p_rest#?}"}"
     _p_rest="${_p_rest#?}"
-    _p_val=""
-    _p_str_blank=1
+    case "$_e" in
+        '"') _cp=34 ;;
+        '\') _cp=92 ;;
+        /) _cp=47 ;;
+        b) _cp=8 ;;
+        f) _cp=12 ;;
+        n) _cp=10 ;;
+        r) _cp=13 ;;
+        t) _cp=9 ;;
+        u)
+            _p_hex4 || return 1
+            _cp="$_hx"
+            if [ "$_cp" -ge 55296 ] && [ "$_cp" -le 56319 ]; then
+                case "$_p_rest" in
+                    '\u'*)
+                        _sv="$_p_rest"
+                        _p_rest="${_p_rest#??}"
+                        _p_hex4 || return 1
+                        if [ "$_hx" -ge 56320 ] && [ "$_hx" -le 57343 ]; then
+                            _cp=$((65536 + ((_cp - 55296) << 10) + (_hx - 56320)))
+                        else
+                            _p_rest="$_sv"
+                        fi
+                        ;;
+                esac
+            fi
+            ;;
+        *) return 1 ;;
+    esac
+    _fs_enc_cp "$_cp"
+}
+
+# Character-level decode of a (short) string body into its mark-name encoding _p_enc.
+_fs_str_enc() {
+    _p_rest="$1"
+    _p_enc=""
+    _u_need=0
     while [ -n "$_p_rest" ]; do
         _c="${_p_rest%"${_p_rest#?}"}"
         _p_rest="${_p_rest#?}"
-        if [ "$_c" = '"' ]; then
-            return 0
-        fi
-        if [ "$_c" = '\' ]; then
-            [ -n "$_p_rest" ] || return 1
-            _e="${_p_rest%"${_p_rest#?}"}"
-            _p_rest="${_p_rest#?}"
-            case "$_e" in
-                '"'|'\'|'/'|b) _p_str_blank=0 ;;
-                f|n|r|t) ;;
-                u)
-                    _hex=""
-                    _hi=0
-                    while [ "$_hi" -lt 4 ]; do
-                        [ -n "$_p_rest" ] || return 1
-                        _hc="${_p_rest%"${_p_rest#?}"}"
-                        case "$_hc" in [0-9a-fA-F]) ;; *) return 1 ;; esac
-                        _hex="${_hex}${_hc}"
-                        _p_rest="${_p_rest#?}"
-                        _hi=$((_hi + 1))
-                    done
-                    case "$_hex" in 0020|0009|000[aA]|000[dD]|000[cC]) ;; *) _p_str_blank=0 ;; esac
-                    _p_val="${_p_val}\\u${_hex}"
-                    continue
-                    ;;
+        case "$_c" in
+            '\') [ "$_u_need" = 0 ] || return 1; _p_esc || return 1 ;;
+            [$_fs_hib])
+                _t="${_fs_hitab#*"$_c"}"
+                _hh="${_t%"${_t#??}"}"
+                _fs_utf8_step $((0x$_hh)) || return 1
+                _p_enc="${_p_enc}%${_hh}"
+                ;;
+            *)
+                [ "$_u_need" = 0 ] || return 1
+                case "$_c" in
+                    [A-Za-z0-9_-]) _p_enc="${_p_enc}${_c}" ;;
+                    *)
+                        _t="${_fs_asctab#*"$_c"}"
+                        _p_enc="${_p_enc}%${_t%"${_t#??}"}"
+                        ;;
+                esac
+                ;;
+        esac
+    done
+    [ "$_u_need" = 0 ]
+}
+
+# True when every run of non-ASCII bytes in $1 is well-formed UTF-8.
+_fs_utf8_ok() {
+    case "$1" in *[$_fs_hib]*) ;; *) return 0 ;; esac
+    _ifs_sv="$IFS"
+    IFS="$_fs_ascall"
+    # shellcheck disable=SC2086
+    set -- $1
+    IFS="$_ifs_sv"
+    for _run in "$@"; do
+        while [ -n "$_run" ]; do
+            case "$_run" in
+                [$_u_2][$_u_c]*) _run="${_run#??}" ;;
+                [$_u_e0][$_u_a0bf][$_u_c]*|[$_u_e3][$_u_c][$_u_c]*|[$_u_ed][$_u_809f][$_u_c]*) _run="${_run#???}" ;;
+                [$_u_f0][$_u_90bf][$_u_c][$_u_c]*|[$_u_f13][$_u_c][$_u_c][$_u_c]*|[$_u_f4][$_u_808f][$_u_c][$_u_c]*) _run="${_run#????}" ;;
                 *) return 1 ;;
             esac
-            _p_val="${_p_val}\\${_e}"
+        done
+    done
+    return 0
+}
+
+# True when every backslash escape in the string body $1 is a valid JSON escape.
+_fs_escapes_ok() {
+    case "$1" in *\\*) ;; *) return 0 ;; esac
+    _ifs_sv="$IFS"
+    IFS='\'
+    _ld="${1}~"
+    # shellcheck disable=SC2086
+    set -- $_ld
+    IFS="$_ifs_sv"
+    _pn=$#
+    _pi=0
+    _pskip=0
+    for _pc in "$@"; do
+        _pi=$((_pi + 1))
+        # The first field precedes any backslash; a field after an escaped
+        # backslash (an empty field) is plain text.
+        [ "$_pi" = 1 ] && continue
+        if [ "$_pskip" = 1 ]; then _pskip=0; continue; fi
+        if [ -z "$_pc" ]; then
+            [ "$_pi" -lt "$_pn" ] || return 1
+            _pskip=1
             continue
         fi
-        case "$_c" in
-            "$_fs_nl"|"$_fs_cr"|"$_fs_tab") return 1 ;;
-            ' ') ;;
-            *) _p_str_blank=0 ;;
+        [ "$_pi" = "$_pn" ] && _pc="${_pc%?}"
+        case "$_pc" in
+            [\"/bfnrt]*|u[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]*) ;;
+            *) return 1 ;;
         esac
-        _p_val="${_p_val}${_c}"
     done
-    return 1
+    return 0
+}
+
+_fs_odd_tail() {
+    _tb="$1"
+    _tn=0
+    while :; do
+        case "$_tb" in
+            *\\) _tb="${_tb%?}"; _tn=$((_tn + 1)) ;;
+            *) break ;;
+        esac
+    done
+    [ $((_tn % 2)) = 1 ]
+}
+
+# Parse one JSON string at a field boundary; with _p_want_enc=1 also set _p_enc.
+# A field ending in an odd run of backslashes ends at an escaped quote, so the
+# string continues in the next field. Each field is checked on its own (control
+# characters, UTF-8, escapes); the body is only rebuilt when it must be encoded.
+_p_str() {
+    _p_at_quote || return 1
+    _sb=""
+    while :; do
+        eval "_seg=\$_F$_fi"
+        _fi=$((_fi + 1))
+        [ "$_fi" -lt "$_nf" ] || return 1
+        case "$_seg" in *[$_fs_ctl]*) return 1 ;; esac
+        if _fs_odd_tail "$_seg"; then _escq=1; else _escq=0; fi
+        if [ "$_p_want_enc" = 1 ]; then
+            _sb="${_sb}${_seg}"
+            [ "$_escq" = 1 ] && _sb="${_sb}\""
+        else
+            [ "$_escq" = 1 ] && _seg="${_seg%?}"
+            _fs_utf8_ok "$_seg" || return 1
+            _fs_escapes_ok "$_seg" || return 1
+        fi
+        [ "$_escq" = 1 ] || break
+    done
+    eval "_after=\$_F$_fi"
+    _fi=$((_fi + 1))
+    if [ "$_p_want_enc" = 1 ]; then
+        _fs_str_enc "$_sb" || return 1
+    fi
+    _p_rest="$_after"
+    return 0
 }
 
 _p_lit() {
     case "$_p_rest" in
         "$1"*)
             _p_rest="${_p_rest#"$1"}"
-            _p_delim_ok || return 1
-            return 0
+            _p_delim_ok
+            return
             ;;
     esac
     return 1
 }
 
+_p_digits() {
+    _dg="${_p_rest%%[!0-9]*}"
+    [ -n "$_dg" ] || return 1
+    _p_rest="${_p_rest#"$_dg"}"
+}
+
 _p_num() {
-    [ -n "$_p_rest" ] || return 1
     case "$_p_rest" in -*) _p_rest="${_p_rest#?}" ;; esac
-    [ -n "$_p_rest" ] || return 1
-    _c="${_p_rest%"${_p_rest#?}"}"
-    case "$_c" in
-        0) _p_rest="${_p_rest#?}" ;;
-        [1-9])
-            _p_rest="${_p_rest#?}"
-            while [ -n "$_p_rest" ]; do
-                _c="${_p_rest%"${_p_rest#?}"}"
-                case "$_c" in [0-9]) _p_rest="${_p_rest#?}" ;; *) break ;; esac
-            done
-            ;;
+    case "$_p_rest" in
+        0*) _p_rest="${_p_rest#?}" ;;
+        [1-9]*) _p_digits ;;
         *) return 1 ;;
     esac
-    case "$_p_rest" in
-        .*)
-            _p_rest="${_p_rest#?}"
-            [ -n "$_p_rest" ] || return 1
-            _c="${_p_rest%"${_p_rest#?}"}"
-            case "$_c" in [0-9]) ;; *) return 1 ;; esac
-            while [ -n "$_p_rest" ]; do
-                _c="${_p_rest%"${_p_rest#?}"}"
-                case "$_c" in [0-9]) _p_rest="${_p_rest#?}" ;; *) break ;; esac
-            done
-            ;;
-    esac
+    case "$_p_rest" in .*) _p_rest="${_p_rest#?}"; _p_digits || return 1 ;; esac
     case "$_p_rest" in
         [eE]*)
             _p_rest="${_p_rest#?}"
             case "$_p_rest" in [+-]*) _p_rest="${_p_rest#?}" ;; esac
-            [ -n "$_p_rest" ] || return 1
-            _c="${_p_rest%"${_p_rest#?}"}"
-            case "$_c" in [0-9]) ;; *) return 1 ;; esac
-            while [ -n "$_p_rest" ]; do
-                _c="${_p_rest%"${_p_rest#?}"}"
-                case "$_c" in [0-9]) _p_rest="${_p_rest#?}" ;; *) break ;; esac
-            done
+            _p_digits || return 1
             ;;
     esac
-    _p_delim_ok || return 1
-    return 0
+    _p_delim_ok
 }
 
+# Iterative JSON value skipper accepting what Python's json.loads accepts.
 _p_skip_val() {
-    # Iterative strict JSON value skipper (no recursion / no `local` needed).
+    _p_want_enc=0
     _p_stack=""
     _p_expect="V"
     while :; do
         _p_ws
         case "$_p_expect" in
             V)
-                [ -n "$_p_rest" ] || return 1
-                _c="${_p_rest%"${_p_rest#?}"}"
-                case "$_c" in
-                    '"') _p_str || return 1 ;;
-                    t) _p_lit "true" || return 1 ;;
-                    f) _p_lit "false" || return 1 ;;
-                    n) _p_lit "null" || return 1 ;;
-                    -|0|[1-9]) _p_num || return 1 ;;
-                    '{')
-                        _p_rest="${_p_rest#?}"
-                        _p_ws
-                        case "$_p_rest" in
-                            '}'*) _p_rest="${_p_rest#?}" ;;
-                            *)
-                                _p_stack="O${_p_stack}"
-                                _p_expect="K"
-                                continue
-                                ;;
-                        esac
-                        ;;
-                    '[')
-                        _p_rest="${_p_rest#?}"
-                        _p_ws
-                        case "$_p_rest" in
-                            ']'*) _p_rest="${_p_rest#?}" ;;
-                            *)
-                                _p_stack="A${_p_stack}"
-                                _p_expect="V"
-                                continue
-                                ;;
-                        esac
-                        ;;
-                    *) return 1 ;;
-                esac
+                if _p_at_quote; then
+                    _p_str || return 1
+                else
+                    case "$_p_rest" in
+                        t*) _p_lit "true" || return 1 ;;
+                        f*) _p_lit "false" || return 1 ;;
+                        n*) _p_lit "null" || return 1 ;;
+                        N*) _p_lit "NaN" || return 1 ;;
+                        I*) _p_lit "Infinity" || return 1 ;;
+                        -I*) _p_lit "-Infinity" || return 1 ;;
+                        -*|[0-9]*) _p_num || return 1 ;;
+                        '{'*)
+                            _p_rest="${_p_rest#?}"
+                            _p_ws
+                            case "$_p_rest" in
+                                '}'*) _p_rest="${_p_rest#?}" ;;
+                                *) _p_stack="O${_p_stack}"; _p_expect="K"; continue ;;
+                            esac
+                            ;;
+                        '['*)
+                            _p_rest="${_p_rest#?}"
+                            _p_ws
+                            case "$_p_rest" in
+                                ']'*) _p_rest="${_p_rest#?}" ;;
+                                *) _p_stack="A${_p_stack}"; _p_expect="V"; continue ;;
+                            esac
+                            ;;
+                        *) return 1 ;;
+                    esac
+                fi
                 [ -z "$_p_stack" ] && return 0
                 _p_expect="C"
                 ;;
             K)
                 _p_str || return 1
                 _p_ws
-                case "$_p_rest" in
-                    :*) _p_rest="${_p_rest#?}" ;;
-                    *) return 1 ;;
-                esac
+                case "$_p_rest" in :*) _p_rest="${_p_rest#?}" ;; *) return 1 ;; esac
                 _p_expect="V"
                 ;;
             C)
-                [ -n "$_p_rest" ] || return 1
-                _top="${_p_stack%"${_p_stack#?}"}"
-                _c="${_p_rest%"${_p_rest#?}"}"
-                if [ "$_top" = "O" ]; then
-                    if [ "$_c" = ',' ]; then
+                case "$_p_stack" in O*) _close='}' ;; *) _close=']' ;; esac
+                case "$_p_rest" in
+                    ,*)
                         _p_rest="${_p_rest#?}"
-                        _p_expect="K"
-                    elif [ "$_c" = '}' ]; then
-                        _p_rest="${_p_rest#?}"
-                        _p_stack="${_p_stack#?}"
-                        [ -z "$_p_stack" ] && return 0
-                    else
-                        return 1
-                    fi
-                else
-                    if [ "$_c" = ',' ]; then
-                        _p_rest="${_p_rest#?}"
-                        _p_expect="V"
-                    elif [ "$_c" = ']' ]; then
+                        if [ "$_close" = '}' ]; then _p_expect="K"; else _p_expect="V"; fi
+                        ;;
+                    "$_close"*)
                         _p_rest="${_p_rest#?}"
                         _p_stack="${_p_stack#?}"
                         [ -z "$_p_stack" ] && return 0
-                    else
-                        return 1
-                    fi
-                fi
+                        ;;
+                    *) return 1 ;;
+                esac
                 ;;
         esac
     done
 }
 
-_fs_t3_unmarked() {
-    [ -f "$1" ] && [ -r "$1" ] || return 1
-    _p_rest=""
-    while IFS= read -r _ln; do
-        _p_rest="${_p_rest}${_ln}${_fs_nl}"
-    done < "$1" || return 1
-    [ -n "$_ln" ] && _p_rest="${_p_rest}${_ln}"
+# Parse one value; sets _p_kind to str, true, false, null or other.
+_p_value() {
+    _p_ws
+    if _p_at_quote; then
+        _p_want_enc="$1"
+        _p_str || return 1
+        _p_kind=str
+        return 0
+    fi
+    case "$_p_rest" in
+        t*) _p_kind=true ;;
+        f*) _p_kind=false ;;
+        n*) _p_kind=null ;;
+        *) _p_kind=other ;;
+    esac
+    _p_skip_val
+}
+
+# Parse a whole loaded document that must be one JSON object; per-key hooks are
+# _fs_key_<mode> (sets _want: 0 skip, 1 track, 2 track and encode) and
+# _fs_val_<mode> (records the tracked value).
+_fs_parse_obj() {
     _p_ws
     case "$_p_rest" in '{'*) _p_rest="${_p_rest#?}" ;; *) return 1 ;; esac
     _p_ws
-    case "$_p_rest" in '}'*) return 1 ;; esac
-    _seen_fs=0
-    _seen_role=0
-    _seen_run=0
-    _seen_status=0
-    while :; do
-        _p_str || return 1
-        _key="$_p_val"
-        _p_ws
-        case "$_p_rest" in :*) _p_rest="${_p_rest#?}" ;; *) return 1 ;; esac
-        _p_ws
-        case "$_key" in
-            fullSend)
-                _p_lit "false" || return 1
-                _seen_fs=1
-                ;;
-            role)
-                if _p_lit "null"; then
-                    _seen_role=1
-                elif _p_str; then
-                    [ "$_p_str_blank" = 1 ] || return 1
-                    _seen_role=1
-                else
-                    return 1
-                fi
-                ;;
-            runId)
-                if _p_lit "null" || _p_str; then
-                    _seen_run=1
-                else
-                    return 1
-                fi
-                ;;
-            status)
-                if _p_lit "null" || _p_str; then
-                    _seen_status=1
-                else
-                    return 1
-                fi
-                ;;
-            *)
-                _p_skip_val || return 1
-                ;;
-        esac
-        _p_ws
-        [ -n "$_p_rest" ] || return 1
-        _c="${_p_rest%"${_p_rest#?}"}"
-        if [ "$_c" = ',' ]; then
-            _p_rest="${_p_rest#?}"
-            _p_ws
-            case "$_p_rest" in '}'*) return 1 ;; esac
-        elif [ "$_c" = '}' ]; then
-            _p_rest="${_p_rest#?}"
-            break
-        else
-            return 1
-        fi
-    done
-    _p_ws
-    [ -z "$_p_rest" ] || return 1
-    [ "$_seen_fs" = 1 ] && [ "$_seen_role" = 1 ] && [ "$_seen_run" = 1 ] && [ "$_seen_status" = 1 ]
-}
-
-_fs_json_field() {
-    _jf_val=""
-    _jf_tag="\"$2\":\""
-    case "$1" in
-        *"$_jf_tag"*)
-            _jf_tail="${1#*"$_jf_tag"}"
-            _jf_val="${_jf_tail%%\"*}"
-            return 0
+    case "$_p_rest" in
+        '}'*) _p_rest="${_p_rest#?}" ;;
+        *)
+            while :; do
+                _p_ws
+                _p_want_enc=1
+                _p_str || return 1
+                _key="$_p_enc"
+                _p_ws
+                case "$_p_rest" in :*) _p_rest="${_p_rest#?}" ;; *) return 1 ;; esac
+                "_fs_key_$_p_mode"
+                if [ "$_want" = 2 ]; then _p_value 1 || return 1; else _p_value 0 || return 1; fi
+                [ "$_want" = 0 ] || "_fs_val_$_p_mode"
+                _p_ws
+                case "$_p_rest" in
+                    ,*) _p_rest="${_p_rest#?}" ;;
+                    '}'*) _p_rest="${_p_rest#?}"; break ;;
+                    *) return 1 ;;
+                esac
+            done
             ;;
     esac
+    _p_ws
+    _p_at_end
+}
+
+_fs_key_payload() {
+    case "$_key" in
+        session_id|sessionId|conversationId|hook_event_name|hookEventName) _want=2 ;;
+        *) _want=0 ;;
+    esac
+}
+
+_fs_val_payload() {
+    if [ "$_p_kind" = str ]; then _tv="S:$_p_enc"; else _tv="X"; fi
+    case "$_key" in
+        session_id) _pv_sid1="$_tv" ;;
+        sessionId) _pv_sid2="$_tv" ;;
+        conversationId) _pv_sid3="$_tv" ;;
+        hook_event_name) _pv_ev1="$_tv" ;;
+        hookEventName) _pv_ev2="$_tv" ;;
+    esac
+}
+
+_fs_key_t3() {
+    case "$_key" in
+        role) _want=2 ;;
+        fullSend|runId|status) _want=1 ;;
+        *) _want=0 ;;
+    esac
+}
+
+# True when the encoded string is empty or only Python str.isspace() characters.
+_fs_enc_blank() {
+    _b="$1"
+    while [ -n "$_b" ]; do
+        case "$_b" in
+            %09*|%0A*|%0B*|%0C*|%0D*|%1C*|%1D*|%1E*|%1F*|%20*) _b="${_b#%??}" ;;
+            %C2%85*|%C2%A0*) _b="${_b#%??%??}" ;;
+            %E1%9A%80*|%E2%80%8[0-9A]*|%E2%80%A8*|%E2%80%A9*|%E2%80%AF*|%E2%81%9F*|%E3%80%80*) _b="${_b#%??%??%??}" ;;
+            *) return 1 ;;
+        esac
+    done
+    return 0
+}
+
+_fs_val_t3() {
+    case "$_key" in
+        fullSend) _tf_fs="$_p_kind" ;;
+        role)
+            case "$_p_kind" in
+                null) _tf_role=null ;;
+                str) if _fs_enc_blank "$_p_enc"; then _tf_role=blank; else _tf_role=set; fi ;;
+                *) _tf_role=bad ;;
+            esac
+            ;;
+        runId) case "$_p_kind" in str|null) _tf_run=ok ;; *) _tf_run=bad ;; esac ;;
+        status) case "$_p_kind" in str|null) _tf_st=ok ;; *) _tf_st=bad ;; esac ;;
+    esac
+}
+
+# Succeeds only for a readable, contract-valid T3 state file that is neither marked nor tagged.
+_fs_t3_unmarked() {
+    [ -f "$1" ] && [ -r "$1" ] || return 1
+    _fs_slurp "$1" || return 1
+    _tf_fs=""
+    _tf_role=""
+    _tf_run=""
+    _tf_st=""
+    _p_mode=t3
+    _fs_parse_obj || return 1
+    [ "$_tf_fs" = false ] && [ "$_tf_run" = ok ] && [ "$_tf_st" = ok ] || return 1
+    [ "$_tf_role" = null ] || [ "$_tf_role" = blank ]
+}
+
+_fs_pick() {
+    case "$1" in S:?*) _sid="${1#S:}"; return 0 ;; esac
     return 1
 }
 
-_in_raw=""
-while IFS= read -r _in_ln || [ -n "$_in_ln" ]; do _in_raw="${_in_raw}${_in_ln}"; done
-_fs_squeeze "$_in_raw"
-_in_sq="$_sq_out"
+# Validate the payload once; on success sets _sid (encoded) and _ev.
+_fs_payload() {
+    [ -n "$_p_parsed" ] && return 0
+    _pv_sid1=""
+    _pv_sid2=""
+    _pv_sid3=""
+    _pv_ev1=""
+    _pv_ev2=""
+    _sid=""
+    _ev=""
+    _p_load "$_in_raw"
+    _p_mode=payload
+    if ! _fs_parse_obj; then
+        _p_parsed=bad
+        return 0
+    fi
+    _p_parsed=ok
+    case "$_fs_harness" in
+        antigravity) _fs_pick "$_pv_sid3" || _fs_pick "$_pv_sid1" || _fs_pick "$_pv_sid2" ;;
+        claude|codex) _fs_pick "$_pv_sid1" || _fs_pick "$_pv_sid2" ;;
+        *) _fs_pick "$_pv_sid1" || _fs_pick "$_pv_sid2" || _fs_pick "$_pv_sid3" ;;
+    esac
+    case "$_pv_ev1" in
+        S:?*) _ev="${_pv_ev1#S:}" ;;
+        *) case "$_pv_ev2" in S:?*) _ev="${_pv_ev2#S:}" ;; esac ;;
+    esac
+    case "$_ev" in
+        UserPromptSubmit|user_prompt_submit|beforeSubmitPrompt) _ev=UserPromptSubmit ;;
+    esac
+    return 0
+}
 
-_sid=""
-if [ "$_fs_harness" = "antigravity" ]; then
-    _fs_json_field "$_in_sq" "conversationId" && _sid="$_jf_val"
-    [ -z "$_sid" ] && _fs_json_field "$_in_sq" "session_id" && _sid="$_jf_val"
-    [ -z "$_sid" ] && _fs_json_field "$_in_sq" "sessionId" && _sid="$_jf_val"
-else
-    _fs_json_field "$_in_sq" "session_id" && _sid="$_jf_val"
-    [ -z "$_sid" ] && _fs_json_field "$_in_sq" "sessionId" && _sid="$_jf_val"
-fi
+# Decode a mark-name encoded string back to its raw bytes in _raw.
+_fs_decode_raw() {
+    _fmt=""
+    _r="$1"
+    while [ -n "$_r" ]; do
+        case "$_r" in
+            %??*)
+                _hh="${_r#%}"
+                _hh="${_hh%"${_hh#??}"}"
+                _v=$((0x$_hh))
+                _fmt="${_fmt}\\$((_v / 64))$((_v / 8 % 8))$((_v % 8))"
+                _r="${_r#%??}"
+                ;;
+            *)
+                _fmt="${_fmt}${_r%"${_r#?}"}"
+                _r="${_r#?}"
+                ;;
+        esac
+    done
+    _raw=$(printf "${_fmt}x")
+    _raw="${_raw%x}"
+}
+
+_fs_mark_path() {
+    _mp="$1"
+    _mr="$_sid"
+    while [ "${#_mr}" -gt 200 ]; do
+        _mh="${_mr%"${_mr#$_fs_q200}"}"
+        _mp="${_mp}/${_mh}"
+        _mr="${_mr#"$_mh"}"
+    done
+    _mp="${_mp}/${_mr}.json"
+}
+
+_in_raw=""
+_in_ln=""
+while IFS= read -r _in_ln; do _in_raw="${_in_raw}${_in_ln}${_fs_nl}"; _in_ln=""; done
+_in_raw="${_in_raw}${_in_ln}"
+_p_parsed=""
+
+if [ -n "${HOME:-}" ]; then _fs_home="${HOME}/"; else _fs_home=""; fi
 
 if [ "${T3CODE_MANAGED:-}" = "1" ]; then
-    case "$_in_sq" in
-        *'"hook_event_name":"UserPromptSubmit"'*|*'"hookEventName":"user_prompt_submit"'*) _fs_allow ;;
-    esac
-    _base="${HOME}/.t3/fullsend"
+    _base="${_fs_home}.t3/fullsend"
+    _state=""
     if [ -n "${T3CODE_THREAD_ID:-}" ]; then
         case "$T3CODE_THREAD_ID" in
-            */*|*\\*|.|..) _fs_deny ;;
-        esac
-        _f="${_base}/${T3CODE_THREAD_ID}.json"
-        if [ -e "$_f" ]; then
-            _fs_t3_unmarked "$_f" && _fs_allow || _fs_deny
-        fi
-    fi
-    if [ -n "$_sid" ]; then
-        case "$_sid" in
-            */*|*\\*|.|..) ;;
+            */*|*\\*|.|..) _state=deny ;;
             *)
-                _bf="${_base}/by-session/${_sid}.json"
-                if [ -e "$_bf" ]; then
-                    _fs_t3_unmarked "$_bf" && _fs_allow || _fs_deny
-                fi
+                _f="${_base}/${T3CODE_THREAD_ID}.json"
+                _fs_probe "$_f"
+                case "$_pr" in
+                    present) if _fs_t3_unmarked "$_f"; then _state=unmarked; else _state=deny; fi ;;
+                    unreadable) _state=deny ;;
+                esac
                 ;;
         esac
     fi
-    _fs_allow
+    if [ -z "$_state" ]; then
+        _state=unmarked
+        _fs_probe "${_base}/by-session"
+        if [ "$_pr" != absent ]; then
+            _fs_payload
+            if [ "$_p_parsed" = ok ] && [ -n "$_sid" ]; then
+                case "$_sid" in
+                    %2E|%2E%2E|*%2F*|*%5C*|*%00*|*%ED%A?*|*%ED%B?*) ;;
+                    *)
+                        _fs_decode_raw "$_sid"
+                        _bf="${_base}/by-session/${_raw}.json"
+                        _fs_probe "$_bf"
+                        case "$_pr" in
+                            present) _fs_t3_unmarked "$_bf" || _state=deny ;;
+                            unreadable) _state=deny ;;
+                        esac
+                        ;;
+                esac
+            fi
+        fi
+    fi
+    [ "$_state" = unmarked ] && _fs_allow
+    _fs_payload
+    [ "$_p_parsed" = ok ] && [ "$_ev" = UserPromptSubmit ] && _fs_allow
+    _fs_deny
 fi
 
-[ -n "${FULLSEND_RUN_ID:-}" ] && _fs_allow
-[ -z "$_sid" ] && _fs_allow
-_st="${FULLSEND_STATE_DIR:-${HOME}/.local/state/tstack-fullsend}/hook-sessions"
-[ -d "$_st" ] || _fs_allow
-for _m in "$_st"/*.json; do
-    [ -e "$_m" ] || continue
-    [ -r "$_m" ] || _fs_deny
-    _mraw=""
-    while IFS= read -r _ml || [ -n "$_ml" ]; do _mraw="${_mraw}${_ml}"; done < "$_m" || _fs_deny
-    _fs_squeeze "$_mraw"
-    case "$_sq_out" in
-        *"\"sessionId\":\"${_sid}\""*|*"\"session_id\":\"${_sid}\""*) _fs_deny ;;
-    esac
-done
-_fs_allow
+_fs_trim "${FULLSEND_RUN_ID:-}"
+[ -n "$_tr" ] && _fs_allow
+_fs_trim "${FULLSEND_STATE_DIR:-}"
+if [ -n "$_tr" ]; then _sd="$_tr"; else _sd="${_fs_home}.local/state/tstack-fullsend"; fi
+_st="${_sd}/hook-sessions"
+_fs_probe "$_st"
+[ "$_pr" = absent ] && _fs_allow
+_fs_payload
+[ "$_p_parsed" = ok ] && [ -n "$_sid" ] || _fs_allow
+_fs_mark_path "$_st"
+_fs_probe "$_mp"
+[ "$_pr" = absent ] && _fs_allow
+_fs_deny
 exit 0
 
 : <<'__FULLSEND_HOOK_EOF__'
 # >>> FULLSEND_HOOK_PY >>>
 import calendar
 import datetime
+import errno
 import fnmatch
-import hashlib
 import json
 import os
 import pathlib
@@ -467,6 +817,12 @@ SHELL_BINARIES = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
 SHELL_CONTROL_KEYWORDS = frozenset({"if", "then", "else", "elif", "while", "until", "do", "{", "}", "!"})
 ENV_VAR_PREFIX = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 SENTENCE_SPLIT = re.compile(r"[.!?]+(?:\s+|$)")
+# Session marks are named by percent-encoding every UTF-8 byte of the session id
+# outside [A-Za-z0-9_-]; names longer than MARK_NAME_CHUNK are split into nested
+# directories. The encoding is injective and is reproduced byte for byte by the
+# /bin/sh fallback above, so both paths resolve exactly the same file.
+MARK_SAFE_BYTES = frozenset(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")
+MARK_NAME_CHUNK = 200
 
 
 class CommandSyntaxError(Exception):
@@ -484,6 +840,16 @@ class HarnessProtocol(NamedTuple):
 
 def _is_valid_segment(text: str) -> bool:
     return bool(text) and text not in (".", "..") and not any(c in text for c in ("/", "\\", "\x00"))
+
+
+def _has_surrogate(text: str) -> bool:
+    return any(0xD800 <= ord(c) <= 0xDFFF for c in text)
+
+
+def _mark_name_parts(session_id: str) -> List[str]:
+    raw = session_id.encode("utf-8", "surrogatepass")
+    enc = "".join(chr(b) if b in MARK_SAFE_BYTES else "%%%02X" % b for b in raw)
+    return [enc[i : i + MARK_NAME_CHUNK] for i in range(0, len(enc), MARK_NAME_CHUNK)]
 
 
 def _expand_dir(origin: str, target: str) -> str:
@@ -711,8 +1077,9 @@ class StateStore:
             return "present"
         except (FileNotFoundError, NotADirectoryError):
             return "absent"
-        except OSError:
-            return "unreadable"
+        except OSError as err:
+            # A name too long to exist cannot be a state file; anything else (EACCES, ELOOP) is unreadable.
+            return "absent" if err.errno == errno.ENAMETOOLONG else "unreadable"
 
     def _validate_t3_file(self, path: str) -> Tuple[str, Optional[str]]:
         try:
@@ -743,7 +1110,7 @@ class StateStore:
                 return self._validate_t3_file(primary)
             if status == "unreadable":
                 return "corrupt", "cannot stat primary T3 state file"
-        if session_id and _is_valid_segment(session_id):
+        if session_id and _is_valid_segment(session_id) and not _has_surrogate(session_id):
             secondary = os.path.join(root, "by-session", "%s.json" % session_id)
             status = self._probe(secondary)
             if status == "present":
@@ -758,8 +1125,8 @@ class StateStore:
 
     def mark_location(self, state_dir: str, session_id: str) -> Tuple[str, str]:
         sessions_dir = os.path.join(state_dir, "hook-sessions")
-        key = hashlib.sha256(session_id.encode("utf-8")).hexdigest()
-        return sessions_dir, os.path.join(sessions_dir, "%s.json" % key)
+        parts = _mark_name_parts(session_id)
+        return sessions_dir, os.path.join(sessions_dir, *parts[:-1], "%s.json" % parts[-1])
 
     def read_outside_mark(self, mark_file: str) -> Tuple[str, Any]:
         status = self._probe(mark_file)
@@ -782,10 +1149,16 @@ class StateStore:
         return "enforced", marked_us
 
     def save_outside_mark(self, sessions_dir: str, mark_file: str, session_id: str) -> None:
-        os.makedirs(sessions_dir, mode=0o700, exist_ok=True)
-        os.chmod(sessions_dir, 0o700)
+        mark_dir = os.path.dirname(mark_file)
+        os.makedirs(mark_dir, mode=0o700, exist_ok=True)
+        walk = mark_dir
+        while True:
+            os.chmod(walk, 0o700)
+            if os.path.normpath(walk) == os.path.normpath(sessions_dir):
+                break
+            walk = os.path.dirname(walk)
         body = json.dumps({"sessionId": session_id, "markedAt": _now_iso_utc()}) + "\n"
-        fd, staging = tempfile.mkstemp(prefix=".m-", suffix=".tmp", dir=sessions_dir)
+        fd, staging = tempfile.mkstemp(prefix=".m-", suffix=".tmp", dir=mark_dir)
         try:
             os.chmod(staging, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -891,6 +1264,17 @@ class ShellLexer:
 
     def _consume_dollar_paren(self, arithmetic: bool) -> str:
         start = self.pos
+        if not arithmetic:
+            # Lex the substitution body with a full (quote-, comment- and heredoc-aware)
+            # lexer that stops at the matching top-level ')', so punctuation inside
+            # heredoc bodies or comments cannot end the substitution early.
+            sub = ShellLexer(self.src)
+            sub.pos = self.pos
+            sub.lex(stop_at_close=True)
+            self.pos = sub.pos
+            inner = self.src[start : self.pos - 1]
+            self.nested.append(inner)
+            return inner
         depth = 1
         quote: Optional[str] = None
         while self.pos < self.length:
@@ -926,10 +1310,7 @@ class ShellLexer:
                     depth -= 1
                     self.pos += 1
                     if depth == 0:
-                        inner = self.src[start : self.pos - 1]
-                        if not arithmetic:
-                            self.nested.append(inner)
-                        return inner
+                        return self.src[start : self.pos - 1]
                 elif c == "`":
                     self.pos += 1
                     self._consume_backtick()
@@ -1058,10 +1439,11 @@ class ShellLexer:
             self.tokens.append(("OP", self.src[self.pos]))
             self.pos += 1
 
-    def lex(self) -> Tuple[List[Tuple[str, str]], List[str]]:
+    def lex(self, stop_at_close: bool = False) -> Tuple[List[Tuple[str, str]], List[str]]:
         word_parts: List[str] = []
         building = False
         word_quoted = False
+        paren_depth = 0
 
         def emit_word() -> None:
             nonlocal building, word_quoted
@@ -1140,12 +1522,23 @@ class ShellLexer:
                 continue
             if c in (";", "|", "&", "(", ")"):
                 emit_word()
+                if stop_at_close and c == "(":
+                    paren_depth += 1
+                elif stop_at_close and c == ")":
+                    if paren_depth == 0:
+                        if self._expect_heredoc_strip is not None or self._pending_heredocs:
+                            raise CommandSyntaxError("unterminated heredoc in $(...) substitution")
+                        self.pos += 1
+                        return self.tokens, self.nested
+                    paren_depth -= 1
                 self._read_operator()
                 continue
             building = True
             word_parts.append(c)
             self.pos += 1
 
+        if stop_at_close:
+            raise CommandSyntaxError("unterminated $(...) substitution")
         emit_word()
         if self._expect_heredoc_strip is not None or self._pending_heredocs:
             raise CommandSyntaxError("unterminated heredoc")

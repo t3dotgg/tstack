@@ -209,27 +209,50 @@ function inspectMarks(stateDir) {
   if (!existsSync(hookSessionsDir)) {
     return { mark_exists: false, mark_valid: null };
   }
-  let entries;
-  try {
-    entries = readdirSync(hookSessionsDir);
-  } catch {
+  // Marks for long session ids are nested in chunk subdirectories; every
+  // directory on the way must be owner-only like hook-sessions itself.
+  const jsonFiles = [];
+  const markDirs = [hookSessionsDir];
+  const collect = (dir) => {
+    let entries;
+    try {
+      entries = readdirSync(dir);
+    } catch {
+      return false;
+    }
+    for (const name of entries) {
+      const full = join(dir, name);
+      let lst;
+      try {
+        lst = lstatSync(full);
+      } catch {
+        return false;
+      }
+      if (lst.isDirectory()) {
+        markDirs.push(full);
+        if (!collect(full)) return false;
+      } else if (name.endsWith(".json")) {
+        jsonFiles.push(full);
+      }
+    }
+    return true;
+  };
+  if (!collect(hookSessionsDir)) {
     return { mark_exists: false, mark_valid: null };
   }
-  const jsonFiles = entries.filter((name) => name.endsWith(".json"));
   if (jsonFiles.length === 0) {
     return { mark_exists: false, mark_valid: null };
   }
   let dirModeOk = false;
   try {
-    dirModeOk = (statSync(hookSessionsDir).mode & 0o777) === 0o700;
+    dirModeOk = markDirs.every((d) => (statSync(d).mode & 0o777) === 0o700);
   } catch {
     dirModeOk = false;
   }
   if (!dirModeOk) {
     return { mark_exists: true, mark_valid: false };
   }
-  for (const name of jsonFiles) {
-    const filePath = join(hookSessionsDir, name);
+  for (const filePath of jsonFiles) {
     try {
       const st = statSync(filePath);
       if ((st.mode & 0o777) !== 0o600) {

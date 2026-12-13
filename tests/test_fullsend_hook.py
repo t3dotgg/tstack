@@ -338,6 +338,10 @@ class FullsendHookTests(unittest.TestCase):
             ("quoted_string_not_command", "echo 'gh pr create && git push origin main'"),
             ("quoted_heredoc_literal", "cat <<'EOF'\ngh pr create --fill\ngit push origin main\nEOF"),
             ("tab_stripped_heredoc_literal", "cat <<-'EOF'\n\tgh pr merge 1\n\tEOF"),
+            (
+                "heredoc_in_substitution_with_parens",
+                "gh issue create --title Documentation --body \"$(cat <<'EOF'\n1) Update docs.\n2) Run tests.\nEOF\n)\"",
+            ),
             ("other_command", "git status -sb"),
         ]
 
@@ -543,6 +547,44 @@ class FullsendHookTests(unittest.TestCase):
 
         # Unset thread id + malformed JSON makes session-id lookup count as missing -> unmarked -> allow
         assert_protocol_allow(self, "antigravity", run_hook("antigravity", "{bad json", home_dir, repo_dir, {"T3CODE_MANAGED": "1"}))
+
+        # Missing python3: a truncated payload has no session id, so a marked by-session target is not consulted
+        by_sess = home_dir / ".t3" / "fullsend" / "by-session" / f"{claude['session_id']}.json"
+        by_sess.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink("../thr-marked.json", by_sess)
+        full_payload = json.dumps(
+            substitute_obj(
+                claude["pre_tool_use_shell"],
+                {"$HOME": str(home_dir), "$REPO": str(repo_dir), "$CMD": "gh pr create --fill"},
+            )
+        )
+        for h_arg in ("claude", "antigravity"):
+            with self.subTest(missing_python_by_session_valid=h_arg):
+                assert_protocol_block(self, h_arg, run_hook(h_arg, full_payload, home_dir, repo_dir, {"T3CODE_MANAGED": "1"}, path_override=""))
+            with self.subTest(missing_python_by_session_truncated=h_arg):
+                assert_protocol_allow(self, h_arg, run_hook(h_arg, full_payload[:-1], home_dir, repo_dir, {"T3CODE_MANAGED": "1"}, path_override=""))
+
+        # Missing python3 outside T3: only the current session's own mark file decides
+        outside_state = sandbox / "outside-state"
+        prompt_payload = json.dumps(
+            substitute_obj(claude["user_prompt_submit"], {"$HOME": str(home_dir), "$REPO": str(repo_dir), "$PROMPT": "Full send."})
+        )
+        other_prompt = json.loads(prompt_payload)
+        other_prompt["session_id"] = "other-session"
+        for payload in (prompt_payload, json.dumps(other_prompt)):
+            assert_protocol_allow(self, "claude", run_hook("claude", payload, home_dir, repo_dir, state_dir=outside_state))
+        marks = {
+            json.loads(p.read_text(encoding="utf-8"))["sessionId"]: p
+            for p in (outside_state / "hook-sessions").glob("*.json")
+        }
+        self.assertEqual(sorted(marks), sorted([claude["session_id"], "other-session"]))
+        marks[claude["session_id"]].write_text("{broken json", encoding="utf-8")
+        os.chmod(marks["other-session"], 0o000)
+        current_call = full_payload
+        unmarked_call = json.loads(full_payload)
+        unmarked_call["session_id"] = "unmarked-session"
+        assert_protocol_block(self, "antigravity", run_hook("antigravity", current_call, home_dir, repo_dir, state_dir=outside_state, path_override=""))
+        assert_protocol_allow(self, "antigravity", run_hook("antigravity", json.dumps(unmarked_call), home_dir, repo_dir, state_dir=outside_state, path_override=""))
 
         # Marked thread FAILS CLOSED on malformed JSON, unparseable command syntax, and missing python3
         marked_env = {"T3CODE_MANAGED": "1", "T3CODE_THREAD_ID": "thr-marked"}
