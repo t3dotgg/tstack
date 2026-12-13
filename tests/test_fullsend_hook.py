@@ -351,6 +351,10 @@ class FullsendHookTests(unittest.TestCase):
             ("push_cd_main_then_show_current", 'cd sub/sub; cd ../.. && git push origin "$(git branch --show-current)"'),
             ("push_variable_destination", 'git push origin "$BRANCH"'),
             ("push_unknown_subst_destination", 'git push origin "$(pick_a_branch)"'),
+            # Starting in the nested feature checkout, a checkout/switch to main
+            # earlier in the same command makes the later push target main.
+            ("checkout_main_then_bare_remote_push", "cd sub/sub && git checkout main && git merge --ff-only feat/nested && git push origin"),
+            ("switch_main_then_push_show_current", 'cd sub/sub && git switch main && git push origin "$(git branch --show-current)"'),
             ("compound_with_blocked", "git status && gh pr create --fill"),
             ("command_after_heredoc", "cat <<'EOF'\nhello\nEOF\ngh pr create --fill"),
             ("unquoted_heredoc_subst", "cat <<EOF\n$(gh pr create --fill)\nEOF"),
@@ -375,6 +379,8 @@ class FullsendHookTests(unittest.TestCase):
             ("guarded_cd_fallback_runs_in_prior_dir", "cd sub/sub; cd ../.. || git push; cd sub/sub; git push"),
             ("push_inside_conditional_cd_branch", "if [ -d sub/sub ]; then cd sub/sub; git push; fi"),
             ("cd_feature_on_every_branch_then_push", "if [ -f x ]; then cd sub/sub; else cd sub/sub; fi; git push"),
+            # Starting on main, switching to a new branch first pushes only that branch.
+            ("switch_create_then_push_head", "git switch -c feat/new && git push -u origin HEAD"),
             ("quoted_string_not_command", "echo 'gh pr create && git push origin main'"),
             ("quoted_heredoc_literal", "cat <<'EOF'\ngh pr create --fill\ngit push origin main\nEOF"),
             ("tab_stripped_heredoc_literal", "cat <<-'EOF'\n\tgh pr merge 1\n\tEOF"),

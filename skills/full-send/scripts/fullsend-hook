@@ -820,9 +820,28 @@ RESERVED_WORDS = frozenset({
     "if", "then", "elif", "else", "fi", "while", "until", "for", "select",
     "do", "done", "case", "esac", "{", "}", "!", "function",
 })
-# A set of directories the shell may be in; None stands for one the hook cannot know.
-DirSet = FrozenSet[Optional[str]]
+# Branch values recorded for a repository whose HEAD a command earlier in the same
+# shell command line may have moved: a branch name, or one of these markers.
+BRANCH_UNKNOWN = "\x00unknown"
+BRANCH_DETACHED = "\x00detached"
+# Key standing for "any repository": a HEAD change in a repository the hook cannot
+# identify may have hit whichever repository a later push targets.
+ANY_REPO = "\x00any"
+
+
+class ShellState(NamedTuple):
+    """One state the shell may be in: its directory (None = one the hook cannot
+    know) and the HEAD changes earlier commands made, as sorted (absolute git dir,
+    branch value) pairs. A repository with no entry still has its on-disk HEAD."""
+
+    dir: Optional[str]
+    heads: Tuple[Tuple[str, str], ...] = ()
+
+
+# A set of states the shell may be in.
+DirSet = FrozenSet[ShellState]
 EMPTY_DIRS: DirSet = frozenset()
+UNKNOWN_STATE = ShellState(None, ((ANY_REPO, BRANCH_UNKNOWN),))
 ENV_VAR_PREFIX = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 SENTENCE_SPLIT = re.compile(r"[.!?]+(?:\s+|$)")
 # Session marks are named by percent-encoding every UTF-8 byte of the session id
@@ -921,33 +940,21 @@ _CURRENT_BRANCH_SUBST_RE = re.compile(
 )
 
 
-def _current_branch(shell_dir: Optional[str]) -> Optional[str]:
-    if shell_dir is None:
-        return None
-    res = subprocess.run(
-        ["git", "-C", shell_dir, "symbolic-ref", "--quiet", "--short", "HEAD"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        timeout=5,
-    )
-    branch = res.stdout.strip() if res.returncode == 0 else ""
-    return branch or None
-
-
-def _expand_push_word(word: str, shell_dir: Optional[str]) -> Optional[str]:
+def _expand_push_word(word: str, branch_of_shell: Callable[[], Optional[str]]) -> Optional[str]:
     """Expand a git push argument the way the shell would, for the one kind of
     expression the hook resolves locally: a substitution that prints the branch
     checked out in the shell's directory ($(git branch --show-current),
     $(git rev-parse --abbrev-ref HEAD), $(git symbolic-ref --short HEAD), or the
-    backtick forms). Any other parameter or command substitution is unresolved."""
+    backtick forms). branch_of_shell gives that branch as it stands when the push
+    runs (None when it cannot be known). Any other parameter or command
+    substitution is unresolved."""
     if "$" not in word and "`" not in word:
         return word
     failed = False
 
     def sub_branch(_m: "re.Match[str]") -> str:
         nonlocal failed
-        branch = _current_branch(shell_dir)
+        branch = branch_of_shell()
         if branch is None:
             failed = True
             return ""
@@ -1876,10 +1883,40 @@ class CommandPolicy:
             return {resolved}
         return {"main", "master"}
 
+    def _git_dir_key(self, repo_dir: Optional[str], git_dir: Optional[str]) -> Optional[str]:
+        """The repository's own git directory (per worktree), which identifies whose
+        HEAD a checkout moved."""
+        if repo_dir is None and git_dir is None:
+            return None
+        out = self._git_query(repo_dir or "", git_dir, ["rev-parse", "--absolute-git-dir"])
+        return os.path.realpath(out) if out else None
+
+    def _effective_head(
+        self, repo_dir: Optional[str], git_dir: Optional[str], heads: Tuple[Tuple[str, str], ...]
+    ) -> Tuple[Optional[str], bool]:
+        """The branch checked out in a repository when a later command runs, as
+        (branch or None when detached or not a branch, unknown). HEAD changes made
+        earlier in the same command line win over the branch on disk."""
+        if repo_dir is None and git_dir is None:
+            return None, True
+        if heads:
+            recorded = dict(heads)
+            key = self._git_dir_key(repo_dir, git_dir)
+            value = recorded.get(key) if key is not None else None
+            if value is None and ANY_REPO in recorded:
+                value = BRANCH_UNKNOWN
+            if value == BRANCH_UNKNOWN:
+                return None, True
+            if value == BRANCH_DETACHED:
+                return None, False
+            if value is not None:
+                return value, False
+        return self._git_query(repo_dir or "", git_dir, ["symbolic-ref", "--quiet", "--short", "HEAD"]), False
+
     def _dest_branch_name(self, raw_ref: str, checked_out: Optional[str]) -> Optional[str]:
         if not raw_ref:
             return None
-        if raw_ref == "HEAD":
+        if raw_ref in ("HEAD", "@"):
             return checked_out
         if raw_ref.startswith("refs/heads/"):
             return raw_ref[len("refs/heads/") :]
@@ -1903,6 +1940,7 @@ class CommandPolicy:
         git_dir: Optional[str],
         git_dir_unresolved: bool = False,
         shell_dir: Optional[str] = None,
+        heads: Tuple[Tuple[str, str], ...] = (),
     ) -> Optional[str]:
         all_branches = False
         mirror_mode = False
@@ -1942,11 +1980,15 @@ class CommandPolicy:
             "Full-send enforcement blocked `git push`: a destination uses a shell expression "
             "it cannot resolve, so it cannot be shown not to push the default branch. " + GUIDANCE
         )
+        def branch_of_shell() -> Optional[str]:
+            branch, unknown = self._effective_head(shell_dir, None, heads)
+            return None if unknown else branch
+
         remote_word = positionals[0] if positionals else None
-        remote = _expand_push_word(remote_word, shell_dir) if remote_word is not None else None
+        remote = _expand_push_word(remote_word, branch_of_shell) if remote_word is not None else None
         specs: List[str] = []
         for raw_spec in positionals[1:]:
-            expanded = _expand_push_word(raw_spec, shell_dir)
+            expanded = _expand_push_word(raw_spec, branch_of_shell)
             if expanded is None:
                 return unknown_dest
             specs.append(expanded)
@@ -1954,6 +1996,12 @@ class CommandPolicy:
             "Full-send enforcement blocked `git push`: the repository it targets could not be resolved, "
             "so it cannot be shown not to push the default branch. " + GUIDANCE
         )
+        unknown_head = (
+            "Full-send enforcement blocked `git push`: an earlier command in the same shell command "
+            "changes the checked-out branch in a way it cannot resolve, so it cannot be shown not to "
+            "push the default branch. " + GUIDANCE
+        )
+        head_unknown = False
         repo_ok = self._repo_resolvable(repo_dir, git_dir, git_dir_unresolved)
         if not repo_ok:
             # Without a readable repository neither the checked-out branch nor the
@@ -1965,9 +2013,11 @@ class CommandPolicy:
             checked_out = None
         else:
             defaults = self._local_default_branches(repo_dir or "", git_dir, remote)
-            checked_out = self._git_query(repo_dir or "", git_dir, ["symbolic-ref", "--quiet", "--short", "HEAD"])
+            checked_out, head_unknown = self._effective_head(repo_dir, git_dir, heads)
 
         if not specs:
+            if not tags_only and head_unknown:
+                return unknown_head
             if not tags_only and self._hits_default(checked_out, defaults):
                 return "Full-send enforcement blocked `git push` to default branch `%s`. %s" % (checked_out, GUIDANCE)
             return None
@@ -1975,16 +2025,21 @@ class CommandPolicy:
         for spec in specs:
             clean = spec[1:] if spec.startswith("+") else spec
             dest_ref = clean.split(":", 1)[1] if ":" in clean else clean
-            if dest_ref == "HEAD" and not repo_ok:
+            if dest_ref in ("HEAD", "@") and not repo_ok:
                 return unknown_target
+            if dest_ref in ("HEAD", "@") and head_unknown:
+                return unknown_head
             dest_branch = self._dest_branch_name(dest_ref, checked_out)
             if self._hits_default(dest_branch, defaults):
                 return "Full-send enforcement blocked `git push` to default branch `%s`. %s" % (dest_branch, GUIDANCE)
         return None
 
-    def _inspect_git(self, args: List[str], workdir: Optional[str], shell_dir: Optional[str] = None) -> Optional[str]:
+    def _parse_git_globals(
+        self, args: List[str], workdir: Optional[str], shell_dir: Optional[str]
+    ) -> Tuple[Optional[str], List[str], Optional[str], Optional[str], bool]:
+        """Split `git <global options> <subcommand> <args>` into
+        (subcommand, args, repository dir, --git-dir, --git-dir unresolved)."""
         repo_dir = workdir
-        shell_dir = workdir if shell_dir is None else shell_dir
         git_dir: Optional[str] = None
         git_dir_unresolved = False
         it = iter(args)
@@ -2009,9 +2064,137 @@ class CommandPolicy:
                     git_dir_unresolved = git_dir is None
             elif tok in self.GIT_GLOBAL_VALUE_FLAGS:
                 next(it, None)
+        return subcmd, list(it), repo_dir, git_dir, git_dir_unresolved
+
+    def _inspect_git(
+        self,
+        args: List[str],
+        workdir: Optional[str],
+        shell_dir: Optional[str] = None,
+        heads: Tuple[Tuple[str, str], ...] = (),
+    ) -> Optional[str]:
+        shell_dir = workdir if shell_dir is None else shell_dir
+        subcmd, rest, repo_dir, git_dir, git_dir_unresolved = self._parse_git_globals(args, workdir, shell_dir)
         if subcmd != "push":
             return None
-        return self._inspect_git_push(list(it), repo_dir, git_dir, git_dir_unresolved, shell_dir)
+        return self._inspect_git_push(rest, repo_dir, git_dir, git_dir_unresolved, shell_dir, heads)
+
+    def _git_head_change(
+        self,
+        subcmd: str,
+        args: List[str],
+        repo_dir: Optional[str],
+        git_dir: Optional[str],
+        git_dir_unresolved: bool,
+    ) -> Optional[Tuple[str, str]]:
+        """What a successful `git checkout`/`git switch` does to HEAD, as
+        (repository key, branch value), or None when it leaves HEAD alone (path
+        checkouts, --patch, no target). A repository or target the hook cannot
+        resolve gives an unknown branch value."""
+        create: Optional[str] = None
+        detach = False
+        track = False
+        paths_only = False
+        positionals: List[str] = []
+        after_dashes: Optional[List[str]] = None
+        create_flags = "bB" if subcmd == "checkout" else "cC"
+        it = iter(args)
+        for tok in it:
+            if after_dashes is not None:
+                after_dashes.append(tok)
+                continue
+            if tok == "--":
+                after_dashes = []
+                continue
+            if tok.startswith("--"):
+                name, eq, val = tok.partition("=")
+                if name in ("--orphan", "--create", "--force-create"):
+                    create = val if eq else next(it, None)
+                    if create is None:
+                        return None
+                elif name == "--detach":
+                    detach = True
+                elif name == "--track":
+                    track = True
+                elif name == "--patch":
+                    paths_only = True
+                elif name == "--pathspec-from-file":
+                    paths_only = True
+                    if not eq:
+                        next(it, None)
+                elif name == "--conflict" and not eq:
+                    next(it, None)
+                continue
+            if tok.startswith("-") and tok != "-":
+                idx = 1
+                while idx < len(tok):
+                    ch = tok[idx]
+                    if ch in create_flags:
+                        create = tok[idx + 1 :] or next(it, None)
+                        if create is None:
+                            return None
+                        break
+                    if ch == "p":
+                        paths_only = True
+                    elif ch == "t":
+                        track = True
+                    elif ch == "d" and subcmd == "switch":
+                        detach = True
+                    idx += 1
+                continue
+            positionals.append(tok)
+
+        if create is None:
+            if paths_only:
+                return None
+            if subcmd == "checkout" and (after_dashes or len(positionals) > 1):
+                # `git checkout <tree-ish> [--] <paths>` restores files; HEAD stays.
+                return None
+            if not detach and not positionals:
+                return None
+
+        if git_dir_unresolved or (repo_dir is None and git_dir is None):
+            return ANY_REPO, BRANCH_UNKNOWN
+        key = self._git_dir_key(repo_dir, git_dir)
+        if key is None:
+            # Not a repository Git can open: the checkout fails and HEAD stays.
+            return None
+
+        def dynamic(word: str) -> bool:
+            return "$" in word or "`" in word or word == "-" or "@{" in word
+
+        if create is not None:
+            return key, (BRANCH_UNKNOWN if dynamic(create) else create)
+        if detach:
+            return key, BRANCH_DETACHED
+        target = positionals[0]
+        if dynamic(target):
+            return key, BRANCH_UNKNOWN
+        if track:
+            # --track <remote>/<branch> creates and checks out <branch>.
+            return key, (target.split("/", 1)[1] if "/" in target else target)
+        if subcmd == "switch":
+            return key, target
+        if target in ("HEAD", "@"):
+            return None
+        if self._git_query(repo_dir or "", git_dir, ["rev-parse", "--verify", "--quiet", "refs/heads/" + target]):
+            return key, target
+        if self._git_query(repo_dir or "", git_dir, ["rev-parse", "--verify", "--quiet", target + "^{commit}"]):
+            return key, BRANCH_DETACHED
+        if repo_dir is not None and os.path.lexists(os.path.join(repo_dir, target)):
+            return None
+        # Not a branch, commit or path yet: a branch created earlier in the same
+        # command line, or one Git creates from a remote-tracking branch.
+        return key, target
+
+    @staticmethod
+    def _with_head(state: ShellState, change: Tuple[str, str]) -> ShellState:
+        key, value = change
+        if key == ANY_REPO:
+            return ShellState(state.dir, ((ANY_REPO, value),))
+        recorded = dict(state.heads)
+        recorded[key] = value
+        return ShellState(state.dir, tuple(sorted(recorded.items())))
 
     def _extract_subshell_script(self, args: List[str]) -> Optional[str]:
         seen_c = False
@@ -2149,13 +2332,14 @@ class CommandPolicy:
 
     def evaluate(self, command_text: str, start_dir: Optional[str], depth: int = 0) -> Optional[str]:
         """Return a block message when the command would do something blocked."""
+        self._exited: Set[ShellState] = set()
         try:
-            self._evaluate_text(command_text, frozenset({start_dir}), depth)
+            self._evaluate_text(command_text, frozenset({ShellState(start_dir)}), depth)
         except _Blocked as blocked:
             return blocked.message
         return None
 
-    def _evaluate_text(self, command_text: str, dirs: DirSet, depth: int) -> None:
+    def _evaluate_text(self, command_text: str, states: DirSet, depth: int) -> DirSet:
         if depth > 5:
             raise CommandSyntaxError("command nesting limit exceeded")
         tokens, nested_cmds = ShellLexer(command_text).lex()
@@ -2163,38 +2347,79 @@ class CommandPolicy:
         saved_depth = getattr(self, "_depth", 0)
         self._depth = depth
         try:
-            self._run_list(tree, dirs, dirs)
+            ok, failed = self._run_list(tree, states, states)
         finally:
             self._depth = saved_depth
+        return ok | failed
 
-    # The evaluator below tracks the *set* of directories the shell may be in at
-    # each point (None = a directory the hook cannot know). Every command runs
-    # with an input set and yields (success set, failure set): the directories in
-    # which execution can continue after it succeeded or failed. Conditional
-    # constructs union the sets of all paths that reach a point, so a `cd` the
-    # shell may skip never replaces the directory it could still be in. `ghost` is
-    # the set checked for code no path reaches (for example the `||` fallback of
-    # a cd that cannot fail), so such code is still checked where it would run.
+    # The evaluator below tracks the *set* of states the shell may be in at each
+    # point: its directory (None = a directory the hook cannot know) and the
+    # checked-out branches earlier commands changed. Every command runs with an
+    # input set and yields (success set, failure set): the states in which
+    # execution can continue after it succeeded or failed. Conditional constructs
+    # union the sets of all paths that reach a point, so a `cd` or checkout the
+    # shell may skip never replaces the state it could still be in. `ghost` is the
+    # set checked for code no path reaches (for example the `||` fallback of a cd
+    # that cannot fail), so such code is still checked where it would run.
+    #
+    # Subshells (`( ... )`, pipeline members, background jobs, `sh -c`, command
+    # substitutions) keep this shell's directory, but a checkout they make changes
+    # the repository on disk and so carries over to later commands.
 
-    def _check_subs(self, subs: Iterable[str], dirs: DirSet) -> None:
+    def _in_subshell(self, states: DirSet, run: Callable[[DirSet], DirSet]) -> DirSet:
+        out: Set[ShellState] = set()
+        for state in states:
+            saved = getattr(self, "_exited", set())
+            self._exited = set()
+            try:
+                ends = run(frozenset({state})) | self._exited
+            finally:
+                self._exited = saved
+            if ends:
+                out |= {ShellState(state.dir, end.heads) for end in ends}
+            else:
+                out.add(state)
+        return frozenset(out)
+
+    def _check_subs(self, subs: Iterable[str], states: DirSet) -> DirSet:
         for sub in subs:
-            self._evaluate_text(sub, dirs, self._depth + 1)
+            states = self._in_subshell(
+                states, lambda st, sub=sub: self._evaluate_text(sub, st, self._depth + 1)
+            )
+        return states
+
+    def _subs_then(self, subs: Iterable[str], live: DirSet, ghost: DirSet) -> Tuple[DirSet, DirSet]:
+        """Run the substitutions a command expands first; return its (live, ghost)."""
+        post = self._check_subs(subs, live or ghost)
+        return (post, ghost) if live else (live, post)
 
     def _run_list(self, node: List[Any], live: DirSet, ghost: DirSet) -> Tuple[DirSet, DirSet]:
         cur = live
         last: Tuple[DirSet, DirSet] = (live, live)
         for and_or, terminator in node[1]:
-            ok, failed = self._run_and_or(and_or, cur, cur or ghost)
             if terminator == "&":
-                # A background list runs in a subshell; this shell stays put.
+                # A background list runs in a subshell; this shell stays put, and
+                # its checkouts may or may not have happened by the next command.
+                if cur:
+                    background = self._in_subshell(
+                        cur, lambda st, n=and_or: self._both(self._run_and_or(n, st, st))
+                    )
+                    cur = cur | background
+                else:
+                    self._run_and_or(and_or, cur, ghost)
                 last = (cur, cur)
                 continue
+            ok, failed = self._run_and_or(and_or, cur, cur or ghost)
             last = (ok, failed)
             nxt = ok | failed
             if cur and not nxt:
                 ghost = cur
             cur = nxt
         return last
+
+    @staticmethod
+    def _both(pair: Tuple[DirSet, DirSet]) -> DirSet:
+        return pair[0] | pair[1]
 
     def _run_and_or(self, node: List[Any], live: DirSet, ghost: DirSet) -> Tuple[DirSet, DirSet]:
         pipelines, ops = node[1], node[2]
@@ -2218,33 +2443,44 @@ class CommandPolicy:
         else:
             # Pipeline members run in subshells, except that some shells (zsh,
             # bash with lastpipe) run the last one in the current shell.
+            cur = live
             for command in commands[:-1]:
-                self._run_command(command, live, ghost)
-            last_ok, last_failed = self._run_command(commands[-1], live, ghost)
-            ok = failed = live | last_ok | last_failed
+                if cur:
+                    cur = self._in_subshell(cur, lambda st, c=command: self._both(self._run_command(c, st, st)))
+                else:
+                    self._run_command(command, cur, ghost)
+            last_ok, last_failed = self._run_command(commands[-1], cur, cur or ghost)
+            in_subshell = (
+                self._in_subshell(cur, lambda st: self._both(self._run_command(commands[-1], st, st)))
+                if cur
+                else EMPTY_DIRS
+            )
+            ok = failed = in_subshell | last_ok | last_failed
         return (failed, ok) if negated else (ok, failed)
 
     def _run_command(self, node: List[Any], live: DirSet, ghost: DirSet) -> Tuple[DirSet, DirSet]:
         kind = node[0]
-        checked = live or ghost
         if kind == "simple":
             return self._run_simple(node, live, ghost)
         # Redirections on a compound command are expanded before it runs.
-        self._check_subs(node[-1], checked)
+        live, ghost = self._subs_then(node[-1], live, ghost)
         if kind == "brace":
             return self._run_list(node[1], live, ghost)
         if kind == "subshell":
-            self._run_list(node[1], live, ghost)
-            return live, live
+            if not live:
+                self._run_list(node[1], live, ghost)
+                return live, live
+            out = self._in_subshell(live, lambda st: self._both(self._run_list(node[1], st, st)))
+            return out, out
         if kind == "if":
             return self._run_if(node, live, ghost)
         if kind == "while":
             return self._run_loop(node[2], node[1], node[3], live, ghost)
         if kind == "for":
-            self._check_subs(node[1], checked)
+            live, ghost = self._subs_then(node[1], live, ghost)
             return self._run_loop(None, False, node[2], live, ghost)
         if kind == "case":
-            self._check_subs(node[1], checked)
+            live, ghost = self._subs_then(node[1], live, ghost)
             # No arm may match (patterns are not evaluated).
             reached = set(live)
             carried: DirSet = EMPTY_DIRS
@@ -2256,17 +2492,17 @@ class CommandPolicy:
             out = frozenset(reached)
             return out, out
         if kind == "funcdef":
-            # The body runs at some later call, from a directory the hook does not
-            # know; any directory change it makes may then apply to later commands.
-            entry = live | {None}
+            # The body runs at some later call, from a state the hook does not
+            # know; any change it makes may then apply to later commands.
+            entry = live | {UNKNOWN_STATE}
             ok, failed = self._run_command(node[1], entry, entry)
-            out = live if (ok | failed) == entry else live | ok | failed | {None}
+            out = live if (ok | failed) == entry else live | ok | failed | {UNKNOWN_STATE}
             return out, out
         raise CommandSyntaxError("unknown command node %r" % (kind,))
 
     def _run_if(self, node: List[Any], live: DirSet, ghost: DirSet) -> Tuple[DirSet, DirSet]:
-        out_ok: Set[Optional[str]] = set()
-        out_failed: Set[Optional[str]] = set()
+        out_ok: Set[ShellState] = set()
+        out_failed: Set[ShellState] = set()
         cur, cur_ghost = live, ghost
         for cond, body in node[1]:
             cond_ok, cond_failed = self._run_list(cond, cur, cur or cur_ghost)
@@ -2288,7 +2524,7 @@ class CommandPolicy:
     ) -> Tuple[DirSet, DirSet]:
         """A loop body may run any number of times, each pass starting where the
         previous one ended. Iterate until the reachable set stops growing; if it
-        keeps growing (for example a relative cd), add the unknown directory."""
+        keeps growing (for example a relative cd), add the unknown state."""
 
         def one_pass(entry: DirSet) -> DirSet:
             body_entry = entry
@@ -2310,14 +2546,14 @@ class CommandPolicy:
                 break
             reach = grown
         else:
-            reach = reach | {None}
+            reach = reach | {UNKNOWN_STATE}
             reach = reach | one_pass(reach)
         return reach, reach
 
     def _run_simple(self, node: List[Any], live: DirSet, ghost: DirSet) -> Tuple[DirSet, DirSet]:
         raw_words, subs, paren_lists = node[1], node[2], node[3]
+        live, ghost = self._subs_then(subs, live, ghost)
         checked = live or ghost
-        self._check_subs(subs, checked)
         for inner in paren_lists:
             # Parenthesised text after a word (process substitution, array values)
             # never changes this shell's directory; check what it would run.
@@ -2327,44 +2563,68 @@ class CommandPolicy:
         words, _ = self._strip_wrappers(raw_words, None)
         if not words:
             return live, live
-        eff = {d: self._strip_wrappers(raw_words, d)[1] for d in checked | live}
+        eff = {st: self._strip_wrappers(raw_words, st.dir)[1] for st in checked | live}
         exe = os.path.basename(words[0])
         tail = words[1:]
 
         if exe in ("cd", "pushd"):
-            moved: Set[Optional[str]] = set()
-            stayed: Set[Optional[str]] = set()
-            for d in live:
+            moved: Set[ShellState] = set()
+            stayed: Set[ShellState] = set()
+            for st in live:
                 if exe == "pushd" and (not tail or any(t.startswith(("-", "+")) for t in tail)):
                     dest = None
                 else:
-                    dest = self._apply_cd(tail, eff[d])
-                moved.add(dest)
+                    dest = self._apply_cd(tail, eff[st])
+                moved.add(ShellState(dest, st.heads))
                 # A cd to an existing directory is taken to succeed; any other cd
                 # may fail and leave the shell where it was.
                 if dest is None or not os.path.isdir(dest):
-                    stayed.add(d)
+                    stayed.add(st)
             return frozenset(moved), frozenset(stayed)
         if exe == "popd":
-            return (frozenset({None}) if live else live), live
+            return frozenset(ShellState(None, st.heads) for st in live), live
         if exe in ("exit", "return", "logout"):
+            self._exited |= live
             return EMPTY_DIRS, EMPTY_DIRS
         if exe in SHELL_BINARIES:
             inner_script = self._extract_subshell_script(tail)
-            if inner_script is not None:
-                self._evaluate_text(inner_script, frozenset(eff[d] for d in checked), self._depth + 1)
-            return live, live
+            if inner_script is None:
+                return live, live
+
+            def run_inner(st: DirSet) -> DirSet:
+                inner = frozenset(ShellState(eff[x], x.heads) for x in st)
+                return self._evaluate_text(inner_script, inner, self._depth + 1)
+
+            if not live:
+                run_inner(checked)
+                return live, live
+            out = self._in_subshell(live, run_inner)
+            return out, out
         if exe == "gh":
             verdict = self._inspect_gh(tail)
             if verdict is not None:
                 raise _Blocked(verdict)
             return live, live
         if exe == "git":
-            for d in checked:
-                verdict = self._inspect_git(tail, eff[d], d)
-                if verdict is not None:
-                    raise _Blocked(verdict)
-            return live, live
+            ok_states: Set[ShellState] = set()
+            failed_states: Set[ShellState] = set()
+            for st in checked:
+                subcmd, rest, repo_dir, git_dir, git_dir_unresolved = self._parse_git_globals(tail, eff[st], st.dir)
+                if subcmd == "push":
+                    verdict = self._inspect_git_push(rest, repo_dir, git_dir, git_dir_unresolved, st.dir, st.heads)
+                    if verdict is not None:
+                        raise _Blocked(verdict)
+                if st not in live:
+                    continue
+                change = None
+                if subcmd in ("checkout", "switch"):
+                    change = self._git_head_change(subcmd, rest, repo_dir, git_dir, git_dir_unresolved)
+                if change is not None:
+                    ok_states.add(self._with_head(st, change))
+                else:
+                    ok_states.add(st)
+                failed_states.add(st)
+            return frozenset(ok_states), frozenset(failed_states)
         return live, live
 
 
