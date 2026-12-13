@@ -50,7 +50,11 @@ class FullsendHookJourneyTest(unittest.TestCase):
             )
             hs_dir = state_dir / "hook-sessions"
             self.assertEqual(stat.S_IMODE(hs_dir.stat().st_mode), 0o700)
-            self.assertTrue(any(hs_dir.glob("*.json")))
+            recorded_sids = [
+                json.loads(p.read_text(encoding="utf-8"))["sessionId"]
+                for p in sorted(hs_dir.glob("*.json"))
+            ]
+            self.assertEqual(recorded_sids, [fx["session_id"]])
 
             # Blocked commands are denied with scripts/fullsend start guidance; safe commands pass
             assert_protocol_block(

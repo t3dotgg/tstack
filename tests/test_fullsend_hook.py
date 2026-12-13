@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import datetime
 import json
 import os
 import shutil
@@ -266,7 +267,11 @@ class FullsendHookTests(unittest.TestCase):
         # Pre-create an outside-T3 mark via outside-T3 prompt, then confirm T3 ignores it
         proc = run_hook("claude", prompt_payload, home_dir, repo_dir, {}, state_dir=state_dir)
         assert_protocol_allow(self, "claude", proc)
-        self.assertTrue(any((state_dir / "hook-sessions").glob("*.json")))
+        recorded_sids = [
+            json.loads(p.read_text(encoding="utf-8"))["sessionId"]
+            for p in sorted((state_dir / "hook-sessions").glob("*.json"))
+        ]
+        self.assertEqual(recorded_sids, [claude["session_id"]])
         proc = run_hook("claude", shell_payload(claude), home_dir, repo_dir, {"T3CODE_MANAGED": "1", "T3CODE_THREAD_ID": "thr-unmarked"}, state_dir=state_dir)
         assert_protocol_allow(self, "claude", proc)
 
@@ -398,7 +403,14 @@ class FullsendHookTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(mark_file.stat().st_mode), 0o600)
         mark_data = json.loads(mark_file.read_text(encoding="utf-8"))
         self.assertEqual(mark_data["sessionId"], evil_sid)
-        self.assertTrue(isinstance(mark_data["markedAt"], str) and mark_data["markedAt"].endswith("Z"))
+        marked_at = mark_data["markedAt"]
+        parsed_marked_at = datetime.datetime.strptime(marked_at, "%Y-%m-%dT%H:%M:%S.%fZ").replace(
+            tzinfo=datetime.timezone.utc
+        )
+        self.assertEqual(
+            parsed_marked_at.strftime("%Y-%m-%dT%H:%M:%S.") + f"{parsed_marked_at.microsecond // 1000:03d}Z",
+            marked_at,
+        )
 
         # Marked session blocks gh pr create, unless FULLSEND_RUN_ID is set
         assert_protocol_block(self, "claude", tool_call("gh pr create --fill", session_id=evil_sid), require_redirect=True)

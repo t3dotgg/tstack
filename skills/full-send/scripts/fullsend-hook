@@ -989,10 +989,7 @@ class CommandPolicy:
 
     def _git_query(self, repo_dir: str, git_dir: Optional[str], sub_args: List[str]) -> Optional[str]:
         argv = ["git"] + (["--git-dir", git_dir] if git_dir else ["-C", repo_dir]) + sub_args
-        try:
-            res = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5)
-        except Exception:
-            return None
+        res = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5)
         return res.stdout.strip() if res.returncode == 0 else None
 
     def _local_default_branches(self, repo_dir: str, git_dir: Optional[str], remote: Optional[str]) -> Set[str]:
