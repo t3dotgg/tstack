@@ -44,16 +44,26 @@ def structure_problems(text: str) -> list[str]:
 
 def jev_flags(text: str) -> dict[str, float]:
     key = os.environ.get('TYPESAFE_API_KEY')
+    base_url = os.environ.get('TYPESAFE_BASE_URL')
     if not key and os.environ.get('TYPESAFE_API_KEY_FILE'):
         key = open(os.environ['TYPESAFE_API_KEY_FILE']).read().strip()
     if not key:
+        fleet_env = os.path.expanduser('~/.config/ai-stack/fleet-client.env')
+        if os.path.exists(fleet_env):
+            for line in open(fleet_env).read().splitlines():
+                if line.startswith('TYPESAFE_API_KEY=') and not key:
+                    key = line.split('=', 1)[1].strip()
+                elif line.startswith('TYPESAFE_BASE_URL=') and not base_url:
+                    base_url = line.split('=', 1)[1].strip()
+    if not key:
         raise SystemExit('--jev needs TYPESAFE_API_KEY or TYPESAFE_API_KEY_FILE')
+    endpoint = (base_url or 'https://api.typesafe.ai').rstrip('/') + '/v1/systemone'
     body = json.dumps({
         'model': 'jev-1.14.0',
         'state': {'review_brief': text},
         'questions': {name: {'type': 'noul', 'instructions': q} for name, q in QUESTIONS.items()},
     }).encode()
-    request = urllib.request.Request('https://api.typesafe.ai/v1/systemone', data=body, method='POST', headers={
+    request = urllib.request.Request(endpoint, data=body, method='POST', headers={
         'Authorization': f'Bearer {key}', 'Content-Type': 'application/json'})
     with urllib.request.urlopen(request, timeout=30) as response:
         answers = json.load(response).get('answers', {})
