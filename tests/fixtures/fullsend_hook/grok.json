@@ -1,0 +1,61 @@
+{
+  "harness_arg": "claude",
+  "supports_user_prompt_submit": true,
+  "session_id": "grok-sess-001",
+  "pre_tool_use_shell": {
+    "hookEventName": "pre_tool_use",
+    "hook_event_name": "PreToolUse",
+    "sessionId": "grok-sess-001",
+    "session_id": "grok-sess-001",
+    "cwd": "$REPO",
+    "workspaceRoot": "$REPO",
+    "permissionMode": "default",
+    "permission_mode": "default",
+    "toolName": "run_terminal_command",
+    "tool_name": "run_terminal_command",
+    "toolUseId": "call_01GrokShell",
+    "tool_use_id": "call_01GrokShell",
+    "toolInputTruncated": false,
+    "toolInput": {
+      "command": "$CMD"
+    },
+    "tool_input": {
+      "command": "$CMD"
+    },
+    "timestamp": "2026-12-13T00:00:00Z"
+  },
+  "pre_tool_use_non_shell": {
+    "hookEventName": "pre_tool_use",
+    "hook_event_name": "PreToolUse",
+    "sessionId": "grok-sess-001",
+    "session_id": "grok-sess-001",
+    "cwd": "$REPO",
+    "workspaceRoot": "$REPO",
+    "permissionMode": "default",
+    "permission_mode": "default",
+    "toolName": "read_file",
+    "tool_name": "read_file",
+    "toolUseId": "call_01GrokRead",
+    "tool_use_id": "call_01GrokRead",
+    "toolInputTruncated": false,
+    "toolInput": {
+      "path": "$REPO/README.md"
+    },
+    "tool_input": {
+      "path": "$REPO/README.md"
+    },
+    "timestamp": "2026-12-13T00:00:00Z"
+  },
+  "user_prompt_submit": {
+    "hookEventName": "user_prompt_submit",
+    "hook_event_name": "UserPromptSubmit",
+    "sessionId": "grok-sess-001",
+    "session_id": "grok-sess-001",
+    "cwd": "$REPO",
+    "workspaceRoot": "$REPO",
+    "permissionMode": "default",
+    "permission_mode": "default",
+    "prompt": "$PROMPT",
+    "timestamp": "2026-12-13T00:00:00Z"
+  }
+}

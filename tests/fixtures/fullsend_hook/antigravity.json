@@ -1,0 +1,45 @@
+{
+  "harness_arg": "antigravity",
+  "supports_user_prompt_submit": false,
+  "session_id": "agy-conv-001",
+  "pre_tool_use_shell": {
+    "conversationId": "agy-conv-001",
+    "workspacePaths": [
+      "$REPO"
+    ],
+    "transcriptPath": "$REPO/.gemini/antigravity/transcript.jsonl",
+    "artifactDirectoryPath": "$REPO/.gemini/antigravity/artifacts",
+    "modelName": "auto",
+    "lastUserInput": "Run the command",
+    "hookEventName": "PreToolUse",
+    "cwd": "$REPO",
+    "stepIdx": 5,
+    "toolCall": {
+      "id": "toolu_01AgyShell",
+      "name": "run_command",
+      "args": {
+        "CommandLine": "$CMD"
+      }
+    }
+  },
+  "pre_tool_use_non_shell": {
+    "conversationId": "agy-conv-001",
+    "workspacePaths": [
+      "$REPO"
+    ],
+    "transcriptPath": "$REPO/.gemini/antigravity/transcript.jsonl",
+    "artifactDirectoryPath": "$REPO/.gemini/antigravity/artifacts",
+    "modelName": "auto",
+    "lastUserInput": "Read the file",
+    "hookEventName": "PreToolUse",
+    "cwd": "$REPO",
+    "stepIdx": 6,
+    "toolCall": {
+      "id": "toolu_01AgyRead",
+      "name": "read_file",
+      "args": {
+        "Path": "$REPO/README.md"
+      }
+    }
+  }
+}

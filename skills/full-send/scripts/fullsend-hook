@@ -1,0 +1,3057 @@
+#!/bin/sh
+# Shared full-send enforcement hook (L5).
+# Self-contained POSIX /bin/sh + Python 3 stdlib executable.
+# Usage: fullsend-hook --harness <claude|codex|antigravity>
+
+if command -v python3 >/dev/null 2>&1; then
+    exec python3 -BS -c '
+import sys
+script_path = sys.argv[1]
+text = open(script_path, "r", encoding="utf-8").read()
+begin = "\n# >>> FULLSEND_HOOK_PY >>>\n"
+end = "\n# <<< FULLSEND_HOOK_PY <<<\n"
+lo = text.index(begin) + len(begin)
+hi = text.rindex(end)
+pad = "\n" * text[:lo].count("\n")
+sys.argv = [script_path] + sys.argv[2:]
+exec(compile(pad + text[lo:hi] + "\n", script_path, "exec"), {"__name__": "__main__", "__file__": script_path})
+' "$0" "$@"
+fi
+
+# Pure POSIX built-ins fallback when python3 is absent from PATH.
+# It mirrors the Python state resolution: the payload is fully validated as JSON
+# (an invalid payload has no session id), T3 state files are contract-checked,
+# and only the current session's own mark file is consulted. Any enforced or
+# unreadable state blocks, because the command policy itself needs python3.
+LC_ALL=C
+export LC_ALL
+
+_fs_harness=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --harness) [ $# -ge 2 ] && { _fs_harness="$2"; shift 2; } || shift ;;
+        --harness=*) _fs_harness="${1#--harness=}"; shift ;;
+        *) shift ;;
+    esac
+done
+
+_fs_allow() {
+    [ "$_fs_harness" = "antigravity" ] && printf '{"decision":"allow"}\n'
+    exit 0
+}
+
+_fs_deny() {
+    _why="Full-send enforcement blocked this call (python3 unavailable on PATH). Use scripts/fullsend start or stop and ask the owner."
+    case "$_fs_harness" in
+        antigravity)
+            printf '{"decision":"deny","reason":"%s"}\n' "$_why"
+            exit 0
+            ;;
+        claude|codex)
+            printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"%s"}}\n' "$_why"
+            exit 0
+            ;;
+        *)
+            printf '%s\n' "$_why" >&2
+            exit 2
+            ;;
+    esac
+}
+
+_fs_nl='
+'
+_fs_tab='	'
+_fs_cr=$(printf '\r')
+_fs_hitab=$(printf '\20080\20181\20282\20383\20484\20585\20686\20787\21088\21189\2128A\2138B\2148C\2158D\2168E\2178F\22090\22191\22292\22393\22494\22595\22696\22797\23098\23199\2329A\2339B\2349C\2359D\2369E\2379F\240A0\241A1\242A2\243A3\244A4\245A5\246A6\247A7\250A8\251A9\252AA\253AB\254AC\255AD\256AE\257AF\260B0\261B1\262B2\263B3\264B4\265B5\266B6\267B7\270B8\271B9\272BA\273BB\274BC\275BD\276BE\277BF\300C0\301C1\302C2\303C3\304C4\305C5\306C6\307C7\310C8\311C9\312CA\313CB\314CC\315CD\316CE\317CF\320D0\321D1\322D2\323D3\324D4\325D5\326D6\327D7\330D8\331D9\332DA\333DB\334DC\335DD\336DE\337DF\340E0\341E1\342E2\343E3\344E4\345E5\346E6\347E7\350E8\351E9\352EA\353EB\354EC\355ED\356EE\357EF\360F0\361F1\362F2\363F3\364F4\365F5\366F6\367F7\370F8\371F9\372FA\373FB\374FC\375FD\376FE\377FF')
+_fs_asctab=$(printf '\04020\04121\04222\04323\04424\04525\04626\04727\05028\05129\0522A\0532B\0542C\0562E\0572F\0723A\0733B\0743C\0753D\0763E\0773F\10040\1335B\1345C\1355D\1365E\14060\1737B\1747C\1757D\1767E\1777F')
+_fs_safetab=':2D-:300:311:322:333:344:355:366:377:388:399:41A:42B:43C:44D:45E:46F:47G:48H:49I:4AJ:4BK:4CL:4DM:4EN:4FO:50P:51Q:52R:53S:54T:55U:56V:57W:58X:59Y:5AZ:5F_:61a:62b:63c:64d:65e:66f:67g:68h:69i:6Aj:6Bk:6Cl:6Dm:6En:6Fo:70p:71q:72r:73s:74t:75u:76v:77w:78x:79y:7Az'
+_fs_ctl=$(printf '\001\002\003\004\005\006\007\010\011\012\013\014\015\016\017\020\021\022\023\024\025\026\027\030\031\032\033\034\035\036\037')
+_fs_hib=$(printf '\200\201\202\203\204\205\206\207\210\211\212\213\214\215\216\217\220\221\222\223\224\225\226\227\230\231\232\233\234\235\236\237\240\241\242\243\244\245\246\247\250\251\252\253\254\255\256\257\260\261\262\263\264\265\266\267\270\271\272\273\274\275\276\277\300\301\302\303\304\305\306\307\310\311\312\313\314\315\316\317\320\321\322\323\324\325\326\327\330\331\332\333\334\335\336\337\340\341\342\343\344\345\346\347\350\351\352\353\354\355\356\357\360\361\362\363\364\365\366\367\370\371\372\373\374\375\376\377')
+_fs_wsset=$(printf ' \011\012\013\014\015\034\035\036\037')
+_fs_q200=""
+_i=0
+while [ "$_i" -lt 200 ]; do _fs_q200="${_fs_q200}?"; _i=$((_i + 1)); done
+_u_c=$(printf '\200\201\202\203\204\205\206\207\210\211\212\213\214\215\216\217\220\221\222\223\224\225\226\227\230\231\232\233\234\235\236\237\240\241\242\243\244\245\246\247\250\251\252\253\254\255\256\257\260\261\262\263\264\265\266\267\270\271\272\273\274\275\276\277')
+_u_2=$(printf '\302\303\304\305\306\307\310\311\312\313\314\315\316\317\320\321\322\323\324\325\326\327\330\331\332\333\334\335\336\337')
+_u_e0=$(printf '\340')
+_u_a0bf=$(printf '\240\241\242\243\244\245\246\247\250\251\252\253\254\255\256\257\260\261\262\263\264\265\266\267\270\271\272\273\274\275\276\277')
+_u_e3=$(printf '\341\342\343\344\345\346\347\350\351\352\353\354\356\357')
+_u_ed=$(printf '\355')
+_u_809f=$(printf '\200\201\202\203\204\205\206\207\210\211\212\213\214\215\216\217\220\221\222\223\224\225\226\227\230\231\232\233\234\235\236\237')
+_u_f0=$(printf '\360')
+_u_90bf=$(printf '\220\221\222\223\224\225\226\227\230\231\232\233\234\235\236\237\240\241\242\243\244\245\246\247\250\251\252\253\254\255\256\257\260\261\262\263\264\265\266\267\270\271\272\273\274\275\276\277')
+_u_f13=$(printf '\361\362\363')
+_u_f4=$(printf '\364')
+_u_808f=$(printf '\200\201\202\203\204\205\206\207\210\211\212\213\214\215\216\217')
+_fs_ascall=$(printf '\001\002\003\004\005\006\007\010\011\012\013\014\015\016\017\020\021\022\023\024\025\026\027\030\031\032\033\034\035\036\037\040\041\042\043\044\045\046\047\050\051\052\053\054\055\056\057\060\061\062\063\064\065\066\067\070\071\072\073\074\075\076\077\100\101\102\103\104\105\106\107\110\111\112\113\114\115\116\117\120\121\122\123\124\125\126\127\130\131\132\133\134\135\136\137\140\141\142\143\144\145\146\147\150\151\152\153\154\155\156\157\160\161\162\163\164\165\166\167\170\171\172\173\174\175\176\177')
+set -f
+
+# bash 3.2 (macOS /bin/sh) makes most pattern operations on long strings slow or
+# quadratic, so the JSON scanner never applies them to the whole input. _p_load
+# splits the text on '"' into numbered fields _F0.._F(n-1) with field splitting;
+# _p_rest holds the current structural text (outside strings), which is short,
+# and string bodies are checked in bulk with case patterns and field splitting.
+_p_load() {
+    _ld="${1}~"
+    _ifs_sv="$IFS"
+    IFS='"'
+    # shellcheck disable=SC2086
+    set -- $_ld
+    IFS="$_ifs_sv"
+    _nf=$#
+    _i=0
+    for _fv in "$@"; do
+        eval "_F$_i=\$_fv"
+        _i=$((_i + 1))
+    done
+    eval "_F$((_nf - 1))=\${_F$((_nf - 1))%?}"
+    _p_rest="$_F0"
+    _fi=1
+}
+
+_p_at_quote() {
+    [ -z "$_p_rest" ] && [ "$_fi" -lt "$_nf" ]
+}
+
+_p_at_end() {
+    [ -z "$_p_rest" ] && [ "$_fi" -ge "$_nf" ]
+}
+_fs_trim() {
+    _tr="$1"
+    while :; do
+        case "$_tr" in
+            [$_fs_wsset]*) _tr="${_tr#?}" ;;
+            *[$_fs_wsset]) _tr="${_tr%?}" ;;
+            *) break ;;
+        esac
+    done
+}
+
+# Stat-like probe matching the Python side: present, absent, or unreadable.
+_fs_probe() {
+    if [ -e "$1" ]; then _pr=present; return 0; fi
+    if [ -L "$1" ]; then _pr=absent; return 0; fi
+    _pd="$1"
+    while :; do
+        case "$_pd" in
+            */*) _pd="${_pd%/*}" ;;
+            *) _pr=absent; return 0 ;;
+        esac
+        [ -n "$_pd" ] || { _pr=absent; return 0; }
+        if [ -e "$_pd" ]; then
+            if [ -d "$_pd" ] && ! [ -x "$_pd" ]; then _pr=unreadable; else _pr=absent; fi
+            return 0
+        fi
+    done
+}
+
+_fs_slurp() {
+    _sl=""
+    _ln=""
+    { while IFS= read -r _ln; do _sl="${_sl}${_ln}${_fs_nl}"; _ln=""; done; } 2>/dev/null < "$1" || return 1
+    _p_load "${_sl}${_ln}"
+}
+
+_fs_hexdig() {
+    case "$1" in
+        10) _hd=A ;; 11) _hd=B ;; 12) _hd=C ;; 13) _hd=D ;; 14) _hd=E ;; 15) _hd=F ;;
+        *) _hd="$1" ;;
+    esac
+}
+
+_fs_hex2() {
+    _fs_hexdig $(($1 / 16))
+    _h="$_hd"
+    _fs_hexdig $(($1 % 16))
+    _h="${_h}${_hd}"
+}
+
+# Append one byte to _p_enc using the mark-name encoding (safe ASCII kept, else %XX).
+_fs_enc_byte() {
+    _fs_hex2 "$1"
+    case "$_fs_safetab" in
+        *":$_h"*)
+            _t="${_fs_safetab#*":$_h"}"
+            _p_enc="${_p_enc}${_t%"${_t#?}"}"
+            ;;
+        *) _p_enc="${_p_enc}%${_h}" ;;
+    esac
+}
+
+# Append the UTF-8 encoding (surrogates encoded as-is) of code point $1.
+_fs_enc_cp() {
+    if [ "$1" -lt 128 ]; then
+        _fs_enc_byte "$1"
+    elif [ "$1" -lt 2048 ]; then
+        _fs_enc_byte $((192 | ($1 >> 6)))
+        _fs_enc_byte $((128 | ($1 & 63)))
+    elif [ "$1" -lt 65536 ]; then
+        _fs_enc_byte $((224 | ($1 >> 12)))
+        _fs_enc_byte $((128 | (($1 >> 6) & 63)))
+        _fs_enc_byte $((128 | ($1 & 63)))
+    else
+        _fs_enc_byte $((240 | ($1 >> 18)))
+        _fs_enc_byte $((128 | (($1 >> 12) & 63)))
+        _fs_enc_byte $((128 | (($1 >> 6) & 63)))
+        _fs_enc_byte $((128 | ($1 & 63)))
+    fi
+}
+
+# Strict UTF-8 decoder step (same rules as Python's utf-8 codec).
+_fs_utf8_step() {
+    if [ "$_u_need" -gt 0 ]; then
+        [ "$1" -ge "$_u_lo" ] && [ "$1" -le "$_u_hi" ] || return 1
+        _u_need=$((_u_need - 1))
+        _u_lo=128
+        _u_hi=191
+        return 0
+    fi
+    _u_lo=128
+    _u_hi=191
+    if [ "$1" -ge 194 ] && [ "$1" -le 223 ]; then _u_need=1
+    elif [ "$1" -eq 224 ]; then _u_need=2; _u_lo=160
+    elif [ "$1" -ge 225 ] && [ "$1" -le 236 ]; then _u_need=2
+    elif [ "$1" -eq 237 ]; then _u_need=2; _u_hi=159
+    elif [ "$1" -ge 238 ] && [ "$1" -le 239 ]; then _u_need=2
+    elif [ "$1" -eq 240 ]; then _u_need=3; _u_lo=144
+    elif [ "$1" -ge 241 ] && [ "$1" -le 243 ]; then _u_need=3
+    elif [ "$1" -eq 244 ]; then _u_need=3; _u_hi=143
+    else return 1
+    fi
+    return 0
+}
+
+_p_ws() {
+    while :; do
+        case "$_p_rest" in
+            " "*|"$_fs_tab"*|"$_fs_cr"*|"$_fs_nl"*) _p_rest="${_p_rest#?}" ;;
+            *) return 0 ;;
+        esac
+    done
+}
+
+_p_delim_ok() {
+    case "$_p_rest" in
+        "") [ "$_fi" -ge "$_nf" ]; return ;;
+        ,*|"}"*|"]"*|" "*|"$_fs_tab"*|"$_fs_cr"*|"$_fs_nl"*) return 0 ;;
+    esac
+    return 1
+}
+
+_p_hex4() {
+    _hs=""
+    _hi=0
+    while [ "$_hi" -lt 4 ]; do
+        _hc="${_p_rest%"${_p_rest#?}"}"
+        case "$_hc" in [0-9a-fA-F]) ;; *) return 1 ;; esac
+        _hs="${_hs}${_hc}"
+        _p_rest="${_p_rest#?}"
+        _hi=$((_hi + 1))
+    done
+    _hx=$((0x$_hs))
+}
+
+_p_esc() {
+    [ -n "$_p_rest" ] || return 1
+    _e="${_p_rest%"${_p_rest#?}"}"
+    _p_rest="${_p_rest#?}"
+    case "$_e" in
+        '"') _cp=34 ;;
+        '\') _cp=92 ;;
+        /) _cp=47 ;;
+        b) _cp=8 ;;
+        f) _cp=12 ;;
+        n) _cp=10 ;;
+        r) _cp=13 ;;
+        t) _cp=9 ;;
+        u)
+            _p_hex4 || return 1
+            _cp="$_hx"
+            if [ "$_cp" -ge 55296 ] && [ "$_cp" -le 56319 ]; then
+                case "$_p_rest" in
+                    '\u'*)
+                        _sv="$_p_rest"
+                        _p_rest="${_p_rest#??}"
+                        _p_hex4 || return 1
+                        if [ "$_hx" -ge 56320 ] && [ "$_hx" -le 57343 ]; then
+                            _cp=$((65536 + ((_cp - 55296) << 10) + (_hx - 56320)))
+                        else
+                            _p_rest="$_sv"
+                        fi
+                        ;;
+                esac
+            fi
+            ;;
+        *) return 1 ;;
+    esac
+    _fs_enc_cp "$_cp"
+}
+
+# Character-level decode of a (short) string body into its mark-name encoding _p_enc.
+_fs_str_enc() {
+    _p_rest="$1"
+    _p_enc=""
+    _u_need=0
+    while [ -n "$_p_rest" ]; do
+        _c="${_p_rest%"${_p_rest#?}"}"
+        _p_rest="${_p_rest#?}"
+        case "$_c" in
+            '\') [ "$_u_need" = 0 ] || return 1; _p_esc || return 1 ;;
+            [$_fs_hib])
+                _t="${_fs_hitab#*"$_c"}"
+                _hh="${_t%"${_t#??}"}"
+                _fs_utf8_step $((0x$_hh)) || return 1
+                _p_enc="${_p_enc}%${_hh}"
+                ;;
+            *)
+                [ "$_u_need" = 0 ] || return 1
+                case "$_c" in
+                    [A-Za-z0-9_-]) _p_enc="${_p_enc}${_c}" ;;
+                    *)
+                        _t="${_fs_asctab#*"$_c"}"
+                        _p_enc="${_p_enc}%${_t%"${_t#??}"}"
+                        ;;
+                esac
+                ;;
+        esac
+    done
+    [ "$_u_need" = 0 ]
+}
+
+# True when every run of non-ASCII bytes in $1 is well-formed UTF-8.
+_fs_utf8_ok() {
+    case "$1" in *[$_fs_hib]*) ;; *) return 0 ;; esac
+    _ifs_sv="$IFS"
+    IFS="$_fs_ascall"
+    # shellcheck disable=SC2086
+    set -- $1
+    IFS="$_ifs_sv"
+    for _run in "$@"; do
+        while [ -n "$_run" ]; do
+            case "$_run" in
+                [$_u_2][$_u_c]*) _run="${_run#??}" ;;
+                [$_u_e0][$_u_a0bf][$_u_c]*|[$_u_e3][$_u_c][$_u_c]*|[$_u_ed][$_u_809f][$_u_c]*) _run="${_run#???}" ;;
+                [$_u_f0][$_u_90bf][$_u_c][$_u_c]*|[$_u_f13][$_u_c][$_u_c][$_u_c]*|[$_u_f4][$_u_808f][$_u_c][$_u_c]*) _run="${_run#????}" ;;
+                *) return 1 ;;
+            esac
+        done
+    done
+    return 0
+}
+
+# True when every backslash escape in the string body $1 is a valid JSON escape.
+_fs_escapes_ok() {
+    case "$1" in *\\*) ;; *) return 0 ;; esac
+    _ifs_sv="$IFS"
+    IFS='\'
+    _ld="${1}~"
+    # shellcheck disable=SC2086
+    set -- $_ld
+    IFS="$_ifs_sv"
+    _pn=$#
+    _pi=0
+    _pskip=0
+    for _pc in "$@"; do
+        _pi=$((_pi + 1))
+        # The first field precedes any backslash; a field after an escaped
+        # backslash (an empty field) is plain text.
+        [ "$_pi" = 1 ] && continue
+        if [ "$_pskip" = 1 ]; then _pskip=0; continue; fi
+        if [ -z "$_pc" ]; then
+            [ "$_pi" -lt "$_pn" ] || return 1
+            _pskip=1
+            continue
+        fi
+        [ "$_pi" = "$_pn" ] && _pc="${_pc%?}"
+        case "$_pc" in
+            [\"/bfnrt]*|u[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]*) ;;
+            *) return 1 ;;
+        esac
+    done
+    return 0
+}
+
+_fs_odd_tail() {
+    _tb="$1"
+    _tn=0
+    while :; do
+        case "$_tb" in
+            *\\) _tb="${_tb%?}"; _tn=$((_tn + 1)) ;;
+            *) break ;;
+        esac
+    done
+    [ $((_tn % 2)) = 1 ]
+}
+
+# Parse one JSON string at a field boundary; with _p_want_enc=1 also set _p_enc.
+# A field ending in an odd run of backslashes ends at an escaped quote, so the
+# string continues in the next field. Each field is checked on its own (control
+# characters, UTF-8, escapes); the body is only rebuilt when it must be encoded.
+_p_str() {
+    _p_at_quote || return 1
+    _sb=""
+    while :; do
+        eval "_seg=\$_F$_fi"
+        _fi=$((_fi + 1))
+        [ "$_fi" -lt "$_nf" ] || return 1
+        case "$_seg" in *[$_fs_ctl]*) return 1 ;; esac
+        if _fs_odd_tail "$_seg"; then _escq=1; else _escq=0; fi
+        if [ "$_p_want_enc" = 1 ]; then
+            _sb="${_sb}${_seg}"
+            [ "$_escq" = 1 ] && _sb="${_sb}\""
+        else
+            [ "$_escq" = 1 ] && _seg="${_seg%?}"
+            _fs_utf8_ok "$_seg" || return 1
+            _fs_escapes_ok "$_seg" || return 1
+        fi
+        [ "$_escq" = 1 ] || break
+    done
+    eval "_after=\$_F$_fi"
+    _fi=$((_fi + 1))
+    if [ "$_p_want_enc" = 1 ]; then
+        _fs_str_enc "$_sb" || return 1
+    fi
+    _p_rest="$_after"
+    return 0
+}
+
+_p_lit() {
+    case "$_p_rest" in
+        "$1"*)
+            _p_rest="${_p_rest#"$1"}"
+            _p_delim_ok
+            return
+            ;;
+    esac
+    return 1
+}
+
+_p_digits() {
+    _dg="${_p_rest%%[!0-9]*}"
+    [ -n "$_dg" ] || return 1
+    _p_rest="${_p_rest#"$_dg"}"
+}
+
+_p_num() {
+    case "$_p_rest" in -*) _p_rest="${_p_rest#?}" ;; esac
+    case "$_p_rest" in
+        0*) _p_rest="${_p_rest#?}" ;;
+        [1-9]*) _p_digits ;;
+        *) return 1 ;;
+    esac
+    case "$_p_rest" in .*) _p_rest="${_p_rest#?}"; _p_digits || return 1 ;; esac
+    case "$_p_rest" in
+        [eE]*)
+            _p_rest="${_p_rest#?}"
+            case "$_p_rest" in [+-]*) _p_rest="${_p_rest#?}" ;; esac
+            _p_digits || return 1
+            ;;
+    esac
+    _p_delim_ok
+}
+
+# Iterative JSON value skipper accepting what Python's json.loads accepts.
+_p_skip_val() {
+    _p_want_enc=0
+    _p_stack=""
+    _p_expect="V"
+    while :; do
+        _p_ws
+        case "$_p_expect" in
+            V)
+                if _p_at_quote; then
+                    _p_str || return 1
+                else
+                    case "$_p_rest" in
+                        t*) _p_lit "true" || return 1 ;;
+                        f*) _p_lit "false" || return 1 ;;
+                        n*) _p_lit "null" || return 1 ;;
+                        N*) _p_lit "NaN" || return 1 ;;
+                        I*) _p_lit "Infinity" || return 1 ;;
+                        -I*) _p_lit "-Infinity" || return 1 ;;
+                        -*|[0-9]*) _p_num || return 1 ;;
+                        '{'*)
+                            _p_rest="${_p_rest#?}"
+                            _p_ws
+                            case "$_p_rest" in
+                                '}'*) _p_rest="${_p_rest#?}" ;;
+                                *) _p_stack="O${_p_stack}"; _p_expect="K"; continue ;;
+                            esac
+                            ;;
+                        '['*)
+                            _p_rest="${_p_rest#?}"
+                            _p_ws
+                            case "$_p_rest" in
+                                ']'*) _p_rest="${_p_rest#?}" ;;
+                                *) _p_stack="A${_p_stack}"; _p_expect="V"; continue ;;
+                            esac
+                            ;;
+                        *) return 1 ;;
+                    esac
+                fi
+                [ -z "$_p_stack" ] && return 0
+                _p_expect="C"
+                ;;
+            K)
+                _p_str || return 1
+                _p_ws
+                case "$_p_rest" in :*) _p_rest="${_p_rest#?}" ;; *) return 1 ;; esac
+                _p_expect="V"
+                ;;
+            C)
+                case "$_p_stack" in O*) _close='}' ;; *) _close=']' ;; esac
+                case "$_p_rest" in
+                    ,*)
+                        _p_rest="${_p_rest#?}"
+                        if [ "$_close" = '}' ]; then _p_expect="K"; else _p_expect="V"; fi
+                        ;;
+                    "$_close"*)
+                        _p_rest="${_p_rest#?}"
+                        _p_stack="${_p_stack#?}"
+                        [ -z "$_p_stack" ] && return 0
+                        ;;
+                    *) return 1 ;;
+                esac
+                ;;
+        esac
+    done
+}
+
+# Parse one value; sets _p_kind to str, true, false, null or other.
+_p_value() {
+    _p_ws
+    if _p_at_quote; then
+        _p_want_enc="$1"
+        _p_str || return 1
+        _p_kind=str
+        return 0
+    fi
+    case "$_p_rest" in
+        t*) _p_kind=true ;;
+        f*) _p_kind=false ;;
+        n*) _p_kind=null ;;
+        *) _p_kind=other ;;
+    esac
+    _p_skip_val
+}
+
+# Parse a whole loaded document that must be one JSON object; per-key hooks are
+# _fs_key_<mode> (sets _want: 0 skip, 1 track, 2 track and encode) and
+# _fs_val_<mode> (records the tracked value).
+_fs_parse_obj() {
+    _p_ws
+    case "$_p_rest" in '{'*) _p_rest="${_p_rest#?}" ;; *) return 1 ;; esac
+    _p_ws
+    case "$_p_rest" in
+        '}'*) _p_rest="${_p_rest#?}" ;;
+        *)
+            while :; do
+                _p_ws
+                _p_want_enc=1
+                _p_str || return 1
+                _key="$_p_enc"
+                _p_ws
+                case "$_p_rest" in :*) _p_rest="${_p_rest#?}" ;; *) return 1 ;; esac
+                "_fs_key_$_p_mode"
+                if [ "$_want" = 2 ]; then _p_value 1 || return 1; else _p_value 0 || return 1; fi
+                [ "$_want" = 0 ] || "_fs_val_$_p_mode"
+                _p_ws
+                case "$_p_rest" in
+                    ,*) _p_rest="${_p_rest#?}" ;;
+                    '}'*) _p_rest="${_p_rest#?}"; break ;;
+                    *) return 1 ;;
+                esac
+            done
+            ;;
+    esac
+    _p_ws
+    _p_at_end
+}
+
+_fs_key_payload() {
+    case "$_key" in
+        session_id|sessionId|conversationId|hook_event_name|hookEventName) _want=2 ;;
+        *) _want=0 ;;
+    esac
+}
+
+_fs_val_payload() {
+    if [ "$_p_kind" = str ]; then _tv="S:$_p_enc"; else _tv="X"; fi
+    case "$_key" in
+        session_id) _pv_sid1="$_tv" ;;
+        sessionId) _pv_sid2="$_tv" ;;
+        conversationId) _pv_sid3="$_tv" ;;
+        hook_event_name) _pv_ev1="$_tv" ;;
+        hookEventName) _pv_ev2="$_tv" ;;
+    esac
+}
+
+_fs_key_t3() {
+    case "$_key" in
+        role) _want=2 ;;
+        fullSend|runId|status) _want=1 ;;
+        *) _want=0 ;;
+    esac
+}
+
+# True when the encoded string is empty or only Python str.isspace() characters.
+_fs_enc_blank() {
+    _b="$1"
+    while [ -n "$_b" ]; do
+        case "$_b" in
+            %09*|%0A*|%0B*|%0C*|%0D*|%1C*|%1D*|%1E*|%1F*|%20*) _b="${_b#%??}" ;;
+            %C2%85*|%C2%A0*) _b="${_b#%??%??}" ;;
+            %E1%9A%80*|%E2%80%8[0-9A]*|%E2%80%A8*|%E2%80%A9*|%E2%80%AF*|%E2%81%9F*|%E3%80%80*) _b="${_b#%??%??%??}" ;;
+            *) return 1 ;;
+        esac
+    done
+    return 0
+}
+
+_fs_val_t3() {
+    case "$_key" in
+        fullSend) _tf_fs="$_p_kind" ;;
+        role)
+            case "$_p_kind" in
+                null) _tf_role=null ;;
+                str) if _fs_enc_blank "$_p_enc"; then _tf_role=blank; else _tf_role=set; fi ;;
+                *) _tf_role=bad ;;
+            esac
+            ;;
+        runId) case "$_p_kind" in str|null) _tf_run=ok ;; *) _tf_run=bad ;; esac ;;
+        status) case "$_p_kind" in str|null) _tf_st=ok ;; *) _tf_st=bad ;; esac ;;
+    esac
+}
+
+# Succeeds only for a readable, contract-valid T3 state file that is neither marked nor tagged.
+_fs_t3_unmarked() {
+    [ -f "$1" ] && [ -r "$1" ] || return 1
+    _fs_slurp "$1" || return 1
+    _tf_fs=""
+    _tf_role=""
+    _tf_run=""
+    _tf_st=""
+    _p_mode=t3
+    _fs_parse_obj || return 1
+    [ "$_tf_fs" = false ] && [ "$_tf_run" = ok ] && [ "$_tf_st" = ok ] || return 1
+    [ "$_tf_role" = null ] || [ "$_tf_role" = blank ]
+}
+
+_fs_pick() {
+    case "$1" in S:?*) _sid="${1#S:}"; return 0 ;; esac
+    return 1
+}
+
+# Validate the payload once; on success sets _sid (encoded) and _ev.
+_fs_payload() {
+    [ -n "$_p_parsed" ] && return 0
+    _pv_sid1=""
+    _pv_sid2=""
+    _pv_sid3=""
+    _pv_ev1=""
+    _pv_ev2=""
+    _sid=""
+    _ev=""
+    _p_load "$_in_raw"
+    _p_mode=payload
+    if ! _fs_parse_obj; then
+        _p_parsed=bad
+        return 0
+    fi
+    _p_parsed=ok
+    case "$_fs_harness" in
+        antigravity) _fs_pick "$_pv_sid3" || _fs_pick "$_pv_sid1" || _fs_pick "$_pv_sid2" ;;
+        claude|codex) _fs_pick "$_pv_sid1" || _fs_pick "$_pv_sid2" ;;
+        *) _fs_pick "$_pv_sid1" || _fs_pick "$_pv_sid2" || _fs_pick "$_pv_sid3" ;;
+    esac
+    case "$_pv_ev1" in
+        S:?*) _ev="${_pv_ev1#S:}" ;;
+        *) case "$_pv_ev2" in S:?*) _ev="${_pv_ev2#S:}" ;; esac ;;
+    esac
+    case "$_ev" in
+        UserPromptSubmit|user_prompt_submit|beforeSubmitPrompt) _ev=UserPromptSubmit ;;
+    esac
+    return 0
+}
+
+# Decode a mark-name encoded string back to its raw bytes in _raw.
+_fs_decode_raw() {
+    _fmt=""
+    _r="$1"
+    while [ -n "$_r" ]; do
+        case "$_r" in
+            %??*)
+                _hh="${_r#%}"
+                _hh="${_hh%"${_hh#??}"}"
+                _v=$((0x$_hh))
+                _fmt="${_fmt}\\$((_v / 64))$((_v / 8 % 8))$((_v % 8))"
+                _r="${_r#%??}"
+                ;;
+            *)
+                _fmt="${_fmt}${_r%"${_r#?}"}"
+                _r="${_r#?}"
+                ;;
+        esac
+    done
+    _raw=$(printf "${_fmt}x")
+    _raw="${_raw%x}"
+}
+
+_fs_mark_path() {
+    _mp="$1"
+    _mr="$_sid"
+    while [ "${#_mr}" -gt 200 ]; do
+        _mh="${_mr%"${_mr#$_fs_q200}"}"
+        _mp="${_mp}/${_mh}"
+        _mr="${_mr#"$_mh"}"
+    done
+    _mp="${_mp}/${_mr}.json"
+}
+
+_in_raw=""
+_in_ln=""
+while IFS= read -r _in_ln; do _in_raw="${_in_raw}${_in_ln}${_fs_nl}"; _in_ln=""; done
+_in_raw="${_in_raw}${_in_ln}"
+_p_parsed=""
+
+if [ -n "${HOME:-}" ]; then _fs_home="${HOME}/"; else _fs_home=""; fi
+
+if [ "${T3CODE_MANAGED:-}" = "1" ]; then
+    _base="${_fs_home}.t3/fullsend"
+    _state=""
+    if [ -n "${T3CODE_THREAD_ID:-}" ]; then
+        case "$T3CODE_THREAD_ID" in
+            */*|*\\*|.|..) _state=deny ;;
+            *)
+                _f="${_base}/${T3CODE_THREAD_ID}.json"
+                _fs_probe "$_f"
+                case "$_pr" in
+                    present) if _fs_t3_unmarked "$_f"; then _state=unmarked; else _state=deny; fi ;;
+                    unreadable) _state=deny ;;
+                esac
+                ;;
+        esac
+    fi
+    if [ -z "$_state" ]; then
+        _state=unmarked
+        _fs_probe "${_base}/by-session"
+        if [ "$_pr" != absent ]; then
+            _fs_payload
+            if [ "$_p_parsed" = ok ] && [ -n "$_sid" ]; then
+                case "$_sid" in
+                    %2E|%2E%2E|*%2F*|*%5C*|*%00*|*%ED%A?*|*%ED%B?*) ;;
+                    *)
+                        _fs_decode_raw "$_sid"
+                        _bf="${_base}/by-session/${_raw}.json"
+                        _fs_probe "$_bf"
+                        case "$_pr" in
+                            present) _fs_t3_unmarked "$_bf" || _state=deny ;;
+                            unreadable) _state=deny ;;
+                        esac
+                        ;;
+                esac
+            fi
+        fi
+    fi
+    [ "$_state" = unmarked ] && _fs_allow
+    _fs_payload
+    [ "$_p_parsed" = ok ] && [ "$_ev" = UserPromptSubmit ] && _fs_allow
+    _fs_deny
+fi
+
+_fs_trim "${FULLSEND_RUN_ID:-}"
+[ -n "$_tr" ] && _fs_allow
+_fs_trim "${FULLSEND_STATE_DIR:-}"
+if [ -n "$_tr" ]; then _sd="$_tr"; else _sd="${_fs_home}.local/state/tstack-fullsend"; fi
+_st="${_sd}/hook-sessions"
+_fs_probe "$_st"
+[ "$_pr" = absent ] && _fs_allow
+_fs_payload
+[ "$_p_parsed" = ok ] && [ -n "$_sid" ] || _fs_allow
+_fs_mark_path "$_st"
+_fs_probe "$_mp"
+[ "$_pr" = absent ] && _fs_allow
+_fs_deny
+exit 0
+
+: <<'__FULLSEND_HOOK_EOF__'
+# >>> FULLSEND_HOOK_PY >>>
+import calendar
+import datetime
+import errno
+import fnmatch
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+import urllib.parse
+from collections import deque
+from typing import Any, Callable, Dict, FrozenSet, Iterable, List, NamedTuple, Optional, Set, Tuple
+
+GUIDANCE = (
+    "Use `scripts/fullsend start` to run the full-send pipeline, "
+    "or stop and ask the owner."
+)
+
+T3_CONTRACT_FIELDS = (
+    ("fullSend", (bool,)),
+    ("role", (str, type(None))),
+    ("runId", (str, type(None))),
+    ("status", (str, type(None))),
+)
+
+EVENT_ALIASES = {
+    "PreToolUse": "PreToolUse",
+    "pre_tool_use": "PreToolUse",
+    "preToolUse": "PreToolUse",
+    "UserPromptSubmit": "UserPromptSubmit",
+    "user_prompt_submit": "UserPromptSubmit",
+    "beforeSubmitPrompt": "UserPromptSubmit",
+}
+
+PASSIVE_HTTP_VERBS = frozenset({"GET", "HEAD", "OPTIONS"})
+SHELL_BINARIES = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
+SHELL_CONTROL_KEYWORDS = frozenset({"if", "then", "else", "elif", "while", "until", "do", "{", "}", "!"})
+# Words the shell treats as reserved when they start a command.
+RESERVED_WORDS = frozenset({
+    "if", "then", "elif", "else", "fi", "while", "until", "for", "select",
+    "do", "done", "case", "esac", "{", "}", "!", "function",
+})
+# Branch values recorded for a repository whose HEAD a command earlier in the same
+# shell command line may have moved: a branch name, or one of these markers.
+BRANCH_UNKNOWN = "\x00unknown"
+BRANCH_DETACHED = "\x00detached"
+# Key standing for "any repository": a HEAD change in a repository the hook cannot
+# identify may have hit whichever repository a later push targets.
+ANY_REPO = "\x00any"
+
+
+class ShellState(NamedTuple):
+    """One state the shell may be in: its directory (None = one the hook cannot
+    know) and the HEAD changes earlier commands made, as sorted (absolute git dir,
+    branch value) pairs. A repository with no entry still has its on-disk HEAD."""
+
+    dir: Optional[str]
+    heads: Tuple[Tuple[str, str], ...] = ()
+
+
+# A set of states the shell may be in.
+DirSet = FrozenSet[ShellState]
+EMPTY_DIRS: DirSet = frozenset()
+UNKNOWN_STATE = ShellState(None, ((ANY_REPO, BRANCH_UNKNOWN),))
+ENV_VAR_PREFIX = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+SENTENCE_SPLIT = re.compile(r"[.!?]+(?:\s+|$)")
+# Session marks are named by percent-encoding every UTF-8 byte of the session id
+# outside [A-Za-z0-9_-]; names longer than MARK_NAME_CHUNK are split into nested
+# directories. The encoding is injective and is reproduced byte for byte by the
+# /bin/sh fallback above, so both paths resolve exactly the same file.
+MARK_SAFE_BYTES = frozenset(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")
+MARK_NAME_CHUNK = 200
+
+
+class CommandSyntaxError(Exception):
+    """Raised when a shell command cannot be lexed cleanly."""
+
+
+class HarnessProtocol(NamedTuple):
+    name: str
+    session_keys: Tuple[str, ...]
+    shell_tools: frozenset
+    extract_call: Callable[[Dict[str, Any]], Tuple[bool, Optional[str], str, Optional[str]]]
+    allow_doc: Optional[Dict[str, Any]]
+    build_deny: Callable[[str], Dict[str, Any]]
+
+
+def _nonempty_str(mapping: Dict[str, Any], key: str) -> Optional[str]:
+    val = mapping.get(key)
+    return val if isinstance(val, str) and len(val) > 0 else None
+
+
+def _is_valid_segment(text: str) -> bool:
+    return bool(text) and text not in (".", "..") and not any(c in text for c in ("/", "\\", "\x00"))
+
+
+def _has_surrogate(text: str) -> bool:
+    for ch in text:
+        if 0xD800 <= ord(ch) <= 0xDFFF:
+            return True
+    return False
+
+
+def _mark_name_parts(session_id: str) -> List[str]:
+    pieces: List[str] = []
+    for byte in session_id.encode("utf-8", "surrogatepass"):
+        pieces.append(chr(byte) if byte in MARK_SAFE_BYTES else "%%%02X" % byte)
+    joined = "".join(pieces)
+    return [joined[pos : pos + MARK_NAME_CHUNK] for pos in range(0, len(joined), MARK_NAME_CHUNK)]
+
+
+def _exec_git(location_args: List[str], query_args: List[str]) -> Optional[str]:
+    proc = subprocess.Popen(
+        ["git", *location_args, *query_args],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        universal_newlines=True,
+    )
+    try:
+        out_text, _err_text = proc.communicate(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        raise
+    if proc.returncode != 0:
+        return None
+    cleaned = out_text.strip()
+    return cleaned if cleaned else None
+
+
+_DIR_VAR_RE = re.compile(r"\$(?:\{(PWD|HOME)\}|(PWD|HOME)(?![A-Za-z0-9_]))")
+_TOPLEVEL_SUBST_RE = re.compile(
+    r"\$\(\s*git\s+rev-parse\s+--show-toplevel\s*\)|`\s*git\s+rev-parse\s+--show-toplevel\s*`"
+)
+
+
+def _git_toplevel(shell_dir: Optional[str]) -> Optional[str]:
+    if shell_dir is None:
+        return None
+    return _exec_git(["-C", shell_dir], ["rev-parse", "--show-toplevel"])
+
+
+def _expand_dir_word(word: str, shell_dir: Optional[str]) -> Optional[str]:
+    """Expand $PWD/${PWD}, $HOME/${HOME}, and exact $(git rev-parse --show-toplevel)."""
+    unresolved = [False]
+
+    def replace_toplevel(_match: "re.Match[str]") -> str:
+        root = _git_toplevel(shell_dir)
+        if root is None:
+            unresolved[0] = True
+            return ""
+        return root
+
+    def replace_env(match: "re.Match[str]") -> str:
+        var_name = match.group(1) or match.group(2)
+        resolved = shell_dir if var_name == "PWD" else os.environ.get("HOME")
+        if not resolved:
+            unresolved[0] = True
+            return ""
+        return resolved
+
+    step1 = _TOPLEVEL_SUBST_RE.sub(replace_toplevel, word)
+    step2 = _DIR_VAR_RE.sub(replace_env, step1)
+    if unresolved[0]:
+        return None
+    for meta in ("$", "`", "*", "?", "["):
+        if meta in step2:
+            return None
+    return step2
+
+
+_CURRENT_BRANCH_CMD = (
+    r"git\s+(?:branch\s+--show-current"
+    r"|rev-parse\s+--abbrev-ref\s+HEAD"
+    r"|symbolic-ref\s+(?:(?:--short|-q|--quiet)\s+)*--short(?:\s+(?:-q|--quiet))*\s+HEAD)"
+)
+_CURRENT_BRANCH_SUBST_RE = re.compile(
+    r"\$\(\s*" + _CURRENT_BRANCH_CMD + r"\s*\)|`\s*" + _CURRENT_BRANCH_CMD + r"\s*`"
+)
+
+
+def _expand_push_word(word: str, branch_of_shell: Callable[[], Optional[str]]) -> Optional[str]:
+    """Expand supported local current-branch substitutions in git push arguments."""
+    if "$" not in word and "`" not in word:
+        return word
+    unresolved = [False]
+
+    def replace_branch(_match: "re.Match[str]") -> str:
+        current = branch_of_shell()
+        if current is None:
+            unresolved[0] = True
+            return ""
+        return current
+
+    expanded = _CURRENT_BRANCH_SUBST_RE.sub(replace_branch, word)
+    if unresolved[0] or "$" in expanded or "`" in expanded:
+        return None
+    return expanded
+
+
+def _expand_dir(origin: Optional[str], target: str, shell_dir: Optional[str] = None) -> Optional[str]:
+    """Resolve a directory argument; None means the directory cannot be known."""
+    if not target:
+        return origin
+    base_for_shell = origin if shell_dir is None else shell_dir
+    resolved_target = _expand_dir_word(target, base_for_shell)
+    if resolved_target is None:
+        return None
+    if resolved_target == "~" or resolved_target.startswith("~/"):
+        user_home = os.environ.get("HOME", "")
+        if not user_home:
+            return None
+        tail_part = resolved_target[2:]
+        return os.path.normpath(os.path.join(user_home, tail_part)) if tail_part else user_home
+    if os.path.isabs(resolved_target):
+        return os.path.normpath(resolved_target)
+    if origin is None:
+        return None
+    return os.path.normpath(os.path.join(origin, resolved_target))
+
+
+_ISO_TS_RE = re.compile(
+    r"^(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(?:([Zz])|([+-])(\d{2}):?(\d{2}))?$"
+)
+
+
+def _iso_to_epoch_micros(raw: Any) -> Optional[int]:
+    """Convert an ISO-8601 timestamp string into UTC epoch microseconds."""
+    if not isinstance(raw, str):
+        return None
+    match = _ISO_TS_RE.match(raw.strip())
+    if match is None:
+        return None
+    yr, mo, dy, hr, mn, sc = (int(match.group(k)) for k in range(1, 7))
+    if hr > 23 or mn > 59 or sc > 60:
+        return None
+    try:
+        datetime.date(yr, mo, dy)
+    except ValueError:
+        return None
+    frac_str = match.group(7)
+    frac_us = int(frac_str[:6].ljust(6, "0")) if frac_str else 0
+    offset_sec = 0
+    if match.group(9) is not None:
+        oh, om = int(match.group(10)), int(match.group(11))
+        if oh > 23 or om > 59:
+            return None
+        offset_sec = (1 if match.group(9) == "+" else -1) * (oh * 3600 + om * 60)
+    epoch_sec = calendar.timegm((yr, mo, dy, hr, mn, min(sc, 59), 0, 0, 0)) - offset_sec
+    return epoch_sec * 1_000_000 + frac_us
+
+
+def _now_iso_utc() -> str:
+    stamp = datetime.datetime.now(datetime.timezone.utc)
+    return "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ" % (
+        stamp.year,
+        stamp.month,
+        stamp.day,
+        stamp.hour,
+        stamp.minute,
+        stamp.second,
+        stamp.microsecond // 1000,
+    )
+
+
+def _extract_claude_call(doc: Dict[str, Any]) -> Tuple[bool, Optional[str], str, Optional[str]]:
+    fallback_cwd = os.getcwd()
+    tool = _nonempty_str(doc, "tool_name") or _nonempty_str(doc, "toolName")
+    if tool is None:
+        return False, None, fallback_cwd, "missing tool_name"
+    if tool not in ("Bash", "run_terminal_command", "run_terminal_cmd", "Shell"):
+        return False, None, fallback_cwd, None
+    params = doc.get("tool_input")
+    if not isinstance(params, dict):
+        params = doc.get("toolInput")
+    if not isinstance(params, dict):
+        return True, None, fallback_cwd, "missing tool_input object"
+    cmd = params.get("command")
+    if not isinstance(cmd, str):
+        return True, None, fallback_cwd, "missing command string"
+    top_dir = _nonempty_str(doc, "cwd")
+    sub_dir = _nonempty_str(params, "cwd")
+    if sub_dir is not None and os.path.isabs(sub_dir):
+        eff_dir = os.path.normpath(sub_dir)
+    elif top_dir is not None:
+        eff_dir = top_dir
+    else:
+        root_dir = _nonempty_str(doc, "workspaceRoot") or fallback_cwd
+        eff_dir = os.path.normpath(os.path.join(root_dir, sub_dir)) if sub_dir is not None else root_dir
+    return True, cmd, eff_dir, None
+
+
+def _extract_codex_call(doc: Dict[str, Any]) -> Tuple[bool, Optional[str], str, Optional[str]]:
+    fallback_cwd = os.getcwd()
+    tool = _nonempty_str(doc, "tool_name")
+    if tool is None:
+        return False, None, fallback_cwd, "missing tool_name"
+    if tool != "Bash":
+        return False, None, fallback_cwd, None
+    params = doc.get("tool_input")
+    if not isinstance(params, dict):
+        return True, None, fallback_cwd, "missing tool_input object"
+    cmd = params.get("command")
+    if not isinstance(cmd, str):
+        return True, None, fallback_cwd, "missing command string"
+    eff_dir = _nonempty_str(doc, "cwd") or fallback_cwd
+    return True, cmd, eff_dir, None
+
+
+def _extract_antigravity_call(doc: Dict[str, Any]) -> Tuple[bool, Optional[str], str, Optional[str]]:
+    fallback_cwd = os.getcwd()
+    call = doc.get("toolCall")
+    if not isinstance(call, dict):
+        return False, None, fallback_cwd, "missing toolCall object"
+    tool = _nonempty_str(call, "name")
+    if tool is None:
+        return False, None, fallback_cwd, "missing toolCall.name"
+    if tool != "run_command":
+        return False, None, fallback_cwd, None
+    args = call.get("args")
+    if not isinstance(args, dict):
+        return True, None, fallback_cwd, "missing toolCall.args"
+    cmd = args.get("CommandLine")
+    if not isinstance(cmd, str):
+        return True, None, fallback_cwd, "missing toolCall.args.CommandLine"
+    eff_dir = _nonempty_str(doc, "cwd")
+    if eff_dir is None:
+        workspaces = doc.get("workspacePaths")
+        first_ws = workspaces[0] if isinstance(workspaces, list) and workspaces else None
+        eff_dir = first_ws if isinstance(first_ws, str) and first_ws else fallback_cwd
+    return True, cmd, eff_dir, None
+
+
+def _claude_codex_deny(reason: str) -> Dict[str, Any]:
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": reason,
+        }
+    }
+
+
+def _antigravity_deny(reason: str) -> Dict[str, Any]:
+    return {"decision": "deny", "reason": reason}
+
+
+HARNESS_REGISTRY = {
+    "claude": HarnessProtocol(
+        name="claude",
+        session_keys=("session_id", "sessionId"),
+        shell_tools=frozenset({"Bash", "run_terminal_command", "run_terminal_cmd", "Shell"}),
+        extract_call=_extract_claude_call,
+        allow_doc=None,
+        build_deny=_claude_codex_deny,
+    ),
+    "codex": HarnessProtocol(
+        name="codex",
+        session_keys=("session_id", "sessionId"),
+        shell_tools=frozenset({"Bash"}),
+        extract_call=_extract_codex_call,
+        allow_doc=None,
+        build_deny=_claude_codex_deny,
+    ),
+    "antigravity": HarnessProtocol(
+        name="antigravity",
+        session_keys=("conversationId", "session_id", "sessionId"),
+        shell_tools=frozenset({"run_command"}),
+        extract_call=_extract_antigravity_call,
+        allow_doc={"decision": "allow"},
+        build_deny=_antigravity_deny,
+    ),
+}
+
+
+def _finish_allow(proto: Optional[HarnessProtocol]) -> None:
+    if proto is not None and proto.allow_doc is not None:
+        sys.stdout.write(json.dumps(proto.allow_doc) + "\n")
+        sys.stdout.flush()
+    sys.exit(0)
+
+
+def _finish_deny(proto: Optional[HarnessProtocol], detail: str) -> None:
+    msg = detail if (isinstance(detail, str) and detail.strip()) else ("Full-send enforcement blocked this call. " + GUIDANCE)
+    if proto is not None:
+        sys.stdout.write(json.dumps(proto.build_deny(msg)) + "\n")
+        sys.stdout.flush()
+        sys.exit(0)
+    sys.stderr.write(msg + "\n")
+    sys.stderr.flush()
+    sys.exit(2)
+
+
+# --- State Resolution (T3 & Outside-T3) ---
+
+class StateStore:
+    def __init__(self, home: str) -> None:
+        self.home = home
+
+    def _probe(self, path: str) -> str:
+        try:
+            os.stat(path)
+            return "present"
+        except (FileNotFoundError, NotADirectoryError):
+            return "absent"
+        except OSError as err:
+            # A name too long to exist cannot be a state file; anything else (EACCES, ELOOP) is unreadable.
+            return "absent" if err.errno == errno.ENAMETOOLONG else "unreadable"
+
+    def _check_t3_json(self, path: str) -> Tuple[str, Optional[str]]:
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                payload = json.load(handle)
+        except Exception as err:
+            return "corrupt", "unreadable or invalid T3 state (%s)" % err
+        if not isinstance(payload, dict):
+            return "corrupt", "T3 state is not a JSON object"
+        for field_name, allowed in T3_CONTRACT_FIELDS:
+            if field_name not in payload or type(payload[field_name]) not in allowed:
+                return "corrupt", "T3 state does not match contract"
+        role_text = payload["role"]
+        is_tagged = isinstance(role_text, str) and bool(role_text.strip())
+        if payload["fullSend"] or is_tagged:
+            return "enforced", None
+        return "unmarked", None
+
+    def resolve_t3(self, session_id: Optional[str]) -> Tuple[str, Optional[str]]:
+        t3_root = pathlib.Path(self.home) / ".t3" / "fullsend"
+        candidates: List[Tuple[str, str]] = []
+        thread_id = os.environ.get("T3CODE_THREAD_ID", "")
+        if thread_id:
+            if not _is_valid_segment(thread_id):
+                return "corrupt", "invalid T3CODE_THREAD_ID"
+            candidates.append((str(t3_root / ("%s.json" % thread_id)), "primary"))
+        if session_id and _is_valid_segment(session_id) and not _has_surrogate(session_id):
+            candidates.append((str(t3_root / "by-session" / ("%s.json" % session_id)), "by-session"))
+        for candidate_path, label in candidates:
+            probe_result = self._probe(candidate_path)
+            if probe_result == "present":
+                return self._check_t3_json(candidate_path)
+            if probe_result == "unreadable":
+                return "corrupt", "cannot stat %s T3 state file" % label
+        return "unmarked", None
+
+    def outside_state_dir(self) -> str:
+        custom_dir = os.environ.get("FULLSEND_STATE_DIR", "").strip()
+        if custom_dir:
+            return custom_dir
+        return str(pathlib.Path(self.home) / ".local" / "state" / "tstack-fullsend")
+
+    def mark_location(self, state_dir: str, session_id: str) -> Tuple[str, str]:
+        base = pathlib.Path(state_dir) / "hook-sessions"
+        segments = _mark_name_parts(session_id)
+        leaf = base.joinpath(*segments[:-1], "%s.json" % segments[-1])
+        return str(base), str(leaf)
+
+    def read_outside_mark(self, mark_file: str) -> Tuple[str, Any]:
+        probe_result = self._probe(mark_file)
+        if probe_result == "absent":
+            return "unmarked", None
+        if probe_result == "unreadable":
+            return "corrupt", "cannot access session mark file"
+        try:
+            with open(mark_file, "r", encoding="utf-8") as handle:
+                record = json.load(handle)
+        except Exception as err:
+            return "corrupt", "unreadable or invalid session mark (%s)" % err
+        if not isinstance(record, dict):
+            return "corrupt", "session mark is not a JSON object"
+        recorded_sid = _nonempty_str(record, "sessionId") or _nonempty_str(record, "session_id")
+        if recorded_sid is None:
+            return "corrupt", "session mark lacks session id"
+        marked_us = _iso_to_epoch_micros(record.get("markedAt"))
+        if marked_us is None:
+            return "corrupt", "session mark lacks valid markedAt"
+        return "enforced", marked_us
+
+    def save_outside_mark(self, sessions_dir: str, mark_file: str, session_id: str) -> None:
+        target_path = pathlib.Path(mark_file)
+        root_path = pathlib.Path(sessions_dir)
+        target_dir = target_path.parent
+        target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        for ancestor in (target_dir, *target_dir.parents):
+            os.chmod(str(ancestor), 0o700)
+            if os.path.normpath(str(ancestor)) == os.path.normpath(str(root_path)):
+                break
+        encoded = json.dumps({"sessionId": session_id, "markedAt": _now_iso_utc()}) + "\n"
+        tmp_fd, tmp_name = tempfile.mkstemp(prefix=".m-", suffix=".tmp", dir=str(target_dir))
+        try:
+            with os.fdopen(tmp_fd, "w", encoding="utf-8") as out:
+                out.write(encoded)
+            os.chmod(tmp_name, 0o600)
+            os.replace(tmp_name, str(target_path))
+            os.chmod(str(target_path), 0o600)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+
+    def drop_outside_mark(self, mark_file: str) -> None:
+        try:
+            os.unlink(mark_file)
+        except FileNotFoundError:
+            pass
+
+    @staticmethod
+    def _field_populated(container: Dict[str, Any], field: str) -> bool:
+        val = container.get(field)
+        if val is None or val is False:
+            return False
+        if isinstance(val, str):
+            return bool(val.strip())
+        if isinstance(val, (dict, list)):
+            return bool(val)
+        return True
+
+    @staticmethod
+    def _inspect_single_journal(journal_path: pathlib.Path, marked_us: int) -> bool:
+        if not journal_path.is_file():
+            return False
+        saw_valid_create = False
+        saw_complete = False
+        with journal_path.open("r", encoding="utf-8") as fh:
+            for raw_line in fh:
+                text = raw_line.strip()
+                if not text:
+                    continue
+                entry = json.loads(text)
+                if not isinstance(entry, dict):
+                    raise ValueError("journal record must be an object")
+                ev = entry.get("type")
+                if ev == "run_created":
+                    created_us = _iso_to_epoch_micros(entry.get("ts"))
+                    payload_obj = entry.get("payload")
+                    payload_map = payload_obj if isinstance(payload_obj, dict) else {}
+                    disqualified = (
+                        created_us is None
+                        or created_us < marked_us
+                        or StateStore._field_populated(payload_map, "splitParent")
+                        or StateStore._field_populated(entry, "splitParent")
+                        or StateStore._field_populated(payload_map, "originThreadId")
+                        or StateStore._field_populated(entry, "originThreadId")
+                    )
+                    if disqualified:
+                        return False
+                    saw_valid_create = True
+                elif ev == "run_completed":
+                    saw_complete = True
+        return saw_valid_create and saw_complete
+
+    def has_finished_standalone_run(self, state_dir: str, marked_us: int) -> bool:
+        runs_dir = pathlib.Path(state_dir).joinpath("runs")
+        try:
+            candidates = sorted(runs_dir.glob("*/journal.jsonl"))
+        except Exception:
+            return False
+        for candidate in candidates:
+            try:
+                if self._inspect_single_journal(candidate, marked_us):
+                    return True
+            except Exception:
+                continue
+        return False
+
+
+def _prompt_has_phrase(prompt: str, target_words: Tuple[str, ...]) -> bool:
+    for line in prompt.splitlines():
+        trimmed = line.strip()
+        if not trimmed:
+            continue
+        candidates = [trimmed.rstrip(".!?").strip()]
+        candidates.extend(seg.strip() for seg in SENTENCE_SPLIT.split(trimmed))
+        for cand in candidates:
+            if tuple(cand.lower().split()) == target_words:
+                return True
+    return False
+
+
+# --- Shell Lexer & Command Policy Engine ---
+
+class ShellLexer:
+    """POSIX-oriented shell command lexer extracting command pipelines and nested substitutions."""
+
+    def __init__(self, source: str) -> None:
+        self.src = source
+        self.length = len(source)
+        self.pos = 0
+        self.tokens: List[Tuple[str, str]] = []
+        # Each nested substitution is recorded with the index of the token it belongs
+        # to, so the policy can run it in the working directory of its own command.
+        self.nested: List[Tuple[str, int]] = []
+        self._pending_heredocs: deque = deque()
+        self._expect_heredoc_strip: Optional[bool] = None
+
+    def _consume_dollar_paren(self, arithmetic: bool) -> str:
+        start = self.pos
+        if not arithmetic:
+            # Lex the substitution body with a full (quote-, comment- and heredoc-aware)
+            # lexer that stops at the matching top-level ')', so punctuation inside
+            # heredoc bodies or comments cannot end the substitution early.
+            sub = ShellLexer(self.src)
+            sub.pos = self.pos
+            sub.lex(stop_at_close=True)
+            self.pos = sub.pos
+            inner = self.src[start : self.pos - 1]
+            self.nested.append((inner, len(self.tokens)))
+            return inner
+        depth = 1
+        quote: Optional[str] = None
+        while self.pos < self.length:
+            c = self.src[self.pos]
+            if quote == "'":
+                if c == "'":
+                    quote = None
+                self.pos += 1
+            elif quote == '"':
+                if c == "\\" and self.pos + 1 < self.length:
+                    self.pos += 2
+                elif c == '"':
+                    quote = None
+                    self.pos += 1
+                elif c == "$" and self.pos + 1 < self.length and self.src[self.pos + 1] == "(":
+                    self.pos += 2
+                    self._consume_dollar_paren(False)
+                elif c == "`":
+                    self.pos += 1
+                    self._consume_backtick()
+                else:
+                    self.pos += 1
+            else:
+                if c == "\\" and self.pos + 1 < self.length:
+                    self.pos += 2
+                elif c in ("'", '"'):
+                    quote = c
+                    self.pos += 1
+                elif c == "(":
+                    depth += 1
+                    self.pos += 1
+                elif c == ")":
+                    depth -= 1
+                    self.pos += 1
+                    if depth == 0:
+                        return self.src[start : self.pos - 1]
+                elif c == "`":
+                    self.pos += 1
+                    self._consume_backtick()
+                else:
+                    self.pos += 1
+        raise CommandSyntaxError("unterminated $(...) substitution")
+
+    def _consume_backtick(self) -> str:
+        chars: List[str] = []
+        while self.pos < self.length:
+            c = self.src[self.pos]
+            if c == "\\" and self.pos + 1 < self.length:
+                nxt = self.src[self.pos + 1]
+                chars.append(nxt if nxt in ("`", "$", "\\") else "\\" + nxt)
+                self.pos += 2
+            elif c == "`":
+                self.pos += 1
+                inner = "".join(chars)
+                self.nested.append((inner, len(self.tokens)))
+                return inner
+            else:
+                chars.append(c)
+                self.pos += 1
+        raise CommandSyntaxError("unterminated backtick substitution")
+
+    def _read_double_quoted(self, accum: List[str]) -> None:
+        self.pos += 1
+        while self.pos < self.length:
+            c = self.src[self.pos]
+            if c == '"':
+                self.pos += 1
+                return
+            if c == "\\":
+                if self.pos + 1 >= self.length:
+                    raise CommandSyntaxError("unterminated double quote")
+                nxt = self.src[self.pos + 1]
+                self.pos += 2
+                if nxt == "\n":
+                    continue
+                accum.append(nxt if nxt in ('"', "\\", "$", "`") else "\\" + nxt)
+                continue
+            if c == "$" and self.pos + 1 < self.length and self.src[self.pos + 1] == "(":
+                is_arith = self.pos + 2 < self.length and self.src[self.pos + 2] == "("
+                self.pos += 2
+                inner = self._consume_dollar_paren(is_arith)
+                accum.append("$(" + inner + ")")
+                continue
+            if c == "`":
+                self.pos += 1
+                inner = self._consume_backtick()
+                accum.append("`" + inner + "`")
+                continue
+            accum.append(c)
+            self.pos += 1
+        raise CommandSyntaxError("unterminated double quote")
+
+    def _read_redirection(self) -> None:
+        c = self.src[self.pos]
+        peek = self.src[self.pos + 1 : self.pos + 3]
+        if c == "&" and peek.startswith(">"):
+            step = 3 if peek == ">>" else 2
+        elif c == ">":
+            step = 2 if peek[:1] in (">", "&", "|") else 1
+        else:
+            if peek.startswith("<"):
+                step = 3 if peek[1:2] in ("<", "-") else 2
+            elif peek[:1] in ("&", ">"):
+                step = 2
+            else:
+                step = 1
+        op = self.src[self.pos : self.pos + step]
+        self.tokens.append(("REDIR", op))
+        self.pos += step
+        if op == "<<":
+            self._expect_heredoc_strip = False
+        elif op == "<<-":
+            self._expect_heredoc_strip = True
+
+    def _scan_unquoted_heredoc_body(self, body: str) -> None:
+        sub_lexer = ShellLexer(body)
+        while sub_lexer.pos < sub_lexer.length:
+            ch = sub_lexer.src[sub_lexer.pos]
+            if ch == "\\" and sub_lexer.pos + 1 < sub_lexer.length:
+                sub_lexer.pos += 2
+            elif ch == "$" and sub_lexer.pos + 1 < sub_lexer.length and sub_lexer.src[sub_lexer.pos + 1] == "(":
+                is_arith = sub_lexer.pos + 2 < sub_lexer.length and sub_lexer.src[sub_lexer.pos + 2] == "("
+                sub_lexer.pos += 2
+                sub_lexer._consume_dollar_paren(is_arith)
+            elif ch == "`":
+                sub_lexer.pos += 1
+                sub_lexer._consume_backtick()
+            else:
+                sub_lexer.pos += 1
+        # Heredoc bodies are read after the newline token that ends their command;
+        # anchor their substitutions to that token so they belong to that command.
+        anchor = max(len(self.tokens) - 1, 0)
+        self.nested.extend((inner, anchor) for inner, _ in sub_lexer.nested)
+
+    def _consume_pending_heredocs(self) -> None:
+        while self._pending_heredocs:
+            delim, strip_tabs, quoted = self._pending_heredocs.popleft()
+            body_lines: List[str] = []
+            found = False
+            while self.pos < self.length:
+                nl = self.src.find("\n", self.pos)
+                if nl == -1:
+                    raw_line = self.src[self.pos :]
+                    self.pos = self.length
+                else:
+                    raw_line = self.src[self.pos : nl]
+                    self.pos = nl + 1
+                clean_line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
+                check_line = clean_line.lstrip("\t") if strip_tabs else clean_line
+                if check_line == delim:
+                    found = True
+                    break
+                body_lines.append(check_line if strip_tabs else clean_line)
+            if not found:
+                raise CommandSyntaxError("unterminated heredoc delimiter %r" % delim)
+            if not quoted and body_lines:
+                self._scan_unquoted_heredoc_body("\n".join(body_lines))
+
+    def _read_operator(self) -> None:
+        pair = self.src[self.pos : self.pos + 2]
+        if pair in ("&&", "||", "|&", ";;"):
+            self.tokens.append(("OP", pair))
+            self.pos += 2
+        else:
+            self.tokens.append(("OP", self.src[self.pos]))
+            self.pos += 1
+
+    def lex(self, stop_at_close: bool = False) -> Tuple[List[Tuple[str, str]], List[Tuple[str, int]]]:
+        word_parts: List[str] = []
+        building = False
+        word_quoted = False
+        paren_depth = 0
+
+        def emit_word() -> None:
+            nonlocal building, word_quoted
+            if building:
+                word = "".join(word_parts)
+                self.tokens.append(("WORD", word))
+                if self._expect_heredoc_strip is not None:
+                    self._pending_heredocs.append((word, self._expect_heredoc_strip, word_quoted))
+                    self._expect_heredoc_strip = None
+                word_parts.clear()
+                building = False
+                word_quoted = False
+
+        while self.pos < self.length:
+            c = self.src[self.pos]
+            if c in (" ", "\t", "\r"):
+                emit_word()
+                self.pos += 1
+                continue
+            if c == "#" and not building:
+                nl = self.src.find("\n", self.pos)
+                self.pos = self.length if nl == -1 else nl
+                continue
+            if c == "\n":
+                emit_word()
+                self.tokens.append(("OP", "\n"))
+                self.pos += 1
+                if self._pending_heredocs:
+                    self._consume_pending_heredocs()
+                continue
+            if c == "'":
+                building = True
+                word_quoted = True
+                end_q = self.src.find("'", self.pos + 1)
+                if end_q == -1:
+                    raise CommandSyntaxError("unterminated single quote")
+                word_parts.append(self.src[self.pos + 1 : end_q])
+                self.pos = end_q + 1
+                continue
+            if c == '"':
+                building = True
+                word_quoted = True
+                self._read_double_quoted(word_parts)
+                continue
+            if c == "\\":
+                if self.pos + 1 >= self.length:
+                    raise CommandSyntaxError("trailing unescaped backslash")
+                nxt = self.src[self.pos + 1]
+                self.pos += 2
+                if nxt != "\n":
+                    building = True
+                    word_quoted = True
+                    word_parts.append(nxt)
+                continue
+            if c == "$" and self.pos + 1 < self.length and self.src[self.pos + 1] == "(":
+                building = True
+                is_arith = self.pos + 2 < self.length and self.src[self.pos + 2] == "("
+                self.pos += 2
+                inner = self._consume_dollar_paren(is_arith)
+                word_parts.append("$(" + inner + ")")
+                continue
+            if c == "`":
+                building = True
+                self.pos += 1
+                inner = self._consume_backtick()
+                word_parts.append("`" + inner + "`")
+                continue
+            if c in (">", "<") or (c == "&" and self.pos + 1 < self.length and self.src[self.pos + 1] == ">"):
+                if building and c in (">", "<") and "".join(word_parts).isdigit():
+                    word_parts.clear()
+                    building = False
+                    word_quoted = False
+                else:
+                    emit_word()
+                self._read_redirection()
+                continue
+            if c in (";", "|", "&", "(", ")"):
+                emit_word()
+                if stop_at_close and c == "(":
+                    paren_depth += 1
+                elif stop_at_close and c == ")":
+                    if paren_depth == 0:
+                        if self._expect_heredoc_strip is not None or self._pending_heredocs:
+                            raise CommandSyntaxError("unterminated heredoc in $(...) substitution")
+                        self.pos += 1
+                        return self.tokens, self.nested
+                    paren_depth -= 1
+                self._read_operator()
+                continue
+            building = True
+            word_parts.append(c)
+            self.pos += 1
+
+        if stop_at_close:
+            raise CommandSyntaxError("unterminated $(...) substitution")
+        emit_word()
+        if self._expect_heredoc_strip is not None or self._pending_heredocs:
+            raise CommandSyntaxError("unterminated heredoc")
+        return self.tokens, self.nested
+
+
+class CommandPolicy:
+    GH_LEAD_VALUE_FLAGS = frozenset({"-R", "--repo", "--hostname"})
+    GH_API_BODY_FLAGS = frozenset({"-f", "--raw-field", "-F", "--field", "--input"})
+    GH_API_VALUE_FLAGS = frozenset({
+        "-X", "--method",
+        "-f", "--raw-field",
+        "-F", "--field",
+        "--input",
+        "-H", "--header",
+        "--hostname",
+        "--cache",
+        "-q", "--jq",
+        "-p", "--preview",
+        "-t", "--template",
+        "-R", "--repo",
+    })
+    GIT_GLOBAL_VALUE_FLAGS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"})
+    GIT_PUSH_VALUE_FLAGS = frozenset({"--repo", "--receive-pack", "--exec", "-o", "--push-option", "--recurse-submodules"})
+
+    def _strip_wrappers(self, words: List[str], workdir: Optional[str]) -> Tuple[List[str], Optional[str]]:
+        q = deque(words)
+        cur_dir = workdir
+        while q:
+            head = q[0]
+            if head in SHELL_CONTROL_KEYWORDS or ENV_VAR_PREFIX.match(head):
+                q.popleft()
+                continue
+            prog = os.path.basename(head)
+            if prog == "env":
+                q.popleft()
+                while q:
+                    opt = q[0]
+                    if opt == "--":
+                        q.popleft()
+                        break
+                    if opt in ("-u", "--unset", "-C", "--chdir", "-S", "--split-string"):
+                        q.popleft()
+                        arg = q.popleft() if q else ""
+                        if opt in ("-C", "--chdir") and arg:
+                            cur_dir = _expand_dir(cur_dir, arg, workdir)
+                        continue
+                    if opt.startswith("--chdir="):
+                        cur_dir = _expand_dir(cur_dir, opt.split("=", 1)[1], workdir)
+                        q.popleft()
+                        continue
+                    if opt.startswith("-C") and len(opt) > 2:
+                        cur_dir = _expand_dir(cur_dir, opt[2:], workdir)
+                        q.popleft()
+                        continue
+                    if (opt.startswith("-") and opt != "-") or ENV_VAR_PREFIX.match(opt):
+                        q.popleft()
+                        continue
+                    break
+                continue
+            if prog == "command":
+                probe = list(q)[1:]
+                idx = 0
+                lookup_only = False
+                while idx < len(probe) and probe[idx].startswith("-") and probe[idx] != "--":
+                    if "v" in probe[idx] or "V" in probe[idx]:
+                        lookup_only = True
+                        break
+                    idx += 1
+                if lookup_only:
+                    break
+                if idx < len(probe) and probe[idx] == "--":
+                    idx += 1
+                for _ in range(idx + 1):
+                    q.popleft()
+                continue
+            if prog in ("exec", "nohup", "time"):
+                q.popleft()
+                while q and q[0].startswith("-") and q[0] != "--":
+                    flag = q.popleft()
+                    if prog == "exec" and flag == "-a" and q:
+                        q.popleft()
+                if q and q[0] == "--":
+                    q.popleft()
+                continue
+            break
+        return list(q), cur_dir
+
+    def _inspect_gh_pr(self, args: List[str]) -> Optional[str]:
+        it = iter(args)
+        for tok in it:
+            if tok.startswith("-"):
+                if tok in self.GH_LEAD_VALUE_FLAGS:
+                    next(it, None)
+                continue
+            if tok in ("create", "merge"):
+                return "Full-send enforcement blocked `gh pr %s`. %s" % (tok, GUIDANCE)
+            return None
+        return None
+
+    def _inspect_gh_api(self, args: List[str]) -> Optional[str]:
+        verb_override: Optional[str] = None
+        sends_body = False
+        endpoints: List[str] = []
+        literal_args = False
+        idx = 0
+        total = len(args)
+
+        while idx < total:
+            arg = args[idx]
+            idx += 1
+            if not literal_args and arg == "--":
+                literal_args = True
+                continue
+            if literal_args or not arg.startswith("-") or arg == "-":
+                endpoints.append(arg)
+                continue
+            if arg.startswith("--"):
+                flag_name, has_eq, inline_val = arg.partition("=")
+                if has_eq:
+                    if flag_name == "--method":
+                        verb_override = inline_val
+                    elif flag_name in self.GH_API_BODY_FLAGS:
+                        sends_body = True
+                elif flag_name in self.GH_API_VALUE_FLAGS:
+                    next_val = args[idx] if idx < total else ""
+                    idx += 1
+                    if flag_name == "--method":
+                        verb_override = next_val
+                    elif flag_name in self.GH_API_BODY_FLAGS:
+                        sends_body = True
+                continue
+            pos = 1
+            while pos < len(arg):
+                letter = arg[pos]
+                tail = arg[pos + 1 :]
+                if letter == "X":
+                    if tail:
+                        verb_override = tail[1:] if tail.startswith("=") else tail
+                    elif idx < total:
+                        verb_override = args[idx]
+                        idx += 1
+                    else:
+                        verb_override = ""
+                    break
+                if letter in ("f", "F"):
+                    sends_body = True
+                    if not tail and idx < total:
+                        idx += 1
+                    break
+                if letter in ("H", "q", "p", "t", "R"):
+                    if not tail and idx < total:
+                        idx += 1
+                    break
+                pos += 1
+
+        if not endpoints:
+            return None
+        target_endpoint = endpoints[0]
+        http_verb = (
+            verb_override.strip().upper()
+            if verb_override is not None
+            else ("POST" if sends_body else "GET")
+        )
+        if http_verb in PASSIVE_HTTP_VERBS:
+            return None
+
+        parsed_url = urllib.parse.urlsplit(target_endpoint)
+        decoded_path = urllib.parse.unquote(parsed_url.path)
+        canonical = ("/" + decoded_path.lstrip("/")).lower()
+        if any(needle in canonical for needle in ("/pulls", "/merge")):
+            return "Full-send enforcement blocked `gh api` %s to `%s`. %s" % (
+                http_verb,
+                target_endpoint,
+                GUIDANCE,
+            )
+        return None
+
+    def _inspect_gh(self, args: List[str]) -> Optional[str]:
+        it = iter(args)
+        subcmd = None
+        for tok in it:
+            if tok.startswith("-"):
+                if tok in self.GH_LEAD_VALUE_FLAGS:
+                    next(it, None)
+                continue
+            subcmd = tok
+            break
+        remaining = list(it)
+        if subcmd == "pr":
+            return self._inspect_gh_pr(remaining)
+        if subcmd == "api":
+            return self._inspect_gh_api(remaining)
+        return None
+
+    def _git_query(self, repo_dir: str, git_dir: Optional[str], sub_args: List[str]) -> Optional[str]:
+        loc = ["--git-dir", git_dir] if git_dir else ["-C", repo_dir]
+        return _exec_git(loc, sub_args)
+
+    def _repo_resolvable(self, repo_dir: Optional[str], git_dir: Optional[str], git_dir_unresolved: bool) -> bool:
+        """True only when the push target is a known directory that Git can open."""
+        if git_dir_unresolved or (git_dir is None and repo_dir is None):
+            return False
+        return self._git_query(repo_dir or "", git_dir, ["rev-parse", "--git-dir"]) is not None
+
+    def _local_default_branches(self, repo_dir: str, git_dir: Optional[str], remote: Optional[str]) -> Set[str]:
+        probe_refs = ["refs/remotes/origin/HEAD"]
+        if remote and remote != "origin" and _is_valid_segment(remote):
+            probe_refs.insert(0, "refs/remotes/%s/HEAD" % remote)
+        for symbolic in probe_refs:
+            target_ref = self._git_query(repo_dir, git_dir, ["symbolic-ref", "--quiet", symbolic])
+            if not target_ref:
+                continue
+            if target_ref.startswith("refs/remotes/"):
+                parts = target_ref.split("/", 3)
+                if len(parts) == 4 and parts[3]:
+                    return {parts[3]}
+            if target_ref.startswith("refs/heads/"):
+                return {target_ref[11:]}
+            _, slash, suffix = target_ref.partition("/")
+            return {suffix if slash else target_ref}
+        return {"main", "master"}
+
+    def _git_dir_key(self, repo_dir: Optional[str], git_dir: Optional[str]) -> Optional[str]:
+        """The repository's own git directory (per worktree), which identifies whose
+        HEAD a checkout moved."""
+        if repo_dir is None and git_dir is None:
+            return None
+        out = self._git_query(repo_dir or "", git_dir, ["rev-parse", "--absolute-git-dir"])
+        return os.path.realpath(out) if out else None
+
+    def _effective_head(
+        self, repo_dir: Optional[str], git_dir: Optional[str], heads: Tuple[Tuple[str, str], ...]
+    ) -> Tuple[Optional[str], bool]:
+        """The branch checked out in a repository when a later command runs, as
+        (branch or None when detached or not a branch, unknown). HEAD changes made
+        earlier in the same command line win over the branch on disk."""
+        if repo_dir is None and git_dir is None:
+            return None, True
+        if heads:
+            recorded = dict(heads)
+            key = self._git_dir_key(repo_dir, git_dir)
+            value = recorded.get(key) if key is not None else None
+            if value is None and ANY_REPO in recorded:
+                value = BRANCH_UNKNOWN
+            if value == BRANCH_UNKNOWN:
+                return None, True
+            if value == BRANCH_DETACHED:
+                return None, False
+            if value is not None:
+                return value, False
+        return self._git_query(repo_dir or "", git_dir, ["symbolic-ref", "--quiet", "--short", "HEAD"]), False
+
+    def _dest_branch_name(self, raw_ref: str, checked_out: Optional[str]) -> Optional[str]:
+        if raw_ref == "":
+            return None
+        if raw_ref == "HEAD" or raw_ref == "@":
+            return checked_out
+        heads_prefix = "refs/heads/"
+        if raw_ref.startswith(heads_prefix):
+            return raw_ref[len(heads_prefix) :]
+        if raw_ref.startswith("refs/"):
+            return None
+        return raw_ref
+
+    def _hits_default(self, target: Optional[str], defaults: Set[str]) -> bool:
+        if target is None or target == "":
+            return False
+        if target in defaults:
+            return True
+        is_glob = ("*" in target) or ("?" in target) or ("[" in target)
+        if not is_glob:
+            return False
+        for default_name in defaults:
+            if fnmatch.fnmatchcase(default_name, target):
+                return True
+        return False
+
+    def _classify_push_spec(self, raw_spec: str) -> Tuple[str, str]:
+        """Classify a single git push refspec as ('matching', raw_spec) or ('ref', dest_ref)."""
+        stripped = raw_spec[1:] if raw_spec.startswith("+") else raw_spec
+        if stripped == ":":
+            return ("matching", raw_spec)
+        colon_pos = stripped.find(":")
+        if colon_pos >= 0:
+            return ("ref", stripped[colon_pos + 1 :])
+        return ("ref", stripped)
+
+    def _check_single_push_target(
+        self,
+        spec: str,
+        repo_ok: bool,
+        head_unknown: bool,
+        checked_out: Optional[str],
+        defaults: Set[str],
+        unknown_target: str,
+        unknown_head: str,
+    ) -> Optional[str]:
+        spec_kind, dest_ref = self._classify_push_spec(spec)
+        if spec_kind == "matching":
+            return (
+                "Full-send enforcement blocked `git push` matching refspec `%s`, "
+                "which can update the default branch. %s" % (spec, GUIDANCE)
+            )
+        if dest_ref == "HEAD" or dest_ref == "@":
+            if not repo_ok:
+                return unknown_target
+            if head_unknown:
+                return unknown_head
+        branch_target = self._dest_branch_name(dest_ref, checked_out)
+        if self._hits_default(branch_target, defaults):
+            return "Full-send enforcement blocked `git push` to default branch `%s`. %s" % (branch_target, GUIDANCE)
+        return None
+
+    def _parse_push_flags(self, args: List[str]) -> Tuple[bool, bool, bool, List[str]]:
+        flag_state = {"all": False, "mirror": False, "tags": False}
+        toggle_map = {
+            "--all": ("all", True),
+            "--branches": ("all", True),
+            "--no-all": ("all", False),
+            "--no-branches": ("all", False),
+            "--mirror": ("mirror", True),
+            "--no-mirror": ("mirror", False),
+            "--tags": ("tags", True),
+            "--no-tags": ("tags", False),
+        }
+        operands: List[str] = []
+        end_of_opts = False
+        idx = 0
+        count = len(args)
+        while idx < count:
+            word = args[idx]
+            idx += 1
+            if not end_of_opts and word == "--":
+                end_of_opts = True
+                continue
+            if end_of_opts or not word.startswith("-") or word == "-":
+                operands.append(word)
+                continue
+            toggle = toggle_map.get(word)
+            if toggle is not None:
+                flag_state[toggle[0]] = toggle[1]
+            elif word in self.GIT_PUSH_VALUE_FLAGS:
+                idx += 1
+        return flag_state["all"], flag_state["mirror"], flag_state["tags"], operands
+
+    def _inspect_git_push(
+        self,
+        args: List[str],
+        repo_dir: Optional[str],
+        git_dir: Optional[str],
+        git_dir_unresolved: bool = False,
+        shell_dir: Optional[str] = None,
+        heads: Tuple[Tuple[str, str], ...] = (),
+    ) -> Optional[str]:
+        all_branches, mirror_mode, tags_only, positionals = self._parse_push_flags(args)
+        if all_branches or mirror_mode:
+            return "Full-send enforcement blocked `git push --all/--mirror`. " + GUIDANCE
+
+        unknown_dest = (
+            "Full-send enforcement blocked `git push`: a destination uses a shell expression "
+            "it cannot resolve, so it cannot be shown not to push the default branch. " + GUIDANCE
+        )
+
+        def current_shell_branch() -> Optional[str]:
+            branch_val, is_unknown = self._effective_head(shell_dir, None, heads)
+            return None if is_unknown else branch_val
+
+        remote = _expand_push_word(positionals[0], current_shell_branch) if positionals else None
+        specs: List[str] = []
+        for raw_spec in positionals[1:]:
+            resolved_spec = _expand_push_word(raw_spec, current_shell_branch)
+            if resolved_spec is None:
+                return unknown_dest
+            specs.append(resolved_spec)
+
+        unknown_target = (
+            "Full-send enforcement blocked `git push`: the repository it targets could not be resolved, "
+            "so it cannot be shown not to push the default branch. " + GUIDANCE
+        )
+        unknown_head = (
+            "Full-send enforcement blocked `git push`: an earlier command in the same shell command "
+            "changes the checked-out branch in a way it cannot resolve, so it cannot be shown not to "
+            "push the default branch. " + GUIDANCE
+        )
+
+        repo_ok = self._repo_resolvable(repo_dir, git_dir, git_dir_unresolved)
+        if repo_ok:
+            defaults = self._local_default_branches(repo_dir or "", git_dir, remote)
+            checked_out, head_unknown = self._effective_head(repo_dir, git_dir, heads)
+        else:
+            if not specs:
+                return None if tags_only else unknown_target
+            defaults = {"main", "master"}
+            checked_out, head_unknown = None, False
+
+        if not specs:
+            if tags_only:
+                return None
+            if head_unknown:
+                return unknown_head
+            if self._hits_default(checked_out, defaults):
+                return "Full-send enforcement blocked `git push` to default branch `%s`. %s" % (checked_out, GUIDANCE)
+            return None
+
+        for spec in specs:
+            denial = self._check_single_push_target(
+                spec, repo_ok, head_unknown, checked_out, defaults, unknown_target, unknown_head
+            )
+            if denial is not None:
+                return denial
+        return None
+
+    def _parse_git_globals(
+        self, args: List[str], workdir: Optional[str], shell_dir: Optional[str]
+    ) -> Tuple[Optional[str], List[str], Optional[str], Optional[str], bool]:
+        """Split `git <global options> <subcommand> <args>` into
+        (subcommand, args, repository dir, --git-dir, --git-dir unresolved)."""
+        repo_dir = workdir
+        git_dir: Optional[str] = None
+        git_dir_unresolved = False
+        it = iter(args)
+        subcmd = None
+        for tok in it:
+            if not tok.startswith("-"):
+                subcmd = tok
+                break
+            if tok == "--":
+                subcmd = next(it, None)
+                break
+            if tok == "-C":
+                val = next(it, None)
+                if val is not None:
+                    repo_dir = _expand_dir(repo_dir, val, shell_dir)
+            elif tok.startswith("-C") and len(tok) > 2:
+                repo_dir = _expand_dir(repo_dir, tok[2:], shell_dir)
+            elif tok == "--git-dir" or tok.startswith("--git-dir="):
+                val = next(it, None) if tok == "--git-dir" else tok.split("=", 1)[1]
+                if val is not None:
+                    git_dir = _expand_dir(repo_dir, val, shell_dir)
+                    git_dir_unresolved = git_dir is None
+            elif tok in self.GIT_GLOBAL_VALUE_FLAGS:
+                next(it, None)
+        return subcmd, list(it), repo_dir, git_dir, git_dir_unresolved
+
+    def _inspect_git(
+        self,
+        args: List[str],
+        workdir: Optional[str],
+        shell_dir: Optional[str] = None,
+        heads: Tuple[Tuple[str, str], ...] = (),
+    ) -> Optional[str]:
+        shell_dir = workdir if shell_dir is None else shell_dir
+        subcmd, rest, repo_dir, git_dir, git_dir_unresolved = self._parse_git_globals(args, workdir, shell_dir)
+        if subcmd != "push":
+            return None
+        return self._inspect_git_push(rest, repo_dir, git_dir, git_dir_unresolved, shell_dir, heads)
+
+    def _git_head_change(
+        self,
+        subcmd: str,
+        args: List[str],
+        repo_dir: Optional[str],
+        git_dir: Optional[str],
+        git_dir_unresolved: bool,
+    ) -> Optional[Tuple[str, str]]:
+        """What a successful `git checkout`/`git switch` does to HEAD, as
+        (repository key, branch value), or None when it leaves HEAD alone (path
+        checkouts, --patch, no target). A repository or target the hook cannot
+        resolve gives an unknown branch value."""
+        create: Optional[str] = None
+        detach = False
+        track = False
+        paths_only = False
+        positionals: List[str] = []
+        after_dashes: Optional[List[str]] = None
+        create_flags = "bB" if subcmd == "checkout" else "cC"
+        it = iter(args)
+        for tok in it:
+            if after_dashes is not None:
+                after_dashes.append(tok)
+                continue
+            if tok == "--":
+                after_dashes = []
+                continue
+            if tok.startswith("--"):
+                name, eq, val = tok.partition("=")
+                if name in ("--orphan", "--create", "--force-create"):
+                    create = val if eq else next(it, None)
+                    if create is None:
+                        return None
+                elif name == "--detach":
+                    detach = True
+                elif name == "--track":
+                    track = True
+                elif name == "--patch":
+                    paths_only = True
+                elif name == "--pathspec-from-file":
+                    paths_only = True
+                    if not eq:
+                        next(it, None)
+                elif name == "--conflict" and not eq:
+                    next(it, None)
+                continue
+            if tok.startswith("-") and tok != "-":
+                idx = 1
+                while idx < len(tok):
+                    ch = tok[idx]
+                    if ch in create_flags:
+                        create = tok[idx + 1 :] or next(it, None)
+                        if create is None:
+                            return None
+                        break
+                    if ch == "p":
+                        paths_only = True
+                    elif ch == "t":
+                        track = True
+                    elif ch == "d" and subcmd == "switch":
+                        detach = True
+                    idx += 1
+                continue
+            positionals.append(tok)
+
+        if create is None:
+            if paths_only:
+                return None
+            if subcmd == "checkout" and (after_dashes or len(positionals) > 1):
+                # `git checkout <tree-ish> [--] <paths>` restores files; HEAD stays.
+                return None
+            if not detach and not positionals:
+                return None
+
+        if git_dir_unresolved or (repo_dir is None and git_dir is None):
+            return ANY_REPO, BRANCH_UNKNOWN
+        key = self._git_dir_key(repo_dir, git_dir)
+        if key is None:
+            # Not a repository Git can open: the checkout fails and HEAD stays.
+            return None
+
+        def dynamic(word: str) -> bool:
+            return "$" in word or "`" in word or word == "-" or "@{" in word
+
+        if create is not None:
+            return key, (BRANCH_UNKNOWN if dynamic(create) else create)
+        if detach:
+            return key, BRANCH_DETACHED
+        target = positionals[0]
+        if dynamic(target):
+            return key, BRANCH_UNKNOWN
+        if track:
+            # --track <remote>/<branch> creates and checks out <branch>.
+            return key, (target.split("/", 1)[1] if "/" in target else target)
+        if subcmd == "switch":
+            return key, target
+        if target in ("HEAD", "@"):
+            return None
+        if self._git_query(repo_dir or "", git_dir, ["rev-parse", "--verify", "--quiet", "refs/heads/" + target]):
+            return key, target
+        if self._git_query(repo_dir or "", git_dir, ["rev-parse", "--verify", "--quiet", target + "^{commit}"]):
+            return key, BRANCH_DETACHED
+        if repo_dir is not None and os.path.lexists(os.path.join(repo_dir, target)):
+            return None
+        # Not a branch, commit or path yet: a branch created earlier in the same
+        # command line, or one Git creates from a remote-tracking branch.
+        return key, target
+
+    @staticmethod
+    def _with_head(state: ShellState, change: Tuple[str, str]) -> ShellState:
+        key, value = change
+        if key == ANY_REPO:
+            return ShellState(state.dir, ((ANY_REPO, value),))
+        recorded = dict(state.heads)
+        recorded[key] = value
+        return ShellState(state.dir, tuple(sorted(recorded.items())))
+
+    def _extract_subshell_script(self, args: List[str]) -> Optional[str]:
+        seen_c = False
+        it = iter(args)
+        for tok in it:
+            if tok == "--":
+                return next(it, None) if seen_c else None
+            if tok.startswith("-") and tok != "-":
+                if not tok.startswith("--") and "c" in tok[1:]:
+                    seen_c = True
+                continue
+            return tok if seen_c else None
+        return None
+
+    def _apply_cd(self, args: List[str], cur_dir: Optional[str]) -> Optional[str]:
+        it = iter(args)
+        dest: Optional[str] = None
+        for tok in it:
+            if tok == "--":
+                dest = next(it, None)
+                break
+            if tok.startswith("-") and tok != "-":
+                continue
+            dest = tok
+            break
+        if dest is None:
+            return _expand_dir(cur_dir, "~")
+        if dest == "-":
+            # $OLDPWD is not tracked, so the destination is unknown.
+            return None
+        return _expand_dir(cur_dir, dest)
+
+    def _group_units(self, tokens: List[Tuple[str, str]], nested: List[Tuple[str, int]]) -> List[List[Any]]:
+        """Group tokens into simple commands, dropping redirection operands.
+
+        Each unit is [kind, payload, trailing_op, substitutions]; kind is "CMD"
+        (payload = words) or "GROUP" (payload = "(" or ")"). Substitutions are the
+        nested command texts that the shell expands while running that unit."""
+        subs_at: Dict[int, List[str]] = {}
+        for inner, anchor in nested:
+            subs_at.setdefault(min(anchor, max(len(tokens) - 1, 0)), []).append(inner)
+
+        units: List[List[Any]] = []
+        words: List[str] = []
+        subs: List[str] = []
+
+        def close_unit(op: Optional[str]) -> None:
+            nonlocal words, subs
+            if words or subs:
+                units.append(["CMD", words, op, subs])
+                words, subs = [], []
+            elif units and units[-1][0] == "GROUP" and units[-1][1] == ")" and units[-1][2] is None:
+                units[-1][2] = op
+            elif op == "&" and units and units[-1][2] in (";", ";;"):
+                # `;&` / `;;&`: case-arm terminators that fall through to the next arm.
+                units[-1][2] += "&"
+
+        def take_op(val: str) -> None:
+            if val in ("(", ")"):
+                close_unit(val)
+                units.append(["GROUP", val, None, []])
+            else:
+                close_unit(val)
+
+        idx = 0
+        while idx < len(tokens):
+            kind, val = tokens[idx]
+            subs.extend(subs_at.get(idx, ()))
+            idx += 1
+            if kind == "OP":
+                take_op(val)
+            elif kind == "REDIR":
+                if idx < len(tokens):
+                    nkind, nval = tokens[idx]
+                    subs.extend(subs_at.get(idx, ()))
+                    idx += 1
+                    if nkind == "OP":
+                        take_op(nval)
+                    elif nkind == "REDIR":
+                        idx -= 1
+            else:
+                words.append(val)
+        close_unit(None)
+        if subs:
+            units.append(["CMD", [], None, subs])
+        return units
+
+    def _build_items(self, units: List[List[Any]]) -> List[Tuple[Any, ...]]:
+        """Flatten units into parser items, splitting off reserved words that sit
+        in command position: ("KW", word), ("HDR", words, subs) for the words a
+        for/select/case/function keyword owns, ("SUBS", subs), ("CMD", words),
+        ("OP", op), ("LP",) and ("RP",)."""
+        items: List[Tuple[Any, ...]] = []
+        for kind, payload, op, subs in units:
+            if kind == "GROUP":
+                items.append(("LP",) if payload == "(" else ("RP",))
+            else:
+                words = list(payload)
+                subs = list(subs)
+                while words and words[0] in RESERVED_WORDS:
+                    word = words.pop(0)
+                    items.append(("KW", word))
+                    if word in ("for", "select"):
+                        if len(words) >= 2 and words[1] == "do":
+                            hdr, words = words[:1], words[1:]
+                        else:
+                            hdr, words = words, []
+                    elif word == "case":
+                        cut = words.index("in") + 1 if "in" in words else len(words)
+                        hdr, rest = words[:cut], words[cut:]
+                        # Words after `in` start the first pattern; only an immediate
+                        # `esac` (an empty case) is a reserved word there.
+                        if rest[:1] == ["esac"]:
+                            words = rest
+                        else:
+                            items.append(("HDR", hdr, subs))
+                            subs = []
+                            if rest:
+                                items.append(("CMD", rest))
+                            words = []
+                            continue
+                    elif word == "function":
+                        hdr, words = words[:1], words[1:]
+                    else:
+                        continue
+                    items.append(("HDR", hdr, subs))
+                    subs = []
+                if subs:
+                    items.append(("SUBS", subs))
+                if words:
+                    items.append(("CMD", words))
+            if op is not None and op not in ("(", ")"):
+                items.append(("OP", op))
+        return items
+
+    def evaluate(self, command_text: str, start_dir: Optional[str], depth: int = 0) -> Optional[str]:
+        """Return a block message when the command would do something blocked."""
+        self._exited: Set[ShellState] = set()
+        try:
+            self._evaluate_text(command_text, frozenset({ShellState(start_dir)}), depth)
+        except _Blocked as blocked:
+            return blocked.message
+        return None
+
+    def _evaluate_text(self, command_text: str, states: DirSet, depth: int) -> DirSet:
+        if depth > 5:
+            raise CommandSyntaxError("command nesting limit exceeded")
+        tokens, nested_cmds = ShellLexer(command_text).lex()
+        tree = _ShellParser(self._build_items(self._group_units(tokens, nested_cmds))).parse_program()
+        saved_depth = getattr(self, "_depth", 0)
+        self._depth = depth
+        try:
+            ok, failed = self._run_list(tree, states, states)
+        finally:
+            self._depth = saved_depth
+        return ok | failed
+
+    # The evaluator below tracks the *set* of states the shell may be in at each
+    # point: its directory (None = a directory the hook cannot know) and the
+    # checked-out branches earlier commands changed. Every command runs with an
+    # input set and yields (success set, failure set): the states in which
+    # execution can continue after it succeeded or failed. Conditional constructs
+    # union the sets of all paths that reach a point, so a `cd` or checkout the
+    # shell may skip never replaces the state it could still be in. `ghost` is the
+    # set checked for code no path reaches (for example the `||` fallback of a cd
+    # that cannot fail), so such code is still checked where it would run.
+    #
+    # Subshells (`( ... )`, pipeline members, background jobs, `sh -c`, command
+    # substitutions) keep this shell's directory, but a checkout they make changes
+    # the repository on disk and so carries over to later commands.
+
+    def _in_subshell(self, states: DirSet, run: Callable[[DirSet], DirSet]) -> DirSet:
+        out: Set[ShellState] = set()
+        for state in states:
+            saved = getattr(self, "_exited", set())
+            self._exited = set()
+            try:
+                ends = run(frozenset({state})) | self._exited
+            finally:
+                self._exited = saved
+            if ends:
+                out |= {ShellState(state.dir, end.heads) for end in ends}
+            else:
+                out.add(state)
+        return frozenset(out)
+
+    def _check_subs(self, subs: Iterable[str], states: DirSet) -> DirSet:
+        for sub in subs:
+            states = self._in_subshell(
+                states, lambda st, sub=sub: self._evaluate_text(sub, st, self._depth + 1)
+            )
+        return states
+
+    def _subs_then(self, subs: Iterable[str], live: DirSet, ghost: DirSet) -> Tuple[DirSet, DirSet]:
+        """Run the substitutions a command expands first; return its (live, ghost)."""
+        post = self._check_subs(subs, live or ghost)
+        return (post, ghost) if live else (live, post)
+
+    def _run_list(self, node: List[Any], live: DirSet, ghost: DirSet) -> Tuple[DirSet, DirSet]:
+        cur = live
+        last: Tuple[DirSet, DirSet] = (live, live)
+        for and_or, terminator in node[1]:
+            if terminator == "&":
+                # A background list runs in a subshell; this shell stays put, and
+                # its checkouts may or may not have happened by the next command.
+                if cur:
+                    background = self._in_subshell(
+                        cur, lambda st, n=and_or: self._both(self._run_and_or(n, st, st))
+                    )
+                    cur = cur | background
+                else:
+                    self._run_and_or(and_or, cur, ghost)
+                last = (cur, cur)
+                continue
+            ok, failed = self._run_and_or(and_or, cur, cur or ghost)
+            last = (ok, failed)
+            nxt = ok | failed
+            if cur and not nxt:
+                ghost = cur
+            cur = nxt
+        return last
+
+    @staticmethod
+    def _both(pair: Tuple[DirSet, DirSet]) -> DirSet:
+        return pair[0] | pair[1]
+
+    def _run_and_or(self, node: List[Any], live: DirSet, ghost: DirSet) -> Tuple[DirSet, DirSet]:
+        pipelines, ops = node[1], node[2]
+        ok, failed = self._run_pipeline(pipelines[0], live, ghost)
+        prev = live or ghost
+        for op, pipeline in zip(ops, pipelines[1:]):
+            entry = ok if op == "&&" else failed
+            sub_ghost = entry or prev
+            ok2, failed2 = self._run_pipeline(pipeline, entry, sub_ghost)
+            if op == "&&":
+                ok, failed = ok2, failed | failed2
+            else:
+                ok, failed = ok | ok2, failed2
+            prev = sub_ghost
+        return ok, failed
+
+    def _run_pipeline(self, node: List[Any], live: DirSet, ghost: DirSet) -> Tuple[DirSet, DirSet]:
+        negated, commands = node[1], node[2]
+        if len(commands) == 1:
+            ok, failed = self._run_command(commands[0], live, ghost)
+        else:
+            # Pipeline members run in subshells, except that some shells (zsh,
+            # bash with lastpipe) run the last one in the current shell.
+            cur = live
+            for command in commands[:-1]:
+                if cur:
+                    cur = self._in_subshell(cur, lambda st, c=command: self._both(self._run_command(c, st, st)))
+                else:
+                    self._run_command(command, cur, ghost)
+            last_ok, last_failed = self._run_command(commands[-1], cur, cur or ghost)
+            in_subshell = (
+                self._in_subshell(cur, lambda st: self._both(self._run_command(commands[-1], st, st)))
+                if cur
+                else EMPTY_DIRS
+            )
+            ok = failed = in_subshell | last_ok | last_failed
+        return (failed, ok) if negated else (ok, failed)
+
+    def _run_command(self, node: List[Any], live: DirSet, ghost: DirSet) -> Tuple[DirSet, DirSet]:
+        kind = node[0]
+        if kind == "simple":
+            return self._run_simple(node, live, ghost)
+        # Redirections on a compound command are expanded before it runs.
+        live, ghost = self._subs_then(node[-1], live, ghost)
+        if kind == "brace":
+            return self._run_list(node[1], live, ghost)
+        if kind == "subshell":
+            if not live:
+                self._run_list(node[1], live, ghost)
+                return live, live
+            out = self._in_subshell(live, lambda st: self._both(self._run_list(node[1], st, st)))
+            return out, out
+        if kind == "if":
+            return self._run_if(node, live, ghost)
+        if kind == "while":
+            return self._run_loop(node[2], node[1], node[3], live, ghost)
+        if kind == "for":
+            live, ghost = self._subs_then(node[1], live, ghost)
+            return self._run_loop(None, False, node[2], live, ghost)
+        if kind == "case":
+            live, ghost = self._subs_then(node[1], live, ghost)
+            # No arm may match (patterns are not evaluated).
+            reached = set(live)
+            carried: DirSet = EMPTY_DIRS
+            for body, falls_through in node[2]:
+                entry = live | carried
+                ok, failed = self._run_list(body, entry, entry or ghost)
+                reached |= ok | failed
+                carried = (ok | failed) if falls_through else EMPTY_DIRS
+            out = frozenset(reached)
+            return out, out
+        if kind == "funcdef":
+            # The body runs at some later call, from a state the hook does not
+            # know; any change it makes may then apply to later commands.
+            entry = live | {UNKNOWN_STATE}
+            ok, failed = self._run_command(node[1], entry, entry)
+            out = live if (ok | failed) == entry else live | ok | failed | {UNKNOWN_STATE}
+            return out, out
+        raise CommandSyntaxError("unknown command node %r" % (kind,))
+
+    def _run_if(self, node: List[Any], live: DirSet, ghost: DirSet) -> Tuple[DirSet, DirSet]:
+        out_ok: Set[ShellState] = set()
+        out_failed: Set[ShellState] = set()
+        cur, cur_ghost = live, ghost
+        for cond, body in node[1]:
+            cond_ok, cond_failed = self._run_list(cond, cur, cur or cur_ghost)
+            body_ok, body_failed = self._run_list(body, cond_ok, cond_ok or cur or cur_ghost)
+            out_ok |= body_ok
+            out_failed |= body_failed
+            cur_ghost = cur or cur_ghost
+            cur = cond_failed
+        if node[2] is not None:
+            else_ok, else_failed = self._run_list(node[2], cur, cur or cur_ghost)
+            out_ok |= else_ok
+            out_failed |= else_failed
+        else:
+            out_ok |= cur
+        return frozenset(out_ok), frozenset(out_failed)
+
+    def _run_loop(
+        self, cond: Optional[List[Any]], until: bool, body: List[Any], live: DirSet, ghost: DirSet
+    ) -> Tuple[DirSet, DirSet]:
+        """A loop body may run any number of times, each pass starting where the
+        previous one ended. Iterate until the reachable set stops growing; if it
+        keeps growing (for example a relative cd), add the unknown state."""
+
+        def one_pass(entry: DirSet) -> DirSet:
+            body_entry = entry
+            reached = set(entry)
+            if cond is not None:
+                cond_ok, cond_failed = self._run_list(cond, entry, entry or ghost)
+                if until:
+                    cond_ok, cond_failed = cond_failed, cond_ok
+                reached |= cond_ok | cond_failed
+                body_entry = cond_ok
+            body_ok, body_failed = self._run_list(body, body_entry, body_entry or entry or ghost)
+            reached |= body_ok | body_failed
+            return frozenset(reached)
+
+        reach = frozenset(live)
+        for _ in range(3):
+            grown = reach | one_pass(reach)
+            if grown == reach:
+                break
+            reach = grown
+        else:
+            reach = reach | {UNKNOWN_STATE}
+            reach = reach | one_pass(reach)
+        return reach, reach
+
+    def _run_simple(self, node: List[Any], live: DirSet, ghost: DirSet) -> Tuple[DirSet, DirSet]:
+        raw_words, subs, paren_lists = node[1], node[2], node[3]
+        live, ghost = self._subs_then(subs, live, ghost)
+        checked = live or ghost
+        for inner in paren_lists:
+            # Parenthesised text after a word (process substitution, array values)
+            # never changes this shell's directory; check what it would run.
+            self._run_list(inner, live, ghost)
+        if not raw_words:
+            return live, live
+        words, _ = self._strip_wrappers(raw_words, None)
+        if not words:
+            return live, live
+        eff = {st: self._strip_wrappers(raw_words, st.dir)[1] for st in checked | live}
+        exe = os.path.basename(words[0])
+        tail = words[1:]
+
+        if exe in ("cd", "pushd"):
+            moved: Set[ShellState] = set()
+            stayed: Set[ShellState] = set()
+            for st in live:
+                if exe == "pushd" and (not tail or any(t.startswith(("-", "+")) for t in tail)):
+                    dest = None
+                else:
+                    dest = self._apply_cd(tail, eff[st])
+                moved.add(ShellState(dest, st.heads))
+                # A cd to an existing directory is taken to succeed; any other cd
+                # may fail and leave the shell where it was.
+                if dest is None or not os.path.isdir(dest):
+                    stayed.add(st)
+            return frozenset(moved), frozenset(stayed)
+        if exe == "popd":
+            return frozenset(ShellState(None, st.heads) for st in live), live
+        if exe in ("exit", "return", "logout"):
+            self._exited |= live
+            return EMPTY_DIRS, EMPTY_DIRS
+        if exe in SHELL_BINARIES:
+            inner_script = self._extract_subshell_script(tail)
+            if inner_script is None:
+                return live, live
+
+            def run_inner(st: DirSet) -> DirSet:
+                inner = frozenset(ShellState(eff[x], x.heads) for x in st)
+                return self._evaluate_text(inner_script, inner, self._depth + 1)
+
+            if not live:
+                run_inner(checked)
+                return live, live
+            out = self._in_subshell(live, run_inner)
+            return out, out
+        if exe == "gh":
+            verdict = self._inspect_gh(tail)
+            if verdict is not None:
+                raise _Blocked(verdict)
+            return live, live
+        if exe == "git":
+            ok_states: Set[ShellState] = set()
+            failed_states: Set[ShellState] = set()
+            for st in checked:
+                subcmd, rest, repo_dir, git_dir, git_dir_unresolved = self._parse_git_globals(tail, eff[st], st.dir)
+                if subcmd == "push":
+                    verdict = self._inspect_git_push(rest, repo_dir, git_dir, git_dir_unresolved, st.dir, st.heads)
+                    if verdict is not None:
+                        raise _Blocked(verdict)
+                if st not in live:
+                    continue
+                change = None
+                if subcmd in ("checkout", "switch"):
+                    change = self._git_head_change(subcmd, rest, repo_dir, git_dir, git_dir_unresolved)
+                if change is not None:
+                    ok_states.add(self._with_head(st, change))
+                else:
+                    ok_states.add(st)
+                failed_states.add(st)
+            return frozenset(ok_states), frozenset(failed_states)
+        return live, live
+
+
+class _Blocked(Exception):
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.message = message
+
+
+class _ShellParser:
+    """Recursive-descent parser for the shell grammar the policy needs: lists,
+    and-or lists, pipelines, simple commands, `{ }`, `( )`, if/elif/else,
+    while/until, for/select, case and function definitions."""
+
+    CLOSERS = frozenset({"then", "elif", "else", "fi", "do", "done", "esac", "}"})
+
+    def __init__(self, items: List[Tuple[Any, ...]]) -> None:
+        self.items = items
+        self.pos = 0
+
+    def _peek(self, offset: int = 0) -> Optional[Tuple[Any, ...]]:
+        idx = self.pos + offset
+        return self.items[idx] if idx < len(self.items) else None
+
+    @staticmethod
+    def _is(item: Optional[Tuple[Any, ...]], kind: str, *values: str) -> bool:
+        return item is not None and item[0] == kind and (not values or item[1] in values)
+
+    def _skip_newlines(self) -> None:
+        while self._is(self._peek(), "OP", "\n"):
+            self.pos += 1
+
+    def _expect_kw(self, word: str) -> None:
+        if not self._is(self._peek(), "KW", word):
+            raise CommandSyntaxError("expected `%s`" % word)
+        self.pos += 1
+
+    def _at_list_end(self) -> bool:
+        item = self._peek()
+        return (
+            item is None
+            or item[0] == "RP"
+            or self._is(item, "OP", ";;", ";&", ";;&")
+            or self._is(item, "KW", *self.CLOSERS)
+        )
+
+    def parse_program(self) -> List[Any]:
+        tree = self._parse_list()
+        if self.pos != len(self.items):
+            raise CommandSyntaxError("unexpected %r" % (self._peek(),))
+        return tree
+
+    def _parse_list(self) -> List[Any]:
+        entries: List[Tuple[List[Any], Optional[str]]] = []
+        while True:
+            while self._is(self._peek(), "OP", "\n", ";"):
+                self.pos += 1
+            if self._at_list_end():
+                break
+            and_or = self._parse_and_or()
+            terminator = None
+            item = self._peek()
+            if self._is(item, "OP", "&", ";", "\n"):
+                terminator = item[1]
+                self.pos += 1
+            elif not self._at_list_end():
+                raise CommandSyntaxError("unexpected %r" % (item,))
+            entries.append((and_or, terminator))
+        return ["list", entries]
+
+    def _parse_and_or(self) -> List[Any]:
+        pipelines = [self._parse_pipeline()]
+        ops: List[str] = []
+        while self._is(self._peek(), "OP", "&&", "||"):
+            ops.append(self._peek()[1])  # type: ignore[index]
+            self.pos += 1
+            self._skip_newlines()
+            pipelines.append(self._parse_pipeline())
+        return ["and_or", pipelines, ops]
+
+    def _parse_pipeline(self) -> List[Any]:
+        negated = False
+        while self._is(self._peek(), "KW", "!"):
+            negated = not negated
+            self.pos += 1
+        commands = [self._parse_command()]
+        while self._is(self._peek(), "OP", "|", "|&"):
+            self.pos += 1
+            self._skip_newlines()
+            commands.append(self._parse_command())
+        return ["pipeline", negated, commands]
+
+    def _parse_command(self) -> List[Any]:
+        item = self._peek()
+        if item is None:
+            raise CommandSyntaxError("missing command")
+        if item[0] in ("SUBS", "CMD"):
+            return self._parse_simple()
+        if item[0] == "LP":
+            self.pos += 1
+            body = self._parse_list()
+            self._expect_rp()
+            return self._finish_compound(["subshell", body])
+        if item[0] != "KW":
+            raise CommandSyntaxError("unexpected %r" % (item,))
+        word = item[1]
+        self.pos += 1
+        if word == "if":
+            arms = []
+            cond = self._parse_list()
+            self._expect_kw("then")
+            arms.append((cond, self._parse_list()))
+            else_body = None
+            while self._is(self._peek(), "KW", "elif"):
+                self.pos += 1
+                cond = self._parse_list()
+                self._expect_kw("then")
+                arms.append((cond, self._parse_list()))
+            if self._is(self._peek(), "KW", "else"):
+                self.pos += 1
+                else_body = self._parse_list()
+            self._expect_kw("fi")
+            return self._finish_compound(["if", arms, else_body])
+        if word in ("while", "until"):
+            cond = self._parse_list()
+            self._expect_kw("do")
+            body = self._parse_list()
+            self._expect_kw("done")
+            return self._finish_compound(["while", word == "until", cond, body])
+        if word in ("for", "select"):
+            subs = self._take_header()
+            if self._is(self._peek(), "LP"):
+                subs += self._skip_parens()  # arithmetic for ((...))
+            while self._is(self._peek(), "OP", ";", "\n"):
+                self.pos += 1
+            self._expect_kw("do")
+            body = self._parse_list()
+            self._expect_kw("done")
+            return self._finish_compound(["for", subs, body])
+        if word == "case":
+            return self._finish_compound(self._parse_case())
+        if word == "{":
+            body = self._parse_list()
+            self._expect_kw("}")
+            return self._finish_compound(["brace", body])
+        if word == "function":
+            self._take_header()
+            if self._is(self._peek(), "LP") and self._is(self._peek(1), "RP"):
+                self.pos += 2
+            self._skip_newlines()
+            return self._finish_compound(["funcdef", self._parse_command()])
+        raise CommandSyntaxError("unexpected `%s`" % word)
+
+    def _take_header(self) -> List[str]:
+        item = self._peek()
+        if self._is(item, "HDR"):
+            self.pos += 1
+            return list(item[2])  # type: ignore[index]
+        return []
+
+    def _expect_rp(self) -> None:
+        if not self._is(self._peek(), "RP"):
+            raise CommandSyntaxError("expected `)`")
+        self.pos += 1
+
+    def _skip_parens(self) -> List[str]:
+        """Consume a balanced (...) group that is not shell code, keeping its substitutions."""
+        subs: List[str] = []
+        depth = 0
+        while True:
+            item = self._peek()
+            if item is None:
+                raise CommandSyntaxError("unbalanced `(`")
+            self.pos += 1
+            if item[0] == "LP":
+                depth += 1
+            elif item[0] == "RP":
+                depth -= 1
+                if depth == 0:
+                    return subs
+            elif item[0] in ("SUBS", "HDR"):
+                subs += list(item[-1])
+
+    def _parse_case(self) -> List[Any]:
+        subs = self._take_header()
+        arms: List[Tuple[List[Any], bool]] = []
+        while True:
+            self._skip_newlines()
+            if self._is(self._peek(), "KW", "esac"):
+                self.pos += 1
+                return ["case", subs, arms]
+            if self._is(self._peek(), "LP"):
+                self.pos += 1
+            while True:
+                item = self._peek()
+                if item is None:
+                    raise CommandSyntaxError("unterminated case pattern")
+                self.pos += 1
+                if item[0] == "RP":
+                    break
+                if item[0] in ("SUBS", "HDR"):
+                    subs += list(item[-1])
+                elif not (item[0] in ("CMD", "KW") or self._is(item, "OP", "|")):
+                    raise CommandSyntaxError("bad case pattern")
+            body = self._parse_list()
+            item = self._peek()
+            if self._is(item, "OP", ";;", ";&", ";;&"):
+                self.pos += 1
+                arms.append((body, item[1] != ";;"))  # type: ignore[index]
+            elif self._is(item, "KW", "esac"):
+                arms.append((body, False))
+            else:
+                raise CommandSyntaxError("bad case arm")
+
+    def _parse_simple(self) -> List[Any]:
+        words: List[str] = []
+        subs: List[str] = []
+        paren_lists: List[List[Any]] = []
+        if self._is(self._peek(), "SUBS"):
+            subs += list(self._peek()[1])  # type: ignore[index]
+            self.pos += 1
+        if self._is(self._peek(), "CMD"):
+            words = list(self._peek()[1])  # type: ignore[index]
+            self.pos += 1
+            if len(words) == 1 and self._is(self._peek(), "LP") and self._is(self._peek(1), "RP"):
+                self.pos += 2
+                self._skip_newlines()
+                return self._finish_compound(["funcdef", self._parse_command()])
+            while self._is(self._peek(), "LP"):
+                self.pos += 1
+                paren_lists.append(self._parse_list())
+                self._expect_rp()
+        return ["simple", words, subs, paren_lists]
+
+    def _finish_compound(self, node: List[Any]) -> List[Any]:
+        subs: List[str] = []
+        while self._is(self._peek(), "SUBS"):
+            subs += list(self._peek()[1])  # type: ignore[index]
+            self.pos += 1
+        node.append(subs)
+        return node
+
+
+def _parse_cli(argv: List[str]) -> Tuple[Optional[HarnessProtocol], Optional[str]]:
+    harness_name: Optional[str] = None
+    it = iter(argv[1:])
+    for tok in it:
+        if tok == "--harness":
+            val = next(it, None)
+            if val is None:
+                return None, "missing value after --harness"
+            harness_name = val
+        elif tok.startswith("--harness="):
+            harness_name = tok.split("=", 1)[1]
+        else:
+            return HARNESS_REGISTRY.get(harness_name or ""), "unrecognized flag: %s" % tok
+    proto = HARNESS_REGISTRY.get(harness_name or "")
+    if proto is None:
+        return None, "unsupported or missing --harness: %r" % (harness_name,)
+    return proto, None
+
+
+def _read_payload() -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    try:
+        decoded = sys.stdin.buffer.read().decode("utf-8")
+        parsed = json.loads(decoded)
+    except Exception as err:
+        return None, "malformed stdin JSON (%s)" % err
+    if not isinstance(parsed, dict):
+        return None, "stdin JSON must be an object"
+    return parsed, None
+
+
+def _extract_event(doc: Optional[Dict[str, Any]]) -> Optional[str]:
+    if not isinstance(doc, dict):
+        return None
+    for key in ("hook_event_name", "hookEventName"):
+        raw = doc.get(key)
+        if isinstance(raw, str) and raw:
+            return EVENT_ALIASES.get(raw, raw)
+    return None
+
+
+def _extract_session(proto: Optional[HarnessProtocol], doc: Optional[Dict[str, Any]]) -> Optional[str]:
+    if not isinstance(doc, dict):
+        return None
+    keys = proto.session_keys if proto is not None else ("session_id", "sessionId", "conversationId")
+    for key in keys:
+        raw = doc.get(key)
+        if isinstance(raw, str) and raw:
+            return raw
+    return None
+
+
+def _deny_internal(proto: Optional[HarnessProtocol], cause: str) -> None:
+    _finish_deny(
+        proto,
+        "Full-send enforcement blocked this call due to an internal error (%s). %s" % (cause, GUIDANCE),
+    )
+
+
+def _execute(proto: Optional[HarnessProtocol], cli_err: Optional[str], status_box: Dict[str, str]) -> None:
+    doc, stdin_err = _read_payload()
+    event = _extract_event(doc)
+    session_id = _extract_session(proto, doc)
+    store = StateStore(os.environ.get("HOME", ""))
+    in_t3 = os.environ.get("T3CODE_MANAGED") == "1"
+
+    # Phase 1: resolve mark/tag state before enforcing or failing closed on errors.
+    if in_t3:
+        if doc is not None and event == "UserPromptSubmit":
+            status_box["state"] = "unmarked"
+            _finish_allow(proto)
+        verdict_state, reason = store.resolve_t3(session_id)
+        status_box["state"] = verdict_state
+        if verdict_state == "unmarked":
+            _finish_allow(proto)
+        if verdict_state == "corrupt":
+            _deny_internal(proto, reason or "invalid T3 state")
+    else:
+        run_id_env = os.environ.get("FULLSEND_RUN_ID", "").strip()
+        if run_id_env or doc is None or not session_id:
+            status_box["state"] = "unmarked"
+            _finish_allow(proto)
+
+        state_root = store.outside_state_dir()
+        sessions_root, mark_path = store.mark_location(state_root, session_id)
+        verdict_state, meta = store.read_outside_mark(mark_path)
+
+        if verdict_state == "enforced" and store.has_finished_standalone_run(state_root, meta):
+            store.drop_outside_mark(mark_path)
+            verdict_state, meta = "unmarked", None
+
+        status_box["state"] = verdict_state
+
+        if event == "UserPromptSubmit":
+            submitted = doc.get("prompt")
+            if isinstance(submitted, str):
+                if _prompt_has_phrase(submitted, ("cancel", "full", "send")):
+                    store.drop_outside_mark(mark_path)
+                    status_box["state"] = "unmarked"
+                elif _prompt_has_phrase(submitted, ("full", "send")):
+                    store.save_outside_mark(sessions_root, mark_path, session_id)
+            _finish_allow(proto)
+
+        if verdict_state == "unmarked":
+            _finish_allow(proto)
+        if verdict_state == "corrupt":
+            _deny_internal(proto, str(meta or "corrupt session mark"))
+
+    # Phase 2: enforced thread/session; any remaining error fails closed.
+    for failure in (
+        cli_err if (cli_err is not None or proto is None) else None,
+        stdin_err if (stdin_err is not None or doc is None) else None,
+        "missing event name" if not event else None,
+    ):
+        if failure is not None:
+            _deny_internal(proto, failure)
+    if proto is None or doc is None:
+        _deny_internal(proto, "invalid hook invocation")
+    if event != "PreToolUse":
+        _finish_allow(proto)
+
+    is_shell, command_line, workdir, extract_err = proto.extract_call(doc)
+    if extract_err is not None:
+        _deny_internal(proto, extract_err)
+    if not is_shell or command_line is None:
+        _finish_allow(proto)
+
+    try:
+        denial = CommandPolicy().evaluate(command_line, workdir)
+    except CommandSyntaxError as syntax_err:
+        _deny_internal(proto, "command parse failed: %s" % syntax_err)
+        return
+
+    if denial is not None:
+        _finish_deny(proto, denial)
+    _finish_allow(proto)
+
+
+def main() -> None:
+    proto, cli_err = _parse_cli(sys.argv)
+    status_box = {"state": "pending"}
+    try:
+        _execute(proto, cli_err, status_box)
+    except SystemExit:
+        raise
+    except Exception as err:
+        if status_box.get("state") == "unmarked":
+            _finish_allow(proto)
+        _finish_deny(proto, "Full-send enforcement blocked this call due to an internal error (%s). %s" % (err, GUIDANCE))
+
+
+if __name__ == "__main__":
+    main()
+# <<< FULLSEND_HOOK_PY <<<
+__FULLSEND_HOOK_EOF__
